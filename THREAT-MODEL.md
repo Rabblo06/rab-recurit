@@ -15844,22 +15844,34 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **What changed.** A sign-in on a mobile transport (`X-Client-Platform: mobile`, or any application target other than
   `manager_web`) whose second-factor requirement is `enroll` now needs the `mfa-enrol` token in `X-Client-Capabilities`,
   exactly as `verify` already needed `mfa-verify` (account security step 1, P3). Without it the answer is
-  409 `CLIENT_UPDATE_REQUIRED` ("Update Crewflow to sign in. Your account needs two-factor set up, and this version of the
-  app can't do that."). No challenge, session, `login_history` success row or token is created, and the refusal is audited
+  409 `CLIENT_UPDATE_REQUIRED` ("Your account needs two-factor set up, and this version of the app can't do that. Update
+  Crewflow, or set up two-factor in the web console first and then sign in here."). The wording is the same for everyone,
+  and it keeps the existing remedy: set it up on the web, then sign in on the phone with `verify`. No challenge, session, `login_history` success row or token is created, and the refusal is audited
   as `MFA_CLIENT_UPDATE_REQUIRED` with `requirement: 'enroll'` and `requiredCapability: 'mfa-enrol'`. Web is unchanged:
   the header is never read there. API contract §7 C7 in `ADMIN-SIGNIN-LIKE-TWENTY.md`.
 - **Why.** Before this, an old phone build was sent an enrol challenge it had no screen for. It could not finish it,
-  and the user hit a dead end ("set it up on the web") instead of being told to update. Once the per-organisation
+  and fell back to its own message ("set it up in the web console first, then sign in", `packages/rab-mobile/lib/core/auth/auth_provider.dart:294-327`).
+  That old answer was a working remedy, not a dead end, which is why the new message keeps it. This change makes the
+  server say so explicitly, and only builds that really have a set-up screen get an enrol challenge. Once the per-organisation
   "Require two-factor" switch (PR 4) exists, `enroll` becomes reachable for managers signing in on the phones.
 - **Security effect: none weakened.** The header can only turn a challenge into a refusal, never a challenge into a
   session: the check runs only when a factor is already required, and both of its outcomes issue nothing. A client that
-  lies about the header gets a challenge it cannot finish. The two tokens are not interchangeable: `mfa-verify` alone
+  declares `mfa-enrol` without having been updated can only finish by really enrolling a factor (the challenge accepts
+  nothing else), which is safe; at worst it gets a challenge it cannot finish. The two tokens are not interchangeable: `mfa-verify` alone
   never satisfies `enroll`, and `mfa-enrol` alone never satisfies `verify`. A malformed or oversized header gives no
   capabilities (fail closed, `parseClientCapabilities`).
 - **Twenty.** No equivalent: Twenty has no mobile app. Its sign-in answers `TWO_FACTOR_AUTHENTICATION_PROVISION_REQUIRED`
   to every client (`two-factor-authentication.service.ts:86-108`).
 - **Google sign-in.** Crewflow's Google flow is a browser redirect (`OAuthSignInFlowService`), so it always reaches
   `completeLogin` as a web sign-in and the gate never applies. The tests pin that: the header changes nothing there.
+- **Rollout order (lead decision, 26 Dec).** No shipped client sends `mfa-enrol` yet. This PR merges only after
+  #501 and #505 (the web and phone builds that send it), and enforcement for phone users stays off until those builds
+  ship.
+- **Production effect depends on the environment.** Where every `AUTH_MFA_ENFORCE_*` flag is off and
+  `AUTH_MFA_MOBILE_POLICY=exempt`, `enroll` is unreachable on a phone and nothing changes. The production compose file,
+  however, defaults `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true`, so there a platform admin with no factor who signs in on a
+  mobile target now gets this 409. Before, they could not sign in either: they were sent an enrol challenge their build
+  could not finish. Same outcome (no session); only the answer is clearer.
 - **Five layers.** A pre-session control enforced in the service (`AuthService.completeLogin`, the one convergence point
   every provider and transport reaches). No tenant data is read beyond the existing requirement lookup, and no SQL changed.
 - **SQL:** none.
@@ -15870,7 +15882,7 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
     with `mfa-enrol` present, missing, empty, `mfa-verify` only and a look-alike token; a mobile target without the
     mobile header; web with any header; the `verify` case with `mfa-enrol` only; requirement `none` with no header; and
     Google with the token present, missing and `mfa-verify` only. Each refusal asserts no challenge, session or success
-    row, plus exactly one audit row.
+    row, no limiter refund (`recordSuccess` never called), plus exactly one audit row.
   - `login-second-factor-gate.integration.spec.ts`: the same cases over real HTTP and PostgreSQL, with no session,
     success row or cookie, and one audit row.
   - `lane-d-mobile-mfa.integration.spec.ts`: an enforced manager's mobile enrol challenge now needs the token, and a

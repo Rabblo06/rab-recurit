@@ -130,6 +130,7 @@ describeIfDb('wave 1 lane A — second-factor gate on every sign-in path (integr
       expect(res.status).toBe(409);
       expect(res.body).toMatchObject({ code: 'CLIENT_UPDATE_REQUIRED' });
       expect(res.body.message).toMatch(/needs two-factor set up/);
+      expect(res.body.message).toMatch(/set up two-factor in the web console first and then sign in here/);
       expect(res.body.challengeToken).toBeUndefined();
       expect(res.body.accessToken).toBeUndefined();
       expect(res.body.refreshToken).toBeUndefined();

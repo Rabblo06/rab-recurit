@@ -67,7 +67,7 @@ export const CLIENT_UPDATE_REQUIRED_BODY = {
 /** The same refusal for an `enroll` challenge: the same code, a message that names set-up (API contract §7 C7). */
 export const CLIENT_UPDATE_REQUIRED_ENROL_BODY = {
   code: 'CLIENT_UPDATE_REQUIRED',
-  message: 'Update Crewflow to sign in. Your account needs two-factor set up, and this version of the app can’t do that.',
+  message: 'Your account needs two-factor set up, and this version of the app can’t do that. Update Crewflow, or set up two-factor in the web console first and then sign in here.',
 } as const;
 
 export function clientUpdateRequiredBody(requirement: 'verify' | 'enroll'): typeof CLIENT_UPDATE_REQUIRED_BODY | typeof CLIENT_UPDATE_REQUIRED_ENROL_BODY {

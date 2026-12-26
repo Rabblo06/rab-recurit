@@ -1,4 +1,4 @@
-import { ConflictException, HttpException } from '@nestjs/common';
+import { HttpException } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { DataSource } from 'typeorm';
 
@@ -64,6 +64,7 @@ async function harness(requirement: SecondFactorRequirement, roles: string[] = [
   };
   const audit = { record: jest.fn(async () => undefined) };
   const challenges = { create: jest.fn(async () => ({ token: 'mfc_test', expiresAt: new Date(Date.now() + 300_000) })) };
+  const limiter = { admit: jest.fn(async () => undefined), recordSuccess: jest.fn(async () => undefined) };
   const refreshTokenService = { issue: jest.fn(async () => { writes.push('session'); throw new Error('no session may be issued in this spec'); }) };
   const moduleRef = await Test.createTestingModule({
     providers: [
@@ -71,7 +72,7 @@ async function harness(requirement: SecondFactorRequirement, roles: string[] = [
       { provide: DataSource, useValue: dataSource },
       { provide: TenantContextService, useValue: { runInTenantContext: (_ctx: unknown, fn: (m: unknown) => unknown) => fn(manager) } },
       { provide: PasswordHashingService, useValue: { verify: jest.fn(async () => true) } },
-      { provide: LoginAttemptLimiterService, useValue: { admit: jest.fn(async () => undefined), recordSuccess: jest.fn(async () => undefined) } },
+      { provide: LoginAttemptLimiterService, useValue: limiter },
       { provide: PlatformAdminService, useValue: { isPlatformAdmin: jest.fn(async () => false) } },
       { provide: WorkspaceResolverService, useValue: { resolveForUser: jest.fn(async () => 'ws-1') } },
       {
@@ -103,12 +104,12 @@ async function harness(requirement: SecondFactorRequirement, roles: string[] = [
     outcome(() => auth.login({ email: 'enrol@example.test', password: PASSWORD, ...(applicationTarget ? { applicationTarget } : {}) }, meta(caps), mobile));
   const google = (caps: string[] | undefined) => outcome(() => auth.signInWithProvider('google', { subject: 'g-sub', email: 'enrol@example.test', emailVerified: true }, meta(caps)));
   const audited = (action: string) => audit.record.mock.calls.filter((call) => (call as unknown[])[2] === action).map((call) => (call as unknown[])[3]);
-  return { password, google, challenges, writes, audited };
+  return { password, google, challenges, writes, audited, recordSuccess: limiter.recordSuccess };
 }
 
 const ENROL_REFUSAL = {
   code: 'CLIENT_UPDATE_REQUIRED',
-  message: 'Update Crewflow to sign in. Your account needs two-factor set up, and this version of the app can’t do that.',
+  message: 'Your account needs two-factor set up, and this version of the app can’t do that. Update Crewflow, or set up two-factor in the web console first and then sign in here.',
 };
 
 describe('the mfa-enrol capability gate at sign-in (PR 4a, contract §7 C7)', () => {
@@ -135,6 +136,7 @@ describe('the mfa-enrol capability gate at sign-in (PR 4a, contract §7 C7)', ()
       expect(res.body).toEqual(ENROL_REFUSAL);
       expect(res.body).not.toHaveProperty('challengeToken');
       expect(h.challenges.create).not.toHaveBeenCalled();
+      expect(h.recordSuccess).not.toHaveBeenCalled();
       expect(h.writes).toEqual([]);
       expect(h.audited(AuditAction.MFA_CHALLENGE_ISSUED)).toHaveLength(0);
       expect(h.audited(AuditAction.MFA_CLIENT_UPDATE_REQUIRED)).toEqual([
@@ -147,6 +149,8 @@ describe('the mfa-enrol capability gate at sign-in (PR 4a, contract §7 C7)', ()
       const res = await h.password(['mfa-verify'], false, 'staff_app');
       expect(res).toEqual({ status: 409, body: ENROL_REFUSAL });
       expect(h.challenges.create).not.toHaveBeenCalled();
+      expect(h.recordSuccess).not.toHaveBeenCalled();
+      expect(h.writes).toEqual([]);
     });
 
     it('web (manager_web, not mobile): unchanged — the header is never read and enrolment proceeds, with or without it', async () => {
@@ -169,6 +173,8 @@ describe('the mfa-enrol capability gate at sign-in (PR 4a, contract §7 C7)', ()
         message: 'Update Crewflow to sign in. Your account uses two-factor authentication, and this version of the app can’t ask for your code.',
       });
       expect(h.challenges.create).not.toHaveBeenCalled();
+      expect(h.recordSuccess).not.toHaveBeenCalled();
+      expect(h.writes).toEqual([]);
       expect(h.audited(AuditAction.MFA_CLIENT_UPDATE_REQUIRED)[0]).toMatchObject({ metadata: { requirement: 'verify', requiredCapability: 'mfa-verify' } });
     });
 
@@ -200,9 +206,5 @@ describe('the mfa-enrol capability gate at sign-in (PR 4a, contract §7 C7)', ()
       expect(h.audited(AuditAction.MFA_CHALLENGE_ISSUED)[0]).toMatchObject({ metadata: { requirement: 'enroll', authProvider: 'google', applicationTarget: 'manager_web' } });
       expect(h.writes).toEqual([]);
     });
-  });
-
-  it('the refusal is a ConflictException (409), the same status old builds already map to "update the app"', () => {
-    expect(new ConflictException(ENROL_REFUSAL).getStatus()).toBe(409);
   });
 });
