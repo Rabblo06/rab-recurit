@@ -83,6 +83,28 @@ describe('AuditEventQueueService (X1.1 producer)', () => {
     expect(currentAuditEventShipperForTests()).toBeNull();
   });
 
+  it('production with CREWFLOW_AUDIT_SINK unset: stdout by default (owner A12), so the shipper is registered', async () => {
+    delete process.env.CREWFLOW_AUDIT_SINK;
+    delete process.env.CREWFLOW_AUDIT_SINK_FILE;
+    delete process.env.CREWFLOW_AUDIT_SINK_FAILURE;
+    process.env.RAB_RUNTIME_ENV = 'production';
+    const service = new AuditEventQueueService({ get: () => 'redis://127.0.0.1:1' } as never);
+    expect(service.enabled).toBe(true);
+    expect(currentAuditEventShipperForTests()).toBe(service.producer);
+    const queue = (service as unknown as { queue: { waitUntilReady(): Promise<unknown> } }).queue;
+    await Promise.race([queue.waitUntilReady().catch(() => undefined), new Promise((r) => setTimeout(r, 1_000))]);
+    await service.onModuleDestroy();
+    expect(currentAuditEventShipperForTests()).toBeNull();
+  });
+
+  it('production with CREWFLOW_AUDIT_SINK=none: refuses to construct (fail closed), no shipper registered', () => {
+    process.env.CREWFLOW_AUDIT_SINK = 'none';
+    delete process.env.CREWFLOW_AUDIT_SINK_FILE;
+    process.env.RAB_RUNTIME_ENV = 'production';
+    expect(() => new AuditEventQueueService({ get: () => 'redis://127.0.0.1:1' } as never)).toThrow(/production requires an external security audit sink/);
+    expect(currentAuditEventShipperForTests()).toBeNull();
+  });
+
   it('a security row is queued only after the OUTERMOST commit, with the registry options and an ids-only payload', async () => {
     const { p, publish } = producer();
     const t = tx();

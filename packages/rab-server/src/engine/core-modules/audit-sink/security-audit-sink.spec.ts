@@ -15,8 +15,18 @@ describe('security audit sink: configuration (fail closed)', () => {
     expect(securityAuditSinkConfig({ CREWFLOW_AUDIT_SINK: 'file', CREWFLOW_AUDIT_SINK_FILE: '/var/log/crewflow/audit.jsonl' })).toMatchObject({ mode: 'file' });
   });
 
-  it('production REQUIRES a sink (owner login: audit_log alone is not tamper-evident) and defaults to refuse', () => {
-    for (const env of [{ NODE_ENV: 'production' }, { RAB_RUNTIME_ENV: 'production' }, { NODE_ENV: 'production', CREWFLOW_AUDIT_SINK: 'none' }]) {
+  it('production defaults to stdout when unset (owner A12), and defaults to refuse', () => {
+    for (const env of [{ NODE_ENV: 'production' }, { RAB_RUNTIME_ENV: 'production' }, { NODE_ENV: 'production', CREWFLOW_AUDIT_SINK: '' }, { RAB_RUNTIME_ENV: ' production ' }]) {
+      expect(securityAuditSinkConfig(env)).toEqual({ mode: 'stdout', file: null, failure: 'refuse', production: true });
+    }
+    // The default never weakens the failure rule: an unset sink with FAILURE=log is still refused in production.
+    expect(() => securityAuditSinkConfig({ NODE_ENV: 'production', CREWFLOW_AUDIT_SINK_FAILURE: 'log' })).toThrow(/requires CREWFLOW_AUDIT_SINK_FAILURE=refuse/);
+    // Nor does it make a FILE path acceptable without the file mode.
+    expect(() => securityAuditSinkConfig({ NODE_ENV: 'production', CREWFLOW_AUDIT_SINK_FILE: '/x' })).toThrow(/CREWFLOW_AUDIT_SINK_FILE is set but CREWFLOW_AUDIT_SINK is not file/);
+  });
+
+  it('production REQUIRES a sink: an explicit none is refused (owner login: audit_log alone is not tamper-evident)', () => {
+    for (const env of [{ NODE_ENV: 'production', CREWFLOW_AUDIT_SINK: 'none' }, { RAB_RUNTIME_ENV: 'production', CREWFLOW_AUDIT_SINK: 'none' }]) {
       expect(() => securityAuditSinkConfig(env)).toThrow(/production requires an external security audit sink/);
     }
     expect(securityAuditSinkConfig({ NODE_ENV: 'production', CREWFLOW_AUDIT_SINK: 'stdout' })).toEqual({ mode: 'stdout', file: null, failure: 'refuse', production: true });

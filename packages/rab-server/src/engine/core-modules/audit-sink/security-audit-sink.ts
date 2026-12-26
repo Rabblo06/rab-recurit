@@ -14,11 +14,12 @@ import { isAbsolute } from 'node:path';
  * SIEM endpoint) is a DEPLOYMENT DEPENDENCY.
  *
  * Configuration (validated at startup by `securityAuditSinkConfig`; fail closed):
- *   CREWFLOW_AUDIT_SINK          none | stdout | file      (unset = none)
+ *   CREWFLOW_AUDIT_SINK          none | stdout | file      (unset = stdout in production, none elsewhere)
  *   CREWFLOW_AUDIT_SINK_FILE     absolute path, required for `file`
  *   CREWFLOW_AUDIT_SINK_FAILURE  refuse | log              (unset = refuse in production, log elsewhere)
- *   Production (NODE_ENV=production or RAB_RUNTIME_ENV=production) REQUIRES a sink: `none` / unset refuses to start (M0
- *   §6.4: "external append-only sink ON" is mandatory for production under the owner login).
+ *   Production (NODE_ENV=production or RAB_RUNTIME_ENV=production) REQUIRES a sink (M0 §6.4: "external append-only sink ON"
+ *   is mandatory for production under the owner login). Owner answer A12 / Q37 D (a), 2026-12-26: unset means `stdout` in
+ *   production (the only value production accepts); an explicit `none` or `file` still refuses to start.
  *   `stdout` is acceptable in production only when the platform ships container stdout off the host to append-only
  *   storage (the deployment dependency); `file` is for development and tests (a local file the same host can edit is NOT
  *   tamper-evident).
@@ -92,7 +93,9 @@ const isProduction = (env: Record<string, string | undefined>) => env.NODE_ENV =
 export function securityAuditSinkConfig(env: Record<string, string | undefined> = process.env): AuditSinkConfig {
   const production = isProduction(env);
   const rawMode = env.CREWFLOW_AUDIT_SINK;
-  const mode = rawMode === undefined || rawMode === '' ? 'none' : rawMode;
+  // A12: the production code default is stdout. Only an UNSET (or empty) value takes the default; an explicit none / file is
+  // still refused below, so a deployment can never switch the sink off by naming it.
+  const mode = rawMode === undefined || rawMode === '' ? (production ? 'stdout' : 'none') : rawMode;
   if (mode !== 'none' && mode !== 'stdout' && mode !== 'file') throw new AuditSinkConfigError('CREWFLOW_AUDIT_SINK must be exactly none, stdout or file.');
   if (production && mode === 'none') {
     throw new AuditSinkConfigError(
