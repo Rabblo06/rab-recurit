@@ -171,7 +171,7 @@ export function redisUrlProductionProblem(name: RedisUrlName, value: string | un
   if (isLoopbackRedisHost(url.hostname)) return null; // loopback: a missing or short password only warns (R3)
   const passwordLength = redisUrlPasswordLength(url);
   if (passwordLength === 0) {
-    return `${name} carries no password and its host is not loopback. Production refuses it (owner decision R3): every Redis reached over a network, the Compose service rab-redis included, needs a password of ${REDIS_PASSWORD_MIN_LENGTH}+ random characters (CREWFLOW_REDIS_PASSWORD in the compose files).`;
+    return `${name} carries no password and its host is not loopback. Production refuses it (owner decision R3): every Redis reached over a network, the Compose service rab-redis included, needs a password of ${REDIS_PASSWORD_MIN_LENGTH}+ random characters (the password in REDIS_URL; with the bundled rab-redis, redis://crewflow:<openssl rand -hex 32>@rab-redis:6379).`;
   }
   if (passwordLength < REDIS_PASSWORD_MIN_LENGTH) {
     return `${name} carries a password shorter than ${REDIS_PASSWORD_MIN_LENGTH} characters and its host is not loopback. Production refuses it (owner decision R3): use ${REDIS_PASSWORD_MIN_LENGTH}+ random characters (openssl rand -hex 32).`;
@@ -208,7 +208,7 @@ export function redisUrlProductionWarning(name: RedisUrlName, value: string | un
   const url = new URL(value);
   if (!isLoopbackRedisHost(url.hostname)) return null; // refused, not warned, by redisUrlProductionProblem
   if (url.password.length === 0) {
-    return `${name} carries no password: this loopback Redis is protected only by the machine it runs on (owner decision R3: allowed on loopback only). Set a 32+ character password (CREWFLOW_REDIS_PASSWORD in the compose files).`;
+    return `${name} carries no password: this loopback Redis is protected only by the machine it runs on (owner decision R3: allowed on loopback only). Set a 32+ character password (the password in REDIS_URL; with the bundled rab-redis, redis://crewflow:<openssl rand -hex 32>@rab-redis:6379).`;
   }
   if (redisUrlPasswordLength(url) < REDIS_PASSWORD_MIN_LENGTH) {
     return `${name} carries a password shorter than ${REDIS_PASSWORD_MIN_LENGTH} characters. Use 32+ random characters (openssl rand -hex 32).`;

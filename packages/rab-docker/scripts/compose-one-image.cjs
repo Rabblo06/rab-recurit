@@ -343,9 +343,10 @@ function redisHostExposureProblems(service, networks = {}) {
  * verify-digitalocean.cjs's lintRedisAcl on them, so both files are held to one rule set. It also refuses: a command without
  * redis-server, protected-mode yes, AOF everysec, noeviction and a maxmemory; --requirepass or --aclfile; a committed hash;
  * an image that is not pinned by digest; an entrypoint that does not fill the placeholders, refuse (exit 64) a missing or
- * malformed CREWFLOW_REDIS_PASSWORD_SHA256 and exec the image's entrypoint; the plain CREWFLOW_REDIS_PASSWORD in rab-redis;
- * a health check that is not the PING-only user through REDISCLI_AUTH; and a REDIS_URL on rab-api / rab-worker that does not
- * log in as the crewflow user. Pure (the model is `docker compose config --no-interpolate` output).
+ * malformed REDIS_URL (owner answer H52: the crewflow hash is made inside the container from the password in REDIS_URL) and
+ * exec the image's entrypoint; any rab-redis environment beyond REDIS_URL and REDISCLI_AUTH, and the retired
+ * CREWFLOW_REDIS_PASSWORD / _SHA256 anywhere; a health check that is not the PING-only user through REDISCLI_AUTH; and a
+ * REDIS_URL on rab-api / rab-worker that is not the same required ${REDIS_URL:?...} rab-redis reads. Pure (the model is `docker compose config --no-interpolate` output).
  */
 const REDIS_IMAGE_REF = /^\$\{CREWFLOW_REDIS_IMAGE:-redis(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}\}$/;
 const REDIS_REQUIRED_FLAGS = Object.freeze([['--protected-mode', 'yes'], ['--appendonly', 'yes'], ['--appendfsync', 'everysec'], ['--maxmemory-policy', 'noeviction']]);
@@ -353,9 +354,15 @@ const REDIS_REFUSED_FLAGS = Object.freeze(['--requirepass', '--aclfile', '--mast
 const REDIS_PLACEHOLDERS = Object.freeze({ default: '#@default-hash@', crewflow: '#@app-hash@' });
 const REDIS_ENTRYPOINT_LINES = Object.freeze([
   'set -eu',
-  'app_hash="$${CREWFLOW_REDIS_PASSWORD_SHA256:-}"',
-  'unset CREWFLOW_REDIS_PASSWORD_SHA256',
+  'app_url="$${REDIS_URL:-}"',
+  'unset REDIS_URL',
+  'redis://crewflow:*@rab-redis:6379) app_pw="$${app_url#redis://crewflow:}"; app_pw="$${app_pw%@rab-redis:6379}" ;;',
+  "*) app_pw='' ;;",
+  "''|*[!0-9a-f]*) pw_ok=0 ;;",
+  'if [ "$$pw_ok" != 1 ] || [ "$${#app_pw}" -lt 32 ]; then',
   'exit 64',
+  `app_hash="$$(printf '%s' "$$app_pw" | sha256sum | cut -c1-64)"`,
+  'unset app_pw pw_ok',
   // The SHA-256 of an empty value is refused for both hashes (an unset password variable; a failed random read).
   `''|*[!0-9a-f]*|e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855) app_ok=0 ;;`,
   `''|*[!0-9a-f]*|e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855) default_ok=0 ;;`,
@@ -364,7 +371,62 @@ const REDIS_ENTRYPOINT_LINES = Object.freeze([
   `'#@app-hash@') arg="#$$app_hash" ;;`,
   'exec docker-entrypoint.sh "$$@"',
 ]);
-const PRODUCTION_REDIS_URL = /^redis:\/\/crewflow:\$\{CREWFLOW_REDIS_PASSWORD:\?[^}]*\}@rab-redis:6379$/;
+/**
+ * The WHOLE rab-redis entrypoint script, exactly (security review of #506, M1): trimmed lines, blank lines and `#` comment
+ * lines dropped, compared line for line, so a later edit cannot add `set -x`, an echo of the URL or password, a forced
+ * pw_ok, a re-export or a shadowed exit while the required lines above are still present. Any change to the script is a
+ * change of this constant, i.e. a reviewed gate change.
+ */
+const REDIS_ENTRYPOINT_SCRIPT = Object.freeze([
+  "set -eu",
+  "app_url=\"$${REDIS_URL:-}\"",
+  "unset REDIS_URL",
+  "case \"$$app_url\" in",
+  "redis://crewflow:*@rab-redis:6379) app_pw=\"$${app_url#redis://crewflow:}\"; app_pw=\"$${app_pw%@rab-redis:6379}\" ;;",
+  "*) app_pw='' ;;",
+  "esac",
+  "unset app_url",
+  "case \"$$app_pw\" in",
+  "''|*[!0-9a-f]*) pw_ok=0 ;;",
+  "*) pw_ok=1 ;;",
+  "esac",
+  "if [ \"$$pw_ok\" != 1 ] || [ \"$${#app_pw}\" -lt 32 ]; then",
+  "echo 'rab-redis: REFUSED - REDIS_URL must be exactly redis://crewflow:<password>@rab-redis:6379 with a password of 32+ lower-case hex characters (openssl rand -hex 32). Value not shown. Nothing was started.' >&2",
+  "exit 64",
+  "fi",
+  "app_hash=\"$$(printf '%s' \"$$app_pw\" | sha256sum | cut -c1-64)\"",
+  "unset app_pw pw_ok",
+  "case \"$$app_hash\" in",
+  "''|*[!0-9a-f]*|e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855) app_ok=0 ;;",
+  "*) app_ok=1 ;;",
+  "esac",
+  "if [ \"$$app_ok\" != 1 ] || [ \"$${#app_hash}\" -ne 64 ]; then",
+  "echo 'rab-redis: REFUSED - could not hash the REDIS_URL password. Nothing was started.' >&2",
+  "exit 70",
+  "fi",
+  "default_hash=\"$$(head -c 32 /dev/urandom | sha256sum | cut -c1-64)\"",
+  "case \"$$default_hash\" in",
+  "''|*[!0-9a-f]*|e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855) default_ok=0 ;;",
+  "*) default_ok=1 ;;",
+  "esac",
+  "if [ \"$$default_ok\" != 1 ] || [ \"$${#default_hash}\" -ne 64 ] || [ \"$$default_hash\" = \"$$app_hash\" ]; then",
+  "echo 'rab-redis: REFUSED - could not make the default user hash. Nothing was started.' >&2",
+  "exit 70",
+  "fi",
+  "for arg do",
+  "shift",
+  "case \"$$arg\" in",
+  "'#@default-hash@') arg=\"#$$default_hash\" ;;",
+  "'#@app-hash@') arg=\"#$$app_hash\" ;;",
+  "esac",
+  "set -- \"$$@\" \"$$arg\"",
+  "done",
+  "unset app_hash default_hash app_ok default_ok",
+  "exec docker-entrypoint.sh \"$$@\"",
+]);
+const redisScriptLines = (script) => String(script ?? '').split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
+const PRODUCTION_REDIS_URL = /^\$\{REDIS_URL:\?[^}]+\}$/;
+const RETIRED_REDIS_KEYS = /\$\{CREWFLOW_REDIS_PASSWORD(_SHA256)?[:}?-]/;
 function productionRedisAclProblems(model, label) {
   const problems = [];
   const p = (msg) => problems.push(`${label}: rab-redis: ${msg}`);
@@ -396,7 +458,7 @@ function productionRedisAclProblems(model, label) {
     lines.push(['user', ...filled].join(' '));
   }
   if (seen.default !== 1) p(`user default: must carry the placeholder ${REDIS_PLACEHOLDERS.default} exactly once (the per-start random hash)`);
-  if (seen.crewflow !== 1) p(`user crewflow: must carry the placeholder ${REDIS_PLACEHOLDERS.crewflow} exactly once (CREWFLOW_REDIS_PASSWORD_SHA256)`);
+  if (seen.crewflow !== 1) p(`user crewflow: must carry the placeholder ${REDIS_PLACEHOLDERS.crewflow} exactly once (made from the password in REDIS_URL)`);
   if (!lines.some((l) => /^user healthcheck\s/.test(l))) p('user healthcheck: missing (the PING-only health check user)');
   // Lazy: verify-digitalocean.cjs is only needed for this production check.
   const { lintRedisAcl } = require('../digitalocean/verify-digitalocean.cjs');
@@ -406,15 +468,25 @@ function productionRedisAclProblems(model, label) {
   const scriptLines = String(ep[2] ?? '').split(/\r?\n/).map((l) => l.trim());
   if (ep.length !== 4 || ep[0] !== '/bin/sh' || ep[1] !== '-c' || ep[3] !== 'rab-redis') p('entrypoint must be ["/bin/sh", "-c", <the ACL script>, "rab-redis"]');
   for (const line of REDIS_ENTRYPOINT_LINES) if (!scriptLines.includes(line)) p(`entrypoint script is missing the line: ${line}`);
-  // Environment: the hash (required), the health check's non-secret REDISCLI_AUTH, never the plain password.
+  const actual = redisScriptLines(ep[2]);
+  if (JSON.stringify(actual) !== JSON.stringify(REDIS_ENTRYPOINT_SCRIPT)) {
+    const at = actual.findIndex((l, i) => l !== REDIS_ENTRYPOINT_SCRIPT[i]);
+    p(`entrypoint script differs from the reviewed script (first difference at line ${at < 0 ? REDIS_ENTRYPOINT_SCRIPT.length + 1 : at + 1} of ${REDIS_ENTRYPOINT_SCRIPT.length}; no line may be added, removed or reordered)`);
+  }
+  // Environment (H52): REDIS_URL (required, the app's own expression) and the health check's non-secret REDISCLI_AUTH, nothing else.
   const env = envOfService(s);
-  if (!/^\$\{CREWFLOW_REDIS_PASSWORD_SHA256:\?[^}]+\}$/.test(String(env.CREWFLOW_REDIS_PASSWORD_SHA256 ?? ''))) p('environment CREWFLOW_REDIS_PASSWORD_SHA256 must be ${CREWFLOW_REDIS_PASSWORD_SHA256:?<message>} (required)');
+  const redisUrl = String(env.REDIS_URL ?? '');
+  if (!PRODUCTION_REDIS_URL.test(redisUrl)) p('environment REDIS_URL must be ${REDIS_URL:?<message>} (required; the crewflow ACL hash is made from its password)');
   if (env.REDISCLI_AUTH !== 'healthcheck') p('environment REDISCLI_AUTH must be "healthcheck" (the PING-only user; never the app password)');
-  for (const [k, v] of Object.entries(env)) if (/\$\{CREWFLOW_REDIS_PASSWORD[:}]/.test(String(v))) p(`environment ${k} carries CREWFLOW_REDIS_PASSWORD (the plain password never enters the Redis container; it gets the SHA-256 only)`);
+  for (const k of Object.keys(env)) if (k !== 'REDIS_URL' && k !== 'REDISCLI_AUTH') p(`environment ${k}: rab-redis receives only REDIS_URL and REDISCLI_AUTH`);
   if (!/--user healthcheck\b/.test(asText(s.healthcheck?.test))) p('healthcheck must run redis-cli --user healthcheck (PING-only, through REDISCLI_AUTH)');
   for (const name of ['rab-api', 'rab-worker']) {
     const url = String(envOfService(services[name]).REDIS_URL ?? '');
-    if (!PRODUCTION_REDIS_URL.test(url)) problems.push(`${label}: ${name}: REDIS_URL must be redis://crewflow:\${CREWFLOW_REDIS_PASSWORD:?...}@rab-redis:6379 (the crewflow ACL user)`);
+    if (!PRODUCTION_REDIS_URL.test(url) || url !== redisUrl) problems.push(`${label}: ${name}: REDIS_URL must be the same required \${REDIS_URL:?...} rab-redis builds the crewflow ACL user from`);
+  }
+  // The retired keys (H52) never come back, on any service.
+  for (const [name, svc] of Object.entries(services)) {
+    for (const [k, v] of Object.entries(envOfService(svc))) if (/^CREWFLOW_REDIS_PASSWORD(_SHA256)?$/.test(k) || RETIRED_REDIS_KEYS.test(String(v))) problems.push(`${label}: ${name}: environment ${k} uses the retired CREWFLOW_REDIS_PASSWORD / _SHA256 (owner answer H52: REDIS_URL only)`);
   }
   return problems;
 }
