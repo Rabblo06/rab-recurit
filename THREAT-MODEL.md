@@ -15978,3 +15978,56 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   another session, the kept session, another user or organisation stays open; two sessions of one user; the heartbeat
   backstop unchanged); `realtime-kill.redis.spec.ts` against a real Redis (the revoked session closes within 1 s of the
   commit with a 60 s heartbeat, the other session stays open, a rolled-back revoke closes nothing).
+
+## 2026-12-26 — H83: 0.8.0 upgrades a 0.6.0 database over the never-published 0.7.0 (phased start; owner decision 26 Dec 18:20; branch feat/h83-upgrade-060-080; no SQL; changes the ORDER of data-moving upgrade steps and the migration runner)
+
+- **Why:** no 0.7.0 image was ever published (BUG-021), so the rule "0.8.0 upgrades only from a database that completed 0.7.0"
+  left no real install a path to 0.8.0. The owner chose option B: 0.8.0 accepts 0.6.0, and runs 0.7.0's steps itself.
+- **Threat 1 (skipped data movement):** a 0.6.0 database starts 0.8.0 and 0.7.0's HWS cutover (copying each workspace's
+  rows from the 23 core copies into its own schema) and workspace levels 23-27 (staff-profile workspace-required, shift-team
+  multi-role, attendance staff scope, attendance-correction insert-only, the payroll_run transition guard) never run. Staff,
+  attendance and payroll rows would stay readable through the shared core copies, and the database-level payroll and
+  attendance guards of levels 25-27 would be missing on the workspace copies. **Control:** `UNPUBLISHED_MINOR_RELEASES =
+  ['0.7.0']` (upgrade-version.ts) is the only way an upgrade-from list may name an older line, and only when EVERY minor in
+  between is listed there. `decideUpgradeStart` then returns `skipped = ['0.7.0']` while 0.7.0 is not complete (its last
+  instance step AND every READY workspace's last 0.7.0 workspace step), and the start is phased (below). A version of an
+  unpublished line can never be listed; a published minor in between still refuses (64).
+- **Threat 2 (wrong order):** 0.7.0's steps run after 0.8.0's migrations. `AttendanceBreaksReceipts1786723520000` adds
+  columns to the core copies, so the cutover's column-gap check would refuse every workspace for good (lead decision (e)).
+  **Control:** the phased start (locked-migration-runner.ts `phasedApply`, owner-login apply path only; any other path
+  refuses with nothing applied): (1) the pending migrations up to the newest migration of R284 (0.7.0's release-floor
+  manifest), then a proof that none at or below it is still pending; the boundary is proven before anything is applied to
+  be EXACTLY R284's set in this code (`releaseBoundaryProblems`: an older-timestamp migration added later, or a missing one,
+  refuses 64); (2) on the same locked session: `0.7.0_TypeOrmMigrations`, the HWS cutover, then ONLY 0.7.0's workspace steps
+  (`WorkspaceCommandRunner.throughVersion`: the registry is cut at 0.7.0, so the target level is 27), every row under
+  0.7.0's own step name with `executed_by_version = 0.8.0`; (3) the remaining migrations; (4) 0.8.0's own steps (levels 28+).
+- **Threat 3 (a half-done phase served or pushed past):** **Control:** a failed or deferred step in (2) refuses the start
+  (`MinorReleaseResumeFailedError`, exit 66) with (3) NOT applied, **also under `--force`** (a deliberate departure from the
+  patch-resume rule, which serves degraded under --force: here applying (3) would make the cutover impossible). The failing
+  step is recorded under its own name; `onApplyFailure` records nothing more. A workspace that fails a 0.7.0 step is blocked
+  (503, Worker paused) and the resolver cache epoch is bumped. The 0.7.0 pass never LIFTS a block (`keepBlocks`): only
+  0.8.0's own pass, after the remaining migrations, lifts one once the workspace matches 0.8.0's level. `afterApply` refuses
+  to run 0.8.0's steps unless (2) completed (fail closed).
+- **Threat 4 (resume):** a crash in any phase. **Control:** the decision is phased again on every start until 0.7.0 is
+  complete (0.6.0 completeness only moves forward): (1) applies only what is pending, (2) re-runs only steps whose latest
+  attempt is not completed (each step is safe to run twice, as before); once 0.7.0 is complete the start is ordinary. The
+  release floor accepts every resumed shape: R264 (new: the rab/v0.6.0 set, generated with `git ls-tree`, pinned by
+  sha256) plus a contiguous run; the published 0.6.0 image (main 0afc7651) is R264 plus the next migration of the chain.
+- **Threat 5 (a forged or impossible history):** a logbook with rows written by a 0.7.0 image while 0.7.0 is incomplete.
+  No such database can exist, and resuming it would mix two releases' orders. **Control:** refused 65 (nothing applied),
+  even under --force; recovery is the logbook backup. A 0.7.0-complete database (none exists) is an ordinary start.
+- **Unchanged:** no SQL text changes; the five enforcement layers, FORCE RLS, `crewflow_owner` as the only login, the
+  6-year audit / attendance / payroll records and every existing refusal stay as they are. Patch releases never phase (a
+  0.8.x patch on a database whose phased 0.8.0 start stopped inside 0.7.0's steps is refused 65 by the existing rule, since
+  0.8.0's migrations step is not completed; recovery: start 0.8.0 again). `--force` on a database that has NOT completed
+  0.6.0 is the existing ordinary forced start (it skips the check, not the order rule above, which needs 0.6.0 complete).
+  A migrations-only deploy-prepare run of 0.8.0 on a 0.6.0 database (no logbook hooks) applies every migration; the next
+  0.8.0 start is then phased with nothing pending and the cutover refuses on the column gap (66, fail closed, not served).
+- **Tests:** `upgrade-version.spec.ts`, `upgrade-version-check.spec.ts` (accepted 0.6.0; refused 0.5.0, an unpublished
+  version listed, a published minor in between, an empty or missing list, other 0.6.x; skipped only while incomplete; the
+  foreign-row refusal); `release-floor.spec.ts` (R264 = the tag set, by git when the tag is present and by sha256 always;
+  the published 265-migration ledger; every resumed shape up to R284; the boundary equals R284 and a wrong boundary refuses);
+  `upgrade-phased-start.spec.ts` (the exact order; crash-resume after phase 1, after a failed cutover, after a failed
+  workspace step; failure and deferral stop before the rest, also under --force; the real registries: cutover, 23-27, then
+  28); `phased-upgrade.integration.spec.ts` and upgrade-with-data U1-U5 / U7 / S7 (R254 -> published 0.6.0 -> NEW) for the
+  real databases.
