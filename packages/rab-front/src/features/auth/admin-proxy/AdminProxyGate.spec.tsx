@@ -153,6 +153,27 @@ describe('AdminProxyGate', () => {
     expect(broadcastLogout).toHaveBeenCalledTimes(1);
   });
 
+  it('Sign out, logout 401 "Session identity mismatch." (another tab holds a different live session): NOT signed out', async () => {
+    post.mockRejectedValue({
+      response: {
+        status: 401,
+        data: { message: 'Session identity mismatch.' },
+      },
+    });
+    const { location } = mount();
+    act(() => notifyIfAdminProxyRequired(proxy403));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+
+    expect(await screen.findByRole('status')).toHaveTextContent(
+      "We couldn't finish signing you out here.",
+    );
+    expect(location.replace).not.toHaveBeenCalled();
+    expect(
+      screen.getByText('Open the admin console through your access gateway'),
+    ).toBeInTheDocument();
+  });
+
   it.each([
     ['a network failure', new Error('Network Error')],
     ['a 5xx', { response: { status: 502, data: {} } }],

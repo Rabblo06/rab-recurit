@@ -19,6 +19,17 @@ installAdminProxyWatcher(api);
 // The session bootstrap's raw `/auth/me` read bypasses `api`'s interceptors; it reports here too.
 observeIdentityErrors(notifyIfAdminProxyRequired);
 
+/** The fencing 401 (another tab's different live session), as `resolveCookieIdentity` reads it. */
+function isIdentityMismatch(error: unknown): boolean {
+  const message = (
+    error as { response?: { data?: { message?: unknown } } } | null
+  )?.response?.data?.message;
+  return (
+    typeof message === 'string' &&
+    message.trim() === 'Session identity mismatch.'
+  );
+}
+
 /** Injectable for tests (jsdom's `location.replace` cannot be spied on). */
 export interface ProxyGateLocation {
   replace: (url: string) => void;
@@ -33,7 +44,7 @@ const browserLocation: ProxyGateLocation = {
  * means signing out.
  *
  * Sign out relies on tw-be #509 exempting `POST /auth/logout` from the proxy check (merge order). A 204, or a 401
- * (no session left to end), is signed out: local state cleared, then `/login`. Any other failure (the logout refused,
+ * (no session left to end; not the fencing "Session identity mismatch."), is signed out: local state cleared, then `/login`. Any other failure (the logout refused,
  * a network error, a 5xx) clears local state too, and the message stays with a line saying the sign-out could not
  * finish here. There is no reload on that path, so nothing can loop.
  */
@@ -58,8 +69,10 @@ export default function AdminProxyGate({
       await withAuthLock(() => api.post('/auth/logout'));
       loggedOut = true;
     } catch (error) {
-      // A 401 means there is no session left to end (another tab signed out, or it expired): signed out.
-      loggedOut = getApiErrorStatus(error) === 401;
+      // A 401 means there is no session left to end (another tab signed out, or it expired): signed out. Except
+      // "Session identity mismatch.": another tab is signed in with a DIFFERENT live session, so this is not signed out.
+      loggedOut =
+        getApiErrorStatus(error) === 401 && !isIdentityMismatch(error);
     }
     markUnauthenticated();
     broadcastLogout();

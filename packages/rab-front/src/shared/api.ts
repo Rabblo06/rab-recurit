@@ -445,11 +445,11 @@ api.interceptors.response.use(
   },
   async (error) => {
     const original = error.config;
-    // BUG-030 (security review of #510): a cookie session's logout answered 401 means the session is already over.
-    // Callers send it inside withAuthLock, so the identity re-check below would request the same Web Lock again from
-    // inside it (refreshAccessToken) and hang every login, logout and refresh in this origin. A legacy bearer tab
-    // (an access token in memory) keeps its refresh-and-replay.
-    if (error.response?.status === 401 && original?.url === '/auth/logout' && !getAccessToken()) return Promise.reject(error);
+    // BUG-030 (security review of #510): a logout answered 401 is never re-checked or replayed. Callers send it inside
+    // withAuthLock, so the identity re-check below would request the same Web Lock again from inside it
+    // (refreshAccessToken) and hang every login, logout and refresh in this origin, for a cookie tab and a legacy
+    // bearer tab alike (that replay never completed).
+    if (error.response?.status === 401 && original?.url === '/auth/logout') return Promise.reject(error);
     if (error.response?.status === 401 && original && !original._retried && !isUnauthenticatedAuthRoute(original.url)) {
       original._retried = true;
       const capturedUserId: string | null = original.__identity?.userId ?? null;

@@ -11,6 +11,7 @@ import {
 } from '../../../shared/api';
 import {
   getAccessToken,
+  markAuthenticated,
   markUnauthenticated,
 } from '../../../shared/lib/auth-session';
 import AdminProxyGate from './AdminProxyGate';
@@ -185,6 +186,28 @@ describe('BUG-030: a logout 401 inside the auth lock never re-enters the lock', 
     expect(
       sent.filter((s) => s.request === 'POST /auth/refresh' && s.whileLockHeld),
     ).toEqual([]);
+    expect(sent.map((s) => s.request)).toEqual(['POST /auth/logout']);
+    await expect(
+      settlesWithin(
+        withAuthLock(async () => 'next'),
+        1_000,
+      ),
+    ).resolves.toBe('settled');
+  });
+
+  it('a legacy bearer tab (an access token in memory): the logout 401 settles too, and the next lock holder runs', async () => {
+    installLocks();
+    markAuthenticated('legacy-access-token');
+    expect(getAccessToken()).toBe('legacy-access-token');
+    reply = (path) =>
+      path === '/auth/logout' || path === '/auth/me' || path === '/auth/refresh'
+        ? MISSING
+        : { status: 200, data: {} };
+
+    const logout = withAuthLock(() => api.post('/auth/logout'));
+    await expect(settlesWithin(logout, 1_000)).resolves.toBe('settled');
+    await expect(logout).rejects.toMatchObject({ response: { status: 401 } });
+
     expect(sent.map((s) => s.request)).toEqual(['POST /auth/logout']);
     await expect(
       settlesWithin(
