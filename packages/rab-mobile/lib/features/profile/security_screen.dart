@@ -105,7 +105,7 @@ class _SecurityScreenState extends State<SecurityScreen> {
       ),
     );
     if (outcome == TurnOffOutcome.signedOut) {
-      await auth.logout();
+      await auth.endSessionEndedByServer();
       return;
     }
     if (mounted) await _load(announceChange: true);
@@ -382,7 +382,7 @@ class _TwoFactorCard extends StatelessWidget {
           // Owner H67 (2a): "Turn off" stays while enforced; it signs out.
           if (status.enforced)
             const SecurityNotice(
-              'Your organisation requires two-factor authentication for your account. Turning it off signs you out everywhere.',
+              'Your organisation requires two-factor authentication for your account. If you turn it off, you’ll be signed out on all devices.',
             ),
           // One section: the link's 48px hit area already holds the gap.
           Column(

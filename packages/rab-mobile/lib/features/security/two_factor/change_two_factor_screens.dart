@@ -43,12 +43,12 @@ class TurnOffTwoFactorScreen extends StatelessWidget {
     glyph: SecurityGlyph.lock,
     title: 'Turn off two-factor authentication?',
     body: enforced
-        ? 'Your organisation requires two-factor authentication. Turning it off signs you out everywhere, and you’ll set it up again at your next sign-in.'
+        ? 'Your organisation requires two-factor authentication, so you’ll set it up again at your next sign-in.'
         : hasPassword
         ? 'Your password will be the only step needed to sign in.'
         : 'Google or Microsoft will be the only step needed to sign in.',
     warning: enforced
-        ? 'Your authenticator and recovery codes will stop working, and you’ll be signed out on every device, this one included.'
+        ? 'Your authenticator and recovery codes will stop working. You’ll be signed out on all devices.'
         : 'Your authenticator and recovery codes will stop working.',
     actionLabel: 'Turn off 2FA',
     actionKind: SecurityButtonKind.danger,

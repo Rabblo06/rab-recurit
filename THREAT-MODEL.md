@@ -15984,7 +15984,8 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **Surface:** `packages/rab-mobile/lib/features/security/two_factor/two_factor_api.dart` (`disable` returns the server's
   `signedOut`), `two_factor/change_two_factor_screens.dart` (warning; pops `TurnOffOutcome`) and
   `lib/features/profile/security_screen.dart` ("Turn off 2FA" no longer hidden while enforced; on `signedOut` the app
-  calls `AuthProvider.logout()` instead of re-reading the status). The server side (revoke every session, this one
+  calls the new `AuthProvider.endSessionEndedByServer()` instead of re-reading the status; the enforced card and the
+  warning say "You’ll be signed out on all devices." before the member confirms). The server side (revoke every session, this one
   included; 200 `{ signedOut: true }`) is tw-be's. Same contract and reasoning as the web entry for tw-fe/h67-turn-off-web.
 - **Twenty reference:** `twenty-front/src/modules/settings/two-factor-authentication/components/DeleteTwoFactorAuthenticationMethod.tsx:76-77`,
   `:103-110`. Crewflow is stricter: the server, not only the client, ends every session.
@@ -15993,12 +15994,16 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
     sign-in answers 409 `enroll` (in-app set-up from #501, or "update the app" on an older build via `mfa-enrol`).
   - *A stale cached status:* the outcome follows the server's answer only; a literal `true` signs out, a 204 keeps the
     session. A revoked session the app failed to notice still ends on its next 401 (refresh refused → session expired).
-  - *`logout()` after the server already revoked:* it clears the stored tokens locally and makes a best-effort
-    `/auth/logout` with the already-revoked refresh token (harmless; refused or a no-op). No token is kept.
+  - *Signing out after the server already revoked:* `endSessionEndedByServer()` sends nothing (no `/auth/logout`: the
+    refresh token family is already revoked). It moves the session generation on, so late responses are dropped, and
+    clears the stored tokens and session user id. The remembered account stays, as after a normal sign-out; it is not
+    shown as an expired session. No token is kept.
   - *An older server's 403 `MFA_REQUIRED_BY_POLICY`, a wrong code or a wrong password:* shown on the screen; never a
     sign-out.
 - **Tests:** `test/account_security_test.dart`: the enforced card offers "Turn off 2FA" with the organisation notice;
   the warning before any request; `{signedOut: true}` → unauthenticated, user cleared, no status re-read, no "is off"
   snack; a 204 while enforced keeps the session; `{signedOut: "true"}` keeps it; `{signedOut: true}` with a non-enforced
-  cached status still signs out; a wrong code and the older refusal never sign out. Locally 120/120 in
-  `account_security_test.dart` + `account_security_golden_test.dart`; `flutter analyze` clean on the changed files.
+  cached status still signs out; a wrong code and the older refusal never sign out. `test/biometric_logout_test.dart`: a session the server
+  already ended is dropped with no request at all (no `/auth/logout`), tokens and session user id gone, remembered
+  account kept. Locally 70/70 in `account_security_test.dart` + `biometric_logout_test.dart`; `flutter analyze` clean
+  on the changed files.

@@ -682,7 +682,7 @@ void main() {
         expect(text('Turn off 2FA'), findsOneWidget);
         expect(
           text(
-            'Your organisation requires two-factor authentication for your account. Turning it off signs you out everywhere.',
+            'Your organisation requires two-factor authentication for your account. If you turn it off, you’ll be signed out on all devices.',
           ),
           findsOneWidget,
         );
@@ -1037,7 +1037,7 @@ void main() {
 
     group('while the organisation requires two-factor (owner H67 (2a))', () {
       const enforcedWarning =
-          'Your organisation requires two-factor authentication. Turning it off signs you out everywhere, and you’ll set it up again at your next sign-in.';
+          'Your organisation requires two-factor authentication, so you’ll set it up again at your next sign-in.';
 
       MockClient disableClient(
         http.Response Function(Map<String, dynamic> body) disable, {
@@ -1107,7 +1107,7 @@ void main() {
           expect(text(enforcedWarning), findsOneWidget);
           expect(
             text(
-              'Your authenticator and recovery codes will stop working, and you’ll be signed out on every device, this one included.',
+              'Your authenticator and recovery codes will stop working. You’ll be signed out on all devices.',
             ),
             findsOneWidget,
           );
