@@ -13,7 +13,7 @@ import '../storage/secure_storage.dart';
 /// 409 CLIENT_UPDATE_REQUIRED instead of a challenge it could not finish. Client-asserted and never a credential: it can
 /// only enable the challenge path, never skip it.
 const kClientCapabilitiesHeader = 'X-Client-Capabilities';
-const kClientCapabilities = 'mfa-verify';
+const kClientCapabilities = 'mfa-verify,mfa-enrol';
 
 /// Marks an automatic request (polling, the refresh on returning from the background, realtime-driven reads). The
 /// server still fully authenticates it but does not slide the session's idle window, so an unattended open app cannot
