@@ -46,11 +46,23 @@
  * run on a schema whose .0 migrations are not all applied, and the patch can only apply them together with its own. Two documented exceptions run the .0's
  * commands AFTER every migration (afterApply): a start with no instance row yet (fresh install, or an unchecked local / test
  * history: nothing of the .0 has run) and that --force start (logged as a WARNING).
+ * H83 PHASED START (owner decision 2026-12-26 18:20; upgrade-version.ts UNPUBLISHED_MINOR_RELEASES): a minor release whose
+ * accepted previous version is on an OLDER line (0.8.0 from 0.6.0) skips a minor that was never published (0.7.0). When that
+ * minor is not complete, the start runs it itself, in its own order, on the locked session (locked-migration-runner.ts
+ * phasedApply): (1) the pending migrations up to the newest of the minor's release-floor manifest (R284), proven to be exactly
+ * that set; (2) betweenPhases: the minor's instance steps (its migrations step completed, then the HWS cutover) and its
+ * workspace steps only (levels 23-27; WorkspaceCommandRunner throughVersion, blocks kept), all under the minor's own step
+ * names with executed_by_version = this code; (3) the remaining migrations; (4) afterApply as usual (this code's own steps,
+ * levels 28+). A failed or deferred step in (2) refuses the start (MinorReleaseResumeFailedError, 66) with (3) NOT applied,
+ * also under --force: the cutover's column-gap check cannot pass once (3) added columns to the core copies (lead decision
+ * (e)). Every phase resumes after a crash: the next start is phased again until the minor is complete (then it is ordinary).
+ * A row executed by the skipped minor's own release (a database it ran on; none exists) refuses 65 while it is incomplete.
  * The workspace pass walks each workspace's sequence from its cursor, so a failed .0 WORKSPACE step runs again the same way
  * (that workspace stays blocked until it passes). Every command must be safe to run twice (upgrade-command.ts /
  * workspace-upgrade-command.ts).
  */
-import type { LedgerAttribution } from '../../../database/typeorm/scripts/migrate/owner-login/release-floor';
+import type { LedgerAttribution, ReleaseManifest } from '../../../database/typeorm/scripts/migrate/owner-login/release-floor';
+import { RELEASE_MANIFESTS, releaseBoundaryOf, releaseBoundaryProblems } from '../../../database/typeorm/scripts/migrate/owner-login/release-floor';
 import { UpgradeCommand, UpgradeCommandHost, UpgradeCommandResult } from './upgrade-commands/upgrade-command';
 import { createUpgradeCommandHost } from './upgrade-command-host';
 import { isOrganisationCommand } from './upgrade-commands/organisation-upgrade-command';
@@ -99,12 +111,15 @@ import {
 import { decideUpgradeStart, UpgradeStartDecision, UpgradeVersionTooOldError, versionsToCheck } from './upgrade-version-check';
 import {
   ADOPTION_RELEASE_VERSION,
+  AppVersionError,
   compareVersions,
   CREWFLOW_PREVIOUS_VERSIONS,
   CREWFLOW_UPGRADE_FROM_VERSIONS,
+  defaultUnpublishedMinorReleases,
   isPatchRelease,
   isVersion as isVersionOf,
   minorReleaseOf,
+  UNPUBLISHED_MINOR_RELEASE_MANIFESTS,
   UpgradeFromVersions,
 } from './upgrade-version';
 import { cursorHasCompleted, listReadyWorkspaces, WorkspaceCommandRunner, WorkspaceOutcome, WorkspaceRunOptions } from './workspace-command-runner';
@@ -155,6 +170,17 @@ export interface UpgradeRunReport {
    * the step stays incomplete and runs again at the next start (upgrade-command.ts UpgradeCommandResult).
    */
   deferred: string[];
+  /**
+   * H83: the phased start of this run (null: an ordinary start). `minor` = the never-published minor release whose steps ran
+   * between this start's migrations; `between` = how far that got ('done', or the step that stopped the start).
+   */
+  phased: {
+    minor: string;
+    manifest: string;
+    upToTimestamp: number;
+    between: 'pending' | 'done' | 'stopped';
+    workspaces: { total: number; upgraded: number; failures: number; blocked: string[] } | null;
+  } | null;
   /** Part D: the workspace pass (null when it did not run). Workspace ids and step names only, never a message. */
   workspaces: {
     total: number;
@@ -187,6 +213,14 @@ export interface UpgradeRunOptions {
   host?: UpgradeCommandHost;
   /** Part C3 (review L-4): bumps the resolver cache epoch on demand (migrate-on-start; throws when it cannot). */
   flushBlockCache?: () => Promise<void>;
+  /**
+   * H83: the never-published minor releases (default UNPUBLISHED_MINOR_RELEASES with the shipped upgrade-from lists; none
+   * when `upgradeFrom` is supplied, a test's own release history, unless given here).
+   */
+  unpublishedMinorReleases?: readonly string[];
+  /** H83 test seams: the manifest id of each unpublished minor (default UNPUBLISHED_MINOR_RELEASE_MANIFESTS) and the manifests. */
+  unpublishedManifests?: Readonly<Record<string, string>>;
+  releaseManifests?: readonly ReleaseManifest[];
 }
 
 /** One upgrade run's state, shared by the runner hooks. */
@@ -206,9 +240,14 @@ export class UpgradeRun {
   private migrationsOnlyFresh = false;
   /** §75 extension: organisation command steps that ran their full pass this start (their held-back retry waits for the next). */
   private readonly organisationStepsRun = new Set<string>();
+  /**
+   * H83: the phased start decided in beforeApply (the decision's `skipped`): the never-published minor whose steps run
+   * between this start's migrations, the boundary its manifest gives, and whether they ran ('done') this start.
+   */
+  private phased: { minor: string; manifest: string; upToTimestamp: number; last: string; state: 'pending' | 'done' | 'stopped' } | null = null;
 
   constructor(private readonly options: UpgradeRunOptions) {
-    this.report = { codeVersion: options.codeVersion, forced: options.force, decision: null, adoptedFrom: null, recorded: [], commandFailure: null, organisations: [], commandBlockChanged: false, deferred: [], workspaces: null };
+    this.report = { codeVersion: options.codeVersion, forced: options.force, decision: null, adoptedFrom: null, recorded: [], commandFailure: null, organisations: [], commandBlockChanged: false, deferred: [], phased: null, workspaces: null };
   }
 
   private get registry() {
@@ -225,6 +264,10 @@ export class UpgradeRun {
 
   private get upgradeFrom(): UpgradeFromVersions {
     return this.options.upgradeFrom ?? CREWFLOW_UPGRADE_FROM_VERSIONS;
+  }
+
+  private get unpublished(): readonly string[] {
+    return this.options.unpublishedMinorReleases ?? defaultUnpublishedMinorReleases(this.upgradeFrom);
   }
 
   private get versions(): string[] {
@@ -274,6 +317,8 @@ export class UpgradeRun {
       chainCurrent?: boolean;
       /** The migrations this start will apply (the locked runner's pendingBefore). Default none. */
       pendingMigrations?: readonly string[];
+      /** H83: this code's migration chain (the loaded migrations); needed to prove a phased start's boundary. */
+      code?: readonly string[];
     },
   ): Promise<UpgradeStartDecision> {
     const { codeVersion, force, log } = this.options;
@@ -284,22 +329,23 @@ export class UpgradeRun {
     // M-1: versionsToCheck also lists the minor release of an accepted previous patch; its workspace half is read below and
     // decideUpgradeStart folds it into the patch's entry (effectiveComplete).
     const ledgerExists = await upgradeLedgerExists(session.query);
-    const toCheck = versionsToCheck(codeVersion, this.previousVersions, this.upgradeFrom);
+    const toCheck = versionsToCheck(codeVersion, this.previousVersions, this.upgradeFrom, this.unpublished);
     const minor = isPatchRelease(codeVersion) ? minorReleaseOf(codeVersion) : null;
     const facts = ledgerExists
       ? await withUpgradeScope(session, 'status', async (q) => {
           const instance = await hasInstanceRows(q);
           const complete: Record<string, boolean> = {};
           for (const v of toCheck) complete[v] = await isLastAttemptCompleted(q, { name: lastInstanceStepOfVersion(v, this.registry), workspaceId: null });
-          const newer = (await instanceVersions(q)).filter((v) => compareVersions(v, codeVersion) > 0);
+          const rowVersions = await instanceVersions(q);
+          const newer = rowVersions.filter((v) => compareVersions(v, codeVersion) > 0);
           const started = await versionStartedUnforced(q, codeVersion);
           // Review O3 of #240: the .0 counts as started when an unforced, non-initial instance row was executed by the .0 OR by
           // an earlier patch of its line (a fresh 0.7.1 whose 0.7.0 retry failed wrote rows as 0.7.1 only).
           const minorStarted =
             minor !== null && (await unforcedInstanceVersions(q)).some((v) => isVersionOf(v) && minorReleaseOf(v) === minor && compareVersions(v, codeVersion) < 0);
-          return { instance, complete, newer, started, minorStarted };
+          return { instance, complete, newer, started, minorStarted, rowVersions };
         })
-      : { instance: false, complete: {} as Record<string, boolean>, newer: [] as string[], started: false, minorStarted: false };
+      : { instance: false, complete: {} as Record<string, boolean>, newer: [] as string[], started: false, minorStarted: false, rowVersions: [] as string[] };
     let minorReleaseResumable = false;
     if (ledgerExists) {
       const ws = await this.workspacesComplete(session, this.previousOnly(toCheck));
@@ -330,6 +376,8 @@ export class UpgradeRun {
     const decision = decideUpgradeStart({
       previousVersions: this.previousVersions,
       upgradeFrom: this.upgradeFrom,
+      unpublishedMinorReleases: this.unpublished,
+      instanceRowVersions: facts.rowVersions,
       minorReleaseResumable,
       codeVersion,
       fresh,
@@ -346,6 +394,11 @@ export class UpgradeRun {
     this.report.decision = decision.kind;
     if (decision.kind === 'adopt') this.report.adoptedFrom = decision.initialVersion;
     log(`upgrade check (${codeVersion}${force ? ', --force' : ''}): ${decision.kind}: ${decision.reason}`);
+    // H83: a phased start (the decision skips a never-published minor that is not complete). Its boundary is proven against
+    // this code's chain now, before anything is applied (AppVersionError, config 64, on any mismatch).
+    this.phased = null;
+    const skipped = decision.kind === 'continue' ? (decision.skipped ?? []) : [];
+    if (skipped.length) this.decidePhased(skipped, input.code);
     // FRESH-INSTALL REPLAY RULE (lead ruling on #353, 2026-12-08). A start with no instance row in core.upgrade_migration,
     // whose code has instance commands in an earlier release, replays those earlier releases' instance commands (in release
     // order, before the code version's own, each recorded under its own step name exactly as runInstanceSteps records it) ONLY
@@ -384,7 +437,8 @@ export class UpgradeRun {
       // Review F1 of ff7342076: other instance rows exist. An earlier release with no row of its migrations step while this
       // code's own migrations step was attempted but never completed is an interrupted fresh install this rule cannot prove.
       const withoutRow: string[] = [];
-      for (const v of replay) {
+      // H83: a minor this phased start runs itself is not owed by the fresh-install replay (its steps run between the migrations).
+      for (const v of replay.filter((x) => !skipped.includes(x))) {
         if ((await withUpgradeScope(session, 'status', (q) => lastInstanceAttemptExecutedBy(q, migrationsStepName(v)))) === null) withoutRow.push(v);
       }
       // Review R3 (lead ruling): refused only where proof (2) holds BEFORE the migrations (a genuinely fresh or interrupted
@@ -430,6 +484,87 @@ export class UpgradeRun {
       await this.resumeMinorBeforeMigrations(session, minor, input.pendingMigrations ?? []);
     }
     return decision;
+  }
+
+  /**
+   * H83: records the phased start. Exactly one skipped minor is supported (a reviewed shape; more refuses, config 64). Its
+   * manifest (UNPUBLISHED_MINOR_RELEASE_MANIFESTS) gives the boundary, and this code's chain at or below it must be exactly
+   * that manifest's set (release-floor.ts releaseBoundaryProblems), so the steps between run on the schema they were built for.
+   */
+  private decidePhased(skipped: readonly string[], code: readonly string[] | undefined): void {
+    const { codeVersion, log } = this.options;
+    if (skipped.length !== 1) throw new AppVersionError(`upgrade ${codeVersion}: skipping ${skipped.join(', ')}: a phased start supports exactly one never-published minor release. Refusing.`);
+    const minor = skipped[0]!;
+    const manifests = this.options.unpublishedManifests ?? UNPUBLISHED_MINOR_RELEASE_MANIFESTS;
+    const manifest = Object.prototype.hasOwnProperty.call(manifests, minor) ? manifests[minor] : undefined;
+    if (!manifest) throw new AppVersionError(`upgrade ${codeVersion}: the never-published ${minor} has no release-floor manifest (UNPUBLISHED_MINOR_RELEASE_MANIFESTS). Refusing.`);
+    if (!code || !code.length) throw new AppVersionError(`upgrade ${codeVersion}: a phased start over ${minor} needs this code's migration chain to prove its boundary. Refusing.`);
+    const releases = this.options.releaseManifests ?? RELEASE_MANIFESTS;
+    const problems = releaseBoundaryProblems(manifest, code, releases);
+    if (problems.length) throw new AppVersionError(`upgrade ${codeVersion}: ${minor}'s manifest ${manifest} is not a usable boundary for this code (${problems.slice(0, 3).join('; ')}). Refusing.`);
+    const { upToTimestamp, last } = releaseBoundaryOf(manifest, code, releases);
+    this.phased = { minor, manifest, upToTimestamp, last, state: 'pending' };
+    this.report.phased = { minor, manifest, upToTimestamp, between: 'pending', workspaces: null };
+    log(
+      `upgrade ${codeVersion}: phased start over the never-published ${minor}: migrations up to ${last} (${manifest}), then ${minor}'s instance and workspace steps under their own names, then the remaining migrations, then ${codeVersion}'s own steps`,
+    );
+  }
+
+  /** H83: the phased start's boundary (the locked runner's phasedApply), or null for an ordinary start. */
+  phasedBoundary(): number | null {
+    return this.phased?.state === 'pending' ? this.phased.upToTimestamp : null;
+  }
+
+  /**
+   * H83, step (2) of a phased start, on the locked session after every migration up to the boundary is applied and before
+   * any later one: the skipped minor's instance steps (its migrations step recorded completed, executed_by = this code, then
+   * each incomplete command: the HWS cutover), then its WORKSPACE steps only (levels 22-27 for 0.7.0; the workspace runner's
+   * throughVersion filter, blocks kept for the code's own pass to lift). A command or workspace step that fails or defers
+   * stops the start here: MinorReleaseResumeFailedError (66), the later migrations NOT applied, also under --force, because
+   * the cutover cannot run after them (its column-gap check, lead decision (e)). The next start resumes at the first step
+   * whose latest attempt is not completed.
+   */
+  async betweenPhases(session: UpgradeSession): Promise<void> {
+    const { codeVersion, log } = this.options;
+    const p = this.phased;
+    if (!p || p.state !== 'pending') throw new Error('upgrade run: betweenPhases without a pending phased start');
+    log(`upgrade ${codeVersion}: phased start: every migration up to ${p.last} is applied; running ${p.minor}'s steps before the remaining migrations`);
+    const ok = await this.runInstanceSteps(session, p.minor);
+    if (!ok) {
+      p.state = 'stopped';
+      this.report.phased!.between = 'stopped';
+      const failed = this.report.commandFailure;
+      const deferral = !failed && this.lastDeferral ? this.lastDeferral : null;
+      const attempt = failed ? (this.report.recorded.filter((r) => r.name === failed.name && r.status === 'failed').slice(-1)[0]?.attempt ?? null) : null;
+      const step = failed?.name ?? deferral?.name ?? p.minor;
+      throw new MinorReleaseResumeFailedError(
+        `${step} ${deferral ? `was deferred (${deferral.reason})` : `failed (attempt ${attempt ?? '?'}, recorded)`} while ${codeVersion} ran the never-published ${p.minor}'s steps; the migrations after ${p.last} were NOT applied${this.options.force ? ' (also under --force: the cutover cannot run after them)' : ''}. Fix the cause and start ${codeVersion} again: it resumes at this step.`,
+        step,
+        attempt,
+        deferral !== null,
+      );
+    }
+    const pass = await this.workspacePass(session, p.minor);
+    this.report.phased!.workspaces = {
+      total: pass.outcomes.length,
+      upgraded: pass.outcomes.filter((o) => o.completed.length > 0).length,
+      failures: pass.failures.length,
+      blocked: pass.outcomes.filter((o) => o.blocked).map((o) => o.workspaceId),
+    };
+    if (pass.blockChanged && this.options.flushBlockCache) await this.options.flushBlockCache();
+    const first = pass.failures[0];
+    if (first) {
+      p.state = 'stopped';
+      this.report.phased!.between = 'stopped';
+      throw new MinorReleaseResumeFailedError(
+        `${pass.failures.length} workspace(s) did not complete ${p.minor}'s workspace steps (first: ${first.workspaceId} at ${first.step ?? 'its cursor'}, ${first.errorClass ?? 'refused'}); the migrations after ${p.last} were NOT applied. The next ${codeVersion} start retries them.`,
+        first.step ?? `${p.minor}_WorkspaceRun`,
+        first.attempt ?? null,
+      );
+    }
+    p.state = 'done';
+    this.report.phased!.between = 'done';
+    log(`upgrade ${codeVersion}: phased start: ${p.minor}'s steps are complete; applying the remaining migrations`);
   }
 
   /**
@@ -588,6 +723,8 @@ export class UpgradeRun {
     // beforeApply, before the migrations, unless this is a fresh install or a --force start whose .0 migrations step was
     // incomplete; see the header), then its own migrations step. A failed command stops the start (warn and serve).
     if (this.minorResumed === 'failed') return;
+    // H83: a phased start reaches afterApply only after betweenPhases completed (fail closed otherwise).
+    if (this.phased && this.phased.state !== 'done') throw new Error(`upgrade run: ${this.phased.minor}'s steps did not complete before ${codeVersion}'s own steps`);
     let earlier: string[] = [];
     if (this.freshReplay) {
       // The fresh-install replay rule, (2)'s AFTER half: still provably empty after this start's migrations.
@@ -719,20 +856,30 @@ export class UpgradeRun {
     }
   }
 
-  /** Part D: adoption (adoption release) + the code version's workspace commands, per workspace. Never throws for one workspace. */
-  private async runWorkspacePass(session: UpgradeSession): Promise<void> {
+  /**
+   * One workspace pass. `throughVersion` (H83 phased start): only the workspace steps of versions up to it, the structure
+   * level that version reaches as the target, no adoption, and blocks kept (the code's own pass lifts them).
+   */
+  private async workspacePass(session: UpgradeSession, throughVersion?: string) {
     const { codeVersion, force, log } = this.options;
     const runner = new WorkspaceCommandRunner({
       ...this.options.workspaceRunner,
       codeVersion,
       versions: this.versions,
       force,
-      adopt: codeVersion === ADOPTION_RELEASE_VERSION,
+      adopt: throughVersion === undefined && codeVersion === ADOPTION_RELEASE_VERSION,
       log,
       registry: this.registry,
       workspaceRegistry: this.workspaceRegistry,
+      ...(throughVersion !== undefined ? { throughVersion, keepBlocks: true } : {}),
     });
-    const result = await runner.run(session);
+    return runner.run(session);
+  }
+
+  /** Part D: adoption (adoption release) + the code version's workspace commands, per workspace. Never throws for one workspace. */
+  private async runWorkspacePass(session: UpgradeSession): Promise<void> {
+    const { codeVersion, log } = this.options;
+    const result = await this.workspacePass(session);
     this.report.workspaces = {
       total: result.outcomes.length,
       adopted: result.outcomes.filter((o) => o.status === 'adopted').length,
@@ -755,6 +902,8 @@ export class UpgradeRun {
   async onApplyFailure(session: UpgradeSession, error: unknown): Promise<void> {
     const { codeVersion, force, log } = this.options;
     if (!this.decision || this.decision.kind === 'rollback') return;
+    // H83: a phased start stopped by a step of the skipped minor (recorded under that step's own name): no migration failed.
+    if (error instanceof MinorReleaseResumeFailedError) return;
     try {
       await session.query('ROLLBACK').catch(() => undefined); // a failed migration may leave the session in an aborted transaction
       if (!(await upgradeLedgerExists(session.query))) {

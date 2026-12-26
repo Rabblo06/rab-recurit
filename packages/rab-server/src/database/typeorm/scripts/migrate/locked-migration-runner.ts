@@ -197,6 +197,15 @@ export interface LockedMigrationOptions {
    * before the error propagates, so the failure can be recorded in the logbook. Must not throw (a throw is ignored).
    */
   onApplyFailure?: (ctx: { query: Query; queryRunner: QueryRunner; error: unknown }) => Promise<void>;
+  /**
+   * H83 (owner decision 2026-12-26, upgrade-runner.ts phased start): asked once, after beforeApply and before anything is
+   * applied. Null = the ordinary apply. Otherwise, on the owner-login apply path only (any other path refuses, nothing
+   * applied), step 4 becomes: (1) the pending migrations at or below `upToTimestamp`, then a proof that none at or below it
+   * is still pending; (2) `between` on the same locked session, outside any transaction; (3) every other pending migration.
+   * `between` runs even when (1) had nothing to apply (a resumed start), and a throw from it stops the run there: the
+   * migrations of (3) are NOT applied. onApplyFailure covers all three parts, the post-run check (5) stays at the very end.
+   */
+  phasedApply?: () => PhasedApply | null;
   /** Called with the migration session's backend pid before the lock is taken (the child's SIGTERM self-cancel). */
   onSession?: (pid: number) => void;
   /**
@@ -234,6 +243,12 @@ export interface LockedMigrationOptions {
   dataSourceOverrides?: Partial<DataSourceOptions>;
   /** Test seam: the live session-stability probe (default: pg-session-probe.ts probePgSessionAffinity). */
   sessionProbe?: (config: ClientConfig, options: PgSessionProbeOptions) => Promise<unknown>;
+}
+
+/** H83: see LockedMigrationOptions.phasedApply. */
+export interface PhasedApply {
+  upToTimestamp: number;
+  between: (ctx: { query: Query; queryRunner: QueryRunner }) => Promise<void>;
 }
 
 export interface LockedMigrationResult {
@@ -524,13 +539,43 @@ export async function runLockedMigrations(options: LockedMigrationOptions): Prom
     // 4. Apply on the locked session.
     let applied: string[] = [];
     let bootstrap: BootstrapResult | null = null;
+    // H83: the phased apply is decided now (after beforeApply), before anything is applied; owner-login apply only.
+    const phased = mode === 'apply' && options.phasedApply ? options.phasedApply() : null;
+    if (phased && !(ownerLogin && ownerState)) {
+      throw new Error(`${options.label}: a phased apply runs on the owner-login path only. Nothing was applied. Refusing.`);
+    }
+    if (phased && (!Number.isSafeInteger(phased.upToTimestamp) || phased.upToTimestamp <= 0)) {
+      throw new Error(`${options.label}: the phased apply boundary is not a migration timestamp. Nothing was applied. Refusing.`);
+    }
     try {
       if (ownerLogin && ownerState) {
         const state = ownerState.classification.state;
         if (mode === 'apply' && (state === 'EMPTY' || state === 'BOOTSTRAP-PARTIAL')) bootstrap = await runOwnerLoginBootstrap(query, { log });
-        if (mode === 'apply' && pendingBefore.length > 0) {
-          applied = (await runOwnerLoginChain({ dataSource, session, log, freshInstall: ownerState.proof.fresh, rowCopyOverride: options.rowCopyOverride, testFailAt: options.testFailAt }))
-            .applied;
+        const chain = async (upToTimestamp?: number) =>
+          (
+            await runOwnerLoginChain({
+              dataSource,
+              session,
+              log,
+              freshInstall: ownerState!.proof.fresh,
+              rowCopyOverride: options.rowCopyOverride,
+              testFailAt: options.testFailAt,
+              ...(upToTimestamp !== undefined ? { upToTimestamp } : {}),
+            })
+          ).applied;
+        const atOrBelow = (n: string) => (timestampOrNull(n) ?? Number.MAX_SAFE_INTEGER) <= phased!.upToTimestamp;
+        if (mode === 'apply' && phased) {
+          // (1) up to the boundary; then prove nothing at or below it is pending (the steps between need exactly that schema).
+          if (pendingBefore.some(atOrBelow)) applied = await chain(phased.upToTimestamp);
+          const below = (await pendingMigrationNames(query, dataSource)).filter(atOrBelow);
+          if (below.length) throw new MigrationsStillPendingError(below);
+          log(`phased apply: every migration up to ${phased.upToTimestamp} is applied (${applied.length} by this start); running the steps between`);
+          // (2) the steps between, same locked session; a throw stops here (the rest is not applied).
+          await phased.between({ query, queryRunner: session });
+          // (3) the rest.
+          if ((await pendingMigrationNames(query, dataSource)).length) applied = [...applied, ...(await chain())];
+        } else if (mode === 'apply' && pendingBefore.length > 0) {
+          applied = await chain();
         }
       } else if (mode === 'apply' && pendingBefore.length > 0) {
         const executor = new MigrationExecutor(dataSource, session);

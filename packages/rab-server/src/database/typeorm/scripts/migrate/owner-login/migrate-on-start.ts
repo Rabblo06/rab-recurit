@@ -507,7 +507,14 @@ export async function runMigrateOnStart(config: MigrateOnStartConfig, deps: Migr
           chainCurrent: c.state === 'CURRENT',
           // A patch start resumes its .0's failed commands BEFORE these apply (upgrade-runner.ts, order invariant).
           pendingMigrations: pendingBefore,
+          // H83: the chain a phased start's boundary is proven against.
+          code,
         });
+      },
+      // H83: a phased start (0.8.0 on a 0.6.0 database): migrations up to 0.7.0's manifest, 0.7.0's steps, then the rest.
+      phasedApply: () => {
+        const upToTimestamp = run.phasedBoundary();
+        return upToTimestamp === null ? null : { upToTimestamp, between: ({ queryRunner: locked }) => run.betweenPhases(upgradeSessionOf(locked)) };
       },
       onApplyFailure: ({ queryRunner: locked, error }) => run.onApplyFailure(upgradeSessionOf(locked), error),
       afterMigrations: async ({ queryRunner, applied: done, guarded }) => {
