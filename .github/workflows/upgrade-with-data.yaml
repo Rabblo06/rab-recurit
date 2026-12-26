@@ -31,9 +31,9 @@ jobs:
       # must REFUSE the seeded R254 database (65), proving the suite can fail. Keep it pinned to a pre-U-1a image.
       CONTROL_IMAGE: docker.io/adhin007/adolphus@sha256:d77500433c3a10a4130879faff8dd82b86161bd1f6ee3da41336c4c8b63fb8d7
       # The published 0.6.0 (the GitHub release "Crewflow v0.6.0 (rebuilt 18 Nov)", rab/v0.6.0, names this digest; the
-      # adoption release). Pulled only to print its resolved digest for the owner (H34): no published 0.7.0 exists yet, so
-      # the R254 -> 0.6.0 -> 0.7.0 -> NEW chain waits for the owner. ASSUMPTION for the owner (upgrade-version.ts): 0.7.0 is
-      # the only 0.7.x published when 0.8.0 ships.
+      # adoption release). H83 (owner decision 2026-12-26, option B): 0.7.0 was never published, and 0.8.0 upgrades a
+      # database that completed 0.6.0 (the phased start), so U1-U5, U7 and S7 go R254 / R256 -> THIS image -> NEW. Pulled
+      # only (never pushed anywhere but this job's local registry), deployed with its own compose files (next step).
       V060_IMAGE: docker.io/adhin007/adolphus@sha256:1a561e4becec32861338311d0d6857b10d9d84581c53061fc7c1d3df4af09b6b
       DOT_PROJECT_PREFIX: dou
       REGISTRY_IMAGE: registry@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
@@ -66,6 +66,20 @@ jobs:
           printf '%s' "$DOCKERHUB_PULL_TOKEN" | docker login docker.io --username adhin007 --password-stdin
       - name: Local registry (127.0.0.1 only, tmpfs)
         run: docker run -d --name deploy-order-registry -p 127.0.0.1:5055:5000 --tmpfs /var/lib/registry "$REGISTRY_IMAGE"
+      # H83: the published 0.6.0 deploys with its OWN compose file and env templates, from 0afc7651 (the commit its image was
+      # built from; release notes "built from main 0afc7651"), as an operator upgrading from it has them. Read-only fetch of
+      # that one commit from this public repository.
+      - name: The published 0.6.0's own compose file and env templates (0afc7651)
+        run: |
+          set -euo pipefail
+          sha=0afc76511f7d6df34ef320170f57c3a83a7aad61
+          git fetch --no-tags --depth=1 origin "$sha"
+          d="$RUNNER_TEMP/v060-files"
+          mkdir -p "$d/env"
+          git show "$sha:packages/rab-docker/docker-compose.image.yml" > "$d/docker-compose.image.yml"
+          for f in database.env runtime.env redis-users.acl; do git show "$sha:packages/rab-docker/env/$f.example" > "$d/env/$f.example"; done
+          sha256sum "$d/docker-compose.image.yml" "$d"/env/*
+          echo "DOT_V060_FILES_DIR=$d" >> "$GITHUB_ENV"
       - name: Build NEW from this commit (local only, never pushed to a public registry)
         run: docker build -f packages/rab-docker/rab/Dockerfile -t dou-new .
       - name: Push PREV and NEW to the local registry, build the probes FROM NEW's digest, push them; export the digests
@@ -94,6 +108,7 @@ jobs:
           {
             echo "DOT_PREV_DIGEST=$prev"
             echo "DOT_CONTROL_DIGEST=$control"
+            echo "DOT_V060_DIGEST=$(push "$V060_IMAGE" v060)"
             echo "DOT_NEW_DIGEST=$new"
             echo "DOT_PROBE_FAIL_DIGEST=$(push dou:probe-DotProbeFail probe-fail)"
             echo "DOT_PROBE_PARTIAL_DIGEST=$(push dou:probe-DotProbePartial probe-partial)"
@@ -138,7 +153,7 @@ jobs:
       - name: Cleanup (this job's own projects and registry only)
         if: always()
         run: |
-          for c in u1 u2 u3 u4 u6 u7; do docker compose -p "$DOT_PROJECT_PREFIX-pg${{ matrix.pg }}-$c" down --timeout 30 --remove-orphans --volumes >/dev/null 2>&1 || true; done
+          for c in u1 u2 u3 u4 u6 u7 u8; do docker compose -p "$DOT_PROJECT_PREFIX-pg${{ matrix.pg }}-$c" down --timeout 30 --remove-orphans --volumes >/dev/null 2>&1 || true; done
           for c in a race ext r256 pg15; do docker compose -p "dbs-pg${{ matrix.pg }}-$c" down --timeout 30 --remove-orphans --volumes >/dev/null 2>&1 || true; done
           docker rm -f deploy-order-registry >/dev/null 2>&1 || true
           docker logout docker.io >/dev/null 2>&1 || true

@@ -74,13 +74,15 @@ PostgreSQL major per run (run it for 16, 17 and 18; Debian postgres images, see 
 
 | Case | What is proven |
 |---|---|
-| U1 | Fresh R254 (`cd7c7e32`), seed, then the new image: the floor admits R254, 254 → every migration of the new image, the entity-cache epoch bump runs, the API is healthy before the Worker starts, the seeded data, money, foreign keys and tenant ownership are unchanged, and RLS holds for `crewflow_owner` (no context = 0 rows; organisation A sees only A; A with B's workspace = 0). Optional red control (`DOT_CONTROL_DIGEST`, an image with N1): refused with 65, Worker never started. Rollback to R254: AHEAD, serves. Then a self-check proves the comparators can fail (a rewritten value, a row moved to the other organisation, a wrong RLS expectation), and the reverted data compares equal again. |
-| U2 | An older history (last 4 ledger rows removed) and a holed one: refused with `UnsupportedUpgradeStartError` (65) in a restart loop, nothing applied, Worker never started. Repairing the ledger lets the same container upgrade; the Worker starts on the next `docker compose up -d` (SU-02). |
-| U3 | The API is SIGKILLed inside `OutboxClaimIndexes1786721440000` (its second index blocked by a lock holder): the Worker was not started, the first index stays without a ledger row; the documented command resumes to every migration of the new image with both indexes valid. |
-| U4 / U5 | A failed transactional / non-transactional upgrade migration (probe images), OWNER-DB-ULTIMATE Part B3: every attempt exits 66 (`serve: false`), the API never becomes healthy, the Worker never starts, the probe is not recorded (U5: its committed first step stays), data unchanged; the new image without the probe is CURRENT and serves. |
+| U1 | R254 → 0.6.0 → backup → NEW (H83). Optional red control (`DOT_CONTROL_DIGEST`, an image with N1) on R254: refused with 65, Worker never started. NEW: the floor sees R264, the phased start over 0.7.0, 265 → every migration of the new image, the API healthy before the Worker starts, the seeded data, money, foreign keys and tenant ownership unchanged, RLS holds for `crewflow_owner` (no context = 0 rows; organisation A sees only A; A with B's workspace = 0). Reported for #425: the 23 core copies' row counts and the cutover state per workspace. Then `DOT_U1_ROLLBACK` (queue H94): `restore` (default) restores the backup and the published 0.6.0 serves it again with the same data; `image` the pre-H83 image rollback; `off` none. Then a self-check proves the comparators can fail (a rewritten value, a row moved to the other organisation, a wrong RLS expectation), and the reverted data compares equal again. |
+| U2 | On 0.6.0's database: an older history (the last 15 ledger rows removed, 265 → 250) and a holed one (`OutboxClaimIndexes1786721440000`'s row alone missing): refused with `UnsupportedUpgradeStartError` (65) in a restart loop, nothing applied, Worker never started. Repairing the ledger lets the same container upgrade; the Worker starts on the next `docker compose up -d` (SU-02). |
+| U3 | On 0.6.0's database: the API is SIGKILLed inside `LoadTestListIndexes1786724310000` (a non-transactional migration after 0.7.0's boundary; its `CREATE INDEX CONCURRENTLY` blocked by a `SHARE` lock holder on `core.email_outbox`, H94) after 0.7.0's steps completed: the Worker was not started, the index is absent or invalid, the ledger has R284's last and not the crashed migration; the documented command resumes to every migration of the new image with the index valid. |
+| U4 / U5 | On 0.6.0's database: a failed transactional / non-transactional upgrade migration (probe images), OWNER-DB-ULTIMATE Part B3: every attempt exits 66 (`serve: false`), the API never becomes healthy, the Worker never starts, the probe is not recorded (U5: its committed first step stays), data unchanged; the new image without the probe is CURRENT and serves. |
 | U6 | A foreign database (a table in `public`): FOREIGN, `DatabaseStateError` (67), nothing created, Worker never started. |
-| U7 | Two migrate children of the new image race for the advisory lock on a seeded R254 database: one applies every migration after R254, the other waits and finds CURRENT; no duplicate ledger rows. |
+| U7 | Two migrate children of the new image race for the advisory lock on 0.6.0's seeded database (after the backup): one applies every migration after 0.6.0, the other waits and finds CURRENT; no duplicate ledger rows. |
 | U8 | R254 -> NEW directly (owner decision H34 (c)): NEW's previous-version check refuses the seeded R254 database (`UpgradeVersionTooOldError`, "only 0.6.0 adopts a database without logbook rows", exit 65, serve:false) in a restart loop; nothing applied, the ledger unchanged name for name, data and RLS unchanged, the Worker never started. |
+
+H83 (owner decision 2026-12-26, option B): NEW refuses a database below 0.6.0 (65), so every R254 case goes R254 (seeded) → the published 0.6.0 (`DOT_V060_DIGEST`, deployed with its own `0afc7651` compose file and env templates from `DOT_V060_FILES_DIR`, its documented mode (c) with the hand-made `crewflow_owner` URL; ledger 265, its logbook rows executed by 0.6.0, data unchanged) → the cutover backup (API and Worker stopped, `pg_dump -Fc`, a restore check into a scratch database, `marker.json`; test SQL of owner review §118 / queue H94) → NEW, whose phased start applies the migrations up to R284's last, then the never-published 0.7.0's steps (its real `HwsCutover`), then the rest.
 
 On PostgreSQL 17 the cases that start from an R254 database (U1–U5, U7, U8) are reported `N/A` with the reason (owner decision H31, 2026-12-23): R254 refuses 17 at boot (`UnsupportedPostgresVersionError`; fingerprints for 16 and 18 only), as S7 is for R256. U6 runs on 17. A pinned older release that supports 17 is a logged follow-up.
 
@@ -95,6 +97,7 @@ node packages/rab-docker/deploy-order-tests/probe/build-probe-images.cjs 127.0.0
 
 DOT_REPOSITORY=127.0.0.1:5055/adolphus DOT_PREV_DIGEST=sha256:<cd7c7e32> DOT_NEW_DIGEST=sha256:<new> \
 DOT_PROBE_FAIL_DIGEST=sha256:<…> DOT_PROBE_PARTIAL_DIGEST=sha256:<…> [DOT_CONTROL_DIGEST=sha256:<0e0a6edd>] \
+DOT_V060_DIGEST=sha256:<0.6.0 re-pushed> DOT_V060_FILES_DIR=<0afc7651's compose file + env/*.example> [DOT_U1_ROLLBACK=restore|image|off] \
 DOT_PG_IMAGE=postgres@sha256:<Debian postgres 16, 17 or 18> DOT_REDIS_IMAGE=redis@sha256:<7> \
   node packages/rab-docker/deploy-order-tests/run-upgrade-with-data-tests.cjs <16|17|18> <out-dir> [--only=U1,U3]
 ```
@@ -131,12 +134,13 @@ switch itself is covered by `rab/api-prestart-test/run-prestart-shell-tests.cjs`
 | S9 | race | Two db-setup at once (advisory lock): both exit 0, exactly one creates; then two API starts at once: one migrate child applies, the other finds CURRENT. |
 | SP, H1a, H1b, N2 | ref | The admin-path refusals (search_path default; crewflow_owner owns the database, directly / inherited, with a planted operator: zero planted calls; a SET-only owner membership). |
 | N1 | ref | The transition from a separated deployment (runbook §5): the admin path refused; mode (c) with the crewflow_owner URL works and writes nothing. |
-| S7 | r256 | An R256 database upgrades with the same compose.env: the hand-made password kept (same verifier), CREATEROLE marked, then removed by db-harden in the same deploy (M1); data, money, FKs, tenant ownership and RLS identical. |
+| S7 | r256 | An R256 database upgrades through the published 0.6.0 (H83 option B: its own `0afc7651` files, mode (c) with the hand-made `crewflow_owner` URL; ledger 265, `crewflow_owner` unchanged) and the cutover backup, then NEW with R256's compose.env: the phased start over 0.7.0, the hand-made password kept (same verifier), CREATEROLE marked, then removed by db-harden in the same deploy (M1); data, money, FKs, tenant ownership and RLS identical. Needs `DOT_V060_DIGEST` and `DOT_V060_FILES_DIR` with `DOT_R256_DIGEST`. |
 | S10C | pg15 | PostgreSQL 15: 64, nothing created. |
 | M1L | lock | One server per data volume. |
 
 ```bash
 DOT_REPOSITORY=127.0.0.1:5055/adolphus DOT_NEW_DIGEST=sha256:<new> DOT_R256_DIGEST=sha256:<0e0a6edd re-pushed> \
+DOT_V060_DIGEST=sha256:<0.6.0 re-pushed> DOT_V060_FILES_DIR=<0afc7651's compose file + env/*.example> \
 DOT_PG_IMAGE=postgres@sha256:<Debian 16|17|18> DOT_PG15_IMAGE=postgres@sha256:<Debian 15> DOT_REDIS_IMAGE=redis@sha256:<7> \
 [DOT_PROJECT_PREFIX=dbs] \
   node packages/rab-docker/deploy-order-tests/run-db-setup-tests.cjs <16|17|18> <out-dir> [--blocks=a,b,dep,race,ref,r256,pg15,lock] [--only=A1,B1,...]

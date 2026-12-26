@@ -18,7 +18,9 @@
  *   DOT_NEW_DIGEST=sha256:…                      the image under test, pushed to that registry
  *   DOT_PG_IMAGE=postgres@sha256:…               the bundled db's image for this major: a DEBIAN postgres image
  *   DOT_REDIS_IMAGE=redis@sha256:…
- *   [DOT_R256_DIGEST=sha256:…]                   R256 (0e0a6edd) in the same registry: enables block r256
+ *   [DOT_R256_DIGEST=sha256:…]                   R256 (0e0a6edd) in the same registry: enables block r256, which then
+ *   DOT_V060_DIGEST=sha256:…                     also needs the published 0.6.0 (0afc7651) in the same registry and
+ *   DOT_V060_FILES_DIR=<dir>                     0.6.0's own docker-compose.image.yml + env/*.example (H83, S7)
  *   [DOT_PG15_IMAGE=postgres@sha256:…]           a Debian postgres:15 image: enables block pg15
  *   [DOT_PROJECT_PREFIX=dbs]                     project names <prefix>-pg<major>-<block>; never shared between runs
  *     node packages/rab-docker/deploy-order-tests/run-db-setup-tests.cjs <16|17|18> <out-dir>
@@ -44,8 +46,10 @@
  *         applies, the other finds CURRENT.
  *   ref   the H1 / N1 / N2 refusals on the admin path: SP, H1a, H1b, N2; N1 the transition-shaped database (runbook §5):
  *         the admin path refused, mode (c) with the crewflow_owner URL works and writes nothing.
- *   r256  S7 an R256 database upgrades with the same compose.env: the hand-made password kept, CREATEROLE marked then
- *         removed on the next `up`; data, money, FKs, tenant ownership, RLS identical.
+ *   r256  S7 an R256 database upgrades through the published 0.6.0 (H83, owner decision 2026-12-26 option B: its own
+ *         files, its documented mode (c) with the hand-made crewflow_owner URL), the cutover backup, then NEW with R256's
+ *         compose.env: the hand-made password kept, CREATEROLE marked then removed by db-harden; data, money, FKs, tenant
+ *         ownership, RLS identical.
  *   pg15  S10C PostgreSQL 15: refused 64, nothing created.
  *   lock  M1L one server per data volume.
  *
@@ -88,6 +92,21 @@ if (!/^[a-z][a-z0-9-]{0,15}$/.test(PREFIX)) fail('DOT_PROJECT_PREFIX must match 
 const REPO = process.env.DOT_REPOSITORY;
 const NEW = process.env.DOT_NEW_DIGEST;
 const R256 = process.env.DOT_R256_DIGEST || null;
+/**
+ * H83 (owner decision 2026-12-26, option B): NEW refuses an R256 database (65, behind 0.6.0), so S7 goes R256 -> the
+ * published 0.6.0 (with its OWN 0afc7651 compose file and env templates, as an operator does) -> NEW.
+ */
+const V060 = process.env.DOT_V060_DIGEST || null;
+const V060_DIR = process.env.DOT_V060_FILES_DIR ? path.resolve(process.env.DOT_V060_FILES_DIR) : '';
+if (R256) {
+  if (!DIGEST.test(V060 ?? '')) fail('DOT_V060_DIGEST must be sha256:<64 hex> when DOT_R256_DIGEST is set (S7 goes R256 -> 0.6.0 -> NEW)');
+  for (const f of ['docker-compose.image.yml', 'env/database.env.example', 'env/runtime.env.example', 'env/redis-users.acl.example']) {
+    if (!V060_DIR || !fs.existsSync(path.join(V060_DIR, f))) fail(`DOT_V060_FILES_DIR must hold 0.6.0's ${f} when DOT_R256_DIGEST is set`);
+  }
+}
+/** 0.6.0's ledger: R264 + MetadataVersionBumpOwnTransaction1786721570000; 0.7.0's boundary, the last migration of R284. */
+const V060_COUNT = '265';
+const R284_LAST = 'WorkspacePayrollRunTransitionGuard1786723510000';
 const PG_IMAGE = process.env.DOT_PG_IMAGE;
 const PG15_IMAGE = process.env.DOT_PG15_IMAGE || null;
 const REGISTRY_CONTAINER = process.env.DOT_REGISTRY_CONTAINER || 'deploy-order-registry';
@@ -1006,7 +1025,7 @@ async function blockR256() {
   const p = project('r256', { ownerInit: true, logging: false });
   const s = L.secrets;
   L.writeSecrets(p.secretsDir); // PG_SSL_CA_CERT_PATH spelled out: R256 has no bundled-db CA rule
-  await step('S7', '7', 'an R256 database upgrades with the SAME compose.env (PG_DATABASE_APP_PASSWORD = its hand-made crewflow_owner password): the password is kept, CREATEROLE marked, then removed by db-harden in the SAME deploy (M1); data and RLS identical', async (check, n) => {
+  await step('S7', '7', "an R256 database upgrades through the published 0.6.0 (its own files, mode (c) with the hand-made crewflow_owner URL; H83 option B) and the cutover backup, then NEW with R256's compose.env (PG_DATABASE_APP_PASSWORD = the hand-made password): the password is kept, CREATEROLE marked, then removed by db-harden in the SAME deploy (M1); data and RLS identical", async (check, n) => {
     p.setPrev(false);
     use(p, { digest: R256 });
     const d0 = deploy(p, 'S7-r256-new-files');
@@ -1027,8 +1046,33 @@ async function blockR256() {
     check(p.psql(`SELECT count(*) FROM core.organisation WHERE slug::text LIKE 'dot-seed-%'`) === '2', 'seeded 2 synthetic organisations');
     const before = L.facts(p);
     const r0 = role(p);
+    // H83: R256 -> the published 0.6.0 with its own compose file and env templates, its documented R254/R256 upgrade
+    // (0afc7651 OWNER-LOGIN-DEPLOYMENT.md §2): the bundled db stays on and the hand-made crewflow_owner URL goes in
+    // PG_DATABASE_URL (mode (c): checked read-only, its password copied into the password file, never changed).
     p.setPrev(false);
-    use(p, { digest: NEW });
+    p.setRelease(V060_DIR);
+    L.writeSecrets(p.secretsDir, { templatesDir: path.join(V060_DIR, 'env'), caPath: null });
+    use(p, { digest: V060, databaseUrl: L.ownerUrl(s.owner), appPassword: null });
+    const dv = deploy(p, 'S7-v060');
+    check(dv.code === 0, `the published 0.6.0 (its own 0afc7651 files, mode (c)) on the R256 database: exit ${dv.code}`);
+    await waitApp(p, { api: 900_000 });
+    for (const svc of ['rab-api', 'rab-worker']) check(p.inspect(svc, '{{.Config.Image}}') === imageRef(V060), `${svc} runs the published 0.6.0`);
+    check(p.psql('SELECT count(*) FROM core.migrations') === V060_COUNT, `0.6.0 applied its migrations after R256: ledger ${V060_COUNT} (R264 + MetadataVersionBumpOwnTransaction1786721570000)`);
+    check(p.psql("SELECT count(*) FROM core.upgrade_migration WHERE name = '0.6.0_TypeOrmMigrations' AND status = 'completed' AND executed_by_version = '0.6.0'") === '1', '0.6.0 recorded 0.6.0_TypeOrmMigrations completed (the adoption release)');
+    const rv = role(p);
+    check(rv && r0 && rv.oid === r0.oid && rv.verifierSha === r0.verifierSha && rv.createrole === r0.createrole, "crewflow_owner (oid, VERIFIER, CREATEROLE) exactly as R256 left it after 0.6.0 (mode (c) never writes)");
+    L.compareFacts(check, before, L.facts(p), 'after 0.6.0');
+    // The cutover backup the real 0.7.0 HwsCutover requires before NEW (runbook §4.7; test SQL of owner review §118 / H94).
+    const stop = p.compose(['stop', 'rab-worker', 'rab-api'], { timeout: 300_000 });
+    keep(p, 'S7-stop-for-backup', stop.out);
+    check(stop.code === 0, 'runbook §4.7: rab-api and rab-worker stopped for the backup');
+    const b = L.takeCutoverBackup(p, path.join(OUT, `backup-${p.name}`), { ownerPassword: s.owner });
+    evidence('S7-backup.txt', [JSON.stringify(b.marker, null, 2), `pg_restore exit ${b.restoreCode}`, ...b.counts.map((c) => c.join('|'))].join('\n'));
+    check(b.marker.restoreVerified, `backup: pg_dump custom (${b.marker.sizeBytes} bytes) restored into a scratch database (exit ${b.restoreCode}) with the same row counts; scratch database dropped`);
+    // NEW with R256's compose.env again (this checkout's files and env templates) + the backup marker directory.
+    p.setRelease(null);
+    L.writeSecrets(p.secretsDir);
+    use(p, { digest: NEW, extra: { CREWFLOW_HWS_CUTOVER_BACKUP_DIR: b.dir } });
     const da = deploy(p, 'S7-new');
     check(da.code === 0, `NEW with the same compose.env: exit ${da.code}`);
     await waitApp(p, { api: 900_000 });
@@ -1036,9 +1080,13 @@ async function blockR256() {
     evidence('S7-new-db-setup.log', sla);
     check(MSG.readyUnchanged.test(lastReady(sla)) && ['marked', 'kept'].includes(resultOf(sla).createRole), `db-setup: the password logs in (unchanged); CREATEROLE kept and marked for the pending migrations (createRole=${resultOf(sla).createRole}; 'kept' when 01-crewflow-owner.sql already marked it)`);
     const ra = role(p);
-    check(ra && r0 && ra.oid === r0.oid && ra.verifierSha === r0.verifierSha, 'crewflow_owner (oid, VERIFIER) exactly as R256 left it');
+    check(ra && r0 && ra.oid === r0.oid && ra.verifierSha === r0.verifierSha, 'crewflow_owner (oid, VERIFIER) exactly as R256 left it (through 0.6.0 and NEW)');
     check(p.ownerLoginWorks(s.owner), 'the hand-made password still logs in');
-    const mra = migrateResults(p.logs('rab-api')).pop() || {};
+    const al = p.logs('rab-api');
+    evidence('S7-new-api.log', al);
+    check(al.includes(`phased start over the never-published 0.7.0: migrations up to ${R284_LAST} (R284)`), `NEW decided a phased start over 0.7.0 (migrations up to ${R284_LAST}, then 0.7.0's steps, then the rest)`);
+    check(p.psql("SELECT count(*) FROM core.upgrade_migration WHERE workspace_id IS NULL AND name IN ('0.7.0_TypeOrmMigrations', '0.7.0_HwsCutover_1786721540100') AND status = 'completed'") === '2', "0.7.0's steps completed under their own names (0.7.0_TypeOrmMigrations, 0.7.0_HwsCutover_1786721540100)");
+    const mra = migrateResults(al).pop() || {};
     check(mra.exitCode === 0 && p.psql(`SELECT count(*) || '|' || count(DISTINCT name) FROM core.migrations`).split('|').every((x, i, a) => x === a[0]), `the upgrade completed (${mra.state}), no duplicate ledger rows`);
     L.compareFacts(check, before, L.facts(p), 'upgrade');
     L.rlsCheck(p, check, 'upgrade');
@@ -1192,7 +1240,7 @@ async function blockServerLock() {
 async function main() {
   L.newSecrets();
   const stopSampler = startPeakSampler();
-  note(`PostgreSQL ${PG_IMAGE}; image ${imageRef(NEW)}; R256 ${R256 ? imageRef(R256) : '(not set)'}; PG15 ${PG15_IMAGE ?? '(not set)'}; blocks ${BLOCKS.join(',')}`);
+  note(`PostgreSQL ${PG_IMAGE}; image ${imageRef(NEW)}; R256 ${R256 ? imageRef(R256) : '(not set)'}; 0.6.0 ${V060 ? imageRef(V060) : '(not set)'}; PG15 ${PG15_IMAGE ?? '(not set)'}; blocks ${BLOCKS.join(',')}`);
   if (BLOCKS.includes('a')) await blockBundled();
   if (BLOCKS.includes('b')) await blockAdmin();
   if (BLOCKS.includes('dep')) await blockDependsOnIgnored();

@@ -153,6 +153,13 @@ class Project {
     this.ownerInit = ownerInit;
     this.extra = extra;
     this.prev = false;
+    /**
+     * H83: the directory of a PUBLISHED release's own compose file (docker-compose.image.yml) and env templates (env/), or
+     * null for this checkout's files. A release deploys with its own files, as an operator does (the published 0.6.0's
+     * api-prestart.sh refuses any PG_DATABASE_URL and reads db-setup's target and password files, which this release's
+     * files no longer mount). Only the test overlay (redis tmpfs, no published port) and the T4 health window are added.
+     */
+    this.release = null;
     this.shortHealth = shortHealth;
     /** The crewflow_owner password the test logs in with (psqlOwner), when a case set one explicitly. */
     this.ownerPassword = undefined;
@@ -161,11 +168,21 @@ class Project {
     this.refreshFiles();
   }
   refreshFiles() {
+    if (this.release) {
+      // Absolute paths: the project directory is the release directory (the first file's), not packages/rab-docker.
+      this.files = [path.join(this.release, BASE), path.join(RD, OVERLAY), ...(this.shortHealth ? [path.join(RD, SHORT_HEALTH_OVERLAY)] : [])];
+      return;
+    }
     this.files = [BASE, OVERLAY, ...(this.ownerInit ? [OWNER_OVERLAY] : []), ...this.extra, ...(this.prev ? [PREV_OVERLAY] : []), ...(this.shortHealth ? [SHORT_HEALTH_OVERLAY] : [])];
   }
   /** The T4 overlay: an API health window of about a minute (refusal cases), instead of the production 900 s start period. */
   setShortHealth(on) {
     this.shortHealth = on;
+    this.refreshFiles();
+  }
+  /** H83: deploy with a published release's own compose file (see `release`); null = this checkout's files. */
+  setRelease(dir) {
+    this.release = dir || null;
     this.refreshFiles();
   }
   /** An image older than DB-SETUP (no worker-start.sh): its deploys use the previous release's rab-worker command. */
@@ -314,12 +331,12 @@ class Project {
 }
 
 /** Secrets and the two env files from the SHIPPED templates (env/*.env.example), as run-deploy-order-tests.cjs does. */
-function writeSecrets(dir, { expectedDatabase, appSecret = secrets.appSecret, caPath = '/run/crewflow/db-ca/ca.crt' } = {}) {
+function writeSecrets(dir, { expectedDatabase, appSecret = secrets.appSecret, caPath = '/run/crewflow/db-ca/ca.crt', templatesDir = path.join(RD, 'env') } = {}) {
   fs.mkdirSync(dir, { recursive: true });
   // The hand-made crewflow_owner password (01-crewflow-owner.sql reads it at the db's first start; OWNER_OVERLAY only).
   fs.writeFileSync(path.join(dir, 'crewflow-owner-password'), secrets.owner);
   const acl = fs
-    .readFileSync(path.join(RD, 'env/redis-users.acl.example'), 'utf8')
+    .readFileSync(path.join(templatesDir, 'redis-users.acl.example'), 'utf8')
     .split('\n')
     .filter((l) => l.trim() && !l.startsWith('#'))
     .map((l) => l.replace('<sha256-hex-of-the-redis-app-password>', crypto.createHash('sha256').update(secrets.redis).digest('hex')))
@@ -348,7 +365,7 @@ function writeSecrets(dir, { expectedDatabase, appSecret = secrets.appSecret, ca
   const appended = { 'database.env': caPath ? [`PG_SSL_CA_CERT_PATH=${caPath}`] : [], 'runtime.env': [] };
   for (const name of ['database.env', 'runtime.env']) {
     const out = [];
-    for (const raw of fs.readFileSync(path.join(RD, 'env', `${name}.example`), 'utf8').split(/\r?\n/)) {
+    for (const raw of fs.readFileSync(path.join(templatesDir, `${name}.example`), 'utf8').split(/\r?\n/)) {
       if (!raw.trim() || raw.trim().startsWith('#')) continue;
       let line = raw;
       for (const [k, v] of Object.entries(values)) line = line.split(k).join(v);
@@ -488,6 +505,87 @@ function rlsCheck(p, check, label, { tamperExpected = false } = {}) {
   check(/^0(,0)*$/.test(mixed), `${label}: organisation A with organisation B's workspace reads 0 rows (${mixed})`);
 }
 
+// ------------------------------------------------------------------------------------- H83: the HWS cutover backup
+/**
+ * H83 (owner SQL review §118 / queue H94; TEST-ONLY statements, the disposable db container only): the backup the real
+ * 0.7.0 HwsCutover requires (hws-cutover-backup.ts; RELEASE-NOTES-0.7.0.md, runbook MIGRATION-AND-ROLLBACK-PLAN.md §4.7),
+ * taken the way the runbook says, with the API and the Worker already stopped by the caller: takenAt by the database
+ * clock; `pg_dump --format=custom` as the superuser over the db container's socket; the dump restored into a scratch
+ * database and the seeded core tables' counts compared with the source; the scratch database dropped; marker.json written
+ * next to the dump (0644, the directory 0755: rab-api reads them as uid 1000 through the read-only
+ * CREWFLOW_HWS_CUTOVER_BACKUP_DIR mount). systemIdentifier is what crewflow_owner reads with the cutover's own statement
+ * (hws-cutover.ts), null when it may not. Returns { dir, marker, restoreCode, counts: [table, source, restored][] }.
+ */
+const BACKUP_CHECK_DB = 'crewflow_backup_check';
+const BACKUP_DUMP_FILE = 'crewflow.dump';
+const qualified = (t) => (t === 'user' ? 'core."user"' : `core.${t}`);
+function dockerBinary(p, args, { input } = {}) {
+  return spawnSync('docker', ['exec', '-i', '-e', 'PGPASSWORD', '-e', `PGAPPNAME=${TEST_APP_NAME}`, p.container(DB_SERVICE), ...args], {
+    cwd: RD,
+    env: { ...process.env, MSYS_NO_PATHCONV: '1', PGPASSWORD: secrets.dbPassword },
+    input,
+    maxBuffer: 1024 * 1024 * 1024,
+    timeout: 900_000,
+  });
+}
+function takeCutoverBackup(p, dir, { ownerPassword } = {}) {
+  fs.mkdirSync(dir, { recursive: true });
+  fs.chmodSync(dir, 0o755);
+  const takenAt = p.psql(`SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')`);
+  const dump = dockerBinary(p, ['pg_dump', '-U', 'postgres', '-d', 'crewflow', '--format=custom']);
+  const bytes = dump.stdout;
+  if (dump.status !== 0 || !bytes || bytes.length < 5 || bytes.subarray(0, 5).toString('latin1') !== 'PGDMP') {
+    throw new Error(`pg_dump failed (exit ${dump.status}): ${redact(String(dump.stderr ?? '')).slice(0, 400)}`);
+  }
+  let restoreCode = -1;
+  const counts = [];
+  p.psql(`CREATE DATABASE ${BACKUP_CHECK_DB}`, { db: 'postgres' });
+  try {
+    const r = dockerBinary(p, ['pg_restore', '-U', 'postgres', '-d', BACKUP_CHECK_DB], { input: bytes });
+    restoreCode = r.status ?? -1;
+    for (const t of SEEDED_TABLES) {
+      counts.push([t, p.psql(`SELECT count(*) FROM ${qualified(t)}`), p.psql(`SELECT count(*) FROM ${qualified(t)}`, { db: BACKUP_CHECK_DB })]);
+    }
+  } finally {
+    p.psql(`DROP DATABASE ${BACKUP_CHECK_DB}`, { db: 'postgres' });
+  }
+  const restoreVerified = restoreCode === 0 && counts.length === SEEDED_TABLES.length && counts.every(([, a, b]) => a === b && /^\d+$/.test(a));
+  let systemIdentifier = null;
+  try {
+    systemIdentifier = p.psqlOwner('SELECT system_identifier::text AS sid FROM pg_catalog.pg_control_system()', ownerPassword ?? p.ownerPasswordNow()) || null;
+  } catch {
+    systemIdentifier = null;
+  }
+  fs.writeFileSync(path.join(dir, BACKUP_DUMP_FILE), bytes, { mode: 0o644 });
+  fs.chmodSync(path.join(dir, BACKUP_DUMP_FILE), 0o644);
+  const marker = {
+    kind: 'crewflow-hws-cutover-backup',
+    version: 1,
+    format: 'pg_dump-custom',
+    database: 'crewflow',
+    systemIdentifier,
+    takenAt,
+    dumpFile: BACKUP_DUMP_FILE,
+    sha256: crypto.createHash('sha256').update(bytes).digest('hex'),
+    sizeBytes: bytes.length,
+    restoreVerified,
+  };
+  fs.writeFileSync(path.join(dir, 'marker.json'), `${JSON.stringify(marker, null, 2)}\n`, { mode: 0o644 });
+  fs.chmodSync(path.join(dir, 'marker.json'), 0o644);
+  return { dir, marker, restoreCode, counts };
+}
+/**
+ * H83 option (b) of queue H94 (OFF until the owner answers; the caller decides): puts the database back exactly as the
+ * backup holds it. `DROP DATABASE crewflow WITH (FORCE)`, then `pg_restore --create` from the postgres database (the
+ * database is re-created by the dump itself, with its own properties). The API and the Worker are stopped by the caller.
+ */
+function restoreCutoverBackup(p, dir) {
+  const bytes = fs.readFileSync(path.join(dir, BACKUP_DUMP_FILE));
+  p.psql('DROP DATABASE crewflow WITH (FORCE)', { db: 'postgres' });
+  const r = dockerBinary(p, ['pg_restore', '-U', 'postgres', '-d', 'postgres', '--create'], { input: bytes });
+  return { code: r.status ?? -1, out: redact(String(r.stderr ?? '')).slice(0, 2000) };
+}
+
 const iso = (ns) => new Date(Number(ns / 1_000_000n)).toISOString().replace('Z', `${String(ns % 1_000_000n).padStart(6, '0')}Z`);
 const fmtEvents = (evs) => evs.map((e) => `${iso(e.t)} ${e.action.padEnd(24)} ${String(e.service).padEnd(12)} ${e.id} ${e.image ?? ''}`).join('\n');
 
@@ -511,11 +609,13 @@ module.exports = {
   ownerUrl,
   parseEvents,
   redact,
+  restoreCutoverBackup,
   rlsCheck,
   run,
   runAsync,
   secrets,
   sleep,
+  takeCutoverBackup,
   waitFor,
   watchEvents,
   writeComposeEnv,
