@@ -16225,3 +16225,48 @@ entry above.
   nothing and leaves the code live; a platform-admin-issued code redeemed end to end, and dead once that claim is
   revoked; H76 on both issue routes and at redeem. The turn-off race with the switch (read before the transaction) is
   documented on `disable()`; closing it needs new SQL and is with the owner (H98).
+- **#512, owner rules R.1 and R.3 (26 Dec 21:00; source: docs/ADMIN-SIGNIN-LIKE-TWENTY.md §R).**
+  - *Turning your own two-factor off (R.1, H98 E).* While the organisation's "Require two-factor" switch is on, `POST
+    /auth/mfa/disable` is refused: 403 `MFA_REQUIRED_BY_ORGANISATION`, nothing changes. The switch is read before the
+    proof, so a refused attempt spends no code. It is read again inside the disable transaction with the approved
+    statement `SELECT require_two_factor FROM core.organisation WHERE id = $1 FOR SHARE`. A concurrent switch-on (FOR NO
+    KEY UPDATE on the same row) either waits for the disable to commit, or is seen and rolls the disable back with the
+    same 403. That closes the race documented in the last round. This is stricter than Twenty: its
+    `deleteTwoFactorAuthenticationMethod` (two-factor-authentication.resolver.ts:234-275, 1cfdd015) allows an enforced
+    member to remove their method. Outside the switch, every session of the account is revoked, this one included, and
+    the security version moves in the same transaction. The answer is always 200 `{ signedOut: true }` (the web route
+    clears the cookies), so a stolen session that also holds the password and a factor cannot keep a foothold by
+    disabling two-factor. The AUTH_MFA_ENFORCE_* env classes no longer refuse it; they are retired in the next PR.
+  - *Issuing a recovery code (R.3/R.4).* The issuer must have two-factor on their own account and send a fresh current
+    authenticator code in the request (`{ code }`). No backup code, no step-up window. This mirrors Twenty's
+    `assertFreshStepUpAuthenticationOrThrow` (two-factor-authentication.service.ts:338-374) and `generateRecoveryCode`
+    (two-factor-authentication-recovery.service.ts:84-194), with its messages.
+    - The refusals: no factor → 403 `STEP_UP_MFA_ENROLMENT_REQUIRED`; missing code → 403 `STEP_UP_MFA_REQUIRED`;
+      wrong or replayed code → 403 `STEP_UP_MFA_INVALID`.
+    - The code is burned in its own transaction, under the per-user factor bucket.
+    - The check runs after the role and self checks and before the per-issuer limit and any member lookup. A probe for
+      members therefore needs a live factor too.
+    - Actor → action → consequence closed: a stolen CEO or platform-admin session alone can no longer issue a code
+      that resets a member's two-factor.
+  - *Who may recover an administrator (R.3, like Twenty).* Only a live platform administrator may issue a code for a
+    platform administrator (on either route). Any other issuer gets 409 `MFA_RECOVERY_NOT_AVAILABLE`, audited
+    `target_is_platform_admin`, deliberately unspecific. Redeeming re-checks the rule: a CEO's code is dead if its
+    member has become an administrator since; an administrator's code is not. `MFA_RECOVERY_REQUIRES_SECOND_ADMIN`
+    is no longer answered by the issue routes. The admin RESET route still refuses an administrator target; that
+    route is unchanged.
+  - *Code format (R.3).* An issued code is 20 Crockford characters (no I L O U) in groups of 5, about 100 bits, and
+    lasts 1 hour. A backup code stays 16 characters in groups of 4. The two shapes never overlap, so only a 20-character
+    input is looked up as an issued code. The stored hash is still 64 hex characters in its own domain; no SQL changed.
+  - *Soft delete.* `core.mfa_disable` already deletes every backup code, and the live issued codes are revoked in the
+    same transaction (integration test with an enrolled member).
+  - *After a redeem* the factor is off and every session ends. The next sign-in forces set-up only while the
+    organisation switch is on; two-factor is otherwise optional (R.1). Twenty's `isAwaitingRecoveryEnrollment` only
+    restricts which authenticator is used for the re-enrolment; it does not force it.
+  - *Tests:*
+    - unit: `mfa-management-disable.spec.ts` (refusal before the proof, the race under the share lock, rollback, sign
+      out everywhere, fail closed); `step-up-fresh-code.spec.ts`; `issued-recovery-code.service.spec.ts` (step-up
+      order and refusals, admin → admin allowed, CEO-and-admin issuer allowed); the redeem spec (20-character codes,
+      a CEO's code refused for an admin, an admin's code accepted); the H98 E text pinned in
+      `mfa-issued-recovery-code-sql.spec.ts`;
+    - integration: the refusal under the switch with the code not spent, the switch-on race on a real row lock, sign
+      out everywhere, issuer step-up on both routes, admin → admin end to end, soft delete removing all codes.

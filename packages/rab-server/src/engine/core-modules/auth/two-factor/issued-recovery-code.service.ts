@@ -5,14 +5,15 @@ import { AuditAction, AuditService } from '../../audit/audit.service';
 import { PlatformAdminService } from '../../platform-admin/platform-admin.service';
 import { AuthContext } from '../../tenant/auth-context.interface';
 import { TenantContextService } from '../../tenant/tenant-context.service';
-import { generateRecoveryCodes, hashIssuedRecoveryCode, ISSUED_RECOVERY_CODE_TTL_MS, normaliseRecoveryCode } from '../mfa/recovery-codes';
+import { generateIssuedRecoveryCode, hashIssuedRecoveryCode, ISSUED_RECOVERY_CODE_TTL_MS, normaliseIssuedRecoveryCode } from '../mfa/recovery-codes';
 import { LoginAttemptLimiterService } from '../services/login-attempt-limiter.service';
 import { MfaFactorService } from '../services/mfa-factor.service';
+import { StepUpReauthService } from '../services/step-up-reauth.service';
 import { isOrganisationCeoTx } from './organisation-ceo';
 import { IssuedRecoveryCodeStore } from './two-factor-stores';
 
 export interface IssuedRecoveryCode {
-  /** `XXXX-XXXX-XXXX-XXXX`, shown ONCE to the issuer, never stored in clear, never logged or audited. */
+  /** `XXXXX-XXXXX-XXXXX-XXXXX`, shown ONCE to the issuer, never stored in clear, never logged or audited. */
   recoveryCode: string;
   expiresAt: string;
 }
@@ -20,17 +21,21 @@ export interface IssuedRecoveryCode {
 const NOT_CEO = { code: 'FORBIDDEN', message: 'Only the CEO can issue a recovery code for a member.' } as const;
 const SELF = { code: 'MFA_RECOVERY_SELF', message: 'Use your own recovery codes or security settings for your own account.' } as const;
 const NOT_ENABLED = { code: 'MFA_NOT_ENABLED', message: 'This account doesn’t have two-factor authentication turned on. Nothing was changed.' } as const;
-const REQUIRES_SECOND_ADMIN = {
-  code: 'MFA_RECOVERY_REQUIRES_SECOND_ADMIN',
-  message: 'A recovery code for a platform administrator needs a second administrator’s approval, which isn’t available yet. Nothing was changed.',
-} as const;
 /**
- * The CEO route's answer for the same refusal (#511 review, point 3): deliberately less specific, so a CEO is not told
- * that a member of their organisation holds the platform-administrator claim. Only the platform-admin route names it.
+ * The answer when a non-administrator issuer targets a platform administrator (R.3) or the CEO route targets this
+ * organisation's CEO: deliberately unspecific (#511 review, point 3), so a CEO is not told that a member holds the
+ * platform-administrator claim. A platform-administrator issuer never gets it for an administrator target (R.3).
  */
 const NOT_AVAILABLE_FOR_ACCOUNT = {
   code: 'MFA_RECOVERY_NOT_AVAILABLE',
   message: 'A recovery code can’t be issued for this account. Contact Crewflow support. Nothing was changed.',
+} as const;
+
+/** R.3/R.4: the issuer's own fresh authenticator code (Twenty's messages, two-factor-authentication-recovery.service.ts). */
+const STEP_UP_REQUIRED_MESSAGE = 'Enter your two-factor authentication code to generate a recovery code.';
+const ISSUER_NOT_ENROLLED = {
+  code: 'STEP_UP_MFA_ENROLMENT_REQUIRED',
+  message: 'Set up two-factor authentication on your own account before generating a recovery code.',
 } as const;
 
 type Outcome = { kind: 'issued'; code: string; expiresAt: Date } | { kind: 'not_found' } | { kind: 'target_is_platform_admin' } | { kind: 'target_is_ceo' } | { kind: 'not_enabled' };
@@ -38,7 +43,7 @@ type Outcome = { kind: 'issued'; code: string; expiresAt: Date } | { kind: 'not_
 /**
  * Admin sign-in like Twenty, PR 4 (plan row 5 (b), API contract 7.4b): a one-time recovery code a CEO (own organisation)
  * or a platform administrator issues for a member who has a factor and lost it. Twenty: `generateRecoveryCode`
- * (two-factor-authentication-recovery.service.ts), 1 hour, 10 issued per hour per issuer.
+ * (two-factor-authentication-recovery.service.ts:84-194), 20 characters in groups of 5, 1 hour, 10 issued per hour per issuer.
  *
  * Rules (layer 2 here; the routes add their guards):
  *  - Admin Inspect sessions are refused; the issuer cannot target themselves (400 MFA_RECOVERY_SELF).
@@ -46,9 +51,15 @@ type Outcome = { kind: 'issued'; code: string; expiresAt: Date } | { kind: 'not_
  *    looked up under that binding (RLS), so a member of another organisation, or an unknown id, is 404, never 403.
  *  - Platform admin: `core.is_active_platform_admin` re-checked (a revoked admin is refused); the member's organisation
  *    is resolved server-side (`core.resolve_membership_for_user`) and the write is bound to it.
- *  - A target who is an ACTIVE PLATFORM ADMINISTRATOR is refused on both routes (409, audited), mirroring the admin reset
- *    (MFA_RESET_REQUIRES_SECOND_ADMIN): MFA_RECOVERY_REQUIRES_SECOND_ADMIN on the platform-admin route, the less specific
- *    MFA_RECOVERY_NOT_AVAILABLE on the CEO route. PENDING OWNER CONFIRMATION (H76).
+ *  - The issuer proves a FRESH current authenticator code of their own in the request (owner rules R.3/R.4, 26 Dec,
+ *    Twenty's `assertFreshStepUpAuthenticationOrThrow`): an issuer without two-factor is 403
+ *    STEP_UP_MFA_ENROLMENT_REQUIRED, a missing code 403 STEP_UP_MFA_REQUIRED, a wrong or replayed code 403
+ *    STEP_UP_MFA_INVALID. No backup code, no step-up window. Checked after the role and self checks (a caller who may
+ *    not issue at all burns nothing) and before the per-issuer limit and any member lookup.
+ *  - A target who is an ACTIVE PLATFORM ADMINISTRATOR (R.3, like Twenty: only someone with admin-panel access may
+ *    recover an administrator): a platform-administrator issuer may issue for them, on either route; any other issuer
+ *    is refused (409 MFA_RECOVERY_NOT_AVAILABLE, audited `target_is_platform_admin`), deliberately unspecific so a CEO
+ *    is not told that a member holds the claim. Redeeming re-checks it.
  *  - CEO route only (#512 review M4): a target who is THIS organisation's CEO too is refused (409 MFA_RECOVERY_NOT_AVAILABLE,
  *    audited `target_is_ceo`), matching ManagerService ("only a platform admin manages a CEO account"). The platform
  *    administrator route may issue for a CEO.
@@ -74,9 +85,10 @@ export class IssuedRecoveryCodeService {
     private readonly limiter: LoginAttemptLimiterService,
     private readonly factors: MfaFactorService,
     private readonly store: IssuedRecoveryCodeStore,
+    private readonly stepUp: StepUpReauthService,
   ) {}
 
-  async issueAsCeo(ctx: AuthContext, targetUserId: string): Promise<IssuedRecoveryCode> {
+  async issueAsCeo(ctx: AuthContext, targetUserId: string, code: string | undefined): Promise<IssuedRecoveryCode> {
     this.refuseInspection(ctx);
     if (!ctx.organisationId) throw new ForbiddenException(NOT_CEO);
     const organisationId = ctx.organisationId;
@@ -84,6 +96,7 @@ export class IssuedRecoveryCodeService {
     // CEO check first (a non-CEO costs no issue attempt), in its own short transaction; re-checked below in the write.
     const isCeo = await this.tenantContext.runInTenantContext(ctx, (manager) => isOrganisationCeoTx(manager, ctx.userId, organisationId));
     if (!isCeo) throw new ForbiddenException(NOT_CEO);
+    await this.assertIssuerStepUp(ctx, code);
     // Per-issuer limit BEFORE the member is looked up, so a probe for members costs attempts too.
     await this.limiter.admitIssuedRecoveryCode(ctx.userId);
 
@@ -92,7 +105,7 @@ export class IssuedRecoveryCodeService {
       // RLS: under the CEO's own organisation, a member of any other organisation is simply not visible.
       const [member] = await manager.query<unknown[]>('SELECT 1 FROM core."user" WHERE id = $1 AND organisation_id = $2 AND deleted_at IS NULL', [targetUserId, organisationId]);
       if (!member) return { kind: 'not_found' };
-      if (await this.platformAdmin.isPlatformAdminTx(manager, { userId: targetUserId })) {
+      if ((await this.platformAdmin.isPlatformAdminTx(manager, { userId: targetUserId })) && !(await this.platformAdmin.isPlatformAdminTx(manager, { userId: ctx.userId }))) {
         await this.audit.record(manager, ctx, AuditAction.MFA_ISSUED_RECOVERY_CODE_REFUSED, { targetUserId, metadata: { refusal: 'target_is_platform_admin', via: 'ceo' } });
         return { kind: 'target_is_platform_admin' };
       }
@@ -102,14 +115,15 @@ export class IssuedRecoveryCodeService {
       }
       return this.issueTx(manager, { organisationId, userId: ctx.userId }, targetUserId, 'ceo');
     });
-    return this.answer(outcome, 'ceo');
+    return this.answer(outcome);
   }
 
-  async issueAsPlatformAdmin(actorCtx: AuthContext, targetUserId: string): Promise<IssuedRecoveryCode> {
+  async issueAsPlatformAdmin(actorCtx: AuthContext, targetUserId: string, code: string | undefined): Promise<IssuedRecoveryCode> {
     this.refuseInspection(actorCtx);
     // Layer 2: never rely on the route guard alone (a revoked administrator is refused here).
     if (!(await this.platformAdmin.isPlatformAdmin(actorCtx))) throw new ForbiddenException('You do not have access to this. Ask an administrator if you need it.');
     if (targetUserId === actorCtx.userId) throw new BadRequestException(SELF);
+    await this.assertIssuerStepUp(actorCtx, code);
     await this.limiter.admitIssuedRecoveryCode(actorCtx.userId);
 
     const outcome = await this.tenantContext.runInTenantContext(actorCtx, async (manager): Promise<Outcome> => {
@@ -119,10 +133,7 @@ export class IssuedRecoveryCodeService {
       await this.bind(manager, actorCtx);
       if (!membership) return { kind: 'not_found' };
       const targetOrg = membership.organisation_id;
-      if (await this.platformAdmin.isPlatformAdminTx(manager, { userId: targetUserId })) {
-        await this.audit.record(manager, actorCtx, AuditAction.MFA_ISSUED_RECOVERY_CODE_REFUSED, { targetUserId, metadata: { refusal: 'target_is_platform_admin', via: 'platform_admin', targetOrganisationId: targetOrg } });
-        return { kind: 'target_is_platform_admin' };
-      }
+      // R.3: the issuer is a live platform administrator (re-checked above), so a platform-administrator target is allowed.
       await this.bind(manager, { organisationId: targetOrg, userId: actorCtx.userId });
       // No finally-rebind (#512 review L3): a throw aborts and rolls back the whole transaction, and a statement on an
       // aborted transaction would only mask the real error (25P02 instead of, say, 23505).
@@ -137,7 +148,7 @@ export class IssuedRecoveryCodeService {
       }
       return issued;
     });
-    return this.answer(outcome, 'platform_admin');
+    return this.answer(outcome);
   }
 
   // ------------------------------------------------------------------ internals
@@ -151,24 +162,24 @@ export class IssuedRecoveryCodeService {
     const state = await this.factors.state(manager, targetUserId);
     if (!state) return { kind: 'not_found' };
     if (!state.totpEnabled) return { kind: 'not_enabled' };
-    const [code] = generateRecoveryCodes(1);
+    const code = generateIssuedRecoveryCode();
     const { expiresAt } = await this.store.issue(manager, {
       userId: targetUserId,
       organisationId: ctx.organisationId,
       issuedBy: ctx.userId,
-      codeHash: hashIssuedRecoveryCode(normaliseRecoveryCode(code!)!),
+      codeHash: hashIssuedRecoveryCode(normaliseIssuedRecoveryCode(code)!),
       ttlMs: ISSUED_RECOVERY_CODE_TTL_MS,
     });
     await this.audit.record(manager, ctx, AuditAction.MFA_ISSUED_RECOVERY_CODE_ISSUED, { targetUserId, metadata: { via, expiresAt: expiresAt.toISOString() } });
-    return { kind: 'issued', code: code!, expiresAt };
+    return { kind: 'issued', code, expiresAt };
   }
 
-  private answer(outcome: Outcome, via: 'ceo' | 'platform_admin'): IssuedRecoveryCode {
+  private answer(outcome: Outcome): IssuedRecoveryCode {
     switch (outcome.kind) {
       case 'not_found':
         throw new NotFoundException();
       case 'target_is_platform_admin':
-        throw new ConflictException(via === 'ceo' ? NOT_AVAILABLE_FOR_ACCOUNT : REQUIRES_SECOND_ADMIN);
+        throw new ConflictException(NOT_AVAILABLE_FOR_ACCOUNT);
       case 'target_is_ceo':
         throw new ConflictException(NOT_AVAILABLE_FOR_ACCOUNT);
       case 'not_enabled':
@@ -176,6 +187,10 @@ export class IssuedRecoveryCodeService {
       case 'issued':
         return { recoveryCode: outcome.code, expiresAt: outcome.expiresAt.toISOString() };
     }
+  }
+
+  private async assertIssuerStepUp(ctx: AuthContext, code: string | undefined): Promise<void> {
+    await this.stepUp.assertFreshCurrentCode(ctx, code, { requiredMessage: STEP_UP_REQUIRED_MESSAGE, notEnabled: new ForbiddenException(ISSUER_NOT_ENROLLED) });
   }
 
   private refuseInspection(ctx: AuthContext): void {

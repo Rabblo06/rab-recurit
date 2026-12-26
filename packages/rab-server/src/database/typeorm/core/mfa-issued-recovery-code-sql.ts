@@ -227,6 +227,13 @@ export const MFA_ISSUED_RECOVERY_CODE_DOWN_SQL = 'DROP TABLE core.mfa_issued_rec
 // ── Runtime statements (TW-2 runtime revision 2, TW-5 §5.4 revision 4), used by the SQL stores ──────────────────────
 export const ORGANISATION_REQUIRE_TWO_FACTOR_READ_SQL = 'SELECT require_two_factor FROM core.organisation WHERE id = $1';
 export const ORGANISATION_REQUIRE_TWO_FACTOR_LOCK_SQL = 'SELECT require_two_factor FROM core.organisation WHERE id = $1 FOR NO KEY UPDATE';
+/**
+ * H98 E (owner, 26 Dec, approved exactly as written): the switch read INSIDE the factor-disable transaction with a share
+ * lock, so a concurrent switch-on (which takes FOR NO KEY UPDATE on the same row) waits for the disable to commit, or the
+ * disable sees the switch on and refuses. crewflow_app holds UPDATE on core.organisation and the bound organisation
+ * passes `organisation_self`, so the row lock is permitted; any other organisation is invisible (no row).
+ */
+export const ORGANISATION_REQUIRE_TWO_FACTOR_SHARE_SQL = 'SELECT require_two_factor FROM core.organisation WHERE id = $1 FOR SHARE';
 export const ORGANISATION_REQUIRE_TWO_FACTOR_WRITE_SQL = 'UPDATE core.organisation SET require_two_factor = $2, updated_at = now() WHERE id = $1';
 
 export const ISSUED_RECOVERY_CODE_REVOKE_LIVE_SQL = `UPDATE core.mfa_issued_recovery_code SET revoked_at = now()

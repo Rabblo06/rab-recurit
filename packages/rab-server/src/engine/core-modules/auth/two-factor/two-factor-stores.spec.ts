@@ -7,6 +7,7 @@ import {
   ISSUED_RECOVERY_CODE_REVOKE_LIVE_SQL,
   ORGANISATION_REQUIRE_TWO_FACTOR_LOCK_SQL,
   ORGANISATION_REQUIRE_TWO_FACTOR_READ_SQL,
+  ORGANISATION_REQUIRE_TWO_FACTOR_SHARE_SQL,
   ORGANISATION_REQUIRE_TWO_FACTOR_WRITE_SQL,
 } from '../../../../database/typeorm/core/mfa-issued-recovery-code-sql';
 import { ISSUED_RECOVERY_CODE_TTL_MS } from '../mfa/recovery-codes';
@@ -36,6 +37,15 @@ describe('SqlOrganisationTwoFactorRequirementStore (TW-2 runtime revision 2)', (
   it('FAIL CLOSED (#512 review L4): an invisible organisation THROWS, never reads as "not required"', async () => {
     const { manager } = fakeManager([[]]);
     await expect(store.read(manager, 'org-1')).rejects.toThrow(/not visible/);
+  });
+
+  it('H98 E: readForShare runs the share-locked read and fails closed the same way', async () => {
+    const on = fakeManager([[{ require_two_factor: true }]]);
+    expect(await store.readForShare(on.manager, 'org-1')).toBe(true);
+    expect(on.calls).toEqual([{ sql: ORGANISATION_REQUIRE_TWO_FACTOR_SHARE_SQL, params: ['org-1'] }]);
+    const off = fakeManager([[{ require_two_factor: false }]]);
+    expect(await store.readForShare(off.manager, 'org-1')).toBe(false);
+    await expect(store.readForShare(fakeManager([[]]).manager, 'org-1')).rejects.toThrow(/not visible/);
   });
 
   it('write: locked read of the previous value, then the update; an invisible organisation changes nothing', async () => {

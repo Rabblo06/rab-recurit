@@ -5,7 +5,7 @@ import { AuditAction, AuditService } from '../../audit/audit.service';
 import { EnvironmentService } from '../../environment/environment.service';
 import { PlatformAdminService } from '../../platform-admin/platform-admin.service';
 import { TenantContextService } from '../../tenant/tenant-context.service';
-import { hashIssuedRecoveryCode, hashRecoveryCode, normaliseRecoveryCode } from '../mfa/recovery-codes';
+import { hashIssuedRecoveryCode, hashRecoveryCode, normaliseIssuedRecoveryCode, normaliseRecoveryCode } from '../mfa/recovery-codes';
 import { ORGANISATION_CEO_CHECK_SQL } from '../two-factor/organisation-ceo';
 import { RefreshTokenService } from '../token/services/refresh-token.service';
 import { IssuedRecoveryCodeRow, IssuedRecoveryCodeStore, PendingIssuedRecoveryCodeStore } from '../two-factor/two-factor-stores';
@@ -164,7 +164,7 @@ function harness(opts: { orgRequires?: boolean; envFlag?: boolean; mobile?: bool
     publish: jest.fn(),
   };
   const env = { get: (key: string) => (key === 'AUTH_MFA_ENFORCE_OTHER_WEB_USERS' ? opts.envFlag === true : false) } as unknown as EnvironmentService;
-  const policy = new LoginSecondFactorPolicyService(env, tenantContext, { read: jest.fn(async () => opts.orgRequires === true), write: jest.fn() });
+  const policy = new LoginSecondFactorPolicyService(env, tenantContext, { read: jest.fn(async () => opts.orgRequires === true), readForShare: jest.fn(async () => opts.orgRequires === true), write: jest.fn() });
   const authService = {
     completeChallengedLogin: jest.fn(async () => {
       if (opts.completeThrows) throw opts.completeThrows;
@@ -195,7 +195,7 @@ function harness(opts: { orgRequires?: boolean; envFlag?: boolean; mobile?: bool
   );
   /** Issues a code the way IssuedRecoveryCodeService does (hash only), committed. */
   const issue = async (code: string, ttlMs = 60 * 60 * 1000, issuedBy = ISSUER) =>
-    tenantContext.runInTenantContext({} as never, (m) => store.issue(m as never, { userId: USER, organisationId: ORG, issuedBy, codeHash: hashIssuedRecoveryCode(normaliseRecoveryCode(code)!), ttlMs }));
+    tenantContext.runInTenantContext({} as never, (m) => store.issue(m as never, { userId: USER, organisationId: ORG, issuedBy, codeHash: hashIssuedRecoveryCode(normaliseIssuedRecoveryCode(code)!), ttlMs }));
   const verify = async (code: string, caps?: string[]): Promise<{ status: number; body: Record<string, unknown> }> => {
     const meta: RequestMeta = { ip: '203.0.113.9', ...(caps ? { clientCapabilities: caps } : {}) };
     try {
@@ -208,8 +208,10 @@ function harness(opts: { orgRequires?: boolean; envFlag?: boolean; mobile?: bool
   return { db: () => db, tenantContext, log, bumpVersion: () => void (db.securityVersion += 1), issue, verify, factors, challenges, authService, notices, setBackup: (code: string) => void db.backupHashes.push(hashRecoveryCode(normaliseRecoveryCode(code)!)) };
 }
 
-const CODE = 'ABCD-EFGH-JKMN-PQRS';
-const OTHER = 'ZZZZ-YYYY-XXXX-WWWW';
+/** R.3 (26 Dec): an issued code is 20 characters in groups of 5; a backup code stays 16 in groups of 4. */
+const CODE = 'ABCDE-FGHJK-MNPQR-STVWX';
+const OTHER = 'ZZZZZ-YYYYY-XXXXX-WWWWW';
+const BACKUP = 'ABCD-EFGH-JKMN-PQRS';
 const actions = (db: Db) => db.audit.map((a) => a.action);
 
 describe('MfaLoginService — redeeming an issued recovery code (PR 4)', () => {
@@ -273,8 +275,8 @@ describe('MfaLoginService — redeeming an issued recovery code (PR 4)', () => {
       expect(actions(db)).toEqual([AuditAction.MFA_CHALLENGE_SUCCEEDED, AuditAction.MFA_ISSUED_RECOVERY_CODE_REDEEMED, AuditAction.MFA_DISABLED]);
       const redeemed = db.audit.find((a) => a.action === AuditAction.MFA_ISSUED_RECOVERY_CODE_REDEEMED)!;
       expect(redeemed.opts).toEqual({ targetUserId: USER, metadata: { issuerId: ISSUER, organisationRequiresTwoFactor: requires } });
-      expect(JSON.stringify(db.audit)).not.toContain(normaliseRecoveryCode(CODE)!);
-      expect(JSON.stringify(db.audit)).not.toContain(hashIssuedRecoveryCode(normaliseRecoveryCode(CODE)!));
+      expect(JSON.stringify(db.audit)).not.toContain(normaliseIssuedRecoveryCode(CODE)!);
+      expect(JSON.stringify(db.audit)).not.toContain(hashIssuedRecoveryCode(normaliseIssuedRecoveryCode(CODE)!));
       expect(h.challenges.consume).toHaveBeenCalledWith(TOKEN);
       expect(h.authService.completeChallengedLogin).toHaveBeenCalledWith(expect.objectContaining({ userId: USER, securityVersion: 8 }), expect.anything(), { afterFactorRemoved: true });
     });
@@ -398,7 +400,7 @@ describe('MfaLoginService — redeeming an issued recovery code (PR 4)', () => {
       it.each([
         [1, 'the bind to the issuer'],
         [2, 'the bind back to the member'],
-      ] as const)('ABUSE (L-D b): bind call %i failing (%s) writes nothing and leaves the code unused', async (bindThrowsOn) => {
+      ] as Array<[1 | 2, string]>)('ABUSE (L-D b): bind call %i failing (%s) writes nothing and leaves the code unused', async (bindThrowsOn) => {
         const h = harness({ issuerAdmin: false, issuerCeo: true, bindThrowsOn });
         await h.issue(CODE);
         h.log.length = 0;
@@ -417,12 +419,20 @@ describe('MfaLoginService — redeeming an issued recovery code (PR 4)', () => {
       });
     });
 
-    it('ABUSE (L1, H76): a member who became a platform administrator after the issue → MFA_CODE_INVALID, code unused', async () => {
-      const h = harness({ targetAdmin: true });
+    it('ABUSE (L1, R.3): a member who became a platform administrator after a CEO issued the code → MFA_CODE_INVALID, code unused', async () => {
+      const h = harness({ issuerAdmin: false, issuerCeo: true, targetAdmin: true });
       await h.issue(CODE);
       expect(await h.verify(CODE)).toMatchObject({ status: 401, body: { code: 'MFA_CODE_INVALID' } });
       untouched(h.db());
       expect(h.db().audit.map((a) => a.opts)).toEqual([expect.objectContaining({ metadata: expect.objectContaining({ reason: 'target_is_platform_admin' }) })]);
+    });
+
+    it('R.3, like Twenty: a code a PLATFORM ADMINISTRATOR issued for a platform administrator redeems (factor reset)', async () => {
+      const h = harness({ issuerAdmin: true, targetAdmin: true });
+      await h.issue(CODE);
+      expect((await h.verify(CODE)).status).toBe(200);
+      expect(h.db().factorOn).toBe(false);
+      expect(actions(h.db())).toContain(AuditAction.MFA_ISSUED_RECOVERY_CODE_REDEEMED);
     });
   });
 
@@ -472,11 +482,19 @@ describe('MfaLoginService — redeeming an issued recovery code (PR 4)', () => {
 
     it('a BACKUP code still signs in normally (factor kept), and costs a recovery attempt', async () => {
       const h = harness({ orgRequires: true, mobile: true });
-      h.setBackup(CODE);
-      expect((await h.verify(CODE, ['mfa-verify'])).status).toBe(200);
+      h.setBackup(BACKUP);
+      expect((await h.verify(BACKUP, ['mfa-verify'])).status).toBe(200);
       expect(h.factors.admitRecoveryAttempt).toHaveBeenCalledTimes(1);
       expect(h.db().factorOn).toBe(true);
       expect(h.authService.completeChallengedLogin).toHaveBeenCalledWith(expect.anything(), expect.anything());
+    });
+
+    it('R.3: the old 16-character shape is never looked up as an issued code (a backup code that does not match is just invalid)', async () => {
+      const h = harness();
+      await h.issue(CODE);
+      expect(await h.verify(BACKUP)).toMatchObject({ status: 401, body: { code: 'MFA_CODE_INVALID' } });
+      expect(h.factors.admitRecoveryAttempt).toHaveBeenCalledTimes(1);
+      expect(h.db().codes[0]!.usedAt).toBeNull();
     });
 
     it('with the PENDING store (today) an issued-looking code is simply MFA_CODE_INVALID', async () => {

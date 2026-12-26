@@ -14,6 +14,7 @@ import {
   MfaIssuedRecoveryCodeState,
   ORGANISATION_REQUIRE_TWO_FACTOR_LOCK_SQL,
   ORGANISATION_REQUIRE_TWO_FACTOR_READ_SQL,
+  ORGANISATION_REQUIRE_TWO_FACTOR_SHARE_SQL,
   ORGANISATION_REQUIRE_TWO_FACTOR_UP_SQL,
   ORGANISATION_REQUIRE_TWO_FACTOR_WRITE_SQL,
   mfaIssuedRecoveryCodeStateProblems,
@@ -40,6 +41,10 @@ describe('TW-2: core.organisation.require_two_factor', () => {
     expect(ORGANISATION_REQUIRE_TWO_FACTOR_READ_SQL).toBe('SELECT require_two_factor FROM core.organisation WHERE id = $1');
     expect(ORGANISATION_REQUIRE_TWO_FACTOR_LOCK_SQL).toBe('SELECT require_two_factor FROM core.organisation WHERE id = $1 FOR NO KEY UPDATE');
     expect(ORGANISATION_REQUIRE_TWO_FACTOR_WRITE_SQL).toBe('UPDATE core.organisation SET require_two_factor = $2, updated_at = now() WHERE id = $1');
+  });
+
+  it('H98 E (approved exactly as written): the share-locked read inside the factor-disable transaction', () => {
+    expect(ORGANISATION_REQUIRE_TWO_FACTOR_SHARE_SQL).toBe('SELECT require_two_factor FROM core.organisation WHERE id = $1 FOR SHARE');
   });
 
   it('the post-condition refuses a missing grant (which would need TW-3) and lost FORCE', () => {

@@ -308,11 +308,13 @@ describeIfDb('wave 4 lane MFA — TOTP, recovery codes, challenge, step-up, admi
     ).rejects.toMatchObject({ code: '42501' });
 
     const ok = await http().post('/rest/v1/auth/mfa/disable').set(bearer(token)).send({ currentPassword: who.password, code: recoveryCodes[1] });
-    expect(ok.status).toBe(204);
+    // Owner rules R.1 (26 Dec): signed out on every device, this one included.
+    expect(ok.status).toBe(200);
+    expect(ok.body).toEqual({ signedOut: true });
     expect((await mfaRow(who.userId)).totp_enabled).toBe(false);
     expect((await mfaRow(who.userId)).totp_secret_encrypted).toBeNull();
-    expect((await http().get('/rest/v1/auth/me').set(bearer(stolen))).status).toBe(401); // other sessions ended
-    expect((await http().get('/rest/v1/auth/me').set(bearer(token))).status).toBe(200);
+    expect((await http().get('/rest/v1/auth/me').set(bearer(stolen))).status).toBe(401);
+    expect((await http().get('/rest/v1/auth/me').set(bearer(token))).status).toBe(401);
     expect((await owner.query(`SELECT count(*)::int AS n FROM core.user_mfa_recovery_code WHERE user_id = $1`, [who.userId]))[0].n).toBe(0);
     expect((await loginWeb(who)).status).toBe(200); // password-only again
     expect((await auditActions(who.userId)).some((a) => a.action === 'user.mfa_disabled')).toBe(true);
@@ -441,7 +443,8 @@ describeIfDb('wave 4 lane MFA — TOTP, recovery codes, challenge, step-up, admi
     const status = await http().get('/rest/v1/auth/mfa').set(bearer(done.body.accessToken));
     expect(status.body).toMatchObject({ enabled: true, enforced: true });
     const off = await http().post('/rest/v1/auth/mfa/disable').set(bearer(done.body.accessToken)).send({ currentPassword: ceo.password, code: done.body.recoveryCodes[0] });
-    // Owner H67 (2a), like Twenty: allowed while required, and EVERY session ends, this one included.
+    // Owner rules R.1 (26 Dec): an AUTH_MFA_ENFORCE_* env class no longer refuses it (only the organisation switch does,
+    // see two-factor-requirement-and-issued-codes); EVERY session ends, this one included.
     expect(off.status).toBe(200);
     expect(off.body).toEqual({ signedOut: true });
     expect((await mfaRow(ceo.userId)).totp_enabled).toBe(false);

@@ -1,12 +1,13 @@
-import { HttpException } from '@nestjs/common';
+import { ForbiddenException, HttpException } from '@nestjs/common';
 
 import { AuditAction, AuditService } from '../../audit/audit.service';
 import { PlatformAdminService } from '../../platform-admin/platform-admin.service';
 import { AuthContext } from '../../tenant/auth-context.interface';
 import { TenantContextService } from '../../tenant/tenant-context.service';
-import { hashIssuedRecoveryCode, ISSUED_RECOVERY_CODE_TTL_MS, normaliseRecoveryCode } from '../mfa/recovery-codes';
+import { hashIssuedRecoveryCode, ISSUED_RECOVERY_CODE_TTL_MS, normaliseIssuedRecoveryCode } from '../mfa/recovery-codes';
 import { LoginAttemptLimiterService } from '../services/login-attempt-limiter.service';
 import { MfaFactorService } from '../services/mfa-factor.service';
+import { StepUpReauthService } from '../services/step-up-reauth.service';
 import { IssuedRecoveryCodeService } from './issued-recovery-code.service';
 import { ORGANISATION_CEO_CHECK_SQL } from './organisation-ceo';
 import { IssuedRecoveryCodeStore, MFA_RECOVERY_ISSUE_UNAVAILABLE, PendingIssuedRecoveryCodeStore } from './two-factor-stores';
@@ -21,6 +22,8 @@ const ADMIN_ORG = '00000000-0000-4000-8000-0000000d0002';
 const CEO = '00000000-0000-4000-8000-0000000d0003';
 const MEMBER = '00000000-0000-4000-8000-0000000d0004';
 const ADMIN = '00000000-0000-4000-8000-0000000d0005';
+/** The issuer's own current authenticator code (R.3/R.4). */
+const TOTP = '123456';
 
 interface Opts {
   isCeo?: boolean;
@@ -32,6 +35,8 @@ interface Opts {
   totpEnabled?: boolean | null;
   store?: IssuedRecoveryCodeStore;
   limited?: boolean;
+  /** The ISSUER has no factor of their own. */
+  issuerNotEnrolled?: boolean;
 }
 
 function harness(o: Opts = {}) {
@@ -49,7 +54,7 @@ function harness(o: Opts = {}) {
   const audit = { record: jest.fn(async () => undefined) };
   const platformAdmin = {
     isPlatformAdmin: jest.fn(async () => o.actorIsAdmin === true),
-    isPlatformAdminTx: jest.fn(async (_m: unknown, who: { userId: string }) => (who.userId === ADMIN ? o.actorIsAdmin === true : o.targetIsAdmin === true)),
+    isPlatformAdminTx: jest.fn(async (_m: unknown, who: { userId: string }) => (who.userId === ADMIN || who.userId === CEO ? o.actorIsAdmin === true : o.targetIsAdmin === true)),
   };
   const limiter = {
     admitIssuedRecoveryCode: jest.fn(async () => {
@@ -65,6 +70,15 @@ function harness(o: Opts = {}) {
     consume: jest.fn(),
     revokeAllForUser: jest.fn(),
   };
+  // The real rules of assertFreshCurrentCode are unit-tested in step-up-reauth.service.spec.ts; this stand-in answers the
+  // same three refusals so the order and the "nothing issued" consequences can be asserted here.
+  const stepUp = {
+    assertFreshCurrentCode: jest.fn(async (_ctx: unknown, code: string | undefined, opts: { requiredMessage: string; notEnabled: HttpException }) => {
+      if (o.issuerNotEnrolled) throw opts.notEnabled;
+      if (!code) throw new ForbiddenException({ code: 'STEP_UP_MFA_REQUIRED', message: opts.requiredMessage });
+      if (code !== TOTP) throw new ForbiddenException({ code: 'STEP_UP_MFA_INVALID' });
+    }),
+  };
   const service = new IssuedRecoveryCodeService(
     tenantContext,
     audit as unknown as AuditService,
@@ -72,8 +86,9 @@ function harness(o: Opts = {}) {
     limiter as unknown as LoginAttemptLimiterService,
     factors as unknown as MfaFactorService,
     store,
+    stepUp as unknown as StepUpReauthService,
   );
-  return { service, store, audit, limiter, sql, factors, manager };
+  return { service, store, audit, limiter, sql, factors, manager, stepUp };
 }
 
 const ceoCtx = (over: Partial<AuthContext> = {}): AuthContext => ({ organisationId: ORG, workspaceId: null, userId: CEO, role: 'ceo', ...over });
@@ -94,31 +109,31 @@ const audited = (h: ReturnType<typeof harness>, action: string) => h.audit.recor
 describe('IssuedRecoveryCodeService — the CEO route', () => {
   it('the CEO issues a code for a member with a factor: 200, shown once, only its hash stored, audited without the code', async () => {
     const h = harness({ isCeo: true });
-    const res = await outcome(() => h.service.issueAsCeo(ceoCtx(), MEMBER));
+    const res = await outcome(() => h.service.issueAsCeo(ceoCtx(), MEMBER, TOTP));
     expect(res.status).toBe(200);
     const code = res.body.recoveryCode as string;
-    expect(code).toMatch(/^[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){3}$/);
+    expect(code).toMatch(/^[0-9A-HJKMNP-TV-Z]{5}(-[0-9A-HJKMNP-TV-Z]{5}){3}$/);
     expect(new Date(res.body.expiresAt as string).getTime()).toBeGreaterThan(Date.now() + ISSUED_RECOVERY_CODE_TTL_MS - 5_000);
     expect(h.store.issue).toHaveBeenCalledWith(expect.anything(), {
       userId: MEMBER,
       organisationId: ORG,
       issuedBy: CEO,
-      codeHash: hashIssuedRecoveryCode(normaliseRecoveryCode(code)!),
+      codeHash: hashIssuedRecoveryCode(normaliseIssuedRecoveryCode(code)!),
       ttlMs: ISSUED_RECOVERY_CODE_TTL_MS,
     });
     const rows = audited(h, AuditAction.MFA_ISSUED_RECOVERY_CODE_ISSUED);
     expect(rows).toHaveLength(1);
     const serialised = JSON.stringify(h.audit.record.mock.calls);
     expect(serialised).not.toContain(code);
-    expect(serialised).not.toContain(normaliseRecoveryCode(code)!);
-    expect(serialised).not.toContain(hashIssuedRecoveryCode(normaliseRecoveryCode(code)!));
+    expect(serialised).not.toContain(normaliseIssuedRecoveryCode(code)!);
+    expect(serialised).not.toContain(hashIssuedRecoveryCode(normaliseIssuedRecoveryCode(code)!));
     expect(serialised).not.toMatch(/@/);
   });
 
   it('every issue goes through store.issue, whose contract revokes the earlier live code in the same transaction (a retry leaves one working code)', async () => {
     const h = harness({ isCeo: true });
-    const first = await outcome(() => h.service.issueAsCeo(ceoCtx(), MEMBER));
-    const second = await outcome(() => h.service.issueAsCeo(ceoCtx(), MEMBER));
+    const first = await outcome(() => h.service.issueAsCeo(ceoCtx(), MEMBER, TOTP));
+    const second = await outcome(() => h.service.issueAsCeo(ceoCtx(), MEMBER, TOTP));
     expect(first.body.recoveryCode).not.toBe(second.body.recoveryCode);
     expect(issued(h)).toBe(2);
   });
@@ -128,14 +143,14 @@ describe('IssuedRecoveryCodeService — the CEO route', () => {
     ['a platform administrator who is not this organisation’s CEO', ceoCtx({ role: '' })],
   ])('ABUSE: %s gets 403; the limiter is not debited and nothing is issued', async (_l, ctx) => {
     const h = harness({ isCeo: false, actorIsAdmin: true });
-    expect(await outcome(() => h.service.issueAsCeo(ctx, MEMBER))).toMatchObject({ status: 403, body: { code: 'FORBIDDEN' } });
+    expect(await outcome(() => h.service.issueAsCeo(ctx, MEMBER, TOTP))).toMatchObject({ status: 403, body: { code: 'FORBIDDEN' } });
     expect(h.limiter.admitIssuedRecoveryCode).not.toHaveBeenCalled();
     expect(issued(h)).toBe(0);
   });
 
   it('ABUSE: a member of another organisation (not visible under the CEO’s binding) is 404, never 403', async () => {
     const h = harness({ isCeo: true, memberVisible: false });
-    expect((await outcome(() => h.service.issueAsCeo(ceoCtx(), MEMBER))).status).toBe(404);
+    expect((await outcome(() => h.service.issueAsCeo(ceoCtx(), MEMBER, TOTP))).status).toBe(404);
     expect(issued(h)).toBe(0);
     const lookup = h.sql.find((q) => q.text.includes('FROM core."user" WHERE id = $1'));
     expect(lookup?.params).toEqual([MEMBER, ORG]);
@@ -143,35 +158,42 @@ describe('IssuedRecoveryCodeService — the CEO route', () => {
 
   it('self → 400 MFA_RECOVERY_SELF, before any lookup', async () => {
     const h = harness({ isCeo: true });
-    expect(await outcome(() => h.service.issueAsCeo(ceoCtx(), CEO))).toMatchObject({ status: 400, body: { code: 'MFA_RECOVERY_SELF' } });
+    expect(await outcome(() => h.service.issueAsCeo(ceoCtx(), CEO, TOTP))).toMatchObject({ status: 400, body: { code: 'MFA_RECOVERY_SELF' } });
     expect(h.sql).toHaveLength(0);
   });
 
   it('a member without a factor → 409 MFA_NOT_ENABLED; nothing issued', async () => {
     const h = harness({ isCeo: true, totpEnabled: false });
-    expect(await outcome(() => h.service.issueAsCeo(ceoCtx(), MEMBER))).toMatchObject({ status: 409, body: { code: 'MFA_NOT_ENABLED' } });
+    expect(await outcome(() => h.service.issueAsCeo(ceoCtx(), MEMBER, TOTP))).toMatchObject({ status: 409, body: { code: 'MFA_NOT_ENABLED' } });
     expect(issued(h)).toBe(0);
   });
 
-  it('a target who is an active platform administrator → 409 MFA_RECOVERY_NOT_AVAILABLE (does not name the claim), audited, nothing issued (H76)', async () => {
+  it('R.3: a non-administrator issuer targeting an active platform administrator → 409 MFA_RECOVERY_NOT_AVAILABLE (does not name the claim), audited, nothing issued', async () => {
     const h = harness({ isCeo: true, targetIsAdmin: true });
-    const res = await outcome(() => h.service.issueAsCeo(ceoCtx(), MEMBER));
+    const res = await outcome(() => h.service.issueAsCeo(ceoCtx(), MEMBER, TOTP));
     expect(res).toMatchObject({ status: 409, body: { code: 'MFA_RECOVERY_NOT_AVAILABLE' } });
     expect(JSON.stringify(res.body)).not.toMatch(/administrator/i);
     expect(audited(h, AuditAction.MFA_ISSUED_RECOVERY_CODE_REFUSED)).toEqual([{ targetUserId: MEMBER, metadata: { refusal: 'target_is_platform_admin', via: 'ceo' } }]);
     expect(issued(h)).toBe(0);
   });
 
+  it('R.3, like Twenty: a CEO who is ALSO a live platform administrator may issue for a platform administrator', async () => {
+    const h = harness({ isCeo: true, actorIsAdmin: true, targetIsAdmin: true });
+    expect((await outcome(() => h.service.issueAsCeo(ceoCtx(), MEMBER, TOTP))).status).toBe(200);
+    expect(audited(h, AuditAction.MFA_ISSUED_RECOVERY_CODE_REFUSED)).toHaveLength(0);
+    expect(issued(h)).toBe(1);
+  });
+
   it('ABUSE (#512 review M4): the CEO cannot issue for another CEO of the organisation → 409 MFA_RECOVERY_NOT_AVAILABLE, audited, nothing issued', async () => {
     const h = harness({ isCeo: true, targetIsCeo: true });
-    expect(await outcome(() => h.service.issueAsCeo(ceoCtx(), MEMBER))).toMatchObject({ status: 409, body: { code: 'MFA_RECOVERY_NOT_AVAILABLE' } });
+    expect(await outcome(() => h.service.issueAsCeo(ceoCtx(), MEMBER, TOTP))).toMatchObject({ status: 409, body: { code: 'MFA_RECOVERY_NOT_AVAILABLE' } });
     expect(audited(h, AuditAction.MFA_ISSUED_RECOVERY_CODE_REFUSED)).toEqual([{ targetUserId: MEMBER, metadata: { refusal: 'target_is_ceo', via: 'ceo' } }]);
     expect(issued(h)).toBe(0);
   });
 
   it('#512 review L2: the member row is locked before the factor state is read', async () => {
     const h = harness({ isCeo: true });
-    expect((await outcome(() => h.service.issueAsCeo(ceoCtx(), MEMBER))).status).toBe(200);
+    expect((await outcome(() => h.service.issueAsCeo(ceoCtx(), MEMBER, TOTP))).status).toBe(200);
     const lock = h.sql.find((q) => q.text.includes('FOR NO KEY UPDATE'));
     expect(lock).toEqual({ text: expect.stringContaining('FROM core."user" WHERE id = $1'), params: [MEMBER] });
     const lockAt = (h.manager.query as jest.Mock).mock.invocationCallOrder[h.sql.indexOf(lock!)]!;
@@ -180,20 +202,20 @@ describe('IssuedRecoveryCodeService — the CEO route', () => {
 
   it('429 from the per-issuer limit (10 per hour) is passed through; nothing is looked up or issued', async () => {
     const h = harness({ isCeo: true, limited: true });
-    expect(await outcome(() => h.service.issueAsCeo(ceoCtx(), MEMBER))).toMatchObject({ status: 429, body: { code: 'MFA_RECOVERY_ISSUE_RATE_LIMITED' } });
+    expect(await outcome(() => h.service.issueAsCeo(ceoCtx(), MEMBER, TOTP))).toMatchObject({ status: 429, body: { code: 'MFA_RECOVERY_ISSUE_RATE_LIMITED' } });
     expect(h.sql.filter((q) => q.text.includes('core."user"'))).toHaveLength(0);
     expect(issued(h)).toBe(0);
   });
 
   it('an Admin Inspect session is refused', async () => {
     const h = harness({ isCeo: true });
-    expect((await outcome(() => h.service.issueAsCeo(ceoCtx({ inspectedBy: ADMIN }), MEMBER))).status).toBe(403);
+    expect((await outcome(() => h.service.issueAsCeo(ceoCtx({ inspectedBy: ADMIN }), MEMBER, TOTP))).status).toBe(403);
     expect(issued(h)).toBe(0);
   });
 
   it('with the PENDING store (today): 503 MFA_RECOVERY_ISSUE_UNAVAILABLE and no issue audit', async () => {
     const h = harness({ isCeo: true, store: new PendingIssuedRecoveryCodeStore() });
-    expect(await outcome(() => h.service.issueAsCeo(ceoCtx(), MEMBER))).toMatchObject({ status: 503, body: { code: MFA_RECOVERY_ISSUE_UNAVAILABLE } });
+    expect(await outcome(() => h.service.issueAsCeo(ceoCtx(), MEMBER, TOTP))).toMatchObject({ status: 503, body: { code: MFA_RECOVERY_ISSUE_UNAVAILABLE } });
     expect(audited(h, AuditAction.MFA_ISSUED_RECOVERY_CODE_ISSUED)).toHaveLength(0);
   });
 });
@@ -201,7 +223,7 @@ describe('IssuedRecoveryCodeService — the CEO route', () => {
 describe('IssuedRecoveryCodeService — the platform-admin route', () => {
   it('a live administrator issues for a member of any organisation: bound to the member’s organisation, audited in both', async () => {
     const h = harness({ actorIsAdmin: true, membershipOrg: ORG });
-    const res = await outcome(() => h.service.issueAsPlatformAdmin(adminCtx(), MEMBER));
+    const res = await outcome(() => h.service.issueAsPlatformAdmin(adminCtx(), MEMBER, TOTP));
     expect(res.status).toBe(200);
     expect(h.store.issue).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ userId: MEMBER, organisationId: ORG, issuedBy: ADMIN }));
     const binds = h.sql.filter((q) => q.text.includes('set_config')).map((q) => q.params[0]);
@@ -212,40 +234,94 @@ describe('IssuedRecoveryCodeService — the platform-admin route', () => {
 
   it('ABUSE: a revoked (not live) administrator is refused before the limiter or any lookup', async () => {
     const h = harness({ actorIsAdmin: false });
-    expect((await outcome(() => h.service.issueAsPlatformAdmin(adminCtx(), MEMBER))).status).toBe(403);
+    expect((await outcome(() => h.service.issueAsPlatformAdmin(adminCtx(), MEMBER, TOTP))).status).toBe(403);
     expect(h.limiter.admitIssuedRecoveryCode).not.toHaveBeenCalled();
     expect(issued(h)).toBe(0);
   });
 
   it('an administrator targeting themselves → 400 MFA_RECOVERY_SELF', async () => {
     const h = harness({ actorIsAdmin: true });
-    expect(await outcome(() => h.service.issueAsPlatformAdmin(adminCtx(), ADMIN))).toMatchObject({ status: 400, body: { code: 'MFA_RECOVERY_SELF' } });
+    expect(await outcome(() => h.service.issueAsPlatformAdmin(adminCtx(), ADMIN, TOTP))).toMatchObject({ status: 400, body: { code: 'MFA_RECOVERY_SELF' } });
   });
 
   it('an unknown member → 404', async () => {
     const h = harness({ actorIsAdmin: true, membershipOrg: null });
-    expect((await outcome(() => h.service.issueAsPlatformAdmin(adminCtx(), MEMBER))).status).toBe(404);
+    expect((await outcome(() => h.service.issueAsPlatformAdmin(adminCtx(), MEMBER, TOTP))).status).toBe(404);
     expect(issued(h)).toBe(0);
   });
 
-  it('another platform administrator as target → 409 MFA_RECOVERY_REQUIRES_SECOND_ADMIN, audited, nothing issued (H76)', async () => {
+  it('R.3, like Twenty: another platform administrator as target is ALLOWED (an administrator may recover an administrator)', async () => {
     const h = harness({ actorIsAdmin: true, targetIsAdmin: true });
-    expect(await outcome(() => h.service.issueAsPlatformAdmin(adminCtx(), MEMBER))).toMatchObject({ status: 409, body: { code: 'MFA_RECOVERY_REQUIRES_SECOND_ADMIN' } });
-    expect(audited(h, AuditAction.MFA_ISSUED_RECOVERY_CODE_REFUSED)).toHaveLength(1);
-    expect(issued(h)).toBe(0);
+    expect((await outcome(() => h.service.issueAsPlatformAdmin(adminCtx(), MEMBER, TOTP))).status).toBe(200);
+    expect(audited(h, AuditAction.MFA_ISSUED_RECOVERY_CODE_REFUSED)).toHaveLength(0);
+    expect(issued(h)).toBe(1);
   });
 
   it('may issue for a CEO (only a platform administrator manages a CEO account)', async () => {
     const h = harness({ actorIsAdmin: true, targetIsCeo: true });
-    expect((await outcome(() => h.service.issueAsPlatformAdmin(adminCtx(), MEMBER))).status).toBe(200);
+    expect((await outcome(() => h.service.issueAsPlatformAdmin(adminCtx(), MEMBER, TOTP))).status).toBe(200);
     expect(issued(h)).toBe(1);
   });
 
   it('#512 review L3: a failing write surfaces its own error; no statement runs on the aborted transaction afterwards', async () => {
     const failing = { issue: jest.fn(async () => Promise.reject(Object.assign(new Error('duplicate key'), { code: '23505' }))), findRedeemable: jest.fn(), consume: jest.fn(), revokeAllForUser: jest.fn() };
     const h = harness({ actorIsAdmin: true, store: failing as unknown as IssuedRecoveryCodeStore });
-    await expect(h.service.issueAsPlatformAdmin(adminCtx(), MEMBER)).rejects.toMatchObject({ code: '23505' });
+    await expect(h.service.issueAsPlatformAdmin(adminCtx(), MEMBER, TOTP)).rejects.toMatchObject({ code: '23505' });
     const binds = h.sql.filter((q) => q.text.includes('set_config')).map((q) => q.params[0]);
     expect(binds).toEqual([ADMIN_ORG, ORG]);
+  });
+});
+
+describe('IssuedRecoveryCodeService — the issuer’s fresh code (owner rules R.3/R.4, Twenty generateRecoveryCode)', () => {
+  const routes: Array<[string, Opts, (h: ReturnType<typeof harness>, code: string | undefined) => Promise<unknown>]> = [
+    ['CEO route', { isCeo: true }, (h, code) => h.service.issueAsCeo(ceoCtx(), MEMBER, code)],
+    ['platform-admin route', { actorIsAdmin: true }, (h, code) => h.service.issueAsPlatformAdmin(adminCtx(), MEMBER, code)],
+  ];
+
+  it.each(routes)('%s: the step-up runs with the issuer’s code and Twenty’s two messages', async (_l, opts, run) => {
+    const h = harness(opts);
+    expect((await outcome(() => run(h, TOTP))).status).toBe(200);
+    expect(h.stepUp.assertFreshCurrentCode).toHaveBeenCalledTimes(1);
+    const [ctx, code, msg] = h.stepUp.assertFreshCurrentCode.mock.calls[0]!;
+    expect((ctx as AuthContext).userId).toBe(opts.isCeo ? CEO : ADMIN);
+    expect(code).toBe(TOTP);
+    expect(msg.requiredMessage).toBe('Enter your two-factor authentication code to generate a recovery code.');
+    expect(msg.notEnabled.getStatus()).toBe(403);
+    expect(msg.notEnabled.getResponse()).toEqual({
+      code: 'STEP_UP_MFA_ENROLMENT_REQUIRED',
+      message: 'Set up two-factor authentication on your own account before generating a recovery code.',
+    });
+  });
+
+  it.each(routes)('ABUSE %s: an issuer WITHOUT two-factor → 403 STEP_UP_MFA_ENROLMENT_REQUIRED; no limiter debit, no lookup, nothing issued', async (_l, opts, run) => {
+    const h = harness({ ...opts, issuerNotEnrolled: true });
+    expect(await outcome(() => run(h, TOTP))).toMatchObject({ status: 403, body: { code: 'STEP_UP_MFA_ENROLMENT_REQUIRED' } });
+    expect(h.limiter.admitIssuedRecoveryCode).not.toHaveBeenCalled();
+    expect(h.sql.filter((q) => q.text.includes('FOR NO KEY UPDATE') || q.text.includes('resolve_membership_for_user'))).toHaveLength(0);
+    expect(issued(h)).toBe(0);
+  });
+
+  it.each(routes)('ABUSE %s: a missing code → 403 STEP_UP_MFA_REQUIRED; a wrong (or replayed) code → 403 STEP_UP_MFA_INVALID; nothing issued', async (_l, opts, run) => {
+    const h = harness(opts);
+    expect(await outcome(() => run(h, undefined))).toMatchObject({ status: 403, body: { code: 'STEP_UP_MFA_REQUIRED' } });
+    expect(await outcome(() => run(h, '000000'))).toMatchObject({ status: 403, body: { code: 'STEP_UP_MFA_INVALID' } });
+    expect(h.limiter.admitIssuedRecoveryCode).not.toHaveBeenCalled();
+    expect(issued(h)).toBe(0);
+  });
+
+  it('a caller who may not issue at all (not the CEO, a revoked admin, self) spends no code: the step-up is not reached', async () => {
+    const notCeo = harness({ isCeo: false });
+    await outcome(() => notCeo.service.issueAsCeo(ceoCtx({ role: 'manager' }), MEMBER, TOTP));
+    const revoked = harness({ actorIsAdmin: false });
+    await outcome(() => revoked.service.issueAsPlatformAdmin(adminCtx(), MEMBER, TOTP));
+    const self = harness({ actorIsAdmin: true });
+    await outcome(() => self.service.issueAsPlatformAdmin(adminCtx(), ADMIN, TOTP));
+    for (const h of [notCeo, revoked, self]) expect(h.stepUp.assertFreshCurrentCode).not.toHaveBeenCalled();
+  });
+
+  it('the step-up runs BEFORE the per-issuer limit (a wrong code costs the factor bucket, not an issue slot)', async () => {
+    const h = harness({ isCeo: true });
+    await outcome(() => h.service.issueAsCeo(ceoCtx(), MEMBER, TOTP));
+    expect(h.stepUp.assertFreshCurrentCode.mock.invocationCallOrder[0]!).toBeLessThan(h.limiter.admitIssuedRecoveryCode.mock.invocationCallOrder[0]!);
   });
 });

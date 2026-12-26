@@ -8,7 +8,7 @@ import { AuthContext } from '../../tenant/auth-context.interface';
 import { TenantContextService } from '../../tenant/tenant-context.service';
 import { RECOVERY_CODE_COUNT } from '../mfa/recovery-codes';
 import { RefreshTokenService } from '../token/services/refresh-token.service';
-import { IssuedRecoveryCodeStore } from '../two-factor/two-factor-stores';
+import { IssuedRecoveryCodeStore, OrganisationTwoFactorRequirementStore } from '../two-factor/two-factor-stores';
 import { LoginAttemptLimiterService } from './login-attempt-limiter.service';
 import { LoginSecondFactorPolicyService } from './login-second-factor-policy.service';
 import { MfaFactorService } from './mfa-factor.service';
@@ -74,6 +74,12 @@ const REASON_MAX = 500;
  *    closed. A reset clears the factor and every recovery code, ends ALL the target's sessions and refresh tokens, bumps
  *    their security version, is audited in both organisations with the reason, and emails the target.
  */
+/** R.1 (26 Dec): the one refusal of turning your own factor off. */
+const REQUIRED_BY_ORGANISATION = {
+  code: 'MFA_REQUIRED_BY_ORGANISATION',
+  message: 'Your organisation requires two-factor authentication, so it can’t be turned off.',
+} as const;
+
 @Injectable()
 export class MfaManagementService {
   constructor(
@@ -91,6 +97,7 @@ export class MfaManagementService {
     private readonly notices: MfaSecurityNoticeService,
     private readonly reauth: OidcReauthService,
     private readonly issuedCodes: IssuedRecoveryCodeStore,
+    private readonly organisationRequirement: OrganisationTwoFactorRequirementStore,
   ) {}
 
   async status(ctx: AuthContext): Promise<MfaStatus> {
@@ -168,40 +175,46 @@ export class MfaManagementService {
   }
 
   /**
-   * Turns the caller's own factor off. Owner H67 (2a), 26 Dec 2026, like Twenty: allowed even while the organisation
-   * requires two-factor (Twenty lets an enforced member remove their own method). Then the server signs the person out
-   * EVERYWHERE, this session included, so the next sign-in is the forced set-up (`requirement: 'enroll'`); the answer
-   * says so (`signedOut: true`). Not required: other sessions end, this one stays (unchanged). The same applies to the
-   * AUTH_MFA_ENFORCE_* env classes (lead, 26 Dec: they are replaced by the organisation setting; recorded for the owner).
+   * Turns the caller's own factor off. Owner rules R.1 (26 Dec 21:00, replacing H67 (2a)):
+   *  - While the caller's organisation has "Require two-factor" on, it is REFUSED: 403 MFA_REQUIRED_BY_ORGANISATION,
+   *    nothing changes, and no code is spent (the switch is read before the proof). The AUTH_MFA_ENFORCE_* env classes
+   *    no longer refuse it (R.1: the organisation switch is the only rule; the env flags are retired next).
+   *  - Otherwise the factor goes off and the person is signed out on EVERY device, this session included
+   *    (`{ signedOut: true }`; the web route also clears the auth cookies). Every session row is revoked and the
+   *    security version moves in the same transaction, so the current access token is dead at once server-side.
    *
-   * The requirement is read BEFORE the disable transaction, in its own read (`isEnforced`); a read error aborts the
-   * disable (fail closed). A switch turned on between that read and the disable commit is not seen by this request: the
-   * factor goes off with only the other sessions ended, and the next sign-in is still the forced set-up, because sign-in
-   * reads the switch itself. Reading it inside the transaction with a share lock is new SQL and is with the owner (H98);
-   * not built.
+   * Race (H98 E, approved): the switch is read again INSIDE the disable transaction with
+   * `SELECT require_two_factor FROM core.organisation WHERE id = $1 FOR SHARE`. Turning the switch on takes
+   * FOR NO KEY UPDATE on the same row, which conflicts with FOR SHARE: either the switch-on waits for this commit
+   * (and the person is then forced to set up at the next sign-in, which reads the switch itself), or this read sees it
+   * on and the whole transaction rolls back with the same 403. A read error aborts the disable (fail closed).
+   * Stricter than Twenty, by owner rule: Twenty's `deleteTwoFactorAuthenticationMethod`
+   * (two-factor-authentication.resolver.ts:234-275, fresh copy 1cfdd015) lets an enforced member remove their own
+   * method and only forces set-up at the next sign-in; R.1 refuses it while the switch is on.
    */
-  async disable(ctx: AuthContext, proof: OptionalPasswordProof): Promise<{ signedOut: boolean }> {
+  async disable(ctx: AuthContext, proof: OptionalPasswordProof): Promise<{ signedOut: true }> {
     this.refuseInspection(ctx);
+    const organisationId = ctx.organisationId;
+    // Before the proof, in its own read, so a refused attempt burns no code.
+    if (organisationId && (await this.tenantContext.runInTenantContext(ctx, (manager) => this.organisationRequirement.read(manager, organisationId)))) {
+      throw new ForbiddenException(REQUIRED_BY_ORGANISATION);
+    }
     const { method } = await this.stepUp.assertIdentityProof(ctx, proof, { requireFactor: true, allowRecoveryCode: true });
     if (method === null) throw new ConflictException({ code: 'MFA_NOT_ENABLED', message: 'Two-factor authentication is already off.' });
-    const enforced = await this.isEnforced(ctx);
     const notice = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
+      if (organisationId && (await this.organisationRequirement.readForShare(manager, organisationId))) throw new ForbiddenException(REQUIRED_BY_ORGANISATION);
       if (!(await this.factors.disable(manager, ctx.userId))) throw new ConflictException({ code: 'MFA_NOT_ENABLED', message: 'Two-factor authentication is already off.' });
       // PR 4 (TW-5 §5.4): a one-time code issued for this account dies with the factor it was meant to replace.
       await this.issuedCodes.revokeAllForUser(manager, ctx.userId);
-      await this.audit.record(manager, ctx, AuditAction.MFA_DISABLED, { targetUserId: ctx.userId, metadata: { provedWith: method, signedOutEverywhere: enforced } });
-      if (enforced) {
-        // H67 (2a): every session, the current one included; each revoke deletes its session-cache key after commit.
-        await this.refreshTokens.revokeAllForUser(manager, ctx.userId, 'mfa_disabled_while_required');
-        await this.securityVersion.bumpUser(manager, ctx.userId);
-      } else {
-        await this.endOtherSessions(manager, ctx, 'mfa_disabled');
-      }
+      await this.audit.record(manager, ctx, AuditAction.MFA_DISABLED, { targetUserId: ctx.userId, metadata: { provedWith: method, signedOutEverywhere: true } });
+      // R.1: every session, the current one included; each revoke deletes its session-cache key after commit.
+      await this.refreshTokens.revokeAllForUser(manager, ctx.userId, 'mfa_disabled');
+      await this.securityVersion.bumpUser(manager, ctx.userId);
       return this.notices.enqueue(manager, ctx.organisationId!, ctx.userId, 'disabled');
     });
     this.notices.publish(notice);
     await this.stepUp.clearGrant(ctx.sessionId);
-    return { signedOut: enforced };
+    return { signedOut: true };
   }
 
   async adminReset(actorCtx: AuthContext, targetUserId: string, input: AdminMfaResetInput): Promise<{ reset: true; revokedSessions: number }> {

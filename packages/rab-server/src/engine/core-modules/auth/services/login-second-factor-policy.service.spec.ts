@@ -5,7 +5,7 @@ import { LoginSecondFactorPolicyService, SecondFactorSubject } from './login-sec
 
 /** The pending store (TW-2 not migrated yet) — every organisation reads "not required". */
 const pendingStore = new PendingOrganisationTwoFactorRequirementStore();
-const switchStore = (value: boolean): OrganisationTwoFactorRequirementStore => ({ read: jest.fn(async () => value), write: jest.fn() });
+const switchStore = (value: boolean): OrganisationTwoFactorRequirementStore => ({ read: jest.fn(async () => value), readForShare: jest.fn(async () => value), write: jest.fn() });
 
 function policyWith(flags: Record<string, unknown>, facts: { totpEnabled: boolean; isInitialManager: boolean }, store: OrganisationTwoFactorRequirementStore = pendingStore) {
   const env = { get: (key: string) => flags[key] ?? (key === 'AUTH_MFA_MOBILE_POLICY' ? 'exempt' : false) } as unknown as EnvironmentService;
@@ -171,7 +171,7 @@ describe('LoginSecondFactorPolicyService (wave 4)', () => {
     });
 
     it('fails closed: a store error propagates (no session on an unknown requirement)', async () => {
-      const failing: OrganisationTwoFactorRequirementStore = { read: jest.fn(async () => { throw new Error('store down'); }), write: jest.fn() };
+      const failing: OrganisationTwoFactorRequirementStore = { read: jest.fn(async () => { throw new Error('store down'); }), readForShare: jest.fn(), write: jest.fn() };
       await expect(policyWith({}, none, failing).requirementFor(subject())).rejects.toThrow('store down');
     });
   });

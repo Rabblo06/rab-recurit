@@ -8,6 +8,7 @@ import {
   ISSUED_RECOVERY_CODE_REVOKE_LIVE_SQL,
   ORGANISATION_REQUIRE_TWO_FACTOR_LOCK_SQL,
   ORGANISATION_REQUIRE_TWO_FACTOR_READ_SQL,
+  ORGANISATION_REQUIRE_TWO_FACTOR_SHARE_SQL,
   ORGANISATION_REQUIRE_TWO_FACTOR_WRITE_SQL,
 } from '../../../../database/typeorm/core/mfa-issued-recovery-code-sql';
 import { ISSUED_RECOVERY_CODE_TTL_MS } from '../mfa/recovery-codes';
@@ -39,6 +40,13 @@ export abstract class OrganisationTwoFactorRequirementStore {
    * organisation behaves today.
    */
   abstract read(manager: EntityManager, organisationId: string): Promise<boolean>;
+
+  /**
+   * H98 E: the same answer, read with a SHARE lock on the organisation row, held until the caller's transaction ends.
+   * Used by the factor disable so the switch cannot be turned on between this read and the disable commit. Fails
+   * closed like `read`.
+   */
+  abstract readForShare(manager: EntityManager, organisationId: string): Promise<boolean>;
 
   /**
    * Sets the switch for the bound organisation. Returns the PREVIOUS value, or null when the organisation row is not
@@ -86,6 +94,10 @@ export class PendingOrganisationTwoFactorRequirementStore extends OrganisationTw
     return false;
   }
 
+  async readForShare(): Promise<boolean> {
+    return false;
+  }
+
   async write(): Promise<{ previous: boolean } | null> {
     throw new ServiceUnavailableException({
       statusCode: HttpStatus.SERVICE_UNAVAILABLE,
@@ -128,6 +140,12 @@ export class SqlOrganisationTwoFactorRequirementStore extends OrganisationTwoFac
   async read(manager: EntityManager, organisationId: string): Promise<boolean> {
     const [row] = await manager.query<Array<{ require_two_factor: boolean }>>(ORGANISATION_REQUIRE_TWO_FACTOR_READ_SQL, [organisationId]);
     // Fail closed (#512 review L4): an invisible organisation is an error, never "not required".
+    if (!row) throw new Error('two-factor requirement: organisation not visible in the bound tenant context');
+    return row.require_two_factor === true;
+  }
+
+  async readForShare(manager: EntityManager, organisationId: string): Promise<boolean> {
+    const [row] = await manager.query<Array<{ require_two_factor: boolean }>>(ORGANISATION_REQUIRE_TWO_FACTOR_SHARE_SQL, [organisationId]);
     if (!row) throw new Error('two-factor requirement: organisation not visible in the bound tenant context');
     return row.require_two_factor === true;
   }

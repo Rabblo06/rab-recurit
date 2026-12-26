@@ -7,6 +7,7 @@ import request from 'supertest';
 import { DataSource } from 'typeorm';
 
 import { AppModule } from '../../app.module';
+import { hotp, totpStepAt, TOTP_STEP_SECONDS } from '../../engine/core-modules/auth/mfa/totp';
 import { PasswordHashingService } from '../../engine/core-modules/auth/services/password-hashing.service';
 import { isOrganisationCeoTx } from '../../engine/core-modules/auth/two-factor/organisation-ceo';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
@@ -28,6 +29,10 @@ import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
  *  - the platform-admin route: an unknown organisation is 404;
  *  - issued codes: CEO-only, own organisation (404 outside), one live code, single use, the redeem turns the factor off
  *    and signs the member out elsewhere;
+ *  - owner rules R.3/R.4 (26 Dec): the issuer needs their own two-factor and a fresh current code; a platform
+ *    administrator may issue for another administrator, nobody else may (20-character codes, groups of 5);
+ *  - owner rules R.1 and H98 E: turning your own two-factor off is refused while the switch is on (also when the switch
+ *    is turned on concurrently, under the share lock), and otherwise signs you out everywhere;
  *  - the table itself (TW-5): no context = zero rows, another organisation's rows invisible, WITH CHECK, the issuer must
  *    be the bound user, the composite key, the CHECKs, one live code, and no DELETE / TRUNCATE / out-of-list UPDATE.
  */
@@ -67,6 +72,33 @@ describeIfDb('PR 4: two-factor switch and issued recovery codes (integration)', 
     return { secret, token };
   }
 
+  /**
+   * R.3/R.4: an issuer enrols through the real flow and then proves a FRESH current code on every issue. The server
+   * accepts a step inside ±1 of now and strictly after the last one used, so each issuer's steps are tracked and, when
+   * the next free step is too far ahead, this waits for the clock (at most one 30-second step).
+   */
+  const issuerSteps = new Map<string, { secret: Buffer; lastStep: number }>();
+  async function enrolIssuer(who: TestIdentity): Promise<string> {
+    const { secret, token } = await enrolKeepingSession(who);
+    issuerSteps.set(who.userId, { secret, lastStep: totpStepAt(Date.now()) - 1 });
+    return token;
+  }
+  async function freshCode(who: { userId: string }): Promise<string> {
+    const issuer = issuerSteps.get(who.userId);
+    if (!issuer) throw new Error('freshCode: enrol the issuer with enrolIssuer first');
+    for (;;) {
+      const now = totpStepAt(Date.now());
+      const next = Math.max(issuer.lastStep + 1, now);
+      if (next <= now + 1) {
+        issuer.lastStep = next;
+        return hotp(issuer.secret, next);
+      }
+      const intoStepMs = Date.now() % (TOTP_STEP_SECONDS * 1000);
+      await new Promise((resolve) => setTimeout(resolve, TOTP_STEP_SECONDS * 1000 - intoStepMs + 100));
+    }
+  }
+  const ISSUED_CODE_SHAPE = /^[0-9A-HJKMNP-TV-Z]{5}(-[0-9A-HJKMNP-TV-Z]{5}){3}$/;
+
   const passwordLogin = (who: TestIdentity, headers: Record<string, string> = {}) =>
     http().post('/rest/v1/auth/login').set(headers).send({ email: who.email, password: who.password });
 
@@ -104,7 +136,8 @@ describeIfDb('PR 4: two-factor switch and issued recovery codes (integration)', 
     managerA = await factory.createInternalManager(orgA, { label: 'pr4-mgr-a' });
     ceoB = await factory.createInternalManager(orgB, { type: ManagerType.CEO, label: 'pr4-ceo-b' });
     memberB = await factory.createInternalManager(orgB, { label: 'pr4-member-b' });
-    ceoToken = await factory.login(ceoA);
+    // R.3: the CEO issues recovery codes below, which needs the CEO's own two-factor (the enrolling session is kept).
+    ceoToken = await enrolIssuer(ceoA);
     managerToken = await factory.login(managerA);
   });
 
@@ -214,11 +247,13 @@ describeIfDb('PR 4: two-factor switch and issued recovery codes (integration)', 
   });
 
   describe('POST /members/:userId/two-factor/recovery-code (CEO only, own organisation)', () => {
-    const issue = (token: string, userId: string, body: Record<string, unknown> = {}) =>
+    const issueRaw = (token: string, userId: string, body: Record<string, unknown> = {}) =>
       http().post(`/rest/v1/members/${userId}/two-factor/recovery-code`).set('Authorization', `Bearer ${token}`).send(body);
+    /** As `issuer` (default ceoA), with that issuer's fresh current code. */
+    const issue = async (token: string, userId: string, issuer: { userId: string } = ceoA) => issueRaw(token, userId, { code: await freshCode(issuer) });
 
     it('ABUSE: a Manager with role.manage (not the CEO) gets 403', async () => {
-      const res = await issue(managerToken, ceoA.userId);
+      const res = await issueRaw(managerToken, ceoA.userId, { code: '123456' });
       expect(res.status).toBe(403);
       expect(res.body).toMatchObject({ code: 'FORBIDDEN', message: expect.stringMatching(/Only the CEO/) });
     });
@@ -235,8 +270,36 @@ describeIfDb('PR 4: two-factor switch and issued recovery codes (integration)', 
     });
 
     it('self → 400 MFA_RECOVERY_SELF; any body field → 400', async () => {
-      expect((await issue(ceoToken, ceoA.userId)).body.code).toBe('MFA_RECOVERY_SELF');
-      expect((await issue(ceoToken, managerA.userId, { organisationId: orgA.id })).status).toBe(400);
+      expect((await issueRaw(ceoToken, ceoA.userId, { code: '123456' })).body.code).toBe('MFA_RECOVERY_SELF');
+      expect((await issueRaw(ceoToken, managerA.userId, { code: '123456', organisationId: orgA.id })).status).toBe(400);
+      expect((await issueRaw(ceoToken, managerA.userId, { code: 123456 })).status).toBe(400);
+    });
+
+    it('ABUSE (R.3/R.4): the CEO’s own fresh code is required — missing → 403 STEP_UP_MFA_REQUIRED, wrong → STEP_UP_MFA_INVALID, replayed → STEP_UP_MFA_INVALID; nothing issued', async () => {
+      const member = await factory.createInternalManager(orgA, { label: 'pr4-stepup-member' });
+      await enrol(member);
+      const missing = await issueRaw(ceoToken, member.userId);
+      expect(missing.status).toBe(403);
+      expect(missing.body).toMatchObject({ code: 'STEP_UP_MFA_REQUIRED', message: 'Enter your two-factor authentication code to generate a recovery code.' });
+      expect((await issueRaw(ceoToken, member.userId, { code: '000000' })).body.code).toBe('STEP_UP_MFA_INVALID');
+      const code = await freshCode(ceoA);
+      expect((await issueRaw(ceoToken, member.userId, { code })).status).toBe(200);
+      const replay = await issueRaw(ceoToken, member.userId, { code });
+      expect(replay.status).toBe(403);
+      expect(replay.body.code).toBe('STEP_UP_MFA_INVALID');
+      const rows = await admin.query(`SELECT count(*)::int AS n FROM core.mfa_issued_recovery_code WHERE user_id = $1`, [member.userId]);
+      expect(rows[0].n).toBe(1);
+    });
+
+    it('ABUSE (R.3): a CEO WITHOUT two-factor of their own → 403 STEP_UP_MFA_ENROLMENT_REQUIRED, nothing issued', async () => {
+      const otherOrg = await factory.createOrganisation('pr4-noenrol');
+      const ceo = await factory.createInternalManager(otherOrg, { type: ManagerType.CEO, label: 'pr4-noenrol-ceo' });
+      const member = await factory.createInternalManager(otherOrg, { label: 'pr4-noenrol-member' });
+      await enrol(member);
+      const res = await issueRaw(await factory.login(ceo), member.userId, { code: '123456' });
+      expect(res.status).toBe(403);
+      expect(res.body).toMatchObject({ code: 'STEP_UP_MFA_ENROLMENT_REQUIRED', message: 'Set up two-factor authentication on your own account before generating a recovery code.' });
+      expect(await admin.query(`SELECT 1 FROM core.mfa_issued_recovery_code WHERE user_id = $1`, [member.userId])).toEqual([]);
     });
 
     it('issue → one live code (a new issue revokes the earlier one) → the member redeems it ONCE: factor off, other sessions ended, notice and audit', async () => {
@@ -246,7 +309,7 @@ describeIfDb('PR 4: two-factor switch and issued recovery codes (integration)', 
       expect((await http().get('/rest/v1/auth/mfa').set(bearer(otherSession))).status).toBe(200);
       const first = await issue(ceoToken, member.userId);
       expect(first.status).toBe(200);
-      expect(first.body.recoveryCode).toMatch(/^[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){3}$/);
+      expect(first.body.recoveryCode).toMatch(ISSUED_CODE_SHAPE);
       const second = await issue(ceoToken, member.userId);
       expect(second.status).toBe(200);
       const live = await admin.query(`SELECT count(*)::int AS n FROM core.mfa_issued_recovery_code WHERE user_id = $1 AND used_at IS NULL AND revoked_at IS NULL`, [member.userId]);
@@ -272,17 +335,19 @@ describeIfDb('PR 4: two-factor switch and issued recovery codes (integration)', 
       expect((await http().get('/rest/v1/auth/mfa').set(bearer(otherSession))).status).toBe(401);
       const redeemed = await admin.query(`SELECT 1 FROM core.audit_log WHERE target_user_id = $1 AND action = 'mfa.issued_recovery_code_redeemed'`, [member.userId]);
       expect(redeemed).toHaveLength(1);
-      // Single use: with the factor off there is no challenge left to replay it into, and the row stays used.
+      // Single use: with the factor off there is no challenge left to replay it into, and the row stays used. The factor
+      // stays off: R.1 makes two-factor optional, so without the organisation switch the next sign-in is password-only
+      // (with the switch on it is the forced set-up — the H67 (1a) path above).
       expect((await passwordLogin(member)).status).toBe(200);
     });
 
     it('ABUSE: a code from a CEO who is no longer the CEO is dead at redeem (401), and the factor stays on', async () => {
       // The redeem re-checks the issuer as the issuer (the member's RLS view cannot see another user's CEO profile).
       const issuer = await factory.createInternalManager(orgA, { type: ManagerType.CEO, label: 'pr4-exceo' });
-      const issuerToken = await factory.login(issuer);
+      const issuerToken = await enrolIssuer(issuer);
       const member = await factory.createInternalManager(orgA, { label: 'pr4-exceo-member' });
       await enrol(member);
-      const issued = await issue(issuerToken, member.userId);
+      const issued = await issue(issuerToken, member.userId, issuer);
       expect(issued.status).toBe(200);
       await admin.query(`UPDATE core.manager_profile SET archived_at = now(), archived_by = user_id WHERE user_id = $1`, [issuer.userId]);
       const login = await passwordLogin(member);
@@ -297,22 +362,32 @@ describeIfDb('PR 4: two-factor switch and issued recovery codes (integration)', 
       expect(failed?.metadata).toMatchObject({ reason: 'issuer_no_longer_allowed' });
     });
 
-    it('ABUSE (H76): a platform administrator is never a target: 409 on the CEO route and on the admin route, no code row, refusal audited', async () => {
-      const pa = await factory.createInternalManager(orgA, { platformAdmin: true, label: 'pr4-h76-target' });
+    it('R.3, like Twenty: a CEO cannot issue for a platform administrator (409, audited, no row); a platform administrator can, and the code redeems', async () => {
+      const pa = await factory.createInternalManager(orgA, { platformAdmin: true, label: 'pr4-r3-target' });
       await enrol(pa);
-      const issuerAdmin = await factory.createInternalManager(orgB, { platformAdmin: true, label: 'pr4-h76-issuer' });
+      const issuerAdmin = await factory.createInternalManager(orgB, { platformAdmin: true, label: 'pr4-r3-issuer' });
       const viaCeo = await issue(ceoToken, pa.userId);
       expect(viaCeo.status).toBe(409);
       expect(viaCeo.body.code).toBe('MFA_RECOVERY_NOT_AVAILABLE');
-      const viaAdmin = await http().post(`/rest/v1/admin/users/${pa.userId}/two-factor/recovery-code`).set(bearer(await factory.login(issuerAdmin))).send({});
-      expect(viaAdmin.status).toBe(409);
-      expect(viaAdmin.body.code).toBe('MFA_RECOVERY_REQUIRES_SECOND_ADMIN');
+      expect(JSON.stringify(viaCeo.body)).not.toMatch(/administrator/i);
       expect(await admin.query(`SELECT 1 FROM core.mfa_issued_recovery_code WHERE user_id = $1`, [pa.userId])).toEqual([]);
       const refusals = await admin.query(`SELECT metadata FROM core.audit_log WHERE target_user_id = $1 AND action = 'mfa.issued_recovery_code_refused'`, [pa.userId]);
-      expect(refusals.map((r: { metadata: { refusal: string; via: string } }) => `${r.metadata.via}:${r.metadata.refusal}`).sort()).toEqual(['ceo:target_is_platform_admin', 'platform_admin:target_is_platform_admin']);
+      expect(refusals.map((r: { metadata: { refusal: string; via: string } }) => `${r.metadata.via}:${r.metadata.refusal}`)).toEqual(['ceo:target_is_platform_admin']);
+
+      const adminToken = await enrolIssuer(issuerAdmin);
+      const viaAdmin = await http().post(`/rest/v1/admin/users/${pa.userId}/two-factor/recovery-code`).set(bearer(adminToken)).send({ code: await freshCode(issuerAdmin) });
+      expect(viaAdmin.status).toBe(200);
+      expect(viaAdmin.body.recoveryCode).toMatch(ISSUED_CODE_SHAPE);
+      const login = await passwordLogin(pa);
+      expect(login.status).toBe(409);
+      const ok = await http().post('/rest/v1/auth/mfa/challenge/verify').send({ challengeToken: login.body.challengeToken, code: viaAdmin.body.recoveryCode });
+      expect(ok.status).toBe(200);
+      expect(ok.body.twoFactorTurnedOff).toBe(true);
+      const [user] = await admin.query(`SELECT totp_enabled FROM core."user" WHERE id = $1`, [pa.userId]);
+      expect(user.totp_enabled).toBe(false);
     });
 
-    it('ABUSE (H76 at redeem): a member who became a platform administrator after the issue cannot redeem (401), the factor stays on', async () => {
+    it('ABUSE (R.3 at redeem): a member who became a platform administrator after a CEO issued the code cannot redeem it (401), the factor stays on', async () => {
       const member = await factory.createInternalManager(orgA, { label: 'pr4-h76-late' });
       await enrol(member);
       const issued = await issue(ceoToken, member.userId);
@@ -331,13 +406,14 @@ describeIfDb('PR 4: two-factor switch and issued recovery codes (integration)', 
   });
 
   describe('POST /admin/users/:userId/two-factor/recovery-code (platform administrator), end to end', () => {
-    const adminIssue = (token: string, userId: string) => http().post(`/rest/v1/admin/users/${userId}/two-factor/recovery-code`).set(bearer(token)).send({});
+    const adminIssue = async (token: string, userId: string, issuer: { userId: string }) =>
+      http().post(`/rest/v1/admin/users/${userId}/two-factor/recovery-code`).set(bearer(token)).send({ code: await freshCode(issuer) });
 
     it('L-D (c): a platform administrator issues a member of another organisation a code; the member redeems it: factor off, signed in', async () => {
       const pa = await factory.createInternalManager(orgB, { platformAdmin: true, label: 'pr4-pa-issuer' });
       const member = await factory.createInternalManager(orgA, { label: 'pr4-pa-member' });
       await enrol(member);
-      const issued = await adminIssue(await factory.login(pa), member.userId);
+      const issued = await adminIssue(await enrolIssuer(pa), member.userId, pa);
       expect(issued.status).toBe(200);
       const [row] = await admin.query(`SELECT organisation_id, issued_by FROM core.mfa_issued_recovery_code WHERE user_id = $1 AND used_at IS NULL AND revoked_at IS NULL`, [member.userId]);
       // The code lives in the MEMBER's organisation, issued by the administrator.
@@ -355,7 +431,7 @@ describeIfDb('PR 4: two-factor switch and issued recovery codes (integration)', 
       const pa = await factory.createInternalManager(orgB, { platformAdmin: true, label: 'pr4-pa-revoked' });
       const member = await factory.createInternalManager(orgA, { label: 'pr4-pa-revoked-member' });
       await enrol(member);
-      const issued = await adminIssue(await factory.login(pa), member.userId);
+      const issued = await adminIssue(await enrolIssuer(pa), member.userId, pa);
       expect(issued.status).toBe(200);
       await admin.query(`UPDATE core.platform_admin SET revoked_at = now(), security_version = security_version + 1 WHERE user_id = $1`, [pa.userId]);
       const login = await passwordLogin(member);
@@ -367,6 +443,20 @@ describeIfDb('PR 4: two-factor switch and issued recovery codes (integration)', 
       expect(user.totp_enabled).toBe(true);
       const [code] = await admin.query(`SELECT used_at FROM core.mfa_issued_recovery_code WHERE user_id = $1 AND revoked_at IS NULL`, [member.userId]);
       expect(code.used_at).toBeNull();
+    });
+
+    it('ABUSE (R.3/R.4): an administrator without two-factor → 403 STEP_UP_MFA_ENROLMENT_REQUIRED; with it, a missing code → STEP_UP_MFA_REQUIRED; nothing issued', async () => {
+      const pa = await factory.createInternalManager(orgB, { platformAdmin: true, label: 'pr4-pa-stepup' });
+      const member = await factory.createInternalManager(orgA, { label: 'pr4-pa-stepup-member' });
+      await enrol(member);
+      const route = `/rest/v1/admin/users/${member.userId}/two-factor/recovery-code`;
+      const unenrolled = await http().post(route).set(bearer(await factory.login(pa))).send({ code: '123456' });
+      expect(unenrolled.status).toBe(403);
+      expect(unenrolled.body.code).toBe('STEP_UP_MFA_ENROLMENT_REQUIRED');
+      const token = await enrolIssuer(pa);
+      expect((await http().post(route).set(bearer(token)).send({})).body.code).toBe('STEP_UP_MFA_REQUIRED');
+      expect((await http().post(route).set(bearer(token)).send({ code: '000000' })).body.code).toBe('STEP_UP_MFA_INVALID');
+      expect(await admin.query(`SELECT 1 FROM core.mfa_issued_recovery_code WHERE user_id = $1`, [member.userId])).toEqual([]);
     });
   });
 
@@ -386,6 +476,93 @@ describeIfDb('PR 4: two-factor switch and issued recovery codes (integration)', 
       expect(rows).toHaveLength(1);
       expect(rows[0].used_at).toBeNull();
       expect(rows[0].revoked_at).not.toBeNull();
+    });
+
+    it('R.3: soft delete cancels ALL of the user’s codes — the live issued code is revoked and every backup code is gone', async () => {
+      const member = await factory.createInternalManager(orgA, { label: 'pr4-del-enrolled' });
+      await enrol(member);
+      const backups = await admin.query(`SELECT count(*)::int AS n FROM core.user_mfa_recovery_code WHERE user_id = $1`, [member.userId]);
+      expect(backups[0].n).toBe(10);
+      const issued = await http().post(`/rest/v1/members/${member.userId}/two-factor/recovery-code`).set(bearer(ceoToken)).send({ code: await freshCode(ceoA) });
+      expect(issued.status).toBe(200);
+      const del = await http().delete(`/rest/v1/managers/${member.profileId}`).set(bearer(ceoToken)).send({ currentPassword: ceoA.password });
+      expect(del.status).toBe(204);
+      const [user] = await admin.query(`SELECT deleted_at, totp_enabled FROM core."user" WHERE id = $1`, [member.userId]);
+      expect(user.deleted_at).not.toBeNull();
+      expect(user.totp_enabled).toBe(false);
+      expect((await admin.query(`SELECT count(*)::int AS n FROM core.user_mfa_recovery_code WHERE user_id = $1`, [member.userId]))[0].n).toBe(0);
+      const rows = await admin.query(`SELECT used_at, revoked_at FROM core.mfa_issued_recovery_code WHERE user_id = $1`, [member.userId]);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ used_at: null, revoked_at: expect.any(Date) });
+    });
+  });
+
+  describe('turning your own two-factor off (owner rules R.1, H98 E)', () => {
+    const setSwitch = async (on: boolean) => {
+      const res = await http().patch('/rest/v1/workspace/security/two-factor').set(bearer(ceoToken)).send({ twoFactorRequired: on });
+      expect(res.status).toBe(200);
+    };
+    const disable = (token: string, who: TestIdentity, code: string) => http().post('/rest/v1/auth/mfa/disable').set(bearer(token)).send({ currentPassword: who.password, code });
+    const factorRow = async (who: TestIdentity) =>
+      (await admin.query(`SELECT totp_enabled, totp_last_used_step FROM core."user" WHERE id = $1`, [who.userId]))[0] as { totp_enabled: boolean; totp_last_used_step: string | null };
+
+    it('ABUSE (R.1): while the switch is on → 403 MFA_REQUIRED_BY_ORGANISATION; the factor stays on, the code is NOT spent, the session lives', async () => {
+      const member = await factory.createInternalManager(orgA, { label: 'pr4-r1-on' });
+      const token = await enrolIssuer(member);
+      await setSwitch(true);
+      try {
+        const before = await factorRow(member);
+        const res = await disable(token, member, await freshCode(member));
+        expect(res.status).toBe(403);
+        expect(res.body).toMatchObject({ code: 'MFA_REQUIRED_BY_ORGANISATION' });
+        const after = await factorRow(member);
+        expect(after.totp_enabled).toBe(true);
+        expect(after.totp_last_used_step).toBe(before.totp_last_used_step);
+        expect((await http().get('/rest/v1/auth/mfa').set(bearer(token))).status).toBe(200);
+      } finally {
+        await setSwitch(false);
+      }
+    });
+
+    it('R.1: with the switch off the factor goes off and EVERY session ends, this one included ({ signedOut: true })', async () => {
+      const member = await factory.createInternalManager(orgA, { label: 'pr4-r1-off' });
+      const token = await enrolIssuer(member);
+      const res = await disable(token, member, await freshCode(member));
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({ signedOut: true });
+      expect((await factorRow(member)).totp_enabled).toBe(false);
+      expect((await http().get('/rest/v1/auth/mfa').set(bearer(token))).status).toBe(401);
+      // A fresh sign-in is password-only again (two-factor is optional while the switch is off).
+      expect((await passwordLogin(member)).status).toBe(200);
+    });
+
+    it('ABUSE (race, H98 E): a switch-on that commits while the disable waits on the share lock is seen → 403, the factor stays on', async () => {
+      const member = await factory.createInternalManager(orgA, { label: 'pr4-r1-race' });
+      const token = await enrolIssuer(member);
+      // A concurrent "turn it on": the runtime role holds the organisation row FOR NO KEY UPDATE (what the switch write
+      // takes), so the disable's FOR SHARE read must wait for it.
+      const runner = runtime.createQueryRunner();
+      await runner.connect();
+      await runner.startTransaction();
+      let settled = false;
+      try {
+        await runner.query(`SELECT set_config('rab.organisation_id', $1, true), set_config('rab.user_id', $2, true)`, [orgA.id, ceoA.userId]);
+        await runner.query('SELECT require_two_factor FROM core.organisation WHERE id = $1 FOR NO KEY UPDATE', [orgA.id]);
+        const pending = disable(token, member, await freshCode(member)).then((r) => ((settled = true), r));
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        expect(settled).toBe(false); // blocked on the share lock
+        await runner.query('UPDATE core.organisation SET require_two_factor = true, updated_at = now() WHERE id = $1', [orgA.id]);
+        await runner.commitTransaction();
+        const res = await pending;
+        expect(res.status).toBe(403);
+        expect(res.body.code).toBe('MFA_REQUIRED_BY_ORGANISATION');
+        expect((await factorRow(member)).totp_enabled).toBe(true);
+        expect((await http().get('/rest/v1/auth/mfa').set(bearer(token))).status).toBe(200);
+      } finally {
+        if (runner.isTransactionActive) await runner.rollbackTransaction();
+        await runner.release();
+        await setSwitch(false);
+      }
     });
   });
 

@@ -36,13 +36,17 @@ export function generateRecoveryCodes(count = RECOVERY_CODE_COUNT): string[] {
 
 /** Canonical 16-symbol form, or null when the input cannot be a recovery code. */
 export function normaliseRecoveryCode(input: unknown): string | null {
+  return normaliseCode(input, CODE_LENGTH);
+}
+
+function normaliseCode(input: unknown, length: number): string | null {
   if (typeof input !== 'string' || input.length > 64) return null;
   const compact = input
     .replace(/[\s-]/g, '')
     .toUpperCase()
     .replace(/O/g, '0')
     .replace(/[IL]/g, '1');
-  if (compact.length !== CODE_LENGTH) return null;
+  if (compact.length !== length) return null;
   for (const ch of compact) if (!CROCKFORD.includes(ch)) return null;
   return compact;
 }
@@ -54,10 +58,27 @@ export function hashRecoveryCode(normalised: string): string {
 
 /**
  * Admin sign-in like Twenty, PR 4 (Twenty's 1-hour admin-issued recovery code): a one-time code a CEO or platform
- * administrator issues for a member. Same format and input rules as the backup codes above, so the challenge field
- * accepts either. A DIFFERENT hash domain, so an issued code can never match a stored backup-code hash or the reverse.
+ * administrator issues for a member. Owner rules 26 Dec 21:00, R.3, like Twenty
+ * (two-factor-authentication-recovery-code.constant.ts: length 20, groups of 5, alphabet 0-9 A-Z without I L O U): 20
+ * symbols of the same 32-symbol alphabet, shown as `XXXXX-XXXXX-XXXXX-XXXXX` (100 bits). Same input rules as the backup
+ * codes (case, dashes and spaces ignored; O→0, I/L→1). The length alone tells the two kinds apart in the challenge field,
+ * and a DIFFERENT hash domain means an issued code can never match a stored backup-code hash or the reverse.
  */
 export const ISSUED_RECOVERY_CODE_TTL_MS = 60 * 60 * 1000;
+const ISSUED_CODE_LENGTH = 20;
+const ISSUED_CODE_GROUP = 5;
+
+/** One fresh issued recovery code in display form (`XXXXX-XXXXX-XXXXX-XXXXX`). */
+export function generateIssuedRecoveryCode(): string {
+  let raw = '';
+  for (let i = 0; i < ISSUED_CODE_LENGTH; i += 1) raw += CROCKFORD[randomInt(CROCKFORD.length)];
+  return raw.replace(new RegExp(`(.{${ISSUED_CODE_GROUP}})(?=.)`, 'g'), '$1-');
+}
+
+/** Canonical 20-symbol form of an issued recovery code, or null when the input cannot be one. */
+export function normaliseIssuedRecoveryCode(input: unknown): string | null {
+  return normaliseCode(input, ISSUED_CODE_LENGTH);
+}
 
 /** Hex SHA-256 of the NORMALISED issued code (what TW-5 stores, and what the redeem peek matches on). */
 export function hashIssuedRecoveryCode(normalised: string): string {

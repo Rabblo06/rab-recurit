@@ -97,11 +97,11 @@ export class MembersController {
   async issueRecoveryCode(
     @AuthUser() ctx: AuthContext,
     @Param('userId', new ParseUUIDPipe()) userId: string,
-    @Body() _dto: IssueRecoveryCodeDto,
+    @Body() dto: IssueRecoveryCodeDto,
     @Res({ passthrough: true }) response: Response,
   ) {
     try {
-      return await this.issuedRecoveryCodes.issueAsCeo(ctx, userId);
+      return await this.issuedRecoveryCodes.issueAsCeo(ctx, userId, dto.code);
     } catch (error) {
       if (error instanceof HttpException && error.getStatus() === HttpStatus.TOO_MANY_REQUESTS) {
         const body = error.getResponse() as { retryAfter?: number };

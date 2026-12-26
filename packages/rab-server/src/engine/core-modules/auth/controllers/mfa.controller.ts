@@ -76,24 +76,20 @@ export class MfaController {
   }
 
   /**
-   * 204 when the organisation does not require two-factor (other sessions end, this one stays). Owner H67 (2a): when it
-   * does, 200 `{ signedOut: true }` — every session of the account was revoked, this one included — and a web response
-   * also clears the auth cookies (the same names /auth/logout clears), so the browser is signed out at once. The cookie
-   * clear only removes the browser's copy; the rows are already revoked. MFA_REQUIRED_BY_POLICY is no longer answered.
+   * Owner rules R.1 (26 Dec): 200 `{ signedOut: true }` — every session of the account was revoked, this one included —
+   * and a web response also clears the auth cookies (the same names /auth/logout clears), so the browser is signed out
+   * at once. The cookie clear only removes the browser's copy; the rows are already revoked. While the organisation
+   * requires two-factor: 403 MFA_REQUIRED_BY_ORGANISATION and nothing changes.
    */
   @Post('mfa/disable')
   @MobileApplication()
+  @HttpCode(HttpStatus.OK)
   @Throttle(MFA_THROTTLE)
   @RateLimitRequired()
-  async disable(@AuthUser() ctx: AuthContext, @Body() dto: MfaStepUpDto, @Res({ passthrough: true }) response: Response): Promise<{ signedOut: true } | void> {
-    const { signedOut } = await this.mfa.disable(ctx, { currentPassword: dto.currentPassword, code: dto.code });
-    if (!signedOut) {
-      response.status(HttpStatus.NO_CONTENT);
-      return;
-    }
+  async disable(@AuthUser() ctx: AuthContext, @Body() dto: MfaStepUpDto, @Res({ passthrough: true }) response: Response): Promise<{ signedOut: true }> {
+    const result = await this.mfa.disable(ctx, { currentPassword: dto.currentPassword, code: dto.code });
     clearAuthCookies(response, authCookieModeFromEnv(this.env));
-    response.status(HttpStatus.OK);
-    return { signedOut: true };
+    return result;
   }
 
   /**
@@ -145,9 +141,9 @@ export class MfaAdminController {
   @HttpCode(HttpStatus.OK)
   @Throttle(MFA_THROTTLE)
   @RateLimitRequired()
-  async issueRecoveryCode(@AuthUser() ctx: AuthContext, @Param('userId', ParseUUIDPipe) userId: string, @Body() _dto: IssueRecoveryCodeDto, @Res({ passthrough: true }) response: Response) {
+  async issueRecoveryCode(@AuthUser() ctx: AuthContext, @Param('userId', ParseUUIDPipe) userId: string, @Body() dto: IssueRecoveryCodeDto, @Res({ passthrough: true }) response: Response) {
     try {
-      return await this.issuedRecoveryCodes.issueAsPlatformAdmin(ctx, userId);
+      return await this.issuedRecoveryCodes.issueAsPlatformAdmin(ctx, userId, dto.code);
     } catch (error) {
       setRetryAfter(error, response);
       throw error;

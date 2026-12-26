@@ -7,7 +7,7 @@ import { PlatformAdminService } from '../../platform-admin/platform-admin.servic
 import { AuthContext } from '../../tenant/auth-context.interface';
 import { TenantContextService } from '../../tenant/tenant-context.service';
 import { capabilityForSecondFactor, clientCannotFinishSecondFactor, clientUpdateRequiredBody } from '../constants/client-capabilities';
-import { hashIssuedRecoveryCode, normaliseRecoveryCode } from '../mfa/recovery-codes';
+import { hashIssuedRecoveryCode, normaliseIssuedRecoveryCode, normaliseRecoveryCode } from '../mfa/recovery-codes';
 import { base32Encode, formatManualKey, totpProvisioningUri } from '../mfa/totp';
 import { isOrganisationCeoTx } from '../two-factor/organisation-ceo';
 import { IssuedRecoveryCodeStore } from '../two-factor/two-factor-stores';
@@ -100,8 +100,11 @@ export class MfaLoginService {
     await this.factors.admitAttempt(login.userId);
     // PR 4: anything shaped like a recovery code (a backup code or an issued one-time code) also costs one attempt of
     // the recovery bucket (5 per 15 min per user, 429 MFA_RECOVERY_RATE_LIMITED), before it is checked.
-    const recoveryCode = normaliseRecoveryCode(code);
-    if (recoveryCode) await this.factors.admitRecoveryAttempt(login.userId);
+    // R.3 (26 Dec): an issued code is 20 characters in groups of 5, a backup code 16 in groups of 4; the shapes never
+    // overlap, so at most one of these is set.
+    const backupCode = normaliseRecoveryCode(code);
+    const issuedCode = normaliseIssuedRecoveryCode(code);
+    if (backupCode || issuedCode) await this.factors.admitRecoveryAttempt(login.userId);
     const ctx = this.ctxFor(login);
     const verified = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       const result = await this.factors.verify(manager, login.userId, code, { allowRecoveryCode: true });
@@ -115,7 +118,7 @@ export class MfaLoginService {
     });
     if (verified) return this.finish(token as string, login, meta);
     // PR 4: not the factor and not a backup code — maybe a one-time code issued by the CEO or a platform administrator.
-    const redeemed = recoveryCode ? await this.redeemIssuedCode(login, recoveryCode, meta) : null;
+    const redeemed = issuedCode ? await this.redeemIssuedCode(login, issuedCode, meta) : null;
     if (redeemed?.kind === 'redeemed') return this.finishAfterFactorRemoved(token as string, login, redeemed.securityVersion, meta);
     // A refused issued code gets its own audit reason; the answer to the client is the same MFA_CODE_INVALID either way.
     await this.recordFailure(ctx, login, redeemed?.kind === 'refused' ? redeemed.refusal : 'code');
@@ -208,7 +211,7 @@ export class MfaLoginService {
         // #512 review M1 (part): an account that could not finish signing in anyway keeps its factor and its code.
         if (account.status !== 'active' && account.status !== 'invited') throw new IssuedCodeRedeemAborted('stale');
         // #512 review L1: the issuer must STILL be allowed to issue it (this organisation's CEO, or a live platform admin),
-        // and the member must not have become a platform administrator since (H76). Otherwise the code is dead.
+        // and, for a CEO's code, the member must not have become a platform administrator since (R.3). Otherwise the code is dead.
         // The CEO check reads the issuer's own manager_profile and role rows, which the member's RLS view cannot see (a
         // member without manager.manage sees only its own profile and its workspace). So it runs bound as the issuer, in
         // the same organisation and transaction, and the member's identity is bound again before anything is written.
@@ -225,7 +228,11 @@ export class MfaLoginService {
           }
         }
         if (!(issuerIsPlatformAdmin || issuerIsCeo)) throw new IssuedCodeRedeemAborted('invalid', false, 'issuer_no_longer_allowed');
-        if (await this.platformAdmin.isPlatformAdminTx(manager, { userId: login.userId })) throw new IssuedCodeRedeemAborted('invalid', false, 'target_is_platform_admin');
+        // R.3 (26 Dec, like Twenty's generateRecoveryCode): only a platform administrator may recover a platform
+        // administrator. A code a CEO issued is dead once its member holds the claim; an administrator's code is not.
+        if (!issuerIsPlatformAdmin && (await this.platformAdmin.isPlatformAdminTx(manager, { userId: login.userId }))) {
+          throw new IssuedCodeRedeemAborted('invalid', false, 'target_is_platform_admin');
+        }
         const { organisationRequiresTwoFactor, enrolmentCouldFollow } = await this.policy.enrolmentCouldFollowFactorRemoval(manager, login.organisationId);
         if (enrolmentCouldFollow && clientCannotFinishSecondFactor('enroll', mobileTransport, meta.clientCapabilities)) {
           throw new IssuedCodeRedeemAborted('client_update_required', organisationRequiresTwoFactor);
