@@ -103,11 +103,28 @@ describeIfDb('Apps / logic functions: the H80 admin switch (integration)', () =>
 
   it('ABUSE: with the switch ON, a Manager (not the current Initial Manager) still never sees logic functions', async () => {
     const org = await aiOrganisation(kit, 'lf-switch-manager', { logicFunctions: true });
+    // The CEO's function exists, so there is something a leak would show.
+    const ceoFn = await createFn(org.token);
+    expect(ceoFn.status).toBe(201);
     const m = await manager(kit, org.orgId);
     expect(status(await http().get('/rest/v1/logic-functions').set(bearer(m.token)))).toEqual(NOT_AVAILABLE);
     expect(status(await createFn(m.token))).toEqual(NOT_AVAILABLE);
+    // Info-4 (review of f19c14dfe): the exact answer, unconditionally. A Manager holds role.view (ROLE_DEFS), has no custom
+    // role in their own workspace, and sees the organisation's system roles; the logic-functions section is unavailable.
+    const [{ n: systemRoles }] = (await kit.owner.query(
+      `SELECT count(*)::int AS n FROM core.role WHERE organisation_id = $1 AND is_system AND (workspace_id IS NULL OR workspace_id = $2)`,
+      [org.orgId, m.id.workspaceId],
+    )) as Array<{ n: number }>;
     const custom = await http().get('/rest/v1/apps/custom').set(bearer(m.token));
-    if (custom.status === 200) expect(custom.body.logicFunctions).toMatchObject({ available: false, count: 0 });
+    expect({ status: custom.status, body: custom.body }).toEqual({
+      status: 200,
+      body: {
+        logicFunctions: { available: false, count: 0, items: [] },
+        roles: { available: true, count: 0, items: [] },
+        defaultRoles: { available: true, count: systemRoles },
+      },
+    });
+    expect(JSON.stringify(custom.body)).not.toContain(ceoFn.body.id);
   });
 
   it('ABUSE: with the switch ON but the organisation AI switch OFF, the CEO is refused', async () => {

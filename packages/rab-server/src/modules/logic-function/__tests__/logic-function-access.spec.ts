@@ -108,6 +108,27 @@ describe('LogicFunctionAccessService: the existing AI gates, uniform 404 (owner-
       expect(on.manager.query).toHaveBeenCalledWith(expect.stringMatching(/core\.ai_actor_eligible\(\)[\s\S]*logic_functions_enabled[\s\S]*organisation_id = \$1/), ['org-a']);
       await expect(on.service.assertStillEligibleTx(on.manager as never, { ...CTX, organisationId: null })).rejects.toBeInstanceOf(LogicFunctionNotAvailableException);
     });
+
+    // Info-1 (review of f19c14dfe): a database error inside the transaction is the same uniform 404 as the guard and the
+    // run gate, never a 500 that tells the caller something went wrong past the gate, and never an allow.
+    it('ABUSE: a database error re-reading ai.use or the eligibility / switch row is the uniform 404 (fail closed)', async () => {
+      const permissionError = access(jest.fn());
+      permissionError.permissions.userHasPermissionTx.mockRejectedValueOnce(new Error('canceling statement due to statement timeout'));
+      await expect(permissionError.service.assertStillEligibleTx(permissionError.manager as never, CTX)).rejects.toBeInstanceOf(LogicFunctionNotAvailableException);
+      expect(permissionError.manager.query).not.toHaveBeenCalled();
+
+      const queryError = access(jest.fn());
+      queryError.manager.query.mockRejectedValueOnce(new Error('current transaction is aborted'));
+      await expect(queryError.service.assertStillEligibleTx(queryError.manager as never, CTX)).rejects.toBeInstanceOf(LogicFunctionNotAvailableException);
+    });
+
+    it('ABUSE: an empty or malformed eligibility row refuses', async () => {
+      for (const rows of [[], [{ eligible: 'true', switch_on: true }], [{ eligible: true, switch_on: 1 }], [{ eligible: true }]]) {
+        const a = access(jest.fn());
+        a.manager.query.mockResolvedValueOnce(rows as never);
+        await expect(a.service.assertStillEligibleTx(a.manager as never, CTX)).rejects.toBeInstanceOf(LogicFunctionNotAvailableException);
+      }
+    });
   });
 
   const guardFor = (svc: LogicFunctionAccessService, kind: unknown) => {

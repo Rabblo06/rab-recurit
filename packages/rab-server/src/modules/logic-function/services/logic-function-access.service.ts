@@ -65,13 +65,21 @@ export class LogicFunctionAccessService {
   /**
    * Inside the caller's tenant-bound transaction: `ai.use` re-read from PostgreSQL (never the request snapshot alone), the
    * eligibility predicate the RLS policies use, and the admin switch, so a role revoked or a switch turned off after the
-   * request started is refused here.
+   * request started is refused here. A database error while reading any of them is the same uniform 404 as the guard and
+   * the run gate (fail closed: nothing is allowed unless every read answered and said yes).
    */
   async assertStillEligibleTx(manager: EntityManager, ctx: AuthContext): Promise<void> {
     if (!ctx.organisationId) throw new LogicFunctionNotAvailableException();
-    if (!(await this.permissions.userHasPermissionTx(manager, ctx, PermissionFlag.AI_USE))) throw new LogicFunctionNotAvailableException();
-    const [row] = await manager.query<Array<{ eligible: boolean; switch_on: boolean | null }>>(LOGIC_FUNCTION_STILL_ELIGIBLE_SQL, [ctx.organisationId]);
-    if (row?.eligible !== true || row.switch_on !== true) throw new LogicFunctionNotAvailableException();
+    let allowed = false;
+    try {
+      if (await this.permissions.userHasPermissionTx(manager, ctx, PermissionFlag.AI_USE)) {
+        const [row] = await manager.query<Array<{ eligible: boolean; switch_on: boolean | null }>>(LOGIC_FUNCTION_STILL_ELIGIBLE_SQL, [ctx.organisationId]);
+        allowed = row?.eligible === true && row.switch_on === true;
+      }
+    } catch {
+      allowed = false;
+    }
+    if (!allowed) throw new LogicFunctionNotAvailableException();
   }
 
   /** Non-throwing form for the Apps inventory (a refused gate shows the section as unavailable, never an error). */

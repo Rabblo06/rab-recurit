@@ -23,6 +23,8 @@ const TABLE = 'core.organisation_ai_setting';
 const TRIGGER = '_organisation_ai_setting_grant_parity_update';
 const PREVIOUS_ALLOW_LIST = ['enabled', 'updated_by', 'reason', 'updated_at', 'agents_enabled'] as const;
 const NEW_ALLOW_LIST = [...PREVIOUS_ALLOW_LIST, 'logic_functions_enabled'] as const;
+/** SQL-REVIEW §113: the policy count "must equal the pre-migration count (5)"; both the measured count and the literal are required. */
+const EXPECTED_POLICIES = 5;
 
 const guardSql = (columns: readonly string[]) =>
   `CREATE TRIGGER ${TRIGGER} BEFORE UPDATE ON core."organisation_ai_setting" FOR EACH ROW EXECUTE FUNCTION core.owner_login_grant_parity_guard(${columns.map((c) => `'${c}'`).join(', ')})`;
@@ -75,7 +77,8 @@ export class LogicFunctionAdminSwitch1786724650000 implements MigrationInterface
     const after = await guardArguments(runner);
     if (
       check.app_update !== true || check.app_select !== true || check.public_select !== false || check.public_update !== false ||
-      check.app_table_update !== false || check.app_delete !== false || check.forced !== true || check.policies !== policiesBefore?.n ||
+      check.app_table_update !== false || check.app_delete !== false || check.forced !== true ||
+      policiesBefore?.n !== EXPECTED_POLICIES || check.policies !== EXPECTED_POLICIES || check.policies !== policiesBefore?.n ||
       check.default_not_null !== true || check.app_bypass !== false || !same(after, NEW_ALLOW_LIST)
     ) {
       throw new Error(`${this.name}: post-condition failed ${JSON.stringify({ ...check, guard: after })}`);
