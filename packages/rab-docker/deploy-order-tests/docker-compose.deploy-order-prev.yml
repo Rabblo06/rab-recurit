@@ -14,6 +14,12 @@
 # previous release's compose files.
 #
 # Such an image has no db-setup.sh either, so db-setup does nothing here (exit 0, rab-api's depends_on is satisfied).
+# WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: that release's own value, "30" on both services (cd7c7e32 / 0e0a6edd
+# docker-compose.image.yml). This release's files set "300" (idle-quiet B1, 924856944), which those images refuse at boot
+# ("must not be greater than 60", BUG-010; owner decision Q27, 2026-12-23: R254 gets its own original value).
+# db-harden (5ef01fac4, after both releases) runs ./db-setup.sh harden: that release had no such service, so it does nothing
+# here either (exit 0; nothing depends on it). BUG-010: without this the PREV deploy stopped at once on
+# `exec: "./db-setup.sh": stat ./db-setup.sh: no such file or directory` (db-harden's container could not be created).
 # PG_DATABASE_URL below is the production files' own expression (the crewflow_owner URL), repeated so the old image's login
 # is explicit in this overlay.
 
@@ -21,10 +27,14 @@ services:
   db-setup:
     entrypoint: ["/bin/sh", "-c", "exit 0"]
 
+  db-harden:
+    entrypoint: ["/bin/sh", "-c", "exit 0"]
+
   rab-api:
     entrypoint: ["/sbin/tini", "-s", "--"]
     command: ["./api-prestart.sh"]
     environment:
+      WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: "30"
       PG_DATABASE_URL: ${PG_DATABASE_URL:-postgresql://crewflow_owner:${PG_DATABASE_APP_PASSWORD:-}@${PG_DATABASE_HOST:-db}:${PG_DATABASE_PORT:-5432}/${PG_DATABASE_NAME:-crewflow}?sslmode=verify-full}
 
   rab-worker:
@@ -32,4 +42,5 @@ services:
     command: ["node", "packages/rab-worker/dist/main.js"]
     init: true
     environment:
+      WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: "30"
       PG_DATABASE_URL: ${PG_DATABASE_URL:-postgresql://crewflow_owner:${PG_DATABASE_APP_PASSWORD:-}@${PG_DATABASE_HOST:-db}:${PG_DATABASE_PORT:-5432}/${PG_DATABASE_NAME:-crewflow}?sslmode=verify-full}
