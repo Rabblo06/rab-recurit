@@ -5,8 +5,10 @@
  * 127.0.0.1:6379, so the test suites can run as the restricted `crewflow` ACL user and the job fails on any ACL denial.
  *
  *   node packages/rab-docker/scripts/ci-restricted-redis.cjs start   # env: REDIS_CI_APP_PASSWORD, REDIS_CI_AUDIT_PASSWORD,
- *                                                                     #      REDIS_CI_TEST_ADMIN_PASSWORD, and each one's
- *                                                                     #      SHA-256 as <name>_SHA256 (computed by the workflow)
+ *                                                                     #      REDIS_CI_TEST_ADMIN_PASSWORD, and the audit and
+ *                                                                     #      test users' SHA-256 as <name>_SHA256 (computed by
+ *                                                                     #      the workflow); the app user's hash is made by the
+ *                                                                     #      production entrypoint from REDIS_URL (H52)
  *   node packages/rab-docker/scripts/ci-restricted-redis.cjs check   # env: REDIS_CI_AUDIT_PASSWORD; fails on any ACL LOG entry
  *   node packages/rab-docker/scripts/ci-restricted-redis.cjs stop    # removes the container by its exact name
  *
@@ -127,14 +129,16 @@ function start() {
   const audit = process.env.REDIS_CI_AUDIT_PASSWORD ?? '';
   const testAdmin = process.env.REDIS_CI_TEST_ADMIN_PASSWORD ?? '';
   if ([app, audit, testAdmin].some((v) => v.length < 32) || new Set([app, audit, testAdmin]).size !== 3) throw new Error('REDIS_CI_APP_PASSWORD, REDIS_CI_AUDIT_PASSWORD and REDIS_CI_TEST_ADMIN_PASSWORD must be three different values of 32+ characters');
-  const appHash = hashFromEnv('REDIS_CI_APP_PASSWORD_SHA256');
+  if (!/^[0-9a-f]{32,}$/.test(app)) throw new Error('REDIS_CI_APP_PASSWORD must be 32+ lower-case hex characters (openssl rand -hex 32), as the production rab-redis requires');
+  // H52: the app user's hash is made by the production entrypoint itself, from REDIS_URL (the path production runs).
   const auditHash = hashFromEnv('REDIS_CI_AUDIT_PASSWORD_SHA256');
   const testAdminHash = hashFromEnv('REDIS_CI_TEST_ADMIN_PASSWORD_SHA256');
-  if (new Set([appHash, auditHash, testAdminHash]).size !== 3) throw new Error('the three password hashes must differ');
+  if (auditHash === testAdminHash) throw new Error('the two CI password hashes must differ');
   const spec = productionRedisRunSpec(render([PRODUCTION]), { auditHash, testAdminHash });
   docker(['rm', '-f', CONTAINER]);
-  const run = docker(['run', '-d', '--name', CONTAINER, '-p', '127.0.0.1:6379:6379', '-e', 'CREWFLOW_REDIS_PASSWORD_SHA256', '--entrypoint', spec.entrypoint, spec.image, ...spec.args], {
-    env: { ...process.env, CREWFLOW_REDIS_PASSWORD_SHA256: appHash },
+  // The URL travels in the environment (`-e REDIS_URL` names it; the value is never on a command line).
+  const run = docker(['run', '-d', '--name', CONTAINER, '-p', '127.0.0.1:6379:6379', '-e', 'REDIS_URL', '--entrypoint', spec.entrypoint, spec.image, ...spec.args], {
+    env: { ...process.env, REDIS_URL: `redis://crewflow:${app}@rab-redis:6379` },
   });
   if (run.status !== 0) throw new Error(`docker run failed: ${run.stderr}`);
   waitHealthy();

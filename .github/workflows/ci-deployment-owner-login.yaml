@@ -169,7 +169,7 @@ jobs:
           X="$D/docker-compose.external-db.yml"
           mkdir -p "$t/project-ext"
           for e in compose-own-admin.env compose-own-owner.env; do
-            { cat "$t/$e"; for k in ACCOUNTS_URL APP_SECRET APP_URL CORS_ORIGINS CREWFLOW_AUDIT_SINK CREWFLOW_REDIS_PASSWORD CREWFLOW_REDIS_PASSWORD_SHA256 EMAIL_DRIVER S3_ACCESS_KEY_ID S3_BUCKET S3_ENDPOINT S3_REGION S3_SECRET_ACCESS_KEY TRUSTED_PROXY_CIDRS; do echo "$k=placeholder"; done; } > "$t/ext-$e"
+            { cat "$t/$e"; for k in ACCOUNTS_URL APP_SECRET APP_URL CORS_ORIGINS CREWFLOW_AUDIT_SINK EMAIL_DRIVER REDIS_URL S3_ACCESS_KEY_ID S3_BUCKET S3_ENDPOINT S3_REGION S3_SECRET_ACCESS_KEY TRUSTED_PROXY_CIDRS; do echo "$k=placeholder"; done; } > "$t/ext-$e"
             echo "docker compose config: $X ($e, standalone)"
             docker compose --env-file "$t/ext-$e" --project-directory "$t/project-ext" -f "$X" config -q
             if docker compose --env-file "$t/ext-$e" --project-directory "$t/project-ext" -f "$X" config --services | grep -qx db; then

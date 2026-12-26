@@ -314,32 +314,50 @@ services:
     # platform without a host secret directory cannot mount an ACL file, so the users are config directives here:
     #   default      ON, with the SHA-256 of 32 random bytes made at every start and never kept (nobody can log in as it;
     #                25.3: a disabled default user loses AOF data on Redis 7.4). Same command set as crewflow.
-    #   crewflow     the application user of REDIS_URL, by CREWFLOW_REDIS_PASSWORD_SHA256 ONLY: the plain password
-    #                (CREWFLOW_REDIS_PASSWORD) never enters this container. +@all minus @admin and @dangerous (CONFIG, DEBUG,
+    #   crewflow     the application user of REDIS_URL (owner answer H52, 2026-12-26): the entrypoint reads the password
+    #                from the SAME REDIS_URL rab-api and rab-worker receive, hashes it (SHA-256) inside this container at every
+    #                start, and removes REDIS_URL before Redis starts; it is never logged, never written to disk or the repo.
+    #                +@all minus @admin and @dangerous (CONFIG, DEBUG,
     #                SHUTDOWN, ACL, ...), FLUSHALL, FLUSHDB, KEYS and SWAPDB; plus INFO and the five CLIENT subcommands BullMQ
     #                uses, and never CLIENT SETINFO (owner decision 2026-12-19, option a: `-client|setinfo`; +@all would
     #                otherwise grant it, it is in @connection/@slow). The app switches ioredis CLIENT SETINFO off (R7).
     #   healthcheck  PING only, no password (its REDISCLI_AUTH below is not a secret).
     # The entrypoint fills the two '#@...@' placeholders, then execs the image's own entrypoint. It REFUSES to start (exit 64)
-    # unless CREWFLOW_REDIS_PASSWORD_SHA256 is 64 lower-case hex characters and not the SHA-256 of an empty value (which would
-    # let anyone log in with an empty password), refuses the same empty digest for the default user's hash (a failed random
-    # read), and removes the variable from the environment
-    # Redis runs with. The hash stays visible to whoever can run `docker inspect` on this host (a hash, never the password).
+    # unless REDIS_URL is exactly redis://crewflow:<password>@rab-redis:6379 with a password of 32+ lower-case hex characters
+    # (openssl rand -hex 32; hex only, so no URL encoding can make the shell and ioredis read different passwords), refuses
+    # the SHA-256 of an empty value for either hash (a failed hash or random read), and removes REDIS_URL from the
+    # environment Redis runs with. REDIS_URL (the password) stays visible to whoever can run `docker inspect` on this host,
+    # exactly as on rab-api and rab-worker.
     entrypoint:
       - /bin/sh
       - -c
       - |
         set -eu
         # BEGIN crewflow-redis acl
-        app_hash="$${CREWFLOW_REDIS_PASSWORD_SHA256:-}"
-        unset CREWFLOW_REDIS_PASSWORD_SHA256
+        app_url="$${REDIS_URL:-}"
+        unset REDIS_URL
+        case "$$app_url" in
+          redis://crewflow:*@rab-redis:6379) app_pw="$${app_url#redis://crewflow:}"; app_pw="$${app_pw%@rab-redis:6379}" ;;
+          *) app_pw='' ;;
+        esac
+        unset app_url
+        case "$$app_pw" in
+          ''|*[!0-9a-f]*) pw_ok=0 ;;
+          *) pw_ok=1 ;;
+        esac
+        if [ "$$pw_ok" != 1 ] || [ "$${#app_pw}" -lt 32 ]; then
+          echo 'rab-redis: REFUSED - REDIS_URL must be exactly redis://crewflow:<password>@rab-redis:6379 with a password of 32+ lower-case hex characters (openssl rand -hex 32). Value not shown. Nothing was started.' >&2
+          exit 64
+        fi
+        app_hash="$$(printf '%s' "$$app_pw" | sha256sum | cut -c1-64)"
+        unset app_pw pw_ok
         case "$$app_hash" in
           ''|*[!0-9a-f]*|e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855) app_ok=0 ;;
           *) app_ok=1 ;;
         esac
         if [ "$$app_ok" != 1 ] || [ "$${#app_hash}" -ne 64 ]; then
-          echo 'rab-redis: REFUSED - CREWFLOW_REDIS_PASSWORD_SHA256 must be the SHA-256 of CREWFLOW_REDIS_PASSWORD, 64 lower-case hex characters, and never the SHA-256 of an empty value (docs/deploy/DIGITALOCEAN.md, Redis). Nothing was started.' >&2
-          exit 64
+          echo 'rab-redis: REFUSED - could not hash the REDIS_URL password. Nothing was started.' >&2
+          exit 70
         fi
         default_hash="$$(head -c 32 /dev/urandom | sha256sum | cut -c1-64)"
         case "$$default_hash" in
@@ -429,8 +447,9 @@ services:
       - '-@all'
       - '+ping'
     environment:
-      # The SHA-256 (hex) of CREWFLOW_REDIS_PASSWORD, computed by the owner on their own machine (never the password itself).
-      CREWFLOW_REDIS_PASSWORD_SHA256: ${CREWFLOW_REDIS_PASSWORD_SHA256:?set CREWFLOW_REDIS_PASSWORD_SHA256 (the SHA-256 of CREWFLOW_REDIS_PASSWORD, 64 lower-case hex characters)}
+      # The SAME REDIS_URL rab-api and rab-worker receive (owner answer H52): the entrypoint takes the crewflow password from
+      # it, hashes it here, and removes it before Redis starts.
+      REDIS_URL: ${REDIS_URL:?set REDIS_URL=redis://crewflow:<openssl rand -hex 32>@rab-redis:6379 (the bundled Redis builds its crewflow ACL user from it)}
       # The health check's PING-only ACL user authenticates through REDISCLI_AUTH, never a command-line password (owner
       # decision 5a). Not a secret: that user may run PING and nothing else.
       REDISCLI_AUTH: healthcheck
@@ -759,7 +778,9 @@ services:
       # PINNED (owner decisions; shown, not to be changed):
       NODE_ENV: production
       RAB_RUNTIME_ENV: production
-      REDIS_URL: redis://crewflow:${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD (32+ characters, hex only, openssl rand -hex 32)}@rab-redis:6379
+      # Owner answer H52 (2026-12-26): a deploy key, redis://crewflow:<openssl rand -hex 32>@rab-redis:6379, the SAME value
+      # rab-redis builds its crewflow ACL user from (it refuses to start on any other user, host, port or password shape).
+      REDIS_URL: ${REDIS_URL:?set REDIS_URL=redis://crewflow:<openssl rand -hex 32>@rab-redis:6379 (the bundled Redis builds its crewflow ACL user from it)}
       STORAGE_DRIVER: S3
       STORAGE_KEY_PREFIX: production
       S3_FORCE_PATH_STYLE: "true"
@@ -855,7 +876,9 @@ services:
       # PINNED (owner decisions; shown, not to be changed):
       NODE_ENV: production
       RAB_RUNTIME_ENV: production
-      REDIS_URL: redis://crewflow:${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD (32+ characters, hex only, openssl rand -hex 32)}@rab-redis:6379
+      # Owner answer H52 (2026-12-26): a deploy key, redis://crewflow:<openssl rand -hex 32>@rab-redis:6379, the SAME value
+      # rab-redis builds its crewflow ACL user from (it refuses to start on any other user, host, port or password shape).
+      REDIS_URL: ${REDIS_URL:?set REDIS_URL=redis://crewflow:<openssl rand -hex 32>@rab-redis:6379 (the bundled Redis builds its crewflow ACL user from it)}
       STORAGE_DRIVER: S3
       STORAGE_KEY_PREFIX: production
       S3_FORCE_PATH_STYLE: "true"

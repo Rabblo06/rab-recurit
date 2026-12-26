@@ -804,14 +804,20 @@ test('DENIAL R2 (a): production rab-redis ACL users, image pin, flags, entrypoin
     [(m) => { m.services['rab-redis'].entrypoint[2] = m.services['rab-redis'].entrypoint[2].replace('exit 64', 'true'); }, /entrypoint script is missing the line: exit 64/],
     [(m) => { m.services['rab-redis'].entrypoint = undefined; }, /entrypoint must be/],
     [(m) => { m.services['rab-redis'].entrypoint[2] = m.services['rab-redis'].entrypoint[2].split('|e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855)').join(')'); }, /entrypoint script is missing the line: ''\|\*\[!0-9a-f\]\*\|e3b0/],
-    // Environment: the hash is required; REDISCLI_AUTH is the healthcheck user; the plain password never enters.
-    [(m) => { m.services['rab-redis'].environment.CREWFLOW_REDIS_PASSWORD_SHA256 = '${CREWFLOW_REDIS_PASSWORD_SHA256:-}'; }, /CREWFLOW_REDIS_PASSWORD_SHA256 must be .*required/],
-    [(m) => { m.services['rab-redis'].environment.REDISCLI_AUTH = '${CREWFLOW_REDIS_PASSWORD:?x}'; }, /REDISCLI_AUTH must be "healthcheck"|carries CREWFLOW_REDIS_PASSWORD/],
-    [(m) => { m.services['rab-redis'].environment.X = '${CREWFLOW_REDIS_PASSWORD}'; }, /environment X carries CREWFLOW_REDIS_PASSWORD/],
+    // Environment (H52): REDIS_URL is required and the only secret; REDISCLI_AUTH is the healthcheck user; nothing else.
+    [(m) => { m.services['rab-redis'].environment.REDIS_URL = '${REDIS_URL:-}'; }, /environment REDIS_URL must be .*required/],
+    [(m) => { delete m.services['rab-redis'].environment.REDIS_URL; }, /environment REDIS_URL must be .*required/],
+    [(m) => { m.services['rab-redis'].environment.REDISCLI_AUTH = '${REDIS_URL:?x}'; }, /REDISCLI_AUTH must be "healthcheck"/],
+    [(m) => { m.services['rab-redis'].environment.X = 'y'; }, /environment X: rab-redis receives only REDIS_URL and REDISCLI_AUTH/],
+    [(m) => { m.services['rab-redis'].environment.CREWFLOW_REDIS_PASSWORD_SHA256 = '${CREWFLOW_REDIS_PASSWORD_SHA256:?x}'; }, /retired CREWFLOW_REDIS_PASSWORD/],
+    [(m) => { m.services['rab-worker'].environment.REDIS_PASSWORD = '${CREWFLOW_REDIS_PASSWORD:?x}'; }, /rab-worker: environment REDIS_PASSWORD uses the retired/],
+    // The entrypoint's REDIS_URL parsing and its length rule cannot be dropped.
+    [(m) => { m.services['rab-redis'].entrypoint[2] = m.services['rab-redis'].entrypoint[2].replace(' -lt 32 ]', ' -lt 1 ]'); }, /entrypoint script is missing the line: if \[ "\$\$pw_ok"/],
+    [(m) => { m.services['rab-redis'].entrypoint[2] = m.services['rab-redis'].entrypoint[2].replace('unset REDIS_URL', 'true'); }, /entrypoint script is missing the line: unset REDIS_URL/],
     [(m) => { m.services['rab-redis'].healthcheck.test = ['CMD-SHELL', 'redis-cli ping']; }, /healthcheck must run redis-cli --user healthcheck/],
     // The app logs in as crewflow.
-    [(m) => { m.services['rab-api'].environment.REDIS_URL = 'redis://:${CREWFLOW_REDIS_PASSWORD:?x}@rab-redis:6379'; }, /rab-api: REDIS_URL must be redis:\/\/crewflow:/],
-    [(m) => { m.services['rab-worker'].environment.REDIS_URL = 'redis://default:${CREWFLOW_REDIS_PASSWORD:?x}@rab-redis:6379'; }, /rab-worker: REDIS_URL must be redis:\/\/crewflow:/],
+    [(m) => { m.services['rab-api'].environment.REDIS_URL = 'redis://crewflow:${X:?x}@rab-redis:6379'; }, /rab-api: REDIS_URL must be the same required/],
+    [(m) => { m.services['rab-worker'].environment.REDIS_URL = '${REDIS_URL:?another message}'; }, /rab-worker: REDIS_URL must be the same required/],
   ]) {
     const m = fresh();
     edit(m);
@@ -821,21 +827,31 @@ test('DENIAL R2 (a): production rab-redis ACL users, image pin, flags, entrypoin
 });
 
 const posixSh = (() => { try { execFileSync('sh', ['-c', 'true'], { stdio: 'ignore' }); return true; } catch { return false; } })();
-test('R2 (a) (rendered): the production rab-redis entrypoint refuses a missing or malformed hash and replaces the placeholders', { skip: noCompose || (!posixSh && 'no POSIX sh') }, () => {
-  const m = render(['docker-compose.production.yml']);
-  const script = m.services['rab-redis'].entrypoint[2].split('$$').join('$').replace('exec docker-entrypoint.sh "$@"', 'printf "%s\\n" "$@"');
-  const run = (hash) => require('node:child_process').spawnSync('sh', ['-c', script, 'rab-redis', ...m.services['rab-redis'].command], {
-    encoding: 'utf8', env: { PATH: process.env.PATH, ...(hash === undefined ? {} : { CREWFLOW_REDIS_PASSWORD_SHA256: hash }) },
+test('R2 (a) + H52 (rendered): the production rab-redis entrypoint refuses a missing or malformed REDIS_URL and fills the placeholders with its password\'s hash', { skip: noCompose || (!posixSh && 'no POSIX sh') }, () => {
+  for (const file of ['docker-compose.production.yml', 'docker-compose.external-db.yml']) {
+  const m = render([file]);
+  // REDIS_URL must be gone from the environment Redis runs with: print it (empty) before the arguments.
+  const script = m.services['rab-redis'].entrypoint[2].split('$$').join('$').replace('exec docker-entrypoint.sh "$@"', 'printf "env=%s\\n" "${REDIS_URL-unset}"; printf "%s\\n" "$@"');
+  const run = (url) => require('node:child_process').spawnSync('sh', ['-c', script, 'rab-redis', ...m.services['rab-redis'].command], {
+    encoding: 'utf8', env: { PATH: process.env.PATH, ...(url === undefined ? {} : { REDIS_URL: url }) },
   });
-  // The last one is the SHA-256 of an empty value (an unset password variable hashed): it would let anyone log in with "".
-  for (const bad of [undefined, '', 'abc', 'A'.repeat(64), `${'a'.repeat(63)}g`, 'a'.repeat(65), require('node:crypto').createHash('sha256').update('').digest('hex')]) {
+  const pw = 'ab'.repeat(16) + 'cd'.repeat(16); // 64 lower-case hex (a synthetic test value, not a credential)
+  for (const bad of [undefined, '', 'redis://rab-redis:6379', `redis://:${pw}@rab-redis:6379`, `redis://default:${pw}@rab-redis:6379`,
+    `redis://crewflow:${pw}@redis.example.com:6379`, `redis://crewflow:${pw}@rab-redis:6380`, `redis://crewflow:${pw}@rab-redis:6379/0`,
+    `rediss://crewflow:${pw}@rab-redis:6379`, 'redis://crewflow:@rab-redis:6379', `redis://crewflow:${'a'.repeat(31)}@rab-redis:6379`,
+    `redis://crewflow:${pw.toUpperCase()}@rab-redis:6379`, `redis://crewflow:${pw}%40x@rab-redis:6379`, `redis://crewflow:${pw}@x@rab-redis:6379`,
+    `redis://crewflow:${pw} @rab-redis:6379`]) {
     const r = run(bad);
-    assert.equal(r.status, 64, `hash ${JSON.stringify(bad)}: ${r.stderr}`);
-    assert.match(r.stderr, /REFUSED - CREWFLOW_REDIS_PASSWORD_SHA256 must be/);
+    assert.equal(r.status, 64, `${file} url ${JSON.stringify(bad)}: ${r.stderr}`);
+    assert.match(r.stderr, /REFUSED - REDIS_URL must be exactly redis:\/\/crewflow:<password>@rab-redis:6379/);
+    assert.ok(!r.stderr.includes(pw) && !r.stderr.includes('a'.repeat(31)), 'the password was printed');
     assert.equal(r.stdout, '');
   }
-  const hash = 'e'.repeat(64);
-  const r = run(hash);
+  const hash = require('node:crypto').createHash('sha256').update(pw).digest('hex');
+  const r = run(`redis://crewflow:${pw}@rab-redis:6379`);
+  assert.ok(!r.stdout.includes(pw) && !r.stderr.includes(pw), 'the password reached the Redis arguments or the log');
+  assert.match(r.stdout, /^env=unset\n/, 'REDIS_URL was not removed before Redis starts');
+  r.stdout = r.stdout.replace(/^env=unset\n/, '');
   assert.equal(r.status, 0, r.stderr);
   const args = r.stdout.trim().split('\n');
   assert.ok(!args.some((a) => a.includes('@default-hash@') || a.includes('@app-hash@')), 'a placeholder survived');
@@ -844,7 +860,8 @@ test('R2 (a) (rendered): the production rab-redis entrypoint refuses a missing o
   assert.match(def, /^#[0-9a-f]{64}$/);
   assert.notEqual(def, `#${hash}`);
   // A new random default hash on every start.
-  assert.notEqual(run(hash).stdout.trim().split('\n')[args.indexOf('default') + 3], def);
+  assert.notEqual(run(`redis://crewflow:${pw}@rab-redis:6379`).stdout.trim().split('\n')[args.indexOf('default') + 4], def);
+  }
 });
 
 test('R2 (a) CI: ci-restricted-redis.cjs starts the production rab-redis exactly, plus only the CI-only audit and test users', { skip: noCompose }, () => {
