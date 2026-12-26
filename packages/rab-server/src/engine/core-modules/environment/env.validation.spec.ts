@@ -263,6 +263,23 @@ describe('validate — wave 1 lane A security settings', () => {
     expect(() => validate({ ...validEnv, AUTH_LOGIN_IP_BURST: '0' })).toThrow(/Invalid environment configuration/);
     expect(() => validate({ ...validEnv, AUTH_LOGIN_IP_WINDOW_SECONDS: 'soon' })).toThrow(/Invalid environment configuration/);
   });
+
+  // #503 review I6b: never looser than Twenty (10 / 50 / 100 per 15 minutes).
+  it('login bursts can never be looser than Twenty\'s, in any environment; stricter values are accepted', () => {
+    expect(() => validate({ ...validEnv, AUTH_LOGIN_EMAIL_IP_BURST: '11' })).toThrow(/Invalid environment configuration/);
+    expect(() => validate({ ...validEnv, AUTH_LOGIN_IP_BURST: '51' })).toThrow(/Invalid environment configuration/);
+    expect(() => validate({ ...validEnv, AUTH_LOGIN_ACCOUNT_BURST: '101' })).toThrow(/Invalid environment configuration/);
+    const strict = validate({ ...validEnv, AUTH_LOGIN_EMAIL_IP_BURST: '10', AUTH_LOGIN_IP_BURST: '8', AUTH_LOGIN_ACCOUNT_BURST: '6' });
+    expect([strict.AUTH_LOGIN_EMAIL_IP_BURST, strict.AUTH_LOGIN_IP_BURST, strict.AUTH_LOGIN_ACCOUNT_BURST]).toEqual([10, 8, 6]);
+  });
+
+  it('production refuses a login window shorter than Twenty\'s 900 s; longer is accepted, and other environments may shorten it', () => {
+    for (const key of ['AUTH_LOGIN_EMAIL_IP_WINDOW_SECONDS', 'AUTH_LOGIN_IP_WINDOW_SECONDS', 'AUTH_LOGIN_ACCOUNT_WINDOW_SECONDS']) {
+      expect(() => validate({ ...validEnv, ...productionEnv, NODE_ENV: 'production', [key]: '899' })).toThrow(new RegExp(`for production:[\\s\\S]*${key}=899 is shorter than 900 seconds`));
+      expect(() => validate({ ...validEnv, ...productionEnv, NODE_ENV: 'production', [key]: '3600' })).not.toThrow();
+      expect(validate({ ...validEnv, [key]: '3' })[key as 'AUTH_LOGIN_IP_WINDOW_SECONDS']).toBe(3);
+    }
+  });
 });
 
 describe('validate — wave 2 lane A2 key separation and cookie flags', () => {

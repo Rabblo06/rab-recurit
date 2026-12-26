@@ -15802,8 +15802,10 @@ Reversal:   restore the three-browser install and projects on PRs: in ci-e2e.yam
   - A committed password reset refills the email's account-wide bucket and the resetting address's (email, IP) bucket
     (Twenty `auth.resolver.ts:1395` → `refillEmailBuckets`). It runs after the transaction, so a refused or rolled-back
     reset refills nothing.
-  - Keys: the email is normalised Twenty's way for the limiter only (lower-case, diacritics stripped; we also trim and use
-    NFKD, which folds slightly more); an IPv6 client counts by its /64, an IPv4-mapped address as its IPv4 address.
+  - Keys: the email is keyed exactly as the account lookup matches it (`normalizeEmail`: trimmed, lower-case; the column
+    is citext). This is a deliberate difference from Twenty, which also strips diacritics (see "#503 review fixes"
+    below). The client address is parsed with ipaddr.js `process()`: every IPv4-mapped IPv6 spelling counts as its IPv4
+    address, and any other IPv6 address counts by its /64.
   - `token-bucket.ts`: a negative cost is a refund, capped at capacity. Every existing caller uses positive costs, for
     which the cap is a no-op.
 - **Unchanged:** the limiter still runs before any account lookup (`AuthService.login`, `:192-199`), so unknown and real
@@ -15840,17 +15842,47 @@ Decision:   Keep the known-address exemption from the account-wide bucket: an (e
             Twenty has no such exemption. Deliberate difference, lead decision 2026-12-26.
 Reason:     Without it, a distributed attack that spends the account-wide bucket also locks the real owner out of the
             device and network they already use, for as long as the attack lasts.
-Risk:       None for guessing: an address becomes "known" for an account only after a correct password AND a full
-            sign-in from it, so an attacker's address is never known for someone else's account. The (email, IP) and
-            per-IP buckets still apply to known addresses. Residual: an attacker behind the SAME public address as the
-            owner (shared NAT, office or cafe network; an IPv6 /64) is not charged the account bucket from it, but is
-            still held to 10 per 15 min by the (email, IP) bucket and 50 by the per-IP bucket.
-Mitigation: the exemption reveals nothing to an attacker (it changes only which bucket the owner's own address is
-            charged), and an unknown email can never have a known address, so unknown and real emails stay
-            indistinguishable (denial test below).
+Risk:       Small. An address becomes "known" for an account only after a correct password AND a full sign-in from
+            it, so an attacker on a different address is never known for someone else's account. The (email, IP) and
+            per-IP buckets still apply to known addresses. Residuals:
+            - An attacker behind the SAME public address as the owner (shared NAT, office or cafe network; an IPv6 /64)
+              is not charged the account bucket from it, but is still held to 10 per 15 min by the (email, IP) bucket
+              and 50 by the per-IP bucket.
+            - The same attacker can CONFIRM that an account exists and that its owner signed in from that network: once
+              the account bucket is spent from elsewhere (100 or more guesses), their shared address is still admitted
+              while new addresses get 429. That costs at least 100 guesses and reveals only existence and recent use
+              from a network the attacker already shares.
+            - "Known" and "same address" depend on the client IP being right, which depends on a correct
+              TRUSTED_PROXY_CIDRS. With a wrong setting every client could appear as the proxy's address (one shared,
+              possibly known, address) or could spoof X-Forwarded-For; the deploy guide sets it, and production refuses
+              to boot without it.
+            - Fixed by the #503 review: an exemption used to survive a password reset (L3), and look-alike addresses
+              used to share buckets (M1). See below.
+Mitigation: the exemption changes only which bucket the owner's own address is charged, and an unknown email can never
+            have a known address, so from a different network unknown and real emails stay indistinguishable (denial
+            test below). A completed password reset ends every exemption for that email.
 Reversal:   drop the `known` check in admit() so the account bucket is always charged (Twenty exactly).
 ```
 
+- **#503 review fixes (no SQL):**
+  - **M1, look-alike reset refill.** The limiter folded addresses with NFKD and dropped diacritics, which is wider than
+    the account lookup (`normalizeEmail` on a citext column). So a reset of an attacker's own `ädmin@corp.test` account
+    refilled the victim `admin@corp.test`'s account-wide and (email, IP) buckets, and repeating it bypassed the
+    account-wide cap on distributed guessing. Fix: every bucket is keyed with `normalizeEmail`, a deliberate difference
+    from Twenty. The cost: `josé@` and `jose@` (two accounts) no longer share a bucket, which is correct, because they
+    are guessed separately.
+  - **L2, refund to the wrong address.** A sign-in finished after a second-factor challenge refunded the address that
+    verified the code, not the one that paid. Fix: `admit()` returns what it charged (email and IP identifiers, whether
+    the account bucket was charged, and the known-address generation). That charge travels in the challenge
+    (`PendingLogin.limiterCharge`), and the refund gives back exactly that. A challenge without a charge refunds
+    nothing.
+  - **L3, a known address survived a password reset.** Fix: known addresses are per generation. A completed reset starts
+    a new random generation for the email, so every address known before it is charged the account bucket again until it
+    signs in anew. The generation is random, never a counter, so an expired generation key cannot revive an old one.
+  - **I6a:** IPs are parsed with ipaddr.js `process()` before the /64 mask, so no IPv4-mapped spelling gets its own
+    bucket.
+  - **I6b:** the bursts have `@Max` at Twenty's values (10, 50, 100) in every environment. Production refuses to boot if
+    a window is shorter than Twenty's 900 s.
 - **SQL:** none.
 - **Tests:**
   - `login-attempt-limiter.service.spec.ts` (new, unit): the defaults read from `EnvironmentVariables` (10/50/100 per
@@ -15862,6 +15894,10 @@ Reversal:   drop the `known` check in admit() so the account bucket is always ch
     429); the daily tier is gone; IPv6 hosts in one /64 share the IP bucket and a neighbouring /64 does not; the IP and
     account refunds on success; reset refills (and a refused reset does not); the identical-sequence denial test (real vs
     unknown email: same statuses, codes, messages and retryAfter at the (email, IP) and account edges); the refund cap
-    in the Lua script; Redis down → 503; plus the existing lockout, concurrency, anti-oracle and HTTP cases.
+    in the Lua script; Redis down → 503; plus the existing lockout, concurrency, anti-oracle and HTTP cases. #503
+    review: a reset of a look-alike account leaves the victim's ceiling in place (M1); a reset ends a known address's
+    exemption (L3); successes interleaved with a spray never buy an extra guess, and a 409 second-factor answer refunds
+    and clears nothing (L5); a challenge verified from another address refunds the address that paid, not the verifier
+    (L2).
   - `auth.service.single-connection.spec.ts`: the refill runs once, after the reset transaction, with the email and IP;
     a refused reset refills nothing. `env.validation.spec.ts`: the new defaults and validation.

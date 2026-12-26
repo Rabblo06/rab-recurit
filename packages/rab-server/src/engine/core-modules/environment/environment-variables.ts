@@ -1372,6 +1372,8 @@ export class EnvironmentVariables {
   @Type(() => Number)
   @IsInt()
   @Min(1)
+  // #503 review I6b: never looser than Twenty's value, in any environment.
+  @Max(10)
   AUTH_LOGIN_EMAIL_IP_BURST: number = 10;
 
   @IsOptional()
@@ -1389,6 +1391,8 @@ export class EnvironmentVariables {
   @Type(() => Number)
   @IsInt()
   @Min(1)
+  // #503 review I6b: never looser than Twenty's value, in any environment.
+  @Max(50)
   AUTH_LOGIN_IP_BURST: number = 50;
 
   @IsOptional()
@@ -1407,6 +1411,8 @@ export class EnvironmentVariables {
   @Type(() => Number)
   @IsInt()
   @Min(1)
+  // #503 review I6b: never looser than Twenty's value, in any environment.
+  @Max(100)
   AUTH_LOGIN_ACCOUNT_BURST: number = 100;
 
   @IsOptional()

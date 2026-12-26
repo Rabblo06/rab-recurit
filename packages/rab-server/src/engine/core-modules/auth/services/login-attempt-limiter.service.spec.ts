@@ -30,13 +30,14 @@ describe('LoginAttemptLimiterService — Twenty sign-in buckets', () => {
   const env = { get: (key: string) => (key === 'NODE_ENV' ? 'test' : defaults[key]) };
 
   type Spec = { capacity: number; windowMs: number; cost: number };
-  const make = (opts: { known?: boolean; evalImpl?: () => Promise<unknown> } = {}) => {
+  const make = (opts: { known?: boolean; generation?: string | null; evalImpl?: () => Promise<unknown> } = {}) => {
     const exec = jest.fn(async () => []);
     const chain = { del: jest.fn(), set: jest.fn(), exec };
     chain.del.mockReturnValue(chain);
     chain.set.mockReturnValue(chain);
     const client = {
       exists: jest.fn(async () => (opts.known ? 1 : 0)),
+      get: jest.fn(async () => opts.generation ?? null),
       eval: jest.fn(opts.evalImpl ?? (async () => [1, 0, 0])),
       del: jest.fn(async () => 1),
       multi: jest.fn(() => chain),
@@ -69,9 +70,17 @@ describe('LoginAttemptLimiterService — Twenty sign-in buckets', () => {
     expect(defaults).not.toHaveProperty('AUTH_LOGIN_EMAIL_IP_DAILY_LIMIT');
   });
 
-  it('an attempt from a never-seen address is charged one token from all three buckets in ONE atomic script call', async () => {
+  const charge = (over: Partial<{ email: string; ip: string; accountCharged: boolean; generation: string }> = {}) => ({
+    email: 'person@example.test',
+    ip: '203.0.113.9',
+    accountCharged: true,
+    generation: '0',
+    ...over,
+  });
+
+  it('an attempt from a never-seen address is charged one token from all three buckets in ONE atomic script call, and says so', async () => {
     const { limiter, client } = make();
-    await limiter.admit('person@example.test', '203.0.113.9');
+    await expect(limiter.admit('person@example.test', '203.0.113.9')).resolves.toEqual(charge());
     expect(client.eval).toHaveBeenCalledTimes(1);
     const call = evalCall(client);
     expect(call.script).toBe(TOKEN_BUCKET_SCRIPT);
@@ -90,7 +99,8 @@ describe('LoginAttemptLimiterService — Twenty sign-in buckets', () => {
 
   it('a known address (signed in to this account recently) is not charged the account-wide bucket — the deliberate difference from Twenty', async () => {
     const { limiter, client } = make({ known: true });
-    await limiter.admit('person@example.test', '203.0.113.9');
+    await expect(limiter.admit('person@example.test', '203.0.113.9')).resolves.toEqual(charge({ accountCharged: false }));
+    expect(client.exists).toHaveBeenCalledWith(limiter.keyFor('known-ip', 'person@example.test\n203.0.113.9'));
     expect(evalCall(client).keys).toEqual([
       limiter.keyFor('email-ip', 'person@example.test\n203.0.113.9'),
       limiter.keyFor('ip', '203.0.113.9'),
@@ -104,7 +114,8 @@ describe('LoginAttemptLimiterService — Twenty sign-in buckets', () => {
     await unknown.limiter.admit('nobody-at-all@example.test', '203.0.113.9');
     expect(evalCall(unknown.client).specs).toEqual(evalCall(real.client).specs);
     expect(evalCall(unknown.client).keys.map((k) => k.split(':')[3])).toEqual(evalCall(real.client).keys.map((k) => k.split(':')[3]));
-    // Its only Redis reads are the known-pair check and the bucket script; the service has no database dependency at all.
+    // Its only Redis reads are the generation, the known-pair check and the bucket script; no database dependency at all.
+    expect(unknown.client.get).toHaveBeenCalledTimes(1);
     expect(unknown.client.exists).toHaveBeenCalledTimes(1);
     expect(unknown.client.eval).toHaveBeenCalledTimes(1);
   });
@@ -128,13 +139,17 @@ describe('LoginAttemptLimiterService — Twenty sign-in buckets', () => {
     existsDown.client.exists.mockRejectedValueOnce(new Error('timeout'));
     expect(await outcome(existsDown.limiter.admit('p@example.test', '203.0.113.9'))).toMatchObject({ status: 503 });
     expect(existsDown.client.eval).not.toHaveBeenCalled();
+    const generationDown = make();
+    generationDown.client.get.mockRejectedValueOnce(new Error('timeout'));
+    expect(await outcome(generationDown.limiter.admit('p@example.test', '203.0.113.9'))).toMatchObject({ status: 503 });
+    expect(generationDown.client.eval).not.toHaveBeenCalled();
     const garbage = make({ evalImpl: async () => 'OK' });
     expect(await outcome(garbage.limiter.admit('p@example.test', '203.0.113.9'))).toMatchObject({ status: 503 });
   });
 
   it('success from a never-seen address refunds one token to the IP and account buckets, clears the pair, and marks it known', async () => {
-    const { limiter, client, chain } = make({ known: false });
-    await limiter.recordSuccess('person@example.test', '203.0.113.9');
+    const { limiter, client, chain } = make();
+    await limiter.recordSuccess(charge());
     const call = evalCall(client);
     expect(call.keys).toEqual([limiter.keyFor('ip', '203.0.113.9'), limiter.keyFor('account', 'person@example.test')]);
     expect(call.specs).toEqual([
@@ -149,33 +164,74 @@ describe('LoginAttemptLimiterService — Twenty sign-in buckets', () => {
 
   it('success from a known address refunds only the IP bucket (the account bucket was never charged for it)', async () => {
     const { limiter, client } = make({ known: true });
-    await limiter.recordSuccess('person@example.test', '203.0.113.9');
+    await limiter.recordSuccess(charge({ accountCharged: false }));
     expect(evalCall(client).keys).toEqual([limiter.keyFor('ip', '203.0.113.9')]);
     expect(evalCall(client).specs).toEqual([{ capacity: 50, windowMs: 900_000, cost: -1 }]);
   });
 
+  it('#503 review L2: the refund is exactly the charge — its address and account flag — and reads nothing from the request', async () => {
+    const { limiter, client, chain } = make({ known: true });
+    // Charged at A (203.0.113.9) with the account bucket; the code may be verified from anywhere: the refund is A's.
+    await limiter.recordSuccess(charge({ ip: '198.51.100.20', accountCharged: true }));
+    expect(evalCall(client).keys).toEqual([limiter.keyFor('ip', '198.51.100.20'), limiter.keyFor('account', 'person@example.test')]);
+    // No Redis read decides the refund (the old code re-read the known flag, which could differ from what was charged).
+    expect(client.exists).not.toHaveBeenCalled();
+    expect(chain.set).toHaveBeenCalledWith(limiter.keyFor('known-ip', 'person@example.test\n198.51.100.20'), '1', 'PX', 30 * 24 * 60 * 60 * 1000);
+  });
+
+  it('#503 review L3: known addresses are per generation — the key a reset starts is read at admit and written on success', async () => {
+    const { limiter, client, chain } = make({ generation: 'gen-after-reset' });
+    const charged = await limiter.admit('person@example.test', '203.0.113.9');
+    expect(charged).toEqual(charge({ generation: 'gen-after-reset' }));
+    expect(client.get).toHaveBeenCalledWith(limiter.keyFor('known-generation', 'person@example.test'));
+    // The pre-reset known key (generation '0') is not the one consulted.
+    expect(client.exists).toHaveBeenCalledWith(limiter.keyFor('known-ip', 'person@example.test\n203.0.113.9\ngen-after-reset'));
+    expect(client.exists).not.toHaveBeenCalledWith(limiter.keyFor('known-ip', 'person@example.test\n203.0.113.9'));
+    await limiter.recordSuccess(charged);
+    expect(chain.set).toHaveBeenCalledWith(limiter.keyFor('known-ip', 'person@example.test\n203.0.113.9\ngen-after-reset'), '1', 'PX', 30 * 24 * 60 * 60 * 1000);
+  });
+
   it('recordSuccess and the reset refill are best effort: a Redis failure there never throws (the sign-in or reset already happened)', async () => {
     const down = make({ evalImpl: async () => Promise.reject(new Error('ECONNREFUSED')) });
-    await expect(down.limiter.recordSuccess('p@example.test', '203.0.113.9')).resolves.toBeUndefined();
-    down.client.del.mockRejectedValueOnce(new Error('ECONNREFUSED'));
+    await expect(down.limiter.recordSuccess(charge())).resolves.toBeUndefined();
+    down.chain.exec.mockRejectedValueOnce(new Error('ECONNREFUSED'));
     await expect(down.limiter.refillAfterPasswordReset('p@example.test', '203.0.113.9')).resolves.toBeUndefined();
   });
 
-  it('a password reset refills the email\'s buckets (Twenty): account-wide, plus the resetting address\'s (email, IP) — keyed exactly as admit() keys them', async () => {
-    const { limiter, client } = make();
-    await limiter.refillAfterPasswordReset('José@Example.test', '::ffff:203.0.113.9');
-    expect(client.del).toHaveBeenCalledTimes(1);
-    expect(client.del).toHaveBeenCalledWith(limiter.keyFor('account', 'jose@example.test'), limiter.keyFor('email-ip', 'jose@example.test\n203.0.113.9'));
+  it('a password reset refills the email\'s buckets (Twenty): account-wide, plus the resetting address\'s (email, IP) — keyed exactly as admit() keys them — and starts a new known-address generation', async () => {
+    const { limiter, client, chain } = make();
+    await limiter.refillAfterPasswordReset('Jose@Example.test', '::ffff:203.0.113.9');
+    expect(chain.del).toHaveBeenCalledTimes(1);
+    expect(chain.del).toHaveBeenCalledWith(limiter.keyFor('account', 'jose@example.test'), limiter.keyFor('email-ip', 'jose@example.test\n203.0.113.9'));
+    const [generationKey, generation, px, ttl] = chain.set.mock.calls[0] as unknown as [string, string, string, number];
+    expect(generationKey).toBe(limiter.keyFor('known-generation', 'jose@example.test'));
+    expect(generation).toMatch(/^[0-9a-f-]{36}$/); // random, never a counter: an expired key cannot bring an old one back
+    expect([px, ttl]).toEqual(['PX', 30 * 24 * 60 * 60 * 1000]);
+    expect(chain.exec).toHaveBeenCalledTimes(1);
     await limiter.admit('jose@example.test', '203.0.113.9');
     const keys = evalCall(client).keys;
     expect(keys[0]).toBe(limiter.keyFor('email-ip', 'jose@example.test\n203.0.113.9'));
     expect(keys[2]).toBe(limiter.keyFor('account', 'jose@example.test'));
     // The per-IP bucket is never refilled by a reset (it slows the address, not the account).
-    expect(client.del.mock.calls.flat()).not.toContain(limiter.keyFor('ip', '203.0.113.9'));
+    expect(chain.del.mock.calls.flat()).not.toContain(limiter.keyFor('ip', '203.0.113.9'));
     // No client address: only the account-wide bucket.
-    client.del.mockClear();
+    chain.del.mockClear();
     await limiter.refillAfterPasswordReset('jose@example.test', undefined);
-    expect(client.del).toHaveBeenCalledWith(limiter.keyFor('account', 'jose@example.test'));
+    expect(chain.del).toHaveBeenCalledWith(limiter.keyFor('account', 'jose@example.test'));
+  });
+
+  it('#503 review M1 (denial): a reset of the look-alike José@ account never touches jose@\'s buckets or generation', async () => {
+    const { limiter, chain } = make();
+    await limiter.refillAfterPasswordReset('José@example.test', '203.0.113.9');
+    const touched = [...chain.del.mock.calls.flat(), ...chain.set.mock.calls.map((call) => (call as unknown[])[0])];
+    for (const key of [
+      limiter.keyFor('account', 'jose@example.test'),
+      limiter.keyFor('email-ip', 'jose@example.test\n203.0.113.9'),
+      limiter.keyFor('known-generation', 'jose@example.test'),
+    ]) {
+      expect(touched).not.toContain(key);
+    }
+    expect(touched).toContain(limiter.keyFor('account', 'josé@example.test'));
   });
 
   it('bypass switch: with RAB_DISABLE_RATE_LIMIT=true nothing touches Redis (and production never honours it: rate-limit-bypass.limiters.spec.ts)', async () => {
@@ -183,9 +239,11 @@ describe('LoginAttemptLimiterService — Twenty sign-in buckets', () => {
     try {
       const { limiter, client } = make();
       await limiter.admit('p@example.test', '203.0.113.9');
-      await limiter.recordSuccess('p@example.test', '203.0.113.9');
+      await limiter.recordSuccess(charge());
       await limiter.refillAfterPasswordReset('p@example.test', '203.0.113.9');
+      expect(client.get).not.toHaveBeenCalled();
       expect(client.exists).not.toHaveBeenCalled();
+      expect(client.multi).not.toHaveBeenCalled();
       expect(client.eval).not.toHaveBeenCalled();
       expect(client.del).not.toHaveBeenCalled();
     } finally {
@@ -193,14 +251,18 @@ describe('LoginAttemptLimiterService — Twenty sign-in buckets', () => {
     }
   });
 
-  describe('limiterEmailIdentifier (Twenty\'s throttle normalisation)', () => {
+  describe('limiterEmailIdentifier (the account lookup\'s normalisation, NOT Twenty\'s diacritic folding: #503 review M1)', () => {
     it.each([
       ['  Person@Example.TEST ', 'person@example.test'],
-      ['José@example.test', 'jose@example.test'],
-      ['jose\u0301@example.test', 'jose@example.test'], // combining accent
-      ['ÅNGSTRÖM@example.test', 'angstrom@example.test'],
+      ['José@example.test', 'josé@example.test'],
+      ['ÅNGSTRÖM@example.test', 'ångström@example.test'],
     ])('%j -> %j', (input, expected) => {
       expect(limiterEmailIdentifier(input)).toBe(expected);
+    });
+
+    it('look-alike addresses (separate accounts) never share a key', () => {
+      expect(limiterEmailIdentifier('ädmin@corp.test')).not.toBe(limiterEmailIdentifier('admin@corp.test'));
+      expect(limiterEmailIdentifier('admin@cörp.test')).not.toBe(limiterEmailIdentifier('admin@corp.test'));
     });
   });
 
@@ -208,6 +270,12 @@ describe('LoginAttemptLimiterService — Twenty sign-in buckets', () => {
     it.each([
       ['203.0.113.9', '203.0.113.9'],
       ['::ffff:203.0.113.9', '203.0.113.9'],
+      // #503 review I6a: every IPv4-mapped spelling unmaps (ipaddr.js process()).
+      ['::FFFF:203.0.113.9', '203.0.113.9'],
+      ['::ffff:cb00:7109', '203.0.113.9'],
+      ['0:0:0:0:0:ffff:203.0.113.9', '203.0.113.9'],
+      ['0000:0000:0000:0000:0000:ffff:cb00:7109', '203.0.113.9'],
+      [' 203.0.113.9 ', '203.0.113.9'],
       ['2001:db8:4:7::1', '2001:db8:4:7::/64'],
       ['2001:0db8:0004:0007:ffff:ffff:ffff:ffff', '2001:db8:4:7::/64'],
       ['2001:DB8:4:7:0:0:0:abc', '2001:db8:4:7::/64'],

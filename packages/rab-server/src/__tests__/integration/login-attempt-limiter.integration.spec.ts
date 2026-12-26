@@ -36,6 +36,8 @@ import { DataSource } from 'typeorm';
 import { AppModule } from '../../app.module';
 import { AuthCacheRedisClientProvider } from '../../engine/core-modules/auth/services/auth-cache-redis-client.provider';
 import { AuthService } from '../../engine/core-modules/auth/services/auth.service';
+import { LoginAttemptLimiterService, limiterIpIdentifier } from '../../engine/core-modules/auth/services/login-attempt-limiter.service';
+import { MfaLoginService } from '../../engine/core-modules/auth/services/mfa-login.service';
 import { PasswordHashingService } from '../../engine/core-modules/auth/services/password-hashing.service';
 import { TOKEN_BUCKET_SCRIPT } from '../../engine/core-modules/rate-limit/token-bucket';
 import { PasswordResetTokenService } from '../../engine/core-modules/auth/token/services/password-reset-token.service';
@@ -44,6 +46,7 @@ import { TenantContextService } from '../../engine/core-modules/tenant/tenant-co
 import { ThrottlerRedisClientProvider } from '../../engine/core-modules/throttler/throttler-redis-client.provider';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { clearLoginLimiterState, clearThrottleState } from './helpers/throttle-state';
+import { codeAt, earlyInStep, secretFromOtpauth } from './helpers/mfa-test-kit';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
@@ -77,6 +80,8 @@ describeIfDb('password sign-in limiter — Twenty\'s buckets: per (email, IP), p
   let factory: TestIdentityFactory;
   let tenantContext: TenantContextService;
   let resetTokens: PasswordResetTokenService;
+  let limiter: LoginAttemptLimiterService;
+  let mfaLogin: MfaLoginService;
   let organisationId: string;
   let productionCommandTimeout: number | undefined;
   const managers: TestIdentity[] = [];
@@ -94,6 +99,30 @@ describeIfDb('password sign-in limiter — Twenty\'s buckets: per (email, IP), p
     }
   };
   const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  /** The stored level of an IP bucket (a missing key is a full bucket). Read straight from Redis, so a lower bound. */
+  const ipLevel = async (ip: string) => {
+    const level = await authRedis.client.hget(limiter.keyFor('ip', limiterIpIdentifier(ip)), 'level');
+    return level === null ? IP_BURST : Number(level);
+  };
+  const resetPasswordOf = async (who: TestIdentity, ip: string) => {
+    const { token } = await tenantContext.runInTenantContext({ organisationId, workspaceId: null, userId: who.userId, role: '' }, (manager) =>
+      resetTokens.issue(manager, { organisationId, userId: who.userId, purpose: PasswordResetTokenPurpose.FORGOT_PASSWORD }),
+    );
+    const newPassword = `Fresh-${randomUUID().slice(0, 8)}-Aa1`;
+    await auth.resetPassword({ token, newPassword }, { ip });
+    who.password = newPassword;
+  };
+  /** Enrols TOTP through the real self-service routes (the sign-in for the bearer token runs from its own address). */
+  const enrol = async (who: TestIdentity): Promise<Buffer> => {
+    const signedIn = await auth.login({ email: who.email, password: who.password }, { ip: `192.0.2.${200 + next}`, userAgent: 'jest-limiter' });
+    const http = () => request(app.getHttpServer());
+    const started = await http().post('/rest/v1/auth/mfa/enrolment').set('Authorization', `Bearer ${signedIn.accessToken}`).send({ currentPassword: who.password });
+    if (started.status !== 200) throw new Error(`enrolment start returned ${started.status} ${JSON.stringify(started.body)}`);
+    const secret = secretFromOtpauth(started.body.otpauthUri);
+    const confirmed = await http().post('/rest/v1/auth/mfa/enrolment/confirm').set('Authorization', `Bearer ${signedIn.accessToken}`).send({ code: codeAt(secret, -1) });
+    if (confirmed.status !== 200) throw new Error(`enrolment confirm returned ${confirmed.status} ${JSON.stringify(confirmed.body)}`);
+    return secret;
+  };
   const sessionsFor = async (userId: string) =>
     (await owner.query(`SELECT count(*)::int AS n FROM core.user_session WHERE user_id = $1`, [userId]))[0].n as number;
 
@@ -108,6 +137,8 @@ describeIfDb('password sign-in limiter — Twenty\'s buckets: per (email, IP), p
     throttlerRedis = moduleRef.get(ThrottlerRedisClientProvider);
     tenantContext = moduleRef.get(TenantContextService);
     resetTokens = moduleRef.get(PasswordResetTokenService);
+    limiter = moduleRef.get(LoginAttemptLimiterService);
+    mfaLogin = moduleRef.get(MfaLoginService);
     productionCommandTimeout = authRedis.client.options.commandTimeout;
     expect(productionCommandTimeout).toBeGreaterThan(0); // the production budget the last test restores
     authRedis.client.options.commandTimeout = TEST_COMMAND_TIMEOUT_MS;
@@ -120,7 +151,7 @@ describeIfDb('password sign-in limiter — Twenty\'s buckets: per (email, IP), p
       tenantContext,
       passwordHashing: moduleRef.get(PasswordHashingService),
     });
-    const seeded = await factory.createOrganisationWithManagers(16, { permissions: 'production', workspace: true, label: 'w1lim' });
+    const seeded = await factory.createOrganisationWithManagers(24, { permissions: 'production', workspace: true, label: 'w1lim' });
     organisationId = seeded.organisation.id;
     managers.push(...seeded.managers);
   });
@@ -345,6 +376,82 @@ describeIfDb('password sign-in limiter — Twenty\'s buckets: per (email, IP), p
     } finally {
       await owner.query(`UPDATE core.organisation SET password_auth_enabled = true WHERE id = $1`, [organisationId]);
     }
+  });
+
+  it('#503 review M1 (denial): a reset on a look-alike account (ädmin@ for admin@) refills nothing of the victim\'s', async () => {
+    const victim = freshManager();
+    const attacker = freshManager();
+    const tag = randomUUID().slice(0, 8);
+    victim.email = `admin-${tag}@corp.test`;
+    attacker.email = `ädmin-${tag}@corp.test`;
+    await owner.query(`UPDATE core."user" SET email = $2 WHERE id = $1`, [victim.userId, victim.email]);
+    await owner.query(`UPDATE core."user" SET email = $2 WHERE id = $1`, [attacker.userId, attacker.email]);
+    // Distributed guessing drains the victim's account-wide bucket.
+    for (let i = 0; i < ACCOUNT_BURST; i++) expect((await attempt(victim.email, `guess-${i}`, `198.51.100.${200 + i}`)).status).toBe(401);
+    expect((await attempt(victim.email, 'guess-x', '198.51.100.220')).status).toBe(429);
+    // The attacker completes a real reset of their OWN look-alike account (from one of the guessing addresses).
+    await resetPasswordOf(attacker, '198.51.100.200');
+    expect((await attempt(attacker.email, attacker.password, '192.0.2.90')).status).toBe(200);
+    // The victim's ceiling is untouched: a new address is still refused, and so is the address the reset came from.
+    expect((await attempt(victim.email, 'guess-y', '198.51.100.221')).status).toBe(429);
+    expect((await attempt(victim.email, 'guess-z', '198.51.100.200')).status).toBe(429);
+  });
+
+  it('#503 review L3: a password reset ends every known-address exemption; the address known before it is charged again', async () => {
+    const victim = freshManager();
+    const known = '192.0.2.40';
+    expect((await attempt(victim.email, victim.password, known)).status).toBe(200);
+    await resetPasswordOf(victim, '192.0.2.41');
+    // After the reset (which refilled the account bucket), distributed guessing drains it again.
+    for (let i = 0; i < ACCOUNT_BURST; i++) expect((await attempt(victim.email, `guess-${i}`, `198.51.100.${230 + i}`)).status).toBe(401);
+    // The pre-reset known address is no longer exempt: the account-wide ceiling refuses it, even with the right password.
+    expect((await attempt(victim.email, victim.password, known)).status).toBe(429);
+  });
+
+  it('#503 review L5 (refund abuse): interleaving own-account successes with a spray never buys extra guesses — the IP_BURST-th failure is 401, the next 429', async () => {
+    const own = freshManager();
+    const ip = '203.0.113.120';
+    const outcomes: number[] = [];
+    for (let i = 0; i < IP_BURST; i++) {
+      expect((await attempt(own.email, own.password, ip)).status).toBe(200);
+      outcomes.push((await attempt(`spray-${i}-${randomUUID()}@example.test`, 'wrong-password', ip)).status);
+    }
+    expect(outcomes).toEqual(Array(IP_BURST).fill(401));
+    expect((await attempt(`spray-x-${randomUUID()}@example.test`, 'wrong-password', ip)).status).toBe(429);
+  });
+
+  it('#503 review L5: a correct password answered with 409 SECOND_FACTOR_REQUIRED refunds and clears nothing', async () => {
+    const who = freshManager();
+    await earlyInStep(8);
+    await enrol(who);
+    const ip = '203.0.113.121';
+    const before = await ipLevel(ip);
+    const challenged = await attempt(who.email, who.password, ip);
+    expect(challenged.status).toBe(409);
+    expect(challenged.body).toMatchObject({ code: 'SECOND_FACTOR_REQUIRED', requirement: 'verify' });
+    // The IP token stays spent, and the (email, IP) bucket was not cleared (a success would delete its key).
+    expect(await ipLevel(ip)).toBeLessThanOrEqual(before - 0.99);
+    expect(await authRedis.client.exists(limiter.keyFor('email-ip', `${who.email.toLowerCase()}\n${limiterIpIdentifier(ip)}`))).toBe(1);
+  });
+
+  it('#503 review L2: a sign-in finished from another address refunds the address that paid the password step, never the verifier', async () => {
+    const who = freshManager();
+    await earlyInStep(8);
+    const secret = await enrol(who);
+    const paid = '203.0.113.130';
+    const verifier = '203.0.113.131';
+    const challenged = await attempt(who.email, who.password, paid);
+    expect(challenged.status).toBe(409);
+    // The verifying address is drained by a spray first.
+    for (let i = 0; i < IP_BURST; i++) expect((await attempt(`drain-${i}-${randomUUID()}@example.test`, 'wrong-password', verifier)).status).toBe(401);
+    expect((await attempt(`drain-x-${randomUUID()}@example.test`, 'wrong-password', verifier)).status).toBe(429);
+    const paidBefore = await ipLevel(paid);
+    expect(paidBefore).toBeLessThanOrEqual(IP_BURST - 0.99);
+    await mfaLogin.verifyChallenge(challenged.body.challengeToken, codeAt(secret, 0), false, { ip: verifier, userAgent: 'jest-limiter' });
+    // The address that paid got its token back…
+    expect(await ipLevel(paid)).toBeGreaterThanOrEqual(paidBefore + 0.99);
+    // …and the verifier got nothing: its next failure is still refused.
+    expect((await attempt(`drain-y-${randomUUID()}@example.test`, 'wrong-password', verifier)).status).toBe(429);
   });
 
   it('HTTP: a slowed sign-in returns 429 with a Retry-After header and sets no cookie', async () => {

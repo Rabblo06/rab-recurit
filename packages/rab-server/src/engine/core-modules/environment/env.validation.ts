@@ -413,8 +413,18 @@ export function productionConfigurationProblems(env: EnvironmentVariables): stri
     const broad = cidrs.filter(isOverBroadCidr);
     if (broad.length > 0) problems.push(`TRUSTED_PROXY_CIDRS contains over-broad range(s) (${broad.length}): anyone inside them could choose their own client IP. Use the exact proxy addresses (IPv4 /16 or narrower, IPv6 /48 or narrower).`);
   }
+  // #503 review I6b: the password sign-in windows are never shorter (looser) than Twenty's 15 minutes in production. The
+  // bursts are capped at Twenty's values by @Max in every environment (environment-variables.ts).
+  for (const key of ['AUTH_LOGIN_EMAIL_IP_WINDOW_SECONDS', 'AUTH_LOGIN_IP_WINDOW_SECONDS', 'AUTH_LOGIN_ACCOUNT_WINDOW_SECONDS'] as const) {
+    if (env[key] < LOGIN_WINDOW_FLOOR_SECONDS) {
+      problems.push(`${key}=${env[key]} is shorter than ${LOGIN_WINDOW_FLOOR_SECONDS} seconds, which refills sign-in attempts faster than Twenty's 15-minute window. Use ${LOGIN_WINDOW_FLOOR_SECONDS} or more.`);
+    }
+  }
   return problems;
 }
+
+/** Twenty's password sign-in window (`password-sign-in-rate-limit.constant.ts`): the production floor for every AUTH_LOGIN_*_WINDOW_SECONDS. */
+export const LOGIN_WINDOW_FLOOR_SECONDS = 900;
 
 function isHttpsPublicUrl(value: string | undefined): boolean {
   if (!value) return false;
