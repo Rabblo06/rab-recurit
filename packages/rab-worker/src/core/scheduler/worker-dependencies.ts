@@ -25,7 +25,7 @@ import type { TimerTriggerArmProducer } from '../../queues/rab-timer-triggers/ti
 /**
  * Everything the job adapters pass to the existing `run*Cycle` functions — the same objects main.ts always passed
  * (resolved from the same Nest application context, plus the two connections main.ts builds itself). Both restricted
- * `crewflow_app` connections; never the provisioner's privileged one.
+ * `crewflow_app` connections; never a daily-check client's `SET ROLE crewflow` session.
  */
 export interface WorkerJobDependencies {
   logger: Logger;

@@ -2,5 +2,10 @@
   "//": "The ONE list of live-backend web specs (file names under web/ without .spec.ts), per stack (single: BUG-001, run once per browser project). Read by playwright.live.config.ts (testMatch, projects), live/run-live.sh (what it runs) and therefore check-spec-coverage.mjs (web-live).",
   "console": ["smoke", "qa_shift_workflow", "table-toolbar-users", "table-toolbar-remaining-pages", "session-race", "cookie-race", "performance-baseline"],
   "qa": ["devices-sessions-live", "ui-corrections-live"],
-  "single": ["one-address-session"]
+  "single": ["one-address-session"],
+  "///": "singleProjects: the browser projects of playwright.live.config.ts the single stack runs, per E2E_LIVE_BROWSERS (run-live.sh; default all). chromium: every PR (owner decision 2026-12-24, plan section 6g). all: main, nightly, before release, PRs labelled e2e-all-browsers. check-spec-coverage.mjs: all = every single-* project of the config, chromium a non-empty subset of all.",
+  "singleProjects": {
+    "chromium": ["single-chromium"],
+    "all": ["single-chromium", "single-firefox", "single-webkit", "single-firefox-third-party-cookies-blocked"]
+  }
 }

@@ -78,8 +78,8 @@ struct StaffRepository {
     }
 
     /// [TEST-DB] `GET /attendance/me/shift/:shiftId/check-in`.
-    func checkInState(shiftId: String) async throws -> StaffCheckInState {
-        try await api.get("/attendance/me/shift/\(StaffPath.segment(shiftId))/check-in", as: StaffCheckInState.self)
+    func checkInState(shiftId: String, background: Bool = false) async throws -> StaffCheckInState {
+        try await api.get("/attendance/me/shift/\(StaffPath.segment(shiftId))/check-in", options: reads(background), as: StaffCheckInState.self)
     }
 
     /// `Idempotency-Key` (DESIGN M4 D17) is sent ONLY when the tap may be

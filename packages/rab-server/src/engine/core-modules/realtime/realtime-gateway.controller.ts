@@ -13,6 +13,7 @@ import { RealtimeConnectionRegistryService } from './realtime-connection-registr
 import { RealtimeGatewaySubscriberProvider } from './realtime-gateway-subscriber.provider';
 import { RealtimeEventEnvelope, realtimeUserChannel } from './realtime-envelope';
 import { RealtimeLinkDownError } from './realtime-subscriber';
+import { killDecisionFor } from './realtime-kill';
 import { MobileApplication } from '../auth/guards/mobile-application.decorator';
 
 const DEDUP_WINDOW_SIZE = 200;
@@ -36,6 +37,21 @@ export const REALTIME_CAP_RETRY_AFTER_SECONDS = 30;
  * Flutter and iPhone clients treat a 5xx as a drop and use their own jittered 1 s to 30 s backoff.
  */
 export const REALTIME_LINK_DOWN_RETRY_AFTER_SECONDS = 5;
+
+/**
+ * R3: the Retry-After hint on a 503 while this instance is shutting down (its streams are being drained). A hint only,
+ * like the one above: the request reached a closing instance on a kept-alive connection, and the response closes that
+ * connection, so the client's retry opens a new one to a live instance.
+ */
+export const REALTIME_SHUTDOWN_RETRY_AFTER_SECONDS = 5;
+
+/**
+ * R3: the SSE comment written as the last bytes of a stream the server ends on purpose during shutdown, so a client can
+ * tell a planned close from a failure. A comment line (`: reconnect`) is ignored by every SSE parser, ours included
+ * (web `realtime-client.ts`, Flutter `SseStreamParser`, iPhone `SSEParser` skip lines starting with `:`), so a client
+ * that does not know it behaves exactly as for any other end of stream: it reconnects with its own backoff.
+ */
+export const REALTIME_SHUTDOWN_COMMENT = 'reconnect';
 
 /**
  * Stage 3 — the authenticated real-time gateway. One HTTP GET, kept open (Server-Sent Events),
@@ -100,6 +116,15 @@ export const REALTIME_LINK_DOWN_RETRY_AFTER_SECONDS = 5;
  *     never vouches for a dead subscription. While the link is down a new stream is refused with 503 + Retry-After
  *     before it opens. After recovery each client's reconnect is a brand-new request (step 8): the guard runs again,
  *     so a session revoked during the outage gets 401, and the clients re-fetch what they may have missed.
+ *  R3. Shutdown — on SIGTERM/SIGINT the HTTP shutdown (`http-first-shutdown.ts`) asks the registry to drain: from that
+ *     moment a new stream is refused with 503 + Retry-After before it opens (re-checked at subscribe time), and the open
+ *     streams end in staggered batches over about 4.5 s (`staggered-stream-close.ts`), each with a final
+ *     `: reconnect` comment, so the clients do not all reconnect (and re-fetch) in the same half second. Until its
+ *     batch comes, a stream stays exactly as it was: events, keepalives and the heartbeat re-check (session, security
+ *     vector, mobile JWT expiry) all keep running, so a draining stream is never held open past any of those.
+ *  A11. Revoke — right after a session revoke commits, the API publishes a `session.kill` frame on the user's channel
+ *     (RealtimeKillService, after commit only). A matching stream ends at once (`subscriber.complete()`); the frame, and
+ *     any part of it, is never forwarded to the client. The heartbeat above stays the backstop for a lost frame.
  *  8. Disconnect/Reconnect — client close, heartbeat failure, or an upstream error all run the SAME
  *     teardown (unsubscribe from Redis, clear the heartbeat timer, remove the registry entry).
  *     Reconnection is just a brand-new request — steps 1-4 run again from scratch, so a stale
@@ -143,6 +168,8 @@ export class RealtimeGatewayController {
     // R1: no live Redis link on this instance, no stream (fail closed): a stream opened now would receive nothing.
     const realtimeSubscriber = this.gatewaySubscriber.subscriber;
     if (!realtimeSubscriber.linkUp) throw this.linkUnavailable(request);
+    // R3: this instance is shutting down; a stream opened now would only be closed again within seconds.
+    if (this.registry.draining) throw this.shuttingDown(request);
 
     const ctx = request.authContext;
     const connectionId = randomUUID();
@@ -212,6 +239,11 @@ export class RealtimeGatewayController {
         subscriber.error(this.linkUnavailable(request));
         return teardown;
       }
+      // R3: the drain may have started between the handler's check and this subscription.
+      if (this.registry.draining) {
+        subscriber.error(this.shuttingDown(request));
+        return teardown;
+      }
       if (this.registry.size >= maxPerInstance) {
         subscriber.error(this.instanceCapExceeded(request, maxPerInstance));
         return teardown;
@@ -234,6 +266,12 @@ export class RealtimeGatewayController {
         connectedAt: new Date(),
         lastHeartbeatAt: new Date(),
         securityVector: null,
+      }, () => {
+        // R3: the shutdown drain's planned close. The comment is written before the end of the stream (Nest writes
+        // messages in order and ends the response only after the last one), then the usual teardown runs.
+        if (closed) return;
+        subscriber.next({ comment: REALTIME_SHUTDOWN_COMMENT });
+        subscriber.complete();
       });
 
       // R1: every stream is bound to the link generation it opened on. A loss completes it at once (the client
@@ -251,6 +289,15 @@ export class RealtimeGatewayController {
 
         const channel = realtimeUserChannel(this.env.get('NODE_ENV'), ctx.userId);
         channelHandler = (envelope: RealtimeEventEnvelope) => {
+          // A11: a `session.kill` frame is handled FIRST and is never forwarded, in any branch (realtime-kill.ts).
+          const kill = killDecisionFor(envelope, ctx);
+          if (kill !== 'not-kill') {
+            if (kill === 'close' && !closed) {
+              this.logger.log(`closing connection ${connectionId} for user ${ctx.userId}: its session was revoked`);
+              subscriber.complete();
+            }
+            return;
+          }
           if (!this.envelopeMatchesConnection(envelope, ctx)) {
             this.logger.warn(`dropped event ${envelope.eventId} on connection ${connectionId}: scope mismatch (never trust the channel name alone)`);
             return;
@@ -264,6 +311,21 @@ export class RealtimeGatewayController {
         await realtimeSubscriber.subscribe(channel, channelHandler);
         if (closed) return;
         if (!linkIsStillOurs()) {
+          subscriber.complete();
+          return;
+        }
+        // A11 review L2: Pub/Sub keeps no backlog, so a kill published between the guard and a live subscription is never
+        // seen. Re-read the security vector once now (a revoke bumps the session's security_version): changed, or
+        // unreadable, closes the stream before its first byte (fail closed), as the heartbeat would.
+        let vectorUnchanged = false;
+        try {
+          vectorUnchanged = vectorsEqual(initialVector, await this.readSecurityVector(ctx));
+        } catch {
+          vectorUnchanged = false;
+        }
+        if (closed) return;
+        if (!vectorUnchanged) {
+          this.logger.log(`closing connection ${connectionId} for user ${ctx.userId}: security vector changed while the stream was opening`);
           subscriber.complete();
           return;
         }
@@ -334,6 +396,15 @@ export class RealtimeGatewayController {
     (request as unknown as { res?: { setHeader(name: string, value: string): void } }).res?.setHeader('Retry-After', String(REALTIME_LINK_DOWN_RETRY_AFTER_SECONDS));
     return new HttpException(
       { statusCode: HttpStatus.SERVICE_UNAVAILABLE, code: 'REALTIME_UNAVAILABLE', message: 'Live updates are temporarily unavailable. They will reconnect shortly.' },
+      HttpStatus.SERVICE_UNAVAILABLE,
+    );
+  }
+
+  /** R3: this instance is draining its streams for a shutdown. Not logged per request: the drain logs once. */
+  private shuttingDown(request: AuthenticatedRequest): HttpException {
+    (request as unknown as { res?: { setHeader(name: string, value: string): void } }).res?.setHeader('Retry-After', String(REALTIME_SHUTDOWN_RETRY_AFTER_SECONDS));
+    return new HttpException(
+      { statusCode: HttpStatus.SERVICE_UNAVAILABLE, code: 'REALTIME_SHUTTING_DOWN', message: 'Live updates are moving to another server. They will reconnect shortly.' },
       HttpStatus.SERVICE_UNAVAILABLE,
     );
   }

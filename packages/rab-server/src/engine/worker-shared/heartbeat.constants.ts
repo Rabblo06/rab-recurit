@@ -13,22 +13,27 @@ export const WORKER_HEARTBEAT_TTL_SECONDS = 30;
  * process still HSETs its whole in-memory object on every settle. In `bullmq` mode it writes only the fields a cycle
  * changed (so replicas that take turns never overwrite a fresher timestamp), failure counters become cluster-wide
  * HINCRBY totals, and a `<loop>Skipped` counter appears for scans skipped because another run held the scan lock.
- * The workspace provisioner no longer writes `startedAt` here (it overwrote the jobs process's own start time): it keeps
- * mirroring ONLY its loop fields (`lastWorkspaceProvisioningAt`, `workspaceProvisioningFailures`, drift) for these
- * readers, and writes its full stats to `PROVISIONER_STATS_KEY`.
+ * The daily workspace checks never write `startedAt` here (the retired provisioner overwrote the jobs process's own start
+ * time): they mirror ONLY their loop fields (`lastWorkspaceProvisioningAt`, `workspaceProvisioningFailures`, drift) for these
+ * readers, and write their full stats to `WORKSPACE_DAILY_CHECKS_STATS_KEY`.
  */
 export const WORKER_STATS_KEY = 'rab:worker:stats';
 
-/** The workspace provisioner's own heartbeat (unchanged) and full stats hash (its own `startedAt` + loop fields). */
-export const PROVISIONER_HEARTBEAT_KEY = 'rab:workspace-provisioner:heartbeat';
-export const PROVISIONER_STATS_KEY = 'rab:workspace-provisioner:stats';
+/**
+ * The Worker's daily workspace checks (schema drift, core orphans): heartbeat and full stats hash (its own `startedAt` + loop
+ * fields). One-URL plan §1 B3: renamed from the retired provisioner's `rab:workspace-provisioner:*` keys (the provisioner
+ * that used to write them is gone since Part C4). The Admin health card that reads the heartbeat keeps its API key
+ * `provisioner` until rab-front renames it; the old keys expire (heartbeat TTL 30 s) or are left unread (stats hashes).
+ */
+export const WORKSPACE_DAILY_CHECKS_HEARTBEAT_KEY = 'rab:workspace-daily-checks:heartbeat';
+export const WORKSPACE_DAILY_CHECKS_STATS_KEY = 'rab:workspace-daily-checks:stats';
 
 /**
  * M1 per-loop cycle-duration summaries (one hash field per loop, JSON of p50/p95/p99/max ms + outcome counters; no
  * configuration or business data). 7-day TTL, refreshed on write.
  */
 export const WORKER_CYCLE_DURATIONS_KEY = 'rab:worker:cycle-durations';
-export const PROVISIONER_CYCLE_DURATIONS_KEY = 'rab:workspace-provisioner:cycle-durations';
+export const WORKSPACE_DAILY_CHECKS_CYCLE_DURATIONS_KEY = 'rab:workspace-daily-checks:cycle-durations';
 
 /**
  * BullMQ scheduler status, written by jobs processes running `WORKER_SCHEDULER=bullmq` after each successful scheduler

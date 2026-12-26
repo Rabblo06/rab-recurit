@@ -23,7 +23,7 @@ import {
  * "dispatch-notify":
  *  - refuses when the database holds a PERSISTENT setting of it: any pg_db_role_setting row for this database or all
  *    databases (setdatabase = 0), for all roles (setrole = 0) or the connecting role or any role it is a member of;
- *  - asserts the gate session's own value: absent (NULL) for a poll-mode process (and every CLI / provisioner), 'on' for an
+ *  - asserts the gate session's own value: absent (NULL) for a poll-mode process (and every CLI), 'on' for an
  *    event-mode API / Worker. Anything else refuses.
  * Unit tests over stubbed rows; the real-catalog counterpart is
  * src/database/boot-checks/dispatch-notify-boot-gate.integration.spec.ts.
@@ -101,7 +101,7 @@ async function refusedAt(promise: Promise<unknown>, gate: string, pattern: RegEx
 const EVENT = { NODE_ENV: 'development', WORKER_CLAIM_MODE: 'global', WORKER_DISPATCH_MODE: 'event' };
 
 describe('dispatch-notify gate: the expected session value is the connection factory rule', () => {
-  it('on only for an event-mode API / Worker; absent for poll/unset and for every CLI / provisioner', () => {
+  it('on only for an event-mode API / Worker; absent for poll/unset and for every CLI', () => {
     expect(expectedDispatchNotify('api', { WORKER_DISPATCH_MODE: 'event' })).toBe(true);
     expect(expectedDispatchNotify('worker', { WORKER_DISPATCH_MODE: 'event' })).toBe(true);
     for (const env of [{}, { WORKER_DISPATCH_MODE: '' }, { WORKER_DISPATCH_MODE: 'poll' }]) {
@@ -109,7 +109,6 @@ describe('dispatch-notify gate: the expected session value is the connection fac
       expect(expectedDispatchNotify('worker', env)).toBe(false);
     }
     expect(expectedDispatchNotify('cli', { WORKER_DISPATCH_MODE: 'event' })).toBe(false);
-    expect(expectedDispatchNotify('provisioner', { WORKER_DISPATCH_MODE: 'event' })).toBe(false);
   });
 
   it('a malformed WORKER_DISPATCH_MODE refuses at gate config (fail closed, never guessed)', () => {
@@ -173,7 +172,7 @@ describe('dispatch-notify gate: pure decision', () => {
 
 describe('dispatch-notify gate inside evaluateBootGates', () => {
   it('runs the two read-only statements after the role gate, on every process kind', async () => {
-    for (const processName of ['api', 'worker', 'cli', 'provisioner'] as const) {
+    for (const processName of ['api', 'worker', 'cli'] as const) {
       const d = db();
       const report = await evaluateBootGates(input(d, { processName, cliCommand: processName === 'cli' ? 'ping' : undefined }));
       expect(d.seen).toContain(DISPATCH_NOTIFY_STORED_SQL);
@@ -214,9 +213,8 @@ describe('dispatch-notify gate inside evaluateBootGates', () => {
     );
   });
 
-  it('the CLI and the provisioner refuse a session that carries the setting, even with WORKER_DISPATCH_MODE=event', async () => {
+  it('the CLI refuses a session that carries the setting, even with WORKER_DISPATCH_MODE=event', async () => {
     await refusedAt(evaluateBootGates(input(db({ session: 'on' }), { processName: 'cli', cliCommand: 'ping', env: EVENT })), 'dispatch-notify', /poll mode|must not carry/);
-    await refusedAt(evaluateBootGates(input(db({ session: 'on' }), { processName: 'provisioner', env: EVENT })), 'dispatch-notify', /must not carry/);
   });
 });
 

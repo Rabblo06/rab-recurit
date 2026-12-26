@@ -5,9 +5,9 @@ import SwiftUI
 /// scroll position), the shared floating tab bar, a 30 s ±20 % silent
 /// reconcile while foregrounded (`PollScheduler`: single-flight, 429 /
 /// backoff, background-flagged; 120 s while the realtime stream is
-/// connected), a refresh on resume, and the realtime stream (Phase C1b;
-/// 204 while `REALTIME_ENABLED=false` disables it, so the reconcile stays
-/// at 30 s).
+/// connected), a background-flagged refresh on resume from the background,
+/// and the realtime stream (Phase C1b; 204 while `REALTIME_ENABLED=false`
+/// disables it, so the reconcile stays at 30 s).
 ///
 /// Mounted by `StaffShell` (App/Shells.swift), which is keyed to the
 /// signed-in identity: a new identity gets a brand-new store.
@@ -20,6 +20,7 @@ struct StaffRootView: View {
     @StateObject private var realtime: RealtimeClient
     @EnvironmentObject private var session: SessionCoordinator
     @Environment(\.scenePhase) private var scenePhase
+    @State private var resume = ResumeGate()
 
     static let reconcileInterval: TimeInterval = 30
     /// While the realtime stream is connected the reconcile is only a safety
@@ -93,11 +94,11 @@ struct StaffRootView: View {
             store.isForeground = phase == .active
             reconcilePoll.setForeground(phase != .background)
             realtime.setForeground(phase != .background)
-            if phase == .active {
-                Task { @MainActor in
-                    await store.reconcile(background: false)
-                    await store.refreshUnreadCount()
-                }
+            // Only after the app was really in the background, never after
+            // the notification shade or a system alert (`inactive` only);
+            // background-flagged (owner I1).
+            if resume.shouldRefresh(on: phase) {
+                Task { @MainActor in await store.refreshOnResume() }
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .crewflowPushActivity)) { note in

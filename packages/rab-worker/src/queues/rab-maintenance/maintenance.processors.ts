@@ -10,7 +10,7 @@ import { WorkerDependencies } from '../../core/scheduler/worker-dependencies';
 import { resolveInviteAutoDeleteEnabled, runAccountInviteCleanupCycle } from './account-invite-cleanup.job';
 import { runLoginHandoffCleanupCycle } from './login-handoff-cleanup.job';
 import { checkRecentStorageCleanup, runStorageCleanupCycle } from './storage-cleanup.job';
-import { defaultProvisioningHealthSinks, runWorkspaceProvisioningHealthCycle } from './workspace-provisioning-health.job';
+import { defaultSetupHealthSinks, runWorkspaceSetupHealthCycle } from './workspace-setup-health.job';
 
 /**
  * One field of the cluster-wide Worker stats hash (`rab:worker:stats`), read through the bounded API Redis client; null
@@ -95,10 +95,10 @@ export class MaintenanceScanProcessor {
 
   // Phase B P8 (E6, owner decision C): read-only daily stuck-workspace alert. Counts only; Sentry warning (when SENTRY_DSN is
   // set) + warn line when either count is above zero. Throws (failure counter) if the counts-only definer is missing.
-  @Process('workspace-provisioning-health')
-  async workspaceProvisioningHealth(): Promise<void> {
+  @Process('workspace-setup-health')
+  async workspaceSetupHealth(): Promise<void> {
     const { runtimeDataSource, logger } = this.deps.get();
-    const result = await runWorkspaceProvisioningHealthCycle(runtimeDataSource, defaultProvisioningHealthSinks(logger));
-    if (!result.alerted) logger.log('workspace provisioning health: no workspace CREATING for more than 10 minutes, none FAILED');
+    const result = await runWorkspaceSetupHealthCycle(runtimeDataSource, defaultSetupHealthSinks(logger));
+    if (!result.alerted) logger.log('workspace setup health: no workspace CREATING for more than 10 minutes, none FAILED');
   }
 }

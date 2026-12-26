@@ -205,7 +205,7 @@ class _ScheduleHomeScreenState extends State<ScheduleHomeScreen> {
             onRefresh: () => Future.wait([
               offers.refresh(),
               attendance.refreshActive(silent: true),
-              attendance.loadHistory(silent: true),
+              attendance.loadHistory(silent: true, full: true),
             ]),
             children: [
               Padding(

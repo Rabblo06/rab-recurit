@@ -218,8 +218,8 @@ describe('assertOpsRun (layer 2, every ops command body)', () => {
     }
   });
 
-  it('X2.2: refuses inside the API, the Worker or the provisioner (a command body reached without main.ts)', () => {
-    for (const role of ['api', 'worker', 'provisioner'] as const) {
+  it('X2.2: refuses inside the API or the Worker (a command body reached without main.ts)', () => {
+    for (const role of ['api', 'worker'] as const) {
       setPgProcessRole(role);
       const resolved = resolvePgEnvironment(OWNER_ENV, { processRole: role });
       for (const command of OPS_COMMANDS) {

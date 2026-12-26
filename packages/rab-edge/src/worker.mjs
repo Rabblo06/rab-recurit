@@ -16,11 +16,16 @@
 //   - X-Crewflow-Proxy-Secret = the PROXY_SECRET Worker secret. The API trusts the forwarded host/IP only when this
 //     matches its CREWFLOW_EDGE_PROXY_SECRET (constant-time) and refuses a request that presents a wrong one.
 // Method, query, body and every other header (Cookie, Origin, Authorization, If-None-Match, ...) pass through unchanged;
-// every response header passes back unchanged (Set-Cookie included). Cache-Control (owner decision L4): the API's own
-// value is passed through untouched (e.g. `private, no-cache` with an ETag, so 304 revalidation keeps working); only a
-// response that carries none gets `Cache-Control: no-store`, so no API answer is ever cacheable by default. The edge's
-// own refusals (404, 502) are always no-store. Bodies are streamed in
-// both directions, so Server-Sent Events arrive chunk by chunk.
+// every response header passes back unchanged (Set-Cookie included). Cache-Control (owner decisions L4 and H24, 23 Dec
+// 2026): the API's own `private, no-cache` (with its ETag, so a 304 revalidation keeps working) or `no-store` passes
+// through; the edge writes `no-store` instead when the answer sets a cookie, is an error (400 and above), carries no
+// Cache-Control, or carries any other value. So a cookie never leaves with `private, no-cache`, and nothing more
+// cacheable than `private, no-cache` ever leaves (the API enforces the same: two layers). The edge's own refusals
+// (404, 502) are always no-store. Bodies are streamed in both directions, so Server-Sent Events arrive chunk by chunk.
+//
+// Static files (everything outside /rest) never run this code: Cloudflare serves them from the ASSETS directory and
+// applies packages/rab-front/public/_headers (hashed /assets/* immutable, index.html and the SPA routes no-cache, the
+// sign-in / settings / payroll / staff page routes no-store).
 //
 // Configuration (never in git): API_ORIGIN (a var, https://<api-host>) and PROXY_SECRET (`wrangler secret put`).
 // Missing either fails closed: /rest/* answers 502 and nothing is forwarded.
@@ -77,7 +82,7 @@ export function buildUpstreamHeaders(incoming, { host, proto, clientIp, secret }
   return headers;
 }
 
-export function buildDownstreamHeaders(upstream) {
+export function buildDownstreamHeaders(upstream, status = 200) {
   const headers = new Headers();
   for (const [name, value] of upstream) {
     const lower = name.toLowerCase();
@@ -87,9 +92,19 @@ export function buildDownstreamHeaders(upstream) {
   }
   const cookies = typeof upstream.getSetCookie === 'function' ? upstream.getSetCookie() : [];
   for (const cookie of cookies) headers.append('set-cookie', cookie);
-  // L4: never overwrite the API's own caching decision; default an unstated one to no-store.
-  if (!upstream.has('cache-control')) headers.set('cache-control', 'no-store');
+  headers.set('cache-control', edgeCacheControl(upstream.get('cache-control'), { status, setsCookie: cookies.length > 0 }));
   return headers;
+}
+
+const PRIVATE_NO_CACHE_DIRECTIVES = ['private', 'no-cache', 'no-transform', 'must-revalidate'];
+
+// H24: only `no-store` or `private, no-cache` (and its stricter event-stream variant) leave the edge; a cookie or an
+// error is always no-store.
+export function edgeCacheControl(value, { status, setsCookie }) {
+  if (setsCookie || status >= 400 || !value) return 'no-store';
+  const directives = value.toLowerCase().split(',').map((d) => d.trim()).filter(Boolean);
+  const privateNoCache = directives.includes('private') && directives.includes('no-cache') && directives.every((d) => PRIVATE_NO_CACHE_DIRECTIVES.includes(d));
+  return privateNoCache ? value : 'no-store';
 }
 
 export async function proxyToApi(request, env, fetchImpl = fetch) {
@@ -125,7 +140,7 @@ export async function proxyToApi(request, env, fetchImpl = fetch) {
   return new Response(upstream.body, {
     status: upstream.status,
     statusText: upstream.statusText,
-    headers: buildDownstreamHeaders(upstream.headers),
+    headers: buildDownstreamHeaders(upstream.headers, upstream.status),
   });
 }
 

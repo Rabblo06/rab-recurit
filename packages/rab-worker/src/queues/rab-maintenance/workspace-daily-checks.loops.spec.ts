@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import { Client } from 'pg';
 
 import { DatabaseReconnectDeferredError, ReconnectingPgClient } from '../../core/database/reconnecting-pg-client';
-import { runtimeEnvRefusal } from '@rab/server/database/typeorm/core/never-in-runtime-env';
+import { retiredRuntimeEnvWarning, runtimeEnvRefusal } from '@rab/server/database/typeorm/core/never-in-runtime-env';
 import { actAsProvisioningRole, ProvisioningIdentityError } from './workspace-daily-checks.loops';
 
 /**
@@ -137,24 +137,27 @@ describe('ReconnectingPgClient.invalidate (the wake listener\'s reconnecting ses
 
 /**
  * Agent 5's review, in-process equivalents that need no database. Part C4 (owner decision 2026-12-11): the Worker no longer
- * provisions, and both the old provisioner switch and its interval are REFUSED by name on the Worker by the runtime guard,
- * a pure check that runs before the Worker opens any connection (main.ts: assertRuntimeDatabaseIdentity before the
- * identity probe).
+ * provisions. One-URL plan §3.4 (owner decision 2026-12-23): the old provisioner switch and its interval are IGNORED on the
+ * Worker with one warning line (names only), never a refusal; the provisioner credential is still refused (H43 pending).
  */
-describe('retired provisioning configuration is refused on the Worker', () => {
-  it('3a/3b: CREWFLOW_PROVISIONER_ENABLED (true, false, anything) is refused on the Worker by name, before any connection', () => {
+describe('retired provisioning configuration is ignored on the Worker (one warning)', () => {
+  it('3a/3b: CREWFLOW_PROVISIONER_ENABLED (true, false, anything) is not refused; the warning names it, never its value', () => {
     for (const value of ['true', 'false', 'yes']) {
-      expect(runtimeEnvRefusal({ NODE_ENV: 'development', CREWFLOW_PROVISIONER_ENABLED: value }, 'worker')?.name).toBe('CREWFLOW_PROVISIONER_ENABLED');
+      expect(runtimeEnvRefusal({ NODE_ENV: 'development', CREWFLOW_PROVISIONER_ENABLED: value }, 'worker')).toBeNull();
+      expect(retiredRuntimeEnvWarning({ NODE_ENV: 'development', CREWFLOW_PROVISIONER_ENABLED: value }, 'worker')).toMatch(/^the worker process ignores CREWFLOW_PROVISIONER_ENABLED: /);
     }
-    expect(runtimeEnvRefusal({ NODE_ENV: 'development', CREWFLOW_PROVISIONER_ENABLED: '' }, 'worker')).toBeNull();
+    expect(retiredRuntimeEnvWarning({ NODE_ENV: 'development', CREWFLOW_PROVISIONER_ENABLED: '' }, 'worker')).toBeNull();
   });
 
-  it('C4: WORKSPACE_PROVISIONER_INTERVAL_SECONDS (any value, a valid one included) is refused by name, the value never echoed', () => {
+  it('C4: WORKSPACE_PROVISIONER_INTERVAL_SECONDS (any value) is not refused, the value never echoed', () => {
     for (const value of ['300', '5', '4', 'S3cret']) {
-      const refusal = runtimeEnvRefusal({ NODE_ENV: 'development', WORKSPACE_PROVISIONER_INTERVAL_SECONDS: value }, 'worker');
-      expect(refusal?.name).toBe('WORKSPACE_PROVISIONER_INTERVAL_SECONDS');
-      expect(JSON.stringify(refusal)).not.toContain('S3cret');
+      expect(runtimeEnvRefusal({ NODE_ENV: 'development', WORKSPACE_PROVISIONER_INTERVAL_SECONDS: value }, 'worker')).toBeNull();
+      expect(retiredRuntimeEnvWarning({ NODE_ENV: 'development', WORKSPACE_PROVISIONER_INTERVAL_SECONDS: value }, 'worker')).not.toContain('S3cret');
     }
+  });
+
+  it('DENIAL: the provisioner credential is still refused on the Worker', () => {
+    expect(runtimeEnvRefusal({ NODE_ENV: 'development', CREWFLOW_PROVISIONER_DATABASE_URL: 'postgres://crewflow:x@db/rab' }, 'worker')?.name).toBe('CREWFLOW_PROVISIONER_DATABASE_URL');
   });
 });
 

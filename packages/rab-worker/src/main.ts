@@ -7,6 +7,7 @@ import { NestFactory } from '@nestjs/core';
 import { Worker } from 'bullmq';
 import Redis from 'ioredis';
 import { hostname } from 'node:os';
+import { performance } from 'node:perf_hooks';
 import type { Client as PgClient } from 'pg';
 import { DataSource } from 'typeorm';
 
@@ -35,9 +36,9 @@ import { QrImageService } from '@rab/server/modules/attendance/services/qr-image
 import { NotificationService } from '@rab/server/modules/notification/services/notification.service';
 import { StorageReconcileCommand } from '@rab/server/command/storage-reconcile.command';
 import {
-  PROVISIONER_CYCLE_DURATIONS_KEY,
-  PROVISIONER_HEARTBEAT_KEY,
-  PROVISIONER_STATS_KEY,
+  WORKSPACE_DAILY_CHECKS_CYCLE_DURATIONS_KEY,
+  WORKSPACE_DAILY_CHECKS_HEARTBEAT_KEY,
+  WORKSPACE_DAILY_CHECKS_STATS_KEY,
   WORKER_CYCLE_DURATIONS_KEY,
   WORKER_HEARTBEAT_KEY,
   WORKER_HEARTBEAT_TTL_SECONDS,
@@ -52,7 +53,7 @@ import { ReconnectingPgClient } from './core/database/reconnecting-pg-client';
 import { BoundedProducerQueue } from './core/runtime/bounded-producer-queue';
 import { createInstanceHeartbeat } from './core/runtime/instance-heartbeat';
 import { resolveWatchdogStaleMs, startEventLoopWatchdog } from './core/runtime/event-loop-watchdog';
-import { isOwnerPasswordMismatch, retryWhileOwnerPasswordStale } from './core/runtime/owner-password-wait';
+import { isOwnerPasswordMismatch, retryWhileOwnerPasswordStale } from './core/runtime/owner-login-wait';
 import {
   BOOT_RESTART_DELAY_MS,
   BootRefusal,
@@ -66,7 +67,7 @@ import {
   startGatedWorkers,
 } from './core/runtime/boot-supervisor';
 import { enforceRuntimeIsolation } from './core/runtime/runtime-isolation';
-import { resolveSchemaWaitMs, waitForWorkerSchemaOn } from './core/runtime/schema-wait';
+import { type EmptyDatabaseClock, resolveEmptyDatabaseWaitMs, resolveSchemaWaitMs, waitForWorkerSchemaOn } from './core/runtime/schema-wait';
 import { startWorkspaceDailyCheckLoops } from './queues/rab-maintenance/workspace-daily-checks.loops';
 import { WORKER_SCAN_CONCURRENCY, WorkerRuntime } from './core/runtime/worker-runtime';
 import { describeWorkerPoolDemand, workerPoolDemand } from './core/runtime/pool-demand';
@@ -236,8 +237,15 @@ function bootStep<T>(step: string, run: () => Promise<T>, slow?: SlowBootWait): 
  * The Worker's bounded wait for "schema current" (core/runtime/schema-wait.ts), on one short-lived boot-gate connection of
  * its own login, with the same expected-migration list and policy the pending-migration boot gate uses.
  */
+/**
+ * BUG-020: the empty-database wait's clock, at module scope so every re-run of the 'schema wait' step (bootStep after a
+ * transient error) shares it: the CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS limit is a hard total, never restarted. Monotonic.
+ */
+const emptyDatabaseClock: EmptyDatabaseClock = { firstSeenAt: null };
+
 async function waitForWorkerSchema(pg: ReturnType<typeof resolvePgEnvironmentCached>): Promise<void> {
   const maxWaitMs = resolveSchemaWaitMs(process.env);
+  const emptyDatabaseWaitMs = resolveEmptyDatabaseWaitMs(process.env);
   const dataSource = createPgDataSource(
     pg,
     { endpoint: 'primary', purpose: 'boot-gates', max: 1 },
@@ -260,6 +268,10 @@ async function waitForWorkerSchema(pg: ReturnType<typeof resolvePgEnvironmentCac
       expected,
       production,
       maxWaitMs,
+      // BUG-020: a still-EMPTY database (no ledger, the API has not created the schema yet) is waited for, bounded; a limit
+      // of 0 is no wait. Everything else is refused exactly as before (schema-wait.ts).
+      emptyDatabaseWait: { maxWaitMs: emptyDatabaseWaitMs, clock: emptyDatabaseClock },
+      now: () => performance.now(),
       // eslint-disable-next-line no-console
       log: (line) => console.log(line),
     });
@@ -318,6 +330,8 @@ async function bootstrap(): Promise<void> {
   // Owner-login architecture: the Worker NEVER migrates (the API start or the release step does). While the only schema
   // finding is "pending" — that migration still running — it waits, bounded (CREWFLOW_WORKER_SCHEMA_WAIT_SECONDS), instead
   // of the boot gate refusing it; anything else is refused exactly as before, by the wait or by the boot gates below.
+  // BUG-020: a database that is still EMPTY (db-setup ran, the API has not created the schema yet) is waited for too, for
+  // at most CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS in total (default and ceiling 600); past it the Worker refuses, one line.
   await bootStep('schema wait', () => waitForWorkerSchema(pg));
   // ---- Phase B (A2): database boot gates (role, version, extensions, deployment identity, FORCE RLS, TLS, pending
   // migrations), before any queue consumer or pool. ----
@@ -735,17 +749,17 @@ async function bootstrap(): Promise<void> {
   }, HEARTBEAT_INTERVAL_MS);
 
   // ---- The daily workspace checks (schema drift, core orphans) on their own runtime. ----
-  // Part C4: the Worker no longer provisions. The two daily, report-only checks keep the runtime the in-process provisioner
-  // had (its stats, heartbeat and cycle-duration keys, so Admin health's "Provisioner" probe and queue page are unchanged)
-  // and its own drain on shutdown.
+  // Part C4: the Worker no longer provisions. The two daily, report-only checks have their own runtime (stats, heartbeat and
+  // cycle-duration keys, rab:workspace-daily-checks:*, read by Admin health's card and the queue page) and their own drain
+  // on shutdown.
   const provisioningRuntime = new WorkerRuntime(redis, {
-    statsKey: PROVISIONER_STATS_KEY,
+    statsKey: WORKSPACE_DAILY_CHECKS_STATS_KEY,
     mirrorKey: WORKER_STATS_KEY,
-    durationsKey: PROVISIONER_CYCLE_DURATIONS_KEY,
+    durationsKey: WORKSPACE_DAILY_CHECKS_CYCLE_DURATIONS_KEY,
   });
   refusalHold.onRefusal(() => provisioningRuntime.beginShutdown(), { stopsJobs: true });
   const provisioningBeat = () => {
-    redis.set(PROVISIONER_HEARTBEAT_KEY, Date.now().toString(), 'EX', 30).catch(() => undefined);
+    redis.set(WORKSPACE_DAILY_CHECKS_HEARTBEAT_KEY, Date.now().toString(), 'EX', 30).catch(() => undefined);
   };
   provisioningBeat();
   provisioningRuntime.interval(provisioningBeat, 15_000);

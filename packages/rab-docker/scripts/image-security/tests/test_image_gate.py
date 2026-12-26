@@ -531,7 +531,7 @@ class Dockerfiles(unittest.TestCase):
 
 class FinalStageCopyModes(unittest.TestCase):
     """The image's final gate refuses group/other-writable files under /app. A COPY keeps the source's mode, so a file that
-    comes (directly or through `COPY . .` in `build`) from the build context carries the host checkout's umask: 0664 on a
+    comes (directly or through the `build` stage's COPYs) from the build context carries the host checkout's umask: 0664 on a
     server with umask 0002, and the build fails there although nothing is wrong with the code. Every COPY of the final stage
     must therefore either set its mode (--chmod without a group/other write bit) or copy a path that an earlier stage
     normalised with `-perm /022 -exec chmod go-w` (the dist folders and the two node_modules trees)."""

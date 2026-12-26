@@ -18,14 +18,14 @@ import {
 } from './owner-login-posture';
 import { SchemaCompatibilityError } from './schema-compatibility';
 
-export type BootProcess = 'api' | 'worker' | 'cli' | 'provisioner';
+export type BootProcess = 'api' | 'worker' | 'cli';
 export type BootRole = 'crewflow_owner' | 'crewflow_app' | 'crewflow' | 'crewflow_worker';
 
 /**
  * Owner-login architecture (owner's final decision 2026-11-04, PERMANENT): every process — API, Worker (either claim
- * mode), CLI, provisioner (in-process), replica validation and the migration child — connects as the ONE schema-owning
+ * mode), CLI, replica validation and the migration child — connects as the ONE schema-owning
  * login `crewflow_owner` (M0 §5.1 shape). A code constant, never env. The former per-process restricted logins
- * (crewflow_app for the API/CLI, crewflow_worker for the global-mode Worker, crewflow for the provisioner) are SCHEMA roles
+ * (crewflow_app for the API/CLI, crewflow_worker for the global-mode Worker, crewflow for the former provisioner) are SCHEMA roles
  * now; a process that connects as one of them is refused (gate 1). Every behaviour that changed is catalogued with a test
  * and a severity in owner-login-behaviour-catalogue.ts.
  */
@@ -378,7 +378,7 @@ export async function assertOwnerLoginObjectGate(query: Query): Promise<void> {
  * setting `crewflow.dispatch_notify` is 'on', and that must only ever come from the process's own startup option
  * (`-c crewflow.dispatch_notify=on`: event mode, API/Worker writable sessions — pg-config.ts dispatchNotifyFor). A STORED
  * setting (ALTER ROLE … [IN DATABASE …] SET / ALTER DATABASE … SET) would switch NOTIFY on for every session of that
- * role/database — poll-mode processes, the CLI, the provisioner — without any process opting in. pg_db_role_setting is
+ * role/database — poll-mode processes, the CLI — without any process opting in. pg_db_role_setting is
  * readable by every role. Scope: rows for this database or every database (setdatabase = 0), for every role
  * (setrole = 0) or for a role the connecting role is a member of (any membership — stricter than PostgreSQL, which applies
  * only the session role's own rows). `current_user` is the connecting role: gate 1 has already refused SET ROLE
@@ -678,7 +678,7 @@ export interface BootGateReport {
   tls: boolean | null;
   forceRlsTables: number;
   warnings: string[];
-  /** The migration names the schema-compatibility gate compared (set by runDatabaseBootGates; the provisioner re-checks per cycle). */
+  /** The migration names the schema-compatibility gate compared (set by runDatabaseBootGates). */
   expectedMigrations?: readonly string[];
   /** Phase D: the Worker's WORKER_CLAIM_MODE as the gate read it (Worker only). */
   claimMode?: WorkerClaimMode;

@@ -1,20 +1,42 @@
-import { useId, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import { IconListDetails, IconWorldOff } from '@tabler/icons-react';
 import './name-input.css';
 import StaffSelect from './StaffSelect';
-import flags from 'react-phone-number-input/flags';
-import { getCountries } from 'react-phone-number-input';
-import countryNames from 'react-phone-number-input/locale/en.json';
+import { importWithRetry } from '../lib/lazyWithPreload';
+import type { countryOptions as CountryOptions } from './addressCountries';
 type Address = { address: string; address2: string; city: string; state: string; postcode: string; country: string };
-const countries = getCountries().map(code => {
-  const Flag = flags[code];
-  return { value: countryNames[code], label: countryNames[code], icon: Flag ? <span className="staff-country-flag" aria-hidden="true"><Flag title={countryNames[code]} /></span> : undefined };
-}).sort((a, b) => a.label.localeCompare(b.label));
+type CountryOption = (typeof CountryOptions)[number];
+
+// W2 (web speed): the country list (flags, names) is loaded on demand, not in the first download. One shared load; a
+// failure is forgotten so the next field mount tries again (never a page reload: this is a background load).
+let countries: CountryOption[] | undefined;
+let countriesPending: Promise<CountryOption[]> | undefined;
+export function loadAddressCountries(): Promise<CountryOption[]> {
+  countriesPending ??= importWithRetry(() => import('./addressCountries').then(m => ({ default: m.countryOptions })), { onReload: () => false })
+    .then(m => (countries = m.default))
+    .catch((error: unknown) => { countriesPending = undefined; throw error; });
+  return countriesPending;
+}
+
+function useAddressCountries(): CountryOption[] | undefined {
+  const [loaded, setLoaded] = useState(countries);
+  useEffect(() => {
+    if (loaded) return;
+    let active = true;
+    loadAddressCountries().then(list => { if (active) setLoaded(list); }, () => {});
+    return () => { active = false; };
+  }, [loaded]);
+  return loaded;
+}
+
 export default function AddressInput({ onChange, ...value }: Address & { onChange: (value: Address) => void }) {
   const { address, address2 = '', city, state = '', postcode, country = '' } = value;
   const update = (key: keyof Address, text: string) => onChange({ ...value, [key]: text });
   const id = useId();
   const [expanded, setExpanded] = useState(true);
+  const loadedCountries = useAddressCountries();
+  // Until the list arrives (normally preloaded long before), the current country stays selectable and shown.
+  const countryChoices = loadedCountries ?? (country ? [{ value: country, label: country }] : []);
   return <div className="field person-name-field">
     <label htmlFor={id}>Address</label>
     <div className="person-name-control">
@@ -31,7 +53,7 @@ export default function AddressInput({ onChange, ...value }: Address & { onChang
         <div><label htmlFor={id + '-state'}>State</label><input id={id + '-state'} autoComplete="address-level1" value={state} onChange={event => update('state', event.target.value)} /></div>
         <div><label htmlFor={id + '-postcode'}>Postcode</label>
           <input id={id + '-postcode'} autoComplete="postal-code" value={postcode} onChange={event => update('postcode', event.target.value)} /></div>
-        <div><label htmlFor={id + '-country'}>Country</label><StaffSelect id={id + '-country'} label="Country" compact value={country} onChange={value => update('country', value)} placeholder="No country" options={[{ value: '', label: 'No country', icon: <IconWorldOff size={14} aria-hidden="true" /> }, ...countries]} /></div>
+        <div><label htmlFor={id + '-country'}>Country</label><StaffSelect id={id + '-country'} label="Country" compact value={country} onChange={value => update('country', value)} placeholder="No country" options={[{ value: '', label: 'No country', icon: <IconWorldOff size={14} aria-hidden="true" /> }, ...countryChoices]} /></div>
       </div>
     </div>
   </div>;

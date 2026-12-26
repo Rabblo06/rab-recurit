@@ -2,6 +2,7 @@ import { AI_PLAN_LIMITS, type AiErrorCodeType, type AiPlanStep, type AiStreamEve
 
 import { api } from '../../shared/api';
 import { getAccessToken, getIdentitySnapshot, getSessionId } from '../../shared/lib/auth-session';
+import { backgroundHeaders } from '../../shared/lib/user-activity';
 
 /**
  * The AI turn stream (`GET /rest/v1/ai/conversations/:id/stream?turnId=…`, Server-Sent Events) read with `fetch` + a
@@ -178,6 +179,8 @@ export function openAiStream(opts: AiStreamOptions): AiStreamHandle {
     const token = getAccessToken();
     if (token) headers.Authorization = `Bearer ${token}`;
     if (lastEventId) headers['Last-Event-ID'] = lastEventId;
+    // I1: a reconnect after a dropped stream is automatic; the first connect follows the person's own question.
+    Object.assign(headers, backgroundHeaders(failures > 0));
     const url = `${api.defaults.baseURL}/ai/conversations/${encodeURIComponent(opts.conversationId)}/stream?turnId=${encodeURIComponent(opts.turnId)}`;
     let response: Response;
     try {

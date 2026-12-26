@@ -4,7 +4,7 @@ import { randomUUID } from 'crypto';
 import { RUNTIME_CHILD_STRIPPED_NAMES, runtimeChildBaseEnv } from './runtime-child-env';
 
 /**
- * X3.5-S7 review A-2: a runtime child spawned by a spec (provisioner, Worker, API) never inherits the test cluster's
+ * X3.5-S7 review A-2: a runtime child spawned by a spec (Worker, API) never inherits the test cluster's
  * superuser URL (under either admin name, DATABASE_URL_UNPOOLED or an unlisted alias), the harness admin URL or a role
  * bootstrap password. The child reports its environment as JSON and nothing is printed.
  *
@@ -76,10 +76,12 @@ describe('runtimeChildBaseEnv (X3.5-S7 review A-2)', () => {
     }
     expect(holding(child, [ADMIN_PW, ENCODED_PW, DECODED_MIGRATION_PW, ...Object.values(ROLE_PASSWORDS)])).toEqual([]);
     expect(child.X35_UNRELATED).toBe('kept');
-    expect(child.DATABASE_URL).toBe(APP);
+    // One-URL plan Stream 2: the default is the Worker (the provisioner role, which could keep the legacy DATABASE_URL, is
+    // retired), so the legacy name a runtime refuses is stripped too.
+    expect('DATABASE_URL' in child).toBe(false);
   });
 
-  it('a spec still re-adds a name deliberately AFTER the base (the provisioner child gets its own DATABASE_URL_UNPOOLED)', () => {
+  it('a spec still re-adds a name deliberately AFTER the base (to prove the child refuses it)', () => {
     const child = childEnv({ ...runtimeChildBaseEnv(PARENT), DATABASE_URL_UNPOOLED: CREWFLOW });
     expect(child.DATABASE_URL_UNPOOLED).toBe(CREWFLOW);
     expect(child.TEST_DATABASE_ADMIN_URL).toBeUndefined();

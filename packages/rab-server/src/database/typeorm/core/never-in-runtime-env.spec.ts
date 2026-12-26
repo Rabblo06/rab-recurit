@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 
-import { forbiddenRuntimeEnvNames, forbiddenRuntimeEnvPrefixes, NEVER_IN_RUNTIME_ENV, runtimeEnvRefusal } from './never-in-runtime-env';
+import { forbiddenRuntimeEnvNames, NEVER_IN_RUNTIME_ENV, retiredRuntimeEnvNames, retiredRuntimeEnvWarning, runtimeEnvRefusal } from './never-in-runtime-env';
 import { resolveRuntimeDatabase, RuntimeDbError } from './runtime-database-guard';
 
 /**
@@ -57,8 +57,8 @@ describe('never-in-runtime-env (security review L-4): one list, two enforcers', 
     }
   });
 
-  it('Part C4: the retired HWS_RUNTIME_ENABLED switch refuses to start the API, the Worker and the provisioner, whatever its value ("true" included), naming the variable; api-prestart.sh refuses it too', () => {
-    for (const processName of ['api', 'worker', 'provisioner'] as const) {
+  it('Part C4: the retired HWS_RUNTIME_ENABLED switch refuses to start the API and the Worker, whatever its value ("true" included), naming the variable; api-prestart.sh refuses it too', () => {
+    for (const processName of ['api', 'worker'] as const) {
       expect(forbiddenRuntimeEnvNames(processName)).toContain('HWS_RUNTIME_ENABLED');
       for (const value of ['true', 'false', 'TRUE', '1', 'yes']) {
         for (const env of [{ HWS_RUNTIME_ENABLED: value }, { NODE_ENV: 'production', RAB_RUNTIME_ENV: 'production', HWS_RUNTIME_ENABLED: value }]) {
@@ -78,27 +78,27 @@ describe('never-in-runtime-env (security review L-4): one list, two enforcers', 
     expect(prestartNames()).toContain('HWS_RUNTIME_ENABLED');
   });
 
-  it('Part C4: the retired WORKSPACE_PROVISIONER_INTERVAL_SECONDS refuses to start the API, the Worker and the provisioner, whatever its value, naming the variable only; api-prestart.sh refuses it too', () => {
-    for (const processName of ['api', 'worker', 'provisioner'] as const) {
-      expect(forbiddenRuntimeEnvNames(processName)).toContain('WORKSPACE_PROVISIONER_INTERVAL_SECONDS');
+  it('one-URL plan §3.4: the retired WORKSPACE_PROVISIONER_INTERVAL_SECONDS no longer refuses a start; it is ignored and named in ONE warning (never its value); api-prestart.sh no longer refuses it', () => {
+    for (const processName of ['api', 'worker'] as const) {
+      expect(forbiddenRuntimeEnvNames(processName)).not.toContain('WORKSPACE_PROVISIONER_INTERVAL_SECONDS');
       for (const value of ['300', '5', '3600', 'S3cret']) {
         for (const env of [{ WORKSPACE_PROVISIONER_INTERVAL_SECONDS: value }, { NODE_ENV: 'production', RAB_RUNTIME_ENV: 'production', WORKSPACE_PROVISIONER_INTERVAL_SECONDS: value }]) {
-          const refusal = runtimeEnvRefusal(env, processName);
-          expect(refusal?.name).toBe('WORKSPACE_PROVISIONER_INTERVAL_SECONDS');
-          expect(refusal?.why).toMatch(/retired Worker provisioning sweep interval.*built only on the server.*Remove it/);
-          expect(refusal?.why).not.toContain(value);
+          expect(runtimeEnvRefusal(env, processName)).toBeNull();
+          const warning = retiredRuntimeEnvWarning(env, processName);
+          expect(warning).toContain('WORKSPACE_PROVISIONER_INTERVAL_SECONDS');
+          expect(warning).not.toContain(value);
         }
       }
-      expect(runtimeEnvRefusal({ WORKSPACE_PROVISIONER_INTERVAL_SECONDS: '' }, processName)).toBeNull();
+      expect(retiredRuntimeEnvWarning({ WORKSPACE_PROVISIONER_INTERVAL_SECONDS: ' ' }, processName)).toBeNull();
     }
-    expect(() =>
-      resolveRuntimeDatabase({ processName: 'worker', env: { NODE_ENV: 'test', PG_DATABASE_URL: LOCAL, WORKSPACE_PROVISIONER_INTERVAL_SECONDS: 'S3cret' }, dotenvValues: {} }),
-    ).toThrow(/WORKSPACE_PROVISIONER_INTERVAL_SECONDS is present in the worker process's environment\. It is the retired Worker provisioning sweep interval.*Refusing to start\./);
-    expect(prestartNames()).toContain('WORKSPACE_PROVISIONER_INTERVAL_SECONDS');
+    expect(
+      resolveRuntimeDatabase({ processName: 'worker', env: { NODE_ENV: 'test', PG_DATABASE_URL: LOCAL, WORKSPACE_PROVISIONER_INTERVAL_SECONDS: 'S3cret' }, dotenvValues: {} }).classification,
+    ).toBe('LOCAL');
+    expect(prestartNames()).not.toContain('WORKSPACE_PROVISIONER_INTERVAL_SECONDS');
   });
 
   it('first platform admin at boot (2026-11-19): BOOTSTRAP_ADMIN_PASSWORD is refused in every runtime process by both enforcers; the five inputs rab-api reads are not', () => {
-    for (const processName of ['api', 'worker', 'provisioner'] as const) {
+    for (const processName of ['api', 'worker'] as const) {
       expect(forbiddenRuntimeEnvNames(processName)).toContain('BOOTSTRAP_ADMIN_PASSWORD');
       const refusal = runtimeEnvRefusal({ NODE_ENV: 'production', RAB_RUNTIME_ENV: 'production', BOOTSTRAP_ADMIN_PASSWORD: 'S3cret-PW-do-not-print' }, processName);
       expect(refusal?.name).toBe('BOOTSTRAP_ADMIN_PASSWORD');
@@ -132,7 +132,7 @@ describe('never-in-runtime-env (security review L-4): one list, two enforcers', 
     expect(prestartNames()).toContain('CREWFLOW_PROVISIONER_DATABASE_URL');
   });
 
-  it.each(['api', 'worker', 'provisioner'] as const)('the in-process runtime guard refuses every listed name in the %s process (DB_TARGET: any value but a tolerated non-production local|test)', (processName) => {
+  it.each(['api', 'worker'] as const)('the in-process runtime guard refuses every listed name in the %s process (DB_TARGET: any value but a tolerated non-production local|test)', (processName) => {
     const forbidden = forbiddenRuntimeEnvNames(processName);
     for (const name of forbidden) {
       let message = '';
@@ -147,14 +147,16 @@ describe('never-in-runtime-env (security review L-4): one list, two enforcers', 
       // A blank value counts as absent.
       expect(resolveRuntimeDatabase({ processName, env: { NODE_ENV: 'development', PG_DATABASE_URL: LOCAL, [name]: ' ' }, dotenvValues: {} }).classification).toBe('LOCAL');
     }
-    // Only the provisioner may hold the deprecated elevated name (non-production).
-    expect(forbidden.includes('DATABASE_URL_UNPOOLED')).toBe(processName !== 'provisioner');
+    // One-URL plan Stream 2: the provisioner process role is retired, so no runtime process may hold the deprecated
+    // elevated name, and every process refuses the same list.
+    expect(forbidden).toContain('DATABASE_URL_UNPOOLED');
+    expect(forbidden).toEqual(NEVER_IN_RUNTIME_ENV.map((e) => e.name));
   });
 
   it('L-4 follow-up: the ONLY value-aware entry is DB_TARGET (local|test, outside production); ALLOW_PRODUCTION_DB_COMMANDS stays by name', () => {
     const valueAware = NEVER_IN_RUNTIME_ENV.filter((e) => e.toleratedOutsideProduction !== undefined);
     expect(valueAware.map((e) => [e.name, e.toleratedOutsideProduction])).toEqual([['DB_TARGET', ['local', 'test']]]);
-    for (const processName of ['api', 'worker', 'provisioner'] as const) {
+    for (const processName of ['api', 'worker'] as const) {
       expect(runtimeEnvRefusal({ NODE_ENV: 'development', DB_TARGET: 'local' }, processName)).toBeNull();
       expect(runtimeEnvRefusal({ DB_TARGET: 'test' }, processName)).toBeNull();
       expect(runtimeEnvRefusal({ NODE_ENV: 'development', DB_TARGET: 'production' }, processName)?.name).toBe('DB_TARGET');
@@ -182,8 +184,6 @@ describe('never-in-runtime-env (security review L-4): one list, two enforcers', 
         expect(runtimeEnvRefusal({ NODE_ENV: 'development', [name]: 'x' }, processName)?.name).toBe(name);
       }
     }
-    // The provisioner process role (the separate process was removed in X5.1; the role stays until X3.5-S8) is left exactly as it was.
-    for (const name of OWNER_LOGIN_NAMES) expect(forbiddenRuntimeEnvNames('provisioner')).not.toContain(name);
     // Actionable messages: the legacy name says what to rename it to.
     expect(runtimeEnvRefusal({ DATABASE_URL: 'x' }, 'api')?.why).toMatch(/Rename it to PG_DATABASE_URL/);
   });
@@ -201,13 +201,11 @@ describe('never-in-runtime-env (security review L-4): one list, two enforcers', 
     }
     // The image enforcer (api-prestart.sh) names it too (the parity test above checks the whole list).
     expect(prestartNames()).toContain('PG_DATABASE_PASSWORD');
-    // The superseded provisioner process is left exactly as it was.
-    expect(forbiddenRuntimeEnvNames('provisioner')).not.toContain('PG_DATABASE_PASSWORD');
   });
 
   it('DENIAL PG_ADMIN_URL (owner decision 2026-11-17): the database admin URL is refused in every runtime process, by both enforcers, value never echoed', () => {
     const adminUrl = 'postgres://doadmin:S3cret-ADMIN-do-not-print@db.example:5432/crewflow?sslmode=verify-full';
-    for (const processName of ['api', 'worker', 'provisioner'] as const) {
+    for (const processName of ['api', 'worker'] as const) {
       expect(forbiddenRuntimeEnvNames(processName)).toContain('PG_ADMIN_URL');
       for (const env of [{ NODE_ENV: 'development' }, { NODE_ENV: 'production', RAB_RUNTIME_ENV: 'production' }]) {
         const refusal = runtimeEnvRefusal({ ...env, PG_ADMIN_URL: adminUrl }, processName);
@@ -226,7 +224,7 @@ describe('never-in-runtime-env (security review L-4): one list, two enforcers', 
     const workerLoop = /^for name in ([^;]+); do/m.exec(workerSource)?.[1]?.trim().split(/\s+/) ?? [];
     // Security review F2 of PR #259: PG_ADMIN_DIRECT_URL (the direct address of the admin login) under the same rule.
     for (const name of ['PG_ADMIN_URL', 'PG_ADMIN_DIRECT_URL', 'PG_DATABASE_ADMIN_URL', 'CREWFLOW_BUNDLED_DB_ADMIN_URL']) {
-      for (const processName of ['api', 'worker', 'provisioner'] as const) {
+      for (const processName of ['api', 'worker'] as const) {
         expect(forbiddenRuntimeEnvNames(processName)).toContain(name);
         const refusal = runtimeEnvRefusal({ NODE_ENV: 'production', RAB_RUNTIME_ENV: 'production', [name]: url }, processName);
         expect(refusal?.name).toBe(name);
@@ -245,17 +243,65 @@ describe('never-in-runtime-env (security review L-4): one list, two enforcers', 
     }
   });
 
-  it('owner-login architecture: CREWFLOW_PROVISIONER_* is refused on the API and the Worker by prefix (deterministic, blank = absent), and api-prestart.sh has the same prefixes', () => {
-    expect(forbiddenRuntimeEnvPrefixes('api')).toEqual(['CREWFLOW_PROVISIONER_']);
-    expect(sorted(prestartPrefixes())).toEqual(sorted(forbiddenRuntimeEnvPrefixes('api')));
-    expect(runtimeEnvRefusal({ CREWFLOW_PROVISIONER_ENABLED: 'false', CREWFLOW_PROVISIONER_A: 'x' }, 'api')?.name).toBe('CREWFLOW_PROVISIONER_A');
-    expect(runtimeEnvRefusal({ CREWFLOW_PROVISIONER_ENABLED: 'true' }, 'api')?.name).toBe('CREWFLOW_PROVISIONER_ENABLED');
-    expect(runtimeEnvRefusal({ CREWFLOW_PROVISIONER_ENABLED: ' ' }, 'api')).toBeNull();
-    // T4: the Worker provisions in-process, always, so it refuses every CREWFLOW_PROVISIONER_* name too; the superseded
-    // provisioner child legitimately receives its switch.
-    expect(forbiddenRuntimeEnvPrefixes('worker')).toEqual(['CREWFLOW_PROVISIONER_']);
-    expect(runtimeEnvRefusal({ CREWFLOW_PROVISIONER_ENABLED: 'false' }, 'worker')?.name).toBe('CREWFLOW_PROVISIONER_ENABLED');
-    expect(runtimeEnvRefusal({ CREWFLOW_PROVISIONER_ENABLED: 'true' }, 'provisioner')).toBeNull();
+  it('one-URL plan §3.4: CREWFLOW_PROVISIONER_* switches are ignored with ONE sorted warning line (names only), never a refusal; api-prestart.sh has no prefix loop any more', () => {
+    expect(prestartPrefixes()).toEqual([]);
+    for (const processName of ['api', 'worker'] as const) {
+      const env = { NODE_ENV: 'production', RAB_RUNTIME_ENV: 'production', CREWFLOW_PROVISIONER_ENABLED: 'true', CREWFLOW_PROVISIONER_A: 'S3cret-value', WORKER_PROVISIONER_CONNECTIONS: '2' };
+      expect(runtimeEnvRefusal(env, processName)).toBeNull();
+      const warning = retiredRuntimeEnvWarning(env, processName)!;
+      expect(warning).toContain(`the ${processName} process ignores CREWFLOW_PROVISIONER_A, CREWFLOW_PROVISIONER_ENABLED, WORKER_PROVISIONER_CONNECTIONS:`);
+      expect(warning).not.toContain('S3cret-value');
+      expect(warning).not.toContain('true');
+      expect(retiredRuntimeEnvWarning({ CREWFLOW_PROVISIONER_ENABLED: ' ' }, processName)).toBeNull();
+      expect(retiredRuntimeEnvWarning({}, processName)).toBeNull();
+    }
+    expect(retiredRuntimeEnvNames({ CREWFLOW_PROVISIONER_ENABLED: 'false', OTHER: 'x' })).toEqual(['CREWFLOW_PROVISIONER_ENABLED']);
+  });
+
+  it('DENIAL (H43 pending, lead decision 2026-12-25): the provisioner CREDENTIAL is still refused, never downgraded to a warning, and never named in the warning', () => {
+    const url = 'postgres://crewflow:S3cret-PW-do-not-print@db:5432/crewflow';
+    for (const processName of ['api', 'worker'] as const) {
+      const env = { NODE_ENV: 'production', RAB_RUNTIME_ENV: 'production', CREWFLOW_PROVISIONER_DATABASE_URL: url, CREWFLOW_PROVISIONER_ENABLED: 'true' };
+      const refusal = runtimeEnvRefusal(env, processName);
+      expect(refusal?.name).toBe('CREWFLOW_PROVISIONER_DATABASE_URL');
+      expect(refusal?.why).not.toContain('S3cret-PW-do-not-print');
+      expect(retiredRuntimeEnvNames(env)).toEqual(['CREWFLOW_PROVISIONER_ENABLED']);
+      expect(() => resolveRuntimeDatabase({ processName, env: { NODE_ENV: 'development', PG_DATABASE_URL: LOCAL, CREWFLOW_PROVISIONER_DATABASE_URL: url }, dotenvValues: {} })).toThrow(
+        /^CREWFLOW_PROVISIONER_DATABASE_URL is present in the .* process's environment\. .*Refusing to start\.$/,
+      );
+    }
+    expect(prestartNames()).toContain('CREWFLOW_PROVISIONER_DATABASE_URL');
+  });
+
+  it('DENIAL (security review of PR #484, LOW): a retired CREWFLOW_PROVISIONER_* name shaped like a credential is refused in the API and the Worker, by both enforcers, value never echoed and never in the warning', () => {
+    const secret = 'S3cret-do-not-print';
+    const names = ['CREWFLOW_PROVISIONER_PASSWORD', 'CREWFLOW_PROVISIONER_DIRECT_URL', 'CREWFLOW_PROVISIONER_api_token', 'CREWFLOW_PROVISIONER_SECRET_KEY', 'CREWFLOW_PROVISIONER_DSN'];
+    for (const processName of ['api', 'worker'] as const) {
+      for (const name of names) {
+        const env = { NODE_ENV: 'production', RAB_RUNTIME_ENV: 'production', CREWFLOW_PROVISIONER_ENABLED: 'true', [name]: secret };
+        const refusal = runtimeEnvRefusal(env, processName);
+        expect(refusal?.name).toBe(name);
+        expect(refusal?.why).not.toContain(secret);
+        expect(retiredRuntimeEnvNames(env)).toEqual(['CREWFLOW_PROVISIONER_ENABLED']);
+        expect(retiredRuntimeEnvWarning(env, processName)).not.toContain(name);
+        let message = '';
+        try {
+          resolveRuntimeDatabase({ processName, env: { NODE_ENV: 'development', PG_DATABASE_URL: LOCAL, [name]: secret }, dotenvValues: {} });
+        } catch (error) {
+          expect(error).toBeInstanceOf(RuntimeDbError);
+          message = (error as Error).message;
+        }
+        expect(message).toMatch(new RegExp(`^${name} is present in the ${processName} process's environment\\. .*Refusing to start\\.$`));
+        expect(message).not.toContain(secret);
+      }
+      // A blank value counts as absent; a plain switch is never mistaken for a credential.
+      expect(runtimeEnvRefusal({ CREWFLOW_PROVISIONER_PASSWORD: '  ' }, processName)).toBeNull();
+      expect(runtimeEnvRefusal({ CREWFLOW_PROVISIONER_ENABLED: 'true', CREWFLOW_PROVISIONER_INTERVAL: '60' }, processName)).toBeNull();
+    }
+    // The image enforcer carries the same name pattern (its `case`, below the refusal loops).
+    const script = fs.readFileSync(PRESTART, 'utf8');
+    expect(script).toContain("for retired in $(env | sed -n 's/^\\(CREWFLOW_PROVISIONER_[A-Za-z0-9_]*\\)=.*/\\1/p' | sort -u); do");
+    expect(script).toContain('*PASS*|*SECRET*|*TOKEN*|*KEY*|*URL*|*URI*|*DSN*|*CRED*|*CERT*)');
   });
 
   it('L-4 follow-up: the image enforcer stays strict BY NAME (DB_TARGET included); it never sees a developer .env', () => {

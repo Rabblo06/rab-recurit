@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 
 import { SecurityVersionVector } from '../auth/services/security-version.service';
+import { closeStreamsInStaggeredBatches, StaggeredCloseResult, StreamCloser } from '../../utils/staggered-stream-close';
 
 /**
  * Per-connection state the Stage 3 gateway tracks — nothing more. Deliberately NOT a source of
@@ -36,13 +37,39 @@ export interface RealtimeConnectionRecord {
 @Injectable()
 export class RealtimeConnectionRegistryService {
   private readonly connections = new Map<string, RealtimeConnectionRecord>();
+  /** R3: how to end each open stream on shutdown (a planned close: a `: reconnect` comment, then the end of the stream). */
+  private readonly closers = new Map<string, StreamCloser>();
+  private isDraining = false;
 
-  register(record: RealtimeConnectionRecord): void {
+  /** `close` ends this stream for the shutdown drain; it is dropped with the record on `unregister()`. */
+  register(record: RealtimeConnectionRecord, close?: StreamCloser): void {
     this.connections.set(record.connectionId, record);
+    if (close) this.closers.set(record.connectionId, close);
   }
 
   unregister(connectionId: string): void {
     this.connections.delete(connectionId);
+    this.closers.delete(connectionId);
+  }
+
+  /**
+   * R3: true from the moment the shutdown drain starts. The gateway refuses every new stream from then on (503 +
+   * Retry-After, before it opens), so a stream can never be opened on an instance that is about to close it.
+   */
+  get draining(): boolean {
+    return this.isDraining;
+  }
+
+  /**
+   * R3: the shutdown drain. Marks the registry draining (synchronously, before the first await), then ends this
+   * instance's open streams in staggered batches within `budgetMs` (`staggered-stream-close.ts`). Fail closed: a closer
+   * that throws makes every remaining stream close at once, and the error is re-thrown for the caller to log; the HTTP
+   * shutdown's `closeAllConnections()` ends anything still left at the socket.
+   */
+  drainStreams(budgetMs: number, options: { sleep?: (ms: number) => Promise<void> } = {}): Promise<StaggeredCloseResult> {
+    this.isDraining = true;
+    // Oldest stream first (Map keeps insertion order): a stream opened just before the signal goes last.
+    return closeStreamsInStaggeredBatches(() => [...this.closers.values()], { budgetMs, sleep: options.sleep });
   }
 
   get(connectionId: string): RealtimeConnectionRecord | undefined {

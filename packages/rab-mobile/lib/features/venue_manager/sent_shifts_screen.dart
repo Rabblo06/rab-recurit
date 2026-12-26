@@ -74,8 +74,12 @@ class _VenueSentShiftsScreenState extends State<VenueSentShiftsScreen> {
       identity: () => provider.api.sessionGeneration,
       // VenueManagerShell already runs the full refresh on resume.
       refreshOnResume: false,
-      task: (trigger) =>
-          provider.pollSentView(background: trigger.isBackground),
+      // Owner M2: coming back to this screen keeps rows loaded under 10 s
+      // ago; the timer always reads.
+      task: (trigger) => provider.pollSentView(
+        background: trigger.isBackground,
+        reuseRecent: trigger == PollTrigger.visible,
+      ),
     )..start();
     _realtime = context.read<RealtimeConnectionService?>()
       ?..addListener(_realtimeChanged);
@@ -99,12 +103,15 @@ class _VenueSentShiftsScreenState extends State<VenueSentShiftsScreen> {
   }
 
   Future<void> create() async {
+    final provider = context.read<VenueManagerProvider>();
+    final losses = provider.permissionLosses;
     final created = await Navigator.of(
       context,
     ).push<String>(MaterialPageRoute(builder: (_) => const SendShiftScreen()));
     if (mounted) {
       if (created != null) clearFilters();
-      context.read<VenueManagerProvider>().refresh();
+      // BUG-022: closed by a 403 → the denial stays; only Retry re-reads.
+      if (provider.permissionLosses == losses) provider.refresh();
     }
   }
 

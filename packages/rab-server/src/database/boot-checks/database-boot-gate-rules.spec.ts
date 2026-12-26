@@ -132,7 +132,7 @@ describe('database boot gates (fake connection)', () => {
   it('identity, H-1: an absent or unbound marker on a dotted REMOTE host is refused for a non-production process unless it is explicitly a remote test database', async () => {
     const unbound = healthy({ markerPresent: true, markerRows: [] });
     for (const db of [healthy(), unbound]) {
-      for (const processName of ['api', 'worker', 'provisioner', 'cli'] as const) {
+      for (const processName of ['api', 'worker', 'cli'] as const) {
         const asRole = db;
         await refusedAt(
           evaluateBootGates(input(asRole, { processName, cliCommand: processName === 'cli' ? 'bootstrap-admin' : undefined, connectionHost: 'db.gate.example.com' })),
@@ -144,7 +144,7 @@ describe('database boot gates (fake connection)', () => {
     await expect(
       evaluateBootGates(input(healthy(), { processName: 'cli', cliCommand: 'bootstrap-admin', connectionHost: 'db.gate.example.com', env: { DB_TARGET: 'test', ALLOW_REMOTE_TEST_DATABASE: 'true' } })),
     ).resolves.toMatchObject({ identity: 'absent' });
-    // N-2 / L-4: a RUNTIME never reads DB_TARGET, so the command allowance grants an API / Worker / provisioner nothing,
+    // N-2 / L-4: a RUNTIME never reads DB_TARGET, so the command allowance grants an API / Worker nothing,
     // and NODE_ENV=test alone (no server-side disposable-test setting) is no exemption either.
     for (const processName of ['api', 'worker'] as const) {
       for (const env of [{ DB_TARGET: 'test', ALLOW_REMOTE_TEST_DATABASE: 'true' }, { NODE_ENV: 'test' }]) {
@@ -196,7 +196,7 @@ describe('database boot gates (fake connection)', () => {
 
   it('role, CLI: every command — and every process — expects the owner login only (the per-command role table is gone)', async () => {
     expect(OWNER_LOGIN).toBe('crewflow_owner');
-    for (const [processName, cliCommand] of [['api'], ['worker'], ['provisioner'], ['cli', 'storage:reconcile'], ['cli', 'bootstrap-admin'], ['cli', undefined]] as const) {
+    for (const [processName, cliCommand] of [['api'], ['worker'], ['cli', 'storage:reconcile'], ['cli', 'bootstrap-admin'], ['cli', undefined]] as const) {
       expect(expectedRolesFor(processName, cliCommand)).toEqual(['crewflow_owner']);
     }
     await expect(evaluateBootGates(input(healthy(), { processName: 'cli', cliCommand: 'bootstrap-admin' }))).resolves.toMatchObject({ role: 'crewflow_owner' });
@@ -385,24 +385,13 @@ describe('database boot gates (fake connection)', () => {
     );
   });
 
-  it('provisioner (in-process now): expects the owner login like every process, and keeps every other role rule', async () => {
-    await expect(evaluateBootGates(input(healthy(), { processName: 'provisioner' }))).resolves.toMatchObject({ processName: 'provisioner', role: 'crewflow_owner' });
-    await refusedAt(evaluateBootGates(input(healthy({}, { who: 'crewflow', login: 'crewflow' }), { processName: 'provisioner' })), 'role', /connects as "crewflow"; expected crewflow_owner/);
-    await refusedAt(evaluateBootGates(input(healthy({}, { super: true }), { processName: 'provisioner' })), 'role', /SUPERUSER or BYPASSRLS/);
-    await refusedAt(evaluateBootGates(input(healthy({}, { login: 'crewflow_migrator' }), { processName: 'provisioner' })), 'role', /SET ROLE is not accepted/);
-    // Production is the runtime's own declaration, as for the jobs child; TLS is then required.
-    expect(isProductionProcess('provisioner', { NODE_ENV: 'production' })).toBe(true);
-    await refusedAt(evaluateBootGates(input(healthy(), { processName: 'provisioner', env: PROD_ENV })), 'identity', /production provisioner process refuses to run/);
-  });
-
-  it('provisioner: a ledger ahead of the code is a refusal for it, while the API only warns', async () => {
+  it('a ledger ahead of the code is a refusal for a strict caller (rab-migrate apply), while the API only warns', async () => {
     const code = ['A1786000000000'];
     const facts = { expected: code, applied: [...code, 'Newer1786000000900'] };
     await refusedAt(
       evaluateBootGates(
         input(healthy(), {
-          processName: 'provisioner',
-          checkPendingMigrations: async ({ production }) => ({ warnings: assertSchemaCompatible(assessSchemaCompatibility('provisioner', facts, { production }), 'provisioner process') }),
+          checkPendingMigrations: async ({ production }) => ({ warnings: assertSchemaCompatible(assessSchemaCompatibility('migrate-apply', facts, { production }), 'rab-migrate') }),
         }),
       ),
       'schema-compatibility',

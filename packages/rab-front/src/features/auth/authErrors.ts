@@ -33,6 +33,10 @@ export const AMBIGUOUS_ACCOUNTS_MESSAGE = 'This email address belongs to more th
 export const ORGANISATION_SUSPENDED = 'ORGANISATION_SUSPENDED';
 export const ORGANISATION_SUSPENDED_MESSAGE = 'Your organisation is suspended. Contact Crewflow support.';
 
+/** rab-server sign-in limiter (tw-be PR 3): 503 when the limit store cannot be read; the attempt was not checked or counted. */
+export const RATE_LIMIT_UNAVAILABLE = 'RATE_LIMIT_UNAVAILABLE';
+export const RATE_LIMIT_UNAVAILABLE_MESSAGE = 'Sign-in is busy right now. Please try again in a few seconds.';
+
 export function loginError(error: any): { message: string; cooldown: number; signInUrl?: string } {
   // W6-E2E-02: never "Unable to reach the server" for a server that answered. Neither case is a network failure.
   if (error instanceof SessionNotEstablishedError) return { message: SESSION_NOT_ESTABLISHED_MESSAGE, cooldown: 0 };
@@ -51,6 +55,12 @@ export function loginError(error: any): { message: string; cooldown: number; sig
     const cooldown = retryAfterSeconds(error.response.headers?.['retry-after'] ?? error.response.data?.retryAfter);
     const minutes = Math.max(1, Math.ceil(cooldown / 60));
     return { message: `Too many sign-in attempts. Please try again in ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}.`, cooldown };
+  }
+  // tw-be contract §7 C1: the sign-in limiter could not be checked (Redis down), so the server refused the attempt (fail
+  // closed). A short wait, with the server's Retry-After, never a credentials message and never a sign-in.
+  if (status === 503 && error.response?.data?.code === RATE_LIMIT_UNAVAILABLE) {
+    const cooldown = retryAfterSeconds(error.response.headers?.['retry-after'] ?? error.response.data?.retryAfter);
+    return { message: RATE_LIMIT_UNAVAILABLE_MESSAGE, cooldown };
   }
   return { message: status ? 'Unable to sign in right now. Please try again.' : 'Unable to reach the server. Check your connection and try again.', cooldown: 0 };
 }

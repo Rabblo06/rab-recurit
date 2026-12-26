@@ -6,6 +6,7 @@ import { payrollPeriodQuery } from '../features/payroll/payrollQueries';
 import { currentMonth } from '../features/payroll/payrollModel';
 import { sessionsQuery } from '../features/settings/profile/sessionsQuery';
 import { preloadPhoneInput } from '../features/users/LazyPhoneInput';
+import { loadAddressCountries } from '../shared/components/AddressInput';
 
 /**
  * Every console page (the routes inside `Layout`), code-split as before, but PRELOADABLE (fast first navigation,
@@ -16,6 +17,10 @@ import { preloadPhoneInput } from '../features/users/LazyPhoneInput';
  * Preloading only downloads JavaScript; prefetching only runs the same GET the page itself runs, with the same session.
  * Nothing here decides what a user may see: every route and every API call stays enforced server-side.
  */
+// W2 (web speed): the Dashboard and Up next are lazy too, so the first download (the sign-in page) carries only Login and
+// the shell. App.tsx preloads the Dashboard when the browser is idle, so signing in does not wait for it.
+export const Dashboard = lazyWithPreload(() => import('../features/dashboard/Dashboard'));
+export const UpNextRoute = lazyWithPreload(() => import('./UpNextRoute'));
 export const AiChatPage = lazyWithPreload(() => import('../features/ai/AiChatPage'));
 export const Users = lazyWithPreload(() => import('../features/users/Users'));
 export const Shifts = lazyWithPreload(() => import('../features/scheduling/Shifts'));
@@ -61,6 +66,8 @@ interface NavTarget {
 // qc.prefetchQuery never throws and does nothing while the cached data is still fresh (each query's staleTime).
 /** Keyed by the path the nav link points at. Settings needs BOTH levels: its layout and the profile page inside it. */
 export const NAV_TARGETS: Record<string, NavTarget> = {
+  '/': { pages: [Dashboard] },
+  '/up-next': { pages: [UpNextRoute] },
   '/users': { pages: [Users], prefetch: (qc) => void qc.prefetchQuery(jobRolesQuery()) },
   '/shifts': {
     pages: [Shifts],
@@ -86,7 +93,7 @@ export const NAV_TARGETS: Record<string, NavTarget> = {
 };
 
 /** The pages most people open first: preloaded (code only) when the browser is idle after sign-in. */
-const IDLE_PRELOAD_PATHS = ['/users', '/shifts', '/payroll', '/offers', '/calendar', '/venues', '/settings/profile'];
+const IDLE_PRELOAD_PATHS = ['/', '/users', '/shifts', '/payroll', '/offers', '/calendar', '/venues', '/settings/profile'];
 
 /** Hover/focus on a nav link: the page's code plus its fixed-key data. Unknown paths do nothing. */
 export function preloadNavTarget(path: string, qc?: QueryClient): void {
@@ -109,6 +116,8 @@ export async function preloadMainPages(): Promise<void> {
   }
   // The phone field used by the shell's user drawers (Create staff, user detail), split out of the first-load bundle.
   await preloadPhoneInput();
+  // AddressInput's country list (flags and names), split out the same way (W2, web speed).
+  await loadAddressCountries().catch(() => {});
 }
 
 /**

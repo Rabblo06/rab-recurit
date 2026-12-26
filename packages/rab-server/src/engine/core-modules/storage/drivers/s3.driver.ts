@@ -156,6 +156,8 @@ export class S3StorageDriver implements StorageDriverInterface {
           Key: key,
           ResponseContentType: options.contentType,
           ResponseContentDisposition: `attachment; filename="${options.filename}"`,
+          // Owner H24: the store's answer for a signed download is no-store too (the API's own 302 already is).
+          ResponseCacheControl: 'no-store',
         }),
         { expiresIn: options.ttlSeconds },
       );

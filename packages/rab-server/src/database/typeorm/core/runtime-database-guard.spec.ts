@@ -17,7 +17,7 @@ const DO_PRIVATE = `postgres://crewflow_owner:${SECRET}@private-db-postgresql-lo
 const PROD_ID = '6f1c2d3e-4a5b-4c6d-8e7f-0a1b2c3d4e5f';
 const DECLARED_PROD = { CREWFLOW_DEPLOYMENT_ENVIRONMENT: 'production', CREWFLOW_DEPLOYMENT_ID: PROD_ID };
 
-type ProcessName = 'api' | 'worker' | 'provisioner';
+type ProcessName = 'api' | 'worker';
 
 function resolve(
   processName: ProcessName,
@@ -47,7 +47,7 @@ function expectRefused(
 }
 
 // Worker credential isolation checkpoint: the privileged credential never reaches the API or the ordinary Worker. Phase B:
-// every process takes its own PG_DATABASE_URL (the provisioner child gets the provisioner credential under that name), and
+// every process takes its own PG_DATABASE_URL (one-URL plan Stream 2: the provisioner process role is retired), and
 // production refuses the legacy names DATABASE_URL / DATABASE_URL_UNPOOLED / DATABASE_DIRECT_URL / DB_POOL_MAX.
 const PROD_ENV = (extra: Record<string, string | undefined> = {}): Record<string, string | undefined> => ({
   NODE_ENV: 'production',
@@ -57,7 +57,7 @@ const PROD_ENV = (extra: Record<string, string | undefined> = {}): Record<string
   ...extra,
 });
 
-describe('runtime database identity guard (API, worker and provisioner boot)', () => {
+describe('runtime database identity guard (API and worker boot)', () => {
   it('1. NODE_ENV=production without RAB_RUNTIME_ENV is refused', () => {
     expectRefused('api', { NODE_ENV: 'production', PG_DATABASE_URL: PROD_POOLED }, /requires RAB_RUNTIME_ENV=production/);
   });
@@ -85,9 +85,8 @@ describe('runtime database identity guard (API, worker and provisioner boot)', (
     expectRefused('api', PROD_ENV({ PG_DATABASE_URL: PROD_APP.replace('sslmode=require', 'sslmode=disable') }), /must set sslmode=require, verify-ca or verify-full in production/);
   });
 
-  it('4c. Phase B: the Worker and the provisioner (session locks) refuse a transaction-pooler URL; since owner decision 2026-11-18 the production API refuses it too (runtime-db-config.ts checkRuntimeLogin)', () => {
+  it('4c. Phase B: the Worker (session locks) refuses a transaction-pooler URL; since owner decision 2026-11-18 the production API refuses it too (runtime-db-config.ts checkRuntimeLogin)', () => {
     expectRefused('worker', PROD_ENV({ PG_DATABASE_URL: PROD_POOLED }), /transaction-pooler shape/);
-    expectRefused('provisioner', PROD_ENV({ PG_DATABASE_URL: PROD_POOLED.replace('rab_app', 'crewflow') }), /transaction-pooler shape/);
     expectRefused('api', PROD_ENV({ PG_DATABASE_URL: PROD_POOLED.replace('rab_app', 'crewflow_owner') }), /transaction-pooler shape/);
   });
 
@@ -119,7 +118,7 @@ describe('runtime database identity guard (API, worker and provisioner boot)', (
     );
     expectRefused('api', { NODE_ENV: 'production', PG_DATABASE_URL: PROD_POOLED }, /requires RAB_RUNTIME_ENV=production/);
     // By NAME in every runtime, production or not, whatever its value.
-    for (const processName of ['api', 'worker', 'provisioner'] as const) {
+    for (const processName of ['api', 'worker'] as const) {
       for (const value of ['true', 'false', 'local']) {
         expectRefused(processName, { NODE_ENV: 'development', PG_DATABASE_URL: LOCAL, [ALLOW_PRODUCTION_DB_COMMANDS]: value }, /ALLOW_PRODUCTION_DB_COMMANDS is present/);
       }
@@ -127,7 +126,7 @@ describe('runtime database identity guard (API, worker and provisioner boot)', (
   });
 
   it('6b. L-4 follow-up: DB_TARGET is refused whenever it could be production authority — production/staging/anything but local|test, and ANY value in a production runtime', () => {
-    for (const processName of ['api', 'worker', 'provisioner'] as const) {
+    for (const processName of ['api', 'worker'] as const) {
       for (const value of ['production', 'staging', 'prod', 'LOCAL', 'local-ish']) {
         expectRefused(processName, { NODE_ENV: 'development', PG_DATABASE_URL: LOCAL, DB_TARGET: value }, /^DB_TARGET is present in the .* process's environment\. It is command authority/);
         expectRefused(processName, { NODE_ENV: 'test', PG_DATABASE_URL: LOCAL, DB_TARGET: value }, /^DB_TARGET is present/);
@@ -144,7 +143,7 @@ describe('runtime database identity guard (API, worker and provisioner boot)', (
 
   it('6c. L-4 follow-up: local `yarn start` boots past the guard with the developer .env\'s DB_TARGET=local|test (ignored, never read)', () => {
     // The API under Nx (packages/rab-server/.env injected: NODE_ENV=development, DB_TARGET=local, a loopback URL).
-    for (const processName of ['api', 'worker', 'provisioner'] as const) {
+    for (const processName of ['api', 'worker'] as const) {
       for (const DB_TARGET of ['local', 'test', ' test ']) {
         const resolved = resolve(processName, { NODE_ENV: 'development', DB_TARGET, PG_DATABASE_URL: LOCAL });
         expect(resolved.classification).toBe('LOCAL');
@@ -175,33 +174,32 @@ describe('runtime database identity guard (API, worker and provisioner boot)', (
     expect(resolved.admin).toBeNull();
   });
 
-  it('8. Phase B: a production provisioner takes its credential as PG_DATABASE_URL — DATABASE_URL_UNPOOLED is no longer required', () => {
-    const resolved = resolve('provisioner', PROD_ENV({ PG_DATABASE_URL: PROD_PROVISIONER }));
-    expect(resolved.classification).toBe('PRODUCTION');
-    expect(resolved.admin).toBeNull();
-    expect(resolved.app.endpointKey).toBe('neon:ep-round-rain-aess0njf');
+  it('8. DENIAL (one-URL plan Stream 2): the provisioner process role is retired; the former provisioner credential (the crewflow login) is refused in production for the API and the Worker alike', () => {
+    for (const processName of ['api', 'worker'] as const) {
+      expectRefused(processName, PROD_ENV({ PG_DATABASE_URL: PROD_PROVISIONER }), /PG_DATABASE_URL does not log in as crewflow_owner/);
+    }
   });
 
   it('8b. a production API refuses to boot if DATABASE_URL_UNPOOLED is present in its environment at all, even when it matches DATABASE_URL\'s identity — a restricted process must never be ABLE to escalate', () => {
-    expectRefused('api', PROD_ENV({ DATABASE_URL_UNPOOLED: PROD_DIRECT }), /only the provisioner process may hold it/);
+    expectRefused('api', PROD_ENV({ DATABASE_URL_UNPOOLED: PROD_DIRECT }), /which no runtime process may hold/);
   });
 
   it('8c. a production WORKER refuses to boot if DATABASE_URL_UNPOOLED is present in its environment at all, even when it matches DATABASE_URL\'s identity', () => {
-    expectRefused('worker', PROD_ENV({ DATABASE_URL_UNPOOLED: PROD_DIRECT }), /only the provisioner process may hold it/);
+    expectRefused('worker', PROD_ENV({ DATABASE_URL_UNPOOLED: PROD_DIRECT }), /which no runtime process may hold/);
   });
 
   it('8d. a non-production WORKER also refuses to boot if DATABASE_URL_UNPOOLED is present at all — the restriction is not production-only', () => {
     expectRefused(
       'worker',
       { NODE_ENV: 'development', PG_DATABASE_URL: LOCAL, DATABASE_URL_UNPOOLED: LOCAL_OWNER },
-      /only the provisioner process may hold it/,
+      /which no runtime process may hold/,
     );
   });
 
-  it('8d2. API, worker AND provisioner refuse to boot if the retired provisioner credential CREWFLOW_PROVISIONER_DATABASE_URL reached them', () => {
+  it('8d2. API and worker refuse to boot if the retired provisioner credential CREWFLOW_PROVISIONER_DATABASE_URL reached them', () => {
     expectRefused('api', PROD_ENV({ CREWFLOW_PROVISIONER_DATABASE_URL: PROD_DIRECT }), /CREWFLOW_PROVISIONER_DATABASE_URL is present in the api process's environment/);
     expectRefused('worker', { NODE_ENV: 'development', PG_DATABASE_URL: LOCAL, CREWFLOW_PROVISIONER_DATABASE_URL: LOCAL_OWNER }, /there is no provisioner credential\. Remove it/);
-    expectRefused('provisioner', PROD_ENV({ DATABASE_URL_UNPOOLED: PROD_DIRECT, CREWFLOW_PROVISIONER_DATABASE_URL: PROD_DIRECT }), /CREWFLOW_PROVISIONER_DATABASE_URL is present in the provisioner/);
+    expectRefused('worker', PROD_ENV({ CREWFLOW_PROVISIONER_DATABASE_URL: PROD_DIRECT }), /CREWFLOW_PROVISIONER_DATABASE_URL is present in the worker/);
     // An empty value is treated as absent, like DATABASE_URL_UNPOOLED.
     expect(resolve('api', PROD_ENV({ CREWFLOW_PROVISIONER_DATABASE_URL: '' })).classification).toBe('PRODUCTION');
   });
@@ -213,15 +211,14 @@ describe('runtime database identity guard (API, worker and provisioner boot)', (
     expect(resolve('api', PROD_ENV({ CREWFLOW_PRESTART_MIGRATION_DATABASE_URL: ' ', CREWFLOW_MIGRATION_APPROVED: '' })).classification).toBe('PRODUCTION');
   });
 
-  it('8e. Phase B: a production provisioner WITH DATABASE_URL_UNPOOLED is refused (legacy name); outside production it is still its deprecated DDL connection', () => {
-    expectRefused('provisioner', PROD_ENV({ PG_DATABASE_URL: PROD_PROVISIONER, DATABASE_URL_UNPOOLED: PROD_DIRECT }), /refuses the legacy database variable\(s\) DATABASE_URL_UNPOOLED/);
-    const resolved = resolve('provisioner', { NODE_ENV: 'development', DATABASE_URL: LOCAL, DATABASE_URL_UNPOOLED: LOCAL_OWNER });
-    expect(resolved.admin?.endpointKey).toBe('127.0.0.1:55462');
-    expect(resolved.admin?.label).toBe('DATABASE_URL_UNPOOLED');
-  });
-
-  it('9. a non-production provisioner whose unpooled URL is another endpoint is refused before identity', () => {
-    expectRefused('provisioner', { NODE_ENV: 'development', DATABASE_URL: LOCAL, DATABASE_URL_UNPOOLED: OTHER_NEON }, /different databases or endpoints/);
+  it('8e/9. DENIAL (one-URL plan Stream 2): the retired provisioner\'s deprecated DDL connection (DATABASE_URL_UNPOOLED) is refused by name in every runtime process, production or not, whatever endpoint it names — no runtime process resolves an elevated endpoint any more', () => {
+    for (const processName of ['api', 'worker'] as const) {
+      for (const unpooled of [PROD_DIRECT, LOCAL_OWNER, OTHER_NEON]) {
+        expectRefused(processName, PROD_ENV({ DATABASE_URL_UNPOOLED: unpooled }), new RegExp(`^DATABASE_URL_UNPOOLED is present in the ${processName} process's environment`));
+        expectRefused(processName, { NODE_ENV: 'development', PG_DATABASE_URL: LOCAL, DATABASE_URL_UNPOOLED: unpooled }, /^DATABASE_URL_UNPOOLED is present/);
+      }
+      expect(resolve(processName, { NODE_ENV: 'development', PG_DATABASE_URL: LOCAL }).admin).toBeNull();
+    }
   });
 
   it('10. B3: a NON-production process may not declare production (the dev .env incident path is now refused LIVE by the marker: a production-bound database refuses every non-production process, whatever the host)', () => {
@@ -231,14 +228,14 @@ describe('runtime database identity guard (API, worker and provisioner boot)', (
     expect(resolve('api', { NODE_ENV: 'development', PG_DATABASE_URL: OTHER_NEON }).classification).toBe('NON-PRODUCTION');
   });
 
-  it('10b. H-1 (interim, until production carries a bound marker): a non-production API / Worker / Provisioner pointed at the current production Neon endpoint is refused before connecting — direct or -pooler host, any region, any database, any of its URLs', () => {
+  it('10b. H-1 (interim, until production carries a bound marker): a non-production API / Worker pointed at the current production Neon endpoint is refused before connecting — direct or -pooler host, any region, any database, any of its URLs', () => {
     const otherRegion = `postgres://crewflow_app:${SECRET}@ep-round-rain-aess0njf.eu-central-1.aws.neon.tech/neondb?sslmode=require`;
     const otherDatabase = PROD_DIRECT.replace('/neondb?', '/scratch?');
     const pattern = /names the current production Neon endpoint .*\(neon:ep-round-rain-aess0njf, database (neondb|scratch)\)\. A non-production .* must never connect to it\..*Refusing to start\./;
-    for (const processName of ['api', 'worker', 'provisioner'] as const) {
+    for (const processName of ['api', 'worker'] as const) {
       for (const NODE_ENV of ['development', 'test', undefined]) {
         expectRefused(processName, { NODE_ENV, PG_DATABASE_URL: PROD_APP }, pattern);
-        // The -pooler host (the API's shape; the Worker and provisioner already refuse a transaction pooler first).
+        // The -pooler host (the API's shape; the Worker already refuses a transaction pooler first).
         if (processName === 'api') expectRefused(processName, { NODE_ENV, PG_DATABASE_URL: PROD_POOLED }, pattern);
         expectRefused(processName, { NODE_ENV, PG_DATABASE_URL: otherRegion }, pattern);
         expectRefused(processName, { NODE_ENV, PG_DATABASE_URL: otherDatabase }, pattern);
@@ -260,7 +257,7 @@ describe('runtime database identity guard (API, worker and provisioner boot)', (
   it('10b2. N-1: a trailing-dot host or Neon password routing never slips past the deny list or the URL policy (every runtime process)', () => {
     const host = 'ep-round-rain-aess0njf.c-2.us-east-2.aws.neon.tech';
     const pattern = /names the current production Neon endpoint .*neon:ep-round-rain-aess0njf.*Refusing to start\./;
-    for (const processName of ['api', 'worker', 'provisioner'] as const) {
+    for (const processName of ['api', 'worker'] as const) {
       expectRefused(processName, { NODE_ENV: 'development', PG_DATABASE_URL: `postgres://crewflow_app:${SECRET}@${host}./neondb?sslmode=require` }, pattern);
       expectRefused(processName, { NODE_ENV: 'development', PG_DATABASE_URL: `postgres://crewflow_app:endpoint%3Dep-round-rain-aess0njf%24${SECRET}@${host}/neondb` }, pattern);
       for (const via of ['10.0.0.5', '127.0.0.1:15432', 'tunnel', 'prod-alias.example.net']) {
@@ -270,7 +267,7 @@ describe('runtime database identity guard (API, worker and provisioner boot)', (
   });
 
   it('10c. H-1: the full boot guard refuses the production endpoint BEFORE opening any connection (the refusal is the deny list, never a connect error)', async () => {
-    for (const processName of ['api', 'worker', 'provisioner'] as const) {
+    for (const processName of ['api', 'worker'] as const) {
       await expect(assertRuntimeDatabaseIdentity(processName, { NODE_ENV: 'development', PG_DATABASE_URL: PROD_APP }, {})).rejects.toThrow(
         /names the current production Neon endpoint .*Refusing to start\./,
       );
@@ -303,7 +300,7 @@ describe('runtime database identity guard (API, worker and provisioner boot)', (
   });
 
   it('11d2. N-4: a non-loopback IPv6 literal (no dot, e.g. fd00::5) is REMOTE: refused by RAB_RUNTIME_ENV=development, never classified LOCAL; ::1 stays LOCAL', () => {
-    for (const processName of ['api', 'worker', 'provisioner'] as const) {
+    for (const processName of ['api', 'worker'] as const) {
       for (const ipv6 of ['fd00::5', '2001:db8::1', 'fe80::1']) {
         const url = `postgres://crewflow_app:${SECRET}@[${ipv6}]:5432/rab`;
         expectRefused(processName, { NODE_ENV: 'development', RAB_RUNTIME_ENV: 'development', PG_DATABASE_URL: url }, /development refuses a remote database/);
@@ -316,7 +313,7 @@ describe('runtime database identity guard (API, worker and provisioner boot)', (
   });
 
   it('11d3. final review F4: an UNLISTED single-label host (search domain / k8s namespace) is REMOTE, never LOCAL; the compose services stay LOCAL', () => {
-    for (const processName of ['api', 'worker', 'provisioner'] as const) {
+    for (const processName of ['api', 'worker'] as const) {
       // DB-SETUP (lead decision 2026-11-12): `db`, the bundled database service, is listed; near-misses stay remote.
       for (const host of ['gatedb', 'prod-db', 'postgresql']) {
         const url = `postgres://crewflow_app:${SECRET}@${host}:5432/rab`;
@@ -340,7 +337,8 @@ describe('runtime database identity guard (API, worker and provisioner boot)', (
 
   it('12b. F1: a query-string host/port/user override is refused for every runtime URL', () => {
     expectRefused('api', { NODE_ENV: 'development', PG_DATABASE_URL: `${LOCAL}?host=db.attacker.example` }, /sets "host" as a query parameter/);
-    expectRefused('provisioner', { NODE_ENV: 'development', DATABASE_URL: LOCAL, DATABASE_DIRECT_URL: `${LOCAL}?port=6543` }, /DATABASE_DIRECT_URL sets "port"/);
+    // A second URL is refused by name before its query string is even read (one URL only).
+    expectRefused('worker', { NODE_ENV: 'development', PG_DATABASE_URL: LOCAL, DATABASE_DIRECT_URL: `${LOCAL}?port=6543` }, /^DATABASE_DIRECT_URL is present/);
     expectRefused('api', PROD_ENV({ PG_DATABASE_URL: `${PROD_APP}&user=postgres` }), /sets "user" as a query parameter/);
     // RAB_RUNTIME_ENV=development "local only" can no longer be satisfied by a loopback URL that pg would redirect elsewhere.
     expectRefused('api', { NODE_ENV: 'development', RAB_RUNTIME_ENV: 'development', PG_DATABASE_URL: `${LOCAL}?hostaddr=203.0.113.9` }, /sets "hostaddr"/);
@@ -351,7 +349,7 @@ describe('runtime database identity guard (API, worker and provisioner boot)', (
   });
 
   it('14. a missing PG_DATABASE_URL is refused, and never silently replaced by the elevated URL', () => {
-    expectRefused('provisioner', { NODE_ENV: 'development', DATABASE_URL_UNPOOLED: LOCAL_OWNER }, /PG_DATABASE_URL is required/);
+    expectRefused('worker', { NODE_ENV: 'development', DATABASE_URL_UNPOOLED: LOCAL_OWNER }, /^DATABASE_URL_UNPOOLED is present/);
     expectRefused('api', { NODE_ENV: 'development' }, /PG_DATABASE_URL is required/);
   });
 
@@ -372,8 +370,8 @@ describe('runtime database identity guard (API, worker and provisioner boot)', (
   // a direct (non-pgbouncer) connection string for session-level advisory locks — unrelated to the
   // provisioner's privileged-credential isolation, so the ordinary worker legitimately sets it.)
   // Owner-login architecture (behaviour change, catalogued): the API and the Worker take ONE URL, so the Worker now REFUSES
-  // DATABASE_DIRECT_URL by name (tests 16 and 16b). The lock-endpoint probe machinery below is retained only for the
-  // provisioner process role (the separate process was removed in X5.1; the role stays until X3.5-S8), so cases 17-22 exercise it there.
+  // DATABASE_DIRECT_URL by name (tests 16 and 16b). One-URL plan Stream 2: the provisioner process role, the last runtime
+  // role that could reach the lock-endpoint probe, is retired; cases 17-22 now prove every shape is refused by name.
   describe('DATABASE_DIRECT_URL (rab-worker\'s directDataSource — the previously-unguarded path)', () => {
     it('16b. owner-login: a NON-production worker (and the API) refuse DATABASE_DIRECT_URL by name — one URL only', () => {
       for (const processName of ['api', 'worker'] as const) {
@@ -385,10 +383,13 @@ describe('runtime database identity guard (API, worker and provisioner boot)', (
       expectRefused('worker', PROD_ENV({ DATABASE_DIRECT_URL: PROD_DIRECT }), /^DATABASE_DIRECT_URL is present in the worker process's environment\. The API, the Worker and the migrate child use ONE database URL/);
     });
 
-    it('17. a non-production worker with a deprecated DATABASE_DIRECT_URL naming the same endpoint (another login) is accepted and probed', () => {
-      const resolved = resolve('provisioner', { NODE_ENV: 'development', DATABASE_URL: LOCAL, DATABASE_DIRECT_URL: LOCAL_DIRECT_USER });
-      expect(resolved.direct?.endpointKey).toBe('127.0.0.1:55462');
-      expect(resolved.direct?.label).toBe('DATABASE_DIRECT_URL');
+    it('17/19/20/22. DENIAL (one-URL plan Stream 2): every deprecated DATABASE_DIRECT_URL shape (same endpoint, another login, equal to the primary, the production database, another endpoint) is refused by name in the API and the Worker, before any probe', () => {
+      for (const processName of ['api', 'worker'] as const) {
+        for (const direct of [LOCAL_DIRECT_USER, LOCAL, PROD_DIRECT, OTHER_NEON]) {
+          expectRefused(processName, { NODE_ENV: 'development', PG_DATABASE_URL: LOCAL, DATABASE_DIRECT_URL: direct }, new RegExp(`^DATABASE_DIRECT_URL is present in the ${processName} process's environment`));
+          expectRefused(processName, { NODE_ENV: 'development', RAB_RUNTIME_ENV: 'development', PG_DATABASE_URL: LOCAL, DATABASE_DIRECT_URL: direct }, /^DATABASE_DIRECT_URL is present/);
+        }
+      }
     });
 
     it('18. DATABASE_DIRECT_URL unset (the real fallback-to-DATABASE_URL shape) needs no separate probe and is accepted normally', () => {
@@ -397,29 +398,8 @@ describe('runtime database identity guard (API, worker and provisioner boot)', (
       expect(resolved.pg.lock).toBe(resolved.pg.primary);
     });
 
-    it('19. DATABASE_DIRECT_URL explicitly equal to DATABASE_URL (the literal fallback value) is also treated as a no-op, never double-probed', () => {
-      const resolved = resolve('provisioner', { NODE_ENV: 'development', DATABASE_URL: LOCAL, DATABASE_DIRECT_URL: LOCAL });
-      expect(resolved.direct).toBeNull();
-    });
-
-    it('20. a non-production worker whose DATABASE_DIRECT_URL points at the production database is refused — caught by the earlier cross-URL identity check, before the production/non-production branch even runs', () => {
-      expectRefused(
-        'provisioner',
-        { NODE_ENV: 'development', DATABASE_URL: LOCAL, DATABASE_DIRECT_URL: PROD_DIRECT },
-        /different databases/,
-      );
-    });
-
     it('21. a production worker is refused when DATABASE_DIRECT_URL also came from .env, same rule as the other two URLs', () => {
       expectRefused('worker', PROD_ENV(), /present in a \.env file/, { DATABASE_DIRECT_URL: PROD_APP });
-    });
-
-    it('22. a DATABASE_DIRECT_URL at a different (even non-production) endpoint than DATABASE_URL is refused outright — any cross-URL identity mismatch is caught before any environment classification runs', () => {
-      expectRefused(
-        'provisioner',
-        { NODE_ENV: 'development', RAB_RUNTIME_ENV: 'development', DATABASE_URL: LOCAL, DATABASE_DIRECT_URL: OTHER_NEON },
-        /different databases/,
-      );
     });
   });
 
@@ -443,7 +423,8 @@ describe('runtime database identity guard (API, worker and provisioner boot)', (
       for (const processName of ['api', 'worker'] as const) {
         expectRefused(processName, { NODE_ENV: 'development', PG_DATABASE_URL: LOCAL, CREWFLOW_DB_MODE: 'twenty' }, new RegExp(`^The ${processName} process: There is no database mode switch any more`));
       }
-      expectRefused('api', { NODE_ENV: 'development', PG_DATABASE_URL: LOCAL, CREWFLOW_PROVISIONER_ENABLED: 'false' }, /^CREWFLOW_PROVISIONER_ENABLED is present in the api process's environment\. Workspace provisioning runs inside the Worker/);
+      // One-URL plan §3.4: the retired provisioner switch is ignored (one warning at the identity step), never refused.
+      expect(resolveRuntimeDatabase({ processName: 'api', env: { NODE_ENV: 'development', PG_DATABASE_URL: LOCAL, CREWFLOW_PROVISIONER_ENABLED: 'false' }, dotenvValues: {} }).classification).toBe('LOCAL');
     });
 
     it('24. a malformed CREWFLOW_MIGRATE_ON_START / APPROVAL_MODE, or a removed CREWFLOW_UPGRADE_FAILURE(_POLICY), is refused in-process too (a start that skips api-prestart.sh)', () => {
