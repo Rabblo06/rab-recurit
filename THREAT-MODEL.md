@@ -16098,14 +16098,21 @@ Follows the front-end entry "Settings → Apps and personal logic functions" abo
     - the fixed-code → model-answer table (denied still answers `tool_failed`, 404-not-403).
   - **Stricter than before:**
     - the source's naming is checked once at registration (a boot error otherwise);
-    - a tool whose audit identity is not safe ids only is never offered, so no owner text can reach an audit row;
+    - a tool whose audit identity is not safe ids only is never offered, so multi-word owner text or a `fn_` name cannot reach an audit row;
     - a wrapped result outside the declared output fields is withheld.
   - Actor → action → consequence: a provider bug that returns a private name in its audit identity, or extra result
     keys, can no longer leak them: the registry refuses the tool or the result.
-  - **SECURITY TRADE-OFF (owner-approved A5):** the registry now takes the prefix and audit label from the registered
-    source instead of its own constants. With no source registered, an unbound `fn_*` name is audited as given. The API
-    registers the provider at boot. The Worker registers it once its LogicFunctionWorkerModule wiring lands (A4 / H58,
-    the next commit on #494). Until then the Worker's chat offers no saved functions (fail closed).
+  - **Redaction stays fail-closed without a source:**
+    - While no source is registered in a process (the Worker until the H58 wiring lands, and test registries),
+      `AI_CUSTOM_TOOL_REDACTION_FALLBACK` (`fn_` / `custom_function`) still replaces any `fn_*` name in audit rows and
+      call summaries: `execute_tool`, `learn_tools` and a direct SDK call (`recordUnknownToolCall`, which before this
+      change wrote the raw name).
+    - Nothing is ever offered or run under the fallback.
+    - Found by the separate security review (Medium). Regression tests are in ai-tool-registry-custom.spec.ts.
+  - **The audit identity check is shape only.** Safe ids are letters, digits and '-', so a single-word or hyphenated
+    name would pass. The logic-function provider emits only the function's UUID (`refOf` validates it). A source's
+    `extra` may never set a key the registry writes itself (tool, outcome, rows, conversationId, learned, unknown,
+    truncated).
 - **A9 (H63), the workspace foreign key stays ON DELETE RESTRICT (owner 2026-12-26):**
   - `core.logic_function` references `core.manager_workspace` and `core.user` with ON DELETE RESTRICT. Records are kept and
     never deleted automatically (owner 12:50).

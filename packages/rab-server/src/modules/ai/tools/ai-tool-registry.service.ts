@@ -48,6 +48,7 @@ import { suggestTools } from './ai-tool-suggest';
 import {
   AI_ACCESS_FULL_RECHECK_MS,
   AI_CUSTOM_TOOL_MAX_ARGS_DEPTH,
+  AI_CUSTOM_TOOL_REDACTION_FALLBACK,
   AI_MAX_CUSTOM_TOOLS_PER_TURN,
   AI_ACCESS_MAX_RECHECK_FAILURES,
   AI_EXECUTE_MAX_ARGS_BYTES,
@@ -392,10 +393,13 @@ export class AiToolRegistry implements AiToolRegistryContract {
     this.customNaming = Object.freeze({ prefix: naming.prefix, auditLabel: label, outputFields: Object.freeze([...fields]) });
   }
 
-  /** The source's fixed audit label for a name under its prefix (a private custom tool name), else null. */
+  /**
+   * The fixed audit label for a name under the custom prefix (a private custom tool name), else null: the registered
+   * source's naming, or, with none registered, the fail-closed redaction fallback (never the name itself).
+   */
   private customAuditLabelFor(name: string): string | null {
-    const naming = this.customNaming;
-    return naming && name.startsWith(naming.prefix) ? naming.auditLabel : null;
+    const naming = this.customNaming ?? AI_CUSTOM_TOOL_REDACTION_FALLBACK;
+    return name.startsWith(naming.prefix) ? naming.auditLabel : null;
   }
 
   /**
@@ -438,8 +442,15 @@ export class AiToolRegistry implements AiToolRegistryContract {
       const tool = Object.freeze({ ...t, ref: Object.freeze({ ...t.ref }) });
       const audit = safeCustomAudit(source, tool, naming.auditLabel);
       if (!audit) continue;
+      // A schema the published-schema conversion cannot handle is that tool's problem only: it is not offered.
+      let learned: AiLearnedTool;
+      try {
+        learned = learnedCustomToolOf(tool, naming.outputFields);
+      } catch {
+        continue;
+      }
       seen.add(t.name);
-      out.push(Object.freeze({ tool, audit, learned: learnedCustomToolOf(tool, naming.outputFields) }));
+      out.push(Object.freeze({ tool, audit, learned }));
     }
     return out;
   }
@@ -712,7 +723,7 @@ export class AiToolRegistry implements AiToolRegistryContract {
     }
     try {
       const wrapped = source.wrapOutput(result.output);
-      // Generic shape check on the source's wrapping: a plain object keyed by exactly its declared output fields.
+      // Generic shape check on the source's wrapping: a plain object with no key outside its declared output fields.
       if (!wrapped || typeof wrapped !== 'object' || Array.isArray(wrapped) || Object.keys(wrapped).some((k) => !this.customNaming!.outputFields.includes(k))) {
         throw new AiToolOutputRefused('custom tool output shape');
       }
@@ -770,7 +781,8 @@ export class AiToolRegistry implements AiToolRegistryContract {
 
   /** A tool the model named that this user was not offered (or that does not exist): never executed, audited. */
   async recordUnknownToolCall(run: AiToolExecutionContext, toolName: string): Promise<void> {
-    const name = AI_TOOL_NAME_PATTERN.test(toolName) ? toolName : 'invalid_name';
+    // A direct SDK call to a custom-prefixed name is still a member's private name: the fixed label, never the name.
+    const name = AI_TOOL_NAME_PATTERN.test(toolName) ? (this.customAuditLabelFor(toolName) ?? toolName) : 'invalid_name';
     this.record(run, name, 'denied', null);
     await this.auditCall(run, AuditAction.AI_TOOL_DENIED, name, 'not_offered', null).catch(() => undefined);
   }
@@ -921,8 +933,14 @@ function learnedCustomToolOf(tool: AiCustomToolDescriptor, outputFields: readonl
   return deepFreeze({ name: tool.name, description: tool.summary, inputSchema: publishedInputSchema(tool.input), outputFields: [...outputFields], limits: {} } satisfies AiLearnedTool);
 }
 
-/** A safe id in a custom tool's audit identity: letters, digits and '-' only, so no name or owner text can reach a row. */
+/**
+ * A safe id in a custom tool's audit identity: letters, digits and '-' only (no space, '_' or punctuation), so a
+ * multi-word name, a `fn_` name or a sentence of owner text cannot pass. Shape only: the source must emit ids (the
+ * logic-function provider emits the function's UUID).
+ */
 const SAFE_AUDIT_ID = /^[A-Za-z0-9-]{1,64}$/;
+/** Metadata keys the registry itself writes on a tool audit row; a source's `extra` may never set them. */
+const RESERVED_AUDIT_KEYS: ReadonlySet<string> = new Set(['tool', 'outcome', 'rows', 'conversationId', 'learned', 'unknown', 'truncated']);
 
 /**
  * The source's audit identity for one tool, or null (the tool is not offered) when it throws or is not of the safe shape:
@@ -940,7 +958,7 @@ function safeCustomAudit(source: AiCustomToolSource, tool: AiCustomToolDescripto
   const extra = audit.extra;
   if (!extra || typeof extra !== 'object' || Array.isArray(extra)) return null;
   const entries = Object.entries(extra);
-  if (entries.length > 3 || entries.some(([k, v]) => !/^[a-z][A-Za-z0-9]{0,31}$/.test(k) || typeof v !== 'string' || !SAFE_AUDIT_ID.test(v))) return null;
+  if (entries.length > 3 || entries.some(([k, v]) => !/^[a-z][A-Za-z0-9]{0,31}$/.test(k) || RESERVED_AUDIT_KEYS.has(k) || typeof v !== 'string' || !SAFE_AUDIT_ID.test(v))) return null;
   return Object.freeze({ learned, extra: Object.freeze(Object.fromEntries(entries)) });
 }
 

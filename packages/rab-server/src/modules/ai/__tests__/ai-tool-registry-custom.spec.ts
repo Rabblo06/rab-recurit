@@ -67,6 +67,7 @@ describe('AiToolRegistry custom tools (logic functions as AI tools)', () => {
     ['carries the private name', () => ({ learned: 'custom_function:fn_gross_pay', extra: { functionId: FN_ID } })],
     ['has another label', () => ({ learned: `other:${FN_ID}`, extra: { functionId: FN_ID } })],
     ['carries owner text in extra', () => ({ learned: `custom_function:${FN_ID}`, extra: { functionId: 'Work out gross pay' } })],
+    ['overwrites a field the registry writes', () => ({ learned: `custom_function:${FN_ID}`, extra: { outcome: 'ok' } })],
   ])('never offers a tool whose audit identity %s', async (_label, auditOf) => {
     const { registry } = buildRegistry();
     registry.registerCustomToolSource({ ...source([descriptor()]), auditOf } as AiCustomToolSource);
@@ -81,6 +82,38 @@ describe('AiToolRegistry custom tools (logic functions as AI tools)', () => {
     const checker = fakeChecker();
     const binding = await registry.forTurn(run, checker);
     expect(dataOf(await registry.executeByName(run, checker, binding.permitted, { name: 'fn_gross_pay', args: { hours: 1, rate: 1 } }))).toEqual({ error: 'tool_failed' });
+  });
+
+  it('no source registered (a Worker without the provider): a fn_ name never reaches an audit row or call summary', async () => {
+    const { registry, audits } = buildRegistry();
+    const run = runContext();
+    const checker = fakeChecker();
+    const binding = await registry.forTurn(run, checker);
+    await registry.executeByName(run, checker, binding.permitted, { name: 'fn_private_name', args: {} });
+    await registry.learn(run, checker, binding.permitted, { names: ['fn_private_name'] });
+    await registry.recordUnknownToolCall(run, 'fn_private_name');
+    expect(JSON.stringify(audits)).not.toContain('private_name');
+    expect(JSON.stringify(run.calls)).not.toContain('private_name');
+    expect(audits.filter((a) => a.action === 'ai.tool_denied').every((a) => (a.metadata as { tool: string }).tool === 'custom_function')).toBe(true);
+  });
+
+  it("a direct SDK call to a custom name is recorded under the source's fixed label, never the name", async () => {
+    const { registry, audits } = buildRegistry();
+    registry.registerCustomToolSource(source([descriptor()]));
+    const run = runContext();
+    await registry.recordUnknownToolCall(run, 'fn_gross_pay');
+    expect(audits.at(-1)).toMatchObject({ action: 'ai.tool_denied', metadata: { tool: 'custom_function', outcome: 'not_offered' } });
+    expect(JSON.stringify(audits)).not.toContain('gross_pay');
+  });
+
+  it('a tool whose schema cannot be published is not offered; the turn still binds the built-ins and the other tools', async () => {
+    const { registry } = buildRegistry();
+    const bad = descriptor({ name: 'fn_bad', input: z.strictObject({ when: z.date() }) });
+    registry.registerCustomToolSource(source([bad, descriptor()]));
+    const binding = await registry.forTurn(runContext(), fakeChecker([PermissionFlag.SCHEDULE_VIEW]));
+    expect(binding.permitted.has('find_shifts')).toBe(true);
+    expect(binding.permitted.has('fn_bad')).toBe(false);
+    expect(binding.permitted.has('fn_gross_pay')).toBe(true);
   });
 
   it('no source: a turn is exactly the built-in catalogue', async () => {

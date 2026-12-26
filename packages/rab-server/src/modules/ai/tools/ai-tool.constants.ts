@@ -34,6 +34,13 @@ export const AI_TOOL_MAX_SUGGESTIONS = AI_TOOL_LIMITS.maxSuggestions;
  */
 export const AI_MAX_CUSTOM_TOOLS_PER_TURN = 20;
 /**
+ * Fail-closed audit redaction while NO custom tool source is registered in this process (a Worker or test registry
+ * without the provider): a name under this prefix may still be a member's private function name (typed, recalled or
+ * guessed), so audit rows and call summaries carry the fixed label, never the name. Once a source registers, its own
+ * `naming` decides instead. Redaction only: nothing is ever offered or run under this fallback.
+ */
+export const AI_CUSTOM_TOOL_REDACTION_FALLBACK = Object.freeze({ prefix: 'fn_', auditLabel: 'custom_function' });
+/**
  * Deepest nesting of a custom tool call's `args` (the args object itself is level 1), checked iteratively BEFORE any parse
  * so a hostile, extremely nested value can never reach a recursive parser or `JSON.stringify`. The same bound as a
  * logic-function run's input (LOGIC_FUNCTION_MAX_INPUT_DEPTH, counted the same way; AI never imports that module and a
