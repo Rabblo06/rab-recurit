@@ -53,9 +53,12 @@ async function stepShown(control: Locator): Promise<void> {
     .toBe(true);
 }
 
-async function passwordStep(page: Page, email: string, password: string): Promise<void> {
-  await paceSignedOutPageLoad();
-  await page.goto('/login');
+async function passwordStep(page: Page, email: string, password: string, opts: { onLoginPage?: boolean } = {}): Promise<void> {
+  // `onLoginPage`: the app's own full load of /login has already landed (signOutToLoginPage); a second goto would race it.
+  if (!opts.onLoginPage) {
+    await paceSignedOutPageLoad();
+    await page.goto('/login');
+  }
   const start = page.getByRole('button', { name: 'Continue with email' });
   await stepShown(start);
   await start.click();
@@ -75,8 +78,8 @@ async function expectSignedIn(page: Page): Promise<void> {
   await expect(settingsMode(page)).toBeVisible();
 }
 
-async function signIn(page: Page, email = SEED_EMAIL, password = SEED_PASSWORD): Promise<void> {
-  await passwordStep(page, email, password);
+async function signIn(page: Page, email = SEED_EMAIL, password = SEED_PASSWORD, opts: { onLoginPage?: boolean } = {}): Promise<void> {
+  await passwordStep(page, email, password, opts);
   await expectSignedIn(page);
 }
 
@@ -86,6 +89,37 @@ async function signOut(page: Page): Promise<void> {
   await page.getByRole('complementary', { name: 'Settings navigation' }).getByRole('button', { name: 'Log out' }).click();
   await page.getByRole('alertdialog', { name: 'Log out?' }).getByRole('button', { name: 'Log out', exact: true }).click();
   await expect(page).toHaveURL('/login');
+}
+
+const SIGNED_OUT_MARKER = '__e2eBeforeSignOut';
+
+/**
+ * BUG-038: Settings → Log out → confirm, then wait for the APP's own full page load of /login to land. Sign-out ends in
+ * `window.location.assign('/login')` (shared/lib/sign-out.ts), but the URL can read /login before that document request
+ * is made, so `toHaveURL('/login')` passes early and a following `page.goto('/login')` races the app's navigation:
+ * "page.goto: Navigation to …/login is interrupted by another navigation to …/login". Here the old document is marked
+ * before the click; the wait ends only when a NEW document (no marker) has loaded at /login and shows the sign-in screen.
+ */
+async function signOutToLoginPage(page: Page): Promise<void> {
+  await settingsMode(page).click();
+  await page.getByRole('complementary', { name: 'Settings navigation' }).getByRole('button', { name: 'Log out' }).click();
+  await page.evaluate((marker) => {
+    (window as unknown as Record<string, unknown>)[marker] = true;
+  }, SIGNED_OUT_MARKER);
+  // The app's /login load bootstraps through /auth/refresh (up to 2 calls), like any signed-out page load.
+  await paceSignedOutPageLoad();
+  await page.getByRole('alertdialog', { name: 'Log out?' }).getByRole('button', { name: 'Log out', exact: true }).click();
+  await expect
+    .poll(
+      () =>
+        page
+          .evaluate((marker) => (window as unknown as Record<string, unknown>)[marker] ?? null, SIGNED_OUT_MARKER)
+          .catch(() => 'navigating'),
+      { timeout: 30_000 },
+    )
+    .toBeNull();
+  await page.waitForURL('/login', { waitUntil: 'load' });
+  await expect(page.getByRole('button', { name: 'Continue with email' })).toBeVisible();
 }
 
 // A navigation the browser itself abandoned because another one started (the app's own post-sign-in or cross-tab
@@ -227,15 +261,22 @@ test(`two tabs share the session; signing out in one signs the other out (${TOPO
 test(`sign out, then sign in as someone else: the new session is the new user's (${TOPOLOGY})`, async ({ page, context, baseURL }) => {
   const webHost = new URL(baseURL!).hostname;
   await signIn(page);
-  await signOut(page);
-  await signIn(page, MANAGER_A_EMAIL, MANAGER_PASSWORD);
+  const [firstSession] = await sessionCookies(context, webHost);
+  expect(firstSession?.value).toBeTruthy();
+  // BUG-038: wait for the app's own /login load instead of racing it with a second goto.
+  await signOutToLoginPage(page);
+  expect(await sessionCookies(context, webHost)).toEqual([]);
+  await signIn(page, MANAGER_A_EMAIL, MANAGER_PASSWORD, { onLoginPage: true });
   await reloadSignedIn(page);
 
   const me = await page.request.get('/rest/v1/auth/me');
   expect(me.status()).toBe(200);
   const body = await me.json();
   expect(String(body.email ?? body.user?.email).toLowerCase()).toBe(MANAGER_A_EMAIL.toLowerCase());
-  expect(await sessionCookies(context, webHost)).toHaveLength(1);
+  const cookies = await sessionCookies(context, webHost);
+  expect(cookies).toHaveLength(1);
+  // A new session, not the first user's cookie carried over.
+  expect(cookies[0]!.value).not.toBe(firstSession!.value);
   await signOut(page);
 });
 
