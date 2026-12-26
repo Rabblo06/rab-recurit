@@ -209,24 +209,36 @@ export class AdminIdentityAssertionService {
     const now = Date.now();
     const last = this.refusalAudited.get(key);
     if (last !== undefined && now - last < ADMIN_ASSERTION_REFUSAL_AUDIT_INTERVAL_MS) return;
+    // Claimed BEFORE the write (#509 re-review L1): concurrent refusals see the claim and write nothing, so there is at most
+    // one row per admin and reason per interval per process. A write that fails gives the claim back (the next refusal
+    // retries); one that times out keeps it until the write settles (given back only if it then fails) or the interval ends.
+    this.refusalAudited.delete(key);
+    this.refusalAudited.set(key, now);
+    if (this.refusalAudited.size > REFUSAL_AUDIT_DEDUPE_MAX_ENTRIES) this.refusalAudited.delete(this.refusalAudited.keys().next().value!);
+    const release = () => {
+      if (this.refusalAudited.get(key) === now) this.refusalAudited.delete(key);
+    };
+    const write = this.tenantContext.runInTenantContext({ organisationId: actor.organisationId, workspaceId: null, userId: actor.userId, role: '' }, (manager) =>
+      // The reason code only: never the assertion, an email, a key id or a header value.
+      this.audit.record(manager, { organisationId: actor.organisationId, userId: actor.userId }, AuditAction.ADMIN_IDENTITY_ASSERTION_REFUSED, {
+        metadata: { reason },
+      }),
+    );
     let timer: NodeJS.Timeout | undefined;
+    const timedOut = Symbol('timeout');
     try {
-      await Promise.race([
-        this.tenantContext.runInTenantContext({ organisationId: actor.organisationId, workspaceId: null, userId: actor.userId, role: '' }, (manager) =>
-          // The reason code only: never the assertion, an email, a key id or a header value.
-          this.audit.record(manager, { organisationId: actor.organisationId, userId: actor.userId }, AuditAction.ADMIN_IDENTITY_ASSERTION_REFUSED, {
-            metadata: { reason },
-          }),
-        ),
-        new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error('audit write timed out')), ADMIN_ASSERTION_REFUSAL_AUDIT_TIMEOUT_MS);
+      const outcome = await Promise.race([
+        write.then(() => undefined),
+        new Promise<typeof timedOut>((resolve) => {
+          timer = setTimeout(() => resolve(timedOut), ADMIN_ASSERTION_REFUSAL_AUDIT_TIMEOUT_MS);
         }),
       ]);
-      // Marked only once the row is written, so a failed write is retried on the next refusal.
-      this.refusalAudited.delete(key);
-      this.refusalAudited.set(key, now);
-      if (this.refusalAudited.size > REFUSAL_AUDIT_DEDUPE_MAX_ENTRIES) this.refusalAudited.delete(this.refusalAudited.keys().next().value!);
+      if (outcome === timedOut) {
+        this.logger.error('Platform-admin identity assertion: the refusal audit write timed out (request still refused)');
+        write.catch(release);
+      }
     } catch (error) {
+      release();
       this.logger.error(`Platform-admin identity assertion: the refusal could not be audited (request still refused): ${(error as Error)?.message ?? 'error'}`);
     } finally {
       if (timer) clearTimeout(timer);

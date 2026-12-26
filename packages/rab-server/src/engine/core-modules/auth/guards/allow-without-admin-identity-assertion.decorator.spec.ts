@@ -27,27 +27,34 @@ describe('@AllowWithoutAdminIdentityAssertion (PR 7, #509 review M1)', () => {
     expect(Reflect.getMetadata(ALLOW_WITHOUT_ADMIN_IDENTITY_ASSERTION, AuthController)).toBeUndefined();
   });
 
-  it('is applied nowhere else: one use in all of rab-server/src, on the line before logout’s guard', () => {
-    const uses: string[] = [];
+  it('is referenced nowhere else: every use of the identifiers or the metadata key, outside comments and its own file', () => {
+    // Counts every reference (not lines), so an alias, a re-export, applyDecorators(...), a class-level use or a second use
+    // on the same line all fail. Comments are dropped first (block comments, and line comments that start a line).
+    const REFERENCE = /\bAllowWithoutAdminIdentityAssertion\b|\bALLOW_WITHOUT_ADMIN_IDENTITY_ASSERTION\b|rab\.allowWithoutAdminIdentityAssertion/g;
+    const references: Record<string, string[]> = {};
     for (const file of productionSources(SERVER_SRC)) {
-      const lines = readFileSync(file, 'utf8').split('\n');
-      lines.forEach((line, index) => {
-        if (/^\s*@AllowWithoutAdminIdentityAssertion\s*\(\s*\)/.test(line)) uses.push(`${relative(SERVER_SRC, file).split(sep).join('/')}:${index + 1}`);
-      });
-      // Any other way of setting the same metadata (SetMetadata with the key or its string) counts as a use too.
-      lines.forEach((line, index) => {
-        if (/SetMetadata\(\s*(ALLOW_WITHOUT_ADMIN_IDENTITY_ASSERTION|'rab\.allowWithoutAdminIdentityAssertion')/.test(line) && !file.endsWith('allow-without-admin-identity-assertion.decorator.ts')) {
-          uses.push(`${relative(SERVER_SRC, file).split(sep).join('/')}:${index + 1} (SetMetadata)`);
-        }
-      });
+      if (file.endsWith('allow-without-admin-identity-assertion.decorator.ts')) continue;
+      const code = readFileSync(file, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+      const lines = code.split('\n').filter((line) => (line.match(REFERENCE)?.length ?? 0) > 0);
+      if (lines.length === 0) continue;
+      references[relative(SERVER_SRC, file).split(sep).join('/')] = lines.flatMap((line) => (line.match(REFERENCE) ?? []).map(() => line.trim()));
     }
-    expect(uses).toHaveLength(1);
-    expect(uses[0]).toMatch(/^engine\/core-modules\/auth\/controllers\/auth\.controller\.ts:\d+$/);
+    expect(Object.keys(references).sort()).toEqual(['engine/core-modules/auth/controllers/auth.controller.ts', 'engine/core-modules/auth/guards/jwt-auth.guard.ts']);
 
-    const controller = readFileSync(join(SERVER_SRC, 'engine/core-modules/auth/controllers/auth.controller.ts'), 'utf8').split('\n');
-    const at = Number(uses[0]!.split(':')[1]) - 1;
-    const next = controller.slice(at + 1, at + 4).join('\n');
-    expect(controller.slice(at - 4, at).join('\n')).toContain("@Post('logout')");
-    expect(next).toContain('async logout(');
+    const controller = references['engine/core-modules/auth/controllers/auth.controller.ts']!;
+    expect(controller).toHaveLength(2);
+    expect(controller[0]).toMatch(/^import \{ AllowWithoutAdminIdentityAssertion \} from '..\/guards\/allow-without-admin-identity-assertion.decorator';$/);
+    expect(controller[1]).toBe('@AllowWithoutAdminIdentityAssertion()');
+
+    const guard = references['engine/core-modules/auth/guards/jwt-auth.guard.ts']!;
+    expect(guard).toHaveLength(2);
+    expect(guard[0]).toMatch(/^import \{ ALLOW_WITHOUT_ADMIN_IDENTITY_ASSERTION \} from '.\/allow-without-admin-identity-assertion.decorator';$/);
+    expect(guard[1]).toContain('this.reflector.getAllAndOverride<boolean>(ALLOW_WITHOUT_ADMIN_IDENTITY_ASSERTION, [context.getHandler(), context.getClass()])');
+
+    // The one decorator line sits on the logout handler.
+    const source = readFileSync(join(SERVER_SRC, 'engine/core-modules/auth/controllers/auth.controller.ts'), 'utf8').split('\n');
+    const at = source.findIndex((line) => line.trim() === '@AllowWithoutAdminIdentityAssertion()');
+    expect(source.slice(at - 4, at).join('\n')).toContain("@Post('logout')");
+    expect(source.slice(at + 1, at + 4).join('\n')).toContain('async logout(');
   });
 });

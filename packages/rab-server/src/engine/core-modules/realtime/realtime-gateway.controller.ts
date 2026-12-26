@@ -206,6 +206,7 @@ export class RealtimeGatewayController {
     // assertion expires (set by JwtAuthGuard only); the heartbeat below closes it, as it does for an expired token.
     const assertionExpiresAtMs = ctx.adminIdentityAssertionExpiresAtMs;
     if (assertionExpiresAtMs !== undefined) jwtExpiresAtMs = Math.min(jwtExpiresAtMs ?? Infinity, assertionExpiresAtMs);
+    const expiryReason = assertionExpiresAtMs !== undefined && jwtExpiresAtMs === assertionExpiresAtMs ? 'the platform-admin identity assertion has expired' : 'mobile access token has expired';
 
     return new Observable<MessageEvent>((subscriber) => {
       let heartbeatTimer: NodeJS.Timeout | undefined;
@@ -321,7 +322,7 @@ export class RealtimeGatewayController {
         heartbeatTimer = setInterval(() => {
           void (async () => {
             if (jwtExpiresAtMs !== undefined && Date.now() >= jwtExpiresAtMs) {
-              this.logger.log(`closing connection ${connectionId} for user ${ctx.userId}: mobile access token has expired`);
+              this.logger.log(`closing connection ${connectionId} for user ${ctx.userId}: ${expiryReason}`);
               subscriber.complete();
               return;
             }

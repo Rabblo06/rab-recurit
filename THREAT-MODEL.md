@@ -15866,13 +15866,19 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   - The log line carries the reason and the user id only, never the assertion, an email or a key.
   - Every refusal is also audited (#509 review L5): `admin.identity_assertion_refused`, with `metadata.reason` (the refusal
     code) and the admin as actor, in the admin's own organisation. It never holds a token, an email or a header value. At
-    most one row per admin and reason per minute per API process (an in-process dedupe, the same as `admin.health_viewed`;
-    no Redis). The write is bounded at 2 s, and a failed or slow write still refuses with the same 403. The row is shipped
+    most one row per admin and reason per minute per API process, concurrent refusals included: the slot is claimed before
+    the write (an in-process dedupe like `admin.health_viewed`; no Redis). The write is bounded at 2 s, and a failed or slow
+    write still refuses with the same 403. A failed write gives the slot back, so the next refusal is recorded; a timed-out
+    one keeps it until the write settles (given back if it then fails) or the minute ends. The row is shipped
     off-host like every platform-admin action.
   - **Logout is the one exemption (#509 review M1).** `POST /auth/logout` carries `@AllowWithoutAdminIdentityAssertion()`,
     so an admin refused by the proxy can still end their own session: the session and its refresh family are revoked and
     the cookies cleared. Every other check on that route stays, including the Origin check for cookies, and nothing is
-    marked verified there. A spec fails if the decorator appears on any other route.
+    marked verified there. A spec fails if the decorator, its metadata key or an alias is referenced anywhere else.
+    Scope of that exemption: without an assertion the caller can end only their OWN sessions: the one making the request,
+    another of their own sessions if they present that session's refresh token, and their own push device
+    (`pushDeviceId`). Never another user's (a foreign refresh token is refused, as before), and there is no "sign out
+    everywhere" on this route.
   - **The realtime stream ends when the assertion does (#509 review L4).** `JwtAuthGuard` records the verified
     assertion's `exp` on the request's AuthContext, and the stream's heartbeat closes the stream at the first beat after
     it, the same way it closes one at an access token's expiry.

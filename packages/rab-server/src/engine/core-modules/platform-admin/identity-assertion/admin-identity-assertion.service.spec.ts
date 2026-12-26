@@ -281,8 +281,13 @@ describe('AdminIdentityAssertionService (PR 7, the platform-admin identity proxy
 
       // 3) A declared Content-Length over the cap is refused before reading.
       const h3 = harness();
-      h3.fetchMock.mockImplementation(async () => new Response('{}', { status: 200, headers: { 'content-length': String(ADMIN_ASSERTION_KEYS_MAX_BYTES + 1) } }));
+      // A VALID key set (it would verify without the precheck), declared larger than the cap: refused before reading.
+      const validSet = JSON.stringify({ keys: [jwk(rsa.publicKey, 'rsa-1')] });
+      h3.fetchMock.mockImplementation(async () => new Response(validSet, { status: 200, headers: { 'content-length': String(ADMIN_ASSERTION_KEYS_MAX_BYTES + 1) } }));
       expect(await h3.outcome({ [HEADER]: valid() })).toBe(503);
+      const h4 = harness(); // the same set with an honest Content-Length is accepted
+      h4.fetchMock.mockImplementation(async () => new Response(validSet, { status: 200, headers: { 'content-length': String(Buffer.byteLength(validSet)) } }));
+      expect(await h4.outcome({ [HEADER]: valid() })).toBe('verified');
     });
 
     it('item 7: the fetch is bounded by a 5 s timeout signal; a fetch that times out → 503', async () => {
@@ -326,6 +331,33 @@ describe('AdminIdentityAssertionService (PR 7, the platform-admin identity proxy
         jest.spyOn(Date, 'now').mockReturnValue(Date.now() + ADMIN_ASSERTION_REFUSAL_AUDIT_INTERVAL_MS + 1);
         expect(await h.outcome({ [HEADER]: token })).toBe(403);
         expect(h.record).toHaveBeenCalledTimes(3);
+      });
+
+      it('#509 re-review L1: 20 concurrent refusals for the same admin and reason write ONE row', async () => {
+        const h = harness();
+        const outcomes = await Promise.all(Array.from({ length: 20 }, () => h.outcome({})));
+        expect(outcomes).toEqual(Array(20).fill(403));
+        expect(h.record).toHaveBeenCalledTimes(1);
+      });
+
+      it('a write that times out keeps the claim (no second row while it is pending) and gives it back if it then fails', async () => {
+        jest.useFakeTimers();
+        try {
+          let failWrite: (error: Error) => void = () => undefined;
+          const h = harness();
+          h.record.mockImplementationOnce(() => new Promise<void>((_resolve, reject) => (failWrite = reject)));
+          const first = h.outcome({});
+          await jest.advanceTimersByTimeAsync(ADMIN_ASSERTION_REFUSAL_AUDIT_TIMEOUT_MS + 1);
+          expect(await first).toBe(403);
+          expect(await h.outcome({})).toBe(403);
+          expect(h.record).toHaveBeenCalledTimes(1); // still claimed by the pending write
+          failWrite(new Error('insert failed late'));
+          await jest.advanceTimersByTimeAsync(0);
+          expect(await h.outcome({})).toBe(403);
+          expect(h.record).toHaveBeenCalledTimes(2); // given back, so the next refusal is recorded
+        } finally {
+          jest.useRealTimers();
+        }
       });
 
       it('a failed audit write still refuses with the same 403 (and is retried on the next refusal)', async () => {
