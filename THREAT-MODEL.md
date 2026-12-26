@@ -15982,3 +15982,46 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   - `__tests__/integration/two-factor-requirement-and-issued-codes.integration.spec.ts`: the CEO definition and the
     route denials on real PostgreSQL.
   - The table-level tests (TW-5 §5.5) arrive with the migration.
+
+### 2026-12-26 — PR 4 (#512) security review fixes (addendum to the entry above)
+
+A separate read-only security review of #512 found no Critical. What changed:
+
+- **H1, a stale challenge.** Before, a redeem ignored the challenge's security version, so a password reset or "sign
+  out everywhere" did not kill a pending challenge on this path. Now the redeem transaction locks the member row
+  (`SELECT security_version, status … FOR NO KEY UPDATE`, TW-8). A version that differs from the challenge's snapshot
+  answers 401 `MFA_CHALLENGE_EXPIRED`, and the code stays unused.
+- **M1, a removal that is hidden.** A suspended or deactivated account is refused before anything is consumed. Any
+  refusal after the factor was removed keeps its status and code and adds `twoFactorTurnedOff: true`. That covers a
+  later sign-in gate, a lost challenge, and the challenge store failing after commit.
+- **M2, step-up.** Both writers of the "Require two-factor" switch now need a recent step-up of their own session
+  (403 `STEP_UP_REQUIRED`, new action `organisation.two_factor_requirement.update`):
+  - the CEO route, after the CEO check, so a non-CEO still gets 403 FORBIDDEN;
+  - the admin route when only the switch is sent.
+  - This matches the sign-in methods on the same admin route and the CEO's AI settings. **Stricter-direction choice,
+    flagged to the lead.**
+- **M3, issuer proof.** Issuing still needs no fresh proof from the issuer. This is H64 and is not built. The trade-off
+  above stands.
+- **M4, CEO for CEO.** On the CEO route, a target who is also this organisation's CEO is refused (409
+  `MFA_RECOVERY_NOT_AVAILABLE`, audited `target_is_ceo`). This matches "only a platform admin manages a CEO account".
+  The platform-admin route may still issue for a CEO.
+- **L1, codes outliving a change.** At redeem, the issuer must still be a live platform admin or this organisation's
+  CEO, and the member must not have become a platform admin. Otherwise the code is MFA_CODE_INVALID and nothing is
+  written. Enrolment confirm, at sign-in and in settings, now revokes every issued code.
+- **L2, issue racing a disable.** Issue locks the member row before it reads the factor state. A code that still
+  outlives a disable is dead: redeem needs the factor on, and enrolling again revokes it.
+- **L3, a masked error.** The admin issue path no longer rebinds the actor in a `finally` on an aborted transaction,
+  so the real error (for example 23505) surfaces instead of 25P02.
+- **L4, fail-open read.** The switch store contract now fails closed: the SQL read throws when the organisation row is
+  not visible. Only the pending store reads false.
+- **L5 and Info, SQL.** TW-5 and TW-2 locks move to `FOR NO KEY UPDATE`. TW-5 statements gain
+  `organisation_id = core.current_org()`, and TW-5 gets a RESTRICTIVE INSERT policy `issued_by = core.current_uid()`.
+  The new runtime locks are listed as TW-8 in plan-docs/tw-be-SQL-DRAFT.md.
+- **Tests.**
+  - The redeem spec covers a stale version, inactive status, an issuer who lost the right, a target who became an
+    admin, a refusal after removal, and the challenge store failing.
+  - The issue spec covers CEO for CEO, the lock order, and the 23505 surfacing.
+  - The switch spec covers the step-up on both writers, and that a non-CEO is never asked to step up.
+  - The lane-D step-up matrix covers the new action.
+- **Gap.** The revoke on disable and admin reset has no unit test (MfaManagementService has none). It becomes testable
+  on real rows when TW-5 lands.

@@ -26,6 +26,7 @@ interface Opts {
   isCeo?: boolean;
   actorIsAdmin?: boolean;
   targetIsAdmin?: boolean;
+  targetIsCeo?: boolean;
   memberVisible?: boolean;
   membershipOrg?: string | null;
   totpEnabled?: boolean | null;
@@ -38,7 +39,7 @@ function harness(o: Opts = {}) {
   const manager = {
     query: jest.fn(async (text: string, params: unknown[] = []) => {
       sql.push({ text, params });
-      if (text === ORGANISATION_CEO_CHECK_SQL) return [{ is_ceo: o.isCeo === true }];
+      if (text === ORGANISATION_CEO_CHECK_SQL) return [{ is_ceo: params[0] === MEMBER ? o.targetIsCeo === true : o.isCeo === true }];
       if (text.includes('FROM core."user" WHERE id = $1 AND organisation_id = $2')) return o.memberVisible === false ? [] : [{ '?column?': 1 }];
       if (text.includes('resolve_membership_for_user')) return o.membershipOrg === null ? [] : [{ organisation_id: o.membershipOrg ?? ORG }];
       return [];
@@ -72,7 +73,7 @@ function harness(o: Opts = {}) {
     factors as unknown as MfaFactorService,
     store,
   );
-  return { service, store, audit, limiter, sql };
+  return { service, store, audit, limiter, sql, factors, manager };
 }
 
 const ceoCtx = (over: Partial<AuthContext> = {}): AuthContext => ({ organisationId: ORG, workspaceId: null, userId: CEO, role: 'ceo', ...over });
@@ -161,6 +162,22 @@ describe('IssuedRecoveryCodeService — the CEO route', () => {
     expect(issued(h)).toBe(0);
   });
 
+  it('ABUSE (#512 review M4): the CEO cannot issue for another CEO of the organisation → 409 MFA_RECOVERY_NOT_AVAILABLE, audited, nothing issued', async () => {
+    const h = harness({ isCeo: true, targetIsCeo: true });
+    expect(await outcome(() => h.service.issueAsCeo(ceoCtx(), MEMBER))).toMatchObject({ status: 409, body: { code: 'MFA_RECOVERY_NOT_AVAILABLE' } });
+    expect(audited(h, AuditAction.MFA_ISSUED_RECOVERY_CODE_REFUSED)).toEqual([{ targetUserId: MEMBER, metadata: { refusal: 'target_is_ceo', via: 'ceo' } }]);
+    expect(issued(h)).toBe(0);
+  });
+
+  it('#512 review L2: the member row is locked before the factor state is read', async () => {
+    const h = harness({ isCeo: true });
+    expect((await outcome(() => h.service.issueAsCeo(ceoCtx(), MEMBER))).status).toBe(200);
+    const lock = h.sql.find((q) => q.text.includes('FOR NO KEY UPDATE'));
+    expect(lock).toEqual({ text: expect.stringContaining('FROM core."user" WHERE id = $1'), params: [MEMBER] });
+    const lockAt = (h.manager.query as jest.Mock).mock.invocationCallOrder[h.sql.indexOf(lock!)]!;
+    expect(lockAt).toBeLessThan(h.factors.state.mock.invocationCallOrder[0]!);
+  });
+
   it('429 from the per-issuer limit (10 per hour) is passed through; nothing is looked up or issued', async () => {
     const h = harness({ isCeo: true, limited: true });
     expect(await outcome(() => h.service.issueAsCeo(ceoCtx(), MEMBER))).toMatchObject({ status: 429, body: { code: 'MFA_RECOVERY_ISSUE_RATE_LIMITED' } });
@@ -216,5 +233,19 @@ describe('IssuedRecoveryCodeService — the platform-admin route', () => {
     expect(await outcome(() => h.service.issueAsPlatformAdmin(adminCtx(), MEMBER))).toMatchObject({ status: 409, body: { code: 'MFA_RECOVERY_REQUIRES_SECOND_ADMIN' } });
     expect(audited(h, AuditAction.MFA_ISSUED_RECOVERY_CODE_REFUSED)).toHaveLength(1);
     expect(issued(h)).toBe(0);
+  });
+
+  it('may issue for a CEO (only a platform administrator manages a CEO account)', async () => {
+    const h = harness({ actorIsAdmin: true, targetIsCeo: true });
+    expect((await outcome(() => h.service.issueAsPlatformAdmin(adminCtx(), MEMBER))).status).toBe(200);
+    expect(issued(h)).toBe(1);
+  });
+
+  it('#512 review L3: a failing write surfaces its own error; no statement runs on the aborted transaction afterwards', async () => {
+    const failing = { issue: jest.fn(async () => Promise.reject(Object.assign(new Error('duplicate key'), { code: '23505' }))), findRedeemable: jest.fn(), consume: jest.fn(), revokeAllForUser: jest.fn() };
+    const h = harness({ actorIsAdmin: true, store: failing as unknown as IssuedRecoveryCodeStore });
+    await expect(h.service.issueAsPlatformAdmin(adminCtx(), MEMBER)).rejects.toMatchObject({ code: '23505' });
+    const binds = h.sql.filter((q) => q.text.includes('set_config')).map((q) => q.params[0]);
+    expect(binds).toEqual([ADMIN_ORG, ORG]);
   });
 });

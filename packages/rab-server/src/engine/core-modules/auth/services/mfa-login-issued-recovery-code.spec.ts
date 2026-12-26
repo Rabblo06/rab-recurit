@@ -1,10 +1,12 @@
-import { HttpException } from '@nestjs/common';
+import { ForbiddenException, HttpException } from '@nestjs/common';
 import { EntityManager } from 'typeorm';
 
 import { AuditAction, AuditService } from '../../audit/audit.service';
 import { EnvironmentService } from '../../environment/environment.service';
+import { PlatformAdminService } from '../../platform-admin/platform-admin.service';
 import { TenantContextService } from '../../tenant/tenant-context.service';
 import { hashIssuedRecoveryCode, hashRecoveryCode, normaliseRecoveryCode } from '../mfa/recovery-codes';
+import { ORGANISATION_CEO_CHECK_SQL } from '../two-factor/organisation-ceo';
 import { RefreshTokenService } from '../token/services/refresh-token.service';
 import { IssuedRecoveryCodeRow, IssuedRecoveryCodeStore, PendingIssuedRecoveryCodeStore } from '../two-factor/two-factor-stores';
 import { AuthService, RequestMeta } from './auth.service';
@@ -71,13 +73,18 @@ class InMemoryIssuedCodes extends IssuedRecoveryCodeStore {
   }
 }
 
-function harness(opts: { orgRequires?: boolean; envFlag?: boolean; mobile?: boolean; requestedApplicationTarget?: PendingLogin['requestedApplicationTarget']; store?: IssuedRecoveryCodeStore; challengeLost?: boolean; recoveryLimited?: boolean } = {}) {
+function harness(opts: { orgRequires?: boolean; envFlag?: boolean; mobile?: boolean; requestedApplicationTarget?: PendingLogin['requestedApplicationTarget']; store?: IssuedRecoveryCodeStore; challengeLost?: boolean; challengeConsumeThrows?: boolean; recoveryLimited?: boolean; issuerAdmin?: boolean; issuerCeo?: boolean; targetAdmin?: boolean; status?: string; completeThrows?: HttpException } = {}) {
   let db: Db = { codes: [], backupHashes: [], factorOn: true, sessionsRevoked: 0, securityVersion: 7, notices: [], audit: [] };
   const tenantContext = {
     runInTenantContext: jest.fn(async (_ctx: unknown, fn: (m: unknown) => unknown) => {
       const manager: { db: Db; query: jest.Mock } = {
         db: clone(db),
-        query: jest.fn(async (sql: string) => (sql.includes('security_version FROM core."user"') ? [{ security_version: manager.db.securityVersion }] : [])),
+        query: jest.fn(async (sql: string) => {
+          if (sql === ORGANISATION_CEO_CHECK_SQL) return [{ is_ceo: opts.issuerCeo === true }];
+          if (sql.includes('FOR NO KEY UPDATE')) return [{ security_version: String(manager.db.securityVersion), status: opts.status ?? 'active' }];
+          if (sql.includes('security_version FROM core."user"')) return [{ security_version: manager.db.securityVersion }];
+          return [];
+        }),
       };
       const result = await fn(manager); // a throw discards manager.db (rollback)
       db = manager.db; // commit
@@ -102,7 +109,10 @@ function harness(opts: { orgRequires?: boolean; envFlag?: boolean; mobile?: bool
   };
   const challenges = {
     attempt: jest.fn(async () => ({ ok: true, login, attempt: 1, maxAttempts: 5, pendingSecret: null })),
-    consume: jest.fn(async () => !opts.challengeLost),
+    consume: jest.fn(async () => {
+      if (opts.challengeConsumeThrows) throw new Error('redis down');
+      return !opts.challengeLost;
+    }),
   };
   const factors = {
     admitAttempt: jest.fn(async () => undefined),
@@ -136,7 +146,13 @@ function harness(opts: { orgRequires?: boolean; envFlag?: boolean; mobile?: bool
   };
   const env = { get: (key: string) => (key === 'AUTH_MFA_ENFORCE_OTHER_WEB_USERS' ? opts.envFlag === true : false) } as unknown as EnvironmentService;
   const policy = new LoginSecondFactorPolicyService(env, tenantContext, { read: jest.fn(async () => opts.orgRequires === true), write: jest.fn() });
-  const authService = { completeChallengedLogin: jest.fn(async () => ({ accessToken: 'a', twoFactorTurnedOff: true })) };
+  const authService = {
+    completeChallengedLogin: jest.fn(async () => {
+      if (opts.completeThrows) throw opts.completeThrows;
+      return { accessToken: 'a', twoFactorTurnedOff: true };
+    }),
+  };
+  const platformAdmin = { isPlatformAdminTx: jest.fn(async (_m: unknown, who: { userId: string }) => (who.userId === ISSUER ? opts.issuerAdmin !== false : opts.targetAdmin === true)) };
   const store = opts.store ?? new InMemoryIssuedCodes();
   const service = new MfaLoginService(
     challenges as unknown as MfaChallengeService,
@@ -150,6 +166,7 @@ function harness(opts: { orgRequires?: boolean; envFlag?: boolean; mobile?: bool
     notices as unknown as MfaSecurityNoticeService,
     store,
     policy,
+    platformAdmin as unknown as PlatformAdminService,
   );
   /** Issues a code the way IssuedRecoveryCodeService does (hash only), committed. */
   const issue = async (code: string, ttlMs = 60 * 60 * 1000) =>
@@ -163,7 +180,7 @@ function harness(opts: { orgRequires?: boolean; envFlag?: boolean; mobile?: bool
       throw error;
     }
   };
-  return { db: () => db, issue, verify, factors, challenges, authService, notices, setBackup: (code: string) => void db.backupHashes.push(hashRecoveryCode(normaliseRecoveryCode(code)!)) };
+  return { db: () => db, bumpVersion: () => void (db.securityVersion += 1), issue, verify, factors, challenges, authService, notices, setBackup: (code: string) => void db.backupHashes.push(hashRecoveryCode(normaliseRecoveryCode(code)!)) };
 }
 
 const CODE = 'ABCD-EFGH-JKMN-PQRS';
@@ -266,6 +283,69 @@ describe('MfaLoginService — redeeming an issued recovery code (PR 4)', () => {
       await h.issue(CODE);
       expect(await h.verify(CODE)).toMatchObject({ status: 401, body: { code: 'MFA_CHALLENGE_EXPIRED', twoFactorTurnedOff: true } });
       expect(h.db().notices).toEqual(['issued_recovery_code_used']);
+    });
+  });
+
+  describe('#512 security review: checks that run before anything is consumed', () => {
+    const untouched = (db: Db) => {
+      expect(db.codes[0]).toMatchObject({ usedAt: null, revokedAt: null });
+      expect(db.factorOn).toBe(true);
+      expect(db.sessionsRevoked).toBe(0);
+      expect(db.notices).toEqual([]);
+    };
+
+    it('ABUSE (H1): the account security version moved since the challenge (password reset, sign-out everywhere) → 401 MFA_CHALLENGE_EXPIRED, code unused', async () => {
+      const h = harness({ orgRequires: true });
+      await h.issue(CODE);
+      h.bumpVersion();
+      expect(await h.verify(CODE)).toMatchObject({ status: 401, body: { code: 'MFA_CHALLENGE_EXPIRED' } });
+      untouched(h.db());
+      expect(h.db().securityVersion).toBe(8);
+      expect(h.authService.completeChallengedLogin).not.toHaveBeenCalled();
+    });
+
+    it.each(['suspended', 'deactivated'])('ABUSE (M1): a %s account keeps its factor and its code → 401 MFA_CHALLENGE_EXPIRED', async (status) => {
+      const h = harness({ status });
+      await h.issue(CODE);
+      expect(await h.verify(CODE)).toMatchObject({ status: 401, body: { code: 'MFA_CHALLENGE_EXPIRED' } });
+      untouched(h.db());
+    });
+
+    it('ABUSE (L1): an issuer who is no longer a platform administrator nor this organisation\'s CEO → MFA_CODE_INVALID, code unused', async () => {
+      const h = harness({ issuerAdmin: false, issuerCeo: false });
+      await h.issue(CODE);
+      expect(await h.verify(CODE)).toMatchObject({ status: 401, body: { code: 'MFA_CODE_INVALID' } });
+      untouched(h.db());
+    });
+
+    it('an issuer who is still this organisation\'s CEO keeps the code working', async () => {
+      const h = harness({ issuerAdmin: false, issuerCeo: true });
+      await h.issue(CODE);
+      expect((await h.verify(CODE)).status).toBe(200);
+      expect(h.db().factorOn).toBe(false);
+    });
+
+    it('ABUSE (L1, H76): a member who became a platform administrator after the issue → MFA_CODE_INVALID, code unused', async () => {
+      const h = harness({ targetAdmin: true });
+      await h.issue(CODE);
+      expect(await h.verify(CODE)).toMatchObject({ status: 401, body: { code: 'MFA_CODE_INVALID' } });
+      untouched(h.db());
+    });
+  });
+
+  describe('#512 security review M1: a refusal after the factor was removed still says so', () => {
+    it('a later sign-in gate refusing (e.g. organisation suspended) keeps its status and code and adds twoFactorTurnedOff', async () => {
+      const h = harness({ completeThrows: new ForbiddenException({ code: 'ORGANISATION_SUSPENDED', message: 'x' }) });
+      await h.issue(CODE);
+      expect(await h.verify(CODE)).toMatchObject({ status: 403, body: { code: 'ORGANISATION_SUSPENDED', twoFactorTurnedOff: true } });
+      expect(h.db().factorOn).toBe(false);
+      expect(h.db().notices).toEqual(['issued_recovery_code_used']);
+    });
+
+    it('the challenge store failing after the commit still answers twoFactorTurnedOff', async () => {
+      const h = harness({ challengeConsumeThrows: true });
+      await h.issue(CODE);
+      expect(await h.verify(CODE)).toMatchObject({ status: 401, body: { code: 'MFA_CHALLENGE_EXPIRED', twoFactorTurnedOff: true } });
     });
   });
 

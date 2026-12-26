@@ -20,7 +20,12 @@ import { EntityManager } from 'typeorm';
  */
 
 export abstract class OrganisationTwoFactorRequirementStore {
-  /** The bound organisation's switch. False when the organisation is not visible (no tenant context: zero rows). */
+  /**
+   * The bound organisation's switch. FAIL CLOSED (#512 review L4): the SQL implementation THROWS when the organisation
+   * row is not visible (no tenant context, or the wrong one) instead of reading false, so a lost binding can never turn
+   * the requirement off at sign-in. Only the pending store (no column yet, H68) reads false, which is how every
+   * organisation behaves today.
+   */
   abstract read(manager: EntityManager, organisationId: string): Promise<boolean>;
 
   /**

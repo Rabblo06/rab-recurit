@@ -56,6 +56,8 @@ const PASSWORD_MESSAGE = 'Re-enter your current password to continue.';
  */
 export const STEP_UP_ACTIONS = [
   'organisation.auth_providers.update',
+  // Admin sign-in like Twenty, PR 4 (#512 review M2): the organisation's "Require two-factor" switch, CEO or platform admin.
+  'organisation.two_factor_requirement.update',
   'platform.smtp_config.update',
   // SMTP-TLS-01 follow-up: the SMTP test can use the STORED SMTP password.
   'platform.smtp_config.test',

@@ -33,7 +33,7 @@ const NOT_AVAILABLE_FOR_ACCOUNT = {
   message: 'A recovery code can’t be issued for this account. Contact Crewflow support. Nothing was changed.',
 } as const;
 
-type Outcome = { kind: 'issued'; code: string; expiresAt: Date } | { kind: 'not_found' } | { kind: 'target_is_platform_admin' } | { kind: 'not_enabled' };
+type Outcome = { kind: 'issued'; code: string; expiresAt: Date } | { kind: 'not_found' } | { kind: 'target_is_platform_admin' } | { kind: 'target_is_ceo' } | { kind: 'not_enabled' };
 
 /**
  * Admin sign-in like Twenty, PR 4 (plan row 5 (b), API contract 7.4b): a one-time recovery code a CEO (own organisation)
@@ -49,6 +49,9 @@ type Outcome = { kind: 'issued'; code: string; expiresAt: Date } | { kind: 'not_
  *  - A target who is an ACTIVE PLATFORM ADMINISTRATOR is refused on both routes (409, audited), mirroring the admin reset
  *    (MFA_RESET_REQUIRES_SECOND_ADMIN): MFA_RECOVERY_REQUIRES_SECOND_ADMIN on the platform-admin route, the less specific
  *    MFA_RECOVERY_NOT_AVAILABLE on the CEO route. PENDING OWNER CONFIRMATION (H76).
+ *  - CEO route only (#512 review M4): a target who is THIS organisation's CEO too is refused (409 MFA_RECOVERY_NOT_AVAILABLE,
+ *    audited `target_is_ceo`), matching ManagerService ("only a platform admin manages a CEO account"). The platform
+ *    administrator route may issue for a CEO.
  *  - Every check runs BEFORE the only write (`store.issue`), and issuing revokes the member's earlier live code in the
  *    same transaction: a retried or replayed request never leaves two codes that work, only the newest one.
  *  - A code is only ever accepted at the sign-in challenge, which exists only after the member's own first factor
@@ -93,6 +96,10 @@ export class IssuedRecoveryCodeService {
         await this.audit.record(manager, ctx, AuditAction.MFA_ISSUED_RECOVERY_CODE_REFUSED, { targetUserId, metadata: { refusal: 'target_is_platform_admin', via: 'ceo' } });
         return { kind: 'target_is_platform_admin' };
       }
+      if (await isOrganisationCeoTx(manager, targetUserId, organisationId)) {
+        await this.audit.record(manager, ctx, AuditAction.MFA_ISSUED_RECOVERY_CODE_REFUSED, { targetUserId, metadata: { refusal: 'target_is_ceo', via: 'ceo' } });
+        return { kind: 'target_is_ceo' };
+      }
       return this.issueTx(manager, { organisationId, userId: ctx.userId }, targetUserId, 'ceo');
     });
     return this.answer(outcome, 'ceo');
@@ -116,13 +123,11 @@ export class IssuedRecoveryCodeService {
         await this.audit.record(manager, actorCtx, AuditAction.MFA_ISSUED_RECOVERY_CODE_REFUSED, { targetUserId, metadata: { refusal: 'target_is_platform_admin', via: 'platform_admin', targetOrganisationId: targetOrg } });
         return { kind: 'target_is_platform_admin' };
       }
-      let issued: Outcome;
       await this.bind(manager, { organisationId: targetOrg, userId: actorCtx.userId });
-      try {
-        issued = await this.issueTx(manager, { organisationId: targetOrg, userId: actorCtx.userId }, targetUserId, 'platform_admin');
-      } finally {
-        await this.bind(manager, actorCtx);
-      }
+      // No finally-rebind (#512 review L3): a throw aborts and rolls back the whole transaction, and a statement on an
+      // aborted transaction would only mask the real error (25P02 instead of, say, 23505).
+      const issued = await this.issueTx(manager, { organisationId: targetOrg, userId: actorCtx.userId }, targetUserId, 'platform_admin');
+      await this.bind(manager, actorCtx);
       if (issued.kind === 'issued') {
         // The administrator's own organisation records it too, in the same transaction (no code, no hash).
         await this.audit.record(manager, actorCtx, AuditAction.MFA_ISSUED_RECOVERY_CODE_ISSUED, {
@@ -139,6 +144,10 @@ export class IssuedRecoveryCodeService {
 
   /** In a transaction bound to the MEMBER's organisation with the issuer as user. */
   private async issueTx(manager: EntityManager, ctx: { organisationId: string; userId: string }, targetUserId: string, via: 'ceo' | 'platform_admin'): Promise<Outcome> {
+    // #512 review L2: lock the member's row first, so a concurrent factor disable or reset (which bumps the security
+    // version on this row) cannot interleave with the read below. A code that still outlives a disable is dead anyway:
+    // redeeming needs the factor ON (`factors.disable` must succeed) and enrolling again revokes every issued code.
+    await manager.query('SELECT 1 FROM core."user" WHERE id = $1 FOR NO KEY UPDATE', [targetUserId]);
     const state = await this.factors.state(manager, targetUserId);
     if (!state) return { kind: 'not_found' };
     if (!state.totpEnabled) return { kind: 'not_enabled' };
@@ -160,6 +169,8 @@ export class IssuedRecoveryCodeService {
         throw new NotFoundException();
       case 'target_is_platform_admin':
         throw new ConflictException(via === 'ceo' ? NOT_AVAILABLE_FOR_ACCOUNT : REQUIRES_SECOND_ADMIN);
+      case 'target_is_ceo':
+        throw new ConflictException(NOT_AVAILABLE_FOR_ACCOUNT);
       case 'not_enabled':
         throw new ConflictException(NOT_ENABLED);
       case 'issued':

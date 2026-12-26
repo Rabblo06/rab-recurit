@@ -104,6 +104,7 @@ describeIfDb('PR 4: two-factor switch and issued recovery codes (integration)', 
       const res = await http().patch('/rest/v1/workspace/security/two-factor').set('Authorization', `Bearer ${managerToken}`).send({ twoFactorRequired: true });
       expect(res.status).toBe(403);
       expect(res.body.code).toBe('FORBIDDEN');
+      expect(res.body.message).toMatch(/Only the CEO/);
     });
 
     it('ABUSE: an organisationId in the body is a 400, never a target', async () => {
@@ -136,6 +137,7 @@ describeIfDb('PR 4: two-factor switch and issued recovery codes (integration)', 
     it('ABUSE: a Manager with role.manage (not the CEO) gets 403', async () => {
       const res = await issue(managerToken, ceoA.userId);
       expect(res.status).toBe(403);
+      expect(res.body).toMatchObject({ code: 'FORBIDDEN', message: expect.stringMatching(/Only the CEO/) });
     });
 
     it('ABUSE: a CEO targeting another organisation’s member gets 404, not 403', async () => {

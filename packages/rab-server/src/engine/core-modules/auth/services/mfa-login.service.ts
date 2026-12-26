@@ -1,13 +1,15 @@
-import { ConflictException, ForbiddenException, Injectable, Logger, UnauthorizedException } from '@nestjs/common';
+import { ConflictException, ForbiddenException, HttpException, Injectable, Logger, UnauthorizedException } from '@nestjs/common';
 import QRCode from 'qrcode';
 
 import { AuditAction, AuditService } from '../../audit/audit.service';
 import { EnvironmentService } from '../../environment/environment.service';
+import { PlatformAdminService } from '../../platform-admin/platform-admin.service';
 import { AuthContext } from '../../tenant/auth-context.interface';
 import { TenantContextService } from '../../tenant/tenant-context.service';
 import { capabilityForSecondFactor, clientCannotFinishSecondFactor, clientUpdateRequiredBody } from '../constants/client-capabilities';
 import { hashIssuedRecoveryCode, normaliseRecoveryCode } from '../mfa/recovery-codes';
 import { base32Encode, formatManualKey, totpProvisioningUri } from '../mfa/totp';
+import { isOrganisationCeoTx } from '../two-factor/organisation-ceo';
 import { IssuedRecoveryCodeStore } from '../two-factor/two-factor-stores';
 import { AuthService, LoginResult, RequestMeta } from './auth.service';
 import { LoginSecondFactorPolicyService } from './login-second-factor-policy.service';
@@ -43,7 +45,7 @@ const CODE_INVALID_MESSAGE = 'That code didn’t work. Check your authenticator 
 const codeInvalid = (attemptsRemaining: number) => ({ code: 'MFA_CODE_INVALID', state: 'invalid_code', message: CODE_INVALID_MESSAGE, attemptsRemaining }) as const;
 /** PR 4: thrown INSIDE the redeem transaction so it rolls back with the issued code still unused. */
 class IssuedCodeRedeemAborted extends Error {
-  constructor(readonly reason: 'client_update_required' | 'invalid', readonly organisationRequiresTwoFactor = false) {
+  constructor(readonly reason: 'client_update_required' | 'invalid' | 'stale', readonly organisationRequiresTwoFactor = false) {
     super(`issued recovery code redeem aborted: ${reason}`);
   }
 }
@@ -82,6 +84,7 @@ export class MfaLoginService {
     private readonly notices: MfaSecurityNoticeService,
     private readonly issuedCodes: IssuedRecoveryCodeStore,
     private readonly policy: LoginSecondFactorPolicyService,
+    private readonly platformAdmin: PlatformAdminService,
   ) {}
 
   async verifyChallenge(token: unknown, code: unknown, mobile: boolean, meta: RequestMeta): Promise<LoginResult> {
@@ -130,6 +133,8 @@ export class MfaLoginService {
     const enrolledOutcome = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       const enrolled = await this.factors.confirmEnrolment(manager, login.userId, code);
       if (!enrolled) return null;
+      // #512 review L1: enrolling again revokes every issued code still live (none should be; belt and braces).
+      await this.issuedCodes.revokeAllForUser(manager, login.userId);
       await this.audit.record(manager, ctx, AuditAction.MFA_ENABLED, { targetUserId: login.userId, metadata: { during: 'sign_in', recoveryCodes: enrolled.length } });
       // Account security step 1 (P7): the account is told its factor was turned on (no secret or code in the email).
       return { enrolled, notice: await this.notices.enqueue(manager, login.organisationId, login.userId, 'enabled') };
@@ -183,6 +188,21 @@ export class MfaLoginService {
       outcome = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
         const found = await this.issuedCodes.findRedeemable(manager, login.userId, hashIssuedRecoveryCode(normalised));
         if (!found) return null;
+        // #512 review H1: the challenge is bound to the account's security version when it was issued. A password reset,
+        // revocation or MFA change since then kills it here too (the TOTP path gets this from completeChallengedLogin,
+        // which this path cannot rely on because it moves the version itself). Row-locked, so nothing changes it meanwhile.
+        const [account] = await manager.query<Array<{ security_version: string | number; status: string }>>(
+          'SELECT security_version, status FROM core."user" WHERE id = $1 AND deleted_at IS NULL FOR NO KEY UPDATE',
+          [login.userId],
+        );
+        if (!account || Number(account.security_version) !== login.securityVersion) throw new IssuedCodeRedeemAborted('stale');
+        // #512 review M1 (part): an account that could not finish signing in anyway keeps its factor and its code.
+        if (account.status !== 'active' && account.status !== 'invited') throw new IssuedCodeRedeemAborted('stale');
+        // #512 review L1: the issuer must STILL be allowed to issue it (this organisation's CEO, or a live platform admin),
+        // and the member must not have become a platform administrator since (H76). Otherwise the code is dead.
+        const issuerStillAllowed =
+          (await this.platformAdmin.isPlatformAdminTx(manager, { userId: found.issuedBy })) || (await isOrganisationCeoTx(manager, found.issuedBy, login.organisationId));
+        if (!issuerStillAllowed || (await this.platformAdmin.isPlatformAdminTx(manager, { userId: login.userId }))) throw new IssuedCodeRedeemAborted('invalid');
         const { organisationRequiresTwoFactor, enrolmentCouldFollow } = await this.policy.enrolmentCouldFollowFactorRemoval(manager, login.organisationId);
         if (enrolmentCouldFollow && clientCannotFinishSecondFactor('enroll', mobileTransport, meta.clientCapabilities)) {
           throw new IssuedCodeRedeemAborted('client_update_required', organisationRequiresTwoFactor);
@@ -203,6 +223,7 @@ export class MfaLoginService {
     } catch (error) {
       if (!(error instanceof IssuedCodeRedeemAborted)) throw error;
       if (error.reason === 'invalid') return null;
+      if (error.reason === 'stale') throw new UnauthorizedException(CHALLENGE_GONE);
       await this.tenantContext.runInTenantContext(ctx, (manager) =>
         this.audit.record(manager, ctx, AuditAction.MFA_CLIENT_UPDATE_REQUIRED, {
           targetUserId: login.userId,
@@ -220,11 +241,26 @@ export class MfaLoginService {
    * After an issued code turned the factor off: consume the challenge, then run the sign-in convergence point again with
    * the NEW security version and the second-factor gate ON (200 with a session, or 409 `enroll` with a fresh challenge
    * when the organisation requires two-factor). Every answer carries `twoFactorTurnedOff: true`, also when the challenge
-   * was lost meanwhile — two-factor is never removed silently.
+   * was lost meanwhile or a later gate (organisation suspended, sign-in method off, application access, workspace host)
+   * refuses the sign-in — two-factor is never removed silently (#512 review M1: such a refusal is decorated, not hidden).
    */
   private async finishAfterFactorRemoved(token: string, login: PendingLogin, securityVersion: number, meta: RequestMeta): Promise<LoginResult> {
-    if (!(await this.challenges.consume(token))) throw new UnauthorizedException({ ...CHALLENGE_GONE, twoFactorTurnedOff: true });
-    return this.authService.completeChallengedLogin({ ...login, securityVersion }, meta, { afterFactorRemoved: true });
+    let consumed: boolean;
+    try {
+      consumed = await this.challenges.consume(token);
+    } catch {
+      consumed = false; // Redis down after the commit: the factor IS off, so say so (the email is queued either way).
+    }
+    if (!consumed) throw new UnauthorizedException({ ...CHALLENGE_GONE, twoFactorTurnedOff: true });
+    try {
+      return await this.authService.completeChallengedLogin({ ...login, securityVersion }, meta, { afterFactorRemoved: true });
+    } catch (error) {
+      if (!(error instanceof HttpException)) throw error;
+      const response = error.getResponse();
+      if (typeof response === 'object' && response !== null && (response as { twoFactorTurnedOff?: unknown }).twoFactorTurnedOff === true) throw error;
+      const body = typeof response === 'string' ? { message: response } : (response as Record<string, unknown>);
+      throw new HttpException({ ...body, twoFactorTurnedOff: true }, error.getStatus());
+    }
   }
 
   private async admitted(token: unknown, mobile: boolean, requirement: PendingLogin['requirement']): Promise<{ login: PendingLogin; attempt: { attempt: number; maxAttempts: number } }> {

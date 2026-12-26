@@ -137,6 +137,8 @@ export class MfaManagementService {
     const outcome = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       const enrolled = await this.factors.confirmEnrolment(manager, ctx.userId, code);
       if (!enrolled) return null;
+      // #512 review L1: a code issued while the factor was off (or before a reset) never outlives a new enrolment.
+      await this.issuedCodes.revokeAllForUser(manager, ctx.userId);
       await this.audit.record(manager, ctx, AuditAction.MFA_ENABLED, { targetUserId: ctx.userId, metadata: { during: 'settings', recoveryCodes: enrolled.length, applicationTarget: ctx.applicationTarget ?? null } });
       await this.endOtherSessions(manager, ctx, 'mfa_enabled');
       const notice = await this.notices.enqueue(manager, ctx.organisationId!, ctx.userId, 'enabled');
