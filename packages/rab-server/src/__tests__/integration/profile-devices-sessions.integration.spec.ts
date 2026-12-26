@@ -248,7 +248,7 @@ describeIfDb('profile devices and active sessions (integration)', () => {
     }
   });
 
-  it('policy: issuance stores the documented lifetimes (manager web 180 d / 30 d; platform admin 24 h / 30 min) — not changed here', async () => {
+  it('policy: issuance stores the one documented lifetime for everyone, platform admins included (180 d / 30 d; owner row 7, like Twenty)', async () => {
     const org = await factory.createOrganisation('dev-policy');
     const manager = await factory.createInternalManager(org, { permissions: 'production' });
     const admin = await factory.createInternalManager(org, { permissions: 'production', platformAdmin: true });
@@ -256,7 +256,7 @@ describeIfDb('profile devices and active sessions (integration)', () => {
       `SELECT round(extract(epoch FROM absolute_expires_at - created_at) / 3600) AS abs_h, round(extract(epoch FROM idle_expires_at - created_at) / 60) AS idle_min
          FROM core.user_session WHERE id = $1`, [sid]))[0] as { abs_h: string; idle_min: string };
     expect(await hours((await webLogin(manager)).sid)).toEqual({ abs_h: String(180 * 24), idle_min: String(30 * 24 * 60) });
-    expect(await hours((await webLogin(admin)).sid)).toEqual({ abs_h: '24', idle_min: '30' });
+    expect(await hours((await webLogin(admin)).sid)).toEqual({ abs_h: String(180 * 24), idle_min: String(30 * 24 * 60) });
   });
 
   it('CF-02. an administrator inspecting an account cannot revoke that person\'s sessions', async () => {

@@ -454,8 +454,8 @@ describeIfDb('auth abuse cases (integration)', () => {
   });
 
   // ---------------------------------------------------------------------------------------------- P0.3 (FULL-ARCHITECTURE-UPGRADE-PLAN.md §8.2)
-  describe('platform admin session lifetime — target spoofing cannot gain the 90-day mobile policy', () => {
-    it('a platform admin with NO manager-tier role still gets the 24h policy on a mobile target', async () => {
+  describe('platform admin session lifetime — the target cannot change the session class', () => {
+    it('a platform admin with NO manager-tier role on a mobile target gets the one policy (180 d), like every session', async () => {
       const email = `platform-admin-${randomUUID()}@example.test`;
       const passwordHash = await passwordHashing.hash(password);
       const userResult = await adminDataSource.manager.insert(User, {
@@ -478,8 +478,10 @@ describeIfDb('auth abuse cases (integration)', () => {
 
       expect(login.status).toBe(200);
       const ttlMs = new Date(login.body.sessionExpiresAt).getTime() - Date.now();
-      expect(ttlMs).toBeLessThanOrEqual(24 * 60 * 60 * 1000 + 5000); // 24h + a few seconds' test-runtime slack
-      expect(ttlMs).toBeLessThan(89 * 24 * 60 * 60 * 1000); // nowhere close to the 90-day mobile-worker policy
+      // Owner decision 2026-12-26 (row 7, "for everyone, admins included", like Twenty): one policy, 180 days absolute,
+      // whatever the target or the admin flag, so a mobile target cannot change a platform admin's session class.
+      expect(ttlMs).toBeLessThanOrEqual(180 * 24 * 60 * 60 * 1000 + 5000);
+      expect(ttlMs).toBeGreaterThan(179 * 24 * 60 * 60 * 1000);
     });
   });
 

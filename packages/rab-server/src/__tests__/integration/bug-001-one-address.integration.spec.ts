@@ -291,21 +291,21 @@ describeIfDb('BUG-001 — one address: the API behind the edge Worker (integrati
       expect((await meViaEdge(labelA, expired)).status).toBe(401);
     });
 
-    it('a platform admin session issued through the edge carries the strict policy (30 min idle, 24 h absolute) and closes after 30 idle minutes', async () => {
+    it('a platform admin session issued through the edge carries the one policy (30 d idle, 180 d absolute; owner row 7) and closes once its idle deadline passes', async () => {
       const { cookie, sid } = await edgeSession(pa, labelP);
       const [row] = await owner.query(
         `SELECT extract(epoch FROM idle_expires_at - now())::float AS idle_s, extract(epoch FROM absolute_expires_at - created_at)::float AS absolute_s FROM core.user_session WHERE id = $1`,
         [sid],
       );
-      expect(row.idle_s).toBeGreaterThan(25 * 60);
-      expect(row.idle_s).toBeLessThanOrEqual(30 * 60 + 5);
-      expect(Math.abs(row.absolute_s - 24 * 3600)).toBeLessThan(60);
-      // The same row a manager_web manager gets is 30 days idle / 180 days absolute: the policy really differs.
+      expect(row.idle_s).toBeGreaterThan(30 * 24 * 3600 - 300);
+      expect(row.idle_s).toBeLessThanOrEqual(30 * 24 * 3600 + 5);
+      expect(Math.abs(row.absolute_s - 180 * 24 * 3600)).toBeLessThan(60);
+      // The same row a manager_web manager gets: one policy for every session.
       const manager = await edgeSession(b, labelB);
       const [m] = await owner.query(`SELECT extract(epoch FROM absolute_expires_at - created_at)::float AS absolute_s FROM core.user_session WHERE id = $1`, [manager.sid]);
-      expect(m.absolute_s).toBeGreaterThan(179 * 24 * 3600);
-      // 31 minutes without activity: the platform admin session is over.
-      await owner.query(`UPDATE core.user_session SET last_seen_at = now() - interval '31 minutes', idle_expires_at = now() - interval '1 minute' WHERE id = $1`, [sid]);
+      expect(Math.abs(m.absolute_s - row.absolute_s)).toBeLessThan(60);
+      // Its idle deadline passed (fixture): the platform admin session is over.
+      await owner.query(`UPDATE core.user_session SET last_seen_at = now() - interval '31 days', idle_expires_at = now() - interval '1 minute' WHERE id = $1`, [sid]);
       expect((await meViaEdge(labelP, cookie)).status).toBe(401);
     });
   });

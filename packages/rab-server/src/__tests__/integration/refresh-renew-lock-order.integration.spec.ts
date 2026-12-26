@@ -157,8 +157,9 @@ describeIfDb('refresh renew: one lock order with every revoke path; database clo
 
   it('admin MFA reset racing a refresh: no 40P01, the reset commits, the next refresh is 401', async () => {
     const { target, token, familyId } = await freshTarget('mfareset');
-    // An enrolled factor (fixture: the state the reset checks; the secret itself is never read by the reset).
-    await owner.query(`UPDATE core."user" SET totp_enabled = true, totp_secret_encrypted = 'fixture-not-a-secret', mfa_enabled_at = now() WHERE id = $1`, [target.userId]);
+    // An enrolled factor (fixture: the state the reset checks; the secret itself is never read by the reset). The value is a
+    // shape-only RAB2 envelope (magic, a one-byte kid, zero IV/tag) so user_totp_secret_envelope_check accepts it.
+    await owner.query(`UPDATE core."user" SET totp_enabled = true, totp_secret_encrypted = decode('52414232016b' || repeat('00', 28), 'hex'), mfa_enabled_at = now() WHERE id = $1`, [target.userId]);
     const actor = await factory.signedInContext(admin);
     const { waiting, renewOutcome, revokeOutcome } = await interleave(target, token, () => mfa.adminReset(actor, target.userId, { reason: 'lock-order race test' }));
     expect(waiting).toBeGreaterThan(0);
