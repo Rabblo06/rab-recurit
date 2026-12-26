@@ -377,8 +377,10 @@ void main() {
       delays.add(s.service.lastDelay!);
       await tester.pump(s.service.lastDelay!);
     }
+    // R3: the server ended each stream cleanly, so the FIRST retry is full
+    // jitter over 0–10 s (random 0 → 0); later ones keep the 1 s ×2 steps.
     expect(delays, [
-      const Duration(milliseconds: 500),
+      Duration.zero,
       const Duration(seconds: 1),
       const Duration(seconds: 2),
       const Duration(seconds: 4),
@@ -390,7 +392,8 @@ void main() {
     }
     await server.drop();
     await tester.pump();
-    expect(s.service.lastDelay, const Duration(milliseconds: 500));
+    expect(s.service.lastDelay, Duration.zero, reason: 'a first retry again');
+    expect(s.service.attempt, 1);
   });
 
   _rt('a reconnect after a drop reconciles; the first connect does not', (
@@ -534,6 +537,247 @@ void main() {
     expect(server.readsOf('/notifications/unread-count'), greaterThan(before));
   });
 
+  group('R3 client follow-up', () {
+    for (final r in [0.0, 0.5, 0.999]) {
+      _rt('a clean end of stream: the first retry is full jitter over 0–10 s '
+          '(random $r)', (tester) async {
+        final server = _Server();
+        final s = await start(tester, server, random: r);
+        await server.drop();
+        await tester.pump();
+        final expected = Duration(microseconds: (10e6 * r).round());
+        expect(s.service.lastDelay, expected);
+        expect(
+          s.service.lastDelay!,
+          lessThan(const Duration(seconds: 10)),
+        );
+        if (expected > Duration.zero) {
+          await tester.pump(expected - const Duration(milliseconds: 1));
+          expect(server.streams, 1);
+        }
+        await tester.pump(const Duration(milliseconds: 2));
+        expect(server.streams, 2);
+      });
+    }
+
+    for (final status in [500, 502, 503, 504]) {
+      _rt('a $status without Retry-After gets the 0–10 s first retry, then the '
+          'existing backoff', (tester) async {
+        final server = _Server()..statuses.addAll([status, status]);
+        final s = await start(tester, server, random: .3);
+        expect(s.service.lastDelay, const Duration(seconds: 3));
+        await tester.pump(const Duration(seconds: 3));
+        expect(server.streams, 2);
+        // 2 s × (0.5 + 0.15) = 1.3 s
+        expect(s.service.lastDelay, const Duration(milliseconds: 1300));
+      });
+    }
+
+    _rt('a network error keeps the 0.5–1 s first retry', (tester) async {
+      final server = _Server();
+      final s = await start(tester, server, random: .5);
+      server.live!.addError(Exception('connection reset'));
+      await tester.pump();
+      expect(s.service.lastDelay, const Duration(milliseconds: 750));
+    });
+
+    _rt('503 + Retry-After: 5 waits 5 s plus up to 20 %, then connects', (
+      tester,
+    ) async {
+      final server = _Server()
+        ..statuses.add(503)
+        ..retryAfter[503] = '5';
+      final s = await start(tester, server, random: .5);
+      expect(s.service.lastDelay, const Duration(milliseconds: 5500));
+      expect(s.service.status, RealtimeConnectionStatus.reconnecting);
+      await tester.pump(const Duration(milliseconds: 5499));
+      expect(server.streams, 1);
+      await tester.pump(const Duration(milliseconds: 2));
+      expect(server.streams, 2);
+      expect(s.service.status, RealtimeConnectionStatus.connected);
+    });
+
+    for (final r in [0.0, 0.999999]) {
+      _rt('the 503 wait stays inside [Retry-After, Retry-After × 1.2] '
+          '(random $r)', (tester) async {
+        final server = _Server()
+          ..statuses.add(503)
+          ..retryAfter[503] = '5';
+        final s = await start(tester, server, random: r);
+        expect(
+          s.service.lastDelay!,
+          greaterThanOrEqualTo(const Duration(seconds: 5)),
+        );
+        expect(
+          s.service.lastDelay!,
+          lessThanOrEqualTo(const Duration(seconds: 6)),
+        );
+      });
+    }
+
+    _rt('every Retry-After is clamped to 1 s … 5 min', (tester) async {
+      final server = _Server()
+        ..statuses.add(503)
+        ..retryAfter[503] = '86400';
+      final s = await start(tester, server);
+      expect(s.service.lastDelay, const Duration(minutes: 5));
+    });
+
+    _rt('repeated 503s keep backing off (never shorter than the backoff '
+        'reached)', (tester) async {
+      final server = _Server()
+        ..statuses.addAll(List.filled(8, 503))
+        ..retryAfter[503] = '5';
+      final s = await start(tester, server, random: .999999);
+      final delays = <Duration>[];
+      for (var i = 0; i < 7; i++) {
+        delays.add(s.service.lastDelay!);
+        await tester.pump(s.service.lastDelay!);
+      }
+      expect(delays.every((d) => d >= const Duration(seconds: 5)), isTrue);
+      expect(delays.last, greaterThan(const Duration(seconds: 29)));
+    });
+
+    _rt('`: reconnect` is a planned close: never an event or an error, and it '
+        'does not grow the backoff', (tester) async {
+      final server = _Server()..statuses.addAll([502, 502]);
+      final s = await start(tester, server, random: .5);
+      // 502 → 5 s; 502 → 1.5 s; then a live stream at attempt 2.
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pump(const Duration(milliseconds: 1500));
+      expect(s.service.status, RealtimeConnectionStatus.connected);
+      expect(s.service.attempt, 2);
+      server.push(': connected\n\n');
+      await tester.pump(const Duration(seconds: 20));
+      server.push(': keepalive\n\n');
+      await tester.pump(const Duration(seconds: 10)); // up 30 s ≥ one keepalive
+      server.reads.clear();
+      server.push(': reconnect\n\n');
+      await server.drop();
+      await tester.pump();
+      expect(s.service.status, RealtimeConnectionStatus.reconnecting);
+      expect(s.service.attempt, 1, reason: 'the backoff started over');
+      expect(s.service.lastDelay, const Duration(seconds: 5));
+      await tester.pump(const Duration(milliseconds: 600)); // past the coalesce
+      expect(server.reads, isEmpty, reason: 'a comment is never an event');
+    });
+
+    _rt('a reset right after `: reconnect` is still the planned close', (
+      tester,
+    ) async {
+      final server = _Server()..statuses.add(502);
+      final s = await start(tester, server, random: .5);
+      await tester.pump(const Duration(seconds: 5)); // live, attempt 1
+      await tester.pump(const Duration(seconds: 20));
+      server.push(': keepalive\n\n');
+      await tester.pump(const Duration(seconds: 10));
+      server.push(': reconnect\n\n');
+      await tester.pump();
+      server.live!.addError(Exception('connection reset'));
+      await tester.pump();
+      expect(s.service.attempt, 1);
+      expect(s.service.lastDelay, const Duration(seconds: 5), reason: '0–10 s');
+    });
+
+    _rt('a silent stream after `: reconnect` (its end lost) is still the '
+        'planned close when the watchdog drops it', (tester) async {
+      final server = _Server()..statuses.add(502);
+      final s = await start(tester, server, random: .5);
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pump(const Duration(seconds: 20));
+      server.push(': keepalive\n\n');
+      await tester.pump(const Duration(seconds: 10));
+      server.push(': reconnect\n\n');
+      await tester.pump(const Duration(seconds: 51)); // the watchdog
+      expect(s.service.attempt, 1);
+      expect(s.service.lastDelay, const Duration(seconds: 5));
+    });
+
+    _rt('the watchdog is a network drop: 0.5–1 s first retry', (tester) async {
+      final server = _Server();
+      final s = await start(tester, server, random: .5);
+      await tester.pump(const Duration(seconds: 51));
+      expect(s.service.lastDelay, const Duration(milliseconds: 750));
+    });
+
+    _rt('a drop inside the reconcile window: no reconcile then, one on the '
+        'next connect', (tester) async {
+      final server = _Server();
+      await start(tester, server, random: .75);
+      await server.drop();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 7500));
+      await tester.pump();
+      expect(server.streams, 2);
+      await tester.pump(const Duration(milliseconds: 500)); // inside 1.5 s
+      await server.drop();
+      await tester.pump(const Duration(seconds: 2));
+      expect(server.readsOf('/offers/mine'), 0, reason: 'dropped before it ran');
+      await tester.pump(const Duration(seconds: 8)); // reconnected (2nd retry)
+      await tester.pump(const Duration(seconds: 2));
+      expect(server.readsOf('/offers/mine'), 1);
+    });
+
+    _rt('background inside the reconcile window: no reads afterwards', (
+      tester,
+    ) async {
+      final server = _Server();
+      await start(tester, server, random: .75);
+      await server.drop();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 7500));
+      await tester.pump();
+      lifecycle(tester, toBackground);
+      await tester.pump(const Duration(seconds: 5));
+      expect(server.readsOf('/offers/mine'), 0);
+    });
+
+    _rt('a `: reconnect` on a stream that did not hold one keepalive still '
+        'backs off', (tester) async {
+      final server = _Server()..statuses.add(502);
+      final s = await start(tester, server, random: .5);
+      await tester.pump(const Duration(seconds: 5));
+      expect(s.service.status, RealtimeConnectionStatus.connected);
+      server.push(': reconnect\n\n');
+      await server.drop();
+      await tester.pump();
+      expect(s.service.attempt, 2);
+    });
+
+    _rt('a planned close never weakens sign-out: a refused reconnect stops', (
+      tester,
+    ) async {
+      final server = _Server();
+      final s = await start(tester, server);
+      await tester.pump(const Duration(seconds: 30));
+      server
+        ..statuses.addAll([401, 401])
+        ..refuseAuthMeFrom = server.authMeCalls + 1;
+      server.push(': reconnect\n\n');
+      await server.drop();
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 10));
+      expect(s.service.status, RealtimeConnectionStatus.stopped);
+      final streams = server.streams;
+      await tester.pump(const Duration(minutes: 30));
+      expect(server.streams, streams, reason: 'signed out stays signed out');
+    });
+
+    _rt('the reconnect reconcile is jittered over 0–2 s', (tester) async {
+      final server = _Server();
+      await start(tester, server, random: .75);
+      await server.drop();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 7500)); // 0.75 × 10 s
+      await tester.pump();
+      expect(server.streams, 2);
+      await tester.pump(const Duration(milliseconds: 1400)); // 0.75 × 2 s
+      expect(server.readsOf('/offers/mine'), 0, reason: 'not before the jitter');
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(server.readsOf('/offers/mine'), 1);
+    });
+  });
+
   _rt('a resume while already connected never opens a second stream', (
     tester,
   ) async {
@@ -659,9 +903,10 @@ void main() {
     );
     server.statuses.add(204);
     await server.drop();
-    await tester.pump(const Duration(seconds: 1));
+    // R3: the first retry after the server ended the stream is 0–10 s.
+    await tester.pump(const Duration(seconds: 10));
     expect(realtime.status, RealtimeConnectionStatus.disabled);
-    await tester.pump(const Duration(seconds: 37));
+    await tester.pump(const Duration(seconds: 28));
     expect(timed(), 1, reason: 'reverted to 30 s ±20 %');
     await tester.pumpWidget(const SizedBox());
   });

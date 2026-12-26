@@ -271,7 +271,7 @@
         ]
       },
       {
-        "suite": "worker-scan-adapters, worker-runtime-cutover, ai-worker, realtime-push-gating, workspace-provisioning-health, manager-confirmation-timeout-correctness K2, offer-lifecycle-correctness L34/35, report-worker-concurrency PRE-01, scan-lock, realtime-outbox-publisher #19, provisioning-drafts",
+        "suite": "worker-scan-adapters, worker-runtime-cutover, ai-worker, realtime-push-gating, workspace-setup-health, manager-confirmation-timeout-correctness K2, offer-lifecycle-correctness L34/35, report-worker-concurrency PRE-01, scan-lock, realtime-outbox-publisher #19, provisioning-drafts",
         "class": "I",
         "classification": [
           "BC-02"
@@ -519,7 +519,7 @@
         "kept": "schema role crewflow_app 42501; runtime calls rolled back"
       },
       {
-        "suite": "workspace-provisioning-health (stuck-workspace alert) and the other deferral users (provisioning-drafts, server-path-provisioning-api)",
+        "suite": "workspace-setup-health (stuck-workspace alert) and the other deferral users (provisioning-drafts, server-path-provisioning-api)",
         "class": "HARNESS GAP",
         "classification": [
           "routed to Agent 2: the deferral seam REVOKE EXECUTE ON core.provision_workspace FROM crewflow_app is a no-op under the one login (it inherits the owner), so the workspace provisions at once and is never CREATING"

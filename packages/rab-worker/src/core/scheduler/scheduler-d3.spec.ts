@@ -42,7 +42,7 @@ describe('D3.2 disabled scans are not scheduled', () => {
 
 describe('D3.3 daily scans: firstRunAfterInterval', () => {
   it('exactly the three daily housekeeping scans opt in (storage cleanup, provisioning health, daily retention)', () => {
-    expect(SCAN_JOBS.filter((d) => d.firstRunAfterInterval).map((d) => d.jobName)).toEqual(['storage-cleanup', 'workspace-provisioning-health', 'daily-retention']);
+    expect(SCAN_JOBS.filter((d) => d.firstRunAfterInterval).map((d) => d.jobName)).toEqual(['storage-cleanup', 'workspace-setup-health', 'daily-retention']);
   });
 
   it('first-run delay from the persisted stamp: due time left, clamped to [0, interval]; no/invalid stamp → one interval', () => {

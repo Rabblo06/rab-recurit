@@ -18,14 +18,14 @@ import { DataSource } from 'typeorm';
 import { AppModule } from '@rab/server/app.module';
 import { PasswordHashingService } from '@rab/server/engine/core-modules/auth/services/password-hashing.service';
 import { TenantContextService } from '@rab/server/engine/core-modules/tenant/tenant-context.service';
-import { runWorkspaceProvisioningHealthCycle } from '../../queues/rab-maintenance/workspace-provisioning-health.job';
+import { runWorkspaceSetupHealthCycle } from '../../queues/rab-maintenance/workspace-setup-health.job';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { TestIdentityFactory } from './helpers/test-identities';
 import { withServerProvisioningDeferred } from '@rab/server/modules/manager-workspace/services/workspace-provisioning-test-seam';
 
 jest.setTimeout(180_000);
 
-describe('Worker: workspace provisioning health (counts-only definer, runtime role)', () => {
+describe('Worker: workspace setup health (counts-only definer, runtime role)', () => {
   let app: INestApplication;
   let runtime: DataSource;
   let admin: DataSource;
@@ -69,7 +69,7 @@ describe('Worker: workspace provisioning health (counts-only definer, runtime ro
     await admin.query(`UPDATE core.manager_workspace SET created_at = now() - interval '30 minutes' WHERE id = $1`, [stale]);
     const warn = jest.fn();
     const captureMessage = jest.fn();
-    const result = await runWorkspaceProvisioningHealthCycle(runtime, { warn, captureMessage });
+    const result = await runWorkspaceSetupHealthCycle(runtime, { warn, captureMessage });
     expect(result.creatingOver10Min).toBeGreaterThanOrEqual(1);
     expect(result.alerted).toBe(true);
     expect(warn).toHaveBeenCalledTimes(1);
@@ -78,11 +78,11 @@ describe('Worker: workspace provisioning health (counts-only definer, runtime ro
   });
 
   it('a FAILED workspace is counted, a fresh CREATING one is not; the runtime role alone sees no workspace row', async () => {
-    const before = await runWorkspaceProvisioningHealthCycle(runtime, { warn: () => undefined, captureMessage: null });
+    const before = await runWorkspaceSetupHealthCycle(runtime, { warn: () => undefined, captureMessage: null });
     const failed = await createWorkspace(true);
     await admin.query(`UPDATE core.manager_workspace SET schema_status = 'FAILED' WHERE id = $1`, [failed]);
     await createWorkspace(true); // fresh CREATING: never counted
-    const after = await runWorkspaceProvisioningHealthCycle(runtime, { warn: () => undefined, captureMessage: null });
+    const after = await runWorkspaceSetupHealthCycle(runtime, { warn: () => undefined, captureMessage: null });
     expect(after.failed - before.failed).toBe(1);
     expect(after.creatingOver10Min - before.creatingOver10Min).toBe(0);
     const [{ n }] = await runtime.query(`SELECT count(*)::int AS n FROM core.manager_workspace`);

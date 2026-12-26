@@ -923,7 +923,7 @@ describeIfDb('C3 HWS cutover copy path (option A′)', () => {
     }
     // Part C4: there is no HWS-off process any more; setting the retired switch at all (any value) refuses to start every
     // process before it connects (never-in-runtime-env.ts; its own spec covers every process and value).
-    for (const processName of ['api', 'worker', 'provisioner'] as const) expect(runtimeEnvRefusal({ HWS_RUNTIME_ENABLED: 'false' }, processName)?.name).toBe('HWS_RUNTIME_ENABLED');
+    for (const processName of ['api', 'worker'] as const) expect(runtimeEnvRefusal({ HWS_RUNTIME_ENABLED: 'false' }, processName)?.name).toBe('HWS_RUNTIME_ENABLED');
   });
 
   it('review L-2: the runtime login and crewflow_app cannot write the cutover state; a forged audit row does not make W verified', async () => {

@@ -175,20 +175,21 @@ class _ShiftReportScreenState extends State<ShiftReportScreen> {
       _loading = true;
       _error = null;
     });
+    final provider = context.read<VenueManagerProvider>();
     try {
-      final r = await context.read<VenueManagerProvider>().loadReport(
-        widget.shiftId,
-      );
+      final r = await provider.loadReport(widget.shiftId);
       if (mounted) setState(() => _report = r);
     } catch (e) {
-      if (mounted) {
-        setState(
-          () => _error = userMessageFor(
-            e,
-            fallback: 'Could not load this report.',
-          ),
-        );
+      // BUG-022: a 403 clears every Venue Manager list and closes this screen.
+      if (provider.permissionLost(e)) {
+        if (mounted) setState(() => _report = null);
+        return;
       }
+      if (!mounted) return;
+      setState(
+        () =>
+            _error = userMessageFor(e, fallback: 'Could not load this report.'),
+      );
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -216,10 +217,13 @@ class _ShiftReportScreenState extends State<ShiftReportScreen> {
   }
 
   Future<void> _push(Widget page) async {
+    final provider = context.read<VenueManagerProvider>();
+    final losses = provider.permissionLosses;
     await Navigator.of(
       context,
     ).push(MaterialPageRoute<void>(builder: (_) => page));
-    if (mounted) await _load();
+    // BUG-022: closed by a 403 → no re-read behind the denial.
+    if (mounted && provider.permissionLosses == losses) await _load();
   }
 
   @override

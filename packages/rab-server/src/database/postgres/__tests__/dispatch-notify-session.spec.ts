@@ -25,7 +25,7 @@ describe('crewflow.dispatch_notify session setting (E-1)', () => {
     for (const mode of [undefined, '', 'poll']) expect(options(role, mode)).not.toContain('crewflow.dispatch_notify');
   });
 
-  it.each(['provisioner', 'cli', 'migrate'] as const)('%s never sets it, whatever the mode', (role) => {
+  it.each(['cli', 'migrate'] as const)('%s never sets it, whatever the mode', (role) => {
     expect(options(role, 'event')).not.toContain('crewflow.dispatch_notify');
   });
 
