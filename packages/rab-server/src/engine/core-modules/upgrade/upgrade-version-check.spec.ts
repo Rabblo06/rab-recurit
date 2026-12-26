@@ -1,5 +1,5 @@
 import type { LedgerAttribution } from '../../../database/typeorm/scripts/migrate/owner-login/release-floor';
-import { decideUpgradeStart, UpgradeStartFacts, UpgradeVersionTooOldError } from './upgrade-version-check';
+import { decideUpgradeStart, UpgradeStartFacts, UpgradeVersionTooOldError, versionsToCheck } from './upgrade-version-check';
 import { AppVersionError } from './upgrade-version';
 
 // The 0.6.0 adoption rules, pinned to the previous-versions list 0.6.0 shipped with (release 0.7.0 appended 0.6.0 to
@@ -72,5 +72,47 @@ describe('decideUpgradeStart (Twenty run-instance-commands.command.ts:124-168)',
   it('refuses (config) when the code version was not bumped past the last published version', () => {
     expect(() => decideUpgradeStart(base({ codeVersion: '0.5.0' }))).toThrow(AppVersionError);
     expect(() => decideUpgradeStart(base({ codeVersion: '0.1.0' }))).toThrow(AppVersionError);
+  });
+
+  describe('H83: 0.8.0 on a database that completed 0.6.0 (0.7.0 never published)', () => {
+    const at080 = (over: Partial<UpgradeStartFacts> = {}) =>
+      decideUpgradeStart(base({ codeVersion: '0.8.0', previousVersions: ['0.4.0', '0.5.0', '0.6.0', '0.7.0'], upgradeFrom: { '0.8.0': ['0.6.0'] }, unpublishedMinorReleases: ['0.7.0'], ...over }));
+
+    it('the caller reads 0.7.0 completeness too (the skipped minor)', () => {
+      expect(versionsToCheck('0.8.0', ['0.4.0', '0.5.0', '0.6.0', '0.7.0'], { '0.8.0': ['0.6.0'] }, ['0.7.0'])).toEqual(['0.6.0', '0.7.0', '0.8.0']);
+      expect(versionsToCheck('0.8.0')).toEqual(['0.6.0', '0.7.0', '0.8.0']);
+      // A history where 0.7.0 was published lists nothing extra (and 0.8.0 from 0.6.0 is then refused).
+      expect(versionsToCheck('0.8.0', ['0.4.0', '0.5.0', '0.6.0', '0.7.0'], { '0.8.0': ['0.7.0'] })).toEqual(['0.7.0', '0.8.0']);
+    });
+
+    it('0.6.0 complete, 0.7.0 not: continue from 0.6.0 with skipped [0.7.0] (the phased start)', () => {
+      expect(at080({ complete: { '0.6.0': true } })).toMatchObject({ kind: 'continue', from: '0.6.0', skipped: ['0.7.0'] });
+      // A resumed phased start (its own 0.7.0 rows, executed by 0.8.0): the same decision.
+      expect(at080({ complete: { '0.6.0': true, '0.7.0': false }, instanceRowVersions: ['0.6.0', '0.8.0'], codeVersionStarted: true })).toMatchObject({ skipped: ['0.7.0'] });
+    });
+
+    it('0.7.0 complete (a finished phased start, or a 0.7.0-complete database): an ordinary start, nothing skipped', () => {
+      const d = at080({ complete: { '0.6.0': true, '0.7.0': true } });
+      expect(d).toMatchObject({ kind: 'continue', from: '0.6.0' });
+      expect('skipped' in d).toBe(false);
+      expect(at080({ complete: { '0.6.0': true, '0.7.0': true }, instanceRowVersions: ['0.6.0', '0.7.0'] })).not.toHaveProperty('skipped');
+    });
+
+    it('a 0.7.0 row written by a 0.7.0 image while 0.7.0 is incomplete refuses 65 (no such database can exist), even with --force', () => {
+      for (const force of [false, true]) {
+        expect(() => at080({ complete: { '0.6.0': true }, instanceRowVersions: ['0.6.0', '0.7.0'], force })).toThrow(/rows executed by 0\.7\.0, a release that was never published/);
+      }
+    });
+
+    it('0.6.0 not complete: refused 65 as before (0.5.0 or nothing complete); --force is the forced (ordinary) start', () => {
+      expect(() => at080({ complete: { '0.5.0': true } })).toThrow(UpgradeVersionTooOldError);
+      expect(() => at080({ complete: {} })).toThrow(UpgradeVersionTooOldError);
+      expect(at080({ complete: {}, force: true }).kind).toBe('forced');
+    });
+
+    it('0.8.0 itself complete: continue, nothing skipped', () => {
+      expect(at080({ complete: { '0.8.0': true, '0.7.0': true } })).toMatchObject({ kind: 'continue', from: '0.8.0' });
+      expect(at080({ complete: { '0.8.0': true, '0.7.0': true } })).not.toHaveProperty('skipped');
+    });
   });
 });

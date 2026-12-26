@@ -36,8 +36,11 @@ import {
   CREWFLOW_PREVIOUS_VERSIONS,
   CREWFLOW_UPGRADE_FROM_VERSIONS,
   crossUpgradeSupportedVersions,
+  defaultUnpublishedMinorReleases,
   isPatchRelease,
+  isVersion as isVersionOf,
   minorReleaseOf,
+  skippedMinorReleases,
   UpgradeFromVersions,
   upgradeFromVersions,
 } from './upgrade-version';
@@ -79,12 +82,23 @@ export interface UpgradeStartFacts {
    * check), and every READY workspace has a logbook row. The patch then resumes the .0's incomplete steps.
    */
   minorReleaseResumable?: boolean;
+  /**
+   * H83: the minor releases never published (default: UNPUBLISHED_MINOR_RELEASES with the shipped upgrade-from lists, none
+   * with a caller's own). Their completeness is in `complete` too (versionsToCheck lists them).
+   */
+  unpublishedMinorReleases?: readonly string[];
+  /** H83: the versions that executed any instance row (instanceVersions). Only read when a skipped minor is incomplete. */
+  instanceRowVersions?: readonly string[];
 }
 
 export type UpgradeStartDecision =
   | { kind: 'fresh'; reason: string }
   | { kind: 'adopt'; initialName: string; initialVersion: string; reason: string }
-  | { kind: 'continue'; from: string; reason: string }
+  /**
+   * H83: `skipped` = the unpublished minor releases between `from` and the code that are NOT complete yet, oldest first. The
+   * start runs their steps itself, between its own migrations (upgrade-runner.ts phased start). Absent when there are none.
+   */
+  | { kind: 'continue'; from: string; reason: string; skipped?: string[] }
   | { kind: 'rollback'; newer: string[]; reason: string }
   | { kind: 'forced'; reason: string }
   | { kind: 'unchecked'; reason: string };
@@ -98,11 +112,14 @@ export function versionsToCheck(
   codeVersion: string,
   previous: readonly string[] = CREWFLOW_PREVIOUS_VERSIONS,
   upgradeFrom: UpgradeFromVersions = CREWFLOW_UPGRADE_FROM_VERSIONS,
+  unpublished: readonly string[] = defaultUnpublishedMinorReleases(upgradeFrom),
 ): string[] {
   assertPreviousVersions(previous);
-  const supported = crossUpgradeSupportedVersions(codeVersion, previous, upgradeFrom);
+  const supported = crossUpgradeSupportedVersions(codeVersion, previous, upgradeFrom, unpublished);
   const from = supported.filter((v) => v !== codeVersion);
-  return [...new Set([...from, ...from.filter((v) => isPatchRelease(v)).map((v) => minorReleaseOf(v)), codeVersion])];
+  // H83: the unpublished minors a start from an accepted older line runs itself (their completeness decides the phased start).
+  const skipped = from.flatMap((v) => skippedMinorReleases(codeVersion, v, previous, unpublished));
+  return [...new Set([...from, ...from.filter((v) => isPatchRelease(v)).map((v) => minorReleaseOf(v)), ...skipped, codeVersion])];
 }
 
 /**
@@ -131,7 +148,9 @@ export function decideUpgradeStart(f: UpgradeStartFacts): UpgradeStartDecision {
   }
   // Before any outcome (fresh and rollback included): a patch release whose minor .0 is not published, or a minor release
   // without a valid reviewed upgrade-from list, refuses (config, 64).
-  const from = upgradeFromVersions(f.codeVersion, previous, f.upgradeFrom ?? CREWFLOW_UPGRADE_FROM_VERSIONS);
+  const upgradeFrom = f.upgradeFrom ?? CREWFLOW_UPGRADE_FROM_VERSIONS;
+  const unpublished = f.unpublishedMinorReleases ?? defaultUnpublishedMinorReleases(upgradeFrom);
+  const from = upgradeFromVersions(f.codeVersion, previous, upgradeFrom, unpublished);
   if (f.newerVersions.length) {
     return { kind: 'rollback', newer: [...f.newerVersions], reason: `the logbook holds newer version(s) ${f.newerVersions.join(', ')} than this image (${f.codeVersion}): rollback, nothing recorded` };
   }
@@ -140,6 +159,26 @@ export function decideUpgradeStart(f: UpgradeStartFacts): UpgradeStartDecision {
   if (f.ledgerExists && f.hasInstanceRows) {
     const complete = effectiveComplete(f.codeVersion, f.complete);
     const done = [...from, f.codeVersion].find((v) => complete[v] === true);
+    if (done && done !== f.codeVersion) {
+      // H83: a database that completed a version on an older line skips the unpublished minors in between; the start runs
+      // the incomplete ones itself (phased). Only an earlier start of THIS line can have written their rows: a row executed
+      // by a skipped line's own version means a database such a release ran on, which cannot exist (none was published).
+      const skipped = skippedMinorReleases(f.codeVersion, done, previous, unpublished).filter((v) => complete[v] !== true);
+      if (skipped.length) {
+        const foreign = (f.instanceRowVersions ?? []).filter((v) => isVersionOf(v) && skipped.includes(minorReleaseOf(v)));
+        if (foreign.length) {
+          throw new UpgradeVersionTooOldError(
+            `the logbook holds rows executed by ${[...new Set(foreign)].join(', ')}, a release that was never published (UNPUBLISHED_MINOR_RELEASES), and ${skipped.join(', ')} is not complete: this history cannot be resumed by ${f.codeVersion}. Restore the upgrade logbook from the backup this database was upgraded with. Nothing was applied.`,
+          );
+        }
+        return {
+          kind: 'continue',
+          from: done,
+          skipped,
+          reason: `previous version ${done} is complete; ${f.codeVersion} runs the never-published ${skipped.join(', ')} first, between its own migrations (phased start)`,
+        };
+      }
+    }
     if (done) return { kind: 'continue', from: done, reason: done === f.codeVersion ? `${done} is already complete` : `previous version ${done} is complete` };
     if (f.codeVersionStarted) return { kind: 'continue', from: f.codeVersion, reason: `${f.codeVersion} was already started by an unforced run (past the previous-version check); retrying it` };
     if (isPatchRelease(f.codeVersion) && f.minorReleaseResumable === true) {
