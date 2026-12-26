@@ -16001,7 +16001,7 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   - the member must have two-factor on: 409 `MFA_NOT_ENABLED`;
   - no code: 403 `STEP_UP_MFA_REQUIRED`; a wrong, replayed or backup code: 403 `STEP_UP_MFA_INVALID`; an older server that still wants a session window: 403 `STEP_UP_REQUIRED` ("sign out and sign back in");
   - 10 issues per window per issuer: 429 `MFA_RECOVERY_ISSUE_RATE_LIMITED` with `Retry-After`;
-  - a member the CEO may not issue for (a platform admin, or the organisation's CEO): 409 `MFA_RECOVERY_NOT_AVAILABLE`. The dialog shows a fixed line ("can't be issued here. Contact platform support.") that never names the role and never says "Try again". `MFA_RECOVERY_REQUIRES_SECOND_ADMIN` maps to the same line.
+  - a member the CEO may not issue for (R.3: a non-admin issuing for an admin, or the organisation's CEO): 409 `MFA_RECOVERY_NOT_AVAILABLE`. The dialog shows a fixed line ("can't be issued here. Contact platform support.") that never names the role and never says "Try again". `MFA_RECOVERY_REQUIRES_SECOND_ADMIN` is no longer sent by the issue routes (#512 push 2), so it is no longer mapped.
   - 503 `MFA_RECOVERY_ISSUE_UNAVAILABLE` shows "Recovery codes aren't available yet.", never "Try again".
   - Each issue revokes the member's earlier unused code (server side), and the issued view says "Any earlier code stops working."
   The error-code assumptions live in one constants map (`ISSUE_STEP_UP`). Each answer gets its own line; a 404 also refreshes the list.
@@ -16018,7 +16018,7 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   - confirm first, and Cancel sends nothing;
   - on the 200, the body is only `{ code }` with `_stepUpRetried`, the code is shown once, grouped, with its expiry, Done drops it, it is in neither the query nor the mutation cache, and reopening starts again;
   - Copy writes only the code;
-  - 400 `MFA_RECOVERY_SELF`, 404, 409 `MFA_NOT_ENABLED`, 429 with `Retry-After`, `MFA_RECOVERY_NOT_AVAILABLE`, `MFA_RECOVERY_REQUIRES_SECOND_ADMIN`, 503, `STEP_UP_MFA_INVALID`, `STEP_UP_MFA_REQUIRED`, `STEP_UP_REQUIRED`, 500 and a network failure each get their own line and show no code; the spent code is cleared and Issue code waits for a new one;
+  - 400 `MFA_RECOVERY_SELF`, 404, 409 `MFA_NOT_ENABLED`, 429 with `Retry-After`, `MFA_RECOVERY_NOT_AVAILABLE`, 503, `STEP_UP_MFA_INVALID`, `STEP_UP_MFA_REQUIRED`, `STEP_UP_REQUIRED`, 500 and a network failure each get their own line and show no code; the spent code is cleared and Issue code waits for a new one;
   - an issuer without two-factor: the "Set up two-factor on your own account first." state, no field, and even a forced submit sends nothing; the server's `STEP_UP_MFA_ENROLMENT_REQUIRED` gives the same state;
   - Issue code is disabled until 6 digits, and letters never reach the field;
   - the grouping of a raw 20-character code; the shared status key equals `MFA_STATUS_KEY`;

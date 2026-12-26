@@ -59,13 +59,9 @@ export function issueRecoveryCodeErrorText(
   }
   if (status === 404)
     return `${memberName} is no longer a member of this workspace.`;
-  if (
-    status === 409 &&
-    (code === 'MFA_RECOVERY_NOT_AVAILABLE' ||
-      code === 'MFA_RECOVERY_REQUIRES_SECOND_ADMIN')
-  ) {
-    // Fixed words: never says why (that would disclose the member's platform role). The CEO route answers
-    // MFA_RECOVERY_NOT_AVAILABLE (§7.4b); the admin route's code gets the same line, so either is harmless.
+  if (status === 409 && code === 'MFA_RECOVERY_NOT_AVAILABLE') {
+    // Fixed words: never says why (that would disclose the member's role). R.3: a non-admin issuing for an admin, or
+    // for the organisation's CEO.
     return 'A recovery code for this account can’t be issued here. Contact platform support.';
   }
   if (status === 403 && code === ISSUE_STEP_UP.enrolmentRequired) {

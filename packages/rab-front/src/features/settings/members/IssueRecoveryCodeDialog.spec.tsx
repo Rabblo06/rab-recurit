@@ -303,11 +303,6 @@ describe('Settings → Members: a CEO issues a one-time recovery code (§7.4b)',
       'A recovery code for this account can’t be issued here. Contact platform support.',
     ],
     [
-      '409 MFA_RECOVERY_REQUIRES_SECOND_ADMIN (the admin route’s code, same line)',
-      apiError(409, { code: 'MFA_RECOVERY_REQUIRES_SECOND_ADMIN' }),
-      'A recovery code for this account can’t be issued here. Contact platform support.',
-    ],
-    [
       '503 MFA_RECOVERY_ISSUE_UNAVAILABLE (not available on this server yet)',
       apiError(503, { code: 'MFA_RECOVERY_ISSUE_UNAVAILABLE' }),
       'Recovery codes aren’t available yet.',
@@ -438,8 +433,8 @@ describe('Settings → Members: a CEO issues a one-time recovery code (§7.4b)',
     await waitFor(() => expect(membersRequests()).toBeGreaterThan(before));
   });
 
-  it.each(['MFA_RECOVERY_NOT_AVAILABLE', 'MFA_RECOVERY_REQUIRES_SECOND_ADMIN'])(
-    'the platform-admin refusal (%s) never says "Try again" and never names a platform role',
+  it.each(['MFA_RECOVERY_NOT_AVAILABLE'])(
+    'the not-available refusal (%s) never says "Try again" and never names a role',
     (code) => {
       const text = issueRecoveryCodeErrorText(
         apiError(409, { code }),
