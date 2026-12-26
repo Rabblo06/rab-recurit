@@ -17,12 +17,20 @@ import 'biometric_store.dart';
 enum AppUnlockState { locked, unlocked }
 
 /// Lane D (owner decision M10-1): thrown by [AuthProvider.login] when the server
-/// answered `409 SECOND_FACTOR_REQUIRED {requirement: 'verify'}` — the account
-/// has two-factor authentication (optional for every role since account
-/// security step 1, verified at every sign-in once on) and must enter a code.
-/// NO session exists yet: nothing was stored. The login sheet pushes
-/// `SecondFactorScreen`, which calls [AuthProvider.verifySecondFactor] (or
-/// [AuthProvider.cancelSecondFactor]).
+/// answered `409 SECOND_FACTOR_REQUIRED`. NO session exists yet: nothing was
+/// stored. The login sheet pushes `SecondFactorScreen`, which reads
+/// [AuthProvider.secondFactorRequirement]:
+///  - `verify`: the account has two-factor authentication and must enter a
+///    code ([AuthProvider.verifySecondFactor]);
+///  - `enroll` (owner 2026-12-26, like Twenty's PROVISION_REQUIRED): the
+///    organisation requires two-factor and the account has none yet, so it is
+///    set up right there ([AuthProvider.startSecondFactorEnrolment] →
+///    [AuthProvider.confirmSecondFactorEnrolment] →
+///    [AuthProvider.finishHeldSignIn]).
+/// Also thrown by [AuthProvider.verifySecondFactor] when an issued recovery
+/// code reset the factor and the server handed over a fresh `enroll`
+/// challenge (tw-be contract §7.4b).
+/// Either way [AuthProvider.cancelSecondFactor] abandons it.
 class SecondFactorRequired implements Exception {
   const SecondFactorRequired();
   @override
@@ -78,6 +86,35 @@ class AuthProvider extends ChangeNotifier with WidgetsBindingObserver {
   /// cancelled. Its presence is the only "second factor pending" state.
   String? _pendingChallengeToken;
   bool get secondFactorPending => _pendingChallengeToken != null;
+
+  /// `verify` or `enroll` for the pending challenge (null when none). The
+  /// server decides it; this client never picks one.
+  String? _pendingChallengeRequirement;
+  String? get secondFactorRequirement =>
+      _pendingChallengeToken == null ? null : _pendingChallengeRequirement;
+
+  /// The server's login body (tokens included), held in MEMORY ONLY while a
+  /// screen must be read before the app moves on: the recovery codes after a
+  /// sign-in enrolment, or the "two-factor was turned off" notice after an
+  /// issued recovery code (tw-be contract §7.4b). Stored as the session by
+  /// [finishHeldSignIn]. Never persisted, logged or kept past a cancel /
+  /// logout / new sign-in.
+  Map<String, dynamic>? _heldSession;
+  bool get secondFactorSessionHeld => _heldSession != null;
+
+  /// True while a credential sign-in is being finished: tokens stored and
+  /// `/auth/me` in flight ([_completeCredentialSession]). By then the pending
+  /// challenge and any held session are already cleared, so without this the
+  /// `rab://login` guard (app.dart `_ReturnToLogin`) would see nothing in
+  /// progress and sign the person out mid-sign-in (#501 security review L-A).
+  bool _finishingSignIn = false;
+  bool get signInFinishing => _finishingSignIn;
+
+  /// tw-be contract §7.4b: the server said an issued recovery code turned
+  /// this account's two-factor off (`twoFactorTurnedOff: true`, on the 200 or
+  /// on the 409 `enroll` that follows it). The screen says so; never silent.
+  bool _twoFactorTurnedOff = false;
+  bool get twoFactorTurnedOff => _twoFactorTurnedOff;
   bool _logoutPending = false;
   bool _biometricPending = false;
   int _sessionGeneration = 0;
@@ -252,14 +289,16 @@ class AuthProvider extends ChangeNotifier with WidgetsBindingObserver {
     }
     _loginPending = true;
     final generation = ++_sessionGeneration;
-    _pendingChallengeToken = null;
+    _clearPendingSecondFactor();
     try {
       final Map<String, dynamic> map;
       try {
-        map = await api.post(
-          '/auth/login',
-          body: {'email': email, 'password': password},
-        ) as Map<String, dynamic>;
+        map =
+            await api.post(
+                  '/auth/login',
+                  body: {'email': email, 'password': password},
+                )
+                as Map<String, dynamic>;
       } on ApiException catch (e) {
         if (e.statusCode == 409 && e.code == 'SECOND_FACTOR_REQUIRED') {
           if (generation != _sessionGeneration) return;
@@ -270,7 +309,9 @@ class AuthProvider extends ChangeNotifier with WidgetsBindingObserver {
           // server's readable message (screens come later).
           throw ApiException(
             409,
-            e.message.trim().isNotEmpty ? e.message : 'Update Crewflow to sign in.',
+            e.message.trim().isNotEmpty
+                ? e.message
+                : 'Update Crewflow to sign in.',
             body: e.body,
           );
         }
@@ -290,32 +331,198 @@ class AuthProvider extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  /// Lane D (M10-1). `verify` → keep the challenge in memory and ask the sheet
-  /// for the code ([SecondFactorRequired]). `enroll` (an enforced role without
-  /// a factor yet) cannot be completed in this app: FAIL CLOSED — the challenge
-  /// is abandoned server-side and the user is sent to the web console. Either
-  /// way no token is stored.
+  /// Lane D (M10-1), owner 2026-12-26. `verify` or `enroll` → keep the
+  /// challenge in memory and hand over to the second-factor screen
+  /// ([SecondFactorRequired]). Whether `enroll` ever reaches this app is the
+  /// server's mobile policy (`AUTH_MFA_MOBILE_POLICY`, H67) and the
+  /// `mfa-enrol` capability this build declares; this client only completes
+  /// what it is given. Anything else FAILS CLOSED: the challenge is abandoned
+  /// server-side and nothing is stored.
   Future<void> _handleSecondFactorChallenge(ApiException e) async {
     final token = e.body?['challengeToken'];
     final requirement = e.body?['requirement'];
-    if (token is! String || token.isEmpty) {
+    if (token is! String || token.isEmpty || token.length > 128) {
       throw ApiException(409, 'Unable to sign in right now. Please try again.');
     }
-    if (requirement == 'verify') {
+    if (requirement == 'verify' || requirement == 'enroll') {
       _pendingChallengeToken = token;
+      _pendingChallengeRequirement = requirement as String;
+      _heldSession = null;
       notifyListeners();
       throw const SecondFactorRequired();
     }
     try {
-      await api.post('/auth/mfa/challenge/cancel', body: {'challengeToken': token});
+      await api.post(
+        '/auth/mfa/challenge/cancel',
+        body: {'challengeToken': token},
+      );
     } catch (_) {
       // Best effort: an abandoned challenge also expires on its own (≤ 5 min).
     }
-    throw ApiException(
-      409,
-      'Your account needs two-factor authentication. Set it up in the Crewflow web console, then sign in here.',
-      body: const {'code': 'SECOND_FACTOR_ENROLMENT_REQUIRED'},
+    throw ApiException(409, 'Unable to sign in right now. Please try again.');
+  }
+
+  void _clearPendingSecondFactor() {
+    final held = _heldSession;
+    _pendingChallengeToken = null;
+    _pendingChallengeRequirement = null;
+    _heldSession = null;
+    _twoFactorTurnedOff = false;
+    // A held session is live on the server: a dropped one is revoked.
+    _revokeDiscarded(held);
+  }
+
+  /// Best-effort revoke of a server-issued session this app will not keep
+  /// (review L2). Its tokens are never stored.
+  void _revokeDiscarded(Map<String, dynamic>? session) {
+    final access = session?['accessToken'];
+    final refresh = session?['refreshToken'];
+    final hasAccess = access is String && access.isNotEmpty;
+    final hasRefresh = refresh is String && refresh.isNotEmpty;
+    // Either token is enough (review N3): the server treats the refresh token
+    // in the logout body as optional, and a refresh token alone is exchanged
+    // once for a bearer that can log out.
+    if (!hasAccess && !hasRefresh) return;
+    unawaited(
+      api.revokeUnstoredSession(
+        accessToken: hasAccess ? access : null,
+        refreshToken: hasRefresh ? refresh : null,
+      ),
     );
+  }
+
+  static bool _usableTokens(Map<String, dynamic> map) =>
+      map['accessToken'] is String &&
+      (map['accessToken'] as String).isNotEmpty &&
+      map['refreshToken'] is String &&
+      (map['refreshToken'] as String).isNotEmpty;
+
+  /// Codes that mean the server ended this challenge: drop it.
+  static bool _challengeEnded(ApiException e) =>
+      e.code == 'MFA_CHALLENGE_EXPIRED' ||
+      e.code == 'MFA_CHALLENGE_EXHAUSTED' ||
+      e.code == 'MFA_ALREADY_ENABLED' ||
+      e.code == 'MFA_WRONG_STEP' ||
+      (e.statusCode == 401 && e.code != 'MFA_CODE_INVALID');
+
+  static ApiException _signInExpired() => ApiException(
+    401,
+    'Your sign-in expired. Please sign in again.',
+    body: const {'code': 'MFA_CHALLENGE_EXPIRED'},
+  );
+
+  /// Setup at sign-in, step 1: the provisioning material for the pending
+  /// `enroll` challenge (`otpauthUri`, `manualKey`; no QR on mobile). Bound by
+  /// the server to this transport. Never stored.
+  Future<Map<String, dynamic>> startSecondFactorEnrolment() async {
+    final token = _pendingChallengeToken;
+    if (token == null || _pendingChallengeRequirement != 'enroll') {
+      throw _signInExpired();
+    }
+    try {
+      return await api.post(
+            '/auth/mfa/challenge/enrolment',
+            body: {'challengeToken': token},
+          )
+          as Map<String, dynamic>;
+    } on ApiException catch (e) {
+      if (_challengeEnded(e)) {
+        _clearPendingSecondFactor();
+        notifyListeners();
+      }
+      rethrow;
+    }
+  }
+
+  /// Setup at sign-in, step 2: the first code from the authenticator. On
+  /// success the server enables the factor and answers with the login body plus
+  /// the ten recovery codes (shown once). The session is NOT stored yet: it
+  /// waits in memory until the person has saved the codes
+  /// ([finishHeldSignIn]), so the app cannot move on past them.
+  Future<List<String>> confirmSecondFactorEnrolment(String code) async {
+    final token = _pendingChallengeToken;
+    if (token == null || _pendingChallengeRequirement != 'enroll') {
+      throw _signInExpired();
+    }
+    if (_loginPending || _logoutPending) {
+      throw ApiException(409, 'Please wait a moment and try again.');
+    }
+    _loginPending = true;
+    final generation = _sessionGeneration;
+    try {
+      final Map<String, dynamic> map;
+      try {
+        map =
+            await api.post(
+                  '/auth/mfa/challenge/enrolment/confirm',
+                  body: {
+                    'challengeToken': token,
+                    'code': code.replaceAll(' ', ''),
+                  },
+                )
+                as Map<String, dynamic>;
+      } on ApiException catch (e) {
+        // Superseded (cancel, logout, new sign-in): touch nothing.
+        if (generation != _sessionGeneration) rethrow;
+        if (_challengeEnded(e)) {
+          _clearPendingSecondFactor();
+          notifyListeners();
+        }
+        rethrow;
+      }
+      if (generation != _sessionGeneration) {
+        // A late answer after a cancel / logout (review L1): never held,
+        // never stored, and the session it carries is revoked.
+        _revokeDiscarded(map);
+        throw _signInExpired();
+      }
+      final codes = map['recoveryCodes'];
+      if (!_usableTokens(map) ||
+          codes is! List ||
+          codes.isEmpty ||
+          !codes.every((c) => c is String && c.isNotEmpty)) {
+        _revokeDiscarded(map);
+        _clearPendingSecondFactor();
+        notifyListeners();
+        throw ApiException(
+          502,
+          'We couldn’t finish signing you in. Please sign in again.',
+        );
+      }
+      _pendingChallengeToken = null;
+      _pendingChallengeRequirement = null;
+      _heldSession = Map<String, dynamic>.from(map)..remove('recoveryCodes');
+      notifyListeners();
+      return codes.cast<String>().toList();
+    } finally {
+      _loginPending = false;
+    }
+  }
+
+  /// The person saved the recovery codes (setup at sign-in, step 3) or read
+  /// the "two-factor was turned off" notice: the session the server already
+  /// issued becomes the stored session, exactly as a verified sign-in does.
+  Future<void> finishHeldSignIn() async {
+    final map = _heldSession;
+    if (map == null) throw _signInExpired();
+    if (_loginPending || _logoutPending) return;
+    _loginPending = true;
+    final generation = ++_sessionGeneration;
+    try {
+      _heldSession = null;
+      _twoFactorTurnedOff = false;
+      final bool completed;
+      try {
+        completed = await _completeCredentialSession(map, generation);
+      } catch (_) {
+        // `/auth/me` failed: the local copy is wiped; revoke the server's.
+        _revokeDiscarded(map);
+        rethrow;
+      }
+      if (!completed) _revokeDiscarded(map);
+    } finally {
+      _loginPending = false;
+    }
   }
 
   /// Lane D (M10-1): finishes a challenged sign-in with the six-digit code (or a
@@ -327,17 +534,46 @@ class AuthProvider extends ChangeNotifier with WidgetsBindingObserver {
     if (token == null) {
       throw ApiException(401, 'Your sign-in expired. Please sign in again.');
     }
+    // An `enroll` challenge has no factor to verify yet (#501 review I-2): never
+    // send its token to /verify.
+    if (_pendingChallengeRequirement != 'verify') throw _signInExpired();
     if (_loginPending || _logoutPending) return;
     _loginPending = true;
     final generation = ++_sessionGeneration;
     try {
       final Map<String, dynamic> map;
       try {
-        map = await api.post(
-          '/auth/mfa/challenge/verify',
-          body: {'challengeToken': token, 'code': code.replaceAll(' ', '')},
-        ) as Map<String, dynamic>;
+        map =
+            await api.post(
+                  '/auth/mfa/challenge/verify',
+                  body: {
+                    'challengeToken': token,
+                    'code': code.replaceAll(' ', ''),
+                  },
+                )
+                as Map<String, dynamic>;
       } on ApiException catch (e) {
+        // Superseded (cancel, logout, new sign-in): touch nothing.
+        if (generation != _sessionGeneration) rethrow;
+        // tw-be contract §7.4b: an issued recovery code reset the factor and the
+        // organisation requires one, so the server hands over a NEW challenge
+        // that can only enrol. Nothing was issued; continue as setup.
+        if (e.statusCode == 409 && e.code == 'SECOND_FACTOR_REQUIRED') {
+          final next = e.body?['challengeToken'];
+          if (e.body?['requirement'] == 'enroll' &&
+              next is String &&
+              next.isNotEmpty &&
+              next.length <= 128) {
+            _pendingChallengeToken = next;
+            _pendingChallengeRequirement = 'enroll';
+            _twoFactorTurnedOff = e.body?['twoFactorTurnedOff'] == true;
+            notifyListeners();
+            throw const SecondFactorRequired();
+          }
+          _clearPendingSecondFactor();
+          notifyListeners();
+          rethrow;
+        }
         // The server ended the challenge (expired / used up / wrong step): drop
         // it. A wrong code, the attempt cooldown, a timeout or a server error
         // say nothing about the challenge, so keep it; the server stays the
@@ -348,27 +584,67 @@ class AuthProvider extends ChangeNotifier with WidgetsBindingObserver {
             e.statusCode == 408 ||
             e.statusCode >= 500;
         if (!keep) {
-          _pendingChallengeToken = null;
+          _clearPendingSecondFactor();
           notifyListeners();
         }
         rethrow;
       }
-      _pendingChallengeToken = null;
-      if (generation != _sessionGeneration) return;
-      await _completeCredentialSession(map, generation);
+      if (generation != _sessionGeneration) {
+        // A late answer after a cancel / logout (review L1): never held or
+        // stored; the session it carries is revoked.
+        _revokeDiscarded(map);
+        return;
+      }
+      _clearPendingSecondFactor();
+      if (map['twoFactorTurnedOff'] == true) {
+        // Signed in with an issued recovery code; two-factor is now off. Hold
+        // the session until the person has read that ([finishHeldSignIn]).
+        if (!_usableTokens(map)) {
+          notifyListeners();
+          throw ApiException(
+            502,
+            'We couldn’t finish signing you in. Please sign in again.',
+          );
+        }
+        _heldSession = Map<String, dynamic>.from(map);
+        _twoFactorTurnedOff = true;
+        notifyListeners();
+        return;
+      }
+      final bool completed;
+      try {
+        completed = await _completeCredentialSession(map, generation);
+      } catch (_) {
+        // `/auth/me` failed (#505 review M1, Android twin): the local copy is
+        // wiped; end the server's session too.
+        _revokeDiscarded(map);
+        rethrow;
+      }
+      if (!completed) {
+        // Superseded while the account loaded: never kept, so revoked. Not
+        // `user == null`: after a restore into reauthRequired `user` still
+        // holds the earlier account (re-review item 4).
+        _revokeDiscarded(map);
+      }
     } finally {
       _loginPending = false;
     }
   }
 
-  /// "Back" on the code step: abandons the challenge (server-side, best effort).
+  /// "Back" on the code step: abandons the challenge (server-side, best effort)
+  /// and any held session (revoked). A request still in flight for it can no
+  /// longer hold or store anything (review L1).
   Future<void> cancelSecondFactor() async {
     final token = _pendingChallengeToken;
-    _pendingChallengeToken = null;
+    ++_sessionGeneration;
+    _clearPendingSecondFactor();
     notifyListeners();
     if (token == null) return;
     try {
-      await api.post('/auth/mfa/challenge/cancel', body: {'challengeToken': token});
+      await api.post(
+        '/auth/mfa/challenge/cancel',
+        body: {'challengeToken': token},
+      );
     } catch (_) {
       // Best effort: the challenge expires on its own.
     }
@@ -376,11 +652,20 @@ class AuthProvider extends ChangeNotifier with WidgetsBindingObserver {
 
   /// The one place a credential sign-in (password, or password + second
   /// factor) becomes a stored session — tokens, `/auth/me`, remembered account.
-  Future<void> _completeCredentialSession(
+  ///
+  /// Returns true only once the sign-in finished. Anything short of that wipes
+  /// the stored pair unconditionally: comparing token values is not enough,
+  /// because a 401 on `/auth/me` refreshes and rewrites the pair (#505/#501
+  /// re-review item 1), and `user` can still hold an earlier account restored
+  /// into reauthRequired (item 4). No other sign-in can write tokens meanwhile:
+  /// every caller holds `_loginPending`.
+  Future<bool> _completeCredentialSession(
     Map<String, dynamic> map,
     int generation,
   ) async {
     bool tokensWritten = false;
+    bool completed = false;
+    _finishingSignIn = true;
     try {
       await api.storeTokens(
         map['accessToken'] as String,
@@ -390,17 +675,18 @@ class AuthProvider extends ChangeNotifier with WidgetsBindingObserver {
       final current = CurrentUser.fromJson(
         await api.get('/auth/me') as Map<String, dynamic>,
       );
-      if (generation != _sessionGeneration) return;
+      if (generation != _sessionGeneration) return false;
       user = current;
       await api.setSessionUserId(current.id);
       await _biometricStore.setRememberedAccount(current.id, current.email);
       rememberedUserId = current.id;
       rememberedEmail = current.email;
       await _afterFreshCredentialAuth();
+      completed = generation == _sessionGeneration;
+      return completed;
     } finally {
-      if (tokensWritten && (user == null || generation != _sessionGeneration)) {
-        await api.clearTokens();
-      }
+      _finishingSignIn = false;
+      if (tokensWritten && !completed) await api.clearTokens();
     }
   }
 
@@ -642,7 +928,7 @@ class AuthProvider extends ChangeNotifier with WidgetsBindingObserver {
     if (_logoutPending) return;
     _logoutPending = true;
     ++_sessionGeneration;
-    _pendingChallengeToken = null;
+    _clearPendingSecondFactor();
     user = null;
     biometricEnabledForCurrentUser = false;
     _setPhase(AuthPhase.unauthenticated);

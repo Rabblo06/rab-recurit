@@ -105,7 +105,7 @@
       "packages/rab-mobile/lib/features/home/widgets/shift_routes.dart": 1,
       "packages/rab-mobile/lib/features/login/login_sheet_content.dart": 1,
       "packages/rab-mobile/lib/features/login/second_factor_screen.dart": 4,
-      "packages/rab-mobile/lib/features/login/update_required_screen.dart": 3,
+      "packages/rab-mobile/lib/features/login/update_required_screen.dart": 2,
       "packages/rab-mobile/lib/features/offers/schedule_offer_detail_screen.dart": 3,
       "packages/rab-mobile/lib/features/offers/schedule_offers_screen.dart": 1,
       "packages/rab-mobile/lib/features/profile/profile_screen.dart": 3,

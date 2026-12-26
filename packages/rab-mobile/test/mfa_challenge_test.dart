@@ -120,35 +120,50 @@ void main() {
     expect(auth.secondFactorPending, isFalse);
   });
 
-  testWidgets('enroll: FAIL CLOSED — no code step, the challenge is abandoned server-side, nothing stored, user sent to the web console', (tester) async {
+  testWidgets('enroll: the app no longer sends people to the web — it opens setup, starts nothing on its own and stores nothing', (tester) async {
+    // Owner 2026-12-26: setup at sign-in on the phone (full flow: mfa_sign_in_enrolment_test.dart).
     stubSecureStorageChannel(secureStore);
-    var cancelled = <Map<String, dynamic>>[];
     final client = MockClient((request) async {
       final path = request.url.path;
       if (path.endsWith('/auth/login')) {
         return json({'code': 'SECOND_FACTOR_REQUIRED', 'requirement': 'enroll', 'challengeToken': 'mfc_enrol', 'challengeExpiresAt': 'x'}, 409);
       }
+      if (path.contains('/auth/mfa/challenge/')) fail('nothing is sent before the person chooses "Set up now"');
+      return appRoutes(path) ?? http.Response('not found', 404);
+    });
+    final auth = providerWith(client);
+    await reachPasswordForm(tester, auth);
+
+    expect(find.text('Set up two-factor authentication'), findsOneWidget);
+    expect(find.textContaining('Crewflow web console'), findsNothing);
+    expect(auth.secondFactorPending, isTrue);
+    expect(auth.secondFactorRequirement, 'enroll');
+    expect(auth.isAuthenticated, isFalse);
+    expect(secureStore.containsKey('rab.accessToken'), isFalse);
+    expect(find.byType(AppShell), findsNothing);
+  });
+
+  testWidgets('an unknown requirement still FAILS CLOSED: the challenge is abandoned server-side and nothing is stored', (tester) async {
+    stubSecureStorageChannel(secureStore);
+    var cancelled = <Map<String, dynamic>>[];
+    final client = MockClient((request) async {
+      final path = request.url.path;
+      if (path.endsWith('/auth/login')) {
+        return json({'code': 'SECOND_FACTOR_REQUIRED', 'requirement': 'passkey', 'challengeToken': 'mfc_odd'}, 409);
+      }
       if (path.endsWith('/auth/mfa/challenge/cancel')) {
         cancelled = [...cancelled, jsonDecode(request.body) as Map<String, dynamic>];
         return http.Response('', 204);
       }
-      if (path.endsWith('/auth/mfa/challenge/enrolment')) fail('the app must never start enrolment');
       return appRoutes(path) ?? http.Response('not found', 404);
     });
     final auth = providerWith(client);
     await reachPasswordForm(tester, auth);
 
     expect(find.text('Verify your sign-in'), findsNothing);
-    // Shown inline on the sheet (persistent) and as a toast (transient).
-    expect(
-      find.descendant(
-        of: find.byKey(const ValueKey('login-error')),
-        matching: find.textContaining('Set it up in the Crewflow web console'),
-      ),
-      findsOneWidget,
-    );
+    expect(find.text('Set up two-factor authentication'), findsNothing);
     expect(cancelled, [
-      {'challengeToken': 'mfc_enrol'},
+      {'challengeToken': 'mfc_odd'},
     ]);
     expect(auth.secondFactorPending, isFalse);
     expect(auth.isAuthenticated, isFalse);
@@ -156,7 +171,7 @@ void main() {
     expect(find.byType(AppShell), findsNothing);
   });
 
-  testWidgets('account security step 1 (P3): every request declares X-Client-Capabilities: mfa-verify; CLIENT_UPDATE_REQUIRED shows the update screen and stores nothing', (tester) async {
+  testWidgets('account security step 1 (P3): every request declares X-Client-Capabilities: mfa-verify,mfa-enrol; CLIENT_UPDATE_REQUIRED shows the update screen and stores nothing', (tester) async {
     stubSecureStorageChannel(secureStore);
     final capabilities = <String?>[];
     final client = MockClient((request) async {
@@ -174,17 +189,69 @@ void main() {
     await reachPasswordForm(tester, auth);
 
     expect(capabilities, isNotEmpty);
-    expect(capabilities.every((value) => value == 'mfa-verify'), isTrue);
+    expect(capabilities.every((value) => value == 'mfa-verify,mfa-enrol'), isTrue);
     expect(find.text('Update to sign in securely'), findsOneWidget);
-    expect(find.textContaining('Update Crewflow to enter your verification code'), findsOneWidget);
+    // The server's own words (it names the step it needs).
+    expect(find.textContaining('this version of the app can’t ask for your code'), findsOneWidget);
     // No allowlisted updateUrl in the body: text + Back only, no store button.
     expect(find.text('Open Google Play'), findsNothing);
     expect(find.text('Verify your sign-in'), findsNothing);
+    expect(find.text('Set up two-factor authentication'), findsNothing);
     expect(auth.secondFactorPending, isFalse);
     expect(auth.isAuthenticated, isFalse);
     expect(secureStore.containsKey('rab.accessToken'), isFalse);
     expect(find.byType(AppShell), findsNothing);
   });
+
+  for (final c in [
+    (
+      name: 'an enroll refusal (#507) shows the server message, not the code-entry text',
+      body: <String, dynamic>{
+        'code': 'CLIENT_UPDATE_REQUIRED',
+        'message': 'Update Crewflow to sign in. Your account needs two-factor set up, and this version of the app can’t do that.',
+      },
+      shows: 'Your account needs two-factor set up',
+    ),
+    (
+      name: 'a refusal without a usable message falls back to the built-in line',
+      body: <String, dynamic>{'code': 'CLIENT_UPDATE_REQUIRED', 'message': 7},
+      shows: 'Update Crewflow to enter your verification code',
+    ),
+    (
+      name: 'a whitespace-only message falls back to the built-in line',
+      body: <String, dynamic>{'code': 'CLIENT_UPDATE_REQUIRED', 'message': '   \n\t '},
+      shows: 'Update Crewflow to enter your verification code',
+    ),
+    (
+      name: 'a 401-character message (over the 400 cap) falls back to the built-in line',
+      body: <String, dynamic>{'code': 'CLIENT_UPDATE_REQUIRED', 'message': 'U' * 401},
+      shows: 'Update Crewflow to enter your verification code',
+    ),
+    (
+      name: 'a 400-character message (at the cap) is shown',
+      body: <String, dynamic>{'code': 'CLIENT_UPDATE_REQUIRED', 'message': 'U' * 400},
+      shows: 'U' * 400,
+    ),
+  ]) {
+    testWidgets('CLIENT_UPDATE_REQUIRED: ${c.name}', (tester) async {
+      stubSecureStorageChannel(secureStore);
+      final client = MockClient((request) async {
+        final path = request.url.path;
+        if (path.endsWith('/auth/login')) return json(c.body, 409);
+        return appRoutes(path) ?? http.Response('not found', 404);
+      });
+      final auth = providerWith(client);
+      await reachPasswordForm(tester, auth);
+
+      expect(find.text('Update to sign in securely'), findsOneWidget);
+      expect(find.textContaining(c.shows), findsOneWidget);
+      if (c.shows != 'Update Crewflow to enter your verification code') {
+        expect(find.textContaining('enter your verification code'), findsNothing);
+      }
+      expect(auth.secondFactorPending, isFalse);
+      expect(secureStore.containsKey('rab.accessToken'), isFalse);
+    });
+  }
 
   test('the capability header is also sent on token refresh', () async {
     String? seen;
@@ -193,13 +260,13 @@ void main() {
       return http.Response('{"message":"no"}', 401, headers: {'content-type': 'application/json'});
     });
     expect(kClientCapabilitiesHeader, 'X-Client-Capabilities');
-    expect(kClientCapabilities.split(',').map((t) => t.trim().toLowerCase()), contains('mfa-verify'));
+    expect(kClientCapabilities.split(',').map((t) => t.trim().toLowerCase()), containsAll(['mfa-verify', 'mfa-enrol']));
     final api = ApiClient(httpClient: client);
     stubSecureStorageChannel({'rab.refreshToken': 'rt'});
     try {
       await api.get('/auth/me');
     } catch (_) {}
-    expect(seen, 'mfa-verify');
+    expect(seen, 'mfa-verify,mfa-enrol');
   });
 
   testWidgets('an expired / exhausted challenge ends the step ("Let’s start again" → password form); Back abandons it', (tester) async {

@@ -13,7 +13,7 @@ import '../storage/secure_storage.dart';
 /// 409 CLIENT_UPDATE_REQUIRED instead of a challenge it could not finish. Client-asserted and never a credential: it can
 /// only enable the challenge path, never skip it.
 const kClientCapabilitiesHeader = 'X-Client-Capabilities';
-const kClientCapabilities = 'mfa-verify';
+const kClientCapabilities = 'mfa-verify,mfa-enrol';
 
 /// Marks an automatic request (polling, the refresh on returning from the background, realtime-driven reads). The
 /// server still fully authenticates it but does not slide the session's idle window, so an unattended open app cannot
@@ -357,6 +357,78 @@ class ApiClient {
   /// capabilities).
   static const allowedExtraHeaders = {'Idempotency-Key'};
 
+  /// Revokes a session the server issued but this app never stored (a sign-in
+  /// abandoned before it finished: setup closed on the recovery codes, a
+  /// cancel, a late answer). `POST /auth/logout` with that session's own
+  /// bearer (the refresh token in the body is optional server-side, so an
+  /// answer carrying only an access token is still revoked). If the bearer
+  /// has expired meanwhile (a screen left open past the access-token
+  /// lifetime: 401), that session's refresh token is exchanged ONCE for a new
+  /// pair, held in memory only, and the logout is sent once more with it.
+  /// Never touches the stored session or secure storage; nothing is stored.
+  /// Best effort: an unrevoked session still ends at its idle and absolute
+  /// limits.
+  Future<void> revokeUnstoredSession({
+    String? accessToken,
+    String? refreshToken,
+  }) async {
+    final refresh = (refreshToken != null && refreshToken.isNotEmpty)
+        ? refreshToken
+        : null;
+    try {
+      var access = (accessToken != null && accessToken.isNotEmpty)
+          ? accessToken
+          : null;
+      var currentRefresh = refresh;
+      if (access != null) {
+        final status = await _logoutUnstored(access, currentRefresh);
+        if (status != 401 || currentRefresh == null) return;
+      } else if (currentRefresh == null) {
+        return;
+      }
+      // One exchange of THIS session's refresh token (never the stored one).
+      final res = await _http
+          .post(
+            Uri.parse('$baseUrl/auth/refresh'),
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Client-Platform': 'mobile',
+              kClientCapabilitiesHeader: kClientCapabilities,
+            },
+            body: jsonEncode({'refreshToken': currentRefresh}),
+          )
+          .timeout(refreshTimeout);
+      if (res.statusCode < 200 || res.statusCode >= 300) return;
+      final data = _tryDecodeBody(res.body);
+      final nextAccess = data?['accessToken'];
+      final nextRefresh = data?['refreshToken'];
+      if (nextAccess is! String || nextAccess.isEmpty) return;
+      access = nextAccess;
+      currentRefresh = (nextRefresh is String && nextRefresh.isNotEmpty)
+          ? nextRefresh
+          : currentRefresh;
+      await _logoutUnstored(access, currentRefresh);
+    } catch (_) {
+      // Best effort.
+    }
+  }
+
+  Future<int> _logoutUnstored(String accessToken, String? refreshToken) async {
+    final res = await _http
+        .post(
+          Uri.parse('$baseUrl/auth/logout'),
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer $accessToken',
+            'X-Client-Platform': 'mobile',
+            kClientCapabilitiesHeader: kClientCapabilities,
+          },
+          body: jsonEncode({'refreshToken': ?refreshToken}),
+        )
+        .timeout(const Duration(seconds: 10));
+    return res.statusCode;
+  }
+
   Future<dynamic> post(
     String path, {
     Map<String, dynamic>? body,
@@ -439,7 +511,11 @@ class ApiClient {
     // under user A that reaches its retry decision AFTER a logout (whether or not a different user
     // has since logged back in) must never be replayed with whatever token is current by then.
     final generation = dispatchGeneration ?? _tokenGeneration;
-    final token = await getAccessToken();
+    // The pre-session second-factor routes never carry a stored bearer
+    // (#501/#505 review I-1): the challenge token is their only credential, and
+    // an earlier account's access token must not travel with another sign-in.
+    final sessionless = path.startsWith('/auth/mfa/challenge/');
+    final token = sessionless ? null : await getAccessToken();
     final uri = Uri.parse('$baseUrl$path');
     final headers = {
       ...?extraHeaders,

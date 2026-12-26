@@ -15,6 +15,7 @@ import 'features/venue_manager/venue_manager_screens.dart';
 import 'navigation/console_entry_screen.dart';
 import 'core/theme/tokens.dart';
 import 'features/auth_flow/auth_flow_shell.dart';
+import 'core/services/security_platform.dart';
 import 'features/welcome/premium_splash.dart';
 import 'features/home/attendance_provider.dart';
 import 'core/offline_sync/offline_sync_client.dart';
@@ -83,7 +84,11 @@ class _RabMaterialAppState extends State<_RabMaterialApp>
 
     if (root is Element) findHeader(root);
     final boundary = root?.findRenderObject();
-    if (boundary is RenderRepaintBoundary && boundary.hasSize) {
+    // Never a snapshot of a secure screen (setup key, recovery codes): the
+    // white fallback is drawn instead.
+    if (!SecureWindow.isActive &&
+        boundary is RenderRepaintBoundary &&
+        boundary.hasSize) {
       try {
         _loginFrame = boundary.toImageSync(pixelRatio: 1);
       } catch (_) {
@@ -387,6 +392,20 @@ class _ReturnToLoginState extends State<_ReturnToLogin> {
       final auth = context.read<AuthProvider>();
       await auth.initialized;
       if (!mounted) return;
+      // A sign-in mid-way through its second step (a code, setup, the recovery codes on screen), or one whose account
+      // is still loading after the last step (#501 review L-A), is not interrupted either: the link is ignored and the
+      // screen underneath stays.
+      if (auth.secondFactorPending ||
+          auth.secondFactorSessionHeld ||
+          auth.signInFinishing) {
+        final navigator = Navigator.of(context);
+        if (navigator.canPop()) {
+          navigator.pop();
+          return;
+        }
+        setState(() => ready = true);
+        return;
+      }
       // CF-37: any app, web page or email can open `rab://login`. For someone already signed in (mid-shift, for example)
       // it must only bring the app forward, never sign them out. Signing out is always an explicit action in the app.
       if (!auth.isAuthenticated) {

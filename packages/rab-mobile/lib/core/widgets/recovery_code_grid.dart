@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
 
-import '../security_tokens.dart';
-import 'security_icon.dart';
+import '../../features/security/security_tokens.dart';
+import '../../features/security/widgets/security_icon.dart';
 
 /// `codeList()` on the phone: a white panel of tabular codes. Real codes are
 /// `XXXX-XXXX-XXXX-XXXX` (19 characters, not the design's 9-character
