@@ -3,6 +3,7 @@ import {
   type DefaultError,
   type DefaultedQueryObserverOptions,
   type EnsureQueryDataOptions,
+  type FetchInfiniteQueryOptions,
   type FetchQueryOptions,
   type QueryClientConfig,
   type QueryKey,
@@ -46,6 +47,14 @@ export class CachePolicyQueryClient extends QueryClient {
   ): Promise<void> {
     if (isNeverCacheFirst(options.queryKey)) return Promise.resolve();
     return super.prefetchQuery(options);
+  }
+
+  /** The same for an infinite list's prefetch. */
+  override prefetchInfiniteQuery<TQueryFnData, TError = DefaultError, TData = TQueryFnData, TQueryKey extends QueryKey = QueryKey, TPageParam = unknown>(
+    options: FetchInfiniteQueryOptions<TQueryFnData, TError, TData, TQueryKey, TPageParam>,
+  ): Promise<void> {
+    if (isNeverCacheFirst(options.queryKey)) return Promise.resolve();
+    return super.prefetchInfiniteQuery(options);
   }
 
   /**

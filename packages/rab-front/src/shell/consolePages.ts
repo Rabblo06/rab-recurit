@@ -2,7 +2,6 @@ import type { QueryClient } from '@tanstack/react-query';
 import { lazyWithPreload, preloadQuietly } from '../shared/lib/lazyWithPreload';
 import { jobRolesQuery } from '../shared/queries/navQueries';
 import { venuesWithArchivedQuery } from '../features/scheduling/schedulingQueries';
-import { sessionsQuery } from '../features/settings/profile/sessionsQuery';
 import { preloadPhoneInput } from '../features/users/LazyPhoneInput';
 import { loadAddressCountries } from '../shared/components/AddressInput';
 
@@ -86,7 +85,8 @@ export const NAV_TARGETS: Record<string, NavTarget> = {
   '/reports': { pages: [Reports] },
   '/help': { pages: [HelpCenter] },
   '/support': { pages: [Support] },
-  '/settings/profile': { pages: [SettingsLayout, ProfilePage], prefetch: (qc) => void qc.prefetchQuery(sessionsQuery) },
+  // No data prefetch: the signed-in sessions are a session check, read fresh when the page opens (§4).
+  '/settings/profile': { pages: [SettingsLayout, ProfilePage] },
   '/chat': { pages: [AiChatPage] },
 };
 

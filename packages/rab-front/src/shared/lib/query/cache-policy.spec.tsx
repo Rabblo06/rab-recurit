@@ -14,8 +14,13 @@ import {
   focusRefetch,
   isNeverCacheFirst,
   ruleFor,
+  UnclassifiedQueryKeyError,
 } from './cache-policy';
+import { aiKeys } from '../../../features/ai/aiApi';
+import { aiCardKeys } from '../../../features/ai/aiCardsApi';
 import { createAppQueryClient } from './create-app-query-client';
+
+jest.mock('../api-base-url', () => ({ API_BASE_URL: '/rest/v1' }));
 
 const client = () => createAppQueryClient({ defaultOptions: { queries: { retry: false } } });
 const sample = (pattern: readonly string[]): QueryKey => [...pattern.map((s) => (s === ANY ? 'scope' : s)), 'x'];
@@ -67,6 +72,16 @@ describe('§4 never-cache-first list (owner: these always ask the server)', () =
     await qc.prefetchQuery({ queryKey: ['payroll', 'period', '2026-12'], queryFn: payroll });
     await qc.prefetchQuery({ queryKey: ['auth', 'capabilities'], queryFn: payroll });
     await qc.prefetchQuery({ queryKey: ['venues', 'with-archived'], queryFn: venues });
+    expect(payroll).not.toHaveBeenCalled();
+    expect(venues).toHaveBeenCalledTimes(1);
+  });
+
+  it('the same holds for an infinite list prefetch', async () => {
+    const qc = client();
+    const payroll = jest.fn().mockResolvedValue({ rows: [] });
+    const venues = jest.fn().mockResolvedValue({ rows: [] });
+    await qc.prefetchInfiniteQuery({ queryKey: ['payroll', 'records'], queryFn: payroll, initialPageParam: 1 });
+    await qc.prefetchInfiniteQuery({ queryKey: ['venues', 'infinite'], queryFn: venues, initialPageParam: 1 });
     expect(payroll).not.toHaveBeenCalled();
     expect(venues).toHaveBeenCalledTimes(1);
   });
@@ -230,7 +245,7 @@ describe('§4 classification sweep', () => {
   });
 
   // A permission, money or attendance segment anywhere in a literal key (not only its root) must be never-cache-first.
-  const SENSITIVE = /capabilit|assignable|availability|payroll|attendance|role-rates|definition/;
+  const SENSITIVE = /capabilit|assignable|availability|payroll|attendance|role-rates|definition|rate|pay|timesheet|export|clock|hours|permission|\brole\b|features|switch/;
   const KEY_LITERAL = [/queryKey:\s*\[([^\]]*)\]/g, /=>\s*\[([^\]]*)\]\s*as const/g];
 
   it('every literal key with a permission, money or attendance segment is never cache-first', () => {
@@ -246,6 +261,43 @@ describe('§4 classification sweep', () => {
       }
     }
     expect(wrong).toEqual([]);
+  });
+
+  it('keys built from a key factory ([...aiKeys.x(scope), ...]) follow the same rule', () => {
+    const factories: Record<string, Record<string, (...args: string[]) => readonly unknown[]>> = { aiKeys, aiCardKeys };
+    const SPREAD = /\[\s*\.\.\.(\w+)\.(\w+)\(([^)]*)\)\s*((?:,[^\]]*)?)\]/g;
+    const literal = (part: string) => (/^'[^']*'$/.test(part) ? part.slice(1, -1) : 'x');
+    const wrong: string[] = [];
+    let built = 0;
+    for (const file of sources(SRC)) {
+      const src = readFileSync(file, 'utf8');
+      for (const match of src.matchAll(SPREAD)) {
+        const factory = factories[match[1]!]?.[match[2]!];
+        if (!factory) continue;
+        const args = match[3]!.split(',').map((part) => part.trim()).filter(Boolean).map(literal);
+        const rest = match[4]!.split(',').map((part) => part.trim()).filter(Boolean).map(literal);
+        const key = [...factory(...args).map((segment) => (typeof segment === 'string' ? segment : 'x')), ...rest];
+        built += 1;
+        if (!ruleFor(key)) wrong.push(`${rel(file)}: [${key.join(', ')}] has no rule`);
+        else if (key.some((segment) => typeof segment === 'string' && SENSITIVE.test(segment)) && !isNeverCacheFirst(key)) wrong.push(`${rel(file)}: [${key.join(', ')}]`);
+      }
+    }
+    expect(built).toBeGreaterThan(3);
+    expect(wrong).toEqual([]);
+  });
+
+  it('fails closed: an unclassified key is never cache-first, and under test it throws', () => {
+    expect(ruleFor(['brand-new'])).toBeUndefined();
+    expect(classifyQueryKey(['brand-new'])).toBe('network-only');
+    expect(isNeverCacheFirst(['brand-new'])).toBe(true);
+    expect(() => client().getQueryCache().build(client(), { queryKey: ['brand-new'] })).toThrow(UnclassifiedQueryKeyError);
+  });
+
+  it('the AI agent role editor and the AI chat features are never cache-first', () => {
+    expect(classifyQueryKey(['ai', 'scope', 'settings', 'agents', 'agent-1', 'role'])).toBe('network-only');
+    expect(isNeverCacheFirst(['ai', 'scope', 'chat-features'])).toBe(true);
+    expect(classifyQueryKey(['roles', 'definition', 'r1'])).toBe('network-only');
+    expect(CLASS_BEHAVIOUR['network-only'].showCachedWhileAsking).toBe(false);
   });
 
   it('every rule says why', () => {

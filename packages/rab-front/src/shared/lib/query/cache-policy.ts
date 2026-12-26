@@ -12,7 +12,7 @@ import type { Query, QueryKey } from '@tanstack/react-query';
  * The cache is never an access control. The server authorises every request and stays the source of truth; this only
  * decides when the browser asks again.
  */
-export type CacheClass = 'session' | 'money' | 'attendance' | 'reference' | 'list';
+export type CacheClass = 'session' | 'network-only' | 'money' | 'attendance' | 'reference' | 'list';
 
 export interface ClassBehaviour {
   /** How long a cached answer is fresh (ms) when the call site sets nothing. Ignored for never-cache-first classes. */
@@ -35,6 +35,11 @@ export const FOCUS_REFETCH_AFTER_MS = 5 * 60_000;
 export const CLASS_BEHAVIOUR: Readonly<Record<CacheClass, ClassBehaviour>> = {
   /** Sign-in and session checks, and the permission checks the screens use to allow an action. */
   session: { staleTime: 0, alwaysAskServer: true, showCachedWhileAsking: true, focus: 'after-5-min' },
+  /**
+   * Network only: never shown from the cache (Apollo's `network-only`). What an editor saves whole (a role, an AI agent's
+   * flags), the roles one may assign, and every key no rule classifies (fail closed).
+   */
+  'network-only': { staleTime: 0, alwaysAskServer: true, showCachedWhileAsking: false, focus: 'whenever-stale' },
   /** Payroll (totals before approval included), pay rates, timesheets and exports. */
   money: { staleTime: 0, alwaysAskServer: true, showCachedWhileAsking: false, focus: 'whenever-stale' },
   /** Attendance and clock-in state. */
@@ -71,9 +76,13 @@ export const CACHE_RULES: readonly CacheRule[] = [
   { pattern: ['up-next', ANY, 'capabilities'], cls: 'session', why: 'permission check behind the Up next actions' },
   { pattern: ['ai', ANY, 'capabilities'], cls: 'session', why: 'permission check: which AI actions are allowed' },
   { pattern: ['ai', ANY, 'availability'], cls: 'session', why: "the organisation's AI switches (which AI actions are offered at all)" },
-  { pattern: ['member-invitations', 'assignable-roles'], cls: 'session', why: 'permission check: which roles this person may assign' },
-  // The role editor saves the whole role (PUT), so it must start from the server's current definition, never a cached one.
-  { pattern: ['roles', 'definition'], cls: 'session', why: "a role's permissions, as edited and saved whole by the role editor" },
+  { pattern: ['ai', ANY, 'chat-features'], cls: 'session', why: 'which AI chat features are switched on for this person' },
+  { pattern: ['member-invitations', 'assignable-roles'], cls: 'network-only', why: 'permission check: which roles this person may assign' },
+  // Editors that save the whole thing (PUT) must start from the server's current answer, never a cached one: a cached
+  // copy would re-grant what another admin has since removed (review F1, F3).
+  { pattern: ['roles', 'definition'], cls: 'network-only', why: "a role's permissions, as edited and saved whole by the role editor" },
+  { pattern: ['ai', ANY, 'settings', 'agents', ANY, 'role'], cls: 'network-only', why: "an AI agent's permission flags, saved whole by its editor" },
+  { pattern: ['member-role-summary'], cls: 'session', why: "a member's role definitions (their permissions), read for display" },
   // ---- never cache-first: money ----
   { pattern: ['payroll'], cls: 'money', why: 'payroll periods, records, runs and totals (before and after approval)' },
   { pattern: ['up-next', ANY, 'payroll'], cls: 'money', why: "Up next's payroll review totals" },
@@ -95,7 +104,7 @@ export const CACHE_RULES: readonly CacheRule[] = [
   // ---- cache-first, 60 seconds: lists and records ----
   ...[
     'admin', 'admin-member-summary', 'ai', 'audit-logs', 'dashboard', 'dashboard-summary', 'invitation-status',
-    'leadership', 'manager-workspace', 'managers', 'member-invitations', 'member-role-summary', 'members',
+    'leadership', 'manager-workspace', 'managers', 'member-invitations', 'members',
     'multi-shift-offer-staff', 'nav-shortcut-search', 'notifications', 'offer-batch', 'offers', 'organisation-invitations',
     'pipeline-avatars', 'replacement-context', 'request-staff-picker', 'search', 'shift', 'shift-requested-staff', 'shifts',
     'staff', 'staff-pool', 'time-off', 'timeline', 'up-next', 'venue', 'venue-managers', 'venue-offers', 'venues',
@@ -107,13 +116,26 @@ function matches(pattern: readonly string[], key: QueryKey): boolean {
   return pattern.every((segment, i) => segment === ANY || key[i] === segment);
 }
 
-/** The rule for a key, or undefined for an unclassified key (treated as `list`). */
+/** The rule for a key, or undefined for an unclassified key (treated as `network-only`: fail closed). */
 export function ruleFor(key: QueryKey): CacheRule | undefined {
   return CACHE_RULES.find((rule) => matches(rule.pattern, key));
 }
 
+/** An unclassified key is never cache-first (review F4): a new key is cached only once a rule says it may be. */
+export const UNCLASSIFIED_CLASS: CacheClass = 'network-only';
+
 export function classifyQueryKey(key: QueryKey): CacheClass {
-  return ruleFor(key)?.cls ?? 'list';
+  return ruleFor(key)?.cls ?? UNCLASSIFIED_CLASS;
+}
+
+/** Under Jest an unclassified key throws, so a new key cannot land without choosing its class in CACHE_RULES. */
+const STRICT = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.NODE_ENV === 'test';
+
+export class UnclassifiedQueryKeyError extends Error {
+  constructor(key: QueryKey) {
+    super(`Query key ${JSON.stringify(key)} has no cache rule: add it to CACHE_RULES in shared/lib/query/cache-policy.ts`);
+    this.name = 'UnclassifiedQueryKeyError';
+  }
 }
 
 /** True for the classes that always ask the server (session checks, permission checks, money, attendance). */
@@ -150,6 +172,7 @@ export interface PolicyOptions {
  */
 export function applyCachePolicy<T extends PolicyOptions>(options: T): T {
   if (!options.queryKey) return options;
+  if (STRICT && !ruleFor(options.queryKey)) throw new UnclassifiedQueryKeyError(options.queryKey);
   const cls = classifyQueryKey(options.queryKey);
   const behaviour = CLASS_BEHAVIOUR[cls];
   if (behaviour.alwaysAskServer) {
