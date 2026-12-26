@@ -46,7 +46,7 @@ const MANIFEST: Record<string, Partial<Record<Pattern, [count: number, how: How]
   'features/auth/stepup/StepUpHost.tsx': { timer: [1, 'no-request'] }, // focus
   'features/dashboard/Dashboard.tsx': { timer: [2, 'no-request'] }, // entry animation phases
   'features/notifications/NotificationBell.tsx': { pollingOptions: [1, 'query-interval'] },
-  'features/offers/Offers.tsx': { pollingOptions: [1, 'query-interval'] }, // WB1: venue-request poll on the shared policy
+  'features/offers/Offers.tsx': { pollingOptions: [1, 'query-interval'] },
   'features/onboarding/CreateWorkspaceScreen.tsx': { timer: [1, 'person'] }, // address check while typing
   'features/onboarding/WorkspacePreparationScreen.tsx': { timer: [2, 'no-request'] }, // animation floor / ready beat
   'features/payroll/Payroll.tsx': { timer: [1, 'no-request'] }, // object-URL cleanup
