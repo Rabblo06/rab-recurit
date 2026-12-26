@@ -1,6 +1,6 @@
 import { CUSTOM_ROLE_KEY_PREFIX, isCustomRoleKey, MEMBER_ROLE_ALLOWED_PERMISSIONS, PermissionFlag, PermissionFlagType } from '@rab/shared';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException, Optional } from '@nestjs/common';
-import { EntityManager, QueryFailedError } from 'typeorm';
+import { EntityManager, FindOptionsWhere, IsNull, QueryFailedError } from 'typeorm';
 
 import { AuditAction, AuditService } from '../../../engine/core-modules/audit/audit.service';
 import { SecurityVersionService } from '../../../engine/core-modules/auth/services/security-version.service';
@@ -123,12 +123,13 @@ export class RoleService {
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
       await this.assertPermissionTx(manager, ctx, PermissionFlag.ROLE_VIEW);
       // BUG-032 (layer 3): the statement names the caller's verified organisation itself, not only role RLS (layer 4).
+      // H78: and the workspace (`roleScope`): organisation-wide roles plus the caller's own workspace's, never another's.
       // No organisation (a platform-level actor): [] before any role, user_role or membership statement runs (in practice
       // such an actor is refused earlier by the ROLE_VIEW check). TypeORM drops a null/undefined `where` value, so one is
       // never passed down.
       const organisationId = ctx.organisationId;
       if (!organisationId) return [];
-      const roles = await manager.find(Role, { where: { organisationId }, order: { isSystem: 'DESC', name: 'ASC' } });
+      const roles = await manager.find(Role, { where: roleScope({ organisationId }, ctx.workspaceId), order: { isSystem: 'DESC', name: 'ASC' } });
       const counts = await this.memberCountsTx(manager, ctx);
       return roles.map((role) => this.toSummary(role, ctx, counts.get(role.id) ?? 0));
     });
@@ -409,13 +410,14 @@ export class RoleService {
   }
 
   /**
-   * BUG-032 (layer 3): by id AND the caller's verified organisation; another organisation's role is a 404. No organisation:
+   * BUG-032 (layer 3): by id AND the caller's verified organisation; another organisation's role is a 404. H78: and by
+   * workspace (`roleScope`), so another workspace's custom role in the same organisation is a 404 too. No organisation:
    * a 404 before any role statement runs (in practice such an actor is refused earlier by the ROLE_VIEW / ROLE_MANAGE check).
    */
   private async loadRoleTx(manager: EntityManager, ctx: AuthContext, id: string, lock = false): Promise<Role> {
     const organisationId = ctx.organisationId;
     if (!UUID.test(id) || !organisationId) throw new NotFoundException('Role not found.');
-    const role = await manager.findOne(Role, { where: { id, organisationId }, ...(lock ? { lock: { mode: 'pessimistic_write' as const } } : {}) });
+    const role = await manager.findOne(Role, { where: roleScope({ id, organisationId }, ctx.workspaceId), ...(lock ? { lock: { mode: 'pessimistic_write' as const } } : {}) });
     if (!role) throw new NotFoundException('Role not found.');
     return role;
   }
@@ -518,4 +520,15 @@ export class RoleService {
     // vector sums role.permission_version), in the same transaction as the change itself.
     await this.securityVersion.bumpRole(manager, roleId);
   }
+}
+
+/**
+ * H78 workspace follow-up (SQL-REVIEW §114): the `role_tenant` policy's workspace rule, stated in the query itself (layer 3)
+ * from the verified session. RLS (layer 4) is `organisation_id = current_org() AND (workspace_id IS NULL OR workspace_id =
+ * current_workspace())`; this returns the same rows. With a workspace: the organisation-wide roles OR that workspace's own.
+ * With none: the organisation-wide roles only (current_workspace() is NULL, so RLS shows nothing else either). `base`
+ * carries the organisation (and the id, for a lookup); TypeORM drops an undefined value, so the callers check it first.
+ */
+export function roleScope(base: FindOptionsWhere<Role>, workspaceId: string | null | undefined): FindOptionsWhere<Role> | FindOptionsWhere<Role>[] {
+  return workspaceId ? [{ ...base, workspaceId: IsNull() }, { ...base, workspaceId }] : { ...base, workspaceId: IsNull() };
 }
