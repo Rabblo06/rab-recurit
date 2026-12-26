@@ -16175,7 +16175,7 @@ A separate read-only security review of #512 found no Critical. What changed:
 - **Gap.** The revoke on disable and admin reset has no unit test (MfaManagementService has none). It becomes testable
   on real rows when TW-5 lands.
 
-## 2026-12-26 — Admin sign-in like Twenty, PR 4 goes live: the TW-2 and TW-5 migrations, and owner H67 (a, a) (branch tw-be/pr4-two-factor-switch; SQL H68 approved 17:40, index names H81 pending)
+## 2026-12-26 — Admin sign-in like Twenty, PR 4 goes live: the TW-2 and TW-5 migrations, and owner H67 (a, a) (branch tw-be/pr4-two-factor-switch; SQL H68 approved 17:40, index names H81 answered yes, 18:20)
 
 Supersedes the "Not live yet", the H67 O2/O3 and the "table-level tests arrive with the migration" points of the PR 4
 entry above.
@@ -16216,3 +16216,12 @@ entry above.
   factor off and signs the member out elsewhere); the H67 (2a) disable (200 `signedOut`, the token dead, the next
   sign-in `enroll`); the SQL text pinned in `mfa-issued-recovery-code-sql.spec.ts`; the stores in
   `two-factor-stores.spec.ts`.
+- **#512 review, last round (26 Dec):** deleting an account (`UserDeletionService` soft delete) now revokes its live
+  issued codes in the same transaction, through the approved revoke statement (no new SQL); a code row RESTRICTs the
+  hard delete of an invite, so such an invite is soft-deleted and the row is kept, revoked (integration test). A code
+  that exists but is refused at redeem is audited with its own reason (`issuer_no_longer_allowed`,
+  `target_is_platform_admin`); the client still gets `MFA_CODE_INVALID`, so a member learns nothing about the issuer.
+  New tests: the session that enrolled is dead after a redeem; a failing bind to the issuer or back to the member writes
+  nothing and leaves the code live; a platform-admin-issued code redeemed end to end, and dead once that claim is
+  revoked; H76 on both issue routes and at redeem. The turn-off race with the switch (read before the transaction) is
+  documented on `disable()`; closing it needs new SQL and is with the owner (H98).

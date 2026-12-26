@@ -135,6 +135,8 @@ import { IssuedRecoveryCodeStore, OrganisationTwoFactorRequirementStore, SqlIssu
     // PR 4: the identity module's workspace / admin settings and the membership module's CEO route use these.
     OrganisationTwoFactorRequirementService,
     IssuedRecoveryCodeService,
+    // UserDeletionService revokes a deleted account's live issued codes in the soft-delete transaction (TW-5 §5.4 rev 4).
+    IssuedRecoveryCodeStore,
   ],
 })
 export class AuthModule {}

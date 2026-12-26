@@ -171,9 +171,14 @@ export class MfaManagementService {
    * Turns the caller's own factor off. Owner H67 (2a), 26 Dec 2026, like Twenty: allowed even while the organisation
    * requires two-factor (Twenty lets an enforced member remove their own method). Then the server signs the person out
    * EVERYWHERE, this session included, so the next sign-in is the forced set-up (`requirement: 'enroll'`); the answer
-   * says so (`signedOut: true`). Not required: other sessions end, this one stays (unchanged). The requirement is read
-   * inside the same transaction as the disable, so a switch flipped concurrently is seen (fail closed: a read error
-   * aborts the disable).
+   * says so (`signedOut: true`). Not required: other sessions end, this one stays (unchanged). The same applies to the
+   * AUTH_MFA_ENFORCE_* env classes (lead, 26 Dec: they are replaced by the organisation setting; recorded for the owner).
+   *
+   * The requirement is read BEFORE the disable transaction, in its own read (`isEnforced`); a read error aborts the
+   * disable (fail closed). A switch turned on between that read and the disable commit is not seen by this request: the
+   * factor goes off with only the other sessions ended, and the next sign-in is still the forced set-up, because sign-in
+   * reads the switch itself. Reading it inside the transaction with a share lock is new SQL and is with the owner (H98);
+   * not built.
    */
   async disable(ctx: AuthContext, proof: OptionalPasswordProof): Promise<{ signedOut: boolean }> {
     this.refuseInspection(ctx);

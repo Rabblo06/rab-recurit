@@ -73,15 +73,19 @@ class InMemoryIssuedCodes extends IssuedRecoveryCodeStore {
   }
 }
 
-function harness(opts: { orgRequires?: boolean; envFlag?: boolean; mobile?: boolean; requestedApplicationTarget?: PendingLogin['requestedApplicationTarget']; store?: IssuedRecoveryCodeStore; challengeLost?: boolean; challengeConsumeThrows?: boolean; recoveryLimited?: boolean; issuerAdmin?: boolean; issuerCeo?: boolean; ceoUserId?: string; ceoCheckThrows?: boolean; targetAdmin?: boolean; status?: string; completeThrows?: HttpException } = {}) {
+function harness(opts: { orgRequires?: boolean; envFlag?: boolean; mobile?: boolean; requestedApplicationTarget?: PendingLogin['requestedApplicationTarget']; store?: IssuedRecoveryCodeStore; challengeLost?: boolean; challengeConsumeThrows?: boolean; recoveryLimited?: boolean; issuerAdmin?: boolean; issuerCeo?: boolean; ceoUserId?: string; ceoCheckThrows?: boolean; bindThrowsOn?: 1 | 2; targetAdmin?: boolean; status?: string; completeThrows?: HttpException } = {}) {
   let db: Db = { codes: [], backupHashes: [], factorOn: true, sessionsRevoked: 0, securityVersion: 7, notices: [], audit: [] };
   // Who the transaction is bound as: the CEO check only sees the issuer's rows when bound as the issuer (as under RLS).
   let boundUser: string | null = null;
   /** Every write (and the CEO read) with the identity the transaction was bound as at that moment (H95 review). */
   const log: Array<{ op: string; boundAs: string | null }> = [];
   const note = (op: string) => void log.push({ op, boundAs: boundUser });
+  let bindCalls = 0;
   const tenantContext = {
     bindCoreIdentityGucs: jest.fn(async (_m: unknown, ctx: { userId: string }) => {
+      bindCalls += 1;
+      // #512 review L-D (b): the bind to the issuer (1st) or back to the member (2nd) failing.
+      if (opts.bindThrowsOn === bindCalls) throw new Error(`bind ${bindCalls} failed`);
       boundUser = ctx.userId;
     }),
     runInTenantContext: jest.fn(async (ctx: { userId?: string }, fn: (m: unknown) => unknown) => {
@@ -337,6 +341,9 @@ describe('MfaLoginService — redeeming an issued recovery code (PR 4)', () => {
       await h.issue(CODE);
       expect(await h.verify(CODE)).toMatchObject({ status: 401, body: { code: 'MFA_CODE_INVALID' } });
       untouched(h.db());
+      // Info 4: the audit row names why a code that exists was refused; the client answer does not.
+      expect(actions(h.db())).toEqual([AuditAction.MFA_CHALLENGE_FAILED]);
+      expect(h.db().audit[0]!.opts).toMatchObject({ metadata: { reason: 'issuer_no_longer_allowed' } });
     });
 
     it('an issuer who is still this organisation\'s CEO keeps the code working', async () => {
@@ -388,6 +395,20 @@ describe('MfaLoginService — redeeming an issued recovery code (PR 4)', () => {
         expect(bindsOf(h).every((b) => b.userId === OTHER_ISSUER || b.userId === USER)).toBe(true);
       });
 
+      it.each([
+        [1, 'the bind to the issuer'],
+        [2, 'the bind back to the member'],
+      ] as const)('ABUSE (L-D b): bind call %i failing (%s) writes nothing and leaves the code unused', async (bindThrowsOn) => {
+        const h = harness({ issuerAdmin: false, issuerCeo: true, bindThrowsOn });
+        await h.issue(CODE);
+        h.log.length = 0;
+        await expect(h.verify(CODE)).rejects.toThrow(`bind ${bindThrowsOn} failed`);
+        // Nothing but (at most) the CEO read happened; no write of any kind, and the code is still live.
+        expect(h.log.filter((e) => e.op !== 'ceo-check')).toEqual([]);
+        expect(h.db().audit).toEqual([]);
+        untouched(h.db());
+      });
+
       it('a platform-admin issuer needs no rebind at all (the definer check is used)', async () => {
         const h = harness({ issuerAdmin: true });
         await h.issue(CODE);
@@ -401,6 +422,7 @@ describe('MfaLoginService — redeeming an issued recovery code (PR 4)', () => {
       await h.issue(CODE);
       expect(await h.verify(CODE)).toMatchObject({ status: 401, body: { code: 'MFA_CODE_INVALID' } });
       untouched(h.db());
+      expect(h.db().audit.map((a) => a.opts)).toEqual([expect.objectContaining({ metadata: expect.objectContaining({ reason: 'target_is_platform_admin' }) })]);
     });
   });
 
@@ -428,6 +450,7 @@ describe('MfaLoginService — redeeming an issued recovery code (PR 4)', () => {
       expect(h.factors.admitRecoveryAttempt).toHaveBeenCalledWith(USER);
       expect(h.db().codes[0]!.usedAt).toBeNull();
       expect(actions(h.db())).toEqual([AuditAction.MFA_CHALLENGE_FAILED]);
+      expect(h.db().audit[0]!.opts).toMatchObject({ metadata: { reason: 'code' } });
     });
 
     it('a six-digit code never touches the recovery bucket or the issued codes', async () => {

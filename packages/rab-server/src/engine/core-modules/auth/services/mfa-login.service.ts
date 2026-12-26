@@ -45,10 +45,18 @@ const CODE_INVALID_MESSAGE = 'That code didn’t work. Check your authenticator 
 const codeInvalid = (attemptsRemaining: number) => ({ code: 'MFA_CODE_INVALID', state: 'invalid_code', message: CODE_INVALID_MESSAGE, attemptsRemaining }) as const;
 /** PR 4: thrown INSIDE the redeem transaction so it rolls back with the issued code still unused. */
 class IssuedCodeRedeemAborted extends Error {
-  constructor(readonly reason: 'client_update_required' | 'invalid' | 'stale', readonly organisationRequiresTwoFactor = false) {
+  constructor(
+    readonly reason: 'client_update_required' | 'invalid' | 'stale',
+    readonly organisationRequiresTwoFactor = false,
+    /** #512 review Info 4: why a code that WAS found is refused, for the audit row only (the client still gets MFA_CODE_INVALID). */
+    readonly refusal: IssuedCodeRefusal | null = null,
+  ) {
     super(`issued recovery code redeem aborted: ${reason}`);
   }
 }
+/** Audit-only reasons a live issued code is refused at redeem. Never sent to the client. */
+type IssuedCodeRefusal = 'issuer_no_longer_allowed' | 'target_is_platform_admin';
+type RedeemResult = { kind: 'redeemed'; securityVersion: number } | { kind: 'refused'; refusal: IssuedCodeRefusal };
 
 /** Attempts this challenge will still accept after the one just counted (never negative). */
 const remainingAfter = (attempt: { attempt: number; maxAttempts: number }) => Math.max(0, attempt.maxAttempts - attempt.attempt);
@@ -108,8 +116,9 @@ export class MfaLoginService {
     if (verified) return this.finish(token as string, login, meta);
     // PR 4: not the factor and not a backup code — maybe a one-time code issued by the CEO or a platform administrator.
     const redeemed = recoveryCode ? await this.redeemIssuedCode(login, recoveryCode, meta) : null;
-    if (redeemed) return this.finishAfterFactorRemoved(token as string, login, redeemed.securityVersion, meta);
-    await this.recordFailure(ctx, login, 'code');
+    if (redeemed?.kind === 'redeemed') return this.finishAfterFactorRemoved(token as string, login, redeemed.securityVersion, meta);
+    // A refused issued code gets its own audit reason; the answer to the client is the same MFA_CODE_INVALID either way.
+    await this.recordFailure(ctx, login, redeemed?.kind === 'refused' ? redeemed.refusal : 'code');
     throw new UnauthorizedException(codeInvalid(remainingAfter(attempt)));
   }
 
@@ -179,7 +188,7 @@ export class MfaLoginService {
    *      security version, audit, and queue the `issued_recovery_code_used` notice — all or nothing.
    * The notice is published after commit. Returns the new security version, or null for "not an issued code".
    */
-  private async redeemIssuedCode(login: PendingLogin, normalised: string, meta: RequestMeta): Promise<{ securityVersion: number } | null> {
+  private async redeemIssuedCode(login: PendingLogin, normalised: string, meta: RequestMeta): Promise<RedeemResult | null> {
     const ctx = this.ctxFor(login);
     // Same transport rule as AuthService.completeLogin (any non-web target counts as mobile), from what the sign-in asked for.
     const mobileTransport = login.mobile || (login.requestedApplicationTarget !== null && login.requestedApplicationTarget !== 'manager_web');
@@ -210,11 +219,13 @@ export class MfaLoginService {
           try {
             issuerIsCeo = await isOrganisationCeoTx(manager, found.issuedBy, login.organisationId);
           } finally {
+            // The member's binding back. bindCoreIdentityGucs also resets admin_scope and the team / upgrade scopes to '',
+            // so nothing in this transaction may set those before this point and rely on them after it (nothing does).
             await this.tenantContext.bindCoreIdentityGucs(manager, ctx);
           }
         }
-        const issuerStillAllowed = issuerIsPlatformAdmin || issuerIsCeo;
-        if (!issuerStillAllowed || (await this.platformAdmin.isPlatformAdminTx(manager, { userId: login.userId }))) throw new IssuedCodeRedeemAborted('invalid');
+        if (!(issuerIsPlatformAdmin || issuerIsCeo)) throw new IssuedCodeRedeemAborted('invalid', false, 'issuer_no_longer_allowed');
+        if (await this.platformAdmin.isPlatformAdminTx(manager, { userId: login.userId })) throw new IssuedCodeRedeemAborted('invalid', false, 'target_is_platform_admin');
         const { organisationRequiresTwoFactor, enrolmentCouldFollow } = await this.policy.enrolmentCouldFollowFactorRemoval(manager, login.organisationId);
         if (enrolmentCouldFollow && clientCannotFinishSecondFactor('enroll', mobileTransport, meta.clientCapabilities)) {
           throw new IssuedCodeRedeemAborted('client_update_required', organisationRequiresTwoFactor);
@@ -234,7 +245,7 @@ export class MfaLoginService {
       });
     } catch (error) {
       if (!(error instanceof IssuedCodeRedeemAborted)) throw error;
-      if (error.reason === 'invalid') return null;
+      if (error.reason === 'invalid') return error.refusal ? { kind: 'refused', refusal: error.refusal } : null;
       if (error.reason === 'stale') throw new UnauthorizedException(CHALLENGE_GONE);
       await this.tenantContext.runInTenantContext(ctx, (manager) =>
         this.audit.record(manager, ctx, AuditAction.MFA_CLIENT_UPDATE_REQUIRED, {
@@ -246,7 +257,7 @@ export class MfaLoginService {
     }
     if (!outcome) return null;
     this.notices.publish(outcome.notice);
-    return { securityVersion: outcome.securityVersion };
+    return { kind: 'redeemed', securityVersion: outcome.securityVersion };
   }
 
   /**
@@ -308,7 +319,7 @@ export class MfaLoginService {
     });
   }
 
-  private async recordFailure(ctx: AuthContext, login: PendingLogin, reason: 'code' | 'enrolment_code'): Promise<void> {
+  private async recordFailure(ctx: AuthContext, login: PendingLogin, reason: 'code' | 'enrolment_code' | IssuedCodeRefusal): Promise<void> {
     try {
       await this.tenantContext.runInTenantContext(ctx, (manager) =>
         this.audit.record(manager, ctx, AuditAction.MFA_CHALLENGE_FAILED, { targetUserId: login.userId, metadata: { reason, authProvider: login.authProvider } }),
