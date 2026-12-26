@@ -5,11 +5,11 @@ import 'package:provider/provider.dart';
 
 import '../../core/api/api_client.dart';
 import '../../core/auth/auth_provider.dart';
-import '../security/security_platform.dart';
+import '../../core/auth/enrolment_material.dart';
+import '../../core/services/security_platform.dart';
+import '../../core/widgets/recovery_code_grid.dart';
 import '../security/security_tokens.dart';
-import '../security/two_factor/two_factor_api.dart';
 import '../security/widgets/otp_code_field.dart';
-import '../security/widgets/recovery_code_grid.dart';
 import '../security/widgets/security_icon.dart';
 import '../security/widgets/security_kit.dart';
 

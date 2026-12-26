@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
 
-import '../security/security_platform.dart';
+import '../../core/services/security_platform.dart';
 import '../security/widgets/security_icon.dart';
 import '../security/widgets/security_kit.dart';
 

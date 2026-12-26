@@ -13,7 +13,7 @@ import 'package:rab_staff/core/auth/auth_provider.dart';
 import 'package:rab_staff/core/auth/biometric_authenticator.dart';
 import 'package:rab_staff/core/models/current_user.dart';
 import 'package:rab_staff/core/theme/tokens.dart';
-import 'package:rab_staff/features/security/security_platform.dart';
+import 'package:rab_staff/core/services/security_platform.dart';
 
 import 'biometric_test_support.dart';
 

@@ -15,7 +15,7 @@ import 'features/venue_manager/venue_manager_screens.dart';
 import 'navigation/console_entry_screen.dart';
 import 'core/theme/tokens.dart';
 import 'features/auth_flow/auth_flow_shell.dart';
-import 'features/security/security_platform.dart';
+import 'core/services/security_platform.dart';
 import 'features/welcome/premium_splash.dart';
 import 'features/home/attendance_provider.dart';
 import 'core/offline_sync/offline_sync_client.dart';

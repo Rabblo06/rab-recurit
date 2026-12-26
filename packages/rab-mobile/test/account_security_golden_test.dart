@@ -15,6 +15,7 @@ import 'package:rab_staff/features/login/update_required_screen.dart';
 import 'package:rab_staff/features/profile/security_screen.dart';
 import 'package:rab_staff/features/security/two_factor/change_two_factor_screens.dart';
 import 'package:rab_staff/features/security/two_factor/enrolment_screens.dart';
+import 'package:rab_staff/core/auth/enrolment_material.dart';
 import 'package:rab_staff/features/security/two_factor/two_factor_api.dart';
 
 import 'support/account_security_test_support.dart';

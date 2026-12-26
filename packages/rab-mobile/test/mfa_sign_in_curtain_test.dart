@@ -10,7 +10,7 @@ import 'package:rab_staff/app.dart';
 import 'package:rab_staff/core/api/api_client.dart';
 import 'package:rab_staff/core/auth/auth_provider.dart';
 import 'package:rab_staff/core/auth/biometric_authenticator.dart';
-import 'package:rab_staff/features/security/security_platform.dart';
+import 'package:rab_staff/core/services/security_platform.dart';
 import 'package:rab_staff/navigation/app_shell.dart';
 
 import 'support/account_security_test_support.dart';
