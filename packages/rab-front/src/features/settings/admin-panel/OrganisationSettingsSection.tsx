@@ -22,6 +22,12 @@ export interface OrganisationSettingsView {
   twoFactorRequired?: boolean;
 }
 
+/** One answer for 403 and 404: a refusal never says whether the organisation exists. */
+const NOT_ALLOWED = 'You can’t change this setting.';
+
+/** A save answer that does not carry the switch as a boolean is not a confirmation. */
+class UnconfirmedSaveError extends Error {}
+
 const PROVIDERS: Array<{ key: ProviderKey; field: string; label: string }> = [
   { key: 'password', field: 'passwordAuthEnabled', label: 'Password' },
   { key: 'google', field: 'googleAuthEnabled', label: 'Google' },
@@ -137,14 +143,30 @@ export default function OrganisationSettingsSection({ organisationId }: { organi
     onSuccess: (view) => applied(view),
     onSettled: () => setConfirmPasswordOff(false),
   });
-  /** Same route as the sign-in methods; the server re-checks the platform admin and audits the change. No optimistic flip. */
+  /**
+   * Same route as the sign-in methods; the server re-checks the platform admin and audits the change. No optimistic
+   * flip. No "Try again" either: a retry must never be replayed against an organisation the admin has since switched
+   * to (the drawer also remounts this section per organisation).
+   */
   const saveTwoFactor = useFeedbackMutation<OrganisationSettingsView, boolean>({
-    mutationFn: async (next) => (await api.patch<OrganisationSettingsView>(`${base}/security`, { twoFactorRequired: next })).data,
+    mutationFn: async (next) => {
+      const view = (await api.patch<OrganisationSettingsView>(`${base}/security`, { twoFactorRequired: next })).data;
+      if (typeof view?.twoFactorRequired !== 'boolean') throw new UnconfirmedSaveError('unconfirmed');
+      return view;
+    },
+    offerRetry: false,
     successMessage: (view) =>
       view.twoFactorRequired ? 'Two-factor authentication is now required.' : 'Two-factor authentication is no longer required.',
-    errorFeedback: { fallback: 'Could not change the two-factor requirement. Please try again.' },
+    errorFeedback: {
+      fallback: 'Could not change the two-factor requirement. Please try again.',
+      messages: { forbidden: NOT_ALLOWED, not_found: NOT_ALLOWED },
+    },
     onSuccess: (view) => applied(view),
-    onSettled: () => setConfirmTwoFactorOn(false),
+    // Success or not, show what the server holds now.
+    onSettled: () => {
+      setConfirmTwoFactorOn(false);
+      void qc.invalidateQueries({ queryKey: key, exact: true });
+    },
   });
   const removeLogo = useFeedbackMutation<OrganisationSettingsView, void>({
     mutationFn: async () => (await api.delete<OrganisationSettingsView>(`${base}/logo`)).data,

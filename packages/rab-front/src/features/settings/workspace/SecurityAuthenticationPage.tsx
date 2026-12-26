@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { Link } from 'react-router-dom';
 import { api } from '../../../shared/api';
 import ConfirmDialog from '../../../shared/components/ConfirmDialog';
 import { FormSkeleton } from '../../../shared/components/LoadingState';
@@ -18,7 +19,10 @@ interface AuthProvidersResponse {
   microsoft: ProviderState;
   /** The organisation's "Require two-factor" switch. Absent on a server without it: the row is not shown. */
   twoFactorRequired?: boolean;
-  /** Presentation only (the CEO, or a platform admin signed in to this organisation). The server re-checks every write. */
+  /**
+   * Presentation only: true for this organisation's CEO alone, false for everyone else, a platform admin included (who
+   * changes it in Admin Panel → Organisations). The server re-checks every write.
+   */
   canChangeTwoFactorRequirement?: boolean;
 }
 
@@ -47,15 +51,18 @@ const REQUIRE_DESCRIPTION =
 /** One answer for 403 and 404: a refusal never says whether anything else exists. */
 const NOT_ALLOWED = 'You can’t change this setting.';
 
+/** A save answer that does not carry the switch as a boolean is not a confirmation. */
+class UnconfirmedSaveError extends Error {}
+
 /**
  * P1C.1B — Settings -> Security -> Authentication. The sign-in methods are READ-ONLY here (W6-E2E-04, owner decision
  * 2026-10-23): a platform administrator changes them in Admin Panel → Organisations.
  *
  * "Require two-factor authentication" (owner decision 2026-12-26, the same as Twenty's workspace switch,
  * twenty-front `modules/settings/security/components/TwoFactorAuthenticationSwitch.tsx`) is the one exception: the
- * organisation's CEO or a platform admin may change it here. Whether the control is offered comes from the server
- * (`canChangeTwoFactorRequirement`). The server re-checks the role, takes the organisation from the session and audits
- * every change. Unlike Twenty, the switch never flips before the server answers, so it never shows a value the server
+ * organisation's CEO may change it here; a platform admin sees it read-only, with a link to Admin Panel → Organisations,
+ * where they change it. Whether the control is offered comes from the server (`canChangeTwoFactorRequirement`). The
+ * server re-checks the role, takes the organisation from the session and audits every change. Unlike Twenty, the switch never flips before the server answers, so it never shows a value the server
  * did not save.
  */
 export default function SecurityAuthenticationPage() {
@@ -67,17 +74,33 @@ export default function SecurityAuthenticationPage() {
       (await api.get<AuthProvidersResponse>('/workspace/security')).data,
   });
 
+  const canChange = data?.canChangeTwoFactorRequirement === true;
+  // Only for the read-only row: a platform admin is pointed to the admin panel, where they change it.
+  const { data: me } = useQuery({
+    queryKey: ['me'],
+    queryFn: async () =>
+      (await api.get<{ isPlatformAdmin?: boolean }>('/auth/me')).data,
+    staleTime: 5 * 60 * 1000,
+    enabled: typeof data?.twoFactorRequired === 'boolean' && !canChange,
+  });
+
   const saveRequirement = useFeedbackMutation<
     { twoFactorRequired: boolean },
     boolean
   >({
-    mutationFn: async (next) =>
-      (
+    mutationFn: async (next) => {
+      const saved = (
         await api.patch<{ twoFactorRequired: boolean }>(
           '/workspace/security/two-factor',
           { twoFactorRequired: next },
         )
-      ).data,
+      ).data;
+      // Only a boolean in the answer confirms the save; anything else is shown as a failure (and re-read below).
+      if (typeof saved?.twoFactorRequired !== 'boolean') {
+        throw new UnconfirmedSaveError('unconfirmed');
+      }
+      return saved;
+    },
     successMessage: (saved) =>
       saved.twoFactorRequired
         ? 'Two-factor authentication is now required.'
@@ -107,7 +130,7 @@ export default function SecurityAuthenticationPage() {
 
   const hasRequirement = typeof data.twoFactorRequired === 'boolean';
   const required = data.twoFactorRequired === true;
-  const canChange = data.canChangeTwoFactorRequirement === true;
+  const isPlatformAdmin = me?.isPlatformAdmin === true;
   const busy = saveRequirement.busy;
 
   return (
@@ -180,8 +203,15 @@ export default function SecurityAuthenticationPage() {
                     margin: '2px 0 0',
                   }}
                 >
-                  Your organisation’s CEO or a platform administrator can change
-                  this.
+                  Only your organisation’s CEO can change this here.
+                  {isPlatformAdmin && (
+                    <>
+                      {' '}
+                      <Link to="/settings/admin">
+                        Change this in the admin panel
+                      </Link>
+                    </>
+                  )}
                 </p>
               )}
             </div>

@@ -1,4 +1,5 @@
 import { fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { QueryClientProvider } from '@tanstack/react-query';
 
 import { api } from '../../../shared/api';
 import { TOAST_EVENT, type ToastDetail } from '../../../shared/lib/toast';
@@ -67,7 +68,9 @@ it('has no two-factor row on a server that does not send the field', async () =>
 });
 
 it('turns it on after the confirm dialog; the box moves only on the server answer', async () => {
-  routeGet(get, { [base]: view(false) });
+  // The server's stored value: the re-read after the save (review L1) must show what it holds.
+  let stored = false;
+  routeGet(get, { [base]: () => view(stored) });
   renderWithQuery(<OrganisationSettingsSection organisationId="org-1" />);
   await screen.findByRole('checkbox', {
     name: 'Require two-factor authentication',
@@ -96,6 +99,7 @@ it('turns it on after the confirm dialog; the box moves only on the server answe
   expect(box()).not.toBeChecked();
   expect(toasts).toEqual([]);
 
+  stored = true;
   answer({ data: view(true) });
   await waitFor(() => expect(box()).toBeChecked());
   expect(toasts).toEqual([
@@ -108,12 +112,16 @@ it('turns it on after the confirm dialog; the box moves only on the server answe
 });
 
 it('turns it off without a dialog', async () => {
-  routeGet(get, { [base]: view(true) });
+  let stored = true;
+  routeGet(get, { [base]: () => view(stored) });
   renderWithQuery(<OrganisationSettingsSection organisationId="org-1" />);
   await screen.findByRole('checkbox', {
     name: 'Require two-factor authentication',
   });
-  patch.mockResolvedValueOnce({ data: view(false) });
+  patch.mockImplementationOnce(async () => {
+    stored = false;
+    return { data: view(false) };
+  });
 
   fireEvent.click(box());
   expect(screen.queryByRole('alertdialog')).toBeNull();
@@ -129,6 +137,122 @@ it('turns it off without a dialog', async () => {
       message: 'Two-factor authentication is no longer required.',
     }),
   ]);
+});
+
+const errors = () => toasts.filter((t) => t.variant === 'error');
+const openAndConfirm = async () => {
+  fireEvent.click(
+    await screen.findByRole('checkbox', {
+      name: 'Require two-factor authentication',
+    }),
+  );
+  fireEvent.click(
+    within(screen.getByRole('alertdialog')).getByRole('button', {
+      name: 'Require two-factor',
+    }),
+  );
+};
+
+it('review L3: a 403 and a 404 give the identical message', async () => {
+  const messageFor = async (status: number) => {
+    toasts = [];
+    get.mockReset();
+    patch.mockReset();
+    routeGet(get, { [base]: view(false) });
+    const { unmount } = renderWithQuery(
+      <OrganisationSettingsSection organisationId="org-1" />,
+    );
+    patch.mockRejectedValueOnce(
+      axiosError(status, {
+        message: status === 403 ? 'Forbidden resource' : 'Not Found',
+      }),
+    );
+    await openAndConfirm();
+    await waitFor(() => expect(errors()).toHaveLength(1));
+    const text = errors()[0].message;
+    unmount();
+    return text;
+  };
+  const forbidden = await messageFor(403);
+  const notFound = await messageFor(404);
+  expect(forbidden).toBe('You can’t change this setting.');
+  expect(notFound).toBe(forbidden);
+});
+
+it('review M1: a failed save offers no "Try again", so nothing can be replayed against another organisation', async () => {
+  const base2 = '/admin/organisations/org-2/settings';
+  routeGet(get, {
+    [base]: view(false),
+    [base2]: {
+      ...view(false),
+      organisation: {
+        ...view(false).organisation,
+        id: 'org-2',
+        name: 'Other Org',
+      },
+    },
+  });
+  const { qc, rerender } = renderWithQuery(
+    <OrganisationSettingsSection organisationId="org-1" />,
+  );
+  patch.mockRejectedValueOnce(axiosError(500, {}));
+  await openAndConfirm();
+  await waitFor(() => expect(errors()).toHaveLength(1));
+  expect(errors()[0].action).toBeUndefined();
+
+  rerender(
+    <QueryClientProvider client={qc}>
+      <OrganisationSettingsSection organisationId="org-2" />
+    </QueryClientProvider>,
+  );
+  await screen.findByDisplayValue('Other Org');
+  // Whatever the toast carried, running it must not reach org-2.
+  errors()[0].action?.onClick();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(
+    patch.mock.calls.filter(([url]) => String(url).startsWith(base2)),
+  ).toHaveLength(0);
+  expect(patch).toHaveBeenCalledTimes(1);
+});
+
+it('review L1: after a failure the box shows what the server holds on the re-read', async () => {
+  let stored = false;
+  routeGet(get, { [base]: () => view(stored) });
+  renderWithQuery(<OrganisationSettingsSection organisationId="org-1" />);
+  // The save reached the server but the answer was lost (network error); the server now holds "on".
+  patch.mockImplementationOnce(async () => {
+    stored = true;
+    throw { isAxiosError: true, message: 'Network Error' };
+  });
+  await openAndConfirm();
+  await waitFor(() => expect(errors()).toHaveLength(1));
+  await waitFor(() => expect(box()).toBeChecked());
+});
+
+it('review L2: an answer without the field as a boolean is not a confirmation', async () => {
+  routeGet(get, { [base]: view(false) });
+  renderWithQuery(<OrganisationSettingsSection organisationId="org-1" />);
+  patch.mockResolvedValueOnce({ data: {} });
+  await openAndConfirm();
+  await waitFor(() => expect(errors()).toHaveLength(1));
+  expect(toasts.some((t) => t.variant === 'success')).toBe(false);
+  expect(box()).not.toBeChecked();
+});
+
+it('a server error (5xx) keeps the old value with the failure copy', async () => {
+  routeGet(get, { [base]: view(true) });
+  renderWithQuery(<OrganisationSettingsSection organisationId="org-1" />);
+  patch.mockRejectedValueOnce(axiosError(500, {}));
+  fireEvent.click(
+    await screen.findByRole('checkbox', {
+      name: 'Require two-factor authentication',
+    }),
+  );
+  await waitFor(() => expect(errors()).toHaveLength(1));
+  expect(errors()[0].message).toBe(
+    'Could not change the two-factor requirement. Please try again.',
+  );
+  expect(box()).toBeChecked();
 });
 
 it('a refusal (unknown organisation, 404) keeps the old value and shows one error', async () => {

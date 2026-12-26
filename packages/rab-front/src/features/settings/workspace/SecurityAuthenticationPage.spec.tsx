@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { MemoryRouter } from 'react-router-dom';
 import SecurityAuthenticationPage from './SecurityAuthenticationPage';
 import { api } from '../../../shared/api';
 import { toast } from '../../../shared/lib/toast';
@@ -32,7 +33,9 @@ function mount() {
   });
   render(
     <QueryClientProvider client={qc}>
-      <SecurityAuthenticationPage />
+      <MemoryRouter>
+        <SecurityAuthenticationPage />
+      </MemoryRouter>
     </QueryClientProvider>,
   );
   return qc;
@@ -67,27 +70,74 @@ it('shows the organisation sign-in methods read-only, with no control that could
 });
 
 describe('Require two-factor authentication (owner 2026-12-26, like Twenty)', () => {
+  /** Answers `/workspace/security` with `security` and `/auth/me` with `me`. */
+  const serve = (security: object, me: object) =>
+    get.mockImplementation(async (url: string) => ({
+      data: url === '/auth/me' ? me : security,
+    }));
+
   it('shows a read-only badge, never a control, when the server says the caller cannot change it', async () => {
-    get.mockResolvedValue({
-      data: {
+    serve(
+      {
         ...PROVIDERS,
         twoFactorRequired: true,
         canChangeTwoFactorRequirement: false,
       },
-    });
+      { isPlatformAdmin: false, roles: ['MANAGER'] },
+    );
     mount();
 
     expect(
       await screen.findByLabelText('Require two-factor authentication on'),
     ).toBeInTheDocument();
     expect(
-      screen.getByText(
-        'Your organisation’s CEO or a platform administrator can change this.',
-      ),
+      screen.getByText('Only your organisation’s CEO can change this here.'),
+    ).toBeInTheDocument();
+    await waitFor(() => expect(get).toHaveBeenCalledWith('/auth/me'));
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(screen.queryByRole('switch')).toBeNull();
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    expect(patch).not.toHaveBeenCalled();
+  });
+
+  /** C5 (12-26): the tenant route is CEO-only; a platform admin changes it in Admin Panel → Organisations. */
+  it('gives a platform admin the read-only row and a link to the admin panel, never the switch', async () => {
+    serve(
+      {
+        ...PROVIDERS,
+        twoFactorRequired: false,
+        canChangeTwoFactorRequirement: false,
+      },
+      { isPlatformAdmin: true, roles: ['MANAGER'] },
+    );
+    mount();
+
+    const link = await screen.findByRole('link', {
+      name: 'Change this in the admin panel',
+    });
+    expect(link).toHaveAttribute('href', '/settings/admin');
+    expect(
+      screen.getByLabelText('Require two-factor authentication off'),
     ).toBeInTheDocument();
     expect(screen.queryByRole('switch')).toBeNull();
     expect(screen.queryByRole('checkbox')).toBeNull();
     expect(patch).not.toHaveBeenCalled();
+  });
+
+  it('does not ask who the caller is when the server already offers the CEO the switch', async () => {
+    serve(
+      {
+        ...PROVIDERS,
+        twoFactorRequired: false,
+        canChangeTwoFactorRequirement: true,
+      },
+      { isPlatformAdmin: true, roles: ['CEO'] },
+    );
+    mount();
+
+    expect(await screen.findByRole('switch')).toBeInTheDocument();
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(get).not.toHaveBeenCalledWith('/auth/me');
   });
 
   it('turns it on only after the confirm dialog, and only once the server has saved it', async () => {
@@ -257,5 +307,32 @@ describe('Require two-factor authentication (owner 2026-12-26, like Twenty)', ()
       'Could not change the two-factor requirement. Please try again.',
     );
     expect(requireSwitch()).toBeChecked();
+  });
+
+  it('review L2: an answer without the field as a boolean is not a confirmation; the page re-reads', async () => {
+    get.mockResolvedValue({
+      data: {
+        ...PROVIDERS,
+        twoFactorRequired: false,
+        canChangeTwoFactorRequirement: true,
+      },
+    });
+    patch.mockResolvedValue({ data: {} });
+    mount();
+
+    fireEvent.click(
+      await screen.findByRole('switch', {
+        name: 'Require two-factor authentication',
+      }),
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Require two-factor' }));
+    await waitFor(() => expect(toastError).toHaveBeenCalled());
+    expect(toastSuccess).not.toHaveBeenCalled();
+    expect(requireSwitch()).not.toBeChecked();
+    await waitFor(() =>
+      expect(
+        get.mock.calls.filter(([url]) => url === '/workspace/security').length,
+      ).toBeGreaterThan(1),
+    );
   });
 });
