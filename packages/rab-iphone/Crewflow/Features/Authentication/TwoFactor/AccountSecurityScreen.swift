@@ -79,6 +79,9 @@ private struct AccountSecurityContent: View {
     @State private var biometricBusy = false
     @State private var biometricMessage: String?
     @State private var showPasswordReset = false
+    /// Owner H67 (2a): a turn-off that ended every session of the account. The
+    /// cover's dismissal then re-reads nothing (it would only 401).
+    @State private var signedOutEverywhere = false
 
     init(api: TwoFactorAPI, session: SessionCoordinator) {
         _session = ObservedObject(wrappedValue: session)
@@ -99,7 +102,10 @@ private struct AccountSecurityContent: View {
         }
         .task { await model.load() }
         .refreshable { await model.load(silent: true) }
-        .fullScreenCover(item: $flow, onDismiss: { Task { @MainActor in await model.load(silent: true) } }) { flow in
+        .fullScreenCover(item: $flow, onDismiss: {
+            if signedOutEverywhere { return }
+            Task { @MainActor in await model.load(silent: true) }
+        }) { flow in
             flowView(flow)
                 .environmentObject(session)
         }
@@ -117,7 +123,18 @@ private struct AccountSecurityContent: View {
         case .setUp:
             TwoFactorSetupFlow(api: model.api, email: email, hasPassword: hasPassword) { self.flow = nil }
         case .turnOff:
-            TurnOffTwoFactorView(api: model.api, hasPassword: hasPassword) { self.flow = nil }
+            TurnOffTwoFactorView(
+                api: model.api,
+                hasPassword: hasPassword,
+                enforced: model.status?.enforced ?? false,
+                onSignedOut: {
+                    // The server already ended every session (owner H67 (2a)):
+                    // sign out now; the next sign-in asks for set-up again.
+                    signedOutEverywhere = true
+                    self.flow = nil
+                    Task { @MainActor in await session.logout() }
+                }
+            ) { self.flow = nil }
         case .regenerate:
             RegenerateCodesView(api: model.api, email: email, hasPassword: hasPassword) { self.flow = nil }
         }
@@ -192,13 +209,13 @@ private struct AccountSecurityContent: View {
         .accessibilityIdentifier("security.twoFactor.codesLeft")
         SecurityButton("Get new recovery codes", kind: .secondary) { flow = .regenerate }
             .accessibilityIdentifier("security.twoFactor.newCodes")
+        // Owner H67 (2a): "Turn off" stays while enforced; it signs out.
         if status.enforced {
-            Text("Two-factor authentication is required for your account and can’t be turned off.")
+            Text("Your organisation requires two-factor authentication for your account. Turning it off signs you out everywhere.")
                 .scheduleType(SecurityType.caption)
-        } else {
-            SecurityLinkButton("Turn off 2FA") { flow = .turnOff }
-                .accessibilityIdentifier("security.twoFactor.turnOff")
         }
+        SecurityLinkButton("Turn off 2FA") { flow = .turnOff }
+            .accessibilityIdentifier("security.twoFactor.turnOff")
     }
 
     @ViewBuilder

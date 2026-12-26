@@ -11,7 +11,11 @@ final class TwoFactorProofModel: ObservableObject {
     }
 
     enum Outcome: Equatable {
+        /// 204: off, and this session stays.
         case turnedOff
+        /// 200 `{signedOut: true}` (owner H67 (2a)): every session of the
+        /// account ended, this one included. The caller signs out at once.
+        case signedOut
         case newCodes([String])
     }
 
@@ -62,8 +66,8 @@ final class TwoFactorProofModel: ObservableObject {
         do {
             switch action {
             case .turnOff:
-                try await api.disable(currentPassword: password, code: factor)
-                finish(.turnedOff)
+                let signedOut = try await api.disable(currentPassword: password, code: factor)
+                finish(signedOut ? .signedOut : .turnedOff)
             case .regenerate:
                 let codes = try await api.regenerateRecoveryCodes(currentPassword: password, code: factor)
                 acknowledged = false
@@ -95,19 +99,43 @@ final class TwoFactorProofModel: ObservableObject {
     }
 }
 
+/// M12. While the organisation requires two-factor ([enforced]) turning it off
+/// is allowed, like Twenty (owner H67 (2a); Twenty
+/// `DeleteTwoFactorAuthenticationMethod.tsx:76-77`): the screen warns first that
+/// it signs the person out everywhere, and [onSignedOut] runs on the server's
+/// `{signedOut: true}`. The outcome follows the server's answer, never
+/// [enforced] alone.
 struct TurnOffTwoFactorView: View {
     private let api: TwoFactorAPI
     private let hasPassword: Bool
+    private let enforced: Bool
+    private let onSignedOut: () -> Void
     private let onClose: () -> Void
 
-    init(api: TwoFactorAPI, hasPassword: Bool, onClose: @escaping () -> Void) {
+    init(
+        api: TwoFactorAPI,
+        hasPassword: Bool,
+        enforced: Bool = false,
+        onSignedOut: @escaping () -> Void = {},
+        onClose: @escaping () -> Void
+    ) {
         self.api = api
         self.hasPassword = hasPassword
+        self.enforced = enforced
+        self.onSignedOut = onSignedOut
         self.onClose = onClose
     }
 
     var body: some View {
-        TwoFactorProofScreen(action: .turnOff, api: api, email: "", hasPassword: hasPassword, onClose: onClose)
+        TwoFactorProofScreen(
+            action: .turnOff,
+            api: api,
+            email: "",
+            hasPassword: hasPassword,
+            enforced: enforced,
+            onSignedOut: onSignedOut,
+            onClose: onClose
+        )
     }
 }
 
@@ -135,11 +163,23 @@ private struct TwoFactorProofScreen: View {
     /// code field, so it could not be tapped without scrolling first (ci-iphone run 40169603561).
     @State private var focusCode = false
     private let email: String
+    private let enforced: Bool
+    private let onSignedOut: () -> Void
     private let onClose: () -> Void
 
-    init(action: TwoFactorProofModel.Action, api: TwoFactorAPI, email: String, hasPassword: Bool, onClose: @escaping () -> Void) {
+    init(
+        action: TwoFactorProofModel.Action,
+        api: TwoFactorAPI,
+        email: String,
+        hasPassword: Bool,
+        enforced: Bool = false,
+        onSignedOut: @escaping () -> Void = {},
+        onClose: @escaping () -> Void
+    ) {
         _model = StateObject(wrappedValue: TwoFactorProofModel(action: action, api: api, hasPassword: hasPassword))
         self.email = email
+        self.enforced = enforced
+        self.onSignedOut = onSignedOut
         self.onClose = onClose
     }
 
@@ -158,12 +198,13 @@ private struct TwoFactorProofScreen: View {
                     onDone: onClose
                 )
                 .sensitiveContentShield()
-            case .turnedOff?, .none:
+            case .turnedOff?, .signedOut?, .none:
                 form
             }
         }
         .interactiveDismissDisabled(model.busy || model.outcome != nil)
         .onChange(of: model.outcome) { outcome in
+            if outcome == .signedOut { onSignedOut() }
             if outcome == .turnedOff { onClose() }
         }
     }
@@ -174,7 +215,9 @@ private struct TwoFactorProofScreen: View {
             SecurityHeading(
                 turnOff ? "Turn off two-factor authentication?" : "Get new recovery codes",
                 message: turnOff
-                    ? "Your password will be the only step needed to sign in."
+                    ? (enforced
+                        ? "Your organisation requires two-factor authentication. Turning it off signs you out everywhere, and you’ll set it up again at your next sign-in."
+                        : "Your password will be the only step needed to sign in.")
                     : "Confirm your identity to replace your current recovery codes."
             )
             if model.hasPassword {
@@ -193,7 +236,9 @@ private struct TwoFactorProofScreen: View {
             factorInput
             SecurityNotice(
                 turnOff
-                    ? "Your authenticator and recovery codes will stop working."
+                    ? (enforced
+                        ? "Your authenticator and recovery codes will stop working, and you’ll be signed out on every device, this one included."
+                        : "Your authenticator and recovery codes will stop working.")
                     : "All previous recovery codes will stop working. Save your new set.",
                 kind: .warning
             )

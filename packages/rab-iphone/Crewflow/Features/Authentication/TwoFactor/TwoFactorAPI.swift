@@ -179,9 +179,40 @@ struct TwoFactorAPI {
         try await api.post("/auth/mfa/recovery-codes", body: ProofBody(currentPassword: currentPassword, code: code), as: RecoveryCodesResponse.self).recoveryCodes
     }
 
-    /// 204.
-    func disable(currentPassword: String?, code: String) async throws {
-        try await api.post("/auth/mfa/disable", body: ProofBody(currentPassword: currentPassword, code: code))
+    /// Two answers (owner H67 (2a), "same as Twenty"):
+    /// - 204 → false: two-factor is off and this session stays (the server
+    ///   ended the account's other sessions);
+    /// - 200 `{"signedOut": true}` → true: the organisation requires two-factor,
+    ///   so the server ended EVERY session of the account, this one included,
+    ///   and the next sign-in asks for set-up again. The caller signs out now.
+    /// Only a literal `true` counts; any other body is the 204 case (a revoked
+    /// session the app failed to notice still ends on its next 401).
+    func disable(currentPassword: String?, code: String) async throws -> Bool {
+        let answer = try await api.requestOptional(
+            .post,
+            "/auth/mfa/disable",
+            body: ProofBody(currentPassword: currentPassword, code: code),
+            as: TwoFactorDisableAnswer.self
+        )
+        return answer?.signedOut == true
+    }
+}
+
+/// The body of `POST /auth/mfa/disable` when there is one. Lenient on purpose:
+/// a missing, non-boolean or malformed `signedOut` reads as false, so a server
+/// that already turned two-factor off is never reported as a failure.
+struct TwoFactorDisableAnswer: Decodable {
+    let signedOut: Bool
+
+    private enum CodingKeys: String, CodingKey { case signedOut }
+
+    init(from decoder: Decoder) throws {
+        guard let container = try? decoder.container(keyedBy: CodingKeys.self),
+              let value = try? container.decode(Bool.self, forKey: .signedOut) else {
+            signedOut = false
+            return
+        }
+        signedOut = value
     }
 }
 
