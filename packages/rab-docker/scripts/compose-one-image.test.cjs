@@ -673,6 +673,17 @@ test('DENIAL option A: db-setup missing, on another image, with another entrypoi
   m = good();
   m.services['db-setup'].environment.CREWFLOW_DB_WAIT_SECONDS = '${CREWFLOW_DB_WAIT_SECONDS:-5}';
   refused(m, /db-setup: CREWFLOW_DB_WAIT_SECONDS is not the committed/);
+  // The KEY=value list form Compose renders once an override adds keys to db-setup (the DigitalOcean A13 CA path): the same
+  // rule, read from the list: the committed expression passes; missing, another value, or a bare key is refused.
+  m = good();
+  m.services['db-setup'].environment = [`CREWFLOW_DB_WAIT_SECONDS=${WAIT_SECONDS_EXPR}`, 'PG_SSL_CA_CERT_PATH=/run/secrets/do-pg-ca.crt'];
+  assert.deepEqual(checkModel(m, 'list'), []);
+  m.services['db-setup'].environment = ['PG_SSL_CA_CERT_PATH=/run/secrets/do-pg-ca.crt'];
+  refused(m, /db-setup: CREWFLOW_DB_WAIT_SECONDS is missing/);
+  m.services['db-setup'].environment = ['CREWFLOW_DB_WAIT_SECONDS=${CREWFLOW_DB_WAIT_SECONDS:-5}'];
+  refused(m, /db-setup: CREWFLOW_DB_WAIT_SECONDS is not the committed/);
+  m.services['db-setup'].environment = ['CREWFLOW_DB_WAIT_SECONDS'];
+  refused(m, /db-setup: CREWFLOW_DB_WAIT_SECONDS is not the committed/);
   m = good();
   m.services['db-setup'].init = true;
   refused(m, /db-setup: init: true is refused/);

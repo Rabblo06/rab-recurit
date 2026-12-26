@@ -15,13 +15,21 @@
 #     closed (db-setup waits for a bundled db that never starts and exits 70; rab-api never starts).
 #   - the default network gets a FIXED subnet, so the address rab-api sees for the host's edge proxy is known before the
 #     first start: the host-side Caddy connects to 127.0.0.1:${CREWFLOW_API_HOST_PORT}, Docker forwards that connection
-#     from the bridge gateway 172.16.30.1, and runtime.env's TRUSTED_PROXY_CIDRS is exactly 172.16.30.1/32 (the only peer
+#     from the bridge gateway 172.16.30.1, and TRUSTED_PROXY_CIDRS (committed below) is exactly 172.16.30.1/32 (the only peer
 #     whose CF-Connecting-IP / X-Forwarded-For rab-api believes). CAUTION: EVERY process on the host (and any container
 #     with network_mode: host, e.g. a monitoring agent) that connects to 127.0.0.1:${CREWFLOW_API_HOST_PORT} also arrives
 #     as 172.16.30.1 and is trusted the same way; run nothing else on the droplet that sends requests to rab-api.
 #     172.16.30.0/24 is outside Docker's default address pools (172.17.0.0/16-172.31.0.0/16 and 192.168.0.0/16), so Docker
 #     never hands it to another network, and outside DigitalOcean's VPC ranges (10.x). Change it only together with
 #     TRUSTED_PROXY_CIDRS and the gate (verify-digitalocean.cjs EDGE_SUBNET).
+#   - TRUSTED_PROXY_CIDRS=172.16.30.1/32 is COMMITTED here on rab-api and rab-worker, byte-identical (owner answer H45,
+#     2026-12-26: on DigitalOcean trust only Caddy's address). It is no longer an operator value: runtime.env must not set it
+#     (an env_file value would be silently overridden by this line; the gate refuses it).
+#   - the cluster CA at a FIXED path (owner answer A13 / Q33 (a), 2026-12-26): PG_SSL_CA_CERT_PATH=/run/secrets/do-pg-ca.crt
+#     is committed on db-setup, db-harden, rab-api and rab-worker, and ${CREWFLOW_SECRETS_DIR}/do-pg-ca.crt is mounted there
+#     read-only on the same four (sslmode=verify-full stays required by the gates). The operator places the CA file once,
+#     next to the other secret files (DIGITALOCEAN.md "The database CA certificate"); database.env must not set
+#     PG_SSL_CA_CERT_PATH and compose.env no longer names CREWFLOW_PG_CA_FILE (both refused).
 #
 # NOT here, on purpose:
 #   - no edge/proxy container: only rab-api publishes, on loopback (the gates refuse any other published port). The TLS
@@ -36,6 +44,28 @@ services:
   db:
     deploy:
       replicas: 0
+  db-setup:
+    environment:
+      PG_SSL_CA_CERT_PATH: /run/secrets/do-pg-ca.crt
+    volumes:
+      - ${CREWFLOW_SECRETS_DIR:?CREWFLOW_SECRETS_DIR must name the host secret directory}/do-pg-ca.crt:/run/secrets/do-pg-ca.crt:ro
+  db-harden:
+    environment:
+      PG_SSL_CA_CERT_PATH: /run/secrets/do-pg-ca.crt
+    volumes:
+      - ${CREWFLOW_SECRETS_DIR:?CREWFLOW_SECRETS_DIR must name the host secret directory}/do-pg-ca.crt:/run/secrets/do-pg-ca.crt:ro
+  rab-api:
+    environment:
+      PG_SSL_CA_CERT_PATH: /run/secrets/do-pg-ca.crt
+      TRUSTED_PROXY_CIDRS: 172.16.30.1/32
+    volumes:
+      - ${CREWFLOW_SECRETS_DIR:?CREWFLOW_SECRETS_DIR must name the host secret directory}/do-pg-ca.crt:/run/secrets/do-pg-ca.crt:ro
+  rab-worker:
+    environment:
+      PG_SSL_CA_CERT_PATH: /run/secrets/do-pg-ca.crt
+      TRUSTED_PROXY_CIDRS: 172.16.30.1/32
+    volumes:
+      - ${CREWFLOW_SECRETS_DIR:?CREWFLOW_SECRETS_DIR must name the host secret directory}/do-pg-ca.crt:/run/secrets/do-pg-ca.crt:ro
 
 networks:
   default:

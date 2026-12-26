@@ -82,7 +82,12 @@ function dbSetupStartProblems(services, { requireWait = false, renderedWait, whe
   if (requireWait && form !== 'wait') out.push(`db-setup: must start through the wait-for-db wrapper${where} (no depends_on: db; with CREWFLOW_BUNDLED_DB=0 there is no db container)`);
   if (form === 'wait') {
     if (depNames.length) out.push(`db-setup: has depends_on (${depNames.join(', ')})${where}; it waits for the database itself (a dependency on db that may have no container stops it on OpenShip)`);
-    const env = setup.environment ?? {};
+    // Compose renders a merged environment as a KEY=value list (e.g. `config --no-interpolate` once an override adds keys
+    // to db-setup, as the DigitalOcean override does for A13): read both forms; a bare KEY (no "=") has no value.
+    const rawEnv = setup.environment ?? {};
+    const env = Array.isArray(rawEnv)
+      ? Object.fromEntries(rawEnv.map((e) => { const t = String(e); const i = t.indexOf('='); return i < 0 ? [t, undefined] : [t.slice(0, i), t.slice(i + 1)]; }))
+      : rawEnv;
     const want = renderedWait === undefined ? WAIT_SECONDS_EXPR : renderedWait;
     if (!(WAIT_SECONDS_KEY in env)) out.push(`db-setup: ${WAIT_SECONDS_KEY} is missing${where} (committed: ${WAIT_SECONDS_EXPR})`);
     else if (want === null ? waitSecondsProblem(env[WAIT_SECONDS_KEY]) !== null : String(env[WAIT_SECONDS_KEY]) !== String(want)) {

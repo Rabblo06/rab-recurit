@@ -20,7 +20,9 @@
  *   - decision 24 a, Managed PostgreSQL: the bundled db off (CREWFLOW_BUNDLED_DB=0 AND 0 replicas), PG_ADMIN_URL on a
  *     *.db.ondigitalocean.com host, the DIRECT port 25060 (never the pool port 25061), sslmode=verify-full only (the generic
  *     gate also accepts require / verify-ca), the crewflow_owner URL on the same host, port and database, the cluster CA
- *     mounted (CREWFLOW_PG_CA_FILE) and named in database.env (PG_SSL_CA_CERT_PATH=/run/crewflow/pg-ca.crt);
+ *     at the FIXED path the override commits (owner A13 / Q33 (a)): PG_SSL_CA_CERT_PATH=/run/secrets/do-pg-ca.crt on
+ *     db-setup, db-harden, rab-api and rab-worker, with ${CREWFLOW_SECRETS_DIR}/do-pg-ca.crt mounted there read-only; the
+ *     old operator path (compose.env CREWFLOW_PG_CA_FILE, database.env /run/crewflow/pg-ca.crt) is refused;
  *   - decision 25.1, the full compose file: every service keeps the keys OpenShip drops (user non-root, read_only, cap_drop
  *     ALL without cap_add, no-new-privileges, pids/memory/CPU limits, tmpfs where declared, env_file, the depends_on
  *     conditions), bounded logs, nothing privileged, only rab-api publishes and only on 127.0.0.1;
@@ -29,7 +31,9 @@
  *     password and the app user's command set (a `default` user with no command permissions loses BullMQ data replayed
  *     from the AOF on Redis 7.4: DOCKER_SECURITY_AND_CLEANUP_REPORT 2026-11-02 §3.5), `crewflow` with its own SHA-256
  *     password, no clear-text password, `nopass` only on the PING-only health-check user; REDIS_URL with a user and password;
- *   - decision 25.4 / the edge: the default network's fixed subnet and TRUSTED_PROXY_CIDRS exactly its gateway; the
+ *   - decision 25.4 / the edge: the default network's fixed subnet and TRUSTED_PROXY_CIDRS exactly its gateway, COMMITTED
+ *     on rab-api and rab-worker by the override (owner H45: trust only Caddy's address); runtime.env may omit it or repeat
+ *     exactly that value, nothing else; the
  *     Caddyfile with per-hostname Authenticated Origin Pulls (require_and_verify against OUR client CA, never Cloudflare's
  *     shared origin-pull CA) and strict_sni_host on; every database URL query key at most once;
  *   - the M9 load test: the connection budget of runtime.env fits the 2 GiB plan's 47 connections (one API, one Worker);
@@ -67,7 +71,11 @@ const TRUSTED_PROXY = `${EDGE_GATEWAY}/32`;
 const DO_HOST_SUFFIX = '.db.ondigitalocean.com';
 const DO_DIRECT_PORT = '25060';
 const DO_POOL_PORT = '25061';
-const PG_CA_TARGET = '/run/crewflow/pg-ca.crt';
+/** Owner A13 / Q33 (a): the committed CA path on DigitalOcean, mounted from ${CREWFLOW_SECRETS_DIR}/do-pg-ca.crt. */
+const PG_CA_TARGET = '/run/secrets/do-pg-ca.crt';
+const PG_CA_FILE_NAME = 'do-pg-ca.crt';
+/** The image compose's generic external-database CA mount; on DigitalOcean it must stay /dev/null (one CA, one path). */
+const GENERIC_PG_CA_TARGET = '/run/crewflow/pg-ca.crt';
 const ACL_TARGET = '/run/secrets/redis-users.acl';
 /** DigitalOcean Managed PostgreSQL, 2 GiB plan: 47 usable connections (docs.digitalocean.com .../postgresql/details/limits/). */
 const DO_PLAN_CONNECTIONS = 47;
@@ -177,11 +185,24 @@ function checkModel(model, { expectAdminUrl = null } = {}) {
   if (api.depends_on?.['rab-redis']?.condition !== 'service_healthy') p('rab-api: must wait for a healthy rab-redis');
   if (worker.depends_on?.['rab-api']?.condition !== 'service_healthy' || worker.depends_on?.['rab-api']?.restart !== true) p('rab-worker: must wait for a healthy rab-api with restart: true');
   if (worker.depends_on?.['rab-redis']?.condition !== 'service_healthy') p('rab-worker: must wait for a healthy rab-redis');
-  // The cluster CA, read-only, on every service that connects (verify-full).
+  // The cluster CA (A13): the committed path, read-only, from the secret directory (the ACL file's directory), on every
+  // service that connects (verify-full); the generic external-database mount stays empty, so there is exactly one CA.
+  const aclSource = (redis.volumes ?? []).find((v) => v?.target === ACL_TARGET)?.source;
+  const secretsDir = aclSource ? path.posix.dirname(String(aclSource).replace(/\\/g, '/')) : null;
   for (const name of [...APP_SERVICES, ...ADMIN_SERVICES]) {
-    const ca = (services[name]?.volumes ?? []).find((v) => v?.target === PG_CA_TARGET);
-    if (!ca || ca.read_only !== true || /^\/dev\/null$/.test(String(ca.source ?? ''))) p(`${name}: the cluster CA (CREWFLOW_PG_CA_FILE) is not mounted read-only at ${PG_CA_TARGET}`);
+    const vols = services[name]?.volumes ?? [];
+    const ca = vols.find((v) => v?.target === PG_CA_TARGET);
+    const src = String(ca?.source ?? '').replace(/\\/g, '/');
+    if (!ca || ca.read_only !== true || path.posix.basename(src) !== PG_CA_FILE_NAME || (secretsDir !== null && path.posix.dirname(src) !== secretsDir)) {
+      p(`${name}: the cluster CA is not mounted read-only at ${PG_CA_TARGET} from \${CREWFLOW_SECRETS_DIR}/${PG_CA_FILE_NAME}`);
+    }
+    if (envOf(services[name]).PG_SSL_CA_CERT_PATH !== PG_CA_TARGET) p(`${name}: PG_SSL_CA_CERT_PATH must be the committed ${PG_CA_TARGET}`);
+    if (String(envOf(services[name]).PG_SSL_CA_CERT ?? '') !== '') p(`${name}: PG_SSL_CA_CERT (inline PEM) must not be set on DigitalOcean`);
+    const generic = vols.find((v) => v?.target === GENERIC_PG_CA_TARGET);
+    if (generic && !/^\/dev\/null$/.test(String(generic.source ?? ''))) p(`${name}: a second CA is mounted at ${GENERIC_PG_CA_TARGET} (CREWFLOW_PG_CA_FILE is not used on DigitalOcean)`);
   }
+  // H45: TRUSTED_PROXY_CIDRS committed, exactly the gateway, byte-identical on rab-api and rab-worker.
+  for (const name of APP_SERVICES) if (envOf(services[name]).TRUSTED_PROXY_CIDRS !== TRUSTED_PROXY) p(`${name}: TRUSTED_PROXY_CIDRS must be the committed ${TRUSTED_PROXY}`);
   // Decision 25.3: Redis with its ACL file (the content is checked by --lint-acl).
   const rc = (redis.command ?? []).map(String);
   const pair = (flag, value) => rc.some((t, i) => t === flag && rc[i + 1] === value);
@@ -255,8 +276,7 @@ function lintComposeEnv(text, { template = false } = {}) {
     if (adminUrl && get('PG_DATABASE_NAME') && get('PG_DATABASE_NAME') !== adminUrl.pathname.replace(/^\//, '')) problems.push('PG_DATABASE_NAME: must be the same database as PG_ADMIN_URL');
     if (get('PG_DATABASE_HOST') && !get('PG_DATABASE_HOST').endsWith(DO_HOST_SUFFIX)) problems.push(`PG_DATABASE_HOST: not a DigitalOcean Managed PostgreSQL host (*${DO_HOST_SUFFIX})`);
   }
-  const ca = get('CREWFLOW_PG_CA_FILE');
-  if (!ca || !(template && isPlaceholder(ca)) && !ca.startsWith('/')) problems.push('CREWFLOW_PG_CA_FILE: must be the absolute path of the cluster\'s CA certificate on the server (verify-full)');
+  if (env.has('CREWFLOW_PG_CA_FILE')) problems.push(`CREWFLOW_PG_CA_FILE: not used on DigitalOcean; put the cluster CA at \${CREWFLOW_SECRETS_DIR}/${PG_CA_FILE_NAME} (the override mounts it at ${PG_CA_TARGET})`);
   if (env.has('CREWFLOW_API_BIND') && get('CREWFLOW_API_BIND') !== '127.0.0.1') problems.push('CREWFLOW_API_BIND: must be 127.0.0.1 (Caddy on the host is the only client)');
   if (env.has('AI_ENABLED') && get('AI_ENABLED') !== 'false') problems.push('AI_ENABLED: AI stays off in production (leave it unset)');
   return problems;
@@ -266,7 +286,7 @@ function lintComposeEnv(text, { template = false } = {}) {
 function lintDatabaseEnv(text) {
   const problems = [];
   const env = envMap(text);
-  if (env.get('PG_SSL_CA_CERT_PATH') !== PG_CA_TARGET) problems.push(`PG_SSL_CA_CERT_PATH: must be ${PG_CA_TARGET} (the mounted cluster CA; verify-full)`);
+  if (env.has('PG_SSL_CA_CERT_PATH') && env.get('PG_SSL_CA_CERT_PATH') !== PG_CA_TARGET) problems.push(`PG_SSL_CA_CERT_PATH: the DigitalOcean override commits ${PG_CA_TARGET}; remove this line (any other value is stale)`);
   if (env.has('PG_SSL_CA_CERT')) problems.push('PG_SSL_CA_CERT: use the mounted file (PG_SSL_CA_CERT_PATH) on DigitalOcean, not inline PEM');
   if (env.has('PG_SSL_ALLOW_SELF_SIGNED')) problems.push('PG_SSL_ALLOW_SELF_SIGNED: never in production');
   if (!env.get('PG_EXPECTED_DATABASE_NAME')) problems.push('PG_EXPECTED_DATABASE_NAME: missing (the database created for Crewflow)');
@@ -301,7 +321,7 @@ const DO_BLOCKED_SMTP_PORTS = Object.freeze([25, 465, 587]);
 function lintRuntimeEnv(text, { template = false } = {}) {
   const problems = [];
   const env = envMap(text);
-  if (env.get('TRUSTED_PROXY_CIDRS') !== TRUSTED_PROXY) problems.push(`TRUSTED_PROXY_CIDRS: must be exactly ${TRUSTED_PROXY} (the Docker gateway the host's Caddy arrives from; the DigitalOcean override fixes it)`);
+  if (env.has('TRUSTED_PROXY_CIDRS') && env.get('TRUSTED_PROXY_CIDRS') !== TRUSTED_PROXY) problems.push(`TRUSTED_PROXY_CIDRS: must be exactly ${TRUSTED_PROXY} or absent (the DigitalOcean override commits it: the Docker gateway the host's Caddy arrives from)`);
   const redis = parseUrl(env.get('REDIS_URL'));
   if (!redis || redis.protocol !== 'redis:') problems.push('REDIS_URL: not a redis:// URL');
   else {
@@ -537,9 +557,12 @@ function materialise(text, extra = {}) {
 }
 
 /** The DigitalOcean runtime.env a server would hold: the generic template with the DigitalOcean lines applied. */
+/** Keys the DigitalOcean override commits (H45): the operator deletes the generic template's line for them. */
+const DO_COMMITTED_RUNTIME_KEYS = Object.freeze(['TRUSTED_PROXY_CIDRS']);
+
 function digitalOceanRuntimeText() {
   const doLines = parseEnvText(fs.readFileSync(TEMPLATES.runtime, 'utf8')).filter((e) => e.key);
-  const doKeys = new Set(doLines.map((e) => e.key));
+  const doKeys = new Set([...doLines.map((e) => e.key), ...DO_COMMITTED_RUNTIME_KEYS]);
   const generic = fs.readFileSync(TEMPLATES.genericRuntime, 'utf8').split(/\r?\n/).filter((l) => {
     const m = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=/.exec(l);
     return !(m && doKeys.has(m[1]));
@@ -637,6 +660,15 @@ function readOrNull(file) {
  * secret env files and the Redis ACL under CREWFLOW_SECRETS_DIR (DigitalOcean rules AND the generic lint), and the
  * Caddyfile when given. Returns [label, problems] pairs; never includes a value.
  */
+/** A13: the cluster CA in the secret directory is a PEM certificate and nothing else (never a key). Names only. */
+function caFileProblems(text) {
+  if (text === null) return [`${PG_CA_FILE_NAME}: cannot read it in CREWFLOW_SECRETS_DIR (the cluster page's "Download CA certificate")`];
+  const problems = [];
+  if (!/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/.test(text)) problems.push(`${PG_CA_FILE_NAME}: not a PEM certificate`);
+  if (/PRIVATE KEY-----/.test(text)) problems.push(`${PG_CA_FILE_NAME}: holds a private key; it must be the CA certificate only`);
+  return problems;
+}
+
 function environmentFileProblems(composeText, { caddyfile = null } = {}) {
   const out = [];
   const dir = envMap(composeText).get('CREWFLOW_SECRETS_DIR');
@@ -652,6 +684,7 @@ function environmentFileProblems(composeText, { caddyfile = null } = {}) {
   }
   const acl = readOrNull(path.join(dir, 'redis-users.acl'));
   out.push(['redis-users.acl', acl === null ? ['redis-users.acl: cannot read it in CREWFLOW_SECRETS_DIR'] : lintRedisAcl(acl)]);
+  out.push([PG_CA_FILE_NAME, caFileProblems(readOrNull(path.join(dir, PG_CA_FILE_NAME)))]);
   if (caddyfile) {
     const text = readOrNull(caddyfile);
     out.push(['Caddyfile', text === null ? ['the Caddyfile cannot be read'] : lintCaddyfile(text, { readFile: (f) => fs.readFileSync(f, 'utf8') })]);
@@ -712,6 +745,6 @@ module.exports = {
   checkModel, lintComposeEnv, lintDatabaseEnv, lintRuntimeEnv, lintRedisAcl, lintCaddyfile, trustPoolPemProblems, environmentFileProblems,
   main, connectionBudget, templateProblems, materialise,
   digitalOceanRuntimeText, render, composeAvailable, BUDGET, DO_PLAN_CONNECTIONS, TEMPLATES, IMAGE_FILE, DO_FILE, SENTINEL_ADMIN_PW,
-  SENTINEL_HOST, TRUSTED_PROXY, EDGE_SUBNET, EDGE_GATEWAY,
+  SENTINEL_HOST, TRUSTED_PROXY, EDGE_SUBNET, EDGE_GATEWAY, PG_CA_TARGET, GENERIC_PG_CA_TARGET, caFileProblems,
 };
 if (require.main === module) process.exit(main(process.argv.slice(2)));
