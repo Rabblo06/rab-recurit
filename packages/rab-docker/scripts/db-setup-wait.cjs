@@ -89,7 +89,8 @@ function dbSetupStartProblems(services, { requireWait = false, renderedWait, whe
       ? Object.fromEntries(rawEnv.map((e) => { const t = String(e); const i = t.indexOf('='); return i < 0 ? [t, undefined] : [t.slice(0, i), t.slice(i + 1)]; }))
       : rawEnv;
     const want = renderedWait === undefined ? WAIT_SECONDS_EXPR : renderedWait;
-    if (!(WAIT_SECONDS_KEY in env)) out.push(`db-setup: ${WAIT_SECONDS_KEY} is missing${where} (committed: ${WAIT_SECONDS_EXPR})`);
+    if (WAIT_SECONDS_KEY in env && env[WAIT_SECONDS_KEY] == null) out.push(`db-setup: ${WAIT_SECONDS_KEY} is not the committed ${WAIT_SECONDS_EXPR} (a bare key has no value)${where}`);
+    else if (!(WAIT_SECONDS_KEY in env)) out.push(`db-setup: ${WAIT_SECONDS_KEY} is missing${where} (committed: ${WAIT_SECONDS_EXPR})`);
     else if (want === null ? waitSecondsProblem(env[WAIT_SECONDS_KEY]) !== null : String(env[WAIT_SECONDS_KEY]) !== String(want)) {
       out.push(`db-setup: ${WAIT_SECONDS_KEY} is not the committed ${WAIT_SECONDS_EXPR}${want === null ? ' (0-900 whole seconds)' : ''}${where}`);
     }

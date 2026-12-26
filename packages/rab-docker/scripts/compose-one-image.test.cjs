@@ -684,6 +684,18 @@ test('DENIAL option A: db-setup missing, on another image, with another entrypoi
   refused(m, /db-setup: CREWFLOW_DB_WAIT_SECONDS is not the committed/);
   m.services['db-setup'].environment = ['CREWFLOW_DB_WAIT_SECONDS'];
   refused(m, /db-setup: CREWFLOW_DB_WAIT_SECONDS is not the committed/);
+  // The deployed-model mode (renderedWait null: any value db-setup.sh accepts) refuses a bare key too, in both forms.
+  {
+    const { dbSetupStartProblems } = require('./db-setup-wait.cjs');
+    for (const environment of [['CREWFLOW_DB_WAIT_SECONDS'], { CREWFLOW_DB_WAIT_SECONDS: null }]) {
+      const svc = good().services;
+      svc['db-setup'].environment = environment;
+      assert.ok(dbSetupStartProblems(svc, { requireWait: true, renderedWait: null }).some((x) => /CREWFLOW_DB_WAIT_SECONDS is not the committed .*bare key/.test(x)), JSON.stringify(environment));
+    }
+    const svc = good().services;
+    svc['db-setup'].environment = ['CREWFLOW_DB_WAIT_SECONDS=120'];
+    assert.deepEqual(dbSetupStartProblems(svc, { requireWait: true, renderedWait: null }), []);
+  }
   m = good();
   m.services['db-setup'].init = true;
   refused(m, /db-setup: init: true is refused/);

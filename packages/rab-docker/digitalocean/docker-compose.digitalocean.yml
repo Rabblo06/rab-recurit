@@ -28,7 +28,7 @@
 #   - the cluster CA at a FIXED path (owner answer A13 / Q33 (a), 2026-12-26): PG_SSL_CA_CERT_PATH=/run/secrets/do-pg-ca.crt
 #     is committed on db-setup, db-harden, rab-api and rab-worker, and ${CREWFLOW_SECRETS_DIR}/do-pg-ca.crt is mounted there
 #     read-only on the same four (sslmode=verify-full stays required by the gates). The operator places the CA file once,
-#     next to the other secret files (DIGITALOCEAN.md "The database CA certificate"); database.env must not set
+#     next to the other secret files (DIGITALOCEAN.md §4.7b "The database CA certificate"); database.env must not set
 #     PG_SSL_CA_CERT_PATH and compose.env no longer names CREWFLOW_PG_CA_FILE (both refused).
 #
 # NOT here, on purpose:

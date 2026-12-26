@@ -660,12 +660,27 @@ function readOrNull(file) {
  * secret env files and the Redis ACL under CREWFLOW_SECRETS_DIR (DigitalOcean rules AND the generic lint), and the
  * Caddyfile when given. Returns [label, problems] pairs; never includes a value.
  */
-/** A13: the cluster CA in the secret directory is a PEM certificate and nothing else (never a key). Names only. */
+/**
+ * A13: the cluster CA in the secret directory is one or more PEM CA certificates and nothing else (never a key): each
+ * block must parse and be a CA (basicConstraints CA:TRUE), as the cluster page's "Download CA certificate" is. Names only.
+ */
 function caFileProblems(text) {
   if (text === null) return [`${PG_CA_FILE_NAME}: cannot read it in CREWFLOW_SECRETS_DIR (the cluster page's "Download CA certificate")`];
+  const { X509Certificate } = require('node:crypto');
   const problems = [];
-  if (!/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/.test(text)) problems.push(`${PG_CA_FILE_NAME}: not a PEM certificate`);
   if (/PRIVATE KEY-----/.test(text)) problems.push(`${PG_CA_FILE_NAME}: holds a private key; it must be the CA certificate only`);
+  const certs = String(text).match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g) ?? [];
+  if (certs.length === 0) return [...problems, `${PG_CA_FILE_NAME}: not a PEM certificate`];
+  for (const c of certs) {
+    let x;
+    try {
+      x = new X509Certificate(c);
+    } catch {
+      problems.push(`${PG_CA_FILE_NAME}: a certificate does not parse`);
+      continue;
+    }
+    if (!x.ca) problems.push(`${PG_CA_FILE_NAME}: a certificate is not a CA certificate (download the cluster's CA, not a server certificate)`);
+  }
   return problems;
 }
 

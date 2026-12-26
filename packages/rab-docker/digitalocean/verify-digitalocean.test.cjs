@@ -441,7 +441,9 @@ test('Caddyfile trust pool: our CA passes; a Cloudflare-issued CA or a non-CA ce
   }
 });
 
-const SENTINEL_CA = '-----BEGIN CERTIFICATE-----\nU0VOVElORUwtRE8tQ0E=\n-----END CERTIFICATE-----\n';
+// Public test fixtures only (self-signed, keys discarded at generation, trusted nowhere): a CA and a leaf certificate.
+const SENTINEL_CA = "-----BEGIN CERTIFICATE-----\nMIIB0jCCAXegAwIBAgIUAiIv1/1SPPuszdIeW4TYcXHzXA4wCgYIKoZIzj0EAwIw\nPTE7MDkGA1UEAwwyQ3Jld2Zsb3cgdGVzdCBmaXh0dXJlIERPIENBIChub3QgdHJ1\nc3RlZCBhbnl3aGVyZSkwIBcNMjYxMjI2MDkyMTExWhgPMjEyNjEyMDIwOTIxMTFa\nMD0xOzA5BgNVBAMMMkNyZXdmbG93IHRlc3QgZml4dHVyZSBETyBDQSAobm90IHRy\ndXN0ZWQgYW55d2hlcmUpMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEQgvKvJZj\n9fImyxJ/UDakYA038CJXXeKFG7xolF6kPRmnBsa1AZLpNx2cNertXBVqXfhaIoDE\nQrSbcIzJ3R7D3KNTMFEwHQYDVR0OBBYEFDF3nYCRPeoynjr780ZJIYxVhuJ1MB8G\nA1UdIwQYMBaAFDF3nYCRPeoynjr780ZJIYxVhuJ1MA8GA1UdEwEB/wQFMAMBAf8w\nCgYIKoZIzj0EAwIDSQAwRgIhALodAW8spTY0Vm8njCao65OiIJq4X8LXhN8UUO/5\nNysvAiEA1haHJIYHNAfvY6UdXcM7TLXisRcXimlk8JJWIMXnGMQ=\n-----END CERTIFICATE-----\n";
+const LEAF_CERT = "-----BEGIN CERTIFICATE-----\nMIIBnjCCAUSgAwIBAgIUXfc5b+iObOwxQHsP5sMX7AoKNTMwCgYIKoZIzj0EAwIw\nJTEjMCEGA1UEAwwaQ3Jld2Zsb3cgdGVzdCBmaXh0dXJlIGxlYWYwIBcNMjYxMjI2\nMDkyMTExWhgPMjEyNjEyMDIwOTIxMTFaMCUxIzAhBgNVBAMMGkNyZXdmbG93IHRl\nc3QgZml4dHVyZSBsZWFmMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEMyosSQAw\nDkyjxRRFiDEbZn55uokWWLTZVzeRMFMjjBw0WPQITt/MtX5CgDgqbIWwTA/ba7Uv\nWMCT9Yyq7M1EQKNQME4wHQYDVR0OBBYEFBPuNSnCMfuIrfLZJJjwVKKwScUSMB8G\nA1UdIwQYMBaAFBPuNSnCMfuIrfLZJJjwVKKwScUSMAwGA1UdEwEB/wQCMAAwCgYI\nKoZIzj0EAwIDSAAwRQIhALtOiXNPp91QKOO5eqDgX4QqhJb7OHAdJM5uC1OWlfnn\nAiBask98jeWE36hc9PQBlW42T9usYgOawwm5ux6shYwF9A==\n-----END CERTIFICATE-----\n";
 
 /** A server-shaped /etc/crewflow in a temp dir: compose.env + secrets, from the templates; `runtimeEdit` changes runtime.env. */
 function serverDir(runtimeEdit = (r) => r) {
@@ -516,6 +518,9 @@ test('A13: --environment requires the CA file in the secret directory, a certifi
   assert.deepEqual(v.caFileProblems(SENTINEL_CA), []);
   assertRefused(v.caFileProblems(null), /do-pg-ca\.crt: cannot read it/);
   assertRefused(v.caFileProblems('not a cert'), /do-pg-ca\.crt: not a PEM certificate/);
+  assertRefused(v.caFileProblems('-----BEGIN CERTIFICATE-----\nU0VOVElORUw=\n-----END CERTIFICATE-----\n'), /a certificate does not parse/);
+  assertRefused(v.caFileProblems(LEAF_CERT), /is not a CA certificate/);
+  assertRefused(v.caFileProblems(`${SENTINEL_CA}${LEAF_CERT}`), /is not a CA certificate/);
   assertRefused(v.caFileProblems(`${SENTINEL_CA}-----BEGIN PRIVATE KEY-----\nx\n-----END PRIVATE KEY-----\n`), /holds a private key/);
   const d = serverDir();
   try {

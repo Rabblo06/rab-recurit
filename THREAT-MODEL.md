@@ -15844,8 +15844,9 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **What changed:** `digitalocean/docker-compose.digitalocean.yml` now commits, on db-setup, db-harden, rab-api and
   rab-worker, `PG_SSL_CA_CERT_PATH=/run/secrets/do-pg-ca.crt` and mounts `${CREWFLOW_SECRETS_DIR}/do-pg-ca.crt` there
   read-only (A13), and commits `TRUSTED_PROXY_CIDRS=172.16.30.1/32` (the fixed bridge gateway Caddy's loopback connection
-  arrives from) on rab-api and rab-worker (H45). Compose `environment:` wins over `env_file`, so an operator file cannot
-  move either value.
+  arrives from) on rab-api and rab-worker (H45). Compose `environment:` wins over `env_file`, so an operator ENV file cannot
+  move either value. A further `-f` override file on the server could; the gate renders only `image.yml` + the DigitalOcean
+  file (as the runbook's deploy command does) and cannot see one (pre-existing limit, unchanged).
 - **Threats addressed:**
   - *Actor: an operator or a stale env file → points verify-full at the wrong CA file, or none → the database connection
     trusts the wrong anchor or the boot fails in a confusing way.* There is now one path and one mount; the old
@@ -15857,12 +15858,14 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
     IPs.* The value is committed; runtime.env may omit it or repeat exactly `172.16.30.1/32`, anything else is refused; the
     rendered model must carry exactly that value on both services.
   - *A CA file that is a key, or missing.* `--environment` checks `${CREWFLOW_SECRETS_DIR}/do-pg-ca.crt` is readable, is a
-    PEM certificate and holds no `PRIVATE KEY` block (names and reasons only). A missing file at deploy time fails closed:
+    PEM file whose every certificate parses and is a CA (basicConstraints CA:TRUE), with no `PRIVATE KEY` block (names and
+    reasons only). A missing file at deploy time fails closed:
     Docker binds an empty directory, the TLS CA read fails and db-setup / rab-api refuse to start.
 - **Gate fix found on the way:** `scripts/db-setup-wait.cjs` read db-setup's `environment` only as a map; Compose renders a
   merged environment as a `KEY=value` list under `config --no-interpolate` once an override adds keys to db-setup, so the
-  one-image gate reported `CREWFLOW_DB_WAIT_SECONDS is missing`. It now reads both forms with the same exact-value rule (a
-  bare key has no value and is refused). Not a loosening: missing and wrong values are still refused, now in both forms.
+  one-image gate reported `CREWFLOW_DB_WAIT_SECONDS is missing`. It now reads both forms with the same exact-value rule, and a
+  bare key (no value) is refused in every mode, including the deployed-model preflight (`renderedWait: null`), where the
+  map form used to accept a null value. Not a loosening: missing and wrong values are still refused, now in both forms.
 - **Not changed:** the CA content is still the operator's download (the cluster page); verify-full itself is unchanged
   (`ownerUrlProblems` / `doUrlProblems` still require `sslmode=verify-full`). Every host process that connects to
   `127.0.0.1:${CREWFLOW_API_HOST_PORT}` still arrives as 172.16.30.1 and is trusted the same way (runbook §9, unchanged).
@@ -15870,7 +15873,9 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   secret directory and the proxy value on the right services; refusals for the CA mount removed, writable, from another
   directory or `/dev/null`, the path changed or dropped, inline PEM, a second CA at the generic path, the proxy widened on
   rab-api or dropped on rab-worker; compose.env `CREWFLOW_PG_CA_FILE`, database.env stale paths, runtime.env placeholder and
-  wider values refused; the CA file check (missing, not a certificate, a private key). `compose-one-image.test.cjs`: the
-  list-form environment passes with the committed value and is refused missing, changed or bare.
+  wider values refused; the CA file check (missing, not a certificate, does not parse, a leaf certificate, a private key). `compose-one-image.test.cjs`: the
+  list-form environment passes with the committed value and is refused missing, changed or bare; the preflight mode refuses a
+  bare key in both forms.
 - **Deploy guide:** the operator steps (save the CA as `${CREWFLOW_SECRETS_DIR}/do-pg-ca.crt`, delete the three old lines)
-  are drafted for `packages/rab-docker/docs/deploy/DIGITALOCEAN.md`; no deploy is made by this change.
+  are in `packages/rab-docker/docs/deploy/DIGITALOCEAN.md` §4.7b (with the upgrade commands for a server set up before), the
+  §4.7 table, the names table, the restore drill and the checklist; no deploy is made by this change.
