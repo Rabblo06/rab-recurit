@@ -13,6 +13,7 @@ import { RealtimeConnectionRegistryService } from './realtime-connection-registr
 import { RealtimeGatewaySubscriberProvider } from './realtime-gateway-subscriber.provider';
 import { RealtimeEventEnvelope, realtimeUserChannel } from './realtime-envelope';
 import { RealtimeLinkDownError } from './realtime-subscriber';
+import { killDecisionFor } from './realtime-kill';
 import { MobileApplication } from '../auth/guards/mobile-application.decorator';
 
 const DEDUP_WINDOW_SIZE = 200;
@@ -121,6 +122,9 @@ export const REALTIME_SHUTDOWN_COMMENT = 'reconnect';
  *     `: reconnect` comment, so the clients do not all reconnect (and re-fetch) in the same half second. Until its
  *     batch comes, a stream stays exactly as it was: events, keepalives and the heartbeat re-check (session, security
  *     vector, mobile JWT expiry) all keep running, so a draining stream is never held open past any of those.
+ *  A11. Revoke — right after a session revoke commits, the API publishes a `session.kill` frame on the user's channel
+ *     (RealtimeKillService, after commit only). A matching stream ends at once (`subscriber.complete()`); the frame, and
+ *     any part of it, is never forwarded to the client. The heartbeat above stays the backstop for a lost frame.
  *  8. Disconnect/Reconnect — client close, heartbeat failure, or an upstream error all run the SAME
  *     teardown (unsubscribe from Redis, clear the heartbeat timer, remove the registry entry).
  *     Reconnection is just a brand-new request — steps 1-4 run again from scratch, so a stale
@@ -285,6 +289,15 @@ export class RealtimeGatewayController {
 
         const channel = realtimeUserChannel(this.env.get('NODE_ENV'), ctx.userId);
         channelHandler = (envelope: RealtimeEventEnvelope) => {
+          // A11: a `session.kill` frame is handled FIRST and is never forwarded, in any branch (realtime-kill.ts).
+          const kill = killDecisionFor(envelope, ctx);
+          if (kill !== 'not-kill') {
+            if (kill === 'close' && !closed) {
+              this.logger.log(`closing connection ${connectionId} for user ${ctx.userId}: its session was revoked`);
+              subscriber.complete();
+            }
+            return;
+          }
           if (!this.envelopeMatchesConnection(envelope, ctx)) {
             this.logger.warn(`dropped event ${envelope.eventId} on connection ${connectionId}: scope mismatch (never trust the channel name alone)`);
             return;
@@ -298,6 +311,21 @@ export class RealtimeGatewayController {
         await realtimeSubscriber.subscribe(channel, channelHandler);
         if (closed) return;
         if (!linkIsStillOurs()) {
+          subscriber.complete();
+          return;
+        }
+        // A11 review L2: Pub/Sub keeps no backlog, so a kill published between the guard and a live subscription is never
+        // seen. Re-read the security vector once now (a revoke bumps the session's security_version): changed, or
+        // unreadable, closes the stream before its first byte (fail closed), as the heartbeat would.
+        let vectorUnchanged = false;
+        try {
+          vectorUnchanged = vectorsEqual(initialVector, await this.readSecurityVector(ctx));
+        } catch {
+          vectorUnchanged = false;
+        }
+        if (closed) return;
+        if (!vectorUnchanged) {
+          this.logger.log(`closing connection ${connectionId} for user ${ctx.userId}: security vector changed while the stream was opening`);
           subscriber.complete();
           return;
         }

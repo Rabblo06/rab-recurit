@@ -154,7 +154,15 @@ if (typeof BroadcastChannel !== 'undefined') {
     if (message.type === 'logout') {
       // Another tab logged out. If this tab still thinks it's authenticated, it no longer is —
       // react immediately rather than waiting for this tab's own next request to discover a 401.
-      if (getUserId() !== null) clearSessionAndRedirect();
+      // WB2: a sign-out clears each tab's own sessionStorage too (sessionStorage is per tab), before the full page load.
+      if (getUserId() !== null) {
+        try {
+          window.sessionStorage.clear();
+        } catch {
+          // Storage unavailable: nothing was kept there either.
+        }
+        clearSessionAndRedirect();
+      }
       return;
     }
     if (message.type === 'identity' && message.userId && message.sessionId) {
