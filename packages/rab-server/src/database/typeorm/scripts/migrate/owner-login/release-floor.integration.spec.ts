@@ -8,13 +8,16 @@
  *   restatement: the code version here is 0.8.0 (package.json; this spec's start is the real one, not pinned). The 0.6.0-
  *   complete cases of 0.7.0 are REWRITTEN against a 0.7.0-complete baseline (complete070: a 0.6.0-complete copy upgraded by
  *   ONE real 0.7.0 start, in process, the code pinned to 0.7.0 by the testUpgrade seam); the 0.6.0-complete database
- *   becomes a refusal case of its own (NEW).
+ *   became a refusal case of its own; H83 (owner decision 2026-12-26, option B: 0.7.0 was never published) turns it into
+ *   the phased start over 0.7.0.
  *   fresh             an EMPTY database                                   ok, the whole chain (floor not consulted)
  *   R254              a v0.4.0 / cd7c7e32 / 4c38aa1a ledger + tenant rows  65 behind: the floor passes, the previous-version
  *                                                                          check refuses (never adopts), nothing applied,
  *                                                                          rows and Redis untouched
- *   0.6.0-complete    every 0.6.0 migration + 0.6.0's logbook row          65 behind, serve=false (0.8.0 upgrades from 0.7.0
- *                                                                          only), nothing applied (NEW)
+ *   0.6.0-complete    every 0.6.0 migration + 0.6.0's logbook row          ok (H83): the phased start over the never-published
+ *                                                                          0.7.0, every later migration in chain order, 0.7.0's
+ *                                                                          steps under their own names executed by 0.8.0, rows
+ *                                                                          intact
  *   0.7.0-complete    0.6.0-complete + one real 0.7.0 start                ok, exactly the migrations after 0.7.0's, rows intact,
  *                                                                          the entity-cache epoch bumped only when one applied
  *                                                                          (REWRITTEN from 0.6.0-complete)
@@ -222,15 +225,25 @@ describeIfOwnerCluster('the upgrade floor on real databases (production target s
     expect(await adminQuery(db, `SELECT count(*)::int AS n FROM core.upgrade_migration WHERE workspace_id IS NULL AND executed_by_version = '0.7.0' AND status = 'completed'`)).toEqual([{ n: 2 }]);
   }
 
-  it('0.6.0-complete under 0.8.0: 65 behind, serve=false, nothing applied, the tenant rows and the logbook unchanged', async () => {
-    const db = dbName('behind060');
+  it('0.6.0-complete under 0.8.0 (H83): the phased start over the never-published 0.7.0 applies every later migration in chain order, records 0.7.0 steps under their own names (executed by 0.8.0), and keeps the tenant rows and 0.6.0 logbook rows', async () => {
+    const db = dbName('phased060');
     await complete060(db);
-    const before = { ledger: await ledger(db), rows: await tenantRows(db), logbook: await adminQuery(db, 'SELECT id::text FROM core.upgrade_migration ORDER BY id') };
-    const { result } = await migrateOnStart(db);
-    expect(result).toMatchObject({ outcome: 'behind', serve: false, applied: [] });
-    expect(await ledger(db)).toEqual(before.ledger);
+    const before = { ledger: await ledger(db), rows: await tenantRows(db), logbook: await adminQuery<{ id: string }>(db, 'SELECT id::text AS id FROM core.upgrade_migration') };
+    const rest = codeMigrationNames(MIGRATIONS_DIR).filter((n) => !before.ledger.includes(n));
+    expect(rest).toContain('WorkspacePayrollRunTransitionGuard1786723510000');
+    const { result, lines } = await migrateOnStart(db);
+    expect(result).toMatchObject({ outcome: 'ok', serve: true, applied: rest });
+    expect(lines.some((l) => /phased start over the never-published 0\.7\.0: migrations up to WorkspacePayrollRunTransitionGuard1786723510000 \(R284\)/.test(l))).toBe(true);
+    expect(await ledger(db)).toEqual([...before.ledger, ...rest]);
     expect(await tenantRows(db)).toEqual(before.rows);
-    expect(await adminQuery(db, 'SELECT id::text FROM core.upgrade_migration ORDER BY id')).toEqual(before.logbook);
+    const logbook = await adminQuery<{ id: string; name: string; status: string; v: string }>(db, `SELECT id::text AS id, name, status, executed_by_version AS v FROM core.upgrade_migration WHERE workspace_id IS NULL ORDER BY created_at, attempt`);
+    const kept = new Set(before.logbook.map((r) => r.id));
+    expect(logbook.filter((r) => kept.has(r.id)).length).toBe(kept.size);
+    const added = logbook.filter((r) => !kept.has(r.id));
+    expect(added.every((r) => r.status === 'completed' && r.v === '0.8.0')).toBe(true);
+    expect(added.map((r) => r.name)).toEqual(expect.arrayContaining(['0.7.0_TypeOrmMigrations', '0.8.0_TypeOrmMigrations']));
+    expect(added.findIndex((r) => r.name === '0.7.0_TypeOrmMigrations')).toBeLessThan(added.findIndex((r) => r.name === '0.8.0_TypeOrmMigrations'));
+    expect(logbook.some((r) => r.v === '0.7.0')).toBe(false);
   });
 
   describe('an existing R254 database is refused by 0.8.0; a 0.7.0-complete one upgrades, then is CURRENT, then tolerates AHEAD', () => {
