@@ -96,3 +96,26 @@ test('one excepted package does not hide a real violation next to it', () => {
   assert.match(r.out, /1 third-party package\(s\) outside the allowlist/);
   assert.match(r.out, /gpl-thing@2\.0\.0: GPL-3\.0-only/);
 });
+
+// The expression parser behind the global allowlist (security review of #492: the old one stripped parentheses and split
+// on OR first, so "(MIT OR Apache-2.0) AND GPL-3.0-only" passed).
+test('licence expressions: precedence and parentheses; anything unparseable is refused', async () => {
+  const { licenceExpressionAllowed: ok } = await import('./licence-expression.mjs');
+  const allow = ['MIT', 'Apache-2.0', 'ISC'];
+  for (const e of ['MIT', 'MIT OR GPL-3.0-only', 'GPL-3.0-only OR MIT', 'MIT AND ISC', '(MIT OR Apache-2.0)', '(MIT AND ISC) OR GPL-3.0-only',
+    'Apache-2.0 WITH LLVM-exception', 'MIT or GPL-2.0', 'MIT and ISC', '((MIT))']) {
+    assert.equal(ok(e, allow), true, e);
+  }
+  for (const e of ['(MIT OR Apache-2.0) AND GPL-3.0-only', 'GPL-3.0-only AND (MIT OR ISC)', 'MIT AND GPL-3.0-only', 'GPL-3.0-only AND LGPL-2.1-only',
+    'GPL-3.0-only OR LGPL-3.0-only', '(MIT', 'MIT)', 'MIT OR', 'AND MIT', 'MIT ISC', '', '   ', 'SEE LICENSE IN LICENSE', 'MIT WITH', 'WITH MIT', '()']) {
+    assert.equal(ok(e, allow), false, JSON.stringify(e));
+  }
+  assert.equal(ok('MIT OR GPL-3.0-only AND LGPL-2.1-only', allow), true, 'AND binds tighter: MIT OR (GPL AND LGPL)');
+  assert.equal(ok(undefined, allow), false);
+});
+
+test('gate FAILS on a mixed expression that only looks allowed', () => {
+  const r = runGate([{ name: 'mixed-lib', version: '1.0.0', license: '(MIT OR Apache-2.0) AND GPL-3.0-only' }]);
+  assert.equal(r.status, 1, r.out);
+  assert.match(r.out, /mixed-lib@1\.0\.0: \(MIT OR Apache-2\.0\) AND GPL-3\.0-only/);
+});

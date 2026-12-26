@@ -319,7 +319,9 @@ RUN set -eu; \
     grep -q 'https://github.com/libvips/libvips/tree/v8.18.8' /app/THIRD-PARTY-NOTICES.md; \
     vips="$(ls -d /app/node_modules/@img/sharp-libvips-linuxmusl-* 2>/dev/null)"; test -n "$vips"; \
     for d in $vips; do test -f "$d/README.md"; test -f "$d/lib/libvips-cpp.so.8.18.8"; \
-      test "$(node -p "require('$d/package.json').version")" = 1.3.5; done; \
+      test "$(node -p "require('$d/package.json').version")" = 1.3.5; \
+      test "$(node -p "require('$d/package.json').license")" = LGPL-3.0-or-later; done; \
+    grep -q 'Mozilla Public License' /app/THIRD-PARTY-NOTICES.md; \
     for f in /app/.env /app/packages/rab-worker/.env /app/packages/rab-worker/.env.provisioner /app/packages/rab-server/.env; do test ! -e "$f"; done; \
     test -z "$(find /app -path /app/node_modules -prune -o -name '.env*' -print)"; \
     suid="$(find / -xdev -type f -perm /6000 -print | head -n 20)"; \

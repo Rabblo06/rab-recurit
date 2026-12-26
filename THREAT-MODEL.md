@@ -15977,6 +15977,10 @@ Reversal:   restore the three-browser install and projects on PRs: in ci-e2e.yam
   - *An excepted package sits next to a real violation:* the violation is still reported, and the gate still exits 1.
   - *The image is handed to a third party:* the notices file carries the LGPL-3.0-or-later notice, the licence text links, the libvips 8.18.8 and sharp-libvips 1.3.5 source links, and the path of the package README's per-library licence table.
   - The image build fails if the notices file, the README or the 1.3.5 library is missing.
+- **Review fixes (same PR):**
+  - The expression parser behind the global allowlist now respects precedence and parentheses (`tools/licence-expression.mjs`). The old one stripped the parentheses and split on OR first, so `(MIT OR Apache-2.0) AND GPL-3.0-only` passed. This predates this PR, and the gate is stricter now. Anything unparseable is refused. No current dependency changes verdict.
+  - CI installs only the glibc libvips builds, so the image build now also asserts that each shipped musl build declares exactly `LGPL-3.0-or-later` at 1.3.5.
+  - The notices name cairo's MPL 1.1 and aom's patent licence, with links.
 - **Known limit:** the package ships no LGPL text file of its own (only its README table), so the notices file links to the GNU texts rather than embedding them. Embed them if the image is ever distributed.
 - **Not covered:** `@img/sharp-win32-x64@0.35.6` (`Apache-2.0 AND LGPL-3.0-or-later`, Windows developer installs only) still fails a local run on Windows. It is not shipped and is not on CI's Linux runners, and the owner approved only the 4 packages.
 - **SQL:** none.

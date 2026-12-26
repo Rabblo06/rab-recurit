@@ -18,6 +18,7 @@
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { PACKAGE_LICENCE_EXCEPTIONS, allowedByException } from './licence-exceptions.mjs';
+import { licenceExpressionAllowed } from './licence-expression.mjs';
 
 // --root <dir>: the workspace to check (tests only: tools/licence-exceptions.test.mjs runs this script on fixture trees).
 // CI runs it with no argument, so it checks this checkout.
@@ -47,13 +48,8 @@ function findPackageDir(fromDir, name) {
   }
 }
 
-/** SPDX-ish: "A OR B" passes if any alternative passes; "A AND B" needs all; parentheses and "WITH" exceptions tolerated. */
-function licenceAllowed(expr) {
-  const e = expr.replace(/[()]/g, ' ').replace(/\s+WITH\s+\S+/gi, '').trim();
-  if (/\sOR\s/i.test(e)) return e.split(/\s+OR\s+/i).some((x) => licenceAllowed(x));
-  if (/\sAND\s/i.test(e)) return e.split(/\s+AND\s+/i).every((x) => licenceAllowed(x));
-  return ALLOW.includes(e.trim());
-}
+/** SPDX expression against the allowlist, with precedence and parentheses (tools/licence-expression.mjs). */
+const licenceAllowed = (expr) => licenceExpressionAllowed(expr, ALLOW);
 
 /**
  * Packages whose package.json has NO licence field but whose shipped LICENSE file states an allowed licence. Pinned by
