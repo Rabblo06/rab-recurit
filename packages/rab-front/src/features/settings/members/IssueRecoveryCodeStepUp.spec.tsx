@@ -6,6 +6,7 @@ import {
   waitFor,
   within,
 } from '@testing-library/react';
+import { useState } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import axios, {
@@ -49,6 +50,8 @@ const MEMBERS = [
 let sent: Array<{ method: string; path: string; body: unknown }> = [];
 let recoveryAnswers: Array<{ status: number; data: unknown }> = [];
 let mfaAnswer: unknown = { hasPassword: true, ssoReauthProviders: [] };
+/** When set, `POST /auth/step-up` waits for it (a proof still being checked). */
+let stepUpGate: Promise<void> | null = null;
 
 const adapter: AxiosAdapter = async (config: InternalAxiosRequestConfig) => {
   const path = String(config.url)
@@ -74,9 +77,10 @@ const adapter: AxiosAdapter = async (config: InternalAxiosRequestConfig) => {
   else if (path === '/leadership/capabilities')
     answer = { status: 200, data: {} };
   else if (path === '/auth/mfa') answer = { status: 200, data: mfaAnswer };
-  else if (path === '/auth/step-up')
+  else if (path === '/auth/step-up') {
+    if (stepUpGate) await stepUpGate;
     answer = { status: 200, data: { ok: true } };
-  else if (path === ROUTE)
+  } else if (path === ROUTE)
     answer = recoveryAnswers.shift() ?? { status: 500, data: {} };
   const response = {
     data: answer.data,
@@ -109,6 +113,14 @@ const STEP_UP_403 = {
   },
 };
 
+/** Leaves the members page (the recovery dialog unmounts with it), as navigation would. */
+let leaveMembersPage: () => void = () => undefined;
+function MembersRoute() {
+  const [shown, setShown] = useState(true);
+  leaveMembersPage = () => setShown(false);
+  return shown ? <MembersPage /> : <p>Another page</p>;
+}
+
 function mount() {
   const qc = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
@@ -116,7 +128,7 @@ function mount() {
   render(
     <QueryClientProvider client={qc}>
       <MemoryRouter initialEntries={['/settings/workspace/members?tab=team']}>
-        <MembersPage />
+        <MembersRoute />
         <StepUpHost />
       </MemoryRouter>
     </QueryClientProvider>,
@@ -134,6 +146,7 @@ beforeEach(() => {
   sent = [];
   recoveryAnswers = [];
   mfaAnswer = { hasPassword: true, ssoReauthProviders: [] };
+  stepUpGate = null;
   api.defaults.adapter = adapter;
   axios.defaults.adapter = adapter;
   markUnauthenticated();
@@ -144,7 +157,7 @@ afterEach(() => {
   axios.defaults.adapter = undefined;
 });
 
-async function issueAndReachStepUp() {
+async function issueAndReachStepUp({ focusOpener = false } = {}) {
   mount();
   fireEvent.click(
     await screen.findByRole('button', {
@@ -154,7 +167,11 @@ async function issueAndReachStepUp() {
   const dialog = await screen.findByRole('dialog', {
     name: 'Issue a recovery code for Sam Lee?',
   });
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Issue code' }));
+  const issueButton = within(dialog).getByRole('button', {
+    name: 'Issue code',
+  });
+  if (focusOpener) issueButton.focus(); // the prompt's opener, still disabled while the request waits
+  fireEvent.click(issueButton);
   const prompt = await screen.findByRole('dialog', {
     name: 'Confirm it’s you',
   });
@@ -205,7 +222,7 @@ describe('the recovery-code dialog and the "Confirm it\'s you" prompt', () => {
 
   it('Escape reaches the prompt (the trap no longer swallows it): nothing is issued, and the dialog says so', async () => {
     recoveryAnswers = [STEP_UP_403];
-    const { dialog } = await issueAndReachStepUp();
+    const { dialog } = await issueAndReachStepUp({ focusOpener: true });
 
     fireEvent.keyDown(document.activeElement ?? document.body, {
       key: 'Escape',
@@ -232,6 +249,88 @@ describe('the recovery-code dialog and the "Confirm it\'s you" prompt', () => {
 
   // Re-review A: only the TOPMOST trap acts, wherever focus is (jsdom moves no focus on Tab by itself, so a Tab the
   // browser would have carried out of the prompt shows here as a key press nobody handled).
+  it('the dialog below unmounts while the prompt is open: focus stays in the prompt, and after both close no trap is left', async () => {
+    recoveryAnswers = [STEP_UP_403];
+    const { prompt } = await issueAndReachStepUp();
+    const password = within(prompt).getByLabelText('Your current password');
+
+    act(() => leaveMembersPage());
+    await settle();
+    expect(screen.getByText('Another page')).toBeInTheDocument();
+    expect(document.activeElement).toBe(password);
+    expect(fireEvent.keyDown(password, { key: 'Tab', shiftKey: true })).toBe(
+      false, // handled: the prompt is still the top trap
+    );
+    expect(prompt.contains(document.activeElement)).toBe(true);
+
+    fireEvent.keyDown(document.activeElement ?? document.body, {
+      key: 'Escape',
+    });
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('dialog', { name: 'Confirm it’s you' }),
+      ).not.toBeInTheDocument(),
+    );
+    await settle();
+    // Nothing is left on the stack: Tab and Escape reach the page untouched.
+    expect(fireEvent.keyDown(document.body, { key: 'Tab' })).toBe(true);
+    expect(fireEvent.keyDown(document.body, { key: 'Escape' })).toBe(true);
+    expect(recoveryPosts()).toHaveLength(1);
+  });
+
+  it('re-review info 3: leaving the page while the prompt is open, then completing it, never replays the POST', async () => {
+    recoveryAnswers = [STEP_UP_403, { status: 200, data: ISSUED }];
+    const { prompt } = await issueAndReachStepUp();
+
+    act(() => leaveMembersPage());
+    await settle();
+    fireEvent.change(within(prompt).getByLabelText('Your current password'), {
+      target: { value: 'correct horse battery' },
+    });
+    fireEvent.click(within(prompt).getByRole('button', { name: 'Continue' }));
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('dialog', { name: 'Confirm it’s you' }),
+      ).not.toBeInTheDocument(),
+    );
+    await settle();
+
+    expect(sent.filter((s) => s.path === '/auth/step-up')).toHaveLength(1);
+    expect(recoveryPosts()).toHaveLength(1); // no replay: no unseen code, the earlier code still works
+    expect(screen.queryByText('ABCD-EFGH-JKLM-NPQR')).not.toBeInTheDocument();
+  });
+
+  it('Escape while the proof is still being checked: the prompt stays, and the dialog below gets nothing', async () => {
+    recoveryAnswers = [STEP_UP_403, { status: 200, data: ISSUED }];
+    let release!: () => void;
+    stepUpGate = new Promise<void>((r) => {
+      release = r;
+    });
+    const { dialog, prompt } = await issueAndReachStepUp();
+    fireEvent.change(within(prompt).getByLabelText('Your current password'), {
+      target: { value: 'correct horse battery' },
+    });
+    fireEvent.click(within(prompt).getByRole('button', { name: 'Continue' }));
+    await within(prompt).findByRole('button', { name: 'Please wait…' });
+
+    const handled = !fireEvent.keyDown(
+      document.activeElement ?? document.body,
+      {
+        key: 'Escape',
+      },
+    );
+    await settle();
+    expect(handled).toBe(true); // the prompt's trap took it; it never reached the dialog below
+    expect(prompt).toBeInTheDocument();
+    expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
+
+    await act(async () => {
+      release();
+    });
+    expect(await screen.findByText('ABCD-EFGH-JKLM-NPQR')).toBeInTheDocument();
+    expect(recoveryPosts()).toHaveLength(2);
+  });
+
   it('Shift+Tab from the password field stays in the prompt', async () => {
     recoveryAnswers = [STEP_UP_403];
     const { prompt } = await issueAndReachStepUp();

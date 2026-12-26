@@ -190,6 +190,8 @@ describe('Settings → Members: a CEO issues a one-time recovery code (§7.4b)',
     expect(post).toHaveBeenCalledTimes(1);
     expect(post.mock.calls[0]).toEqual([
       '/members/user-sam/two-factor/recovery-code',
+      undefined, // no body
+      { signal: expect.any(AbortSignal) }, // aborted on unmount (no late replay)
     ]);
     expect(screen.getByText('Recovery code for Sam Lee')).toBeInTheDocument();
     expect(screen.getByText(/It works once and expires/)).toBeInTheDocument();
@@ -288,6 +290,11 @@ describe('Settings → Members: a CEO issues a one-time recovery code (§7.4b)',
       '409 MFA_RECOVERY_REQUIRES_SECOND_ADMIN (the admin route’s code, same line)',
       apiError(409, { code: 'MFA_RECOVERY_REQUIRES_SECOND_ADMIN' }),
       'A recovery code for this account can’t be issued here. Contact platform support.',
+    ],
+    [
+      '503 MFA_RECOVERY_ISSUE_UNAVAILABLE (not available on this server yet)',
+      apiError(503, { code: 'MFA_RECOVERY_ISSUE_UNAVAILABLE' }),
+      'Recovery codes aren’t available yet.',
     ],
     [
       '403 STEP_UP_REQUIRED (the prompt was cancelled)',
@@ -456,6 +463,15 @@ describe('Settings → Members: a CEO issues a one-time recovery code (§7.4b)',
     );
     expect(post).toHaveBeenCalledTimes(1);
     await act(async () => resolve({ data: ISSUED }));
+  });
+
+  it('error text: 503 MFA_RECOVERY_ISSUE_UNAVAILABLE never says "Try again"', () => {
+    expect(
+      issueRecoveryCodeErrorText(
+        apiError(503, { code: 'MFA_RECOVERY_ISSUE_UNAVAILABLE' }),
+        'Sam',
+      ),
+    ).toBe('Recovery codes aren’t available yet.');
   });
 
   it('error text: a 429 without Retry-After still gives a whole number of minutes', () => {

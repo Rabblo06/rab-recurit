@@ -48,6 +48,10 @@ export function issueRecoveryCodeErrorText(
   if (status === 409 && code === 'MFA_NOT_ENABLED') {
     return `${memberName} doesn’t have two-factor authentication turned on, so they don’t need a recovery code.`;
   }
+  if (status === 503 && code === 'MFA_RECOVERY_ISSUE_UNAVAILABLE') {
+    // Until the server's TW-5 migration (H68): retrying now can't help.
+    return 'Recovery codes aren’t available yet.';
+  }
   if (status === 429) {
     const minutes = Math.max(
       1,
@@ -93,16 +97,26 @@ export default function IssueRecoveryCodeDialog({
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>(
     'idle',
   );
+  // Re-review info 3: leaving the page while "Confirm it's you" is open must not replay the POST afterwards (a code
+  // nobody sees, and the member's earlier code revoked). The request's signal is aborted on unmount; the step-up replay
+  // (shared/lib/step-up-retry.ts) never resends an aborted request.
+  const abortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => abortRef.current?.abort(), []);
   const issue = useMutation({
     gcTime: 0,
     // Offline fails at once instead of pausing and sending later, when the dialog may be gone.
     networkMode: 'always',
-    mutationFn: async () =>
-      (
+    mutationFn: async () => {
+      const controller = new AbortController();
+      abortRef.current = controller;
+      return (
         await api.post<IssuedRecoveryCode>(
           `/members/${encodeURIComponent(userId)}/two-factor/recovery-code`,
+          undefined,
+          { signal: controller.signal },
         )
-      ).data,
+      ).data;
+    },
     onError: (error) => {
       // The member left the workspace meanwhile: the list is stale.
       if (getApiErrorStatus(error) === 404)

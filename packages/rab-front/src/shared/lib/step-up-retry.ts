@@ -47,7 +47,8 @@ export function installStepUpRetry(instance: AxiosInstance): void {
     stepUpInFlight ??= stepUpHandler(challenge).finally(() => {
       stepUpInFlight = null;
     });
-    if (await stepUpInFlight) return instance(original);
+    // Never replay a request its caller has aborted meanwhile (e.g. the dialog that sent it was closed by navigation).
+    if ((await stepUpInFlight) && !(original.signal as AbortSignal | undefined)?.aborted) return instance(original);
     return Promise.reject(error);
   });
 }
