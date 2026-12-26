@@ -15654,3 +15654,11 @@ no reuse detection.
     `RefreshTokenService` revoke method); `session-revoke-lock-order.arch.spec.ts`; `refresh-token.service.spec.ts`
     (database-clock expiry, missing-row rule); `cookie-csrf.util.spec.ts` and `origin-trust.integration.spec.ts`
     (BUG-028: form, text/plain and untrusted-Origin JSON refused with no cookie; web and phone refresh still work).
+  - **Known pre-existing race, pending an owner decision (H71, #499 re-review L-B; not fixed in this PR):** a password
+    sign-in that runs while a CEO or platform admin turns "password sign-in" off for the organisation can still issue a
+    new password session. `completeLogin` reads `password_auth_enabled` without a lock, so a sign-in that read `true`
+    commits its session after the change, and `PasswordSessionRevocationService` (which ran inside the change's
+    transaction) does not see that later session. The window is one sign-in's duration; the session stays live until it
+    is revoked or expires. Proposed fix (SQL, owner review first): read the setting with
+    `SELECT password_auth_enabled FROM core.organisation WHERE id = $1 FOR SHARE` inside the login transaction, so the
+    change waits for in-flight sign-ins and its revocation sees them.

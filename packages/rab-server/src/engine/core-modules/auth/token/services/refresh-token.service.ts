@@ -67,7 +67,7 @@ export interface IssuedRefreshToken {
  * Owner decision 2026-12-26 (A10, "same as Twenty"): a refresh RENEWS, it does not rotate. The presented token stays the
  * same for the whole session and is valid until the session's absolute deadline (`familyExpiresAt`), its idle deadline,
  * or a revocation, whichever comes first — Twenty's `RenewTokenService` / `RefreshTokenService`
- * (auth/token/services/renew-token.service.ts:28-63, refresh-token.service.ts:43-113), which return a new access token
+ * (auth/token/services/renew-token.service.ts:68-104), which return a new access token
  * only. There is therefore no reuse detection any more: SECURITY TRADE-OFF "No refresh rotation" in THREAT-MODEL.md.
  * Rows created before this change keep their `replaced_by` value; nothing writes it now (tw-be-SQL-DRAFT.md TW-1).
  */

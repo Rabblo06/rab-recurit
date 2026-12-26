@@ -12,6 +12,10 @@ import { RefreshTokenService } from './token/services/refresh-token.service';
  * two-connection races themselves (no 40P01, revoke commits, next refresh 401) are in
  * __tests__/integration/refresh-renew-lock-order.integration.spec.ts; the repository-wide rule in
  * session-revoke-lock-order.arch.spec.ts.
+ *
+ * This is the runtime check, and it covers only the paths listed here: EVERY NEW REVOKE PATH (any code that revokes a
+ * refresh_token or a user_session row, raw SQL or TypeORM, in a service, job, CLI command or migration function) MUST
+ * get a case in this file. The arch spec only catches statement shapes it can see in source text.
  */
 type Step = 'token-revoke' | 'session-revoke' | 'session-lock' | 'other';
 

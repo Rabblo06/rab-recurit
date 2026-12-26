@@ -756,7 +756,7 @@ export class AuthService {
 
   /**
    * Renews a session: a new access token for the SAME refresh token, which is returned unchanged (owner A10, 2026-12-26,
-   * Twenty parity — renew-token.service.ts:28-63 returns only a new access token). Revoked, expired, idle-expired,
+   * Twenty parity — renew-token.service.ts:68-104 returns only a new access token). Revoked, expired, idle-expired,
    * absolute-expired, suspended and deleted are each refused with 401; nothing else is revoked as a side effect.
    */
   async refresh(refreshToken: string, meta: RequestMeta, requestedTarget?: ApplicationTarget): Promise<AuthTokens> {
