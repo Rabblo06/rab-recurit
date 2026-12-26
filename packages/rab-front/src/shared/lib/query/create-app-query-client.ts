@@ -2,6 +2,7 @@ import {
   QueryClient,
   type DefaultError,
   type DefaultedQueryObserverOptions,
+  type EnsureQueryDataOptions,
   type FetchQueryOptions,
   type QueryClientConfig,
   type QueryKey,
@@ -45,6 +46,17 @@ export class CachePolicyQueryClient extends QueryClient {
   ): Promise<void> {
     if (isNeverCacheFirst(options.queryKey)) return Promise.resolve();
     return super.prefetchQuery(options);
+  }
+
+  /**
+   * `ensureQueryData` returns a cached answer without asking whether it is stale. For a never-cache-first query it asks
+   * the server instead (`fetchQuery`, which the policy's `staleTime: 0` always sends).
+   */
+  override ensureQueryData<TQueryFnData, TError = DefaultError, TData = TQueryFnData, TQueryKey extends QueryKey = QueryKey>(
+    options: EnsureQueryDataOptions<TQueryFnData, TError, TData, TQueryKey>,
+  ): Promise<TData> {
+    if (isNeverCacheFirst(options.queryKey)) return this.fetchQuery(options);
+    return super.ensureQueryData(options);
   }
 }
 

@@ -70,6 +70,10 @@ export const CACHE_RULES: readonly CacheRule[] = [
   { pattern: ['leadership', 'capabilities'], cls: 'session', why: 'permission check: what leadership actions are allowed' },
   { pattern: ['up-next', ANY, 'capabilities'], cls: 'session', why: 'permission check behind the Up next actions' },
   { pattern: ['ai', ANY, 'capabilities'], cls: 'session', why: 'permission check: which AI actions are allowed' },
+  { pattern: ['ai', ANY, 'availability'], cls: 'session', why: "the organisation's AI switches (which AI actions are offered at all)" },
+  { pattern: ['member-invitations', 'assignable-roles'], cls: 'session', why: 'permission check: which roles this person may assign' },
+  // The role editor saves the whole role (PUT), so it must start from the server's current definition, never a cached one.
+  { pattern: ['roles', 'definition'], cls: 'session', why: "a role's permissions, as edited and saved whole by the role editor" },
   // ---- never cache-first: money ----
   { pattern: ['payroll'], cls: 'money', why: 'payroll periods, records, runs and totals (before and after approval)' },
   { pattern: ['up-next', ANY, 'payroll'], cls: 'money', why: "Up next's payroll review totals" },
@@ -80,7 +84,8 @@ export const CACHE_RULES: readonly CacheRule[] = [
   { pattern: ['dashboard', 'hours'], cls: 'attendance', why: 'hours worked, read from attendance' },
   { pattern: ['venue-pipeline'], cls: 'attendance', why: "a shift's pipeline, including who has clocked in or out" },
   { pattern: ['dashboard', 'pipeline'], cls: 'attendance', why: "the next shift's pipeline, including clock-in state" },
-  { pattern: ['timeline', 'attendance'], cls: 'attendance', why: "one attendance record's history" },
+  { pattern: ['timeline', 'shift'], cls: 'attendance', why: "a shift's history, including clock-in and clock-out events" },
+  { pattern: ['staff', ANY, 'timeline'], cls: 'attendance', why: "a staff member's history, including attendance and payroll events" },
   // ---- cache-first, 10 minutes: settings and reference data ----
   { pattern: ['roles'], cls: 'reference', why: 'workspace roles and the role editor metadata' },
   { pattern: ['job-roles'], cls: 'reference', why: 'job roles' },

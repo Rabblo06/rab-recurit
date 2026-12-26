@@ -15989,3 +15989,23 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **Not changed:** the timer rule (no elapsed time is computed here); server code; polling of the other three queues.
 - **SQL:** none.
 - **Tests:** `UpNext.paging.spec.tsx` (101 rows: the gap and the urgent offer at row 101 show; exactly 100: one request, row 100 used; 201 rows read with page 2 and exactly 200 stops at page 1; a pending request at row 101 is listed; empty queues show their empty states with one request each; the payroll month is read on open and again on a reopen inside 30 s; five minutes open re-reads shifts but not the payroll month; denial: no `payroll.view`, never requested; a 500 or 429 on page 2, a `{}`/`null`/HTML body from `/offers`, and page 2 repeating page 1's last row each show the Retry button, never an all-clear; a list past the page cap is walked once, not retried); `pagination.spec.ts` (non-list bodies on page 1 and page 2 reject; a repeated id rejects; a short page under `total` is accepted; rows without an id are kept).
+
+## 2026-12-26 — Web cache-first reads and normalised record updates (owner prompt 2026-12-26 §4; branch web/cache-first)
+- **What changed (web only, `packages/rab-front/src/shared/lib/query/`):**
+  - Every react-query key has a data class (`cache-policy.ts`). Lists are fresh for 60 s; settings and reference data for 10 min. Returning to the tab refreshes them only after 5 min.
+  - Never cache-first: sign-in and session checks, permission checks that allow an action (`/auth/capabilities`, assignable roles, AI switches, a role's definition in the role editor), payroll, pay rates, timesheet exports, attendance and clock-in state. These always ask the server when a screen opens, and a call site cannot override that.
+  - Money and attendance are never shown from the cache (dropped as soon as no screen shows them).
+  - After a venue edit, the server's answer is written into the cached venue lists and details that hold it (`normalized-cache.ts`).
+- **Threats considered:**
+  - *Acting on a stale permission or a stale total:* the four owner categories are enforced in `CachePolicyQueryClient.defaultQueryOptions`, which TanStack uses for every query, observer, fetch and prefetch. `ensureQueryData` asks the server for them, and a hover prefetch of one sends nothing.
+    - Tests assert the list. They also assert that any literal key with a permission, money or attendance segment is never cache-first.
+    - The role editor now always starts from the server's current role. Its save sends the whole role, so a 10-minute cached copy could have re-granted a permission another admin had just removed.
+    - A server-side version check on role updates is still the real fix (follow-up, server lane).
+  - *Another person's or organisation's data:* unchanged. The cache stays in memory, bound to one identity (`query-cache-scope.ts`, cleared on any identity change). A workspace is another origin.
+    - The normalised update only touches queries of the same entity type in the same cache, and only fields a cached copy already has (own keys, `Object.hasOwn`). It never writes money, attendance or session queries.
+  - *Showing an edited venue in the wrong filtered or sorted position:* accepted trade-off of "update without a refetch". The lists are marked stale and revalidate the next time a screen opens them; a create or an archive still refetches.
+  - *Background traffic sliding the idle window (I1):* focus refetches the policy starts are marked background (`focus-marking.spec.tsx`).
+  - *Pay-rate fields inside staff and shift records:* `['staff', id]` and `['shift', id]` are records (60 s) that carry a pay-rate field. They are not payroll totals. The server re-checks every write, and the timelines that hold attendance and payroll events are never cache-first.
+- **The cache is never an access control.** The server authorises every request (guard → service → org-scoped query → RLS) and stays the source of truth.
+- **SQL:** none. **Server:** no change.
+- **Tests:** `cache-policy.spec.tsx`, `normalized-cache.spec.tsx`, `focus-marking.spec.tsx`, `features/venues/CreateVenueDrawer.spec.tsx` (edit updates every cached list without a refetch).

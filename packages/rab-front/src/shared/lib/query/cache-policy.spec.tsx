@@ -30,6 +30,9 @@ describe('§4 never-cache-first list (owner: these always ask the server)', () =
     ['permission checks used to allow an action', ['auth', 'capabilities']],
     ['permission checks used to allow an action', ['up-next', 'manager', 'capabilities']],
     ['permission checks used to allow an action', ['leadership', 'capabilities']],
+    ['permission checks used to allow an action', ['member-invitations', 'assignable-roles']],
+    ['permission checks used to allow an action', ['ai', 'scope', 'availability']],
+    ['permission checks used to allow an action', ['roles', 'definition', 'role-1']],
     ['payroll totals before approval', ['payroll', 'period', '2026-12']],
     ['payroll totals before approval', ['payroll', 'run', 'run-1']],
     ['payroll totals before approval', ['up-next', 'manager', 'payroll', '2026-12']],
@@ -37,6 +40,8 @@ describe('§4 never-cache-first list (owner: these always ask the server)', () =
     ['clock-in state', ['venue-pipeline', 'shift-1']],
     ['clock-in state', ['dashboard', 'pipeline', 'shift-1']],
     ['clock-in state', ['dashboard', 'hours', '2026-12-20']],
+    ['clock-in state', ['timeline', 'shift', 'shift-1']],
+    ['clock-in state', ['staff', 'p-1', 'timeline']],
   ];
 
   it.each(REQUIRED)('%s: %j is never cache-first', (_category, key) => {
@@ -64,6 +69,14 @@ describe('§4 never-cache-first list (owner: these always ask the server)', () =
     await qc.prefetchQuery({ queryKey: ['venues', 'with-archived'], queryFn: venues });
     expect(payroll).not.toHaveBeenCalled();
     expect(venues).toHaveBeenCalledTimes(1);
+  });
+
+  it('ensureQueryData asks the server for a never-cache-first query even when an answer is cached', async () => {
+    const qc = client();
+    qc.setQueryData(['auth', 'capabilities'], { 'payroll.approve': true });
+    const fetchCapabilities = jest.fn().mockResolvedValue({ 'payroll.approve': false });
+    await expect(qc.ensureQueryData({ queryKey: ['auth', 'capabilities'], queryFn: fetchCapabilities })).resolves.toEqual({ 'payroll.approve': false });
+    expect(fetchCapabilities).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -214,6 +227,25 @@ describe('§4 classification sweep', () => {
       for (const re of KEY_ROOT) for (const match of src.matchAll(re)) if (!ruleFor([match[1]!])) unclassified.add(`${rel(file)}: '${match[1]}'`);
     }
     expect([...unclassified]).toEqual([]);
+  });
+
+  // A permission, money or attendance segment anywhere in a literal key (not only its root) must be never-cache-first.
+  const SENSITIVE = /capabilit|assignable|availability|payroll|attendance|role-rates|definition/;
+  const KEY_LITERAL = [/queryKey:\s*\[([^\]]*)\]/g, /=>\s*\[([^\]]*)\]\s*as const/g];
+
+  it('every literal key with a permission, money or attendance segment is never cache-first', () => {
+    const wrong: string[] = [];
+    for (const file of sources(SRC)) {
+      const src = readFileSync(file, 'utf8');
+      for (const re of KEY_LITERAL) {
+        for (const match of src.matchAll(re)) {
+          const key = match[1]!.split(',').map((part) => part.trim()).filter(Boolean).map((part) => /^'[^']*'$/.test(part) ? part.slice(1, -1) : 'x');
+          if (typeof key[0] !== 'string' || key[0] === 'x') continue;
+          if (key.some((segment) => SENSITIVE.test(segment)) && !isNeverCacheFirst(key)) wrong.push(`${rel(file)}: [${key.join(', ')}]`);
+        }
+      }
+    }
+    expect(wrong).toEqual([]);
   });
 
   it('every rule says why', () => {

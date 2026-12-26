@@ -45,7 +45,7 @@ function mergeKnownFields(target: Record<string, unknown>, record: EntityRecord)
   let next: Record<string, unknown> | null = null;
   for (const field of Object.keys(target)) {
     // `undefined` is never a server value (JSON has none): it means the field was not sent, so it is left alone.
-    if (fields[field] === undefined || Object.is(target[field], fields[field])) continue;
+    if (!Object.hasOwn(fields, field) || fields[field] === undefined || Object.is(target[field], fields[field])) continue;
     next ??= { ...target };
     next[field] = fields[field];
   }
