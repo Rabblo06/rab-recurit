@@ -595,14 +595,17 @@ export default function UserDetailPanel() {
     onSuccess: invalidateRecord,
   });
 
-  // CF-04: for an account that can already sign in, the server answers STEP_UP_REQUIRED; the change then needs the
-  // administrator's own password (and, with two-factor on, their current authenticator code: owner H64) and only applies
-  // once the new address confirms it (`pending_verification`). BUG-036: EmailChangeStepUpDialog collects that proof
-  // itself, so these requests opt out of the shared "Confirm it's you" prompt (`_stepUpRetried`, as in mfaApi.ts); a
-  // session step-up grant never counts for an email change, so that prompt could only ask a second time.
+  // CF-04: for an account that can sign in, or an invited one (owner H99), the server refuses an email change without
+  // the administrator's own inline proof: their password and, with two-factor on, their current authenticator code
+  // (owner H64). A verified target then changes only once the new address confirms it (`pending_verification`); an
+  // invited one is corrected at once. Owner H99: these routes take that inline proof alone (no session window), so
+  // EmailChangeStepUpDialog is the one prompt, and these requests opt out of the shared "Confirm it's you" prompt
+  // (`_stepUpRetried`, as in mfaApi.ts; BUG-036). `gcTime: 0`: the typed password and code never stay in the
+  // MutationCache.
   const changeEmail = useMutation({
     mutationFn: (body: { email: string; currentPassword?: string; code?: string }) =>
       api.patch(`/${endpoint}/${id}/email`, body, { _stepUpRetried: true } as unknown as Parameters<typeof api.patch>[2]),
+    gcTime: 0,
     onSuccess: (res) => {
       invalidateRecord();
       if (res?.data?.status === 'pending_verification') setEmailStepUp(null);
@@ -615,7 +618,8 @@ export default function UserDetailPanel() {
       const res = await changeEmail.mutateAsync({ email });
       if (res?.data?.status === 'pending_verification') setEmailPending(email);
     } catch (e: any) {
-      if (e?.response?.data?.code === 'STEP_UP_REQUIRED') { setEmailStepUp(email); return; }
+      const refusal = e?.response?.data?.code;
+      if (refusal === 'STEP_UP_REQUIRED' || refusal === 'STEP_UP_MFA_REQUIRED') { setEmailStepUp(email); return; }
       throw e;
     }
   }
@@ -788,11 +792,12 @@ export default function UserDetailPanel() {
         {emailStepUp && (
           <EmailChangeStepUpDialog
             newEmail={emailStepUp}
+            invited={neverSignedIn}
             onCancel={() => setEmailStepUp(null)}
             onSubmit={async (proof) => {
               const pending = emailStepUp;
-              await changeEmail.mutateAsync({ email: pending, ...proof });
-              setEmailPending(pending);
+              const res = await changeEmail.mutateAsync({ email: pending, ...proof });
+              if (res?.data?.status === 'pending_verification') setEmailPending(pending);
               setEmailStepUp(null);
             }}
           />

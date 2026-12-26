@@ -16011,14 +16011,26 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   - *A wrong code (403 `STEP_UP_MFA_INVALID`):* shown under the field, the code cleared; the typed password is kept;
     never retried automatically.
   - *BUG-036, the double prompt:* both email PATCHes carry the existing per-request opt-out (`_stepUpRetried`), so the
-    shared "Confirm it's you" prompt no longer opens before or on top of this dialog. That prompt's grant never counted
-    for an email change, so it could only ask again. The server still enforces every rule.
+    shared "Confirm it's you" prompt no longer opens before or on top of this dialog. Before owner H99 the route needed
+    BOTH the inline password and a fresh session step-up window (300 s), which the shared prompt supplied. With H99
+    (tw-be #525) the email routes, for a verified and an invited target alike, take the inline proof alone (password,
+    plus the current authenticator code with two-factor on) and the window is gone on those routes only, so the shared
+    prompt has nothing to add and this dialog is the one prompt. The server still enforces every rule.
+  - *A session signed in long ago (no grant):* password + code inline succeed; an older server that still answers
+    `STEP_UP_REQUIRED` after a submit gets "For your security, sign out and sign back in, then try this change again."
+    in the dialog, never a silent dead end. A wrong password shows under its field.
+  - *A presented code after any refusal:* the server spends the code before its target checks (404/400/409), so the
+    dialog clears the code field after every error that followed a submit carrying one. The mutation has `gcTime: 0`,
+    so the typed password and code do not stay in React Query's MutationCache.
   - *New recovery codes without a code:* an unlocked browser could replace the codes with the password alone (or the
     SSO / sign-in grant for a password-less account). Accepted by the owner (H64, like Twenty): every previous code stops
     working, the change is audited and the owner is emailed by the server. If an older server still answers
     `STEP_UP_MFA_REQUIRED`, its message is the dialog's alert (no hidden field error) and nothing is created.
 - **Tests:** `EmailChangeStepUpDialog.spec.tsx` (cache key equals `MFA_STATUS_KEY`; off → password only; loading →
   cannot submit; on → 6 digits required, letters dropped, both sent; `STEP_UP_MFA_REQUIRED` reveals the field;
-  `STEP_UP_MFA_INVALID` under the field; other refusals stay open). `UserDetailPanel.spec.tsx` (both PATCHes carry
-  `_stepUpRetried`, the second sends password + code). `SecurityPage.spec.tsx` (no code field; password only sent;
-  wrong password under its field; an older server's code refusal is the alert). Locally 3 suites, 42 tests pass.
+  `STEP_UP_MFA_INVALID` under the field; a wrong password under its field; a leftover `STEP_UP_REQUIRED` says sign in
+  again; a 409 after a submit leaves an empty code field; an invited target gets the same proof and its own copy).
+  `UserDetailPanel.spec.tsx` (a mock of an old session with no grant: password + code inline → success, every PATCH
+  carries `_stepUpRetried`; an INVITED target opens the same dialog; a submit answered `STEP_UP_REQUIRED` is not a
+  dead end). `SecurityPage.spec.tsx` (no code field; password only sent;
+  wrong password under its field; an older server's code refusal is the alert). Locally the users suites pass 30/30 and `SecurityPage.spec.tsx` passes.

@@ -100,12 +100,53 @@ it('STEP_UP_MFA_INVALID: a wrong code is shown under the field, the code is clea
   expect(screen.getByRole('dialog')).toBeInTheDocument();
 });
 
-it('shows a server refusal (wrong password, protected account, no-password sign-in) and stays open', async () => {
-  const onSubmit = jest.fn().mockRejectedValue({ response: { data: { message: 'Re-enter your current password to continue.' } } });
+it('a wrong password is shown under the password field; the dialog stays open', async () => {
+  const onSubmit = jest.fn().mockRejectedValue({ response: { status: 403, data: { message: 'Re-enter your current password to continue.' } } });
   mount(onSubmit);
   typePassword('wrong');
   await waitFor(() => expect(send()).toBeEnabled());
   fireEvent.click(send());
-  expect(await screen.findByRole('alert')).toHaveTextContent('Re-enter your current password');
+  expect(await screen.findByRole('alert')).toHaveTextContent('That password didn’t work. Check it and try again.');
+  expect(screen.getByLabelText('Your current password')).toHaveAttribute('aria-invalid', 'true');
   expect(screen.getByRole('dialog')).toBeInTheDocument();
+});
+
+it('a leftover STEP_UP_REQUIRED after a submit is never a silent dead end: it says to sign in again', async () => {
+  const onSubmit = jest.fn().mockRejectedValue(refusal('STEP_UP_REQUIRED', 'Confirm your own current password to change this email.'));
+  mount(onSubmit, { enabled: true });
+  fireEvent.change(await screen.findByLabelText('Authenticator code'), { target: { value: '123456' } });
+  typePassword();
+  fireEvent.click(send());
+  expect(await screen.findByRole('alert')).toHaveTextContent('For your security, sign out and sign back in, then try this change again.');
+  expect(screen.getByLabelText('Authenticator code')).toHaveValue('');
+  expect(screen.getByRole('dialog')).toBeInTheDocument();
+});
+
+it('any other refusal after a submit that carried a code (a 409 on the target) clears the spent code and shows the server message', async () => {
+  const onSubmit = jest.fn().mockRejectedValue({ isAxiosError: true, response: { status: 409, data: { code: 'EMAIL_TAKEN', message: 'That email is already in use.' } } });
+  mount(onSubmit, { enabled: true });
+  fireEvent.change(await screen.findByLabelText('Authenticator code'), { target: { value: '123456' } });
+  typePassword();
+  fireEvent.click(send());
+  expect(await screen.findByRole('alert')).toHaveTextContent('That email is already in use.');
+  expect(screen.getByLabelText('Authenticator code')).toHaveValue('');
+  expect(screen.getByLabelText('Your current password')).toHaveValue('my-own-password');
+  expect(send()).toBeDisabled();
+});
+
+it('an invited target: the same proof, with copy that says the invitation’s address is corrected (no confirmation link)', async () => {
+  const onSubmit = jest.fn().mockResolvedValue(undefined);
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  mockGet.mockResolvedValue({ data: { enabled: true } });
+  render(
+    <QueryClientProvider client={qc}>
+      <EmailChangeStepUpDialog newEmail="new@example.test" invited onSubmit={onSubmit} onCancel={jest.fn()} />
+    </QueryClientProvider>,
+  );
+  expect(screen.getByText(/The pending invitation will use/)).toBeInTheDocument();
+  expect(screen.queryByText(/confirmation link/)).not.toBeInTheDocument();
+  fireEvent.change(await screen.findByLabelText('Authenticator code'), { target: { value: '123456' } });
+  typePassword();
+  fireEvent.click(screen.getByRole('button', { name: 'Change email' }));
+  await waitFor(() => expect(onSubmit).toHaveBeenCalledWith({ currentPassword: 'my-own-password', code: '123456' }));
 });

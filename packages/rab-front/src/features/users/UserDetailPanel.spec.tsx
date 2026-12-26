@@ -376,24 +376,63 @@ describe('UserDetailPanel — organisation Managers list follows the effective m
   });
 });
 
-describe('email change step-up (owner H64; BUG-036)', () => {
-  it('both email requests opt out of the shared "Confirm it’s you" prompt; the dialog sends the password and the actor’s authenticator code', async () => {
-    mockApi.get.mockImplementation((url: string) =>
-      Promise.resolve({ data: url === '/staff/staff-1' ? staffRecord() : url === '/auth/mfa' ? { enabled: true } : [] }),
-    );
-    mockApi.patch
-      .mockRejectedValueOnce({ response: { status: 403, data: { code: 'STEP_UP_REQUIRED' } } })
-      .mockResolvedValueOnce({ data: { status: 'pending_verification' } });
-    mount(); openStaffDetail(); await waitForLoaded('Jordan QA');
+describe('email change step-up (owner H64/H99; BUG-036)', () => {
+  // Mirrors the H99 server for a session signed in long ago (no step-up grant): only the inline password + current
+  // authenticator code in the request itself is accepted; anything less is 403 STEP_UP_REQUIRED.
+  const inlineProofOnly = (result: unknown) => (_url: string, body: { currentPassword?: string; code?: string }) =>
+    body.currentPassword === 'my-own-password' && body.code === '123456'
+      ? Promise.resolve({ data: result })
+      : Promise.reject({ response: { status: 403, data: { code: 'STEP_UP_REQUIRED' } } });
+  const editEmail = async (to: string) => {
     const value = screen.getByRole('button', { name: 'Edit Email value' }); value.focus(); await userEvent.keyboard('{Enter}');
-    const input = screen.getByRole('textbox', { name: 'Email' }); await userEvent.clear(input); await userEvent.type(input, 'new@example.test{Enter}');
+    const input = screen.getByRole('textbox', { name: 'Email' }); await userEvent.clear(input); await userEvent.type(input, `${to}{Enter}`);
+  };
+  const proveInDialog = async (button: string) => {
     const dialog = await screen.findByRole('dialog', { name: 'Confirm it’s you' });
     await userEvent.type(within(dialog).getByLabelText('Your current password'), 'my-own-password');
     await userEvent.type(await within(dialog).findByLabelText('Authenticator code'), '123456');
-    await userEvent.click(within(dialog).getByRole('button', { name: 'Send confirmation link' }));
-    await waitFor(() => expect(mockApi.patch).toHaveBeenCalledTimes(2));
-    expect(mockApi.patch).toHaveBeenNthCalledWith(1, '/staff/staff-1/email', { email: 'new@example.test' }, { _stepUpRetried: true });
-    expect(mockApi.patch).toHaveBeenNthCalledWith(2, '/staff/staff-1/email', { email: 'new@example.test', currentPassword: 'my-own-password', code: '123456' }, { _stepUpRetried: true });
+    await userEvent.click(within(dialog).getByRole('button', { name: button }));
+  };
+
+  it('an old session with no grant: one prompt (this dialog), password + code inline → success; every request opts out of the shared prompt', async () => {
+    mockApi.get.mockImplementation((url: string) =>
+      Promise.resolve({ data: url === '/staff/staff-1' ? staffRecord() : url === '/auth/mfa' ? { enabled: true } : [] }),
+    );
+    mockApi.patch.mockImplementation(inlineProofOnly({ status: 'pending_verification' }));
+    mount(); openStaffDetail(); await waitForLoaded('Jordan QA');
+    await editEmail('new@example.test');
+    await proveInDialog('Send confirmation link');
     expect(await screen.findByText(/Confirmation link sent to new@example.test/)).toBeInTheDocument();
+    expect(screen.queryByRole('dialog', { name: 'Confirm it’s you' })).not.toBeInTheDocument();
+    expect(mockApi.patch).toHaveBeenNthCalledWith(1, '/staff/staff-1/email', { email: 'new@example.test' }, { _stepUpRetried: true });
+    expect(mockApi.patch).toHaveBeenLastCalledWith('/staff/staff-1/email', { email: 'new@example.test', currentPassword: 'my-own-password', code: '123456' }, { _stepUpRetried: true });
+    for (const call of mockApi.patch.mock.calls) expect(call[2]).toEqual({ _stepUpRetried: true });
+  });
+
+  it('an INVITED target opens the same dialog with the same proof; its address is corrected at once (no "link sent")', async () => {
+    mockApi.get.mockImplementation((url: string) =>
+      Promise.resolve({ data: url === '/staff/staff-1' ? staffRecord({ accountStatus: 'invited', invitationStatus: 'pending' }) : url === '/auth/mfa' ? { enabled: true } : [] }),
+    );
+    mockApi.patch.mockImplementation(inlineProofOnly({ email: 'new@example.test' }));
+    mount(); openStaffDetail(); await waitForLoaded('Jordan QA');
+    await editEmail('new@example.test');
+    expect(await screen.findByText(/The pending invitation will use/)).toBeInTheDocument();
+    await proveInDialog('Change email');
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Confirm it’s you' })).not.toBeInTheDocument());
+    expect(mockApi.patch).toHaveBeenLastCalledWith('/staff/staff-1/email', { email: 'new@example.test', currentPassword: 'my-own-password', code: '123456' }, { _stepUpRetried: true });
+    expect(screen.queryByText(/Confirmation link sent/)).not.toBeInTheDocument();
+  });
+
+  it('a dialog submit still answered STEP_UP_REQUIRED (an old window) is not a dead end: the dialog says to sign in again', async () => {
+    mockApi.get.mockImplementation((url: string) =>
+      Promise.resolve({ data: url === '/staff/staff-1' ? staffRecord() : url === '/auth/mfa' ? { enabled: true } : [] }),
+    );
+    mockApi.patch.mockRejectedValue({ response: { status: 403, data: { code: 'STEP_UP_REQUIRED' } } });
+    mount(); openStaffDetail(); await waitForLoaded('Jordan QA');
+    await editEmail('new@example.test');
+    await proveInDialog('Send confirmation link');
+    const dialog = screen.getByRole('dialog', { name: 'Confirm it’s you' });
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('sign out and sign back in');
+    expect(within(dialog).getByLabelText('Authenticator code')).toHaveValue('');
   });
 });

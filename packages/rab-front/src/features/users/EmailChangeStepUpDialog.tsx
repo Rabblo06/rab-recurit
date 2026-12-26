@@ -19,6 +19,17 @@ export interface EmailChangeProof {
 const CODE_LENGTH = 6;
 const CODE_MISSING = 'Enter the 6-digit code from your authenticator app to confirm this change.';
 const CODE_INVALID = 'That code didn’t work. Check your authenticator app and try again.';
+const WRONG_PASSWORD = 'That password didn’t work. Check it and try again.';
+/** A leftover session-window refusal (an older server): never a silent dead end. */
+const SIGN_IN_AGAIN = 'For your security, sign out and sign back in, then try this change again.';
+/** rab-server step-up-reauth.service.ts `PASSWORD_MESSAGE` (a wrong current password). */
+const SERVER_WRONG_PASSWORD = 'Re-enter your current password to continue.';
+
+function isWrongPassword(err: unknown, errorCode: string | null): boolean {
+  if (errorCode === 'STEP_UP_PASSWORD_INVALID') return true;
+  const data = (err as { response?: { status?: number; data?: { message?: unknown } } } | null)?.response;
+  return data?.status === 403 && data.data?.message === SERVER_WRONG_PASSWORD;
+}
 
 /**
  * CF-04: changing the sign-in email of an account that can already sign in is a credential change. The administrator
@@ -27,19 +38,26 @@ const CODE_INVALID = 'That code didn’t work. Check your authenticator app and 
  *
  * Owner decision H64 (like Twenty): when the administrator has two-factor on, the same request also carries their
  * current authenticator code (a recovery code is not accepted). The field shows when their own status says two-factor
- * is on, or when the server asks for it (403 `STEP_UP_MFA_REQUIRED`, e.g. the status could not be read). The server
- * decides in every case; this only collects the proof.
+ * is on, or when the server asks for it (403 `STEP_UP_MFA_REQUIRED`, e.g. the status could not be read). Owner H99: the
+ * email routes take this inline proof alone (no session window), for a verified target and an INVITED one (`invited`:
+ * the pending invitation's address is corrected at once, no confirmation link). Every refusal after a submit is shown
+ * here, never a silent dead end, and a code that was sent is cleared after ANY error (the server spends it before its
+ * target checks). The server decides in every case; this only collects the proof.
  */
 export default function EmailChangeStepUpDialog({
   newEmail,
+  invited = false,
   onSubmit,
   onCancel,
 }: {
   newEmail: string;
+  /** The target has not accepted their invitation yet: the change corrects the invitation's address directly. */
+  invited?: boolean;
   onSubmit: (proof: EmailChangeProof) => Promise<void>;
   onCancel: () => void;
 }) {
   const [password, setPassword] = useState('');
+  const [passwordError, setPasswordError] = useState('');
   const [code, setCode] = useState('');
   const [codeError, setCodeError] = useState('');
   const [serverAskedForCode, setServerAskedForCode] = useState(false);
@@ -73,18 +91,25 @@ export default function EmailChangeStepUpDialog({
     setBusy(true);
     setError('');
     setCodeError('');
+    setPasswordError('');
+    const sentCode = needsCode;
     try {
-      await onSubmit(needsCode ? { currentPassword: password, code: cleanCode } : { currentPassword: password });
+      await onSubmit(sentCode ? { currentPassword: password, code: cleanCode } : { currentPassword: password });
     } catch (err: unknown) {
+      // The server spends a presented code before it checks the target (404/400/409), so it never works twice.
+      if (sentCode) setCode('');
       const errorCode = getApiErrorCode(err);
       if (errorCode === 'STEP_UP_MFA_REQUIRED') {
         setServerAskedForCode(true);
         setCodeError(CODE_MISSING);
         requestAnimationFrame(() => codeInput.current?.focus());
       } else if (errorCode === 'STEP_UP_MFA_INVALID') {
-        setCode('');
         setCodeError(CODE_INVALID);
         requestAnimationFrame(() => codeInput.current?.focus());
+      } else if (isWrongPassword(err, errorCode)) {
+        setPasswordError(WRONG_PASSWORD);
+      } else if (errorCode === 'STEP_UP_REQUIRED') {
+        setError(SIGN_IN_AGAIN);
       } else {
         setError(getApiErrorMessage(err, 'The email could not be changed.'));
       }
@@ -101,7 +126,11 @@ export default function EmailChangeStepUpDialog({
       <form onSubmit={submit}>
         <h3 id="email-step-up-title">Confirm it’s you</h3>
         <p style={{ fontSize: 13, color: 'var(--font-secondary)' }}>
-          We’ll send a confirmation link to <strong>{newEmail}</strong>. The account keeps its current email until that link is used, and it is then signed out everywhere.
+          {invited ? (
+            <>The pending invitation will use <strong>{newEmail}</strong> instead of the current address.</>
+          ) : (
+            <>We’ll send a confirmation link to <strong>{newEmail}</strong>. The account keeps its current email until that link is used, and it is then signed out everywhere.</>
+          )}
         </p>
         <label htmlFor="email-step-up-password" style={{ fontSize: 13, fontWeight: 600 }}>Your current password</label>
         <input
@@ -111,9 +140,14 @@ export default function EmailChangeStepUpDialog({
           autoComplete="current-password"
           autoFocus
           value={password}
-          onChange={(e) => setPassword(e.target.value)}
+          onChange={(e) => { setPassword(e.target.value); setPasswordError(''); }}
+          aria-invalid={passwordError ? true : undefined}
+          aria-describedby={passwordError ? 'email-step-up-password-error' : undefined}
           style={{ width: '100%', marginTop: 6 }}
         />
+        {passwordError && (
+          <p id="email-step-up-password-error" role="alert" style={{ fontSize: 13, color: 'var(--color-red)', marginTop: 8 }}>{passwordError}</p>
+        )}
         {needsCode && (
           <div style={{ marginTop: 12 }}>
             <label htmlFor="email-step-up-code" style={{ fontSize: 13, fontWeight: 600 }}>Authenticator code</label>
@@ -141,7 +175,7 @@ export default function EmailChangeStepUpDialog({
         {error && <p role="alert" style={{ fontSize: 13, color: 'var(--color-red)', marginTop: 8 }}>{error}</p>}
         <div className="modal-actions">
           <button type="button" className="btn btn-outline" onClick={onCancel} disabled={busy}>Cancel</button>
-          <button type="submit" className="btn btn-dark" disabled={!canSubmit}>{busy ? 'Please wait…' : 'Send confirmation link'}</button>
+          <button type="submit" className="btn btn-dark" disabled={!canSubmit}>{busy ? 'Please wait…' : invited ? 'Change email' : 'Send confirmation link'}</button>
         </div>
       </form>
     </ModalFrame>
