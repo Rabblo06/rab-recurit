@@ -2,10 +2,10 @@ import { HttpException, HttpStatus, Inject, Injectable, Logger, OnModuleInit } f
 import { z } from 'zod';
 
 import { TenantContextService } from '../../../../engine/core-modules/tenant/tenant-context.service';
-import type { AiCustomToolDescriptor, AiCustomToolResult, AiCustomToolSource } from '../../../ai/contracts/tools';
+import type { AiCustomToolAudit, AiCustomToolDescriptor, AiCustomToolResult, AiCustomToolSource } from '../../../ai/contracts/tools';
 import { AiActor, aiTenantContext } from '../../../ai/services/ai-access.service';
 import { sanitiseText } from '../../../ai/tools/ai-output-guard';
-import { AI_CUSTOM_TOOL_PREFIX, AI_TOOL_FORBIDDEN_INPUT_KEYS, AI_TOOL_MAX_DESCRIPTION_CHARS } from '../../../ai/tools/ai-tool.constants';
+import { AI_TOOL_FORBIDDEN_INPUT_KEYS, AI_TOOL_MAX_DESCRIPTION_CHARS } from '../../../ai/tools/ai-tool.constants';
 import { AiToolRegistry } from '../../../ai/tools/ai-tool-registry.service';
 import { AI_TOOL_NAME_PATTERN } from '../../../ai/tools/ai-tool.types';
 import {
@@ -20,6 +20,7 @@ import {
 import { LogicFunctionNotAvailableException } from '../../logic-function-executor/exceptions/execution.exceptions';
 import { LogicFunctionExecutorService } from '../../logic-function-executor/services/logic-function-executor.service';
 import { LogicFunctionPermissionService } from '../../logic-function-permission/services/logic-function-permission.service';
+import { LOGIC_FUNCTION_TOOL_AUDIT_LABEL, LOGIC_FUNCTION_TOOL_PREFIX, LOGIC_FUNCTION_TOOL_RESULT_KEY } from '../constants/logic-function-tool.constants';
 
 /** Characters of one string argument a custom tool accepts (the model's text; the runner bounds it again). */
 const MAX_STRING_ARG_CHARS = 500;
@@ -28,6 +29,12 @@ const MAX_ARRAY_ARG_ITEMS = 100;
 /** Characters of a parameter description shown to the model. */
 const MAX_PARAMETER_DESCRIPTION_CHARS = 200;
 const SUMMARY_PREFIX = 'Your saved function: ';
+
+/** What a turn listed (`AiCustomToolDescriptor.ref`): the function and the version its catalogue line was built from. */
+interface LogicFunctionToolRef {
+  functionId: string;
+  version: number;
+}
 
 /**
  * The ONE `AiCustomToolSource` (modules/ai/contracts/tools.ts), registered with the AI tool registry at boot. A saved
@@ -46,6 +53,13 @@ const SUMMARY_PREFIX = 'Your saved function: ';
 @Injectable()
 export class LogicFunctionToolProvider implements AiCustomToolSource, OnModuleInit {
   private readonly logger = new Logger(LogicFunctionToolProvider.name);
+
+  /** fn_ naming, the audit label and the result key (A5 / H59): the registry checks them once at registration. */
+  readonly naming = Object.freeze({
+    prefix: LOGIC_FUNCTION_TOOL_PREFIX,
+    auditLabel: LOGIC_FUNCTION_TOOL_AUDIT_LABEL,
+    outputFields: Object.freeze([LOGIC_FUNCTION_TOOL_RESULT_KEY]),
+  });
 
   constructor(
     private readonly registry: AiToolRegistry,
@@ -73,7 +87,22 @@ export class LogicFunctionToolProvider implements AiCustomToolSource, OnModuleIn
     return out;
   }
 
-  async invoke(actor: AiActor, tool: Pick<AiCustomToolDescriptor, 'functionId' | 'version' | 'name'>, args: Record<string, unknown>, signal?: AbortSignal): Promise<AiCustomToolResult> {
+  /** Audit rows name the function by id only (its name is the owner's private text). */
+  auditOf(tool: AiCustomToolDescriptor): AiCustomToolAudit {
+    const ref = refOf(tool);
+    if (!ref) throw new Error('not a logic-function tool');
+    return { learned: `${LOGIC_FUNCTION_TOOL_AUDIT_LABEL}:${ref.functionId}`, extra: { functionId: ref.functionId } };
+  }
+
+  /** The function's result, wrapped under the one result key (the registry's output guard runs on this). */
+  wrapOutput(output: unknown): Record<string, unknown> {
+    return { [LOGIC_FUNCTION_TOOL_RESULT_KEY]: output };
+  }
+
+  async invoke(actor: AiActor, tool: AiCustomToolDescriptor, args: Record<string, unknown>, signal?: AbortSignal): Promise<AiCustomToolResult> {
+    // Version handling: the reference this turn listed; anything else is not one of ours (the same answer as unknown).
+    const ref = refOf(tool);
+    if (!ref) return { ok: false, code: 'unknown_tool' };
     let gate;
     try {
       gate = await this.permission.assertCanRun(actor);
@@ -82,9 +111,9 @@ export class LogicFunctionToolProvider implements AiCustomToolSource, OnModuleIn
       throw error;
     }
     const ctx = aiTenantContext(actor);
-    const record = await this.tenantContext.runInTenantContext(ctx, (m) => this.repository.findOwned(m, idsOf(actor), tool.functionId), { readOnly: true });
+    const record = await this.tenantContext.runInTenantContext(ctx, (m) => this.repository.findOwned(m, idsOf(actor), ref.functionId), { readOnly: true });
     // Gone, not the owner's, disabled, renamed or re-versioned since the turn listed it: the same answer as an unknown tool.
-    if (!record || !ownedLiveEnabled(record, actor) || record.version !== tool.version || logicFunctionToolName(record.name) !== tool.name) return { ok: false, code: 'unknown_tool' };
+    if (!record || !ownedLiveEnabled(record, actor) || record.version !== ref.version || logicFunctionToolName(record.name) !== tool.name) return { ok: false, code: 'unknown_tool' };
     // The current schema of the reloaded record; the runner validates the input again against the re-parsed program.
     const schema = toolSchemaOf(record.toolInputSchema);
     const parsed = schema?.safeParse(args);
@@ -112,6 +141,13 @@ export class LogicFunctionToolProvider implements AiCustomToolSource, OnModuleIn
   }
 }
 
+/** The descriptor's reference as this provider wrote it, or null (never trusted beyond its two typed fields). */
+function refOf(tool: Pick<AiCustomToolDescriptor, 'ref'>): LogicFunctionToolRef | null {
+  const ref = tool?.ref;
+  if (!ref || typeof ref.functionId !== 'string' || !/^[0-9a-f-]{36}$/.test(ref.functionId) || !Number.isInteger(ref.version)) return null;
+  return { functionId: ref.functionId, version: ref.version as number };
+}
+
 function idsOf(actor: Pick<AiActor, 'organisationId' | 'workspaceId' | 'userId'>) {
   return { organisationId: actor.organisationId, workspaceId: actor.workspaceId, userId: actor.userId };
 }
@@ -130,13 +166,13 @@ function ownedLiveEnabled(record: LogicFunctionRecord, actor: Pick<AiActor, 'org
 /** A saved function as a turn offers it, or null when its saved schema cannot be offered safely. */
 export function descriptorOf(record: LogicFunctionRecord): AiCustomToolDescriptor | null {
   const name = logicFunctionToolName(record.name);
-  if (!name.startsWith(AI_CUSTOM_TOOL_PREFIX) || !AI_TOOL_NAME_PATTERN.test(name)) return null;
+  if (!name.startsWith(LOGIC_FUNCTION_TOOL_PREFIX) || !AI_TOOL_NAME_PATTERN.test(name)) return null;
   const input = toolSchemaOf(record.toolInputSchema);
   if (!input) return null;
   // Owner-written text reaches the system prompt: one line, no control characters or markup, masked, bounded.
   const text = ownerText(record.description || record.name) || record.name;
   const summary = `${SUMMARY_PREFIX}${text}`.slice(0, AI_TOOL_MAX_DESCRIPTION_CHARS);
-  return { functionId: record.id, version: record.version, name, summary, input };
+  return { name, summary, input, ref: { functionId: record.id, version: record.version } };
 }
 
 /**

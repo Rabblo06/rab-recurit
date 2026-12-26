@@ -51,7 +51,9 @@ function make(opts: { list?: LogicFunctionRecord[]; found?: LogicFunctionRecord 
   return { source, registry, tenant, runs, repository, gate, access };
 }
 
-const tool = { functionId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', version: 3, name: 'fn_gross_pay' };
+const FN_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+/** A descriptor as a turn listed it: the registry hands it back to invoke unchanged (only `name` and `ref` are read). */
+const tool = { name: 'fn_gross_pay', summary: 'Your saved function: Work out gross pay.', input: {} as never, ref: { functionId: FN_ID, version: 3 } };
 
 describe('LogicFunctionToolProvider (saved functions as AI tools: owner only, fresh, re-checked)', () => {
   it('registers itself with the AI registry once at module init', () => {
@@ -60,12 +62,36 @@ describe('LogicFunctionToolProvider (saved functions as AI tools: owner only, fr
     expect(registry.registerCustomToolSource).toHaveBeenCalledWith(source);
   });
 
+  it('owns the fn_ naming, the audit label and the result key (A5: moved out of the AI registry)', () => {
+    const { source } = make();
+    expect(source.naming).toEqual({ prefix: 'fn_', auditLabel: 'custom_function', outputFields: ['result'] });
+    expect(Object.isFrozen(source.naming)).toBe(true);
+    expect(source.wrapOutput({ gross: 112 })).toEqual({ result: { gross: 112 } });
+  });
+
+  it('audit identity is the function id only, never its name; a foreign reference throws (the registry then offers nothing)', () => {
+    const { source } = make();
+    expect(source.auditOf(tool)).toEqual({ learned: `custom_function:${FN_ID}`, extra: { functionId: FN_ID } });
+    expect(JSON.stringify(source.auditOf(tool))).not.toContain('gross_pay');
+    expect(() => source.auditOf({ ...tool, ref: { functionId: 'fn_gross_pay', version: 3 } })).toThrow();
+  });
+
+  it('version handling: a reference it did not write answers unknown_tool before any gate, read or run', async () => {
+    const { source, repository, runs, access } = make();
+    for (const ref of [{}, { functionId: FN_ID }, { functionId: FN_ID, version: 'x' }, { functionId: 'not-a-uuid', version: 3 }]) {
+      expect(await source.invoke(actor, { ...tool, ref } as never, { hours: 1, rate: 1 })).toEqual({ ok: false, code: 'unknown_tool' });
+    }
+    expect(access.assertFunctionRunAllowed).not.toHaveBeenCalled();
+    expect(repository.findOwned).not.toHaveBeenCalled();
+    expect(runs.execute).not.toHaveBeenCalled();
+  });
+
   it("lists the owner's enabled functions through the repository port in the owner's tenant context, as fn_* with the saved schema", async () => {
     const { source, repository, tenant } = make();
     const [d] = await source.listFor(actor);
     expect(tenant.runInTenantContext.mock.calls[0]![0]).toMatchObject({ organisationId: actor.organisationId, workspaceId: actor.workspaceId, userId: actor.userId });
     expect(repository.listAiTools).toHaveBeenCalledWith({ manager: true }, { organisationId: actor.organisationId, workspaceId: actor.workspaceId, userId: actor.userId });
-    expect(d).toMatchObject({ functionId: tool.functionId, version: 3, name: 'fn_gross_pay', summary: 'Your saved function: Work out gross pay.' });
+    expect(d).toMatchObject({ ref: { functionId: FN_ID, version: 3 }, name: 'fn_gross_pay', summary: 'Your saved function: Work out gross pay.' });
     expect(d!.input.safeParse({ hours: 8, rate: 14 }).success).toBe(true);
     expect(d!.input.safeParse({ hours: 8 }).success).toBe(false);
   });
@@ -120,8 +146,8 @@ describe('LogicFunctionToolProvider (saved functions as AI tools: owner only, fr
       const signal = new AbortController().signal;
       expect(await source.invoke(actor, tool, { hours: 8, rate: 14 }, signal)).toEqual({ ok: true, output: { gross: 112 } });
       expect(access.assertFunctionRunAllowed).toHaveBeenCalledWith(actor);
-      expect(repository.findOwned).toHaveBeenCalledWith({ manager: true }, { organisationId: actor.organisationId, workspaceId: actor.workspaceId, userId: actor.userId }, tool.functionId);
-      expect(runs.execute).toHaveBeenCalledWith(gate, expect.objectContaining({ mode: 'code', timeoutSeconds: 300 }), { value: { hours: 8, rate: 14 } }, { action: 'executed', trigger: 'ai_tool', functionId: tool.functionId, version: 3 }, signal);
+      expect(repository.findOwned).toHaveBeenCalledWith({ manager: true }, { organisationId: actor.organisationId, workspaceId: actor.workspaceId, userId: actor.userId }, FN_ID);
+      expect(runs.execute).toHaveBeenCalledWith(gate, expect.objectContaining({ mode: 'code', timeoutSeconds: 300 }), { value: { hours: 8, rate: 14 } }, { action: 'executed', trigger: 'ai_tool', functionId: FN_ID, version: 3 }, signal);
     });
 
     it('a revoked role / AI switch between calls: denied, nothing loaded or run', async () => {

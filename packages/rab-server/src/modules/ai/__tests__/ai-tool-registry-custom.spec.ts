@@ -17,19 +17,27 @@ const FN_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 
 function descriptor(patch: Partial<AiCustomToolDescriptor> = {}): AiCustomToolDescriptor {
   return {
-    functionId: FN_ID,
-    version: 3,
     name: 'fn_gross_pay',
     summary: 'Your saved function: Work out gross pay.',
     input: z.strictObject({ hours: z.number(), rate: z.number() }),
+    ref: { functionId: FN_ID, version: 3 },
     ...patch,
   };
 }
 
+/** A fake source shaped like the logic-function provider (it owns the naming, audit identity and result wrapping). */
+const NAMING = Object.freeze({ prefix: 'fn_', auditLabel: 'custom_function', outputFields: Object.freeze(['result']) });
+function sourceParts() {
+  return {
+    naming: NAMING,
+    auditOf: (t: AiCustomToolDescriptor) => ({ learned: `custom_function:${String(t.ref.functionId)}`, extra: { functionId: String(t.ref.functionId) } }),
+    wrapOutput: (output: unknown) => ({ result: output }),
+  };
+}
 function source(tools: AiCustomToolDescriptor[], result: AiCustomToolResult = { ok: true, output: { gross: 112 } }) {
   const listFor = jest.fn(async () => tools);
   const invoke = jest.fn(async () => result);
-  return { listFor, invoke } as AiCustomToolSource & { listFor: jest.Mock; invoke: jest.Mock };
+  return { ...sourceParts(), listFor, invoke } as AiCustomToolSource & { listFor: jest.Mock; invoke: jest.Mock };
 }
 
 describe('AiToolRegistry custom tools (logic functions as AI tools)', () => {
@@ -37,6 +45,42 @@ describe('AiToolRegistry custom tools (logic functions as AI tools)', () => {
     const { registry } = buildRegistry();
     registry.registerCustomToolSource(source([]));
     expect(() => registry.registerCustomToolSource(source([]))).toThrow(/already registered/);
+  });
+
+  it.each<[string, Partial<AiCustomToolSource['naming']>]>([
+    ['a prefix a built-in name starts with', { prefix: 'find_' }],
+    ['a prefix an SDK tool name starts with', { prefix: 'learn_' }],
+    ['a malformed prefix', { prefix: 'Fn-' }],
+    ['an audit label under its own prefix', { auditLabel: 'fn_label' }],
+    ['an audit label that is a built-in name', { auditLabel: 'find_shifts' }],
+    ['no output field', { outputFields: [] }],
+  ])('refuses a source naming with %s (a boot error; no source is registered)', async (_label, patch) => {
+    const { registry } = buildRegistry();
+    const src = { ...source([descriptor()]), naming: { ...NAMING, ...patch } } as AiCustomToolSource;
+    expect(() => registry.registerCustomToolSource(src)).toThrow(/naming refused/);
+    const binding = await registry.forTurn(runContext(), fakeChecker([PermissionFlag.SCHEDULE_VIEW]));
+    expect([...binding.permitted].some((n) => n.startsWith('fn_'))).toBe(false);
+  });
+
+  it.each<[string, (t: AiCustomToolDescriptor) => unknown]>([
+    ['throws', () => { throw new Error('foreign ref'); }],
+    ['carries the private name', () => ({ learned: 'custom_function:fn_gross_pay', extra: { functionId: FN_ID } })],
+    ['has another label', () => ({ learned: `other:${FN_ID}`, extra: { functionId: FN_ID } })],
+    ['carries owner text in extra', () => ({ learned: `custom_function:${FN_ID}`, extra: { functionId: 'Work out gross pay' } })],
+  ])('never offers a tool whose audit identity %s', async (_label, auditOf) => {
+    const { registry } = buildRegistry();
+    registry.registerCustomToolSource({ ...source([descriptor()]), auditOf } as AiCustomToolSource);
+    const binding = await registry.forTurn(runContext(), fakeChecker([PermissionFlag.SCHEDULE_VIEW]));
+    expect(binding.permitted.has('fn_gross_pay')).toBe(false);
+  });
+
+  it("a wrapped result outside the source's declared output fields is withheld (tool_failed), never shown", async () => {
+    const { registry } = buildRegistry();
+    registry.registerCustomToolSource({ ...source([descriptor()]), wrapOutput: (output: unknown) => ({ result: output, extra: 1 }) } as AiCustomToolSource);
+    const run = runContext();
+    const checker = fakeChecker();
+    const binding = await registry.forTurn(run, checker);
+    expect(dataOf(await registry.executeByName(run, checker, binding.permitted, { name: 'fn_gross_pay', args: { hours: 1, rate: 1 } }))).toEqual({ error: 'tool_failed' });
   });
 
   it('no source: a turn is exactly the built-in catalogue', async () => {
@@ -89,7 +133,7 @@ describe('AiToolRegistry custom tools (logic functions as AI tools)', () => {
 
   it('a source error offers no custom tools; the turn still binds the built-ins', async () => {
     const { registry } = buildRegistry();
-    registry.registerCustomToolSource({ listFor: async () => { throw new Error('db down'); }, invoke: async () => ({ ok: false, code: 'tool_failed' }) });
+    registry.registerCustomToolSource({ ...sourceParts(), listFor: async () => { throw new Error('db down'); }, invoke: async () => ({ ok: false, code: 'tool_failed' }) });
     const binding = await registry.forTurn(runContext(), fakeChecker([PermissionFlag.SCHEDULE_VIEW]));
     expect(binding.permitted.has('find_shifts')).toBe(true);
     expect([...binding.permitted].some((n) => n.startsWith('fn_'))).toBe(false);
@@ -121,7 +165,8 @@ describe('AiToolRegistry custom tools (logic functions as AI tools)', () => {
     const out = await registry.executeByName(run, checker, binding.permitted, { name: 'fn_gross_pay', args: { hours: 8, rate: 14 } }, undefined, signal);
     expect(dataOf(out)).toEqual({ result: { gross: 112 } });
     // The turn's abort signal reaches the run (cancel / timeout / revocation stop it and release its slot).
-    expect(src.invoke).toHaveBeenCalledWith(run.actor, { functionId: FN_ID, version: 3, name: 'fn_gross_pay' }, { hours: 8, rate: 14 }, signal);
+    // The descriptor exactly as this turn listed it (the source re-checks its own reference: id and version).
+    expect(src.invoke).toHaveBeenCalledWith(run.actor, expect.objectContaining({ name: 'fn_gross_pay', ref: { functionId: FN_ID, version: 3 } }), { hours: 8, rate: 14 }, signal);
     expect(checker.assertStillAllowed).toHaveBeenCalled();
     expect(audits.at(-1)).toMatchObject({ action: 'ai.tool_called', metadata: { tool: 'custom_function', functionId: FN_ID, outcome: 'ok' } });
     // No argument or result value, and not the owner's private function name, in the audit row.

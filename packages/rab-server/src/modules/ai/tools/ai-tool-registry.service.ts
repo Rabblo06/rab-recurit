@@ -7,6 +7,7 @@ import { AuditAction, AuditService } from '../../../engine/core-modules/audit/au
 import { PermissionsService } from '../../../engine/core-modules/permissions/permissions.service';
 import { TenantContextService } from '../../../engine/core-modules/tenant/tenant-context.service';
 import type {
+  AiCustomToolAudit,
   AiCustomToolDescriptor,
   AiCustomToolResult,
   AiCustomToolSource,
@@ -46,10 +47,7 @@ import { AiSessionPermissionChecker } from './ai-session-permission-checker';
 import { suggestTools } from './ai-tool-suggest';
 import {
   AI_ACCESS_FULL_RECHECK_MS,
-  AI_CUSTOM_TOOL_AUDIT_LABEL,
   AI_CUSTOM_TOOL_MAX_ARGS_DEPTH,
-  AI_CUSTOM_TOOL_PREFIX,
-  AI_CUSTOM_TOOL_RESULT_KEY,
   AI_MAX_CUSTOM_TOOLS_PER_TURN,
   AI_ACCESS_MAX_RECHECK_FAILURES,
   AI_EXECUTE_MAX_ARGS_BYTES,
@@ -130,7 +128,9 @@ export class AiToolRegistry implements AiToolRegistryContract {
    * module; none = no custom tools) and, per turn, the custom tools `forTurn` bound (keyed by the run object, never global).
    */
   private customSource: AiCustomToolSource | null = null;
-  private readonly customTools = new WeakMap<object, ReadonlyMap<string, AiCustomToolDescriptor>>();
+  /** The registered source's naming, copied and frozen at registration (never re-read from the source). */
+  private customNaming: Readonly<{ prefix: string; auditLabel: string; outputFields: readonly string[] }> | null = null;
+  private readonly customTools = new WeakMap<object, ReadonlyMap<string, BoundCustomTool>>();
 
   constructor(
     @Inject(AI_TOOL_CLASSES) tools: readonly AiDefinedReadTool[],
@@ -238,9 +238,9 @@ export class AiToolRegistry implements AiToolRegistryContract {
     // Apps / logic functions: the owner's own enabled functions, fresh for this turn, ADDED under `fn_*` (never replacing
     // a built-in). Each call re-checks the function by id, so a disable / delete / rename mid-turn refuses the call.
     const custom = run.mode === 'interactive' ? await this.customToolsFor(run.actor) : [];
-    this.customTools.set(run, new Map(custom.map((t) => [t.name, t])));
+    this.customTools.set(run, new Map(custom.map((b) => [b.tool.name, b])));
     const catalogue = Object.freeze(
-      [...builtIn, ...custom.map((t) => ({ name: t.name, summary: t.summary }))].sort((a, b) => a.name.localeCompare(b.name)).map((l) => Object.freeze(l)),
+      [...builtIn, ...custom.map((b) => ({ name: b.tool.name, summary: b.tool.summary }))].sort((a, b) => a.name.localeCompare(b.name)).map((l) => Object.freeze(l)),
     );
     const permitted: ReadonlySet<string> = new Set(catalogue.map((l) => l.name));
     const catalogued = [...new Set(builtIn.map((l) => this.byName.get(l.name)!.permission!))];
@@ -378,7 +378,24 @@ export class AiToolRegistry implements AiToolRegistryContract {
    */
   registerCustomToolSource(source: AiCustomToolSource): void {
     if (this.customSource) throw new Error('AI custom tool source already registered');
+    // The source's naming is checked once here (a boot error, fail closed): its prefix can never be a prefix of a
+    // built-in, proposable or SDK tool name, and its audit label is a fixed tool-like word outside that prefix.
+    const naming = source.naming;
+    const taken = [...this.byName.keys(), ...this.proposable.keys(), ...META_TOOL_NAMES];
+    const prefixOk = typeof naming?.prefix === 'string' && /^[a-z][a-z0-9]{0,15}_$/.test(naming.prefix) && !taken.some((n) => n.startsWith(naming.prefix));
+    const label = naming?.auditLabel;
+    const labelOk = typeof label === 'string' && AI_TOOL_NAME_PATTERN.test(label) && prefixOk && !label.startsWith(naming.prefix) && !taken.includes(label);
+    const fields = naming?.outputFields;
+    const fieldsOk = Array.isArray(fields) && fields.length >= 1 && fields.length <= 5 && fields.every((f) => typeof f === 'string' && AI_TOOL_NAME_PATTERN.test(f));
+    if (!prefixOk || !labelOk || !fieldsOk) throw new Error('AI custom tool source naming refused');
     this.customSource = source;
+    this.customNaming = Object.freeze({ prefix: naming.prefix, auditLabel: label, outputFields: Object.freeze([...fields]) });
+  }
+
+  /** The source's fixed audit label for a name under its prefix (a private custom tool name), else null. */
+  private customAuditLabelFor(name: string): string | null {
+    const naming = this.customNaming;
+    return naming && name.startsWith(naming.prefix) ? naming.auditLabel : null;
   }
 
   /**
@@ -394,29 +411,35 @@ export class AiToolRegistry implements AiToolRegistryContract {
 
   /**
    * The actor's custom tools for ONE turn, read fresh from the source (no cache: a disable, rename or delete shows in the
-   * next turn, and every call re-checks by id). Only well-formed `fn_*` names that collide with nothing are kept, at most
-   * AI_MAX_CUSTOM_TOOLS_PER_TURN. A source error offers none (the turn still runs with the built-in tools).
+   * next turn, and every call re-checks by id). Only well-formed names under the source's prefix that collide with
+   * nothing, with a safe audit identity, are kept, at most AI_MAX_CUSTOM_TOOLS_PER_TURN. A source error offers none (the
+   * turn still runs with the built-in tools).
    */
-  private async customToolsFor(actor: AiActor): Promise<readonly AiCustomToolDescriptor[]> {
-    if (!this.customSource) return [];
+  private async customToolsFor(actor: AiActor): Promise<readonly BoundCustomTool[]> {
+    const source = this.customSource;
+    const naming = this.customNaming;
+    if (!source || !naming) return [];
     let listed: readonly AiCustomToolDescriptor[];
     try {
-      listed = await this.customSource.listFor(actor);
+      listed = await source.listFor(actor);
     } catch {
       this.logger.warn('custom tool source failed; the turn offers no custom tools');
       return [];
     }
-    const out: AiCustomToolDescriptor[] = [];
+    const out: BoundCustomTool[] = [];
     const seen = new Set<string>();
     for (const t of listed) {
       if (out.length >= AI_MAX_CUSTOM_TOOLS_PER_TURN) break;
-      if (typeof t?.name !== 'string' || !t.name.startsWith(AI_CUSTOM_TOOL_PREFIX) || !AI_TOOL_NAME_PATTERN.test(t.name)) continue;
+      if (typeof t?.name !== 'string' || !t.name.startsWith(naming.prefix) || !AI_TOOL_NAME_PATTERN.test(t.name)) continue;
       if (seen.has(t.name) || this.byName.has(t.name) || this.proposable.has(t.name) || META_TOOL_NAMES.has(t.name)) continue;
       if (typeof t.summary !== 'string' || !t.summary || t.summary.length > AI_TOOL_MAX_DESCRIPTION_CHARS || /[\r\n]/.test(t.summary)) continue;
       if (!(t.input instanceof z.ZodObject) || t.input._zod.def.catchall?._zod.def.type !== 'never') continue;
       if (Object.keys(t.input.shape).some((k) => AI_TOOL_FORBIDDEN_INPUT_KEYS.includes(k))) continue;
+      const tool = Object.freeze({ ...t, ref: Object.freeze({ ...t.ref }) });
+      const audit = safeCustomAudit(source, tool, naming.auditLabel);
+      if (!audit) continue;
       seen.add(t.name);
-      out.push(Object.freeze({ ...t }));
+      out.push(Object.freeze({ tool, audit, learned: learnedCustomToolOf(tool, naming.outputFields) }));
     }
     return out;
   }
@@ -553,14 +576,15 @@ export class AiToolRegistry implements AiToolRegistryContract {
     const unknownNames: string[] = [];
     const custom = this.customTools.get(run);
     parsed.data.names.forEach((name, index) => {
-      const customTool = permitted.has(name) ? custom?.get(name) : undefined;
-      const entry = customTool ? learnedCustomToolOf(customTool) : permitted.has(name) ? this.learned.get(name) : undefined;
+      const bound = permitted.has(name) ? custom?.get(name) : undefined;
+      const entry = bound ? bound.learned : permitted.has(name) ? this.learned.get(name) : undefined;
       if (entry && !result.tools.some((t) => t.name === entry.name)) {
         result.tools.push(entry);
-        learnedNames.push(customTool ? `${AI_CUSTOM_TOOL_AUDIT_LABEL}:${customTool.functionId}` : name);
+        learnedNames.push(bound ? bound.audit.learned : name);
       } else if (!entry) {
         result.unknown.push({ index, suggestions: suggestTools(name, permitted) });
-        unknownNames.push(this.byName.has(name) ? `${name}:denied` : name.startsWith(AI_CUSTOM_TOOL_PREFIX) ? `${AI_CUSTOM_TOOL_AUDIT_LABEL}:not_offered` : `${name}:not_offered`);
+        const label = this.customAuditLabelFor(name);
+        unknownNames.push(this.byName.has(name) ? `${name}:denied` : label ? `${label}:not_offered` : `${name}:not_offered`);
       }
     });
     const payload = wrapToolData('learn_tools', result);
@@ -582,13 +606,13 @@ export class AiToolRegistry implements AiToolRegistryContract {
   async executeByName(run: AiToolRunContextV2, checker: AiPermissionChecker, permitted: ReadonlySet<string>, raw: unknown, guard?: () => void, signal?: AbortSignal): Promise<unknown> {
     guard?.();
     const rawName = raw && typeof raw === 'object' ? (raw as Record<string, unknown>).name : undefined;
-    const customTool = typeof rawName === 'string' && permitted.has(rawName) ? this.customTools.get(run)?.get(rawName) : undefined;
-    if (customTool) return this.executeCustom(run, checker, customTool, raw, signal);
+    const bound = typeof rawName === 'string' && permitted.has(rawName) ? this.customTools.get(run)?.get(rawName) : undefined;
+    if (bound) return this.executeCustom(run, checker, bound, raw, signal);
     const def = typeof rawName === 'string' && permitted.has(rawName) ? this.byName.get(rawName) : undefined;
     const shown = def?.name ?? AI_UNAVAILABLE_TOOL_NAME;
-    // A `fn_*` name that is not one of THIS turn's custom tools (disabled, renamed, recalled from an earlier turn, guessed)
-    // is still a member's private function name: audit rows carry the fixed custom label, as learn_tools does.
-    const auditName = typeof rawName !== 'string' || !AI_TOOL_NAME_PATTERN.test(rawName) ? 'invalid_name' : rawName.startsWith(AI_CUSTOM_TOOL_PREFIX) ? AI_CUSTOM_TOOL_AUDIT_LABEL : rawName;
+    // A name under the custom source's prefix that is not one of THIS turn's custom tools (disabled, renamed, recalled from
+    // an earlier turn, guessed) is still a member's private name: audit rows carry the source's fixed label, as learn_tools does.
+    const auditName = typeof rawName !== 'string' || !AI_TOOL_NAME_PATTERN.test(rawName) ? 'invalid_name' : (this.customAuditLabelFor(rawName) ?? rawName);
     run.emit?.toolStarted(shown);
     const finish = (outcome: AiToolCallOutcome, rows: number | null) => run.emit?.toolFinished(shown, outcome, rows);
 
@@ -625,9 +649,11 @@ export class AiToolRegistry implements AiToolRegistryContract {
    * flag) before evaluating. Model output and arguments are untrusted throughout; the result goes through the same
    * output guard (`redactForModel`: denylist refusal, masking, row and byte bounds), wrapped under `result`.
    */
-  private async executeCustom(run: AiToolRunContextV2, checker: AiPermissionChecker, tool: AiCustomToolDescriptor, raw: unknown, signal?: AbortSignal): Promise<unknown> {
-    // The function's name is the owner's private text: audit rows carry a fixed tool label and the function id, never it.
-    const audited = { label: AI_CUSTOM_TOOL_AUDIT_LABEL, extra: { functionId: tool.functionId } };
+  private async executeCustom(run: AiToolRunContextV2, checker: AiPermissionChecker, bound: BoundCustomTool, raw: unknown, signal?: AbortSignal): Promise<unknown> {
+    const { tool } = bound;
+    const source = this.customSource!;
+    // The tool's name is the owner's private text: audit rows carry the source's fixed label and safe ids, never it.
+    const audited = { label: this.customNaming!.auditLabel, extra: bound.audit.extra };
     run.emit?.toolStarted(tool.name);
     const finish = (outcome: AiToolCallOutcome, rows: number | null) => run.emit?.toolFinished(tool.name, outcome, rows);
     const refuse = async (outcome: AiToolCallOutcome, auditOutcome: AuditOutcome, payload: Record<string, unknown>): Promise<unknown> => {
@@ -669,7 +695,7 @@ export class AiToolRegistry implements AiToolRegistryContract {
     }
     let result: AiCustomToolResult;
     try {
-      result = await this.customSource!.invoke(run.actor, { functionId: tool.functionId, version: tool.version, name: tool.name }, args, signal);
+      result = await source.invoke(run.actor, tool, args, signal);
     } catch {
       result = { ok: false, code: 'tool_failed' };
     }
@@ -685,7 +711,11 @@ export class AiToolRegistry implements AiToolRegistryContract {
       return wrapToolData(tool.name, { error: 'tool_failed' });
     }
     try {
-      const wrapped = { [AI_CUSTOM_TOOL_RESULT_KEY]: result.output };
+      const wrapped = source.wrapOutput(result.output);
+      // Generic shape check on the source's wrapping: a plain object keyed by exactly its declared output fields.
+      if (!wrapped || typeof wrapped !== 'object' || Array.isArray(wrapped) || Object.keys(wrapped).some((k) => !this.customNaming!.outputFields.includes(k))) {
+        throw new AiToolOutputRefused('custom tool output shape');
+      }
       const redacted = redactForModel(wrapped, { name: tool.name, outputKeys: [...objectKeysOf(wrapped)], maxRows: AI_TOOL_DEFAULT_MAX_ROWS });
       if (!redacted.ok) {
         this.record(run, tool.name, 'output_too_large', null, 'read');
@@ -879,9 +909,39 @@ type JsonSchemaInput = Parameters<typeof jsonSchema>[0];
 /** The fixed SDK tool names (a custom tool may never take one). */
 const META_TOOL_NAMES: ReadonlySet<string> = new Set(['ask_question', 'execute_tool', 'learn_tools', 'load_skills', 'propose_action', 'request_form', 'update_plan']);
 
-/** Apps / logic functions: one custom tool's `learn_tools` entry (owner-written summary, the saved schema, no record data). */
-function learnedCustomToolOf(tool: AiCustomToolDescriptor): AiLearnedTool {
-  return deepFreeze({ name: tool.name, description: tool.summary, inputSchema: publishedInputSchema(tool.input), outputFields: [AI_CUSTOM_TOOL_RESULT_KEY], limits: {} } satisfies AiLearnedTool);
+/** One custom tool as THIS turn bound it: the source's descriptor, its checked audit identity and its learn_tools entry. */
+interface BoundCustomTool {
+  tool: AiCustomToolDescriptor;
+  audit: AiCustomToolAudit;
+  learned: AiLearnedTool;
+}
+
+/** One custom tool's `learn_tools` entry (owner-written summary, the saved schema, the source's output fields, no record data). */
+function learnedCustomToolOf(tool: AiCustomToolDescriptor, outputFields: readonly string[]): AiLearnedTool {
+  return deepFreeze({ name: tool.name, description: tool.summary, inputSchema: publishedInputSchema(tool.input), outputFields: [...outputFields], limits: {} } satisfies AiLearnedTool);
+}
+
+/** A safe id in a custom tool's audit identity: letters, digits and '-' only, so no name or owner text can reach a row. */
+const SAFE_AUDIT_ID = /^[A-Za-z0-9-]{1,64}$/;
+
+/**
+ * The source's audit identity for one tool, or null (the tool is not offered) when it throws or is not of the safe shape:
+ * `learned` = `<auditLabel>:<safe id>`, `extra` = at most 3 keys, each a tool-like word, each value a safe id.
+ */
+function safeCustomAudit(source: AiCustomToolSource, tool: AiCustomToolDescriptor, auditLabel: string): AiCustomToolAudit | null {
+  let audit: AiCustomToolAudit;
+  try {
+    audit = source.auditOf(tool);
+  } catch {
+    return null;
+  }
+  const learned = audit?.learned;
+  if (typeof learned !== 'string' || !learned.startsWith(`${auditLabel}:`) || !SAFE_AUDIT_ID.test(learned.slice(auditLabel.length + 1))) return null;
+  const extra = audit.extra;
+  if (!extra || typeof extra !== 'object' || Array.isArray(extra)) return null;
+  const entries = Object.entries(extra);
+  if (entries.length > 3 || entries.some(([k, v]) => !/^[a-z][A-Za-z0-9]{0,31}$/.test(k) || typeof v !== 'string' || !SAFE_AUDIT_ID.test(v))) return null;
+  return Object.freeze({ learned, extra: Object.freeze(Object.fromEntries(entries)) });
 }
 
 /**
