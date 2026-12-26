@@ -118,7 +118,12 @@ function waitHealthy(timeoutMs = 60_000) {
     const r = cli('healthcheck', 'healthcheck', ['PING']);
     if (r.out === 'PONG') return;
     const state = docker(['inspect', '-f', '{{.State.Status}} {{.State.ExitCode}}', CONTAINER]).stdout.trim();
-    if (state.startsWith('exited')) throw new Error(`rab-redis exited (${state}):\n${docker(['logs', CONTAINER]).stdout}${docker(['logs', CONTAINER]).stderr}`);
+    if (state.startsWith('exited')) {
+      // Security review of #506 (L1): Redis echoes a bad ACL line, which carries '#<sha256>'; the app hash is no longer
+      // computed (or masked) by the workflow, so every 64-hex run is redacted before the log is shown.
+      const logs = `${docker(['logs', CONTAINER]).stdout}${docker(['logs', CONTAINER]).stderr}`.replace(/[0-9a-fA-F]{64}/g, '<redacted-sha256>');
+      throw new Error(`rab-redis exited (${state}):\n${logs}`);
+    }
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
   }
   throw new Error('rab-redis did not answer PING within 60 s');

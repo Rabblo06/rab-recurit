@@ -814,6 +814,25 @@ test('DENIAL R2 (a): production rab-redis ACL users, image pin, flags, entrypoin
     // The entrypoint's REDIS_URL parsing and its length rule cannot be dropped.
     [(m) => { m.services['rab-redis'].entrypoint[2] = m.services['rab-redis'].entrypoint[2].replace(' -lt 32 ]', ' -lt 1 ]'); }, /entrypoint script is missing the line: if \[ "\$\$pw_ok"/],
     [(m) => { m.services['rab-redis'].entrypoint[2] = m.services['rab-redis'].entrypoint[2].replace('unset REDIS_URL', 'true'); }, /entrypoint script is missing the line: unset REDIS_URL/],
+    // Security review of #506 (M1): the whole script is exact; the required lines alone are not enough.
+    // set -x traces the password
+    [(m) => { m.services['rab-redis'].entrypoint[2] = m.services['rab-redis'].entrypoint[2].replace("set -eu", "set -eu\nset -x"); }, /entrypoint script differs from the reviewed script/],
+    // the URL echoed before the unset
+    [(m) => { m.services['rab-redis'].entrypoint[2] = m.services['rab-redis'].entrypoint[2].replace("unset REDIS_URL", "echo \"$$app_url\"\nunset REDIS_URL"); }, /entrypoint script differs from the reviewed script/],
+    // the password echoed after the parse
+    [(m) => { m.services['rab-redis'].entrypoint[2] = m.services['rab-redis'].entrypoint[2].replace("unset app_url", "unset app_url\necho \"$$app_pw\" >&2"); }, /entrypoint script differs from the reviewed script/],
+    // the refusal forced open
+    [(m) => { m.services['rab-redis'].entrypoint[2] = m.services['rab-redis'].entrypoint[2].replace("if [ \"$$pw_ok\" != 1 ]", "pw_ok=1\nif [ \"$$pw_ok\" != 1 ]"); }, /entrypoint script differs from the reviewed script/],
+    // a fixed password
+    [(m) => { m.services['rab-redis'].entrypoint[2] = m.services['rab-redis'].entrypoint[2].replace("unset app_pw pw_ok", "app_pw=0000000000000000000000000000000000000000\nunset app_pw pw_ok"); }, /entrypoint script differs from the reviewed script/],
+    // REDIS_URL re-exported before exec
+    [(m) => { m.services['rab-redis'].entrypoint[2] = m.services['rab-redis'].entrypoint[2].replace("exec docker-entrypoint.sh", "export REDIS_URL=x\nexec docker-entrypoint.sh"); }, /entrypoint script differs from the reviewed script/],
+    // exit shadowed
+    [(m) => { m.services['rab-redis'].entrypoint[2] = m.services['rab-redis'].entrypoint[2].replace("set -eu", "set -eu\nexit() { :; }"); }, /entrypoint script differs from the reviewed script/],
+    // the password written to a file
+    [(m) => { m.services['rab-redis'].entrypoint[2] = m.services['rab-redis'].entrypoint[2].replace("unset app_url", "unset app_url\nprintf %s \"$$app_pw\" > /data/pw"); }, /entrypoint script differs from the reviewed script/],
+    // a command appended to a required line
+    [(m) => { m.services['rab-redis'].entrypoint[2] = m.services['rab-redis'].entrypoint[2].replace("unset REDIS_URL", "unset REDIS_URL; env > /data/env"); }, /entrypoint script differs from the reviewed script/],
     [(m) => { m.services['rab-redis'].healthcheck.test = ['CMD-SHELL', 'redis-cli ping']; }, /healthcheck must run redis-cli --user healthcheck/],
     // The app logs in as crewflow.
     [(m) => { m.services['rab-api'].environment.REDIS_URL = 'redis://crewflow:${X:?x}@rab-redis:6379'; }, /rab-api: REDIS_URL must be the same required/],

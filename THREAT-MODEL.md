@@ -15866,7 +15866,14 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   - *Pointing the app at another Redis through REDIS_URL:* rab-redis refuses, so on Compose the API and the Worker wait for
     a healthy Redis forever (fail closed). On a platform that drops `depends_on` conditions (OpenShip), the API could start
     against the other host; the app's own production Redis rules still apply (password 32+, `rediss://` for a public host,
-    no query parameters), as for any operator-supplied URL.
+    no query parameters), as for any operator-supplied URL. (On Compose, `up` most likely fails on the unhealthy
+    dependency rather than waiting; either way neither app starts.) Accepted: only whoever controls the deploy
+    environment can do this, and pinning the host app-side would be a new rule for this one shape.
+  - *A later edit logs or weakens the entrypoint while the gate stays green* (security review of #506, M1): the gate now
+    compares the whole script exactly; `set -x`, an echo of the URL or password, a forced `pw_ok`, a fixed password, a
+    re-export, a shadowed `exit`, a write to a file and a command appended to a required line are all refused (tests).
+  - *CI logs:* `ci-restricted-redis.cjs` redacts every 64-hex run in the Redis log it prints on a failed start (the app
+    hash is no longer computed or masked by the workflow).
 
 ```
 SECURITY TRADE-OFF (H52): the Redis app password now enters the Redis container
@@ -15877,7 +15884,10 @@ Reason:     owner answer H52 (2026-12-26): two fewer deploy keys, and the hash c
 Risk:       whoever can read rab-redis's container configuration (`docker inspect`, the platform's env view) now sees the
             password; before, they saw only its hash. The same people could already read it on rab-api and rab-worker.
 Mitigation: REDIS_URL is unset before redis-server starts (not in PID 1's environment or arguments); the refusal message
-            never includes the value; the hash still exists only in memory; the gate pins every line of this.
+            never includes the value; the hash still exists only in memory; the gate compares the WHOLE entrypoint script
+            line for line (no line added, removed or reordered), and CI runs it.
+            Not covered: the container's own configured environment still holds REDIS_URL, so the health check process
+            and any `docker exec` into rab-redis inherit it (unset affects only what exec passes on).
 Reversal:   restore the CREWFLOW_REDIS_PASSWORD_SHA256 environment line and the previous entrypoint block (git history).
 ```
 

@@ -371,6 +371,60 @@ const REDIS_ENTRYPOINT_LINES = Object.freeze([
   `'#@app-hash@') arg="#$$app_hash" ;;`,
   'exec docker-entrypoint.sh "$$@"',
 ]);
+/**
+ * The WHOLE rab-redis entrypoint script, exactly (security review of #506, M1): trimmed lines, blank lines and `#` comment
+ * lines dropped, compared line for line, so a later edit cannot add `set -x`, an echo of the URL or password, a forced
+ * pw_ok, a re-export or a shadowed exit while the required lines above are still present. Any change to the script is a
+ * change of this constant, i.e. a reviewed gate change.
+ */
+const REDIS_ENTRYPOINT_SCRIPT = Object.freeze([
+  "set -eu",
+  "app_url=\"$${REDIS_URL:-}\"",
+  "unset REDIS_URL",
+  "case \"$$app_url\" in",
+  "redis://crewflow:*@rab-redis:6379) app_pw=\"$${app_url#redis://crewflow:}\"; app_pw=\"$${app_pw%@rab-redis:6379}\" ;;",
+  "*) app_pw='' ;;",
+  "esac",
+  "unset app_url",
+  "case \"$$app_pw\" in",
+  "''|*[!0-9a-f]*) pw_ok=0 ;;",
+  "*) pw_ok=1 ;;",
+  "esac",
+  "if [ \"$$pw_ok\" != 1 ] || [ \"$${#app_pw}\" -lt 32 ]; then",
+  "echo 'rab-redis: REFUSED - REDIS_URL must be exactly redis://crewflow:<password>@rab-redis:6379 with a password of 32+ lower-case hex characters (openssl rand -hex 32). Value not shown. Nothing was started.' >&2",
+  "exit 64",
+  "fi",
+  "app_hash=\"$$(printf '%s' \"$$app_pw\" | sha256sum | cut -c1-64)\"",
+  "unset app_pw pw_ok",
+  "case \"$$app_hash\" in",
+  "''|*[!0-9a-f]*|e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855) app_ok=0 ;;",
+  "*) app_ok=1 ;;",
+  "esac",
+  "if [ \"$$app_ok\" != 1 ] || [ \"$${#app_hash}\" -ne 64 ]; then",
+  "echo 'rab-redis: REFUSED - could not hash the REDIS_URL password. Nothing was started.' >&2",
+  "exit 70",
+  "fi",
+  "default_hash=\"$$(head -c 32 /dev/urandom | sha256sum | cut -c1-64)\"",
+  "case \"$$default_hash\" in",
+  "''|*[!0-9a-f]*|e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855) default_ok=0 ;;",
+  "*) default_ok=1 ;;",
+  "esac",
+  "if [ \"$$default_ok\" != 1 ] || [ \"$${#default_hash}\" -ne 64 ] || [ \"$$default_hash\" = \"$$app_hash\" ]; then",
+  "echo 'rab-redis: REFUSED - could not make the default user hash. Nothing was started.' >&2",
+  "exit 70",
+  "fi",
+  "for arg do",
+  "shift",
+  "case \"$$arg\" in",
+  "'#@default-hash@') arg=\"#$$default_hash\" ;;",
+  "'#@app-hash@') arg=\"#$$app_hash\" ;;",
+  "esac",
+  "set -- \"$$@\" \"$$arg\"",
+  "done",
+  "unset app_hash default_hash app_ok default_ok",
+  "exec docker-entrypoint.sh \"$$@\"",
+]);
+const redisScriptLines = (script) => String(script ?? '').split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
 const PRODUCTION_REDIS_URL = /^\$\{REDIS_URL:\?[^}]+\}$/;
 const RETIRED_REDIS_KEYS = /\$\{CREWFLOW_REDIS_PASSWORD(_SHA256)?[:}?-]/;
 function productionRedisAclProblems(model, label) {
@@ -414,6 +468,11 @@ function productionRedisAclProblems(model, label) {
   const scriptLines = String(ep[2] ?? '').split(/\r?\n/).map((l) => l.trim());
   if (ep.length !== 4 || ep[0] !== '/bin/sh' || ep[1] !== '-c' || ep[3] !== 'rab-redis') p('entrypoint must be ["/bin/sh", "-c", <the ACL script>, "rab-redis"]');
   for (const line of REDIS_ENTRYPOINT_LINES) if (!scriptLines.includes(line)) p(`entrypoint script is missing the line: ${line}`);
+  const actual = redisScriptLines(ep[2]);
+  if (JSON.stringify(actual) !== JSON.stringify(REDIS_ENTRYPOINT_SCRIPT)) {
+    const at = actual.findIndex((l, i) => l !== REDIS_ENTRYPOINT_SCRIPT[i]);
+    p(`entrypoint script differs from the reviewed script (first difference at line ${at < 0 ? REDIS_ENTRYPOINT_SCRIPT.length + 1 : at + 1} of ${REDIS_ENTRYPOINT_SCRIPT.length}; no line may be added, removed or reordered)`);
+  }
   // Environment (H52): REDIS_URL (required, the app's own expression) and the health check's non-secret REDISCLI_AUTH, nothing else.
   const env = envOfService(s);
   const redisUrl = String(env.REDIS_URL ?? '');
