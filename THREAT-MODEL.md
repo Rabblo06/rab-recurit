@@ -15978,3 +15978,27 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   another session, the kept session, another user or organisation stays open; two sessions of one user; the heartbeat
   backstop unchanged); `realtime-kill.redis.spec.ts` against a real Redis (the revoked session closes within 1 s of the
   commit with a 60 s heartbeat, the other session stays open, a rolled-back revoke closes nothing).
+
+## 2026-12-26 — Android: turning off your own two-factor while the organisation requires it signs you out everywhere (owner H67 (2a), "same as Twenty"; branch tw-fe/h67-turn-off-android; client only, no SQL)
+
+- **Surface:** `packages/rab-mobile/lib/features/security/two_factor/two_factor_api.dart` (`disable` returns the server's
+  `signedOut`), `two_factor/change_two_factor_screens.dart` (warning; pops `TurnOffOutcome`) and
+  `lib/features/profile/security_screen.dart` ("Turn off 2FA" no longer hidden while enforced; on `signedOut` the app
+  calls `AuthProvider.logout()` instead of re-reading the status). The server side (revoke every session, this one
+  included; 200 `{ signedOut: true }`) is tw-be's. Same contract and reasoning as the web entry for tw-fe/h67-turn-off-web.
+- **Twenty reference:** `twenty-front/src/modules/settings/two-factor-authentication/components/DeleteTwoFactorAuthenticationMethod.tsx:76-77`,
+  `:103-110`. Crewflow is stricter: the server, not only the client, ends every session.
+- **Actor → action → consequence considered:**
+  - *A member turns two-factor off to dodge the organisation's rule:* allowed (H67 (2a)); every session ends and the next
+    sign-in answers 409 `enroll` (in-app set-up from #501, or "update the app" on an older build via `mfa-enrol`).
+  - *A stale cached status:* the outcome follows the server's answer only; a literal `true` signs out, a 204 keeps the
+    session. A revoked session the app failed to notice still ends on its next 401 (refresh refused → session expired).
+  - *`logout()` after the server already revoked:* it clears the stored tokens locally and makes a best-effort
+    `/auth/logout` with the already-revoked refresh token (harmless; refused or a no-op). No token is kept.
+  - *An older server's 403 `MFA_REQUIRED_BY_POLICY`, a wrong code or a wrong password:* shown on the screen; never a
+    sign-out.
+- **Tests:** `test/account_security_test.dart`: the enforced card offers "Turn off 2FA" with the organisation notice;
+  the warning before any request; `{signedOut: true}` → unauthenticated, user cleared, no status re-read, no "is off"
+  snack; a 204 while enforced keeps the session; `{signedOut: "true"}` keeps it; `{signedOut: true}` with a non-enforced
+  cached status still signs out; a wrong code and the older refusal never sign out. Locally 120/120 in
+  `account_security_test.dart` + `account_security_golden_test.dart`; `flutter analyze` clean on the changed files.

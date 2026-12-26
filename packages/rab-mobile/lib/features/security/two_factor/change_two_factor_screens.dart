@@ -6,33 +6,62 @@ import '../widgets/security_kit.dart';
 import 'enrolment_screens.dart';
 import 'two_factor_api.dart';
 
+/// What turning 2FA off ended in, popped to the caller once the server agreed.
+enum TurnOffOutcome {
+  /// 204: off, and this session stays. The caller re-reads the status.
+  off,
+
+  /// 200 `{signedOut: true}` (owner H67 (2a)): every session of the account
+  /// ended, this one included. The caller signs out at once.
+  signedOut,
+}
+
 /// Design state `disable` (M12): turn 2FA off. Proof per the API: the current
 /// password (when the account has one) AND a current code — a TOTP or, via
 /// "Use a recovery code instead", one recovery code. Success only on the
-/// server's 204; the caller re-reads the status.
+/// server's answer, popped as a [TurnOffOutcome].
+///
+/// While the organisation requires two-factor ([enforced]) turning it off is
+/// allowed, like Twenty (owner H67 (2a); Twenty
+/// `DeleteTwoFactorAuthenticationMethod.tsx:76-77`): the screen warns first
+/// that it signs the person out everywhere. The outcome follows the server's
+/// answer, never [enforced] alone.
 class TurnOffTwoFactorScreen extends StatelessWidget {
   const TurnOffTwoFactorScreen({
     super.key,
     required this.api,
     required this.hasPassword,
+    this.enforced = false,
   });
   final TwoFactorApi api;
   final bool hasPassword;
+  final bool enforced;
 
   @override
   Widget build(BuildContext context) => _ProofScreen(
     hasPassword: hasPassword,
     glyph: SecurityGlyph.lock,
     title: 'Turn off two-factor authentication?',
-    body: hasPassword
+    body: enforced
+        ? 'Your organisation requires two-factor authentication. Turning it off signs you out everywhere, and you’ll set it up again at your next sign-in.'
+        : hasPassword
         ? 'Your password will be the only step needed to sign in.'
         : 'Google or Microsoft will be the only step needed to sign in.',
-    warning: 'Your authenticator and recovery codes will stop working.',
+    warning: enforced
+        ? 'Your authenticator and recovery codes will stop working, and you’ll be signed out on every device, this one included.'
+        : 'Your authenticator and recovery codes will stop working.',
     actionLabel: 'Turn off 2FA',
     actionKind: SecurityButtonKind.danger,
     submit: (password, code) async {
-      await api.disable(currentPassword: password, code: code);
-      if (context.mounted) Navigator.of(context).pop(true);
+      final signedOut = await api.disable(
+        currentPassword: password,
+        code: code,
+      );
+      if (context.mounted) {
+        Navigator.of(
+          context,
+        ).pop(signedOut ? TurnOffOutcome.signedOut : TurnOffOutcome.off);
+      }
     },
   );
 }

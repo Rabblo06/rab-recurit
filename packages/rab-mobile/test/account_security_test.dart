@@ -663,7 +663,7 @@ void main() {
     );
 
     testWidgets(
-      'enforced: no Turn off; enrolment unavailable: Turn on disabled with a notice',
+      'enforced: Turn off still offered with the organisation notice (owner H67 (2a)); enrolment unavailable: Turn on disabled with a notice',
       (tester) async {
         tallPhone(tester);
         final auth = await signedInAuth(
@@ -679,9 +679,11 @@ void main() {
         );
         await tester.pumpWidget(securityHarness(auth, const SecurityScreen()));
         await settleFrames(tester);
-        expect(text('Turn off 2FA'), findsNothing);
+        expect(text('Turn off 2FA'), findsOneWidget);
         expect(
-          find.textContaining('required for your account'),
+          text(
+            'Your organisation requires two-factor authentication for your account. Turning it off signs you out everywhere.',
+          ),
           findsOneWidget,
         );
 
@@ -1032,6 +1034,184 @@ void main() {
         expect(text('Two-factor authentication is off.'), findsOneWidget);
       },
     );
+
+    group('while the organisation requires two-factor (owner H67 (2a))', () {
+      const enforcedWarning =
+          'Your organisation requires two-factor authentication. Turning it off signs you out everywhere, and you’ll set it up again at your next sign-in.';
+
+      MockClient disableClient(
+        http.Response Function(Map<String, dynamic> body) disable, {
+        required List<http.Request> log,
+        bool enforced = true,
+      }) => MockClient((request) async {
+        log.add(request);
+        final path = request.url.path;
+        if (path.endsWith('/auth/mfa') && request.method == 'GET') {
+          return jsonResponse(
+            mfaStatusJson(
+              enabled: true,
+              remaining: 8,
+              total: 10,
+              enforced: enforced,
+            ),
+            200,
+          );
+        }
+        if (path.endsWith('/auth/mfa/disable')) {
+          return disable(jsonDecode(request.body) as Map<String, dynamic>);
+        }
+        return http.Response('not found', 404);
+      });
+
+      Future<AuthProvider> openTurnOff(
+        WidgetTester tester,
+        MockClient client,
+      ) async {
+        tallPhone(tester);
+        final auth = await signedInAuth(tester, client);
+        auth.phase = AuthPhase.authenticated;
+        await tester.pumpWidget(securityHarness(auth, const SecurityScreen()));
+        await settleFrames(tester);
+        await tester.tap(text('Turn off 2FA'));
+        await settleFrames(tester);
+        return auth;
+      }
+
+      Future<void> submit(WidgetTester tester, String code) async {
+        await tester.enterText(
+          find.byKey(const ValueKey('current-password')),
+          'pw',
+        );
+        await tester.enterText(find.byKey(const ValueKey('otp-input')), code);
+        await tester.pump();
+        await tester.tap(find.widgetWithText(InkWell, 'Turn off 2FA'));
+        await settleFrames(tester);
+      }
+
+      bool isDisable(http.Request r) =>
+          r.url.path.endsWith('/auth/mfa/disable');
+      bool isStatusRead(http.Request r) =>
+          r.url.path.endsWith('/auth/mfa') && r.method == 'GET';
+
+      testWidgets(
+        'warns before any request; 200 {signedOut: true} signs out at once, with no status re-read and no "is off" snack',
+        (tester) async {
+          final log = <http.Request>[];
+          final auth = await openTurnOff(
+            tester,
+            disableClient(
+              (_) => jsonResponse({'signedOut': true}, 200),
+              log: log,
+            ),
+          );
+          expect(text(enforcedWarning), findsOneWidget);
+          expect(
+            text(
+              'Your authenticator and recovery codes will stop working, and you’ll be signed out on every device, this one included.',
+            ),
+            findsOneWidget,
+          );
+          expect(log.where(isDisable), isEmpty);
+
+          await submit(tester, '123456');
+          expect(log.where(isDisable), hasLength(1));
+          expect(auth.phase, AuthPhase.unauthenticated);
+          expect(auth.user, isNull);
+          final after = log.skipWhile((r) => !isDisable(r)).skip(1);
+          expect(after.where(isStatusRead), isEmpty);
+          expect(text('Two-factor authentication is off.'), findsNothing);
+        },
+      );
+
+      testWidgets(
+        'the server decides: a 204 while enforced keeps the session and re-reads the status',
+        (tester) async {
+          final log = <http.Request>[];
+          final auth = await openTurnOff(
+            tester,
+            disableClient((_) => http.Response('', 204), log: log),
+          );
+          await submit(tester, '123456');
+          expect(auth.phase, AuthPhase.authenticated);
+          expect(auth.user, isNotNull);
+          final after = log.skipWhile((r) => !isDisable(r)).skip(1);
+          expect(after.where(isStatusRead), isNotEmpty);
+        },
+      );
+
+      testWidgets(
+        'only a literal true signs out: {signedOut: "true"} keeps the session',
+        (tester) async {
+          final log = <http.Request>[];
+          final auth = await openTurnOff(
+            tester,
+            disableClient(
+              (_) => jsonResponse({'signedOut': 'true'}, 200),
+              log: log,
+            ),
+          );
+          await submit(tester, '123456');
+          expect(auth.phase, AuthPhase.authenticated);
+        },
+      );
+
+      testWidgets(
+        'a {signedOut: true} answer signs out even when the cached status was not enforced',
+        (tester) async {
+          final log = <http.Request>[];
+          final auth = await openTurnOff(
+            tester,
+            disableClient(
+              (_) => jsonResponse({'signedOut': true}, 200),
+              log: log,
+              enforced: false,
+            ),
+          );
+          expect(text(enforcedWarning), findsNothing);
+          await submit(tester, '123456');
+          expect(auth.phase, AuthPhase.unauthenticated);
+        },
+      );
+
+      testWidgets(
+        'denials never sign out: a wrong code stays on the screen; an older server’s MFA_REQUIRED_BY_POLICY is shown as its refusal',
+        (tester) async {
+          final log = <http.Request>[];
+          final auth = await openTurnOff(
+            tester,
+            disableClient(
+              (body) => body['code'] == '111111'
+                  ? jsonResponse({
+                      'code': 'STEP_UP_MFA_INVALID',
+                      'message': 'x',
+                    }, 403)
+                  : jsonResponse({
+                      'code': 'MFA_REQUIRED_BY_POLICY',
+                      'message':
+                          'Two-factor authentication is required for your account and can’t be turned off.',
+                    }, 403),
+              log: log,
+            ),
+          );
+          await submit(tester, '111111');
+          expect(text(TwoFactorFailure.wrongCode), findsOneWidget);
+          expect(text('Turn off two-factor authentication?'), findsOneWidget);
+          expect(auth.phase, AuthPhase.authenticated);
+
+          await tester.enterText(
+            find.byKey(const ValueKey('otp-input')),
+            '222222',
+          );
+          await tester.pump();
+          await tester.tap(find.widgetWithText(InkWell, 'Turn off 2FA'));
+          await settleFrames(tester);
+          expect(find.textContaining('can’t be turned off'), findsOneWidget);
+          expect(text('Turn off two-factor authentication?'), findsOneWidget);
+          expect(auth.phase, AuthPhase.authenticated);
+          expect(auth.user, isNotNull);
+        },
+      );
+    });
 
     testWidgets(
       'wrong password (plain 403) marks the password; Cancel returns without a change',
