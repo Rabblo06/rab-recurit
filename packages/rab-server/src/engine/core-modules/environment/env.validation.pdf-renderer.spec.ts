@@ -5,7 +5,7 @@ import { validate } from './env.validation';
  * release after P5): native is the only renderer, so the schema has nothing to validate for it; the Worker warns at boot
  * if it is still set (rab-worker render-pdf-switch.spec.ts).
  */
-const base = { DATABASE_URL: 'postgres://rab:rab@localhost:5432/rab', REDIS_URL: 'redis://localhost:6379', APP_SECRET: 'a'.repeat(32) };
+const base = { PG_DATABASE_URL: 'postgres://rab:rab@localhost:5432/rab', REDIS_URL: 'redis://localhost:6379', APP_SECRET: 'a'.repeat(32) };
 
 describe('native PDF renderer environment variables', () => {
   it('PDF_RENDERER is no longer a setting: no default is filled in, and a leftover value is not validated', () => {

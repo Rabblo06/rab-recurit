@@ -228,7 +228,7 @@ export interface RuntimeLoginCheck {
  * parser's value-free message.
  */
 export function checkRuntimeLogin(env: Env, processName: RuntimeLoginProcess): RuntimeLoginCheck {
-  // The factory's own reader (pg-config.ts): PG_DATABASE_URL, or outside production the deprecated DATABASE_URL; trimmed.
+  // The factory's own reader (pg-config.ts): PG_DATABASE_URL only (X3.5-S8); trimmed.
   const value = readPrimaryDatabaseUrl(env)?.value ?? '';
   if (value === '') return { warning: null };
   const production = looksLikeProduction(env);

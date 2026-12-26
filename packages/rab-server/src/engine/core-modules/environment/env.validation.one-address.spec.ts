@@ -1,7 +1,7 @@
 import { validate } from './env.validation';
 
 /** BUG-001: the cookie SameSite policy and the edge Worker secret are validated at boot (fail closed). */
-const base = { DATABASE_URL: 'postgres://rab:rab@localhost:5432/rab', REDIS_URL: 'redis://localhost:6379', APP_SECRET: 'a'.repeat(32) };
+const base = { PG_DATABASE_URL: 'postgres://rab:rab@localhost:5432/rab', REDIS_URL: 'redis://localhost:6379', APP_SECRET: 'a'.repeat(32) };
 
 describe('BUG-001 environment variables', () => {
   it('AUTH_COOKIE_SAME_SITE defaults to lax and accepts exactly lax, strict, none', () => {

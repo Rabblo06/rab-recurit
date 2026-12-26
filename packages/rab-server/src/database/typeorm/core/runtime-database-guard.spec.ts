@@ -164,14 +164,14 @@ describe('runtime database identity guard (API and worker boot)', () => {
     expect(resolved.classification).toBe('PRODUCTION');
     expect(resolved.runtimeEnvironment).toBe('production');
     expect(resolved.app.endpointKey).toBe('neon:ep-round-rain-aess0njf');
-    expect(resolved.admin).toBeNull();
+    expect('admin' in resolved).toBe(false);
     expect(resolved.declared?.environment).toBe('production');
   });
 
   it('7b. a production WORKER with the expected identity and no DATABASE_URL_UNPOOLED is accepted — the ordinary worker never carries the privileged credential', () => {
     const resolved = resolve('worker', PROD_ENV());
     expect(resolved.classification).toBe('PRODUCTION');
-    expect(resolved.admin).toBeNull();
+    expect('admin' in resolved).toBe(false);
   });
 
   it('8. DENIAL (one-URL plan Stream 2): the provisioner process role is retired; the former provisioner credential (the crewflow login) is refused in production for the API and the Worker alike', () => {
@@ -181,18 +181,18 @@ describe('runtime database identity guard (API and worker boot)', () => {
   });
 
   it('8b. a production API refuses to boot if DATABASE_URL_UNPOOLED is present in its environment at all, even when it matches DATABASE_URL\'s identity — a restricted process must never be ABLE to escalate', () => {
-    expectRefused('api', PROD_ENV({ DATABASE_URL_UNPOOLED: PROD_DIRECT }), /which no runtime process may hold/);
+    expectRefused('api', PROD_ENV({ DATABASE_URL_UNPOOLED: PROD_DIRECT }), /It is a retired legacy database name \(X3\.5-S8\)/);
   });
 
   it('8c. a production WORKER refuses to boot if DATABASE_URL_UNPOOLED is present in its environment at all, even when it matches DATABASE_URL\'s identity', () => {
-    expectRefused('worker', PROD_ENV({ DATABASE_URL_UNPOOLED: PROD_DIRECT }), /which no runtime process may hold/);
+    expectRefused('worker', PROD_ENV({ DATABASE_URL_UNPOOLED: PROD_DIRECT }), /It is a retired legacy database name \(X3\.5-S8\)/);
   });
 
   it('8d. a non-production WORKER also refuses to boot if DATABASE_URL_UNPOOLED is present at all — the restriction is not production-only', () => {
     expectRefused(
       'worker',
       { NODE_ENV: 'development', PG_DATABASE_URL: LOCAL, DATABASE_URL_UNPOOLED: LOCAL_OWNER },
-      /which no runtime process may hold/,
+      /It is a retired legacy database name \(X3\.5-S8\)/,
     );
   });
 
@@ -217,7 +217,7 @@ describe('runtime database identity guard (API and worker boot)', () => {
         expectRefused(processName, PROD_ENV({ DATABASE_URL_UNPOOLED: unpooled }), new RegExp(`^DATABASE_URL_UNPOOLED is present in the ${processName} process's environment`));
         expectRefused(processName, { NODE_ENV: 'development', PG_DATABASE_URL: LOCAL, DATABASE_URL_UNPOOLED: unpooled }, /^DATABASE_URL_UNPOOLED is present/);
       }
-      expect(resolve(processName, { NODE_ENV: 'development', PG_DATABASE_URL: LOCAL }).admin).toBeNull();
+      expect('admin' in resolve(processName, { NODE_ENV: 'development', PG_DATABASE_URL: LOCAL })).toBe(false);
     }
   });
 
@@ -392,10 +392,12 @@ describe('runtime database identity guard (API and worker boot)', () => {
       }
     });
 
-    it('18. DATABASE_DIRECT_URL unset (the real fallback-to-DATABASE_URL shape) needs no separate probe and is accepted normally', () => {
-      const resolved = resolve('worker', PROD_ENV());
-      expect(resolved.direct).toBeNull();
-      expect(resolved.pg.lock).toBe(resolved.pg.primary);
+    it('18. the lock endpoint is the primary (no separate probe) in every process', () => {
+      for (const processName of ['api', 'worker'] as const) {
+        const resolved = resolve(processName, PROD_ENV());
+        expect('direct' in resolved).toBe(false);
+        expect(resolved.pg.lock).toBe(resolved.pg.primary);
+      }
     });
 
     it('21. a production worker is refused when DATABASE_DIRECT_URL also came from .env, same rule as the other two URLs', () => {

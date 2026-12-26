@@ -120,7 +120,7 @@ RESTORE_ADMIN_URL="postgres://lanef_admin:$(cat "$W/secrets/su")@127.0.0.1:15491
 chk() { # label url-for-rls url-for-posture
   local t0 a b c
   t0=$(ms)
-  env -i PATH="$PATH" HOME="$HOME" TMPDIR="$TMPDIR" NODE_ENV=test NODE_EXTRA_CA_CERTS="$W/tls/ca.crt" PG_SSL_CA_CERT_PATH="$W/tls/ca.crt" PG_LEGACY_NAMES_STRICT=true PG_DATABASE_URL="$2" \
+  env -i PATH="$PATH" HOME="$HOME" TMPDIR="$TMPDIR" NODE_ENV=test NODE_EXTRA_CA_CERTS="$W/tls/ca.crt" PG_SSL_CA_CERT_PATH="$W/tls/ca.crt" PG_DATABASE_URL="$2" \
     node node_modules/tsx/dist/cli.mjs tools/check-rls-coverage.ts > "$R/rls-$1.txt" 2>&1
   a=$?
   env -i PATH="$PATH" HOME="$HOME" TMPDIR="$TMPDIR" NODE_ENV=test NODE_EXTRA_CA_CERTS="$W/tls/ca.crt" PG_SSL_CA_CERT_PATH="$W/tls/ca.crt" POSTURE_DATABASE_URL="$3" \

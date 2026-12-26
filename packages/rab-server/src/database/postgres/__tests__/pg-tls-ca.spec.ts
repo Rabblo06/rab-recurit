@@ -205,8 +205,9 @@ describe('PG_SSL_CA_CERT never appears in a log line, an error message or the ad
   };
 
   it('a successful boot resolution (with warnings emitted) prints nothing of the CA', () => {
-    // A legacy name makes resolvePgEnvironmentCached emit a warning line through console.warn.
-    const env = { PG_DATABASE_URL: DO, DATABASE_URL: DO, PG_SSL_CA_CERT: oneLine(`${TEST_CA_A}${TEST_CA_B}`) };
+    // A DigitalOcean pool port (25061) makes resolvePgEnvironmentCached emit a warning line (X3.5-S8: a legacy name is now
+    // refused, not warned about).
+    const env = { PG_DATABASE_URL: DO.replace(':25060/', ':25061/'), PG_SSL_CA_CERT: oneLine(`${TEST_CA_A}${TEST_CA_B}`) };
     const r = resolvePgEnvironmentCached(env, { processRole: 'api' });
     emitPgWarnings(r, env, (line) => captured.push(line));
     expect(r.warnings.length).toBeGreaterThan(0);

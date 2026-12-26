@@ -4,7 +4,7 @@ import { validate } from './env.validation';
  * C1 review F7: REALTIME_MAX_CONNECTIONS_PER_INSTANCE bounds the SSE streams one API process holds across every user.
  * A whole number from 1 to 100000, default 1000; anything else refuses to boot (fail closed, never a silent default).
  */
-const base = { DATABASE_URL: 'postgres://rab:rab@localhost:5432/rab', REDIS_URL: 'redis://localhost:6379', APP_SECRET: 'a'.repeat(32) };
+const base = { PG_DATABASE_URL: 'postgres://rab:rab@localhost:5432/rab', REDIS_URL: 'redis://localhost:6379', APP_SECRET: 'a'.repeat(32) };
 
 describe('REALTIME_MAX_CONNECTIONS_PER_INSTANCE environment variable', () => {
   it('defaults to 1000', () => {

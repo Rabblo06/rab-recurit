@@ -100,7 +100,7 @@ describe('platform-admin MFA in production (owner decision 2, review of #327)', 
     });
 
     it('development and test keep the code default (false) with no refusal', () => {
-      const dev = validate({ REDIS_URL: 'redis://localhost:6379', APP_SECRET: 'a'.repeat(32), DATABASE_URL: 'postgres://rab:rab@localhost:5432/rab', NODE_ENV: 'development' });
+      const dev = validate({ REDIS_URL: 'redis://localhost:6379', APP_SECRET: 'a'.repeat(32), PG_DATABASE_URL: 'postgres://rab:rab@localhost:5432/rab', NODE_ENV: 'development' });
       expect(dev.AUTH_MFA_ENFORCE_PLATFORM_ADMIN).toBe(false);
     });
 

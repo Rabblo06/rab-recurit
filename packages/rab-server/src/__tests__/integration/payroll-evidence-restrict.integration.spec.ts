@@ -122,7 +122,7 @@ describeIfDb('F3: payroll evidence is never deleted by cascade (core + workspace
     admin = new Client({ connectionString: adminUrl });
     await admin.connect();
     const [{ rolsuper }] = (await admin.query(`SELECT rolsuper FROM pg_roles WHERE rolname = current_user`)).rows;
-    if (!rolsuper) throw new Error('this suite needs the disposable database bootstrap superuser as TEST_DATABASE_URL_UNPOOLED');
+    if (!rolsuper) throw new Error('this suite needs the disposable database bootstrap superuser as TEST_DATABASE_ADMIN_URL');
     // PostgreSQL 18 reports a RESTRICT key as 23001 (restrict_violation), earlier majors as 23503 (database/postgres/sqlstate.ts).
     const [{ num }] = (await admin.query(`SELECT current_setting('server_version_num')::int AS num`)).rows;
     RESTRICT_REFUSED = Number(num) >= 180000 ? '23001' : '23503';

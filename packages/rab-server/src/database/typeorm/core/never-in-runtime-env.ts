@@ -56,9 +56,12 @@ const RETIRED_HWS_SWITCH =
   'It is the retired HWS runtime switch (Part C4, owner decision 2026-12-11): one schema per workspace is the only mode, there is no off path, and no value is accepted, not even "true". Remove it.';
 
 export const NEVER_IN_RUNTIME_ENV: readonly NeverInRuntimeEnvEntry[] = Object.freeze([
-  // The historical privileged name (the retired provisioner's deprecated non-production DDL connection; the factory refuses
-  // it everywhere in production). No runtime process may hold it.
-  { name: 'DATABASE_URL_UNPOOLED', why: 'Remove it: it is the deprecated elevated database URL, which no runtime process may hold (non-production commands only).' },
+  // The historical privileged name. X3.5-S8: refused in every runtime process, and by the connection factory in every
+  // environment.
+  {
+    name: 'DATABASE_URL_UNPOOLED',
+    why: 'It is a retired legacy database name (X3.5-S8). Every process has exactly one database URL, PG_DATABASE_URL (the crewflow_owner login). Remove it.',
+  },
   // The retired separated-mode provisioner credential (O1: no launcher holds it any more; provisioning runs in-process).
   {
     name: 'CREWFLOW_PROVISIONER_DATABASE_URL',
@@ -98,9 +101,10 @@ export const NEVER_IN_RUNTIME_ENV: readonly NeverInRuntimeEnvEntry[] = Object.fr
   { name: 'HWS_RUNTIME_ENABLED', why: RETIRED_HWS_SWITCH },
   // Owner-login architecture (PERMANENT-OWNER-LOGIN-ADDENDUM): one PG_DATABASE_URL. Legacy and second database URLs and role
   // passwords are refused in the API and Worker. (The removed CREWFLOW_DB_MODE is refused by runtime-db-config.ts, which the
-  // runtime guard also runs, with its own actionable message.)
+  // runtime guard also runs, with its own actionable message.) X3.5-S8: the two legacy names below are refused by the
+  // connection factory in every environment too.
   { name: 'DATABASE_URL', why: `It is the retired name of PG_DATABASE_URL. Rename it to PG_DATABASE_URL (the one owner-login URL).` },
-  { name: 'DATABASE_DIRECT_URL', why: ONE_URL },
+  { name: 'DATABASE_DIRECT_URL', why: `${ONE_URL} (It is a retired legacy name, X3.5-S8: point PG_DATABASE_URL at a direct connection instead.)` },
   { name: 'PG_DATABASE_REPLICA_URL', why: ONE_URL },
   { name: 'PG_WORKER_DATABASE_URL', why: ONE_URL },
   { name: 'CREWFLOW_WORKER_BOOTSTRAP_PASSWORD', why: ROLE_PASSWORD },

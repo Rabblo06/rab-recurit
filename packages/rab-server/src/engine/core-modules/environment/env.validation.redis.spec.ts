@@ -93,7 +93,7 @@ describe('Step 6: production Redis URL rules (env.validation.ts)', () => {
     });
 
     it('refuses a value that is not a redis:// or rediss:// URL in every environment, by name only', () => {
-      const dev = { APP_SECRET: 'a'.repeat(32), DATABASE_URL: 'postgres://rab:rab@localhost:5432/rab', NODE_ENV: 'development' };
+      const dev = { APP_SECRET: 'a'.repeat(32), PG_DATABASE_URL: 'postgres://rab:rab@localhost:5432/rab', NODE_ENV: 'development' };
       const bad = `http://user:${PASSWORD}@${PUBLIC_HOST}:6379`;
       for (const env of [{ ...dev, REDIS_URL: bad }, { ...dev, REDIS_URL: 'redis://localhost:6379', REDIS_QUEUE_URL: bad }, { ...dev, REDIS_URL: `not a url ${PASSWORD}` }]) {
         const message = messageOf(env);
@@ -131,8 +131,8 @@ describe('Step 6: production Redis URL rules (env.validation.ts)', () => {
     });
 
     it('development and test are not subject to the production rule', () => {
-      expect(messageOf({ REDIS_URL: `redis://${PUBLIC_HOST}:6379`, APP_SECRET: 'a'.repeat(32), DATABASE_URL: 'postgres://rab:rab@localhost:5432/rab', NODE_ENV: 'development' })).toBe('');
-      expect(messageOf({ REDIS_URL: 'redis://rab-redis:6379', APP_SECRET: 'a'.repeat(32), DATABASE_URL: 'postgres://rab:rab@localhost:5432/rab', NODE_ENV: 'development' })).toBe('');
+      expect(messageOf({ REDIS_URL: `redis://${PUBLIC_HOST}:6379`, APP_SECRET: 'a'.repeat(32), PG_DATABASE_URL: 'postgres://rab:rab@localhost:5432/rab', NODE_ENV: 'development' })).toBe('');
+      expect(messageOf({ REDIS_URL: 'redis://rab-redis:6379', APP_SECRET: 'a'.repeat(32), PG_DATABASE_URL: 'postgres://rab:rab@localhost:5432/rab', NODE_ENV: 'development' })).toBe('');
     });
   });
 

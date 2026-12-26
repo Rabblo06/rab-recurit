@@ -96,8 +96,6 @@ export interface RunBootGatesOptions {
   /** Migrations the pending-migration gate compares with the ledger (default: coreDataSourceOptions.migrations). */
   migrations?: DataSourceOptions['migrations'];
   cliCommand?: string;
-  /** Which of the process's endpoints the gate connects to (default: 'primary'). */
-  endpoint?: 'primary' | 'elevated';
   retry?: RetryOptions;
   log?: (line: string) => void;
 }
@@ -135,9 +133,9 @@ export async function runDatabaseBootGates(processName: BootProcess, options: Ru
     if (error instanceof PgConfigError) throw new DatabaseBootGateError('connect', `${label}: ${error.message}`);
     throw error;
   }
-  const endpoint = options.endpoint ?? 'primary';
-  const endpointTarget = endpoint === 'elevated' ? pg.elevated : pg.primary;
-  if (!endpointTarget) throw new DatabaseBootGateError('connect', `${label}: the ${endpoint} database endpoint is not configured.`);
+  // The process's one connection, PG_DATABASE_URL (X3.5-S8: the provisioner's legacy DATABASE_URL_UNPOOLED endpoint is gone).
+  const endpoint = 'primary' as const;
+  const endpointTarget = pg.primary;
 
   const report = await withDatabaseRetry(
     label,

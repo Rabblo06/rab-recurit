@@ -147,9 +147,9 @@ describe('never-in-runtime-env (security review L-4): one list, two enforcers', 
       // A blank value counts as absent.
       expect(resolveRuntimeDatabase({ processName, env: { NODE_ENV: 'development', PG_DATABASE_URL: LOCAL, [name]: ' ' }, dotenvValues: {} }).classification).toBe('LOCAL');
     }
-    // One-URL plan Stream 2: the provisioner process role is retired, so no runtime process may hold the deprecated
-    // elevated name, and every process refuses the same list.
-    expect(forbidden).toContain('DATABASE_URL_UNPOOLED');
+    // One-URL plan Stream 2: the provisioner process role is retired, so every process refuses the same list; X3.5-S8: the
+    // three legacy database names are on it.
+    for (const legacy of ['DATABASE_URL_UNPOOLED', 'DATABASE_URL', 'DATABASE_DIRECT_URL']) expect({ legacy, refused: forbidden.includes(legacy) }).toEqual({ legacy, refused: true });
     expect(forbidden).toEqual(NEVER_IN_RUNTIME_ENV.map((e) => e.name));
   });
 

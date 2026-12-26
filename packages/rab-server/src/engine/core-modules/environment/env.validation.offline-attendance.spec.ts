@@ -10,7 +10,7 @@ import { offlineAttendanceRuntimeProblem, productionConfigurationProblems, valid
  * OFFLINE_ATTENDANCE_ENABLED defaults to false, is a strict boolean, and `true` in production refuses to boot. There is no
  * approval flag that could turn it on: that is built later, in its own reviewed change.
  */
-const base = { DATABASE_URL: 'postgres://rab:rab@localhost:5432/rab', REDIS_URL: 'redis://localhost:6379', APP_SECRET: 'a'.repeat(32) };
+const base = { PG_DATABASE_URL: 'postgres://rab:rab@localhost:5432/rab', REDIS_URL: 'redis://localhost:6379', APP_SECRET: 'a'.repeat(32) };
 
 const SECURE_PRODUCTION: Partial<EnvironmentVariables> = {
   NODE_ENV: 'production',

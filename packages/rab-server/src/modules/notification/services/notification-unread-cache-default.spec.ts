@@ -12,7 +12,7 @@ import { NotificationUnreadCacheService } from './notification-unread-cache.serv
  * (reads that value, nothing else), and every compose file (`${NOTIFICATION_UNREAD_CACHE_ENABLED:-false}`, never a literal
  * true). The strict true/false parsing itself is env.validation.strict-booleans.spec.ts.
  */
-const base = { DATABASE_URL: 'postgres://rab:rab@localhost:5432/rab', REDIS_URL: 'redis://localhost:6379', APP_SECRET: 'a'.repeat(32) };
+const base = { PG_DATABASE_URL: 'postgres://rab:rab@localhost:5432/rab', REDIS_URL: 'redis://localhost:6379', APP_SECRET: 'a'.repeat(32) };
 const DOCKER = resolve(__dirname, '../../../../../rab-docker');
 
 describe('NOTIFICATION_UNREAD_CACHE_ENABLED stays false by default', () => {
