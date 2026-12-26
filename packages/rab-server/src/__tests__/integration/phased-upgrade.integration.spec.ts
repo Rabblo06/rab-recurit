@@ -62,6 +62,8 @@ const WS07 = commandStepName('0.7.0', { name: 'ProbePhasedWs07', timestamp: T0 +
 const WS08 = commandStepName('0.8.0', { name: 'ProbePhasedWs08', timestamp: T0 + 3 });
 /** 0.6.0's workspace registry (a 0.6.0 runner's code structure level), as patch-release-upgrade / cross-upgrade-resume. */
 const W06 = workspaceRegistryBefore('0.7.0');
+/** A LIKE pattern that matches `s` literally (backslash is LIKE's default escape character). */
+const likeLiteral = (s: string): string => s.replace(/[\\%_]/g, (c) => `\\${c}`);
 const MIGRATIONS_GLOB = join(__dirname, '..', '..', 'database', 'typeorm', 'core', 'migrations', '*.{ts,js}');
 /** Test-only diagnostic helper (as cross-upgrade-resume): no connection URL or password-like value is ever printed. */
 const redactDiagnostic = (l: string): string =>
@@ -404,7 +406,7 @@ describeIfDb('H83: the phased 0.8.0 start on a 0.6.0 database, through the real 
       expect(refusal).toContain('start 0.8.0 again: it resumes at this step');
       expect(await isApplied(P2_NAME)).toBe(false);
       expect((await instanceRows(CUTOVER)).slice(-1).map((r) => [r.status, r.attempt, r.v])).toEqual([['completed', 3, '0.8.0']]);
-      expect((await workspaceRows(b, WS07.replace(/_/g, '\\_'))).map((r) => [r.status, r.attempt, r.v])).toEqual([['failed', 1, '0.8.0']]);
+      expect((await workspaceRows(b, likeLiteral(WS07))).map((r) => [r.status, r.attempt, r.v])).toEqual([['failed', 1, '0.8.0']]);
       expect(await workspaceRows(b, '0.8.0\\_%')).toEqual([]);
       expect(await instanceRows('0.8.0_TypeOrmMigrations')).toEqual([]);
       expect(await resolveAs(b)).toBe('refused:upgrading');
@@ -417,7 +419,7 @@ describeIfDb('H83: the phased 0.8.0 start on a 0.6.0 database, through the real 
       expect([result.outcome, STARTUP_EXIT_CODES[result.outcome]]).toEqual(['ok', 0]);
       expect(events).toEqual(['ws07', 'P2', 'own080(P2=true)', 'ws08']);
       expect(await isApplied(P2_NAME)).toBe(true);
-      expect((await workspaceRows(b, WS07.replace(/_/g, '\\_'))).map((r) => [r.status, r.attempt, r.v])).toEqual([
+      expect((await workspaceRows(b, likeLiteral(WS07))).map((r) => [r.status, r.attempt, r.v])).toEqual([
         ['failed', 1, '0.8.0'],
         ['completed', 2, '0.8.0'],
       ]);
