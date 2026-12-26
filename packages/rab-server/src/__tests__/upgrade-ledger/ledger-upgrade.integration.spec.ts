@@ -288,8 +288,25 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
     expect(added.length).toBeGreaterThan(0);
     expect(added.filter((r) => r.executed_by_version !== V).map((r) => r.name)).toEqual([]);
     expect(rows.some((r) => r.executed_by_version === V070)).toBe(false);
-    expect(factDifferences(before.facts, await cl.facts(db))).toEqual([]);
+    // The allowed differences are exactly those of the two releases' own cases: the ONE insert-only audit record per seeded
+    // organisation the cutover writes (LU-2a), and the metadata 0.8.0_SyncStandardObjects writes (27 objects, 393 fields,
+    // 122 options per seeded organisation; the 0.7.0 -> 0.8.0 case above). Every other fact: no difference.
+    const AUDIT = /^rows\|audit_log\|(dot-seed-[a-z0-9-]+): 0:- -> 1:[0-9a-f]{32}$/;
+    const META = /^rows\|(object_metadata|field_metadata|field_metadata_option)\|(dot-seed-[a-z0-9-]+): 0:- -> (\d+):[0-9a-f]{32}$/;
+    const diffs = factDifferences(before.facts, await cl.facts(db));
+    expect(diffs.filter((d) => !AUDIT.test(d) && !META.test(d))).toEqual([]);
+    const seededOrgs = [...before.facts.keys()].filter((k) => k.startsWith('rows|object_metadata|')).map((k) => k.split('|')[2]!).sort();
+    expect(seededOrgs.length).toBeGreaterThan(0);
+    expect(diffs.filter((d) => AUDIT.test(d)).map((d) => d.replace(AUDIT, '$1')).sort()).toEqual(seededOrgs);
+    const expectedCounts: Record<string, number> = { object_metadata: 27, field_metadata: 393, field_metadata_option: 122 };
+    expect(diffs.filter((d) => META.test(d)).map((d) => d.replace(META, '$1|$2|$3')).sort()).toEqual(
+      seededOrgs.flatMap((o) => Object.entries(expectedCounts).map(([t, n]) => `${t}|${o}|${n}`)).sort(),
+    );
     expect(await cl.admin(db, 'SELECT count(*)::int AS n FROM core.hws_cutover_activation')).toEqual([{ n: 1 }]);
+    // Every workspace at this code's structure level, READY (the phased start's workspace passes).
+    const levels = await cl.admin<{ module_version: number; status: string }>(db, 'SELECT module_version, status FROM core.workspace_schema_registry ORDER BY workspace_id');
+    expect(levels.length).toBeGreaterThan(0);
+    expect(levels.filter((l) => l.status !== 'READY' || l.module_version !== codeWorkspaceStructureLevel())).toEqual([]);
   });
 
   it('LU-15b (H83) the same without the backup marker: the migrations up to 0.7.0 boundary applied, the cutover refuses, 66 (serve=false), the later migrations NOT applied; the next start with the marker resumes at the cutover (exit 0)', async () => {
