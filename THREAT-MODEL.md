@@ -15838,3 +15838,25 @@ Mitigation: only an empty or bootstrap-only database qualifies; every foreign, u
             refused at once; the limit is a hard total; nothing runs while waiting; every boot gate runs after it.
 Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour), or drop the emptyDatabase option in main.ts.
 ```
+
+## 2026-12-26 — §6d A12: the production audit sink defaults to stdout when unset (owner answer A12 / Q37 D (a); branch feat/s5-env-a12-audit-sink-default; no SQL)
+
+- **Surface:** `engine/core-modules/audit-sink/security-audit-sink.ts` (`securityAuditSinkConfig`), which the API, the Worker and the CLI all use.
+- **Change:** in production (`NODE_ENV=production` or `RAB_RUNTIME_ENV=production`), an unset or empty `CREWFLOW_AUDIT_SINK` now means `stdout`, the only value production accepts. Before, it meant `none`, and the process refused to start.
+- **Unchanged:**
+  - an explicit `CREWFLOW_AUDIT_SINK=none` or `file` still refuses to start in production;
+  - `CREWFLOW_AUDIT_SINK_FAILURE` still defaults to `refuse` there, and `log` is still refused;
+  - a stray `CREWFLOW_AUDIT_SINK_FILE` is still refused;
+  - outside production, unset still means `none`;
+  - the key is still required explicitly by `${CREWFLOW_AUDIT_SINK:?}` in `docker-compose.production.yml` and
+    `docker-compose.external-db.yml`, and by the runtime.env lint (`compose-owner-login.cjs`); the image deployment relies on
+    runtime.env plus that operator-run lint (removing the requirement is 5d-5, a separate change).
+- **Actor → action → consequence considered:**
+  - *An operator forgets the key:* production now ships security events to stdout instead of refusing to start. The off-host, append-only log shipper stays a deployment obligation (BC-07, the deploy guide). Without it, stdout events sit only in the host's rotated `json-file` container logs (`max-size: 10m`), so they can be lost, not just kept locally. This is the same risk as setting `stdout` by hand, which the owner accepts. The default is never silent: the sink logs one boot warning naming the variable (security review of #502, L3).
+  - *Someone tries to switch the sink off:* naming `none` is refused, as before, so the default cannot be used to disable shipping.
+- **SQL:** none.
+- **Tests:**
+  - `security-audit-sink.spec.ts`: unset, empty and whitespace-padded `RAB_RUNTIME_ENV=production` all give `stdout` / `refuse`. These are still refused: explicit `none`, `file`, `FAILURE=log` and a stray `_FILE`.
+  - `audit-event-queue.service.spec.ts`: production with the key unset registers the shipper, and production with `none` refuses to construct.
+  - Review fixes: the boot warning (once, names only; none for an explicit `stdout` or outside production); in production `' '`, `NONE`, `None`, `' none'`, `STDOUT`, `Stdout` and padded `stdout` are refused, never defaulted; `daily-retention.job.spec.ts` covers unset in production by `NODE_ENV` and by `RAB_RUNTIME_ENV` (step 5 stays off). Operator texts (runtime.env example, OWNER-LOGIN-DEPLOYMENT.md, the gate message) now say unset falls back to stdout.
+- **Pre-existing, not changed:** production is detected here by exact `NODE_ENV=production` or trimmed `RAB_RUNTIME_ENV`, narrower than `isProductionRuntime` (`throttler/rate-limit-bypass.ts`, also `DB_TARGET`, case-insensitive). Committed compose files set both; aligning the two is a separate change.

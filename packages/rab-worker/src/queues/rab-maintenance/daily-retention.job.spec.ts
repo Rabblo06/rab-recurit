@@ -194,7 +194,8 @@ describe('daily retention job (idle-quiet E)', () => {
     ['none with surrounding spaces (does not validate)', { CREWFLOW_AUDIT_SINK: ' none' }],
     ['stdout in production', { CREWFLOW_AUDIT_SINK: 'stdout', NODE_ENV: 'production', CREWFLOW_AUDIT_SINK_FAILURE: 'refuse' }],
     ['none in production (does not validate)', { CREWFLOW_AUDIT_SINK: 'none', NODE_ENV: 'production' }],
-    ['unset in production (does not validate)', { RAB_RUNTIME_ENV: 'production' }],
+    ['unset in production (RAB_RUNTIME_ENV; the A12 stdout default)', { RAB_RUNTIME_ENV: 'production' }],
+    ['unset in production (NODE_ENV; the A12 stdout default)', { NODE_ENV: 'production' }],
     ['none with a stray sink file (does not validate)', { CREWFLOW_AUDIT_SINK: 'none', CREWFLOW_AUDIT_SINK_FILE: '/tmp/x' }],
     ['none with an invalid failure policy (does not validate)', { CREWFLOW_AUDIT_SINK: 'none', CREWFLOW_AUDIT_SINK_FAILURE: 'ignore' }],
   ] as Array<[string, Record<string, string>]>)('#432 item 4: step 5 is skipped and the purge never called when the sink is %s', async (_label, env) => {
