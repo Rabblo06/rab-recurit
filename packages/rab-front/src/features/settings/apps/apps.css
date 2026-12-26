@@ -63,6 +63,7 @@
 .cfa-section > p { margin: 5px 0 16px; color: var(--cfa-sub); font-size: 13px; line-height: 20px; }
 .cfa-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .cfa-empty { margin: 12px 0; color: var(--cfa-muted); font-size: 13px; }
+.cfa-unavailable { color: var(--cfa-muted); }
 
 /* Search: one border around icon + input + clear; the input has none of its own. */
 .cfa-searchline { display: flex; align-items: center; gap: 8px; }

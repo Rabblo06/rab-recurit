@@ -57,6 +57,17 @@ const SECTION_COLOUR: Record<AppsStandardResource['section'], string> = {
   access: 'var(--cfa-red)',
 };
 
+/**
+ * The server's `unavailableReason` for a Standard resource, as fixed text. Only the server's own codes are shown; an
+ * unknown code shows no reason at all (never one guessed here).
+ */
+const UNAVAILABLE_REASON: Record<NonNullable<AppsStandardResource['unavailableReason']>, string> = {
+  not_in_crewflow: 'Not part of Crewflow',
+  not_permitted: 'Not available to you',
+};
+const unavailableText = (reason: unknown): string | undefined =>
+  typeof reason === 'string' && Object.prototype.hasOwnProperty.call(UNAVAILABLE_REASON, reason) ? UNAVAILABLE_REASON[reason as keyof typeof UNAVAILABLE_REASON] : undefined;
+
 const TRIGGER_LABEL: Record<LogicFunctionTriggerKey, string> = { ai: 'Tool', http: 'HTTP', cron: 'Cron', database: 'Database', workflow: 'Workflow' };
 
 export const duration = (s: number) => (s % 60 ? `${s} s` : `${s / 60} min`);
@@ -123,6 +134,8 @@ interface Resource {
   headers: string[];
   kind: string;
   create?: [string, string];
+  /** Why the server lists nothing here (Standard only, from `unavailableReason`). */
+  unavailable?: string;
 }
 
 /** Only an in-app path is ever linked (a server href that is not one renders as plain text, never a link). */
@@ -146,6 +159,7 @@ function standardResources(view: { resources: AppsStandardResource[] }): Array<[
           headers: ['Name', 'Description'],
           kind: 'pairs',
           rows: r.items.map((i) => ({ key: i.key, name: i.label, Icon: meta.Icon, values: [i.description ?? ''], to: internal(i.href) })),
+          unavailable: unavailableText(r.unavailableReason),
         };
       }),
   ]);
@@ -218,7 +232,10 @@ function Overview({ app }: { app: (typeof APPS)[number] }) {
           Icon: r.Icon,
           colour: r.colour,
           to: `${APPS_ROOT}/${app.id}/${r.slug}`,
-          values: [isStandard ? r.info : r.rows.map((x) => x.name).join(', ') || r.info, r.count],
+          values: [
+            r.unavailable ? <span className="cfa-unavailable">{r.unavailable}</span> : isStandard ? r.info : r.rows.map((x) => x.name).join(', ') || r.info,
+            r.count,
+          ],
         }));
       return [name, desc, rows] as const;
     })
@@ -268,7 +285,9 @@ function ResourceList({ app, resource }: { app: (typeof APPS)[number]; resource:
           <AppsSearch label={`Search ${resource.title.toLowerCase()}…`} value={query} onChange={setQuery} />
         </div>
         <AppsTable rows={shown} headers={resource.headers} kind={resource.kind} caption={resource.title} />
-        {!shown.length && <StatusLine>{resource.rows.length ? 'No matching records.' : `No ${resource.title.toLowerCase()} yet.`}</StatusLine>}
+        {!shown.length && (
+          <StatusLine>{resource.rows.length ? 'No matching records.' : resource.unavailable ? `${resource.unavailable}.` : `No ${resource.title.toLowerCase()} yet.`}</StatusLine>
+        )}
       </AppsSection>
     </AppsShell>
   );
