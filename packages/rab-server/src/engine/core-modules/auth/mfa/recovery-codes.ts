@@ -51,3 +51,15 @@ export function normaliseRecoveryCode(input: unknown): string | null {
 export function hashRecoveryCode(normalised: string): string {
   return createHash('sha256').update(`crewflow-recovery-code-v1:${normalised}`).digest('hex');
 }
+
+/**
+ * Admin sign-in like Twenty, PR 4 (Twenty's 1-hour admin-issued recovery code): a one-time code a CEO or platform
+ * administrator issues for a member. Same format and input rules as the backup codes above, so the challenge field
+ * accepts either. A DIFFERENT hash domain, so an issued code can never match a stored backup-code hash or the reverse.
+ */
+export const ISSUED_RECOVERY_CODE_TTL_MS = 60 * 60 * 1000;
+
+/** Hex SHA-256 of the NORMALISED issued code (what TW-5 stores, and what the redeem peek matches on). */
+export function hashIssuedRecoveryCode(normalised: string): string {
+  return createHash('sha256').update(`crewflow-issued-recovery-code-v1:${normalised}`).digest('hex');
+}

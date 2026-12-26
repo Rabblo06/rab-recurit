@@ -405,6 +405,14 @@ export const REVIEWED_MIGRATION_DRIFT: Readonly<Record<string, readonly string[]
     "+ policy|audit_ship_pending|audit_ship_pending_definer|*|permissive=true|roles=rab_secure_owner|using=(CURRENT_USER = 'rab_secure_owner'::name)|check=(CURRENT_USER = 'rab_secure_owner'::name)",
     '+ policy|audit_ship_pending|audit_ship_pending_runtime_deny|*|permissive=false|roles=crewflow,crewflow_app,crewflow_worker|using=false|check=false',
   ],
+  // Admin sign-in like Twenty, PR 4 (TW-5 revision 4, SQL-REVIEW §110, owner H68 2026-12-26): the two policies of the NEW
+  // table core.mfa_issued_recovery_code, added only — the tenant policy and the RESTRICTIVE "the issuer is the bound user"
+  // INSERT policy. Owner, FORCE RLS, the parity triggers and the column grants are pinned by the golden posture snapshots
+  // and the migration's own post-condition (mfa-issued-recovery-code-sql.ts).
+  '1786724630000-MfaIssuedRecoveryCode': [
+    '+ policy|mfa_issued_recovery_code|mfa_issued_recovery_code_issuer_is_caller|a|permissive=false|roles=public|using=|check=(issued_by = core.current_uid())',
+    '+ policy|mfa_issued_recovery_code|mfa_issued_recovery_code_tenant|*|permissive=true|roles=public|using=(organisation_id = core.current_org())|check=(organisation_id = core.current_org())',
+  ],
 };
 
 type Identity = 'phaseA' | 'bootstrap' | 'restricted' | 'crewflow' | 'crewflow_app' | 'crewflow_worker';

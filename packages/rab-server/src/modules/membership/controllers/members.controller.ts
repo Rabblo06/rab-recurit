@@ -1,10 +1,16 @@
 import { PermissionFlag } from '@rab/shared';
-import { Body, Controller, Get, HttpCode, Param, ParseUUIDPipe, Patch, Post, Query, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, HttpException, HttpStatus, Param, ParseUUIDPipe, Patch, Post, Query, Res, UseGuards } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import { Type } from 'class-transformer';
 import { IsInt, IsOptional, IsString, IsUUID, Max, MaxLength, Min } from 'class-validator';
+import { Response } from 'express';
+
+import { IssueRecoveryCodeDto } from '../../../engine/core-modules/auth/dto/two-factor.dto';
 
 import { JwtAuthGuard } from '../../../engine/core-modules/auth/guards/jwt-auth.guard';
 import { ManagerApplication } from '../../../engine/core-modules/auth/guards/manager-application.decorator';
+import { IssuedRecoveryCodeService } from '../../../engine/core-modules/auth/two-factor/issued-recovery-code.service';
+import { RateLimitRequired } from '../../../engine/core-modules/throttler/rab-throttler.guard';
 import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.interface';
 import { AuthUser } from '../../../engine/decorators/auth-user.decorator';
 import { PermissionGuard } from '../../../engine/guards/permission.guard';
@@ -41,7 +47,10 @@ export class ChangeMemberRoleDto {
 @Controller('rest/v1/members')
 @UseGuards(JwtAuthGuard, PermissionGuard(PermissionFlag.ROLE_VIEW))
 export class MembersController {
-  constructor(private readonly members: MembersService) {}
+  constructor(
+    private readonly members: MembersService,
+    private readonly issuedRecoveryCodes: IssuedRecoveryCodeService,
+  ) {}
 
   /** role.view (class guard, and again in the service) and an ACTIVE membership of the bound workspace (service + definer). */
   @Get('directory')
@@ -73,5 +82,32 @@ export class MembersController {
   @UseGuards(PermissionGuard(PermissionFlag.ROLE_MANAGE))
   reinstate(@AuthUser() ctx: AuthContext, @Param('userId', new ParseUUIDPipe()) userId: string) {
     return this.members.reinstate(ctx, userId);
+  }
+
+  /**
+   * Admin sign-in like Twenty, PR 4 (API contract 7.4b): the CEO issues a member of their OWN organisation a one-time
+   * recovery code (1 hour, shown once). Guards: role.view (class) + role.manage; the CEO-only rule, the 404 for anyone
+   * outside the organisation and the per-issuer limit are in `IssuedRecoveryCodeService.issueAsCeo` (layer 2).
+   */
+  @Post(':userId/two-factor/recovery-code')
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @RateLimitRequired()
+  @UseGuards(PermissionGuard(PermissionFlag.ROLE_MANAGE))
+  async issueRecoveryCode(
+    @AuthUser() ctx: AuthContext,
+    @Param('userId', new ParseUUIDPipe()) userId: string,
+    @Body() _dto: IssueRecoveryCodeDto,
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    try {
+      return await this.issuedRecoveryCodes.issueAsCeo(ctx, userId);
+    } catch (error) {
+      if (error instanceof HttpException && error.getStatus() === HttpStatus.TOO_MANY_REQUESTS) {
+        const body = error.getResponse() as { retryAfter?: number };
+        if (body.retryAfter) response.setHeader('Retry-After', body.retryAfter);
+      }
+      throw error;
+    }
   }
 }

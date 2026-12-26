@@ -1,0 +1,394 @@
+import { ForbiddenException, HttpException } from '@nestjs/common';
+import { EntityManager } from 'typeorm';
+
+import { AuditAction, AuditService } from '../../audit/audit.service';
+import { EnvironmentService } from '../../environment/environment.service';
+import { PlatformAdminService } from '../../platform-admin/platform-admin.service';
+import { TenantContextService } from '../../tenant/tenant-context.service';
+import { hashIssuedRecoveryCode, hashRecoveryCode, normaliseRecoveryCode } from '../mfa/recovery-codes';
+import { ORGANISATION_CEO_CHECK_SQL } from '../two-factor/organisation-ceo';
+import { RefreshTokenService } from '../token/services/refresh-token.service';
+import { IssuedRecoveryCodeRow, IssuedRecoveryCodeStore, PendingIssuedRecoveryCodeStore } from '../two-factor/two-factor-stores';
+import { AuthService, RequestMeta } from './auth.service';
+import { LoginSecondFactorPolicyService } from './login-second-factor-policy.service';
+import { MfaChallengeService, PendingLogin } from './mfa-challenge.service';
+import { MfaFactorService } from './mfa-factor.service';
+import { MfaLoginService } from './mfa-login.service';
+import { MfaSecurityNoticeService } from './mfa-security-notice.service';
+import { SecurityVersionService } from './security-version.service';
+
+/**
+ * PR 4 (API contract 7.4b; lead review of #507, item 3): redeeming an ISSUED one-time recovery code at the sign-in
+ * challenge. Drives the REAL `MfaLoginService.verifyChallenge` against an in-memory "database" with transaction
+ * semantics: every write made inside `runInTenantContext` lands only if the callback resolves, and is discarded when it
+ * throws (exactly what the real transaction does). So each refusal can assert what did NOT change: the code is still
+ * unused, the factor still on, no session revoked, no notice queued.
+ *
+ * The in-memory issued-code store follows the TW-5 §5.4 contract (issue revokes earlier live codes; the peek returns
+ * only a live, unexpired, unrevoked code; consume flips used_at once). The same behaviour on the real table is tested
+ * when the TW-5 migration lands (H68).
+ */
+const ORG = '00000000-0000-4000-8000-0000000e0001';
+const USER = '00000000-0000-4000-8000-0000000e0002';
+const ISSUER = '00000000-0000-4000-8000-0000000e0003';
+const TOKEN = 'mfc_redeem_spec';
+
+interface Db {
+  codes: Array<{ id: string; userId: string; hash: string; issuedBy: string; expiresAt: number; usedAt: number | null; revokedAt: number | null }>;
+  backupHashes: string[];
+  factorOn: boolean;
+  sessionsRevoked: number;
+  securityVersion: number;
+  notices: string[];
+  audit: Array<{ action: string; opts: Record<string, unknown> }>;
+}
+
+const clone = (db: Db): Db => JSON.parse(JSON.stringify(db)) as Db;
+/** The fake transaction's working copy (see `runInTenantContext` below). */
+const dbOf = (manager: EntityManager): Db => (manager as unknown as { db: Db }).db;
+
+class InMemoryIssuedCodes extends IssuedRecoveryCodeStore {
+  private seq = 0;
+  async issue(manager: EntityManager, input: { userId: string; organisationId: string; issuedBy: string; codeHash: string; ttlMs: number }): Promise<{ expiresAt: Date }> {
+    const now = Date.now();
+    for (const c of dbOf(manager).codes) if (c.userId === input.userId && c.usedAt === null && c.revokedAt === null) c.revokedAt = now;
+    const expiresAt = now + input.ttlMs;
+    dbOf(manager).codes.push({ id: `code-${++this.seq}`, userId: input.userId, hash: input.codeHash, issuedBy: input.issuedBy, expiresAt, usedAt: null, revokedAt: null });
+    return { expiresAt: new Date(expiresAt) };
+  }
+  async findRedeemable(manager: EntityManager, userId: string, codeHash: string): Promise<IssuedRecoveryCodeRow | null> {
+    const c = dbOf(manager).codes.find((x) => x.userId === userId && x.hash === codeHash && x.usedAt === null && x.revokedAt === null && x.expiresAt > Date.now());
+    return c ? { id: c.id, issuedBy: c.issuedBy } : null;
+  }
+  async consume(manager: EntityManager, id: string): Promise<boolean> {
+    const c = dbOf(manager).codes.find((x) => x.id === id && x.usedAt === null);
+    if (!c) return false;
+    c.usedAt = Date.now();
+    return true;
+  }
+  async revokeAllForUser(manager: EntityManager, userId: string): Promise<number> {
+    let n = 0;
+    for (const c of dbOf(manager).codes) if (c.userId === userId && c.usedAt === null && c.revokedAt === null) (c.revokedAt = Date.now()), (n += 1);
+    return n;
+  }
+}
+
+function harness(opts: { orgRequires?: boolean; envFlag?: boolean; mobile?: boolean; requestedApplicationTarget?: PendingLogin['requestedApplicationTarget']; store?: IssuedRecoveryCodeStore; challengeLost?: boolean; challengeConsumeThrows?: boolean; recoveryLimited?: boolean; issuerAdmin?: boolean; issuerCeo?: boolean; targetAdmin?: boolean; status?: string; completeThrows?: HttpException } = {}) {
+  let db: Db = { codes: [], backupHashes: [], factorOn: true, sessionsRevoked: 0, securityVersion: 7, notices: [], audit: [] };
+  const tenantContext = {
+    runInTenantContext: jest.fn(async (_ctx: unknown, fn: (m: unknown) => unknown) => {
+      const manager: { db: Db; query: jest.Mock } = {
+        db: clone(db),
+        query: jest.fn(async (sql: string) => {
+          if (sql === ORGANISATION_CEO_CHECK_SQL) return [{ is_ceo: opts.issuerCeo === true }];
+          if (sql.includes('FOR NO KEY UPDATE')) return [{ security_version: String(manager.db.securityVersion), status: opts.status ?? 'active' }];
+          if (sql.includes('security_version FROM core."user"')) return [{ security_version: manager.db.securityVersion }];
+          return [];
+        }),
+      };
+      const result = await fn(manager); // a throw discards manager.db (rollback)
+      db = manager.db; // commit
+      return result;
+    }),
+  } as unknown as TenantContextService;
+  const login: PendingLogin = {
+    v: 1,
+    requirement: 'verify',
+    userId: USER,
+    organisationId: ORG,
+    email: 'member@example.test',
+    firstName: 'Mem',
+    status: 'active',
+    mustResetPassword: false,
+    authProvider: 'password',
+    mobile: opts.mobile ?? false,
+    requestedApplicationTarget: opts.requestedApplicationTarget ?? (opts.mobile ? 'staff_app' : null),
+    providerLink: null,
+    securityVersion: 7,
+    createdAt: Date.now(),
+  };
+  const challenges = {
+    attempt: jest.fn(async () => ({ ok: true, login, attempt: 1, maxAttempts: 5, pendingSecret: null })),
+    consume: jest.fn(async () => {
+      if (opts.challengeConsumeThrows) throw new Error('redis down');
+      return !opts.challengeLost;
+    }),
+  };
+  const factors = {
+    admitAttempt: jest.fn(async () => undefined),
+    admitRecoveryAttempt: jest.fn(async () => {
+      if (opts.recoveryLimited) throw new HttpException({ code: 'MFA_RECOVERY_RATE_LIMITED', state: 'locked', retryAfter: 60 }, 429);
+    }),
+    // TOTP never matches here; a BACKUP code matches only its own hash domain.
+    verify: jest.fn(async (manager: { db: Db }, _u: string, input: unknown) => {
+      const n = normaliseRecoveryCode(input);
+      const i = n ? manager.db.backupHashes.indexOf(hashRecoveryCode(n)) : -1;
+      if (i < 0) return null;
+      manager.db.backupHashes.splice(i, 1);
+      return { method: 'recovery_code', recoveryCodesRemaining: manager.db.backupHashes.length };
+    }),
+    disable: jest.fn(async (manager: { db: Db }) => {
+      if (!manager.db.factorOn) return false;
+      manager.db.factorOn = false;
+      manager.db.backupHashes = [];
+      return true;
+    }),
+  };
+  const audit = { record: jest.fn(async (manager: { db: Db }, _ctx: unknown, action: string, o: Record<string, unknown>) => void manager.db.audit.push({ action, opts: o })) };
+  const refreshTokens = { revokeAllForUser: jest.fn(async (manager: { db: Db }) => void (manager.db.sessionsRevoked += 1)) };
+  const securityVersion = { bumpUser: jest.fn(async (manager: { db: Db }) => void (manager.db.securityVersion += 1)) };
+  const notices = {
+    enqueue: jest.fn(async (manager: { db: Db }, _o: string, _u: string, kind: string) => {
+      manager.db.notices.push(kind);
+      return { id: `n-${manager.db.notices.length}`, organisationId: ORG };
+    }),
+    publish: jest.fn(),
+  };
+  const env = { get: (key: string) => (key === 'AUTH_MFA_ENFORCE_OTHER_WEB_USERS' ? opts.envFlag === true : false) } as unknown as EnvironmentService;
+  const policy = new LoginSecondFactorPolicyService(env, tenantContext, { read: jest.fn(async () => opts.orgRequires === true), write: jest.fn() });
+  const authService = {
+    completeChallengedLogin: jest.fn(async () => {
+      if (opts.completeThrows) throw opts.completeThrows;
+      return { accessToken: 'a', twoFactorTurnedOff: true };
+    }),
+  };
+  const platformAdmin = { isPlatformAdminTx: jest.fn(async (_m: unknown, who: { userId: string }) => (who.userId === ISSUER ? opts.issuerAdmin !== false : opts.targetAdmin === true)) };
+  const store = opts.store ?? new InMemoryIssuedCodes();
+  const service = new MfaLoginService(
+    challenges as unknown as MfaChallengeService,
+    factors as unknown as MfaFactorService,
+    authService as unknown as AuthService,
+    tenantContext,
+    audit as unknown as AuditService,
+    env,
+    refreshTokens as unknown as RefreshTokenService,
+    securityVersion as unknown as SecurityVersionService,
+    notices as unknown as MfaSecurityNoticeService,
+    store,
+    policy,
+    platformAdmin as unknown as PlatformAdminService,
+  );
+  /** Issues a code the way IssuedRecoveryCodeService does (hash only), committed. */
+  const issue = async (code: string, ttlMs = 60 * 60 * 1000) =>
+    tenantContext.runInTenantContext({} as never, (m) => store.issue(m as never, { userId: USER, organisationId: ORG, issuedBy: ISSUER, codeHash: hashIssuedRecoveryCode(normaliseRecoveryCode(code)!), ttlMs }));
+  const verify = async (code: string, caps?: string[]): Promise<{ status: number; body: Record<string, unknown> }> => {
+    const meta: RequestMeta = { ip: '203.0.113.9', ...(caps ? { clientCapabilities: caps } : {}) };
+    try {
+      return { status: 200, body: (await service.verifyChallenge(TOKEN, code, login.mobile, meta)) as unknown as Record<string, unknown> };
+    } catch (error) {
+      if (error instanceof HttpException) return { status: error.getStatus(), body: error.getResponse() as Record<string, unknown> };
+      throw error;
+    }
+  };
+  return { db: () => db, bumpVersion: () => void (db.securityVersion += 1), issue, verify, factors, challenges, authService, notices, setBackup: (code: string) => void db.backupHashes.push(hashRecoveryCode(normaliseRecoveryCode(code)!)) };
+}
+
+const CODE = 'ABCD-EFGH-JKMN-PQRS';
+const OTHER = 'ZZZZ-YYYY-XXXX-WWWW';
+const actions = (db: Db) => db.audit.map((a) => a.action);
+
+describe('MfaLoginService — redeeming an issued recovery code (PR 4)', () => {
+  describe('the PR 4a capability gate runs BEFORE anything is consumed', () => {
+    it.each([
+      ['no header (an old build)', undefined],
+      ['mfa-verify only', ['mfa-verify']],
+    ])('ABUSE: mobile with %s, organisation requires two-factor → 409 CLIENT_UPDATE_REQUIRED; code unused, factor on, nothing revoked, no notice, one audit row', async (_l, caps) => {
+      const h = harness({ orgRequires: true, mobile: true });
+      await h.issue(CODE);
+      const res = await h.verify(CODE, caps);
+      expect(res).toMatchObject({ status: 409, body: { code: 'CLIENT_UPDATE_REQUIRED' } });
+      expect(res.body).not.toHaveProperty('twoFactorTurnedOff');
+      const db = h.db();
+      expect(db.codes[0]).toMatchObject({ usedAt: null, revokedAt: null });
+      expect(db.factorOn).toBe(true);
+      expect(db.sessionsRevoked).toBe(0);
+      expect(db.securityVersion).toBe(7);
+      expect(db.notices).toEqual([]);
+      expect(actions(db)).toEqual([AuditAction.MFA_CLIENT_UPDATE_REQUIRED]);
+      expect(db.audit[0]!.opts).toMatchObject({ targetUserId: USER, metadata: { requirement: 'enroll', during: 'issued_recovery_code', requiredCapability: 'mfa-enrol' } });
+      expect(h.challenges.consume).not.toHaveBeenCalled();
+      expect(h.authService.completeChallengedLogin).not.toHaveBeenCalled();
+      // The code still works once the app is updated.
+      expect((await h.verify(CODE, ['mfa-verify', 'mfa-enrol'])).status).toBe(200);
+    });
+
+    it('a non-web target on a web transport counts as mobile too', async () => {
+      const h = harness({ orgRequires: true, mobile: false, requestedApplicationTarget: 'venue_manager_app' });
+      await h.issue(CODE);
+      expect((await h.verify(CODE)).body).toMatchObject({ code: 'CLIENT_UPDATE_REQUIRED' });
+      expect(h.db().codes[0]!.usedAt).toBeNull();
+    });
+
+    it('an AUTH_MFA_ENFORCE_* flag alone also arms the gate (superset: enrolment could follow)', async () => {
+      const h = harness({ envFlag: true, mobile: true });
+      await h.issue(CODE);
+      expect((await h.verify(CODE)).body).toMatchObject({ code: 'CLIENT_UPDATE_REQUIRED' });
+      expect(h.db().factorOn).toBe(true);
+    });
+  });
+
+  describe('a successful redeem', () => {
+    it.each([
+      ['web, organisation requires two-factor', { orgRequires: true }, undefined, true],
+      ['web, organisation does not require it', { orgRequires: false }, undefined, false],
+      ['mobile with mfa-enrol, organisation requires it', { orgRequires: true, mobile: true }, ['mfa-verify', 'mfa-enrol'], true],
+      ['mobile without mfa-enrol, organisation does not require it (no enrolment can follow)', { orgRequires: false, mobile: true }, ['mfa-verify'], false],
+    ])('%s: factor off, every session and other code revoked, version bumped, audited, notice queued, gate re-run with twoFactorTurnedOff', async (_l, o, caps, requires) => {
+      const h = harness(o);
+      await h.issue(CODE);
+      const res = await h.verify(CODE, caps);
+      expect(res.status).toBe(200);
+      const db = h.db();
+      expect(db.codes[0]!.usedAt).not.toBeNull();
+      expect(db.factorOn).toBe(false);
+      expect(db.sessionsRevoked).toBe(1);
+      expect(db.securityVersion).toBe(8);
+      expect(db.notices).toEqual(['issued_recovery_code_used']);
+      expect(h.notices.publish).toHaveBeenCalledWith({ id: 'n-1', organisationId: ORG });
+      expect(actions(db)).toEqual([AuditAction.MFA_CHALLENGE_SUCCEEDED, AuditAction.MFA_ISSUED_RECOVERY_CODE_REDEEMED, AuditAction.MFA_DISABLED]);
+      const redeemed = db.audit.find((a) => a.action === AuditAction.MFA_ISSUED_RECOVERY_CODE_REDEEMED)!;
+      expect(redeemed.opts).toEqual({ targetUserId: USER, metadata: { issuerId: ISSUER, organisationRequiresTwoFactor: requires } });
+      expect(JSON.stringify(db.audit)).not.toContain(normaliseRecoveryCode(CODE)!);
+      expect(JSON.stringify(db.audit)).not.toContain(hashIssuedRecoveryCode(normaliseRecoveryCode(CODE)!));
+      expect(h.challenges.consume).toHaveBeenCalledWith(TOKEN);
+      expect(h.authService.completeChallengedLogin).toHaveBeenCalledWith(expect.objectContaining({ userId: USER, securityVersion: 8 }), expect.anything(), { afterFactorRemoved: true });
+    });
+
+    it('works once: the same code a second time is MFA_CODE_INVALID', async () => {
+      const h = harness();
+      await h.issue(CODE);
+      expect((await h.verify(CODE)).status).toBe(200);
+      expect(await h.verify(CODE)).toMatchObject({ status: 401, body: { code: 'MFA_CODE_INVALID' } });
+    });
+
+    it('a new issue revokes the earlier code: only the newest redeems', async () => {
+      const h = harness();
+      await h.issue(CODE);
+      await h.issue(OTHER);
+      expect(await h.verify(CODE)).toMatchObject({ status: 401, body: { code: 'MFA_CODE_INVALID' } });
+      expect(h.db().factorOn).toBe(true);
+      expect((await h.verify(OTHER)).status).toBe(200);
+    });
+
+    it('an expired code (past its hour) is MFA_CODE_INVALID and changes nothing', async () => {
+      const h = harness();
+      await h.issue(CODE, -1);
+      expect(await h.verify(CODE)).toMatchObject({ status: 401, body: { code: 'MFA_CODE_INVALID' } });
+      expect(h.db().factorOn).toBe(true);
+      expect(h.db().notices).toEqual([]);
+    });
+
+    it('a challenge lost after the redeem still says two-factor was turned off (never silent)', async () => {
+      const h = harness({ challengeLost: true });
+      await h.issue(CODE);
+      expect(await h.verify(CODE)).toMatchObject({ status: 401, body: { code: 'MFA_CHALLENGE_EXPIRED', twoFactorTurnedOff: true } });
+      expect(h.db().notices).toEqual(['issued_recovery_code_used']);
+    });
+  });
+
+  describe('#512 security review: checks that run before anything is consumed', () => {
+    const untouched = (db: Db) => {
+      expect(db.codes[0]).toMatchObject({ usedAt: null, revokedAt: null });
+      expect(db.factorOn).toBe(true);
+      expect(db.sessionsRevoked).toBe(0);
+      expect(db.notices).toEqual([]);
+    };
+
+    it('ABUSE (H1): the account security version moved since the challenge (password reset, sign-out everywhere) → 401 MFA_CHALLENGE_EXPIRED, code unused', async () => {
+      const h = harness({ orgRequires: true });
+      await h.issue(CODE);
+      h.bumpVersion();
+      expect(await h.verify(CODE)).toMatchObject({ status: 401, body: { code: 'MFA_CHALLENGE_EXPIRED' } });
+      untouched(h.db());
+      expect(h.db().securityVersion).toBe(8);
+      expect(h.authService.completeChallengedLogin).not.toHaveBeenCalled();
+    });
+
+    it.each(['suspended', 'deactivated'])('ABUSE (M1): a %s account keeps its factor and its code → 401 MFA_CHALLENGE_EXPIRED', async (status) => {
+      const h = harness({ status });
+      await h.issue(CODE);
+      expect(await h.verify(CODE)).toMatchObject({ status: 401, body: { code: 'MFA_CHALLENGE_EXPIRED' } });
+      untouched(h.db());
+    });
+
+    it('ABUSE (L1): an issuer who is no longer a platform administrator nor this organisation\'s CEO → MFA_CODE_INVALID, code unused', async () => {
+      const h = harness({ issuerAdmin: false, issuerCeo: false });
+      await h.issue(CODE);
+      expect(await h.verify(CODE)).toMatchObject({ status: 401, body: { code: 'MFA_CODE_INVALID' } });
+      untouched(h.db());
+    });
+
+    it('an issuer who is still this organisation\'s CEO keeps the code working', async () => {
+      const h = harness({ issuerAdmin: false, issuerCeo: true });
+      await h.issue(CODE);
+      expect((await h.verify(CODE)).status).toBe(200);
+      expect(h.db().factorOn).toBe(false);
+    });
+
+    it('ABUSE (L1, H76): a member who became a platform administrator after the issue → MFA_CODE_INVALID, code unused', async () => {
+      const h = harness({ targetAdmin: true });
+      await h.issue(CODE);
+      expect(await h.verify(CODE)).toMatchObject({ status: 401, body: { code: 'MFA_CODE_INVALID' } });
+      untouched(h.db());
+    });
+  });
+
+  describe('#512 security review M1: a refusal after the factor was removed still says so', () => {
+    it('a later sign-in gate refusing (e.g. organisation suspended) keeps its status and code and adds twoFactorTurnedOff', async () => {
+      const h = harness({ completeThrows: new ForbiddenException({ code: 'ORGANISATION_SUSPENDED', message: 'x' }) });
+      await h.issue(CODE);
+      expect(await h.verify(CODE)).toMatchObject({ status: 403, body: { code: 'ORGANISATION_SUSPENDED', twoFactorTurnedOff: true } });
+      expect(h.db().factorOn).toBe(false);
+      expect(h.db().notices).toEqual(['issued_recovery_code_used']);
+    });
+
+    it('the challenge store failing after the commit still answers twoFactorTurnedOff', async () => {
+      const h = harness({ challengeConsumeThrows: true });
+      await h.issue(CODE);
+      expect(await h.verify(CODE)).toMatchObject({ status: 401, body: { code: 'MFA_CHALLENGE_EXPIRED', twoFactorTurnedOff: true } });
+    });
+  });
+
+  describe('limits and the other code kinds', () => {
+    it('a wrong recovery-shaped code: MFA_CODE_INVALID, recovery bucket debited, nothing changed', async () => {
+      const h = harness();
+      await h.issue(CODE);
+      expect(await h.verify(OTHER)).toMatchObject({ status: 401, body: { code: 'MFA_CODE_INVALID' } });
+      expect(h.factors.admitRecoveryAttempt).toHaveBeenCalledWith(USER);
+      expect(h.db().codes[0]!.usedAt).toBeNull();
+      expect(actions(h.db())).toEqual([AuditAction.MFA_CHALLENGE_FAILED]);
+    });
+
+    it('a six-digit code never touches the recovery bucket or the issued codes', async () => {
+      const h = harness();
+      await h.issue(CODE);
+      expect((await h.verify('123456')).status).toBe(401);
+      expect(h.factors.admitRecoveryAttempt).not.toHaveBeenCalled();
+      expect(h.db().codes[0]!.usedAt).toBeNull();
+    });
+
+    it('the recovery bucket (5 per 15 min) refuses BEFORE any code is checked: 429 MFA_RECOVERY_RATE_LIMITED', async () => {
+      const h = harness({ recoveryLimited: true });
+      await h.issue(CODE);
+      expect(await h.verify(CODE)).toMatchObject({ status: 429, body: { code: 'MFA_RECOVERY_RATE_LIMITED' } });
+      expect(h.factors.verify).not.toHaveBeenCalled();
+      expect(h.db().codes[0]!.usedAt).toBeNull();
+      expect(h.db().factorOn).toBe(true);
+    });
+
+    it('a BACKUP code still signs in normally (factor kept), and costs a recovery attempt', async () => {
+      const h = harness({ orgRequires: true, mobile: true });
+      h.setBackup(CODE);
+      expect((await h.verify(CODE, ['mfa-verify'])).status).toBe(200);
+      expect(h.factors.admitRecoveryAttempt).toHaveBeenCalledTimes(1);
+      expect(h.db().factorOn).toBe(true);
+      expect(h.authService.completeChallengedLogin).toHaveBeenCalledWith(expect.anything(), expect.anything());
+    });
+
+    it('with the PENDING store (today) an issued-looking code is simply MFA_CODE_INVALID', async () => {
+      const h = harness({ store: new PendingIssuedRecoveryCodeStore() });
+      expect(await h.verify(CODE)).toMatchObject({ status: 401, body: { code: 'MFA_CODE_INVALID' } });
+      expect(h.db().factorOn).toBe(true);
+    });
+  });
+});

@@ -417,7 +417,7 @@ describeIfDb('wave 4 lane MFA — TOTP, recovery codes, challenge, step-up, admi
     expect((await loginWeb(ceo)).status).toBe(200);
   });
 
-  it('ABUSE: an ENFORCED role without a factor gets the enrolment-required flow (not a lockout), then cannot switch MFA off', async () => {
+  it('ABUSE: an ENFORCED role without a factor gets the enrolment-required flow (not a lockout), then turning MFA off signs the account out everywhere (H67 2a)', async () => {
     overrides.AUTH_MFA_ENFORCE_ORGANISATION_OWNER = true;
     const { organisation } = await factory.createOrganisationWithManagers(1, { permissions: 'production', workspace: true, label: 'w4c1' });
     const ceo = await factory.createCeo(organisation, { permissions: 'production' });
@@ -441,10 +441,15 @@ describeIfDb('wave 4 lane MFA — TOTP, recovery codes, challenge, step-up, admi
     const status = await http().get('/rest/v1/auth/mfa').set(bearer(done.body.accessToken));
     expect(status.body).toMatchObject({ enabled: true, enforced: true });
     const off = await http().post('/rest/v1/auth/mfa/disable').set(bearer(done.body.accessToken)).send({ currentPassword: ceo.password, code: done.body.recoveryCodes[0] });
-    expect(off.status).toBe(403);
-    expect(off.body.code).toBe('MFA_REQUIRED_BY_POLICY');
-    // The policy refusal burned nothing: the recovery code still works.
-    expect((await verify(await challenge(ceo), done.body.recoveryCodes[0])).status).toBe(200);
+    // Owner H67 (2a), like Twenty: allowed while required, and EVERY session ends, this one included.
+    expect(off.status).toBe(200);
+    expect(off.body).toEqual({ signedOut: true });
+    expect((await mfaRow(ceo.userId)).totp_enabled).toBe(false);
+    expect((await http().get('/rest/v1/auth/mfa').set(bearer(done.body.accessToken))).status).toBe(401);
+    // The next sign-in is the forced set-up again, never a password-only session.
+    const again = await loginWeb(ceo);
+    expect(again.status).toBe(409);
+    expect(again.body).toMatchObject({ code: 'SECOND_FACTOR_REQUIRED', requirement: 'enroll' });
   });
 
   // ---------------------------------------------------------------- mobile + providers

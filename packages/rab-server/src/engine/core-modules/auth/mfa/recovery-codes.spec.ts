@@ -1,4 +1,4 @@
-import { generateRecoveryCodes, hashRecoveryCode, normaliseRecoveryCode, RECOVERY_CODE_COUNT } from './recovery-codes';
+import { generateRecoveryCodes, hashIssuedRecoveryCode, hashRecoveryCode, ISSUED_RECOVERY_CODE_TTL_MS, normaliseRecoveryCode, RECOVERY_CODE_COUNT } from './recovery-codes';
 
 describe('recovery codes', () => {
   it('generates ten distinct 80-bit codes in XXXX-XXXX-XXXX-XXXX form', () => {
@@ -25,5 +25,14 @@ describe('recovery codes', () => {
     expect(a).toBe(b);
     expect(a).toMatch(/^[0-9a-f]{64}$/);
     expect(a).not.toContain('ABCD');
+  });
+
+  it('an issued recovery code hashes in its own domain (never equal to the backup-code hash of the same code)', () => {
+    const code = normaliseRecoveryCode('abcd-efgh-jkmn-pqrs')!;
+    const issued = hashIssuedRecoveryCode(code);
+    expect(issued).toMatch(/^[0-9a-f]{64}$/);
+    expect(issued).toBe(hashIssuedRecoveryCode(code));
+    expect(issued).not.toBe(hashRecoveryCode(code));
+    expect(ISSUED_RECOVERY_CODE_TTL_MS).toBe(60 * 60 * 1000);
   });
 });
