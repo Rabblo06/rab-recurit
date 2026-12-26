@@ -321,12 +321,15 @@ class _VenueSentShiftDetailState extends State<VenueSentShiftDetail> {
     final sentFuture = settle(p.loadSentShift(widget.shiftId));
     final rosterFuture = settle(p.loadRoster(widget.shiftId));
     final (nextShift, shiftError) = await sentFuture;
+    // BUG-022: a 403 clears every Venue Manager list and closes this screen.
+    if (shiftError != null && p.permissionLost(shiftError)) return;
     if (!mounted || stamp != _generation) return;
     setState(() {
       shift = nextShift;
       error = shiftError;
     });
     final (nextRoster, failure) = await rosterFuture;
+    if (failure != null && p.permissionLost(failure)) return;
     if (!mounted || stamp != _generation) return;
     setState(() {
       roster = nextRoster;

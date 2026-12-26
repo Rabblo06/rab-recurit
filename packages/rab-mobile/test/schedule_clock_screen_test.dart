@@ -45,7 +45,7 @@ DateTime clockTestNow() {
 }
 
 class _TestAttendance extends AttendanceProvider {
-  _TestAttendance(super.api);
+  _TestAttendance(super.api, {super.clock});
   @override
   DateTime? get trustedNow => serverNow;
 }
@@ -227,7 +227,13 @@ void main() {
         providers: [
           ChangeNotifierProvider(create: (_) => OffersProvider(f.api)),
           ChangeNotifierProvider<AttendanceProvider>(
-            create: (_) => _TestAttendance(f.api),
+            // M2's 10 s reuse window follows the test's fake time.
+            create: (_) => _TestAttendance(
+              f.api,
+              clock: () => Duration(
+                microseconds: tester.binding.clock.now().microsecondsSinceEpoch,
+              ),
+            ),
           ),
         ],
         child: MaterialApp(
@@ -635,7 +641,9 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('Teams'));
       await tester.pumpAndSettle();
-      expect(f.teamReads, greaterThanOrEqualTo(2));
+      // Owner M2: the Teams screen shows the team the clock screen read just
+      // now (under 10 s ago) instead of reading it again.
+      expect(f.teamReads, 1);
       expect(find.text('Test coworker'), findsOneWidget);
       await shot(tester, 'teams-overdue');
       // Phase C1: a failed refresh keeps the rows, with a non-blocking notice.

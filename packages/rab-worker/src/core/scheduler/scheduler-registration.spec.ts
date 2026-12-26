@@ -173,7 +173,7 @@ describe('idle-quiet B2: aligned fallback schedulers for the business timers', (
     // + payroll attention and staff-document expiry (B2), + the five housekeeping scans and the three enabled outbox
     // sweeps (perf step 7: the maintenance window; push and realtime are off in this plan).
     expect(report.aligned).toHaveLength(PLANNED.length + 2 + 5 + 3);
-    for (const name of ['account-invite-cleanup', 'login-handoff-cleanup', 'daily-retention', 'storage-cleanup', 'workspace-provisioning-health', 'email-dispatch']) {
+    for (const name of ['account-invite-cleanup', 'login-handoff-cleanup', 'daily-retention', 'storage-cleanup', 'workspace-setup-health', 'email-dispatch']) {
       expect([name, byName(name).next % byName(name).every]).toEqual([name, 0]);
     }
     expect(calls.add).toBe(PLANNED.length); // no boot run for a housekeeping scan or a sweep

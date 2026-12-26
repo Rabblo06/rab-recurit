@@ -230,6 +230,27 @@ class ApiClient {
   /// (and stop) when it changed, so nothing loaded under one identity is ever applied under another.
   int get sessionGeneration => _tokenGeneration;
 
+  /// Owner M2: bumped when every write (POST/PATCH/PUT) starts and again when it ends, success or not. A list read
+  /// that started before the latest bump, or while [writesInFlight] is not 0, may never be reused as "just loaded"
+  /// (`RecentRead`): the person's own action always gets a fresh read.
+  int get writeGeneration => _writeGeneration;
+  int _writeGeneration = 0;
+
+  /// Writes sent and not yet answered (or failed).
+  int get writesInFlight => _writesInFlight;
+  int _writesInFlight = 0;
+
+  Future<dynamic> _write(Future<dynamic> Function() send) async {
+    _writeGeneration++;
+    _writesInFlight++;
+    try {
+      return await send();
+    } finally {
+      _writesInFlight--;
+      _writeGeneration++;
+    }
+  }
+
   Future<String?> getAccessToken() => _storage.read(key: _accessTokenKey);
   Future<String?> getRefreshToken() => _storage.read(key: _refreshTokenKey);
 
@@ -308,7 +329,12 @@ class ApiClient {
         throw ApiTimeoutException('The download timed out. Check your connection and try again.');
       }
       if (stored.statusCode != 200) {
-        throw ApiException(stored.statusCode, 'The file could not be fetched from storage. Please try again.');
+        // The storage host's own status (an expired or refused presigned URL answers 403) is not an API permission
+        // answer: only "not found" keeps its meaning, every other storage failure is a bad gateway (502).
+        throw ApiException(
+          stored.statusCode == 404 ? 404 : 502,
+          'The file could not be fetched from storage. Please try again.',
+        );
       }
       return DownloadedFile(stored.bodyBytes, filename: _dispositionFilename(stored.headers) ?? _dispositionFilename(res.headers), mimeType: stored.headers['content-type']);
     }
@@ -332,6 +358,12 @@ class ApiClient {
   static const allowedExtraHeaders = {'Idempotency-Key'};
 
   Future<dynamic> post(
+    String path, {
+    Map<String, dynamic>? body,
+    Map<String, String>? headers,
+  }) => _write(() => _post(path, body: body, headers: headers));
+
+  Future<dynamic> _post(
     String path, {
     Map<String, dynamic>? body,
     Map<String, String>? headers,
@@ -384,9 +416,9 @@ class ApiClient {
     return _http.send(request).timeout(requestTimeout);
   }
   Future<dynamic> patch(String path, {Map<String, dynamic>? body}) =>
-      _request('PATCH', path, body: body);
+      _write(() => _request('PATCH', path, body: body));
   Future<dynamic> put(String path, {Map<String, dynamic>? body}) =>
-      _request('PUT', path, body: body);
+      _write(() => _request('PUT', path, body: body));
 
   Future<dynamic> _request(
     String method,

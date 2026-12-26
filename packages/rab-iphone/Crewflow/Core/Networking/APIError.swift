@@ -280,12 +280,17 @@ enum RetryAfter {
     }()
 
     static func seconds(from header: String?, now: Date) -> Int {
-        guard let header = header?.trimmingCharacters(in: .whitespaces), !header.isEmpty else { return 60 }
+        parse(header, now: now) ?? 60
+    }
+
+    /// Delta-seconds or an HTTP date, or nil when absent or unreadable.
+    static func parse(_ header: String?, now: Date) -> Int? {
+        guard let header = header?.trimmingCharacters(in: .whitespaces), !header.isEmpty else { return nil }
         if let seconds = Int(header) { return seconds }
         if let date = httpDate.date(from: header) {
             return max(0, Int((date.timeIntervalSince(now)).rounded(.up)))
         }
-        return 60
+        return nil
     }
 
     /// Same wording as Flutter's ApiClient 429 branch.
