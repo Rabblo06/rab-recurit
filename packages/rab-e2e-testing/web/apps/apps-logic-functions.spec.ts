@@ -194,10 +194,10 @@ test('demo-only query parameters never reach the API', async ({ page }) => {
   expect(api.requests.filter((u) => /role=|viewAs/.test(u))).toEqual([]);
 });
 
-test('Workspace AI → Tools: New Tool opens the editor in Guided mode', async ({ page }) => {
+test('Workspace AI → Tools: New tool opens the editor in Guided mode', async ({ page }) => {
   const api = await appsApi(page, { ceo: true });
   await page.goto('/settings/ai?tab=tools');
-  const link = page.getByRole('link', { name: 'New Tool' });
+  const link = page.getByRole('link', { name: 'New tool', exact: true });
   await expect(link).toHaveAttribute('href', '/settings/apps/custom/functions/new?from=ai');
   await shot(page, 'ai-tools-new-tool');
   await link.click();

@@ -265,10 +265,10 @@ describe('light and dark themes', () => {
   });
 });
 
-describe('Apps: New Tool entry on Tools', () => {
+describe('Apps: New tool entry on Tools', () => {
   it('links to the Apps function editor (Guided, from=ai) when the person holds a read tool, and writes nothing', async () => {
     renderSettings('/settings/ai?tab=tools');
-    const link = await screen.findByRole('link', { name: 'New Tool' });
+    const link = await screen.findByRole('link', { name: 'New tool' });
     expect(link).toHaveAttribute('href', '/settings/apps/custom/functions/new?from=ai');
     expect(writes()).toEqual([]);
   });
@@ -279,6 +279,34 @@ describe('Apps: New Tool entry on Tools', () => {
     install();
     renderSettings('/settings/ai?tab=tools');
     await screen.findByRole('table', { name: 'Assistant tools' });
-    expect(screen.queryByRole('link', { name: 'New Tool' })).toBeNull();
+    expect(screen.queryByRole('link', { name: 'New tool' })).toBeNull();
+  });
+  // apps-qa (b)1: `btn btn-primary` had no CSS rule anywhere, so New Tool rendered as a browser-default blue link.
+  it('uses the Apps primary button (as New function does), and every class it carries has a rule in a loaded stylesheet', async () => {
+    renderSettings('/settings/ai?tab=tools');
+    const link = await screen.findByRole('link', { name: 'New tool' });
+    expect(link).toHaveClass('cfa-primary', 'cfa-create');
+    expect(link).not.toHaveClass('btn');
+    expect(link).not.toHaveClass('btn-primary');
+    const source = readFileSync(join(__dirname, 'AiToolsTab.tsx'), 'utf8');
+    expect(source).toMatch(/^import '\.\.\/apps\/apps\.css';$/m);
+    const sheets = [join(__dirname, 'ai-settings.css'), join(__dirname, '../apps/apps.css'), join(__dirname, '../../../index.css')]
+      .map((f) => readFileSync(f, 'utf8'))
+      .join('\n');
+    const undefinedClasses = Array.from(link.classList).filter((c) => !new RegExp(`\\.${c}(?![\\w-])`).test(sheets));
+    expect(undefinedClasses).toEqual([]);
+    const apps = readFileSync(join(__dirname, '../apps/apps.css'), 'utf8');
+    expect(apps).toMatch(/\.cfa-primary \{[^}]*background: var\(--color-brand\);[^}]*color: white;/);
+    expect(apps).toMatch(/\.settings-header-actions a\.cfa-create[^{]*\{ color: white; text-decoration: none; \}/);
+  });
+  // apps-qa (b)2: at 390 px the label pushed the header's "…" button onto a second row.
+  it('on a phone the label is hidden visually but stays the link’s name, so the settings header keeps one row', async () => {
+    renderSettings('/settings/ai?tab=tools');
+    const link = await screen.findByRole('link', { name: 'New tool' });
+    expect(link.querySelector('.ai-new-tool-label')?.textContent).toBe('New tool');
+    const css = readFileSync(join(__dirname, 'ai-settings.css'), 'utf8');
+    const phone = css.match(/@media \(max-width: 600px\) \{\n  a\.ai-new-tool \{[^}]*\}\n  \.ai-new-tool-label \{([^}]*)\}\n\}/);
+    expect(phone?.[1]).toMatch(/position: absolute; width: 1px; height: 1px;.*clip: rect\(0 0 0 0\)/);
+    expect(phone?.[1]).not.toMatch(/display: none|visibility: hidden/);
   });
 });

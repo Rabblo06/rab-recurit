@@ -25,6 +25,9 @@ import AiSetCrumb from './AiSetCrumb';
 import SettingsHeaderActions from '../layout/SettingsHeaderActions';
 import { AiAppBadge, AiStepsIllustration } from './AiSkillsTab';
 import { aiSettingsApi } from './aiSettingsApi';
+// The Apps primary button (`cfa-primary cfa-create`), so New tool looks exactly like Apps → New function. Every rule in
+// apps.css is scoped to Apps classes, so loading it here changes nothing else on this page.
+import '../apps/apps.css';
 
 /** The mockup's Kind pill, from the server's `kind` (fixed text; tone is decoration, the words carry the meaning). */
 const KIND: Record<AiToolCatalogueEntryView['kind'], { pill: string; tone: 'neutral' | 'warn'; text: string; Icon: typeof IconTable }> = {
@@ -36,7 +39,7 @@ const KIND: Record<AiToolCatalogueEntryView['kind'], { pill: string; tone: 'neut
 
 /**
  * Settings → AI → Tools (TWENTY_UI_INVENTORY E1–E17; U4 settings mockup), READ-ONLY: what the assistant can use, the
- * permission each tool needs and whether YOU hold it (server-resolved). No toggles; "New Tool" only links to the Apps
+ * permission each tool needs and whether YOU hold it (server-resolved). No toggles; "New tool" only links to the Apps
  * function editor (a personal function, re-checked server-side); built-in tools stay reviewed
  * code, no delete: built-in tools can't be deleted, which the tool page says next to a disabled button. Writes exist
  * only as proposals a person approves (Phase 5). All text is server text rendered as plain text.
@@ -66,16 +69,17 @@ export default function AiToolsTab() {
   const detail = selected ? list.find((t) => t.name === selected) : undefined;
   if (selected && detail) return <AiToolDetail tool={detail} onBack={() => open(null)} />;
 
-  // New Tool opens the Apps function editor in Guided mode (a personal, owner-only function). Shown when the user holds
+  // New tool opens the Apps function editor in Guided mode (a personal, owner-only function). Shown when the user holds
   // at least one read tool's flag; the server re-checks everything on save and on every run.
   const canBuild = list.some((t) => t.kind === 'read' && t.held);
   return (
     <>
       {canBuild && (
         <SettingsHeaderActions>
-          <Link className="btn btn-primary ai-new-tool" to="/settings/apps/custom/functions/new?from=ai">
+          {/* Phones: the label is hidden visually (it stays the link's name), so the header keeps one row. */}
+          <Link className="cfa-primary cfa-create ai-new-tool" to="/settings/apps/custom/functions/new?from=ai">
             <IconPlus size={14} aria-hidden="true" />
-            New Tool
+            <span className="ai-new-tool-label">New tool</span>
           </Link>
         </SettingsHeaderActions>
       )}
