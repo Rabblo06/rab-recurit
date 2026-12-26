@@ -263,7 +263,7 @@ describe('Profile save', () => {
 describe('Profile photo', () => {
   it('3 + 13: a valid photo shows real upload progress, then "Processing…" at 100 %, and success only after the server answers', async () => {
     setup();
-    await screen.findByText('PNG, JPG or WebP · Maximum 10 MB');
+    await screen.findByText('PNG, JPG or WebP · Maximum 5 MB');
     const pending = deferred<{ data: unknown }>();
     let config: { onUploadProgress?: (e: { loaded: number; total?: number }) => void; timeout?: number } = {};
     mockApi.post.mockImplementation((_url: string, _form: FormData, c: typeof config) => {
@@ -295,34 +295,34 @@ describe('Profile photo', () => {
 
   it('4: an unsupported file type is refused before upload with the real accepted types and limit', async () => {
     setup();
-    await screen.findByText('PNG, JPG or WebP · Maximum 10 MB');
+    await screen.findByText('PNG, JPG or WebP · Maximum 5 MB');
     pick(new File(['GIF89a'], 'animation.gif', { type: 'image/gif' }));
     expect(mockApi.post).not.toHaveBeenCalled();
     expect(await screen.findByRole('alert')).toHaveTextContent(
-      "Upload failed. That file type isn't supported. Please choose a PNG, JPG or WebP image smaller than 10 MB.",
+      "Upload failed. That file type isn't supported. Please choose a PNG, JPG or WebP image smaller than 5 MB.",
     );
   });
 
-  it('5: a file over the server limit (10 MB) is refused before upload; a server 413 says the same', async () => {
+  it('5: a file over the server limit (5 MB) is refused before upload; a server 413 says the same', async () => {
     setup();
-    await screen.findByText('PNG, JPG or WebP · Maximum 10 MB');
-    pick(png('huge.png', 10 * MB + 1));
+    await screen.findByText('PNG, JPG or WebP · Maximum 5 MB');
+    pick(png('huge.png', 5 * MB + 1));
     expect(mockApi.post).not.toHaveBeenCalled();
     expect(await screen.findByRole('alert')).toHaveTextContent(
-      'Upload failed. That file is larger than 10 MB. Please choose a PNG, JPG or WebP image smaller than 10 MB.',
+      'Upload failed. That file is larger than 5 MB. Please choose a PNG, JPG or WebP image smaller than 5 MB.',
     );
     act(() => toast.dismiss());
 
-    // Exactly 10 MB passes the client check; if the server still refuses it (e.g. a lower deployment cap) the 413 is explained.
+    // Exactly 5 MB passes the client check; if the server still refuses it (e.g. a lower deployment cap) the 413 is explained.
     mockApi.post.mockRejectedValueOnce(httpError(413, { statusCode: 413, message: 'File too large', error: 'Payload Too Large' }));
-    pick(png('edge.png', 10 * MB));
+    pick(png('edge.png', 5 * MB));
     await waitFor(() => expect(mockApi.post).toHaveBeenCalledTimes(1));
-    expect(await screen.findByRole('alert')).toHaveTextContent('Upload failed. That file is larger than 10 MB.');
+    expect(await screen.findByRole('alert')).toHaveTextContent('Upload failed. That file is larger than 5 MB.');
   });
 
   it("4b: the server's own byte-sniff rejection (a renamed file) is shown as the server wrote it", async () => {
     setup();
-    await screen.findByText('PNG, JPG or WebP · Maximum 10 MB');
+    await screen.findByText('PNG, JPG or WebP · Maximum 5 MB');
     mockApi.post.mockRejectedValueOnce(
       httpError(400, { statusCode: 400, message: 'Unsupported file type. Only PNG, JPG and WEBP images are accepted.', error: 'Bad Request' }),
     );
@@ -332,7 +332,7 @@ describe('Profile photo', () => {
 
   it('6: a storage failure (5xx) and a dropped connection are explained, nothing is claimed saved, and "Try again" re-sends the file', async () => {
     setup();
-    await screen.findByText('PNG, JPG or WebP · Maximum 10 MB');
+    await screen.findByText('PNG, JPG or WebP · Maximum 5 MB');
     mockApi.post.mockRejectedValueOnce(httpError(500, NEST_500)).mockRejectedValueOnce(networkError());
     pick(png());
     const alert = await screen.findByRole('alert');
@@ -347,7 +347,7 @@ describe('Profile photo', () => {
 
   it('8b: picking a second file while one is uploading does not start a second upload', async () => {
     setup();
-    await screen.findByText('PNG, JPG or WebP · Maximum 10 MB');
+    await screen.findByText('PNG, JPG or WebP · Maximum 5 MB');
     mockApi.post.mockReturnValue(new Promise(() => {}));
     pick(png('a.png'));
     pick(png('b.png'));

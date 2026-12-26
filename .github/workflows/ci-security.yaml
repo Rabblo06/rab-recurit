@@ -55,6 +55,10 @@ jobs:
       # The previous `license-checker --production` from the root only ever looked at the private workspace root (no runtime
       # dependencies of its own) and failed on its UNLICENSED marker; it checked no third-party package. This walks the real
       # production dependency closure of every shipped workspace and checks every third-party licence (PR #19).
+      # Exact name@version exceptions (owner A8 / H56: the 4 libvips builds at 1.3.5): any other version, package or
+      # licence string must still fail the gate.
+      - name: Licence exceptions are exact (tests)
+        run: node --test tools/licence-exceptions.test.mjs
       - name: Licence allowlist (third-party production dependencies of every shipped workspace)
         run: node tools/check-licences.mjs
 

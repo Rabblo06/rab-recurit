@@ -309,6 +309,16 @@ export class VenueService {
    */
   async uploadPhoto(ctx: AuthContext, id: string, buffer: Buffer): Promise<{ photoFileId: string }> {
     this.resourceScope.assertHasWorkspace(ctx);
+    // §6e: the cheap permission / ownership checks first, in a short read-only transaction, so a caller who may not do
+    // this gets its 403/404 before any content check or decode. The write transaction below repeats them unchanged.
+    await this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
+      await this.assertCanEditVenueTx(manager, ctx);
+      const venue = await manager.findOne(Venue, { where: { id } });
+      if (!venue) throw new NotFoundException('Venue not found.');
+      await this.assertVenueOwned(manager, ctx, venue);
+    });
+    // Then validate and re-encode the image with no DB connection or row lock held.
+    const prepared = await this.fileService.prepareImageUpload(FileKind.VENUE_PHOTO, buffer, ctx.userId);
     const result = await this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
       await this.assertCanEditVenueTx(manager, ctx);
       const venue = await manager.findOne(Venue, { where: { id } });
@@ -321,7 +331,7 @@ export class VenueService {
         workspaceId: ctx.workspaceId!,
         resourceType: 'venue',
         resourceId: venue.id,
-        buffer,
+        buffer: prepared,
         createdBy: ctx.userId,
       });
       await manager.update(Venue, venue.id, { photoFileId: file.id });

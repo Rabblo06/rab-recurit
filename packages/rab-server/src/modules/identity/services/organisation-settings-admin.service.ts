@@ -101,6 +101,11 @@ export class OrganisationSettingsAdminService {
   }
 
   async uploadLogo(actor: PlatformAdminActor, organisationId: string, buffer: Buffer): Promise<OrganisationSettingsView> {
+    // §6e: the cheap permission / ownership checks first, in a short read-only transaction, so a caller who may not do
+    // this gets its 403/404 before any content check or decode. The write transaction below repeats them unchanged.
+    await this.inTarget(actor, organisationId, true, async () => undefined);
+    // Then validate and re-encode the image with no DB connection or row lock held.
+    const prepared = await this.fileService.prepareImageUpload(FileKind.ORGANISATION_LOGO, buffer, actor.userId);
     const view = await this.inTarget(actor, organisationId, true, async (manager, org, ctx) => {
       const file = await this.fileService.store(manager, {
         kind: FileKind.ORGANISATION_LOGO,
@@ -108,7 +113,7 @@ export class OrganisationSettingsAdminService {
         workspaceId: null, // organisation-level file
         resourceType: 'organisation',
         resourceId: organisationId,
-        buffer,
+        buffer: prepared,
         createdBy: actor.userId,
       });
       await manager.update(Organisation, organisationId, { logoFileId: file.id });

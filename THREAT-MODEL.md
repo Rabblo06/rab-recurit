@@ -15788,3 +15788,196 @@ Reversal:   restore the three-browser install and projects on PRs: in ci-e2e.yam
   - Guards that pass before and after: 503s keep the other lists (directory included), the poll 403 still clears, an outage on an open report keeps it open, a bottom sheet or a root dialog open at the refusal is closed, History's own reload 403 with rows on screen clears (the refresh itself succeeding), the directory-count 403 clears with `staff.view` held, and the review is read once with `review.create`.
   - `report_review_timesheet_test.dart`'s fixture now grants `review.create`, as the server requires for the review tab it exercises.
   - The reuse-window test needs the new test hook.
+
+## 2026-12-25 — §6e: every uploaded image is re-encoded before storing; location data and all other metadata are removed (owner prompt CREWFLOW_ONE_URL §6e; branch feat/s8-upload-image-reencode; server only, no migration; one changed runtime UPDATE and one new SELECT … FOR UPDATE on `core.stored_file`, sent to the owner)
+
+- **Assets:** other people's photos and the data hidden in them. A staff member's profile picture taken on a phone
+  carries the GPS position of where it was taken (often their home), the capture time, and the camera make, model and
+  serial. Organisation and workspace logos and venue photos carry the same kind of EXIF/XMP/IPTC data. Until now these
+  bytes were stored exactly as uploaded and served to everyone who can see the image (managers, colleagues, the venue).
+- **Change:** `image-reencode.ts`, called from `FileService.prepareContent` for every kind with `content: 'image'`
+  (PROFILE_IMAGE, ORGANISATION_LOGO, WORKSPACE_LOGO, VENUE_PHOTO), after the existing first-bytes check and before
+  anything is stored:
+  1. the header is read with sharp `metadata()`, which decodes no pixels. The decoder it picks must be the one the sniff
+     chose (PNG/JPEG/WebP only, so SVG/HEIF/TIFF/GIF never reach a decoder). Anything over 8000 px on a side or 40 MP is
+     refused (400) **before decoding**. libvips' own `limitInputPixels` (40 MP) is a second, independent check on the
+     decode;
+  2. decode with `failOn: 'warning'` (truncated or corrupt data is refused, never half-decoded), first frame only,
+     EXIF orientation applied to the pixels, converted to sRGB;
+  3. encode a fresh copy in the same format. sharp's default output keeps no metadata: no EXIF, GPS, XMP, IPTC, PNG text
+     or ICC profile. Bytes appended after the image (polyglots) are gone too;
+  4. only the fresh copy is stored. `size_bytes` and `sha256` are taken from it, so `readVerified` (the only read path
+     for inline images) checks the copy itself.
+- **Direct-to-S3 (`completeUpload`):** the raw object the client PUT is never made AVAILABLE. After the existing HEAD,
+  size, sniff and declared-type checks, the server re-encodes the object and writes the fresh copy to a **new
+  server-generated key**. It then CAS-flips the row (`WHERE status = 'PENDING'`) to that key with the copy's size and
+  hash, and only then deletes the raw object. This is the same idea as Twenty's pending → final promotion, re-implemented,
+  with no AGPL code. Why a new key:
+  - the presigned PUT URL stays valid until its TTL and is bound to the raw key. Replaying it can only recreate an
+    unreferenced raw object, which `storage:reconcile` reports as an orphan; it can never overwrite the clean copy;
+  - a call that loses the CAS race deletes only its own fresh copy and reflects the winner;
+  - when the raw object is already gone (a concurrent winner promoted it), the re-read takes the row lock (FOR UPDATE).
+    It therefore waits for that winner's commit and answers AVAILABLE, not a false 400.
+- **Actor → action → consequence considered:**
+  - a staff member uploads a phone photo as their avatar → colleagues and managers see the picture, never the location
+    of their home. The stored object has no EXIF/GPS (proved by parsing the JPEG's APP1/IFD0 for the GPS IFD tag);
+  - an attacker uploads a decompression bomb (a tiny file whose header claims 100,000 × 100,000 px, or 7,000 × 6,000 =
+    42 MP, or a 16-bit RGBA image whose decoded pixels exceed 160 MB) → 400 from the header check, before any pixel
+    buffer is allocated. Each input is already capped by Multer at 5 MB;
+  - an attacker floods heavy (but allowed) images to exhaust the API → the re-encode runs BEFORE any database
+    transaction opens (multipart: `FileService.prepareImageUpload` in each of the six upload services; direct upload:
+    `prepareCompletion` between two short transactions), so it holds no pool connection and no row lock. The process
+    runs at most 2 re-encodes at once, within a 400 MB memory budget (decoded bytes × 3, from measured peaks; a 40 MP
+    image runs alone). At most 4 more wait, each for at most 10 s, and one user may have at most 2 running or waiting;
+    beyond that the upload gets 503 at once, stores nothing and may be retried. libvips stops any single pipeline after
+    10 s. One libvips thread per image, no cache;
+  - an attacker uploads SVG / HTML / a script named `.png` or `.jpg`, or a PNG presented as a JPEG → refused (400) by the
+    sniff, or by the decoder-format pin. libvips would decode SVG, so the pin is what keeps SVG out, and a test proves it;
+  - an attacker crafts an image that exploits a libvips/libjpeg/libpng/libwebp parser bug → this is the residual risk of
+    decoding untrusted input at all, and the trade-off below. It is mitigated by the sniff allow-list (only three
+    formats reach libvips), the pre-decode size check, sharp's prebuilt, upstream-maintained binaries (patch updates
+    through Dependabot), and the non-root, read-only image the API runs in;
+  - a client replays its presigned PUT after completion → see "Direct-to-S3" above. The served bytes are unchanged
+    (test).
+- **Limits:** PROFILE_IMAGE, ORGANISATION_LOGO and WORKSPACE_LOGO go from 10 MB to 5 MB, in both Multer
+  (`AVATAR_MAX_BYTES`, `LOGO_MAX_BYTES`) and `FILE_KIND_RULES`. VENUE_PHOTO stays 5 MB.
+- **Not changed:** PDFs and documents, including PNG/JPEG staff-document scans, are not re-encoded. They are evidence
+  whose exact bytes are hashed, virus-scanned and verified, and the first-bytes check stays their content control.
+  Unchanged as well: random object keys, private bucket, short signed URLs (never for inline images), signed-in users
+  only, the per-kind read policies, RLS, 404-not-403, and the PENDING cap.
+- **ClamAV:** still optional and off by default. A missing `CLAMAV_HOST` in production now logs one plain warning at
+  boot ("uploaded documents are not virus-scanned …") and never refuses to start. Without it no document is ever marked
+  scanned clean (unchanged fail-closed behaviour).
+
+> **SECURITY TRADE-OFF: the API now decodes untrusted images in-process (libvips, native code).**
+> - Why: there is no way to remove metadata reliably without decoding. Byte-level EXIF strippers miss vendor blocks,
+>   XMP in odd places and polyglots, and the owner asked for a fresh copy.
+> - Stricter alternative: decode in a separate sandboxed process or container (for example a worker with no database or
+>   S3 credentials, seccomp, its own memory limit). That costs a new service, a queue hop on every avatar upload, and
+>   memory we do not have on the target box. Proposed as a later hardening step, not done here.
+> - Bound today: three formats only, size and decoded memory checked before decoding, a bounded queue (2 running within
+>   a 400 MB budget, 4 waiting for at most 10 s, then 503), a 10 s libvips timeout, no DB connection or row lock held
+>   while decoding, the API container's existing non-root/read-only/no-new-privileges posture, and patch releases of
+>   sharp/libvips through Dependabot.
+> - Also accepted: the multipart re-encode now runs before each service's in-transaction permission and ownership
+>   checks (the route's PermissionGuard still runs first). A caller who passes the guard but not the service check can
+>   make the server decode one image before getting its 404/403. The decode is bounded exactly as above, and nothing is
+>   stored. The stricter order (check, re-encode, then re-check in a second transaction) would mean restructuring all
+>   six services.
+>   **Superseded in this PR (lead decision, 2026-12-25):** the stricter order is now implemented. Staff avatar, venue photo,
+>   workspace logo and organisation logo run their existing permission and ownership checks in a short read-only tenant
+>   transaction first (no row lock), so a caller who may not do this gets its 403/404 before any content check or decode.
+>   Then the image is re-encoded with no transaction open, and the write transaction repeats the same checks unchanged.
+>   Own avatar and Venue Manager avatar already checked first. The one cost is a second short read transaction per upload.
+
+- **Security review (separate reviewer, 2026-12-25), findings and fixes in this PR:**
+  - HIGH: a flood of heavy avatar uploads held a DB pool connection (and on two paths the user row lock) per waiting
+    re-encode behind an unbounded queue, stalling logins and every other request for all tenants. Fixed: the re-encode
+    runs outside every transaction (above), and the queue is bounded with a 503 and a deadline. Proved by an
+    integration test that records, inside the re-encode, whether the request's async chain is inside a
+    `DataSource.transaction` (never, on all three paths), and by a flood test: 12 heavy uploads, some answered 503 with
+    nothing stored, while a concurrent login still completes in under 5 s;
+  - MEDIUM: peak decode memory against the 1 GB API container. Measured peaks at 40 MP were 179 MB (PNG RGBA), 361 MB
+    (JPEG CMYK) and 322 MB (WebP). Fixed with the decoded-bytes cap (160 MB, refusing 16/32-bit giants from the header)
+    and the memory-weighted queue (a 40 MP image runs alone). The owner's 8000 px / 40 MP caps are unchanged;
+  - LOW: a duplicate `/files/:id/complete` re-ran the domain hook, retiring the avatar it had just set. Fixed:
+    `completeUpload` reports `won`, and only the winning call runs the hook and the audit;
+  - LOW: the raw object was deleted before commit. Fixed: it is deleted after commit (`finishCompletion`). On rollback,
+    `abandonCompletion` deletes the fresh copy, but only after a re-read in a new transaction shows the row does not
+    reference it. Re-review (MEDIUM, fixed): that re-read takes the row lock (FOR UPDATE), so a COMMIT still in flight
+    after a client-side timeout is waited for, and the row can never end up AVAILABLE at a deleted copy (real-DB
+    regression test with a held-open winner). `FileService.completeUpload`, which runs both phases in one transaction,
+    is documented as a test/tool helper that no request path may call;
+  - Re-review (MEDIUM): one user streaming 40 MP images could keep every tenant's image uploads at 503 (fails closed;
+    the upload feature only). Fixed in the queue: at most 2 running or waiting re-encodes per user (direct uploads keyed
+    by the row's creator). The six multipart services now pass the caller's user id too, so the cap covers every
+    path, and the six image routes carry their own throttle of 10 per minute (`IMAGE_UPLOAD_THROTTLE`; it replaces the
+    global 120/min tier for these handlers; same Redis outage policy as every other non-credential route, so it fails
+    open if Redis is down). Residuals: it counts per route and per client IP, so one IP can reach 10 a minute on each of
+    the six routes (60 in all), and one office behind one NAT address shares 10 a minute per route. The direct-upload
+    completion route keeps its existing 30/min. The per-user queue cap, not the throttle, is what bounds concurrent
+    decodes;
+  - LOW: a re-encoded copy was never re-capped. Fixed: refused (400) above twice the kind's limit;
+  - Re-review LOW (pre-existing, widened by the re-encode): the Venue Manager avatar write transaction did not re-check
+    `venue_manager.create`. Fixed: it now does (`assertPermissionTx`), so a flag revoked mid-upload gets 403 and the
+    avatar is unchanged (`file-storage-security`, revoke during the re-encode);
+  - INFO: metadata test coverage was extended to PNG tEXt/iTXt/eXIf, JPEG COM/XMP/IPTC and WebP EXIF/XMP;
+  - INFO: supply chain. sharp 0.35.6 is pinned and has no install script. `@img/sharp-libvips-*` 1.3.5 is
+    LGPL-3.0-or-later (an unmodified, dynamically loaded library), so the licence allow-list needs an owner decision
+    (queued as H56; nothing here changes the allow-list). sharp's from-source build script (`install/build.js`, which
+    loads node-gyp) is replaced by a stub through a Yarn patch, so the runtime image's prune guard passes without any
+    gate change.
+
+- **Residual:**
+  - a raw direct-upload object whose delete fails after promotion stays in the private bucket until `storage:reconcile`
+    reports it. No row references it and no read path can reach it;
+  - a re-encode can be larger than the upload (a palette PNG re-encoded as truecolour can grow severalfold). It is
+    refused above twice the kind's cap;
+  - a presigned PUT replayed after promotion recreates an unreferenced raw object (at most 5 MB, one per intent, until
+    the URL's TTL). `storage:reconcile` reports it but does not delete it. An opt-in purge of orphans in client-upload
+    folders older than the PUT TTL is a follow-up;
+  - a re-encode that hits the 10 s libvips timeout is a 400 ("took too long"), so a direct upload is marked FAILED and
+    the user starts again. This fails closed; on a heavily loaded host a valid huge image could be refused;
+  - images stored before this change keep their EXIF/GPS and are still served. There is no backfill here. A one-off
+    `storage:reencode-images` command (dry-run first, the same CAS promotion per row) is a follow-up for the owner to
+    schedule;
+  - libvips (LGPL-3.0-or-later): no obligation while the image is only run as a hosted service. If the image is ever
+    given to a third party (self-hosting), the LGPL text and a pointer to the libvips source must go with it;
+  - the web client's own fast-fail check still says 10 MB for photos and logos (rab-front `shared/lib/upload.ts`,
+    another lane). The server refuses 5–10 MB with its normal size error until that copy is updated.
+- **SQL:** no migration and no DDL. Three runtime statements, generated by TypeORM, are sent to the owner verbatim in
+  the PR:
+  - the completeUpload CAS `UPDATE core.stored_file SET status, sha256, size_bytes, object_key, expires_at, updated_at
+    WHERE id = $ AND status = 'PENDING'` now also sets `size_bytes` and `object_key` (images only; other kinds keep the
+    old statement);
+  - a new `SELECT … FROM core.stored_file WHERE id = $1 LIMIT 1 FOR UPDATE` (the winner re-read);
+  - the same `SELECT … FROM core.stored_file WHERE id = $1 LIMIT 1 FOR UPDATE`, also run in its own short transaction
+    after a failed commit, to decide whether the fresh copy may be deleted.
+
+  All three run as `crewflow_app` in a tenant transaction, under the existing `stored_file_tenant` RLS policy and the
+  existing table grants. The direct-upload completion now uses two short transactions (find the PENDING row; then the
+  CAS, hook and audit) instead of one long one; the statements in them are otherwise unchanged.
+- **Tests:**
+  - `image-reencode.spec.ts`: GPS, camera and orientation removed, picture upright; P3 profile removed; trailing
+    payload dropped; PNG/JPEG/WebP round-trip; format pin; SVG/HTML/script refused; fake magic bytes and truncated
+    data refused; > 8000 px refused; crafted 42 MP and 100,000² headers refused before decoding (a control case fails
+    at decode); 16-bit RGBA over the decoded-memory cap refused from the header; every metadata carrier of all three
+    formats dropped; parallel calls complete; the queue's limits, FIFO admission, 503 when full, 503 after the wait
+    deadline, memory-budget serialisation, and slot release on failure;
+  - `file.service.reencode.spec.ts`: the stored object is the fresh copy with its own size and hash; logos and venue
+    photos too; PDFs and document scans unchanged; renamed script, HTML, SVG and fake PNG refused with nothing stored;
+    5 MB caps. completeUpload: new key, raw deleted, GPS gone, replayed PUT harmless, undecodable content FAILED with
+    the raw object removed, SVG/HTML refused, a lost race deletes only its own copy, a duplicate completion reflects
+    AVAILABLE, a missing raw object is still 400. Two-phase: a prepared upload is stored without decoding again and
+    cannot be forged or reused for another kind; a re-encode over twice the cap is refused; `prepareCompletion` takes
+    no EntityManager; the raw object is deleted only after commit; abandon deletes only an unreferenced fresh copy; only
+    the winner has `won`; a 503 leaves the row PENDING and retryable; the per-user cap and its release;
+  - `virus-scanner.spec.ts`: the boot warning appears only in production without `CLAMAV_HOST`, and never throws;
+  - integration (`file-storage-security`, `storage-cleanup-correctness`, `venue-photo`, `multipart-upload-security`):
+    real fixtures; served bytes = the stored copy ≠ the upload; GPS stripped through `/profile/avatar`; the new 5 MB
+    boundary; raw object deleted and the replayed PUT harmless through the real S3 (MinIO) path; race tests check the
+    row's current key; the re-encode runs outside any transaction (own avatar, a manager setting a staff avatar,
+    direct-upload completion, Venue Manager avatar, workspace logo, venue photo, plus a positive control proving the
+    check detects a call inside a transaction); a flood beyond the queue gets 503, stores nothing and does not stall a
+    concurrent login; two concurrent completions of one upload run the hook and the audit exactly once; a rollback
+    cleanup waits for an in-flight winning commit; a manager of another workspace uploading to a staff member gets
+    404 with nothing decoded (checks come first);
+  - `image-upload-throttle.spec.ts`: all six image upload handlers carry the 10-per-minute throttle;
+  - rab-front `upload.spec.ts`, `ProfileFeedback.spec.tsx`, `AdminFeedbackFollowUp.spec.tsx`: the client fast-fail
+    limit for photos and logos is 5 MB, matching the server.
+
+## 2026-12-26 — §6e licence gate: exact exception for the prebuilt libvips (owner answer A8 / H56, option (a); branch feat/s8-upload-image-reencode; no SQL, no runtime behaviour change)
+
+- **Surface:** `tools/check-licences.mjs` (the ci-security licence gate) and the new `tools/licence-exceptions.mjs`. The image gains `/app/THIRD-PARTY-NOTICES.md` (0444, root-owned).
+- **Change:** a package outside the global allowlist passes only through an entry keyed by exact name@version that also declares exactly the reviewed licence string. The only entries are `@img/sharp-libvips-linux-x64`, `-linux-arm64`, `-linuxmusl-x64` and `-linuxmusl-arm64`, all `@1.3.5`, all `LGPL-3.0-or-later`. The global allowlist is unchanged.
+- **Actor → action → consequence considered:**
+  - *A dependency update pulls a new libvips build (1.3.6, 1.4.0):* the gate fails again until someone reviews it and adds a new owner-dated entry.
+  - *A new dependency with LGPL or GPL arrives:* it still fails. The exception never matches by licence alone.
+  - *A listed package starts declaring another licence:* it fails.
+  - *An excepted package sits next to a real violation:* the violation is still reported, and the gate still exits 1.
+  - *The image is handed to a third party:* the notices file carries the LGPL-3.0-or-later notice, the licence text links, the libvips 8.18.8 and sharp-libvips 1.3.5 source links, and the path of the package README's per-library licence table.
+  - The image build fails if the notices file, the README or the 1.3.5 library is missing.
+- **Known limit:** the package ships no LGPL text file of its own (only its README table), so the notices file links to the GNU texts rather than embedding them. Embed them if the image is ever distributed.
+- **Not covered:** `@img/sharp-win32-x64@0.35.6` (`Apache-2.0 AND LGPL-3.0-or-later`, Windows developer installs only) still fails a local run on Windows. It is not shipped and is not on CI's Linux runners, and the owner approved only the 4 packages.
+- **SQL:** none.
+- **Tests:** `tools/licence-exceptions.test.mjs` (`node --test`, run in the constraints-and-licenses job before the gate). It checks the exact list. It runs the real script on fixture trees: the 4 builds at 1.3.5 pass and are named; 1.3.4 / 1.3.6 / 1.4.0 fail; another LGPL package fails; a changed licence fails; one excepted package does not hide a GPL package beside it.

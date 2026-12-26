@@ -1,9 +1,10 @@
 import { BadRequestException, Body, Controller, Delete, Get, Param, Patch, Post, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
+import { Throttle } from '@nestjs/throttler';
 
 import { ManagerApplication } from '../../../engine/core-modules/auth/guards/manager-application.decorator';
 import { JwtAuthGuard } from '../../../engine/core-modules/auth/guards/jwt-auth.guard';
-import { LOGO_MAX_BYTES, singleImageUploadOptions } from '../../../engine/core-modules/storage/upload-limits';
+import { IMAGE_UPLOAD_THROTTLE, LOGO_MAX_BYTES, singleImageUploadOptions } from '../../../engine/core-modules/storage/upload-limits';
 import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.interface';
 import { AuthUser } from '../../../engine/decorators/auth-user.decorator';
 import { PlatformAdminGuard } from '../../../engine/guards/platform-admin.guard';
@@ -42,6 +43,7 @@ export class AdminOrganisationSettingsController {
   }
 
   @Post('logo')
+  @Throttle(IMAGE_UPLOAD_THROTTLE)
   @UseInterceptors(FileInterceptor('file', LOGO_UPLOAD_OPTIONS))
   uploadLogo(@AuthUser() ctx: AuthContext, @Param('organisationId') organisationId: string, @UploadedFile() file?: { buffer: Buffer }) {
     if (!file) throw new BadRequestException('No file was uploaded.');

@@ -1,0 +1,53 @@
+diff --git a/install/build.js b/install/build.js
+index c0ec3f3acb914532a5e1515433fa4cd2d4920a99..ebdf3ed66d984d54b8c7842407e8b4e7eeab4e12 100644
+--- a/install/build.js
++++ b/install/build.js
+@@ -1,38 +1,17 @@
+ /*!
+   SPDX-FileCopyrightText: 2013 Lovell Fuller and others
+   SPDX-License-Identifier: Apache-2.0
+-*/
+-
+-const {
+-  useGlobalLibvips,
+-  globalLibvipsVersion,
+-  log,
+-  spawnRebuild,
+-} = require('../dist/libvips.cjs');
+ 
+-log('Building from source');
+-log('See https://sharp.pixelplumbing.com/install#building-from-source');
++  Crewflow patch: sharp's from-source build script is removed.
+ 
+-try {
+-  const addonApi = require('node-addon-api');
+-  log(`Found node-addon-api ${addonApi.version || ''}`);
+-} catch (_err) {
+-  log('Please add node-addon-api to your dependencies');
+-  process.exit(1);
+-}
+-try {
+-  const gyp = require('node-gyp');
+-  log(`Found node-gyp ${gyp().version}`);
+-} catch (_err) {
+-  log('Please add node-gyp to your dependencies');
+-  process.exit(1);
+-}
++  Upstream, `npm run build` (this file) compiles sharp against a local libvips with
++  node-gyp. Crewflow only ever uses the prebuilt @img/sharp-* binaries: nothing in
++  the repo or the image runs this script, the runtime image has no toolchain, and
++  the image's runtime-deps prune removes node-gyp. Keeping the original file would
++  leave runtime-shipped code that loads node-gyp and node-addon-api. If a source
++  build is ever needed, remove this patch.
++*/
+ 
+-if (useGlobalLibvips(log)) {
+-  log(`Found globally-installed libvips v${globalLibvipsVersion()}`);
+-}
++'use strict';
+ 
+-const status = spawnRebuild();
+-if (status !== 0) {
+-  process.exit(status);
+-}
++throw new Error('sharp (Crewflow build): building from source is disabled; use the prebuilt @img/sharp-* binaries.');

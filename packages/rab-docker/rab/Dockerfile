@@ -278,6 +278,9 @@ COPY --chmod=0555 packages/rab-docker/rab/worker-start.sh ./worker-start.sh
 # PR #125 option A: the one-shot db-setup service's entrypoint (the only app-image service with the database admin URL).
 COPY --chmod=0555 packages/rab-docker/rab/db-setup.sh ./db-setup.sh
 COPY --chmod=0555 packages/rab-docker/rab/start.sh ./start.sh
+# Owner A8 / H56: the licence notices for the packages shipped under an exact licence exception (the LGPL-3.0-or-later
+# libvips that sharp loads), with the libvips source link. Read-only, root-owned like the rest of /app.
+COPY --chmod=0444 packages/rab-docker/rab/THIRD-PARTY-NOTICES.md ./THIRD-PARTY-NOTICES.md
 # The Worker's per-instance jobs health check (compose: `env CREWFLOW_PROVISIONER_ENABLED=false node
 # /opt/crewflow-bundle/worker-bundle-health.cjs`), at the path every compose file and gate already uses. 0444 file, 0755
 # directory (set below), root-owned: code the runtime user can read but never rewrite.
@@ -312,6 +315,11 @@ RUN set -eu; \
     test "$(stat -c %a /app/db-setup.sh)" = 555; \
     test "$(stat -c %a /app/api-prestart.sh)" = 555; test "$(stat -c %a /app/worker-start.sh)" = 555; \
     test -d /app/packages/rab-shared/dist-cjs; test -d /app/packages/rab-emails/dist; \
+    test "$(stat -c %a /app/THIRD-PARTY-NOTICES.md)" = 444; grep -q 'LGPL-3.0-or-later' /app/THIRD-PARTY-NOTICES.md; \
+    grep -q 'https://github.com/libvips/libvips/tree/v8.18.8' /app/THIRD-PARTY-NOTICES.md; \
+    vips="$(ls -d /app/node_modules/@img/sharp-libvips-linuxmusl-* 2>/dev/null)"; test -n "$vips"; \
+    for d in $vips; do test -f "$d/README.md"; test -f "$d/lib/libvips-cpp.so.8.18.8"; \
+      test "$(node -p "require('$d/package.json').version")" = 1.3.5; done; \
     for f in /app/.env /app/packages/rab-worker/.env /app/packages/rab-worker/.env.provisioner /app/packages/rab-server/.env; do test ! -e "$f"; done; \
     test -z "$(find /app -path /app/node_modules -prune -o -name '.env*' -print)"; \
     suid="$(find / -xdev -type f -perm /6000 -print | head -n 20)"; \

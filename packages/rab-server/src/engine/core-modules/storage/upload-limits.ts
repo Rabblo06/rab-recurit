@@ -55,10 +55,22 @@ export function singleImageUploadOptions(maxBytes: number) {
   };
 }
 
-export const AVATAR_MAX_BYTES = 10 * 1024 * 1024;
+/**
+ * §6e: rate limit on the six image upload routes (profile avatar, staff avatar, Venue Manager avatar, workspace logo,
+ * organisation logo, venue photo). Every accepted image is decoded and re-encoded, so these routes cost far more CPU and
+ * memory than an ordinary request; the per-user queue cap in image-reencode.ts bounds concurrency, this bounds the rate.
+ * Same named tier ('default'), so for these handlers it replaces the global 120/min with 10/min. Like every @Throttle in
+ * this app it counts per route and per client IP (nest/throttler keys on controller + handler + tracker), so one IP can
+ * reach 10 a minute on each of the six routes, not 10 in total.
+ */
+export const IMAGE_UPLOAD_THROTTLE = { default: { limit: 10, ttl: 60_000 } };
+
+/** Profile picture (JPEG/PNG/WebP), re-encoded before storing (image-reencode.ts). Matches FILE_KIND_RULES.PROFILE_IMAGE (§6e: 5 MB, was 10 MB). */
+export const AVATAR_MAX_BYTES = 5 * 1024 * 1024;
 /** Provider payslip PDF. Matches FILE_KIND_RULES.PAYSLIP_PDF; FileService.validateContent re-checks the bytes (%PDF-). */
 export const PAYSLIP_MAX_BYTES = 10 * 1024 * 1024;
-export const LOGO_MAX_BYTES = 10 * 1024 * 1024;
+/** Organisation / workspace logo (JPEG/PNG/WebP), re-encoded before storing. Matches FILE_KIND_RULES.*_LOGO (§6e: 5 MB, was 10 MB). */
+export const LOGO_MAX_BYTES = 5 * 1024 * 1024;
 /** Venue profile photo (JPEG/PNG/WebP). Matches FILE_KIND_RULES.VENUE_PHOTO; FileService.validateContent re-checks the bytes. */
 export const VENUE_PHOTO_MAX_BYTES = 5 * 1024 * 1024;
 

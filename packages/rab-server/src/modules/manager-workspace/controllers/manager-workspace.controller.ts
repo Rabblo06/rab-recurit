@@ -6,7 +6,7 @@ import { Throttle } from '@nestjs/throttler';
 import { AuthUser } from '../../../engine/decorators/auth-user.decorator';
 import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.interface';
 import { JwtAuthGuard } from '../../../engine/core-modules/auth/guards/jwt-auth.guard';
-import { LOGO_MAX_BYTES, singleImageUploadOptions } from '../../../engine/core-modules/storage/upload-limits';
+import { IMAGE_UPLOAD_THROTTLE, LOGO_MAX_BYTES, singleImageUploadOptions } from '../../../engine/core-modules/storage/upload-limits';
 import { CheckSubdomainDto } from '../dto/check-subdomain.dto';
 import { CreateManagerWorkspaceDto } from '../dto/create-manager-workspace.dto';
 import { SuggestSubdomainsDto } from '../dto/suggest-subdomains.dto';
@@ -101,6 +101,7 @@ export class ManagerWorkspaceController {
   }
 
   @Post('me/logo')
+  @Throttle(IMAGE_UPLOAD_THROTTLE)
   @UseInterceptors(FileInterceptor('file', LOGO_UPLOAD_OPTIONS))
   uploadLogo(@AuthUser() ctx: AuthContext, @UploadedFile() file?: { buffer: Buffer }) {
     if (!file) throw new BadRequestException('No file was uploaded.');

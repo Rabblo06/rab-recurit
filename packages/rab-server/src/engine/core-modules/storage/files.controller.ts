@@ -120,23 +120,52 @@ export class FilesController {
     }
   }
 
-  /** Direct upload, step 2: the server re-verifies the object; the client's claim that it finished proves nothing. */
+  /**
+   * Direct upload, step 2: the server re-verifies the object; the client's claim that it finished proves nothing.
+   *
+   * §6e: the slow part (download, sniff, image re-encode, storing the clean copy) runs between two SHORT tenant
+   * transactions and holds no DB connection or row lock, so a flood of heavy images cannot exhaust the pool or block
+   * other requests (FileService.prepareCompletion / commitCompletion).
+   */
   @Post(':fileId/complete')
   @Throttle({ default: { limit: 30, ttl: 60_000 } })
   async completeUpload(@AuthUser() ctx: AuthContext, @Param('fileId') fileId: string) {
     requireUuid(fileId);
     let outcome: { fileId: string; status: string } | { rejected: string };
     try {
-      outcome = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
-        const pending = await manager.findOne(StoredFile, { where: { id: fileId, createdBy: ctx.userId, status: 'PENDING' } });
-        if (!pending) throw new NotFoundException('File not found.');
-        const result = await this.files.completeUpload(manager, pending);
-        // A rejection COMMITS (the row is now FAILED and its object gone) — the 400 is raised after the transaction.
-        if ('rejected' in result) return { rejected: result.rejected };
-        await this.registry.get(result.file.kind)?.onUploadCompleted?.(manager, ctx, result.file);
-        await this.audit.record(manager, ctx, AuditAction.FILE_UPLOADED, { entityType: 'stored_file', entityId: result.file.id, metadata: { kind: result.file.kind, sizeBytes: result.file.sizeBytes, direct: true } });
-        return { fileId: result.file.id, status: result.file.status };
-      });
+      // 1. The caller's own PENDING row (RLS + createdBy), read in a short transaction.
+      const pending = await this.tenantContext.runInTenantContext(ctx, (manager) =>
+        manager.findOne(StoredFile, { where: { id: fileId, createdBy: ctx.userId, status: 'PENDING' } }),
+      );
+      if (!pending) throw new NotFoundException('File not found.');
+      // 2. No transaction: validate the object and, for an image, store its re-encoded copy under a new key.
+      const plan = await this.files.prepareCompletion(pending);
+      // 3. A short transaction: the CAS (or FAILED claim), the domain hook and the audit row, all or nothing.
+      let committed: { fileId: string; status: string; won: boolean } | { rejected: string };
+      try {
+        committed = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
+          const result = await this.files.commitCompletion(manager, pending, plan);
+          // A rejection COMMITS (the row is now FAILED and its object gone) — the 400 is raised after the transaction.
+          if ('rejected' in result) return { rejected: result.rejected };
+          // Only the call that actually flipped the row applies the domain effect and audits it. A duplicate call
+          // reflects the winner's answer and changes nothing (re-running the hook would, e.g., retire the avatar the
+          // winner just set).
+          if (result.won) {
+            await this.registry.get(result.file.kind)?.onUploadCompleted?.(manager, ctx, result.file);
+            await this.audit.record(manager, ctx, AuditAction.FILE_UPLOADED, { entityType: 'stored_file', entityId: result.file.id, metadata: { kind: result.file.kind, sizeBytes: result.file.sizeBytes, direct: true } });
+          }
+          return { fileId: result.file.id, status: result.file.status, won: result.won };
+        });
+      } catch (error) {
+        // Rolled back (or the commit's outcome is unknown): remove the fresh copy unless the row references it.
+        await this.tenantContext
+          .runInTenantContext(ctx, (manager) => this.files.abandonCompletion(manager, pending, plan))
+          .catch(() => undefined);
+        throw error;
+      }
+      // 4. After COMMIT only: the raw upload is never referenced again.
+      if ('won' in committed && committed.won) await this.files.finishCompletion(pending, plan);
+      outcome = 'rejected' in committed ? committed : { fileId: committed.fileId, status: committed.status };
     } catch (error) {
       throw toHttp(error);
     }

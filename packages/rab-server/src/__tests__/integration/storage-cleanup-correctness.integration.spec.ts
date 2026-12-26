@@ -28,6 +28,7 @@ import { Venue } from '../../modules/venue/entities/venue.entity';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
+import { solidImage } from '../fixtures/image-fixtures';
 import { businessTables } from '../../engine/core-modules/tenant/business-tables';
 
 /**
@@ -75,12 +76,12 @@ describe('storage cleanup/reconcile correctness (LOCAL driver, no cloud infra)',
     role: string;
   };
 
-  const PNG = Buffer.concat([
-    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-    Buffer.alloc(64, 7),
-  ]);
+  // A real, decodable PNG (§6e: completeUpload now decodes and re-encodes every image, so magic bytes plus padding would
+  // be refused like any other unreadable file). Built in beforeAll.
+  let PNG: Buffer;
 
   beforeAll(async () => {
+    PNG = await solidImage('png');
     const moduleRef = await Test.createTestingModule({
       imports: [AppModule],
     }).compile();
@@ -361,8 +362,13 @@ describe('storage cleanup/reconcile correctness (LOCAL driver, no cloud infra)',
       expect('file' in result && result.file.status).toBe('AVAILABLE');
       const report = await runReconcile({ failStalePending: true });
       expect(report.actions.some((a) => a.includes(row.id))).toBe(false);
-      expect((await rowOf(row.id)).status).toBe('AVAILABLE');
-      expect(await objectExists(row.object_key)).toBe(true);
+      const final = await rowOf(row.id);
+      expect(final.status).toBe('AVAILABLE');
+      // §6e (was: the uploaded object still exists): the row now points at a NEW key holding the re-encoded copy, that
+      // object exists, and the raw uploaded object is gone.
+      expect(final.object_key).not.toBe(row.object_key);
+      expect(await objectExists(final.object_key)).toBe(true);
+      expect(await objectExists(row.object_key)).toBe(false);
     });
 
     it('7: cleanup wins (row already expired, nothing ever completes it) -> FAILED, object removed', async () => {
@@ -387,10 +393,12 @@ describe('storage cleanup/reconcile correctness (LOCAL driver, no cloud infra)',
         runReconcile({ failStalePending: true }),
       ]);
       const finalRow = await rowOf(row.id);
-      const exists = await objectExists(row.object_key);
+      // §6e: AVAILABLE means the row's CURRENT key (the re-encoded copy's new key) must exist.
+      const exists = await objectExists(finalRow.object_key);
       if (finalRow.status === 'AVAILABLE') {
         expect(exists).toBe(true); // the one forbidden combination this whole phase exists to prevent
         expect(completeResult.status).toBe('fulfilled');
+        expect(await objectExists(row.object_key)).toBe(false); // the raw upload is gone once promoted
       } else {
         expect(finalRow.status).toBe('FAILED');
       }
@@ -410,7 +418,7 @@ describe('storage cleanup/reconcile correctness (LOCAL driver, no cloud infra)',
       ];
       await Promise.allSettled(attempts);
       const finalRow = await rowOf(row.id);
-      const exists = await objectExists(row.object_key);
+      const exists = await objectExists(finalRow.object_key); // §6e: the row's current (re-encoded copy's) key
       expect(finalRow.status === 'AVAILABLE' ? exists : true).toBe(true); // AVAILABLE => object must exist
       expect(['AVAILABLE', 'FAILED'].includes(finalRow.status)).toBe(true);
     });
@@ -456,7 +464,10 @@ describe('storage cleanup/reconcile correctness (LOCAL driver, no cloud infra)',
       expect(after.sha256).toBe(
         (first as { file: { sha256: string | null } }).file.sha256,
       );
-      expect(await objectExists(row.object_key)).toBe(true); // never deleted by the loser
+      // §6e (was: the seeded object key still exists): the winner's promoted copy is never deleted by the loser, and the
+      // loser did not move the row to another key.
+      expect(after.object_key).toBe((first as { file: { objectKey: string } }).file.objectKey);
+      expect(await objectExists(after.object_key)).toBe(true); // never deleted by the loser
     });
 
     it('12: two concurrent completeUpload calls for the same row settle coherently — exactly one is the real winner, the other reflects it', async () => {
@@ -473,8 +484,52 @@ describe('storage cleanup/reconcile correctness (LOCAL driver, no cloud infra)',
       ]);
       expect('file' in a && a.file.status).toBe('AVAILABLE');
       expect('file' in b && b.file.status).toBe('AVAILABLE');
-      expect(await objectExists(row.object_key)).toBe(true);
-      expect((await rowOf(row.id)).status).toBe('AVAILABLE');
+      // §6e (was: the seeded object key still exists): both answers name the winner's key, that object exists, and the
+      // raw upload is gone (the loser deleted only its own fresh copy).
+      const final = await rowOf(row.id);
+      expect(final.status).toBe('AVAILABLE');
+      expect('file' in a && a.file.objectKey).toBe(final.object_key);
+      expect('file' in b && b.file.objectKey).toBe(final.object_key);
+      expect(await objectExists(final.object_key)).toBe(true);
+      expect(await objectExists(row.object_key)).toBe(false);
+    });
+
+    it('§6e: a rollback cleanup that runs while the winning COMMIT is still in flight waits for it, and never deletes the copy the row now references', async () => {
+      const row = await tenantContext.runInTenantContext(ctx, (m) =>
+        seedRow(m, { expiresAtSql: "now() + interval '1 hour'" }),
+      );
+      const file = asStoredFileLike(row);
+      const plan = await files.prepareCompletion(file);
+      if (plan.action !== 'flip' || !plan.freshKey) throw new Error('expected a flip to a fresh key');
+      const freshKey = plan.freshKey;
+      let casApplied!: () => void;
+      const applied = new Promise<void>((resolve) => (casApplied = resolve));
+      let releaseCommit!: () => void;
+      const held = new Promise<void>((resolve) => (releaseCommit = resolve));
+      // The winner has run its CAS but not committed yet (as when its COMMIT is still in flight after a client-side
+      // timeout): it holds the row lock.
+      const winner = tenantContext.runInTenantContext(ctx, async (m) => {
+        const result = await files.commitCompletion(m, file, plan);
+        expect('file' in result && result.won).toBe(true);
+        casApplied();
+        await held;
+      });
+      await applied;
+      let abandonSettled = false;
+      const abandon = tenantContext
+        .runInTenantContext(ctx, (m) => files.abandonCompletion(m, file, plan))
+        .then(() => {
+          abandonSettled = true;
+        });
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(abandonSettled).toBe(false); // blocked on the row lock, not deciding on a stale PENDING
+      releaseCommit();
+      await winner;
+      await abandon;
+      const final = await rowOf(row.id);
+      expect(final.status).toBe('AVAILABLE');
+      expect(final.object_key).toBe(freshKey);
+      expect(await objectExists(freshKey)).toBe(true); // AVAILABLE never points at a deleted object
     });
   });
 

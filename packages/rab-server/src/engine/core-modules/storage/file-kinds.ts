@@ -42,9 +42,9 @@ export interface FileKindRules {
 const MB = 1024 * 1024;
 
 export const FILE_KIND_RULES: Record<FileKindType, FileKindRules> = {
-  PROFILE_IMAGE: { folder: 'avatars', content: 'image', maxBytes: 10 * MB, inline: true },
-  ORGANISATION_LOGO: { folder: 'logos', content: 'image', maxBytes: 10 * MB, inline: true },
-  WORKSPACE_LOGO: { folder: 'logos', content: 'image', maxBytes: 10 * MB, inline: true },
+  PROFILE_IMAGE: { folder: 'avatars', content: 'image', maxBytes: 5 * MB, inline: true },
+  ORGANISATION_LOGO: { folder: 'logos', content: 'image', maxBytes: 5 * MB, inline: true },
+  WORKSPACE_LOGO: { folder: 'logos', content: 'image', maxBytes: 5 * MB, inline: true },
   SHIFT_ROSTER_PDF: { folder: 'reports', content: 'pdf', maxBytes: 20 * MB, inline: false },
   FINAL_TIMESHEET_PDF: { folder: 'reports', content: 'pdf', maxBytes: 20 * MB, inline: false },
   VENUE_PHOTO: { folder: 'venues', content: 'image', maxBytes: 5 * MB, inline: true },

@@ -2,8 +2,12 @@ import './helpers/use-s3-env'; // FIRST: env is frozen when AppModule is importe
 import 'reflect-metadata';
 import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
-import { DeleteObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { createHash, randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { PermissionFlag } from '@rab/shared';
+
+import sharp from 'sharp';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
 
@@ -21,6 +25,8 @@ import { createAdminDataSource } from './helpers/admin-datasource';
 import { S3_TEST } from './helpers/s3-env';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
+import { jpegHasGpsIfd, jpegWithGpsAndCamera, noisePng, pngWithMetadata, TEST_CAMERA_MAKE } from '../fixtures/image-fixtures';
+import * as reencodeModule from '../../engine/core-modules/storage/image-reencode';
 
 /**
  * FILE STORAGE — attack tests through the real API, real PostgreSQL RLS and a
@@ -33,8 +39,11 @@ import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-
  */
 const describeIf = S3_TEST.enabled ? describe : describe.skip;
 
-// Minimal but genuine images (magic bytes are what the server checks).
-const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(64, 7)]);
+// A small, real, decodable PNG carrying an embedded colour profile (§6e: every image upload is decoded and re-encoded, so
+// magic bytes alone are no longer enough, and the stored copy provably differs from the upload). Built in beforeAll.
+let PNG: Buffer;
+const sha256Of = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+const AVATAR_LIMIT = 5 * 1024 * 1024;
 const PDF = Buffer.from('%PDF-1.4\n% generated report evidence\n%%EOF\n');
 
 describeIf('file storage — security, authorization and integrity (API + RLS + S3)', () => {
@@ -79,7 +88,14 @@ describeIf('file storage — security, authorization and integrity (API + RLS + 
   const auditActions = (org: Organisation, im: TestIdentity, action: string, entityId: string) =>
     tenantContext.runInTenantContext(ctxOf(im, org), (m) => m.query(`SELECT actor_user_id FROM core.audit_log WHERE organisation_id = $1 AND action = $2 AND entity_id = $3`, [org.id, action, entityId]));
 
+  /** The object bytes stored for a file row, read straight from the bucket (not through the API under test). */
+  const storedObject = async (objectKey: string): Promise<Buffer> => {
+    const object = await sdk.send(new GetObjectCommand({ Bucket: S3_TEST.bucket, Key: objectKey }));
+    return Buffer.from(await object.Body!.transformToByteArray());
+  };
+
   beforeAll(async () => {
+    PNG = await pngWithMetadata();
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
     app = applyGlobalValidationPipe(moduleRef.createNestApplication());
     await app.init();
@@ -145,7 +161,11 @@ describeIf('file storage — security, authorization and integrity (API + RLS + 
       resourceType: 'user', resourceId: staffA.userId, buffer: PNG, filename: 'avatar.png', createdBy: staffA.userId,
     }));
     const own = await post(token.imA!, '/files/previews', {fileIds:[image.id, reportFileId, randomUUID()]}).expect(201);
-    expect(own.body.previews).toEqual({[image.id]:`data:image/png;base64,${PNG.toString('base64')}`});
+    // §6e: the preview is the STORED re-encoded copy (its own hash), never the uploaded bytes.
+    const stored = await storedObject(image.objectKey);
+    expect(sha256Of(stored)).toBe(image.sha256);
+    expect(stored.equals(PNG)).toBe(false);
+    expect(own.body.previews).toEqual({[image.id]:`data:image/png;base64,${stored.toString('base64')}`});
     expect(own.headers['cache-control']).toBe('no-store');
     for (const who of ['imA2','imB']) {
       const denied=await post(token[who]!, '/files/previews', {fileIds:[image.id]}).expect(201);
@@ -172,17 +192,20 @@ describeIf('file storage — security, authorization and integrity (API + RLS + 
   // effect of calling this endpoint repeatedly.
   describe('PERF-02 — bounded preview responses', () => {
     async function storeImage(sizeBytes: number, label: string) {
-      // A real, verifiable PNG of an exact target size: real magic bytes,
-      // padded to the requested length — `readVerified`'s SHA-256 check
-      // operates on whatever bytes are actually stored, so this is a
-      // genuine stored object, not a mocked one.
-      const buffer = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(Math.max(0, sizeBytes - 8), 7)]);
-      return tenantContext.runInTenantContext(ctxOf(imA, orgA), (m) =>
+      // A real, decodable PNG of random (incompressible) pixels whose STORED (re-encoded, §6e) size is close to the target:
+      // about 3 bytes per pixel. `readVerified`'s SHA-256 check operates on whatever bytes are actually stored, so this is
+      // a genuine stored object, not a mocked one. The stored size is asserted to stay near the target, so the size
+      // thresholds below still test what they say they test.
+      const side = Math.max(1, Math.ceil(Math.sqrt(sizeBytes / 3)));
+      const buffer = await noisePng(side, side);
+      const stored = await tenantContext.runInTenantContext(ctxOf(imA, orgA), (m) =>
         files.store(m, {
           kind: FileKind.PROFILE_IMAGE, organisationId: orgA.id, workspaceId: imA.workspaceId!,
           resourceType: 'user', resourceId: staffA.userId, buffer, filename: `${label}.png`, createdBy: staffA.userId,
         }),
       );
+      expect(Math.abs(stored.sizeBytes - sizeBytes)).toBeLessThan(sizeBytes * 0.05 + 1024);
+      return stored;
     }
 
     it('2: multiple valid previews in one batch all come back correctly, each independently verified', async () => {
@@ -205,6 +228,8 @@ describeIf('file storage — security, authorization and integrity (API + RLS + 
     });
 
     it('5/14: the aggregate byte budget is respected — later items in a batch are dropped once the running total would exceed 2 MiB, never scaling unbounded with item count', async () => {
+      // (§6e: each stored copy is asserted by storeImage to be within 5 % + 1 KiB of 190 KiB, so every one is under the
+      // 200 KiB per-item cap and twelve of them are over the 2 MiB aggregate.)
       // 12 x 190 KiB = 2,280 KiB raw, comfortably over the 2 MiB (2,048 KiB)
       // aggregate budget while each item individually stays under the
       // 200 KiB per-item cap... wait: 190 KiB > 200KiB is false, 190KiB is
@@ -415,7 +440,42 @@ describeIf('file storage — security, authorization and integrity (API + RLS + 
       expect(served.headers['x-content-type-options']).toBe('nosniff');
       expect(served.headers['content-security-policy']).toContain("default-src 'none'");
       expect(served.headers['content-disposition']).toMatch(/^inline;/);
-      expect((served.body as Buffer).equals(PNG)).toBe(true);
+      // §6e (was: the served bytes equal the upload): the served bytes are exactly the STORED re-encoded copy (the row's own
+      // hash and size), differ from the upload, and carry none of its metadata (the embedded colour profile is gone).
+      const [row] = await fileRow(handle);
+      const body = served.body as Buffer;
+      expect(sha256Of(body)).toBe(row.sha256);
+      expect(body.length).toBe(Number(row.size_bytes));
+      expect(body.equals(PNG)).toBe(false);
+      expect((await sharp(PNG).metadata()).hasProfile).toBe(true);
+      expect((await sharp(body).metadata()).hasProfile).toBe(false);
+    });
+
+    it('§6e: a phone photo\'s GPS location and camera details are stripped before storing; the stored object is the clean copy', async () => {
+      const photo = await jpegWithGpsAndCamera();
+      expect(jpegHasGpsIfd(photo)).toBe(true);
+      const res = await upload(token.staffA!, photo, 'holiday.jpg', 'image/jpeg');
+      expect(res.status).toBe(201);
+      const [row] = await fileRow(res.body.avatarKey);
+      const stored = await storedObject(row.object_key);
+      expect(jpegHasGpsIfd(stored)).toBe(false);
+      expect(stored.includes(Buffer.from(TEST_CAMERA_MAKE))).toBe(false);
+      expect((await sharp(stored).metadata()).exif).toBeUndefined();
+      expect(row.sha256).toBe(sha256Of(stored));
+      expect(Number(row.size_bytes)).toBe(stored.length);
+      expect(row.mime_type).toBe('image/jpeg');
+    });
+
+    it('§6e: SVG and a renamed shell script are refused (400), whatever name and Content-Type they arrive with', async () => {
+      const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><script>alert(1)</script></svg>');
+      expect((await upload(token.staffA!, svg, 'avatar.png', 'image/png')).status).toBe(400);
+      expect((await upload(token.staffA!, svg, 'avatar.svg', 'image/svg+xml')).status).toBe(400);
+      expect((await upload(token.staffA!, Buffer.from('#!/bin/sh\necho pwned\n'), 'avatar.jpg', 'image/jpeg')).status).toBe(400);
+    });
+
+    it('§6e: an image over 8000 px on a side is refused (400)', async () => {
+      const wide = await sharp({ create: { width: 8001, height: 1, channels: 3, background: '#000' } }).png().toBuffer();
+      expect((await upload(token.staffA!, wide, 'wide.png')).status).toBe(400);
     });
 
     it('an avatar is not visible across workspaces or organisations (404)', async () => {
@@ -434,6 +494,8 @@ describeIf('file storage — security, authorization and integrity (API + RLS + 
     it('an empty file and a file over the limit are refused', async () => {
       expect((await upload(token.staffA!, Buffer.alloc(0), 'a.png')).status).toBe(400);
       expect([400, 413]).toContain((await upload(token.staffA!, Buffer.concat([PNG, Buffer.alloc(11 * 1024 * 1024)]), 'big.png')).status);
+      // §6e: profile pictures are capped at 5 MB (was 10 MB): 6 MB is now refused too.
+      expect([400, 413]).toContain((await upload(token.staffA!, Buffer.concat([PNG, Buffer.alloc(6 * 1024 * 1024)]), 'six-mb.png')).status);
     });
 
     it('a hostile filename is neutralised: no traversal, no CR/LF header injection, display metadata only', async () => {
@@ -481,7 +543,23 @@ describeIf('file storage — security, authorization and integrity (API + RLS + 
       expect(done.status).toBe(201);
       expect(done.body.status).toBe('AVAILABLE');
       const [available] = await fileRow(res.body.fileId);
-      expect(available.sha256).toBe(createHash('sha256').update(PNG).digest('hex'));
+      // §6e (was: sha256 = hash of the uploaded bytes): the row now points at a NEW server key holding the re-encoded copy,
+      // with that copy's own hash and size; the raw uploaded object is deleted.
+      expect(available.object_key).not.toBe(pending.object_key);
+      expect(available.object_key).toContain(`/organisations/${orgA.id}/`);
+      const clean = await storedObject(available.object_key);
+      expect(available.sha256).toBe(sha256Of(clean));
+      expect(Number(available.size_bytes)).toBe(clean.length);
+      expect(available.sha256).not.toBe(sha256Of(PNG));
+      expect((await sharp(clean).metadata()).hasProfile).toBe(false);
+      expect(await files['driverFactory'].getDriver().head(pending.object_key)).toBeNull();
+
+      // A replayed presigned PUT (the URL is still inside its TTL) lands on the abandoned raw key only: the stored copy and
+      // what the API serves are unchanged.
+      expect((await fetch(res.body.uploadUrl, { method: 'PUT', body: PNG, headers: res.body.headers })).status).toBe(200);
+      const [afterReplay] = await fileRow(res.body.fileId);
+      expect(afterReplay.object_key).toBe(available.object_key);
+      expect(sha256Of(await storedObject(available.object_key))).toBe(available.sha256);
 
       const profile = await get(token.vmA1!, '/profile');
       expect(profile.body.avatarKey).toBe(res.body.fileId);
@@ -524,12 +602,184 @@ describeIf('file storage — security, authorization and integrity (API + RLS + 
     it('size and type validation: zero, oversize and non-image declarations are 400', async () => {
       expect((await intent(token.staffA!, { sizeBytes: 0 })).status).toBe(400);
       expect((await intent(token.staffA!, { sizeBytes: 11 * 1024 * 1024 })).status).toBe(400);
+      // §6e: the PROFILE_IMAGE cap is now 5 MB (was 10 MB).
+      expect((await intent(token.staffA!, { sizeBytes: 5 * 1024 * 1024 + 1 })).status).toBe(400);
       expect((await intent(token.staffA!, { contentType: 'text/html' })).status).toBe(400);
       expect((await intent(token.staffA!, { contentType: 'application/pdf' })).status).toBe(400);
     });
   });
 
   // ------------------------------------------------------------------------------------------------
+  describe('§6e the image re-encode holds no DB connection or row lock (security review HIGH-1)', () => {
+    // Every transaction in the app goes through DataSource.transaction (TenantContextService). Wrapping it marks the async
+    // chain inside a transaction; the re-encode records whether it ran inside one. Background work in the app cannot make
+    // this flaky: AsyncLocalStorage follows only the request's own async chain.
+    const inTransaction = new AsyncLocalStorage<true>();
+    let reencodes: boolean[];
+    let owners: Array<string | undefined>;
+    let duringReencode: (() => Promise<void>) | null;
+    let transactions: number;
+    const avatar = (t: string, path: string, buffer: Buffer) =>
+      http().post(`/rest/v1${path}`).set('Authorization', `Bearer ${t}`).attach('file', buffer, { filename: 'photo.png', contentType: 'image/png' });
+
+    beforeEach(() => {
+      reencodes = [];
+      owners = [];
+      duringReencode = null;
+      transactions = 0;
+      const realTransaction = dataSource.transaction.bind(dataSource) as (...args: unknown[]) => Promise<unknown>;
+      jest.spyOn(dataSource, 'transaction').mockImplementation(((...args: unknown[]) => {
+        transactions += 1;
+        const work = args[args.length - 1] as (manager: unknown) => Promise<unknown>;
+        return realTransaction(...args.slice(0, -1), (manager: unknown) => inTransaction.run(true, () => work(manager)));
+      }) as never);
+      const realReencode = reencodeModule.reencodeImage;
+      jest.spyOn(reencodeModule, 'reencodeImage').mockImplementation(async (input, mimeType, options) => {
+        reencodes.push(inTransaction.getStore() === true);
+        owners.push(options?.ownerKey);
+        const hook = duringReencode;
+        duringReencode = null;
+        if (hook) await hook(); // runs between the service's pre-check and its write transaction
+        return realReencode(input, mimeType, options);
+      });
+    });
+    afterEach(() => jest.restoreAllMocks());
+
+    const expectReencodedOutsideTransactions = () => {
+      expect(transactions).toBeGreaterThan(0); // the wrapper is on the path the services really use
+      expect(reencodes.length).toBeGreaterThan(0);
+      expect(reencodes.every((inside) => inside === false)).toBe(true);
+    };
+
+    it('positive control: a re-encode called INSIDE a tenant transaction is recorded as inside (the check can fail)', async () => {
+      await tenantContext.runInTenantContext(ctxOf(imA, orgA), () => reencodeModule.reencodeImage(PNG, 'image/png'));
+      expect(transactions).toBeGreaterThanOrEqual(1);
+      expect(reencodes).toEqual([true]);
+    });
+
+    it('own avatar (multipart): re-encoded before the transaction opens', async () => {
+      expect((await avatar(token.staffA!, '/profile/avatar', PNG)).status).toBe(201);
+      expectReencodedOutsideTransactions();
+      expect(owners).toEqual([staffA.userId]); // the per-user re-encode cap is keyed by the verified caller
+    });
+
+    it('a manager setting a staff avatar (the path that also takes the user row lock): re-encoded before the transaction', async () => {
+      expect((await avatar(token.imA!, `/staff/${staffA.profileId}/avatar`, PNG)).status).toBe(201);
+      expectReencodedOutsideTransactions();
+      expect(owners).toEqual([imA.userId]); // the caller, not the staff member whose avatar it is
+    });
+
+    it('a manager of another workspace uploading to this staff member gets 404, and nothing is decoded (checks come first)', async () => {
+      expect((await avatar(token.imA2!, `/staff/${staffA.profileId}/avatar`, PNG)).status).toBe(404);
+      expect(reencodes).toEqual([]);
+    });
+
+    it('a Venue Manager avatar: VENUE_MANAGER_CREATE revoked while the image is re-encoded → 403, the avatar is unchanged', async () => {
+      const avatarOf = async () =>
+        ((await adminDataSource.query(`SELECT avatar_file_id FROM core."user" WHERE id = $1`, [vmA1.userId])) as Array<{ avatar_file_id: string | null }>)[0]!
+          .avatar_file_id;
+      const before = await avatarOf();
+      duringReencode = async () => {
+        await adminDataSource.query(
+          `INSERT INTO core.user_permission_override (user_id, permission_id, organisation_id, effect)
+           SELECT $1, id, $2, 'revoke' FROM core.permission WHERE key = $3`,
+          [imA.userId, orgA.id, PermissionFlag.VENUE_MANAGER_CREATE],
+        );
+      };
+      try {
+        const res = await avatar(token.imA!, `/venue-managers/${vmA1.profileId}/avatar`, PNG);
+        expect(reencodes).toHaveLength(1); // the pre-check passed and the hook ran: the revoke happened mid-upload
+        expect(res.status).toBe(403); // the write transaction re-checks the flag
+        expect(await avatarOf()).toBe(before);
+      } finally {
+        await adminDataSource.query(
+          `DELETE FROM core.user_permission_override WHERE user_id = $1 AND permission_id = (SELECT id FROM core.permission WHERE key = $2)`,
+          [imA.userId, PermissionFlag.VENUE_MANAGER_CREATE],
+        );
+      }
+    });
+
+    it('a manager of another workspace uploading a photo for this workspace\'s venue gets 404, and nothing is decoded', async () => {
+      const venue = await tenantContext.runInTenantContext(ctxOf(imA, orgA), (m) =>
+        m.save(Venue, { organisationId: orgA.id, name: 'Other workspace venue', createdBy: imA.userId, workspaceId: imA.workspaceId! }),
+      );
+      expect((await avatar(token.imA2!, `/venues/${venue.id}/photo`, PNG)).status).toBe(404);
+      expect(reencodes).toEqual([]);
+    });
+
+    it('a workspace manager setting a Venue Manager avatar, the workspace logo and a venue photo: all re-encoded outside', async () => {
+      expect((await avatar(token.imA!, `/venue-managers/${vmA1.profileId}/avatar`, PNG)).status).toBe(201);
+      expect((await avatar(token.imA!, '/manager-workspaces/me/logo', PNG)).status).toBe(201);
+      const venue = await tenantContext.runInTenantContext(ctxOf(imA, orgA), (m) =>
+        m.save(Venue, { organisationId: orgA.id, name: 'Photo venue', createdBy: imA.userId, workspaceId: imA.workspaceId! }),
+      );
+      expect((await avatar(token.imA!, `/venues/${venue.id}/photo`, PNG)).status).toBe(201);
+      expect(reencodes).toHaveLength(3);
+      expectReencodedOutsideTransactions();
+      expect(owners).toEqual([imA.userId, imA.userId, imA.userId]);
+    });
+
+    it('direct upload completion: re-encoded between two short transactions, never inside one', async () => {
+      const res = await post(token.vmA1!, '/files/upload-intent', { kind: 'PROFILE_IMAGE', filename: 'direct.png', sizeBytes: PNG.length, contentType: 'image/png' });
+      expect(res.status).toBe(201);
+      expect((await fetch(res.body.uploadUrl, { method: 'PUT', body: PNG, headers: res.body.headers })).status).toBe(200);
+      transactions = 0;
+      reencodes = [];
+      const done = await post(token.vmA1!, `/files/${res.body.fileId}/complete`);
+      expect(done.status).toBe(201);
+      expectReencodedOutsideTransactions();
+      expect(owners).toEqual([vmA1.userId]); // direct uploads are keyed by the row's creator
+    });
+
+    it('a flood beyond the re-encode queue gets 503 at once, stores nothing for it, and a concurrent login is not stalled', async () => {
+      jest.restoreAllMocks(); // the real pipeline, unobserved
+      // 7999 x 5000 (40 MP) solid PNG: tiny on the wire, about 120 MB decoded (360 MB weighted), so one runs at a time
+      // within the memory budget. All twelve come from one user, so the per-user cap (2 running or waiting) refuses the
+      // rest at once; the global waiting bound is covered by the ReencodeQueue unit tests (image-reencode.spec.ts).
+      const heavy = await sharp({ create: { width: 7999, height: 5000, channels: 3, background: { r: 30, g: 90, b: 160 } } }).png().toBuffer();
+      expect(heavy.length).toBeLessThan(AVATAR_LIMIT);
+      const countRows = async () =>
+        Number((await ownerSql<Array<{ n: string }>>(`SELECT count(*) AS n FROM core.stored_file WHERE created_by = $1 AND kind = 'PROFILE_IMAGE'`, [staffA.userId]))[0]!.n);
+      const before = await countRows();
+
+      const flood = Promise.all(
+        Array.from({ length: 12 }, () => avatar(token.staffA!, '/profile/avatar', heavy).then((res) => ({ status: res.status, message: String(res.body?.message ?? '') }))),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 500)); // let the queue fill
+      const started = Date.now();
+      const login = await factory.loginRaw(staffA);
+      const loginMs = Date.now() - started;
+      const statuses = await flood;
+
+      expect(login.status).toBe(200);
+      expect(loginMs).toBeLessThan(5_000);
+      // 201 stored; 503 refused as busy; 400 only for "took too long" on a very slow runner (the libvips timeout).
+      for (const { status, message } of statuses) {
+        expect([201, 503, 400]).toContain(status);
+        if (status === 400) expect(message).toMatch(/took too long/);
+      }
+      expect(statuses.filter(({ status }) => status === 503).length).toBeGreaterThanOrEqual(1);
+      // A refused upload stored nothing: exactly one new row per accepted upload.
+      expect((await countRows()) - before).toBe(statuses.filter(({ status }) => status === 201).length);
+    }, 180_000);
+
+    it('two concurrent completions of one direct upload: both answer AVAILABLE, the hook and the audit run exactly once', async () => {
+      jest.restoreAllMocks();
+      const res = await post(token.vmA2!, '/files/upload-intent', { kind: 'PROFILE_IMAGE', filename: 'twice.png', sizeBytes: PNG.length, contentType: 'image/png' });
+      expect(res.status).toBe(201);
+      expect((await fetch(res.body.uploadUrl, { method: 'PUT', body: PNG, headers: res.body.headers })).status).toBe(200);
+      const [a, b] = await Promise.all([post(token.vmA2!, `/files/${res.body.fileId}/complete`), post(token.vmA2!, `/files/${res.body.fileId}/complete`)]);
+      // Each call either completed/reflected it (201), or found it no longer PENDING (404) or not yet promoted (400).
+      for (const r of [a, b]) expect([201, 404, 400]).toContain(r.status);
+      expect([a.status, b.status]).toContain(201);
+      expect((await auditActions(orgA, imA, 'file.uploaded', res.body.fileId)).length).toBe(1);
+      const [row] = await fileRow(res.body.fileId);
+      expect(row.status).toBe('AVAILABLE');
+      expect((await get(token.vmA2!, '/profile')).body.avatarKey).toBe(res.body.fileId); // the hook's effect stands
+      expect((await get(token.vmA2!, `/files/${res.body.fileId}`)).status).toBe(200);
+    });
+  });
+
   describe('integrity and failure of the stored evidence', () => {
     async function freshReportFile(pdf = PDF): Promise<{ id: string; key: string }> {
       return tenantContext.runInTenantContext(ctxOf(imA, orgA), async (m) => {

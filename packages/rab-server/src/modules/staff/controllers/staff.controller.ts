@@ -1,13 +1,14 @@
 import { PermissionFlag } from '@rab/shared';
 import { BadRequestException, Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, ParseUUIDPipe, Patch, Post, Query, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
+import { Throttle } from '@nestjs/throttler';
 
 import { AuthUser } from '../../../engine/decorators/auth-user.decorator';
 import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.interface';
 import { JwtAuthGuard } from '../../../engine/core-modules/auth/guards/jwt-auth.guard';
 import { RequireWorkspaceGuard } from '../../../engine/core-modules/tenant/guards/require-workspace.guard';
 import { PermissionGuard } from '../../../engine/guards/permission.guard';
-import { AVATAR_MAX_BYTES, singleImageUploadOptions } from '../../../engine/core-modules/storage/upload-limits';
+import { AVATAR_MAX_BYTES, IMAGE_UPLOAD_THROTTLE, singleImageUploadOptions } from '../../../engine/core-modules/storage/upload-limits';
 import { StepUpReauthDto } from '../../../engine/core-modules/auth/dto/step-up-reauth.dto';
 import { AddNoteDto } from '../../identity/dto/add-note.dto';
 import { ChangePendingEmailDto } from '../../identity/dto/change-pending-email.dto';
@@ -89,6 +90,7 @@ export class StaffController {
   }
 
   @Post(':id/avatar')
+  @Throttle(IMAGE_UPLOAD_THROTTLE)
   @UseGuards(PermissionGuard(PermissionFlag.STAFF_EDIT))
   @UseInterceptors(FileInterceptor('file', AVATAR_UPLOAD_OPTIONS))
   uploadAvatar(@AuthUser() ctx: AuthContext, @Param('id') id: string, @UploadedFile() file?: { buffer: Buffer }) {

@@ -1,5 +1,7 @@
 import { AddressInfo, createServer, Server, Socket } from 'node:net';
 
+import { Logger } from '@nestjs/common';
+
 import {
   ClamavVirusScanner,
   NoVirusScanner,
@@ -140,5 +142,28 @@ describe('virus scanning (pluggable; never clean without a real scan)', () => {
     expect(s.parse('OK').status).toBe('unavailable');
     expect(s.parse('stream: OK FOUND').status).toBe('infected');
     expect(s.parse('').status).toBe('unavailable');
+  });
+});
+
+describe('§6e ClamAV is optional: a plain boot warning in production when CLAMAV_HOST is unset, never a refusal', () => {
+  const envOf = (values: Record<string, unknown>) => ({ get: (k: string) => values[k] });
+  let warn: jest.SpyInstance;
+  beforeEach(() => {
+    warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+  });
+  afterEach(() => warn.mockRestore());
+
+  it('production without CLAMAV_HOST: starts (no throw), uses no scanner, and warns once naming CLAMAV_HOST', () => {
+    const scanner = new VirusScanner(envOf({ NODE_ENV: 'production', CLAMAV_HOST: undefined }) as never);
+    expect(scanner.engine).toBeNull();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0]![0])).toContain('CLAMAV_HOST is not set');
+  });
+
+  it('production WITH CLAMAV_HOST, and development or test without it: no warning', () => {
+    new VirusScanner(envOf({ NODE_ENV: 'production', CLAMAV_HOST: 'clamav', CLAMAV_PORT: 3310, CLAMAV_TIMEOUT_MS: 1000 }) as never);
+    new VirusScanner(envOf({ NODE_ENV: 'development', CLAMAV_HOST: undefined }) as never);
+    new VirusScanner(envOf({ NODE_ENV: 'test', CLAMAV_HOST: undefined }) as never);
+    expect(warn).not.toHaveBeenCalled();
   });
 });
