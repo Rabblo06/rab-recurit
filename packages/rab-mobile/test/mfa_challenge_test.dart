@@ -217,6 +217,21 @@ void main() {
       body: <String, dynamic>{'code': 'CLIENT_UPDATE_REQUIRED', 'message': 7},
       shows: 'Update Crewflow to enter your verification code',
     ),
+    (
+      name: 'a whitespace-only message falls back to the built-in line',
+      body: <String, dynamic>{'code': 'CLIENT_UPDATE_REQUIRED', 'message': '   \n\t '},
+      shows: 'Update Crewflow to enter your verification code',
+    ),
+    (
+      name: 'a 401-character message (over the 400 cap) falls back to the built-in line',
+      body: <String, dynamic>{'code': 'CLIENT_UPDATE_REQUIRED', 'message': 'U' * 401},
+      shows: 'Update Crewflow to enter your verification code',
+    ),
+    (
+      name: 'a 400-character message (at the cap) is shown',
+      body: <String, dynamic>{'code': 'CLIENT_UPDATE_REQUIRED', 'message': 'U' * 400},
+      shows: 'U' * 400,
+    ),
   ]) {
     testWidgets('CLIENT_UPDATE_REQUIRED: ${c.name}', (tester) async {
       stubSecureStorageChannel(secureStore);

@@ -503,16 +503,15 @@ class AuthProvider extends ChangeNotifier with WidgetsBindingObserver {
     try {
       _heldSession = null;
       _twoFactorTurnedOff = false;
+      final bool completed;
       try {
-        await _completeCredentialSession(map, generation);
+        completed = await _completeCredentialSession(map, generation);
       } catch (_) {
         // `/auth/me` failed: the local copy is wiped; revoke the server's.
         _revokeDiscarded(map);
         rethrow;
       }
-      if (generation != _sessionGeneration || user == null) {
-        _revokeDiscarded(map);
-      }
+      if (!completed) _revokeDiscarded(map);
     } finally {
       _loginPending = false;
     }
@@ -601,16 +600,19 @@ class AuthProvider extends ChangeNotifier with WidgetsBindingObserver {
         notifyListeners();
         return;
       }
+      final bool completed;
       try {
-        await _completeCredentialSession(map, generation);
+        completed = await _completeCredentialSession(map, generation);
       } catch (_) {
         // `/auth/me` failed (#505 review M1, Android twin): the local copy is
         // wiped; end the server's session too.
         _revokeDiscarded(map);
         rethrow;
       }
-      if (generation != _sessionGeneration || user == null) {
-        // Superseded while the account loaded: never kept, so revoked.
+      if (!completed) {
+        // Superseded while the account loaded: never kept, so revoked. Not
+        // `user == null`: after a restore into reauthRequired `user` still
+        // holds the earlier account (re-review item 4).
         _revokeDiscarded(map);
       }
     } finally {
@@ -639,11 +641,19 @@ class AuthProvider extends ChangeNotifier with WidgetsBindingObserver {
 
   /// The one place a credential sign-in (password, or password + second
   /// factor) becomes a stored session — tokens, `/auth/me`, remembered account.
-  Future<void> _completeCredentialSession(
+  ///
+  /// Returns true only once the sign-in finished. Anything short of that wipes
+  /// the stored pair unconditionally: comparing token values is not enough,
+  /// because a 401 on `/auth/me` refreshes and rewrites the pair (#505/#501
+  /// re-review item 1), and `user` can still hold an earlier account restored
+  /// into reauthRequired (item 4). No other sign-in can write tokens meanwhile:
+  /// every caller holds `_loginPending`.
+  Future<bool> _completeCredentialSession(
     Map<String, dynamic> map,
     int generation,
   ) async {
     bool tokensWritten = false;
+    bool completed = false;
     try {
       await api.storeTokens(
         map['accessToken'] as String,
@@ -653,20 +663,17 @@ class AuthProvider extends ChangeNotifier with WidgetsBindingObserver {
       final current = CurrentUser.fromJson(
         await api.get('/auth/me') as Map<String, dynamic>,
       );
-      if (generation != _sessionGeneration) return;
+      if (generation != _sessionGeneration) return false;
       user = current;
       await api.setSessionUserId(current.id);
       await _biometricStore.setRememberedAccount(current.id, current.email);
       rememberedUserId = current.id;
       rememberedEmail = current.email;
       await _afterFreshCredentialAuth();
+      completed = generation == _sessionGeneration;
+      return completed;
     } finally {
-      // Wipe only OUR tokens: a newer sign-in may have stored its own.
-      if (tokensWritten &&
-          (user == null || generation != _sessionGeneration) &&
-          await api.getAccessToken() == map['accessToken']) {
-        await api.clearTokens();
-      }
+      if (tokensWritten && !completed) await api.clearTokens();
     }
   }
 

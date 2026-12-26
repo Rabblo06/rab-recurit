@@ -1182,6 +1182,102 @@ void main() {
           expect(secureStore['rab.accessToken'], 'access-1');
         },
       );
+
+      test(
+        're-review item 1: /auth/me 401, the refresh rewrites the pair, then /auth/me 500 — nothing stored, session revoked',
+        () async {
+          stubSecureStorageChannel(secureStore);
+          var meCalls = 0;
+          var refreshes = 0;
+          final logoutBearers = <String?>[];
+          final client = MockClient((request) async {
+            final path = request.url.path;
+            if (path.endsWith('/auth/login')) return json(verifyChallenge, 409);
+            if (path.endsWith('/auth/mfa/challenge/verify')) {
+              return json({
+                'accessToken': 'access-1',
+                'refreshToken': 'refresh-1',
+                'mustResetPassword': false,
+              }, 200);
+            }
+            if (path.endsWith('/auth/refresh')) {
+              refreshes++;
+              return json({
+                'accessToken': 'access-2',
+                'refreshToken': 'refresh-2',
+              }, 200);
+            }
+            if (path.endsWith('/auth/me')) {
+              meCalls++;
+              return meCalls == 1
+                  ? json({'message': 'expired'}, 401)
+                  : json({'message': 'Internal server error'}, 500);
+            }
+            if (path.endsWith('/auth/logout')) {
+              logoutBearers.add(
+                request.headers['Authorization'] ??
+                    request.headers['authorization'],
+              );
+              return http.Response('', 204);
+            }
+            return appRoutes(path) ?? http.Response('not found', 404);
+          });
+          final auth = providerWith(client);
+          await expectLater(
+            auth.login('boss@example.test', 'pw'),
+            throwsA(isA<SecondFactorRequired>()),
+          );
+
+          await expectLater(
+            auth.verifySecondFactor('123456'),
+            throwsA(isA<ApiException>()),
+          );
+          await flush();
+
+          expect(refreshes, 1, reason: 'the pair really was rewritten');
+          expect(meCalls, 2);
+          expect(auth.isAuthenticated, isFalse);
+          expect(stored(), isFalse);
+          expect(logoutBearers, isNotEmpty);
+        },
+      );
+
+      test(
+        're-review item 4: restored into reauthRequired, a direct verify whose /auth/me fails stores nothing',
+        () async {
+          secureStore['rab.accessToken'] = 'stored-access';
+          secureStore['rab.refreshToken'] = 'stored-refresh';
+          stubSecureStorageChannel(secureStore);
+          var meCalls = 0;
+          final b = backend(
+            me: () async {
+              meCalls++;
+              // The restore's load succeeds; the new sign-in's load fails.
+              return meCalls == 1
+                  ? json(fakeUserJson(), 200)
+                  : json({'message': 'Internal server error'}, 500);
+            },
+          );
+          final auth = providerWith(b.client);
+          await auth.initialized;
+          expect(auth.phase, AuthPhase.reauthRequired);
+          expect(auth.user, isNotNull, reason: 'the earlier account is held');
+
+          await expectLater(
+            auth.login('boss@example.test', 'pw'),
+            throwsA(isA<SecondFactorRequired>()),
+          );
+          await expectLater(
+            auth.verifySecondFactor('123456'),
+            throwsA(isA<ApiException>()),
+          );
+          await flush();
+
+          expect(meCalls, 2);
+          expect(stored(), isFalse);
+          expect(b.logoutBearers, ['Bearer access-1']);
+        },
+      );
     },
   );
 }
