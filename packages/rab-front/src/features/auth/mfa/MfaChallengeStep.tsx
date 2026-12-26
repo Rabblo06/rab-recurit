@@ -23,7 +23,17 @@ import type { AcsIconName } from './ui/icons';
 export interface SignedInBody {
   mustResetPassword: boolean;
   sessionExpiresAt?: string;
+  /** An issued recovery code was redeemed: the server turned the account's two-factor off (tw-be contract §7.4b). */
+  twoFactorTurnedOff?: boolean;
 }
+
+/** tw-be contract §7.4b: two-factor is never removed silently. The server also emails the member. */
+const TURNED_OFF_LINE =
+  'Two-factor authentication was turned off for your account. Set it up again in Settings → Security.';
+/** The same line on the 409 `enroll` after a redeemed code, where setup follows straight away. */
+const TURNED_OFF_SETUP_NOW_LINE =
+  'Two-factor authentication was turned off for your account. Your organisation requires it, so set it up again now to finish signing in.';
+const TURNED_OFF_DESCRIPTION_ID = 'mfa-turned-off-description';
 
 type View =
   | { kind: 'code' }
@@ -36,7 +46,9 @@ type View =
   /** `afterReset`: an issued recovery code just removed the old authenticator and the organisation requires a new one. */
   | { kind: 'enrol-intro'; afterReset?: boolean }
   | { kind: 'enrol-scan'; material: EnrolmentMaterial }
-  | { kind: 'enrol-codes'; codes: string[]; body: SignedInBody };
+  | { kind: 'enrol-codes'; codes: string[]; body: SignedInBody }
+  /** Signed in with an issued recovery code; two-factor is now off. Said before the sign-in finishes, never skipped. */
+  | { kind: 'turned-off'; body: SignedInBody };
 
 /** An inline problem on a still-usable view: a wrong code (with the server's own attempt count) or anything else. */
 type InlineError =
@@ -140,6 +152,9 @@ export default function MfaChallengeStep({
     const trimmed =
       view.kind === 'recovery' ? normalizeRecoveryCode(value) : value.trim();
     if (busyRef.current || !trimmed) return;
+    // A recovery code is exactly 16 characters once spaces and dashes are gone; anything else is never sent.
+    if (view.kind === 'recovery' && trimmed.length !== RECOVERY_CODE_LENGTH)
+      return;
     setBusyBoth(true);
     setError(null);
     let data: SignedInBody;
@@ -168,12 +183,19 @@ export default function MfaChallengeStep({
       return;
     }
     setChecking(false);
+    if (data?.twoFactorTurnedOff === true) {
+      // The session is set, but the member is told first that their two-factor is gone; "Continue" finishes.
+      setCode('');
+      setView({ kind: 'turned-off', body: data });
+      setBusyBoth(false);
+      return;
+    }
     // Still busy: the button stays "Verifying…" until the sign-in has finished (or failed). No second submit.
     await finish(data);
   }
 
-  /** "Continue" after the recovery codes: the enrolment already signed in server-side; finish exactly once. */
-  async function continueAfterCodes(body: SignedInBody): Promise<void> {
+  /** "Continue" after the recovery codes or the turned-off notice: already signed in server-side; finish exactly once. */
+  async function continueSignedIn(body: SignedInBody): Promise<void> {
     if (busyRef.current) return;
     setBusyBoth(true);
     await finish(body);
@@ -320,11 +342,7 @@ export default function MfaChallengeStep({
         />
         {view.afterReset && (
           <div className="acs-stack">
-            <Notice>
-              Your recovery code removed your old authenticator. Your
-              organisation requires two-factor authentication, so set up a new
-              one to finish signing in.
-            </Notice>
+            <Notice>{TURNED_OFF_SETUP_NOW_LINE}</Notice>
           </div>
         )}
         {error && <div className="acs-stack">{errorNotice(false)}</div>}
@@ -398,6 +416,32 @@ export default function MfaChallengeStep({
     );
   }
 
+  if (view.kind === 'turned-off') {
+    return (
+      <>
+        <Head
+          icon="shield"
+          title="Two-factor authentication is off"
+          description={TURNED_OFF_LINE}
+          descriptionId={TURNED_OFF_DESCRIPTION_ID}
+        />
+        <div className="acs-auth-actions">
+          <button
+            type="button"
+            className="acs-btn acs-btn--primary"
+            autoFocus
+            aria-describedby={TURNED_OFF_DESCRIPTION_ID}
+            disabled={busy}
+            aria-busy={busy || undefined}
+            onClick={() => void continueSignedIn(view.body)}
+          >
+            {busy ? 'Signing in…' : 'Continue'}
+          </button>
+        </div>
+      </>
+    );
+  }
+
   if (view.kind === 'enrol-codes') {
     return (
       <>
@@ -423,7 +467,7 @@ export default function MfaChallengeStep({
             className="acs-btn acs-btn--primary"
             disabled={!saved || busy}
             aria-busy={busy || undefined}
-            onClick={() => void continueAfterCodes(view.body)}
+            onClick={() => void continueSignedIn(view.body)}
           >
             {busy ? 'Signing in…' : 'Continue'}
           </button>
@@ -504,7 +548,7 @@ export default function MfaChallengeStep({
             disabled={
               busy ||
               (recovery
-                ? normalizeRecoveryCode(code).length < RECOVERY_CODE_LENGTH
+                ? normalizeRecoveryCode(code).length !== RECOVERY_CODE_LENGTH
                 : code.length < OTP_LENGTH)
             }
             aria-busy={busy || undefined}

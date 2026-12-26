@@ -475,6 +475,88 @@ describe('tw-be contract follow-ups (Twenty parity, 2026-12-26)', () => {
     );
   });
 
+  it('review L4: 17 characters keep the button disabled, and even a forced submit sends nothing', async () => {
+    mount();
+    useRecovery();
+    typeRecovery('ABCD-EFGH-JKMN-PQRS-T'); // 17 characters once the dashes are gone
+    expect(verifyButton()).toBeDisabled();
+    fireEvent.submit(verifyButton().closest('form') as HTMLFormElement);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(post).not.toHaveBeenCalled();
+    typeRecovery('ABCD-EFGH-JKMN-PQRS'); // exactly 16
+    expect(verifyButton()).toBeEnabled();
+  });
+
+  it('7.4b: a 200 with twoFactorTurnedOff says so before the sign-in finishes; Continue finishes once', async () => {
+    const onSignedIn = jest.fn();
+    mount({ onSignedIn });
+    useRecovery();
+    post.mockResolvedValueOnce({
+      data: { mustResetPassword: false, twoFactorTurnedOff: true },
+    });
+    typeRecovery('ISSU-EDCO-DE00-0003');
+    fireEvent.click(verifyButton());
+
+    expect(
+      await screen.findByRole('heading', {
+        level: 1,
+        name: 'Two-factor authentication is off',
+      }),
+    ).toBeInTheDocument();
+    const turnedOff =
+      'Two-factor authentication was turned off for your account. Set it up again in Settings → Security.';
+    expect(screen.getByText(turnedOff)).toBeInTheDocument();
+    const next = screen.getByRole('button', { name: 'Continue' });
+    expect(next).toHaveFocus();
+    expect(next).toHaveAccessibleDescription(turnedOff);
+    expect(onSignedIn).not.toHaveBeenCalled();
+
+    fireEvent.click(next);
+    fireEvent.click(next);
+    await waitFor(() =>
+      expect(onSignedIn).toHaveBeenCalledWith({
+        mustResetPassword: false,
+        twoFactorTurnedOff: true,
+      }),
+    );
+    expect(onSignedIn).toHaveBeenCalledTimes(1);
+    expect(post).toHaveBeenCalledTimes(1);
+  });
+
+  it('7.4b: a 200 without twoFactorTurnedOff finishes straight away, with no notice', async () => {
+    const onSignedIn = jest.fn();
+    mount({ onSignedIn });
+    useRecovery();
+    post.mockResolvedValueOnce({ data: { mustResetPassword: false } });
+    typeRecovery('AAAA-BBBB-CCCC-DDDD');
+    fireEvent.click(verifyButton());
+    await waitFor(() =>
+      expect(onSignedIn).toHaveBeenCalledWith({ mustResetPassword: false }),
+    );
+    expect(
+      screen.queryByText(/Two-factor authentication was turned off/),
+    ).toBeNull();
+  });
+
+  it('7.4b: if finishing fails after the notice, the user is sent back to sign in, never retried', async () => {
+    const onSignedIn = jest.fn().mockRejectedValueOnce(new Error('me failed'));
+    mount({ onSignedIn });
+    useRecovery();
+    post.mockResolvedValueOnce({
+      data: { mustResetPassword: false, twoFactorTurnedOff: true },
+    });
+    typeRecovery('ISSU-EDCO-DE00-0004');
+    fireEvent.click(verifyButton());
+    fireEvent.click(await screen.findByRole('button', { name: 'Continue' }));
+    expect(
+      await screen.findByRole('heading', {
+        level: 1,
+        name: 'We couldn’t finish signing you in',
+      }),
+    ).toBeInTheDocument();
+    expect(post).toHaveBeenCalledTimes(1);
+  });
+
   it('C2: a recovery code that was already used gets the same answer as a wrong one', async () => {
     mount();
     useRecovery();
@@ -530,6 +612,7 @@ describe('tw-be contract follow-ups (Twenty parity, 2026-12-26)', () => {
         requirement: 'enroll',
         challengeToken: fresh,
         challengeExpiresAt: '2026-12-26T12:05:00.000Z',
+        twoFactorTurnedOff: true,
       }),
     );
     typeRecovery('ISSU-EDCO-DE00-0001');
@@ -542,7 +625,9 @@ describe('tw-be contract follow-ups (Twenty parity, 2026-12-26)', () => {
       }),
     ).toBeInTheDocument();
     expect(
-      screen.getByText(/Your recovery code removed your old authenticator/),
+      screen.getByText(
+        'Two-factor authentication was turned off for your account. Your organisation requires it, so set it up again now to finish signing in.',
+      ),
     ).toBeInTheDocument();
     expect(onSignedIn).not.toHaveBeenCalled();
 
