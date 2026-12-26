@@ -18,7 +18,7 @@ import { withCutoverInactive } from './helpers/hws-fixtures';
  *
  *  §1 MFA: guard trigger (runtime role cannot write/rewind MFA state), atomic replay protection incl. a real concurrent race,
  *     recovery codes single-use + never readable, cross-tenant / no-context refusals, envelope CHECK on the secret.
- *  §2 Login handoff: single use (incl. concurrent consume), ≤ 60 s, audience-bound, invalidated by session revoke /
+ *  §2 Login handoff: single use (incl. concurrent consume), ≤ 15 min (60 s before TW-9), audience-bound, invalidated by session revoke /
  *     security_version / rename / suspension, no table privilege, policy returns zero rows with no context.
  *  §3 Archive: pair + draft-only CHECKs, restore never conflicts, never on money/attendance/audit tables, core + workspace.
  *  §4 Search: accent-insensitive FTS + trigram, GIN usable, cross-tenant 0, email never matches.
@@ -397,12 +397,13 @@ describeIfDb('waves 4+5 lane DB5 schema contract', () => {
       expect(results.filter((r) => r.length === 1).length).toBe(1);
     });
 
-    it('lifetime ≤ 60 s (TTL clamped, table CHECK), expiry refuses', async () => {
+    it('lifetime ≤ 15 minutes since TW-9 / owner H65 (TTL clamped, table CHECK), expiry refuses', async () => {
       const t = hex64();
       const [row] = await create(session, t, 3600);
       const life = (await admin.query('SELECT expires_at - created_at AS d FROM core.login_handoff WHERE id = $1', [row.handoff_id])).rows[0].d;
-      expect(life.minutes ?? 0).toBe(1);
-      expect(await sqlstateOf(admin.query(`UPDATE core.login_handoff SET expires_at = created_at + interval '61 seconds' WHERE id = $1`, [row.handoff_id]))).toBe('23514');
+      expect(life.minutes ?? 0).toBe(15);
+      expect(life.hours ?? 0).toBe(0);
+      expect(await sqlstateOf(admin.query(`UPDATE core.login_handoff SET expires_at = created_at + interval '901 seconds' WHERE id = $1`, [row.handoff_id]))).toBe('23514');
       const short = hex64();
       await create(session, short, 1);
       await new Promise((r) => setTimeout(r, 1500));
