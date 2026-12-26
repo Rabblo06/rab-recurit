@@ -15788,3 +15788,80 @@ Reversal:   restore the three-browser install and projects on PRs: in ci-e2e.yam
   - Guards that pass before and after: 503s keep the other lists (directory included), the poll 403 still clears, an outage on an open report keeps it open, a bottom sheet or a root dialog open at the refusal is closed, History's own reload 403 with rows on screen clears (the refresh itself succeeding), the directory-count 403 clears with `staff.view` held, and the review is read once with `review.create`.
   - `report_review_timesheet_test.dart`'s fixture now grants `review.create`, as the server requires for the review tab it exercises.
   - The reuse-window test needs the new test hook.
+
+## 2026-12-26 — Sign-in limits like Twenty: (email, IP) 10, IP 50, email 100 per 15 minutes; refund on success; refill on reset (ADMIN-SIGNIN-LIKE-TWENTY.md row 6; owner decision 2026-12-26; lane tw-be PR 3; no SQL)
+
+- **What changed** (`auth/services/login-attempt-limiter.service.ts`, `rate-limit/token-bucket.ts`, `AuthService.resetPassword`):
+  - The password sign-in limiter now has Twenty's three buckets, each refilling over 15 minutes: per (email, client IP)
+    **10** (was 5), per client IP across all emails **50** (new), per email across all IPs **100** (was 50). Twenty:
+    `auth/utils/build-password-sign-in-rate-limit-buckets.util.ts`, `auth/services/password-sign-in-throttler.service.ts`.
+  - The 30-per-day (email, IP) tier (`AUTH_LOGIN_EMAIL_IP_DAILY_LIMIT`) is removed. A leftover value in an environment is
+    ignored (unknown keys are not validated); `recordSuccess` also deletes any old daily counter for the pair.
+  - A fully successful sign-in (session issued) refunds the one token it spent to the IP bucket and, when it was charged,
+    the account bucket (Twenty refunds after `attemptSignIn`). The (email, IP) bucket is still cleared, as before.
+  - A committed password reset refills the email's account-wide bucket and the resetting address's (email, IP) bucket
+    (Twenty `auth.resolver.ts:1395` → `refillEmailBuckets`). It runs after the transaction, so a refused or rolled-back
+    reset refills nothing.
+  - Keys: the email is normalised Twenty's way for the limiter only (lower-case, diacritics stripped; we also trim and use
+    NFKD, which folds slightly more); an IPv6 client counts by its /64, an IPv4-mapped address as its IPv4 address.
+  - `token-bucket.ts`: a negative cost is a refund, capped at capacity. Every existing caller uses positive costs, for
+    which the cap is a no-op.
+- **Unchanged:** the limiter still runs before any account lookup (`AuthService.login`, `:192-199`), so unknown and real
+  emails are limited identically; deny-all atomic EVAL (a refused attempt writes nothing); fail closed with 503
+  `RATE_LIMIT_UNAVAILABLE` on any Redis error; no refund or clearing after a refusal that follows a correct password
+  (password sign-in disabled, second factor pending, application denied); the route throttles (5/min per IP); the MFA
+  code bucket and the admin MFA-reset bucket; the one bypass switch (never in production). No new Redis client, module,
+  ACL or config: the same auth-cache client and the same script.
+- **Five layers:** this is a pre-auth control with no tenant data and no SQL. It is enforced in the service (layer 2),
+  which every transport reaches; the guard-level route throttle stays as a second, coarser layer.
+
+```
+SECURITY TRADE-OFF
+Decision:   Looser password sign-in limits, Twenty's: (email, IP) 5 → 10 per 15 min with the 30-per-day tier removed;
+            account-wide 50 → 100 per 15 min; a new per-IP limit of 50 across all emails; refund on success; refill on
+            password reset. (ADMIN-SIGNIN-LIKE-TWENTY.md §4 item 6.)
+Reason:     Owner decision 2026-12-26: sign-in behaves like Twenty.
+Risk:       More password guesses per account per window. One address can now try 10 per 15 min against one account
+            (about 960 a day, was at most 30 a day); a distributed attack can try 100 per 15 min against one account
+            from addresses that never signed in to it (about 9,600 a day, was about 4,800). A password-spraying address
+            is newly capped at 50 attempts per 15 min across all accounts (it had no cross-account cap before).
+Mitigation: argon2id on every attempt; the password strength rules and common-password list; optional TOTP second
+            factor (still challenged after a correct password, with its own per-user bucket); the per-IP cap; the
+            route throttle (5/min per IP); 429 with Retry-After and no account lookup before the limiter; login_history
+            and the audit log; Redis down → 503, never unlimited.
+Reversal:   set AUTH_LOGIN_EMAIL_IP_BURST=5 and AUTH_LOGIN_ACCOUNT_BURST=50 (env only). Restoring the daily tier needs a
+            code change (re-add the bucket in admit()).
+```
+
+```
+SECURITY TRADE-OFF
+Decision:   Keep the known-address exemption from the account-wide bucket: an (email, IP) pair that signed in
+            successfully in the last AUTH_LOGIN_KNOWN_IP_TTL_DAYS (30) is not charged the account-wide bucket.
+            Twenty has no such exemption. Deliberate difference, lead decision 2026-12-26.
+Reason:     Without it, a distributed attack that spends the account-wide bucket also locks the real owner out of the
+            device and network they already use, for as long as the attack lasts.
+Risk:       None for guessing: an address becomes "known" for an account only after a correct password AND a full
+            sign-in from it, so an attacker's address is never known for someone else's account. The (email, IP) and
+            per-IP buckets still apply to known addresses. Residual: an attacker behind the SAME public address as the
+            owner (shared NAT, office or cafe network; an IPv6 /64) is not charged the account bucket from it, but is
+            still held to 10 per 15 min by the (email, IP) bucket and 50 by the per-IP bucket.
+Mitigation: the exemption reveals nothing to an attacker (it changes only which bucket the owner's own address is
+            charged), and an unknown email can never have a known address, so unknown and real emails stay
+            indistinguishable (denial test below).
+Reversal:   drop the `known` check in admit() so the account bucket is always charged (Twenty exactly).
+```
+
+- **SQL:** none.
+- **Tests:**
+  - `login-attempt-limiter.service.spec.ts` (new, unit): the defaults read from `EnvironmentVariables` (10/50/100 per
+    900 s, no daily key); the three buckets in one script call; a known pair skips only the account bucket; unknown vs
+    real email charged identically, with no account lookup; the 429 body is the same for every bucket; fail-closed 503 on
+    the known-pair check, the script, or a malformed reply; refund specs (cost −1) for unknown and known pairs; the reset
+    refill keys; best-effort refund/refill never throws; the bypass switch; the email and IPv6 /64 normalisation.
+  - `login-attempt-limiter.integration.spec.ts` (real Redis, scaled sizes 3/8/6): each bucket's edge (N allowed, N+1
+    429); the daily tier is gone; IPv6 hosts in one /64 share the IP bucket and a neighbouring /64 does not; the IP and
+    account refunds on success; reset refills (and a refused reset does not); the identical-sequence denial test (real vs
+    unknown email: same statuses, codes, messages and retryAfter at the (email, IP) and account edges); the refund cap
+    in the Lua script; Redis down → 503; plus the existing lockout, concurrency, anti-oracle and HTTP cases.
+  - `auth.service.single-connection.spec.ts`: the refill runs once, after the reset transaction, with the email and IP;
+    a refused reset refills nothing. `env.validation.spec.ts`: the new defaults and validation.

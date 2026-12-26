@@ -1362,6 +1362,9 @@ export class EnvironmentVariables {
    * invitation limits). Every bucket refills continuously over its window, so a limit SLOWS attempts
    * down; it never hard-locks an account. Redis unavailable ⇒ sign-in fails closed with 503.
    *
+   * Defaults are Twenty's (owner decision 2026-12-26, ADMIN-SIGNIN-LIKE-TWENTY.md row 6): email + IP 10, IP 50,
+   * email 100, each per 15 minutes. The 30-per-day email + IP tier (AUTH_LOGIN_EMAIL_IP_DAILY_LIMIT) was removed.
+   *
    * Per (normalised email, client IP) — the attacker's own address is slowed, the real user elsewhere
    * is not: a burst of AUTH_LOGIN_EMAIL_IP_BURST attempts, then one more per (window / burst).
    */
@@ -1369,7 +1372,7 @@ export class EnvironmentVariables {
   @Type(() => Number)
   @IsInt()
   @Min(1)
-  AUTH_LOGIN_EMAIL_IP_BURST: number = 5;
+  AUTH_LOGIN_EMAIL_IP_BURST: number = 10;
 
   @IsOptional()
   @Type(() => Number)
@@ -1377,12 +1380,22 @@ export class EnvironmentVariables {
   @Min(1)
   AUTH_LOGIN_EMAIL_IP_WINDOW_SECONDS: number = 900;
 
-  /** Second, slower per-(email, IP) tier: at most this many attempts per 24 hours (progressive slow-down after the burst tier). */
+  /**
+   * Per client IP across ALL emails (one address spraying many accounts): a burst of AUTH_LOGIN_IP_BURST, refilling over
+   * AUTH_LOGIN_IP_WINDOW_SECONDS. IPv6 counts by /64. A successful sign-in refunds its token, so an office NAT with many
+   * people signing in successfully is not slowed by them.
+   */
   @IsOptional()
   @Type(() => Number)
   @IsInt()
   @Min(1)
-  AUTH_LOGIN_EMAIL_IP_DAILY_LIMIT: number = 30;
+  AUTH_LOGIN_IP_BURST: number = 50;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  AUTH_LOGIN_IP_WINDOW_SECONDS: number = 900;
 
   /**
    * Account-wide ceiling across ALL client IPs (distributed guessing). Applies only to addresses that
@@ -1394,7 +1407,7 @@ export class EnvironmentVariables {
   @Type(() => Number)
   @IsInt()
   @Min(1)
-  AUTH_LOGIN_ACCOUNT_BURST: number = 50;
+  AUTH_LOGIN_ACCOUNT_BURST: number = 100;
 
   @IsOptional()
   @Type(() => Number)

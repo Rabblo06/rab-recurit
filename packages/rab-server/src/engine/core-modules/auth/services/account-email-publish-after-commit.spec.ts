@@ -130,7 +130,8 @@ function harness(opts: { user?: Record<string, unknown> } = {}) {
     undefined as never,
     { systemEnabled: () => ({ password: true }), getEffective: async () => ({ password: true }), getEffectiveTx: async () => ({ password: true }) } as never,
     securityVersion as never,
-    undefined as never,
+    // The sign-in limiter: resetPassword refills it after commit (login-attempt-limiter.service.spec.ts covers the refill).
+    { refillAfterPasswordReset: jest.fn(async () => undefined) } as never,
     undefined as never,
     undefined as never,
     { recordSignInGrant: jest.fn(async () => undefined) } as never,

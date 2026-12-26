@@ -457,8 +457,9 @@ export class AuthController {
   @HttpCode(HttpStatus.OK)
   @Throttle(AUTH_THROTTLE)
   @RateLimitRequired()
-  async resetPassword(@Body() dto: ResetPasswordDto) {
-    return this.authService.resetPassword(dto);
+  async resetPassword(@Body() dto: ResetPasswordDto, @Req() request: AuthenticatedRequest) {
+    // The client address only picks which (email, IP) sign-in bucket the committed reset refills (Twenty parity).
+    return this.authService.resetPassword(dto, { ip: resolveClientIp(request, this.env.trustedProxyCidrs) });
   }
 
   @Post('activate-account')

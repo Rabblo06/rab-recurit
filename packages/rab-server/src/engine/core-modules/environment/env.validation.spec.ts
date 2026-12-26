@@ -204,10 +204,13 @@ describe('validate — wave 1 lane A security settings', () => {
     const env = validate(validEnv);
     expect(env.APP_JWT_LEGACY_VERIFY_ENABLED).toBe(true);
     expect(env.WORKSPACE_SUBDOMAIN_ORIGIN_TRUST_ENABLED).toBe(false);
-    expect(env.AUTH_LOGIN_EMAIL_IP_BURST).toBe(5);
+    // Twenty's defaults (owner 2026-12-26): email + IP 10, IP 50, email 100, each per 15 minutes; no daily tier.
+    expect(env.AUTH_LOGIN_EMAIL_IP_BURST).toBe(10);
     expect(env.AUTH_LOGIN_EMAIL_IP_WINDOW_SECONDS).toBe(900);
-    expect(env.AUTH_LOGIN_EMAIL_IP_DAILY_LIMIT).toBe(30);
-    expect(env.AUTH_LOGIN_ACCOUNT_BURST).toBe(50);
+    expect(env.AUTH_LOGIN_IP_BURST).toBe(50);
+    expect(env.AUTH_LOGIN_IP_WINDOW_SECONDS).toBe(900);
+    expect((env as unknown as Record<string, unknown>).AUTH_LOGIN_EMAIL_IP_DAILY_LIMIT).toBeUndefined();
+    expect(env.AUTH_LOGIN_ACCOUNT_BURST).toBe(100);
     expect(env.AUTH_LOGIN_ACCOUNT_WINDOW_SECONDS).toBe(900);
     expect(env.AUTH_LOGIN_KNOWN_IP_TTL_DAYS).toBe(30);
   });
@@ -257,6 +260,8 @@ describe('validate — wave 1 lane A security settings', () => {
   it('login limits must be positive integers', () => {
     expect(() => validate({ ...validEnv, AUTH_LOGIN_EMAIL_IP_BURST: '0' })).toThrow(/Invalid environment configuration/);
     expect(() => validate({ ...validEnv, AUTH_LOGIN_ACCOUNT_BURST: 'many' })).toThrow(/Invalid environment configuration/);
+    expect(() => validate({ ...validEnv, AUTH_LOGIN_IP_BURST: '0' })).toThrow(/Invalid environment configuration/);
+    expect(() => validate({ ...validEnv, AUTH_LOGIN_IP_WINDOW_SECONDS: 'soon' })).toThrow(/Invalid environment configuration/);
   });
 });
 

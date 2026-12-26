@@ -1,23 +1,30 @@
 import 'reflect-metadata';
 
-// Wave 1 lane A (finding D-A1). This file runs the REAL password sign-in limiter (jest-setup.ts disables it, together
-// with the route throttler, for every other suite). Small, fast-refilling buckets so "success after the delay" is
-// observable in about a second: per (email, IP) a burst of 3 refilling one token per second, a daily tier of 6, and an
-// account-wide ceiling of 6 refilling one token per 100 s. Set before AppModule is loaded (ConfigModule validates then);
-// restored in afterAll because Jest reuses the worker for the next file.
+// Wave 1 lane A (finding D-A1); Twenty's three buckets since 2026-12-26 (ADMIN-SIGNIN-LIKE-TWENTY.md row 6). This file
+// runs the REAL password sign-in limiter (jest-setup.ts disables it, together with the route throttler, for every other
+// suite). The bucket SHAPES are production's; the sizes are scaled down so every edge is reachable quickly: per
+// (email, IP) a burst of 3 refilling one token per second, per IP a burst of 8 across all emails (one token per 75 s),
+// and an account-wide ceiling of 6 across all IPs (one token per 100 s). The production defaults (10 / 50 / 100 per
+// 15 minutes) are pinned by env.validation.spec.ts and login-attempt-limiter.service.spec.ts. Set before AppModule is
+// loaded (ConfigModule validates then); restored in afterAll because Jest reuses the worker for the next file.
 const ORIGINAL = {
   RAB_DISABLE_RATE_LIMIT: process.env.RAB_DISABLE_RATE_LIMIT,
   AUTH_LOGIN_EMAIL_IP_BURST: process.env.AUTH_LOGIN_EMAIL_IP_BURST,
   AUTH_LOGIN_EMAIL_IP_WINDOW_SECONDS: process.env.AUTH_LOGIN_EMAIL_IP_WINDOW_SECONDS,
-  AUTH_LOGIN_EMAIL_IP_DAILY_LIMIT: process.env.AUTH_LOGIN_EMAIL_IP_DAILY_LIMIT,
+  AUTH_LOGIN_IP_BURST: process.env.AUTH_LOGIN_IP_BURST,
+  AUTH_LOGIN_IP_WINDOW_SECONDS: process.env.AUTH_LOGIN_IP_WINDOW_SECONDS,
   AUTH_LOGIN_ACCOUNT_BURST: process.env.AUTH_LOGIN_ACCOUNT_BURST,
   AUTH_LOGIN_ACCOUNT_WINDOW_SECONDS: process.env.AUTH_LOGIN_ACCOUNT_WINDOW_SECONDS,
 };
+const EMAIL_IP_BURST = 3;
+const IP_BURST = 8;
+const ACCOUNT_BURST = 6;
 process.env.RAB_DISABLE_RATE_LIMIT = 'false';
-process.env.AUTH_LOGIN_EMAIL_IP_BURST = '3';
+process.env.AUTH_LOGIN_EMAIL_IP_BURST = String(EMAIL_IP_BURST);
 process.env.AUTH_LOGIN_EMAIL_IP_WINDOW_SECONDS = '3';
-process.env.AUTH_LOGIN_EMAIL_IP_DAILY_LIMIT = '6';
-process.env.AUTH_LOGIN_ACCOUNT_BURST = '6';
+process.env.AUTH_LOGIN_IP_BURST = String(IP_BURST);
+process.env.AUTH_LOGIN_IP_WINDOW_SECONDS = '600';
+process.env.AUTH_LOGIN_ACCOUNT_BURST = String(ACCOUNT_BURST);
 process.env.AUTH_LOGIN_ACCOUNT_WINDOW_SECONDS = '600';
 
 import { HttpException, INestApplication } from '@nestjs/common';
@@ -30,6 +37,9 @@ import { AppModule } from '../../app.module';
 import { AuthCacheRedisClientProvider } from '../../engine/core-modules/auth/services/auth-cache-redis-client.provider';
 import { AuthService } from '../../engine/core-modules/auth/services/auth.service';
 import { PasswordHashingService } from '../../engine/core-modules/auth/services/password-hashing.service';
+import { TOKEN_BUCKET_SCRIPT } from '../../engine/core-modules/rate-limit/token-bucket';
+import { PasswordResetTokenService } from '../../engine/core-modules/auth/token/services/password-reset-token.service';
+import { PasswordResetTokenPurpose } from '@rab/shared';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
 import { ThrottlerRedisClientProvider } from '../../engine/core-modules/throttler/throttler-redis-client.provider';
 import { createAdminDataSource } from './helpers/admin-datasource';
@@ -56,7 +66,7 @@ type Outcome = { status: number; body: Record<string, unknown> };
  */
 const TEST_COMMAND_TIMEOUT_MS = 5_000;
 
-describeIfDb('wave 1 lane A — password sign-in limiter, per (email, IP) with an account-wide ceiling (REAL limiter)', () => {
+describeIfDb('password sign-in limiter — Twenty\'s buckets: per (email, IP), per IP, per email account-wide (REAL limiter)', () => {
   jest.setTimeout(180_000);
 
   let app: INestApplication;
@@ -65,6 +75,8 @@ describeIfDb('wave 1 lane A — password sign-in limiter, per (email, IP) with a
   let authRedis: AuthCacheRedisClientProvider;
   let throttlerRedis: ThrottlerRedisClientProvider;
   let factory: TestIdentityFactory;
+  let tenantContext: TenantContextService;
+  let resetTokens: PasswordResetTokenService;
   let organisationId: string;
   let productionCommandTimeout: number | undefined;
   const managers: TestIdentity[] = [];
@@ -94,6 +106,8 @@ describeIfDb('wave 1 lane A — password sign-in limiter, per (email, IP) with a
     auth = moduleRef.get(AuthService);
     authRedis = moduleRef.get(AuthCacheRedisClientProvider);
     throttlerRedis = moduleRef.get(ThrottlerRedisClientProvider);
+    tenantContext = moduleRef.get(TenantContextService);
+    resetTokens = moduleRef.get(PasswordResetTokenService);
     productionCommandTimeout = authRedis.client.options.commandTimeout;
     expect(productionCommandTimeout).toBeGreaterThan(0); // the production budget the last test restores
     authRedis.client.options.commandTimeout = TEST_COMMAND_TIMEOUT_MS;
@@ -103,10 +117,10 @@ describeIfDb('wave 1 lane A — password sign-in limiter, per (email, IP) with a
       app,
       dataSource: moduleRef.get(DataSource),
       adminDataSource: owner,
-      tenantContext: moduleRef.get(TenantContextService),
+      tenantContext,
       passwordHashing: moduleRef.get(PasswordHashingService),
     });
-    const seeded = await factory.createOrganisationWithManagers(10, { permissions: 'production', workspace: true, label: 'w1lim' });
+    const seeded = await factory.createOrganisationWithManagers(16, { permissions: 'production', workspace: true, label: 'w1lim' });
     organisationId = seeded.organisation.id;
     managers.push(...seeded.managers);
   });
@@ -174,22 +188,93 @@ describeIfDb('wave 1 lane A — password sign-in limiter, per (email, IP) with a
     expect(results.filter((r) => r.status === 429)).toHaveLength(7);
   });
 
-  it('progressive slow-down: after the burst refills a few times the daily tier takes over with a much longer wait', async () => {
+  it('edge, per (email, IP): the burst-th attempt is allowed, the next is 429 — the 30-per-day tier is gone', async () => {
     const user = freshManager();
     const ip = '203.0.113.13';
-    let admitted = 0;
-    // Burst of 3, then one more per second, until the daily tier (6) is spent.
-    for (let i = 0; i < 3; i++) if ((await attempt(user.email, 'wrong-password', ip)).status === 401) admitted++;
-    for (let round = 0; round < 3; round++) {
+    // Sign in once first, so this (email, IP) is a known pair and the account-wide ceiling (6 here) cannot be the bucket
+    // that refuses below — this test is about the (email, IP) bucket alone.
+    expect((await attempt(user.email, user.password, ip)).status).toBe(200);
+    for (let i = 0; i < EMAIL_IP_BURST; i++) expect((await attempt(user.email, 'wrong-password', ip)).status).toBe(401);
+    expect((await attempt(user.email, 'wrong-password', ip)).status).toBe(429);
+    // Before 2026-12-26 a 24 h tier (6 here) took over after a few refills with a multi-hour wait. Now only the burst
+    // bucket applies: each refill (one token per second here) admits one more attempt, past the old daily ceiling.
+    for (let round = 0; round < 4; round++) {
       await sleep(1_100);
-      if ((await attempt(user.email, 'wrong-password', ip)).status === 401) admitted++;
+      const outcome = await attempt(user.email, 'wrong-password', ip);
+      expect(outcome.status).toBe(401);
     }
-    expect(admitted).toBe(6);
-    await sleep(1_100);
-    const daily = await attempt(user.email, 'wrong-password', ip);
-    expect(daily.status).toBe(429);
-    // 24 h / 6 = 4 h per token: far longer than the burst tier's one second.
-    expect(Number(daily.body.retryAfter)).toBeGreaterThan(3_600);
+    const slowed = await attempt(user.email, 'wrong-password', ip);
+    expect(slowed.status).toBe(429);
+    expect(Number(slowed.body.retryAfter)).toBe(1);
+  });
+
+  it('edge, per IP across emails (Twenty\'s IP bucket): one address spraying many accounts — the burst-th email is allowed, the next is 429', async () => {
+    const ip = '203.0.113.40';
+    // One guess per address, so no (email, IP) bucket is ever short: only the per-IP bucket can refuse.
+    for (let i = 0; i < IP_BURST; i++) expect((await attempt(`spray-${i}-${randomUUID()}@example.test`, 'guess', ip)).status).toBe(401);
+    const refused = await attempt(`spray-next-${randomUUID()}@example.test`, 'guess', ip);
+    expect(refused.status).toBe(429);
+    expect(refused.body).toMatchObject({ code: 'LOGIN_RATE_LIMITED' });
+    // 600 s / 8 = 75 s per token: the wait is the IP bucket's, not the 1-second (email, IP) refill.
+    expect(Number(refused.body.retryAfter)).toBeGreaterThan(60);
+    // Even a real user's correct password from that address waits (the bucket is checked before any lookup).
+    const real = freshManager();
+    expect((await attempt(real.email, real.password, ip)).status).toBe(429);
+    // Another address is untouched.
+    expect((await attempt(real.email, real.password, '203.0.113.41')).status).toBe(200);
+  });
+
+  it('IPv6: addresses in the same /64 share one per-IP bucket; another /64 does not', async () => {
+    const prefix = '2001:db8:4:7';
+    for (let i = 0; i < IP_BURST; i++) {
+      // A different host address (and spelling) inside the same /64 every time.
+      const ip = i % 2 === 0 ? `${prefix}::${(i + 1).toString(16)}` : `${prefix}:0:0:0:${(i + 100).toString(16)}`;
+      expect((await attempt(`v6-${i}-${randomUUID()}@example.test`, 'guess', ip)).status).toBe(401);
+    }
+    expect((await attempt(`v6-next-${randomUUID()}@example.test`, 'guess', `${prefix}:ffff:ffff:ffff:ffff`)).status).toBe(429);
+    expect((await attempt(`v6-other-${randomUUID()}@example.test`, 'guess', '2001:db8:4:8::1')).status).toBe(401);
+  });
+
+  it('refund on success (Twenty): successful sign-ins give their IP token back, so a busy shared address is never slowed by them', async () => {
+    const user = freshManager();
+    const ip = '203.0.113.42';
+    // More successes from one address than the per-IP burst: without the refund the (IP_BURST + 1)-th would be 429.
+    for (let i = 0; i < IP_BURST + 3; i++) expect((await attempt(user.email, user.password, ip)).status).toBe(200);
+    // And the address still has its whole IP burst for mistakes.
+    for (let i = 0; i < EMAIL_IP_BURST; i++) expect((await attempt(user.email, 'wrong-password', ip)).status).toBe(401);
+  });
+
+  it('refund on success (Twenty): a successful sign-in from a new address gives back the account-wide token it spent', async () => {
+    const victim = freshManager();
+    // Distributed guesses spend all but one account-wide token.
+    for (let i = 0; i < ACCOUNT_BURST - 1; i++) expect((await attempt(victim.email, `guess-${i}`, `198.51.100.${150 + i}`)).status).toBe(401);
+    // The owner signs in from a never-seen address: spends the last token, then the success refunds it.
+    expect((await attempt(victim.email, victim.password, '192.0.2.60')).status).toBe(200);
+    // So one more never-seen address is still admitted (without the refund this would be 429)…
+    expect((await attempt(victim.email, 'guess-x', '198.51.100.170')).status).toBe(401);
+    // …and the one after that is at the ceiling.
+    expect((await attempt(victim.email, 'guess-y', '198.51.100.171')).status).toBe(429);
+  });
+
+  it('a completed password reset refills the account-wide bucket (Twenty); a reset that fails refills nothing', async () => {
+    const victim = freshManager();
+    for (let i = 0; i < ACCOUNT_BURST; i++) expect((await attempt(victim.email, `guess-${i}`, `198.51.100.${180 + i}`)).status).toBe(401);
+    expect((await attempt(victim.email, victim.password, '192.0.2.70')).status).toBe(429);
+
+    const issue = () =>
+      tenantContext.runInTenantContext({ organisationId, workspaceId: null, userId: victim.userId, role: '' }, (manager) =>
+        resetTokens.issue(manager, { organisationId, userId: victim.userId, purpose: PasswordResetTokenPurpose.FORGOT_PASSWORD }),
+      );
+    // A reset refused inside the transaction (too-weak password) rolls back and leaves the ceiling in place.
+    const { token: weakToken } = await issue();
+    await expect(auth.resetPassword({ token: weakToken, newPassword: 'short' })).rejects.toMatchObject({ status: 400 });
+    expect((await attempt(victim.email, victim.password, '192.0.2.71')).status).toBe(429);
+
+    const newPassword = `Fresh-${randomUUID().slice(0, 8)}-Aa1`;
+    const { token } = await issue();
+    await auth.resetPassword({ token, newPassword });
+    victim.password = newPassword;
+    expect((await attempt(victim.email, newPassword, '192.0.2.72')).status).toBe(200);
   });
 
   it('distributed guessing (many IPs, one account) hits the account-wide ceiling for unknown addresses, while the owner\'s known address still signs in', async () => {
@@ -197,9 +282,10 @@ describeIfDb('wave 1 lane A — password sign-in limiter, per (email, IP) with a
     // The owner has signed in before from their usual address (marks it known for this account).
     const ownerIp = '192.0.2.30';
     expect((await attempt(victim.email, victim.password, ownerIp)).status).toBe(200);
-    // The owner's first (then still unknown) sign-in spent 1 of the 6 account-wide tokens. Five different attacker
-    // addresses, one guess each: each is under its own per-address limit and together they spend the account ceiling.
-    for (let i = 0; i < 5; i++) expect((await attempt(victim.email, `guess-${i}`, `198.51.100.${100 + i}`)).status).toBe(401);
+    // The owner's first (then still unknown) sign-in spent 1 of the 6 account-wide tokens and, being a success, refunded
+    // it (Twenty). Six different attacker addresses, one guess each: each is under its own per-address limit and together
+    // they spend the account ceiling.
+    for (let i = 0; i < ACCOUNT_BURST; i++) expect((await attempt(victim.email, `guess-${i}`, `198.51.100.${100 + i}`)).status).toBe(401);
     // The next new address is slowed by the ACCOUNT-wide ceiling, not by its own (untouched) per-address bucket.
     const ceiling = await attempt(victim.email, 'guess-7', '198.51.100.120');
     expect(ceiling.status).toBe(429);
@@ -210,18 +296,39 @@ describeIfDb('wave 1 lane A — password sign-in limiter, per (email, IP) with a
     expect((await attempt(victim.email, victim.password, '192.0.2.31')).status).toBe(429);
   });
 
-  it('uniformity: an unknown email is throttled exactly like a real one (same count, same message, same code)', async () => {
+  /**
+   * Review requirement (PR 3, ADMIN-SIGNIN-LIKE-TWENTY.md §7.4c / C1): unknown and real addresses are limited
+   * identically at EVERY bucket, so a 429 never reveals whether an account exists. The limiter runs before the account
+   * lookup and keys only on the submitted address. Each sequence uses its own addresses, so both start from the same
+   * empty state. The known-IP exemption cannot differ here either: an address is "known" only after a successful
+   * sign-in, which an unknown email can never have and a real one has not had from these addresses.
+   */
+  it('uniformity (denial test): the same sequence against a real and an unknown address gives identical status codes, retryAfter values and messages', async () => {
     const real = freshManager();
     const unknown = `nobody-${randomUUID()}@example.test`;
-    const ip = '203.0.113.14';
-    const realOutcomes = [];
-    const unknownOutcomes = [];
-    for (let i = 0; i < 4; i++) realOutcomes.push(await attempt(real.email, 'wrong-password', ip));
-    for (let i = 0; i < 4; i++) unknownOutcomes.push(await attempt(unknown, 'wrong-password', ip));
-    expect(realOutcomes.map((o) => o.status)).toEqual([401, 401, 401, 429]);
-    expect(unknownOutcomes.map((o) => o.status)).toEqual([401, 401, 401, 429]);
-    expect(unknownOutcomes[0]!.body).toEqual(realOutcomes[0]!.body);
-    expect({ ...unknownOutcomes[3]!.body, retryAfter: 0 }).toEqual({ ...realOutcomes[3]!.body, retryAfter: 0 });
+    const run = async (email: string, tag: number) => {
+      const outcomes: Outcome[] = [];
+      // (email, IP) bucket: burst + 1 from one address.
+      for (let i = 0; i <= EMAIL_IP_BURST; i++) outcomes.push(await attempt(email, 'wrong-password', `203.0.113.${50 + tag}`));
+      // Account-wide bucket: one guess each from fresh addresses until the ceiling (the burst above already spent 3).
+      for (let i = 0; i <= ACCOUNT_BURST - EMAIL_IP_BURST; i++) outcomes.push(await attempt(email, 'wrong-password', `198.51.${100 + tag}.${i + 1}`));
+      return outcomes;
+    };
+    const realOutcomes = await run(real.email, 0);
+    const unknownOutcomes = await run(unknown, 1);
+    const expected = [...Array(EMAIL_IP_BURST).fill(401), 429, ...Array(ACCOUNT_BURST - EMAIL_IP_BURST).fill(401), 429];
+    expect(realOutcomes.map((o) => o.status)).toEqual(expected);
+    expect(unknownOutcomes.map((o) => o.status)).toEqual(expected);
+    // Identical bodies (code, message, retryAfter) at every step. The per-(email, IP) wait is exactly 1 s in both runs.
+    // The account-wide wait (~100 s) is computed from Redis' clock a few hundred milliseconds apart, so it is compared
+    // to within one second; its message (whole minutes) must match exactly.
+    for (let i = 0; i < expected.length; i++) {
+      const r = realOutcomes[i]!.body;
+      const u = unknownOutcomes[i]!.body;
+      expect({ ...u, retryAfter: 0 }).toEqual({ ...r, retryAfter: 0 });
+      if (i === EMAIL_IP_BURST) expect(u.retryAfter).toBe(r.retryAfter);
+      else if (r.retryAfter !== undefined) expect(Math.abs(Number(u.retryAfter) - Number(r.retryAfter))).toBeLessThanOrEqual(1);
+    }
   });
 
   it('a refusal AFTER a correct password (password sign-in disabled) clears nothing, so the 429 behaviour cannot reveal the password was right', async () => {
@@ -250,6 +357,22 @@ describeIfDb('wave 1 lane A — password sign-in limiter, per (email, IP) with a
     expect(res.body.code).toBe('LOGIN_RATE_LIMITED');
     expect(Number(res.headers['retry-after'])).toBeGreaterThanOrEqual(1);
     expect(res.headers['set-cookie']).toBeUndefined();
+  });
+
+  it('token bucket: a refund (negative cost) is capped at capacity and never refused; positive costs are unchanged', async () => {
+    const key = `crewflow:test:login-rate:refund-cap:${randomUUID()}`;
+    const run = async (cost: number) =>
+      (await authRedis.client.eval(TOKEN_BUCKET_SCRIPT, 1, key, JSON.stringify([{ capacity: 3, windowMs: 600_000, cost }]))) as number[];
+    const level = async () => Number(await authRedis.client.hget(key, 'level'));
+    expect(await run(-1)).toEqual([1, 0, 0]); // refund on a missing (full) bucket
+    expect(await level()).toBe(3); // not 4
+    for (let i = 0; i < 3; i++) expect((await run(1))[0]).toBe(1);
+    expect((await run(1))[0]).toBe(0); // empty: refused
+    expect((await run(-1))[0]).toBe(1); // a refund is admitted even on an empty bucket
+    expect(await level()).toBeGreaterThanOrEqual(1);
+    expect(await level()).toBeLessThan(1.1);
+    expect((await run(1))[0]).toBe(1); // the refunded token can be spent again
+    await authRedis.client.del(key);
   });
 
   // Last: takes the limiter's Redis away for the rest of this file.

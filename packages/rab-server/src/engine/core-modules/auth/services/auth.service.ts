@@ -1100,7 +1100,7 @@ export class AuthService {
    * expiry, single-use enforcement) then runs inside `runInTenantContext`
    * for that org, through the normal RLS-enforced path.
    */
-  async resetPassword(dto: { token: string; newPassword: string }): Promise<{ applicationTarget: ApplicationTarget; managerLoginUrl: string }> {
+  async resetPassword(dto: { token: string; newPassword: string }, meta: { ip?: string } = {}): Promise<{ applicationTarget: ApplicationTarget; managerLoginUrl: string }> {
     const tokenHash = this.passwordResetTokenService.hashToken(dto.token);
     const [org] = await this.dataSource.query<[{ organisationId: string; userId: string }]>(
       'SELECT * FROM core.auth_find_password_reset_token_org($1)',
@@ -1112,7 +1112,8 @@ export class AuthService {
 
     const workspaceId = await this.workspaceResolver.resolveForUser(org.userId);
     const ctx: AuthContext = { organisationId: org.organisationId, workspaceId, userId: org.userId, role: '' };
-    return this.tenantContext.runInTenantContext(ctx, async (manager) => {
+    let resetEmail: string | undefined;
+    const result = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       const consumed = await this.passwordResetTokenService.consume(manager, dto.token);
       if (!consumed) {
         throw new BadRequestException('This reset link is invalid or has expired.');
@@ -1137,6 +1138,7 @@ export class AuthService {
 
       const passwordHash = await this.passwordHashing.hash(dto.newPassword);
       await manager.update(User, user.id, { passwordHash, mustResetPassword: false });
+      resetEmail = user.email;
       await this.securityVersion.bumpUser(manager, user.id);
       await this.refreshTokenService.revokeAllForUser(manager, user.id, 'password_reset');
       await this.auditService.record(manager, ctx, AuditAction.PASSWORD_RESET_COMPLETED, { targetUserId: user.id });
@@ -1164,6 +1166,10 @@ export class AuthService {
       const applicationTarget = consumed.applicationTarget ?? (await this.platformAdmin.isPlatformAdminTx(manager, ctx) ? 'manager_web' : defaultApplication(roles.map((r: {key: string}) => r.key)));
       return { applicationTarget, managerLoginUrl: this.managerLoginUrl() };
     });
+    // Twenty parity (ADMIN-SIGNIN-LIKE-TWENTY.md row 6; Twenty refills the email's sign-in throttle on reset,
+    // auth.resolver.ts:1395). Only AFTER the reset committed: a rolled-back reset refills nothing. Best effort.
+    if (resetEmail) await this.loginLimiter.refillAfterPasswordReset(normalizeEmail(resetEmail), meta.ip);
+    return result;
   }
 
   /**

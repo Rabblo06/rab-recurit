@@ -12,6 +12,10 @@
  * which is never earlier than an emptied bucket would have refilled, so expiry can never hand back a full
  * bucket too early.
  *
+ * A NEGATIVE cost is a refund (the login limiter gives a token back after a successful sign-in, as Twenty does): it can
+ * never be short, and the written level is capped at `capacity`, so a refund never lifts a bucket above full. For every
+ * positive cost the cap is a no-op (the level was already at most `capacity` before the debit).
+ *
  * Returns `{admitted (1|0), indexOfFirstShortBucket (1-based, 0 when admitted), retryAfterMs}`.
  */
 export const TOKEN_BUCKET_SCRIPT = `
@@ -45,7 +49,7 @@ for i, key in ipairs(KEYS) do
 end
 if short > 0 then return {0, short, retry} end
 for i, key in ipairs(KEYS) do
-  redis.call('HSET', key, 'level', tostring(levels[i] - tonumber(specs[i].cost)), 'at', tostring(now))
+  redis.call('HSET', key, 'level', tostring(math.min(tonumber(specs[i].capacity), levels[i] - tonumber(specs[i].cost))), 'at', tostring(now))
   redis.call('PEXPIRE', key, tonumber(specs[i].windowMs))
 end
 return {1, 0, 0}

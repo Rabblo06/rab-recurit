@@ -83,8 +83,10 @@ For cookie-authenticated requests, `JwtAuthGuard` checks the `Origin` header aga
 - Argon2id with `memoryCost: 19456`, `timeCost: 2`, `parallelism: 1`.
 - 10–128 characters with upper-case, lower-case and a digit; checked against a common-password list and the email.
 - Sign-in limiter (`login-attempt-limiter.service.ts`, wave 1 D-A1). It replaced the old per-email lockout of 10 failures in 15 minutes, and it runs before any account lookup.
-  - Per (email, IP): a burst of `AUTH_LOGIN_EMAIL_IP_BURST`=5 over `AUTH_LOGIN_EMAIL_IP_WINDOW_SECONDS`=900, and `AUTH_LOGIN_EMAIL_IP_DAILY_LIMIT`=30 per 24 h.
-  - Account-wide: `AUTH_LOGIN_ACCOUNT_BURST`=50 per 900 s, only for addresses that have not signed in within `AUTH_LOGIN_KNOWN_IP_TTL_DAYS`=30.
+  - Per (email, IP): a burst of `AUTH_LOGIN_EMAIL_IP_BURST`=10 over `AUTH_LOGIN_EMAIL_IP_WINDOW_SECONDS`=900.
+  - Per IP across all emails: `AUTH_LOGIN_IP_BURST`=50 per `AUTH_LOGIN_IP_WINDOW_SECONDS`=900. IPv6 counts by /64.
+  - Account-wide: `AUTH_LOGIN_ACCOUNT_BURST`=100 per 900 s, only for addresses that have not signed in within `AUTH_LOGIN_KNOWN_IP_TTL_DAYS`=30.
+  - These match Twenty. A successful sign-in refunds its token; a completed password reset refills the account-wide bucket.
   - A refused attempt gets 429 `LOGIN_RATE_LIMITED` with Retry-After. If Redis fails, the answer is 503 `RATE_LIMIT_UNAVAILABLE`.
 - Route throttle: 5 per minute per IP on login, refresh, forgot password, reset password and activation.
 - Forgot-password responses are padded to a constant time and identical whether or not the account exists. Reset tokens last 1 hour; admin-initiated and initial-setup tokens last 48 hours. Completing a reset revokes every session.
