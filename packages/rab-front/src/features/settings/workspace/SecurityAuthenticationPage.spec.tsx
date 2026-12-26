@@ -1,7 +1,10 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
-import SecurityAuthenticationPage from './SecurityAuthenticationPage';
+import SecurityAuthenticationPage, {
+  MFA_STATUS_QUERY_KEY,
+} from './SecurityAuthenticationPage';
+import { MFA_STATUS_KEY } from '../../auth/mfa/mfaApi';
 import { api } from '../../../shared/api';
 import { toast } from '../../../shared/lib/toast';
 
@@ -343,4 +346,8 @@ describe('Require two-factor authentication (owner 2026-12-26, like Twenty)', ()
       ).toBeGreaterThan(1),
     );
   });
+});
+
+it('the account-security status key it invalidates is the auth feature’s own (kept equal without a cross-feature import)', () => {
+  expect(MFA_STATUS_QUERY_KEY).toEqual(MFA_STATUS_KEY);
 });

@@ -5,7 +5,6 @@ import { api } from '../../../shared/api';
 import ConfirmDialog from '../../../shared/components/ConfirmDialog';
 import { FormSkeleton } from '../../../shared/components/LoadingState';
 import { useFeedbackMutation } from '../../../shared/hooks/useFeedbackMutation';
-import { MFA_STATUS_KEY } from '../../auth/mfa/mfaApi';
 import { openOrganisationDetailDrawer } from '../admin-panel/OrganisationDetailHost';
 import ManagedByPlatformAdminNotice from './ManagedByPlatformAdminNotice';
 
@@ -28,6 +27,13 @@ interface AuthProvidersResponse {
 }
 
 const QUERY_KEY = ['workspace-security'] as const;
+
+/**
+ * The account-security status query (`GET /auth/mfa`, auth's `MFA_STATUS_KEY` in features/auth/mfa/mfaApi.ts), spelled
+ * here rather than imported so settings/workspace does not reach into the auth feature (tools/check-import-boundaries).
+ * SecurityAuthenticationPage.spec.tsx asserts the two stay equal.
+ */
+export const MFA_STATUS_QUERY_KEY = ['auth', 'mfa'] as const;
 
 const PROVIDERS: Array<{
   key: 'password' | 'google' | 'microsoft';
@@ -120,7 +126,7 @@ export default function SecurityAuthenticationPage() {
         cur ? { ...cur, twoFactorRequired: saved.twoFactorRequired } : cur,
       );
       // The caller's own Security card reads "Your organisation requires it" from `GET /auth/mfa`.
-      void qc.invalidateQueries({ queryKey: MFA_STATUS_KEY });
+      void qc.invalidateQueries({ queryKey: MFA_STATUS_QUERY_KEY });
     },
     // Success or not, show what the server holds now (someone else may have changed it meanwhile).
     onSettled: () => {
