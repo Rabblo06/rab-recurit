@@ -3,6 +3,17 @@ import { useEffect, useRef, type RefObject } from 'react';
 const FOCUSABLE =
   'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
+/**
+ * True when `node` sits in ANOTHER open modal stacked over this one (security review of #511: the global "Confirm it's
+ * you" prompt opens while a dialog's request is in flight). This trap then yields: it never pulls focus back from it,
+ * never handles its Tab or Escape, and never restores focus over it.
+ */
+function inOtherModal(node: unknown, container: HTMLElement | null): boolean {
+  if (!(node instanceof Element) || !container) return false;
+  const modal = node.closest('[aria-modal="true"]');
+  return !!modal && !modal.contains(container) && !container.contains(modal);
+}
+
 function focusables(container: HTMLElement): HTMLElement[] {
   return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(
     (el) => !el.closest('[inert]') && el.getAttribute('aria-hidden') !== 'true',
@@ -54,6 +65,7 @@ export function useFocusTrap(
     const frame = requestAnimationFrame(() => {
       const container = containerRef.current;
       if (!container || container.contains(document.activeElement)) return;
+      if (inOtherModal(document.activeElement, container)) return;
       const preferred =
         container.querySelector<HTMLElement>('[data-autofocus]') ??
         focusables(container).find(
@@ -66,6 +78,7 @@ export function useFocusTrap(
     function onKeyDown(e: KeyboardEvent): void {
       const container = containerRef.current;
       if (!container) return;
+      if (inOtherModal(document.activeElement, container)) return;
       if (e.key === 'Escape') {
         if (onEscapeRef.current) {
           e.preventDefault();
@@ -100,7 +113,8 @@ export function useFocusTrap(
       if (
         container &&
         e.target instanceof Node &&
-        !container.contains(e.target)
+        !container.contains(e.target) &&
+        !inOtherModal(e.target, container)
       ) {
         (focusables(container)[0] ?? container).focus();
       }
@@ -118,6 +132,8 @@ export function useFocusTrap(
           : (fallbackRef.current?.() ?? null);
       // After React has committed the close (the opener may be re-rendered in the same commit).
       setTimeout(() => {
+        // Another modal took focus meanwhile: leave it there.
+        if (inOtherModal(document.activeElement, container0)) return;
         const next =
           target && target.isConnected
             ? target

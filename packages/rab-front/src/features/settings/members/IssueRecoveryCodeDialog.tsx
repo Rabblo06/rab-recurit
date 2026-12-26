@@ -1,4 +1,4 @@
-import { useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 
 import { api } from '../../../shared/api';
@@ -29,6 +29,17 @@ export function issueRecoveryCodeErrorText(
   }
   if (status === 404)
     return `${memberName} is no longer a member of this workspace.`;
+  if (status === 409 && code === 'MFA_RECOVERY_REQUIRES_SECOND_ADMIN') {
+    // Fixed words: never says why (that would disclose the member's platform role).
+    return 'A recovery code for this account can’t be issued here. Contact platform support.';
+  }
+  if (
+    status === 403 &&
+    (code === 'STEP_UP_REQUIRED' || code === 'STEP_UP_MFA_REQUIRED')
+  ) {
+    // The "Confirm it's you" prompt was cancelled or failed: nothing was issued.
+    return 'Confirm it’s you to issue a recovery code. Nothing was issued.';
+  }
   if (status === 409 && code === 'MFA_NOT_ENABLED') {
     return `${memberName} doesn’t have two-factor authentication turned on, so they don’t need a recovery code.`;
   }
@@ -60,7 +71,7 @@ function formatExpiry(expiresAt: string): string | null {
  *
  * The code comes from the 200 and is shown ONCE: it lives in this dialog's state only (the mutation is reset and
  * never cached), and closing the dialog drops it. Nothing is sent but the route: the organisation and the issuer come
- * from the session. H64 may later add the issuer's own `code`; a step-up answer already goes through StepUpHost.
+ * from the session. H64 may later add the issuer's own `code`; a step-up answer goes through StepUpHost, the top layer above this dialog.
  */
 export default function IssueRecoveryCodeDialog({
   userId,
@@ -79,6 +90,8 @@ export default function IssueRecoveryCodeDialog({
   );
   const issue = useMutation({
     gcTime: 0,
+    // Offline fails at once instead of pausing and sending later, when the dialog may be gone.
+    networkMode: 'always',
     mutationFn: async () =>
       (
         await api.post<IssuedRecoveryCode>(
@@ -103,6 +116,13 @@ export default function IssueRecoveryCodeDialog({
     issue.data.recoveryCode
       ? issue.data
       : null;
+
+  // The confirm view's focused button goes away when the code arrives: move focus to Copy (no live region on the code).
+  const copyRef = useRef<HTMLButtonElement | null>(null);
+  const hasCode = issued !== null;
+  useEffect(() => {
+    if (hasCode) copyRef.current?.focus();
+  }, [hasCode]);
 
   if (issued) {
     const expiry = formatExpiry(issued.expiresAt);
@@ -129,6 +149,7 @@ export default function IssueRecoveryCodeDialog({
         </ol>
         <div className="acs-row acs-row--wrap">
           <button
+            ref={copyRef}
             type="button"
             className="acs-btn acs-btn--secondary"
             onClick={async () => {

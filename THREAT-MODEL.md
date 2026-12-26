@@ -15846,10 +15846,17 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   - never yourself: 400 `MFA_RECOVERY_SELF`;
   - your own organisation only: 404, and the organisation comes from the session, never from the client;
   - the member must have two-factor on: 409 `MFA_NOT_ENABLED`;
-  - 10 codes per hour: 429 `MFA_RECOVERY_ISSUE_RATE_LIMITED` with `Retry-After`.
+  - 10 codes per hour: 429 `MFA_RECOVERY_ISSUE_RATE_LIMITED` with `Retry-After`;
+  - a member who is a platform admin: 409 `MFA_RECOVERY_REQUIRES_SECOND_ADMIN`. The dialog shows a fixed line ("can't be issued here. Contact platform support.") that never names the platform role and never says "Try again".
   Each answer gets its own line in the dialog; a 404 also refreshes the list.
-- **The code is a credential:** it is held only in the dialog's mutation result, with `gcTime: 0`, and reset on close. It is never put in the query cache, never logged, never stored, and Copy writes only the code. Closing the dialog drops it, and reopening starts again at the confirmation. A 200 without a usable code is shown as an error, never as an empty code.
-- **Threat considered:** a CEO's session is the authority to issue. A stolen CEO session could issue a code and take over a member's account, bypassing that member's second factor. Mitigations are server side: audit `mfa.issued_recovery_code_*`, the member's email on use, the hourly limit, the short expiry and single use. H64 may add the issuer's own `code`. If the server answers `STEP_UP_REQUIRED`, the existing StepUpHost prompt handles it.
+- **The code is a credential:** it is held only in the dialog's mutation result (`gcTime: 0`, `networkMode: 'always'`, so going offline fails at once instead of sending later) and is reset on close. It is never put in the query cache, never logged, never stored, and never in the URL or the title (tested). Copy writes only the code. Closing the dialog drops it, and reopening starts again at the confirmation. A 200 without a usable code is shown as an error, never as an empty code. When the code arrives, focus moves to Copy. The code itself is not a live region.
+- **Exposure while open (accepted):** while the dialog is open the code is in the DOM, readable by an extension or a screen recording. Once Copy is used, it is in the OS clipboard, which may keep history or sync it to other devices. It works once and expires.
+- **Threat considered:** a CEO's session is the authority to issue. A stolen CEO session could issue a code for a member, but the code alone does not sign anyone in. It is typed into the challenge that comes after the member's password, so the attacker still needs that password. This is to be confirmed against tw-be PR 4. The server-side mitigations all depend on PR 4: the audit (`mfa.issued_recovery_code_*`), the member's email on use, the hourly limit, the short expiry and single use. H64 may add the issuer's own `code`.
+- **The step-up prompt over this dialog (security review of #511, HIGH, fixed here):** if the server answers 403 `STEP_UP_REQUIRED`, the global "Confirm it's you" prompt opens while this dialog's request is in flight. It used to open UNDER the account-security modal (z-index 100 against 120), and that modal's focus trap pulled focus back from it and swallowed its Escape. With Cancel, Close and Escape all off while the request was pending, the CEO could only reload. Now:
+  - the prompt is a true top layer: portalled to `<body>`, with `.modal-overlay.step-up-layer` at z-index 1400, above every dialog layer;
+  - `useFocusTrap` yields to another open `aria-modal` dialog. It never pulls focus back from that dialog, never handles its Tab or Escape, and never restores focus over it.
+  - Cancelling the prompt fails the request: "Confirm it's you to issue a recovery code. Nothing was issued."
+  - None of the existing account-security dialogs on main was affected: enrolment start, regenerate and disable opt out of the global prompt (`OWN_PROOF`, `mfaApi.ts:238`), and enrolment confirm never asks for step-up.
 - **Twenty:** Twenty has no admin-issued code. A member can only remove their own method (`two-factor-authentication/two-factor-authentication.resolver.ts:233-275`) and otherwise recovers with their own backup codes. This screen is the lead's O4 addition, built on the existing design system (`SecurityModal`, `Notice`, the codes list).
 - **Not here:** the platform-admin route (`POST /admin/users/:userId/two-factor/recovery-code`) belongs in the admin panel, which is outside this lane.
 - **SQL:** none.
@@ -15861,4 +15868,13 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   - 400 `MFA_RECOVERY_SELF`, 404, 409 `MFA_NOT_ENABLED`, 429 with `Retry-After`, 500 and a network failure each get their own line, show no code and allow a retry;
   - a 404 refreshes the list;
   - a 200 without a code is an error;
-  - only one request at a time.
+  - only one request at a time;
+  - `MFA_RECOVERY_REQUIRES_SECOND_ADMIN` and `STEP_UP_REQUIRED` each get their own line, and the second-admin line has no "Try again" and no role;
+  - focus is on Copy after the 200;
+  - the code is in no `localStorage`/`sessionStorage` write, no console call, and not in the URL or title.
+
+  `IssueRecoveryCodeStepUp.spec.tsx` uses the REAL api interceptors, the REAL StepUpHost and the real dialog and trap:
+  - a 403 `STEP_UP_REQUIRED` opens the prompt, its password field keeps focus, and the proof replays the POST exactly once, after which the code appears;
+  - Escape reaches the prompt, and the dialog says nothing was issued;
+  - the prompt is portalled to `<body>`, and its CSS layer is above the account-security and availability-conflict layers. jsdom has no layout, so the CSS values are compared instead.
+  - All three fail with the earlier focus trap.

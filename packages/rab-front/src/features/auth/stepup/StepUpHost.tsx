@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 
 import { api, registerStepUpHandler } from '../../../shared/api';
 import ModalFrame from '../../../shared/components/ModalFrame';
 import { getApiErrorMessage } from '../../../shared/lib/apiError';
+import './step-up.css';
 
 interface Pending {
   mfa: boolean;
@@ -164,9 +166,12 @@ export default function StepUpHost() {
   const canSubmit = !busy && (usesPassword ? !!currentPassword && (!needsCode || codeOk) : needsCode && codeOk);
   const providers = proof?.ssoReauthProviders ?? [];
   const returnTo = returnPathHint();
-  return (
+  // Security review of #511: a true top layer. Portalled to <body> and stacked above every other dialog (the
+  // account-security modals included, step-up.css), since it opens while another dialog's request is in flight.
+  return createPortal(
     <ModalFrame
       open
+      overlayClassName="step-up-layer"
       onBackdropMouseDown={(e) => {
         if (e.target === e.currentTarget && !busy) finish(false);
       }}
@@ -248,6 +253,7 @@ export default function StepUpHost() {
           </button>
         </form>
       ))}
-    </ModalFrame>
+    </ModalFrame>,
+    document.body,
   );
 }

@@ -271,6 +271,16 @@ describe('Settings → Members: a CEO issues a one-time recovery code (§7.4b)',
       ),
       'Try again in 30 minutes.',
     ],
+    [
+      '409 MFA_RECOVERY_REQUIRES_SECOND_ADMIN',
+      apiError(409, { code: 'MFA_RECOVERY_REQUIRES_SECOND_ADMIN' }),
+      'A recovery code for this account can’t be issued here. Contact platform support.',
+    ],
+    [
+      '403 STEP_UP_REQUIRED (the prompt was cancelled)',
+      apiError(403, { code: 'STEP_UP_REQUIRED' }),
+      'Confirm it’s you to issue a recovery code. Nothing was issued.',
+    ],
     ['500', apiError(500), 'The recovery code couldn’t be issued. Try again.'],
     [
       'a network failure',
@@ -305,6 +315,58 @@ describe('Settings → Members: a CEO issues a one-time recovery code (§7.4b)',
     fireEvent.click(within(dialog).getByRole('button', { name: 'Issue code' }));
     await within(dialog).findByRole('alert');
     await waitFor(() => expect(membersRequests()).toBeGreaterThan(before));
+  });
+
+  it('the second-admin refusal never says "Try again" and never names a platform role', () => {
+    const text = issueRecoveryCodeErrorText(
+      apiError(409, { code: 'MFA_RECOVERY_REQUIRES_SECOND_ADMIN' }),
+      'Sam Lee',
+    );
+    expect(text).not.toMatch(/try again/i);
+    expect(text).not.toMatch(/admin/i);
+  });
+
+  it('after the 200, focus is inside the dialog, on Copy code', async () => {
+    post.mockResolvedValue({ data: ISSUED });
+    mount();
+    const dialog = await openFor('Sam Lee');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Issue code' }));
+    await screen.findByText('ABCD-EFGH-JKLM-NPQR');
+    const issuedDialog = screen.getByRole('dialog', {
+      name: 'Recovery code for Sam Lee',
+    });
+    await waitFor(() =>
+      expect(issuedDialog.contains(document.activeElement)).toBe(true),
+    );
+    expect(document.activeElement).toBe(
+      within(issuedDialog).getByRole('button', { name: /Copy code/ }),
+    );
+  });
+
+  it('the code is never stored, logged, or put in the URL or title', async () => {
+    const setItem = jest.spyOn(Storage.prototype, 'setItem');
+    const logs = (['log', 'info', 'warn', 'error', 'debug'] as const).map(
+      (level) => jest.spyOn(console, level).mockImplementation(() => undefined),
+    );
+    post.mockResolvedValue({ data: ISSUED });
+    mount();
+    fireEvent.click(
+      within(await openFor('Sam Lee')).getByRole('button', {
+        name: 'Issue code',
+      }),
+    );
+    await screen.findByText('ABCD-EFGH-JKLM-NPQR');
+    fireEvent.click(screen.getByRole('button', { name: 'Done' }));
+
+    const seen = JSON.stringify([
+      setItem.mock.calls,
+      ...logs.map((spy) => spy.mock.calls.map((call) => call.map(String))),
+    ]);
+    expect(seen).not.toContain('ABCD-EFGH-JKLM-NPQR');
+    expect(window.location.href).not.toContain('ABCD-EFGH-JKLM-NPQR');
+    expect(document.title).not.toContain('ABCD-EFGH-JKLM-NPQR');
+    setItem.mockRestore();
+    logs.forEach((spy) => spy.mockRestore());
   });
 
   it('a 200 without a usable code shows an error, never an empty code', async () => {

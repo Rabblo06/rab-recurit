@@ -1,0 +1,9 @@
+/*
+ * The "Confirm it's you" prompt is the top layer (security review of #511): it opens while another dialog's request is
+ * in flight, so it must sit above every other dialog layer: the global .modal-overlay (100), the side panel (110), the
+ * account-security modals (.modal-overlay.acs-modal-layer, 120) and the availability-conflict dialog (1300). Same
+ * specificity as those rules, higher value.
+ */
+.modal-overlay.step-up-layer {
+  z-index: 1400;
+}
