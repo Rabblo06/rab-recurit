@@ -151,9 +151,9 @@ struct HTTPResult: @unchecked Sendable {
 /// - Base URL includes `/rest/v1`; paths add `/auth/me`, `/offers`, ...
 /// - Every request carries `X-Client-Platform: mobile` (the server then
 ///   returns the refresh token in the JSON body instead of a web cookie),
-///   `X-Client-Capabilities: mfa-verify` (this build can finish a 2FA
-///   sign-in challenge) and `Authorization: Bearer <access>` when a token is
-///   stored.
+///   `X-Client-Capabilities: mfa-verify,mfa-enrol` (this build can finish a
+///   2FA sign-in challenge, and set two-factor up during sign-in) and
+///   `Authorization: Bearer <access>` when a token is stored.
 /// - 401 on a non-auth path (or `/auth/me`, `/auth/logout`) triggers ONE
 ///   shared refresh, then ONE retry under the same identity generation.
 ///   A request dispatched before a logout/account switch is never replayed
@@ -178,7 +178,7 @@ public final class APIClient: @unchecked Sendable {
     /// and never a credential: it can only ENABLE the challenge path, never
     /// skip a check. Same value as the Flutter app's header.
     public static let capabilitiesHeaderName = "X-Client-Capabilities"
-    public static let capabilitiesHeaderValue = "mfa-verify"
+    public static let capabilitiesHeaderValue = "mfa-verify,mfa-enrol"
     /// Headers `RequestOptions.headers` may never set (lower-cased).
     static let reservedHeaderNames: Set<String> = [
         "authorization", "content-type", "accept", "cookie", "host",
@@ -399,6 +399,40 @@ public final class APIClient: @unchecked Sendable {
         await cancelAllRequests()
         await session.reset()
         temporaryFiles.purge()
+    }
+
+    /// Revokes a session the server issued but this app never stored (a
+    /// second-factor sign-in dropped before it finished: a cancel, a logout,
+    /// a late or malformed answer). `POST /auth/logout` with THAT session's
+    /// own bearer; the refresh token in the body is optional server-side, so
+    /// an answer carrying only an access token is still revoked. On a 401
+    /// (the bearer expired while a screen stayed open), its refresh token is
+    /// exchanged ONCE and the logout sent once more with the new bearer; with
+    /// only a refresh token, the exchange comes first. The new pair lives in
+    /// this function only: nothing is stored, and the stored session and the
+    /// identity generation are never touched. Never retried further; errors
+    /// are ignored (the session still ends at its idle and absolute limits).
+    public func revokeUnstoredSession(accessToken: String?, refreshToken: String?) async {
+        let access = accessToken.flatMap { $0.isEmpty ? nil : $0 }
+        let refresh = refreshToken.flatMap { $0.isEmpty ? nil : $0 }
+        if let access {
+            guard let status = await logoutUnstored(bearer: access, refreshToken: refresh),
+                  status == 401, refresh != nil
+            else { return }
+        }
+        guard let presented = refresh,
+              let pair = try? await fetchRefreshedTokens(presented), !pair.accessToken.isEmpty
+        else { return }
+        _ = await logoutUnstored(bearer: pair.accessToken, refreshToken: pair.refreshToken.isEmpty ? presented : pair.refreshToken)
+    }
+
+    /// One `POST /auth/logout` under an explicit bearer. nil = no answer.
+    private func logoutUnstored(bearer: String, refreshToken: String?) async -> Int? {
+        guard let body = try? encode(LogoutBody(refreshToken: refreshToken, pushDeviceId: nil)),
+              let request = try? makeRequest(.post, "/auth/logout", body: body, bearer: bearer, timeout: 10),
+              let result = try? await transport(request, timeout: 10)
+        else { return nil }
+        return result.response.statusCode
     }
 
     // MARK: - Core

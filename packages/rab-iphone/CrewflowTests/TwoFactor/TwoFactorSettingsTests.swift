@@ -20,12 +20,33 @@ private final class FixedFence: TwoFactorSessionFence {
 private final class FakeSecondFactorSession: SecondFactorVerifying {
     var secondFactorChallenge: SecondFactorChallenge? = SecondFactorChallenge(token: "t", expiresAt: nil, email: "sam.staff@example.com")
     var results: [SecondFactorVerifyResult] = []
+    var startResults: [SecondFactorEnrolmentStartResult] = []
+    var confirmResults: [SecondFactorEnrolmentConfirmResult] = []
+    var finishResults: [SecondFactorVerifyResult] = []
     private(set) var calls: [(code: String, method: SecondFactorMethod)] = []
+    private(set) var confirmCalls: [String] = []
+    private(set) var starts = 0
+    private(set) var finishes = 0
     private(set) var cancels = 0
 
     func verifySecondFactor(code: String, method: SecondFactorMethod) async -> SecondFactorVerifyResult {
         calls.append((code, method))
         return results.isEmpty ? .ignored : results.removeFirst()
+    }
+
+    func startSecondFactorEnrolment() async -> SecondFactorEnrolmentStartResult {
+        starts += 1
+        return startResults.isEmpty ? .ignored : startResults.removeFirst()
+    }
+
+    func confirmSecondFactorEnrolment(code: String) async -> SecondFactorEnrolmentConfirmResult {
+        confirmCalls.append(code)
+        return confirmResults.isEmpty ? .ignored : confirmResults.removeFirst()
+    }
+
+    func finishHeldSignIn() async -> SecondFactorVerifyResult {
+        finishes += 1
+        return finishResults.isEmpty ? .ignored : finishResults.removeFirst()
     }
 
     func cancelSecondFactor() async { cancels += 1 }
@@ -244,7 +265,7 @@ final class TwoFactorFlowTests: XCTestCase {
         XCTAssertEqual(server.requests(to: "/auth/refresh").count, 1, "an expired access token refreshes once on /auth/mfa")
         XCTAssertEqual(server.requests(to: "/auth/mfa").count, 2)
         XCTAssertEqual(tokens.accessToken(), "access-token-2")
-        XCTAssertEqual(server.requests(to: "/auth/mfa").last?.value(forHTTPHeaderField: "X-Client-Capabilities"), "mfa-verify")
+        XCTAssertEqual(server.requests(to: "/auth/mfa").last?.value(forHTTPHeaderField: "X-Client-Capabilities"), "mfa-verify,mfa-enrol")
     }
 
     func testStatusFailureShowsRetryNotOff() async throws {
