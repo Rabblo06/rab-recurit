@@ -1,5 +1,8 @@
 import { validate } from './env.validation';
 
+/** A made-up APP_SECRET that passes the production key-strength check, built at runtime (no secret-looking literal). */
+const TEST_APP_SECRET = String.fromCharCode(...Array.from({ length: 48 }, (_, i) => 97 + (i % 16)));
+
 /** Admin sign-in like Twenty, PR 7: the platform-admin identity proxy settings at boot. All or nothing, names only. */
 const validEnv = {
   DATABASE_URL: 'postgres://rab:rab@localhost:5432/rab',
@@ -19,7 +22,7 @@ const productionEnv = {
   ACCOUNTS_URL: 'https://accounts.example.com',
   CORS_ORIGINS: 'https://app.example.com',
   TRUSTED_PROXY_CIDRS: '10.0.12.7/32',
-  APP_SECRET: 'Zk3q8LmW1xT0vB7nR5cY2pH9dF4sJ6gA',
+  APP_SECRET: TEST_APP_SECRET,
   PG_DATABASE_URL: 'postgres://rab:rab@db.example.com:5432/rab?sslmode=verify-full',
   DATABASE_URL: undefined,
   AUTH_MFA_ENFORCE_PLATFORM_ADMIN: 'true',

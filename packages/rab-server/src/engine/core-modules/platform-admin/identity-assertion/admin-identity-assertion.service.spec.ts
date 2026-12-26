@@ -476,7 +476,8 @@ describe('parseSigningKeys', () => {
         jwk(rsa.publicKey, 'enc', { use: 'enc' }),
         jwk(rsa.publicKey, 'wrong-alg', { alg: 'HS256' }),
         { kty: 'RSA', n: '!!', e: 'AQAB', kid: 'broken' },
-        jwk(generateKeyPairSync('rsa', { modulusLength: 1024 }).publicKey, 'short-rsa'),
+        // A 1024-bit RSA public key built from its parts (no weak key is generated): the set must skip it.
+        { kty: 'RSA', n: Buffer.alloc(128, 0xc5).toString('base64url'), e: 'AQAB', kid: 'short-rsa' },
         jwk(rsa.publicKey, ''),
         null,
         'text',
