@@ -1472,25 +1472,25 @@ export class EnvironmentVariables {
   @IsOptional()
   @IsString()
   @MaxLength(64)
-  PLATFORM_ADMIN_IDENTITY_ASSERTION_HEADER?: string;
+  SERVER_ADMIN_IDENTITY_ASSERTION_HEADER?: string;
 
-  /** See PLATFORM_ADMIN_IDENTITY_ASSERTION_HEADER. https:// (production: not localhost); no credentials in the URL. */
+  /** See SERVER_ADMIN_IDENTITY_ASSERTION_HEADER. https:// (production: not localhost); no credentials in the URL. */
   @IsOptional()
   @IsString()
   @MaxLength(2048)
-  PLATFORM_ADMIN_IDENTITY_ASSERTION_JWKS_URL?: string;
+  SERVER_ADMIN_IDENTITY_ASSERTION_JWKS_URL?: string;
 
-  /** See PLATFORM_ADMIN_IDENTITY_ASSERTION_HEADER. Compared exactly with the assertion's `iss`. */
+  /** See SERVER_ADMIN_IDENTITY_ASSERTION_HEADER. Compared exactly with the assertion's `iss`. */
   @IsOptional()
   @IsString()
   @MaxLength(2048)
-  PLATFORM_ADMIN_IDENTITY_ASSERTION_ISSUER?: string;
+  SERVER_ADMIN_IDENTITY_ASSERTION_ISSUER?: string;
 
-  /** See PLATFORM_ADMIN_IDENTITY_ASSERTION_HEADER. Must appear in the assertion's `aud`. */
+  /** See SERVER_ADMIN_IDENTITY_ASSERTION_HEADER. Must appear in the assertion's `aud`. */
   @IsOptional()
   @IsString()
   @MaxLength(2048)
-  PLATFORM_ADMIN_IDENTITY_ASSERTION_AUDIENCE?: string;
+  SERVER_ADMIN_IDENTITY_ASSERTION_AUDIENCE?: string;
 
   /**
    * `exempt` (default): sign-ins to the mobile apps (staff_app / venue_manager_app) are never challenged — the mobile

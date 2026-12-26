@@ -15841,8 +15841,8 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 
 ### Admin sign-in like Twenty, PR 7: the optional platform-admin identity proxy (2026-12-26, lane tw-be)
 
-- **What changed.** There are four new optional settings, `PLATFORM_ADMIN_IDENTITY_ASSERTION_{HEADER,JWKS_URL,ISSUER,AUDIENCE}`,
-  modelled on Twenty's `SERVER_ADMIN_IDENTITY_ASSERTION_*`. They are off by default: with none set, nothing changes and
+- **What changed.** There are four new optional settings, `SERVER_ADMIN_IDENTITY_ASSERTION_{HEADER,JWKS_URL,ISSUER,AUDIENCE}`,
+  named and modelled exactly like Twenty's settings (owner prompt, row 12). They are off by default: with none set, nothing changes and
   no I/O is added.
 - **When all four are set,** every authenticated request whose actor is a platform admin must carry, in the configured
   header, a JWT from the identity proxy (for example Cloudflare Access, header `Cf-Access-Jwt-Assertion`) that meets all

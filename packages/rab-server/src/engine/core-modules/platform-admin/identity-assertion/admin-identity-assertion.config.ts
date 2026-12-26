@@ -11,10 +11,10 @@
  */
 
 export const ADMIN_IDENTITY_ASSERTION_VARIABLES = [
-  'PLATFORM_ADMIN_IDENTITY_ASSERTION_HEADER',
-  'PLATFORM_ADMIN_IDENTITY_ASSERTION_JWKS_URL',
-  'PLATFORM_ADMIN_IDENTITY_ASSERTION_ISSUER',
-  'PLATFORM_ADMIN_IDENTITY_ASSERTION_AUDIENCE',
+  'SERVER_ADMIN_IDENTITY_ASSERTION_HEADER',
+  'SERVER_ADMIN_IDENTITY_ASSERTION_JWKS_URL',
+  'SERVER_ADMIN_IDENTITY_ASSERTION_ISSUER',
+  'SERVER_ADMIN_IDENTITY_ASSERTION_AUDIENCE',
 ] as const;
 
 export type AdminIdentityAssertionVariable = (typeof ADMIN_IDENTITY_ASSERTION_VARIABLES)[number];
@@ -73,20 +73,20 @@ export function adminIdentityAssertionConfigProblems(
   const problems: string[] = [];
   if (missing.length > 0) {
     problems.push(
-      `The platform-admin identity proxy is all or nothing: set all four PLATFORM_ADMIN_IDENTITY_ASSERTION_* variables or none. Missing: ${missing.join(', ')}.`,
+      `The platform-admin identity proxy is all or nothing: set all four SERVER_ADMIN_IDENTITY_ASSERTION_* variables or none. Missing: ${missing.join(', ')}.`,
     );
   }
 
-  const header = valueOf(env, 'PLATFORM_ADMIN_IDENTITY_ASSERTION_HEADER')?.toLowerCase();
+  const header = valueOf(env, 'SERVER_ADMIN_IDENTITY_ASSERTION_HEADER')?.toLowerCase();
   if (header !== undefined) {
     if (!HEADER_NAME.test(header)) {
-      problems.push('PLATFORM_ADMIN_IDENTITY_ASSERTION_HEADER must be a plain header name (letters, digits and hyphens, at most 64), for example Cf-Access-Jwt-Assertion.');
+      problems.push('SERVER_ADMIN_IDENTITY_ASSERTION_HEADER must be a plain header name (letters, digits and hyphens, at most 64), for example Cf-Access-Jwt-Assertion.');
     } else if (RESERVED_HEADERS.has(header) || header.startsWith('x-forwarded-') || header === 'forwarded') {
-      problems.push('PLATFORM_ADMIN_IDENTITY_ASSERTION_HEADER names a header the API already uses for something else. Use the header your identity proxy adds, for example Cf-Access-Jwt-Assertion.');
+      problems.push('SERVER_ADMIN_IDENTITY_ASSERTION_HEADER names a header the API already uses for something else. Use the header your identity proxy adds, for example Cf-Access-Jwt-Assertion.');
     }
   }
 
-  const jwksUrl = valueOf(env, 'PLATFORM_ADMIN_IDENTITY_ASSERTION_JWKS_URL');
+  const jwksUrl = valueOf(env, 'SERVER_ADMIN_IDENTITY_ASSERTION_JWKS_URL');
   if (jwksUrl !== undefined) {
     let url: URL | null = null;
     try {
@@ -95,7 +95,7 @@ export function adminIdentityAssertionConfigProblems(
       url = null;
     }
     if (!url) {
-      problems.push('PLATFORM_ADMIN_IDENTITY_ASSERTION_JWKS_URL must be a full URL.');
+      problems.push('SERVER_ADMIN_IDENTITY_ASSERTION_JWKS_URL must be a full URL.');
     } else {
       const loopback = isLoopbackHost(url.hostname);
       const httpsOk = url.protocol === 'https:' && !(production && loopback);
@@ -103,11 +103,11 @@ export function adminIdentityAssertionConfigProblems(
       if (!httpsOk && !localHttpOk) {
         problems.push(
           production
-            ? 'PLATFORM_ADMIN_IDENTITY_ASSERTION_JWKS_URL must be an https:// URL that is not localhost.'
-            : 'PLATFORM_ADMIN_IDENTITY_ASSERTION_JWKS_URL must be https:// (http:// only for a localhost mock outside production).',
+            ? 'SERVER_ADMIN_IDENTITY_ASSERTION_JWKS_URL must be an https:// URL that is not localhost.'
+            : 'SERVER_ADMIN_IDENTITY_ASSERTION_JWKS_URL must be https:// (http:// only for a localhost mock outside production).',
         );
       }
-      if (url.username || url.password) problems.push('PLATFORM_ADMIN_IDENTITY_ASSERTION_JWKS_URL must not contain a user name or password.');
+      if (url.username || url.password) problems.push('SERVER_ADMIN_IDENTITY_ASSERTION_JWKS_URL must not contain a user name or password.');
     }
   }
   return problems;
@@ -128,10 +128,10 @@ export function readAdminIdentityAssertionConfig(
   return {
     state: 'on',
     config: {
-      header: valueOf(env, 'PLATFORM_ADMIN_IDENTITY_ASSERTION_HEADER')!.toLowerCase(),
-      jwksUrl: valueOf(env, 'PLATFORM_ADMIN_IDENTITY_ASSERTION_JWKS_URL')!,
-      issuer: valueOf(env, 'PLATFORM_ADMIN_IDENTITY_ASSERTION_ISSUER')!,
-      audience: valueOf(env, 'PLATFORM_ADMIN_IDENTITY_ASSERTION_AUDIENCE')!,
+      header: valueOf(env, 'SERVER_ADMIN_IDENTITY_ASSERTION_HEADER')!.toLowerCase(),
+      jwksUrl: valueOf(env, 'SERVER_ADMIN_IDENTITY_ASSERTION_JWKS_URL')!,
+      issuer: valueOf(env, 'SERVER_ADMIN_IDENTITY_ASSERTION_ISSUER')!,
+      audience: valueOf(env, 'SERVER_ADMIN_IDENTITY_ASSERTION_AUDIENCE')!,
     },
   };
 }

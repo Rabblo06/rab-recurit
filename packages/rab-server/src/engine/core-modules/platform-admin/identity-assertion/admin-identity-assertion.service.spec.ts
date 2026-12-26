@@ -52,10 +52,10 @@ function b64(value: unknown): string {
 }
 
 const ON = {
-  PLATFORM_ADMIN_IDENTITY_ASSERTION_HEADER: 'Cf-Access-Jwt-Assertion',
-  PLATFORM_ADMIN_IDENTITY_ASSERTION_JWKS_URL: JWKS_URL,
-  PLATFORM_ADMIN_IDENTITY_ASSERTION_ISSUER: ISSUER,
-  PLATFORM_ADMIN_IDENTITY_ASSERTION_AUDIENCE: AUDIENCE,
+  SERVER_ADMIN_IDENTITY_ASSERTION_HEADER: 'Cf-Access-Jwt-Assertion',
+  SERVER_ADMIN_IDENTITY_ASSERTION_JWKS_URL: JWKS_URL,
+  SERVER_ADMIN_IDENTITY_ASSERTION_ISSUER: ISSUER,
+  SERVER_ADMIN_IDENTITY_ASSERTION_AUDIENCE: AUDIENCE,
 };
 
 function harness(values: Record<string, string | undefined> = ON, opts: { keys?: unknown[]; email?: string | null; dbFails?: boolean } = {}) {
@@ -98,7 +98,7 @@ describe('AdminIdentityAssertionService (PR 7, the platform-admin identity proxy
     });
 
     it('empty values (compose `${X:-}`) count as unset', async () => {
-      const h = harness({ PLATFORM_ADMIN_IDENTITY_ASSERTION_HEADER: '', PLATFORM_ADMIN_IDENTITY_ASSERTION_JWKS_URL: '  ' });
+      const h = harness({ SERVER_ADMIN_IDENTITY_ASSERTION_HEADER: '', SERVER_ADMIN_IDENTITY_ASSERTION_JWKS_URL: '  ' });
       expect(h.service.enabled).toBe(false);
       await expect(h.check({})).resolves.toBe('not_required');
     });
@@ -239,7 +239,7 @@ describe('AdminIdentityAssertionService (PR 7, the platform-admin identity proxy
 
   describe('an unusable configuration at runtime (boot normally refuses it first)', () => {
     it('a partial set refuses every platform-admin request (403) and is never treated as off', async () => {
-      const h = harness({ PLATFORM_ADMIN_IDENTITY_ASSERTION_HEADER: 'Cf-Access-Jwt-Assertion' });
+      const h = harness({ SERVER_ADMIN_IDENTITY_ASSERTION_HEADER: 'Cf-Access-Jwt-Assertion' });
       expect(h.service.enabled).toBe(true);
       expect(await h.outcome({ [HEADER]: valid() })).toBe(403);
       await expect(h.check({}, { ...ADMIN, isPlatformAdmin: false })).resolves.toBe('not_required');

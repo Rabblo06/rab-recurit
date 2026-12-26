@@ -26,20 +26,20 @@ const productionEnv = {
 };
 
 const proxy = {
-  PLATFORM_ADMIN_IDENTITY_ASSERTION_HEADER: 'Cf-Access-Jwt-Assertion',
-  PLATFORM_ADMIN_IDENTITY_ASSERTION_JWKS_URL: 'https://team.cloudflareaccess.com/cdn-cgi/access/certs',
-  PLATFORM_ADMIN_IDENTITY_ASSERTION_ISSUER: 'https://team.cloudflareaccess.com',
-  PLATFORM_ADMIN_IDENTITY_ASSERTION_AUDIENCE: 'aud-tag',
+  SERVER_ADMIN_IDENTITY_ASSERTION_HEADER: 'Cf-Access-Jwt-Assertion',
+  SERVER_ADMIN_IDENTITY_ASSERTION_JWKS_URL: 'https://team.cloudflareaccess.com/cdn-cgi/access/certs',
+  SERVER_ADMIN_IDENTITY_ASSERTION_ISSUER: 'https://team.cloudflareaccess.com',
+  SERVER_ADMIN_IDENTITY_ASSERTION_AUDIENCE: 'aud-tag',
 };
 
-describe('validate: PLATFORM_ADMIN_IDENTITY_ASSERTION_*', () => {
+describe('validate: SERVER_ADMIN_IDENTITY_ASSERTION_*', () => {
   it('off by default: none set boots, and so do four empty values', () => {
     expect(() => validate(validEnv)).not.toThrow();
     expect(() => validate({ ...validEnv, ...Object.fromEntries(Object.keys(proxy).map((k) => [k, ''])) })).not.toThrow();
   });
 
   it('all four set boots, in development and in production', () => {
-    expect(validate({ ...validEnv, ...proxy }).PLATFORM_ADMIN_IDENTITY_ASSERTION_HEADER).toBe('Cf-Access-Jwt-Assertion');
+    expect(validate({ ...validEnv, ...proxy }).SERVER_ADMIN_IDENTITY_ASSERTION_HEADER).toBe('Cf-Access-Jwt-Assertion');
     expect(() => validate({ ...validEnv, ...productionEnv, ...proxy, NODE_ENV: 'production' })).not.toThrow();
   });
 
@@ -56,26 +56,26 @@ describe('validate: PLATFORM_ADMIN_IDENTITY_ASSERTION_*', () => {
   it('production: an http or localhost key URL refuses to boot (any production signal)', () => {
     for (const url of ['http://team.cloudflareaccess.com/certs', 'https://localhost/certs', 'http://127.0.0.1:9999/certs']) {
       for (const signal of [{ NODE_ENV: 'production' }, { NODE_ENV: 'production', RAB_RUNTIME_ENV: 'production' }]) {
-        expect(() => validate({ ...validEnv, ...productionEnv, ...proxy, PLATFORM_ADMIN_IDENTITY_ASSERTION_JWKS_URL: url, ...signal })).toThrow(/JWKS_URL must be an https/);
+        expect(() => validate({ ...validEnv, ...productionEnv, ...proxy, SERVER_ADMIN_IDENTITY_ASSERTION_JWKS_URL: url, ...signal })).toThrow(/JWKS_URL must be an https/);
       }
     }
   });
 
   it('development: a localhost http mock is allowed; a remote http URL is not', () => {
-    expect(() => validate({ ...validEnv, ...proxy, PLATFORM_ADMIN_IDENTITY_ASSERTION_JWKS_URL: 'http://127.0.0.1:9999/certs' })).not.toThrow();
-    expect(() => validate({ ...validEnv, ...proxy, PLATFORM_ADMIN_IDENTITY_ASSERTION_JWKS_URL: 'http://team.cloudflareaccess.com/certs' })).toThrow(/JWKS_URL must be https/);
+    expect(() => validate({ ...validEnv, ...proxy, SERVER_ADMIN_IDENTITY_ASSERTION_JWKS_URL: 'http://127.0.0.1:9999/certs' })).not.toThrow();
+    expect(() => validate({ ...validEnv, ...proxy, SERVER_ADMIN_IDENTITY_ASSERTION_JWKS_URL: 'http://team.cloudflareaccess.com/certs' })).toThrow(/JWKS_URL must be https/);
   });
 
   it('a header the API already uses, or a malformed header name, refuses to boot', () => {
     for (const header of ['Authorization', 'Cookie', 'X-Forwarded-For', 'X-Client-Capabilities', 'X-Inspect-Session-Id']) {
-      expect(() => validate({ ...validEnv, ...proxy, PLATFORM_ADMIN_IDENTITY_ASSERTION_HEADER: header })).toThrow(/already uses/);
+      expect(() => validate({ ...validEnv, ...proxy, SERVER_ADMIN_IDENTITY_ASSERTION_HEADER: header })).toThrow(/already uses/);
     }
     for (const header of ['Cf Access', 'cf_access', '-leading']) {
-      expect(() => validate({ ...validEnv, ...proxy, PLATFORM_ADMIN_IDENTITY_ASSERTION_HEADER: header })).toThrow(/plain header name/);
+      expect(() => validate({ ...validEnv, ...proxy, SERVER_ADMIN_IDENTITY_ASSERTION_HEADER: header })).toThrow(/plain header name/);
     }
   });
 
   it('credentials in the key URL refuse to boot', () => {
-    expect(() => validate({ ...validEnv, ...proxy, PLATFORM_ADMIN_IDENTITY_ASSERTION_JWKS_URL: 'https://user:pw@team.cloudflareaccess.com/certs' })).toThrow(/user name or password/);
+    expect(() => validate({ ...validEnv, ...proxy, SERVER_ADMIN_IDENTITY_ASSERTION_JWKS_URL: 'https://user:pw@team.cloudflareaccess.com/certs' })).toThrow(/user name or password/);
   });
 });

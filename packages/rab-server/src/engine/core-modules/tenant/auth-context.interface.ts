@@ -65,7 +65,7 @@ export interface AuthContext {
   inspectedBy?: string;
   /**
    * Admin sign-in like Twenty, PR 7: set by `JwtAuthGuard` to 'verified' only when the platform-admin identity proxy
-   * (PLATFORM_ADMIN_IDENTITY_ASSERTION_*) is on and THIS request carried a valid assertion for the admin's own email.
+   * (SERVER_ADMIN_IDENTITY_ASSERTION_*) is on and THIS request carried a valid assertion for the admin's own email.
    * `PlatformAdminGuard` requires it while the option is on. Never derived from a token, a body, a header value or Redis.
    */
   adminIdentityAssertion?: 'verified';

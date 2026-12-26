@@ -10,7 +10,7 @@ import { ADMIN_IDENTITY_ASSERTION_VARIABLES, AdminIdentityAssertionConfig, readA
 /**
  * Admin sign-in like Twenty, PR 7 (doc row 12): the optional platform-admin identity proxy (for example Cloudflare Access).
  *
- * Off by default (no PLATFORM_ADMIN_IDENTITY_ASSERTION_* set): `check` returns 'not_required' at once and nothing else
+ * Off by default (no SERVER_ADMIN_IDENTITY_ASSERTION_* set): `check` returns 'not_required' at once and nothing else
  * changes. On: every authenticated request whose actor is a platform admin must carry, in the configured header, a JWT
  *   - signed by a key published at the JWKS URL (RS256 with an RSA key, ES256 with a P-256 key; nothing else, and never a
  *     shared-secret algorithm, which would let anyone holding the PUBLIC key sign);

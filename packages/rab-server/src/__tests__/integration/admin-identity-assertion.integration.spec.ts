@@ -61,10 +61,10 @@ describeIfDb('platform-admin identity proxy (PR 7, integration)', () => {
     });
   const turnOn = () =>
     Object.assign(overrides, {
-      PLATFORM_ADMIN_IDENTITY_ASSERTION_HEADER: HEADER,
-      PLATFORM_ADMIN_IDENTITY_ASSERTION_JWKS_URL: jwksUrl,
-      PLATFORM_ADMIN_IDENTITY_ASSERTION_ISSUER: ISSUER,
-      PLATFORM_ADMIN_IDENTITY_ASSERTION_AUDIENCE: AUDIENCE,
+      SERVER_ADMIN_IDENTITY_ASSERTION_HEADER: HEADER,
+      SERVER_ADMIN_IDENTITY_ASSERTION_JWKS_URL: jwksUrl,
+      SERVER_ADMIN_IDENTITY_ASSERTION_ISSUER: ISSUER,
+      SERVER_ADMIN_IDENTITY_ASSERTION_AUDIENCE: AUDIENCE,
     });
   const get = (path: string, token: string, value?: string) => {
     const req = http().get(path).set('Authorization', `Bearer ${token}`);
@@ -141,11 +141,11 @@ describeIfDb('platform-admin identity proxy (PR 7, integration)', () => {
 
   it('option on, keys cannot be fetched: 503 AUTH_UNAVAILABLE (fail closed), never a pass', async () => {
     Object.assign(overrides, {
-      PLATFORM_ADMIN_IDENTITY_ASSERTION_HEADER: HEADER,
+      SERVER_ADMIN_IDENTITY_ASSERTION_HEADER: HEADER,
       // Nothing listens here (port 9 is discard): the fetch fails.
-      PLATFORM_ADMIN_IDENTITY_ASSERTION_JWKS_URL: 'http://127.0.0.1:9/cdn-cgi/access/certs',
-      PLATFORM_ADMIN_IDENTITY_ASSERTION_ISSUER: ISSUER,
-      PLATFORM_ADMIN_IDENTITY_ASSERTION_AUDIENCE: AUDIENCE,
+      SERVER_ADMIN_IDENTITY_ASSERTION_JWKS_URL: 'http://127.0.0.1:9/cdn-cgi/access/certs',
+      SERVER_ADMIN_IDENTITY_ASSERTION_ISSUER: ISSUER,
+      SERVER_ADMIN_IDENTITY_ASSERTION_AUDIENCE: AUDIENCE,
     });
     const res = await get(ADMIN_ROUTE, adminToken, assertion({ email: admin.email }));
     expect(res.status).toBe(503);
