@@ -8,9 +8,8 @@ import { LogicFunctionExecutionModule } from './logic-function-execution.module'
  * The Worker's single entry into logic-function execution: no controller (http: false), only the tool provider that
  * registers with the Worker's AiToolRegistry so a chat turn there offers the owner's AI-tool functions.
  *
- * NOT WIRED YET. Importing it from rab-worker's worker.module.ts adds one deep import (worker-deep-import 18 -> 19 for
- * that file, this one target), which needs the owner's approval in tools/import-boundaries.approved.json first. Until
- * then Worker chat offers no fn_ tools, which fails closed: nothing runs.
+ * Imported by rab-worker's worker.module.ts: the one deep import the owner approved (A4 / H58, 2026-12-26;
+ * worker-deep-import 18 -> 19 for that file, this one target). Keep it the only logic-function import there.
  */
 @Module({
   imports: [LogicFunctionExecutionModule.register({ imports: [LogicFunctionModule, LogicFunctionRunnerModule], http: false })],

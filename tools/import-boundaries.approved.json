@@ -10,15 +10,5 @@
     "  \"target\": \"packages/rab-server/src/<path>.ts\", \"approved\": \"owner YYYY-MM-DD\", \"reason\": \"PR #NNN: imports <target>, because ...\" }",
     "`target` is the resolved import target exactly as --list prints it; with it, the growth must be edges to that target."
   ],
-  "approved": [
-    {
-      "rule": "worker-deep-import",
-      "file": "packages/rab-worker/src/worker.module.ts",
-      "from": 18,
-      "to": 19,
-      "target": "packages/rab-server/src/modules/logic-function/logic-function-executor/logic-function-worker.module.ts",
-      "approved": "owner 2026-12-26",
-      "reason": "PR #494 (owner answer A4 / H58): the Worker imports only the one-file LogicFunctionWorkerModule wrapper so AI chat can load saved functions as tools (without the wrapper it would be 21); single edge, LogicFunctionWorkerModule only; delete this entry in the PR that uses it (#494), once used"
-    }
-  ]
+  "approved": []
 }

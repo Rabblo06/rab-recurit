@@ -1002,10 +1002,10 @@ describeIfDb('apps-sec: logic-function access boundaries (integration)', () => {
       expect(declared.has(key)).toBe(true);
   });
 
-  // ── Worker chat today (owner decision H58 pending): no custom tool source there, so no fn_ tools, fail closed ────────
+  // ── Worker chat (owner A4 / H58, 2026-12-26): the one-file wrapper registers the source; no source still fails closed ─
 
-  it('Worker chat (current behaviour, H58 pending): the Worker graph registers no custom tool source, so a turn offers no fn_ tool and executing one is unknown', async () => {
-    // Structural: the Worker composition does not import the logic-function execution module (the only source registrar).
+  it('Worker chat (owner A4 / H58): the Worker imports only LogicFunctionWorkerModule, which registers the tool source with no Apps route', async () => {
+    // Structural: the Worker composition reaches logic-function through exactly one import, the wrapper (the approved edge).
     const workerModule = readFileSync(
       resolvePath(
         __dirname,
@@ -1013,10 +1013,24 @@ describeIfDb('apps-sec: logic-function access boundaries (integration)', () => {
       ),
       'utf8',
     );
-    expect(workerModule).not.toMatch(
-      /LogicFunction(Execution|Worker)Module|modules\/logic-function/,
+    const logicFunctionImports = workerModule.match(/from '[^']*modules\/logic-function[^']*'/g) ?? [];
+    expect(logicFunctionImports).toEqual([
+      "from '@rab/server/modules/logic-function/logic-function-executor/logic-function-worker.module'",
+    ]);
+    expect(workerModule).not.toMatch(/LogicFunctionExecutionModule/);
+    const wrapper = readFileSync(
+      resolvePath(
+        __dirname,
+        '../../logic-function-executor/logic-function-worker.module.ts',
+      ),
+      'utf8',
     );
-    // Runtime: the same registry with no source registered (exactly the Worker's state) offers none and refuses the call.
+    expect(wrapper).toMatch(/http: false/);
+    // The Worker's runtime registration (one registry, the provider as its source, no controllers) is proven by
+    // rab-worker's worker-module-boot integration spec, which compiles the real WorkerModule.
+  });
+
+  it('a registry with no custom source registered (a graph without the wrapper) offers no fn_ tool and executing one is unknown', async () => {
     const slot = registry as unknown as { customSource: unknown };
     const registered = slot.customSource;
     expect(registered).toBeTruthy(); // the API graph's source (this kit boots AppModule)
@@ -1032,11 +1046,6 @@ describeIfDb('apps-sec: logic-function access boundaries (integration)', () => {
     } finally {
       slot.customSource = registered;
     }
-  });
-
-  it.skip('Worker chat after H58 (owner decision pending): the Worker registers the source and the owner sees their fn_ tools in chat', () => {
-    // Enable when WorkerModule registers LogicFunctionExecutionModule.register({ ..., http: false }) (owner decision H58):
-    // boot the Worker graph, assert the owner's enabled function is offered and runs, and B / C never see it.
   });
 
   // ── audit: metadata only ────────────────────────────────────────────────────────────────────────────────────────────
