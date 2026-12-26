@@ -15413,6 +15413,84 @@ before: hashed static files are cached long-term, and index.html is no-cache."
   the owner. (7) A malformed request line, 431 or socket timeout answered by Node itself carries no API header; through
   the edge it gets `no-store`.
 
+## 2026-12-22 — C1 session cache: HKDF/HMAC key, session-id and per-user/organisation index keys, immediate deletes (branch feat/c1-session-cache-invalidation; owner decisions C1 (a), C2 (b), H12, H13, H19; flag stays OFF; no SQL, no migration)
+
+- **What is cached:** for a cookie (web) request only, the result of `core.auth_find_session_by_web_token_hash($1)`:
+  `{sessionId, userId, organisationId, applicationTarget, absoluteExpiresAt}`. Nothing that grants anything: no roles,
+  permissions, status, revocation or idle state. Bearer requests never touch the cache. Behind
+  `USER_SESSION_CACHE_ENABLED`, which stays `false` in the env defaults and in both compose files (switching it on is a
+  later PR, owner H14).
+- **Liveness is never cached.** A hit skips only the lookup statement and its pool checkout (`RESET ROLE`): 2 statements
+  per cookie request. `AuthSecuritySnapshotService.build` (the `WITH user_row ... live ... credential_mismatch` statement,
+  then `assertLivenessFlags`/`assertActive`) still runs in PostgreSQL on every request, hit or miss, and binds
+  `live` to `family_id + user_id + organisation_id` and `credential_mismatch` to the presented cookie's hash (F-06). A
+  stale or forged entry therefore cannot name another session, user or organisation: PostgreSQL refuses it (401).
+- **Key derivation (H12):** `K = HKDF-SHA256(auth-context MAC key, salt empty, info 'crewflow/c1-session-cache/v1', 32)`
+  in `keyring.util.ts` (`resolveUserSessionCacheKey`), the one place it is derived. No new env var or secret. Keys are
+  `crewflow:{env}:usersession:v1:{kind}:HMAC-SHA256(K, kind + '\n' + value)` for kinds `tok` (cookie hash → entry),
+  `sid`, `user`, `org` (index sets). A Redis reader sees no token hash, session id, user id or organisation id (tests:
+  the key is not sha256 of the hash, differs from the MAC key and the other derived keys, and differs per environment).
+  The key, tokens and hashes are never logged.
+- **Owner H19 (2026-12-23), verbatim:** "the Redis cache lasts at most 60 s; every revoke deletes the cache key, then
+  re-checks; if Redis is down, it falls back to PostgreSQL (fail closed)." How each rule is met is in the three bullets
+  below (TTLs, Invalidation + L3 re-check, Failure modes). Also from H19: `bumpRole` stays unhooked; the platform-admin
+  revoke IS hooked (defence in depth); deletes keep running with the flag off.
+- **TTLs (H19 rule 1):** an entry lives `min(USER_SESSION_CACHE_TTL_SECONDS, 60 s, until the session's absolute expiry)`
+  (TO-4). 60 s is a hard-coded ceiling (`USER_SESSION_CACHE_MAX_TTL_SECONDS`); `USER_SESSION_CACHE_TTL_SECONDS` (1–60,
+  default 60) can only shorten it: a value above 60, below 1 or not a whole number refuses to boot (no override), and the
+  service clamps to 60 again (and caches nothing on a non-integer), so not even a validation bypass can raise it. Each fill does one MULTI: SET the entry,
+  then SADD + EXPIRE 120 s on its `sid`, `user` and `org` index sets (H13: an index always outlives what it lists). If
+  that MULTI fails, the entry is deleted again and the request continues uncached.
+- **Invalidation (immediate, after commit):** each revoke primitive calls `invalidateUserSessionCacheAfterCommit`, which
+  runs the delete through `AfterCommitPublisher` on the outermost commit (never before it; nothing on rollback), or at
+  once with no open transaction. A delete is SMEMBERS of the index, then DEL of every listed entry plus SREM of just
+  those members, in batches of 500. H19 rule 2, "deletes the cache key, then re-checks": after each pass the index is read
+  again and anything a concurrent fill added meanwhile is deleted too (at most 3 passes; deleting more than needed is
+  always safe). The authoritative re-check of such a fill is PostgreSQL's (next bullet). Hooked: `RefreshTokenService.revokeFamily` (session; also `revokeByToken`),
+  `revokeAllForUser` (user), `revokeAllForUserExcept` (user, so the kept session refills on its next request),
+  `revokeAllForOrganisation` (organisation), `SecurityVersionService.bumpUser` (user), `bumpOrganisation`
+  (organisation), `bumpPlatformAdmin` (user), `revokeSessionsForPrivilegedGrant` (user), and (H19, defence in depth)
+  `PlatformAdminService.revoke` (user; its own raw `UPDATE core.platform_admin`, unchanged). Through these primitives:
+  logout, session supersede, refresh reuse detection, login handoff, password change/reset/admin reset, MFA
+  enable/disable/admin reset, admin sign-out everywhere, account/staff/manager suspension, user deletion, email change,
+  profile session revokes (one, all, all-but-this), organisation suspension and auth-provider changes, membership
+  changes, onboarding hand-over, the containment script, platform-admin grant (service, CLI, bootstrap) and platform-admin
+  revoke.
+- **L3 re-check after caching:** the guard writes the entry BEFORE the liveness statement runs, so that statement is the
+  re-read. Any 401 for a cookie request that hit or filled the entry deletes that entry (`dropRefusedSessionCacheEntry`).
+  So a revoke that commits between the lookup and the SET (the race) cannot leave a usable entry. 503s and the flag being
+  off delete nothing.
+- **Failure modes (fail closed, H19 rule 3):** Redis down, slow (150 ms command timeout, no offline queue), refusing (ACL)
+  or erroring → a GET is a miss and the request takes the uncached PostgreSQL path (the lookup and the liveness statement
+  both run in PostgreSQL), so a revoked session is refused; never fail open. A failed or timed-out SET leaves the request
+  uncached and deletes the entry again (best effort), so a half-applied MULTI never leaves an unindexed entry. A failed, skipped (in-flight cap) or
+  savepoint-discarded delete is logged as a warning (kind and reason only, no key or id) and never turns a successful
+  revoke into a failure. Warnings are throttled to one per 30 s per operation.
+- **Residual window:** an entry whose delete failed can live up to 60 s. During that time every request using it is still
+  refused by PostgreSQL liveness (and the refusal tries the delete again), so the residual is extra Redis reads, not
+  access. Deletes run even with the flag off (H19: keep), so turning the flag off and on cannot resurrect entries. Not
+  hooked, with the reason (H19: leave): `bumpRole` (no user or organisation to index; the entry holds no role data, and
+  roles are re-read every request).
+- **Known gap (H19 answer 4):** the A7 census job (counting live cache entries against live sessions) does not exist on
+  main; the PR that switches the flag on adds it. Until then the flag stays off.
+- **Tenant isolation:** the `org`/`user` index of organisation A lists only A's entries, so an organisation-wide revoke
+  for A deletes nothing of B's (integration test). The value comes only from the DB lookup keyed by the cookie hash.
+- **Tests:** unit (`user-session-cache.service.spec.ts`, `jwt-auth.guard.session-cache.spec.ts`,
+  `security-version.session-cache.spec.ts`, `after-commit-publisher.spec.ts`, `keyring.util.spec.ts`,
+  `refresh-token.service.spec.ts`, `request-path-redis-down.spec.ts`, and for H19 `env.validation.user-session-cache.spec.ts`
+  and `platform-admin.revoke-session-cache.spec.ts`), plus real-Redis integration
+  (`user-session-redis-cache.integration.spec.ts`, `auth-cache-integrity.integration.spec.ts`, both already run as the
+  restricted Redis user in CI). These cover the race, revoke followed by a request within 60 s, every revoke path, index
+  TTLs, a failed delete being logged while the request is still refused, Redis down, the key shape, tenant isolation, and
+  the statement count with the flag off and on (−2). H19 denials: a TTL above 60 refuses to boot, and a configured 600 s
+  (validation bypassed) still gives an entry of at most 60 s (unit and integration); a fill that lands while the revoke's
+  delete runs is deleted by the re-check pass, and the next request is refused; a revoke racing a fill whose guard-side
+  delete ALSO fails leaves a real HIT that PostgreSQL still refuses (401); Redis down for the revoke and the next request:
+  the revoke commits and the request is refused by PostgreSQL, a live session is served (guard unit test with the real
+  cache service over a dead Redis, including a read that times out, plus integration); the platform-admin revoke deletes
+  the demoted admin's entries after its commit (real cache service and after-commit publisher), and a refused, no-op or
+  rolled-back revoke (inspect-end or audit write failing after the hook) deletes nothing.
+
 ## 2026-12-22 — C2: the workspace routing cache is cleared by every state change that can make it wrong (owner decision TO-5, Phase D prerequisite; branch feat/c2-workspace-metadata-invalidation; no SQL; `WORKSPACE_METADATA_CACHE_ENABLED` stays OFF everywhere)
 
 - **What:** `WorkspaceMetadataCacheService` (the routing cache: workspace id → its READY physical schema, Redis, kind
@@ -15920,6 +15998,7 @@ Mitigation: only an empty or bootstrap-only database qualifies; every foreign, u
             refused at once; the limit is a hard total; nothing runs while waiting; every boot gate runs after it.
 Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour), or drop the emptyDatabase option in main.ts.
 ```
+
 ## 2026-12-26 — Web sign-in follow-ups to tw-be's contract: recovery codes typed freely, an issued recovery code that resets the factor continues as setup, the new limiter answers (branch tw-fe/web-contract-followups; client only, no SQL, no server change)
 
 - **Surface:** `packages/rab-front/src/features/auth/` only: `authErrors.ts`, `mfa/mfaApi.ts`, `mfa/MfaChallengeStep.tsx`. The routes and bodies are tw-be's contract §7 (C1, C2, C3, 7.4b), plan-docs/tw-ADMIN-SIGNIN-LIKE-TWENTY.md. No new route, header or stored data. The challenge token stays in component state only.
@@ -15935,6 +16014,59 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **Not changed:** the uniform 401; challenge binding to the web transport; the 300 s challenge (C7; the copy already says "a few minutes"); step-up screens (H64 open).
 - **SQL:** none.
 - **Tests:** `authErrors.spec.ts` (C1: three buckets with different server messages and waits get copy that depends only on the minutes, the same from the header or the body; a 503 limiter refusal with its cooldown; another 503 unchanged); `mfaApi.spec.ts` (the recovery limit is a cooldown; normalisation never rewrites letters); `MfaChallengeStep.spec.tsx` (free-form entry waits for 16 characters and sends the normalised code; a used code gets the wrong-code answer; the recovery limit is a cooldown, not a restart; a reset continues as setup on the new token, with the turned-off line only when `twoFactorTurnedOff` is literally `true` (no field, or the string "true", shows setup without it); cancel after a reset cancels the new token; a 409 `verify` is not a reset; 17 characters keep the button disabled and a forced submit sends nothing; a 200 with `twoFactorTurnedOff` shows the notice, focuses "Continue" and finishes once; a 200 without it finishes at once; a failed finish after the notice ends at "We couldn't finish signing you in").
+
+## 2026-12-26 — A11 (a): a revoked session's open realtime streams close right after the revoke commits; the 30 s heartbeat stays the backstop (owner A11 via main, 26 Dec; branch feat/a11-realtime-kill-on-revoke; no SQL)
+
+- **Threat:** an attacker holding a stolen session keeps an open SSE stream (`GET /rest/v1/realtime/stream`) after the owner
+  of the account, an admin or "sign out everywhere" revokes that session. Before this change the stream kept receiving
+  events until its next heartbeat (`REALTIME_HEARTBEAT_INTERVAL_MS`, 30 s): up to 30 s of offer, shift, attendance,
+  notification and payroll-record events (ids and types only, never payloads) after the revoke.
+- **Control:** `RealtimeKillService.killAfterCommit(manager, targets, reason)` (engine/core-modules/realtime) publishes a
+  `session.kill` frame on `crewflow:{env}:rt:user:{userId}` after the revoke's OUTERMOST commit. It reuses the engine
+  `AfterCommitPublisher` (the same mechanism as the notify fast path and the audit-event producer): never inside the
+  transaction, discarded by any TypeORM-managed rollback on the query runner (savepoint included; a raw-SQL `ROLLBACK TO
+  SAVEPOINT` is not seen, so the follow-up registers kills outside raw savepoints: review L1), detached from the caller. The gateway
+  recognises the frame FIRST in its channel handler and, in every branch, never forwards it or any part of it: a frame for
+  this user and organisation whose selector matches (`all`, `session:<this session>`, `except:<another session>`) ends the
+  stream (`subscriber.complete()`); the client reconnects through `JwtAuthGuard`, which refuses the revoked session.
+- **Fail closed / never fail the revoke:** a kill frame for this user that cannot be read, or a stream with no session id,
+  closes. A failed, slow (2 s bound; the request-path client already fails fast) or unavailable Redis PUBLISH is one warning
+  with the reason code, the target count and the error NAME only (no ids, channel, URL or message) and never reaches the
+  revoke; the 30 s heartbeat (session liveness, security vector, mobile JWT `exp`) is unchanged and closes the stream anyway.
+  Bounded: 1,000 targets per call, 50 kills per transaction, 200 in flight. A no-op while `REALTIME_ENABLED` is false.
+- **Opening race (review L2):** Pub/Sub keeps no backlog, so a kill published before a new stream's subscription is live
+  is never seen. The gateway therefore re-reads the security vector once right after SUBSCRIBE: a revoke in that window
+  (it bumps the session's `security_version`) or an unreadable vector closes the stream before its first byte.
+- **Forgery:** Redis is private and never an authorisation boundary. A forged frame can only close streams (the client
+  reconnects); it can never open a stream, deliver data, or extend or restore a session. `session.kill` is not in
+  `KNOWN_REALTIME_EVENT_TYPES` (asserted at module load and in a test), so an outbox row of that type is refused by the
+  Worker as poison and never forwarded. The frame carries ids only (organisation, user, session selector): no reason,
+  actor, token or hash.
+- **Not in this PR:** the revoke call sites (auth/** and platform-admin/**: refresh-token, security-version,
+  mfa-management, password-session-revocation, admin-users, platform-admin, privileged-grant-session-reset) and the
+  `AuthModule` provider wiring, deferred by main until #499 merges (listed with file:line in the A11 plan). Until then the
+  service is not called and behaviour is exactly the heartbeat's. Main's rule for the follow-up: no new SQL. The
+  organisation id (and user ids) come from the caller where it already has them; where it does not
+  (`revokeAllForOrganisation`, `bumpRole`, `bumpOrganisation`, and any revoke or bump call made without the id to hand)
+  the close stays heartbeat-only (within 30 s), and the follow-up's entry names each such site.
+- **Tests:** `realtime-kill.spec.ts` (frame shape, UUID-only targets, every selector decision, fail-closed cases, the type
+  not forwardable); `realtime-kill.service.spec.ts` (nothing before the outermost commit, nothing after a rollback, at once
+  with no transaction, failure / not-ready / timeout never reach the caller and log names only, disabled no-op, bounds);
+  `realtime-gateway.controller.spec.ts` (each selector closes and frees the slot and subscription with nothing forwarded;
+  another session, the kept session, another user or organisation stays open; two sessions of one user; the heartbeat
+  backstop unchanged); `realtime-kill.redis.spec.ts` against a real Redis (the revoked session closes within 1 s of the
+  commit with a 60 s heartbeat, the other session stays open, a rolled-back revoke closes nothing).
+
+## 2026-12-26 — BUG-007 + WB4: Up next reads every row of its queues, and the payroll month once per open (owner B1 2026-12-19, P3; WB4 "fetch on open now"; branch fix/web-bug007-up-next)
+- **What changed (web only, `features/up-next/UpNext.tsx`):** the shifts, accepted-offers, venue-request and venue reads walk every page (`fetchAllPages`, pages of 200 until `total`) instead of one 100-row call. The payroll-month read (`GET /payroll/period`) no longer polls every 60 s; it is read each time Up next opens (`refetchOnMount: 'always'`, so also inside the app-wide 30 s cache window) and when the London month changes.
+- **Threats considered:**
+  - *Seeing more than one may see:* none. The same endpoints, filters and capability gates as before; every row still comes through the server's guard, service check, org-scoped query and RLS. Only the page count changed. Without `payroll.view` the payroll month is never requested (test).
+  - *Silent truncation hiding work (the bug):* an unfilled shift, an urgent offer or a pending venue request past row 100 was dropped, so the page said "Nothing needs immediate attention" or "You're up to date". Now every row is read; a failed page (including a 429 from the API's per-IP limit on a very large queue) or a list beyond the helper's 200-page cap fails the whole read and shows the section's retry, never a partial or empty queue (test).
+  - *Load:* a queue under 200 rows is still one request per poll; larger queues cost one request per 200 rows per poll (shifts and requests 60 s, offers 30 s, hidden tabs paused, ticks marked background, I1). The payroll month drops from one download a minute to one per open.
+  - *A 200 that is not the list (proxy HTML page, `{}`, `null`) or a list that moves between pages:* `fetchAllPages` (shared by Up next, Dashboard, Calendar, Reports and the scheduling pickers) now rejects the read (`ListUnreadableError`) instead of returning an empty or partial list, so no screen says "You're up to date" on a broken answer; a row id repeated across pages is the move signal, rows without an id are not checked (kept as before), and a short page while fewer than `total` rows are in hand is accepted (deletes mid-walk must not make the screen flap). `ListTooLargeError` is not retried (it would re-walk 200 pages): `App.tsx`'s default retry and `useRetryUnlessPermanent`.
+- **Not changed:** the timer rule (no elapsed time is computed here); server code; polling of the other three queues.
+- **SQL:** none.
+- **Tests:** `UpNext.paging.spec.tsx` (101 rows: the gap and the urgent offer at row 101 show; exactly 100: one request, row 100 used; 201 rows read with page 2 and exactly 200 stops at page 1; a pending request at row 101 is listed; empty queues show their empty states with one request each; the payroll month is read on open and again on a reopen inside 30 s; five minutes open re-reads shifts but not the payroll month; denial: no `payroll.view`, never requested; a 500 or 429 on page 2, a `{}`/`null`/HTML body from `/offers`, and page 2 repeating page 1's last row each show the Retry button, never an all-clear; a list past the page cap is walked once, not retried); `pagination.spec.ts` (non-list bodies on page 1 and page 2 reject; a repeated id rejects; a short page under `total` is accepted; rows without an id are kept).
 
 ## 2026-12-26 — BUG-032 / H78: Settings → Members → Roles names the organisation in its role and holder queries (layer 3), not only RLS (branch fix/role-queries-org-predicate; SQL pending owner review H78)
 
