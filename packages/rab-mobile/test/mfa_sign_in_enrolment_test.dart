@@ -1041,4 +1041,147 @@ void main() {
       },
     );
   });
+
+  group(
+    '#505 review M1, Android twin: a direct verify never drops an unrevoked session',
+    () {
+      final verifyChallenge = {
+        'code': 'SECOND_FACTOR_REQUIRED',
+        'requirement': 'verify',
+        'challengeToken': 'mfc_verify',
+      };
+
+      ({MockClient client, List<String?> logoutBearers}) backend({
+        Future<http.Response> Function()? me,
+        void Function()? onLogin,
+      }) {
+        final logoutBearers = <String?>[];
+        final client = MockClient((request) async {
+          final path = request.url.path;
+          if (path.endsWith('/auth/login')) {
+            onLogin?.call();
+            return json(verifyChallenge, 409);
+          }
+          if (path.endsWith('/auth/mfa/challenge/verify')) {
+            return json({
+              'accessToken': 'access-1',
+              'refreshToken': 'refresh-1',
+              'mustResetPassword': false,
+            }, 200);
+          }
+          if (path.endsWith('/auth/mfa/challenge/cancel')) {
+            return http.Response('', 204);
+          }
+          if (path.endsWith('/auth/logout')) {
+            logoutBearers.add(
+              request.headers['Authorization'] ??
+                  request.headers['authorization'],
+            );
+            return http.Response('', 204);
+          }
+          if (path.endsWith('/auth/me') && me != null) return me();
+          return appRoutes(path) ?? http.Response('not found', 404);
+        });
+        return (client: client, logoutBearers: logoutBearers);
+      }
+
+      Future<void> flush() =>
+          Future<void>.delayed(const Duration(milliseconds: 20));
+
+      test(
+        'cancel while the account loads after verify: nothing stored, and that session is revoked',
+        () async {
+          stubSecureStorageChannel(secureStore);
+          final release = Completer<void>();
+          final arrived = Completer<void>();
+          final b = backend(
+            me: () async {
+              if (!arrived.isCompleted) arrived.complete();
+              await release.future;
+              return json(fakeUserJson(), 200);
+            },
+          );
+          final auth = providerWith(b.client);
+          await expectLater(
+            auth.login('boss@example.test', 'pw'),
+            throwsA(isA<SecondFactorRequired>()),
+          );
+
+          final inFlight = auth.verifySecondFactor('123456');
+          await arrived.future;
+          await auth.cancelSecondFactor();
+          release.complete();
+          await inFlight;
+          await flush();
+
+          expect(auth.isAuthenticated, isFalse);
+          expect(auth.user, isNull);
+          expect(stored(), isFalse);
+          expect(b.logoutBearers, ['Bearer access-1']);
+        },
+      );
+
+      test(
+        'an account load failure after a direct verify revokes that session',
+        () async {
+          stubSecureStorageChannel(secureStore);
+          final b = backend(
+            me: () async => json({'message': 'Internal server error'}, 500),
+          );
+          final auth = providerWith(b.client);
+          await expectLater(
+            auth.login('boss@example.test', 'pw'),
+            throwsA(isA<SecondFactorRequired>()),
+          );
+
+          await expectLater(
+            auth.verifySecondFactor('123456'),
+            throwsA(isA<ApiException>()),
+          );
+          await flush();
+
+          expect(auth.isAuthenticated, isFalse);
+          expect(stored(), isFalse);
+          expect(b.logoutBearers, ['Bearer access-1']);
+        },
+      );
+
+      test(
+        'a new sign-in cannot start while a verify is still loading the account (so a late load can never wipe a newer session)',
+        () async {
+          stubSecureStorageChannel(secureStore);
+          final release = Completer<void>();
+          final arrived = Completer<void>();
+          var logins = 0;
+          final b = backend(
+            me: () async {
+              if (!arrived.isCompleted) arrived.complete();
+              await release.future;
+              return json(fakeUserJson(), 200);
+            },
+            onLogin: () => logins++,
+          );
+          final auth = providerWith(b.client);
+          await expectLater(
+            auth.login('boss@example.test', 'pw'),
+            throwsA(isA<SecondFactorRequired>()),
+          );
+          final inFlight = auth.verifySecondFactor('123456');
+          await arrived.future;
+
+          await auth.login('boss@example.test', 'pw');
+          expect(
+            logins,
+            1,
+            reason: 'the second sign-in is refused while one is in flight',
+          );
+
+          release.complete();
+          await inFlight;
+          expect(auth.isAuthenticated, isTrue);
+          expect(secureStore['rab.accessToken'], 'access-1');
+        },
+      );
+    },
+  );
 }

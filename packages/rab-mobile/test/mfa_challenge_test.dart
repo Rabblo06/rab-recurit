@@ -191,7 +191,8 @@ void main() {
     expect(capabilities, isNotEmpty);
     expect(capabilities.every((value) => value == 'mfa-verify,mfa-enrol'), isTrue);
     expect(find.text('Update to sign in securely'), findsOneWidget);
-    expect(find.textContaining('Update Crewflow to enter your verification code'), findsOneWidget);
+    // The server's own words (it names the step it needs).
+    expect(find.textContaining('this version of the app can’t ask for your code'), findsOneWidget);
     // No allowlisted updateUrl in the body: text + Back only, no store button.
     expect(find.text('Open Google Play'), findsNothing);
     expect(find.text('Verify your sign-in'), findsNothing);
@@ -201,6 +202,41 @@ void main() {
     expect(secureStore.containsKey('rab.accessToken'), isFalse);
     expect(find.byType(AppShell), findsNothing);
   });
+
+  for (final c in [
+    (
+      name: 'an enroll refusal (#507) shows the server message, not the code-entry text',
+      body: <String, dynamic>{
+        'code': 'CLIENT_UPDATE_REQUIRED',
+        'message': 'Update Crewflow to sign in. Your account needs two-factor set up, and this version of the app can’t do that.',
+      },
+      shows: 'Your account needs two-factor set up',
+    ),
+    (
+      name: 'a refusal without a usable message falls back to the built-in line',
+      body: <String, dynamic>{'code': 'CLIENT_UPDATE_REQUIRED', 'message': 7},
+      shows: 'Update Crewflow to enter your verification code',
+    ),
+  ]) {
+    testWidgets('CLIENT_UPDATE_REQUIRED: ${c.name}', (tester) async {
+      stubSecureStorageChannel(secureStore);
+      final client = MockClient((request) async {
+        final path = request.url.path;
+        if (path.endsWith('/auth/login')) return json(c.body, 409);
+        return appRoutes(path) ?? http.Response('not found', 404);
+      });
+      final auth = providerWith(client);
+      await reachPasswordForm(tester, auth);
+
+      expect(find.text('Update to sign in securely'), findsOneWidget);
+      expect(find.textContaining(c.shows), findsOneWidget);
+      if (c.shows != 'Update Crewflow to enter your verification code') {
+        expect(find.textContaining('enter your verification code'), findsNothing);
+      }
+      expect(auth.secondFactorPending, isFalse);
+      expect(secureStore.containsKey('rab.accessToken'), isFalse);
+    });
+  }
 
   test('the capability header is also sent on token refresh', () async {
     String? seen;

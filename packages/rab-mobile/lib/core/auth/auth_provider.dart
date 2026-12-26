@@ -601,7 +601,18 @@ class AuthProvider extends ChangeNotifier with WidgetsBindingObserver {
         notifyListeners();
         return;
       }
-      await _completeCredentialSession(map, generation);
+      try {
+        await _completeCredentialSession(map, generation);
+      } catch (_) {
+        // `/auth/me` failed (#505 review M1, Android twin): the local copy is
+        // wiped; end the server's session too.
+        _revokeDiscarded(map);
+        rethrow;
+      }
+      if (generation != _sessionGeneration || user == null) {
+        // Superseded while the account loaded: never kept, so revoked.
+        _revokeDiscarded(map);
+      }
     } finally {
       _loginPending = false;
     }
@@ -650,7 +661,10 @@ class AuthProvider extends ChangeNotifier with WidgetsBindingObserver {
       rememberedEmail = current.email;
       await _afterFreshCredentialAuth();
     } finally {
-      if (tokensWritten && (user == null || generation != _sessionGeneration)) {
+      // Wipe only OUR tokens: a newer sign-in may have stored its own.
+      if (tokensWritten &&
+          (user == null || generation != _sessionGeneration) &&
+          await api.getAccessToken() == map['accessToken']) {
         await api.clearTokens();
       }
     }
