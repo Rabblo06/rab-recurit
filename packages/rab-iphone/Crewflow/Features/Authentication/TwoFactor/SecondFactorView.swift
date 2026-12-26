@@ -285,7 +285,13 @@ final class SecondFactorViewModel: ObservableObject {
         if ending != nil { announce("Your sign-in needs to start again.") }
     }
 
+    /// Back is off while a code or the setup is with the server: the answer
+    /// may carry a session, and leaving then would only turn it into one to
+    /// revoke. (The coordinator still revokes a late one.)
+    var canGoBack: Bool { !verifying }
+
     func backToSignIn() async {
+        guard canGoBack else { return }
         await session.cancelSecondFactor()
     }
 }
@@ -344,7 +350,7 @@ private struct SecondFactorContent: View {
     }
 
     private func back() {
-        guard !leaving else { return }
+        guard !leaving, model.canGoBack else { return }
         leaving = true
         Task { @MainActor in await model.backToSignIn() }
     }
@@ -371,6 +377,7 @@ private struct SecondFactorContent: View {
             .disabled(!model.canStartSetup)
             .accessibilityIdentifier("secondFactor.setupNow")
             SecurityLinkButton("Back to sign in", action: back)
+                .disabled(!model.canGoBack)
                 .accessibilityIdentifier("secondFactor.setupBack")
         }
     }
@@ -405,6 +412,7 @@ private struct SecondFactorContent: View {
             .disabled(!model.canConfirmSetup)
             .accessibilityIdentifier("secondFactor.confirmSetup")
             SecurityLinkButton("Back to sign in", action: back)
+                .disabled(!model.canGoBack)
                 .accessibilityIdentifier("secondFactor.connectBack")
         }
     }

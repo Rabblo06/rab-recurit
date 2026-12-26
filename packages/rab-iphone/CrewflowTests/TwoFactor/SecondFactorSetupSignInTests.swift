@@ -453,6 +453,220 @@ final class SecondFactorSetupSignInTests: XCTestCase {
         XCTAssertEqual(answer13, .failed(.expired))
         assertNothingStored(tokens, biometricStore)
     }
+
+    // MARK: #505 review M1: a direct verify never drops an unrevoked session
+
+    /// `/auth/login` answers `logins` in turn (the last repeats); the first
+    /// `/auth/me` blocks until `release` when `blockFirstMe` is set.
+    private func directBackend(
+        logins: [StubResponse],
+        verify: @escaping () -> StubResponse = { .fixture("auth_login") },
+        me: @escaping (Int) -> StubResponse = { _ in .fixture("auth_me_staff") },
+        meArrived: XCTestExpectation? = nil,
+        release: DispatchSemaphore? = nil
+    ) {
+        let loginCount = SetupCallCounter()
+        let meCount = SetupCallCounter()
+        server.setHandler { request in
+            switch request.url!.path {
+            case "/rest/v1/auth/login":
+                let n = loginCount.next()
+                return logins[min(n, logins.count) - 1]
+            case "/rest/v1/auth/mfa/challenge/verify": return verify()
+            case "/rest/v1/auth/mfa/challenge/cancel": return .empty(204)
+            case "/rest/v1/auth/logout": return .empty(204)
+            case "/rest/v1/auth/refresh": return .json(401, #"{"statusCode":401}"#)
+            case "/rest/v1/auth/me":
+                let n = meCount.next()
+                if n == 1, let release {
+                    meArrived?.fulfill()
+                    _ = release.wait(timeout: .now() + 5)
+                }
+                return me(n)
+            case "/rest/v1/auth/capabilities": return .fixture("auth_capabilities")
+            default: return .json(404, #"{"message":"Not found."}"#)
+            }
+        }
+    }
+
+    func testBackWhileTheAccountLoadsAfterVerifyRevokesThatSessionAndStoresNothing() async throws {
+        // Without the epoch bump in cancelSecondFactor this signs in (the
+        // account load only checks the epoch), so it pins the bump itself.
+        let arrived = expectation(description: "/auth/me reached the server")
+        let release = DispatchSemaphore(value: 0)
+        directBackend(logins: [.json(409, verifyChallenge)], meArrived: arrived, release: release)
+        let (session, tokens, biometricStore) = makeSession()
+        try await signIn(session)
+
+        let inFlight = Task { await session.verifySecondFactor(code: "123456", method: .authenticatorCode) }
+        await fulfillment(of: [arrived], timeout: 2)
+        await session.cancelSecondFactor()
+        release.signal()
+        let result = await inFlight.value
+
+        XCTAssertEqual(result, .ignored)
+        XCTAssertNil(session.user)
+        XCTAssertEqual(session.phase, .unauthenticated)
+        XCTAssertFalse(session.canAccessAuthenticatedUI)
+        XCTAssertEqual(logouts.map(\.bearer), ["Bearer access-token-1"])
+        XCTAssertEqual(logouts.first?.jsonBody?["refreshToken"] as? String, "refresh-token-1")
+        assertNothingStored(tokens, biometricStore)
+    }
+
+    func testAnAccountLoadFailureAfterADirectVerifyRevokesThatSession() async throws {
+        directBackend(logins: [.json(409, verifyChallenge)], me: { _ in .json(500, #"{"message":"Internal server error"}"#) })
+        let (session, tokens, biometricStore) = makeSession()
+        try await signIn(session)
+
+        let result = await session.verifySecondFactor(code: "123456", method: .authenticatorCode)
+
+        guard case .failed(.signInIncomplete) = result else { return XCTFail("expected signInIncomplete, got \(result)") }
+        XCTAssertEqual(logouts.map(\.bearer), ["Bearer access-token-1"])
+        assertNothingStored(tokens, biometricStore)
+    }
+
+    func testALateAccountLoadNeverWipesANewerSignInsTokens() async throws {
+        let arrived = expectation(description: "the first /auth/me reached the server")
+        let release = DispatchSemaphore(value: 0)
+        let newer = #"{"accessToken":"access-token-B","refreshToken":"refresh-token-B","mustResetPassword":false}"#
+        directBackend(logins: [.json(409, verifyChallenge), .json(200, newer)], meArrived: arrived, release: release)
+        let (session, tokens, _) = makeSession()
+        try await signIn(session)
+
+        let old = Task { await session.verifySecondFactor(code: "123456", method: .authenticatorCode) }
+        await fulfillment(of: [arrived], timeout: 2)
+        await session.cancelSecondFactor()
+        let again = try await session.login(email: "sam.staff@example.com", password: "correct horse")
+        XCTAssertEqual(again, .signedIn)
+        XCTAssertEqual(tokens.accessToken(), "access-token-B")
+        release.signal()
+        let oldResult = await old.value
+
+        XCTAssertEqual(oldResult, .ignored)
+        XCTAssertEqual(tokens.accessToken(), "access-token-B", "the newer sign-in's tokens survive")
+        XCTAssertEqual(tokens.refreshToken(), "refresh-token-B")
+        XCTAssertEqual(session.phase, .authenticated)
+        XCTAssertEqual(logouts.map(\.bearer), ["Bearer access-token-1"], "only the dropped session is revoked")
+    }
+
+    // MARK: #505 review L2: an old session's expiry never loses a new answer
+
+    func testAnOldSessionsExpiryDuringConfirmStillHoldsTheCodes() async throws {
+        let arrived = expectation(description: "confirm reached the server")
+        let release = DispatchSemaphore(value: 0)
+        backend(confirm: { _ in
+            arrived.fulfill()
+            _ = release.wait(timeout: .now() + 5)
+            return .json(200, confirmed)
+        })
+        let (session, tokens, _) = makeSession()
+        try tokens.store(accessToken: "stored-access", refreshToken: "stored-refresh")
+        try await signIn(session)
+        XCTAssertEqual(session.phase, .secondFactor)
+        _ = await session.startSecondFactorEnrolment()
+
+        let inFlight = Task { await session.confirmSecondFactorEnrolment(code: "654321") }
+        await fulfillment(of: [arrived], timeout: 2)
+        await session.api.endSession() // e.g. the OLD session's refresh was rejected in the background
+        release.signal()
+        let result = await inFlight.value
+
+        XCTAssertEqual(result, .recoveryCodes(codes), "never silence: the codes are held")
+        XCTAssertTrue(session.secondFactorSessionHeld)
+    }
+
+    // MARK: #505 review L3: a different stored session is never touched
+
+    func testDroppingAHeldSessionNeverTouchesADifferentStoredSession() async throws {
+        backend(logout: { n in n == 1 ? .json(401, #"{"statusCode":401}"#) : .empty(204) }, refresh: { .fixture("auth_refresh") })
+        let (session, tokens, _) = makeSession()
+        try tokens.store(accessToken: "stored-access", refreshToken: "stored-refresh")
+        try await toHeldCodes(session)
+
+        await session.cancelSecondFactor()
+
+        XCTAssertEqual(session.phase, .reauthRequired)
+        XCTAssertEqual(tokens.accessToken(), "stored-access")
+        XCTAssertEqual(tokens.refreshToken(), "stored-refresh")
+        let revokeTraffic = logouts + server.requests(to: "/auth/refresh")
+        XCTAssertEqual(logouts.map(\.bearer), ["Bearer access-token-1", "Bearer access-token-2"])
+        XCTAssertEqual(server.requests(to: "/auth/refresh").map { $0.jsonBody?["refreshToken"] as? String }, ["refresh-token-1"])
+        for request in revokeTraffic {
+            XCTAssertNotEqual(request.bearer, "Bearer stored-access")
+            XCTAssertNotEqual(request.jsonBody?["refreshToken"] as? String, "stored-refresh")
+        }
+    }
+
+    func testAnOldVerifyAnswerAfterBackAndANewChallengeIsRevokedAndLeavesTheNewOne() async throws {
+        let arrived = expectation(description: "the first verify reached the server")
+        let release = DispatchSemaphore(value: 0)
+        let verifies = SetupCallCounter()
+        let second = #"{"statusCode":409,"code":"SECOND_FACTOR_REQUIRED","requirement":"verify","challengeToken":"challenge-verify-2"}"#
+        directBackend(logins: [.json(409, verifyChallenge), .json(409, second)], verify: {
+            if verifies.next() == 1 {
+                arrived.fulfill()
+                _ = release.wait(timeout: .now() + 5)
+            }
+            return .fixture("auth_login")
+        })
+        let (session, tokens, biometricStore) = makeSession()
+        try await signIn(session)
+
+        let old = Task { await session.verifySecondFactor(code: "123456", method: .authenticatorCode) }
+        await fulfillment(of: [arrived], timeout: 2)
+        await session.cancelSecondFactor()
+        let again = try await session.login(email: "sam.staff@example.com", password: "correct horse")
+        XCTAssertEqual(again, .secondFactorRequired)
+        release.signal()
+        let oldResult = await old.value
+
+        XCTAssertEqual(oldResult, .ignored)
+        XCTAssertEqual(session.phase, .secondFactor, "the new challenge stays")
+        XCTAssertNotNil(session.secondFactorChallenge)
+        XCTAssertFalse(session.secondFactorSessionHeld)
+        XCTAssertEqual(logouts.map(\.bearer), ["Bearer access-token-1"])
+        assertNothingStored(tokens, biometricStore)
+    }
+
+    // MARK: #505 review info
+
+    func testAChallengeWithoutARequirementFailsClosed() async throws {
+        backend(login: #"{"statusCode":409,"code":"SECOND_FACTOR_REQUIRED","challengeToken":"challenge-x"}"#)
+        let (session, tokens, biometricStore) = makeSession()
+        await session.start()
+
+        let outcome = try await session.login(email: "sam.staff@example.com", password: "correct horse")
+
+        guard case .unsupportedChallenge = outcome else { return XCTFail("expected unsupportedChallenge, got \(outcome)") }
+        XCTAssertEqual(server.requests(to: "/auth/mfa/challenge/cancel").first?.jsonBody?["challengeToken"] as? String, "challenge-x")
+        XCTAssertNil(session.secondFactorChallenge)
+        assertNothingStored(tokens, biometricStore)
+    }
+
+    func testLogoutWipesTheKeychainBeforeTheHeldRevokeWaits() async throws {
+        let arrived = expectation(description: "the held revoke reached the server")
+        let release = DispatchSemaphore(value: 0)
+        let (session, tokens, _) = makeSession()
+        try tokens.store(accessToken: "stored-access", refreshToken: "stored-refresh")
+        backend()
+        try await toHeldCodes(session)
+        server.setHandler { request in
+            if request.url!.path == "/rest/v1/auth/logout", request.bearer == "Bearer access-token-1" {
+                arrived.fulfill()
+                _ = release.wait(timeout: .now() + 5)
+            }
+            return .empty(204)
+        }
+
+        let loggingOut = Task { await session.logout() }
+        await fulfillment(of: [arrived], timeout: 2)
+        XCTAssertNil(tokens.accessToken(), "wiped before the held revoke's network wait")
+        XCTAssertNil(tokens.refreshToken())
+        release.signal()
+        await loggingOut.value
+        XCTAssertEqual(session.phase, .unauthenticated)
+    }
+
 }
 
 /// Thread-safe call counter for the stub handler (it runs off the main actor).
@@ -484,8 +698,11 @@ private final class FakeSetupSession: SecondFactorVerifying {
         secondFactorChallenge = challenge
     }
 
+    var verifyGate: Latch?
+
     func verifySecondFactor(code: String, method: SecondFactorMethod) async -> SecondFactorVerifyResult {
-        verifyResults.isEmpty ? .ignored : verifyResults.removeFirst()
+        if let verifyGate { await verifyGate.wait() }
+        return verifyResults.isEmpty ? .ignored : verifyResults.removeFirst()
     }
 
     func startSecondFactorEnrolment() async -> SecondFactorEnrolmentStartResult {
@@ -611,6 +828,28 @@ final class SecondFactorSetupViewModelTests: XCTestCase {
 
         XCTAssertEqual(fake.cancels, 1)
         XCTAssertEqual(fake.finishes, 0)
+    }
+
+    func testBackIsOffWhileACodeIsWithTheServer() async {
+        let fake = FakeSetupSession(verify)
+        let gate = Latch()
+        fake.verifyGate = gate
+        fake.verifyResults = [.failed(.invalidCode(attemptsRemaining: 2))]
+        let model = SecondFactorViewModel(session: fake, announce: { _ in })
+        model.code = "123456"
+
+        let inFlight = Task { await model.verify() }
+        for _ in 0..<100 where !model.verifying { await Task.yield() }
+        XCTAssertTrue(model.verifying)
+        XCTAssertFalse(model.canGoBack)
+        await model.backToSignIn()
+        XCTAssertEqual(fake.cancels, 0, "Back does nothing while the code is with the server")
+
+        await gate.open()
+        await inFlight.value
+        XCTAssertTrue(model.canGoBack)
+        await model.backToSignIn()
+        XCTAssertEqual(fake.cancels, 1)
     }
 
     func testSetupRequiredAfterAnIssuedCodeOpensSetupWithTheLine() async {

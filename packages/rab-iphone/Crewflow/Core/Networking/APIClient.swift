@@ -188,6 +188,14 @@ public final class APIClient: @unchecked Sendable {
     public let baseURL: URL
     private let baseString: String
     private let session: URLSession
+    /// The pre-session second-factor answers (`/auth/mfa/challenge/verify`,
+    /// `/enrolment/confirm`) and the revoke of a never-stored session run on
+    /// their own URLSession: `cancelAllRequests`/`endSession` (a logout, a
+    /// background expiry of an OLD stored session) must never cancel an answer
+    /// that carries a NEW server-issued session, or that session would be
+    /// lost unrevoked. `SessionCoordinator`'s epoch and phase checks decide
+    /// what happens to a stale answer (it is revoked, never stored).
+    private let sessionlessSession: URLSession
     private let tokens: TokenStore
     private let gate: SessionGate
     private let temporaryFiles: TemporaryFiles
@@ -213,10 +221,12 @@ public final class APIClient: @unchecked Sendable {
         self.temporaryFiles = temporaryFiles
         self.allowsInsecureStorageRedirects = allowsInsecureStorageRedirects
         self.session = URLSession(configuration: configuration, delegate: RedirectBlocker(), delegateQueue: nil)
+        self.sessionlessSession = URLSession(configuration: configuration, delegate: RedirectBlocker(), delegateQueue: nil)
     }
 
     deinit {
         session.invalidateAndCancel()
+        sessionlessSession.invalidateAndCancel()
     }
 
     public static func defaultConfiguration() -> URLSessionConfiguration {
@@ -421,7 +431,7 @@ public final class APIClient: @unchecked Sendable {
             else { return }
         }
         guard let presented = refresh,
-              let pair = try? await fetchRefreshedTokens(presented), !pair.accessToken.isEmpty
+              let pair = try? await fetchRefreshedTokens(presented, via: sessionlessSession), !pair.accessToken.isEmpty
         else { return }
         _ = await logoutUnstored(bearer: pair.accessToken, refreshToken: pair.refreshToken.isEmpty ? presented : pair.refreshToken)
     }
@@ -430,7 +440,7 @@ public final class APIClient: @unchecked Sendable {
     private func logoutUnstored(bearer: String, refreshToken: String?) async -> Int? {
         guard let body = try? encode(LogoutBody(refreshToken: refreshToken, pushDeviceId: nil)),
               let request = try? makeRequest(.post, "/auth/logout", body: body, bearer: bearer, timeout: 10),
-              let result = try? await transport(request, timeout: 10)
+              let result = try? await transport(request, timeout: 10, via: sessionlessSession)
         else { return nil }
         return result.response.statusCode
     }
@@ -446,6 +456,12 @@ public final class APIClient: @unchecked Sendable {
         // (`/auth/mfa/challenge/*`) are like /auth/login: never a refresh.
         if bare == "/auth/mfa" { return true }
         return bare.hasPrefix("/auth/mfa/") && !bare.hasPrefix("/auth/mfa/challenge/")
+    }
+
+    /// The two pre-session answers that can issue a session.
+    static func isSessionlessAnswer(_ path: String) -> Bool {
+        let bare = path.split(separator: "?", maxSplits: 1).first.map(String.init) ?? path
+        return bare == SecondFactorContract.verifyPath || bare == SecondFactorContract.enrolmentConfirmPath
     }
 
     /// A 401 answered by a route HANDLER (a wrong 2FA code, a lapsed
@@ -498,7 +514,8 @@ public final class APIClient: @unchecked Sendable {
             request.setValue(value, forHTTPHeaderField: name)
         }
         let started = Date()
-        let result = try await transport(request, timeout: options.timeout)
+        let sessionless = Self.isSessionlessAnswer(path)
+        let result = try await transport(request, timeout: options.timeout, via: sessionless ? sessionlessSession : nil)
         let status = result.response.statusCode
         let elapsedMs = Int(Date().timeIntervalSince(started) * 1000)
         Log.network.debug("\(method.rawValue, privacy: .public) \(path, privacy: .private) -> \(status, privacy: .public) in \(elapsedMs, privacy: .public)ms")
@@ -528,7 +545,12 @@ public final class APIClient: @unchecked Sendable {
 
         // Account-switch safety: a response (success OR failure) that
         // arrives after the identity changed belongs to nobody on screen.
-        guard await gate.isCurrent(generation) else { throw APIError.sessionChanged }
+        // Except a second-factor answer: it may carry a NEW session that the
+        // coordinator must hold or revoke (never silently lose); its own
+        // epoch and phase checks drop a stale one.
+        if !sessionless {
+            guard await gate.isCurrent(generation) else { throw APIError.sessionChanged }
+        }
         if status >= 300 { throw failure(for: result) }
         return result.data
     }
@@ -703,13 +725,13 @@ public final class APIClient: @unchecked Sendable {
     /// POST /auth/refresh with the body token. 401/403 = rejected (nil);
     /// timeouts and other failures throw and leave the session untouched
     /// (an unanswered refresh is a network problem, not an ended session).
-    private func fetchRefreshedTokens(_ refreshToken: String) async throws -> TokenPair? {
+    private func fetchRefreshedTokens(_ refreshToken: String, via transportSession: URLSession? = nil) async throws -> TokenPair? {
         let body = try encode(RefreshTokenBody(refreshToken: refreshToken))
         // X-Client-Platform: mobile (set by makeRequest) is mandatory here:
         // without it the server assumes manager_web and refuses a mobile
         // session family with 403 APPLICATION_ACCESS_DENIED.
         let request = try makeRequest(.post, "/auth/refresh", body: body, bearer: nil, timeout: Self.refreshTimeout)
-        let result = try await transport(request, timeout: Self.refreshTimeout)
+        let result = try await transport(request, timeout: Self.refreshTimeout, via: transportSession)
         let status = result.response.statusCode
         if status == 401 || status == 403 { return nil }
         if status >= 300 { throw failure(for: result) }
@@ -745,8 +767,8 @@ public final class APIClient: @unchecked Sendable {
         return request
     }
 
-    private func transport(_ request: URLRequest, timeout: TimeInterval, timeoutMessage: String = APIMessages.timeout) async throws -> HTTPResult {
-        let session = self.session
+    private func transport(_ request: URLRequest, timeout: TimeInterval, timeoutMessage: String = APIMessages.timeout, via transportSession: URLSession? = nil) async throws -> HTTPResult {
+        let session = transportSession ?? self.session
         do {
             return try await Deadline.run(seconds: timeout, timeoutError: .timeout(message: timeoutMessage)) {
                 let (data, response) = try await session.data(for: request)

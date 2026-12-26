@@ -300,7 +300,10 @@ enum SignInInterruption: Equatable {
             guard let token = payload.body?["challengeToken"]?.stringValue, !token.isEmpty, token.count <= 128 else {
                 throw APIError.decoding("SecondFactorChallenge")
             }
-            let requirement = payload.body?["requirement"]?.stringValue ?? SecondFactorContract.verifyRequirement
+            // The server always names the step (tw-be contract §7 C1; every
+            // version since the challenge existed). A missing or non-string
+            // one fails closed as an unknown step (cancelled, nothing stored).
+            let requirement = payload.body?["requirement"]?.stringValue ?? ""
             let expiresAt = payload.body?["challengeExpiresAt"]?.stringValue.flatMap(ISO8601.date(from:))
             let turnedOff = payload.body?["twoFactorTurnedOff"]?.boolValue == true
             return .secondFactor(requirement: requirement, token: token, expiresAt: expiresAt, message: payload.userFacingMessage, twoFactorTurnedOff: turnedOff)

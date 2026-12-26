@@ -239,8 +239,9 @@ public final class SessionCoordinator: ObservableObject {
             tokensWritten = true
             let current = try await api.get("/auth/me", as: CurrentUser.self)
             guard captured == epoch else {
-                // Superseded by a logout/another login while in flight.
-                await api.endSession()
+                // Superseded by a logout/another login while in flight. Wipe
+                // only OUR tokens: a newer sign-in may have stored its own.
+                if tokens.accessToken() == response.accessToken { await api.endSession() }
                 return .superseded
             }
             user = current
@@ -255,7 +256,7 @@ public final class SessionCoordinator: ObservableObject {
             await afterFreshCredentialAuth(epoch: captured)
             return .signedIn
         } catch {
-            if tokensWritten { await api.endSession() }
+            if tokensWritten, tokens.accessToken() == response.accessToken { await api.endSession() }
             throw error
         }
     }
@@ -359,9 +360,15 @@ public final class SessionCoordinator: ObservableObject {
         do {
             switch try await finishSignIn(response.login, captured: captured) {
             case .signedIn: return .signedIn
-            case .secondFactorRequired, .updateRequired, .unsupportedChallenge, .superseded: return .ignored
+            case .secondFactorRequired, .updateRequired, .unsupportedChallenge, .superseded:
+                // A Back, a logout or another sign-in while `/auth/me` was in
+                // flight: the local copy is wiped; end it server-side too.
+                await revokeDiscarded(response.login)
+                return .ignored
             }
         } catch {
+            // `/auth/me` failed: the local copy is wiped; end it server-side too.
+            await revokeDiscarded(response.login)
             guard captured == epoch else { return .ignored }
             return .failed(.signInIncomplete(message: userMessage(for: error)))
         }
@@ -709,9 +716,6 @@ public final class SessionCoordinator: ObservableObject {
         onSignedOut?()
         // Nothing from the old identity may complete after this point.
         await api.cancelAllRequests()
-        // A server-issued session still held in memory (setup codes, the
-        // turned-off notice) is never stored: revoke it with its own tokens.
-        await revokeDiscarded(held)
         // Stop this phone receiving the old account's notifications first,
         // while the access token is still valid: the explicit deactivate
         // (best effort), and the device id named in /auth/logout so the
@@ -741,6 +745,10 @@ public final class SessionCoordinator: ObservableObject {
         user = nil
         biometricEnabledForCurrentUser = false
         setPhase(.unauthenticated)
+        // A server-issued session still held in memory (setup codes, the
+        // turned-off notice) was never stored: revoke it with its own tokens,
+        // only after the Keychain is wiped (no network wait before that).
+        await revokeDiscarded(held)
     }
 
     /// `POST /auth/logout`, never retried automatically. A server that does
