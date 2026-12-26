@@ -123,7 +123,8 @@ export class RoleService {
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
       await this.assertPermissionTx(manager, ctx, PermissionFlag.ROLE_VIEW);
       // BUG-032 (layer 3): the statement names the caller's verified organisation itself, not only role RLS (layer 4).
-      // No organisation (a platform-level actor) reads nothing: TypeORM drops a null/undefined `where` value, so one is
+      // No organisation (a platform-level actor): [] before any role, user_role or membership statement runs (in practice
+      // such an actor is refused earlier by the ROLE_VIEW check). TypeORM drops a null/undefined `where` value, so one is
       // never passed down.
       const organisationId = ctx.organisationId;
       if (!organisationId) return [];
@@ -407,7 +408,10 @@ export class RoleService {
     return !role.isSystem && !role.assignableToAgents && !!ctx.workspaceId && role.workspaceId === ctx.workspaceId && isCustomRoleKey(role.key);
   }
 
-  /** BUG-032 (layer 3): by id AND the caller's verified organisation; no organisation, or another organisation's role, is a 404. */
+  /**
+   * BUG-032 (layer 3): by id AND the caller's verified organisation; another organisation's role is a 404. No organisation:
+   * a 404 before any role statement runs (in practice such an actor is refused earlier by the ROLE_VIEW / ROLE_MANAGE check).
+   */
   private async loadRoleTx(manager: EntityManager, ctx: AuthContext, id: string, lock = false): Promise<Role> {
     const organisationId = ctx.organisationId;
     if (!UUID.test(id) || !organisationId) throw new NotFoundException('Role not found.');

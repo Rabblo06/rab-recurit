@@ -1,7 +1,8 @@
 import { EntityManager } from 'typeorm';
-import { NotFoundException } from '@nestjs/common';
+import { ConflictException, NotFoundException } from '@nestjs/common';
 
 import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.interface';
+import { RoleDefinitionDto } from '../dto/role-definition.dto';
 import { Role } from '../entities';
 import { RoleService } from '../services/role.service';
 
@@ -41,7 +42,8 @@ describe('RoleService organisation pin (BUG-032, H78)', () => {
     const tenantContext = { runInTenantContext: jest.fn(async (_ctx: AuthContext, fn: (m: EntityManager) => Promise<unknown>) => fn(manager)) };
     const permissions = { userHasPermissionTx: jest.fn(async () => true) };
     const memberRolePolicy = { permissionKeysTx: jest.fn(async () => []) };
-    const service = new RoleService(tenantContext as never, {} as never, {} as never, permissions as never, memberRolePolicy as never, {} as never);
+    const stepUp = { assertRecentStepUp: jest.fn(async () => undefined) };
+    const service = new RoleService(tenantContext as never, {} as never, {} as never, permissions as never, memberRolePolicy as never, stepUp as never);
     return { service, queries, finds, findOnes };
   }
 
@@ -88,6 +90,32 @@ describe('RoleService organisation pin (BUG-032, H78)', () => {
     const { service, findOnes } = harness();
     await service.getDefinition(ctx(), ROLE_ID);
     expect(findOnes[0]!.options.where).toEqual({ id: ROLE_ID, organisationId: ORG });
+  });
+
+  // update() / delete(): the locked (FOR UPDATE) lookup. The fixture is a system role, so each then stops with a 409
+  // after the lookup; the lookup itself is what is pinned here.
+  const dto = { name: 'Renamed', assignableToMembers: true, readAllObjects: false, objects: [] } as unknown as RoleDefinitionDto;
+  const locked = { where: { id: ROLE_ID, organisationId: ORG }, lock: { mode: 'pessimistic_write' } };
+
+  it('update(): the locked role lookup filters on the caller organisation', async () => {
+    const { service, findOnes } = harness();
+    await expect(service.update(ctx(), ROLE_ID, dto)).rejects.toBeInstanceOf(ConflictException);
+    expect(findOnes).toHaveLength(1);
+    expect(findOnes[0]!.options).toEqual(locked);
+  });
+
+  it('delete(): the locked role lookup filters on the caller organisation', async () => {
+    const { service, findOnes } = harness();
+    await expect(service.delete(ctx(), ROLE_ID)).rejects.toBeInstanceOf(ConflictException);
+    expect(findOnes).toHaveLength(1);
+    expect(findOnes[0]!.options).toEqual(locked);
+  });
+
+  it('fail closed: with no organisation, update() and delete() are a 404 with no role lookup', async () => {
+    const { service, findOnes } = harness();
+    await expect(service.update(ctx({ organisationId: null }), ROLE_ID, dto)).rejects.toBeInstanceOf(NotFoundException);
+    await expect(service.delete(ctx({ organisationId: null }), ROLE_ID)).rejects.toBeInstanceOf(NotFoundException);
+    expect(findOnes).toHaveLength(0);
   });
 
   it('fail closed: with no organisation in the context, list() reads no role and no count, and get() is a 404 with no read', async () => {
