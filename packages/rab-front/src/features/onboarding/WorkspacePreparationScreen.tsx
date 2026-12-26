@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { motion, useReducedMotion } from 'framer-motion';
-import { api, broadcastLogout, withAuthLock } from '../../shared/api';
-import { markUnauthenticated } from '../../shared/lib/auth-session';
+import { api } from '../../shared/api';
+import { signOut as signOutAndReload } from '../../shared/lib/sign-out';
 import { useMyWorkspace } from '../../shared/hooks/useMyWorkspace';
 import { useCurrentProfile } from '../../shared/hooks/useCurrentProfile';
 import { s } from '../auth/authStyles';
@@ -155,16 +155,8 @@ export default function WorkspacePreparationScreen({ welcomeOnly = false }: { we
   }
 
   async function signOut() {
-    try {
-      await withAuthLock(() => api.post('/auth/logout'));
-    } catch {
-      // Best-effort: still clear the local session even if the revoke call fails.
-    }
-    clearPendingManagerWelcome();
-    markUnauthenticated();
-    broadcastLogout();
-    qc.clear();
-    nav('/login');
+    // WB2: the shared sign-out (full page load; sessionStorage cleared, the pending welcome with it).
+    await signOutAndReload({ queryClient: qc });
   }
 
   if (showWelcome) {

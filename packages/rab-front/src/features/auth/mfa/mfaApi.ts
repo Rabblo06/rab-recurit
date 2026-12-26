@@ -14,6 +14,8 @@ export interface SecondFactorChallenge {
   challengeToken: string;
   requirement: 'verify' | 'enroll';
   challengeExpiresAt?: string;
+  /** tw-be contract §7.4b: an issued recovery code just turned the account's two-factor off. Only `true` counts. */
+  twoFactorTurnedOff?: boolean;
 }
 
 export interface EnrolmentMaterial {
@@ -57,13 +59,30 @@ export function onlyProviders(list: unknown): SsoProvider[] {
     : [];
 }
 
+/**
+ * Recovery codes (tw-be contract §7 C3): 16 Crockford base-32 characters shown as `XXXX-XXXX-XXXX-XXXX`, the user's
+ * own saved codes and a one-time code an administrator issued alike. The server ignores spaces, dashes and case (and
+ * reads O as 0, I and L as 1); the client only strips spaces and dashes and upper-cases, so the length check and the
+ * request match what the person meant. It never "corrects" letters itself.
+ */
+export const RECOVERY_CODE_LENGTH = 16;
+/** The server's own ceiling for a presented code. */
+export const RECOVERY_CODE_MAX_INPUT = 64;
+
+export function normalizeRecoveryCode(value: string): string {
+  return value.replace(/[\s-]+/g, '').toUpperCase();
+}
+
 /** The second-factor challenge carried by a 409 SECOND_FACTOR_REQUIRED error, or null for any other error. */
 export function secondFactorChallengeOf(
   error: unknown,
 ): SecondFactorChallenge | null {
   if (!axios.isAxiosError(error) || error.response?.status !== 409) return null;
-  const body = error.response.data as Partial<SecondFactorChallenge> & {
+  const body = error.response.data as Partial<
+    Omit<SecondFactorChallenge, 'twoFactorTurnedOff'>
+  > & {
     code?: string;
+    twoFactorTurnedOff?: unknown;
   };
   if (
     body?.code !== 'SECOND_FACTOR_REQUIRED' ||
@@ -74,6 +93,7 @@ export function secondFactorChallengeOf(
     challengeToken: body.challengeToken,
     requirement: body.requirement === 'enroll' ? 'enroll' : 'verify',
     challengeExpiresAt: body.challengeExpiresAt,
+    ...(body.twoFactorTurnedOff === true ? { twoFactorTurnedOff: true } : {}),
   };
 }
 
@@ -119,6 +139,7 @@ export function mfaErrorMessage(
     case 'MFA_CHALLENGE_EXHAUSTED':
       return 'Too many incorrect codes. Please sign in again.';
     case 'MFA_RATE_LIMITED':
+    case 'MFA_RECOVERY_RATE_LIMITED':
       return `Too many attempts. Please try again in ${minutesLabel(retryMinutes(error))}.`;
     case 'MFA_ENROLMENT_DISABLED':
       return 'Two-factor setup isn’t available right now. Try again later.';
@@ -131,7 +152,10 @@ export function mfaErrorMessage(
     default:
       // A 5xx carries nothing safe to show, so "what failed" (the caller's fallback) says more than the generic text:
       // the same rule as the shared `notifyApiError`.
-      return getApiErrorMessage(error, { fallback, messages: { server: fallback } });
+      return getApiErrorMessage(error, {
+        fallback,
+        messages: { server: fallback },
+      });
   }
 }
 
@@ -172,7 +196,8 @@ export function challengeFailureOf(error: unknown): ChallengeFailure {
   if (code === 'MFA_CHALLENGE_EXPIRED' || code === 'MFA_ALREADY_ENABLED')
     return { kind: 'expired' };
   if (code === 'MFA_CHALLENGE_EXHAUSTED') return { kind: 'locked' };
-  if (code === 'MFA_RATE_LIMITED')
+  // The per-user code limit and (tw-be PR 4) the recovery-code limit, 5 per 15 min: both a cooldown, not a restart.
+  if (code === 'MFA_RATE_LIMITED' || code === 'MFA_RECOVERY_RATE_LIMITED')
     return { kind: 'rate-limited', minutes: retryMinutes(error) };
   return { kind: 'other', message: mfaErrorMessage(error) };
 }

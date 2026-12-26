@@ -4,6 +4,7 @@ import {
   confirmSettingsEnrolment,
   disableTwoFactor,
   mfaErrorMessage,
+  normalizeRecoveryCode,
   otpauthLabel,
   proofFailureOf,
   regenerateRecoveryCodes,
@@ -49,6 +50,26 @@ describe('challengeFailureOf (the server’s failure states, never a client coun
       ),
     ).toEqual({ kind: 'rate-limited', minutes: 2 });
     expect(challengeFailureOf(httpError(500, {})).kind).toBe('other');
+  });
+
+  it('tw-be C2: the recovery-code limit is the same cooldown as the code limit', () => {
+    expect(
+      challengeFailureOf(
+        httpError(429, { code: 'MFA_RECOVERY_RATE_LIMITED', retryAfter: 900 }),
+      ),
+    ).toEqual({ kind: 'rate-limited', minutes: 15 });
+    expect(
+      mfaErrorMessage(
+        httpError(429, { code: 'MFA_RECOVERY_RATE_LIMITED', retryAfter: 60 }),
+      ),
+    ).toBe('Too many attempts. Please try again in 1 minute.');
+  });
+
+  it('tw-be C3: a recovery code loses spaces and dashes and is upper-cased; letters are never rewritten', () => {
+    expect(normalizeRecoveryCode(' abcd-efgh jkmn\tpqrs ')).toBe(
+      'ABCDEFGHJKMNPQRS',
+    );
+    expect(normalizeRecoveryCode('o0il-1')).toBe('O0IL1');
   });
 
   it('tries-left copy', () => {
@@ -158,7 +179,10 @@ it('otpauthLabel reads the issuer and account from the server URI', () => {
 });
 
 it('feedback follow-up: a 5xx says what failed (the caller’s fallback), not the generic text', () => {
-  expect(mfaErrorMessage(httpError(503, { message: 'Internal server error' }), 'Couldn’t turn off two-factor authentication. Try again.')).toBe(
-    'Couldn’t turn off two-factor authentication. Try again.',
-  );
+  expect(
+    mfaErrorMessage(
+      httpError(503, { message: 'Internal server error' }),
+      'Couldn’t turn off two-factor authentication. Try again.',
+    ),
+  ).toBe('Couldn’t turn off two-factor authentication. Try again.');
 });
