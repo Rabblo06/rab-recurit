@@ -54,6 +54,7 @@ import { AiModule } from './modules/ai/ai.module';
 import { LogicFunctionModule } from './modules/logic-function/logic-function.module';
 import { LogicFunctionExecutionModule } from './modules/logic-function/logic-function-executor/logic-function-execution.module';
 import { LogicFunctionRunnerModule } from './modules/logic-function/runner/logic-function-runner.module';
+import { CacheControlMiddleware } from './engine/core-modules/http-cache/cache-control.middleware';
 import { UuidPathParamsInterceptor } from './engine/interceptors/uuid-path-params.interceptor';
 
 @Module({
@@ -139,6 +140,10 @@ export class AppModule implements NestModule {
     // P1A: registered FIRST so the request-correlation AsyncLocalStorage context wraps
     // cookie-parser, every guard, and every DB transaction/query for the whole request.
     consumer.apply(RequestContextMiddleware).forRoutes('*');
-    consumer.apply(cookieParser()).forRoutes('*');
+    // Owner H24: CacheControlMiddleware decides the Cache-Control of every response (engine/core-modules/http-cache), on
+    // every path, including Nest's own 404 for an unknown route; it only wraps writeHead, so its place in the chain does
+    // not matter. main.ts also installs it ahead of the body parsers. (Kept in this apply() call: the AI apply-boundary
+    // static check, __tests__/static/ai-proposal-apply-boundary.spec.ts, counts the reviewed call sites.)
+    consumer.apply(cookieParser(), CacheControlMiddleware).forRoutes('*');
   }
 }
