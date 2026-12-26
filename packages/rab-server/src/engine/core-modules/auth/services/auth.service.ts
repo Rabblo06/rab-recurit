@@ -114,6 +114,29 @@ interface LoginCandidate {
 /** Self-requested password reset link lifetime (row 10, ADMIN-SIGNIN-LIKE-TWENTY.md). */
 export const FORGOT_PASSWORD_TTL_MS = 5 * 60 * 1000;
 
+/** Longest user agent kept in the H69 renew audit row (the same order of size `core.login_history` keeps). */
+const RENEW_AUDIT_USER_AGENT_MAX = 512;
+
+/**
+ * H69 (1b): how a renew's client differs from the session's sign-in client, or null when it does not. Both sides are
+ * compared as text (the stored address through `host()`). A sign-in value that was never recorded (NULL, older rows) is
+ * not compared: there is nothing to differ from, and auditing every renew of such a session would only be noise.
+ */
+export function renewClientChange(
+  signedInFrom: { ip: string | null; user_agent: string | null },
+  meta: Pick<RequestMeta, 'ip' | 'userAgent'>,
+): { ipChanged: boolean; userAgentChanged: boolean; ip: string | null; userAgent: string | null } | null {
+  const ip = meta.ip ?? null;
+  const userAgent = meta.userAgent ?? null;
+  const ipChanged = signedInFrom.ip !== null && signedInFrom.ip !== ip;
+  const userAgentChanged = signedInFrom.user_agent !== null && signedInFrom.user_agent !== userAgent;
+  if (!ipChanged && !userAgentChanged) return null;
+  return { ipChanged, userAgentChanged, ip, userAgent: userAgent === null ? null : userAgent.slice(0, RENEW_AUDIT_USER_AGENT_MAX) };
+}
+
+/** Thrown inside the session transaction when the locked re-read (H71) finds password sign-in off; rolls it back. */
+class PasswordSignInTurnedOffDuringLogin extends Error {}
+
 @Injectable()
 export class AuthService {
   private readonly logger = new Logger(AuthService.name);
@@ -385,14 +408,7 @@ export class AuthService {
     // every password sign-in reaches, with the owner-approved mobile-workforce exemption. Uniform message: refusing with a
     // provider-specific error would confirm that the password was right.
     if (authProvider === 'password' && !(await this.passwordProviderPermits(ctx, roles, isPlatformAdmin, mobile ? applicationTarget : null))) {
-      await this.dataSource.query(
-        `INSERT INTO core.login_history (organisation_id, user_id, email, ip, user_agent, success, provider) VALUES ($1, $2, $3, $4, $5, false, 'password')`,
-        [null, null, user.email, meta.ip ?? null, meta.userAgent ?? null],
-      );
-      await this.tenantContext.runInTenantContext(ctx, (manager) =>
-        this.auditService.record(manager, ctx, AuditAction.PASSWORD_SIGN_IN_PROVIDER_DISABLED, { targetUserId: user.id, metadata: { applicationTarget } }),
-      );
-      throw new UnauthorizedException('Invalid email or password.');
+      return this.refusePasswordSignInTurnedOff(ctx, user, meta, applicationTarget);
     }
     if (!applicationAllowed(roles, applicationTarget, isPlatformAdmin) || memberWithoutWorkspace(roles, workspaceId, isPlatformAdmin)) {
       await this.tenantContext.runInTenantContext(ctx, manager => this.auditService.record(manager, ctx, AuditAction.APPLICATION_ACCESS_DENIED, { metadata: { applicationTarget } }));
@@ -456,69 +472,92 @@ export class AuthService {
         });
       }
     }
-    const result = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
-      if (opts.providerLink) await this.applyProviderLink(manager, user, opts.providerLink);
-      await manager.query('INSERT INTO core.login_history (organisation_id, user_id, email, ip, user_agent, success, provider) VALUES ($1, $2, $3, $4, $5, true, $6)', [user.organisationId, user.id, user.email, meta.ip ?? null, meta.userAgent ?? null, authProvider]);
-      await this.auditService.record(manager, ctx, AuditAction.USER_LOGIN, { metadata: { applicationTarget, authProvider } });
-      const issued = await this.refreshTokenService.issue(manager, {
-        organisationId: user.organisationId,
-        userId: user.id,
-        familyId: sid,
-        workspaceId: ctx.workspaceId,
-        applicationTarget,
-        roles,
-        isPlatformAdmin,
-        userAgent: meta.userAgent,
-        ip: meta.ip,
-        authProvider,
-      });
-      // PHASE 10 §16: the access JWT must never outlive the session family
-      // it belongs to — clamp to whatever's actually left of the family's
-      // absolute deadline (a fresh login's family always has the FULL
-      // policy duration ahead of it, so this is a no-op clamp here in
-      // practice, but the SAME call shape as refresh() below, which is
-      // where a near-deadline clamp actually bites).
-      const accessToken = this.accessTokenService.sign(
-        { sub: user.id, org: user.organisationId, roles, applicationTarget, sid },
-        issued.familyExpiresAt.getTime() - Date.now(),
-      );
-
-      if (user.status === UserStatus.INVITED) {
-        // First successful login with a password set via activate-account (or, for OAuth, the
-        // first successful provider sign-in — see signInWithProvider's own eligibility gate,
-        // which requires the SAME invitedWithPassword state login() itself requires) — this is
-        // the one and only place an account transitions to ACTIVE. A conditional, atomic UPDATE
-        // (not a plain manager.update()) so two concurrent first-logins for the same account
-        // can't both "win" and double-fire the audit/welcome email below — mirrors
-        // AccountInviteService.consume()'s own single-use idiom.
-        const result = await manager
-          .createQueryBuilder()
-          .update(User)
-          .set({ status: UserStatus.ACTIVE, lastLoginAt: new Date() })
-          .where('id = :id AND status = :invited', { id: user.id, invited: UserStatus.INVITED })
-          .execute();
-
-        if (result.affected === 1) {
-          assertTransition(USER_STATUS_TRANSITIONS, UserStatus.INVITED, UserStatus.ACTIVE);
-          await this.auditService.record(manager, ctx, AuditAction.ACCOUNT_ACTIVATED, { targetUserId: user.id });
-
-          const organisation = await manager.findOneByOrFail(Organisation, { id: user.organisationId });
-          const rendered = renderWelcomeEmail({ firstName: user.firstName, organisationName: organisation.name });
-          const row = await this.emailOutbox.enqueue(manager, {
-            organisationId: user.organisationId,
-            jobType: EmailOutboxJobType.WELCOME,
-            recipientEmail: user.email,
-            targetUserId: user.id,
-            rendered,
-          });
-          this.emailOutbox.publishAfterCommit(manager, (id, orgId) => this.emailQueue.publish(id, orgId), row);
+    let result: LoginResult;
+    try {
+      result = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
+        // Owner H71 (a): the "password sign-in" switch is read again here, in the transaction that creates the session, with a
+        // share lock on the organisation row. A platform admin turning it off UPDATEs that row and then revokes the
+        // organisation's password sessions (OrganisationAuthProvidersService.update, one transaction). With the lock the two
+        // are ordered: either this login commits first, and the switch-off waits for it and then revokes the new session too;
+        // or the switch-off commits first, and this read waits for it and sees `false`. Before, the check above ran outside
+        // any transaction, so a login racing the switch-off could leave a live password session behind.
+        if (authProvider === 'password') {
+          const [org] = await manager.query<Array<{ password_auth_enabled: boolean }>>(
+            'SELECT password_auth_enabled FROM core.organisation WHERE id = $1 FOR SHARE',
+            [user.organisationId],
+          );
+          const permitted =
+            org !== undefined &&
+            this.organisationAuthProviders.systemEnabled().password &&
+            (org.password_auth_enabled === true || passwordExemptForMobileWorkforce(roles, isPlatformAdmin, mobile ? applicationTarget : null));
+          if (!permitted) throw new PasswordSignInTurnedOffDuringLogin();
         }
-      } else {
-        await manager.update(User, user.id, { lastLoginAt: new Date() });
-      }
+        if (opts.providerLink) await this.applyProviderLink(manager, user, opts.providerLink);
+        await manager.query('INSERT INTO core.login_history (organisation_id, user_id, email, ip, user_agent, success, provider) VALUES ($1, $2, $3, $4, $5, true, $6)', [user.organisationId, user.id, user.email, meta.ip ?? null, meta.userAgent ?? null, authProvider]);
+        await this.auditService.record(manager, ctx, AuditAction.USER_LOGIN, { metadata: { applicationTarget, authProvider } });
+        const issued = await this.refreshTokenService.issue(manager, {
+          organisationId: user.organisationId,
+          userId: user.id,
+          familyId: sid,
+          workspaceId: ctx.workspaceId,
+          applicationTarget,
+          roles,
+          isPlatformAdmin,
+          userAgent: meta.userAgent,
+          ip: meta.ip,
+          authProvider,
+        });
+        // PHASE 10 §16: the access JWT must never outlive the session family
+        // it belongs to — clamp to whatever's actually left of the family's
+        // absolute deadline (a fresh login's family always has the FULL
+        // policy duration ahead of it, so this is a no-op clamp here in
+        // practice, but the SAME call shape as refresh() below, which is
+        // where a near-deadline clamp actually bites).
+        const accessToken = this.accessTokenService.sign(
+          { sub: user.id, org: user.organisationId, roles, applicationTarget, sid },
+          issued.familyExpiresAt.getTime() - Date.now(),
+        );
 
-      return { accessToken, refreshToken: issued.token, refreshExpiresAt: issued.expiresAt, sessionExpiresAt: issued.familyExpiresAt, mustResetPassword: user.mustResetPassword, webSessionToken: issued.webSessionToken };
-    });
+        if (user.status === UserStatus.INVITED) {
+          // First successful login with a password set via activate-account (or, for OAuth, the
+          // first successful provider sign-in — see signInWithProvider's own eligibility gate,
+          // which requires the SAME invitedWithPassword state login() itself requires) — this is
+          // the one and only place an account transitions to ACTIVE. A conditional, atomic UPDATE
+          // (not a plain manager.update()) so two concurrent first-logins for the same account
+          // can't both "win" and double-fire the audit/welcome email below — mirrors
+          // AccountInviteService.consume()'s own single-use idiom.
+          const result = await manager
+            .createQueryBuilder()
+            .update(User)
+            .set({ status: UserStatus.ACTIVE, lastLoginAt: new Date() })
+            .where('id = :id AND status = :invited', { id: user.id, invited: UserStatus.INVITED })
+            .execute();
+
+          if (result.affected === 1) {
+            assertTransition(USER_STATUS_TRANSITIONS, UserStatus.INVITED, UserStatus.ACTIVE);
+            await this.auditService.record(manager, ctx, AuditAction.ACCOUNT_ACTIVATED, { targetUserId: user.id });
+
+            const organisation = await manager.findOneByOrFail(Organisation, { id: user.organisationId });
+            const rendered = renderWelcomeEmail({ firstName: user.firstName, organisationName: organisation.name });
+            const row = await this.emailOutbox.enqueue(manager, {
+              organisationId: user.organisationId,
+              jobType: EmailOutboxJobType.WELCOME,
+              recipientEmail: user.email,
+              targetUserId: user.id,
+              rendered,
+            });
+            this.emailOutbox.publishAfterCommit(manager, (id, orgId) => this.emailQueue.publish(id, orgId), row);
+          }
+        } else {
+          await manager.update(User, user.id, { lastLoginAt: new Date() });
+        }
+
+        return { accessToken, refreshToken: issued.token, refreshExpiresAt: issued.expiresAt, sessionExpiresAt: issued.familyExpiresAt, mustResetPassword: user.mustResetPassword, webSessionToken: issued.webSessionToken };
+      });
+    } catch (error) {
+      if (error instanceof PasswordSignInTurnedOffDuringLogin) return this.refusePasswordSignInTurnedOff(ctx, user, meta, applicationTarget);
+      throw error;
+    }
     // Lane D (M10-2): this sign-in just proved the credential (and the second factor whenever the account has one), so
     // the NEW session holds a step-up grant for the usual window (OIDC max_age semantics). Never on refresh/restore.
     await this.stepUp.recordSignInGrant(sid, user.id, opts.secondFactorVerified === true);
@@ -811,6 +850,23 @@ export class AuthService {
         renewed.familyExpiresAt.getTime() - Date.now(),
       );
 
+      // Owner H69 (1b), SQL draft TW-10: a renew from a different client than the one that signed in (IP address or user
+      // agent) writes one audit row, so a stolen refresh token used elsewhere is visible. Detection only: the renew still
+      // succeeds. Read on this transaction's connection (load-test §4.3), tenant-bound, RLS applies.
+      const [signedInFrom] = await manager.query<Array<{ ip: string | null; user_agent: string | null }>>(
+        'SELECT host(ip_address) AS ip, user_agent FROM core.user_session WHERE id = $1',
+        [renewed.familyId],
+      );
+      if (signedInFrom) {
+        const change = renewClientChange(signedInFrom, meta);
+        if (change) {
+          await this.auditService.record(manager, ctx, AuditAction.SESSION_RENEWED_FROM_NEW_CLIENT, {
+            targetUserId: renewed.userId,
+            metadata: { sessionId: renewed.familyId, ...change },
+          });
+        }
+      }
+
       // The presented token, unchanged (the mobile client reads `refreshToken` from the body and stores it again; the web
       // cookie is re-set with the same value). `refreshExpiresAt` is the row's own expiry, which for rows issued since A10
       // equals the session's absolute deadline.
@@ -964,6 +1020,27 @@ export class AuthService {
    * unchanged, and rate limiting is untouched. Chosen above the measured existing-account latency distribution.
    */
   private static readonly FORGOT_PASSWORD_FLOOR_MS = 150;
+
+  /**
+   * The one refusal for "password sign-in is off for this organisation" (CF-06), from the pre-check or from the locked
+   * re-read in the session transaction (H71). The same uniform 401 as a wrong password; the failure row and the audit are
+   * written in their own statements, so they survive the rolled-back session transaction.
+   */
+  private async refusePasswordSignInTurnedOff(
+    ctx: AuthContext,
+    user: Pick<LoginCandidate, 'id' | 'email'>,
+    meta: RequestMeta,
+    applicationTarget: ApplicationTarget,
+  ): Promise<never> {
+    await this.dataSource.query(
+      `INSERT INTO core.login_history (organisation_id, user_id, email, ip, user_agent, success, provider) VALUES ($1, $2, $3, $4, $5, false, 'password')`,
+      [null, null, user.email, meta.ip ?? null, meta.userAgent ?? null],
+    );
+    await this.tenantContext.runInTenantContext(ctx, (manager) =>
+      this.auditService.record(manager, ctx, AuditAction.PASSWORD_SIGN_IN_PROVIDER_DISABLED, { targetUserId: user.id, metadata: { applicationTarget } }),
+    );
+    throw new UnauthorizedException('Invalid email or password.');
+  }
 
   /**
    * CF-06: whether password authentication may be used by this identity right now. The deployment switch
