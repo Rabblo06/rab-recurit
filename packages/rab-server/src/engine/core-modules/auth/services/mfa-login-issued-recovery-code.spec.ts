@@ -73,10 +73,13 @@ class InMemoryIssuedCodes extends IssuedRecoveryCodeStore {
   }
 }
 
-function harness(opts: { orgRequires?: boolean; envFlag?: boolean; mobile?: boolean; requestedApplicationTarget?: PendingLogin['requestedApplicationTarget']; store?: IssuedRecoveryCodeStore; challengeLost?: boolean; challengeConsumeThrows?: boolean; recoveryLimited?: boolean; issuerAdmin?: boolean; issuerCeo?: boolean; targetAdmin?: boolean; status?: string; completeThrows?: HttpException } = {}) {
+function harness(opts: { orgRequires?: boolean; envFlag?: boolean; mobile?: boolean; requestedApplicationTarget?: PendingLogin['requestedApplicationTarget']; store?: IssuedRecoveryCodeStore; challengeLost?: boolean; challengeConsumeThrows?: boolean; recoveryLimited?: boolean; issuerAdmin?: boolean; issuerCeo?: boolean; ceoUserId?: string; ceoCheckThrows?: boolean; targetAdmin?: boolean; status?: string; completeThrows?: HttpException } = {}) {
   let db: Db = { codes: [], backupHashes: [], factorOn: true, sessionsRevoked: 0, securityVersion: 7, notices: [], audit: [] };
   // Who the transaction is bound as: the CEO check only sees the issuer's rows when bound as the issuer (as under RLS).
   let boundUser: string | null = null;
+  /** Every write (and the CEO read) with the identity the transaction was bound as at that moment (H95 review). */
+  const log: Array<{ op: string; boundAs: string | null }> = [];
+  const note = (op: string) => void log.push({ op, boundAs: boundUser });
   const tenantContext = {
     bindCoreIdentityGucs: jest.fn(async (_m: unknown, ctx: { userId: string }) => {
       boundUser = ctx.userId;
@@ -86,7 +89,11 @@ function harness(opts: { orgRequires?: boolean; envFlag?: boolean; mobile?: bool
       const manager: { db: Db; query: jest.Mock } = {
         db: clone(db),
         query: jest.fn(async (sql: string) => {
-          if (sql === ORGANISATION_CEO_CHECK_SQL) return [{ is_ceo: opts.issuerCeo === true && boundUser === ISSUER }];
+          if (sql === ORGANISATION_CEO_CHECK_SQL) {
+            note('ceo-check');
+            if (opts.ceoCheckThrows) throw new Error('ceo check failed');
+            return [{ is_ceo: opts.issuerCeo === true && boundUser === (opts.ceoUserId ?? ISSUER) }];
+          }
           if (sql.includes('FOR NO KEY UPDATE')) return [{ security_version: String(manager.db.securityVersion), status: opts.status ?? 'active' }];
           if (sql.includes('security_version FROM core."user"')) return [{ security_version: manager.db.securityVersion }];
           return [];
@@ -134,17 +141,19 @@ function harness(opts: { orgRequires?: boolean; envFlag?: boolean; mobile?: bool
       return { method: 'recovery_code', recoveryCodesRemaining: manager.db.backupHashes.length };
     }),
     disable: jest.fn(async (manager: { db: Db }) => {
+      note('factor.disable');
       if (!manager.db.factorOn) return false;
       manager.db.factorOn = false;
       manager.db.backupHashes = [];
       return true;
     }),
   };
-  const audit = { record: jest.fn(async (manager: { db: Db }, _ctx: unknown, action: string, o: Record<string, unknown>) => void manager.db.audit.push({ action, opts: o })) };
-  const refreshTokens = { revokeAllForUser: jest.fn(async (manager: { db: Db }) => void (manager.db.sessionsRevoked += 1)) };
-  const securityVersion = { bumpUser: jest.fn(async (manager: { db: Db }) => void (manager.db.securityVersion += 1)) };
+  const audit = { record: jest.fn(async (manager: { db: Db }, _ctx: unknown, action: string, o: Record<string, unknown>) => void (note(`audit:${action}`), manager.db.audit.push({ action, opts: o }))) };
+  const refreshTokens = { revokeAllForUser: jest.fn(async (manager: { db: Db }) => void (note('sessions.revoke'), (manager.db.sessionsRevoked += 1))) };
+  const securityVersion = { bumpUser: jest.fn(async (manager: { db: Db }) => void (note('version.bump'), (manager.db.securityVersion += 1))) };
   const notices = {
     enqueue: jest.fn(async (manager: { db: Db }, _o: string, _u: string, kind: string) => {
+      note('notice.enqueue');
       manager.db.notices.push(kind);
       return { id: `n-${manager.db.notices.length}`, organisationId: ORG };
     }),
@@ -160,6 +169,12 @@ function harness(opts: { orgRequires?: boolean; envFlag?: boolean; mobile?: bool
   };
   const platformAdmin = { isPlatformAdminTx: jest.fn(async (_m: unknown, who: { userId: string }) => (who.userId === ISSUER ? opts.issuerAdmin !== false : opts.targetAdmin === true)) };
   const store = opts.store ?? new InMemoryIssuedCodes();
+  if (!opts.store) {
+    const consume = store.consume.bind(store);
+    const revokeAll = store.revokeAllForUser.bind(store);
+    store.consume = async (m, id) => (note('code.consume'), consume(m, id));
+    store.revokeAllForUser = async (m, u) => (note('codes.revoke'), revokeAll(m, u));
+  }
   const service = new MfaLoginService(
     challenges as unknown as MfaChallengeService,
     factors as unknown as MfaFactorService,
@@ -175,8 +190,8 @@ function harness(opts: { orgRequires?: boolean; envFlag?: boolean; mobile?: bool
     platformAdmin as unknown as PlatformAdminService,
   );
   /** Issues a code the way IssuedRecoveryCodeService does (hash only), committed. */
-  const issue = async (code: string, ttlMs = 60 * 60 * 1000) =>
-    tenantContext.runInTenantContext({} as never, (m) => store.issue(m as never, { userId: USER, organisationId: ORG, issuedBy: ISSUER, codeHash: hashIssuedRecoveryCode(normaliseRecoveryCode(code)!), ttlMs }));
+  const issue = async (code: string, ttlMs = 60 * 60 * 1000, issuedBy = ISSUER) =>
+    tenantContext.runInTenantContext({} as never, (m) => store.issue(m as never, { userId: USER, organisationId: ORG, issuedBy, codeHash: hashIssuedRecoveryCode(normaliseRecoveryCode(code)!), ttlMs }));
   const verify = async (code: string, caps?: string[]): Promise<{ status: number; body: Record<string, unknown> }> => {
     const meta: RequestMeta = { ip: '203.0.113.9', ...(caps ? { clientCapabilities: caps } : {}) };
     try {
@@ -186,7 +201,7 @@ function harness(opts: { orgRequires?: boolean; envFlag?: boolean; mobile?: bool
       throw error;
     }
   };
-  return { db: () => db, tenantContext, bumpVersion: () => void (db.securityVersion += 1), issue, verify, factors, challenges, authService, notices, setBackup: (code: string) => void db.backupHashes.push(hashRecoveryCode(normaliseRecoveryCode(code)!)) };
+  return { db: () => db, tenantContext, log, bumpVersion: () => void (db.securityVersion += 1), issue, verify, factors, challenges, authService, notices, setBackup: (code: string) => void db.backupHashes.push(hashRecoveryCode(normaliseRecoveryCode(code)!)) };
 }
 
 const CODE = 'ABCD-EFGH-JKMN-PQRS';
@@ -332,6 +347,53 @@ describe('MfaLoginService — redeeming an issued recovery code (PR 4)', () => {
       // Checked bound as the issuer, then the member's identity is bound again before the writes.
       const binds = (h.tenantContext.bindCoreIdentityGucs as jest.Mock).mock.calls.map((call) => (call[1] as { userId: string }).userId);
       expect(binds).toEqual([ISSUER, USER]);
+    });
+
+    describe('H95 review: the issuer-bound CEO read', () => {
+      const bindsOf = (h: ReturnType<typeof harness>) =>
+        (h.tenantContext.bindCoreIdentityGucs as jest.Mock).mock.calls.map((call) => (call[1] as { userId: string; organisationId: string }));
+
+      it('every write in the redeem transaction happens bound as the member; only the CEO read is bound as the issuer, and it comes first', async () => {
+        const h = harness({ issuerAdmin: false, issuerCeo: true });
+        await h.issue(CODE);
+        h.log.length = 0; // the issue itself is setup
+        expect((await h.verify(CODE)).status).toBe(200);
+        const reads = h.log.filter((e) => e.op === 'ceo-check');
+        const writes = h.log.filter((e) => e.op !== 'ceo-check');
+        expect(reads).toEqual([{ op: 'ceo-check', boundAs: ISSUER }]);
+        expect(writes.map((e) => e.op)).toEqual(expect.arrayContaining(['code.consume', 'factor.disable', 'codes.revoke', 'sessions.revoke', 'version.bump', 'notice.enqueue']));
+        expect(writes.every((e) => e.boundAs === USER)).toBe(true);
+        expect(h.log.findIndex((e) => e.op === 'ceo-check')).toBeLessThan(h.log.findIndex((e) => e.op !== 'ceo-check'));
+        // Same organisation both ways: the rebind never changes the organisation.
+        expect(bindsOf(h).map((b) => b.organisationId)).toEqual([ORG, ORG]);
+      });
+
+      it('ABUSE: the CEO read throwing still binds the member back, writes nothing and consumes nothing', async () => {
+        const h = harness({ issuerAdmin: false, issuerCeo: true, ceoCheckThrows: true });
+        await h.issue(CODE);
+        h.log.length = 0;
+        await expect(h.verify(CODE)).rejects.toThrow('ceo check failed');
+        expect(bindsOf(h).map((b) => b.userId)).toEqual([ISSUER, USER]);
+        expect(h.log).toEqual([{ op: 'ceo-check', boundAs: ISSUER }]);
+        untouched(h.db());
+      });
+
+      it('the identity bound for the read is the issuer stored on the code row, never anything from the request', async () => {
+        const OTHER_ISSUER = '00000000-0000-4000-8000-0000000e0009';
+        const h = harness({ issuerAdmin: false, issuerCeo: true, ceoUserId: OTHER_ISSUER });
+        await h.issue(CODE, 60 * 60 * 1000, OTHER_ISSUER);
+        expect((await h.verify(CODE)).status).toBe(200);
+        expect(bindsOf(h).map((b) => b.userId)).toEqual([OTHER_ISSUER, USER]);
+        // The request carries only the challenge token, the code and transport metadata: no identity field exists to use.
+        expect(bindsOf(h).every((b) => b.userId === OTHER_ISSUER || b.userId === USER)).toBe(true);
+      });
+
+      it('a platform-admin issuer needs no rebind at all (the definer check is used)', async () => {
+        const h = harness({ issuerAdmin: true });
+        await h.issue(CODE);
+        expect((await h.verify(CODE)).status).toBe(200);
+        expect(bindsOf(h)).toEqual([]);
+      });
     });
 
     it('ABUSE (L1, H76): a member who became a platform administrator after the issue → MFA_CODE_INVALID, code unused', async () => {

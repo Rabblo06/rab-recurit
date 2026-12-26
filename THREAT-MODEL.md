@@ -16155,7 +16155,10 @@ A separate read-only security review of #512 found no Critical. What changed:
   CEO half of that check ran under the member's own RLS view, which cannot see another user's CEO profile, so every
   CEO-issued code was refused. It now runs bound as the issuer (same organisation, same transaction, the TW-7 statement
   unchanged), and the member's identity is bound again before anything is written. Tests: the CEO-issued code redeems;
-  a code from a CEO who was archived after issuing is refused with the factor left on and the code unused.
+  a code from a CEO who was archived after issuing is refused with the factor left on and the code unused. Unit (H95
+  review): only the CEO read runs bound as the issuer and it runs before any write; every write is bound as the member;
+  a throwing read still binds the member back and writes nothing; the issuer bound is the one on the code row (the
+  request has no identity field); a platform-admin issuer causes no rebind. Owner H95: keep this, or a definer check.
 - **L2, issue racing a disable.** Issue locks the member row before it reads the factor state. A code that still
   outlives a disable is dead: redeem needs the factor on, and enrolling again revokes it.
 - **L3, a masked error.** The admin issue path no longer rebinds the actor in a `finally` on an aborted transaction,
