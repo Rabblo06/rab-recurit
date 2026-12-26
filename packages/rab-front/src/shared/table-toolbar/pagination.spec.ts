@@ -1,5 +1,5 @@
 import { api } from '../api';
-import { fetchAllPages, ListTooLargeError, MAX_PAGE_SIZE, MAX_WALK_PAGES } from './pagination';
+import { fetchAllPages, ListTooLargeError, ListUnreadableError, MAX_PAGE_SIZE, MAX_WALK_PAGES } from './pagination';
 
 jest.mock('../api', () => ({ api: { get: jest.fn() } }));
 const get = api.get as jest.Mock;
@@ -56,7 +56,47 @@ it('page 2+ with total null and no hasMore keeps walking until a short page', as
 });
 
 it('fails loudly instead of truncating a list too large to walk', async () => {
-  get.mockImplementation(async () => ({ data: { data: rows(MAX_PAGE_SIZE) } }));
+  get.mockImplementation(async (_url: string, { params }: { params: { page: number } }) => ({
+    data: { data: rows(MAX_PAGE_SIZE, (params.page - 1) * MAX_PAGE_SIZE) },
+  }));
   await expect(fetchAllPages('/attendance')).rejects.toBeInstanceOf(ListTooLargeError);
   expect(get).toHaveBeenCalledTimes(MAX_WALK_PAGES);
+});
+
+it.each([
+  ['an empty object', {}],
+  ['null', null],
+  ['an HTML page served with 200', '<!doctype html><html><body>Bad gateway</body></html>'],
+  ['an object whose data is not a list', { data: { rows: [] }, total: 0 }],
+])('fails closed on a 200 whose body is %s, never an empty list', async (_label, body) => {
+  get.mockResolvedValueOnce({ data: body });
+  await expect(fetchAllPages('/offers')).rejects.toBeInstanceOf(ListUnreadableError);
+  expect(get).toHaveBeenCalledTimes(1);
+});
+
+it('fails closed on a later page that is not a list, never keeping page 1 alone', async () => {
+  get.mockResolvedValueOnce({ data: { data: rows(MAX_PAGE_SIZE), total: 300 } }).mockResolvedValueOnce({ data: {} });
+  await expect(fetchAllPages('/offers')).rejects.toBeInstanceOf(ListUnreadableError);
+});
+
+it('a row seen on an earlier page (the list shifted while paging) rejects the read', async () => {
+  const first = rows(MAX_PAGE_SIZE);
+  get
+    .mockResolvedValueOnce({ data: { data: first, total: 250 } })
+    .mockResolvedValueOnce({ data: { data: [first[MAX_PAGE_SIZE - 1], ...rows(49, MAX_PAGE_SIZE)], total: 250 } });
+  await expect(fetchAllPages('/offers')).rejects.toBeInstanceOf(ListUnreadableError);
+});
+
+it('a short page while fewer than total rows are in hand (rows deleted mid-walk) is accepted, not an error', async () => {
+  get
+    .mockResolvedValueOnce({ data: { data: rows(MAX_PAGE_SIZE), total: 260 } })
+    .mockResolvedValueOnce({ data: { data: rows(40, MAX_PAGE_SIZE), total: 240 } });
+  expect(await fetchAllPages('/offers')).toHaveLength(240);
+  expect(get).toHaveBeenCalledTimes(2);
+});
+
+it('rows without an id cannot be checked for repeats and are kept as before', async () => {
+  const noId = Array.from({ length: MAX_PAGE_SIZE }, (_, i) => ({ name: `n${i % 2}` }));
+  get.mockResolvedValueOnce({ data: { data: noId, total: 201 } }).mockResolvedValueOnce({ data: { data: [{ name: 'n0' }], total: 201 } });
+  expect(await fetchAllPages('/odd')).toHaveLength(201);
 });

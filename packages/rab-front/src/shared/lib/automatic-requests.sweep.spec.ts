@@ -65,7 +65,7 @@ const MANIFEST: Record<string, Partial<Record<Pattern, [count: number, how: How]
   'features/settings/members/InviteMembersPanel.tsx': { pollingOptions: [1, 'query-interval'] },
   'features/settings/members/TeamMembersPanel.tsx': { timer: [1, 'person'] }, // search debounce
   'features/settings/myworkspace/MyWorkspaceDomainsPage.tsx': { timer: [2, 'person'] }, // address check while typing; "Copied"
-  'features/up-next/UpNext.tsx': { refetchInterval: [4, 'query-interval'], setInterval: [1, 'marked-at-call-site'] }, // clock: runAutomatic
+  'features/up-next/UpNext.tsx': { refetchInterval: [3, 'query-interval'], setInterval: [1, 'marked-at-call-site'] }, // clock: runAutomatic
   'features/users/CreateUserModal.tsx': { timer: [3, 'no-request'] },
   'features/users/documents/StaffDocumentsSection.tsx': { timer: [1, 'no-request'] },
   'features/users/UserDetailPanel.tsx': { pollingOptions: [1, 'query-interval'] },
