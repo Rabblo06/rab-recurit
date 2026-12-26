@@ -15838,3 +15838,28 @@ Mitigation: only an empty or bootstrap-only database qualifies; every foreign, u
             refused at once; the limit is a hard total; nothing runs while waiting; every boot gate runs after it.
 Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour), or drop the emptyDatabase option in main.ts.
 ```
+
+## Web: the admin identity proxy 403 keeps the session and shows one message (admin sign-in like Twenty, contract §7.7; tw-fe, depends on tw-be #509)
+
+- **Feature:** with the operator's optional identity proxy on (#509, `SERVER_ADMIN_IDENTITY_ASSERTION_*`, off by default), every request by a platform admin that did not come through the proxy is refused with 403 `ADMIN_IDENTITY_ASSERTION_REQUIRED`, `GET /auth/me` included. The web client now treats that answer as its own case: the session stands, and `features/auth/admin-proxy/AdminProxyGate` replaces the whole app with one message ("Your administrator access must go through your organisation's access proxy") and a Sign out button.
+- **Threat closed:** before this change the identity read (`shared/api.ts` `resolveCookieIdentity`) mapped any 403 there to `rejected`. So at boot, after a mid-session 401 and on the visibility re-check, the client signed the admin out locally (`markUnauthenticated` / `clearSessionAndRedirect`) while the server session stayed live, with no explanation. Every new sign-in then left another live server session behind it. Now a 403 with this exact code never triggers a refresh, a replay, a retry or `clearSessionAndRedirect`. Any other 403 is still a rejected session, as before. A 503 `AUTH_UNAVAILABLE` keeps its transient handling: the session is kept and the request can be retried.
+- **Never a loop:** the gate does not retry anything. React Query does not retry a 4xx. The 401 path ends in a rejected request, not a reload. Sign out sends one `POST /auth/logout` (under the cross-tab auth lock), then clears local state (`markUnauthenticated`, `broadcastLogout`, query cache) whatever the answer. Only a successful logout navigates to `/login`. If the logout is still refused (before #509 exempts it from the proxy check) or fails, the message stays with a line saying the sign-out could not finish here, and nothing reloads.
+- **Not shown:** the server's message text is not rendered; the client shows its own fixed line. No data from a refused response is shown.
+- **Accepted residual risk:** until #509 exempts `POST /auth/logout`, an admin who is refused can't end their server session from outside the proxy. The session ends at its idle and absolute limits, or through the proxy. Local state is cleared either way.
+- **Twenty:** the 403 mapping matches `twenty-server/src/engine/core-modules/auth/filters/auth-rest-api-exception.filter.ts:49-55`, and the check sits where Twenty checks it, on every access-token validation (`token/services/access-token.service.ts:199`). Twenty's front end has no dedicated screen for it (no `IDENTITY_ASSERTION_REQUIRED` in `twenty-front`). The gate is Crewflow's, following the existing wrong-host gate.
+- **SQL:** none.
+- **Tests:** `features/auth/admin-proxy/adminProxyIdentity.spec.ts` drives the real `api` client and identity read through a recording adapter:
+  - boot: a proxy 403 on `/auth/me` gives `admin-proxy-required` and sends no refresh;
+  - a 503 `AUTH_UNAVAILABLE` gives `unavailable`, with no gate;
+  - any other 403 is still `rejected`;
+  - mid-session, a 401 followed by a proxy 403 on `/auth/me` fails the request, with no refresh, no replay, and the admin still signed in;
+  - a direct proxy 403 is sent once only.
+
+  `AdminProxyGate.spec.tsx` covers the gate:
+  - only this exact 403 replaces the app;
+  - the message and Sign out are shown;
+  - a logout 204 clears local state and goes to `/login`;
+  - a logout that is still refused clears local state, keeps the message, does not reload and sends one logout;
+  - the watcher on a real client.
+
+  `SessionProvider.spec.tsx` covers the bootstrap: neither the boot nor the visibility re-check signs out on this failure. The api and bootstrap tests fail on the earlier code.

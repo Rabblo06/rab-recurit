@@ -219,7 +219,7 @@ export function broadcastLogin(userId: string, sessionId: string, sessionExpires
  * concurrent rotations reuse-detecting each other), re-resolving identity from `/auth/me` is
  * idempotent and safe to run from several tabs/call-sites at once with no lock at all.
  */
-type CookieIdentityResult = 'ok' | 'no-cookie' | 'rejected' | 'unavailable';
+type CookieIdentityResult = 'ok' | 'no-cookie' | 'rejected' | 'unavailable' | 'admin-proxy-required';
 
 /**
  * Audit F5 — only a 401 (or 403) from the server means "this session is over". A network failure, a 5xx/503 (the
@@ -231,10 +231,27 @@ export function isTransientAuthFailure(error: unknown): boolean {
   return status === undefined || status >= 500 || status === 429;
 }
 
-/** Why the most recent identity resolution failed: `rejected` (session over) or `unavailable` (try again). */
-let lastIdentityFailure: 'rejected' | 'unavailable' | null = null;
+/**
+ * Admin sign-in like Twenty, PR 7 (contract §7.7): with the operator's identity proxy on, a platform admin's request
+ * without a valid proxy assertion is refused with 403 `ADMIN_IDENTITY_ASSERTION_REQUIRED`. The session is NOT over
+ * (refresh is not gated): never refresh, retry or sign out for it. features/auth/AdminProxyGate shows the one message.
+ */
+export const ADMIN_IDENTITY_ASSERTION_REQUIRED = 'ADMIN_IDENTITY_ASSERTION_REQUIRED';
 
-export function getLastIdentityFailure(): 'rejected' | 'unavailable' | null {
+export function isAdminProxyRequired(error: unknown): boolean {
+  if (!axios.isAxiosError(error)) return false;
+  const data = error.response?.data as { code?: unknown } | undefined;
+  return error.response?.status === 403 && data?.code === ADMIN_IDENTITY_ASSERTION_REQUIRED;
+}
+
+/**
+ * Why the most recent identity resolution failed: `rejected` (session over), `unavailable` (try again) or
+ * `admin-proxy-required` (the session stands; the admin must come through the identity proxy).
+ */
+export type IdentityFailure = 'rejected' | 'unavailable' | 'admin-proxy-required';
+let lastIdentityFailure: IdentityFailure | null = null;
+
+export function getLastIdentityFailure(): IdentityFailure | null {
   return lastIdentityFailure;
 }
 
@@ -307,6 +324,7 @@ async function resolveCookieIdentity(background = false): Promise<CookieIdentity
   } catch (error) {
     for (const observer of identityErrorObservers) observer(error);
     if (isTransientAuthFailure(error)) return 'unavailable';
+    if (isAdminProxyRequired(error)) return 'admin-proxy-required';
     const message = axios.isAxiosError(error) ? (error.response?.data as { message?: string } | undefined)?.message : undefined;
     return shouldFallBackToLegacyAuth(message) ? 'no-cookie' : 'rejected';
   }
@@ -315,7 +333,7 @@ async function resolveCookieIdentity(background = false): Promise<CookieIdentity
 export async function resolveIdentityViaCookie(): Promise<boolean> {
   // Login / OAuth completion: the person's own sign-in, never background.
   const result = await resolveCookieIdentity();
-  lastIdentityFailure = result === 'ok' ? null : result === 'unavailable' ? 'unavailable' : 'rejected';
+  lastIdentityFailure = result === 'ok' ? null : result === 'unavailable' || result === 'admin-proxy-required' ? result : 'rejected';
   return result === 'ok';
 }
 
@@ -372,8 +390,8 @@ async function establishIdentity(background = false): Promise<boolean> {
   lastIdentityFailure = null;
   if (cookieResult === 'ok') return true;
   // Could not reach / could not check: nothing is known about the session — never treat it as ended.
-  if (cookieResult === 'unavailable') {
-    lastIdentityFailure = 'unavailable';
+  if (cookieResult === 'unavailable' || cookieResult === 'admin-proxy-required') {
+    lastIdentityFailure = cookieResult;
     return false;
   }
   // A PRESENT cookie that was explicitly rejected ends this attempt here — never silently try a
@@ -454,8 +472,9 @@ api.interceptors.response.use(
         // request simply must not be replayed under it.
         return Promise.reject(error);
       }
-      // The session could not be checked (API unreachable/503): fail THIS request, keep the session.
-      if (lastIdentityFailure === 'unavailable') return Promise.reject(error);
+      // The session could not be checked (API unreachable/503), or it stands but needs the admin identity proxy (§7.7):
+      // fail THIS request, keep the session.
+      if (lastIdentityFailure === 'unavailable' || lastIdentityFailure === 'admin-proxy-required') return Promise.reject(error);
       clearSessionAndRedirect();
     } else if (error.response?.status === 401 && !isUnauthenticatedAuthRoute(original?.url)) {
       clearSessionAndRedirect();
