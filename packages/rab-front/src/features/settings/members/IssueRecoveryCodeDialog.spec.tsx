@@ -1,0 +1,351 @@
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+
+import { api } from '../../../shared/api';
+import MembersPage from './MembersPage';
+import { canOfferRecoveryCode } from './TeamMembersPanel';
+import { issueRecoveryCodeErrorText } from './IssueRecoveryCodeDialog';
+
+/**
+ * Contract §7.4b: a CEO issues a one-time recovery code for a member. The network is mocked here only; production
+ * calls the real `POST /members/:userId/two-factor/recovery-code`.
+ */
+jest.mock('../../../shared/api', () => ({
+  api: { get: jest.fn(), post: jest.fn(), patch: jest.fn() },
+}));
+jest.mock('../../../shared/lib/toast', () => ({
+  toast: {
+    success: jest.fn(),
+    error: jest.fn(),
+    info: jest.fn(),
+    warning: jest.fn(),
+  },
+}));
+
+const get = api.get as jest.Mock;
+const post = api.post as jest.Mock;
+
+const member = (over: Record<string, unknown> = {}) => ({
+  userId: 'user-sam',
+  firstName: 'Sam',
+  lastName: 'Lee',
+  email: 'sam@example.test',
+  roles: [{ id: 'role-1', name: 'Supervisor', isMemberRole: true }],
+  status: 'active',
+  isOwner: false,
+  isSelf: false,
+  ...over,
+});
+const SELF = member({
+  userId: 'user-ceo',
+  firstName: 'Casey',
+  lastName: 'Owner',
+  email: 'ceo@example.test',
+  isSelf: true,
+  isOwner: true,
+  roles: [],
+});
+const INVITED = member({
+  userId: 'user-new',
+  firstName: 'Nia',
+  lastName: 'New',
+  email: 'nia@example.test',
+  status: 'invited',
+});
+const ISSUED = {
+  recoveryCode: 'ABCD-EFGH-JKLM-NPQR',
+  expiresAt: '2026-12-27T12:00:00.000Z',
+};
+
+function mount({
+  roles = ['ceo'],
+  members = [SELF, member(), INVITED],
+}: { roles?: string[]; members?: unknown[] } = {}) {
+  get.mockImplementation((url: string) => {
+    if (url === '/auth/me')
+      return Promise.resolve({
+        data: { id: 'user-ceo', roles, isPlatformAdmin: false },
+      });
+    if (url === '/leadership/capabilities')
+      return Promise.resolve({ data: {} });
+    if (url.startsWith('/manager-workspaces/me'))
+      return Promise.resolve({ data: { id: 'workspace', name: 'Northwind' } });
+    if (url.startsWith('/members'))
+      return Promise.resolve({
+        data: { data: members, total: members.length },
+      });
+    return Promise.resolve({ data: { data: [], total: 0 } });
+  });
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter initialEntries={['/settings/workspace/members?tab=team']}>
+        <MembersPage />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  return { qc };
+}
+
+const apiError = (
+  status: number,
+  data: Record<string, unknown> = {},
+  headers: Record<string, string> = {},
+) =>
+  Object.assign(new Error(`HTTP ${status}`), {
+    isAxiosError: true,
+    response: { status, data: { statusCode: status, ...data }, headers },
+  });
+
+async function openFor(name: string) {
+  fireEvent.click(
+    await screen.findByRole('button', {
+      name: `Issue a recovery code for ${name}`,
+    }),
+  );
+  return screen.findByRole('dialog');
+}
+
+const membersRequests = () =>
+  get.mock.calls.filter(([url]) => String(url).startsWith('/members')).length;
+
+beforeEach(() => {
+  get.mockReset();
+  post.mockReset();
+});
+
+describe('Settings → Members: a CEO issues a one-time recovery code (§7.4b)', () => {
+  it('only a CEO sees the action, and only for another, active member', async () => {
+    mount();
+    expect(
+      await screen.findByRole('button', {
+        name: 'Issue a recovery code for Sam Lee',
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', {
+        name: 'Issue a recovery code for Casey Owner',
+      }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', {
+        name: 'Issue a recovery code for Nia New',
+      }),
+    ).not.toBeInTheDocument();
+    expect(canOfferRecoveryCode({ isSelf: false, status: 'suspended' })).toBe(
+      false,
+    );
+    expect(canOfferRecoveryCode({ isSelf: true, status: 'active' })).toBe(
+      false,
+    );
+  });
+
+  it('a manager never sees it', async () => {
+    mount({ roles: ['manager'] });
+    expect(await screen.findByText('Sam Lee')).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /Issue a recovery code/ }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('confirm first, nothing sent until then; Cancel sends nothing', async () => {
+    mount();
+    const dialog = await openFor('Sam Lee');
+    expect(
+      within(dialog).getByText('Issue a recovery code for Sam Lee?'),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(
+        /turns two-factor authentication off for their account/,
+      ),
+    ).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
+    );
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('200: shows the code once with its expiry; no body is sent; Done drops it and it is never cached', async () => {
+    post.mockResolvedValue({ data: ISSUED });
+    const { qc } = mount();
+    const dialog = await openFor('Sam Lee');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Issue code' }));
+
+    expect(await screen.findByText('ABCD-EFGH-JKLM-NPQR')).toBeInTheDocument();
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(post.mock.calls[0]).toEqual([
+      '/members/user-sam/two-factor/recovery-code',
+    ]);
+    expect(screen.getByText('Recovery code for Sam Lee')).toBeInTheDocument();
+    expect(screen.getByText(/It works once and expires/)).toBeInTheDocument();
+    expect(
+      screen.getByText(/You won’t see this code again/),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Done' }));
+    await waitFor(() =>
+      expect(screen.queryByText('ABCD-EFGH-JKLM-NPQR')).not.toBeInTheDocument(),
+    );
+    expect(
+      JSON.stringify(
+        qc
+          .getQueryCache()
+          .getAll()
+          .map((q) => q.state.data),
+      ),
+    ).not.toContain('ABCD-EFGH-JKLM-NPQR');
+    expect(
+      JSON.stringify(
+        qc
+          .getMutationCache()
+          .getAll()
+          .map((m) => m.state.data),
+      ),
+    ).not.toContain('ABCD-EFGH-JKLM-NPQR');
+
+    // Reopening starts again at the confirmation: the code is gone.
+    const again = await openFor('Sam Lee');
+    expect(
+      within(again).queryByText('ABCD-EFGH-JKLM-NPQR'),
+    ).not.toBeInTheDocument();
+    expect(
+      within(again).getByRole('button', { name: 'Issue code' }),
+    ).toBeInTheDocument();
+  });
+
+  it('Copy code writes only the code to the clipboard', async () => {
+    const writeText = jest.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+    post.mockResolvedValue({ data: ISSUED });
+    mount();
+    fireEvent.click(
+      within(await openFor('Sam Lee')).getByRole('button', {
+        name: 'Issue code',
+      }),
+    );
+    fireEvent.click(await screen.findByRole('button', { name: /Copy code/ }));
+    await waitFor(() =>
+      expect(writeText).toHaveBeenCalledWith('ABCD-EFGH-JKLM-NPQR'),
+    );
+    expect(
+      await screen.findByRole('button', { name: /Copied/ }),
+    ).toBeInTheDocument();
+  });
+
+  it.each([
+    [
+      '400 MFA_RECOVERY_SELF',
+      apiError(400, { code: 'MFA_RECOVERY_SELF' }),
+      'You can’t issue a recovery code for your own account.',
+    ],
+    [
+      '404 outside the organisation',
+      apiError(404, { message: 'Not found' }),
+      'Sam Lee is no longer a member of this workspace.',
+    ],
+    [
+      '409 MFA_NOT_ENABLED',
+      apiError(409, { code: 'MFA_NOT_ENABLED' }),
+      'Sam Lee doesn’t have two-factor authentication turned on',
+    ],
+    [
+      '429 with Retry-After',
+      apiError(
+        429,
+        { code: 'MFA_RECOVERY_ISSUE_RATE_LIMITED' },
+        { 'retry-after': '1800' },
+      ),
+      'Try again in 30 minutes.',
+    ],
+    ['500', apiError(500), 'The recovery code couldn’t be issued. Try again.'],
+    [
+      'a network failure',
+      new Error('Network Error'),
+      'The recovery code couldn’t be issued. Try again.',
+    ],
+  ])(
+    '%s: explained in the dialog, nothing shown as a code, can try again',
+    async (_name, error, text) => {
+      post.mockRejectedValue(error);
+      mount();
+      const dialog = await openFor('Sam Lee');
+      fireEvent.click(
+        within(dialog).getByRole('button', { name: 'Issue code' }),
+      );
+      expect(await within(dialog).findByRole('alert')).toHaveTextContent(text);
+      expect(
+        within(dialog).queryByRole('list', { name: 'Recovery code' }),
+      ).not.toBeInTheDocument();
+      expect(
+        within(dialog).getByRole('button', { name: 'Issue code' }),
+      ).toBeEnabled();
+      expect(post).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('404 also refreshes the member list', async () => {
+    post.mockRejectedValue(apiError(404));
+    mount();
+    const dialog = await openFor('Sam Lee');
+    const before = membersRequests();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Issue code' }));
+    await within(dialog).findByRole('alert');
+    await waitFor(() => expect(membersRequests()).toBeGreaterThan(before));
+  });
+
+  it('a 200 without a usable code shows an error, never an empty code', async () => {
+    post.mockResolvedValue({ data: { expiresAt: ISSUED.expiresAt } });
+    mount();
+    const dialog = await openFor('Sam Lee');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Issue code' }));
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+      'The recovery code couldn’t be issued.',
+    );
+    expect(
+      within(dialog).queryByRole('list', { name: 'Recovery code' }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('one request at a time: Issue code and Cancel are disabled while it is with the server', async () => {
+    let resolve!: (value: unknown) => void;
+    post.mockReturnValue(
+      new Promise((r) => {
+        resolve = r;
+      }),
+    );
+    mount();
+    const dialog = await openFor('Sam Lee');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Issue code' }));
+    expect(
+      await within(dialog).findByRole('button', { name: 'Issuing…' }),
+    ).toBeDisabled();
+    expect(
+      within(dialog).getByRole('button', { name: 'Cancel' }),
+    ).toBeDisabled();
+    fireEvent.submit(
+      within(dialog).getByRole('button', { name: 'Issuing…' }).closest('form')!,
+    );
+    expect(post).toHaveBeenCalledTimes(1);
+    await act(async () => resolve({ data: ISSUED }));
+  });
+
+  it('error text: a 429 without Retry-After still gives a whole number of minutes', () => {
+    expect(issueRecoveryCodeErrorText(apiError(429), 'Sam')).toMatch(
+      /Try again in \d+ minutes?\./,
+    );
+  });
+});

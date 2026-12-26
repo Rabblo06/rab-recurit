@@ -15838,3 +15838,27 @@ Mitigation: only an empty or bootstrap-only database qualifies; every foreign, u
             refused at once; the limit is a hard total; nothing runs while waiting; every boot gate runs after it.
 Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour), or drop the emptyDatabase option in main.ts.
 ```
+
+## Web: a CEO issues a one-time recovery code for a member (admin sign-in like Twenty, contract §7.4b, lead O4; tw-fe, depends on tw-be PR 4)
+
+- **Feature:** in Settings → Members → Team, a CEO sees "Recovery code" on each other, active member's row. They confirm, and the client sends `POST /members/:userId/two-factor/recovery-code` with no body. On the 200, the dialog shows the code once with its expiry and a Copy button. The member types it into the normal sign-in challenge. Using it turns their two-factor off, signs out their other devices and emails them (server side, §7.4b).
+- **Authority stays on the server:** the button is presentation only. It is shown for `me.roles` containing `ceo`, and hidden for yourself and for an account that isn't active. The server enforces every rule:
+  - never yourself: 400 `MFA_RECOVERY_SELF`;
+  - your own organisation only: 404, and the organisation comes from the session, never from the client;
+  - the member must have two-factor on: 409 `MFA_NOT_ENABLED`;
+  - 10 codes per hour: 429 `MFA_RECOVERY_ISSUE_RATE_LIMITED` with `Retry-After`.
+  Each answer gets its own line in the dialog; a 404 also refreshes the list.
+- **The code is a credential:** it is held only in the dialog's mutation result, with `gcTime: 0`, and reset on close. It is never put in the query cache, never logged, never stored, and Copy writes only the code. Closing the dialog drops it, and reopening starts again at the confirmation. A 200 without a usable code is shown as an error, never as an empty code.
+- **Threat considered:** a CEO's session is the authority to issue. A stolen CEO session could issue a code and take over a member's account, bypassing that member's second factor. Mitigations are server side: audit `mfa.issued_recovery_code_*`, the member's email on use, the hourly limit, the short expiry and single use. H64 may add the issuer's own `code`. If the server answers `STEP_UP_REQUIRED`, the existing StepUpHost prompt handles it.
+- **Twenty:** Twenty has no admin-issued code. A member can only remove their own method (`two-factor-authentication/two-factor-authentication.resolver.ts:233-275`) and otherwise recovers with their own backup codes. This screen is the lead's O4 addition, built on the existing design system (`SecurityModal`, `Notice`, the codes list).
+- **Not here:** the platform-admin route (`POST /admin/users/:userId/two-factor/recovery-code`) belongs in the admin panel, which is outside this lane.
+- **SQL:** none.
+- **Tests:** `features/settings/members/IssueRecoveryCodeDialog.spec.tsx` covers:
+  - only a CEO sees the action, and only for another, active member; a manager never sees it;
+  - confirm first, and Cancel sends nothing;
+  - on the 200, the code is shown once with its expiry, no body is sent, Done drops it, it is in neither the query nor the mutation cache, and reopening starts again;
+  - Copy writes only the code;
+  - 400 `MFA_RECOVERY_SELF`, 404, 409 `MFA_NOT_ENABLED`, 429 with `Retry-After`, 500 and a network failure each get their own line, show no code and allow a retry;
+  - a 404 refreshes the list;
+  - a 200 without a code is an error;
+  - only one request at a time.
