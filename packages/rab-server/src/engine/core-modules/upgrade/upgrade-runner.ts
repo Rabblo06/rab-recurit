@@ -538,7 +538,7 @@ export class UpgradeRun {
       const attempt = failed ? (this.report.recorded.filter((r) => r.name === failed.name && r.status === 'failed').slice(-1)[0]?.attempt ?? null) : null;
       const step = failed?.name ?? deferral?.name ?? p.minor;
       throw new MinorReleaseResumeFailedError(
-        `${step} ${deferral ? `was deferred (${deferral.reason})` : `failed (attempt ${attempt ?? '?'}, recorded)`} while ${codeVersion} ran the never-published ${p.minor}'s steps; the migrations after ${p.last} were NOT applied${this.options.force ? ' (also under --force: the cutover cannot run after them)' : ''}. Fix the cause and start ${codeVersion} again: it resumes at this step.`,
+        `${step} ${deferral ? `was deferred (${deferral.reason})` : `failed (attempt ${attempt ?? '?'}, recorded)`} while ${codeVersion} ran the never-published ${p.minor}'s steps; the migrations after ${p.last} were NOT applied${this.options.force ? ' (also under --force: the cutover cannot run after them)' : ''}. Fix the cause of ${step} (its logbook row names the error class${deferral ? '; a deferral is not recorded' : ''}) and start ${codeVersion} again: it resumes at this step. Do not use --force to get past it.`,
         step,
         attempt,
         deferral !== null,
@@ -557,7 +557,7 @@ export class UpgradeRun {
       p.state = 'stopped';
       this.report.phased!.between = 'stopped';
       throw new MinorReleaseResumeFailedError(
-        `${pass.failures.length} workspace(s) did not complete ${p.minor}'s workspace steps (first: ${first.workspaceId} at ${first.step ?? 'its cursor'}, ${first.errorClass ?? 'refused'}); the migrations after ${p.last} were NOT applied. The next ${codeVersion} start retries them.`,
+        `${pass.failures.length} workspace(s) did not complete ${p.minor}'s workspace steps (first: ${first.workspaceId} at ${first.step ?? 'its cursor'}, ${first.errorClass ?? 'refused'}); the migrations after ${p.last} were NOT applied${this.options.force ? ' (also under --force: the cutover cannot run after them)' : ''}. The workspace is blocked (503) meanwhile. Fix the cause of ${first.step ?? 'that step'} (its logbook row names the error class) and start ${codeVersion} again: it resumes at this step.`,
         first.step ?? `${p.minor}_WorkspaceRun`,
         first.attempt ?? null,
       );

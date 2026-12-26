@@ -16013,8 +16013,10 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   (`WorkspaceCommandRunner.throughVersion`: the registry is cut at 0.7.0, so the target level is 27), every row under
   0.7.0's own step name with `executed_by_version = 0.8.0`; (3) the remaining migrations; (4) 0.8.0's own steps (levels 28+).
 - **Threat 3 (a half-done phase served or pushed past):** **Control:** a failed or deferred step in (2) refuses the start
-  (`MinorReleaseResumeFailedError`, exit 66) with (3) NOT applied, **also under `--force`** (a deliberate departure from the
-  patch-resume rule, which serves degraded under --force: here applying (3) would make the cutover impossible). The failing
+  (`MinorReleaseResumeFailedError`, exit 66) with (3) NOT applied, **also under `--force`**. This is a DELIBERATE departure
+  from `--force`'s usual meaning (skip the check, apply, serve degraded, as the patch resume does): here applying (3) would
+  make the cutover's column-gap check refuse for good (lead confirmed, 26 Dec). The refusal names the failed step, says to
+  fix its cause and start 0.8.0 again (it resumes at that step), and not to use --force to get past it. The failing
   step is recorded under its own name; `onApplyFailure` records nothing more. A workspace that fails a 0.7.0 step is blocked
   (503, Worker paused) and the resolver cache epoch is bumped. The 0.7.0 pass never LIFTS a block (`keepBlocks`): only
   0.8.0's own pass, after the remaining migrations, lifts one once the workspace matches 0.8.0's level. `afterApply` refuses
