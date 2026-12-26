@@ -2,6 +2,7 @@ import { HttpException, HttpStatus, Injectable, Logger, ServiceUnavailableExcept
 import { normalizeEmail } from '@rab/shared';
 import ipaddr from 'ipaddr.js';
 import { createHash, randomUUID } from 'node:crypto';
+import { isIP } from 'node:net';
 
 import { EnvironmentService } from '../../environment/environment.service';
 import { TOKEN_BUCKET_SCRIPT, TokenBucketDecision, TokenBucketSpec } from '../../rate-limit/token-bucket';
@@ -63,8 +64,9 @@ export interface LoginAttemptCharge {
  *     2026-12-26): it lets no attacker through, because an attacker's own IP is never a known IP for someone else's
  *     address — see THREAT-MODEL.md.
  *
- * Keys: the email is keyed exactly as the account lookup matches it (`normalizeEmail`: trimmed, lower-case; the column is
- * citext). DELIBERATE DIFFERENCE FROM TWENTY, which also strips diacritics (#503 review M1): `ädmin@corp.test` is a
+ * Keys: the email is `normalizeEmail`'d (trimmed, case-folded in JS). The account lookup folds through citext instead,
+ * and for some non-ASCII letters the JS fold is finer (KNOWN GAP pending owner decision H75; see
+ * `limiterEmailIdentifier`). DELIBERATE DIFFERENCE FROM TWENTY, which also strips diacritics (#503 review M1): `ädmin@corp.test` is a
  * different account from `admin@corp.test`, and folding them let a reset on an attacker's own look-alike account refill
  * the victim's buckets. The client address is parsed with ipaddr.js `process()` (every IPv4-mapped IPv6 spelling becomes
  * its IPv4 address, every IPv4 spelling its dotted form); any other IPv6 address counts by its /64 (one host usually owns
@@ -233,12 +235,14 @@ export class LoginAttemptLimiterService {
         refunds.push({ scope: 'account', identifier: charge.email, capacity: this.env.get('AUTH_LOGIN_ACCOUNT_BURST'), windowMs: this.env.get('AUTH_LOGIN_ACCOUNT_WINDOW_SECONDS') * 1000, cost: -1 });
       }
       await this.consume(refunds);
-      await this.redis.client
+      const results = await this.redis.client
         .multi()
         // 'email-ip-daily' is the retired 24 h tier: deleted here so no old counter outlives the change.
         .del(this.keyFor('email-ip', pair), this.keyFor('email-ip-daily', pair))
         .set(this.keyFor('known-ip', knownIdentifier(pair, charge.generation)), '1', 'PX', this.knownTtlMs())
         .exec();
+      // ioredis resolves a MULTI whose commands failed (OOM, WRONGTYPE…) with per-command errors: never a silent success.
+      this.warnOnFailedCommands('record a successful sign-in', ['DEL email-ip', 'SET known-ip'], results);
     } catch (error) {
       this.logger.warn(`login limiter: could not record a successful sign-in (${maskRedisSecrets((error as Error).message)})`);
     }
@@ -252,23 +256,43 @@ export class LoginAttemptLimiterService {
    *
    * It also starts a new known-address generation (#503 review L3): no address that was known before the reset stays
    * exempt from the account-wide ceiling. The generation is a fresh random value (never a counter), so an expired
-   * generation key can never bring an old one back. Keyed with `normalizeEmail`, so only this exact account's buckets
+   * generation key can never bring an old one back. Keyed with `normalizeEmail`, so a look-alike account's buckets
    * move (#503 review M1). Best effort, like `recordSuccess`.
    */
   async refillAfterPasswordReset(email: string, clientIp: string | undefined): Promise<void> {
     if (this.skipped()) return;
     const account = limiterEmailIdentifier(email);
+    // #503 re-review L2: the generation first, in its own command, retried once — so a failed DEL can never hide a failed
+    // SET, and the security half of this (ending every known-address exemption) gets a second chance. Never throws: the
+    // reset has already committed.
+    const generationKey = this.keyFor('known-generation', account);
+    let generationWritten = false;
+    for (let attempt = 1; attempt <= 2 && !generationWritten; attempt += 1) {
+      try {
+        generationWritten = (await this.redis.client.set(generationKey, randomUUID(), 'PX', this.knownTtlMs())) === 'OK';
+        if (!generationWritten) this.logger.warn(`login limiter: SET known-generation after a password reset was not acknowledged (attempt ${attempt} of 2)`);
+      } catch (error) {
+        this.logger.warn(`login limiter: SET known-generation after a password reset failed (attempt ${attempt} of 2): ${maskRedisSecrets((error as Error).message)}`);
+      }
+    }
     const keys = [this.keyFor('account', account)];
     if (clientIp) keys.push(this.keyFor('email-ip', pairIdentifier(account, limiterIpIdentifier(clientIp))));
     try {
-      await this.redis.client
-        .multi()
-        .del(...keys)
-        .set(this.keyFor('known-generation', account), randomUUID(), 'PX', this.knownTtlMs())
-        .exec();
+      const results = await this.redis.client.multi().del(...keys).exec();
+      this.warnOnFailedCommands('refill after a password reset', ['DEL account,email-ip'], results);
     } catch (error) {
       this.logger.warn(`login limiter: could not refill after a password reset (${maskRedisSecrets((error as Error).message)})`);
     }
+  }
+
+  /** Logs (names only: no email, IP or key) every command of a MULTI that failed. A null result = the MULTI was discarded. */
+  private warnOnFailedCommands(what: string, names: readonly string[], results: Array<[Error | null, unknown]> | null): void {
+    if (results === null) {
+      this.logger.warn(`login limiter: could not ${what} (transaction discarded)`);
+      return;
+    }
+    const failed = results.flatMap(([error], i) => (error ? [`${names[i] ?? `command ${i + 1}`}: ${maskRedisSecrets(error.message)}`] : []));
+    if (failed.length > 0) this.logger.warn(`login limiter: could not ${what} (${failed.join('; ')})`);
   }
 
   /** Exposed for tests: the exact Redis key a scope/identifier uses. */
@@ -322,9 +346,15 @@ function knownIdentifier(pair: string, generation: string): string {
 }
 
 /**
- * The email as the limiter keys it: exactly the account lookup's normalisation (`normalizeEmail`: trimmed, lower-case;
- * the column is citext, so case is the only folding the lookup does). NOT Twenty's diacritic folding (#503 review M1):
- * `josé@` and `jose@` are different accounts, and must never share, refill or clear each other's buckets.
+ * The email as the limiter keys it: `normalizeEmail` (trimmed, then case-folded in JS with `toLowerCase`). NOT Twenty's
+ * diacritic folding (#503 review M1): `josé@` and `jose@` are different accounts, and must never share, refill or clear
+ * each other's buckets.
+ *
+ * KNOWN GAP, pending owner decision H75 (#503 re-review M): the account lookup folds through PostgreSQL citext, and for
+ * some non-ASCII letters the JS fold is FINER than citext's. `'İ'.toLowerCase()` is `'i̇'` (with U+0307) and `'Σ'` becomes
+ * `'ς'` at a word end, while PostgreSQL `lower()` gives `'i'` and `'σ'`. So `admİn@corp.test` reaches the same account as
+ * `admin@corp.test` but gets its own buckets, and the account-wide cap becomes 100·2^k for an address with k such
+ * letters. The proposed fix (tw-be-SQL-DRAFT.md TW-6) folds through the database instead; it is not wired in yet.
  */
 export function limiterEmailIdentifier(email: string): string {
   return normalizeEmail(email);
@@ -342,11 +372,13 @@ export function limiterIpIdentifier(clientIp: string | undefined): string {
   const raw = clientIp.trim().toLowerCase().replace(/%.*$/, '');
   if (!raw) return 'unknown';
   let parsed: ipaddr.IPv4 | ipaddr.IPv6;
+  // #503 re-review I3(1): only something Node itself calls an IP address is parsed; anything else ('1', '3232235777',
+  // '010.0.0.1' — forms ipaddr.js would read as an address) is its own literal key.
   try {
     // ipaddr.js 1.x reads an embedded dotted IPv4 tail only in the `::ffff:` form; rewrite any IPv6 dotted tail as its
     // two hex groups first, so `2001:db8:4:7::203.0.113.9` is masked like every other address in its /64.
     const candidate = raw.includes(':') ? raw.replace(/(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/, (_m, a, b, c, d) => dottedTailAsHex([a, b, c, d])) : raw;
-    if (!ipaddr.isValid(candidate)) return raw;
+    if (isIP(candidate) === 0 || !ipaddr.isValid(candidate)) return raw;
     parsed = ipaddr.process(candidate);
   } catch {
     return raw;

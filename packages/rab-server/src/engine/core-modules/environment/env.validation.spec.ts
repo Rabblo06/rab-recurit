@@ -278,7 +278,16 @@ describe('validate — wave 1 lane A security settings', () => {
       expect(() => validate({ ...validEnv, ...productionEnv, NODE_ENV: 'production', [key]: '899' })).toThrow(new RegExp(`for production:[\\s\\S]*${key}=899 is shorter than 900 seconds`));
       expect(() => validate({ ...validEnv, ...productionEnv, NODE_ENV: 'production', [key]: '3600' })).not.toThrow();
       expect(validate({ ...validEnv, [key]: '3' })[key as 'AUTH_LOGIN_IP_WINDOW_SECONDS']).toBe(3);
+      // #503 re-review I3(2): the any-signal production predicate, not NODE_ENV alone.
+      for (const signal of [{ RAB_RUNTIME_ENV: 'production' }, { DB_TARGET: 'production' }]) {
+        expect(() => validate({ ...validEnv, ...signal, [key]: '899' })).toThrow(new RegExp(`for production:[\\s\\S]*${key}=899 is shorter than 900 seconds`));
+      }
     }
+  });
+
+  it('the known-address exemption can never last longer than 30 days (#503 re-review I3(2))', () => {
+    expect(() => validate({ ...validEnv, AUTH_LOGIN_KNOWN_IP_TTL_DAYS: '31' })).toThrow(/Invalid environment configuration/);
+    expect(validate({ ...validEnv, AUTH_LOGIN_KNOWN_IP_TTL_DAYS: '7' }).AUTH_LOGIN_KNOWN_IP_TTL_DAYS).toBe(7);
   });
 });
 

@@ -1,4 +1,4 @@
-import { HttpException } from '@nestjs/common';
+import { HttpException, Logger } from '@nestjs/common';
 
 import { EnvironmentVariables } from '../../environment/environment-variables';
 import { TOKEN_BUCKET_SCRIPT } from '../../rate-limit/token-bucket';
@@ -31,13 +31,14 @@ describe('LoginAttemptLimiterService — Twenty sign-in buckets', () => {
 
   type Spec = { capacity: number; windowMs: number; cost: number };
   const make = (opts: { known?: boolean; generation?: string | null; evalImpl?: () => Promise<unknown> } = {}) => {
-    const exec = jest.fn(async () => []);
+    const exec = jest.fn(async (): Promise<Array<[Error | null, unknown]> | null> => []);
     const chain = { del: jest.fn(), set: jest.fn(), exec };
     chain.del.mockReturnValue(chain);
     chain.set.mockReturnValue(chain);
     const client = {
       exists: jest.fn(async () => (opts.known ? 1 : 0)),
       get: jest.fn(async () => opts.generation ?? null),
+      set: jest.fn(async (): Promise<string | null> => 'OK'),
       eval: jest.fn(opts.evalImpl ?? (async () => [1, 0, 0])),
       del: jest.fn(async () => 1),
       multi: jest.fn(() => chain),
@@ -203,7 +204,10 @@ describe('LoginAttemptLimiterService — Twenty sign-in buckets', () => {
     await limiter.refillAfterPasswordReset('Jose@Example.test', '::ffff:203.0.113.9');
     expect(chain.del).toHaveBeenCalledTimes(1);
     expect(chain.del).toHaveBeenCalledWith(limiter.keyFor('account', 'jose@example.test'), limiter.keyFor('email-ip', 'jose@example.test\n203.0.113.9'));
-    const [generationKey, generation, px, ttl] = chain.set.mock.calls[0] as unknown as [string, string, string, number];
+    // The generation is its own command, written BEFORE the refill (#503 re-review L2).
+    expect(client.set).toHaveBeenCalledTimes(1);
+    expect(client.set.mock.invocationCallOrder[0]).toBeLessThan(client.multi.mock.invocationCallOrder[0]!);
+    const [generationKey, generation, px, ttl] = client.set.mock.calls[0] as unknown as [string, string, string, number];
     expect(generationKey).toBe(limiter.keyFor('known-generation', 'jose@example.test'));
     expect(generation).toMatch(/^[0-9a-f-]{36}$/); // random, never a counter: an expired key cannot bring an old one back
     expect([px, ttl]).toEqual(['PX', 30 * 24 * 60 * 60 * 1000]);
@@ -221,9 +225,9 @@ describe('LoginAttemptLimiterService — Twenty sign-in buckets', () => {
   });
 
   it('#503 review M1 (denial): a reset of the look-alike José@ account never touches jose@\'s buckets or generation', async () => {
-    const { limiter, chain } = make();
+    const { limiter, client, chain } = make();
     await limiter.refillAfterPasswordReset('José@example.test', '203.0.113.9');
-    const touched = [...chain.del.mock.calls.flat(), ...chain.set.mock.calls.map((call) => (call as unknown[])[0])];
+    const touched = [...chain.del.mock.calls.flat(), ...client.set.mock.calls.map((call) => (call as unknown[])[0])];
     for (const key of [
       limiter.keyFor('account', 'jose@example.test'),
       limiter.keyFor('email-ip', 'jose@example.test\n203.0.113.9'),
@@ -232,6 +236,52 @@ describe('LoginAttemptLimiterService — Twenty sign-in buckets', () => {
       expect(touched).not.toContain(key);
     }
     expect(touched).toContain(limiter.keyFor('account', 'josé@example.test'));
+  });
+
+  describe('#503 re-review L2: per-command MULTI failures are never a silent success', () => {
+    let warn: jest.SpyInstance;
+    beforeEach(() => {
+      warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    });
+    afterEach(() => warn.mockRestore());
+    const warnings = () => warn.mock.calls.map((call) => String(call[0]));
+
+    it('recordSuccess: exec resolving [[null, 1], [Error(OOM), null]] logs a warning naming the failed command, no email; still resolves', async () => {
+      const { limiter, chain } = make();
+      chain.exec.mockResolvedValueOnce([[null, 1], [new Error('OOM command not allowed'), null]]);
+      await expect(limiter.recordSuccess(charge())).resolves.toBeUndefined();
+      expect(warnings()).toEqual([expect.stringContaining('SET known-ip: OOM command not allowed')]);
+      for (const line of warnings()) expect(line).not.toMatch(/@|203\.0\.113/);
+    });
+
+    it('refillAfterPasswordReset: a failed generation SET is retried once and logged; a failed DEL is logged; the call still resolves', async () => {
+      const { limiter, client, chain } = make();
+      client.set.mockRejectedValueOnce(new Error('OOM command not allowed'));
+      chain.exec.mockResolvedValueOnce([[new Error('OOM command not allowed'), null]]);
+      await expect(limiter.refillAfterPasswordReset('person@example.test', '203.0.113.9')).resolves.toBeUndefined();
+      expect(client.set).toHaveBeenCalledTimes(2);
+      expect((client.set.mock.calls[0] as unknown[])[0]).toBe((client.set.mock.calls[1] as unknown[])[0]);
+      expect(warnings()).toEqual([
+        expect.stringContaining('SET known-generation after a password reset failed (attempt 1 of 2)'),
+        expect.stringContaining('DEL account,email-ip: OOM command not allowed'),
+      ]);
+      for (const line of warnings()) expect(line).not.toMatch(/@|203\.0\.113/);
+    });
+
+    it('refillAfterPasswordReset: a generation SET that fails twice is logged twice and never throws (the reset already committed)', async () => {
+      const { limiter, client } = make();
+      client.set.mockRejectedValue(new Error('ECONNRESET'));
+      await expect(limiter.refillAfterPasswordReset('person@example.test', undefined)).resolves.toBeUndefined();
+      expect(client.set).toHaveBeenCalledTimes(2);
+      expect(warnings().filter((line) => line.includes('known-generation'))).toHaveLength(2);
+    });
+
+    it('a discarded MULTI (exec resolves null) is logged too', async () => {
+      const { limiter, chain } = make();
+      chain.exec.mockResolvedValueOnce(null);
+      await limiter.recordSuccess(charge());
+      expect(warnings()).toEqual([expect.stringContaining('transaction discarded')]);
+    });
   });
 
   it('bypass switch: with RAB_DISABLE_RATE_LIMIT=true nothing touches Redis (and production never honours it: rate-limit-bypass.limiters.spec.ts)', async () => {
@@ -244,6 +294,7 @@ describe('LoginAttemptLimiterService — Twenty sign-in buckets', () => {
       expect(client.get).not.toHaveBeenCalled();
       expect(client.exists).not.toHaveBeenCalled();
       expect(client.multi).not.toHaveBeenCalled();
+      expect(client.set).not.toHaveBeenCalled();
       expect(client.eval).not.toHaveBeenCalled();
       expect(client.del).not.toHaveBeenCalled();
     } finally {
@@ -285,6 +336,11 @@ describe('LoginAttemptLimiterService — Twenty sign-in buckets', () => {
       ['2001:db8:4:7::203.0.113.9', '2001:db8:4:7::/64'],
       [undefined, 'unknown'],
       ['not-an-ip', 'not-an-ip'],
+      // #503 re-review I3(1): forms ipaddr.js would read as an address, but Node does not, stay literal keys.
+      ['1', '1'],
+      ['3232235777', '3232235777'],
+      ['010.0.0.1', '010.0.0.1'],
+      ['0x7f.1', '0x7f.1'],
     ])('%j -> %j', (input, expected) => {
       expect(limiterIpIdentifier(input)).toBe(expected);
     });

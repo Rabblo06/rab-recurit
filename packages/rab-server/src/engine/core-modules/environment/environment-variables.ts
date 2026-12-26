@@ -1426,7 +1426,8 @@ export class EnvironmentVariables {
   @Type(() => Number)
   @IsInt()
   @Min(1)
-  @Max(90)
+  // #503 re-review I3(2): never longer than the default; a longer exemption is looser.
+  @Max(30)
   AUTH_LOGIN_KNOWN_IP_TTL_DAYS: number = 30;
 
   // ── Wave 4 lane MFA: TOTP second factor, step-up, cross-host login handoff ──────────────────────────────────────────

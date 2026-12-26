@@ -15802,9 +15802,13 @@ Reversal:   restore the three-browser install and projects on PRs: in ci-e2e.yam
   - A committed password reset refills the email's account-wide bucket and the resetting address's (email, IP) bucket
     (Twenty `auth.resolver.ts:1395` → `refillEmailBuckets`). It runs after the transaction, so a refused or rolled-back
     reset refills nothing.
-  - Keys: the email is keyed exactly as the account lookup matches it (`normalizeEmail`: trimmed, lower-case; the column
-    is citext). This is a deliberate difference from Twenty, which also strips diacritics (see "#503 review fixes"
-    below). The client address is parsed with ipaddr.js `process()`: every IPv4-mapped IPv6 spelling counts as its IPv4
+  - Keys: the email is case-folded in JS (`normalizeEmail`: trimmed, `toLowerCase`), without Twenty's diacritic
+    stripping, a deliberate difference (see "#503 review fixes" below). **Known gap, pending owner decision H75:** the
+    account lookup folds through PostgreSQL citext, and for some non-ASCII letters the JS fold is finer. For example,
+    `'İ'` becomes `'i̇'` (with U+0307) in JS but `'i'` in PostgreSQL, and a final `'Σ'` becomes `'ς'` instead of `'σ'`.
+    So `admİn@corp.test` reaches the same account as `admin@corp.test` but gets its own buckets, and the account-wide
+    cap becomes 100·2^k for an address with k such letters. The proposed fix (tw-be-SQL-DRAFT.md TW-6) folds the key
+    through the database; it is not built yet. The client address is parsed with ipaddr.js `process()`: every IPv4-mapped IPv6 spelling counts as its IPv4
     address, and any other IPv6 address counts by its /64.
   - `token-bucket.ts`: a negative cost is a refund, capped at capacity. Every existing caller uses positive costs, for
     which the cap is a no-op.
@@ -15869,7 +15873,8 @@ Reversal:   drop the `known` check in admit() so the account bucket is always ch
     the account lookup (`normalizeEmail` on a citext column). So a reset of an attacker's own `ädmin@corp.test` account
     refilled the victim `admin@corp.test`'s account-wide and (email, IP) buckets, and repeating it bypassed the
     account-wide cap on distributed guessing. Fix: every bucket is keyed with `normalizeEmail`, a deliberate difference
-    from Twenty. The cost: `josé@` and `jose@` (two accounts) no longer share a bucket, which is correct, because they
+    from Twenty. It is case-folded in JS, which can be finer than citext for some non-ASCII letters (the H75 gap above,
+    pending the owner). The cost: `josé@` and `jose@` (two accounts) no longer share a bucket, which is correct, because they
     are guessed separately.
   - **L2, refund to the wrong address.** A sign-in finished after a second-factor challenge refunded the address that
     verified the code, not the one that paid. Fix: `admit()` returns what it charged (email and IP identifiers, whether
