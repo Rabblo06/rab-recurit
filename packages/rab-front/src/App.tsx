@@ -18,6 +18,7 @@ import PlatformAdminRoute from './features/settings/PlatformAdminRoute';
 import CeoRoute from './features/settings/CeoRoute';
 import AppErrorBoundary from './shared/components/AppErrorBoundary';
 import WorkspaceHostGate from './features/workspace-host/WorkspaceHostGate';
+import AdminProxyGate from './features/auth/admin-proxy/AdminProxyGate';
 import StepUpHost from './features/auth/stepup/StepUpHost';
 import { purgeLegacyNotes } from './features/users/legacyNotes';
 import { getApiErrorCode } from './shared/lib/apiError';
@@ -383,7 +384,8 @@ export default function App() {
         <CookieNotice />
         {/* Wave 3 lane H: which workspace (if any) this host is, resolved before the session bootstraps. */}
         <WorkspaceHostGate>
-        <SessionBootstrap>
+        {/* §7.7: a 403 ADMIN_IDENTITY_ASSERTION_REQUIRED replaces the app with one message (features/auth/admin-proxy). */}
+        <AdminProxyGate><SessionBootstrap>
         <RealtimeProvider>
         <BrowserRouter>
           {/* The sign-in, onboarding and 404 pages outside the shell. DelayedFallback shows nothing for the first 150 ms, so
@@ -470,7 +472,7 @@ export default function App() {
           <StepUpHost />
         </BrowserRouter>
         </RealtimeProvider>
-        </SessionBootstrap>
+        </SessionBootstrap></AdminProxyGate>
         </WorkspaceHostGate>
       </AppErrorBoundary>
       </MotionConfig>

@@ -15978,3 +15978,43 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   another session, the kept session, another user or organisation stays open; two sessions of one user; the heartbeat
   backstop unchanged); `realtime-kill.redis.spec.ts` against a real Redis (the revoked session closes within 1 s of the
   commit with a 60 s heartbeat, the other session stays open, a rolled-back revoke closes nothing).
+
+## Web: the admin identity proxy 403 keeps the session and shows one message (admin sign-in like Twenty, contract §7.7; tw-fe, depends on tw-be #509)
+
+- **Feature:** with the operator's optional identity proxy on (#509, `SERVER_ADMIN_IDENTITY_ASSERTION_*`, off by default), every authenticated request by a platform admin except `POST /auth/logout` that did not come through the proxy is refused with 403 `ADMIN_IDENTITY_ASSERTION_REQUIRED`, `GET /auth/me` included. The web client now treats that answer as its own case: the session stands, and `features/auth/admin-proxy/AdminProxyGate` replaces the whole app with one message ("Your administrator access must go through your organisation's access proxy") and a Sign out button.
+- **Threat closed:** before this change the identity read (`shared/api.ts` `resolveCookieIdentity`) mapped any 403 there to `rejected`. So at boot, after a mid-session 401 and on the visibility re-check, the client signed the admin out locally (`markUnauthenticated` / `clearSessionAndRedirect`) while the server session stayed live, with no explanation, and signing in again (`/auth/login` is not gated) ended the same way. Signing in still creates a session, but it is now visible as the proxy message and can be signed out. Now a 403 with this exact code never triggers a refresh, a replay, a retry or `clearSessionAndRedirect`. Any other 403 is still a rejected session, as before. A 503 `AUTH_UNAVAILABLE` keeps its transient handling: the session is kept and the request can be retried.
+- **Never a loop:** the gate does not retry anything, and React Query does not retry a 4xx. The 401 path ends in a rejected request, not a reload. Sign out sends one `POST /auth/logout` under the cross-tab auth lock, then:
+  - on a 204, or a 401 (no session left to end: another tab signed out, or the session expired) other than the fencing `Session identity mismatch.` (another tab holds a DIFFERENT live session, so this tab is not signed out), it clears local state (`markUnauthenticated`, `broadcastLogout`, the query cache) and goes to `/login`;
+  - on any other failure (the logout refused, a network error, a 5xx), it clears local state the same way and keeps the message, with a line saying the sign-out couldn't finish here. Nothing reloads.
+  - Merge order: #509 exempts `POST /auth/logout` from the proxy check (613688ff1). Until #509 merges, the proxy doesn't exist at all.
+- **BUG-030, found by this PR's security review; it predates #510 and the fix closes it for every caller:** a cookie session's `POST /auth/logout` answered 401 (for example `Missing credentials` after another tab signed out) went through the interceptor's identity re-check. With no cookie, that fell through to `refreshAccessToken`, which requests the same `rab-auth-refresh` Web Lock the caller already holds. Web Locks are not re-entrant, so every login, logout and refresh in the origin hung until the tab closed. The callers are AdminProxyGate, LogoutDialog, WorkspaceHostGate, OnboardingRouteGuard and WorkspacePreparationScreen (`WorkspacePreparationScreen.tsx:159`). Now every 401 on `/auth/logout` is rejected at once, for a cookie tab and a legacy bearer tab alike. Nothing that worked is lost: the legacy tab's refresh-and-replay never completed, because it waited on the held lock. Consequence: a legacy session whose access token has expired is not revoked on the server by that logout; it ends at its own limits. LogoutDialog already warns about that case.
+- **Not shown:** the server's message text is not rendered; the client shows its own fixed line. No data from a refused response is shown.
+- **Accepted residual risks:**
+  - A failed logout (a network error or a 5xx) leaves the HttpOnly session cookie in the browser. It is still usable through the proxy until the session ends at its idle or absolute limit, or is signed out through the proxy. Local state is cleared either way.
+- **Twenty:** the 403 mapping matches `twenty-server/src/engine/core-modules/auth/filters/auth-rest-api-exception.filter.ts:49-55`, and the check sits where Twenty checks it, on every access-token validation (`token/services/access-token.service.ts:199`). Twenty's front end has no dedicated screen for it (no `IDENTITY_ASSERTION_REQUIRED` in `twenty-front`). The gate is Crewflow's, following the existing wrong-host gate.
+- **SQL:** none.
+- **Tests:** `features/auth/admin-proxy/adminProxyIdentity.spec.ts` drives the real `api` client and identity read through a recording adapter:
+  - boot: a proxy 403 on `/auth/me` gives `admin-proxy-required` and sends no refresh;
+  - a 503 `AUTH_UNAVAILABLE` gives `unavailable`, with no gate;
+  - any other 403 is still `rejected`;
+  - mid-session, a 401 followed by a proxy 403 on `/auth/me` fails the request, with no refresh, no replay, and the admin still signed in;
+  - a direct proxy 403 is sent once only.
+
+  `AdminProxyGate.spec.tsx` covers the gate:
+  - only this exact 403 replaces the app;
+  - the message and Sign out are shown;
+  - a logout 204 clears local state and goes to `/login`;
+  - a logout that is still refused clears local state, keeps the message, does not reload and sends one logout;
+  - the watcher on a real client.
+
+  `SessionProvider.spec.tsx` covers the bootstrap: neither the boot nor the visibility re-check signs out on this failure.
+
+  Security review additions:
+  - `adminProxyWiring.spec.tsx` uses the real gate with the real shared/api:
+    - boot through `bootstrapSession()` shows the gate;
+    - a direct `api.get` answered with the proxy 403 shows it too;
+    - `resolveIdentityViaCookie()` yields `admin-proxy-required`;
+    - BUG-030: with a non-re-entrant Web Locks stub and `/auth/logout` and `/auth/me` both answering 401 `Missing credentials`, the logout settles, no refresh is sent while the lock is held, and the next lock holder runs. The same holds for a legacy bearer tab (an access token in memory).
+  - In the gate spec: a logout 401 counts as signed out, but `Session identity mismatch.` does not (no `/login`); a network error and a 5xx keep the message.
+  - In `App.spec.tsx`: the gate is mounted app-wide.
+  - The api, bootstrap, BUG-030 and logout-401 tests fail on the earlier code.
