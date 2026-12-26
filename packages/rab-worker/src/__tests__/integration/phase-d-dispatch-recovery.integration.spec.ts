@@ -7,7 +7,6 @@ import { DataSource } from 'typeorm';
 
 import { AppModule } from '@rab/server/app.module';
 import { createPgDataSource, resolvePgEnvironment } from '@rab/server/database/postgres/index';
-import { EnvironmentService } from '@rab/server/engine/core-modules/environment/environment.service';
 import { PasswordHashingService } from '@rab/server/engine/core-modules/auth/services/password-hashing.service';
 import { SchemaResolverService } from '@rab/server/engine/core-modules/tenant/schema-resolver.service';
 import { TenantContextService } from '@rab/server/engine/core-modules/tenant/tenant-context.service';
@@ -164,11 +163,10 @@ describeIfApproved('Phase D dispatch recovery (integration — gated)', () => {
       });
       await listener.query(`LISTEN ${WORKER_WAKE_CHANNEL}`);
 
-      const env = app.get(EnvironmentService);
       const resolver = app.get(SchemaResolverService);
-      const apiTenant = new TenantContextService(apiPoll, resolver, env);
-      const workerTenant = new TenantContextService(workerPoll, resolver, env);
-      const eventTenant = new TenantContextService(apiEvent, resolver, env);
+      const apiTenant = new TenantContextService(apiPoll, resolver);
+      const workerTenant = new TenantContextService(workerPoll, resolver);
+      const eventTenant = new TenantContextService(apiEvent, resolver);
       const scope = { organisationId: owner.organisationId, workspaceId: owner.workspaceId, userId: owner.userId, role: '' };
       const insertEvent = (t: TenantContextService) =>
         t.runInTenantContext(scope, async (m) =>

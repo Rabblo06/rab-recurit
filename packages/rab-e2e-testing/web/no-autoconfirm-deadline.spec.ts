@@ -105,7 +105,19 @@ async function fixtures(page: Page, offers: unknown[]): Promise<State> {
   return state;
 }
 
-const row = (page: Page, name: string) => page.locator('tr', { hasText: name });
+// New UI (owner-approved): offers are grouped under their shift; each staff offer is a row of the nested
+// `.offer-staff-table`, and Confirm/Reject live in that row's "Actions for <name>" menu (only while it may be decided).
+const row = (page: Page, name: string) => page.locator('.offer-staff-table tbody tr', { hasText: name });
+async function openActions(page: Page, name: string) {
+  await row(page, name).getByRole('button', { name: `Actions for ${name}` }).click();
+  return page.locator('.dropdown-menu');
+}
+async function closeActions(page: Page) {
+  await page.keyboard.press('Escape');
+  await expect(page.locator('.dropdown-menu')).toHaveCount(0);
+}
+const confirmItem = (menu: ReturnType<Page['locator']>) => menu.getByRole('button', { name: 'Confirm shift' });
+const rejectItem = (menu: ReturnType<Page['locator']>) => menu.getByRole('button', { name: 'Reject' });
 
 test.use({ viewport: { width: 1440, height: 900 }, timezoneId: 'Europe/London', locale: 'en-GB' });
 
@@ -116,7 +128,7 @@ test.describe('Staff Offers: manager-confirmation deadline', () => {
     await expect(row(page, 'Staff Test Mine').locator('.offer-confirm-by')).toHaveText(new RegExp(`^Confirm by ${SHOWN.source}`));
     await expect(row(page, 'Staff Test Summer').locator('.offer-confirm-by')).toHaveText(new RegExp(`^Confirm by ${SUMMER_SHOWN.source}`));
     await page.screenshot({ path: path.join(SHOTS, 'offers-deadline.png') });
-    await row(page, 'Staff Test Mine').getByTitle('Confirm shift').click();
+    await confirmItem(await openActions(page, 'Staff Test Mine')).click();
     await expect(page.getByText('Confirm shift?')).toBeVisible();
     await expect(page.locator('.offer-confirm-deadline strong')).toHaveText(SHOWN);
     await expect(page.locator('.offer-confirm-deadline')).toContainText('never confirmed automatically');
@@ -128,10 +140,16 @@ test.describe('Staff Offers: manager-confirmation deadline', () => {
   test('Confirm is not offered past the deadline or for another manager\'s offer; withdrawals read "Not confirmed in time"', async ({ page }) => {
     await fixtures(page, [mine, other, late, gone]);
     await page.goto('/offers');
-    await expect(row(page, 'Staff Test Mine').getByTitle('Confirm shift')).toBeVisible();
+    const mineMenu = await openActions(page, 'Staff Test Mine');
+    await expect(confirmItem(mineMenu)).toBeVisible();
+    await expect(rejectItem(mineMenu)).toBeVisible();
+    await closeActions(page);
     for (const name of ['Staff Test Other', 'Staff Test Late', 'Staff Test Withdrawn']) {
-      await expect(row(page, name).getByTitle('Confirm shift')).toHaveCount(0);
-      await expect(row(page, name).getByTitle('Reject')).toHaveCount(0);
+      const menu = await openActions(page, name);
+      await expect(menu.getByRole('button', { name: 'View staff details' })).toBeVisible();
+      await expect(confirmItem(menu)).toHaveCount(0);
+      await expect(rejectItem(menu)).toHaveCount(0);
+      await closeActions(page);
     }
     for (const name of ['Staff Test Late', 'Staff Test Withdrawn']) {
       await expect(row(page, name).getByText(CONFIRMATION_DEADLINE_LABELS.MANAGER_STATE)).toBeVisible();
@@ -150,7 +168,7 @@ test.describe('Staff Offers: manager-confirmation deadline', () => {
     const state = await fixtures(page, [mine]);
     state.confirm = { status: 409, body: { statusCode: 409, code: CONFIRMATION_DEADLINE_PASSED, message: CONFIRMATION_DEADLINE_MESSAGES.CONFIRM } };
     await page.goto('/offers');
-    await row(page, 'Staff Test Mine').getByTitle('Confirm shift').click();
+    await confirmItem(await openActions(page, 'Staff Test Mine')).click();
     await expect(page.getByText('Confirm shift?')).toBeVisible();
     const listsBefore = state.offerLists;
     // The server has withdrawn it lazily on the refused confirm; the next list read says so.
@@ -159,7 +177,8 @@ test.describe('Staff Offers: manager-confirmation deadline', () => {
     await expect(page.getByRole('alert').filter({ hasText: CONFIRMATION_DEADLINE_MESSAGES.CONFIRM })).toBeVisible();
     await expect(page.getByText('Confirm shift?')).toBeHidden();
     await expect(row(page, 'Staff Test Mine').getByText(CONFIRMATION_DEADLINE_LABELS.MANAGER_STATE)).toBeVisible();
-    await expect(row(page, 'Staff Test Mine').getByTitle('Confirm shift')).toHaveCount(0);
+    await expect(confirmItem(await openActions(page, 'Staff Test Mine'))).toHaveCount(0);
+    await closeActions(page);
     expect(state.confirmCalls).toEqual(['o-mine']);
     expect(state.offerLists).toBeGreaterThan(listsBefore);
     await page.screenshot({ path: path.join(SHOTS, 'confirm-409-handled.png') });
@@ -168,9 +187,8 @@ test.describe('Staff Offers: manager-confirmation deadline', () => {
   test('missing fields (backend not deployed yet) are tolerated: today\'s Confirm, no invented deadline', async ({ page }) => {
     const state = await fixtures(page, [legacy]);
     await page.goto('/offers');
-    await expect(row(page, 'Staff Test Legacy').getByTitle('Confirm shift')).toBeVisible();
     await expect(row(page, 'Staff Test Legacy').getByText(/^Confirm by/)).toHaveCount(0);
-    await row(page, 'Staff Test Legacy').getByTitle('Confirm shift').click();
+    await confirmItem(await openActions(page, 'Staff Test Legacy')).click();
     await expect(page.getByText('Confirm shift?')).toBeVisible();
     await expect(page.locator('.offer-confirm-deadline')).toHaveCount(0);
     await page.locator('.side-panel').getByRole('button', { name: 'Confirm shift', exact: true }).click();

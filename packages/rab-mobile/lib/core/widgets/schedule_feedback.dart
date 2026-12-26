@@ -1,3 +1,4 @@
+import 'crew_spinner.dart';
 import 'package:flutter/material.dart';
 import '../theme/schedule_tokens.dart';
 import '../theme/tokens.dart';
@@ -64,10 +65,7 @@ class SchedulePrimaryButton extends StatelessWidget {
                 SizedBox(
                   width: 18,
                   height: 18,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2,
-                    color: foreground,
-                  ),
+                  child: CrewSpinner(strokeWidth: 2, color: foreground),
                 )
               else if (icon != null)
                 Icon(icon, size: 20),
@@ -215,6 +213,8 @@ Future<T?> showScheduleSheet<T>({
   bool isScrollControlled = true,
   bool isDismissible = true,
   bool enableDrag = true,
+  Color? backgroundColor,
+  AnimationStyle? animationStyle,
 }) => showModalBottomSheet<T>(
   context: context,
   builder: (sheet) => Padding(
@@ -240,7 +240,8 @@ Future<T?> showScheduleSheet<T>({
       ),
     ),
   ),
-  backgroundColor: ScheduleTokens.surface,
+  backgroundColor: backgroundColor ?? ScheduleTokens.surface,
+  sheetAnimationStyle: animationStyle,
   shape: const RoundedRectangleBorder(
     borderRadius: BorderRadius.vertical(
       top: Radius.circular(ScheduleTokens.sheetRadius),

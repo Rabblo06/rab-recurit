@@ -3,7 +3,10 @@ export default {
   preset: '../../jest.preset.js',
   transform: {
     // `isolatedModules: true` — type-safety is `rab-worker:lint`'s job (plain
-    // `tsc --noEmit`, which already passes cleanly); ts-jest's own
+    // `tsc --noEmit` over BOTH tsconfig.app.json and tsconfig.spec.json: the
+    // app config excludes *.spec.ts, so without the second pass a type error
+    // in a spec, e.g. reading a column the query never selected, was never
+    // reported by anything); ts-jest's own
     // full-program type-checking does not correctly follow this package's
     // `NodeNext` + `@rab/server` package.json `exports`-map resolution (a
     // known ts-jest limitation with the newer module-resolution modes,
@@ -15,8 +18,12 @@ export default {
   },
   moduleFileExtensions: ['ts', 'js', 'html'],
   // @react-pdf/renderer is ESM-only; Jest 29's module runtime cannot load it. The mapping hands specs the same package
-  // loaded through Node's own require(esm), exactly as the compiled Worker loads it (see the helper's header).
-  moduleNameMapper: { '^@react-pdf/renderer$': '<rootDir>/src/__tests__/helpers/react-pdf-node-loader.ts' },
+  // loaded through Node's own require(esm), exactly as the compiled Worker loads it (see the helper's header). domutils 4
+  // (htmlparser2 → html-to-text → the email plain-text part, via rab-server's email templates) is ESM-only the same way.
+  moduleNameMapper: {
+    '^@react-pdf/renderer$': '<rootDir>/src/__tests__/helpers/react-pdf-node-loader.ts',
+    '^domutils$': '<rootDir>/../rab-server/src/__tests__/helpers/domutils-node-loader.ts',
+  },
   // Fails the run before any fixture is written unless the TEST_* pair is valid and agrees (live identity proof included).
   globalSetup: '<rootDir>/src/jest-global-setup.ts',
   setupFiles: ['<rootDir>/src/jest-setup.ts'],

@@ -1,6 +1,6 @@
 /**
  * Phase B (B1): resolves the database configuration of THIS process from its environment. Pure apart from reading the
- * CA file named by PG_SSL_CA_CERT_PATH; no connection is made here.
+ * CA file named by PG_SSL_CA_CERT_PATH (or validating the inline PG_SSL_CA_CERT); no connection is made here.
  *
  * One database variable everywhere: `PG_DATABASE_URL` (the owner login crewflow_owner for the API, the Worker, the CLI and
  * the migrate step). The variable NAME is the same in every process; there is no second connection name.
@@ -18,16 +18,16 @@
  *   Every number is validated strictly (digits only, bounded); a bad value refuses to start instead of falling back.
  *
  * Pooler policy (P4): a documented transaction-pooler URL shape is refused for the processes that take session
- * advisory locks (worker, provisioner, migrate) and for any connection requested with session affinity; the API and the
+ * advisory locks (worker, migrate) and for any connection requested with session affinity; the API and the
  * CLI get a warning. PG_DATABASE_URL_IS_DIRECT=true on a pooler-shaped URL is a contradiction and is refused. The flag
  * never skips the Worker's live session probe (pg-session-probe.ts).
  */
-import { buildPgSsl, PgSsl, PgTlsSettings, readPgCaCertificate } from './pg-tls';
+import { buildPgSsl, PgSsl, PgTlsSettings, resolvePgCaCertificate } from './pg-tls';
 import { parsePgUrl, PgConfigError, PgTarget, sameTarget } from './pg-url-policy';
 
 export { PgConfigError } from './pg-url-policy';
 
-export type PgProcessRole = 'api' | 'worker' | 'provisioner' | 'cli' | 'migrate';
+export type PgProcessRole = 'api' | 'worker' | 'cli' | 'migrate';
 
 /** Which configured connection a caller wants. */
 export type PgEndpointName = 'primary' | 'lock';
@@ -118,6 +118,7 @@ export const PG_ENV_NAMES = [
   'PG_DATABASE_PRIMARY_TIMEOUT_MS',
   'PG_SSL_ALLOW_SELF_SIGNED',
   'PG_SSL_CA_CERT_PATH',
+  'PG_SSL_CA_CERT',
   'PG_DATABASE_URL_IS_DIRECT',
   'PG_DATABASE_REPLICA_URL',
   'PG_DATABASE_REPLICA_TIMEOUT_MS',
@@ -145,7 +146,7 @@ export const RETIRED_OPS_ENV_NAMES = [
 export const OPS_COMMANDS_RUNBOOK = 'packages/rab-docker/docs/release/OWNER-LOGIN-DEPLOYMENT.md, section 7 "Operations commands"';
 
 /**
- * Refuses any non-empty retired operations-container variable, in every process role (api, worker, provisioner, cli,
+ * Refuses any non-empty retired operations-container variable, in every process role (api, worker, cli,
  * migrate). Throws PgConfigError; the message names variables only, never values.
  */
 export function assertNoRetiredOpsEnv(env: Env, processRole: PgProcessRole): void {
@@ -158,7 +159,7 @@ export function assertNoRetiredOpsEnv(env: Env, processRole: PgProcessRole): voi
 }
 
 /** Processes that hold session advisory locks: a transaction pooler is refused for them. */
-const SESSION_LOCK_PROCESSES: ReadonlySet<PgProcessRole> = new Set(['worker', 'provisioner', 'migrate']);
+const SESSION_LOCK_PROCESSES: ReadonlySet<PgProcessRole> = new Set(['worker', 'migrate']);
 
 export interface PgEndpoint {
   /** Variable the URL came from. */
@@ -200,7 +201,7 @@ export interface ResolvedPgEnvironment {
    * Phase D (SQL review E-1): every writable API / Worker session carries `-c crewflow.dispatch_notify=on` when
    * WORKER_DISPATCH_MODE=event, so the dispatch-pointer triggers' pg_notify fires only then (default poll ⇒ the setting is
    * absent ⇒ zero NOTIFY). Set by the factory as a startup option — every pooled/direct (re)connection gets it; nothing a
-   * request sends can choose it. Other process roles (provisioner, CLI, migrate) never set it.
+   * request sends can choose it. Other process roles (CLI, migrate) never set it.
    */
   dispatchNotify: boolean;
   /** Pooler warnings. Names only, never values. */
@@ -224,7 +225,7 @@ export interface ResolvePgOptions {
    * role (ConfigModule validates at import time), so it checks everything else and leaves this rule to the process.
    */
   enforceProcessPolicy?: boolean;
-  /** Test seam for PG_SSL_CA_CERT_PATH. */
+  /** Test seam for reading the PG_SSL_CA_CERT_PATH file. */
   readFile?: (path: string) => string;
 }
 
@@ -307,16 +308,17 @@ export function resolvePgEnvironment(env: Env = process.env, options: ResolvePgO
   }
   if (!pgUrl) throw new PgConfigError(`PG_DATABASE_URL is required${production ? ' in production' : ''}. Refusing to start.`);
 
+  // The CA: PG_SSL_CA_CERT (inline PEM) or PG_SSL_CA_CERT_PATH (a file), never both; validated here, at boot (pg-tls.ts).
   const caPath = present(env, 'PG_SSL_CA_CERT_PATH') ?? null;
   const tls: ResolvedPgEnvironment['tls'] = {
     production,
     caPath,
-    caPem: caPath ? readPgCaCertificate(caPath, options.readFile) : null,
+    ...resolvePgCaCertificate(present(env, 'PG_SSL_CA_CERT'), caPath ?? undefined, options.readFile),
     allowSelfSigned: boolSetting(env, 'PG_SSL_ALLOW_SELF_SIGNED'),
   };
   const allowSessionRole = processRole === 'migrate' && !production && (env.DB_TARGET === 'local' || env.DB_TARGET === 'test');
   const primaryTarget = parsePgUrl(pgUrl, 'PG_DATABASE_URL', { allowSessionRole });
-  const primary: PgEndpoint = { source: 'PG_DATABASE_URL', target: primaryTarget, ssl: buildPgSsl(primaryTarget.sslmode, tls, 'PG_DATABASE_URL') };
+  const primary: PgEndpoint = { source: 'PG_DATABASE_URL', target: primaryTarget, ssl: buildPgSsl(primaryTarget.sslmode, tls, 'PG_DATABASE_URL', primaryTarget.host, primaryTarget.channelBindingMode) };
   const lock = primary;
 
   const poolMax = intSetting(env, 'PG_POOL_MAX_CONNECTIONS', PG_POOL_MAX_DEFAULT, 1, PG_POOL_MAX_LIMIT);
@@ -330,7 +332,7 @@ export function resolvePgEnvironment(env: Env = process.env, options: ResolvePgO
   if (replicaUrl) {
     // Never a session role on a replica, whatever the process: it is a read path of the runtime role only.
     const target = parsePgUrl(replicaUrl.value, replicaUrl.name, { allowSessionRole: false });
-    replica = { source: replicaUrl.name, target, ssl: buildPgSsl(target.sslmode, tls, replicaUrl.name) };
+    replica = { source: replicaUrl.name, target, ssl: buildPgSsl(target.sslmode, tls, replicaUrl.name, target.host, target.channelBindingMode) };
     if (sameTarget(primary.target, target)) {
       throw new PgConfigError('PG_DATABASE_REPLICA_URL names the primary (same user, host, port and database). Unset it, or point it at a standby. Refusing to start.');
     }

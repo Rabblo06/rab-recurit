@@ -11,16 +11,17 @@ import { PlatformAdminModule } from '../engine/core-modules/platform-admin/platf
 import { SecretEncryptionModule } from '../engine/core-modules/secret-encryption/secret-encryption.module';
 import { StorageModule } from '../engine/core-modules/storage/storage.module';
 import { TenantModule } from '../engine/core-modules/tenant/tenant.module';
-import { HwsBackfillService } from '../database/typeorm/workspace-schema/backfill/hws-backfill.service';
 import { UserSessionBackfillService } from '../engine/core-modules/auth/token/backfill/user-session-backfill.service';
 import { BootstrapAdminCommand } from './bootstrap-admin.command';
+import { CacheFlushCommand } from './cache-flush.command';
 import { ContainmentSuspendCommand } from './containment.command';
 import { GrantPlatformAdminCommand } from './grant-platform-admin.command';
-import { HwsBackfillCommand } from './hws-backfill.command';
 import { PingCommand } from './ping.command';
 import { SecretRotationCommand } from './secret-rotation.command';
 import { OutboxReplayCommand } from './outbox-replay.command';
+import { AttendanceNoShowReviewReportCommand } from './attendance-no-show-review-report.command';
 import { ShiftCompleteSettledCommand } from './shift-complete-settled.command';
+import { ShiftNoShowBacklogCommand } from './shift-no-show-backlog.command';
 import { OutboxOperationsService } from '../engine/core-modules/platform-admin/outbox-operations.service';
 import { ThrottlerRedisClientModule } from '../engine/core-modules/throttler/throttler-redis-client.module';
 import { SeedCommand } from './seed.command';
@@ -72,8 +73,6 @@ import { ResourceScopeModule } from '../engine/core-modules/resource-scope/resou
     StorageReconcileCommand,
     StorageMigrateLocalCommand,
     ContainmentSuspendCommand,
-    HwsBackfillService,
-    HwsBackfillCommand,
     UserSessionBackfillService,
     UserSessionBackfillCommand,
     SecretRotationCommand,
@@ -81,6 +80,12 @@ import { ResourceScopeModule } from '../engine/core-modules/resource-scope/resou
     OutboxOperationsService,
     OutboxReplayCommand,
     ShiftCompleteSettledCommand,
+    // Backend speed sweep item 4b (owner decision 2026-12-18): the one-off, read-only no-show backlog report.
+    ShiftNoShowBacklogCommand,
+    // BUG-004 deploy step: READ-ONLY review of seats already no_show before the deploy.
+    AttendanceNoShowReviewReportCommand,
+    // Step 6: clear one allow-listed cache namespace (never queues, rate limits or other keys).
+    CacheFlushCommand,
   ],
 })
 export class CommandModule {}

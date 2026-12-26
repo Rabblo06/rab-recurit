@@ -342,3 +342,26 @@ async function generatePreShiftReport(
     throw error;
   }
 }
+
+/**
+ * Idle-quiet B2 — pre-shift report: report missing, pending or stale, shift not ended; due at start - window.
+ * Read by core/scheduler/next-due-queries.ts after each run. READ ONLY, on the caller's RLS-bound workspace manager: the
+ * time in ms until this scan's discovery above could next return a row, on the database clock (≤ 0: already overdue; NULL:
+ * nothing due). It only chooses WHEN the unchanged cycle runs next; it never decides an outcome.
+ */
+export function nextShiftReportDueInWorkspace(manager: EntityManager, reportAvailableBeforeMinutes: number): Promise<Array<{ due_in_ms: string | number | null }>> {
+  const t = businessTables(manager);
+  return manager.query(
+    `SELECT EXTRACT(EPOCH FROM (min(s.starts_at - make_interval(mins => $1::int)) - clock_timestamp())) * 1000 AS due_in_ms
+         FROM ${t.shift} s
+         LEFT JOIN ${t.shift_report} sr ON sr.shift_id = s.id
+        WHERE s.status NOT IN ('cancelled', 'completed', 'draft')
+          AND s.ends_at > now()
+          AND (
+            sr.id IS NULL
+            OR sr.status = 'pending'
+            OR sr.pre_shift_pdf_generated_at < s.updated_at
+          )`,
+    [reportAvailableBeforeMinutes],
+  );
+}

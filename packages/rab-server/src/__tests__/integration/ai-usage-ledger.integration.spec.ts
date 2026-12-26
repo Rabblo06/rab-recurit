@@ -14,7 +14,7 @@ import { TEST_MOCK_MODEL_ID } from '../support/ai/test-catalogue';
 import { AiKit, aiOrganisation, ask, bearer, bootAiKit, manager, newConversation } from './helpers/ai-test-kit';
 import { TestIdentity } from './helpers/test-identities';
 import { sqlStateAsSchemaRole } from './helpers/schema-role';
-import { businessSchema, dropFixtureWorkspaceSchema, hwsRuntimeOn } from './helpers/hws-fixtures';
+import { businessSchema, dropFixtureWorkspaceSchema } from './helpers/hws-fixtures';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 
 /**
@@ -170,8 +170,7 @@ describeIfDb('AI usage ledger + M7-1 columns (integration)', () => {
       // Forging A's organisation in B's session: B's user is no CEO of A and owns no row there.
       const forged = () => sqlAs({ organisationId: a.orgId, workspaceId: b.ceo.workspaceId, userId: b.ceo.userId }, `SELECT 1 FROM core.ai_usage`);
       // Part C1: with HWS on, organisation A cannot even resolve B's workspace schema (fail closed before any query).
-      if (hwsRuntimeOn()) await expect(forged()).rejects.toMatchObject({ name: 'WorkspaceRoutingError' });
-      else expect(await forged()).toEqual([]);
+      await expect(forged()).rejects.toMatchObject({ name: 'WorkspaceRoutingError' });
       // The same forgery with the routing bypassed (GUCs bound by hand, B's own schema on the path): RLS still shows nothing.
       const bypassed = await kit.runtime.transaction(async (m) => {
         await m.query(

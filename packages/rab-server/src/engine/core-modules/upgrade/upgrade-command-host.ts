@@ -7,15 +7,12 @@ import { constants } from 'node:fs';
 import { FileHandle, open } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 
-import { resolveHwsRuntimeEnabled } from '../environment/hws-runtime-default';
 import type { UpgradeCommandHost } from './upgrade-commands/upgrade-command';
 
-export function createUpgradeCommandHost(overrides: { env?: Readonly<Record<string, string | undefined>>; hwsRuntimeEnabled?: boolean } = {}): UpgradeCommandHost {
+export function createUpgradeCommandHost(overrides: { env?: Readonly<Record<string, string | undefined>> } = {}): UpgradeCommandHost {
   const env = Object.freeze({ ...(overrides.env ?? process.env) });
-  const hwsRuntimeEnabled = overrides.hwsRuntimeEnabled ?? resolveHwsRuntimeEnabled(env.HWS_RUNTIME_ENABLED, env) === true;
   return {
     env,
-    hwsRuntimeEnabled,
     isAbsolutePath: (path) => isAbsolute(path),
     siblingPath: (path, fileName) => join(dirname(path), fileName),
     async readSmallFile(path, maxBytes) {

@@ -25,7 +25,7 @@ import { integrationTestDatabaseReady } from '../../database/typeorm/core/integr
  *
  * Parity: for every identity shape (role grants, few grants, override grant, override revoke, venue manager, platform
  * admin, inspected target) the response equals one `userHasPermission` per flag, the old implementation's exact semantics,
- * and `effectivePermissionsTx` equals per-flag `userHasPermissionTx` for all 46 flags.
+ * and `effectivePermissionsTx` equals per-flag `userHasPermissionTx` for all 50 flags.
  */
 const RUN = integrationTestDatabaseReady();
 const describeIfDb = RUN ? describe : describe.skip;
@@ -34,7 +34,7 @@ const CAPABILITY_FLAGS: readonly PermissionFlagType[] = [
   PermissionFlag.STAFF_VIEW, PermissionFlag.SCHEDULE_VIEW, PermissionFlag.VENUE_VIEW, PermissionFlag.OFFER_SEND,
   PermissionFlag.REPORT_VIEW, PermissionFlag.STAFFING_REQUEST_CREATE, PermissionFlag.ATTENDANCE_VIEW, PermissionFlag.VENUE_MANAGER_CREATE,
   PermissionFlag.REPORT_EXPORT, PermissionFlag.ATTENDANCE_EDIT, PermissionFlag.REVIEW_CREATE, PermissionFlag.STAFF_CREATE,
-  PermissionFlag.STAFF_DEACTIVATE, PermissionFlag.PAYROLL_VIEW, PermissionFlag.PAYROLL_APPROVE, PermissionFlag.PAYROLL_CALCULATE,
+  PermissionFlag.STAFF_DEACTIVATE, PermissionFlag.STAFF_EDIT, PermissionFlag.PAYROLL_VIEW, PermissionFlag.PAYROLL_APPROVE, PermissionFlag.PAYROLL_CALCULATE,
   PermissionFlag.PAYROLL_MARK_PAID, PermissionFlag.MANAGER_MANAGE,
 ];
 const ALL_FLAGS = Object.values(PermissionFlag) as PermissionFlagType[];
@@ -123,7 +123,7 @@ describeIfDb('SC-05 GET /auth/capabilities answers from the resolved permission 
     await app?.close();
   });
 
-  it('every identity shape: the response is identical to one userHasPermission per flag (same 18 keys, same booleans)', async () => {
+  it('every identity shape: the response is identical to one userHasPermission per flag (same 19 keys, same booleans)', async () => {
     for (const identity of [admin, manager, staff, venueManager, overridden]) {
       const body = await capabilities(identity);
       expect(Object.keys(body)).toEqual([...CAPABILITY_FLAGS]);
@@ -136,8 +136,8 @@ describeIfDb('SC-05 GET /auth/capabilities answers from the resolved permission 
     expect((await capabilities(staff))[PermissionFlag.PAYROLL_VIEW]).toBe(true);
   });
 
-  it('effectivePermissionsTx equals per-flag userHasPermissionTx for all 46 flags, for every identity shape', async () => {
-    expect(ALL_FLAGS).toHaveLength(46);
+  it('effectivePermissionsTx equals per-flag userHasPermissionTx for all 50 flags, for every identity shape', async () => {
+    expect(ALL_FLAGS).toHaveLength(50);
     for (const identity of [admin, manager, staff, venueManager, overridden]) {
       const ctx = ctxOf(identity);
       const [set, flags] = await tenantContext.runInTenantContext(ctx, async (m) => {

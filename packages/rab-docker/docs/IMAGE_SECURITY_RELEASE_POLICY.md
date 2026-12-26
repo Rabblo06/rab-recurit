@@ -1,8 +1,8 @@
 # Image security release policy (Docker hardening H5)
 
 This policy covers THE Crewflow image (`packages/rab-docker/rab/Dockerfile`, final stage `rab`). O1 (one image): the
-API and the Worker run the same image and differ only by command (default CMD `./api-prestart.sh`; the Worker runs
-`node packages/rab-worker/dist/main.js`); the former Worker bundle image (`Dockerfile.worker-bundle`, built FROM the API
+API and the Worker run the same image and differ only by command (default CMD `./api-prestart.sh`; the Worker's entrypoint is `./worker-start.sh`, which execs
+`node packages/rab-worker/dist/main.js` under `tini`); the former Worker bundle image (`Dockerfile.worker-bundle`, built FROM the API
 image) and its root launcher are retired. The gate's single policy role `image` is the merge of the former `api` and
 `worker` roles and keeps every Worker check. It says which checks block a release, how the version floors are raised,
 and how a finding that cannot be fixed gets an explicit owner decision.
@@ -46,7 +46,7 @@ succeeded. The default mode of `image_gate.py` is `release`, so forgetting the f
 |---|---|---|
 | `static` | Unpinned `FROM` / `COPY --from` / remote `ADD`; floors file malformed, or a `MIN_CHROMIUM_VERSION` line (retired in P5); a role without `forbidden_apk` / `forbidden_npm` / `sbom_must_not_include` or without `apk-absent:chromium`; decision register invalid or expired; scanner image not pinned by digest | Unpinned `# syntax=` frontend line |
 | `config` | Wrong platform, runtime user, entrypoint, cmd, exposed ports or healthcheck; `org.opencontainers.image.revision` ≠ the source commit; a secret-like env name or a URL with credentials in the image config | – |
-| `container` | `security-floors.sh` fails inside the image (Node or libexpat below the floor; Alpine branch or repositories wrong; Chromium present in either image); `module-paths-gate.cjs` finds a writable module path or a plantable `$HOME/.node_modules` for any runtime identity | – |
+| `container` | `security-floors.sh` fails inside the image (Node or libexpat below the floor; Alpine branch or repositories wrong; Chromium present in either image); `module-paths-gate.cjs` finds a writable module path or a plantable `$HOME/.node_modules` for any runtime identity; `native-addons-smoke.cjs` (as 1000:1000, `--network none`, read-only) cannot hash and verify with argon2id m=19456,t=2,p=1, or msgpackr's native extractor (msgpackr-extract) did not load | – |
 | `fs` (exported filesystem) | setuid/setgid file; file capability; world-writable file or a non-sticky world-writable directory; code under `/app`, `/opt/crewflow-bundle`, `/usr/local` not `0:0` or group/other-writable; **P5: any installed apk matching the role's `forbidden_apk` (Chromium and the 149 OS packages only it pulled in: ffmpeg and every codec, the X11/Wayland/Mesa/GTK stack, fonts, audio, `libxml2`, `glib`, `cups-libs`, `cjson`, ...), any npm package matching `forbidden_npm` (`playwright`, `playwright-core`, `chromium-bidi`, `@playwright/*`, `puppeteer*`), or a `/usr/lib/chromium` / `/usr/bin/chromium*` path**; HOME writable; extra uid 0 account; unapproved apk repository, drop-in, apk config or tag pin; test files, `.env*` files or `.git` in application code; esbuild/vite; an npm package below an `NPM_FLOOR` | Development-only packages (the H3 list in `policy.json`) |
 | `scan` | A scanner failed; the scanner version is not the pinned one; DB older than 72 h; the scanned image ID or layer chain is not the gated image | – |
 | `vulns` | **Fixable** High/Critical (either scanner knows a fixed version) without a valid owner decision | **Unfixed** High/Critical without a valid owner decision; a watch-list package whose version changed (re-verify) |
@@ -128,6 +128,23 @@ Rules, all enforced by `image_gate.py static` / `vulns`:
   the summary). It never hides the finding from the evidence. An unused decision is reported so it can be removed.
 - **A decision never covers a FIXABLE finding** (review F3). If either scanner knows a fixed version, the finding fails
   in every mode whatever the register says (the summary notes the decision as "IGNORED"). Fix it by upgrading.
+- **The one exception: `fix-unpublished`** (owner decision 2026-12-18, #427). It is for a fixed Alpine release that is
+  not yet published for one architecture, so the image cannot be fixed by upgrading there. Alpine's security data is
+  per branch, so the scanners call the finding fixable on every architecture. Such an entry:
+  - also carries `platforms` (for example `["linux/arm64"]`) and `fixed_version` (an Alpine `X.Y.Z-rN`);
+  - lasts at most **14 days**;
+  - applies only on an image job for a listed platform (`vulns --platform`), never on another platform and never on a
+    job that names none;
+  - applies only when `fixed_version` is a fix version the scanners report and the installed version is below it.
+
+  Both `static` (every PR) and `vulns` read that platform's Alpine `main` and `community` `APKINDEX` for the floors'
+  `ALPINE_BRANCH`. The entry **fails the gate** in any of these cases:
+  - any listed package already has a version at or above `fixed_version` (the fix is published: rebuild and remove
+    the entry);
+  - a listed package is missing from the index;
+  - the index cannot be read (fail closed).
+
+  `platforms` may also scope the other decision types, but for them F3 is unchanged.
 - `IMAGE_GATE_TODAY` (a self-test date override) is refused in release mode and in CI, so it can never move an expiry.
 - Entries are added in a PR that links the owner's written decision. An agent or a CI job never adds one on its own
   initiative.
@@ -241,6 +258,21 @@ and update `verified_on`.
   After the push, the publish job adds the published tag and the GitHub attestation URL, and uploads it as
   `release-manifest` (retained 90 days).
 
+- **Cutting a release.** Release tags are `rab/vX.Y.Z` (optionally `-suffix`, e.g. `rab/v0.2.0-beta`), the only form
+  `release_guard.py` and the `release` environment's tag policy accept. A release created or published with a
+  workflow's `GITHUB_TOKEN` starts no other workflow, so no workflow publishes a release on the owner's behalf:
+  - **Usual path:** the owner publishes the release in GitHub (Releases -> Draft a new release -> new tag
+    `rab/vX.Y.Z` on `main` -> Publish, or `gh release create` with their own login). That `release: published` event
+    starts `publish-image` on the tag; approve the `release` environment after the gate. If the new tag also starts
+    `cd-deploy-tag`, it finds the release and changes nothing.
+  - **Tag pushed with git:** `cd-deploy-tag` creates a **draft** release with the deploy notes
+    (`tools/create-github-release.sh`; it never publishes), only if the tagged commit is on `origin/main`; a tag on
+    any other commit is refused and gets no release record. The owner reviews it and clicks **Publish release**; that
+    starts `publish-image` as above.
+  - **Image already published by a dispatch from `main`** (as for v0.6.0: dispatch on the release commit, then the
+    release): the release-event run will reach the `release` approval for an image that already exists. Reject it (the
+    push refuses an existing `<commit>` tag anyway) and deploy the digest from the dispatch run's `release-manifest`.
+
 ## 9. Credentials
 
 | Need | Credential | Where it is available |
@@ -295,6 +327,21 @@ Docker Scout is not used.
 `policy.json` `packages.h3_target` lists development-only packages that H3 (production-only `node_modules`) removes.
 Until H3 merges, their presence is a HOLD. Once the images are free of them, move the list into `packages.block` in the
 same PR, so a regression fails every PR. `packages.block` (esbuild, vite) already fails today.
+
+**Install-time-only packages (node-gyp).** `yarn workspaces focus --production` keeps more than the runtime needs: Yarn
+injects `node-gyp: npm:latest` into the lockfile entry of every package with a native build (argon2, node-addon-api,
+msgpackr-extract, fsevents), and node-gyp brings tar, tinyglobby, fdir, picomatch 4 (GHSA-fc5q-39xc-vjpf, High, no fix),
+a nested undici 8, which, nopt, graceful-fs and a few more. None of it runs in the image: argon2 and msgpackr-extract load
+their prebuilt addons through node-gyp-build, and the final stage has no toolchain. Both dependency stages
+(`runtime-modules`, `worker-modules`) therefore run `runtime-deps.cjs prune` right after `focus`: it cuts the edges to
+the names in `RUNTIME_PRUNE` (exported by `runtime-deps.cjs`; today only `node-gyp`) and removes every package that is
+then unreachable from the explicit `--root` workspaces (`@rab/server`; `@rab/worker @rab/server` for the Worker tree),
+keeping anything a runtime package also reaches. It removes nothing if a root is missing or if any kept package's code,
+comments included, loads a package it would remove (the one tolerated hit: an install-time-only `bin` file loading a
+`RUNTIME_PRUNE` name). The final stage's import scan (every compiled import still resolves), `--forbid node-gyp
+tinyglobby` and the `container` check's native-addon smoke (argon2id hash and verify, msgpackr's native extractor, as
+1000:1000 offline) prove the result on every build. An advisory in such a package is fixed by pruning it,
+never by a register entry (section 5): add a name to `RUNTIME_PRUNE` only when nothing at runtime loads it.
 
 ## 11. Proving a gate still fails
 

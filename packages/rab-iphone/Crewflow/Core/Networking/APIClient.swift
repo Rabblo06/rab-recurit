@@ -30,11 +30,30 @@ public struct RequestOptions: Sendable, Equatable {
     /// Sends `X-Crewflow-Background: 1` — use for automatic polling and
     /// background refresh so they do not keep an idle session alive.
     public var background: Bool
+    /// Extra request headers, e.g. `Idempotency-Key` (DESIGN M4 D17). The
+    /// transport's own headers (`Authorization`, `Content-Type`, `Accept`,
+    /// `X-Client-*`, `X-Crewflow-Background`, `Cookie`, `Host`) can never be
+    /// set or replaced this way.
+    public var headers: [String: String]
+    /// Binds the request to one account: it is sent only if the stored
+    /// session belongs to this user id, checked synchronously where the bearer
+    /// token is read (no await between the check and the token), so an
+    /// account switch can never send it under another identity
+    /// (`APIError.sessionChanged`, nothing sent). Used by the offline sync.
+    public var requiredSessionUserId: String?
 
-    public init(retry: RetryPolicy, timeout: TimeInterval = APIClient.requestTimeout, background: Bool = false) {
+    public init(
+        retry: RetryPolicy,
+        timeout: TimeInterval = APIClient.requestTimeout,
+        background: Bool = false,
+        headers: [String: String] = [:],
+        requiredSessionUserId: String? = nil
+    ) {
         self.retry = retry
         self.timeout = timeout
         self.background = background
+        self.headers = headers
+        self.requiredSessionUserId = requiredSessionUserId
     }
 
     /// GET is repeat-safe; every mutation defaults to no automatic retry.
@@ -67,16 +86,57 @@ public struct DownloadedFile: Sendable, Equatable {
 /// the request is already closed and `lines` finishes immediately.
 public struct EventStreamResponse: @unchecked Sendable {
     public let status: Int
-    /// Raw `Retry-After` header (429).
+    /// Raw `Retry-After` header (429, 503).
     public let retryAfter: String?
     public let lines: AsyncThrowingStream<String, Error>
     public let close: @Sendable () -> Void
+    /// R2: when the access token this stream was opened with expires (read
+    /// from the token's own claims, unverified). Scheduling only: the server
+    /// verifies the token and closes the stream at its `exp` regardless.
+    public let tokenExpiry: AccessTokenExpiry?
 
-    public init(status: Int, retryAfter: String?, lines: AsyncThrowingStream<String, Error>, close: @escaping @Sendable () -> Void) {
+    public init(
+        status: Int,
+        retryAfter: String?,
+        lines: AsyncThrowingStream<String, Error>,
+        close: @escaping @Sendable () -> Void,
+        tokenExpiry: AccessTokenExpiry? = nil
+    ) {
         self.status = status
         self.retryAfter = retryAfter
         self.lines = lines
         self.close = close
+        self.tokenExpiry = tokenExpiry
+    }
+}
+
+/// R2: an access token's `exp` and lifetime (`exp - iat`), decoded from its
+/// payload WITHOUT verifying the signature. Never an authorisation input:
+/// only the realtime client's "refresh a little before expiry" timer reads
+/// it. A token that cannot be read gives nil (no early refresh; the server's
+/// close at `exp` and the ordinary reconnect take over, as before).
+public struct AccessTokenExpiry: Equatable, Sendable {
+    public let expiresAt: Date
+    public let lifetime: TimeInterval
+
+    public init(expiresAt: Date, lifetime: TimeInterval) {
+        self.expiresAt = expiresAt
+        self.lifetime = lifetime
+    }
+
+    public static func read(_ token: String?) -> AccessTokenExpiry? {
+        guard let token else { return nil }
+        let parts = token.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3 else { return nil }
+        var base64 = String(parts[1]).replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        while base64.count % 4 != 0 { base64 += "=" }
+        guard let data = Data(base64Encoded: base64),
+              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let exp = (object["exp"] as? NSNumber)?.doubleValue
+        else { return nil }
+        let iat = (object["iat"] as? NSNumber)?.doubleValue
+        let lifetime = iat.map { exp - $0 } ?? 0
+        return AccessTokenExpiry(expiresAt: Date(timeIntervalSince1970: exp), lifetime: lifetime > 0 ? lifetime : 0)
     }
 }
 
@@ -119,6 +179,11 @@ public final class APIClient: @unchecked Sendable {
     /// skip a check. Same value as the Flutter app's header.
     public static let capabilitiesHeaderName = "X-Client-Capabilities"
     public static let capabilitiesHeaderValue = "mfa-verify"
+    /// Headers `RequestOptions.headers` may never set (lower-cased).
+    static let reservedHeaderNames: Set<String> = [
+        "authorization", "content-type", "accept", "cookie", "host",
+        "x-client-platform", "x-client-capabilities", "x-crewflow-background",
+    ]
 
     public let baseURL: URL
     private let baseString: String
@@ -258,6 +323,33 @@ public final class APIClient: @unchecked Sendable {
         return try await openEventStream(path, retried: false, dispatchGeneration: generation)
     }
 
+    /// R2: refreshes the access token a little before it expires, through
+    /// the SAME single-flight refresh every 401 uses (`SessionGate`: one
+    /// `/auth/refresh` shared by every caller, never a second rotation of the
+    /// same refresh token). Nothing about the refresh itself changes: same
+    /// endpoint, same request, same rotation.
+    ///
+    /// - Already refreshed meanwhile (the stored token expires later than
+    ///   `unlessNewerThan`, the stream's own token): returns without a
+    ///   request. Compares two server-issued `exp` values, never the device
+    ///   clock.
+    /// - Rejected refresh (401/403): the session ends through the usual
+    ///   expiry path and this throws `.unauthorized` — signed out stays
+    ///   signed out.
+    /// - A different identity meanwhile: `.sessionChanged`.
+    /// - Timeouts / 5xx: thrown, the session untouched (as for every refresh).
+    public func refreshAccessTokenAhead(unlessNewerThan streamTokenExpiresAt: Date) async throws {
+        let generation = await gate.generation
+        let bearer = tokens.accessToken()
+        guard bearer != nil else { throw APIError.unauthorized(message: APIMessages.sessionExpired) }
+        if let expiry = AccessTokenExpiry.read(bearer), expiry.expiresAt > streamTokenExpiresAt { return }
+        let refreshed = try await refreshAccessToken(presented: bearer)
+        guard await gate.isCurrent(generation) else { throw APIError.sessionChanged }
+        if refreshed { return }
+        await expire(ifCurrent: generation)
+        throw APIError.unauthorized(message: APIMessages.sessionExpired)
+    }
+
     /// `GET /healthz` — NOT under `/rest/v1`, no auth. True only for 2xx.
     public func healthCheck() async -> Bool {
         var root = baseString
@@ -360,10 +452,16 @@ public final class APIClient: @unchecked Sendable {
         // `generation` is captured once per call; the 401 replay reuses it so
         // it can never run under an identity that replaced this one meanwhile.
         let bearer = tokens.accessToken()
+        if let required = options.requiredSessionUserId, tokens.sessionUserId() != required {
+            throw APIError.sessionChanged
+        }
         var request = try makeRequest(method, path, body: body, bearer: bearer, timeout: options.timeout)
         if options.background {
             // Fully validated, but does not slide the 7-day idle window.
             request.setValue("1", forHTTPHeaderField: "X-Crewflow-Background")
+        }
+        for (name, value) in options.headers where !Self.reservedHeaderNames.contains(name.lowercased()) {
+            request.setValue(value, forHTTPHeaderField: name)
         }
         let started = Date()
         let result = try await transport(request, timeout: options.timeout)
@@ -453,7 +551,13 @@ public final class APIClient: @unchecked Sendable {
                 close: close
             )
         }
-        return EventStreamResponse(status: 200, retryAfter: nil, lines: Self.eventStreamLines(bytes), close: close)
+        return EventStreamResponse(
+            status: 200,
+            retryAfter: nil,
+            lines: Self.eventStreamLines(bytes),
+            close: close,
+            tokenExpiry: AccessTokenExpiry.read(bearer)
+        )
     }
 
     /// Bytes → lines (empty lines kept), bounded per line. Cancelling the

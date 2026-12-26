@@ -196,8 +196,14 @@ class Decisions(unittest.TestCase):
         self.assertTrue(any('refused' in m for m in result(d, 'static')['fails']))
 
     def test_committed_register_is_valid(self):
+        # Structure only: a fix-unpublished entry is checked against a stand-in index in which its fix is absent. The
+        # real per-architecture index check runs in the static job on every PR (FixUnpublished below tests it).
+        reg = g.load_json(g.DECISIONS_FILE)
+        stand_in = {p: ['0.0.0-r0'] for d in reg['decisions'] if d.get('decision') == 'fix-unpublished'
+                    for p in d['packages']}
         c = g.Check('t', 'release', None)
-        g.validate_decisions(c)
+        with mock.patch.object(g, 'load_apkindex', return_value=stand_in):
+            g.validate_decisions(c)
         self.assertEqual(c.fails, [])
 
     def test_future_decision_date_fails(self):
@@ -214,8 +220,16 @@ def grype_doc(matches):
     return {'matches': matches}
 
 
+def utc_today():
+    return g.dt.datetime.now(g.dt.timezone.utc).date()
+
+
 class Vulns(unittest.TestCase):
-    def evaluate(self, mode, trivy=(), grype=(), apk=None, decisions=(), watch=None, today='2026-11-20'):
+    def evaluate(self, mode, trivy=(), grype=(), apk=None, decisions=(), watch=None, today=None):
+        # pr mode pins IMAGE_GATE_TODAY; release mode always reads the real UTC date. Both must see the same day as
+        # decision() below, or a decision dated relative to the real clock drifts past a fixed pin (it did: a pin of
+        # 2026-11-20 made every decision() entry "decided in the future" from 2026-12-01 on).
+        today = today or utc_today().isoformat()
         d = tempfile.mkdtemp()
         with open(os.path.join(d, 'image-trivy-vuln.json'), 'w') as f:
             json.dump(trivy_doc(list(trivy)), f)
@@ -252,7 +266,7 @@ class Vulns(unittest.TestCase):
 
     @staticmethod
     def decision(cve, pkg, decided_days_ago=10, valid_days=60, kind='accepted-risk'):
-        now = g.dt.date.today()
+        now = utc_today()
         return {'id': cve, 'packages': [pkg], 'images': ['image'], 'decision': kind, 'owner_decision_ref': 'OWNER-1',
                 'decided_by': 'owner', 'decided_on': (now - g.dt.timedelta(days=decided_days_ago)).isoformat(),
                 'expires': (now - g.dt.timedelta(days=decided_days_ago) + g.dt.timedelta(days=valid_days)).isoformat(),
@@ -319,6 +333,158 @@ class Vulns(unittest.TestCase):
         self.assertEqual(r['status'], 'FAIL')
 
 
+class FixUnpublished(unittest.TestCase):
+    """Owner decision 2026-12-18 (#427): 'fix-unpublished' is the only decision that may cover a FIXABLE finding, and only
+    on the listed platform, for at most 14 days, while the fixed Alpine release is missing from that platform's index.
+    It fails the gate the moment the fix is published, and whenever that cannot be verified (fail closed)."""
+
+    finding = {'VulnerabilityID': 'CVE-2026-38754', 'PkgName': 'busybox', 'InstalledVersion': '1.37.0-r32',
+               'FixedVersion': '1.37.0-r33', 'Severity': 'HIGH', 'Status': 'fixed'}
+    unpublished = {'busybox': ['1.37.0-r32']}
+    published = {'busybox': ['1.37.0-r32', '1.37.0-r33']}
+
+    @staticmethod
+    def decision(days=14, **over):
+        start = utc_today() - g.dt.timedelta(days=1)
+        d = {'id': 'CVE-2026-38754', 'packages': ['busybox'], 'images': ['image'], 'platforms': ['linux/arm64'],
+             'decision': 'fix-unpublished', 'fixed_version': '1.37.0-r33', 'owner_decision_ref': 'OWNER-1',
+             'decided_by': 'owner', 'decided_on': start.isoformat(),
+             'expires': (start + g.dt.timedelta(days=days)).isoformat(), 'justification': 'x'}
+        d.update(over)
+        return d
+
+    def evaluate(self, mode, decisions, index=None, platform='linux/arm64', trivy=None, index_error=None):
+        today = utc_today().isoformat()
+        d = tempfile.mkdtemp()
+        with open(os.path.join(d, 'image-trivy-vuln.json'), 'w') as f:
+            json.dump(trivy_doc(trivy or [self.finding]), f)
+        with open(os.path.join(d, 'image-grype.json'), 'w') as f:
+            json.dump(grype_doc([]), f)
+        with open(os.path.join(d, 'image-apk.json'), 'w') as f:
+            json.dump({}, f)
+        dec = os.path.join(d, 'dec.json')
+        with open(dec, 'w') as f:
+            json.dump({'schema': 1, 'decisions': list(decisions)}, f)
+        wl = os.path.join(d, 'wl.json')
+        with open(wl, 'w') as f:
+            json.dump({'schema': 1, 'advisories': []}, f)
+        loader = mock.Mock(return_value=self.unpublished if index is None else index, side_effect=index_error)
+        argv = ['--mode', mode, '--results', d, 'vulns', 'image'] + (['--platform', platform] if platform else [])
+        with mock.patch.object(g, 'DECISIONS_FILE', dec), mock.patch.object(g, 'WATCHLIST_FILE', wl), \
+                mock.patch.object(g, 'load_apkindex', loader), \
+                mock.patch.dict(os.environ, {'IMAGE_GATE_TODAY': today if mode == 'pr' else '', 'GITHUB_ACTIONS': ''}):
+            rc, out = run(argv)
+        return rc, result(d, 'image-vulns'), loader
+
+    def test_apk_version_key(self):
+        self.assertLess(g.apk_version_key('1.37.0-r32'), g.apk_version_key('1.37.0-r33'))
+        self.assertLess(g.apk_version_key('1.37.0-r35'), g.apk_version_key('1.38.0-r0'))
+        self.assertLess(g.apk_version_key('1.9.0-r9'), g.apk_version_key('1.10.0-r0'))  # never string comparison
+        for bad in ('1.37.0', '1.37.0_rc1-r0', 'latest', ''):
+            with self.assertRaises(ValueError):
+                g.apk_version_key(bad)
+
+    def test_covers_the_fixable_finding_on_arm64_while_unpublished(self):
+        for mode in ('pr', 'release'):
+            rc, r, loader = self.evaluate(mode, [self.decision()])
+            self.assertEqual((rc, r['status']), (0, 'PASS'), (mode, r['fails']))
+            self.assertTrue(r['data']['findings'][0]['verdict'].startswith('decided (fix-unpublished on linux/arm64'))
+            loader.assert_called_with('v3.24', 'aarch64')  # the image's own branch and architecture
+
+    def test_never_covers_amd64_or_a_job_without_a_platform(self):
+        for platform in ('linux/amd64', None):
+            rc, r, _ = self.evaluate('pr', [self.decision()], platform=platform)
+            self.assertEqual((rc, r['status']), (1, 'FAIL'), platform)
+            self.assertTrue(any('fixable HIGH CVE-2026-38754' in m for m in r['fails']), r['fails'])
+
+    def test_fails_once_the_fix_is_published(self):
+        rc, r, _ = self.evaluate('pr', [self.decision()], index=self.published)
+        self.assertEqual((rc, r['status']), (1, 'FAIL'))
+        self.assertTrue(any('PUBLISHED for linux/arm64' in m for m in r['fails']), r['fails'])
+        self.assertTrue(any('fixable HIGH CVE-2026-38754' in m for m in r['fails']), r['fails'])
+
+    def test_static_fails_once_the_fix_is_published(self):
+        for index, fails in ((self.unpublished, False), (self.published, True)):
+            d = tempfile.mkdtemp()
+            dec = os.path.join(d, 'dec.json')
+            with open(dec, 'w') as f:
+                json.dump({'schema': 1, 'decisions': [self.decision()]}, f)
+            with mock.patch.object(g, 'DECISIONS_FILE', dec), \
+                    mock.patch.object(g, 'load_apkindex', mock.Mock(return_value=index)), \
+                    mock.patch.dict(os.environ, {'IMAGE_GATE_TODAY': '', 'GITHUB_ACTIONS': ''}):
+                run(['--mode', 'pr', '--results', d, 'static'])
+            published = [m for m in result(d, 'static')['fails'] if 'PUBLISHED' in m]
+            self.assertEqual(bool(published), fails, result(d, 'static')['fails'])
+
+    def test_needs_platforms(self):
+        for bad in (self.decision(platforms=None), self.decision(platforms=[]), self.decision(platforms=['linux/s390x'])):
+            if bad['platforms'] is None:
+                del bad['platforms']
+            rc, r, _ = self.evaluate('pr', [bad])
+            self.assertEqual((rc, r['status']), (1, 'FAIL'), bad)
+            self.assertTrue(any('platforms' in m for m in r['fails']), r['fails'])
+
+    def test_at_most_14_days(self):
+        rc, r, _ = self.evaluate('pr', [self.decision(days=14)])
+        self.assertEqual(r['status'], 'PASS')
+        rc, r, _ = self.evaluate('pr', [self.decision(days=15)])
+        self.assertEqual((rc, r['status']), (1, 'FAIL'))
+        self.assertTrue(any('within 14 days' in m for m in r['fails']), r['fails'])
+
+    def test_fails_closed_when_the_index_cannot_be_read(self):
+        rc, r, _ = self.evaluate('pr', [self.decision()], index_error=OSError('network down'))
+        self.assertEqual((rc, r['status']), (1, 'FAIL'))
+        self.assertTrue(any('cannot verify' in m for m in r['fails']), r['fails'])
+        rc, r, _ = self.evaluate('pr', [self.decision()], index={'musl': ['1.2.5-r0']})  # package absent
+        self.assertEqual((rc, r['status']), (1, 'FAIL'))
+        self.assertTrue(any('not in the Alpine' in m for m in r['fails']), r['fails'])
+        rc, r, _ = self.evaluate('pr', [self.decision()], index={'busybox': ['1.37.0_git1-r0']})  # not comparable
+        self.assertEqual((rc, r['status']), (1, 'FAIL'))
+
+    def test_fixed_version_must_be_one_the_scanner_reports(self):
+        rc, r, _ = self.evaluate('pr', [self.decision(fixed_version='1.37.0-r35')])
+        self.assertEqual((rc, r['status']), (1, 'FAIL'))
+        self.assertTrue(any('fixable HIGH CVE-2026-38754' in m for m in r['fails']), r['fails'])
+        rc, r, _ = self.evaluate('pr', [self.decision(fixed_version='')])
+        self.assertEqual((rc, r['status']), (1, 'FAIL'))
+
+    def test_installed_must_be_below_the_fix(self):
+        at_fix = dict(self.finding, InstalledVersion='1.37.0-r33')
+        rc, r, _ = self.evaluate('pr', [self.decision()], trivy=[at_fix])
+        self.assertEqual((rc, r['status']), (1, 'FAIL'))
+
+    def test_missing_or_empty_expiry_or_statement_and_expired_entries_fail(self):
+        # The CI step the owner asked for (19 Dec) already exists: validate_decisions() runs in the static job on every
+        # PR and in every image job. This pins it for fix-unpublished entries.
+        bad = []
+        for field in ('expires', 'justification'):
+            missing = self.decision()
+            del missing[field]
+            bad += [missing, self.decision(**{field: ''})]
+        expired = self.decision(decided_on=(utc_today() - g.dt.timedelta(days=20)).isoformat(),
+                                expires=(utc_today() - g.dt.timedelta(days=6)).isoformat())
+        for entry in bad + [expired]:
+            c = g.Check('t', 'pr', None)
+            with tempfile.TemporaryDirectory() as d:
+                path = os.path.join(d, 'decisions.json')
+                with open(path, 'w') as f:
+                    json.dump({'schema': 1, 'decisions': [entry]}, f)
+                with mock.patch.object(g, 'DECISIONS_FILE', path), \
+                        mock.patch.object(g, 'load_apkindex', mock.Mock(return_value=self.unpublished)), \
+                        mock.patch.dict(os.environ, {'IMAGE_GATE_TODAY': utc_today().isoformat(), 'GITHUB_ACTIONS': ''}):
+                    valid = g.validate_decisions(c)
+            self.assertEqual(valid, [], entry)
+            self.assertTrue(any(('missing' in m or 'EXPIRED' in m) for m in c.fails), c.fails)
+
+    def test_f3_unchanged_for_every_other_type_even_platform_scoped(self):
+        for kind in ('accepted-risk', 'not-affected', 'false-positive'):
+            dec = self.decision(decision=kind)
+            del dec['fixed_version']
+            rc, r, _ = self.evaluate('pr', [dec])
+            self.assertEqual((rc, r['status']), (1, 'FAIL'), kind)
+            self.assertTrue(any('IGNORED' in m for m in r['infos']), r['infos'])
+
+
 class Dockerfiles(unittest.TestCase):
     def pins(self, text, name='packages/rab-docker/rab/Dockerfile'):
         d = tempfile.mkdtemp()
@@ -365,7 +531,7 @@ class Dockerfiles(unittest.TestCase):
 
 class FinalStageCopyModes(unittest.TestCase):
     """The image's final gate refuses group/other-writable files under /app. A COPY keeps the source's mode, so a file that
-    comes (directly or through `COPY . .` in `build`) from the build context carries the host checkout's umask: 0664 on a
+    comes (directly or through the `build` stage's COPYs) from the build context carries the host checkout's umask: 0664 on a
     server with umask 0002, and the build fails there although nothing is wrong with the code. Every COPY of the final stage
     must therefore either set its mode (--chmod without a group/other write bit) or copy a path that an earlier stage
     normalised with `-perm /022 -exec chmod go-w` (the dist folders and the two node_modules trees)."""
@@ -669,10 +835,15 @@ if __name__ == '__main__':
 
 
 class CredentialMountDir(unittest.TestCase):
-    """DB-SETUP (Twenty Helm model): the crewflow_owner password file never ships in the image."""
+    """Credential mount points must be empty in the image. Owner decision 2026-11-18 (Twenty's way): db-setup's volume is
+    retired (rab-api and rab-worker read PG_DATABASE_URL from their environment), so the policy names none; the rule stays
+    for any future one."""
 
-    def test_policy_names_the_db_setup_mount_point(self):
-        self.assertIn('/run/crewflow/db-target', g.role_policy('image')['credential_mount_dirs'])
+    def test_policy_names_no_credential_mount_point_since_the_setup_volume_is_retired(self):
+        dirs = g.role_policy('image')['credential_mount_dirs']
+        self.assertIsInstance(dirs, list)
+        self.assertNotIn('/run/crewflow/db-target', dirs)
+        self.assertEqual(dirs, [])
 
     def test_a_file_under_the_mount_point_fails_and_the_empty_directory_passes(self):
         dirs = ['/run/crewflow/db-target']
@@ -681,3 +852,50 @@ class CredentialMountDir(unittest.TestCase):
                                               '/run/crewflow/db-target-other/x': None}, dirs)
         self.assertEqual(len(problems), 1)
         self.assertIn('/run/crewflow/db-target/owner-password', problems[0])
+
+
+class NativeAddonsSmoke(unittest.TestCase):
+    """container: the native-addon smoke (argon2id hash+verify, msgpackr native acceleration) runs in the image as
+    1000:1000, offline, read-only, and fails closed on a non-zero exit or a missing OK line."""
+
+    def run_container(self, smoke):
+        calls = []
+
+        def fake_docker(*args, check=True, timeout=None):
+            calls.append(args)
+            if '/gate/security-floors.sh' in args:
+                out = 'security-floor: OK\n' * 4
+                return mock.Mock(returncode=0, stdout=out, stderr='')
+            if '/gate/module-paths-gate.cjs' in args:
+                return mock.Mock(returncode=0, stdout='module-paths-gate: OK\n', stderr='')
+            if '/gate/native-addons-smoke.cjs' in args:
+                return mock.Mock(returncode=smoke[0], stdout=smoke[1], stderr='')
+            raise AssertionError(f'unexpected docker call {args}')
+
+        c = g.Check('image-container', 'release', None)
+        with mock.patch.object(g, 'docker', fake_docker):
+            g.cmd_container(mock.Mock(role='image', image='img@sha256:' + '0' * 64), c)
+        smoke_calls = [a for a in calls if '/gate/native-addons-smoke.cjs' in a]
+        self.assertEqual(len(smoke_calls), 1, calls)
+        return c, smoke_calls[0]
+
+    def test_ok_passes_and_runs_as_runtime_user_offline_read_only(self):
+        c, args = self.run_container((0, 'native-addons-smoke: OK argon2id m=19456,t=2,p=1 hash+verify; msgpackr native\n'))
+        self.assertEqual(c.fails, [])
+        self.assertEqual(c.status, 'PASS')
+        a = list(args)
+        self.assertEqual(a[a.index('--network') + 1], 'none')
+        self.assertEqual(a[a.index('--user') + 1], '1000:1000')
+        self.assertIn('--read-only', a)
+        self.assertIn('--cap-drop', a)
+        self.assertTrue(any(x.startswith('type=bind,source=') and x.endswith('target=/gate/native-addons-smoke.cjs,readonly') for x in a))
+        self.assertTrue(os.path.isfile(g.NATIVE_SMOKE))
+
+    def test_nonzero_exit_fails(self):
+        c, _ = self.run_container((1, 'native-addons-smoke: FAIL: msgpackr native acceleration is not enabled\n'))
+        self.assertEqual(c.status, 'FAIL')
+        self.assertTrue(any('native-addons-smoke' in f for f in c.fails), c.fails)
+
+    def test_exit_zero_without_ok_line_fails(self):
+        c, _ = self.run_container((0, '\n'))
+        self.assertEqual(c.status, 'FAIL')

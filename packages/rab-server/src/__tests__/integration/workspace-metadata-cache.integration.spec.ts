@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { DataSource } from 'typeorm';
 
 import { AppModule } from '../../app.module';
-import { LATEST_WORKSPACE_MODULE_VERSION } from '../../database/typeorm/workspace-schema/workspace-schema-modules';
+import { codeWorkspaceStructureLevel } from '../../engine/core-modules/upgrade/workspace-structure-level';
 import { PasswordHashingService } from '../../engine/core-modules/auth/services/password-hashing.service';
 import { CoreEntityCacheService } from '../../engine/core-modules/entity-cache/core-entity-cache.service';
 import { WorkspaceMetadataCacheService } from '../../engine/core-modules/entity-cache/workspace-metadata-cache.service';
@@ -24,9 +24,8 @@ import { integrationTestDatabaseReady } from '../../database/typeorm/core/integr
 
 /**
  * Redis checkpoint — Workspace Metadata Cache, exercised directly through `SchemaResolverService`
- * (the only real consumer today) rather than through `TenantContextService`/HTTP — `resolve()`
- * itself doesn't gate on `HWS_RUNTIME_ENABLED` (only its callers do), so this can prove the cache's
- * own contract without needing that flag on too.
+ * (the only real consumer today) rather than through `TenantContextService`/HTTP, so this proves the
+ * cache's own contract in isolation.
  */
 const RUN = integrationTestDatabaseReady();
 const describeIfDb = RUN ? describe : describe.skip;
@@ -89,15 +88,15 @@ describeIfDb('Workspace Metadata Cache (integration)', () => {
         await manager.query(`SELECT set_config('rab.organisation_id', $1, true)`, [organisationId]);
         await manager.query(`DELETE FROM core."user" WHERE organisation_id = $1`, [organisationId]);
       });
-      // Deliberately not DELETE FROM core.organisation — see workspace-provisioning.integration.spec.ts's
-      // identical afterEach comment: audit_log_organisation_id_fkey's CASCADE is a separate, recorded,
+      // Deliberately not DELETE FROM core.organisation — as in the former (Part C4) Worker
+      // workspace-provisioning.integration.spec.ts's identical afterEach comment: audit_log_organisation_id_fkey's CASCADE is a separate, recorded,
       // out-of-scope finding.
     }
     createdWorkspaceIds.length = 0;
     createdOrgIds.length = 0;
   });
 
-  /** Seeds a fully-READY workspace directly against the owner connection — same shape `workspace-provisioning.integration.spec.ts` uses, minus actually calling the provisioner (this file only cares about SchemaResolverService's own read side). */
+  /** Seeds a fully-READY workspace directly against the owner connection — same shape the former (Part C4) Worker `workspace-provisioning.integration.spec.ts` used, minus actually calling the provisioner (this file only cares about SchemaResolverService's own read side). */
   async function seedReadyWorkspace(label: string): Promise<{ organisationId: string; workspaceId: string }> {
     const orgInsert = await adminDataSource.manager.insert(Organisation, { name: `${label}-${randomUUID()}`, slug: `${label}-${randomUUID()}` });
     const organisationId = orgInsert.identifiers[0]!.id as string;
@@ -136,13 +135,13 @@ describeIfDb('Workspace Metadata Cache (integration)', () => {
 
       // Drive it straight to READY via the same SECURITY DEFINER functions the real provisioner
       // uses — this file is testing the CACHE's read side, not provisioning itself (already proven
-      // end-to-end in rab-worker's workspace-provisioning-owner-login.integration.spec.ts).
+      // end-to-end on the server path since Part C4: server-path-provisioning-db / -api).
       await manager.query(`SELECT core.begin_workspace_schema_attempt($1)`, [workspace.id]);
       await manager.query(`SELECT core.register_workspace_schema($1)`, [workspace.id]);
       await manager.query(`SELECT core.provision_workspace_schema($1)`, [workspace.id]);
       await manager.query(`SELECT core.mark_workspace_schema_ready($1, 1)`, [workspace.id]);
       // Phase B: a real provisioner records the module version it built; routing refuses a READY workspace below the floor.
-      await manager.query(`UPDATE core.workspace_schema_registry SET module_version = $2 WHERE workspace_id = $1`, [workspace.id, LATEST_WORKSPACE_MODULE_VERSION]);
+      await manager.query(`UPDATE core.workspace_schema_registry SET module_version = $2 WHERE workspace_id = $1`, [workspace.id, codeWorkspaceStructureLevel()]); // review C-1a: routed only at the code level once the cutover is active
       return workspace.id as string;
     });
     createdWorkspaceIds.push(workspaceId);

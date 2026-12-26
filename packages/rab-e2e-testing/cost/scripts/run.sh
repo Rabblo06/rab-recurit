@@ -334,7 +334,7 @@ if want assemble; then
     echo "vm.cpus=$(docker info -f '{{.NCPU}}') vm.memBytes=$(docker info -f '{{.MemTotal}}')"
     echo "limits.api=cpus ${COST_API_CPUS:-1} mem ${COST_API_MEM:-768m}; limits.worker=cpus ${COST_WORKER_CPUS:-1} mem ${COST_WORKER_MEM:-1g}; pg=no cpu limit, mem 1g; redis mem 256m; minio mem 384m; loadgen cpus ${COST_AC_CPUS:-2} mem 256m; pdf bench cpus 1 mem 1g"
     echo "db=owner-login (one crewflow_owner login; api migrates on start and registers the schedulers; worker consume-only) pg=$(q "show server_version")"
-    echo "flags=NODE_ENV=development HWS_RUNTIME_ENABLED=false WORKER_SCHEDULER=bullmq STORAGE_DRIVER=S3(MinIO) EMAIL_DRIVER=LOGGER REALTIME_ENABLED=false PUSH_ENABLED=false (worker; = code defaults = production compose, which sets neither) AI_ENABLED=false caches=default(off)"
+    echo "flags=NODE_ENV=development WORKER_SCHEDULER=bullmq STORAGE_DRIVER=S3(MinIO) EMAIL_DRIVER=LOGGER REALTIME_ENABLED=false PUSH_ENABLED=false (worker; = code defaults = production compose, which sets neither) AI_ENABLED=false caches=default(off)"
     echo "phaseA.workerBaseEnvKeys=$(cut -d= -f1 "$OUT/worker-env/base.env" | tr '
 ' ' ')"
     echo "phaseA.flagsConfigs=idle-O0/O5/O20: REALTIME_ENABLED=false PUSH_ENABLED=false (API + worker); idle-O0/O5/O20-flags-on: REALTIME_ENABLED=true PUSH_ENABLED=true on the API AND the worker (${FLAGS_IDLE_S}s); idleS3Trace=${COST_IDLE_S3_TRACE:-0}"

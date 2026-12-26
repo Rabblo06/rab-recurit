@@ -567,7 +567,7 @@ describe('Users — a Manager sees and adds only their own Venue Managers', () =
     expect(screen.queryByRole('tab', { name: /^Notes$/ })).toBeNull();
     expect(screen.getAllByText('Venue').length).toBeGreaterThan(0);
     expect(screen.getAllByText('Venue Test 3').length).toBeGreaterThan(0);
-    expect(screen.getByRole('button', { name: /Upload photo|Change photo|photo/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Change photo' })).toBeInTheDocument();
     expect(screen.getAllByRole('button', { name: /Send Email/ }).length).toBeGreaterThan(0);
     await user.click(screen.getByRole('tab', { name: /Timeline/ }));
     await waitFor(() => expect(mockApi.get).toHaveBeenCalledWith('/venue-managers/vm1/timeline'));
@@ -687,7 +687,10 @@ describe('Users — Phase C1 invitation settling (pending rows only, bounded bac
     await tick(300); // ≈ 29.2 s: the fourth poll answers "pending"
     expect(calls('/staff/s1')).toBe(4);
     await tick(50); // the in-place row update is published on the next notify tick
-    expect(screen.getByText('Pending invite (1/3)')).toBeInTheDocument();
+    // The status pill reads "Pending" once the invitation is out (the n/3 counter left the list in the new UI).
+    const aliceRow = screen.getByText('alice@example.test').closest('tr') as HTMLElement;
+    expect(within(aliceRow).getByText('Pending')).toBeInTheDocument();
+    expect(within(aliceRow).queryByText('Invitation queued')).toBeNull();
     await tick(120_000);
     expect(calls('/staff/s1')).toBe(4); // settled: polling stops
     expect(calls('/staff')).toBe(listCalls); // the page itself was never re-polled
@@ -727,5 +730,69 @@ describe('Users — Phase C1 invitation settling (pending rows only, bounded bac
     expect(calls('/staff')).toBe(listCalls + 2); // at 2 s and 6 s
     expect(mockApi.get.mock.calls.filter(([u]: [string]) => /^\/staff\/p\d+$/.test(u))).toHaveLength(0);
     qc.clear();
+  });
+});
+
+/**
+ * Bulk Send Email needs the edit-level permission the server enforces (owner decision batch 13): `staff.edit` for Staff,
+ * `manager.manage` for Managers. A view-only role must not be offered an action that can only answer 403.
+ */
+describe('Users — bulk Send Email follows the server permission', () => {
+  function serve(me: { roles: string[]; isPlatformAdmin: boolean }, capabilities: Record<string, boolean>) {
+    mockApi.get.mockReset();
+    mockApi.get.mockImplementation((url: string) => {
+      if (url === '/auth/me') return Promise.resolve({ data: me });
+      if (url === '/auth/capabilities') return Promise.resolve({ data: capabilities });
+      if (url === '/job-roles') return Promise.resolve(EMPTY_JOB_ROLES);
+      if (url === '/staff') return Promise.resolve({ data: { data: [staffRow()], total: 1 } });
+      if (url === '/managers') return Promise.resolve({ data: { data: [managerRow()], total: 1 } });
+      return Promise.resolve({ data: [] });
+    });
+  }
+  const bar = () => screen.findByRole('toolbar', { name: 'Bulk actions for selected records' });
+  const offered = (toolbar: HTMLElement) =>
+    [...within(toolbar).queryAllByRole('button'), ...screen.queryAllByRole('menuitem')].some((el) => /Send Email/.test(el.textContent ?? ''));
+
+  it('Staff: a view-only role (staff.view, no staff.edit) is not offered Send Email', async () => {
+    // staff.deactivate is granted so the bar visibly reacts once capabilities have loaded (Activate appears): the
+    // assertion below is then made against the loaded permissions, not the empty first render.
+    serve({ roles: ['manager'], isPlatformAdmin: false }, { 'staff.view': true, 'staff.edit': false, 'staff.deactivate': true });
+    mount();
+    fireEvent.click(await screen.findByRole('checkbox', { name: 'Select Alice Example' }));
+    const toolbar = await bar();
+    expect(await within(toolbar).findByRole('button', { name: 'Activate' })).toBeInTheDocument();
+    expect(offered(toolbar)).toBe(false);
+  });
+
+  it('Staff: with staff.edit, Send Email is offered and carries the selected staff id', async () => {
+    serve({ roles: ['manager'], isPlatformAdmin: false }, { 'staff.view': true, 'staff.edit': true });
+    mount();
+    fireEvent.click(await screen.findByRole('checkbox', { name: 'Select Alice Example' }));
+    const toolbar = await bar();
+    const heard: unknown[] = [];
+    const listener = (e: Event) => heard.push((e as CustomEvent).detail);
+    document.addEventListener('open-bulk-email', listener);
+    fireEvent.click(await within(toolbar).findByRole('button', { name: 'Send Email' }));
+    document.removeEventListener('open-bulk-email', listener);
+    expect(heard).toEqual([{ role: 'staff', userIds: ['s1'], names: ['Alice Example'] }]);
+  });
+
+  it('Managers: a CEO without manager.manage is not offered Send Email; with it, it is', async () => {
+    // staff.deactivate is granted only as a visible signal: the Staff bar's Activate proves the capabilities answer has
+    // reached the page before the Managers assertion (a capability-dependent element, not a timer).
+    serve({ roles: ['ceo'], isPlatformAdmin: false }, { 'manager.manage': false, 'staff.deactivate': true });
+    const first = mount();
+    fireEvent.click(await screen.findByRole('checkbox', { name: 'Select Alice Example' }));
+    expect(await within(await bar()).findByRole('button', { name: 'Activate' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /^Managers/ })); // switching tabs clears the selection
+    fireEvent.click(await screen.findByRole('checkbox', { name: 'Select Bob Manager' }));
+    expect(offered(await bar())).toBe(false);
+    first.unmount();
+
+    serve({ roles: ['ceo'], isPlatformAdmin: false }, { 'manager.manage': true });
+    mount();
+    fireEvent.click(await screen.findByRole('button', { name: /^Managers/ }));
+    fireEvent.click(await screen.findByRole('checkbox', { name: 'Select Bob Manager' }));
+    expect(await within(await bar()).findByRole('button', { name: 'Send Email' })).toBeInTheDocument();
   });
 });

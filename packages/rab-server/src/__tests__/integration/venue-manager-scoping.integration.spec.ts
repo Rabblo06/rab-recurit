@@ -623,6 +623,48 @@ describeIfDb('venue manager scoping (integration)', () => {
     await request(app.getHttpServer()).post('/rest/v1/shifts/request').set('Authorization', 'Bearer ' + vmToken).send(body).expect(201);
   });
 
+  it('a Venue Manager never receives pay data or internal user ids from GET /job-roles or POST /shifts/request', async () => {
+    const seed = await seedOrg();
+    const managerToken = await login(seed.manager.email);
+    const vmToken = await login(seed.venueManager.email);
+    await request(app.getHttpServer()).post('/rest/v1/managers/' + seed.venueManagerProfileId + '/venues')
+      .set('Authorization', 'Bearer ' + managerToken).send({ venueId: seed.venue1.id }).expect(204);
+    const jobRole = await seedJobRole(seed.organisation, seed.manager.userId);
+    const staff = await createStaff(managerToken, 'PayHidden');
+    await activateStaff(seed.organisation, seed.manager.userId, staff);
+    await request(app.getHttpServer()).post('/rest/v1/venue-managers/' + seed.venueManagerProfileId + '/staff')
+      .set('Authorization', 'Bearer ' + managerToken).send({ staffProfileIds: [staff] }).expect(201);
+    const listOf = (body: unknown) => (Array.isArray(body) ? body : (body as { data: unknown[] }).data) as Array<Record<string, unknown>>;
+
+    // Venue Manager: role names only — an explicit allowlist (no default rate, no created_by / archived_by user ids).
+    const vmRoles = listOf((await request(app.getHttpServer()).get('/rest/v1/job-roles').set('Authorization', 'Bearer ' + vmToken).expect(200)).body);
+    const seen = vmRoles.find((r) => r.id === jobRole.id);
+    expect(seen).toEqual({ id: jobRole.id, name: jobRole.name, workspaceId: jobRole.workspaceId, archivedAt: null });
+    for (const role of vmRoles) {
+      expect(Object.keys(role).sort()).toEqual(['archivedAt', 'id', 'name', 'workspaceId']);
+      expect(role).not.toHaveProperty('defaultRatePence');
+      expect(role).not.toHaveProperty('createdBy');
+      expect(role).not.toHaveProperty('archivedBy');
+    }
+    // The owner's console read is unchanged (positive control: the rate is still there for managers).
+    const ownerRoles = listOf((await request(app.getHttpServer()).get('/rest/v1/job-roles').set('Authorization', 'Bearer ' + managerToken).expect(200)).body);
+    expect(ownerRoles.find((r) => r.id === jobRole.id)).toMatchObject({ defaultRatePence: 1200 });
+
+    // POST /shifts/request answers with the request's identity and envelope, never the resolved pay or charge rate.
+    const startsAt = new Date(Date.now() + 120 * 3600 * 1000);
+    const submitted = await request(app.getHttpServer()).post('/rest/v1/shifts/request').set('Authorization', 'Bearer ' + vmToken)
+      .send({ venueId: seed.venue1.id, jobRoleId: jobRole.id, startsAt: startsAt.toISOString(), endsAt: new Date(startsAt.getTime() + 5 * 3600 * 1000).toISOString(), staffRequired: 1, staffProfileIds: [staff] })
+      .expect(201);
+    expect(submitted.body).toMatchObject({ id: expect.any(String), status: 'pending_manager_approval', venueId: seed.venue1.id, jobRoleId: jobRole.id });
+    for (const field of ['payRatePence', 'chargeRatePence', 'createdBy', 'requestedBy', 'organisationId', 'qrVersion']) expect(submitted.body).not.toHaveProperty(field);
+    // The rate is still resolved and stored server-side (the approver's view), just not returned to the Venue Manager.
+    const [stored] = await adminDataSource.manager.query<[{ pay_rate_pence: string }]>(
+      `SELECT pay_rate_pence FROM ${await businessTableOf(adminDataSource.manager, 'shift', submitted.body.id)} WHERE id = $1`,
+      [submitted.body.id],
+    );
+    expect(Number(stored.pay_rate_pence)).toBe(1200);
+  });
+
   it('owner decision: a Venue Manager has no Staff Notes or Email access, even for their own assigned staff and even by direct API call', async () => {
     const seed = await seedOrg();
     const managerToken = await login(seed.manager.email);

@@ -78,9 +78,9 @@ test('real backend: Venue managers total, selection, eligibility-gated deactivat
   const back = await (await page.request.get(`${API}/venue-managers`, { headers: { Origin: ORIGIN } })).json() as { data: Array<{ email: string; accountStatus: string }> };
   expect(back.data.find((m) => m.email === seed.venueManagers[0])?.accountStatus).toBe('active');
 
-  // Send Email opens the existing composer with exactly these Venue Managers (not sent: no real mail in this run).
+  // Send Email opens the composer (titled "New email" in the new UI) with exactly these Venue Managers (not sent).
   await bar(page).getByRole('button', { name: 'Send Email' }).click();
-  const composer = page.locator('.side-panel', { hasText: 'Send email' });
+  const composer = page.locator('.side-panel', { hasText: 'New email' });
   await expect(composer).toBeVisible();
   await expect(composer).toContainText('1 recipient');
   await page.waitForTimeout(400);
@@ -93,10 +93,17 @@ test('real backend: Venue managers total, selection, eligibility-gated deactivat
   await expect(bar(page)).toHaveCount(0); // switching roster cleared the selection
   const before = (await (await page.request.get(`${API}/staff`, { headers: { Origin: ORIGIN } })).json()).total as number;
   await page.locator('.table tbody input[type=checkbox]').first().check();
-  await bar(page).getByRole('button', { name: 'Delete' }).click();
+  // New UI: hold the delete action (1.8 s; the keyboard hold is the same gesture), then the existing current-password
+  // step-up (owner decision 73 b); the results dialog reports what the server decided.
+  const hold = bar(page).getByRole('button', { name: 'Hold to delete 1' });
+  await hold.focus();
+  await page.keyboard.down('Space');
+  await page.waitForTimeout(2_200);
+  await page.keyboard.up('Space');
+  const prompt = page.getByRole('dialog', { name: 'Confirm it’s you' });
+  await prompt.getByLabel('Your current password').fill(seed.manager.password);
+  await prompt.getByRole('button', { name: 'Delete', exact: true }).click();
   const del = page.getByRole('alertdialog', { name: 'Delete accounts' });
-  await del.getByLabel('Your current password').fill(seed.manager.password);
-  await del.getByRole('button', { name: 'Delete 1' }).click();
   await expect(del).toContainText(/1 of 1 deleted|0 of 1 deleted/, { timeout: 15_000 });
   await page.screenshot({ path: path.join(OUT, '6-delete-result.png') });
   const result = await del.getByRole('status').textContent();

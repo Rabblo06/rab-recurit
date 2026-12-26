@@ -63,11 +63,16 @@ const PRE_DQ1_WORKER_OPTIONS: Record<PreDq4bQueueName, { concurrency: number; lo
  */
 const EXPECTED_WORKER_OPTIONS: Record<QueueName, { concurrency: number; lockDuration: number; maxStalledCount: number; stalledInterval: number }> = {
   ...PRE_DQ1_WORKER_OPTIONS,
-  'crewflow-scan-maintenance': { ...PRE_DQ1_WORKER_OPTIONS['crewflow-scan-maintenance'], concurrency: 8 },
+  // Idle-quiet E: token-cleanup, outbox-retention and ai-retention folded into ONE daily-retention scan (8 → 6).
+  'crewflow-scan-maintenance': { ...PRE_DQ1_WORKER_OPTIONS['crewflow-scan-maintenance'], concurrency: 6 },
+  // Lane D (staff documents) `staff-document-expiry` and owner decision 29 `report-export` are two more scans on
+  // crewflow-scan-reports, one more slot each (4 -> 6, the same rule).
+  'crewflow-scan-reports': { ...PRE_DQ1_WORKER_OPTIONS['crewflow-scan-reports'], concurrency: 6 },
   // Phase D-Q4b (plan §4): a NEW consumer starts at concurrency 2; stall settings are BullMQ's defaults, written out.
   'crewflow-timer-triggers': { concurrency: 2, lockDuration: 30_000, maxStalledCount: 1, stalledInterval: 30_000 },
   // Phase X Part 2, X1.1: a NEW consumer, concurrency 2 like D-Q4b's; stall settings are BullMQ's defaults, written out.
   'crewflow-audit-events': { concurrency: 2, lockDuration: 30_000, maxStalledCount: 1, stalledInterval: 30_000 },
+  // Idle-quiet G: a NEW consumer, concurrency 1 (its handler only wakes the provisioning cycle); BullMQ's stall defaults.
 };
 const OUTBOX = {
   attempts: 5,
@@ -96,7 +101,7 @@ const PRE_DQ1_JOB_OPTIONS: Record<PreDq4bQueueName, object> = {
 };
 
 describe('queue registry (Phase D-Q1)', () => {
-  it('lists exactly the thirteen BullMQ queues Crewflow uses (the eleven pre-D-Q4b names unchanged + crewflow-timer-triggers + X1.1 crewflow-audit-events)', () => {
+  it('lists exactly the thirteen BullMQ queues Crewflow uses (the eleven pre-D-Q4b names unchanged + crewflow-timer-triggers + X1.1 crewflow-audit-events; Part C4 removed the idle-quiet G crewflow-workspace-provisioning queue)', () => {
     expect([...QUEUE_NAMES].sort()).toEqual(
       [
         'rab-email',
@@ -128,11 +133,18 @@ describe('queue registry (Phase D-Q1)', () => {
     expect(bullmqWorkerOptionsOf(name)).toEqual(EXPECTED_WORKER_OPTIONS[name]);
   });
 
-  it('Phase D-Q2: the only Worker-option change is one more crewflow-scan-maintenance slot for ai-stale-turn-sweep', () => {
+  it('Phase D-Q2 + Lane D + decision 29 + idle-quiet E: the only Worker-option changes are on crewflow-scan-maintenance (+ai-stale-turn-sweep, then three retention scans folded into daily-retention) and two on crewflow-scan-reports (staff-document-expiry, report-export)', () => {
     const changed = (Object.keys(PRE_DQ1_WORKER_OPTIONS) as PreDq4bQueueName[]).filter((n) => JSON.stringify(bullmqWorkerOptionsOf(n)) !== JSON.stringify(PRE_DQ1_WORKER_OPTIONS[n]));
     expect(QUEUE_NAMES.filter((n) => !(n in PRE_DQ1_WORKER_OPTIONS))).toEqual(['crewflow-timer-triggers', 'crewflow-audit-events']);
-    expect(changed).toEqual(['crewflow-scan-maintenance']);
-    expect(bullmqWorkerOptionsOf('crewflow-scan-maintenance').concurrency - PRE_DQ1_WORKER_OPTIONS['crewflow-scan-maintenance'].concurrency).toBe(1);
+    // Lane D's staff-document-expiry and decision 29's report-export slots on crewflow-scan-reports are the one other change (4 -> 6).
+    expect(changed).toEqual(['crewflow-scan-reports', 'crewflow-scan-maintenance']);
+    expect(acceptsJobName('crewflow-scan-reports', 'report-export')).toBe(true);
+    // 7 + 1 (ai-stale-turn-sweep) − 3 (token-cleanup, outbox-retention, ai-retention) + 1 (daily-retention) = 6.
+    expect(bullmqWorkerOptionsOf('crewflow-scan-maintenance').concurrency - PRE_DQ1_WORKER_OPTIONS['crewflow-scan-maintenance'].concurrency).toBe(-1);
+    expect(acceptsJobName('crewflow-scan-maintenance', 'daily-retention')).toBe(true);
+    for (const folded of ['token-cleanup', 'outbox-retention', 'ai-retention']) expect(acceptsJobName('crewflow-scan-maintenance', folded)).toBe(false);
+    expect(bullmqWorkerOptionsOf('crewflow-scan-reports').concurrency - PRE_DQ1_WORKER_OPTIONS['crewflow-scan-reports'].concurrency).toBe(2);
+    expect(acceptsJobName('crewflow-scan-reports', 'staff-document-expiry')).toBe(true);
     expect(acceptsJobName('crewflow-scan-maintenance', 'ai-stale-turn-sweep')).toBe(true);
     // A system scan, not a consumer: the sweep never enqueues or accepts an organisation-scoped job.
     expect(QUEUE_SETTINGS['crewflow-scan-maintenance'].tenantScope).toBe('system');
@@ -202,7 +214,7 @@ describe('queue registry (Phase D-Q1)', () => {
     expect(acceptsJobName('rab-ai', 'ai-agent' + '-run')).toBe(false); // EX-3 not approved: never accepted
   });
 
-  it('every scan job name is declared once, on one scan queue (23 scans: 21 pre-D-Q2 + ai-stale-turn-sweep + D-Q4a shift-scan-combined)', () => {
+  it('every scan job name is declared once, on one scan queue (23 scans: 21 pre-D-Q2 + ai-stale-turn-sweep + D-Q4a shift-scan-combined + Lane D staff-document-expiry + decision 29 report-export, with idle-quiet E folding token-cleanup, outbox-retention and ai-retention into daily-retention)', () => {
     const names = SCAN_QUEUE_NAMES.flatMap((q) => [...QUEUE_SETTINGS[q].jobNames]);
     expect(names).toHaveLength(23);
     expect(new Set(names).size).toBe(23);
@@ -311,7 +323,7 @@ describe('queue registry (Phase D-Q1)', () => {
 
       it('is declared as a system-scoped job of the (organisation-scoped) audit queue, with its own scalar keys', () => {
         expect(QUEUE_SETTINGS[AUDIT_EVENT_QUEUE_NAME].jobNames).toEqual(['audit-event-ship', 'audit-preauth-login-failed']);
-        expect(QUEUE_SETTINGS[AUDIT_EVENT_QUEUE_NAME].systemScopedJobs).toEqual({ 'audit-preauth-login-failed': ['v', 'reason', 'provider', 'providerReason', 'email', 'at'] });
+        expect(QUEUE_SETTINGS[AUDIT_EVENT_QUEUE_NAME].systemScopedJobs).toEqual({ 'audit-preauth-login-failed': ['v', 'reason', 'provider', 'providerReason', 'email', 'at', 'loginHistoryId'] });
         expect(QUEUE_SETTINGS[AUDIT_EVENT_QUEUE_NAME].tenantScope).toBe('organisation');
       });
 

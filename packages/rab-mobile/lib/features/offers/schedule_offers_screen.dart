@@ -1,3 +1,4 @@
+import '../../core/widgets/crew_spinner.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../core/models/offer.dart';
@@ -72,8 +73,8 @@ class ScheduleOffersScreen extends StatelessWidget {
             ),
             Expanded(
               child: provider.isLoading
-                  ? const Center(child: CircularProgressIndicator())
-                  : RefreshIndicator(
+                  ? const Center(child: CrewSpinner())
+                  : CrewRefreshIndicator(
                       onRefresh: provider.refresh,
                       child: ListView.builder(
                         physics: const AlwaysScrollableScrollPhysics(),

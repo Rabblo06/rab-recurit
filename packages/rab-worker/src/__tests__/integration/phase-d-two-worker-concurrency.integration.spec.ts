@@ -17,7 +17,6 @@ import { SmtpDriver } from '@rab/server/engine/core-modules/email/drivers/smtp.d
 import { EmailQueueJobData } from '@rab/server/engine/core-modules/email/email-queue.constants';
 import { EmailQueueService } from '@rab/server/engine/core-modules/email/email-queue.service';
 import { EmailService } from '@rab/server/engine/core-modules/email/email.service';
-import { EnvironmentService } from '@rab/server/engine/core-modules/environment/environment.service';
 import { PushSendError } from '@rab/server/engine/core-modules/push/drivers/interfaces/push-driver.interface';
 import { PushDeviceService } from '@rab/server/engine/core-modules/push/push-device.service';
 import { PushQueueJobData } from '@rab/server/engine/core-modules/push/push-queue.constants';
@@ -46,6 +45,8 @@ import type { ReportDocument } from '../../queues/rab-reports/render-pdf.util';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { bookBeforeDeadline } from './helpers/book-before-deadline';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
+import { approvalGrant, enrolTotp } from './helpers/step-up-kit';
+import { AuthCacheRedisClientProvider } from '@rab/server/engine/core-modules/auth/services/auth-cache-redis-client.provider';
 import { integrationTestDatabaseReady } from '@rab/server/database/typeorm/core/integration-test-database-gate';
 import { businessTableOf, siblingTable } from './helpers/hws-fixtures';
 
@@ -414,7 +415,7 @@ describeIfApproved('Phase D two-Worker concurrency and failure (integration — 
     listener.on('notification', () => (heard += 1)); // heard — and deliberately DROPPED (not forwarded to the coordinator)
     await listener.query('LISTEN crewflow_worker_wake');
     try {
-      const eventTenant = new TenantContextService(apiEvent, app.get(SchemaResolverService), app.get(EnvironmentService));
+      const eventTenant = new TenantContextService(apiEvent, app.get(SchemaResolverService));
       const id = await seedRealtimeVia(eventTenant, orgs[0]!);
       const writtenAt = Date.now();
       for (let i = 0; i < 20 && heard === 0; i += 1) await sleep(50);
@@ -478,7 +479,7 @@ describeIfApproved('Phase D two-Worker concurrency and failure (integration — 
       measure('listener-reconnect', connectedAt[1]! - killedAt);
       const [{ pid: newPid }] = await admin.query<[{ pid: number }]>(`SELECT pid FROM pg_stat_activity WHERE application_name = 'crewflow-it-wake-listener' AND datname = current_database()`);
       expect(newPid).not.toBe(pid);
-      const eventTenant = new TenantContextService(apiEvent, app.get(SchemaResolverService), app.get(EnvironmentService));
+      const eventTenant = new TenantContextService(apiEvent, app.get(SchemaResolverService));
       await seedRealtimeVia(eventTenant, orgs[0]!);
       for (let i = 0; i < 40 && !wakes.includes('realtime'); i += 1) await sleep(50);
       expect(wakes).toContain('realtime');
@@ -567,6 +568,7 @@ describeIfApproved('Phase D two-Worker concurrency and failure (integration — 
       pushService: { send, ambiguousDeliverySafeToRetry: false } as unknown as PushService,
       secretEncryption: app.get(SecretEncryptionService),
       pushDeviceService: app.get(PushDeviceService),
+      auditService: app.get(AuditService),
     });
     const job = (id: string) => ({ data: { pushDeliveryId: id, organisationId: o.organisationId }, attemptsMade: 0, opts: { attempts: 5 } }) as unknown as Job<PushQueueJobData>;
 
@@ -691,7 +693,13 @@ describeIfApproved('Phase D two-Worker concurrency and failure (integration — 
     expect((await http().post(`/rest/v1/attendance/report/shift/${shiftId}/staff/${staff.profileId}/attendance-review`).set(auth(tokenM))).status).toBe(200);
     expect((await http().patch(`/rest/v1/attendance/report/shift/${shiftId}/finalise`).set(auth(tokenM))).status).toBe(200);
     const [rec] = await admin.query<[{ id: string }]>(`SELECT id FROM ${siblingTable(await businessTableOf(admin, 'attendance', out.body.id), 'payroll_record')} WHERE attendance_id = $1`, [out.body.id]);
-    expect((await http().post(`/rest/v1/payroll/records/${rec.id}/approve`).set(auth(tokenM))).status).toBe(200);
+    // Owner decision 5 (maker-checker): the manager finalised the timesheet, so a second manager of the workspace approves,
+    // after a fresh step-up of their session.
+    const approver = await factory.createWorkspaceCoManager(org, manager, { label: 'w4-approver' });
+    const approverToken = await factory.login(approver);
+    await enrolTotp(app, approverToken, approver.password);
+    await approvalGrant(app.get(AuthCacheRedisClientProvider), approverToken, approver.userId);
+    expect((await http().post(`/rest/v1/payroll/records/${rec.id}/approve`).set(auth(approverToken))).status).toBe(200);
     return rec.id;
   }
 
@@ -700,6 +708,8 @@ describeIfApproved('Phase D two-Worker concurrency and failure (integration — 
     const seeded = await factory.createOrganisationWithManagers(2, { workspace: true, permissions: 'production', label: 'w4-revoke' });
     const [admin1, target] = seeded.managers as [TestIdentity, TestIdentity];
     const orgAdmin = await factory.createOrgAdmin(seeded.organisation, { permissions: 'all' }); // createOrgAdmin's 'production' set is empty
+    // Owner decision 101 (F3): a workspace-less caller holds the /managers routes only with an explicit manager.manage grant.
+    await factory.grantExplicitOrgAdmin(orgAdmin);
     const adminToken = await factory.login(orgAdmin);
     const targetToken = await factory.login(target);
     expect((await http().get('/rest/v1/auth/me').set(auth(targetToken))).status).toBe(200);

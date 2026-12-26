@@ -1,12 +1,12 @@
 // sql-injection-reviewed-file: SQL definition / check module (database layer). Every interpolation is a code constant of this repository (table, function, role and policy names, numeric limits) or a validated identifier; no request or row data reaches these templates. Reviewed 2026-11-04 (owner-login SQL-injection lint).
 import { Client } from 'pg';
 
-import { WORKSPACE_TABLES } from './workspace-tables';
+import { WORKSPACE_TABLES, WORKSPACE_TEMPLATE_TABLES } from './workspace-tables';
 import { LATEST_WORKSPACE_MODULE_VERSION, WORKSPACE_SCHEMA_MODULES } from './workspace-schema-modules';
 import { expectedWorkspaceIndexCount, KNOWN_WORKSPACE_INDEX_COUNTS } from './v1/server-path-template-archive-search';
 import { expectedWorkspacePolicyCount, KNOWN_WORKSPACE_POLICY_COUNTS } from './v1/server-path-template-venue-team-admin';
 import { pgClientRunner, WorkspaceMigrationRefused, WorkspaceSchemaMigrator } from './workspace-schema-migrator';
-import { workspaceFingerprintMajor } from './v1/expected-fingerprints';
+import { selectWorkspaceFingerprintsForServer, workspaceFingerprintMajor } from './v1/expected-fingerprints';
 import type { WorkspaceUpgradeCommand } from '../../../engine/core-modules/upgrade/upgrade-commands/workspace-upgrade-command';
 import { codeWorkspaceStructureLevel, declaredFingerprint, structuralCommandsThrough } from '../../../engine/core-modules/upgrade/workspace-structure-level';
 
@@ -57,8 +57,8 @@ export const V1_EXPECTED = {
   policies: 39,
 } as const;
 
-/** The 21 business tables (defined in the dependency-free ./workspace-tables leaf; re-exported here for existing callers). */
-export { WORKSPACE_TABLES };
+/** The 23 business tables and the 21 frozen template tables (the dependency-free ./workspace-tables leaf; re-exported for existing callers). */
+export { WORKSPACE_TABLES, WORKSPACE_TEMPLATE_TABLES };
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -108,6 +108,11 @@ export async function provisionWorkspaceSchema(
   if (options.workspaceRegistry && process.env.NODE_ENV !== 'test') {
     throw new WorkspaceSchemaProvisioningError('the workspaceRegistry option is a test seam: only NODE_ENV=test', 'input');
   }
+  // PG17/18 fix: compare against the fingerprints of the server this session is on, whatever process calls this (the Worker's
+  // in-process provisioner never selected one, so on PostgreSQL 17 / 18 every workspace it built failed its fingerprint
+  // check against the PostgreSQL 16 table). Idempotent; an unsupported major, or a process that selected another major,
+  // throws here, before any write (fail closed).
+  await selectWorkspaceFingerprintsForServer(async (sql) => (await client.query(sql)).rows);
 
   // core.worker_resolve_workspace_organisation (WorkerResolveWorkspaceOrganisation1786695000000):
   // a raw `SELECT ... FROM core.manager_workspace` here is unsatisfiable by `crewflow` with no
@@ -227,7 +232,8 @@ async function applyTemplate(client: Client, schemaName: string): Promise<void> 
  * allow NULL workspace_id (legacy shared-core nullability). RLS rejects NULL today, but the schema binding must not depend on RLS alone.
  */
 async function bindWorkspace(client: Client, schemaName: string, workspaceId: string): Promise<void> {
-  for (const table of WORKSPACE_TABLES) {
+  // The frozen template's 21 tables: a table a later structure level adds (level 28+) is bound by that level's own SQL.
+  for (const table of WORKSPACE_TEMPLATE_TABLES) {
     await client.query(
       `ALTER TABLE ${schemaName}.${table} ADD CONSTRAINT ${table}_workspace_bound CHECK (workspace_id IS NOT NULL AND workspace_id = '${workspaceId}'::uuid)`,
     );
@@ -266,7 +272,7 @@ async function verifyStructure(client: Client, schemaName: string, workspaceId: 
   if (await count(`SELECT count(*)::int AS n FROM pg_constraint k JOIN pg_namespace ns ON ns.oid = k.connamespace
                     WHERE ns.nspname = $1 AND k.contype = 'f'`) !== V1_EXPECTED.foreignKeys) fail('foreign key count');
   if (await count(`SELECT count(*)::int AS n FROM pg_constraint k JOIN pg_namespace ns ON ns.oid = k.connamespace
-                    WHERE ns.nspname = $1 AND k.contype = 'c' AND k.conname LIKE '%\\_workspace\\_bound'`) !== WORKSPACE_TABLES.length) fail('workspace CHECK count');
+                    WHERE ns.nspname = $1 AND k.contype = 'c' AND k.conname LIKE '%\\_workspace\\_bound'`) !== WORKSPACE_TEMPLATE_TABLES.length) fail('workspace CHECK count');
   const bound = await client.query<{ def: string }>(
     `SELECT pg_get_constraintdef(k.oid) AS def FROM pg_constraint k JOIN pg_namespace ns ON ns.oid = k.connamespace
       WHERE ns.nspname = $1 AND k.contype = 'c' AND k.conname LIKE '%\\_workspace\\_bound'`,

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import Redis from 'ioredis';
 
+import { testRedisAdminUrl } from '../../../__tests__/integration/helpers/test-redis';
 import { AuthCacheRedisClientProvider } from '../auth/services/auth-cache-redis-client.provider';
 import { EnvironmentService } from '../environment/environment.service';
 import { CoreEntityCacheService } from './core-entity-cache.service';
@@ -117,6 +118,9 @@ describeIfRedis('MetadataL1CacheService (real Redis)', () => {
     writeFileSync(
       script,
       `const Redis = require(${JSON.stringify(require.resolve('ioredis'))});
+       // As jest-setup.ts does in this process: in ci-worker restricted-redis-acl the test's own raw clients skip
+       // CLIENT SETINFO (the restricted crewflow user is refused it); the application's clients are held to it elsewhere.
+       if (process.env.CREWFLOW_TEST_REDIS_RESTRICTED_ACL === 'true') Redis.defaultOptions.disableClientInfo = true;
        const [url, channel] = process.argv.slice(2);
        const sub = new Redis(url); const pub = new Redis(url);
        sub.on('message', (_c, raw) => { process.send({ got: JSON.parse(raw) }); });
@@ -148,7 +152,10 @@ describeIfRedis('MetadataL1CacheService (real Redis)', () => {
     await waitFor(() => l1.isLive());
     l1.set(l1.ticket('workspace_schema_resolution', 'ws-k'), { schemaName: 'k', schemaVersion: 1 });
     const clearsBefore = l1.stats().resubscribeClears;
-    const admin = new Redis(REDIS_URL!);
+    // The server drops the subscription (CLIENT KILL TYPE pubsub). The app user may not run CLIENT KILL; in ci-worker's
+    // restricted-redis-acl job this goes through TEST_REDIS_ADMIN_URL, the CI-only citest user (owner decision 2026-12-22,
+    // H3 (b)); everywhere else TEST_REDIS_ADMIN_URL is unset and it is this suite's own Redis, as before.
+    const admin = new Redis(process.env.TEST_REDIS_ADMIN_URL ? testRedisAdminUrl() : REDIS_URL!);
     try {
       await admin.client('KILL', 'TYPE', 'pubsub');
       // Deaf: must not serve (an invalidation published now would be lost).

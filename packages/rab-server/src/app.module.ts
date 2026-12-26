@@ -10,6 +10,8 @@ import { EmailModule } from './engine/core-modules/email/email.module';
 import { PushModule } from './engine/core-modules/push/push.module';
 import { TimerTriggerModule } from './engine/core-modules/timer-trigger/timer-trigger.module';
 import { ShiftStatementWakeModule } from './engine/core-modules/statement-wake/shift-statement-wake.module';
+import { BusinessScanWakeModule } from './engine/worker-shared/business-scan-wake.module';
+import { OutboxDispatchWakeModule } from './engine/worker-shared/dispatch-wake/outbox-dispatch-wake.module';
 import { PushHttpModule } from './engine/core-modules/push/push-http.module';
 import { EnvironmentModule } from './engine/core-modules/environment/environment.module';
 import { ExceptionHandlerModule } from './engine/core-modules/exception-handler/exception-handler.module';
@@ -34,16 +36,19 @@ import { DashboardModule } from './modules/dashboard/dashboard.module';
 import { NavigationModule } from './modules/navigation/navigation.module';
 import { IdentityModule } from './modules/identity/identity.module';
 import { MemberAccessModule } from './modules/identity/member-access/member-access.module';
+import { PlatformAdminBootstrapModule } from './modules/identity/platform-admin-bootstrap/platform-admin-bootstrap.module';
 import { ManagerModule } from './modules/manager/manager.module';
 import { MembershipModule } from './modules/membership/membership.module';
 import { ManagerWorkspaceModule } from './modules/manager-workspace/manager-workspace.module';
 import { NotificationModule } from './modules/notification/notification.module';
 import { OfferModule } from './modules/offer/offer.module';
 import { PayrollModule } from './modules/payroll/payroll.module';
+import { ReportsModule } from './modules/reports/reports.module';
 import { SchedulingModule } from './modules/scheduling/scheduling.module';
 import { SearchModule } from './modules/search/search.module';
 import { TimelineModule } from './modules/timeline/timeline.module';
 import { StaffModule } from './modules/staff/staff.module';
+import { StaffDocumentModule } from './modules/staff/staff-document.module';
 import { VenueModule } from './modules/venue/venue.module';
 import { AiModule } from './modules/ai/ai.module';
 import { UuidPathParamsInterceptor } from './engine/interceptors/uuid-path-params.interceptor';
@@ -70,6 +75,9 @@ import { UuidPathParamsInterceptor } from './engine/interceptors/uuid-path-param
     TimerTriggerModule,
     // Phase X J1b: pay-statement dispatcher wake after a payroll approval commits (bullmq mode only; writes nothing).
     ShiftStatementWakeModule,
+    // Idle-quiet B2: wakes the business scans after a committed write (no Redis connection with planning off).
+    BusinessScanWakeModule,
+    OutboxDispatchWakeModule,
     PushHttpModule,
     UserDeletionModule,
     AuthModule,
@@ -78,7 +86,11 @@ import { UuidPathParamsInterceptor } from './engine/interceptors/uuid-path-param
     LoginHandoffModule,
     IdentityModule,
     MemberAccessModule,
+    // First platform administrator at boot from BOOTSTRAP_ADMIN_EMAIL (the bootstrap-admin command's own code path; one
+    // attempt per start, fail closed without a crash loop). API only: CommandModule and WorkerModule never import it.
+    PlatformAdminBootstrapModule,
     StaffModule,
+    StaffDocumentModule,
     ManagerModule,
     MembershipModule,
     ManagerWorkspaceModule,
@@ -88,6 +100,7 @@ import { UuidPathParamsInterceptor } from './engine/interceptors/uuid-path-param
     OfferModule,
     AttendanceModule,
     PayrollModule,
+    ReportsModule,
     DashboardModule,
     NavigationModule,
     SearchModule,

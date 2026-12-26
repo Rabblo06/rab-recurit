@@ -6,6 +6,7 @@ import { DataSource, EntityManager } from 'typeorm';
 
 import { ApplicationTarget } from '@rab/server/engine/core-modules/auth/application-access';
 import { PasswordHashingService } from '@rab/server/engine/core-modules/auth/services/password-hashing.service';
+import { AuthContext } from '@rab/server/engine/core-modules/tenant/auth-context.interface';
 import { businessTables } from '@rab/server/engine/core-modules/tenant/business-tables';
 import { TenantContextService } from '@rab/server/engine/core-modules/tenant/tenant-context.service';
 import { Organisation, Permission, Role, RolePermission, User, UserRole } from '@rab/server/modules/identity/entities/index';
@@ -73,6 +74,9 @@ export class TestSetupError extends Error {
     this.name = 'TestSetupError';
   }
 }
+
+/** AuthContext with a non-null organisationId: what fixture contexts always carry, and what a spec's `withContext` binds. */
+export type OrgBoundContext = AuthContext & { organisationId: string };
 
 export type TestIdentityKind = 'internal_manager' | 'ceo' | 'venue_manager' | 'staff' | 'org_admin';
 
@@ -290,6 +294,45 @@ export class TestIdentityFactory {
     };
   }
 
+  /**
+   * Owner decision 5 (payroll maker-checker): a SECOND Internal Manager (canonical `manager` role, `internal` profile) inside an
+   * EXISTING workspace — the other payroll person who approves what `owner` prepared. Same role, profile and membership rows
+   * as createInternalManager, but no workspace of its own.
+   */
+  async createWorkspaceCoManager(org: OrgRef, owner: Pick<TestIdentity, 'workspaceId'>, opts: { permissions?: PermissionSpec; label?: string } = {}): Promise<TestIdentity> {
+    const def = ROLE_DEFS[ManagerType.INTERNAL]!;
+    const workspaceId = owner.workspaceId;
+    if (!workspaceId) throw new TestSetupError('createWorkspaceCoManager needs an owner with a workspace.');
+    const email = `${opts.label ?? 'comgr'}-${randomUUID()}@example.test`;
+    let userId!: string;
+    let profileId!: string;
+    await this.infra.tenantContext.runInTenantContext(bootstrapContext(org.id), async (m) => {
+      const role = await this.provisionRole(m, org.id, def.key, def.name, this.resolvePermissions(opts.permissions, def.permissions));
+      userId = await this.insertUser(m, org.id, email, 'Second', 'Approver', UserStatus.ACTIVE);
+      await m.insert(UserRole, { userId, roleId: role.id, organisationId: org.id });
+      await m.query(`SELECT set_config('rab.user_id', $1, true), set_config('rab.workspace_id', $2, true)`, [userId, workspaceId]);
+      const profile = await m.query(`INSERT INTO core.manager_profile (organisation_id, user_id, type, workspace_id) VALUES ($1, $2, $3, $4) RETURNING id`, [
+        org.id,
+        userId,
+        ManagerType.INTERNAL,
+        workspaceId,
+      ]);
+      profileId = profile[0].id as string;
+      await insertMembership(m, org.id, userId, workspaceId);
+    });
+    return {
+      kind: 'internal_manager',
+      organisationId: org.id,
+      userId,
+      email,
+      password: this.password,
+      roleKey: def.key,
+      workspaceId,
+      profileId,
+      defaultApplication: 'manager_web',
+    };
+  }
+
   /** N Internal Managers in ONE organisation sharing the canonical `manager` role; the first optionally a platform admin (what most abuse suites need for admin-only endpoints). */
   async createOrganisationWithManagers(
     count: number,
@@ -328,6 +371,18 @@ export class TestIdentityFactory {
   }
 
   /** Written via `rab_owner`: `platform_admin`'s write policy needs an ACTING admin, impossible for a first grant — same as the real bootstrap CLI. */
+  /**
+   * Owner decision 101: an EXPLICIT per-user `grant` of `manager.manage`, what a workspace-less caller (an org admin, a CEO
+   * with no workspace) needs for the organisation-admin routes (the same as rab-server's helper of this name).
+   */
+  async grantExplicitOrgAdmin(identity: Pick<TestIdentity, 'userId' | 'organisationId'>): Promise<void> {
+    await this.infra.adminDataSource.manager.query(
+      `INSERT INTO core.user_permission_override (user_id, permission_id, organisation_id, effect)
+       SELECT $1, id, $2, 'grant' FROM core.permission WHERE key = 'manager.manage'`,
+      [identity.userId, identity.organisationId],
+    );
+  }
+
   async grantPlatformAdmin(userId: string): Promise<void> {
     await this.infra.adminDataSource.manager.query(`INSERT INTO core.platform_admin (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING`, [userId]);
   }

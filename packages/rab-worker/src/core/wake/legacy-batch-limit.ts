@@ -14,21 +14,26 @@ import { AsyncLocalStorage } from 'node:async_hooks';
  */
 interface LegacyBatchLimitCapture {
   reached: number;
+  /**
+   * Idle-quiet B1: the enclosing capture, if any. The bullmq scan processor captures every outbox run (a full batch → wake
+   * the dispatcher again at once); in global mode the coordinator's own capture sits inside it. A signal counts for EVERY
+   * enclosing capture, so neither steals it from the other.
+   */
+  parent: LegacyBatchLimitCapture | undefined;
 }
 
 const capture = new AsyncLocalStorage<LegacyBatchLimitCapture>();
 
 /** Called by a per_scope cycle when one scope's claim / discovery returned a full batch. No-op outside a capture. */
 export function noteLegacyBatchLimitReached(): void {
-  const current = capture.getStore();
-  if (current) current.reached += 1;
+  for (let current = capture.getStore(); current; current = current.parent) current.reached += 1;
 }
 
 /** Runs one legacy sweep and reports how many scopes reached their batch limit during it. A throw propagates unchanged. */
 export async function captureLegacyBatchLimit<T>(
   sweep: () => Promise<T>,
 ): Promise<{ value: T; scopesAtLimit: number }> {
-  const store: LegacyBatchLimitCapture = { reached: 0 };
+  const store: LegacyBatchLimitCapture = { reached: 0, parent: capture.getStore() };
   const value = await capture.run(store, sweep);
   return { value, scopesAtLimit: store.reached };
 }

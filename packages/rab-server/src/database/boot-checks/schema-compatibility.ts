@@ -3,8 +3,9 @@
  *
  *   API / Worker jobs / CLI   database-boot-gates.ts gate 7 (via assertNoPendingMigrations) and the API prestart
  *                             (scripts/check-pending-migrations.ts)
- *   In-process provisioner    rab-worker workspace-provisioning.loops.ts (before every provisioning cycle; the separate
- *                             provisioner process was removed in X5.1)
+ *   (In-process provisioner   removed in Part C4: workspace schemas are built only on the server, whose
+ *                             core.provision_workspace body gate 7 checks; its 'provisioner' rules were removed with the
+ *                             process role, one-URL plan Stream 2)
  *   rab-migrate               scripts/migrate/locked-migration-runner.ts (ledger, before applying) and
  *                             scripts/migrate/deploy-post-checks.ts (provision function + READY workspaces, after applying)
  *
@@ -18,7 +19,7 @@
  *   function    `core.provision_workspace(uuid)`'s app_version literal (pg_proc.prosrc) through the frozen map in
  *               workspace-schema/provision-function-versions.ts, vs LATEST_WORKSPACE_MODULE_VERSION   (d1 unknown,
  *               d2 behind, d3 ahead)
- *   workspaces  READY workspaces' `module_version` vs LATEST (provisioner and rab-migrate only; the API/Worker check
+ *   workspaces  READY workspaces' `module_version` vs LATEST (rab-migrate only; the API/Worker check
  *               the module version per request in SchemaResolverService instead)   (c1 behind, c2 ahead)
  *
  * The policy per process is the table below (POLICIES). Principle: refuse whatever can corrupt data, attest a wrong
@@ -29,7 +30,7 @@ import { RETIRED_MIGRATIONS } from '../typeorm/core/retired-migrations';
 import { describeProvisionFunctionState, ProvisionFunctionState, readProvisionFunctionState } from '../typeorm/workspace-schema/provision-function-versions';
 import { codeWorkspaceStructureLevel } from '../../engine/core-modules/upgrade/workspace-structure-level';
 
-export type CompatibilityProcess = 'api' | 'worker' | 'cli' | 'provisioner' | 'migrate-apply' | 'migrate-check';
+export type CompatibilityProcess = 'api' | 'worker' | 'cli' | 'migrate-apply' | 'migrate-check';
 /** 'refuse-in-production': refuse when the process is production, warn otherwise. */
 export type Verdict = 'refuse' | 'warn' | 'ignore' | 'refuse-in-production';
 
@@ -84,18 +85,6 @@ export const POLICIES: Readonly<Record<CompatibilityProcess, CompatibilityPolicy
     workspaceBehind: 'ignore',
     workspaceAhead: 'ignore',
   },
-  // The TypeScript provisioner builds schemas at ITS OWN LATEST: on a database at a newer level it would create a mixed
-  // fleet its verifier cannot check, so every "ahead" refuses. Behind workspaces are the migrator's job, not a refusal.
-  provisioner: {
-    pending: 'refuse',
-    ledgerAhead: 'refuse',
-    ledgerInterleaved: 'refuse',
-    functionUnknown: 'refuse',
-    functionBehind: 'refuse',
-    functionAhead: 'refuse',
-    workspaceBehind: 'ignore',
-    workspaceAhead: 'refuse',
-  },
   // deploy-prepare without approval: reports; an older image must still be able to look at a newer ledger.
   'migrate-check': {
     pending: 'ignore',
@@ -137,6 +126,12 @@ export class SchemaCompatibilityError extends Error {
     readonly gate: 'pending-migrations' | 'schema-compatibility',
     readonly findings: readonly CompatibilityFinding[],
     message: string,
+    /**
+     * Set ONLY by readLedgerNames when `core.migrations` could not be read: that read's SQLSTATE ('no-sqlstate' when the
+     * error carried none). The Worker's bounded empty-database wait (rab-worker schema-wait.ts, BUG-020) looks only at
+     * '42P01' here, and then still classifies the database before it waits; every other value stays a refusal.
+     */
+    readonly ledgerSqlState?: string,
   ) {
     super(message);
     this.name = 'SchemaCompatibilityError';
@@ -307,7 +302,7 @@ export async function readLedgerNames(query: CompatibilityQuery, label: string):
     return rows.map((r) => r.name);
   } catch (error) {
     const code = (error as { code?: string })?.code ?? 'no-sqlstate';
-    throw new SchemaCompatibilityError('pending-migrations', [], `Refusing to start the ${label}: the migration ledger could not be read (SQLSTATE ${code}).`);
+    throw new SchemaCompatibilityError('pending-migrations', [], `Refusing to start the ${label}: the migration ledger could not be read (SQLSTATE ${code}).`, code);
   }
 }
 
@@ -386,4 +381,35 @@ export async function checkSchemaCompatibility(query: CompatibilityQuery, option
   );
   assertSchemaCompatible(assessment, options.label);
   return assessment;
+}
+
+// ------------------------------------------------------------------------------------------------ cheap re-check (idle-quiet G)
+
+/**
+ * Idle-quiet G: a FINGERPRINT of exactly the two facts `checkSchemaCompatibility` reads for a caller that does not scan
+ * workspaces (the in-process provisioner): the set of ledger names in `core.migrations` and the body of
+ * `core.provision_workspace(uuid)`. Both are hashed SERVER-SIDE, so one row of about 150 bytes crosses the wire instead of
+ * every ledger name (295 rows) and the 165 KB function body. The verdict of the full check is a pure function of those two
+ * facts plus code constants, so an unchanged fingerprint means an unchanged verdict; any change (a migration added, removed
+ * or renamed, any byte of the function body) changes the fingerprint and the caller runs the full check again.
+ *
+ * It never decides compatibility on its own: it only says "nothing changed since the full check whose verdict is cached"
+ * (its one caller, rab-worker provisioning-compatibility-cache.ts, was removed with the Worker provisioning cycle in Part
+ * C4; the read stays, unchanged and tested, for a future cached re-check). sha256 (pg_catalog, PostgreSQL 11+), not md5, so a FIPS-mode server
+ * that disables md5() does not break it. Ordered by name with the "C" collation, so the aggregate never depends on the
+ * database's locale, and joined with a newline (security review of #388, I2): a ledger name never contains one (they are
+ * TypeORM class names), so two different name sets can never aggregate to the same text, which a ',' separator could
+ * not promise. A missing function hashes to NULL ("missing" below), a distinct value.
+ */
+export const SCHEMA_COMPATIBILITY_FINGERPRINT_SQL =
+  `SELECT (SELECT pg_catalog.count(*) FROM core.migrations)::int AS "migrationCount", ` +
+  `(SELECT pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(pg_catalog.string_agg(m.name, E'\\n' ORDER BY m.name COLLATE "C"), 'UTF8')), 'hex') FROM core.migrations m) AS "migrationsSha256", ` +
+  `(SELECT pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(p.prosrc, 'UTF8')), 'hex') FROM pg_catalog.pg_proc p WHERE p.oid = pg_catalog.to_regprocedure('core.provision_workspace(uuid)')) AS "provisionFunctionSha256"`;
+
+/** The fingerprint as one comparable string: `<ledger count>:<ledger sha256 | empty>:<function sha256 | missing>`. Throws on a read failure. */
+export async function readSchemaCompatibilityFingerprint(query: CompatibilityQuery): Promise<string> {
+  const rows = (await query(SCHEMA_COMPATIBILITY_FINGERPRINT_SQL)) as Array<{ migrationCount: number | string | null; migrationsSha256: string | null; provisionFunctionSha256: string | null }>;
+  const row = rows[0];
+  if (!row) throw new Error('schema compatibility fingerprint: no row returned');
+  return `${Number(row.migrationCount ?? 0)}:${row.migrationsSha256 ?? 'empty'}:${row.provisionFunctionSha256 ?? 'missing'}`;
 }

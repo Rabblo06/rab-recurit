@@ -23,12 +23,14 @@ import { OFFICIAL_CALENDAR_2026 } from '@rab/server/modules/payroll/constants/of
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { bookBeforeDeadline } from './helpers/book-before-deadline';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
+import { approvalGrant, enrolTotp } from './helpers/step-up-kit';
+import { AuthCacheRedisClientProvider } from '@rab/server/engine/core-modules/auth/services/auth-cache-redis-client.provider';
 import { integrationTestDatabaseReady } from '@rab/server/database/typeorm/core/integration-test-database-gate';
 import { businessTable } from './helpers/hws-fixtures';
 
 /**
  * Approved Shift Statement on payroll approval (PayStatement1786719000000 + ApprovedShiftStatement1786719100000).
- * Real HTTP + real Postgres/RLS + the real dispatcher/consumer functions and the renderer PDF_RENDERER selects. The BullMQ hop is
+ * Real HTTP + real Postgres/RLS + the real dispatcher/consumer functions and the native renderer. The BullMQ hop is
  * represented by the `publish` callback (the production one is `queue.add`), so "Redis down" is a publish that throws.
  */
 const RUN = integrationTestDatabaseReady();
@@ -55,6 +57,11 @@ describeIfDb('approved shift statement pipeline (integration)', () => {
   let b: TestIdentity;
   let staff: TestIdentity[];
   let tokens: { a: string; b: string; vm: string; staff: string[] };
+  // Owner decision 5 (maker-checker): A finalises the timesheets; a second manager of A's workspace approves, after a fresh step-up.
+  let approver: TestIdentity;
+  let approverTok: string;
+  /** A single-use, action-bound approval proof for the approver's session (decision 5; the approver is enrolled in beforeAll). */
+  const approverToken = async (): Promise<string> => approvalGrant(app.get(AuthCacheRedisClientProvider), approverTok, approver.userId);
   let venueId: string;
   let jobRoleId: string;
 
@@ -87,6 +94,9 @@ describeIfDb('approved shift statement pipeline (integration)', () => {
     const role = await http().post('/rest/v1/job-roles').set(auth(tokenA)).send({ name: `Role-${randomUUID()}`, defaultRatePence: 1337 });
     jobRoleId = role.body.id;
     const vm = await factory.createVenueManager(seeded.organisation, { owner: a, venueIds: [venueId], label: 'paystmt-vm' });
+    approver = await factory.createWorkspaceCoManager(seeded.organisation, a, { label: 'paystmt-approver' });
+    approverTok = await factory.login(approver);
+    await enrolTotp(app, approverTok, approver.password);
     const staffTokens: string[] = [];
     for (const s of staff) staffTokens.push(await factory.login(s));
     tokens = { a: tokenA, b: await factory.login(b), vm: await factory.login(vm), staff: staffTokens };
@@ -150,7 +160,7 @@ describeIfDb('approved shift statement pipeline (integration)', () => {
     const [rec] = await adminDataSource.query(`SELECT id FROM ${businessTable(a.workspaceId!, 'payroll_record')} WHERE attendance_id = $1`, [out.body.id]);
     attendanceOf[rec.id] = out.body.id;
     if (!approve) return rec.id as string;
-    const approved = await http().post(`/rest/v1/payroll/records/${rec.id}/approve`).set(auth(tokens.a));
+    const approved = await http().post(`/rest/v1/payroll/records/${rec.id}/approve`).set(auth(await approverToken()));
     expect(approved.status).toBe(200);
     expect(approved.body.statement.state).toBe('processing');
     return rec.id as string;
@@ -167,7 +177,7 @@ describeIfDb('approved shift statement pipeline (integration)', () => {
   const dispatch = (pub: (d: ShiftStatementJobData) => Promise<void> = publish) =>
     runShiftStatementDispatchCycle(adminDataSource, tenantContext, pub, { organisationId: orgId });
   // The seam receives the data-in document (D1). `lastHtml` is the Chromium template for that document, printed from the
-  // SAME view-model builder the native layout uses, so the content assertions below hold in both PDF_RENDERER modes.
+  // SAME view-model builder the native layout uses, so the content assertions below hold for the native layout.
   const deps = (render?: (doc: ReportDocument) => Promise<Buffer>) => ({ tenantContext, files, notifications, audit,
     render: render ?? (async (doc: ReportDocument) => { lastHtml = reportHtmlFor(doc); return renderReportPdf(doc); }) });
   const expireLease = (id: string) => adminDataSource.query(
@@ -217,6 +227,12 @@ describeIfDb('approved shift statement pipeline (integration)', () => {
     expect(lastHtml).toContain('Adolphus Recruitment');
     expect(lastHtml).toMatch(/Verified payable hours/);
     expect(lastHtml).not.toMatch(/payslip<\/|Net pay/i);
+    // Owner decision 4, fail-safe default (review fix 3): with no holiday-pay setting stored the approval froze a zero
+    // "provider" line, so the Worker prints NO holiday line (the itemised line itself is covered by the view-model spec).
+    const [hp] = await adminDataSource.query(`SELECT mode, rate_bps, holiday_pay_pence FROM core.payroll_record_holiday_pay WHERE payroll_record_id = $1`, [recordId]);
+    expect(hp).toEqual({ mode: 'provider', rate_bps: null, holiday_pay_pence: '0' });
+    expect(lastHtml).not.toContain('Rolled-up holiday pay');
+    expect(lastHtml).toContain('Approved gross');
   });
 
   it('retries and duplicate deliveries are idempotent: no second file, notification or audit', async () => {

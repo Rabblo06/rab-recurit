@@ -254,3 +254,36 @@ export class ClockInTooEarlyAbsoluteException extends UnprocessableEntityExcepti
     });
   }
 }
+
+/**
+ * ATT-GUARD (#368 review): the database's staff punch guard refused a staff stamp more than ±120 s from the statement's server
+ * time (23514 `attendance_staff_punch_window`). The service stamps server time itself, so this means a stalled request; the
+ * client retries. Never a 500.
+ */
+export class AttendancePunchWindowException extends ConflictException {
+  constructor() {
+    super({ statusCode: 409, code: 'ATTENDANCE_PUNCH_WINDOW', message: 'That punch took too long to reach the server. Please try again.' });
+  }
+}
+
+/**
+ * ATT-GUARD (#368 review): the database's attendance guard refused the write (42501, a message starting `attendance: `). Every
+ * service path checks the same rules first, so reaching this is a bug or a race; it is reported as a conflict, never a 500,
+ * and it does not say whether the row exists.
+ */
+export class AttendanceWriteRefusedException extends ConflictException {
+  constructor() {
+    super({ statusCode: 409, code: 'ATTENDANCE_WRITE_REFUSED', message: 'This attendance change is not allowed.' });
+  }
+}
+
+/**
+ * ATT-GUARD (#368 review, owner trade-off: a manager never reviews their own hours, as payroll_record_update's notOwnHours):
+ * a manager who is also the staff member on a seat cannot correct, record, punch on behalf of, or finalise their own
+ * attendance. Another manager does it. The database refuses the same write (core.attendance_staff_punch_guard).
+ */
+export class OwnAttendanceReviewException extends ConflictException {
+  constructor(message = 'Another manager must review your own attendance.') {
+    super({ statusCode: 409, code: 'OWN_ATTENDANCE_REVIEW', message });
+  }
+}

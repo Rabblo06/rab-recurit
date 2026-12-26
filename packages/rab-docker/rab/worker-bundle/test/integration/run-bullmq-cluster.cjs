@@ -114,6 +114,10 @@ function startReplica(name, mode, extraEnv = {}) {
     STORAGE_DRIVER: 'LOCAL', STORAGE_LOCAL_ROOT: path.join(OUT, 'storage'), STORAGE_KEY_PREFIX: 'bqtest',
     APP_URL: 'http://127.0.0.1:5173', ACCOUNTS_URL: 'http://127.0.0.1:5173', CORS_ORIGINS: 'http://127.0.0.1:5173',
     WORKER_SCHEDULER: mode, WORKER_SCHEDULER_RECONCILE_SECONDS: '10', WORKER_SHUTDOWN_TIMEOUT_MS: '15000',
+    // Idle-quiet B1 made these outbox dispatchers' default a 300 s safety sweep; C2 measures the scheduler's tick
+    // distribution, so it keeps the cadence it was written for.
+    WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: '2', WORKER_PUSH_DISPATCH_INTERVAL_SECONDS: '2',
+    WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS: '2', WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS: '5',
     TS_NODE_PROJECT: 'packages/rab-worker/tsconfig.app.json', TS_NODE_TRANSPILE_ONLY: 'true',
     ...extraEnv,
   };

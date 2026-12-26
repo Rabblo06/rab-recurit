@@ -82,54 +82,35 @@ Future<bool> confirmAvailabilityConflict(
   BuildContext context,
   AvailabilityConflict conflict,
 ) async {
-  final single = conflict.totalRecipients == 1 && conflict.entries.length == 1
-      ? conflict.entries.first
-      : null;
   final result = await showScheduleSheet<bool>(
     context: context,
+    backgroundColor: Theme.of(context).colorScheme.surface,
+    animationStyle: MediaQuery.disableAnimationsOf(context)
+        ? AnimationStyle.noAnimation
+        : null,
     builder: (sheet) => Column(
       key: const ValueKey('availability-conflict-sheet'),
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        const Text(
-          'Staff availability warning',
+        Text(
+          'Check staff availability',
           style: TextStyle(
             fontSize: 20,
             fontWeight: FontWeight.w700,
-            color: _navy,
+            color: Theme.of(context).colorScheme.onSurface,
           ),
         ),
         const SizedBox(height: ScheduleTokens.sheetTextGap),
-        if (single != null) ...[
-          Text(
-            '${single.staffName} has marked themselves as unavailable on ${formatWeekdayList(single.weekdays.toSet())}.',
-          ),
-          const SizedBox(height: 6),
-          Text('Available days: ${formatWeekdayList(single.availableDays)}.'),
-        ] else ...[
-          Text(
-            '${conflict.entries.length} of ${conflict.totalRecipients} selected Staff have availability conflicts.',
-            style: const TextStyle(fontWeight: FontWeight.w600, color: _navy),
-          ),
-          const SizedBox(height: 8),
-          for (final e in conflict.entries)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 8),
-              child: Text(
-                '${e.staffName} — unavailable on ${formatWeekdayList(e.weekdays.toSet())} (${e.dates.join(', ')}). Available days: ${formatWeekdayList(e.availableDays)}.',
-              ),
+        const Icon(Icons.warning_amber_rounded, color: Colors.amber, size: 32),
+        for (final entry in conflict.entries)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Text(
+              '${entry.staffName} has marked themselves unavailable for this shift.',
             ),
-          if (conflict.unknownCount > 0)
-            Text(
-              '${conflict.unknownCount} selected ${conflict.unknownCount == 1 ? 'person has' : 'people have'} not provided availability — that is not treated as unavailable.',
-              style: const TextStyle(fontStyle: FontStyle.italic),
-            ),
-        ],
-        const SizedBox(height: 6),
-        const Text(
-          'You can cancel or choose to submit the request anyway. A manager still has to approve it.',
-        ),
+          ),
+        const Text('A manager still needs to approve this request.'),
         const SizedBox(height: 20),
         Row(
           children: [
@@ -148,7 +129,7 @@ Future<bool> confirmAvailabilityConflict(
                   minimumSize: const Size(0, 48),
                 ),
                 onPressed: () => Navigator.pop(sheet, true),
-                child: const Text('Submit anyway'),
+                child: const Text('Confirm anyway'),
               ),
             ),
           ],

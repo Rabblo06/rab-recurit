@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../core/models/offer.dart';
+import '../../core/polling/resume_gate.dart';
 import '../../core/theme/schedule_tokens.dart';
 import '../../core/theme/shift_visual_style.dart';
 import 'offers_provider.dart';
@@ -28,6 +29,10 @@ class _ShiftStatusControlState extends State<ShiftStatusControl>
     with WidgetsBindingObserver {
   Timer? _tick;
   DateTime? _requestedBoundary;
+
+  /// Audit F3: reload on resume only after real backgrounding, never after a
+  /// system dialog or the notification shade (`inactive` only).
+  final _resume = ResumeGate();
   @override
   void initState() {
     super.initState();
@@ -56,8 +61,13 @@ class _ShiftStatusControlState extends State<ShiftStatusControl>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     // Shares AppShell's resume reload when both fire for the same resume.
-    if (state == AppLifecycleState.resumed) {
-      context.read<OffersProvider>().load(silent: true, joinInFlight: true);
+    // Automatic, so marked background (owner I1).
+    if (_resume.shouldRefresh(state)) {
+      context.read<OffersProvider>().load(
+        silent: true,
+        joinInFlight: true,
+        background: resumeRefreshIsBackground,
+      );
     }
   }
 
@@ -72,6 +82,8 @@ class _ShiftStatusControlState extends State<ShiftStatusControl>
   Widget build(BuildContext context) {
     final provider = context.watch<OffersProvider>();
     final p = widget.offer.presentation;
+    // "Complete" only for a worked shift (StaffShiftPresentation.workedAndClosed).
+    final workedAndClosed = p?.workedAndClosed == true;
     // An acceptance still waiting for a manager reads as exactly that (the
     // projection's generic 'pending' covers open offers too).
     var label = widget.offer.isAwaitingManagerConfirmation
@@ -91,7 +103,9 @@ class _ShiftStatusControlState extends State<ShiftStatusControl>
       'live' || 'pending' => Icons.schedule,
       'clockedOut' => Icons.logout,
       'complete' => Icons.check_circle_outline,
-      'expired' || 'ended' => Icons.history,
+      'expired' when workedAndClosed => Icons.check_circle_outline,
+      'expired' => Icons.history,
+      'ended' => Icons.history,
       _ => Icons.work_outline,
     };
     return Semantics(

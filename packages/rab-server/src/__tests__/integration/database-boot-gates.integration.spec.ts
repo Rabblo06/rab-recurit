@@ -3,6 +3,7 @@ import { Client } from 'pg';
 import { DataSourceOptions, MigrationInterface } from 'typeorm';
 
 import { BootGateReport, DatabaseBootGateError, runDatabaseBootGates, RunBootGatesOptions } from '../../database/boot-checks/database-boot-gates';
+import { AUDIT_LOG_TRIGGER_SQL } from '../../database/typeorm/core/audit-ship-outbox-sql';
 import { coreDataSourceOptions } from '../../database/typeorm/core/core.datasource';
 import { assertDbTarget, DbTargetError } from '../../database/typeorm/core/database-target';
 import { assertRuntimeDatabaseIdentity, RuntimeDbError } from '../../database/typeorm/core/runtime-database-guard';
@@ -112,6 +113,29 @@ describe('database boot gates (integration, migrations-only test database)', () 
     const withRole = new URL(adminUrl);
     withRole.searchParams.set('options', '-c role=crewflow_app');
     await refusedAt(runDatabaseBootGates('api', options(withRole.toString())), 'connect', /sets "options"/);
+  });
+
+  // #432 SQL-REVIEW §85.9a item 2 (owner addition, 2026-12-20): the audit-ship trigger gate compares each enqueue trigger's
+  // full definition, so a trigger re-created with another WHEN refuses startup. The broken trigger has to be COMMITTED (the
+  // gate reads on its own connection); `finally` always puts the reviewed trigger back before anything else runs.
+  it('#432 audit-ship triggers: an audit_log enqueue trigger re-created with WHEN (false) refuses startup; re-created as reviewed, startup passes', async () => {
+    const admin = new Client({ connectionString: adminUrl });
+    await admin.connect();
+    const replaceTrigger = async (createSql: string) => {
+      await admin.query('BEGIN');
+      await admin.query('DROP TRIGGER IF EXISTS audit_log_ship_enqueue ON core.audit_log');
+      await admin.query(createSql);
+      await admin.query('COMMIT');
+    };
+    try {
+      await replaceTrigger('CREATE TRIGGER audit_log_ship_enqueue AFTER INSERT ON core.audit_log FOR EACH ROW WHEN (false) EXECUTE FUNCTION core.audit_ship_enqueue_audit_row()');
+      await refusedAt(runDatabaseBootGates('api', options(appUrl)), 'audit-ship-triggers', /audit_log_ship_enqueue:O:5:core\.audit_ship_enqueue_audit_row:def=/);
+    } finally {
+      await admin.query('ROLLBACK').catch(() => undefined); // a failed step above leaves no open transaction behind
+      await replaceTrigger(AUDIT_LOG_TRIGGER_SQL);
+      await admin.end();
+    }
+    await expect(runDatabaseBootGates('api', options(appUrl))).resolves.toMatchObject({ role: 'crewflow_owner' });
   });
 
   // OWNER-DB-ULTIMATE Part B3: the C3 relaxation is retired. Any pending migration refuses the API AND the Worker, in order or

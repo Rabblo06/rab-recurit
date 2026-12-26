@@ -17,11 +17,23 @@ import {
   SUPPORTED_FINGERPRINT_MAJORS,
   UnsupportedPostgresVersionError,
   workspaceFingerprintMajor,
+  workspaceFingerprintMajorSelected,
+  WorkspaceFingerprintMajorNotSelectedError,
 } from '../../../workspace-schema/v1/expected-fingerprints';
 import { approvalDecision, selectFingerprintsForRun } from '../locked-migration-runner';
 import { BOOTSTRAP_ROLES, isRoleRace, OWNER_LOGIN, RoleFacts, roleShapeProblems } from './bootstrap';
-import { CatalogFacts, classifyDatabase, decideFreshInstall } from './fresh-install';
-import { blockingPostCheckProblems, codeMigrationNames, deriveOwnerLoginGuardEnv, migrateChildConfigRefusal, outcomeOf, readTestSeams, synthesiseGuardEnv } from './migrate-on-start';
+import { CatalogFacts, Classification, classifyDatabase, decideFreshInstall, FreshInstallProof } from './fresh-install';
+import {
+  autoBindFreshInstall,
+  blockingPostCheckProblems,
+  classifiedFreshInstall,
+  codeMigrationNames,
+  deriveOwnerLoginGuardEnv,
+  migrateChildConfigRefusal,
+  outcomeOf,
+  readTestSeams,
+  synthesiseGuardEnv,
+} from './migrate-on-start';
 import { deployPrepareFailureExitCode } from '../../deploy-prepare';
 import { Migration } from 'typeorm/migration/Migration';
 
@@ -266,7 +278,15 @@ describe('D3(b) ROW_COPY shim: exactly three migrations, exact windows, physical
 
 describe('D4: workspace fingerprints selected by server major; PG16 unchanged', () => {
   afterEach(() => resetWorkspaceFingerprintSelectionForTests());
-  it('nothing selected = the unchanged PostgreSQL 16 table', () => {
+  it('nothing selected: every read throws WorkspaceFingerprintMajorNotSelectedError (no silent PostgreSQL 16 default); 16 selected = the unchanged PostgreSQL 16 table', () => {
+    resetWorkspaceFingerprintSelectionForTests();
+    expect(workspaceFingerprintMajorSelected()).toBe(false);
+    expect(() => workspaceFingerprintMajor()).toThrow(WorkspaceFingerprintMajorNotSelectedError);
+    expect(() => workspaceFingerprintMajor()).toThrow(/before this process selected its PostgreSQL major/);
+    expect(() => EXPECTED_WORKSPACE_FINGERPRINTS[19]).toThrow(WorkspaceFingerprintMajorNotSelectedError);
+    expect(() => Object.entries(EXPECTED_WORKSPACE_FINGERPRINTS)).toThrow(WorkspaceFingerprintMajorNotSelectedError);
+    expect(new WorkspaceFingerprintMajorNotSelectedError().name).toBe('WorkspaceFingerprintMajorNotSelectedError');
+    selectWorkspaceFingerprintMajor(16);
     expect(workspaceFingerprintMajor()).toBe(16);
     expect(EXPECTED_WORKSPACE_FINGERPRINTS[19]).toBe('b2afa389eec7c5fb0a304ace57cb39d813bb5b6ac044be2387d4e67f804655c3');
     expect(Object.entries(EXPECTED_WORKSPACE_FINGERPRINTS)).toEqual(Object.entries(EXPECTED_WORKSPACE_FINGERPRINTS_PG16));
@@ -280,7 +300,7 @@ describe('D4: workspace fingerprints selected by server major; PG16 unchanged', 
     resetWorkspaceFingerprintSelectionForTests();
     expect(() => selectWorkspaceFingerprintMajor(19)).toThrow(UnsupportedPostgresVersionError);
     expect(() => selectWorkspaceFingerprintMajor(19)).toThrow(/not supported/);
-    expect(() => selectWorkspaceFingerprintMajor(15)).toThrow(/refused/);
+    expect(() => selectWorkspaceFingerprintMajor(15)).toThrow(/PostgreSQL 15 is not supported; use 16-18/);
   });
   it('DB-SETUP §6: 17 selects its own complete PG17 table, distinct from 16 and 18', () => {
     expect(SUPPORTED_FINGERPRINT_MAJORS).toEqual([16, 17, 18]);
@@ -301,16 +321,20 @@ describe('D4: workspace fingerprints selected by server major; PG16 unchanged', 
     expect(postgresMajorOf('160015')).toBe(16);
     expect(postgresMajorOf(180006)).toBe(18);
     expect(() => postgresMajorOf('16.4')).toThrow();
-    expect(() => selectFingerprintsForRun('150008', true, () => undefined)).toThrow(/refused/);
+    expect(() => selectFingerprintsForRun('150008', true, () => undefined)).toThrow(/PostgreSQL 15 is not supported; use 16-18/);
     // PG18 is supported, but until its fingerprints are generated and committed the owner login refuses it up front.
     if (missingFingerprintVersions(18).length) expect(() => selectFingerprintsForRun('180006', true, () => undefined)).toThrow(/no generated workspace fingerprints/);
     expect(missingFingerprintVersions(16)).toEqual([]);
     resetWorkspaceFingerprintSelectionForTests();
-    const lines: string[] = [];
-    // DB-SETUP §6: 17 is supported now, so the lenient path's "no reviewed fingerprints" warning is shown with 19.
-    expect(selectFingerprintsForRun('190001', false, (l) => lines.push(l))).toBe(19);
-    expect(lines.join()).toMatch(/no reviewed workspace fingerprints/);
-    expect(workspaceFingerprintMajor()).toBe(16);
+    // Security review L1 (PR #227): the legacy (non-strict) path refuses an unsupported major too, before any migration,
+    // and selects nothing; a supported major is selected exactly like the owner-login path.
+    for (const num of ['190000', '150008']) {
+      expect(() => selectFingerprintsForRun(num, false, () => undefined)).toThrow(UnsupportedPostgresVersionError);
+      expect(() => selectFingerprintsForRun(num, false, () => undefined)).toThrow(/is not supported; use 16-18/);
+      expect(workspaceFingerprintMajorSelected()).toBe(false);
+    }
+    expect(selectFingerprintsForRun('170006', false, () => undefined)).toBe(17);
+    expect(workspaceFingerprintMajor()).toBe(17);
   });
 });
 
@@ -349,6 +373,9 @@ describe('migrate-on-start child: guard environment, post-check tolerance, outco
     expect(outcomeOf(named('MigrationLockError'))).toBe('lockTimeout');
     for (const n of ['OwnerLoginIdentityError', 'DatabaseStateError', 'BootstrapRefusal', 'DeploymentIdentityError', 'DbTargetError']) expect(outcomeOf(named(n))).toBe('identity');
     expect(outcomeOf(named('UnapprovedProductionMigrationError'))).toBe('behind');
+    // Fresh-install replay rule (lead ruling on #353): refused before the migrations = behind (65); after them = postCheck (68).
+    expect(outcomeOf(named('FreshInstallReplayRefusedError'))).toBe('behind');
+    expect(outcomeOf(named('FreshInstallReplayPostCheckError'))).toBe('postCheck');
     expect(outcomeOf(named('PostCheckFailure'))).toBe('postCheck');
     expect(outcomeOf(named('QueryFailedError'))).toBe('migrationFailed');
     expect(outcomeOf(named('RowCopyShimRefusal'))).toBe('migrationFailed');
@@ -528,6 +555,118 @@ describe('Agent 5 finding 1: a fresh NON-production install with a declared iden
     expect(synthesiseGuardEnv(declared, 'bound', 'crewflow', 'x').guardEnv).toMatchObject(declared);
     const prod = synthesiseGuardEnv({ CREWFLOW_DEPLOYMENT_ENVIRONMENT: 'production', CREWFLOW_DEPLOYMENT_ID: ID }, 'absent', 'crewflow', 'x').guardEnv;
     expect(prod).toMatchObject({ CREWFLOW_DEPLOYMENT_ENVIRONMENT: 'production', CREWFLOW_DEPLOYMENT_ID: ID, CREWFLOW_DEPLOYMENT_IDENTITY_BOOTSTRAP: 'unbound-production-database' });
+  });
+});
+
+describe('D6 after deploy-prepare: the first API start auto-binds on exactly the FR-8 proven-fresh condition, never otherwise', () => {
+  const ID = '6f1c2d3e-4a5b-4c6d-8e7f-0a1b2c3d4e5f';
+  const declared = { CREWFLOW_DEPLOYMENT_ENVIRONMENT: 'test', CREWFLOW_DEPLOYMENT_ID: ID };
+  const HOST = '127.0.0.1';
+  const classified = (state: Classification['state']): Classification => ({ state, reason: state, pending: [], newer: [], interleaved: [], applied: [] });
+  const NOT_FRESH: FreshInstallProof = { fresh: false, reasons: ['state CURRENT is not an install in progress'] };
+  /** An in-memory marker: unbound until core.deployment_identity_bind(...) runs, then bound to what it was given. */
+  const markerDb = (initial: 'unbound' | 'bound') => {
+    const sql: string[] = [];
+    let bound: Record<string, unknown> | null =
+      initial === 'bound' ? { environment: 'test', deployment_id: ID, bound_database: 'crewflow', bound_hosts: [HOST], bound_system_identifier: null, current_system_identifier: null } : null;
+    const query = async (text: string, params?: unknown[]) => {
+      sql.push(text);
+      if (text === MARKER_PRESENT_SQL) return [{ present: true, database: 'crewflow', disposable_test: false }];
+      if (text === MARKER_READ_SQL) return bound ? [bound] : [];
+      if (text.startsWith('SELECT core.deployment_identity_bind(')) {
+        const [environment, deploymentId, , , , hosts] = params as [string, string, string, string, string | null, string[]];
+        bound = { environment, deployment_id: deploymentId, bound_database: 'crewflow', bound_hosts: hosts, bound_system_identifier: null, current_system_identifier: null };
+      }
+      return [];
+    };
+    return { sql, query, binds: () => sql.filter((t) => t.startsWith('SELECT core.deployment_identity_bind(')).length, isBound: () => bound !== null };
+  };
+  const bind = (db: ReturnType<typeof markerDb>, over: Partial<Parameters<typeof autoBindFreshInstall>[0]> = {}) => {
+    const lines: string[] = [];
+    const done = autoBindFreshInstall({
+      query: db.query as never,
+      env: declared,
+      guardEnv: {},
+      guarded: { target: 'local', app: { database: 'crewflow', host: HOST } },
+      classification: classified('CURRENT'),
+      proof: NOT_FRESH,
+      log: (l) => lines.push(l),
+      ...over,
+    });
+    return { done, lines };
+  };
+  const NOT_BOUND = 'deployment identity marker is unbound on an existing database: NOT auto-bound (fresh install only); bind it with db:bind-identity';
+
+  it('classifiedFreshInstall is unchanged: EMPTY, BOOTSTRAP-PARTIAL or a proven CHAIN-PARTIAL; never CURRENT / AHEAD on their own', () => {
+    expect(classifiedFreshInstall(classified('EMPTY'), NOT_FRESH)).toBe(true);
+    expect(classifiedFreshInstall(classified('BOOTSTRAP-PARTIAL'), NOT_FRESH)).toBe(true);
+    expect(classifiedFreshInstall(classified('CHAIN-PARTIAL'), { fresh: true, reasons: [] })).toBe(true);
+    expect(classifiedFreshInstall(classified('CHAIN-PARTIAL'), NOT_FRESH)).toBe(false);
+    expect(classifiedFreshInstall(classified('CURRENT'), NOT_FRESH)).toBe(false);
+    expect(classifiedFreshInstall(classified('AHEAD'), NOT_FRESH)).toBe(false);
+    expect(classifiedFreshInstall(null, null)).toBe(false);
+  });
+
+  it('a CURRENT chain whose FR-8 proof holds (deploy-prepare on an empty database) binds the declared identity, as a fresh install does', async () => {
+    const db = markerDb('unbound');
+    const proven = jest.fn(async () => true);
+    const { done, lines } = bind(db, { migrationsOnlyFreshInstall: proven });
+    await done;
+    expect(proven).toHaveBeenCalledTimes(1);
+    expect(db.binds()).toBe(1);
+    expect(db.isBound()).toBe(true);
+    expect(lines.some((l) => l.includes('FR-8 proof holds'))).toBe(true);
+    expect(lines).not.toContain(NOT_BOUND);
+  });
+
+  it('a CURRENT chain whose FR-8 proof does NOT hold (populated, or any logbook row) is NOT auto-bound', async () => {
+    const db = markerDb('unbound');
+    const { done, lines } = bind(db, { migrationsOnlyFreshInstall: async () => false });
+    await done;
+    expect(db.binds()).toBe(0);
+    expect(lines).toContain(NOT_BOUND);
+  });
+
+  it('fail closed: no FR-8 decision supplied means not fresh; a throwing proof refuses with nothing bound', async () => {
+    const absent = markerDb('unbound');
+    const a = bind(absent);
+    await a.done;
+    expect(absent.binds()).toBe(0);
+    expect(a.lines).toContain(NOT_BOUND);
+    const throwing = markerDb('unbound');
+    const t = bind(throwing, {
+      migrationsOnlyFreshInstall: async () => {
+        throw Object.assign(new Error('fresh-install replay: cannot read the fresh-install evidence after the migrations (fail closed)'), { name: 'FreshInstallReplayPostCheckError' });
+      },
+    });
+    await expect(t.done).rejects.toMatchObject({ name: 'FreshInstallReplayPostCheckError' });
+    expect(throwing.binds()).toBe(0);
+    // Only an explicit true counts.
+    const truthy = markerDb('unbound');
+    const y = bind(truthy, { migrationsOnlyFreshInstall: (async () => 'yes') as never });
+    await y.done;
+    expect(truthy.binds()).toBe(0);
+  });
+
+  it('the FR-8 decision is consulted only when it can matter: never for a classified fresh install, never for a bound marker', async () => {
+    const fresh = markerDb('unbound');
+    const notAsked = jest.fn(async () => false);
+    await bind(fresh, { classification: classified('EMPTY'), migrationsOnlyFreshInstall: notAsked }).done;
+    expect(notAsked).not.toHaveBeenCalled();
+    expect(fresh.binds()).toBe(1);
+    const bound = markerDb('bound');
+    const alsoNotAsked = jest.fn(async () => true);
+    await bind(bound, { migrationsOnlyFreshInstall: alsoNotAsked }).done;
+    expect(alsoNotAsked).not.toHaveBeenCalled();
+    expect(bound.binds()).toBe(0);
+  });
+
+  it('the FR-8 path keeps every other D6 rule: an undeclared environment stays unbound (BC-11)', async () => {
+    const db = markerDb('unbound');
+    const { done, lines } = bind(db, { env: {}, migrationsOnlyFreshInstall: async () => true });
+    await done;
+    expect(db.binds()).toBe(0);
+    expect(lines.some((l) => l.startsWith('fresh install without CREWFLOW_DEPLOYMENT_ENVIRONMENT'))).toBe(true);
   });
 });
 

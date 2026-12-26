@@ -3,6 +3,7 @@ import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/commo
 import { EntityManager } from 'typeorm';
 
 import { assignmentTimeSql } from '../../scheduling/utils/assignment-time';
+import { effectiveRoleSql, staffRoleJoinSql } from '../../scheduling/utils/staff-role';
 import { StaffProfile } from '../../staff/entities/staff-profile.entity';
 import { PermissionsService } from '../../../engine/core-modules/permissions/permissions.service';
 import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.interface';
@@ -166,7 +167,8 @@ export class StaffReviewInsightsService {
          JOIN ${tables.shift} s ON s.id = r.shift_id
          JOIN ${tables.shift_assignment} sa ON sa.shift_id = r.shift_id AND sa.staff_profile_id = r.staff_profile_id
          JOIN ${tables.venue} v ON v.id = s.venue_id
-         JOIN ${tables.job_role} jr ON jr.id = s.job_role_id
+         ${staffRoleJoinSql('sa')}
+         JOIN ${tables.job_role} jr ON jr.id = ${effectiveRoleSql('s')}
          JOIN core."user" ru ON ru.id = r.reviewer_user_id
         WHERE r.organisation_id = $1 AND r.staff_profile_id = $2 AND s.created_by = $3
           AND ($4::uuid IS NULL OR r.id = $4)

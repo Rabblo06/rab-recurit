@@ -55,6 +55,8 @@ export const ENVIRONMENT_ALLOWLIST: readonly EnvEntry[] = [
   { group: 'Database', key: 'PG_DATABASE_PRIMARY_TIMEOUT_MS', kind: 'value' },
   { group: 'Database', key: 'PG_SSL_ALLOW_SELF_SIGNED', kind: 'value' },
   { group: 'Database', key: 'PG_SSL_CA_CERT_PATH', kind: 'url' },
+  // The inline CA (PEM text): Set / Not set only, like a secret; the text itself is never shown.
+  { group: 'Database', key: 'PG_SSL_CA_CERT', kind: 'secret' },
   { group: 'Database', key: 'PG_DATABASE_URL_IS_DIRECT', kind: 'value' },
   { group: 'Database', key: 'PG_DATABASE_REPLICA_URL', kind: 'secret' },
   { group: 'Database', key: 'PG_DATABASE_REPLICA_TIMEOUT_MS', kind: 'value' },
@@ -66,6 +68,8 @@ export const ENVIRONMENT_ALLOWLIST: readonly EnvEntry[] = [
   { group: 'Database', key: 'PG_EXPECTED_MIGRATE_CONNECTIONS', kind: 'value' },
   { group: 'Database', key: 'PG_PROVIDER_RESERVED_CONNECTIONS', kind: 'value' },
   { group: 'Redis', key: 'REDIS_URL', kind: 'secret' },
+  // Step 6: optional separate queue Redis (unset = REDIS_URL). A URL that may carry a password: Set / Not set only.
+  { group: 'Redis', key: 'REDIS_QUEUE_URL', kind: 'secret' },
   { group: 'Redis', key: 'BULLMQ_PREFIX', kind: 'value' },
   { group: 'Worker', key: 'WORKER_SCHEDULER', kind: 'value' },
   { group: 'Worker', key: 'WORKER_SCHEDULER_RECONCILE_SECONDS', kind: 'value' },
@@ -93,7 +97,6 @@ export const ENVIRONMENT_ALLOWLIST: readonly EnvEntry[] = [
   { group: 'Sign-in', key: 'AUTH_MICROSOFT_ENABLED', kind: 'value' },
   { group: 'Sign-in', key: 'AUTH_MICROSOFT_CLIENT_SECRET', kind: 'secret' },
   { group: 'Sign-in', key: 'AUTH_STEP_UP_WINDOW_SECONDS', kind: 'value' },
-  { group: 'Features', key: 'HWS_RUNTIME_ENABLED', kind: 'value' },
   { group: 'Features', key: 'REALTIME_ENABLED', kind: 'value' },
   { group: 'Features', key: 'PUSH_ENABLED', kind: 'value' },
   { group: 'Features', key: 'PUSH_PROVIDER', kind: 'value' },
@@ -249,7 +252,9 @@ export class AdminConfigService {
     const sw = (label: string, variable: string, state: string, recommended: string, tone: SecuritySwitch['tone']): SecuritySwitch => ({ label, variable, state, recommended, tone });
     const switches: SecuritySwitch[] = [
       sw('Users may turn on 2FA', 'AUTH_MFA_ENROLMENT_ENABLED', on('AUTH_MFA_ENROLMENT_ENABLED') ? 'On' : 'Off', 'On', on('AUTH_MFA_ENROLMENT_ENABLED') ? 'ok' : 'warn'),
-      sw('Force 2FA for any role (4 settings)', 'AUTH_MFA_ENFORCE_*', anyEnforced.length ? `On (${anyEnforced.length})` : 'Off', 'Off: 2FA is optional (owner policy)', anyEnforced.length ? 'warn' : 'neutral'),
+      // Owner decision 2 (2026-11-21): platform admins are forced now; owners, Initial Managers and other web users follow
+      // a staged rollout (OWNER-LOGIN-DEPLOYMENT.md). Platform admins not forced is the one state to warn about.
+      sw('Force 2FA for any role (4 settings)', 'AUTH_MFA_ENFORCE_*', anyEnforced.length ? `On (${anyEnforced.length})` : 'Off', 'Platform admins on (owner decision); other roles in stages', on('AUTH_MFA_ENFORCE_PLATFORM_ADMIN') ? 'ok' : 'warn'),
       sw('Ask for the code on mobile once turned on', 'AUTH_MFA_MOBILE_POLICY', String(this.env.get('AUTH_MFA_MOBILE_POLICY')), 'require (after mobile 2FA screens ship)', this.env.get('AUTH_MFA_MOBILE_POLICY') === 'require' ? 'ok' : 'neutral'),
       sw('Code also required for older confirmed actions', 'AUTH_STEP_UP_MFA_FOR_LEGACY_ACTIONS', on('AUTH_STEP_UP_MFA_FOR_LEGACY_ACTIONS') ? 'On' : 'Off', 'On', on('AUTH_STEP_UP_MFA_FOR_LEGACY_ACTIONS') ? 'ok' : 'warn'),
       sw('Host routing for workspace addresses', 'WORKSPACE_HOST_ROUTING_ENABLED', on('WORKSPACE_HOST_ROUTING_ENABLED') ? 'On' : 'Off', 'When DNS is ready', 'neutral'),
@@ -258,7 +263,6 @@ export class AdminConfigService {
       sw('Accept tokens signed with legacy APP_SECRET', 'APP_JWT_LEGACY_VERIFY_ENABLED', on('APP_JWT_LEGACY_VERIFY_ENABLED') ? 'On' : 'Off', 'Off', on('APP_JWT_LEGACY_VERIFY_ENABLED') ? 'bad' : 'ok'),
       sw('Workspace subdomain origin trust', 'WORKSPACE_SUBDOMAIN_ORIGIN_TRUST_ENABLED', on('WORKSPACE_SUBDOMAIN_ORIGIN_TRUST_ENABLED') ? 'On' : 'Off', 'Off until host routing', on('WORKSPACE_SUBDOMAIN_ORIGIN_TRUST_ENABLED') && !on('WORKSPACE_HOST_ROUTING_ENABLED') ? 'bad' : 'ok'),
       sw('Cross-host sign-in handoff', 'AUTH_LOGIN_HANDOFF_ENABLED', on('AUTH_LOGIN_HANDOFF_ENABLED') ? 'On' : 'Off', 'With host routing', 'neutral'),
-      sw('Workspace schemas hold business data', 'HWS_RUNTIME_ENABLED', on('HWS_RUNTIME_ENABLED') ? 'On' : 'Off', 'After the production rehearsal', 'neutral'),
     ];
     const keyring = this.accessTokens.getKeyringSummary();
     const signingKeys: SigningKeyRow[] = keyring.kids.map((kid) => ({

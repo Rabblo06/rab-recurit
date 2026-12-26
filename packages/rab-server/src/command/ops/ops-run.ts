@@ -1,5 +1,6 @@
 /**
- * The three owner operations commands (`containment:suspend-test-accounts`, `hws:backfill`, `user-session:backfill`).
+ * The two owner operations commands (`containment:suspend-test-accounts`, `user-session:backfill`). (Part C4 removed the
+ * third, `hws:backfill`: the HWS off path is gone and the cutover is the 0.7.0 upgrade step.)
  *
  * Phase X2.2 (owner decision 2026-11-12, "the Twenty way": every command runs from the same image under the one login):
  * they run on the ordinary CLI path, as a one-off of the API service
@@ -41,7 +42,7 @@ import {
   setPgProcessRole,
 } from '../../database/postgres/pg-config';
 
-export const OPS_COMMANDS = ['containment:suspend-test-accounts', 'hws:backfill', 'user-session:backfill'] as const;
+export const OPS_COMMANDS = ['containment:suspend-test-accounts', 'user-session:backfill'] as const;
 export type OpsCommand = (typeof OPS_COMMANDS)[number];
 
 export const OPS_ACTOR_SOURCES = ['github-actions', 'gitlab-ci', 'manual-console'] as const;

@@ -11,11 +11,12 @@ import { PageSlot, usePageSlots } from '../page-slots';
  * `tabs` is the page's own tab markup (`.tab-link` buttons / NavLinks with an `.active` class); behaviour stays in the
  * page, this only positions it and draws one shared sliding underline.
  */
-export default function PageHeader({ title, subtitle, action, tabs, inline = false }: {
+export default function PageHeader({ title, subtitle, action, tabs, breadcrumb, inline = false }: {
   title: string;
   subtitle?: ReactNode;
   action?: ReactNode;
   tabs?: ReactNode;
+  breadcrumb?: ReactNode;
   inline?: boolean;
 }) {
   const slots = usePageSlots();
@@ -33,6 +34,11 @@ export default function PageHeader({ title, subtitle, action, tabs, inline = fal
       </>
     );
   }
+  if (breadcrumb) return <>
+    <PageSlot name="tabs">{breadcrumb}</PageSlot>
+    <PageSlot name="title"><h1 className="settings-shell-title">{title}</h1></PageSlot>
+    {action && <PageSlot name="actions">{action}</PageSlot>}
+  </>;
   return (
     <>
       <PageSlot name="tabs">

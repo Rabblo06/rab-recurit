@@ -20,6 +20,7 @@ export class ListMembersDto {
   @Type(() => Number)
   @IsInt()
   @Min(1)
+  @Max(1000000)
   page?: number;
 
   @IsOptional()
@@ -41,6 +42,12 @@ export class ChangeMemberRoleDto {
 @UseGuards(JwtAuthGuard, PermissionGuard(PermissionFlag.ROLE_VIEW))
 export class MembersController {
   constructor(private readonly members: MembersService) {}
+
+  /** role.view (class guard, and again in the service) and an ACTIVE membership of the bound workspace (service + definer). */
+  @Get('directory')
+  directory(@AuthUser() ctx: AuthContext, @Query() query: ListMembersDto) {
+    return this.members.directory(ctx, query);
+  }
 
   @Get()
   list(@AuthUser() ctx: AuthContext, @Query() query: ListMembersDto) {

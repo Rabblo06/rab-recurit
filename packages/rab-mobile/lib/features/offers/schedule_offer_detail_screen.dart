@@ -1,3 +1,4 @@
+import '../../core/widgets/crew_spinner.dart';
 import '../../core/widgets/schedule_feedback.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
@@ -77,7 +78,7 @@ class ScheduleOfferDetailScreen extends StatelessWidget {
                 child: ScheduleNavHeader(title: 'Job Details'),
               ),
               Expanded(
-                child: RefreshIndicator(
+                child: CrewRefreshIndicator(
                   onRefresh: retry,
                   child: ListView(
                     physics: const AlwaysScrollableScrollPhysics(),
@@ -166,60 +167,8 @@ class ScheduleOfferDetailScreen extends StatelessWidget {
                             ),
                           ),
                         ),
-                      // Finished but not yet in History: History lists
-                      // payroll-approved shifts only.
-                      if (attendance.history.any(
-                        (row) =>
-                            row.shiftId == current.shiftId &&
-                            row.clockOutAt != null &&
-                            !row.payrollApproved,
-                      ))
-                        Padding(
-                          key: const ValueKey('awaiting-payroll'),
-                          padding: const EdgeInsets.only(top: 10),
-                          child: Text(
-                            'Shift completed — Awaiting payroll approval',
-                            textAlign: TextAlign.center,
-                            style: ScheduleType.secondary.copyWith(
-                              color: ScheduleTokens.ink,
-                            ),
-                          ),
-                        ),
-                      if (state == OfferDetailUiState.clockIn &&
-                          attendance.checkedInAt(current) != null)
-                        Padding(
-                          key: const ValueKey('detail-checked-in'),
-                          padding: const EdgeInsets.only(top: 10),
-                          child: Text(
-                            'Checked in · ${DateFormat('HH:mm').format(attendance.checkedInAt(current)!.toLocal())}',
-                            textAlign: TextAlign.center,
-                            style: ScheduleType.secondary.copyWith(
-                              color: ScheduleTokens.ink,
-                            ),
-                          ),
-                        ),
                       const SizedBox(height: 16),
-                      Wrap(
-                        alignment: WrapAlignment.center,
-                        spacing: 8,
-                        runSpacing: 8,
-                        children: [
-                          _pill(
-                            Icons.currency_pound,
-                            payRateLabel(current.payRatePence),
-                          ),
-                          _pill(
-                            Icons.event_outlined,
-                            DateFormat(
-                              'dd/MM/yy',
-                            ).format(current.startsAt.toLocal()),
-                          ),
-                          _pill(
-                            Icons.schedule,
-                            '${DateFormat('HH:mm').format(current.startsAt.toLocal())}–${DateFormat('HH:mm').format(current.endsAt.toLocal())}',
-                          ),
-                        ],
-                      ),
+                      _metadata(current),
                       const SizedBox(height: 14),
                       Divider(color: visualStyle.divider),
                       ...[
@@ -319,23 +268,68 @@ class ScheduleOfferDetailScreen extends StatelessWidget {
     return null;
   }
 
-  Widget _pill(IconData icon, String label, {bool status = false}) => Container(
-    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-    decoration: BoxDecoration(
-      color: status ? visualStyle.chipSurface : visualStyle.metadataSurface,
-      border: Border.all(color: visualStyle.surfaceBorder),
-      boxShadow: visualStyle.metadataShadows,
-      borderRadius: BorderRadius.circular(999),
-    ),
-    child: Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Icon(icon, size: 18, color: ScheduleTokens.ink),
-        const SizedBox(width: 6),
-        Text(label, style: ScheduleType.bodyStrong.copyWith(fontSize: 14)),
-      ],
-    ),
+  Widget _metadata(OfferSummary current) => LayoutBuilder(
+    builder: (context, constraints) {
+      final compact = constraints.maxWidth < 330;
+      final size = compact ? 11.0 : 12.0;
+      final padding = compact ? 6.0 : 8.0;
+      return Wrap(
+        key: const ValueKey('shift-detail-metadata'),
+        alignment: WrapAlignment.center,
+        spacing: 4,
+        runSpacing: 6,
+        children: [
+          _pill(
+            Icons.currency_pound,
+            payRateLabel(current.payRatePence),
+            size,
+            padding,
+          ),
+          _pill(
+            Icons.event_outlined,
+            DateFormat('dd/MM/yy').format(current.startsAt.toLocal()),
+            size,
+            padding,
+          ),
+          _pill(
+            Icons.schedule,
+            '${DateFormat('HH:mm').format(current.startsAt.toLocal())}\u2013${DateFormat('HH:mm').format(current.endsAt.toLocal())}',
+            size,
+            padding,
+          ),
+        ],
+      );
+    },
   );
+
+  Widget _pill(IconData icon, String label, double size, double padding) =>
+      Container(
+        padding: EdgeInsets.symmetric(horizontal: padding, vertical: 9),
+        decoration: BoxDecoration(
+          color: visualStyle.metadataSurface,
+          border: Border.all(color: visualStyle.surfaceBorder),
+          boxShadow: visualStyle.metadataShadows,
+          borderRadius: BorderRadius.circular(999),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 14, color: ScheduleTokens.ink),
+            const SizedBox(width: 4),
+            Flexible(
+              child: Text(
+                label,
+                style: ScheduleType.bodyStrong.copyWith(
+                  fontFamily: 'CrewflowArial',
+                  fontSize: size,
+                  height: 1.2,
+                  letterSpacing: 0,
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
 
   Widget _action(
     BuildContext context,
@@ -348,10 +342,7 @@ class ScheduleOfferDetailScreen extends StatelessWidget {
     final busy = offers.busyOfferId == current.id;
     switch (state) {
       case OfferDetailUiState.loading:
-        return const SizedBox(
-          height: 52,
-          child: Center(child: CircularProgressIndicator()),
-        );
+        return const SizedBox(height: 52, child: Center(child: CrewSpinner()));
       case OfferDetailUiState.error:
         return Column(
           children: [

@@ -1,6 +1,6 @@
 import { loadSystemRoleDefaultPermissions } from '../../identity/services/system-role-permissions';
 import { lockLiveUser } from '../../identity/services/live-user-lock';
-import { ARCHIVE_TRANSITIONS, ArchiveState, archiveStateOf, assertTransition, EmailOutboxJobType, EmailOutboxStatusType, ManagerType, ManagerTypeType, normalizeEmail, PermissionFlag, PermissionFlagType, USER_STATUS_TRANSITIONS, UserStatus } from '@rab/shared';
+import { ARCHIVE_TRANSITIONS, ArchiveState, archiveStateOf, assertTransition, EmailOutboxJobType, EmailOutboxStatusType, ManagerType, ManagerTypeType, normalizeEmail, PermissionFlag, USER_STATUS_TRANSITIONS, UserStatus } from '@rab/shared';
 import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { PermissionsService } from '../../../engine/core-modules/permissions/permissions.service';
 import { CoreEntityCacheService } from '../../../engine/core-modules/entity-cache/core-entity-cache.service';
@@ -35,9 +35,10 @@ import { ListManagersDto } from '../dto/list-managers.dto';
 import { ListVenueManagersDto } from '../dto/list-venue-managers.dto';
 import { UpdateManagerDto } from '../dto/update-manager.dto';
 import { ManagerProfile } from '../entities/manager-profile.entity';
-import { ManagerVenue } from '../entities/manager-venue.entity';
+import { ManagerVenue } from '../entities';
 import { EmailChangeRequestResult, EmailChangeService } from '../../identity/services/email-change.service';
 import { ChangeEmailDto } from '../../identity/dto/change-email.dto';
+import { assertPlatformAdminTargetAllowed } from '../../../engine/core-modules/platform-admin/platform-admin-target-guard';
 
 /** Same allowlist-via-lookup-map pattern as `StaffService`'s `STAFF_SORT_COLUMNS` — see that file's comment. */
 const MANAGER_SORT_COLUMNS: Record<string, string> = {
@@ -47,6 +48,9 @@ const MANAGER_SORT_COLUMNS: Record<string, string> = {
   jobTitle: 'mp.jobTitle',
   createdAt: 'mp.createdAt',
 };
+
+/** The class flags of the two routes that reach the shared per-record ManagerService methods (SF-2 layer 2). */
+export type ManagerRouteFlag = typeof PermissionFlag.MANAGER_MANAGE | typeof PermissionFlag.VENUE_MANAGER_CREATE;
 
 /** Canonical Manager/Venue Manager/CEO role keys and permission sets. `applicationAllowed()` matches these keys exactly, so tests must build identities from them (see `__tests__/integration/helpers/test-identities.ts`). */
 export const ROLE_DEFS: Record<string, { key: string; name: string; permissions: string[] }> = {
@@ -100,6 +104,11 @@ export const ROLE_DEFS: Record<string, { key: string; name: string; permissions:
       // stays withheld from every tenant role and guards no tenant route.
       PermissionFlag.SETTINGS_VIEW,
       PermissionFlag.AI_USE,
+      // Staff documents (StaffDocumentPermissions1786722310000; OWNER DECISION pending): own workspace only, non-venue managers
+      // only, never one's own document (StaffDocumentService + RLS).
+      PermissionFlag.STAFF_DOCUMENT_VIEW,
+      PermissionFlag.STAFF_DOCUMENT_MANAGE,
+      PermissionFlag.STAFF_DOCUMENT_CONFIGURE,
     ],
   },
   [ManagerType.VENUE]: {
@@ -240,29 +249,39 @@ export class ManagerService {
 
   private async ensureRole(manager: EntityManager, organisationId: string, type: string): Promise<Role> {
     const def = ROLE_DEFS[type]!;
-    let role = await manager.findOne(Role, { where: { organisationId, key: def.key } });
-    if (role) {
-      if (type === ManagerType.VENUE && role.isSystem) {
+    const withVenueDefaults = async (found: Role): Promise<Role> => {
+      if (type === ManagerType.VENUE && found.isSystem) {
         const defaults = await loadSystemRoleDefaultPermissions(manager, def.key, def.permissions);
-        if (defaults.length) await manager.createQueryBuilder().insert().into(RolePermission).values(defaults.map(permission => ({ organisationId, roleId: role!.id, permissionId: permission.id }))).orIgnore().execute();
+        if (defaults.length) await manager.createQueryBuilder().insert().into(RolePermission).values(defaults.map(permission => ({ organisationId, roleId: found.id, permissionId: permission.id }))).orIgnore().execute();
       }
-      return role;
-    }
+      return found;
+    };
+    const found = await manager.findOne(Role, { where: { organisationId, key: def.key } });
+    if (found) return withVenueDefaults(found);
 
-    const result = await manager.insert(Role, {
-      organisationId,
-      key: def.key,
-      name: def.name,
-      isSystem: true,
-    });
-    role = await manager.findOneByOrFail(Role, { id: result.identifiers[0]!.id as string });
+    // Concurrency backstop, the same as StaffService.ensureStaffRole: two Managers creating the organisation's first
+    // Manager / Venue Manager / CEO of a type at the same instant can both miss the `findOne` above. A plain insert made
+    // the loser fail with 23505 (`role_organisation_id_key_key`) → 500. `ON CONFLICT DO NOTHING` never raises, so it
+    // needs no savepoint: the loser's statement waits for the winner's uncommitted insert, inserts nothing once the
+    // winner commits (its RolePermission rows below are committed and visible by then), and re-selects the winner's role.
+    const inserted: Array<{ id: string }> = await manager.query(
+      `INSERT INTO core.role (organisation_id, key, name, is_system)
+       VALUES ($1, $2, $3, true)
+       ON CONFLICT (organisation_id, key) DO NOTHING
+       RETURNING id`,
+      [organisationId, def.key, def.name],
+    );
+    if (inserted.length === 0) {
+      return withVenueDefaults(await manager.findOneByOrFail(Role, { organisationId, key: def.key }));
+    }
+    const role = await manager.findOneByOrFail(Role, { id: inserted[0]!.id });
 
     // Fail closed: never create a system role missing any of its defaults (see loadSystemRoleDefaultPermissions).
     const permissions = await loadSystemRoleDefaultPermissions(manager, def.key, def.permissions);
     if (permissions.length > 0) {
       await manager.insert(
         RolePermission,
-        permissions.map((permission) => ({ roleId: role!.id, permissionId: permission.id, organisationId })),
+        permissions.map((permission) => ({ roleId: role.id, permissionId: permission.id, organisationId })),
       );
     }
     return role;
@@ -278,7 +297,7 @@ export class ManagerService {
    * Built for the Platform Super Admin, per the owner's own explicit requirement: "Super Admin =
    * Normal authorised Crewflow workspace experience + extra Admin Panel in Settings." `platform_
    * admin` and this CEO-shaped operational role are architecturally independent and stay that way —
-   * confirmed via `AuthSecuritySnapshotService.loadSecurityRow` (never references `platform_admin`)
+   * confirmed via `AuthSecuritySnapshotService.loadSecurityAndLivenessRow` (never references `platform_admin`)
    * and `core.is_active_platform_admin()` (never references `user_role`/`role`/`role_permission`).
    * Granting this can never make an ordinary CEO/Manager become a platform admin, and revoking
    * platform_admin can never remove this operational role — the two flags are read, and must stay
@@ -343,6 +362,34 @@ export class ManagerService {
   }
 
   /**
+   * SF-2 layer 2 for a method two routes reach with DIFFERENT class guards: `/managers` (`manager.manage`, the default)
+   * and `/venue-managers` (`venue_manager.create`, passed by VenueManagerService after its own-workspace gate). The flag
+   * of the caller's route is re-checked first, inside the action's own transaction (403 for any id, before a row is
+   * read). Anything but those two flags (e.g. through an `as never` cast) fails closed. `alsoRequires` adds a route's
+   * extra method guard (`user.reset_password` on reset / pending-email).
+   */
+  /**
+   * Owner decision 101 (F3, 2026-12-09): on the `/managers` routes (flag `manager.manage`) a workspace-less caller needs an
+   * explicit per-user grant (404 otherwise). The Venue Manager routes (`venue_manager.create`) are workspace-bound already.
+   */
+  private async assertManagerRouteScopeTx(manager: EntityManager, ctx: AuthContext, requiredPermission: ManagerRouteFlag): Promise<void> {
+    if (requiredPermission === PermissionFlag.MANAGER_MANAGE) await this.permissions.assertOrgAdminScopeTx(manager, ctx);
+  }
+
+  private async assertRouteFlagTx(
+    manager: EntityManager,
+    ctx: AuthContext,
+    requiredPermission: ManagerRouteFlag,
+    alsoRequires?: typeof PermissionFlag.USER_RESET_PASSWORD,
+  ): Promise<void> {
+    if (requiredPermission !== PermissionFlag.MANAGER_MANAGE && requiredPermission !== PermissionFlag.VENUE_MANAGER_CREATE) {
+      throw new ForbiddenException('Managing Manager accounts is not permitted.');
+    }
+    await this.permissions.assertPermissionTx(manager, ctx, requiredPermission, 'Managing Manager accounts is not permitted.');
+    if (alsoRequires) await this.permissions.assertPermissionTx(manager, ctx, alsoRequires, 'Resetting passwords is not permitted.');
+  }
+
+  /**
    * CEO accounts are meant to be small, rare, and powerful — mutating one
    * (edit/deactivate/reset-password), not just creating one, requires the
    * platform-admin claim, the same protection level as creation. Any other
@@ -363,14 +410,27 @@ export class ManagerService {
    */
   async get(ctx: AuthContext, id: string): Promise<ManagerSummary> {
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
-      const profile = await manager.findOne(ManagerProfile, { where: { id, organisationId: ctx.organisationId! }, relations: { user: true } });
-      if (!profile?.user) throw new NotFoundException('Manager not found.');
-      return this.toSummaryWithInvite(manager, profile);
+      // SF-2 layer 2: the route's manager.manage, first (403 for any id; jobs / other services skip the guard).
+      await this.assertRouteFlagTx(manager, ctx, PermissionFlag.MANAGER_MANAGE);
+      return this.getWithin(manager, ctx, id);
     });
+  }
+
+  /**
+   * `get`'s read inside a transaction the CALLER owns, with NO permission check — the caller has authorised already
+   * (same `xxxWithin` convention as `createWithin` / `cancelInviteWithin`). Today only the Admin Panel's
+   * `OrganisationOnboardingService.getOrganisation` uses it, behind its own platform-admin re-check, because a platform
+   * admin holds no role in the organisation it inspects. Organisation-pinned lookup; not found → 404.
+   */
+  async getWithin(manager: EntityManager, ctx: AuthContext, id: string): Promise<ManagerSummary> {
+    const profile = await manager.findOne(ManagerProfile, { where: { id, organisationId: ctx.organisationId! }, relations: { user: true } });
+    if (!profile?.user) throw new NotFoundException('Manager not found.');
+    return this.toSummaryWithInvite(manager, profile);
   }
 
   async list(ctx: AuthContext, dto: ListManagersDto = {}): Promise<{ data: ManagerSummary[]; total: number }> {
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
+      await this.assertRouteFlagTx(manager, ctx, PermissionFlag.MANAGER_MANAGE);
       const qb = manager
         .createQueryBuilder(ManagerProfile, 'mp')
         .innerJoinAndSelect('mp.user', 'user') // owner 0g: a soft-deleted account (deleted_at, filtered in the join) is not listed
@@ -456,9 +516,12 @@ export class ManagerService {
    * per-Manager private ownership for the Manager roster itself), so the
    * authorization re-derivation here is simpler than Staff's: any id in
    * `dto.userIds` that resolves to a real `ManagerProfile` in the caller's
-   * own organisation is included, anything else silently dropped. Same
-   * durable-outbox path as every other email in this app — see
-   * `StaffService.bulkEmail`'s own doc comment for the full rationale.
+   * own organisation is included, anything else silently dropped. With the
+   * Venue Manager route's flag (`venue_manager.create`) the reach is only the
+   * Venue Managers of the caller's own workspace; every other id is skipped
+   * and counted (owner decision 1, 2026-11-21). Same durable-outbox path as
+   * every other email in this app — see `StaffService.bulkEmail`'s own doc
+   * comment for the full rationale.
    */
   async bulkEmail(
     ctx: AuthContext,
@@ -475,10 +538,23 @@ export class ManagerService {
       if (!(await this.permissions.userHasPermissionTx(manager, ctx, requiredPermission))) {
         throw new ForbiddenException('Sending email is not permitted.');
       }
-      const profiles = await manager.find(ManagerProfile, {
-        where: { organisationId: ctx.organisationId!, id: In(dto.userIds) },
-        relations: { user: true },
-      });
+      await this.assertManagerRouteScopeTx(manager, ctx, requiredPermission); // decision 101 (F3)
+      // Owner decision 1 (2026-11-21, #248 review L-2): with the Venue Manager route's flag only Venue Managers of the
+      // caller's own workspace are in reach (the filter VenueManagerService.bulkEmail applies before delegating, repeated
+      // here for direct callers: jobs, CLI commands, other services). Any other id (an Internal Manager, a CEO, another
+      // workspace's Venue Manager, an unknown id) is SKIPPED and only counted: never emailed, the batch is not refused, and
+      // nothing says which ids exist. No workspace in the context: nothing is in reach, so every id is skipped (never an
+      // unfiltered query: an undefined workspaceId would drop that predicate).
+      const venueRoute = requiredPermission === PermissionFlag.VENUE_MANAGER_CREATE;
+      const profiles =
+        venueRoute && !ctx.workspaceId
+          ? []
+          : await manager.find(ManagerProfile, {
+              where: venueRoute
+                ? { organisationId: ctx.organisationId!, workspaceId: ctx.workspaceId!, type: ManagerType.VENUE, id: In(dto.userIds) }
+                : { organisationId: ctx.organisationId!, id: In(dto.userIds) },
+              relations: { user: true },
+            });
       const outboxRows = await Promise.all(
         profiles
           .filter((p) => p.user)
@@ -514,7 +590,15 @@ export class ManagerService {
    * there. See `activateAccount()` on `AuthService`.
    */
   async create(ctx: AuthContext, dto: CreateManagerDto): Promise<ManagerSummary & { invite: { sendNumber: number; expiresAt: Date; queued: boolean } | null; emailQueued: boolean }> {
-    return this.tenantContext.runInTenantContext(ctx, (manager) => this.createWithin(manager, ctx, dto));
+    return this.tenantContext.runInTenantContext(ctx, async (manager) => {
+      // SF-2 layer 2: `POST /managers`'s manager.manage. `createWithin` stays check-free: its other callers (Venue
+      // Manager creation, Initial Manager and CEO invitation flows) each authorise with their own rule first.
+      await this.assertRouteFlagTx(manager, ctx, PermissionFlag.MANAGER_MANAGE);
+      // Decision 101 (owner, 2026-12-09): Venue Manager creation is an organisation-admin capability; a workspace-less
+      // caller needs an explicit manager.manage grant (404 otherwise), the same rule as POST /org-admin/venue-managers.
+      if (dto.type === ManagerType.VENUE) await this.permissions.assertOrgAdminScopeTx(manager, ctx);
+      return this.createWithin(manager, ctx, dto);
+    });
   }
 
   /**
@@ -679,12 +763,16 @@ export class ManagerService {
     return userId;
   }
 
-  async update(ctx: AuthContext, id: string, dto: UpdateManagerDto): Promise<ManagerSummary> {
+  async update(ctx: AuthContext, id: string, dto: UpdateManagerDto, requiredPermission: ManagerRouteFlag = PermissionFlag.MANAGER_MANAGE): Promise<ManagerSummary> {
     let displayChangedFor: string | null = null;
     const summary = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
+      await this.assertRouteFlagTx(manager, ctx, requiredPermission);
+      await this.assertManagerRouteScopeTx(manager, ctx, requiredPermission); // decision 101 (F3)
+      await this.assertVenueRouteTargetTx(manager, ctx, id, requiredPermission);
       const profile = await manager.findOne(ManagerProfile, { where: { id }, relations: { user: true } });
       if (!profile?.user) throw new NotFoundException('Manager not found.');
       await lockLiveUser(manager, profile.userId, 'Manager not found.');
+      await assertPlatformAdminTargetAllowed(manager, ctx.userId, profile.userId, 'Manager not found.'); // #264 N1
       await this.assertCeoMutationAllowed(manager, ctx, profile);
 
       const { firstName, lastName, phone, jobTitle } = dto;
@@ -723,9 +811,12 @@ export class ManagerService {
    * invitation was sent" mistake this task explicitly forbids. Guarded here,
    * same message/shape as `resetPassword`'s pre-existing identical guard.
    */
-  async setActive(ctx: AuthContext, id: string, active: boolean): Promise<ManagerSummary> {
+  async setActive(ctx: AuthContext, id: string, active: boolean, requiredPermission: ManagerRouteFlag = PermissionFlag.MANAGER_MANAGE): Promise<ManagerSummary> {
     await this.stepUpReauth.assertRecentStepUp(ctx, active ? 'user.reactivate' : 'user.deactivate');
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
+      await this.assertRouteFlagTx(manager, ctx, requiredPermission);
+      await this.assertManagerRouteScopeTx(manager, ctx, requiredPermission); // decision 101 (F3)
+      await this.assertVenueRouteTargetTx(manager, ctx, id, requiredPermission);
       const profile = await manager.findOne(ManagerProfile, { where: { id }, relations: { user: true } });
       if (!profile?.user) throw new NotFoundException('Manager not found.');
       await lockLiveUser(manager, profile.userId, 'Manager not found.');
@@ -811,15 +902,21 @@ export class ManagerService {
     if (!(await this.permissions.userHasPermissionTx(manager, ctx, PermissionFlag.MANAGER_MANAGE))) {
       throw new ForbiddenException('Managing managers is not permitted.');
     }
+    await this.permissions.assertOrgAdminScopeTx(manager, ctx); // decision 101 (F3): archive, restore, delete, erase
   }
 
   /** Admin-triggered reset — see `StaffService.resetPassword` / `AccountLifecycleService.adminResetPassword`. */
-  async resetPassword(ctx: AuthContext, id: string): Promise<void> {
+  async resetPassword(ctx: AuthContext, id: string, requiredPermission: ManagerRouteFlag = PermissionFlag.MANAGER_MANAGE): Promise<void> {
     await this.stepUpReauth.assertRecentStepUp(ctx, 'user.password_reset');
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
+      // SF-2 layer 2: the route's class flag AND its method guard user.reset_password.
+      await this.assertRouteFlagTx(manager, ctx, requiredPermission, PermissionFlag.USER_RESET_PASSWORD);
+      await this.assertManagerRouteScopeTx(manager, ctx, requiredPermission); // decision 101 (F3)
+      await this.assertVenueRouteTargetTx(manager, ctx, id, requiredPermission);
       const profile = await manager.findOne(ManagerProfile, { where: { id }, relations: { user: true } });
       if (!profile?.user) throw new NotFoundException('Manager not found.');
       await lockLiveUser(manager, profile.userId, 'Manager not found.');
+      await assertPlatformAdminTargetAllowed(manager, ctx.userId, profile.userId, 'Manager not found.'); // #264 N1
       await this.assertCeoMutationAllowed(manager, ctx, profile);
       if (profile.user!.status === UserStatus.INVITED || profile.user!.status === UserStatus.INVITE_EXPIRED) {
         throw new ConflictException('This account has not been activated yet — use Resend Invitation instead.');
@@ -839,6 +936,9 @@ export class ManagerService {
     const profile = await manager.findOne(ManagerProfile, { where: { id }, relations: { user: true } });
     if (!profile?.user) throw new NotFoundException('Manager not found.');
     await lockLiveUser(manager, profile.userId, 'Manager not found.');
+    // Security review of #264, F2: a pending platform admin's invitation is never resent, re-pointed or cancelled from the
+    // tenant side (404, before the CEO rule's 403 can confirm the account). A platform-admin actor keeps the Admin Panel path.
+    await assertPlatformAdminTargetAllowed(manager, ctx.userId, profile.userId, 'Manager not found.');
     await this.assertCeoMutationAllowed(manager, ctx, profile);
     if (profile.user!.status !== UserStatus.INVITED && profile.user!.status !== UserStatus.INVITE_EXPIRED) {
       throw new ConflictException('This account is not a pending invitation.');
@@ -851,6 +951,11 @@ export class ManagerService {
    * `audit` (Admin Panel): extra, fixed audit metadata for a platform-admin resend — `via: 'platform_admin'` (lets the
    * admin timeline pick this row out of the tenant's own resends) and the admin's reason. Never caller-shaped metadata.
    */
+  // SF-2: NO service-level flag re-check here yet, on purpose (owner decision pending). The Admin Panel's platform-admin
+  // CEO resend (`OrganisationOnboardingService.resendCeoInvite`) calls this with a context that holds no role in the
+  // target organisation, so a plain `manager.manage` re-check would break it; it needs an explicit, audited authority
+  // path first. Callers: /managers (route guards), VenueManagerService (own-workspace gate + user.reset_password),
+  // the Initial Manager resend (own CEO / platform-admin rule).
   async resendInvite(ctx: AuthContext, id: string, audit?: { via: 'platform_admin'; reason?: string }): Promise<{ sendNumber: number; expiresAt: Date; queued: boolean }> {
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
       const profile = await this.findPendingProfileOrFail(manager, ctx, id);
@@ -868,6 +973,27 @@ export class ManagerService {
   }
 
   /**
+   * The Venue Manager route's flag (`venue_manager.create`) authorises Venue Manager records of the caller's own workspace
+   * only. `VenueManagerService` checks that before delegating; this repeats it in the action's own transaction so a direct
+   * caller passing that flag cannot reach an Internal Manager or CEO (or another workspace's Venue Manager): 404 otherwise.
+   * No-op for the `/managers` flag. (SF-2 review L-1: every method here that accepts the Venue Manager flag calls it after
+   * the route-flag check and before any row read: `update`, `setActive`, `resetPassword`, `changePendingEmail`,
+   * `changeEmail`, `getTimeline`, `listNotes`, `addNote`, `listEmails`.)
+   *
+   * Relies on two invariants of `manager_profile`: `type` never changes after creation, and `workspace_id` only ever goes
+   * from NULL to a value. A future feature that moves a Venue Manager between workspaces (or changes a profile's type) must
+   * revisit this pin and `EmailChangeService`'s `venue_manager` scope.
+   */
+  private async assertVenueRouteTargetTx(manager: EntityManager, ctx: AuthContext, id: string, requiredPermission: ManagerRouteFlag): Promise<void> {
+    if (requiredPermission !== PermissionFlag.VENUE_MANAGER_CREATE) return;
+    if (!ctx.organisationId || !ctx.workspaceId) throw new NotFoundException('Venue Manager not found.');
+    const ownVenueManager = await manager.exists(ManagerProfile, {
+      where: { id, organisationId: ctx.organisationId, workspaceId: ctx.workspaceId, type: ManagerType.VENUE },
+    });
+    if (!ownVenueManager) throw new NotFoundException('Venue Manager not found.');
+  }
+
+  /**
    * Corrects a wrong pending email before activation. SECURITY TRADE-OFF /
    * explicit decision: the 3-attempt count is NOT reset by this action — it
    * stays cumulative across the correction. Resetting it on every edit would
@@ -877,11 +1003,14 @@ export class ManagerService {
    * action either). The old email can never activate the account again —
    * every currently-active token is revoked before the email changes.
    */
-  async changePendingEmail(ctx: AuthContext, id: string, dto: ChangePendingEmailDto): Promise<{ sendNumber: number; expiresAt: Date; queued: boolean }> {
+  async changePendingEmail(ctx: AuthContext, id: string, dto: ChangePendingEmailDto, requiredPermission: ManagerRouteFlag = PermissionFlag.MANAGER_MANAGE): Promise<{ sendNumber: number; expiresAt: Date; queued: boolean }> {
     await this.stepUpReauth.assertRecentStepUp(ctx, 'user.pending_email.change');
     const newEmail = normalizeEmail(dto.email);
     let emailChangedFor: string | null = null;
     const invite = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
+      await this.assertRouteFlagTx(manager, ctx, requiredPermission, PermissionFlag.USER_RESET_PASSWORD);
+      await this.assertManagerRouteScopeTx(manager, ctx, requiredPermission); // decision 101 (F3)
+      await this.assertVenueRouteTargetTx(manager, ctx, id, requiredPermission);
       const profile = await this.findPendingProfileOrFail(manager, ctx, id);
       if (newEmail === profile.user!.email) {
         throw new BadRequestException('This is already the pending email for this account.');
@@ -939,6 +1068,8 @@ export class ManagerService {
    * password avoids reintroducing the exact DEACTIVATED dead-end described
    * above — status stays untouched, Re-invite keeps working unchanged.
    */
+  // SF-2: NO service-level flag re-check here yet, on purpose (owner decision pending) — the platform-admin CEO revoke
+  // (`OrganisationOnboardingService.revokeCeoInvite`) has no role in the target organisation; see `resendInvite`.
   async cancelInvite(ctx: AuthContext, id: string): Promise<void> {
     return this.tenantContext.runInTenantContext(ctx, (manager) => this.cancelInviteWithin(manager, ctx, id));
   }
@@ -968,6 +1099,8 @@ export class ManagerService {
    */
   async assignVenue(ctx: AuthContext, managerId: string, venueId: string): Promise<void> {
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
+      await this.assertRouteFlagTx(manager, ctx, PermissionFlag.MANAGER_MANAGE);
+      await this.permissions.assertOrgAdminScopeTx(manager, ctx); // decision 101 (layer 2): workspace-less caller → explicit grant or 404
       const profile = await manager.findOne(ManagerProfile, { where: { id: managerId } });
       if (!profile) throw new NotFoundException('Manager not found.');
       if (profile.type !== ManagerType.VENUE) {
@@ -1024,6 +1157,8 @@ export class ManagerService {
 
   async unassignVenue(ctx: AuthContext, managerId: string, venueId: string): Promise<void> {
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
+      await this.assertRouteFlagTx(manager, ctx, PermissionFlag.MANAGER_MANAGE);
+      await this.permissions.assertOrgAdminScopeTx(manager, ctx); // decision 101 (layer 2): workspace-less caller → explicit grant or 404
       const t = businessTables(manager);
       await manager.query(`DELETE FROM ${t.manager_venue} WHERE manager_profile_id = $1 AND venue_id = $2`, [managerId, venueId]);
       await this.auditService.record(manager, ctx, AuditAction.MANAGER_VENUE_UNASSIGNED, {
@@ -1058,6 +1193,7 @@ export class ManagerService {
       if (!(await this.permissions.userHasPermissionTx(manager, ctx, PermissionFlag.MANAGER_MANAGE))) {
         throw new ForbiddenException('Managing Manager accounts is not permitted.');
       }
+      await this.permissions.assertOrgAdminScopeTx(manager, ctx); // decision 101 (layer 2): workspace-less caller → explicit grant or 404
       const profile = await manager.findOne(ManagerProfile, { where: { id: managerId, organisationId: ctx.organisationId! } });
       if (!profile) throw new NotFoundException('Manager not found.');
       if (!profile.workspaceId) {
@@ -1118,13 +1254,18 @@ export class ManagerService {
     ctx: AuthContext,
     id: string,
     dto: ChangeEmailDto,
-    requiredPermission: PermissionFlagType = PermissionFlag.MANAGER_MANAGE,
+    requiredPermission: ManagerRouteFlag = PermissionFlag.MANAGER_MANAGE,
   ): Promise<{ email: string } | EmailChangeRequestResult> {
     await this.stepUpReauth.assertRecentStepUp(ctx, 'user.email.change');
     const outcome = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
+      // SF-2 layer 2: also for the direct (INVITED) correction; the verified path re-checks it in EmailChangeService.
+      await this.assertRouteFlagTx(manager, ctx, requiredPermission);
+      await this.assertManagerRouteScopeTx(manager, ctx, requiredPermission); // decision 101 (F3)
+      await this.assertVenueRouteTargetTx(manager, ctx, id, requiredPermission);
       const profile = await manager.findOne(ManagerProfile, { where: { id, organisationId: ctx.organisationId! }, relations: { user: true } });
       if (!profile?.user) throw new NotFoundException('Manager not found.');
       await lockLiveUser(manager, profile.userId, 'Manager not found.');
+      await assertPlatformAdminTargetAllowed(manager, ctx.userId, profile.userId, 'Manager not found.'); // #264 F2
       await this.assertCeoMutationAllowed(manager, ctx, profile);
 
       const newEmail = normalizeEmail(dto.email);
@@ -1148,15 +1289,23 @@ export class ManagerService {
     });
     if (outcome.verify) {
       // The verified path changes nothing yet; EmailChangeService.confirm() clears the entry when it does.
-      return this.emailChange.request(ctx, { targetUserId: outcome.userId, newEmail: dto.email, currentPassword: dto.currentPassword, requiredPermission });
+      return this.emailChange.request(ctx, {
+        targetUserId: outcome.userId,
+        newEmail: dto.email,
+        currentPassword: dto.currentPassword,
+        targetScope: requiredPermission === PermissionFlag.VENUE_MANAGER_CREATE ? 'venue_manager' : 'manager',
+      });
     }
     await this.invalidateUserDisplay(outcome.userId);
     return { email: outcome.email };
   }
 
   /** Backs the detail panel's Timeline tab. */
-  async getTimeline(ctx: AuthContext, id: string): Promise<AuditLogListItem[]> {
+  async getTimeline(ctx: AuthContext, id: string, requiredPermission: ManagerRouteFlag = PermissionFlag.MANAGER_MANAGE): Promise<AuditLogListItem[]> {
     const profile = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
+      await this.assertRouteFlagTx(manager, ctx, requiredPermission);
+      await this.permissions.assertOrgAdminScopeTx(manager, ctx); // decision 101 (layer 2): workspace-less caller → explicit grant or 404
+      await this.assertVenueRouteTargetTx(manager, ctx, id, requiredPermission);
       const p = await manager.findOne(ManagerProfile, { where: { id, organisationId: ctx.organisationId! } });
       if (!p) throw new NotFoundException('Manager not found.');
       return p;
@@ -1165,8 +1314,11 @@ export class ManagerService {
   }
 
   /** Backs the detail panel's Note tab. */
-  async listNotes(ctx: AuthContext, id: string): Promise<UserNoteItem[]> {
+  async listNotes(ctx: AuthContext, id: string, requiredPermission: ManagerRouteFlag = PermissionFlag.MANAGER_MANAGE): Promise<UserNoteItem[]> {
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
+      await this.assertRouteFlagTx(manager, ctx, requiredPermission);
+      await this.assertManagerRouteScopeTx(manager, ctx, requiredPermission); // decision 101 (F3)
+      await this.assertVenueRouteTargetTx(manager, ctx, id, requiredPermission);
       const profile = await manager.findOne(ManagerProfile, { where: { id, organisationId: ctx.organisationId! } });
       if (!profile) throw new NotFoundException('Manager not found.');
       return this.userNote.list(manager, ctx, profile.userId);
@@ -1180,7 +1332,8 @@ export class ManagerService {
    *   - `POST /rest/v1/venue-managers/:id/notes` → PermissionGuard(VENUE_MANAGER_CREATE) → `VenueManagerService.addNote`
    *     (own-workspace Venue Manager gate, 404 otherwise) → this method with VENUE_MANAGER_CREATE.
    * The flag is checked first, in the same tenant transaction (403 for any id, before any lookup — jobs / other services
-   * never pass the guard), then the 2,000-character cap (400; a direct caller never passes the ValidationPipe), then the
+   * never pass the guard), then the 2,000-character cap (400; a direct caller never passes the ValidationPipe), then, with
+   * VENUE_MANAGER_CREATE, the own-workspace Venue Manager pin (`assertVenueRouteTargetTx`, 404), then the
    * organisation-scoped lookup (404), then the write. The note and its `manager.note_added` audit row commit or roll back
    * together; the audit metadata carries the note id and length, never the text.
    */
@@ -1198,9 +1351,11 @@ export class ManagerService {
       if (!(await this.permissions.userHasPermissionTx(manager, ctx, requiredPermission))) {
         throw new ForbiddenException('Adding notes is not permitted.');
       }
+      await this.assertManagerRouteScopeTx(manager, ctx, requiredPermission); // decision 101 (F3)
       const body = dto?.body;
       if (typeof body !== 'string' || body.length === 0) throw new BadRequestException('A note cannot be empty.');
       if (body.length > NOTE_BODY_MAX_LENGTH) throw new BadRequestException(`A note can be at most ${NOTE_BODY_MAX_LENGTH} characters.`);
+      await this.assertVenueRouteTargetTx(manager, ctx, id, requiredPermission);
       const profile = await manager.findOne(ManagerProfile, { where: { id, organisationId: ctx.organisationId! } });
       if (!profile) throw new NotFoundException('Manager not found.');
       const note = await this.userNote.add(manager, ctx, profile.userId, body);
@@ -1215,8 +1370,15 @@ export class ManagerService {
   }
 
   /** Backs the detail panel's Email tab — see StaffService.listEmails's identical doc comment. */
-  async listEmails(ctx: AuthContext, id: string): Promise<Array<{ id: string; subject: string; status: string; createdAt: Date; sentAt: Date | null }>> {
+  async listEmails(
+    ctx: AuthContext,
+    id: string,
+    requiredPermission: ManagerRouteFlag = PermissionFlag.MANAGER_MANAGE,
+  ): Promise<Array<{ id: string; subject: string; status: string; createdAt: Date; sentAt: Date | null }>> {
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
+      await this.assertRouteFlagTx(manager, ctx, requiredPermission);
+      await this.assertManagerRouteScopeTx(manager, ctx, requiredPermission); // decision 101 (F3)
+      await this.assertVenueRouteTargetTx(manager, ctx, id, requiredPermission);
       const profile = await manager.findOne(ManagerProfile, { where: { id, organisationId: ctx.organisationId! } });
       if (!profile) throw new NotFoundException('Manager not found.');
       const rows = await manager.find(EmailOutbox, {
@@ -1261,10 +1423,12 @@ export class ManagerService {
    */
   async deleteVenueManagerUser(ctx: AuthContext, id: string, currentPassword: string): Promise<void> {
     await this.stepUpReauth.assertCurrentPassword(ctx, currentPassword);
-    // The own-workspace Venue Manager scope is re-checked inside this transaction (the caller's check ran in its own).
-    const deletedUserId = await this.tenantContext.runInTenantContext(ctx, (manager) =>
-      this.deleteUserWithin(manager, ctx, id, { workspaceId: ctx.workspaceId ?? null, type: ManagerType.VENUE }),
-    );
+    // The own-workspace Venue Manager scope AND the route's venue_manager.create (SF-2 layer 2: no implicit call-order
+    // rule on the caller's earlier, separate check) are re-checked inside this transaction.
+    const deletedUserId = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
+      await this.assertRouteFlagTx(manager, ctx, PermissionFlag.VENUE_MANAGER_CREATE);
+      return this.deleteUserWithin(manager, ctx, id, { workspaceId: ctx.workspaceId ?? null, type: ManagerType.VENUE });
+    });
     await this.invalidateUserDisplay(deletedUserId);
   }
 

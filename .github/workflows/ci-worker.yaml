@@ -1,13 +1,26 @@
 name: ci-worker
 
+# CI audit 2026-12-09 (owner decisions D, 6): pull requests run `test` and `phase-d`; push to main, the nightly schedule
+# and a manual run also run the search_path-trap variant. The test database is built once per run (`prepare`, every
+# owner-login check included) and restored, re-verified, in `test`, `phase-d` and `test-search-path-trap`
+# (.github/actions/test-database). Part C4 (owner decision 2026-12-11) removed the HWS-off variant: one schema per
+# workspace is the only mode. "ci-worker gate" is the one required check; it always reports.
+
 on:
   pull_request:
   push:
     branches: [main]
+  schedule:
+    - cron: '41 2 * * *' # nightly 02:41 UTC: every variant on main
+  workflow_dispatch:
 
 concurrency:
-  group: ci-worker-${{ github.ref }}
-  cancel-in-progress: true
+  # The event is part of the group: the nightly run on main must not cancel (or be cancelled by) a push run on main.
+  # A push to main is grouped by its commit, so it is never cancelled or left pending behind a later merge: the
+  # search_path-trap variant no longer runs on pull requests, so every commit that lands on main must run it.
+  # Only pull-request runs cancel an older run of the same PR.
+  group: ci-worker-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -16,21 +29,59 @@ jobs:
   changed:
     uses: ./.github/workflows/changed-files.yaml
 
-  test:
+  # The test database for `test`, `phase-d` and `test-search-path-trap`.
+  prepare:
     needs: changed
+    if: needs.changed.outputs.worker == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      NODE_ENV: test
+      DB_TARGET: local
+    outputs:
+      db_sha256: ${{ steps.testdb.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/yarn-install
+      - uses: ./.github/actions/restore-cache
+      - name: Build the workspace libraries (the migration harness imports them)
+        run: npx nx run-many -t build -p rab-shared,rab-emails
+      - uses: ./.github/actions/test-database
+        id: testdb
+        with:
+          mode: build
+          name: test-db-hws-on
+      - name: Stop PostgreSQL
+        if: always()
+        run: docker rm -f disposable-postgres > /dev/null 2>&1 || true
+
+  test:
+    needs: [changed, prepare]
     if: needs.changed.outputs.worker == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     services:
       redis:
-        image: redis:7-alpine
+        # redis:7-alpine index digest, read 2026-11-18 (7.4.12); equal to .github/ci-images/redis (Dependabot renews both)
+        image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
         ports: ['6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
+      # Durable audit shipping (perf/audit-ship-durable): a SECOND, disposable Redis that audit-ship-durable.integration.spec
+      # drives into its memory limit (CONFIG SET maxmemory + noeviction), so no other suite ever meets an OOM Redis. Same
+      # pinned digest as `redis`. The suite FAILS (never skips) in CI when TEST_REDIS_OOM_URL is missing.
+      redis-oom:
+        image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+        ports: ['6390:6379']
         options: >-
           --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
     env:
       NODE_ENV: test
       DB_TARGET: local
       REDIS_URL: redis://localhost:6379
+      TEST_REDIS_OOM_URL: redis://localhost:6390
       EMAIL_DRIVER: LOGGER
       # X3.3 (XR-14): production runs only WORKER_SCHEDULER=bullmq (env.validation.ts refuses interval there); NODE_ENV=test
       # would otherwise default to interval. This sets the value env validation sees; no suite boots main.ts from
@@ -42,7 +93,7 @@ jobs:
       # checkout and built by the restricted-migrator fresh install; tests get TEST_DATABASE_URL (crewflow_app),
       # TEST_DATABASE_ADMIN_URL (bootstrap superuser) and TEST_DATABASE_CREWFLOW_URL (crewflow, provisioner tests).
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # P5 (PDF renderer migration): the Worker renders PDFs natively. Fails if @rab/worker or @rab/server declares or
@@ -52,22 +103,25 @@ jobs:
         run: node tools/check-no-browser-in-worker.cjs
       - uses: ./.github/actions/yarn-install
       - uses: ./.github/actions/restore-cache
-      # The lint target is `tsc --noEmit`, which resolves @rab/shared and @rab/emails through their built dist: build them
-      # first (on GitHub these jobs never got past checkout before, so the missing order was never visible).
-      - name: Build the workspace libraries (lint and the migration harness import them)
+      # lint and test get their library builds from Nx (nx.json: `dependsOn: ["^build"]`). This step stays because the
+      # test-database harness below runs on ts-node outside Nx and imports @rab/shared and @rab/emails through their built dist.
+      - name: Build the workspace libraries (the migration harness imports them)
         run: npx nx run-many -t build -p rab-shared,rab-emails
-      - run: npx nx run-many -t lint -p rab-worker,rab-server,rab-shared
-      - uses: ./.github/actions/disposable-postgres
+      # CI audit S8: rab-server is not linted here again. Its app code is still type-checked in this job (rab-worker's lint
+      # depends on ^build, and rab-server's build is `tsc -p tsconfig.app.json`); its full lint (app + spec configs) runs in
+      # ci-server, whose filter includes every path that can change rab-server (a subset of this workflow's worker filter).
+      - run: npx nx run-many -t lint -p rab-worker,rab-shared
       # Owner-login architecture (owner decision 2026-11-04): the suites run on a database built the way every install is
       # now built: the provider SQL (01-crewflow-owner.sql, psql as the cluster superuser) and Agent 1's migrate child as
       # crewflow_owner, followed by the head-state checks (ledger = chain, 1786721330000 absent, B3, reachability, golden
-      # posture). The legacy restricted-migrator build (CF-41) keeps its own job in ci-migration-security.yaml until PR #9.
-      - name: Build the test database the owner-login way (provider SQL, migrate child, head-state checks)
-        run: |
-          npx ts-node --transpile-only -P packages/rab-server/tsconfig.app.json packages/rab-server/src/database/typeorm/scripts/twenty-mode-check.ts ci-db
-        env:
-          TWENTY_PG_CONTAINER: disposable-postgres
-          TWENTY_CI_DB_FILE: ${{ runner.temp }}/test-database.env
+      # posture). Built once in `prepare`; restored here with new passwords and the head-state checks re-run before the
+      # suites (CI audit D). The legacy restricted-migrator build (CF-41) keeps its own job in ci-migration-security.yaml
+      # until the separated-mode retirement, Phase X X5.1 / LEGACY-NAMES-PLAN PR F.
+      - uses: ./.github/actions/test-database
+        with:
+          mode: restore
+          name: test-db-hws-on
+          expected-sha256: ${{ needs.prepare.outputs.db_sha256 }}
       # P5: no browser install. The Worker renders report PDFs natively (queues/rab-reports/render-pdf.util.ts); a test
       # that needed Chromium here would fail, which is the point (check-no-browser-in-worker.cjs above also refuses one).
       - name: Worker tests
@@ -115,13 +169,14 @@ jobs:
   # ledger does not contain it and phase-d-ci-suite-check.cjs refuses any other PHASE_D_D5 value. That checker also proves
   # the required suites actually ran (passed > 0) rather than skipped, from jest's JSON result.
   phase-d:
-    needs: changed
+    needs: [changed, prepare]
     if: needs.changed.outputs.worker == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     services:
       redis:
-        image: redis:7-alpine
+        # redis:7-alpine index digest, read 2026-11-18 (7.4.12); equal to .github/ci-images/redis (Dependabot renews both)
+        image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
         ports: ['6379:6379']
         options: >-
           --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
@@ -135,26 +190,25 @@ jobs:
       PHASE_D_SQL_APPROVED: 'true'
       PHASE_D_D5: before
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/yarn-install
       - uses: ./.github/actions/restore-cache
       - name: Build the workspace libraries (the database build imports them)
         run: npx nx run-many -t build -p rab-shared,rab-emails
-      - uses: ./.github/actions/disposable-postgres
       # Owner-login architecture: E5's gated Phase D suites now run "Phase D under one login" (M0-H F2). The in-place gates
       # accept only crewflow_owner, so the separated crewflow_worker login is refused at Worker boot (deploy 852c8991:
       # "connects as crewflow_worker, a schema role ... Every process connects as crewflow_owner"). The database is the
-      # owner-login install (ci-db) and TEST_DATABASE_WORKER_URL is the owner URL (twenty-test-env.cjs
-      # --worker-login-is-owner). Suites that assert the separated crewflow_worker identity or its exclusive privileges are
-      # I/P-class differences: they are migrated through the behaviour-change catalogue (BC-08/BC-10), never flipped.
-      - name: Build the test database the owner-login way (provider SQL, migrate child, head-state checks)
-        run: |
-          npx ts-node --transpile-only -P packages/rab-server/tsconfig.app.json packages/rab-server/src/database/typeorm/scripts/twenty-mode-check.ts ci-db
-        env:
-          TWENTY_PG_CONTAINER: disposable-postgres
-          TWENTY_CI_DB_FILE: ${{ runner.temp }}/test-database.env
+      # owner-login install (ci-db, built once in `prepare` and re-verified here) and TEST_DATABASE_WORKER_URL is the owner
+      # URL (twenty-test-env.cjs --worker-login-is-owner). Suites that assert the separated crewflow_worker identity or its
+      # exclusive privileges are I/P-class differences: they are migrated through the behaviour-change catalogue
+      # (BC-08/BC-10), never flipped.
+      - uses: ./.github/actions/test-database
+        with:
+          mode: restore
+          name: test-db-hws-on
+          expected-sha256: ${{ needs.prepare.outputs.db_sha256 }}
       - name: The gated migration 1786721330000 is NOT in the ledger (PHASE_D_D5=before is the real state)
         run: |
           set -euo pipefail
@@ -201,92 +255,49 @@ jobs:
         if: always()
         run: docker rm -f disposable-postgres > /dev/null 2>&1 || true
 
-  # Part C1: the legacy HWS OFF mode for the Worker suites, until C4 (see ci-server.yaml test-hws-off).
-  test-hws-off:
-    needs: changed
-    if: needs.changed.outputs.worker == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    services:
-      redis:
-        image: redis:7-alpine
-        ports: ['6379:6379']
-        options: >-
-          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
-    env:
-      NODE_ENV: test
-      DB_TARGET: local
-      REDIS_URL: redis://localhost:6379
-      EMAIL_DRIVER: LOGGER
-      WORKER_SCHEDULER: bullmq
-      HWS_RUNTIME_ENABLED: 'false'
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/yarn-install
-      - uses: ./.github/actions/restore-cache
-      - name: Build the workspace libraries
-        run: npx nx run-many -t build -p rab-shared,rab-emails
-      - uses: ./.github/actions/disposable-postgres
-      - name: Build the test database the owner-login way (provider SQL, migrate child, head-state checks)
-        run: |
-          npx ts-node --transpile-only -P packages/rab-server/tsconfig.app.json packages/rab-server/src/database/typeorm/scripts/twenty-mode-check.ts ci-db
-        env:
-          TWENTY_PG_CONTAINER: disposable-postgres
-          TWENTY_CI_DB_FILE: ${{ runner.temp }}/test-database.env
-      - name: Worker tests, HWS OFF
-        run: |
-          set -euo pipefail
-          set -a; source "${RUNNER_TEMP}/test-database.env"; set +a
-          test_env="$(node packages/rab-server/src/database/typeorm/scripts/twenty-test-env.cjs "$OWNER_DB" --source bootstrap)"
-          eval "$test_env"
-          unset TWENTY_MODE_TESTS CREWFLOW_OWNER_BOOTSTRAP_PASSWORD CREWFLOW_WORKER_BOOTSTRAP_PASSWORD CREWFLOW_APP_BOOTSTRAP_PASSWORD CREWFLOW_BOOTSTRAP_PASSWORD
-          status=0
-          npx nx run-many -t test -p rab-worker --skip-nx-cache --runInBand --testTimeout=180000 --output-style=stream '--testFile=worker-scan-adapters\.integration' || status=$?
-          npx nx run-many -t test -p rab-worker --skip-nx-cache --runInBand --testTimeout=180000 --output-style=stream '--testFile=^(?!.*worker-scan-adapters\.integration)' || status=$?
-          exit $status
-      - name: Stop PostgreSQL
-        if: always()
-        run: docker rm -f disposable-postgres > /dev/null 2>&1 || true
-
   # Part C2 (HWS-AUDIT-C2-SIZING.md §7 layer 2): the worker suites with every binder binding search_path = '' (the test-only
   # trap CREWFLOW_TEST_SEARCH_PATH_TRAP, refused outside NODE_ENV=test). Any unqualified table then fails with 42P01.
-  # REQUIRED since C2-7 (the ratchet baseline is empty and every suite passes under the trap): a failure fails the workflow.
-  # The owner adds "test-search-path-trap" (ci-worker) to branch protection.
+  # A failure fails the workflow (and the gate) wherever it runs. Owner decision 2026-12-09 (6): push to main and the
+  # nightly schedule only, not pull requests.
   test-search-path-trap:
-    needs: changed
-    if: needs.changed.outputs.worker == 'true'
+    needs: [changed, prepare]
+    if: needs.changed.outputs.worker == 'true' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     services:
       redis:
-        image: redis:7-alpine
+        # redis:7-alpine index digest, read 2026-11-18 (7.4.12); equal to .github/ci-images/redis (Dependabot renews both)
+        image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
         ports: ['6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
+      # The disposable OOM Redis of audit-ship-durable.integration.spec (see the `test` job).
+      redis-oom:
+        image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+        ports: ['6390:6379']
         options: >-
           --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
     env:
       NODE_ENV: test
       DB_TARGET: local
       REDIS_URL: redis://localhost:6379
+      TEST_REDIS_OOM_URL: redis://localhost:6390
       EMAIL_DRIVER: LOGGER
       WORKER_SCHEDULER: bullmq
       CREWFLOW_TEST_SEARCH_PATH_TRAP: 'true'
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/yarn-install
       - uses: ./.github/actions/restore-cache
       - name: Build the workspace libraries
         run: npx nx run-many -t build -p rab-shared,rab-emails
-      - uses: ./.github/actions/disposable-postgres
-      - name: Build the test database the owner-login way (provider SQL, migrate child, head-state checks)
-        run: |
-          npx ts-node --transpile-only -P packages/rab-server/tsconfig.app.json packages/rab-server/src/database/typeorm/scripts/twenty-mode-check.ts ci-db
-        env:
-          TWENTY_PG_CONTAINER: disposable-postgres
-          TWENTY_CI_DB_FILE: ${{ runner.temp }}/test-database.env
+      - uses: ./.github/actions/test-database
+        with:
+          mode: restore
+          name: test-db-hws-on
+          expected-sha256: ${{ needs.prepare.outputs.db_sha256 }}
       - name: Worker tests under the search_path trap
         run: |
           set -euo pipefail
@@ -305,24 +316,136 @@ jobs:
   # One always-reporting status for branch protection. A skipped matrix job never reports its expanded names
   # ("test (1)", ...), so a PR the change filter skips could never satisfy those required checks. This job always runs:
   # it fails if a required job failed or was cancelled, and accepts "skipped" only when `changed` succeeded and its
-  # filter output(s) (worker) said there was nothing to run; when the filter said run, every job must succeed.
+  # filter output(s) (worker) said there was nothing to run; when the filter said run, every job must succeed, EXCEPT
+  # the main/nightly-only jobs on a pull request, which are skipped there (owner decision 2026-12-09, 6); if one does
+  # run on a pull request it must still succeed.
+  # Owner answers 2026-12-19 (R1, R2, R7): the queue, QueueEvents, rate-limiter, scheduler and cache:flush suites run as the
+  # RESTRICTED `crewflow` ACL user against docker-compose.production.yml's own rab-redis (its pinned image, ACL entrypoint and
+  # redis-server command line, read from the file by packages/rab-docker/scripts/ci-restricted-redis.cjs). The job fails on
+  # any test failure AND on any denial Redis records in ACL LOG (NOPERM on a command, key or channel, or a failed login) or
+  # any growth of the NOAUTH / NOPERM / WRONGPASS error counters, including one a caller swallowed. `start` first proves the
+  # detector (CONFIG, KEYS, DEBUG, CLIENT SETINFO refused and logged). CI-only additions: a `ciaudit` user limited to ACL LOG
+  # and INFO, and a `citest` user limited to the suites' own FLUSHDB / MONITOR / CLIENT KILL (TEST_REDIS_ADMIN_URL; CLIENT KILL:
+  # owner decision 2026-12-22, H3 (b), CI-only); the crewflow app user is never widened, and tools/check-redis-acl-no-client-kill.cjs
+  # (ci-security) fails if a production or app ACL ever grants CLIENT KILL. The suites' own raw clients skip CLIENT SETINFO in this job
+  # only (CREWFLOW_TEST_REDIS_RESTRICTED_ACL, jest-setup.ts); the application's clients are held to it by
+  # redis-client-info.spec.ts. The three Redis passwords are random per run and masked.
+  restricted-redis-acl:
+    needs: [changed, prepare]
+    if: needs.changed.outputs.worker == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      NODE_ENV: test
+      DB_TARGET: local
+      EMAIL_DRIVER: LOGGER
+      WORKER_SCHEDULER: bullmq
+      CREWFLOW_TEST_REDIS_RESTRICTED_ACL: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/yarn-install
+      - uses: ./.github/actions/restore-cache
+      - name: Build the workspace libraries (the migration harness imports them)
+        run: npx nx run-many -t build -p rab-shared,rab-emails
+      - uses: ./.github/actions/test-database
+        with:
+          mode: restore
+          name: test-db-hws-on
+          expected-sha256: ${{ needs.prepare.outputs.db_sha256 }}
+      - name: Start docker-compose.production.yml's rab-redis (ACL users) and prove the denial detector
+        id: redis
+        run: |
+          set -euo pipefail
+          app="$(openssl rand -hex 32)"
+          audit="$(openssl rand -hex 32)"
+          testadmin="$(openssl rand -hex 32)"
+          echo "::add-mask::${app}"
+          echo "::add-mask::${audit}"
+          echo "::add-mask::${testadmin}"
+          # The Redis ACL hashes are computed HERE (sha256sum), never by JavaScript; masked like the passwords.
+          app_sha="$(printf %s "$app" | sha256sum | cut -d' ' -f1)"
+          audit_sha="$(printf %s "$audit" | sha256sum | cut -d' ' -f1)"
+          testadmin_sha="$(printf %s "$testadmin" | sha256sum | cut -d' ' -f1)"
+          echo "::add-mask::${app_sha}"
+          echo "::add-mask::${audit_sha}"
+          echo "::add-mask::${testadmin_sha}"
+          { echo "REDIS_CI_APP_PASSWORD=${app}"; echo "REDIS_CI_AUDIT_PASSWORD=${audit}"; echo "REDIS_CI_TEST_ADMIN_PASSWORD=${testadmin}"; } >> "$GITHUB_ENV"
+          REDIS_CI_APP_PASSWORD="$app" REDIS_CI_AUDIT_PASSWORD="$audit" REDIS_CI_TEST_ADMIN_PASSWORD="$testadmin" \
+            REDIS_CI_APP_PASSWORD_SHA256="$app_sha" REDIS_CI_AUDIT_PASSWORD_SHA256="$audit_sha" REDIS_CI_TEST_ADMIN_PASSWORD_SHA256="$testadmin_sha" \
+            node packages/rab-docker/scripts/ci-restricted-redis.cjs start
+      - name: Queue, QueueEvents, rate-limiter, scheduler and cache:flush suites as the restricted crewflow user
+        run: |
+          set -euo pipefail
+          set -a; source "${RUNNER_TEMP}/test-database.env"; set +a
+          test_env="$(node packages/rab-server/src/database/typeorm/scripts/twenty-test-env.cjs "$OWNER_DB" --source bootstrap)"  # a helper refusal fails the step here, not later
+          eval "$test_env"
+          unset TWENTY_MODE_TESTS CREWFLOW_OWNER_BOOTSTRAP_PASSWORD CREWFLOW_WORKER_BOOTSTRAP_PASSWORD CREWFLOW_APP_BOOTSTRAP_PASSWORD CREWFLOW_BOOTSTRAP_PASSWORD
+          # The application uses the crewflow user only. The tests' OWN FLUSHDB / MONITOR / CLIENT KILL go through
+          # TEST_REDIS_ADMIN_URL, the CI-only citest user (those commands and nothing else; helpers/test-redis.ts). The audit password never reaches a test.
+          export REDIS_URL="redis://crewflow:${REDIS_CI_APP_PASSWORD}@localhost:6379"
+          export TEST_REDIS_ADMIN_URL="redis://citest:${REDIS_CI_TEST_ADMIN_PASSWORD}@localhost:6379"
+          unset REDIS_CI_AUDIT_PASSWORD REDIS_CI_APP_PASSWORD REDIS_CI_TEST_ADMIN_PASSWORD
+          # Every queue (registry consumers, producers, metrics, shutdown), QueueEvents (ai-worker, email-delivery-reliability,
+          # dq5b), the schedulers (bullmq-scheduler, scheduler-intervals), the Worker's outbox publishers.
+          # Owner 2026-12-21: EVERY suite whose own client reaches REDIS_URL runs here too; tools/check-restricted-redis-suites.cjs
+          # (ci-security) fails when one is missing from these two regexes (the SMTP delivery, statement wake, storage cleanup
+          # and scan-adapter suites added with it; then the lifecycle, timer-off, first-seen and invitation-delivery suites,
+          # whose own setup moved off FLUSHDB / KEYS to helpers/test-redis-admin.ts).
+          worker='(queue-registry-consumers|bullmq-scheduler|scheduler-intervals|bullmq-shutdown|bullmq-metrics|ai-worker|email-delivery-reliability|dq5b-email-cumulative-attempts|audit-events-delivery|notify-fast-publish|email-publish-after-commit|dq4b-timer-triggers|email-smtp-twenty-delivery|shift-statement-wake|storage-cleanup-boot|storage-cleanup-failure-retry|worker-scan-adapters|attendance-lifecycle-42|dq4b-timer-triggers-off|dq5-daily-first-seen|member-invitation-delivery)\.integration'
+          # The rate limiters (HTTP throttler, login, MFA, reset e-mail, AI), the session and auth caches, the other caches,
+          # cache:flush (the real command class and the namespace flush), the AI turn queue, the admin queue, outbox and
+          # health operations.
+          # Added with the checker: the admin queue metrics follow-up, AI titles and turns, the metadata cache, the release floor's
+          # entity-cache epoch bump, the e-mail queue producer and the attendance per-user throttle. Then the invitation, OAuth
+          # handoff, field-permission and search suites and the L1 metadata cache, whose own setup moved off KEYS (its
+          # server-side CLIENT KILL TYPE pubsub runs as the citest user, owner decision 2026-12-22, H3 (b)). Then C2's
+          # every-replica routing refusal suite (two cache clients on this Redis, and the runner's entity-cache epoch bump).
+          # R1 (realtime link loss): the gateway + subscriber suite and its whole-app twin, whose CLIENT KILL TYPE pubsub also
+          # runs as citest.
+          server='((rate-limiting|login-attempt-limiter|mfa-attempt-limiter-wave4|forgot-password-email-limit|ai-limits|ai-usage-meter|core-entity-cache|workspace-metadata-cache|workspace-routing-every-replica|auth-cache-integrity|member-role-redis-cache|user-session-redis-cache|p1e-auth-context-cache|ai-turn-queue|admin-panel-queues|admin-outbox-operations|admin-health-indicators|entity-cache-flush|admin-panel-followup|ai-title|ai-turn|metadata-cache|release-floor|email-unique-across-organisations|google-oauth-handoff|member-invitation|member-role-record-field-permissions|w5-search|realtime-redis-link-loss)\.integration|cache-namespace-flush|email-queue\.service|attendance-per-user-throttle\.guard|metadata-l1-cache\.service|realtime-gateway\.redis-link-loss)\.spec'
+          status=0
+          mkdir -p "${RUNNER_TEMP}/jest-results"
+          # --skip-nx-cache: the environment (REDIS_URL, the restricted user) is not part of the nx task hash.
+          npx nx run-many -t test -p rab-worker --skip-nx-cache --runInBand --testTimeout=180000 --output-style=stream "--testFile=${worker}" \
+            --json "--outputFile=${RUNNER_TEMP}/jest-results/restricted-worker.json" || status=$?
+          npx nx run-many -t test -p rab-server --skip-nx-cache --runInBand --testTimeout=180000 --output-style=stream "--testFile=${server}" \
+            --json "--outputFile=${RUNNER_TEMP}/jest-results/restricted-server.json" || status=$?
+          # Every selected file ran and passed something (a suite that skipped itself would prove nothing).
+          node -e 'const fs=require("fs");let bad=0;for(const f of process.argv.slice(1)){if(!fs.existsSync(f)){console.log(`::error::no jest result: ${f}`);bad=1;continue}const r=JSON.parse(fs.readFileSync(f,"utf8"));for(const t of r.testResults){const n=s=>t.assertionResults.filter(a=>a.status===s).length;const name=t.name.split(/[\\/]/).slice(-2).join("/");const ok=t.status==="passed"&&n("failed")===0&&n("passed")>0;console.log(`${ok?"OK":"FAILED-FILE"} ${name} passed=${n("passed")} failed=${n("failed")} skipped=${n("pending")}`);if(!ok)bad=1}console.log(`jest ${f.split(/[\\/]/).pop()}: suites=${r.numTotalTestSuites} tests=${r.numTotalTests} failed=${r.numFailedTests}`);if(!r.numTotalTestSuites)bad=1}process.exit(bad)' "${RUNNER_TEMP}"/jest-results/restricted-worker.json "${RUNNER_TEMP}"/jest-results/restricted-server.json || status=1
+          exit $status
+      - name: No ACL denial was recorded while the suites ran as crewflow
+        if: always() && steps.redis.outcome == 'success'
+        run: node packages/rab-docker/scripts/ci-restricted-redis.cjs check
+      - name: Stop Redis and PostgreSQL
+        if: always()
+        run: |
+          node packages/rab-docker/scripts/ci-restricted-redis.cjs stop || true
+          docker rm -f disposable-postgres > /dev/null 2>&1 || true
+
   ci-worker-gate:
     name: ci-worker gate
-    needs: [changed, test, test-hws-off, phase-d, test-search-path-trap]
+    needs: [changed, prepare, test, phase-d, test-search-path-trap, restricted-redis-acl]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Every required ci-worker job succeeded, or was skipped by the change filter
+      - name: Every required ci-worker job succeeded, or was skipped by the change filter or the event
         env:
           RESULTS: ${{ toJSON(needs) }}
           # The changed-files outputs this workflow's `if:` conditions read: the suites run when any of them is 'true'.
           FILTER_OUTPUTS: worker
+          EVENT: ${{ github.event_name }}
+          # Jobs that run on push to main and on the nightly schedule only: on a pull request they are skipped by design.
+          NOT_ON_PULL_REQUESTS: test-search-path-trap
         run: |
           python3 - <<'EOF'
           import json, os, sys
           needs = json.loads(os.environ['RESULTS'])
           keys = os.environ['FILTER_OUTPUTS'].split()
+          event = os.environ['EVENT']
+          not_on_pr = set(os.environ['NOT_ON_PULL_REQUESTS'].split())
           for k, v in sorted(needs.items()):
               print(f"{k}: {v['result']}")
           changed = needs.get('changed') or {}
@@ -331,16 +454,36 @@ jobs:
               sys.exit(1)
           outputs = changed.get('outputs') or {}
           flags = {k: outputs.get(k) for k in keys}
-          print(f"change filter outputs: {flags}")
+          print(f"event: {event}; change filter outputs: {flags}")
           if not flags or any(v not in ('true', 'false') for v in flags.values()):
               print(f"::error::change filter outputs are missing or not 'true'/'false': {flags}")
               sys.exit(1)
-          should_run = 'true' in flags.values()
-          allowed = ('success',) if should_run else ('success', 'skipped')
-          jobs = {k: v['result'] for k, v in needs.items() if k != 'changed'}
-          bad = {k: r for k, r in jobs.items() if r not in allowed}
-          if not jobs or bad:
-              print(f"::error::required jobs did not {'succeed' if should_run else 'succeed or skip'}: {bad}")
+          missing = not_on_pr - set(needs)
+          if missing:
+              print(f"::error::the gate does not depend on {sorted(missing)}")
               sys.exit(1)
-          print('the change filter ' + ('ran the suites and every one succeeded' if should_run else 'skipped the suites (no relevant change)'))
+          should_run = 'true' in flags.values()
+          if event in ('schedule', 'workflow_dispatch') and not should_run:
+              print(f"::error::a {event} run must run every suite, but the filter said nothing to run")
+              sys.exit(1)
+          jobs = {k: v['result'] for k, v in needs.items() if k != 'changed'}
+          bad = {}
+          for k, r in jobs.items():
+              if not should_run:
+                  allowed = ('success', 'skipped')
+              elif event == 'pull_request' and k in not_on_pr:
+                  allowed = ('skipped', 'success')
+              else:
+                  allowed = ('success',)
+              if r not in allowed:
+                  bad[k] = r
+          if not jobs or bad:
+              print(f"::error::required jobs did not end as required for this event: {bad}")
+              sys.exit(1)
+          if not should_run:
+              print('the change filter skipped the suites (no relevant change)')
+          elif event == 'pull_request':
+              print('every pull-request job succeeded; the search_path-trap variant runs on main and nightly')
+          else:
+              print('every job, including the search_path-trap variant, succeeded')
           EOF

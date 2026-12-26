@@ -31,6 +31,7 @@ import { runShiftReportSchedulerCycle } from '../../queues/rab-reports/shift-rep
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { SmtpSink } from './helpers/smtp-sink';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
+import { testRedisAdminUrl, wipeTestRedis } from './helpers/test-redis-admin';
 import { integrationTestDatabaseReady } from '@rab/server/database/typeorm/core/integration-test-database-gate';
 import { businessTable } from './helpers/hws-fixtures';
 import { businessTables } from '@rab/server/engine/core-modules/tenant/business-tables';
@@ -198,9 +199,16 @@ describeIfDb('attendance lifecycle — 42 steps (integration, end to end)', () =
     sink = new SmtpSink();
     await sink.start(LIFECYCLE_SMTP_PORT);
 
-    const flush = new Redis(process.env.REDIS_URL!);
-    await flush.flushdb(); // dedicated DB index 8 — never the shared dev queue
-    await flush.quit();
+    // Dedicated DB index 8 — never the shared dev queue. FLUSHDB is the test's own reset: a separate test-only connection
+    // (helpers/test-redis-admin.ts), never the app user; wipeTestRedis proves both are on db 8 first.
+    const flush = new Redis(testRedisAdminUrl());
+    const appRedis = new Redis(process.env.REDIS_URL!);
+    try {
+      await wipeTestRedis(flush, appRedis);
+    } finally {
+      await flush.quit();
+      await appRedis.quit();
+    }
 
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
     app = moduleRef.createNestApplication();
@@ -233,9 +241,9 @@ describeIfDb('attendance lifecycle — 42 steps (integration, end to end)', () =
     // Every report goes through renderReportPdf (data-in seam; native only since P5, no browser): record the HTML its
     // data renders to through the shared view-model and the rab-server template, then render the real (native) PDF.
     const originalRenderReportPdf = renderPdf.renderReportPdf;
-    renderDocSpy = jest.spyOn(renderPdf, 'renderReportPdf').mockImplementation(async (doc, env) => {
+    renderDocSpy = jest.spyOn(renderPdf, 'renderReportPdf').mockImplementation(async (doc) => {
       renderedHtml.push(reportHtmlFor(doc));
-      return originalRenderReportPdf(doc, env);
+      return originalRenderReportPdf(doc);
     });
 
     // ---- setup (not numbered): identities ---------------------------------

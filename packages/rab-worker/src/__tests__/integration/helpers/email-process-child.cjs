@@ -35,15 +35,10 @@ const {
     ...coreDataSourceOptions,
     url: testDb.adminUrl,
   }).initialize();
-  // TenantContextService now takes (dataSource, schemaResolver, environment) — this script
-  // predates that, caught live via "Cannot read properties of undefined (reading 'get')" when
-  // runInTenantContext's own HWS_RUNTIME_ENABLED check ran against an undefined environment
-  // (P2.2 fix). schemaResolver has no constructor deps; environment is a minimal fake covering
-  // the one key TenantContextService actually reads here (confirmed by reading every
-  // this.environment.* call site in that file, not assumed) — HWS is off in this legacy-mode test.
-  const tenantContext = new TenantContextService(app, new SchemaResolverService(), {
-    get: (key) => (key === 'HWS_RUNTIME_ENABLED' ? false : undefined),
-  });
+  // TenantContextService takes (dataSource, schemaResolver, replica?) — Part C4 removed the environment argument (the
+  // HWS_RUNTIME_ENABLED switch is retired), so nothing is passed third: a third argument would be taken as the replica.
+  // The email send path binds an organisation-only context (workspaceId null), which binds 'core' as before.
+  const tenantContext = new TenantContextService(app, new SchemaResolverService());
   process.send({ ready: true });
   process.once('message', async ({ id, organisationId }) => {
     try {

@@ -1,20 +1,37 @@
 import Foundation
 
 /// Money is always an integer number of pence (CLAUDE.md). Never a Double.
-/// Formatting is identical to the Flutter app's `formatPence` /
-/// `payRateLabel` / `estimatedPayLabel`
-/// (packages/rab-mobile/lib/core/theme/money.dart): `£<pounds>.<pp>`, no
-/// thousands separator.
+/// Formatting matches the web's `formatPence`
+/// (packages/rab-shared/src/utils/money.ts), which prints the en-GB GBP
+/// currency format of `Intl.NumberFormat`: the sign before the pound sign,
+/// comma thousands separators, two decimals (`-£1,234.56`). Owner decision:
+/// the phone apps print money exactly like the website. The Flutter app's
+/// `formatPence` (packages/rab-mobile/lib/core/theme/money.dart) is the same,
+/// and all three test suites read the same table of cases,
+/// packages/rab-shared/src/utils/money-format-cases.json.
 ///
-/// PARITY NOTE (flagged, not invented): like Flutter, a NEGATIVE amount
-/// under £1 loses its sign (-50 → "£0.50") because pounds truncate toward
-/// zero. Kept identical deliberately for parity (not verified whether any
-/// mobile surface can receive a negative amount). Fix both apps together.
+/// Built with integer arithmetic, not `NumberFormatter`, so the output never
+/// depends on the device locale, the OS's ICU data or a Double conversion.
+/// The sign is taken from `pence`; pounds and pence come from the magnitude
+/// (`Int64.magnitude`, so `Int64.min` is safe too).
 public enum Money {
     public static func formatPence(_ pence: Int64) -> String {
-        let pounds = pence / 100
-        let remainder = abs(Int(pence % 100))
-        return "£\(pounds)." + (remainder < 10 ? "0\(remainder)" : "\(remainder)")
+        let sign = pence < 0 ? "-" : ""
+        let magnitude = pence.magnitude // UInt64: also safe for Int64.min
+        let pounds = groupThousands(String(magnitude / 100))
+        let remainder = magnitude % 100
+        return "\(sign)£\(pounds)." + (remainder < 10 ? "0\(remainder)" : "\(remainder)")
+    }
+
+    /// "1234567" → "1,234,567".
+    private static func groupThousands(_ digits: String) -> String {
+        let count = digits.count
+        var out = ""
+        for (index, digit) in digits.enumerated() {
+            if index > 0 && (count - index) % 3 == 0 { out.append(",") }
+            out.append(digit)
+        }
+        return out
     }
 
     /// ASSUMPTION carried over from Flutter (display only, flagged to the

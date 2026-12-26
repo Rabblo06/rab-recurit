@@ -2,7 +2,7 @@ import { assertTransition, EmailOutboxStatus, USER_STATUS_TRANSITIONS, UserStatu
 import { ConflictException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { EntityManager, QueryFailedError } from 'typeorm';
 
-import { EmailOutbox, User } from '../../../modules/identity/entities';
+import { EmailOutbox, User } from '../identity/entities';
 import { AuditAction, AuditService } from '../audit/audit.service';
 import { PlatformAdminService } from '../platform-admin/platform-admin.service';
 import { AuthContext } from '../tenant/auth-context.interface';
@@ -15,6 +15,7 @@ import { WorkspaceMembershipService } from '../tenant/workspace-membership.servi
 import { bindBusinessSchema, boundBusinessSchema, businessSearchPath, businessTables, CORE_BUSINESS_SCHEMA, restoreBusinessSchema, snapshotBusinessSchema } from '../tenant/business-tables';
 import { SchemaResolverService, WorkspaceRoutingError, workspaceSchemaName } from '../tenant/schema-resolver.service';
 import { clearWorkspaceUserReferences, workspaceRestrictReference } from '../core-references/workspace-user-references';
+import { isForeignKeyRefusal } from '../../../database/postgres/sqlstate';
 
 /**
  * Codes the frontend maps to a specific, safe message — never the raw FK detail. Since owner decision 0g (2026-11-14) a
@@ -115,6 +116,9 @@ export class UserDeletionService {
       throw new UserDeletionBlockedException('CANNOT_DELETE_SELF', 'You cannot delete your own account.');
     }
     if (await this.platformAdmin.isPlatformAdminTx(manager, { userId: targetUserId })) {
+      // Security review of #264, F2: to a tenant-side actor the platform administrator's account does not exist (404, CLAUDE.md);
+      // only another platform admin learns that it is blocked.
+      if (!(await this.platformAdmin.isPlatformAdminTx(manager, { userId: ctx.userId }))) throw new NotFoundException('User not found.');
       throw new UserDeletionBlockedException('CANNOT_DELETE_PLATFORM_ADMIN', 'This account holds the platform administrator claim and cannot be deleted.');
     }
     const [owns] = await manager.query<Array<{ owns: boolean }>>(`SELECT core.user_owns_manager_workspace($1) AS owns`, [targetUserId]);
@@ -420,14 +424,30 @@ export class UserDeletionService {
    */
   private async findProtectedHistory(manager: EntityManager, userId: string): Promise<string | null> {
     const t = businessTables(manager); // C2: the scope inEveryScope bound for this visit
+    // Structure level 28 (M4 §13 PR 2): breaks and sync receipts are pay evidence (A11: anonymise, retain) and RESTRICT the
+    // delete of their staff profile, attendance and shift. A READY workspace schema still below level 28 has neither table:
+    // it cannot be checked, so the hard delete is not safe there (soft delete instead), never a 42P01.
+    const [present] = await manager.query<Array<{ ok: boolean }>>(`SELECT to_regclass($1) IS NOT NULL AND to_regclass($2) IS NOT NULL AS ok`, [
+      t.attendance_break,
+      t.attendance_sync_receipt,
+    ]);
+    if (present?.ok !== true) throw new UnverifiableWorkspace();
     const checks: Array<[string, string]> = [
       ['shift_created_by', `SELECT 1 FROM ${t.shift} WHERE created_by = $1 LIMIT 1`],
       ['job_role_created_by', `SELECT 1 FROM ${t.job_role} WHERE created_by = $1 LIMIT 1`],
       ['venue_created_by', `SELECT 1 FROM ${t.venue} WHERE created_by = $1 LIMIT 1`],
       ['payroll_decision_actor', `SELECT 1 FROM ${t.payroll_record} WHERE approved_by = $1 OR rejected_by = $1 LIMIT 1`],
+      // M4 §11 (security review of #305): attendance is visible only to its staff member, the workspace's managers, the
+      // shift's Venue Managers and the Worker, so a caller who is not a manager of this scope may not see every on-behalf
+      // punch here. That cannot hide one: this path runs only for a NEVER-ACTIVATED invite (status invited / invite_expired,
+      // last_login_at IS NULL, see deleteUser), and punching someone in or out on their behalf needs a signed-in session, so
+      // such a target can never be clock_in_by / clock_out_by. Its own staff history is caught through shift_assignment
+      // (tenant-wide visible; every attendance has one) by staffWithHistory / historyLost.
       ['attendance_on_behalf_actor', `SELECT 1 FROM ${t.attendance} WHERE clock_in_by = $1 OR clock_out_by = $1 LIMIT 1`],
       ['job_offer_actor', `SELECT 1 FROM ${t.job_offer} WHERE created_by = $1 OR confirmed_by = $1 OR rejected_by = $1 LIMIT 1`],
       ['user_note_subject', `SELECT 1 FROM ${t.user_note} WHERE subject_user_id = $1 LIMIT 1`],
+      // A receipt records the session user who wrote it (staff own session only, by its INSERT policy).
+      ['attendance_sync_receipt_user', `SELECT 1 FROM ${t.attendance_sync_receipt} WHERE user_id = $1 LIMIT 1`],
       [
         'staff_operational_history',
         `SELECT 1 FROM ${t.staff_profile} sp
@@ -439,6 +459,8 @@ export class UserDeletionService {
                OR EXISTS (SELECT 1 FROM ${t.shift_request_staff} rs WHERE rs.staff_profile_id = sp.id)
                OR EXISTS (SELECT 1 FROM ${t.venue_manager_staff} vs WHERE vs.staff_profile_id = sp.id)
                OR EXISTS (SELECT 1 FROM ${t.replacement_request} rr WHERE rr.selected_staff_profile_id = sp.id)
+               OR EXISTS (SELECT 1 FROM ${t.attendance_break} ab WHERE ab.staff_profile_id = sp.id)
+               OR EXISTS (SELECT 1 FROM ${t.attendance_sync_receipt} ar WHERE ar.staff_profile_id = sp.id)
              )
            LIMIT 1`,
       ],
@@ -458,6 +480,7 @@ export class UserDeletionService {
          SELECT staff_profile_id FROM ${t.shift_assignment} UNION SELECT staff_profile_id FROM ${t.job_offer} UNION SELECT staff_profile_id FROM ${t.attendance}
          UNION SELECT staff_profile_id FROM ${t.shift_request_staff} UNION SELECT staff_profile_id FROM ${t.venue_manager_staff}
          UNION SELECT selected_staff_profile_id FROM ${t.replacement_request} WHERE selected_staff_profile_id IS NOT NULL
+         UNION SELECT staff_profile_id FROM ${t.attendance_sync_receipt}
        ) h
        WHERE NOT EXISTS (SELECT 1 FROM ${t.staff_profile} sp WHERE sp.id = h.staff_profile_id)`,
     );
@@ -476,6 +499,7 @@ export class UserDeletionService {
           AND NOT EXISTS (SELECT 1 FROM ${t.shift_request_staff} WHERE staff_profile_id = p.id)
           AND NOT EXISTS (SELECT 1 FROM ${t.venue_manager_staff} WHERE staff_profile_id = p.id)
           AND NOT EXISTS (SELECT 1 FROM ${t.replacement_request} WHERE selected_staff_profile_id = p.id)
+          AND NOT EXISTS (SELECT 1 FROM ${t.attendance_sync_receipt} WHERE staff_profile_id = p.id)
         LIMIT 1`,
       [before],
     );
@@ -506,7 +530,8 @@ export function hardDeleteFallbackReason(error: unknown): string | null {
   if (error instanceof UnverifiableWorkspace) return 'unverifiable_workspace';
   if (error instanceof QueryFailedError) {
     const driver = error.driverError as { code?: string; constraint?: string; table?: string } | undefined;
-    if (driver?.code === '23503') return `foreign_key:${driver.constraint ?? 'unknown'}:${driver.table ?? 'unknown'}`;
+    // 23503, or 23001 on PostgreSQL 18 for the RESTRICT keys (payroll evidence, core."user" references): same meaning.
+    if (isForeignKeyRefusal(driver?.code)) return `foreign_key:${driver?.constraint ?? 'unknown'}:${driver?.table ?? 'unknown'}`;
     if (driver?.code === '53200' || driver?.code === '55P03') return `locks:${driver.code}`;
   }
   return null;

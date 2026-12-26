@@ -15,8 +15,10 @@ import 'package:rab_staff/core/theme/tokens.dart';
 import 'package:rab_staff/core/widgets/rab_auth_sheet.dart';
 import 'package:rab_staff/features/login/login_sheet_content.dart';
 import 'support/biometric_test_support.dart';
+import 'support/reduced_motion.dart';
 
 void main() {
+  reduceMotionForEachTest();
   setUp(() => stubSecureStorageChannel({}));
   tearDown(clearSecureStorageChannel);
   for (final target in ['staff_app', 'venue_manager_app']) {
@@ -197,16 +199,20 @@ void main() {
           });
           await tester.pumpAndSettle();
           expect(calls, 1);
+          final message = status == 401
+              ? 'Invalid email or password.'
+              : status == 403
+              ? 'This account does not have access to the $appName.'
+              : 'Too many requests. Please try again in 2 minutes.';
+          // Persistent on the sheet, plus a transient toast on top.
           expect(
-            find.text(
-              status == 401
-                  ? 'Invalid email or password.'
-                  : status == 403
-                  ? 'This account does not have access to the $appName.'
-                  : 'Too many requests. Please try again in 2 minutes.',
+            find.descendant(
+              of: find.byKey(const ValueKey('login-error')),
+              matching: find.text(message),
             ),
             findsOneWidget,
           );
+          expect(find.text(message), findsNWidgets(2));
           if (status == 429) {
             expect(tester.widget<FilledButton>(button).onPressed, isNull);
           }

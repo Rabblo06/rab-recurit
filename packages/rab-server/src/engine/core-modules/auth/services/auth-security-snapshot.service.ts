@@ -4,9 +4,10 @@ import { DataSource, EntityManager } from 'typeorm';
 
 import type { AuthSecuritySnapshot } from '../../tenant/auth-context.interface';
 import { TenantContextService } from '../../tenant/tenant-context.service';
+import { repeatableReadTransaction } from '../../../../database/postgres/repeatable-read-transaction';
 import { AuthContextCacheService } from './auth-context-cache.service';
 import { SecurityVersionService } from './security-version.service';
-import { SessionValidityService } from './session-validity.service';
+import { LAST_SEEN_BUMP_THRESHOLD, SessionLivenessFlags, SessionValidityService } from './session-validity.service';
 import { idleOverrideMsFor } from '../session-policy';
 import { timeStage } from '../../../observability/request-context';
 
@@ -26,10 +27,13 @@ export type { AuthSecuritySnapshot };
  *     never from the JWT claim or `user_session.workspace_id` alone.
  *   - `SessionValidityService.assertActive` (the existing, unmodified P1B/P1B.1 service) — same
  *     family-liveness check, same `UserSession` revocation/cutover semantics, same bounded
- *     5-minute `last_seen_at` bump. Called with THIS transaction's own manager, not a fresh one —
- *     zero duplicated session-liveness logic, zero extra transaction.
- *   - `TenantContextService.bindCoreIdentityGucs` (new, but a thin public wrapper around that
- *     service's own existing private `bindGucs` — not a second tenant-context implementation).
+ *     5-minute `last_seen_at` bump. Called with THIS transaction's own manager, not a fresh one.
+ *     Layer 1 (2026-12-17, M3): its liveness flags are read in the security statement itself and decided by
+ *     `SessionValidityService.assertLivenessFlags` (the same decision assertActive makes); assertActive itself then runs
+ *     only when the bump is due and the request is not background traffic.
+ *   - `TenantContextService.resolveMembershipAndBindCoreIdentity` (layer 1, M2): the membership function, the
+ *     transaction-local role reset (TO-1) and the core identity bind in one statement, defined next to every other
+ *     binding statement in tenant-context.service.ts — not a second tenant-context implementation.
  *
  * AUTHORIZATION LINEARIZATION POINT (P1C §9): this transaction's `REPEATABLE READ` snapshot,
  * acquired at its first statement, IS the point in time this request's authorization decision is
@@ -66,6 +70,11 @@ interface SecurityRow {
   effective_permissions: string[] | null;
 }
 
+/** M3: the security row plus the session-liveness flags and whether the `last_seen_at` bump is due, from ONE statement. */
+interface SecurityAndLivenessRow extends SecurityRow, SessionLivenessFlags {
+  bump_due: boolean;
+}
+
 const MAX_SERIALIZATION_RETRIES = 3;
 
 @Injectable()
@@ -93,18 +102,17 @@ export class AuthSecuritySnapshotService {
    */
   async build(params: { sid: string; sub: string; org: string; webSessionTokenHash?: string | null; background?: boolean }): Promise<AuthSecuritySnapshot | null> {
     return this.withSerializationRetry(() =>
-      this.dataSource.transaction('REPEATABLE READ', async (manager) => {
-        const resolved = await timeStage('security_membership', () => this.resolveMembership(manager, params.sid));
+      // M4 (SQL-4): the same REPEATABLE READ transaction, opened with ONE statement.
+      repeatableReadTransaction(this.dataSource, async (manager) => {
+        // M2 (SQL-2): membership resolution, the transaction-local role reset (TO-1) and the core identity bind in ONE
+        // statement. Same function, same snapshot; the token's sub/org are only a filter (a disagreeing membership binds
+        // nothing and comes back as null → 401, exactly as before). Binds what bindCoreIdentityGucs bound (role '').
+        const resolved = await timeStage('security_membership', () =>
+          this.tenantContext.resolveMembershipAndBindCoreIdentity(manager, params.sid, { userId: params.sub, organisationId: params.org }),
+        );
         if (!resolved || resolved.userId !== params.sub || resolved.organisationId !== params.org) {
           return null;
         }
-
-        await this.tenantContext.bindCoreIdentityGucs(manager, {
-          organisationId: resolved.organisationId,
-          workspaceId: resolved.workspaceId,
-          userId: resolved.userId,
-          role: '',
-        });
 
         // P2.2 — roles/isPlatformAdmin are resolved BEFORE the session-liveness check now (moved
         // up from after it), specifically so the idle-timeout policy's privileged override (owner
@@ -112,14 +120,14 @@ export class AuthSecuritySnapshotService {
         // 30-minute inactivity policy regardless of... application target") can use THIS request's
         // own freshly-resolved role data, never a value frozen at session creation — see
         // `isPrivilegedIdleClass()`'s own doc comment in session-policy.ts. The one cost of this
-        // reordering: an already-dead session now also pays for a cache lookup (or `loadSecurityRow`
+        // reordering: an already-dead session now also pays for a cache lookup (or `loadSecurityAndLivenessRow`
         // on a cache miss) before being rejected, where it previously failed fast — accepted
         // deliberately, since correctness here matters more than that one rare-path cost.
         //
         // P1E: entirely skipped when AUTH_CONTEXT_CACHE_ENABLED is false (the default) — the
         // disabled path below is byte-for-byte what P1C already shipped, with zero added queries,
         // never just a no-op cache lookup bolted onto the same cost. `cacheKey` stays null, `get`
-        // is never called, and the single `loadSecurityRow` + below is unchanged.
+        // is never called, and the single `loadSecurityAndLivenessRow` below is unchanged.
         let cacheKey: string | null = null;
         let cachedSnapshot: Omit<AuthSecuritySnapshot, 'userId' | 'organisationId' | 'workspaceId'> | null = null;
         if (this.authContextCache.isEnabled()) {
@@ -151,35 +159,50 @@ export class AuthSecuritySnapshotService {
           }
         }
 
-        const security = cachedSnapshot ?? {
-          ...(await timeStage('security_roles_permissions', async () => {
-            const row = await this.loadSecurityRow(manager, resolved.userId, resolved.organisationId);
-            return {
-              accountStatus: row.status,
-              mustResetPassword: row.must_reset_password,
-              roles: row.roles ?? [],
-              isPlatformAdmin: row.is_platform_admin,
-              maintenanceModeEnabled: row.maintenance_enabled,
-              organisationSuspended: row.organisation_suspended,
-              effectivePermissions: new Set(row.effective_permissions ?? []),
-            };
-          })),
-        };
+        // M3 (SQL-3): with no cached snapshot, the security row and the session-liveness flags come from ONE statement
+        // (same snapshot). The flags are decided by SessionValidityService.assertLivenessFlags, the same decision
+        // assertActive makes, on every request.
+        let bumpDue = true;
+        let security: Omit<AuthSecuritySnapshot, 'userId' | 'organisationId' | 'workspaceId'>;
+        if (cachedSnapshot) {
+          security = cachedSnapshot;
+        } else {
+          const row = await timeStage('security_roles_permissions', () =>
+            this.loadSecurityAndLivenessRow(manager, resolved.userId, resolved.organisationId, params.sid, params.webSessionTokenHash ?? null),
+          );
+          this.sessionValidity.assertLivenessFlags(row);
+          bumpDue = row.bump_due === true;
+          security = {
+            accountStatus: row.status,
+            mustResetPassword: row.must_reset_password,
+            roles: row.roles ?? [],
+            isPlatformAdmin: row.is_platform_admin,
+            maintenanceModeEnabled: row.maintenance_enabled,
+            organisationSuspended: row.organisation_suspended,
+            effectivePermissions: new Set(row.effective_permissions ?? []),
+          };
+        }
 
         // Reused, unmodified family-liveness/UserSession-revocation/cutover/last_seen logic — same
         // as every other caller of this service — PLUS the idle-timeout privileged override,
         // computed from the roles/isPlatformAdmin just resolved above. Throws UnauthorizedException
         // on failure; propagated as-is, never caught/reinterpreted here.
-        await timeStage('security_session', () =>
-          this.sessionValidity.assertActive(manager, {
-            userId: resolved.userId,
-            organisationId: resolved.organisationId,
-            sid: params.sid,
-            idleOverrideMs: idleOverrideMsFor(security.roles, security.isPlatformAdmin),
-            webSessionTokenHash: params.webSessionTokenHash ?? null,
-            background: params.background === true,
-          }),
-        );
+        // M3: after the merged statement this runs only when it can change something: the `last_seen_at` bump is due (last
+        // seen more than LAST_SEEN_BUMP_THRESHOLD ago, not revoked) and the request is not background traffic (CF-20: a
+        // background request never bumps). It then re-checks and bumps exactly as before. With a cached snapshot (the
+        // AUTH_CONTEXT_CACHE path) it always runs, as before.
+        if (cachedSnapshot || (bumpDue && params.background !== true)) {
+          await timeStage('security_session', () =>
+            this.sessionValidity.assertActive(manager, {
+              userId: resolved.userId,
+              organisationId: resolved.organisationId,
+              sid: params.sid,
+              idleOverrideMs: idleOverrideMsFor(security.roles, security.isPlatformAdmin),
+              webSessionTokenHash: params.webSessionTokenHash ?? null,
+              background: params.background === true,
+            }),
+          );
+        }
 
         if (cacheKey && !cachedSnapshot) {
           // Fire-and-forget from the caller's point of view (awaited here only so the write
@@ -209,39 +232,33 @@ export class AuthSecuritySnapshotService {
     );
   }
 
-  private async resolveMembership(
-    manager: EntityManager,
-    sid: string,
-  ): Promise<{ userId: string; organisationId: string; workspaceId: string | null } | null> {
-    // Identical call `WorkspaceResolverService.resolveForSession` already makes — same SECURITY
-    // DEFINER function, same pre-auth semantics (no GUCs need to be bound yet; this is what
-    // establishes the identity those GUCs will then be bound to). Run here, inside THIS
-    // transaction, rather than on a separate unbound connection, so it participates in the same
-    // REPEATABLE READ snapshot as everything that follows it.
-    const [row] = await manager.query<Array<{ user_id: string; organisation_id: string; workspace_id: string | null }>>(
-      'SELECT user_id, organisation_id, workspace_id FROM core.resolve_membership_for_session($1)',
-      [sid],
-    );
-    if (!row) return null;
-    return { userId: row.user_id, organisationId: row.organisation_id, workspaceId: row.workspace_id ?? null };
-  }
-
   /**
    * ONE statement for every remaining security input: account status/must-reset (`core."user"`),
    * roles (`core.user_role`/`core.role`), platform-admin (the existing, unmodified
    * `core.is_active_platform_admin` SECURITY DEFINER function), maintenance mode
-   * (`core.platform_config`), and effective permissions (`core.user_role` → `core.role_permission`
-   * → `core.permission`, overridden by `core.user_permission_override` — the exact same
-   * override-then-role precedence `PermissionsService.userHasPermissionTx` already implements,
-   * generalised here to every permission key at once instead of one at a time).
+   * (`core.platform_config`), and effective permissions (`core.effective_permission_keys`, §76a: the
+   * one definition `PermissionsService` also calls — role grants, the CEO role's role-wide categories,
+   * per-user overrides — so the guard and the service can never disagree).
+   *
+   * M3 (SQL-3): plus the session-liveness flags SessionValidityService.assertActive reads (same definitions: a live,
+   * unexpired refresh-token family for this user AND organisation; the `core.user_session` row's existence, revocation,
+   * idle expiry and, for a cookie, its token hash, F-06) and `bump_due` (the row is not revoked and was last seen more
+   * than LAST_SEEN_BUMP_THRESHOLD ago, the bump UPDATE's own condition). Read only: the bump stays assertActive's UPDATE.
    *
    * CTEs purely for readability — this is one SQL statement, not several round trips. Kept as a
    * single query deliberately (P1C §8: "do not create an unreadable giant query simply to reach
    * '1 SQL' — correctness and maintainability outrank an artificial statement-count target"); each
    * named CTE below is independently as simple as the single-purpose query it replaces.
    */
-  private async loadSecurityRow(manager: EntityManager, userId: string, organisationId: string): Promise<SecurityRow> {
-    const [row] = await manager.query<SecurityRow[]>(
+  private async loadSecurityAndLivenessRow(
+    manager: EntityManager,
+    userId: string,
+    organisationId: string,
+    sid: string,
+    webSessionTokenHash: string | null,
+  ): Promise<SecurityAndLivenessRow> {
+    const [row] = await manager.query<SecurityAndLivenessRow[]>(
+      // sql-injection-reviewed: the only interpolation is LAST_SEEN_BUMP_THRESHOLD, a code constant (session-validity.service.ts); every value is a bound $n parameter.
       `WITH user_row AS (
          -- Owner 0g: a soft-deleted account has no security row (status NULL → 401 below), whatever its status column says.
          SELECT status, must_reset_password FROM core."user" WHERE id = $1 AND deleted_at IS NULL LIMIT 1
@@ -261,27 +278,23 @@ export class AuthSecuritySnapshotService {
        org_suspension AS (
          SELECT suspended_at FROM core.organisation WHERE id = $2
        ),
-       role_perms AS (
-         SELECT DISTINCT p.key
-           FROM core.user_role ur
-           -- Only roles visible under RLS (G5): another workspace's custom role never contributes here.
-           JOIN core.role r ON r.id = ur.role_id
-           JOIN core.role_permission rp ON rp.role_id = ur.role_id
-           JOIN core.permission p ON p.id = rp.permission_id
-          WHERE ur.user_id = $1
-       ),
-       overrides AS (
-         SELECT p.key, upo.effect
-           FROM core.user_permission_override upo
-           JOIN core.permission p ON p.id = upo.permission_id
-          WHERE upo.user_id = $1
-       ),
        effective AS (
-         SELECT array_agg(DISTINCT key) AS keys FROM (
-           SELECT key FROM role_perms WHERE key NOT IN (SELECT key FROM overrides WHERE effect = 'revoke')
-           UNION
-           SELECT key FROM overrides WHERE effect = 'grant'
-         ) combined
+         -- §76a: THE single definition (core.effective_permission_keys, SECURITY INVOKER: this transaction's RLS applies):
+         -- role grants visible under RLS (G5) plus the CEO role's role-wide category keys, minus revokes (a revoke in a
+         -- category also switches that category's role-wide expansion off), plus grants.
+         SELECT array_agg(k) AS keys FROM core.effective_permission_keys($1) AS k
+       ),
+       live AS (
+         SELECT 1 FROM core.refresh_token
+          WHERE family_id = $3
+            AND user_id = $1
+            AND organisation_id = $2
+            AND revoked_at IS NULL
+            AND family_expires_at > now()
+          LIMIT 1
+       ),
+       session_row AS (
+         SELECT revoked_at, idle_expires_at, last_seen_at, web_session_token_hash FROM core.user_session WHERE id = $3 LIMIT 1
        )
        SELECT
          (SELECT status FROM user_row) AS status,
@@ -290,8 +303,14 @@ export class AuthSecuritySnapshotService {
          COALESCE((SELECT is_admin FROM platform_admin), false) AS is_platform_admin,
          COALESCE((SELECT maintenance_mode_enabled FROM maintenance), false) AS maintenance_enabled,
          (SELECT suspended_at FROM org_suspension) IS NOT NULL AS organisation_suspended,
-         (SELECT keys FROM effective) AS effective_permissions`,
-      [userId, organisationId],
+         (SELECT keys FROM effective) AS effective_permissions,
+         EXISTS (SELECT 1 FROM live) AS live,
+         EXISTS (SELECT 1 FROM session_row) AS session_exists,
+         EXISTS (SELECT 1 FROM session_row WHERE revoked_at IS NOT NULL) AS session_revoked,
+         EXISTS (SELECT 1 FROM session_row WHERE idle_expires_at IS NOT NULL AND idle_expires_at <= now()) AS idle_expired,
+         ($4::text IS NOT NULL AND NOT EXISTS (SELECT 1 FROM session_row WHERE web_session_token_hash = $4::text)) AS credential_mismatch,
+         EXISTS (SELECT 1 FROM session_row WHERE revoked_at IS NULL AND last_seen_at < now() - interval '${LAST_SEEN_BUMP_THRESHOLD}') AS bump_due`,
+      [userId, organisationId, sid, webSessionTokenHash],
     );
     if (!row || row.status === undefined || row.status === null) {
       // The user row vanished between session resolution and here within the SAME snapshot —

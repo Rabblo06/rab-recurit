@@ -25,6 +25,10 @@ import {
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { LATEST_WORKSPACE_MODULE_VERSION } from '../workspace-schema/workspace-schema-modules';
+import { selectWorkspaceFingerprintMajorForUnitTests } from '../../../__tests__/helpers/workspace-fingerprint-major';
+
+// The frozen migrations below read the workspace fingerprints in up() / down(); their fake runner is PostgreSQL 16 (no default).
+selectWorkspaceFingerprintMajorForUnitTests(16);
 
 /**
  * Phase B P8 migrations 1786721210000 (owner decision B) and 1786721220000 (owner decision C: counts-only health ONLY; the
@@ -101,11 +105,10 @@ describe('ProvisionWorkspaceGuards1786721210000: provision_workspace v3', () => 
     expect(up).toMatch(/^\s*CREATE OR REPLACE FUNCTION core\.provision_workspace\(p_workspace_id uuid\)\n\s*RETURNS text\n\s*LANGUAGE plpgsql\n\s*SECURITY DEFINER\n\s*SET search_path = pg_catalog, pg_temp\n\s*SET lock_timeout = '30s'/);
   });
 
-  it('the shared lock is the worker provisioner\'s exact key (int4 hashtext widened to bigint), taken BEFORE the per-workspace lock', () => {
+  // Part C4: the Worker provisioner whose session lock this key was shared with is removed (its file, which this test read
+  // to compare the key, is gone); the function's own shared-then-per-workspace order is unchanged and still pinned here.
+  it('the shared lock (int4 hashtext widened to bigint) is taken BEFORE the per-workspace lock', () => {
     const up = provisionWorkspaceGuardsUpSql();
-    const worker = readFileSync(join(__dirname, '../../../../../rab-worker/src/queues/rab-maintenance/workspace-provisioning.job.ts'), 'utf8');
-    expect(worker).toContain("const PROVISIONING_LOCK_SQL_KEY = `hashtext('rab_workspace_provisioning')`;");
-    expect(worker).toContain('pg_try_advisory_lock(${PROVISIONING_LOCK_SQL_KEY})');
     const shared = up.indexOf("pg_advisory_xact_lock_shared(pg_catalog.hashtext('rab_workspace_provisioning')::bigint)");
     const perWorkspace = up.indexOf("pg_advisory_xact_lock(pg_catalog.hashtext('rab_workspace_provisioning'), pg_catalog.hashtext(p_workspace_id::text))");
     expect(shared).toBeGreaterThan(0);

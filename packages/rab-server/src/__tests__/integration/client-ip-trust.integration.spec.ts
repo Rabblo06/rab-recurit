@@ -124,7 +124,7 @@ describeIfDb('client IP trust — untrusted-by-default topology (Phase 11 / EDGE
     expect((await attempt(`edge01-authlimit-${randomUUID()}@example.test`)).status).toBe(429);
 
     for (let i = 0; i < 6; i++) {
-      const res = await request(app.getHttpServer()).get('/healthz');
+      const res = await request(app.getHttpServer()).get('/readyz');
       expect(res.status).toBe(200);
     }
   });

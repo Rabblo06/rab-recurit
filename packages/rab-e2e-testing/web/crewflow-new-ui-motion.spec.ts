@@ -77,13 +77,15 @@ test('floating bulk bar slides up on selection, count updates, clears on ×', as
 });
 
 // 2026-10-20: Users now offers Activate / Deactivate / Send Email / Delete (each permission-gated, existing endpoints).
+// New UI: Delete is a hold-to-confirm button named "Hold to delete N" (its label is painted twice for the fill edge).
 test('Users bulk bar offers the permitted Users actions', async ({ page }) => {
   await fixtures(page);
   await page.goto('/users');
   await page.locator('.table tbody input[type=checkbox]').first().check();
   const bar = page.locator('.bulk-action-bar');
   await expect(bar).toBeVisible();
-  await expect(bar.getByRole('button')).toHaveText(['Activate', 'Deactivate', 'Send Email', 'Delete']);
+  await expect(bar.getByRole('button')).toHaveText(['Activate', 'Deactivate', 'Send Email', /Hold to delete 1/]);
+  await expect(bar.getByRole('button', { name: 'Hold to delete 1', exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Clear selection' })).toBeVisible();
 });
 

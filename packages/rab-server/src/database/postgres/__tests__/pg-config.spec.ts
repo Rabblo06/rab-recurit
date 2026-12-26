@@ -13,7 +13,9 @@ import {
   selectMigrationEndpoint,
 } from '../pg-config';
 import { pgClientConfig } from '../create-pg-pool';
+import { PG_SSLMODE_PRODUCTION_REFUSAL } from '../pg-tls';
 import { NEVER_IN_RUNTIME_ENV } from '../../typeorm/core/never-in-runtime-env';
+import { TEST_CA_A } from './fixtures/pg-test-ca';
 
 // Phase B (B1): environment resolution — one primary variable, legacy names, conflicts, production rules, strict numbers,
 // pooler policy. Pure: every case passes its own env object.
@@ -21,7 +23,8 @@ const SECRET = 'Pw-s3cret-9f';
 const OTHER_SECRET = 'Other-s3cret-1a';
 const APP = `postgres://crewflow_app:${SECRET}@localhost:5432/rab`;
 const PROD = `postgresql://crewflow_app:${SECRET}@db-postgresql-lon1-1.db.ondigitalocean.com:25060/defaultdb?sslmode=verify-full`;
-const PEM = '-----BEGIN CERTIFICATE-----\nMIIBfake\n-----END CERTIFICATE-----\n';
+// A real (public, test-only) CA certificate: the CA text is parsed at boot (pg-tls.ts validatePgCaPem).
+const PEM = TEST_CA_A;
 
 function refusal(env: Record<string, string | undefined>, options?: ResolvePgOptions): string {
   try {
@@ -52,7 +55,7 @@ describe('pg-config: primary URL, and the legacy names refused in every environm
     DATABASE_DIRECT_URL: /DATABASE_DIRECT_URL -> use PG_DATABASE_URL pointed at a direct \(non-pooled\) connection/,
     DB_POOL_MAX: /DB_POOL_MAX -> use PG_POOL_MAX_CONNECTIONS/,
   };
-  const ALL_ROLES: PgProcessRole[] = ['api', 'worker', 'provisioner', 'cli', 'migrate'];
+  const ALL_ROLES: PgProcessRole[] = ['api', 'worker', 'cli', 'migrate'];
 
   it('PG_DATABASE_URL alone: the primary, the lock endpoint and no warning; there is no elevated endpoint', () => {
     const r = resolvePgEnvironment({ PG_DATABASE_URL: APP });
@@ -144,8 +147,46 @@ describe('pg-config: production', () => {
     expect(refusal({ ...prod, [name]: 'x' })).toMatch(new RegExp(`libpq environment variable\\(s\\) ${name}`));
   });
 
-  it.each(['disable', 'allow', 'prefer', 'no-verify', 'verify-ca'])('refuses sslmode=%s', (mode) => {
-    expect(refusal({ ...prod, PG_DATABASE_URL: PROD.replace('verify-full', mode) })).toMatch(new RegExp(`sslmode=${mode}, which production refuses`));
+  // Owner decision 2026-11-19 ("SSL like Twenty"): exactly require, verify-ca and verify-full, all three the SAME verify-full.
+  it.each(['require', 'verify-ca', 'verify-full'])('accepts sslmode=%s as full verification (CA chain + host name)', (mode) => {
+    const r = resolvePgEnvironment({ ...prod, PG_DATABASE_URL: PROD.replace('verify-full', mode) });
+    expect(r.primary.ssl).toEqual({ rejectUnauthorized: true });
+    // With a configured CA: the same object, that CA as the only trusted root; host-name verification is never switched off.
+    const withCa = resolvePgEnvironment({ ...prod, PG_DATABASE_URL: PROD.replace('verify-full', mode), PG_SSL_CA_CERT: PEM });
+    expect(withCa.primary.ssl).toEqual({ rejectUnauthorized: true, ca: PEM });
+    expect((withCa.primary.ssl as { checkServerIdentity?: unknown }).checkServerIdentity).toBeUndefined();
+  });
+
+  it('the three accepted modes produce the identical ssl object for an IP host too (bound to the IP)', () => {
+    const ip = (mode: string) => resolvePgEnvironment({ ...prod, PG_DATABASE_URL: `postgresql://crewflow_app:${SECRET}@10.0.0.5:5432/rab?sslmode=${mode}` }).primary.ssl as { rejectUnauthorized: boolean; checkServerIdentity?: unknown };
+    for (const mode of ['require', 'verify-ca', 'verify-full']) {
+      expect(ip(mode).rejectUnauthorized).toBe(true);
+      expect(typeof ip(mode).checkServerIdentity).toBe('function');
+    }
+  });
+
+  it.each(['disable', 'allow', 'prefer', 'no-verify'])('refuses sslmode=%s with the one fixed message', (mode) => {
+    const message = refusal({ ...prod, PG_DATABASE_URL: PROD.replace('verify-full', mode) });
+    expect(message).toBe(PG_SSLMODE_PRODUCTION_REFUSAL('PG_DATABASE_URL'));
+  });
+
+  it('refuses a production URL with NO sslmode, with the same fixed message (it used to mean verify-full)', () => {
+    expect(refusal({ ...prod, PG_DATABASE_URL: PROD.replace('?sslmode=verify-full', '') })).toBe(PG_SSLMODE_PRODUCTION_REFUSAL('PG_DATABASE_URL'));
+    // Other query parameters do not stand in for it.
+    expect(refusal({ ...prod, PG_DATABASE_URL: PROD.replace('sslmode=verify-full', 'application_name=x') })).toBe(PG_SSLMODE_PRODUCTION_REFUSAL('PG_DATABASE_URL'));
+  });
+
+  it('channel_binding=require is accepted with every accepted sslmode and switches pg channel binding on (the Neon string as pasted)', () => {
+    for (const mode of ['require', 'verify-ca', 'verify-full']) {
+      const r = resolvePgEnvironment({ ...prod, PG_DATABASE_URL: PROD.replace('sslmode=verify-full', `sslmode=${mode}&channel_binding=require`) });
+      expect(r.primary.ssl).toEqual({ rejectUnauthorized: true });
+      expect(r.primary.target.channelBindingMode).toBe('require');
+      expect(pgClientConfig(r, { purpose: 'cb-check' }).enableChannelBinding).toBe(true);
+    }
+    // channel_binding does not rescue a refused sslmode.
+    expect(refusal({ ...prod, PG_DATABASE_URL: PROD.replace('sslmode=verify-full', 'sslmode=disable&channel_binding=require') })).toBe(
+      PG_SSLMODE_PRODUCTION_REFUSAL('PG_DATABASE_URL'),
+    );
   });
 
   it('refuses PG_SSL_ALLOW_SELF_SIGNED=true', () => {
@@ -200,7 +241,7 @@ describe('pg-config: strict numbers and booleans (the DB_POOL_MAX fallback bug)'
 describe('pg-config: pooler policy (P4)', () => {
   const pooled = `postgres://crewflow_app:${SECRET}@ep-a-1-pooler.eu-west-2.aws.neon.tech/neondb?sslmode=require`;
 
-  it.each(['worker', 'provisioner', 'migrate'] as const)('the %s process (session advisory locks) refuses a transaction-pooler shape', (role) => {
+  it.each(['worker', 'migrate'] as const)('the %s process (session advisory locks) refuses a transaction-pooler shape', (role) => {
     expect(refusal({ PG_DATABASE_URL: pooled }, { processRole: role })).toMatch(new RegExp(`The ${role} process holds session advisory locks`));
   });
 
@@ -266,7 +307,7 @@ describe('pg-config: `options=-c role=…` (the M2 restricted-migrator harness) 
     expect(r.allowSessionRole).toBe(true);
     expect(r.primary.target.sessionRoleOption).toBe('-c role=rab_owner');
     expect(pgClientConfig(r, { endpoint: 'primary', purpose: 'runtime' }).options).toBe(
-      '-c role=rab_owner -c statement_timeout=30000 -c idle_in_transaction_session_timeout=60000',
+      '-c role=rab_owner -c statement_timeout=30000 -c idle_in_transaction_session_timeout=60000 -c jit=off',
     );
   });
 
@@ -348,9 +389,13 @@ describe('pg-config: optional read replica (PG_DATABASE_REPLICA_URL)', () => {
   it('production: verify-full TLS on the replica too; weaker modes and legacy names stay refused', () => {
     const r = resolvePgEnvironment({ NODE_ENV: 'production', PG_DATABASE_URL: PROD, PG_DATABASE_REPLICA_URL: PROD_REPLICA });
     expect(r.replica?.ssl).toEqual({ rejectUnauthorized: true });
-    expect(refusal({ NODE_ENV: 'production', PG_DATABASE_URL: PROD, PG_DATABASE_REPLICA_URL: PROD_REPLICA.replace('verify-full', 'disable') })).toMatch(
-      /sslmode=disable, which production refuses/,
+    expect(refusal({ NODE_ENV: 'production', PG_DATABASE_URL: PROD, PG_DATABASE_REPLICA_URL: PROD_REPLICA.replace('verify-full', 'disable') })).toBe(
+      PG_SSLMODE_PRODUCTION_REFUSAL('PG_DATABASE_REPLICA_URL'),
     );
+    expect(refusal({ NODE_ENV: 'production', PG_DATABASE_URL: PROD, PG_DATABASE_REPLICA_URL: PROD_REPLICA.replace('?sslmode=verify-full', '') })).toBe(
+      PG_SSLMODE_PRODUCTION_REFUSAL('PG_DATABASE_REPLICA_URL'),
+    );
+    expect(resolvePgEnvironment({ NODE_ENV: 'production', PG_DATABASE_URL: PROD, PG_DATABASE_REPLICA_URL: PROD_REPLICA.replace('verify-full', 'verify-ca') }).replica?.ssl).toEqual({ rejectUnauthorized: true });
     expect(refusal({ NODE_ENV: 'production', PG_DATABASE_URL: PROD, PG_DATABASE_REPLICA_URL: PROD_REPLICA, DATABASE_URL: PROD })).toMatch(/legacy database variable/);
   });
 
@@ -386,7 +431,7 @@ describe('pg-config: the retired operations-container variables (rab-ops removed
     CREWFLOW_OPS_ACTOR_ID: 'repo:org/repo:environment:production',
     CREWFLOW_OPS_CHANGE_REF: 'OPS-1',
   };
-  const ALL_ROLES: readonly PgProcessRole[] = ['api', 'worker', 'provisioner', 'cli', 'migrate'];
+  const ALL_ROLES: readonly PgProcessRole[] = ['api', 'worker', 'cli', 'migrate'];
 
   it('names exactly the five retired variables, and every one is also on the in-process runtime refusal list', () => {
     expect([...RETIRED_OPS_ENV_NAMES].sort()).toEqual(Object.keys(RETIRED).sort());

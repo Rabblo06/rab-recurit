@@ -12,7 +12,7 @@ import { EnvironmentVariables } from '../../engine/core-modules/environment/envi
 import { AuthContext } from '../../engine/core-modules/tenant/auth-context.interface';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
 import { createAdminDataSource } from './helpers/admin-datasource';
-import { codeAt, secretFromOtpauth } from './helpers/mfa-test-kit';
+import { codeAt, earlyInStep, secretFromOtpauth } from './helpers/mfa-test-kit';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
@@ -58,6 +58,10 @@ describeIfDb('lane D — mobile second factor for every tier above staff / venue
     const ctx: AuthContext = { organisationId: who.organisationId, workspaceId: who.workspaceId, userId: who.userId, role: '' };
     const material = await mfa.startEnrolment(ctx, { currentPassword: who.password });
     const secret = secretFromOtpauth(material.otpauthUri);
+    // The previous step's code is accepted only while the server is still in the step after it (±1 window): start early in
+    // a step so a 30 s boundary cannot fall between generating the code and the server checking it (a CI flake). Every
+    // later code in this spec is the CURRENT step's, which stays inside the window across one boundary.
+    await earlyInStep(8);
     await mfa.confirmEnrolment(ctx, codeAt(secret, -1));
     return secret;
   }

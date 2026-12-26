@@ -4,7 +4,7 @@ import { randomUUID } from 'crypto';
 import { RUNTIME_CHILD_STRIPPED_NAMES, runtimeChildBaseEnv } from './runtime-child-env';
 
 /**
- * X3.5-S7 review A-2: a runtime child spawned by a spec (provisioner, Worker, API) never inherits the test cluster's
+ * X3.5-S7 review A-2: a runtime child spawned by a spec (Worker, API) never inherits the test cluster's
  * superuser URL (under either admin name, DATABASE_URL_UNPOOLED or an unlisted alias), the harness admin URL or a role
  * bootstrap password. The child reports its environment as JSON and nothing is printed.
  *

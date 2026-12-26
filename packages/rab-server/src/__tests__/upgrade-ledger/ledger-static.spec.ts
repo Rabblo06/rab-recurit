@@ -120,6 +120,8 @@ describe('the upgrade logbook: static guarantees (Part B2/B3)', () => {
       /^packages\/rab-server\/src\/database\/typeorm\/scripts\/migrate\//,
       /^packages\/rab-server\/src\/database\/typeorm\/core\/migrations\/1786721470000-UpgradeMigrationLedger\.ts$/,
       /^packages\/rab-server\/src\/database\/typeorm\/core\/upgrade-migration[\w-]*\.ts$/,
+      // §78 (owner-approved 2026-12-09): core.upgrade_organisation_step's SQL (its policies read the scope; it never sets one).
+      /^packages\/rab-server\/src\/database\/typeorm\/core\/upgrade-organisation-step-sql\.ts$/,
       /^packages\/rab-server\/src\/engine\/core-modules\/health\//,
       /^packages\/rab-server\/src\/modules\/manager-workspace\/services\/manager-workspace\.service\.ts$/,
       /^packages\/rab-server\/src\/command\//,

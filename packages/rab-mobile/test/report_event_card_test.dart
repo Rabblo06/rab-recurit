@@ -9,6 +9,7 @@ ReportSummary summary(
   String label, {
   bool needsAttendanceReview = false,
   bool needsAttention = false,
+  int clockedOut = 0,
 }) => ReportSummary.fromJson({
   'shiftId': 'shift-$displayStatus',
   'venueName': 'Venue Test 1',
@@ -19,7 +20,7 @@ ReportSummary summary(
   'requiredCount': 5,
   'filledCount': 3,
   'staffCount': 3,
-  'clockedOut': 0,
+  'clockedOut': clockedOut,
   'noShows': 0,
   'reportStatus': 'ready',
   'lifecycle': {
@@ -46,10 +47,67 @@ Future<int Function()> pump(WidgetTester tester, ReportSummary s) async {
 }
 
 void main() {
+  for (final count in [0, 1, 3]) {
+    testWidgets('clock-out footer uses recorded attendance: $count of 3', (
+      tester,
+    ) async {
+      await pump(
+        tester,
+        summary('action_expired', 'Action expired', clockedOut: count),
+      );
+      expect(find.text('$count / 3 Clocked Out'), findsOneWidget);
+    });
+  }
+  for (final state in [
+    'upcoming',
+    'in_progress',
+    'needs_review',
+    'ready_to_finalise',
+    'sent',
+    'generating',
+    'queued',
+    'action_expired',
+    'cancelled',
+  ]) {
+    for (final dark in [false, true]) {
+      testWidgets('existing production colour retained: $state dark=$dark', (
+        tester,
+      ) async {
+        final report = summary(state, state);
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData(
+              brightness: dark ? Brightness.dark : Brightness.light,
+            ),
+            home: Scaffold(
+              body: ReportEventCard(
+                report: report,
+                eventName: 'Test event',
+                onTap: () {},
+              ),
+            ),
+          ),
+        );
+        final surfaces = tester.widgetList<Material>(
+          find.descendant(
+            of: find.byType(ReportEventCard),
+            matching: find.byType(Material),
+          ),
+        );
+        expect(
+          surfaces.any(
+            (surface) =>
+                surface.color == reportLifecycleLook(state, state).card,
+          ),
+          isTrue,
+        );
+        expect(find.text('Test event'), findsOneWidget);
+        expect(find.text('Test Role 1'), findsNothing);
+      });
+    }
+  }
   testWidgets('shows the server lifecycle label, role, venue, date, time and '
-      'the confirmed/open footer, and the card opens the report', (
-    tester,
-  ) async {
+      'the clock-out footer, and the card opens the report', (tester) async {
     final opened = await pump(
       tester,
       summary('waiting_clock_in', 'Waiting for clock-in'),
@@ -59,8 +117,8 @@ void main() {
       'Test Role 1',
       'Venue Test 1',
       'Fri 16 Oct',
-      '15:45–22:45',
-      '3 / 5 confirmed · 2 open',
+      '3:45 PM–10:45 PM',
+      '0 / 3 Clocked Out',
     ]) {
       expect(find.text(text), findsOneWidget, reason: text);
     }
@@ -98,7 +156,7 @@ void main() {
         DateTime(2026, 10, 16, 20),
         DateTime(2026, 10, 17, 3, 15),
       ),
-      '20:00–03:15 (+1)',
+      '8:00 PM–3:15 AM (+1)',
     );
   });
 }

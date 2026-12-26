@@ -1,17 +1,22 @@
-import { Injectable, Logger, Optional } from '@nestjs/common';
+import { Injectable, Logger, OnModuleDestroy, Optional } from '@nestjs/common';
+import Redis from 'ioredis';
 import nodemailer from 'nodemailer';
 import { DataSource } from 'typeorm';
 
 import { AuditAction, AuditService } from '../audit/audit.service';
 import { AuditEventQueueService } from '../audit-events/audit-event-queue.service';
 import { EnvironmentService } from '../environment/environment.service';
+import { smtpTlsOptions } from '../email/smtp-tls-options';
 import { FileService } from '../storage/file.service';
 import { AuthContext } from '../tenant/auth-context.interface';
 import { TenantContextService } from '../tenant/tenant-context.service';
 import { ThrottlerRedisClientProvider } from '../throttler/throttler-redis-client.provider';
 import { AUDIT_PREAUTH_BACKLOG_LIMIT } from '../../worker-shared/audit-event.contract';
-import { PROVISIONER_HEARTBEAT_KEY, WORKER_HEARTBEAT_KEY, WORKER_HEARTBEAT_TTL_SECONDS, WORKER_SCHEDULER_STATUS_KEY } from '../../worker-shared/heartbeat.constants';
+import { WORKSPACE_DAILY_CHECKS_HEARTBEAT_KEY, WORKER_HEARTBEAT_KEY, WORKER_HEARTBEAT_TTL_SECONDS, WORKER_SCHEDULER_STATUS_KEY } from '../../worker-shared/heartbeat.constants';
 import { CONSUMER_QUEUES, LEGACY_BULL_PREFIX, SCAN_QUEUE_NAMES, resolveScanPrefix } from '../../worker-shared/queue-registry';
+import { QUEUE_PRODUCER_REDIS_OPTIONS } from '../../worker-shared/queue-producer-connection';
+import { isQueueRedisSplit } from '../../worker-shared/redis-connection-profiles';
+import type { HealthRedisReader } from './indicators/health-redis-reader';
 import { assertActivePlatformAdmin, withTimeout } from './admin-actor';
 import { apiIndicator } from './indicators/api.indicator';
 import { databaseIndicator } from './indicators/database.indicator';
@@ -19,7 +24,7 @@ import { redisIndicator } from './indicators/redis.indicator';
 import { schedulerIndicator } from './indicators/scheduler.indicator';
 import { HealthQueueRef, heartbeatAgeSeconds, workerIndicator } from './indicators/worker.indicator';
 import { PlatformAdminService } from './platform-admin.service';
-import { UpgradeStatus, UpgradeStatusService } from '../upgrade/upgrade-status.service';
+import { HeldBackStep, UpgradeStatus, UpgradeStatusService } from '../upgrade/upgrade-status.service';
 
 /** The panel's status model (mockup v2): healthy / warning / degraded / unavailable. */
 export type AdminHealthStatus = 'healthy' | 'warning' | 'degraded' | 'unavailable';
@@ -77,7 +82,7 @@ const SLOW_MS = 500;
  * (`HealthRedisReader`). The report is cached for 10 s in process memory, never in Redis (Twenty keeps its last known
  * state in memory too: `health-state-manager.util.ts`), so 15-second polling by several admins does not multiply probes.
  * The cache is per API process (not shared across replicas). There is no external alerting here (as in Twenty); an
- * uptime monitor on `/healthz` covers "the API is down".
+ * uptime monitor on `/readyz` covers "the API is down".
  *
  * ADDING AN INDICATOR is one more entry: a key in `AdminHealthCard['key']`, a probe line in `report()` (usually a function
  * in `./indicators/`), and a label in the front's `CARD_LABEL`. Nothing else registers it.
@@ -92,7 +97,7 @@ const SLOW_MS = 500;
  * ONE in-flight probe set, so `?refresh=1` cannot multiply probes.
  */
 @Injectable()
-export class AdminHealthService {
+export class AdminHealthService implements OnModuleDestroy {
   private readonly logger = new Logger(AdminHealthService.name);
 
   constructor(
@@ -133,17 +138,28 @@ export class AdminHealthService {
     const cards = await Promise.all([
       this.probe('api', async () => apiIndicator({ version: this.env.get('APP_VERSION') || 'dev', commit: this.env.get('APP_GIT_COMMIT') ?? null, nodeVersion: process.version, uptimeSeconds: process.uptime() })),
       this.probe('database', () => databaseIndicator(this.dataSource)),
-      this.probe('redis', () => redisIndicator(this.redis.client, this.redisPasswordSet())),
-      this.probe('worker', () => workerIndicator(this.redis.client, { heartbeatKey: WORKER_HEARTBEAT_KEY, heartbeatTtlSeconds: WORKER_HEARTBEAT_TTL_SECONDS, queues: this.healthQueues() })),
-      this.probe('scheduler', () => schedulerIndicator(this.redis.client, { configuredMode: this.schedulerMode(), statusKey: WORKER_SCHEDULER_STATUS_KEY, fallbackPrefix: this.scanPrefix(), scanQueues: SCAN_QUEUE_NAMES })),
-      this.probe('provisioner', () => this.heartbeat('provisioner', PROVISIONER_HEARTBEAT_KEY, 'Provisioner')),
+      this.probe('redis', () =>
+        redisIndicator(this.redis.client, this.redisPasswordSet('REDIS_URL'), this.isSplit() ? { client: this.queueReader(), passwordSet: this.redisPasswordSet('REDIS_QUEUE_URL') } : undefined),
+      ),
+      // Step 6: BullMQ keys (queue counts, job schedulers) are read from the QUEUE Redis (REDIS_QUEUE_URL when set, else
+      // REDIS_URL — then this is the same client as before); the Worker's heartbeat and scheduler report stay in REDIS_URL.
+      this.probe('worker', () =>
+        workerIndicator(this.redis.client, { heartbeatKey: WORKER_HEARTBEAT_KEY, heartbeatTtlSeconds: WORKER_HEARTBEAT_TTL_SECONDS, queues: this.healthQueues(), queueClient: this.queueReader() }),
+      ),
+      this.probe('scheduler', () =>
+        schedulerIndicator(this.redis.client, { configuredMode: this.schedulerMode(), statusKey: WORKER_SCHEDULER_STATUS_KEY, fallbackPrefix: this.scanPrefix(), scanQueues: SCAN_QUEUE_NAMES, queueClient: this.queueReader() }),
+      ),
+      this.probe('provisioner', () => this.heartbeat('provisioner', WORKSPACE_DAILY_CHECKS_HEARTBEAT_KEY, 'Workspace daily checks')),
       this.probe('email', () => this.email()),
       this.probe('storage', () => this.storage()),
       this.probe('auditEvents', () => this.auditEventsCard()),
     ]);
     // OWNER-DB-ULTIMATE Part B: the upgrade card (state, step, versions, attempt; never error_message), bounded like a probe.
     const upgrade = this.upgrades ? await withTimeout(this.upgrades.status(), ADMIN_HEALTH_PROBE_TIMEOUT_MS).catch(() => undefined) : undefined;
-    if (upgrade) cards.push(upgradeCard(upgrade));
+    // §81: organisations held back by an organisation command (step names and counts only), read only here, after report()
+    // asserted an active platform admin; bounded like a probe, and left out when it is not readable.
+    const heldBack = upgrade && this.upgrades ? await withTimeout(this.upgrades.heldBackOrganisations(), ADMIN_HEALTH_PROBE_TIMEOUT_MS).catch(() => null) : null;
+    if (upgrade) cards.push(upgradeCard(upgrade, heldBack));
     const report: AdminHealthReport = {
       checkedAt: new Date().toISOString(),
       cards,
@@ -196,12 +212,33 @@ export class AdminHealthService {
     return resolveScanPrefix(this.env.get('NODE_ENV'), this.env.get('BULLMQ_PREFIX'));
   }
 
-  private redisPasswordSet(): boolean {
+  private redisPasswordSet(name: 'REDIS_URL' | 'REDIS_QUEUE_URL'): boolean {
     try {
-      return new URL(this.env.get('REDIS_URL')).password !== '';
+      return new URL(String(this.env.get(name) ?? '')).password !== '';
     } catch {
       return false;
     }
+  }
+
+  private isSplit(): boolean {
+    return isQueueRedisSplit({ REDIS_QUEUE_URL: this.env.get('REDIS_QUEUE_URL') });
+  }
+
+  /** Step 6: a lazily opened, fail-fast connection to the separate queue Redis, used ONLY through the read-only reader type. */
+  private queueClient: Redis | null = null;
+
+  private queueReader(): HealthRedisReader {
+    if (!this.isSplit()) return this.redis.client;
+    if (!this.queueClient) {
+      this.queueClient = new Redis(String(this.env.get('REDIS_QUEUE_URL')), { ...QUEUE_PRODUCER_REDIS_OPTIONS });
+      // Errors surface per probe as a fixed "Not reachable" card; never an unhandled 'error' event, never the URL.
+      this.queueClient.on('error', () => undefined);
+    }
+    return this.queueClient;
+  }
+
+  async onModuleDestroy(): Promise<void> {
+    if (this.queueClient) await this.queueClient.quit().catch(() => this.queueClient?.disconnect());
   }
 
   /** Bounds one probe at 2 s; a timeout or any throw becomes a fixed "unavailable" card (never the error text). */
@@ -241,8 +278,8 @@ export class AdminHealthService {
       const transport = nodemailer.createTransport({
         host,
         port: this.env.get('EMAIL_SMTP_PORT'),
-        secure: !this.env.get('EMAIL_SMTP_NO_TLS') && this.env.get('EMAIL_SMTP_PORT') === 465,
-        ignoreTLS: this.env.get('EMAIL_SMTP_NO_TLS'),
+        // SMTP-TLS-01: the same TLS options as the real sends, so the probe reports what a send would do.
+        ...smtpTlsOptions(this.env.get('EMAIL_SMTP_PORT'), this.env.get('EMAIL_SMTP_NO_TLS')),
         connectionTimeout: ADMIN_HEALTH_PROBE_TIMEOUT_MS,
         greetingTimeout: ADMIN_HEALTH_PROBE_TIMEOUT_MS,
         socketTimeout: ADMIN_HEALTH_PROBE_TIMEOUT_MS,
@@ -306,7 +343,24 @@ export function auditEventsHealthCard(report: { enabled: boolean; total: number 
  * OWNER-DB-ULTIMATE Part B3: the upgrade card (the admin banner). Fixed text built from the logbook's fields only: the step
  * name, versions and attempt, never error_message.
  */
-export function upgradeCard(u: UpgradeStatus): AdminHealthCard {
+export function upgradeCard(u: UpgradeStatus, heldBack: readonly HeldBackStep[] | null = null): AdminHealthCard {
+  const card = upgradeStateCard(u);
+  const held = (heldBack ?? []).filter((h) => h.organisations > 0);
+  if (!held.length) return card;
+  // §81 (owner decision 2): "N organisations held back on step X" plus the retry hint; at least a warning (never lowers a
+  // degraded or unavailable card). Step names and counts only.
+  const line =
+    ' · ' +
+    held
+      .slice(0, 5)
+      .map((h) => `${h.organisations} organisation(s) held back on step ${h.step}`)
+      .join(', ') +
+    (held.length > 5 ? ` (+${held.length - 5} more step(s))` : '') +
+    '. They are retried on every start: fix the cause, then restart the API or run `upgrade`.';
+  return { ...card, status: card.status === 'healthy' ? 'warning' : card.status, detail: card.detail + line };
+}
+
+function upgradeStateCard(u: UpgradeStatus): AdminHealthCard {
   const blocked = (u.workspaces ?? []).filter((w) => w.blocked);
   const failedServed = (u.workspaces ?? []).filter((w) => !w.blocked);
   // Owner D2/D3: which workspace and why (workspace id, step, error class; never a message).

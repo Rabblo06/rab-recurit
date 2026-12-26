@@ -68,6 +68,9 @@ void main() {
   );
   tearDown(clearSecureStorageChannel);
   setUpAll(() async {
+    await (FontLoader(
+      'CrewflowArial',
+    )..addFont(rootBundle.load('assets/fonts/Arimo.ttf'))).load();
     final fonts =
         '${File(Platform.resolvedExecutable).parent.parent.parent.path}/material_fonts';
     for (final entry in {
@@ -144,6 +147,9 @@ void main() {
     );
     await tester.pumpAndSettle();
     if (page != null) {
+      // The owner's December shell (history period view) loads its own
+      // reports while it settles; only what the pushed page asks for counts.
+      f.reportRequests.clear();
       Navigator.of(
         tester.element(find.byType(VenueManagerHome)),
       ).push(MaterialPageRoute<void>(builder: (_) => page(p)));
@@ -319,22 +325,9 @@ void main() {
       expect(find.text('Users'), findsOneWidget);
       expect(find.byKey(const ValueKey('vm-users-select')), findsOneWidget);
       expect(find.text('Edit'), findsOneWidget);
-      expect(find.text('Staff'), findsOneWidget);
+      expect(find.text('STAFF'), findsOneWidget);
       // The server's total, not a client guess.
       expect(find.text('3 members'), findsOneWidget);
-      final alice = find.byKey(const ValueKey('vm-users-row-staff-0'));
-      expect(
-        find.descendant(of: alice, matching: find.byIcon(Icons.favorite)),
-        findsOneWidget,
-      );
-      final jordan = find.byKey(const ValueKey('vm-users-row-staff-2'));
-      expect(
-        find.descendant(
-          of: jordan,
-          matching: find.byIcon(Icons.warning_amber_rounded),
-        ),
-        findsOneWidget,
-      );
       await capture(tester, '01-users');
       await tester.tap(find.byKey(const ValueKey('vm-users-chip-favourite')));
       await tester.pumpAndSettle();

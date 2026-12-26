@@ -1,10 +1,13 @@
-import { act, render, screen, waitFor } from '@testing-library/react';
+jest.mock('../../shared/components/arc/hold-to-confirm/hold-to-confirm', () => ({ __esModule:true, default: ({label,onConfirm,disabled,confirmed}:any) => <button disabled={disabled} onClick={onConfirm}>{confirmed ? "Done" : label}</button> }));
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 
 import { api } from '../../shared/api';
 import UserDetailPanel from './UserDetailPanel';
 import { toast } from '../../shared/lib/toast';
+
+const confirmDeletePassword = async () => { const d = screen.getByRole('dialog', { name: 'Confirm it’s you' }); await userEvent.type(within(d).getByLabelText('Your current password'), 'my-own-password'); await userEvent.click(within(d).getByRole('button', { name: 'Delete' })); };
 
 jest.mock('../../shared/api', () => ({
   api: { get: jest.fn(), post: jest.fn(), patch: jest.fn(), delete: jest.fn() },
@@ -155,11 +158,11 @@ describe('UserDetailPanel — Staff avatar (Part 3/4)', () => {
     await waitFor(() => expect(mockApi.delete).toHaveBeenCalledWith('/staff/staff-1/avatar'));
   });
 
-  it('does not show "Remove photo" when there is no avatar yet', async () => {
+  it('shows a disabled delete icon when there is no avatar yet', async () => {
     mount();
     openStaffDetail();
     await waitForLoaded('Jordan QA');
-    expect(screen.queryByRole('button', { name: 'Remove photo' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Remove photo' })).toBeDisabled();
   });
 
   it('a Manager record renders the plain, non-interactive avatar — no Manager avatar endpoint exists yet', async () => {
@@ -246,23 +249,62 @@ describe('UserDetailPanel — lifecycle actions match the account state machine'
     expect(screen.getByText('Manager • Initial Manager')).toBeInTheDocument();
   });
 
-  it('Delete sends the actor’s current password and shows the server refusal (never a silent success)', async () => {
-    withManager({ accountStatus: 'active' });
-    mockApi.delete.mockRejectedValue({ response: { status: 403, data: { message: 'Re-enter your current password to continue.' } } });
-    mount();
-    openManagerDetail();
-    await waitForLoaded('Bob Manager');
-    await openMenu();
-    await userEvent.click(screen.getByRole('button', { name: /Delete user/ }));
-    const confirm = screen.getAllByRole('button', { name: 'Delete user' }).at(-1)!;
-    // Owner 0g: a delete keeps the person's history (soft delete); the confirmation says so.
+  it('Hold completion opens the current-password step-up (decision 73 b); only the password submit deletes, and a refusal is shown', async () => {
+    withManager({accountStatus:'active'});
+    mockApi.delete.mockRejectedValue({response:{status:403,data:{message:'Re-enter your current password to continue.'}}});
+    mount();openManagerDetail();await waitForLoaded('Bob Manager');await openMenu();
+    await userEvent.click(screen.getByRole('button',{name:'Hold to delete user'}));
+    expect(mockApi.delete).not.toHaveBeenCalled();
     expect(screen.getByText(/shifts, attendance and payroll history are kept/)).toBeInTheDocument();
-    await userEvent.type(screen.getByLabelText('Type DELETE to confirm'), 'DELETE');
-    expect(confirm).toBeDisabled();
-    await userEvent.type(screen.getByLabelText('Your current password'), 'my-own-password');
-    await userEvent.click(confirm);
-    await waitFor(() => expect(mockApi.delete).toHaveBeenCalledWith('/managers/manager-1', { data: { currentPassword: 'my-own-password' } }));
-    await waitFor(() => expect(toast.error).toHaveBeenCalledWith('Re-enter your current password to continue.'));
+    await confirmDeletePassword();
+    await waitFor(()=>expect(mockApi.delete).toHaveBeenCalledWith('/managers/manager-1', { data: { currentPassword: 'my-own-password' } }));
+    await waitFor(()=>expect(toast.error).toHaveBeenCalledWith('Re-enter your current password to continue.'));
+  });
+});
+
+
+describe('staff field panel presentation',()=>{
+  it('uses Pending without invite counters and removes Preferred name',async()=>{
+    mockApi.get.mockImplementation((url:string)=>url==='/staff/staff-1'?Promise.resolve({data:staffRecord({accountStatus:'invited',invitationStatus:'pending',pendingInvite:{sendNumber:2}})}):Promise.resolve({data:[]}));
+    mount();openStaffDetail();await waitForLoaded('Jordan QA');
+    expect(screen.getAllByText('Pending',{exact:true})).toHaveLength(2);
+    expect(screen.queryByText(/Pending invite/)).toBeNull();expect(screen.queryByText('Preferred name')).toBeNull();
+  });
+  it('opens a field with the keyboard and Escape cancels without saving',async()=>{
+    mount();openStaffDetail();await waitForLoaded('Jordan QA');
+    const value=screen.getByRole('button',{name:'Edit Name value'});value.focus();await userEvent.keyboard('{Enter}');
+    const input=screen.getByRole('textbox',{name:'First name'});await userEvent.clear(input);await userEvent.type(input,'Unsaved');await userEvent.keyboard('{Escape}');
+    expect(screen.getByRole('button',{name:'Edit Name value'})).toHaveTextContent('Jordan');expect(mockApi.patch).not.toHaveBeenCalled();
+  });
+});
+
+
+describe('delete state belongs to its target user', () => {
+  const openMenu = () => userEvent.click(screen.getByRole('button', {name:'More actions'}));
+  it('shows a fresh hold button for another user after a successful delete', async () => {
+    mockApi.get.mockImplementation((url:string)=>Promise.resolve({data:url==='/managers/manager-2'?managerRecord({id:'manager-2',firstName:'Alice'}):url==='/managers/manager-1'?managerRecord():[]}));
+    mockApi.delete.mockResolvedValue({});
+    mount();openManagerDetail();await waitForLoaded('Bob Manager');await openMenu();
+    await userEvent.click(screen.getByRole('button',{name:'Hold to delete user'}));
+    await confirmDeletePassword();
+    await waitFor(()=>expect(mockApi.delete).toHaveBeenCalledWith('/managers/manager-1', { data: { currentPassword: 'my-own-password' } }));
+    await waitFor(()=>expect(toast.success).toHaveBeenCalledWith('User deleted.'));
+    openManagerDetail('manager-2');await waitForLoaded('Alice Manager');await waitFor(()=>expect(screen.queryAllByText('Bob Manager')).toHaveLength(0));await openMenu();
+    expect(screen.getByRole('button',{name:'Hold to delete user'})).toBeEnabled();
+    expect(screen.queryByRole('button',{name:'Done'})).toBeNull();
+  });
+  it('a late delete response does not close another user or disable their hold button', async () => {
+    let finish!: (value:unknown)=>void;
+    mockApi.delete.mockImplementation(()=>new Promise(resolve=>{finish=resolve}));
+    mockApi.get.mockImplementation((url:string)=>Promise.resolve({data:url==='/managers/manager-2'?managerRecord({id:'manager-2',firstName:'Alice'}):url==='/managers/manager-1'?managerRecord():[]}));
+    mount();openManagerDetail();await waitForLoaded('Bob Manager');await openMenu();
+    await userEvent.click(screen.getByRole('button',{name:'Hold to delete user'}));
+    await confirmDeletePassword();
+    openManagerDetail('manager-2');await waitForLoaded('Alice Manager');await waitFor(()=>expect(screen.queryAllByText('Bob Manager')).toHaveLength(0));await openMenu();
+    expect(screen.getByRole('button',{name:'Hold to delete user'})).toBeEnabled();
+    await act(async()=>{finish({});});
+    expect(screen.getByRole('button',{name:'Hold to delete user'})).toBeEnabled();
+    expect(screen.queryByRole('button',{name:'Done'})).toBeNull();
   });
 });
 
@@ -299,5 +341,37 @@ describe('UserDetailPanel — Phase C1 invitation polling (bounded backoff)', ()
     expect(atWindowEnd).toBeLessThanOrEqual(16); // 1 load + 2, 6, 14, then every 15 s up to the 3-minute mark
     await tick(600_000);
     expect(recordCalls()).toBe(atWindowEnd);
+  });
+});
+
+describe('UserDetailPanel — organisation Managers list follows the effective manager.manage (decision 101, F5)', () => {
+  const withCapabilities = (manage: boolean) => {
+    mockApi.get.mockImplementation((url: string) => {
+      if (url === '/job-roles') return Promise.resolve({ data: [] });
+      if (url === '/managers/manager-1') return Promise.resolve({ data: managerRecord({ type: 'venue' }) });
+      if (url === '/auth/capabilities') return Promise.resolve({ data: { 'manager.manage': manage } });
+      return Promise.reject(new Error(`unexpected ${url}`));
+    });
+  };
+
+  it('without it (a CEO with no workspace and no explicit grant) Timeline, Email, Notes and Assigned staff are not offered', async () => {
+    withCapabilities(false);
+    mount();
+    openManagerDetail();
+    await waitForLoaded('Bob Manager');
+    await waitFor(() => expect(mockApi.get).toHaveBeenCalledWith('/auth/capabilities'));
+    await waitFor(() => expect(screen.queryByText('Timeline')).toBeNull());
+    expect(screen.queryByText('Email')).toBeNull();
+    expect(screen.queryByText('Notes')).toBeNull();
+    expect(screen.queryByText('Assigned staff')).toBeNull();
+  });
+
+  it('with it, the Timeline and Email tabs are offered', async () => {
+    withCapabilities(true);
+    mount();
+    openManagerDetail();
+    await waitForLoaded('Bob Manager');
+    expect(await screen.findByText('Timeline')).toBeInTheDocument();
+    expect(screen.getByText('Email')).toBeInTheDocument();
   });
 });

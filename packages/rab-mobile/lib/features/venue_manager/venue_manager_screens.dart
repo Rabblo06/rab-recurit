@@ -1,6 +1,10 @@
 import 'dart:async';
+import 'dart:math' as math;
 import '../../core/models/notification_item.dart';
 import '../../core/models/offer.dart';
+import '../../core/widgets/crew_spinner.dart';
+import '../../core/widgets/home_header.dart';
+import '../../core/widgets/home_scroll_frame.dart';
 import '../../core/theme/money.dart';
 import '../../core/widgets/schedule_calendar.dart';
 import '../../core/widgets/schedule_record_card.dart';
@@ -18,10 +22,12 @@ import 'package:provider/provider.dart';
 import '../../core/auth/auth_provider.dart';
 import '../../core/api/api_client.dart';
 import '../../core/motion/shift_motion.dart';
+import '../../core/polling/resume_gate.dart';
 import '../../core/polling/stale_refresh_notice.dart';
 import '../../core/theme/schedule_tokens.dart';
 import '../../core/theme/shift_visual_style.dart';
 import '../../core/widgets/schedule_home_components.dart';
+import '../../navigation/lazy_indexed_stack.dart';
 import '../../navigation/moving_tab_bar.dart';
 import '../home/widgets/upcoming_shift_deck.dart';
 import '../home/widgets/shift_routes.dart';
@@ -44,6 +50,89 @@ String eventTime(VenueEvent e) =>
     '${DateFormat('HH:mm').format(e.start)} – ${DateFormat('HH:mm').format(e.end)}';
 String eventDate(VenueEvent e) =>
     '${DateFormat('EEE d MMM').format(e.start)} · ${eventTime(e)}';
+
+/// Height of the Venue Manager home deck card. The owner's December card has
+/// a fixed 210 px base; on a 320 px screen or with large text its content
+/// (title, venue, address, staff count, date/time, team row) is taller than
+/// that and the bottom rows overflowed. This measures the same strings with
+/// the same fonts, sizes and text scale as [ScheduleRecordCard]'s home layout
+/// and never returns less than the owner's fixed height.
+double vmDeckCardHeight(
+  BuildContext context,
+  List<VenueEvent> events, {
+  required double cardWidth,
+}) {
+  final scaler = MediaQuery.textScalerOf(context);
+  final base = 210 + (scaler.scale(16) - 16).clamp(0, 32) * 14;
+  // Card padding is 16 left / 12 right.
+  final width = cardWidth - 28;
+  final stacked = cardWidth / scaler.scale(1) < 250;
+  final direction = Directionality.of(context);
+  double measure(
+    String value,
+    double size,
+    double available, {
+    FontWeight weight = FontWeight.normal,
+    double lineHeight = 1.35,
+  }) {
+    if (value.trim().isEmpty) return 0;
+    final painter = TextPainter(
+      text: TextSpan(
+        text: value,
+        style: TextStyle(
+          fontFamily: 'CrewflowArial',
+          letterSpacing: 0,
+          fontSize: size,
+          height: lineHeight,
+          fontWeight: weight,
+        ),
+      ),
+      textScaler: scaler,
+      textDirection: direction,
+    )..layout(maxWidth: available.clamp(1, double.infinity));
+    final height = painter.height;
+    painter.dispose();
+    return height;
+  }
+
+  var height = base.toDouble();
+  for (final e in events) {
+    final title = measure(
+      e.title,
+      18,
+      width - ScheduleTokens.touchTarget,
+      weight: FontWeight.w700,
+      lineHeight: 1.2,
+    ).clamp(ScheduleTokens.touchTarget, double.infinity);
+    final role = e.title != e.role ? measure(e.role, 13, width) : 0.0;
+    final venueWidth = stacked ? width : (width - 10) * .75;
+    final location =
+        measure(e.venue, 14, venueWidth, weight: FontWeight.w600) +
+        measure(e.address, 12, venueWidth);
+    final metricWidth = stacked ? width : (width - 10) / 4;
+    final metric =
+        measure('Staff joined', 11, metricWidth) +
+        measure('${e.filled}/${e.required}', 12, metricWidth - 17);
+    final info = stacked ? location + 6 + metric : math.max(location, metric);
+    // Date and time share a row when they fit, else wrap (runSpacing 2).
+    final date = measure(
+      DateFormat('EEE d MMM').format(e.start),
+      13,
+      width - 17,
+    );
+    final time = measure(eventTime(e), 13, width - 17);
+    final metadata = date + time + 2;
+    final team = measure(
+      'Staff Members',
+      13,
+      width - 80,
+    ).clamp(26, double.infinity);
+    final needed = 8 + title + role + info + metadata + 2 + team + 12 + 8;
+    if (needed > height) height = needed;
+  }
+  return height;
+}
+
 String initials(String name) => name
     .trim()
     .split(RegExp(r'\s+'))
@@ -130,33 +219,62 @@ class _VenueManagerShellState extends State<VenueManagerShell>
     }),
   );
   final _navigators = List.generate(4, (_) => GlobalKey<NavigatorState>());
+  late final VenueManagerProvider _provider;
+  late int _permissionLosses;
+
   @override
   void initState() {
     super.initState();
+    _provider = context.read<VenueManagerProvider>();
+    _permissionLosses = _provider.permissionLosses;
+    _provider.addListener(_closeScreensOnPermissionLoss);
     WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) context.read<VenueManagerProvider>().refresh();
     });
   }
 
+  /// BUG-022: after a 403 every list is cleared and each tab's own page
+  /// shows the permission-denied state. Screens opened over a tab (a shift,
+  /// a report, a PDF, a QR, a review) hold their own copy of what they read,
+  /// so they are closed too: nothing read before the refusal stays on screen.
+  void _closeScreensOnPermissionLoss() {
+    if (_provider.permissionLosses == _permissionLosses) return;
+    _permissionLosses = _provider.permissionLosses;
+    // After the frame the notify scheduled: never while a navigator is busy.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      // Dialogs open on the root navigator, above every tab (showDialog's
+      // default): closed too, back to the page under them.
+      Navigator.of(
+        context,
+        rootNavigator: true,
+      ).popUntil((route) => route is! PopupRoute);
+      for (final navigator in _navigators) {
+        navigator.currentState?.popUntil((route) => route.isFirst);
+      }
+    });
+  }
+
   /// The full refresh on resume runs only after the app was really in the
   /// background (hidden/paused), not after a notification shade or a system
-  /// dialog (`inactive` only) — it reads every list.
-  bool _wasBackgrounded = false;
+  /// dialog (`inactive` only) — it reads every list. It is automatic, so it is
+  /// marked background (owner I1).
+  final _resume = ResumeGate();
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.hidden ||
-        state == AppLifecycleState.paused) {
-      _wasBackgrounded = true;
-    } else if (state == AppLifecycleState.resumed && _wasBackgrounded) {
-      _wasBackgrounded = false;
-      context.read<VenueManagerProvider>().refresh(silent: true);
+    if (_resume.shouldRefresh(state)) {
+      context.read<VenueManagerProvider>().refresh(
+        silent: true,
+        background: resumeRefreshIsBackground,
+      );
     }
   }
 
   @override
   void dispose() {
+    _provider.removeListener(_closeScreensOnPermissionLoss);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -167,41 +285,51 @@ class _VenueManagerShellState extends State<VenueManagerShell>
     child: AnnotatedRegion<SystemUiOverlayStyle>(
       value: SystemUiOverlayStyle.dark,
       child: Scaffold(
-        backgroundColor: ScheduleTokens.homeBackground,
-        body: IndexedStack(
+        // The shared Scaffold reserves the complete navigation extent once.
+        backgroundColor:
+            Theme.of(context).platform == TargetPlatform.android && _tab == 1
+            ? (Theme.of(context).brightness == Brightness.dark
+                  ? const Color(0xFF202023)
+                  : CalendarTokens.background)
+            : HomeAppearance.base(context),
+        // Audit F1: a tab is built, and so loads its data, only when it is
+        // first opened. The History tab's full report walk (every page of
+        // both buckets plus each shift's report detail) no longer runs at
+        // sign-in for a Venue Manager who never opens it.
+        body: LazyIndexedStack(
           index: _tab,
-          children: List.generate(
-            4,
-            // A hidden tab keeps its state but not its tickers: TickerMode
-            // off is how a screen's poller knows it is not visible (the
-            // IndexedStack alone keeps TickerMode on for every child).
-            (i) => TickerMode(
+          length: 4,
+          // A hidden tab keeps its state but not its tickers: TickerMode
+          // off is how a screen's poller knows it is not visible (the
+          // IndexedStack alone keeps TickerMode on for every child).
+          builder: (context, i) => TickerMode(
+            enabled: i == _tab,
+            child: NavigatorPopHandler(
               enabled: i == _tab,
-              child: NavigatorPopHandler(
-                enabled: i == _tab,
-                onPopWithResult: (_) {
-                  // A cancelled system pop notifies every registered PopScope,
-                  // including handlers belonging to inactive IndexedStack tabs.
-                  final navigator = _navigators[i].currentState;
-                  if (i == _tab && navigator != null && navigator.canPop()) {
-                    navigator.pop();
-                  }
-                },
-                child: Navigator(
-                  key: _navigators[i],
-                  observers: [_observers[i]],
-                  onGenerateRoute: (_) => MaterialPageRoute<void>(
-                    builder: (_) => switch (i) {
-                      0 => VenueManagerHome(
-                        onProfile: () => setState(() => _tab = 3),
-                      ),
-                      1 => VenueCalendarScreen(
-                        onProfile: () => setState(() => _tab = 3),
-                      ),
-                      2 => const VenueHistoryScreen(),
-                      _ => const ProfileScreen(),
-                    },
-                  ),
+              onPopWithResult: (_) {
+                // A cancelled system pop notifies every registered PopScope,
+                // including handlers belonging to inactive IndexedStack tabs.
+                final navigator = _navigators[i].currentState;
+                if (i == _tab && navigator != null && navigator.canPop()) {
+                  navigator.pop();
+                }
+              },
+              child: Navigator(
+                key: _navigators[i],
+                observers: [_observers[i]],
+                onGenerateRoute: (_) => MaterialPageRoute<void>(
+                  builder: (_) => switch (i) {
+                    0 => VenueManagerHome(
+                      onProfile: () => setState(() => _tab = 3),
+                    ),
+                    1 => VenueCalendarScreen(
+                      onProfile: () => setState(() => _tab = 3),
+                    ),
+                    2 => const VenueHistoryScreen(),
+                    _ => ProfileScreen(
+                      onHistory: () => setState(() => _tab = 2),
+                    ),
+                  },
                 ),
               ),
             ),
@@ -240,48 +368,58 @@ class _VenueManagerHomeState extends State<VenueManagerHome> {
     final user = context.watch<AuthProvider>().user!;
     final p = context.watch<VenueManagerProvider>();
     final hour = DateTime.now().hour;
-    return SafeArea(
-      bottom: false,
-      child: RefreshIndicator(
-        onRefresh: p.refresh,
-        child: ListView(
-          physics: const AlwaysScrollableScrollPhysics(),
-          padding: const EdgeInsets.fromLTRB(24, 16, 24, 24),
-          children: [
-            ScheduleHeader(
-              first: user.firstName,
-              greeting: hour < 12
-                  ? 'morning'
-                  : hour < 18
-                  ? 'afternoon'
-                  : 'evening',
-              initials: initials(user.fullName),
-              unread: context.watch<NotificationsProvider>().unreadCount,
-              onNotifications: () => vmPush(
-                context,
-                const NotificationsScreen(targetFor: vmNotificationTarget),
-              ),
-              onProfile: widget.onProfile,
-            ),
-            const SizedBox(height: 16),
-            ScheduleSpaceSelector(
-              mySpace: _mySpace,
-              onChanged: (v) => setState(() => _mySpace = v),
-            ),
-            const SizedBox(height: 20),
-            if (p.loading)
-              const Padding(
-                padding: EdgeInsets.all(48),
-                child: Center(child: CircularProgressIndicator()),
-              )
-            else if (p.error != null)
-              VmError(message: p.error!, retry: p.refresh)
-            else ...[
-              if (p.refreshFailed) const StaleRefreshNotice(),
-              if (_mySpace) ..._personal(p) else ..._organization(p),
-            ],
-          ],
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: SystemUiOverlayStyle.light.copyWith(
+        statusBarColor: Colors.transparent,
+      ),
+      child: HomeScrollFrame(
+        onRefresh: () => p.refresh(silent: true),
+        headerBuilder: (collapse) => HomeHeader(
+          first: user.firstName,
+          greeting: hour < 12
+              ? 'morning'
+              : hour < 18
+              ? 'afternoon'
+              : 'evening',
+          initials: initials(user.fullName),
+          unread: context.watch<NotificationsProvider>().unreadCount,
+          mySpace: _mySpace,
+          collapse: collapse,
+          onProfile: widget.onProfile,
+          onNotifications: () => vmPush(
+            context,
+            const NotificationsScreen(targetFor: vmNotificationTarget),
+          ),
+          onSpaceChanged: (v) => setState(() => _mySpace = v),
         ),
+        children: [
+          Padding(
+            padding: EdgeInsets.fromLTRB(
+              20,
+              HomeAppearance.compactHome(MediaQuery.of(context)) ? 8 : 20,
+              20,
+              0,
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (p.loading)
+                  const Padding(
+                    padding: EdgeInsets.all(48),
+                    child: Center(child: CrewSpinner()),
+                  )
+                else if (p.error != null)
+                  VmError(message: p.error!, retry: p.refresh)
+                else ...[
+                  // Kept from main: data stays visible after a failed
+                  // background refresh, with a non-blocking notice.
+                  if (p.refreshFailed) const StaleRefreshNotice(),
+                  if (_mySpace) ..._personal(p) else ..._organization(p),
+                ],
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -290,14 +428,23 @@ class _VenueManagerHomeState extends State<VenueManagerHome> {
     final next = p.upcoming.firstOrNull;
     final today =
         next != null && DateUtils.isSameDay(next.start, DateTime.now());
-    final needed = p.upcoming.fold<int>(0, (sum, e) => sum + e.vacancies);
+    final confirmed = p.confirmedEvents.length;
     return [
-      const Text('Event Details', style: ScheduleTokens.heading),
+      Text(
+        'Event Details',
+        style: ScheduleTokens.heading.copyWith(
+          fontWeight: FontWeight.w700,
+          color: HomeAppearance.ink(context),
+        ),
+      ),
       Text(
         'Updated at ${DateFormat('h:mm a').format(p.updatedAt!)}',
-        style: ScheduleTokens.label,
+        style: ScheduleTokens.label.copyWith(
+          fontSize: 11,
+          color: HomeAppearance.muted(context),
+        ),
       ),
-      const SizedBox(height: 16),
+      const SizedBox(height: 10),
       IntrinsicHeight(
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -305,46 +452,101 @@ class _VenueManagerHomeState extends State<VenueManagerHome> {
             Expanded(
               flex: 6,
               child: SchedulePanel(
-                // Fixed card colour (owner request 2026-10-18), whatever the shift's own colour is.
-                color: const Color(0xFFF8ECE1),
+                color: HomeAppearance.peach(context),
+                radius: 26,
                 onTap: next == null ? null : () => _detail(next, p.style(next)),
                 child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    Text(
-                      today ? "Today's Event" : 'Next Event',
-                      style: ScheduleTokens.label,
+                    Wrap(
+                      alignment: WrapAlignment.spaceBetween,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      spacing: 6,
+                      runSpacing: 4,
+                      children: [
+                        Text(
+                          today ? "Today's Event" : 'Next Event',
+                          style: TextStyle(
+                            fontFamily: 'CrewflowArial',
+                            fontSize: 14,
+                            color: HomeAppearance.ink(context),
+                          ),
+                        ),
+                        if (next != null)
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.people_outline,
+                                size: 13,
+                                color: HomeAppearance.ink(context),
+                              ),
+                              Text(
+                                '${next.filled}/${next.required}',
+                                style: TextStyle(
+                                  fontFamily: 'CrewflowArial',
+                                  fontSize: 11,
+                                  color: HomeAppearance.ink(context),
+                                ),
+                              ),
+                            ],
+                          ),
+                      ],
                     ),
-                    const Divider(),
-                    const SizedBox(height: 6),
+                    const Divider(height: 12, color: ScheduleTokens.border),
                     Text(
-                      next?.role ?? 'No upcoming events',
-                      style: ScheduleTokens.body.copyWith(
+                      next?.title ?? 'No upcoming events',
+                      style: TextStyle(
+                        fontFamily: 'CrewflowArial',
                         fontSize: 18,
-                        fontWeight: FontWeight.w600,
+                        height: 1.2,
+                        fontWeight: FontWeight.w700,
+                        color: HomeAppearance.ink(context),
                       ),
                     ),
-                    const SizedBox(height: 14),
                     if (next != null) ...[
+                      const SizedBox(height: 8),
                       Text(
                         next.venue,
-                        style: ScheduleTokens.body.copyWith(
+                        style: TextStyle(
+                          fontFamily: 'CrewflowArial',
+                          fontSize: 14,
+                          height: 1.35,
                           fontWeight: FontWeight.w600,
+                          color: HomeAppearance.ink(context),
                         ),
                       ),
-                      if (next.address.isNotEmpty)
-                        Text(next.address, style: ScheduleTokens.label),
-                      const SizedBox(height: 20),
+                      if (next.address.trim().isNotEmpty) ...[
+                        const SizedBox(height: 3),
+                        Text(
+                          next.address,
+                          style: TextStyle(
+                            fontFamily: 'CrewflowArial',
+                            fontSize: 12,
+                            height: 1.4,
+                            color: HomeAppearance.muted(context),
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 8),
+                      const Spacer(),
                       Text(
-                        'Staff joined: ${next.filled} / ${next.required}',
-                        style: ScheduleTokens.label,
+                        eventTime(next),
+                        style: TextStyle(
+                          fontFamily: 'CrewflowArial',
+                          fontSize: 14,
+                          height: 1.3,
+                          fontWeight: FontWeight.w600,
+                          color: HomeAppearance.ink(context),
+                        ),
                       ),
-                      const SizedBox(height: 20),
-                      Text(eventTime(next), style: ScheduleTokens.body),
                       if (!today)
                         Text(
                           DateFormat('d MMM').format(next.start),
-                          style: ScheduleTokens.label,
+                          style: TextStyle(
+                            fontSize: 10,
+                            color: HomeAppearance.muted(context),
+                          ),
                         ),
                     ],
                   ],
@@ -357,38 +559,64 @@ class _VenueManagerHomeState extends State<VenueManagerHome> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  SchedulePanel(
-                    color: ScheduleTokens.homeMint,
-                    onTap: () => vmPush(context, const VenueEventsScreen()),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        const Text(
-                          'Open positions',
-                          style: ScheduleTokens.label,
-                        ),
-                        const SizedBox(height: 16),
-                        Text(
-                          '$needed staff needed',
-                          style: ScheduleTokens.heading,
-                        ),
-                        const SizedBox(height: 12),
-                        Text(
-                          '${p.venues.length} assigned ${p.venues.length == 1 ? 'venue' : 'venues'}',
-                          style: ScheduleTokens.label,
-                        ),
-                      ],
+                  Expanded(
+                    child: SchedulePanel(
+                      color: HomeAppearance.neutral(context),
+                      homeTreatment: true,
+                      radius: 26,
+                      elevation: 1,
+                      onTap: () =>
+                          vmPush(context, const VenueConfirmedEventsScreen()),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Open Shifts\nConfirmed',
+                            style: TextStyle(
+                              fontSize: 13,
+                              height: 1.2,
+                              color: HomeAppearance.muted(context),
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                          Text(
+                            '$confirmed ${confirmed == 1 ? 'Shift' : 'Shifts'} \u2013\n${confirmed > 0 ? 'Join!' : 'View'}',
+                            style: TextStyle(
+                              fontFamily: 'CrewflowArial',
+                              fontSize: 20,
+                              height: 1.1,
+                              fontWeight: FontWeight.w700,
+                              color: HomeAppearance.ink(context),
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                   if (p.allows('report.view')) ...[
-                    const SizedBox(height: 12),
-                    SchedulePanel(
-                      color: ScheduleTokens.lavender,
-                      onTap: () => vmPush(context, const VenueReportsScreen()),
-                      child: const Center(
-                        child: Padding(
-                          padding: EdgeInsets.symmetric(vertical: 4),
-                          child: Text('Report', style: ScheduleTokens.body),
+                    const SizedBox(height: 6),
+                    Material(
+                      color: HomeAppearance.clock(context),
+                      borderRadius: BorderRadius.circular(16),
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(16),
+                        onTap: () =>
+                            vmPush(context, const VenueReportsScreen()),
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(minHeight: 48),
+                          child: Padding(
+                            padding: const EdgeInsets.all(8),
+                            child: Center(
+                              child: Text(
+                                'Report',
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600,
+                                  color: HomeAppearance.clockInk(context),
+                                ),
+                              ),
+                            ),
+                          ),
                         ),
                       ),
                     ),
@@ -407,30 +635,34 @@ class _VenueManagerHomeState extends State<VenueManagerHome> {
           title: 'No upcoming events in your assigned venues.',
         ),
       ] else
-        UpcomingShiftDeck(
-          offers: p.upcoming,
-          schedule: true,
-          title: 'Upcoming Event',
-          cardHeight:
-              180 +
-              (MediaQuery.textScalerOf(context).scale(16) - 16).clamp(0, 32) *
-                  8,
-          cardBuilder: (record, style, opacity, onOpen) => VenueEventCard(
-            event: record as VenueEvent,
-            style: p.style(record),
-            opacity: opacity,
-            onOpen: onOpen,
+        LayoutBuilder(
+          builder: (context, constraints) => UpcomingShiftDeck(
+            offers: p.upcoming,
+            schedule: true,
+            title: 'Upcoming Event',
+            cardHeight: vmDeckCardHeight(
+              context,
+              p.upcoming,
+              cardWidth: constraints.maxWidth,
+            ),
+            cardBuilder: (record, style, opacity, onOpen) => VenueEventCard(
+              event: record as VenueEvent,
+              homeDetails: true,
+              style: p.style(record),
+              opacity: opacity,
+              onOpen: onOpen,
+            ),
+            routeBuilder: (record, rect, style, all) => all
+                ? MaterialPageRoute<void>(
+                    builder: (_) => const VenueEventsScreen(),
+                  )
+                : venueDetailRoute(
+                    context,
+                    record as VenueEvent,
+                    rect,
+                    p.style(record),
+                  ),
           ),
-          routeBuilder: (record, rect, style, all) => all
-              ? MaterialPageRoute<void>(
-                  builder: (_) => const VenueEventsScreen(),
-                )
-              : venueDetailRoute(
-                  context,
-                  record as VenueEvent,
-                  rect,
-                  p.style(record),
-                ),
         ),
     ];
   }
@@ -538,32 +770,37 @@ class _VenueManagerHomeState extends State<VenueManagerHome> {
       ),
   ];
   Widget _overview(String title, int? count, IconData icon, Widget page) =>
-      ListTile(
-        leading: Icon(icon, size: 20),
-        title: Text(title, style: ScheduleTokens.body),
-        trailing: Text(count?.toString() ?? '—'),
-        onTap: () => vmPush(context, page),
+      PressFeedback(
+        child: ListTile(
+          leading: Icon(icon, size: 20),
+          title: Text(title, style: ScheduleTokens.body),
+          trailing: MotionCount(value: count),
+          onTap: () => vmPush(context, page),
+        ),
       );
 }
 
 Widget _row(String title, int? count, IconData icon, VoidCallback? onTap) =>
     Padding(
       padding: const EdgeInsets.only(bottom: 10),
-      child: Material(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(ScheduleTokens.rowRadius),
-        child: ListTile(
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(ScheduleTokens.rowRadius),
+      child: PressFeedback(
+        enabled: onTap != null,
+        child: Material(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(ScheduleTokens.rowRadius),
+          child: ListTile(
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(ScheduleTokens.rowRadius),
+            ),
+            leading: Icon(icon, size: 20),
+            title: Text(title, style: ScheduleTokens.body),
+            trailing: count == null
+                ? (onTap == null
+                      ? null
+                      : const Icon(Icons.chevron_right, size: 18))
+                : Text('$count'),
+            onTap: onTap,
           ),
-          leading: Icon(icon, size: 20),
-          title: Text(title, style: ScheduleTokens.body),
-          trailing: count == null
-              ? (onTap == null
-                    ? null
-                    : const Icon(Icons.chevron_right, size: 18))
-              : Text('$count'),
-          onTap: onTap,
         ),
       ),
     );
@@ -622,7 +859,7 @@ class VmData extends StatelessWidget {
   Widget build(BuildContext context) {
     final p = context.watch<VenueManagerProvider>();
     if (p.loading && !(keepContentWhileRefreshing && p.updatedAt != null)) {
-      return const Center(child: CircularProgressIndicator());
+      return const Center(child: CrewSpinner());
     }
     if (p.error != null) return VmError(message: p.error!, retry: p.refresh);
     // Data stays on screen after a failed refresh, with a non-blocking notice.
@@ -649,8 +886,10 @@ class VenueEventCard extends StatelessWidget {
     required this.style,
     this.opacity = 1,
     this.onOpen,
+    this.homeDetails = false,
   });
   final VenueEvent event;
+  final bool homeDetails;
   final ShiftVisualStyle style;
   final double opacity;
   final VoidCallback? onOpen;
@@ -658,7 +897,18 @@ class VenueEventCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final team = context.watch<VenueManagerProvider>().team(event);
     return ScheduleRecordCard(
-      title: event.role,
+      title: event.title,
+      roleLabel: event.title != event.role ? event.role : null,
+      homeDetails: homeDetails,
+      showVenueIcon: !homeDetails,
+      largeSummary: homeDetails,
+      metricIcon: homeDetails ? Icons.people_outline : null,
+      lifted: homeDetails,
+      dateLabel: homeDetails
+          ? DateFormat('EEE d MMM').format(event.start)
+          : null,
+      timeLabel: homeDetails ? eventTime(event) : null,
+      scheduleLabel: homeDetails ? null : eventDate(event),
       openLabel: 'Open event',
       venue: event.venue,
       address: event.address,
@@ -700,7 +950,7 @@ Widget _eventList(
   BuildContext context,
   List<VenueEvent> events,
   VenueManagerProvider p,
-) => RefreshIndicator(
+) => CrewRefreshIndicator(
   onRefresh: p.refresh,
   child: ListView(
     padding: const EdgeInsets.all(ScheduleTokens.homeInset),
@@ -766,7 +1016,7 @@ class VenueConfirmedEventsScreen extends StatelessWidget {
     child: VmData(
       builder: (p) {
         final rows = p.confirmedEvents;
-        return RefreshIndicator(
+        return CrewRefreshIndicator(
           onRefresh: p.refresh,
           child: ListView(
             padding: const EdgeInsets.all(ScheduleTokens.homeInset),
@@ -785,7 +1035,7 @@ class VenueConfirmedEventsScreen extends StatelessWidget {
                   child: ShiftPastelCard(
                     style: p.style(e),
                     badge: badge(e),
-                    role: e.role,
+                    role: e.title,
                     venue: e.venue,
                     startsAt: e.start,
                     endsAt: e.end,
@@ -819,7 +1069,7 @@ class VenueOffersScreen extends StatelessWidget {
           child: VmData(
             builder: (p) {
               final rows = confirmedOnly ? p.confirmed : p.offers;
-              return RefreshIndicator(
+              return CrewRefreshIndicator(
                 onRefresh: p.refresh,
                 child: ListView(
                   padding: const EdgeInsets.all(ScheduleTokens.homeInset),
@@ -918,7 +1168,7 @@ class VenueCalendarScreen extends StatelessWidget {
             end: events[i].end,
             status: venueCalendarStatus(events[i]),
             builder: (context) => ScheduleRecordCard(
-              title: events[i].role,
+              title: events[i].title,
               venue: events[i].venue,
               address: events[i].address,
               color: i.isEven
@@ -998,6 +1248,8 @@ class _VenueEventDetailState extends State<VenueEventDetail> {
         );
       }
     } catch (e) {
+      // BUG-022: a 403 clears every Venue Manager list and closes this screen.
+      if (p.permissionLost(e)) return;
       if (mounted && stamp == _generation) {
         setState(
           () => error = userMessageFor(e, fallback: 'Unable to load event.'),
@@ -1005,6 +1257,7 @@ class _VenueEventDetailState extends State<VenueEventDetail> {
       }
     }
     final (next, failure) = await rosterFuture;
+    if (failure != null && p.permissionLost(failure)) return;
     if (mounted && stamp == _generation) {
       setState(() {
         roster = next;
@@ -1034,8 +1287,8 @@ class _VenueEventDetailState extends State<VenueEventDetail> {
                 child: error != null
                     ? VmError(message: error!, retry: _load)
                     : e == null
-                    ? const Center(child: CircularProgressIndicator())
-                    : RefreshIndicator(
+                    ? const Center(child: CrewSpinner())
+                    : CrewRefreshIndicator(
                         onRefresh: _load,
                         child: ListView(
                           key: const ValueKey('event-detail-list'),
@@ -1066,6 +1319,8 @@ class _VenueEventDetailState extends State<VenueEventDetail> {
                           key: const ValueKey('event-clock-in-out'),
                           label: 'Clock-In/Out',
                           onPressed: () async {
+                            final vm = context.read<VenueManagerProvider>();
+                            final losses = vm.permissionLosses;
                             await Navigator.of(context).push(
                               MaterialPageRoute<void>(
                                 builder: (_) => VenueTeamsScreen(
@@ -1077,8 +1332,11 @@ class _VenueEventDetailState extends State<VenueEventDetail> {
                                 ),
                               ),
                             );
-                            // Punches made there change the staffing counts.
-                            if (mounted) _load();
+                            // Punches made there change the staffing counts
+                            // (BUG-022: not behind a denial).
+                            if (mounted && vm.permissionLosses == losses) {
+                              _load();
+                            }
                           },
                         ),
                       ),
@@ -1155,7 +1413,13 @@ class _VenueEventDetailState extends State<VenueEventDetail> {
         ),
       ),
       const SizedBox(height: 16),
-      Text(e.role, textAlign: TextAlign.center, style: ScheduleType.pageTitle),
+      Text(e.title, textAlign: TextAlign.center, style: ScheduleType.pageTitle),
+      if (e.title != e.role)
+        Text(
+          e.role,
+          textAlign: TextAlign.center,
+          style: ScheduleType.secondary,
+        ),
       const SizedBox(height: 4),
       Text(e.venue, textAlign: TextAlign.center, style: ScheduleType.body),
       if (e.address.isNotEmpty)
@@ -1263,7 +1527,7 @@ class _VenueEventDetailState extends State<VenueEventDetail> {
       if (r == null && rosterLoading)
         const Padding(
           padding: EdgeInsets.all(16),
-          child: Center(child: CircularProgressIndicator()),
+          child: Center(child: CrewSpinner()),
         )
       else if (r == null)
         ScheduleMessageCard(

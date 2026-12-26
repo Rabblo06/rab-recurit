@@ -6,6 +6,7 @@ import { JwtAuthGuard } from '../../../engine/core-modules/auth/guards/jwt-auth.
 import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.interface';
 import { AuthUser } from '../../../engine/decorators/auth-user.decorator';
 import { PermissionGuard } from '../../../engine/guards/permission.guard';
+import { OrgAdminScopeGuard } from '../../../engine/guards/org-admin-scope.guard';
 import { CreateAdminVenueManagerDto } from '../dto/create-admin-venue-manager.dto';
 import { VenueManagerService } from '../services/venue-manager.service';
 
@@ -15,7 +16,7 @@ import { VenueManagerService } from '../services/venue-manager.service';
  */
 @ManagerApplication()
 @Controller('rest/v1/org-admin/venue-managers')
-@UseGuards(JwtAuthGuard, PermissionGuard(PermissionFlag.MANAGER_MANAGE))
+@UseGuards(JwtAuthGuard, PermissionGuard(PermissionFlag.MANAGER_MANAGE), OrgAdminScopeGuard)
 export class OrgAdminVenueManagerController {
   constructor(private readonly venueManagers: VenueManagerService) {}
 

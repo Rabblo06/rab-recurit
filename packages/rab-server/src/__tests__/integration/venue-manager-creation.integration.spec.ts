@@ -146,6 +146,7 @@ describeIfDb('Venue Manager creation: normal Manager flow and CEO/admin flow (in
 
   it('CEO with MANAGER_MANAGE (no workspace of its own) creates a Venue Manager for an explicitly chosen Workspace A', async () => {
     const ceo = await factory.createInternalManager(org, { permissions: 'production', type: ManagerType.CEO, workspace: false, label: 'ceoA' });
+    await factory.grantExplicitOrgAdmin(ceo); // decision 101
     const token = await factory.login(ceo);
     const p = person();
     const res = await post('/rest/v1/org-admin/venue-managers', token, { ...p, targetWorkspaceId: wsA });
@@ -156,6 +157,7 @@ describeIfDb('Venue Manager creation: normal Manager flow and CEO/admin flow (in
 
   it('CEO may explicitly create a Venue Manager for Workspace B as well', async () => {
     const ceo = await factory.createInternalManager(org, { permissions: 'production', type: ManagerType.CEO, workspace: false, label: 'ceoB' });
+    await factory.grantExplicitOrgAdmin(ceo); // decision 101
     const token = await factory.login(ceo);
     const p = person();
     expect((await post('/rest/v1/org-admin/venue-managers', token, { ...p, targetWorkspaceId: wsB })).status).toBe(201);
@@ -170,6 +172,15 @@ describeIfDb('Venue Manager creation: normal Manager flow and CEO/admin flow (in
     expect(res.status).toBe(403);
   });
 
+  it('ABUSE (decision 101): a workspace-less CEO holding manager.manage only through the CEO role is refused (404), nothing created', async () => {
+    const ceo = await factory.createInternalManager(org, { permissions: 'production', type: ManagerType.CEO, workspace: false, label: 'ceoNoGrant' });
+    const token = await factory.login(ceo);
+    const p = person();
+    const res = await post('/rest/v1/org-admin/venue-managers', token, { ...p, targetWorkspaceId: wsA });
+    expect(res.status).toBe(404);
+    expect(await owner.query(`SELECT id FROM core."user" WHERE email = $1`, [p.email])).toEqual([]);
+  });
+
   it('a normal Manager cannot use the admin flow to pick Workspace B (403: no MANAGER_MANAGE)', async () => {
     const token = await factory.login(managerA);
     const p = person();
@@ -180,6 +191,7 @@ describeIfDb('Venue Manager creation: normal Manager flow and CEO/admin flow (in
 
   it('a target workspace that does not exist, or belongs to another organisation, is 404 (no existence oracle)', async () => {
     const ceo = await factory.createInternalManager(org, { permissions: 'production', type: ManagerType.CEO, workspace: false, label: 'ceoC' });
+    await factory.grantExplicitOrgAdmin(ceo); // decision 101
     const token = await factory.login(ceo);
     const other = await factory.createOrganisationWithManagers(1, { permissions: 'production', workspace: true, label: 'othr' });
     const foreign = other.managers[0]!.workspaceId!;
@@ -192,6 +204,7 @@ describeIfDb('Venue Manager creation: normal Manager flow and CEO/admin flow (in
 
   it('the CEO admin creation writes an audit event naming admin, organisation, target workspace, created user and action, with no secrets', async () => {
     const ceo = await factory.createInternalManager(org, { permissions: 'production', type: ManagerType.CEO, workspace: false, label: 'ceoAud' });
+    await factory.grantExplicitOrgAdmin(ceo); // decision 101
     const token = await factory.login(ceo);
     const p = person();
     const res = await post('/rest/v1/org-admin/venue-managers', token, { ...p, targetWorkspaceId: wsA });
@@ -233,6 +246,7 @@ describeIfDb('Venue Manager creation: normal Manager flow and CEO/admin flow (in
 
   it('the normal Manager endpoint never trusts a target workspace from the request, even for an admin caller', async () => {
     const ceo = await factory.createInternalManager(org, { permissions: 'production', type: ManagerType.CEO, workspace: false, label: 'ceoNorm' });
+    await factory.grantExplicitOrgAdmin(ceo); // decision 101
     const token = await factory.login(ceo);
     // The CEO has no workspace, so the normal flow must refuse (403), never pick one from the body.
     const res = await post('/rest/v1/venue-managers', token, { ...person(), targetWorkspaceId: wsA, workspaceId: wsA });

@@ -34,7 +34,7 @@ describe('connection budget (B5)', () => {
       ['Worker runtime pool', 12],
       ['Worker direct/lock pool', 6],
       ['Worker scan-lock + storage-lock clients', 2],
-      ['Worker in-process provisioner (provisioning + drift clients)', 2],
+      ['Worker daily workspace checks (drift + orphan clients)', 2],
       ['API migrate-on-start child', 5],
       ['boot probes + operator session', 3],
     ]);
@@ -43,7 +43,7 @@ describe('connection budget (B5)', () => {
     expect(plan.runtimeRoleTotal).toBe(52);
   });
 
-  it('the /healthz login probe slot is budgeted: a capacity that fits everything except one probe per API instance is refused', async () => {
+  it('the /readyz login probe slot is budgeted: a capacity that fits everything except one probe per API instance is refused', async () => {
     // usable = 53 - 3 = 50: the pools, Worker, migrate and boot probes (50) fit, the two API probe slots (52) do not.
     await expect(
       assertConnectionBudget({ processRole: 'api', ownPoolMax: 10, env: SHAPE_2_1, query: queryReturning(capacityRow({ max_connections: 53 })), log: () => undefined }),

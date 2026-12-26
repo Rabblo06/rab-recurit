@@ -16,6 +16,7 @@ class ShiftColourStore {
   final File _file;
   final _entries = <String, int>{};
   Timer? _pending;
+  bool _upgradeYellow = false;
 
   /// Most recent assignments kept; the oldest are dropped first.
   static const maxEntries = 500;
@@ -25,7 +26,7 @@ class ShiftColourStore {
       final dir = await getApplicationSupportDirectory();
       final store = ShiftColourStore._(File('${dir.path}/shift_colours.json'));
       await store._load();
-      registry.restore(store._entries);
+      registry.restore(store._entries, upgradeYellow: store._upgradeYellow);
       registry.onAssigned = store._remember;
     } catch (error) {
       debugPrint('Shift colours will not persist this session: $error');
@@ -36,6 +37,8 @@ class ShiftColourStore {
     if (!await _file.exists()) return;
     final decoded = jsonDecode(await _file.readAsString());
     if (decoded is! Map<String, dynamic>) return;
+    _upgradeYellow = decoded['_paletteVersion'] != 4;
+    decoded.remove('_paletteVersion');
     decoded.forEach((key, value) {
       if (value is int) _entries[key] = value;
     });
@@ -54,7 +57,10 @@ class ShiftColourStore {
 
   Future<void> _save() async {
     try {
-      await _file.writeAsString(jsonEncode(_entries), flush: true);
+      await _file.writeAsString(
+        jsonEncode({..._entries, '_paletteVersion': 4}),
+        flush: true,
+      );
     } catch (error) {
       debugPrint('Shift colours not saved: $error');
     }

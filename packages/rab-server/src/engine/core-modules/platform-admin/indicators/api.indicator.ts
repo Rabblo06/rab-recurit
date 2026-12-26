@@ -4,7 +4,7 @@ import type { AdminHealthCard } from '../admin-health.service';
  * Phase X Part 2, X2.4 — the API indicator (Twenty: `admin-panel/indicators/app.health.ts:24-44`, the "app" indicator:
  * the process answered, plus its Node version). Crewflow shows the running build (APP_VERSION and, when set, the git
  * commit), the Node version and how long this API process has been up. It is `healthy` whenever it can answer at all:
- * a down API never reaches this code, and an uptime monitor on `/healthz` covers that case (runbook note, X2.4).
+ * a down API never reaches this code, and an uptime monitor on `/readyz` covers that case (runbook note, X2.4).
  * No database or Redis call.
  */
 export function apiIndicator(input: { version: string; commit: string | null; nodeVersion: string; uptimeSeconds: number }): AdminHealthCard {

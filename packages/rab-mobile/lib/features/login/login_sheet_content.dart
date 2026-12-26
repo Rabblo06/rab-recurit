@@ -8,6 +8,8 @@ import '../../core/api/api_client.dart';
 import '../../core/auth/auth_provider.dart';
 import '../../core/theme/tokens.dart';
 import '../../core/widgets/rab_auth_sheet.dart';
+import '../../core/widgets/schedule_toast.dart';
+import '../../core/widgets/schedule_feedback.dart';
 
 import '../forgot_password/forgot_password_screen.dart';
 import 'second_factor_screen.dart';
@@ -35,6 +37,8 @@ class LoginSheetContent extends StatefulWidget {
 }
 
 class _LoginSheetContentState extends State<LoginSheetContent> {
+  static const _checkingMessage = 'Checking your credentials...';
+  static const _checkingTitle = 'Signing in';
   final _emailController = TextEditingController();
   final _passwordController = TextEditingController();
   String _error = '';
@@ -70,6 +74,16 @@ class _LoginSheetContentState extends State<LoginSheetContent> {
       _error = '';
       _loading = true;
     });
+    final overlay = ScheduleToast.overlayOf(context);
+    final auth = context.read<AuthProvider>();
+    if (overlay != null) {
+      ScheduleToast.showOn(
+        overlay,
+        _checkingMessage,
+        title: _checkingTitle,
+        duration: const Duration(seconds: 30),
+      );
+    }
     final email = _emailController.text.trim();
     Widget? next;
     try {
@@ -122,6 +136,35 @@ class _LoginSheetContentState extends State<LoginSheetContent> {
         );
       }
     } finally {
+      if (overlay != null && overlay.mounted) {
+        // Only this sign-in's progress toast; any other toast stays.
+        ScheduleToast.dismissMessageOn(
+          overlay,
+          _checkingMessage,
+          title: _checkingTitle,
+        );
+        if (mounted && _error.isNotEmpty) {
+          ScheduleToast.showOn(
+            overlay,
+            _error,
+            title: 'Unable to sign in',
+            kind: ScheduleMessageKind.error,
+          );
+        } else if (next is SecondFactorScreen) {
+          ScheduleToast.showOn(
+            overlay,
+            'Complete verification to continue.',
+            title: 'Verify your identity',
+          );
+        } else if (auth.phase == AuthPhase.authenticated) {
+          ScheduleToast.showOn(
+            overlay,
+            'You are signed in.',
+            title: 'Welcome back',
+            kind: ScheduleMessageKind.success,
+          );
+        }
+      }
       if (mounted) setState(() => _loading = false);
       if (mounted && next != null) unawaited(_open(next));
     }
@@ -130,9 +173,9 @@ class _LoginSheetContentState extends State<LoginSheetContent> {
   /// Pushes the verification / update screen. Coming back from it (not signed
   /// in) returns to a clean password step: the challenge was abandoned there.
   Future<void> _open(Widget screen) async {
-    final outcome = await Navigator.of(context).push<SecondFactorOutcome>(
-      MaterialPageRoute(builder: (_) => screen),
-    );
+    final outcome = await Navigator.of(
+      context,
+    ).push<SecondFactorOutcome>(MaterialPageRoute(builder: (_) => screen));
     if (!mounted || outcome == SecondFactorOutcome.signedIn) return;
     setState(() {
       _error = '';
@@ -183,12 +226,12 @@ class _LoginSheetContentState extends State<LoginSheetContent> {
                 : 'Sign in to your account',
             style: text.bodyMobile.copyWith(
               fontSize: 14,
-              fontWeight: FontWeight.w700,
-              color: const Color(0xFF191D1A),
+              fontWeight: FontWeight.w500,
+              color: const Color(0xFF171B19),
             ),
           ),
         ),
-        const SizedBox(height: 20),
+        const SizedBox(height: 25),
         if (widget.reasonBanner != null) ...[
           Container(
             width: double.infinity,
@@ -226,7 +269,7 @@ class _LoginSheetContentState extends State<LoginSheetContent> {
             keyboardType: TextInputType.emailAddress,
           ),
         ),
-        const SizedBox(height: 16),
+        const SizedBox(height: 18),
         _reveal(
           2,
           _field(
@@ -266,7 +309,7 @@ class _LoginSheetContentState extends State<LoginSheetContent> {
                 'Forgot password?',
                 style: text.label.copyWith(
                   fontSize: 11,
-                  color: const Color(0xFF0F5C3F),
+                  color: const Color(0xFF226856),
                   fontWeight: FontWeight.w600,
                 ),
               ),
@@ -280,8 +323,12 @@ class _LoginSheetContentState extends State<LoginSheetContent> {
       Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          // The failure stays on the sheet (wrong credentials, 429 wait,
+          // server fault) after the toast has gone, and also when there is
+          // no overlay to show a toast on.
           if (_error.isNotEmpty) ...[
             Container(
+              key: const ValueKey('login-error'),
               width: double.infinity,
               padding: const EdgeInsets.all(AppSpace.s3),
               decoration: BoxDecoration(
@@ -307,11 +354,11 @@ class _LoginSheetContentState extends State<LoginSheetContent> {
                 onPressed: _loading ? null : widget.onBiometric,
                 icon: const Icon(Icons.fingerprint, size: 18),
                 label: const Text(
-                  'Continue with passkey',
+                  'Continue with biometrics',
                   style: TextStyle(fontWeight: FontWeight.w400),
                 ),
                 style: TextButton.styleFrom(
-                  foregroundColor: const Color(0xFF191D1A),
+                  foregroundColor: const Color(0xFF171B19),
                   minimumSize: const Size(0, 48),
                 ),
               ),
@@ -323,11 +370,8 @@ class _LoginSheetContentState extends State<LoginSheetContent> {
       biometric: widget.onBiometric != null,
       children: [
         form,
-        const SizedBox(height: 28),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12),
-          child: action,
-        ),
+        const SizedBox(height: 24),
+        Padding(padding: EdgeInsets.zero, child: action),
         const SizedBox(height: 12),
       ],
     );
@@ -346,7 +390,7 @@ class _LoginSheetContentState extends State<LoginSheetContent> {
   }) {
     final text = context.text;
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 12),
+      padding: EdgeInsets.zero,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -368,12 +412,20 @@ class _LoginSheetContentState extends State<LoginSheetContent> {
           ),
           const SizedBox(height: 6),
           Container(
-            height: 46,
+            constraints: BoxConstraints(
+              minHeight: 44,
+              maxHeight:
+                  44 +
+                  (MediaQuery.textScalerOf(context).scale(13) - 13).clamp(
+                    0,
+                    40,
+                  ),
+            ),
             padding: const EdgeInsets.only(left: 14, right: 4),
             decoration: BoxDecoration(
-              color: Colors.white,
+              color: const Color(0xFFFFFFFF),
               borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: const Color(0xFFE3E5E1)),
+              border: Border.all(color: const Color(0xFFE1E5DE)),
             ),
             child: Row(
               children: [
@@ -387,10 +439,12 @@ class _LoginSheetContentState extends State<LoginSheetContent> {
                     onChanged: (_) => setState(() {}),
                     style: text.bodyMobile.copyWith(
                       fontSize: 13,
-                      color: const Color(0xFF191D1A),
+                      color: const Color(0xFF171B19),
                     ),
                     decoration: InputDecoration(
                       hintText: hint,
+                      hintStyle: const TextStyle(color: Color(0xFF92998B)),
+                      filled: false,
                       border: InputBorder.none,
                       isDense: true,
                     ),

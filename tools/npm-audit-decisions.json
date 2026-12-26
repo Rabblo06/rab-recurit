@@ -1,0 +1,5 @@
+{
+  "_comment": "Last-resort owner exceptions for High/Critical `yarn npm audit` findings that NOTHING fixes (ci-security audit job, tools/check-npm-audit.cjs). The normal fix is an upgrade or a root package.json `resolutions` override documented in \"//resolutions\". NOT an ignore list: one GHSA id + one package per entry, the advisory severity decided (`severity`: a finding rated higher is not covered), accepted-risk only, owner decision linked, at most 30 days, lapses automatically when a fix ships (first_patched_version or a non-vulnerable release in any major), and fails if the package is in the production closure (dev/build dependencies only). An agent or CI job never adds an entry on its own initiative. Each entry has a THREAT-MODEL.md entry.",
+  "schema": 2,
+  "decisions": []
+}

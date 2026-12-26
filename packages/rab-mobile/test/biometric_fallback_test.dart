@@ -23,11 +23,13 @@ import 'package:rab_staff/core/auth/auth_provider.dart';
 import 'package:rab_staff/core/auth/biometric_authenticator.dart';
 
 import 'support/biometric_test_support.dart';
+import 'support/reduced_motion.dart';
 
 /// Increment 3 — a cancelled/failed/locked-out biometric attempt must never
 /// be a dead end: the lock screen stays up (retry available) and "Use
 /// password instead" always works.
 void main() {
+  reduceMotionForEachTest();
   TestWidgetsFlutterBinding.ensureInitialized();
   setUpAll(() async {
     final fonts =
@@ -190,7 +192,9 @@ void main() {
                     size: size,
                     textScaler: TextScaler.linear(scale),
                     viewInsets: EdgeInsets.only(bottom: keyboard),
-                    disableAnimations: scale > 1,
+                    // The login header's living CF mark loops while visible,
+                    // so these flow tests run with Reduce Motion on.
+                    disableAnimations: true,
                   ),
                   child: const AuthFlowShell(),
                 ),
@@ -214,7 +218,7 @@ void main() {
       expect(find.text('Saved account'), findsNothing);
       expect(find.byType(TextField), findsNothing);
       bio.pending = Completer<BiometricOutcome>();
-      await t.tap(find.text('Continue with passkey'));
+      await t.tap(find.text('Continue with biometrics'));
       await t.pump();
       expect(bio.authenticateCalls, 1);
       expect(find.text('Authenticating...'), findsOneWidget);
@@ -259,8 +263,8 @@ void main() {
       await t.enterText(find.byType(TextField).last, 'not-persisted');
       FocusManager.instance.primaryFocus?.unfocus();
       await t.pumpAndSettle();
-      await t.ensureVisible(find.text('Continue with passkey'));
-      await t.tap(find.text('Continue with passkey'));
+      await t.ensureVisible(find.text('Continue with biometrics'));
+      await t.tap(find.text('Continue with biometrics'));
       await t.pumpAndSettle();
       expect(find.byType(BiometricLockSheetContent), findsOneWidget);
       expect(bio.authenticateCalls, 0);
@@ -283,7 +287,7 @@ void main() {
       final bio = FakeBiometricAuthenticator();
       await mount(t, bio, enabled: reauth, reauth: reauth);
       expect(find.text('Sign in to your account'), findsOneWidget);
-      expect(find.text('Continue with passkey'), findsNothing);
+      expect(find.text('Continue with biometrics'), findsNothing);
       expect(bio.authenticateCalls, 0);
     });
   }
@@ -294,7 +298,7 @@ void main() {
         outcome: BiometricOutcome.lockedOut,
       );
       await mount(t, bio);
-      await t.tap(find.text('Continue with passkey'));
+      await t.tap(find.text('Continue with biometrics'));
       await t.pumpAndSettle();
       expect(
         find.text('Too many attempts. Use your password or try again shortly.'),
@@ -304,7 +308,7 @@ void main() {
       await t.tap(find.text('Try again'));
       await t.pumpAndSettle();
       expect(find.text('Sign in to your account'), findsOneWidget);
-      expect(find.text('Continue with passkey'), findsNothing);
+      expect(find.text('Continue with biometrics'), findsNothing);
     },
   );
   for (final role in ['staff', 'venue_manager']) {
@@ -314,7 +318,7 @@ void main() {
       final bio = FakeBiometricAuthenticator();
       final auth = await mount(t, bio, root: true, role: role);
       expect(auth.user, isNull);
-      await t.tap(find.text('Continue with passkey'));
+      await t.tap(find.text('Continue with biometrics'));
       await t.pumpAndSettle();
       expect(auth.phase, AuthPhase.authenticated);
       expect(
@@ -332,11 +336,11 @@ void main() {
         root: true,
         rejected: true,
       );
-      await t.tap(find.text('Continue with passkey'));
+      await t.tap(find.text('Continue with biometrics'));
       await t.pumpAndSettle();
       expect(auth.user, isNull);
       expect(auth.phase, AuthPhase.unauthenticated);
-      expect(find.text('Continue with passkey'), findsNothing);
+      expect(find.text('Continue with biometrics'), findsNothing);
     },
   );
   for (final size in [
@@ -353,8 +357,8 @@ void main() {
           size: size,
           scale: scale,
         );
-        await t.ensureVisible(find.text('Continue with passkey'));
-        await t.tap(find.text('Continue with passkey'));
+        await t.ensureVisible(find.text('Continue with biometrics'));
+        await t.tap(find.text('Continue with biometrics'));
         await t.pumpAndSettle();
         expect(find.text('Try again'), findsOneWidget);
         await t.ensureVisible(find.text('Use password instead'));

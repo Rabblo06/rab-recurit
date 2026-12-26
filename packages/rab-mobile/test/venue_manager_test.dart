@@ -18,15 +18,19 @@ import 'package:rab_staff/core/auth/auth_provider.dart';
 import 'package:rab_staff/core/models/current_user.dart';
 import 'package:rab_staff/core/theme/tokens.dart';
 import 'package:rab_staff/features/notifications/notifications_provider.dart';
+import 'package:rab_staff/features/profile/profile_screen.dart';
 import 'package:rab_staff/features/venue_manager/venue_manager_provider.dart';
 import 'package:rab_staff/features/venue_manager/report_lists.dart';
 import 'package:rab_staff/features/venue_manager/shift_report_screen.dart';
+import 'package:rab_staff/features/venue_manager/shift_staff_screens.dart';
 import 'package:rab_staff/features/venue_manager/venue_manager_screens.dart';
 import 'package:rab_staff/navigation/app_shell.dart';
 import 'package:rab_staff/navigation/console_entry_screen.dart';
 import 'support/biometric_test_support.dart';
+import 'support/reduced_motion.dart';
 
 class VenueFixture {
+  final createdRoles = <Map<String, dynamic>>[];
   String role = 'venue_manager';
   String offerRole = 'Bartender';
   bool admin = false, fail = false, sendAllowed = false, failTags = false;
@@ -38,6 +42,16 @@ class VenueFixture {
   String? firstShiftStatus;
   bool historical = false;
   final paths = <String>[];
+
+  /// `limit` of each `/attendance/report/shifts` read, in order.
+  final reportLimits = <String?>[];
+
+  /// An expired session on the report lists: they and `/auth/refresh`
+  /// answer 401.
+  bool reportsUnauthorized = false;
+
+  /// `X-Crewflow-Background` of each request in [paths] (null = unmarked).
+  final marks = <String?>[];
   final posted = <String>[];
   int staffCount = 3;
   // Directory query strings, tag PATCH bodies and any call to the removed
@@ -94,11 +108,17 @@ class VenueFixture {
       'historyAt': null,
     },
   };
+
   /// Every shift id whose report was requested, and an optional override
   /// for the report body (Confirmed staff / Event Details fixtures).
   final reportRequests = <String>[];
   Map<String, dynamic> Function(String path)? reportOverride;
   bool sendFails = false;
+  // Send Shift availability: a 409 STAFF_AVAILABILITY_CONFLICT body returned
+  // by /shifts/request until the request acknowledges it (declared-day, soft),
+  // and a directory that fails for windowed (availability) lookups.
+  Map<String, dynamic>? requestConflict;
+  bool windowedDirectoryFails = false;
   Completer<void>? sending;
   Map<String, dynamic>? sentBody;
   List<Map<String, dynamic>> get shifts => List.generate(
@@ -172,7 +192,12 @@ class VenueFixture {
     httpClient: MockClient((r) async {
       final path = r.url.path.replaceFirst('/rest/v1', '');
       paths.add(path);
+      marks.add(r.headers[kBackgroundRequestHeader]);
       dynamic body;
+      if (reportsUnauthorized &&
+          (path == '/attendance/report/shifts' || path == '/auth/refresh')) {
+        return http.Response('{"message":"Unauthorized"}', 401);
+      }
       if (path == '/auth/login') {
         expect(
           (jsonDecode(r.body) as Map).keys,
@@ -198,6 +223,7 @@ class VenueFixture {
           'staffing_request.create': sendAllowed,
         };
       } else if (path == '/attendance/report/shifts') {
+        reportLimits.add(r.url.queryParameters['limit']);
         if (fail) {
           return http.Response('{"message":"Reports unavailable"}', 503);
         }
@@ -293,9 +319,14 @@ class VenueFixture {
           ],
           'total': 1,
         };
+      } else if (path == '/shifts/request/roles' && r.method == 'POST') {
+        final request = jsonDecode(r.body) as Map<String, dynamic>;
+        body = {'id': 'role-created', 'name': request['name']};
+        createdRoles.add(body as Map<String, dynamic>);
       } else if (path == '/job-roles') {
         body = [
           {'id': 'role-1', 'name': 'Bartender'},
+          ...createdRoles,
         ];
       } else if (path == '/offers') {
         body = {'data': offers, 'total': 3};
@@ -310,6 +341,9 @@ class VenueFixture {
         final tag = params['tag'];
         final windowed =
             params.containsKey('startAt') && params.containsKey('endAt');
+        if (windowed && windowedDirectoryFails) {
+          return http.Response('{"message":"Internal server error"}', 500);
+        }
         final rows = [
           for (var i = 0; i < staffCount; i++)
             if (!unassigned.contains('staff-$i'))
@@ -328,7 +362,9 @@ class VenueFixture {
         final filtered = rows
             .where(
               (u) =>
-                  (u['firstName'] as String).toLowerCase().contains(
+                  // Full-name search, like the server (Send Shift re-checks
+                  // each selected person by full name before sending).
+                  '${u['firstName']} ${u['lastName']}'.toLowerCase().contains(
                     query.toLowerCase(),
                   ) &&
                   (tag == null ||
@@ -371,6 +407,10 @@ class VenueFixture {
       } else if (path == '/shifts/request') {
         posted.add(path);
         sentBody = jsonDecode(r.body) as Map<String, dynamic>;
+        if (requestConflict != null &&
+            sentBody!['acknowledgedAvailabilityConflicts'] == null) {
+          return http.Response(jsonEncode(requestConflict), 409);
+        }
         if (sending != null) await sending!.future;
         if (sendFails) return http.Response('{"message":"Unavailable"}', 503);
         body = {
@@ -410,6 +450,7 @@ final sentPollGap =
     VenueSentShiftsScreen.pollInterval * 1.2 + const Duration(seconds: 1);
 
 void main() {
+  reduceMotionForEachTest();
   final boundary = GlobalKey();
   setUp(
     () => stubSecureStorageChannel({
@@ -553,6 +594,111 @@ void main() {
     },
   );
 
+  // Audit F1 (owner M1): hidden tabs are built only when first opened.
+  group('F1 lazy tabs', () {
+    Future<void> openTab(WidgetTester tester, String label) async {
+      await tester.tap(
+        find.descendant(
+          of: find.byType(MovingTabBar),
+          matching: find.byTooltip(label),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets(
+      'sign-in builds Home only: no History report walk, no report details',
+      (tester) async {
+        final f = VenueFixture()..historical = true;
+        await mount(tester, f);
+        expect(
+          find.byType(VenueHistoryScreen, skipOffstage: false),
+          findsNothing,
+        );
+        expect(
+          find.byType(VenueCalendarScreen, skipOffstage: false),
+          findsNothing,
+        );
+        expect(find.byType(ProfileScreen, skipOffstage: false), findsNothing);
+        // Only Home's two count probes (limit=1), never a History page.
+        expect(f.reportLimits, ['1', '1']);
+        expect(f.reportRequests, isEmpty);
+      },
+    );
+
+    testWidgets(
+      "History's first open reads once, unmarked (the person's action); "
+      'switching back neither rebuilds nor re-reads',
+      (tester) async {
+        final f = VenueFixture()..historical = true;
+        await mount(tester, f);
+        final from = f.paths.length;
+        final before = f.reportLimits.length;
+        await openTab(tester, 'History');
+        // Both buckets' first (and here only) page, read on the open itself.
+        expect(f.reportLimits.skip(before), ['100', '100']);
+        expect(f.marks.skip(from).every((m) => m == null), isTrue);
+        final history = tester.element(find.byType(VenueHistoryScreen));
+        final reads = f.paths.length;
+        for (final label in ['Calendar', 'Home', 'Profile', 'History']) {
+          await openTab(tester, label);
+        }
+        expect(
+          f.paths.skip(reads).where((p) => p.startsWith('/attendance/report')),
+          isEmpty,
+        );
+        expect(
+          tester.element(find.byType(VenueHistoryScreen)),
+          same(history),
+          reason: 'an opened tab stays alive',
+        );
+      },
+    );
+
+    testWidgets('a refresh after History was opened still re-reads it as '
+        'background, as before', (tester) async {
+      final f = VenueFixture()..historical = true;
+      final p = await mount(tester, f);
+      await openTab(tester, 'History');
+      final from = f.paths.length;
+      await p.refresh(silent: true, background: true);
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+      final reports = [
+        for (var i = from; i < f.paths.length; i++)
+          if (f.paths[i] == '/attendance/report/shifts') f.marks[i],
+      ];
+      expect(reports, isNotEmpty);
+      expect(reports.every((m) => m == '1'), isTrue);
+    });
+
+    testWidgets('a 401 on the lazily opened History ends the session as it '
+        'did at sign-in', (tester) async {
+      final f = VenueFixture()..historical = true;
+      final auth = AuthProvider(
+        apiClient: f.api,
+        biometricAuthenticator: FakeBiometricAuthenticator(),
+      );
+      addTearDown(auth.dispose);
+      await tester.pumpWidget(
+        ChangeNotifierProvider.value(value: auth, child: const RabApp()),
+      );
+      await tester.pumpAndSettle();
+      await auth.login('alice@example.test', 'test-password');
+      await auth.completeBiometricSetup(enable: false);
+      await tester.pumpAndSettle();
+      expect(find.byType(VenueManagerShell), findsOneWidget);
+      expect(f.reportLimits.where((l) => l != '1'), isEmpty);
+      f.reportsUnauthorized = true;
+      await openTab(tester, 'History');
+      expect(f.paths, contains('/auth/refresh'));
+      expect(auth.user, isNull);
+      expect(auth.phase, AuthPhase.unauthenticated);
+      expect(await auth.api.getAccessToken(), isNull);
+      expect(find.byType(VenueManagerShell), findsNothing);
+    });
+  });
+
   testWidgets(
     'History owns the third tab, preserves detail state and system Back',
     (tester) async {
@@ -580,11 +726,14 @@ void main() {
       );
       await tester.tap(find.byKey(const ValueKey('report-event-card-shift-0')));
       await tester.pumpAndSettle();
-      expect(find.byType(ShiftReportScreen), findsOneWidget);
+      // The owner's December History opens the report only for a shift that
+      // needs attendance review (or is approved); any other past shift opens
+      // its sent-shift detail.
+      expect(find.byType(VenueSentShiftDetail), findsOneWidget);
       expect(find.byType(MovingTabBar), findsNothing);
       await tester.binding.handlePopRoute();
       await tester.pumpAndSettle();
-      expect(find.byType(ShiftReportScreen), findsNothing);
+      expect(find.byType(VenueSentShiftDetail), findsNothing);
       expect(find.byType(VenueHistoryScreen), findsOneWidget);
       expect(find.byType(MovingTabBar), findsOneWidget);
       expect(f.paths.any((p) => p.contains('/staff/history')), isFalse);
@@ -668,7 +817,10 @@ void main() {
         find.byKey(const ValueKey('report-event-card-shift-0')),
         findsOneWidget,
       );
-      expect(find.byKey(const ValueKey('stale-refresh-notice')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('stale-refresh-notice')),
+        findsOneWidget,
+      );
       expect(find.text('Unable to load'), findsNothing);
       // A revoked permission still drops every row (never kept after a scope
       // change).
@@ -823,7 +975,10 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(find.byType(VenueEventCard), findsNWidgets(3));
-    await tester.drag(find.byType(ListView).first, const Offset(0, 1000));
+    await tester.drag(
+      find.byKey(const PageStorageKey('schedule-home-scroll')),
+      const Offset(0, 1000),
+    );
     await tester.pumpAndSettle();
     await tester.tap(find.text('My Space'));
     await tester.pumpAndSettle();
@@ -1119,9 +1274,9 @@ void main() {
       await tester.longPress(row);
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('vm-quick-actions')), findsOneWidget);
-      expect(f.paths, contains('/staff/venue-directory/staff-0'));
-      expect(find.text('ALICE EXAMPLE'), findsOneWidget);
-      expect(find.text('WORK PROFILE'), findsOneWidget);
+      expect(f.paths, isNot(contains('/staff/venue-directory/staff-0')));
+      expect(find.text('Alice Example'), findsWidgets);
+      expect(find.text('WORK PROFILE'), findsNothing);
       for (final label in [
         'Add to favourite',
         'Add to emergency',
@@ -1149,10 +1304,7 @@ void main() {
       expect(f.tagBodies, [
         {'favourite': true},
       ]);
-      expect(
-        find.descendant(of: row, matching: find.byIcon(Icons.favorite)),
-        findsOneWidget,
-      );
+      expect(f.favourites, contains('staff-0'));
       await tester.longPress(row);
       await tester.pumpAndSettle();
       expect(find.text('Remove from favourite'), findsOneWidget);
@@ -1163,81 +1315,82 @@ void main() {
       expect(f.tagBodies, hasLength(1));
     },
   );
+  testWidgets('profile shows honest missing data and menu PATCHes favourite', (
+    tester,
+  ) async {
+    final f = VenueFixture()..sendAllowed = true;
+    await mount(tester, f, page: const VenueUsersScreen());
+    await tester.tap(find.byKey(const ValueKey('vm-users-row-staff-0')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('vm-staff-profile')), findsOneWidget);
+    for (final banned in ['Notes', 'Email', 'Add note', 'Send email']) {
+      expect(find.textContaining(banned), findsNothing);
+    }
+    expect(find.text('Staff profile'), findsOneWidget);
+    expect(find.text('ALICE EXAMPLE'), findsOneWidget);
+    expect(find.text('WORK PROFILE'), findsOneWidget);
+    expect(find.text('Primary role'), findsOneWidget);
+    expect(find.text('Full time'), findsOneWidget);
+    expect(find.text('Experience'), findsOneWidget);
+    expect(find.text('SKILLS'), findsOneWidget);
+    expect(find.text('Cocktails'), findsOneWidget);
+    expect(find.text('AVAILABILITY'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('vm-staff-day-Monday-on')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey('vm-staff-day-Tuesday-off')),
+      findsOneWidget,
+    );
+    expect(find.text('Preferred shift'), findsOneWidget);
+    expect(find.text('30 hrs/week'), findsOneWidget);
+    expect(
+      find.textContaining('Review summary is not available'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('Rating'), findsNothing);
+    expect(find.byIcon(Icons.star), findsNothing);
+    expect(find.text('Send Offer'), findsOneWidget);
+    await shot(tester, '22-staff-profile');
+    await tester.tap(find.byKey(const ValueKey('vm-staff-profile-more')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Add to favourite'));
+    await tester.pumpAndSettle();
+    expect(f.paths, contains('/staff/venue-directory/staff-0/tags'));
+    expect(f.tagBodies, [
+      {'favourite': true},
+    ]);
+    expect(f.favourites, contains('staff-0'));
+    await tester.tap(find.byKey(const ValueKey('vm-staff-profile-primary')));
+    await tester.pumpAndSettle();
+    expect(find.byType(SendShiftScreen), findsOneWidget);
+    expect(find.text('1 selected'), findsOneWidget);
+    await tester.tap(find.byTooltip('Back'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Back'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('vm-users-chip-favourite')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('vm-users-row-staff-0')), findsOneWidget);
+    expect(find.byKey(const ValueKey('vm-users-row-staff-1')), findsNothing);
+  });
   testWidgets(
-    'profile renders only provided sections, no review section, and the '
-    'heart PATCHes favourite',
+    'a profile with no optional data shows placeholders, never invents',
     (tester) async {
-      final f = VenueFixture()..sendAllowed = true;
-      await mount(tester, f, page: const VenueUsersScreen());
-      await tester.tap(find.byKey(const ValueKey('vm-users-row-staff-0')));
+      await mount(tester, VenueFixture(), page: const VenueUsersScreen());
+      await tester.tap(find.byKey(const ValueKey('vm-users-row-staff-2')));
       await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('vm-staff-profile')), findsOneWidget);
-      for (final banned in ['Notes', 'Email', 'Add note', 'Send email']) {
-        expect(find.textContaining(banned), findsNothing);
-      }
-      expect(find.text('Staff Profile'), findsOneWidget);
-      expect(find.text('ALICE EXAMPLE'), findsOneWidget);
-      expect(find.text('WORK PROFILE'), findsOneWidget);
-      expect(find.text('Primary role'), findsOneWidget);
-      expect(find.text('Full time'), findsOneWidget);
-      expect(find.text('Experience'), findsNothing);
+      expect(find.text('JORDAN EXAMPLE'), findsOneWidget);
       expect(find.text('SKILLS'), findsOneWidget);
-      expect(find.text('Cocktails'), findsOneWidget);
-      expect(find.text('AVAILABILITY'), findsOneWidget);
+      expect(find.text('Primary role'), findsOneWidget);
+      expect(find.text('Not provided'), findsWidgets);
       expect(
-        find.byKey(const ValueKey('vm-staff-day-Monday-on')),
-        findsOneWidget,
-      );
-      expect(
-        find.byKey(const ValueKey('vm-staff-day-Tuesday-off')),
-        findsOneWidget,
-      );
-      expect(find.text('Preferred shift'), findsNothing);
-      expect(find.text('30 hrs/week'), findsOneWidget);
-      expect(find.textContaining('Review'), findsNothing);
-      expect(find.textContaining('Rating'), findsNothing);
-      expect(find.byIcon(Icons.star), findsNothing);
-      expect(find.text('Send Offer'), findsOneWidget);
-      await shot(tester, '22-staff-profile');
-      await tester.tap(
-        find.byKey(const ValueKey('vm-staff-profile-favourite')),
-      );
-      await tester.pumpAndSettle();
-      expect(f.paths, contains('/staff/venue-directory/staff-0/tags'));
-      expect(f.tagBodies, [
-        {'favourite': true},
-      ]);
-      expect(find.text('Favourited'), findsOneWidget);
-      await tester.tap(find.byKey(const ValueKey('vm-staff-profile-primary')));
-      await tester.pumpAndSettle();
-      expect(find.byType(SendShiftScreen), findsOneWidget);
-      expect(find.text('1 selected'), findsOneWidget);
-      await tester.tap(find.byTooltip('Back'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byTooltip('Back'));
-      await tester.pumpAndSettle();
-      // Back on Users: the row reflects the server-confirmed tag.
-      expect(
-        find.descendant(
-          of: find.byKey(const ValueKey('vm-users-row-staff-0')),
-          matching: find.byIcon(Icons.favorite),
-        ),
-        findsOneWidget,
+        find.byKey(const ValueKey('vm-staff-day-Monday-off')),
+        findsNothing,
       );
     },
   );
-  testWidgets('a profile with no optional data omits sections, never invents', (
-    tester,
-  ) async {
-    await mount(tester, VenueFixture(), page: const VenueUsersScreen());
-    await tester.tap(find.byKey(const ValueKey('vm-users-row-staff-2')));
-    await tester.pumpAndSettle();
-    expect(find.text('JORDAN EXAMPLE'), findsOneWidget);
-    expect(find.text('SKILLS'), findsNothing);
-    expect(find.text('Primary role'), findsNothing);
-    expect(find.text('Not provided'), findsNWidgets(2));
-    expect(find.byKey(const ValueKey('vm-staff-day-Monday-off')), findsNothing);
-  });
   testWidgets(
     'a 404 profile says the staff member is no longer assigned and refreshes',
     (tester) async {
@@ -1262,28 +1415,22 @@ void main() {
     },
   );
   testWidgets(
-    'picker profile offers Select Staff, which returns that staff selected',
+    'picker taps select without opening profile or long-press actions',
     (tester) async {
-      final f = VenueFixture();
       await mount(
         tester,
-        f,
+        VenueFixture(),
         page: const VenueSelectStaffScreen(initialSelection: {}),
       );
       await tester.longPress(
         find.byKey(const ValueKey('vm-users-row-staff-0')),
       );
       await tester.pumpAndSettle();
-      // Inside Send Shift there is no nested "Send offer"; select instead.
-      expect(find.text('Send offer'), findsNothing);
-      expect(find.text('Select staff'), findsOneWidget);
-      await tester.tap(find.text('View profile'));
-      await tester.pumpAndSettle();
-      expect(find.text('Select Staff'), findsOneWidget);
-      expect(find.text('Send Offer'), findsNothing);
-      await tester.tap(find.byKey(const ValueKey('vm-staff-profile-primary')));
-      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('vm-quick-actions')), findsNothing);
+      expect(find.byType(VenueStaffProfileScreen), findsNothing);
       expect(find.text('1 selected'), findsOneWidget);
+      expect(find.text('Confirm (1)'), findsOneWidget);
+      expect(find.text('Done'), findsNothing);
     },
   );
   testWidgets(
@@ -1336,35 +1483,37 @@ void main() {
         ..sendAllowed = true
         ..staffCount = 5;
       await mount(tester, f, page: const SendShiftScreen());
-      await tester.tap(find.byKey(const ValueKey('send-venue')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('The Riverside Hotel').last);
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('send-role')));
+      // The owner's December Send Shift: the single assigned venue is used
+      // automatically; the role comes from the role sheet.
+      await tester.tap(find.text('Select role').first);
       await tester.pumpAndSettle();
       await tester.tap(find.text('Bartender').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Use Bartender'));
       await tester.pumpAndSettle();
       await shot(tester, '11-send-shift');
       await tester.ensureVisible(find.text('Select staff'));
       await tester.tap(find.text('Select staff'));
       await tester.pumpAndSettle();
       // The picker is the one Users page in selection mode: it receives the
-      // real shift window and returns the selection on Done.
+      // real shift window and returns the selection on Confirm.
       expect(f.directoryQueries.last.containsKey('startAt'), isTrue);
       expect(f.directoryQueries.last.containsKey('endAt'), isTrue);
       await tester.tap(find.byKey(const ValueKey('vm-users-row-staff-0')));
       await tester.pumpAndSettle();
       await shot(tester, '12-select-one');
-      await tester.tap(find.byKey(const ValueKey('vm-users-done')));
+      await tester.tap(find.byKey(const ValueKey('vm-users-send-offer')));
       await tester.pumpAndSettle();
       expect(find.text('1 selected'), findsOneWidget);
+      await tester.ensureVisible(find.text('Select staff'));
       await tester.tap(find.text('Select staff'));
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('vm-users-row-staff-1')));
+      await tester.tap(find.byKey(const ValueKey('vm-users-row-staff-2')));
       // Back discards the picker's edits.
       await tester.tap(find.byTooltip('Back'));
       await tester.pumpAndSettle();
       expect(find.text('1 selected'), findsOneWidget);
+      await tester.ensureVisible(find.text('Select staff'));
       await tester.tap(find.text('Select staff'));
       await tester.pumpAndSettle();
       for (var i = 1; i < 5; i++) {
@@ -1376,24 +1525,14 @@ void main() {
       }
       await tester.pumpAndSettle();
       await shot(tester, '13-select-five');
-      expect(find.byKey(const ValueKey('vm-users-send-offer')), findsOneWidget);
+      // staff-1 is unavailable for this shift window: the owner's December
+      // picker does not let it be selected, so four of the five are chosen.
+      expect(find.text('Confirm (4)'), findsOneWidget);
       expect(find.text('Delete'), findsNothing);
-      await tester.tap(find.byKey(const ValueKey('vm-users-done')));
+      await tester.tap(find.byKey(const ValueKey('vm-users-send-offer')));
       await tester.pumpAndSettle();
-      expect(find.text('5 selected'), findsOneWidget);
+      expect(find.text('4 selected'), findsOneWidget);
       expect(f.posted, isEmpty);
-      await tester.ensureVisible(find.byIcon(Icons.edit_outlined).first);
-      await tester.tap(find.byIcon(Icons.edit_outlined).first);
-      await tester.pumpAndSettle();
-      expect(find.text('Break (minutes) (Optional)'), findsOneWidget);
-      await tester.enterText(
-        find.byKey(const ValueKey('assignment-break')),
-        '60',
-      );
-      await tester.pumpAndSettle();
-      await shot(tester, 'assignment-break-editor');
-      await tester.tap(find.text('Save'));
-      await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
       await shot(tester, '14-form-selection');
       f.sending = Completer<void>();
@@ -1401,22 +1540,21 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 200));
       await shot(tester, '15-sending');
-      await tester.tap(find.text('Please wait…'));
+      // A second press while sending does nothing (single send).
+      await tester.tap(find.text('Sending...'), warnIfMissed: false);
       await tester.pump();
       expect(f.posted, ['/shifts/request']);
       // "Number of staff required" is no longer independently typed — it is
       // always derived from the real Staff selection (see SendShiftScreen's
       // own doc comment on this deliberate business-model simplification).
-      expect(f.sentBody!['staffRequired'], 5);
-      expect(f.sentBody!['staffProfileIds'], hasLength(5));
-      expect(
-        (f.sentBody!['staffAssignments'] as List).first['breakMinutes'],
-        60,
-      );
-      expect(
-        (f.sentBody!['staffAssignments'] as List).last['breakMinutes'],
-        isNull,
-      );
+      expect(f.sentBody!['staffRequired'], 4);
+      expect(f.sentBody!['staffProfileIds'], hasLength(4));
+      expect(f.sentBody!['staffProfileIds'], isNot(contains('staff-1')));
+      // The owner's December form has no per-person break editor: every
+      // assignment uses the shift's break.
+      for (final a in f.sentBody!['staffAssignments'] as List) {
+        expect((a as Map)['breakMinutes'], isNull);
+      }
       expect(find.text('Shift submitted successfully'), findsNothing);
       f.sending!.complete();
       await tester.pumpAndSettle();
@@ -1458,7 +1596,7 @@ void main() {
       size: const Size(320, 640),
       scale: 1.8,
     );
-    final edit = find.widgetWithIcon(TextButton, Icons.edit_outlined);
+    final edit = find.widgetWithIcon(OutlinedButton, Icons.edit_outlined);
     await tester.scrollUntilVisible(
       edit,
       200,
@@ -1470,15 +1608,16 @@ void main() {
           .first,
     );
     await tester.pumpAndSettle();
-    expect(find.text('21:00 - 05:00 (+1 day)'), findsOneWidget);
+    // The owner's December assignment card shows 12-hour times.
+    expect(find.text('9:00 PM - 5:00 AM'), findsOneWidget);
     await shot(tester, 'assignment-overnight-large-text');
     await tester.tap(edit);
     await tester.pumpAndSettle();
-    expect(find.text('Shift time'), findsOneWidget);
+    expect(find.text('Staff shift time'), findsOneWidget);
     expect(tester.takeException(), isNull);
     await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
-    expect(find.text('21:00 - 05:00 (+1 day)'), findsOneWidget);
+    expect(find.text('9:00 PM - 5:00 AM'), findsOneWidget);
   });
 
   testWidgets('ambiguous send failure disables unsafe creation retry', (
@@ -1501,15 +1640,13 @@ void main() {
         },
       ),
     );
-    for (final entry in {
-      'send-venue': 'The Riverside Hotel',
-      'send-role': 'Bartender',
-    }.entries) {
-      await tester.tap(find.byKey(ValueKey(entry.key)));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text(entry.value).last);
-      await tester.pumpAndSettle();
-    }
+    // The single assigned venue is used automatically; pick the role.
+    await tester.tap(find.text('Select role').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Bartender').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Use Bartender'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Send Shift Offer'));
     await tester.pumpAndSettle();
     expect(f.posted, ['/shifts/request']);
@@ -1524,7 +1661,16 @@ void main() {
           .onPressed,
       isNull,
     );
-    await tester.drag(find.byType(ListView).last, const Offset(0, -700));
+    await tester.scrollUntilVisible(
+      find.textContaining('Check Sent Shifts'),
+      200,
+      scrollable: find
+          .descendant(
+            of: find.byType(SendShiftScreen),
+            matching: find.byType(Scrollable),
+          )
+          .first,
+    );
     await tester.pumpAndSettle();
     expect(find.textContaining('Check Sent Shifts'), findsOneWidget);
     await shot(tester, '18-send-failure');
@@ -1744,6 +1890,7 @@ void main() {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pumpAndSettle();
       expect(fullRefreshes(), before);
+      final from = f.paths.length;
       for (final state in [
         AppLifecycleState.inactive,
         AppLifecycleState.hidden,
@@ -1756,6 +1903,13 @@ void main() {
       }
       await tester.pumpAndSettle();
       expect(fullRefreshes(), before + 1);
+      // Owner I1: the resume refresh is automatic, so every read it causes
+      // (and every list's re-read after it) is marked background.
+      final resumed = [
+        for (var i = from; i < f.paths.length; i++) (f.paths[i], f.marks[i]),
+      ];
+      expect(resumed, isNotEmpty);
+      expect(resumed.where((r) => r.$2 != '1'), isEmpty, reason: '$resumed');
       await tester.pumpWidget(const SizedBox());
     },
   );

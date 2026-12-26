@@ -25,6 +25,7 @@ export function sentShiftRowsSql(manager: EntityManager): string {
     SELECT s.id, s.status, s.required_count AS "requiredCount", s.filled_count AS "filledCount",
       coalesce(s.default_starts_at, s.starts_at) AS "startsAt", coalesce(s.default_ends_at, s.ends_at) AS "endsAt",
       s.created_at AS "submittedAt", ${keysetTimestampSql('s.created_at')} AS keyset_ts, v.name AS "venueName", jr.name AS "roleName",
+      party.party_name AS "partyName",
       s.ends_at + make_interval(hours => ${SHIFT_ACTION_WINDOW_HOURS}) AS "actionExpiresAt",
       now() >= s.ends_at + make_interval(hours => ${SHIFT_ACTION_WINDOW_HOURS}) AS "actionExpired",
       coalesce(c.sent, 0) AS sent, coalesce(c.pending, 0) AS pending, coalesce(c.accepted, 0) AS accepted,
@@ -33,6 +34,8 @@ export function sentShiftRowsSql(manager: EntityManager): string {
       coalesce(c.rejected, 0) AS rejected, coalesce(c.not_confirmed_in_time, 0) AS not_confirmed_in_time,
       s.status IN ('cancelled','completed','declined') AS terminal
     FROM ${t.shift} s JOIN ${t.venue} v ON v.id = s.venue_id JOIN ${t.job_role} jr ON jr.id = s.job_role_id
+    -- The request's party name (core.shift_party, a core table: always core-qualified; at most one row per shift).
+    LEFT JOIN core.shift_party party ON party.shift_id = s.id AND party.organisation_id = $1
     LEFT JOIN LATERAL (
       SELECT count(*)::int AS sent,
         count(*) FILTER (WHERE status = 'pending' AND assignment_status = 'offered')::int AS pending,

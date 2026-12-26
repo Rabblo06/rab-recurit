@@ -11,7 +11,7 @@ import { TenantContextService } from '../../engine/core-modules/tenant/tenant-co
 import { AuthContext } from '../../engine/core-modules/tenant/auth-context.interface';
 import { StaffService } from '../../modules/staff/services/staff.service';
 import { createAdminDataSource, createCrewflowOwnerProbeDataSource } from './helpers/admin-datasource';
-import { businessSchema, businessTable, hwsRuntimeOn } from './helpers/hws-fixtures';
+import { businessSchema, businessTable } from './helpers/hws-fixtures';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 import { BusinessTables, businessTables } from '../../engine/core-modules/tenant/business-tables';
@@ -200,8 +200,7 @@ const RUN = integrationTestDatabaseReady();
       asCaller({ organisationId: orgX.id, workspaceId: managerA.workspaceId, userId: managerA.userId }, (t) => `SELECT id FROM ${t.staff_profile}`);
     // Part C1: with HWS on, organisation X cannot even resolve workspace A's schema (fail closed before any query); with HWS
     // off the core copy shows zero rows.
-    if (hwsRuntimeOn()) await expect(attempt()).rejects.toMatchObject({ name: 'WorkspaceRoutingError' });
-    else expect(await attempt()).toHaveLength(0);
+    await expect(attempt()).rejects.toMatchObject({ name: 'WorkspaceRoutingError' });
     // The real attack, routing bypassed: workspace A's own schema bound with organisation X's GUCs sees zero rows.
     const bound = await appDs.transaction(async (m) => {
       await m.query(

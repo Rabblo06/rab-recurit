@@ -17,6 +17,8 @@
  *                                behind (token mode, deploy-prepare check/apply), the ROW_COPY shim refusing a non-empty
  *                                database, failed upgrade under both policies, failed FIRST install, kills at "start" (incl.
  *                                a transaction=false migration) and at "recorded", 3 replicas; 1786721330000 never loaded.
+ *   ci-db / ci-db-verify         the CI test database: build it once (all head-state checks), then re-verify the restored
+ *                                copy in each test shard with new passwords (see ciDatabaseVerify)
  *   transition <separated-db>    UPG-1 on a separated-layout chain (cluster B, built by migration-security-check.ts): the real
  *                                transition-from-separated.sql, then the child: pending-only, CURRENT, nothing re-run.
  *
@@ -32,7 +34,7 @@
  */
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -459,6 +461,16 @@ function checksSummary(c: ChildResult): string {
 
 const dbName = (id: string) => `twa_tw_${id.toLowerCase().replace(/[^a-z0-9]/g, '')}_${RUN_ID}`;
 const ownerUrl = (ctx: Ctx, db: string) => withDb(ctx.admin, db, 'crewflow_owner', ctx.ownerPassword);
+/**
+ * The owner URL with sslmode=verify-full, for a child that declares production: since the 2026-11-19 SSL policy a production
+ * URL without sslmode is refused at config (64) before the scenario's own refusal is reached. verify-full is what an absent
+ * sslmode meant in production before, so these scenarios keep their exact behaviour.
+ */
+const ownerUrlVerifyFull = (ctx: Ctx, db: string) => {
+  const u = new URL(ownerUrl(ctx, db));
+  u.searchParams.set('sslmode', 'verify-full');
+  return u.toString();
+};
 
 /**
  * BC-17 (owner decision 2026-11-05, MITIGATE; Agent 1 80686512 / f91f1038): after a fresh install or the transition,
@@ -646,8 +658,17 @@ async function lifecycle(ctx: Ctx, major: number): Promise<ScenarioReport[]> {
     try {
       const noneProd = await child(head, {});
       expect(r, noneProd.exitCode === EXIT.identity && noneProd.result?.serve === false, `NON-production process, no declaration, PRODUCTION-bound marker: exit 67, serve=false (${summary(noneProd)})`);
+      // SSL policy (2026-11-19): a declared production run resolves its connection under DB_TARGET=production, which refuses a
+      // URL without sslmode (64) BEFORE the identity rule; and this disposable database has no TLS, so a URL WITH sslmode
+      // cannot reach the identity rule either (the non-production probe connection would need TLS). The earliest refusal is
+      // therefore the sslmode one, asserted exactly; the identity rule itself ("must be set together", 67) stays covered by
+      // deployment-identity.spec.ts, database-target.spec.ts and owner-login.spec.ts.
       const missingProd = await child(head, { CREWFLOW_DEPLOYMENT_ENVIRONMENT: 'production' });
-      expect(r, missingProd.exitCode === EXIT.identity && missingProd.result?.serve === false, `NON-production process declaring production without CREWFLOW_DEPLOYMENT_ID: exit 67 (${summary(missingProd)})`);
+      expect(
+        r,
+        missingProd.exitCode === EXIT.config && missingProd.result?.serve === false && /must set sslmode=require, verify-ca or verify-full in production/.test(missingProd.result?.reason ?? ''),
+        `NON-production process declaring production without CREWFLOW_DEPLOYMENT_ID and without sslmode: exit 64, the production sslmode refusal, serve=false (${summary(missingProd)})`,
+      );
     } finally {
       await withClient(withDb(ctx.admin, head), (c) => c.query(bindSql, ['test', deploymentId, 'ID-2 probe restores the test binding', 'twenty-mode-check', productionId, hosts]));
     }
@@ -773,7 +794,7 @@ async function lifecycle(ctx: Ctx, major: number): Promise<ScenarioReport[]> {
     // BC-11 (owner decision 2026-11-05, Agent 2 d27a371a): production without an explicit approval mode is no longer a
     // configuration refusal; the mode defaults to `none`. This disposable database has no TLS, so a production child stops
     // later (N1/TLS, not config): asserted as "not refused at config (exit != 64)". The invalid-mode pin above stays.
-    const prodNoMode = await child(empty, { NODE_ENV: 'production' });
+    const prodNoMode = await child(empty, { NODE_ENV: 'production', PG_DATABASE_URL: ownerUrlVerifyFull(ctx, empty) });
     expect(r, prodNoMode.exitCode !== EXIT.config, `production without an explicit approval mode: NOT a config refusal (exit != 64) (${summary(prodNoMode)})`);
     const missing = await runChild(ctx.entrypoint, childEnvironment(ownerUrl(ctx, empty), { PG_DATABASE_URL: undefined }));
     expect(r, missing.exitCode === EXIT.config, `PG_DATABASE_URL missing: exit 64 (${summary(missing)})`);
@@ -817,7 +838,7 @@ async function lifecycle(ctx: Ctx, major: number): Promise<ScenarioReport[]> {
     await partial(tpl, STOP_BEFORE, r);
   });
 
-  await step('BEHIND-1', 'pending on a NON-fresh database in token mode: 65 without/with a wrong token; deploy-prepare check prints the token (exit 3); the right token applies to head', async (r) => {
+  await step('BEHIND-1', 'pending on a NON-fresh database in token mode: 65 without/with a wrong token; deploy-prepare check prints the token (exit 3); the right token passes the approval and the 0.8.0 start is refused (65, refused-populated, nothing applied)', async (r) => {
     const db = dbName('behind');
     r.database = db;
     // Past the ROW_COPY trio, then tenant data: NOT a proven fresh install (a proven fresh install may apply the whole chain
@@ -843,12 +864,16 @@ async function lifecycle(ctx: Ctx, major: number): Promise<ScenarioReport[]> {
       r.failures.push('FAIL: deploy-prepare.js not built');
     }
     if (token) {
+      // Lead ruling on #353, option (3): the fresh-install replay rule (engine/core-modules/upgrade/fresh-install-replay.ts)
+      // refuses a 0.8.0 start on this populated database with no logbook row (a pre-logbook database upgraded in one hop).
+      // The right token passes the approval gate; the start is then refused before any migration (the no-token and
+      // wrong-token runs above are refused earlier, by the approval gate itself).
       const ok = await child(db, { CREWFLOW_MIGRATION_APPROVAL_MODE: 'token', CREWFLOW_MIGRATION_APPROVED: token });
-      expect(r, ok.exitCode === EXIT.ok && ok.result?.state === 'CHAIN-PARTIAL', `token mode, the right token: exit 0 from CHAIN-PARTIAL (${summary(ok)})`);
+      expect(r, ok.exitCode === EXIT.behind && ok.result?.serve === false, `token mode, the right token: exit 65, serve=false (${summary(ok)})`);
+      expect(r, ok.lines.some((l) => l.includes('upgrade fresh-install decision: refused-populated')), 'token mode, the right token: the refused-populated decision line');
+      expect(r, (ok.result?.applied?.length ?? 0) === 0 && !ok.events.some((e) => e.event === 'start'), 'token mode, the right token: no migration started');
+      expect(r, JSON.stringify((await readState(ctx, db)).ledger) === JSON.stringify(before.ledger), 'token mode, the right token: nothing applied');
       neverLoadedGated(r, ok);
-      await assertHeadState(ctx, db, r);
-      const check2 = await runChild(DEPLOY_PREPARE, childEnvironment(ownerUrl(ctx, db), { CREWFLOW_MIGRATE_ON_START: undefined, CREWFLOW_MIGRATION_APPROVAL_MODE: 'token' }));
-      expect(r, check2.exitCode === 0, `deploy-prepare check run on head: exit 0 (${check2.exitCode}; ${check2.lines.slice(-1).join('').slice(0, 160)})`);
     }
   });
 
@@ -897,7 +922,7 @@ async function lifecycle(ctx: Ctx, major: number): Promise<ScenarioReport[]> {
     }
   });
 
-  await step('UPF-1', `failed UPGRADE of a database holding tenant data (FAIL_AT=${FAIL_AT}): 66 with an ERROR naming it, never serving (Part B3); then recovery`, async (r) => {
+  await step('UPF-1', `an UPGRADE of a database holding tenant data with FAIL_AT=${FAIL_AT} is refused BEFORE the injected failure (65, refused-populated, nothing applied, never serving)`, async (r) => {
     const db = dbName('upf');
     r.database = db;
     await partial(db, STOP_BEFORE, r);
@@ -906,17 +931,15 @@ async function lifecycle(ctx: Ctx, major: number): Promise<ScenarioReport[]> {
     const preLedger = (await readState(ctx, db)).ledger;
     expect(r, (pre.exitCode === EXIT.ok || pre.exitCode === EXIT.postCheck) && preLedger.length === chainMigrationNames().filter((n) => Number(n.slice(-13)) < Number(FAIL_AT.slice(-13))).length, `advanced to just before ${FAIL_AT} (${summary(pre)})`);
     await withClient(withDb(ctx.admin, db), (c) => c.query(`INSERT INTO core.organisation (id, name, slug) VALUES ($1, 'twa t5 upf tenant', $2)`, [randomUUID(), `twa-t5-upf-${RUN_ID}`]));
+    // Lead ruling on #353, option (3): the fresh-install replay rule refuses this 0.8.0 start (a populated database with no
+    // logbook row) before any migration, so the injected failure is never reached. The first-install 66 is UPF-0 / UPF-2.
     const refuse = await child(db, { CREWFLOW_MIGRATION_TEST_FAIL_AT: FAIL_AT });
-    expect(r, refuse.exitCode === EXIT.failed && refuse.result?.serve === false, `exit 66, serve=false (${summary(refuse)})`);
-    expect(r, refuse.lines.some((l) => /ERROR/.test(l) && l.includes(FAIL_AT)), `an ERROR names ${FAIL_AT}`);
-    expect(r, refuse.result?.failedMigration === FAIL_AT, `failedMigration names ${FAIL_AT} (got ${refuse.result?.failedMigration})`);
+    expect(r, refuse.exitCode === EXIT.behind && refuse.result?.serve === false, `exit 65, serve=false (${summary(refuse)})`);
+    expect(r, refuse.lines.some((l) => l.includes('upgrade fresh-install decision: refused-populated')), 'the refused-populated decision line');
+    expect(r, !refuse.result?.failedMigration && !refuse.events.some((e) => e.event === 'start'), `refused before the injected failure: no migration started (failedMigration ${refuse.result?.failedMigration ?? null})`);
     const s1 = await readState(ctx, db);
-    const ts = Number(FAIL_AT.slice(-13));
-    expect(r, !s1.ledger.includes(FAIL_AT) && s1.ledger.some((n) => Number(n.slice(-13)) >= Number(STOP_BEFORE) && Number(n.slice(-13)) < ts), 'the migrations before it committed; the failed one is not recorded');
+    expect(r, JSON.stringify(s1.ledger) === JSON.stringify(preLedger), 'nothing applied');
     expect(r, s1.lockHolders === 0, 'lock released');
-    const rec = await child(db, {});
-    expect(r, rec.exitCode === EXIT.ok && rec.result?.state === 'CHAIN-PARTIAL', `recovery without the seam: exit 0 (${summary(rec)})`);
-    await assertHeadState(ctx, db, r);
   });
 
   await step('UPF-2', `failed FIRST install (FAIL_AT=${FRESH_FAIL_AT}) never serves; a restart resumes`, async (r) => {
@@ -1074,7 +1097,9 @@ async function ciDatabase(ctx: Ctx, major: number): Promise<number> {
   r.database = db;
   await createEmptyDatabase(ctx, db);
   await providerStep(ctx, db, r);
-  const c = await runChild(entry, childEnvironment(ownerUrl(ctx, db)));
+  // Part C4: one schema per workspace is the only mode, so the CI database is always built the one way production's is (the
+  // first start activates the 0.7.0 cutover sentinel on the fresh database). There is no HWS switch to pass through any more.
+  const c = await runChild(entry, childEnvironment(ownerUrl(ctx, db), {}));
   r.evidence.push(`child (${entry === SOURCE_ENTRYPOINT ? 'source via ts-node' : 'dist'}): ${summary(c)}`);
   expect(r, c.exitCode === EXIT.ok && c.result?.state === 'EMPTY' && c.result?.serve === true, 'fresh install: exit 0, EMPTY, serve=true');
   neverLoadedGated(r, c);
@@ -1090,6 +1115,55 @@ async function ciDatabase(ctx: Ctx, major: number): Promise<number> {
 // ---------------------------------------------------------------------------------------------------------------------
 // CLI
 // ---------------------------------------------------------------------------------------------------------------------
+
+/**
+ * ci-db-verify (CI audit 2026-12-09, D): a test database built ONCE per CI run by `ci-db` (above, every assertion
+ * included), shipped to the test shards as a stopped cluster's data directory, restored there into a fresh container of
+ * the same pinned image, and given NEW random passwords for the cluster superuser and crewflow_owner (the artifact never
+ * carries a password). Before a shard's suites may run, this re-asserts on the RESTORED cluster everything `ci-db`
+ * asserted after its build: the database exists and is still marked disposable, then the same head-state assertions
+ * (ledger = chain, 1786721330000 absent, crewflow_worker has 0 members, no lock holder, crewflow_owner reaches no
+ * privileged role, BC-17 legacy logins disabled, golden security posture). Plus: crewflow_owner logs in with the new
+ * password AS ITSELF (current_user = session_user = crewflow_owner, not superuser, not BYPASSRLS). Any failure fails the
+ * step, so a shard never runs on a database that is not exactly what `ci-db` would have built.
+ */
+async function ciDatabaseVerify(ctx: Ctx, major: number): Promise<number> {
+  const file = process.env.TWENTY_CI_DB_FILE?.trim();
+  if (!file) throw new Refusal('TWENTY_CI_DB_FILE is required');
+  if (!existsSync(file)) throw new Refusal('TWENTY_CI_DB_FILE does not exist (the restored artifact has no database name)');
+  const m = /^OWNER_DB=([a-z0-9_]+)\s*$/m.exec(readFileSync(file, 'utf8'));
+  if (!m) throw new Refusal('TWENTY_CI_DB_FILE holds no OWNER_DB=<name> line');
+  const db = m[1];
+  assertHarnessDatabaseName(db);
+  const r: ScenarioReport = { id: 'CI-DB-RESTORE', title: 'restored owner-login test database for the CI suites', status: 'NOT TESTED', pgMajor: major, evidence: [], failures: [], database: db };
+  const marked = await withClient(withDb(ctx.admin, 'postgres'), async (c) =>
+    (
+      await c.query(
+        `SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1) AS present,
+                EXISTS (SELECT 1 FROM pg_db_role_setting s JOIN pg_database d ON d.oid = s.setdatabase
+                         WHERE d.datname = $1 AND s.setrole = 0 AND 'crewflow.disposable_test_database=true' = ANY (s.setconfig)) AS disposable`,
+        [db],
+      )
+    ).rows[0],
+  );
+  expect(r, marked.present === true, `the restored cluster holds ${db}`);
+  expect(r, marked.disposable === true, `${db} is still marked crewflow.disposable_test_database = true`);
+  if (marked.present) {
+    await assertHeadState(ctx, db, r);
+    const who = await withClient(ownerUrl(ctx, db), async (c) =>
+      (await c.query(`SELECT current_user::text AS cur, session_user::text AS ses, r.rolsuper, r.rolbypassrls FROM pg_roles r WHERE r.rolname = current_user`)).rows[0],
+    );
+    expect(
+      r,
+      who?.cur === 'crewflow_owner' && who?.ses === 'crewflow_owner' && who?.rolsuper === false && who?.rolbypassrls === false,
+      `crewflow_owner logs in with its new password as itself (current_user=${who?.cur}, session_user=${who?.ses}, super=${who?.rolsuper}, bypassrls=${who?.rolbypassrls})`,
+    );
+  }
+  r.status = r.failures.length ? 'FAIL' : 'PASS';
+  log(`${r.id} ${r.status} (${db})`);
+  for (const line of [...r.evidence, ...r.failures]) log(`  ${line}`);
+  return r.status === 'PASS' ? 0 : 1;
+}
 
 const SCENARIO_IDS = ['TW-I1d', 'TW-I1', 'S1', 'ID-2', 'RB-1', 'POST-1', 'LOCK-1', 'ID-1', 'CFG-1', 'SEAM-1', 'TPL', 'BEHIND-1', 'BEHIND-2', 'SHIM-1', 'UPF-0', 'UPF-1', 'UPF-2', 'KILL-START', 'KILL-INSIDE', 'KILL-RECORDED', 'S4', 'UPG-1'];
 
@@ -1115,6 +1189,7 @@ async function main(argv: string[]): Promise<number> {
   if (command === 'lifecycle' || command === 'scenario') return write(await lifecycle(ctx, major));
   if (command === 'transition') return write(await transition(ctx, major, rest[0] ?? ''));
   if (command === 'ci-db') return ciDatabase(ctx, major);
+  if (command === 'ci-db-verify') return ciDatabaseVerify(ctx, major);
   process.stderr.write('usage: twenty-mode-check.ts list | owner-fixture <db> | lifecycle | transition <separated-db> | ci-db [--report <file>]\n');
   return 2;
 }

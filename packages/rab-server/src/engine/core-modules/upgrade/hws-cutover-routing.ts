@@ -23,3 +23,6 @@ export function cutoverStateRefused(state: string | null | undefined, active: bo
   if (state === 'started') return true;
   return active === true && state !== 'verified';
 }
+
+/** The cutover step's own block-marker step name (`upgrade-blocked: HwsCutover (<class>)`); pinned equal to HWS_CUTOVER_NAME by the spec. */
+export const HWS_CUTOVER_MARKER_STEP = 'HwsCutover';

@@ -1,18 +1,19 @@
 import Foundation
 import SwiftUI
 
-/// Why a poll run is happening. Only `.timer` is background traffic: it is
-/// the one trigger that sends `X-Crewflow-Background: 1`. Coming back to the
-/// app or to a screen, pull-to-refresh and the user's own actions are the
-/// person's activity and never carry the header (Phase C1 polling policy,
-/// same rule as the Flutter `PollTrigger`).
+/// Why a poll run is happening. `.timer` and `.resume` are automatic
+/// traffic and send `X-Crewflow-Background: 1` (owner I1, 2026-12-19: every
+/// automatic request is marked, so coming back to the app never slides the
+/// idle window by itself). Coming back to a screen (`.visible`, the person
+/// navigated there), pull-to-refresh and the user's own actions are the
+/// person's activity and never carry the header (Phase C1 polling policy).
 enum PollTrigger: Equatable, Sendable {
     case timer
     case resume
     case visible
     case manual
 
-    var isBackground: Bool { self == .timer }
+    var isBackground: Bool { self == .timer || self == .resume }
 }
 
 /// Suspends for `seconds`; throws `CancellationError` when the waiting task
@@ -179,10 +180,12 @@ final class PollTimerHandle: @unchecked Sendable {
 ///   `APIError.sessionChanged` from the task stops it too.
 ///
 /// The task throws on failure; it is responsible for keeping its last good
-/// data on screen. Only `.timer` runs are background traffic.
+/// data on screen. `.timer` and `.resume` runs are background traffic.
 @MainActor
 final class PollScheduler: ObservableObject {
-    let interval: TimeInterval
+    /// The nominal interval; `setInterval` changes it (e.g. the slower
+    /// realtime safety net while the live stream is connected).
+    private(set) var interval: TimeInterval
     let jitter: Double
     let maxBackoff: TimeInterval
     /// False when the owner already does its own (larger) refresh on resume,
@@ -282,6 +285,18 @@ final class PollScheduler: ObservableObject {
     /// restarts the interval from its end. Pull-to-refresh / user actions.
     func refreshNow() async {
         await run(.manual, queue: true)
+    }
+
+    /// Changes the nominal interval. A no-op when the value is unchanged (the
+    /// armed timer and its jitter are kept). Otherwise an armed timer is
+    /// re-armed with the new interval, jittered and backed off exactly as
+    /// before; nothing runs immediately, and a run in flight is not touched
+    /// (the next delay is computed when it ends). Same rule as Flutter
+    /// `PollScheduler.setInterval`.
+    func setInterval(_ value: TimeInterval) {
+        guard value > 0, value != interval else { return }
+        interval = value
+        if timer.isArmed { schedule() }
     }
 
     /// Restarts the interval from now without running anything (after the

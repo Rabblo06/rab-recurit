@@ -314,7 +314,7 @@ describeIfDb('UserSessionBackfillService (P1B)', () => {
 
   // ================================================================================================ P1B.1 ENFORCEMENT CUTOVER (item 2)
   describe('P1B.1 — UserSession enforcement cutover (USER_SESSION_ENFORCEMENT_CUTOVER)', () => {
-    /** Same technique as hws-backfill.integration.spec.ts's own `hwsOnEnvironment` stub — the real
+    /** Same technique the former hws-backfill.integration.spec.ts used (removed in Part C4) — the real
      * `SessionValidityService` class, constructed directly with a stub `EnvironmentService` (ConfigService
      * caches validated env at module init, so toggling `process.env` after boot wouldn't reach the
      * already-running app's own instance anyway), never a mock of the service itself. */

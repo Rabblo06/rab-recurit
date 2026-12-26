@@ -121,6 +121,8 @@ export const SHIFT_ASSIGNMENT_TRANSITIONS: Record<ShiftAssignmentStatusType, Shi
   staff_accepted: ['confirmed', 'rejected', 'cancelled'], // confirmed: manager only; rejected: manager reject or the deadline
   confirmed: ['cancelled', 'no_show', 'completed'],
   no_show: ['completed'], // a provisional no-show superseded by recorded attendance
+  // M4 D6 (owner-approved 2026-11-21): offline sync ONLY may supersede a still-provisional no-show with no_show -> confirmed,
+  // through the separate OFFLINE_SYNC_ASSIGNMENT_TRANSITIONS table (@rab/shared), never through this one.
   declined: [],
   rejected: [],
   withdrawn: [],
@@ -134,7 +136,7 @@ export const ATTENDANCE_TRANSITIONS: Record<
 > = {
   scheduled: ['clocked_in', 'absent'],
   clocked_in: ['on_break', 'clocked_out', 'missing_clock_out'],
-  on_break: ['clocked_in', 'clocked_out'],
+  on_break: ['clocked_in', 'clocked_out', 'missing_clock_out'], // M4: the monitor flags an abandoned break too (A10)
   clocked_out: ['under_review', 'approved'],
   missing_clock_out: ['clocked_out', 'disputed'],
   late: ['clocked_out', 'under_review'],
@@ -157,6 +159,8 @@ export const PAYROLL_RECORD_TRANSITIONS: Record<
   corrected: [],
 };
 ```
+
+**Payroll run (added 2026-12-07).** `PAYROLL_RUN_TRANSITIONS` in `@rab/shared` (`payroll-transitions.ts`): `prepared → finalised`; `finalised` is terminal (a finalised run is locked: it is never reopened and its finalisation stamp never changes). `PayrollRunService.finalise` calls `assertTransition`; the database backstop is `core.payroll_run_transition_guard()` (BEFORE UPDATE row trigger on `core.payroll_run`, PayrollRunTransitionGuard1786723500000, every writer, 23514). The workspace-schema copies get the same trigger with a 0.7.0 workspace structure level.
 
 **AI assistant (added 2026-10-26, Batch 3).** The authoritative tables are in `@rab/shared`:
 - `AI_TURN_TRANSITIONS` — the assistant turn, `core.ai_message`;

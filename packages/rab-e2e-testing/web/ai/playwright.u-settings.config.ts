@@ -1,5 +1,7 @@
 import { defineConfig, devices } from '@playwright/test';
 
+import { cookieNoticeAcknowledged } from '../support/cookie-notice';
+
 // Baselines are per OS. The Windows captures (Google Chrome, channel 'chrome') stay in __screenshots__/u-settings/; Linux (CI, and the
 // mcr.microsoft.com/playwright image they were generated in) uses the Chromium pinned to @playwright/test and its own
 // __screenshots__/u-settings/linux/. Run every suite with run-ai-visual.sh, which starts the Vite server and sets the fixture origin.
@@ -13,6 +15,8 @@ const LINUX = process.platform === 'linux';
  *   CREWFLOW_WEB_ORIGIN=http://localhost:5199 U_SETTINGS_WEB=http://localhost:5199 \
  *     node node_modules/@playwright/test/cli.js test -c packages/rab-e2e-testing/web/ai/playwright.u-settings.config.ts
  */
+const BASE_URL = process.env.U_SETTINGS_WEB ?? 'http://localhost:5199';
+
 export default defineConfig({
   testDir: '.',
   testMatch: /u-settings-visual\.spec\.ts/,
@@ -23,6 +27,6 @@ export default defineConfig({
   retries: 0,
   reporter: [['list']],
   expect: { toHaveScreenshot: { animations: 'disabled', maxDiffPixelRatio: 0.01 } },
-  use: { baseURL: process.env.U_SETTINGS_WEB ?? 'http://localhost:5199', trace: 'off', screenshot: 'off' },
+  use: { baseURL: BASE_URL, storageState: cookieNoticeAcknowledged(BASE_URL), trace: 'off', screenshot: 'off' },
   projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'], ...(LINUX ? {} : { channel: 'chrome' }) } }],
 });

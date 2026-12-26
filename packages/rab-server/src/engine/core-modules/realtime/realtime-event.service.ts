@@ -1,6 +1,7 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, Inject, Injectable, Optional } from '@nestjs/common';
 import { EntityManager } from 'typeorm';
 
+import { OutboxDispatchWakeService } from '../../worker-shared/dispatch-wake/outbox-dispatch-wake.service';
 import { EnvironmentService } from '../environment/environment.service';
 import { RealtimeRecipient, uniqueRecipients } from './realtime-recipients';
 
@@ -60,7 +61,11 @@ export type RealtimeEventTypeValue = (typeof RealtimeEventType)[keyof typeof Rea
  */
 @Injectable()
 export class RealtimeEventService {
-  constructor(private readonly env: EnvironmentService) {}
+  constructor(
+    private readonly env: EnvironmentService,
+    /** Idle-quiet B1: wakes the realtime publisher after the writing transaction commits (optional: else the safety sweep). */
+    @Optional() @Inject(OutboxDispatchWakeService) private readonly dispatchWake?: OutboxDispatchWakeService,
+  ) {}
 
   /**
    * Returns the new event's id, or `null` if `params.eventKey` was already
@@ -101,6 +106,7 @@ export class RealtimeEventService {
         JSON.stringify(params.payload ?? {}),
       ],
     );
+    if (rows[0]) this.dispatchWake?.afterCommit(manager, 'realtime');
     return rows[0]?.id ?? null;
   }
 
@@ -151,6 +157,7 @@ export class RealtimeEventService {
         recipients.map((r) => r.workspaceId),
       ],
     );
+    if (rows.length > 0) this.dispatchWake?.afterCommit(manager, 'realtime');
     return rows.length;
   }
 }

@@ -2,6 +2,7 @@ import { BadRequestException, ConflictException, Injectable, NotFoundException }
 import { EntityManager } from 'typeorm';
 
 import { AuditService } from '../audit/audit.service';
+import { EnvironmentService } from '../environment/environment.service';
 import { SecurityVersionService } from '../auth/services/security-version.service';
 import { StepUpReauthService } from '../auth/services/step-up-reauth.service';
 import { AuthContext } from '../tenant/auth-context.interface';
@@ -24,6 +25,7 @@ import {
   RawWorkspaceRow,
 } from './admin-panel.mappers';
 import { PlatformAdminService } from './platform-admin.service';
+import { memberDirectorySearchHash, memberDirectorySearchKey } from './member-directory-search-hash';
 import { deactivateAllPushDevicesForUser } from '../push/push-device-deactivation';
 
 type Actor = Pick<AuthContext, 'userId' | 'organisationId' | 'workspaceId' | 'sessionId' | 'inspectedBy'>;
@@ -51,7 +53,57 @@ export class AdminUsersService {
     private readonly audit: AuditService,
     private readonly stepUp: StepUpReauthService,
     private readonly securityVersion: SecurityVersionService,
+    private readonly env: EnvironmentService,
   ) {}
+
+  /** The member-directory audit fingerprint key, derived once from APP_SECRET (throws when it is missing: fail closed). */
+  private directorySearchKey: Buffer | null = null;
+  private memberDirectorySearchKey(): Buffer {
+    this.directorySearchKey ??= memberDirectorySearchKey(this.env.get('APP_SECRET'));
+    return this.directorySearchKey;
+  }
+
+  /**
+   * The cross-organisation member directory (core.admin_member_directory). Every search, an empty one included, must be
+   * 3 to 100 characters (400 SEARCH_TOO_SHORT; the SQL function refuses it too, 22023): there is no "list everyone" call.
+   * Every call is audited in the actor's organisation (D10): page, result count, the result ids, and an HMAC-SHA256 of the
+   * normalised search term under a key HKDF-derived from APP_SECRET (member-directory-search-hash.ts; never the term
+   * itself, and not confirmable by hashing a guess), so a later review holding the key can confirm what was searched for.
+   */
+  async memberDirectory(actor: Actor, search = '', page = 1, limit = 25) {
+    await assertActivePlatformAdmin(this.platformAdmin, actor);
+    const q = (search ?? '').trim();
+    if (search.length > 100 || !Number.isInteger(page) || page < 1 || page > 1000000 || !Number.isInteger(limit) || limit < 1 || limit > 100) {
+      throw new BadRequestException('Invalid directory pagination.');
+    }
+    if (q.length < 3) {
+      throw new BadRequestException({ code: 'SEARCH_TOO_SHORT', message: 'Type at least 3 characters to search.' });
+    }
+    // Before any read: no key (APP_SECRET missing) → throw, so nothing is listed that could not be audited.
+    const searchKey = this.memberDirectorySearchKey();
+    return this.actorTx(actor, async manager => {
+      let row: { result: { data: Array<Record<string, unknown>>; total: number | string } };
+      try {
+        [row] = await manager.query('SELECT core.admin_member_directory($1,$2,$3) AS result', [q, page, limit]);
+      } catch (error) {
+        return mapAdminFunctionError(error);
+      }
+      const result = row.result;
+      await recordAdminPanelAudit(this.audit, manager, actor, ADMIN_PANEL_AUDIT_ACTION.USER_SEARCHED, {
+        metadata: {
+          kind: 'member_directory',
+          page,
+          resultCount: result.data.length,
+          resultIds: result.data.map((item) => String(item.id)),
+          searchHash: memberDirectorySearchHash(searchKey, q),
+        },
+      });
+      return { total: Number(result.total), page, limit, data: result.data.map((item: Record<string, unknown>) => ({
+        id: item.id, userId: item.userId, kind: item.kind, firstName: item.firstName, lastName: item.lastName,
+        email: item.email, status: item.status, organisationName: item.organisationName, expiresAt: item.expiresAt,
+      })) };
+    });
+  }
 
   private actorTx<T>(actor: Actor, fn: (m: EntityManager) => Promise<T>): Promise<T> {
     return this.tenantContext.runInTenantContext({ organisationId: actor.organisationId, workspaceId: null, userId: actor.userId, role: '' }, fn);

@@ -12,14 +12,14 @@ const STATUS_PILL: Record<string, [string, string]> = {
 
 /**
  * Admin panel → Workspaces (mockup v2). Counts and rows from `core.admin_list_workspace_schemas` /
- * `core.admin_platform_overview`; core migrations from `core.migrations`. No Retry button (owner decision D6): the
- * provisioner retries FAILED workspaces automatically, and the table says so. Data placement follows
- * HWS_RUNTIME_ENABLED (not host routing) — the copy reflects the live switch.
+ * `core.admin_platform_overview`; core migrations from `core.migrations`. No Retry button (owner decision D6). Part C4
+ * (owner decision 2026-12-11): a workspace schema is built only on the server, in its owner's own create request, and a
+ * CREATING or FAILED one is retried only when its owner tries again (no background retry anywhere); the cards say so.
+ * Business data always lives in the workspace schemas (one schema per workspace is the only mode; no switch to reflect).
  */
 export default function WorkspacesTab() {
   const overview = useQuery({ queryKey: ['admin', 'overview'], queryFn: adminApi.overview, staleTime: 60_000 });
   const migrations = useQuery({ queryKey: ['admin', 'migrations'], queryFn: adminApi.migrations, staleTime: 60_000 });
-  const security = useQuery({ queryKey: ['admin', 'security'], queryFn: adminApi.security, staleTime: 60_000 });
   const list = useInfiniteQuery({
     queryKey: ['admin', 'workspaces'],
     queryFn: ({ pageParam }) => adminApi.workspaces(pageParam),
@@ -28,18 +28,17 @@ export default function WorkspacesTab() {
   });
   const rows: WorkspaceRow[] = list.data?.pages.flatMap((p) => p.items ?? []) ?? [];
   const w = overview.data?.workspaces;
-  const hws = security.data?.switches?.find((s) => s.variable === 'HWS_RUNTIME_ENABLED')?.state;
 
   return (
     <>
       <section className="ap-block" aria-label="Workspace summary">
         <div className="ap-grid-4">
           <div className="ap-card ap-stat"><span className="ap-k">Ready</span><span className="ap-v">{w ? w.ready : '—'}</span><span className="ap-d">Schema version 1</span></div>
-          <div className="ap-card ap-stat"><span className="ap-k">Creating</span><span className="ap-v">{w ? w.creating : '—'}</span><span className="ap-d">Picked up by the provisioner</span></div>
+          <div className="ap-card ap-stat"><span className="ap-k">Creating</span><span className="ap-v">{w ? w.creating : '—'}</span><span className="ap-d">Finished when the owner continues setup</span></div>
           <div className="ap-card ap-stat">
             <span className="ap-k">Failed</span>
             <span className="ap-v" style={w && w.failed > 0 ? { color: 'var(--feedback-error)' } : undefined}>{w ? w.failed : '—'}</span>
-            <span className="ap-d">The provisioner retries automatically</span>
+            <span className="ap-d">Retried when the owner tries again</span>
           </div>
           <div className="ap-card ap-stat">
             <span className="ap-k">Core migrations</span>
@@ -53,8 +52,7 @@ export default function WorkspacesTab() {
         <div className="ap-block-head">
           <h2 className="ap-h2">Workspace schemas</h2>
           <p className="ap-sub">
-            Per-workspace Postgres schemas from the schema registry.{' '}
-            {hws === 'On' ? 'HWS_RUNTIME_ENABLED is on, so business data lives in the workspace schemas.' : hws === 'Off' ? 'HWS_RUNTIME_ENABLED is off, so business data still lives in the core schema.' : ''}
+            Per-workspace Postgres schemas from the schema registry. Business data lives in the workspace schemas.
           </p>
         </div>
         <div className="ap-tablewrap">

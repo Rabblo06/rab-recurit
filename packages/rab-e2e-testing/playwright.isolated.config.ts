@@ -1,5 +1,7 @@
 import { defineConfig, devices } from '@playwright/test';
 
+import { cookieNoticeAcknowledged } from './web/support/cookie-notice';
+
 /**
  * Mocked-API runs against an ISOLATED Vite instance (never the Docker dev stack on 5173, never a real API):
  *   cd packages/rab-e2e-testing && yarn playwright test -c playwright.isolated.config.ts
@@ -22,7 +24,7 @@ export default defineConfig({
   forbidOnly: !!process.env.CI,
   retries: 0,
   reporter: [['list']],
-  use: { baseURL: `http://127.0.0.1:${ISOLATED_WEB_PORT}`, trace: 'off' },
+  use: { baseURL: `http://127.0.0.1:${ISOLATED_WEB_PORT}`, storageState: cookieNoticeAcknowledged(`http://127.0.0.1:${ISOLATED_WEB_PORT}`), trace: 'off' },
   projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],
   webServer: {
     command: `yarn workspace @rab/front exec vite --port ${ISOLATED_WEB_PORT} --host 127.0.0.1 --strictPort`,

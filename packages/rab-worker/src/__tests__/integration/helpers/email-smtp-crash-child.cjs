@@ -16,10 +16,8 @@ const { isLoopbackAlias, resolveIntegrationTestDatabase } = require('@rab/server
   const port = Number(process.env.ETW_SMTP_SINK_PORT);
   if (!Number.isInteger(port) || port <= 0) throw new Error('ETW_SMTP_SINK_PORT is required');
   const app = await new DataSource(coreDataSourceOptions).initialize();
-  // Same minimal environment as email-process-child.cjs: HWS off in this legacy-mode test.
-  const tenantContext = new TenantContextService(app, new SchemaResolverService(), {
-    get: (key) => (key === 'HWS_RUNTIME_ENABLED' ? false : undefined),
-  });
+  // Same as email-process-child.cjs: no third argument since Part C4 (it would be taken as the replica).
+  const tenantContext = new TenantContextService(app, new SchemaResolverService());
   // Long timeouts on purpose: this process must still be inside sendMail when the parent kills it.
   const driver = new SmtpDriver({ host: '127.0.0.1', port, secure: false, ignoreTLS: true }, { socketTimeoutMs: 120000, sendDeadlineMs: 120000 });
   const processor = createEmailSendProcessor({

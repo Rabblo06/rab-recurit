@@ -491,6 +491,8 @@ export const AUDIT_ACTION_LABELS: Record<string, string> = {
   'user.mfa_reset_by_admin': '2FA reset',
   'user.mfa_reset_refused': '2FA reset refused',
   'platform_config.smtp_updated': 'SMTP settings changed',
+  'platform_config.smtp_tested': 'SMTP test run',
+  'platform_config.smtp_stored_password_refused': 'SMTP request refused: password needed',
   'platform_config.maintenance_mode_changed': 'Maintenance mode changed',
   'email.replay_requested': 'Email replayed',
   'admin.sessions_revoked': 'Signed out everywhere',

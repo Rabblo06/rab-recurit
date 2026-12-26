@@ -11,9 +11,12 @@ import { PgConfigError, resolvePgEnvironmentCached } from '../../../database/pos
 import { ConnectionBudgetError, readDeploymentShape } from '../../../database/runtime/connection-budget';
 import { parseTimerTriggerKinds } from '../../worker-shared/timer-trigger.contract';
 import { runtimeDbConfigProblems } from '../../../database/owner-login/runtime-db-config';
-import { rateLimitBypassProductionProblem } from '../throttler/rate-limit-bypass';
+import { isProductionRuntime, rateLimitBypassProductionProblem } from '../throttler/rate-limit-bypass';
+import { platformAdminMfaProductionProblem } from './platform-admin-mfa-production';
 import { assertPdfNativeMemoryFits, parsePdfNativeMemoryBudgetMb, PDF_NATIVE_CONCURRENCY_DEFAULT } from '../../worker-shared/pdf-native-memory.contract';
 import { parseWorkerShutdownTimeoutMs } from '../../worker-shared/worker-shutdown-timeout.contract';
+import { ATTENDANCE_STAFF_CLOCK_IN_EARLY_MINUTES, ATTENDANCE_STAFF_CLOCK_OUT_GRACE_MINUTES } from '../upgrade/upgrade-commands/0-7/attendance-staff-punch-guard';
+import { redisUrlProductionProblem, redisUrlShapeProblem } from '../../worker-shared/redis-connection-profiles';
 
 /**
  * Phase B (B1): the database configuration rules (pg-config.ts) as one boot problem, or null. The per-process pooler rule
@@ -60,6 +63,14 @@ export function validate(config: Record<string, unknown>): EnvironmentVariables 
     throw new Error(`Invalid environment configuration:\n${message}`);
   }
 
+  // Step 6: REDIS_URL / REDIS_QUEUE_URL must be redis:// or rediss:// URLs in every environment (the name only, never the value).
+  const redisShape = [redisUrlShapeProblem('REDIS_URL', validated.REDIS_URL), redisUrlShapeProblem('REDIS_QUEUE_URL', validated.REDIS_QUEUE_URL)].filter(
+    (p): p is string => Boolean(p),
+  );
+  if (redisShape.length > 0) {
+    throw new Error(`Invalid environment configuration:\n${redisShape.join('\n')}`);
+  }
+
   // QR review L2: the pre-shift report signs its Shift QR up to REPORT_AVAILABLE_BEFORE_MINUTES before the start; a QR
   // older than QR_MAX_AGE_DAYS is refused. This cross-check guarantees only that a printed QR is still within the ceiling
   // when the shift STARTS, not through the shift's end + grace (shift length is not bounded here, so no setting-only check
@@ -76,6 +87,24 @@ export function validate(config: Record<string, unknown>): EnvironmentVariables 
   if (validated.CLOCK_IN_CONFIRM_FLOOR_HOURS * 60 <= validated.CLOCK_IN_EARLY_MINUTES) {
     throw new Error(
       'Invalid environment configuration:\nCLOCK_IN_CONFIRM_FLOOR_HOURS x 60 must be greater than CLOCK_IN_EARLY_MINUTES (the hard floor for a manager-entered clock-in must lie before the normal clock-in allowance).',
+    );
+  }
+
+  // ATT-GUARD (#368 review, FLAGGED for the owner): the database refuses a staff member's own clock-in earlier than their
+  // booking's start minus ATTENDANCE_STAFF_CLOCK_IN_EARLY_MINUTES (core.attendance_staff_punch_guard). A larger allowance here
+  // would let the API admit clock-ins the database then refuses, so it refuses to boot instead (fail closed). Raising the
+  // allowance needs a migration that replaces the guard function first. Refused in every environment.
+  if (validated.CLOCK_IN_EARLY_MINUTES > ATTENDANCE_STAFF_CLOCK_IN_EARLY_MINUTES) {
+    throw new Error(
+      `Invalid environment configuration:\nCLOCK_IN_EARLY_MINUTES must be at most ${ATTENDANCE_STAFF_CLOCK_IN_EARLY_MINUTES} (the database's staff clock-in guard opens clock-in no earlier than that; raising it needs a migration replacing core.attendance_staff_punch_guard).`,
+    );
+  }
+  // ATT-GUARD (#368 round-2 review, FLAGGED for the owner): the same guard refuses a staff member's own clock-out later than
+  // their booking's effective end plus ATTENDANCE_STAFF_CLOCK_OUT_GRACE_MINUTES. A larger grace here would let the API admit
+  // clock-outs the database then refuses, so it refuses to boot instead (fail closed). Refused in every environment.
+  if (validated.QR_POST_SHIFT_GRACE_MINUTES > ATTENDANCE_STAFF_CLOCK_OUT_GRACE_MINUTES) {
+    throw new Error(
+      `Invalid environment configuration:\nQR_POST_SHIFT_GRACE_MINUTES must be at most ${ATTENDANCE_STAFF_CLOCK_OUT_GRACE_MINUTES} (the database's staff clock-out guard closes a staff member's own clock-out no later than that after their end; raising it needs a migration replacing core.attendance_staff_punch_guard).`,
     );
   }
 
@@ -139,7 +168,7 @@ ${(error as Error).message}`);
 
   // PDF renderer P1 (review M-3): the native render threads' heap caps must fit the budget (default half of the Worker's
   // 1536m mem_limit), so concurrent oversized renders kill their own thread, never the whole Worker container. Checked in
-  // every mode (a configuration that would be unsafe once PDF_RENDERER=native is refused now, not on the switch).
+  // every mode (native is the only renderer).
   try {
     assertPdfNativeMemoryFits(
       validated.PDF_NATIVE_CONCURRENCY === undefined ? PDF_NATIVE_CONCURRENCY_DEFAULT : Number(validated.PDF_NATIVE_CONCURRENCY),
@@ -239,18 +268,32 @@ ${(error as Error).message}`);
   // it is unset, blank or false (throttler/rate-limit-bypass.ts). Production = NODE_ENV, RAB_RUNTIME_ENV or DB_TARGET says so,
   // so it is read from the RAW configuration, not the validated schema. The variable name only, never its value.
   const rateLimitBypassProblem = rateLimitBypassProductionProblem(config as Record<string, string | undefined>);
+  // M4 HARD RULE (security review of #308): the same runtime signals, so RAB_RUNTIME_ENV / DB_TARGET = production with NODE_ENV
+  // development or unset still refuses OFFLINE_ATTENDANCE_ENABLED=true.
+  const offlineProblem = offlineAttendanceRuntimeProblem(validated, config as Record<string, string | undefined>);
+  // Owner decision 2 + review of #327: platform-admin MFA on, or the audited break-glass override (names only). Production =
+  // ANY of NODE_ENV, RAB_RUNTIME_ENV or DB_TARGET (the same any-signal predicate as the rate-limit rule, read from the RAW
+  // configuration), so a half-declared production cannot start without it.
+  const platformAdminMfaProblem = isProductionRuntime(config as Record<string, string | undefined>) ? platformAdminMfaProductionProblem(validated) : null;
+  // Step 6: a production runtime (any of NODE_ENV, RAB_RUNTIME_ENV, DB_TARGET, the same any-signal predicate) refuses an
+  // unauthenticated Redis outside a private network, and a remote Redis without TLS, for REDIS_URL and REDIS_QUEUE_URL.
+  // Variable names and the rule only, never the URL, host or password (redis-connection-profiles.ts).
+  const redisProblems = isProductionRuntime(config as Record<string, string | undefined>) ? redisProductionProblems(validated, config as Record<string, string | undefined>) : [];
   if (validated.NODE_ENV === 'production') {
     const problems = [
       ...productionConfigurationProblems(validated),
       ...(databaseProblem ? [databaseProblem] : []),
       ...(rateLimitBypassProblem ? [rateLimitBypassProblem] : []),
+      ...(platformAdminMfaProblem ? [platformAdminMfaProblem] : []),
+      ...redisProblems,
     ];
     if (problems.length > 0) {
       throw new Error(`Invalid environment configuration for production:\n${problems.join('\n')}`);
     }
-  } else if (rateLimitBypassProblem) {
-    // RAB_RUNTIME_ENV or DB_TARGET says production while NODE_ENV does not: still a production runtime for this rule.
-    throw new Error(`Invalid environment configuration for production:\n${rateLimitBypassProblem}`);
+  } else if (rateLimitBypassProblem || offlineProblem || platformAdminMfaProblem || redisProblems.length > 0) {
+    // RAB_RUNTIME_ENV or DB_TARGET says production while NODE_ENV does not: still a production runtime for these rules.
+    const problems = [rateLimitBypassProblem, offlineProblem, platformAdminMfaProblem, ...redisProblems].filter((p): p is string => Boolean(p));
+    throw new Error(`Invalid environment configuration for production:\n${problems.join('\n')}`);
   } else if (databaseProblem) {
     throw new Error(`Invalid environment configuration:\n${databaseProblem}`);
   }
@@ -286,6 +329,33 @@ export const WORKER_INVITE_AUTO_DELETE_PRODUCTION_APPROVED = false as boolean;
  */
 export const WORKER_GLOBAL_CLAIMS_PRODUCTION_APPROVED = false as boolean;
 
+const OFFLINE_ATTENDANCE_PRODUCTION_PROBLEM =
+  'OFFLINE_ATTENDANCE_ENABLED=true is not allowed in production: offline clock-in stays off until M5 payroll adjustments exist and /attendance/me/sync has been pen-tested (owner rule 2026-11-21, ROLLOUT-CHECKLIST.md). Set OFFLINE_ATTENDANCE_ENABLED=false (or leave it unset).';
+
+/**
+ * M4 HARD RULE for a production runtime NODE_ENV does not announce (security review of #308): RAB_RUNTIME_ENV or DB_TARGET
+ * saying production is a production runtime too (isProductionRuntime, the rate-limit switch's signals; no database-URL signal).
+ * Reads the RAW configuration for the signals and the validated value for the switch.
+ */
+export function offlineAttendanceRuntimeProblem(validated: EnvironmentVariables, raw: Record<string, string | undefined>): string | null {
+  return validated.OFFLINE_ATTENDANCE_ENABLED === true && isProductionRuntime(raw) ? OFFLINE_ATTENDANCE_PRODUCTION_PROBLEM : null;
+}
+
+/**
+ * Step 6: the production Redis rules for REDIS_URL and (when set) REDIS_QUEUE_URL. Exported for its unit test. Pure. `raw`
+ * is the raw configuration (NODE_TLS_REJECT_UNAUTHORIZED is not a schema property). The messages name the variable and the
+ * rule only: never the URL, the host or the password.
+ */
+export function redisProductionProblems(env: Pick<EnvironmentVariables, 'REDIS_URL' | 'REDIS_QUEUE_URL'>, raw: Record<string, string | undefined> = {}): string[] {
+  const problems = [redisUrlProductionProblem('REDIS_URL', env.REDIS_URL, raw)];
+  if (env.REDIS_QUEUE_URL?.trim()) problems.push(redisUrlProductionProblem('REDIS_QUEUE_URL', env.REDIS_QUEUE_URL, raw));
+  return problems.filter((p): p is string => Boolean(p));
+}
+
+// Step 6, owner decision 5d: the production Redis boot warnings live with the other Redis rules (the Worker reads them from
+// its surface, engine/worker-shared/); re-exported here for the API and this file's spec.
+export { redisProductionWarnings } from '../../worker-shared/redis-connection-profiles';
+
 /** Exported for its unit test. Pure: reads only the validated configuration. */
 export function productionConfigurationProblems(env: EnvironmentVariables): string[] {
   const problems: string[] = [];
@@ -295,6 +365,12 @@ export function productionConfigurationProblems(env: EnvironmentVariables): stri
     problems.push(
       'WORKER_INVITE_AUTO_DELETE_ENABLED=true would let the Worker automatically delete user accounts, and the owner has not approved a retention policy for that (grace period, eligibility, audit wording, rollback/monitoring). Missing owner approval: set WORKER_INVITE_AUTO_DELETE_ENABLED=false (or leave it unset) in production.',
     );
+  }
+  // M4 HARD RULE (owner, 2026-11-21): offline clock-in stays OFF in production until M5 payroll adjustments exist and
+  // /attendance/me/sync is pen-tested. There is deliberately NO approval constant here: the owner-set release flag that would
+  // allow it is built later, in its own reviewed change (docs/plans/m4-offline/ROLLOUT-CHECKLIST.md section B).
+  if (env.OFFLINE_ATTENDANCE_ENABLED === true) {
+    problems.push(OFFLINE_ATTENDANCE_PRODUCTION_PROBLEM);
   }
   // O3 C2: the interval timers are off the production path (unset already defaults to bullmq in production).
   if (env.WORKER_SCHEDULER === 'interval') {
@@ -316,6 +392,11 @@ export function productionConfigurationProblems(env: EnvironmentVariables): stri
     }
   }
   if (env.EMAIL_DRIVER === 'LOGGER') problems.push('EMAIL_DRIVER=LOGGER writes live reset and invitation links to the logs. Configure a real email driver.');
+  // SMTP-TLS-01 (THREAT-MODEL.md): plain-text SMTP sends the SMTP password and every reset / invitation link readable on
+  // the network. Refused whatever EMAIL_DRIVER says, so switching the driver later can never bring it back silently.
+  if (env.EMAIL_SMTP_NO_TLS === true) {
+    problems.push('EMAIL_SMTP_NO_TLS=true sends the SMTP password and every reset and invitation link in clear text. Remove it (TLS is implicit on port 465 and STARTTLS is required on any other port).');
+  }
   if (env.STORAGE_DRIVER === 'LOCAL') problems.push('STORAGE_DRIVER=LOCAL keeps uploads on one container disk. Configure S3-compatible storage.');
   if (env.PUSH_ENABLED && env.PUSH_PROVIDER === 'FAKE') problems.push('PUSH_ENABLED=true with PUSH_PROVIDER=FAKE sends nothing. Configure a real push provider or disable push.');
   for (const [name, value] of [['APP_URL', env.APP_URL], ['ACCOUNTS_URL', env.ACCOUNTS_URL]] as const) {

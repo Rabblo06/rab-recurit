@@ -51,6 +51,9 @@ dependencies:
 dev_dependencies:
   flutter_test:
     sdk: flutter
+  # On-device end-to-end flows (integration_test/), run on an Android emulator by ci-mobile.
+  integration_test:
+    sdk: flutter
 
   # The "flutter_lints" package below contains a set of recommended lints to
   # encourage good coding practices. The lint set provided by the package is
@@ -71,6 +74,10 @@ flutter:
   # included with your application, so that you can use the icons in
   # the material Icons class.
   uses-material-design: true
+  fonts:
+    - family: CrewflowArial
+      fonts:
+        - asset: assets/fonts/Arimo.ttf
   assets:
     - assets/onboarding/
 
@@ -110,20 +117,18 @@ flutter_launcher_icons:
   android: true
   ios: false
   image_path: image/image.png
-  adaptive_icon_background: "#FFFFFF"
+  adaptive_icon_background: "#141413"
   adaptive_icon_foreground: image/image.png
-  adaptive_icon_foreground_inset: 20
+  adaptive_icon_foreground_inset: 22
 
 flutter_native_splash:
   android: true
   ios: false
   web: false
-  color: "#FFFFFF"
-  color_dark: "#FFFFFF"
-  image: image/image.png
-  image_dark: image/image.png
+  color: "#141413"
+  color_dark: "#141413"
   android_12:
-    color: "#FFFFFF"
-    color_dark: "#FFFFFF"
-    image: image/image.png
-    image_dark: image/image.png
+    color: "#141413"
+    color_dark: "#141413"
+    image: assets/onboarding/launch-empty.png
+    image_dark: assets/onboarding/launch-empty.png

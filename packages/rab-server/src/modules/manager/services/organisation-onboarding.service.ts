@@ -19,14 +19,14 @@ import { PlatformAdminService } from '../../../engine/core-modules/platform-admi
 import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.interface';
 import { bindBusinessSchema, businessSearchPath, CORE_BUSINESS_SCHEMA } from '../../../engine/core-modules/tenant/business-tables';
 import { TenantContextService } from '../../../engine/core-modules/tenant/tenant-context.service';
-import { AccountInvite } from '../../identity/entities/account-invite.entity';
 import { ManagerWorkspaceService } from '../../manager-workspace/services/manager-workspace.service';
-import { EmailOutbox, Organisation, User } from '../../identity/entities';
+import { AccountInvite, EmailOutbox, Organisation, User } from '../../identity/entities';
 import { ManagerProfile } from '../entities/manager-profile.entity';
 import { InviteInitialManagerDto } from '../dto/invite-initial-manager.dto';
 import { ReplaceInitialManagerDto } from '../dto/replace-initial-manager.dto';
 import { ManagerService, ManagerSummary } from './manager.service';
 import { slugify } from '../../../engine/utils/slug.util';
+import { JIT_OFF_SET_CONFIG } from '../../../engine/worker-shared/jit-off.constants';
 
 /** Mirrors `AccountInviteService`'s own `MAX_SEND_ATTEMPTS` (not exported there) — replacement is only ever offered once resend is no longer possible at all. */
 const INITIAL_MANAGER_MAX_SEND_ATTEMPTS = 3;
@@ -333,7 +333,8 @@ export class OrganisationOnboardingService {
     const { firstName, lastName, organisationName, slug, passwordHash } = input;
     // The inviter's authority, re-verified NOW (not as it was when the email was sent). CF-13: core.create_organisation()
     // itself requires the bound user to be an active platform administrator.
-    await manager.query(`SELECT set_config('rab.user_id', $1, true)`, [found.invitedBy]);
+    // sql-injection-reviewed: the only interpolation is JIT_OFF_SET_CONFIG, a code constant (engine/worker-shared/jit-off.constants.ts); every value is a bound $n parameter.
+    await manager.query(`SELECT set_config('rab.user_id', $1, true), ${JIT_OFF_SET_CONFIG}`, [found.invitedBy]);
     if (!(await this.platformAdmin.isPlatformAdminTx(manager, { userId: found.invitedBy }))) {
       throw new BadRequestException(INVALID_ORGANISATION_INVITATION_MESSAGE);
     }
@@ -438,7 +439,9 @@ export class OrganisationOnboardingService {
       const org = await manager.findOneBy(Organisation, { id: organisationId });
       if (!org) throw new NotFoundException('Organisation not found.');
       const ceoProfile = await manager.findOne(ManagerProfile, { where: { organisationId, type: ManagerType.CEO } });
-      const ceo = ceoProfile ? await this.managerService.get(ctx, ceoProfile.id) : null;
+      // getWithin, not get: a platform admin holds no role in the organisation it inspects, so `get`'s manager.manage
+      // re-check (SF-2) would refuse; this read is authorised by assertActorIsPlatformAdmin above, in this transaction.
+      const ceo = ceoProfile ? await this.managerService.getWithin(manager, ctx, ceoProfile.id) : null;
       return this.toOrganisationSummary(org.id, org.name, org.slug, org.suspendedAt != null, org.createdAt, ceo);
     });
   }
@@ -458,7 +461,8 @@ export class OrganisationOnboardingService {
   async listOrganisations(actorCtx: Pick<AuthContext, 'userId'>): Promise<OrganisationListItem[]> {
     await this.assertActorIsPlatformAdmin(actorCtx);
     const rows = await this.dataSource.transaction(async (manager) => {
-      await manager.query(`SELECT set_config('rab.user_id', $1, true)`, [actorCtx.userId]);
+      // sql-injection-reviewed: the only interpolation is JIT_OFF_SET_CONFIG, a code constant (engine/worker-shared/jit-off.constants.ts); every value is a bound $n parameter.
+      await manager.query(`SELECT set_config('rab.user_id', $1, true), ${JIT_OFF_SET_CONFIG}`, [actorCtx.userId]);
       return manager.query<
         Array<{
           id: string;
@@ -546,7 +550,7 @@ export class OrganisationOnboardingService {
       const created = await this.managerService.createWithin(
         manager,
         ctx,
-        { email: dto.email, firstName: dto.firstName, lastName: dto.lastName, type: ManagerType.INTERNAL },
+        { email: dto.email, firstName: dto.firstName ?? '', lastName: dto.lastName ?? '', type: ManagerType.INTERNAL },
         { templateRenderer: renderInitialManagerInvitationEmail },
       );
       // Never a client-settable field — `CreateManagerDto` has no such property at all, so this
@@ -688,7 +692,7 @@ export class OrganisationOnboardingService {
       const created = await this.managerService.createWithin(
         manager,
         ctx,
-        { email: dto.email, firstName: dto.firstName, lastName: dto.lastName, type: ManagerType.INTERNAL },
+        { email: dto.email, firstName: dto.firstName ?? '', lastName: dto.lastName ?? '', type: ManagerType.INTERNAL },
         { templateRenderer: renderInitialManagerInvitationEmail },
       );
       await this.markInitialManager(manager, created.id);

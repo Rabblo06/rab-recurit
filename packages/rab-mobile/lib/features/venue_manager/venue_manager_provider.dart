@@ -2,6 +2,7 @@ import 'sent_shift.dart';
 import 'package:flutter/foundation.dart';
 import '../../core/api/api_client.dart';
 import '../../core/models/offer.dart';
+import '../../core/polling/recent_read.dart';
 import '../../core/polling/single_flight.dart';
 import '../../core/theme/shift_visual_style.dart';
 import '../../core/theme/display_labels.dart';
@@ -9,16 +10,25 @@ import 'confirmed_staff.dart';
 import 'shift_report.dart';
 
 class VenueEvent implements ShiftDeckRecord {
-  VenueEvent(this.json, {required String role, required this.venue})
-    : role = displayRoleName(role);
+  VenueEvent(
+    this.json, {
+    required String role,
+    required this.venue,
+    this.venueAddress = '',
+  }) : role = displayRoleName(role);
   final Map<String, dynamic> json;
-  final String role, venue;
+  final String role, venue, venueAddress;
+  String get title => (json['partyName'] as String?)?.trim().isNotEmpty == true
+      ? (json['partyName'] as String).trim()
+      : role;
   @override
   String get id => json['id'] as String;
   @override
   String get shiftId => id;
   String get createdBy => json['createdBy'] as String? ?? '';
-  String get address => json['address'] as String? ?? '';
+  String get address => (json['address'] as String?)?.trim().isNotEmpty == true
+      ? json['address'] as String
+      : venueAddress;
   String get notes => json['notes'] as String? ?? '';
   String get status => json['status'] as String;
   DateTime get start => DateTime.parse(json['startsAt'] as String).toLocal();
@@ -79,8 +89,8 @@ String? _blankToNull(Object? value) {
 }
 
 /// `GET /staff/venue-directory/:staffId` — every optional field is rendered
-/// only when the server provides it. There are no review ratings in the
-/// backend, so this model deliberately has no rating field.
+/// only when the server provides it. Per-shift reviews exist, but this scoped
+/// endpoint does not expose a review aggregate, so it has no rating field.
 class VenueStaffProfile {
   VenueStaffProfile.fromJson(Map<String, dynamic> json)
     : id = json['id'] as String,
@@ -119,11 +129,43 @@ class VenueStaffProfile {
 bool isArchivedVenue(Map<String, dynamic> venue) =>
     venue['status'] == 'archived' || venue['archivedAt'] != null;
 
+/// Whether the `{data, total, hasMore}` page just read is the last one, given
+/// [loaded] rows read so far across every page. `hasMore` decides when the
+/// server sends it; otherwise the list ends at `total`. `GET /offers` sends
+/// `total: null` after page 1 (owner decision 60). A page with neither cannot
+/// say where the list ends, so it throws rather than guessing a short list.
+bool isLastListPage(Map<dynamic, dynamic> response, int loaded) {
+  final hasMore = response['hasMore'];
+  if (hasMore is bool) return !hasMore;
+  final total = response['total'];
+  if (total is num) return loaded >= total;
+  throw StateError('The list could not be loaded. Please refresh.');
+}
+
 /// Consumes the existing scoped APIs using the authenticated session client.
 /// No venue, organisation or workspace selectors are sent by this provider.
 class VenueManagerProvider extends ChangeNotifier {
-  VenueManagerProvider(this.api, this.userId);
+  /// [clock]: the monotonic clock of the M2 reuse window (tests only).
+  VenueManagerProvider(this.api, this.userId, {Duration Function()? clock})
+    : _clock = clock;
   final ApiClient api;
+  final Duration Function()? _clock;
+
+  /// Owner M2: when each Sent Shifts tab's rows were just loaded (memory only,
+  /// gone with this provider at sign-out or a user switch).
+  final Map<String, RecentRead> _recentSent = {};
+  RecentRead _recentSentView(String view) =>
+      _recentSent.putIfAbsent(view, () => RecentRead(api, clock: _clock));
+  void _forgetRecentSent() {
+    for (final recent in _recentSent.values) {
+      recent.invalidate();
+    }
+  }
+
+  /// Whether [view]'s rows would be reused without a request (tests only).
+  @visibleForTesting
+  bool sentReuseFresh(String view) => _recentSent[view]?.isFresh ?? false;
+
   final String userId;
   bool loading = true;
   String? error;
@@ -163,27 +205,36 @@ class VenueManagerProvider extends ChangeNotifier {
 
   /// Selects a Sent Shifts tab (a user action: no background header). A tab
   /// that has never loaded is read in full; one already loaded re-reads its
-  /// first page, as every tab used to re-query when it was selected.
+  /// first page, as every tab used to re-query when it was selected, unless
+  /// it was just loaded (owner M2: under 10 s ago, nothing written since).
   Future<void> selectSentView(String view) async {
     sentView = view;
     notifyListeners();
     if (view == 'all') return;
     if (_sentViewRows.containsKey(view)) {
       try {
-        await pollSentView(background: false);
+        await pollSentView(background: false, reuseRecent: true);
       } catch (_) {
         // Kept rows + the non-blocking refreshFailed notice.
       }
       return;
     }
     final generation = _generation;
+    final recent = _recentSentView(view);
+    final ticket = recent.begin();
     try {
       final rows = await loadSentView(view);
       if (_disposed || generation != _generation) return;
       _sentViewRows[view] = rows;
       sentViewErrors.remove(view);
+      recent.loaded(ticket);
     } catch (e) {
-      if (_disposed || generation != _generation) return;
+      if (_disposed) return;
+      // BUG-022: a 403 on a tab's first load clears every list, not only
+      // this tab's error line, even when a newer read overtook this one.
+      if (permissionLost(e)) return;
+      if (generation != _generation) return;
+      recent.invalidate();
       sentViewErrors[view] = _message(e);
     }
     notifyListeners();
@@ -195,9 +246,23 @@ class VenueManagerProvider extends ChangeNotifier {
   /// `counts`. Skipped while a full refresh is in flight (no overlap: that
   /// refresh brings fresher data anyway). Throws on failure, after recording a
   /// non-blocking [refreshFailed] — the rows on screen stay.
-  Future<void> pollSentView({bool background = true}) async {
+  ///
+  /// [reuseRecent] (owner M2: coming back to the screen, re-selecting a tab):
+  /// rows of that tab loaded less than 10 s ago, with nothing written since,
+  /// are kept without a request (see [RecentRead]). The timer always reads.
+  Future<void> pollSentView({
+    bool background = true,
+    bool reuseRecent = false,
+  }) async {
     if (_disposed || _refreshFlight.isRunning || updatedAt == null) return;
     final view = sentView;
+    final recent = _recentSentView(view);
+    if (reuseRecent) {
+      if (recent.isFresh) return;
+    } else {
+      recent.invalidate();
+    }
+    final ticket = recent.begin();
     final generation = _generation;
     final Map<String, dynamic> response;
     try {
@@ -209,7 +274,11 @@ class VenueManagerProvider extends ChangeNotifier {
             as Map,
       );
     } catch (e) {
-      if (_disposed || generation != _generation) rethrow;
+      // BUG-022: a 403 clears every list even when a refresh overtook it.
+      if (_disposed || permissionLost(e) || generation != _generation) {
+        rethrow;
+      }
+      recent.invalidate();
       _backgroundFailure(e);
       notifyListeners();
       rethrow;
@@ -231,6 +300,7 @@ class VenueManagerProvider extends ChangeNotifier {
     final counts = response['counts'];
     if (counts is Map) sentCounts = _counts(counts);
     refreshFailed = false;
+    recent.loaded(ticket);
     notifyListeners();
   }
 
@@ -274,15 +344,38 @@ class VenueManagerProvider extends ChangeNotifier {
   /// list — sensitive records are never kept after the scope changed.
   bool refreshFailed = false;
 
+  /// How many times [permissionLost] cleared the lists: the shell closes
+  /// every screen opened over a tab when it changes, so no screen keeps its
+  /// own copy of what was read before the refusal.
+  int permissionLosses = 0;
+
   void _backgroundFailure(Object e) {
-    if (e is ApiException && e.statusCode == 403) {
-      _clear(_message(e));
-    } else {
-      refreshFailed = true;
+    if (!permissionLost(e)) refreshFailed = true;
+  }
+
+  /// BUG-022: a 403 from any Venue Manager read (a full refresh, the Sent
+  /// Shifts poll, a tab's own first load, the Reports and History lists)
+  /// means the permission or scope changed. Every list goes, the 10 s Sent
+  /// Shifts reuse included (see [_clear]), and the screens show the
+  /// permission-denied state ([error]); nothing read before the refusal is
+  /// shown or reused after it. Reads still in flight are dropped (new
+  /// generation), so none of them can put rows back. Returns whether [error]
+  /// was a 403; anything else is left to the caller.
+  bool permissionLost(Object error) {
+    if (_disposed || error is! ApiException || error.statusCode != 403) {
+      return false;
     }
+    permissionLosses++;
+    _generation++;
+    _clear(_message(error));
+    // The dropped reads never reach their own `loading = false`.
+    loading = false;
+    notifyListeners();
+    return true;
   }
 
   void _clear(String message) {
+    _forgetRecentSent();
     error = message;
     refreshFailed = false;
     events = [];
@@ -311,6 +404,17 @@ class VenueManagerProvider extends ChangeNotifier {
   bool _disposed = false;
   int _generation = 0;
   bool allows(String permission) => capabilities[permission] == true;
+
+  /// Display-only lookup from already-authorized shift/request data. Older
+  /// report endpoints do not project the party name; never invent one.
+  String? partyNameForShift(String shiftId) {
+    final event = events.where((event) => event.id == shiftId).firstOrNull;
+    final eventName = (event?.json['partyName'] as String?)?.trim();
+    if (eventName?.isNotEmpty == true) return eventName;
+    final sent = sentShifts.where((shift) => shift.id == shiftId).firstOrNull;
+    return sent?.partyName?.isNotEmpty == true ? sent!.partyName : null;
+  }
+
   ShiftVisualStyle style(VenueEvent event) =>
       ShiftVisualStyle.forShift(event.shiftId);
   List<VenueEvent> get upcoming => events
@@ -390,6 +494,11 @@ class VenueManagerProvider extends ChangeNotifier {
   /// Every page of an offset-paged list (limit 100, within the server's 200
   /// cap). [onFirstPage] receives the first response (e.g. `/shifts/sent`
   /// `counts`).
+  ///
+  /// A page envelope ends on `hasMore: false`. A route that sends no `hasMore`
+  /// ends at `total`. `total` is `null` after page 1 on `GET /offers` (owner
+  /// decision 60), so it is never the only signal read. A page with neither
+  /// cannot say where the list ends and is refused, never guessed.
   Future<List<Map<String, dynamic>>> all(
     String path, {
     void Function(Map<String, dynamic> response)? onFirstPage,
@@ -406,7 +515,7 @@ class VenueManagerProvider extends ChangeNotifier {
       }
       final rows = response is List ? response : response['data'] as List;
       result.addAll(rows.cast<Map<String, dynamic>>());
-      if (response is List || result.length >= (response['total'] as int)) {
+      if (response is List || isLastListPage(response as Map, result.length)) {
         break;
       }
       if (rows.isEmpty) {
@@ -440,7 +549,11 @@ class VenueManagerProvider extends ChangeNotifier {
   ///
   /// [background]: realtime-driven (`X-Crewflow-Background`); a queued run is
   /// foreground if any caller waiting for it was.
+  ///
+  /// Owner M2: every call (resume, pull, after the manager's own action, a
+  /// realtime event) stops the Sent Shifts reuse until its own read is in.
   Future<void> refresh({bool silent = false, bool background = false}) {
+    _forgetRecentSent();
     _pendingLoud |= !silent;
     _pendingForeground |= !background;
     return _refreshFlight.run(_refresh);
@@ -454,7 +567,9 @@ class VenueManagerProvider extends ChangeNotifier {
     if (_disposed) return;
     final generation = ++_generation;
     if (!silent) loading = true;
-    if (updatedAt == null) error = null;
+    // A silent (resume, realtime) refresh after a refusal keeps the
+    // permission-denied page until its own answer, never an empty screen.
+    if (updatedAt == null && !silent) error = null;
     directoryError = null;
     notifyListeners();
     try {
@@ -466,6 +581,8 @@ class VenueManagerProvider extends ChangeNotifier {
       }
       Map<String, dynamic>? sentMeta;
       final view = sentView;
+      final allTicket = _recentSentView('all').begin();
+      final viewTicket = view == 'all' ? null : _recentSentView(view).begin();
       final results = await Future.wait([
         all('/shifts', background: bg),
         // Wave 5: `GET /venues` hides archived venues unless asked. Historical
@@ -489,6 +606,15 @@ class VenueManagerProvider extends ChangeNotifier {
       final venueNames = {
         for (final v in results[1]) v['id']: v['name'] as String,
       };
+      final venueAddresses = {
+        for (final v in results[1])
+          v['id']: [
+            for (final key in ['line1', 'line2', 'city', 'postcode'])
+              if (v['address'] is Map &&
+                  (v['address'][key] as String?)?.trim().isNotEmpty == true)
+                (v['address'][key] as String).trim(),
+          ].join(', '),
+      };
       final roles = {for (final r in results[2]) r['id']: r['name'] as String};
       events =
           results[0]
@@ -497,6 +623,7 @@ class VenueManagerProvider extends ChangeNotifier {
                   j,
                   role: roles[j['jobRoleId']] ?? 'Shift',
                   venue: venueNames[j['venueId']] ?? 'Venue unavailable',
+                  venueAddress: venueAddresses[j['venueId']] ?? '',
                 ),
               )
               .toList()
@@ -528,6 +655,11 @@ class VenueManagerProvider extends ChangeNotifier {
           if (_disposed || generation != _generation) return;
           userCount = response['total'] as int;
         } catch (e) {
+          // BUG-022: a refusal (or this refresh being dropped meanwhile)
+          // ends it here; it never goes on to clear [error].
+          if (_disposed || generation != _generation || permissionLost(e)) {
+            return;
+          }
           directoryError = _message(e);
         }
       }
@@ -540,16 +672,23 @@ class VenueManagerProvider extends ChangeNotifier {
           if (_disposed || generation != _generation) return;
           currentReportCount = counts[0].total;
           historyReportCount = counts[1].total;
-        } catch (_) {
+        } catch (e) {
+          if (_disposed || generation != _generation || permissionLost(e)) {
+            return;
+          }
           currentReportCount = null;
           historyReportCount = null;
         }
       }
+      if (_disposed || generation != _generation) return;
       error = null;
       refreshFailed = false;
       updatedAt = DateTime.now();
+      _recentSentView('all').loaded(allTicket);
+      if (viewTicket != null) _recentSentView(view).loaded(viewTicket);
     } catch (e) {
       if (!_disposed && generation == _generation) {
+        _forgetRecentSent();
         if (updatedAt == null) {
           _clear(_message(e));
         } else {
@@ -591,11 +730,13 @@ class VenueManagerProvider extends ChangeNotifier {
       '${endAt == null ? '' : '&endAt=${Uri.encodeQueryComponent(endAt.toUtc().toIso8601String())}'}'
       '${excludeShiftId == null ? '' : '&excludeShiftId=${Uri.encodeQueryComponent(excludeShiftId)}'}',
     );
+    final users = (response['data'] as List)
+        .map((j) => DirectoryUser.fromJson(j as Map<String, dynamic>))
+        .toList();
+    // A missing total ends paging at this page instead of throwing.
     return (
-      users: (response['data'] as List)
-          .map((j) => DirectoryUser.fromJson(j as Map<String, dynamic>))
-          .toList(),
-      total: response['total'] as int,
+      users: users,
+      total: (response['total'] as num?)?.toInt() ?? users.length,
     );
   }
 
@@ -837,12 +978,11 @@ class VenueManagerProvider extends ChangeNotifier {
               background: background,
             )
             as Map<String, dynamic>;
-    return (
-      rows: (json['data'] as List)
-          .map((r) => ReportSummary.fromJson(r as Map<String, dynamic>))
-          .toList(),
-      total: (json['total'] as num).toInt(),
-    );
+    final rows = (json['data'] as List)
+        .map((r) => ReportSummary.fromJson(r as Map<String, dynamic>))
+        .toList();
+    // A missing total ends paging at this page instead of throwing.
+    return (rows: rows, total: (json['total'] as num?)?.toInt() ?? rows.length);
   }
 
   Future<({StaffReview? review, bool editable})> loadReview(

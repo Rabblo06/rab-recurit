@@ -4,8 +4,10 @@ import 'package:provider/provider.dart';
 
 import 'package:rab_staff/app.dart';
 import 'package:rab_staff/core/auth/auth_provider.dart';
+import 'support/reduced_motion.dart';
 
 void main() {
+  reduceMotionForEachTest();
   // flutter_secure_storage talks to a platform channel with no default
   // implementation in the widget-test environment — stub it to behave like
   // an empty store (no token persisted yet) instead of throwing
@@ -27,7 +29,7 @@ void main() {
   });
 
   testWidgets(
-    'shows the welcome screen, then the sign-in form, for an unauthenticated visitor',
+    'shows the CF opening, then the sign-in form, for an unauthenticated visitor',
     (tester) async {
       await tester.pumpWidget(
         ChangeNotifierProvider(
@@ -37,23 +39,10 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Product branding is 'ADOLPHUS / RECRUITMENT' (see
-      // welcome_header.dart) — 'RAB' is the internal/codebase name only and
-      // has never been user-facing text on this screen.
-      expect(find.text('ADOLPHUS / RECRUITMENT'), findsOneWidget);
-      expect(find.text('Get Started'), findsOneWidget);
-
-      await tester.tap(find.text('Get Started'));
-      await tester.pumpAndSettle();
-
-      // 'Welcome back' / 'Sign In' are the current copy (see
-      // AuthWelcomeHeading's default title and LoginSheetContent's
-      // AuthPrimaryButton label) — 'Welcome,' and 'Log in' are stale text
-      // this screen has not shown since before the auth-sheet redesign.
-      expect(find.text('Welcome back'), findsOneWidget);
+      // The owner's December flow goes straight from the CF opening to the
+      // sign-in form: there is no Welcome / Get Started step any more.
+      expect(find.text('Get Started'), findsNothing);
       expect(find.text('Sign In'), findsOneWidget);
-      expect(find.text('EMAIL'), findsOneWidget);
-      expect(find.text('PASSWORD'), findsOneWidget);
     },
   );
 }

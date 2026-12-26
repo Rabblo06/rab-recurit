@@ -13,6 +13,7 @@ import { readRuntimeDotenvValues } from './runtime-database-guard';
 import { assertDbTarget, assertDeferredDeploymentIdentity, DbTarget } from './database-target';
 import { assertMigrationIdentity, MIGRATION_IDENTITY_FACTS_QUERY, MigrationIdentityError, ROLE_SPLIT_MIGRATION } from './migration-identity';
 import { assertProductionMigrationApproval } from './production-migration-approval';
+import { selectWorkspaceFingerprintsForServer } from '../workspace-schema/v1/expected-fingerprints';
 
 import { SLOW_QUERY_THRESHOLD_MS, SlowQueryLogger } from './slow-query-logger';
 import { PushDevice } from '../../../engine/core-modules/push/entities/push-device.entity';
@@ -99,8 +100,8 @@ export const coreDataSourceOptions: DataSourceOptions = defineConnectionGetters(
     type: 'postgres',
     // No DataSource-level default schema (HWS runtime cutover, Part 2). Core entities each declare `schema: 'core'`
     // explicitly; the 14 workspace entities declare none and resolve through whatever search_path TenantContextService
-    // bound for the current transaction — 'core' when HWS_RUNTIME_ENABLED is false or the caller has no workspace, or the
-    // caller's resolved physical workspace schema when HWS_RUNTIME_ENABLED is true and ctx.workspaceId is set. Raw SQL is
+    // bound for the current transaction — 'core' when the caller has no workspace, or the caller's resolved physical
+    // workspace schema when ctx.workspaceId is set (Part C4: there is no runtime switch any more). Raw SQL is
     // never affected either way: every occurrence in this codebase already schema-qualifies explicitly, and the postgres
     // driver never issues its own SET search_path (verified: no match for it anywhere in node_modules/typeorm's driver).
     synchronize: false,
@@ -232,6 +233,7 @@ export class GuardedMigrationDataSource extends DataSource {
   override async runMigrations(options?: Parameters<DataSource['runMigrations']>[0]): ReturnType<DataSource['runMigrations']> {
     assertProductionMigrationApproval({ target: this.dbTarget, pendingMigrationNames: await this.pendingMigrationNames() });
     await this.assertIdentityForPendingMigrations();
+    await this.selectWorkspaceFingerprints();
     return super.runMigrations(options);
   }
 
@@ -256,7 +258,18 @@ export class GuardedMigrationDataSource extends DataSource {
   override async undoLastMigration(options?: Parameters<DataSource['undoLastMigration']>[0]): Promise<void> {
     // A revert replays a down() that may touch rab_secure_owner objects: require the bootstrap identity once split.
     await this.assertIdentityForPendingMigrations(1);
+    await this.selectWorkspaceFingerprints();
     return super.undoLastMigration(options);
+  }
+
+  /**
+   * The frozen workspace migrations read EXPECTED_WORKSPACE_FINGERPRINTS inside up() / down(), and an unselected read throws
+   * (WorkspaceFingerprintMajorNotSelectedError: no PostgreSQL 16 default). Select the major of THIS server before any of
+   * them runs, exactly like locked-migration-runner.ts does for the migrate child: idempotent; an unsupported major, or a
+   * process that selected another one, throws before any migration is applied.
+   */
+  private async selectWorkspaceFingerprints(): Promise<void> {
+    await selectWorkspaceFingerprintsForServer((sql) => this.query(sql) as Promise<Array<Record<string, unknown>>>);
   }
 
   private async assertIdentityForPendingMigrations(minimumPending = 0): Promise<void> {

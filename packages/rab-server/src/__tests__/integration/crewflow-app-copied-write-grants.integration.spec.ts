@@ -307,7 +307,8 @@ describeIfDb('crewflow_app copied write grants revoked (1786720020000)', () => {
   it('regression: the hws:backfill checkpoint upsert and the stored_file tombstone UPDATE still work as crewflow_app', async () => {
     await app.query('BEGIN');
     await app.query(`SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true)`, [a.org, a.id]);
-    // Same statement shape as HwsBackfillService (INSERT ... ON CONFLICT DO UPDATE).
+    // Same statement shape the former HwsBackfillService used (INSERT ... ON CONFLICT DO UPDATE; the command was removed in
+    // Part C4, the table and its grants are unchanged, so the grant regression stays).
     await app.query(
       `INSERT INTO core.hws_backfill_checkpoint (organisation_id, workspace_id, table_name, state, rows_copied, started_at, completed_at, last_safe_error, updated_at)
        VALUES ($1, $2, 'venue', 'completed', 3, now(), now(), NULL, now())

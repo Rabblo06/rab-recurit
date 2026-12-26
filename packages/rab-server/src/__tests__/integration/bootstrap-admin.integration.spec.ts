@@ -23,8 +23,8 @@ const describeIfDb = integrationTestDatabaseReady() ? describe : describe.skip;
  * would just be a second, parallel, drifting copy of `CommandModule` itself. Neither service holds
  * or uses its OWN injected `DataSource` directly: every method takes an explicit `manager:
  * EntityManager` parameter, so which connection backs the queries is entirely up to whichever
- * transaction the CALLER opened — exactly the same pattern `hws-backfill.integration.spec.ts` uses
- * (`new HwsBackfillService(dataSource, app.get(SchemaResolverService))`). `BootstrapAdminCommand`
+ * transaction the CALLER opened — the same pattern the former `hws-backfill.integration.spec.ts` used (removed in
+ * Part C4 with the hws:backfill command). `BootstrapAdminCommand`
  * itself is therefore constructed manually here, not via `moduleRef.get`, with the ONE thing it
  * actually needs elevated — its outer `DataSource.transaction()` — pointed at
  * `createAdminDataSource()` (rab_owner), matching `start.sh`'s real deploy-time convention for

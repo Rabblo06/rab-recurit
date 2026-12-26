@@ -1,7 +1,9 @@
+import '../../core/widgets/crew_spinner.dart';
 export 'clock_presentation.dart' show ClockShiftTimer;
 import 'clock_presentation.dart';
 import 'shift_team_member.dart';
 import '../../core/widgets/schedule_feedback.dart';
+import '../../core/widgets/schedule_toast.dart';
 import '../../core/widgets/schedule_record_card.dart';
 import 'dart:async';
 import 'package:flutter/material.dart';
@@ -13,6 +15,7 @@ import '../../core/api/api_client.dart';
 import '../../core/models/attendance.dart';
 import '../../core/models/offer.dart';
 import '../../core/polling/poll_scheduler.dart';
+import '../../core/polling/resume_gate.dart';
 import '../../core/polling/stale_refresh_notice.dart';
 import '../../core/widgets/venue_photo.dart';
 import '../../core/widgets/shift_countdown_panel.dart';
@@ -23,6 +26,9 @@ import '../../core/theme/schedule_tokens.dart';
 import '../../core/theme/shift_visual_style.dart';
 import '../offers/offers_provider.dart';
 import '../offers/offer_detail_ui_state.dart';
+import '../../core/offline_sync/offline_entry.dart';
+import '../../core/offline_sync/offline_sync_controller.dart';
+import '../../core/offline_sync/offline_widgets.dart';
 import 'attendance_provider.dart';
 import 'location_permission_sheet.dart';
 import 'location_unavailable_dialog.dart';
@@ -109,13 +115,23 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
   /// The shift whose server Check In state this screen has requested.
   String? _checkInShiftId;
 
+  /// True from a resume refresh until the Check In re-read it causes is sent:
+  /// that read is part of the automatic resume refresh, so it is marked too.
+  bool _checkInReadBackground = false;
+
+  /// Audit F3: refresh on resume only after real backgrounding. The location
+  /// prompt during clock-in (and any other system dialog) is `inactive →
+  /// resumed` and must not re-read offers, attendance, history, the team and
+  /// the Check In state.
+  final _resume = ResumeGate();
+
   @override
   void initState() {
     super.initState();
     if (widget.teams) {
       _teamPoll = PollScheduler(
         interval: teamPollInterval,
-        // The resume handler below already reloads the team (foreground).
+        // The resume handler below already reloads the team (marked background).
         refreshOnResume: false,
         task: (trigger) async {
           final shiftId = _teamShiftId ?? widget.offer?.shiftId;
@@ -131,9 +147,11 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
     WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
-        context.read<AttendanceProvider>().loadHistory();
+        // Owner M2: opening the screen reuses a history or team loaded
+        // under 10 s ago (never one read before the person's own action).
+        context.read<AttendanceProvider>().loadHistory(reuseRecent: true);
         if (widget.teams && widget.offer != null) {
-          _loadTeam(widget.offer!.shiftId);
+          _loadTeam(widget.offer!.shiftId, reuseRecent: true);
         }
       }
     });
@@ -157,13 +175,13 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
-      _scheduledBoundary = null;
-      _checkInShiftId = null;
-      _refresh();
-      if (_teamShiftId != null) {
-        _loadTeam(_teamShiftId!);
-      }
+    if (!_resume.shouldRefresh(state)) return;
+    _scheduledBoundary = null;
+    _checkInShiftId = null;
+    _checkInReadBackground = resumeRefreshIsBackground;
+    _refresh(background: resumeRefreshIsBackground);
+    if (_teamShiftId != null) {
+      _loadTeam(_teamShiftId!, background: resumeRefreshIsBackground);
     }
   }
 
@@ -173,9 +191,16 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
   ///
   /// [join]: on resume the offers read is shared with AppShell's own resume
   /// reconcile; a time boundary passes false so the read starts after it.
-  /// [background]: a timer-driven read (the boundary timer) is background
-  /// traffic and never slides the session idle window (Phase C1).
-  Future<void> _refresh({bool join = true, bool background = false}) async =>
+  /// [background]: an automatic read (the boundary timer, the resume refresh)
+  /// is background traffic and never slides the session idle window (Phase
+  /// C1, owner I1). Only a background read shares the attendance reads in
+  /// flight (F4): the person's own refresh always sends its own, unmarked.
+  /// [full]: pull-to-refresh walks the whole history again (owner M5).
+  Future<void> _refresh({
+    bool join = true,
+    bool background = false,
+    bool full = false,
+  }) async =>
       Future.wait([
         context.read<OffersProvider>().load(
           silent: true,
@@ -185,10 +210,13 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
         context.read<AttendanceProvider>().refreshActive(
           silent: true,
           background: background,
+          joinInFlight: join && background,
         ),
         context.read<AttendanceProvider>().loadHistory(
           silent: true,
           background: background,
+          joinInFlight: join && background,
+          full: full,
         ),
       ]);
 
@@ -319,6 +347,7 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
         await attendance.loadCheckIn(offer.shiftId);
     if (!mounted) return;
     if (known?.checkedIn == true) {
+      _showCheckInSuccess(attendance.checkedInAt(offer));
       setState(() => _busy = false);
       return;
     }
@@ -343,9 +372,20 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
     }
     final checkedIn = await attendance.checkIn(offer.shiftId, location: fix);
     if (checkedIn && mounted) {
+      _showCheckInSuccess(attendance.checkedInAt(offer));
       await context.read<OffersProvider>().load(silent: true);
     }
     if (mounted) setState(() => _busy = false);
+  }
+
+  void _showCheckInSuccess(DateTime? at) {
+    ScheduleToast.show(
+      context,
+      at == null
+          ? 'Checked in successfully.'
+          : 'Checked in \u00b7 ${DateFormat('HH:mm').format(at.toLocal())}',
+      kind: ScheduleMessageKind.success,
+    );
   }
 
   Future<void> _clockIn(OfferSummary offer) async {
@@ -403,13 +443,12 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
 
   Future<void> _clockOut() async {
     final attendance = context.read<AttendanceProvider>();
-    if (_busy ||
-        _confirming ||
-        attendance.isBusy ||
-        attendance.active == null) {
+    // The server's open attendance, or (M4 offline) a clock-in still saved on this phone.
+    final shiftId = attendance.clockOutShiftId;
+    if (_busy || _confirming || attendance.isBusy || shiftId == null) {
       return;
     }
-    final active = attendance.active!;
+    final activeId = attendance.active?.id;
     var confirmationSubmitted = false;
     setState(
       () => _confirming = true,
@@ -440,15 +479,17 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
     );
     if (!mounted) return;
     setState(() => _confirming = false);
-    if (confirmed == true && attendance.active?.id == active.id) {
+    if (confirmed == true &&
+        attendance.clockOutShiftId == shiftId &&
+        attendance.active?.id == activeId) {
       setState(() => _busy = true);
       final offer = context
           .read<OffersProvider>()
           .offers
-          .where((o) => o.shiftId == active.shiftId)
+          .where((o) => o.shiftId == shiftId)
           .firstOrNull;
       final (located, fix) = await _evidence(
-        attendance.geofenceEnforced(active.shiftId, offer: offer),
+        attendance.geofenceEnforced(shiftId, offer: offer),
       );
       if (!located) {
         if (mounted) setState(() => _busy = false);
@@ -463,7 +504,7 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
       final ok = await attendance.clockOut(qrToken: token, location: fix);
       if (!mounted) return;
       if (ok) {
-        _completedAttendanceId = active.id;
+        _completedAttendanceId = activeId;
         await context.read<OffersProvider>().load(silent: true);
       }
     }
@@ -487,7 +528,14 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
   /// One team read at a time. Rows already shown for this shift stay on
   /// screen while it loads and when it fails (only a first load shows the
   /// spinner or the error card). Returns the failure, if any, for the poller.
-  Future<Object?> _loadTeam(String shiftId, {bool background = false}) async {
+  ///
+  /// [reuseRecent]: the screen opening (owner M2, see
+  /// `AttendanceProvider.loadTeam`).
+  Future<Object?> _loadTeam(
+    String shiftId, {
+    bool background = false,
+    bool reuseRecent = false,
+  }) async {
     if (_teamLoading) return null;
     setState(() {
       if (_teamShiftId != shiftId) {
@@ -502,6 +550,7 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
       final rows = await context.read<AttendanceProvider>().loadTeam(
         shiftId,
         background: background,
+        reuseRecent: reuseRecent,
       );
       if (mounted && _teamShiftId == shiftId) {
         setState(() {
@@ -607,7 +656,8 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
         selected != null && confirmed || live != null && selected != null;
     if (canTeam && _teamShiftId != selected.shiftId && !_teamLoading) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _loadTeam(selected.shiftId);
+        // The first team read of this screen (owner M2 reuse).
+        if (mounted) _loadTeam(selected.shiftId, reuseRecent: true);
       });
     }
     final busy = _busy || _confirming || attendance.isBusy;
@@ -625,16 +675,40 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
             state == OfferDetailUiState.ready) &&
         _checkInShiftId != selected.shiftId) {
       _checkInShiftId = selected.shiftId;
+      final background = _checkInReadBackground;
+      _checkInReadBackground = false;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
-          context.read<AttendanceProvider>().loadCheckIn(selected.shiftId);
+          context.read<AttendanceProvider>().loadCheckIn(
+            selected.shiftId,
+            background: background,
+          );
         }
       });
     }
-    final checkInNote = clockable && checkInRequired
-        ? _CheckInNote(checkedInAt: checkedInAt)
+    final checkInNote = clockable && checkInRequired && checkedInAt == null
+        ? const _CheckInNote()
         : null;
-    final timer = awaitingMetrics && !widget.teams
+    // M4 offline (DESIGN §3.6, D10): a punch saved on this phone and not yet confirmed shows a FIXED time, never a
+    // ticking timer, and the action follows it (a saved clock-in can be followed by a clock-out; a saved clock-out
+    // waits for the server). Without an offline controller, or with nothing saved, nothing below changes.
+    final offline = context.watch<OfflineSyncController?>();
+    final offlineShiftId = selected?.shiftId ?? active?.shiftId;
+    final pendingOut = offline?.pendingFor(
+      offlineShiftId,
+      OfflinePunchType.clockOut,
+    );
+    final pendingIn = live == null
+        ? offline?.pendingFor(offlineShiftId, OfflinePunchType.clockIn)
+        : null;
+    final pendingPunch = pendingOut ?? pendingIn;
+    final offlineBanner =
+        offline != null && offline.hasSomethingToShow
+        ? const OfflineQueueBanner()
+        : null;
+    final timer = pendingPunch != null && !widget.teams
+        ? OfflinePendingCard(punch: pendingPunch)
+        : awaitingMetrics && !widget.teams
         ? const ClockStatusBadge(label: 'Clocked Out')
         : ClockShiftTimer(
             startsAt: starts,
@@ -651,10 +725,23 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
                     starts != null &&
                     DateUtils.isSameDay(now.toLocal(), starts.toLocal())),
           );
-    final action = state == OfferDetailUiState.loading
+    final action = pendingOut != null
+        ? _clockButton(
+            'Saved on this phone',
+            null,
+            key: const ValueKey('clock-offline-saved'),
+          )
+        : pendingIn != null
+        ? _clockButton(
+            'Clock out',
+            busy ? null : _clockOut,
+            busy: _busy || attendance.isBusy,
+            key: const ValueKey('clock-primary'),
+          )
+        : state == OfferDetailUiState.loading
         ? const SizedBox(
             height: ScheduleTokens.actionHeight,
-            child: Center(child: CircularProgressIndicator()),
+            child: Center(child: CrewSpinner()),
           )
         : state == OfferDetailUiState.error
         ? _clockButton('Retry', _refresh)
@@ -697,7 +784,7 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
           );
     final error =
         attendance.errorMessage ??
-        (state == OfferDetailUiState.error
+        (state == OfferDetailUiState.error && pendingPunch == null
             ? attendance.activeLoadError ??
                   attendance.historyLoadError ??
                   offers.loadError ??
@@ -721,7 +808,7 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
                 child: ClockHeader(
                   title: widget.teams
                       ? 'Teams'
-                      : live != null
+                      : live != null || pendingIn != null
                       ? 'Clock out'
                       : needsCheckIn
                       ? 'Check in'
@@ -743,6 +830,7 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
                         error: error,
                         action: action,
                         checkInNote: checkInNote,
+                        offlineBanner: offlineBanner,
                       )
                     : LayoutBuilder(
                         builder: (context, box) => _clockBody(
@@ -763,6 +851,7 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
                           error: error,
                           action: action,
                           checkInNote: checkInNote,
+                          offlineBanner: offlineBanner,
                         ),
                       ),
               ),
@@ -798,6 +887,7 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
     required String? error,
     required Widget action,
     Widget? checkInNote,
+    Widget? offlineBanner,
   }) {
     final style = selected != null
         ? ShiftVisualStyle.forShift(selected.shiftId)
@@ -810,9 +900,9 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
     return Column(
       children: [
         Expanded(
-          child: RefreshIndicator(
+          child: CrewRefreshIndicator(
             onRefresh: () async {
-              await _refresh();
+              await _refresh(full: true);
               if (selected != null) await _loadTeam(selected.shiftId);
             },
             child: ListView(
@@ -863,7 +953,7 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
                 if (_teamLoading && _teamLoadedFor != _teamShiftId)
                   const Padding(
                     padding: EdgeInsets.all(24),
-                    child: Center(child: CircularProgressIndicator()),
+                    child: Center(child: CrewSpinner()),
                   )
                 else if (_teamError != null && _teamLoadedFor != _teamShiftId)
                   ScheduleMessageCard(
@@ -889,6 +979,11 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
             ),
           ),
         ),
+        if (offlineBanner != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+            child: offlineBanner,
+          ),
         if (error != null)
           Padding(
             padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
@@ -926,6 +1021,7 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
     required String? error,
     required Widget action,
     Widget? checkInNote,
+    Widget? offlineBanner,
   }) {
     // The photo stays behind the expanding card. Short/large-text layouts keep
     // a bounded card scroll area and the action pinned at the card's foot.
@@ -1052,6 +1148,7 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
                   Expanded(
                     child: SingleChildScrollView(
                       key: const ValueKey('clock-sheet-scroll'),
+                      padding: const EdgeInsets.only(bottom: 12),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
@@ -1213,6 +1310,16 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
                     ),
                   ),
                   const SizedBox(height: 10),
+                  if (offlineBanner != null)
+                    ConstrainedBox(
+                      constraints: BoxConstraints(maxHeight: height * .35),
+                      child: SingleChildScrollView(
+                        child: Padding(
+                          padding: const EdgeInsets.only(bottom: 8),
+                          child: offlineBanner,
+                        ),
+                      ),
+                    ),
                   if (error != null)
                     ConstrainedBox(
                       constraints: BoxConstraints(maxHeight: height * .35),
@@ -1259,30 +1366,16 @@ class _ScheduleClockScreenState extends State<ScheduleClockScreen>
   }
 }
 
-/// Before Check In: why the step exists. After it: "Checked in · HH:mm" (the
-/// server's time) — Clock in is then unlocked.
+/// Arrival instructions disappear after the server confirms check-in.
 class _CheckInNote extends StatelessWidget {
-  const _CheckInNote({required this.checkedInAt});
-  final DateTime? checkedInAt;
-
+  const _CheckInNote();
   @override
-  Widget build(BuildContext context) {
-    final at = checkedInAt;
-    if (at == null) {
-      return Text(
-        'Confirm your arrival at the venue before starting your shift.',
-        key: const ValueKey('check-in-helper'),
-        textAlign: TextAlign.center,
-        style: ScheduleType.secondary.copyWith(color: ScheduleTokens.ink),
-      );
-    }
-    return Center(
-      child: ClockStatusBadge(
-        key: const ValueKey('checked-in-badge'),
-        label: 'Checked in · ${DateFormat('HH:mm').format(at.toLocal())}',
-      ),
-    );
-  }
+  Widget build(BuildContext context) => Text(
+    'Confirm your arrival at the venue before starting your shift.',
+    key: const ValueKey('check-in-helper'),
+    textAlign: TextAlign.center,
+    style: ScheduleType.secondary.copyWith(color: ScheduleTokens.ink),
+  );
 }
 
 /// A full-width text action inside the clock card with a 48dp touch target.
@@ -1292,7 +1385,7 @@ Widget _sheetLink({required VoidCallback? onPressed, required Widget child}) =>
         foregroundColor: ScheduleTokens.ink,
         padding: EdgeInsets.zero,
         alignment: Alignment.centerLeft,
-        minimumSize: const Size(0, ScheduleTokens.touchTarget),
+        minimumSize: const Size(double.infinity, ScheduleTokens.touchTarget),
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
       ),
       onPressed: onPressed,

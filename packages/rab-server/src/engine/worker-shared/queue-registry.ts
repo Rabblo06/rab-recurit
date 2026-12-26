@@ -305,18 +305,18 @@ export const QUEUE_SETTINGS = Object.freeze({
   // (its two shifts-queue members, shift-monitor and attendance-monitor, are then not), so one slot is idle in either mode.
   [SCAN_QUEUES.shifts]: scanQueue(5, ['shift-monitor', 'attendance-monitor', 'late-clock-in', 'shift-cancellation-followup', 'shift-scan-combined']),
   [SCAN_QUEUES.offers]: scanQueue(3, ['offer-expiry', 'manager-confirmation-timeout', 'replacement-staff']),
-  [SCAN_QUEUES.reports]: scanQueue(4, ['shift-report-scheduler', 'final-timesheet', 'shift-statement-dispatch', 'payroll-period-attention']),
+  // Lane D adds `staff-document-expiry` and owner decision 29 adds `report-export` (one more slot each: 4 -> 6).
+  [SCAN_QUEUES.reports]: scanQueue(6, ['shift-report-scheduler', 'final-timesheet', 'shift-statement-dispatch', 'payroll-period-attention', 'staff-document-expiry', 'report-export']),
   // Phase D-Q2 adds `ai-stale-turn-sweep` (one more slot: 7 → 8). Registered only when AI_STALE_TURN_SWEEP=true; the
   // slot exists either way so the registry equals SCAN_JOBS (assertScanQueueSettings counts every defined scan).
-  [SCAN_QUEUES.maintenance]: scanQueue(8, [
+  // Idle-quiet E: `token-cleanup`, `outbox-retention` and `ai-retention` became steps of ONE `daily-retention` scan (8 → 6).
+  [SCAN_QUEUES.maintenance]: scanQueue(6, [
     'account-invite-cleanup',
-    'token-cleanup',
     'login-handoff-cleanup',
     'storage-cleanup',
-    'outbox-retention',
-    'ai-retention',
-    'workspace-provisioning-health',
+    'workspace-setup-health',
     'ai-stale-turn-sweep',
+    'daily-retention',
   ]),
   [SCAN_QUEUES.realtime]: scanQueue(1, ['realtime-outbox-publish']),
 } satisfies { readonly [N in QueueName]: QueueSettings });

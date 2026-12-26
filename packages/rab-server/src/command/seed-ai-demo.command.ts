@@ -7,10 +7,11 @@ import { readPrimaryDatabaseUrl } from '../database/postgres/pg-config';
 import { describeDatabaseUrl } from '../database/typeorm/core/test-database-guard';
 import { AuditAction, AuditService } from '../engine/core-modules/audit/audit.service';
 import { AccountLifecycleService } from '../engine/core-modules/auth/services/account-lifecycle.service';
-import { EnvironmentService } from '../engine/core-modules/environment/environment.service';
 import { AuthContext } from '../engine/core-modules/tenant/auth-context.interface';
 import { bindBusinessSchema, businessSearchPath, businessTables } from '../engine/core-modules/tenant/business-tables';
 import { TenantContextService } from '../engine/core-modules/tenant/tenant-context.service';
+import { markNewWorkspaceInitial } from '../engine/core-modules/upgrade/upgrade-migration.service';
+import { syncStandardObjectsForNewWorkspace } from '../engine/metadata/standard-objects/standard-objects-new-workspace';
 import { loadSystemRoleDefaultPermissions } from '../modules/identity/services/system-role-permissions';
 import { ROLE_DEFS } from '../modules/manager/services/manager.service';
 import { STAFF_ROLE_KEY, STAFF_ROLE_PERMISSIONS } from '../modules/staff/services/staff.service';
@@ -94,7 +95,6 @@ export class SeedAiDemoCommand extends CommandRunner {
     private readonly tenantContext: TenantContextService,
     private readonly accountLifecycle: AccountLifecycleService,
     private readonly audit: AuditService,
-    private readonly env: EnvironmentService,
   ) {
     super();
   }
@@ -195,6 +195,11 @@ export class SeedAiDemoCommand extends CommandRunner {
       [organisationId, ceoUserId, 'AI Demo Workspace (synthetic)', AI_DEMO_SLUG],
     );
     const workspaceId = workspace!.id;
+    // The same setup as a normal create (ManagerWorkspaceService.createFor): its standard objects, then its is_initial
+    // logbook row, in this transaction, so the seeded workspace reads as adopted at the current version.
+    const query = (sql: string, parameters?: unknown[]) => m.query(sql, parameters) as Promise<unknown[]>;
+    await syncStandardObjectsForNewWorkspace(query, { id: workspaceId, organisationId });
+    await markNewWorkspaceInitial(query, { id: workspaceId, organisationId });
     await m.query(`SELECT set_config('rab.workspace_id', $1, true)`, [workspaceId]);
     await m.query(`INSERT INTO core.manager_profile (organisation_id, user_id, type, workspace_id) VALUES ($1, $2, $3, $4)`, [organisationId, ceoUserId, ManagerType.CEO, workspaceId]);
     await this.membership(m, organisationId, ceoUserId, workspaceId);
@@ -203,7 +208,8 @@ export class SeedAiDemoCommand extends CommandRunner {
       const [{ outcome }] = await m.query<Array<{ outcome: string }>>(`SELECT core.provision_workspace($1) AS outcome`, [workspaceId]);
       if (outcome !== 'READY' && outcome !== 'ALREADY_READY') throw new Error(`seed-ai-demo: workspace provisioning ended ${outcome}. Nothing was committed.`);
     }
-    const schema = this.env.get('HWS_RUNTIME_ENABLED') ? await this.workspaceSchema(m, workspaceId) : 'core';
+    // Part C4: the business rows are seeded into the workspace's own schema (HWS is the only mode).
+    const schema = await this.workspaceSchema(m, workspaceId);
     const ceoCtx: AuthContext = { organisationId, workspaceId, userId: ceoUserId, role: '' };
     await this.bind(m, ceoCtx, schema);
     // C2: business tables named through the binding; every read re-checks it, so each statement below names the schema

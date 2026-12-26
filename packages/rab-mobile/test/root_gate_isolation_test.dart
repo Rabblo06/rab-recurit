@@ -16,6 +16,7 @@ import 'package:rab_staff/features/offers/offers_provider.dart';
 import 'package:rab_staff/navigation/app_shell.dart';
 
 import 'support/biometric_test_support.dart';
+import 'support/reduced_motion.dart';
 
 /// Increment 1 (Auth Foundation) — proves the keyed `MultiProvider` in
 /// `_RootGate` (`key: ValueKey(auth.user!.id)`) actually disposes and
@@ -30,6 +31,7 @@ final maxPollGap =
     NotificationsProvider.pollInterval * 1.2 + const Duration(seconds: 1);
 
 void main() {
+  reduceMotionForEachTest();
   TestWidgetsFlutterBinding.ensureInitialized();
 
   const channel = MethodChannel('plugins.it_nomads.com/flutter_secure_storage');
@@ -204,7 +206,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.text('Get Started'), findsOneWidget);
+      expect(find.text('Sign In'), findsOneWidget); // no Welcome step since the CF opening
 
       // --- Staff A logs in ---
       await authProvider.login(staffAEmail, password);
@@ -234,7 +236,7 @@ void main() {
       // --- Logout, then Staff B logs in on the same device ---
       await authProvider.logout();
       await tester.pumpAndSettle();
-      expect(find.text('Get Started'), findsOneWidget);
+      expect(find.text('Sign In'), findsOneWidget); // no Welcome step since the CF opening
 
       await authProvider.login(staffBEmail, password);
       await tester.pumpAndSettle();

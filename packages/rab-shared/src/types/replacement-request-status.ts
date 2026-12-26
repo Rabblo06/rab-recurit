@@ -34,10 +34,56 @@ export const ReplacementRequestStatus = {
 } as const;
 export type ReplacementRequestStatusType = (typeof ReplacementRequestStatus)[keyof typeof ReplacementRequestStatus];
 
+/**
+ * One person in a replacement request's candidate list (owner decision 8: "eligible staff, with the reasons shown").
+ * No score and no rank: the list is in name order, eligible first, and the manager chooses.
+ */
 export interface ReplacementCandidateSnapshot {
   staffProfileId: string;
   firstName: string;
   lastName: string;
-  score: number;
+  /**
+   * `false` = listed so the manager can see why not (`reasons`); never approvable. Absent on rows written before
+   * decision 8, which held eligible people only.
+   */
+  eligible?: boolean;
+  /** Plain-language facts: why this person is eligible, or every reason they are not. */
   reasons: string[];
+  /**
+   * @deprecated Rows written before decision 8 carried a point score. Never written now, never returned by the API,
+   * never used for ordering.
+   */
+  score?: number;
+}
+
+/**
+ * Approvable = eligible, and only when the flag is exactly `true`, or ABSENT on a row written before decision 8 (which held
+ * eligible people only). Any other value (`false`, `null`, a string) is not approvable: fail closed (#334 review L2).
+ */
+export function isEligibleReplacementCandidate(c: Pick<ReplacementCandidateSnapshot, 'eligible'>): boolean {
+  if (c.eligible === true) return true;
+  return !Object.prototype.hasOwnProperty.call(c, 'eligible');
+}
+
+/** Name order (last, first, then id), the only order the API shows people in: never a stored or computed rank. */
+export function compareReplacementCandidatesByName(
+  a: Pick<ReplacementCandidateSnapshot, 'staffProfileId' | 'firstName' | 'lastName'>,
+  b: Pick<ReplacementCandidateSnapshot, 'staffProfileId' | 'firstName' | 'lastName'>,
+): number {
+  return (
+    String(a.lastName ?? '').localeCompare(String(b.lastName ?? ''), 'en-GB', { sensitivity: 'base' }) ||
+    String(a.firstName ?? '').localeCompare(String(b.firstName ?? ''), 'en-GB', { sensitivity: 'base' }) ||
+    (a.staffProfileId < b.staffProfileId ? -1 : a.staffProfileId > b.staffProfileId ? 1 : 0)
+  );
+}
+
+/**
+ * The candidate list as the API returns it: any pre-decision-8 `score` removed AND re-sorted by name, eligible first
+ * (#334 review M1): a legacy row's stored order was the old score ranking, so it is never passed through.
+ */
+export function withoutCandidateScores(list: readonly ReplacementCandidateSnapshot[] | null | undefined): ReplacementCandidateSnapshot[] {
+  const shown = (list ?? []).map(({ score: _score, ...rest }) => rest);
+  const eligible = shown.filter(isEligibleReplacementCandidate).sort(compareReplacementCandidatesByName);
+  const notEligible = shown.filter((c) => !isEligibleReplacementCandidate(c)).sort(compareReplacementCandidatesByName);
+  return [...eligible, ...notEligible];
 }

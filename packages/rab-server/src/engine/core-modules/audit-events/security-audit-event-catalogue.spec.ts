@@ -3,6 +3,7 @@ import { join, relative, sep } from 'node:path';
 
 import { AuditAction } from '../audit/audit.service';
 import { PRIVILEGED_COPY_AUDIT_ACTION, PRIVILEGED_COPY_SKIPPED_AUDIT_ACTION } from '../../../database/typeorm/workspace-schema/backfill/privileged-copy';
+import { AUDIT_SHIP_NOT_ENQUEUED_ACTIONS_V1 } from '../../../database/typeorm/core/audit-ship-outbox-sql';
 import { classifyAuditAction, LOGIN_FAILED_EVENT_TYPE, NOT_SHIPPED_AUDIT_ACTIONS, SECURITY_AUDIT_CATEGORIES, SHIPPED_AUDIT_ACTIONS } from './security-audit-event-catalogue';
 
 /**
@@ -39,6 +40,7 @@ const RAW_AUDIT_INSERT = /insert\s+into\s+(?:"?core"?\s*\.\s*)?"?audit_log"?/i;
  */
 const DIRECT_WRITERS: Record<string, { shippedBy: string | null }> = {
   'packages/rab-worker/src/queues/rab-email/email-dispatch.job.ts': { shippedBy: 'packages/rab-worker/src/queues/rab-email/email-dispatch.job.ts' },
+  'packages/rab-worker/src/queues/rab-push/push-dispatch.job.ts': { shippedBy: 'packages/rab-worker/src/queues/rab-push/push-dispatch.job.ts' },
   'packages/rab-worker/src/queues/rab-maintenance/account-invite-cleanup.job.ts': { shippedBy: 'packages/rab-worker/src/queues/rab-maintenance/account-invite-cleanup.job.ts' },
   // core.replay_failed_email (frozen with its migration): its caller ships the row it wrote.
   'packages/rab-server/src/database/typeorm/core/outbox-retention-sql.ts': { shippedBy: 'packages/rab-server/src/engine/core-modules/platform-admin/outbox-operations.service.ts' },
@@ -76,7 +78,7 @@ describe('security audit event catalogue (X1.1)', () => {
 
   it('the actions the Worker and SQL write directly (not AuditAction constants) are classified too', () => {
     const direct = new Set<string>();
-    for (const file of ['packages/rab-worker/src/queues/rab-email/email-dispatch.job.ts', 'packages/rab-worker/src/queues/rab-maintenance/account-invite-cleanup.job.ts']) {
+    for (const file of ['packages/rab-worker/src/queues/rab-email/email-dispatch.job.ts', 'packages/rab-worker/src/queues/rab-push/push-dispatch.job.ts', 'packages/rab-worker/src/queues/rab-maintenance/account-invite-cleanup.job.ts']) {
       const src = repoFile(file);
       // writeAuditRow(manager, org, id, 'action', ...) — possibly across lines.
       for (const m of src.matchAll(/writeAuditRow\(\s*[^;]*?'([a-z_]+\.[a-z_]+)'/g)) direct.add(m[1]!);
@@ -123,5 +125,20 @@ describe('security audit event catalogue (X1.1)', () => {
 
   it('every shipped action is a valid sink event type', () => {
     for (const action of shipped) expect(action).toMatch(/^[a-z][a-z0-9_]*(\.[a-z0-9_]+){1,5}$/);
+  });
+  // #432 outbox (owner decision O1 (a), SQL-REVIEW §85.9): the audit_log enqueue trigger skips the actions frozen in
+  // AUDIT_SHIP_NOT_ENQUEUED_ACTIONS_V1 (a migration never changes after merge). A SHIPPED action on that list would never be
+  // durable: hard failure. A NOT_SHIPPED action missing from it is only enqueued and acked without an emit (fail closed,
+  // an extra insert and delete): reported, not failed.
+  it('the outbox trigger skips no shipped action (frozen not-enqueued list)', () => {
+    const frozen = new Set(AUDIT_SHIP_NOT_ENQUEUED_ACTIONS_V1);
+    expect(shipped.filter((action) => frozen.has(action))).toEqual([]);
+    expect([...AUDIT_SHIP_NOT_ENQUEUED_ACTIONS_V1].sort()).toEqual([...AUDIT_SHIP_NOT_ENQUEUED_ACTIONS_V1]);
+    expect(new Set(AUDIT_SHIP_NOT_ENQUEUED_ACTIONS_V1).size).toBe(AUDIT_SHIP_NOT_ENQUEUED_ACTIONS_V1.length);
+    const enqueuedAnyway = NOT_SHIPPED_AUDIT_ACTIONS.filter((action) => !frozen.has(action));
+    if (enqueuedAnyway.length) {
+      // eslint-disable-next-line no-console
+      console.warn(`audit ship outbox: ${enqueuedAnyway.length} not-shipped action(s) are enqueued and acked without an emit: ${enqueuedAnyway.join(', ')}`);
+    }
   });
 });

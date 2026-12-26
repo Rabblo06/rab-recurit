@@ -22,9 +22,11 @@ import { integrationTestDatabase, integrationTestDatabaseReady } from '../../dat
  *     checked by name against the full catalogue of `rab_app`-granted SECURITY DEFINER functions,
  *     not assumed.
  *
- * Does not re-prove CREATING→READY/FAILED→retry end-to-end — that's
+ * Does not re-prove CREATING→READY/FAILED→retry end-to-end — that was
  * `workspace-provisioning.integration.spec.ts`'s job, re-run (unmodified) as part of this same
  * finalization pass specifically because this migration touches the functions it depends on.
+ * (Part C4 deleted that Worker spec with the Worker provisioning cycle; the server path's
+ * `server-path-provisioning-db` / `-api` and `workspace-schema-ts-builder` cover it now.)
  */
 const RUN = integrationTestDatabaseReady();
 const describeIfDb = RUN ? describe : describe.skip;

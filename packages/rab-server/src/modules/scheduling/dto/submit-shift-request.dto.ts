@@ -1,5 +1,5 @@
 import { WithAvailabilityAcknowledgementsDto } from '../../staff/dto/availability-acknowledgement.dto';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import { Matches, IsArray, ValidateNested, ArrayMaxSize, ArrayMinSize, ArrayUnique, IsDateString, IsInt, IsOptional, IsString, IsUUID, Max, MaxLength, Min } from 'class-validator';
 
 export class RequestedStaffTimeDto {
@@ -15,6 +15,19 @@ export class RequestedStaffTimeDto {
 }
 
 /**
+ * One requested person on a Venue Manager's request (`POST /shifts/request` ONLY): the time window plus this person's own job
+ * role when it differs from the request's `jobRoleId` (omitted or equal = the request's role). Validated server-side: a role
+ * of the venue's workspace and organisation, not archived (404 / 409); the client never sends a rate. Deliberately NOT on
+ * RequestedStaffTimeDto, which the manager offer routes share (`/offers/bulk`, `/shifts/with-offers`): there a role would be
+ * silently ignored, so those routes refuse it (400, forbidNonWhitelisted, and again in OfferService).
+ */
+export class RequestStaffAssignmentDto extends RequestedStaffTimeDto {
+  @IsOptional()
+  @IsUUID()
+  jobRoleId?: string;
+}
+
+/**
  * A Venue Manager's shift request — `venueId` is re-validated server-side
  * against the caller's own assigned-venue scope, never trusted as
  * authorization on its own. `staffProfileIds` names who the Venue Manager
@@ -25,6 +38,13 @@ export class RequestedStaffTimeDto {
  * (see SchedulingService.submitRequest / OfferService.approveShiftRequest).
  */
 export class SubmitShiftRequestDto extends WithAvailabilityAcknowledgementsDto {
+  /** Party / event title shown on the request (trimmed; blank = none). Stored in core.shift_party. */
+  @IsOptional()
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
+  @IsString()
+  @MaxLength(200)
+  partyName?: string;
+
   @IsUUID()
   venueId!: string;
 
@@ -59,8 +79,8 @@ export class SubmitShiftRequestDto extends WithAvailabilityAcknowledgementsDto {
   @IsArray()
   @ArrayMaxSize(500)
   @ValidateNested({ each: true })
-  @Type(() => RequestedStaffTimeDto)
-  staffAssignments?: RequestedStaffTimeDto[];
+  @Type(() => RequestStaffAssignmentDto)
+  staffAssignments?: RequestStaffAssignmentDto[];
 
   @IsOptional()
   @IsString()

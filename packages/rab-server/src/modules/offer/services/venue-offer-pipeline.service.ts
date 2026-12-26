@@ -27,6 +27,7 @@ import { User } from '../../identity/entities';
 import { AvailabilityService } from '../../scheduling/services/availability.service';
 import { ShiftReportService } from '../../attendance/services/shift-report.service';
 import { OfferService } from './offer.service';
+import { OFFER_EXPIRED_MESSAGE } from './claim-expired-offer';
 import { ReplacementRequestService } from './replacement-request.service';
 import { loadShiftVacancy } from './shift-vacancy';
 import { OfferKind } from '../constants/offer-kind';
@@ -68,8 +69,8 @@ export class VenueOfferPipelineService {
       shift.organisationId !== ctx.organisationId ||
       !ctx.workspaceId ||
       shift.workspaceId !== ctx.workspaceId ||
-      shift.createdBy !== ctx.userId ||
-      !shift.requestedBy
+      // Direct (manager-created) shifts open the same pipeline as Venue-Manager-requested ones; ownership is unchanged.
+      shift.createdBy !== ctx.userId
     )
       throw new NotFoundException('Shift not found.');
     if (['pending_manager_approval', 'declined'].includes(shift.status))
@@ -85,13 +86,19 @@ export class VenueOfferPipelineService {
         id,
         PermissionFlag.SCHEDULE_VIEW,
       );
-      const [clock] = await manager.query('SELECT clock_timestamp() AS now');
-      const serverNow = new Date(clock.now);
       const t = businessTables(manager);
-      const [details] = await manager.query(
-        `SELECT v.name AS "venueName", jr.name AS "roleName" FROM ${t.venue} v, ${t.job_role} jr WHERE v.id=$1 AND jr.id=$2`,
+      // Step 9: the server clock, the transaction clock (the report's lifecycle "now") and the venue / role names in ONE
+      // statement (were three). The names keep their old shape: both present ⇒ spread into `shift`; either missing ⇒
+      // neither key, exactly like the old cross join returning no row.
+      const [clock] = await manager.query(
+        `SELECT clock_timestamp() AS now, now() AS db_now,
+                (SELECT v.name FROM ${t.venue} v WHERE v.id=$1) AS "venueName",
+                (SELECT jr.name FROM ${t.job_role} jr WHERE jr.id=$2) AS "roleName"`,
         [shift.venueId, shift.jobRoleId],
       );
+      const serverNow = new Date(clock.now);
+      const details =
+        clock.venueName != null && clock.roleName != null ? { venueName: clock.venueName, roleName: clock.roleName } : undefined;
       // The cancellation LATERAL names `entity_type = 'offer'` (the only type `OfferService.cancelBookingWithManager`
       // writes for this action): it can never pick up another entity's audit row that happens to share the id, and the
       // lookup binds all three leading columns of `audit_log_timeline_idx (organisation_id, entity_type, entity_id,
@@ -194,7 +201,7 @@ export class VenueOfferPipelineService {
         PermissionFlag.REPORT_VIEW,
       );
       const report = mayReadReport
-        ? await this.reports.getReportWithManager(manager, ctx, id)
+        ? await this.reports.getReportWithManager(manager, ctx, id, { shift, dbNow: new Date(clock.db_now) })
         : null;
       // Live seat state for the "+ Send offer" (replacement form) entry point. A manager-CONFIRMED no-show frees its
       // seat; a provisional one does not (see shift-vacancy.ts). Sending is possible until the original shift's end.
@@ -270,8 +277,8 @@ export class VenueOfferPipelineService {
     });
   }
 
-  async cancel(ctx: AuthContext, id: string, offerId: string, reason?: string) {
-    return this.tenant.runInWorkspaceContext(ctx, async (manager) => {
+  async cancel(ctx: AuthContext, id: string, offerId: string, reason?: string): Promise<void> {
+    const outcome = await this.tenant.runInWorkspaceContext(ctx, async (manager) => {
       const shift = await this.owned(
         manager,
         ctx,
@@ -279,7 +286,7 @@ export class VenueOfferPipelineService {
         PermissionFlag.OFFER_WITHDRAW,
         true,
       );
-      await this.offers.cancelBookingWithManager(
+      return this.offers.cancelBookingWithManager(
         manager,
         ctx,
         shift,
@@ -287,6 +294,8 @@ export class VenueOfferPipelineService {
         reason,
       );
     });
+    // BUG-005: the expiry claimed instead of the cancellation has committed with the transaction above; only now the 409.
+    if (outcome === 'expired') throw new ConflictException(OFFER_EXPIRED_MESSAGE);
   }
 
   async replace(ctx: AuthContext, id: string, ids: string[], availabilityAcknowledgements: readonly AvailabilityAcknowledgement[] = []) {

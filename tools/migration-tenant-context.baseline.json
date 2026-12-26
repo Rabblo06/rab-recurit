@@ -1,0 +1,109 @@
+{
+  "_comment": [
+    "Frozen findings of tools/check-migration-tenant-context.cjs (§75): core migrations up to FROZEN_THROUGH (1786723620000) that",
+    "loop over core.organisation (organisation-scan) or count a row-level-security core table with no tenant context",
+    "(unscoped-count) or insert into core.role_permission (role-permission-insert). They are applied and never edited, so they are recorded here per file and rule, exactly. The check fails",
+    "on any count that differs, and refuses any entry for a migration newer than FROZEN_THROUGH: fix a new migration, never",
+    "add it here. StaffDocumentPermissions1786722310000 is repaired by the 0.8.0 upgrade command StaffDocumentPermissionsBackfill."
+  ],
+  "frozenOn": "2026-12-09",
+  "frozenThrough": "1786723620000-WorkspaceStaffWriteGuard",
+  "files": {
+    "packages/rab-server/src/database/typeorm/core/migrations/1786667000000-AttendanceSchema.ts": {
+      "role-permission-insert": 1
+    },
+    "packages/rab-server/src/database/typeorm/core/migrations/1786668000000-WorkspaceBackfill.ts": {
+      "unscoped-count": 2
+    },
+    "packages/rab-server/src/database/typeorm/core/migrations/1786671400000-VenueManagerWorkspaceBackfill.ts": {
+      "unscoped-count": 1
+    },
+    "packages/rab-server/src/database/typeorm/core/migrations/1786671800000-VenueRequestDefaultPermissions.ts": {
+      "organisation-scan": 1,
+      "role-permission-insert": 1
+    },
+    "packages/rab-server/src/database/typeorm/core/migrations/1786672500000-VenueManagerAttendanceReviewPermissions.ts": {
+      "role-permission-insert": 1
+    },
+    "packages/rab-server/src/database/typeorm/core/migrations/1786675000000-WorkspaceMembershipCutover.ts": {
+      "unscoped-count": 1
+    },
+    "packages/rab-server/src/database/typeorm/core/migrations/1786675100000-WorkspaceMembershipBackfill.ts": {
+      "unscoped-count": 1
+    },
+    "packages/rab-server/src/database/typeorm/core/migrations/1786675500000-VenueManagerCreatePermission.ts": {
+      "role-permission-insert": 1
+    },
+    "packages/rab-server/src/database/typeorm/core/migrations/1786675700000-StoredFileWorkspacePolicy.ts": {
+      "unscoped-count": 1
+    },
+    "packages/rab-server/src/database/typeorm/core/migrations/1786677200000-ManagerVenueWorkspaceBinding.ts": {
+      "unscoped-count": 1,
+      "organisation-scan": 1
+    },
+    "packages/rab-server/src/database/typeorm/core/migrations/1786677300000-ManagerVenueWorkspaceNotNull.ts": {
+      "organisation-scan": 1,
+      "unscoped-count": 1
+    },
+    "packages/rab-server/src/database/typeorm/core/migrations/1786714500000-WorkspaceMemberRoles.ts": {
+      "role-permission-insert": 1
+    },
+    "packages/rab-server/src/database/typeorm/core/migrations/1786718000000-PermissionCatalogueAndSystemRoleDefaults.ts": {
+      "organisation-scan": 1,
+      "role-permission-insert": 1
+    },
+    "packages/rab-server/src/database/typeorm/core/migrations/1786718900000-ManagerPayrollApproveDefault.ts": {
+      "organisation-scan": 2,
+      "role-permission-insert": 1
+    },
+    "packages/rab-server/src/database/typeorm/core/migrations/1786719300000-ManagerMarkPaidInitialManagerCalendar.ts": {
+      "organisation-scan": 2,
+      "role-permission-insert": 1
+    },
+    "packages/rab-server/src/database/typeorm/core/migrations/1786719820000-HostLabelNamespace.ts": {
+      "organisation-scan": 2,
+      "unscoped-count": 1
+    },
+    "packages/rab-server/src/database/typeorm/core/migrations/1786719900000-MfaTotpRecoveryCodes.ts": {
+      "unscoped-count": 2
+    },
+    "packages/rab-server/src/database/typeorm/core/migrations/1786719990000-FieldPermissionPayrollRecordKey.ts": {
+      "unscoped-count": 1
+    },
+    "packages/rab-server/src/database/typeorm/core/migrations/1786720000000-SettingsViewLeadershipDefault.ts": {
+      "organisation-scan": 2,
+      "role-permission-insert": 1
+    },
+    "packages/rab-server/src/database/typeorm/core/migrations/1786720210000-AiUsePermissionDefault.ts": {
+      "organisation-scan": 2,
+      "role-permission-insert": 1
+    },
+    "packages/rab-server/src/database/typeorm/core/migrations/1786720240000-AiSettingsPermission.ts": {
+      "organisation-scan": 2,
+      "role-permission-insert": 1,
+      "unscoped-count": 1
+    },
+    "packages/rab-server/src/database/typeorm/core/migrations/1786720940000-AiUsageCacheAccounting.ts": {
+      "unscoped-count": 1
+    },
+    "packages/rab-server/src/database/typeorm/core/migrations/1786720960000-AiActionProposalActivate.ts": {
+      "unscoped-count": 1
+    },
+    "packages/rab-server/src/database/typeorm/core/migrations/1786721030000-AiAgentsPermission.ts": {
+      "organisation-scan": 2,
+      "role-permission-insert": 1,
+      "unscoped-count": 1
+    },
+    "packages/rab-server/src/database/typeorm/core/migrations/1786721040000-RoleAssignableToAgents.ts": {
+      "unscoped-count": 1
+    },
+    "packages/rab-server/src/database/typeorm/core/migrations/1786721070000-AiInputRequest.ts": {
+      "unscoped-count": 1
+    },
+    "packages/rab-server/src/database/typeorm/core/migrations/1786722310000-StaffDocumentPermissions.ts": {
+      "organisation-scan": 2,
+      "role-permission-insert": 1,
+      "unscoped-count": 1
+    }
+  }
+}

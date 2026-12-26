@@ -131,7 +131,7 @@ describeIfDb('rate limiting (integration)', () => {
 
   it('does not throttle a normal authenticated GET route at the same volume', async () => {
     for (let i = 0; i < 6; i++) {
-      const res = await request(app.getHttpServer()).get('/healthz');
+      const res = await request(app.getHttpServer()).get('/readyz');
       expect(res.status).toBe(200);
     }
   });

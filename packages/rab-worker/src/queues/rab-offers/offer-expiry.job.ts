@@ -59,16 +59,7 @@ export async function runOfferExpiryCycle(
   // processor passes it. It writes nothing while REALTIME_ENABLED is false.
   realtimeEventService?: RealtimeEventService,
 ): Promise<OfferExpiryResult> {
-  const candidates = await discoverInWorkspaces(ownerDataSource, tenantContext, async (manager) => {
-      const t = businessTables(manager);
-      return await manager.query<ScanCandidate[]>(`
-        SELECT id AS offer_id, organisation_id, workspace_id
-        FROM ${t.job_offer}
-        WHERE status = 'pending' AND expires_at < now()
-        ORDER BY expires_at ASC
-        LIMIT 500
-      `);
-  });
+  const candidates = await discoverInWorkspaces(ownerDataSource, tenantContext, discoverOfferExpiryInWorkspace);
 
   let expired = 0;
   const deps: OfferExpiryDeps = { notificationService, auditService, realtimeEventService };
@@ -80,6 +71,18 @@ export async function runOfferExpiryCycle(
   }
 
   return { expired };
+}
+
+/** The offer-expiry discovery for ONE workspace, on the caller's RLS-bound, read-only manager (exported for the B2 parity spec). */
+export async function discoverOfferExpiryInWorkspace(manager: EntityManager): Promise<ScanCandidate[]> {
+  const t = businessTables(manager);
+  return await manager.query<ScanCandidate[]>(`
+        SELECT id AS offer_id, organisation_id, workspace_id
+        FROM ${t.job_offer}
+        WHERE status = 'pending' AND expires_at < now()
+        ORDER BY expires_at ASC
+        LIMIT 500
+      `);
 }
 
 export interface OfferExpiryDeps {
@@ -289,18 +292,7 @@ export async function runConfirmationDeadlineBackstopScan(
   auditService: AuditService,
   realtimeEventService: RealtimeEventService,
 ): Promise<ManagerConfirmationDeadlineResult> {
-  const candidates = await discoverInWorkspaces(ownerDataSource, tenantContext, async (manager) => {
-    const t = businessTables(manager);
-    return manager.query<ConfirmationDeadlineCandidate[]>(
-      // sql-injection-reviewed: code-constant SQL fragment from a helper called with literal aliases; values are bound $n parameters.
-      `SELECT o.id AS offer_id, o.organisation_id, o.workspace_id
-         FROM ${t.job_offer} o JOIN ${t.shift_assignment} sa ON sa.id = o.shift_assignment_id JOIN ${t.shift} s ON s.id = sa.shift_id
-        WHERE o.status = 'staff_accepted' AND sa.status = 'staff_accepted' AND s.status <> 'cancelled'
-          AND ${confirmationDeadlineSql('o', 'sa', 's')} <= now()
-        ORDER BY o.id
-        LIMIT 500`,
-    );
-  });
+  const candidates = await discoverInWorkspaces(ownerDataSource, tenantContext, discoverConfirmationDeadlineInWorkspace);
   const deps: OfferExpiryDeps = { notificationService, auditService, realtimeEventService };
   let withdrawn = 0;
   for (const candidate of candidates) {
@@ -314,4 +306,49 @@ export async function runConfirmationDeadlineBackstopScan(
     }
   }
   return { withdrawn };
+}
+
+/** The confirmation-deadline backstop's discovery for ONE workspace, on the caller's RLS-bound, read-only manager (exported for the B2 parity spec). */
+export function discoverConfirmationDeadlineInWorkspace(manager: EntityManager): Promise<ConfirmationDeadlineCandidate[]> {
+  const t = businessTables(manager);
+  return manager.query<ConfirmationDeadlineCandidate[]>(
+    // sql-injection-reviewed: code-constant SQL fragment from a helper called with literal aliases; values are bound $n parameters.
+    `SELECT o.id AS offer_id, o.organisation_id, o.workspace_id
+         FROM ${t.job_offer} o JOIN ${t.shift_assignment} sa ON sa.id = o.shift_assignment_id JOIN ${t.shift} s ON s.id = sa.shift_id
+        WHERE o.status = 'staff_accepted' AND sa.status = 'staff_accepted' AND s.status <> 'cancelled'
+          AND ${confirmationDeadlineSql('o', 'sa', 's')} <= now()
+        ORDER BY o.id
+        LIMIT 500`,
+  );
+}
+
+/**
+ * Idle-quiet B2 — offer expiry: pending offers, due at expires_at.
+ * Read by core/scheduler/next-due-queries.ts after each run. READ ONLY, on the caller's RLS-bound workspace manager: the
+ * time in ms until this scan's discovery above could next return a row, on the database clock (≤ 0: already overdue; NULL:
+ * nothing due). It only chooses WHEN the unchanged cycle runs next; it never decides an outcome.
+ */
+export function nextOfferExpiryDueInWorkspace(manager: EntityManager): Promise<Array<{ due_in_ms: string | number | null }>> {
+  const t = businessTables(manager);
+  return manager.query(
+    `SELECT EXTRACT(EPOCH FROM (min(expires_at) - clock_timestamp())) * 1000 AS due_in_ms
+         FROM ${t.job_offer}
+        WHERE status = 'pending'`,
+  );
+}
+
+/**
+ * Idle-quiet B2 — manager confirmation backstop: staff-accepted offers, due at their confirmation deadline.
+ * Read by core/scheduler/next-due-queries.ts after each run. READ ONLY, on the caller's RLS-bound workspace manager: the
+ * time in ms until this scan's discovery above could next return a row, on the database clock (≤ 0: already overdue; NULL:
+ * nothing due). It only chooses WHEN the unchanged cycle runs next; it never decides an outcome.
+ */
+export function nextManagerConfirmationDueInWorkspace(manager: EntityManager): Promise<Array<{ due_in_ms: string | number | null }>> {
+  const t = businessTables(manager);
+  return manager.query(
+    // sql-injection-reviewed: code-constant SQL fragment from a helper called with literal aliases; no values.
+    `SELECT EXTRACT(EPOCH FROM (min(${confirmationDeadlineSql('o', 'sa', 's')}) - clock_timestamp())) * 1000 AS due_in_ms
+         FROM ${t.job_offer} o JOIN ${t.shift_assignment} sa ON sa.id = o.shift_assignment_id JOIN ${t.shift} s ON s.id = sa.shift_id
+        WHERE o.status = 'staff_accepted' AND sa.status = 'staff_accepted' AND s.status <> 'cancelled'`,
+  );
 }

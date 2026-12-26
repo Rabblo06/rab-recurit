@@ -13,6 +13,7 @@ import { TenantContextService } from '../../engine/core-modules/tenant/tenant-co
 import { ThrottlerRedisClientProvider } from '../../engine/core-modules/throttler/throttler-redis-client.provider';
 import { WORKER_HEARTBEAT_KEY } from '../../engine/worker-shared/heartbeat.constants';
 import { createAdminDataSource } from './helpers/admin-datasource';
+import { scanKeys } from './helpers/test-redis';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
@@ -71,7 +72,7 @@ describeIfDb('email addresses are unique across organisations for new accounts (
     });
     await moduleRef.get(ThrottlerRedisClientProvider).client.set(WORKER_HEARTBEAT_KEY, Date.now().toString(), 'EX', 300);
     const redis = new Redis(process.env.REDIS_URL!);
-    const keys = await redis.keys('crewflow:test:invite-rate:*');
+    const keys = await scanKeys(redis, 'crewflow:test:invite-rate:*'); // SCAN: the restricted crewflow user may not run KEYS
     if (keys.length) await redis.del(...keys);
     await redis.quit();
 

@@ -1,6 +1,6 @@
 // Runs INSIDE a node:24-alpine container on crewflow-cost-net (so the load generator does not share the API's CPU
 // quota and talks to the API over the container network). argv[2] = JSON config. Prints one `RESULT {json}` line.
-// Unchanged in substance from the 2026-10-26 harness: autocannon 8.0.0, distinct cf-connecting-ip per request.
+// Unchanged in substance from the 2026-10-26 harness: autocannon 9.0.0, distinct cf-connecting-ip per request.
 const autocannon = require('autocannon');
 const cfg = JSON.parse(process.argv[2]);
 let n = 0;

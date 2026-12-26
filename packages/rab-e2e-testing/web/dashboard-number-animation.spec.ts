@@ -135,7 +135,10 @@ test('MILESTONE: the real Staff counter visibly counts up to its value (cold loa
   const staff = await rec(page, 'staff');
   const r = expectCountUp(staff, '64');
   console.log(`staff: ${staff.length} frames, intermediates ${JSON.stringify(r.intermediates.slice(0, 12))}…, settled at ${r.settledAt}ms; shots ${shots.join(', ')}`);
-  for (const name of ['people', 'venues']) expectCountUp(await rec(page, name), name === 'people' ? '15' : '12');
+  // The new UI's count easing is the shared Arc enter curve (cubic-bezier(0.16, 1, 0.3, 1), COUNT_EASE): it decelerates
+  // harder than the old [0.33, 1, 0.68, 1], so a small figure (12, 15) shows its final integer ~0.6 s into the 1.3 s
+  // reveal; it still visibly counts through intermediate values, monotonically, to the exact value.
+  for (const name of ['people', 'venues']) expectCountUp(await rec(page, name), name === 'people' ? '15' : '12', { minMs: 500 });
 });
 
 test('populated widgets: hours decimals, strip % + fill, bars and venue bars grow, readiness and pipeline count', async ({ page }) => {

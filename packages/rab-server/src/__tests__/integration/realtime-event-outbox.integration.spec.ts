@@ -28,7 +28,7 @@ import { NotificationService } from '../../modules/notification/services/notific
 import { PasswordHashingService } from '../../engine/core-modules/auth/services/password-hashing.service';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { TestIdentityFactory, TestIdentity } from './helpers/test-identities';
-import { businessTable, hwsRuntimeOn } from './helpers/hws-fixtures';
+import { businessTable } from './helpers/hws-fixtures';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 import { businessTables } from '../../engine/core-modules/tenant/business-tables';
@@ -309,8 +309,7 @@ describeIfDb('realtime event outbox — core.realtime_event (integration)', () =
         tenantContext.runInTenantContext({ organisationId: org.id, workspaceId: randomUUID(), userId: manager.userId, role: '' }, (m) =>
           m.query(`SELECT id FROM core.realtime_event WHERE event_key = $1`, [key]),
         );
-      if (hwsRuntimeOn()) await expect(unknown()).rejects.toMatchObject({ name: 'WorkspaceRoutingError' });
-      else expect(await unknown()).toHaveLength(0);
+      await expect(unknown()).rejects.toMatchObject({ name: 'WorkspaceRoutingError' });
     });
 
     it('the restricted runtime credential (crewflow_app, the one every real request uses) cannot alter the outbox schema or disable its RLS', async () => {

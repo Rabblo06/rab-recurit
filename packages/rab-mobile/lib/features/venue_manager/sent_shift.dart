@@ -1,5 +1,6 @@
 import 'package:flutter/painting.dart';
 import 'package:intl/intl.dart';
+import '../../core/theme/display_labels.dart';
 
 /// Server-scoped shift projection. View labels/filters/counters are server derived.
 class SentShift {
@@ -7,7 +8,15 @@ class SentShift {
   final Map<String, dynamic> json;
   String get id => json['id'] as String;
   String get status => json['status'] as String? ?? '';
-  String get role => json['roleName'] as String;
+  String? get partyName => (json['partyName'] as String?)?.trim();
+  String get title => partyName?.isNotEmpty == true ? partyName! : role;
+  List<Map<String, dynamic>> get requestedStaff =>
+      (json['requestedStaff'] as List? ?? const [])
+          .cast<Map<String, dynamic>>();
+
+  /// Never a database identifier: a missing catalog name reads as
+  /// "Role unavailable" on every surface that shows it (title included).
+  String get role => displayRoleName(json['roleName'] as String);
   String get venue => json['venueName'] as String;
   String get label => json['statusLabel'] as String;
   DateTime get start => DateTime.parse(json['startsAt'] as String).toLocal();

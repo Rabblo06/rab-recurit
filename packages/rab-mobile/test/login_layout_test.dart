@@ -9,8 +9,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:rab_staff/core/theme/tokens.dart';
 import 'package:rab_staff/core/widgets/rab_auth_sheet.dart';
 import 'package:rab_staff/features/login/login_sheet_content.dart';
+import 'support/reduced_motion.dart';
 
 void main() {
+  reduceMotionForEachTest();
   setUp(() => stubSecureStorageChannel({}));
   tearDown(clearSecureStorageChannel);
   for (final viewport in <(Size, double, double)>[
@@ -45,6 +47,8 @@ void main() {
                   padding: padding,
                   viewPadding: padding,
                   viewInsets: EdgeInsets.only(bottom: keyboard),
+                  // The living CF header loops; layout, not motion, is tested.
+                  disableAnimations: true,
                 ),
                 child: const Scaffold(
                   resizeToAvoidBottomInset: false,

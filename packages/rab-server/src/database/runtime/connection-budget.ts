@@ -22,12 +22,13 @@
  *
  * Per Worker container, from the code (Phase B audit; file:line in the A3/A4 report):
  *   runtime pool PG_EXPECTED_WORKER_POOL_MAX + direct/lock pool 6 (5 lock-holding scans + 1) + BullMQ scan-lock client 1
- *   + storage-reconcile lock client 1 + in-process provisioner 2 (provisioning client + drift client,
- *   workspace-provisioning.loops.ts; owner-login T4 moved it from a child process into the Worker, on the Worker's login).
+ *   + storage-reconcile lock client 1 + daily workspace checks 2 (the drift client and the core-orphan client, each a
+ *   dedicated pg.Client: workspace-schema-drift.job.ts, workspace-core-orphans.job.ts; two separate leased loops that may
+ *   overlap, so both are counted. The row was the in-process provisioner's until Part C4 retired provisioning in the Worker).
  * Boot probes are short-lived and sequential (runtime guard, boot gates, session probe); BOOT_PROBE_ALLOWANCE covers
  * the probes of one starting process plus one operator session.
  *
- * Per API instance, on top of its pool: the /healthz `databaseLogin` probe (engine/core-modules/health/database-login.health.ts)
+ * Per API instance, on top of its pool: the /readyz `databaseLogin` probe (engine/core-modules/health/database-login.health.ts)
  * opens ONE dedicated connection on the runtime login at a time (single flight, at most one login per 5 s, closed at once):
  * API_HEALTH_LOGIN_PROBE_CONNECTIONS, counted against the runtime login like the pool.
  *
@@ -48,9 +49,9 @@
 export const WORKER_DIRECT_POOL_MAX_BUDGET = 6;
 export const WORKER_SCAN_LOCK_CONNECTIONS = 1;
 export const WORKER_STORAGE_LOCK_CONNECTIONS = 1;
-export const WORKER_PROVISIONER_CONNECTIONS = 2;
+export const WORKER_DAILY_CHECK_CONNECTIONS = 2;
 export const BOOT_PROBE_ALLOWANCE = 3;
-/** The /healthz fresh-login probe of one API instance: single flight, so never more than one connection at once. */
+/** The /readyz fresh-login probe of one API instance: single flight, so never more than one connection at once. */
 export const API_HEALTH_LOGIN_PROBE_CONNECTIONS = 1;
 /** Phase D (D2): the LISTEN crewflow_worker_wake connection of one Worker replica in WORKER_DISPATCH_MODE=event. */
 export const WORKER_DISPATCH_LISTENER_CONNECTIONS = 1;
@@ -207,15 +208,15 @@ export function planConnectionBudget(shape: DeploymentShape): BudgetPlan {
         ]
       : []),
     {
-      item: 'Worker in-process provisioner (provisioning + drift clients)',
-      each: WORKER_PROVISIONER_CONNECTIONS,
+      item: 'Worker daily workspace checks (drift + orphan clients)',
+      each: WORKER_DAILY_CHECK_CONNECTIONS,
       count: shape.workerInstances,
-      total: WORKER_PROVISIONER_CONNECTIONS * shape.workerInstances,
+      total: WORKER_DAILY_CHECK_CONNECTIONS * shape.workerInstances,
       runtimeRole: true,
       workerLogin: true,
     },
     // The migrate child runs in an API container BEFORE that container's main.js opens its pool (api-prestart.sh), so
-    // while it runs it uses slots its own instance's pool and /healthz probe do not. Counting it once on top of every
+    // while it runs it uses slots its own instance's pool and /readyz probe do not. Counting it once on top of every
     // pool is therefore enough ONLY while migrateConnections <= apiPoolMax + 1: then every API instance's child (several
     // can start at once in a rolling deploy; one migrates under the lock, the others wait) fits inside its own
     // instance's unused slots, and this row is headroom. Defaults: 5 <= 10 + 1; the runtime.env template: 5 <= 9 + 1.

@@ -10,7 +10,10 @@ name: publish-image
 #                         image once, with SBOM + provenance, and runs every check including the native PDF render (as
 #                         the Worker) on both architectures. With `candidate-run-id` it builds nothing and re-verifies
 #                         that earlier candidate by digest instead.
-#   3. publish            Only for a release or `mode: publish`, only after the gate passed, and only after a required
+#   2b. cross-browser-e2e Before a publish: a successful three-browser (Chromium, Firefox, WebKit) live e2e job on the
+#                         exact commit (ci-e2e.yaml push to main, or ci-e2e-cross-browser.yaml nightly / manual), or no
+#                         publish (plan §6g, owner decision 2026-12-24: PRs run the live e2e in Chromium only).
+#   3. publish            Only for a release or `mode: publish`, only after the gate and cross-browser-e2e passed, and only after a required
 #                         reviewer approves the `release` environment, having seen the gate's results (native ARM64 render
 #                         included). It pushes the ONE EXACT gated index, with digests preserved and no rebuild, under
 #                         ONE immutable tag: the full source commit (O2). It refuses an existing tag, verifies that the
@@ -60,7 +63,7 @@ jobs:
       contents: read
       actions: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: ${{ env.PUBLISH == 'true' }}
         with:
           persist-credentials: false
@@ -81,6 +84,65 @@ jobs:
         if: ${{ env.PUBLISH != 'true' }}
         run: echo "mode=candidate-verify; the publish job will not run"
 
+  # Plan §6g (owner decision 2026-12-24): PRs run the live e2e in Chromium only, so a release must prove Firefox and WebKit
+  # on the exact commit it publishes. Refuses unless a successful three-browser live e2e job ran on this commit, in this
+  # repository's own push to main (ci-e2e.yaml), nightly or manual run (ci-e2e-cross-browser.yaml). Pull-request runs
+  # never count (their workflow file comes from the PR). No run yet (e.g. the main push run was superseded by a later
+  # push): "Run workflow" on ci-e2e-cross-browser.yaml for that branch or tag, then publish again.
+  cross-browser-e2e:
+    name: three-browser live e2e is green on this commit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: A successful Chromium + Firefox + WebKit live e2e job ran on this exact commit
+        if: ${{ env.PUBLISH == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - << 'EOF'
+          import json, os, subprocess, sys
+          repo, sha = os.environ['GITHUB_REPOSITORY'], os.environ['GITHUB_SHA']
+          # The job name e2e-web-live.yaml gives its three-browser mode, as GitHub reports a called job: "<caller> / <name>".
+          suffix = ' / web-live (chromium, firefox, webkit)'
+          accepted = {'.github/workflows/ci-e2e.yaml': {'push'},
+                      '.github/workflows/ci-e2e-cross-browser.yaml': {'schedule', 'workflow_dispatch'}}
+          def api(path):
+              out = subprocess.run(['gh', 'api', '-H', 'Accept: application/vnd.github+json', path],
+                                   capture_output=True, text=True)
+              if out.returncode != 0:
+                  print(f"::error::GitHub API call failed ({path.split('?')[0]}): {out.stderr.strip()[:300]}")
+                  sys.exit(1)  # fail closed: an unreadable record is not a green one
+              return json.loads(out.stdout)
+          found, seen = [], 0
+          for wf, events in accepted.items():
+              runs = api(f"repos/{repo}/actions/workflows/{os.path.basename(wf)}/runs?head_sha={sha}&per_page=100")['workflow_runs']
+              for run in runs:
+                  if run.get('path') != wf or run.get('event') not in events or run.get('head_sha') != sha:
+                      continue
+                  if (run.get('head_repository') or {}).get('full_name') != repo:
+                      continue
+                  seen += 1
+                  # filter=latest: the latest attempt of every job, including jobs carried over by "Re-run failed jobs".
+                  jobs = api(f"repos/{repo}/actions/runs/{run['id']}/jobs?filter=latest&per_page=100")['jobs']
+                  for job in jobs:
+                      if job['name'].endswith(suffix) and job.get('conclusion') == 'success':
+                          found.append(f"{wf} {run['event']} run {run['html_url']} job '{job['name']}'")
+          if not found:
+              print(f"::error::no successful three-browser live e2e job on {sha} ({seen} candidate run(s) of ci-e2e push / ci-e2e-cross-browser schedule or dispatch). "
+                    "Run ci-e2e-cross-browser.yaml (\"Run workflow\") on this branch or tag, wait for it to pass, then publish again. Nothing was published.")
+              sys.exit(1)
+          for f in found:
+              print(f"ok: {f}")
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as s:
+              s.write(f"### Three-browser live e2e on {sha}\n" + ''.join(f"- {f}\n" for f in found))
+          EOF
+      - name: Candidate verify only (never publishes)
+        if: ${{ env.PUBLISH != 'true' }}
+        run: echo "mode=candidate-verify; the three-browser e2e check runs only before a publish"
+
   gate:
     needs: environment-check
     uses: ./.github/workflows/image-security-gate.yaml
@@ -96,8 +158,8 @@ jobs:
       candidate-image-digest: ${{ inputs.candidate-image-digest || '' }}
 
   publish:
-    needs: [environment-check, gate]
-    if: ${{ needs.gate.result == 'success' && needs.environment-check.result == 'success' && (github.event_name == 'release' || inputs.mode == 'publish') }}
+    needs: [environment-check, gate, cross-browser-e2e]
+    if: ${{ needs.gate.result == 'success' && needs.environment-check.result == 'success' && needs.cross-browser-e2e.result == 'success' && (github.event_name == 'release' || inputs.mode == 'publish') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     # Manual approval: required reviewers of the `release` environment approve this job after the gate has passed.
@@ -125,7 +187,7 @@ jobs:
             echo "::error::Docker Hub credentials are missing: create the variable DOCKERHUB_USERNAME and the secret DOCKERHUB_PUSH_TOKEN in the GitHub environment 'release' (policy section 9). Nothing was pushed."
             exit 1
           fi
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # Review F1, repeated at the point of use: a candidate from another run is published only if that run proves its
@@ -139,12 +201,12 @@ jobs:
           python3 packages/rab-docker/scripts/image-security/release_guard.py candidate \
             --repo "$GITHUB_REPOSITORY" --run-id "$CANDIDATE_RUN" --sha "$GITHUB_SHA"
       - name: Download the gated layout
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: gated-image-layout
           path: ${{ runner.temp }}/gated/image
       - name: Download the candidate release manifest
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-manifest-candidate
           path: ${{ runner.temp }}/release
@@ -195,7 +257,7 @@ jobs:
             echo "- Image (API + Worker): \`$REGISTRY_REPO@$IMAGE_DIGEST\` (tag \`$commit\`)"
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload the release manifest
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-manifest
           path: ${{ runner.temp }}/release/release-manifest.json

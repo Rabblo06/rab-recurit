@@ -368,7 +368,8 @@ environment, and its prerequisites (OD-2) must be in place first.
 **Why (finding F2).**
 
 - The HWS backfill copies `core` rows into the workspace schemas **with the same id**, and `payroll_record` is in the
-  copy set (`hws-backfill.service.ts`).
+  copy set (`hws-backfill.service.ts`, removed in Part C4 with the `hws:backfill` command; the 0.7.0 cutover copies the
+  same set).
 - The statement pointer is keyed on (queue, subject id), and it is deleted by subject id, whichever copy fired.
 - So a terminal update or delete of one copy can delete the pointer that the other copy still needs. This happens with a
   stale `core` copy updated by a mixed-version runtime, and in the backfill's own rollback path, which deletes the

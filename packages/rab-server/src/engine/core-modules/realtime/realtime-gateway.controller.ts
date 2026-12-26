@@ -12,6 +12,7 @@ import { TenantContextService } from '../tenant/tenant-context.service';
 import { RealtimeConnectionRegistryService } from './realtime-connection-registry.service';
 import { RealtimeGatewaySubscriberProvider } from './realtime-gateway-subscriber.provider';
 import { RealtimeEventEnvelope, realtimeUserChannel } from './realtime-envelope';
+import { RealtimeLinkDownError } from './realtime-subscriber';
 import { MobileApplication } from '../auth/guards/mobile-application.decorator';
 
 const DEDUP_WINDOW_SIZE = 200;
@@ -29,6 +30,27 @@ export function realtimeKeepaliveMs(heartbeatMs: number): number {
 
 /** Seconds a client refused by the per-user cap waits before trying again (its other streams are live; no hurry). */
 export const REALTIME_CAP_RETRY_AFTER_SECONDS = 30;
+
+/**
+ * R1: the Retry-After hint on a 503 while this instance's subscriber has no live Redis link. A hint only: the web,
+ * Flutter and iPhone clients treat a 5xx as a drop and use their own jittered 1 s to 30 s backoff.
+ */
+export const REALTIME_LINK_DOWN_RETRY_AFTER_SECONDS = 5;
+
+/**
+ * R3: the Retry-After hint on a 503 while this instance is shutting down (its streams are being drained). A hint only,
+ * like the one above: the request reached a closing instance on a kept-alive connection, and the response closes that
+ * connection, so the client's retry opens a new one to a live instance.
+ */
+export const REALTIME_SHUTDOWN_RETRY_AFTER_SECONDS = 5;
+
+/**
+ * R3: the SSE comment written as the last bytes of a stream the server ends on purpose during shutdown, so a client can
+ * tell a planned close from a failure. A comment line (`: reconnect`) is ignored by every SSE parser, ours included
+ * (web `realtime-client.ts`, Flutter `SseStreamParser`, iPhone `SSEParser` skip lines starting with `:`), so a client
+ * that does not know it behaves exactly as for any other end of stream: it reconnects with its own backoff.
+ */
+export const REALTIME_SHUTDOWN_COMMENT = 'reconnect';
 
 /**
  * Stage 3 — the authenticated real-time gateway. One HTTP GET, kept open (Server-Sent Events),
@@ -49,7 +71,9 @@ export const REALTIME_CAP_RETRY_AFTER_SECONDS = 30;
  *  2. Authenticate — `JwtAuthGuard` (cookie or Bearer, unmodified) populates `request.authContext`,
  *     including a full `AuthSecuritySnapshot` (roles, permissions, account status) built from a
  *     REPEATABLE READ Postgres snapshot — the SAME one every other authenticated route gets.
- *  3. Authorise — `REALTIME_MAX_CONNECTIONS_PER_USER` enforced from the connection registry; a
+ *  3. Authorise — `REALTIME_MAX_CONNECTIONS_PER_INSTANCE`, `REALTIME_MAX_CONNECTIONS_PER_ORGANISATION` and
+ *     `REALTIME_MAX_CONNECTIONS_PER_USER` (review F7: all counted per API instance, the registry is in memory) enforced
+ *     from the connection registry; a
  *     connection beyond the bound is refused outright, never queued. Phase C1b: refused with
  *     429 + `Retry-After` BEFORE the stream opens (the check and the slot reservation are one
  *     synchronous step, re-checked when the stream is subscribed) — never a 200 stream that closes at
@@ -85,6 +109,18 @@ export const REALTIME_CAP_RETRY_AFTER_SECONDS = 30;
  *     therefore stops receiving events within one heartbeat interval, never indefinitely.
  *     Phase C1b: a `: keepalive` comment is written every `realtimeKeepaliveMs()` (≤ 25 s) on its own
  *     timer — bytes only, no state; revalidation stays on the heartbeat above.
+ *  R1. Redis link loss — the subscriber's Redis connection drops (or stops answering its liveness probe): every
+ *     open stream on this instance is completed at once (`RealtimeSubscriber.onceLinkLost`), and a keepalive tick
+ *     on a stream whose link generation has changed completes it instead of writing `: keepalive`, so a keepalive
+ *     never vouches for a dead subscription. While the link is down a new stream is refused with 503 + Retry-After
+ *     before it opens. After recovery each client's reconnect is a brand-new request (step 8): the guard runs again,
+ *     so a session revoked during the outage gets 401, and the clients re-fetch what they may have missed.
+ *  R3. Shutdown — on SIGTERM/SIGINT the HTTP shutdown (`http-first-shutdown.ts`) asks the registry to drain: from that
+ *     moment a new stream is refused with 503 + Retry-After before it opens (re-checked at subscribe time), and the open
+ *     streams end in staggered batches over about 4.5 s (`staggered-stream-close.ts`), each with a final
+ *     `: reconnect` comment, so the clients do not all reconnect (and re-fetch) in the same half second. Until its
+ *     batch comes, a stream stays exactly as it was: events, keepalives and the heartbeat re-check (session, security
+ *     vector, mobile JWT expiry) all keep running, so a draining stream is never held open past any of those.
  *  8. Disconnect/Reconnect — client close, heartbeat failure, or an upstream error all run the SAME
  *     teardown (unsubscribe from Redis, clear the heartbeat timer, remove the registry entry).
  *     Reconnection is just a brand-new request — steps 1-4 run again from scratch, so a stale
@@ -125,10 +161,23 @@ export class RealtimeGatewayController {
       throw new HttpException('Real-time updates are not enabled.', HttpStatus.NO_CONTENT);
     }
 
+    // R1: no live Redis link on this instance, no stream (fail closed): a stream opened now would receive nothing.
+    const realtimeSubscriber = this.gatewaySubscriber.subscriber;
+    if (!realtimeSubscriber.linkUp) throw this.linkUnavailable(request);
+    // R3: this instance is shutting down; a stream opened now would only be closed again within seconds.
+    if (this.registry.draining) throw this.shuttingDown(request);
+
     const ctx = request.authContext;
     const connectionId = randomUUID();
     const maxPerUser = this.env.get('REALTIME_MAX_CONNECTIONS_PER_USER');
+    const maxPerInstance = this.env.get('REALTIME_MAX_CONNECTIONS_PER_INSTANCE');
+    const maxPerOrganisation = Math.min(this.env.get('REALTIME_MAX_CONNECTIONS_PER_ORGANISATION'), maxPerInstance);
+    const organisationId = ctx.organisationId!;
     // C1b: refuse BEFORE any stream exists (an ordinary 429 through the exception filter, headers not yet sent).
+    // Review F7: the instance-wide bound first (it holds whatever any user opens against this process), then one
+    // organisation's share of it (one tenant can never take the whole pool), then the user's own fan-out.
+    if (this.registry.size >= maxPerInstance) throw this.instanceCapExceeded(request, maxPerInstance);
+    if (this.registry.countForOrganisation(organisationId) >= maxPerOrganisation) throw this.organisationCapExceeded(request, maxPerOrganisation);
     if (this.registry.countForUser(ctx.userId) >= maxPerUser) throw this.capExceeded(request, ctx.userId, maxPerUser);
 
     // Captured once, at connect time, from the SAME request the guard already authenticated —
@@ -158,6 +207,7 @@ export class RealtimeGatewayController {
       let heartbeatTimer: NodeJS.Timeout | undefined;
       let keepaliveTimer: NodeJS.Timeout | undefined;
       let channelHandler: ((envelope: RealtimeEventEnvelope) => void) | undefined;
+      let stopWatchingLink: (() => void) | undefined;
       let closed = false;
       const seenEventIds: string[] = [];
       const seenEventIdSet = new Set<string>();
@@ -167,6 +217,7 @@ export class RealtimeGatewayController {
         closed = true;
         if (heartbeatTimer) clearInterval(heartbeatTimer);
         if (keepaliveTimer) clearInterval(keepaliveTimer);
+        stopWatchingLink?.();
         if (channelHandler) {
           const channel = realtimeUserChannel(this.env.get('NODE_ENV'), ctx.userId);
           this.gatewaySubscriber.subscriber.unsubscribe(channel, channelHandler).catch((error) => {
@@ -179,6 +230,24 @@ export class RealtimeGatewayController {
       // Re-checked and reserved in ONE synchronous step at subscribe time: two requests that both passed the handler's
       // check in the same tick cannot both take the last slot. Nest has not committed the SSE headers yet (it does so
       // on the next macrotask), so this error still reaches the exception filter as a real 429.
+      // R1: the link may have dropped between the handler's check and this subscription: a 503 the same way.
+      if (!realtimeSubscriber.linkUp) {
+        subscriber.error(this.linkUnavailable(request));
+        return teardown;
+      }
+      // R3: the drain may have started between the handler's check and this subscription.
+      if (this.registry.draining) {
+        subscriber.error(this.shuttingDown(request));
+        return teardown;
+      }
+      if (this.registry.size >= maxPerInstance) {
+        subscriber.error(this.instanceCapExceeded(request, maxPerInstance));
+        return teardown;
+      }
+      if (this.registry.countForOrganisation(organisationId) >= maxPerOrganisation) {
+        subscriber.error(this.organisationCapExceeded(request, maxPerOrganisation));
+        return teardown;
+      }
       if (this.registry.countForUser(ctx.userId) >= maxPerUser) {
         subscriber.error(this.capExceeded(request, ctx.userId, maxPerUser));
         return teardown;
@@ -193,6 +262,20 @@ export class RealtimeGatewayController {
         connectedAt: new Date(),
         lastHeartbeatAt: new Date(),
         securityVector: null,
+      }, () => {
+        // R3: the shutdown drain's planned close. The comment is written before the end of the stream (Nest writes
+        // messages in order and ends the response only after the last one), then the usual teardown runs.
+        if (closed) return;
+        subscriber.next({ comment: REALTIME_SHUTDOWN_COMMENT });
+        subscriber.complete();
+      });
+
+      // R1: every stream is bound to the link generation it opened on. A loss completes it at once (the client
+      // reconnects through the guard and resyncs); nothing of this stream is ever re-attached after recovery.
+      const linkGeneration = realtimeSubscriber.linkGeneration;
+      const linkIsStillOurs = (): boolean => realtimeSubscriber.linkUp && realtimeSubscriber.linkGeneration === linkGeneration;
+      stopWatchingLink = realtimeSubscriber.onceLinkLost(() => {
+        if (!closed) subscriber.complete();
       });
 
       void (async () => {
@@ -212,12 +295,22 @@ export class RealtimeGatewayController {
           if (seenEventIds.length > DEDUP_WINDOW_SIZE) seenEventIdSet.delete(seenEventIds.shift()!);
           subscriber.next({ data: envelope, id: envelope.eventId, type: envelope.type });
         };
-        await this.gatewaySubscriber.subscriber.subscribe(channel, channelHandler);
+        await realtimeSubscriber.subscribe(channel, channelHandler);
         if (closed) return;
+        if (!linkIsStillOurs()) {
+          subscriber.complete();
+          return;
+        }
         // C1b: the first bytes on the wire once the subscription is live, then a keepalive comment on its own timer.
         subscriber.next({ comment: 'connected' });
         keepaliveTimer = setInterval(() => {
-          if (!closed) subscriber.next({ comment: 'keepalive' });
+          if (closed) return;
+          // R1: a keepalive is only written while the subscription it stands for is alive.
+          if (!linkIsStillOurs()) {
+            subscriber.complete();
+            return;
+          }
+          subscriber.next({ comment: 'keepalive' });
         }, realtimeKeepaliveMs(this.env.get('REALTIME_HEARTBEAT_INTERVAL_MS')));
 
         const heartbeatMs = this.env.get('REALTIME_HEARTBEAT_INTERVAL_MS');
@@ -256,12 +349,56 @@ export class RealtimeGatewayController {
           });
         }, heartbeatMs);
       })().catch((error) => {
-        this.logger.error(`connection setup failed for ${connectionId}, closing: ${(error as Error).message}`, error as Error);
+        // R1: the link dropped during setup; RealtimeSubscriber has already logged the loss once for every stream.
+        if (!(error instanceof RealtimeLinkDownError)) {
+          this.logger.error(`connection setup failed for ${connectionId}, closing: ${(error as Error).message}`, error as Error);
+        }
         if (!closed) subscriber.complete();
       });
 
       return teardown;
     });
+  }
+
+  /**
+   * R1: this instance's subscriber has no live Redis link. 503 + Retry-After before any stream opens; not logged per
+   * request (a reconnecting fleet would flood the log), the subscriber logs the loss and the recovery once each.
+   */
+  private linkUnavailable(request: AuthenticatedRequest): HttpException {
+    (request as unknown as { res?: { setHeader(name: string, value: string): void } }).res?.setHeader('Retry-After', String(REALTIME_LINK_DOWN_RETRY_AFTER_SECONDS));
+    return new HttpException(
+      { statusCode: HttpStatus.SERVICE_UNAVAILABLE, code: 'REALTIME_UNAVAILABLE', message: 'Live updates are temporarily unavailable. They will reconnect shortly.' },
+      HttpStatus.SERVICE_UNAVAILABLE,
+    );
+  }
+
+  /** R3: this instance is draining its streams for a shutdown. Not logged per request: the drain logs once. */
+  private shuttingDown(request: AuthenticatedRequest): HttpException {
+    (request as unknown as { res?: { setHeader(name: string, value: string): void } }).res?.setHeader('Retry-After', String(REALTIME_SHUTDOWN_RETRY_AFTER_SECONDS));
+    return new HttpException(
+      { statusCode: HttpStatus.SERVICE_UNAVAILABLE, code: 'REALTIME_SHUTTING_DOWN', message: 'Live updates are moving to another server. They will reconnect shortly.' },
+      HttpStatus.SERVICE_UNAVAILABLE,
+    );
+  }
+
+  /** Review F7: this API instance already holds REALTIME_MAX_CONNECTIONS_PER_INSTANCE streams. Same 429 + Retry-After contract as the per-user cap. */
+  private instanceCapExceeded(request: AuthenticatedRequest, maxPerInstance: number): HttpException {
+    this.logger.warn(`connection refused: this instance already holds REALTIME_MAX_CONNECTIONS_PER_INSTANCE (${maxPerInstance}) streams`);
+    (request as unknown as { res?: { setHeader(name: string, value: string): void } }).res?.setHeader('Retry-After', String(REALTIME_CAP_RETRY_AFTER_SECONDS));
+    return new HttpException(
+      { statusCode: HttpStatus.TOO_MANY_REQUESTS, code: 'REALTIME_INSTANCE_LIMIT', message: 'Live updates are busy. They will reconnect shortly.' },
+      HttpStatus.TOO_MANY_REQUESTS,
+    );
+  }
+
+  /** Review F7: this organisation already holds its share of this instance's streams. Same 429 + Retry-After contract. */
+  private organisationCapExceeded(request: AuthenticatedRequest, maxPerOrganisation: number): HttpException {
+    this.logger.warn(`connection refused: this organisation already holds REALTIME_MAX_CONNECTIONS_PER_ORGANISATION (${maxPerOrganisation}) streams on this instance`);
+    (request as unknown as { res?: { setHeader(name: string, value: string): void } }).res?.setHeader('Retry-After', String(REALTIME_CAP_RETRY_AFTER_SECONDS));
+    return new HttpException(
+      { statusCode: HttpStatus.TOO_MANY_REQUESTS, code: 'REALTIME_ORGANISATION_LIMIT', message: 'Live updates are busy. They will reconnect shortly.' },
+      HttpStatus.TOO_MANY_REQUESTS,
+    );
   }
 
   private capExceeded(request: AuthenticatedRequest, userId: string, maxPerUser: number): HttpException {
@@ -297,6 +434,8 @@ function vectorsEqual(a: SecurityVersionVector, b: SecurityVersionVector): boole
     a.platformAdminVersion === b.platformAdminVersion &&
     a.organisationVersion === b.organisationVersion &&
     // SC-03: an override grant/revoke changes the effective permissions this connection was admitted with.
-    a.permissionOverrideFingerprint === b.permissionOverrideFingerprint
+    a.permissionOverrideFingerprint === b.permissionOverrideFingerprint &&
+    // §76a: a key added to or removed from a role-wide category changes a CEO's effective permissions.
+    a.roleWideCatalogueFingerprint === b.roleWideCatalogueFingerprint
   );
 }

@@ -10,7 +10,22 @@ import {
   stepsForVersion,
 } from './upgrade-sequence';
 import { upgradeStateOf } from './upgrade-status.service';
-import { assertOnlyTargetSchema, cursorHasCompleted, increasedCounters, metadataWriteProblems, pendingWorkspaceSteps, WorkspaceCommandRunner, WorkspaceRunFault, structureLevels, WorkspaceStepRefused, workspaceSchemaOf } from './workspace-command-runner';
+import {
+  assertOnlyTargetSchema,
+  concurrentIndexDefinition,
+  CONCURRENT_INDEX_STATE_SQL,
+  cursorHasCompleted,
+  increasedCounters,
+  metadataWriteProblems,
+  OUTSIDE_TRANSACTION_SQL,
+  pendingWorkspaceSteps,
+  WorkspaceCommandRunner,
+  WorkspaceRunFault,
+  structureLevels,
+  WorkspaceStepRefused,
+  workspaceSchemaOf,
+} from './workspace-command-runner';
+import { WORKSPACE_SCAN_INDEXES, WORKSPACE_SCAN_INDEXES_COMMAND } from './upgrade-commands/0-8/workspace-scan-indexes';
 import { LATEST_WORKSPACE_MODULE_VERSION, MIN_COMPATIBLE_WORKSPACE_MODULE_VERSION, WORKSPACE_SCHEMA_MODULES } from '../../../database/typeorm/workspace-schema/workspace-schema-modules';
 import { KNOWN_RAB_SETTINGS } from './workspace-step-checks-sql';
 import { parseProvisionFunctionSource } from '../../../database/typeorm/workspace-schema/provision-function-versions';
@@ -30,7 +45,7 @@ const wsc = (name: string, timestamp: number, extra: Partial<WorkspaceUpgradeCom
 });
 
 const INSTANCE = { '0-7': [inst('InstA', 1786721480000)] };
-const WORKSPACE = { '0-7': [wsc('WsB', 1786721490100), wsc('WsA', 1786721490000)], '0-8': [wsc('WsC', 1786721590000)] };
+const WORKSPACE = { '0-7': [wsc('WsB', 1786721490100), wsc('WsA', 1786721490000)], '0-8': [wsc('WsC', 1786721600000)] };
 const VERSIONS = ['0.5.0', '0.6.0', '0.7.0', '0.8.0'];
 
 describe('Part D: workspace upgrade commands in the sequence (Twenty upgrade-sequence-reader.service.ts:39-60)', () => {
@@ -57,8 +72,36 @@ describe('Part D: workspace upgrade commands in the sequence (Twenty upgrade-seq
     expect(lastInstanceStepOfVersion('0.6.0')).toBe('0.6.0_TypeOrmMigrations');
   });
 
-  it('the level-21 and level-22 commands declare a v2 fingerprint for every supported PostgreSQL major (16, 17, 18)', () => {
-    for (const command of WORKSPACE_UPGRADE_COMMANDS['0-6'].filter((c) => c.structure)) {
+  it('0.7.0 has three workspace commands (level 23, C3 Q3 DRAFT; level 24, #205 DRAFT; level 25, attendance scope DRAFT), after the instance command of the release (the HWS cutover)', () => {
+    expect(WORKSPACE_UPGRADE_COMMANDS['0-7'].map((c) => [c.name, c.timestamp, c.structure?.level, c.structure?.mayDrop === true, Boolean(c.precheck)])).toEqual([
+      ['ValidateStaffProfileWorkspaceRequired', 1786721595000, 23, false, false],
+      ['ShiftTeamSelectMultiRole', 1786721600000, 24, false, false],
+      ['AttendanceStaffScope', 1786722120000, 25, false, false],
+      ['AttendanceCorrectionInsertOnly', 1786722130000, 26, true, false],
+      ['PayrollRunTransitionGuard', 1786723510000, 27, false, false],
+    ]);
+    expect(lastInstanceStepOfVersion('0.7.0')).toBe('0.7.0_HwsCutover_1786721540100');
+    expect(lastStepOfVersion('0.7.0')).toBe('0.7.0_PayrollRunTransitionGuard_1786723510000');
+  });
+
+  it('0.8.0 has five workspace commands (level 28, M4 §13 PR 2 DRAFT: attendance breaks and sync receipts; then the current standard-object sync, data only; then level 29, ATT-REF-01: the staff write guard; then level 30, #334 L4: the worker-only venue_manager_staff read; then level 31, the speed sweep SW-4/5/6: three partial indexes) and two organisation instance commands (§75: the staff-document grants; §76a: the CEO role-wide categories)', () => {
+    expect(WORKSPACE_UPGRADE_COMMANDS['0-8'].map((c) => [c.name, c.timestamp, c.structure?.level, c.structure?.mayDrop === true, Boolean(c.precheck), c.writesWorkspaceMetadata])).toEqual([
+      ['AttendanceBreaksReceipts', 1786723530000, 28, false, false, undefined],
+      ['SyncStandardObjects', 1786723550000, undefined, false, false, true],
+      ['StaffWriteGuard', 1786723620000, 29, false, false, undefined],
+      ['VenueManagerStaffWorkerScan', 1786724010000, 30, false, false, undefined],
+      ['WorkspaceScanIndexes', 1786724360000, 31, false, false, undefined],
+    ]);
+    expect(UPGRADE_COMMANDS['0-8'].map((c) => [c.name, c.timestamp, (c as { kind?: string }).kind])).toEqual([
+      ['StaffDocumentPermissionsBackfill', 1786724200000, 'organisation'],
+      ['FlagCeoRoleWideCategories', 1786724260000, 'organisation'],
+    ]);
+    expect(lastInstanceStepOfVersion('0.8.0')).toBe('0.8.0_FlagCeoRoleWideCategories_1786724260000');
+    expect(lastStepOfVersion('0.8.0')).toBe('0.8.0_WorkspaceScanIndexes_1786724360000');
+  });
+
+  it('the level-21 to level-25 commands declare a v2 fingerprint for every supported PostgreSQL major (16, 17, 18)', () => {
+    for (const command of [...WORKSPACE_UPGRADE_COMMANDS['0-6'], ...WORKSPACE_UPGRADE_COMMANDS['0-7']].filter((c) => c.structure)) {
       const fps = command.structure!.fingerprints;
       expect(Object.keys(fps).sort()).toEqual(['16', '17', '18']);
       for (const v of Object.values(fps)) expect(v).toMatch(/^[0-9a-f]{64}$/);
@@ -113,9 +156,9 @@ describe('Part D: pending commands from the cursor (Twenty getPendingWorkspaceCo
     expect(names(pendingWorkspaceSteps(seq, '0.8.0', { name: '0.7.0_WsA_1786721490000', status: 'failed' }))).toEqual([
       '0.7.0_WsA_1786721490000',
       '0.7.0_WsB_1786721490100',
-      '0.8.0_WsC_1786721590000',
+      '0.8.0_WsC_1786721600000',
     ]);
-    expect(names(pendingWorkspaceSteps(seq, '0.8.0', { name: '0.7.0_WsB_1786721490100', status: 'completed' }))).toEqual(['0.8.0_WsC_1786721590000']);
+    expect(names(pendingWorkspaceSteps(seq, '0.8.0', { name: '0.7.0_WsB_1786721490100', status: 'completed' }))).toEqual(['0.8.0_WsC_1786721600000']);
   });
 
   it('a cursor this code does not know returns null (refused or rollback, decided by the runner)', () => {
@@ -169,7 +212,7 @@ describe('Part D (review M3): the code structure level drives the gates', () => 
 
   it('20 with no structural command; 21, 22 with probes; a gap is refused', () => {
     expect(codeWorkspaceStructureLevel({})).toBe(20);
-    expect(codeWorkspaceStructureLevel()).toBe(22);
+    expect(codeWorkspaceStructureLevel()).toBe(31);
     const reg = { '0-7': [probe(21, { provisionFunctionLiteral: 'db:provision_workspace@Probe1799999999991' })], '0-8': [probe(22)] };
     expect(codeWorkspaceStructureLevel(reg)).toBe(22);
     expect(structuralCommandsThrough(21, reg).map((s) => s.structure.level)).toEqual([21]);
@@ -208,7 +251,22 @@ const APPROVED_COMMAND_MODULES = [
   'engine/metadata/standard-objects/standard-universal-identifier.ts',
   'engine/metadata/standard-objects/standard-object-definition.ts',
   'database/typeorm/workspace-schema/standard-objects/standard-object-definitions.ts',
+  // Lead ruling on #353 item C (a): 0.6.0's frozen definitions (type imports and workspace-tables only).
+  'database/typeorm/workspace-schema/standard-objects/standard-object-definitions-0-6.ts',
   'database/typeorm/workspace-schema/workspace-tables.ts',
+  // Review A-2: the canonical workspace schema name and the cutover lock statement (import-free).
+  'engine/core-modules/tenant/workspace-schema-name.ts',
+  // Review decision 51 (release gate): the payslip own-pay WITH CHECK builders (import-free), shared by the core migration
+  // PayslipOwnPayRls1786723000000 and the level-27 workspace command, so both copies get the same predicate text.
+  'database/typeorm/workspace-schema/payslip-own-pay-rls-sql.ts',
+  // Decision 106: #368's staff punch guard statements (import-free), shared by the core migrations
+  // AttendanceStaffPunchGuard1786723220000 / AttendanceStaffPunchGuardOffline1786723540000 and the level-28 workspace command
+  // (its trigger on every workspace attendance).
+  'engine/core-modules/upgrade/upgrade-commands/0-7/attendance-staff-punch-guard.ts',
+  // §75 / §76a: Agent 4's per-organisation command declaration (organisationCommand, OrganisationStepRefused; type imports only).
+  'engine/core-modules/upgrade/upgrade-commands/organisation-upgrade-command.ts',
+  // §75: the reusable system-role grant step on it; it reaches the database only through the query the organisation runner hands it.
+  'engine/core-modules/upgrade/upgrade-commands/system-role-grants.ts',
 ];
 const approved = (fromFile: string, spec: string) =>
   APPROVED_COMMAND_MODULES.includes(relative(SRC_ROOT, resolve(dirname(fromFile), `${spec}.ts`)).replace(/\\/g, '/'));
@@ -281,10 +339,35 @@ describe('Part D (review Info / N4): source guard on upgrade-commands/**', () =>
 
 describe('Part D (review N4): a structural command cannot land unreviewed', () => {
   /** Raise ONLY together with a review of MIN_COMPATIBLE_WORKSPACE_MODULE_VERSION (D-RUNNER.md §5.3 step 4). */
-  // 21 since StaffProfileMemberSelect (0b), 22 since DropWorkspaceCoreForeignKeys (0a, DRAFT). Reviewed floor: 20 — this code
-  // reads nothing level 21 or 22 creates (a member policy that fails closed when absent; dropped constraints), and a workspace
+  // 21 since StaffProfileMemberSelect (0b), 22 since DropWorkspaceCoreForeignKeys (0a), 23 since
+  // ValidateStaffProfileWorkspaceRequired (C3 Q3, DRAFT), 24 since ShiftTeamSelectMultiRole (#205, DRAFT), 25 since
+  // AttendanceStaffScope (M4 §11 LOW, DRAFT). Reviewed floor: 20 — this code reads nothing level 21-25 creates (a member policy
+  // that fails closed when absent; dropped constraints; a CHECK that is enforced on every write either way; below 24 the
+  // shift-team policy still matches single-role staff and shows a multi-role caller only their own row, fail closed; below 25
+  // attendance keeps its tenant-only policy, so staff isolation there is the service layer alone, as before), and a workspace
   // below the code level is BLOCKED by the runner (review P1). The pair is pinned explicitly, never derived.
-  const REVIEWED_STRUCTURE_LEVEL = 22;
+  // 26 since AttendanceCorrectionInsertOnly (S11, DRAFT: a narrower grant, triggers and a RESTRICT key; below 26 a correction
+  // stays updatable / cascade-deletable by the runtime in that workspace, as before; this code writes none of that).
+  // 27 since PayrollRunTransitionGuard (review C-1: one BEFORE UPDATE row trigger on payroll_run; below 27 the workspace copy
+  // accepts any status change the CHECK allows, the service's assertTransition is then the only layer; this code reads
+  // nothing it creates). The floor stays 20; once the HWS cutover is active the resolver refuses a workspace below 27
+  // ('upgrading', review C-1a). AttendanceBreaksReceipts is 0.8.0 content (lead decision (e)).
+  // 28 since AttendanceBreaksReceipts (release 0.8.0, M4 §13 PR 2, DRAFT: two new tables; below 28 the tables do not exist, so a
+  // break / receipt query fails with 42P01 (never another workspace's rows), and UserDeletionService treats such a schema as
+  // unverifiable and soft-deletes; this code writes neither table yet).
+  // 29 since StaffWriteGuard (release 0.8.0, ATT-REF-01, NEW SQL: one BEFORE INSERT OR UPDATE OR DELETE row trigger on each of
+  // shift_assignment, shift, venue and shift_report; below 29 a staff session's direct write to those copies is bounded by
+  // tenant RLS alone, as before, the service is then the only layer; this code reads nothing it creates). The floor stays 20;
+  // with the HWS cutover active the resolver serves a workspace only at this code's level (review C-1a), so a level-28
+  // workspace is not served until the runner moves it to 29.
+  // 30 since VenueManagerStaffWorkerScan (release 0.8.0, #334 L4, owner-approved SQL §72: one worker-only SELECT policy on
+  // venue_manager_staff; below 30 the replacement-staff Worker reads no team pool in that workspace, so a Venue-Manager-created
+  // shift gets the shift owner's own staff only, the behaviour before: fail closed). A level-29 workspace is not served until
+  // the runner moves it to 30.
+  // 31 since WorkspaceScanIndexes (release 0.8.0, backend speed sweep SW-4/5/6, owner-approved with corrections 2026-12-18:
+  // three partial indexes on shift and job_offer, built CONCURRENTLY by the runner; below 31 every query returns the same rows,
+  // only slower: this code reads nothing an index creates). A level-30 workspace is not served until the runner moves it to 31.
+  const REVIEWED_STRUCTURE_LEVEL = 31;
   const REVIEWED_ROUTING_FLOOR = 20;
   it('the code structure level and the routing floor equal their reviewed values', () => {
     expect(codeWorkspaceStructureLevel()).toBe(REVIEWED_STRUCTURE_LEVEL);
@@ -336,9 +419,9 @@ describe('Part D (review M1): write counters are compared as a delta', () => {
 });
 
 describe('#166 F2: only data steps may write metadata', () => {
-  it('the flagged commands across every release are exactly [SyncStandardObjects]', () => {
-    const flagged = Object.values(WORKSPACE_UPGRADE_COMMANDS).flat().filter((c) => c.writesWorkspaceMetadata).map((c) => c.name);
-    expect(flagged).toEqual(['SyncStandardObjects']);
+  it('the flagged commands across every release are exactly the SyncStandardObjects of 0.6.0 and 0.8.0', () => {
+    const flagged = Object.values(WORKSPACE_UPGRADE_COMMANDS).flat().filter((c) => c.writesWorkspaceMetadata).map((c) => `${c.name}_${c.timestamp}`);
+    expect(flagged).toEqual(['SyncStandardObjects_1786721900000', 'SyncStandardObjects_1786723550000']);
     expect(Object.values(WORKSPACE_UPGRADE_COMMANDS).flat().filter((c) => c.writesWorkspaceMetadata && c.structure)).toEqual([]);
   });
   it('a command declaring both a structure level and writesWorkspaceMetadata is refused before any statement', async () => {
@@ -422,5 +505,117 @@ describe('Part D test hooks cannot be enabled in a production build (review)', (
       if (/process\.env\.[A-Z_]*(TEST_WORKSPACE|WORKSPACE_REGISTRY)/.test(src)) offenders.push(`${rel}: env`);
     }
     expect(offenders).toEqual([]);
+  });
+});
+
+describe('SW-4/5/6: concurrent workspace indexes (pure parts and refusals; no database)', () => {
+  const W = 'workspace_' + 'a'.repeat(32);
+  const OTHER = 'workspace_' + 'b'.repeat(32);
+  const ix = (over: Partial<{ name: string; table: string; definition: string }> = {}) => ({ name: 'shift_live_ends_idx', table: 'shift', definition: 'ON {schema}.shift USING btree (ends_at)', ...over });
+
+  it('renders a declared definition for its own schema only', () => {
+    expect(concurrentIndexDefinition(ix(), W)).toBe(`ON ${W}.shift USING btree (ends_at)`);
+    for (const i of WORKSPACE_SCAN_INDEXES) expect(concurrentIndexDefinition(i, W)).toMatch(new RegExp(`^ON ${W}\\.${i.table} USING btree \\(`));
+  });
+
+  it.each([
+    ['another workspace schema in the definition', ix({ definition: `ON {schema}.shift USING btree (ends_at) WHERE (id IN (SELECT id FROM ${OTHER}.shift))` })],
+    ['a statement separator', ix({ definition: 'ON {schema}.shift USING btree (ends_at); DROP TABLE {schema}.shift' })],
+    ['a dollar quote', ix({ definition: 'ON {schema}.shift USING btree (ends_at) WHERE ($x$a$x$ = status)' })],
+    ['a comment', ix({ definition: 'ON {schema}.shift USING btree (ends_at) -- x' })],
+    ['UNIQUE', ix({ definition: 'ON {schema}.shift USING btree (ends_at) WHERE unique' })],
+    ['{schema} twice', ix({ definition: 'ON {schema}.shift USING btree (ends_at) WHERE ({schema}.f())' })],
+    ['another table than declared', ix({ definition: 'ON {schema}.job_offer USING btree (created_by)' })],
+    ['a quoted or upper-case name', ix({ name: 'Shift"x' })],
+  ])('refuses %s (CONCURRENT_INDEX_DECLARATION or FOREIGN_SCHEMA_NAME), before any statement', (_why, bad) => {
+    let error: unknown;
+    try {
+      concurrentIndexDefinition(bad, W);
+    } catch (e) {
+      error = e;
+    }
+    expect(error).toBeInstanceOf(WorkspaceStepRefused);
+    expect(['CONCURRENT_INDEX_DECLARATION', 'FOREIGN_SCHEMA_NAME']).toContain((error as WorkspaceStepRefused).errorClass);
+  });
+
+  it('refuses a non-workspace schema', () => {
+    expect(() => concurrentIndexDefinition(ix(), 'core')).toThrow(WorkspaceStepRefused);
+  });
+
+  const build = (command: WorkspaceUpgradeCommand, moduleVersion: number, answers: (sql: string) => unknown[]) => {
+    const runner = new WorkspaceCommandRunner({ codeVersion: '0.8.0', versions: ['0.7.0'], force: false, adopt: false, log: () => undefined });
+    const query = jest.fn(async (sql: string) => answers(sql));
+    const run = (runner as unknown as { buildConcurrentIndexes: (...a: unknown[]) => Promise<void> }).buildConcurrentIndexes(
+      { upgradeSession: true, query },
+      { workspaceId: '00000000-0000-4000-8000-000000000001', organisationId: 'o', schemaName: W, moduleVersion },
+      '0.8.0_X_1786724360001',
+      command,
+    );
+    return { run, query };
+  };
+
+  it('a data step (no structure level) declaring concurrent indexes is refused before any statement', async () => {
+    const { run, query } = build(wsc('X', 1786724360001, { sql: () => 'SELECT 1', concurrentIndexes: [ix()] }), 30, () => []);
+    await expect(run).rejects.toMatchObject({ errorClass: 'CONCURRENT_INDEX_IN_DATA_STEP' });
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it('nothing runs when the workspace is not exactly one level below (already built, or the step refuses LEVEL_MISMATCH)', async () => {
+    for (const mv of [31, 32, 29]) {
+      const { run, query } = build(WORKSPACE_SCAN_INDEXES_COMMAND, mv, () => []);
+      await expect(run).resolves.toBeUndefined();
+      expect(query).not.toHaveBeenCalled();
+    }
+  });
+
+  it('refused inside a transaction: the probe answers "inside" and no BEGIN, SET ROLE or CREATE follows', async () => {
+    const { run, query } = build(WORKSPACE_SCAN_INDEXES_COMMAND, 30, (sql) => (sql === OUTSIDE_TRANSACTION_SQL ? [{ outside: false }] : []));
+    await expect(run).rejects.toMatchObject({ errorClass: 'CONCURRENT_INDEX_IN_TRANSACTION' });
+    expect(query.mock.calls.map((c) => c[0])).toEqual([OUTSIDE_TRANSACTION_SQL]);
+  });
+
+  it("PostgreSQL's own refusal inside a transaction block (25001) is a step refusal too, and the session is put back", async () => {
+    const calls: string[] = [];
+    const { run } = build(WORKSPACE_SCAN_INDEXES_COMMAND, 30, (sql) => {
+      calls.push(sql);
+      if (sql === OUTSIDE_TRANSACTION_SQL) return [{ outside: true }];
+      if (/FROM core\.workspace_schema_registry WHERE workspace_id = \$1 FOR UPDATE/.test(sql)) return [{ status: 'READY', schema_name: W, module_version: 30 }];
+      if (/AS allowed/.test(sql)) return [{ allowed: false, can_set: true }];
+      if (/current_setting\('search_path'\) AS search_path/.test(sql)) return [{ search_path: '"$user", public', lock_timeout: '5s' }];
+      if (sql === CONCURRENT_INDEX_STATE_SQL) return [{ present: false, is_index_on_table: false, valid: false, ready: false, def: null, owner: null }];
+      if (/^CREATE INDEX CONCURRENTLY/.test(sql)) throw Object.assign(new Error('CREATE INDEX CONCURRENTLY cannot run inside a transaction block'), { code: '25001' });
+      return [];
+    });
+    await expect(run).rejects.toMatchObject({ errorClass: 'CONCURRENT_INDEX_IN_TRANSACTION' });
+    expect(calls).toContain(`SELECT pg_catalog.set_config('role', 'none', false)`);
+    expect(calls[calls.length - 1]).toMatch(/set_config\('search_path', \$1, false\), pg_catalog.set_config\('lock_timeout', \$2, false\)/);
+  });
+
+  it('a session that cannot be put back after the builds stops the run (WorkspaceRunFault), never a clean step', async () => {
+    const { run } = build(WORKSPACE_SCAN_INDEXES_COMMAND, 30, (sql) => {
+      if (sql === OUTSIDE_TRANSACTION_SQL) return [{ outside: true }];
+      if (/FOR UPDATE/.test(sql)) return [{ status: 'READY', schema_name: W, module_version: 30 }];
+      if (/AS allowed/.test(sql)) return [{ allowed: false, can_set: true }];
+      if (/AS search_path/.test(sql)) return [{ search_path: 'x', lock_timeout: '0' }];
+      if (sql === CONCURRENT_INDEX_STATE_SQL) return [{ present: true, is_index_on_table: true, valid: true, ready: true, def: `CREATE INDEX shift_live_ends_idx ${concurrentIndexDefinition(WORKSPACE_SCAN_INDEXES[0]!, W)}`, owner: 'crewflow' }];
+      if (/set_config\('search_path', \$1, false\)/.test(sql)) throw new Error('connection lost');
+      return [];
+    });
+    await expect(run).rejects.toBeInstanceOf(WorkspaceRunFault);
+  });
+
+  it('a relation of that name that is not an index on the declared table is refused, never dropped', async () => {
+    const calls: string[] = [];
+    const { run } = build(WORKSPACE_SCAN_INDEXES_COMMAND, 30, (sql) => {
+      calls.push(sql);
+      if (sql === OUTSIDE_TRANSACTION_SQL) return [{ outside: true }];
+      if (/FOR UPDATE/.test(sql)) return [{ status: 'READY', schema_name: W, module_version: 30 }];
+      if (/AS allowed/.test(sql)) return [{ allowed: true, can_set: true }];
+      if (/AS search_path/.test(sql)) return [{ search_path: 'x', lock_timeout: '0' }];
+      if (sql === CONCURRENT_INDEX_STATE_SQL) return [{ present: true, is_index_on_table: false, valid: false, ready: false, def: null, owner: 'crewflow' }];
+      return [];
+    });
+    await expect(run).rejects.toMatchObject({ errorClass: 'CONCURRENT_INDEX_NAME_TAKEN' });
+    expect(calls.filter((c) => /DROP|CREATE INDEX/.test(c))).toEqual([]);
   });
 });

@@ -550,7 +550,7 @@ describeIfDb('worker event idempotency (integration)', () => {
   });
 
   describe('no-show — the ledger adds real cross-replica protection this job never had before', () => {
-    it('FIVE concurrent worker cycles for the same overdue assignment flip to NO_SHOW exactly once, with exactly one notification and one audit row', async () => {
+    it('FIVE concurrent worker cycles for the same overdue assignment flag the no-show exactly once (seat stays CONFIRMED, BUG-004), with exactly one notification and one audit row', async () => {
       const fx = await seedOrgFixture('noshowconcurrent');
       const startsAt = new Date(Date.now() - 45 * 60 * 1000); // started 45 minutes ago — past the 30-minute grace period
       const { assignmentId } = await seedConfirmedAssignment(fx, startsAt, new Date(startsAt.getTime() + 8 * 3600 * 1000));
@@ -573,7 +573,7 @@ describeIfDb('worker event idempotency (integration)', () => {
       const assignment = await withContext({ organisationId: fx.organisationId, workspaceId: fx.workspaceId, userId: fx.managerUserId }, (m) =>
         m.findOneByOrFail(ShiftAssignment, { id: assignmentId }),
       );
-      expect(assignment.status).toBe(ShiftAssignmentStatus.NO_SHOW);
+      expect(assignment.status).toBe(ShiftAssignmentStatus.CONFIRMED); // BUG-004 (W4 (a)): a flag, not a status change
 
       const notifications = await withContext({ organisationId: fx.organisationId, workspaceId: fx.workspaceId, userId: fx.managerUserId }, (m) =>
         m.find(Notification, { where: { relatedEntityType: 'shift_assignment', relatedEntityId: assignmentId, type: NotificationType.SHIFT_ASSIGNMENT_NO_SHOW } }),
@@ -623,7 +623,7 @@ describeIfDb('worker event idempotency (integration)', () => {
       expect(auditRow[0]!.metadata.managerResolutionSource).toBe('assigned_by');
     });
 
-    it('both notification channels disabled: the assignment still flips to NO_SHOW exactly once and the worker_event still completes', async () => {
+    it('both notification channels disabled: the no-show is still flagged exactly once (worker_event completes) and the seat stays CONFIRMED', async () => {
       const fx = await seedOrgFixture('noshowbothoff');
       const startsAt = new Date(Date.now() - 45 * 60 * 1000);
       const { assignmentId } = await seedConfirmedAssignment(fx, startsAt, new Date(startsAt.getTime() + 8 * 3600 * 1000));
@@ -642,7 +642,7 @@ describeIfDb('worker event idempotency (integration)', () => {
       const assignmentAfterSecond = await withContext({ organisationId: fx.organisationId, workspaceId: fx.workspaceId, userId: fx.managerUserId }, (m) =>
         m.findOneByOrFail(ShiftAssignment, { id: assignmentId }),
       );
-      expect(assignmentAfterSecond.status).toBe(ShiftAssignmentStatus.NO_SHOW); // still exactly the one flip — status transition itself excludes reprocessing
+      expect(assignmentAfterSecond.status).toBe(ShiftAssignmentStatus.CONFIRMED); // BUG-004: never flipped; the no-show ledger (not the status) excludes reprocessing
     });
 
     // VENUE MANAGER PER-STAFF ASSIGNMENT-TIME VERIFICATION — case 3: no-show
@@ -677,8 +677,8 @@ describeIfDb('worker event idempotency (integration)', () => {
       await withContext(ctx, (m) => m.update(ShiftAssignment, assignmentId, { period: toTstzRange(new Date(Date.now() - 45 * 60 * 1000), parentEnd) }));
       await runShiftMonitorCycle(adminDataSource, tenantContext, notificationService, auditService, 0);
       expect((await workerEventStatus(fx, `no-show:${assignmentId}`))?.status).toBe('completed');
-      const flipped = await withContext(ctx, (m) => m.findOneByOrFail(ShiftAssignment, { id: assignmentId }));
-      expect(flipped.status).toBe(ShiftAssignmentStatus.NO_SHOW);
+      const flagged = await withContext(ctx, (m) => m.findOneByOrFail(ShiftAssignment, { id: assignmentId }));
+      expect(flagged.status).toBe(ShiftAssignmentStatus.CONFIRMED); // BUG-004: flagged via the ledger, seat stays confirmed
     });
   });
 
@@ -720,6 +720,48 @@ describeIfDb('worker event idempotency (integration)', () => {
       const result = await withContext(ctx,m=>m.findOneByOrFail(Attendance,{id:attendance.id}));
       expect(result.status).toBe(AttendanceStatus.MISSING_CLOCK_OUT);
       expect(result.clockOutAt).toBeNull();
+    });
+
+    // M4 (design §8.2, A10 fail closed): an attendance left ON A BREAK past the staff member's own end + grace is flagged
+    // exactly like one left clocked in (new edge on_break -> missing_clock_out); before, the monitor matched only clocked_in
+    // and such an attendance would have stayed open for ever. One still on a break inside the grace is not flagged.
+    it('M4: an attendance left on a break past the grace is flagged missing_clock_out; inside the grace it is not', async () => {
+      const fx = await seedOrgFixture('mcoonbreak');
+      const ctx = { organisationId: fx.organisationId, workspaceId: fx.workspaceId, userId: fx.managerUserId };
+      const overdue = await seedConfirmedAssignment(fx, new Date(Date.now() - 5 * 3600_000), new Date(Date.now() - 150 * 60_000));
+      const attendance = await withContext(ctx, (m) =>
+        m.save(Attendance, {
+          organisationId: fx.organisationId,
+          workspaceId: fx.workspaceId,
+          shiftId: overdue.shiftId,
+          shiftAssignmentId: overdue.assignmentId,
+          staffProfileId: fx.staffProfileId,
+          clockInAt: new Date(Date.now() - 5 * 3600_000),
+          status: AttendanceStatus.ON_BREAK,
+        }),
+      );
+      await runAttendanceMonitorCycle(adminDataSource, tenantContext, notificationService, auditService, app.get(EnvironmentService).get('QR_POST_SHIFT_GRACE_MINUTES'));
+      expect((await workerEventStatus(fx, `missing-clock-out:${attendance.id}`))?.status).toBe('completed');
+      const flagged = await withContext(ctx, (m) => m.findOneByOrFail(Attendance, { id: attendance.id }));
+      expect(flagged.status).toBe(AttendanceStatus.MISSING_CLOCK_OUT);
+      expect(flagged.clockOutAt).toBeNull();
+      // Same staff member, a later shift still inside its grace (the first attendance is no longer open, so the one-open-
+      // attendance-per-staff index allows it): an open break there is left alone.
+      const recent = await seedConfirmedAssignment(fx, new Date(Date.now() - 2 * 3600_000), new Date(Date.now() - 30 * 60_000));
+      const fresh = await withContext(ctx, (m) =>
+        m.save(Attendance, {
+          organisationId: fx.organisationId,
+          workspaceId: fx.workspaceId,
+          shiftId: recent.shiftId,
+          shiftAssignmentId: recent.assignmentId,
+          staffProfileId: fx.staffProfileId,
+          clockInAt: new Date(Date.now() - 2 * 3600_000),
+          status: AttendanceStatus.ON_BREAK,
+        }),
+      );
+      await runAttendanceMonitorCycle(adminDataSource, tenantContext, notificationService, auditService, app.get(EnvironmentService).get('QR_POST_SHIFT_GRACE_MINUTES'));
+      expect(await workerEventStatus(fx, `missing-clock-out:${fresh.id}`)).toBeNull();
+      expect((await withContext(ctx, (m) => m.findOneByOrFail(Attendance, { id: fresh.id }))).status).toBe(AttendanceStatus.ON_BREAK);
     });
 
     // WORK-02 §25 — same adversarial regression as no-show above, for

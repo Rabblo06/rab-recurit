@@ -1,8 +1,9 @@
 import { Injectable } from '@nestjs/common';
 import { EntityManager } from 'typeorm';
 
-import { AuditLog } from '../../../modules/identity/entities';
+import { AuditLog } from '../identity/entities';
 import { shipAuditRowAfterCommit } from '../audit-events/audit-event-shipping';
+import { wakeBusinessScansAfterCommit } from '../business-scan-wake/business-scan-wake-hook';
 import { AuthContext } from '../tenant/auth-context.interface';
 import { TenantContextService } from '../tenant/tenant-context.service';
 
@@ -48,6 +49,15 @@ export const AuditAction = {
   MEMBER_SUSPENDED: 'member.suspended',
   MEMBER_REINSTATED: 'member.reinstated',
   PLATFORM_CONFIG_SMTP_UPDATED: 'platform_config.smtp_updated',
+  /** SMTP-TLS-01 follow-up: an admin SMTP connection test (metadata: host, port, encryption, testEmail; never a secret or address). The test never uses the stored password. */
+  PLATFORM_CONFIG_SMTP_TESTED: 'platform_config.smtp_tested',
+  /**
+   * SMTP-TLS-01 (#373 re-review N2): a request that relied on the STORED SMTP password was refused: route 'update' (host,
+   * port, username or encryption changed, or 'none', without a new password) or route 'test' (no password; the test never
+   * uses the stored one). Written in its own transaction (the refusal does not roll it back). Metadata: route, changes,
+   * host, port, encryption; never a secret.
+   */
+  PLATFORM_CONFIG_SMTP_STORED_PASSWORD_REFUSED: 'platform_config.smtp_stored_password_refused',
   PLATFORM_CONFIG_MAINTENANCE_MODE_CHANGED: 'platform_config.maintenance_mode_changed',
   MANAGER_VENUE_ASSIGNED: 'manager.venue_assigned',
   MANAGER_VENUE_UNASSIGNED: 'manager.venue_unassigned',
@@ -103,6 +113,8 @@ export const AuditAction = {
   PAYROLL_RECORD_APPROVED: 'payroll_record.approved',
   /** ...or rejected it, with the reason in metadata. */
   PAYROLL_RECORD_REJECTED: 'payroll_record.rejected',
+  // Owner decision 6: the rejected record goes straight back to draft (rejected → draft) for its hours to be re-checked.
+  PAYROLL_RECORD_RETURNED_TO_DRAFT: 'payroll_record.returned_to_draft',
   /** The worker stored the record's Approved Shift Statement PDF (metadata: file id, notified or not). Actor-less. */
   SHIFT_STATEMENT_GENERATED: 'payroll_record.shift_statement_generated',
   /** An Approved Shift Statement attempt failed (safe code only); retried up to the attempt limit. Actor-less. */
@@ -115,9 +127,40 @@ export const AuditAction = {
   /** A late-approved record was carried into a later period's run (original work date + period in metadata). */
   PAYROLL_LATE_CARRIED_FORWARD: 'payroll_run.late_carried_forward',
   PAYROLL_RUN_EXPORTED: 'payroll_run.exported',
+  // Owner decision 29, reports page v1: a background CSV export. `entityId` = the core.report_export row. The record of
+  // who exported what stays here after the file itself is deleted (24 h). Metadata never carries the file or a token.
+  REPORT_EXPORT_REQUESTED: 'report_export.requested',
+  REPORT_EXPORT_READY: 'report_export.ready',
+  REPORT_EXPORT_FAILED: 'report_export.failed',
+  REPORT_EXPORT_LINK_ISSUED: 'report_export.link_issued',
+  REPORT_EXPORT_DOWNLOADED: 'report_export.downloaded',
+  REPORT_EXPORT_FILE_DELETED: 'report_export.file_deleted',
   PAYSLIP_UPLOADED: 'payslip.uploaded',
   PAYSLIP_NET_RECORDED: 'payslip.net_recorded',
   PAYSLIP_MARKED_PAID: 'payslip.marked_paid',
+  // Lane D staff documents (StaffDocumentService). entityType 'staff_document'; targetUserId = the staff member. Metadata
+  // carries type, dates, status, scan state and file id — never the file name or contents.
+  STAFF_DOCUMENT_UPLOADED: 'staff_document.uploaded',
+  STAFF_DOCUMENT_UPLOAD_REJECTED: 'staff_document.upload_rejected',
+  STAFF_DOCUMENT_VERIFIED: 'staff_document.verified',
+  STAFF_DOCUMENT_REJECTED: 'staff_document.rejected',
+  STAFF_DOCUMENT_REVOKED: 'staff_document.revoked',
+  STAFF_DOCUMENT_REQUIREMENTS_CHANGED: 'staff_document.requirements_changed',
+  /**
+   * Payroll adjustments (owner decision 3; PayrollAdjustmentService). `entityType` `payroll_adjustment`, `targetUserId` the
+   * staff member it pays. Metadata: kind, amountPence, staffProfileId, correctsPayrollRecordId (created); kind, amountPence,
+   * createdBy (approved); kind, reason (rejected, like payroll_record.rejected). The creation reason stays on the row only.
+   */
+  PAYROLL_ADJUSTMENT_CREATED: 'payroll_adjustment.created',
+  PAYROLL_ADJUSTMENT_APPROVED: 'payroll_adjustment.approved',
+  PAYROLL_ADJUSTMENT_REJECTED: 'payroll_adjustment.rejected',
+  /** Run prepare added approved adjustments to a run (`entityType` payroll_run; metadata periodId, adjustments, carriedForward). */
+  PAYROLL_ADJUSTMENTS_INCLUDED: 'payroll_run.adjustments_included',
+  /**
+   * The organisation's holiday pay setting changed (owner decision 4; HolidayPayService). `entityType`
+   * `organisation_payroll_setting`. Metadata: before { mode, rateBps, isDefault }, after { mode, rateBps }.
+   */
+  PAYROLL_HOLIDAY_PAY_SETTING_CHANGED: 'payroll_setting.holiday_pay_changed',
   STAFF_REVIEW_SAVED: 'shift_review.saved',
   // Wave 5 (lane DATA) — named archive/restore actions. `entityType`/`entityId` = the archived record; staff and
   // manager rows also carry `targetUserId` so the person's timeline shows them. Metadata never carries pay or email.
@@ -125,6 +168,8 @@ export const AuditAction = {
   VENUE_RESTORED: 'venue.restored',
   JOB_ROLE_ARCHIVED: 'job_role.archived',
   JOB_ROLE_RESTORED: 'job_role.restored',
+  /** A Venue Manager created a job role from the staffing-request screen (POST /shifts/request/roles). */
+  JOB_ROLE_CREATED: 'job_role.created',
   STAFF_ARCHIVED: 'staff.archived',
   STAFF_RESTORED: 'staff.restored',
   /**
@@ -140,6 +185,8 @@ export const AuditAction = {
   SHIFT_QR_ROTATED: 'shift.qr_rotated',
   /** Wave 5: the shift lifecycle's first two steps, recorded by SchedulingService.create / publish (timeline read model). */
   SHIFT_CREATED: 'shift.created',
+  /** OfferService.sendBulk with requiredCount: places added to an existing shift as part of one send action. */
+  SHIFT_HEADCOUNT_INCREASED: 'shift.headcount_increased',
   SHIFT_PUBLISHED: 'shift.published',
   /** One-off repair (owner decision 2026-11-06, Q3): `shift:complete-settled --apply` completed a settled in_progress shift. Actor: an active platform admin. */
   SHIFT_COMPLETED_BY_REPAIR: 'shift.completed_by_repair',
@@ -152,6 +199,25 @@ export const AuditAction = {
   VENUE_ROLE_RATE_CREATED: 'venue_role_rate.created',
   VENUE_ROLE_RATE_UPDATED: 'venue_role_rate.updated',
   VENUE_ROLE_RATE_DELETED: 'venue_role_rate.deleted',
+  /**
+   * Date-specific staff time off (`core.staff_time_off`, StaffTimeOffService; owner decisions 42, 48): a staff member
+   * requested or cancelled their own request; a manager approved, declined, cancelled approved time off or entered approved
+   * time off directly. `entityType` `staff_time_off`, `targetUserId` the staff member. Metadata: staffProfileId, startsOn,
+   * endsOn (+ the previous status on a decision / cancellation) — never the staff note or the decline reason.
+   */
+  STAFF_TIME_OFF_REQUESTED: 'staff_time_off.requested',
+  STAFF_TIME_OFF_ENTERED: 'staff_time_off.entered',
+  STAFF_TIME_OFF_APPROVED: 'staff_time_off.approved',
+  STAFF_TIME_OFF_DECLINED: 'staff_time_off.declined',
+  STAFF_TIME_OFF_CANCELLED: 'staff_time_off.cancelled',
+  /**
+   * A staff member's own pay rate for a job role (`core.staff_role_rate`) was created, changed or deleted
+   * (StaffRoleRateService; Lane C). `entityType` `staff_role_rate`, `targetUserId` the staff member. Metadata:
+   * staffProfileId, jobRoleId, effectiveFrom, effectiveTo (+ the changed field NAMES on update) — never a pay amount.
+   */
+  STAFF_ROLE_RATE_CREATED: 'staff_role_rate.created',
+  STAFF_ROLE_RATE_UPDATED: 'staff_role_rate.updated',
+  STAFF_ROLE_RATE_DELETED: 'staff_role_rate.deleted',
   VENUE_PHOTO_UPDATED: 'venue.photo_updated',
   FILE_UPLOADED: 'file.uploaded',
   FILE_DOWNLOAD_AUTHORIZED: 'file.download_authorized',
@@ -214,6 +280,9 @@ export const AuditAction = {
   // assertions) resolves through this pair; `metadata.jobType` disambiguates.
   EMAIL_SENT: 'email.sent',
   EMAIL_DELIVERY_FAILED: 'email.delivery_failed',
+  /** A push delivery attempt ended FAILED (worker push-send processor). `entityType` = 'push_delivery'; metadata is ids, the
+   * error code, the attempt count and whether it was retryable: never the device token or notification content. */
+  PUSH_DELIVERY_FAILED: 'push.delivery_failed',
   /**
    * Phase 0 S-6 (owner decision): a report email (pre-shift roster + Shift QR, final timesheet) was NOT delivered because
    * its recipient was not eligible — the organisation is suspended, or the recipient lost access. Recorded when a queued
@@ -373,6 +442,11 @@ export const AuditAction = {
    */
   OPS_USER_SESSION_BACKFILL_APPLIED: 'ops.user_session_backfill_applied',
   OPS_HWS_BACKFILL_APPLIED: 'ops.hws_backfill_applied',
+  /**
+   * Step 6 / owner decision 6 (2026-12-18): one run of the `cache:flush <namespace>` CLI. Actor = the platform admin named by
+   * --actor-email (checked active); metadata: namespace, environment, outcome and key counts. Never a key or a URL.
+   */
+  OPS_CACHE_FLUSHED: 'ops.cache_flushed',
 } as const;
 export type AuditActionType = (typeof AuditAction)[keyof typeof AuditAction];
 
@@ -442,6 +516,18 @@ export class AuditService {
     // Phase X Part 2, X1.1: the off-host copy (security actions only), queued AFTER this transaction commits and never
     // awaited — a Redis or sink problem cannot block or roll back the action (best effort; audit-event-queue.service.ts).
     shipAuditRowAfterCommit(manager, { organisationId: entry.organisationId, auditLogId: entry.id, action });
+    // Idle-quiet B2: a write that can bring a business scan's next due time nearer wakes that scan after this transaction
+    // commits (never awaited, never thrown; with planning off nothing is registered). Only WHEN the scan runs changes.
+    wakeBusinessScansAfterCommit(manager, action);
+  }
+
+  /**
+   * Step 6 `cache:flush`: the SAME identity check record() runs (assertRecordedIdentitiesExist, unchanged), exposed so a CLI
+   * can refuse BEFORE an action it cannot undo when the audit row could not be written afterwards (an actor outside the
+   * transaction's bound organisation). Throws the same error record() would.
+   */
+  async assertActorCanBeRecorded(manager: EntityManager, action: AuditActionType, actorUserId: string): Promise<void> {
+    await this.assertRecordedIdentitiesExist(manager, action, actorUserId, undefined);
   }
 
   /**

@@ -14,6 +14,7 @@ export const UPGRADE_COMMANDS_0_6: readonly UpgradeCommand[] = Object.freeze([])
  * the release's last step and is built from the current template (level 22) instead, with its standard metadata written at creation.
  *   - level 21: StaffProfileMemberSelect (owner decision 0b, 2026-11-14).
  *   - level 22: DropWorkspaceCoreForeignKeys (owner decision 0a option (b); SQL approved by the owner 2026-11-15).
- *   - data: SyncStandardObjects (metadata engine M1 / E2): the 21 workspace tables as standard objects in the metadata tables.
+ *   - data: SyncStandardObjects (metadata engine M1 / E2): the 21 workspace tables as standard objects in the metadata tables
+ *     (0.6.0's frozen definitions; 0.8.0 re-syncs the current ones after level 28).
  */
 export const WORKSPACE_UPGRADE_COMMANDS_0_6: readonly WorkspaceUpgradeCommand[] = Object.freeze([STAFF_PROFILE_MEMBER_SELECT, WORKSPACE_CORE_FK_REMOVAL, SYNC_STANDARD_OBJECTS]);

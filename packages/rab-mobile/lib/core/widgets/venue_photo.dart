@@ -21,6 +21,7 @@ class VenuePhoto extends StatefulWidget {
     this.iconSize,
     this.iconAlignment = Alignment.center,
     this.semanticLabel,
+    this.placeholder,
   });
   final String? fileId;
   final double size;
@@ -33,6 +34,7 @@ class VenuePhoto extends StatefulWidget {
   /// the visible part of the circle.
   final Alignment iconAlignment;
   final String? semanticLabel;
+  final Widget? placeholder;
 
   /// In-memory cache keyed by signed-in user + file id, so bytes authorised
   /// for one account are never shown to another account on the same device.
@@ -90,21 +92,23 @@ class _VenuePhotoState extends State<VenuePhoto> {
     final borderRadius = BorderRadius.circular(
       widget.circle ? widget.size : widget.radius,
     );
-    final placeholder = Container(
-      key: const ValueKey('venue-photo-placeholder'),
-      width: widget.size,
-      height: widget.size,
-      decoration: BoxDecoration(
-        color: widget.placeholderColor,
-        borderRadius: borderRadius,
-      ),
-      alignment: widget.iconAlignment,
-      child: Icon(
-        Icons.storefront_outlined,
-        size: widget.iconSize ?? widget.size * .5,
-        color: ScheduleTokens.ink.withValues(alpha: .55),
-      ),
-    );
+    final placeholder =
+        widget.placeholder ??
+        Container(
+          key: const ValueKey('venue-photo-placeholder'),
+          width: widget.size,
+          height: widget.size,
+          decoration: BoxDecoration(
+            color: widget.placeholderColor,
+            borderRadius: borderRadius,
+          ),
+          alignment: widget.iconAlignment,
+          child: Icon(
+            Icons.storefront_outlined,
+            size: widget.iconSize ?? widget.size * .5,
+            color: ScheduleTokens.ink.withValues(alpha: .55),
+          ),
+        );
     final future = _bytes;
     final image = future == null
         ? placeholder

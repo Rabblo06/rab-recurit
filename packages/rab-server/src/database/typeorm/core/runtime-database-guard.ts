@@ -1,25 +1,24 @@
 /**
- * RUNTIME database identity guard: the API server, the ordinary Worker process, and the separate
- * Workspace Provisioner process, at boot.
+ * RUNTIME database identity guard: the API server and the Worker process, at boot. (The separate Workspace Provisioner
+ * process role was retired, one-URL plan Stream 2.)
  *
  * This is the third and separate boundary (see docs/security/INCIDENT-2026-10-05-TEST-DATABASE-ROUTING.md, section 17):
  *   TEST     -> test-database-guard.ts        TEST_DATABASE_URL / TEST_DATABASE_ADMIN_URL, NODE_ENV=test only
  *   COMMAND  -> database-target.ts            DB_TARGET (+ ALLOW_PRODUCTION_DB_COMMANDS for production), CLI and migrations
- *   RUNTIME  -> this file                     RAB_RUNTIME_ENV, NODE_ENV=production, long-running API/Worker/Provisioner processes
+ *   RUNTIME  -> this file                     RAB_RUNTIME_ENV, NODE_ENV=production, long-running API/Worker processes
  *
  * It deliberately does NOT reuse ALLOW_PRODUCTION_DB_COMMANDS. A running server is not a command: a runtime that connects to the
  * wrong database serves traffic against it, and that is the failure this guard exists to stop.
  *
  * Phase B / B1: every process takes ONE variable, `PG_DATABASE_URL`, holding its OWN credential (API and Worker: the
- * restricted `crewflow_app`; the provisioner child: the provisioner credential the Worker bundle launcher hands it under
- * that name). Connections are resolved by the shared factory (src/database/postgres: URL policy, TLS, legacy names refused
- * in every environment since X3.5-S8) and the probe is a factory client opened read-only; this guard never reads a URL
- * variable itself.
+ * restricted `crewflow_app`). Connections are resolved by the shared factory (src/database/postgres: URL policy, TLS, legacy
+ * names refused in every environment since X3.5-S8) and the probe is a factory client opened read-only; this guard never
+ * reads a URL variable itself.
  *
  * Worker credential isolation checkpoint: the historical privileged name `DATABASE_URL_UNPOOLED` is refused by every
- * runtime process (never-in-runtime-env.ts; since X3.5-S8 the provisioner role too) and by the factory in every
- * environment: a misconfigured deployment that hands a runtime process that variable fails to boot, rather than silently
- * working with an unnecessarily privileged credential sitting unused in its environment.
+ * runtime process (never-in-runtime-env.ts) and by the factory in every environment: a misconfigured deployment that hands
+ * a runtime process that variable fails to boot, rather than silently working with an unnecessarily privileged credential
+ * sitting unused in its environment.
  *
  * Rules:
  *   - NODE_ENV=production REQUIRES RAB_RUNTIME_ENV=production from the process/deployment environment. Refused otherwise.
@@ -27,7 +26,7 @@
  *     and CREWFLOW_DEPLOYMENT_ID=<uuid> from the deployment environment, and the database's protected deployment identity
  *     marker (core.deployment_identity_check(), ../../deployment-identity/deployment-identity.ts) must be bound to exactly
  *     that. PG_EXPECTED_DATABASE_NAME, when set, must equal current_database(). Every process has exactly one connection,
- *     PG_DATABASE_URL (X3.5-S8 removed the provisioner's DATABASE_URL_UNPOOLED and the DATABASE_DIRECT_URL lock connection).
+ *     PG_DATABASE_URL (X3.5-S8 removed the legacy DATABASE_URL_UNPOOLED and the DATABASE_DIRECT_URL lock connection).
  *   - Every runtime process refuses to start if DATABASE_URL_UNPOOLED is present in its environment at all — a restricted
  *     process must never be ABLE to escalate, not merely choose not to.
  *   - Production values present in the working directory's .env or any dotenv file Nx loads for a rab-server / rab-worker
@@ -67,7 +66,7 @@ import {
   isRemoteDatabaseHost,
 } from '../../deployment-identity/deployment-identity';
 import { unmarkedProductionRefusal } from '../../deployment-identity/unmarked-production-endpoints';
-import { runtimeEnvRefusal } from './never-in-runtime-env';
+import { retiredRuntimeEnvWarning, RuntimeProcessName, runtimeEnvRefusal } from './never-in-runtime-env';
 import { checkRuntimeLogin, RuntimeDbConfigError, runtimeDbConfigProblems } from '../../owner-login/runtime-db-config';
 
 export const RUNTIME_ENV_VAR = 'RAB_RUNTIME_ENV';
@@ -101,7 +100,7 @@ export class RuntimeDbError extends Error {
 }
 
 export interface RuntimeDbInput {
-  processName: 'api' | 'worker' | 'provisioner';
+  processName: RuntimeProcessName;
   env: Record<string, string | undefined>;
   dotenvValues: Record<string, string>;
 }
@@ -146,18 +145,15 @@ function isSet(env: Record<string, string | undefined>, name: string): boolean {
  *
  * DB-SETUP (plan §2.2 / §5.2): after every existing rule has passed (each keeps its own message and order), the API and the
  * Worker apply the runtime-login rule (runtime-db-config.ts checkRuntimeLogin): in production a PG_DATABASE_URL whose login
- * is not crewflow_owner is refused here, before the read-only probe or any pool opens a connection. The superseded
- * provisioner process is left as it was.
+ * is not crewflow_owner is refused here, before the read-only probe or any pool opens a connection.
  */
 export function resolveRuntimeDatabase(input: RuntimeDbInput): ResolvedRuntimeDb {
   const resolved = resolveRuntimeDatabaseUnchecked(input);
-  if (input.processName !== 'provisioner') {
-    try {
-      checkRuntimeLogin(input.env, input.processName);
-    } catch (error) {
-      if (error instanceof RuntimeDbConfigError) throw new RuntimeDbError(error.message);
-      throw error;
-    }
+  try {
+    checkRuntimeLogin(input.env, input.processName);
+  } catch (error) {
+    if (error instanceof RuntimeDbConfigError) throw new RuntimeDbError(error.message);
+    throw error;
   }
   return resolved;
 }
@@ -201,8 +197,8 @@ function resolveRuntimeDatabaseUnchecked(input: RuntimeDbInput): ResolvedRuntime
   }
 
   // The connections exactly as this process's pools build them. The factory refuses legacy names in every environment and
-  // libpq variables in production, a URL that overrides its own target, TLS weaker than verify-full in production, and — for the worker and
-  // the provisioner, which hold session advisory locks — a transaction-pooler URL shape.
+  // libpq variables in production, a URL that overrides its own target, TLS weaker than verify-full in production, and — for
+  // the worker, which holds session advisory locks — a transaction-pooler URL shape.
   let pg: ResolvedPgEnvironment;
   try {
     pg = resolvePgEnvironmentCached(env, { processRole: processName });
@@ -241,8 +237,6 @@ function resolveRuntimeDatabaseUnchecked(input: RuntimeDbInput): ResolvedRuntime
       );
     }
     const declaredIdentity = declaredOrRefuse(env, true, processName);
-    // The production provisioner's privileged DDL connection is its own PG_DATABASE_URL (the factory requires it in
-    // production; the Worker bundle launcher sets it from CREWFLOW_PROVISIONER_DATABASE_URL). Nothing else to require.
     return { processName, runtimeEnvironment: 'production', classification: 'PRODUCTION', app, pg, declared: declaredIdentity };
   }
 
@@ -313,6 +307,13 @@ export async function probeRuntimeIdentity(
   let row: { db: string; sid: string; usr: string } | undefined;
   try {
     await client.connect();
+  } catch (error) {
+    await client.end().catch(() => undefined);
+    const code = (error as { code?: string }).code ?? 'unknown';
+    // driverCode only for the CONNECT phase (a 28P01 wait, the Worker's idle-quiet D retry of an unreachable database).
+    throw new RuntimeDbError(`Cannot reach the ${label} database for the read-only identity probe (driver code ${code}). Refusing to start.`, code);
+  }
+  try {
     const result = await client.query<{ db: string; sid: string; usr: string }>(
       `SELECT pg_catalog.current_database() AS db, (SELECT system_identifier::text FROM pg_catalog.pg_control_system()) AS sid, current_user AS usr`,
     );
@@ -321,7 +322,8 @@ export async function probeRuntimeIdentity(
   } catch (error) {
     await client.end().catch(() => undefined);
     const code = (error as { code?: string }).code ?? 'unknown';
-    throw new RuntimeDbError(`Cannot reach the ${label} database for the read-only identity probe (driver code ${code}). Refusing to start.`, code);
+    // Once connected, a failed identity read is a decision (no driverCode: never waited for, never retried).
+    throw new RuntimeDbError(`Cannot reach the ${label} database for the read-only identity probe (identity read failed, driver code ${code}). Refusing to start.`);
   }
   try {
     const base = { database: row.db, systemIdentifier: row.sid, currentUser: row.usr };
@@ -356,22 +358,32 @@ export function readRuntimeDotenvValues(filePath?: string): Record<string, strin
   return readDotenvFilesValues([path.join(process.cwd(), '.env'), ...nxDotenvPaths()]);
 }
 
+/** One-URL plan §3.4: the retired-settings warning is logged once per process (see assertRuntimeDatabaseIdentity). */
+let retiredWarningLogged = false;
+
 /**
- * Called first in the API, Worker and Provisioner bootstrap, before any listener starts, any job
- * is consumed, or any provisioning cycle runs. Throws RuntimeDbError on any mismatch. The caller
+ * Called first in the API and Worker bootstrap, before any listener starts or any job is consumed. Throws RuntimeDbError on any mismatch. The caller
  * exits non-zero.
  */
 export async function assertRuntimeDatabaseIdentity(
-  processName: 'api' | 'worker' | 'provisioner',
+  processName: RuntimeProcessName,
   env: Record<string, string | undefined> = process.env,
   dotenvValues: Record<string, string> = readRuntimeDotenvValues(),
 ): Promise<ResolvedRuntimeDb> {
   const resolved = resolveRuntimeDatabase({ processName, env, dotenvValues });
   // DB-SETUP: outside production a non-crewflow_owner login is allowed (dev and test suites) but reported, value-free.
-  const loginWarning = processName === 'provisioner' ? null : checkRuntimeLogin(env, processName).warning;
+  const loginWarning = checkRuntimeLogin(env, processName).warning;
   if (loginWarning) {
     // eslint-disable-next-line no-console
     console.warn(`[runtime-db-guard] WARNING process=${processName}: ${loginWarning}`);
+  }
+  // One-URL plan §3.4: retired provisioner switches / timings are ignored with ONE warning line (names only, never a value).
+  // Once per process: the Worker retries this step while it waits for the database.
+  const retiredWarning = retiredWarningLogged ? null : retiredRuntimeEnvWarning(env, processName);
+  if (retiredWarning) {
+    retiredWarningLogged = true;
+    // eslint-disable-next-line no-console
+    console.warn(`[runtime-db-guard] WARNING ${retiredWarning}`);
   }
   const appProbe = await probeRuntimeIdentity(resolved.pg, 'primary', {
     env,

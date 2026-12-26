@@ -4,7 +4,7 @@ import { BadRequestException, ConflictException, Injectable, Logger, NotFoundExc
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { DataSource, EntityManager } from 'typeorm';
 
-import { Organisation, Role, User, UserRole } from '../../../../modules/identity/entities';
+import { Organisation, Role, User, UserRole } from '../../identity/entities';
 import { AuditAction, AuditService } from '../../audit/audit.service';
 import { EnvironmentService } from '../../environment/environment.service';
 import { EmailOutboxService } from '../../email/email-outbox.service';
@@ -247,13 +247,16 @@ export class AuthService {
       }
     }
     if (ambiguous) {
+      // Owner decision 3a: the id is chosen here so the live audit copy carries the SAME loginHistoryId as the durable
+      // sweep's re-ship of this row (the collector dedupes by it). Still no RETURNING (see the comment below).
+      const loginHistoryId = randomUUID();
       await this.dataSource.query(
-        `INSERT INTO core.login_history (organisation_id, user_id, email, ip, user_agent, success)
-         VALUES ($1, $2, $3, $4, $5, $6)`,
-        [null, null, email, meta.ip ?? null, meta.userAgent ?? null, false],
+        `INSERT INTO core.login_history (id, organisation_id, user_id, email, ip, user_agent, success)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [loginHistoryId, null, null, email, meta.ip ?? null, meta.userAgent ?? null, false],
       );
       // X1.1: no organisation and no audit row exist yet: a system-scoped audit-queue job, fire-and-forget (never awaited).
-      shipPreAuthLoginFailure({ email, reason: 'ambiguous_accounts', provider: 'password' });
+      shipPreAuthLoginFailure({ email, reason: 'ambiguous_accounts', provider: 'password', loginHistoryId });
       // Only someone holding the password of BOTH accounts ever sees this, so it discloses nothing the uniform message protects.
       throw new UnauthorizedException({
         code: 'AMBIGUOUS_ACCOUNTS',
@@ -268,17 +271,19 @@ export class AuthService {
     // confirmed live: identical to `login_history_insert`'s `WITH CHECK
     // true`, this insert only succeeds under `rab_app` with no context
     // bound when RETURNING is omitted entirely.
+    // Owner decision 3a: the id is chosen here (same reason as above).
+    const failedLoginHistoryId = randomUUID();
     if (!matched) await this.dataSource.query(
-      `INSERT INTO core.login_history (organisation_id, user_id, email, ip, user_agent, success)
-       VALUES ($1, $2, $3, $4, $5, $6)`,
-      [null, null, email, meta.ip ?? null, meta.userAgent ?? null, false],
+      `INSERT INTO core.login_history (id, organisation_id, user_id, email, ip, user_agent, success)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [failedLoginHistoryId, null, null, email, meta.ip ?? null, meta.userAgent ?? null, false],
     );
 
     if (!matched) {
       // X1.1: the pre-auth login failure — no organisation, no audit row: queued fire-and-forget (never awaited; dropped and
       // counted above the 10,000 audit backlog, owner decision 2026-11-12). The
       // event is the same for a wrong e-mail and a wrong password (uniform, like the response) and masks the address.
-      shipPreAuthLoginFailure({ email, reason: 'invalid_credentials', provider: 'password' });
+      shipPreAuthLoginFailure({ email, reason: 'invalid_credentials', provider: 'password', loginHistoryId: failedLoginHistoryId });
       throw new UnauthorizedException('Invalid email or password.');
     }
 
@@ -984,10 +989,21 @@ export class AuthService {
    * CF-06: whether password authentication may be used by this identity right now. The deployment switch
    * (AUTH_PASSWORD_ENABLED) is absolute; an organisation's switch has the mobile-workforce exemption
    * (`passwordExemptForMobileWorkforce`). Fails closed: an error reading the flags propagates (no sign-in).
+   * `manager`: the caller's open tenant transaction for `ctx`, when there is one — the flags are then read on it, never
+   * through a second pooled transaction (load-test §4.3).
    */
-  private async passwordProviderPermits(ctx: AuthContext, roles: readonly string[], isPlatformAdmin: boolean, target: ApplicationTarget | 'recovery' | null): Promise<boolean> {
+  private async passwordProviderPermits(
+    ctx: AuthContext,
+    roles: readonly string[],
+    isPlatformAdmin: boolean,
+    target: ApplicationTarget | 'recovery' | null,
+    manager?: EntityManager,
+  ): Promise<boolean> {
     if (!this.organisationAuthProviders.systemEnabled().password) return false;
-    if ((await this.organisationAuthProviders.getEffective(ctx)).password) return true;
+    const effective = manager
+      ? await this.organisationAuthProviders.getEffectiveTx(manager, ctx.organisationId!)
+      : await this.organisationAuthProviders.getEffective(ctx);
+    if (effective.password) return true;
     return passwordExemptForMobileWorkforce(roles, isPlatformAdmin, target);
   }
 
@@ -1105,9 +1121,12 @@ export class AuthService {
       const user = await manager.findOneOrFail(User, { where: { id: consumed.userId } });
       // CF-06: a password the identity may not sign in with is never set through a recovery link (the first-time setup
       // link is exempt: it activates the account, and sign-in itself is still refused). Throwing rolls the consume back.
+      // Load-test §4.3: both lookups run on THIS transaction's connection (never a second pooled transaction opened while
+      // this one holds its connection and the consumed token row). Same answers: is_active_platform_admin(uuid) is
+      // SECURITY DEFINER on an explicit user id, and the organisation flags are read under the same tenant context.
       if (consumed.purpose !== PasswordResetTokenPurpose.INITIAL_SETUP) {
-        const isPlatformAdmin = await this.platformAdmin.isPlatformAdmin({ userId: user.id });
-        if (!(await this.passwordProviderPermits(ctx, await this.rolesForUserTx(manager, user.id), isPlatformAdmin, 'recovery'))) {
+        const isPlatformAdmin = await this.platformAdmin.isPlatformAdminTx(manager, { userId: user.id });
+        if (!(await this.passwordProviderPermits(ctx, await this.rolesForUserTx(manager, user.id), isPlatformAdmin, 'recovery', manager))) {
           throw new BadRequestException('This reset link is invalid or has expired.');
         }
       }

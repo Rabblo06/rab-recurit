@@ -28,7 +28,7 @@ const describeIf = REDIS_URL && integrationTestDatabaseReady() ? describe : desc
 // Every scan interval at its real default: the three minutes keys (15 / 60 / 60) and, since Phase A pa-intervals, the 17
 // WORKER_<JOB>_INTERVAL_SECONDS keys (defaults = the historical constants).
 const env = defaultIntervalEnv();
-const EXPECTED_COUNT = EXPECTED_SCAN_SCHEDULER_IDS.length; // 23 = 19 pre-migration scans + ai-retention + workspace-provisioning-health + ai-stale-turn-sweep (D-Q2) + shift-scan-combined (D-Q4a; no enable predicate here = all)
+const EXPECTED_COUNT = EXPECTED_SCAN_SCHEDULER_IDS.length; // 23 = 19 pre-migration scans + ai-retention + workspace-setup-health + ai-stale-turn-sweep (D-Q2) + shift-scan-combined (D-Q4a; no enable predicate here = all)
 const intervalOf = (def: ScanJobDefinition) => resolveIntervalMs(def, env);
 const quietLogger = { log: () => undefined, warn: () => undefined, error: () => undefined } as unknown as Logger;
 const freshPrefix = () => `crewflow:it-${randomBytes(4).toString('hex')}:bull`;
@@ -83,7 +83,7 @@ describeIf('Crewflow BullMQ scheduler lifecycle (integration, real Redis)', () =
     expect(first.upserted).toHaveLength(EXPECTED_COUNT);
     const before = await pendingSchedulerJobs(redis, prefix);
     expect(before).toHaveLength(EXPECTED_COUNT);
-    // By name: exactly the expected scheduler ids (incl. ai-retention), one pending job each.
+    // By name: exactly the expected scheduler ids (incl. daily-retention), one pending job each.
     expect(before.map((j) => j.scheduler).sort()).toEqual([...EXPECTED_SCAN_SCHEDULER_IDS].sort());
     expect(new Set(before.map((j) => j.scheduler))).toEqual(new Set(SCAN_JOBS.map(schedulerIdOf)));
     for (let i = 0; i < 3; i += 1) await manager.reconcile();
@@ -92,12 +92,16 @@ describeIf('Crewflow BullMQ scheduler lifecycle (integration, real Redis)', () =
     // Same job ids = same next-run timestamps (`repeat:<id>:<nextMillis>`): restarts/reconciles never re-trigger a scan.
     expect(after.map((j) => j.id).sort()).toEqual(before.map((j) => j.id).sort());
     const token = new Queue('crewflow-scan-maintenance', { connection: redis, prefix });
-    const s = await token.getJobScheduler('crewflow:crewflow-scan-maintenance:token-cleanup');
-    expect(s).toMatchObject({ every: 24 * 60 * 60 * 1000, name: 'token-cleanup' });
-    // AI Phase 1: the ai-retention scan gets its own scheduler on the maintenance queue, at AI_RETENTION_INTERVAL_MINUTES.
-    const ai = await token.getJobScheduler('crewflow:crewflow-scan-maintenance:ai-retention');
-    expect(ai).toMatchObject({ every: 60 * 60 * 1000, name: 'ai-retention' });
-    expect(after.filter((j) => j.scheduler === 'crewflow:crewflow-scan-maintenance:ai-retention')).toHaveLength(1);
+    // Idle-quiet E: ONE daily retention scheduler (token cleanup + outbox + AI retention) at WORKER_DAILY_RETENTION_INTERVAL_SECONDS.
+    const s = await token.getJobScheduler('crewflow:crewflow-scan-maintenance:daily-retention');
+    expect(s).toMatchObject({ every: 24 * 60 * 60 * 1000, name: 'daily-retention' });
+    expect(after.filter((j) => j.scheduler === 'crewflow:crewflow-scan-maintenance:daily-retention')).toHaveLength(1);
+    // The three folded scans have no scheduler any more (getJobScheduler returns a stub for an unknown id, so list them).
+    const maintenanceIds = (await token.getJobSchedulers(0, -1, true)).map((x) => x.key);
+    for (const folded of ['token-cleanup', 'outbox-retention', 'ai-retention']) {
+      expect(maintenanceIds).not.toContain(`crewflow:crewflow-scan-maintenance:${folded}`);
+    }
+    expect(maintenanceIds).toContain('crewflow:crewflow-scan-maintenance:daily-retention');
     await token.close();
     await manager.close();
   });
@@ -202,8 +206,15 @@ describeIf('Crewflow BullMQ scheduler lifecycle (integration, real Redis)', () =
     const warn = jest.fn();
     const ok = await assertRedisReadyForBullmq(redis, REDIS_URL!, { warn });
     expect(ok.maxmemoryPolicy).toBe('noeviction');
-    expect(ok.authenticated).toBe(false);
-    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/unauthenticated/));
+    // The expectation follows this run's REDIS_URL exactly: a password in the URL (ci-worker `restricted-redis-acl`, the
+    // crewflow ACL user) is authenticated and must NOT warn; no password (the plain CI Redis) is unauthenticated and MUST warn.
+    const urlCarriesCredentials = new URL(REDIS_URL!).password.length > 0;
+    expect(ok.authenticated).toBe(urlCarriesCredentials);
+    if (urlCarriesCredentials) {
+      expect(warn).not.toHaveBeenCalledWith(expect.stringMatching(/unauthenticated/));
+    } else {
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/unauthenticated/));
+    }
     expect(warn.mock.calls.join(' ')).not.toContain(REDIS_URL!);
     const lruUrl = process.env.BQ_REDIS_LRU_URL;
     if (lruUrl) {
@@ -238,88 +249,100 @@ describeIf('Crewflow BullMQ scheduler lifecycle (integration, real Redis)', () =
         runsBy.set(`${replica}:${job}`, (runsBy.get(`${replica}:${job}`) ?? 0) + 1);
       };
       const leave = (job: string) => active.set(job, active.get(job)! - 1);
-      const replicas: Array<{ name: string; redis: Redis; runtime: WorkerRuntime; scheduler: BullmqScheduler }> = [];
-      for (const name of ['A', 'B']) {
-        const conn = new Redis(REDIS_URL!, { maxRetriesPerRequest: null });
-        const runtime = new WorkerRuntime(conn, { statsKey: `${prefix}:stats`, statsWrite: 'fields', metricsLogMs: 0 });
-        jest.spyOn((runtime as unknown as { logger: Logger }).logger, 'warn').mockImplementation(() => undefined);
-        jest.spyOn((runtime as unknown as { logger: Logger }).logger, 'error').mockImplementation(() => undefined);
-        const handler = (job: string, ms: number) => async () => {
-          enter(job, name);
-          await new Promise((r) => setTimeout(r, ms));
-          leave(job);
-          return true;
-        };
-        const registry = buildHandlerRegistry([
-          { queue: defs[0]!.queue, jobName: defs[0]!.jobName, source: 'fast', handler: handler('email-dispatch', 50) },
-          { queue: defs[1]!.queue, jobName: defs[1]!.jobName, source: 'slow', handler: handler('shift-monitor', 2_500) },
-          { queue: defs[2]!.queue, jobName: defs[2]!.jobName, source: 'failing', handler: async () => Promise.reject(new Error('boom: row value x@y')) },
-        ]);
-        // D-Q4a Lane A: onScanLock hands main.ts the scan lock (combined-scan member locks) once, the same one returned.
-        const lockSeen: unknown[] = [];
-        const scheduler = await startBullmqScheduler({
-          redis: conn, redisUrl: REDIS_URL!, lockConnection: { connectionString: DB_URL! }, prefix, reconcileMs: 2_000, runtime, registry, jobs: defs, intervalOf: fastInterval, logger: quietLogger,
-          onScanLock: (lock) => lockSeen.push(lock),
-        });
-        expect(lockSeen).toHaveLength(1);
-        expect(lockSeen[0]).toBe(scheduler.scanLock);
-        replicas.push({ name, redis: conn, runtime, scheduler });
-      }
-      await new Promise((r) => setTimeout(r, 12_000));
+      const replicas: Array<{ name: string; redis: Redis; runtime: WorkerRuntime; scheduler: BullmqScheduler; stopped: boolean }> = [];
+      const conns: Redis[] = [];
+      // Stops a replica the way shutdown does (stop reconcile, bounded close, release locks). Idempotent.
+      const stopReplica = async (r: (typeof replicas)[number]) => {
+        if (r.stopped) return;
+        r.stopped = true;
+        r.runtime.beginShutdown();
+        r.scheduler.manager.stop();
+        await closeWorkersBounded(r.scheduler.scanWorkers, 10_000, quietLogger);
+        await r.scheduler.manager.close();
+        await r.scheduler.scanLock.close();
+      };
+      try {
+        for (const name of ['A', 'B']) {
+          const conn = new Redis(REDIS_URL!, { maxRetriesPerRequest: null });
+          conns.push(conn);
+          const runtime = new WorkerRuntime(conn, { statsKey: `${prefix}:stats`, statsWrite: 'fields', metricsLogMs: 0 });
+          jest.spyOn((runtime as unknown as { logger: Logger }).logger, 'warn').mockImplementation(() => undefined);
+          jest.spyOn((runtime as unknown as { logger: Logger }).logger, 'error').mockImplementation(() => undefined);
+          const handler = (job: string, ms: number) => async () => {
+            enter(job, name);
+            await new Promise((r) => setTimeout(r, ms));
+            leave(job);
+            return true;
+          };
+          const registry = buildHandlerRegistry([
+            { queue: defs[0]!.queue, jobName: defs[0]!.jobName, source: 'fast', handler: handler('email-dispatch', 50) },
+            { queue: defs[1]!.queue, jobName: defs[1]!.jobName, source: 'slow', handler: handler('shift-monitor', 2_500) },
+            { queue: defs[2]!.queue, jobName: defs[2]!.jobName, source: 'failing', handler: async () => Promise.reject(new Error('boom: row value x@y')) },
+          ]);
+          // D-Q4a Lane A: onScanLock hands main.ts the scan lock (combined-scan member locks) once, the same one returned.
+          const lockSeen: unknown[] = [];
+          const scheduler = await startBullmqScheduler({
+            redis: conn, redisUrl: REDIS_URL!, lockConnection: { connectionString: DB_URL! }, prefix, reconcileMs: 2_000, runtime, registry, jobs: defs, intervalOf: fastInterval, logger: quietLogger,
+            onScanLock: (lock) => lockSeen.push(lock),
+          });
+          replicas.push({ name, redis: conn, runtime, scheduler, stopped: false });
+          expect(lockSeen).toHaveLength(1);
+          expect(lockSeen[0]).toBe(scheduler.scanLock);
+        }
+        await new Promise((r) => setTimeout(r, 12_000));
 
-      // One scheduler per scan (two replicas reconciling every 2 s).
-      for (const def of defs) {
-        const q = new Queue(def.queue, { connection: redis, prefix });
-        expect((await q.getJobSchedulers()).map((s) => s.key)).toEqual([schedulerIdOf(def)]);
+        // One scheduler per scan (two replicas reconciling every 2 s).
+        for (const def of defs) {
+          const q = new Queue(def.queue, { connection: redis, prefix });
+          expect((await q.getJobSchedulers()).map((s) => s.key)).toEqual([schedulerIdOf(def)]);
+          await q.close();
+        }
+        // Never the same scan on two replicas (or twice on one) at the same time — even the 2.5 s scan on a 1 s schedule.
+        expect(maxActive.get('email-dispatch')).toBe(1);
+        expect(maxActive.get('shift-monitor')).toBe(1);
+        // Not N× the ticks: ~1 run/s cluster-wide for the fast scan (12 s window, generous bounds), not ~2/s.
+        const fastRuns = (runsBy.get('A:email-dispatch') ?? 0) + (runsBy.get('B:email-dispatch') ?? 0);
+        expect(fastRuns).toBeGreaterThanOrEqual(6);
+        expect(fastRuns).toBeLessThanOrEqual(16);
+        // Distribution: both replicas won work. Which replica's worker fetches a job first is a race, and on a loaded host
+        // one replica can win every job of the 12 s window; the bounds above are checked on that window, and this check
+        // gets up to 20 s more for the other replica to win one (the assertion itself is unchanged).
+        const byReplica = (r: string) => [...runsBy.entries()].filter(([k]) => k.startsWith(`${r}:`)).reduce((s, [, n]) => s + n, 0);
+        for (let i = 0; i < 40 && (byReplica('A') === 0 || byReplica('B') === 0); i += 1) await new Promise((r) => setTimeout(r, 500));
+        expect(byReplica('A')).toBeGreaterThan(0);
+        expect(byReplica('B')).toBeGreaterThan(0);
+        // Failure accounting: a failing scan fails its BullMQ job with a fixed message (no row values in Redis).
+        const offersQ = new Queue('crewflow-scan-offers', { connection: redis, prefix });
+        const failed = await offersQ.getJobs(['failed']);
+        expect(failed.length).toBeGreaterThan(0);
+        for (const job of failed) {
+          expect(job.failedReason).toBe('offer expiry cycle failed (details in the worker log)');
+          expect(JSON.stringify(job.stacktrace)).not.toContain('x@y');
+        }
+        await offersQ.close();
+        const stats = await redis.hgetall(`${prefix}:stats`);
+        expect(Number(stats.offerExpiryFailures)).toBeGreaterThan(0);
+        expect(stats.lastOfferExpiryAt).toBeUndefined(); // a failing scan is never shown successful
+        expect(Number(stats.lastEmailDispatchAt)).toBeGreaterThan(0);
+
+        // Stop replica A the way shutdown does (stop reconcile, bounded close, release locks) — scheduling continues on B.
+        await stopReplica(replicas[0]!);
+        const bBefore = runsBy.get('B:email-dispatch') ?? 0;
+        await new Promise((r) => setTimeout(r, 5_000));
+        expect((runsBy.get('B:email-dispatch') ?? 0) - bBefore).toBeGreaterThanOrEqual(3);
+        // Schedulers were NOT removed by A's shutdown.
+        const q = new Queue(defs[0]!.queue, { connection: redis, prefix });
+        expect((await q.getJobSchedulers()).map((s) => s.key)).toEqual([schedulerIdOf(defs[0]!)]);
         await q.close();
-      }
-      // Never the same scan on two replicas (or twice on one) at the same time — even the 2.5 s scan on a 1 s schedule.
-      expect(maxActive.get('email-dispatch')).toBe(1);
-      expect(maxActive.get('shift-monitor')).toBe(1);
-      // Not N× the ticks: ~1 run/s cluster-wide for the fast scan (12 s window, generous bounds), not ~2/s.
-      const fastRuns = (runsBy.get('A:email-dispatch') ?? 0) + (runsBy.get('B:email-dispatch') ?? 0);
-      expect(fastRuns).toBeGreaterThanOrEqual(6);
-      expect(fastRuns).toBeLessThanOrEqual(16);
-      // Distribution: both replicas won work.
-      const byReplica = (r: string) => [...runsBy.entries()].filter(([k]) => k.startsWith(`${r}:`)).reduce((s, [, n]) => s + n, 0);
-      expect(byReplica('A')).toBeGreaterThan(0);
-      expect(byReplica('B')).toBeGreaterThan(0);
-      // Failure accounting: a failing scan fails its BullMQ job with a fixed message (no row values in Redis).
-      const offersQ = new Queue('crewflow-scan-offers', { connection: redis, prefix });
-      const failed = await offersQ.getJobs(['failed']);
-      expect(failed.length).toBeGreaterThan(0);
-      for (const job of failed) {
-        expect(job.failedReason).toBe('offer expiry cycle failed (details in the worker log)');
-        expect(JSON.stringify(job.stacktrace)).not.toContain('x@y');
-      }
-      await offersQ.close();
-      const stats = await redis.hgetall(`${prefix}:stats`);
-      expect(Number(stats.offerExpiryFailures)).toBeGreaterThan(0);
-      expect(stats.lastOfferExpiryAt).toBeUndefined(); // a failing scan is never shown successful
-      expect(Number(stats.lastEmailDispatchAt)).toBeGreaterThan(0);
 
-      // Stop replica A the way shutdown does (stop reconcile, bounded close, release locks) — scheduling continues on B.
-      const a = replicas[0]!;
-      a.runtime.beginShutdown();
-      a.scheduler.manager.stop();
-      await closeWorkersBounded(a.scheduler.scanWorkers, 10_000, quietLogger);
-      await a.scheduler.manager.close();
-      await a.scheduler.scanLock.close();
-      const bBefore = runsBy.get('B:email-dispatch') ?? 0;
-      await new Promise((r) => setTimeout(r, 5_000));
-      expect((runsBy.get('B:email-dispatch') ?? 0) - bBefore).toBeGreaterThanOrEqual(3);
-      // Schedulers were NOT removed by A's shutdown.
-      const q = new Queue(defs[0]!.queue, { connection: redis, prefix });
-      expect((await q.getJobSchedulers()).map((s) => s.key)).toEqual([schedulerIdOf(defs[0]!)]);
-      await q.close();
-
-      const b = replicas[1]!;
-      b.runtime.beginShutdown();
-      b.scheduler.manager.stop();
-      await closeWorkersBounded(b.scheduler.scanWorkers, 10_000, quietLogger);
-      await b.scheduler.manager.close();
-      await b.scheduler.scanLock.close();
-      await Promise.all(replicas.map((r) => r.redis.quit()));
+        await stopReplica(replicas[1]!);
+      } finally {
+        // A failed assertion above must not leave a replica running: under --runInBand its scan workers would keep
+        // scheduling scans and holding the real scan lock (crewflow:crewflow-scan-shifts:shift-monitor, the id
+        // scan-lock.integration.spec uses) for every later file in the same process.
+        for (const r of replicas) await stopReplica(r).catch(() => undefined);
+        await Promise.all(conns.map((c) => c.quit().catch(() => undefined)));
+      }
     });
   });
 });

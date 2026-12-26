@@ -191,7 +191,7 @@ DateTime? _parseDate(dynamic v) => v is String ? DateTime.tryParse(v) : null;
 class StaffShiftPresentation {
   StaffShiftPresentation.fromJson(Map<String, dynamic> json)
     : state = json['state'] as String,
-      homeLabel = json['homeLabel'] as String,
+      serverHomeLabel = json['homeLabel'] as String,
       isToday = json['isToday'] as bool,
       serverNow = DateTime.parse(json['serverNow'] as String),
       clockInAt = json['clockInAt'] == null
@@ -204,7 +204,10 @@ class StaffShiftPresentation {
           ? json['closedReason'] as String
           : null,
       canAccept = json['canAccept'] is bool ? json['canAccept'] as bool : null;
-  final String state, homeLabel;
+  final String state, serverHomeLabel;
+
+  /// The server's home label, with the same [workedAndClosed] rule as [label].
+  String get homeLabel => workedAndClosed ? 'Complete' : serverHomeLabel;
 
   /// [OfferClosedReason] value or null (absent on older servers).
   final String? closedReason;
@@ -214,13 +217,20 @@ class StaffShiftPresentation {
   final bool isToday;
   final DateTime serverNow;
   final DateTime? clockInAt, nextTransitionAt;
+
+  /// A worked shift whose post-shift window has closed. The server's
+  /// 'expired' state also covers an offer that expired unanswered (never
+  /// worked); only a shift with a server clock-in reads as complete. The one
+  /// rule for every surface (status control, calendar, detail state).
+  bool get workedAndClosed => state == 'expired' && clockInAt != null;
+
   String get label => switch (state) {
     'pending' => 'Pending',
     'confirmed' => 'Confirmed',
     'live' => 'Live',
     'clockedOut' => 'Clocked Out',
     'complete' => 'Complete',
-    'expired' => 'Expired',
+    'expired' => workedAndClosed ? 'Complete' : 'Expired',
     'cancelled' => 'Cancelled',
     'declined' => 'Declined',
     'ended' => 'Ended',

@@ -10,12 +10,13 @@ import { advance, freezeTime, releaseTime, useVirtualTime } from './support/virt
  */
 const OUT = path.resolve(__dirname, '.qa-shots/settings-nav-2026-10-19');
 const TAG = process.env.SHOT_TAG ?? 'after';
-const ROUTES: Array<[string, string]> = [
+const ROUTES: Array<[string, string, string?]> = [
   ['Profile', '/settings/profile'],
   ['Experience', '/settings/experience'],
-  ['Account', '/settings/account'],
+  ['Accounts', '/settings/account'],
   ['General', '/settings/my-workspace'],
-  ['Domains', '/settings/my-workspace/domains'],
+  // The Subdomain page has no row of its own (it is opened from General), so General stays selected on it.
+  ['Domains', '/settings/my-workspace/domains', 'General'],
   ['Members', '/settings/workspace/members'],
 ];
 const nav = (page: Page) => page.getByRole('complementary', { name: 'Settings navigation' });
@@ -35,13 +36,13 @@ async function expectSelected(page: Page, label: string) {
 
 test.use({ viewport: { width: 1440, height: 900 } });
 
-for (const [label, url] of ROUTES) {
+for (const [label, url, selected = label] of ROUTES) {
   test(`${label}: direct URL and reload select exactly one item`, async ({ page }) => {
     await fixtures(page);
     await page.goto(url);
-    await expectSelected(page, label);
+    await expectSelected(page, selected);
     await page.reload();
-    await expectSelected(page, label);
+    await expectSelected(page, selected);
     await page.waitForTimeout(400);
     await page.screenshot({ path: path.join(OUT, TAG, `${label.toLowerCase()}.png`), clip: { x: 0, y: 0, width: 520, height: 600 } });
   });
@@ -61,29 +62,29 @@ test('clicking moves the highlight (animated), Back/Forward follow the route', a
     const tick = () => { const el = document.querySelector('[aria-label="Settings navigation"] .nav-active-pill'); if (el) w.__s.push(Math.round(el.getBoundingClientRect().top)); if (performance.now() - t0 < 600) requestAnimationFrame(tick); };
     requestAnimationFrame(tick);
   });
-  await nav(page).getByRole('link', { name: 'Account' }).click();
+  await nav(page).getByRole('link', { name: 'Accounts' }).click();
   await expect(page).toHaveURL(/\/settings\/account$/); // navigation is not delayed by the animation
-  await expect(nav(page).locator('[aria-current="page"]')).toHaveAttribute('aria-label', 'Account'); // committed, frozen
+  await expect(nav(page).locator('[aria-current="page"]')).toHaveAttribute('aria-label', 'Accounts'); // committed, frozen
   await advance(page, 650);
   const tops = await page.evaluate(() => (window as unknown as { __s: number[] }).__s);
   await releaseTime(page);
   expect(new Set(tops).size).toBeGreaterThan(3); // slid through intermediate positions
-  await expectSelected(page, 'Account');
-  await nav(page).getByRole('link', { name: 'Domains' }).click();
-  await expectSelected(page, 'Domains');
+  await expectSelected(page, 'Accounts');
+  await nav(page).getByRole('link', { name: 'General' }).click();
+  await expectSelected(page, 'General');
   await page.goBack();
-  await expectSelected(page, 'Account');
+  await expectSelected(page, 'Accounts');
   await page.goBack();
   await expectSelected(page, 'Profile');
   await page.goForward();
-  await expectSelected(page, 'Account');
+  await expectSelected(page, 'Accounts');
 });
 
-test('nested route: the role editor under Members keeps Members selected; Domains never also lights General', async ({ page }) => {
+test('nested routes: the role editor keeps Members selected; the Subdomain page keeps General selected', async ({ page }) => {
   test.skip(TAG === 'before');
   await fixtures(page);
   await page.goto('/settings/my-workspace/domains');
-  await expectSelected(page, 'Domains');
+  await expectSelected(page, 'General');
   await page.goto('/settings/workspace/members/roles/role-1');
   await expectSelected(page, 'Members');
 });
@@ -113,13 +114,16 @@ test('collapsed and narrow sidebars keep exactly one selected item', async ({ pa
   await fixtures(page);
   await page.goto('/settings/account');
   await page.getByRole('button', { name: 'Collapse sidebar' }).click();
-  await expectSelected(page, 'Account');
+  await expectSelected(page, 'Accounts');
   await page.waitForTimeout(400); // width transition
   await expect.poll(() => nav(page).locator('.nav-active-pill').evaluate((el) => getComputedStyle(el).opacity)).toBe('1');
   await page.screenshot({ path: path.join(OUT, TAG, 'collapsed.png'), clip: { x: 0, y: 0, width: 300, height: 600 } });
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.getByRole('button', { name: 'Open navigation' }).click();
-  await expectSelected(page, 'Account');
+  // New UI: on a phone the bottom "Mobile workspace" bar opens the menu, and its Settings button the Settings navigation.
+  const mobileBar = page.getByRole('navigation', { name: 'Mobile workspace' });
+  await mobileBar.getByRole('button', { name: 'Open mobile menu' }).click();
+  await mobileBar.getByRole('button', { name: 'Settings' }).click();
+  await expectSelected(page, 'Accounts');
   await page.screenshot({ path: path.join(OUT, TAG, 'narrow-390.png') });
 });
 

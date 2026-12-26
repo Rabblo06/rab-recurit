@@ -577,10 +577,8 @@ describeIfDb('report email cancellation: S-6 audit + no replay, S-10 eligibility
       await tenantContext.runInTenantContext(ownerCtx(f), (m) => m.query(`UPDATE ${businessTables(m).shift} SET break_minutes = 40, updated_at = now() WHERE id = $1`, [f.shiftId]));
       expect(await runScheduler(f)).toMatchObject({ generated: 1, failed: 0 });
       const row = (await reportRows(f)).find((r) => r.status === 'PENDING' && r.target_user_id === vm.userId)!;
-      const env = app.get(EnvironmentService);
-      const hwsEnv = { get: (key: string) => (key === 'HWS_RUNTIME_ENABLED' ? true : env.get(key as never)) } as unknown as EnvironmentService;
       const refusingResolver = { resolve: async () => { throw new WorkspaceRoutingError('registry-missing'); } } as unknown as SchemaResolverService;
-      const { sends, run } = processorWithMockProvider(new TenantContextService(dataSource, refusingResolver, hwsEnv));
+      const { sends, run } = processorWithMockProvider(new TenantContextService(dataSource, refusingResolver));
       const attempts = await driveLikeBullmq((attemptsMade) => run(f.organisation.id, row.id, attemptsMade, 5));
       const after = await outboxRow(f, row.id);
       // eslint-disable-next-line no-console

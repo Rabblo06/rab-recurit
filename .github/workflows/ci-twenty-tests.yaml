@@ -12,7 +12,11 @@ on:
       - 'packages/rab-server/**'
       - 'packages/rab-worker/**'
       - 'packages/rab-shared/**'
+      # rab-server imports @rab/emails; the job builds it before the server.
+      - 'packages/rab-emails/**'
       - '.github/workflows/ci-twenty-tests.yaml'
+      # The digest-pinned postgres:<major>-alpine images this workflow pulls (a Dependabot digest bump).
+      - '.github/ci-images/**'
   workflow_dispatch:
 
 concurrency:
@@ -33,7 +37,8 @@ jobs:
         pg: ['16', '17', '18']
     services:
       redis:
-        image: redis:7-alpine
+        # redis:7-alpine index digest, read 2026-11-18 (7.4.12); equal to .github/ci-images/redis (Dependabot renews both)
+        image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
         ports: ['6379:6379']
         options: >-
           --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
@@ -42,7 +47,7 @@ jobs:
       DB_TARGET: local
       REDIS_URL: redis://localhost:6379
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/yarn-install
@@ -56,9 +61,10 @@ jobs:
           wk="$(openssl rand -hex 24)"; own="$(openssl rand -hex 24)"; secret="$(openssl rand -hex 32)"
           for v in "$su_pass" "$cf" "$app" "$wk" "$own" "$secret"; do echo "::add-mask::$v"; done
           mkdir -p "${RUNNER_TEMP}/pg"; printf '%s' "$su_pass" > "${RUNNER_TEMP}/pg/su"; chmod 644 "${RUNNER_TEMP}/pg/su"
+          pg_image="$(bash .github/ci-images/ref.sh "postgres-${{ matrix.pg }}")" # index digest, Dependabot-renewed
           docker run -d --name twenty-pg -p 127.0.0.1:5432:5432 -v "${RUNNER_TEMP}/pg/su:/run/su:ro" \
             -e POSTGRES_USER=ci_bootstrap -e POSTGRES_PASSWORD_FILE=/run/su -e POSTGRES_DB=postgres \
-            "postgres:${{ matrix.pg }}-alpine" -c crewflow.disposable_cluster=on > /dev/null
+            "${pg_image}" -c crewflow.disposable_cluster=on > /dev/null
           for i in $(seq 1 90); do docker exec twenty-pg pg_isready -h 127.0.0.1 -U ci_bootstrap -d postgres > /dev/null 2>&1 && break; sleep 1; done
           docker exec twenty-pg pg_isready -h 127.0.0.1 -U ci_bootstrap -d postgres > /dev/null
           url="postgres://ci_bootstrap:${su_pass}@127.0.0.1:5432/postgres"; echo "::add-mask::$url"
@@ -119,6 +125,134 @@ jobs:
             --json "--outputFile=${RUNNER_TEMP}/x22-pg${{ matrix.pg }}.json"
           # Prove it ran (not skipped): at least one passed, none failed.
           node -e 'const r=require(process.argv[1]);const t=r.testResults[0];const n=(s)=>t?t.assertionResults.filter((a)=>a.status===s).length:0;console.log(`ops-owner-login (PG${process.argv[2]}): passed=${n("passed")} failed=${n("failed")}`);process.exit(!t||n("passed")===0||n("failed")>0||n("pending")>0?1:0)' "${RUNNER_TEMP}/x22-pg${{ matrix.pg }}.json" "${{ matrix.pg }}"
+      # PR #227 (security review L3): the suites that broke, or would break, on a PostgreSQL major other than 16, on every
+      # supported major. Before #227 the Worker's in-process provisioner compared new workspaces with the PostgreSQL 16
+      # fingerprints (FAILED on 17 / 18), and PostgreSQL 18 reports RESTRICT foreign keys as 23001. ci-server / ci-worker run
+      # these on 16 only. C4: the Worker provisioner is gone; workspaces are built only on the server path
+      # (core.provision_workspace), so the owner-driven provisioning flow runs here instead: real workspaces built READY in
+      # the request on this major, which core.provision_workspace only reaches after checking this major's declared
+      # fingerprint. The Worker keeps the daily-check start-up identity gate. Not used here: server-path-provisioning-db
+      # (four of its tests need crewflow_app, which this owner-login database does not hand out, and jest reports a file
+      # with skipped tests as "focused", not "passed"), and server-path-structure-level, whose SL-3 needs the database as
+      # the fresh install left it. Here it is not: the X2.2 step above (ops-owner-login's beforeAll) runs
+      # `TRUNCATE core.organisation CASCADE`, which also empties core.upgrade_migration (its workspace_id FK →
+      # core.manager_workspace → core.organisation; TRUNCATE CASCADE empties whole referencing tables, instance rows with
+      # workspace_id NULL included), while core.hws_cutover_activation (no FK) keeps its row. Reproduced on the CI-pinned
+      # postgres:17 image (2026-12-11): after ci-db 4 instance rows incl. 0.7.0_HwsCutover_1786721540100 completed (by
+      # 0.8.0); after the catalogue step the same 4; after X2.2 0 rows, sentinel 1; SL-3 then fails exactly as in CI, and
+      # passes on a fresh build (also seen on postgres:16). A test-ordering artifact of this job, not a fresh-install gap.
+      # Four files, in band; each must run and pass (a renamed file fails the step, never a silent skip).
+      - name: PostgreSQL-major regressions (provisioning, payroll evidence, invite cleanup) on PostgreSQL ${{ matrix.pg }}
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          set -a; source "${RUNNER_TEMP}/test-database.env"; set +a
+          eval "$(node packages/rab-server/src/database/typeorm/scripts/twenty-test-env.cjs "$OWNER_DB" --source bootstrap)"
+          unset TWENTY_MODE_TESTS CREWFLOW_OWNER_BOOTSTRAP_PASSWORD CREWFLOW_WORKER_BOOTSTRAP_PASSWORD CREWFLOW_APP_BOOTSTRAP_PASSWORD CREWFLOW_BOOTSTRAP_PASSWORD
+          status=0
+          npx jest -c packages/rab-server/jest.config.ts --runInBand --testTimeout=180000             packages/rab-server/src/__tests__/integration/payroll-evidence-restrict.integration.spec.ts             packages/rab-server/src/__tests__/integration/workspace-provisioning-owner-flow.integration.spec.ts             --json "--outputFile=${RUNNER_TEMP}/majors-server-pg${{ matrix.pg }}.json" || status=$?
+          EMAIL_DRIVER=LOGGER WORKER_SCHEDULER=bullmq npx jest -c packages/rab-worker/jest.config.ts --runInBand --testTimeout=180000             packages/rab-worker/src/__tests__/integration/workspace-daily-checks-owner-login.integration.spec.ts             packages/rab-worker/src/__tests__/integration/account-invite-cleanup.integration.spec.ts             --json "--outputFile=${RUNNER_TEMP}/majors-worker-pg${{ matrix.pg }}.json" || status=$?
+          node -e '
+            const fs = require("fs"); let bad = 0, files = 0;
+            for (const f of process.argv.slice(1)) {
+              if (!fs.existsSync(f)) { console.error(`no jest result: ${f}`); bad = 1; continue; }
+              for (const t of JSON.parse(fs.readFileSync(f, "utf8")).testResults) {
+                files += 1;
+                const n = (s) => t.assertionResults.filter((a) => a.status === s).length;
+                const name = t.name.split(/[\\/]/).pop();
+                console.log(`${name}: passed=${n("passed")} failed=${n("failed")} pending=${n("pending")}`);
+                if (n("passed") === 0 || n("failed") > 0 || t.status !== "passed") bad = 1;
+              }
+            }
+            if (files !== 4) { console.error(`expected 4 spec files, ran ${files}`); bad = 1; }
+            process.exit(bad);' "${RUNNER_TEMP}/majors-server-pg${{ matrix.pg }}.json" "${RUNNER_TEMP}/majors-worker-pg${{ matrix.pg }}.json" || status=1
+          exit $status
+      # TO-1 (owner decision 2026-12-17): G-09's per-transaction role reset is folded into the binding SELECT and is
+      # transaction-local, kept only if every supported major behaves the same. These three files prove it on THIS major as
+      # crewflow_owner: every binder shape on a poisoned connection with no checkout hook (tenant-context-framing), the
+      # auth snapshot's membership + bind statement on a poisoned connection (auth-security-snapshot; TO1_REQUIRE_OWNER_LOGIN
+      # makes a non-owner login fail instead of returning early), and the checkout reset failing closed
+      # (checkout-role-reset-fail-closed). ci-server runs them on 16 only. Each file must run and pass, none skipped.
+      - name: TO-1 role reset (poisoned connection, checkout fail-closed) on PostgreSQL ${{ matrix.pg }}
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          set -a; source "${RUNNER_TEMP}/test-database.env"; set +a
+          eval "$(node packages/rab-server/src/database/typeorm/scripts/twenty-test-env.cjs "$OWNER_DB" --source bootstrap)"
+          unset TWENTY_MODE_TESTS CREWFLOW_OWNER_BOOTSTRAP_PASSWORD CREWFLOW_WORKER_BOOTSTRAP_PASSWORD CREWFLOW_APP_BOOTSTRAP_PASSWORD CREWFLOW_BOOTSTRAP_PASSWORD
+          status=0
+          TO1_REQUIRE_OWNER_LOGIN=true npx jest -c packages/rab-server/jest.config.ts --runInBand --testTimeout=180000 \
+            packages/rab-server/src/__tests__/integration/tenant-context-framing.integration.spec.ts \
+            packages/rab-server/src/__tests__/integration/auth-security-snapshot.integration.spec.ts \
+            packages/rab-server/src/__tests__/integration/checkout-role-reset-fail-closed.integration.spec.ts \
+            --json "--outputFile=${RUNNER_TEMP}/to1-pg${{ matrix.pg }}.json" || status=$?
+          node -e '
+            const r = require(process.argv[1]); let bad = 0;
+            for (const t of r.testResults) {
+              const n = (s) => t.assertionResults.filter((a) => a.status === s).length;
+              const name = t.name.split(/[\\/]/).pop();
+              console.log(`${name} (PG${process.argv[2]}): passed=${n("passed")} failed=${n("failed")} pending=${n("pending")}`);
+              if (n("passed") === 0 || n("failed") > 0 || n("pending") > 0 || t.status !== "passed") bad = 1;
+            }
+            if (r.testResults.length !== 3) { console.error(`expected 3 spec files, ran ${r.testResults.length}`); bad = 1; }
+            process.exit(bad);' "${RUNNER_TEMP}/to1-pg${{ matrix.pg }}.json" "${{ matrix.pg }}" || status=1
+          exit $status
+      # Backend speed Step 1 (#428; owner test matrix and decision A1, 2026-12-19): the per-request refresh-token family checks
+      # planned as their executing roles at four history sizes (fresh, 320 + 1, 30-day 960 + 1, 90-day 2,880 + 1), and the
+      # migration's definition check run against this major's real catalog. ci-server runs the same file on 16 only. One file,
+      # in band; it must run and pass with nothing skipped (a renamed file or zero passed tests fails the step).
+      - name: Refresh-token live-family index plans and definition check on PostgreSQL ${{ matrix.pg }}
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          set -a; source "${RUNNER_TEMP}/test-database.env"; set +a
+          eval "$(node packages/rab-server/src/database/typeorm/scripts/twenty-test-env.cjs "$OWNER_DB" --source bootstrap)"
+          unset TWENTY_MODE_TESTS CREWFLOW_OWNER_BOOTSTRAP_PASSWORD CREWFLOW_WORKER_BOOTSTRAP_PASSWORD CREWFLOW_APP_BOOTSTRAP_PASSWORD CREWFLOW_BOOTSTRAP_PASSWORD
+          status=0
+          npx jest -c packages/rab-server/jest.config.ts --runInBand --testTimeout=300000 \
+            packages/rab-server/src/__tests__/integration/refresh-token-live-family-index.integration.spec.ts \
+            --json "--outputFile=${RUNNER_TEMP}/rt-live-family-pg${{ matrix.pg }}.json" || status=$?
+          node -e '
+            const fs = require("fs"); const f = process.argv[1];
+            if (!fs.existsSync(f)) { console.error(`no jest result: ${f}`); process.exit(1); }
+            const r = JSON.parse(fs.readFileSync(f, "utf8")); let bad = 0;
+            if (r.testResults.length !== 1) { console.error(`expected 1 spec file, ran ${r.testResults.length}`); bad = 1; }
+            for (const t of r.testResults) {
+              const n = (s) => t.assertionResults.filter((a) => a.status === s).length;
+              console.log(`${t.name.split(/[\\/]/).pop()} (PG${process.argv[2]}): passed=${n("passed")} failed=${n("failed")} pending=${n("pending")}`);
+              if (n("passed") === 0 || n("failed") > 0 || n("pending") > 0 || t.status !== "passed") bad = 1;
+            }
+            process.exit(bad);' "${RUNNER_TEMP}/rt-live-family-pg${{ matrix.pg }}.json" "${{ matrix.pg }}" || status=1
+          exit $status
+      # #432 (owner-approved, SQL-REVIEW §85.9a): T23 of the audit-ship outbox spec on every supported major, not only on
+      # ci-server's 16. The real claim function at a 100k backlog, calls 1-6 on one fresh connection (PG18's SQL-function
+      # plan cache makes calls 1-5 custom plans unless the function forces a generic one): each must use
+      # audit_ship_pending_claim_idx and finish in under 1 s. With it, the two start-up gate cases (§85.9a item 2: the
+      # trigger gate on this major's real catalog, including an enqueue trigger re-created with WHEN (false)). Only these
+      # three are selected here (the rest of the spec runs on ci-server); the check below fails the step unless exactly
+      # these three ran and passed.
+      - name: '#432 T23 audit-ship claim plan (calls 1-6 at 100k) and the trigger start-up gate, on PostgreSQL ${{ matrix.pg }}'
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          set -a; source "${RUNNER_TEMP}/test-database.env"; set +a
+          eval "$(node packages/rab-server/src/database/typeorm/scripts/twenty-test-env.cjs "$OWNER_DB" --source bootstrap)"
+          unset TWENTY_MODE_TESTS CREWFLOW_OWNER_BOOTSTRAP_PASSWORD CREWFLOW_WORKER_BOOTSTRAP_PASSWORD CREWFLOW_APP_BOOTSTRAP_PASSWORD CREWFLOW_BOOTSTRAP_PASSWORD
+          status=0
+          npx jest -c packages/rab-server/jest.config.ts --runInBand --testTimeout=180000 \
+            packages/rab-server/src/__tests__/integration/audit-ship-outbox.integration.spec.ts -t '^#432 audit-ship outbox \(integration, migration AuditShipOutbox1786724400000 applied\) (T23 cost|start-up gate)' \
+            --json "--outputFile=${RUNNER_TEMP}/t23-pg${{ matrix.pg }}.json" || status=$?
+          node -e '
+            const r = require(process.argv[1]);
+            const all = r.testResults.flatMap((f) => f.assertionResults);
+            const ran = all.filter((a) => a.status !== "pending");
+            for (const a of ran) console.log(`${a.title.slice(0, 70)}...: ${a.status}`);
+            const t23 = ran.filter((a) => a.title.startsWith("T23 "));
+            const gate = ran.filter((a) => a.title.startsWith("start-up gate"));
+            const ok = r.testResults.length === 1 && ran.length === 3 && t23.length === 1 && gate.length === 2 && ran.every((a) => a.status === "passed");
+            if (!ok) console.error("T23 and the two start-up gate cases did not each run and pass exactly once on this major");
+            process.exit(ok ? 0 : 1);' "${RUNNER_TEMP}/t23-pg${{ matrix.pg }}.json" || status=1
+          exit $status
       - name: Lifecycle scenarios (owner login, the real migrate child; transition is covered by ci-migration-security owner-login)
         if: success() || failure()
         run: |
@@ -127,7 +261,7 @@ jobs:
             packages/rab-server/src/database/typeorm/scripts/twenty-mode-check.ts lifecycle --report "${RUNNER_TEMP}/twenty-scenarios-pg${{ matrix.pg }}.json"
         env:
           TWENTY_PG_CONTAINER: twenty-pg
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: twenty-findings-pg${{ matrix.pg }}

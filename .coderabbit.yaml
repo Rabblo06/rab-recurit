@@ -46,6 +46,6 @@ reviews:
     - path: 'packages/rab-docker/**'
       instructions: >-
         No secrets or real credentials. Production compose must not set the Phase D mode variables, and must not override
-        the committed CREWFLOW_PROVISIONER_ENABLED or HWS_RUNTIME_ENABLED values.
+        the committed CREWFLOW_PROVISIONER_ENABLED value, and must not set the retired HWS_RUNTIME_ENABLED at all (Part C4).
 chat:
   auto_reply: true

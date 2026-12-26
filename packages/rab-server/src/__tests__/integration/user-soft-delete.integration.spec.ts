@@ -29,7 +29,7 @@ import { businessTables } from '../../engine/core-modules/tenant/business-tables
 /**
  * Owner decision 0g (2026-11-14): user deletion the Twenty way (twentyhq/twenty @ eedb0a73 user.service.ts:259-283 —
  * soft delete, memberships removed, last-admin refusal). Abuse cases on real Postgres with RLS on, real HTTP routes and the
- * real sign-in paths, no mocks; run with HWS on (the default outside production) and off (HWS_RUNTIME_ENABLED=false):
+ * real sign-in paths, no mocks (one schema per workspace, the only mode since Part C4):
  *   - a deleted user cannot sign in again: password, refresh token, live access token, existing web-session cookie, OIDC
  *     (linked identity and first-time link);
  *   - history (offer, attendance, payroll record) stays readable through the product's own list endpoints, naming the

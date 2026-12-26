@@ -18,7 +18,7 @@
 import 'reflect-metadata';
 import { DataSource } from 'typeorm';
 
-import { LATEST_WORKSPACE_MODULE_VERSION } from '../../database/typeorm/workspace-schema/workspace-schema-modules';
+import { codeWorkspaceStructureLevel } from '../../engine/core-modules/upgrade/workspace-structure-level';
 
 import { AuthContext } from '../../engine/core-modules/tenant/auth-context.interface';
 import { SEARCH_PATH_TRAP_VAR } from '../../engine/core-modules/tenant/business-tables';
@@ -31,7 +31,8 @@ import { integrationTestDatabase } from '../../database/typeorm/core/integration
 // as before the Workspace Metadata Cache existed — caching itself is covered separately in
 // workspace-metadata-cache.integration.spec.ts.
 function noCacheStub(): WorkspaceMetadataCacheService {
-  return { resolveSchema: async (_id: string, fetch: () => Promise<unknown>) => fetch() } as unknown as WorkspaceMetadataCacheService;
+  // invalidate: the resolver drops a cached value it does not trust (WorkspaceMetadataCacheService.invalidate); nothing is cached here.
+  return { resolveSchema: async (_id: string, fetch: () => Promise<unknown>) => fetch(), invalidate: async () => undefined } as unknown as WorkspaceMetadataCacheService;
 }
 
 jest.setTimeout(120_000);
@@ -198,7 +199,7 @@ describe('Workspace registry, SchemaResolver and WorkspaceExecutionContext (inte
     for (const [org, ws] of [[ORG_A, WS_A], [ORG_B, WS_B]] as const) {
       await owner.transaction(async (m) => {
         await m.query(`SELECT set_config('rab.organisation_id',$1,true)`, [org]);
-        await m.query(`UPDATE core.workspace_schema_registry SET module_version = $2 WHERE workspace_id = $1`, [ws, LATEST_WORKSPACE_MODULE_VERSION]);
+        await m.query(`UPDATE core.workspace_schema_registry SET module_version = $2 WHERE workspace_id = $1`, [ws, codeWorkspaceStructureLevel()]); // review C-1a: once the cutover is active, served only at the code level
       });
     }
     // A third, registered-but-not-provisioned workspace (PROVISIONING) for the not-ready test.
@@ -255,6 +256,18 @@ describe('Workspace registry, SchemaResolver and WorkspaceExecutionContext (inte
   it('an explicit cross-schema query under A context returns no B rows (RLS holds with the schema bypassed)', async () => {
     const rows = await execCtx.run(ctxOf(ORG_A, WS_A, USER_A), (m) => m.query(`SELECT label FROM ${SCHEMA_B}.probe`));
     expect(rows).toEqual([]);
+  });
+
+  it('jit = off inside the transaction (jit-off.constants.ts layer 1), transaction-local: not left on the connection after COMMIT', async () => {
+    const jit = (m: { query: (sql: string) => Promise<unknown> }) => m.query(`SELECT current_setting('jit') AS jit`) as Promise<Array<{ jit: string }>>;
+    // `app` is pool max 1: the session is explicitly ON, so the 'off' can only come from the binding, and 'on' must be back.
+    await app.query('SET jit = on');
+    try {
+      expect(await execCtx.run(ctxOf(ORG_A, WS_A, USER_A), (m) => jit(m))).toEqual([{ jit: 'off' }]);
+      expect(await jit(app)).toEqual([{ jit: 'on' }]);
+    } finally {
+      await app.query('RESET jit');
+    }
   });
 
   it('a missing context fails closed before any SQL', async () => {

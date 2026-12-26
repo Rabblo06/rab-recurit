@@ -17,6 +17,7 @@ import { EmailOutbox, NotificationPreference, Organisation, RefreshToken, Role, 
 import { EmailService } from '@rab/server/engine/core-modules/email/email.service';
 import { createEmailSendProcessor } from '../../queues/rab-email/email-send.processor';
 import { ManagerProfile } from '@rab/server/modules/manager/entities/manager-profile.entity';
+import { STAFF_ROLE_PERMISSIONS } from '@rab/server/modules/staff/services/staff.service';
 import { ManagerWorkspace } from '@rab/server/modules/manager-workspace/entities/manager-workspace.entity';
 import { Notification } from '@rab/server/modules/notification/entities/notification.entity';
 import { NotificationService } from '@rab/server/modules/notification/services/notification.service';
@@ -38,7 +39,6 @@ import { createAdminDataSource } from './helpers/admin-datasource';
 import { generateFixturePassword } from './helpers/fixture-password';
 import { integrationTestDatabaseReady } from '@rab/server/database/typeorm/core/integration-test-database-gate';
 import { provisionFixtureWorkspace } from './helpers/test-identities';
-import { hwsRuntimeOn } from './helpers/hws-fixtures';
 
 const FIXTURE_PASSWORD = generateFixturePassword();
 
@@ -158,6 +158,13 @@ describeIfDb('worker operations abuse cases (integration)', () => {
       if (!staffRole) {
         const staffRoleResult = await manager.insert(Role, { organisationId, key: 'staff', name: 'Staff', isSystem: true });
         staffRole = await manager.findOneByOrFail(Role, { id: staffRoleResult.identifiers[0]!.id as string });
+        // The production `staff` permission set (attendance.clock included): since SF-2, AttendanceService's staff-app
+        // methods re-check the route's attendance.clock, so a role with no grants is refused before the clock window.
+        await manager.query(
+          `INSERT INTO core.role_permission (role_id, permission_id, organisation_id)
+           SELECT $1, p.id, $2 FROM core.permission p WHERE p.key = ANY($3::text[])`,
+          [staffRole.id, organisationId, STAFF_ROLE_PERMISSIONS],
+        );
       }
       await manager.insert(UserRole, { userId: staffUserId, roleId: staffRole.id, organisationId });
       const staffProfile = await manager.save(StaffProfile, {
@@ -280,20 +287,17 @@ describeIfDb('worker operations abuse cases (integration)', () => {
       // unknown workspace has no registry row, so the binder refuses before ANY business SQL runs (WorkspaceRoutingError
       // 'registry-missing', matched by name + code). Before C2-7 the hand-built harness pointed search_path at a schema that
       // does not exist and the service's own SELECT failed with 42P01 / 3F000; the refusal now happens one layer earlier.
-      // With HWS off the binder binds core and the service sees 0 rows (RLS).
       const foreign = () => withContext({...ctx,organisationId:randomUUID(),workspaceId:randomUUID()},m=>new PostShiftLifecycleService(auditService).advance(m,id));
-      if (hwsRuntimeOn()) await expect(foreign()).rejects.toMatchObject({ name: WorkspaceRoutingError.name, code: 'registry-missing' });
-      else expect(await foreign()).toBe(0);
+      await expect(foreign()).rejects.toMatchObject({ name: WorkspaceRoutingError.name, code: 'registry-missing' });
       // The real attack (review L3): the row's OWN workspace schema bound with another organisation's GUCs. The row is due
       // again (clock-out reset to 3 h ago), so a non-zero result would be a real cross-tenant write.
       await withContext(ctx,m=>m.query(`UPDATE ${businessTables(m).attendance} SET clock_out_at=now()-interval '3 hours' WHERE id=$1`,[id]));
       // (a) The real binder with the other organisation's context. HWS on: the registry is FORCE RLS, so the other organisation
       //     cannot resolve the workspace at all ('registry-missing', nothing runs) — unless the resolution is served from the
       //     workspace metadata cache (WORKSPACE_METADATA_CACHE_ENABLED, off by default), which binds the row's schema and
-      //     leaves the row to RLS: (b) proves that leg deterministically. HWS off: core bound, RLS hides the row (0).
+      //     leaves the row to RLS: (b) proves that leg deterministically.
       const wrongOrg = () => withContext({...ctx,organisationId:randomUUID()},m=>new PostShiftLifecycleService(auditService).advance(m,id));
-      if (!hwsRuntimeOn()) expect(await wrongOrg()).toBe(0);
-      else if (!app.get(EnvironmentService).get('WORKSPACE_METADATA_CACHE_ENABLED')) await expect(wrongOrg()).rejects.toMatchObject({ name: WorkspaceRoutingError.name, code: 'registry-missing' });
+      if (!app.get(EnvironmentService).get('WORKSPACE_METADATA_CACHE_ENABLED')) await expect(wrongOrg()).rejects.toMatchObject({ name: WorkspaceRoutingError.name, code: 'registry-missing' });
       else await expect(wrongOrg().catch((e: unknown) => (e instanceof WorkspaceRoutingError && e.code === 'registry-missing' ? 0 : Promise.reject(e)))).resolves.toBe(0);
       // (b) The L3 shape exactly, on the real binding: the row's own workspace schema resolved and bound by runInTenantContext,
       //     then only the identity GUC re-pointed at another organisation (right schema, wrong tenant). RLS and the service's
@@ -362,7 +366,7 @@ describeIfDb('worker operations abuse cases (integration)', () => {
   });
 
   describe('shift monitor — no-show detection', () => {
-    it('a confirmed assignment on a shift that started 40 minutes ago with no attendance transitions to NO_SHOW and notifies the assigning manager', async () => {
+    it('a confirmed assignment on a shift that started 40 minutes ago with no attendance is FLAGGED as a no-show (seat stays CONFIRMED, BUG-004) and notifies the assigning manager', async () => {
       const fx = await seedOrgFixture('noshow');
       const startsAt = new Date(Date.now() - 40 * 60 * 1000);
       const { assignmentId } = await seedConfirmedAssignment(fx, startsAt, new Date(startsAt.getTime() + 8 * 3600 * 1000));
@@ -372,7 +376,11 @@ describeIfDb('worker operations abuse cases (integration)', () => {
       const assignment = await withContext({ organisationId: fx.organisationId, workspaceId: fx.workspaceId, userId: fx.managerUserId }, (m) =>
         m.findOneByOrFail(ShiftAssignment, { id: assignmentId }),
       );
-      expect(assignment.status).toBe(ShiftAssignmentStatus.NO_SHOW);
+      expect(assignment.status).toBe(ShiftAssignmentStatus.CONFIRMED); // BUG-004 (W4 (a)): the mark is a flag, not a status change
+      const [flag] = await withContext({ organisationId: fx.organisationId, workspaceId: fx.workspaceId, userId: fx.managerUserId }, (m) =>
+        m.query(`SELECT status FROM core.worker_event WHERE event_key = $1`, [`no-show:${assignmentId}`]),
+      );
+      expect(flag?.status).toBe('completed');
 
       const notified = await withContext({ organisationId: fx.organisationId, workspaceId: fx.workspaceId, userId: fx.managerUserId }, (m) =>
         m.find(Notification, { where: { userId: fx.managerUserId, type: NotificationType.SHIFT_ASSIGNMENT_NO_SHOW, relatedEntityId: assignmentId } }),
@@ -685,8 +693,17 @@ describeIfDb('worker operations abuse cases (integration)', () => {
       const assignmentBAfter = await withContext({ organisationId: fxB.organisationId, workspaceId: fxB.workspaceId, userId: fxB.managerUserId }, (m) =>
         m.findOneByOrFail(ShiftAssignment, { id: assignmentB }),
       );
-      expect(assignmentAAfter.status).toBe(ShiftAssignmentStatus.NO_SHOW);
-      expect(assignmentBAfter.status).toBe(ShiftAssignmentStatus.NO_SHOW);
+      // BUG-004: the no-show is a flag (the seat stays confirmed); each org's own ledger row proves each was processed in scope.
+      expect(assignmentAAfter.status).toBe(ShiftAssignmentStatus.CONFIRMED);
+      expect(assignmentBAfter.status).toBe(ShiftAssignmentStatus.CONFIRMED);
+      const flagA = await withContext({ organisationId: fxA.organisationId, workspaceId: fxA.workspaceId, userId: fxA.managerUserId }, (m) =>
+        m.query(`SELECT status, organisation_id FROM core.worker_event WHERE event_key = $1`, [`no-show:${assignmentA}`]),
+      );
+      const flagB = await withContext({ organisationId: fxB.organisationId, workspaceId: fxB.workspaceId, userId: fxB.managerUserId }, (m) =>
+        m.query(`SELECT status, organisation_id FROM core.worker_event WHERE event_key = $1`, [`no-show:${assignmentB}`]),
+      );
+      expect(flagA).toEqual([{ status: 'completed', organisation_id: fxA.organisationId }]);
+      expect(flagB).toEqual([{ status: 'completed', organisation_id: fxB.organisationId }]);
 
       // Org A's manager can never see org B's no-show notification, and vice versa (real RLS, not just a filtered query).
       const orgAVisibleToOrgB = await withContext({ organisationId: fxB.organisationId, workspaceId: fxB.workspaceId, userId: fxB.managerUserId }, (m) =>

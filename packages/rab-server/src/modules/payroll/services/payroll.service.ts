@@ -1,6 +1,7 @@
 import {
   assertSafePence,
   assertTransition,
+  NotificationType,
   payForMinutes,
   PAYROLL_RECORD_TRANSITIONS,
   PayrollRecordStatus,
@@ -12,19 +13,24 @@ import { FieldPolicyService } from '../../identity/member-access/field-policy.se
 import { EntityManager } from 'typeorm';
 
 import { AuditAction, AuditService } from '../../../engine/core-modules/audit/audit.service';
+import { StepUpReauthService } from '../../../engine/core-modules/auth/services/step-up-reauth.service';
 import { PermissionsService } from '../../../engine/core-modules/permissions/permissions.service';
 import { ResourceScopeService } from '../../../engine/core-modules/resource-scope/resource-scope.service';
 import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.interface';
 import { businessTables } from '../../../engine/core-modules/tenant/business-tables';
 import { TenantContextService } from '../../../engine/core-modules/tenant/tenant-context.service';
 import { RealtimeEventService, RealtimeEventType } from '../../../engine/core-modules/realtime/realtime-event.service';
+import { NotificationService } from '../../notification/services/notification.service';
 import { ShiftStatementWakeService } from '../../../engine/core-modules/statement-wake/shift-statement-wake.service';
 import { payrollAudience, RealtimeRecipient } from '../../../engine/core-modules/realtime/realtime-recipients';
 import { PaginationDto, paginationSkipTake } from '../../../engine/dto/pagination.dto';
 import { assignmentTimeSql } from '../../scheduling/utils/assignment-time';
+import { effectiveRoleSql, staffRoleJoinSql } from '../../scheduling/utils/staff-role';
 import { ListPayrollRecordsDto } from '../dto/payroll-record.dto';
 import { publicStatementState, ShiftStatementState } from '../constants/shift-statement';
 import { Allocation, allocateRecords, AllocationStatus } from './payroll-allocation';
+import { HolidayPayService } from './holiday-pay.service';
+import { assertRejectionReasonHasNoMoneyFigure } from './rejection-reason-money';
 
 /** Statuses in which the gross pay counts as approved (staff History shows the shift; `payrollApprovedPence` is set). */
 export const PAYROLL_APPROVED_STATUSES: readonly PayrollRecordStatusType[] = [
@@ -83,8 +89,11 @@ export interface PayrollRecordList {
   counts: Partial<Record<PayrollRecordStatusType, number>>;
 }
 
-/** Why one id of a bulk approval was not approved. `not_found` covers unknown AND other-workspace ids alike (no disclosure). */
-export type BulkBlockReason = 'not_found' | 'not_ready' | 'own_hours';
+/**
+ * Why one id of a bulk approval was not approved. `not_found` covers unknown AND other-workspace ids alike (no disclosure).
+ * `prepared_by_you`: the caller finalised the shift report that created the record (owner decision 5, maker-checker).
+ */
+export type BulkBlockReason = 'not_found' | 'not_ready' | 'own_hours' | 'prepared_by_you';
 
 export interface BulkApproveResult {
   approved: PayrollRecordView[];
@@ -191,7 +200,8 @@ function viewSelect(manager: EntityManager): string {
   JOIN ${t.shift_assignment} sa ON sa.id = a.shift_assignment_id
   JOIN ${t.shift} s ON s.id = pr.shift_id
   JOIN ${t.venue} v ON v.id = s.venue_id
-  JOIN ${t.job_role} jr ON jr.id = s.job_role_id
+  ${staffRoleJoinSql('sa')}
+  JOIN ${t.job_role} jr ON jr.id = ${effectiveRoleSql('s')}
   JOIN ${t.staff_profile} sp ON sp.id = pr.staff_profile_id
   JOIN core."user" u ON u.id = sp.user_id
   WHERE pr.organisation_id = $1 AND pr.workspace_id = $2`;
@@ -241,12 +251,14 @@ function toView(r: Record<string, unknown>): PayrollRecordView {
   };
 }
 
-export function payrollStage(status: string | null): PayrollStage {
+/** `rejected`: the record carries a rejection (decision 6: a rejected record is back in draft, shown as rejected until re-checked). */
+export function payrollStage(status: string | null, rejected = false): PayrollStage {
   if (!status) return 'in_progress';
   if (status === PayrollRecordStatus.PENDING_APPROVAL) return 'ready';
   if ((PAYROLL_APPROVED_STATUSES as readonly string[]).includes(status)) return 'completed';
   if (status === PayrollRecordStatus.REJECTED) return 'rejected';
-  return 'in_progress'; // draft / corrected: not approvable, not completed
+  if (status === PayrollRecordStatus.DRAFT && rejected) return 'rejected';
+  return 'in_progress'; // draft (never rejected) / corrected: not approvable, not completed
 }
 
 interface LockedRecord {
@@ -258,17 +270,45 @@ interface LockedRecord {
   worked_minutes: number;
   amount_pence: string;
   staff_user_id: string;
+  /** Who finalised the shift report that created this record (`shift_report.finalised_by`); null when not readable. */
+  finalised_by: string | null;
+  /** Who reviewed this record's attendance seat (`shift_assignment.attendance_reviewed_by`); a preparer too (review of #335). */
+  reviewed_by: string | null;
+  /** Everyone the insert-only audit history names as having finalised this report or reviewed this seat (never edited). */
+  history_preparers: string[] | null;
+  /** The history holds the finalisation BY the live finaliser and the review BY the live reviewer (fail closed when not). */
+  has_history: boolean;
 }
 
 const NOT_READY_MESSAGE = 'This payroll record is not ready for approval.';
 const OWN_HOURS_MESSAGE = 'You cannot approve payroll for your own hours.';
+const PREPARED_BY_YOU_MESSAGE = 'You reviewed or finalised the timesheet for these hours, so another payroll approver must approve them.';
+const PREPARER_UNKNOWN_MESSAGE = 'This payroll record cannot be approved because the finalised timesheet it came from could not be found.';
 const NOT_FOUND_MESSAGE = 'Payroll can\'t be approved until verified hours and pay are available.';
+
+/**
+ * Owner decision 5 (2026-11-21), maker-checker, no override: the approver is never the person who prepared the pay. A record
+ * is prepared by finalising its shift report (ShiftReportService.finalise creates it in the same transaction), so its preparer
+ * is `shift_report.finalised_by`; whoever reviewed the attendance seat (`shift_assignment.attendance_reviewed_by`) prepared it
+ * too, and so does anyone the insert-only audit history names as finaliser or reviewer (the live columns are writable). An
+ * unknown finaliser or reviewer, or missing history, = refused (fail closed), never "not the caller". The same rule is enforced by the database
+ * (`core.payroll_record_guard()`, PayrollMakerCheckerBackstop1786723020000).
+ */
+function preparerBlock(record: LockedRecord, ctx: AuthContext): { reason: 'prepared_by_you' | 'not_ready'; message: string } | null {
+  const historical = record.history_preparers ?? [];
+  if (record.finalised_by === ctx.userId || record.reviewed_by === ctx.userId || historical.includes(ctx.userId)) {
+    return { reason: 'prepared_by_you', message: PREPARED_BY_YOU_MESSAGE };
+  }
+  if (!record.finalised_by || !record.reviewed_by || !record.has_history) return { reason: 'not_ready', message: PREPARER_UNKNOWN_MESSAGE };
+  return null;
+}
 
 /**
  * Payroll approval (owner rule 2026-10-20). Five layers on every decision:
  *  1. route: `PermissionGuard(payroll.approve)` + `RequireWorkspaceGuard` + `@ManagerApplication()` (no mobile session);
  *  2. here: the permission is re-checked inside the transaction, Venue Managers are refused categorically (403), the
- *     workspace must be bound, and the approver can never be the worker whose hours these are;
+ *     workspace must be bound, the approver can never be the worker whose hours these are, nor the person who finalised
+ *     the timesheet that created the record, and approving needs a fresh step-up (owner decision 5, no override);
  *  3. every query is pinned to `ctx.organisationId` AND `ctx.workspaceId` (records of another workspace are 404);
  *  4. `payroll_record` RLS (tenant, non-venue workspace manager);
  *  5. the tighter RLS predicates: INSERT mirrors an approved attendance exactly, UPDATE refuses own-hours approval and
@@ -285,6 +325,10 @@ export class PayrollService {
   /** C1b realtime outbox — property-injected so the constructor signature is unchanged. */
   @Inject(RealtimeEventService)
   private readonly realtimeEvents!: RealtimeEventService;
+
+  /** Owner decision 4: the holiday pay of each record is frozen in its approval transaction (property-injected). */
+  @Inject(HolidayPayService)
+  private readonly holidayPay!: HolidayPayService;
 
   /**
    * C1b realtime (inside the caller's transaction): payroll.record_changed → ONLY workspace members who may read payroll
@@ -306,6 +350,17 @@ export class PayrollService {
 
   @Inject(FieldPolicyService)
   private readonly fieldPolicy!: FieldPolicyService;
+
+  /** Owner decision 6: the rejection notices (in the same transaction as the decision). Property-injected, not optional. */
+  @Inject(NotificationService)
+  private readonly notifications!: NotificationService;
+
+  /**
+   * Owner decision 5: approving needs a fresh step-up of THIS session (password, plus the authenticator code when the approver
+   * has one). Property-injected (constructor signature unchanged) and NOT optional: without it, approval cannot run.
+   */
+  @Inject(StepUpReauthService)
+  private readonly stepUp!: StepUpReauthService;
 
   /**
    * Phase X J1b: after the approving (or retrying) transaction COMMITS, wake the Worker's statement dispatcher. A hint only:
@@ -417,7 +472,7 @@ export class PayrollService {
       const rows: Array<Record<string, unknown>> = await manager.query(
         // sql-injection-reviewed: interpolates a module-level SQL constant / constant fragment; every request value is a bound $n parameter.
         `SELECT a.id AS attendance_id, a.status AS attendance_status, pr.id AS payroll_record_id, pr.status AS payroll_status,
-                pr.worked_minutes, pr.pay_rate_pence, pr.amount_pence, ${STATEMENT_SELECT},
+                pr.worked_minutes, pr.pay_rate_pence, pr.amount_pence, (pr.rejected_at IS NOT NULL) AS was_rejected, ${STATEMENT_SELECT},
                 sp.id AS staff_profile_id, sp.staff_ref, sp.employment_status, sp.default_pay_rate_pence, (sp.user_id = $3) AS own_hours,
                 u.first_name, u.last_name, u.email, v.name AS venue_name, jr.name AS role_name,
                 ${start} AS starts_at, ${assignmentTimeSql().end} AS ends_at
@@ -425,7 +480,8 @@ export class PayrollService {
            JOIN ${t.shift_assignment} sa ON sa.id = a.shift_assignment_id
            JOIN ${t.shift} s ON s.id = a.shift_id
            JOIN ${t.venue} v ON v.id = s.venue_id
-           JOIN ${t.job_role} jr ON jr.id = s.job_role_id
+           ${staffRoleJoinSql('sa')}
+           JOIN ${t.job_role} jr ON jr.id = ${effectiveRoleSql('s')}
            JOIN ${t.staff_profile} sp ON sp.id = a.staff_profile_id
            JOIN core."user" u ON u.id = sp.user_id
            LEFT JOIN ${t.payroll_record} pr ON pr.attendance_id = a.id AND pr.organisation_id = $1 AND pr.workspace_id = $2
@@ -450,7 +506,7 @@ export class PayrollService {
             attendanceId: r.attendance_id as string,
             payrollRecordId: recordId,
             payrollStatus: (r.payroll_status as PayrollRecordStatusType) ?? null,
-            stage: payrollStage((r.payroll_status as string) ?? null),
+            stage: payrollStage((r.payroll_status as string) ?? null, Boolean(r.was_rejected)),
             attendanceStatus: r.attendance_status as string,
             staffProfileId: r.staff_profile_id as string,
             staffName: `${r.first_name} ${r.last_name}`,
@@ -497,7 +553,8 @@ export class PayrollService {
            JOIN ${t.shift_assignment} sa ON sa.id = a.shift_assignment_id
            JOIN ${t.shift} s ON s.id = pr.shift_id
            JOIN ${t.venue} v ON v.id = s.venue_id
-           JOIN ${t.job_role} jr ON jr.id = s.job_role_id
+           ${staffRoleJoinSql('sa')}
+           JOIN ${t.job_role} jr ON jr.id = ${effectiveRoleSql('s')}
           WHERE ${where}
           ORDER BY pr.approved_at DESC, pr.id
           LIMIT $5 OFFSET $6`,
@@ -529,14 +586,23 @@ export class PayrollService {
     });
   }
 
-  /** Single approve: 404 outside the workspace, 409 unless pending_approval, 403 for own hours. */
+  /**
+   * Single approve: fresh step-up first (403 STEP_UP_REQUIRED), then 404 outside the workspace, 409 unless pending_approval,
+   * 403 for own hours, 403 when the caller prepared it (finalised its timesheet), 409 when its preparer cannot be read.
+   * The step-up runs BEFORE the transaction: it opens its own short transactions, and must never hold a second pool
+   * connection while this one is open.
+   */
   async approve(ctx: AuthContext, id: string): Promise<PayrollRecordView> {
+    await this.stepUp.assertFreshSecondFactorForAction(ctx, 'payroll.record.approve');
     return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
       await this.assertPayrollAccess(manager, ctx, PermissionFlag.PAYROLL_APPROVE);
       const [record] = await this.lockRecords(manager, ctx, [id]);
       if (!record) throw new NotFoundException('Payroll record not found.');
       assertTransition(PAYROLL_RECORD_TRANSITIONS, record.status, PayrollRecordStatus.APPROVED);
       if (record.staff_user_id === ctx.userId) throw new ForbiddenException(OWN_HOURS_MESSAGE);
+      const prepared = preparerBlock(record, ctx);
+      if (prepared?.reason === 'prepared_by_you') throw new ForbiddenException(prepared.message);
+      if (prepared) throw new ConflictException(prepared.message);
       await this.applyApproval(manager, ctx, [record], false);
       const [view] = await this.views(manager, ctx, [id]);
       return view!;
@@ -551,6 +617,8 @@ export class PayrollService {
    * `not_found` deliberately does not distinguish "unknown" from "another workspace's record".
    */
   async bulkApprove(ctx: AuthContext, ids: string[]): Promise<BulkApproveResult> {
+    // Decision 5: one fresh step-up covers the whole batch; before the transaction (see approve()).
+    await this.stepUp.assertFreshSecondFactorForAction(ctx, 'payroll.record.approve');
     return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
       await this.assertPayrollAccess(manager, ctx, PermissionFlag.PAYROLL_APPROVE);
       const found = new Map((await this.lockRecords(manager, ctx, ids)).map((r) => [r.id, r]));
@@ -563,6 +631,8 @@ export class PayrollService {
           blocked.push({ id, reason: 'not_ready', message: NOT_READY_MESSAGE }); continue;
         }
         if (record.staff_user_id === ctx.userId) { blocked.push({ id, reason: 'own_hours', message: OWN_HOURS_MESSAGE }); continue; }
+        const prepared = preparerBlock(record, ctx);
+        if (prepared) { blocked.push({ id, ...prepared }); continue; }
         assertTransition(PAYROLL_RECORD_TRANSITIONS, record.status, PayrollRecordStatus.APPROVED);
         eligible.push(record);
       }
@@ -582,6 +652,8 @@ export class PayrollService {
       [ids, ctx.workspaceId, PayrollRecordStatus.APPROVED, ctx.userId, PayrollRecordStatus.PENDING_APPROVAL],
     )) as [unknown, number];
     if (updated !== ids.length) throw new ConflictException('Payroll changed while you were approving it. Refresh and try again.');
+    // Owner decision 4: freeze each record's holiday pay (organisation setting now, nearest penny half up), same transaction.
+    await this.holidayPay.snapshotRecords(manager, ctx, ids, 'approval');
     // J1b: registered now, published only after the outermost commit (never on rollback); one per transaction.
     this.statementWake?.afterCommit(manager);
     // C1b realtime (review F8): the payroll audience is the same for every record of this workspace — resolved at most
@@ -625,9 +697,26 @@ export class PayrollService {
     });
   }
 
-  /** Reason required (DTO 3-500 chars). The record leaves the approval queue and never reaches staff History. */
+  /**
+   * Reason required (DTO 3-500 chars). Owner decision 6 (2026-11-21), in ONE transaction:
+   *  - pending_approval → rejected (the decision: who, when, why; audited), then rejected → draft (audited): the record is out
+   *    of the approval queue, can never be approved or paid as it is (draft only moves to pending_approval), and keeps the
+   *    rejection reason for the people who re-check it;
+   *  - the manager who finalised those hours (`shift_report.finalised_by`) is told, with the reason, in-app and by email
+   *    (not when that is the rejecting manager themselves);
+   *  - the staff member gets a neutral in-app notice that their hours are being re-checked, never the reason.
+   * Only a pending_approval record can be rejected (assertTransition; the database guard core.payroll_record_guard() refuses
+   * every other move into rejected or draft as the backstop). "Finalised" means approved and every state after it
+   * (processing, paid, corrected): those change only through a correction entry, never back to draft (owner, 2026-12-12).
+   * A reason carrying a pay figure is refused with 400 before anything is written (rejection-reason-money.ts).
+   * Re-opening the finalised timesheet and re-snapshotting the corrected figures (draft → pending_approval) is NOT built here:
+   * it needs a database change (the record's money snapshot is immutable for the runtime role) — see THREAT-MODEL.md.
+   */
   async reject(ctx: AuthContext, id: string, reason: string): Promise<PayrollRecordView> {
     const trimmed = reason.trim();
+    // Owner answer to #338 (2026-12-12): no pay figures in the free-text reason. Refused (400) here, in the service, for every
+    // caller, before any statement runs: nothing is written and the person rewrites it. Never stripped silently.
+    assertRejectionReasonHasNoMoneyFigure(trimmed);
     return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
       await this.assertPayrollAccess(manager, ctx, PermissionFlag.PAYROLL_APPROVE);
       const t = businessTables(manager);
@@ -645,9 +734,80 @@ export class PayrollService {
         entityId: id,
         metadata: { attendanceId: record.attendance_id, shiftId: record.shift_id, staffProfileId: record.staff_profile_id, reason: trimmed },
       });
+      // Decision 6: straight back to draft (state machine rejected → draft), in the same transaction.
+      assertTransition(PAYROLL_RECORD_TRANSITIONS, PayrollRecordStatus.REJECTED, PayrollRecordStatus.DRAFT);
+      const [, drafted] = (await manager.query(
+        `UPDATE ${t.payroll_record} SET status = $3, updated_at = now() WHERE id = $1 AND workspace_id = $2 AND status = $4`,
+        [id, ctx.workspaceId, PayrollRecordStatus.DRAFT, PayrollRecordStatus.REJECTED],
+      )) as [unknown, number];
+      if (drafted !== 1) throw new ConflictException('Payroll changed while you were rejecting it. Refresh and try again.');
+      await this.auditService.record(manager, ctx, AuditAction.PAYROLL_RECORD_RETURNED_TO_DRAFT, {
+        entityType: 'payroll_record',
+        entityId: id,
+        metadata: { attendanceId: record.attendance_id, shiftId: record.shift_id, staffProfileId: record.staff_profile_id },
+      });
+      await this.notifyRejection(manager, ctx, record, trimmed);
       await this.emitPayrollChanged(manager, ctx, ctx.workspaceId!, 'payroll_record', id, 'rejected'); // C1b realtime
       const [view] = await this.views(manager, ctx, [id]);
       return view!;
+    });
+  }
+
+  /** canAccessPayroll for ANOTHER user of this same session's organisation and workspace (the tenant binding is unchanged). */
+  private async finaliserSeesPayroll(manager: EntityManager, ctx: AuthContext, finaliserUserId: string): Promise<boolean> {
+    // Same organisation and workspace binding; no session or inspect identity carried over from the rejecting manager.
+    // An error here propagates (inside a transaction a failed statement aborts it anyway): the whole rejection rolls back.
+    const finaliser: AuthContext = { ...ctx, userId: finaliserUserId, sessionId: undefined, inspectedBy: undefined };
+    return this.canAccessPayroll(manager, finaliser, PermissionFlag.PAYROLL_VIEW);
+  }
+
+  /** Decision 6: the two rejection notices. Every value comes from rows of THIS workspace, read in this transaction. */
+  private async notifyRejection(manager: EntityManager, ctx: AuthContext, record: LockedRecord, reason: string): Promise<void> {
+    const t = businessTables(manager);
+    const [row] = await manager.query(
+      // sql-injection-reviewed: interpolates a module-level SQL constant / constant fragment; every request value is a bound $n parameter.
+      `SELECT sr.finalised_by, u.first_name, u.last_name, v.name AS venue_name,
+              EXISTS (SELECT 1 FROM core.manager_profile mp
+                       WHERE mp.user_id = sr.finalised_by AND mp.organisation_id = pr.organisation_id AND mp.archived_at IS NULL) AS finaliser_active,
+              to_char((${assignmentTimeSql().start}) AT TIME ZONE COALESCE(NULLIF(o.timezone, ''), 'Europe/London'), 'YYYY-MM-DD') AS work_date
+         FROM ${t.payroll_record} pr
+         JOIN ${t.attendance} a ON a.id = pr.attendance_id
+         JOIN ${t.shift_assignment} sa ON sa.id = a.shift_assignment_id
+         JOIN ${t.shift} s ON s.id = pr.shift_id
+         JOIN ${t.venue} v ON v.id = s.venue_id
+         JOIN core."user" u ON u.id = $3
+         JOIN core.organisation o ON o.id = pr.organisation_id
+         LEFT JOIN ${t.shift_report} sr ON sr.shift_id = pr.shift_id AND sr.status = 'finalised'
+        WHERE pr.id = $1 AND pr.workspace_id = $2`,
+      [record.id, ctx.workspaceId, record.staff_user_id],
+    );
+    if (!row) return;
+    const what = `${row.first_name} ${row.last_name}'s hours at ${row.venue_name} on ${row.work_date}`;
+    if (row.finalised_by && row.finalised_by !== ctx.userId) {
+      // Review of #338: only a finaliser who could read this record in payroll sees the reason in-app: an active
+      // (not archived) manager profile here, AND the same layer-2 check the payroll routes use for that user
+      // (canAccessPayroll: payroll.view resolved server-side, never a venue scope). Anyone else — a Venue Manager, a
+      // manager without payroll.view, an archived profile, a role this tenant binding cannot read (fail closed) — gets
+      // "needs re-checking" without the reason, in-app too.
+      const seesPayroll = row.finaliser_active === true && (await this.finaliserSeesPayroll(manager, ctx, row.finalised_by as string));
+      await this.notifications.notify(manager, {
+        organisationId: ctx.organisationId!, userId: row.finalised_by as string, type: NotificationType.PAYROLL_RECORD_REJECTED,
+        title: seesPayroll ? 'Payroll record rejected' : 'Hours need re-checking',
+        message: seesPayroll
+          ? `${what} were rejected for payroll: "${reason}". They are back in draft to be re-checked.`
+          : `${what} need re-checking.`,
+        relatedEntityType: 'payroll_record', relatedEntityId: record.id,
+        // The email never carries the free-text reason, the staff name or the hours (it may reach a Venue Manager, who
+        // must never see payroll data, and mailboxes keep copies): it only says something needs re-checking.
+        forceEmail: true,
+        emailMessage: 'A payroll record for hours you approved needs re-checking.\n\nSign in to Crewflow to see the details.',
+      });
+    }
+    await this.notifications.notify(manager, {
+      organisationId: ctx.organisationId!, userId: record.staff_user_id, type: NotificationType.PAYROLL_HOURS_RECHECKED,
+      title: 'Your hours are being re-checked',
+      message: `Your hours at ${row.venue_name} on ${row.work_date} are being re-checked before they are paid.`,
+      relatedEntityType: 'payroll_record', relatedEntityId: record.id,
     });
   }
 
@@ -672,8 +832,25 @@ export class PayrollService {
   private async lockRecords(manager: EntityManager, ctx: AuthContext, ids: string[]): Promise<LockedRecord[]> {
     const t = businessTables(manager);
     return manager.query(
-      `SELECT pr.id, pr.status, pr.attendance_id, pr.shift_id, pr.staff_profile_id, pr.worked_minutes, pr.amount_pence, sp.user_id AS staff_user_id
+      `SELECT pr.id, pr.status, pr.attendance_id, pr.shift_id, pr.staff_profile_id, pr.worked_minutes, pr.amount_pence, sp.user_id AS staff_user_id,
+              r.finalised_by, s.reviewed_by, h.history_preparers,
+              COALESCE(h.finaliser_in_history AND h.reviewer_in_history, false) AS has_history
          FROM ${t.payroll_record} pr JOIN ${t.staff_profile} sp ON sp.id = pr.staff_profile_id
+         LEFT JOIN LATERAL (SELECT sr.id AS report_id, sr.finalised_by FROM ${t.shift_report} sr WHERE sr.shift_id = pr.shift_id AND sr.status = 'finalised' LIMIT 1) r ON true
+         LEFT JOIN LATERAL (
+           SELECT sa.id AS seat_id, sa.attendance_reviewed_by AS reviewed_by
+             FROM ${t.attendance} a JOIN ${t.shift_assignment} sa ON sa.id = a.shift_assignment_id WHERE a.id = pr.attendance_id
+         ) s ON true
+         LEFT JOIN LATERAL (
+           -- Insert-only history; uuid = uuid on (organisation_id, entity_type, entity_id), the leading columns of audit_log_timeline_idx.
+           SELECT array_agg(DISTINCT al.actor_user_id) FILTER (WHERE al.actor_user_id IS NOT NULL) AS history_preparers,
+                  bool_or(al.entity_type = 'shift_report' AND al.actor_user_id = r.finalised_by) AS finaliser_in_history,
+                  bool_or(al.entity_type = 'shift_assignment' AND al.actor_user_id = s.reviewed_by) AS reviewer_in_history
+             FROM core.audit_log al
+            WHERE al.organisation_id = pr.organisation_id
+              AND ((al.entity_type = 'shift_report' AND al.entity_id = r.report_id AND al.action = 'attendance.report_finalised')
+                OR (al.entity_type = 'shift_assignment' AND al.entity_id = s.seat_id AND al.action = 'attendance.reviewed'))
+         ) h ON true
         WHERE pr.id = ANY($1::uuid[]) AND pr.organisation_id = $2 AND pr.workspace_id = $3
         ORDER BY pr.id
         FOR UPDATE OF pr`,

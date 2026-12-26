@@ -135,15 +135,20 @@ describe('deploy-prepare identity rules', () => {
 });
 
 describe('cache flush allow-list', () => {
-  it('only the entitycache namespace is flushable', () => {
+  it('only the cache namespaces are flushable; a deploy flushes only the entitycache namespace', () => {
     expect(assertFlushableNamespace('entitycache')).toBe('entitycache');
-    for (const ns of ['authctx', 'usersession', 'login-rate', 'invite-rate', 'mfa-challenge', 'step-up', 'ai', 'rt', '*', '']) {
+    // Step 6: the operator CLI (cache:flush <namespace>) may also clear the three pure caches.
+    for (const ns of ['usersession', 'authctx', 'metadata']) expect(assertFlushableNamespace(ns)).toBe(ns);
+    for (const ns of ['login-rate', 'invite-rate', 'mfa-challenge', 'step-up', 'ai', 'rt', 'bull', '*', '']) {
       expect(() => assertFlushableNamespace(ns)).toThrow(/not flushable/);
     }
     expect(cacheFlushRequest(['--cache-flush=entitycache'], {})).toBe('entitycache');
     expect(cacheFlushRequest([], { CREWFLOW_DEPLOY_CACHE_FLUSH: 'entitycache' })).toBe('entitycache');
+    expect(cacheFlushRequest(['--cache-flush=engine:core-entity'], {})).toBe('entitycache');
     expect(cacheFlushRequest([], {})).toBeNull();
-    expect(() => cacheFlushRequest(['--cache-flush=authctx'], {})).toThrow(/not flushable/);
+    for (const ns of ['authctx', 'usersession', 'metadata', 'engine:auth-session', 'login-rate']) {
+      expect(() => cacheFlushRequest([`--cache-flush=${ns}`], {})).toThrow(/not flushable/);
+    }
   });
   it('NODE_ENV must be a plain name (never a SCAN glob)', () => {
     expect(assertCacheEnvName('production')).toBe('production');

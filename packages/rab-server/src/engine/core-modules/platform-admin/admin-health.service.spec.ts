@@ -9,15 +9,17 @@ import { DATABASE_INDICATOR_SQL } from './indicators/database.indicator';
  * 5-minute audit dedupe and the manual-Refresh row, the in-process 10 s cache (no Redis write), and failure isolation (one
  * failing dependency turns its own cards `unavailable`, the report still answers).
  */
-const READ_ONLY = new Set(['info', 'get', 'hgetall', 'llen', 'zcard']);
+const READ_ONLY = new Set(['info', 'get', 'hgetall', 'hget', 'llen', 'lindex', 'zcard']);
 
-function setup(opts: { redisDown?: boolean; dbDown?: boolean; admin?: boolean; auditFails?: boolean; auditHangs?: boolean; slowDbMs?: number } = {}) {
+function setup(opts: { redisDown?: boolean; dbDown?: boolean; admin?: boolean; auditFails?: boolean; auditHangs?: boolean; slowDbMs?: number; upgrades?: unknown; queueUrl?: string } = {}) {
   const redisCalls: string[] = [];
   const answers: Record<string, (arg: string) => unknown> = {
     info: (section) => (section === 'server' ? 'redis_version:7.2.4\r\n' : 'used_memory:1024\r\nmaxmemory:0\r\n'),
     get: () => String(Date.now()),
     hgetall: () => ({}),
+    hget: () => null,
     llen: () => 0,
+    lindex: () => null,
     zcard: () => 0,
   };
   const client = new Proxy({} as Record<string, unknown>, {
@@ -37,7 +39,7 @@ function setup(opts: { redisDown?: boolean; dbDown?: boolean; admin?: boolean; a
     if (sql === DATABASE_INDICATOR_SQL) return [{ connections: 5, max_connections: 100, superuser_reserved_connections: 3, reserved_connections: 0, server_version_num: 160004 }];
     return [];
   });
-  const env: Record<string, unknown> = { APP_VERSION: '2.4.0', REDIS_URL: 'redis://:pw@redis:6379', EMAIL_DRIVER: 'LOGGER', STORAGE_DRIVER: 'LOCAL', NODE_ENV: 'test', WORKER_SCHEDULER: 'interval' };
+  const env: Record<string, unknown> = { APP_VERSION: '2.4.0', REDIS_URL: 'redis://:pw@redis:6379', EMAIL_DRIVER: 'LOGGER', STORAGE_DRIVER: 'LOCAL', NODE_ENV: 'test', WORKER_SCHEDULER: 'interval', REDIS_QUEUE_URL: opts.queueUrl };
   const record = jest.fn(async () => {
     if (opts.auditHangs) await new Promise<void>(() => undefined);
     if (opts.auditFails) throw new Error('audit insert failed');
@@ -52,6 +54,8 @@ function setup(opts: { redisDown?: boolean; dbDown?: boolean; admin?: boolean; a
     { record } as never,
     { runInTenantContext } as never,
     { isPlatformAdmin: async () => opts.admin !== false } as never,
+    undefined,
+    opts.upgrades as never,
   );
   return { service, query, record, redisCalls, healthProbe };
 }
@@ -76,7 +80,7 @@ describe('AdminHealthService (X2.4)', () => {
     expect(card(report, 'redis').detail).toContain('Redis 7.2.4');
   });
 
-  it('read-only on Redis: only info/get/hgetall/llen/zcard are ever called (no cache SET any more)', async () => {
+  it('read-only on Redis: only info/get/hgetall/hget/llen/lindex/zcard are ever called (no cache SET any more)', async () => {
     const { service, redisCalls } = setup();
     const report = await service.report(actor, { refresh: true });
     expect(report.cards.filter((c) => ['redis', 'worker', 'scheduler', 'provisioner'].includes(c.key)).every((c) => c.status !== 'unavailable')).toBe(true);
@@ -186,11 +190,58 @@ describe('AdminHealthService (X2.4)', () => {
     expect(JSON.stringify(report)).not.toMatch(/planted|ECONNREFUSED/);
   });
 
+  it('Step 6: REDIS_QUEUE_URL set and that Redis down: the redis card is degraded and says so; the worker card (queue keys) is unavailable; the heartbeat cards still read REDIS_URL', async () => {
+    const { service, redisCalls } = setup({ queueUrl: 'redis://127.0.0.1:1' });
+    try {
+      const report = await service.report(actor, { refresh: true });
+      expect(card(report, 'redis').status).toBe('degraded');
+      expect(card(report, 'redis').facts).toContainEqual({ label: 'Queue Redis', value: 'Not reachable' });
+      expect(card(report, 'worker')).toMatchObject({ status: 'unavailable', detail: 'Not reachable.' });
+      expect(card(report, 'provisioner').status).not.toBe('unavailable');
+      // The REDIS_URL client still answered the cache figures and the heartbeat.
+      expect(redisCalls).toContain('info');
+      expect(redisCalls).toContain('get');
+      expect(JSON.stringify(report)).not.toMatch(/127\.0\.0\.1|ECONNREFUSED|redis:\/\//);
+    } finally {
+      await service.onModuleDestroy();
+    }
+  });
+
   it('database down: only the database card is unavailable; the report still answers', async () => {
     const { service } = setup({ dbDown: true });
     const report = await service.report(actor);
     expect(card(report, 'database')).toMatchObject({ status: 'unavailable', detail: 'Not reachable.' });
     expect(card(report, 'redis').status).toBe('healthy');
     expect(JSON.stringify(report)).not.toMatch(/planted|ECONNREFUSED/);
+  });
+
+  describe('§81 held-back organisations on the upgrade card (admin Health only)', () => {
+    const okStatus = { appVersion: '0.8.0', state: 'ok' as const, step: '0.8.0_StaffDocumentPermissionsBackfill_1786724200000', executedByVersion: '0.8.0', attempt: 1, forced: false, at: '2026-12-10T00:00:00.000Z' };
+    const upgradesWith = (heldBack: () => Promise<unknown>) => ({ status: jest.fn(async () => okStatus), heldBackOrganisations: jest.fn(heldBack) });
+
+    it('held-back organisations turn an ok card into a warning with "N organisation(s) held back on step X" and the retry hint', async () => {
+      const upgrades = upgradesWith(async () => [{ step: '0.8.0_StaffDocumentPermissionsBackfill_1786724200000', organisations: 2 }]);
+      const r = await setup({ upgrades }).service.report(actor);
+      expect(card(r, 'upgrade').status).toBe('warning');
+      expect(card(r, 'upgrade').detail).toContain('2 organisation(s) held back on step 0.8.0_StaffDocumentPermissionsBackfill_1786724200000');
+      expect(card(r, 'upgrade').detail).toContain('retried on every start');
+      expect(upgrades.heldBackOrganisations).toHaveBeenCalledTimes(1);
+    });
+
+    it('a non-platform-admin is refused before the held-back read (403, never called)', async () => {
+      const upgrades = upgradesWith(async () => []);
+      await expect(setup({ admin: false, upgrades }).service.report(actor)).rejects.toBeInstanceOf(ForbiddenException);
+      expect(upgrades.heldBackOrganisations).not.toHaveBeenCalled();
+      expect(upgrades.status).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['not readable (null)', async () => null],
+      ['a rejected read', async () => Promise.reject(new Error('permission denied for table upgrade_organisation_step'))],
+    ])('%s: the line is left out and the card is unchanged (healthy)', async (_label, heldBack) => {
+      const r = await setup({ upgrades: upgradesWith(heldBack) }).service.report(actor);
+      expect(card(r, 'upgrade')).toEqual({ key: 'upgrade', status: 'healthy', detail: expect.not.stringContaining('held back'), latencyMs: null });
+      expect(JSON.stringify(r)).not.toContain('permission denied');
+    });
   });
 });

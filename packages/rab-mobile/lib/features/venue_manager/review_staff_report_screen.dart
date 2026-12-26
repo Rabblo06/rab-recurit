@@ -1,3 +1,4 @@
+import '../../core/widgets/crew_spinner.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
@@ -78,23 +79,22 @@ class _ReviewStaffReportScreenState extends State<ReviewStaffReportScreen> {
       return;
     }
     // The server confirmed the correction; show what it actually stored, not what was typed.
+    final provider = context.read<VenueManagerProvider>();
     try {
-      final fresh = await context.read<VenueManagerProvider>().loadReport(
-        _report.shiftId,
-      );
+      final fresh = await provider.loadReport(_report.shiftId);
       if (!mounted) return;
       setState(() {
         _adopt(fresh);
         _confirmation = _savedMessage(saved, _row);
       });
       _attendance.currentState?.reset();
-    } catch (_) {
-      if (mounted) {
-        setState(
-          () => _confirmation =
-              'Correction saved. The report could not be refreshed. Go back and pull to refresh.',
-        );
-      }
+    } catch (e) {
+      // BUG-022: a 403 clears every Venue Manager list and closes this screen.
+      if (provider.permissionLost(e) || !mounted) return;
+      setState(
+        () => _confirmation =
+            'Correction saved. The report could not be refreshed. Go back and pull to refresh.',
+      );
     } finally {
       if (mounted) setState(() => _saving = false);
     }
@@ -132,7 +132,10 @@ class _ReviewStaffReportScreenState extends State<ReviewStaffReportScreen> {
       // Owner decision: no success toast in the mobile app. The report the
       // manager returns to shows the result itself (the card's "Reviewed"
       // badge and the remaining-review count, both from the server).
-      Navigator.of(context).pop(true);
+      // Not if a 403 meanwhile closed this screen: never pop the tab's root.
+      if (ModalRoute.of(context)?.isCurrent ?? false) {
+        Navigator.of(context).pop(true);
+      }
     } catch (e) {
       // A transient action result: the screen (and its "Awaiting review"
       // state) stays as it was, so the failure is announced, not pinned.
@@ -225,7 +228,10 @@ class _ReviewStaffReportScreenState extends State<ReviewStaffReportScreen> {
     setState(() => _saving = false);
     // Owner decision: no success toast in the mobile app; the report shows
     // the saved review.
-    if (ok == true) Navigator.of(context).pop(true);
+    // Not if a 403 meanwhile closed this screen: never pop the tab's root.
+    if (ok == true && (ModalRoute.of(context)?.isCurrent ?? false)) {
+      Navigator.of(context).pop(true);
+    }
   }
 
   /// Why "Mark reviewed" is unavailable, from the server row (null = available, already reviewed or finalised).
@@ -338,26 +344,31 @@ class _ReviewStaffReportScreenState extends State<ReviewStaffReportScreen> {
   Widget build(BuildContext context) {
     final r = _report, row = _row;
     final locked = r.isFinalised;
+    final eventName = context.watch<VenueManagerProvider>().partyNameForShift(
+      r.shiftId,
+    );
     return ReportPage(
       title: 'Review staff report',
       body: ListView(
         padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
         children: [
           ReportCard(
+            compact: true,
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
             child: Row(
               children: [
                 Container(
-                  width: 44,
-                  height: 44,
+                  width: 34,
+                  height: 34,
                   alignment: Alignment.center,
                   decoration: BoxDecoration(
-                    color: const Color(0xFFE5E7EB),
-                    borderRadius: BorderRadius.circular(10),
+                    color: const Color(0xFFEDEEF3),
+                    borderRadius: BorderRadius.circular(17),
                   ),
                   child: Text(
                     _initials(row.staffName),
-                    style: const TextStyle(
-                      fontWeight: FontWeight.w700,
+                    style: TextStyle(
+                      fontWeight: FontWeight.w600,
                       color: ReportTokens.muted,
                     ),
                   ),
@@ -369,24 +380,27 @@ class _ReviewStaffReportScreenState extends State<ReviewStaffReportScreen> {
                     children: [
                       Text(
                         row.staffName,
-                        style: const TextStyle(
-                          fontSize: 20,
+                        style: TextStyle(
+                          fontSize: 14,
                           fontWeight: FontWeight.w700,
                           color: ReportTokens.ink,
                         ),
                       ),
                       const SizedBox(height: 2),
                       Text(
-                        '${r.venueName} · ${row.roleName}',
+                        [
+                          r.venueName,
+                          ?eventName,
+                        ].join(' \u00b7 '),
                         style: const TextStyle(
-                          fontSize: 13,
+                          fontSize: 11,
                           color: ReportTokens.muted,
                         ),
                       ),
                       Text(
-                        '${reportDate(r.startsAt)} · ${reportTimeRange(r.startsAt, r.endsAt)}',
+                        '${reportDate(r.startsAt)} · ${reportTimeRange(row.scheduledStart ?? r.startsAt, row.scheduledEnd ?? r.endsAt, twelveHour: true)}',
                         style: const TextStyle(
-                          fontSize: 13,
+                          fontSize: 11,
                           color: ReportTokens.muted,
                         ),
                       ),
@@ -483,7 +497,15 @@ class _ReviewStaffReportScreenState extends State<ReviewStaffReportScreen> {
                         key: const Key('save-performance-review'),
                         label: 'Save review',
                         busy: _saving,
-                        onPressed: locked || _busy ? null : _saveReview,
+                        // Saving a review needs review.create (server).
+                        onPressed:
+                            locked ||
+                                _busy ||
+                                !context
+                                    .read<VenueManagerProvider>()
+                                    .allows('review.create')
+                            ? null
+                            : _saveReview,
                       ),
                     ),
                   ],
@@ -705,7 +727,12 @@ class _AttendanceTabState extends State<_AttendanceTab> {
         if (warning == null) rethrow;
         if (!mounted) return null;
         final confirmed = await confirmUnusualClockIn(context, warning);
-        if (!confirmed) return null;
+        // Never send after a 403 closed this screen under the dialog.
+        if (!confirmed ||
+            !mounted ||
+            !(ModalRoute.of(context)?.isCurrent ?? false)) {
+          return null;
+        }
         await provider.correctAttendance(
           id,
           field: field,
@@ -848,10 +875,22 @@ class _ReviewTabState extends State<_ReviewTab> {
   bool _loading = true, _editable = false;
   String? _error, _savedBy;
 
+  /// The review read and save are guarded by `review.create` on the server:
+  /// without it the tab says so, Save is disabled and nothing is read (a 403
+  /// there would otherwise count as a lost permission and close the whole
+  /// screen on every open).
+  late final bool _permitted = context.read<VenueManagerProvider>().allows(
+    'review.create',
+  );
+
   @override
   void initState() {
     super.initState();
-    _load();
+    if (_permitted) {
+      _load();
+    } else {
+      _loading = false;
+    }
   }
 
   @override
@@ -861,8 +900,9 @@ class _ReviewTabState extends State<_ReviewTab> {
   }
 
   Future<void> _load() async {
+    final provider = context.read<VenueManagerProvider>();
     try {
-      final r = await context.read<VenueManagerProvider>().loadReview(
+      final r = await provider.loadReview(
         widget.report.shiftId,
         widget.row.staffProfileId,
       );
@@ -876,21 +916,19 @@ class _ReviewTabState extends State<_ReviewTab> {
         }
       });
     } catch (e) {
-      if (mounted) {
-        setState(
-          () => _error = userMessageFor(
-            e,
-            fallback: 'Could not load the review.',
-          ),
-        );
-      }
+      // BUG-022: a 403 clears every Venue Manager list and closes this screen.
+      if (provider.permissionLost(e) || !mounted) return;
+      setState(
+        () =>
+            _error = userMessageFor(e, fallback: 'Could not load the review.'),
+      );
     } finally {
       if (mounted) setState(() => _loading = false);
     }
   }
 
   Future<bool> save() async {
-    if (!_editable) return false;
+    if (!_permitted || !_editable) return false;
     final missing = staffReviewCategories
         .where((c) => !_ratings.containsKey(c.$1))
         .map((c) => c.$2)
@@ -922,10 +960,20 @@ class _ReviewTabState extends State<_ReviewTab> {
 
   @override
   Widget build(BuildContext context) {
+    if (!_permitted) {
+      return const Padding(
+        padding: EdgeInsets.all(24),
+        child: ScheduleMessageCard(
+          key: Key('staff-review-not-permitted'),
+          title: 'Staff reviews are not available for this account.',
+          kind: ScheduleMessageKind.error,
+        ),
+      );
+    }
     if (_loading) {
       return const Padding(
         padding: EdgeInsets.all(24),
-        child: Center(child: CircularProgressIndicator()),
+        child: Center(child: CrewSpinner()),
       );
     }
     return Column(
@@ -1022,28 +1070,43 @@ class _RecordedAttendance extends StatelessWidget {
         row.clockInAt != null &&
         row.clockOutAt == null;
     String at(DateTime? d) =>
-        d == null ? '—' : DateFormat('HH:mm').format(d.toLocal());
+        d == null ? '—' : DateFormat('h:mm a').format(d.toLocal());
     return ReportCard(
       key: const Key('recorded-attendance'),
-      padding: const EdgeInsets.fromLTRB(18, 14, 18, 12),
+      compact: true,
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // Badge on its own line: "Corrected · Awaiting review" must never be truncated on a small phone.
-          const Text(
-            'Recorded attendance',
-            style: TextStyle(
-              fontSize: 15,
-              fontWeight: FontWeight.w600,
-              color: ReportTokens.ink,
-            ),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: Text(
+                  'Recorded attendance',
+                  style: TextStyle(
+                    fontSize: 14,
+                    height: 1.4,
+                    fontWeight: FontWeight.w600,
+                    color: ReportTokens.ink,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Flexible(
+                child: Align(
+                  alignment: Alignment.centerRight,
+                  heightFactor: 1,
+                  child: ReportBadge(label, tone, compact: true),
+                ),
+              ),
+            ],
           ),
-          const SizedBox(height: 8),
-          ReportBadge(label, tone),
-          const SizedBox(height: 10),
-          ReportField('Clock in', at(row.clockInAt)),
+          const SizedBox(height: 7),
+          ReportField('Clock in', at(row.clockInAt), compact: true),
           ReportField(
             'Clock out',
+            compact: true,
             row.clockOutAt != null
                 ? at(row.clockOutAt)
                 : (missingOut ? 'Missing' : '—'),
@@ -1051,30 +1114,45 @@ class _RecordedAttendance extends StatelessWidget {
           ),
           ReportField(
             'Break',
-            '${row.breakMinutes ?? row.scheduledBreakMinutes} min',
+            compact: true,
+            '${row.breakMinutes ?? row.scheduledBreakMinutes} min${row.breakMinutes == null ? ' (scheduled)' : ''}',
           ),
-          ReportField('Worked', workedLabel(row)),
-          if (row.manuallyEntered)
-            const ReportField(
-              'Source',
-              'Entered by manager',
-              key: Key('manager-entered'),
-            ),
+          ReportField('Worked', workedLabel(row), compact: true),
+          ReportField(
+            'Source',
+            row.manuallyEntered
+                ? 'Entered by manager'
+                : row.corrected
+                ? 'Corrected by manager'
+                : switch (row.clockInMethod) {
+                    'staff' => 'Staff app',
+                    'manager_on_behalf' => 'Manager on behalf',
+                    'manager_correction' => 'Corrected by manager',
+                    _ => 'Not provided',
+                  },
+            compact: true,
+            key: row.manuallyEntered ? const Key('manager-entered') : null,
+          ),
           if (row.unusualClockInConfirmed)
             const ReportField(
               '',
               'Unusual time confirmed',
               key: Key('unusual-time-confirmed'),
               valueColor: ReportTokens.muted,
+              compact: true,
             ),
-          if (row.attendanceReviewed && !row.noShowConfirmed)
+          if (row.attendanceReviewed &&
+              !row.noShowConfirmed &&
+              row.attendanceReviewedByName != null)
             ReportField(
               'Reviewed by',
+              compact: true,
               row.attendanceReviewedByName ?? 'Manager',
             ),
           if (row.noShowConfirmed)
             ReportField(
               'Confirmed by',
+              compact: true,
               row.attendanceReviewedByName ?? 'Manager',
             ),
         ],

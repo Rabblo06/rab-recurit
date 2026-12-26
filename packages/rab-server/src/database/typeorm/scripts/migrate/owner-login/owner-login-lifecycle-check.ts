@@ -23,7 +23,8 @@
  * transition  a database built in the SEPARATED layout (superuser + restricted phase-A migrator, tenant data seeded),
  *             4 migrations short of head; the provider admin runs postgres-init/owner-login/transition-from-separated.sql;
  *             the owner-login child applies ONLY those 4 (not fresh: no shim, N1 path), post-checks and golden posture.
- * unsupported the child refuses the server version before any change (run it on a PostgreSQL 15 or 17 cluster).
+ * unsupported the provider-admin psql scripts (01-crewflow-owner.sql, transition-from-separated.sql) refuse the major and create
+ *             nothing; then the child refuses it before any change (run it on a PostgreSQL 15 cluster).
  *
  * `--child`: one migrate-on-start run in THIS process for the subprocess scenarios (config from OWNER_LOGIN_CHILD_* vars);
  * prints the result line and exits with the startup exit code. Output: names, counts, states. Never a URL or password.
@@ -142,18 +143,25 @@ async function assertDisposableCluster(): Promise<number> {
  * disposable cluster's container), the REAL psql script runs inside it, the password in a 0600 file written over stdin;
  * otherwise its two statements are extracted and run with the variables substituted (the psql wrapper is then untested).
  */
-async function runAdminSql(db: string, sql: string, database: string): Promise<void> {
+/** The provider-admin psql script, run for real inside the cluster's container (as the provider admin would). */
+function runProviderPsql(container: string, db: string, sql: string): { status: number | null; out: string } {
+  const su = decodeURIComponent(adminBase().username);
+  const write = spawnSync('docker', ['exec', '-i', container, 'sh', '-c', 'umask 077; cat > /tmp/owl-owner-pw'], { input: OWNER_PASSWORD, encoding: 'utf8' });
+  if (write.status !== 0) throw new Error('could not write the password file in the container');
+  const r = spawnSync('docker', ['exec', '-i', container, 'psql', '-X', '-q', '-U', su, '-d', db, '-v', 'owner_password_file=/tmp/owl-owner-pw', '-f', '-'], {
+    input: sql,
+    encoding: 'utf8',
+  });
+  spawnSync('docker', ['exec', container, 'rm', '-f', '/tmp/owl-owner-pw']);
+  return { status: r.status, out: sanitise(`${r.stdout ?? ''}${r.stderr ?? ''}`) };
+}
+
+/** `psql: false`: the script's two statements only, never psql (its version guard is bypassed on purpose: PG15 scenario). */
+async function runAdminSql(db: string, sql: string, database: string, opts: { psql?: boolean } = {}): Promise<void> {
   const container = process.env.OWNER_LOGIN_CHECK_CONTAINER?.trim();
-  if (container) {
-    const su = decodeURIComponent(adminBase().username);
-    const write = spawnSync('docker', ['exec', '-i', container, 'sh', '-c', 'umask 077; cat > /tmp/owl-owner-pw'], { input: OWNER_PASSWORD, encoding: 'utf8' });
-    if (write.status !== 0) throw new Error('could not write the password file in the container');
-    const r = spawnSync('docker', ['exec', '-i', container, 'psql', '-X', '-q', '-U', su, '-d', db, '-v', 'owner_password_file=/tmp/owl-owner-pw', '-f', '-'], {
-      input: sql,
-      encoding: 'utf8',
-    });
-    spawnSync('docker', ['exec', container, 'rm', '-f', '/tmp/owl-owner-pw']);
-    if (r.status !== 0) throw new Error(`the provider-admin psql script failed: ${sanitise(`${r.stdout}${r.stderr}`).slice(0, 400)}`);
+  if (container && opts.psql !== false) {
+    const r = runProviderPsql(container, db, sql);
+    if (r.status !== 0) throw new Error(`the provider-admin psql script failed: ${r.out.slice(0, 400)}`);
     return;
   }
   const statements = sql
@@ -644,19 +652,17 @@ async function upgradeFailureScenario(): Promise<void> {
   await rows(up, `INSERT INTO core.organisation(name, slug) VALUES ('C3 Org', 'owl-c3-${RUN}')`);
   const ledgerBefore = await ledgerCount(up);
 
+  // Release 0.8.0 (lead ruling on #353, option (3), pending the owner): this database has no upgrade logbook, so the
+  // fresh-install replay rule refuses the 0.8.0 start before any migration, the injected failure included: 65, the
+  // refused-populated decision line, nothing applied. The 66 path (an injected UPGRADE migration failure, its ERROR line,
+  // nothing recorded) and the recovery start need a two-hop upgrade through 0.7.0 (the in-process workspace-registry test seam, owner
+  // decision pending); they are listed in PR #353 for the owner. The first-install failure below still covers exit 66.
   const lines: string[] = [];
   const refused = await inProcess(up, {}, seam, lines);
-  const error = lines.find((l) => l.startsWith(`ERROR: the schema upgrade FAILED at ${target}; refusing to start (exit 66)`));
   check(
-    refused.outcome === 'migrationFailed' &&
-      !refused.serve &&
-      refused.failedMigration === target &&
-      refused.state === 'CHAIN-PARTIAL' &&
-      refused.pending[0] === target &&
-      error !== undefined &&
-      (await ledgerCount(up)) === ledgerBefore,
-    `Part B3: an injected UPGRADE migration failure refuses (exit 66, not serving), logs an ERROR naming it, nothing recorded (${String(refused.failedMigration)})`,
-    [JSON.stringify({ outcome: refused.outcome, serve: refused.serve, state: refused.state, failed: refused.failedMigration, reason: refused.reason })],
+    refused.outcome === 'behind' && !refused.serve && refused.applied.length === 0 && lines.some((l) => l.includes('upgrade fresh-install decision: refused-populated')) && (await ledgerCount(up)) === ledgerBefore,
+    'Part B3: a 0.8.0 start on the populated pre-logbook database is refused before the injected failure (65, refused-populated, nothing applied)',
+    [JSON.stringify({ outcome: refused.outcome, serve: refused.serve, applied: refused.applied.length, reason: refused.reason })],
   );
   for (const removed of [{ CREWFLOW_UPGRADE_FAILURE: 'continue' }, { CREWFLOW_UPGRADE_FAILURE_POLICY: 'continue-if-compatible' }]) {
     let refusedConfig = false;
@@ -667,8 +673,6 @@ async function upgradeFailureScenario(): Promise<void> {
     }
     check(refusedConfig, `Part B3: ${Object.keys(removed)[0]} is refused (exit 64): the choice was removed`);
   }
-  const fixed = await inProcess(up);
-  check(fixed.outcome === 'ok' && (await ledgerCount(up)) === MIGRATIONS.length, 'Part B3: the next start without the failure completes the upgrade (exit 0)', [fixed.reason]);
 
   // A FIRST install whose migration fails: never serves.
   {
@@ -757,19 +761,23 @@ async function transitionScenario(): Promise<void> {
     'transition: BC-17 the old logins are disabled (crewflow, crewflow_app, crewflow_migrator NOLOGIN without a password; crewflow_worker LOGIN without a password)',
     logins,
   );
-  const r = await inProcess(db);
+  // Release 0.8.0 (lead ruling on #353, option (3), pending the owner): this populated database has no upgrade logbook, so the
+  // fresh-install replay rule refuses a 0.8.0 start before any migration (it would otherwise skip 0.7.0's HwsCutover for
+  // good): 65, the refused-populated decision line, nothing applied. The full-chain checks this scenario made before
+  // (applied ONLY the pending migrations, the golden posture, the deploy post-checks, second boot CURRENT) need a two-hop
+  // upgrade through 0.7.0, which needs the in-process workspace-registry test seam this harness may not use (workspace-command-runner
+  // spec, owner decision pending); they are listed in PR #353 for the owner.
+  const lines: string[] = [];
+  const before = await rows(db, 'SELECT name FROM core.migrations ORDER BY id');
+  const r = await inProcess(db, {}, {}, lines);
+  const after = await rows(db, 'SELECT name FROM core.migrations ORDER BY id');
   check(
-    r.outcome === 'ok' && r.state === 'CHAIN-PARTIAL' && JSON.stringify([...r.applied].sort()) === JSON.stringify([...pendingNames].sort()),
-    `transition: the owner login applied ONLY the ${pendingNames.length} pending migration(s) (not fresh: no shim, N1 path)`,
-    [JSON.stringify({ state: r.state, outcome: r.outcome, applied: r.applied, reason: r.reason })],
+    r.outcome === 'behind' && STARTUP_EXIT_CODES.behind === 65 && !r.serve && r.applied.length === 0 && JSON.stringify(after) === JSON.stringify(before) &&
+      lines.some((l) => l.includes('upgrade fresh-install decision: refused-populated')),
+    `transition: a 0.8.0 start on the populated pre-logbook database is refused (65, refused-populated, nothing applied; ${pendingNames.length} pending)`,
+    [JSON.stringify({ state: r.state, outcome: r.outcome, serve: r.serve, applied: r.applied.length, reason: r.reason })],
   );
   check(!r.applied.some((n) => SHIMMED_MIGRATIONS.includes(n)) && !r.applied.includes(PRIVILEGED_COPY_MIGRATION), 'transition: no ROW_COPY migration ran');
-  const drift = await goldenDrift(db);
-  check(drift.length === 0, 'transition: security posture matches the golden snapshot exactly', drift);
-  const post = await withClient(dbUrl(db, 'owner'), (c) => deployPostCheckProblems(async (sql, p) => (await c.query(sql, p as unknown[])).rows));
-  check(post.length === 0, 'transition: deploy post-checks pass as crewflow_owner', post);
-  const again = await inProcess(db);
-  check(again.outcome === 'ok' && again.state === 'CURRENT', 'transition: second boot CURRENT');
 
   // MIX-1 (Agent 5): a FRESH install on a cluster that still has the separated roles must be refused by the bootstrap's
   // role-shape check (it would otherwise re-run the role migrations and reset crewflow / crewflow_app passwords).
@@ -788,7 +796,29 @@ async function transitionScenario(): Promise<void> {
 
 async function unsupportedScenario(major: number): Promise<void> {
   const db = `owl_unsup_${RUN}`;
-  await providerAdminStep(db);
+  await createEmptyDatabase(db);
+  // PR #227 (security review L2): the provider-admin psql scripts refuse this major themselves and create nothing.
+  const container = process.env.OWNER_LOGIN_CHECK_CONTAINER?.trim();
+  if (!container && process.env.CI) check(false, 'OWNER_LOGIN_CHECK_CONTAINER is required in CI (the psql scripts run for real)');
+  if (container) {
+    for (const [name, sql] of [
+      ['01-crewflow-owner.sql', OWNER_SQL],
+      ['transition-from-separated.sql', TRANSITION_SQL],
+    ] as const) {
+      const r = runProviderPsql(container, db, sql);
+      const noOwner = !(await ownerRoleExists());
+      check(
+        r.status !== null && r.status !== 0 && r.out.includes(`PostgreSQL ${major} is not supported; use 16-18`) && noOwner,
+        `PostgreSQL ${major}: ${name} refuses under psql (exit ${r.status}) with the supported range; no crewflow_owner role`,
+        [r.out, `crewflow_owner exists: ${!noOwner}`],
+      );
+    }
+  } else {
+    log(`  NOT TESTED: the psql scripts on PostgreSQL ${major} (OWNER_LOGIN_CHECK_CONTAINER unset)`);
+  }
+  // The migrate child refuses this major too: crewflow_owner is made from the script's two statements alone (the psql
+  // guard bypassed on purpose, as a provider admin who ignored the refusal would).
+  await runAdminSql(db, OWNER_SQL, db, { psql: false });
   const r = await inProcess(db);
   const [untouched] = await rows(db, `SELECT NOT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'core') AS ok`);
   check(r.outcome === 'config' && untouched.ok === true, `PostgreSQL ${major}: refused before any change (exit 64), nothing created`, [r.reason]);

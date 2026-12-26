@@ -7,7 +7,12 @@
  *
  * It replaces a Crewflow "workspace module" (workspace-schema-modules.ts, frozen at 20): new workspace DDL ships here, never
  * as a 21st module. Rules every workspace command must follow (D-RUNNER.md §4 / §5.3):
- *   - IDEMPOTENT: a crash leaves no logbook row (or the row is lost after COMMIT), so the command runs again;
+ *   - IDEMPOTENT: a crash leaves no logbook row (or the row is lost after COMMIT), so the command runs again; a FAILED step
+ *     is rolled back whole (one transaction) and retried by the next start of its release or of a patch release of it, under
+ *     its own step name (owner decision 2026-11-18). Audit 2026-11-18 of the registered 0.6.0 commands: StaffProfileMemberSelect
+ *     (CREATE POLICY guarded by IF NOT EXISTS), DropWorkspaceCoreForeignKeys (DROP CONSTRAINT IF EXISTS) and SyncStandardObjects
+ *     (plans nothing on a re-run) are each proven to re-run as a no-op (ws-staff-member-select, ws-core-fk-removal,
+ *     standard-objects-catalog integration specs);
  *   - it touches ONLY its own workspace schema (`ctx.schemaName`): the runner refuses SQL naming another workspace schema,
  *     binds the tenant to this workspace (FORCE RLS), and rolls back any catalog change outside the schema;
  *   - it never ends, commits or re-binds the transaction, never changes the role or search_path (checked after it runs);
@@ -52,6 +57,24 @@ export interface WorkspaceStructureDeclaration {
   readonly mayDrop?: boolean;
 }
 
+/**
+ * One index a STRUCTURAL command builds on an existing workspace with CREATE INDEX CONCURRENTLY (backend speed sweep SW-4/5/6,
+ * owner-approved 2026-12-18). The runner builds it outside any transaction before the step's own transaction, so writes to the
+ * table go on during the build; the command's transactional `sql` must also create it (when missing) for the provisioners.
+ */
+export interface WorkspaceConcurrentIndex {
+  /** The index name: [a-z][a-z0-9_]{0,62}. */
+  readonly name: string;
+  /** The table it indexes, in the same workspace schema: [a-z][a-z0-9_]{0,62}. */
+  readonly table: string;
+  /**
+   * Everything `pg_get_indexdef` prints after `CREATE INDEX <name> `, with the schema written once as `{schema}` (e.g.
+   * `ON {schema}.shift USING btree (ends_at) WHERE (…)`). The build is `CREATE INDEX CONCURRENTLY IF NOT EXISTS <name>
+   * <definition>` and the finished index must print exactly `CREATE INDEX <name> <definition>`. Never UNIQUE.
+   */
+  readonly definition: string;
+}
+
 export interface WorkspaceUpgradeCommand {
   readonly kind: 'workspace';
   /** Class-like name: [A-Za-z][A-Za-z0-9]*. */
@@ -66,6 +89,11 @@ export interface WorkspaceUpgradeCommand {
   readonly run?: (ctx: WorkspaceUpgradeCommandContext) => Promise<void>;
   /** Present only for a command that changes the workspace structure. */
   readonly structure?: WorkspaceStructureDeclaration;
+  /**
+   * Indexes the runner builds CONCURRENTLY on an existing workspace before the step's transaction (structural commands only;
+   * see WorkspaceConcurrentIndex). Built only when the workspace is one level below `structure.level`.
+   */
+  readonly concurrentIndexes?: readonly WorkspaceConcurrentIndex[];
   /**
    * Metadata engine M1 / E2: the command writes THIS workspace's rows of the metadata tables (core.object_metadata,
    * core.field_metadata, core.field_metadata_option, and core.workspace_metadata_state through its version trigger). Only then

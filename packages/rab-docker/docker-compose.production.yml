@@ -25,20 +25,54 @@
 # OpenShip deployment from this file: before this version merges, the owner must disable that auto-deploy or accept that
 # the temporary deployment stops (its database has no crewflow_owner). NEEDS OWNER APPROVAL.
 #
+# COMPOSE SPLIT (owner decisions 2026-12-19, 3.1-3.5): the bundled `db` and its data volume are in
+# docker-compose.bundled-db.yml, pulled in by the `include:` below (resolved against the project directory). OpenShip
+# parses compose files itself and ignores `include:`: OpenShip with your own database (e.g. Neon) imports
+# docker-compose.external-db.yml instead, a STANDALONE copy of this file without the bundled db (no db, no db volumes, no
+# crewflow-db network, CREWFLOW_BUNDLED_DB pinned '0'). scripts/compose-external-db.cjs keeps it word for word in step with
+# this file (comments excepted): an edit here is made there too.
+#
 # This file mirrors docker-compose.image.yml's runtime contract (same image variable, services, commands, isolation keys,
 # environment keys) with per-service environment instead of env_file. Where the two differ, docker-compose.image.yml wins.
 #
-# ONE DATABASE URL, LIKE TWENTY (DB-SETUP, owner decisions D1 a / D3 / D4 / D5). Enter only PG_DATABASE_PASSWORD (and
-# APP_SECRET): the one database setting, PG_DATABASE_URL, then defaults to the bundled `db` service's superuser,
-# sslmode=verify-full (db makes its own CA; the app mounts it read-only). Your own database instead: set PG_DATABASE_URL to
-# its ADMIN URL (DIRECT host, sslmode=verify-full), or to an existing crewflow_owner URL (D5, DB-SETUP-PLAN §7.1: checked
-# read-only, used unchanged); `db` then runs idle. PR #125 option 2: PG_DATABASE_URL is
-# interpolated ONLY into the one-shot `db-setup` service, which runs the bootstrap child (the ONLY connection with it),
-# writes a credential-free target file to the crewflow-db-target volume and exits. rab-api and rab-worker never receive
-# PG_DATABASE_URL in any form: they build the crewflow_owner URL from that file and the crewflow_owner password file (a
-# random password db-setup stores and reuses, Twenty Helm model; APP_SECRET is never part of it; accepted risk TM-DB-1: the
-# URL is in db-setup's service definition, T-1). No manual SQL step. There is no migrator, provisioner, worker, ops or replica
-# URL and no .env.migrate.
+# DATABASE SETTINGS, LIKE TWENTY (owner decision 2026-11-18, "change PR #125 option 2 to Twenty's way"): rab-api and
+# rab-worker read PG_DATABASE_URL, ALWAYS the crewflow_owner URL (direct host, sslmode require / verify-ca / verify-full), straight from their
+# environment, exactly as Twenty's server and worker read the app user's PG_DATABASE_URL (twentyhq/twenty@eedb0a73
+# helm/twenty/templates/deployment-server.yaml:148-155, deployment-worker.yaml:81-88). Only the one-shot db-setup holds an
+# admin login. Three modes:
+#   (a) BUNDLED db (default): CREWFLOW_BUNDLED_DB unset or 1, PG_DATABASE_PASSWORD (the db superuser) and
+#       PG_DATABASE_APP_PASSWORD (the crewflow_owner password), each `openssl rand -hex 32`. PG_DATABASE_URL is left unset:
+#       compose builds postgresql://crewflow_owner:<PG_DATABASE_APP_PASSWORD>@db:5432/crewflow?sslmode=verify-full for
+#       db-setup, rab-api and rab-worker alike, and db-setup creates crewflow_owner with that password, as the bundled db's
+#       superuser (Twenty's compose: the password is an env value, `openssl rand -hex 32`). db makes its own CA; the app
+#       mounts it read-only.
+#   (b) YOUR OWN database, with an admin login (owner decision 2026-11-19, "You set one shared password"): CREWFLOW_BUNDLED_DB=0
+#       + PG_ADMIN_URL (its admin URL pasted as-is; db-setup ONLY) + PG_DATABASE_APP_PASSWORD (`openssl rand -hex 32`) +
+#       PG_DATABASE_HOST / PG_DATABASE_PORT / PG_DATABASE_NAME (the database's DIRECT address, copied from the admin URL):
+#       compose builds the crewflow_owner URL from them for db-setup, rab-api and rab-worker alike; or set the whole
+#       PG_DATABASE_URL yourself instead (never both). db-setup creates crewflow_owner with that password, in one run
+#       (owner decision 2026-11-20): pre-hashed first; a server that refuses pre-hashed passwords gets the same password in
+#       plain text, only over a verified-TLS admin connection (it may then be in the provider's own logs). Only when that
+#       is refused too, or the TLS is not verified, the last resort: crewflow_owner WITHOUT a password, NOLOGIN, and
+#       db-setup stops with fixed steps (run the printed SQL once, all lines together, then redeploy).
+#       PG_DATABASE_APP_PASSWORD: 32+ of A-Z a-z 0-9 _ - only.
+#       An existing crewflow_owner whose password does not log in is NEVER changed by itself: db-setup exits 64
+#       ("PG_DATABASE_URL password doesn't match crewflow_owner"). To rotate: the new value in PG_DATABASE_URL on every
+#       service, plus CREWFLOW_ROTATE_APP_PASSWORD=1 in compose.env for ONE deploy, then remove it (db-setup only;
+#       OWNER-LOGIN-DEPLOYMENT.md "Rotate the crewflow_owner password"). A pooled PG_ADMIN_URL is refused by what it does; then
+#       add PG_ADMIN_DIRECT_URL (the direct address of the same login and database; db-setup and db-harden only).
+#       sslmode require, verify-ca or verify-full (all full verification). No PG_DATABASE_PASSWORD.
+#   (c) YOUR OWN database, where you created crewflow_owner yourself: CREWFLOW_BUNDLED_DB=0 + PG_DATABASE_URL only:
+#       db-setup only checks it (read-only).
+# A PG_DATABASE_URL whose login is not crewflow_owner, or a PG_ADMIN_URL that logs in as crewflow_owner, is REFUSED.
+# PG_ADMIN_URL and PG_ADMIN_DIRECT_URL are interpolated ONLY into db-setup / db-harden; rab-api and rab-worker pin both to ""
+# and refuse any value (L-2; security review F2 of #259).
+# CREATEROLE: crewflow_owner is created CREATEROLE for the first start's schema bootstrap; in modes a and b db-setup removes
+# it (as the admin) at its first run after the schema is complete, i.e. the next `docker compose up -d`, and the API / Worker
+# refuse it at boot unless db-setup marked it as waiting for that bootstrap.
+# No file carries a credential any more: no target file, no password file, no crewflow-db-target volume (TM-DB-1 trade-off:
+# the crewflow_owner password is a platform environment value, THREAT-MODEL.md). There is no migrator, provisioner, worker,
+# ops or replica URL and no .env.migrate.
 #
 # LIFECYCLE (O3, owner decisions C1-C5, like Twenty): no release step, no rab-migrate. The API migrates on start
 # (CREWFLOW_MIGRATE_ON_START=true, approval mode none), registers the job schedulers, then serves. The Worker never
@@ -51,9 +85,12 @@
 #   REQUIRED  x-crewflow-required-env, ${KEY:?...}: the API and the Worker refuse to boot in production without it, so the
 #             platform must not deploy without it either (OpenShip shows it as "needs value" and refuses the deploy).
 #   OPTIONAL  x-crewflow-optional-env (both services, identical by construction) and the per-service extras:
-#             ${KEY:-<code default>} = unset behaves exactly as the code default; a bare `KEY:` = no code default (or one
-#             that depends on NODE_ENV): plain Compose passes nothing when it is unset; OpenShip passes an empty string,
-#             which every reader treats as unset (env.validation.ts drops blank values; the direct readers do the same).
+#             ${KEY:-<code default>} = unset behaves exactly as the code default; ${KEY:-} (an EMPTY default) = no code
+#             default (or one that depends on NODE_ENV): unset reaches the container as an empty string, on plain Compose
+#             and OpenShip alike (OpenShip shows it as "fallback default", never "needs value"), and every reader treats
+#             an empty string as unset (env.validation.ts drops blank values; the direct readers do the same). One
+#             exception stays a bare `KEY:` (OpenShip: "needs value", leave it empty): WORKSPACE_BASE_DOMAIN, because
+#             GET /auth/config returns an empty value as "" instead of null (no client reads it; still not identical).
 #   PINNED    the literal values under each service: shown, but fixed by owner decisions. Do not override them in the
 #             platform UI (OpenShip lets a service-scoped value win; the gates cannot see that).
 #   NOT LISTED  names production must never carry (below) and names with no legitimate production value: PORT (the
@@ -66,20 +103,34 @@
 #             inert OPENAI/GOOGLE/MISTRAL/XAI_API_KEY, and CREWFLOW_APP_VERSION (an internal provisioning label).
 # rab-api and rab-worker take the SAME values (one login, one connection budget, the API registers the job schedulers with
 # its own intervals and the consume-only Worker never compares them). REDIS_URL is pinned to the bundled rab-redis.
+# PG_ADMIN_URL is db-setup's interpolation value only; PG_DATABASE_URL (or, for the bundled db, PG_DATABASE_APP_PASSWORD)
+# reaches db-setup, rab-api and rab-worker as the same crewflow_owner URL (see DATABASE SETTINGS above); the retired
+# PG_DATABASE_ADMIN_URL is refused (renamed to PG_ADMIN_URL).
 # MUST NOT BE ENTERED ANYWHERE: DATABASE_URL, DATABASE_URL_UNPOOLED, DATABASE_DIRECT_URL, DB_POOL_MAX, PG_WORKER_DATABASE_URL,
 # CREWFLOW_PROVISIONER_DATABASE_URL, CREWFLOW_MIGRATION_DATABASE_URL, PG_DATABASE_REPLICA_*, PG_OPS_APP_DATABASE_URL,
 # CREWFLOW_*_BOOTSTRAP_PASSWORD, CREWFLOW_MIGRATOR_PASSWORD, CREWFLOW_MIGRATION_PHASE, CREWFLOW_DEPLOYMENT_IDENTITY_BOOTSTRAP,
 # ALLOW_PRODUCTION_DB_COMMANDS, DB_TARGET, CREWFLOW_DB_MODE, CREWFLOW_PROVISIONER_ENABLED, libpq PG* variables, NODE_OPTIONS,
-# BOOTSTRAP_ADMIN_*, TEST_*, ALLOW_REMOTE_TEST_DATABASE, AUTH_*_ISSUER_URL, WORKER_CLAIM_MODE, WORKER_DISPATCH_MODE,
+# BOOTSTRAP_ADMIN_PASSWORD (always refused) and any other BOOTSTRAP_ADMIN_* name than the five below, TEST_*,
+# ALLOW_REMOTE_TEST_DATABASE, AUTH_*_ISSUER_URL, WORKER_CLAIM_MODE, WORKER_DISPATCH_MODE,
 # WORKER_INVITE_AUTO_DELETE_ENABLED, WORKSPACE_SUBDOMAIN_ORIGIN_TRUST_ENABLED, CREWFLOW_MIGRATION_APPROVED,
 # CREWFLOW_UPGRADE_INCOMPLETE (retired), WORKER_SCHEDULER=interval; and any override of the keys
 # committed below.
+# FIRST PLATFORM ADMIN AT BOOT (#264): only BOOTSTRAP_ADMIN_EMAIL and the four optional BOOTSTRAP_ADMIN_FIRST_NAME,
+# BOOTSTRAP_ADMIN_LAST_NAME, BOOTSTRAP_ADMIN_ORG_SLUG and BOOTSTRAP_ADMIN_ORG_NAME may be set, on rab-api ONLY (passed
+# through below as `${KEY:-}`, no committed value). There is no bootstrap password: BOOTSTRAP_ADMIN_PASSWORD is always
+# refused; the admin activates through an emailed, expiring link.
 #
 # SECURITY POSTURE: PT-01 (runbook section 1, THREAT-MODEL.md). There is no operations service: the owner CLI commands run
 # as one-off commands of the rab-api image under crewflow_owner (X2.2). O1: the Worker bundle launcher and its separate
 # Dockerfile are gone; the API and the Worker build the SAME image (rab/Dockerfile) and differ only by command.
 
 name: rab-production
+
+# The bundled PostgreSQL `db` and its data volume live in docker-compose.bundled-db.yml (owner decisions 2026-12-19, compose
+# split 3.1): the ONE allowed include, resolved against the project directory. With your own database (CREWFLOW_BUNDLED_DB=0)
+# it gets 0 replicas and never starts.
+include:
+  - docker-compose.bundled-db.yml
 
 x-logging: &logging
   driver: json-file
@@ -93,12 +144,13 @@ x-logging: &logging
 # ACCOUNTS_URL, CORS_ORIGINS, TRUSTED_PROXY_CIDRS and EMAIL_DRIVER are development values production refuses.
 # ---------------------------------------------------------------------------------------------------------------------------
 x-crewflow-required-env: &required-env
-  # PR #125 option 2: NEVER a database URL on rab-api / rab-worker. PINNED EMPTY (a literal, never interpolated; do not
-  # enter a value here: the entrypoints refuse any non-empty value, exit 64). They build the crewflow_owner URL from
-  # db-setup's target file and crewflow_owner password file. The one database setting, PG_DATABASE_URL (your own database's admin URL or an
-  # existing crewflow_owner URL; unset = the bundled db built from PG_DATABASE_PASSWORD, REQUIRED, `openssl rand -hex 32`),
-  # is an interpolation value that reaches only the db-setup service below.
-  PG_DATABASE_URL: ""
+  # The crewflow_owner URL (owner decision 2026-11-18, Twenty's way), the SAME expression on db-setup, rab-api and
+  # rab-worker: your crewflow_owner URL (modes b and c: direct host, sslmode=verify-full), or, unset, the bundled db's
+  # crewflow_owner URL built from PG_DATABASE_APP_PASSWORD (mode a; `openssl rand -hex 32`). Required in effect: an empty
+  # URL or an empty password refuses to start (exit 64). On rab-api / rab-worker PG_ADMIN_URL is pinned "" (L-2).
+  # Nested interpolation (OpenShip: NOT VERIFIED, docs/release/OPENSHIP-COMPATIBILITY.md): if a platform mishandles the
+  # default, enter PG_DATABASE_URL explicitly; a wrong value fails closed (refused, or no login).
+  PG_DATABASE_URL: ${PG_DATABASE_URL:-postgresql://crewflow_owner:${PG_DATABASE_APP_PASSWORD:-}@${PG_DATABASE_HOST:-db}:${PG_DATABASE_PORT:-5432}/${PG_DATABASE_NAME:-crewflow}?sslmode=verify-full}
   # Root secret, 32+ random bytes. Changing it later breaks every session and stored encrypted secret.
   APP_SECRET: ${APP_SECRET:?APP_SECRET is required}
   # https:// and not localhost (refused otherwise).
@@ -121,56 +173,65 @@ x-crewflow-required-env: &required-env
 
 # ---------------------------------------------------------------------------------------------------------------------------
 # OPTIONAL (rab-api AND rab-worker, identical). `${KEY:-x}`: x is the exact code default, so leaving it unset changes
-# nothing. Bare `KEY:`: no fixed code default; unset (or blank) = the code's own behaviour.
+# nothing. `${KEY:-}`: no fixed code default; unset (an empty string) = the code's own behaviour. Bare `KEY:` only for
+# WORKSPACE_BASE_DOMAIN (see ENVIRONMENT above).
 # ---------------------------------------------------------------------------------------------------------------------------
 x-crewflow-optional-env: &optional-env
   # -- Database connection (one login: every pool shares crewflow_owner's connection limit) --
   # PEM CA bundle for verify-full. Unset = the bundled db's own CA when the URL's host is db (api-prestart.sh /
   # worker-start.sh), otherwise the system CA store; the file must exist in the container.
-  PG_SSL_CA_CERT_PATH:
+  PG_SSL_CA_CERT_PATH: ${PG_SSL_CA_CERT_PATH:-}
+  # Or the same CA as PEM text (no file mount needed; one line with \n escapes is fine). Never both: both set refuses.
+  PG_SSL_CA_CERT: ${PG_SSL_CA_CERT:-}
   # When set, must equal current_database().
-  PG_EXPECTED_DATABASE_NAME:
+  PG_EXPECTED_DATABASE_NAME: ${PG_EXPECTED_DATABASE_NAME:-}
   PG_POOL_IDLE_TIMEOUT_MS: ${PG_POOL_IDLE_TIMEOUT_MS:-600000}
   PG_POOL_ALLOW_EXIT_ON_IDLE: ${PG_POOL_ALLOW_EXIT_ON_IDLE:-false}
   PG_DATABASE_PRIMARY_TIMEOUT_MS: ${PG_DATABASE_PRIMARY_TIMEOUT_MS:-30000}
   # true declares PG_DATABASE_URL a direct (non-pooled) connection; refused on a pooler-shaped URL.
-  PG_DATABASE_URL_IS_DIRECT:
+  PG_DATABASE_URL_IS_DIRECT: ${PG_DATABASE_URL_IS_DIRECT:-}
   # Connection budget, checked at boot against the server's limit once both instance counts are set.
-  PG_EXPECTED_API_INSTANCES:
-  PG_EXPECTED_WORKER_INSTANCES:
-  PG_EXPECTED_API_POOL_MAX:
-  PG_EXPECTED_WORKER_POOL_MAX:
+  PG_EXPECTED_API_INSTANCES: ${PG_EXPECTED_API_INSTANCES:-}
+  PG_EXPECTED_WORKER_INSTANCES: ${PG_EXPECTED_WORKER_INSTANCES:-}
+  PG_EXPECTED_API_POOL_MAX: ${PG_EXPECTED_API_POOL_MAX:-}
+  PG_EXPECTED_WORKER_POOL_MAX: ${PG_EXPECTED_WORKER_POOL_MAX:-}
   PG_EXPECTED_MIGRATE_CONNECTIONS: ${PG_EXPECTED_MIGRATE_CONNECTIONS:-5}
   PG_PROVIDER_RESERVED_CONNECTIONS: ${PG_PROVIDER_RESERVED_CONNECTIONS:-0}
   # -- Deployment identity (BC-11 opt-in): both or neither, e.g. production + the uuid the database was bound with --
-  CREWFLOW_DEPLOYMENT_ENVIRONMENT:
-  CREWFLOW_DEPLOYMENT_ID:
+  CREWFLOW_DEPLOYMENT_ENVIRONMENT: ${CREWFLOW_DEPLOYMENT_ENVIRONMENT:-}
+  CREWFLOW_DEPLOYMENT_ID: ${CREWFLOW_DEPLOYMENT_ID:-}
   # -- Key material (only if this deployment uses keyrings; keep CURRENT values unchanged in a transition) --
-  APP_ENCRYPTION_KEYRING:
-  APP_ENCRYPTION_ACTIVE_KID:
-  APP_JWT_SIGNING_KEYRING:
-  APP_JWT_ACTIVE_KID:
-  APP_AUTH_CACHE_HMAC_KEY:
+  APP_ENCRYPTION_KEYRING: ${APP_ENCRYPTION_KEYRING:-}
+  APP_ENCRYPTION_ACTIVE_KID: ${APP_ENCRYPTION_ACTIVE_KID:-}
+  APP_JWT_SIGNING_KEYRING: ${APP_JWT_SIGNING_KEYRING:-}
+  APP_JWT_ACTIVE_KID: ${APP_JWT_ACTIVE_KID:-}
+  APP_AUTH_CACHE_HMAC_KEY: ${APP_AUTH_CACHE_HMAC_KEY:-}
   APP_JWT_LEGACY_VERIFY_ENABLED: ${APP_JWT_LEGACY_VERIFY_ENABLED:-true}
   APP_KEY_SEPARATION_REQUIRED: ${APP_KEY_SEPARATION_REQUIRED:-false}
-  AUTH_COOKIE_HOST_PREFIX_ENABLED: ${AUTH_COOKIE_HOST_PREFIX_ENABLED:-false}
+  # BUG-001: `__Host-` cookie names in production (host-only on the app address). Keep the legacy migration on for one
+  # release, then set it false. Previous value, for rollback: AUTH_COOKIE_HOST_PREFIX_ENABLED default false.
+  AUTH_COOKIE_HOST_PREFIX_ENABLED: ${AUTH_COOKIE_HOST_PREFIX_ENABLED:-true}
   AUTH_COOKIE_LEGACY_MIGRATION_ENABLED: ${AUTH_COOKIE_LEGACY_MIGRATION_ENABLED:-true}
+  # BUG-001: first-party session cookies (the web app reaches the API on its own address through the edge Worker).
+  AUTH_COOKIE_SAME_SITE: ${AUTH_COOKIE_SAME_SITE:-lax}
+  # Rollback only (owner-approved): AUTH_COOKIE_SAME_SITE=none starts only with a written reason here (20+ characters).
+  AUTH_COOKIE_SAME_SITE_NONE_OVERRIDE_UNSAFE: ${AUTH_COOKIE_SAME_SITE_NONE_OVERRIDE_UNSAFE:-}
   # -- Observability and release labels --
-  SENTRY_DSN:
+  SENTRY_DSN: ${SENTRY_DSN:-}
   # Unset = 0.01 in production.
-  SENTRY_TRACES_SAMPLE_RATE:
+  SENTRY_TRACES_SAMPLE_RATE: ${SENTRY_TRACES_SAMPLE_RATE:-}
   APP_VERSION: ${APP_VERSION:-dev}
-  APP_GIT_COMMIT:
+  APP_GIT_COMMIT: ${APP_GIT_COMMIT:-}
   # -- Email (EMAIL_DRIVER is REQUIRED above) --
-  EMAIL_SMTP_HOST:
+  EMAIL_SMTP_HOST: ${EMAIL_SMTP_HOST:-}
   EMAIL_SMTP_PORT: ${EMAIL_SMTP_PORT:-587}
-  EMAIL_SMTP_USER:
-  EMAIL_SMTP_PASSWORD:
+  EMAIL_SMTP_USER: ${EMAIL_SMTP_USER:-}
+  EMAIL_SMTP_PASSWORD: ${EMAIL_SMTP_PASSWORD:-}
   EMAIL_SMTP_NO_TLS: ${EMAIL_SMTP_NO_TLS:-false}
-  RESEND_API_KEY:
+  RESEND_API_KEY: ${RESEND_API_KEY:-}
   # The code default is a placeholder sender: set your verified sender address.
   EMAIL_FROM_ADDRESS: ${EMAIL_FROM_ADDRESS:-rab <no-reply@example.com>}
-  EMAIL_REPLY_TO:
+  EMAIL_REPLY_TO: ${EMAIL_REPLY_TO:-}
   EMAIL_DELIVERY_ENABLED: ${EMAIL_DELIVERY_ENABLED:-true}
   # -- Object storage (S3_* credentials are REQUIRED above; the driver, prefix, path style and encryption are pinned) --
   S3_SIGNED_URL_TTL_SECONDS: ${S3_SIGNED_URL_TTL_SECONDS:-120}
@@ -181,13 +242,13 @@ x-crewflow-optional-env: &optional-env
   # -- Sign-in providers (at least one must stay enabled; a provider's client id, secret and callback when enabled) --
   AUTH_PASSWORD_ENABLED: ${AUTH_PASSWORD_ENABLED:-true}
   AUTH_GOOGLE_ENABLED: ${AUTH_GOOGLE_ENABLED:-false}
-  AUTH_GOOGLE_CLIENT_ID:
-  AUTH_GOOGLE_CLIENT_SECRET:
-  AUTH_GOOGLE_CALLBACK_URL:
+  AUTH_GOOGLE_CLIENT_ID: ${AUTH_GOOGLE_CLIENT_ID:-}
+  AUTH_GOOGLE_CLIENT_SECRET: ${AUTH_GOOGLE_CLIENT_SECRET:-}
+  AUTH_GOOGLE_CALLBACK_URL: ${AUTH_GOOGLE_CALLBACK_URL:-}
   AUTH_MICROSOFT_ENABLED: ${AUTH_MICROSOFT_ENABLED:-false}
-  AUTH_MICROSOFT_CLIENT_ID:
-  AUTH_MICROSOFT_CLIENT_SECRET:
-  AUTH_MICROSOFT_CALLBACK_URL:
+  AUTH_MICROSOFT_CLIENT_ID: ${AUTH_MICROSOFT_CLIENT_ID:-}
+  AUTH_MICROSOFT_CLIENT_SECRET: ${AUTH_MICROSOFT_CLIENT_SECRET:-}
+  AUTH_MICROSOFT_CALLBACK_URL: ${AUTH_MICROSOFT_CALLBACK_URL:-}
   AUTH_OAUTH_HANDOFF_ENABLED: ${AUTH_OAUTH_HANDOFF_ENABLED:-false}
   USER_SESSION_ENFORCEMENT_CUTOVER: ${USER_SESSION_ENFORCEMENT_CUTOVER:-false}
   # -- Sign-in rate limits --
@@ -198,8 +259,12 @@ x-crewflow-optional-env: &optional-env
   AUTH_LOGIN_ACCOUNT_WINDOW_SECONDS: ${AUTH_LOGIN_ACCOUNT_WINDOW_SECONDS:-900}
   AUTH_LOGIN_KNOWN_IP_TTL_DAYS: ${AUTH_LOGIN_KNOWN_IP_TTL_DAYS:-30}
   # -- Two-factor authentication and step-up --
+  # Owner decision 2 (2026-11-21): platform administrators must use MFA, so production defaults it ON (the code default
+  # stays false for development and tests; the first-admin bootstrap refuses to run without it). The three other
+  # enforcement switches keep false here: turning them on is the owner's scheduled step on the server
+  # (docs/release/OWNER-LOGIN-DEPLOYMENT.md, "Two-step sign-in (MFA) rollout"), not a change to these defaults.
   AUTH_MFA_ENROLMENT_ENABLED: ${AUTH_MFA_ENROLMENT_ENABLED:-true}
-  AUTH_MFA_ENFORCE_PLATFORM_ADMIN: ${AUTH_MFA_ENFORCE_PLATFORM_ADMIN:-false}
+  AUTH_MFA_ENFORCE_PLATFORM_ADMIN: ${AUTH_MFA_ENFORCE_PLATFORM_ADMIN:-true}
   AUTH_MFA_ENFORCE_ORGANISATION_OWNER: ${AUTH_MFA_ENFORCE_ORGANISATION_OWNER:-false}
   AUTH_MFA_ENFORCE_INITIAL_MANAGER: ${AUTH_MFA_ENFORCE_INITIAL_MANAGER:-false}
   AUTH_MFA_ENFORCE_OTHER_WEB_USERS: ${AUTH_MFA_ENFORCE_OTHER_WEB_USERS:-false}
@@ -212,6 +277,8 @@ x-crewflow-optional-env: &optional-env
   AUTH_STEP_UP_WINDOW_SECONDS: ${AUTH_STEP_UP_WINDOW_SECONDS:-300}
   AUTH_STEP_UP_MFA_FOR_LEGACY_ACTIONS: ${AUTH_STEP_UP_MFA_FOR_LEGACY_ACTIONS:-false}
   # -- Workspace domains (OWNER DECISION, production runbook D6: leave unset unless approved) --
+  # Kept BARE on purpose (OpenShip shows "needs value"; leave it empty): an empty string is not identical to unset here
+  # (GET /auth/config answers domain.workspaceBaseDomain "" instead of null), so it is not given a ${KEY:-} default.
   WORKSPACE_BASE_DOMAIN:
   # Needs WORKSPACE_BASE_DOMAIN.
   WORKSPACE_HOST_ROUTING_ENABLED: ${WORKSPACE_HOST_ROUTING_ENABLED:-false}
@@ -224,35 +291,51 @@ x-crewflow-optional-env: &optional-env
   METADATA_L1_CACHE_TTL_MS: ${METADATA_L1_CACHE_TTL_MS:-2000}
   METADATA_L1_CACHE_MAX_ENTRIES: ${METADATA_L1_CACHE_MAX_ENTRIES:-5000}
   METADATA_L1_CACHE_MAX_BYTES: ${METADATA_L1_CACHE_MAX_BYTES:-8388608}
-  # -- Realtime (OFF; enabling it is a separate owner decision). The interval must be the same on both services (J2). --
+  # Owner answers 2026-12-19 R6: the notification unread-count cache stays OFF in every compose file (the switch arrives
+  # with PR #439; an unknown key is ignored until then).
+  NOTIFICATION_UNREAD_CACHE_ENABLED: ${NOTIFICATION_UNREAD_CACHE_ENABLED:-false}
+  # -- Realtime (OFF; enabling it is a separate owner decision). The interval must be the same on both services (J2). It is
+  # the publisher's SAFETY SWEEP (idle-quiet B1): a committed event wakes the publisher through BullMQ within about 1 s. --
   REALTIME_ENABLED: ${REALTIME_ENABLED:-false}
   REALTIME_HEARTBEAT_INTERVAL_MS: ${REALTIME_HEARTBEAT_INTERVAL_MS:-30000}
   REALTIME_MAX_CONNECTIONS_PER_USER: ${REALTIME_MAX_CONNECTIONS_PER_USER:-3}
-  WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS: ${WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS:-2}
-  # -- Push (OFF; enabling it is a separate owner decision). Its sweep interval is PINNED at 30 s on both services (J2). --
+  # Empty = the code defaults (1000 streams per API instance, 250 per organisation per instance; C1 review F7).
+  REALTIME_MAX_CONNECTIONS_PER_INSTANCE: ${REALTIME_MAX_CONNECTIONS_PER_INSTANCE:-}
+  REALTIME_MAX_CONNECTIONS_PER_ORGANISATION: ${REALTIME_MAX_CONNECTIONS_PER_ORGANISATION:-}
+  WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS: ${WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS:-300}
+  # -- Push (OFF; enabling it is a separate owner decision). Its safety sweep is PINNED at 300 s on both services (J2, B1). --
   PUSH_ENABLED: ${PUSH_ENABLED:-false}
   # FAKE is refused with PUSH_ENABLED=true in production; REAL needs the Firebase / APNs credentials below.
   PUSH_PROVIDER: ${PUSH_PROVIDER:-FAKE}
-  FIREBASE_SERVICE_ACCOUNT_JSON:
-  APNS_AUTH_KEY_P8:
-  APNS_KEY_ID:
-  APNS_TEAM_ID:
-  APNS_BUNDLE_ID:
+  FIREBASE_SERVICE_ACCOUNT_JSON: ${FIREBASE_SERVICE_ACCOUNT_JSON:-}
+  APNS_AUTH_KEY_P8: ${APNS_AUTH_KEY_P8:-}
+  APNS_KEY_ID: ${APNS_KEY_ID:-}
+  APNS_TEAM_ID: ${APNS_TEAM_ID:-}
+  APNS_BUNDLE_ID: ${APNS_BUNDLE_ID:-}
   APNS_ENVIRONMENT: ${APNS_ENVIRONMENT:-sandbox}
   PUSH_DELIVERY_MAX_ATTEMPTS: ${PUSH_DELIVERY_MAX_ATTEMPTS:-5}
-  # -- Background scans (seconds). The API registers the schedulers with these values; the Worker consumes them. --
+  # -- Background scans (seconds). The API registers the schedulers with these values; the Worker consumes them. The report
+  # export interval is a SAFETY SWEEP (idle-quiet B1): a committed request wakes the builder through BullMQ. --
   WORKER_ACCOUNT_INVITE_CLEANUP_INTERVAL_SECONDS: ${WORKER_ACCOUNT_INVITE_CLEANUP_INTERVAL_SECONDS:-900}
   WORKER_ATTENDANCE_MONITOR_INTERVAL_SECONDS: ${WORKER_ATTENDANCE_MONITOR_INTERVAL_SECONDS:-300}
   WORKER_SHIFT_CANCELLATION_FOLLOWUP_INTERVAL_SECONDS: ${WORKER_SHIFT_CANCELLATION_FOLLOWUP_INTERVAL_SECONDS:-60}
   WORKER_REPLACEMENT_STAFF_INTERVAL_SECONDS: ${WORKER_REPLACEMENT_STAFF_INTERVAL_SECONDS:-120}
-  WORKER_TOKEN_CLEANUP_INTERVAL_SECONDS: ${WORKER_TOKEN_CLEANUP_INTERVAL_SECONDS:-86400}
+  WORKER_DAILY_RETENTION_INTERVAL_SECONDS: ${WORKER_DAILY_RETENTION_INTERVAL_SECONDS:-86400}
   WORKER_STORAGE_CLEANUP_INTERVAL_SECONDS: ${WORKER_STORAGE_CLEANUP_INTERVAL_SECONDS:-86400}
   WORKER_SHIFT_REPORT_SCHEDULER_INTERVAL_SECONDS: ${WORKER_SHIFT_REPORT_SCHEDULER_INTERVAL_SECONDS:-300}
   WORKER_FINAL_TIMESHEET_INTERVAL_SECONDS: ${WORKER_FINAL_TIMESHEET_INTERVAL_SECONDS:-300}
   WORKER_PAYROLL_PERIOD_ATTENTION_INTERVAL_SECONDS: ${WORKER_PAYROLL_PERIOD_ATTENTION_INTERVAL_SECONDS:-1800}
+  WORKER_REPORT_EXPORT_INTERVAL_SECONDS: ${WORKER_REPORT_EXPORT_INTERVAL_SECONDS:-300}
   WORKER_SCHEDULER_RECONCILE_SECONDS: ${WORKER_SCHEDULER_RECONCILE_SECONDS:-60}
+  # Idle-quiet B2: the nine business timers (offer expiry, manager confirmation, replacement staff, shift monitor,
+  # attendance monitor, late clock-in, cancellation follow-up, shift report, final timesheet) run at their next due time
+  # (a delayed job), on a committed write that feeds them, and on an aligned fallback tick; their *_INTERVAL_SECONDS above
+  # stay the cadence while work is due. off = the pre-B2 fixed ticks. Fallback 900-3600 s. Must be identical on both
+  # services (this shared block): the API registers the fallback schedulers, the Worker plans the next runs.
+  WORKER_BUSINESS_SCAN_PLANNING: ${WORKER_BUSINESS_SCAN_PLANNING:-on}
+  WORKER_BUSINESS_SCAN_FALLBACK_SECONDS: ${WORKER_BUSINESS_SCAN_FALLBACK_SECONDS:-1800}
   # Unset = crewflow:production:bull. Must be identical on both services.
-  BULLMQ_PREFIX:
+  BULLMQ_PREFIX: ${BULLMQ_PREFIX:-}
   # -- Retention and clean-up --
   OUTBOX_RETENTION_ENABLED: ${OUTBOX_RETENTION_ENABLED:-false}
   OUTBOX_RETENTION_MODE: ${OUTBOX_RETENTION_MODE:-report}
@@ -262,13 +345,12 @@ x-crewflow-optional-env: &optional-env
   OUTBOX_RETENTION_WORKER_EVENT_DAYS: ${OUTBOX_RETENTION_WORKER_EVENT_DAYS:-30}
   OUTBOX_RETENTION_BATCH_SIZE: ${OUTBOX_RETENTION_BATCH_SIZE:-1000}
   OUTBOX_RETENTION_MAX_BATCHES_PER_SCOPE: ${OUTBOX_RETENTION_MAX_BATCHES_PER_SCOPE:-20}
-  OUTBOX_RETENTION_INTERVAL_MINUTES: ${OUTBOX_RETENTION_INTERVAL_MINUTES:-60}
   LOGIN_HANDOFF_CLEANUP_ENABLED: ${LOGIN_HANDOFF_CLEANUP_ENABLED:-true}
   LOGIN_HANDOFF_CLEANUP_INTERVAL_MINUTES: ${LOGIN_HANDOFF_CLEANUP_INTERVAL_MINUTES:-15}
   # -- PDF rendering (Worker). Concurrency x 384 MB must fit the memory budget (unset = 768 MB); set them together. --
-  PDF_NATIVE_CONCURRENCY:
-  PDF_NATIVE_PREWARM:
-  PDF_NATIVE_MEMORY_BUDGET_MB:
+  PDF_NATIVE_CONCURRENCY: ${PDF_NATIVE_CONCURRENCY:-}
+  PDF_NATIVE_PREWARM: ${PDF_NATIVE_PREWARM:-}
+  PDF_NATIVE_MEMORY_BUDGET_MB: ${PDF_NATIVE_MEMORY_BUDGET_MB:-}
   # -- Attendance and invitation rules (business values; change only on an owner decision) --
   CLOCK_IN_EARLY_MINUTES: ${CLOCK_IN_EARLY_MINUTES:-15}
   QR_POST_SHIFT_GRACE_MINUTES: ${QR_POST_SHIFT_GRACE_MINUTES:-120}
@@ -285,12 +367,22 @@ x-crewflow-optional-env: &optional-env
   # -- Runtime isolation report: warn (default) logs each missing control. `enforce` REFUSES to start when a platform drops
   # the H6 keys, which OpenShip does: never set enforce on OpenShip. --
   CREWFLOW_RUNTIME_ISOLATION: ${CREWFLOW_RUNTIME_ISOLATION:-warn}
-  # -- AI: INERT while AI_ENABLED is pinned 'false' below (every AI route answers 404, the Worker refuses every turn) --
-  ANTHROPIC_API_KEY:
+  # -- AI (owner decision 2026-11-20: AI wanted in production, Anthropic only; it replaces the former 'false' pin). OFF unless
+  # the operator sets AI_ENABLED=true (exactly true or false; unset or blank = false, so every AI route answers 404 and the
+  # Worker refuses every queued turn). ONE variable in this shared list, so rab-api and rab-worker always agree; the gates
+  # accept exactly ${AI_ENABLED:-false} and never a committed literal. Turned on, AI also needs ANTHROPIC_API_KEY (below) and a
+  # platform admin switching the organisation on in Settings -> AI (every organisation starts OFF), and a model the build
+  # approves for production (catalog.ts; until one is, AI answers "not configured"). Spend stops at the budgets below:
+  # AI_DAILY_BUDGET_USD per organisation per UTC day, AI_USER_DAILY_BUDGET_USD per user (effective min of the two) and
+  # AI_ORG_DAILY_TOKEN_BUDGET tokens per organisation per day. AI_DEV_ALLOW_REAL_PROVIDERS stays unlisted (boot refuses it
+  # outside development). Never enter AI_ENABLED as a blank service-scoped platform value: the app reads blank as its code
+  # default, which is ON (THREAT-MODEL EX-2). --
+  AI_ENABLED: ${AI_ENABLED:-false}
+  ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
   AI_AGENTS_ENABLED: ${AI_AGENTS_ENABLED:-false}
-  AI_MODELS_DEFAULT_DISABLED:
-  AI_MODELS_DEFAULT_FAST:
-  AI_MODELS_DEFAULT_SMART:
+  AI_MODELS_DEFAULT_DISABLED: ${AI_MODELS_DEFAULT_DISABLED:-}
+  AI_MODELS_DEFAULT_FAST: ${AI_MODELS_DEFAULT_FAST:-}
+  AI_MODELS_DEFAULT_SMART: ${AI_MODELS_DEFAULT_SMART:-}
   AI_DAILY_BUDGET_USD: ${AI_DAILY_BUDGET_USD:-2}
   AI_USER_DAILY_BUDGET_USD: ${AI_USER_DAILY_BUDGET_USD:-1}
   AI_ORG_DAILY_TOKEN_BUDGET: ${AI_ORG_DAILY_TOKEN_BUDGET:-200000}
@@ -305,153 +397,152 @@ x-crewflow-optional-env: &optional-env
   AI_TITLE_GENERATION: ${AI_TITLE_GENERATION:-true}
   AI_RETENTION_DAYS: ${AI_RETENTION_DAYS:-90}
   AI_RETENTION_MODE: ${AI_RETENTION_MODE:-off}
-  AI_RETENTION_INTERVAL_MINUTES: ${AI_RETENTION_INTERVAL_MINUTES:-60}
   AI_STALE_TURN_SWEEP: ${AI_STALE_TURN_SWEEP:-false}
   AI_STALE_TURN_THRESHOLD_MINUTES: ${AI_STALE_TURN_THRESHOLD_MINUTES:-15}
   AI_STALE_TURN_SWEEP_INTERVAL_MINUTES: ${AI_STALE_TURN_SWEEP_INTERVAL_MINUTES:-5}
 
 services:
 
-  # ---------------------------------------------------------------------------
-  # db — the BUNDLED PostgreSQL (DB-SETUP, owner decisions D1 a / D3 / D4; like Twenty's `db`). The default database: the
-  # client sets only PG_DATABASE_PASSWORD (its superuser password, `openssl rand -hex 32`: letters and digits only, it is
-  # interpolated into the default admin URL). Never published, on the internal crewflow-db network only.
-  # TLS (D1 a): on the first start (and whenever the certificate is missing, invalid or within 30 days of expiry) the
-  # entrypoint below creates its OWN CA and a server certificate for the name `db` (EC P-256, 10 years) with the image's
-  # openssl; the CA's private key is deleted right after signing, so nothing can issue another certificate for `db`. The
-  # server key stays in the data volume (0600, never shared); the CA certificate goes to the crewflow-db-ca volume, which
-  # rab-api and rab-worker mount read-only (api-prestart.sh / worker-start.sh point PG_SSL_CA_CERT_PATH at it when the URL's
-  # host is `db`): sslmode=verify-full holds with no client step. A regenerated certificate reaches the app at its next start.
-  # AUTHENTICATION: the server reads the pg_hba.conf the entrypoint writes on every start (hba_file): SCRAM over the socket,
-  # hostssl + SCRAM for every TCP login (a plain-TCP connection is refused), no trust, no peer (initdb also gets SCRAM for
-  # the cluster's own, unused, file). Even a process inside this container needs the password (`docker compose exec -e PGPASSWORD db psql -U postgres -d crewflow`, PGPASSWORD = PG_DATABASE_PASSWORD).
-  # pg_isready (the health check) does not authenticate. The image reads the superuser password ONLY when the data volume is
-  # empty (first start): changing PG_DATABASE_PASSWORD later does not change it (ALTER ROLE postgres PASSWORD ... first).
-  # EXTERNAL DATABASE: set PG_DATABASE_URL to your database's admin URL (or an existing crewflow_owner URL; direct host,
-  # sslmode=verify-full); the app then ignores this service, which still runs idle and still needs a PG_DATABASE_PASSWORD
-  # (any strong value).
-  # Image: postgres:16 (Debian, 16.15), by its multi-platform index digest. CREWFLOW_POSTGRES_IMAGE may name a Debian
-  # postgres:16, :17 or :18 image by digest. VOLUME LAYOUT, the same for all three (a fresh named volume takes the ownership
-  # of the image directory it is mounted on, and as uid 999 the db can only use volumes whose root it can write):
-  #   crewflow-db-data -> /var/lib/postgresql (postgres-owned in every major): PGDATA=pgdata/ (fixed, so a changed major
-  #                       refuses to start on the old files instead of initialising an empty cluster), the TLS key in tls/;
-  #   crewflow-db-ca   -> /var/tmp (world-writable with the sticky bit in every major; nothing else uses it): ca.crt only;
-  #   /var/lib/postgresql/data, the 16/17 images' default data directory and VOLUME, is an empty read-only tmpfs, so no
-  #   anonymous volume is ever created there and nothing can be written to it by mistake.
-  # A major upgrade is a dump/restore (or pg_upgrade) into a new volume, never a silent image change.
-  # ---------------------------------------------------------------------------
-  db:
-    image: ${CREWFLOW_POSTGRES_IMAGE:-postgres@sha256:f9a7b9ebf6f56201f949db745e47bc423c0f0f8294bafe991cc10bf74b029657}
+  rab-redis:
+    # redis:7-alpine (7.4.12) by its multi-platform INDEX digest, read 2026-11-18: the same digest as .github/ci-images/redis
+    # and the CI Redis services (Dependabot renews them together). CREWFLOW_REDIS_IMAGE may name another redis image, by digest
+    # only (scripts/compose-one-image.cjs refuses a tag). A bump is a reviewed change of this line, never a tag.
+    image: ${CREWFLOW_REDIS_IMAGE:-redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe}
+    # AOF (fsync every second) + noeviction (an evicting policy can drop BullMQ jobs and locks) + an explicit maxmemory sized
+    # from a measured peak (Step 6, docs/deploy/REDIS.md: 65 MiB at the retention caps). Owner decisions 5a-5c: AOF fsync every
+    # second, noeviction, maxmemory 512mb; at the limit Redis REFUSES writes (OOM error), never evicts. Never published (no
+    # ports/expose, checked by compose-one-image.cjs), and protected-mode stays on.
+    # ACL USERS ON THE COMMAND LINE (owner answers 2026-12-19, R2 (a); decision 25.3), the SAME rules as
+    # digitalocean/env/redis-users.acl.example (compose-one-image.cjs runs verify-digitalocean.cjs's lintRedisAcl on them). A
+    # platform without a host secret directory cannot mount an ACL file, so the users are config directives here:
+    #   default      ON, with the SHA-256 of 32 random bytes made at every start and never kept (nobody can log in as it;
+    #                25.3: a disabled default user loses AOF data on Redis 7.4). Same command set as crewflow.
+    #   crewflow     the application user of REDIS_URL, by CREWFLOW_REDIS_PASSWORD_SHA256 ONLY: the plain password
+    #                (CREWFLOW_REDIS_PASSWORD) never enters this container. +@all minus @admin and @dangerous (CONFIG, DEBUG,
+    #                SHUTDOWN, ACL, ...), FLUSHALL, FLUSHDB, KEYS and SWAPDB; plus INFO and the five CLIENT subcommands BullMQ
+    #                uses, and never CLIENT SETINFO (owner decision 2026-12-19, option a: `-client|setinfo`; +@all would
+    #                otherwise grant it, it is in @connection/@slow). The app switches ioredis CLIENT SETINFO off (R7).
+    #   healthcheck  PING only, no password (its REDISCLI_AUTH below is not a secret).
+    # The entrypoint fills the two '#@...@' placeholders, then execs the image's own entrypoint. It REFUSES to start (exit 64)
+    # unless CREWFLOW_REDIS_PASSWORD_SHA256 is 64 lower-case hex characters and not the SHA-256 of an empty value (which would
+    # let anyone log in with an empty password), refuses the same empty digest for the default user's hash (a failed random
+    # read), and removes the variable from the environment
+    # Redis runs with. The hash stays visible to whoever can run `docker inspect` on this host (a hash, never the password).
     entrypoint:
       - /bin/sh
       - -c
       - |
         set -eu
-        # The data volume root arrives world-writable (copied from the image): only postgres may write it.
-        chmod 0755 /var/lib/postgresql
-        # ONE server per data volume (2026-10-15 incident: two postgres servers on one data directory corrupt it). A kernel
-        # lock on the volume itself, taken before anything here touches the volume, held by the server for its whole life (fd 8
-        # survives every exec and is inherited by every postgres process); any second container on this volume refuses.
-        exec 8>/var/lib/postgresql/.crewflow-server.lock
-        flock -n 8 || { echo 'crewflow-db: another server already holds this data volume - refusing' >&2; exit 1; }
-        cd /var/lib/postgresql
-        if ! { [ -s tls/server.key ] && [ -s tls/server.crt ] && [ -s /var/tmp/ca.crt ] &&
-          openssl verify -CAfile /var/tmp/ca.crt tls/server.crt >/dev/null 2>&1 &&
-          openssl x509 -checkend 2592000 -noout -in tls/server.crt >/dev/null 2>&1; }; then
-          echo 'crewflow-db: creating the bundled database CA and server certificate (CN/SAN db)'
-          rm -rf /var/lib/postgresql/tls.new
-          ( umask 077; mkdir /var/lib/postgresql/tls.new )
-          cd /var/lib/postgresql/tls.new
-          openssl req -x509 -new -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -keyout ca.key -out ca.crt -days 3650 -subj '/CN=crewflow bundled db CA' -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' 2>/dev/null
-          openssl req -new -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -keyout server.key -out server.csr -subj '/CN=db' 2>/dev/null
-          printf 'subjectAltName=DNS:db\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n' > server.ext
-          openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 3649 -extfile server.ext 2>/dev/null
-          rm -f ca.key ca.srl server.csr server.ext
-          chmod 0600 server.key
-          chmod 0644 server.crt ca.crt
-          if [ "$$(id -u)" = 0 ]; then chown -R postgres:postgres /var/lib/postgresql/tls.new; fi
-          cd /var/lib/postgresql
-          rm -rf /var/lib/postgresql/tls
-          mv tls.new tls
-          cp tls/ca.crt /var/tmp/ca.crt.new
-          chmod 0644 /var/tmp/ca.crt.new
-          mv /var/tmp/ca.crt.new /var/tmp/ca.crt
+        # BEGIN crewflow-redis acl
+        app_hash="$${CREWFLOW_REDIS_PASSWORD_SHA256:-}"
+        unset CREWFLOW_REDIS_PASSWORD_SHA256
+        case "$$app_hash" in
+          ''|*[!0-9a-f]*|e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855) app_ok=0 ;;
+          *) app_ok=1 ;;
+        esac
+        if [ "$$app_ok" != 1 ] || [ "$${#app_hash}" -ne 64 ]; then
+          echo 'rab-redis: REFUSED - CREWFLOW_REDIS_PASSWORD_SHA256 must be the SHA-256 of CREWFLOW_REDIS_PASSWORD, 64 lower-case hex characters, and never the SHA-256 of an empty value (docs/deploy/DIGITALOCEAN.md, Redis). Nothing was started.' >&2
+          exit 64
         fi
-        # TLS-only network logins (PR #125 review, finding 5), written on every start so an existing volume gets it too:
-        # SCRAM over the socket; every TCP login must be TLS (hostssl) and SCRAM; there is no plain `host` line at all.
-        printf 'local all all scram-sha-256\nhostssl all all 0.0.0.0/0 scram-sha-256\nhostssl all all ::/0 scram-sha-256\n' > /var/lib/postgresql/tls/pg_hba.conf.new
-        chmod 0600 /var/lib/postgresql/tls/pg_hba.conf.new
-        if [ "$$(id -u)" = 0 ]; then chown postgres:postgres /var/lib/postgresql/tls/pg_hba.conf.new; fi
-        mv /var/lib/postgresql/tls/pg_hba.conf.new /var/lib/postgresql/tls/pg_hba.conf
+        default_hash="$$(head -c 32 /dev/urandom | sha256sum | cut -c1-64)"
+        case "$$default_hash" in
+          ''|*[!0-9a-f]*|e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855) default_ok=0 ;;
+          *) default_ok=1 ;;
+        esac
+        if [ "$$default_ok" != 1 ] || [ "$${#default_hash}" -ne 64 ] || [ "$$default_hash" = "$$app_hash" ]; then
+          echo 'rab-redis: REFUSED - could not make the default user hash. Nothing was started.' >&2
+          exit 70
+        fi
+        for arg do
+          shift
+          case "$$arg" in
+            '#@default-hash@') arg="#$$default_hash" ;;
+            '#@app-hash@') arg="#$$app_hash" ;;
+          esac
+          set -- "$$@" "$$arg"
+        done
+        unset app_hash default_hash app_ok default_ok
+        # END crewflow-redis acl
         exec docker-entrypoint.sh "$$@"
-      - crewflow-db
+      - rab-redis
     command:
-      - postgres
-      - -c
-      - ssl=on
-      - -c
-      - ssl_cert_file=/var/lib/postgresql/tls/server.crt
-      - -c
-      - ssl_key_file=/var/lib/postgresql/tls/server.key
-      - -c
-      - ssl_min_protocol_version=TLSv1.2
-      - -c
-      - hba_file=/var/lib/postgresql/tls/pg_hba.conf
-      - -c
-      - password_encryption=scram-sha-256
+      - redis-server
+      - --protected-mode
+      - 'yes'
+      - --appendonly
+      - 'yes'
+      - --appendfsync
+      - everysec
+      - --maxmemory-policy
+      - noeviction
+      - --maxmemory
+      - ${CREWFLOW_REDIS_MAXMEMORY:-512mb}
+      - --user
+      - default
+      - 'on'
+      - resetpass
+      - '#@default-hash@'
+      - resetkeys
+      - '~*'
+      - resetchannels
+      - '&*'
+      - '+@all'
+      - '-@admin'
+      - '-@dangerous'
+      - '+info'
+      - '+client|setname'
+      - '+client|getname'
+      - '+client|id'
+      - '+client|info'
+      - '+client|list'
+      - '-flushall'
+      - '-flushdb'
+      - '-keys'
+      - '-swapdb'
+      - '-client|setinfo'
+      - --user
+      - crewflow
+      - 'on'
+      - resetpass
+      - '#@app-hash@'
+      - resetkeys
+      - '~*'
+      - resetchannels
+      - '&*'
+      - '+@all'
+      - '-@admin'
+      - '-@dangerous'
+      - '+info'
+      - '+client|setname'
+      - '+client|getname'
+      - '+client|id'
+      - '+client|info'
+      - '+client|list'
+      - '-flushall'
+      - '-flushdb'
+      - '-keys'
+      - '-swapdb'
+      - '-client|setinfo'
+      - --user
+      - healthcheck
+      - 'on'
+      - nopass
+      - resetkeys
+      - resetchannels
+      - '-@all'
+      - '+ping'
     environment:
-      POSTGRES_USER: postgres
-      POSTGRES_DB: crewflow
-      # T-2 (owner decision D4): an environment variable, like Twenty (OpenShip has no secret files).
-      POSTGRES_PASSWORD: ${PG_DATABASE_PASSWORD:?PG_DATABASE_PASSWORD is required for the bundled database (openssl rand -hex 32), also with your own database}
-      # SCRAM for socket and TCP logins alike: no trust (the image default for loopback TCP) and no peer.
-      POSTGRES_INITDB_ARGS: --auth-local=scram-sha-256 --auth-host=scram-sha-256 --data-checksums
-      # The cluster lives in a subdirectory of the data volume, beside the server's TLS key (tls/); fixed for every major.
-      PGDATA: /var/lib/postgresql/pgdata
-      # psql history and the like go to the private tmpfs, never to a volume.
-      HOME: /tmp
-    volumes:
-      - crewflow-db-data:/var/lib/postgresql
-      # Holds only ca.crt: mounted read-only by rab-api and rab-worker.
-      - crewflow-db-ca:/var/tmp
-    networks: [crewflow-db]
-    healthcheck:
-      # TCP, not the socket: the image's first-start init runs a socket-only temporary server, which must not count.
-      test: ["CMD-SHELL", "pg_isready -q -h localhost -p 5432 -U postgres -d crewflow"]
-      interval: 5s
-      timeout: 5s
-      retries: 30
-      start_period: 60s
-    restart: unless-stopped
-    # SIGINT = PostgreSQL fast shutdown (checkpoint, then exit); give it time before SIGKILL.
-    stop_signal: SIGINT
-    stop_grace_period: 90s
-    logging: *logging
-    # The image's own postgres user (999:999 in the Debian image): it initialises the cluster as that user, no capability.
-    user: '999:999'
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-    tmpfs:
-      - /var/run/postgresql:uid=999,gid=999,mode=2775
-      - /tmp:uid=999,gid=999,mode=0700
-      # The 16/17 images' default data directory (their VOLUME): empty and read-only, never an anonymous volume.
-      - /var/lib/postgresql/data:uid=999,gid=999,mode=0555,size=64k
-    shm_size: 256m
-    pids_limit: 256
-    mem_limit: ${CREWFLOW_POSTGRES_MEM_LIMIT:-1024m}
-    cpus: ${CREWFLOW_POSTGRES_CPUS:-2}
-
-  rab-redis:
-    image: redis:7-alpine
-    # AOF + noeviction (an evicting policy can drop BullMQ jobs and locks). No ACL file here: a platform without a host
-    # secret directory cannot mount one, so this Redis is unauthenticated and must stay unpublished (docker-compose.image.yml
-    # has the ACL).
-    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+      # The SHA-256 (hex) of CREWFLOW_REDIS_PASSWORD, computed by the owner on their own machine (never the password itself).
+      CREWFLOW_REDIS_PASSWORD_SHA256: ${CREWFLOW_REDIS_PASSWORD_SHA256:?set CREWFLOW_REDIS_PASSWORD_SHA256 (the SHA-256 of CREWFLOW_REDIS_PASSWORD, 64 lower-case hex characters)}
+      # The health check's PING-only ACL user authenticates through REDISCLI_AUTH, never a command-line password (owner
+      # decision 5a). Not a secret: that user may run PING and nothing else.
+      REDISCLI_AUTH: healthcheck
+    mem_limit: ${CREWFLOW_REDIS_MEM_LIMIT:-768m}
     volumes:
       - rab-redis-data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      # PING-only ACL user; answers LOADING (unhealthy) until the AOF is loaded.
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning --user healthcheck ping | grep -qx PONG"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -459,40 +550,219 @@ services:
     logging: *logging
 
   # ---------------------------------------------------------------------------
-  # db-setup — the ONE-SHOT database setup, the Twenty Helm way (OWNER-DB-FINAL.md Part A). Twenty: the
-  # `ensure-database-exists` init container alone holds the superuser secret (twentyhq/twenty@eedb0a73
-  # packages/twenty-docker/helm/twenty/templates/deployment-server.yaml:81-130). The SAME image as rab-api and rab-worker;
-  # its entrypoint db-setup.sh runs only the bootstrap child, then exits. It is the ONLY service that receives
-  # PG_DATABASE_URL, the one database setting: the bundled db's superuser by default, or your own database's ADMIN URL
-  # (crewflow_owner is created if missing, with a RANDOM password kept in /run/crewflow/db-target/owner-password and reused
-  # on every start; Twenty: secret-db-url.yaml:3-8), or an existing crewflow_owner URL (read-only checks; its password is
-  # copied into that file; the database is never written to). Plus the TLS CA; NOT APP_SECRET (never part of a database
-  # credential; db-setup.sh refuses it). In every mode it writes the credential-free target file
-  # /run/crewflow/db-target/target.json. rab-api and rab-worker never receive PG_DATABASE_URL in any form: they mount the
-  # volume read-only and build the crewflow_owner URL from the two files. It runs again on every `docker compose up` (it
-  # removes the old target first, never the password file), then rab-api starts (depends_on:
-  # service_completed_successfully). No port, no health check (it exits), never restarted.
+  # db-setup — the ONE-SHOT database setup, the Twenty way (owner decision 2026-11-18). Twenty: the
+  # `ensure-database-exists` init container alone holds the superuser secret and creates the app user with the app user's own
+  # password (twentyhq/twenty@eedb0a73 packages/twenty-docker/helm/twenty/templates/deployment-server.yaml:82-128). The SAME
+  # image as rab-api and rab-worker; its entrypoint db-setup.sh runs only the bootstrap child, then exits. It is the ONLY
+  # service that receives an admin login: (a) the bundled db's superuser (default), or (b) PG_ADMIN_URL, your own
+  # database's admin URL; with it, crewflow_owner is created with the password inside PG_DATABASE_URL (the same URL rab-api
+  # and rab-worker receive), its password is set to that one when it does not log in, and CREATEROLE is removed once the
+  # schema is complete. (c) Without an admin, it only checks crewflow_owner, read-only. NOT APP_SECRET (db-setup.sh refuses
+  # it). It writes no file. It runs again on every `docker compose up` (idempotent: it changes only what differs), then
+  # rab-api starts (depends_on: service_completed_successfully). No port, no health check (it exits), never restarted.
+  # NO depends_on (owner instruction 2026-11-18, Twenty's Helm wait-for-db): it first waits, bounded, for the database it
+  # uses (the wrapper below: PG_ADMIN_URL's host when it is set, else the bundled db, else PG_DATABASE_URL's host).
+  # It also runs with CREWFLOW_BUNDLED_DB=0 (unlike Twenty's `if db.enabled` init containers): your own database still
+  # needs crewflow_owner created (PG_ADMIN_URL) or checked (PG_DATABASE_URL only).
   # ---------------------------------------------------------------------------
   db-setup:
-    image: ${CREWFLOW_IMAGE_REPOSITORY:-adhin007/adolphus}@${CREWFLOW_IMAGE_TAG:-sha256:b2bd3bc40131df1245f60afb435e3b3d7eb8391168620e31e779078695d4b980}
-    entrypoint: ["./db-setup.sh"]
+    image: ${CREWFLOW_IMAGE_REPOSITORY:-adhin007/adolphus}@${CREWFLOW_IMAGE_TAG:-sha256:e0558bf31274be070d8392a4017a5399500eacef4af6b44c9543bd35fe20b4df}
+    # Twenty's Helm wait-for-db init container (owner instruction 2026-11-18): no `depends_on: db` (with CREWFLOW_BUNDLED_DB=0
+    # that dependency has no container, and OpenShip then skips db-setup instead of starting it). This wrapper waits, bounded
+    # (CREWFLOW_DB_WAIT_SECONDS, default 170 s), until the database db-setup uses accepts connections (PG_ADMIN_URL's host when
+    # it is set, else the bundled db, else PG_DATABASE_URL's host), then execs ./db-setup.sh unchanged. It is here, not only in the image, because
+    # the pinned release (0.6.0) has a db-setup.sh without the wait; later images run the identical block again inside
+    # db-setup.sh (instant once the database is up). The block between the BEGIN/END lines must stay byte-identical to
+    # rab/db-setup.sh (compose-owner-login.cjs, run-prestart-shell-tests.cjs); `$$` is Compose's escape for `$`.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        # BEGIN crewflow wait-for-db
+        # Twenty's Helm wait-for-db init container, re-implemented (not copied): db-setup and db-harden have no `depends_on: db`,
+        # because with CREWFLOW_BUNDLED_DB=0 the bundled db has no container and a platform that does not skip a 0-replica dependency
+        # (OpenShip: 'Dependency "db" has no container for service_healthy') then never starts them. Instead they wait for the
+        # database they will use: PG_ADMIN_URL's host when it is set (mode b: PG_ADMIN_URL + PG_DATABASE_URL, the same database;
+        # inside db-setup.sh also mode a, where PG_ADMIN_URL is the bundled superuser URL by then), else the bundled db (host db,
+        # mode a, from CREWFLOW_BUNDLED_DB_ADMIN_URL: the compose wrapper runs before db-setup.sh picks the mode), else
+        # PG_DATABASE_URL's host (mode c). The probe is pg_isready's check, in node (the image has no pg_isready): a TCP connect and a
+        # protocol-3.0 startup message with a FIXED placeholder login (crewflow_wait_for_db), no TLS and no password; an
+        # authentication request or any error other than 57P03 (starting up / shutting down) means the server accepts connections.
+        # It never authenticates, never runs a query and reads nothing but the URL's host and port; the bootstrap child then makes
+        # the real verify-full connection. Bounded by CREWFLOW_DB_WAIT_SECONDS (unset or empty = 170; 0 = do not wait; at most 900)
+        # on the monotonic clock; a progress line whenever the result changes and every 10 s; on timeout ONE fixed line and exit 70
+        # (a failure, like the bootstrap child's own "did not accept a connection" 70; 64 stays for settings the operator must
+        # change, such as an invalid CREWFLOW_DB_WAIT_SECONDS). The default 170 s stays inside OpenShip's 180 s window for a
+        # service_completed_successfully dependency without a health check (security review L1), so on a dead database db-setup
+        # fails with its own line first. Prints no URL, host, login, password or database name (the lines say "db-setup" also in
+        # db-harden). Not waited for (the refusal or the child's check comes at once): a bad CREWFLOW_BUNDLED_DB, an empty
+        # PG_DATABASE_URL or an empty crewflow_owner password in it, the bundled db without its password, an unparseable URL. In the
+        # compose wrapper ONLY those come before the wait: db-setup.sh's own preamble refusals (arguments, a password variable or
+        # APP_SECRET present, a login that is not crewflow_owner) run after it (review L2). Safe to run twice: the same block runs
+        # in the db-setup wrapper of docker-compose.production.yml / docker-compose.image.yml (the published image's db-setup.sh
+        # has no wait) and again here (run-prestart-shell-tests.cjs and compose-owner-login.cjs require the copies to be identical).
+        crewflow_wait_for_db() {
+          case "$${CREWFLOW_BUNDLED_DB:-1}" in 0 | 1) ;; *) return 0 ;; esac
+          case "$${PG_DATABASE_URL:-}" in '' | *://crewflow_owner:@*) return 0 ;; esac
+          if [ -n "$${PG_ADMIN_URL:-}" ]; then
+            crewflow_wait_url="$$PG_ADMIN_URL"
+          elif [ "$${CREWFLOW_BUNDLED_DB:-1}" = 1 ]; then
+            crewflow_wait_url="$${CREWFLOW_BUNDLED_DB_ADMIN_URL:-}"
+            case "$$crewflow_wait_url" in '' | postgresql://postgres:@*) crewflow_wait_url=''; return 0 ;; esac
+          else
+            crewflow_wait_url="$$PG_DATABASE_URL"
+          fi
+          case "$${CREWFLOW_DB_WAIT_SECONDS:-170}" in
+            *[!0-9]* | ????*) crewflow_wait_limit=invalid ;;
+            *) crewflow_wait_limit="$${CREWFLOW_DB_WAIT_SECONDS:-170}" ;;
+          esac
+          if [ "$$crewflow_wait_limit" = invalid ] || [ "$$crewflow_wait_limit" -gt 900 ]; then
+            echo 'db-setup: REFUSED - CREWFLOW_DB_WAIT_SECONDS must be a whole number of seconds from 0 to 900 (unset = 170; 0 = do not wait). Value not shown.' >&2
+            exit 64
+          fi
+          if [ "$$crewflow_wait_limit" -eq 0 ]; then crewflow_wait_url=''; return 0; fi
+          crewflow_wait_status=0
+          CREWFLOW_DB_WAIT_URL="$$crewflow_wait_url" CREWFLOW_DB_WAIT_LIMIT="$$crewflow_wait_limit" node -e '
+        "use strict";
+        const net = require("net");
+        const limit = Number(process.env.CREWFLOW_DB_WAIT_LIMIT);
+        let host = "";
+        let port = 5432;
+        try {
+          const u = new URL(process.env.CREWFLOW_DB_WAIT_URL || "");
+          host = decodeURIComponent(u.hostname);
+          if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
+          if (u.port) port = Number(u.port);
+          if (u.searchParams.has("host") || u.searchParams.has("port")) host = "";
+        } catch (e) {
+          host = "";
+        }
+        delete process.env.CREWFLOW_DB_WAIT_URL;
+        if (!host || host.startsWith("/") || !(Number.isInteger(port) && port > 0 && port < 65536)) {
+          console.log("db-setup: not waiting for the database: its address could not be read from the URL (the setup step checks the URL next)");
+          process.exit(0);
+        }
+        const which = host === "db" ? "the bundled database (db)" : "your database";
+        const started = process.hrtime.bigint();
+        const elapsed = () => Number((process.hrtime.bigint() - started) / 1000000n) / 1000;
+        const startup = (() => {
+          const params = Buffer.from("user\x00crewflow_wait_for_db\x00database\x00crewflow_wait_for_db\x00application_name\x00crewflow-db-setup-wait\x00\x00", "latin1");
+          const head = Buffer.alloc(8);
+          head.writeInt32BE(8 + params.length, 0);
+          head.writeInt32BE(196608, 4);
+          return Buffer.concat([head, params]);
+        })();
+        const probe = (timeoutMs) => new Promise((resolve) => {
+          let done = false;
+          let buf = Buffer.alloc(0);
+          const s = net.connect({ host: host, port: port });
+          const finish = (result) => {
+            if (done) return;
+            done = true;
+            s.destroy();
+            resolve(result);
+          };
+          s.setTimeout(timeoutMs, () => finish("no answer in time"));
+          s.on("error", (e) => {
+            const code = String((e && e.code) || "unknown");
+            if (code === "ECONNREFUSED") finish("connection refused");
+            else if (code === "ENOTFOUND" || code === "EAI_AGAIN") finish("host name not found yet");
+            else finish("network error " + code.replace(/[^A-Z0-9_]/g, ""));
+          });
+          s.on("close", () => finish("connection closed before an answer"));
+          s.on("connect", () => s.write(startup));
+          s.on("data", (d) => {
+            buf = Buffer.concat([buf, d]);
+            if (buf[0] === 0x52) return finish("ready");
+            if (buf[0] !== 0x45) return finish("an answer that is not PostgreSQL");
+            if (buf.length < 5) return;
+            const len = buf.readInt32BE(1);
+            if (len < 4 || len > 65536) return finish("ready");
+            if (buf.length < 1 + len) return;
+            const fields = buf.subarray(5, 1 + len).toString("latin1").split("\x00");
+            const sqlstate = (fields.find((f) => f[0] === "C") || "").slice(1);
+            finish(sqlstate === "57P03" ? "the server is starting up or shutting down (57P03)" : "ready");
+          });
+        });
+        (async () => {
+          let last = "";
+          let nextReport = 0;
+          for (;;) {
+            const left = limit - elapsed();
+            const result = await probe(Math.max(1000, Math.min(5000, Math.floor(left * 1000))));
+            const t = elapsed();
+            if (result === "ready") {
+              console.log("db-setup: " + which + " accepts connections (waited " + Math.round(t) + "s)");
+              process.exit(0);
+            }
+            if (result !== last || t >= nextReport) {
+              console.log("db-setup: waiting for " + which + " to accept connections (" + Math.round(t) + "s of " + limit + "s): " + result);
+              last = result;
+              nextReport = t + 10;
+            }
+            if (t >= limit) {
+              console.error("db-setup: REFUSED - the database did not accept connections within " + limit + "s (CREWFLOW_DB_WAIT_SECONDS). Nothing was changed. Check that it is running and reachable from this container, then start again.");
+              process.exit(70);
+            }
+            await new Promise((r) => setTimeout(r, Math.min(2000, Math.ceil((limit - t) * 1000))));
+          }
+        })().catch(() => {
+          console.error("db-setup: REFUSED - the wait for the database stopped unexpectedly. Nothing was changed.");
+          process.exit(70);
+        });
+        ' &
+          crewflow_wait_pid=$$!
+          trap 'kill -TERM "$$crewflow_wait_pid" 2>/dev/null; exit 143' TERM INT
+          wait "$$crewflow_wait_pid" || crewflow_wait_status=$$?
+          trap - TERM INT
+          unset crewflow_wait_url crewflow_wait_limit crewflow_wait_pid
+          case "$$crewflow_wait_status" in
+            0) ;;
+            70) exit 70 ;;
+            *) echo "db-setup: REFUSED - the wait for the database stopped unexpectedly (exit $$crewflow_wait_status). Nothing was changed." >&2; exit 70 ;;
+          esac
+        }
+        # END crewflow wait-for-db
+        crewflow_wait_for_db
+        exec ./db-setup.sh
+      - db-setup
     environment:
-      # The ONE database setting, this service only: PG_DATABASE_URL (your own database's admin URL, or an existing
-      # crewflow_owner URL; DIRECT host, sslmode=verify-full), else the bundled db's superuser built from PG_DATABASE_PASSWORD.
-      PG_DATABASE_URL: ${PG_DATABASE_URL:-postgresql://postgres:${PG_DATABASE_PASSWORD:?PG_DATABASE_PASSWORD is required (the bundled db), or set PG_DATABASE_URL}@db:5432/crewflow?sslmode=verify-full}
-      # The same TLS settings as rab-api / rab-worker (the shared optional list above).
-      PG_SSL_CA_CERT_PATH:
-      PG_DATABASE_URL_IS_DIRECT:
+      # The database settings (compose.env). db-setup.sh picks the mode; the bootstrap child refuses a non-crewflow_owner
+      # PG_DATABASE_URL, a crewflow_owner PG_ADMIN_URL, and two URLs that name different databases:
+      #   (b) PG_ADMIN_URL: your own database's admin URL (DIRECT host, sslmode=verify-full; CREWFLOW_BUNDLED_DB=0), THIS
+      #       SERVICE ONLY: db-setup creates crewflow_owner with it. rab-api and rab-worker NEVER receive it (pinned "").
+      PG_ADMIN_URL: ${PG_ADMIN_URL:-}
+      PG_ADMIN_DIRECT_URL: ${PG_ADMIN_DIRECT_URL:-}
+      PG_DATABASE_HOST: ${PG_DATABASE_HOST:-}
+      #   ALWAYS: the crewflow_owner URL, the very expression rab-api and rab-worker receive (x-crewflow-required-env): your
+      #   crewflow_owner URL (b, c), or the bundled db's built from PG_DATABASE_APP_PASSWORD (a).
+      PG_DATABASE_URL: ${PG_DATABASE_URL:-postgresql://crewflow_owner:${PG_DATABASE_APP_PASSWORD:-}@${PG_DATABASE_HOST:-db}:${PG_DATABASE_PORT:-5432}/${PG_DATABASE_NAME:-crewflow}?sslmode=verify-full}
+      #   (a) no PG_ADMIN_URL and CREWFLOW_BUNDLED_DB 1 (the default): the admin is the bundled db's superuser, built here from
+      #       PG_DATABASE_PASSWORD; db-setup.sh refuses an empty password (no `:?` here: PG_DATABASE_PASSWORD is not required
+      #       with your own database). (c) CREWFLOW_BUNDLED_DB=0 and no PG_ADMIN_URL: read-only checks.
+      CREWFLOW_BUNDLED_DB: ${CREWFLOW_BUNDLED_DB:-1}
+      CREWFLOW_BUNDLED_DB_ADMIN_URL: postgresql://postgres:${PG_DATABASE_PASSWORD:-}@db:5432/crewflow?sslmode=verify-full
+      # How long db-setup waits for the database to accept connections before it gives up (exit 70): whole seconds, 0-900;
+      # unset or empty = 170 (inside OpenShip's 180 s window for rab-api -> db-setup); 0 = do not wait. Not a database
+      # credential; read only by the wait above.
+      CREWFLOW_DB_WAIT_SECONDS: ${CREWFLOW_DB_WAIT_SECONDS:-170}
+      # Owner decision 2026-11-20: db-setup never changes an existing crewflow_owner password by itself ("PG_DATABASE_URL
+      # password doesn't match crewflow_owner", exit 64). To rotate it, put the new value in PG_DATABASE_URL on every service and
+      # set CREWFLOW_ROTATE_APP_PASSWORD=1 in compose.env for ONE deploy, then remove it. Exactly 1 or empty (anything else is
+      # refused). THIS SERVICE ONLY: never rab-api, rab-worker or db-harden. Not a credential (a switch).
+      CREWFLOW_ROTATE_APP_PASSWORD: ${CREWFLOW_ROTATE_APP_PASSWORD:-}
+      # The TLS trust setting of rab-api / rab-worker (the shared optional list above): an external database's CA file.
+      # Not PG_DATABASE_URL_IS_DIRECT: the bootstrap child refuses a transaction-pooler URL whatever that flag says.
+      PG_SSL_CA_CERT_PATH: ${PG_SSL_CA_CERT_PATH:-}
+      PG_SSL_CA_CERT: ${PG_SSL_CA_CERT:-}
       NODE_ENV: production
       RAB_RUNTIME_ENV: production
     networks: [default, crewflow-db]
     volumes:
+      # The bundled db's own CA (read-only; db-setup.sh sets PG_SSL_CA_CERT_PATH for host db).
       - crewflow-db-ca:/run/crewflow/db-ca:ro
-      # The target file (written here; read-only in rab-api and rab-worker).
-      - crewflow-db-target:/run/crewflow/db-target
-    depends_on:
-      db:
-        condition: service_healthy
+
     restart: "no"
     logging: *logging
     user: "1000:1000"
@@ -504,15 +774,68 @@ services:
     cpus: 1
     stop_grace_period: 40s
 
+  # ---------------------------------------------------------------------------
+  # db-harden — the ONE-SHOT CREATEROLE hardening (owner decision 2026-11-18, security review of PR #246, M1: "auto-close
+  # plus a grace period"). crewflow_owner is created CREATEROLE because the first start's migrate child creates the schema
+  # roles. This service closes that window in the SAME deploy: the same image and code path as db-setup (db-setup.sh
+  # harden -> the bootstrap child's CREATEROLE step), the same database settings. It polls READ-ONLY (a crewflow_owner
+  # session reads the migration ledger) until the ledger holds every migration of this image, bounded by
+  # CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS (default 1200, 60-7200), then, as the admin, under the advisory lock and after the
+  # other-database check, removes CREATEROLE and the mark (ALTER ROLE crewflow_owner NOCREATEROLE; COMMENT ON ROLE
+  # crewflow_owner IS NULL) and exits 0. Already hardened: no-op, exit 0. Timeout: a clear error, a non-zero exit,
+  # nothing changed (the next `docker compose up -d` retries; db-setup also removes it once the schema is complete).
+  # Mode c (no PG_ADMIN_URL, CREWFLOW_BUNDLED_DB=0): nothing to do, exit 0 (the operator removes CREATEROLE by hand within
+  # the mark's grace period). NO depends_on at all, and NOTHING depends on it: it never blocks rab-api or rab-worker, and
+  # it does not rely on depends_on conditions (OpenShip drops them): it waits for the database and the ledger by itself.
+  # The database wait is db-setup.sh's own `crewflow wait-for-db` block (the same target selection as db-setup's wrapper:
+  # PG_ADMIN_URL's host when it is set, else the bundled db; bound CREWFLOW_DB_WAIT_SECONDS), so no compose wrapper here:
+  # `harden` exists only in images whose db-setup.sh already has that block (the published 0.6.0 image has neither).
+  # The only other service besides db-setup that receives the admin login (compose-owner-login.cjs enforces the shape).
+  # ---------------------------------------------------------------------------
+  db-harden:
+    image: ${CREWFLOW_IMAGE_REPOSITORY:-adhin007/adolphus}@${CREWFLOW_IMAGE_TAG:-sha256:e0558bf31274be070d8392a4017a5399500eacef4af6b44c9543bd35fe20b4df}
+    entrypoint: ["./db-setup.sh", "harden"]
+    environment:
+      # db-setup's database settings, exactly (the same modes and refusals): PG_ADMIN_URL (b), the crewflow_owner URL,
+      # the bundled db switch and its superuser URL (a). rab-api and rab-worker NEVER receive the admin login.
+      PG_ADMIN_URL: ${PG_ADMIN_URL:-}
+      PG_ADMIN_DIRECT_URL: ${PG_ADMIN_DIRECT_URL:-}
+      PG_DATABASE_HOST: ${PG_DATABASE_HOST:-}
+      PG_DATABASE_URL: ${PG_DATABASE_URL:-postgresql://crewflow_owner:${PG_DATABASE_APP_PASSWORD:-}@${PG_DATABASE_HOST:-db}:${PG_DATABASE_PORT:-5432}/${PG_DATABASE_NAME:-crewflow}?sslmode=verify-full}
+      CREWFLOW_BUNDLED_DB: ${CREWFLOW_BUNDLED_DB:-1}
+      CREWFLOW_BUNDLED_DB_ADMIN_URL: postgresql://postgres:${PG_DATABASE_PASSWORD:-}@db:5432/crewflow?sslmode=verify-full
+      PG_SSL_CA_CERT_PATH: ${PG_SSL_CA_CERT_PATH:-}
+      PG_SSL_CA_CERT: ${PG_SSL_CA_CERT:-}
+      # How long it waits (read-only polls) for the ledger to hold every migration of this image: 60-7200 s.
+      CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS: ${CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS:-1200}
+      # How long it first waits for the database to accept connections (db-setup.sh's wait block; the same value as db-setup).
+      CREWFLOW_DB_WAIT_SECONDS: ${CREWFLOW_DB_WAIT_SECONDS:-170}
+      NODE_ENV: production
+      RAB_RUNTIME_ENV: production
+    networks: [default, crewflow-db]
+    volumes:
+      # The bundled db's own CA (read-only; db-setup.sh sets PG_SSL_CA_CERT_PATH for host db).
+      - crewflow-db-ca:/run/crewflow/db-ca:ro
+    restart: "no"
+    logging: *logging
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    mem_limit: 256m
+    cpus: 1
+    stop_grace_period: 30s
+
   # rab-api — the HTTP API. Migrates on start, registers the job schedulers, then serves (O3). ONE instance (C5).
   rab-api:
-    image: ${CREWFLOW_IMAGE_REPOSITORY:-adhin007/adolphus}@${CREWFLOW_IMAGE_TAG:-sha256:b2bd3bc40131df1245f60afb435e3b3d7eb8391168620e31e779078695d4b980}
+    image: ${CREWFLOW_IMAGE_REPOSITORY:-adhin007/adolphus}@${CREWFLOW_IMAGE_TAG:-sha256:e0558bf31274be070d8392a4017a5399500eacef4af6b44c9543bd35fe20b4df}
     # DB-SETUP PID 1 (lead decision 2026-11-12, owner requirement #5): api-prestart.sh is the ENTRYPOINT (PID 1; no command,
-    # no compose init). It runs the refusals, the runtime-isolation check, builds the crewflow_owner URL from db-setup's
-    # target file (option 2: this service never receives PG_DATABASE_URL, in any form), waits (bounded, 120 s) for a working login, runs
-    # the migrate child and the scheduler registration, then `exec /sbin/tini -s -- node packages/rab-server/dist/main.js`.
+    # no compose init). It runs the refusals (this service never receives a PG_ADMIN_URL value, pinned ""), the
+    # runtime-isolation check, takes PG_DATABASE_URL (the crewflow_owner URL) from the environment, runs the migrate child and
+    # the scheduler registration, then `exec /sbin/tini -s -- node packages/rab-server/dist/main.js`.
     # Owner CLI one-offs: `docker compose run --rm --no-deps rab-api node packages/rab-server/dist/command/main.js <command>`
-    # (the script builds the same crewflow_owner URL and runs the command with it, nothing else).
+    # (the same refusals and the same PG_DATABASE_URL, then the command, nothing else).
     entrypoint: ["./api-prestart.sh"]
     ports:
       - "${CREWFLOW_API_BIND:-127.0.0.1}:${CREWFLOW_API_HOST_PORT:-3000}:3000"
@@ -520,21 +843,39 @@ services:
     volumes:
       # The bundled db's own CA (read-only; api-prestart.sh sets PG_SSL_CA_CERT_PATH=/run/crewflow/db-ca/ca.crt for host db).
       - crewflow-db-ca:/run/crewflow/db-ca:ro
-      # db-setup's target file (read-only): the crewflow_owner URL is built from it.
-      - crewflow-db-target:/run/crewflow/db-target:ro
+      # Release 0.7.0, HWS cutover backup (owner rule: no cutover without a verified backup of THIS database, <= 24 h old,
+      # dump re-hashed in full): the operator's backup directory (pre-cutover.dump + marker.json, runbook
+      # docs/release/MIGRATION-AND-ROLLBACK-PLAN.md §4.7), read-only. Unset = an empty file: no marker can be read there, so a
+      # start with anything to copy refuses (NO_BACKUP, nothing copied, those workspaces answer 503) — fail closed.
+      - ${CREWFLOW_HWS_CUTOVER_BACKUP_DIR:-/dev/null}:/run/crewflow/hws-cutover-backup:ro
     environment:
       # REQUIRED and OPTIONAL: the shared lists above (identical on rab-worker).
       <<: [*required-env, *optional-env]
+      # Owner decision L-2 (review of PR #230): PINNED EMPTY, a literal, like PG_DATABASE_URL, so a PG_ADMIN_URL put in an env
+      # file or a platform UI can never reach this container. The entrypoint refuses any non-empty value (exit 64); the gates
+      # accept exactly this empty literal here and refuse any other value. The admin URL reaches db-setup only.
+      PG_ADMIN_URL: ""
+      PG_ADMIN_DIRECT_URL: ""
+      BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-}
+      BOOTSTRAP_ADMIN_FIRST_NAME: ${BOOTSTRAP_ADMIN_FIRST_NAME:-}
+      BOOTSTRAP_ADMIN_LAST_NAME: ${BOOTSTRAP_ADMIN_LAST_NAME:-}
+      BOOTSTRAP_ADMIN_ORG_SLUG: ${BOOTSTRAP_ADMIN_ORG_SLUG:-}
+      BOOTSTRAP_ADMIN_ORG_NAME: ${BOOTSTRAP_ADMIN_ORG_NAME:-}
+      # BUG-001, rab-api only (the Worker never serves web traffic): the edge Worker's shared secret (packages/rab-edge,
+      # Worker secret PROXY_SECRET). Production rab-api refuses to start without it (one-address.ts).
+      CREWFLOW_EDGE_PROXY_SECRET: ${CREWFLOW_EDGE_PROXY_SECRET:-}
       # OPTIONAL, rab-api only. Pool ceiling (code default 10; the Worker's 12 is pinned on rab-worker).
-      PG_POOL_MAX_CONNECTIONS:
+      PG_POOL_MAX_CONNECTIONS: ${PG_POOL_MAX_CONNECTIONS:-}
+      # Release 0.7.0: where the HWS cutover reads the backup marker (the read-only mount above). Committed, rab-api only (the
+      # migrate child runs there); the marker itself is checked by the cutover (fields, this database + cluster, age by the
+      # database clock, dump size + sha256).
+      CREWFLOW_HWS_CUTOVER_BACKUP_MARKER: /run/crewflow/hws-cutover-backup/marker.json
       # Seconds api-prestart.sh waits before exiting after a start-up failure (0-300).
       CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS: ${CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS:-15}
       # PINNED (owner decisions; shown, not to be changed):
       NODE_ENV: production
       RAB_RUNTIME_ENV: production
-      AI_ENABLED: 'false'
-      REDIS_URL: redis://rab-redis:6379
-      HWS_RUNTIME_ENABLED: "false"
+      REDIS_URL: redis://crewflow:${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD (32+ characters, hex only, openssl rand -hex 32)}@rab-redis:6379
       STORAGE_DRIVER: S3
       STORAGE_KEY_PREFIX: production
       S3_FORCE_PATH_STYLE: "true"
@@ -547,8 +888,8 @@ services:
       # services so turning push on needs no compose change. No effect while push is off: the push-dispatch scheduler is
       # registered only with PUSH_ENABLED=true (rab-worker scheduler-plan.ts).
       WORKER_FAST_PUBLISH_NOTIFY: "true"
-      WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: "30"
-      WORKER_PUSH_DISPATCH_INTERVAL_SECONDS: "30"
+      WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: "300"
+      WORKER_PUSH_DISPATCH_INTERVAL_SECONDS: "300"
       # Phase D switches (owner decision 2026-11-06), identical on rab-api and rab-worker: see docker-compose.image.yml.
       # Timer triggers on for all four kinds; safety sweeps offer expiry 300 s, manager confirmation 120 s, late clock-in
       # 300 s; the shift monitor keeps 300 s (not set); the combined scan stays off (WORKER_SHIFT_SCAN_MODE not set).
@@ -557,23 +898,21 @@ services:
       WORKER_OFFER_EXPIRY_INTERVAL_SECONDS: "300"
       WORKER_MANAGER_CONFIRMATION_TIMEOUT_INTERVAL_SECONDS: "120"
       WORKER_LATE_CLOCK_IN_INTERVAL_SECONDS: "300"
-      # Pay-statement dispatch sweep (owner decision 2026-11-11, J1a), identical on rab-api and rab-worker: 30 s (code
-      # default 5 s): see docker-compose.image.yml.
-      WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS: "30"
+      # Pay-statement dispatch safety sweep (owner decision 2026-11-11, J1a; idle-quiet B1), identical on rab-api and
+      # rab-worker: 300 s: see docker-compose.image.yml.
+      WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS: "300"
     depends_on:
       rab-redis:
         condition: service_healthy
-      # The bundled db (idle with your own database).
-      db:
-        condition: service_healthy
-      # Option A: db-setup (the only service with the admin URL) has created crewflow_owner and written the target file.
-      # A platform that drops this condition (OpenShip: NOT VERIFIED) still cannot start the API early: api-prestart.sh
-      # waits, bounded (120 s), for the target file and a working crewflow_owner login, and never takes an admin path.
+      # db-setup (the only service with an admin login) has created or checked crewflow_owner. No dependency on db (owner
+      # instruction 2026-11-18, Twenty's Helm wait-for-db): db-setup waits for the database itself. A platform that drops this
+      # condition (OpenShip: NOT VERIFIED) starts the API early: its migrate child then fails to log in (or finds the role
+      # missing), exits non-zero, and the restart policy retries; it never takes an admin path.
       db-setup:
         condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://localhost:3000/healthz"]
-      interval: 10s
+      interval: 30s
       timeout: 5s
       retries: 15
       start_period: 900s
@@ -594,9 +933,9 @@ services:
   # provisioning). Never migrates, only consumes the job schedulers; starts after a healthy API and Redis.
   rab-worker:
     # O1: the SAME image variable as rab-api (one release, one digest), a different command.
-    image: ${CREWFLOW_IMAGE_REPOSITORY:-adhin007/adolphus}@${CREWFLOW_IMAGE_TAG:-sha256:b2bd3bc40131df1245f60afb435e3b3d7eb8391168620e31e779078695d4b980}
-    # DB-SETUP PID 1: worker-start.sh is the ENTRYPOINT (PID 1): it builds the crewflow_owner URL from db-setup's target
-    # file (option 2: this service never receives PG_DATABASE_URL, in any form), then `exec /sbin/tini -s -- node
+    image: ${CREWFLOW_IMAGE_REPOSITORY:-adhin007/adolphus}@${CREWFLOW_IMAGE_TAG:-sha256:e0558bf31274be070d8392a4017a5399500eacef4af6b44c9543bd35fe20b4df}
+    # worker-start.sh is the ENTRYPOINT (PID 1): the refusals (this service never receives a PG_ADMIN_URL value, pinned
+    # ""), PG_DATABASE_URL (the crewflow_owner URL) from the environment, then `exec /sbin/tini -s -- node
     # packages/rab-worker/dist/main.js`. tini is PID 1 (the Worker's watchdog SIGKILL, ignored by the kernel for PID 1, still
     # works). NO compose `init: true` (compose-owner-login.cjs refuses it).
     entrypoint: ["./worker-start.sh"]
@@ -604,7 +943,6 @@ services:
     networks: [default, crewflow-db]
     volumes:
       - crewflow-db-ca:/run/crewflow/db-ca:ro
-      - crewflow-db-target:/run/crewflow/db-target:ro
     user: "1000:1000"
     read_only: true
     cap_drop: [ALL]
@@ -623,6 +961,11 @@ services:
     environment:
       # REQUIRED and OPTIONAL: the shared lists above (identical on rab-api).
       <<: [*required-env, *optional-env]
+      # Owner decision L-2 (review of PR #230): PINNED EMPTY, a literal, like PG_DATABASE_URL, so a PG_ADMIN_URL put in an env
+      # file or a platform UI can never reach this container. The entrypoint refuses any non-empty value (exit 64); the gates
+      # accept exactly this empty literal here and refuse any other value. The admin URL reaches db-setup only.
+      PG_ADMIN_URL: ""
+      PG_ADMIN_DIRECT_URL: ""
       # OPTIONAL, rab-worker only. Event-loop watchdog: a loop silent this long is a stall (30-900 s).
       CREWFLOW_WORKER_WATCHDOG_STALE_SECONDS: ${CREWFLOW_WORKER_WATCHDOG_STALE_SECONDS:-120}
       # Milliseconds the Worker waits for running jobs on shutdown: a plain integer from 1000 to 34000 (drain + 10 s
@@ -631,11 +974,7 @@ services:
       # PINNED (owner decisions; shown, not to be changed):
       NODE_ENV: production
       RAB_RUNTIME_ENV: production
-      AI_ENABLED: 'false'
-      REDIS_URL: redis://rab-redis:6379
-      HWS_RUNTIME_ENABLED: "false"
-      # The owner's "feel instant" onboarding pin, read by the in-process provisioner (Agent 2 interface).
-      WORKSPACE_PROVISIONER_INTERVAL_SECONDS: "5"
+      REDIS_URL: redis://crewflow:${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD (32+ characters, hex only, openssl rand -hex 32)}@rab-redis:6379
       STORAGE_DRIVER: S3
       STORAGE_KEY_PREFIX: production
       S3_FORCE_PATH_STYLE: "true"
@@ -646,8 +985,8 @@ services:
       CREWFLOW_WORKER_SCHEMA_WAIT_SECONDS: "0"
       # Notification delivery (owner decision 2026-11-06) and the push sweep (J2): identical to rab-api.
       WORKER_FAST_PUBLISH_NOTIFY: "true"
-      WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: "30"
-      WORKER_PUSH_DISPATCH_INTERVAL_SECONDS: "30"
+      WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: "300"
+      WORKER_PUSH_DISPATCH_INTERVAL_SECONDS: "300"
       # Phase D switches (owner decision 2026-11-06): identical to rab-api.
       WORKER_TIMER_TRIGGERS: "on"
       WORKER_TIMER_TRIGGER_KINDS: "offer-expiry,manager-confirmation,no-show,late-clock-in"
@@ -655,7 +994,7 @@ services:
       WORKER_MANAGER_CONFIRMATION_TIMEOUT_INTERVAL_SECONDS: "120"
       WORKER_LATE_CLOCK_IN_INTERVAL_SECONDS: "300"
       # Pay-statement dispatch sweep (owner decision 2026-11-11, J1a): identical to rab-api.
-      WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS: "30"
+      WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS: "300"
       HOME: /nonexistent
       TMPDIR: /tmp/crewflow-jobs
       XDG_CONFIG_HOME: /tmp/crewflow-jobs/.config
@@ -684,9 +1023,6 @@ networks:
 
 volumes:
   rab-redis-data:
-  # The bundled db: its cluster and server TLS key; and its CA certificate (shared read-only with db-setup, rab-api and
-  # rab-worker).
-  crewflow-db-data:
+  # The bundled db's CA certificate (shared read-only with db-setup, db-harden, rab-api and rab-worker). Its cluster and
+  # server TLS key are crewflow-db-data, declared with db in docker-compose.bundled-db.yml.
   crewflow-db-ca:
-  # db-setup's target file (PR #125 options A and 2): written by db-setup only, mounted read-only by rab-api and rab-worker.
-  crewflow-db-target:

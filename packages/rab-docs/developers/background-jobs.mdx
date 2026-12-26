@@ -1,6 +1,6 @@
 ---
 title: "Background jobs"
-description: "The Worker's queues and interval jobs, worker-event idempotency, and the workspace provisioner."
+description: "The Worker's queues and scheduled jobs, worker-event idempotency, and the daily workspace checks."
 icon: "gears"
 ---
 
@@ -27,6 +27,8 @@ The Worker (`packages/rab-worker/src/main.ts`) is a NestJS application context w
 Email job IDs are `email-outbox.{id}.attempt.N`, so a re-dispatched outbox row cannot be queued twice for the same attempt.
 
 ## Interval jobs
+
+How the periodic jobs are scheduled depends on `WORKER_SCHEDULER`. With `bullmq` (the default when `NODE_ENV=production`, where `interval` refuses to boot), each job has one cluster-wide BullMQ job scheduler with a fixed id (`crewflow:<queue>:<jobName>`): the API registers them at start-up (`packages/rab-worker/src/register-schedulers.ts`, run by `api-prestart.sh` unless `DISABLE_CRON_JOBS_REGISTRATION=true`), each tick goes to one Worker replica, and a per-job advisory lock stops two replicas running the same job at once. In the deploy compose files the Worker is consume-only (`DISABLE_CRON_JOBS_REGISTRATION=true`): it never registers a scheduler and reports a missing one as an error. With `interval` (the default in development and test), every replica runs every job on its own process-local timer.
 
 | Job | Interval | Purpose |
 | --- | --- | --- |
@@ -56,9 +58,11 @@ ON CONFLICT (event_key) DO NOTHING;   -- 0 rows → another worker already did i
 
 `event_key` is unique, so retries and concurrent workers cannot send a reminder twice or expire an offer twice. Timed work such as the confirmation deadline uses leased `core.worker_due_work` pointers, and report generation is serialised with advisory locks. Notifications for a suspended organisation are silenced at the single `NotificationService.notify()` choke point.
 
-## Workspace provisioner
+## Workspace provisioning
 
-The Worker provisions workspace schemas itself, in-process (`packages/rab-worker/src/queues/rab-maintenance/workspace-provisioning.loops.ts`), on its own dedicated database session that acts as `crewflow` under the one owner login. There is no separate provisioner process any more (the old `workspace-provisioner.main.ts` and the `rab-worker:provision` target were removed in X5.1). It polls every `WORKSPACE_PROVISIONER_INTERVAL_SECONDS`: 5 to 120, default 60 (the deployment files pin 5). Waiting for the provisioning lock is bounded, so a second Worker replica skips a cycle instead of queueing behind the first. A daily, alert-only schema drift check runs in the same loops.
+The Worker does not build workspace schemas (Part C4, owner decision 2026-12-11). The API builds each one in its owner's own create request (`core.provision_workspace`), and a workspace left `CREATING` or `FAILED` is retried only when its owner tries again. There is no provisioning loop, wake queue or safety sweep, and `WORKSPACE_PROVISIONER_INTERVAL_SECONDS` refuses to start every process.
+
+The Worker keeps two daily, report-only workspace checks (`packages/rab-worker/src/queues/rab-maintenance/workspace-daily-checks.loops.ts`): schema drift and core orphans. Each runs once a day for the whole cluster behind a Redis lease, on its own short-lived database session that acts as `crewflow` under the one owner login. At start the Worker checks that its login can act as `crewflow` and refuses to start otherwise. The daily `workspace-provisioning-health` scan (read-only counts) is the signal for a workspace stuck in `CREATING` or `FAILED`.
 
 <Note>
   `rab-worker` imports `@rab/server` through a Yarn workspace symlink. Its Nx targets set `NODE_OPTIONS=--preserve-symlinks` so TypeORM's `DataSource` resolves to one module instance. Any new Worker entrypoint needs the same flag.

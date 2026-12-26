@@ -15,7 +15,6 @@ const patch = api.patch as jest.Mock;
 const security = {
   switches: [
     { label: 'Accept tokens signed with legacy APP_SECRET', variable: 'APP_JWT_LEGACY_VERIFY_ENABLED', state: 'On', recommended: 'Off', tone: 'bad' },
-    { label: 'Workspace schemas hold business data', variable: 'HWS_RUNTIME_ENABLED', state: 'Off', recommended: 'After the production rehearsal', tone: 'neutral' },
   ],
   signingKeys: [{ kid: 'derived-v1', use: 'signs_and_verifies', derivedFrom: 'HKDF purpose key from APP_SECRET', status: 'active', verified24h: null }],
   encryptionKeys: { activeKid: 'k1', kids: ['k1'] },
@@ -94,13 +93,14 @@ describe('Security tab', () => {
 });
 
 describe('Workspaces tab', () => {
-  it('counts + rows from the server; FAILED says "Retries automatically" (no Retry button, D6); data-placement copy follows HWS', async () => {
+  it('counts + rows from the server; FAILED says "Retries automatically" (no Retry button, D6); business data lives in the workspace schemas (C4: no switch)', async () => {
     renderWithQuery(<WorkspacesTab />);
     expect(await screen.findByText('North')).toBeTruthy();
     expect(screen.getByText('Retries automatically')).toBeTruthy();
     expect(screen.queryByRole('button', { name: /retry/i })).toBeNull();
     expect(screen.getByText('module v1.001-template refused (BASELINE_MISMATCH)')).toBeTruthy();
-    await waitFor(() => expect(screen.getByText(/HWS_RUNTIME_ENABLED is off, so business data still lives in the core schema./)).toBeTruthy());
+    expect(screen.getByText(/Business data lives in the workspace schemas\./)).toBeTruthy();
+    expect(screen.queryByText(/HWS_RUNTIME_ENABLED/)).toBeNull();
     expect(screen.getByText('211')).toBeTruthy();
   });
 });

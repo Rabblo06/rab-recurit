@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { IconBuilding } from '@tabler/icons-react';
 
 import Avatar from '../../shared/components/Avatar';
+import { localPreviewUrl } from '../../shared/lib/localPreviewUrl';
 
 /** Mirrors the server (FILE_KIND_RULES.VENUE_PHOTO). UX only — the server re-decides type and size from the bytes. */
 export const VENUE_PHOTO_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
@@ -41,7 +42,7 @@ export default function VenuePhotoField({
 
   useEffect(() => {
     if (!pendingFile) { setPreviewUrl(null); return; }
-    const url = URL.createObjectURL(pendingFile);
+    const url = localPreviewUrl(pendingFile);
     setPreviewUrl(url);
     return () => URL.revokeObjectURL(url);
   }, [pendingFile]);

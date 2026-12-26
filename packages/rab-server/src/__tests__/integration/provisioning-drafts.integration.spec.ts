@@ -31,6 +31,24 @@ import { STAFF_PROFILE_MEMBER_SELECT } from '../../engine/core-modules/upgrade/u
 import { composeServerPathTemplateLevel21, provisionWorkspaceFunctionLevelSql } from '../../database/typeorm/workspace-schema/structure-level-21';
 import { composeServerPathTemplateLevel22 } from '../../database/typeorm/workspace-schema/structure-level-22';
 import { WORKSPACE_CORE_FK_REMOVAL } from '../../engine/core-modules/upgrade/upgrade-commands/0-6/workspace-core-fk-removal';
+import { composeServerPathTemplateLevel23 } from '../../database/typeorm/workspace-schema/structure-level-23';
+import { STAFF_PROFILE_WORKSPACE_REQUIRED_VALIDATE } from '../../engine/core-modules/upgrade/upgrade-commands/0-7/staff-profile-workspace-required-validate';
+import { composeServerPathTemplateLevel24 } from '../../database/typeorm/workspace-schema/structure-level-24';
+import { STAFF_PROFILE_SHIFT_TEAM_MULTI_ROLE } from '../../engine/core-modules/upgrade/upgrade-commands/0-7/staff-profile-shift-team-multi-role';
+import { composeServerPathTemplateLevel25 } from '../../database/typeorm/workspace-schema/structure-level-25';
+import { composeServerPathTemplateLevel26 } from '../../database/typeorm/workspace-schema/structure-level-26';
+import { composeServerPathTemplateLevel27 } from '../../database/typeorm/workspace-schema/structure-level-27';
+import { PAYROLL_RUN_TRANSITION_GUARD } from '../../engine/core-modules/upgrade/upgrade-commands/0-7/payroll-run-transition-guard';
+import { composeServerPathTemplateLevel28 } from '../../database/typeorm/workspace-schema/structure-level-28';
+import { ATTENDANCE_BREAKS_RECEIPTS } from '../../engine/core-modules/upgrade/upgrade-commands/0-8/attendance-breaks-receipts';
+import { composeServerPathTemplateLevel29 } from '../../database/typeorm/workspace-schema/structure-level-29';
+import { STAFF_WRITE_GUARD } from '../../engine/core-modules/upgrade/upgrade-commands/0-8/staff-write-guard';
+import { composeServerPathTemplateLevel30 } from '../../database/typeorm/workspace-schema/structure-level-30';
+import { composeServerPathTemplateLevel31 } from '../../database/typeorm/workspace-schema/structure-level-31';
+import { VENUE_MANAGER_STAFF_WORKER_SCAN } from '../../engine/core-modules/upgrade/upgrade-commands/0-8/venue-manager-staff-worker-scan';
+import { WORKSPACE_SCAN_INDEXES_COMMAND } from '../../engine/core-modules/upgrade/upgrade-commands/0-8/workspace-scan-indexes';
+import { ATTENDANCE_CORRECTION_INSERT_ONLY } from '../../engine/core-modules/upgrade/upgrade-commands/0-7/attendance-correction-insert-only';
+import { ATTENDANCE_STAFF_SCOPE } from '../../engine/core-modules/upgrade/upgrade-commands/0-7/attendance-staff-scope';
 import { EXPECTED_WORKSPACE_FINGERPRINTS, selectWorkspaceFingerprintsForServer, workspaceFingerprintMajor } from '../../database/typeorm/workspace-schema/v1/expected-fingerprints';
 import { composeServerPathTemplateV1GrantParity } from '../../database/typeorm/workspace-schema/v1/server-path-template-grant-parity';
 import { composeServerPathTemplateV1StatementPointer } from '../../database/typeorm/workspace-schema/v1/server-path-template-statement-pointer';
@@ -61,7 +79,99 @@ const { appUrl } = resolveIntegrationTestDatabase(process.env);
  *   v20: WorkspaceGrantParityGuards1786721430000 (owner-login PAY-1, re-frozen in place 2026-11-04 for PAY-1b): the v19
  *        body plus exactly the module-20 grant-parity statements (and its own literal, checksum and fingerprint).
  */
-function approvedProvisionBody(through: 19 | 20 | 21 | 22): string {
+function approvedProvisionBody(through: 19 | 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 31): string {
+  // Backend speed sweep SW-4/5/6, structure level 31, release 0.8.0 (WorkspaceScanIndexes1786724360000; owner-approved with
+  // corrections 2026-12-18): the same guarded v3 body over template(30) + the three partial indexes (each created when
+  // missing), derived exactly as that migration derives it.
+  if (through === 31) {
+    const structure = WORKSPACE_SCAN_INDEXES_COMMAND.structure!;
+    const fp = structure.fingerprints[workspaceFingerprintMajor()];
+    if (!fp) throw new Error('no declared level-31 fingerprint for this PostgreSQL major');
+    const sql31 = provisionWorkspaceFunctionLevelSql(composeServerPathTemplateLevel31(), modulesThrough(20).map((m) => ({ id: m.id, version: m.version, checksum: moduleChecksum(m) })), 31, fp, structure.provisionFunctionLiteral!);
+    const open31 = 'AS $provision$';
+    return sql31.slice(sql31.indexOf(open31) + open31.length, sql31.lastIndexOf('$provision$'));
+  }
+  // #334 L4, structure level 30, release 0.8.0 (WorkspaceVenueManagerStaffWorkerScan1786724010000; owner-approved policy SQL
+  // §72): the same guarded v3 body over template(29) + the worker-only venue_manager_staff policy, derived exactly as that
+  // migration derives it.
+  if (through === 30) {
+    const structure = VENUE_MANAGER_STAFF_WORKER_SCAN.structure!;
+    const fp = structure.fingerprints[workspaceFingerprintMajor()];
+    if (!fp) throw new Error('no declared level-30 fingerprint for this PostgreSQL major');
+    const sql30 = provisionWorkspaceFunctionLevelSql(composeServerPathTemplateLevel30(), modulesThrough(20).map((m) => ({ id: m.id, version: m.version, checksum: moduleChecksum(m) })), 30, fp, structure.provisionFunctionLiteral!);
+    const open30 = 'AS $provision$';
+    return sql30.slice(sql30.indexOf(open30) + open30.length, sql30.lastIndexOf('$provision$'));
+  }
+  // ATT-REF-01, structure level 29, release 0.8.0 (WorkspaceStaffWriteGuard1786723620000; NEW SQL, owner review first): the
+  // same guarded v3 body over template(28) + the four staff_write_guard triggers, derived exactly as that migration derives it.
+  if (through === 29) {
+    const structure = STAFF_WRITE_GUARD.structure!;
+    const fp = structure.fingerprints[workspaceFingerprintMajor()];
+    if (!fp) throw new Error('no declared level-29 fingerprint for this PostgreSQL major');
+    const sql29 = provisionWorkspaceFunctionLevelSql(composeServerPathTemplateLevel29(), modulesThrough(20).map((m) => ({ id: m.id, version: m.version, checksum: moduleChecksum(m) })), 29, fp, structure.provisionFunctionLiteral!);
+    const open29 = 'AS $provision$';
+    return sql29.slice(sql29.indexOf(open29) + open29.length, sql29.lastIndexOf('$provision$'));
+  }
+  // M4 §13 PR 2, structure level 28, release 0.8.0 (WorkspaceAttendanceBreaksReceipts1786723530000; DRAFT SQL, owner review
+  // first): the same guarded v3 body over template(27) + the level-28 statements, derived exactly as that migration derives it.
+  if (through === 28) {
+    const structure = ATTENDANCE_BREAKS_RECEIPTS.structure!;
+    const fp = structure.fingerprints[workspaceFingerprintMajor()];
+    if (!fp) throw new Error('no declared level-28 fingerprint for this PostgreSQL major');
+    const sql28 = provisionWorkspaceFunctionLevelSql(composeServerPathTemplateLevel28(), modulesThrough(20).map((m) => ({ id: m.id, version: m.version, checksum: moduleChecksum(m) })), 28, fp, structure.provisionFunctionLiteral!);
+    const open28 = 'AS $provision$';
+    return sql28.slice(sql28.indexOf(open28) + open28.length, sql28.lastIndexOf('$provision$'));
+  }
+  // Review C-1, structure level 27 (WorkspacePayrollRunTransitionGuard1786723510000; NEW SQL, owner review first): the same
+  // guarded v3 body over template(26) + the level-27 payroll_run guard trigger, derived exactly as that migration derives it.
+  if (through === 27) {
+    const structure = PAYROLL_RUN_TRANSITION_GUARD.structure!;
+    const fp = structure.fingerprints[workspaceFingerprintMajor()];
+    if (!fp) throw new Error('no declared level-27 fingerprint for this PostgreSQL major');
+    const sql27 = provisionWorkspaceFunctionLevelSql(composeServerPathTemplateLevel27(), modulesThrough(20).map((m) => ({ id: m.id, version: m.version, checksum: moduleChecksum(m) })), 27, fp, structure.provisionFunctionLiteral!);
+    const open27 = 'AS $provision$';
+    return sql27.slice(sql27.indexOf(open27) + open27.length, sql27.lastIndexOf('$provision$'));
+  }
+  // S11, structure level 26 (WorkspaceAttendanceCorrectionInsertOnly1786722130000; DRAFT SQL, owner review first): the same
+  // guarded v3 body over template(25) + the level-26 statements, derived exactly as that migration derives it.
+  if (through === 26) {
+    const structure = ATTENDANCE_CORRECTION_INSERT_ONLY.structure!;
+    const fp = structure.fingerprints[workspaceFingerprintMajor()];
+    if (!fp) throw new Error('no declared level-26 fingerprint for this PostgreSQL major');
+    const sql26 = provisionWorkspaceFunctionLevelSql(composeServerPathTemplateLevel26(), modulesThrough(20).map((m) => ({ id: m.id, version: m.version, checksum: moduleChecksum(m) })), 26, fp, structure.provisionFunctionLiteral!);
+    const open26 = 'AS $provision$';
+    return sql26.slice(sql26.indexOf(open26) + open26.length, sql26.lastIndexOf('$provision$'));
+  }
+  // M4 §11 LOW, structure level 25 (WorkspaceAttendanceStaffScope1786722120000; DRAFT SQL, owner review first): the same guarded v3
+  // body over template(24) + the attendance ALTER POLICY, derived exactly as that migration derives it.
+  if (through === 25) {
+    const structure = ATTENDANCE_STAFF_SCOPE.structure!;
+    const fp = structure.fingerprints[workspaceFingerprintMajor()];
+    if (!fp) throw new Error('no declared level-25 fingerprint for this PostgreSQL major');
+    const sql25 = provisionWorkspaceFunctionLevelSql(composeServerPathTemplateLevel25(), modulesThrough(20).map((m) => ({ id: m.id, version: m.version, checksum: moduleChecksum(m) })), 25, fp, structure.provisionFunctionLiteral!);
+    const open25 = 'AS $provision$';
+    return sql25.slice(sql25.indexOf(open25) + open25.length, sql25.lastIndexOf('$provision$'));
+  }
+  // #205 structure level 24 (StaffShiftTeamMultiRole1786721600000; DRAFT SQL, owner review first): the same guarded v3 body
+  // over template(23) + the shift-team ALTER POLICY, derived exactly as that migration derives it.
+  if (through === 24) {
+    const structure = STAFF_PROFILE_SHIFT_TEAM_MULTI_ROLE.structure!;
+    const fp = structure.fingerprints[workspaceFingerprintMajor()];
+    if (!fp) throw new Error('no declared level-24 fingerprint for this PostgreSQL major');
+    const sql24 = provisionWorkspaceFunctionLevelSql(composeServerPathTemplateLevel24(), modulesThrough(20).map((m) => ({ id: m.id, version: m.version, checksum: moduleChecksum(m) })), 24, fp, structure.provisionFunctionLiteral!);
+    const open24 = 'AS $provision$';
+    return sql24.slice(sql24.indexOf(open24) + open24.length, sql24.lastIndexOf('$provision$'));
+  }
+  // C3 Q3 structure level 23 (WorkspaceStaffProfileWorkspaceRequiredValidated1786721595000; DRAFT SQL, owner review first): the
+  // same guarded v3 body over template(22) + the VALIDATE, derived exactly as that migration derives it.
+  if (through === 23) {
+    const structure = STAFF_PROFILE_WORKSPACE_REQUIRED_VALIDATE.structure!;
+    const fp = structure.fingerprints[workspaceFingerprintMajor()];
+    if (!fp) throw new Error('no declared level-23 fingerprint for this PostgreSQL major');
+    const sql23 = provisionWorkspaceFunctionLevelSql(composeServerPathTemplateLevel23(), modulesThrough(20).map((m) => ({ id: m.id, version: m.version, checksum: moduleChecksum(m) })), 23, fp, structure.provisionFunctionLiteral!);
+    const open23 = 'AS $provision$';
+    return sql23.slice(sql23.indexOf(open23) + open23.length, sql23.lastIndexOf('$provision$'));
+  }
   // Part D 0a structure level 22 (WorkspaceCoreForeignKeyRemoval1786721530000; SQL pending owner OK): the same guarded v3 body over
   // template(21) + the foreign key removal, derived exactly as that migration derives it.
   if (through === 22) {
@@ -188,7 +298,16 @@ describe('Phase B P8 provisioning guards + counts-only health (migrations 178672
       const l21 = await admin.query(`SELECT 1 FROM core.migrations WHERE name = 'WorkspaceStaffMemberSelect1786721480000'`);
       const [{ prosrc }] = await admin.query(`SELECT p.prosrc FROM pg_catalog.pg_proc p WHERE p.oid = 'core.provision_workspace(uuid)'::pg_catalog.regprocedure`);
       const l22 = await admin.query(`SELECT 1 FROM core.migrations WHERE name = 'WorkspaceCoreForeignKeyRemoval1786721530000'`);
-      expect(prosrc).toBe(approvedProvisionBody(l22.length === 1 ? 22 : l21.length === 1 ? 21 : v20.length === 1 ? 20 : 19));
+      const l23 = await admin.query(`SELECT 1 FROM core.migrations WHERE name = 'WorkspaceStaffProfileWorkspaceRequiredValidated1786721595000'`);
+      const l24 = await admin.query(`SELECT 1 FROM core.migrations WHERE name = 'StaffShiftTeamMultiRole1786721600000'`);
+      const l25 = await admin.query(`SELECT 1 FROM core.migrations WHERE name = 'WorkspaceAttendanceStaffScope1786722120000'`);
+      const l26 = await admin.query(`SELECT 1 FROM core.migrations WHERE name = 'WorkspaceAttendanceCorrectionInsertOnly1786722130000'`);
+      const l27 = await admin.query(`SELECT 1 FROM core.migrations WHERE name = 'WorkspacePayrollRunTransitionGuard1786723510000'`);
+      const l28 = await admin.query(`SELECT 1 FROM core.migrations WHERE name = 'WorkspaceAttendanceBreaksReceipts1786723530000'`);
+      const l29 = await admin.query(`SELECT 1 FROM core.migrations WHERE name = 'WorkspaceStaffWriteGuard1786723620000'`);
+      const l30 = await admin.query(`SELECT 1 FROM core.migrations WHERE name = 'WorkspaceVenueManagerStaffWorkerScan1786724010000'`);
+      const l31 = await admin.query(`SELECT 1 FROM core.migrations WHERE name = 'WorkspaceScanIndexes1786724360000'`);
+      expect(prosrc).toBe(approvedProvisionBody(l31.length === 1 ? 31 : l30.length === 1 ? 30 : l29.length === 1 ? 29 : l28.length === 1 ? 28 : l27.length === 1 ? 27 : l26.length === 1 ? 26 : l25.length === 1 ? 25 : l24.length === 1 ? 24 : l23.length === 1 ? 23 : l22.length === 1 ? 22 : l21.length === 1 ? 21 : v20.length === 1 ? 20 : 19));
     }
     expect(await admin.query(PROVISIONING_HEALTH_STATE_SQL)).toEqual([...PROVISIONING_HEALTH_EXPECTED_STATE]);
     const [{ n }] = await admin.query(`SELECT count(*)::int AS n FROM pg_proc WHERE pronamespace = 'core'::regnamespace AND proname = 'worker_record_workspace_schema_drift'`);
@@ -389,7 +508,7 @@ describe('Phase B P8 provisioning guards + counts-only health (migrations 178672
       const worker = new Client({ connectionString: appUrl });
       await worker.connect();
       try {
-        // Exactly the worker provisioner's statement (workspace-provisioning.job.ts).
+        // Exactly the former Worker provisioner's statement (removed in Part C4): any session lock on this key still makes the API wait.
         const [{ locked }] = (await worker.query(`SELECT pg_try_advisory_lock(hashtext('rab_workspace_provisioning')) AS locked`)).rows;
         expect(locked).toBe(true);
         const pending = provisionAs(m.id, ws);

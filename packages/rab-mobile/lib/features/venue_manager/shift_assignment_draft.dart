@@ -7,17 +7,29 @@ class StaffAssignmentDraft {
     this.endsAt, {
     this.customised = false,
     this.breakMinutes,
+    this.roleOverride,
   });
   final DirectoryUser staff;
   DateTime startsAt, endsAt;
   bool customised;
   int? breakMinutes;
+  String? roleOverride;
+  String? effectiveRole(String? defaultRole) => roleOverride ?? defaultRole;
   int effectiveBreak(int defaultBreak) => breakMinutes ?? defaultBreak;
   bool valid(DateTime parentStart, DateTime parentEnd, int defaultBreak) =>
       startsAt.isBefore(endsAt) &&
       effectiveBreak(defaultBreak) >= 0 &&
       effectiveBreak(defaultBreak) < endsAt.difference(startsAt).inMinutes;
-  Map<String, dynamic> toJson() => {
+
+  /// [includeRole]: the per-person `jobRoleId` is sent only when the server
+  /// supports it (see `sendShiftPartyAndRolesEnabled`); main's
+  /// `RequestedStaffTimeDto` does not declare it and would answer 400.
+  Map<String, dynamic> toJson({
+    String? defaultRole,
+    bool includeRole = false,
+  }) => {
+    if (includeRole && effectiveRole(defaultRole) != null)
+      'jobRoleId': effectiveRole(defaultRole),
     'staffProfileId': staff.id,
     'breakMinutes': breakMinutes,
     'startsAt': startsAt.toUtc().toIso8601String(),

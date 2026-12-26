@@ -10,8 +10,10 @@ import 'package:http/testing.dart';
 import 'package:rab_staff/core/api/api_client.dart';
 import 'package:rab_staff/core/auth/auth_provider.dart';
 import 'support/biometric_test_support.dart';
+import 'support/reduced_motion.dart';
 
 void main() {
+  reduceMotionForEachTest();
   TestWidgetsFlutterBinding.ensureInitialized();
   tearDown(clearSecureStorageChannel);
   for (final route in [

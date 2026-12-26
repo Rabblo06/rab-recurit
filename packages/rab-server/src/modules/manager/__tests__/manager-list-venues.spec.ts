@@ -18,6 +18,8 @@ interface Setup {
   profile?: { workspaceId: string | null } | null;
   orgWide?: boolean;
   inOrg?: boolean;
+  /** Decision 101: PermissionsService.assertOrgAdminScopeTx's answer (false → its 404). */
+  orgAdminScope?: boolean;
 }
 
 function build(setup: Setup) {
@@ -45,7 +47,12 @@ function build(setup: Setup) {
     }),
   };
   const service = new (ManagerService as unknown as new (...args: unknown[]) => ManagerService)(tenantContext, ...Array(13).fill({}));
-  (service as unknown as { permissions: unknown }).permissions = { userHasPermissionTx: jest.fn(async () => setup.permitted ?? true) };
+  (service as unknown as { permissions: unknown }).permissions = {
+    userHasPermissionTx: jest.fn(async () => setup.permitted ?? true),
+    assertOrgAdminScopeTx: jest.fn(async () => {
+      if (setup.orgAdminScope === false) throw new NotFoundException('Not found.');
+    }),
+  };
   return { service, calls };
 }
 
@@ -98,6 +105,13 @@ describe('ManagerService.listVenues (unit, owner decision 0d)', () => {
     const other = build({ profile: { workspaceId: WS_B }, inOrg: true });
     await expect(other.service.listVenues(caller(null), 'target')).resolves.toEqual([venue]);
     expect(other.calls).toMatchObject({ orgWideQueries: 0, inOrgQueries: 1, readIn: [WS_B] });
+  });
+
+  it('ABUSE (decision 101): a workspace-less caller without an explicit manager.manage grant → 404, nothing read', async () => {
+    const { service, calls } = build({ profile: { workspaceId: WS_B }, inOrg: true, orgAdminScope: false });
+    await expect(service.listVenues(caller(null), 'target')).rejects.toBeInstanceOf(NotFoundException);
+    expect(calls.readIn).toEqual([]);
+    expect(calls.inOrgQueries).toBe(0);
   });
 
   it('a caller with no organisation → 404 before anything is read', async () => {

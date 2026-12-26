@@ -1,6 +1,11 @@
+import 'crew_spinner.dart';
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
+import 'package:flutter/physics.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
+import '../motion/shift_motion.dart';
 import '../theme/calendar_tokens.dart';
 import 'schedule_feedback.dart';
 export '../theme/calendar_tokens.dart';
@@ -81,7 +86,10 @@ class ScheduleCalendar extends StatefulWidget {
   State<ScheduleCalendar> createState() => _ScheduleCalendarState();
 }
 
-class _ScheduleCalendarState extends State<ScheduleCalendar> {
+enum _CalendarPanel { days, months, years }
+
+class _ScheduleCalendarState extends State<ScheduleCalendar>
+    with SingleTickerProviderStateMixin {
   late DateTime selected = DateUtils.dateOnly((widget.now ?? DateTime.now()));
   late DateTime viewed = DateTime(selected.year, selected.month);
   late bool month = !widget.agendaStyle;
@@ -90,147 +98,371 @@ class _ScheduleCalendarState extends State<ScheduleCalendar> {
     selected.month,
     selected.day - 3,
   );
+  final _agendaScroll = ScrollController();
+  int _scrollRequest = 0;
+  bool _autoScrolling = false;
+  Size? _lastSize;
+  bool? _lastReduced;
   final dayKeys = <String, GlobalKey>{};
+  final _dayFocus = FocusNode(debugLabel: 'Calendar days');
+  final _titleFocus = FocusNode(debugLabel: 'Calendar month and year');
+  late DateTime _focusedDay = selected;
+  late int _chooserYear = viewed.year;
+  late int _yearPage = 2020 + ((viewed.year - 2020) ~/ 12) * 12;
+  _CalendarPanel _panel = _CalendarPanel.days;
+  late final AnimationController _strip;
   int direction = 1;
-  bool get reduced => MediaQuery.disableAnimationsOf(context);
+  bool get _dark => Theme.of(context).brightness == Brightness.dark;
+  Color get _panelInk => _dark ? const Color(0xFFF4F4F5) : CalendarTokens.ink;
+  Color get _panelMuted =>
+      _dark ? const Color(0xFFB1B0BA) : CalendarTokens.muted;
+  Color get _panelSurface => _dark ? const Color(0xFF29292E) : Colors.white;
+  Color get _panelAccent =>
+      _dark ? const Color(0xFFE5E1F5) : const Color(0xFF171719);
+  bool get reduced => ShiftMotion.reduced(context);
   Duration motion(int ms) => Duration(milliseconds: reduced ? 0 : ms);
-  void moveMonth(int delta) {
-    final next = DateTime(viewed.year, viewed.month + delta);
-    if (next.year < 2020 || next.year > 2100) return;
-    setState(() {
-      direction = delta;
-      viewed = next;
-      selected = next;
-    });
-  }
 
-  Future<void> pickDate() async {
-    final date = await showDatePicker(
-      context: context,
-      initialDate: selected,
-      firstDate: DateTime(2020),
-      lastDate: DateTime(2100, 12, 31),
+  static int _monthIndex(DateTime date) => date.year * 12 + date.month - 1;
+  static DateTime _fromIndex(int index) =>
+      DateTime(index ~/ 12, index % 12 + 1);
+  static DateTime _clampDay(DateTime date, int year, int month) => DateTime(
+    year,
+    month,
+    math.min(date.day, DateUtils.getDaysInMonth(year, month)),
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    _strip = AnimationController.unbounded(
+      vsync: this,
+      value: _monthIndex(viewed).toDouble(),
     );
-    if (date != null && mounted) {
-      setState(() {
-        direction = date.isBefore(viewed) ? -1 : 1;
-        selected = date;
-        viewed = DateTime(date.year, date.month);
-      });
-    }
   }
 
   @override
-  Widget build(BuildContext context) {
-    final entries = scheduleEntriesOn(widget.entries, selected);
-    return Scaffold(
-      backgroundColor: CalendarTokens.background,
-      body: SafeArea(
-        bottom: false,
-        child: RefreshIndicator(
-          onRefresh: () async {
-            if (widget.onRefresh != null) {
-              await widget.onRefresh!();
-            } else {
-              widget.onRetry?.call();
-            }
-          },
-          child: ListView(
-            physics: const AlwaysScrollableScrollPhysics(),
-            padding: EdgeInsets.fromLTRB(
-              widget.agendaStyle ? 16 : 24,
-              8,
-              widget.agendaStyle ? 16 : 24,
-              24,
+  void dispose() {
+    _scrollRequest++;
+    _agendaScroll.dispose();
+    _strip.dispose();
+    _dayFocus.dispose();
+    _titleFocus.dispose();
+    super.dispose();
+  }
+
+  void _showMonth(DateTime next, {DateTime? focus}) {
+    if (next.year < 2020 || next.year > 2100) return;
+    final target = _monthIndex(next).toDouble();
+    final previous = _strip.value;
+    setState(() {
+      direction = target < previous ? -1 : 1;
+      viewed = DateTime(next.year, next.month);
+      _focusedDay = focus ?? _clampDay(_focusedDay, next.year, next.month);
+    });
+    if (reduced) {
+      _strip.value = target;
+    } else {
+      // Arc's strip model: rapid taps retarget the same motion, while a year
+      // jump travels one adjacent pane instead of sweeping through 12 months.
+      if ((target - previous).abs() > 2) {
+        _strip.value = target - direction;
+      }
+      _strip.animateWith(
+        SpringSimulation(ShiftMotion.settle, _strip.value, target, 0),
+      );
+    }
+  }
+
+  void moveMonth(int delta) {
+    final next = DateTime(viewed.year, viewed.month + delta);
+    _showMonth(next);
+  }
+
+  void pickDate() => setState(() {
+    if (_panel == _CalendarPanel.days) {
+      _chooserYear = viewed.year;
+      _panel = _CalendarPanel.months;
+    } else if (_panel == _CalendarPanel.months) {
+      _yearPage = 2020 + ((_chooserYear - 2020) ~/ 12) * 12;
+      _panel = _CalendarPanel.years;
+    } else {
+      _panel = _CalendarPanel.days;
+    }
+  });
+
+  void _closeChooser() {
+    setState(() => _panel = _CalendarPanel.days);
+    _titleFocus.requestFocus();
+  }
+
+  void _selectDay(DateTime day) {
+    setState(() {
+      selected = day;
+      _focusedDay = day;
+    });
+    _dayFocus.requestFocus();
+  }
+
+  KeyEventResult _onCalendarKey(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+      return KeyEventResult.ignored;
+    }
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.escape && _panel != _CalendarPanel.days) {
+      _closeChooser();
+      return KeyEventResult.handled;
+    }
+    if (!_dayFocus.hasPrimaryFocus || _panel != _CalendarPanel.days) {
+      return KeyEventResult.ignored;
+    }
+    if (key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.space) {
+      _selectDay(_focusedDay);
+      return KeyEventResult.handled;
+    }
+    final weekStart = MaterialLocalizations.of(context).firstDayOfWeekIndex;
+    final weekday = (_focusedDay.weekday % 7 - weekStart + 7) % 7;
+    final delta = switch (key) {
+      LogicalKeyboardKey.arrowLeft => -1,
+      LogicalKeyboardKey.arrowRight => 1,
+      LogicalKeyboardKey.arrowUp => -7,
+      LogicalKeyboardKey.arrowDown => 7,
+      LogicalKeyboardKey.home => -weekday,
+      LogicalKeyboardKey.end => 6 - weekday,
+      _ => null,
+    };
+    DateTime? next;
+    if (delta != null) {
+      next = DateTime(
+        _focusedDay.year,
+        _focusedDay.month,
+        _focusedDay.day + delta,
+      );
+    } else if (key == LogicalKeyboardKey.pageUp ||
+        key == LogicalKeyboardKey.pageDown) {
+      final amount =
+          (key == LogicalKeyboardKey.pageUp ? -1 : 1) *
+          (HardwareKeyboard.instance.isShiftPressed ? 12 : 1);
+      final nextMonth = DateTime(_focusedDay.year, _focusedDay.month + amount);
+      next = _clampDay(_focusedDay, nextMonth.year, nextMonth.month);
+    }
+    if (next == null) return KeyEventResult.ignored;
+    if (next.isBefore(DateTime(2020))) next = DateTime(2020);
+    if (next.isAfter(DateTime(2100, 12, 31))) next = DateTime(2100, 12, 31);
+    _showMonth(next, focus: next);
+    return KeyEventResult.handled;
+  }
+
+  void _cancelAgendaScroll() {
+    _scrollRequest++;
+    if (_autoScrolling && _agendaScroll.hasClients) {
+      _agendaScroll.jumpTo(_agendaScroll.offset);
+    }
+    _autoScrolling = false;
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final size = MediaQuery.sizeOf(context);
+    final noMotion = ShiftMotion.reduced(context);
+    if ((_lastSize != null && _lastSize != size) ||
+        (_lastReduced != null && _lastReduced != noMotion)) {
+      _cancelAgendaScroll();
+    }
+    _lastSize = size;
+    _lastReduced = noMotion;
+  }
+
+  void _selectAgendaDay(DateTime day) {
+    _cancelAgendaScroll();
+    setState(() {
+      selected = day;
+      _focusedDay = day;
+      viewed = DateTime(day.year, day.month);
+      _strip.value = _monthIndex(viewed).toDouble();
+    });
+    final request = ++_scrollRequest;
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted ||
+          request != _scrollRequest ||
+          month ||
+          !_agendaScroll.hasClients) {
+        return;
+      }
+      final target = dayKeys[day.toIso8601String()]?.currentContext
+          ?.findRenderObject();
+      if (target == null) return;
+      final position = _agendaScroll.position;
+      final y =
+          (RenderAbstractViewport.of(
+                    target,
+                  ).getOffsetToReveal(target, 0).offset -
+                  16)
+              .clamp(position.minScrollExtent, position.maxScrollExtent)
+              .toDouble();
+      _autoScrolling = true;
+      if (reduced) {
+        _agendaScroll.jumpTo(y);
+      } else {
+        await _agendaScroll.animateTo(
+          y,
+          duration: motion(320),
+          curve: Curves.easeOutCubic,
+        );
+      }
+      if (mounted && request == _scrollRequest) _autoScrolling = false;
+    });
+  }
+
+  void _moveWeek(int delta) {
+    final next = DateTime(
+      weekStart.year,
+      weekStart.month,
+      weekStart.day + delta * 7,
+    );
+    if (next.year < 2020 || next.year > 2100) return;
+    final day = DateTime(
+      selected.year,
+      selected.month,
+      selected.day + delta * 7,
+    );
+    setState(() => weekStart = next);
+    _selectAgendaDay(day);
+  }
+
+  Widget _header() => Container(
+    key: const ValueKey('calendar-fixed-header'),
+    decoration: const BoxDecoration(
+      color: Color(0xFF111111),
+      borderRadius: BorderRadius.vertical(bottom: Radius.circular(28)),
+    ),
+    child: SafeArea(
+      bottom: false,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(22, 20, 22, 20),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              DateFormat('MMMM yyyy').format(viewed),
+              style: const TextStyle(
+                fontSize: 24,
+                fontWeight: FontWeight.w600,
+                letterSpacing: -.5,
+                color: Colors.white,
+              ),
             ),
-            children: [
+            const SizedBox(height: 20),
+            _toggle(),
+            if (widget.agendaStyle && !month) ...[
               Row(
                 children: [
+                  IconButton(
+                    tooltip: 'Previous week',
+                    onPressed: () => _moveWeek(-1),
+                    icon: const Icon(Icons.chevron_left, color: Colors.white70),
+                  ),
                   Expanded(
                     child: Text(
-                      DateFormat(
-                        MediaQuery.textScalerOf(context).scale(14) > 18
-                            ? 'MMM yyyy'
-                            : 'MMMM yyyy',
-                      ).format(viewed),
-                      style: TextStyle(
-                        fontSize: widget.agendaStyle ? 22 : 27,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: -.8,
-                        color: CalendarTokens.ink,
+                      '${DateFormat('d MMM').format(weekDays.first)} - ${DateFormat('d MMM').format(weekDays.last)}',
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                        fontSize: 11,
+                        color: Colors.white60,
                       ),
                     ),
                   ),
-                  const SizedBox(width: 8),
-                  DecoratedBox(
-                    decoration: const BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: Colors.white,
-                      boxShadow: CalendarTokens.shadow,
-                    ),
-                    child: IconButton(
-                      tooltip: 'Profile',
-                      onPressed: widget.onProfile,
-                      icon: const Icon(Icons.person_outline, size: 21),
-                      constraints: BoxConstraints.tightFor(
-                        width: widget.agendaStyle ? 44 : 48,
-                        height: widget.agendaStyle ? 44 : 48,
-                      ),
+                  IconButton(
+                    tooltip: 'Next week',
+                    onPressed: () => _moveWeek(1),
+                    icon: const Icon(
+                      Icons.chevron_right,
+                      color: Colors.white70,
                     ),
                   ),
                 ],
               ),
-              const SizedBox(height: 14),
-              _toggle(),
-              const SizedBox(height: 14),
-              if (month) ...[
-                _calendar(),
-                const SizedBox(height: 14),
-              ] else if (widget.agendaStyle) ...[
-                _weekStrip(),
-                const SizedBox(height: 22),
-              ],
-              if (widget.loading)
-                const _CalendarLoading()
-              else if (widget.error != null)
-                ScheduleMessageCard(
-                  title: 'Calendar unavailable',
-                  message: 'Could not load your schedule. Please try again.',
-                  kind: ScheduleMessageKind.error,
-                  actionLabel: 'Retry',
-                  onAction: widget.onRefresh ?? widget.onRetry,
-                )
-              else
-                AnimatedSwitcher(
-                  duration: motion(200),
-                  switchInCurve: Curves.easeOutCubic,
-                  layoutBuilder: (current, previous) => Stack(
-                    alignment: Alignment.topCenter,
-                    children: [
-                      ...previous.map(
-                        (e) => ExcludeSemantics(child: IgnorePointer(child: e)),
-                      ),
-                      ?current,
-                    ],
-                  ),
-                  transitionBuilder: (child, animation) => FadeTransition(
-                    opacity: animation,
-                    child: AnimatedBuilder(
-                      animation: animation,
-                      child: child,
-                      builder: (_, child) => Transform.translate(
-                        offset: Offset(
-                          0,
-                          reduced ? 0 : 8 * (1 - animation.value),
+              _weekStrip(),
+            ],
+          ],
+        ),
+      ),
+    ),
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final entries = scheduleEntriesOn(widget.entries, selected);
+    return PopScope(
+      canPop: _panel == _CalendarPanel.days,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _panel != _CalendarPanel.days) _closeChooser();
+      },
+      child: AnnotatedRegion<SystemUiOverlayStyle>(
+        value: SystemUiOverlayStyle.light,
+        child: Scaffold(
+          backgroundColor: Theme.of(context).brightness == Brightness.dark
+              ? const Color(0xFF202023)
+              : CalendarTokens.background,
+          body: Column(
+            children: [
+              _header(),
+              Expanded(
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    return CrewRefreshIndicator(
+                      onRefresh: () async {
+                        _cancelAgendaScroll();
+                        if (widget.onRefresh != null) {
+                          await widget.onRefresh!();
+                        } else {
+                          widget.onRetry?.call();
+                        }
+                      },
+                      child: Listener(
+                        onPointerDown: (_) => _cancelAgendaScroll(),
+                        onPointerSignal: (_) => _cancelAgendaScroll(),
+                        child: SingleChildScrollView(
+                          key: const ValueKey('calendar-agenda-scroll'),
+                          controller: _agendaScroll,
+                          physics: const AlwaysScrollableScrollPhysics(),
+                          padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              if (month) ...[
+                                _calendar(),
+                                const SizedBox(height: 14),
+                              ],
+                              if (widget.loading)
+                                const _CalendarLoading()
+                              else if (widget.error != null)
+                                ScheduleMessageCard(
+                                  title: 'Calendar unavailable',
+                                  message:
+                                      'Could not load your schedule. Please try again.',
+                                  kind: ScheduleMessageKind.error,
+                                  actionLabel: 'Retry',
+                                  onAction: widget.onRefresh ?? widget.onRetry,
+                                )
+                              else if (widget.agendaStyle && !month) ...[
+                                _agenda(),
+                                SizedBox(
+                                  height: math.max(
+                                    0,
+                                    constraints.maxHeight - 80,
+                                  ),
+                                ),
+                              ] else
+                                _dayContent(entries),
+                            ],
+                          ),
                         ),
-                        child: child,
                       ),
-                    ),
-                  ),
-                  child: widget.agendaStyle && !month
-                      ? _agenda()
-                      : _dayContent(entries),
+                    );
+                  },
                 ),
+              ),
             ],
           ),
         ),
@@ -263,29 +495,16 @@ class _ScheduleCalendarState extends State<ScheduleCalendar> {
                       'week-day-${DateFormat('yyyy-MM-dd').format(day)}',
                     ),
                     borderRadius: BorderRadius.circular(14),
-                    onTap: () async {
-                      setState(() {
-                        selected = day;
-                        viewed = DateTime(day.year, day.month);
-                      });
-                      final target =
-                          dayKeys[day.toIso8601String()]?.currentContext;
-                      if (target != null) {
-                        await Scrollable.ensureVisible(
-                          target,
-                          duration: motion(200),
-                          alignment: .25,
-                        );
-                      }
-                    },
+                    onTap: () => _selectAgendaDay(day),
                     child: ExcludeSemantics(
-                      child: Container(
+                      child: AnimatedContainer(
+                        duration: motion(200),
                         margin: const EdgeInsets.symmetric(horizontal: 2),
                         constraints: const BoxConstraints(minHeight: 52),
                         padding: const EdgeInsets.symmetric(vertical: 8),
                         decoration: BoxDecoration(
                           color: DateUtils.isSameDay(day, selected)
-                              ? const Color(0xFF0D0D0B)
+                              ? const Color(0xFFF8F8F5)
                               : Colors.transparent,
                           borderRadius: BorderRadius.circular(14),
                         ),
@@ -296,8 +515,8 @@ class _ScheduleCalendarState extends State<ScheduleCalendar> {
                               style: TextStyle(
                                 fontSize: 10,
                                 color: DateUtils.isSameDay(day, selected)
-                                    ? Colors.white
-                                    : CalendarTokens.muted,
+                                    ? CalendarTokens.muted
+                                    : Colors.white60,
                               ),
                             ),
                             const SizedBox(height: 3),
@@ -307,8 +526,8 @@ class _ScheduleCalendarState extends State<ScheduleCalendar> {
                                 fontSize: 14,
                                 fontWeight: FontWeight.w700,
                                 color: DateUtils.isSameDay(day, selected)
-                                    ? Colors.white
-                                    : CalendarTokens.ink,
+                                    ? CalendarTokens.ink
+                                    : Colors.white,
                               ),
                             ),
                           ],
@@ -347,24 +566,35 @@ class _ScheduleCalendarState extends State<ScheduleCalendar> {
             children: [
               SizedBox(
                 width: 40,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      DateFormat('E').format(day),
-                      style: const TextStyle(
-                        fontSize: 10,
-                        color: CalendarTokens.muted,
+                child: Semantics(
+                  selected: DateUtils.isSameDay(day, selected),
+                  button: true,
+                  label: 'Select ${DateFormat('EEEE d MMMM yyyy').format(day)}',
+                  child: InkWell(
+                    onTap: () => _selectAgendaDay(day),
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(minHeight: 48),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            DateFormat('E').format(day),
+                            style: const TextStyle(
+                              fontSize: 10,
+                              color: CalendarTokens.muted,
+                            ),
+                          ),
+                          Text(
+                            '${day.day}',
+                            style: const TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
-                    Text(
-                      '${day.day}',
-                      style: const TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ],
+                  ),
                 ),
               ),
               Expanded(
@@ -391,7 +621,7 @@ class _ScheduleCalendarState extends State<ScheduleCalendar> {
     height: 48,
     padding: const EdgeInsets.all(3),
     decoration: const ShapeDecoration(
-      color: Colors.white,
+      color: Color(0xFF242426),
       shape: StadiumBorder(),
     ),
     child: LayoutBuilder(
@@ -404,7 +634,7 @@ class _ScheduleCalendarState extends State<ScheduleCalendar> {
             child: Container(
               width: constraints.maxWidth / 2,
               decoration: const ShapeDecoration(
-                color: Color(0xFF0D0D0B),
+                color: Colors.white,
                 shape: StadiumBorder(),
               ),
             ),
@@ -416,24 +646,35 @@ class _ScheduleCalendarState extends State<ScheduleCalendar> {
                   child: Semantics(
                     selected: month == isMonth,
                     child: TextButton.icon(
-                      onPressed: () => setState(() {
-                        month = isMonth;
-                        if (!isMonth) {
-                          selected = DateUtils.dateOnly(
-                            (widget.now ?? DateTime.now()),
-                          );
-                          viewed = DateTime(selected.year, selected.month);
-                          weekStart = DateTime(
-                            selected.year,
-                            selected.month,
-                            selected.day - 3,
-                          );
+                      onPressed: () {
+                        _cancelAgendaScroll();
+                        setState(() {
+                          month = isMonth;
+                          _panel = _CalendarPanel.days;
+                          if (!isMonth) {
+                            selected = DateUtils.dateOnly(
+                              (widget.now ?? DateTime.now()),
+                            );
+                            viewed = DateTime(selected.year, selected.month);
+                            _focusedDay = selected;
+                            _strip.value = _monthIndex(viewed).toDouble();
+                            weekStart = DateTime(
+                              selected.year,
+                              selected.month,
+                              selected.day - 3,
+                            );
+                          }
+                        });
+                        if (!isMonth && widget.agendaStyle) {
+                          _selectAgendaDay(selected);
+                        } else if (_agendaScroll.hasClients) {
+                          _agendaScroll.jumpTo(0);
                         }
-                      }),
+                      },
                       style: TextButton.styleFrom(
                         foregroundColor: month == isMonth
-                            ? Colors.white
-                            : CalendarTokens.muted,
+                            ? CalendarTokens.ink
+                            : Colors.white60,
                         padding: EdgeInsets.zero,
                         minimumSize: const Size(0, 42),
                       ),
@@ -462,168 +703,402 @@ class _ScheduleCalendarState extends State<ScheduleCalendar> {
 
   Widget _calendar() {
     final firstWeekday = MaterialLocalizations.of(context).firstDayOfWeekIndex;
-    final count = DateUtils.getDaysInMonth(viewed.year, viewed.month);
-    final offset =
-        (DateTime(viewed.year, viewed.month).weekday % 7 - firstWeekday + 7) %
-        7;
-    final rows = ((offset + count) / 7).ceil();
     final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
     final rowHeight = scale > 1.3 ? 48.0 : 40.0;
     final widthLabels = MaterialLocalizations.of(context).narrowWeekdays;
-    return Container(
-      key: const ValueKey('month-calendar-card'),
-      padding: const EdgeInsets.fromLTRB(12, 6, 12, 10),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(24),
-        boxShadow: CalendarTokens.shadow,
-      ),
-      child: Column(
-        children: [
-          Row(
-            children: [
-              Expanded(
-                child: TextButton(
-                  onPressed: pickDate,
-                  style: TextButton.styleFrom(
-                    foregroundColor: CalendarTokens.ink,
-                    padding: const EdgeInsets.only(left: 2),
-                    alignment: Alignment.centerLeft,
-                  ),
-                  child: Row(
-                    children: [
-                      Flexible(
-                        child: Text(
-                          DateFormat(
-                            MediaQuery.textScalerOf(context).scale(14) > 18
-                                ? 'MMM yyyy'
-                                : 'MMMM yyyy',
-                          ).format(viewed),
-                          style: const TextStyle(
-                            fontSize: 15,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 4),
-                      const Icon(Icons.keyboard_arrow_down, size: 13),
-                    ],
-                  ),
-                ),
-              ),
-              IconButton(
-                tooltip: 'Previous month',
-                onPressed: viewed.year == 2020 && viewed.month == 1
-                    ? null
-                    : () => moveMonth(-1),
-                icon: const Icon(
-                  Icons.chevron_left,
-                  size: 18,
-                  color: CalendarTokens.muted,
-                ),
-                constraints: const BoxConstraints.tightFor(
-                  width: 40,
-                  height: 44,
-                ),
-              ),
-              IconButton(
-                tooltip: 'Next month',
-                onPressed: viewed.year == 2100 && viewed.month == 12
-                    ? null
-                    : () => moveMonth(1),
-                icon: const Icon(
-                  Icons.chevron_right,
-                  size: 18,
-                  color: CalendarTokens.muted,
-                ),
-                constraints: const BoxConstraints.tightFor(
-                  width: 40,
-                  height: 44,
-                ),
-              ),
-            ],
-          ),
-          SizedBox(
-            height: 22,
-            child: Row(
+    final title = switch (_panel) {
+      _CalendarPanel.days => DateFormat(
+        scale > 1.3 ? 'MMM yyyy' : 'MMMM yyyy',
+      ).format(viewed),
+      _CalendarPanel.months => '$_chooserYear',
+      _CalendarPanel.years => '$_yearPage–${math.min(_yearPage + 11, 2100)}',
+    };
+    final previousDisabled = switch (_panel) {
+      _CalendarPanel.days => viewed.year == 2020 && viewed.month == 1,
+      _CalendarPanel.months => _chooserYear == 2020,
+      _CalendarPanel.years => _yearPage == 2020,
+    };
+    final nextDisabled = switch (_panel) {
+      _CalendarPanel.days => viewed.year == 2100 && viewed.month == 12,
+      _CalendarPanel.months => _chooserYear == 2100,
+      _CalendarPanel.years => _yearPage + 12 > 2100,
+    };
+    void step(int delta) {
+      if (_panel == _CalendarPanel.days) {
+        moveMonth(delta);
+      } else {
+        setState(() {
+          direction = delta;
+          if (_panel == _CalendarPanel.months) {
+            _chooserYear += delta;
+          } else {
+            _yearPage += delta * 12;
+          }
+        });
+      }
+    }
+
+    return Focus(
+      onKeyEvent: _onCalendarKey,
+      child: Container(
+        key: const ValueKey('month-calendar-card'),
+        padding: const EdgeInsets.fromLTRB(12, 6, 12, 10),
+        decoration: BoxDecoration(
+          color: _panelSurface,
+          borderRadius: BorderRadius.circular(24),
+          boxShadow: CalendarTokens.shadow,
+        ),
+        child: Column(
+          children: [
+            Row(
               children: [
-                for (var i = 0; i < 7; i++)
-                  Expanded(
-                    child: Center(
-                      child: Text(
-                        widthLabels[(firstWeekday + i) % 7],
-                        style: const TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w500,
-                          color: CalendarTokens.muted,
-                        ),
-                      ),
+                Expanded(
+                  child: TextButton(
+                    key: const ValueKey('calendar-month-year'),
+                    focusNode: _titleFocus,
+                    onPressed: pickDate,
+                    style: TextButton.styleFrom(
+                      foregroundColor: _panelInk,
+                      padding: const EdgeInsets.only(left: 2),
+                      alignment: Alignment.centerLeft,
                     ),
-                  ),
-              ],
-            ),
-          ),
-          AnimatedSwitcher(
-            duration: motion(220),
-            layoutBuilder: (current, previous) => Stack(
-              alignment: Alignment.topCenter,
-              children: [
-                ...previous.map(
-                  (e) => ExcludeSemantics(child: IgnorePointer(child: e)),
-                ),
-                ?current,
-              ],
-            ),
-            transitionBuilder: (child, animation) => FadeTransition(
-              opacity: animation,
-              child: AnimatedBuilder(
-                animation: animation,
-                child: child,
-                builder: (_, child) => Transform.translate(
-                  offset: Offset(
-                    reduced ? 0 : direction * 16 * (1 - animation.value),
-                    0,
-                  ),
-                  child: child,
-                ),
-              ),
-            ),
-            child: Column(
-              key: ValueKey('month-grid-${viewed.year}-${viewed.month}'),
-              children: [
-                for (var row = 0; row < rows; row++)
-                  SizedBox(
-                    height: rowHeight,
                     child: Row(
                       children: [
-                        for (var col = 0; col < 7; col++)
-                          Expanded(
-                            child:
-                                row * 7 + col - offset + 1 < 1 ||
-                                    row * 7 + col - offset + 1 > count
-                                ? const SizedBox.shrink()
-                                : _date(
-                                    DateTime(
-                                      viewed.year,
-                                      viewed.month,
-                                      row * 7 + col - offset + 1,
-                                    ),
-                                  ),
+                        Flexible(
+                          child: AnimatedSwitcher(
+                            duration: motion(200),
+                            child: Text(
+                              title,
+                              key: ValueKey('calendar-title-$title'),
+                              style: TextStyle(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
                           ),
+                        ),
+                        const SizedBox(width: 4),
+                        AnimatedRotation(
+                          turns: _panel == _CalendarPanel.days ? 0 : .5,
+                          duration: motion(200),
+                          child: const Icon(
+                            Icons.keyboard_arrow_down,
+                            size: 16,
+                          ),
+                        ),
                       ],
                     ),
                   ),
+                ),
+                IconButton(
+                  key: const ValueKey('calendar-previous'),
+                  tooltip: _panel == _CalendarPanel.days
+                      ? 'Previous month'
+                      : _panel == _CalendarPanel.months
+                      ? 'Previous year'
+                      : 'Previous 12 years',
+                  onPressed: previousDisabled ? null : () => step(-1),
+                  icon: Icon(Icons.chevron_left, size: 18, color: _panelMuted),
+                  constraints: const BoxConstraints.tightFor(
+                    width: 40,
+                    height: 44,
+                  ),
+                ),
+                IconButton(
+                  key: const ValueKey('calendar-next'),
+                  tooltip: _panel == _CalendarPanel.days
+                      ? 'Next month'
+                      : _panel == _CalendarPanel.months
+                      ? 'Next year'
+                      : 'Next 12 years',
+                  onPressed: nextDisabled ? null : () => step(1),
+                  icon: Icon(Icons.chevron_right, size: 18, color: _panelMuted),
+                  constraints: const BoxConstraints.tightFor(
+                    width: 40,
+                    height: 44,
+                  ),
+                ),
               ],
             ),
+            TweenAnimationBuilder<double>(
+              key: ValueKey('calendar-panel-${_panel.name}'),
+              tween: Tween(begin: reduced ? 1 : 0, end: 1),
+              duration: motion(220),
+              curve: Curves.easeOutCubic,
+              builder: (_, value, child) => Opacity(
+                opacity: value,
+                child: Transform.translate(
+                  offset: Offset(0, reduced ? 0 : 6 * (1 - value)),
+                  child: child,
+                ),
+              ),
+              child: _panel != _CalendarPanel.days
+                  ? _chooser(rowHeight)
+                  : Column(
+                      children: [
+                        SizedBox(
+                          height: 22,
+                          child: Row(
+                            children: [
+                              for (var i = 0; i < 7; i++)
+                                Expanded(
+                                  child: Center(
+                                    child: Text(
+                                      widthLabels[(firstWeekday + i) % 7],
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w500,
+                                        color: _panelMuted,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                        _monthStrip(rowHeight, firstWeekday),
+                      ],
+                    ),
+            ),
+            const SizedBox(height: 6),
+            Wrap(
+              alignment: WrapAlignment.center,
+              spacing: 16,
+              runSpacing: 4,
+              children: [
+                for (final status in widget.legend)
+                  _legend(status.dot, status.label),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _chooser(double rowHeight) => SizedBox(
+    height: rowHeight * 6 + 22,
+    child: AnimatedSwitcher(
+      duration: motion(220),
+      switchInCurve: Curves.easeOutCubic,
+      layoutBuilder: (current, previous) => Stack(
+        children: [
+          ...previous.map(
+            (child) => ExcludeSemantics(child: IgnorePointer(child: child)),
           ),
-          const SizedBox(height: 6),
-          Wrap(
-            alignment: WrapAlignment.center,
-            spacing: 16,
-            runSpacing: 4,
+          ?current,
+        ],
+      ),
+      child: Column(
+        key: ValueKey(
+          'calendar-chooser-${_panel.name}-${_panel == _CalendarPanel.years ? _yearPage : _chooserYear}',
+        ),
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(top: 4, bottom: 10),
+            child: Text(
+              _panel == _CalendarPanel.years
+                  ? 'Jump to a year'
+                  : 'Choose a month',
+              style: TextStyle(fontSize: 12, color: _panelMuted),
+            ),
+          ),
+          Expanded(
+            child: GridView.builder(
+              physics: const NeverScrollableScrollPhysics(),
+              padding: const EdgeInsets.only(bottom: 6),
+              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: 3,
+                crossAxisSpacing: 8,
+                mainAxisSpacing: 8,
+                mainAxisExtent: (rowHeight * 6 - 48) / 4,
+              ),
+              itemCount: 12,
+              itemBuilder: (context, index) {
+                final yearMode = _panel == _CalendarPanel.years;
+                final value = yearMode ? _yearPage + index : index + 1;
+                if (yearMode && value > 2100) return const SizedBox.shrink();
+                final active = yearMode
+                    ? value == _chooserYear
+                    : _chooserYear == viewed.year && value == viewed.month;
+                return Semantics(
+                  selected: active,
+                  child: TextButton(
+                    key: ValueKey(
+                      'calendar-${yearMode ? 'year' : 'month'}-$value',
+                    ),
+                    onPressed: () {
+                      if (yearMode) {
+                        setState(() {
+                          _chooserYear = value;
+                          _panel = _CalendarPanel.months;
+                        });
+                        _titleFocus.requestFocus();
+                      } else {
+                        setState(() => _panel = _CalendarPanel.days);
+                        _showMonth(DateTime(_chooserYear, value));
+                        _dayFocus.requestFocus();
+                      }
+                    },
+                    style: TextButton.styleFrom(
+                      backgroundColor: active
+                          ? _panelAccent
+                          : (_dark
+                                ? const Color(0xFF35353D)
+                                : CalendarTokens.background),
+                      foregroundColor: active
+                          ? (_dark ? CalendarTokens.ink : Colors.white)
+                          : _panelInk,
+                      padding: const EdgeInsets.symmetric(horizontal: 4),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                    ),
+                    child: Text(
+                      yearMode
+                          ? '$value'
+                          : DateFormat(
+                              'MMM',
+                            ).format(DateTime(_chooserYear, value)),
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
+
+  Widget _monthStrip(double rowHeight, int firstWeekday) => Focus(
+    key: const ValueKey('calendar-day-grid'),
+    focusNode: _dayFocus,
+    onFocusChange: (_) => setState(() {}),
+    child: LayoutBuilder(
+      builder: (context, constraints) {
+        final target = _monthIndex(viewed);
+        final indices = <int>{
+          _strip.value.floor(),
+          _strip.value.ceil(),
+          target,
+          target - direction,
+        }.where((index) => index >= 2020 * 12 && index <= 2100 * 12 + 11);
+        // Keep day widgets out of the strip's animation callback: only the
+        // small pane transforms repaint while the shared spring is running.
+        final panes = {
+          for (final index in indices)
+            index: ExcludeSemantics(
+              excluding: index != target,
+              child: IgnorePointer(
+                ignoring: index != target,
+                child: _monthGrid(
+                  _fromIndex(index),
+                  rowHeight,
+                  firstWeekday,
+                  constraints.maxWidth,
+                ),
+              ),
+            ),
+        };
+        return SizedBox(
+          height: rowHeight * 6,
+          child: ClipRect(
+            child: AnimatedBuilder(
+              animation: _strip,
+              builder: (context, _) => Stack(
+                children: [
+                  for (final pane in panes.entries)
+                    Transform.translate(
+                      offset: Offset(
+                        (pane.key - _strip.value) * (constraints.maxWidth + 16),
+                        0,
+                      ),
+                      child: Opacity(
+                        opacity:
+                            1 -
+                            math.min(1.0, (pane.key - _strip.value).abs()) * .6,
+                        child: pane.value,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    ),
+  );
+
+  Widget _monthGrid(
+    DateTime page,
+    double rowHeight,
+    int firstWeekday,
+    double width,
+  ) {
+    final count = DateUtils.getDaysInMonth(page.year, page.month);
+    final offset = (page.weekday % 7 - firstWeekday + 7) % 7;
+    final selectedHere =
+        selected.year == page.year && selected.month == page.month;
+    final cell = offset + selected.day - 1;
+    final position = Offset(
+      (cell % 7 + .5) * width / 7 - 15,
+      (cell ~/ 7) * rowHeight + (rowHeight - 36) / 2,
+    );
+    return SizedBox(
+      key: ValueKey('month-grid-${page.year}-${page.month}'),
+      width: width,
+      height: rowHeight * 6,
+      child: Stack(
+        children: [
+          if (selectedHere)
+            TweenAnimationBuilder<Offset>(
+              key: const ValueKey('calendar-selection'),
+              tween: Tween(begin: position, end: position),
+              duration: reduced ? Duration.zero : ShiftMotion.navigation,
+              curve: Curves.easeOutCubic,
+              builder: (_, value, child) =>
+                  Transform.translate(offset: value, child: child),
+              child: IgnorePointer(
+                child: Container(
+                  width: 30,
+                  height: 30,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: _panelAccent,
+                  ),
+                ),
+              ),
+            ),
+          Column(
             children: [
-              for (final status in widget.legend)
-                _legend(status.dot, status.label),
+              for (var row = 0; row < 6; row++)
+                SizedBox(
+                  height: rowHeight,
+                  child: Row(
+                    children: [
+                      for (var col = 0; col < 7; col++)
+                        Expanded(
+                          child:
+                              row * 7 + col - offset + 1 < 1 ||
+                                  row * 7 + col - offset + 1 > count
+                              ? const SizedBox.shrink()
+                              : _date(
+                                  DateTime(
+                                    page.year,
+                                    page.month,
+                                    row * 7 + col - offset + 1,
+                                  ),
+                                ),
+                        ),
+                    ],
+                  ),
+                ),
             ],
           ),
         ],
@@ -641,12 +1116,14 @@ class _ScheduleCalendarState extends State<ScheduleCalendar> {
     return Semantics(
       selected: active,
       button: true,
+      onTap: () => _selectDay(day),
       label:
           '${DateFormat('EEEE d MMMM yyyy').format(day)}${today ? ', Today' : ''}${statuses.isEmpty ? '' : ', ${statuses.map((s) => s.label).join(', ')}'}',
       child: InkWell(
         key: ValueKey('calendar-day-${DateFormat('yyyy-MM-dd').format(day)}'),
         borderRadius: BorderRadius.circular(20),
-        onTap: () => setState(() => selected = day),
+        canRequestFocus: false,
+        onTap: () => _selectDay(day),
         child: ExcludeSemantics(
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
@@ -658,8 +1135,14 @@ class _ScheduleCalendarState extends State<ScheduleCalendar> {
                 alignment: Alignment.center,
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
-                  color: active ? CalendarTokens.green : Colors.transparent,
-                  border: today && !active
+                  color: Colors.transparent,
+                  border:
+                      _dayFocus.hasFocus &&
+                          FocusManager.instance.highlightMode ==
+                              FocusHighlightMode.traditional &&
+                          DateUtils.isSameDay(day, _focusedDay)
+                      ? Border.all(color: CalendarTokens.ink, width: 1.5)
+                      : today && !active
                       ? Border.all(color: CalendarTokens.mint)
                       : null,
                 ),
@@ -671,7 +1154,9 @@ class _ScheduleCalendarState extends State<ScheduleCalendar> {
                     style: TextStyle(
                       fontSize: 14,
                       fontWeight: active ? FontWeight.w700 : FontWeight.w400,
-                      color: active ? Colors.white : CalendarTokens.ink,
+                      color: active
+                          ? (_dark ? CalendarTokens.ink : Colors.white)
+                          : _panelInk,
                     ),
                   ),
                 ),

@@ -82,7 +82,7 @@ void main() {
       // FakeBiometricAuthenticator's default single enrolled type (fingerprint)
       // now resolves to its real per-type, per-platform label ("Fingerprint"
       // on this non-iOS test runner) rather than the old generic fallback.
-      await tester.tap(find.text('Enable Passkey'));
+      await tester.tap(find.text('Enable biometric login'));
       await settle(tester);
 
       expect(
@@ -107,7 +107,7 @@ void main() {
     await tester.pumpWidget(wrap(auth));
     await settle(tester);
 
-    await tester.tap(find.text('Enable Passkey'));
+    await tester.tap(find.text('Enable biometric login'));
     await settle(tester);
 
     expect(find.text('Fingerprint not available'), findsNothing);

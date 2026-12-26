@@ -32,7 +32,7 @@ describe('BullMQ Worker metrics (admin panel Health chart source)', () => {
     expect(WORKER_METRICS_MAX_DATA_POINTS).toBe(MetricsTime.ONE_WEEK);
   });
 
-  it('every consumer Worker (rab-email, rab-push, rab-shift-statements, rab-ai, D-Q4b crewflow-timer-triggers, X1.1 crewflow-audit-events) is created with the metrics option; concurrency unchanged', () => {
+  it('every consumer Worker (rab-email, rab-push, rab-shift-statements, rab-ai, D-Q4b crewflow-timer-triggers, X1.1 crewflow-audit-events; Part C4 removed idle-quiet G crewflow-workspace-provisioning) is created with the metrics option; concurrency unchanged', () => {
     constructed.length = 0;
     const registry = { get: () => ({ handler: async () => undefined }) } as unknown as Parameters<typeof createConsumerWorkers>[0];
     createConsumerWorkers(registry, {} as Redis, new Logger('test'));
@@ -44,7 +44,8 @@ describe('BullMQ Worker metrics (admin panel Health chart source)', () => {
     // own defaults in queue-registry.spec.ts), as are maxStalledCount (1) and stalledInterval (30 s).
     expect(Object.fromEntries(constructed.map((c) => [c.name, c.opts.lockDuration]))).toEqual({ 'rab-email': 30_000, 'rab-push': 30_000, 'rab-shift-statements': 30_000, 'rab-ai': 60_000, 'crewflow-timer-triggers': 30_000, 'crewflow-audit-events': 30_000 });
     // D-Q4b: with WORKER_TIMER_TRIGGERS=off main.ts passes an enable predicate that skips the trigger consumer, and X1.1 with
-    // CREWFLOW_AUDIT_SINK=none one that skips the audit-event consumer — exactly the four pre-D-Q4b Workers.
+    // CREWFLOW_AUDIT_SINK=none one that skips the audit-event consumer — the four pre-D-Q4b Workers (Part C4 removed the
+    // idle-quiet G provisioning wake).
     constructed.length = 0;
     createConsumerWorkers(registry, {} as Redis, new Logger('test'), (def) => def.key !== 'timerTriggers' && def.key !== 'auditEvents');
     expect(constructed.map((c) => c.name).sort()).toEqual(['rab-ai', 'rab-email', 'rab-push', 'rab-shift-statements']);

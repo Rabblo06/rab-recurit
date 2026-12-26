@@ -17,7 +17,9 @@ import { CoreEntityCacheService } from '../../engine/core-modules/entity-cache/c
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
 import { Organisation, User } from '../../modules/identity/entities';
 import { ManagerWorkspace } from '../../modules/manager-workspace/entities/manager-workspace.entity';
+import { managerWorkspaceByOwnerCached } from '../../modules/manager-workspace/services/manager-workspace-display-cache';
 import { Venue } from '../../modules/venue/entities/venue.entity';
+import { venueSummaryCached } from '../../modules/venue/services/venue-summary-cache';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { TestIdentityFactory } from './helpers/test-identities';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
@@ -54,6 +56,26 @@ describeIfDb('Core Entity Cache (integration)', () => {
     tenantContext = moduleRef.get(TenantContextService);
     redis = moduleRef.get(AuthCacheRedisClientProvider);
     env = moduleRef.get(EnvironmentService);
+    // Determinism (test only; production settings untouched): the cache is fail-soft by design. The shared client has no
+    // offline queue and a 150 ms command timeout, so a command sent before the connection is ready, or a SET slower than
+    // 150 ms on a loaded CI runner, silently becomes "not cached" and a HIT assertion flakes. Wait until this suite's
+    // client is ready, then give ITS commands a generous timeout. ioredis reads `options.commandTimeout` per command, so
+    // this changes only this test app's client instance, never the provider's defaults (the dead-Redis cases below build
+    // their own clients and keep their short timeouts).
+    if (redis.client.status !== 'ready') {
+      await new Promise<void>((resolve, reject) => {
+        const onReady = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          redis.client.off('ready', onReady); // no listener left behind on a client that never became ready
+          reject(new Error(`auth-cache Redis client not ready (status ${redis.client.status})`));
+        }, 20_000);
+        redis.client.once('ready', onReady);
+      });
+    }
+    redis.client.options.commandTimeout = 5_000;
     adminDataSource = createAdminDataSource();
     await adminDataSource.initialize();
     factory = new TestIdentityFactory({ app, dataSource, adminDataSource, tenantContext, passwordHashing: moduleRef.get(PasswordHashingService) });
@@ -304,19 +326,19 @@ describeIfDb('Core Entity Cache (integration)', () => {
       const manager = await factory.createInternalManager(org, { label: 'cache-mws-owner' });
 
       const first = await tenantContext.runInTenantContext({ organisationId: org.id, workspaceId: null, userId: manager.userId, role: '' }, (m) =>
-        entityCache.getManagerWorkspaceByOwner(m, manager.userId),
+        managerWorkspaceByOwnerCached(entityCache, m, manager.userId),
       );
       expect(first?.ownerUserId).toBe(manager.userId);
 
       await adminDataSource.manager.update(ManagerWorkspace, { ownerUserId: manager.userId }, { name: 'Renamed Workspace' });
       const stale = await tenantContext.runInTenantContext({ organisationId: org.id, workspaceId: null, userId: manager.userId, role: '' }, (m) =>
-        entityCache.getManagerWorkspaceByOwner(m, manager.userId),
+        managerWorkspaceByOwnerCached(entityCache, m, manager.userId),
       );
       expect(stale?.name).not.toBe('Renamed Workspace');
 
       await entityCache.invalidate('manager_workspace_by_owner', manager.userId);
       const fresh = await tenantContext.runInTenantContext({ organisationId: org.id, workspaceId: null, userId: manager.userId, role: '' }, (m) =>
-        entityCache.getManagerWorkspaceByOwner(m, manager.userId),
+        managerWorkspaceByOwnerCached(entityCache, m, manager.userId),
       );
       expect(fresh?.name).toBe('Renamed Workspace');
     });
@@ -336,20 +358,20 @@ describeIfDb('Core Entity Cache (integration)', () => {
       );
 
       const first = await tenantContext.runInTenantContext({ organisationId: org.id, workspaceId, userId: manager.userId, role: '' }, (m) =>
-        entityCache.getVenueSummary(m, venueId),
+        venueSummaryCached(entityCache, m, venueId),
       );
       expect(first?.name).toBe('Original Venue Name');
 
       // Raw SQL, like the superuser update it replaces: no application-side cache invalidation runs.
       await asManager((m) => m.query(`UPDATE ${businessTables(m).venue} SET name = 'Renamed Venue' WHERE id = $1`, [venueId]));
       const stale = await tenantContext.runInTenantContext({ organisationId: org.id, workspaceId, userId: manager.userId, role: '' }, (m) =>
-        entityCache.getVenueSummary(m, venueId),
+        venueSummaryCached(entityCache, m, venueId),
       );
       expect(stale?.name).toBe('Original Venue Name'); // still cached
 
       await entityCache.invalidate('venue', venueId);
       const fresh = await tenantContext.runInTenantContext({ organisationId: org.id, workspaceId, userId: manager.userId, role: '' }, (m) =>
-        entityCache.getVenueSummary(m, venueId),
+        venueSummaryCached(entityCache, m, venueId),
       );
       expect(fresh?.name).toBe('Renamed Venue');
     });

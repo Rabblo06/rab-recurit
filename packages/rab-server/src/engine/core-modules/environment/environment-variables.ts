@@ -1,13 +1,12 @@
-import { Expose, Transform, Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import { IsBoolean, IsIn, IsInt, IsNumber, IsOptional, IsUrl, IsString, Matches, Max, MaxLength, Min, MinLength, IsNotEmpty, ValidateIf } from 'class-validator';
 
 // Phase A pa-intervals
 import { WORKER_SCAN_INTERVAL_SETTINGS as SCAN_INTERVALS } from './worker-scan-intervals';
+import { AUTH_COOKIE_SAME_SITE_VALUES, type AuthCookieSameSite } from '../auth/constants/cookie-attributes';
 import { TIMER_TRIGGER_KINDS_PATTERN } from '../../worker-shared/timer-trigger.contract';
 // Phase B (B3): the deployment identity's accepted values, from their one definition.
 import { DEPLOYMENT_ENVIRONMENTS, IDENTITY_BOOTSTRAP_VALUE } from '../../../database/deployment-identity/deployment-identity';
-// Part C1: the HWS_RUNTIME_ENABLED default rule (on outside production), in one place (hws-runtime-default.ts).
-import { resolveHwsRuntimeEnabled } from './hws-runtime-default';
 
 /**
  * Wave 1 lane A: a security flag accepts exactly `true`/`false`. Anything else is left as the raw
@@ -16,8 +15,8 @@ import { resolveHwsRuntimeEnabled } from './hws-runtime-default';
  *
  * Phase X3.1 (XR-05 / ENV-01): every on/off switch in this file goes through this one helper, the fourteen that used to
  * read `value === 'true'` included (a typo such as `USER_SESSION_ENFORCEMENT_CUTOVER=True` used to mean false, silently),
- * with two exceptions: HWS_RUNTIME_ENABLED has its own strict resolver (`resolveHwsRuntimeEnabled`, because its unset
- * default depends on NODE_ENV), and AI_AGENTS_ENABLED is loose on purpose (below).
+ * with one exception: AI_AGENTS_ENABLED is loose on purpose (below). (Part C4: HWS_RUNTIME_ENABLED, which had its own
+ * resolver, is removed; one schema per workspace is the only mode and the variable refuses to boot, never-in-runtime-env.ts.)
  * Accepted: exactly `true` or `false`, lower case, no spaces. Unset or empty (`KEY=`) keeps the field's default, because
  * env.validation.ts drops empty values before this runs. Everything else (`True`, `TRUE`, `1`, `0`, `yes`, `on`,
  * ` true`, `flase`) refuses to boot. AI_AGENTS_ENABLED: loose on purpose (see its comment). The compose gate
@@ -93,6 +92,14 @@ export class EnvironmentVariables {
   @IsOptional()
   @IsString()
   PG_SSL_CA_CERT_PATH?: string;
+
+  /**
+   * The same CA as PEM TEXT, for hosts that cannot mount a file (a PaaS). Real newlines or `\n` escapes. Mutually exclusive
+   * with PG_SSL_CA_CERT_PATH; validated at boot (pg-tls.ts validatePgCaPem: certificates only, each parseable). Never logged.
+   */
+  @IsOptional()
+  @IsString()
+  PG_SSL_CA_CERT?: string;
 
   /** Declares PG_DATABASE_URL a direct (non-pooled) connection. Never skips the Worker's session probe. */
   @IsOptional()
@@ -181,6 +188,16 @@ export class EnvironmentVariables {
   @IsNotEmpty({ message: 'REDIS_URL is required — the process must not start without it' })
   @IsString()
   REDIS_URL!: string;
+
+  /**
+   * Step 6: optional separate Redis for BullMQ only (consumer and scan queues, job schedulers). Unset (the default) =
+   * REDIS_URL for everything. Caches, rate limits, MFA / step-up state and the Worker's coordination state (heartbeats,
+   * stats, leases) stay in REDIS_URL. Validated like REDIS_URL (env.validation.ts: redis:// or rediss://; in production a
+   * host that is not private needs a password and rediss://). The queue Redis must be persistent (AOF) and noeviction.
+   */
+  @IsOptional()
+  @IsString()
+  REDIS_QUEUE_URL?: string;
 
   /**
    * Root secret. Refusing to boot without it is deliberate — see
@@ -296,6 +313,26 @@ export class EnvironmentVariables {
   @IsBoolean()
   AUTH_COOKIE_LEGACY_MIGRATION_ENABLED: boolean = true;
 
+  /**
+   * BUG-001 (Twenty's AUTH_COOKIE_SAME_SITE): SameSite of the browser session, refresh and OAuth handoff cookies, in both
+   * cookie modes. `lax` (default): the web app reaches the API on its own address (`/rest/v1`), so the cookies are
+   * first-party. `strict` is allowed. `none` is an opt-in only: it forces Secure and logs a startup warning (production
+   * still refuses a web app that is not on the API's address, main.ts / one-address.ts). The OAuth transaction cookie is
+   * always Lax. See auth-cookie-policy.ts.
+   */
+  @IsOptional()
+  @IsIn(AUTH_COOKIE_SAME_SITE_VALUES, { message: 'AUTH_COOKIE_SAME_SITE must be lax, strict or none' })
+  AUTH_COOKIE_SAME_SITE: AuthCookieSameSite = 'lax';
+
+  /**
+   * BUG-001 (owner, L1): production refuses AUTH_COOKIE_SAME_SITE=none unless this holds a written reason (20+ characters)
+   * for the owner-approved rollback to a cross-site web app. rab-api then logs a WARNING line at every start (one-address.ts).
+   * Never set otherwise.
+   */
+  @IsOptional()
+  @IsString()
+  AUTH_COOKIE_SAME_SITE_NONE_OVERRIDE_UNSAFE?: string;
+
   @IsOptional()
   @IsUrl({ require_tld: false })
   SENTRY_DSN?: string;
@@ -354,32 +391,6 @@ export class EnvironmentVariables {
   @Transform(({ value }) => strictBoolean(value))
   @IsBoolean({ message: STRICT_BOOLEAN_MESSAGE })
   EMAIL_DELIVERY_ENABLED: boolean = true;
-
-  /**
-   * Hyper Workspace runtime routing (one schema per workspace). Part C1 (OWNER-DB-ULTIMATE.md Part C): ON by default
-   * everywhere except production. The rule lives in ONE place, `resolveHwsRuntimeEnabled` (./hws-runtime-default.ts),
-   * shared with the standalone workspace provisioner:
-   *   - "true" / "false": exactly that;
-   *   - unset or empty: true in development and test (NODE_ENV unset = development), FALSE in production (any of NODE_ENV,
-   *     RAB_RUNTIME_ENV, DB_TARGET says production, trimmed, any case; fail safe:
-   *     production must not route to the workspace schemas before the C3 cutover has copied and verified the data; the
-   *     production compose files also pin "false" explicitly);
-   *   - anything else ("yes", "1", "TRUE", ...): refused, the process does not boot.
-   * `@Expose()` makes the transform run for an UNSET key too (class-transformer otherwise skips absent keys and keeps the
-   * field initializer, which cannot see NODE_ENV); the initializer `false` is only the fail-safe value for an instance
-   * built without plainToInstance.
-   * When true: every workspace-scoped business read/write (TenantContextService.runInTenantContext with a non-null
-   * ctx.workspaceId) resolves the caller's physical workspace schema through the registry (fail closed if not READY)
-   * and binds search_path to exactly that schema, transaction-local, before the business callback runs. There is no
-   * core fallback in this mode: a workspace that is not READY refuses the operation rather than silently reading or
-   * writing core.* business tables. Core entities (explicit schema:'core') and explicitly core-qualified raw SQL are
-   * unaffected either way. See docs/HANDOFF.md §32e for the cutover's current status and remaining gaps.
-   */
-  @Expose()
-  @Type(() => String)
-  @Transform(({ value, obj }) => resolveHwsRuntimeEnabled(value, obj as Record<string, unknown>))
-  @IsBoolean({ message: 'HWS_RUNTIME_ENABLED must be exactly true or false (unset = on outside production, off in production)' })
-  HWS_RUNTIME_ENABLED: boolean = false;
 
   /**
    * P1E (FULL-ARCHITECTURE-UPGRADE-PLAN.md P1 program) — the Redis session/AuthContext cache
@@ -448,6 +459,19 @@ export class EnvironmentVariables {
   @Transform(({ value }) => strictBoolean(value))
   @IsBoolean({ message: STRICT_BOOLEAN_MESSAGE })
   CORE_ENTITY_CACHE_ENABLED: boolean = false;
+
+  /**
+   * Step 9 — the Redis unread-badge cache (`NotificationUnreadCacheService`): `GET /notifications/unread-count` answers from
+   * `crewflow:{env}:notifunread:{org}:{workspace}:{user}:r{revision}`, the revision being `core.notification_inbox_revision`
+   * (bumped in the same transaction as every notification insert / read-state change). Display data only, never an access
+   * decision; a miss, a Redis error or this flag off reads PostgreSQL exactly as before. Code-level default `false` for
+   * the same reason `AUTH_CONTEXT_CACHE_ENABLED` above is: turning it on is a deployment decision, not a retroactive one.
+   */
+  @IsOptional()
+  @Type(() => String)
+  @Transform(({ value }) => strictBoolean(value))
+  @IsBoolean({ message: STRICT_BOOLEAN_MESSAGE })
+  NOTIFICATION_UNREAD_CACHE_ENABLED: boolean = false;
 
   /**
    * Redis checkpoint — Workspace Metadata Cache (`WorkspaceMetadataCacheService`). Caches only
@@ -565,13 +589,30 @@ export class EnvironmentVariables {
   @Max(1000)
   OUTBOX_RETENTION_MAX_BATCHES_PER_SCOPE: number = 20;
 
-  /** Cycle interval. 15–1440 minutes; default hourly. */
+  /**
+   * NO LONGER READ (idle-quiet E): outbox retention is a step of the daily retention job (rab-worker
+   * `daily-retention.job.ts`, cadence WORKER_DAILY_RETENTION_INTERVAL_SECONDS). Kept, with its old bounds, only so an
+   * existing deployment that still sets it keeps booting; remove in a later clean-up. NO DEFAULT on purpose:
+   * `ConfigModule.forRoot({ validate })` writes every validated key that is absent from process.env back into process.env,
+   * so a default here made the Worker's retired-setting boot warning fire when nobody had set it.
+   */
   @IsOptional()
   @Type(() => Number)
   @IsInt()
   @Min(15)
   @Max(1440)
-  OUTBOX_RETENTION_INTERVAL_MINUTES: number = 60;
+  OUTBOX_RETENTION_INTERVAL_MINUTES?: number;
+
+  /**
+   * Idle-quiet E: pause between two delete batches of the daily retention job (token cleanup, outbox purge, AI purge), so
+   * a large backlog drains as a trickle of short transactions instead of back-to-back deletes. 0 = no pause. Default 200 ms.
+   */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  @Max(10000)
+  RETENTION_BATCH_PAUSE_MS: number = 200;
 
   /**
    * Wave 4/5 (MFA-lane request) — purge of cross-host login handoffs (rab-worker `login-handoff-cleanup.job.ts`, DB5's
@@ -676,6 +717,30 @@ export class EnvironmentVariables {
   WORKER_SCHEDULER_RECONCILE_SECONDS: number = 60;
 
   /**
+   * Idle-quiet B2 (business-scan-planning.contract.ts): `on` (default) — with WORKER_SCHEDULER=bullmq and
+   * WORKER_SHIFT_SCAN_MODE=separate, the nine business scans (offer expiry, manager confirmation deadline, replacement staff,
+   * shift monitor, attendance monitor, late clock-in, shift cancellation follow-up, shift report scheduler, final timesheet)
+   * run at their next due time, after a write that can bring it nearer, and on a long aligned fallback tick, instead of a
+   * fixed short poll; each keeps its WORKER_<JOB>_INTERVAL_SECONDS as the cadence while work is due. `off` is exactly the
+   * pre-B2 behaviour. Must be identical on the API (registers the schedulers) and the Worker. Exactly on or off.
+   */
+  @IsOptional()
+  @IsIn(['on', 'off'], { message: 'WORKER_BUSINESS_SCAN_PLANNING must be exactly on or off' })
+  WORKER_BUSINESS_SCAN_PLANNING: 'on' | 'off' = 'on';
+
+  /**
+   * Idle-quiet B2: the planned business scans' safety-net tick while WORKER_BUSINESS_SCAN_PLANNING is on — the longest a
+   * change that no write woke (lost wake, Redis outage) waits before a scan sees it. Aligned to itself on the epoch so every
+   * planned scan wakes the database at the same instant. 900–3600 s; default 1800. Identical on the API and the Worker.
+   */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(900)
+  @Max(3600)
+  WORKER_BUSINESS_SCAN_FALLBACK_SECONDS: number = 1800;
+
+  /**
    * XR-10 (Phase X2.5): how long the Worker's SIGTERM drain waits for active jobs and in-flight cycles before it exits
    * anyway (rab-worker main.ts; engine/worker-shared/worker-shutdown-timeout.contract.ts). Unset (or empty) → 30000, the
    * unchanged default; a plain integer from 1000 to 34000 ms; anything else (NaN, a sign, spaces, an exponent, > 34000)
@@ -686,15 +751,9 @@ export class EnvironmentVariables {
   @IsString()
   WORKER_SHUTDOWN_TIMEOUT_MS?: string;
 
-  /**
-   * PDF renderer P5 (owner decision D10): every report renders natively (@react-pdf/renderer, no browser). The key is
-   * kept for ONE release and accepts only `native` (unset or empty = native); `chromium` refuses to boot, because this
-   * Worker has no browser (roll back by redeploying the previous image). Delete the key in the release after.
-   */
-  @IsOptional()
-  @Transform(({ value }) => (value === '' ? undefined : value))
-  @IsIn(['native'], { message: 'PDF_RENDERER must be exactly native (chromium was retired in P5: the Worker has no browser)' })
-  PDF_RENDERER?: 'native' = 'native';
+  // PDF_RENDERER is deleted (Phase X X5.4), as owner decision D10 planned for the release after P5: every report renders
+  // natively and there is nothing to choose. The Worker logs one warning at boot if a deployment still sets it
+  // (rab-worker render-pdf.util.ts `retiredPdfRendererWarning`); the value is ignored.
 
   /**
    * PDF renderer P1 — size of the native renderer's worker_threads pool (rab-worker queues/rab-reports/native/runtime,
@@ -706,7 +765,7 @@ export class EnvironmentVariables {
   PDF_NATIVE_CONCURRENCY?: '1' | '2' | '3' | '4';
 
   /**
-   * PDF renderer P1 (F3) — render threads started at Worker boot when PDF_RENDERER=native (`pdfNativePrewarm`, rab-worker
+   * PDF renderer P1 (F3) — render threads started at Worker boot (`pdfNativePrewarm`, rab-worker
    * native/runtime/render-pool.ts). Unset → min(2, PDF_NATIVE_CONCURRENCY); exactly "0".."4" ("0" = none); more than the
    * pool size refuses to start (checked at Worker boot, where the pool size is known); anything else refuses to boot.
    */
@@ -826,7 +885,9 @@ export class EnvironmentVariables {
   // ───────────────────────── Phase A pa-intervals — worker scan intervals (seconds) ─────────────────────────
   // One key per periodic Worker scan. Defaults = the pre-existing hard-coded cadences (unset ⇒ no behaviour change);
   // bounds and their rationale live in worker-scan-intervals.ts (the single table the Worker also reads). Out of bounds,
-  // non-integer or non-numeric refuses to boot. Read by rab-worker only.
+  // non-integer or non-numeric refuses to boot. Read by rab-worker only. Idle-quiet B1: the five outbox dispatchers (email,
+  // push, realtime, shift statement, report export) are woken by an enqueue after commit; their key is the long safety
+  // sweep (default 300 s, up to 3600 s), and interval mode keeps their old short poll (worker-scan-intervals.ts).
 
   @IsOptional()
   @Type(() => Number)
@@ -901,9 +962,9 @@ export class EnvironmentVariables {
   @IsOptional()
   @Type(() => Number)
   @IsInt()
-  @Min(SCAN_INTERVALS.WORKER_TOKEN_CLEANUP_INTERVAL_SECONDS.minSeconds)
-  @Max(SCAN_INTERVALS.WORKER_TOKEN_CLEANUP_INTERVAL_SECONDS.maxSeconds)
-  WORKER_TOKEN_CLEANUP_INTERVAL_SECONDS: number = SCAN_INTERVALS.WORKER_TOKEN_CLEANUP_INTERVAL_SECONDS.defaultSeconds;
+  @Min(SCAN_INTERVALS.WORKER_DAILY_RETENTION_INTERVAL_SECONDS.minSeconds)
+  @Max(SCAN_INTERVALS.WORKER_DAILY_RETENTION_INTERVAL_SECONDS.maxSeconds)
+  WORKER_DAILY_RETENTION_INTERVAL_SECONDS: number = SCAN_INTERVALS.WORKER_DAILY_RETENTION_INTERVAL_SECONDS.defaultSeconds;
 
   @IsOptional()
   @Type(() => Number)
@@ -939,6 +1000,20 @@ export class EnvironmentVariables {
   @Min(SCAN_INTERVALS.WORKER_PAYROLL_PERIOD_ATTENTION_INTERVAL_SECONDS.minSeconds)
   @Max(SCAN_INTERVALS.WORKER_PAYROLL_PERIOD_ATTENTION_INTERVAL_SECONDS.maxSeconds)
   WORKER_PAYROLL_PERIOD_ATTENTION_INTERVAL_SECONDS: number = SCAN_INTERVALS.WORKER_PAYROLL_PERIOD_ATTENTION_INTERVAL_SECONDS.defaultSeconds;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(SCAN_INTERVALS.WORKER_STAFF_DOCUMENT_EXPIRY_INTERVAL_SECONDS.minSeconds)
+  @Max(SCAN_INTERVALS.WORKER_STAFF_DOCUMENT_EXPIRY_INTERVAL_SECONDS.maxSeconds)
+  WORKER_STAFF_DOCUMENT_EXPIRY_INTERVAL_SECONDS: number = SCAN_INTERVALS.WORKER_STAFF_DOCUMENT_EXPIRY_INTERVAL_SECONDS.defaultSeconds;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(SCAN_INTERVALS.WORKER_REPORT_EXPORT_INTERVAL_SECONDS.minSeconds)
+  @Max(SCAN_INTERVALS.WORKER_REPORT_EXPORT_INTERVAL_SECONDS.maxSeconds)
+  WORKER_REPORT_EXPORT_INTERVAL_SECONDS: number = SCAN_INTERVALS.WORKER_REPORT_EXPORT_INTERVAL_SECONDS.defaultSeconds;
 
   @IsOptional()
   @Type(() => Number)
@@ -1174,12 +1249,16 @@ export class EnvironmentVariables {
   @IsIn(['off', 'report', 'purge'])
   AI_RETENTION_MODE: 'off' | 'report' | 'purge' = 'off';
 
+  /**
+   * NO LONGER READ (idle-quiet E): AI retention is a step of the daily retention job. Kept so existing deployments boot.
+   * No default, for the same reason as OUTBOX_RETENTION_INTERVAL_MINUTES (ConfigModule's process.env write-back).
+   */
   @IsOptional()
   @Type(() => Number)
   @IsInt()
   @Min(15)
   @Max(1440)
-  AI_RETENTION_INTERVAL_MINUTES: number = 60;
+  AI_RETENTION_INTERVAL_MINUTES?: number;
 
   /**
    * Phase D-Q2: the Worker scan that ends AI turns stuck `queued` because their BullMQ job was lost (Redis loss). OFF by
@@ -1365,6 +1444,16 @@ export class EnvironmentVariables {
   @Transform(({ value }) => strictBoolean(value))
   @IsBoolean()
   AUTH_MFA_ENFORCE_OTHER_WEB_USERS: boolean = false;
+
+  /**
+   * Break-glass only (owner decision 2 + review of #327): production refuses to boot with AUTH_MFA_ENFORCE_PLATFORM_ADMIN
+   * off unless this holds a written reason (at least 20 characters; platform-admin-mfa-production.ts). The API logs it and
+   * sends a critical audit event at every start while it is active. It does not turn enforcement off by itself.
+   */
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  AUTH_MFA_PLATFORM_ADMIN_OVERRIDE_UNSAFE?: string;
 
   /**
    * `exempt` (default): sign-ins to the mobile apps (staff_app / venue_manager_app) are never challenged — the mobile
@@ -1609,6 +1698,30 @@ export class EnvironmentVariables {
   ACCOUNTS_URL: string = 'http://localhost:5173';
 
   /**
+   * BUG-001 (owner decision 2026-12-19, option c): the shared secret the Cloudflare edge Worker (packages/rab-edge) sends
+   * as `X-Crewflow-Proxy-Secret` on every `/rest/v1/*` request it forwards from a workspace host. Only a request carrying
+   * this exact value (compared in constant time) has its `X-Forwarded-Host` / `X-Forwarded-For` believed
+   * (engine/utils/edge-proxy.util.ts); a request with a wrong value is refused (403). When set, a request WITHOUT it can
+   * never name a workspace by its `Host` or `X-Forwarded-Host` (a direct call to the API origin). TRUSTED_PROXY_CIDRS
+   * plays no part in this: every Cloudflare Worker shares Cloudflare's address ranges. Production rab-api refuses to boot
+   * without it (main.ts, one-address.ts); 32+ characters of A-Z a-z 0-9 _ - (e.g. `openssl rand -hex 32`). Never logged.
+   */
+  @IsOptional()
+  @IsString()
+  @MinLength(32, { message: 'CREWFLOW_EDGE_PROXY_SECRET must be at least 32 characters' })
+  @Matches(/^[A-Za-z0-9_-]+$/, { message: 'CREWFLOW_EDGE_PROXY_SECRET may contain only A-Z a-z 0-9 _ -' })
+  CREWFLOW_EDGE_PROXY_SECRET?: string;
+
+  /**
+   * BUG-001: the web app's API URL is a BUILD setting of rab-front (Cloudflare), which this process cannot see; the front
+   * build itself refuses anything but `/rest/v1` in production (rab-front/vite.config.ts). If an operator also puts it in
+   * this API's environment (a shared env file), production rab-api refuses any value but the relative `/rest/v1`.
+   */
+  @IsOptional()
+  @IsString()
+  VITE_API_URL?: string;
+
+  /**
    * Dynamic-domain-display checkpoint (docs/HANDOFF.md) — the `host[:port]` a workspace's
    * subdomain gets prefixed onto for display/preview purposes (`GET /rest/v1/config/domain`,
    * consumed by `CreateWorkspaceScreen.tsx`/Settings → Domains). Deliberately NOT derived from
@@ -1689,6 +1802,30 @@ export class EnvironmentVariables {
   @IsOptional()
   @IsString()
   STORAGE_LOCAL_ROOT: string = './storage';
+
+  /**
+   * Virus scanning of uploaded staff documents (Lane D). Host of a ClamAV `clamd` daemon reachable over TCP (INSTREAM).
+   * Unset = no scanner: every upload stays `not_scanned` and stays HIDDEN (no download, no verification) — never marked
+   * clean without a real scan. Which scanner and where it runs is an OWNER DECISION (recommended: ClamAV on our own server).
+   */
+  @IsOptional()
+  @IsString()
+  CLAMAV_HOST?: string;
+
+  @IsOptional()
+  @Transform(({ value }) => Number(value))
+  @IsInt()
+  @Min(1)
+  @Max(65535)
+  CLAMAV_PORT: number = 3310;
+
+  /** Whole-scan deadline (connect + stream + verdict). A timeout is "scanner unavailable", never "clean". */
+  @IsOptional()
+  @Transform(({ value }) => Number(value))
+  @IsInt()
+  @Min(1000)
+  @Max(120000)
+  CLAMAV_TIMEOUT_MS: number = 30000;
 
   /** First path segment of every object key (e.g. `prod`, `staging`) so environments can share one bucket safely. Never authorization. */
   @IsOptional()
@@ -1823,6 +1960,56 @@ export class EnvironmentVariables {
   @Max(90)
   QR_MAX_AGE_DAYS: number = 14;
 
+  /**
+   * M4 offline clock-in (docs/plans/m4-offline/DESIGN.md D1): the GLOBAL kill switch, default OFF. Offline punches are accepted
+   * only when this is true AND the venue's own `offline_attendance_enabled` is true.
+   * HARD RULE (owner, 2026-11-21): offline stays OFF everywhere until M5 payroll adjustments exist and `/attendance/me/sync`
+   * has been pen-tested (ROLLOUT-CHECKLIST.md). So `true` in production REFUSES TO BOOT (env.validation.ts
+   * productionConfigurationProblems): the explicit owner-set release flag that would allow it is deliberately not built, and
+   * nothing in the code turns it on. Development and test may set it for disposable tests.
+   * Strict boolean: anything but true/false (e.g. `1`, `TRUE`, `yes`) refuses to boot — never silently true.
+   */
+  @IsOptional()
+  @Type(() => String) // before Transform: stops enableImplicitConversion turning 'false' into true
+  @Transform(({ value }) => strictBoolean(value))
+  @IsBoolean({ message: 'OFFLINE_ATTENDANCE_ENABLED must be exactly true or false' })
+  OFFLINE_ATTENDANCE_ENABLED: boolean = false;
+
+  /**
+   * M4 D5: the longest a punch may be captured on the phone after its offline ticket was issued (hours). The maximum is the
+   * owner-approved value, so a deployment can only make it stricter, never looser.
+   */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(16)
+  OFFLINE_MAX_CAPTURE_AGE_HOURS: number = 16;
+
+  /** M4 D5: the longest an offline punch may wait before it is synced (hours). Maximum = the owner-approved value. */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(72)
+  OFFLINE_SYNC_MAX_DELAY_HOURS: number = 72;
+
+  /** M4 DESIGN §3.5 / §7.2: entries per `/attendance/me/sync` request (more is a 400). Maximum = the designed batch size. */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(25)
+  OFFLINE_SYNC_MAX_BATCH: number = 25;
+
+  /** M4 DESIGN §4.5: phone wall clock vs anchored punch time beyond this many seconds raises `clock_skew` (a flag, never a time); 30-300, the design's 5 minutes being the loosest. */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(30)
+  @Max(300)
+  OFFLINE_CLOCK_SKEW_FLAG_SECONDS: number = 300;
+
   /** The pre-shift roster+QR report is generated/emailed this many minutes before `shift.startsAt`. */
   @IsOptional()
   @Type(() => Number)
@@ -1953,6 +2140,29 @@ export class EnvironmentVariables {
   @IsBoolean({ message: STRICT_BOOLEAN_MESSAGE })
   REALTIME_ENABLED: boolean = false;
 
+  /**
+   * Idle-quiet (perf/idle-health-readyz): how long one /readyz dependency probe (pooled `SELECT 1`, a fresh database login,
+   * a Redis PING) is reused by this process, in whole seconds, 15-30 (default 20). /healthz never probes anything.
+   * Read by health/readiness.service.ts (readyzCacheMsFromEnv), which refuses the same out-of-range values.
+   */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(15)
+  @Max(30)
+  HEALTH_READYZ_CACHE_SECONDS?: number;
+
+  /**
+   * Idle-quiet: minutes between two running semantic posture checks in the API and the Worker (the boot check is unchanged). Unset = 30.
+   * 1-60 accepted as given (semantic-posture-monitor.ts, postureMonitorIntervalMsFromEnv); above 30 is warned about; 61+ refuses to start.
+   */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(60)
+  SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES?: number;
+
   /** How often an open SSE connection re-checks `SecurityVersionService.readVector()` (cheap, version-only) to detect mid-connection revocation/permission/membership changes without redoing the full, expensive `AuthSecuritySnapshotService.build()`. */
   @IsOptional()
   @Type(() => Number)
@@ -1960,13 +2170,43 @@ export class EnvironmentVariables {
   @Min(5_000)
   REALTIME_HEARTBEAT_INTERVAL_MS: number = 30_000;
 
-  /** Bounds one authenticated user's own fan-out (e.g. several open browser tabs) — never a cross-user limit. A connection beyond this is refused, not queued. */
+  /**
+   * Bounds one authenticated user's own fan-out (e.g. several open browser tabs) — never a cross-user limit. A connection beyond this is refused, not queued.
+   * C1 review F7: counted PER API INSTANCE (in-memory registry), so with N API instances one user can hold up to N × this value.
+   */
   @IsOptional()
   @Type(() => Number)
   @IsInt()
   @Min(1)
   @Max(20)
   REALTIME_MAX_CONNECTIONS_PER_USER: number = 3;
+
+  /**
+   * C1 review F7: the most open SSE streams ONE API instance holds, across every user (429 + Retry-After beyond it, before
+   * the stream opens). The per-user cap above is per instance, so this is the bound that holds whatever a user, or many
+   * users, open against one process: memory, file descriptors and heartbeat queries stay bounded per instance. Not a
+   * cluster-wide count (that would need a shared Redis counter on the connect path). Default 1000 is an operational
+   * assumption, not a measured capacity; REALTIME_ENABLED is false in production.
+   */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(100_000)
+  REALTIME_MAX_CONNECTIONS_PER_INSTANCE: number = 1_000;
+
+  /**
+   * C1 review F7 (review of #301): the most streams ONE organisation holds on one API instance, so a single tenant's
+   * accounts can never take the whole instance pool and starve realtime for every other tenant there (at the defaults one
+   * organisation can hold at most a quarter of the pool). Applied as min(this, REALTIME_MAX_CONNECTIONS_PER_INSTANCE).
+   * Per instance, like the other two caps. Default 250 is an operational assumption, not a measured capacity.
+   */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(100_000)
+  REALTIME_MAX_CONNECTIONS_PER_ORGANISATION: number = 250;
 
   /**
    * Stage 6 durable push delivery. Defaults to `false` — same "disabled until its own exit gate

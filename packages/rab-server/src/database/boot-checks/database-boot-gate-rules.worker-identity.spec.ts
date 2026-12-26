@@ -21,7 +21,7 @@ import {
 /**
  * Phase D identities under the owner-login architecture (owner's final decision 2026-11-04) — unit tests over mocked
  * catalog facts. What changed, each a catalogue entry (owner-login-behaviour-catalogue.ts):
- *  - every process (API, Worker in either claim mode, CLI, provisioner) connects as crewflow_owner; crewflow_worker and
+ *  - every process (API, Worker in either claim mode, CLI) connects as crewflow_owner; crewflow_worker and
  *    crewflow_app are schema roles and connecting as them is refused (BC-02);
  *  - the crewflow_worker LOGIN-shape gate (old gate 1b) is gone with it; the role's SCHEMA shape (zero members, member of
  *    crewflow_app only) is enforced by the inventory, the 1786721300000 preflight, invariant 8 and check-rls-coverage;
@@ -50,6 +50,10 @@ function db(who: string, over: { facts?: Record<string, unknown>; grants?: Array
       bypassrls: false,
       login_privileged: false,
       login_repl_createdb: false,
+      owns_database: false,
+      member_of_database_owner: false,
+      database_owner_role: false,
+      database_owner: 'postgres',
       owner_roles: 'crewflow,rab_owner,rab_secure_owner',
       worker_member: false,
       server_version_num: 160015,
@@ -107,11 +111,10 @@ const worker = (claimMode?: string): Partial<EvaluateBootGatesInput> => ({
 });
 
 describe('owner login: the expected login is one code constant for every process and claim mode', () => {
-  it('API, Worker (per_scope and global), provisioner and every CLI command expect crewflow_owner only', () => {
+  it('API, Worker (per_scope and global) and every CLI command expect crewflow_owner only', () => {
     expect(expectedRolesFor('api')).toEqual(['crewflow_owner']);
     expect(expectedRolesFor('worker', undefined, 'per_scope')).toEqual(['crewflow_owner']);
     expect(expectedRolesFor('worker', undefined, 'global')).toEqual(['crewflow_owner']);
-    expect(expectedRolesFor('provisioner', undefined, 'global')).toEqual(['crewflow_owner']);
     for (const cmd of [undefined, 'bootstrap-admin', 'seed', 'storage:reconcile', 'ping']) expect(expectedRolesFor('cli', cmd)).toEqual(['crewflow_owner']);
   });
 
@@ -125,7 +128,7 @@ describe('owner login: the expected login is one code constant for every process
 
 describe('owner login: role gate', () => {
   it('BC-02: every process refuses a crewflow_worker or crewflow_app login (schema roles now), whatever the claim mode', async () => {
-    for (const over of [{}, worker(), worker('global'), { processName: 'cli' as const, cliCommand: 'bootstrap-admin' }, { processName: 'provisioner' as const }]) {
+    for (const over of [{}, worker(), worker('global'), { processName: 'cli' as const, cliCommand: 'bootstrap-admin' }]) {
       await refusedAt(evaluateBootGates(input(db('crewflow_worker'), over)), 'role', /connects as "crewflow_worker", a schema role/);
       await refusedAt(evaluateBootGates(input(db('crewflow_app'), over)), 'role', /connects as "crewflow_app"; expected crewflow_owner/);
     }

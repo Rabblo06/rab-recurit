@@ -209,8 +209,9 @@ export class AiConfigService implements OnModuleInit {
   get retentionMode(): 'off' | 'report' | 'purge' {
     return this.env.get('AI_RETENTION_MODE');
   }
+  /** Idle-quiet E: AI retention is a step of the ONE daily retention scan, so its cadence is that scan's interval. */
   get retentionIntervalMinutes(): number {
-    return this.env.get('AI_RETENTION_INTERVAL_MINUTES');
+    return Math.round(this.env.get('WORKER_DAILY_RETENTION_INTERVAL_SECONDS') / 60);
   }
 
   /**

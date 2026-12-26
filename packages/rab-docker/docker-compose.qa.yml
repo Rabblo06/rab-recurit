@@ -1,27 +1,25 @@
 name: rab-qa
 
-# Isolated manual-QA stack on production's database setup (OWNER-DB-ULTIMATE.md Part F2, X2.3; Part A = PR #125, the
-# Twenty Helm model, twentyhq/twenty@eedb0a73 packages/twenty-docker/helm/twenty/templates/deployment-server.yaml:81-130,
-# secret-db-url.yaml:3-30, deployment-worker.yaml:76-90). A separate Compose project with its own containers, named volumes
+# Isolated manual-QA stack on production's database setup (OWNER-DB-ULTIMATE.md Part F2, X2.3; owner decision 2026-11-18,
+# Twenty's way: twentyhq/twenty@eedb0a73 packages/twenty-docker/helm/twenty/templates/deployment-server.yaml:82-155,
+# deployment-worker.yaml:81-88). A separate Compose project with its own containers, named volumes
 # and loopback-only host ports. It shares nothing at runtime with the dev stack (docker-compose.yml, project `rab`) and
 # never touches Neon, OpenShip, rab-devdb or any remote database.
 #
 # TOPOLOGY: mirrors docker-compose.production.yml, built from source:
 #   - db: the bundled PostgreSQL, a VERBATIM copy of production's `db` (own CA, TLS-only SCRAM logins, non-root, internal
 #     network only, never published). compose-credential-isolation.cjs fails if the two renders ever differ.
-#   - db-setup: the one-shot setup (./db-setup.sh). The ONLY service with a database URL, the bundled db's superuser,
-#     PINNED (QA has no external-database mode). It creates crewflow_owner with a random password stored in the
-#     crewflow-db-target volume and reused on every later start, and writes the credential-free target.json.
-#   - server (rab-api): ./api-prestart.sh (PID 1) builds the crewflow_owner URL from db-setup's two files (read-only),
-#     migrates on start under the migration lock (approval mode none), registers the BullMQ job schedulers, then serves.
+#   - db-setup: the one-shot setup (./db-setup.sh). The ONLY service with an admin login, PG_ADMIN_URL = the bundled db's
+#     superuser, PINNED (QA has no external-database mode). It creates crewflow_owner with the password inside its
+#     PG_DATABASE_URL (the pinned bundled crewflow_owner URL, from CREWFLOW_QA_DB_APP_PASSWORD) and writes no file.
+#   - server (rab-api): ./api-prestart.sh (PID 1) takes PG_DATABASE_URL, the SAME pinned crewflow_owner URL, migrates on
+#     start under the migration lock (approval mode none), registers the BullMQ job schedulers, then serves.
 #   - worker (rab-worker): ./worker-start.sh (PID 1), the same URL; never migrates, only consumes the schedulers, starts
 #     after a healthy server, provisions workspaces in-process at production's pinned 5 s.
 #   - Redis (AOF + noeviction), and object storage through the S3 driver (MinIO stands in for R2, SSE header NONE as on
 #     R2). There is no shared volume between api and worker, as in production.
-#   - HWS runtime routing ON (HWS_RUNTIME_ENABLED=true on api and worker), like dev, CI and the code default outside
-#     production (Part C1, OWNER-DB-ULTIMATE.md Part C; HWS-AUDIT.md §5.1: QA moves to on). This is the ONE deliberate
-#     difference from production's runtime mode: production pins "false" until the C3 cutover, so QA runs the post-cutover
-#     mode. Use fresh volumes: business rows a pre-C1 QA database wrote into the `core` copies are not visible with HWS on.
+#   - One schema per workspace, like every environment (Part C4: there is no HWS switch any more). Use fresh volumes: a
+#     pre-C1 QA database's business rows in the `core` copies are not visible.
 #
 # KNOWN DIFFERENCES FROM PRODUCTION (unavoidable):
 #   - NODE_ENV/RAB_RUNTIME_ENV = development. NODE_ENV=production needs https URLs, TRUSTED_PROXY_CIDRS, real email and a
@@ -33,8 +31,11 @@ name: rab-qa
 #   CREWFLOW_QA_DB_PASSWORD   the bundled db's superuser (read by `db` on its volume's first start, and by db-setup's URL
 #                             only). HEX ONLY: it is interpolated unencoded into db-setup's admin URL. Not production's
 #                             variable name, so a value meant for one never configures the other.
+#   CREWFLOW_QA_DB_APP_PASSWORD  crewflow_owner's password (openssl rand -hex 32; HEX ONLY): interpolated into the
+#                             crewflow_owner URL db-setup, server and worker receive as PG_DATABASE_URL. Not production's
+#                             PG_DATABASE_APP_PASSWORD either.
 #   QA_APP_SECRET          QA-only application secret (32+ characters)
-# Both are required (`:?`), so the stack fails closed without them. Passing `--env-file` also stops Compose from reading the
+# All are required (`:?`), so the stack fails closed without them. Passing `--env-file` also stops Compose from reading the
 # dev stack's packages/rab-docker/.env.
 #
 # RUN (C is shorthand for the compose prefix). The server applies the whole migration chain on its first start:
@@ -60,12 +61,51 @@ services:
   # first, then copy it here and to docker-compose.yml: compose-credential-isolation.cjs compares the rendered services.
   # ---------------------------------------------------------------------------
   db:
-    image: ${CREWFLOW_POSTGRES_IMAGE:-postgres@sha256:f9a7b9ebf6f56201f949db745e47bc423c0f0f8294bafe991cc10bf74b029657}
+    # PostgreSQL 16.16 (checked 2026-11-17): this is the official library/postgres multi-platform INDEX digest of postgres:16
+    # (Debian trixie; amd64, arm64 and the other official platforms). On Docker Hub (registry-1.docker.io/v2/library/postgres)
+    # the tags 16, 16.16, 16-trixie and 16.16-trixie resolve to exactly this digest, and its amd64 and arm64 image configs
+    # carry PG_MAJOR=16 and PG_VERSION=16.16-1.pgdg13+1. A minor release (16.15 before): same data format, an existing data
+    # volume starts as-is. A bump is a reviewed change of this line in every file that copies this service (and of PG16_IMAGE
+    # in .github/workflows/upgrade-with-data.yaml), never a tag.
+    image: ${CREWFLOW_POSTGRES_IMAGE:-postgres@sha256:dd2bf3ce2dc83a81674cf7f217fcfd8a5009a4b325dda5b843bfee82a06cff6f}
     entrypoint:
       - /bin/sh
       - -c
       - |
         set -eu
+        # BEGIN crewflow-db bundled switch check
+        # Owner decision 2026-12-19 (compose split 3.2 b): CREWFLOW_BUNDLED_DB=0 (your own database) is refused where this
+        # bundled db actually runs. Plain Compose gives this service 0 replicas then, so it never starts; a platform that
+        # ignores deploy.replicas (OpenShip), `docker compose run db` or `--scale db=1` would still start it: it stops here,
+        # FIRST, before the password check, the lock and the volume. Only exactly 1 (unset = 1) runs the bundled db.
+        if [ "$${CREWFLOW_BUNDLED_DB:-1}" != 1 ]; then
+          echo 'crewflow-db: REFUSED - CREWFLOW_BUNDLED_DB is not 1, so the bundled database must not run (your own database: it has 0 replicas; a platform that ignores deploy.replicas, such as OpenShip, uses docker-compose.external-db.yml, which has no db service). Nothing was touched.' >&2
+          exit 64
+        fi
+        # END crewflow-db bundled switch check
+        # BEGIN crewflow-db password check
+        # PG_DATABASE_PASSWORD (this service's POSTGRES_PASSWORD) is REQUIRED while this bundled db runs. Checked here, at start,
+        # not with a compose `:?` (that would demand it with your own database too, CREWFLOW_BUNDLED_DB=0, where this service
+        # has 0 replicas and never starts: owner decision 2026-11-17, no dummy password). Before the volume is touched.
+        if [ -z "$${POSTGRES_PASSWORD:-}" ]; then
+          echo 'crewflow-db: REFUSED - PG_DATABASE_PASSWORD is required for the bundled database (compose.env; 32+ random characters, e.g. 64 hex). With your own database set CREWFLOW_BUNDLED_DB=0 and its URL instead (compose.env.example).' >&2
+          exit 64
+        fi
+        # Review of PR #230, I-2: on the FIRST initialisation only (no cluster in the data volume yet), the password must be 32+
+        # characters of A-Z a-z 0-9 _ - (it is interpolated unencoded into db-setup's bundled URL). An existing volume ignores
+        # the value (the image reads it only on an empty PGDATA), so it is never refused there.
+        if [ ! -s "$${PGDATA}/PG_VERSION" ]; then
+          case "$${POSTGRES_PASSWORD}" in
+            *[!A-Za-z0-9_-]*) crewflow_pw_ok=no ;;
+            *) if [ "$${#POSTGRES_PASSWORD}" -ge 32 ]; then crewflow_pw_ok=yes; else crewflow_pw_ok=no; fi ;;
+          esac
+          if [ "$$crewflow_pw_ok" != yes ]; then
+            echo 'crewflow-db: REFUSED - PG_DATABASE_PASSWORD must be 32+ characters of A-Z a-z 0-9 _ - for a new bundled database (64 hex characters recommended). Value not shown.' >&2
+            exit 64
+          fi
+          unset crewflow_pw_ok
+        fi
+        # END crewflow-db password check
         # The data volume root arrives world-writable (copied from the image): only postgres may write it.
         chmod 0755 /var/lib/postgresql
         # ONE server per data volume (2026-10-15 incident: two postgres servers on one data directory corrupt it). A kernel
@@ -121,7 +161,10 @@ services:
     environment:
       POSTGRES_USER: postgres
       POSTGRES_DB: crewflow
+      # Compose split 3.2 (b): the same switch as deploy.replicas below, so the entrypoint can refuse 0 where this db runs.
+      CREWFLOW_BUNDLED_DB: ${CREWFLOW_BUNDLED_DB:-1}
       # T-2 (owner decision D4): an environment variable, like Twenty (OpenShip has no secret files).
+      # Required while this db runs (the entrypoint above refuses an empty value, exit 64); not with CREWFLOW_BUNDLED_DB=0.
       POSTGRES_PASSWORD: ${CREWFLOW_QA_DB_PASSWORD:?set CREWFLOW_QA_DB_PASSWORD in packages/rab-docker/.env.qa.local (hex only, openssl rand -hex 32)}
       # SCRAM for socket and TCP logins alike: no trust (the image default for loopback TCP) and no peer.
       POSTGRES_INITDB_ARGS: --auth-local=scram-sha-256 --auth-host=scram-sha-256 --data-checksums
@@ -141,6 +184,17 @@ services:
       timeout: 5s
       retries: 30
       start_period: 60s
+    # Twenty's Helm `db.enabled`: CREWFLOW_BUNDLED_DB (compose.env) 1 = run this bundled db (the default); 0 = your own
+    # database in PG_DATABASE_URL (+ PG_ADMIN_URL): no db container is created. In docker-compose.production.yml and
+    # docker-compose.image.yml nothing depends on db (owner instruction 2026-11-18, Twenty's Helm wait-for-db): db-setup waits
+    # for the database itself (OpenShip skips a dependent of a service without a container). OpenShip ignores
+    # deploy.replicas: there, switch the db service off in OpenShip itself. 0 without your own database fails closed: db-setup
+    # refuses (exit 64: PG_DATABASE_URL still names the bundled host db) and rab-api never starts. The compose.env lint and the
+    # --environment preflight accept only 0 or 1, and 0 only with a PG_DATABASE_URL (and any PG_ADMIN_URL) whose host is
+    # not `db`.
+    # Development and QA never set it (they have no external database).
+    deploy:
+      replicas: ${CREWFLOW_BUNDLED_DB:-1}
     restart: unless-stopped
     # SIGINT = PostgreSQL fast shutdown (checkpoint, then exit); give it time before SIGKILL.
     stop_signal: SIGINT
@@ -165,11 +219,18 @@ services:
   # (BullMQ keeps its job schedulers here; the Worker refuses to boot under an evicting policy).
   redis:
     image: redis:7-alpine
-    command: ['redis-server', '--appendonly', 'yes', '--maxmemory-policy', 'noeviction']
+    # Step 6: AOF fsync every second, noeviction, explicit maxmemory (measured basis: docs/deploy/REDIS.md).
+    # Owner decisions 5a-5c: a 32+ character password (requirepass; Redis replaces its process title, so `ps` does not show it),
+    # AOF fsync every second, noeviction, and maxmemory 512mb. At the limit Redis REFUSES writes (OOM error), never evicts.
+    command: ['redis-server', '--requirepass', '${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD (32+ characters, hex only, openssl rand -hex 32)}', '--appendonly', 'yes', '--appendfsync', 'everysec', '--maxmemory-policy', 'noeviction', '--maxmemory', '${CREWFLOW_REDIS_MAXMEMORY:-512mb}']
+    # The health check authenticates through REDISCLI_AUTH (never a command-line password).
+    environment:
+      REDISCLI_AUTH: ${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD (32+ characters, hex only, openssl rand -hex 32)}
+    mem_limit: ${CREWFLOW_REDIS_MEM_LIMIT:-768m}
     volumes:
       - crewflow-qa-redis-data:/data
     healthcheck:
-      test: ['CMD', 'redis-cli', 'ping']
+      test: ['CMD-SHELL', 'redis-cli --no-auth-warning ping | grep -qx PONG']
       interval: 5s
       timeout: 5s
       retries: 10
@@ -209,8 +270,9 @@ services:
       echo bucket-ready"
 
   # ---------------------------------------------------------------------------
-  # db-setup — the one-shot database setup (Part A), as production's `db-setup`, built from source. The ONLY service with a
-  # database URL, PINNED to the bundled db. Runs on every `up`, then exits; server starts only after it completed.
+  # db-setup — the one-shot database setup, as production's `db-setup` (mode a), built from source. The ONLY service with an
+  # admin login; both URLs PINNED to the bundled db. Runs on every `up`, writes no file, then exits; server starts only
+  # after it completed.
   # ---------------------------------------------------------------------------
   db-setup:
     build:
@@ -221,13 +283,16 @@ services:
     image: crewflow-qa/rab:local
     entrypoint: ['./db-setup.sh']
     environment:
-      PG_DATABASE_URL: postgresql://postgres:${CREWFLOW_QA_DB_PASSWORD:?set CREWFLOW_QA_DB_PASSWORD (hex only; see the header of docker-compose.qa.yml)}@db:5432/crewflow?sslmode=verify-full
+      # The bundled db's superuser: db-setup's admin URL (PG_ADMIN_URL, this service only; mode a of production, pinned).
+      PG_ADMIN_URL: postgresql://postgres:${CREWFLOW_QA_DB_PASSWORD:?set CREWFLOW_QA_DB_PASSWORD (hex only; see the header of docker-compose.qa.yml)}@db:5432/crewflow?sslmode=verify-full
+      # The crewflow_owner URL (pinned to the bundled db): db-setup creates crewflow_owner with its password; server and
+      # worker receive exactly this value.
+      PG_DATABASE_URL: postgresql://crewflow_owner:${CREWFLOW_QA_DB_APP_PASSWORD:?set CREWFLOW_QA_DB_APP_PASSWORD (hex only; see the header of docker-compose.qa.yml)}@db:5432/crewflow?sslmode=verify-full
       NODE_ENV: development
       RAB_RUNTIME_ENV: development
     networks: [default, crewflow-db]
     volumes:
       - crewflow-db-ca:/run/crewflow/db-ca:ro
-      - crewflow-db-target:/run/crewflow/db-target
     depends_on:
       db:
         condition: service_healthy
@@ -242,8 +307,8 @@ services:
     cpus: 1
     stop_grace_period: 40s
 
-  # rab-api equivalent: migrates on start, registers the job schedulers, then serves. It holds no database URL (pinned
-  # empty; api-prestart.sh refuses any value) and no migration or command authority.
+  # rab-api equivalent: migrates on start, registers the job schedulers, then serves. Its one database URL is the pinned
+  # crewflow_owner URL (db-setup's own value); no admin URL, no migration or command authority.
   server:
     build:
       context: ../..
@@ -255,7 +320,9 @@ services:
     environment:
       NODE_ENV: development
       RAB_RUNTIME_ENV: development
-      PG_DATABASE_URL: ''
+      PG_DATABASE_URL: postgresql://crewflow_owner:${CREWFLOW_QA_DB_APP_PASSWORD:?set CREWFLOW_QA_DB_APP_PASSWORD (hex only; see the header of docker-compose.qa.yml)}@db:5432/crewflow?sslmode=verify-full
+      # PG_ADMIN_URL pinned "" as on production's rab-api / rab-worker (owner decision L-2, review of PR #230).
+      PG_ADMIN_URL: ''
       PG_EXPECTED_DATABASE_NAME: crewflow
       CREWFLOW_MIGRATE_ON_START: 'true'
       CREWFLOW_MIGRATION_APPROVAL_MODE: none
@@ -264,13 +331,14 @@ services:
       # Phase D (E-1): same value as the worker; event = this API's sessions NOTIFY the Worker. Default poll = no NOTIFY.
       WORKER_DISPATCH_MODE: ${WORKER_DISPATCH_MODE:-poll}
       WORKER_CLAIM_MODE: ${WORKER_CLAIM_MODE:-per_scope}
-      REDIS_URL: redis://redis:6379
+      REDIS_URL: redis://:${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD (32+ characters, hex only, openssl rand -hex 32)}@redis:6379
+      # Owner answers 2026-12-19 R6: the notification unread-count cache stays OFF in every compose file (the switch arrives
+      # with PR #439; an unknown key is ignored until then).
+      NOTIFICATION_UNREAD_CACHE_ENABLED: ${NOTIFICATION_UNREAD_CACHE_ENABLED:-false}
       APP_SECRET: ${QA_APP_SECRET:?set QA_APP_SECRET (see the header of docker-compose.qa.yml)}
-      # ON (Part C1, see header): the post-cutover mode; production pins "false" until C3. Explicit, same value on the worker.
-      HWS_RUNTIME_ENABLED: 'true'
       EMAIL_DRIVER: LOGGER
       CORS_ORIGINS: http://127.0.0.1:5174,http://localhost:5174
-      # Same loopback alias as the front's VITE_API_URL, so the SameSite session cookie survives a reload.
+      # The page's own address (the front proxies /rest/v1 here, BUG-001), so the SameSite session cookie survives a reload.
       APP_URL: http://127.0.0.1:5174
       ACCOUNTS_URL: http://127.0.0.1:5174
       # TRUSTED_PROXY_CIDRS is unset: no reverse proxy sits in front of QA, so X-Forwarded-For is never trusted.
@@ -285,7 +353,6 @@ services:
       S3_SERVER_SIDE_ENCRYPTION: NONE
     volumes:
       - crewflow-db-ca:/run/crewflow/db-ca:ro
-      - crewflow-db-target:/run/crewflow/db-target:ro
     networks: [default, crewflow-db]
     ports:
       - '127.0.0.1:3101:3000'
@@ -341,7 +408,9 @@ services:
     environment:
       NODE_ENV: development
       RAB_RUNTIME_ENV: development
-      PG_DATABASE_URL: ''
+      PG_DATABASE_URL: postgresql://crewflow_owner:${CREWFLOW_QA_DB_APP_PASSWORD:?set CREWFLOW_QA_DB_APP_PASSWORD (hex only; see the header of docker-compose.qa.yml)}@db:5432/crewflow?sslmode=verify-full
+      # PG_ADMIN_URL pinned "" as on production's rab-api / rab-worker (owner decision L-2, review of PR #230).
+      PG_ADMIN_URL: ''
       PG_EXPECTED_DATABASE_NAME: crewflow
       # Phase B (B5): the Worker runtime pool size, as in production.
       PG_POOL_MAX_CONNECTIONS: '12'
@@ -350,12 +419,11 @@ services:
       DISABLE_CRON_JOBS_REGISTRATION: 'true'
       CREWFLOW_WORKER_SCHEMA_WAIT_SECONDS: '0'
       WORKER_SCHEDULER: bullmq
-      REDIS_URL: redis://redis:6379
+      REDIS_URL: redis://:${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD (32+ characters, hex only, openssl rand -hex 32)}@redis:6379
+      # Owner answers 2026-12-19 R6: the notification unread-count cache stays OFF in every compose file (the switch arrives
+      # with PR #439; an unknown key is ignored until then).
+      NOTIFICATION_UNREAD_CACHE_ENABLED: ${NOTIFICATION_UNREAD_CACHE_ENABLED:-false}
       APP_SECRET: ${QA_APP_SECRET:?set QA_APP_SECRET}
-      HWS_RUNTIME_ENABLED: 'true'
-      # In-process provisioning, the same pinned 5 s as production (the code default is 60 s), so QA tests what production
-      # runs.
-      WORKSPACE_PROVISIONER_INTERVAL_SECONDS: '5'
       # Phase D (D1/D2): per_scope / poll (the code defaults) unless a QA run deliberately sets them; event needs global.
       WORKER_CLAIM_MODE: ${WORKER_CLAIM_MODE:-per_scope}
       WORKER_DISPATCH_MODE: ${WORKER_DISPATCH_MODE:-poll}
@@ -380,7 +448,6 @@ services:
       CREWFLOW_INSTANCE_HEALTH_FILE: /run/crewflow-health/jobs/heartbeat.json
     volumes:
       - crewflow-db-ca:/run/crewflow/db-ca:ro
-      - crewflow-db-target:/run/crewflow/db-target:ro
     networks: [default, crewflow-db]
     healthcheck:
       # Jobs-only per-instance health (the provisioner role is off for this check only), as in production.
@@ -405,7 +472,12 @@ services:
       - ../..:/app
       - rab-qa-front-node-modules:/app/node_modules
     environment:
-      VITE_API_URL: http://127.0.0.1:3101/rest/v1
+      # BUG-001: one address for the web app and the API, as in production (there the edge Worker, packages/rab-edge, does
+      # this). The browser calls /rest/v1 on 127.0.0.1:5174 and Vite forwards it to the API with the browser's Host, so
+      # the session cookie is first-party. The API stays reachable directly at http://127.0.0.1:3101 (mobile, curl).
+      # Previous value, for rollback: VITE_API_URL: http://127.0.0.1:3101/rest/v1 (and drop VITE_API_PROXY_TARGET).
+      VITE_API_URL: /rest/v1
+      VITE_API_PROXY_TARGET: http://server:3000
     command: sh -c "corepack enable && yarn install --immutable && cd packages/rab-front && npx vite --port 5173 --host 0.0.0.0"
     ports:
       - '127.0.0.1:5174:5173'
@@ -425,12 +497,10 @@ networks:
     internal: true
 
 volumes:
-  # The bundled db (cluster + server TLS key; CA) and db-setup's target + password files: same keys as production, new
-  # project-scoped names (rab-qa_crewflow-db-*). The previous QA volumes (rab-qa-postgres-data, rab-qa-redis-data,
+  # The bundled db (cluster + server TLS key; CA): same keys as production, project-scoped names (rab-qa_crewflow-db-*). The previous QA volumes (rab-qa-postgres-data, rab-qa-redis-data,
   # rab-qa-minio-data) are no longer named.
   crewflow-db-data:
   crewflow-db-ca:
-  crewflow-db-target:
   crewflow-qa-redis-data:
   crewflow-qa-minio-data:
   rab-qa-front-node-modules:

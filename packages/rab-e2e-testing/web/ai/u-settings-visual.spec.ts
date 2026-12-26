@@ -53,7 +53,7 @@ for (const theme of ['light', 'dark'] as const) {
       await open(page, theme);
       await page.goto(`${WEB}/settings/ai?tab=overview&page=prompt`);
       await settle(page);
-      await expect(page.getByRole('navigation', { name: 'Breadcrumb' })).toBeVisible();
+      await expect(page.getByRole('navigation', { name: 'AI settings breadcrumb' })).toBeVisible();
       await snap(page, `u4-prompt-${theme}`);
       await toSection(page, '#ai-prompt-skills');
       await snap(page, `u4-prompt-skills-${theme}`);

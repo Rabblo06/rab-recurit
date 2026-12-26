@@ -1,4 +1,8 @@
+import { Inject, Optional } from '@nestjs/common';
+
+import { BUSINESS_SCAN_PLANNER } from '@rab/server/engine/worker-shared/business-scan-planning.contract';
 import { discoverInWorkspaces } from '../../core/database/workspace-discovery';
+import { runPlannedScan, ScanPlanner } from '../../core/scheduler/business-scan-planning';
 import { Process, Processor } from '../../core/scheduler/decorators';
 import { SCAN_QUEUES } from '../../core/scheduler/queue-registry';
 import { WorkerDependencies } from '../../core/scheduler/worker-dependencies';
@@ -8,27 +12,41 @@ import { runShiftCancellationFollowupCycle } from './shift-cancellation-followup
 import { armFromShiftMonitorDiscoveries } from '../rab-timer-triggers/timer-trigger-arming';
 import { discoverShiftMonitorInWorkspace, processShiftMonitorDiscoveries, runShiftMonitorCycle } from './shift-monitor.job';
 
-/** Thin adapters — the pre-migration main.ts loop bodies, verbatim (see rab-email/email.processors.ts). */
+/**
+ * Thin adapters — the pre-migration main.ts loop bodies, verbatim (see rab-email/email.processors.ts). Idle-quiet B2: each
+ * body runs inside `runPlannedScan`, which only plans WHEN the scan runs next (no planner / planning off: the body alone).
+ */
 @Processor(SCAN_QUEUES.shifts)
 export class ShiftScanProcessor {
-  constructor(private readonly deps: WorkerDependencies) {}
+  constructor(
+    private readonly deps: WorkerDependencies,
+    @Optional() @Inject(BUSINESS_SCAN_PLANNER) private readonly planner?: ScanPlanner,
+  ) {}
 
   @Process('shift-monitor')
   async shiftMonitor(): Promise<void> {
-    const { runtimeDataSource, tenantContext, notificationService, auditService, environmentService, logger, timerTriggers, timerTriggerOutcomes } = this.deps.get();
+    const deps = this.deps.get();
+    const { runtimeDataSource, tenantContext, notificationService, auditService, environmentService, logger, timerTriggers, timerTriggerOutcomes } = deps;
     const clockInEarlyMinutes = environmentService.get('CLOCK_IN_EARLY_MINUTES');
     const arming = Boolean(timerTriggers && (timerTriggers.enabled('no-show') || timerTriggers.enabled('late-clock-in')));
     // WORKER_TIMER_TRIGGERS=off (default), or neither shift kind enabled: exactly the pre-D-Q4b call. Otherwise the same two
     // steps runShiftMonitorCycle runs (discover, then process) with D-Q4b's arming in between: it reuses the discovery rows
     // (no extra query) and never throws; the processing that follows is unchanged. Combined mode arms the same way
     // (shift-scan-combined.job.ts).
-    const result = !arming
-      ? await runShiftMonitorCycle(runtimeDataSource, tenantContext, notificationService, auditService, clockInEarlyMinutes)
-      : await (async () => {
-          const discoveries = await discoverInWorkspaces(runtimeDataSource, tenantContext, discoverShiftMonitorInWorkspace);
-          await armFromShiftMonitorDiscoveries(timerTriggers, discoveries, { environmentService, logger, recordOutcome: timerTriggerOutcomes });
-          return processShiftMonitorDiscoveries(tenantContext, { notificationService, auditService }, clockInEarlyMinutes, discoveries);
-        })();
+    const result = await runPlannedScan(
+      this.planner,
+      deps,
+      'shift-monitor',
+      () =>
+        !arming
+          ? runShiftMonitorCycle(runtimeDataSource, tenantContext, notificationService, auditService, clockInEarlyMinutes)
+          : (async () => {
+              const discoveries = await discoverInWorkspaces(runtimeDataSource, tenantContext, discoverShiftMonitorInWorkspace);
+              await armFromShiftMonitorDiscoveries(timerTriggers, discoveries, { environmentService, logger, recordOutcome: timerTriggerOutcomes });
+              return processShiftMonitorDiscoveries(tenantContext, { notificationService, auditService }, clockInEarlyMinutes, discoveries);
+            })(),
+      (r) => r.remindersSent + r.noShowsFlagged + r.postShiftTransitions > 0,
+    );
     if (result.remindersSent || result.noShowsFlagged) {
       logger.log(`shift monitor: reminders=${result.remindersSent} noShows=${result.noShowsFlagged}`);
     }
@@ -36,15 +54,29 @@ export class ShiftScanProcessor {
 
   @Process('attendance-monitor')
   async attendanceMonitor(): Promise<void> {
-    const { runtimeDataSource, tenantContext, notificationService, auditService, environmentService, logger } = this.deps.get();
-    const result = await runAttendanceMonitorCycle(runtimeDataSource, tenantContext, notificationService, auditService, environmentService.get('QR_POST_SHIFT_GRACE_MINUTES'));
+    const deps = this.deps.get();
+    const { runtimeDataSource, tenantContext, notificationService, auditService, environmentService, logger } = deps;
+    const result = await runPlannedScan(
+      this.planner,
+      deps,
+      'attendance-monitor',
+      () => runAttendanceMonitorCycle(runtimeDataSource, tenantContext, notificationService, auditService, environmentService.get('QR_POST_SHIFT_GRACE_MINUTES')),
+      (r) => r.flagged > 0,
+    );
     if (result.flagged) logger.log(`attendance monitor: flagged=${result.flagged}`);
   }
 
   @Process('late-clock-in')
   async lateClockIn(): Promise<void> {
-    const { runtimeDataSource, tenantContext, notificationService, auditService, environmentService, logger } = this.deps.get();
-    const result = await runLateClockInCycle(runtimeDataSource, tenantContext, notificationService, auditService, environmentService.get('LATE_CLOCK_IN_GRACE_MINUTES'));
+    const deps = this.deps.get();
+    const { runtimeDataSource, tenantContext, notificationService, auditService, environmentService, logger } = deps;
+    const result = await runPlannedScan(
+      this.planner,
+      deps,
+      'late-clock-in',
+      () => runLateClockInCycle(runtimeDataSource, tenantContext, notificationService, auditService, environmentService.get('LATE_CLOCK_IN_GRACE_MINUTES')),
+      (r) => r.flagged > 0,
+    );
     if (result.flagged) logger.log(`late clock-in: flagged=${result.flagged}`);
   }
 
@@ -60,8 +92,15 @@ export class ShiftScanProcessor {
 
   @Process('shift-cancellation-followup')
   async shiftCancellationFollowup(): Promise<void> {
-    const { runtimeDataSource, tenantContext, notificationService, auditService, logger } = this.deps.get();
-    const result = await runShiftCancellationFollowupCycle(runtimeDataSource, tenantContext, notificationService, auditService);
+    const deps = this.deps.get();
+    const { runtimeDataSource, tenantContext, notificationService, auditService, logger } = deps;
+    const result = await runPlannedScan(
+      this.planner,
+      deps,
+      'shift-cancellation-followup',
+      () => runShiftCancellationFollowupCycle(runtimeDataSource, tenantContext, notificationService, auditService),
+      (r) => r.assignmentsClosed + r.offersClosed + r.replacementRequestsCancelled > 0,
+    );
     if (result.assignmentsClosed || result.replacementRequestsCancelled) {
       logger.log(`shift cancellation follow-up: assignments=${result.assignmentsClosed} offers=${result.offersClosed} replacementRequests=${result.replacementRequestsCancelled}`);
     }

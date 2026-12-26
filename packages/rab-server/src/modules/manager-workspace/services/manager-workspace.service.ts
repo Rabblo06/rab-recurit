@@ -4,7 +4,6 @@ import { EntityManager } from 'typeorm';
 import { ManagerType, normalizeSubdomain } from '@rab/shared';
 import { ManagerProfile } from '../../manager/entities/manager-profile.entity';
 import { AuditAction, AuditService } from '../../../engine/core-modules/audit/audit.service';
-import { EnvironmentService } from '../../../engine/core-modules/environment/environment.service';
 import { CoreEntityCacheService } from '../../../engine/core-modules/entity-cache/core-entity-cache.service';
 import { FileKind } from '../../../engine/core-modules/storage/file-kinds';
 import { FileService } from '../../../engine/core-modules/storage/file.service';
@@ -17,6 +16,7 @@ import { CreateManagerWorkspaceDto } from '../dto/create-manager-workspace.dto';
 import { UpdateManagerWorkspaceNameDto } from '../dto/update-manager-workspace-name.dto';
 import { UpdateManagerWorkspaceSubdomainDto } from '../dto/update-manager-workspace-subdomain.dto';
 import { ManagerWorkspace } from '../entities/manager-workspace.entity';
+import { managerWorkspaceByOwnerCached } from './manager-workspace-display-cache';
 import { SubdomainAvailability, SubdomainService } from './subdomain.service';
 import { assertCallerMayProvision, WorkspaceProvisioningService } from './workspace-provisioning.service';
 import { markNewWorkspaceInitial } from '../../../engine/core-modules/upgrade/upgrade-migration.service';
@@ -65,12 +65,11 @@ export interface ManagerWorkspaceResponse {
   createdAt: Date;
   /**
    * Phase B P8 - NAVIGATION INFO ONLY, never an authorization input (every endpoint re-derives its own access server-side).
-   * True only when the HWS runtime routing applies to THIS workspace for the calling session: `HWS_RUNTIME_ENABLED` is on
-   * AND the session's server-resolved operational workspace (`ctx.workspaceId`, from `core.workspace_membership` via
-   * `resolve_membership_for_session` - exactly what `TenantContextService` routes on) is this workspace. Then every
-   * workspace-scoped request is refused until the schema is READY, so the web gate sends the owner to the preparation
-   * screen. False with HWS off (requests run against core) and for a purely additive personal workspace (a Venue Manager's,
-   * or a CEO's whose operational home is elsewhere), which no request ever routes through.
+   * True only when the session's server-resolved operational workspace (`ctx.workspaceId`, from
+   * `core.workspace_membership` via `resolve_membership_for_session` - exactly what `TenantContextService` routes on) is
+   * this workspace. Then every workspace-scoped request is refused until the schema is READY, so the web gate sends the
+   * owner to the preparation screen. False for a purely additive personal workspace (a Venue Manager's, or a CEO's whose
+   * operational home is elsewhere), which no request ever routes through. (Part C4: HWS is the only mode.)
    */
   schemaRequired: boolean;
 }
@@ -90,9 +89,8 @@ function toResponse(workspace: ManagerWorkspace, schemaRequired = false): Manage
 }
 
 /**
- * Phase B P8 (inv-p8 finding 4): the caller's own `manager_workspace` row and its lifecycle are CORE-only data. Under
- * HWS_RUNTIME_ENABLED=true a session whose membership already points at its own not-yet-READY workspace would otherwise be
- * routed into that schema, which `SchemaResolverService` refuses (404) - so the preparation screen's poll and its resume
+ * Phase B P8 (inv-p8 finding 4): the caller's own `manager_workspace` row and its lifecycle are CORE-only data. A
+ * session whose membership already points at its own not-yet-READY workspace would otherwise be routed into that schema, which `SchemaResolverService` refuses (404) - so the preparation screen's poll and its resume
  * re-POST could never succeed. Same rule `WorkspaceProvisioningService.provisionOwnWorkspace` already applies. Only the
  * transaction's routing changes: the organisation and user stay bound from the verified session, never from the client.
  */
@@ -115,13 +113,11 @@ export class ManagerWorkspaceService {
     private readonly entityCache: CoreEntityCacheService,
     private readonly provisioning: WorkspaceProvisioningService,
     private readonly hostResolver?: WorkspaceHostResolverService,
-    private readonly environment?: EnvironmentService,
   ) {}
 
   /** See `ManagerWorkspaceResponse.schemaRequired`. `alsoRoutedHere`: this request itself just bound the workspace as the
    *  caller's operational home (create), so the session's next request routes through it although `ctx` predates that. */
   private schemaRequired(ctx: AuthContext, workspaceId: string, alsoRoutedHere = false): boolean {
-    if (this.environment?.get('HWS_RUNTIME_ENABLED') !== true) return false;
     return ctx.workspaceId === workspaceId || alsoRoutedHere;
   }
 
@@ -172,7 +168,7 @@ export class ManagerWorkspaceService {
   async getMine(ctx: AuthContext, opts: { skipCache?: boolean } = {}): Promise<ManagerWorkspaceResponse> {
     const response = await this.tenantContext.runInTenantContext(coreOnly(ctx), async (manager): Promise<ManagerWorkspaceResponse> => {
       if (opts.skipCache) await this.entityCache.invalidate('manager_workspace_by_owner', ctx.userId);
-      const cached = await this.entityCache.getManagerWorkspaceByOwner(manager, ctx.userId);
+      const cached = await managerWorkspaceByOwnerCached(this.entityCache, manager, ctx.userId);
       if (cached) {
         return {
           id: cached.id,
@@ -316,7 +312,7 @@ export class ManagerWorkspaceService {
    */
   async create(ctx: AuthContext, dto: CreateManagerWorkspaceDto): Promise<ManagerWorkspaceResponse> {
     // Phase B P8 (inv-p8 finding 4): every step below is core-only - never routed through the caller's own not-yet-READY
-    // workspace schema, which HWS_RUNTIME_ENABLED=true would refuse (404) on the owner's resume / retry re-POST.
+    // workspace schema, which the schema resolver would refuse (404) on the owner's resume / retry re-POST.
     const core = coreOnly(ctx);
     // 1. Create (or recognise a replay of) the workspace row — one committed transaction, exactly as before.
     let created: ManagerWorkspaceResponse;
@@ -326,7 +322,11 @@ export class ManagerWorkspaceService {
         // never creates or resumes a workspace, even when this service is reached without the HTTP guard chain.
         await assertCallerMayProvision(manager, core);
         const replay = await this.findReplay(manager, core, dto);
-        if (replay) return toResponse(replay);
+        if (replay) {
+          // A resume / retry re-POST of a workspace still waiting for its schema (CREATING or FAILED): the build below runs
+          // again for it, in this request (Part C4: the server is the only builder; a retry is always the owner's own).
+          return toResponse(replay);
+        }
         return this.createFor(manager, core, { ownerUserId: ctx.userId, name: dto.name, subdomain: dto.subdomain });
       });
     } catch (error) {
@@ -397,7 +397,7 @@ export class ManagerWorkspaceService {
    * is authorization-relevant, so it is never trusted from outside) means a CEO/Super-Admin/Venue
    * Manager's personal workspace is purely additive: owned (`manager_workspace.owner_user_id`),
    * schema-provisioned, subdomain-routable — and otherwise completely inert. Confirmed safe by a
-   * second, independent fact: `AuthSecuritySnapshotService.loadSecurityRow` (the actual permission
+   * second, independent fact: `AuthSecuritySnapshotService.loadSecurityAndLivenessRow` (the actual permission
    * resolver) never references `manager_workspace` at all — owning one grants no permission
    * anywhere in this codebase today.
    */

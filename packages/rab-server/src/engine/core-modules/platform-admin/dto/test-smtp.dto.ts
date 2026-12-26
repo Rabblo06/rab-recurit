@@ -1,15 +1,17 @@
 import { SmtpEncryption, SmtpEncryptionType } from '@rab/shared';
-import { IsEmail, IsIn, IsInt, IsOptional, IsString, Max, Min, MinLength } from 'class-validator';
+import { IsEmail, IsIn, IsInt, IsOptional, IsString, Max, MaxLength, Min, MinLength } from 'class-validator';
 
 /**
  * Tested against UNSAVED form values, so an admin can verify a connection
- * before persisting it — `password` optional here too, meaning "use the
- * already-stored password" (re-testing an unchanged credential shouldn't
- * require re-entering it).
+ * before persisting it. `password` is optional at validation time only:
+ * AdminPanelService.testSmtp refuses (400, audited) a test without one,
+ * because no SMTP password is stored (Decision 105, 2026-12-09).
  */
 export class TestSmtpDto {
   @IsString()
   @MinLength(1)
+  // SMTP-TLS-01 re-review N4: a DNS name is at most 253 characters.
+  @MaxLength(253)
   host!: string;
 
   @IsInt()

@@ -1,3 +1,5 @@
+import '../../core/widgets/crew_spinner.dart';
+import '../../core/widgets/schedule_toast.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
@@ -91,12 +93,28 @@ class _SecurityScreenState extends State<SecurityScreen> {
   Future<void> _toggleBiometric(bool value) async {
     setState(() => _biometricBusy = true);
     final auth = context.read<AuthProvider>();
-    if (value) {
-      await auth.enableBiometric();
-    } else {
-      await auth.disableBiometric();
+    try {
+      if (value) {
+        final enabled = await auth.enableBiometric();
+        if (!enabled && mounted) {
+          ScheduleToast.show(
+            context,
+            'Biometric login was not enabled. Try again, or sign in with your password first.',
+          );
+        }
+      } else {
+        await auth.disableBiometric();
+      }
+    } catch (_) {
+      if (mounted) {
+        ScheduleToast.show(
+          context,
+          'Could not save the biometric preference. Please try again.',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _biometricBusy = false);
     }
-    if (mounted) setState(() => _biometricBusy = false);
   }
 
   @override
@@ -325,7 +343,7 @@ class _TwoFactorCard extends StatelessWidget {
           Center(
             child: SizedBox.square(
               dimension: 24,
-              child: CircularProgressIndicator(strokeWidth: 2, color: c.ink),
+              child: CrewSpinner(strokeWidth: 2, color: c.ink),
             ),
           )
         else if (error != null) ...[

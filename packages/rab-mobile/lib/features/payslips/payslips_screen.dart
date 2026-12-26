@@ -1,3 +1,4 @@
+import '../../core/widgets/crew_spinner.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
@@ -132,7 +133,7 @@ class _PayslipsScreenState extends State<PayslipsScreen> {
               child: ScheduleNavHeader(title: 'Payslips'),
             ),
             Expanded(
-              child: RefreshIndicator(
+              child: CrewRefreshIndicator(
                 color: ScheduleTokens.accent,
                 onRefresh: _load,
                 child: ListView(
@@ -147,7 +148,7 @@ class _PayslipsScreenState extends State<PayslipsScreen> {
                     if (_loading && _statements.isEmpty && _payslips.isEmpty)
                       const Padding(
                         padding: EdgeInsets.all(48),
-                        child: Center(child: CircularProgressIndicator()),
+                        child: Center(child: CrewSpinner()),
                       )
                     else if (_error != null)
                       ScheduleMessageCard(

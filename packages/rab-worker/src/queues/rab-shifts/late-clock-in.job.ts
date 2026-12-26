@@ -63,6 +63,16 @@ import { discoverInWorkspaces } from '../../core/database/workspace-discovery';
  *     and no notification/audit is ever produced for a condition that
  *     stopped holding.
  */
+/**
+ * Owner decision 2026-12-18 (backend speed SW-3, item 4a): the late clock-in scan and its next-due query look back at most
+ * this many hours after the BOOKING ends — the assignment's own end, `assignmentTimeSql().end` =
+ * COALESCE(upper(sa.period), s.ends_at), the same expression effectiveAssignmentTime uses for the booking window. Past
+ * shifts do not always end completed/cancelled (a never-started shift stays open … confirmed for ever), so without a window
+ * the scan re-read every such seat on every tick. A seat outside the window is never flagged by the scan; every seat inside
+ * it is treated exactly as before. The per-assignment timer trigger (start + grace) is unaffected.
+ */
+export const LATE_CLOCK_IN_WINDOW_HOURS = 24;
+
 export interface LateClockInResult {
   flagged: number;
 }
@@ -95,32 +105,51 @@ export type LateClockInCandidate = ScanCandidate;
 export async function discoverLateClockInInWorkspace(manager: EntityManager, lateClockInGraceMinutes: number): Promise<LateClockInCandidate[]> {
   const t = businessTables(manager);
   return await manager.query<ScanCandidate[]>(
+    // Backend speed sweep SW-3 (owner-approved with corrections, 2026-12-18): the ledger key is computed INSIDE the
+    // materialised CTE, so the probe of core.worker_event compares two plain text columns (texteq, leakproof). Written as
+    // `we.event_key = 'late-clock-in:' || sa.id::text` the qual contains textcat and uuid_out, which are not leakproof; under
+    // core.worker_event's RLS policy PostgreSQL then may not use it as an index condition and hashed EVERY completed /
+    // cancelled worker_event row of the organisation on each tick (27,090 rows, 746 buffers, 28 ms at 90 days). Now each
+    // candidate is one probe of worker_event_event_key_key. Same predicates, rows and order as before, plus the owner's
+    // window ($2, LATE_CLOCK_IN_WINDOW_HOURS after the booking end).
     // sql-injection-reviewed: code-constant SQL fragment from a helper called with literal aliases; values are bound $n parameters.
     `
-        SELECT sa.id AS assignment_id, sa.organisation_id, sa.workspace_id
-        FROM ${t.shift_assignment} sa
-        JOIN ${t.shift} s ON s.id = sa.shift_id
-        WHERE sa.status = 'confirmed'
-          AND s.status NOT IN ('cancelled', 'completed')
-          AND ${assignmentTimeSql().start} <= now() - make_interval(mins => $1)
-          AND NOT EXISTS (SELECT 1 FROM ${t.attendance} a WHERE a.shift_assignment_id = sa.id)
-          -- Scan fairness: once THIS assignment's late event has already been
-          -- claimed (completed OR cancelled), it stays "confirmed, no
-          -- attendance" for the rest of the shift and would otherwise be
-          -- re-selected on every single tick forever, consuming a LIMIT slot
-          -- a genuinely-new candidate could have used instead. Nothing about
-          -- flagging late-ness changes the assignment's own eligibility
-          -- columns, so the ledger itself is the only thing that can exclude
-          -- an already-processed row from future scans.
-          AND NOT EXISTS (
-            SELECT 1 FROM core.worker_event we
-            WHERE we.event_key = 'late-clock-in:' || sa.id::text
+        WITH due AS MATERIALIZED (
+          SELECT sa.id AS assignment_id, sa.organisation_id, sa.workspace_id,
+                 ${assignmentTimeSql().start} AS starts_at,
+                 'late-clock-in:' || sa.id::text AS event_key,
+                 'no-show:' || sa.id::text AS no_show_key
+            FROM ${t.shift_assignment} sa
+            JOIN ${t.shift} s ON s.id = sa.shift_id
+           WHERE sa.status = 'confirmed'
+             AND s.status NOT IN ('cancelled', 'completed')
+             AND ${assignmentTimeSql().start} <= now() - make_interval(mins => $1)
+             AND ${assignmentTimeSql().end} > now() - make_interval(hours => $2)
+             AND NOT EXISTS (SELECT 1 FROM ${t.attendance} a WHERE a.shift_assignment_id = sa.id)
+        )
+        SELECT due.assignment_id, due.organisation_id, due.workspace_id
+          FROM due
+         -- Scan fairness: once THIS assignment's late event has already been
+         -- claimed (completed OR cancelled), it stays "confirmed, no
+         -- attendance" for the rest of the shift and would otherwise be
+         -- re-selected on every single tick forever, consuming a LIMIT slot
+         -- a genuinely-new candidate could have used instead. Nothing about
+         -- flagging late-ness changes the assignment's own eligibility
+         -- columns, so the ledger itself is the only thing that can exclude
+         -- an already-processed row from future scans.
+         WHERE NOT EXISTS (
+           SELECT 1 FROM core.worker_event we
+            WHERE we.event_key = due.event_key
               AND we.status IN ('completed', 'cancelled')
-          )
-        ORDER BY ${assignmentTimeSql().start} ASC
-        LIMIT 500
+         )
+         -- BUG-004 (W4 (a)): a seat already flagged as a provisional no-show stays 'confirmed' now; the no-show ledger
+         -- (not the old status flip) keeps it from also getting a later late-clock-in notice. Its key is a CTE column
+         -- too (SW-3), so this is one leakproof probe of worker_event_event_key_key as well.
+           AND NOT EXISTS (SELECT 1 FROM core.worker_event we WHERE we.event_key = due.no_show_key)
+         ORDER BY due.starts_at ASC
+         LIMIT 500
       `,
-    [lateClockInGraceMinutes],
+    [lateClockInGraceMinutes, LATE_CLOCK_IN_WINDOW_HOURS],
   );
 }
 
@@ -248,4 +277,39 @@ export async function flagLateClockInCandidate(
   });
   await completeWorkerEvent(manager, eventId);
   return true;
+}
+
+/**
+ * Idle-quiet B2 — late clock-in: confirmed, no attendance, no completed/cancelled late event; due at start + grace.
+ * Read by core/scheduler/next-due-queries.ts after each run. READ ONLY, on the caller's RLS-bound workspace manager: the
+ * time in ms until this scan's discovery above could next return a row, on the database clock (≤ 0: already overdue; NULL:
+ * nothing due). It only chooses WHEN the unchanged cycle runs next; it never decides an outcome.
+ */
+export function nextLateClockInDueInWorkspace(manager: EntityManager, graceMinutes: number): Promise<Array<{ due_in_ms: string | number | null }>> {
+  const t = businessTables(manager);
+  return manager.query(
+    // SW-3: the ledger key is a column of the derived table d; OFFSET 0 keeps d from being flattened into the outer query
+    // (which would put the non-leakproof `'late-clock-in:' || sa.id::text` back into the worker_event qual), so each row is
+    // one probe of worker_event_event_key_key instead of a hash of the organisation's whole worker_event history.
+    // sql-injection-reviewed: code-constant SQL fragment from a helper called with literal aliases; values are bound $n parameters.
+    `SELECT EXTRACT(EPOCH FROM (min(d.starts_at) + make_interval(mins => $1::int) - clock_timestamp())) * 1000 AS due_in_ms
+         FROM (
+           SELECT ${assignmentTimeSql().start} AS starts_at, 'late-clock-in:' || sa.id::text AS event_key,
+                  'no-show:' || sa.id::text AS no_show_key
+             FROM ${t.shift_assignment} sa
+             JOIN ${t.shift} s ON s.id = sa.shift_id
+            WHERE sa.status = 'confirmed'
+              AND s.status NOT IN ('cancelled', 'completed')
+              AND ${assignmentTimeSql().end} > now() - make_interval(hours => $2::int)
+              AND NOT EXISTS (SELECT 1 FROM ${t.attendance} a WHERE a.shift_assignment_id = sa.id)
+           OFFSET 0
+         ) d
+        WHERE NOT EXISTS (
+            SELECT 1 FROM core.worker_event we
+             WHERE we.event_key = d.event_key
+               AND we.status IN ('completed', 'cancelled')
+          )
+          AND NOT EXISTS (SELECT 1 FROM core.worker_event we WHERE we.event_key = d.no_show_key)`,
+    [graceMinutes, LATE_CLOCK_IN_WINDOW_HOURS],
+  );
 }

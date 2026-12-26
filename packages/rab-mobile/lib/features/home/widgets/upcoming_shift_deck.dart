@@ -20,6 +20,7 @@ class UpcomingShiftDeck extends StatefulWidget {
     this.cardHeight,
     this.loading = false,
     this.schedule = false,
+    this.homeTreatment = false,
     this.title,
     this.cardBuilder,
     this.routeBuilder,
@@ -43,6 +44,7 @@ class UpcomingShiftDeck extends StatefulWidget {
   final double? cardHeight;
   final bool loading;
   final bool schedule;
+  final bool homeTreatment;
   @override
   State<UpcomingShiftDeck> createState() => _UpcomingShiftDeckState();
 }
@@ -50,8 +52,9 @@ class UpcomingShiftDeck extends StatefulWidget {
 class _UpcomingShiftDeckState extends State<UpcomingShiftDeck>
     with SingleTickerProviderStateMixin {
   double get _frontY => widget.schedule ? 22 : HomeGeometry.stackFront;
-  double get _gap => widget.schedule ? 8 : HomeGeometry.stackGap;
-  static const _scaleStep = HomeGeometry.stackScale;
+  double get _gap =>
+      widget.homeTreatment ? 11 : (widget.schedule ? 8 : HomeGeometry.stackGap);
+  double get _scaleStep => widget.homeTreatment ? .17 : HomeGeometry.stackScale;
   late final AnimationController _offset = AnimationController.unbounded(
     vsync: this,
   );
@@ -378,7 +381,14 @@ class _UpcomingShiftDeckState extends State<UpcomingShiftDeck>
                   widget.title ??
                       (widget.schedule ? 'Upcoming Shift' : 'Upcoming Shifts'),
                   style: widget.schedule
-                      ? ScheduleTokens.heading
+                      ? ScheduleTokens.heading.copyWith(
+                          fontWeight: widget.homeTreatment
+                              ? FontWeight.w700
+                              : FontWeight.w600,
+                          color: widget.homeTreatment
+                              ? HomeAppearance.ink(context)
+                              : ScheduleTokens.ink,
+                        )
                       : context.text.section,
                 ),
               ),
@@ -389,7 +399,12 @@ class _UpcomingShiftDeckState extends State<UpcomingShiftDeck>
                     : null,
                 child: Text(
                   'view all  ›',
-                  style: context.text.label.copyWith(fontSize: 12),
+                  style: context.text.label.copyWith(
+                    fontSize: 12,
+                    color: widget.homeTreatment
+                        ? HomeAppearance.muted(context)
+                        : null,
+                  ),
                 ),
               ),
             ],
@@ -402,7 +417,11 @@ class _UpcomingShiftDeckState extends State<UpcomingShiftDeck>
             margin: const EdgeInsets.only(top: 24),
             padding: const EdgeInsets.all(26),
             decoration: BoxDecoration(
-              color: widget.schedule ? ScheduleTokens.lavender : null,
+              color: widget.homeTreatment
+                  ? HomeAppearance.upcoming(context)
+                  : widget.schedule
+                  ? ScheduleTokens.lavender
+                  : null,
               gradient: widget.schedule ? null : HomePalette.cardGradient,
               borderRadius: BorderRadius.circular(HomeGeometry.cardRadius),
               boxShadow: HomeGeometry.cardShadow,
@@ -415,7 +434,9 @@ class _UpcomingShiftDeckState extends State<UpcomingShiftDeck>
                     : 'No upcoming confirmed shifts.',
                 style: context.text.section.copyWith(
                   color: widget.schedule
-                      ? ScheduleTokens.ink
+                      ? (widget.homeTreatment
+                            ? HomeAppearance.ink(context)
+                            : ScheduleTokens.ink)
                       : context.colors.onDarkPrimary,
                 ),
               ),
@@ -520,6 +541,9 @@ class _UpcomingShiftDeckState extends State<UpcomingShiftDeck>
                                               ) ??
                                               UpcomingShiftCard(
                                                 homeLayout: widget.schedule,
+                                                homeDetails:
+                                                    widget.homeTreatment,
+                                                // Pastel identity travels with the offer, not stack depth.
                                                 schedule: widget.schedule,
                                                 offer:
                                                     widget.offers[slot.index]

@@ -1,9 +1,16 @@
+import { Logger } from '@nestjs/common';
 import { Job } from 'bullmq';
 
 import type { AiTurnJobData } from '@rab/server/engine/worker-shared/ai-queue.constants';
 import { WorkerDependencies } from '../../core/scheduler/worker-dependencies';
-import { AI_RETENTION_LOCK, AiMaintenanceProcessor, AiTurnConsumer, aiJobKind } from './ai.processors';
+import { AI_RETENTION_LOCK } from '../rab-maintenance/daily-retention.job';
+import { AiMaintenanceProcessor, AiTurnConsumer, aiJobKind } from './ai.processors';
 
+// Idle-quiet E: AI retention is a step of the daily retention job; the token step is stubbed here (covered elsewhere).
+jest.mock('../rab-maintenance/token-cleanup.job', () => ({
+  TOKEN_CLEANUP_BATCH: 1000,
+  runTokenCleanupCycle: jest.fn(async () => ({ refreshTokensDeleted: 0, passwordResetTokensDeleted: 0, oauthTransactionsDeleted: 0, batches: 0, capHit: false, steps: [] })),
+}));
 jest.mock('../../core/locking/advisory-lock', () => ({
   withAdvisoryLock: jest.fn(async (_ds: unknown, name: string, work: () => Promise<unknown>) => (name === 'locked-elsewhere' ? { acquired: false } : { acquired: true, value: await work() })),
 }));
@@ -88,25 +95,85 @@ describe('rab-ai processors (unit)', () => {
     expect(aiJobKind('ai-turn')).toBeNull();
   });
 
-  const depsWith = (mode: string) => {
+  const depsWith = (mode: string, runtimeDataSource: object = {}) => {
     const deps = new WorkerDependencies();
-    deps.provide({ runtimeDataSource: {}, directDataSource: {}, environmentService: { get: () => mode }, logger: { log: jest.fn() } } as never);
+    const env: Record<string, unknown> = { AI_RETENTION_MODE: mode, OUTBOX_RETENTION_ENABLED: false, RETENTION_BATCH_PAUSE_MS: 0 };
+    deps.provide({ runtimeDataSource, directDataSource: {}, tenantContext: {}, environmentService: { get: (k: string) => env[k] }, logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn() } } as never);
     return deps;
   };
+  const ctx = () => ({ setStat: jest.fn() }) as never;
 
-  it('retention OFF (default): no lock, no database call, returns false (never stamped as a run)', async () => {
-    const runCycle = jest.fn();
-    const p = new AiMaintenanceProcessor(depsWith('off'), { runCycle } as never);
-    await expect(p.aiRetention()).resolves.toBe(false);
-    expect(runCycle).not.toHaveBeenCalled();
+  // #432 step 5 (audit-ship-unshipped) reads CREWFLOW_AUDIT_SINK from the process environment; unset means `none`, which
+  // runs the purge. The daily retention cases below are about the other steps, so they run with a sink configured (step 5
+  // skipped); the last case covers step 5 through the processor itself. Restored after each test.
+  let savedSink: string | undefined;
+  beforeEach(() => {
+    savedSink = process.env.CREWFLOW_AUDIT_SINK;
+    process.env.CREWFLOW_AUDIT_SINK = 'stdout';
+  });
+  afterEach(() => {
+    if (savedSink === undefined) delete process.env.CREWFLOW_AUDIT_SINK;
+    else process.env.CREWFLOW_AUDIT_SINK = savedSink;
   });
 
-  it('retention report/purge runs under the cross-replica advisory lock with the configured mode', async () => {
-    const runCycle = jest.fn().mockResolvedValue({ ran: true, mode: 'report', organisations: 2, conversations: 3, truncated: 0 });
-    const p = new AiMaintenanceProcessor(depsWith('report'), { runCycle } as never);
-    await expect(p.aiRetention()).resolves.toBe(true);
-    expect(runCycle).toHaveBeenCalledWith({}, 'report');
+  it('#432 daily retention step 5 through the processor: sink none purges through the runtime connection (the definer only); any other sink never calls it', async () => {
+    const query = jest.fn().mockResolvedValue([{ n: 0 }]);
+    const runCycle = jest.fn();
+    await new AiMaintenanceProcessor(depsWith('off', { query }), { runCycle } as never).dailyRetention(ctx());
+    expect(query).not.toHaveBeenCalled(); // CREWFLOW_AUDIT_SINK=stdout (beforeEach)
+    delete process.env.CREWFLOW_AUDIT_SINK; // unset = none
+    await new AiMaintenanceProcessor(depsWith('off', { query }), { runCycle } as never).dailyRetention(ctx());
+    expect(query.mock.calls).toEqual([['SELECT core.audit_ship_pending_purge_unshipped($1) AS n', [1000]]]);
+    query.mockClear();
+    process.env.CREWFLOW_AUDIT_SINK = 'file';
+    await new AiMaintenanceProcessor(depsWith('off', { query }), { runCycle } as never).dailyRetention(ctx());
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it('daily retention, AI step OFF (default): no AI lock, no AI database call', async () => {
+    const runCycle = jest.fn();
+    const p = new AiMaintenanceProcessor(depsWith('off'), { runCycle } as never);
+    await p.dailyRetention(ctx());
+    expect(runCycle).not.toHaveBeenCalled();
     const { withAdvisoryLock } = jest.requireMock('../../core/locking/advisory-lock') as { withAdvisoryLock: jest.Mock };
-    expect(withAdvisoryLock.mock.calls[0][1]).toBe(AI_RETENTION_LOCK);
+    expect(withAdvisoryLock.mock.calls.filter((c) => c[1] === AI_RETENTION_LOCK)).toHaveLength(0);
+  });
+
+  it('daily retention, AI step report/purge: runs under the cross-replica advisory lock with the configured mode and the batch pause', async () => {
+    const runCycle = jest.fn().mockResolvedValue({ ran: true, mode: 'report', organisations: 2, conversations: 3, truncated: 0, usageRows: 0 });
+    const p = new AiMaintenanceProcessor(depsWith('report'), { runCycle } as never);
+    await p.dailyRetention(ctx());
+    // Review: no interval in this env ⇒ the daily default scale (24 × the former hourly cap) and the per-step budget.
+    expect(runCycle).toHaveBeenCalledWith({}, 'report', { pauseMs: 0, sleep: undefined, batchScale: 24, budgetMs: 15 * 60_000 });
+    const { withAdvisoryLock } = jest.requireMock('../../core/locking/advisory-lock') as { withAdvisoryLock: jest.Mock };
+    expect(withAdvisoryLock.mock.calls.some((c) => c[1] === AI_RETENTION_LOCK)).toBe(true);
+  });
+
+  it('daily retention: a step capped on 3 consecutive runs (streak read from the stats hash) is warned about and the streak is stored', async () => {
+    const runCycle = jest.fn().mockResolvedValue({ ran: true, mode: 'purge', organisations: 1, conversations: 9000, truncated: 1, usageRows: 0 });
+    const deps = depsWith('purge');
+    const hget = jest.fn().mockResolvedValue('ai-conversations=2');
+    const moduleRef = { get: jest.fn(() => ({ client: { hget } })) };
+    const c = { setStat: jest.fn() };
+    await new AiMaintenanceProcessor(deps, { runCycle } as never, undefined, moduleRef as never).dailyRetention(c as never);
+    expect(hget).toHaveBeenCalledWith('rab:worker:stats', 'dailyRetentionCappedStreaks');
+    expect(c.setStat).toHaveBeenCalledWith('dailyRetentionCappedStreaks', 'ai-conversations=3');
+    const warn = (deps.get().logger.warn as jest.Mock).mock.calls.map((x) => String(x[0]));
+    expect(warn).toEqual(expect.arrayContaining([expect.stringMatching(/^daily retention: step ai-conversations stopped at its cap on 3 consecutive runs/)]));
+  });
+
+  it('boot: a retired retention interval setting is named in one warning (never its value)', () => {
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    const saved = process.env.AI_RETENTION_INTERVAL_MINUTES;
+    process.env.AI_RETENTION_INTERVAL_MINUTES = '4242';
+    try {
+      new AiMaintenanceProcessor(depsWith('off'), { runCycle: jest.fn() } as never).onModuleInit();
+      const lines = warn.mock.calls.map((x) => String(x[0]));
+      expect(lines.some((l) => l.includes('AI_RETENTION_INTERVAL_MINUTES') && !l.includes('4242'))).toBe(true);
+    } finally {
+      if (saved === undefined) delete process.env.AI_RETENTION_INTERVAL_MINUTES;
+      else process.env.AI_RETENTION_INTERVAL_MINUTES = saved;
+      warn.mockRestore();
+    }
   });
 });

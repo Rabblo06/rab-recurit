@@ -1,0 +1,1 @@
+.kokonut-theme-switch{display:inline-flex;align-items:center;gap:8px}.kokonut-theme-switch svg{flex-shrink:0;overflow:visible}.switch-bite{translate:10px -10px}.switch-disc,.switch-ray{transform-origin:12px 12px;transform-box:view-box}[data-theme="dark"] .switch-bite{translate:0 0}[data-theme="dark"] .switch-disc{scale:1.8}[data-theme="dark"] .switch-ray{scale:.5;opacity:0}

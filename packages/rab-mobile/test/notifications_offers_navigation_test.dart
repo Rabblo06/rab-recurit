@@ -13,6 +13,7 @@ import 'package:rab_staff/core/auth/biometric_authenticator.dart';
 import 'package:rab_staff/features/home/schedule_home_screen.dart';
 
 import 'support/biometric_test_support.dart';
+import 'support/reduced_motion.dart';
 
 /// Regression test for a real crash: `ScheduleHomeScreen` reaches
 /// `NotificationsScreen`/`OffersScreen` via `Navigator.of(context).push(...)`,
@@ -25,6 +26,7 @@ import 'support/biometric_test_support.dart';
 /// provides them from `MaterialApp.builder`, which wraps the `Navigator`
 /// itself; this proves both pushes now resolve their providers.
 void main() {
+  reduceMotionForEachTest();
   TestWidgetsFlutterBinding.ensureInitialized();
 
   late Map<String, String> secureStore;
@@ -106,8 +108,13 @@ void main() {
       await settle(tester);
       expect(find.byType(ScheduleHomeScreen), findsOneWidget);
 
-      // Push OffersScreen the same way Home does: tapping the summary card.
-      await tester.tap(find.text('Open Shift Offers'));
+      // Push OffersScreen the same way Home does: the My Space Overview
+      // "Offers" row (the owner's December home replaced the "Open Shift
+      // Offers" card).
+      await tester.tap(find.text('My Space'));
+      await settle(tester);
+      await tester.ensureVisible(find.text('Offers').first);
+      await tester.tap(find.text('Offers').first);
       await settle(tester);
       expect(tester.takeException(), isNull);
       expect(find.text('Offers'), findsOneWidget);

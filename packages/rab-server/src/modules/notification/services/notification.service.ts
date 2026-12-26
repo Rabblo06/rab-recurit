@@ -3,6 +3,7 @@ import { Inject, Injectable, NotFoundException, Optional } from '@nestjs/common'
 import { EntityManager } from 'typeorm';
 
 import { EmailOutboxService } from '../../../engine/core-modules/email/email-outbox.service';
+import { EnvironmentService } from '../../../engine/core-modules/environment/environment.service';
 import { PushDeliveryService } from '../../../engine/core-modules/push/push-delivery.service';
 import { RealtimeEventService, RealtimeEventType } from '../../../engine/core-modules/realtime/realtime-event.service';
 import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.interface';
@@ -10,7 +11,18 @@ import { TenantContextService } from '../../../engine/core-modules/tenant/tenant
 import { escapeHtml } from '../../../engine/utils/escape-html';
 import { NotificationPreference, User } from '../../identity/entities';
 import { Notification } from '../entities/notification.entity';
+import { ifNoneMatchMatches, notificationEtag } from './notification-etag';
+import { NotificationUnreadCacheService, UnreadCacheScope } from './notification-unread-cache.service';
 import { NotifyFastPublishService } from './notify-fast-publish.service';
+
+/** A conditional GET's outcome: the service decides; the controller only writes the headers and status. */
+export type ConditionalResult<T> = { notModified: true; etag: string } | { notModified: false; etag: string; body: T };
+
+/** The caller's inbox revision (0 = never changed since the revision table exists). PK lookup. */
+const INBOX_REVISION_SQL = `SELECT r.revision::text AS revision FROM core.notification_inbox_revision r WHERE r.organisation_id = $1 AND r.user_id = $2`;
+
+/** Revision and unread count from ONE snapshot (one statement), so a cache fill or an ETag always matches its count. */
+const INBOX_REVISION_AND_UNREAD_SQL = `SELECT COALESCE((SELECT r.revision FROM core.notification_inbox_revision r WHERE r.organisation_id = $1 AND r.user_id = $2), 0)::text AS revision, (SELECT count(*) FROM core.notification n WHERE n.user_id = $2 AND n.read_at IS NULL)::int AS count`;
 
 export interface NotifyParams {
   organisationId: string;
@@ -32,6 +44,16 @@ export interface NotifyParams {
    * where no preference row exists at all.
    */
   forceEmail?: boolean;
+  /**
+   * The email's body text when it must differ from the in-app `message` (e.g. the payslip email adds "open the app to view
+   * it"). Plain text, escaped like `message`. Absent ⇒ the email carries `message`, as before.
+   */
+  emailMessage?: string;
+}
+
+/** `emailMessage` only: one escaped paragraph per blank-line-separated block of the plain text. */
+function emailHtml(text: string): string {
+  return text.split(/\n{2,}/).map((p) => `<p>${escapeHtml(p)}</p>`).join('');
 }
 
 /**
@@ -63,6 +85,16 @@ export class NotificationService {
     private readonly emailOutbox: EmailOutboxService,
     private readonly pushDelivery: PushDeliveryService,
   ) {}
+
+  /** Step 9 unread-badge cache — property-injected so the constructor signature (and every existing construction) is unchanged. */
+  @Optional()
+  @Inject(NotificationUnreadCacheService)
+  private readonly unreadCache?: NotificationUnreadCacheService;
+
+  /** Step 9 — NODE_ENV for the ETag (property-injected, same reason). */
+  @Optional()
+  @Inject(EnvironmentService)
+  private readonly env?: EnvironmentService;
 
   /** C1b realtime outbox — property-injected so the constructor signature (and every existing construction) is unchanged. */
   @Inject(RealtimeEventService)
@@ -164,7 +196,10 @@ export class NotificationService {
           jobType: EmailOutboxJobType.NOTIFICATION,
           recipientEmail: user.email,
           targetUserId: params.userId,
-          rendered: { subject: params.title, html: `<p>${escapeHtml(params.message)}</p>`, text: params.message },
+          rendered:
+            params.emailMessage !== undefined
+              ? { subject: params.title, html: emailHtml(params.emailMessage), text: params.emailMessage }
+              : { subject: params.title, html: `<p>${escapeHtml(params.message)}</p>`, text: params.message },
         });
         // Phase D-Q3: after commit only (never inside this transaction); off by default.
         this.fastPublish?.afterCommitEmail(manager, { id: row.id, organisationId: row.organisationId });
@@ -173,23 +208,86 @@ export class NotificationService {
   }
 
   list(ctx: AuthContext): Promise<Notification[]> {
-    return this.tenantContext.runInTenantContext(ctx, (manager) =>
-      manager.find(Notification, {
-        where: { userId: ctx.userId },
-        order: { createdAt: 'DESC' },
-        take: 50,
-      }),
-    );
+    return this.tenantContext.runInTenantContext(ctx, (manager) => this.findInbox(manager, ctx));
   }
 
-  unreadCount(ctx: AuthContext): Promise<{ count: number }> {
+  async unreadCount(ctx: AuthContext): Promise<{ count: number }> {
+    const result = await this.unreadCountConditional(ctx, undefined);
+    return result.notModified ? { count: 0 } : result.body;
+  }
+
+  /**
+   * Step 9 — `GET /notifications` with a conditional GET. Runs only after the guards (the caller is authenticated, active
+   * and on an allowed application) and inside the caller's own tenant transaction. The revision is read BEFORE the list,
+   * so the tag can only ever be older than the body (one extra 200 later), never newer (which could freeze a stale list
+   * behind a 304). A matching If-None-Match costs one primary-key read instead of the 50-row list.
+   */
+  listConditional(ctx: AuthContext, ifNoneMatch: string | string[] | undefined): Promise<ConditionalResult<Notification[]>> {
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
-      const count = await manager
-        .createQueryBuilder(Notification, 'n')
-        .where('n.user_id = :userId', { userId: ctx.userId })
-        .andWhere('n.read_at IS NULL')
-        .getCount();
-      return { count };
+      const etag = this.etag(ctx, 'list', await this.readRevision(manager, ctx));
+      if (ifNoneMatchMatches(ifNoneMatch, etag)) return { notModified: true, etag };
+      return { notModified: false, etag, body: await this.findInbox(manager, ctx) };
+    });
+  }
+
+  /**
+   * Step 9 — `GET /notifications/unread-count` with a conditional GET and the Redis badge cache (both after the guards,
+   * inside the caller's tenant transaction, keyed by the verified session only).
+   *   - no If-None-Match and the cache off: ONE statement (revision + count, one snapshot) — today's single count;
+   *   - If-None-Match matches the current revision: one primary-key read, 304, no count;
+   *   - cache on and a hit for the current revision: one primary-key read + one Redis GET;
+   *   - otherwise: the one-statement revision + count, then (cache on) a fill under THAT revision, after the transaction.
+   * The cache never controls access: a miss, a Redis failure or the flag off reads PostgreSQL.
+   */
+  async unreadCountConditional(ctx: AuthContext, ifNoneMatch: string | string[] | undefined): Promise<ConditionalResult<{ count: number }>> {
+    const scope: UnreadCacheScope | null = ctx.organisationId
+      ? { organisationId: ctx.organisationId, workspaceId: ctx.workspaceId, userId: ctx.userId }
+      : null;
+    const cache = scope && this.unreadCache?.isEnabled() ? this.unreadCache : null;
+    type Outcome = { result: ConditionalResult<{ count: number }>; fill?: { revision: string; count: number } };
+    const outcome = await this.tenantContext.runInTenantContext(ctx, async (manager): Promise<Outcome> => {
+      if (ifNoneMatch || cache) {
+        const revision = await this.readRevision(manager, ctx);
+        const etag = this.etag(ctx, 'unread-count', revision);
+        if (ifNoneMatchMatches(ifNoneMatch, etag)) return { result: { notModified: true, etag } };
+        const cached = cache && scope ? await cache.get(scope, revision) : null;
+        if (cached !== null) return { result: { notModified: false, etag, body: { count: cached } } };
+      }
+      const [row] = await manager.query<Array<{ revision: string; count: number }>>(INBOX_REVISION_AND_UNREAD_SQL, [ctx.organisationId, ctx.userId]);
+      const revision = row?.revision ?? '0';
+      const count = Number(row?.count ?? 0);
+      return {
+        result: { notModified: false, etag: this.etag(ctx, 'unread-count', revision), body: { count } },
+        fill: cache ? { revision, count } : undefined,
+      };
+    });
+    // After the transaction: never hold the database connection on a Redis write. A late fill is refused by the script.
+    if (cache && scope && outcome.fill) await cache.fill(scope, outcome.fill.revision, outcome.fill.count);
+    return outcome.result;
+  }
+
+  private findInbox(manager: EntityManager, ctx: AuthContext): Promise<Notification[]> {
+    return manager.find(Notification, {
+      where: { userId: ctx.userId },
+      order: { createdAt: 'DESC' },
+      take: 50,
+    });
+  }
+
+  private async readRevision(manager: EntityManager, ctx: AuthContext): Promise<string> {
+    const [row] = await manager.query<Array<{ revision: string }>>(INBOX_REVISION_SQL, [ctx.organisationId, ctx.userId]);
+    return row?.revision ?? '0';
+  }
+
+  private etag(ctx: AuthContext, endpoint: 'unread-count' | 'list', revision: string): string {
+    return notificationEtag({
+      env: this.env?.get('NODE_ENV') ?? 'unknown',
+      organisationId: ctx.organisationId,
+      workspaceId: ctx.workspaceId,
+      userId: ctx.userId,
+      inspectedBy: ctx.inspectedBy,
+      endpoint,
+      revision,
     });
   }
 

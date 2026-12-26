@@ -58,7 +58,8 @@ import { noteLegacyBatchLimitReached } from '../../core/wake/legacy-batch-limit'
 
 const DEFAULT_PER_SCOPE_LIMIT = 25;
 const DEFAULT_LEASE_SECONDS = 60;
-const DEFAULT_RETRY_BACKOFF_SECONDS = 15;
+/** Exported for idle-quiet B1: the processor wakes the publisher again when a retried row becomes due. */
+export const DEFAULT_RETRY_BACKOFF_SECONDS = 15;
 
 export interface RealtimeOutboxPublishResult {
   /** Rows this cycle successfully claimed (processing), across every scope. */

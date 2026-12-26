@@ -12,8 +12,17 @@ import { WorkspaceMembershipService } from '../../../engine/core-modules/tenant/
 import { UserRole } from '../../identity/entities';
 import { MemberRolePolicyService } from '../../identity/services/member-role-policy.service';
 import { deactivateAllPushDevicesForUser } from '../../../engine/core-modules/push/push-device-deactivation';
+import { assertPlatformAdminTargetAllowed } from '../../../engine/core-modules/platform-admin/platform-admin-target-guard';
 
 export type MemberStatus = 'active' | 'pending_setup' | 'suspended' | 'inactive';
+
+/** One row of the workspace member directory (exactly these four fields). */
+export interface MemberDirectoryItem {
+  userId: string;
+  firstName: string;
+  lastName: string;
+  email: string;
+}
 
 export interface MemberListItem {
   userId: string;
@@ -141,12 +150,51 @@ export class MembersService {
       [userId, ctx.workspaceId],
     );
     if (!row) throw notFound;
+    // Security review of #264, N1: a platform admin's workspace access is never changed from the tenant side (404, CLAUDE.md).
+    await assertPlatformAdminTargetAllowed(manager, ctx.userId, userId, 'Member not found.');
     const keys = row.role_keys ?? [];
     if (keys.length === 0 || !keys.every((key) => isCustomRoleKey(key))) {
       // Leadership, Staff and Venue Managers are managed elsewhere (Users page / organisation settings).
       throw new ConflictException('This person is not a workspace member with a custom role and cannot be changed here.');
     }
     return { membershipStatus: row.status, customRoleIds: row.custom_role_ids ?? [] };
+  }
+
+  /**
+   * Settings → Members directory (AdminMemberDirectory1786723400000): userId, firstName, lastName and email of the bound
+   * workspace's active or suspended members. Layers: route PermissionGuard(ROLE_VIEW) → role.view re-checked here, first
+   * (403 before any read; jobs and other services never pass the guard) → an ACTIVE membership of the bound workspace →
+   * the SECURITY DEFINER function re-checks that membership from core.current_uid / current_org / current_workspace, never
+   * from a parameter. A Venue Manager or a custom workspace member (with or without staff.view) holds no role.view: 403.
+   */
+  async directory(
+    ctx: AuthContext,
+    opts: { search?: string; page?: number; limit?: number },
+  ): Promise<{ data: MemberDirectoryItem[]; total: number; page: number; limit: number }> {
+    if (!ctx.workspaceId || !ctx.userId || !ctx.organisationId) throw new ForbiddenException();
+    return this.tenantContext.runInTenantContext(ctx, async (manager) => {
+      if (!(await this.permissions.userHasPermissionTx(manager, ctx, PermissionFlag.ROLE_VIEW))) {
+        throw new ForbiddenException('You do not have access to this. Ask an administrator if you need it.');
+      }
+      const [membership] = await manager.query(
+        `SELECT 1 FROM core.workspace_membership WHERE user_id = $1 AND workspace_id = $2 AND organisation_id = $3 AND status = 'active'`,
+        [ctx.userId, ctx.workspaceId, ctx.organisationId],
+      );
+      if (!membership) throw new ForbiddenException();
+      const [row] = (await manager.query('SELECT core.workspace_member_directory($1, $2, $3) AS result', [
+        (opts.search ?? '').trim(),
+        opts.page ?? 1,
+        opts.limit ?? 25,
+      ])) as Array<{ result: { data: MemberDirectoryItem[]; total: number | string; page: number; limit: number } }>;
+      const result = row!.result;
+      // Explicit projection: nothing beyond the four directory fields can leave, even if the function grows a column.
+      return {
+        data: result.data.map((m) => ({ userId: m.userId, firstName: m.firstName, lastName: m.lastName, email: m.email })),
+        total: Number(result.total),
+        page: result.page,
+        limit: result.limit,
+      };
+    });
   }
 
   async list(ctx: AuthContext, opts: { search?: string; page: number; limit: number }): Promise<{ data: MemberListItem[]; total: number; page: number; limit: number }> {

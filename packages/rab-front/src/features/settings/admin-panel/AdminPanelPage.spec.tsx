@@ -24,9 +24,10 @@ beforeEach(() => {
   routes();
 });
 
-it('renders the "Admin panel" header and six tabs General | Health | Config | Security | Workspaces | Audit (role=tab, aria-selected)', async () => {
+it('renders six tabs General | Health | Config | Security | Workspaces | Audit (role=tab, aria-selected) under the shared Settings header', async () => {
   renderWithQuery(<AdminPanelPage />);
-  expect(screen.getByRole('heading', { level: 1, name: 'Admin panel' })).toBeTruthy();
+  // The "Admin panel" title is the shared Settings header's (SettingsLayout.spec); the page no longer repeats it.
+  expect(screen.queryByRole('heading', { level: 1 })).toBeNull();
   const tabs = screen.getAllByRole('tab');
   expect(tabs.map((t) => t.textContent?.replace(/\d+$/, ''))).toEqual(['General', 'Health', 'Config', 'Security', 'Workspaces', 'Audit']);
   expect(tabs[0]!.getAttribute('aria-selected')).toBe('true');

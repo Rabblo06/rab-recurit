@@ -1,5 +1,6 @@
 import { effectiveAssignmentBreakMinutes } from '../../scheduling/utils/assignment-time';
 import { assignmentTimeSql } from '../../scheduling/utils/assignment-time';
+import { STAFF_ROLE_ALIAS, staffRoleJoinSql } from '../../scheduling/utils/staff-role';
 import { isReportFinalisable, isReportReady } from './report-readiness';
 import { ReportActions, reportActions } from './report-actions';
 import { DeliveryCounts, REPORT_IN_HISTORY_SQL, REPORT_NEEDS_ATTENTION_SQL, ReportLifecycle, reportLifecycle } from './report-lifecycle';
@@ -24,8 +25,11 @@ import { AttendanceCorrection } from '../entities/attendance-correction.entity';
 import { ShiftReport } from '../entities/shift-report.entity';
 import { PayrollService } from '../../payroll/services/payroll.service';
 import { FieldPolicyService } from '../../identity/member-access/field-policy.service';
-import { NO_SHOW_GRACE_MINUTES } from './no-show-policy';
+import { isLateArrival, NO_SHOW_GRACE_MINUTES } from './no-show-policy';
+import { completeShiftIfSettled } from '../../scheduling/utils/complete-shift-if-settled';
 import { loadShiftVacancy } from '../../offer/services/shift-vacancy';
+import { OwnAttendanceReviewException } from '../exceptions/attendance.exceptions';
+import { mapAttendanceGuardError } from './attendance-guard-errors';
 
 /** Opaque optimistic-concurrency token of one attendance row (microsecond `updated_at`), exposed as `attendanceVersion`. */
 export const ATTENDANCE_VERSION_SQL = (alias: string) =>
@@ -78,6 +82,12 @@ export interface ShiftReportStaffRow {
   noShowConfirmed: boolean;
   /** Earliest moment a manager may confirm this seat as a no-show (scheduled start + NO_SHOW_GRACE_MINUTES). */
   noShowConfirmableAt: string;
+  /**
+   * BUG-004 (W4 (a)): the staff member's first arrival evidence (Check In, else the clock-in) came at or after the
+   * no-show threshold (scheduled start + NO_SHOW_GRACE_MINUTES) — the point where the Worker flags a provisional no-show.
+   * Late attendance for the manager's review (the seat's attendance review still gates finalisation). Derived, no column.
+   */
+  lateArrival: boolean;
   /** The booking must be checked in before clock-in (false only for bookings made before Check In shipped). */
   checkInRequired: boolean;
   /** Server time of the staff member's Check In (arrival evidence, not worked time), or null. */
@@ -221,6 +231,8 @@ export class ShiftReportService {
    */
   async listReports(ctx: AuthContext, dto: ListShiftReportsDto): Promise<{ data: ShiftReportSummary[]; total: number; serverNow: string }> {
     return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
+      // SF-2 layer 2: the route's report.view, before anything is read (jobs / other services skip the guard).
+      await this.permissions.assertPermissionTx(manager, ctx, PermissionFlag.REPORT_VIEW);
       const scope = await this.resourceScope.resolveTx(manager, ctx);
       const params: unknown[] = [ctx.organisationId];
       let scopeSql: string;
@@ -236,11 +248,7 @@ export class ShiftReportService {
       const bucketSql = dto.bucket === 'history' ? REPORT_IN_HISTORY_SQL : `(NOT ${REPORT_IN_HISTORY_SQL} OR ${REPORT_NEEDS_ATTENTION_SQL})`;
       const order = dto.bucket === 'history' ? 'r.ends_at DESC, r.shift_id' : `${REPORT_NEEDS_ATTENTION_SQL} DESC, r.starts_at ASC, r.shift_id`;
       // sql-injection-reviewed: interpolates a module-level SQL constant / constant fragment; every request value is a bound $n parameter.
-      const rows = await manager.query(`${REPORT_ROWS_SQL(manager, scopeSql)}
-        SELECT r.*, now() AS db_now, count(*) OVER () AS total FROM rows r
-        WHERE ${bucketSql}
-        ORDER BY ${order}
-        LIMIT $${params.length - 1} OFFSET $${params.length}`, params);
+      const rows = await manager.query(REPORT_PAGE_SQL(manager, scopeSql, bucketSql, order, `$${params.length - 1}`, `$${params.length}`), params);
       const dbNow = rows[0]?.db_now ? new Date(rows[0].db_now) : new Date((await manager.query('SELECT now() AS n'))[0].n);
       return {
         data: rows.map((r: Record<string, any>) => toSummary(r, dbNow)),
@@ -250,13 +258,39 @@ export class ShiftReportService {
     }, { useReplica: true });
   }
 
-  async getReport(ctx: AuthContext, shiftId: string): Promise<ShiftReportDetail> {
-    return this.tenantContext.runInWorkspaceContext(ctx, manager => this.getReportWithManager(manager, ctx, shiftId));
+  /**
+   * SF-2 layer 2: re-checks the flag of the caller's route first — `report.view` for `GET .../shift/:id` (the default),
+   * `report.export` for the report the finalise route returns after finalising (that route is guarded by report.export
+   * alone). Fails closed on any other flag. `getReportWithManager` stays check-free: it runs inside other authorised
+   * transactions (attendance review, on-behalf punches, the offer pipeline), each with its own route flag.
+   */
+  async getReport(
+    ctx: AuthContext,
+    shiftId: string,
+    requiredPermission: typeof PermissionFlag.REPORT_VIEW | typeof PermissionFlag.REPORT_EXPORT = PermissionFlag.REPORT_VIEW,
+  ): Promise<ShiftReportDetail> {
+    return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
+      if (requiredPermission !== PermissionFlag.REPORT_VIEW && requiredPermission !== PermissionFlag.REPORT_EXPORT) {
+        throw new ForbiddenException('Permission required.');
+      }
+      await this.permissions.assertPermissionTx(manager, ctx, requiredPermission);
+      return this.getReportWithManager(manager, ctx, shiftId);
+    });
   }
 
   /** Existing report projection, batched and callable inside the pipeline transaction. */
-  async getReportWithManager(manager: EntityManager, ctx: AuthContext, shiftId: string): Promise<ShiftReportDetail> {
-    const shift = await manager.findOne(Shift, { where: { id: shiftId } });
+  /**
+   * `loaded` (Step 9, the pipeline only): the Shift row the caller already read in THIS transaction, and that
+   * transaction's `now()`, so neither is read a second time. The organisation check and the ownership check below run
+   * on it exactly as on a fresh read; a row for another shift id is ignored and the requested id is read again.
+   */
+  async getReportWithManager(
+    manager: EntityManager,
+    ctx: AuthContext,
+    shiftId: string,
+    loaded?: { shift?: Shift; dbNow?: Date },
+  ): Promise<ShiftReportDetail> {
+    const shift = loaded?.shift && loaded.shift.id === shiftId ? loaded.shift : await manager.findOne(Shift, { where: { id: shiftId } });
     if (!shift || shift.organisationId !== ctx.organisationId) throw new NotFoundException('Shift not found.');
     await this.assertShiftOwned(manager, ctx, shift);
     const t = businessTables(manager);
@@ -279,12 +313,14 @@ export class ShiftReportService {
       sa.check_in_location_verified AS "checkInLocationVerified", a.clock_in_method AS "clockInMethod",
       a.clock_in_reason AS "clockInReason", a.clock_out_reason AS "clockOutReason",
       (SELECT cu.first_name || ' ' || cu.last_name FROM core."user" cu WHERE cu.id = a.clock_in_by) AS "clockInByName",
-      (SELECT ou.first_name || ' ' || ou.last_name FROM core."user" ou WHERE ou.id = a.clock_out_by) AS "clockOutByName"
+      (SELECT ou.first_name || ' ' || ou.last_name FROM core."user" ou WHERE ou.id = a.clock_out_by) AS "clockOutByName",
+      prj.name AS "personRoleName"
       FROM ${t.shift_assignment} sa JOIN ${t.shift} s ON s.id=sa.shift_id JOIN ${t.staff_profile} sp ON sp.id=sa.staff_profile_id JOIN core."user" u ON u.id=sp.user_id
       LEFT JOIN ${t.attendance} a ON a.shift_assignment_id=sa.id
+      ${staffRoleJoinSql('sa')} LEFT JOIN ${t.job_role} prj ON prj.id = ${STAFF_ROLE_ALIAS}.job_role_id
       WHERE sa.shift_id=$1 AND sa.status IN ('confirmed','completed','no_show') ORDER BY u.first_name,u.last_name,sa.id`, [shiftId]);
     const seatFields = await this.fieldPolicy.resolveTx(manager, ctx, 'attendance');
-    const staff: ShiftReportStaffRow[] = rows.map((r: any) => this.fieldPolicy.omit(seatFields, { ...r, roleName: summary.role_name, scheduledBreakMinutes: effectiveAssignmentBreakMinutes({ breakMinutes: r.assignmentBreakMinutes }, shift),
+    const staff: ShiftReportStaffRow[] = rows.map(({ personRoleName, ...r }: any) => this.fieldPolicy.omit(seatFields, { ...r, roleName: personRoleName ?? summary.role_name, scheduledBreakMinutes: effectiveAssignmentBreakMinutes({ breakMinutes: r.assignmentBreakMinutes }, shift),
       clockInAt: r.clockInAt ? new Date(r.clockInAt).toISOString() : null, clockOutAt: r.clockOutAt ? new Date(r.clockOutAt).toISOString() : null,
       earnedPence: r.earnedPence == null ? null : assertSafePence(Number(r.earnedPence), 'attendance.earned_pence'), locationVerified: !!r.locationVerified, performanceReviewed: !!r.performanceReviewed,
       attendanceReviewed: !!r.attendanceReviewedAt, attendanceReviewedAt: r.attendanceReviewedAt ? new Date(r.attendanceReviewedAt).toISOString() : null,
@@ -294,14 +330,14 @@ export class ShiftReportService {
         new Date(r.clockInAt).getTime() < new Date(r.scheduledStart).getTime() - this.env.get('CLOCK_IN_EARLY_MINUTES') * 60_000,
       noShowConfirmed: r.assignmentStatus === 'no_show' && !!r.attendanceReviewedAt,
       noShowConfirmableAt: new Date(new Date(r.scheduledStart).getTime() + NO_SHOW_GRACE_MINUTES * 60_000).toISOString(),
+      lateArrival: isLateArrival(new Date(r.scheduledStart), r.checkedInAt ?? r.clockInAt ?? null),
       checkInRequired: !!r.checkInRequired, checkedInAt: r.checkedInAt ? new Date(r.checkedInAt).toISOString() : null,
       checkInSource: r.checkInSource ?? null, checkInLocationVerified: !!r.checkInLocationVerified, clockInMethod: r.clockInMethod ?? null,
       clockInByName: r.clockInByName ?? null, clockInReason: r.clockInReason ?? null,
       clockOutByName: r.clockOutByName ?? null, clockOutReason: r.clockOutReason ?? null }) as ShiftReportStaffRow);
     const finaliser = report?.finalisedBy ? (await manager.query('SELECT first_name || \' \' || last_name AS name FROM core."user" WHERE id=$1', [report.finalisedBy]))[0] : null;
     const reportStatus = (report?.status as ShiftReportDetail['reportStatus']) ?? 'pending';
-    const [{ db_now: dbNowRaw }] = await manager.query('SELECT now() AS db_now');
-    const dbNow = new Date(dbNowRaw);
+    const dbNow = loaded?.dbNow ?? new Date((await manager.query('SELECT now() AS db_now'))[0].db_now);
     const delivery = await this.deliveryCounts(manager, report?.finalFileId ?? null);
     const files = await this.fileRefs(manager, [report?.preShiftFileId ?? null, report?.finalFileId ?? null]);
     const [signOffRow] = report ? await manager.query(`SELECT signed_off_name, break_confirmed FROM ${t.shift_report} WHERE id = $1`, [report.id]) : [];
@@ -414,7 +450,9 @@ export class ShiftReportService {
    */
   async confirmNoShow(ctx: AuthContext, shiftId: string, staffProfileId: string): Promise<ShiftReportDetail> {
     return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
-      const seat = await this.lockSeat(manager, ctx, shiftId, staffProfileId, 'This shift report has been finalised; attendance can no longer be changed.');
+      // BUG-004: the shift row lock first (parent-first, as clock-in and Record attendance), because confirming can close
+      // the shift's last open seat and the completion roll-up below takes the same lock.
+      const seat = await this.lockSeat(manager, ctx, shiftId, staffProfileId, 'This shift report has been finalised; attendance can no longer be changed.', true);
       const t = businessTables(manager);
       if (seat.attendance_id) {
         throw new ConflictException('Attendance has been recorded for this staff member, so they cannot be confirmed as a no-show. Review the recorded attendance instead.');
@@ -435,6 +473,9 @@ export class ShiftReportService {
         entityId: seat.id,
         metadata: { shiftId, staffProfileId, provisionalMarkedBy: seat.assignment_status === 'no_show' ? 'worker' : 'manager' },
       });
+      // BUG-004 (W4 (a)): the Worker's mark no longer closes the seat (it stays `confirmed` until this decision), so the
+      // confirmation is now the transition that can close a running shift's last open seat: run the shared roll-up.
+      await completeShiftIfSettled(manager, ctx.organisationId!, shiftId);
       return this.getReportWithManager(manager, ctx, shiftId);
     });
   }
@@ -490,6 +531,13 @@ export class ShiftReportService {
     return new Map(rows.map((r) => [r.id, { fileId: r.id, filename: r.original_filename }]));
   }
 
+  /** finalise's transaction: a refusal by core.attendance_staff_punch_guard becomes a 409 (mapAttendanceGuardError). */
+  private finaliseTx(ctx: AuthContext, fn: (manager: EntityManager) => Promise<void>): Promise<void> {
+    return this.tenantContext.runInWorkspaceContext(ctx, fn).catch((error: unknown) => {
+      throw mapAttendanceGuardError(error);
+    });
+  }
+
   /**
    * Fast/synchronous — flips `Attendance` rows to `APPROVED` and marks the
    * `ShiftReport` finalised, but never renders or sends anything. The
@@ -503,7 +551,10 @@ export class ShiftReportService {
     }
     const signedOffName = signOff.signedOffName?.trim();
     if (signOff.signedOffName !== undefined && (!signedOffName || signedOffName.length < 2)) throw new BadRequestException('Enter your full name to sign off.');
-    return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
+    // ATT-GUARD (#368 review): a refusal by the database's attendance guard is a 409, never a 500.
+    return this.finaliseTx(ctx, async (manager) => {
+      // SF-2 layer 2: the route's report.export, before the shift is read or the finalise lock is taken.
+      await this.permissions.assertPermissionTx(manager, ctx, PermissionFlag.REPORT_EXPORT);
       const shift = await manager.findOne(Shift, { where: { id: shiftId } });
       if (!shift) throw new NotFoundException('Shift not found.');
       await this.assertShiftOwned(manager, ctx, shift);
@@ -526,6 +577,16 @@ export class ShiftReportService {
       // entry — so a double-click or a retried request can never re-stamp who/when, or trigger a second delivery.
       const existingReport = await manager.findOne(ShiftReport, { where: { shiftId }, lock: { mode: 'pessimistic_write' } });
       if (existingReport?.status === 'finalised') return;
+
+      // ATT-GUARD (#368 review, owner trade-off: nobody approves their own hours): when the approver is also a staff member on
+      // this shift with attendance still to approve, a SECOND approver finalises it (409 before anything is written). Nothing
+      // is skipped: skipping the approver's own row would leave it unapprovable once the report is finalised (no reopen flow).
+      const [{ own }] = await manager.query(
+        `SELECT EXISTS (SELECT 1 FROM ${t.attendance} a JOIN ${t.staff_profile} sp ON sp.id = a.staff_profile_id
+                         WHERE a.shift_id = $1 AND sp.user_id = $2 AND a.status <> 'approved') AS own`,
+        [shiftId, ctx.userId],
+      );
+      if (own) throw new OwnAttendanceReviewException('Another manager must finalise this report: it includes your own attendance.');
 
       const attendances = await manager.find(Attendance, {
         where: { shiftAssignmentId: In(assignments.map((a) => a.id)) },
@@ -588,35 +649,53 @@ export class ShiftReportService {
 const DELIVERY_AGG_SQL = `count(*) FILTER (WHERE eo.status IN ('PENDING','QUEUED','PROCESSING','RETRY')) AS d_pending,
   count(*) FILTER (WHERE eo.status = 'SENT') AS d_sent, count(*) FILTER (WHERE eo.status = 'FAILED') AS d_failed, max(eo.sent_at) AS d_last_sent_at`;
 
-/** Per-shift report rows for the lists (`rows` CTE). One attendance row per assignment (unique shift_assignment_id). */
-const REPORT_ROWS_SQL = (manager: EntityManager, scopeSql: string) => {
+/**
+ * One page of the report lists. M9 load test §4.4 (LOAD-TEST.md, Q2 / Q3 / Q10: 41 % of database time at the 2x spike):
+ * the list used to aggregate EVERY shift of the caller's scope with its assignments and attendance (67,596 shifts, 119,346
+ * joined rows, a 22 MB on-disk sort) before the bucket filter and the page. The bucket and the order need only the shift,
+ * its report and the final timesheet's delivery counts, so those are filtered, ordered and paged first (`keys` -> `rows`
+ * -> `page`, the same predicate, order and window total as before), and the staff / attendance counts are aggregated for
+ * the page's shifts only (`c`). Same row set, same order, same columns; RLS applies to every table read, as before.
+ * `rows` exposes the columns REPORT_IN_HISTORY_SQL / REPORT_NEEDS_ATTENTION_SQL expect on alias `r`. Exported for the
+ * old-vs-new equivalence integration test (shift-report-list-equivalence.integration.spec.ts) only.
+ */
+export const REPORT_PAGE_SQL = (manager: EntityManager, scopeSql: string, bucketSql: string, order: string, limitRef: string, offsetRef: string) => {
   const t = businessTables(manager);
   // sql-injection-reviewed: dynamic WHERE assembled only from literal fragments and $n / :named placeholders (values pushed to params); identifiers come from allow-lists. Reviewed 2026-11-04.
-  return `WITH base AS (
+  return `WITH keys AS (
   SELECT s.id AS shift_id, s.status AS shift_status, s.starts_at, s.ends_at, s.required_count, s.filled_count,
     v.name AS venue_name, jr.name AS role_name,
-    COALESCE(sr.status, 'pending') AS report_status, sr.final_pdf_sent_at AS final_queued_at, sr.final_file_id,
-    count(sa.id) AS staff_count,
+    COALESCE(sr.status, 'pending') AS report_status, sr.final_pdf_sent_at AS final_queued_at, sr.final_file_id
+  FROM ${t.shift} s
+  JOIN ${t.venue} v ON v.id = s.venue_id
+  JOIN ${t.job_role} jr ON jr.id = s.job_role_id
+  LEFT JOIN ${t.shift_report} sr ON sr.shift_id = s.id
+  WHERE s.organisation_id = $1 AND ${scopeSql}
+    AND s.status NOT IN ('draft','pending_manager_approval','declined')
+), rows AS (
+  SELECT k.*, d.* FROM keys k
+  LEFT JOIN LATERAL (SELECT ${DELIVERY_AGG_SQL} FROM core.email_outbox eo
+    WHERE k.final_file_id IS NOT NULL AND eo.attachment_file_id = k.final_file_id AND eo.status <> 'CANCELLED') d ON true
+), page AS (
+  SELECT r.*, count(*) OVER () AS total FROM rows r
+  WHERE ${bucketSql}
+  ORDER BY ${order}
+  LIMIT ${limitRef} OFFSET ${offsetRef}
+)
+SELECT r.*, c.*, now() AS db_now FROM page r
+CROSS JOIN LATERAL (
+  SELECT count(sa.id) AS staff_count,
     count(sa.id) FILTER (WHERE sa.status = 'no_show') AS no_shows,
     count(a.id) FILTER (WHERE a.status IN ('clocked_in','on_break')) AS open_attendance,
     count(a.id) AS any_attendance,
     count(a.id) FILTER (WHERE a.clock_out_at IS NOT NULL) AS clocked_out,
     count(sa.id) FILTER (WHERE sa.status <> 'no_show' AND a.clock_out_at IS NULL) AS unresolved,
     count(sa.id) FILTER (WHERE sa.attendance_reviewed_at IS NULL) AS unreviewed
-  FROM ${t.shift} s
-  JOIN ${t.venue} v ON v.id = s.venue_id
-  JOIN ${t.job_role} jr ON jr.id = s.job_role_id
-  LEFT JOIN ${t.shift_assignment} sa ON sa.shift_id = s.id AND sa.status IN ('confirmed','completed','no_show')
+  FROM ${t.shift_assignment} sa
   LEFT JOIN ${t.attendance} a ON a.shift_assignment_id = sa.id
-  LEFT JOIN ${t.shift_report} sr ON sr.shift_id = s.id
-  WHERE s.organisation_id = $1 AND ${scopeSql}
-    AND s.status NOT IN ('draft','pending_manager_approval','declined')
-  GROUP BY s.id, v.name, jr.name, sr.id
-), rows AS (
-  SELECT b.*, d.* FROM base b
-  LEFT JOIN LATERAL (SELECT ${DELIVERY_AGG_SQL} FROM core.email_outbox eo
-    WHERE b.final_file_id IS NOT NULL AND eo.attachment_file_id = b.final_file_id AND eo.status <> 'CANCELLED') d ON true
-)`;
+  WHERE sa.shift_id = r.shift_id AND sa.status IN ('confirmed','completed','no_show')
+) c
+ORDER BY ${order}`;
 };
 
 function toSummary(r: Record<string, any>, now: Date): ShiftReportSummary {

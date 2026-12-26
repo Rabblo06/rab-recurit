@@ -26,18 +26,27 @@ permissions:
 jobs:
   filter:
     runs-on: ubuntu-latest
+    # A scheduled or manual run has no change to compare: it runs every suite (CI audit 2026-12-09, owner decision 5:
+    # main and nightly run everything). The `all` step answers 'true' for every output; the filter does not run.
     outputs:
-      server: ${{ steps.filter.outputs.server }}
-      worker: ${{ steps.filter.outputs.worker }}
-      front: ${{ steps.filter.outputs.front }}
-      mobile: ${{ steps.filter.outputs.mobile }}
-      shared: ${{ steps.filter.outputs.shared }}
-      ui: ${{ steps.filter.outputs.ui }}
-      docker: ${{ steps.filter.outputs.docker }}
-      e2e: ${{ steps.filter.outputs.e2e }}
+      server: ${{ steps.all.outputs.server || steps.filter.outputs.server }}
+      worker: ${{ steps.all.outputs.worker || steps.filter.outputs.worker }}
+      front: ${{ steps.all.outputs.front || steps.filter.outputs.front }}
+      mobile: ${{ steps.all.outputs.mobile || steps.filter.outputs.mobile }}
+      shared: ${{ steps.all.outputs.shared || steps.filter.outputs.shared }}
+      ui: ${{ steps.all.outputs.ui || steps.filter.outputs.ui }}
+      docker: ${{ steps.all.outputs.docker || steps.filter.outputs.docker }}
+      e2e: ${{ steps.all.outputs.e2e || steps.filter.outputs.e2e }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: dorny/paths-filter@15192bc058cc28a13dbf6cde61f19e18988b7af6 # v3
+      - name: Scheduled or manual run, every suite
+        id: all
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: |
+          { for k in server worker front mobile shared ui e2e; do echo "$k=true"; done; echo "docker=true"; } >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
         id: filter
         with:
           filters: |
@@ -45,32 +54,100 @@ jobs:
             # must re-run every suite on the new Node, so it counts as a change to every package below (and to e2e).
             toolchain: &toolchain
               - '.nvmrc'
-            shared: &shared
+            # Root Node manifests and shared build/test configuration: a dependency bump or a config change alters what every
+            # Node suite compiles and runs, so it re-runs each of them (the Flutter app is unaffected and is not included).
+            node: &node
+              - 'package.json'
+              - 'yarn.lock'
+              - '.yarnrc.yml'
+              - '.yarn/**'
+              - 'yarn.config.cjs'
+              - 'tsconfig.base.json'
+              - 'jest.preset.js'
+              # nx.json sets every project's task order and cache inputs (#192 makes lint and test depend on ^build).
+              - 'nx.json'
+            # CI wiring every Node job runs through (this filter and the composite actions: yarn-install, restore-cache,
+            # disposable-postgres, ...): a change to it must run the suites it wires.
+            ci-wiring: &ciwiring
+              - '.github/workflows/changed-files.yaml'
+              - '.github/actions/**'
+              # The digest-pinned CI images disposable-postgres and the inline `docker run`s pull (a Dependabot digest bump).
+              - '.github/ci-images/**'
+              # CI audit 2026-12-09: the shard sequencer, its timings refresher and the affected-test selection (and their
+              # tests) decide which server tests run where; a change to them must run the suites they drive.
+              - 'tools/jest-duration-sequencer*'
+              - 'tools/jest-shard-timings.cjs'
+              - 'tools/ci-affected-tests*'
+            # Source of each package plus everything it imports (the Nx project graph: server -> shared, emails;
+            # worker -> server; front -> shared, ui). The *-lib keys are anchors; the outputs below add the triggers that
+            # must not spread to other packages (root manifests, CI wiring, the package's own workflow file).
+            shared-lib: &shared
               - *toolchain
               - 'packages/rab-shared/**'
-            ui: &ui
+            ui-lib: &ui
               - *toolchain
               - 'packages/rab-ui/**'
-            server: &server
+            # rab-server depends on @rab/emails (packages/rab-server/package.json): an email-template change must run the
+            # server (and so the Worker) suites. Before this, a PR touching only packages/rab-emails/** ran no server CI.
+            emails-lib: &emails
+              - *toolchain
+              - 'packages/rab-emails/**'
+            server-lib: &server
               - *shared
+              - *emails
               - 'packages/rab-server/**'
+            shared:
+              - *shared
+              - *node
+              - *ciwiring
+              - '.github/workflows/ci-shared.yaml'
+            ui:
+              - *ui
+              - *node
+              - *ciwiring
+              - '.github/workflows/ci-ui.yaml'
+            server:
+              - *server
+              - *node
+              - *ciwiring
               # A change to the server CI itself must run the server CI (as ci-worker.yaml does for the Worker CI).
               - '.github/workflows/ci-server.yaml'
             worker:
-              - *shared
               - *server
               - 'packages/rab-worker/**'
+              - *node
+              - *ciwiring
               # X3.3: a change to the Worker CI itself (or to this filter) must run the Worker CI.
               - '.github/workflows/ci-worker.yaml'
-              - '.github/workflows/changed-files.yaml'
+              # ci-pdf-equality runs on this output (FILTER_OUTPUTS: worker): an edit to it must run it, never skip to a
+              # passing gate. The Worker CI runs tools/check-no-browser-in-worker.cjs. #190 ran the Worker on ci-server.yaml.
+              - '.github/workflows/ci-pdf-equality.yaml'
+              - 'tools/check-no-browser-in-worker.cjs'
+              - '.github/workflows/ci-server.yaml'
+              # Owner answers 2026-12-19 (R1/R2/R7): ci-worker's restricted-redis-acl job starts the production rab-redis from
+              # these files; a change to them must run it.
+              - 'packages/rab-docker/docker-compose.production.yml'
+              # Compose split (owner decisions 2026-12-19, 3.1): production.yml includes this file, so it is part of the
+              # render that job takes rab-redis from.
+              - 'packages/rab-docker/docker-compose.bundled-db.yml'
+              - 'packages/rab-docker/scripts/ci-restricted-redis.cjs'
+              - 'packages/rab-docker/scripts/compose-one-image.cjs'
+              - 'packages/rab-docker/digitalocean/verify-digitalocean.cjs'
             front:
               - *shared
               - *ui
               - 'packages/rab-front/**'
+              - *node
+              - *ciwiring
+              - '.github/workflows/ci-front.yaml'
             mobile:
               - *shared
               - *ui
               - 'packages/rab-mobile/**'
+              - '.github/workflows/ci-mobile.yaml'
+              # This filter file itself: an edit to it (including to this mobile filter) must run ci-mobile, never skip it.
+              # Not *node or *ciwiring: the app is Flutter-only and ci-mobile uses none of the Node composite actions.
+              - '.github/workflows/changed-files.yaml'
             # Root dependency manifests are copied into the image's install stage: a change there must also build and
             # gate linux/arm64 on the PR (CodeRabbit, PR #41).
             docker:
@@ -84,6 +161,10 @@ jobs:
               - 'packages/rab-worker/**'
               - 'packages/rab-shared/**'
               - 'packages/rab-ui/**'
+              - 'packages/rab-emails/**'
+              # §6f: the build stage copies these two root files by name.
+              - 'nx.json'
+              - 'tsconfig.base.json'
             # The e2e package itself, the fixtures its AI visual suites load, and the CI wiring that runs it: a change
             # to any of these must run ci-e2e even when no application package changed.
             e2e:
@@ -91,7 +172,21 @@ jobs:
               - 'packages/rab-e2e-testing/**'
               - 'packages/rab-docs/tools/web/**'
               - '.github/workflows/ci-e2e.yaml'
+              # Plan §6g: the web-live job's body (called by ci-e2e.yaml) and the nightly that also calls it.
+              - '.github/workflows/e2e-web-live.yaml'
+              - '.github/workflows/ci-e2e-cross-browser.yaml'
               - '.github/workflows/changed-files.yaml'
               - '.github/actions/**'
+              # The digest-pinned CI images disposable-postgres and the inline `docker run`s pull (a Dependabot digest bump).
+              - '.github/ci-images/**'
+              # CI audit 2026-12-09: the shard sequencer, its timings refresher and the affected-test selection (and their
+              # tests) decide which server tests run where; a change to them must run the suites they drive.
+              - 'tools/jest-duration-sequencer*'
+              - 'tools/jest-shard-timings.cjs'
+              - 'tools/ci-affected-tests*'
               - 'package.json'
               - 'yarn.lock'
+              - 'nx.json'
+              # BUG-001: the edge Worker (and its unit tests, run by ci-e2e's spec-coverage job; the live single stack serves
+              # the web app through it).
+              - 'packages/rab-edge/**'

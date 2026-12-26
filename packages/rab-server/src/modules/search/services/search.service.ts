@@ -1,4 +1,4 @@
-import { PermissionFlag, VenueStatus } from '@rab/shared';
+import { PermissionFlag, ShiftStatus, UserStatus, VenueStatus } from '@rab/shared';
 import { Inject, Injectable } from '@nestjs/common';
 import { EntityManager } from 'typeorm';
 
@@ -8,8 +8,11 @@ import { ResourceScopeService, ResourceScope } from '../../../engine/core-module
 import { MemberAccessPolicyService, ObjectAccessPolicy } from '../../identity/member-access/member-access-policy.service';
 import { businessTables } from '../../../engine/core-modules/tenant/business-tables';
 import { TenantContextService } from '../../../engine/core-modules/tenant/tenant-context.service';
+import { JIT_OFF_SET_CONFIG } from '../../../engine/worker-shared/jit-off.constants';
 import { SearchDto } from '../dto/search.dto';
+import { isStatementTimeout, tooBroad } from '../exceptions/search.exceptions';
 import { buildSearchQuery, SearchQuery } from './search-query';
+import { offerReadScopeCondition } from '../../offer/services/offer.service';
 
 export interface SearchResult {
   id: string;
@@ -21,6 +24,14 @@ export interface SearchResult {
 
 const DEFAULT_LIMIT_PER_TYPE = 8;
 const MAX_LIMIT_PER_TYPE = 20;
+/**
+ * M9 load test §4.4: the most candidates one match branch of the offer search may contribute before ranking. A term that
+ * matches every record (every offer of the workspace: 119,581 in the test) was joined and ranked in full to return 20
+ * (1.1-1.2 s, then the 5 s timeout under load). The branch stops after this many in-scope matches instead. A term with
+ * fewer matches (any real name) is ranked exactly as before; a broader one is ranked over an arbitrary 500 of them (no
+ * ORDER BY inside the branch: ordering would cost the full scan this cap exists to avoid).
+ */
+export const OFFER_SEARCH_CANDIDATE_CAP = 500;
 
 /**
  * SQL fragments shared by every branch. They are SERVER CONSTANTS: the only client-derived values are bound parameters
@@ -42,11 +53,18 @@ const venueName = (v: string) => `core.immutable_unaccent(lower(${v}.name))`;
  */
 const PARAMS_ANCHOR = `($1::text IS NULL AND $2::text IS NULL AND $3::text IS NULL AND $4::text IS NULL) AS _params`;
 
-// Step 7 (Private Workspace migration): the `owner` scope's real boundary is `workspace_id`, matching the DB-level RLS
-// dimension exactly — see `dashboard.service.ts`'s identical constant for the full rationale.
-function ownerWorkspacePredicate(workspaceCol: string, paramIdx: number): string {
-  return `${workspaceCol} = $${paramIdx}`;
-}
+/*
+ * SF-6: every branch below applies the SAME scope predicate as the resource's own list (the list is the authority; search
+ * may only ever be tighter, never looser), plus explicit `organisation_id` / `workspace_id` pins on top of RLS:
+ *  - staff    - `StaffService.list()` (created_by = the scope owner) and, for a Venue Manager, `StaffService.venueDirectory()`
+ *               (their saved team at their assigned venues, active accounts only);
+ *  - managers - `ManagerService.list()` (organisation-wide);
+ *  - venues   - `VenueService.list()` (assigned venues, or created_by = the scope owner);
+ *  - shifts   - `SchedulingService.applyShiftReadScope()` with the pending-approval widening `list()` uses;
+ *  - offers   - `offerReadScopeCondition()` itself, the one shared offer read scope.
+ * Before SF-6 the owner branches keyed on `workspace_id` alone (created_by only for restricted members), so a row in the
+ * caller's workspace created by someone else was searchable although every list hid it.
+ */
 
 /** Positional parameters: the four search params first, then whatever a branch appends. */
 class Params {
@@ -101,7 +119,8 @@ export class SearchService {
       // Transaction-local (is_local = true): RLS policy functions inflate the planner's cost estimates far past
       // jit_above_cost, so JIT compilation (seconds) dwarfed the sub-second query itself in the 50k benchmark
       // (docs/evidence/w5-data/benchmark). A bounded statement_timeout keeps one search from holding a connection.
-      await manager.query(`SELECT set_config('jit', 'off', true), set_config('statement_timeout', '5000', true)`);
+      // sql-injection-reviewed: the only interpolation is JIT_OFF_SET_CONFIG, a code constant (engine/worker-shared/jit-off.constants.ts); no request value reaches this statement.
+      await manager.query(`SELECT ${JIT_OFF_SET_CONFIG}, set_config('statement_timeout', '5000', true)`);
       // W6-E2E-06: the four view-permission checks run in THIS transaction (same queries, same tenant context, same
       // answers as `userHasPermission`), instead of four extra parallel transactions per keystroke — each one held its own
       // pooled connection and repeated the tenant-context setup, which under load queued behind the search itself.
@@ -117,16 +136,32 @@ export class SearchService {
       const shiftPolicy = await this.memberAccess.resolveTx(manager, ctx, 'shift');
       const delegated = scope.kind === 'owner' && scope.delegated;
 
-      // Sequential on one connection (a transaction's queries are serialised anyway).
-      const staff = canViewStaff && staffPolicy.canRead ? await this.searchStaff(manager, ctx, scope, query, limit, staffPolicy) : [];
-      const managers = canViewManagers ? await this.searchManagers(manager, query, limit) : [];
-      const shifts = canViewSchedule && shiftPolicy.canRead ? await this.searchShifts(manager, ctx, scope, query, limit, shiftPolicy, venuePolicy) : [];
-      // Offers are not a workspace-member object (members' offer lists are empty too) — never searched for them.
-      const offers = canViewSchedule && !delegated ? await this.searchOffers(manager, ctx, scope, query, limit) : [];
-      const venues = canViewVenues && venuePolicy.canRead ? await this.searchVenues(manager, ctx, scope, query, limit, venuePolicy) : [];
+      // M9 load test §4.4: ONLY the search statements below map a genuine statement timeout to 422 SEARCH_TOO_BROAD. A
+      // timeout in the permission / scope lookups above, an administrator's pg_cancel_backend (also 57014) or any other
+      // failure stays what it is (5xx), so a real fault is never disguised as "type more of the name".
+      try {
+        // Sequential on one connection (a transaction's queries are serialised anyway).
+        const staff = canViewStaff && staffPolicy.canRead ? await this.searchStaff(manager, ctx, scope, query, limit, staffPolicy) : [];
+        const managers = canViewManagers ? await this.searchManagers(manager, ctx, query, limit) : [];
+        const shifts = canViewSchedule && shiftPolicy.canRead ? await this.searchShifts(manager, ctx, scope, query, limit, shiftPolicy, venuePolicy) : [];
+        // Offers are not a workspace-member object (members' offer lists are empty too) — never searched for them.
+        const offers = canViewSchedule && !delegated ? await this.searchOffers(manager, ctx, scope, query, limit) : [];
+        const venues = canViewVenues && venuePolicy.canRead ? await this.searchVenues(manager, ctx, scope, query, limit, venuePolicy) : [];
 
-      return [...staff, ...managers, ...shifts, ...offers, ...venues];
+        return [...staff, ...managers, ...shifts, ...offers, ...venues];
+      } catch (error) {
+        if (isStatementTimeout(error)) throw tooBroad(query.text.length);
+        throw error;
+      }
     }, { useReplica: true });
+  }
+
+  /** The custom workspace-member record filter, as the lists apply it (nothing at all when the caller is unrestricted). */
+  private recordFilter(policy: ObjectAccessPolicy, alias: string, p: Params): string {
+    if (!policy.restricted) return '';
+    const filter = this.memberAccess.rawWhere(policy, alias, p.next);
+    filter.positional.forEach((v) => p.push(v));
+    return ` AND (${filter.sql})`;
   }
 
   private scopeVenueIds(scope: ResourceScope): string[] | null {
@@ -156,14 +191,27 @@ export class SearchService {
   ): Promise<SearchResult[]> {
     const t = businessTables(manager);
     const p = new Params(q);
+    const org = p.push(ctx.organisationId);
     const ws = p.push(ctx.workspaceId);
-    let extra = '';
-    if (policy.restricted && scope.kind === 'owner') {
-      extra += ` AND sp.created_by = ${p.push(scope.ownerUserId)}`;
-      const filter = this.memberAccess.rawWhere(policy, 'sp', p.next);
-      filter.positional.forEach((v) => p.push(v));
-      extra += ` AND (${filter.sql})`;
+    let extra: string;
+    if (scope.kind === 'venue') {
+      // StaffService.list() reads created_by = the caller for a Venue Manager; StaffService.venueDirectory() reads their
+      // saved team (venue_manager_staff) at their assigned venues, active accounts only. Search is the union of the two.
+      const self = p.push(ctx.userId);
+      const venues = p.push(scope.venueIds);
+      const active = p.push(UserStatus.ACTIVE);
+      // sql-injection-reviewed: self / venues / active are $n placeholders returned by Params.push; the tables come from businessTables. Reviewed 2026-11-17.
+      extra = ` AND (sp.created_by = ${self} OR (u.status = ${active} AND EXISTS (
+            SELECT 1 FROM ${t.venue_manager_staff} vt
+              JOIN core.manager_profile vmp ON vmp.id = vt.manager_profile_id
+              JOIN ${t.venue} vv ON vv.workspace_id = vt.workspace_id
+             WHERE vt.staff_profile_id = sp.id AND vmp.user_id = ${self} AND vv.id = ANY(${venues}::uuid[]))))`;
+    } else {
+      // StaffService.list(): created_by = the caller, or (custom workspace-member) their workspace owner. Always, not
+      // only for restricted members.
+      extra = ` AND sp.created_by = ${p.push(scope.ownerUserId)}`;
     }
+    extra += this.recordFilter(policy, 'sp', p);
     const emailBranch =
       q.emailPrefix && this.memberAccess.isFieldVisible(policy, 'email')
         // sql-injection-reviewed: dynamic WHERE assembled only from literal fragments and $n / :named placeholders (values pushed to params); identifiers come from allow-lists. Reviewed 2026-11-04.
@@ -186,7 +234,7 @@ export class SearchService {
          JOIN ${t.staff_profile} sp ON sp.id = cand.id
          JOIN core."user" u ON u.id = sp.user_id AND u.deleted_at IS NULL
          CROSS JOIN LATERAL (SELECT ${userName('u')} AS full_name) n
-        WHERE sp.workspace_id = ${ws} AND sp.archived_at IS NULL${extra}
+        WHERE sp.organisation_id = ${org} AND sp.workspace_id = ${ws} AND sp.archived_at IS NULL${extra}
         ORDER BY exact DESC, rank DESC, sim DESC, u.first_name ASC, u.last_name ASC, sp.id
         LIMIT ${lim}`,
       p.values,
@@ -200,8 +248,10 @@ export class SearchService {
     }));
   }
 
-  private async searchManagers(manager: EntityManager, q: SearchQuery, limit: number): Promise<SearchResult[]> {
+  private async searchManagers(manager: EntityManager, ctx: AuthContext, q: SearchQuery, limit: number): Promise<SearchResult[]> {
     const p = new Params(q);
+    // ManagerService.list() is organisation-wide: the same explicit organisation pin (SF-6), RLS underneath.
+    const org = p.push(ctx.organisationId);
     // MANAGER_MANAGE holders already see managers' emails in the list; prefix-only, and only for an email-like query.
     const emailBranch = q.emailPrefix ? `OR u.email::text ILIKE ${p.push(q.emailPrefix)}` : '';
     const lim = p.push(limit);
@@ -213,7 +263,7 @@ export class SearchService {
               public.similarity(${userName('u')}, ${NORM_TEXT}) AS sim, ${PARAMS_ANCHOR}
          FROM core.manager_profile mp
          JOIN core."user" u ON u.id = mp.user_id AND u.deleted_at IS NULL
-        WHERE (${this.userMatch(q, 'u')} ${emailBranch}) AND mp.archived_at IS NULL
+        WHERE mp.organisation_id = ${org} AND (${this.userMatch(q, 'u')} ${emailBranch}) AND mp.archived_at IS NULL
         ORDER BY exact DESC, rank DESC, sim DESC, u.first_name ASC, u.last_name ASC, mp.id
         LIMIT ${lim}`,
       p.values,
@@ -242,17 +292,13 @@ export class SearchService {
     const p = new Params(q);
     let where = `${this.venueMatch(q, 'v', this.memberAccess.isFieldVisible(policy, 'clientName'))}`;
     where += ` AND v.status <> ${p.push(VenueStatus.ARCHIVED)} AND v.archived_at IS NULL`;
+    where += ` AND v.organisation_id = ${p.push(ctx.organisationId)}`;
     if (scope.kind === 'venue' && venueIds) {
       where += ` AND v.id = ANY(${p.push(venueIds)}::uuid[])`;
     } else if (scope.kind === 'owner') {
-      where += ` AND ${ownerWorkspacePredicate('v.workspace_id', p.next)}`;
-      p.push(ctx.workspaceId);
-      if (policy.restricted) {
-        where += ` AND v.created_by = ${p.push(scope.ownerUserId)}`;
-        const filter = this.memberAccess.rawWhere(policy, 'v', p.next);
-        filter.positional.forEach((v) => p.push(v));
-        where += ` AND (${filter.sql})`;
-      }
+      // VenueService.list(): created_by = the scope owner, always.
+      where += ` AND v.workspace_id = ${p.push(ctx.workspaceId)} AND v.created_by = ${p.push(scope.ownerUserId)}`;
+      where += this.recordFilter(policy, 'v', p);
     }
     const lim = p.push(limit);
     const rows = await manager.query(
@@ -293,17 +339,17 @@ export class SearchService {
     // A shift's own vector (address + notes) is NOT a global-search target: under RLS its GIN index is unusable for the
     // runtime role (`@@` is not LEAKPROOF) and the full scan cost 250–500 ms per keystroke at 50k shifts (benchmark).
     const clientNameVisible = this.memberAccess.isFieldVisible(venuePolicy, 'clientName');
-    let where = `s.archived_at IS NULL`;
+    let where = `s.archived_at IS NULL AND s.organisation_id = ${p.push(ctx.organisationId)}`;
     if (scope.kind === 'venue' && venueIds) {
       where += ` AND s.venue_id = ANY(${p.push(venueIds)}::uuid[])`;
     } else if (scope.kind === 'owner') {
-      where += ` AND ${ownerWorkspacePredicate('s.workspace_id', p.next)}`;
-      p.push(ctx.workspaceId);
-      if (policy.restricted) {
+      where += ` AND s.workspace_id = ${p.push(ctx.workspaceId)}`;
+      // SchedulingService.applyShiftReadScope() exactly as list() calls it (widenPendingApproval: true).
+      if (scope.delegated) {
         where += ` AND s.created_by = ${p.push(scope.ownerUserId)}`;
-        const filter = this.memberAccess.rawWhere(policy, 's', p.next);
-        filter.positional.forEach((v) => p.push(v));
-        where += ` AND (${filter.sql})`;
+        where += this.recordFilter(policy, 's', p);
+      } else {
+        where += ` AND (s.created_by = ${p.push(ctx.userId)} OR s.status = ${p.push(ShiftStatus.PENDING_MANAGER_APPROVAL)})`;
       }
     }
     const lim = p.push(limit);
@@ -346,27 +392,30 @@ export class SearchService {
 
     const t = businessTables(manager);
     const p = new Params(q);
-    let where = 'TRUE';
-    if (scope.kind === 'venue' && venueIds) {
-      where += ` AND s.venue_id = ANY(${p.push(venueIds)}::uuid[])`;
-    } else if (scope.kind === 'owner') {
-      where += ` AND ${ownerWorkspacePredicate('o.workspace_id', p.next)}`;
-      p.push(ctx.workspaceId);
-    }
+    // OfferService.list()'s own scope condition (assigned venues, or offers the caller sent), plus organisation / workspace pins.
+    let where = `o.organisation_id = ${p.push(ctx.organisationId)} AND ${offerReadScopeCondition(scope, ctx, (v) => p.push(v))}`;
+    if (scope.kind === 'owner') where += ` AND o.workspace_id = ${p.push(ctx.workspaceId)}`;
+    const cap = p.push(OFFER_SEARCH_CANDIDATE_CAP);
     const lim = p.push(limit);
-    const rows = await manager.query(
-      // sql-injection-reviewed: code-constant SQL fragment from a helper called with literal aliases; values are bound $n parameters.
-      `WITH cand AS (
-         SELECT o.id FROM ${t.job_offer} o
-           JOIN ${t.staff_profile} sp ON sp.id = o.staff_profile_id
-           JOIN core."user" u ON u.id = sp.user_id
-          WHERE ${this.userMatch(q, 'u')}
-         UNION
-         SELECT o.id FROM ${t.job_offer} o
+    // Each match branch applies the SAME scope as the final query and stops after `cap` matches (M9 §4.4), so the cap can
+    // never fill up with rows the caller could not see. Joined like the final query (an offer without its assignment,
+    // shift, venue, profile or user was never a result), so the candidates are the result rows, just bounded.
+    const branch = (match: string) =>
+      // sql-injection-reviewed: tables from businessTables; `where` / `match` are code-constant fragments with $n placeholders (values pushed to params); `cap` is a $n placeholder.
+      `SELECT o.id FROM ${t.job_offer} o
            JOIN ${t.shift_assignment} sa ON sa.id = o.shift_assignment_id
            JOIN ${t.shift} s ON s.id = sa.shift_id
            JOIN ${t.venue} v ON v.id = s.venue_id
-          WHERE ${this.venueMatch(q, 'v', true)}
+           JOIN ${t.staff_profile} sp ON sp.id = o.staff_profile_id
+           JOIN core."user" u ON u.id = sp.user_id
+          WHERE ${where} AND ${match}
+          LIMIT ${cap}`;
+    const rows = await manager.query(
+      // sql-injection-reviewed: code-constant SQL fragment from a helper called with literal aliases; values are bound $n parameters.
+      `WITH cand AS (
+         (${branch(this.userMatch(q, 'u'))})
+         UNION
+         (${branch(this.venueMatch(q, 'v', true))})
        )
        SELECT o.id, v.name AS venue_name, u.first_name, u.last_name,
               (${userName('u')} = ${NORM_TEXT} OR ${venueName('v')} = ${NORM_TEXT}) AS exact,

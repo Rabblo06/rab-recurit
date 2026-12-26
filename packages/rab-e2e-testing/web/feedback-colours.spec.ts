@@ -54,7 +54,12 @@ for (const width of [1440, 390]) for (const theme of ['light', 'dark']) {
     // token now resolves to --color-accent (reference-ui.css). The feedback colours above did not change.
     const heading = theme === 'light' ? 'rgb(36, 37, 43)' : 'rgb(236, 236, 238)';
     const walnut = theme === 'light' ? 'rgb(185, 82, 10)' : 'rgb(255, 154, 77)';
-    const neutralDescription = theme === 'light' ? 'rgb(129, 135, 148)' : 'rgb(133, 139, 151)';
+    // The new sign-in/onboarding pages (AuthLayout, reference-ui.css) are always drawn light: a #343434 heading and a
+    // charcoal gradient submit button in both themes, and under the dark theme they keep the light feedback tokens.
+    const authHeading = 'rgb(52, 52, 52)';
+    const authError = 'rgb(198, 40, 40)';
+    const authSuccess = 'rgb(24, 113, 59)';
+    const authSubmit = 'linear-gradient(rgb(54, 54, 54), rgb(44, 44, 44))';
 
     test('network failure colours only the feedback, preserving form and heading styles', async ({ page }, info) => {
       await fixtures(page);
@@ -71,12 +76,12 @@ for (const width of [1440, 390]) for (const theme of ['light', 'dark']) {
       const back = page.getByRole('button', { name: 'Back to sign in' });
       const password = page.getByLabel('Password', { exact: true });
       // The existing button background transition must settle after theme changes.
-      await expect(button).toHaveCSS('background-color', walnut);
+      await expect(button).toHaveCSS('background-image', authSubmit);
       const before = await Promise.all([appearance(title), appearance(button), appearance(labels.nth(0)), appearance(labels.nth(1)), appearance(back), appearance(password, '::placeholder'), appearance(password)]);
-      await expect(title).toHaveCSS('color', heading);
+      await expect(title).toHaveCSS('color', authHeading);
       await button.click();
       await expect(page.getByRole('alert')).toHaveText('Unable to reach the server. Check your connection and try again.');
-      await expect(page.getByRole('alert')).toHaveCSS('color', error);
+      await expect(page.getByRole('alert')).toHaveCSS('color', authError);
       await expect(title).toHaveText('Try signing in again');
       await expect(button).toBeEnabled();
       expect(await Promise.all([appearance(title), appearance(button), appearance(labels.nth(0)), appearance(labels.nth(1)), appearance(back), appearance(password, '::placeholder'), appearance(password)])).toEqual(before);
@@ -91,16 +96,16 @@ for (const width of [1440, 390]) for (const theme of ['light', 'dark']) {
       await page.getByLabel('Confirm password', { exact: true }).fill('VisualFixture123!');
       await setTheme(page, theme);
       // Like the button below, the heading colour runs through the (reduced-motion, near-instant) transition first.
-      await expect(page.getByRole('heading', { level: 1 })).toHaveCSS('color', heading);
+      await expect(page.getByRole('heading', { level: 1 })).toHaveCSS('color', authHeading);
       const before = await appearance(page.getByRole('heading', { level: 1 }));
-      await expect(page.getByRole('button', { name: 'Reset password', exact: true })).toHaveCSS('background-color', walnut);
+      await expect(page.getByRole('button', { name: 'Reset password', exact: true })).toHaveCSS('background-image', authSubmit);
       const buttonBefore = await appearance(page.getByRole('button', { name: 'Reset password', exact: true }));
       await page.getByRole('button', { name: 'Reset password', exact: true }).click();
       const status = page.getByRole('status');
       await expect(status).toBeVisible();
-      await expect(status.locator('h1')).toHaveCSS('color', heading);
+      await expect(status.locator('h1')).toHaveCSS('color', authHeading);
       expect(await appearance(status.locator('h1'))).toEqual(before);
-      await expect(status.locator('p').first()).toHaveCSS('color', success);
+      await expect(status.locator('p').first()).toHaveCSS('color', authSuccess);
       await expect(status).toHaveAttribute('aria-live', 'polite');
       expect(await appearance(status.locator('a'))).toEqual(buttonBefore);
       await expect(status.locator('h1')).toHaveCSS('opacity', '1');
@@ -109,8 +114,8 @@ for (const width of [1440, 390]) for (const theme of ['light', 'dark']) {
       await page.screenshot({ path: info.outputPath('password-success.png') });
       await page.goto('/reset-password');
       await setTheme(page, theme);
-      await expect(page.getByRole('heading', { name: 'This link has expired' })).toHaveCSS('color', heading);
-      await expect(page.getByRole('alert')).toHaveCSS('color', error);
+      await expect(page.getByRole('heading', { name: 'This link has expired' })).toHaveCSS('color', authHeading);
+      await expect(page.getByRole('alert')).toHaveCSS('color', authError);
       expect(await appearance(page.getByRole('heading', { level: 1 }))).toEqual(before);
     });
 
@@ -120,8 +125,8 @@ for (const width of [1440, 390]) for (const theme of ['light', 'dark']) {
       await page.getByLabel('Email', { exact: true }).fill('feedback@example.test');
       await setTheme(page, theme);
       await page.getByRole('button', { name: 'Send reset link' }).click();
-      await expect(page.getByRole('heading', { name: 'Check your inbox' })).toHaveCSS('color', heading);
-      await expect(page.getByRole('status')).toHaveCSS('color', success);
+      await expect(page.getByRole('heading', { name: 'Check your inbox' })).toHaveCSS('color', authHeading);
+      await expect(page.getByRole('status')).toHaveCSS('color', authSuccess);
       await expect(page.getByRole('status')).toContainText('If there’s an account');
       await expect(page.getByRole('status').locator('..')).toHaveCSS('opacity', '1');
       await page.screenshot({ path: info.outputPath('reset-request.png') });
@@ -164,7 +169,8 @@ for (const width of [1440, 390]) for (const theme of ['light', 'dark']) {
       expect(await appearance(title)).toEqual(before);
       await expect(title).toHaveCSS('color', heading);
       await expect(page.getByText('Still preparing your workspace', { exact: true })).toHaveCount(0);
-      await expect(page.locator('.preparation-description')).toHaveCSS('color', neutralDescription);
+      // The new compact preparing view has no description paragraph: the stage list is the whole neutral view.
+      await expect(page.locator('.preparation-connection')).toHaveCount(0);
       await expect(page.getByRole('alert')).toHaveCount(0);
       await expect(page.getByRole('status')).toHaveText('Preparing your workspace.');
       await expect(page.getByRole('status')).toHaveAttribute('aria-live', 'polite');
@@ -184,11 +190,12 @@ for (const width of [1440, 390]) for (const theme of ['light', 'dark']) {
         document.dispatchEvent(new CustomEvent('toast', { detail: { id: 'feedback-error', variant: 'error', message: 'Could not save your changes.' } }));
         document.dispatchEvent(new CustomEvent('toast', { detail: { id: 'feedback-success', variant: 'success', message: 'Profile updated.' } }));
       });
-      // Draining-countdown toasts (e31bf934): a neutral card whose variant ink colours the icon, never the message.
-      await expect(page.locator('.toast-error .toast-icon')).toHaveCSS('color', error);
+      // Sileo toasts (new UI): a neutral card whose variant colours only the badge icon (Sileo's own state palette,
+      // the same in both themes), never the message.
+      await expect(page.locator('[data-sileo-badge][data-state="error"] svg')).toHaveCSS('color', 'oklch(0.637 0.237 25.331)');
       await expect(page.locator('.toast-error .toast-message')).toHaveCSS('color', heading);
       await expect(page.locator('.toast-error')).toHaveAttribute('role', 'alert');
-      await expect(page.locator('.toast-success .toast-icon')).toHaveCSS('color', success);
+      await expect(page.locator('[data-sileo-badge][data-state="success"] svg')).toHaveCSS('color', 'oklch(0.723 0.219 142.136)');
       await expect(page.locator('.toast-success .toast-message')).toHaveCSS('color', heading);
       await expect(page.locator('.toast-success')).toHaveAttribute('role', 'status');
       await page.screenshot({ path: info.outputPath('list-and-toasts.png') });

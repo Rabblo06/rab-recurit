@@ -7,7 +7,7 @@
  *   - ssl: the explicit object from pg-tls.ts;
  *   - application_name: the URL's own, else `crewflow-<process>[-<purpose>][-replica]`, so connections can be told apart
  *     in pg_stat_activity;
- *   - startup `options`: `-c statement_timeout=<ms> -c idle_in_transaction_session_timeout=60000` (plus
+ *   - startup `options`: `-c statement_timeout=<ms> -c idle_in_transaction_session_timeout=60000 -c jit=off` (plus
  *     `-c default_transaction_read_only=on` for a replica), prefixed by an allow-listed Neon `endpoint=<id>` token when
  *     the URL had one. libpq option syntax: space-separated `-c name=value` pairs; values here are integers or `on`, so
  *     no escaping is needed. Server-side these equal the previous `statement_timeout` startup parameter;
@@ -34,6 +34,7 @@ import {
   resolvePgEnvironment,
   ResolvedPgEnvironment,
 } from './pg-config';
+import { JIT_OFF_STARTUP_OPTION } from '../../engine/worker-shared/jit-off.constants';
 import { buildPgSsl } from './pg-tls';
 import { parsePgUrl, PgConfigError } from './pg-url-policy';
 import { installSessionRoleResetOnAcquire, installSessionRoleResetOnDataSource } from './session-role-reset';
@@ -65,6 +66,14 @@ export interface PgConnectionRequest {
    * It does not change the application_name.
    */
   readOnly?: boolean;
+  /**
+   * Security review L-3 (PR #257): `-c search_path=pg_catalog,pg_temp` as a STARTUP option (it takes precedence over a planted
+   * `ALTER ROLE ... SET search_path` / `ALTER DATABASE ... SET search_path`). NOT used by the boot gates or the posture monitor
+   * yet: their semantic-posture rendering (format_type / regprocedure) is search_path-dependent, so a pinned session renders
+   * `public.citext` where the golden says `citext` and the gate refuses. Follow-up (THREAT-MODEL, L-3): a search_path-
+   * independent posture rendering, then pin those sessions.
+   */
+  pinnedSearchPath?: boolean;
 }
 
 export interface PgPoolRequest extends PgConnectionRequest {
@@ -79,7 +88,7 @@ function selectEndpoint(resolved: ResolvedPgEnvironment, request: PgConnectionRe
   if (request.url !== undefined) {
     const label = request.urlLabel ?? 'the database URL';
     const target = parsePgUrl(request.url, label, { allowSessionRole: resolved.allowSessionRole });
-    return { source: label, target, ssl: buildPgSsl(target.sslmode, resolved.tls, label) };
+    return { source: label, target, ssl: buildPgSsl(target.sslmode, resolved.tls, label, target.host, target.channelBindingMode) };
   }
   const name = request.endpoint ?? 'primary';
   return name === 'lock' ? resolved.lock : resolved.primary;
@@ -99,6 +108,9 @@ function applicationNameFor(resolved: ResolvedPgEnvironment, endpoint: PgEndpoin
   return parts.join('-').slice(0, 63);
 }
 
+/** The search_path a `pinnedSearchPath` session starts with (catalog first, the session's temp schema last, nothing else). */
+export const PG_PINNED_SEARCH_PATH = 'pg_catalog,pg_temp';
+
 /** libpq-style startup options. Exported for its unit test. */
 export function pgStartupOptions(endpoint: PgEndpoint, request: PgConnectionRequest, dispatchNotify = false): string {
   const statement = assertTimeout('statementTimeoutMs', request.statementTimeoutMs ?? PG_RUNTIME_STATEMENT_TIMEOUT_MS);
@@ -107,10 +119,13 @@ export function pgStartupOptions(endpoint: PgEndpoint, request: PgConnectionRequ
   if (endpoint.target.providerOptions) parts.push(endpoint.target.providerOptions);
   if (endpoint.target.sessionRoleOption) parts.push(endpoint.target.sessionRoleOption);
   parts.push(`-c statement_timeout=${statement}`, `-c idle_in_transaction_session_timeout=${idle}`);
+  // jit-off.constants.ts layer 2: the session default on a direct connection (layer 1, the transaction-local binding, covers poolers).
+  parts.push(JIT_OFF_STARTUP_OPTION);
   const readOnly = request.role === 'replica' || request.readOnly === true;
   if (readOnly) parts.push('-c default_transaction_read_only=on');
   // Phase D (E-1): see ResolvedPgEnvironment.dispatchNotify. Writable sessions only; absent (not 'off') otherwise.
   if (dispatchNotify && !readOnly) parts.push('-c crewflow.dispatch_notify=on');
+  if (request.pinnedSearchPath === true) parts.push(`-c search_path=${PG_PINNED_SEARCH_PATH}`);
   return parts.join(' ');
 }
 
@@ -202,7 +217,8 @@ export function pgTypeOrmConnectionOptions(
  * any more (Phase B A7: ScanLock.open() and the schema-drift job take pgClientConfig). Everything pg can read from a URL is encoded explicitly — sslmode (disable /
  * verify-full / no-verify) and sslrootcert (PG_SSL_CA_CERT_PATH), application_name and options — so pg-connection-string
  * reproduces the explicit `ssl` object exactly (asserted in the spec through pg's ConnectionParameters). Not expressible
- * in a URL: query_timeout and channel binding; the caller sets query_timeout itself. Prefer pgClientConfig().
+ * in a URL: query_timeout and channel binding; the caller sets query_timeout itself. An inline PG_SSL_CA_CERT is not
+ * expressible either (sslrootcert names a file): refused, never silently dropped. Prefer pgClientConfig().
  */
 export function pgConnectionString(resolved: ResolvedPgEnvironment, request: PgConnectionRequest): string {
   const prepared = prepare(resolved, request);
@@ -218,8 +234,16 @@ export function pgConnectionString(resolved: ResolvedPgEnvironment, request: PgC
     url.searchParams.set('sslmode', 'no-verify');
   } else {
     url.searchParams.set('sslmode', 'verify-full');
+    if (ssl.checkServerIdentity) {
+      // An IP-literal host: the string form would lose the IP-bound host-name check (pg-tls.ts), so refuse it.
+      throw new PgConfigError('A connection string cannot carry the host-name check for an IP-address host. This call site needs pgClientConfig. Refusing.');
+    }
     if (ssl.ca) {
-      if (!resolved.tls.caPath) throw new PgConfigError('internal: a CA is configured without PG_SSL_CA_CERT_PATH.');
+      if (resolved.tls.caSource !== 'PG_SSL_CA_CERT_PATH' || !resolved.tls.caPath) {
+        throw new PgConfigError(
+          'A connection string cannot carry the inline PG_SSL_CA_CERT (sslrootcert names a file). This call site needs pgClientConfig, or PG_SSL_CA_CERT_PATH. Refusing.',
+        );
+      }
       url.searchParams.set('sslrootcert', resolved.tls.caPath);
     }
   }
@@ -233,7 +257,7 @@ export function createPgClient(resolved: ResolvedPgEnvironment, request: PgConne
 }
 
 /** Settings an operator script's single-URL client takes from its environment (TLS and the production classification). */
-const OPERATOR_SETTING_NAMES = ['NODE_ENV', 'RAB_RUNTIME_ENV', 'DB_TARGET', 'PG_SSL_CA_CERT_PATH', 'PG_SSL_ALLOW_SELF_SIGNED'] as const;
+const OPERATOR_SETTING_NAMES = ['NODE_ENV', 'RAB_RUNTIME_ENV', 'DB_TARGET', 'PG_SSL_CA_CERT_PATH', 'PG_SSL_CA_CERT', 'PG_SSL_ALLOW_SELF_SIGNED'] as const;
 
 /**
  * Security review L-5: a client for an operator script or check that is handed ONE explicit URL in its own variable

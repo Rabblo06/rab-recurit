@@ -120,7 +120,7 @@ describe('database target guard (pure resolution)', () => {
       expectRefused({ ...PROD_ENV({ app: NEON_DIRECT }), [name]: NEON_DIRECT }, new RegExp(`refuses the legacy database variable\\(s\\) ${name}`));
     }
     expectRefused({ ...PROD_ENV({ app: NEON_DIRECT }), PGPASSWORD: 'x' }, /libpq environment variable/);
-    expectRefused(PROD_ENV({ app: NEON_DIRECT.replace('sslmode=require', 'sslmode=disable') }), /sslmode=disable, which production refuses/);
+    expectRefused(PROD_ENV({ app: NEON_DIRECT.replace('sslmode=require', 'sslmode=disable') }), /must set sslmode=require, verify-ca or verify-full in production/);
     // X3.5-S8: outside production too, every legacy name is refused before identity (there is no app/admin pair any more).
     for (const name of ['DATABASE_URL', 'DATABASE_URL_UNPOOLED', 'DATABASE_DIRECT_URL', 'DB_POOL_MAX']) {
       for (const DB_TARGET of ['local', 'test']) {
