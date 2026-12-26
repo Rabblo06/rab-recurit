@@ -1,0 +1,4 @@
+{
+  "_comment": "Owner-approved growth of tools/image-size.baseline.json. Each entry lets exactly one platform and metric go from exactly `from` (the base branch's value; 0 = a new platform) to exactly `to`. It takes effect only once it is on the base branch: merge it in its own PR, then the PR that raises the baseline deletes it. Fields: platform, metric (compressed_bytes | uncompressed_bytes), from, to, owner, date (YYYY-MM-DD), reason.",
+  "approvals": []
+}
