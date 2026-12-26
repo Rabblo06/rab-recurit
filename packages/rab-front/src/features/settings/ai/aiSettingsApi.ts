@@ -42,6 +42,19 @@ const level = (l: AiModelLevel | AiModelTier) => encodeURIComponent(l);
 export const aiSettingsApi = {
   overview: async () => (await api.get<AiSettingsOverview>('/ai/settings')).data,
   tools: async () => (await api.get<AiToolCatalogueView>('/ai/settings/tools')).data,
+  /**
+   * §11a / H80 / H82: may this person build logic functions right now? The server's own answer (`GET /apps/custom`
+   * `logicFunctions.available`: Workspace AI access AND the organisation's admin switch on). Any error or other shape is
+   * `false` (fail closed: the New tool entry stays hidden). Display only; the server refuses every create and run itself.
+   */
+  logicFunctionsAvailable: async (): Promise<boolean> => {
+    try {
+      const { data } = await api.get<{ logicFunctions?: { available?: unknown } }>('/apps/custom');
+      return data?.logicFunctions?.available === true;
+    } catch {
+      return false;
+    }
+  },
   promptPreview: async () => (await api.get<AiPromptPreviewView>('/ai/settings/prompt-preview')).data,
 
   models: async () => (await api.get<AiModelSettingsAny>('/ai/settings/models')).data,

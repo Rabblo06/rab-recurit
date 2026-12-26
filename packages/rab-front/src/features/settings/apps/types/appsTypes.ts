@@ -104,6 +104,8 @@ export interface AppsInventoryItem {
   label: string;
   description: string | null;
   href: string | null;
+  /** Permission flags only: the caller holds this flag now (a display hint; the server checks every action). */
+  allowed?: boolean;
 }
 
 export interface AppsStandardResource {

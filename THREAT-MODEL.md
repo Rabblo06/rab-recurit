@@ -16370,3 +16370,25 @@ Follows the front-end entry "Settings → Apps and personal logic functions" abo
   another session, the kept session, another user or organisation stays open; two sessions of one user; the heartbeat
   backstop unchanged); `realtime-kill.redis.spec.ts` against a real Redis (the revoked session closes within 1 s of the
   commit with a 60 s heartbeat, the other session stays open, a rolled-back revoke closes nothing).
+
+## 2026-12-26 — Apps follow-ups on #494: §11a "New tool" follows the logic-functions switch; Permission flags show the caller's Access (owner H80 items 4/5/8/9, H82)
+
+- **§11a / H82:** Settings → Workspace AI → Tools offers "New tool" only when the server says logic functions are available to this person. The answer is `GET /apps/custom` `logicFunctions.available`, which already requires Workspace AI access and the organisation's admin switch. While that answer is loading, on any error, or for any other value, the entry stays hidden (fail closed). This is display only. The server still refuses every create, test and run with the switch off, and keeps saved functions (entry above). Apps' "New function" was already absent in that state, because the Logic functions resource is not listed.
+- **Permission flags (item 5):** each flag row carries `allowed`, the CALLER's own effective permission set. It is read by `PermissionsService.effectivePermissionsTx` (the same single definition as the request snapshot) in the inventory's read-only transaction, after the existing `role.view` check. `manager.manage` is reported as its effective scope (Decision 101 F5, as `displayHints`).
+  - *Actor → action → consequence:* a caller reads which flags they themselves hold. Nothing about another user is disclosed, and no route trusts the value.
+  - Without `role.view`, nothing is read (pinned in apps-inventory.service.spec.ts).
+  - No new SQL text: the effective-permission statement is the existing `core.effective_permission_keys($1)`.
+- **Views / filter / copy / 390 px (items 4, 8, 9):** client-only.
+  - Views columns are Name / Object / Fields.
+  - A filter on one column; its options are the values the rows already have.
+  - Shorter Test-tab and timeout copy, and a Function unavailable page with only the back link.
+  - On phones the breadcrumb takes the top bar's first row.
+- **Kept on purpose (not matched to the demo):**
+  - the "Coming soon" trigger badges (owner decision 2026-12-25);
+  - the "AI isn't set up yet" warning (true state);
+  - the "Only names containing" field (a real server feature);
+  - the Guided "Which day?" default of Today. The executor runs a missing date as today, so "Any date" would mislabel what runs.
+- **Tests:**
+  - `AiSettingsU4.spec.tsx`: New tool is hidden when the switch is off, when the server refuses, and on an unexpected shape, even holding read tools.
+  - `AppsPage.spec.tsx`: the columns, friendly names, Access, the filter (narrow, All, Escape) and the back link.
+  - `apps-inventory.service.spec.ts`: `allowed` from the effective set; the `manager.manage` scope; no effective-set read without `role.view`.

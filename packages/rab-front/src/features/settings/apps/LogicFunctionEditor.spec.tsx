@@ -210,7 +210,7 @@ describe('New function editor', () => {
       throw Object.assign(new Error('nope'), { isAxiosError: true, response: { status: 404, data: { code: 'LOGIC_FUNCTION_NOT_AVAILABLE' } } });
     });
     mount();
-    expect(await screen.findByText('This function does not exist, or it is not one of yours.')).toBeInTheDocument();
+    expect(await screen.findByRole('link', { name: 'Back to logic functions' })).toBeInTheDocument();
     expect(screen.queryByLabelText('Function name')).toBeNull();
     expect(api.post).not.toHaveBeenCalled();
   });

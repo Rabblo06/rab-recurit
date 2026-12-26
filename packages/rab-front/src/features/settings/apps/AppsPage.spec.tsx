@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 
@@ -59,7 +59,8 @@ it('hides Logic functions when the server says they are not available to this pe
 
 it.each(['not-a-uuid', `${FN.id}/extra`])('a malformed function path %p shows the unavailable page without a request', (rest) => {
   mount(`/settings/apps/custom/functions/${rest}`);
-  expect(screen.getByText('This function does not exist, or it is not one of yours.')).toBeInTheDocument();
+  // H80 item 8: as in the demo, only the way back (the header names the page).
+  expect(screen.getByRole('link', { name: 'Back to logic functions' })).toHaveAttribute('href', '/settings/apps/custom/functions');
   expect(api.get).not.toHaveBeenCalledWith(expect.stringMatching(/^\/logic-functions\//));
 });
 
@@ -125,5 +126,74 @@ describe('Standard: the server’s unavailableReason is shown', () => {
     view.unmount();
     mount('/settings/apps/standard/skills');
     expect(await screen.findByText('No skills yet.')).toHaveAttribute('role', 'status');
+  });
+});
+
+// Owner H80 items 4 and 5 (match the demo): Views is Name / Object / Fields; Permission flags shows friendly names,
+// descriptions and the server's Access answer; both have a filter beside the search.
+describe('Standard lists: demo columns and the filter', () => {
+  const flag = (key: string, allowed?: boolean) => ({ key, label: key, description: null, href: '/settings/workspace/members/roles', allowed });
+  beforeEach(() => {
+    api.get.mockImplementation(async (url: string) => {
+      if (url !== '/apps/standard') throw new Error(`unexpected GET ${url}`);
+      return {
+        data: {
+          resources: [
+            { key: 'views', section: 'interface', available: false, count: 0, items: [], unavailableReason: 'not_in_crewflow' },
+            {
+              key: 'permissionFlags',
+              section: 'access',
+              available: true,
+              count: 4,
+              items: [flag('settings.edit', true), flag('payroll.approve', false), flag('report.export', true), { ...flag('future.flag'), description: 'From the server' }],
+            },
+          ],
+        },
+      };
+    });
+  });
+
+  it('Views has the Name / Object / Fields headers and a filter', async () => {
+    const { container } = mount('/settings/apps/standard/views');
+    expect(await screen.findByText('Not part of Crewflow.')).toBeInTheDocument();
+    expect([...container.querySelectorAll('.cfa-head > span')].map((n) => n.textContent)).toEqual(['Name', 'Object', 'Fields']);
+    expect(screen.getByRole('button', { name: 'Filter by object' })).toBeInTheDocument();
+  });
+
+  it('Permission flags: friendly name, description and Access; an unknown key keeps its key and the server text', async () => {
+    const { container } = mount('/settings/apps/standard/permissions');
+    const row = (await screen.findByText('Manage workspace preferences')).closest('.cfa-row') as HTMLElement;
+    expect(row).toHaveTextContent('Workspace');
+    expect(row).toHaveTextContent('Allowed');
+    expect((screen.getByText('Approve payroll').closest('.cfa-row') as HTMLElement)).toHaveTextContent('Not allowed');
+    expect((screen.getByText('future.flag').closest('.cfa-row') as HTMLElement)).toHaveTextContent('From the server');
+    expect(screen.queryByText('settings.edit')).toBeNull();
+    expect([...container.querySelectorAll('.cfa-head > span')].map((n) => n.textContent)).toEqual(['Name', 'Description', 'Access']);
+  });
+
+  it('the Access filter narrows the rows to one value, and All brings them back', async () => {
+    mount('/settings/apps/standard/permissions');
+    await screen.findByText('Manage workspace preferences');
+    fireEvent.click(screen.getByRole('button', { name: 'Filter by access' }));
+    const menu = screen.getByRole('menu', { name: 'Filter by access' });
+    expect(within(menu).getAllByRole('menuitemradio').map((b) => b.textContent)).toEqual(['All', 'Allowed', 'Not allowed']);
+    fireEvent.click(within(menu).getByRole('menuitemradio', { name: 'Not allowed' }));
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(screen.getByText('Approve payroll')).toBeInTheDocument();
+    expect(screen.queryByText('Manage workspace preferences')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Filter by access: Not allowed' })).toHaveFocus();
+    fireEvent.click(screen.getByRole('button', { name: 'Filter by access: Not allowed' }));
+    fireEvent.click(screen.getByRole('menuitemradio', { name: 'All' }));
+    expect(screen.getByText('Manage workspace preferences')).toBeInTheDocument();
+  });
+
+  it('Escape closes the filter menu without changing the rows', async () => {
+    mount('/settings/apps/standard/permissions');
+    await screen.findByText('Manage workspace preferences');
+    fireEvent.click(screen.getByRole('button', { name: 'Filter by access' }));
+    fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' });
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(screen.getByText('Approve payroll')).toBeInTheDocument();
+    expect(screen.getByText('Manage workspace preferences')).toBeInTheDocument();
   });
 });

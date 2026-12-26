@@ -155,17 +155,28 @@ export class AppsInventoryService {
     }
   }
 
+  /**
+   * H80 item 5: each flag carries `allowed`, the caller's own effective set (PermissionsService.effectivePermissionsTx, the
+   * one definition the request snapshot uses), read in the same read-only transaction. `manager.manage` is reported as
+   * its effective scope, as displayHints does (Decision 101 F5). Display only: no route trusts it.
+   */
   private async permissionFlags(ctx: AuthContext): Promise<AppsStandardResource> {
-    const rows = await this.tenantContext.runInTenantContext(
+    const read = await this.tenantContext.runInTenantContext(
       ctx,
-      async (m) => ((await this.permissions.userHasPermissionTx(m, ctx, PermissionFlag.ROLE_VIEW)) ? m.find(Permission, { order: { key: 'ASC' } }) : null),
+      async (m) => {
+        if (!(await this.permissions.userHasPermissionTx(m, ctx, PermissionFlag.ROLE_VIEW))) return null;
+        const rows = await m.find(Permission, { order: { key: 'ASC' } });
+        const held = await this.permissions.effectivePermissionsTx(m, ctx);
+        if (held.has(PermissionFlag.MANAGER_MANAGE) && !(await this.permissions.orgAdminScopeAllowedTx(m, ctx))) held.delete(PermissionFlag.MANAGER_MANAGE);
+        return { rows, held };
+      },
       { readOnly: true },
     );
-    if (rows === null) return unavailable('permissionFlags', 'access', 'not_permitted');
+    if (read === null) return unavailable('permissionFlags', 'access', 'not_permitted');
     return resource(
       'permissionFlags',
       'access',
-      rows.map((p) => ({ key: p.key, label: p.key, description: p.description ?? null, href: APPS_ROUTES.roles })),
+      read.rows.map((p) => ({ key: p.key, label: p.key, description: p.description ?? null, href: APPS_ROUTES.roles, allowed: read.held.has(p.key) })),
     );
   }
 

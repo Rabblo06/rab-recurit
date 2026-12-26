@@ -1,6 +1,6 @@
-import { Fragment, useId, type ReactNode } from 'react';
+import { Fragment, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { Link, useLocation } from 'react-router-dom';
-import { IconChevronRight, IconCode, IconSearch, IconX, type Icon as TablerIcon } from '@tabler/icons-react';
+import { IconCheck, IconChevronRight, IconCode, IconFilter, IconSearch, IconX, type Icon as TablerIcon } from '@tabler/icons-react';
 
 import { PageSlot, usePageSlots } from '../../../../shared/page-slots';
 import { APPS_ROOT } from '../constants/appsConstants';
@@ -108,6 +108,70 @@ export function AppsSearch({ label, value, onChange }: { label: string; value: s
   );
 }
 
+/**
+ * The funnel beside a list's search (owner H80 items 4 and 5): narrows the rows to one value of a column (Views by
+ * Object, Permission flags by Access). The options are the values the rows actually have, plus "All". A menu of radio
+ * items: Escape or a click outside closes it and returns focus to the button.
+ */
+export function AppsFilter({ label, options, value, onChange }: { label: string; options: string[]; value: string | null; onChange: (v: string | null) => void }) {
+  const [open, setOpen] = useState(false);
+  const wrap = useRef<HTMLDivElement>(null);
+  const button = useRef<HTMLButtonElement>(null);
+  const menuId = useId();
+  useEffect(() => {
+    if (!open) return undefined;
+    const away = (e: MouseEvent) => {
+      if (wrap.current && !wrap.current.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener('mousedown', away);
+    return () => document.removeEventListener('mousedown', away);
+  }, [open]);
+  const choose = (v: string | null) => {
+    onChange(v);
+    setOpen(false);
+    button.current?.focus();
+  };
+  return (
+    <div className="cfa-filter" ref={wrap}>
+      <button
+        ref={button}
+        type="button"
+        className="cfa-filter-button"
+        aria-label={value ? `${label}: ${value}` : label}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-controls={open ? menuId : undefined}
+        data-active={value ? 'true' : undefined}
+        onClick={() => setOpen((o) => !o)}
+      >
+        <IconFilter size={14} aria-hidden="true" />
+      </button>
+      {open && (
+        <div
+          id={menuId}
+          role="menu"
+          aria-label={label}
+          className="cfa-filter-menu"
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              e.preventDefault();
+              setOpen(false);
+              button.current?.focus();
+            }
+          }}
+        >
+          {[null, ...options].map((option) => (
+            <button key={option ?? ''} type="button" role="menuitemradio" aria-checked={value === option} onClick={() => choose(option)}>
+              <span>{option ?? 'All'}</span>
+              {value === option && <IconCheck size={13} aria-hidden="true" />}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export interface AppsRow {
   key: string;
   name: string;
@@ -183,9 +247,10 @@ export function FunctionUnavailable() {
         [`${APPS_ROOT}/custom`, 'Custom'],
       ]}
     >
-      <AppsSection title="Function unavailable" description="This function does not exist, or it is not one of yours.">
+      {/* H80 item 8 (match the demo): only the way back; the header already says "Function unavailable". */}
+      <section className="cfa-section">
         <Link to={`${APPS_ROOT}/custom/functions`}>Back to logic functions</Link>
-      </AppsSection>
+      </section>
     </AppsShell>
   );
 }

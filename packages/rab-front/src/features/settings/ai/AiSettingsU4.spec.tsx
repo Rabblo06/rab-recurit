@@ -31,6 +31,7 @@ beforeEach(() => {
     'get /ai/settings/skills': skillsFixture(),
     'get /ai/settings/instructions': { content: null, contentLength: 0, contentSha256: null, updatedAt: null, limits: { maxChars: 2000, reasonMinChars: 3, reasonMaxChars: 500 } },
     'get /ai/settings/models': { models: [], tiers: [], setup: null },
+    'get /apps/custom': { logicFunctions: { available: true, count: 0, items: [] }, roles: { available: false, count: 0, items: [] }, defaultRoles: { available: false, count: 0 } },
   };
   install();
 });
@@ -279,6 +280,20 @@ describe('Apps: New tool entry on Tools', () => {
     install();
     renderSettings('/settings/ai?tab=tools');
     await screen.findByRole('table', { name: 'Assistant tools' });
+    expect(screen.queryByRole('link', { name: 'New tool' })).toBeNull();
+  });
+  // §11a / H82: the organisation's logic-functions switch is off (or the person lacks Workspace AI access): the server
+  // answers available: false, or refuses. Either way New tool is not offered.
+  it.each([
+    ['the switch is off', { logicFunctions: { available: false, count: 0, items: [] }, roles: { available: false, count: 0, items: [] }, defaultRoles: { available: false, count: 0 } }],
+    ['the server refuses', { httpStatus: 404, statusCode: 404, code: 'NOT_FOUND', message: 'Not found.' }],
+    ['the answer has an unexpected shape', { logicFunctions: { available: 'yes' } }],
+  ])('ABUSE: is not shown when %s, even holding read tools', async (_case, answer) => {
+    routes['get /apps/custom'] = answer;
+    install();
+    renderSettings('/settings/ai?tab=tools');
+    await screen.findByRole('table', { name: 'Assistant tools' });
+    await waitFor(() => expect(calls.some((c) => c.url === '/apps/custom')).toBe(true));
     expect(screen.queryByRole('link', { name: 'New tool' })).toBeNull();
   });
   // apps-qa (b)1: `btn btn-primary` had no CSS rule anywhere, so New Tool rendered as a browser-default blue link.

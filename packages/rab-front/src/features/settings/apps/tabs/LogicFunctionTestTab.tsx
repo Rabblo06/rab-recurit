@@ -25,7 +25,7 @@ export function LogicFunctionTestTab({
   output: string;
 }) {
   return (
-    <AppsSection title="Test your function" description="Enter a JSON object, then press “Run Function”. The test uses your own permissions and never saves the function.">
+    <AppsSection title="Test your function" description="Enter a JSON object, then press “Run Function”.">
       <div className="lf-samples">
         <span>Fill with sample input from</span>
         {(enabledTriggers.length ? enabledTriggers : [['manual', 'Function', ''] as const]).map(([key, label]) => (

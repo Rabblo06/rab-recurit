@@ -266,6 +266,11 @@ export interface AppsInventoryItem {
   description: string | null;
   /** Client route to open, or null for a read-only row (no pointer, no chevron, no keyboard activation). */
   href: string | null;
+  /**
+   * Permission flags only (H80 item 5, the Access column): whether the CALLER holds this flag right now, from the same
+   * effective-permission set the request is authorised from. A display hint, never authority: every route still checks.
+   */
+  allowed?: boolean;
 }
 
 export interface AppsStandardResource {

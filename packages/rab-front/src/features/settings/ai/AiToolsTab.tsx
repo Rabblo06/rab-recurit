@@ -50,6 +50,7 @@ export default function AiToolsTab() {
   const [filter, setFilter] = useState('');
   const searchId = useId();
   const tools = useQuery({ queryKey: aiKeys.settingsArea(scope, 'tools'), queryFn: aiSettingsApi.tools, retry: false });
+  const builder = useQuery({ queryKey: aiKeys.settingsArea(scope, 'logic-functions-available'), queryFn: aiSettingsApi.logicFunctionsAvailable, retry: false });
   const selected = params.get('tool');
   const list = tools.data?.tools ?? [];
   const shown = useMemo(() => {
@@ -69,9 +70,11 @@ export default function AiToolsTab() {
   const detail = selected ? list.find((t) => t.name === selected) : undefined;
   if (selected && detail) return <AiToolDetail tool={detail} onBack={() => open(null)} />;
 
-  // New tool opens the Apps function editor in Guided mode (a personal, owner-only function). Shown when the user holds
-  // at least one read tool's flag; the server re-checks everything on save and on every run.
-  const canBuild = list.some((t) => t.kind === 'read' && t.held);
+  // New tool opens the Apps function editor in Guided mode (a personal, owner-only function). Shown only when the server
+  // says logic functions are available to this person (§11a / H82: Workspace AI access AND the organisation's admin switch
+  // on; hidden while unknown or on any error) and the user holds at least one read tool's flag. The server re-checks
+  // everything on save and on every run.
+  const canBuild = builder.data === true && list.some((t) => t.kind === 'read' && t.held);
   return (
     <>
       {canBuild && (

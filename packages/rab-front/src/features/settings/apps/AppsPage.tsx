@@ -20,10 +20,11 @@ import {
 } from '@tabler/icons-react';
 
 import { getApiErrorCode } from '../../../shared/lib/apiError';
-import { AppsSearch, AppsSection, AppsShell, AppsTable, FunctionUnavailable, matches, type AppsRow } from './components/AppsChrome';
+import { AppsFilter, AppsSearch, AppsSection, AppsShell, AppsTable, FunctionUnavailable, matches, type AppsRow } from './components/AppsChrome';
 import { APPS_ROOT } from './constants/appsConstants';
+import { permissionFlagText } from './constants/permissionFlagText';
 import { appsApi, appsKeys } from './appsApi';
-import type { AppsStandardResource, AppsStandardResourceKey, LogicFunctionSummaryView, LogicFunctionTriggerKey } from './types/appsTypes';
+import type { AppsInventoryItem, AppsStandardResource, AppsStandardResourceKey, LogicFunctionSummaryView, LogicFunctionTriggerKey } from './types/appsTypes';
 import LogicFunctionEditor from './LogicFunctionEditor';
 import './apps.css';
 
@@ -46,6 +47,26 @@ const STANDARD: Record<AppsStandardResourceKey, { slug: string; title: string; I
   aiTools: { slug: 'tools', title: 'Tools', Icon: IconTool, info: 'Built-in actions for the assistant' },
   permissionFlags: { slug: 'permissions', title: 'Permission flags', Icon: IconFlag, info: 'Access to specific features' },
 };
+/**
+ * Owner H80 items 4 and 5 (match the demo): Views lists Name / Object / Fields and Permission flags Name / Description /
+ * Access, each with a filter on its middle or last column. Every other Standard list stays Name / Description.
+ */
+const STANDARD_TABLE: Partial<Record<AppsStandardResourceKey, { headers: string[]; filter: { label: string; column: number }; values: (i: AppsInventoryItem) => { name: string; values: string[] } }>> = {
+  views: {
+    headers: ['Name', 'Object', 'Fields'],
+    filter: { label: 'Filter by object', column: 0 },
+    values: (i) => ({ name: i.label, values: [i.description ?? '', ''] }),
+  },
+  permissionFlags: {
+    headers: ['Name', 'Description', 'Access'],
+    filter: { label: 'Filter by access', column: 1 },
+    values: (i) => {
+      const text = permissionFlagText(i.key, i.description);
+      return { name: text.name, values: [text.description, i.allowed === true ? 'Allowed' : i.allowed === false ? 'Not allowed' : ''] };
+    },
+  },
+};
+
 const SECTIONS: Array<[AppsStandardResource['section'], string, string]> = [
   ['interface', 'Interface', 'How records are shown and navigated.'],
   ['automationAndAi', 'Automation and AI', 'Skills and tools available to your role.'],
@@ -134,6 +155,8 @@ interface Resource {
   headers: string[];
   kind: string;
   create?: [string, string];
+  /** A filter on one value column (index into `values`), as in the demo's funnel beside the search. */
+  filter?: { label: string; column: number };
   /** Why the server lists nothing here (Standard only, from `unavailableReason`). */
   unavailable?: string;
 }
@@ -149,6 +172,7 @@ function standardResources(view: { resources: AppsStandardResource[] }): Array<[
       .filter((r) => r.section === section)
       .map((r) => {
         const meta = STANDARD[r.key];
+        const table = STANDARD_TABLE[r.key];
         return {
           slug: meta.slug,
           title: meta.title,
@@ -156,9 +180,13 @@ function standardResources(view: { resources: AppsStandardResource[] }): Array<[
           colour: SECTION_COLOUR[section],
           info: meta.info,
           count: r.count,
-          headers: ['Name', 'Description'],
-          kind: 'pairs',
-          rows: r.items.map((i) => ({ key: i.key, name: i.label, Icon: meta.Icon, values: [i.description ?? ''], to: internal(i.href) })),
+          headers: table?.headers ?? ['Name', 'Description'],
+          kind: table ? 'details' : 'pairs',
+          filter: table?.filter,
+          rows: r.items.map((i) => {
+            const shown = table ? table.values(i) : { name: i.label, values: [i.description ?? ''] };
+            return { key: i.key, name: shown.name, Icon: meta.Icon, values: shown.values, to: internal(i.href) };
+          }),
           unavailable: unavailableText(r.unavailableReason),
         };
       }),
@@ -261,11 +289,17 @@ function Overview({ app }: { app: (typeof APPS)[number] }) {
 
 function ResourceList({ app, resource }: { app: (typeof APPS)[number]; resource: Resource }) {
   const [query, setQuery] = useState('');
+  const [picked, setPicked] = useState<string | null>(null);
   const links: Array<[string, string]> = [
     [APPS_ROOT, 'Apps'],
     [`${APPS_ROOT}/${app.id}`, app.name],
   ];
-  const shown = resource.rows.filter((r) => matches([r.name, ...r.values.filter((v): v is string => typeof v === 'string')].join(' '), query));
+  const filter = resource.filter;
+  const columnOf = (r: AppsRow) => (filter && typeof r.values[filter.column] === 'string' ? (r.values[filter.column] as string) : '');
+  const options = filter ? [...new Set(resource.rows.map(columnOf).filter(Boolean))].sort() : [];
+  const shown = resource.rows.filter(
+    (r) => matches([r.name, ...r.values.filter((v): v is string => typeof v === 'string')].join(' '), query) && (picked === null || columnOf(r) === picked),
+  );
   return (
     <AppsShell
       title={resource.title}
@@ -283,6 +317,7 @@ function ResourceList({ app, resource }: { app: (typeof APPS)[number]; resource:
       <AppsSection title={resource.title} description={resource.info}>
         <div className="cfa-searchline">
           <AppsSearch label={`Search ${resource.title.toLowerCase()}…`} value={query} onChange={setQuery} />
+          {filter && <AppsFilter label={filter.label} options={options} value={picked} onChange={setPicked} />}
         </div>
         <AppsTable rows={shown} headers={resource.headers} kind={resource.kind} caption={resource.title} />
         {!shown.length && (

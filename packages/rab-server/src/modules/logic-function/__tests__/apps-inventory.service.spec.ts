@@ -11,7 +11,7 @@ import { AppsInventoryService } from '../services/apps-inventory.service';
  */
 const CTX: AuthContext = { organisationId: 'org-a', workspaceId: 'ws-a', userId: 'user-a', role: '', sessionId: 'sid-a' };
 
-function setup(opts: { roleView?: boolean; ai?: boolean; functions?: boolean } = {}) {
+function setup(opts: { roleView?: boolean; ai?: boolean; functions?: boolean; held?: string[]; orgAdminScope?: boolean } = {}) {
   const roles = [
     { id: 'r-sys', key: 'manager', name: 'Manager', description: null, isSystem: true, assignableToAgents: false, workspaceId: null },
     { id: 'r-custom', key: 'custom_rota', name: 'Rota lead', description: 'Rotas', isSystem: false, assignableToAgents: false, workspaceId: 'ws-a' },
@@ -24,10 +24,16 @@ function setup(opts: { roleView?: boolean; ai?: boolean; functions?: boolean } =
       if (sql.includes('user_role')) return [{ role_id: 'r-custom', count: '3' }];
       return [];
     }),
-    find: jest.fn(async (entity: unknown) => (entity === Role ? roles : entity === Permission ? [{ key: 'ai.use', description: 'Use AI' }] : [])),
+    find: jest.fn(async (entity: unknown) =>
+      entity === Role ? roles : entity === Permission ? [{ key: 'ai.use', description: 'Use AI' }, { key: 'manager.manage', description: null }, { key: 'payroll.approve', description: null }] : [],
+    ),
   };
   const tenantContext = { runInTenantContext: jest.fn((_ctx: AuthContext, fn: (m: unknown) => unknown) => fn(manager)) };
-  const permissions = { userHasPermissionTx: jest.fn(async () => opts.roleView ?? true) };
+  const permissions = {
+    userHasPermissionTx: jest.fn(async () => opts.roleView ?? true),
+    effectivePermissionsTx: jest.fn(async () => new Set(opts.held ?? ['ai.use', 'manager.manage'])),
+    orgAdminScopeAllowedTx: jest.fn(async () => opts.orgAdminScope ?? false),
+  };
   const aiAccess = { assertAvailable: jest.fn(async () => (opts.ai === false ? Promise.reject(new NotFoundException()) : undefined)) };
   const aiSkills = { listForChat: jest.fn(async () => [{ name: 'shift-filling', label: 'Shift filling', description: 'Fill shifts' }]) };
   const aiTools = { permittedCatalogue: jest.fn(async () => [{ name: 'list_shifts', label: 'List shifts', summary: 'Shifts in a range' }]) };
@@ -42,7 +48,7 @@ function setup(opts: { roleView?: boolean; ai?: boolean; functions?: boolean } =
     logicFunctions as never,
     logicFunctionAccess as never,
   );
-  return { service, manager, tenantContext, aiAccess, aiSkills, aiTools, logicFunctions };
+  return { service, manager, tenantContext, permissions, aiAccess, aiSkills, aiTools, logicFunctions };
 }
 
 describe('AppsInventoryService: standard', () => {
@@ -75,8 +81,25 @@ describe('AppsInventoryService: standard', () => {
   });
 
   it('permission flags need role.view', async () => {
-    expect((await setup().service.standard(CTX)).resources.find((r) => r.key === 'permissionFlags')).toMatchObject({ count: 1, items: [{ key: 'ai.use' }] });
+    expect((await setup().service.standard(CTX)).resources.find((r) => r.key === 'permissionFlags')).toMatchObject({ count: 3, items: [{ key: 'ai.use' }, { key: 'manager.manage' }, { key: 'payroll.approve' }] });
     expect((await setup({ roleView: false }).service.standard(CTX)).resources.find((r) => r.key === 'permissionFlags')).toMatchObject({ count: 0, unavailableReason: 'not_permitted' });
+  });
+
+  it('H80 item 5: each flag says whether the caller holds it, from the effective set; manager.manage only with its effective scope', async () => {
+    const flags = (await setup().service.standard(CTX)).resources.find((r) => r.key === 'permissionFlags')!;
+    expect(flags.items.map((i) => [i.key, i.allowed])).toEqual([
+      ['ai.use', true],
+      ['manager.manage', false],
+      ['payroll.approve', false],
+    ]);
+    const scoped = (await setup({ orgAdminScope: true }).service.standard(CTX)).resources.find((r) => r.key === 'permissionFlags')!;
+    expect(scoped.items.find((i) => i.key === 'manager.manage')?.allowed).toBe(true);
+  });
+
+  it('ABUSE: without role.view no flag and no effective set is read', async () => {
+    const refused = setup({ roleView: false });
+    await refused.service.standard(CTX);
+    expect(refused.permissions.effectivePermissionsTx).not.toHaveBeenCalled();
   });
 
   it('no organisation or workspace, or an Admin Inspect session: 404', async () => {
@@ -119,6 +142,7 @@ describe('AppsInventoryService: custom', () => {
 
   it('overview totals are sums of the visible counts only', async () => {
     const view = await setup().service.overview(CTX);
-    expect(view).toEqual({ standard: { count: 1 + 1 + 1 + 1 }, custom: { count: 2 } });
+    // navigation 1 + skills 1 + tools 1 + permission flags 3
+    expect(view).toEqual({ standard: { count: 1 + 1 + 1 + 3 }, custom: { count: 2 } });
   });
 });
