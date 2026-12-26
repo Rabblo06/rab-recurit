@@ -15869,7 +15869,10 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **Not in this PR:** the revoke call sites (auth/** and platform-admin/**: refresh-token, security-version,
   mfa-management, password-session-revocation, admin-users, platform-admin, privileged-grant-session-reset) and the
   `AuthModule` provider wiring, deferred by main until #499 merges (listed with file:line in the A11 plan). Until then the
-  service is not called and behaviour is exactly the heartbeat's.
+  service is not called and behaviour is exactly the heartbeat's. Main's rule for the follow-up: no new SQL. The
+  organisation id (and user ids) come from the caller where it already has them; where it does not
+  (`revokeAllForOrganisation`, `bumpRole`, `bumpOrganisation`, and any revoke or bump call made without the id to hand)
+  the close stays heartbeat-only (within 30 s), and the follow-up's entry names each such site.
 - **Tests:** `realtime-kill.spec.ts` (frame shape, UUID-only targets, every selector decision, fail-closed cases, the type
   not forwardable); `realtime-kill.service.spec.ts` (nothing before the outermost commit, nothing after a rollback, at once
   with no transaction, failure / not-ready / timeout never reach the caller and log names only, disabled no-op, bounds);
