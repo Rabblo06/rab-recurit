@@ -494,7 +494,7 @@ describeIfDb('password sign-in limiter — Twenty\'s buckets: per (email, IP), p
     const emailKey = (email: string) => (limiter as unknown as { emailKey(e: string): Promise<string> }).emailKey(email);
     for (const [a, b] of pairs) {
       // The lookup's own comparison, on the same normalised strings AuthService.login passes to it.
-      const [{ same }] = await owner.query('SELECT $1::citext = $2::citext AS same', [limiterEmailIdentifier(a), limiterEmailIdentifier(b)]);
+      const [{ same }] = await owner.query('SELECT $1::public.citext = $2::public.citext AS same', [limiterEmailIdentifier(a), limiterEmailIdentifier(b)]);
       expect({ a, b, keysEqual: (await emailKey(a)) === (await emailKey(b)) }).toEqual({ a, b, keysEqual: same });
     }
   });
