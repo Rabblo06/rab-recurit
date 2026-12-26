@@ -136,6 +136,43 @@ describe('AdminProxyGate', () => {
     expect(screen.getByRole('button', { name: 'Sign out' })).toBeEnabled();
   });
 
+  it('Sign out, logout 401 (another tab already signed out, or the session expired): treated as signed out', async () => {
+    post.mockRejectedValue({
+      response: { status: 401, data: { message: 'Missing credentials' } },
+    });
+    const { location } = mount();
+    act(() => notifyIfAdminProxyRequired(proxy403));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+
+    await waitFor(() =>
+      expect(location.replace).toHaveBeenCalledWith('/login'),
+    );
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    expect(markUnauthenticated).toHaveBeenCalledTimes(1);
+    expect(broadcastLogout).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['a network failure', new Error('Network Error')],
+    ['a 5xx', { response: { status: 502, data: {} } }],
+  ])(
+    'Sign out, %s: local state cleared, the message stays, no reload',
+    async (_name, failure) => {
+      post.mockRejectedValue(failure);
+      const { location } = mount();
+      act(() => notifyIfAdminProxyRequired(proxy403));
+
+      fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+
+      expect(await screen.findByRole('status')).toHaveTextContent(
+        "We couldn't finish signing you out here.",
+      );
+      expect(location.replace).not.toHaveBeenCalled();
+      expect(markUnauthenticated).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it('the watcher reports a proxy 403 from a real client and still rejects to the caller', async () => {
     const client = axios.create({
       adapter: async (config) => {

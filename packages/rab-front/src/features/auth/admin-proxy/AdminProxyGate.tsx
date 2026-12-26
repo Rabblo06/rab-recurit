@@ -7,6 +7,7 @@ import {
   withAuthLock,
 } from '../../../shared/api';
 import { markUnauthenticated } from '../../../shared/lib/auth-session';
+import { getApiErrorStatus } from '../../../shared/lib/apiError';
 import { EmptyState } from '../../../shared/components/LoadingState';
 import {
   installAdminProxyWatcher,
@@ -31,9 +32,10 @@ const browserLocation: ProxyGateLocation = {
  * Sign out button. No data is shown, nothing is retried. The session itself stands (the server keeps it), so leaving
  * means signing out.
  *
- * Sign out relies on tw-be #509 exempting `POST /auth/logout` from the proxy check. If the logout is still refused
- * (or fails for any reason), local state is cleared anyway and the message stays, with a line saying the sign-out
- * could not finish here. There is no reload, so nothing can loop.
+ * Sign out relies on tw-be #509 exempting `POST /auth/logout` from the proxy check (merge order). A 204, or a 401
+ * (no session left to end), is signed out: local state cleared, then `/login`. Any other failure (the logout refused,
+ * a network error, a 5xx) clears local state too, and the message stays with a line saying the sign-out could not
+ * finish here. There is no reload on that path, so nothing can loop.
  */
 export default function AdminProxyGate({
   children,
@@ -55,8 +57,9 @@ export default function AdminProxyGate({
     try {
       await withAuthLock(() => api.post('/auth/logout'));
       loggedOut = true;
-    } catch {
-      // Handled below: local state is cleared either way.
+    } catch (error) {
+      // A 401 means there is no session left to end (another tab signed out, or it expired): signed out.
+      loggedOut = getApiErrorStatus(error) === 401;
     }
     markUnauthenticated();
     broadcastLogout();

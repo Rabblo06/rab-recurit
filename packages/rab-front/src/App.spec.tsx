@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -8,6 +8,7 @@ import { api, bootstrapSession, resolveIdentityViaCookie } from './shared/api';
 import { applyIdentityFromServer, getUserId, markUnauthenticated } from './shared/lib/auth-session';
 import Login from './features/auth/Login';
 import LogoutDialog from './features/settings/LogoutDialog';
+import { notifyIfAdminProxyRequired } from './features/auth/admin-proxy/admin-proxy';
 
 jest.mock('./shared/api', () => ({
   api: { get: jest.fn(), post: jest.fn() },
@@ -40,6 +41,9 @@ jest.mock('./shared/api', () => ({
   getLastMeSnapshot: jest.fn().mockReturnValue(null),
   // Audit F5: only a confirmed rejection logs out; these tests model a plain "no session".
   getLastIdentityFailure: jest.fn().mockReturnValue('rejected'),
+  // §7.7: the admin-proxy gate's watcher asks this (same rule as shared/api).
+  isAdminProxyRequired: (error: { response?: { status?: number; data?: { code?: unknown } } } | null) =>
+    error?.response?.status === 403 && error.response.data?.code === 'ADMIN_IDENTITY_ASSERTION_REQUIRED',
 }));
 
 const mockApi = api as unknown as { get: jest.Mock; post: jest.Mock };
@@ -88,6 +92,14 @@ describe('App', () => {
     expect(read('shell/consolePages.ts')).not.toMatch(/UserProfile/);
     expect(read('shell/Layout.tsx')).not.toMatch(/trigger-send-email|isUserProfile/);
     expect(read('App.tsx')).toMatch(/purgeLegacyNotes\(\)/);
+  });
+
+  it('§7.7: the admin-proxy gate is mounted app-wide: a proxy 403 replaces the whole app with its message', async () => {
+    render(<App />);
+    expect(await screen.findByText('Welcome to your workspace')).toBeInTheDocument();
+    act(() => notifyIfAdminProxyRequired({ response: { status: 403, data: { code: 'ADMIN_IDENTITY_ASSERTION_REQUIRED' } } }));
+    expect(screen.getByText('Open the admin console through your access gateway')).toBeInTheDocument();
+    expect(screen.queryByText('Welcome to your workspace')).not.toBeInTheDocument();
   });
 
   it('redirects an unauthenticated visitor to the login form', async () => {
