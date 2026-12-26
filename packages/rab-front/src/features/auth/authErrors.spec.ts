@@ -46,6 +46,21 @@ describe('authentication error and return routing', () => {
     });
     expect(retryAfterSeconds('Fri, 18 Sep 2026 12:04:00 GMT', Date.parse('2026-09-18T12:00:00Z'))).toBe(240);
   });
+  it('tw-be C1: every sign-in limit (email + IP, email, IP) gets the same answer, with the server Retry-After', () => {
+    const body = { code: 'LOGIN_RATE_LIMITED', message: 'Too many sign-in attempts. Please try again in 15 minutes.', retryAfter: 900 };
+    const byHeader = loginError({ response: { status: 429, headers: { 'retry-after': '900' }, data: body } });
+    const byBody = loginError({ response: { status: 429, headers: {}, data: body } });
+    expect(byHeader).toEqual({ message: 'Too many sign-in attempts. Please try again in 15 minutes.', cooldown: 900 });
+    expect(byBody).toEqual(byHeader);
+    expect(byHeader.message).not.toBe(INVALID_CREDENTIALS_MESSAGE);
+  });
+  it('tw-be C1: the limiter being unavailable (503, fail closed) is a short wait, never a sign-in or a credentials message', () => {
+    expect(loginError({ response: { status: 503, headers: { 'retry-after': '5' }, data: { code: 'RATE_LIMIT_UNAVAILABLE' } } })).toEqual({
+      message: 'Sign-in is busy right now. Please try again in a few seconds.', cooldown: 5,
+    });
+    // Any other 503 keeps the generic copy, without a cooldown.
+    expect(loginError({ response: { status: 503, data: {} } })).toEqual({ message: 'Unable to sign in right now. Please try again.', cooldown: 0 });
+  });
   it('only returns fixed internal application destinations', () => {
     expect(loginDestination('manager_web')).toBe('/login');
     expect(loginDestination('staff_app')).toBe('rab://login');
