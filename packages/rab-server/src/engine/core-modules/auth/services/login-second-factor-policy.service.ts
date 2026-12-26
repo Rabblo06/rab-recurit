@@ -49,11 +49,11 @@ const MOBILE_TARGETS: ReadonlySet<ApplicationTarget> = new Set(['staff_app', 've
  *    web requirement on mobile, so choosing a mobile target never lets them skip anything.
  *
  * Admin sign-in like Twenty, PR 4 (Twenty `isTwoFactorAuthenticationEnforced`, two-factor-authentication.service.ts:86-108):
- * the organisation's own "Require two-factor" switch (`OrganisationTwoFactorRequirementStore`, SQL draft TW-2) is a
- * fifth enforcement class, `organisation_setting`. It is OR-ed with the four AUTH_MFA_ENFORCE_* env flags, which stay
- * (all default off) until their retirement PR (rows 2 and 3, H43). Until the TW-2 migration lands, the pending store
- * reads false for every organisation, so the behaviour is unchanged. The mobile-workforce exemption below applies to
- * it exactly as to the env flags (until H67 O2), and like them it can only ask for `enroll`, never skip `verify`.
+ * the organisation's own "Require two-factor" switch (`OrganisationTwoFactorRequirementStore`, TW-2,
+ * `core.organisation.require_two_factor`) is a fifth enforcement class, `organisation_setting`. It is OR-ed with the four
+ * AUTH_MFA_ENFORCE_* env flags, which stay (all default off) until their retirement PR (rows 2 and 3, H43). Before the
+ * TW-2 migration the pending store would read false for every organisation. Owner H67 (1a): the switch covers everyone, so the mobile-workforce exemption does
+ * NOT apply to it (only to the env flags). Like them it can only ask for `enroll`, never skip `verify`.
  *
  * Consulted at exactly one point: `AuthService.completeLogin`, after every access gate and before any session,
  * login_history success row, audit event or provider link exists. A non-'none' answer turns the sign-in into a
@@ -72,7 +72,13 @@ export class LoginSecondFactorPolicyService {
     // Facts first (step 1): an enrolled account is challenged everywhere, before any exemption is even considered.
     const facts = await this.loadFacts(subject);
     if (facts.totpEnabled) return 'verify';
-    // The mobile-workforce exemption can only suppress forced ENROLMENT, never verification of an enrolled factor.
+    // Owner H67 (1a), 26 Dec 2026, like Twenty: the organisation's "Require two-factor" switch covers EVERYONE in it,
+    // on every app, staff and Venue Managers on the phones included. No exemption code: phone roles are only reached
+    // once Android #501 and iPhone #505 can set up two-factor in the app (the merge order does that), and an older phone
+    // build is refused with CLIENT_UPDATE_REQUIRED by the PR 4a capability gate, never stranded.
+    if (facts.organisationRequiresTwoFactor) return 'enroll';
+    // The mobile-workforce exemption applies to the retiring AUTH_MFA_ENFORCE_* env flags only, and can only suppress
+    // forced ENROLMENT, never verification of an enrolled factor.
     if (
       MOBILE_TARGETS.has(subject.applicationTarget) &&
       this.env.get('AUTH_MFA_MOBILE_POLICY') !== 'require' &&
@@ -80,7 +86,7 @@ export class LoginSecondFactorPolicyService {
     ) {
       return 'none';
     }
-    return facts.organisationRequiresTwoFactor || this.enforcedClasses(subject, facts.isInitialManager).length > 0 ? 'enroll' : 'none';
+    return this.enforcedClasses(subject, facts.isInitialManager).length > 0 ? 'enroll' : 'none';
   }
 
   /** The enforced classes an identity falls into right now (used for the requirement and for the settings page). */

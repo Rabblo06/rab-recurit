@@ -167,22 +167,36 @@ export class MfaManagementService {
     return { recoveryCodes: codes };
   }
 
-  async disable(ctx: AuthContext, proof: OptionalPasswordProof): Promise<void> {
+  /**
+   * Turns the caller's own factor off. Owner H67 (2a), 26 Dec 2026, like Twenty: allowed even while the organisation
+   * requires two-factor (Twenty lets an enforced member remove their own method). Then the server signs the person out
+   * EVERYWHERE, this session included, so the next sign-in is the forced set-up (`requirement: 'enroll'`); the answer
+   * says so (`signedOut: true`). Not required: other sessions end, this one stays (unchanged). The requirement is read
+   * inside the same transaction as the disable, so a switch flipped concurrently is seen (fail closed: a read error
+   * aborts the disable).
+   */
+  async disable(ctx: AuthContext, proof: OptionalPasswordProof): Promise<{ signedOut: boolean }> {
     this.refuseInspection(ctx);
-    // Policy first (no code is burned for a request that can never succeed).
-    if (await this.isEnforced(ctx)) throw new ForbiddenException({ code: 'MFA_REQUIRED_BY_POLICY', message: 'Two-factor authentication is required for your account and can’t be turned off.' });
     const { method } = await this.stepUp.assertIdentityProof(ctx, proof, { requireFactor: true, allowRecoveryCode: true });
     if (method === null) throw new ConflictException({ code: 'MFA_NOT_ENABLED', message: 'Two-factor authentication is already off.' });
+    const enforced = await this.isEnforced(ctx);
     const notice = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       if (!(await this.factors.disable(manager, ctx.userId))) throw new ConflictException({ code: 'MFA_NOT_ENABLED', message: 'Two-factor authentication is already off.' });
       // PR 4 (TW-5 §5.4): a one-time code issued for this account dies with the factor it was meant to replace.
       await this.issuedCodes.revokeAllForUser(manager, ctx.userId);
-      await this.audit.record(manager, ctx, AuditAction.MFA_DISABLED, { targetUserId: ctx.userId, metadata: { provedWith: method } });
-      await this.endOtherSessions(manager, ctx, 'mfa_disabled');
+      await this.audit.record(manager, ctx, AuditAction.MFA_DISABLED, { targetUserId: ctx.userId, metadata: { provedWith: method, signedOutEverywhere: enforced } });
+      if (enforced) {
+        // H67 (2a): every session, the current one included; each revoke deletes its session-cache key after commit.
+        await this.refreshTokens.revokeAllForUser(manager, ctx.userId, 'mfa_disabled_while_required');
+        await this.securityVersion.bumpUser(manager, ctx.userId);
+      } else {
+        await this.endOtherSessions(manager, ctx, 'mfa_disabled');
+      }
       return this.notices.enqueue(manager, ctx.organisationId!, ctx.userId, 'disabled');
     });
     this.notices.publish(notice);
     await this.stepUp.clearGrant(ctx.sessionId);
+    return { signedOut: enforced };
   }
 
   async adminReset(actorCtx: AuthContext, targetUserId: string, input: AdminMfaResetInput): Promise<{ reset: true; revokedSessions: number }> {

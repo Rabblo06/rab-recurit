@@ -48,7 +48,7 @@ import { OrganisationSuspendedGuard } from './guards/organisation-suspended.guar
 
 import { IssuedRecoveryCodeService } from './two-factor/issued-recovery-code.service';
 import { OrganisationTwoFactorRequirementService } from './two-factor/organisation-two-factor-requirement.service';
-import { IssuedRecoveryCodeStore, OrganisationTwoFactorRequirementStore, PendingIssuedRecoveryCodeStore, PendingOrganisationTwoFactorRequirementStore } from './two-factor/two-factor-stores';
+import { IssuedRecoveryCodeStore, OrganisationTwoFactorRequirementStore, SqlIssuedRecoveryCodeStore, SqlOrganisationTwoFactorRequirementStore } from './two-factor/two-factor-stores';
 
 @Module({
   // No default secret/options here — AccessTokenService passes its purpose key
@@ -97,10 +97,10 @@ import { IssuedRecoveryCodeStore, OrganisationTwoFactorRequirementStore, Pending
     // Account security step 1
     MfaSecurityNoticeService,
     OidcReauthService,
-    // Admin sign-in like Twenty, PR 4. The PENDING stores stay wired until the TW-2/TW-3/TW-5 migrations (owner, H68):
-    // the switch reads "not required", no issued code exists, and every write answers 503.
-    { provide: OrganisationTwoFactorRequirementStore, useClass: PendingOrganisationTwoFactorRequirementStore },
-    { provide: IssuedRecoveryCodeStore, useClass: PendingIssuedRecoveryCodeStore },
+    // Admin sign-in like Twenty, PR 4 (owner H68): the SQL stores over the TW-2 column and the TW-5 table
+    // (OrganisationRequireTwoFactor1786724620000, MfaIssuedRecoveryCode1786724630000).
+    { provide: OrganisationTwoFactorRequirementStore, useClass: SqlOrganisationTwoFactorRequirementStore },
+    { provide: IssuedRecoveryCodeStore, useClass: SqlIssuedRecoveryCodeStore },
     OrganisationTwoFactorRequirementService,
     IssuedRecoveryCodeService,
   ],

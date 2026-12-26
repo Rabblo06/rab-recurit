@@ -123,7 +123,7 @@ describe('LoginSecondFactorPolicyService (wave 4)', () => {
       expect(await pendingStore.read()).toBe(false);
     });
 
-    it("switch on → an un-enrolled web member gets 'enroll' and is enforced (cannot turn MFA off)", async () => {
+    it("switch on → an un-enrolled web member gets 'enroll' and is enforced (turning MFA off then signs out everywhere, H67 2a)", async () => {
       for (const roles of [['manager'], ['ceo'], ['org_admin'], ['custom_ops'], ['staff']]) {
         const policy = policyWith({}, none, switchStore(true));
         expect(await policy.requirementFor(subject({ roles }))).toBe('enroll');
@@ -140,11 +140,19 @@ describe('LoginSecondFactorPolicyService (wave 4)', () => {
       expect(await policyWith({ AUTH_MFA_ENFORCE_OTHER_WEB_USERS: true }, none, switchStore(false)).requirementFor(subject())).toBe('enroll');
     });
 
-    it("the mobile-workforce exemption still suppresses only 'enroll' (H67 O2): staff on the staff app, switch on → 'none'", async () => {
-      expect(await policyWith({}, none, switchStore(true)).requirementFor(subject({ roles: ['staff'], applicationTarget: 'staff_app' }))).toBe('none');
-      expect(await policyWith({ AUTH_MFA_MOBILE_POLICY: 'require' }, none, switchStore(true)).requirementFor(subject({ roles: ['staff'], applicationTarget: 'staff_app' }))).toBe('enroll');
-      // A higher tier on a mobile target is never exempt.
-      expect(await policyWith({}, none, switchStore(true)).requirementFor(subject({ roles: ['manager'], applicationTarget: 'staff_app' }))).toBe('enroll');
+    it("H67 (1a): the switch covers EVERYONE — staff and Venue Managers on the phones are not exempt from it", async () => {
+      for (const [roles, applicationTarget] of [[['staff'], 'staff_app'], [['venue_manager'], 'venue_manager_app'], [['staff', 'venue_manager'], 'staff_app'], [['manager'], 'staff_app']] as const) {
+        for (const policyValue of ['exempt', 'require']) {
+          const policy = policyWith({ AUTH_MFA_MOBILE_POLICY: policyValue }, none, switchStore(true));
+          expect(await policy.requirementFor(subject({ roles: [...roles], applicationTarget }))).toBe('enroll');
+        }
+      }
+    });
+
+    it("the mobile-workforce exemption still applies to the retiring env flags only (switch off)", async () => {
+      const flag = { AUTH_MFA_ENFORCE_OTHER_WEB_USERS: true };
+      expect(await policyWith(flag, none, switchStore(false)).requirementFor(subject({ roles: ['staff'], applicationTarget: 'staff_app' }))).toBe('none');
+      expect(await policyWith(flag, none, switchStore(false)).requirementFor(subject({ roles: ['manager'], applicationTarget: 'staff_app' }))).toBe('enroll');
     });
 
     it('the switch is read for the subject organisation, in its own tenant context', async () => {

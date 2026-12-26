@@ -12,19 +12,23 @@ import { TenantContextService } from '../../engine/core-modules/tenant/tenant-co
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 import { createAdminDataSource } from './helpers/admin-datasource';
+import { codeAt, secretFromOtpauth } from './helpers/mfa-test-kit';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 
 /**
- * Admin sign-in like Twenty, PR 4 — the organisation's "Require two-factor" switch and issued recovery codes, on a real
- * PostgreSQL with RLS and the restricted runtime role (no mocks). Before the TW-2/TW-5 migrations (H68) the stores are
- * the pending ones, so a permitted write answers 503; every DENIAL below is final already and is what this file pins:
- *  - the CEO definition (`isOrganisationCeoTx`, new runtime SQL TW-7): a live CEO profile AND the role key `ceo`, in the
- *    bound organisation — an archived profile, a role-key mismatch and another organisation all answer false;
- *  - `PATCH /workspace/security/two-factor`: a Manager (holds settings.view, role.manage) gets 403 FORBIDDEN; an
- *    undeclared body field (organisationId) is 400; the CEO reaches the store (503 today);
- *  - `GET /workspace/security`: `twoFactorRequired` false everywhere today, `canChangeTwoFactorRequirement` CEO only;
- *  - `POST /members/:userId/two-factor/recovery-code`: a Manager with role.manage gets 403; a CEO targeting another
- *    organisation's member gets 404 (not 403); a member without a factor is 409 MFA_NOT_ENABLED; a body field is 400.
+ * Admin sign-in like Twenty, PR 4: the organisation's "Require two-factor" switch and issued recovery codes, on a real
+ * PostgreSQL with RLS and the restricted runtime role (no mocks), over the owner-approved migrations (H68):
+ * OrganisationRequireTwoFactor1786724620000 (TW-2) and MfaIssuedRecoveryCode1786724630000 (TW-5 revision 4).
+ *  - the CEO definition (`isOrganisationCeoTx`, runtime SQL TW-7);
+ *  - `PATCH /workspace/security/two-factor`: CEO only (a Manager gets 403, a body organisationId is 400), audited, and the
+ *    next sign-in of a member without a factor is the forced set-up; sessions already signed in keep working;
+ *  - H67 (1a): the switch covers a staff member on the staff app too (a build without `mfa-enrol` gets
+ *    CLIENT_UPDATE_REQUIRED, a current build the set-up challenge);
+ *  - the platform-admin route: an unknown organisation is 404;
+ *  - issued codes: CEO-only, own organisation (404 outside), one live code, single use, the redeem turns the factor off
+ *    and signs the member out elsewhere;
+ *  - the table itself (TW-5): no context = zero rows, another organisation's rows invisible, WITH CHECK, the issuer must
+ *    be the bound user, the composite key, the CHECKs, one live code, and no DELETE / TRUNCATE / out-of-list UPDATE.
  */
 const describeIfDb = integrationTestDatabaseReady() && Boolean(process.env.REDIS_URL) ? describe : describe.skip;
 
@@ -42,7 +46,39 @@ describeIfDb('PR 4: two-factor switch and issued recovery codes (integration)', 
   let memberB: TestIdentity;
   let ceoToken: string;
   let managerToken: string;
+  let runtime: DataSource;
   const http = () => request(app.getHttpServer());
+  const bearer = (token: string) => ({ Authorization: `Bearer ${token}` });
+
+  /** Enrols `who` through the real settings flow; returns its secret. */
+  async function enrol(who: TestIdentity): Promise<Buffer> {
+    const token = await factory.login(who);
+    const started = await http().post('/rest/v1/auth/mfa/enrolment').set(bearer(token)).send({ currentPassword: who.password });
+    expect(started.status).toBe(200);
+    const secret = secretFromOtpauth(started.body.otpauthUri);
+    const confirmed = await http().post('/rest/v1/auth/mfa/enrolment/confirm').set(bearer(token)).send({ code: codeAt(secret, -1) });
+    expect(confirmed.status).toBe(200);
+    return secret;
+  }
+
+  const passwordLogin = (who: TestIdentity, headers: Record<string, string> = {}) =>
+    http().post('/rest/v1/auth/login').set(headers).send({ email: who.email, password: who.password });
+
+  /** Runs `fn` as the runtime role in ONE transaction with the given GUCs bound (empty = none), always rolled back. */
+  async function asRuntime<T>(bind: { organisationId?: string; userId?: string }, fn: (q: (sql: string, params?: unknown[]) => Promise<any>) => Promise<T>): Promise<T> {
+    const runner = runtime.createQueryRunner();
+    await runner.connect();
+    await runner.startTransaction();
+    try {
+      await runner.query(`SELECT set_config('rab.organisation_id', $1, true), set_config('rab.user_id', $2, true)`, [bind.organisationId ?? '', bind.userId ?? '']);
+      return await fn((sql, params) => runner.query(sql, params));
+    } finally {
+      await runner.rollbackTransaction();
+      await runner.release();
+    }
+  }
+  const sqlState = (p: Promise<unknown>) => p.then(() => 'ok', (e: { code?: string; driverError?: { code?: string } }) => e.driverError?.code ?? e.code ?? 'error');
+  const HASH = (n: number) => n.toString(16).padStart(64, '0');
 
   const isCeo = (who: { userId: string }, organisationId: string) =>
     tenantContext.runInTenantContext({ organisationId, workspaceId: null, userId: who.userId, role: '' }, (m) => isOrganisationCeoTx(m, who.userId, organisationId));
@@ -54,6 +90,7 @@ describeIfDb('PR 4: two-factor switch and issued recovery codes (integration)', 
     admin = createAdminDataSource();
     await admin.initialize();
     tenantContext = moduleRef.get(TenantContextService);
+    runtime = moduleRef.get(DataSource);
     factory = new TestIdentityFactory({ app, dataSource: moduleRef.get(DataSource), adminDataSource: admin, tenantContext, passwordHashing: moduleRef.get(PasswordHashingService) });
     orgA = await factory.createOrganisation('pr4a');
     orgB = await factory.createOrganisation('pr4b');
@@ -112,21 +149,61 @@ describeIfDb('PR 4: two-factor switch and issued recovery codes (integration)', 
       expect(res.status).toBe(400);
     });
 
-    it('the CEO reaches the store: 503 TWO_FACTOR_SETTING_UNAVAILABLE until TW-2, and nothing is audited', async () => {
-      const res = await http().patch('/rest/v1/workspace/security/two-factor').set('Authorization', `Bearer ${ceoToken}`).send({ twoFactorRequired: true });
-      expect(res.status).toBe(503);
-      expect(res.body.code).toBe('TWO_FACTOR_SETTING_UNAVAILABLE');
-      const rows = await admin.query(`SELECT 1 FROM core.audit_log WHERE organisation_id = $1 AND action = 'organisation.two_factor_requirement_changed'`, [orgA.id]);
-      expect(rows).toHaveLength(0);
-    });
-
-    it('GET /workspace/security: twoFactorRequired false today; canChangeTwoFactorRequirement for the CEO only', async () => {
-      const asCeo = await http().get('/rest/v1/workspace/security').set('Authorization', `Bearer ${ceoToken}`);
-      const asManager = await http().get('/rest/v1/workspace/security').set('Authorization', `Bearer ${managerToken}`);
+    it('GET /workspace/security: canChangeTwoFactorRequirement for the CEO only', async () => {
+      const asCeo = await http().get('/rest/v1/workspace/security').set(bearer(ceoToken));
+      const asManager = await http().get('/rest/v1/workspace/security').set(bearer(managerToken));
       expect(asCeo.status).toBe(200);
       expect(asCeo.body).toMatchObject({ twoFactorRequired: false, canChangeTwoFactorRequirement: true });
       expect(asManager.body).toMatchObject({ twoFactorRequired: false, canChangeTwoFactorRequirement: false });
       expect(asCeo.body.password).toEqual(expect.objectContaining({ organisationEnabled: expect.any(Boolean) }));
+    });
+
+    it('the CEO turns it on: stored, audited with old and new values; signed-in sessions keep working; the next sign-in of a member without a factor is the set-up', async () => {
+      const res = await http().patch('/rest/v1/workspace/security/two-factor').set(bearer(ceoToken)).send({ twoFactorRequired: true });
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({ twoFactorRequired: true });
+      const [row] = await admin.query(`SELECT require_two_factor FROM core.organisation WHERE id = $1`, [orgA.id]);
+      expect(row.require_two_factor).toBe(true);
+      const audits = await admin.query(`SELECT metadata FROM core.audit_log WHERE organisation_id = $1 AND action = 'organisation.two_factor_requirement_changed'`, [orgA.id]);
+      expect(audits).toHaveLength(1);
+      // Turning it on revokes no session (Twenty: PROVISION_REQUIRED at sign-in only).
+      expect((await http().get('/rest/v1/workspace/security').set(bearer(managerToken))).body).toMatchObject({ twoFactorRequired: true });
+      const next = await passwordLogin(managerA);
+      expect(next.status).toBe(409);
+      expect(next.body).toMatchObject({ code: 'SECOND_FACTOR_REQUIRED', requirement: 'enroll' });
+      expect(next.body.accessToken).toBeUndefined();
+    });
+
+    it('H67 (1a): the switch covers a staff member on the staff app — an old build is told to update, a current one gets the set-up', async () => {
+      const staff = await factory.createStaff(orgA, { owner: ceoA });
+      const mobile = { 'x-client-platform': 'mobile', 'x-client-capabilities': 'mfa-verify' };
+      const old = await http().post('/rest/v1/auth/login').set(mobile).send({ email: staff.email, password: staff.password });
+      expect(old.status).toBe(409);
+      expect(old.body.code).toBe('CLIENT_UPDATE_REQUIRED');
+      const current = await http().post('/rest/v1/auth/login').set({ ...mobile, 'x-client-capabilities': 'mfa-verify,mfa-enrol' }).send({ email: staff.email, password: staff.password });
+      expect(current.status).toBe(409);
+      expect(current.body).toMatchObject({ code: 'SECOND_FACTOR_REQUIRED', requirement: 'enroll' });
+    });
+
+    it('the CEO turns it off again: the member signs in with no challenge', async () => {
+      const res = await http().patch('/rest/v1/workspace/security/two-factor').set(bearer(ceoToken)).send({ twoFactorRequired: false });
+      expect(res.status).toBe(200);
+      expect((await passwordLogin(managerA)).status).toBe(200);
+    });
+
+    it('ABUSE: the platform-admin route answers 404 for an unknown organisation, and a CEO is refused there', async () => {
+      const adminUser = await factory.createInternalManager(orgB, { platformAdmin: true, label: 'pr4-pa' });
+      const adminToken = await factory.login(adminUser);
+      const unknown = await http().patch('/rest/v1/admin/organisations/00000000-0000-4000-8000-000000000000/settings/security').set(bearer(adminToken)).send({ twoFactorRequired: true });
+      expect(unknown.status).toBe(404);
+      const asCeo = await http().patch(`/rest/v1/admin/organisations/${orgA.id}/settings/security`).set(bearer(ceoToken)).send({ twoFactorRequired: true });
+      expect([403, 404]).toContain(asCeo.status);
+      const [row] = await admin.query(`SELECT require_two_factor FROM core.organisation WHERE id = $1`, [orgA.id]);
+      expect(row.require_two_factor).toBe(false);
+    });
+
+    it('ABUSE: with no tenant context bound the runtime role sees no organisation row, so the switch cannot be read as "off"', async () => {
+      expect(await asRuntime({}, (q) => q('SELECT require_two_factor FROM core.organisation WHERE id = $1', [orgA.id]))).toEqual([]);
     });
   });
 
@@ -154,6 +231,108 @@ describeIfDb('PR 4: two-factor switch and issued recovery codes (integration)', 
     it('self → 400 MFA_RECOVERY_SELF; any body field → 400', async () => {
       expect((await issue(ceoToken, ceoA.userId)).body.code).toBe('MFA_RECOVERY_SELF');
       expect((await issue(ceoToken, managerA.userId, { organisationId: orgA.id })).status).toBe(400);
+    });
+
+    it('issue → one live code (a new issue revokes the earlier one) → the member redeems it ONCE: factor off, other sessions ended, notice and audit', async () => {
+      const member = await factory.createInternalManager(orgA, { label: 'pr4-holder' });
+      await enrol(member);
+      const otherSession = await factory.loginTokens(member).catch(() => null);
+      const first = await issue(ceoToken, member.userId);
+      expect(first.status).toBe(200);
+      expect(first.body.recoveryCode).toMatch(/^[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){3}$/);
+      const second = await issue(ceoToken, member.userId);
+      expect(second.status).toBe(200);
+      const live = await admin.query(`SELECT count(*)::int AS n FROM core.mfa_issued_recovery_code WHERE user_id = $1 AND used_at IS NULL AND revoked_at IS NULL`, [member.userId]);
+      expect(live[0].n).toBe(1);
+
+      const challenge = async () => {
+        const res = await passwordLogin(member);
+        expect(res.status).toBe(409);
+        expect(res.body.requirement).toBe('verify');
+        return res.body.challengeToken as string;
+      };
+      // The superseded code is dead.
+      const stale = await http().post('/rest/v1/auth/mfa/challenge/verify').send({ challengeToken: await challenge(), code: first.body.recoveryCode });
+      expect(stale.status).toBe(401);
+      expect(stale.body.code).toBe('MFA_CODE_INVALID');
+      const ok = await http().post('/rest/v1/auth/mfa/challenge/verify').send({ challengeToken: await challenge(), code: second.body.recoveryCode });
+      expect(ok.status).toBe(200);
+      expect(ok.body.twoFactorTurnedOff).toBe(true);
+      const [user] = await admin.query(`SELECT totp_enabled FROM core."user" WHERE id = $1`, [member.userId]);
+      expect(user.totp_enabled).toBe(false);
+      const [used] = await admin.query(`SELECT used_at FROM core.mfa_issued_recovery_code WHERE user_id = $1 AND revoked_at IS NULL`, [member.userId]);
+      expect(used.used_at).not.toBeNull();
+      if (otherSession) expect((await http().get('/rest/v1/auth/mfa').set(bearer(otherSession.accessToken))).status).toBe(401);
+      const redeemed = await admin.query(`SELECT 1 FROM core.audit_log WHERE target_user_id = $1 AND action = 'mfa.issued_recovery_code_redeemed'`, [member.userId]);
+      expect(redeemed).toHaveLength(1);
+      // Single use: with the factor off there is no challenge left to replay it into, and the row stays used.
+      expect((await passwordLogin(member)).status).toBe(200);
+    });
+  });
+
+  describe('core.mfa_issued_recovery_code itself (TW-5, as the runtime role)', () => {
+    it('ABUSE: no tenant context bound → zero rows, and an insert is refused', async () => {
+      expect(await asRuntime({}, (q) => q('SELECT id FROM core.mfa_issued_recovery_code'))).toEqual([]);
+      const state = await asRuntime({ userId: ceoA.userId }, (q) =>
+        sqlState(q(`INSERT INTO core.mfa_issued_recovery_code (organisation_id, user_id, issued_by, code_hash, expires_at) VALUES ($1, $2, $3, $4, now() + interval '1 hour')`, [orgA.id, managerA.userId, ceoA.userId, HASH(1)])),
+      );
+      expect(state).toBe('42501');
+    });
+
+    it('ABUSE: an insert for another organisation fails WITH CHECK; a row naming someone else as issuer fails the restrictive policy', async () => {
+      const otherOrg = await asRuntime({ organisationId: orgA.id, userId: ceoA.userId }, (q) =>
+        sqlState(q(`INSERT INTO core.mfa_issued_recovery_code (organisation_id, user_id, issued_by, code_hash, expires_at) VALUES ($1, $2, $3, $4, now() + interval '1 hour')`, [orgB.id, memberB.userId, ceoA.userId, HASH(2)])),
+      );
+      expect(otherOrg).toBe('42501');
+      const wrongIssuer = await asRuntime({ organisationId: orgA.id, userId: ceoA.userId }, (q) =>
+        sqlState(q(`INSERT INTO core.mfa_issued_recovery_code (organisation_id, user_id, issued_by, code_hash, expires_at) VALUES ($1, $2, $3, $4, now() + interval '1 hour')`, [orgA.id, ceoA.userId, managerA.userId, HASH(3)])),
+      );
+      expect(wrongIssuer).toBe('42501');
+    });
+
+    it('ABUSE: the composite key refuses a member of another organisation (23503); self-issue (23514); over 1 hour (23514); a bad hash (23514)', async () => {
+      const bound = { organisationId: orgA.id, userId: ceoA.userId };
+      const insert = (userId: string, hash: string, interval = '1 hour') => (q: (sql: string, p?: unknown[]) => Promise<unknown>) =>
+        sqlState(q(`INSERT INTO core.mfa_issued_recovery_code (organisation_id, user_id, issued_by, code_hash, expires_at) VALUES (core.current_org(), $1, core.current_uid(), $2, now() + $3::interval)`, [userId, hash, interval]));
+      expect(await asRuntime(bound, insert(memberB.userId, HASH(4)))).toBe('23503');
+      expect(await asRuntime(bound, insert(ceoA.userId, HASH(5)))).toBe('23514');
+      expect(await asRuntime(bound, insert(managerA.userId, HASH(6), '61 minutes'))).toBe('23514');
+      expect(await asRuntime(bound, insert(managerA.userId, 'not-a-hash'))).toBe('23514');
+    });
+
+    it('ABUSE: a second live code for the same member is refused (23505); a row of organisation A is invisible from B', async () => {
+      const outcome = await asRuntime({ organisationId: orgA.id, userId: ceoA.userId }, async (q) => {
+        const ins = (hash: string) => q(`INSERT INTO core.mfa_issued_recovery_code (organisation_id, user_id, issued_by, code_hash, expires_at) VALUES (core.current_org(), $1, core.current_uid(), $2, now() + interval '1 hour')`, [managerA.userId, hash]);
+        await ins(HASH(7));
+        await q('SAVEPOINT s');
+        const dup = await sqlState(ins(HASH(8)));
+        await q('ROLLBACK TO SAVEPOINT s');
+        await q(`SELECT set_config('rab.organisation_id', $1, true)`, [orgB.id]);
+        const fromB = await q('SELECT id FROM core.mfa_issued_recovery_code WHERE user_id = $1', [managerA.userId]);
+        return { dup, fromB };
+      });
+      expect(outcome).toEqual({ dup: '23505', fromB: [] });
+    });
+
+    it('ABUSE: DELETE (with and without a matching row), TRUNCATE and an UPDATE outside used_at / revoked_at are refused with 42501', async () => {
+      const outcome = await asRuntime({ organisationId: orgA.id, userId: ceoA.userId }, async (q) => {
+        await q(`INSERT INTO core.mfa_issued_recovery_code (organisation_id, user_id, issued_by, code_hash, expires_at) VALUES (core.current_org(), $1, core.current_uid(), $2, now() + interval '1 hour')`, [managerA.userId, HASH(9)]);
+        const step = async (sql: string, withUser = true) => {
+          await q('SAVEPOINT s');
+          const st = await sqlState(q(sql, withUser ? [managerA.userId] : []));
+          await q('ROLLBACK TO SAVEPOINT s');
+          return st;
+        };
+        return {
+          deleteRow: await step('DELETE FROM core.mfa_issued_recovery_code WHERE user_id = $1'),
+          deleteNone: await step('DELETE FROM core.mfa_issued_recovery_code WHERE false AND user_id = $1'),
+          truncate: await step('TRUNCATE core.mfa_issued_recovery_code', false),
+          updateHash: await step(`UPDATE core.mfa_issued_recovery_code SET code_hash = '${HASH(10)}' WHERE user_id = $1`),
+          updateExpiry: await step(`UPDATE core.mfa_issued_recovery_code SET expires_at = created_at + interval '1 minute' WHERE user_id = $1`),
+          revoke: await step('UPDATE core.mfa_issued_recovery_code SET revoked_at = now() WHERE user_id = $1'),
+        };
+      });
+      expect(outcome).toEqual({ deleteRow: '42501', deleteNone: '42501', truncate: '42501', updateHash: '42501', updateExpiry: '42501', revoke: 'ok' });
     });
   });
 });

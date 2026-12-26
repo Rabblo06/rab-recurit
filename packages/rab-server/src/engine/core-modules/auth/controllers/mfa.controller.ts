@@ -4,7 +4,9 @@ import { Response } from 'express';
 
 import { AuthUser } from '../../../decorators/auth-user.decorator';
 import { PlatformAdminGuard } from '../../../guards/platform-admin.guard';
+import { EnvironmentService } from '../../environment/environment.service';
 import { AuthContext } from '../../tenant/auth-context.interface';
+import { authCookieModeFromEnv, clearAuthCookies } from '../constants/auth-cookie-policy';
 import { RateLimitRequired } from '../../throttler/rab-throttler.guard';
 import { AdminMfaResetDto, MfaCodeDto, MfaEnrolmentStartDto, MfaStepUpDto, MfaStepUpNowDto } from '../dto/mfa.dto';
 import { IssueRecoveryCodeDto } from '../dto/two-factor.dto';
@@ -37,6 +39,7 @@ export class MfaController {
   constructor(
     private readonly mfa: MfaManagementService,
     private readonly stepUp: StepUpReauthService,
+    private readonly env: EnvironmentService,
   ) {}
 
   @Get('mfa')
@@ -72,13 +75,25 @@ export class MfaController {
     return this.mfa.regenerateRecoveryCodes(ctx, { currentPassword: dto.currentPassword, code: dto.code });
   }
 
+  /**
+   * 204 when the organisation does not require two-factor (other sessions end, this one stays). Owner H67 (2a): when it
+   * does, 200 `{ signedOut: true }` — every session of the account was revoked, this one included — and a web response
+   * also clears the auth cookies (the same names /auth/logout clears), so the browser is signed out at once. The cookie
+   * clear only removes the browser's copy; the rows are already revoked. MFA_REQUIRED_BY_POLICY is no longer answered.
+   */
   @Post('mfa/disable')
   @MobileApplication()
-  @HttpCode(HttpStatus.NO_CONTENT)
   @Throttle(MFA_THROTTLE)
   @RateLimitRequired()
-  async disable(@AuthUser() ctx: AuthContext, @Body() dto: MfaStepUpDto): Promise<void> {
-    await this.mfa.disable(ctx, { currentPassword: dto.currentPassword, code: dto.code });
+  async disable(@AuthUser() ctx: AuthContext, @Body() dto: MfaStepUpDto, @Res({ passthrough: true }) response: Response): Promise<{ signedOut: true } | void> {
+    const { signedOut } = await this.mfa.disable(ctx, { currentPassword: dto.currentPassword, code: dto.code });
+    if (!signedOut) {
+      response.status(HttpStatus.NO_CONTENT);
+      return;
+    }
+    clearAuthCookies(response, authCookieModeFromEnv(this.env));
+    response.status(HttpStatus.OK);
+    return { signedOut: true };
   }
 
   /**
