@@ -154,7 +154,7 @@ default **off**, on in dev):
 - **Reserved labels:** served as the default host, and never trusted.
 - **Cross-host login handoff** (`AUTH_LOGIN_HANDOFF_ENABLED`, default off; on in dev):
   - A sign-in on a host other than the user's canonical workspace host issues no session there. It returns a
-    single-use 256-bit handoff, stored as SHA-256 and valid for `AUTH_LOGIN_HANDOFF_TTL_SECONDS`=30.
+    single-use 256-bit handoff, stored as SHA-256 and valid for `AUTH_LOGIN_HANDOFF_TTL_SECONDS`=900 (15 minutes, one use, like Twenty; H65).
   - The handoff is bound to that workspace host and is exchanged there, with a trusted Origin. The exchange revokes
     the source session.
   - A handoff presented on the default host or an unknown host is refused before lookup and is not consumed.
