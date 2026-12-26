@@ -44,7 +44,6 @@ from `main` and approved) first; none of them is part of this runbook's PR:
 | PR | Why it is needed |
 |---|---|
 | this PR (#332) | the DigitalOcean override, env templates, edge template and the `verify-digitalocean.cjs` gate |
-| #327 | makes `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true` the production rule (decision 2, step 1). Set it in runtime.env either way (§4.7) |
 | #211 | refuses the old database setting names (decision step 2); merge only after 0.6.0 is deployed and you approve |
 | #312 | the two load-test indexes (§7) |
 | the refresh pool-deadlock fix | HIGH, from the load test (§7) |
@@ -116,11 +115,11 @@ Agents never create accounts, hold credentials, or change DNS. These steps are y
    the SMTP/Resend key, the bucket key, the Cloudflare Origin CA private key.
 4. **DNS and TLS:** the Cloudflare records, SSL mode, Origin CA certificate, and per-hostname Authenticated Origin Pulls
    with a client certificate you generate (its CA key kept offline) (§4.8-4.9).
-5. **MFA flags:** `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true` is in the template (decision 2, step 1; the first-admin
-   bootstrap needs it). Decision 2, step 2 (`AUTH_MFA_ENFORCE_ORGANISATION_OWNER=true` and
-   `AUTH_MFA_ENFORCE_INITIAL_MANAGER=true`) is yours to set, on the server, when you decide; its decided target is before
-   any real data enters production (§4.12 step 6, §11). Agents never change these flags.
-6. **First admin:** receive the activation email, activate, enrol your authenticator (§4.12).
+5. **Two-factor:** there is no server-wide two-factor setting (owner rules R.1, 26 Dec 2026). Two-factor is optional for
+   everyone, platform admins included; an organisation's "Require two-factor" switch (set in the app by its CEO or a
+   platform admin) is the only requirement. Do not put any `AUTH_MFA_ENFORCE_*` or `PLATFORM_ADMIN_MFA_*` line in an env
+   file: nothing reads them, and the API only logs a warning naming them.
+6. **First admin:** receive the activation email, activate, enrol your authenticator (recommended, §4.12).
 7. **Cutover:** decide fresh install (default) or carrying the test data (§4.13a, with its warning); switch the `api`
    record and the front end, then turn OpenShip / Vercel off and, once happy, delete the Neon project (§4.13).
 8. **Weekly:** run (or watch) the restore drill and keep its record (§5.2).
@@ -302,7 +301,7 @@ sudo node /opt/crewflow/release/packages/rab-docker/digitalocean/verify-digitalo
   restore drill (§5.2) relies on it so that a restored copy can never pass as production.
 - runtime.env: `APP_SECRET` (`openssl rand -hex 48`), `REDIS_URL` (already written in §4.6; do not retype it),
   `TRUSTED_PROXY_CIDRS=172.16.30.1/32`, the https URLs, email, the bucket (a key scoped to that one bucket),
-  `CREWFLOW_AUDIT_SINK=stdout`, `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true` (decision 2, step 1).
+  `CREWFLOW_AUDIT_SINK=stdout`. No two-factor setting (owner rules R.1).
 - **Workspace host routing (option B).** `WORKSPACE_BASE_DOMAIN=<your-domain>` and
   `WORKSPACE_HOST_ROUTING_ENABLED=true` are accepted runtime.env values. `WORKSPACE_SUBDOMAIN_ORIGIN_TRUST_ENABLED`, the
   third part of option B as set on OpenShip on 2026-11-20, is **refused by the env-file lint** (it is on the "separate
@@ -334,7 +333,7 @@ settings must be right in runtime.env or the Worker sends nothing (activation, i
 | runtime.env: Redis | rab-api, rab-worker | `REDIS_URL` |
 | runtime.env: email (**the Worker sends**) | rab-api, rab-worker | `EMAIL_DRIVER=SMTP`, `EMAIL_SMTP_HOST`, `EMAIL_SMTP_PORT`, `EMAIL_SMTP_USER`, `EMAIL_SMTP_PASSWORD`, `EMAIL_FROM_ADDRESS`; optional `EMAIL_REPLY_TO`. Leave `EMAIL_SMTP_NO_TLS` unset (false). (Alternative: `EMAIL_DRIVER=RESEND` with `RESEND_API_KEY`.) |
 | runtime.env: object storage (Cloudflare R2) | rab-api, rab-worker | `S3_BUCKET`, `S3_REGION` (`auto` for R2), `S3_ENDPOINT` (the account's R2 S3 endpoint), `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` (an R2 API token scoped to that one bucket). `STORAGE_DRIVER=S3` is committed in compose, not set here |
-| runtime.env: MFA | rab-api, rab-worker | `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true` (decision 2 step 1; required for the first-admin bootstrap and the production rule once #327 merges); later, you: `AUTH_MFA_ENFORCE_ORGANISATION_OWNER`, `AUTH_MFA_ENFORCE_INITIAL_MANAGER` |
+| runtime.env: two-factor | rab-api, rab-worker | none. Owner rules R.1 retired the server-wide switches; the per-organisation "Require two-factor" switch lives in the app |
 | runtime.env: audit and workspace hosts | rab-api, rab-worker | `CREWFLOW_AUDIT_SINK=stdout`; option B: `WORKSPACE_BASE_DOMAIN`, `WORKSPACE_HOST_ROUTING_ENABLED` |
 | runtime.env: optional | as named | `SENTRY_DSN`, `CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS` (rab-api), `CREWFLOW_WORKER_WATCHDOG_STALE_SECONDS` (rab-worker) |
 
@@ -586,17 +585,18 @@ digest approved, and the load-test fixes in the image (§7). Then the same comma
 production values. Keep the previous digest in a comment in compose.env with its date and `enforce=yes`. Every later
 deploy follows "Before every deploy after the first" (§4.10a) and adds its PITR marker to that comment.
 
-### 4.12 First platform admin, with MFA
+### 4.12 First platform admin
 
-1. runtime.env already has `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true` (without it the API refuses to create the admin).
+1. No two-factor setting is needed in runtime.env (owner rules R.1).
 2. Put `BOOTSTRAP_ADMIN_EMAIL=<your email>` in compose.env (rab-api only), `$C up -d`.
 3. Log line `First platform administrator created from BOOTSTRAP_ADMIN_EMAIL, pending activation.`; rab-worker sends the
    activation email (valid 24 hours).
-4. Activate, set a password, **enrol your authenticator** (required at that sign-in), store the recovery codes offline.
+4. Activate and set a password. Two-factor is optional (R.1); enrolling your authenticator is recommended, and you need it
+   before you can manage platform admins or issue recovery codes. Store your backup codes offline.
 5. Remove `BOOTSTRAP_ADMIN_EMAIL` from compose.env, `$C up -d`. Later starts log "A platform administrator already
    exists".
-6. Decision 2, step 2 (your decision, §3.5; decided target: before any real data): when you decide, set
-   `AUTH_MFA_ENFORCE_ORGANISATION_OWNER=true` and `AUTH_MFA_ENFORCE_INITIAL_MANAGER=true` in runtime.env, then `$C up -d`.
+6. Requiring two-factor for an organisation is the in-app "Require two-factor" switch (its CEO or a platform admin), not
+   an env setting.
 
 ### 4.13 Cutover from the temporary test deploy (decision step 7: by default a fresh install)
 
@@ -904,8 +904,8 @@ alerts at 90 % of `maxmemory`.
 - **A2:** port 80 open to Cloudflare as decision 25.4 says; closing it is allowed and stricter.
 - **A3:** the web front end is a static build on Cloudflare (§4.8a). Its exact Worker / Pages configuration is not in
   this repository yet (Q6); this runbook gives the build, the one build-time setting, the headers and the DNS facts.
-- **A4:** `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true` in the template implements decision 2 step 1 and is required by the
-  first-admin bootstrap; the other MFA flags stay as they are until you set them.
+- **A4:** owner rules R.1 (26 Dec 2026) retired the server-wide two-factor switches; the templates carry none and the
+  first-admin bootstrap no longer needs one.
 - **A5:** the database role model is the owner-login architecture of `main` (§4.3a), not the older separated logins.
 
 ## 11. Go-live checklist
@@ -930,7 +930,7 @@ Tick every line; any "no" is a stop. Nothing here is done by an agent.
       password manager; none in chat, tickets, PRs or commits.
 - [ ] Every env file and the ACL pass both lints; `--environment --caddyfile` passes.
 - [ ] runtime.env has `EMAIL_DRIVER=SMTP` (or RESEND) with a non-blocked port, the R2 `S3_*` names, the https URLs,
-      `TRUSTED_PROXY_CIDRS=172.16.30.1/32`, `CREWFLOW_AUDIT_SINK=stdout`, `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true`.
+      `TRUSTED_PROXY_CIDRS=172.16.30.1/32`, `CREWFLOW_AUDIT_SINK=stdout`, and no `AUTH_MFA_ENFORCE_*` line.
 - [ ] An off-host, append-only log shipper collects rab-api and rab-worker stdout (Q2).
 
 **Cloudflare**
@@ -950,9 +950,7 @@ Tick every line; any "no" is a stop. Nothing here is done by an agent.
 - [ ] The trusted-proxy peer is `172.16.30.1` (§4.10 step 5).
 - [ ] An email arrives (§4.10 step 9).
 - [ ] First restore drill done, RTO and RPO recorded (§5.2).
-- [ ] First platform admin activated with MFA enrolled; `BOOTSTRAP_ADMIN_EMAIL` removed again.
-- [ ] Decision 2 step 2 (your decision, §3.5): `AUTH_MFA_ENFORCE_ORGANISATION_OWNER=true` and
-      `AUTH_MFA_ENFORCE_INITIAL_MANAGER=true` set before any real data, or your decision to defer them recorded.
+- [ ] First platform admin activated (authenticator enrolled, recommended); `BOOTSTRAP_ADMIN_EMAIL` removed again.
 
 **Cutover (§4.13)**
 - [ ] Fresh install chosen, or §4.13a completed on a throwaway copy first and every approval it needs given.

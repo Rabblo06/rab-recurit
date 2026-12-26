@@ -407,8 +407,8 @@ services:
       # Cross-host login handoff — DEVELOPMENT ONLY (waves 4+5 integration, owner-approved dev rollout 2026-10-23;
       # WAVE4_LANE_MFA_REPORT.md §8-9). Sign-in on the default host (127.0.0.1:5173) moves the session to the user's
       # workspace host through a <=30 s single-use token. Boot is refused unless host routing + origin trust are on (above).
-      # Every other wave 4+5 flag stays at its safe default here: MFA enrolment available but enforced for nobody
-      # (AUTH_MFA_ENFORCE_* false), mobile exempt, legacy step-up password-only, outbox retention OFF (report mode when
+      # Every other wave 4+5 flag stays at its safe default here: MFA enrolment available and optional (owner rules R.1:
+      # only an organisation's own "Require two-factor" switch requires it), legacy step-up password-only, outbox retention OFF (report mode when
       # enabled), L1 metadata cache OFF, login-handoff cleanup ON. Production and QA keep the handoff OFF.
       # Rollback: set 'false' here (server AND worker) and recreate both containers.
       AUTH_LOGIN_HANDOFF_ENABLED: 'true'

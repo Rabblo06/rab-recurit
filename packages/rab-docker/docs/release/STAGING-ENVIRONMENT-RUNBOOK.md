@@ -164,8 +164,8 @@ $C config --quiet                                     # renders the stack
    **A missing `mode=enforce` means the image predates the enforce mode: STOP** (§9).
 3. **Posture**: from a trusted operator checkout of `<APPROVED_SHA>`, through an SSH tunnel, the checks named in
    `OWNER-LOGIN-DEPLOYMENT.md` §2 (golden posture, RLS coverage, the migration ledger equals the release chain).
-4. **First admin**: `BOOTSTRAP_ADMIN_EMAIL=<synthetic admin address>` for rab-api in `compose.env`, with
-   `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true` in `runtime.env` (the template's line; owner decision 2), then `$C up -d`. One
+4. **First admin**: `BOOTSTRAP_ADMIN_EMAIL=<synthetic admin address>` for rab-api in `compose.env` (no two-factor
+   setting in `runtime.env`: owner rules R.1), then `$C up -d`. One
    activation email goes to that address; remove the variable once the admin has signed in and enrolled MFA
    (`OWNER-LOGIN-DEPLOYMENT.md` §2 step 6). Then run the smoke tests on synthetic accounts only:
    - sign-in (with MFA enrolment for the platform admin);

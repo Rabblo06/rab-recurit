@@ -16350,3 +16350,33 @@ Reversal:   restore the requirement in LoginSecondFactorPolicyService.requiremen
     `audit-log-cross-organisation-identity` (all through the shared `helpers/fresh-totp.ts`); `lane-d-mobile-mfa` and
     `mfa-totp-wave4` (the organisation switch is the only requirement, on mobile too); the bootstrap-at-boot specs (the
     first administrator is created with two-factor off and signs in with a password).
+
+## PR 7b: the deploy files and the owner-login gate drop the retired two-factor settings (owner rules R.1, H102)
+
+Stacked on PR 7 (#529). PR 7 stopped the server reading `AUTH_MFA_ENFORCE_*`, `AUTH_MFA_PLATFORM_ADMIN_OVERRIDE_UNSAFE`
+and `AUTH_MFA_MOBILE_POLICY`; this PR removes them from the deploy files, the templates, the owner-login gate and the
+runbooks, so nothing tells an operator to set a value that does nothing.
+
+- **What changes:**
+  - `docker-compose.production.yml` and `docker-compose.external-db.yml` no longer pass the five retired names to
+    rab-api / rab-worker (`docker-compose.yml`'s comment is corrected); the env templates (`env/runtime.env.example`,
+    `digitalocean/env/runtime.env.digitalocean.example`, `digitalocean/env/compose.env.example`) no longer set
+    `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true`.
+  - `scripts/compose-owner-login.cjs` drops the decision-2 rule: the committed `${AUTH_MFA_ENFORCE_PLATFORM_ADMIN:-true}`
+    pin, the env-file "exactly true" check, the runtime.env "missing" check and the break-glass override check
+    (`platformAdminMfaProblems`, `PLATFORM_ADMIN_MFA_*`). No other gate rule changes; `AUTH_MFA_ENROLMENT_ENABLED` stays
+    a strict switch.
+  - Docs: `OWNER-LOGIN-DEPLOYMENT.md`, `DIGITALOCEAN.md`, `STAGING-ENVIRONMENT-RUNBOOK.md`, `ASVS-L2.md`,
+    `PENTEST-SCOPE.md`, `README.md`, `SECURITY.md`, `authentication-flow.mdx` describe R.1 instead of decision 2.
+- **Threat:** a deploy gate that no longer pins platform-admin two-factor could let production run without it. Not a
+  new risk: since PR 7 the server reads none of these names, so the pin protected nothing; the owner's accepted
+  trade-off is the PR 7 SECURITY TRADE-OFF block above. The gate now pins the new state instead: no deploy file passes a
+  retired name, and no template sets one (`compose-owner-login.test.cjs`, "R.1: no deploy file passes a retired
+  second-factor setting, and runtime.env needs none").
+- **Residual:** an operator's existing runtime.env may still carry a retired line. It is unread; the API and Worker log
+  a start-up warning naming it (names only, never values, `retired-second-factor-settings.ts`).
+- **SQL:** none. No migration, no RLS or grant change.
+- **Tests:** `compose-owner-login.test.cjs` 77/77, `compose-owner-login.full.test.cjs` 42/42, `node compose-owner-login.cjs`
+  PASS, `verify-digitalocean.test.cjs` 66/66 and `verify-digitalocean.cjs` PASS, the other compose tests pass;
+  `staging/verify-image-compose.test.cjs` 184/185 locally (the one failure, "R1: /dev (other than the /dev/null
+  default) is refused", also fails on PR 7's head locally and is unrelated to these files).

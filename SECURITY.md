@@ -100,13 +100,15 @@ addresses behave the same:
 - **Challenge limits:** a challenge lasts `AUTH_MFA_CHALLENGE_TTL_SECONDS`=300, is single use, and allows
   `AUTH_MFA_CHALLENGE_MAX_ATTEMPTS`=5 attempts. Each user also has a burst of `AUTH_MFA_USER_ATTEMPTS_BURST`=10 per
   900 s across all challenges and step-ups. Codes cannot be replayed.
-- **Enforcement:** every flag defaults to **off** in code: `AUTH_MFA_ENFORCE_PLATFORM_ADMIN`, `_ORGANISATION_OWNER`,
-  `_INITIAL_MANAGER` and `_OTHER_WEB_USERS`. Production turns `AUTH_MFA_ENFORCE_PLATFORM_ADMIN` **on** (owner decision
-  2, 21 Nov 2026: `docker-compose.production.yml` defaults it to true and `env/runtime.env.example` sets it), and the
-  first-admin bootstrap refuses to run without it. A production API or Worker refuses to boot with it off, unless the
-  audited break-glass override `AUTH_MFA_PLATFORM_ADMIN_OVERRIDE_UNSAFE` (a written reason) is set. The other three stay off until the owner's scheduled rollout
-  (`packages/rab-docker/docs/release/OWNER-LOGIN-DEPLOYMENT.md`, "Two-step sign-in (MFA) rollout").
-- **Mobile:** mobile sign-ins are **not** challenged (`AUTH_MFA_MOBILE_POLICY`=exempt).
+- **Requirement (owner rules R.1, 26 Dec 2026, `docs/ADMIN-SIGNIN-LIKE-TWENTY.md`):** two-factor is optional for
+  everyone, platform admins included, like Twenty. There is no server-wide switch: the old `AUTH_MFA_ENFORCE_*` and
+  `AUTH_MFA_PLATFORM_ADMIN_OVERRIDE_UNSAFE` settings and the production boot refusal are gone, and a server that still
+  sets them only logs a warning naming them. The only requirement is an organisation's "Require two-factor" switch:
+  while it is on, that organisation's members must enrol and cannot turn two-factor off.
+- **Fresh code for admin rights:** granting or revoking platform-admin rights needs the acting admin's own two-factor
+  and a fresh code (R.4).
+- **Mobile:** an enrolled account is challenged on every app, mobile included, and the organisation switch covers
+  every app. The old mobile exemption (`AUTH_MFA_MOBILE_POLICY`) is retired with the other switches.
 - **Managing MFA:** turning it off or regenerating codes always needs the password and a current code.
 - **Step-up:** a grant lasts `AUTH_STEP_UP_WINDOW_SECONDS`=300. The older password-only step-up actions still accept
   the password alone unless `AUTH_STEP_UP_MFA_FOR_LEGACY_ACTIONS`=true.
@@ -191,8 +193,9 @@ default **off**, on in dev):
 
 ## Known gaps / not enabled by default
 
-- **MFA:** the enforcement flags are off, and mobile sign-ins are not challenged (`AUTH_MFA_MOBILE_POLICY=exempt`). The
-  owner decisions are open in `WAVES_4_5_VALIDATION_REPORT.md` §7.
+- **MFA:** optional by design (owner rules R.1, `docs/ADMIN-SIGNIN-LIKE-TWENTY.md`): an account without two-factor,
+  platform admins included, is protected by its password and the sign-in limits only, unless its organisation's
+  "Require two-factor" switch is on.
 - **Key and cookie hardening:** `__Host-` cookies, mandatory key separation and `APP_JWT_LEGACY_VERIFY_ENABLED=false`
   are off by default. Each is an owner decision per environment.
 - **Host routing and the login handoff:** on in dev only. The production compose keeps them off until the production
