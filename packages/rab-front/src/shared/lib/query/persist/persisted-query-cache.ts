@@ -106,6 +106,8 @@ export interface PersistedQueryCacheOptions {
   now?: () => number;
   throttleMs?: number;
   restoreTimeoutMs?: number;
+  /** The "emptied" note (default: localStorage, see `localStorageEmptiedNote`). */
+  emptiedNote?: EmptiedNote;
 }
 
 export interface PersistedQueryCache {
@@ -129,6 +131,7 @@ export function createPersistedQueryCache(options: PersistedQueryCacheOptions): 
   const now = options.now ?? Date.now;
   const throttleMs = options.throttleMs ?? WRITE_THROTTLE_MS;
   const restoreTimeoutMs = options.restoreTimeoutMs ?? RESTORE_TIMEOUT_MS;
+  const emptiedNote = options.emptiedNote ?? localStorageEmptiedNote();
 
   /** Restored from the store and not yet confirmed by the server for this page load. */
   let probation: PersistOwner | null = null;
@@ -157,9 +160,18 @@ export function createPersistedQueryCache(options: PersistedQueryCacheOptions): 
     timer = null;
     probation = null;
     restoredHashes.clear();
-    // At once (a sign-out reloads the page straight after), and again once any write already under way has finished.
+    // A sign-out reloads the page straight after this, and the browser may drop an IndexedDB clear still under way when
+    // the page unloads. The note is written synchronously first: until the clear has finished, the next load deletes
+    // the record instead of restoring it.
+    emptiedNote.set();
+    // At once, and again once any write already under way has finished.
     const now = swallow(store.clear());
-    writing = Promise.all([writing, now]).then(() => swallow(store.clear()));
+    const done = epoch;
+    writing = Promise.all([writing, now])
+      .then(() => swallow(store.clear()))
+      .then(() => {
+        if (done === epoch) emptiedNote.remove();
+      });
     return writing;
   };
 
@@ -223,6 +235,11 @@ export function createPersistedQueryCache(options: PersistedQueryCacheOptions): 
       // restored marks, no deletes), the next load reads the record again.
       let abandoned = false;
       const read = (async (): Promise<PersistedClient | undefined> => {
+        if (emptiedNote.present()) {
+          // The last page asked for the store to be emptied and may not have finished: finish it, restore nothing.
+          await discard();
+          return undefined;
+        }
         const key = await store.get(POINTER_KEY);
         if (abandoned || typeof key !== 'string') return undefined;
         const raw = await store.get(key);
@@ -342,6 +359,48 @@ export function createPersistedQueryCache(options: PersistedQueryCacheOptions): 
       unsubscribeSession();
       unsubscribeQueries();
       if (timer) clearTimeout(timer);
+    },
+  };
+}
+
+/** A synchronous "the store was emptied" note that survives a page unload (sign-out reloads the page at once). */
+export interface EmptiedNote {
+  set(): void;
+  present(): boolean;
+  remove(): void;
+}
+
+export const EMPTIED_NOTE_KEY = 'crewflow-query-cache-emptied';
+
+export function localStorageEmptiedNote(): EmptiedNote {
+  const storage = (): Storage | null => {
+    try {
+      return typeof localStorage !== 'undefined' ? localStorage : null;
+    } catch {
+      return null;
+    }
+  };
+  return {
+    set: () => {
+      try {
+        storage()?.setItem(EMPTIED_NOTE_KEY, '1');
+      } catch {
+        // Storage blocked: the next load's server check still empties the store.
+      }
+    },
+    present: () => {
+      try {
+        return storage()?.getItem(EMPTIED_NOTE_KEY) === '1';
+      } catch {
+        return false;
+      }
+    },
+    remove: () => {
+      try {
+        storage()?.removeItem(EMPTIED_NOTE_KEY);
+      } catch {
+        // as above
+      }
     },
   };
 }

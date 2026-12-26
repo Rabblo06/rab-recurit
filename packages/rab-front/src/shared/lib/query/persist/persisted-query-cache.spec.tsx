@@ -2,18 +2,22 @@ import { act, render, screen, waitFor } from '@testing-library/react';
 import { dehydrate, hydrate, QueryClient, useQuery } from '@tanstack/react-query';
 import { persistQueryClientSave } from '@tanstack/react-query-persist-client';
 import type { SessionStatus } from '../../auth-session';
-import { applyIdentityFromServer, markUnauthenticated } from '../../auth-session';
+import axios from 'axios';
+import { applyIdentityFromServer, getSessionStatus, markUnauthenticated } from '../../auth-session';
+import { startRealtimeClient } from '../../realtime-client';
 import { AppQueryClientProvider, liveSessionSource, setUpPersistedQueryCache } from './AppQueryClientProvider';
 import { createMemoryStore, isIndexedDbAvailable, openIndexedDbStore, type KeyValueStore } from './indexeddb-store';
 import { mayPersist, NEVER_PERSIST, PERSIST_ALLOW_LIST } from './persist-allow-list';
 import {
   createPersistedQueryCache,
+  EMPTIED_NOTE_KEY,
   MAX_AGE_MS,
   MAX_RECORD_BYTES,
   POINTER_KEY,
   readAppVersion,
   recordKey,
   sanitizeClient,
+  type EmptiedNote,
   type PersistedQueryCache,
 } from './persisted-query-cache';
 
@@ -72,12 +76,19 @@ function fillCache(qc: QueryClient) {
   qc.setQueryData(['venues', { page: 1 }], { data: ['SECRET-VENUE-LIST'] }); // not on the allow-list: default deny
 }
 
-function setUp(opts: { store?: KeyValueStore; status?: SessionStatus; userId?: string | null; org?: string | null; appVersion?: string; now?: () => number } = {}) {
+/** The "emptied" note in memory, so tests never share the page's localStorage. */
+function memoryNote(): EmptiedNote & { isSet: () => boolean } {
+  let present = false;
+  return { set: () => { present = true; }, present: () => present, remove: () => { present = false; }, isSet: () => present };
+}
+
+function setUp(opts: { store?: KeyValueStore; status?: SessionStatus; userId?: string | null; org?: string | null; appVersion?: string; now?: () => number; note?: EmptiedNote } = {}) {
   const store = opts.store ?? createMemoryStore();
+  const note = opts.note ?? memoryNote();
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const session = fakeSession({ status: opts.status ?? 'authenticated', userId: opts.userId === undefined ? A.userId : opts.userId, org: opts.org === undefined ? A.organisationId : opts.org });
-  const cache = createPersistedQueryCache({ queryClient: qc, store, appVersion: opts.appVersion ?? VERSION, session: session.source, now: opts.now, throttleMs: 1_000 });
-  return { store, qc, session, cache };
+  const cache = createPersistedQueryCache({ queryClient: qc, store, appVersion: opts.appVersion ?? VERSION, session: session.source, now: opts.now, throttleMs: 1_000, emptiedNote: note });
+  return { store, qc, session, cache, note };
 }
 
 async function save(qc: QueryClient, cache: PersistedQueryCache) {
@@ -283,6 +294,43 @@ describe('emptied', () => {
     });
     await cache.flush();
     expect(await store.keys()).toEqual([]);
+  });
+
+  it('a clear the browser dropped on unload (sign-out reloads at once) is finished on the next load, nothing restored', async () => {
+    const note = memoryNote();
+    const disk = createMemoryStore();
+    // This page: the record is on disk; sign-out asks for a clear that never completes (the page unloaded first).
+    let unloading = false;
+    const lost: KeyValueStore = { ...disk, clear: () => (unloading ? new Promise(() => undefined) : disk.clear()) };
+    const page = track(setUp({ store: lost, note }));
+    page.qc.setQueryData(['profile', 'preferences'], { theme: 'dark' });
+    await save(page.qc, page.cache);
+    expect(await disk.keys()).not.toEqual([]);
+    unloading = true;
+    page.session.set({ status: 'unauthenticated', userId: null, org: null });
+    await settle();
+    expect(await disk.keys()).not.toEqual([]); // the clear was lost
+    expect(note.isSet()).toBe(true); // ...but the note was written synchronously
+
+    // The next load: same disk, same note. It deletes instead of restoring.
+    const next = track(setUp({ store: disk, note }));
+    expect(await next.cache.persistOptions.persister.restoreClient()).toBeUndefined();
+    expect(await disk.keys()).toEqual([]);
+    expect(note.isSet()).toBe(false); // finished: the load after that restores normally again
+  });
+
+  it('removes the note once the clear has finished, so the next load restores normally', async () => {
+    const { store, qc, cache, session, note } = await saved();
+    session.set({ status: 'unauthenticated', userId: null, org: null });
+    await settle();
+    await cache.flush();
+    expect(await store.keys()).toEqual([]);
+    expect((note as ReturnType<typeof memoryNote>).isSet()).toBe(false);
+    session.set({ status: 'authenticated', userId: A.userId, org: A.organisationId });
+    qc.setQueryData(['profile', 'preferences'], { theme: 'light' });
+    await save(qc, cache);
+    const next = track(setUp({ store, note }));
+    expect(await next.cache.persistOptions.persister.restoreClient()).toBeDefined();
   });
 
   it('on an organisation switch: the previous person:organisation record is deleted', async () => {
@@ -544,6 +592,63 @@ describe('liveSessionSource', () => {
     expect(source.getConfirmedOrganisationId()).toBe('org-new');
     qc.setQueryData(['me'], { id: 'user-b', organisationId: 'org-new', roles: [] });
     expect(source.getConfirmedOrganisationId()).toBeNull(); // someone else's answer
+  });
+});
+
+describe('a session revoked while the only live connection is the realtime stream (review M3)', () => {
+  const savedFetch = (globalThis as { fetch?: unknown }).fetch;
+  let getSpy: jest.SpyInstance;
+  beforeEach(() => {
+    window.history.pushState({}, '', '/login'); // clearSessionAndRedirect does not navigate jsdom from here
+  });
+  afterEach(() => {
+    getSpy?.mockRestore();
+    (globalThis as { fetch?: unknown }).fetch = savedFetch;
+    markUnauthenticated();
+    localStorage.removeItem(EMPTIED_NOTE_KEY);
+    window.history.pushState({}, '', '/');
+  });
+
+  async function savedForA() {
+    applyIdentityFromServer({ userId: 'user-a', sessionId: 's-1' });
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const store = createMemoryStore();
+    const persisted = setUpPersistedQueryCache(qc, store)!;
+    disposers.push(persisted);
+    qc.setQueryData(['me'], { id: 'user-a', organisationId: 'org-1', roles: [] });
+    qc.setQueryData(['profile', 'preferences'], { theme: 'dark' });
+    await persistQueryClientSave({ queryClient: qc, ...persisted.persistOptions });
+    await persisted.flush();
+    expect(await store.keys()).not.toEqual([]);
+    return { qc, store };
+  }
+
+  function streamRefused() {
+    (globalThis as { fetch?: unknown }).fetch = jest.fn(async () => ({ ok: false, status: 401, headers: { get: () => null }, body: null }));
+  }
+
+  it('the stream is refused and /auth/me answers 401 → signed out and the saved record emptied', async () => {
+    const { store } = await savedForA();
+    streamRefused();
+    getSpy = jest.spyOn(axios, 'get').mockRejectedValue(Object.assign(new axios.AxiosError('Unauthorized', '401'), { response: { status: 401, data: { message: 'Unauthorized' } } }));
+    const handle = startRealtimeClient({ onEvent: jest.fn(), onStatusChange: jest.fn(), visibility: null });
+    await waitFor(() => expect(getSessionStatus()).toBe('unauthenticated'));
+    await waitFor(async () => expect(await store.keys()).toEqual([]));
+    expect(getSpy).toHaveBeenCalledTimes(1);
+    expect(String(getSpy.mock.calls[0][0])).toMatch(/\/auth\/me$/);
+    handle.stop();
+  });
+
+  it('the stream is refused but /auth/me answers 200 → still signed in, nothing emptied', async () => {
+    const { store } = await savedForA();
+    streamRefused();
+    getSpy = jest.spyOn(axios, 'get').mockResolvedValue({ data: { id: 'user-a', sessionId: 's-1', organisationId: 'org-1', roles: [] } });
+    const handle = startRealtimeClient({ onEvent: jest.fn(), onStatusChange: jest.fn(), visibility: null });
+    await waitFor(() => expect(getSpy).toHaveBeenCalledTimes(1));
+    await settle();
+    expect(getSessionStatus()).toBe('authenticated');
+    expect(await store.keys()).not.toEqual([]);
+    handle.stop();
   });
 });
 
