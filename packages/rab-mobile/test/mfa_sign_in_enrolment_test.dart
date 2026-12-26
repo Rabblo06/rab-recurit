@@ -865,4 +865,180 @@ void main() {
       },
     );
   });
+
+  group('re-review of #501 (N1, N3): revoking a session that was never stored', () {
+    /// `logout` answers each `/auth/logout` in turn (the last one repeats);
+    /// every logout and refresh is recorded with its bearer and body.
+    ({
+      MockClient client,
+      List<({String? bearer, Map<String, dynamic> body})> logouts,
+      List<Map<String, dynamic>> refreshes,
+    })
+    backend({
+      required Map<String, dynamic> confirmBody,
+      List<int> logoutStatuses = const [204],
+      http.Response Function()? refresh,
+    }) {
+      final logouts = <({String? bearer, Map<String, dynamic> body})>[];
+      final refreshes = <Map<String, dynamic>>[];
+      final client = MockClient((request) async {
+        final path = request.url.path;
+        if (path.endsWith('/auth/login')) return json(enrolChallenge, 409);
+        if (path.endsWith('/auth/mfa/challenge/enrolment/confirm')) {
+          return json(confirmBody, 200);
+        }
+        if (path.endsWith('/auth/mfa/challenge/cancel')) {
+          return http.Response('', 204);
+        }
+        if (path.endsWith('/auth/logout')) {
+          logouts.add((
+            bearer:
+                request.headers['Authorization'] ??
+                request.headers['authorization'],
+            body: jsonDecode(request.body) as Map<String, dynamic>,
+          ));
+          final status =
+              logoutStatuses[(logouts.length - 1).clamp(
+                0,
+                logoutStatuses.length - 1,
+              )];
+          return status == 204
+              ? http.Response('', 204)
+              : json({'statusCode': status}, status);
+        }
+        if (path.endsWith('/auth/refresh')) {
+          refreshes.add(jsonDecode(request.body) as Map<String, dynamic>);
+          return refresh?.call() ?? json({'statusCode': 401}, 401);
+        }
+        return appRoutes(path) ?? http.Response('not found', 404);
+      });
+      return (client: client, logouts: logouts, refreshes: refreshes);
+    }
+
+    Future<void> flush() =>
+        Future<void>.delayed(const Duration(milliseconds: 20));
+
+    Future<AuthProvider> heldAfterSetup(MockClient client) async {
+      final auth = providerWith(client);
+      await expectLater(
+        auth.login('boss@example.test', 'pw'),
+        throwsA(isA<SecondFactorRequired>()),
+      );
+      await auth.confirmSecondFactorEnrolment('654321');
+      expect(auth.secondFactorSessionHeld, isTrue);
+      return auth;
+    }
+
+    test(
+      'N1: an expired bearer (401) is refreshed once with the held refresh token, kept in memory, and the logout is sent again',
+      () async {
+        stubSecureStorageChannel(secureStore);
+        final b = backend(
+          confirmBody: {
+            'accessToken': 'access-1',
+            'refreshToken': 'refresh-1',
+            'mustResetPassword': false,
+            'recoveryCodes': codes,
+          },
+          logoutStatuses: [401, 204],
+          refresh: () => json({
+            'accessToken': 'access-9',
+            'refreshToken': 'refresh-9',
+          }, 200),
+        );
+        final auth = await heldAfterSetup(b.client);
+
+        await auth.cancelSecondFactor();
+        await flush();
+
+        expect(b.refreshes, [
+          {'refreshToken': 'refresh-1'},
+        ]);
+        expect(b.logouts.map((l) => l.bearer), [
+          'Bearer access-1',
+          'Bearer access-9',
+        ]);
+        expect(b.logouts.last.body, {'refreshToken': 'refresh-9'});
+        expect(stored(), isFalse, reason: 'nothing is ever stored');
+        expect(secureStore.values, isNot(contains('access-9')));
+        expect(secureStore.values, isNot(contains('refresh-9')));
+        expect(auth.isAuthenticated, isFalse);
+      },
+    );
+
+    test(
+      'N1: a refused refresh ends it there: one refresh, no second logout, nothing stored',
+      () async {
+        stubSecureStorageChannel(secureStore);
+        final b = backend(
+          confirmBody: {
+            'accessToken': 'access-1',
+            'refreshToken': 'refresh-1',
+            'mustResetPassword': false,
+            'recoveryCodes': codes,
+          },
+          logoutStatuses: [401],
+        );
+        final auth = await heldAfterSetup(b.client);
+
+        await auth.cancelSecondFactor();
+        await flush();
+
+        expect(b.refreshes, hasLength(1));
+        expect(b.logouts, hasLength(1));
+        expect(stored(), isFalse);
+      },
+    );
+
+    test('N1: a logout that succeeds first time never refreshes', () async {
+      stubSecureStorageChannel(secureStore);
+      final b = backend(
+        confirmBody: {
+          'accessToken': 'access-1',
+          'refreshToken': 'refresh-1',
+          'mustResetPassword': false,
+          'recoveryCodes': codes,
+        },
+      );
+      final auth = await heldAfterSetup(b.client);
+
+      await auth.cancelSecondFactor();
+      await flush();
+
+      expect(b.refreshes, isEmpty);
+      expect(b.logouts, hasLength(1));
+    });
+
+    test(
+      'N3: a confirm 200 with no refresh token fails closed and is still revoked, with its access token alone',
+      () async {
+        stubSecureStorageChannel(secureStore);
+        final b = backend(
+          confirmBody: {
+            'accessToken': 'access-1',
+            'mustResetPassword': false,
+            'recoveryCodes': codes,
+          },
+        );
+        final auth = providerWith(b.client);
+        await expectLater(
+          auth.login('boss@example.test', 'pw'),
+          throwsA(isA<SecondFactorRequired>()),
+        );
+
+        await expectLater(
+          auth.confirmSecondFactorEnrolment('654321'),
+          throwsA(isA<ApiException>()),
+        );
+        await flush();
+
+        expect(auth.secondFactorSessionHeld, isFalse);
+        expect(b.logouts, hasLength(1));
+        expect(b.logouts.single.bearer, 'Bearer access-1');
+        expect(b.logouts.single.body, isEmpty);
+        expect(b.refreshes, isEmpty);
+        expect(stored(), isFalse);
+      },
+    );
+  });
 }

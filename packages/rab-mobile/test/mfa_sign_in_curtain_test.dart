@@ -160,4 +160,88 @@ void main() {
       expect(secureStore['rab.accessToken'], 'access-1');
     },
   );
+
+  // Re-review N2: the guard itself. A plain staff sign-in (no second factor)
+  // with a SecureWindow mounted over the login screen: the curtain must draw
+  // the white fallback, never a RawImage snapshot. The control case, without
+  // the window, does draw the snapshot (so the assertion can fail).
+  for (final secure in [true, false]) {
+    testWidgets(
+      secure
+          ? 'N2: with a SecureWindow mounted, the curtain never draws a snapshot (RawImage)'
+          : 'N2 control: without a SecureWindow, the curtain draws the login snapshot',
+      (tester) async {
+        stubSecureStorageChannel(secureStore);
+        installFakeSecurityPlatform();
+        SecureWindow.resetForTest();
+        final client = MockClient((request) async {
+          final path = request.url.path;
+          if (path.endsWith('/auth/login')) {
+            return json({
+              'accessToken': 'access-1',
+              'refreshToken': 'refresh-1',
+              'mustResetPassword': false,
+            }, 200);
+          }
+          if (path.endsWith('/auth/me')) return json(fakeUserJson(), 200);
+          if (path.endsWith('/offers/mine')) return json([], 200);
+          if (path.endsWith('/notifications/unread-count')) {
+            return json({'count': 0}, 200);
+          }
+          if (path.endsWith('/notifications')) return json([], 200);
+          if (path.endsWith('/attendance/me/active')) {
+            return json({'attendance': null}, 200);
+          }
+          if (path.endsWith('/attendance/me/history')) return json([], 200);
+          return http.Response('not found', 404);
+        });
+        final auth = AuthProvider(
+          apiClient: ApiClient(httpClient: client),
+          biometricAuthenticator: FakeBiometricAuthenticator(
+            capability: BiometricCapability.unavailable,
+          ),
+        );
+
+        await tester.pumpWidget(
+          ChangeNotifierProvider.value(
+            value: auth,
+            child: Directionality(
+              textDirection: TextDirection.ltr,
+              child: Stack(
+                children: [
+                  const RabApp(),
+                  if (secure) const SecureWindow(child: SizedBox.shrink()),
+                ],
+              ),
+            ),
+          ),
+        );
+        await frames(tester, 400); // the opening, with motion
+        expect(SecureWindow.isActive, secure);
+
+        await auth.login('alice@example.test', 'password123');
+
+        var curtainFrames = 0;
+        var snapshotFrames = 0;
+        for (var i = 0; i < 300; i++) {
+          await tester.pump(const Duration(milliseconds: 16));
+          if (find
+              .byKey(const ValueKey('login-home-curtain'))
+              .evaluate()
+              .isNotEmpty) {
+            curtainFrames++;
+            if (find.byType(RawImage).evaluate().isNotEmpty) snapshotFrames++;
+          }
+        }
+
+        expect(curtainFrames, greaterThan(0), reason: 'the curtain ran');
+        if (secure) {
+          expect(snapshotFrames, 0);
+        } else {
+          expect(snapshotFrames, greaterThan(0));
+        }
+        expect(find.byType(AppShell), findsOneWidget);
+      },
+    );
+  }
 }

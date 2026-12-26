@@ -369,14 +369,18 @@ class AuthProvider extends ChangeNotifier with WidgetsBindingObserver {
   void _revokeDiscarded(Map<String, dynamic>? session) {
     final access = session?['accessToken'];
     final refresh = session?['refreshToken'];
-    if (access is String &&
-        access.isNotEmpty &&
-        refresh is String &&
-        refresh.isNotEmpty) {
-      unawaited(
-        api.revokeUnstoredSession(accessToken: access, refreshToken: refresh),
-      );
-    }
+    final hasAccess = access is String && access.isNotEmpty;
+    final hasRefresh = refresh is String && refresh.isNotEmpty;
+    // Either token is enough (review N3): the server treats the refresh token
+    // in the logout body as optional, and a refresh token alone is exchanged
+    // once for a bearer that can log out.
+    if (!hasAccess && !hasRefresh) return;
+    unawaited(
+      api.revokeUnstoredSession(
+        accessToken: hasAccess ? access : null,
+        refreshToken: hasRefresh ? refresh : null,
+      ),
+    );
   }
 
   static bool _usableTokens(Map<String, dynamic> map) =>

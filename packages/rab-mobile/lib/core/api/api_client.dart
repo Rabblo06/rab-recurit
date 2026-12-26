@@ -360,29 +360,73 @@ class ApiClient {
   /// Revokes a session the server issued but this app never stored (a sign-in
   /// abandoned before it finished: setup closed on the recovery codes, a
   /// cancel, a late answer). `POST /auth/logout` with that session's own
-  /// bearer and refresh token; never touches the stored session, never
-  /// refreshes, never retried. Best effort: an unrevoked session still ends
-  /// at its idle and absolute limits.
+  /// bearer (the refresh token in the body is optional server-side, so an
+  /// answer carrying only an access token is still revoked). If the bearer
+  /// has expired meanwhile (a screen left open past the access-token
+  /// lifetime: 401), that session's refresh token is exchanged ONCE for a new
+  /// pair, held in memory only, and the logout is sent once more with it.
+  /// Never touches the stored session or secure storage; nothing is stored.
+  /// Best effort: an unrevoked session still ends at its idle and absolute
+  /// limits.
   Future<void> revokeUnstoredSession({
-    required String accessToken,
-    required String refreshToken,
+    String? accessToken,
+    String? refreshToken,
   }) async {
+    final refresh = (refreshToken != null && refreshToken.isNotEmpty)
+        ? refreshToken
+        : null;
     try {
-      await _http
+      var access = (accessToken != null && accessToken.isNotEmpty)
+          ? accessToken
+          : null;
+      var currentRefresh = refresh;
+      if (access != null) {
+        final status = await _logoutUnstored(access, currentRefresh);
+        if (status != 401 || currentRefresh == null) return;
+      } else if (currentRefresh == null) {
+        return;
+      }
+      // One exchange of THIS session's refresh token (never the stored one).
+      final res = await _http
           .post(
-            Uri.parse('$baseUrl/auth/logout'),
+            Uri.parse('$baseUrl/auth/refresh'),
             headers: {
               'Content-Type': 'application/json',
-              'Authorization': 'Bearer $accessToken',
               'X-Client-Platform': 'mobile',
               kClientCapabilitiesHeader: kClientCapabilities,
             },
-            body: jsonEncode({'refreshToken': refreshToken}),
+            body: jsonEncode({'refreshToken': currentRefresh}),
           )
-          .timeout(const Duration(seconds: 10));
+          .timeout(refreshTimeout);
+      if (res.statusCode < 200 || res.statusCode >= 300) return;
+      final data = _tryDecodeBody(res.body);
+      final nextAccess = data?['accessToken'];
+      final nextRefresh = data?['refreshToken'];
+      if (nextAccess is! String || nextAccess.isEmpty) return;
+      access = nextAccess;
+      currentRefresh = (nextRefresh is String && nextRefresh.isNotEmpty)
+          ? nextRefresh
+          : currentRefresh;
+      await _logoutUnstored(access, currentRefresh);
     } catch (_) {
       // Best effort.
     }
+  }
+
+  Future<int> _logoutUnstored(String accessToken, String? refreshToken) async {
+    final res = await _http
+        .post(
+          Uri.parse('$baseUrl/auth/logout'),
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer $accessToken',
+            'X-Client-Platform': 'mobile',
+            kClientCapabilitiesHeader: kClientCapabilities,
+          },
+          body: jsonEncode({'refreshToken': ?refreshToken}),
+        )
+        .timeout(const Duration(seconds: 10));
+    return res.statusCode;
   }
 
   Future<dynamic> post(
