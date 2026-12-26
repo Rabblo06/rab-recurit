@@ -4,7 +4,7 @@ import { MemoryRouter } from 'react-router-dom';
 import UpNext from './UpNext';
 import { londonDate } from './upNextModel';
 import { api } from '../../shared/api';
-import { MAX_PAGE_SIZE } from '../../shared/table-toolbar/pagination';
+import { MAX_PAGE_SIZE, MAX_WALK_PAGES } from '../../shared/table-toolbar/pagination';
 
 /**
  * BUG-007: Up next read the first 100 rows of each queue and judged the queue from them, so a gap, an urgent offer or a
@@ -146,7 +146,14 @@ test('empty queues: one request each, and each section says it is empty', async 
   expect(calls('/offers')).toHaveLength(1);
 });
 
-test('fail closed: a failed page 2 shows retry, never a partial or "nothing to do" queue', async () => {
+const retryButtons = () => screen.findAllByRole('button', { name: 'Retry' });
+const noFalseAllClear = () => {
+  expect(screen.queryByText(/Nothing needs immediate attention/)).not.toBeInTheDocument();
+  expect(screen.queryByText(/You're up to date/)).not.toBeInTheDocument();
+  expect(screen.queryByText(/No upcoming shifts to show/)).not.toBeInTheDocument();
+};
+/** `serve(...)`, but `/shifts` and `/offers` page 2 answer with `failure` instead. */
+function failPage2(failure: () => Promise<unknown>) {
   serve(
     {
       '/shifts': [...Array.from({ length: 200 }, (_, i) => filledShift(i)), gapShift],
@@ -156,14 +163,64 @@ test('fail closed: a failed page 2 shows retry, never a partial or "nothing to d
   );
   const ok = get.getMockImplementation()!;
   get.mockImplementation(async (path: string, config?: { params?: Record<string, unknown> }) =>
-    config?.params?.page === 2 ? Promise.reject({ response: { status: 500 }, message: 'Unavailable' }) : ok(path, config),
+    config?.params?.page === 2 ? failure() : ok(path, config),
+  );
+}
+
+test.each([
+  ['a 500', () => Promise.reject({ response: { status: 500 }, message: 'Unavailable' })],
+  ['a 429', () => Promise.reject({ response: { status: 429, headers: { 'retry-after': '30' } }, message: 'Too many requests' })],
+])('fail closed: %s on page 2 shows Retry, never a partial or "nothing to do" queue', async (_label, failure) => {
+  failPage2(failure);
+  render(view(client()));
+  expect((await retryButtons()).length).toBeGreaterThan(0);
+  noFalseAllClear();
+  expect(screen.queryByText('Filled venue 0')).not.toBeInTheDocument();
+});
+
+test.each([
+  ['{}', {}],
+  ['null', null],
+  ['an HTML page', '<!doctype html><html><body>Bad gateway</body></html>'],
+])('fail closed: a 200 from /offers whose body is %s shows Retry, not "You\'re up to date"', async (_label, body) => {
+  serve({}, schedule);
+  const ok = get.getMockImplementation()!;
+  get.mockImplementation(async (path: string, config?: { params?: Record<string, unknown> }) =>
+    path === '/offers' ? { data: body } : ok(path, config),
   );
   render(view(client()));
-  await waitFor(() => expect(screen.getAllByText(/retry/i).length).toBeGreaterThan(0));
-  expect(screen.queryByText(/Nothing needs immediate attention/)).not.toBeInTheDocument();
+  expect((await retryButtons()).length).toBeGreaterThan(0);
   expect(screen.queryByText(/You're up to date/)).not.toBeInTheDocument();
-  expect(screen.queryByText(/No upcoming shifts to show/)).not.toBeInTheDocument();
-  expect(screen.queryByText('Filled venue 0')).not.toBeInTheDocument();
+  expect(screen.queryByText(/Nothing needs immediate attention/)).not.toBeInTheDocument();
+});
+
+test('fail closed: page 2 starting with page 1\'s last row (the list moved) shows Retry', async () => {
+  const offers = [...Array.from({ length: 200 }, (_, i) => expiredOffer(i)), urgentOffer];
+  serve({ '/offers': offers }, schedule);
+  const ok = get.getMockImplementation()!;
+  get.mockImplementation(async (path: string, config?: { params?: Record<string, unknown> }) =>
+    path === '/offers' && config?.params?.page === 2
+      ? { data: { data: [offers[199], urgentOffer], total: offers.length } }
+      : ok(path, config),
+  );
+  render(view(client()));
+  expect((await retryButtons()).length).toBeGreaterThan(0);
+  expect(screen.queryByText(/You're up to date/)).not.toBeInTheDocument();
+});
+
+test('a list past the page cap is not retried (one walk of 200 pages, not two)', async () => {
+  serve({}, schedule);
+  const ok = get.getMockImplementation()!;
+  get.mockImplementation(async (path: string, config?: { params?: Record<string, unknown> }) => {
+    if (path !== '/offers') return ok(path, config);
+    const page = Number(config?.params?.page);
+    return { data: { data: Array.from({ length: MAX_PAGE_SIZE }, (_, i) => expiredOffer((page - 1) * MAX_PAGE_SIZE + i)) } };
+  });
+  // The app's own default: one retry for a failure that is not a 4xx.
+  const q = new QueryClient({ defaultOptions: { queries: { retry: (failureCount) => failureCount < 1 } } });
+  render(view(q));
+  expect((await retryButtons()).length).toBeGreaterThan(0);
+  expect(calls('/offers')).toHaveLength(MAX_WALK_PAGES);
 });
 
 const payrollCaps = { 'payroll.view': true, 'payroll.approve': true };
