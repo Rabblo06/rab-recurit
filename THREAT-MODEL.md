@@ -15506,3 +15506,109 @@ own; no tenant context → 0 everywhere and no ledger row readable.
   cursor and offset, limit cap, invalid dates and fields 400 also on a direct service call, another organisation's rows
   never on any page, zero rows on the runtime login with no tenant context); `utc-day-range.spec.ts`;
   `Offers.venue-requests.spec.tsx` (filter sent to the API, next page by cursor, no browser date filter).
+
+## 2026-12-26 — Sessions and refresh like Twenty: 180 days / 30 days idle for everyone, a 30-minute access token, refresh renews without rotating (ADMIN-SIGNIN-LIKE-TWENTY.md rows 7, 8, 10; owner decision 2026-12-26 and A10; lane tw-be PR 2, stacked on #464)
+
+- **Before:**
+  - Session lifetimes were per class. Manager web had 180 d absolute / 30 d idle. Staff and venue-manager phones had
+    **90 d / 7 d**. Platform administrators had **24 h / 30 min** on every target (`session-policy.ts`).
+  - The access JWT lasted 15 min.
+  - Every refresh rotated the refresh token under `FOR UPDATE`. It minted a successor, and set `replaced_by` and
+    `revoked_at` on the old row. A presented token that had already been rotated revoked the whole family and audited
+    `auth.refresh_reuse_detected`. Each row lived for at most 30 d (`REFRESH_TOKEN_TTL_MS`).
+  - A self-requested password reset link lasted 1 h. An email-change confirmation lasted 24 h.
+- **After:**
+  - One policy for every target and every caller: **180 d absolute / 30 d idle** (Twenty `SESSION_ABSOLUTE_LIFETIME` /
+    `SESSION_IDLE_TIMEOUT`, twenty-config/config-variables.ts:392, :402). The access JWT lasts **30 min**
+    (`ACCESS_TOKEN_EXPIRES_IN`, :373), still clamped to the session's absolute deadline.
+  - `POST /auth/refresh` **renews**. It share-locks the token row and then the session row (`FOR SHARE`, the same order
+    as every revoke path). It refuses a revoked, expired, idle-expired or absolute-expired session, or a suspended
+    organisation (platform admin exempt, as at sign-in). It returns a new access token and the **same** refresh token.
+    Nothing is written. This is Twenty's renew-token.service.ts:28-63 and refresh-token.service.ts:43-113.
+  - A newly issued refresh-token row expires with its session (`expires_at = family_expires_at`).
+  - The self-requested reset link lasts 5 min (Twenty :158). The email-change link lasts 1 h (Twenty :149). The 48 h
+    invitation and admin-issued reset links are unchanged.
+- **Unchanged, and still the controls that carry the risk below:**
+  - Every request re-checks the session (`JwtAuthGuard` → `SessionValidityService`), so a revoke, sign-out, password
+    change, suspension or security-version bump takes effect on the very next request. The #464 cache is invalidated
+    after commit, its TTL is capped at 60 s, and a Redis outage falls back to PostgreSQL, never letting the request
+    through.
+  - The absolute deadline is fixed at sign-in and never slides. A refresh never extends idle time either; only real
+    activity does, and background polls and refreshes don't count (`platform-admin-idle-30min.integration.spec.ts`).
+  - The web refresh token sits in an HttpOnly cookie (`__Host-` in host mode) with Origin-checked refresh. Phones keep
+    it in Keychain or secure storage.
+  - A privilege grant still ends every session of the target (`privileged-grant-session-reset.ts`). This is stricter
+    than Twenty.
+  - Devices, "sign out of other devices" and "sign out everywhere" are unchanged.
+
+SECURITY TRADE-OFF (§4 item 3, "Long sessions"): sessions last up to 180 days, and end after 30 idle days, for everyone.
+- **Who it affects:**
+  - phone users, staff and venue managers: was 90 d / 7 d;
+  - platform administrators: was 24 h / 30 min, on every target;
+  - manager web is unchanged.
+- **Risk:** a stolen, shared or left-open device stays signed in for months. For a platform administrator that means
+  cross-organisation admin power from an unattended tab or a lost phone for up to 30 idle days. Before, it was 30
+  minutes.
+- **Mitigations:**
+  - revoke on the very next request (above);
+  - "sign out everywhere" and admin session revoke;
+  - the audit log;
+  - the per-organisation "Require two-factor" switch (PR 4);
+  - the admin-proxy option (PR 7);
+  - step-up re-authentication, which stays in place for its sensitive actions until H64 is decided.
+- **Owner decision 2026-12-26.** It reverses the 21 Nov platform-admin 24 h / 30 min limits, which are recorded in
+  docs/OWNER-QUEUE.md.
+
+SECURITY TRADE-OFF (§4 item 5, "No refresh rotation"): a refresh token stays the same for the whole session, and there is
+no reuse detection.
+- **Risk:** a stolen refresh token keeps working until its session is revoked, idles out or reaches its absolute
+  deadline (up to 180 days). Before, presenting a rotated-away token revoked the whole family, so a thief and the real
+  client racing each other would sign both out.
+- **Mitigations:**
+  - the token is a 256-bit random value, stored only as a SHA-256 hash;
+  - the web cookie is HttpOnly (`__Host-` in host mode) and refresh is Origin-checked;
+  - phones keep the token in Keychain or secure storage;
+  - revoke is instant and "sign out everywhere" exists;
+  - the device list shows every live session.
+- **A side effect that is a gain:** a client that lost a refresh response and retries is no longer signed out (the
+  "lost-response" case, `session-auth-correctness` test 11).
+- **The legacy-cookie migration window:**
+  - While `AUTH_COOKIE_LEGACY_MIGRATION_ENABLED` is on, the legacy `rab_rt` name now renews the same session repeatedly
+    instead of once, because the value is the same token.
+  - `__Host-` wins whenever both are sent, a duplicated legacy cookie is still refused, and sign-out ends both names.
+  - Anyone able to plant a legacy cookie could already have planted it once before this change.
+- **Kept as data, not dropped:**
+  - Nothing writes `refresh_token.replaced_by` or the `auth.refresh_reuse_detected` audit action any more. Both are kept,
+    and flagged in tw-be-SQL-DRAFT.md TW-1.
+  - Rows rotated before this change keep their history and are refused if presented.
+  - A live row issued before this change keeps its own `expires_at` (at most 30 d after its last rotation). There is no
+    backfill, so such a session signs in again once that row expires.
+- **Owner decision A10, 2026-12-26** ("replaced, same as Twenty"). The 12-19 grace-window idea is withdrawn.
+
+- **Five layers:** a refresh is pre-auth, then bound:
+  - the `core.auth_find_refresh_token_org` SECURITY DEFINER lookup;
+  - `runInTenantContext` for the token's own organisation;
+  - the service checks (deleted user, application target, role access, member without a workspace, suspension);
+  - RLS on `refresh_token` and `user_session`, with the runtime role unchanged.
+  No new table, column, grant or policy is added.
+- **SQL:** runtime statements only (tw-be-SQL-DRAFT.md TW-1a–1d, approved by the lead and waiting for the owner). No
+  migration.
+- **Tests:**
+  - **Unit:**
+    - `session-policy.spec.ts`: one policy, fail-closed on an unknown target, no admin override, 30-minute access token.
+    - `refresh-token.service.spec.ts`: `FOR SHARE` lock order; nothing written; the same token renews twice; each refusal
+      (revoked, rotated pre-A10, `replaced_by` only, row expired, family expired, session revoked, idle, absolute by
+      database clock) revokes nothing; suspension; the single-connection rule.
+    - `auth.service.single-connection.spec.ts`: the same refresh token comes back, with no insert.
+  - **Integration:**
+    - `auth-abuse-cases`: same token back; three concurrent renewals with one row; a signed-out session is refused, and
+      another session of the same user is untouched with no reuse audit; the 180-day refresh cookie.
+    - `session-auth-correctness` AUTH-01 and AUTH-02: five concurrent renewals; logout racing refresh ends signed out;
+      a revoke stops both access tokens.
+    - `user-session-correctness`: phones and admins get 180 d / 30 d; a promotion no longer shortens idle.
+    - `platform-admin-idle-30min`: a 30-day window, and background activity never extends it.
+    - `refresh-pool-deadlock`: every presentation 200 on a 3-connection pool.
+    - `wave2-auth-cookies-keys`: same-value cookie, legacy rename, sign-out ends both names.
+    - `refresh-token-revoke-first-wins` and `refresh-token-reuse-retention`: a refused replay never moves `revoked_at`;
+      181-day retention.
+    - `lane-d-session-policy-evidence` test 3.

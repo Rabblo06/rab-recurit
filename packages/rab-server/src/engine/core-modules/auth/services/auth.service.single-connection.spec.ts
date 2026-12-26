@@ -9,7 +9,7 @@ import { AuthService } from './auth.service';
 import { OrganisationAuthProvidersService } from './organisation-auth-providers.service';
 
 /**
- * Load-test §4.3 (HIGH, availability): `RefreshTokenService.rotate()` and `AuthService.resetPassword()` asked questions
+ * Load-test §4.3 (HIGH, availability): `RefreshTokenService.rotate()` (now `renew()`, A10) and `AuthService.resetPassword()` asked questions
  * (is this user a platform admin? may this organisation use passwords?) through helpers that open their OWN transaction on
  * a SECOND pool connection while the caller's transaction still held its connection. ~pool-size concurrent refreshes then
  * each held one connection and waited for another: the pool deadlocked until its connection timeout and the whole API
@@ -65,7 +65,7 @@ function harness(
         return [{ application_target: 'staff_app' }];
       if (sql.includes('user_role')) return roles.map((key) => ({ key }));
       if (sql.includes('FROM core.user_session'))
-        return [{ revoked_at: null, idle_expired: false }];
+        return [{ revoked_at: null, idle_expired: false, absolute_expired: false }];
       if (sql.includes('FROM core.organisation'))
         return [
           { suspended_at: opts.orgSuspended ? new Date().toISOString() : null },
@@ -213,8 +213,8 @@ function harness(
 }
 
 describe('auth flows never ask the pool for a second connection while holding one (load-test §4.3 pool deadlock)', () => {
-  describe('AuthService.refresh → RefreshTokenService.rotate', () => {
-    it('rotates with every lookup on the open transaction: sequential transactions only, never a nested one', async () => {
+  describe('AuthService.refresh → RefreshTokenService.renew', () => {
+    it('renews with every lookup on the open transaction: sequential transactions only, never a nested one', async () => {
       const h = harness();
       await expect(
         h.auth.refresh('presented-refresh-token', {
@@ -223,13 +223,16 @@ describe('auth flows never ask the pool for a second connection while holding on
         } as never),
       ).resolves.toMatchObject({
         accessToken: 'access-jwt',
+        // A10: the presented refresh token comes back unchanged, and no successor row is written.
+        refreshToken: 'presented-refresh-token',
       });
+      expect(h.manager.insert).not.toHaveBeenCalled();
       expect(h.isPlatformAdmin).not.toHaveBeenCalled();
-      // rotate()'s suspension check: the token owner, on rotate's own manager.
+      // renew()'s suspension check: the token owner, on renew's own manager.
       expect(h.isPlatformAdminTx).toHaveBeenCalledWith(h.manager, {
         userId: USER,
       });
-      expect(h.transactions()).toBe(3); // pre-check, rotation, access-token roles: one after another
+      expect(h.transactions()).toBe(3); // pre-check, renewal, access-token roles: one after another
     });
 
     it('denial unchanged: a non-admin whose organisation is suspended is still refused at refresh', async () => {

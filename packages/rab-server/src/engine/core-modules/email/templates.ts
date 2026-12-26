@@ -124,7 +124,7 @@ export function renderEmailChangeVerificationEmail(params: { confirmUrl: string;
     'Confirm your new Crewflow sign-in email',
     [
       'Your Crewflow administrator asked to make this address the sign-in email for your account.',
-      `Confirm it within ${params.expiresInHours} hours. Until you do, the account keeps its current email.`,
+      `Confirm it within ${params.expiresInHours} ${params.expiresInHours === 1 ? 'hour' : 'hours'}. Until you do, the account keeps its current email.`,
       'If you did not expect this, ignore this email. Nothing will change.',
     ],
     { label: 'Confirm this email', url: params.confirmUrl },

@@ -19,7 +19,6 @@ import { OrganisationAuthProvidersService } from './organisation-auth-providers.
 import { SecurityVersionService } from './security-version.service';
 import { UserAuthIdentityService } from './user-auth-identity.service';
 import { PasswordResetTokenService } from '../token/services/password-reset-token.service';
-import { RefreshTokenReuseError } from '../token/services/refresh-token-reuse.error';
 import { RefreshTokenService } from '../token/services/refresh-token.service';
 import { AccessTokenService } from '../token/services/access-token.service';
 import { PasswordHashingService } from './password-hashing.service';
@@ -112,6 +111,9 @@ interface LoginCandidate {
  * else (refresh, logout) already has a token to derive context from, so it
  * runs inside `runInTenantContext` like any other service.
  */
+/** Self-requested password reset link lifetime (row 10, ADMIN-SIGNIN-LIKE-TWENTY.md). */
+export const FORGOT_PASSWORD_TTL_MS = 5 * 60 * 1000;
+
 @Injectable()
 export class AuthService {
   private readonly logger = new Logger(AuthService.name);
@@ -753,16 +755,15 @@ export class AuthService {
   }
 
   /**
-   * Reuse detection: `RefreshTokenService.rotate` already revoked the whole
-   * family by the time it throws `RefreshTokenReuseError` — this just turns
-   * that into the right HTTP response. (`AUTH_REFRESH_REUSE` audit event
-   * lands with the audit writer in a later PR — not built yet.)
+   * Renews a session: a new access token for the SAME refresh token, which is returned unchanged (owner A10, 2026-12-26,
+   * Twenty parity — renew-token.service.ts:28-63 returns only a new access token). Revoked, expired, idle-expired,
+   * absolute-expired, suspended and deleted are each refused with 401; nothing else is revoked as a side effect.
    */
   async refresh(refreshToken: string, meta: RequestMeta, requestedTarget?: ApplicationTarget): Promise<AuthTokens> {
     // The presented token identifies the org, but nothing about which org
     // is known yet — a narrow SECURITY DEFINER lookup (see
     // PreAuthLookupFunctions1786667400000) resolves just enough to bind a
-    // tenant context; `rotate()` itself, and the role lookup below, then run
+    // tenant context; `renew()` itself, and the role lookup below, then run
     // through the normal RLS-enforced path for that org, matching every
     // other authenticated flow in this codebase.
     const tokenHash = this.refreshTokenService.hashToken(refreshToken);
@@ -790,51 +791,27 @@ export class AuthService {
       if ((requestedTarget && requestedTarget !== target) || !applicationAllowed(roleKeys, target, platformAdmin) || memberWithoutWorkspace(roleKeys, workspaceId, platformAdmin)) throw applicationDenied(requestedTarget ?? target);
     });
 
-    let rotated: Awaited<ReturnType<RefreshTokenService['rotate']>>;
-    try {
-      rotated = await this.tenantContext.runInTenantContext(ctx, (manager) =>
-        this.refreshTokenService.rotate(manager, refreshToken, {
-          userAgent: meta.userAgent,
-          ip: meta.ip,
-        }),
-      );
-    } catch (error) {
-      if (error instanceof RefreshTokenReuseError) {
-        // `rotate()` throws from inside a transaction that has already
-        // rolled back everything it attempted — including any revocation it
-        // might otherwise have tried to persist (see RefreshTokenReuseError's
-        // doc comment). Revoking the family here, in a fresh transaction
-        // opened after that rollback, is what actually makes it durable.
-        await this.tenantContext.runInTenantContext(ctx, async (manager) => {
-          await this.refreshTokenService.revokeFamily(manager, error.familyId, 'reuse_detected');
-          await this.auditService.record(manager, ctx, AuditAction.REFRESH_TOKEN_REUSE_DETECTED, {
-            metadata: { familyId: error.familyId },
-          });
-        });
-        throw new UnauthorizedException('Refresh token reuse detected — session revoked. Please log in again.');
-      }
-      throw error;
-    }
+    const renewed = await this.tenantContext.runInTenantContext(ctx, (manager) => this.refreshTokenService.renew(manager, refreshToken));
 
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
       const roleRows = await manager
         .createQueryBuilder(UserRole, 'ur')
         .innerJoin(Role, 'r', 'r.id = ur.role_id')
-        .where('ur.user_id = :userId', { userId: rotated.userId })
+        .where('ur.user_id = :userId', { userId: renewed.userId })
         .select('r.key', 'key')
         .getRawMany<{ key: string }>();
 
-      // PHASE 10 §16/§17: this is the clamp that actually matters — a web
-      // session refreshed with 3 minutes left before its 24h ceiling must
-      // receive a token that expires in ~3 minutes, never a fresh 15-minute
-      // one. `familyExpiresAt` is inherited unchanged by `rotate()`, so this
-      // reflects the TRUE absolute deadline, never a sliding one.
+      // PHASE 10 §16/§17: the clamp that matters — a session renewed with 3 minutes left before its absolute deadline gets
+      // an access token that expires in ~3 minutes, never a fresh 30-minute one. `familyExpiresAt` is fixed at sign-in.
       const accessToken = this.accessTokenService.sign(
-        { sub: rotated.userId, org: rotated.organisationId, roles: roleRows.map((r) => r.key), sid: rotated.issued.familyId, applicationTarget: rotated.applicationTarget },
-        rotated.issued.familyExpiresAt.getTime() - Date.now(),
+        { sub: renewed.userId, org: renewed.organisationId, roles: roleRows.map((r) => r.key), sid: renewed.familyId, applicationTarget: renewed.applicationTarget },
+        renewed.familyExpiresAt.getTime() - Date.now(),
       );
 
-      return { accessToken, refreshToken: rotated.issued.token, refreshExpiresAt: rotated.issued.expiresAt, sessionExpiresAt: rotated.issued.familyExpiresAt };
+      // The presented token, unchanged (the mobile client reads `refreshToken` from the body and stores it again; the web
+      // cookie is re-set with the same value). `refreshExpiresAt` is the row's own expiry, which for rows issued since A10
+      // equals the session's absolute deadline.
+      return { accessToken, refreshToken, refreshExpiresAt: renewed.expiresAt, sessionExpiresAt: renewed.familyExpiresAt };
     });
   }
 
@@ -845,7 +822,7 @@ export class AuthService {
    * user's session by presenting their token). A mismatch is audited and the whole transaction
    * still commits (the audit write must be durable), then the method throws AFTER the
    * transaction has committed — the generic "Invalid refresh token" message, reused verbatim
-   * from `rotate()`'s own unknown-token case, deliberately does not distinguish "this token
+   * from `renew()`'s own unknown-token case, deliberately does not distinguish "this token
    * doesn't exist" from "this token belongs to someone else," so neither response is an oracle.
    */
   async logout(ctx: AuthContext, refreshToken: string | undefined, pushDeviceId?: string): Promise<void> {
@@ -1055,7 +1032,9 @@ export class AuthService {
           userId: user.id,
           purpose: PasswordResetTokenPurpose.FORGOT_PASSWORD,
           applicationTarget: dto.applicationTarget,
-          ttlMs: 60 * 60 * 1000, // 1h — shorter than the 48h invite/admin-reset default, this one's self-triggered and time-sensitive
+          // 5 min — Twenty's PASSWORD_RESET_TOKEN_EXPIRES_IN (twenty-config/config-variables.ts:158), owner 2026-12-26 (was
+          // 1 h). Self-requested only; the 48 h invite/admin-issued reset default is unchanged.
+          ttlMs: FORGOT_PASSWORD_TTL_MS,
         });
         const resetUrl = `${this.env.get('ACCOUNTS_URL')}/reset-password?token=${token}${dto.applicationTarget ? `&applicationTarget=${dto.applicationTarget}` : ''}`;
         const rendered = renderPasswordResetEmail({ firstName: user.firstName, resetUrl, selfRequested: true });

@@ -390,7 +390,8 @@ export class AuthController {
     const result = await this.authService.refresh(presentedToken, requestMeta(request, this.env.trustedProxyCidrs), this.requestedApplication(request));
     const body = this.respondWithTokens(request, response, result);
     if (fromCookie && !this.isMobile(request) && this.cookieMode.hostPrefix) {
-      // The sid of the family whose single-use refresh token was just rotated (this process minted the token).
+      // The sid of the session whose refresh token this browser just presented and this process accepted (A10: renewed, not
+      // rotated; the refresh cookie was re-set above with the same value).
       await this.cookieMigration.completeRefreshMigration(request, response, this.accessTokens.verify(result.accessToken).sid, result.sessionExpiresAt);
     }
     return body;

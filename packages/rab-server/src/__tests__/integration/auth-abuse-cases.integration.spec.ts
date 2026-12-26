@@ -34,6 +34,9 @@ const FIXTURE_PASSWORD = generateFixturePassword();
  * running.
  */
 const RUN = integrationTestDatabaseReady();
+
+/** The session id (`sid`) an access token carries — read from the payload only; the server verified it when it issued it. */
+const accessTokenSid = (jwt: string): string => (JSON.parse(Buffer.from(jwt.split('.')[1]!, 'base64url').toString('utf8')) as { sid: string }).sid;
 const describeIfDb = RUN ? describe : describe.skip;
 
 describeIfDb('auth abuse cases (integration)', () => {
@@ -320,55 +323,65 @@ describeIfDb('auth abuse cases (integration)', () => {
     });
   });
 
-  // Exercises the refresh-token reuse/rotation SERVICE logic via Mobile's
-  // still-unchanged body-based transport (`X-Client-Platform: mobile` — see
-  // AuthController) — that logic is identical for Web, which is covered
-  // separately (and more relevantly, cookie-and-all) by the "web session
-  // cookie" describe block below.
-  describe('refresh token reuse', () => {
-    it('reusing a rotated-away token revokes the WHOLE family, including the newer token', async () => {
-      const login = await request(app.getHttpServer())
-        .post('/rest/v1/auth/login')
-        .set('X-Client-Platform', 'mobile')
-        .send({ email: orgAAdminEmail, password });
-      const originalRefresh = login.body.refreshToken;
+  // A10 (owner 2026-12-26, Twenty parity — renew-token.service.ts:28-63): refresh RENEWS the session, it does not rotate.
+  // Exercised via Mobile's body transport (`X-Client-Platform: mobile`); the web cookie path is the "web session cookie"
+  // block below. Abuse cases: a revoked token never renews, and no presentation revokes anything as a side effect.
+  describe('refresh renews without rotating', () => {
+    const mobileRefresh = (refreshToken: string) =>
+      request(app.getHttpServer()).post('/rest/v1/auth/refresh').set('X-Client-Platform', 'mobile').send({ refreshToken });
 
-      const rotate1 = await request(app.getHttpServer())
-        .post('/rest/v1/auth/refresh')
-        .set('X-Client-Platform', 'mobile')
-        .send({ refreshToken: originalRefresh });
-      expect(rotate1.status).toBe(200);
-      const rotatedRefresh = rotate1.body.refreshToken;
+    it('returns the SAME refresh token, writes no successor row, and the token keeps working', async () => {
+      const login = await request(app.getHttpServer()).post('/rest/v1/auth/login').set('X-Client-Platform', 'mobile').send({ email: orgAAdminEmail, password });
+      expect(login.status).toBe(200);
+      const presented = login.body.refreshToken as string;
+      const sid = accessTokenSid(login.body.accessToken);
+      const before = await adminDataSource.query(`SELECT count(*)::int AS n FROM core.refresh_token WHERE family_id = $1`, [sid]);
 
-      // Replay the original (already-rotated-away) token.
-      const replay = await request(app.getHttpServer())
-        .post('/rest/v1/auth/refresh')
-        .set('X-Client-Platform', 'mobile')
-        .send({ refreshToken: originalRefresh });
-      expect(replay.status).toBe(401);
+      const first = await mobileRefresh(presented);
+      expect(first.status).toBe(200);
+      expect(first.body.refreshToken).toBe(presented);
+      expect(first.body.accessToken).toEqual(expect.any(String));
+      const second = await mobileRefresh(presented);
+      expect(second.status).toBe(200);
+      expect(second.body.refreshToken).toBe(presented);
 
-      // The legitimately-rotated token must ALSO be dead now — reuse
-      // detection revokes the family, not just the one bad token.
-      const rotate2 = await request(app.getHttpServer())
-        .post('/rest/v1/auth/refresh')
-        .set('X-Client-Platform', 'mobile')
-        .send({ refreshToken: rotatedRefresh });
-      expect(rotate2.status).toBe(401);
+      const after = await adminDataSource.query(`SELECT count(*)::int AS n, bool_or(replaced_by IS NOT NULL) AS replaced, bool_or(revoked_at IS NOT NULL) AS revoked FROM core.refresh_token WHERE family_id = $1`, [sid]);
+      expect(after[0]).toEqual({ n: before[0].n, replaced: false, revoked: false });
+    });
 
-      // Reuse must leave an audit trail an operator can alert on — the
-      // revocation alone is invisible to security monitoring otherwise.
-      // audit_log is FORCE-RLS'd, so this must run with tenant context bound
-      // (see admin-inspect-abuse-cases.integration.spec.ts's identical pattern).
-      const rows = await tenantContext.runInTenantContext(
+    it('two concurrent renewals of the same token both succeed (shared locks), with one row and nothing revoked', async () => {
+      const login = await request(app.getHttpServer()).post('/rest/v1/auth/login').set('X-Client-Platform', 'mobile').send({ email: orgAAdminEmail, password });
+      const presented = login.body.refreshToken as string;
+      const results = await Promise.all([mobileRefresh(presented), mobileRefresh(presented), mobileRefresh(presented)]);
+      expect(results.map((r) => r.status)).toEqual([200, 200, 200]);
+      for (const r of results) expect(r.body.refreshToken).toBe(presented);
+      const [row] = await adminDataSource.query(`SELECT count(*)::int AS n, bool_or(revoked_at IS NOT NULL) AS revoked FROM core.refresh_token WHERE family_id = $1`, [accessTokenSid(login.body.accessToken)]);
+      expect(row).toEqual({ n: 1, revoked: false });
+    });
+
+    it('a revoked session never renews; the refusal revokes nothing else and writes no reuse audit', async () => {
+      const a = await request(app.getHttpServer()).post('/rest/v1/auth/login').set('X-Client-Platform', 'mobile').send({ email: orgAAdminEmail, password });
+      const b = await request(app.getHttpServer()).post('/rest/v1/auth/login').set('X-Client-Platform', 'mobile').send({ email: orgAAdminEmail, password });
+      const sidA = accessTokenSid(a.body.accessToken);
+      const sidB = accessTokenSid(b.body.accessToken);
+      const logout = await request(app.getHttpServer())
+        .post('/rest/v1/auth/logout')
+        .set('X-Client-Platform', 'mobile')
+        .set('Authorization', `Bearer ${a.body.accessToken}`)
+        .send({ refreshToken: a.body.refreshToken });
+      expect(logout.status).toBe(204);
+
+      expect((await mobileRefresh(a.body.refreshToken)).status).toBe(401);
+      expect((await mobileRefresh(a.body.refreshToken)).status).toBe(401);
+      // The other session of the same user is untouched (no family-wide or user-wide side effect).
+      expect((await mobileRefresh(b.body.refreshToken)).status).toBe(200);
+      const [sessionB] = await adminDataSource.query(`SELECT revoked_at FROM core.user_session WHERE id = $1`, [sidB]);
+      expect(sessionB.revoked_at).toBeNull();
+      const audits = await tenantContext.runInTenantContext(
         { organisationId: orgA.id, workspaceId: null, userId: randomUUID(), role: '' },
-        (manager) =>
-          manager.query(
-            `SELECT metadata FROM core.audit_log WHERE organisation_id = $1 AND action = 'auth.refresh_reuse_detected' ORDER BY created_at DESC LIMIT 1`,
-            [orgA.id],
-          ),
+        (manager) => manager.query(`SELECT 1 FROM core.audit_log WHERE organisation_id = $1 AND action = 'auth.refresh_reuse_detected' AND metadata->>'familyId' IN ($2, $3)`, [orgA.id, sidA, sidB]),
       );
-      expect(rows).toHaveLength(1);
-      expect(rows[0].metadata).toHaveProperty('familyId');
+      expect(audits).toHaveLength(0);
     });
   });
 
@@ -471,7 +484,7 @@ describeIfDb('auth abuse cases (integration)', () => {
   });
 
   describe('web session cookie', () => {
-    it('login sets an HttpOnly refresh cookie and never returns the refresh token in the body; refresh rotates it the same way', async () => {
+    it('login sets an HttpOnly refresh cookie and never returns the refresh token in the body; refresh re-sets the SAME value (A10)', async () => {
       const agent = request.agent(app.getHttpServer()); // persists Set-Cookie across requests, like a real browser
 
       const login = await agent.post('/rest/v1/auth/login').send({ email: orgAAdminEmail, password });
@@ -485,14 +498,11 @@ describeIfDb('auth abuse cases (integration)', () => {
       expect(refreshed.status).toBe(200);
       expect(refreshed.body.refreshToken).toBeUndefined();
       expect(refreshed.body.accessToken).toEqual(expect.any(String));
-      // Not asserting accessToken !== the login one: a JWT's claims (sub,
-      // org, roles, and — deliberately, since rotation preserves the
-      // session/family — sid) are identical between the two calls, and
-      // `iat`/`exp` are second-granularity, so two calls within the same
-      // second legitimately produce a byte-identical token. The real
-      // rotation signal is the new Set-Cookie below.
+      // A10: the refresh cookie is re-set with the same value (no rotation); only its Max-Age moves with the clock.
+      const cookieValue = (header: string | undefined) => /^rab_rt=([^;]+)/.exec(header ?? '')?.[1];
+      const loginRt = ([] as string[]).concat(login.headers['set-cookie'] ?? []).find((c) => c.startsWith('rab_rt='));
       expect(refreshed.headers['set-cookie']?.[0]).toMatch(/^rab_rt=.+/);
-      expect(refreshed.headers['set-cookie']?.[0]).not.toBe(login.headers['set-cookie']?.[0]);
+      expect(cookieValue(refreshed.headers['set-cookie']?.[0])).toBe(cookieValue(loginRt));
 
       const logoutRes = await agent
         .post('/rest/v1/auth/logout')
@@ -533,27 +543,23 @@ describeIfDb('auth abuse cases (integration)', () => {
       const cookies = ([] as string[]).concat(login.headers['set-cookie'] ?? []);
       const maxAge = (name: string) => Number(/Max-Age=(\d+)/i.exec(cookies.find((c) => c.startsWith(`${name}=`)) ?? '')?.[1]);
 
-      // Twenty-parity web sessions (owner decision 2026-10-14): the session cookie lives as long as the 180-day
-      // absolute deadline; the legacy refresh cookie is bounded by its own 30-day row AND that deadline.
+      // Twenty-parity sessions: the session cookie lives as long as the 180-day absolute deadline, and since A10
+      // (2026-12-26, no rotation) the one refresh-token row does too, so the refresh cookie matches it (was 30 days).
       const day = 24 * 60 * 60;
       expect(maxAge('crewflow_session')).toBeGreaterThan(179 * day);
       expect(maxAge('crewflow_session')).toBeLessThanOrEqual(180 * day);
-      expect(maxAge('rab_rt')).toBeGreaterThan(29 * day);
-      expect(maxAge('rab_rt')).toBeLessThanOrEqual(30 * day);
+      expect(maxAge('rab_rt')).toBeGreaterThan(179 * day);
+      expect(maxAge('rab_rt')).toBeLessThanOrEqual(180 * day);
       expect(maxAge('rab_rt')).toBeLessThanOrEqual(maxAge('crewflow_session'));
     });
 
-    it('a session past its absolute deadline cannot refresh even though it was rotated recently — this is the actual fix for the unbounded-session bug', async () => {
+    it('a session past its absolute deadline cannot refresh even though it was renewed recently — this is the actual fix for the unbounded-session bug', async () => {
       const agent = request.agent(app.getHttpServer());
       const login = await agent.post('/rest/v1/auth/login').send({ email: orgAAdminEmail, password });
       expect(login.status).toBe(200);
 
-      // Simulates a session that has been alive, and repeatedly refreshed,
-      // for longer than its absolute 24h ceiling — every real row a
-      // rotation could have produced by now would carry this same
-      // (already past) familyExpiresAt, since issue() never recomputes it.
-      // Directly aging the row is the standard way to test a time-based
-      // ceiling without waiting 24h or making the TTL env-configurable.
+      // Simulates a session that has been alive, and repeatedly renewed, for longer than its absolute ceiling (180 days).
+      // Directly aging the row is the standard way to test a time-based ceiling without waiting it out.
       await adminDataSource.query(
         `UPDATE core.refresh_token SET expires_at = now() - interval '1 minute', family_expires_at = now() - interval '1 minute' WHERE user_id = (SELECT id FROM core."user" WHERE email = $1)`,
         [orgAAdminEmail],

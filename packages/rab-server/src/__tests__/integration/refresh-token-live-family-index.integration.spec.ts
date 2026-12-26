@@ -444,8 +444,8 @@ describeIfDb.each(SIZES)('Step 1 [$label]: refresh_token_live_family_idx serves 
     const other: Array<{ label: string; sql: string; params: unknown[]; expectIndex: boolean }> = [
       {
         // RefreshTokenService.revokeFamily: manager.update(RefreshToken, { familyId, revokedAt: IsNull() }, { revokedAt }) -
-        // the form TypeORM sends. Logout, reuse detection (AuthService.refresh catch), admin session revoke.
-        label: 'revokeFamily token UPDATE (logout, reuse detection)',
+        // the form TypeORM sends. Logout, sign-in superseding a web session, admin session revoke.
+        label: 'revokeFamily token UPDATE (logout, admin revoke)',
         sql: `UPDATE "core"."refresh_token" SET "revoked_at" = $1 WHERE ("family_id" = $2 AND "revoked_at" IS NULL)`,
         params: [new Date(), FAMILY],
         expectIndex: true,
@@ -465,9 +465,9 @@ describeIfDb.each(SIZES)('Step 1 [$label]: refresh_token_live_family_idx serves 
         expectIndex: false,
       },
       {
-        // RefreshTokenService.rotate: the presented token's row, locked. By token_hash (unique), no family filter.
-        label: 'rotate: presented token row FOR UPDATE (by token_hash)',
-        sql: `SELECT * FROM "core"."refresh_token" WHERE "token_hash" = $1 FOR UPDATE`,
+        // RefreshTokenService.renew (A10, TW-1a): the presented token's row, share-locked. By token_hash (unique), no family filter.
+        label: 'renew: presented token row FOR SHARE (by token_hash)',
+        sql: `SELECT * FROM "core"."refresh_token" WHERE "token_hash" = $1 FOR SHARE`,
         params: [createHash('md5').update(`t${(ROUNDS - 1) * FAMILIES}`).digest('hex')], // the live row of the family under test
         expectIndex: false,
       },

@@ -147,6 +147,26 @@ describeIfDb('CF-04 email change cannot take over an account (integration)', () 
     expect((await http().post('/rest/v1/auth/login').set('x-client-platform', 'mobile').send({ email: target, password: staff.password })).status).toBe(200);
   });
 
+  it('row 10 (owner 2026-12-26, Twenty EMAIL_VERIFICATION_TOKEN_EXPIRES_IN): the confirmation link lasts 1 hour (was 24 h), and the email says so', async () => {
+    const staff = await newStaff('cf04ttl');
+    const target = freshEmail('ttl');
+    await changeStaffEmail(staff, target, manager.password);
+    const [row] = await owner.query(
+      `SELECT extract(epoch FROM expires_at - created_at)::int AS ttl_s FROM core.email_change_request WHERE user_id = $1 AND confirmed_at IS NULL AND cancelled_at IS NULL`,
+      [staff.userId],
+    );
+    expect(row.ttl_s).toBe(60 * 60);
+    const [mail] = await owner.query(`SELECT rendered_text FROM core.email_outbox WHERE recipient_email = $1 ORDER BY created_at DESC LIMIT 1`, [target]);
+    expect(mail.rendered_text).toContain('within 1 hour.');
+    // 61 minutes later the link is refused and nothing changes.
+    await owner.query(
+      `UPDATE core.email_change_request SET created_at = now() - interval '61 minutes', expires_at = now() - interval '1 minute' WHERE user_id = $1 AND confirmed_at IS NULL AND cancelled_at IS NULL`,
+      [staff.userId],
+    );
+    expect((await confirm(await tokenSentTo(target))).status).toBe(400);
+    expect((await userRow(staff.userId)).email).not.toBe(target);
+  });
+
   it('a token is single-use, expires, and a newer request supersedes an older one', async () => {
     const staff = await newStaff('cf04d');
     const first = freshEmail('first');

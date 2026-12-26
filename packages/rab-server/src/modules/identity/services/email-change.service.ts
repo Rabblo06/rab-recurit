@@ -18,7 +18,8 @@ import { businessTables } from '../../../engine/core-modules/tenant/business-tab
 import { TenantContextService } from '../../../engine/core-modules/tenant/tenant-context.service';
 import { EMAIL_UNAVAILABLE_CODE, EMAIL_UNAVAILABLE_MESSAGE, isEmailUnavailableViolation } from '../../../engine/filters/email-unavailable';
 
-const REQUEST_TTL_HOURS = 24;
+/** 1 h — Twenty's EMAIL_VERIFICATION_TOKEN_EXPIRES_IN (twenty-config/config-variables.ts:149), owner 2026-12-26 (was 24 h). */
+export const REQUEST_TTL_HOURS = 1;
 const INVALID_LINK = 'This confirmation link is invalid or has expired.';
 
 /**

@@ -27,8 +27,9 @@ import { integrationTestDatabaseReady } from '../../database/typeorm/core/integr
 /**
  * Owner pre-merge condition (2) for PR #439 (SQL-REVIEW-DB-PRS.md §85.8, OWNER-DECISIONS-2026-12-19): background polls,
  * 304 replies, SSE heartbeats and automatic token refreshes must not move `core.user_session.idle_expires_at`; tested for
- * a platform administrator's 30-minute idle limit (session-policy.ts PLATFORM_ADMIN_IDLE_TIMEOUT_MS, any target) on each
- * client, with the exact headers that client sends:
+ * a platform administrator on each client, with the exact headers that client sends. Owner 2026-12-26 (sessions like
+ * Twenty, ADMIN-SIGNIN-LIKE-TWENTY.md row 7): the administrator's idle limit is now the same 30 DAYS as everyone's (it was
+ * a 30-minute class); the file keeps its name so CI history lines up. The rule under test is unchanged:
  *   - web (rab-front): cookie session, `X-Application-Target: manager_web`, `X-Crewflow-Expected-Session-Id`, Origin;
  *     polls after 60 s without input and every SSE connect carry `X-Crewflow-Background: 1` (shared/lib/user-activity.ts,
  *     shared/lib/realtime-client.ts); the browser's HTTP cache sends `If-None-Match` (the 304 path);
@@ -37,17 +38,17 @@ import { integrationTestDatabaseReady } from '../../database/typeorm/core/integr
  *   - Swift (rab-iphone): the same mobile headers plus `Accept: application/json`; `.backgroundPoll` and the stream carry
  *     the marker (Core/Networking/APIClient.swift). Neither mobile client sends `If-None-Match` today (Swift disables its
  *     URL cache, Flutter's http client has none); the 304 is exercised with their headers anyway, as a future client would.
- * A platform administrator signing in from a mobile app lands on `staff_app`; the 30-minute class must still apply.
+ * A platform administrator signing in from a mobile app lands on `staff_app`; the same 30-day limit applies there.
  *
  * Not vacuous: the bump only runs when `last_seen_at` is older than LAST_SEEN_BUMP_THRESHOLD (5 minutes), so the session is
- * aged to "last seen 10 minutes ago" first, and the SAME aged session is then extended by one real user action (and by
- * exactly 30 minutes). "30 idle minutes later" moves the session's own timestamps back instead of waiting (the existing
- * controlled-clock idiom: idle_expires_at is the column every check reads).
+ * aged to "last seen 10 minutes ago, 20 days left" first, and the SAME aged session is then extended by one real user
+ * action (back to the full 30 days). "30 idle days later" moves the session's own timestamps back instead of waiting (the
+ * existing controlled-clock idiom: idle_expires_at is the column every check reads).
  */
 const RUN = integrationTestDatabaseReady();
 const describeIfDb = RUN ? describe : describe.skip;
 const ORIGIN = 'http://localhost:5173';
-const THIRTY_MINUTES_S = 30 * 60;
+const IDLE_WINDOW_S = 30 * 24 * 60 * 60;
 
 type ClientName = 'web' | 'flutter' | 'swift';
 
@@ -76,7 +77,7 @@ function setCookieValue(res: request.Response, name: string): string | undefined
   return line ? decodeURIComponent(line.split(';')[0]!.slice(name.length + 1)) : undefined;
 }
 
-describeIfDb('platform admin 30-minute idle: polls, 304s, SSE heartbeats and token refreshes never extend idle_expires_at', () => {
+describeIfDb('platform admin 30-day idle (same as everyone): polls, 304s, SSE heartbeats and token refreshes never extend idle_expires_at', () => {
   jest.setTimeout(240_000);
 
   let app: INestApplication;
@@ -194,13 +195,13 @@ describeIfDb('platform admin 30-minute idle: polls, 304s, SSE heartbeats and tok
     const row = await sessionRow(sid);
     return { idle: new Date(row.idle_expires_at).getTime(), lastSeen: new Date(row.last_seen_at).getTime() };
   };
-  /** Last real activity 10 minutes ago (past the 5-minute bump threshold), 20 of the 30 minutes left. */
+  /** Last real activity 10 minutes ago (past the 5-minute bump threshold), 20 of the 30 days left. */
   const age = (sid: string) =>
-    owner.query(`UPDATE core.user_session SET last_seen_at = now() - interval '10 minutes', idle_expires_at = now() + interval '20 minutes' WHERE id = $1`, [sid]);
-  /** The clock moves on 30 minutes and 1 second with no real activity. */
-  const thirtyIdleMinutesPass = (sid: string) =>
+    owner.query(`UPDATE core.user_session SET last_seen_at = now() - interval '10 minutes', idle_expires_at = now() + interval '20 days' WHERE id = $1`, [sid]);
+  /** The clock moves on 30 days and 1 second with no real activity. */
+  const idleWindowPasses = (sid: string) =>
     owner.query(
-      `UPDATE core.user_session SET last_seen_at = last_seen_at - interval '30 minutes 1 second', idle_expires_at = idle_expires_at - interval '30 minutes 1 second' WHERE id = $1`,
+      `UPDATE core.user_session SET last_seen_at = last_seen_at - interval '30 days 1 second', idle_expires_at = idle_expires_at - interval '30 days 1 second' WHERE id = $1`,
       [sid],
     );
 
@@ -233,17 +234,17 @@ describeIfDb('platform admin 30-minute idle: polls, 304s, SSE heartbeats and tok
     ['flutter', 'staff_app'],
     ['swift', 'staff_app'],
   ])(
-    '%s client (%s): background polls, 304 replies, an SSE heartbeat and a token refresh leave idle_expires_at alone; one real action slides it by 30 minutes; 30 idle minutes later every request is refused',
+    '%s client (%s): background polls, 304 replies, an SSE heartbeat and a token refresh leave idle_expires_at alone; one real action slides it back to 30 days; 30 idle days later every request is refused',
     async (client, target) => {
       const admin = await factory.createInternalManager(org, { label: `pa-idle-${client}`, platformAdmin: true });
       const session = await signIn(client, admin);
       const { sid } = session;
 
-      // The platform-administrator class from the first second, whatever the target.
+      // The same 30-day idle limit as everyone, from the first second, whatever the target.
       const created = await sessionRow(sid);
       expect(created.application_target).toBe(target);
-      expect(created.idle_left_s).toBeGreaterThan(THIRTY_MINUTES_S - 120);
-      expect(created.idle_left_s).toBeLessThanOrEqual(THIRTY_MINUTES_S + 5);
+      expect(created.idle_left_s).toBeGreaterThan(IDLE_WINDOW_S - 120);
+      expect(created.idle_left_s).toBeLessThanOrEqual(IDLE_WINDOW_S + 5);
 
       await age(sid);
       const before = await idleOf(sid);
@@ -272,20 +273,20 @@ describeIfDb('platform admin 30-minute idle: polls, 304s, SSE heartbeats and tok
       stream.close();
       await unchanged('SSE connect + heartbeat');
 
-      // 4. The automatic token refresh (rotation), then a background poll on the refreshed credential.
+      // 4. The automatic token refresh (a renewal since A10: same refresh token), then a background poll on it.
       expect(await session.refresh()).toBe(200);
       expect((await http_().get('/rest/v1/notifications/unread-count').set(session.headers(true))).status).toBe(200);
       await unchanged('token refresh');
 
-      // Control: the SAME aged session is extended by one real user action, by exactly the 30-minute class.
+      // Control: the SAME aged session is extended by one real user action, back to the full 30 days.
       expect((await http_().post('/rest/v1/notifications/read-all').set(session.headers(false))).status).toBe(204);
       const acted = await sessionRow(sid);
       expect(new Date(acted.idle_expires_at).getTime()).toBeGreaterThan(before.idle);
-      expect(acted.idle_left_s).toBeGreaterThan(THIRTY_MINUTES_S - 60);
-      expect(acted.idle_left_s).toBeLessThanOrEqual(THIRTY_MINUTES_S + 5);
+      expect(acted.idle_left_s).toBeGreaterThan(IDLE_WINDOW_S - 60);
+      expect(acted.idle_left_s).toBeLessThanOrEqual(IDLE_WINDOW_S + 5);
 
-      // 5. Thirty idle minutes later: refused everywhere, the background marker included, and nothing revives it.
-      await thirtyIdleMinutesPass(sid);
+      // 5. Thirty idle days later: refused everywhere, the background marker included, and nothing revives it.
+      await idleWindowPasses(sid);
       const expired = await idleOf(sid);
       const statuses = {
         backgroundPoll: (await http_().get('/rest/v1/notifications/unread-count').set(session.headers(true))).status,

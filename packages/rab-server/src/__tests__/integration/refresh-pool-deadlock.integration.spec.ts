@@ -22,9 +22,9 @@ import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
  * second connection, the other requests held the remaining connections while waiting for that lock, and nothing moved until
  * the pool's connection timeout (10 s) failed them with 500 — for every request on the instance, every tenant.
  *
- * After the fix every lookup inside the rotation runs on its own transaction's connection. The same burst must therefore
- * finish well inside the connection timeout with no 5xx: exactly one presentation rotates (200), every other one is the
- * already-existing reuse detection (401, family revoked), and the API keeps serving afterwards.
+ * After the fix every lookup inside the refresh runs on its own transaction's connection. Since A10 (owner 2026-12-26,
+ * Twenty parity) a refresh renews without rotating, under FOR SHARE locks, so the same burst must finish well inside the
+ * connection timeout with no 5xx and EVERY presentation renewed (200, the same token back), and the API keeps serving.
  */
 // Never skips: integrationTestDatabaseReady() THROWS (TestDatabaseConfigError) when the validated TEST_* database pair is
 // missing or invalid, so without a database this file fails loudly instead of passing as skipped. It is called here, at
@@ -93,7 +93,7 @@ describe('POST /auth/refresh never deadlocks the connection pool (load-test §4.
     expect(options?.max).toBe(POOL_MAX);
   });
 
-  it(`one refresh token presented ${CONCURRENT} times at once on a ${POOL_MAX}-connection pool: no 5xx, one rotation, the rest reuse-detected, inside the connection timeout`, async () => {
+  it(`one refresh token presented ${CONCURRENT} times at once on a ${POOL_MAX}-connection pool: no 5xx, every presentation renewed with the same token, inside the connection timeout`, async () => {
     const { refreshToken } = await factory.loginTokens(staff);
 
     const started = Date.now();
@@ -104,10 +104,8 @@ describe('POST /auth/refresh never deadlocks the connection pool (load-test §4.
 
     const statuses = responses.map((r) => r.status);
     expect(statuses.filter((s) => s >= 500)).toEqual([]);
-    expect(statuses.filter((s) => s === 200)).toHaveLength(1);
-    expect(statuses.filter((s) => s === 401)).toHaveLength(CONCURRENT - 1);
-    for (const r of responses.filter((x) => x.status === 401))
-      expect(r.body.message).toMatch(/reuse/i);
+    expect(statuses).toEqual(Array.from({ length: CONCURRENT }, () => 200));
+    for (const r of responses) expect(r.body.refreshToken).toBe(refreshToken);
     expect(elapsed).toBeLessThan(WELL_INSIDE_CONNECT_TIMEOUT_MS);
   });
 

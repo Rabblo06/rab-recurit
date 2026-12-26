@@ -89,7 +89,7 @@ describeIfDb('profile devices and active sessions (integration)', () => {
     expect(rows[0]!.ipScope).toBe('private');
   });
 
-  it('3. refresh rotation never creates another session', async () => {
+  it('3. a refresh (renewal, A10) never creates another session', async () => {
     const user = await factory.createInternalManager(await factory.createOrganisation('dev3'), { permissions: 'production' });
     const login = await webLogin(user);
     const refreshed = await http().post('/rest/v1/auth/refresh').set({ Cookie: `rab_rt=${login.refresh}`, Origin: ORIGIN }).send({});
@@ -174,8 +174,8 @@ describeIfDb('profile devices and active sessions (integration)', () => {
     const all = await http().post('/rest/v1/profile/sessions/logout-all').set(asCookie(current.session)).send({});
     expect(all.status).toBeLessThan(300);
     expect((await http().get('/rest/v1/auth/me').set(asCookie(current.session))).status).toBe(401);
-    const rotated = await http().post('/rest/v1/auth/refresh').set({ Cookie: `rab_rt=${current.refresh}`, Origin: ORIGIN }).send({});
-    expect(rotated.status).toBe(401);
+    const refreshAfterLogoutAll = await http().post('/rest/v1/auth/refresh').set({ Cookie: `rab_rt=${current.refresh}`, Origin: ORIGIN }).send({});
+    expect(refreshAfterLogoutAll.status).toBe(401);
   });
 
   it('2/19. reloading (repeated cookie-first /auth/me and /profile/sessions) never creates a session; normal logout ends only this one', async () => {

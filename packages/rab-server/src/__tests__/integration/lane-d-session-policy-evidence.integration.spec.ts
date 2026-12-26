@@ -96,7 +96,7 @@ describeIfDb('lane D — session policy evidence (integration)', () => {
     expect(row.revoked_at).not.toBeNull();
   });
 
-  it('3: /auth/refresh rotates the token but never extends idle_expires_at or the absolute deadline', async () => {
+  it('3: /auth/refresh renews with the same token (A10) and never extends idle_expires_at or the absolute deadline', async () => {
     const staff = await factory.createStaff(org, { owner: manager, label: 'ldspi' });
     const device = await factory.loginTokens(staff);
     const sid = sidOf(device.accessToken);
@@ -104,14 +104,15 @@ describeIfDb('lane D — session policy evidence (integration)', () => {
       (await owner.query(`SELECT idle_expires_at, absolute_expires_at FROM core.user_session WHERE id = $1`, [sid]))[0] as { idle_expires_at: Date | null; absolute_expires_at: Date };
     const before = await read();
     await new Promise((resolve) => setTimeout(resolve, 1100));
-    const rotated = await refresh(device.refreshToken);
-    expect(rotated.status).toBe(200);
-    expect(rotated.body.refreshToken).not.toBe(device.refreshToken);
+    const renewed = await refresh(device.refreshToken);
+    expect(renewed.status).toBe(200);
+    expect(renewed.body.refreshToken).toBe(device.refreshToken);
     const after = await read();
     expect(new Date(after.absolute_expires_at).getTime()).toBe(new Date(before.absolute_expires_at).getTime());
     expect(after.idle_expires_at === null ? null : new Date(after.idle_expires_at).getTime()).toBe(before.idle_expires_at === null ? null : new Date(before.idle_expires_at).getTime());
-    // The old refresh token is single use (reuse is detected and the family revoked).
-    expect((await refresh(device.refreshToken)).status).toBe(401);
-    expect((await refresh(rotated.body.refreshToken)).status).toBe(401);
+    // A10 (owner 2026-12-26, Twenty parity): the same token renews again; nothing is revoked by presenting it twice.
+    expect((await refresh(device.refreshToken)).status).toBe(200);
+    const [session] = await owner.query(`SELECT revoked_at FROM core.user_session WHERE id = $1`, [sid]);
+    expect(session.revoked_at).toBeNull();
   });
 });
