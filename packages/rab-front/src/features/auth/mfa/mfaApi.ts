@@ -147,6 +147,9 @@ export function mfaErrorMessage(
       return 'Two-factor authentication is already on for your account.';
     case 'MFA_NOT_ENABLED':
       return 'Two-factor authentication is already off for your account.';
+    // tw-be's contract (owner rules R.1): MFA_REQUIRED_BY_ORGANISATION replaces MFA_REQUIRED_BY_POLICY, which goes with
+    // the AUTH_MFA_ENFORCE_* removal. Both are mapped until both server PRs have landed.
+    case 'MFA_REQUIRED_BY_ORGANISATION':
     case 'MFA_REQUIRED_BY_POLICY':
       // While the organisation's "Require two-factor" switch is on (owner rules R.1): the card hides "Turn off", so this
       // reaches only a page whose status was stale.
@@ -319,7 +322,8 @@ export async function regenerateRecoveryCodes(
  * - 200 `{ signedOut: true }`: two-factor is off and the server ended EVERY session of the account, this one included.
  *   The caller must leave the signed-in app at once.
  * - 204: an older server; two-factor is off, this session stays and the account's other sessions ended.
- * - 403 `MFA_REQUIRED_BY_POLICY`: the organisation's "Require two-factor" switch is on, so it can't be turned off.
+ * - 403 `MFA_REQUIRED_BY_ORGANISATION` (an older server: `MFA_REQUIRED_BY_POLICY`): the organisation's "Require
+ *   two-factor" switch is on, so it can't be turned off.
  * Only a literal `true` counts as signed out; anything else is the 204 case (the server's next 401 still ends a session
  * it revoked, so a malformed body can never keep a revoked session usable).
  */

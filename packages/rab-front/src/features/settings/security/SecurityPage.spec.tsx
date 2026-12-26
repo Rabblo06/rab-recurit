@@ -708,12 +708,12 @@ describe('turn off', () => {
       expect(toastSuccess).not.toHaveBeenCalled();
     });
 
-    it('a stale page (the switch went on after it loaded): the server’s MFA_REQUIRED_BY_POLICY is shown in the dialog and never signs out', async () => {
+    it('a stale page (the switch went on after it loaded): the server’s MFA_REQUIRED_BY_ORGANISATION is shown in the dialog and never signs out', async () => {
       status = ON;
       mount();
       await card();
       post.mockRejectedValueOnce(
-        httpError(403, { code: 'MFA_REQUIRED_BY_POLICY' }),
+        httpError(403, { code: 'MFA_REQUIRED_BY_ORGANISATION' }),
       );
       await openAndSubmit();
       expect(

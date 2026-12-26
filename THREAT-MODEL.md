@@ -16004,7 +16004,7 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **Actor → action → consequence considered:**
   - *A member turns two-factor off to dodge the organisation's rule:* the card offers no "Turn off" ("Your organisation
     requires it for your account, so it can’t be turned off."), and the server refuses anyway (403
-    `MFA_REQUIRED_BY_POLICY`, shown inside the dialog of a page whose status was stale; nothing changes, no sign-out).
+    `MFA_REQUIRED_BY_ORGANISATION`, or `MFA_REQUIRED_BY_POLICY` from an older server, shown inside the dialog of a page whose status was stale; nothing changes, no sign-out).
   - *Someone at an unlocked, signed-in browser turns it off:* the same proof as before (password and/or a current code or
     recovery code), the dialog says "You’ll be signed out on all devices." before the request, and the result is a
     sign-out everywhere, not continued access.

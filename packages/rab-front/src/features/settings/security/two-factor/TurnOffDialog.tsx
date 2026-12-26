@@ -24,7 +24,7 @@ import { useFactorChangeProof } from './useFactorChangeProof';
  * first ("You’ll be signed out on all devices."). On the server's 200 `{ signedOut: true }` (every session of the
  * account revoked, this one included) it leaves the app for the sign-in page at once, with no `/logout` call (the same
  * answer already cleared the cookies). While the organisation's "Require two-factor" switch is on, the card offers no
- * "Turn off" at all, and a stale page gets the server's 403 `MFA_REQUIRED_BY_POLICY` inside this dialog. The decision is
+ * "Turn off" at all, and a stale page gets the server's 403 `MFA_REQUIRED_BY_ORGANISATION` inside this dialog. The decision is
  * the server's answer, never the cached status: a malformed body can't keep a revoked session on screen.
  */
 export default function TurnOffDialog({

@@ -170,12 +170,15 @@ describe('disableTwoFactor (owner rules R.1: the server says whether this sessio
     }
   });
 
-  it('while the organisation requires it (403 MFA_REQUIRED_BY_POLICY) it rejects, with its own copy', async () => {
-    const refusal = httpError(403, { code: 'MFA_REQUIRED_BY_POLICY' });
-    post.mockRejectedValueOnce(refusal);
-    await expect(disableTwoFactor({ code: '123456' })).rejects.toBe(refusal);
-    expect(mfaErrorMessage(refusal, 'x')).toMatch(/can’t be turned off/);
-  });
+  it.each(['MFA_REQUIRED_BY_ORGANISATION', 'MFA_REQUIRED_BY_POLICY'])(
+    'while the organisation requires it (403 %s) it rejects, with its own copy',
+    async (code) => {
+      const refusal = httpError(403, { code });
+      post.mockRejectedValueOnce(refusal);
+      await expect(disableTwoFactor({ code: '123456' })).rejects.toBe(refusal);
+      expect(mfaErrorMessage(refusal, 'x')).toMatch(/can’t be turned off/);
+    },
+  );
 });
 
 describe('confirmSettingsEnrolment', () => {
