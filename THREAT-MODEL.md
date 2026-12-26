@@ -15794,3 +15794,19 @@ Reversal:   restore the three-browser install and projects on PRs: in ci-e2e.yam
   - `image-upload-throttle.spec.ts`: all six image upload handlers carry the 10-per-minute throttle;
   - rab-front `upload.spec.ts`, `ProfileFeedback.spec.tsx`, `AdminFeedbackFollowUp.spec.tsx`: the client fast-fail
     limit for photos and logos is 5 MB, matching the server.
+
+## 2026-12-26 — §6e licence gate: exact exception for the prebuilt libvips (owner answer A8 / H56, option (a); branch feat/s8-upload-image-reencode; no SQL, no runtime behaviour change)
+
+- **Surface:** `tools/check-licences.mjs` (the ci-security licence gate) and the new `tools/licence-exceptions.mjs`. The image gains `/app/THIRD-PARTY-NOTICES.md` (0444, root-owned).
+- **Change:** a package outside the global allowlist passes only through an entry keyed by exact name@version that also declares exactly the reviewed licence string. The only entries are `@img/sharp-libvips-linux-x64`, `-linux-arm64`, `-linuxmusl-x64` and `-linuxmusl-arm64`, all `@1.3.5`, all `LGPL-3.0-or-later`. The global allowlist is unchanged.
+- **Actor → action → consequence considered:**
+  - *A dependency update pulls a new libvips build (1.3.6, 1.4.0):* the gate fails again until someone reviews it and adds a new owner-dated entry.
+  - *A new dependency with LGPL or GPL arrives:* it still fails. The exception never matches by licence alone.
+  - *A listed package starts declaring another licence:* it fails.
+  - *An excepted package sits next to a real violation:* the violation is still reported, and the gate still exits 1.
+  - *The image is handed to a third party:* the notices file carries the LGPL-3.0-or-later notice, the licence text links, the libvips 8.18.8 and sharp-libvips 1.3.5 source links, and the path of the package README's per-library licence table.
+  - The image build fails if the notices file, the README or the 1.3.5 library is missing.
+- **Known limit:** the package ships no LGPL text file of its own (only its README table), so the notices file links to the GNU texts rather than embedding them. Embed them if the image is ever distributed.
+- **Not covered:** `@img/sharp-win32-x64@0.35.6` (`Apache-2.0 AND LGPL-3.0-or-later`, Windows developer installs only) still fails a local run on Windows. It is not shipped and is not on CI's Linux runners, and the owner approved only the 4 packages.
+- **SQL:** none.
+- **Tests:** `tools/licence-exceptions.test.mjs` (`node --test`, run in the constraints-and-licenses job before the gate). It checks the exact list. It runs the real script on fixture trees: the 4 builds at 1.3.5 pass and are named; 1.3.4 / 1.3.6 / 1.4.0 fail; another LGPL package fails; a changed licence fails; one excepted package does not hide a GPL package beside it.

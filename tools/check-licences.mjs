@@ -11,11 +11,21 @@
  * are not third-party and carry no open-source licence; they are listed, not licence-checked.
  *
  *   node tools/check-licences.mjs            # exit 1 on any third-party package outside the allowlist or without a licence
+ *
+ * A package outside the allowlist passes only through an exact name@version + licence entry in tools/licence-exceptions.mjs
+ * (owner-approved, tested by tools/licence-exceptions.test.mjs).
  */
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { PACKAGE_LICENCE_EXCEPTIONS, allowedByException } from './licence-exceptions.mjs';
 
-const ROOT = resolve(dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..');
+// --root <dir>: the workspace to check (tests only: tools/licence-exceptions.test.mjs runs this script on fixture trees).
+// CI runs it with no argument, so it checks this checkout.
+const ROOT_ARG = process.argv.indexOf('--root');
+const ROOT =
+  ROOT_ARG > 0 && process.argv[ROOT_ARG + 1]
+    ? resolve(process.argv[ROOT_ARG + 1])
+    : resolve(dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..');
 // The CI allowlist as it was, plus two permissive OSI-approved licences found once third-party packages were actually
 // checked (owner-vetoable, PR #19): MIT-0 (MIT without the attribution clause: nodemailer, postal-mime) and BlueOak-1.0.0
 // (a permissive model licence: lru-cache, minipass, glob's helpers).
@@ -98,13 +108,19 @@ for (const ws of SHIPPED) {
 
 const thirdParty = [...seen.values()].filter((p) => !p.firstParty);
 const firstParty = [...seen.values()].filter((p) => p.firstParty);
-const violations = thirdParty.filter((p) => !p.licence || !licenceAllowed(p.licence));
+// Exact name@version exceptions (tools/licence-exceptions.mjs): reported by name, never a wider allowlist.
+const excepted = thirdParty.filter((p) => p.licence && !licenceAllowed(p.licence) && allowedByException(p.name, p.version, p.licence));
+const violations = thirdParty.filter((p) => !p.licence || (!licenceAllowed(p.licence) && !allowedByException(p.name, p.version, p.licence)));
 const counts = new Map();
 for (const p of thirdParty) counts.set(p.licence ?? '(none)', (counts.get(p.licence ?? '(none)') ?? 0) + 1);
 
 console.log(`first-party workspaces (not licence-checked): ${firstParty.map((p) => p.name).sort().join(', ')}`);
 console.log(`third-party production packages checked: ${thirdParty.length}`);
 for (const [l, n] of [...counts].sort((a, b) => b[1] - a[1])) console.log(`  ${String(n).padStart(5)}  ${l}`);
+for (const p of excepted.sort((a, b) => a.name.localeCompare(b.name))) {
+  const e = PACKAGE_LICENCE_EXCEPTIONS.get(`${p.name}@${p.version}`);
+  console.log(`  allowed by exact exception: ${p.name}@${p.version} ${p.licence} (${e.approved}; via ${p.via})`);
+}
 if (missing.length) {
   console.error(`declared production dependencies not installed (${missing.length}):\n  ${missing.join('\n  ')}`);
 }
