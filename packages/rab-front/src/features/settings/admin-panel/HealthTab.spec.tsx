@@ -249,7 +249,7 @@ describe('BUG-033: a card key or status the client does not list never crashes t
     expect(within(summary).getByText('Warning')).toBeTruthy();
   });
 
-  it('an unknown key and an unknown status render a neutral icon, label and pill with the card data', async () => {
+  it('an unknown key renders a neutral icon and label, an unknown status a warning pill, with the card data', async () => {
     routeGet(get, {
       '/admin/health/report': {
         checkedAt: at,
@@ -267,8 +267,20 @@ describe('BUG-033: a card key or status the client does not list never crashes t
     const summary = screen.getByText('Other check', { selector: 'summary > span' }).closest('summary')!;
     expect(summary.querySelector('svg')).toBeTruthy();
     const pill = within(summary).getByText('Unknown');
-    expect(pill.className.trim()).toBe('ap-pill');
+    expect(pill.className.split(/\s+/).sort()).toEqual(['ap-pill', 'ap-warn']);
     expect(screen.getByText('7 ms')).toBeTruthy();
     expect(within(screen.getByLabelText('Other check details')).getByText('3')).toBeTruthy();
+  });
+
+  it('a key or status named like an inherited property (toString / constructor) falls back too', async () => {
+    routeGet(get, {
+      '/admin/health/report': { checkedAt: at, attention: 1, cards: [{ key: 'toString', status: 'constructor', detail: 'Prototype-named card · 2 ms', latencyMs: 2 }] },
+      '/admin/queues': queues,
+    });
+    renderWithQuery(<HealthTab />);
+    expect(await screen.findByText('Prototype-named card · 2 ms')).toBeTruthy();
+    const summary = screen.getByText('Other check', { selector: 'summary > span' }).closest('summary')!;
+    expect(summary.querySelector('svg')).toBeTruthy();
+    expect(within(summary).getByText('Unknown').className.split(/\s+/).sort()).toEqual(['ap-pill', 'ap-warn']);
   });
 });

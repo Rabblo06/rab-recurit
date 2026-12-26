@@ -23,12 +23,15 @@ const STATUS_PILL: Record<HealthStatus, [string, string]> = {
 };
 /**
  * BUG-033: the lookups above are keyed by what the server sends, and a deployed bundle can be older than the server (a
- * card or status added later). An unknown key or status renders a neutral icon / label / pill with the card's own data,
- * never an undefined component (which took the whole tab down to the error page).
+ * card or status added later). An unknown key renders a neutral icon and label with the card's own data; an unknown
+ * status is a warning pill (fail closed: the server counts every status other than healthy as needing attention). Never
+ * an undefined component, which took the whole tab down to the error page. Own keys only, so a value named like an
+ * inherited property ('constructor', 'toString') falls back too.
  */
 function healthCardView(c: Pick<HealthCard, 'key' | 'status'>): { Icon: typeof IconDatabase; label: string; tone: string; statusLabel: string } {
-  const [tone, statusLabel] = STATUS_PILL[c.status] ?? ['', 'Unknown'];
-  return { Icon: HEALTH_ICON[c.key] ?? IconCircleDashed, label: CARD_LABEL[c.key] ?? 'Other check', tone, statusLabel };
+  const [tone, statusLabel] = Object.hasOwn(STATUS_PILL, c.status) ? STATUS_PILL[c.status] : ['ap-warn', 'Unknown'];
+  const known = Object.hasOwn(HEALTH_ICON, c.key);
+  return { Icon: known ? HEALTH_ICON[c.key] : IconCircleDashed, label: Object.hasOwn(CARD_LABEL, c.key) ? CARD_LABEL[c.key] : 'Other check', tone, statusLabel };
 }
 const STATES: Array<{ id: JobState; label: string }> = [
   { id: 'failed', label: 'Failed' },
