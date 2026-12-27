@@ -251,7 +251,7 @@ describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
     // The grant belongs to THIS session only: another (stale) session of the same admin has none (owner H87 removed the
     // maintenance-mode step-up this used to probe, so the mechanism is checked directly).
     const other = await staleToken(admin);
-    await expect(stepUp.assertRecentStepUp({ organisationId: admin.organisationId, workspaceId: null, userId: admin.userId, role: '', sessionId: sidOf(other) })).rejects.toMatchObject({ response: { code: 'STEP_UP_REQUIRED' } });
+    await expect(stepUp.assertRecentStepUp({ organisationId: admin.organisationId, workspaceId: null, userId: admin.userId, sessionId: sidOf(other) })).rejects.toMatchObject({ response: { code: 'STEP_UP_REQUIRED' } });
   });
 
   it('a FRESH sign-in counts as the step-up for its own session (no prompt right after signing in); a refresh never creates one', async () => {
