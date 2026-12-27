@@ -284,7 +284,10 @@ describeIfDb('H103: change your own email, like Twenty (integration)', () => {
   it('ABUSE: a member of more than one workspace is refused with Twenty\'s message (owner 04:30)', async () => {
     const { organisationId, managers } = await seededOrg('own6', 2);
     const [me, other] = managers as [TestIdentity, TestIdentity];
-    await owner.transaction((m) => insertMembership(m, organisationId, me.userId, other.workspaceId!));
+    // A second membership row in another workspace. The database allows at most ONE active membership per user
+    // (workspace_membership_one_active_per_user), so the other row is a suspended one; R3 counts every row, like Twenty's
+    // countUserWorkspaces counts every userWorkspace.
+    await owner.transaction((m) => insertMembership(m, organisationId, me.userId, other.workspaceId!, 'suspended'));
     const token = await webToken(me);
 
     expect((await profile(token)).body).toMatchObject({ canChangeEmail: false, emailChangeBlockedReason: 'MULTIPLE_WORKSPACES' });

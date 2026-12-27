@@ -150,7 +150,9 @@ export class EmailChangeService {
 
   /** A fresh token for the caller's own open request; null when it is no longer open (confirmed, cancelled or expired). */
   async refreshOwnRequestTx(manager: EntityManager, p: { requestId: string; userId: string; tokenHash: string }): Promise<{ newEmail: string; expiresAt: Date } | null> {
-    const [row] = await manager.query<Array<{ new_email: string; expires_at: Date }>>(OWN_REQUEST_REFRESH_SQL, [p.requestId, p.tokenHash, p.userId]);
+    // TypeORM's manager.query() returns [rows, rowCount] for an UPDATE (RETURNING included), not the rows themselves.
+    const [rows] = await manager.query<[Array<{ new_email: string; expires_at: Date }>, number]>(OWN_REQUEST_REFRESH_SQL, [p.requestId, p.tokenHash, p.userId]);
+    const row = rows?.[0];
     return row ? { newEmail: row.new_email, expiresAt: row.expires_at } : null;
   }
 
