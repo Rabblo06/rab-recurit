@@ -236,6 +236,8 @@ export const AuditAction = {
   /** Server-path provisioning: the attempt rolled back and FAILED was recorded. `metadata.safeError` is a fixed label or SQLSTATE only. */
   MANAGER_WORKSPACE_PROVISIONING_FAILED: 'manager_workspace.provisioning_failed',
   REFRESH_TOKEN_REUSE_DETECTED: 'auth.refresh_reuse_detected',
+  /** Owner H69 (1b): a renew came from a different IP address or user agent than the session's sign-in. */
+  SESSION_RENEWED_FROM_NEW_CLIENT: 'auth.session_renewed_from_new_client',
   /** P0.2: an authenticated caller presented a refresh token belonging to a DIFFERENT user at logout. The call is rejected (never revokes), this event records the attempt. See refresh-token.service.ts's revokeByToken doc comment. */
   LOGOUT_TOKEN_OWNERSHIP_MISMATCH: 'auth.logout_token_ownership_mismatch',
   PLATFORM_ADMIN_GRANTED: 'platform_admin.granted',
