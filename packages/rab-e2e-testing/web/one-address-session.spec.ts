@@ -101,13 +101,20 @@ const ABANDONED_NAVIGATION = /NS_BINDING_ABORTED|NS_ERROR_FAILURE|Not attached t
 // browser-initiated GET / (Sec-Fetch-Site: none, reused connection), which loaded. Playwright passes Juggler's error
 // code through as is, so a code Juggler has no name for arrives as "<unknown error>". Other browsers never match it.
 const FIREFOX_ABANDONED_NAVIGATION = /page\.reload: <unknown error>$/m;
+// WebKit only, BUG-041 (owner question H117): "page.reload: Navigation canceled by policy check" (CI run 52099151890
+// attempt 2, 62b8cdea6, single-webkit: the first test's reloadSignedOut right after the sign-out, fullLoad's reload). The
+// app's own redirect to /login (api.ts clearSessionAndRedirect) started first, and WebKit cancelled the reload in its
+// navigation-policy step: the same supersession that "Frame load interrupted" reports later in a load. Other browsers
+// never match it.
+const WEBKIT_ABANDONED_NAVIGATION = /page\.reload: Navigation canceled by policy check/;
 
 function isAbandonedNavigation(page: Page, error: unknown): boolean {
   const message = String(error);
   if (ABANDONED_NAVIGATION.test(message)) return true;
+  const browserName = page.context().browser()?.browserType().name();
   return (
-    page.context().browser()?.browserType().name() === 'firefox' &&
-    FIREFOX_ABANDONED_NAVIGATION.test(message)
+    (browserName === 'firefox' && FIREFOX_ABANDONED_NAVIGATION.test(message)) ||
+    (browserName === 'webkit' && WEBKIT_ABANDONED_NAVIGATION.test(message))
   );
 }
 
