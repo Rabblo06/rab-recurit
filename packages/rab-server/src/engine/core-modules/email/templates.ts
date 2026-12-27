@@ -118,13 +118,16 @@ function plainEmail(subject: string, paragraphs: string[], action?: { label: str
   return { subject, html, text };
 }
 
-/** CF-04: sent to the NEW address only. Proves control of it; the account's email does not change until this is used. */
+/**
+ * CF-04: sent to the NEW address only. Proves control of it; the account's email does not change until this is used.
+ * Owner H103 (27 Dec 2026): only the account's own user can ask for this now, so the copy says "You asked".
+ */
 export function renderEmailChangeVerificationEmail(params: { confirmUrl: string; expiresInHours: number }): RenderedEmail {
   return plainEmail(
     'Confirm your new Crewflow sign-in email',
     [
-      'Your Crewflow administrator asked to make this address the sign-in email for your account.',
-      `Confirm it within ${params.expiresInHours} hours. Until you do, the account keeps its current email.`,
+      'You asked to make this address the sign-in email for your Crewflow account.',
+      `Confirm it within ${params.expiresInHours} ${params.expiresInHours === 1 ? 'hour' : 'hours'}. Until you do, the account keeps its current email.`,
       'If you did not expect this, ignore this email. Nothing will change.',
     ],
     { label: 'Confirm this email', url: params.confirmUrl },
@@ -137,8 +140,8 @@ export function renderEmailChangeNoticeEmail(params: { firstName: string; stage:
   return params.stage === 'requested'
     ? plainEmail('A change to your Crewflow sign-in email was requested', [
         greeting,
-        'Your administrator asked to change the sign-in email for your Crewflow account. It only changes once the new address is confirmed.',
-        'If you did not expect this, contact your administrator straight away.',
+        'Someone signed in to your Crewflow account asked to change its sign-in email. It only changes once the new address is confirmed.',
+        'If this was not you, change your password and contact your administrator straight away.',
       ])
     : plainEmail('Your Crewflow sign-in email was changed', [
         greeting,

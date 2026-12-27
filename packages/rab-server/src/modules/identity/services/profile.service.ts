@@ -18,6 +18,7 @@ import { UpdateProfileDto } from '../dto/update-profile.dto';
 import { UpdateUserPreferenceDto } from '../dto/update-user-preference.dto';
 import { NotificationPreference, User, UserPreference, UserSession } from '../entities';
 import { usableUserSessionSql } from '../../../engine/core-modules/auth/services/session-validity.service';
+import { OwnEmailChangeService, OwnEmailChangeState } from './own-email-change.service';
 
 export interface ProfileResponse {
   id: string;
@@ -27,6 +28,9 @@ export interface ProfileResponse {
   jobTitle: string | null;
   avatarKey: string | null;
 }
+
+/** GET /profile only: whether the caller may change their own email now, and their own open request (owner H103). */
+export type ProfileWithEmailChange = ProfileResponse & OwnEmailChangeState;
 
 export interface SessionSummary {
   familyId: string;
@@ -66,14 +70,16 @@ export class ProfileService implements OnModuleInit {
     private readonly fileService: FileService,
     private readonly fileRegistry: FileAccessRegistry,
     private readonly entityCache: CoreEntityCacheService,
+    private readonly ownEmailChange: OwnEmailChangeService,
   ) {}
 
-  async getProfile(ctx: AuthContext): Promise<ProfileResponse> {
-    return this.tenantContext.runInTenantContext(ctx, async (manager) => {
+  async getProfile(ctx: AuthContext): Promise<ProfileWithEmailChange> {
+    const profile = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       const user = await manager.findOneOrFail(User, { where: { id: ctx.userId } });
       const jobTitle = await this.getJobTitle(manager, ctx.userId);
       return this.toProfileResponse(user, jobTitle);
     });
+    return { ...profile, ...(await this.ownEmailChange.state(ctx)) };
   }
 
   async updateProfile(ctx: AuthContext, dto: UpdateProfileDto): Promise<ProfileResponse> {
