@@ -96,9 +96,11 @@ export class PlatformAdminService {
    * `revokeSessionsForPrivilegedGrant`); revoke ends the demoted admin's inspect sessions (CF-02). Both audit rows carry
    * the reason.
    */
-  async grant(actorCtx: PlatformAdminActor, targetUserId: string, input: { reason?: unknown }): Promise<{ granted: boolean; revokedSessions: number }> {
+  async grant(actorCtx: PlatformAdminActor, rawTargetUserId: string, input: { reason?: unknown }): Promise<{ granted: boolean; revokedSessions: number }> {
     const reason = await this.preflight(actorCtx, input);
-    if (!isUuid(targetUserId)) throw new NotFoundException('User not found.');
+    if (!isUuid(rawTargetUserId)) throw new NotFoundException('User not found.');
+    // #573 review M-1: one canonical (lower-case) id from here on; PostgreSQL's uuid compares case-insensitively.
+    const targetUserId = rawTargetUserId.toLowerCase();
     await this.stepUpReauth.assertRecentStepUp(stepUpCtxOf(actorCtx), 'platform.admin.grant');
     // Bound to the ACTOR's own organisation: `platform_admin`'s own policies never reference `current_org()`, but the audit
     // row must satisfy `audit_log`'s FORCEd `organisation_id = current_org()` policy in the same transaction.
@@ -133,10 +135,12 @@ export class PlatformAdminService {
   }
 
   /** See `grant()`: same order, plus never yourself and never the last active platform admin (race-safe). */
-  async revoke(actorCtx: PlatformAdminActor, targetUserId: string, input: { reason?: unknown }): Promise<{ revoked: boolean }> {
+  async revoke(actorCtx: PlatformAdminActor, rawTargetUserId: string, input: { reason?: unknown }): Promise<{ revoked: boolean }> {
     const reason = await this.preflight(actorCtx, input);
-    if (!isUuid(targetUserId)) throw new NotFoundException('User not found.');
-    if (targetUserId === actorCtx.userId) {
+    if (!isUuid(rawTargetUserId)) throw new NotFoundException('User not found.');
+    // #573 review M-1: compare and use only the canonical id, so an upper-case own id is still "yourself".
+    const targetUserId = rawTargetUserId.toLowerCase();
+    if (targetUserId === actorCtx.userId.toLowerCase()) {
       throw new ConflictException({ code: 'PLATFORM_ADMIN_SELF_REMOVAL', message: 'You can’t remove yourself as a platform admin. Ask another platform admin to do it.' });
     }
     await this.stepUpReauth.assertRecentStepUp(stepUpCtxOf(actorCtx), 'platform.admin.revoke');
@@ -192,14 +196,17 @@ export class PlatformAdminService {
    */
   async setAccess(
     actorCtx: PlatformAdminActor,
-    targetUserId: string,
+    rawTargetUserId: string,
     input: { canImpersonate?: unknown; code?: string; reason?: unknown },
   ): Promise<{ changed: boolean; canImpersonate: boolean; endedInspectSessions: number }> {
     const reason = await this.preflight(actorCtx, input);
     if (typeof input?.canImpersonate !== 'boolean') throw new BadRequestException('canImpersonate must be true or false.');
     const canImpersonate = input.canImpersonate;
-    if (!isUuid(targetUserId)) throw new NotFoundException('Platform admin not found.');
-    if (targetUserId === actorCtx.userId) {
+    if (!isUuid(rawTargetUserId)) throw new NotFoundException('Platform admin not found.');
+    // #573 review M-1: `isUuid` accepts upper case and `user_id` is a uuid column, so an exact string compare let an admin
+    // name THEMSELVES in upper case. One canonical id, used for the self check and every statement below.
+    const targetUserId = rawTargetUserId.toLowerCase();
+    if (targetUserId === actorCtx.userId.toLowerCase()) {
       throw new ConflictException({ code: 'PLATFORM_ADMIN_SELF_ACCESS_CHANGE', message: 'You can’t change your own Admin Inspect access. Ask another platform admin.' });
     }
     // The target must be an active platform admin; checked before the code so a typo'd target spends no code (re-checked

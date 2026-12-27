@@ -75,6 +75,8 @@ export const AuditAction = {
   ADMIN_INSPECT_STARTED: 'admin.inspect_started',
   ADMIN_INSPECT_ENDED: 'admin.inspect_ended',
   ADMIN_INSPECT_MUTATION_REFUSED: 'admin.inspect_mutation_refused',
+  /** #573 review L-3: a refused Admin Inspect start (no right, or two-factor off); metadata `{ reason, targetUserId }`. */
+  ADMIN_INSPECT_REFUSED: 'admin.inspect_refused',
   /** Platform Admin Panel operations (`platform-admin/admin-panel-audit-actions.ts`); values are filtered on by `core.admin_list_audit_events`. */
   ADMIN_SESSIONS_REVOKED: 'admin.sessions_revoked',
   ADMIN_QUEUE_JOBS_RETRIED: 'admin.queue_jobs_retried',

@@ -99,6 +99,10 @@ describeIfDb('AS-12: Admin Inspect needs can_impersonate and two-factor, like Tw
     expect(res.body.sessionId).toBeUndefined();
     expect(await openInspect(admin.userId)).toBe(0);
     expect(await audits('admin.inspect_started', { actor: admin.userId })).toHaveLength(0);
+    // #573 review L-3: the refusal leaves exactly one trace (ids and the reason only), and no inspect session row.
+    const refused = await audits('admin.inspect_refused', { actor: admin.userId });
+    expect(refused.map((r) => r.metadata)).toEqual([{ reason: 'no_right', targetUserId: plain.userId }]);
+    expect((await owner.query(`SELECT count(*)::int AS n FROM core.admin_inspect_session WHERE admin_user_id = $1`, [admin.userId]))[0].n).toBe(0);
   });
 
   it('ABUSE: the right without two-factor is refused (403); two-factor without the right is refused too; both together work', async () => {
@@ -110,6 +114,7 @@ describeIfDb('AS-12: Admin Inspect needs can_impersonate and two-factor, like Tw
     expect(noFactor.status).toBe(403);
     expect(noFactor.body.code).toBe('INSPECT_NOT_ALLOWED');
     expect(await openInspect(admin.userId)).toBe(0);
+    expect((await audits('admin.inspect_refused', { actor: admin.userId })).map((r) => r.metadata.reason)).toEqual(['no_two_factor']);
 
     const { token } = await factory.loginInspectReady(admin); // flag true + two-factor on
     await setFlag(admin.userId, false);
@@ -218,6 +223,23 @@ describeIfDb('AS-12: Admin Inspect needs can_impersonate and two-factor, like Tw
     expect({ status: self.status, code: self.body.code }).toEqual({ status: 409, code: 'PLATFORM_ADMIN_SELF_ACCESS_CHANGE' });
     expect(await flagOf(actor.userId)).toBe(false);
 
+    // #573 review M-1: the actor's own id in UPPER case is still "yourself" (uuid compares case-insensitively).
+    const upper = actor.userId.toUpperCase();
+    expect(upper).not.toBe(actor.userId);
+    const selfUpper = await setAccess(token, upper, { canImpersonate: true, code: codeAt(secret, 0), reason: 'give myself inspect' });
+    expect({ status: selfUpper.status, code: selfUpper.body.code }).toEqual({ status: 409, code: 'PLATFORM_ADMIN_SELF_ACCESS_CHANGE' });
+    expect(await flagOf(actor.userId)).toBe(false);
+    expect(await audits('platform.admin.access_changed', { actor: actor.userId })).toHaveLength(0);
+    const actorCtx = { organisationId: actor.organisationId, workspaceId: actor.workspaceId, userId: actor.userId, sessionId: sidOf(token) };
+    const selfRevoke = (await platformAdmin.revoke(actorCtx, upper, { reason: 'remove myself' }).catch((e: unknown) => e)) as { getResponse?: () => unknown };
+    expect(selfRevoke.getResponse?.()).toMatchObject({ code: 'PLATFORM_ADMIN_SELF_REMOVAL' });
+    expect(await flagOf(actor.userId)).toBe(false); // still an active admin row (revoke refused)
+    await setFlag(actor.userId, true);
+    const inspectSelf = await startInspect(token, upper);
+    expect(inspectSelf.status).toBe(400);
+    expect(await openInspect(actor.userId)).toBe(0);
+    await setFlag(actor.userId, false);
+
     expect((await setAccess(token, plain.userId, { canImpersonate: true, code: codeAt(secret, 0), reason: 'not an admin' })).status).toBe(404);
     expect((await setAccess(token, randomUUID(), { canImpersonate: true, code: codeAt(secret, 0), reason: 'unknown user' })).status).toBe(404);
 
@@ -232,6 +254,35 @@ describeIfDb('AS-12: Admin Inspect needs can_impersonate and two-factor, like Tw
     ]) {
       expect((await setAccess(token, plain.userId, body)).status).toBe(400);
     }
+  });
+
+  it('ABUSE (#573 review L-2): an actor in ANOTHER organisation turning the right off ends the target admin\'s open inspect session, so turning it back on revives nothing', async () => {
+    await earlyInStep(10);
+    const home = await seeded('as12j-home', 0);
+    const target = home.admins[0]!;
+    const away = await seeded('as12j-away', 0);
+    const actor = away.admins[0]!;
+    expect(actor.organisationId).not.toBe(target.organisationId);
+    const { token: targetToken } = await factory.loginInspectReady(target);
+    const { token: actorToken, secret } = await factory.loginInspectReady(actor);
+
+    const started = await startInspect(targetToken, home.plain.userId);
+    expect(started.status).toBe(201);
+    const sessionId = started.body.sessionId as string;
+    expect(await openInspect(target.userId)).toBe(1);
+
+    const off = await setAccess(actorToken, target.userId, { canImpersonate: false, code: codeAt(secret, 0), reason: 'cross-org switch off' });
+    expect(off.status).toBe(200);
+    expect(off.body).toEqual({ changed: true, canImpersonate: false, endedInspectSessions: 1 });
+    expect(await openInspect(target.userId)).toBe(0);
+    const [offAudit] = await audits('platform.admin.access_changed', { actor: actor.userId, target: target.userId });
+    expect(offAudit!.metadata).toMatchObject({ canImpersonate: { before: true, after: false }, endedInspectSessions: 1 });
+
+    const on = await setAccess(actorToken, target.userId, { canImpersonate: true, code: codeAt(secret, 1), reason: 'cross-org switch on' });
+    expect(on.status).toBe(200);
+    // The old session id stays dead: the header resolves to the admin's own identity, no new start, no new audit.
+    expect((await profileAs(targetToken, sessionId)).body.id).toBe(target.userId);
+    expect(await audits('admin.inspect_started', { actor: target.userId })).toHaveLength(1);
   });
 
   // -------------------------------------------------------------------------------------------------- grant / re-grant
