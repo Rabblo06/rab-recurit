@@ -159,11 +159,12 @@ describe('H140: the shipped floor', () => {
 });
 
 describe('H140 abuse: the locked runner rule (assertFreshInstallFloor), every owner-login start / release step / dry run', () => {
-  const base = { codeVersion: '0.8.0', instanceVersions: [] as string[], fresh: false, pending: 3, unrestrictedTarget: false };
+  // Review-591 L-1, option (3): the rule takes no target, so local / test has no exemption.
+  const base = { codeVersion: '0.8.0', instanceVersions: [] as string[], fresh: false, pending: 3 };
   const refusal = (over: Partial<typeof base>) => thrown(() => assertFreshInstallFloor({ ...base, ...over }));
 
   it('a 0.6.0 logbook is refused in EVERY target, with or without pending migrations, fresh proof or not', () => {
-    for (const over of [{}, { pending: 0 }, { unrestrictedTarget: true }, { fresh: true }, { instanceVersions: ['0.6.0', '0.8.0'] }]) {
+    for (const over of [{}, { pending: 0 }, { fresh: true }, { instanceVersions: ['0.6.0', '0.8.0'] }]) {
       const error = refusal({ instanceVersions: ['0.4.0', '0.6.0'], ...over });
       expect(error).toBeInstanceOf(FreshInstallRequiredError);
       expect(error!.message).toBe(FRESH_INSTALL_REQUIRED_MESSAGE);
@@ -171,17 +172,22 @@ describe('H140 abuse: the locked runner rule (assertFreshInstallFloor), every ow
     }
   });
 
-  it('production: a pre-logbook history with migrations pending is refused (R254 / R256 / a 0.6.0 that never recorded a row)', () => {
+  it('every target, local / test included (review-591 L-1 (3)): a pre-logbook history with migrations pending is refused (R254 / R256 / a 0.6.0 that never recorded a row)', () => {
     expect(refusal({})).toBeInstanceOf(FreshInstallRequiredError);
     expect((refusal({}) as FreshInstallRequiredError).detail).toMatch(/no upgrade logbook row of 0\.8\.0 or later/);
+    // Lead B (2026-12-28): this exact case names the release-step setting as a possible cause (a setting name, no value or secret).
+    const detail = (refusal({}) as FreshInstallRequiredError).detail;
+    expect(detail).toMatch(/CREWFLOW_MIGRATE_ON_START=false, which record no logbook row/);
+    expect(detail).not.toMatch(/postgres|:\/\/|password/i);
+    // ...and only this case: the older-rows refusal does not carry it.
+    expect((refusal({ instanceVersions: ['0.6.0'] }) as FreshInstallRequiredError).detail).not.toMatch(/CREWFLOW_MIGRATE_ON_START/);
   });
 
-  it('allowed: a fresh install, nothing pending, a database 0.8.0 installed, local / test without a logbook, an older code version', () => {
+  it('allowed: a fresh install, nothing pending, a database 0.8.0 installed, an older code version', () => {
     expect(refusal({ fresh: true })).toBeNull();
     expect(refusal({ pending: 0 })).toBeNull();
     expect(refusal({ instanceVersions: ['0.8.0'] })).toBeNull();
     expect(refusal({ instanceVersions: ['0.8.0', '0.8.1'], codeVersion: '0.9.0' })).toBeNull();
-    expect(refusal({ unrestrictedTarget: true })).toBeNull();
     expect(refusal({ codeVersion: '0.7.1', instanceVersions: ['0.6.0'] })).toBeNull();
     expect(thrown(() => assertFreshInstallFloor({ ...base, floor: null, instanceVersions: ['0.6.0'] }))).toBeNull();
   });
@@ -250,6 +256,9 @@ describe('H140 abuse: the locked runner rule (assertFreshInstallFloor), every ow
     const runner = readFileSync(join(SRC, 'database/typeorm/scripts/migrate/locked-migration-runner.ts'), 'utf8');
     expect(runner).toMatch(/const freshInstallFloor = resolveFreshInstallFloor\(options\.freshInstallFloor, env\);/);
     expect(runner).not.toMatch(/if \(options\.freshInstallFloor\)/);
+    // Review-591 L-1 (3): the floor call carries no target (no local / test exemption).
+    const call = runner.slice(runner.indexOf('assertFreshInstallFloor({'), runner.indexOf('});', runner.indexOf('assertFreshInstallFloor({')));
+    expect(call).not.toMatch(/unrestrictedTarget|guarded\.target/);
     expect(runner.indexOf('resolveFreshInstallFloor(options.freshInstallFloor, env)')).toBeLessThan(runner.indexOf('dataSource.createQueryRunner()'));
   });
 });
@@ -263,12 +272,19 @@ describe('H140 abuse: the upgrade logbook check (decideUpgradeStart) at 0.8.0 wi
     }
   });
 
-  it('nothing recorded: no adoption at the floor, --force does not skip it; local / test stays unchecked (harness exemption)', () => {
+  it('nothing recorded: no adoption at the floor, --force does not skip it, and local / test is refused too (review-591 L-1 (3))', () => {
     const r256 = { kind: 'release' as const, release: 'R256', beyond: [], remaining: 9 };
-    for (const over of [{ attribution: r256 }, { attribution: r256, force: true }, { attribution: null }, { attribution: { kind: 'older' as const, detail: 'x' }, force: true }]) {
-      expect(thrown(() => decideUpgradeStart(facts({ ledgerExists: false, hasInstanceRows: false, ...over })))?.name).toBe('FreshInstallRequiredError');
+    for (const unrestrictedTarget of [false, true]) {
+      for (const over of [{ attribution: r256 }, { attribution: r256, force: true }, { attribution: null }, { attribution: { kind: 'older' as const, detail: 'x' }, force: true }]) {
+        const error = thrown(() => decideUpgradeStart(facts({ ledgerExists: false, hasInstanceRows: false, unrestrictedTarget, ...over })));
+        expect([unrestrictedTarget, error?.name, error?.message]).toEqual([unrestrictedTarget, 'FreshInstallRequiredError', FRESH_INSTALL_REQUIRED_MESSAGE]);
+      }
     }
-    expect(decideUpgradeStart(facts({ ledgerExists: false, hasInstanceRows: false, attribution: r256, unrestrictedTarget: true }))).toMatchObject({ kind: 'unchecked' });
+    // Moved, not removed: before (3) this asserted `unchecked` for local / test; the pre-floor model (floor null, specs only)
+    // keeps that branch.
+    expect(decideUpgradeStart(facts({ ledgerExists: false, hasInstanceRows: false, attribution: r256, unrestrictedTarget: true, freshInstallFloor: null, upgradeFrom: { '0.8.0': ['0.7.0'] } }))).toMatchObject({
+      kind: 'unchecked',
+    });
   });
 
   it('a fresh install, a repeated or resumed start of 0.8.0 go on; only forced 0.8.0 rows are refused unless --force', () => {

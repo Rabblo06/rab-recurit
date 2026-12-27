@@ -488,7 +488,6 @@ export async function runLockedMigrations(options: LockedMigrationOptions): Prom
             instanceVersions: versions,
             fresh: classification.state === 'EMPTY' || classification.state === 'BOOTSTRAP-PARTIAL' || proof.fresh,
             pending: pendingBefore.length,
-            unrestrictedTarget: guarded.target === 'local' || guarded.target === 'test',
           });
         } catch (error) {
           if (error instanceof FreshInstallRequiredError) log(`fresh-install floor: refused: ${error.detail}`);

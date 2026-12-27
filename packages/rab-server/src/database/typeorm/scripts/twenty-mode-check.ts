@@ -41,6 +41,8 @@ import { join, resolve } from 'node:path';
 import { Client } from 'pg';
 
 import { scramSha256Verifier } from '../../owner-login/owner-credential';
+import { FRESH_INSTALL_REQUIRED_MESSAGE } from '../../../engine/core-modules/upgrade/upgrade-version';
+import { migrationApprovalToken } from './migrate/migration-approval';
 import { compareWithGolden, readSecurityPostureGoldens } from '../core/security-posture';
 
 class Refusal extends Error {}
@@ -838,7 +840,7 @@ async function lifecycle(ctx: Ctx, major: number): Promise<ScenarioReport[]> {
     await partial(tpl, STOP_BEFORE, r);
   });
 
-  await step('BEHIND-1', 'pending on a NON-fresh database in token mode: 65 without/with a wrong token; deploy-prepare check prints the token (exit 3); the right token passes the approval and the 0.8.0 start is refused (65, refused-populated, nothing applied)', async (r) => {
+  await step('BEHIND-1', 'pending on a NON-fresh pre-logbook database in token mode: 65 without/with a wrong token; the deploy-prepare check run is refused by the fresh-install floor (65, nothing applied, no token printed); the right token (computed) is still refused (65, the floor message, nothing applied)', async (r) => {
     const db = dbName('behind');
     r.database = db;
     // Past the ROW_COPY trio, then tenant data: NOT a proven fresh install (a proven fresh install may apply the whole chain
@@ -852,36 +854,72 @@ async function lifecycle(ctx: Ctx, major: number): Promise<ScenarioReport[]> {
     const wrong = await child(db, { CREWFLOW_MIGRATION_APPROVAL_MODE: 'token', CREWFLOW_MIGRATION_APPROVED: `sha256:${'0'.repeat(64)}` });
     expect(r, wrong.exitCode === EXIT.behind, `token mode, wrong token: exit 65 (${summary(wrong)})`);
     expect(r, JSON.stringify((await readState(ctx, db)).ledger) === JSON.stringify(before.ledger), 'nothing applied by the refused runs');
-    let token: string | null = null;
+    // Review-591 L-1 (3): the fresh-install floor refuses this pre-logbook database in check mode too, before the approval
+    // gate, so deploy-prepare prints no token any more. The token is computed from the exact pending set instead
+    // (migrationApprovalToken, the same function deploy-prepare prints it with), so the right-token case still runs.
+    const pendingNames = chainMigrationNames().filter((n) => !before.ledger.includes(n));
+    const token = migrationApprovalToken(pendingNames);
     if (existsSync(DEPLOY_PREPARE)) {
       // Token mode must be set on deploy-prepare's OWN environment (childEnvironment builds a clean one): since BC-11 (owner
-      // decision 2026-11-05, Agent 2 d27a371a) an unset mode defaults to `none` and applies (see BEHIND-2).
+      // decision 2026-11-05, Agent 2 d27a371a) an unset mode defaults to `none` and applies (see BEHIND-2b).
       const check = await runChild(DEPLOY_PREPARE, childEnvironment(ownerUrl(ctx, db), { CREWFLOW_MIGRATE_ON_START: undefined, CREWFLOW_MIGRATION_APPROVAL_MODE: 'token' }));
-      token = check.lines.map((l) => /approval token for exactly this set: (\S+)/.exec(l)?.[1]).find(Boolean) ?? null;
-      expect(r, check.exitCode === 3 && token !== null, `deploy-prepare check run: exit 3 and prints the token (exit ${check.exitCode}; ${check.lines.slice(-2).join(' | ').slice(0, 220)})`);
+      const printed = check.lines.some((l) => /approval token for exactly this set: /.test(l));
+      expect(r, check.exitCode === EXIT.behind && !printed, `deploy-prepare check run: refused 65 by the fresh-install floor, no token printed (exit ${check.exitCode}; ${check.lines.slice(-2).join(' | ').slice(0, 220)})`);
+      expect(r, check.lines.some((l) => l.includes(`FreshInstallRequiredError: ${FRESH_INSTALL_REQUIRED_MESSAGE}`)), 'deploy-prepare check run: the exact owner message');
       expect(r, JSON.stringify((await readState(ctx, db)).ledger) === JSON.stringify(before.ledger), 'deploy-prepare check run (token mode, no token) applied nothing');
     } else {
       r.failures.push('FAIL: deploy-prepare.js not built');
     }
-    if (token) {
+    {
       // Lead ruling on #353, option (3): the fresh-install replay rule (engine/core-modules/upgrade/fresh-install-replay.ts)
       // refuses a 0.8.0 start on this populated database with no logbook row (a pre-logbook database upgraded in one hop).
       // The right token passes the approval gate; the start is then refused before any migration (the no-token and
       // wrong-token runs above are refused earlier, by the approval gate itself).
       const ok = await child(db, { CREWFLOW_MIGRATION_APPROVAL_MODE: 'token', CREWFLOW_MIGRATION_APPROVED: token });
       expect(r, ok.exitCode === EXIT.behind && ok.result?.serve === false, `token mode, the right token: exit 65, serve=false (${summary(ok)})`);
-      expect(r, ok.lines.some((l) => l.includes('upgrade fresh-install decision: refused-populated')), 'token mode, the right token: the refused-populated decision line');
+      // Review-591 L-1 (3): the fresh-install floor refuses first (it was the replay rule's refused-populated).
+      expect(r, ok.lines.some((l) => l.includes(`FreshInstallRequiredError: ${FRESH_INSTALL_REQUIRED_MESSAGE}`)), 'token mode, the right token: the fresh-install floor refusal, with the exact owner message');
       expect(r, (ok.result?.applied?.length ?? 0) === 0 && !ok.events.some((e) => e.event === 'start'), 'token mode, the right token: no migration started');
       expect(r, JSON.stringify((await readState(ctx, db)).ledger) === JSON.stringify(before.ledger), 'token mode, the right token: nothing applied');
       neverLoadedGated(r, ok);
     }
   });
 
-  await step('BEHIND-2', 'BC-11 (owner decision 2026-11-05): deploy-prepare with NO approval mode (default none) on a NON-fresh behind database applies directly: exit 0, head state', async (r) => {
+  await step('BEHIND-2', 'BC-11 on a pre-logbook database: deploy-prepare with NO approval mode (default none) on a NON-fresh behind database with no logbook row is refused by the fresh-install floor (65, the owner message, nothing applied)', async (r) => {
     const db = dbName('behind2');
     r.database = db;
     await partial(db, FAIL_AT.slice(-13), r);
     await withClient(withDb(ctx.admin, db), (c) => c.query(`INSERT INTO core.organisation (id, name, slug) VALUES ($1, 'twa t5 behind2 tenant', $2)`, [randomUUID(), `twa-t5-behind2-${RUN_ID}`]));
+    const before = await readState(ctx, db);
+    if (!existsSync(DEPLOY_PREPARE)) {
+      r.failures.push('FAIL: deploy-prepare.js not built');
+      return;
+    }
+    // Review-591 L-1 (3), lead ruling 2026-12-28: split, never dropped. This database (behind, tenant data, no logbook: it was
+    // stopped before UpgradeMigrationLedger1786721470000) is pre-floor-shaped, so the floor refuses it on local too. BC-11's
+    // success path moved to BEHIND-2b, on a database 0.8.0 installed.
+    const run = await runChild(DEPLOY_PREPARE, childEnvironment(ownerUrl(ctx, db), { CREWFLOW_MIGRATE_ON_START: undefined }));
+    const after = await readState(ctx, db);
+    expect(r, run.exitCode === EXIT.behind, `deploy-prepare, no mode: refused 65 (${run.exitCode}; ${run.lines.slice(-1).join('').slice(0, 160)})`);
+    expect(r, run.lines.some((l) => l.includes(`FreshInstallRequiredError: ${FRESH_INSTALL_REQUIRED_MESSAGE}`)), 'deploy-prepare, no mode: the exact owner message');
+    expect(r, JSON.stringify(after.ledger) === JSON.stringify(before.ledger), `deploy-prepare, no mode: nothing applied (${before.ledger.length} -> ${after.ledger.length})`);
+  });
+
+  await step('BEHIND-2b', 'BC-11 (owner decision 2026-11-05): deploy-prepare with NO approval mode (default none) on a NON-fresh behind database that 0.8.0 installed (its start recorded a 0.8.0 instance row) applies directly: exit 0, head state', async (r) => {
+    const db = dbName('behind2b');
+    r.database = db;
+    // Built as partial() builds, but stopped AFTER UpgradeMigrationLedger1786721470000: the stop-before start ends in its
+    // post-checks (68), and onApplyFailure records `0.8.0_TypeOrmMigrations` failed, executed by 0.8.0 (the instance row
+    // that makes this a database 0.8.0 installed). Asserted from the child's own log line, no extra SQL.
+    const stopBefore = '1786721480000';
+    await createEmptyDatabase(ctx, db);
+    await providerStep(ctx, db, r);
+    const built = await child(db, { CREWFLOW_MIGRATION_TEST_STOP_BEFORE: stopBefore });
+    const expected = chainMigrationNames().filter((n) => Number(n.slice(-13)) < Number(stopBefore));
+    expect(r, built.exitCode === EXIT.ok || (built.exitCode === EXIT.postCheck && built.result?.serve === false), `partial install before ${stopBefore}: exit 0 or 68, never serving (${summary(built)})`);
+    expect(r, JSON.stringify((await readState(ctx, db)).ledger) === JSON.stringify(expected), `ledger = exactly the ${expected.length} migrations before ${stopBefore}`);
+    expect(r, built.lines.some((l) => /upgrade logbook: 0\.8\.0_TypeOrmMigrations failed \(attempt \d+\)/.test(l)), 'the stop-before start recorded a 0.8.0 instance row (0.8.0_TypeOrmMigrations failed)');
+    await withClient(withDb(ctx.admin, db), (c) => c.query(`INSERT INTO core.organisation (id, name, slug) VALUES ($1, 'twa t5 behind2b tenant', $2)`, [randomUUID(), `twa-t5-behind2b-${RUN_ID}`]));
     const before = await readState(ctx, db);
     if (!existsSync(DEPLOY_PREPARE)) {
       r.failures.push('FAIL: deploy-prepare.js not built');
@@ -935,7 +973,8 @@ async function lifecycle(ctx: Ctx, major: number): Promise<ScenarioReport[]> {
     // logbook row) before any migration, so the injected failure is never reached. The first-install 66 is UPF-0 / UPF-2.
     const refuse = await child(db, { CREWFLOW_MIGRATION_TEST_FAIL_AT: FAIL_AT });
     expect(r, refuse.exitCode === EXIT.behind && refuse.result?.serve === false, `exit 65, serve=false (${summary(refuse)})`);
-    expect(r, refuse.lines.some((l) => l.includes('upgrade fresh-install decision: refused-populated')), 'the refused-populated decision line');
+    // Review-591 L-1 (3): the fresh-install floor now refuses first, on local too (it was the replay rule's refused-populated).
+    expect(r, refuse.lines.some((l) => l.includes(`FreshInstallRequiredError: ${FRESH_INSTALL_REQUIRED_MESSAGE}`)), 'the fresh-install floor refusal, with the exact owner message');
     expect(r, !refuse.result?.failedMigration && !refuse.events.some((e) => e.event === 'start'), `refused before the injected failure: no migration started (failedMigration ${refuse.result?.failedMigration ?? null})`);
     const s1 = await readState(ctx, db);
     expect(r, JSON.stringify(s1.ledger) === JSON.stringify(preLedger), 'nothing applied');
@@ -1165,7 +1204,7 @@ async function ciDatabaseVerify(ctx: Ctx, major: number): Promise<number> {
   return r.status === 'PASS' ? 0 : 1;
 }
 
-const SCENARIO_IDS = ['TW-I1d', 'TW-I1', 'S1', 'ID-2', 'RB-1', 'POST-1', 'LOCK-1', 'ID-1', 'CFG-1', 'SEAM-1', 'TPL', 'BEHIND-1', 'BEHIND-2', 'SHIM-1', 'UPF-0', 'UPF-1', 'UPF-2', 'KILL-START', 'KILL-INSIDE', 'KILL-RECORDED', 'S4', 'UPG-1'];
+const SCENARIO_IDS = ['TW-I1d', 'TW-I1', 'S1', 'ID-2', 'RB-1', 'POST-1', 'LOCK-1', 'ID-1', 'CFG-1', 'SEAM-1', 'TPL', 'BEHIND-1', 'BEHIND-2', 'BEHIND-2b', 'SHIM-1', 'UPF-0', 'UPF-1', 'UPF-2', 'KILL-START', 'KILL-INSIDE', 'KILL-RECORDED', 'S4', 'UPG-1'];
 
 async function main(argv: string[]): Promise<number> {
   const reportIdx = argv.indexOf('--report');

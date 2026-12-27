@@ -197,8 +197,8 @@ export function decideUpgradeStart(f: UpgradeStartFacts): UpgradeStartDecision {
   const attribution = f.attribution;
   if (floorApplies) {
     // H140: a release at or after the floor never adopts and --force never skips this: a history with no logbook row was
-    // written by a release older than the floor. local / test keeps the harness exemption (as the release floor).
-    if (f.unrestrictedTarget) return { kind: 'unchecked', reason: 'local / test target: an unattributable history is allowed (as the release floor), no is_initial row' };
+    // written by a release older than the floor. Review-591 L-1, option (3): no local / test exemption here either (the
+    // pre-floor branch below keeps its `unchecked` for specs that model the pre-floor mechanics).
     throw new FreshInstallRequiredError(
       `this database has a migration history but no upgrade logbook row (${attribution === null ? 'its history could not be attributed' : attribution.kind === 'release' ? `history ${attribution.release}` : `history ${attribution.kind}: ${attribution.detail}`}): it was installed by a release older than the fresh-install floor ${floor} (owner decision H140). --force does not skip this. Nothing was applied.`,
     );

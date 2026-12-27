@@ -127,7 +127,6 @@ export function assertFreshInstallFloor(input: {
   fresh: boolean;
   /** Migrations this start would apply (0 = nothing to change; CURRENT / AHEAD). */
   pending: number;
-  unrestrictedTarget: boolean;
 }): void {
   const floor = input.floor === undefined ? FRESH_INSTALL_FLOOR_VERSION : input.floor;
   if (floor === null || !freshInstallFloorApplies(input.codeVersion, floor)) return;
@@ -137,10 +136,12 @@ export function assertFreshInstallFloor(input: {
       freshInstallOlderRowsDetail(older, floor, input.codeVersion),
     );
   }
-  if (input.fresh || input.pending === 0 || input.unrestrictedTarget) return;
+  // Review-591 L-1, option (3) (lead OK 2026-12-28): no local / test exemption under the floor. A pre-floor database can hold
+  // no instance row (R254 / R256; a release-step or legacy 0.6.0 install), so "no row" never means "built by a harness".
+  if (input.fresh || input.pending === 0) return;
   if (input.instanceVersions.length === 0) {
     throw new FreshInstallRequiredError(
-      `this database is not a proven fresh install, has ${input.pending} migration(s) pending and no upgrade logbook row of ${floor} or later: it was installed by a release older than the fresh-install floor ${floor} (owner decision H140). --force does not skip this. Nothing was applied.`,
+      `this database is not a proven fresh install, has ${input.pending} migration(s) pending and no upgrade logbook row of ${floor} or later: it was installed by a release older than the fresh-install floor ${floor} (owner decision H140), or only ever migrated by release steps with CREWFLOW_MIGRATE_ON_START=false, which record no logbook row (start the release it runs now once with CREWFLOW_MIGRATE_ON_START=true, nothing pending, before the next release step). --force does not skip this. Nothing was applied.`,
     );
   }
 }
