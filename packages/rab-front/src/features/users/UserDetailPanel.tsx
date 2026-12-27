@@ -748,6 +748,11 @@ export default function UserDetailPanel() {
           onEditStart={() => undefined}
           onEditEnd={() => undefined}
         />
+        {neverSignedIn && (
+          <p className="detail-contact-value" style={{ fontSize: 12, color: 'var(--font-secondary)' }}>
+            To fix a mistyped email, delete this invitation and send a new one.
+          </p>
+        )}
         <EditableField
           label="Phone"
           value={record.phone}

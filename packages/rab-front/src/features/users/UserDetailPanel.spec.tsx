@@ -394,4 +394,17 @@ describe("no one changes another user's email (owner H103, 27 Dec 04:15, like Tw
     for (const call of mockApi.patch.mock.calls) expect(String(call[0])).not.toMatch(/\/(pending-)?email$/);
     expect(mockApi.get.mock.calls.map(([url]) => url)).not.toContain('/auth/mfa');
   });
+
+  it('an invited account explains how to fix a mistyped email; an active one does not', async () => {
+    const hint = 'To fix a mistyped email, delete this invitation and send a new one.';
+    mockApi.get.mockImplementation((url: string) =>
+      Promise.resolve({ data: url === '/staff/staff-1' ? staffRecord({ accountStatus: 'invited', invitationStatus: 'pending' }) : [] }),
+    );
+    const view = mount(); openStaffDetail(); await waitForLoaded('Jordan QA');
+    expect(screen.getByText(hint)).toBeInTheDocument();
+    view.unmount();
+    mockApi.get.mockImplementation((url: string) => Promise.resolve({ data: url === '/staff/staff-1' ? staffRecord() : [] }));
+    mount(); openStaffDetail(); await waitForLoaded('Jordan QA');
+    expect(screen.queryByText(hint)).toBeNull();
+  });
 });
