@@ -20,6 +20,9 @@ import { MigrationInterface, QueryRunner } from 'typeorm';
  * rab_secure_owner, and the post-condition reads the table's ACL directly (aclexplode), so neither a silent no-op nor a role
  * membership can hide a remaining grant. down() is a no-op on purpose: restoring the grants would restore the defect.
  *
+ * Posture: security-posture.golden.txt records the two schema roles' login_history ACL as S,I (was S,I,U,D); the semantic
+ * goldens carry no ACL line for this table.
+ *
  * Not production-approved (N1, production-migration-approval.ts).
  */
 export const LOGIN_HISTORY_REVOKE_SQL: readonly string[] = Object.freeze([

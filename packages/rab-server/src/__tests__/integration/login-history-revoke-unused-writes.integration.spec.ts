@@ -9,7 +9,7 @@ import {
   LoginHistoryRevokeFacts,
   loginHistoryRevokeProblems,
 } from '../../database/typeorm/core/migrations/1786724750000-LoginHistoryRevokeUnusedWrites';
-import { sqlstateOf } from './helpers/workspace-fixtures';
+import { SeededWorkspace, seedWorkspace, sqlstateOf } from './helpers/workspace-fixtures';
 
 /**
  * BUG-043 — LoginHistoryRevokeUnusedWrites1786724750000 (owner H136, SQL-REVIEW-DB-PRS §134). Disposable database only
@@ -24,6 +24,7 @@ import { sqlstateOf } from './helpers/workspace-fixtures';
  * DELETE still meet only RLS (0 rows). Refusing it per statement is the owner-pending guard (retention-SQL-DRAFT R-8).
  */
 const RUN = integrationTestDatabaseReady();
+const SFX = Math.random().toString(36).replace(/[^a-z]/g, '').slice(0, 6) || 'x';
 const describeIfDb = RUN ? describe : describe.skip;
 jest.setTimeout(120_000);
 
@@ -31,6 +32,7 @@ describeIfDb('BUG-043: no schema role can UPDATE or DELETE core.login_history (1
   const { adminUrl } = RUN ? resolveIntegrationTestDatabase(process.env) : ({} as never);
   let admin: Client;
   let app: Client; // the schema role crewflow_app (fixture superuser + SET ROLE), as in crewflow-app-copied-write-grants
+  let w: SeededWorkspace; // this file's own organisation, so the with-tenant denial always has a context to bind
 
   beforeAll(async () => {
     admin = new Client({ connectionString: adminUrl });
@@ -38,6 +40,7 @@ describeIfDb('BUG-043: no schema role can UPDATE or DELETE core.login_history (1
     if (!(await admin.query('SELECT rolsuper FROM pg_roles WHERE rolname = current_user')).rows[0].rolsuper) {
       throw new Error('this suite needs the disposable database bootstrap superuser as TEST_DATABASE_URL_UNPOOLED');
     }
+    w = await seedWorkspace(admin, `bug043-${SFX}`); // removed by the per-file fixture cleanup
     app = new Client({ connectionString: adminUrl });
     await app.connect();
     await app.query('SET ROLE crewflow_app');
@@ -50,7 +53,7 @@ describeIfDb('BUG-043: no schema role can UPDATE or DELETE core.login_history (1
   });
 
   /** Runs each statement in its own savepoint of one rolled-back transaction, optionally with a tenant context bound. */
-  async function asApp(org: string | null, statements: string[]): Promise<string[]> {
+  async function asApp(org: string | null, statements: readonly string[]): Promise<string[]> {
     await app.query('BEGIN');
     try {
       if (org) await app.query(`SELECT set_config('rab.organisation_id', $1, true)`, [org]);
@@ -93,12 +96,17 @@ describeIfDb('BUG-043: no schema role can UPDATE or DELETE core.login_history (1
     expect(rows[0]).toEqual({ ins: true, sel: true, upd: false, del: false });
   });
 
+  it('no column-level UPDATE either: crewflow_app holds UPDATE on no column of core.login_history', async () => {
+    const { rows } = await admin.query(`SELECT has_any_column_privilege('crewflow_app', 'core.login_history', 'UPDATE') AS col_update`);
+    expect(rows[0]).toEqual({ col_update: false });
+  });
+
   it('abuse: crewflow_app cannot UPDATE or DELETE login history (42501), with or without a tenant context', async () => {
-    const { rows } = await admin.query(`SELECT id FROM core.organisation ORDER BY created_at LIMIT 1`);
-    const org = (rows[0]?.id as string | undefined) ?? null;
+    // The with-tenant case always runs: this file seeds its own organisation, and a missing fixture fails here.
+    expect(w?.org).toMatch(/^[0-9a-f-]{36}$/);
     const writes = [`UPDATE core.login_history SET success = NOT success`, `DELETE FROM core.login_history`];
     expect(await asApp(null, writes)).toEqual(['42501', '42501']);
-    if (org) expect(await asApp(org, writes)).toEqual(['42501', '42501']);
+    expect(await asApp(w.org, writes)).toEqual(['42501', '42501']);
   });
 
   it('still working: the sign-in INSERT (no tenant context, as login writes it), rolled back', async () => {
