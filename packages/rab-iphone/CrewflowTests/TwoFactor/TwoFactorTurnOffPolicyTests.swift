@@ -1,11 +1,14 @@
 import XCTest
 @testable import Crewflow
 
-/// Owner H67 (2a), "same as Twenty": turning off your own two-factor while the
-/// organisation requires it is allowed; the server ends EVERY session of the
-/// account (this one included) and answers 200 `{"signedOut": true}`. The
-/// phone follows that answer only, never the cached `enforced` flag.
-private let policyRefusalJSON = #"{"statusCode":403,"code":"MFA_REQUIRED_BY_POLICY","message":"Two-factor authentication is required for your account and can’t be turned off."}"#
+/// Owner rules R.1 (26 Dec 21:00): turning off your own two-factor signs you
+/// out on all devices; the server ends EVERY session of the account (this one
+/// included) and answers 200 `{"signedOut": true}`. While the organisation
+/// requires two-factor the server refuses (403 `MFA_REQUIRED_BY_ORGANISATION`,
+/// or `MFA_REQUIRED_BY_POLICY` from an older server). The phone follows the
+/// answer only.
+private let organisationRefusalJSON = #"{"statusCode":403,"code":"MFA_REQUIRED_BY_ORGANISATION","message":"x"}"#
+private let policyRefusalJSON = #"{"statusCode":403,"code":"MFA_REQUIRED_BY_POLICY","message":"x"}"#
 private let stepUpCodeInvalidJSON = #"{"statusCode":403,"code":"STEP_UP_MFA_INVALID","message":"That code didn’t work. Enter the current code from your authenticator app."}"#
 
 @MainActor
@@ -37,7 +40,7 @@ final class TwoFactorTurnOffPolicyTests: XCTestCase {
         XCTAssertEqual(server.requests(to: "/auth/mfa/disable").count, 1, "sent once")
     }
 
-    func testNoContentStaysSignedIn() async throws {
+    func testAnOlderServersNoContentStaysSignedIn() async throws {
         let model = try makeModel { _ in .empty(204) }
         await model.submit()
         XCTAssertEqual(model.outcome, .turnedOff)
@@ -67,11 +70,14 @@ final class TwoFactorTurnOffPolicyTests: XCTestCase {
         XCTAssertEqual(model.error, TwoFactorErrorText.wrongProofCode)
     }
 
-    func testAnOlderServersPolicyRefusalNeverSignsOut() async throws {
-        let model = try makeModel { _ in .json(403, policyRefusalJSON) }
-        await model.submit()
-        XCTAssertNil(model.outcome)
-        XCTAssertNotNil(model.error)
-        XCTAssertEqual(server.requests(to: "/auth/mfa/disable").count, 1, "never resent")
+    func testTheOrganisationsRefusalNeverSignsOutAndSaysWhy() async throws {
+        for body in [organisationRefusalJSON, policyRefusalJSON] {
+            server.reset()
+            let model = try makeModel { _ in .json(403, body) }
+            await model.submit()
+            XCTAssertNil(model.outcome, body)
+            XCTAssertEqual(model.error, TwoFactorErrorText.requiredByOrganisation, body)
+            XCTAssertEqual(server.requests(to: "/auth/mfa/disable").count, 1, "never resent")
+        }
     }
 }

@@ -79,7 +79,7 @@ private struct AccountSecurityContent: View {
     @State private var biometricBusy = false
     @State private var biometricMessage: String?
     @State private var showPasswordReset = false
-    /// Owner H67 (2a): a turn-off that ended every session of the account. The
+    /// Owner rules R.1: a turn-off that ended every session of the account. The
     /// cover's dismissal then re-reads nothing (it would only 401).
     @State private var signedOutEverywhere = false
 
@@ -126,10 +126,9 @@ private struct AccountSecurityContent: View {
             TurnOffTwoFactorView(
                 api: model.api,
                 hasPassword: hasPassword,
-                enforced: model.status?.enforced ?? false,
                 onSignedOut: {
-                    // The server already ended every session (owner H67 (2a)):
-                    // sign out now; the next sign-in asks for set-up again.
+                    // The server already ended every session (owner rules
+                    // R.1): sign out now.
                     signedOutEverywhere = true
                     self.flow = nil
                     Task { @MainActor in await session.endSessionEndedByServer() }
@@ -209,13 +208,15 @@ private struct AccountSecurityContent: View {
         .accessibilityIdentifier("security.twoFactor.codesLeft")
         SecurityButton("Get new recovery codes", kind: .secondary) { flow = .regenerate }
             .accessibilityIdentifier("security.twoFactor.newCodes")
-        // Owner H67 (2a): "Turn off" stays while enforced; it signs out.
+        // Owner rules R.1: while the organisation requires two-factor, a
+        // member can't turn it off, so there is no "Turn off" here.
         if status.enforced {
-            Text("Your organisation requires two-factor authentication for your account. If you turn it off, you’ll be signed out on all devices.")
+            Text(TwoFactorErrorText.requiredByOrganisation)
                 .scheduleType(SecurityType.caption)
+        } else {
+            SecurityLinkButton("Turn off 2FA") { flow = .turnOff }
+                .accessibilityIdentifier("security.twoFactor.turnOff")
         }
-        SecurityLinkButton("Turn off 2FA") { flow = .turnOff }
-            .accessibilityIdentifier("security.twoFactor.turnOff")
     }
 
     @ViewBuilder

@@ -11,9 +11,9 @@ final class TwoFactorProofModel: ObservableObject {
     }
 
     enum Outcome: Equatable {
-        /// 204: off, and this session stays.
+        /// 204 (an older server): off, and this session stays.
         case turnedOff
-        /// 200 `{signedOut: true}` (owner H67 (2a)): every session of the
+        /// 200 `{signedOut: true}` (owner rules R.1): every session of the
         /// account ended, this one included. The caller signs out at once.
         case signedOut
         case newCodes([String])
@@ -99,29 +99,26 @@ final class TwoFactorProofModel: ObservableObject {
     }
 }
 
-/// M12. While the organisation requires two-factor ([enforced]) turning it off
-/// is allowed, like Twenty (owner H67 (2a); Twenty
-/// `DeleteTwoFactorAuthenticationMethod.tsx:76-77`): the screen warns first that
-/// it signs the person out everywhere, and [onSignedOut] runs on the server's
-/// `{signedOut: true}`. The outcome follows the server's answer, never
-/// [enforced] alone.
+/// M12. Owner rules R.1 (26 Dec 21:00): turning off your own two-factor signs
+/// you out on all devices, so the screen says so before the person confirms
+/// (Twenty's warning copy: `DeleteTwoFactorAuthenticationMethod.tsx:76-77`),
+/// and [onSignedOut] runs on the server's `{signedOut: true}`. While the
+/// organisation requires two-factor the card offers no way here, and the server
+/// refuses anyway.
 struct TurnOffTwoFactorView: View {
     private let api: TwoFactorAPI
     private let hasPassword: Bool
-    private let enforced: Bool
     private let onSignedOut: () -> Void
     private let onClose: () -> Void
 
     init(
         api: TwoFactorAPI,
         hasPassword: Bool,
-        enforced: Bool = false,
         onSignedOut: @escaping () -> Void = {},
         onClose: @escaping () -> Void
     ) {
         self.api = api
         self.hasPassword = hasPassword
-        self.enforced = enforced
         self.onSignedOut = onSignedOut
         self.onClose = onClose
     }
@@ -132,7 +129,6 @@ struct TurnOffTwoFactorView: View {
             api: api,
             email: "",
             hasPassword: hasPassword,
-            enforced: enforced,
             onSignedOut: onSignedOut,
             onClose: onClose
         )
@@ -163,7 +159,6 @@ private struct TwoFactorProofScreen: View {
     /// code field, so it could not be tapped without scrolling first (ci-iphone run 40169603561).
     @State private var focusCode = false
     private let email: String
-    private let enforced: Bool
     private let onSignedOut: () -> Void
     private let onClose: () -> Void
 
@@ -172,13 +167,11 @@ private struct TwoFactorProofScreen: View {
         api: TwoFactorAPI,
         email: String,
         hasPassword: Bool,
-        enforced: Bool = false,
         onSignedOut: @escaping () -> Void = {},
         onClose: @escaping () -> Void
     ) {
         _model = StateObject(wrappedValue: TwoFactorProofModel(action: action, api: api, hasPassword: hasPassword))
         self.email = email
-        self.enforced = enforced
         self.onSignedOut = onSignedOut
         self.onClose = onClose
     }
@@ -215,9 +208,7 @@ private struct TwoFactorProofScreen: View {
             SecurityHeading(
                 turnOff ? "Turn off two-factor authentication?" : "Get new recovery codes",
                 message: turnOff
-                    ? (enforced
-                        ? "Your organisation requires two-factor authentication, so you’ll set it up again at your next sign-in."
-                        : "Your password will be the only step needed to sign in.")
+                    ? "Your password will be the only step needed to sign in."
                     : "Confirm your identity to replace your current recovery codes."
             )
             if model.hasPassword {
@@ -236,9 +227,7 @@ private struct TwoFactorProofScreen: View {
             factorInput
             SecurityNotice(
                 turnOff
-                    ? (enforced
-                        ? "Your authenticator and recovery codes will stop working. You’ll be signed out on all devices."
-                        : "Your authenticator and recovery codes will stop working.")
+                    ? "Your authenticator and recovery codes will stop working. You’ll be signed out on all devices."
                     : "All previous recovery codes will stop working. Save your new set.",
                 kind: .warning
             )

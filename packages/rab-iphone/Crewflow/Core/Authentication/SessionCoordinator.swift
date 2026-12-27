@@ -598,9 +598,8 @@ public final class SessionCoordinator: ObservableObject {
         onSignedOut?()
     }
 
-    /// The server already ended EVERY session of this account (owner H67 (2a):
-    /// two-factor turned off while the organisation requires it; tw-be's 200
-    /// `{signedOut: true}`). Signs out locally only: the Keychain session is
+    /// The server already ended EVERY session of this account (owner rules
+    /// R.1: turning off your own two-factor; tw-be's 200 `{signedOut: true}`). Signs out locally only: the Keychain session is
     /// wiped and in-flight requests cancelled, but nothing is sent (no
     /// `/auth/logout`, no push deactivate), which the server would only refuse
     /// for the revoked tokens. The local push registration is forgotten, as on
