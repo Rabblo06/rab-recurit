@@ -53,7 +53,6 @@ const PUBLIC_ROUTES: Readonly<Record<string, string>> = {
   'POST /rest/v1/auth/mfa/challenge/enrolment': `forced enrolment inside a sign-in challenge (${PRE_AUTH}; trusted Origin)`,
   'POST /rest/v1/auth/mfa/challenge/enrolment/confirm': `confirms that enrolment with a code (${PRE_AUTH}; trusted Origin)`,
   'POST /rest/v1/auth/mfa/challenge/cancel': `abandons a sign-in challenge (${PRE_AUTH}; trusted Origin)`,
-  'POST /rest/v1/auth/login-handoff/peek': `cross-host login hand-off, read-only; credential = the single-use token in the body (${PRE_AUTH}; trusted Origin)`,
   'POST /rest/v1/auth/login-handoff/exchange': `cross-host login hand-off; credential = the single-use token in the body (${PRE_AUTH}; trusted Origin)`,
   'GET /rest/v1/auth/oauth/handoff': `one-time OAuth hand-off; credential = the HttpOnly crewflow_oauth_handoff cookie (${PRE_AUTH})`,
   'POST /rest/v1/auth/oauth/complete': `issues the session from the OAuth hand-off cookie; Origin allow-list enforced in the handler (assertTrustedOrigin) (${PRE_AUTH})`,

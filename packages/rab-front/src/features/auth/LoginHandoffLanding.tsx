@@ -1,12 +1,18 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 
 import { api, getLastIdentityFailure, getLastMeSnapshot, isTransientAuthFailure, resolveIdentityViaCookie, withAuthLock } from '../../shared/api';
+import { toast } from '../../shared/lib/toast';
 import AuthLayout from './AuthLayout';
 import { s } from './authStyles';
 
 const TOKEN_PATTERN = /^lho_[A-Za-z0-9_-]{43}$/;
+
+/** Shown (as a toast, then the sign-in page) when the link is used, expired, for another host or account, or missing. */
+export const HANDOFF_EXPIRED_MESSAGE = 'This sign-in link has expired. Please sign in again.';
+/** Shown when the exchange never reached the server (the token may still be unused, but it is never retried). */
+export const HANDOFF_UNREACHABLE_MESSAGE = 'We couldn’t reach Crewflow. Check your connection, then sign in again.';
 
 /** Reads the single-use token from the fragment and strips it from the address bar BEFORE anything else happens. */
 function takeTokenFromFragment(): string | null {
@@ -24,63 +30,42 @@ function takeTokenFromFragment(): string | null {
  * and sets a brand-new host-only session cookie. Nothing else on this page can sign anyone in, and it never redirects
  * anywhere but this same origin.
  *
- * Lane D (M10-3): the token is first PEEKED (`/auth/login-handoff/peek`: read-only, never consumes or extends it) and the
- * page asks "Continue as j***@example.com?" with the workspace's name. Only an explicit Continue exchanges it. This closes
- * the login-CSRF residual of an attacker sending a victim a link minted for the ATTACKER's account: the victim sees
- * someone else's (masked) address and declines; declining sends nothing, and the unused token expires on its own.
+ * BUG-002 (login-parity L2, like Twenty): the swap is SILENT. There is no "Continue as …?" step any more (the lane D peek
+ * is gone, owner L9). On success the person lands in the workspace and an identity notice names the account they are now
+ * signed in as (owner L5: the visible identity is what is left of the login-CSRF protection, THREAT-MODEL LD-3). On any
+ * failure: a toast, then the sign-in page. The token is sent once and never retried: the server burns it when it sees it.
  */
 export default function LoginHandoffLanding() {
   const nav = useNavigate();
   const qc = useQueryClient();
   const ran = useRef(false);
-  const tokenRef = useRef<string | null>(null);
-  const [state, setState] = useState<'checking' | 'confirm' | 'working' | 'expired' | 'unavailable'>('checking');
-  const [who, setWho] = useState<{ maskedEmail: string; workspaceName: string } | null>(null);
 
-  const failureState = (error: unknown): 'expired' | 'unavailable' =>
-    isTransientAuthFailure(error) && !(error as { response?: unknown }).response ? 'unavailable' : 'expired';
-
-  async function peek(token: string): Promise<void> {
-    try {
-      const { data } = await api.post<{ maskedEmail: string; workspaceName: string }>('/auth/login-handoff/peek', { token });
-      setWho({ maskedEmail: data.maskedEmail, workspaceName: data.workspaceName });
-      setState('confirm');
-    } catch (error) {
-      tokenRef.current = null;
-      setState(failureState(error));
-    }
+  function fail(message: string): void {
+    toast.error(message);
+    nav('/login', { replace: true });
   }
 
-  async function exchange(): Promise<void> {
-    const token = tokenRef.current;
-    // One attempt only: the server burns the token when it sees it.
-    tokenRef.current = null;
-    if (!token) {
-      setState('expired');
-      return;
-    }
-    setState('working');
+  async function exchange(token: string): Promise<void> {
     try {
       const { data } = await withAuthLock(() => api.post<{ mustResetPassword: boolean }>('/auth/login-handoff/exchange', { token }));
       const ok = await resolveIdentityViaCookie();
       if (!ok) {
-        setState(getLastIdentityFailure() === 'unavailable' ? 'unavailable' : 'expired');
+        fail(getLastIdentityFailure() === 'unavailable' ? HANDOFF_UNREACHABLE_MESSAGE : HANDOFF_EXPIRED_MESSAGE);
         return;
       }
       qc.clear();
       const snapshot = getLastMeSnapshot();
-      if (snapshot) qc.setQueryData(['me'], snapshot);
+      if (snapshot) {
+        qc.setQueryData(['me'], snapshot);
+        // The identity notice (owner L5): stays until dismissed, so a person who did not mean to sign in sees whose account
+        // this is. The account menu has Log out.
+        toast.info(`Signed in as ${snapshot.email}. If this isn’t your account, log out from the account menu.`, { persistent: true });
+      }
       nav(data.mustResetPassword ? '/set-password' : '/', { replace: true });
     } catch (error) {
       // A single-use token cannot be retried after the server saw it; only a network failure leaves it unused.
-      setState(failureState(error));
+      fail(isTransientAuthFailure(error) && !(error as { response?: unknown }).response ? HANDOFF_UNREACHABLE_MESSAGE : HANDOFF_EXPIRED_MESSAGE);
     }
-  }
-
-  /** "Not you?" — nothing is sent; the unused token simply expires. */
-  function decline(): void {
-    tokenRef.current = null;
-    nav('/login', { replace: true });
   }
 
   useEffect(() => {
@@ -88,42 +73,16 @@ export default function LoginHandoffLanding() {
     ran.current = true;
     const token = takeTokenFromFragment();
     if (!token) {
-      setState('expired');
+      fail(HANDOFF_EXPIRED_MESSAGE);
       return;
     }
-    tokenRef.current = token;
-    void peek(token);
+    void exchange(token);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  if (state === 'checking' || state === 'working') {
-    return (
-      <AuthLayout>
-        <p role="status" style={s.subtitle}>{state === 'checking' ? 'Checking your sign-in link…' : 'Signing you in to your workspace…'}</p>
-      </AuthLayout>
-    );
-  }
-  if (state === 'confirm' && who) {
-    return (
-      <AuthLayout>
-        <h1 style={s.title}>Continue to {who.workspaceName}?</h1>
-        <p style={s.subtitle}>
-          You’ll be signed in as <strong data-testid="handoff-masked-email">{who.maskedEmail}</strong>. If that isn’t you, don’t continue.
-        </p>
-        <button type="button" className="flow-button" style={s.submitBtn} onClick={() => void exchange()}>Continue as {who.maskedEmail}</button>
-        <button type="button" style={{ ...s.providerBtn, marginTop: 12 }} onClick={decline}>
-          Not you? Sign in with another account
-        </button>
-      </AuthLayout>
-    );
-  }
   return (
     <AuthLayout>
-      <h1 style={s.title}>{state === 'unavailable' ? 'We couldn’t reach Crewflow' : 'This sign-in link has expired'}</h1>
-      <p role="alert" style={{ ...s.subtitle, ...s.errorText }}>
-        {state === 'unavailable' ? 'Check your connection, then sign in again.' : 'Sign-in links work once and only for a minute. Please sign in again.'}
-      </p>
-      <button type="button" style={s.submitBtn} onClick={() => nav('/login', { replace: true })}>Sign in</button>
+      <p role="status" style={s.subtitle}>Signing you in to your workspace…</p>
     </AuthLayout>
   );
 }

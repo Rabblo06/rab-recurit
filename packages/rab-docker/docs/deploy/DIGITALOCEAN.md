@@ -387,6 +387,34 @@ values you type, not the `EMAIL_SMTP_*` settings the Worker sends with; to test 
   certificate. A deeper name (`x.y.<your-domain>`) would not be covered.
 - Before the cutover (§4.13) the `api` record still points where it points today; you switch it last.
 
+### 4.8b Workspace addresses for the hand-over (BUG-002, owner plan H17): text only, do it only when the owner says so
+
+The owner's plan (H17). Nothing here is done by an agent; the owner checks the dashboard and confirms each step.
+- **Zone:** `rabworkspaceteams.co.uk`, Full setup (Cloudflare nameservers), active.
+- **Workspace hosts:** `<workspace>.rabworkspaceteams.co.uk`, one first-level label per workspace (the workspace
+  subdomain). Reserved labels (`api`, `www`, `platform`, `crewflow-…`, `xn--…`, the `core.reserved_host_label` list) are
+  never workspaces (BUG-016).
+- **Dashboard steps** (Cloudflare dashboard → the `rabworkspaceteams.co.uk` zone):
+  1. DNS → Records → Add record: type as your front-end host needs (CNAME to the front end's hostname, or A/AAAA),
+     **Name `*`**, **Proxy status Proxied** (orange cloud). Save. An explicit record (for example `api`) always wins over `*`.
+  2. SSL/TLS → Overview: mode **Full (strict)** (same as §4.9). SSL/TLS → Edge Certificates: check that the Universal
+     certificate lists `rabworkspaceteams.co.uk, *.rabworkspaceteams.co.uk` and is Active.
+  3. Workers Routes (Workers & Pages → your Worker → Settings → Domains & Routes, or the zone's Workers Routes page):
+     add route **`*.rabworkspaceteams.co.uk/rest/v1/*`** to the Worker that forwards API calls to the API origin
+     (`api.<your-domain>`), so each workspace host's `/rest/v1/*` is same-origin for its host-only cookies. Keep the
+     front end's own route for the rest of the path space. Check in the route list that `/rest/v1/*` is the more
+     specific pattern.
+  4. Check from a browser: `https://<an existing workspace>.rabworkspaceteams.co.uk/` serves the web console with a
+     valid certificate, and `https://<that host>/rest/v1/public/workspace-host` answers JSON from the API.
+- **Certificate cost: $0.** Universal SSL (Free plan) covers the apex and first-level subdomains, so it covers
+  `*.rabworkspaceteams.co.uk` (Cloudflare docs: SSL/TLS → Universal SSL → Limitations, "Hostname coverage"). Only a
+  deeper name (`a.b.rabworkspaceteams.co.uk`) would need Advanced Certificate Manager (paid) or Total TLS; Crewflow never
+  creates one. A certificate is served only for **Proxied** records.
+- **The three switches stay off** until the owner approves the L1b gate change drafted in the BUG-002 PR:
+  `WORKSPACE_HOST_ROUTING_ENABLED`, `WORKSPACE_SUBDOMAIN_ORIGIN_TRUST_ENABLED` (still refused by the env-file lint, §4.7)
+  and `AUTH_LOGIN_HANDOFF_ENABLED`. The DNS and certificate steps above can be done earlier: with the switches off, a
+  workspace host serves the console but signs nobody in through a hand-over.
+
 ### 4.8a Web front end (`rab-front`): build and hosting
 
 The web console is a static Vite build; it holds no secret and talks to the API over HTTPS with cookies

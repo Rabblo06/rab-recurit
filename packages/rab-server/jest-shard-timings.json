@@ -126,7 +126,7 @@
     "src/__tests__/integration/index-hygiene.integration.spec.ts": 1.5,
     "src/__tests__/integration/initial-manager-invitation.integration.spec.ts": 15.6,
     "src/__tests__/integration/initial-manager-replacement.integration.spec.ts": 29.2,
-    "src/__tests__/integration/lane-d-login-handoff-peek.integration.spec.ts": 4.8,
+    "src/__tests__/integration/bug-002-login-handoff-silent.integration.spec.ts": 4.8,
     "src/__tests__/integration/lane-d-mobile-mfa.integration.spec.ts": 11.1,
     "src/__tests__/integration/lane-d-session-policy-evidence.integration.spec.ts": 5,
     "src/__tests__/integration/lane-d-step-up-adoption.integration.spec.ts": 12.1,

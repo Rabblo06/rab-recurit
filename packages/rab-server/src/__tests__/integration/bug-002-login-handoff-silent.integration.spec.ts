@@ -1,7 +1,9 @@
 import 'reflect-metadata';
 
-// Lane D (owner decision M10-3) — "Continue as …?" confirmation before a cross-host login handoff is consumed, on the
-// REAL `core.login_handoff_peek` (MfaHandoffFollowups1786719980000). Same switches as login-handoff-wave4.
+// BUG-002 (login-parity L2; owner L5 / L9, 2026-12-19): the cross-host login hand-over is a SILENT one-time token swap on
+// arrival, like Twenty. The lane D "Continue as …?" confirmation and its pre-auth peek route are gone; the token's own
+// controls stay (single use, ≤ 60 s, audience-bound to the workspace host, created only by an authenticated POST from a
+// trusted Origin, dead with its source session). Same switches as login-handoff-wave4. THREAT-MODEL LD-3 (accepted risk).
 const ORIGINAL = Object.fromEntries(
   ['WORKSPACE_BASE_DOMAIN', 'CORS_ORIGINS', 'WORKSPACE_HOST_ROUTING_ENABLED', 'WORKSPACE_SUBDOMAIN_ORIGIN_TRUST_ENABLED', 'AUTH_LOGIN_HANDOFF_ENABLED'].map((k) => [k, process.env[k]]),
 );
@@ -35,7 +37,7 @@ const describeIfDb = RUN ? describe : describe.skip;
 const DEFAULT_ORIGIN = 'http://localhost:5173';
 const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
 
-describeIfDb('lane D — login handoff "Continue as …?" peek (integration, real functions)', () => {
+describeIfDb('BUG-002 — silent login hand-over, no peek (integration, real functions)', () => {
   jest.setTimeout(300_000);
 
   let app: INestApplication;
@@ -70,7 +72,6 @@ describeIfDb('lane D — login handoff "Continue as …?" peek (integration, rea
   };
   const handoffRow = async (token: string) =>
     (await owner.query(`SELECT consumed_at, expires_at FROM core.login_handoff WHERE token_hash = $1`, [sha256(token)]))[0] as { consumed_at: Date | null; expires_at: Date };
-  const maskedOf = (email: string) => `${email.split('@')[0]!.slice(0, 1)}***@${email.split('@')[1]}`;
 
   async function readyWorkspace(who: TestIdentity, label: string, name: string): Promise<void> {
     const cookie = await signInDefault(who);
@@ -86,8 +87,8 @@ describeIfDb('lane D — login handoff "Continue as …?" peek (integration, rea
     await app.init();
     owner = createAdminDataSource();
     await owner.initialize();
-    const [{ present }] = await owner.query(`SELECT to_regprocedure('core.login_handoff_peek(text,text)') IS NOT NULL AS present`);
-    if (!present) throw new Error('core.login_handoff_peek is missing: apply MfaHandoffFollowups1786719980000 before running this suite');
+    const [{ present }] = await owner.query(`SELECT to_regprocedure('core.login_handoff_consume(text,text)') IS NOT NULL AS present`);
+    if (!present) throw new Error('core.login_handoff_* functions are missing: apply LoginHandoff1786719910000 before running this suite');
     stepUp = moduleRef.get(StepUpReauthService);
     redis = moduleRef.get(AuthCacheRedisClientProvider);
     factory = new TestIdentityFactory({ app, dataSource: moduleRef.get(DataSource), adminDataSource: owner, tenantContext: moduleRef.get(TenantContextService), passwordHashing: moduleRef.get(PasswordHashingService) });
@@ -110,99 +111,85 @@ describeIfDb('lane D — login handoff "Continue as …?" peek (integration, rea
     }
   });
 
-  it('peek on the audience host returns ONLY a masked email, the workspace name and the expiry — and never consumes or extends the token', async () => {
+  it('the peek route is gone (404), sends no cookie, and reads nothing: the token stays unused and still exchanges once', async () => {
     const token = await mint(a);
     const before = await handoffRow(token);
-    const first = await onHost('peek', labelA, { token });
-    expect(first.status).toBe(200);
-    expect(Object.keys(first.body).sort()).toEqual(['expiresAt', 'maskedEmail', 'workspaceName']);
-    expect(first.body.maskedEmail).toBe(maskedOf(a.email));
-    expect(first.body.maskedEmail).not.toContain(a.email.split('@')[0]);
-    expect(first.body.workspaceName).toBe(`Alpha ${labelA}`);
-    expect(JSON.stringify(first.body)).not.toMatch(new RegExp(`${a.userId}|${a.organisationId}|lho_`));
-    expect(setCookies(first)).toEqual([]); // no session, no cookie of any kind
-    // Twice more: still unconsumed, same expiry (read-only, never extended).
-    expect((await onHost('peek', labelA, { token })).status).toBe(200);
+    const peek = await onHost('peek', labelA, { token });
+    expect(peek.status).toBe(404);
+    expect(setCookies(peek)).toEqual([]);
+    expect(JSON.stringify(peek.body)).not.toContain(a.email);
+    expect(JSON.stringify(peek.body)).not.toContain(`Alpha ${labelA}`);
     const after = await handoffRow(token);
     expect(after.consumed_at).toBeNull();
     expect(new Date(after.expires_at).getTime()).toBe(new Date(before.expires_at).getTime());
-    // The confirmed exchange still works afterwards.
+    // The landing page's silent swap: one exchange, a brand-new host-only session.
     const done = await onHost('exchange', labelA, { token });
     expect(done.status).toBe(200);
     expect(sessionCookie(done)).toBeTruthy();
-    // …and a peek after the exchange is refused like any dead token.
-    expect((await onHost('peek', labelA, { token })).status).toBe(401);
   });
 
-  it('ABUSE: every failure is the SAME 401 — garbage, unknown, expired, consumed, wrong workspace host, default host, unknown host — and a wrong-host PEEK burns nothing', async () => {
+  it('ABUSE: a used, expired, garbage or unknown token is the SAME 401 with no cookie, and so is a token for another organisation (no disclosure that it exists)', async () => {
     const uniform = (res: request.Response) => {
       expect(res.status).toBe(401);
       expect(res.body.code).toBe('LOGIN_HANDOFF_INVALID');
       expect(res.body.message).toBe('This sign-in link has expired. Please sign in again.');
       expect(setCookies(res)).toEqual([]);
     };
-    uniform(await onHost('peek', labelA, { token: 'garbage' }));
-    uniform(await onHost('peek', labelA, { token: `lho_${randomBytes(32).toString('base64url')}` })); // well-formed, unknown
-
-    const tokenA = await mint(a);
-    uniform(await onHost('peek', labelB, { token: tokenA })); // B's host: wrong audience
-    uniform(await onHost('peek', null, { token: tokenA })); // default host
-    uniform(await onHost('peek', `ghost-${randomUUID().slice(0, 6)}`, { token: tokenA }, { origin: DEFAULT_ORIGIN })); // unknown host
-    // Unlike a wrong-host EXCHANGE (which burns), a wrong-host peek leaves the token usable on its own host.
-    expect((await handoffRow(tokenA)).consumed_at).toBeNull();
-    expect((await onHost('peek', labelA, { token: tokenA })).status).toBe(200);
-
+    // Used: the first swap wins, a replay is refused.
+    const used = await mint(a);
+    expect((await onHost('exchange', labelA, { token: used })).status).toBe(200);
+    uniform(await onHost('exchange', labelA, { token: used }));
+    // Expired.
     const expired = await mint(a);
     await owner.query(`UPDATE core.login_handoff SET created_at = created_at - interval '5 minutes', expires_at = expires_at - interval '5 minutes' WHERE token_hash = $1`, [sha256(expired)]);
-    uniform(await onHost('peek', labelA, { token: expired }));
-
-    const consumed = await mint(a);
-    expect((await onHost('exchange', labelA, { token: consumed })).status).toBe(200);
-    uniform(await onHost('peek', labelA, { token: consumed }));
-
-    // A dead source session (logout) or a changed account also reads as the same 401.
-    const source = await signInDefault(a);
-    const viaLogout = tokenOf((await createHandoff(source)).body.redirectUrl);
-    expect((await http().post('/rest/v1/auth/logout').set('Origin', DEFAULT_ORIGIN).set('Cookie', source).send({})).status).toBe(204);
-    uniform(await onHost('peek', labelA, { token: viaLogout }));
+    uniform(await onHost('exchange', labelA, { token: expired }));
+    // Garbage and well-formed-but-unknown.
+    uniform(await onHost('exchange', labelA, { token: 'garbage' }));
+    uniform(await onHost('exchange', labelA, { token: `lho_${randomBytes(32).toString('base64url')}` }));
+    // Another organisation: organisation B's token presented on organisation A's workspace host. It answers exactly like
+    // an unknown token (never 403, which would confirm it exists), issues nothing, and is burned.
+    const victimSessions = async () => (await owner.query(`SELECT count(*)::int AS n FROM core.user_session WHERE user_id = $1 AND revoked_at IS NULL`, [a.userId]))[0].n as number;
+    const sessionsBefore = await victimSessions();
+    const foreign = await mint(b);
+    uniform(await onHost('exchange', labelA, { token: foreign }));
+    expect((await handoffRow(foreign)).consumed_at).not.toBeNull();
+    uniform(await onHost('exchange', labelB, { token: foreign }));
+    expect(await victimSessions()).toBe(sessionsBefore);
   });
 
-  it('ABUSE: login CSRF / transport — untrusted or missing Origin → 403, a form body is refused, a body cannot pick the audience; none of it consumes', async () => {
+  it('ABUSE (LD-3 accepted risk): an attacker-minted link signs the visitor into the ATTACKER\'s own workspace only, never into anyone else\'s, and only on the attacker\'s host', async () => {
+    const victimSessions = async () => (await owner.query(`SELECT count(*)::int AS n FROM core.user_session WHERE user_id = $1 AND revoked_at IS NULL`, [a.userId]))[0].n as number;
+    const before = await victimSessions();
+    // On the victim's own workspace host the attacker's token is the uniform 401 (audience binding).
+    expect((await onHost('exchange', labelA, { token: await mint(b) })).status).toBe(401);
+    // On the attacker's host it gives a session for the ATTACKER's account (the residual LD-3 accepts; the identity
+    // banner shows whose account it is). Nothing is written for the victim.
+    const onAttackerHost = await onHost('exchange', labelB, { token: await mint(b) });
+    expect(onAttackerHost.status).toBe(200);
+    const cookie = sessionCookie(onAttackerHost)!;
+    const me = await http().get('/rest/v1/auth/me').set('Host', `${labelB}.rab.test`).set('Cookie', cookie);
+    expect(me.status).toBe(200);
+    expect(JSON.stringify(me.body)).toContain(b.userId);
+    expect(JSON.stringify(me.body)).not.toContain(a.userId);
+    expect(await victimSessions()).toBe(before);
+  });
+
+  it('ABUSE: login CSRF / transport on the exchange — untrusted or missing Origin → 403, a form body is refused, a body cannot pick the audience; none of it consumes', async () => {
     const token = await mint(a);
-    expect((await onHost('peek', labelA, { token }, { origin: 'http://evil.example' })).status).toBe(403);
-    expect((await onHost('peek', labelA, { token }, { origin: null })).status).toBe(403);
-    const form = await http().post('/rest/v1/auth/login-handoff/peek').set('Host', `${labelA}.rab.test`).set('Origin', `http://${labelA}.rab.test`).type('form').send({ token });
+    expect((await onHost('exchange', labelA, { token }, { origin: 'http://evil.example' })).status).toBe(403);
+    expect((await onHost('exchange', labelA, { token }, { origin: null })).status).toBe(403);
+    const form = await http().post('/rest/v1/auth/login-handoff/exchange').set('Host', `${labelA}.rab.test`).set('Origin', `http://${labelA}.rab.test`).type('form').send({ token });
     expect([400, 403, 415]).toContain(form.status);
-    expect((await onHost('peek', labelB, { token, host: labelA })).status).toBe(400); // forbidNonWhitelisted
     expect((await handoffRow(token)).consumed_at).toBeNull();
-    expect((await onHost('peek', labelA, { token })).status).toBe(200);
+    expect((await onHost('exchange', labelA, { token })).status).toBe(200);
   });
 
-  it('ABUSE: attacker-sent token — a link minted by the ATTACKER for THEIR account shows THEIR masked email and workspace, issues nothing, and is useless on the victim\'s own host', async () => {
-    // The attacker (b) signs in to their own account and mints a handoff to their own workspace host, then sends the
-    // victim the `<b-host>/auth/handoff#t=…` link. The landing page peeks before anything else.
-    const attackerToken = await mint(b);
-    const shown = await onHost('peek', labelB, { token: attackerToken });
-    expect(shown.status).toBe(200);
-    expect(shown.body.maskedEmail).toBe(maskedOf(b.email)); // NOT the victim's identity: the victim can see it isn't them
-    // (Masked emails can coincide — first letter + domain — so the attacker's workspace NAME is what makes it obvious.)
-    expect(shown.body.workspaceName).toBe(`Bravo ${labelB}`);
-    expect(shown.body.workspaceName).not.toBe(`Alpha ${labelA}`);
-    expect(setCookies(shown)).toEqual([]);
-    // The victim declines (the page simply does not exchange): no session exists for anyone, the token stays unused and
-    // expires on its own; nothing was written for the victim.
-    expect((await handoffRow(attackerToken)).consumed_at).toBeNull();
-    const victimSessions = (await owner.query(`SELECT count(*)::int AS n FROM core.user_session WHERE user_id = $1 AND revoked_at IS NULL`, [a.userId]))[0].n;
-    // Audience binding still holds: the attacker's token on the VICTIM's workspace host is the uniform 401 (peek and exchange).
-    expect((await onHost('peek', labelA, { token: attackerToken })).status).toBe(401);
-    expect((await owner.query(`SELECT count(*)::int AS n FROM core.user_session WHERE user_id = $1 AND revoked_at IS NULL`, [a.userId]))[0].n).toBe(victimSessions);
-  });
-
-  it('peek is per-IP throttled and marked rate-limit-required (fails closed with 503 if the limiter store is down)', () => {
-    const handler = LoginHandoffController.prototype.peek;
+  it('the exchange is per-IP throttled and marked rate-limit-required (fails closed with 503 if the limiter store is down); no peek handler exists', () => {
+    const handler = LoginHandoffController.prototype.exchange;
     expect(Reflect.getMetadata('THROTTLER:LIMITdefault', handler)).toBe(20);
     expect(Reflect.getMetadata('THROTTLER:TTLdefault', handler)).toBe(60_000);
     expect(Reflect.getMetadata(RATE_LIMIT_REQUIRED, handler)).toBe(true);
+    expect((LoginHandoffController.prototype as unknown as Record<string, unknown>).peek).toBeUndefined();
   });
 
   it('step-up (M10-2): the handed-off session carries the source session\'s fresh sign-in grant (never a new one) — without it, step-up is required', async () => {

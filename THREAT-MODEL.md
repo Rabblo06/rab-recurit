@@ -1928,7 +1928,7 @@ lane DB5 `MfaTotpRecoveryCodes1786719900000` + `LoginHandoff1786719910000` (dev/
   security version and the source session; a brand-new session is issued (any session cookie the host presented is
   revoked), host-only cookies per A2's policy, and the source session is ended; no id or token in any response body.
 - **Residual:** login CSRF limited to the attacker's OWN workspace host (an attacker can hand a victim a fresh token for the
-  attacker's account on the attacker's host within the TTL). The read-only peek/confirm step now exists (X5.2 status update): `POST peek` in `login-handoff.controller.ts:59-67`, test `lane-d-login-handoff-peek.integration.spec.ts`.
+  attacker's account on the attacker's host within the TTL). The read-only peek/confirm step existed from X5.2 until BUG-002 (2026-12-27), which removed it again (silent swap, like Twenty); the residual is now an accepted risk, see LD-3.
 
 ## Wave 5 Lane OPS: outbox retention + audited replay, L1 metadata cache, rotation coverage (2026-10-23)
 
@@ -2362,20 +2362,39 @@ old session, and how a cross-host sign-in is accepted.
   success after step-up, MFA code required, code replay refused, service-direct refusal, legacy flag + session grant);
   front `step-up-retry.spec.ts`, `StepUpHost.spec.tsx`.
 
-### LD-3: attacker-minted login handoff accepted without confirmation (owner decision M10-3)
+### LD-3: attacker-minted login handoff (M10-3), now an ACCEPTED RISK (BUG-002, owner L5 2026-12-19)
 - **Threat:** an attacker signs in to their own account, mints a handoff for their own workspace host and sends the
-  victim the link. The landing page exchanged it immediately, so the victim worked inside the attacker's workspace
-  (login CSRF; data entered by the victim is then disclosed to the attacker).
-- **Control:** `POST /rest/v1/auth/login-handoff/peek`. It is pre-auth and read-only (STABLE DEFINER
-  `core.login_handoff_peek`: the database refuses writes, so the token is never consumed or extended). The audience is
-  the request's own registry-resolved host. It needs a trusted Origin + JSON, is rate limited per IP with a fail-closed
-  limiter, and returns a masked email + the workspace name only. Every failure is the same 401 as the exchange. The page
-  exchanges only after "Continue as j***@…"; "Not you?" sends nothing.
-- **Residual:** masking (first letter + domain) can look alike for two addresses. The workspace name is the
-  distinguishing cue. A user who clicks Continue on someone else's workspace name is still signed in there (informed
-  consent, not prevented).
-- **Tests:** `lane-d-login-handoff-peek.integration.spec.ts` (6, including the attacker-sent token), front
-  `LoginHandoffLanding.spec.tsx` (6).
+  victim the `<attacker-host>/auth/handoff#t=…` link. The landing page swaps it, so the victim works inside the
+  attacker's workspace (login CSRF; anything the victim enters there is disclosed to the attacker).
+- **History:** lane D (M10-3) answered this with a "Continue as j***@…?" confirmation fed by the pre-auth peek
+  (`POST /rest/v1/auth/login-handoff/peek`, STABLE DEFINER `core.login_handoff_peek`). BUG-002 (login-parity L2, like
+  Twenty) removes that screen and the peek route: the landing page swaps the token silently on arrival; on failure a
+  toast, then the sign-in page. The function itself is dropped separately (owner L9, SQL drafted for the owner, not in
+  the BUG-002 PR; until then it exists but nothing calls it).
+- **What still protects, honestly stated.** The token's 30–60 s life, single use and "created only by an authenticated
+  POST" do **not** stop this attack: a scripted attacker mints a fresh link the moment it is needed. The controls that
+  matter are:
+  - **host binding:** the token's audience is the attacker's own workspace host (registry-resolved from the request,
+    never the body). On any other host, including the victim's own workspace, it is the uniform 401 and is burned, so
+    the attacker can only pull the victim into the attacker's workspace, never sign them into anyone else's account or
+    act as the victim;
+  - **host-only cookies:** the new session is a host-only cookie for that one workspace host; the victim's own sessions
+    on other hosts are untouched (no fixation, no cross-host overwrite);
+  - **visible identity:** after every hand-over a persistent identity notice says "Signed in as <full address>" of the
+    account now signed in (owner L5's banner), and the account menu has Log out.
+- **SECURITY TRADE-OFF (§5.8, owner-approved L2 + L5):** convenience (no extra click, like Twenty) over a stricter
+  control (an explicit confirmation naming the account before any session exists). What is given up: a victim who does
+  not read the identity notice can work in the attacker's workspace for that session. Not given up: host binding,
+  single use, the uniform 401, trusted-Origin JSON-only exchange, the per-IP fail-closed limiter, death with the source
+  session. Stricter alternative if this is ever vetoed: restore the confirmation (the peek SQL is still in the frozen
+  `mfa-handoff-followups-sql.ts` and can be re-created by the L9 migration's down()).
+- **Tests:** `bug-002-login-handoff-silent.integration.spec.ts` (peek route 404 and reads nothing; used / expired /
+  garbage / unknown / another organisation's token = the same 401 with no cookie, the foreign token burned; the
+  attacker-minted link signs in only the attacker's own account on the attacker's host and writes nothing for the
+  victim; untrusted / missing Origin and form bodies refused without consuming; the exchange is throttled and
+  rate-limit-required; the step-up grant carry-over), `login-handoff-wave4.integration.spec.ts` (unchanged abuse cases),
+  front `LoginHandoffLanding.spec.tsx` (silent single swap, no peek, the identity notice, toast + sign-in on every
+  failure, never retried).
 
 ### LD-4: session policy verification (no change)
 - Idle and absolute expiry, invalidation on password change/reset/admin reset, role change (per-request re-read +
@@ -16246,3 +16265,16 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   has no "Turn off" and says why; the warning before any request; `signedOut: true` → `clearSessionAndRedirect` once, no
   status re-read, no success toast; a 204 keeps the session; a stale page's policy refusal is shown in the dialog and
   never signs out; a wrong code never signs out).
+
+## 2026-12-27 — BUG-002: the workspace hand-over is a silent token swap, like Twenty (owner L2, L5, L9)
+- **Surface:** `packages/rab-front/src/features/auth/LoginHandoffLanding.tsx` (no "Continue as" screen; one silent
+  exchange; a persistent "Signed in as <address>" notice after it; on failure a toast and the sign-in page);
+  `packages/rab-server/src/engine/core-modules/auth/login-handoff/` (the pre-auth `POST /auth/login-handoff/peek` route
+  and `LoginHandoffService.peek` are removed; `create` and `exchange` are unchanged).
+- **Threat and accepted risk:** see LD-3 (rewritten as an accepted risk, owner L5).
+- **Not changed:** the exchange's controls (audience = registry-resolved host, single use even on failure, ≤ 60 s,
+  trusted Origin + JSON, per-IP fail-closed limiter, uniform 401, new session with no fixation, source session revoked),
+  every production gate (the three switches stay forbidden or off in production; the L1b gate change is drafted for the
+  owner in the PR, not built), and the database (`core.login_handoff_peek` still exists until the separate L9 migration).
+- **SQL:** none run by this change. One runtime statement removed (`SELECT * FROM core.login_handoff_peek($1::text, $2::text)`).
+- **Tests:** listed in LD-3.
