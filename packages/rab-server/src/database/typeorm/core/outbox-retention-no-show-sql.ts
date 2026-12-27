@@ -17,15 +17,14 @@
  * Owner, 2026-12-27 04:30: "C.1 alone now, outbox purge in report mode. C.2 (no-show flag) kept 6 years, never auto-deleted
  * (attendance rule)". So §97 C.2 (a purge of resolved flags) is NOT built, and no purge path deletes a no_show row: this
  * function is the only core function that deletes from core.worker_event, and crewflow_app has no DELETE on it (pinned by
- * worker-event-no-show-retention.integration.spec.ts). The comment inside the body below is the comment-only correction of
- * SQL-REVIEW §120 B (H104, plan-docs/retention-SQL-DRAFT.md R-1; owner 2026-12-27 18:30): the approved §97 C.1 comment named
- * the C.2 function, which is never built. The logic is the approved C.1 text byte-for-byte.
+ * worker-event-no-show-retention.integration.spec.ts). The comment inside the approved body below still names the C.2
+ * function; it is a comment only, kept byte-for-byte as approved (a comment-only correction is with the owner).
  */
 
 /** The signature of the one function this module replaces (regprocedure text). */
 export const NO_SHOW_RETENTION_FUNCTION = 'core.purge_terminal_worker_event(interval,integer)';
 
-/** §97 C.1 DDL 1, byte-for-byte, with the §120 B comment-only correction (body hash ad521619ff50b830e33525ddb8846e0a). */
+/** §97 C.1 DDL 1, byte-for-byte. */
 export const PURGE_TERMINAL_WORKER_EVENT_SKIPS_NO_SHOW_SQL = `CREATE OR REPLACE FUNCTION core.purge_terminal_worker_event(p_retention interval, p_batch integer)
 RETURNS integer
 LANGUAGE plpgsql
@@ -43,8 +42,8 @@ BEGIN
     RAISE EXCEPTION 'purge_terminal_worker_event: batch must be 1..10000' USING ERRCODE = 'invalid_parameter_value';
   END IF;
   IF v_org IS NULL THEN RETURN 0; END IF;
-  -- BUG-014: a no-show flag is the live marker the provisional no-show counts read and an attendance record
-  -- (owner 2026-12-27: kept 6 years, never auto-deleted); no retention purge deletes it.
+  -- BUG-014: a no-show flag is the live marker the provisional no-show counts read; it is deleted only by
+  -- core.purge_resolved_no_show_worker_event, once its seat is resolved.
   DELETE FROM core.worker_event o
    WHERE o.id IN (SELECT x.id FROM core.worker_event x
                    WHERE x.organisation_id = v_org AND x.status IN ('completed', 'failed', 'cancelled')

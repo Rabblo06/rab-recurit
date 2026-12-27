@@ -30,7 +30,7 @@ const RUN = integrationTestDatabaseReady();
 const describeIfDb = RUN ? describe : describe.skip;
 const SFX = Math.random().toString(36).replace(/[^a-z]/g, '').slice(0, 6) || 'x';
 const BEFORE_BODY_HASH = '7cdadb8de31a38622211c8c1ee01f592';
-const AFTER_BODY_HASH = 'ad521619ff50b830e33525ddb8846e0a';
+const AFTER_BODY_HASH = '92320b451d6bd8633a6af3e907b702ae';
 
 interface Org {
   w: SeededWorkspace;
