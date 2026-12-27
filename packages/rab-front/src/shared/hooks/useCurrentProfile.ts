@@ -11,7 +11,7 @@ export interface CurrentProfile {
   /** Owner H103: whether this person may change their own email here. Absent on an older server → read-only. */
   canChangeEmail?: boolean;
   /** Why not, when `canChangeEmail` is false. */
-  emailChangeBlockedReason?: 'ORGANISATION_SETTING' | 'IMPERSONATING' | 'MULTIPLE_WORKSPACES' | null;
+  emailChangeBlockedReason?: 'ORGANISATION_SETTING' | 'IMPERSONATING' | 'MULTIPLE_WORKSPACES' | 'PLATFORM_ADMIN' | null;
   /** A requested change still waiting for its link to be opened. */
   pendingEmailChange?: { email: string; resendAvailableAt: string | null; expiresAt: string | null } | null;
 }

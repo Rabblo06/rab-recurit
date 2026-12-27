@@ -8,7 +8,7 @@ import type { CurrentProfile } from '../../../shared/hooks/useCurrentProfile';
  * email here, and no one changes anyone else's.
  *
  * - Offered only when `GET /profile` says `canChangeEmail: true`. The server works that out from the organisation's
- *   setting, impersonation and (owner 04:30, like Twenty) belonging to more than one workspace, and says which in
+ *   setting, impersonation, being a platform admin and (owner 04:30, like Twenty) belonging to more than one workspace, and says which in
  *   `emailChangeBlockedReason`. Absent (an older server) → read-only.
  * - A fresh authenticator code is asked for only if the person's own two-factor is on (their `GET /auth/mfa`); no
  *   password. A 403 `STEP_UP_MFA_REQUIRED` (status stale) reveals the code field.
@@ -50,6 +50,7 @@ export const COPY = {
   impersonating: 'You can’t change the email while signed in as someone else.',
   multipleWorkspaces:
     'Email can only be updated when you belong to a single workspace.',
+  platformAdmin: 'Platform admin sign-in emails can’t be changed here.',
   noLongerPending:
     'That email change has ended. Choose “Change email” to start again.',
   failed: 'Could not start the email change. Please try again.',
@@ -67,6 +68,7 @@ function blockedMessage(
 ): string {
   if (reason === 'IMPERSONATING') return COPY.impersonating;
   if (reason === 'MULTIPLE_WORKSPACES') return COPY.multipleWorkspaces;
+  if (reason === 'PLATFORM_ADMIN') return COPY.platformAdmin;
   return COPY.notAllowed;
 }
 
@@ -248,6 +250,7 @@ export default function EmailChangeSection({
             (typeof after === 'number' && after > 0 ? after : 60) * 1000,
         });
       } else if (e?.response?.status === 404) {
+        // EMAIL_CHANGE_NOT_PENDING: expired or already confirmed.
         setPending(null);
         setError({ field: 'form', message: COPY.noLongerPending });
         void qc.invalidateQueries({ queryKey: ['profile'] });

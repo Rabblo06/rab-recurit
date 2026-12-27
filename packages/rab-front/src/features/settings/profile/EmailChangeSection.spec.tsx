@@ -89,6 +89,7 @@ describe('EmailChangeSection — a person changes their own email (owner H103, l
     ['ORGANISATION_SETTING', COPY.notAllowed],
     ['IMPERSONATING', COPY.impersonating],
     ['MULTIPLE_WORKSPACES', COPY.multipleWorkspaces],
+    ['PLATFORM_ADMIN', COPY.platformAdmin],
     [null, COPY.notAllowed],
   ] as const)(
     'blocked (%s): says why and offers no change',
@@ -339,7 +340,9 @@ describe('EmailChangeSection — a person changes their own email (owner H103, l
   });
 
   it('a resend answered 404 (nothing pending any more) ends the waiting state and says so', async () => {
-    mockApi.post.mockRejectedValueOnce(refusal(404, {}));
+    mockApi.post.mockRejectedValueOnce(
+      refusal(404, { code: 'EMAIL_CHANGE_NOT_PENDING' }),
+    );
     mount({
       ...allowed,
       pendingEmailChange: {
