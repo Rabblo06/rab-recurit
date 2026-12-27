@@ -92,6 +92,8 @@ function retryMessage(seconds: unknown): string {
 function useNow(until: number | null): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
+    // A new deadline counts from now, not from whenever this last ticked.
+    setNow(Date.now());
     if (until === null || until <= Date.now()) return undefined;
     const timer = setInterval(() => {
       const t = Date.now();

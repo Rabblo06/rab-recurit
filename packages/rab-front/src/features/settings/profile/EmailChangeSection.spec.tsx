@@ -334,7 +334,7 @@ describe('EmailChangeSection — a person changes their own email (owner H103, l
       });
       fireEvent.click(screen.getByRole('button', { name: 'Resend link' }));
       expect(
-        await screen.findByRole('button', { name: /Resend link in (44|45) s/ }),
+        await screen.findByRole('button', { name: /Resend link in 4[4-5] s/ }),
       ).toBeDisabled();
     });
   });
