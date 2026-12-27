@@ -16504,3 +16504,40 @@ no reuse detection.
     success row or cookie, and one audit row.
   - `lane-d-mobile-mfa.integration.spec.ts`: an enforced manager's mobile enrol challenge now needs the token, and a
     build without it gets `CLIENT_UPDATE_REQUIRED` and no session.
+
+## 2026-12-27 — BUG-002 prerequisite: a trusted Origin may act with the cookie only on its own workspace address (stacked on #499; branch tw-be/pr2b-cookie-origin-own-workspace; no SQL)
+
+**Security finding (§5.8).** The KNOWN GAP pinned by `bug-001-one-address.integration.spec.ts` (`it.failing`, BUG-002 / L1b).
+
+- **Severity:** MEDIUM once `WORKSPACE_SUBDOMAIN_ORIGIN_TRUST_ENABLED=true` (off in production today, so not reachable
+  there yet); needs the victim to open a page on another workspace's address.
+- **Actor → action → consequence:** a page on workspace B's address (`https://b.<base>`) → a cookie-authenticated unsafe
+  request to workspace A's address (`https://a.<base>/rest/v1/...`). The two addresses are SAME-site, so the browser
+  sends A's Lax session cookie, and B's origin is trusted (it is a READY workspace origin) → before this change the
+  guard accepted the Origin. `/auth/logout` (exempt from the host-consistency interceptor) signed the victim out of A, and
+  other mutations were refused only later, by the interceptor's 404.
+- **Where:** `auth/guards/jwt-auth.guard.ts` (the cookie CSRF check), `auth/controllers/auth.controller.ts`
+  `assertTrustedOriginForCookieAuth` (`/auth/refresh` with the refresh cookie), `auth/guards/credential-request-provenance.guard.ts`
+  `RefreshRequestProvenanceGuard`.
+- **Root cause:** "is this Origin trusted?" was answered globally. The rule that binds an origin to the address it may
+  read from already existed for CORS (`WorkspaceHostResolverService.originMayReadRequestHost`, W6-E2E-03), but the cookie
+  checks did not use it.
+- **Fix:** one pure rule, `workspace-host/origin-host-policy.ts` `originMayActOnRequestHost(origin, req, env)`. On a
+  workspace address, only that workspace's own origin and the configured platform origins (CORS_ORIGINS) may act; the
+  default, app or API host and host-routing-off are unchanged. The CORS check now delegates to it, and the three cookie
+  checks above require `isTrustedOrigin(origin) && originMayActOnRequestHost(...)`. Answer: 403 "Untrusted origin.", the
+  same as any other untrusted Origin, before any work.
+- **Not changed:** `CredentialRequestProvenanceGuard` (login and the login handoff, which is BUG-002's own PR's lease): a
+  JSON login from a sibling page needs a CORS preflight, which the same rule already refuses on a workspace address. The
+  login handoff and OAuth handoff code is untouched.
+- **Five layers:** a pre-session transport control; guard and controller only, no tenant data read. Nothing loosened: a
+  request that passed before passes now only if it also passes the new binding.
+- **SQL:** none.
+- **Regression tests:**
+  - `bug-001-one-address.integration.spec.ts`: the `it.failing` KNOWN GAP is now a passing test: a sibling workspace
+    origin gets 403 on a cookie PATCH and on `/auth/logout` on another workspace address, the session survives, and its
+    own address may still act;
+  - `workspace-host/origin-host-policy.spec.ts`: own origin, sibling (refused), look-alike and `null` (refused),
+    configured platform origin, default host and routing off (unchanged);
+  - `auth/guards/credential-request-provenance.guard.spec.ts`: refresh from a sibling origin is 403; own origin, platform
+    origin, no Origin and the default host still pass.

@@ -202,7 +202,7 @@ describeIfDb('BUG-001 — one address: the API behind the edge Worker (integrati
 
   describe('ABUSE: forged cross-site requests carrying the cookies are refused (Origin, cookie-csrf.util.ts)', () => {
     // Cross-SITE origins only. A sibling workspace origin (`http://<labelB>.rab.test`) is SAME-site and, with
-    // WORKSPACE_SUBDOMAIN_ORIGIN_TRUST_ENABLED=true, globally trusted: see the KNOWN GAP test below (BUG-002 / L1b).
+    // WORKSPACE_SUBDOMAIN_ORIGIN_TRUST_ENABLED=true, trusted, but only for its own address: see the BUG-002 test below.
     const forgedOrigins = (label: string) => ['https://evil.example', 'null', `http://${label}.rab.test.evil.example`];
 
     it('POST /auth/logout and a mutation (PATCH /manager-workspaces/me) from another site: 403, the session survives', async () => {
@@ -215,14 +215,19 @@ describeIfDb('BUG-001 — one address: the API behind the edge Worker (integrati
       expect((await viaEdge(http().get('/rest/v1/manager-workspaces/me'), labelA).set('Cookie', cookie)).status).toBe(200);
     });
 
-    // KNOWN GAP, reported to the owner, not fixed here (changing the trusted-origin rule is the owner's decision; it only
-    // matters once workspace-origin trust is on in production, which BUG-001 keeps off: L1 (b), compose gate unchanged).
-    // With WORKSPACE_SUBDOMAIN_ORIGIN_TRUST_ENABLED=true every READY workspace origin is trusted for EVERY workspace
-    // address, so a page on workspace B can log out / mutate a session on workspace A (the Lax cookie is sent same-site).
-    // `it.failing` runs on every CI run and turns red the day the check binds the Origin to the addressed workspace.
-    it.failing('KNOWN GAP (BUG-002): a sibling workspace origin is refused for a cookie mutation on another workspace address', async () => {
+    // BUG-002 (was the KNOWN GAP `it.failing`): with WORKSPACE_SUBDOMAIN_ORIGIN_TRUST_ENABLED=true every READY workspace
+    // origin is trusted, but only for its OWN address. A page on workspace B is same-site with workspace A, so the
+    // browser sends A's Lax cookie; the Origin check now binds the origin to the addressed workspace
+    // (originMayActOnRequestHost), so B can neither mutate nor log out A's session.
+    it('BUG-002: a sibling workspace origin is refused (403) for a cookie mutation and for logout on another workspace address; the session survives', async () => {
       const { cookie } = await workspaceSession(a, labelA);
-      expect((await viaEdge(http().patch('/rest/v1/manager-workspaces/me'), labelA, `http://${labelB}.rab.test`).set('Cookie', cookie).send({ name: 'forged' })).status).toBe(403);
+      const sibling = `http://${labelB}.rab.test`;
+      expect((await viaEdge(http().patch('/rest/v1/manager-workspaces/me'), labelA, sibling).set('Cookie', cookie).send({ name: 'forged' })).status).toBe(403);
+      expect((await viaEdge(http().post('/rest/v1/auth/logout'), labelA, sibling).set('Cookie', cookie).send({})).status).toBe(403);
+      // The session is still alive, and its own address may still act on it.
+      expect((await viaEdge(http().get('/rest/v1/manager-workspaces/me'), labelA).set('Cookie', cookie)).status).toBe(200);
+      const own = await viaEdge(http().patch('/rest/v1/manager-workspaces/me'), labelA, `http://${labelA}.rab.test`).set('Cookie', cookie).send({});
+      expect(own.status).not.toBe(403);
     });
 
     it('POST /auth/refresh with the refresh cookie from another site (or no Origin): 403, nothing renewed', async () => {
