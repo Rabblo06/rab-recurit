@@ -380,7 +380,7 @@ describeIfDb('Phase D-1 retention purge functions N1-N4 (integration, runtime lo
       h.old = await row(3000, true, a1.organisationId);
       h.pending = await row(3000, false, null); // the ship trigger enqueues it (login_failed)
       await admin.query(
-        `INSERT INTO core.audit_ship_pending (stream, row_id, organisation_id, action, created_at) VALUES ('login_failed', $1, NULL, 'login_failed', now()) ON CONFLICT DO NOTHING`,
+        `INSERT INTO core.audit_ship_pending (stream, row_id, organisation_id, action, created_at) VALUES ('login_failed', $1, NULL, 'auth.login_failed', now()) ON CONFLICT DO NOTHING`,
         [h.pending],
       );
       h.recentFail = await row(1, false, null);
