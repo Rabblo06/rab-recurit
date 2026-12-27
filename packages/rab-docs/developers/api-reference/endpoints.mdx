@@ -6,7 +6,7 @@ icon: "list"
 
 {/* GENERATED FILE — do not edit by hand. Run: node packages/rab-docs/tools/generate-api-reference.cjs */}
 
-This list is generated from the NestJS controllers in `packages/rab-server/src`. It contains **199 endpoints** across **32 controller files**. Paths are shown exactly as declared; there is no global prefix, so each controller includes `rest/v1` in its own path. The only exception is the health check.
+This list is generated from the NestJS controllers in `packages/rab-server/src`. It contains **431 endpoints** across **68 controller files**. Paths are shown exactly as declared; there is no global prefix, so each controller includes `rest/v1` in its own path. The only exception is the health check.
 
 <Note>
   The **Permission** column lists the permission flags required by the route's guards. Service-level checks (for example "own organisation's CEO only") are not visible here — read the service. Every authenticated route also passes the sign-in guard chain described in [Authentication flow](/developers/authentication-flow).
@@ -14,7 +14,7 @@ This list is generated from the NestJS controllers in `packages/rab-server/src`.
 
 ## Authentication
 
-<Accordion title="auth.controller.ts" description="10 endpoints" defaultOpen>
+<Accordion title="auth.controller.ts" description="14 endpoints" defaultOpen>
 
 Source: `packages/rab-server/src/engine/core-modules/auth/controllers/auth.controller.ts`
 
@@ -22,7 +22,11 @@ Source: `packages/rab-server/src/engine/core-modules/auth/controllers/auth.contr
 | --- | --- | --- | --- | --- |
 | GET | `/rest/v1/auth/config` | — | — | `config` |
 | GET | `/rest/v1/auth/capabilities` | — | JwtAuthGuard | `capabilities` |
-| POST | `/rest/v1/auth/login` | — | Rate limited | `login` |
+| POST | `/rest/v1/auth/login` | — | CredentialRequestProvenanceGuard, Rate limited | `login` |
+| POST | `/rest/v1/auth/mfa/challenge/verify` | — | CredentialRequestProvenanceGuard, Rate limited | `verifyMfaChallenge` |
+| POST | `/rest/v1/auth/mfa/challenge/enrolment` | — | CredentialRequestProvenanceGuard, Rate limited | `startChallengeEnrolment` |
+| POST | `/rest/v1/auth/mfa/challenge/enrolment/confirm` | — | CredentialRequestProvenanceGuard, Rate limited | `confirmChallengeEnrolment` |
+| POST | `/rest/v1/auth/mfa/challenge/cancel` | — | CredentialRequestProvenanceGuard, Rate limited | `cancelMfaChallenge` |
 | POST | `/rest/v1/auth/refresh` | — | Rate limited | `refresh` |
 | POST | `/rest/v1/auth/logout` | — | JwtAuthGuard | `logout` |
 | GET | `/rest/v1/auth/me` | — | JwtAuthGuard | `me` |
@@ -33,25 +37,69 @@ Source: `packages/rab-server/src/engine/core-modules/auth/controllers/auth.contr
 
 </Accordion>
 
-<Accordion title="google-auth.controller.ts" description="2 endpoints" defaultOpen>
+<Accordion title="google-auth.controller.ts" description="4 endpoints" defaultOpen>
 
 Source: `packages/rab-server/src/engine/core-modules/auth/controllers/google-auth.controller.ts`
 
 | Method | Path | Permission | Guards and notes | Handler |
 | --- | --- | --- | --- | --- |
 | GET | `/rest/v1/auth/google` | — | AuthProviderEnabledGuard, Rate limited | `start` |
+| POST | `/rest/v1/auth/google/invitation` | — | AuthProviderEnabledGuard, Rate limited | `startInvitation` |
+| POST | `/rest/v1/auth/google/reauthenticate` | — | AuthProviderEnabledGuard, JwtAuthGuard, Manager web app only, Rate limited | `reauthenticate` |
 | GET | `/rest/v1/auth/google/callback` | — | AuthProviderEnabledGuard, Rate limited | `callback` |
 
 </Accordion>
 
-<Accordion title="microsoft-auth.controller.ts" description="2 endpoints" defaultOpen>
+<Accordion title="mfa.controller.ts" description="7 endpoints" defaultOpen>
+
+Source: `packages/rab-server/src/engine/core-modules/auth/controllers/mfa.controller.ts`
+
+| Method | Path | Permission | Guards and notes | Handler |
+| --- | --- | --- | --- | --- |
+| GET | `/rest/v1/auth/mfa` | — | JwtAuthGuard | `status` |
+| POST | `/rest/v1/auth/mfa/enrolment` | — | JwtAuthGuard, Rate limited | `startEnrolment` |
+| POST | `/rest/v1/auth/mfa/enrolment/confirm` | — | JwtAuthGuard, Rate limited | `confirmEnrolment` |
+| POST | `/rest/v1/auth/mfa/recovery-codes` | — | JwtAuthGuard, Rate limited | `regenerate` |
+| POST | `/rest/v1/auth/mfa/disable` | — | JwtAuthGuard, Rate limited | `disable` |
+| POST | `/rest/v1/auth/step-up` | — | JwtAuthGuard, Manager web app only, Rate limited | `stepUpNow` |
+| POST | `/rest/v1/admin/users/:userId/mfa/reset` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only, Rate limited | `reset` |
+
+</Accordion>
+
+<Accordion title="microsoft-auth.controller.ts" description="4 endpoints" defaultOpen>
 
 Source: `packages/rab-server/src/engine/core-modules/auth/controllers/microsoft-auth.controller.ts`
 
 | Method | Path | Permission | Guards and notes | Handler |
 | --- | --- | --- | --- | --- |
 | GET | `/rest/v1/auth/microsoft` | — | AuthProviderEnabledGuard, Rate limited | `start` |
+| POST | `/rest/v1/auth/microsoft/invitation` | — | AuthProviderEnabledGuard, Rate limited | `startInvitation` |
+| POST | `/rest/v1/auth/microsoft/reauthenticate` | — | AuthProviderEnabledGuard, JwtAuthGuard, Manager web app only, Rate limited | `reauthenticate` |
 | GET | `/rest/v1/auth/microsoft/callback` | — | AuthProviderEnabledGuard, Rate limited | `callback` |
+
+</Accordion>
+
+<Accordion title="oauth-handoff.controller.ts" description="3 endpoints" defaultOpen>
+
+Source: `packages/rab-server/src/engine/core-modules/auth/controllers/oauth-handoff.controller.ts`
+
+| Method | Path | Permission | Guards and notes | Handler |
+| --- | --- | --- | --- | --- |
+| GET | `/rest/v1/auth/oauth/handoff` | — | Rate limited | `describe` |
+| POST | `/rest/v1/auth/oauth/complete` | — | Rate limited | `complete` |
+| POST | `/rest/v1/auth/oauth/cancel` | — | Rate limited | `cancel` |
+
+</Accordion>
+
+<Accordion title="login-handoff.controller.ts" description="3 endpoints" defaultOpen>
+
+Source: `packages/rab-server/src/engine/core-modules/auth/login-handoff/login-handoff.controller.ts`
+
+| Method | Path | Permission | Guards and notes | Handler |
+| --- | --- | --- | --- | --- |
+| POST | `/rest/v1/auth/login-handoff` | — | JwtAuthGuard, Manager web app only, Rate limited | `create` |
+| POST | `/rest/v1/auth/login-handoff/peek` | — | CredentialRequestProvenanceGuard, Rate limited | `peek` |
+| POST | `/rest/v1/auth/login-handoff/exchange` | — | CredentialRequestProvenanceGuard, Rate limited | `exchange` |
 
 </Accordion>
 
@@ -80,37 +128,45 @@ Source: `packages/rab-server/src/modules/identity/controllers/profile.controller
 
 ## Workspace settings and roles
 
-<Accordion title="role.controller.ts" description="5 endpoints" defaultOpen>
+<Accordion title="role.controller.ts" description="8 endpoints" defaultOpen>
 
 Source: `packages/rab-server/src/modules/identity/controllers/role.controller.ts`
 
 | Method | Path | Permission | Guards and notes | Handler |
 | --- | --- | --- | --- | --- |
 | GET | `/rest/v1/roles/permissions` | `role.view` | JwtAuthGuard, Manager web app only | `listPermissionCatalog` |
+| GET | `/rest/v1/roles/object-metadata` | `role.view` | JwtAuthGuard, Manager web app only | `objectMetadata` |
 | GET | `/rest/v1/roles` | `role.view` | JwtAuthGuard, Manager web app only | `list` |
+| GET | `/rest/v1/roles/:id/definition` | `role.view` | JwtAuthGuard, Manager web app only | `getDefinition` |
 | GET | `/rest/v1/roles/:id` | `role.view` | JwtAuthGuard, Manager web app only | `get` |
 | POST | `/rest/v1/roles` | `role.manage` | JwtAuthGuard, Manager web app only | `create` |
-| PATCH | `/rest/v1/roles/:id` | `role.manage` | JwtAuthGuard, Manager web app only | `update` |
+| PUT | `/rest/v1/roles/:id` | `role.manage` | JwtAuthGuard, Manager web app only | `update` |
+| DELETE | `/rest/v1/roles/:id` | `role.manage` | JwtAuthGuard, Manager web app only | `delete` |
 
 </Accordion>
 
-<Accordion title="workspace.controller.ts" description="7 endpoints" defaultOpen>
+<Accordion title="workspace.controller.ts" description="2 endpoints" defaultOpen>
 
 Source: `packages/rab-server/src/modules/identity/controllers/workspace.controller.ts`
 
 | Method | Path | Permission | Guards and notes | Handler |
 | --- | --- | --- | --- | --- |
 | GET | `/rest/v1/workspace` | `settings.view` | JwtAuthGuard, Manager web app only | `get` |
-| PATCH | `/rest/v1/workspace` | `settings.edit` | JwtAuthGuard, Manager web app only | `update` |
-| PATCH | `/rest/v1/workspace/domain` | `settings.edit` | JwtAuthGuard, Manager web app only | `updateSubdomain` |
-| POST | `/rest/v1/workspace/logo` | `settings.edit` | JwtAuthGuard, Manager web app only | `uploadLogo` |
-| DELETE | `/rest/v1/workspace/logo` | `settings.edit` | JwtAuthGuard, Manager web app only | `deleteLogo` |
 | GET | `/rest/v1/workspace/security` | `settings.view` | JwtAuthGuard, Manager web app only | `getSecurity` |
-| PATCH | `/rest/v1/workspace/security` | `settings.edit` | JwtAuthGuard, Manager web app only | `updateSecurity` |
 
 </Accordion>
 
 ## Platform administration
+
+<Accordion title="admin-audit.controller.ts" description="1 endpoint" defaultOpen>
+
+Source: `packages/rab-server/src/engine/core-modules/platform-admin/admin-audit.controller.ts`
+
+| Method | Path | Permission | Guards and notes | Handler |
+| --- | --- | --- | --- | --- |
+| GET | `/rest/v1/admin/audit` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only, Rate limited | `list` |
+
+</Accordion>
 
 <Accordion title="admin-inspect.controller.ts" description="2 endpoints" defaultOpen>
 
@@ -123,28 +179,87 @@ Source: `packages/rab-server/src/engine/core-modules/platform-admin/admin-inspec
 
 </Accordion>
 
-<Accordion title="admin-panel.controller.ts" description="12 endpoints" defaultOpen>
+<Accordion title="admin-outbox.controller.ts" description="3 endpoints" defaultOpen>
+
+Source: `packages/rab-server/src/engine/core-modules/platform-admin/admin-outbox.controller.ts`
+
+| Method | Path | Permission | Guards and notes | Handler |
+| --- | --- | --- | --- | --- |
+| GET | `/rest/v1/admin/outbox/failed` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only | `listFailed` |
+| POST | `/rest/v1/admin/outbox/organisations/:organisationId/emails/:emailId/replay` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only, Rate limited | `replayEmail` |
+| GET | `/rest/v1/admin/outbox/queues` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only | `queues` |
+
+</Accordion>
+
+<Accordion title="admin-panel.controller.ts" description="17 endpoints" defaultOpen>
 
 Source: `packages/rab-server/src/engine/core-modules/platform-admin/admin-panel.controller.ts`
 
 | Method | Path | Permission | Guards and notes | Handler |
 | --- | --- | --- | --- | --- |
-| POST | `/rest/v1/admin/platform-admins/:userId` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only | `grantPlatformAdmin` |
-| DELETE | `/rest/v1/admin/platform-admins/:userId` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only | `revokePlatformAdmin` |
-| GET | `/rest/v1/admin/general` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only | `getGeneral` |
-| GET | `/rest/v1/admin/recent-users` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only | `getRecentUsers` |
-| GET | `/rest/v1/admin/config` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only | `getConfig` |
-| PATCH | `/rest/v1/admin/config/smtp` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only | `updateSmtpConfig` |
+| POST | `/rest/v1/admin/platform-admins/:userId` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only, Rate limited | `grantPlatformAdmin` |
+| DELETE | `/rest/v1/admin/platform-admins/:userId` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only, Rate limited | `revokePlatformAdmin` |
+| GET | `/rest/v1/admin/general` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only, Rate limited | `getGeneral` |
+| GET | `/rest/v1/admin/health/report` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only, Rate limited | `getHealthReport` |
+| GET | `/rest/v1/admin/config/environment` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only, Rate limited | `getEnvironment` |
+| GET | `/rest/v1/admin/config/email` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only, Rate limited | `getEmail` |
+| POST | `/rest/v1/admin/config/email/test` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only, Rate limited | `sendTestEmail` |
+| GET | `/rest/v1/admin/security` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only, Rate limited | `getSecurity` |
+| GET | `/rest/v1/admin/recent-users` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only, Rate limited | `getRecentUsers` |
+| GET | `/rest/v1/admin/config` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only, Rate limited | `getConfig` |
+| PATCH | `/rest/v1/admin/config/smtp` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only, Rate limited | `updateSmtpConfig` |
 | POST | `/rest/v1/admin/config/smtp/test` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only, Rate limited | `testSmtp` |
-| PATCH | `/rest/v1/admin/config/maintenance-mode` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only | `setMaintenanceMode` |
-| GET | `/rest/v1/admin/health` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only | `getHealth` |
-| GET | `/rest/v1/admin/organisations/:organisationId/suspension` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only | `getOrganisationSuspension` |
-| POST | `/rest/v1/admin/organisations/:organisationId/suspend` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only | `suspendOrganisation` |
-| POST | `/rest/v1/admin/organisations/:organisationId/reactivate` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only | `reactivateOrganisation` |
+| PATCH | `/rest/v1/admin/config/maintenance-mode` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only, Rate limited | `setMaintenanceMode` |
+| GET | `/rest/v1/admin/health` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only, Rate limited | `getHealth` |
+| GET | `/rest/v1/admin/organisations/:organisationId/suspension` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only, Rate limited | `getOrganisationSuspension` |
+| POST | `/rest/v1/admin/organisations/:organisationId/suspend` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only, Rate limited | `suspendOrganisation` |
+| POST | `/rest/v1/admin/organisations/:organisationId/reactivate` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only, Rate limited | `reactivateOrganisation` |
 
 </Accordion>
 
-<Accordion title="organisation-onboarding.controller.ts" description="9 endpoints" defaultOpen>
+<Accordion title="admin-queues.controller.ts" description="5 endpoints" defaultOpen>
+
+Source: `packages/rab-server/src/engine/core-modules/platform-admin/admin-queues.controller.ts`
+
+| Method | Path | Permission | Guards and notes | Handler |
+| --- | --- | --- | --- | --- |
+| GET | `/rest/v1/admin/queues` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only, Rate limited | `overview` |
+| GET | `/rest/v1/admin/queues/:queue/jobs` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only, Rate limited | `jobs` |
+| GET | `/rest/v1/admin/queues/:queue/metrics` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only, Rate limited | `metrics` |
+| POST | `/rest/v1/admin/queues/:queue/jobs/retry` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only, Rate limited | `retry` |
+| POST | `/rest/v1/admin/queues/:queue/jobs/delete` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only, Rate limited | `delete` |
+
+</Accordion>
+
+<Accordion title="admin-users.controller.ts" description="7 endpoints" defaultOpen>
+
+Source: `packages/rab-server/src/engine/core-modules/platform-admin/admin-users.controller.ts`
+
+| Method | Path | Permission | Guards and notes | Handler |
+| --- | --- | --- | --- | --- |
+| GET | `/rest/v1/admin/users/directory` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only, Rate limited | `directory` |
+| GET | `/rest/v1/admin/users/search` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only, Rate limited | `search` |
+| GET | `/rest/v1/admin/users/:userId/summary` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only, Rate limited | `summary` |
+| POST | `/rest/v1/admin/users/:userId/sessions/revoke` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only, Rate limited | `revokeSessions` |
+| GET | `/rest/v1/admin/platform-admins` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only, Rate limited | `platformAdmins` |
+| GET | `/rest/v1/admin/lookup/organisations` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only, Rate limited | `searchOrganisations` |
+| GET | `/rest/v1/admin/lookup/organisations/:organisationId/summary` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only, Rate limited | `organisationSummary` |
+
+</Accordion>
+
+<Accordion title="admin-workspaces.controller.ts" description="3 endpoints" defaultOpen>
+
+Source: `packages/rab-server/src/engine/core-modules/platform-admin/admin-workspaces.controller.ts`
+
+| Method | Path | Permission | Guards and notes | Handler |
+| --- | --- | --- | --- | --- |
+| GET | `/rest/v1/admin/overview` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only, Rate limited | `overview` |
+| GET | `/rest/v1/admin/migrations` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only, Rate limited | `migrations` |
+| GET | `/rest/v1/admin/workspaces` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only, Rate limited | `list` |
+
+</Accordion>
+
+<Accordion title="organisation-onboarding.controller.ts" description="8 endpoints" defaultOpen>
 
 Source: `packages/rab-server/src/modules/manager/controllers/organisation-onboarding.controller.ts`
 
@@ -152,9 +267,12 @@ Source: `packages/rab-server/src/modules/manager/controllers/organisation-onboar
 | --- | --- | --- | --- | --- |
 | GET | `/rest/v1/admin/organisations` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only | `list` |
 | GET | `/rest/v1/admin/organisations/:organisationId` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only | `get` |
-| POST | `/rest/v1/admin/organisations` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only | `create` |
 | POST | `/rest/v1/admin/organisations/:organisationId/ceo-invite/resend` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only | `resendCeoInvite` |
 | POST | `/rest/v1/admin/organisations/:organisationId/ceo-invite/revoke` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only | `revokeCeoInvite` |
+| GET | `/rest/v1/admin/organisation-invitations` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only | `list` |
+| POST | `/rest/v1/admin/organisation-invitations` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only | `invite` |
+| POST | `/rest/v1/admin/organisation-invitations/:invitationId/resend` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only | `resend` |
+| POST | `/rest/v1/admin/organisation-invitations/:invitationId/revoke` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only | `revoke` |
 
 Initial Manager onboarding has no admin route: since 2026-10-15 it is same-organisation only, through the `/rest/v1/managers/initial-manager-invite*` routes below (the organisation is always the caller's own).
 
@@ -162,17 +280,18 @@ Initial Manager onboarding has no admin route: since 2026-10-15 it is same-organ
 
 ## Manager workspaces
 
-<Accordion title="manager-workspace.controller.ts" description="8 endpoints" defaultOpen>
+<Accordion title="manager-workspace.controller.ts" description="9 endpoints" defaultOpen>
 
 Source: `packages/rab-server/src/modules/manager-workspace/controllers/manager-workspace.controller.ts`
 
 | Method | Path | Permission | Guards and notes | Handler |
 | --- | --- | --- | --- | --- |
 | GET | `/rest/v1/manager-workspaces/me` | — | JwtAuthGuard, Manager web app only | `getMine` |
-| POST | `/rest/v1/manager-workspaces` | — | JwtAuthGuard, Manager web app only | `create` |
+| POST | `/rest/v1/manager-workspaces` | — | JwtAuthGuard, Manager web app only, Rate limited | `create` |
 | PATCH | `/rest/v1/manager-workspaces/me` | — | JwtAuthGuard, Manager web app only | `updateName` |
-| PATCH | `/rest/v1/manager-workspaces/me/subdomain` | — | JwtAuthGuard, Manager web app only | `updateSubdomain` |
+| PATCH | `/rest/v1/manager-workspaces/me/subdomain` | — | JwtAuthGuard, Manager web app only, Rate limited | `updateSubdomain` |
 | POST | `/rest/v1/manager-workspaces/subdomain/check` | — | JwtAuthGuard, Manager web app only, Rate limited | `checkSubdomain` |
+| POST | `/rest/v1/manager-workspaces/subdomain/suggestions` | — | JwtAuthGuard, Manager web app only, Rate limited | `suggestSubdomains` |
 | POST | `/rest/v1/manager-workspaces/me/logo` | — | JwtAuthGuard, Manager web app only | `uploadLogo` |
 | DELETE | `/rest/v1/manager-workspaces/me/logo` | — | JwtAuthGuard, Manager web app only | `deleteLogo` |
 | POST | `/rest/v1/manager-workspaces/me/complete-onboarding` | — | JwtAuthGuard, Manager web app only | `completeOnboarding` |
@@ -181,7 +300,17 @@ Source: `packages/rab-server/src/modules/manager-workspace/controllers/manager-w
 
 ## Managers and venue managers
 
-<Accordion title="manager.controller.ts" description="24 endpoints" defaultOpen>
+<Accordion title="leadership-capabilities.controller.ts" description="1 endpoint" defaultOpen>
+
+Source: `packages/rab-server/src/modules/manager/controllers/leadership-capabilities.controller.ts`
+
+| Method | Path | Permission | Guards and notes | Handler |
+| --- | --- | --- | --- | --- |
+| GET | `/rest/v1/leadership/capabilities` | — | JwtAuthGuard, Manager web app only. Presentation-only: `{ leadership: { canCreateOrganisation, initialManagerScope: "own" \| "none" } }` | `capabilities` |
+
+</Accordion>
+
+<Accordion title="manager.controller.ts" description="27 endpoints" defaultOpen>
 
 Source: `packages/rab-server/src/modules/manager/controllers/manager.controller.ts`
 
@@ -190,28 +319,30 @@ Source: `packages/rab-server/src/modules/manager/controllers/manager.controller.
 | GET | `/rest/v1/managers` | `manager.manage` | JwtAuthGuard, Manager web app only | `list` |
 | GET | `/rest/v1/managers/:id` | `manager.manage` | JwtAuthGuard, Manager web app only | `get` |
 | POST | `/rest/v1/managers` | `manager.manage` | JwtAuthGuard, CeoCreationGuard, Manager web app only | `create` |
-| POST | `/rest/v1/managers/bulk-email` | `manager.manage` | JwtAuthGuard, Manager web app only | `bulkEmail` |
-| PATCH | `/rest/v1/managers/:id` | `manager.manage` | JwtAuthGuard, Manager web app only | `update` |
-| POST | `/rest/v1/managers/:id/deactivate` | `manager.manage` | JwtAuthGuard, Manager web app only | `deactivate` |
-| POST | `/rest/v1/managers/:id/reactivate` | `manager.manage` | JwtAuthGuard, Manager web app only | `reactivate` |
-| POST | `/rest/v1/managers/:id/reset-password` | `manager.manage` `user.reset_password` | JwtAuthGuard, Manager web app only | `resetPassword` |
+| POST | `/rest/v1/managers/bulk-email` | `manager.manage` | JwtAuthGuard, OrgAdminScopeGuard, Manager web app only | `bulkEmail` |
+| PATCH | `/rest/v1/managers/:id` | `manager.manage` | JwtAuthGuard, OrgAdminScopeGuard, Manager web app only | `update` |
+| POST | `/rest/v1/managers/:id/deactivate` | `manager.manage` | JwtAuthGuard, OrgAdminScopeGuard, Manager web app only | `deactivate` |
+| POST | `/rest/v1/managers/:id/reactivate` | `manager.manage` | JwtAuthGuard, OrgAdminScopeGuard, Manager web app only | `reactivate` |
+| POST | `/rest/v1/managers/:id/archive` | `manager.manage` | JwtAuthGuard, OrgAdminScopeGuard, Manager web app only | `archive` |
+| POST | `/rest/v1/managers/:id/restore` | `manager.manage` | JwtAuthGuard, OrgAdminScopeGuard, Manager web app only | `restore` |
+| POST | `/rest/v1/managers/:id/reset-password` | `manager.manage` `user.reset_password` | JwtAuthGuard, OrgAdminScopeGuard, Manager web app only | `resetPassword` |
 | POST | `/rest/v1/managers/:id/resend-invite` | `manager.manage` `user.reset_password` | JwtAuthGuard, Manager web app only | `resendInvite` |
-| PATCH | `/rest/v1/managers/:id/pending-email` | `manager.manage` `user.reset_password` | JwtAuthGuard, Manager web app only | `changePendingEmail` |
+| PATCH | `/rest/v1/managers/:id/pending-email` | `manager.manage` `user.reset_password` | JwtAuthGuard, OrgAdminScopeGuard, Manager web app only | `changePendingEmail` |
 | POST | `/rest/v1/managers/:id/cancel-invite` | `manager.manage` `user.reset_password` | JwtAuthGuard, Manager web app only | `cancelInvite` |
-| PATCH | `/rest/v1/managers/:id/email` | `manager.manage` | JwtAuthGuard, Manager web app only | `changeEmail` |
-| GET | `/rest/v1/managers/:id/timeline` | `manager.manage` | JwtAuthGuard, Manager web app only | `getTimeline` |
-| GET | `/rest/v1/managers/:id/notes` | `manager.manage` | JwtAuthGuard, Manager web app only | `listNotes` |
-| POST | `/rest/v1/managers/:id/notes` | `manager.manage` | JwtAuthGuard, Manager web app only | `addNote` |
-| GET | `/rest/v1/managers/:id/emails` | `manager.manage` | JwtAuthGuard, Manager web app only | `listEmails` |
-| GET | `/rest/v1/managers/:id/venues` | `manager.manage` | JwtAuthGuard, Manager web app only | `listVenues` |
-| POST | `/rest/v1/managers/:id/venues` | `manager.manage` | JwtAuthGuard, Manager web app only | `assignVenue` |
-| DELETE | `/rest/v1/managers/:id/venues/:venueId` | `manager.manage` | JwtAuthGuard, Manager web app only | `unassignVenue` |
-| DELETE | `/rest/v1/managers/:id` | `manager.manage` | JwtAuthGuard, Manager web app only | `deleteUser` |
+| PATCH | `/rest/v1/managers/:id/email` | `manager.manage` | JwtAuthGuard, OrgAdminScopeGuard, Manager web app only | `changeEmail` |
+| GET | `/rest/v1/managers/:id/timeline` | `manager.manage` | JwtAuthGuard, OrgAdminScopeGuard, Manager web app only | `getTimeline` |
+| GET | `/rest/v1/managers/:id/notes` | `manager.manage` | JwtAuthGuard, OrgAdminScopeGuard, Manager web app only | `listNotes` |
+| POST | `/rest/v1/managers/:id/notes` | `manager.manage` | JwtAuthGuard, OrgAdminScopeGuard, Manager web app only | `addNote` |
+| GET | `/rest/v1/managers/:id/emails` | `manager.manage` | JwtAuthGuard, OrgAdminScopeGuard, Manager web app only | `listEmails` |
+| GET | `/rest/v1/managers/:id/venues` | `manager.manage` | JwtAuthGuard, OrgAdminScopeGuard, Manager web app only | `listVenues` |
+| POST | `/rest/v1/managers/:id/venues` | `manager.manage` | JwtAuthGuard, OrgAdminScopeGuard, Manager web app only | `assignVenue` |
+| DELETE | `/rest/v1/managers/:id/venues/:venueId` | `manager.manage` | JwtAuthGuard, OrgAdminScopeGuard, Manager web app only | `unassignVenue` |
+| DELETE | `/rest/v1/managers/:id` | `manager.manage` | JwtAuthGuard, OrgAdminScopeGuard, Manager web app only | `deleteUser` |
+| POST | `/rest/v1/managers/:id/erase-personal-data` | `manager.manage` | JwtAuthGuard, OrgAdminScopeGuard, Manager web app only | `erasePersonalData` |
 | POST | `/rest/v1/managers/initial-manager-invite` | `manager.manage` | JwtAuthGuard, Manager web app only | `inviteInitialManager` |
 | POST | `/rest/v1/managers/initial-manager-invite/resend` | `manager.manage` | JwtAuthGuard, Manager web app only | `resendInitialManagerInvite` |
 | POST | `/rest/v1/managers/initial-manager-invite/revoke` | `manager.manage` | JwtAuthGuard, Manager web app only | `revokeInitialManagerInvite` |
 | POST | `/rest/v1/managers/initial-manager-invite/replace` | `manager.manage` | JwtAuthGuard, Manager web app only | `replaceInitialManager` |
-| GET | `/rest/v1/leadership/capabilities` | — | JwtAuthGuard, Manager web app only. Presentation-only: `{ leadership: { canCreateOrganisation, initialManagerScope: "own" \| "none" } }` | `capabilities` |
 
 </Accordion>
 
@@ -221,23 +352,116 @@ Source: `packages/rab-server/src/modules/manager/controllers/org-admin-venue-man
 
 | Method | Path | Permission | Guards and notes | Handler |
 | --- | --- | --- | --- | --- |
-| POST | `/rest/v1/org-admin/venue-managers` | `manager.manage` | JwtAuthGuard, Manager web app only | `create` |
+| POST | `/rest/v1/org-admin/venue-managers` | `manager.manage` | JwtAuthGuard, OrgAdminScopeGuard, Manager web app only | `create` |
 
 </Accordion>
 
-<Accordion title="venue-manager.controller.ts" description="1 endpoint" defaultOpen>
+<Accordion title="org-admin-venue-team.controller.ts" description="4 endpoints" defaultOpen>
+
+Source: `packages/rab-server/src/modules/manager/controllers/org-admin-venue-team.controller.ts`
+
+| Method | Path | Permission | Guards and notes | Handler |
+| --- | --- | --- | --- | --- |
+| GET | `/rest/v1/org-admin/venue-managers/:id/staff` | `manager.manage` | JwtAuthGuard, OrgAdminScopeGuard, Manager web app only | `listTeam` |
+| GET | `/rest/v1/org-admin/venue-managers/:id/assignable-staff` | `manager.manage` | JwtAuthGuard, OrgAdminScopeGuard, Manager web app only | `listAssignableStaff` |
+| POST | `/rest/v1/org-admin/venue-managers/:id/staff` | `manager.manage` | JwtAuthGuard, OrgAdminScopeGuard, Manager web app only | `assignTeamStaff` |
+| DELETE | `/rest/v1/org-admin/venue-managers/:id/staff/:staffId` | `manager.manage` | JwtAuthGuard, OrgAdminScopeGuard, Manager web app only | `removeTeamStaff` |
+
+</Accordion>
+
+<Accordion title="venue-manager.controller.ts" description="23 endpoints" defaultOpen>
 
 Source: `packages/rab-server/src/modules/manager/controllers/venue-manager.controller.ts`
 
 | Method | Path | Permission | Guards and notes | Handler |
 | --- | --- | --- | --- | --- |
+| GET | `/rest/v1/venue-managers` | `venue_manager.create` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `list` |
+| GET | `/rest/v1/venue-managers/:id` | `venue_manager.create` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `get` |
+| POST | `/rest/v1/venue-managers/bulk-email` | `venue_manager.create` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `bulkEmail` |
+| PATCH | `/rest/v1/venue-managers/:id` | `venue_manager.create` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `update` |
+| POST | `/rest/v1/venue-managers/:id/deactivate` | `venue_manager.create` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `deactivate` |
+| POST | `/rest/v1/venue-managers/:id/reactivate` | `venue_manager.create` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `reactivate` |
+| POST | `/rest/v1/venue-managers/:id/reset-password` | `venue_manager.create` `user.reset_password` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `resetPassword` |
+| POST | `/rest/v1/venue-managers/:id/resend-invite` | `venue_manager.create` `user.reset_password` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `resendInvite` |
+| PATCH | `/rest/v1/venue-managers/:id/pending-email` | `venue_manager.create` `user.reset_password` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `changePendingEmail` |
+| POST | `/rest/v1/venue-managers/:id/cancel-invite` | `venue_manager.create` `user.reset_password` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `cancelInvite` |
+| PATCH | `/rest/v1/venue-managers/:id/email` | `venue_manager.create` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `changeEmail` |
+| GET | `/rest/v1/venue-managers/:id/timeline` | `venue_manager.create` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `timeline` |
+| GET | `/rest/v1/venue-managers/:id/notes` | `venue_manager.create` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `listNotes` |
+| POST | `/rest/v1/venue-managers/:id/notes` | `venue_manager.create` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `addNote` |
+| GET | `/rest/v1/venue-managers/:id/emails` | `venue_manager.create` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `listEmails` |
+| DELETE | `/rest/v1/venue-managers/:id` | `venue_manager.create` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `deleteUser` |
+| POST | `/rest/v1/venue-managers/:id/avatar` | `venue_manager.create` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `uploadAvatar` |
+| DELETE | `/rest/v1/venue-managers/:id/avatar` | `venue_manager.create` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `removeAvatar` |
+| GET | `/rest/v1/venue-managers/:id/staff` | `venue_manager.create` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `listTeam` |
+| POST | `/rest/v1/venue-managers/:id/staff` | `venue_manager.create` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `assignTeamStaff` |
+| DELETE | `/rest/v1/venue-managers/:id/staff/:staffId` | `venue_manager.create` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `removeTeamStaff` |
 | POST | `/rest/v1/venue-managers` | `venue_manager.create` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `create` |
+| POST | `/rest/v1/venue-managers/:id/venues` | `venue_manager.create` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `assignVenue` |
 
 </Accordion>
 
 ## Staff
 
-<Accordion title="staff.controller.ts" description="22 endpoints" defaultOpen>
+<Accordion title="my-time-off.controller.ts" description="3 endpoints" defaultOpen>
+
+Source: `packages/rab-server/src/modules/staff/controllers/my-time-off.controller.ts`
+
+| Method | Path | Permission | Guards and notes | Handler |
+| --- | --- | --- | --- | --- |
+| GET | `/rest/v1/me/time-off` | `offer.respond` | JwtAuthGuard, RequireWorkspaceGuard | `list` |
+| POST | `/rest/v1/me/time-off` | `offer.respond` | JwtAuthGuard, RequireWorkspaceGuard | `request` |
+| POST | `/rest/v1/me/time-off/:id/cancel` | `offer.respond` | JwtAuthGuard, RequireWorkspaceGuard | `cancel` |
+
+</Accordion>
+
+<Accordion title="staff-documents.controller.ts" description="9 endpoints" defaultOpen>
+
+Source: `packages/rab-server/src/modules/staff/controllers/staff-documents.controller.ts`
+
+| Method | Path | Permission | Guards and notes | Handler |
+| --- | --- | --- | --- | --- |
+| GET | `/rest/v1/staff/:staffProfileId/documents` | `staff_document.view` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `list` |
+| POST | `/rest/v1/staff/:staffProfileId/documents` | `staff_document.manage` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only, Rate limited | `upload` |
+| POST | `/rest/v1/staff/:staffProfileId/documents/:documentId/verify` | `staff_document.manage` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `verify` |
+| POST | `/rest/v1/staff/:staffProfileId/documents/:documentId/reject` | `staff_document.manage` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `reject` |
+| POST | `/rest/v1/staff/:staffProfileId/documents/:documentId/revoke` | `staff_document.manage` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `revoke` |
+| GET | `/rest/v1/staff-documents/requirements` | `staff_document.view` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `get` |
+| PUT | `/rest/v1/staff-documents/requirements` | `staff_document.configure` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `set` |
+| GET | `/rest/v1/staff-documents/me` | `staff_document.own` | JwtAuthGuard, RequireWorkspaceGuard | `list` |
+| POST | `/rest/v1/staff-documents/me` | `staff_document.own` | JwtAuthGuard, RequireWorkspaceGuard, Rate limited | `upload` |
+
+</Accordion>
+
+<Accordion title="staff-role-rate.controller.ts" description="4 endpoints" defaultOpen>
+
+Source: `packages/rab-server/src/modules/staff/controllers/staff-role-rate.controller.ts`
+
+| Method | Path | Permission | Guards and notes | Handler |
+| --- | --- | --- | --- | --- |
+| GET | `/rest/v1/staff/:staffProfileId/role-rates` | `payroll.view` | JwtAuthGuard, RequireWorkspaceGuard | `list` |
+| POST | `/rest/v1/staff/:staffProfileId/role-rates` | `staff.edit` `payroll.view` | JwtAuthGuard, RequireWorkspaceGuard | `create` |
+| PATCH | `/rest/v1/staff/:staffProfileId/role-rates/:id` | `staff.edit` `payroll.view` | JwtAuthGuard, RequireWorkspaceGuard | `update` |
+| DELETE | `/rest/v1/staff/:staffProfileId/role-rates/:id` | `staff.edit` `payroll.view` | JwtAuthGuard, RequireWorkspaceGuard | `remove` |
+
+</Accordion>
+
+<Accordion title="staff-time-off.controller.ts" description="6 endpoints" defaultOpen>
+
+Source: `packages/rab-server/src/modules/staff/controllers/staff-time-off.controller.ts`
+
+| Method | Path | Permission | Guards and notes | Handler |
+| --- | --- | --- | --- | --- |
+| GET | `/rest/v1/time-off` | `staff.view` | JwtAuthGuard, RequireWorkspaceGuard | `list` |
+| GET | `/rest/v1/staff/:staffProfileId/time-off` | `staff.view` | JwtAuthGuard, RequireWorkspaceGuard | `listForStaff` |
+| POST | `/rest/v1/staff/:staffProfileId/time-off` | `staff.edit` | JwtAuthGuard, RequireWorkspaceGuard | `enter` |
+| POST | `/rest/v1/time-off/:id/approve` | `staff.edit` | JwtAuthGuard, RequireWorkspaceGuard | `approve` |
+| POST | `/rest/v1/time-off/:id/decline` | `staff.edit` | JwtAuthGuard, RequireWorkspaceGuard | `decline` |
+| POST | `/rest/v1/time-off/:id/cancel` | `staff.edit` | JwtAuthGuard, RequireWorkspaceGuard | `cancel` |
+
+</Accordion>
+
+<Accordion title="staff.controller.ts" description="25 endpoints" defaultOpen>
 
 Source: `packages/rab-server/src/modules/staff/controllers/staff.controller.ts`
 
@@ -245,8 +469,8 @@ Source: `packages/rab-server/src/modules/staff/controllers/staff.controller.ts`
 | --- | --- | --- | --- | --- |
 | GET | `/rest/v1/staff` | `staff.view` | JwtAuthGuard | `list` |
 | GET | `/rest/v1/staff/venue-directory` | `staff.view` | JwtAuthGuard | `venueDirectory` |
-| GET | `/rest/v1/staff/venue-directory/pool` | `staff.view` | JwtAuthGuard | `venueStaffPool` |
-| POST | `/rest/v1/staff/venue-directory/team/:staffId` | `staff.view` | JwtAuthGuard | `addVenueTeamMember` |
+| GET | `/rest/v1/staff/venue-directory/:staffId` | `staff.view` | JwtAuthGuard | `venueTeamMember` |
+| PATCH | `/rest/v1/staff/venue-directory/:staffId/tags` | `staff.view` | JwtAuthGuard | `setVenueTeamTags` |
 | GET | `/rest/v1/staff/:id` | `staff.view` | JwtAuthGuard | `get` |
 | POST | `/rest/v1/staff` | `staff.create` | JwtAuthGuard, RequireWorkspaceGuard | `create` |
 | POST | `/rest/v1/staff/bulk-email` | `staff.edit` | JwtAuthGuard | `bulkEmail` |
@@ -255,6 +479,8 @@ Source: `packages/rab-server/src/modules/staff/controllers/staff.controller.ts`
 | DELETE | `/rest/v1/staff/:id/avatar` | `staff.edit` | JwtAuthGuard | `removeAvatar` |
 | POST | `/rest/v1/staff/:id/deactivate` | `staff.deactivate` | JwtAuthGuard | `deactivate` |
 | POST | `/rest/v1/staff/:id/reactivate` | `staff.deactivate` | JwtAuthGuard | `reactivate` |
+| POST | `/rest/v1/staff/:id/archive` | `staff.deactivate` | JwtAuthGuard, RequireWorkspaceGuard | `archive` |
+| POST | `/rest/v1/staff/:id/restore` | `staff.deactivate` | JwtAuthGuard, RequireWorkspaceGuard | `restore` |
 | POST | `/rest/v1/staff/:id/reset-password` | `user.reset_password` | JwtAuthGuard | `resetPassword` |
 | POST | `/rest/v1/staff/:id/resend-invite` | `user.reset_password` | JwtAuthGuard | `resendInvite` |
 | PATCH | `/rest/v1/staff/:id/pending-email` | `user.reset_password` | JwtAuthGuard | `changePendingEmail` |
@@ -265,12 +491,13 @@ Source: `packages/rab-server/src/modules/staff/controllers/staff.controller.ts`
 | POST | `/rest/v1/staff/:id/notes` | `staff.edit` | JwtAuthGuard | `addNote` |
 | POST | `/rest/v1/staff/:id/cancel-invite` | `user.reset_password` | JwtAuthGuard | `cancelInvite` |
 | DELETE | `/rest/v1/staff/:id` | `staff.deactivate` | JwtAuthGuard | `deleteUser` |
+| POST | `/rest/v1/staff/:id/erase-personal-data` | `staff.deactivate` | JwtAuthGuard | `erasePersonalData` |
 
 </Accordion>
 
 ## Venues
 
-<Accordion title="venue.controller.ts" description="9 endpoints" defaultOpen>
+<Accordion title="venue.controller.ts" description="12 endpoints" defaultOpen>
 
 Source: `packages/rab-server/src/modules/venue/controllers/venue.controller.ts`
 
@@ -280,7 +507,10 @@ Source: `packages/rab-server/src/modules/venue/controllers/venue.controller.ts`
 | GET | `/rest/v1/venues/:id` | `venue.view` | JwtAuthGuard | `get` |
 | POST | `/rest/v1/venues` | `venue.create` | JwtAuthGuard, RequireWorkspaceGuard | `create` |
 | PATCH | `/rest/v1/venues/:id` | `venue.edit` | JwtAuthGuard | `update` |
-| POST | `/rest/v1/venues/:id/archive` | `venue.edit` | JwtAuthGuard | `archive` |
+| POST | `/rest/v1/venues/:id/photo` | `venue.edit` | JwtAuthGuard, RequireWorkspaceGuard | `uploadPhoto` |
+| DELETE | `/rest/v1/venues/:id/photo` | `venue.edit` | JwtAuthGuard, RequireWorkspaceGuard | `removePhoto` |
+| POST | `/rest/v1/venues/:id/archive` | `venue.edit` | JwtAuthGuard, RequireWorkspaceGuard | `archive` |
+| POST | `/rest/v1/venues/:id/restore` | `venue.edit` | JwtAuthGuard, RequireWorkspaceGuard | `restore` |
 | GET | `/rest/v1/venues/:id/role-rates` | `venue.view` | JwtAuthGuard | `listRoleRates` |
 | POST | `/rest/v1/venues/:id/role-rates` | `venue.edit` | JwtAuthGuard | `createRoleRate` |
 | PATCH | `/rest/v1/venues/:id/role-rates/:rateId` | `venue.edit` | JwtAuthGuard | `updateRoleRate` |
@@ -290,7 +520,7 @@ Source: `packages/rab-server/src/modules/venue/controllers/venue.controller.ts`
 
 ## Job roles and shifts
 
-<Accordion title="scheduling.controller.ts" description="18 endpoints" defaultOpen>
+<Accordion title="scheduling.controller.ts" description="29 endpoints" defaultOpen>
 
 Source: `packages/rab-server/src/modules/scheduling/controllers/scheduling.controller.ts`
 
@@ -301,6 +531,7 @@ Source: `packages/rab-server/src/modules/scheduling/controllers/scheduling.contr
 | GET | `/rest/v1/shifts` | `schedule.view` | JwtAuthGuard | `list` |
 | GET | `/rest/v1/shifts/requests/pending` | `staffing_request.approve` | JwtAuthGuard, Manager web app only | `listPendingApprovals` |
 | GET | `/rest/v1/shifts/requests` | `staffing_request.approve` | JwtAuthGuard, Manager web app only | `listVenueOffers` |
+| POST | `/rest/v1/shifts/request/roles` | `staffing_request.create` | JwtAuthGuard, RequireWorkspaceGuard | `createRequestRole` |
 | POST | `/rest/v1/shifts/request` | `staffing_request.create` | JwtAuthGuard, RequireWorkspaceGuard | `submitRequest` |
 | GET | `/rest/v1/shifts/sent` | `schedule.view` | JwtAuthGuard | `listSentShifts` |
 | GET | `/rest/v1/shifts/sent/:id` | `schedule.view` | JwtAuthGuard | `getSentShift` |
@@ -310,16 +541,26 @@ Source: `packages/rab-server/src/modules/scheduling/controllers/scheduling.contr
 | PUT | `/rest/v1/shifts/:id/requested-staff` | `staffing_request.approve` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `setRequestedStaff` |
 | POST | `/rest/v1/shifts/:id/requested-staff/:staffProfileId` | `staffing_request.approve` | JwtAuthGuard, Manager web app only | `addRequestedStaff` |
 | DELETE | `/rest/v1/shifts/:id/requested-staff/:staffProfileId` | `staffing_request.approve` | JwtAuthGuard, Manager web app only | `removeRequestedStaff` |
+| POST | `/rest/v1/shifts/copy-previous-week/preview` | `schedule.create` `schedule.bulk` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `previewCopyPreviousWeek` |
+| POST | `/rest/v1/shifts/copy-previous-week` | `schedule.create` `schedule.bulk` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `copyPreviousWeek` |
+| POST | `/rest/v1/shifts/pattern/preview` | `schedule.create` `schedule.bulk` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `previewShiftPattern` |
+| POST | `/rest/v1/shifts/pattern` | `schedule.create` `schedule.bulk` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `generateShiftPattern` |
 | POST | `/rest/v1/shifts` | `schedule.create` | JwtAuthGuard, Manager web app only | `create` |
+| PATCH | `/rest/v1/shifts/:id/draft` | `schedule.create` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `updateDraft` |
 | POST | `/rest/v1/shifts/:id/publish` | `schedule.publish` | JwtAuthGuard, Manager web app only | `publish` |
 | POST | `/rest/v1/shifts/:id/cancel` | `schedule.create` | JwtAuthGuard, Manager web app only | `cancel` |
+| POST | `/rest/v1/job-roles/:id/archive` | `schedule.create` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `archiveJobRole` |
+| POST | `/rest/v1/job-roles/:id/restore` | `schedule.create` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `restoreJobRole` |
+| POST | `/rest/v1/shifts/:id/archive` | `schedule.create` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `archiveShift` |
+| POST | `/rest/v1/shifts/:id/restore` | `schedule.create` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `restoreShift` |
+| POST | `/rest/v1/shifts/:id/rotate-qr` | `schedule.create` | JwtAuthGuard, Manager web app only | `rotateShiftQr` |
 | POST | `/rest/v1/shifts/:id/decline` | `staffing_request.approve` | JwtAuthGuard, Manager web app only | `declineRequest` |
 
 </Accordion>
 
 ## Offers and replacements
 
-<Accordion title="offer.controller.ts" description="13 endpoints" defaultOpen>
+<Accordion title="offer.controller.ts" description="15 endpoints" defaultOpen>
 
 Source: `packages/rab-server/src/modules/offer/controllers/offer.controller.ts`
 
@@ -328,6 +569,8 @@ Source: `packages/rab-server/src/modules/offer/controllers/offer.controller.ts`
 | GET | `/rest/v1/offers` | `schedule.view` | JwtAuthGuard | `list` |
 | GET | `/rest/v1/offers/mine` | `offer.respond` | JwtAuthGuard | `listMine` |
 | POST | `/rest/v1/shifts/:shiftId/offers` | `offer.send` | JwtAuthGuard, Manager web app only | `send` |
+| GET | `/rest/v1/shifts/:shiftId/replacement-context` | `offer.send` | JwtAuthGuard, Manager web app only | `replacementContext` |
+| POST | `/rest/v1/offers/send-to-shifts` | `offer.send` | JwtAuthGuard, Manager web app only | `sendOffersToShifts` |
 | POST | `/rest/v1/shifts/:shiftId/offers/bulk` | `offer.send` | JwtAuthGuard, Manager web app only | `sendBulk` |
 | POST | `/rest/v1/shifts/with-offers` | `offer.send` `schedule.create` | JwtAuthGuard, Manager web app only | `createShiftAndSend` |
 | POST | `/rest/v1/shifts/:id/approve` | `staffing_request.approve` | JwtAuthGuard, Manager web app only | `approveShiftRequest` |
@@ -368,12 +611,15 @@ Source: `packages/rab-server/src/modules/offer/controllers/venue-offer-pipeline.
 
 ## Attendance and timesheets
 
-<Accordion title="attendance.controller.ts" description="8 endpoints" defaultOpen>
+<Accordion title="attendance.controller.ts" description="11 endpoints" defaultOpen>
 
 Source: `packages/rab-server/src/modules/attendance/controllers/attendance.controller.ts`
 
 | Method | Path | Permission | Guards and notes | Handler |
 | --- | --- | --- | --- | --- |
+| GET | `/rest/v1/attendance/me/shift/:shiftId/team` | `attendance.clock` | JwtAuthGuard, RequireWorkspaceGuard | `getTeam` |
+| POST | `/rest/v1/attendance/check-in` | `attendance.clock` | JwtAuthGuard, AttendancePerUserThrottleGuard | `checkIn` |
+| GET | `/rest/v1/attendance/me/shift/:shiftId/check-in` | `attendance.clock` | JwtAuthGuard | `getCheckIn` |
 | POST | `/rest/v1/attendance/clock-in` | `attendance.clock` | JwtAuthGuard, AttendancePerUserThrottleGuard | `clockIn` |
 | POST | `/rest/v1/attendance/clock-out` | `attendance.clock` | JwtAuthGuard, AttendancePerUserThrottleGuard | `clockOut` |
 | POST | `/rest/v1/attendance/geofence-exit` | `attendance.clock` | JwtAuthGuard, AttendancePerUserThrottleGuard | `geofenceExit` |
@@ -385,14 +631,34 @@ Source: `packages/rab-server/src/modules/attendance/controllers/attendance.contr
 
 </Accordion>
 
-<Accordion title="shift-report.controller.ts" description="2 endpoints" defaultOpen>
+<Accordion title="shift-report.controller.ts" description="11 endpoints" defaultOpen>
 
 Source: `packages/rab-server/src/modules/attendance/controllers/shift-report.controller.ts`
 
 | Method | Path | Permission | Guards and notes | Handler |
 | --- | --- | --- | --- | --- |
+| GET | `/rest/v1/attendance/report/shifts` | `report.view` | JwtAuthGuard | `listReports` |
 | GET | `/rest/v1/attendance/report/shift/:shiftId` | `report.view` | JwtAuthGuard | `getReport` |
 | PATCH | `/rest/v1/attendance/report/shift/:shiftId/finalise` | `report.export` | JwtAuthGuard | `finalise` |
+| POST | `/rest/v1/attendance/report/shift/:shiftId/staff/:staffProfileId/attendance-review` | `attendance.edit` | JwtAuthGuard | `reviewAttendance` |
+| POST | `/rest/v1/attendance/report/shift/:shiftId/staff/:staffProfileId/record-attendance` | `attendance.edit` | JwtAuthGuard | `recordAttendance` |
+| POST | `/rest/v1/attendance/report/shift/:shiftId/staff/:staffProfileId/clock-in-on-behalf` | `attendance.edit` | JwtAuthGuard | `clockInOnBehalf` |
+| POST | `/rest/v1/attendance/report/shift/:shiftId/staff/:staffProfileId/clock-out-on-behalf` | `attendance.edit` | JwtAuthGuard | `clockOutOnBehalf` |
+| POST | `/rest/v1/attendance/report/shift/:shiftId/staff/:staffProfileId/confirm-no-show` | `attendance.edit` | JwtAuthGuard | `confirmNoShow` |
+| POST | `/rest/v1/attendance/report/shift/:shiftId/staff/:staffProfileId/reopen-no-show` | `attendance.edit` | JwtAuthGuard | `reopenNoShow` |
+| GET | `/rest/v1/attendance/report/shift/:shiftId/reviews/:staffProfileId` | `review.create` | JwtAuthGuard | `getReview` |
+| PUT | `/rest/v1/attendance/report/shift/:shiftId/reviews/:staffProfileId` | `review.create` | JwtAuthGuard | `saveReview` |
+
+</Accordion>
+
+<Accordion title="staff-reviews.controller.ts" description="2 endpoints" defaultOpen>
+
+Source: `packages/rab-server/src/modules/attendance/controllers/staff-reviews.controller.ts`
+
+| Method | Path | Permission | Guards and notes | Handler |
+| --- | --- | --- | --- | --- |
+| GET | `/rest/v1/staff/:staffProfileId/reviews` | `staff.view` | JwtAuthGuard, Manager web app only | `summary` |
+| GET | `/rest/v1/staff/:staffProfileId/reviews/:reviewId` | `staff.view` | JwtAuthGuard, Manager web app only | `detail` |
 
 </Accordion>
 
@@ -509,6 +775,193 @@ Source: `packages/rab-server/src/engine/core-modules/health/readiness.controller
 
 ## Other
 
+<Accordion title="public-workspace-host.controller.ts" description="1 endpoint" defaultOpen>
+
+Source: `packages/rab-server/src/engine/core-modules/workspace-host/public-workspace-host.controller.ts`
+
+| Method | Path | Permission | Guards and notes | Handler |
+| --- | --- | --- | --- | --- |
+| GET | `/rest/v1/public/workspace-host` | — | Rate limited | `resolve` |
+
+</Accordion>
+
+<Accordion title="ai-admin.controller.ts" description="4 endpoints" defaultOpen>
+
+Source: `packages/rab-server/src/modules/ai/controllers/ai-admin.controller.ts`
+
+| Method | Path | Permission | Guards and notes | Handler |
+| --- | --- | --- | --- | --- |
+| GET | `/rest/v1/admin/ai/overview` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only | `overview` |
+| GET | `/rest/v1/admin/ai/usage` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only | `usage` |
+| GET | `/rest/v1/admin/ai/organisations/:organisationId/setting` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only | `getSetting` |
+| PUT | `/rest/v1/admin/ai/organisations/:organisationId/setting` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only, Rate limited | `setSetting` |
+
+</Accordion>
+
+<Accordion title="ai-agent.controller.ts" description="12 endpoints" defaultOpen>
+
+Source: `packages/rab-server/src/modules/ai/controllers/ai-agent.controller.ts`
+
+| Method | Path | Permission | Guards and notes | Handler |
+| --- | --- | --- | --- | --- |
+| GET | `/rest/v1/ai/agents` | — | JwtAuthGuard, AiAgentsSwitchGuard, Manager web app only | `list` |
+| POST | `/rest/v1/ai/agents` | — | JwtAuthGuard, AiAgentsSwitchGuard, Manager web app only, Rate limited | `create` |
+| GET | `/rest/v1/ai/agents/:id` | — | JwtAuthGuard, AiAgentsSwitchGuard, Manager web app only | `get` |
+| PATCH | `/rest/v1/ai/agents/:id` | — | JwtAuthGuard, AiAgentsSwitchGuard, Manager web app only, Rate limited | `update` |
+| DELETE | `/rest/v1/ai/agents/:id` | — | JwtAuthGuard, AiAgentsSwitchGuard, Manager web app only, Rate limited | `remove` |
+| GET | `/rest/v1/ai/agents/:id/role` | — | JwtAuthGuard, AiAgentsSwitchGuard, Manager web app only | `role` |
+| PUT | `/rest/v1/ai/agents/:id/role` | — | JwtAuthGuard, AiAgentsSwitchGuard, Manager web app only, Rate limited | `setRole` |
+| POST | `/rest/v1/ai/agents/:id/triggers` | — | JwtAuthGuard, AiAgentsSwitchGuard, Manager web app only, Rate limited | `createTrigger` |
+| PATCH | `/rest/v1/ai/agents/:id/triggers/:triggerId` | — | JwtAuthGuard, AiAgentsSwitchGuard, Manager web app only, Rate limited | `updateTrigger` |
+| DELETE | `/rest/v1/ai/agents/:id/triggers/:triggerId` | — | JwtAuthGuard, AiAgentsSwitchGuard, Manager web app only, Rate limited | `removeTrigger` |
+| POST | `/rest/v1/ai/agents/:id/triggers/:triggerId/enable` | — | JwtAuthGuard, AiAgentsSwitchGuard, Manager web app only, Rate limited | `enableTrigger` |
+| POST | `/rest/v1/ai/agents/:id/triggers/:triggerId/disable` | — | JwtAuthGuard, AiAgentsSwitchGuard, Manager web app only, Rate limited | `disableTrigger` |
+
+</Accordion>
+
+<Accordion title="ai-assistant.controller.ts" description="3 endpoints" defaultOpen>
+
+Source: `packages/rab-server/src/modules/ai/controllers/ai-assistant.controller.ts`
+
+| Method | Path | Permission | Guards and notes | Handler |
+| --- | --- | --- | --- | --- |
+| GET | `/rest/v1/ai/settings/assistant` | — | JwtAuthGuard, AiSettingsGuard, Manager web app only | `get` |
+| PUT | `/rest/v1/ai/settings/assistant` | — | JwtAuthGuard, AiSettingsGuard, Manager web app only, Rate limited | `update` |
+| DELETE | `/rest/v1/ai/settings/assistant` | — | JwtAuthGuard, AiSettingsGuard, Manager web app only, Rate limited | `reset` |
+
+</Accordion>
+
+<Accordion title="ai-capabilities.controller.ts" description="1 endpoint" defaultOpen>
+
+Source: `packages/rab-server/src/modules/ai/controllers/ai-capabilities.controller.ts`
+
+| Method | Path | Permission | Guards and notes | Handler |
+| --- | --- | --- | --- | --- |
+| GET | `/rest/v1/ai/capabilities` | — | JwtAuthGuard, AiAvailableGuard, Manager web app only | `view` |
+
+</Accordion>
+
+<Accordion title="ai-conversation.controller.ts" description="8 endpoints" defaultOpen>
+
+Source: `packages/rab-server/src/modules/ai/controllers/ai-conversation.controller.ts`
+
+| Method | Path | Permission | Guards and notes | Handler |
+| --- | --- | --- | --- | --- |
+| GET | `/rest/v1/ai/availability` | — | JwtAuthGuard, Manager web app only | `availability` |
+| POST | `/rest/v1/ai/conversations` | — | JwtAuthGuard, AiAvailableGuard, Manager web app only, Rate limited | `create` |
+| GET | `/rest/v1/ai/conversations` | — | JwtAuthGuard, AiAvailableGuard, Manager web app only | `list` |
+| GET | `/rest/v1/ai/conversations/:id` | — | JwtAuthGuard, AiAvailableGuard, Manager web app only | `get` |
+| POST | `/rest/v1/ai/conversations/:id/messages` | — | JwtAuthGuard, AiAvailableGuard, Manager web app only, Rate limited | `submit` |
+| POST | `/rest/v1/ai/conversations/:id/turns/:turnId/cancel` | — | JwtAuthGuard, AiAvailableGuard, Manager web app only | `cancel` |
+| DELETE | `/rest/v1/ai/conversations/:id` | — | JwtAuthGuard, Manager web app only | `remove` |
+| GET (SSE) | `/rest/v1/ai/conversations/:id/stream` | — | JwtAuthGuard, AiAvailableGuard, AiStreamAccessGuard, Manager web app only | `stream` |
+
+</Accordion>
+
+<Accordion title="ai-instructions.controller.ts" description="3 endpoints" defaultOpen>
+
+Source: `packages/rab-server/src/modules/ai/controllers/ai-instructions.controller.ts`
+
+| Method | Path | Permission | Guards and notes | Handler |
+| --- | --- | --- | --- | --- |
+| GET | `/rest/v1/ai/settings/instructions` | — | JwtAuthGuard, AiSettingsGuard, Manager web app only | `get` |
+| PUT | `/rest/v1/ai/settings/instructions` | — | JwtAuthGuard, AiSettingsGuard, Manager web app only, Rate limited | `update` |
+| DELETE | `/rest/v1/ai/settings/instructions` | — | JwtAuthGuard, AiSettingsGuard, Manager web app only, Rate limited | `clear` |
+
+</Accordion>
+
+<Accordion title="ai-model-policy.controller.ts" description="1 endpoint" defaultOpen>
+
+Source: `packages/rab-server/src/modules/ai/controllers/ai-model-policy.controller.ts`
+
+| Method | Path | Permission | Guards and notes | Handler |
+| --- | --- | --- | --- | --- |
+| PUT | `/rest/v1/ai/settings/model-policy` | — | JwtAuthGuard, AiSettingsGuard, Manager web app only, Rate limited | `update` |
+
+</Accordion>
+
+<Accordion title="ai-proposal.controller.ts" description="5 endpoints" defaultOpen>
+
+Source: `packages/rab-server/src/modules/ai/controllers/ai-proposal.controller.ts`
+
+| Method | Path | Permission | Guards and notes | Handler |
+| --- | --- | --- | --- | --- |
+| GET | `/rest/v1/ai/conversations/:id/inputs` | — | JwtAuthGuard, AiDecidableGuard, Manager web app only | `listInputs` |
+| POST | `/rest/v1/ai/conversations/:id/inputs/:requestId/answer` | — | JwtAuthGuard, AiDecidableGuard, Manager web app only, Rate limited | `answer` |
+| GET | `/rest/v1/ai/conversations/:id/proposals` | — | JwtAuthGuard, AiDecidableGuard, Manager web app only | `list` |
+| POST | `/rest/v1/ai/proposals/:id/approve` | — | JwtAuthGuard, AiDecidableGuard, Manager web app only, Rate limited | `approve` |
+| POST | `/rest/v1/ai/proposals/:id/reject` | — | JwtAuthGuard, AiDecidableGuard, Manager web app only, Rate limited | `reject` |
+
+</Accordion>
+
+<Accordion title="ai-settings.controller.ts" description="6 endpoints" defaultOpen>
+
+Source: `packages/rab-server/src/modules/ai/controllers/ai-settings.controller.ts`
+
+| Method | Path | Permission | Guards and notes | Handler |
+| --- | --- | --- | --- | --- |
+| GET | `/rest/v1/ai/settings` | — | JwtAuthGuard, AiSettingsGuard, Manager web app only | `features` |
+| GET | `/rest/v1/ai/settings/tools` | — | JwtAuthGuard, AiSettingsGuard, Manager web app only | `tools` |
+| GET | `/rest/v1/ai/settings/prompt-preview` | — | JwtAuthGuard, AiSettingsGuard, Manager web app only, Rate limited | `preview` |
+| GET | `/rest/v1/ai/settings/models` | — | JwtAuthGuard, AiSettingsGuard, Manager web app only | `models` |
+| PUT | `/rest/v1/ai/settings/models/:tier` | — | JwtAuthGuard, AiSettingsGuard, Manager web app only, Rate limited | `pin` |
+| DELETE | `/rest/v1/ai/settings/models/:tier` | — | JwtAuthGuard, AiSettingsGuard, Manager web app only, Rate limited | `unpin` |
+
+</Accordion>
+
+<Accordion title="ai-skills.controller.ts" description="9 endpoints" defaultOpen>
+
+Source: `packages/rab-server/src/modules/ai/controllers/ai-skills.controller.ts`
+
+| Method | Path | Permission | Guards and notes | Handler |
+| --- | --- | --- | --- | --- |
+| GET | `/rest/v1/ai/skills` | — | JwtAuthGuard, AiAvailableGuard, Manager web app only | `chatList` |
+| GET | `/rest/v1/ai/settings/skills` | — | JwtAuthGuard, AiSettingsGuard, Manager web app only | `list` |
+| POST | `/rest/v1/ai/settings/skills` | — | JwtAuthGuard, AiSettingsGuard, Manager web app only, Rate limited | `create` |
+| PATCH | `/rest/v1/ai/settings/skills/:id` | — | JwtAuthGuard, AiSettingsGuard, Manager web app only, Rate limited | `update` |
+| DELETE | `/rest/v1/ai/settings/skills/:id` | — | JwtAuthGuard, AiSettingsGuard, Manager web app only, Rate limited | `remove` |
+| POST | `/rest/v1/ai/settings/skills/:id/activate` | — | JwtAuthGuard, AiSettingsGuard, Manager web app only, Rate limited | `activate` |
+| POST | `/rest/v1/ai/settings/skills/:id/deactivate` | — | JwtAuthGuard, AiSettingsGuard, Manager web app only, Rate limited | `deactivate` |
+| POST | `/rest/v1/ai/settings/skills/builtin/:name/activate` | — | JwtAuthGuard, AiSettingsGuard, Manager web app only, Rate limited | `activateBuiltin` |
+| POST | `/rest/v1/ai/settings/skills/builtin/:name/deactivate` | — | JwtAuthGuard, AiSettingsGuard, Manager web app only, Rate limited | `deactivateBuiltin` |
+
+</Accordion>
+
+<Accordion title="ai-usage-settings.controller.ts" description="1 endpoint" defaultOpen>
+
+Source: `packages/rab-server/src/modules/ai/controllers/ai-usage-settings.controller.ts`
+
+| Method | Path | Permission | Guards and notes | Handler |
+| --- | --- | --- | --- | --- |
+| GET | `/rest/v1/ai/settings/usage` | — | JwtAuthGuard, AiSettingsGuard, Manager web app only, Rate limited | `view` |
+
+</Accordion>
+
+<Accordion title="admin-organisation-settings.controller.ts" description="6 endpoints" defaultOpen>
+
+Source: `packages/rab-server/src/modules/identity/controllers/admin-organisation-settings.controller.ts`
+
+| Method | Path | Permission | Guards and notes | Handler |
+| --- | --- | --- | --- | --- |
+| GET | `/rest/v1/admin/organisations/:organisationId/settings` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only | `get` |
+| PATCH | `/rest/v1/admin/organisations/:organisationId/settings` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only | `update` |
+| PATCH | `/rest/v1/admin/organisations/:organisationId/settings/domain` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only | `updateSubdomain` |
+| POST | `/rest/v1/admin/organisations/:organisationId/settings/logo` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only | `uploadLogo` |
+| DELETE | `/rest/v1/admin/organisations/:organisationId/settings/logo` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only | `deleteLogo` |
+| PATCH | `/rest/v1/admin/organisations/:organisationId/settings/security` | — | JwtAuthGuard, PlatformAdminGuard, Manager web app only | `updateSecurity` |
+
+</Accordion>
+
+<Accordion title="email-change.controller.ts" description="1 endpoint" defaultOpen>
+
+Source: `packages/rab-server/src/modules/identity/controllers/email-change.controller.ts`
+
+| Method | Path | Permission | Guards and notes | Handler |
+| --- | --- | --- | --- | --- |
+| POST | `/rest/v1/email-change/confirm` | — | CredentialRequestProvenanceGuard, Rate limited | `confirm` |
+
+</Accordion>
+
 <Accordion title="invitation-acceptance.controller.ts" description="2 endpoints" defaultOpen>
 
 Source: `packages/rab-server/src/modules/membership/controllers/invitation-acceptance.controller.ts`
@@ -534,13 +987,109 @@ Source: `packages/rab-server/src/modules/membership/controllers/member-invitatio
 
 </Accordion>
 
-<Accordion title="members.controller.ts" description="1 endpoint" defaultOpen>
+<Accordion title="members.controller.ts" description="5 endpoints" defaultOpen>
 
 Source: `packages/rab-server/src/modules/membership/controllers/members.controller.ts`
 
 | Method | Path | Permission | Guards and notes | Handler |
 | --- | --- | --- | --- | --- |
+| GET | `/rest/v1/members/directory` | `role.view` | JwtAuthGuard, Manager web app only | `directory` |
 | GET | `/rest/v1/members` | `role.view` | JwtAuthGuard, Manager web app only | `list` |
+| PATCH | `/rest/v1/members/:userId/role` | `role.view` `role.manage` | JwtAuthGuard, Manager web app only | `changeRole` |
+| POST | `/rest/v1/members/:userId/suspend` | `role.view` `role.manage` | JwtAuthGuard, Manager web app only | `suspend` |
+| POST | `/rest/v1/members/:userId/reinstate` | `role.view` `role.manage` | JwtAuthGuard, Manager web app only | `reinstate` |
+
+</Accordion>
+
+<Accordion title="navigation-layout.controller.ts" description="2 endpoints" defaultOpen>
+
+Source: `packages/rab-server/src/modules/navigation/controllers/navigation-layout.controller.ts`
+
+| Method | Path | Permission | Guards and notes | Handler |
+| --- | --- | --- | --- | --- |
+| GET | `/rest/v1/navigation-layout` | — | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `get` |
+| PUT | `/rest/v1/navigation-layout` | — | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only, Rate limited | `save` |
+
+</Accordion>
+
+<Accordion title="payroll-adjustment.controller.ts" description="6 endpoints" defaultOpen>
+
+Source: `packages/rab-server/src/modules/payroll/controllers/payroll-adjustment.controller.ts`
+
+| Method | Path | Permission | Guards and notes | Handler |
+| --- | --- | --- | --- | --- |
+| GET | `/rest/v1/payroll/adjustments` | `payroll.view` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `list` |
+| POST | `/rest/v1/payroll/adjustments/corrections` | `payroll.calculate` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `addCorrection` |
+| POST | `/rest/v1/payroll/adjustments/bonuses` | `payroll.calculate` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `addBonus` |
+| POST | `/rest/v1/payroll/adjustments/expenses` | `payroll.calculate` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `addExpense` |
+| POST | `/rest/v1/payroll/adjustments/:id/approve` | `payroll.approve` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `approve` |
+| POST | `/rest/v1/payroll/adjustments/:id/reject` | `payroll.approve` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `reject` |
+
+</Accordion>
+
+<Accordion title="payroll-settings.controller.ts" description="3 endpoints" defaultOpen>
+
+Source: `packages/rab-server/src/modules/payroll/controllers/payroll-settings.controller.ts`
+
+| Method | Path | Permission | Guards and notes | Handler |
+| --- | --- | --- | --- | --- |
+| GET | `/rest/v1/payroll/settings/holiday-pay` | `payroll.view` | JwtAuthGuard, Manager web app only | `get` |
+| POST | `/rest/v1/payroll/settings/holiday-pay/use-rolled-up-rate` | `payroll.calculate` | JwtAuthGuard, Manager web app only | `useRolledUpRate` |
+| POST | `/rest/v1/payroll/settings/holiday-pay/use-provider` | `payroll.calculate` | JwtAuthGuard, Manager web app only | `useProvider` |
+
+</Accordion>
+
+<Accordion title="payroll.controller.ts" description="18 endpoints" defaultOpen>
+
+Source: `packages/rab-server/src/modules/payroll/controllers/payroll.controller.ts`
+
+| Method | Path | Permission | Guards and notes | Handler |
+| --- | --- | --- | --- | --- |
+| GET | `/rest/v1/payroll/calendar` | `payroll.view` | JwtAuthGuard, Manager web app only | `listCalendar` |
+| POST | `/rest/v1/payroll/calendar/import` | `payroll.calculate` | JwtAuthGuard, Manager web app only | `importCalendar` |
+| GET | `/rest/v1/payroll/runs` | `payroll.view` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `listRuns` |
+| POST | `/rest/v1/payroll/runs/prepare` | `payroll.calculate` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `prepareRun` |
+| GET | `/rest/v1/payroll/runs/:runId` | `payroll.view` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `runDetail` |
+| POST | `/rest/v1/payroll/runs/:runId/finalise` | `payroll.approve` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `finaliseRun` |
+| GET | `/rest/v1/payroll/runs/:runId/export` | `payroll.view` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `exportRun` |
+| POST | `/rest/v1/payroll/runs/:runId/payslips/:staffProfileId/document` | `payroll.calculate` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `uploadPayslip` |
+| PUT | `/rest/v1/payroll/runs/:runId/payslips/:staffProfileId/net` | `payroll.calculate` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `setNet` |
+| POST | `/rest/v1/payroll/runs/:runId/payslips/:staffProfileId/mark-paid` | `payroll.mark_paid` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `markPaid` |
+| POST | `/rest/v1/payroll/records/:id/statement/retry` | `payroll.approve` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `retryStatement` |
+| GET | `/rest/v1/payroll/records` | `payroll.view` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `list` |
+| GET | `/rest/v1/payroll/period` | `payroll.view` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `period` |
+| POST | `/rest/v1/payroll/records/bulk-approve` | `payroll.approve` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `bulkApprove` |
+| POST | `/rest/v1/payroll/records/:id/approve` | `payroll.approve` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `approve` |
+| POST | `/rest/v1/payroll/records/:id/reject` | `payroll.approve` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `reject` |
+| GET | `/rest/v1/payroll/me/payslips` | `payslip.view_own` | JwtAuthGuard, RequireWorkspaceGuard | `payslips` |
+| GET | `/rest/v1/payroll/me/statements` | `payslip.view_own` | JwtAuthGuard, RequireWorkspaceGuard | `statements` |
+
+</Accordion>
+
+<Accordion title="reports.controller.ts" description="4 endpoints" defaultOpen>
+
+Source: `packages/rab-server/src/modules/reports/controllers/reports.controller.ts`
+
+| Method | Path | Permission | Guards and notes | Handler |
+| --- | --- | --- | --- | --- |
+| GET | `/rest/v1/reports/exports` | `report.view` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `list` |
+| POST | `/rest/v1/reports/exports` | `report.export` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `requestExport` |
+| POST | `/rest/v1/reports/exports/:id/link` | `report.export` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `issueLink` |
+| POST | `/rest/v1/reports/exports/:id/download` | `report.export` | JwtAuthGuard, RequireWorkspaceGuard, Manager web app only | `download` |
+
+</Accordion>
+
+<Accordion title="timeline.controller.ts" description="5 endpoints" defaultOpen>
+
+Source: `packages/rab-server/src/modules/timeline/controllers/timeline.controller.ts`
+
+| Method | Path | Permission | Guards and notes | Handler |
+| --- | --- | --- | --- | --- |
+| GET | `/rest/v1/timeline/shifts/:id` | `schedule.view` | JwtAuthGuard, Manager web app only | `shift` |
+| GET | `/rest/v1/timeline/offers/:id` | `schedule.view` | JwtAuthGuard, Manager web app only | `offer` |
+| GET | `/rest/v1/timeline/staff/:id` | `staff.view` | JwtAuthGuard, Manager web app only | `staff` |
+| GET | `/rest/v1/timeline/attendance/:id` | `attendance.view` | JwtAuthGuard, Manager web app only | `attendance` |
+| GET | `/rest/v1/timeline/payroll-records/:id` | `payroll.view` | JwtAuthGuard, Manager web app only | `payrollRecord` |
 
 </Accordion>
 
