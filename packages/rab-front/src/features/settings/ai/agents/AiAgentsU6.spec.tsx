@@ -212,3 +212,31 @@ describe('U6 agent page (view 2)', () => {
     expect(writes()[0]).toEqual({ method: 'delete', url: '/ai/agents/a1', body: { reason: 'Owner request' }, params: undefined });
   });
 });
+
+describe('§4 review F3: the agent role editor starts only from the answer read since it opened', () => {
+  it('cached [see shifts, see venues], server now [see shifts]: toggling "See staff" saves [see shifts, see staff]', async () => {
+    routes['put /ai/agents/a1/role'] = (body: { flags: string[] }) => agentRoleFixture(body.flags);
+    routes['get /ai/agents/a1/role'] = agentRoleFixture(['schedule.view', 'venue.view']);
+    install();
+    renderSettings('/settings/ai?tab=agents&agent=a1');
+    fireEvent.click(await screen.findByRole('tab', { name: 'Role' }));
+    expect(await screen.findByRole('checkbox', { name: 'See venues' })).toBeChecked(); // cached now: [a, b]
+    fireEvent.click(screen.getByRole('tab', { name: 'Settings' }));
+    // Another admin removed "See venues"; the next read is held so the cached copy is all the screen has meanwhile.
+    let answer: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => (answer = resolve));
+    routes['get /ai/agents/a1/role'] = () => held.then(() => agentRoleFixture(['schedule.view']));
+    install();
+    fireEvent.click(screen.getByRole('tab', { name: 'Role' }));
+    expect(await screen.findByText('Loading the agent’s role…')).toBeInTheDocument();
+    expect(screen.queryByRole('checkbox', { name: 'See staff' })).toBeNull();
+    answer();
+    const staff = await screen.findByRole('checkbox', { name: 'See staff' });
+    expect(screen.getByRole('checkbox', { name: 'See venues' })).not.toBeChecked();
+    fireEvent.click(staff);
+    fireEvent.click(screen.getByRole('button', { name: 'Save role' }));
+    await giveReason(/Save what this agent may see/, 'Save');
+    await waitFor(() => expect(writes()).toHaveLength(1));
+    expect(writes()[0]!.body).toEqual({ flags: ['schedule.view', 'staff.view'], reason: 'Owner request' });
+  });
+});
