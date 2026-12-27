@@ -2382,12 +2382,28 @@ old session, and how a cross-host sign-in is accepted.
     on other hosts are untouched (no fixation, no cross-host overwrite);
   - **visible identity:** after every hand-over a persistent identity notice says "Signed in as <full address>" of the
     account now signed in (owner L5's banner), and the account menu has Log out.
-- **SECURITY TRADE-OFF (§5.8, owner-approved L2 + L5):** convenience (no extra click, like Twenty) over a stricter
-  control (an explicit confirmation naming the account before any session exists). What is given up: a victim who does
-  not read the identity notice can work in the attacker's workspace for that session. Not given up: host binding,
-  single use, the uniform 401, trusted-Origin JSON-only exchange, the per-IP fail-closed limiter, death with the source
-  session. Stricter alternative if this is ever vetoed: restore the confirmation (the peek SQL is still in the frozen
-  `mfa-handoff-followups-sql.ts` and can be re-created by the L9 migration's down()).
+- **SECURITY TRADE-OFF (§5.8 format; owner L2 + L5, and H122 "accept" 2026-12-27 22:40 UTC):**
+
+  ```
+  SECURITY TRADE-OFF (BUG-002 / LD-3): the workspace hand-over is a silent token swap, with no confirmation screen
+  Decision:   the landing page exchanges the hand-over token on arrival, like Twenty, with no "Continue as <account>?"
+              step before the session exists; the pre-auth peek route is removed (its function is dropped by L9).
+  Reason:     the owner chose Twenty's one-step hand-over (L2) over an extra click; the confirmation screen also needed
+              a pre-auth read of account data (the peek), which goes with it.
+  Risk:       login CSRF. An attacker mints a hand-over for their own account on their own workspace host and sends the
+              victim the link; a victim who does not read the identity notice works in the attacker's workspace for
+              that session, and anything they enter there is visible to the attacker. The attacker never gets the
+              victim's session, never signs the victim into anyone else's account, and cannot act as the victim.
+  Mitigation: audience binding to the attacker's own host (on any other host: the uniform 401, token burned);
+              host-only session cookies (the victim's sessions on other hosts untouched); single use and a 30-60 s
+              life; trusted-Origin, JSON-only exchange; per-IP fail-closed limiter; the hand-over dies with its source
+              session; a persistent "Signed in as <full address>" notice after every hand-over (owner L5) and Log out
+              in the account menu.
+  Reversal:   restore the confirmation step: re-create core.login_handoff_peek (the L9 migration's down() carries the
+              exact text from the frozen mfa-handoff-followups-sql.ts) and put the "Continue as ...?" screen back in
+              LoginHandoffLanding before the exchange.
+  ```
+
 - **Tests:** `bug-002-login-handoff-silent.integration.spec.ts` (peek route 404 and reads nothing; used / expired /
   garbage / unknown / another organisation's token = the same 401 with no cookie, the foreign token burned; the
   attacker-minted link signs in only the attacker's own account on the attacker's host and writes nothing for the
@@ -16271,7 +16287,7 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   exchange; a persistent "Signed in as <address>" notice after it; on failure a toast and the sign-in page);
   `packages/rab-server/src/engine/core-modules/auth/login-handoff/` (the pre-auth `POST /auth/login-handoff/peek` route
   and `LoginHandoffService.peek` are removed; `create` and `exchange` are unchanged).
-- **Threat and accepted risk:** see LD-3 (rewritten as an accepted risk, owner L5).
+- **Threat and accepted risk:** see LD-3 (rewritten as an accepted risk, owner L5; the §5.8 SECURITY TRADE-OFF block there was accepted by the owner, H122, 2026-12-27 22:40 UTC).
 - **Not changed:** the exchange's controls (audience = registry-resolved host, single use even on failure, ≤ 60 s,
   trusted Origin + JSON, per-IP fail-closed limiter, uniform 401, new session with no fixation, source session revoked),
   every production gate (the three switches stay forbidden or off in production; the L1b gate change is drafted for the
