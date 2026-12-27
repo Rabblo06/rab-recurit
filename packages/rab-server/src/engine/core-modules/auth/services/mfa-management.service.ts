@@ -192,14 +192,17 @@ export class MfaManagementService {
   async disable(ctx: AuthContext, proof: OptionalPasswordProof): Promise<{ signedOut: true }> {
     this.refuseInspection(ctx);
     const organisationId = ctx.organisationId;
+    // Fail closed (review of #512, L1): with no organisation bound, the switch cannot be read, so the disable is refused
+    // as if the switch were on (the same 403), before any proof is checked or anything is written.
+    if (!organisationId) throw new ForbiddenException(REQUIRED_BY_ORGANISATION);
     // Before the proof, in its own read, so a refused attempt burns no code.
-    if (organisationId && (await this.tenantContext.runInTenantContext(ctx, (manager) => this.organisationRequirement.read(manager, organisationId)))) {
+    if (await this.tenantContext.runInTenantContext(ctx, (manager) => this.organisationRequirement.read(manager, organisationId))) {
       throw new ForbiddenException(REQUIRED_BY_ORGANISATION);
     }
     const { method } = await this.stepUp.assertIdentityProof(ctx, proof, { requireFactor: true, allowRecoveryCode: true });
     if (method === null) throw new ConflictException({ code: 'MFA_NOT_ENABLED', message: 'Two-factor authentication is already off.' });
     const notice = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
-      if (organisationId && (await this.organisationRequirement.readForShare(manager, organisationId))) throw new ForbiddenException(REQUIRED_BY_ORGANISATION);
+      if (await this.organisationRequirement.readForShare(manager, organisationId)) throw new ForbiddenException(REQUIRED_BY_ORGANISATION);
       if (!(await this.factors.disable(manager, ctx.userId))) throw new ConflictException({ code: 'MFA_NOT_ENABLED', message: 'Two-factor authentication is already off.' });
       // PR 4 (TW-5 §5.4): a one-time code issued for this account dies with the factor it was meant to replace.
       await this.issuedCodes.revokeAllForUser(manager, ctx.userId);
@@ -207,7 +210,7 @@ export class MfaManagementService {
       // R.1: every session, the current one included; each revoke deletes its session-cache key after commit.
       await this.refreshTokens.revokeAllForUser(manager, ctx.userId, 'mfa_disabled');
       await this.securityVersion.bumpUser(manager, ctx.userId);
-      return this.notices.enqueue(manager, ctx.organisationId!, ctx.userId, 'disabled');
+      return this.notices.enqueue(manager, organisationId, ctx.userId, 'disabled');
     });
     this.notices.publish(notice);
     await this.stepUp.clearGrant(ctx.sessionId);
