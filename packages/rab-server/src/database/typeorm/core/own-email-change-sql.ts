@@ -3,8 +3,11 @@
  * OrganisationSelfEmailChangeRoles1786724700000 (SQL draft TW-12, option A) and the runtime statements of
  * OwnEmailChangeService, in one place so the reviewed text is the text that runs.
  *
- * NOT APPROVED YET: this text is the draft in plan-docs/tw-be-SQL-DRAFT.md TW-12 (SQL-REVIEW §121). The PR stays a draft
- * until the owner approves it exactly as written.
+ * SQL status (27 Dec 2026): owner H105 (18:30) approved SQL-REVIEW §121 (TW-12 option A + addendum 1) exactly as
+ * written, after its security review; that review passed (#557, PASS-WITH-LOWS, every runtime statement and the ALTER /
+ * COMMENT byte-for-byte §121). One statement is NOT in §121 as text: the migration's read-only post-condition catalog
+ * SELECT (ORGANISATION_SELF_EMAIL_CHANGE_ROLES_STATE_SQL below). It goes to the owner as written; it must not change here
+ * without the owner. Any other change to this text goes back to the owner too.
  */
 
 /** The member kinds the setting can name. `manager` = any Manager profile (CEO, Internal, Venue); `staff` = a staff member. */

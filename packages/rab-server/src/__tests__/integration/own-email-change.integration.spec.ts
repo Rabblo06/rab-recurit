@@ -300,6 +300,13 @@ describeIfDb('H103: change your own email, like Twenty (integration)', () => {
     expect(new Set(answers.map((a) => JSON.stringify(a.body))).size).toBe(1);
     expect(await allRequests(me.userId)).toBe(0);
     expect(await audits(me.userId, 'user.email_change_requested')).toHaveLength(0);
+    // #557 review L3: every probe leaves one refusal row of its own, and none of them carries the address probed.
+    const refusals = await audits(me.userId, 'user.email_change_refused');
+    expect(refusals).toHaveLength(4);
+    for (const r of refusals) {
+      expect(r.metadata).toEqual({ self: true, operation: 'request', reason: 'EMAIL_UNAVAILABLE' });
+      expect(JSON.stringify(r.metadata)).not.toContain('@');
+    }
   });
 
   // ------------------------------------------------------------------------------------------- who can never do it
@@ -377,10 +384,18 @@ describeIfDb('H103: change your own email, like Twenty (integration)', () => {
     const tooSoon = await resend(token);
     expect(tooSoon.status).toBe(429);
     expect(tooSoon.body).toMatchObject({ code: 'EMAIL_CHANGE_RESEND_TOO_SOON', retryAfter: expect.any(Number) });
+    expect(await audits(me.userId, 'user.email_change_refused')).toEqual([
+      { metadata: { self: true, operation: 'resend', reason: 'EMAIL_CHANGE_RESEND_TOO_SOON' } },
+    ]);
 
     await clearCooldown(me.userId);
+    expect(await audits(me.userId, 'user.email_change_requested')).toHaveLength(1);
     const again = await resend(token);
     expect(again.status).toBe(202);
+    // #557 review L3: the resend issued a new live link, so it has its own audit row.
+    const requested = await audits(me.userId, 'user.email_change_requested');
+    expect(requested).toHaveLength(2);
+    expect(requested[1]!.metadata).toEqual({ to: target, self: true, resend: true });
     expect(again.body).toMatchObject({ resendAvailableAt: expect.any(String) });
     expect(await outboxTo(target, VERIFY_SUBJECT)).toBe(2);
     const [open] = await openRequests(me.userId);
@@ -416,8 +431,80 @@ describeIfDb('H103: change your own email, like Twenty (integration)', () => {
       expect(limited.status).toBe(429);
       expect(limited.body).toMatchObject({ code: 'RATE_LIMITED', retryAfter: expect.any(Number) });
       expect(await allRequests(me.userId)).toBe(beforeRows);
+      expect(await audits(me.userId, 'user.email_change_refused')).toEqual([{ metadata: { self: true, operation: 'request', reason: 'RATE_LIMITED' } }]);
     } finally {
       await redis.client.del(redisKey('user', me.userId), redisKey('cooldown', me.userId));
     }
+  });
+
+  it(`ABUSE (#557 review L2): at most ${OWN_EMAIL_CHANGE_DAILY_LIMIT.capacity} sends a day to one RECIPIENT, across users; the next is 429 though that user's own budget is not spent`, async () => {
+    const { managers } = await seededOrg('own12', 2);
+    const [a, b] = managers as [TestIdentity, TestIdentity];
+    const [tokenA, tokenB] = [await webToken(a), await webToken(b)];
+    const shared = freshEmail('own12-shared');
+    const fromA = OWN_EMAIL_CHANGE_DAILY_LIMIT.capacity - 2;
+    try {
+      for (let i = 0; i < fromA; i++) expect((await changeEmail(tokenA, { newEmail: shared })).status).toBe(202);
+      for (let i = fromA; i < OWN_EMAIL_CHANGE_DAILY_LIMIT.capacity; i++) expect((await changeEmail(tokenB, { newEmail: shared })).status).toBe(202);
+      const sentToShared = await outboxTo(shared, VERIFY_SUBJECT);
+      const rowsB = await allRequests(b.userId);
+
+      const limited = await changeEmail(tokenB, { newEmail: shared });
+      expect(limited.status).toBe(429);
+      expect(limited.body).toMatchObject({ code: 'RATE_LIMITED' });
+      expect(await outboxTo(shared, VERIFY_SUBJECT)).toBe(sentToShared);
+      expect(await allRequests(b.userId)).toBe(rowsB);
+      // B's own budget still has sends left: it is the recipient's budget that refused.
+      expect((await changeEmail(tokenB, { newEmail: freshEmail('own12-other') })).status).toBe(202);
+    } finally {
+      await redis.client.del(
+        redisKey('user', a.userId),
+        redisKey('user', b.userId),
+        redisKey('recipient', shared),
+        redisKey('cooldown', a.userId),
+        redisKey('cooldown', b.userId),
+      );
+    }
+  });
+
+  it('ABUSE (#557 review L2): Redis down → request and resend are 503 and write nothing (fail closed, never unlimited)', async () => {
+    const { managers } = await seededOrg('own13');
+    const me = managers[0]!;
+    const ctx = (await factory.signedInContext(me)) as unknown as AuthContext;
+    const target = freshEmail('own13');
+    await expect(service.request(ctx, { newEmail: target })).resolves.toMatchObject({ pendingEmail: target });
+    const [openBefore] = await openRequests(me.userId);
+    const rowsBefore = await allRequests(me.userId);
+    const sentBefore = await outboxTo(target, VERIFY_SUBJECT);
+
+    const down = () => Promise.reject(new Error('connect ECONNREFUSED (test)'));
+    const spies = [
+      jest.spyOn(redis.client, 'eval').mockImplementation(down as never),
+      jest.spyOn(redis.client, 'set').mockImplementation(down as never),
+      jest.spyOn(redis.client, 'pttl').mockImplementation(down as never),
+    ];
+    try {
+      await expect(service.request(ctx, { newEmail: freshEmail('own13-b') })).rejects.toMatchObject({ status: 503 });
+      await expect(service.resend(ctx)).rejects.toMatchObject({ status: 503 });
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+      await redis.client.del(redisKey('user', me.userId), redisKey('recipient', target), redisKey('cooldown', me.userId));
+    }
+    expect(await allRequests(me.userId)).toBe(rowsBefore);
+    const [openAfter] = await openRequests(me.userId);
+    expect(openAfter!.token_hash).toBe(openBefore!.token_hash);
+    expect(await outboxTo(target, VERIFY_SUBJECT)).toBe(sentBefore);
+    expect(await audits(me.userId, 'user.email_change_refused')).toHaveLength(0);
+  });
+
+  it('ABUSE (#557 review L4): called on the SERVICE directly, a malformed address is 400 and writes nothing (layer 2)', async () => {
+    const { managers } = await seededOrg('own14');
+    const me = managers[0]!;
+    const ctx = (await factory.signedInContext(me)) as unknown as AuthContext;
+    for (const newEmail of ['', '   ', 'not-an-email', 'a@b.com\r\nBcc: c@d.com', 'a b@example.test', '"x"@example.test', `${'a'.repeat(250)}@example.test`, undefined, 42]) {
+      await expect(service.request(ctx, { newEmail: newEmail as unknown as string })).rejects.toMatchObject({ status: 400, response: { code: 'EMAIL_INVALID' } });
+    }
+    expect(await allRequests(me.userId)).toBe(0);
+    expect(await audits(me.userId, 'user.email_change_requested')).toHaveLength(0);
   });
 });

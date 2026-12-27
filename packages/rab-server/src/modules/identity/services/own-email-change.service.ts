@@ -1,5 +1,6 @@
 import { EmailOutboxJobType, normalizeEmail, UserStatus } from '@rab/shared';
-import { ConflictException, ForbiddenException, HttpException, HttpStatus, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, HttpException, HttpStatus, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import { isEmail } from 'class-validator';
 import { createHash, randomBytes } from 'node:crypto';
 import { EntityManager } from 'typeorm';
 
@@ -41,6 +42,31 @@ export interface OwnEmailChangeState {
 /** Same answer for "already in use", "in use in another organisation" and "the same as now" (owner H103). */
 const EMAIL_UNAVAILABLE = () => new ConflictException({ code: EMAIL_UNAVAILABLE_CODE, message: 'You can’t use that email address.' });
 const MULTIPLE_WORKSPACES_MESSAGE = 'Email can only be updated when you belong to a single workspace.';
+/** The same length limit as RequestOwnEmailChangeDto (RFC 5321 path limit). */
+const NEW_EMAIL_MAX_LENGTH = 254;
+/** Whitespace (incl. CR/LF) and C0/DEL control characters: never part of an address this service sends to. */
+// eslint-disable-next-line no-control-regex
+const EMAIL_FORBIDDEN_CHARS = /[\s\u0000-\u001f\u007f]/;
+
+/**
+ * #557 security review L4 (layer 2): the address shape is checked HERE as well as in the DTO, so a job, CLI command or
+ * another service calling `request()` directly cannot open a request for '', a quoted local part or a header-injection
+ * string. Trimmed like the DTO, then the DTO's own `isEmail` check; no quoted local part, no whitespace or control
+ * characters inside, at most 254 characters. Returns the normalised (lower-case) address.
+ */
+export function assertOwnEmailChangeAddress(raw: unknown): string {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > NEW_EMAIL_MAX_LENGTH ||
+    EMAIL_FORBIDDEN_CHARS.test(trimmed) ||
+    trimmed.includes('"') ||
+    !isEmail(trimmed)
+  ) {
+    throw new BadRequestException({ code: 'EMAIL_INVALID', message: 'Enter a valid email address.' });
+  }
+  return normalizeEmail(trimmed);
+}
 
 /**
  * Owner H103 / §R.7 (27 Dec 2026 04:15 and 04:30), like Twenty: a signed-in user changes THEIR OWN sign-in email.
@@ -57,7 +83,11 @@ const MULTIPLE_WORKSPACES_MESSAGE = 'Email can only be updated when you belong t
  *  - the new address must differ and not be in use, with one answer for every case;
  *  - a 1-hour link goes to the new address and a notice to the old one; nothing changes until the link is used
  *    (EmailChangeService.confirm: ends every session, bumps the security version, audits, tells the old address);
- *  - limits: 1 minute between sends, 5 a day per user and per recipient (Redis; Redis failing refuses with 503).
+ *  - limits: 1 minute between sends, 5 a day per user and per recipient (Redis; Redis failing refuses with 503). The resend
+ *    cool-down is claimed atomically (SET NX PX) before anything is sent (#557 review I1);
+ *  - audited: a request and every resend (`user.email_change_requested`, a resend with `resend: true`), and every refusal
+ *    of a request or resend (`user.email_change_refused {operation, reason}`, its own transaction, never the address;
+ *    #557 review L3). Step-up refusals are audited by StepUpReauthService itself (`auth.step_up_failed`).
  * Layer 2: every rule is checked here, in the service, not only by the route.
  */
 @Injectable()
@@ -92,11 +122,15 @@ export class OwnEmailChangeService {
 
   async request(ctx: AuthContext, input: { newEmail: string; code?: string }): Promise<{ pendingEmail: string; resendAvailableAt: string; expiresAt: string }> {
     this.refuseImpersonation(ctx);
-    const newEmail = normalizeEmail(typeof input?.newEmail === 'string' ? input.newEmail : '');
+    const newEmail = assertOwnEmailChangeAddress(input?.newEmail);
+    return this.auditRefusal(ctx, 'request', () => this.requestChecked(ctx, newEmail, input?.code));
+  }
+
+  private async requestChecked(ctx: AuthContext, newEmail: string, code: string | undefined): Promise<{ pendingEmail: string; resendAvailableAt: string; expiresAt: string }> {
     // Eligibility first (nothing about the new address is looked at, and no code is spent, for a caller who may not).
     await this.tenantContext.runInTenantContext(ctx, async (manager) => this.assertAllowedTx(manager, ctx));
     // Twenty assertStepUpAuthenticationIfEnabledOrThrow: a fresh current code only when two-factor is on.
-    await this.stepUp.assertCurrentCodeIfEnabled(ctx, input?.code, { requiredMessage: 'Enter your two-factor authentication code to change your email.' });
+    await this.stepUp.assertCurrentCodeIfEnabled(ctx, code, { requiredMessage: 'Enter your two-factor authentication code to change your email.' });
     await this.admitSend(ctx.userId, newEmail);
 
     const token = randomBytes(32).toString('hex');
@@ -141,7 +175,12 @@ export class OwnEmailChangeService {
   /** A new link for the caller's own open request (the previous link stops working). 1 minute between sends. */
   async resend(ctx: AuthContext): Promise<{ resendAvailableAt: string }> {
     this.refuseImpersonation(ctx);
-    await this.assertCooldownOver(ctx.userId);
+    return this.auditRefusal(ctx, 'resend', () => this.resendChecked(ctx));
+  }
+
+  private async resendChecked(ctx: AuthContext): Promise<{ resendAvailableAt: string }> {
+    // #557 review I1: claimed atomically before anything else, so two concurrent resends cannot both send.
+    const resendAvailableAt = await this.claimResendCooldown(ctx.userId);
     const pending = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       await this.assertAllowedTx(manager, ctx);
       return this.pendingTx(manager, ctx.userId);
@@ -154,17 +193,47 @@ export class OwnEmailChangeService {
     const row = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       const updated = await this.emailChange.refreshOwnRequestTx(manager, { requestId: pending.id, userId: ctx.userId, tokenHash });
       if (!updated) return null;
-      return this.emailOutbox.enqueue(manager, {
+      const queued = await this.emailOutbox.enqueue(manager, {
         organisationId: ctx.organisationId!,
         jobType: EmailOutboxJobType.NOTIFICATION,
         recipientEmail: updated.newEmail,
         targetUserId: ctx.userId,
         rendered: renderEmailChangeVerificationEmail({ confirmUrl: this.confirmUrl(token), expiresInHours: OWN_EMAIL_CHANGE_TTL_HOURS }),
       });
+      // #557 review L3: a resend issues a new live 1-hour link, so it is a credential-bearing event of its own.
+      await this.auditService.record(manager, ctx, AuditAction.EMAIL_CHANGE_REQUESTED, {
+        targetUserId: ctx.userId,
+        metadata: { to: updated.newEmail, self: true, resend: true },
+      });
+      return queued;
     });
     if (!row) throw new NotFoundException({ code: 'EMAIL_CHANGE_NOT_PENDING', message: 'There is no email change waiting to be confirmed.' });
     void this.emailOutbox.tryFastPublish((id, orgId) => this.emailQueue.publish(id, orgId), row);
-    return { resendAvailableAt: await this.startCooldown(ctx.userId) };
+    return { resendAvailableAt };
+  }
+
+  /**
+   * #557 review L3: a refused request or resend (403 not allowed, 409 in use / several workspaces, 429 limited) writes
+   * one `user.email_change_refused` row in its own transaction (the refused transaction rolled back), like
+   * StepUpReauthService.recordFailure. Never the address. Not audited here: step-up refusals (StepUpReauthService audits
+   * them), Admin Inspect (the inspect guard audits it), 400/404 and 503.
+   */
+  private async auditRefusal<T>(ctx: AuthContext, operation: 'request' | 'resend', run: () => Promise<T>): Promise<T> {
+    try {
+      return await run();
+    } catch (error) {
+      const reason = refusalReasonOf(error);
+      if (reason && ctx.organisationId) {
+        try {
+          await this.tenantContext.runInTenantContext(ctx, (manager) =>
+            this.auditService.record(manager, ctx, AuditAction.EMAIL_CHANGE_REFUSED, { targetUserId: ctx.userId, metadata: { self: true, operation, reason } }),
+          );
+        } catch (auditError) {
+          this.logger.warn(`own-email refusal audit not written: ${(auditError as Error)?.name ?? 'error'}`);
+        }
+      }
+      throw error;
+    }
   }
 
   // ── rules ─────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -255,19 +324,28 @@ export class OwnEmailChangeService {
     return new Date(Date.now() + OWN_EMAIL_CHANGE_RESEND_COOLDOWN_MS).toISOString();
   }
 
-  private async assertCooldownOver(userId: string): Promise<void> {
-    let ttl: number;
+  /**
+   * #557 review I1: `SET key 1 PX 60000 NX` claims the minute in one step (a null reply = someone sent within the minute:
+   * 429). Redis failing refuses with 503. A resend refused after the claim (nothing open, a limit) still uses up the
+   * minute, which only delays the next try.
+   */
+  private async claimResendCooldown(userId: string): Promise<string> {
+    const key = this.key('cooldown', userId);
+    let claimed: unknown;
+    let ttl = OWN_EMAIL_CHANGE_RESEND_COOLDOWN_MS;
     try {
-      ttl = Number(await this.redis.client.pttl(this.key('cooldown', userId)));
+      claimed = await this.redis.client.set(key, '1', 'PX', OWN_EMAIL_CHANGE_RESEND_COOLDOWN_MS, 'NX');
+      if (claimed !== 'OK') ttl = Number(await this.redis.client.pttl(key));
     } catch (error) {
       throw this.unavailable(error);
     }
-    if (ttl > 0) {
+    if (claimed !== 'OK') {
       throw new HttpException(
         { statusCode: HttpStatus.TOO_MANY_REQUESTS, code: 'EMAIL_CHANGE_RESEND_TOO_SOON', message: 'Please wait a minute before sending the link again.', retryAfter: Math.max(1, Math.ceil(ttl / 1000)) },
         HttpStatus.TOO_MANY_REQUESTS,
       );
     }
+    return new Date(Date.now() + OWN_EMAIL_CHANGE_RESEND_COOLDOWN_MS).toISOString();
   }
 
   private async resendAvailableAt(userId: string): Promise<string | null> {
@@ -283,4 +361,16 @@ export class OwnEmailChangeService {
     this.logger.error(`own-email limit unavailable: ${(error as Error)?.name ?? 'error'}`);
     return new ServiceUnavailableException('Email change is temporarily unavailable. Please try again shortly.');
   }
+}
+
+/** The refusal reason recorded by `auditRefusal`, or null for an error that is not audited there. */
+function refusalReasonOf(error: unknown): string | null {
+  if (!(error instanceof HttpException)) return null;
+  const status = error.getStatus();
+  if (status !== HttpStatus.FORBIDDEN && status !== HttpStatus.CONFLICT && status !== HttpStatus.TOO_MANY_REQUESTS) return null;
+  const body = error.getResponse() as { code?: unknown; reason?: unknown } | string;
+  const code = typeof body === 'object' && typeof body?.code === 'string' ? body.code : String(status);
+  if (code.startsWith('STEP_UP_') || code === 'IMPERSONATION_NOT_ALLOWED') return null;
+  const detail = typeof body === 'object' && typeof body?.reason === 'string' ? body.reason : null;
+  return detail ? `${code}:${detail}` : code;
 }

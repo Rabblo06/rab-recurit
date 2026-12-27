@@ -134,14 +134,18 @@ export function renderEmailChangeVerificationEmail(params: { confirmUrl: string;
   );
 }
 
-/** CF-04: sent to the OLD address, when a change is requested and again when it completes. Never contains the new address. */
+/**
+ * CF-04: sent to the OLD address, when a change is requested and again when it completes. Never contains the new address.
+ * #557 security review L1: the "requested" copy does not tell the owner to change their password, because a password
+ * change does not cancel the open request. Suspending the account does (EmailChangeService.confirm cancels it).
+ */
 export function renderEmailChangeNoticeEmail(params: { firstName: string; stage: 'requested' | 'completed' }): RenderedEmail {
   const greeting = `Hello ${params.firstName},`;
   return params.stage === 'requested'
     ? plainEmail('A change to your Crewflow sign-in email was requested', [
         greeting,
         'Someone signed in to your Crewflow account asked to change its sign-in email. It only changes once the new address is confirmed.',
-        'If this was not you, change your password and contact your administrator straight away.',
+        'If this was not you, contact your administrator straight away. They can suspend the account, which stops the change.',
       ])
     : plainEmail('Your Crewflow sign-in email was changed', [
         greeting,

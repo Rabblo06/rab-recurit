@@ -78,6 +78,7 @@ export const SHIPPED_AUDIT_ACTIONS: Readonly<Record<string, SecurityAuditClassif
   'password.admin_reset': c('password', 'warning'),
   'user.email_change_requested': c('password', 'warning'),
   'user.email_change_confirmed': c('password', 'warning'),
+  'user.email_change_refused': c('password'),
   // ── grants and revokes (accounts, membership, access) ───────────────────────────────────────────────────────────
   'platform_admin.granted': c('access_grant', 'critical'),
   'platform_admin.revoked': c('access_grant', 'critical'),

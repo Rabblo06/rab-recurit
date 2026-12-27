@@ -16232,7 +16232,7 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   (c) *Security trade-off:* a password step-up now needs Redis (503 while it is down), where before it did not.
 - **SQL:** none.
 
-## 2026-12-27 — Change your own email, like Twenty (admin sign-in PR 8, owner H103 / §R.7, 04:15 and 04:30; SQL draft TW-12 + addendum 1, NOT approved)
+## 2026-12-27 — Change your own email, like Twenty (admin sign-in PR 8, owner H103 / §R.7, 04:15 and 04:30; SQL TW-12 + addendum 1, owner-approved H105 after its security review)
 
 - **What.** `POST /rest/v1/profile/email {newEmail, code?}` → 202 and `POST /rest/v1/profile/email/resend` → 202, for the
   signed-in user's OWN account only. Nothing changes until the 1-hour link sent to the new address is used. That is the
@@ -16250,9 +16250,10 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   - A signed-in caller probes whether an address is registered (enumeration): "the same as now", "in use here" and "in use in
     another organisation" share one 409 `EMAIL_UNAVAILABLE` and one message, so they can't be told apart. **But 409 vs
     202 does show whether an address is registered anywhere on the platform, across organisations** (#543 security
-    review, MEDIUM). *Security trade-off, pending owner question H118:* this is Twenty's behaviour (H103 "exactly like
-    Twenty"). The limit is 5 requests a day per user and per recipient (Redis). A caller with two-factor on also spends a
-    fresh code on every probe. The always-202 variant (H118 (a)) is not built until the owner answers.
+    review, MEDIUM). *Security trade-off, owner-decided (H118, 27 Dec 18:30): "Twenty's way ('address already in use'
+    can be shown), plus a daily limit per user on email-change attempts".* The limit is 5 requests a day per user and
+    per recipient (Redis), debited before the availability check, so every probe costs one. A caller with two-factor on
+    also spends a fresh code on every probe. Every refused probe is audited (`user.email_change_refused`, below).
   - A caller uses the route to flood an inbox: 1 minute between sends, 5 a day per user AND per recipient (atomic
     Redis bucket); Redis down → 503, never unlimited.
   - A platform administrator's sign-in address (the highest-value target) can't be changed here
@@ -16284,7 +16285,11 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   - Admin Inspect → 403 at the route and at the service;
   - resend cool-down → 429, a resend rotates the link (the old one → 400), nothing open → 404;
   - a new request supersedes the open one;
-  - the 6th send in a day → 429.
+  - the 6th send in a day → 429, audited as a refusal;
+  - the 6th send to one recipient across two users → 429 (#557 L2);
+  - Redis down → 503 for request and resend, nothing written (#557 L2);
+  - a malformed address on the service directly → 400, nothing written (#557 L4);
+  - a resend and every 409 probe / 429 leave their own audit row, never with the address (#557 L3).
   Unit (`step-up-reauth.service.spec.ts`): two-factor off needs nothing, a missing or empty code → 403 (a session grant does not count), backup codes are refused, and inspection is refused first.
 - **Email text change (owner 04:35 rule: shown to the owner before merge).** The verification and "requested" notice now
   say "You asked…" / "Someone signed in to your Crewflow account asked…" instead of "Your administrator asked…".
@@ -16292,5 +16297,37 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   - (a) With two-factor off, a stolen unlocked session that also controls a new inbox can move the account (like Twenty: no password is asked). The old-address notice and the end of every session are the detection.
   - (b) *Security trade-off:* the cool-down and the daily limits live in Redis, not the database, so a Redis flush resets them (they fail closed while Redis is down).
   - (c) Until the follow-up route lands, an organisation cannot change the default `{manager}`.
+- **#557 security review (27 Dec, PASS-WITH-LOWS: 0 High, 0 Medium, 4 Low), fixed in this PR:**
+  - L1: the "requested" notice to the old address said "change your password", but a password change does NOT cancel the
+    open request, so an attacker's link would still confirm within the hour. The copy now says: contact your administrator
+    straight away; they can suspend the account, which stops the change (`confirm()` cancels an open request on an account
+    that is not active, `account_not_active`). Old → new text is in the PR body (owner-visible email text). Regression:
+    `templates.spec.ts` (no "change your password", exact text). *Still open, SQL to the owner first (plan-docs
+    tw-be-SQL-DRAFT.md "TW-12 addendum 3"):* cancel the user's open requests in the same transaction as a password change,
+    a password reset and "sign out everywhere", plus an optional `DELETE /profile/email`. Not built.
+  - L2: regression tests for the fail-closed path (Redis `eval` / `set` / `pttl` failing → 503 for request AND resend, no
+    request row, no outbox row, the open link unchanged) and for the per-RECIPIENT budget (two users share one recipient's
+    5 a day; the 6th is 429 though that user's own budget is not spent).
+  - L3: a resend issues a new live 1-hour link, so it is audited (`user.email_change_requested {to, self, resend: true}`).
+    Every refused request or resend (403 not allowed, 409 in use / several workspaces, 429 limited or too soon) writes one
+    `user.email_change_refused {self, operation, reason}` row in its own transaction (the refused one rolled back), never
+    the address. Step-up refusals stay audited by `StepUpReauthService` (`auth.step_up_failed`); Admin Inspect by the
+    inspect guard. *Residual:* a refused call that is not otherwise limited (403, the "too soon" 429) writes one row per
+    call, bounded only by the global request throttle, the same as `auth.step_up_failed`.
+  - L4: the service checks the address itself (layer 2): trimmed, at most 254 characters, no whitespace or control
+    characters (CR/LF header injection), no quoted local part, then the DTO's own `isEmail`; else 400 `EMAIL_INVALID`
+    before anything is read or written. Tested service-direct and in a unit spec.
+  - I1: the resend cool-down is claimed atomically (`SET … PX 60000 NX`) before anything is sent, so two concurrent resends
+    cannot both send. A resend refused after the claim (nothing open, a limit) still uses up the minute; that only delays.
+  - I2 (lock order of request vs confirm: one of two racing calls can get 40P01 and a 500, neither unsafe): noted, not
+    changed; the fix would be new SQL.
+  - I4: impersonation is detected by `ctx.inspectedBy` only; the `can_impersonate` PR (TW-4 rev 3) must keep any
+    impersonation session setting it, and lists these routes in its abuse cases.
+  - I5: when the two-factor enrolment gate (#507 / #512) lands, `POST /profile/email` and `/profile/email/resend` must
+    NOT be on its allow-list (an un-enrolled session in an organisation that requires two-factor would otherwise reach a
+    route that asks no code). Checked at the time of each merge.
 - **SQL:** TW-12 option A (column, CHECK, comment, no grant; RLS/FORCE unchanged) and addendum 1 (R1–R10), in
-  plan-docs/tw-be-SQL-DRAFT.md, proven on PG 16/17/18. Built exactly as written; the PR stays a draft until the owner approves.
+  SQL-REVIEW §121, proven on PG 16/17/18, owner-approved (H105, 27 Dec 18:30) exactly as written after its security
+  review, which found every runtime statement and the ALTER / COMMENT byte-for-byte §121. The migration's read-only
+  post-condition catalog SELECT is not written in §121; it goes to the owner as written. The #557 review fixes add no
+  SQL (the audit rows use the existing `AuditService.record` insert).

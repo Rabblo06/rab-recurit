@@ -9,7 +9,8 @@ import {
 } from '../own-email-change-sql';
 
 /**
- * Own-email change (owner H103 / §R.7, 27 Dec 2026; SQL draft TW-12 option A, SQL-REVIEW §121, NOT APPROVED YET): which
+ * Own-email change (owner H103 / §R.7, 27 Dec 2026; TW-12 option A, SQL-REVIEW §121, owner-approved H105 after its security
+ * review; the post-condition SELECT is with the owner, see ../own-email-change-sql.ts): which
  * members may change their own sign-in email, `core.organisation.self_email_change_roles text[] NOT NULL DEFAULT
  * '{manager}'` with a CHECK that it only names `manager` and `staff` (Twenty: workspace.entity.ts:399
  * `editableProfileFields`, checked in user.resolver.ts:790). Default: managers may, staff may not. No backfill.
