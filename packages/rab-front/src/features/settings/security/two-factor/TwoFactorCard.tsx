@@ -25,8 +25,9 @@ function lowCodesMessage(remaining: number): string {
 /**
  * The design's two-factor card (states off / on / low). Every value is the server's `GET /auth/mfa`: On/Off, "Enabled
  * on" (`enabledAt`, en-GB), "N of T remaining" (T only when the server sends `recoveryCodesTotal`), the low-codes
- * warning (≤ LOW_RECOVERY_CODES). Enforced accounts (dormant while enforcement is off) get no "Turn off"; a deployment
- * with enrolment disabled gets a disabled "Turn on 2FA" with the reason.
+ * warning (≤ LOW_RECOVERY_CODES). While the organisation's "Require two-factor" switch is on (`enforced`), there is no
+ * "Turn off" and the description says why (owner rules 26 Dec 21:00, R.1; the server refuses anyway). A deployment with
+ * enrolment disabled gets a disabled "Turn on 2FA" with the reason.
  */
 export default function TwoFactorCard({
   status,
@@ -52,7 +53,7 @@ export default function TwoFactorCard({
       ? status.recoveryCodesTotal
       : null;
   const description = on
-    ? `Your account is protected. Enter a code from your authenticator app each time you sign in on web or mobile.${status.enforced ? ' Your organisation requires it for your account.' : ''}`
+    ? `Your account is protected. Enter a code from your authenticator app each time you sign in on web or mobile.${status.enforced ? ' Your organisation requires it for your account, so it can’t be turned off.' : ''}`
     : status.enforced
       ? 'Your organisation requires a code from an authenticator app for your account. Turn it on now, or you’ll be asked to set it up at your next sign-in.'
       : 'Add a code from an authenticator app when you sign in. It’s optional, and you can turn it off at any time.';
