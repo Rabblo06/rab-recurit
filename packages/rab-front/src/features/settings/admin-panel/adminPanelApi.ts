@@ -50,6 +50,11 @@ export interface AdminPlatformAdmin {
   grantedAt: string;
   grantedBy: { userId: string; name: string } | null;
   isYou: boolean;
+  /**
+   * AS-12 (owner H86 + H100): whether this admin may use Admin Inspect. Only shown when the list returns it as a boolean
+   * (the `admin_list_platform_admins()` field is pending its owner-approved SQL); missing means no switch, never a guess.
+   */
+  canImpersonate?: boolean;
 }
 
 export interface AdminOrganisation {
@@ -417,6 +422,20 @@ export const adminApi = {
    */
   grantPlatformAdmin: async (userId: string, reason: string, code: string) =>
     (await api.post<{ granted: boolean; revokedSessions: number }>(`/admin/platform-admins/${encodeURIComponent(userId)}`, { reason, code }, OWN_CODE_ONLY)).data,
+  /**
+   * AS-12 (tw-be #573, owner H86 + H100, like Twenty's `canImpersonate`): `PATCH /admin/platform-admins/:userId/access` with
+   * `{ canImpersonate, reason, code }`, the acting admin's own current authenticator code checked in the same request
+   * (no session window, so no shared prompt). Never yourself (409 `PLATFORM_ADMIN_SELF_ACCESS_CHANGE`); turning it off
+   * ends that admin's open inspect sessions.
+   */
+  setPlatformAdminAccess: async (userId: string, canImpersonate: boolean, reason: string, code: string) =>
+    (
+      await api.patch<{ changed: boolean; canImpersonate: boolean; endedInspectSessions: number }>(
+        `/admin/platform-admins/${encodeURIComponent(userId)}/access`,
+        { canImpersonate, reason, code },
+        OWN_CODE_ONLY,
+      )
+    ).data,
   revokePlatformAdmin: async (userId: string, reason: string, code: string) =>
     (await api.delete<{ revoked: boolean }>(`/admin/platform-admins/${encodeURIComponent(userId)}`, { ...OWN_CODE_ONLY, data: { reason, code } } as Parameters<typeof api.delete>[1])).data,
   /** Step-up pattern too ('organisation.suspend' / 'organisation.reactivate'): no inline password; reason required. */
@@ -450,6 +469,10 @@ export const ADMIN_ERROR_TEXT: Record<string, string> = {
   STEP_UP_MFA_INVALID: 'That code didn’t work. Enter the current code from your authenticator app.',
   STEP_UP_UNAVAILABLE: 'Confirming your identity is temporarily unavailable. Try again in a moment.',
   INSPECT_READ_ONLY: 'Admin Inspect is read-only. End the inspect session to make changes.',
+  // AS-12 (tw-be #573): starting Inspect without the Admin Inspect right, or without your own two-factor.
+  INSPECT_NOT_ALLOWED: 'You can’t use Admin Inspect. It needs the Admin Inspect right, which another platform admin turns on for you, and two-factor authentication on your own account.',
+  PLATFORM_ADMIN_SELF_ACCESS_CHANGE: 'You can’t change your own Admin Inspect access. Ask another platform admin.',
+  MFA_ENROLMENT_REQUIRED: 'Set up two-factor on your own account first. You need it to change Admin Inspect access.',
   QUEUE_ACTION_NOT_ALLOWED: 'This action isn’t available on this queue.',
   INVALID_JOB_IDS: 'Select between 1 and 100 jobs.',
   NO_BODY: 'This email carried a one-time link that was cleared. Ask the user to request a new link.',
