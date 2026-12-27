@@ -139,7 +139,7 @@ it('a recovery code can be used instead, and toggles back', async () => {
   await waitFor(() =>
     expect(post).toHaveBeenCalledWith('/auth/mfa/challenge/verify', {
       challengeToken: token,
-      code: 'ABCD-EFGH-JKMN-PQRS',
+      code: 'ABCDEFGHJKMNPQRS',
     }),
   );
   fireEvent.click(
@@ -306,17 +306,26 @@ it('enrol-required: QR + manual key from the server, confirm, recovery codes sho
 
 describe('feedback follow-up (FEEDBACK_REPORT §6, Auth + MFA items 5-8)', () => {
   it('item 5: the code was accepted but finishing the sign-in failed → "We couldn’t finish signing you in" + Back to sign in (never a retry on the spent challenge)', async () => {
-    const onSignedIn = jest.fn().mockRejectedValue(new Error('session not readable'));
+    const onSignedIn = jest
+      .fn()
+      .mockRejectedValue(new Error('session not readable'));
     const { onRestart } = mount({ onSignedIn });
     post.mockResolvedValueOnce({ data: { mustResetPassword: false } });
     fireEvent.change(codeInput(), { target: { value: '123456' } });
     expect(
-      await screen.findByRole('heading', { level: 1, name: 'We couldn’t finish signing you in' }),
+      await screen.findByRole('heading', {
+        level: 1,
+        name: 'We couldn’t finish signing you in',
+      }),
     ).toBeInTheDocument();
-    expect(screen.queryByLabelText('6-digit authentication code')).not.toBeInTheDocument();
+    expect(
+      screen.queryByLabelText('6-digit authentication code'),
+    ).not.toBeInTheDocument();
     const back = screen.getByRole('button', { name: 'Back to sign in' });
     expect(back).toHaveFocus();
-    expect(back).toHaveAccessibleDescription(/Your code was accepted, but signing in didn’t complete/);
+    expect(back).toHaveAccessibleDescription(
+      /Your code was accepted, but signing in didn’t complete/,
+    );
     expect(toastError).not.toHaveBeenCalled();
     fireEvent.click(back);
     expect(onRestart).toHaveBeenCalled();
@@ -325,23 +334,43 @@ describe('feedback follow-up (FEEDBACK_REPORT §6, Auth + MFA items 5-8)', () =>
 
   it('item 6: Continue after the enrolment codes runs once (busy label), and a failure is caught (finish-failed view)', async () => {
     let fail: (e: unknown) => void = () => undefined;
-    const onSignedIn = jest.fn(() => new Promise<void>((_resolve, reject) => (fail = reject)));
+    const onSignedIn = jest.fn(
+      () => new Promise<void>((_resolve, reject) => (fail = reject)),
+    );
     mount({ requirement: 'enroll', onSignedIn });
-    post.mockResolvedValueOnce({ data: { otpauthUri: 'otpauth://totp/Crewflow:a?secret=A', qrDataUrl: 'data:image/png;base64,AA', manualKey: 'AAAA' } });
+    post.mockResolvedValueOnce({
+      data: {
+        otpauthUri: 'otpauth://totp/Crewflow:a?secret=A',
+        qrDataUrl: 'data:image/png;base64,AA',
+        manualKey: 'AAAA',
+      },
+    });
     fireEvent.click(screen.getByRole('button', { name: 'Set up now' }));
     await screen.findByAltText(/QR code/);
-    post.mockResolvedValueOnce({ data: { mustResetPassword: false, recoveryCodes: ['AAAA-BBBB-CCCC-DDDD'] } });
+    post.mockResolvedValueOnce({
+      data: {
+        mustResetPassword: false,
+        recoveryCodes: ['AAAA-BBBB-CCCC-DDDD'],
+      },
+    });
     fireEvent.change(codeInput(), { target: { value: '123456' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Turn on and sign in' }));
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Turn on and sign in' }),
+    );
     fireEvent.click(await screen.findByLabelText(/saved my recovery codes/));
     const cont = screen.getByRole('button', { name: 'Continue' });
     fireEvent.click(cont);
     fireEvent.click(cont);
-    expect(await screen.findByRole('button', { name: 'Signing in…' })).toBeDisabled();
+    expect(
+      await screen.findByRole('button', { name: 'Signing in…' }),
+    ).toBeDisabled();
     expect(onSignedIn).toHaveBeenCalledTimes(1);
     fail(new Error('identity read-back failed'));
     expect(
-      await screen.findByRole('heading', { level: 1, name: 'We couldn’t finish signing you in' }),
+      await screen.findByRole('heading', {
+        level: 1,
+        name: 'We couldn’t finish signing you in',
+      }),
     ).toBeInTheDocument();
   });
 
@@ -353,25 +382,46 @@ describe('feedback follow-up (FEEDBACK_REPORT §6, Auth + MFA items 5-8)', () =>
     fireEvent.click(start);
     fireEvent.click(start);
     expect(post).toHaveBeenCalledTimes(1);
-    deliver({ data: { otpauthUri: 'otpauth://totp/Crewflow:a?secret=A', qrDataUrl: 'data:image/png;base64,AA', manualKey: 'AAAA' } });
+    deliver({
+      data: {
+        otpauthUri: 'otpauth://totp/Crewflow:a?secret=A',
+        qrDataUrl: 'data:image/png;base64,AA',
+        manualKey: 'AAAA',
+      },
+    });
     await screen.findByAltText(/QR code/);
     post.mockReturnValueOnce(new Promise(() => undefined));
     fireEvent.change(codeInput(), { target: { value: '123456' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Turn on and sign in' }));
-    expect(await screen.findByRole('button', { name: 'Checking…' })).toBeDisabled();
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Turn on and sign in' }),
+    );
+    expect(
+      await screen.findByRole('button', { name: 'Checking…' }),
+    ).toBeDisabled();
     expect(codeInput()).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Back to sign in' })).toBeDisabled();
+    expect(
+      screen.getByRole('button', { name: 'Back to sign in' }),
+    ).toBeDisabled();
   });
 
   it('item 8: every failure is announced once: inline alert OR the new view, never a toast as well', async () => {
     mount();
-    post.mockRejectedValueOnce(httpError(503, { message: 'Internal server error' }));
+    post.mockRejectedValueOnce(
+      httpError(503, { message: 'Internal server error' }),
+    );
     fireEvent.change(codeInput(), { target: { value: '111111' } });
     expect(await screen.findByRole('alert')).toBeInTheDocument();
     expect(screen.getAllByRole('alert')).toHaveLength(1);
-    post.mockRejectedValueOnce(httpError(429, { code: 'MFA_RATE_LIMITED', retryAfter: 60 }));
+    post.mockRejectedValueOnce(
+      httpError(429, { code: 'MFA_RATE_LIMITED', retryAfter: 60 }),
+    );
     fireEvent.change(codeInput(), { target: { value: '222222' } });
-    expect(await screen.findByRole('heading', { level: 1, name: 'Too many attempts' })).toBeInTheDocument();
+    expect(
+      await screen.findByRole('heading', {
+        level: 1,
+        name: 'Too many attempts',
+      }),
+    ).toBeInTheDocument();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(screen.queryByRole('status')).not.toBeInTheDocument();
     expect(toastError).not.toHaveBeenCalled();
@@ -381,9 +431,326 @@ describe('feedback follow-up (FEEDBACK_REPORT §6, Auth + MFA items 5-8)', () =>
     mount();
     post.mockReturnValueOnce(new Promise(() => undefined));
     fireEvent.change(codeInput(), { target: { value: '333333' } });
-    expect(await screen.findByRole('button', { name: 'Verifying…' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Use a recovery code' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Back to sign in' })).toBeDisabled();
+    expect(
+      await screen.findByRole('button', { name: 'Verifying…' }),
+    ).toBeDisabled();
+    expect(
+      screen.getByRole('button', { name: 'Use a recovery code' }),
+    ).toBeDisabled();
+    expect(
+      screen.getByRole('button', { name: 'Back to sign in' }),
+    ).toBeDisabled();
     expect(codeInput()).toHaveValue('333333');
+  });
+});
+
+describe('tw-be contract follow-ups (Twenty parity, 2026-12-26)', () => {
+  const useRecovery = () =>
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Use a recovery code' }),
+    );
+  const typeRecovery = (value: string) =>
+    fireEvent.change(screen.getByLabelText('Recovery code'), {
+      target: { value },
+    });
+  const verifyButton = () =>
+    screen.getByRole('button', { name: 'Verify recovery code' });
+
+  it('C3: a recovery code may be typed in lower case, with spaces or dashes; the button waits for all 16 characters', async () => {
+    mount();
+    useRecovery();
+    typeRecovery('abcd efgh');
+    expect(verifyButton()).toBeDisabled();
+    typeRecovery('abcd-efgh-jkmn-pqr');
+    expect(verifyButton()).toBeDisabled(); // 15 characters
+    typeRecovery(' abcd efgh-jkmn pqrs ');
+    expect(verifyButton()).toBeEnabled();
+    post.mockResolvedValueOnce({ data: { mustResetPassword: false } });
+    fireEvent.click(verifyButton());
+    await waitFor(() =>
+      expect(post).toHaveBeenCalledWith('/auth/mfa/challenge/verify', {
+        challengeToken: token,
+        code: 'ABCDEFGHJKMNPQRS',
+      }),
+    );
+  });
+
+  it('review L4: 17 characters keep the button disabled, and even a forced submit sends nothing', async () => {
+    mount();
+    useRecovery();
+    typeRecovery('ABCD-EFGH-JKMN-PQRS-T'); // 17 characters once the dashes are gone
+    expect(verifyButton()).toBeDisabled();
+    fireEvent.submit(verifyButton().closest('form') as HTMLFormElement);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(post).not.toHaveBeenCalled();
+    typeRecovery('ABCD-EFGH-JKMN-PQRS'); // exactly 16
+    expect(verifyButton()).toBeEnabled();
+  });
+
+  it('7.4b: a 200 with twoFactorTurnedOff says so before the sign-in finishes; Continue finishes once', async () => {
+    const onSignedIn = jest.fn();
+    mount({ onSignedIn });
+    useRecovery();
+    post.mockResolvedValueOnce({
+      data: { mustResetPassword: false, twoFactorTurnedOff: true },
+    });
+    typeRecovery('ISSU-EDCO-DE00-0003');
+    fireEvent.click(verifyButton());
+
+    expect(
+      await screen.findByRole('heading', {
+        level: 1,
+        name: 'Two-factor authentication is off',
+      }),
+    ).toBeInTheDocument();
+    const turnedOff =
+      'Two-factor authentication was turned off for your account. Set it up again in Settings → Security.';
+    expect(screen.getByText(turnedOff)).toBeInTheDocument();
+    const next = screen.getByRole('button', { name: 'Continue' });
+    expect(next).toHaveFocus();
+    expect(next).toHaveAccessibleDescription(turnedOff);
+    expect(onSignedIn).not.toHaveBeenCalled();
+
+    fireEvent.click(next);
+    fireEvent.click(next);
+    await waitFor(() =>
+      expect(onSignedIn).toHaveBeenCalledWith({
+        mustResetPassword: false,
+        twoFactorTurnedOff: true,
+      }),
+    );
+    expect(onSignedIn).toHaveBeenCalledTimes(1);
+    expect(post).toHaveBeenCalledTimes(1);
+  });
+
+  it('7.4b: a 200 without twoFactorTurnedOff finishes straight away, with no notice', async () => {
+    const onSignedIn = jest.fn();
+    mount({ onSignedIn });
+    useRecovery();
+    post.mockResolvedValueOnce({ data: { mustResetPassword: false } });
+    typeRecovery('AAAA-BBBB-CCCC-DDDD');
+    fireEvent.click(verifyButton());
+    await waitFor(() =>
+      expect(onSignedIn).toHaveBeenCalledWith({ mustResetPassword: false }),
+    );
+    expect(
+      screen.queryByText(/Two-factor authentication was turned off/),
+    ).toBeNull();
+  });
+
+  it('7.4b: if finishing fails after the notice, the user is sent back to sign in, never retried', async () => {
+    const onSignedIn = jest.fn().mockRejectedValueOnce(new Error('me failed'));
+    mount({ onSignedIn });
+    useRecovery();
+    post.mockResolvedValueOnce({
+      data: { mustResetPassword: false, twoFactorTurnedOff: true },
+    });
+    typeRecovery('ISSU-EDCO-DE00-0004');
+    fireEvent.click(verifyButton());
+    fireEvent.click(await screen.findByRole('button', { name: 'Continue' }));
+    expect(
+      await screen.findByRole('heading', {
+        level: 1,
+        name: 'We couldn’t finish signing you in',
+      }),
+    ).toBeInTheDocument();
+    expect(post).toHaveBeenCalledTimes(1);
+  });
+
+  it('C2: a recovery code that was already used gets the same answer as a wrong one', async () => {
+    mount();
+    useRecovery();
+    post.mockRejectedValueOnce(
+      httpError(401, {
+        code: 'MFA_CODE_INVALID',
+        state: 'invalid_code',
+        attemptsRemaining: 3,
+      }),
+    );
+    typeRecovery('AAAA-BBBB-CCCC-DDDD');
+    fireEvent.click(verifyButton());
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'That recovery code didn’t work. Check it and try again. 3 tries left.',
+    );
+    expect(screen.getByLabelText('Recovery code')).toHaveValue(
+      'AAAA-BBBB-CCCC-DDDD',
+    );
+  });
+
+  it('C2: the recovery-code limit (MFA_RECOVERY_RATE_LIMITED) is a cooldown with the server minutes, not a restart', async () => {
+    const { onRestart } = mount();
+    useRecovery();
+    post.mockRejectedValueOnce(
+      Object.assign(new Error('HTTP 429'), {
+        isAxiosError: true,
+        response: {
+          status: 429,
+          data: { code: 'MFA_RECOVERY_RATE_LIMITED', retryAfter: 600 },
+        },
+      }),
+    );
+    typeRecovery('AAAA-BBBB-CCCC-DDDD');
+    fireEvent.click(verifyButton());
+    expect(
+      await screen.findByRole('heading', {
+        level: 1,
+        name: 'Too many attempts',
+      }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Try again in 10 minutes\./)).toBeInTheDocument();
+    expect(onRestart).not.toHaveBeenCalled();
+  });
+
+  it('7.4b: an issued recovery code that resets the factor continues as setup on the NEW challenge (organisation requires it)', async () => {
+    const onSignedIn = jest.fn();
+    mount({ onSignedIn });
+    useRecovery();
+    const fresh = `mfc_${'c'.repeat(43)}`;
+    post.mockRejectedValueOnce(
+      httpError(409, {
+        code: 'SECOND_FACTOR_REQUIRED',
+        requirement: 'enroll',
+        challengeToken: fresh,
+        challengeExpiresAt: '2026-12-26T12:05:00.000Z',
+        twoFactorTurnedOff: true,
+      }),
+    );
+    typeRecovery('ISSU-EDCO-DE00-0001');
+    fireEvent.click(verifyButton());
+
+    expect(
+      await screen.findByRole('heading', {
+        level: 1,
+        name: 'Set up two-factor authentication',
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        'Two-factor authentication was turned off for your account. Your organisation requires it, so set it up again now to finish signing in.',
+      ),
+    ).toBeInTheDocument();
+    expect(onSignedIn).not.toHaveBeenCalled();
+
+    post.mockResolvedValueOnce({
+      data: {
+        otpauthUri: 'otpauth://totp/Crewflow:a@b.test?secret=X',
+        qrDataUrl: 'data:image/png;base64,AA',
+        manualKey: 'XXXX',
+      },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Set up now' }));
+    await waitFor(() =>
+      expect(post).toHaveBeenLastCalledWith('/auth/mfa/challenge/enrolment', {
+        challengeToken: fresh,
+      }),
+    );
+  });
+
+  it('review N2: a 409 enroll WITHOUT twoFactorTurnedOff continues as setup, without the turned-off line', async () => {
+    const onSignedIn = jest.fn();
+    mount({ onSignedIn });
+    useRecovery();
+    const fresh = `mfc_${'f'.repeat(43)}`;
+    post.mockRejectedValueOnce(
+      httpError(409, {
+        code: 'SECOND_FACTOR_REQUIRED',
+        requirement: 'enroll',
+        challengeToken: fresh,
+      }),
+    );
+    typeRecovery('ISSU-EDCO-DE00-0005');
+    fireEvent.click(verifyButton());
+
+    expect(
+      await screen.findByRole('heading', {
+        level: 1,
+        name: 'Set up two-factor authentication',
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/Two-factor authentication was turned off/),
+    ).toBeNull();
+    expect(onSignedIn).not.toHaveBeenCalled();
+    post.mockResolvedValueOnce({
+      data: {
+        otpauthUri: 'otpauth://totp/X',
+        qrDataUrl: 'data:,',
+        manualKey: 'K',
+      },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Set up now' }));
+    await waitFor(() =>
+      expect(post).toHaveBeenLastCalledWith('/auth/mfa/challenge/enrolment', {
+        challengeToken: fresh,
+      }),
+    );
+  });
+
+  it('review N2: only a literal true counts; a string "true" shows no line', async () => {
+    mount();
+    useRecovery();
+    post.mockRejectedValueOnce(
+      httpError(409, {
+        code: 'SECOND_FACTOR_REQUIRED',
+        requirement: 'enroll',
+        challengeToken: `mfc_${'g'.repeat(43)}`,
+        twoFactorTurnedOff: 'true',
+      }),
+    );
+    typeRecovery('ISSU-EDCO-DE00-0006');
+    fireEvent.click(verifyButton());
+    await screen.findByRole('heading', {
+      level: 1,
+      name: 'Set up two-factor authentication',
+    });
+    expect(
+      screen.queryByText(/Two-factor authentication was turned off/),
+    ).toBeNull();
+  });
+
+  it('7.4b: "Back to sign in" after a reset cancels the NEW challenge, not the spent one', async () => {
+    const { onRestart } = mount();
+    useRecovery();
+    const fresh = `mfc_${'d'.repeat(43)}`;
+    post.mockRejectedValueOnce(
+      httpError(409, {
+        code: 'SECOND_FACTOR_REQUIRED',
+        requirement: 'enroll',
+        challengeToken: fresh,
+      }),
+    );
+    typeRecovery('ISSU-EDCO-DE00-0002');
+    fireEvent.click(verifyButton());
+    await screen.findByRole('heading', {
+      level: 1,
+      name: 'Set up two-factor authentication',
+    });
+    post.mockResolvedValueOnce({});
+    fireEvent.click(screen.getByRole('button', { name: 'Back to sign in' }));
+    await waitFor(() => expect(onRestart).toHaveBeenCalled());
+    expect(post).toHaveBeenLastCalledWith('/auth/mfa/challenge/cancel', {
+      challengeToken: fresh,
+    });
+  });
+
+  it('a 409 verify (not enroll) is not mistaken for a reset: it is shown as a failure', async () => {
+    mount();
+    useRecovery();
+    post.mockRejectedValueOnce(
+      httpError(409, {
+        code: 'SECOND_FACTOR_REQUIRED',
+        requirement: 'verify',
+        challengeToken: `mfc_${'e'.repeat(43)}`,
+      }),
+    );
+    typeRecovery('AAAA-BBBB-CCCC-DDDD');
+    fireEvent.click(verifyButton());
+    expect(await screen.findByRole('alert')).toBeInTheDocument();
+    expect(
+      screen.queryByRole('heading', {
+        level: 1,
+        name: 'Set up two-factor authentication',
+      }),
+    ).toBeNull();
   });
 });

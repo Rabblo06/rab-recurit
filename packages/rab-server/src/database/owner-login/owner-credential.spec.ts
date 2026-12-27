@@ -148,6 +148,8 @@ describe('HKDF label separation across the repository', () => {
         // One-URL plan §2.3 (Stream 2 PR 3, owner decision H42 pending): the derived crewflow_owner password.
         'rab-server/src/database/owner-login/one-url.ts crewflow:database:crewflow_owner-password:v1',
         'rab-server/src/engine/core-modules/platform-admin/member-directory-search-hash.ts crewflow-admin-member-directory-search-v1',
+        // C1 session-cache key-naming key (owner H12, 2026-12-22): HKDF of the auth-context MAC key, its own label.
+        'rab-server/src/engine/core-modules/secret-encryption/keyring.util.ts crewflow/c1-session-cache/v1',
         'rab-server/src/engine/core-modules/secret-encryption/keyring.util.ts crewflow:key-purpose:v1:',
         'rab-server/src/engine/core-modules/secret-encryption/secret-encryption.service.ts rab-secret-encryption',
         'rab-server/src/engine/core-modules/secret-encryption/secret-encryption.service.ts rab-secret-encryption:',

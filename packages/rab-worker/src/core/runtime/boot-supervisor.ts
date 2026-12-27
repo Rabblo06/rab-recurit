@@ -93,6 +93,8 @@ const REFUSAL_NAMES = new Set([
   'SemanticPostureError',
   'SchemaCompatibilityError',
   'SchemaWaitConfigError',
+  // BUG-020: the bounded empty-database wait ended (schema-wait.ts); its message already carries its own prefix.
+  'EmptyDatabaseWaitExpiredError',
   'RuntimeIsolationError',
   'WatchdogConfigError',
   'DispatchConfigError',

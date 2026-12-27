@@ -35,13 +35,17 @@ class _HistoryScreenState extends State<HistoryScreen> {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      _firstReadPending = false;
-      context.read<AttendanceProvider>().loadHistory();
+      // A rebuild of its own: a reused history (owner M2) sends no request and
+      // so notifies nothing.
+      setState(() => _firstReadPending = false);
+      // Owner M2: a history loaded under 10 s ago is shown as it is.
+      context.read<AttendanceProvider>().loadHistory(reuseRecent: true);
     });
   }
 
+  // Pull-to-refresh walks the whole history again (owner M5).
   Future<void> _refresh() => Future.wait([
-    context.read<AttendanceProvider>().loadHistory(),
+    context.read<AttendanceProvider>().loadHistory(full: true),
     context.read<OffersProvider>().refresh(),
   ]);
   Future<void> _dates() async {

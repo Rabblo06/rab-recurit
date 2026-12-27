@@ -87,6 +87,8 @@ class _ReportDocumentScreenState extends State<ReportDocumentScreen> {
         _file = file;
       });
     } on ApiException catch (e) {
+      // BUG-022: a 403 clears every Venue Manager list and closes this screen.
+      if (p.permissionLost(e)) return;
       if (mounted) {
         setState(
           () => _error = e.statusCode == 404

@@ -175,22 +175,43 @@ final class GenerationBox {
 final class FakeRealtimeTransport: RealtimeTransport, @unchecked Sendable {
     enum Step {
         case status(Int, retryAfter: String? = nil)
-        case stream(FakeEventStream)
+        case stream(FakeEventStream, expiry: AccessTokenExpiry? = nil)
         case failure(APIError)
     }
 
     private let lock = NSLock()
     private var steps: [Step]
     private var count = 0
+    private var refreshCount = 0
+    /// R2: what each `refreshAhead()` does, in order (nil = success; empty = success).
+    private var refreshResults: [APIError?]
 
-    init(_ steps: [Step]) {
+    init(_ steps: [Step], refreshResults: [APIError?] = []) {
         self.steps = steps
+        self.refreshResults = refreshResults
     }
 
     var opens: Int {
         lock.lock()
         defer { lock.unlock() }
         return count
+    }
+
+    var refreshes: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return refreshCount
+    }
+
+    private func nextRefresh() -> APIError? {
+        lock.lock()
+        defer { lock.unlock() }
+        refreshCount += 1
+        return refreshResults.isEmpty ? nil : refreshResults.removeFirst()
+    }
+
+    func refreshAhead(streamTokenExpiresAt: Date) async throws {
+        if let error = nextRefresh() { throw error }
     }
 
     func enqueue(_ step: Step) {
@@ -211,8 +232,8 @@ final class FakeRealtimeTransport: RealtimeTransport, @unchecked Sendable {
         switch step {
         case .status(let status, let retryAfter):
             return EventStreamResponse(status: status, retryAfter: retryAfter, lines: AsyncThrowingStream { $0.finish() }, close: {})
-        case .stream(let stream):
-            return EventStreamResponse(status: 200, retryAfter: nil, lines: stream.lines, close: { stream.finish() })
+        case .stream(let stream, let expiry):
+            return EventStreamResponse(status: 200, retryAfter: nil, lines: stream.lines, close: { stream.finish() }, tokenExpiry: expiry)
         case .failure(let error):
             throw error
         }

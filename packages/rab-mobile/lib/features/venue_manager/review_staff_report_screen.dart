@@ -79,23 +79,22 @@ class _ReviewStaffReportScreenState extends State<ReviewStaffReportScreen> {
       return;
     }
     // The server confirmed the correction; show what it actually stored, not what was typed.
+    final provider = context.read<VenueManagerProvider>();
     try {
-      final fresh = await context.read<VenueManagerProvider>().loadReport(
-        _report.shiftId,
-      );
+      final fresh = await provider.loadReport(_report.shiftId);
       if (!mounted) return;
       setState(() {
         _adopt(fresh);
         _confirmation = _savedMessage(saved, _row);
       });
       _attendance.currentState?.reset();
-    } catch (_) {
-      if (mounted) {
-        setState(
-          () => _confirmation =
-              'Correction saved. The report could not be refreshed. Go back and pull to refresh.',
-        );
-      }
+    } catch (e) {
+      // BUG-022: a 403 clears every Venue Manager list and closes this screen.
+      if (provider.permissionLost(e) || !mounted) return;
+      setState(
+        () => _confirmation =
+            'Correction saved. The report could not be refreshed. Go back and pull to refresh.',
+      );
     } finally {
       if (mounted) setState(() => _saving = false);
     }
@@ -133,7 +132,10 @@ class _ReviewStaffReportScreenState extends State<ReviewStaffReportScreen> {
       // Owner decision: no success toast in the mobile app. The report the
       // manager returns to shows the result itself (the card's "Reviewed"
       // badge and the remaining-review count, both from the server).
-      Navigator.of(context).pop(true);
+      // Not if a 403 meanwhile closed this screen: never pop the tab's root.
+      if (ModalRoute.of(context)?.isCurrent ?? false) {
+        Navigator.of(context).pop(true);
+      }
     } catch (e) {
       // A transient action result: the screen (and its "Awaiting review"
       // state) stays as it was, so the failure is announced, not pinned.
@@ -226,7 +228,10 @@ class _ReviewStaffReportScreenState extends State<ReviewStaffReportScreen> {
     setState(() => _saving = false);
     // Owner decision: no success toast in the mobile app; the report shows
     // the saved review.
-    if (ok == true) Navigator.of(context).pop(true);
+    // Not if a 403 meanwhile closed this screen: never pop the tab's root.
+    if (ok == true && (ModalRoute.of(context)?.isCurrent ?? false)) {
+      Navigator.of(context).pop(true);
+    }
   }
 
   /// Why "Mark reviewed" is unavailable, from the server row (null = available, already reviewed or finalised).
@@ -492,7 +497,15 @@ class _ReviewStaffReportScreenState extends State<ReviewStaffReportScreen> {
                         key: const Key('save-performance-review'),
                         label: 'Save review',
                         busy: _saving,
-                        onPressed: locked || _busy ? null : _saveReview,
+                        // Saving a review needs review.create (server).
+                        onPressed:
+                            locked ||
+                                _busy ||
+                                !context
+                                    .read<VenueManagerProvider>()
+                                    .allows('review.create')
+                            ? null
+                            : _saveReview,
                       ),
                     ),
                   ],
@@ -714,7 +727,12 @@ class _AttendanceTabState extends State<_AttendanceTab> {
         if (warning == null) rethrow;
         if (!mounted) return null;
         final confirmed = await confirmUnusualClockIn(context, warning);
-        if (!confirmed) return null;
+        // Never send after a 403 closed this screen under the dialog.
+        if (!confirmed ||
+            !mounted ||
+            !(ModalRoute.of(context)?.isCurrent ?? false)) {
+          return null;
+        }
         await provider.correctAttendance(
           id,
           field: field,
@@ -857,10 +875,22 @@ class _ReviewTabState extends State<_ReviewTab> {
   bool _loading = true, _editable = false;
   String? _error, _savedBy;
 
+  /// The review read and save are guarded by `review.create` on the server:
+  /// without it the tab says so, Save is disabled and nothing is read (a 403
+  /// there would otherwise count as a lost permission and close the whole
+  /// screen on every open).
+  late final bool _permitted = context.read<VenueManagerProvider>().allows(
+    'review.create',
+  );
+
   @override
   void initState() {
     super.initState();
-    _load();
+    if (_permitted) {
+      _load();
+    } else {
+      _loading = false;
+    }
   }
 
   @override
@@ -870,8 +900,9 @@ class _ReviewTabState extends State<_ReviewTab> {
   }
 
   Future<void> _load() async {
+    final provider = context.read<VenueManagerProvider>();
     try {
-      final r = await context.read<VenueManagerProvider>().loadReview(
+      final r = await provider.loadReview(
         widget.report.shiftId,
         widget.row.staffProfileId,
       );
@@ -885,21 +916,19 @@ class _ReviewTabState extends State<_ReviewTab> {
         }
       });
     } catch (e) {
-      if (mounted) {
-        setState(
-          () => _error = userMessageFor(
-            e,
-            fallback: 'Could not load the review.',
-          ),
-        );
-      }
+      // BUG-022: a 403 clears every Venue Manager list and closes this screen.
+      if (provider.permissionLost(e) || !mounted) return;
+      setState(
+        () =>
+            _error = userMessageFor(e, fallback: 'Could not load the review.'),
+      );
     } finally {
       if (mounted) setState(() => _loading = false);
     }
   }
 
   Future<bool> save() async {
-    if (!_editable) return false;
+    if (!_permitted || !_editable) return false;
     final missing = staffReviewCategories
         .where((c) => !_ratings.containsKey(c.$1))
         .map((c) => c.$2)
@@ -931,6 +960,16 @@ class _ReviewTabState extends State<_ReviewTab> {
 
   @override
   Widget build(BuildContext context) {
+    if (!_permitted) {
+      return const Padding(
+        padding: EdgeInsets.all(24),
+        child: ScheduleMessageCard(
+          key: Key('staff-review-not-permitted'),
+          title: 'Staff reviews are not available for this account.',
+          kind: ScheduleMessageKind.error,
+        ),
+      );
+    }
     if (_loading) {
       return const Padding(
         padding: EdgeInsets.all(24),

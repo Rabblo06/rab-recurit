@@ -96,7 +96,8 @@ class _VenueStaffQrScreenState extends State<VenueStaffQrScreen> {
         _state = next;
       });
     } catch (e) {
-      if (!mounted || stamp != _generation) return;
+      // BUG-022: a 403 clears every Venue Manager list and closes this screen.
+      if (p.permissionLost(e) || !mounted || stamp != _generation) return;
       setState(() {
         _state = StaffQrState.error;
         _error = e is StateError

@@ -5,7 +5,11 @@ import {
   challengeFailureOf,
   EnrolmentMaterial,
   minutesLabel,
+  normalizeRecoveryCode,
+  RECOVERY_CODE_LENGTH,
+  RECOVERY_CODE_MAX_INPUT,
   SecondFactorChallenge,
+  secondFactorChallengeOf,
   triesLeftLabel,
   type ChallengeFailure,
 } from './mfaApi';
@@ -19,7 +23,17 @@ import type { AcsIconName } from './ui/icons';
 export interface SignedInBody {
   mustResetPassword: boolean;
   sessionExpiresAt?: string;
+  /** An issued recovery code was redeemed: the server turned the account's two-factor off (tw-be contract §7.4b). */
+  twoFactorTurnedOff?: boolean;
 }
+
+/** tw-be contract §7.4b: two-factor is never removed silently. The server also emails the member. */
+const TURNED_OFF_LINE =
+  'Two-factor authentication was turned off for your account. Set it up again in Settings → Security.';
+/** The same line on the 409 `enroll` after a redeemed code, where setup follows straight away. */
+const TURNED_OFF_SETUP_NOW_LINE =
+  'Two-factor authentication was turned off for your account. Your organisation requires it, so set it up again now to finish signing in.';
+const TURNED_OFF_DESCRIPTION_ID = 'mfa-turned-off-description';
 
 type View =
   | { kind: 'code' }
@@ -29,9 +43,12 @@ type View =
   | { kind: 'rate-limited'; minutes: number }
   /** The code was accepted (the challenge is spent) but finishing the sign-in failed: the only way on is signing in again. */
   | { kind: 'finish-failed' }
-  | { kind: 'enrol-intro' }
+  /** `afterReset`: the server said (`twoFactorTurnedOff: true`) an issued recovery code just turned two-factor off. */
+  | { kind: 'enrol-intro'; afterReset?: boolean }
   | { kind: 'enrol-scan'; material: EnrolmentMaterial }
-  | { kind: 'enrol-codes'; codes: string[]; body: SignedInBody };
+  | { kind: 'enrol-codes'; codes: string[]; body: SignedInBody }
+  /** Signed in with an issued recovery code; two-factor is now off. Said before the sign-in finishes, never skipped. */
+  | { kind: 'turned-off'; body: SignedInBody };
 
 /** An inline problem on a still-usable view: a wrong code (with the server's own attempt count) or anything else. */
 type InlineError =
@@ -75,6 +92,13 @@ export default function MfaChallengeStep({
       ? { kind: 'enrol-intro' }
       : { kind: 'code' },
   );
+  /**
+   * The live challenge. It starts as the sign-in's and is replaced once, when an issued recovery code resets the factor
+   * and the server answers 409 `enroll` with a fresh challenge (tw-be contract §7.4b). Never stored anywhere else.
+   */
+  const [challengeToken, setChallengeToken] = useState(
+    challenge.challengeToken,
+  );
   const [code, setCode] = useState('');
   const [error, setError] = useState<InlineError>(null);
   const [busy, setBusy] = useState(false);
@@ -101,7 +125,10 @@ export default function MfaChallengeStep({
     else if (failure.kind === 'rate-limited')
       setView({ kind: 'rate-limited', minutes: failure.minutes });
     else if (failure.kind === 'invalid')
-      setError({ kind: 'invalid', attemptsRemaining: failure.attemptsRemaining });
+      setError({
+        kind: 'invalid',
+        attemptsRemaining: failure.attemptsRemaining,
+      });
     else setError({ kind: 'message', message: failure.message });
     setBusyBoth(false);
   }
@@ -122,8 +149,12 @@ export default function MfaChallengeStep({
   }
 
   async function verify(value: string): Promise<void> {
-    const trimmed = value.trim();
+    const trimmed =
+      view.kind === 'recovery' ? normalizeRecoveryCode(value) : value.trim();
     if (busyRef.current || !trimmed) return;
+    // A recovery code is exactly 16 characters once spaces and dashes are gone; anything else is never sent.
+    if (view.kind === 'recovery' && trimmed.length !== RECOVERY_CODE_LENGTH)
+      return;
     setBusyBoth(true);
     setError(null);
     let data: SignedInBody;
@@ -131,22 +162,44 @@ export default function MfaChallengeStep({
     try {
       ({ data } = await withAuthLock(() =>
         api.post<SignedInBody>('/auth/mfa/challenge/verify', {
-          challengeToken: challenge.challengeToken,
+          challengeToken,
           code: trimmed,
         }),
       ));
     } catch (err) {
       setChecking(false);
+      // An issued recovery code was accepted, the old factor is gone and the organisation requires one: the server hands
+      // over a NEW challenge that can only enrol. Nothing was issued yet; setup continues here, as in Twenty.
+      const next = secondFactorChallengeOf(err);
+      if (next?.requirement === 'enroll') {
+        setChallengeToken(next.challengeToken);
+        setCode('');
+        setError(null);
+        // The "turned off" line only on the server's word; setup continues either way.
+        setView({
+          kind: 'enrol-intro',
+          afterReset: next.twoFactorTurnedOff === true,
+        });
+        setBusyBoth(false);
+        return;
+      }
       fail(err);
       return;
     }
     setChecking(false);
+    if (data?.twoFactorTurnedOff === true) {
+      // The session is set, but the member is told first that their two-factor is gone; "Continue" finishes.
+      setCode('');
+      setView({ kind: 'turned-off', body: data });
+      setBusyBoth(false);
+      return;
+    }
     // Still busy: the button stays "Verifying…" until the sign-in has finished (or failed). No second submit.
     await finish(data);
   }
 
-  /** "Continue" after the recovery codes: the enrolment already signed in server-side; finish exactly once. */
-  async function continueAfterCodes(body: SignedInBody): Promise<void> {
+  /** "Continue" after the recovery codes or the turned-off notice: already signed in server-side; finish exactly once. */
+  async function continueSignedIn(body: SignedInBody): Promise<void> {
     if (busyRef.current) return;
     setBusyBoth(true);
     await finish(body);
@@ -159,7 +212,7 @@ export default function MfaChallengeStep({
     try {
       const { data } = await api.post<EnrolmentMaterial>(
         '/auth/mfa/challenge/enrolment',
-        { challengeToken: challenge.challengeToken },
+        { challengeToken },
       );
       setView({ kind: 'enrol-scan', material: data });
       setBusyBoth(false);
@@ -176,7 +229,7 @@ export default function MfaChallengeStep({
       const { data } = await withAuthLock(() =>
         api.post<SignedInBody & { recoveryCodes: string[] }>(
           '/auth/mfa/challenge/enrolment/confirm',
-          { challengeToken: challenge.challengeToken, code },
+          { challengeToken, code },
         ),
       );
       const { recoveryCodes, ...body } = data;
@@ -193,9 +246,7 @@ export default function MfaChallengeStep({
     if (cancelling.current) return;
     cancelling.current = true;
     try {
-      await api.post('/auth/mfa/challenge/cancel', {
-        challengeToken: challenge.challengeToken,
-      });
+      await api.post('/auth/mfa/challenge/cancel', { challengeToken });
     } catch {
       // Expired or already used — nothing to cancel.
     }
@@ -258,11 +309,14 @@ export default function MfaChallengeStep({
     // (not a second live region) and nothing else (no toast) announces the same event.
     return (
       <>
-        <Head icon="shield" title={title} description={description} descriptionId={ENDED_DESCRIPTION_ID} />
+        <Head
+          icon="shield"
+          title={title}
+          description={description}
+          descriptionId={ENDED_DESCRIPTION_ID}
+        />
         <div className="acs-stack">
-          <Notice tone="warning">
-            {note}
-          </Notice>
+          <Notice tone="warning">{note}</Notice>
         </div>
         <div className="acs-auth-actions">
           <button
@@ -290,6 +344,11 @@ export default function MfaChallengeStep({
           title="Set up two-factor authentication"
           description="Your organisation requires a second step for this account. You’ll need an authenticator app such as Google Authenticator, Microsoft Authenticator or 1Password."
         />
+        {view.afterReset && (
+          <div className="acs-stack">
+            <Notice>{TURNED_OFF_SETUP_NOW_LINE}</Notice>
+          </div>
+        )}
         {error && <div className="acs-stack">{errorNotice(false)}</div>}
         <div className="acs-auth-actions">
           <button
@@ -361,6 +420,32 @@ export default function MfaChallengeStep({
     );
   }
 
+  if (view.kind === 'turned-off') {
+    return (
+      <>
+        <Head
+          icon="shield"
+          title="Two-factor authentication is off"
+          description={TURNED_OFF_LINE}
+          descriptionId={TURNED_OFF_DESCRIPTION_ID}
+        />
+        <div className="acs-auth-actions">
+          <button
+            type="button"
+            className="acs-btn acs-btn--primary"
+            autoFocus
+            aria-describedby={TURNED_OFF_DESCRIPTION_ID}
+            disabled={busy}
+            aria-busy={busy || undefined}
+            onClick={() => void continueSignedIn(view.body)}
+          >
+            {busy ? 'Signing in…' : 'Continue'}
+          </button>
+        </div>
+      </>
+    );
+  }
+
   if (view.kind === 'enrol-codes') {
     return (
       <>
@@ -386,7 +471,7 @@ export default function MfaChallengeStep({
             className="acs-btn acs-btn--primary"
             disabled={!saved || busy}
             aria-busy={busy || undefined}
-            onClick={() => void continueAfterCodes(view.body)}
+            onClick={() => void continueSignedIn(view.body)}
           >
             {busy ? 'Signing in…' : 'Continue'}
           </button>
@@ -404,7 +489,7 @@ export default function MfaChallengeStep({
         title={recovery ? 'Use a recovery code' : 'Verify your sign-in'}
         description={
           recovery
-            ? 'Enter one of the recovery codes you saved when you turned on two-factor authentication.'
+            ? 'Enter one of the recovery codes you saved when you turned on two-factor authentication, or the one-time code your administrator gave you.'
             : 'Open your authenticator app and enter the 6-digit code for Crewflow.'
         }
       />
@@ -416,7 +501,7 @@ export default function MfaChallengeStep({
                 label="Recovery code"
                 value={code}
                 onChange={(v) => {
-                  setCode(v);
+                  setCode(v.slice(0, RECOVERY_CODE_MAX_INPUT));
                   if (error) setError(null);
                 }}
                 placeholder="XXXX-XXXX-XXXX-XXXX"
@@ -466,7 +551,9 @@ export default function MfaChallengeStep({
             className="acs-btn acs-btn--primary"
             disabled={
               busy ||
-              (recovery ? code.trim().length < 6 : code.length < OTP_LENGTH)
+              (recovery
+                ? normalizeRecoveryCode(code).length !== RECOVERY_CODE_LENGTH
+                : code.length < OTP_LENGTH)
             }
             aria-busy={busy || undefined}
           >

@@ -61,3 +61,9 @@ fe4aee8ef6939d900cc80c68a520cb2b2cdfd1b5:packages/rab-server/src/database/owner-
 fe4aee8ef6939d900cc80c68a520cb2b2cdfd1b5:packages/rab-server/src/database/typeorm/core/runtime-database-guard.spec.ts:generic-api-key:83
 44cde38923ad4d3b82e063e86a68c5ed58e0a2ba:packages/rab-server/src/database/typeorm/core/runtime-database-guard.spec.ts:generic-api-key:7
 44cde38923ad4d3b82e063e86a68c5ed58e0a2ba:packages/rab-server/src/database/owner-login/runtime-login.spec.ts:generic-api-key:16
+
+# Reviewed false positives (owner H30 + H36 pending, 2026-12-23), test-only, not credentials:
+# :144 = the shared 32-char test fixture key (also in 5 main specs, since 10-23);
+# :145 = a made-up "alternate app secret" (const ALTERNATE_APP) used by one assertion in this spec only, first added in 5f290eb52; never in any config, env, compose file or doc.
+5f290eb5245d33b4853c4c0b24cd6ce6bdd5247e:packages/rab-server/src/engine/core-modules/auth/services/user-session-cache.service.spec.ts:generic-api-key:144
+5f290eb5245d33b4853c4c0b24cd6ce6bdd5247e:packages/rab-server/src/engine/core-modules/auth/services/user-session-cache.service.spec.ts:generic-api-key:145

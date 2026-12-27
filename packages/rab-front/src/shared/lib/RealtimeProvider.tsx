@@ -49,6 +49,16 @@ export const REALTIME_EVENT_QUERY_KEYS: Readonly<Record<string, QueryKey[]>> = {
 export const EVENT_INVALIDATION_DEBOUNCE_MS = 250;
 /** After a reconnect, wait this long (resetting on every further flap) before the full reconcile. */
 export const RECONCILE_DEBOUNCE_MS = 750;
+/**
+ * R3 client follow-up: plus a uniform 0–this extra wait, so the tabs a deploy reconnected in the same second do not all
+ * fire the same burst of GETs in the same second as well. Polling keeps every screen current meanwhile.
+ */
+export const RECONCILE_JITTER_MS = 2_000;
+
+/** The reconcile delay after a reconnect: the debounce plus 0–`RECONCILE_JITTER_MS` of jitter. */
+export function reconcileDelayMs(random: () => number = Math.random): number {
+  return RECONCILE_DEBOUNCE_MS + random() * RECONCILE_JITTER_MS;
+}
 
 // Reconnect reconciliation: the gateway only ever pushes events published WHILE a connection is
 // live (the outbox is drained into Redis Pub/Sub at publish time, not replayed to a late-joining
@@ -135,7 +145,7 @@ export function RealtimeProvider({ children }: { children: ReactNode }) {
               runAutomatic(() => {
                 for (const key of RECONCILIATION_QUERY_KEYS) void queryClient.invalidateQueries({ queryKey: key });
               });
-            }, RECONCILE_DEBOUNCE_MS);
+            }, reconcileDelayMs());
           }
           hasConnectedOnceRef.current = true;
         } else if (reconcileTimer) {

@@ -4,7 +4,7 @@ import {
   OWNER_PASSWORD_WAIT_MAX_MS,
   OWNER_PASSWORD_WAIT_MESSAGE,
   retryWhileOwnerPasswordStale,
-} from './owner-password-wait';
+} from './owner-login-wait';
 
 /** DB-SETUP (Twenty Helm model): the Worker waits, bounded, while db-setup stores or resets crewflow_owner's password. */
 class ExitCalled extends Error {
