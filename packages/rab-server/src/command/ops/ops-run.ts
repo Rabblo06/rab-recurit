@@ -1,6 +1,7 @@
 /**
- * The two owner operations commands (`containment:suspend-test-accounts`, `user-session:backfill`). (Part C4 removed the
- * third, `hws:backfill`: the HWS off path is gone and the cutover is the 0.7.0 upgrade step.)
+ * The owner operations commands (`containment:suspend-test-accounts`, `user-session:backfill`, and since H119
+ * `mfa:break-glass-reset`). (Part C4 removed `hws:backfill`: the HWS off path is gone and the cutover is the 0.7.0 upgrade
+ * step.)
  *
  * Phase X2.2 (owner decision 2026-11-12, "the Twenty way": every command runs from the same image under the one login):
  * they run on the ordinary CLI path, as a one-off of the API service
@@ -42,7 +43,11 @@ import {
   setPgProcessRole,
 } from '../../database/postgres/pg-config';
 
-export const OPS_COMMANDS = ['containment:suspend-test-accounts', 'user-session:backfill'] as const;
+/**
+ * `mfa:break-glass-reset` (H119, owner 27 Dec): the server-shell reset of one platform admin's two-factor. An ops command so
+ * it runs only under the owner login and always carries the operator label in its audit row.
+ */
+export const OPS_COMMANDS = ['containment:suspend-test-accounts', 'user-session:backfill', 'mfa:break-glass-reset'] as const;
 export type OpsCommand = (typeof OPS_COMMANDS)[number];
 
 export const OPS_ACTOR_SOURCES = ['github-actions', 'gitlab-ci', 'manual-console'] as const;

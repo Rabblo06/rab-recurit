@@ -148,7 +148,12 @@ export function renderEmailChangeNoticeEmail(params: { firstName: string; stage:
 }
 
 /** Account security step 1 (P7): which second-factor change a security notice reports. */
-export type MfaSecurityNoticeKind = 'enabled' | 'disabled' | 'recovery_codes_regenerated' | 'reset_by_admin';
+/**
+ * `reset_by_server` (H119, owner 27 Dec): the break-glass reset of a platform administrator's factor by the server-shell
+ * command `mfa:break-glass-reset` (command/mfa-break-glass-reset.command.ts). `reset_by_admin` stays for rows queued
+ * before the in-app admin reset was removed.
+ */
+export type MfaSecurityNoticeKind = 'enabled' | 'disabled' | 'recovery_codes_regenerated' | 'reset_by_admin' | 'reset_by_server';
 
 /**
  * Account security step 1 (P7): "a security setting on your account changed" — sent to the account's own address for
@@ -186,6 +191,13 @@ export function renderMfaSecurityNoticeEmail(params: { firstName: string; kind: 
         'A Crewflow administrator reset two-factor authentication on your account. Your authenticator app and recovery codes no longer work, and you were signed out on every device.',
         'You can sign in with your password and turn two-factor authentication on again under Settings, Security.',
         'If you did not ask for this, contact your workspace administrator straight away.',
+      ]);
+    case 'reset_by_server':
+      return plainEmail('Two-factor authentication was reset on your Crewflow account', [
+        greeting,
+        'Two-factor authentication on your Crewflow platform administrator account was reset from the Crewflow server, as an account recovery. Your authenticator app and recovery codes no longer work, and you were signed out on every device.',
+        'You can sign in with your password and turn two-factor authentication on again under Settings, Security.',
+        'If you did not ask for this, tell your other platform administrator or your security contact straight away.',
       ]);
   }
 }

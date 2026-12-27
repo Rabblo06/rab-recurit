@@ -1060,6 +1060,24 @@ the code whatever the switches say. The path is a second account:
    target's sessions and is in the audit log and the external audit sink.
 4. The locked-out admin signs in and enrols again. Revoke the second account's platform-admin grant if it was temporary.
 
+**Break-glass from the server shell: `mfa:break-glass-reset` (owner decision H119, 27 Dec).** When there is no second
+enrolled platform admin, an operator with shell access to the server resets the locked-out admin's two-factor with an
+operations command (section 7 "Operations commands": a one-off of rab-api under the owner login, the operator label
+required). No HTTP or GraphQL route can reach it. It resets ONE named, ACTIVE platform admin only; anyone else is refused.
+```
+docker compose run --rm --no-deps -e DB_TARGET=production -e ALLOW_PRODUCTION_DB_COMMANDS=true rab-api \
+  node packages/rab-server/dist/command/main.js mfa:break-glass-reset \
+  --email admin@example.com --operator "<your name>" --change-ref <incident or change reference>
+```
+Without `--execute` it is a dry run: it checks the account and writes nothing. Re-run with `--execute` to reset. In one
+transaction it turns two-factor off and deletes every recovery code, ends every session and refresh token of the account,
+moves its security version and ends its open Admin Inspect sessions. It writes one audit row (`user.mfa_reset_by_admin`,
+no actor: `server_cli`, with the operator label), which also goes to the external audit sink, and emails the account. It
+prints ids and counts only, never a code or a secret. The admin then signs in with the password and enrols again.
+
+**Keep a second platform admin.** Always keep at least two platform admins with two-factor on, so that a lost phone is
+recovered with a recovery code or by the other admin, and the server-shell break-glass above stays a last resort.
+
 **The override (last resort, audited):** `AUTH_MFA_PLATFORM_ADMIN_OVERRIDE_UNSAFE=<a written reason, at least 20
 characters, e.g. the incident number>` in `runtime.env`, together with `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=false`, lets rab-api
 and rab-worker start with platform-admin MFA off (an unenrolled platform admin is then not forced to enrol; an enrolled one
@@ -1069,9 +1087,9 @@ that event cannot be written the API refuses to start. The lint accepts the swit
 both lines and redeploy as soon as the incident is over.
 
 
-### Operations commands (containment, session backfill, HWS backfill) under the owner login
+### Operations commands (containment, session backfill, two-factor break-glass) under the owner login
 
-The three operations commands run like `bootstrap-admin`: as a **one-off container of the API service**, from the same
+The operations commands run like `bootstrap-admin`: as a **one-off container of the API service**, from the same
 image, under the same owner login (`database.env`) and the same runtime configuration. This is the Twenty way: one image,
 one login. Nothing new is deployed. There is no separate operations container any more (PR 2 #124 removed it from
 every compose file). Of its old variables, the five retired names are refused in every process, and the compose lint
@@ -1081,6 +1099,7 @@ refuses the whole `CREWFLOW_OPS_*` / `PG_OPS_*` prefix.
 |---|---|---|
 | `containment:suspend-test-accounts` | Incident containment: deactivates the frozen set of fixture accounts. | dry-run (default), `--execute` |
 | `user-session:backfill` | Creates `core.user_session` rows for refresh-token families created before sessions existed. Run it before `USER_SESSION_ENFORCEMENT_CUTOVER`. | `--verify`, `--dry-run` (default), `--apply` |
+| `mfa:break-glass-reset` | Break-glass (H119): resets two-factor for ONE named, active platform admin (`--email`, `--org` only when the email exists in more than one organisation). See "Break-glass from the server shell" above. | dry-run (default), `--execute` |
 
 **Required on every run.**
 - **The operator label** (every run is refused without `--operator` and `--change-ref`):
