@@ -16246,3 +16246,26 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   has no "Turn off" and says why; the warning before any request; `signedOut: true` → `clearSessionAndRedirect` once, no
   status re-read, no success toast; a 204 keeps the session; a stale page's policy refusal is shown in the dialog and
   never signs out; a wrong code never signs out).
+
+## 2026-12-27 — BUG-035: venue write responses use the same member-access projection as GET (Low, pre-existing; branch fix/bug-035; no SQL)
+
+### Before
+`VenueService.create`, `update`, `archive` and `restore` returned the raw `Venue` entity, while `get` and `list` returned
+`memberAccess.project(policy, venue)`. For every caller who can write a venue today the projection is the identity (a
+custom workspace-member role can never hold `venue.create` / `venue.edit`: the database trigger
+`enforce_member_role_permission_allowlist` refuses them), so no hidden field was exposed. But the write path had no
+projection at all: any future grant, job or service reaching a venue write as a restricted caller would have returned
+fields their roles hide (for example the site `contact`, hidden by default).
+
+### Actor → action → consequence closed
+A restricted caller (custom workspace-member) reaching a venue write by any path → gets only the properties their roles
+leave visible, as on GET. Every other caller: unchanged response, now provably the same shape as GET.
+
+### Mechanism
+`VenueService.projectTx(manager, ctx, venue)`, resolved in the write's own transaction, applied to all four writes.
+
+### Tests
+Unit `venue-write-projection.spec.ts`: each write returns only the visible properties to a restricted caller (fails on
+main) and the record unchanged to an unrestricted one. `venue-write-projection.integration.spec.ts`: create, update,
+archive and restore answer with exactly GET's fields; the database refuses `venue.create` / `venue.edit` on a member role
+(23514).
