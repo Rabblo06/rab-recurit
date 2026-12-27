@@ -118,7 +118,7 @@ final class SecondFactorSignInTests: XCTestCase {
         XCTAssertEqual(Set(verify.jsonBody?.keys.map { $0 } ?? []), ["challengeToken", "code"])
         XCTAssertNil(verify.bearer, "the challenge is not a session")
         XCTAssertEqual(verify.value(forHTTPHeaderField: "X-Client-Platform"), "mobile")
-        XCTAssertEqual(verify.value(forHTTPHeaderField: "X-Client-Capabilities"), "mfa-verify")
+        XCTAssertEqual(verify.value(forHTTPHeaderField: "X-Client-Capabilities"), "mfa-verify,mfa-enrol")
 
         XCTAssertEqual(tokens.accessToken(), "access-token-1")
         XCTAssertEqual(tokens.refreshToken(), "refresh-token-1")
@@ -302,17 +302,36 @@ final class SecondFactorSignInTests: XCTestCase {
         assertNothingStored(tokens, biometricStore)
     }
 
-    func testEnrolRequirementIsCancelledAndExplained() async throws {
+    func testEnrolRequirementOpensSetupAndStoresNothing() async throws {
         backend(login: enrolChallengeBody) { _ in .fixture("auth_login") }
         let (session, tokens, biometricStore) = makeSession()
         await session.start()
 
         let outcome = try await session.login(email: "sam.staff@example.com", password: "correct horse")
 
-        guard case .enrolmentRequired(let message) = outcome else { return XCTFail("expected enrolmentRequired, got \(outcome)") }
-        XCTAssertTrue(message.contains("on the web"))
-        XCTAssertEqual(server.requests(to: "/auth/mfa/challenge/cancel").first?.jsonBody?["challengeToken"] as? String, "challenge-enrol-1")
+        XCTAssertEqual(outcome, .secondFactorRequired)
+        XCTAssertEqual(session.phase, .secondFactor)
+        XCTAssertEqual(session.secondFactorChallenge?.requirement, .enrol)
+        XCTAssertFalse(session.secondFactorChallenge?.twoFactorTurnedOff ?? true)
+        XCTAssertEqual(server.requests(to: "/auth/mfa/challenge/cancel").count, 0, "nothing is discarded: setup follows")
+        assertNothingStored(tokens, biometricStore)
+        // An `enroll` challenge can never be answered with a code.
+        let verify = await session.verifySecondFactor(code: "123456", method: .authenticatorCode)
+        XCTAssertEqual(verify, .ignored)
+        XCTAssertEqual(server.requests(to: "/auth/mfa/challenge/verify").count, 0)
+    }
+
+    func testUnknownRequirementFailsClosed() async throws {
+        backend(login: #"{"statusCode":409,"code":"SECOND_FACTOR_REQUIRED","requirement":"passkey","challengeToken":"challenge-x"}"#) { _ in .fixture("auth_login") }
+        let (session, tokens, biometricStore) = makeSession()
+        await session.start()
+
+        let outcome = try await session.login(email: "sam.staff@example.com", password: "correct horse")
+
+        guard case .unsupportedChallenge = outcome else { return XCTFail("expected unsupportedChallenge, got \(outcome)") }
+        XCTAssertEqual(server.requests(to: "/auth/mfa/challenge/cancel").first?.jsonBody?["challengeToken"] as? String, "challenge-x")
         XCTAssertEqual(session.phase, .unauthenticated)
+        XCTAssertNil(session.secondFactorChallenge)
         assertNothingStored(tokens, biometricStore)
     }
 
@@ -341,7 +360,7 @@ final class SecondFactorSignInTests: XCTestCase {
         let calls = server.requests
         XCTAssertFalse(calls.isEmpty)
         for request in calls {
-            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Client-Capabilities"), "mfa-verify", request.url?.path ?? "")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Client-Capabilities"), "mfa-verify,mfa-enrol", request.url?.path ?? "")
             XCTAssertEqual(request.value(forHTTPHeaderField: "X-Client-Platform"), "mobile", request.url?.path ?? "")
         }
         XCTAssertEqual(server.requests(to: "/auth/login").count, 1)
@@ -380,7 +399,10 @@ final class SecondFactorFailureMappingTests: XCTestCase {
         XCTAssertEqual(SecondFactorFailure.from(APIError.server(status: 503)), .connection(message: SecondFactorFailure.connectionMessage))
         XCTAssertEqual(SecondFactorFailure.from(error(401, #"{"message":"Please sign in again."}"#)), .expired)
         XCTAssertEqual(SecondFactorFailure.from(error(403, #"{"code":"MFA_WRONG_STEP","message":"This sign-in needs two-factor setup first."}"#)),
-                       .rejected(message: "This sign-in needs two-factor setup first."))
+                       .ended(message: "This sign-in needs two-factor setup first."))
+        XCTAssertTrue(SecondFactorFailure.ended(message: "x").endsChallenge)
+        XCTAssertEqual(SecondFactorFailure.from(error(409, #"{"code":"MFA_ALREADY_ENABLED","message":"Two-factor authentication is already on."}"#)),
+                       .ended(message: "Two-factor authentication is already on."))
     }
 
     func testNegativeOrFractionalAttemptsAreIgnored() {
