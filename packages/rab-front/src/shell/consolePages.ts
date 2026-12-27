@@ -1,10 +1,7 @@
 import type { QueryClient } from '@tanstack/react-query';
-import { lazyWithPreload } from '../shared/lib/lazyWithPreload';
-import { capabilitiesQuery, jobRolesQuery } from '../shared/queries/navQueries';
-import { authMeQuery, venuesWithArchivedQuery } from '../features/scheduling/schedulingQueries';
-import { payrollPeriodQuery } from '../features/payroll/payrollQueries';
-import { currentMonth } from '../features/payroll/payrollModel';
-import { sessionsQuery } from '../features/settings/profile/sessionsQuery';
+import { lazyWithPreload, preloadQuietly } from '../shared/lib/lazyWithPreload';
+import { jobRolesQuery } from '../shared/queries/navQueries';
+import { venuesWithArchivedQuery } from '../features/scheduling/schedulingQueries';
 import { preloadPhoneInput } from '../features/users/LazyPhoneInput';
 import { loadAddressCountries } from '../shared/components/AddressInput';
 
@@ -64,6 +61,9 @@ interface NavTarget {
 }
 
 // qc.prefetchQuery never throws and does nothing while the cached data is still fresh (each query's staleTime).
+// §4: only cache-first reads are prefetched. Session and permission checks, payroll and attendance always ask the server
+// when the page opens (shared/lib/query/cache-policy.ts), so a hover prefetch of them would only be a second request;
+// the app's client skips one anyway (CachePolicyQueryClient.prefetchQuery).
 /** Keyed by the path the nav link points at. Settings needs BOTH levels: its layout and the profile page inside it. */
 export const NAV_TARGETS: Record<string, NavTarget> = {
   '/': { pages: [Dashboard] },
@@ -71,12 +71,9 @@ export const NAV_TARGETS: Record<string, NavTarget> = {
   '/users': { pages: [Users], prefetch: (qc) => void qc.prefetchQuery(jobRolesQuery()) },
   '/shifts': {
     pages: [Shifts],
-    prefetch: (qc) => { void qc.prefetchQuery(authMeQuery); void qc.prefetchQuery(venuesWithArchivedQuery()); void qc.prefetchQuery(jobRolesQuery()); },
+    prefetch: (qc) => { void qc.prefetchQuery(venuesWithArchivedQuery()); void qc.prefetchQuery(jobRolesQuery()); },
   },
-  '/payroll': {
-    pages: [Payroll],
-    prefetch: (qc) => { void qc.prefetchQuery(capabilitiesQuery); void qc.prefetchQuery(payrollPeriodQuery(currentMonth())); },
-  },
+  '/payroll': { pages: [Payroll] },
   '/offers': { pages: [Offers] },
   '/calendar': {
     pages: [Calendar],
@@ -85,10 +82,11 @@ export const NAV_TARGETS: Record<string, NavTarget> = {
   '/venues': { pages: [Venues] },
   '/venue-offers': { pages: [VenueOffers] },
   '/audit': { pages: [AuditLog] },
-  '/reports': { pages: [Reports], prefetch: (qc) => void qc.prefetchQuery(capabilitiesQuery) },
+  '/reports': { pages: [Reports] },
   '/help': { pages: [HelpCenter] },
   '/support': { pages: [Support] },
-  '/settings/profile': { pages: [SettingsLayout, ProfilePage], prefetch: (qc) => void qc.prefetchQuery(sessionsQuery) },
+  // No data prefetch: the signed-in sessions are a session check, read fresh when the page opens (§4).
+  '/settings/profile': { pages: [SettingsLayout, ProfilePage] },
   '/chat': { pages: [AiChatPage] },
 };
 
@@ -133,21 +131,15 @@ export function navTargetFor(path: string): NavTarget | undefined {
   return Object.hasOwn(NAV_TARGETS, bare) ? NAV_TARGETS[bare] : Object.hasOwn(CODE_ONLY_TARGETS, bare) ? CODE_ONLY_TARGETS[bare] : undefined;
 }
 
-/** Pages whose code this page load has already asked for (or downloaded): a repeated hover does nothing more. */
-const preloadedPages = new Set<Preloadable>();
-
 /**
- * Hover/focus on a nav link: the page's code (once per page load) plus its fixed-key data (react-query sends nothing
- * while that data is still fresh). Unknown paths do nothing.
+ * Hover/focus on a nav link: the page's code plus its fixed-key data. The code downloads once per page load however often
+ * the link is hovered (`lazyWithPreload` keeps the first import; a failed one is forgotten and tried again next time), and
+ * react-query sends nothing while the data is still fresh. Unknown paths do nothing.
  */
 export function preloadNavTarget(path: string, qc?: QueryClient): void {
   const target = navTargetFor(path);
   if (!target) return;
-  for (const page of target.pages) {
-    if (preloadedPages.has(page)) continue;
-    preloadedPages.add(page);
-    page.preload().catch(() => preloadedPages.delete(page)); // a failed download may be tried again on the next hover
-  }
+  target.pages.forEach(preloadQuietly);
   if (qc) target.prefetch?.(qc);
 }
 

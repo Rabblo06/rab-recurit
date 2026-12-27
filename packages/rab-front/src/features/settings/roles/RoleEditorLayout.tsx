@@ -182,13 +182,15 @@ export default function RoleEditorLayout() {
       setBaseline(EMPTY_DRAFT);
       setDraftState(EMPTY_DRAFT);
       setLoadedFor('new');
-    } else if (definition.data && definition.data.id === roleId) {
+    } else if (definition.data && definition.data.id === roleId && definition.isFetchedAfterMount && !definition.isFetching && !definition.isError) {
+      // Owner prompt §4 (review F1): the editor saves the whole role, so its draft starts only from the answer the server
+      // gave after this editor opened — never a cached copy, which could re-grant what another admin has since removed.
       const loaded = draftFromDefinition(definition.data);
       setBaseline(loaded);
       setDraftState(loaded);
       setLoadedFor(roleId);
     }
-  }, [definition.data, roleId, baseline, loadedFor]);
+  }, [definition.data, definition.isFetchedAfterMount, definition.isFetching, definition.isError, roleId, baseline, loadedFor]);
 
   const dirty = useMemo(() => baseline !== null && JSON.stringify(baseline) !== JSON.stringify(draft), [baseline, draft]);
 
@@ -212,7 +214,7 @@ export default function RoleEditorLayout() {
       return saved;
     },
     onSuccess: async (saved, { id }) => {
-      qc.setQueryData(['roles', 'definition', saved.id], saved);
+      // No setQueryData(['roles', 'definition', …]): the next editor that opens reads the definition from the server.
       await Promise.all([
         qc.invalidateQueries({ queryKey: ['roles'], refetchType: 'all' }),
         qc.invalidateQueries({ queryKey: ['member-invitations', 'assignable-roles'], refetchType: 'all' }),
@@ -239,7 +241,9 @@ export default function RoleEditorLayout() {
   };
   const breadcrumb = <RoleBreadcrumb name={draft.name.trim() || (roleId ? definition.data?.name || 'Role' : 'Untitled role')} leave={leave} />;
 
-  if (metadata.isLoading || (roleId && definition.isLoading)) {
+  // Not interactive until the draft holds this role's fresh definition (a skeleton, never a form filled from the cache).
+  const draftNotReady = !!roleId && !definition.isError && (definition.isLoading || baseline === null || loadedFor !== roleId);
+  if (metadata.isLoading || draftNotReady) {
     return <div className="role-editor">{breadcrumb}<DetailSkeleton /></div>;
   }
   if (metadata.isError || definition.isError || (roleId && !definition.data)) {
