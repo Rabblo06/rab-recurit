@@ -9,6 +9,7 @@ import './user-records.css';
 import './user-field-panel.css';
 import { useState, useEffect, useRef } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { freshAnswer } from '../../shared/lib/query/fresh-answer';
 import {
   IconUserOff, IconUserCheck, IconKey, IconSend, IconMail, IconBan, IconTrash, IconDotsVertical,
   IconPencil, IconHome2, IconHistory, IconNotes, IconPhone, IconChevronDown, IconPlus,
@@ -531,12 +532,12 @@ export default function UserDetailPanel() {
   // A workspace Venue Manager opened by their own Manager (reference layout: More tabs, Assigned staff tab, photo tile).
   const vmScope = userType === 'manager' && scope === 'workspace' && record?.type === 'venue';
   // Same cache entry as the Users page. `manager.manage` is the caller's effective permission (overrides honoured).
-  const { data: capabilities } = useQuery({
+  const capabilities = freshAnswer(useQuery({
     queryKey: ['auth', 'capabilities'],
     queryFn: async () => (await api.get<Record<string, boolean>>('/auth/capabilities')).data,
     enabled: open && userType === 'manager' && scope === 'org',
     staleTime: 300_000,
-  });
+  })); // §4.4: never a cached permission answer
   // A Venue Manager opened from the organisation Managers list by an organisation administrator (CEO, or a platform admin
   // in their own organisation): the same Assigned staff tab and picker, served by the org-admin routes.
   const orgAdminTeam = userType === 'manager' && scope === 'org' && record?.type === 'venue' && capabilities?.['manager.manage'] === true;
