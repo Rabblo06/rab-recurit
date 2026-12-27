@@ -16310,8 +16310,11 @@ or owner change would have erased them silently. This is BUG-015's R2, which #54
 
 ### Actor → action → consequence closed
 Anyone able to delete a `core.organisation` row (a future offboarding job, a maintenance script, an operator as
-superuser) deletes an organisation that has a row in any of these tables. The delete is now refused by that table's
+superuser) deletes an organisation that has a row in any of these tables. A row `DELETE` is now refused by that table's
 foreign key itself (23503; PostgreSQL 18 reports `restrict_violation` 23001), and every row stays, whatever the grants.
+That holds for the indirect paths too (organisation → `manager_workspace` / `venue` / `job_role` → a rate row): the
+second-level cascade is queued behind the RESTRICT check, which still sees the row. `TRUNCATE` and replica-mode deletes
+are not row deletes and are not covered (R4).
 
 ### Mechanism
 - Three new migrations (one per section, owner F-Q4), no existing one edited. Each has the #452 / #549 shape:
@@ -16348,23 +16351,50 @@ foreign key itself (23503; PostgreSQL 18 reports `restrict_violation` 23001), an
 - **R3:** each swap takes ACCESS EXCLUSIVE on `core.organisation` and on the child table for milliseconds. `worker_event`
   is the Worker's hot table, so run F3 in a quiet window. A swap that cannot get its lock in 10 s fails the migration,
   which can then be re-run.
+- **R4 (security review L1):** a foreign-key action guards a row `DELETE` only.
+  - `TRUNCATE core.organisation CASCADE` ignores `ON DELETE` actions, and a delete under
+    `session_replication_role = replica` switches the RI triggers off. Either erases or orphans the rows of all 11 tables.
+  - Checked on a PG16 build of this branch. Only the cluster superuser (the provider admin) can do either.
+    - `crewflow` and `crewflow_app` hold no TRUNCATE on `core.organisation`.
+    - The owner login `crewflow_owner` **does** hold it, inherited through its `rab_secure_owner` membership. A plain
+      TRUNCATE is still refused (the table is referenced by foreign keys, 0A000), and `TRUNCATE … CASCADE` is refused at
+      `core.audit_log` (42501: no one holds TRUNCATE there).
+    - `crewflow_owner` cannot set `session_replication_role` (42501).
+    - The test pins all three refusals for the runtime login.
+  - So the audit_log TRUNCATE wall, not a missing privilege, is what stops the owner login. A future TRUNCATE grant on
+    `core.audit_log` (or on every table the cascade reaches) would reopen this path for `crewflow_owner`.
+  - The superuser path is covered only by operational controls: no superuser sessions against production, and backups
+    kept for the 6-year retention.
+  - The repo's own superuser test teardowns use `TRUNCATE core.organisation CASCADE` on disposable clusters only.
 - **Workspace copies:** not touched (they have no organisation foreign key at all).
 
 ### Tests
 `rab-server/src/__tests__/integration/bug-015-h110-organisation-restrict.integration.spec.ts`:
 - the 11 deployed keys are the validated RESTRICT keys (3 + 7 + 1) with the same names, column and key;
-- report_export_file is still the validated CASCADE key, and its wall still refuses an empty organisation delete (42501);
+- report_export_file is still the validated CASCADE key, and its wall still refuses an empty organisation delete (42501,
+  and the message names `report_export_file`);
 - per table, with the walls lifted inside a rolled-back transaction, the delete fails on that table's own constraint and
   the row stays;
 - under down()'s CASCADE the same delete erases a row of every table (the regression);
 - with the deployed privileges unchanged, the delete is still refused and every row remains;
 - an organisation with no such rows still deletes (control);
+- the indirect paths, with real parents (as #549):
+  - organisation → `manager_workspace` → `staff_role_rate` / `shift_resolved_rate`;
+  - organisation → `venue` / `job_role` → `venue_role_rate`.
+
+  The delete is still refused by the rate table's own RESTRICT key, and the rate row and its parents stay. As a control,
+  deleting the parent alone does remove the rate row. Checked by mutation: with F1 reverted to CASCADE, all three fail.
+- the runtime login (`crewflow_owner` in CI) is refused `TRUNCATE core.organisation` (0A000 or 42501),
+  `TRUNCATE … CASCADE` (42501) and `SET session_replication_role` (42501) (R4);
 - the runtime login with no tenant context reads zero rows of all 11 (RLS unchanged);
 - per migration:
   - up() on the deployed state sends no ALTER;
   - down()/up() send exactly the §123 F.1 statements, in order;
   - an interrupted run resumes with VALIDATE only;
   - an absent table is skipped;
-  - it refuses without authority.
+  - it refuses without authority, through a fake runner and on the real catalogue: as the request role `crewflow_app`,
+    `pg_has_role` is false, and up() and down() throw after the one authority read, before any DDL;
+- the runtime login, connected as itself, has that authority only if it is `crewflow_owner` (the owner-login migration
+  identity, owner decision 2026-11-04).
 
 `release-floor.spec.ts` counts seventeen non-transactional migrations.

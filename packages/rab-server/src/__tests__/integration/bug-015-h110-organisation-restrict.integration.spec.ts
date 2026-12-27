@@ -81,8 +81,11 @@ describeIfDb('BUG-015 follow-ups (H110): pay-rate, shift-record and worker_event
     const slug = `b015f-${label}-${SFX}-${seq}`.replace(/_/g, '-');
     return (await admin.query(`INSERT INTO core.organisation (name, slug) VALUES ($1::text, $1::text) RETURNING id`, [slug])).rows[0].id as string;
   };
-  /** One row of `table` for organisation `org`, built from its catalogue (see the header). Caller's transaction only. */
-  const minimalRow = async (table: string, org: string): Promise<void> => {
+  /**
+   * One row of `table` for organisation `org`, built from its catalogue (see the header). Caller's transaction only.
+   * `fixed` binds named columns (nullable or not) to real ids, so a test can build a real parent chain; returns the row.
+   */
+  const minimalRow = async (table: string, org: string, fixed: Readonly<Record<string, string>> = {}): Promise<Record<string, string>> => {
     const reg = `core.${table}`;
     const checks = (await admin.query(`SELECT conname FROM pg_catalog.pg_constraint WHERE conrelid = $1::regclass AND contype = 'c'`, [reg])).rows as Array<{ conname: string }>;
     // sql-injection-reviewed: the table name is a migration module constant; the constraint names come from the catalogue, quoted.
@@ -92,15 +95,20 @@ describeIfDb('BUG-015 follow-ups (H110): pay-rate, shift-record and worker_event
         `SELECT a.attname, format_type(a.atttypid, a.atttypmod) AS ty, t.typtype,
                 (SELECT e.enumlabel FROM pg_catalog.pg_enum e WHERE e.enumtypid = a.atttypid ORDER BY e.enumsortorder LIMIT 1) AS label
            FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
-          WHERE a.attrelid = $1::regclass AND a.attnum > 0 AND NOT a.attisdropped
-            AND a.attnotnull AND NOT a.atthasdef AND a.attgenerated = '' AND a.attidentity = ''
+          WHERE a.attrelid = $1::regclass AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = '' AND a.attidentity = ''
+            AND ((a.attnotnull AND NOT a.atthasdef) OR a.attname = ANY($2::text[]))
           ORDER BY a.attnum`,
-        [reg],
+        [reg, Object.keys(fixed)],
       )
     ).rows as Array<{ attname: string; ty: string; typtype: string; label: string | null }>;
+    expect(cols.filter((c) => Object.prototype.hasOwnProperty.call(fixed, c.attname)).map((c) => c.attname).sort()).toEqual(Object.keys(fixed).sort());
     const params: unknown[] = [org];
     const value = (c: (typeof cols)[number]): string => {
       if (c.attname === 'organisation_id') return '$1::uuid';
+      if (Object.prototype.hasOwnProperty.call(fixed, c.attname)) {
+        params.push(fixed[c.attname]);
+        return `$${params.length}::${c.ty}`;
+      }
       if (c.typtype === 'e') {
         params.push(c.label);
         return `$${params.length}::${c.ty}`;
@@ -122,9 +130,23 @@ describeIfDb('BUG-015 follow-ups (H110): pay-rate, shift-record and worker_event
     const values = cols.map(value).join(', ');
     await admin.query('SET LOCAL session_replication_role = replica');
     // sql-injection-reviewed: the table name is a module constant; column names come from the catalogue, quoted; values are typed literals or bound.
-    await admin.query(`INSERT INTO core.${table} (${names}) VALUES (${values})`, params);
+    const [row] = (await admin.query(`INSERT INTO core.${table} (${names}) VALUES (${values}) RETURNING *`, params)).rows;
     await admin.query('SET LOCAL session_replication_role = origin');
+    return row as Record<string, string>;
   };
+  const exists = async (table: string, id: string): Promise<boolean> =>
+    (await admin.query(`SELECT count(*)::int AS n FROM core.${table} WHERE id = $1`, [id])).rows[0].n === 1;
+  /** A refusal's code, constraint and message (refusalOf drops the message). */
+  const failureOf = async (p: Promise<unknown>): Promise<{ code: string; constraint?: string; message: string }> => {
+    try {
+      await p;
+      return { code: 'ACCEPTED', message: '' };
+    } catch (e) {
+      const err = e as { code?: string; constraint?: string; message?: string };
+      return { code: err.code ?? 'NO-CODE', constraint: err.constraint, message: err.message ?? '' };
+    }
+  };
+  const AUTHORITY_SQL = `SELECT pg_has_role(current_user, 'crewflow', 'USAGE') AS ok`;
   /**
    * The walls that refuse every organisation delete today, as #452's spec lifts them, inside the caller's rolled-back
    * transaction only: crewflow has no DELETE / UPDATE on insert-only core.audit_log, rab_secure_owner no DELETE on
@@ -173,7 +195,10 @@ describeIfDb('BUG-015 follow-ups (H110): pay-rate, shift-record and worker_event
     try {
       const org = await newOrganisation('wall');
       await admin.query('GRANT DELETE, UPDATE ON core.audit_log TO crewflow'); // only the audit_log wall lifted
-      await expect(refusalOf(admin.query(`DELETE FROM core.organisation WHERE id = $1`, [org]))).resolves.toEqual(expect.objectContaining({ code: '42501' }));
+      // The refusal is that wall itself: the cascade into report_export_file, as its owner without DELETE (not audit_log's).
+      const refusal = await failureOf(admin.query(`DELETE FROM core.organisation WHERE id = $1`, [org]));
+      expect(refusal.code).toBe('42501');
+      expect(refusal.message).toMatch(/\breport_export_file\b/);
     } finally {
       await admin.query('ROLLBACK');
     }
@@ -240,6 +265,109 @@ describeIfDb('BUG-015 follow-ups (H110): pay-rate, shift-record and worker_event
       expect((await admin.query('SELECT count(*)::int AS n FROM core.organisation WHERE id = $1', [org])).rows[0].n).toBe(0);
     } finally {
       await admin.query('ROLLBACK');
+    }
+  });
+
+  /**
+   * The indirect paths (security review L2, as #549's shift → seat → attendance test). The organisation delete cascades
+   * into a REAL parent (manager_workspace; venue and job_role), and that parent's own ON DELETE CASCADE key reaches the rate
+   * row too. PostgreSQL queues the second-level cascade behind the first-level RI checks, so the rate table's RESTRICT key
+   * must still see its row and refuse. Pinned here on every major CI runs (16/17/18), not only by the §123 F.2 PG16 proof.
+   */
+  it.each([
+    ['staff_role_rate', 'organisation → manager_workspace → staff_role_rate'],
+    ['shift_resolved_rate', 'organisation → manager_workspace → shift_resolved_rate'],
+    ['venue_role_rate', 'organisation → venue / job_role → venue_role_rate'],
+  ])(
+    'the indirect path into core.%s (%s) also cascades, yet the RESTRICT key still refuses first and every row survives; deleting the parent alone does remove it',
+    async (table) => {
+      await admin.query('BEGIN');
+      try {
+        const org = await newOrganisation(`indirect-${table}`);
+        const ws = (await minimalRow('manager_workspace', org)).id!;
+        const parents: Array<[string, string]> = [['manager_workspace', ws]];
+        let fixed: Record<string, string> = { workspace_id: ws };
+        if (table === 'venue_role_rate') {
+          const venue = (await minimalRow('venue', org, { workspace_id: ws })).id!;
+          const role = (await minimalRow('job_role', org, { workspace_id: ws })).id!;
+          parents.push(['venue', venue], ['job_role', role]);
+          fixed = { ...fixed, venue_id: venue, job_role_id: role };
+        }
+        await minimalRow(table, org, fixed);
+        expect(await count(table, org)).toBe(1);
+        // The path is real: every parent is itself deleted by the organisation delete (its organisation key cascades), and
+        // the rate table's key to it cascades too.
+        const cascades = (
+          await admin.query(
+            `SELECT p.confrelid::regclass::text AS parent,
+                    p.confdeltype AS child_action,
+                    (SELECT o.confdeltype FROM pg_catalog.pg_constraint o
+                      WHERE o.conrelid = p.confrelid AND o.contype = 'f' AND o.confrelid = 'core.organisation'::regclass) AS parent_action
+               FROM pg_catalog.pg_constraint p
+              WHERE p.conrelid = $1::regclass AND p.contype = 'f' AND p.confdeltype = 'c'`,
+            [`core.${table}`],
+          )
+        ).rows as Array<{ parent: string; child_action: string; parent_action: string }>;
+        for (const [parent] of parents.filter(([p]) => table !== 'venue_role_rate' || p !== 'manager_workspace')) {
+          expect(cascades).toContainEqual({ parent: `core.${parent}`, child_action: 'c', parent_action: 'c' });
+        }
+        await removePrivilegeWalls();
+        await admin.query('SAVEPOINT b015f');
+        await expect(refusalOf(admin.query(`DELETE FROM core.organisation WHERE id = $1`, [org]))).resolves.toEqual({
+          code: restrictRefused,
+          constraint: `${table}_organisation_id_fkey`,
+        });
+        await admin.query('ROLLBACK TO SAVEPOINT b015f');
+        expect(await count(table, org)).toBe(1);
+        for (const [parent, id] of parents) expect([parent, await exists(parent, id)]).toEqual([parent, true]);
+        // Control: the second-level key does reach the row. Deleting the parent alone (no organisation delete) removes it.
+        const [parent, id] = parents[parents.length - 1]!;
+        await admin.query(`DELETE FROM core.${parent} WHERE id = $1`, [id]);
+        expect(await count(table, org)).toBe(0);
+      } finally {
+        await admin.query('ROLLBACK');
+      }
+    },
+  );
+
+  /**
+   * THREAT-MODEL R4 (security review L1): a foreign-key action covers a row DELETE only. TRUNCATE … CASCADE ignores it,
+   * and session_replication_role = replica switches the RI triggers off. Both stay superuser-only, so they are pinned as
+   * refused for the runtime login itself (crewflow_owner in CI; it holds TRUNCATE on core.organisation through
+   * rab_secure_owner, and is stopped by the audit_log wall and the FK references instead).
+   */
+  it('the runtime login cannot bypass the keys: TRUNCATE core.organisation (plain or CASCADE) and replica mode are refused (each attempt rolled back)', async () => {
+    const app = new Client({ connectionString: integrationTestDatabase().appUrl });
+    await app.connect();
+    try {
+      const attempt = async (sql: string) => {
+        await app.query('BEGIN');
+        try {
+          return await failureOf(app.query(sql));
+        } finally {
+          await app.query('ROLLBACK');
+        }
+      };
+      // Plain: referenced by foreign keys (0A000), or no TRUNCATE privilege at all (42501).
+      expect(['0A000', '42501']).toContain((await attempt('TRUNCATE core.organisation')).code);
+      const cascade = await attempt('TRUNCATE core.organisation CASCADE');
+      expect(cascade.code).toBe('42501');
+      expect(cascade.message).toMatch(/permission denied for table (organisation|audit_log)\b/);
+      const replica = await attempt('SET LOCAL session_replication_role = replica');
+      expect(replica.code).toBe('42501');
+      expect(replica.message).toMatch(/session_replication_role/);
+    } finally {
+      await app.end().catch(() => undefined);
+    }
+  });
+
+  it('the runtime login, as itself, has the authority only if it is crewflow_owner (the owner-login migration identity, owner decision 2026-11-04)', async () => {
+    const app = new Client({ connectionString: integrationTestDatabase().appUrl });
+    await app.connect();
+    try {
+      expect((await app.query(AUTHORITY_SQL)).rows[0].ok).toBe(integrationTestDatabase().app.login === 'crewflow_owner');
+    } finally {
+      await app.end().catch(() => undefined);
     }
   });
 
@@ -345,6 +473,21 @@ describeIfDb('BUG-015 follow-ups (H110): pay-rate, shift-record and worker_event
       await expect(make().up(denied as never)).rejects.toThrow(/must run as crewflow/);
       await expect(make().down(denied as never)).rejects.toThrow(/must run as crewflow/);
       expect(sent).toHaveLength(2);
+    });
+
+    it('on the real catalogue the request role crewflow_app has no authority: up() and down() throw after the one authority read, before any DDL (rolled back)', async () => {
+      const sent: string[] = [];
+      await admin.query('BEGIN');
+      try {
+        await admin.query('SET LOCAL ROLE crewflow_app');
+        expect((await admin.query(AUTHORITY_SQL)).rows[0].ok).toBe(false);
+        await expect(make().up(runner(sent, true) as never)).rejects.toThrow(/must run as crewflow/);
+        await expect(make().down(runner(sent, true) as never)).rejects.toThrow(/must run as crewflow/);
+        expect(sent).toEqual([AUTHORITY_SQL, AUTHORITY_SQL]);
+      } finally {
+        await admin.query('ROLLBACK');
+      }
+      expect((await state(keys)).every((r) => r.action === 'r' && r.validated)).toBe(true);
     });
   });
 });
