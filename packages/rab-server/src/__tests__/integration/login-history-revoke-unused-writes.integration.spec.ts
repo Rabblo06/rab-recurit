@@ -8,7 +8,7 @@ import {
   LOGIN_HISTORY_REVOKE_CHECK_SQL,
   LoginHistoryRevokeFacts,
   loginHistoryRevokeProblems,
-} from '../../database/typeorm/core/migrations/1786724750000-LoginHistoryRevokeUnusedWrites';
+} from '../../database/typeorm/core/login-history-revoke-sql';
 import { SeededWorkspace, seedWorkspace, sqlstateOf } from './helpers/workspace-fixtures';
 
 /**
