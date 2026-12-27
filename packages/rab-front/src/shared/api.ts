@@ -63,7 +63,7 @@ api.interceptors.request.use((config) => {
 // Query error) instead of a redirect to /login.
 // Wave 4 lane MFA: the second-factor challenge and the login-handoff exchange are pre-session steps too (a 401 there means
 // "that code/link didn't work", never "refresh the session").
-const UNAUTHENTICATED_AUTH_ROUTES = ['/auth/login', '/auth/mfa/challenge', '/auth/login-handoff/exchange', '/auth/login-handoff/peek', '/auth/refresh', '/auth/forgot-password', '/auth/reset-password', '/auth/activate-account', '/invitations/resolve', '/invitations/accept', '/email-change/confirm'];
+const UNAUTHENTICATED_AUTH_ROUTES = ['/auth/login', '/auth/mfa/challenge', '/auth/login-handoff/exchange', '/auth/refresh', '/auth/forgot-password', '/auth/reset-password', '/auth/activate-account', '/invitations/resolve', '/invitations/accept', '/email-change/confirm'];
 function isUnauthenticatedAuthRoute(url: string | undefined): boolean {
   return !!url && UNAUTHENTICATED_AUTH_ROUTES.some((route) => url.includes(route));
 }

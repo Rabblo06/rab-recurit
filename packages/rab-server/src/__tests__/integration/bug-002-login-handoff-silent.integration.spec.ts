@@ -174,12 +174,50 @@ describeIfDb('BUG-002 — silent login hand-over, no peek (integration, real fun
     expect(await victimSessions()).toBe(before);
   });
 
+  it('LD-3 accepted residual, SAME organisation (pinned so it cannot widen silently): a colleague\'s link works on the SHARED workspace host, ends the victim\'s own session there, and the browser continues as the colleague', async () => {
+    const [{ id: workspaceId }] = (await owner.query(`SELECT id FROM core.manager_workspace WHERE subdomain::text = $1`, [labelA])) as Array<{ id: string }>;
+    const colleague = await factory.createWorkspaceCoManager({ id: a.organisationId }, { workspaceId }, { permissions: 'production', label: 'ldpa2' });
+    const latestSessionOf = async (userId: string) =>
+      (await owner.query(`SELECT id FROM core.user_session WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1`, [userId]))[0].id as string;
+    const meOnA = (cookie: string) => http().get('/rest/v1/auth/me').set('Host', `${labelA}.rab.test`).set('Cookie', cookie);
+
+    // The victim already works on the shared workspace host.
+    const victimCookie = sessionCookie(await onHost('exchange', labelA, { token: await mint(a) }))!;
+    const victimSessionId = await latestSessionOf(a.userId);
+    const victimMe = await meOnA(victimCookie);
+    expect(victimMe.status).toBe(200);
+    expect(JSON.stringify(victimMe.body)).toContain(a.userId);
+
+    // The colleague's link, opened in the victim's browser on that host (the victim's cookie is presented).
+    const swap = await http()
+      .post('/rest/v1/auth/login-handoff/exchange')
+      .set('Host', `${labelA}.rab.test`)
+      .set('Origin', `http://${labelA}.rab.test`)
+      .set('Cookie', victimCookie)
+      .send({ token: await mint(colleague) });
+    expect(swap.status).toBe(200);
+    const swappedCookie = sessionCookie(swap)!;
+    expect(swappedCookie).toBeTruthy();
+
+    // The victim's own session on that host is ended ...
+    const [{ revoked_at: revokedAt }] = await owner.query(`SELECT revoked_at FROM core.user_session WHERE id = $1`, [victimSessionId]);
+    expect(revokedAt).not.toBeNull();
+    expect((await meOnA(victimCookie)).status).toBe(401);
+    // ... and the browser now acts as the colleague (actions audited to the colleague; the identity notice names them).
+    const me = await meOnA(swappedCookie);
+    expect(me.status).toBe(200);
+    expect(JSON.stringify(me.body)).toContain(colleague.userId);
+    expect(JSON.stringify(me.body)).not.toContain(a.userId);
+  });
+
   it('ABUSE: login CSRF / transport on the exchange — untrusted or missing Origin → 403, a form body is refused, a body cannot pick the audience; none of it consumes', async () => {
     const token = await mint(a);
     expect((await onHost('exchange', labelA, { token }, { origin: 'http://evil.example' })).status).toBe(403);
     expect((await onHost('exchange', labelA, { token }, { origin: null })).status).toBe(403);
     const form = await http().post('/rest/v1/auth/login-handoff/exchange').set('Host', `${labelA}.rab.test`).set('Origin', `http://${labelA}.rab.test`).type('form').send({ token });
     expect([400, 403, 415]).toContain(form.status);
+    // A body cannot pick the audience: an extra `host` field is a validation failure (forbidNonWhitelisted), not a hint.
+    expect((await onHost('exchange', labelB, { token, host: labelA })).status).toBe(400);
     expect((await handoffRow(token)).consumed_at).toBeNull();
     expect((await onHost('exchange', labelA, { token })).status).toBe(200);
   });

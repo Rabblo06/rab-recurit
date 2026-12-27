@@ -2363,21 +2363,30 @@ old session, and how a cross-host sign-in is accepted.
   front `step-up-retry.spec.ts`, `StepUpHost.spec.tsx`.
 
 ### LD-3: attacker-minted login handoff (M10-3), now an ACCEPTED RISK (BUG-002, owner L5 2026-12-19)
-- **Threat:** an attacker signs in to their own account, mints a handoff for their own workspace host and sends the
-  victim the `<attacker-host>/auth/handoff#t=…` link. The landing page swaps it, so the victim works inside the
-  attacker's workspace (login CSRF; anything the victim enters there is disclosed to the attacker).
+- **Threat:** an attacker signs in to their own account, mints a handoff for their own workspace host and gets the
+  victim's browser to `<attacker-host>/auth/handoff#t=…`. No click is needed: any page the victim visits can navigate
+  the top level there (framing is blocked by `frame-ancestors 'none'` / `X-Frame-Options: DENY`), and the landing page
+  swaps the token on load, so the victim works inside the attacker's workspace (login CSRF; anything the victim enters
+  there is disclosed to the attacker).
+  - **Same-organisation (insider) variant:** a colleague in the victim's own organisation mints a handoff for their own
+    account. Its audience is the workspace host they share with the victim, so the exchange succeeds on the victim's
+    own workspace host: it ends the victim's existing session on that host (the presented-session revoke in
+    `LoginHandoffController.exchange`), and the victim continues as the colleague, with every action audited to the
+    colleague's account and anything they enter visible to the colleague.
 - **History:** lane D (M10-3) answered this with a "Continue as j***@…?" confirmation fed by the pre-auth peek
   (`POST /rest/v1/auth/login-handoff/peek`, STABLE DEFINER `core.login_handoff_peek`). BUG-002 (login-parity L2, like
   Twenty) removes that screen and the peek route: the landing page swaps the token silently on arrival; on failure a
   toast, then the sign-in page. The function itself is dropped separately (owner L9, SQL drafted for the owner, not in
   the BUG-002 PR; until then it exists but nothing calls it).
-- **What still protects, honestly stated.** The token's 30–60 s life, single use and "created only by an authenticated
+- **What still protects, honestly stated.** The token's 10–60 s life (default 30), single use and "created only by an authenticated
   POST" do **not** stop this attack: a scripted attacker mints a fresh link the moment it is needed. The controls that
   matter are:
   - **host binding:** the token's audience is the attacker's own workspace host (registry-resolved from the request,
-    never the body). On any other host, including the victim's own workspace, it is the uniform 401 and is burned, so
-    the attacker can only pull the victim into the attacker's workspace, never sign them into anyone else's account or
-    act as the victim;
+    never the body). On any other **workspace** host it is the uniform 401 and the token is burned; on the default
+    host or an unknown host it is the same 401 before the token is consumed (it stays usable only on its own host
+    until it expires). So the attacker can only pull the victim into the attacker's own account on the attacker's own
+    workspace host, never sign them into anyone else's account or act as the victim. When attacker and victim share
+    a workspace host (same organisation), that host is the victim's own (see the insider variant above);
   - **host-only cookies:** the new session is a host-only cookie for that one workspace host; the victim's own sessions
     on other hosts are untouched (no fixation, no cross-host overwrite);
   - **visible identity:** after every hand-over a persistent identity notice says "Signed in as <full address>" of the
@@ -2390,13 +2399,16 @@ old session, and how a cross-host sign-in is accepted.
               step before the session exists; the pre-auth peek route is removed (its function is dropped by L9).
   Reason:     the owner chose Twenty's one-step hand-over (L2) over an extra click; the confirmation screen also needed
               a pre-auth read of account data (the peek), which goes with it.
-  Risk:       login CSRF. An attacker mints a hand-over for their own account on their own workspace host and sends the
-              victim the link; a victim who does not read the identity notice works in the attacker's workspace for
-              that session, and anything they enter there is visible to the attacker. The attacker never gets the
-              victim's session, never signs the victim into anyone else's account, and cannot act as the victim.
-  Mitigation: audience binding to the attacker's own host (on any other host: the uniform 401, token burned);
-              host-only session cookies (the victim's sessions on other hosts untouched); single use and a 30-60 s
-              life; trusted-Origin, JSON-only exchange; per-IP fail-closed limiter; the hand-over dies with its source
+  Risk:       login CSRF. An attacker mints a hand-over for their own account on their own workspace host and gets the
+              victim's browser to the link. No click is needed: any page can navigate the victim's top level to it,
+              and the swap runs on load. A victim who does not read the identity notice works as the attacker for
+              that session, and anything they enter there is visible to the attacker. Same organisation: a
+              colleague's link works on the shared workspace host; it ends the victim's own session there, and the
+              victim continues as the colleague, with every action audited to the colleague. The attacker never gets
+              the victim's session, never signs the victim into anyone else's account, and cannot act as the victim.
+  Mitigation: audience binding to the attacker's own host (on another workspace host: the uniform 401, token
+              burned; on the default or an unknown host: the same 401 before consume); host-only session cookies
+              (the victim's sessions on other hosts untouched); single use and a 10-60 s life (default 30); trusted-Origin, JSON-only exchange; per-IP fail-closed limiter; the hand-over dies with its source
               session; a persistent "Signed in as <full address>" notice after every hand-over (owner L5) and Log out
               in the account menu.
   Reversal:   restore the confirmation step: re-create core.login_handoff_peek (the L9 migration's down() carries the
@@ -2407,7 +2419,8 @@ old session, and how a cross-host sign-in is accepted.
 - **Tests:** `bug-002-login-handoff-silent.integration.spec.ts` (peek route 404 and reads nothing; used / expired /
   garbage / unknown / another organisation's token = the same 401 with no cookie, the foreign token burned; the
   attacker-minted link signs in only the attacker's own account on the attacker's host and writes nothing for the
-  victim; untrusted / missing Origin and form bodies refused without consuming; the exchange is throttled and
+  victim; the same-organisation variant pinned as today's accepted behaviour: a colleague's link on the shared host
+  returns 200, revokes the victim's presented session and `/auth/me` is the colleague; untrusted / missing Origin and form bodies refused without consuming; the exchange is throttled and
   rate-limit-required; the step-up grant carry-over), `login-handoff-wave4.integration.spec.ts` (unchanged abuse cases),
   front `LoginHandoffLanding.spec.tsx` (silent single swap, no peek, the identity notice, toast + sign-in on every
   failure, never retried).
@@ -16337,7 +16350,8 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   `packages/rab-server/src/engine/core-modules/auth/login-handoff/` (the pre-auth `POST /auth/login-handoff/peek` route
   and `LoginHandoffService.peek` are removed; `create` and `exchange` are unchanged).
 - **Threat and accepted risk:** see LD-3 (rewritten as an accepted risk, owner L5; the §5.8 SECURITY TRADE-OFF block there was accepted by the owner, H122, 2026-12-27 22:40 UTC).
-- **Not changed:** the exchange's controls (audience = registry-resolved host, single use even on failure, ≤ 60 s,
+- **Not changed:** the exchange's controls (audience = registry-resolved host, single use and burned even on a failed
+  check once presented on a workspace host, ≤ 60 s,
   trusted Origin + JSON, per-IP fail-closed limiter, uniform 401, new session with no fixation, source session revoked),
   every production gate (the three switches stay forbidden or off in production; the L1b gate change is drafted for the
   owner in the PR, not built), and the database (`core.login_handoff_peek` still exists until the separate L9 migration).
