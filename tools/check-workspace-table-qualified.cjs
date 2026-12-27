@@ -76,16 +76,13 @@ const BUSINESS_SCHEMA_BINDERS = Object.freeze([
   'packages/rab-server/src/modules/manager/services/organisation-onboarding.service.ts',
 ]);
 /**
- * The binders that set search_path themselves (§2.3) — each also records the schema for businessTables(manager) and honours
- * the trap. Adding a file here is a reviewed change: it must take the schema only from the registry or the constant 'core'.
+ * The files that may run set_config('search_path' … / SET search_path. Recruit §8 (S8-4): no BUSINESS binder is listed any
+ * more — the tenant context, the workspace execution context, user deletion, organisation onboarding, the AI demo seed and
+ * the Worker's invite clean-up name every table with its schema (businessTables(manager), BUSINESS_SCHEMA_BINDERS above)
+ * and never set search_path, like Twenty. Only the pins below remain: each sets a CONSTANT path (pg_catalog first) for its
+ * own session or transaction, or restores a caller's. Adding a file here is a reviewed change.
  */
 const SEARCH_PATH_BINDERS = Object.freeze([
-  'packages/rab-server/src/engine/core-modules/tenant/tenant-context.service.ts',
-  'packages/rab-server/src/engine/core-modules/tenant/workspace-execution-context.ts',
-  'packages/rab-server/src/engine/core-modules/user-deletion/user-deletion.service.ts',
-  'packages/rab-server/src/command/seed-ai-demo.command.ts',
-  'packages/rab-worker/src/queues/rab-maintenance/account-invite-cleanup.job.ts',
-  'packages/rab-server/src/modules/manager/services/organisation-onboarding.service.ts',
   // Not business-table binders: the upgrade command runner pins search_path to pg_catalog for a command and restores it;
   // the operator-run owner bootstrap pins its own session to pg_catalog, pg_temp.
   'packages/rab-server/src/engine/core-modules/upgrade/workspace-command-runner.ts',

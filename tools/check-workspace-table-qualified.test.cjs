@@ -181,11 +181,26 @@ test('recruit §8 S8-1: flags an extension type or function written without a sc
   assert.deepEqual(rules("const h = createHash('sha256').update(hmac(salted, 'Client Key')).digest();"), []); // TypeScript, not SQL text
 });
 
-test('the binders may switch search_path; DDL that pins a function\'s own search_path is not a switch', () => {
-  const binder = 'packages/rab-server/src/engine/core-modules/tenant/tenant-context.service.ts';
+test('the listed pins may switch search_path; DDL that pins a function\'s own search_path is not a switch', () => {
+  const binder = 'packages/rab-server/src/engine/core-modules/upgrade/workspace-command-runner.ts';
   assert.ok(check.SEARCH_PATH_BINDERS.includes(binder));
   assert.deepEqual(rules("m.query(`SELECT set_config('search_path', $1, true)`, [s]);", binder), []);
   assert.deepEqual(rules("const ddl = `CREATE FUNCTION core.f() RETURNS int LANGUAGE sql\n  SET search_path = pg_catalog, pg_temp\n  AS 'SELECT 1'`;"), []);
+});
+
+test('recruit §8 S8-4: no business binder may set search_path any more', () => {
+  for (const rel of [
+    'packages/rab-server/src/engine/core-modules/tenant/tenant-context.service.ts',
+    'packages/rab-server/src/engine/core-modules/tenant/workspace-execution-context.ts',
+    'packages/rab-server/src/engine/core-modules/user-deletion/user-deletion.service.ts',
+    'packages/rab-server/src/command/seed-ai-demo.command.ts',
+    'packages/rab-worker/src/queues/rab-maintenance/account-invite-cleanup.job.ts',
+    'packages/rab-server/src/modules/manager/services/organisation-onboarding.service.ts',
+  ]) {
+    assert.ok(!check.SEARCH_PATH_BINDERS.includes(rel), rel);
+    assert.ok(check.BUSINESS_SCHEMA_BINDERS.includes(rel), rel); // still a businessTables binder
+    assert.deepEqual(rules("m.query(`SELECT set_config('search_path', $1, true)`, [s]);", rel), ['search-path-switch']);
+  }
 });
 
 test('flags global entity access on a workspace entity, not on a core entity or a bound manager call', () => {

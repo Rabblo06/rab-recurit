@@ -1,4 +1,4 @@
-import { runtimeSearchPathPinned, RUNTIME_SEARCH_PATH_MODE } from '../runtime-search-path';
+import { runtimeSearchPathPinned, RUNTIME_SEARCH_PATH_MODE, SearchPathTrapRefused } from '../runtime-search-path';
 
 /**
  * Recruit §8 S8-2: which runtime sessions open with `-c search_path=pg_catalog,pg_temp` (create-pg-pool's
@@ -16,7 +16,12 @@ describe('runtimeSearchPathPinned (recruit §8, S8-2)', () => {
     expect(runtimeSearchPathPinned({}, 'server-default')).toBe(false);
     expect(runtimeSearchPathPinned({ NODE_ENV: 'production' }, 'server-default')).toBe(false);
     expect(runtimeSearchPathPinned({ CREWFLOW_TEST_SEARCH_PATH_TRAP: 'true', NODE_ENV: 'test' }, 'server-default')).toBe(true);
-    expect(runtimeSearchPathPinned({ CREWFLOW_TEST_SEARCH_PATH_TRAP: 'true', NODE_ENV: 'production' }, 'server-default')).toBe(false);
-    expect(runtimeSearchPathPinned({ CREWFLOW_TEST_SEARCH_PATH_TRAP: '1', NODE_ENV: 'test' }, 'server-default')).toBe(false);
+  });
+
+  it('S8-4: a mis-set trap is refused (throws) in both modes, never ignored', () => {
+    for (const mode of ['pinned', 'server-default'] as const) {
+      expect(() => runtimeSearchPathPinned({ CREWFLOW_TEST_SEARCH_PATH_TRAP: 'true', NODE_ENV: 'production' }, mode)).toThrow(SearchPathTrapRefused);
+      expect(() => runtimeSearchPathPinned({ CREWFLOW_TEST_SEARCH_PATH_TRAP: '1', NODE_ENV: 'test' }, mode)).toThrow(SearchPathTrapRefused);
+    }
   });
 });

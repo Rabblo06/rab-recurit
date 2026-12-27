@@ -5,7 +5,6 @@ import {
   bindBusinessSchema,
   boundBusinessSchema,
   BusinessTablesError,
-  businessSearchPath,
   businessTables,
   peekBusinessSchema,
   restoreBusinessSchema,
@@ -309,14 +308,11 @@ describe('the binders bind it (and nothing leaks across transactions)', () => {
 });
 
 describe('the test-only search_path trap', () => {
-  it('is off unless set; with NODE_ENV=test the remaining binders set search_path to \'\' while businessTables keeps the real schema', async () => {
+  it('is off unless set; with the trap on, no binder sets search_path while businessTables keeps the real schema (recruit §8)', async () => {
     expect(searchPathTrapEnabled({ NODE_ENV: 'test' })).toBe(false);
-    expect(businessSearchPath(SCHEMA, { NODE_ENV: 'test' })).toBe(SCHEMA);
-    expect(businessSearchPath('core', { NODE_ENV: 'production' })).toBe('core');
 
     process.env[SEARCH_PATH_TRAP_VAR] = 'true'; // jest runs with NODE_ENV=test
-    expect(businessSearchPath(SCHEMA)).toBe('');
-    expect(businessSearchPath('core')).toBe('');
+    expect(searchPathTrapEnabled()).toBe(true);
 
     const managers: Array<ReturnType<typeof liveManager>> = [];
     const on = new TenantContextService(dataSourceOf(managers), resolverFor(SCHEMA));
@@ -338,12 +334,6 @@ describe('the test-only search_path trap', () => {
     expect(() => searchPathTrapEnabled({ [SEARCH_PATH_TRAP_VAR]: 'true', NODE_ENV: 'production' })).toThrow(SearchPathTrapRefused);
     expect(() => searchPathTrapEnabled({ [SEARCH_PATH_TRAP_VAR]: 'true' })).toThrow(SearchPathTrapRefused);
     expect(() => searchPathTrapEnabled({ [SEARCH_PATH_TRAP_VAR]: '1', NODE_ENV: 'test' })).toThrow(SearchPathTrapRefused);
-    expect(() => businessSearchPath('core', { [SEARCH_PATH_TRAP_VAR]: 'yes', NODE_ENV: 'test' })).toThrow(SearchPathTrapRefused);
-  });
-
-  it('businessSearchPath refuses a value that is not core or a canonical workspace schema (a list, public, a quoted name)', () => {
-    for (const bad of ['public', `${SCHEMA}, core`, `"${SCHEMA}"`, '', 'workspace_abc']) {
-      expect(() => businessSearchPath(bad, { NODE_ENV: 'test' })).toThrow(BusinessTablesError);
-    }
+    expect(() => searchPathTrapEnabled({ [SEARCH_PATH_TRAP_VAR]: 'yes', NODE_ENV: 'test' })).toThrow(SearchPathTrapRefused);
   });
 });
