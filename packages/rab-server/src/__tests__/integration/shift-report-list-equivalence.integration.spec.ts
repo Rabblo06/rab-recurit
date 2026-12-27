@@ -340,7 +340,8 @@ describeIfDb('shift-report list: page-first statement returns exactly what the o
     try {
       // The same UPDATE the correction path runs (attendance.service.ts: a correction clears the seat's review).
       await sql(`UPDATE ${seatTable} SET attendance_reviewed_at = NULL, attendance_reviewed_by = NULL WHERE id = $1`, [seat!.id]);
-      const row = (await listAll(manager, 'history')).find((r) => r.shiftId === allReviewedShift);
+      // Either bucket: a report delivered under five hours ago is still in Reports (current), not yet History.
+      const row = [...(await listAll(manager, 'current')), ...(await listAll(manager, 'history'))].find((r) => r.shiftId === allReviewedShift);
       expect(row).toMatchObject({ allStaffReviewed: false, reviewsRemaining: 1 });
       const detail = await app.get(ShiftReportService).getReport(ctxOf(manager), allReviewedShift);
       expect(detail).toMatchObject({ allStaffReviewed: false, reviewsRemaining: 1 });
