@@ -9,6 +9,7 @@ import AddressInput from '../../shared/components/AddressInput';
 import StaffSelect from '../../shared/components/StaffSelect';
 import { getApiErrorMessage, normalizeApiError } from '../../shared/lib/apiError';
 import { notifyApiError } from '../../shared/lib/mutationFeedback';
+import { updateRecordInCache } from '../../shared/lib/query/normalized-cache';
 
 interface Venue {
   id: string;
@@ -191,7 +192,15 @@ export default function CreateVenueDrawer() {
       return { data: res.data, photo };
     },
     onSuccess: ({ data, photo }, variables) => {
-      qc.invalidateQueries({ queryKey: ['venues'] });
+      if (editId) {
+        // §4 normalised update: the saved venue shows at once in every cached venue list and picker, without refetching
+        // them (shared/lib/query/normalized-cache.ts). A photo change made after the PATCH is reflected too.
+        const photoFileId = photo.outcome === 'uploaded' || photo.outcome === 'removed' ? photo.fileId ?? null : data.photoFileId;
+        updateRecordInCache(qc, 'venue', { ...data, photoFileId });
+      } else {
+        // A new venue: which list pages it belongs on is the server's decision (filters, sort, paging).
+        qc.invalidateQueries({ queryKey: ['venues'] });
+      }
       if (photo.outcome === 'uploaded' || photo.outcome === 'removed') resetPhoto(photo.fileId ?? null);
       else if (photo.outcome === 'none') resetPhoto(data.photoFileId ?? photoFileId);
       // Pay Details needs a real venueId to attach rates to — once a brand
