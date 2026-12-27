@@ -16296,7 +16296,7 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   - `lane-d-mobile-mfa.integration.spec.ts`: an enforced manager's mobile enrol challenge now needs the token, and a
     build without it gets `CLIENT_UPDATE_REQUIRED` and no session.
 
-## 2026-12-27 — Staff app polls honour a 503's Retry-After as a floor under the backoff (B1, Phase B, owner Q3; DRAFT)
+## 2026-12-27 — Staff app polls honour a 503's Retry-After as a floor under the backoff (B1, Phase B, owner Q3 approved 2026-12-27 22:40)
 
 - **Surface:** `packages/rab-mobile/lib/core/api/api_client.dart` (a 503 response, or a 503 refresh, now carries its
   parsed `Retry-After` on `ApiException.retryAfter`; nothing else changes), `lib/core/polling/poll_scheduler.dart`.
