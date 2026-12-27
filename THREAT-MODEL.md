@@ -16339,12 +16339,16 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
     - `STEP_UP_MFA_INVALID` → "That code didn't work…" under the code;
     - `STEP_UP_MFA_REQUIRED` → "Enter the 6-digit code…";
     - an older server's `STEP_UP_REQUIRED` or plain 403 → "For your security, sign out and sign back in, then try again."
-    - None of them points at a password.
+    - 429 `MFA_RATE_LIMITED` → the client's own wait message; 409 `MFA_NOT_ENABLED` → the server's message;
+    - None of them points at a password, and none opens a codes screen.
+  - *The reply is lost after the server may have replaced the codes (B1 review L-1, pre-existing):* no response (lost connection, TLS, this client's timeout), a gateway 502/504, or a 2xx whose list is empty once non-strings are dropped (review I-3) now throws `RecoveryCodesOutcomeUnknown`, and the screen says "We couldn't confirm this. Your previous recovery codes may no longer work. Get new codes again now." Nothing is re-sent automatically; closing re-reads the real status.
 - **Tests:**
   - `test/account_security_test.dart`:
     - a password account and an SSO account: no password field, no recovery option, no web-only message, only `{code}` sent;
     - a wrong code under the code, then Cancel changes nothing;
     - an older server's `STEP_UP_REQUIRED` and plain 403 say to sign in again, never "wrong password";
     - `STEP_UP_MFA_REQUIRED` asks for the code;
+    - every refusal asserts that no codes screen opens; 429 `MFA_RATE_LIMITED` and 409 `MFA_NOT_ENABLED` are covered;
+    - a dropped connection, a gateway 504 and a 2xx with no string codes show the "may no longer work" text, open no codes screen and send exactly one request;
     - the new-codes flow sends `{code}` only.
   - The four `regenerate` goldens are regenerated: no password field, no recovery link, new body copy.

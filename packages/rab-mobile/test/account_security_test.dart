@@ -1288,6 +1288,7 @@ void main() {
             await generate(tester, '111111');
             expect(text(TwoFactorFailure.wrongCode), findsOneWidget);
             expect(text(TwoFactorFailure.wrongPassword), findsNothing);
+            expect(text('Save your new recovery codes'), findsNothing);
             await tester.tap(text('Cancel'));
             await settleFrames(tester);
             expect(text('8 of 10 left'), findsOneWidget);
@@ -1308,6 +1309,7 @@ void main() {
               await generate(tester, '482913');
               expect(text(TwoFactorFailure.signInAgain), findsOneWidget);
               expect(text(TwoFactorFailure.wrongPassword), findsNothing);
+              expect(text('Save your new recovery codes'), findsNothing);
             },
           );
         }
@@ -1322,7 +1324,73 @@ void main() {
           );
           await generate(tester, '482913');
           expect(text(TwoFactorFailure.codeNeeded), findsOneWidget);
+          expect(text('Save your new recovery codes'), findsNothing);
         });
+
+        testWidgets(
+          '429 MFA_RATE_LIMITED: the wait is shown and no codes screen opens',
+          (tester) async {
+            final log = await openRegenerate(
+              tester,
+              (_) => jsonResponse({
+                'code': 'MFA_RATE_LIMITED',
+                'message': 'x',
+              }, 429),
+            );
+            await generate(tester, '482913');
+            expect(log, hasLength(1));
+            expect(
+              text('Too many requests. Please try again in 1 minute.'),
+              findsOneWidget,
+            );
+            expect(text('Save your new recovery codes'), findsNothing);
+          },
+        );
+
+        testWidgets(
+          '409 MFA_NOT_ENABLED: the server says why and no codes screen opens',
+          (tester) async {
+            await openRegenerate(
+              tester,
+              (_) => jsonResponse({
+                'code': 'MFA_NOT_ENABLED',
+                'message': 'Two-factor authentication is not turned on.',
+              }, 409),
+            );
+            await generate(tester, '482913');
+            expect(
+              text('Two-factor authentication is not turned on.'),
+              findsOneWidget,
+            );
+            expect(text('Save your new recovery codes'), findsNothing);
+          },
+        );
+
+        for (final lost
+            in <String, http.Response Function(Map<String, dynamic>)>{
+              'the connection drops': (_) =>
+                  throw http.ClientException('connection closed'),
+              'a gateway 504': (_) => http.Response('gateway timeout', 504),
+              'a 2xx whose list is empty once non-strings are dropped': (_) =>
+                  jsonResponse({
+                    'recoveryCodes': [1, null, false],
+                  }, 200),
+            }.entries) {
+          testWidgets(
+            'no usable answer (${lost.key}): says the old codes may no longer work, opens no codes screen, sends once (review L-1)',
+            (tester) async {
+              final log = await openRegenerate(tester, lost.value);
+              await generate(tester, '482913');
+              expect(
+                text(TwoFactorFailure.recoveryCodesUncertain),
+                findsOneWidget,
+              );
+              expect(text('Save your new recovery codes'), findsNothing);
+              await tester.pump(const Duration(seconds: 5));
+              expect(log, hasLength(1), reason: 'never re-sent automatically');
+            },
+          );
+        }
       },
     );
 
