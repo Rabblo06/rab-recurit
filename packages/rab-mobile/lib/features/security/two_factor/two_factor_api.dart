@@ -86,15 +86,11 @@ class TwoFactorApi {
     await _api.post('/auth/mfa/enrolment/confirm', body: {'code': code}),
   );
 
-  Future<List<String>> regenerateRecoveryCodes({
-    String? currentPassword,
-    required String code,
-  }) async => _codes(
-    await _api.post(
-      '/auth/mfa/recovery-codes',
-      body: {'currentPassword': ?currentPassword, 'code': code},
-    ),
-  );
+  /// Owner rules R.2: [code] is a current authenticator code, and nothing
+  /// else is sent. 403 `STEP_UP_MFA_REQUIRED` / `STEP_UP_MFA_INVALID`, 409
+  /// `MFA_NOT_ENABLED`, 429 `MFA_RATE_LIMITED` (tw-be's contract).
+  Future<List<String>> regenerateRecoveryCodes({required String code}) async =>
+      _codes(await _api.post('/auth/mfa/recovery-codes', body: {'code': code}));
 
   /// [code] is a current TOTP or one recovery code. Owner rules R.1 (26 Dec
   /// 21:00): turning off your own two-factor signs you out on all devices.
@@ -154,9 +150,36 @@ class TwoFactorFailure {
       'Your organisation requires two-factor authentication for your account, '
       'so it can’t be turned off.';
 
-  static TwoFactorFailure from(Object error, {required bool hasPassword}) {
+  /// An older server still asking a code-only action (R.2) for a sign-in
+  /// window: signing in again opens one.
+  static const signInAgain =
+      'For your security, sign out and sign back in, then try again.';
+  static const codeNeeded =
+      'Enter the 6-digit code from your authenticator app.';
+
+  /// [identity] is false for an action that takes a code only (new recovery
+  /// codes, R.2): no password is asked, so a refusal never points at one.
+  static TwoFactorFailure from(
+    Object error, {
+    required bool hasPassword,
+    bool identity = true,
+  }) {
     if (error is ApiException) {
       final code = error.code;
+      if (!identity) {
+        if (code == 'STEP_UP_REQUIRED') {
+          return const TwoFactorFailure(signInAgain);
+        }
+        if (code == 'STEP_UP_MFA_REQUIRED') {
+          return const TwoFactorFailure(
+            codeNeeded,
+            field: TwoFactorFailureField.code,
+          );
+        }
+        if (error.statusCode == 403 && code == null) {
+          return const TwoFactorFailure(signInAgain);
+        }
+      }
       switch (code) {
         case 'STEP_UP_MFA_INVALID':
         case 'MFA_CODE_INVALID':
