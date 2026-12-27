@@ -1,3 +1,4 @@
+import { clearSessionAndRedirect } from '../../../../shared/api';
 import { toast } from '../../../../shared/lib/toast';
 import {
   disableTwoFactor,
@@ -18,6 +19,13 @@ import { useFactorChangeProof } from './useFactorChangeProof';
  * "Turn off two-factor authentication?" (design state `disable`): identity + a current code or a recovery code →
  * `POST /auth/mfa/disable`. Only after the server's 204 is the page's status re-read and the dialog closed with a
  * success toast; the server ends the account's other sessions and leaves no secret or recovery code behind.
+ *
+ * Owner rules 26 Dec 21:00 (R.1): turning off your own two-factor signs you out on all devices, and the dialog warns
+ * first ("You’ll be signed out on all devices."). On the server's 200 `{ signedOut: true }` (every session of the
+ * account revoked, this one included) it leaves the app for the sign-in page at once, with no `/logout` call (the same
+ * answer already cleared the cookies). While the organisation's "Require two-factor" switch is on, the card offers no
+ * "Turn off" at all, and a stale page gets the server's 403 `MFA_REQUIRED_BY_ORGANISATION` inside this dialog. The decision is
+ * the server's answer, never the cached status: a malformed body can't keep a revoked session on screen.
  */
 export default function TurnOffDialog({
   status,
@@ -44,8 +52,15 @@ export default function TurnOffDialog({
   async function submit(): Promise<void> {
     // The status re-read runs INSIDE the guarded request: "Turn off 2FA" stays disabled ("Turning off…") until the card
     // already shows the server's answer, so it can't be pressed a second time (which would answer MFA_NOT_ENABLED).
-    const result = await proof.run(disableTwoFactor, () => onDisabled());
+    // Signed out: no status re-read (it would only 401); the whole page goes to /login.
+    const result = await proof.run(disableTwoFactor, (answer) =>
+      answer.signedOut ? undefined : onDisabled(),
+    );
     if (!result.ok) return;
+    if (result.value.signedOut) {
+      clearSessionAndRedirect();
+      return;
+    }
     toast.success('Two-factor authentication is off.');
     onClose();
   }
@@ -112,6 +127,7 @@ export default function TurnOffDialog({
       )}
       <Notice tone="warning">
         Your existing authenticator and recovery codes will stop working.
+        You’ll be signed out on all devices.
       </Notice>
     </SecurityModal>
   );
