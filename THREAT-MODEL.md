@@ -16295,3 +16295,14 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
     success row or cookie, and one audit row.
   - `lane-d-mobile-mfa.integration.spec.ts`: an enforced manager's mobile enrol challenge now needs the token, and a
     build without it gets `CLIENT_UPDATE_REQUIRED` and no session.
+
+## 2026-12-28 — Recruit §8 S8-1: extension objects named with their schema in four CLI lookups, plus a new ci-security rule `unqualified-extension` (owner H109 yes, 27 Dec 22:40; SQL-REVIEW §122 S8-1 as written; the rule counts as a GATE change, owner ruling)
+
+- **Surface:** `cache-flush`, `outbox-replay` and `shift-complete-settled` (`$1::citext` → `$1::public.citext`); `grant-platform-admin` (candidate lookup `u.email OPERATOR(public.=) $1::public.citext`, and `o.slug` likewise); `tools/check-workspace-table-qualified.cjs` rule `unqualified-extension`.
+- **Actor → action → consequence considered:**
+  - *An operator runs a CLI command after §8 pins the runtime search_path to `pg_catalog, pg_temp` (option P):* without the change, the cast fails with 42704 and the command's `.catch(() => [])` turns it into a silent "actor not found". The bare `=` on citext would silently become a case-sensitive `text = text`, so `grant-platform-admin --email Owner@…` would miss `owner@…`. With the change, the behaviour is identical today and under P.
+  - *`grant-platform-admin` matching the wrong account:* the match is still the citext equality the column has today, case-insensitive and exact. No pattern matching, no new candidate. The `--org` slug narrows it as before.
+  - *A future change writes an extension type or function without a schema:* the new rule fails ci-security on any `::citext`, `AS citext`, unaccent, pg_trgm or pgcrypto call without a schema, in every scanned runtime file, binders included. The baseline is empty, and the tree has 0 sites.
+- **CI / gate note (owner H109):** the rule runs inside the existing required **ci-security gate** step "workspace-table-qualified" (`ci-security.yaml:199-204`, unchanged). It only makes that check stricter (more findings, never fewer), and no workflow file changes. Because it changes what a required gate enforces, it gets its own separate review before this PR goes ready.
+- **SQL:** the 4 statements of SQL-REVIEW §122 S8-1, verbatim. No migration, function, policy, grant or role.
+- **Tests:** `cli-owner-login-force-rls.integration.spec.ts` (an upper-cased `--email` and `--org` still match); `tools/check-workspace-table-qualified.test.cjs` (17/17, including the new rule's positive and negative cases).
