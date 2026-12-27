@@ -449,8 +449,55 @@ final class TwoFactorFlowTests: XCTestCase {
         let second = TwoFactorProofModel(action: .regenerate, api: api, hasPassword: true)
         second.code = "123456"
         await second.submit()
-        XCTAssertEqual(second.error, TwoFactorErrorText.uncertain)
+        XCTAssertEqual(second.error, TwoFactorErrorText.recoveryCodesUncertain)
         XCTAssertEqual(server.requests(to: "/auth/mfa/recovery-codes").count, 2, "one call each, no automatic retry")
+    }
+
+    /// #579 review L-1: when no usable answer arrives the server may already
+    /// have replaced the codes, so the screen says the old ones may no longer
+    /// work. No codes are shown and nothing is resent.
+    func testRegenerateUncertainOutcomeSaysOldCodesMayNoLongerWork() async throws {
+        let (api, _) = try makeAPI()
+        let cases: [(String, StubResponse)] = [
+            ("connection lost", .failure(.networkConnectionLost)),
+            ("timed out", .failure(.timedOut)),
+            ("gateway 504", .json(504, #"{"message":"Gateway Timeout"}"#)),
+            ("2xx with no codes", .json(200, #"{"recoveryCodes":[]}"#)),
+        ]
+        for (name, response) in cases {
+            server.reset()
+            server.setHandler { _ in response }
+            let model = TwoFactorProofModel(action: .regenerate, api: api, hasPassword: true)
+            model.code = "123456"
+            await model.submit()
+            XCTAssertNil(model.outcome, name)
+            XCTAssertEqual(model.error, TwoFactorErrorText.recoveryCodesUncertain, name)
+            XCTAssertEqual(model.code, "", "\(name): the code is cleared")
+            XCTAssertEqual(server.requests(to: "/auth/mfa/recovery-codes").count, 1, "\(name): sent once, never resent")
+        }
+        // Turn-off keeps its own wording.
+        XCTAssertEqual(TwoFactorErrorText.message(for: APIError.offline), TwoFactorErrorText.uncertain)
+    }
+
+    func testRegenerateRateLimitedAndNotEnabledOpenNoCodes() async throws {
+        let (api, _) = try makeAPI()
+        let cases: [(StubResponse, String)] = [
+            (.json(429, #"{"statusCode":429,"code":"MFA_RATE_LIMITED","message":"x"}"#, headers: ["Retry-After": "60"]),
+             "Too many requests. Please try again in 1 minute."),
+            (.json(409, #"{"statusCode":409,"code":"MFA_NOT_ENABLED","message":"Two-factor authentication is not turned on."}"#),
+             "Two-factor authentication is not turned on."),
+        ]
+        for (response, expected) in cases {
+            server.reset()
+            server.setHandler { _ in response }
+            let model = TwoFactorProofModel(action: .regenerate, api: api, hasPassword: true)
+            model.code = "123456"
+            await model.submit()
+            XCTAssertNil(model.outcome, expected)
+            XCTAssertEqual(model.error, expected)
+            XCTAssertEqual(model.code, "", "the code is cleared")
+            XCTAssertEqual(server.requests(to: "/auth/mfa/recovery-codes").count, 1, "no automatic retry")
+        }
     }
 
     /// Owner rules R.2: new recovery codes take a current authenticator code

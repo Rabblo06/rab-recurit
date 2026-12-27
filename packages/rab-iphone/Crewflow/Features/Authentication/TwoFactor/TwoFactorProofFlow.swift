@@ -79,12 +79,19 @@ final class TwoFactorProofModel: ObservableObject {
                 finish(signedOut ? .signedOut : .turnedOff)
             case .regenerate:
                 let codes = try await api.regenerateRecoveryCodes(code: factor)
+                guard !codes.isEmpty else {
+                    // A 2xx with no codes: the old set may already be gone
+                    // (#579 review L-1). Nothing is resent.
+                    self.error = TwoFactorErrorText.recoveryCodesUncertain
+                    code = ""
+                    return
+                }
                 acknowledged = false
                 finish(.newCodes(codes))
             }
         } catch {
             guard let apiError = error as? APIError else {
-                self.error = TwoFactorErrorText.uncertain
+                self.error = action == .regenerate ? TwoFactorErrorText.recoveryCodesUncertain : TwoFactorErrorText.uncertain
                 return
             }
             if apiError.isCancellation { return }

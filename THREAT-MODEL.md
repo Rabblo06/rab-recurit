@@ -16343,8 +16343,10 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
     - `STEP_UP_MFA_INVALID` → "That code didn't work…";
     - `STEP_UP_MFA_REQUIRED` → "Enter the 6-digit code…";
     - an older server's `STEP_UP_REQUIRED` or plain 403 → "For your security, sign out and sign back in, then try again."
-    - None of them points at a password.
+    - 429 `MFA_RATE_LIMITED` → the client's own wait message; 409 `MFA_NOT_ENABLED` → the server's message;
+    - None of them points at a password, and none shows codes.
     - The code is cleared, and nothing is retried automatically.
+  - *The reply is lost after the server may have replaced the codes (B1 review L-1, pre-existing):* no response (offline, connection lost, timeout), a 5xx, a 2xx that can't be read, or a 2xx with no codes now says "We couldn't confirm this. Your previous recovery codes may no longer work. Get new codes again now." No codes are shown and nothing is resent; closing reloads the real status. Turn-off keeps its own "Check your connection" wording.
 - **Docs:** the `/auth/mfa/recovery-codes` row in `docs/API_CONTRACT_MAP.md`.
 - **Tests (XCTest, CI only):** `TwoFactorSettingsTests.swift`:
   - a code alone submits, and only `{code}` is sent;
@@ -16352,4 +16354,6 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   - a recovery code can't submit;
   - turn-off still asks for both;
   - each refusal's text, with the code cleared;
+  - 429 `MFA_RATE_LIMITED` and 409 `MFA_NOT_ENABLED`: the text, no codes, one request;
+  - uncertain outcomes (connection lost, timed out, gateway 504, a 2xx with no codes): the "may no longer work" text, no codes, the code cleared, sent once;
   - no automatic retry.

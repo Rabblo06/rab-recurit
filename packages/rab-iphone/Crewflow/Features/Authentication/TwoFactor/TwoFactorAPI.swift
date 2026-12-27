@@ -263,11 +263,18 @@ enum TwoFactorErrorText {
     /// window: signing in again opens one.
     static let signInAgain = "For your security, sign out and sign back in, then try again."
     static let codeNeeded = "Enter the 6-digit code from your authenticator app."
+    /// New recovery codes only (#579 review L-1): the server replaces the set
+    /// and then answers, so with no usable answer the old codes may be gone.
+    static let recoveryCodesUncertain = "We couldn’t confirm this. Your previous recovery codes may no longer work. Get new codes again now."
 
     /// New recovery codes (R.2) take a code only, so no refusal points at a
-    /// password or offers a recovery code.
+    /// password or offers a recovery code. No usable answer (no response, a
+    /// 5xx, or a 2xx that can't be read) may mean the set was already
+    /// replaced, so it says so (#579 review L-1).
     static func codeOnlyMessage(for error: Error) -> String {
-        guard let apiError = error as? APIError, !apiError.isUncertainOutcome else { return message(for: error) }
+        guard let apiError = error as? APIError else { return recoveryCodesUncertain }
+        if apiError.isUncertainOutcome { return recoveryCodesUncertain }
+        if case .decoding = apiError { return recoveryCodesUncertain }
         switch apiError.code {
         case "STEP_UP_MFA_INVALID", "MFA_CODE_INVALID":
             return wrongCode
