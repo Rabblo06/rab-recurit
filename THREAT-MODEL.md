@@ -16162,3 +16162,38 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **Not changed:** the verify step; challenge binding to the mobile transport; the 5-minute challenge; Profile → Security's own setup; step-up (H64 open).
 - **SQL:** none.
 - **Tests (CI only: XCTest does not run on Windows):** new `CrewflowTests/TwoFactor/SecondFactorSetupSignInTests.swift`, covering the full flow storing nothing until Done; a wrong first code; wrong step; `CLIENT_UPDATE_REQUIRED`; each malformed confirm (revoked with the token it carried); a verify without a refresh token; Back, logout and `/auth/me` failure each revoking the held session; late confirm and late verify answers after Back; the expired bearer (one refresh, a second logout, nothing stored), a refused refresh, and no refresh when the logout succeeds; the deep link on the codes; the turned-off 200 and a non-literal `"true"`; the 409 `enroll` after an issued code; a 409 that is not `enroll`, and one without a token. Plus the screen model: the first screen follows the requirement; the codes leave before the session is stored; ended and failed-finish states; the turned-off notice and its Back. Focused re-review: `/auth/me` 401, a refresh to a new pair, then 500 stores nothing; a late OLD `/auth/me` that fails after a newer sign-in leaves the newer tokens; an old session's expiry during verify still signs in; verify and confirm carry no bearer with a session stored. `SecondFactorSignInTests`: the old "cancelled and explained" test is replaced by "opens setup, stores nothing" and "unknown requirement fails closed"; `MFA_WRONG_STEP` and `MFA_ALREADY_ENABLED` map to `.ended`; the capability asserts in it, `NetworkingTests` and `TwoFactorSettingsTests` now expect `mfa-verify,mfa-enrol`.
+
+## 2026-12-27 — H87: Team member actions (change role, suspend, reinstate) no longer ask for a step-up (lane h87, PR h87-3; owner decision H87, 26 Dec 22:38; no SQL)
+
+- **Surface:** `packages/rab-server/src/modules/membership/services/members.service.ts`: `changeRole`, `suspend` and `reinstate` no longer call `StepUpReauthService.assertRecentStepUp` (`member.role.change`, `member.suspend`, `member.reinstate`).
+- **Owner decision H87:** "remove the other step-up checks like Twenty, except payroll approval and payment actions, which keep their check." The full call-site list is in plan-docs/h87-CALLSITES.md, rows 18-19.
+- **Twenty reference (behaviour only):** Twenty has exactly four step-up call sites (`user/user.resolver.ts:799`, `two-factor-authentication/two-factor-authentication.resolver.ts:333`, `two-factor-authentication/services/two-factor-authentication-recovery.service.ts:116`, `admin-panel/services/admin-panel-server-admin.service.ts:77`). Its member equivalents, `metadata-modules/role/role.resolver.ts:146` `updateWorkspaceMemberRole` and `core-modules/user/user.resolver.ts:492` `deleteUserFromWorkspace`, run their access policy only.
+- **Actor → action → consequence considered:**
+  - *A stolen but live session of a workspace owner:* it can now change a member's role, suspend or reinstate them without re-entering the password. This is the control H87 removes; see the trade-off below.
+  - *A member without `role.manage`:* still 403 (`PermissionGuard(ROLE_MANAGE)` on the route, and `assertOwnerTx` again in the service).
+  - *Another workspace's owner:* still 404. The target lookup is scoped to the caller's workspace (`loadManagedMemberTx`) and RLS binds the organisation.
+  - *Escalation through the role change:* unchanged. `MemberRolePolicyService.loadAssignableTx` still allows only this workspace's assignable custom roles.
+  - *Admin Inspect:* the step-up's own inspect refusal is gone. Writes while inspecting are still refused by `JwtAuthGuard` (`INSPECT_READ_ONLY`), by `PermissionGuard` ("unavailable while inspecting"), and by the read-only tenant transaction in PostgreSQL.
+  - *Service-direct callers (jobs, CLI):* the service-level owner and permission checks are unchanged, so layer 2 holds without the step-up.
+- **SECURITY TRADE-OFF**
+  ```
+  SECURITY TRADE-OFF
+  Decision:   Team role change / suspend / reinstate run on any live session of the workspace owner, with no recent
+              step-up (re-entered password, plus the code when enrolled).
+  Reason:     Owner decision H87 (26 Dec 2026): remove the other step-up checks like Twenty; only payroll approval and
+              payment actions keep theirs.
+  Risk:       Someone holding a stolen live owner session (cookie or token) can re-role, suspend or reinstate members
+              of that workspace without knowing the password.
+  Mitigation: The permission flag, the service owner check, the workspace-scoped lookup, RLS and the assignable-role
+              policy are unchanged. Every change is audited (member.role_changed / suspended / reinstated) and bumps the
+              member's security version. Sessions keep their idle and absolute limits. Admin Inspect stays read-only.
+  Reversal:   Restore the three assertRecentStepUp calls (the action names are still in STEP_UP_ACTIONS until tw-be prunes
+              them).
+  ```
+- **Not changed:** payroll approval / finalise / adjustment / holiday-pay step-ups (byte-for-byte); every other step-up site (separate h87 PRs or tw-be).
+- **SQL:** none.
+- **Tests:**
+  - New `__tests__/integration/h87-members-no-step-up.integration.spec.ts`: a stale session (no grant) changes the role, suspends and reinstates, each audited and with no step-up refusal.
+  - ABUSE: a member without `role.manage` gets 403 and nothing changes.
+  - ABUSE: another workspace's owner gets 404 and nothing changes.
+  - `lane-d-step-up-adoption.integration.spec.ts`: the three member rows leave the stale-session matrix, and the coverage check skips the H87 list.

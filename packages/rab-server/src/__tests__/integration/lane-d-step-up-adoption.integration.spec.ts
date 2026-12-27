@@ -37,6 +37,38 @@ const describeIfDb = RUN ? describe : describe.skip;
 const ORIGIN = 'http://localhost:5173';
 const sha256 = (v: string) => createHash('sha256').update(v).digest('hex');
 
+/**
+ * Owner H87 (2026-12-26): these actions no longer ask for a step-up, like Twenty (its only step-up sites are your own
+ * email, your own backup codes, issuing a recovery code and server-admin rights). Each lane-h87 PR removes its rows from
+ * the STALE-session matrix below; its own `h87-*-no-step-up` spec covers the new behaviour and the permission denials.
+ */
+const H87_NO_STEP_UP: readonly string[] = [
+  'platform.smtp_config.update',
+  'platform.smtp_config.test',
+  'platform.maintenance_mode.update',
+  'platform.queue_jobs.retry',
+  'platform.queue_jobs.delete',
+  'organisation.suspend',
+  'organisation.reactivate',
+  'platform.email.replay',
+  'user.sessions.revoke',
+  'organisation.ai.update',
+  'organisation.ai.model.update',
+  'organisation.ai.skill.update',
+  'organisation.ai.instructions.update',
+  'organisation.ai.agent.update',
+  'ai.proposal.approve_high_impact',
+  'role.create',
+  'role.update',
+  'role.delete',
+  'member.role.change',
+  'member.suspend',
+  'member.reinstate',
+  'user.deactivate',
+  'user.reactivate',
+  'user.password_reset',
+];
+
 describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
   jest.setTimeout(300_000);
 
@@ -115,9 +147,6 @@ describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
       { token: mgrToken, actor: manager, method: 'post', path: '/rest/v1/roles', body: { name: `R ${randomUUID().slice(0, 6)}`, assignableToMembers: true, readAllObjects: false, objects: [] }, action: 'role.create' },
       { token: mgrToken, actor: manager, method: 'put', path: `/rest/v1/roles/${someone}`, body: { name: 'X', assignableToMembers: true, readAllObjects: false, objects: [] }, action: 'role.update' },
       { token: mgrToken, actor: manager, method: 'delete', path: `/rest/v1/roles/${someone}`, action: 'role.delete' },
-      { token: mgrToken, actor: manager, method: 'patch', path: `/rest/v1/members/${someone}/role`, body: { roleId: someone }, action: 'member.role.change' },
-      { token: mgrToken, actor: manager, method: 'post', path: `/rest/v1/members/${someone}/suspend`, action: 'member.suspend' },
-      { token: mgrToken, actor: manager, method: 'post', path: `/rest/v1/members/${someone}/reinstate`, action: 'member.reinstate' },
       { token: mgrToken, actor: manager, method: 'post', path: `/rest/v1/staff/${staff.profileId}/deactivate`, action: 'user.deactivate' },
       { token: mgrToken, actor: manager, method: 'post', path: `/rest/v1/staff/${staff.profileId}/reactivate`, action: 'user.reactivate' },
       { token: mgrToken, actor: manager, method: 'post', path: `/rest/v1/staff/${staff.profileId}/reset-password`, action: 'user.password_reset' },
@@ -182,7 +211,7 @@ describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
     const covered = new Set(routes.map((r) => r.action));
     // Owner decision 5: the action-bound approval proofs (2FA required, single use) have their own denial suite
     // (payroll-approval / payroll-runs integration specs), not this password-step-up matrix.
-    for (const action of STEP_UP_ACTIONS) if (!(ACTION_BOUND_STEP_UP_ACTIONS as readonly string[]).includes(action)) expect(covered.has(action)).toBe(true);
+    for (const action of STEP_UP_ACTIONS) if (!(ACTION_BOUND_STEP_UP_ACTIONS as readonly string[]).includes(action) && !H87_NO_STEP_UP.includes(action)) expect(covered.has(action)).toBe(true);
 
     const before = {
       user: await owner.query(`SELECT status, email, security_version FROM core."user" WHERE id = ANY($1) ORDER BY id`, [[staff.userId, vm.userId, manager.userId]]),
