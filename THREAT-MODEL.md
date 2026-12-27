@@ -16162,3 +16162,28 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **Not changed:** the verify step; challenge binding to the mobile transport; the 5-minute challenge; Profile → Security's own setup; step-up (H64 open).
 - **SQL:** none.
 - **Tests (CI only: XCTest does not run on Windows):** new `CrewflowTests/TwoFactor/SecondFactorSetupSignInTests.swift`, covering the full flow storing nothing until Done; a wrong first code; wrong step; `CLIENT_UPDATE_REQUIRED`; each malformed confirm (revoked with the token it carried); a verify without a refresh token; Back, logout and `/auth/me` failure each revoking the held session; late confirm and late verify answers after Back; the expired bearer (one refresh, a second logout, nothing stored), a refused refresh, and no refresh when the logout succeeds; the deep link on the codes; the turned-off 200 and a non-literal `"true"`; the 409 `enroll` after an issued code; a 409 that is not `enroll`, and one without a token. Plus the screen model: the first screen follows the requirement; the codes leave before the session is stored; ended and failed-finish states; the turned-off notice and its Back. Focused re-review: `/auth/me` 401, a refresh to a new pair, then 500 stores nothing; a late OLD `/auth/me` that fails after a newer sign-in leaves the newer tokens; an old session's expiry during verify still signs in; verify and confirm carry no bearer with a session stored. `SecondFactorSignInTests`: the old "cancelled and explained" test is replaced by "opens setup, stores nothing" and "unknown requirement fails closed"; `MFA_WRONG_STEP` and `MFA_ALREADY_ENABLED` map to `.ended`; the capability asserts in it, `NetworkingTests` and `TwoFactorSettingsTests` now expect `mfa-verify,mfa-enrol`.
+
+## 2026-12-27 — Web: a person changes their own email, like Twenty (owner decision 27 Dec 04:15, H103; branch tw-fe/own-email-change; client only, no SQL; the server routes and the organisation setting are tw-be's, SQL with the owner)
+
+- **What:** Settings → Profile → "Email address" (`features/settings/profile/EmailChangeSection.tsx`) replaces the read-only field. "Change email" is offered only when `GET /profile` says `canChangeEmail: true`. Otherwise `emailChangeBlockedReason` (organisation setting, impersonating, more than one workspace) is shown in words. An older server that sends no flag gets the read-only field (fail closed).
+- **Twenty, read only and re-implemented (AGPL), main 1cfdd015:** `twenty-front/src/modules/settings/profile/components/EmailField.tsx` and `hooks/useUpdateEmail.ts` (an OTP dialog only when TOTP is verified; "check your inbox" after the request), and `twenty-server/.../user/user.resolver.ts` `updateUserEmail` (the signed-in user only, `assertStepUpAuthenticationIfEnabledOrThrow`).
+- **Actor → action → consequence considered:**
+  - *Someone at an unlocked session changes the sign-in email to take the account:* with two-factor on, the request needs a fresh authenticator code, typed inline (a recovery code is refused by the server and the hint says so). Even then nothing changes until a link mailed to the NEW address is opened (1 hour). The old address gets a notice when it changes (server). With two-factor off, Twenty's rule applies: no code and no password (owner H103). That is the accepted residual.
+  - *Learning whether an address has an account:* "in use" and "the same as now" get one message, "You can't use that email address." The client checks "the same as now" itself only against the person's own address.
+  - *Changing someone else's email:* there is no such screen (H103). This section only ever posts the signed-in person's own `POST /profile/email`. While impersonating, the server refuses (`IMPERSONATION_NOT_ALLOWED`) and says why on `GET /profile`.
+  - *A code reused or left in memory:* the code field is cleared after every answer (the server spends a code before it checks the address), and the request opts out of the shared "Confirm it's you" prompt (`_stepUpRetried`), so the code is asked for once, here.
+  - *Resend flooding the new inbox:* the button counts down from the server's `resendAvailableAt` and, after a 429, from its `retryAfter`. The countdown is display only; the server enforces the 1-minute cool-down and the daily limits. A resend answered 404 (nothing pending) ends the waiting state.
+  - *A stale two-factor status:* while `GET /auth/mfa` loads, the request can't be sent. A 403 `STEP_UP_MFA_REQUIRED` reveals the code field, and nothing was changed.
+- **ConfirmEmailChange:** the copy now says "You asked to make this address…" (it said "Your administrator asked…"), because the only change left is your own.
+- **SQL:** none in this PR.
+- **Tests:** `EmailChangeSection.spec.tsx`:
+  - the cache key equals `MFA_STATUS_KEY`;
+  - an older server and each blocked reason: read-only, no button, no `/auth/mfa` read;
+  - two-factor off: no code or password, the request body is `{ newEmail }`, "check your new inbox", and the email is unchanged;
+  - two-factor on: 6 digits required, letters dropped, the code is sent;
+  - status loading: can't send;
+  - `STEP_UP_MFA_REQUIRED` reveals the field; `STEP_UP_MFA_INVALID` shows under it and the field is cleared;
+  - 409 and "same as now": the uniform message;
+  - not allowed / impersonating / multiple workspaces / older server / 429 / 500: each explained;
+  - resend: the cool-down, then a send; 429 restarts the countdown; 404 ends the waiting state;
+  - a pending change survives a reload.

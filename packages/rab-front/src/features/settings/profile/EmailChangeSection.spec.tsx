@@ -1,0 +1,371 @@
+import {
+  render,
+  screen,
+  fireEvent,
+  waitFor,
+  act,
+} from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+
+import { api } from '../../../shared/api';
+import { MFA_STATUS_KEY } from '../../auth/mfa/mfaApi';
+import type { CurrentProfile } from '../../../shared/hooks/useCurrentProfile';
+import EmailChangeSection, {
+  COPY,
+  OWN_MFA_STATUS_QUERY_KEY,
+} from './EmailChangeSection';
+
+jest.mock('../../../shared/api', () => ({
+  api: { get: jest.fn(), post: jest.fn() },
+}));
+// mfaApi.ts is imported only for the key-equality assertion.
+jest.mock('../../auth/mfa/mfaApi', () => ({ MFA_STATUS_KEY: ['auth', 'mfa'] }));
+
+const mockApi = api as unknown as { get: jest.Mock; post: jest.Mock };
+
+const base: CurrentProfile = {
+  id: 'user-1',
+  email: 'me@example.test',
+  firstName: 'Mia',
+  lastName: 'Zed',
+  jobTitle: null,
+  avatarKey: null,
+};
+
+function refusal(status: number, data: Record<string, unknown>) {
+  return Object.assign(new Error('refused'), { response: { status, data } });
+}
+
+function mount(
+  profile: CurrentProfile,
+  mfaEnabled: boolean | 'pending' = false,
+) {
+  mockApi.get.mockImplementation((url: string) => {
+    if (url === '/auth/mfa')
+      return mfaEnabled === 'pending'
+        ? new Promise(() => {})
+        : Promise.resolve({ data: { enabled: mfaEnabled } });
+    return Promise.reject(new Error(`unexpected ${url}`));
+  });
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={qc}>
+      <EmailChangeSection profile={profile} />
+    </QueryClientProvider>,
+  );
+}
+
+const allowed = { ...base, canChangeEmail: true };
+const typeEmail = (value: string) =>
+  fireEvent.change(screen.getByLabelText('New email address'), {
+    target: { value },
+  });
+const send = () =>
+  fireEvent.click(
+    screen.getByRole('button', { name: 'Send verification link' }),
+  );
+
+beforeEach(() => {
+  mockApi.get.mockReset();
+  mockApi.post.mockReset();
+});
+
+describe('EmailChangeSection — a person changes their own email (owner H103, like Twenty)', () => {
+  it('shares the MFA status cache entry with SecurityPage', () => {
+    expect(OWN_MFA_STATUS_QUERY_KEY).toEqual(MFA_STATUS_KEY);
+  });
+
+  it('an older server (no canChangeEmail) shows the email read-only and offers no change', () => {
+    mount(base);
+    expect(screen.getByLabelText('Email address')).toHaveValue(
+      'me@example.test',
+    );
+    expect(screen.getByLabelText('Email address')).toBeDisabled();
+    expect(screen.queryByRole('button', { name: 'Change email' })).toBeNull();
+    expect(mockApi.get).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['ORGANISATION_SETTING', COPY.notAllowed],
+    ['IMPERSONATING', COPY.impersonating],
+    ['MULTIPLE_WORKSPACES', COPY.multipleWorkspaces],
+    [null, COPY.notAllowed],
+  ] as const)(
+    'blocked (%s): says why and offers no change',
+    (reason, message) => {
+      mount({
+        ...base,
+        canChangeEmail: false,
+        emailChangeBlockedReason: reason,
+      });
+      expect(screen.getByText(message)).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Change email' })).toBeNull();
+      expect(mockApi.get).not.toHaveBeenCalled();
+    },
+  );
+
+  it('two-factor off: no code and no password; the link is sent and the email has not changed yet', async () => {
+    mockApi.post.mockResolvedValue({
+      data: { pendingEmail: 'new@example.test', resendAvailableAt: null },
+    });
+    mount(allowed, false);
+    fireEvent.click(screen.getByRole('button', { name: 'Change email' }));
+    await waitFor(() => expect(mockApi.get).toHaveBeenCalledWith('/auth/mfa'));
+    expect(screen.queryByLabelText('Authenticator code')).toBeNull();
+    expect(screen.queryByLabelText(/password/i)).toBeNull();
+    typeEmail('new@example.test');
+    await waitFor(() =>
+      expect(
+        screen.getByRole('button', { name: 'Send verification link' }),
+      ).toBeEnabled(),
+    );
+    send();
+    await waitFor(() => expect(mockApi.post).toHaveBeenCalledTimes(1));
+    const [url, body, config] = mockApi.post.mock.calls[0];
+    expect(url).toBe('/profile/email');
+    expect(body).toEqual({ newEmail: 'new@example.test' });
+    expect(config).toEqual({ _stepUpRetried: true });
+    expect(await screen.findByText(/Check your new inbox/)).toBeInTheDocument();
+    expect(screen.getByText('new@example.test')).toBeInTheDocument();
+    expect(screen.getByText(/The link works for 1 hour/)).toBeInTheDocument();
+    expect(screen.getByLabelText('Email address')).toHaveValue(
+      'me@example.test',
+    );
+  });
+
+  it('two-factor on: a 6-digit authenticator code is required and sent with the request; letters are dropped', async () => {
+    mockApi.post.mockResolvedValue({
+      data: { pendingEmail: 'new@example.test' },
+    });
+    mount(allowed, true);
+    fireEvent.click(screen.getByRole('button', { name: 'Change email' }));
+    const codeField = await screen.findByLabelText('Authenticator code');
+    typeEmail('new@example.test');
+    send();
+    expect(await screen.findByText(COPY.codeNeeded)).toBeInTheDocument();
+    expect(mockApi.post).not.toHaveBeenCalled();
+    fireEvent.change(codeField, { target: { value: '12a34b56' } });
+    expect(codeField).toHaveValue('123456');
+    send();
+    await waitFor(() =>
+      expect(mockApi.post).toHaveBeenCalledWith(
+        '/profile/email',
+        { newEmail: 'new@example.test', code: '123456' },
+        { _stepUpRetried: true },
+      ),
+    );
+  });
+
+  it('cannot send while the two-factor status is still loading', async () => {
+    mount(allowed, 'pending');
+    fireEvent.click(screen.getByRole('button', { name: 'Change email' }));
+    typeEmail('new@example.test');
+    expect(
+      screen.getByRole('button', { name: 'Send verification link' }),
+    ).toBeDisabled();
+  });
+
+  it('a 403 STEP_UP_MFA_REQUIRED (stale status) reveals the code field; nothing changed', async () => {
+    mockApi.post.mockRejectedValueOnce(
+      refusal(403, { code: 'STEP_UP_MFA_REQUIRED' }),
+    );
+    mount(allowed, false);
+    fireEvent.click(screen.getByRole('button', { name: 'Change email' }));
+    typeEmail('new@example.test');
+    await waitFor(() =>
+      expect(
+        screen.getByRole('button', { name: 'Send verification link' }),
+      ).toBeEnabled(),
+    );
+    send();
+    expect(
+      await screen.findByLabelText('Authenticator code'),
+    ).toBeInTheDocument();
+    expect(screen.getByText(COPY.codeNeeded)).toBeInTheDocument();
+    expect(screen.queryByText(/Check your new inbox/)).toBeNull();
+  });
+
+  it('a wrong code is shown under the field and the code is cleared', async () => {
+    mockApi.post.mockRejectedValueOnce(
+      refusal(403, { code: 'STEP_UP_MFA_INVALID' }),
+    );
+    mount(allowed, true);
+    fireEvent.click(screen.getByRole('button', { name: 'Change email' }));
+    const codeField = await screen.findByLabelText('Authenticator code');
+    typeEmail('new@example.test');
+    fireEvent.change(codeField, { target: { value: '000000' } });
+    send();
+    expect(await screen.findByText(COPY.codeInvalid)).toBeInTheDocument();
+    expect(codeField).toHaveValue('');
+    expect(codeField).toHaveAttribute('aria-invalid', 'true');
+  });
+
+  it.each([
+    [
+      'in use (409 EMAIL_UNAVAILABLE)',
+      refusal(409, { code: 'EMAIL_UNAVAILABLE' }),
+    ],
+    ['any other 409', refusal(409, {})],
+  ])(
+    'an address the server refuses as %s gets the one uniform message',
+    async (_name, error) => {
+      mockApi.post.mockRejectedValueOnce(error);
+      mount(allowed, false);
+      fireEvent.click(screen.getByRole('button', { name: 'Change email' }));
+      typeEmail('taken@example.test');
+      await waitFor(() =>
+        expect(
+          screen.getByRole('button', { name: 'Send verification link' }),
+        ).toBeEnabled(),
+      );
+      send();
+      expect(await screen.findByText(COPY.unavailable)).toBeInTheDocument();
+    },
+  );
+
+  it('the current address gets the same message without a request', async () => {
+    mount(allowed, false);
+    fireEvent.click(screen.getByRole('button', { name: 'Change email' }));
+    typeEmail('ME@example.test');
+    await waitFor(() =>
+      expect(
+        screen.getByRole('button', { name: 'Send verification link' }),
+      ).toBeEnabled(),
+    );
+    send();
+    expect(await screen.findByText(COPY.unavailable)).toBeInTheDocument();
+    expect(mockApi.post).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      'EMAIL_CHANGE_NOT_ALLOWED',
+      refusal(403, { code: 'EMAIL_CHANGE_NOT_ALLOWED' }),
+      COPY.notAllowed,
+    ],
+    [
+      'IMPERSONATION_NOT_ALLOWED',
+      refusal(403, { code: 'IMPERSONATION_NOT_ALLOWED' }),
+      COPY.impersonating,
+    ],
+    [
+      'EMAIL_CHANGE_MULTIPLE_WORKSPACES',
+      refusal(409, { code: 'EMAIL_CHANGE_MULTIPLE_WORKSPACES' }),
+      COPY.multipleWorkspaces,
+    ],
+    [
+      'STEP_UP_REQUIRED (older server)',
+      refusal(403, { code: 'STEP_UP_REQUIRED' }),
+      COPY.signInAgain,
+    ],
+    [
+      '429 with retryAfter',
+      refusal(429, { code: 'RATE_LIMITED', retryAfter: 120 }),
+      'Too many attempts. Try again in 2 minutes.',
+    ],
+    ['a server error', refusal(500, {}), COPY.failed],
+  ])(
+    'a refusal %s is explained, never a silent dead end',
+    async (_name, error, message) => {
+      mockApi.post.mockRejectedValueOnce(error);
+      mount(allowed, false);
+      fireEvent.click(screen.getByRole('button', { name: 'Change email' }));
+      typeEmail('new@example.test');
+      await waitFor(() =>
+        expect(
+          screen.getByRole('button', { name: 'Send verification link' }),
+        ).toBeEnabled(),
+      );
+      send();
+      expect(await screen.findByRole('alert')).toHaveTextContent(message);
+      expect(screen.queryByText(/Check your new inbox/)).toBeNull();
+    },
+  );
+
+  describe('resend', () => {
+    afterEach(() => jest.useRealTimers());
+
+    it('waits for the cool-down, then sends a new link', async () => {
+      jest.useFakeTimers();
+      const at = new Date(Date.now() + 30_000).toISOString();
+      mockApi.post.mockResolvedValue({ data: { resendAvailableAt: null } });
+      mount({
+        ...allowed,
+        pendingEmailChange: {
+          email: 'new@example.test',
+          resendAvailableAt: at,
+          expiresAt: null,
+        },
+      });
+      const wait = await screen.findByRole('button', {
+        name: /Resend link in \d+ s/,
+      });
+      expect(wait).toBeDisabled();
+      act(() => {
+        jest.advanceTimersByTime(31_000);
+      });
+      const ready = screen.getByRole('button', { name: 'Resend link' });
+      expect(ready).toBeEnabled();
+      fireEvent.click(ready);
+      await waitFor(() =>
+        expect(mockApi.post).toHaveBeenCalledWith(
+          '/profile/email/resend',
+          undefined,
+          { _stepUpRetried: true },
+        ),
+      );
+      expect(
+        await screen.findByText('We sent a new link to new@example.test.'),
+      ).toBeInTheDocument();
+    });
+
+    it('a 429 starts the cool-down again from retryAfter', async () => {
+      mockApi.post.mockRejectedValueOnce(
+        refusal(429, { code: 'EMAIL_CHANGE_RESEND_TOO_SOON', retryAfter: 45 }),
+      );
+      mount({
+        ...allowed,
+        pendingEmailChange: {
+          email: 'new@example.test',
+          resendAvailableAt: null,
+          expiresAt: null,
+        },
+      });
+      fireEvent.click(screen.getByRole('button', { name: 'Resend link' }));
+      expect(
+        await screen.findByRole('button', { name: /Resend link in (44|45) s/ }),
+      ).toBeDisabled();
+    });
+  });
+
+  it('a resend answered 404 (nothing pending any more) ends the waiting state and says so', async () => {
+    mockApi.post.mockRejectedValueOnce(refusal(404, {}));
+    mount({
+      ...allowed,
+      pendingEmailChange: {
+        email: 'new@example.test',
+        resendAvailableAt: null,
+        expiresAt: null,
+      },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Resend link' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      COPY.noLongerPending,
+    );
+    expect(screen.queryByText(/Check your new inbox/)).toBeNull();
+  });
+
+  it('a change waiting for its link still shows after a reload', () => {
+    mount({
+      ...allowed,
+      pendingEmailChange: {
+        email: 'new@example.test',
+        resendAvailableAt: null,
+        expiresAt: null,
+      },
+    });
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'Check your new inbox. We sent a link to new@example.test.',
+    );
+  });
+});
