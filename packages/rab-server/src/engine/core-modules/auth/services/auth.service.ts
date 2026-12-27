@@ -31,7 +31,7 @@ import { LoginSecondFactorPolicyService } from './login-second-factor-policy.ser
 import { StepUpReauthService } from './step-up-reauth.service';
 import { MfaChallengeService, PendingLogin, PendingProviderLink } from './mfa-challenge.service';
 import type { WorkspaceHostContext } from '../../workspace-host/workspace-host.types';
-import { CAPABILITY_MFA_VERIFY, CLIENT_UPDATE_REQUIRED_BODY, hasClientCapability } from '../constants/client-capabilities';
+import { capabilityForSecondFactor, clientCannotFinishSecondFactor, clientUpdateRequiredBody } from '../constants/client-capabilities';
 import { deactivatePushDeviceForUser } from '../../push/push-device-deactivation';
 import { shipPreAuthLoginFailure } from '../../audit-events/audit-event-shipping';
 
@@ -420,11 +420,18 @@ export class AuthService {
       // the code screen — Flutter before lane D, the SwiftUI app today) can never finish a challenge. Instead of issuing one
       // it cannot use, answer 409 CLIENT_UPDATE_REQUIRED: no challenge, no session, no login_history success row, no token.
       // The header can only ENABLE the challenge path; omitting it never skips the factor. Web is unaffected.
-      if (requirement === 'verify' && (mobile || applicationTarget !== 'manager_web') && !hasClientCapability(meta.clientCapabilities, CAPABILITY_MFA_VERIFY)) {
+      // Admin sign-in like Twenty, PR 4a (API contract §7 C7): the same rule for `enroll`, with its own token `mfa-enrol`
+      // (a build that can type a code may have no set-up screen). `mfa-verify` alone never satisfies `enroll`, nor the
+      // reverse. Twenty has no mobile app and so no equivalent; its sign-in answers PROVISION_REQUIRED to every client
+      // (twenty-server two-factor-authentication.service.ts:86-108).
+      if (requirement !== 'none' && clientCannotFinishSecondFactor(requirement, mobile || applicationTarget !== 'manager_web', meta.clientCapabilities)) {
         await this.tenantContext.runInTenantContext(ctx, (manager) =>
-          this.auditService.record(manager, ctx, AuditAction.MFA_CLIENT_UPDATE_REQUIRED, { targetUserId: user.id, metadata: { requirement, authProvider, applicationTarget } }),
+          this.auditService.record(manager, ctx, AuditAction.MFA_CLIENT_UPDATE_REQUIRED, {
+            targetUserId: user.id,
+            metadata: { requirement, authProvider, applicationTarget, requiredCapability: capabilityForSecondFactor(requirement) },
+          }),
         );
-        throw new ConflictException(CLIENT_UPDATE_REQUIRED_BODY);
+        throw new ConflictException(clientUpdateRequiredBody(requirement));
       }
       if (requirement !== 'none') {
         const securityVersion = await this.readUserSecurityVersion(ctx, user.id);
