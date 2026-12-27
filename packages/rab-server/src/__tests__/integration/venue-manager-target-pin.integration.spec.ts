@@ -1,8 +1,7 @@
 import 'reflect-metadata';
 import { PermissionFlag, PermissionFlagType, UserStatus } from '@rab/shared';
-import { ForbiddenException, INestApplication, NotFoundException } from '@nestjs/common';
+import { INestApplication, NotFoundException } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
-import { randomUUID } from 'node:crypto';
 import { DataSource } from 'typeorm';
 
 import { AppModule } from '../../app.module';
@@ -10,7 +9,6 @@ import { AuditAction } from '../../engine/core-modules/audit/audit.service';
 import { PasswordHashingService } from '../../engine/core-modules/auth/services/password-hashing.service';
 import { AuthContext } from '../../engine/core-modules/tenant/auth-context.interface';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
-import { EmailChangeService } from '../../modules/identity/services/email-change.service';
 import { ManagerService } from '../../modules/manager/services/manager.service';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { businessTable } from './helpers/hws-fixtures';
@@ -21,8 +19,8 @@ import { integrationTestDatabaseReady } from '../../database/typeorm/core/integr
 /**
  * SF-2 review L-1 follow-up: every ManagerService method that accepts the Venue Manager route's flag
  * (`venue_manager.create`) pins the target, in the action's own transaction, to a `type: venue` profile of the caller's own
- * workspace: `update`, `setActive`, `resetPassword`, `changePendingEmail`, `changeEmail`, `getTimeline`, `listNotes`,
- * `addNote`, `listEmails`. Anything else is 404, nothing changes, and a read returns no data.
+ * workspace: `update`, `setActive`, `resetPassword`, `getTimeline`, `listNotes`, `addNote`,
+ * `listEmails` (H103 removed `changePendingEmail` and `changeEmail`: no one changes another person's email). Anything else is 404, nothing changes, and a read returns no data.
  *
  * The caller is a CEO that CAN see the Internal Manager target under RLS and holds `venue_manager.create` through a real
  * per-user grant override (plus `user.reset_password`), with a workspace: without the pin every refused call below would
@@ -47,11 +45,7 @@ describeIfDb('Venue Manager route flag pins the target in every ManagerService m
   let internalA: TestIdentity; // ACTIVE Internal Manager: the target the Venue Manager flag must never reach
   let ownVmA: TestIdentity; // ACTIVE Venue Manager in ceoA's own workspace (positive control)
   let otherVmA: TestIdentity; // ACTIVE Venue Manager in mgrA's workspace (another workspace)
-  let pendingInternalA: TestIdentity; // INVITED Internal Manager (pending-email / direct change-email target)
-  let pendingOwnVmA: TestIdentity; // INVITED Venue Manager in ceoA's own workspace (positive control)
-  let mgrB: TestIdentity; // a second Internal Manager with its own workspace (staff.edit caller, out of scope for mgrA's staff)
-  let staffOfA: TestIdentity; // ACTIVE staff member created by mgrA in mgrA's workspace
-  let emailChange: EmailChangeService;
+  let pendingInternalA: TestIdentity; // INVITED Internal Manager
 
   const ctxOf = (identity: TestIdentity): AuthContext => ({ organisationId: identity.organisationId, workspaceId: identity.workspaceId, userId: identity.userId, role: 'manager' });
 
@@ -122,7 +116,6 @@ describeIfDb('Venue Manager route flag pins the target in every ManagerService m
   }
 
   const setInvited = (identity: TestIdentity) => admin.query(`UPDATE core."user" SET status = $2 WHERE id = $1`, [identity.userId, UserStatus.INVITED]);
-  const newEmail = (label: string) => `vmpin-${label}-${randomUUID()}@example.test`;
 
   async function auditActions(targetUserId: string, actions: string[]): Promise<string[]> {
     const rows = (await admin.query(
@@ -152,14 +145,9 @@ describeIfDb('Venue Manager route flag pins the target in every ManagerService m
     otherVmA = await factory.createVenueManager(seeded.organisation, { owner: mgrA, label: 'vmpin-a-other-vm' });
     pendingInternalA = await factory.createInternalManager(seeded.organisation, { label: 'vmpin-a-pending-internal', workspace: false });
     await setInvited(pendingInternalA);
-    pendingOwnVmA = await factory.createVenueManager(seeded.organisation, { owner: ceoA, label: 'vmpin-a-pending-own-vm' });
-    await setInvited(pendingOwnVmA);
     // Data the reads would return without the pin: a note on the Internal Manager (and its manager.note_added audit row),
     // written through the /managers flag.
     await managers.addNote(ctxOf(ceoA), internalA.profileId!, { body: 'Internal Manager note' } as never);
-    emailChange = moduleRef.get(EmailChangeService);
-    mgrB = await factory.createInternalManager(seeded.organisation, { permissions: 'production', label: 'vmpin-a-mgr-b' });
-    staffOfA = await factory.createStaff(seeded.organisation, { owner: mgrA, label: 'vmpin-a-staff' });
   });
 
   afterAll(async () => {
@@ -209,23 +197,6 @@ describeIfDb('Venue Manager route flag pins the target in every ManagerService m
     });
   });
 
-  it('changePendingEmail with venue_manager.create on a pending Internal Manager → 404: no email change, invite or outbox row', async () => {
-    await withGranted(ceoA, PermissionFlag.VENUE_MANAGER_CREATE, async () => {
-      const signedIn = await factory.signedInContext(ceoA);
-      await expectNotFoundAndInert(() => managers.changePendingEmail(signedIn, pendingInternalA.profileId!, { email: newEmail('cpe'), currentPassword: ceoA.password }, PermissionFlag.VENUE_MANAGER_CREATE));
-    });
-  });
-
-  it('changeEmail with venue_manager.create on an Internal Manager → 404, both the direct (invited) and the verified (active) path', async () => {
-    await withGranted(ceoA, PermissionFlag.VENUE_MANAGER_CREATE, async () => {
-      const signedIn = await factory.signedInContext(ceoA);
-      await expectNotFoundAndInert(() => managers.changeEmail(signedIn, pendingInternalA.profileId!, { email: newEmail('ce-direct'), currentPassword: ceoA.password } as never, PermissionFlag.VENUE_MANAGER_CREATE));
-      await expectNotFoundAndInert(() =>
-        managers.changeEmail(signedIn, internalA.profileId!, { email: newEmail('ce-verified'), currentPassword: ceoA.password } as never, PermissionFlag.VENUE_MANAGER_CREATE),
-      );
-    });
-  });
-
   it('getTimeline with venue_manager.create on an Internal Manager → 404, no data returned', async () => {
     await withGranted(ceoA, PermissionFlag.VENUE_MANAGER_CREATE, () =>
       expectNotFoundNoDataAndInert(() => managers.getTimeline(ctxOf(ceoA), internalA.profileId!, PermissionFlag.VENUE_MANAGER_CREATE)),
@@ -248,19 +219,6 @@ describeIfDb('Venue Manager route flag pins the target in every ManagerService m
     await withGranted(ceoA, PermissionFlag.VENUE_MANAGER_CREATE, async () => {
       await expectNotFoundAndInert(() => managers.addNote(ctxOf(ceoA), internalA.profileId!, { body: 'Should not land' } as never, PermissionFlag.VENUE_MANAGER_CREATE));
     });
-  });
-
-  it('positive control: with venue_manager.create the same caller corrects and changes a pending own-workspace Venue Manager email', async () => {
-    const corrected = newEmail('own-cpe');
-    const changed = newEmail('own-ce');
-    await withGranted(ceoA, PermissionFlag.VENUE_MANAGER_CREATE, async () => {
-      const signedIn = await factory.signedInContext(ceoA);
-      const sent = await managers.changePendingEmail(signedIn, pendingOwnVmA.profileId!, { email: corrected, currentPassword: ceoA.password }, PermissionFlag.VENUE_MANAGER_CREATE);
-      expect(sent.sendNumber).toBe(1);
-      expect(await managers.changeEmail(signedIn, pendingOwnVmA.profileId!, { email: changed, currentPassword: ceoA.password } as never, PermissionFlag.VENUE_MANAGER_CREATE)).toEqual({ email: changed });
-    });
-    const [user] = (await admin.query(`SELECT email FROM core."user" WHERE id = $1`, [pendingOwnVmA.userId])) as Array<{ email: string }>;
-    expect(user!.email).toBe(changed);
   });
 
   it('positive control: with venue_manager.create the same caller adds a note to, and reads the timeline, notes and emails of, an own-workspace Venue Manager', async () => {
@@ -299,16 +257,14 @@ describeIfDb('Venue Manager route flag pins the target in every ManagerService m
     ['the caller\'s own CEO profile', () => ceoA.profileId!],
     ['another workspace\'s Venue Manager', () => otherVmA.profileId!],
   ] as const;
-  const sixMethods = [
-    ['changePendingEmail', 'write', (ctx: AuthContext, id: string) => managers.changePendingEmail(ctx, id, { email: newEmail('cpe-out'), currentPassword: ceoA.password }, PermissionFlag.VENUE_MANAGER_CREATE)],
-    ['changeEmail', 'write', (ctx: AuthContext, id: string) => managers.changeEmail(ctx, id, { email: newEmail('ce-out'), currentPassword: ceoA.password } as never, PermissionFlag.VENUE_MANAGER_CREATE)],
+  const fourMethods = [
     ['addNote', 'write', (ctx: AuthContext, id: string) => managers.addNote(ctx, id, { body: 'Out of scope' } as never, PermissionFlag.VENUE_MANAGER_CREATE)],
     ['getTimeline', 'read', (ctx: AuthContext, id: string) => managers.getTimeline(ctx, id, PermissionFlag.VENUE_MANAGER_CREATE)],
     ['listNotes', 'read', (ctx: AuthContext, id: string) => managers.listNotes(ctx, id, PermissionFlag.VENUE_MANAGER_CREATE)],
     ['listEmails', 'read', (ctx: AuthContext, id: string) => managers.listEmails(ctx, id, PermissionFlag.VENUE_MANAGER_CREATE)],
   ] as const;
   for (const [targetLabel, targetId] of outOfScopeTargets) {
-    for (const [method, kind, call] of sixMethods) {
+    for (const [method, kind, call] of fourMethods) {
       it(`${method} with venue_manager.create on ${targetLabel} → 404${kind === 'read' ? ', no data returned' : ''}, nothing changes`, async () => {
         await withGranted(ceoA, PermissionFlag.VENUE_MANAGER_CREATE, async () => {
           const signedIn = await factory.signedInContext(ceoA);
@@ -324,11 +280,6 @@ describeIfDb('Venue Manager route flag pins the target in every ManagerService m
     ['update', (ctx: AuthContext) => managers.update(ctx, ownVmA.profileId!, { jobTitle: 'No workspace' } as never, PermissionFlag.VENUE_MANAGER_CREATE), 'write'],
     ['addNote', (ctx: AuthContext) => managers.addNote(ctx, ownVmA.profileId!, { body: 'No workspace' } as never, PermissionFlag.VENUE_MANAGER_CREATE), 'write'],
     ['getTimeline', (ctx: AuthContext) => managers.getTimeline(ctx, ownVmA.profileId!, PermissionFlag.VENUE_MANAGER_CREATE), 'read'],
-    [
-      'EmailChangeService.request (venue_manager scope)',
-      (ctx: AuthContext) => emailChange.request(ctx, { targetUserId: ownVmA.userId, newEmail: newEmail('req-nows'), currentPassword: ceoA.password, targetScope: 'venue_manager' }),
-      'write',
-    ],
   ] as const;
   for (const [label, call, kind] of noWorkspaceCases) {
     it(`${label} with venue_manager.create and no workspace in the context → 404 even for the caller's own Venue Manager, nothing changes`, async () => {
@@ -339,60 +290,6 @@ describeIfDb('Venue Manager route flag pins the target in every ManagerService m
       });
     });
   }
-
-  // EmailChangeService.request called directly with the Venue Manager scope: an Internal Manager, a CEO and another
-  // workspace's Venue Manager are all out of reach (the caller can see each one's core.user row under RLS).
-  const venueScopeOutOfReach = [
-    ['an Internal Manager', () => internalA.userId],
-    ['a CEO', () => ceoA.userId],
-    ["another workspace's Venue Manager", () => otherVmA.userId],
-  ] as const;
-  for (const [label, targetUserId] of venueScopeOutOfReach) {
-    it(`EmailChangeService.request with the Venue Manager scope on ${label} → 404: no request, email or audit row`, async () => {
-      await withGranted(ceoA, PermissionFlag.VENUE_MANAGER_CREATE, async () => {
-        const signedIn = await factory.signedInContext(ceoA);
-        await expectNotFoundAndInert(() =>
-          emailChange.request(signedIn, { targetUserId: targetUserId(), newEmail: newEmail('req-vm'), currentPassword: ceoA.password, targetScope: 'venue_manager' }),
-        );
-      });
-    });
-  }
-
-  it('EmailChangeService.request with the staff scope on a staff member another Manager created → 404, nothing changes', async () => {
-    await withGranted(mgrB, PermissionFlag.STAFF_EDIT, async () => {
-      const signedIn = await factory.signedInContext(mgrB);
-      await expectNotFoundAndInert(() =>
-        emailChange.request(signedIn, { targetUserId: staffOfA.userId, newEmail: newEmail('req-staff'), currentPassword: mgrB.password, targetScope: 'staff' }),
-      );
-    });
-  });
-
-  it('EmailChangeService.request fails closed on an unknown scope → 403 before anything is read', async () => {
-    const signedIn = await factory.signedInContext(ceoA);
-    const before = await snapshot();
-    await expect(
-      emailChange.request(signedIn, { targetUserId: ownVmA.userId, newEmail: newEmail('req-bogus'), currentPassword: ceoA.password, targetScope: 'anyone' as never }),
-    ).rejects.toBeInstanceOf(ForbiddenException);
-    expect(await snapshot()).toEqual(before);
-  });
-
-  it('positive controls for the verified email change: an active own-workspace Venue Manager (changeEmail, Venue Manager flag) and the creator\'s own staff member (staff scope)', async () => {
-    await withGranted(ceoA, PermissionFlag.VENUE_MANAGER_CREATE, async () => {
-      const signedIn = await factory.signedInContext(ceoA);
-      const result = await managers.changeEmail(signedIn, ownVmA.profileId!, { email: newEmail('own-verified'), currentPassword: ceoA.password } as never, PermissionFlag.VENUE_MANAGER_CREATE);
-      expect(result).toMatchObject({ status: 'pending_verification', email: ownVmA.email });
-    });
-    await withGranted(mgrA, PermissionFlag.STAFF_EDIT, async () => {
-      const signedIn = await factory.signedInContext(mgrA);
-      const result = await emailChange.request(signedIn, { targetUserId: staffOfA.userId, newEmail: newEmail('own-staff'), currentPassword: mgrA.password, targetScope: 'staff' });
-      expect(result).toMatchObject({ status: 'pending_verification', email: staffOfA.email });
-    });
-    const open = (await admin.query(
-      `SELECT user_id FROM core.email_change_request WHERE organisation_id = $1 AND user_id = ANY($2) AND confirmed_at IS NULL AND cancelled_at IS NULL`,
-      [orgA, [ownVmA.userId, staffOfA.userId]],
-    )) as Array<{ user_id: string }>;
-    expect(open.map((r) => r.user_id).sort()).toEqual([ownVmA.userId, staffOfA.userId].sort());
-  });
 
   it('the /managers flag is unchanged: the CEO (manager.manage) still updates the Internal Manager', async () => {
     const updated = await managers.update(ctxOf(ceoA), internalA.profileId!, { jobTitle: 'Ops lead' } as never);

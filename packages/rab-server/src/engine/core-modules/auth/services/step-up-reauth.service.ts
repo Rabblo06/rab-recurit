@@ -81,8 +81,8 @@ export const STEP_UP_ACTIONS = [
   'user.deactivate',
   'user.reactivate',
   'user.password_reset',
-  // 'user.email.change' and 'user.pending_email.change' are no longer window actions (#525 review / H99 proposal): every
-  // email change of another account takes the actor's password and current code inline (EmailChangeService.assertActorProof).
+  // 'user.email.change' and 'user.pending_email.change' are gone (H103, owner 27 Dec 04:15, like Twenty): no one changes
+  // another person's email, so the routes that needed them were removed.
   // Account security step 1 (P4): a platform administrator resetting ANOTHER user's second factor.
   'user.mfa.reset',
   // Admin panel follow-up (B3 / P7): platform-admin membership, organisation suspension, "Sign out everywhere", queue
@@ -148,9 +148,8 @@ const ENROLMENT_MESSAGE = 'Set up two-step sign-in (an authenticator app) in you
  *    AUTH_STEP_UP_WINDOW_SECONDS, default 5 min; keyed by a hash of the session id); any service can then require a recent
  *    password+MFA proof without its own password field. Fail closed: Redis unavailable ⇒ 503.
  *  - `assertCurrentPassword(ctx, password, mfaCode?)`: the pre-existing password-only call sites (platform-admin
- *    grant/revoke, organisation suspend/reactivate, user deletion). Email change no longer uses it: since owner H64 it is
- *    `assertPasswordAndCurrentCode` (password AND the current code when the actor has two-factor on). With
- *    AUTH_STEP_UP_MFA_FOR_LEGACY_ACTIONS=true an enrolled actor must ALSO present `mfaCode` or hold a recent step-up.
+ *    grant/revoke, organisation suspend/reactivate, user deletion). With AUTH_STEP_UP_MFA_FOR_LEGACY_ACTIONS=true an
+ *    enrolled actor must ALSO present `mfaCode` or hold a recent step-up.
  *    Default false until those dialogs gain a code field (see the security trade-off in WAVE4_LANE_MFA_REPORT.md).
  *
  * Lane D (M10-2) — `assertRecentStepUp` now HAS callers: every sensitive operation listed in `STEP_UP_ACTIONS` calls it
@@ -203,23 +202,6 @@ export class StepUpReauthService {
     if (await this.hasRecentGrant(ctx, true)) return;
     await this.recordFailure(ctx, 'mfa_code_missing');
     throw new ForbiddenException({ code: 'STEP_UP_MFA_REQUIRED', message: 'Enter the code from your authenticator app to continue.' });
-  }
-
-  /**
-   * Owner decision H64 (like Twenty, user.resolver.ts:799-806 on updateEmail): the current password AND, when the account
-   * has two-factor on, a current authenticator code in this same request. A step-up grant of the session never stands in
-   * for either, and a recovery code is not accepted (Twenty takes the authenticator code only). A missing code is
-   * 403 STEP_UP_MFA_REQUIRED, a wrong one 403 STEP_UP_MFA_INVALID; both are audited and nothing is written.
-   */
-  async assertPasswordAndCurrentCode(ctx: StepUpCtx, currentPassword: string, code: string | undefined): Promise<void> {
-    this.refuseInspection(ctx);
-    await this.verifyPassword(ctx, currentPassword);
-    if (!(await this.hasMfa(ctx))) return;
-    if (code === undefined || code === '') {
-      await this.recordFailure(ctx, 'mfa_code_missing');
-      throw new ForbiddenException({ code: 'STEP_UP_MFA_REQUIRED', message: 'Enter the code from your authenticator app to continue.' });
-    }
-    await this.verifySecondFactor(ctx, code, false);
   }
 
   /**

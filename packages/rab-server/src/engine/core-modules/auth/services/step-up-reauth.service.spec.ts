@@ -76,9 +76,9 @@ describe('StepUpReauthService — the step-up password bucket (#525 review)', ()
     }
   });
 
-  it('every entry point that checks a password goes through the bucket (inline proof and POST /auth/step-up)', async () => {
+  it('every entry point that checks a password goes through the bucket (the inline password checks and POST /auth/step-up)', async () => {
     const h = harness(async () => [0, 1, 1000]);
-    expect(await statusOf(h.service.assertPasswordAndCurrentCode(ctx, 'right', undefined))).toBe(429);
+    expect(await statusOf(h.service.assertCurrentPassword(ctx, 'right'))).toBe(429);
     expect(await statusOf(h.service.stepUp(ctx, { currentPassword: 'right' }))).toBe(429);
     expect(await statusOf(h.service.assertIdentityProof(ctx, { currentPassword: 'right' }, { requireFactor: false, allowRecoveryCode: false }))).toBe(429);
     expect(h.verify).not.toHaveBeenCalled();

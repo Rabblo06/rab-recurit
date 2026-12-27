@@ -14,8 +14,6 @@ import { CreateVenueManagerDto } from '../dto/create-venue-manager.dto';
 import { ListVenueManagersDto } from '../dto/list-venue-managers.dto';
 import { UpdateManagerDto } from '../dto/update-manager.dto';
 import { AddNoteDto } from '../../identity/dto/add-note.dto';
-import { ChangeEmailDto } from '../../identity/dto/change-email.dto';
-import { ChangePendingEmailDto } from '../../identity/dto/change-pending-email.dto';
 import { BulkEmailDto } from '../../staff/dto/bulk-email.dto';
 import { AssignVenueTeamStaffDto } from '../dto/assign-venue-team-staff.dto';
 import { StepUpReauthDto } from '../../../engine/core-modules/auth/dto/step-up-reauth.dto';
@@ -73,22 +71,11 @@ export class VenueManagerController {
     return this.venueManagers.resendInvite(ctx, id);
   }
 
-  @Patch(':id/pending-email')
-  @UseGuards(PermissionGuard(PermissionFlag.USER_RESET_PASSWORD))
-  changePendingEmail(@AuthUser() ctx: AuthContext, @Param('id', ParseUUIDPipe) id: string, @Body() dto: ChangePendingEmailDto) {
-    return this.venueManagers.changePendingEmail(ctx, id, dto);
-  }
-
   @Post(':id/cancel-invite')
   @UseGuards(PermissionGuard(PermissionFlag.USER_RESET_PASSWORD))
   @HttpCode(HttpStatus.NO_CONTENT)
   cancelInvite(@AuthUser() ctx: AuthContext, @Param('id', ParseUUIDPipe) id: string) {
     return this.venueManagers.cancelInvite(ctx, id);
-  }
-
-  @Patch(':id/email')
-  changeEmail(@AuthUser() ctx: AuthContext, @Param('id', ParseUUIDPipe) id: string, @Body() dto: ChangeEmailDto) {
-    return this.venueManagers.changeEmail(ctx, id, dto);
   }
 
   @Get(':id/timeline')

@@ -72,7 +72,7 @@ describeIfDb('CF-08 mobile credentials are default-denied on web-only routes (in
   // Manager/admin operations a stolen manager phone token must never reach.
   const ADMIN_OPS = (staffId: string): Array<[string, string, object | null]> => [
     ['post', `/rest/v1/staff/${staffId}/reset-password`, null],
-    ['patch', `/rest/v1/staff/${staffId}/email`, { email: `taken-${randomUUID()}@example.test` }],
+    ['patch', `/rest/v1/staff/${staffId}`, { firstName: 'Hijacked' }], // H103: PATCH /staff/:id/email is gone
     ['post', `/rest/v1/staff/${staffId}/deactivate`, null],
     ['post', '/rest/v1/staff', { email: `x-${randomUUID()}@example.test`, firstName: 'X', lastName: 'Y' }],
     ['get', '/rest/v1/staff', null],

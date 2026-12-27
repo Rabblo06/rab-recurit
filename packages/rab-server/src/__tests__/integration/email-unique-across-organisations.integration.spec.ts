@@ -3,7 +3,7 @@ import { ManagerType, UserStatus, VenueType } from '@rab/shared';
 import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import Redis from 'ioredis';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
 
@@ -198,14 +198,21 @@ describeIfDb('email addresses are unique across organisations for new accounts (
   });
 
   describe('email changes', () => {
-    it('changing a Manager’s or a Staff member’s email to an address used elsewhere: refused, unchanged', async () => {
-      const pending = await http().post('/rest/v1/managers').set(bearer(ceoAToken)).send({ email: fresh('pending-mgr'), firstName: 'P', lastName: 'M', type: ManagerType.INTERNAL });
-      expect(pending.status).toBe(201);
-      expectGenericRefusal(await http().patch(`/rest/v1/managers/${pending.body.id}/email`).set(bearer(ceoAToken)).send({ email: activeB, currentPassword: ceoA.password }));
-      const staff = await http().post('/rest/v1/staff').set(bearer(managerAToken)).send({ email: fresh('pending-staff'), firstName: 'P', lastName: 'S' });
-      expect(staff.status).toBe(201);
-      expectGenericRefusal(await http().patch(`/rest/v1/staff/${staff.body.id}/email`).set(bearer(managerAToken)).send({ email: activeB, currentPassword: managerA.password }));
+    // H103: no one changes another person's email any more (those routes are gone). What stays is the confirmation the
+    // own-email change reuses: a pending change to an address used in another organisation is cancelled, nothing applied.
+    it('confirming a change to an address used in another organisation: refused like an invalid link, unchanged', async () => {
+      const token = randomBytes(32).toString('hex');
+      await owner.query(
+        `INSERT INTO core.email_change_request (organisation_id, user_id, new_email, token_hash, requested_by, expires_at)
+         VALUES ($1, $2, $3, $4, $2, now() + interval '1 hour')`,
+        [orgA.id, managerA.userId, activeB, createHash('sha256').update(token).digest('hex')],
+      );
+      const res = await http().post('/rest/v1/email-change/confirm').send({ token });
+      expect(res.status).toBe(400);
+      expect(JSON.stringify(res.body)).not.toContain(orgB.id);
       expect(await usersWith(activeB)).toEqual([{ organisation_id: orgB.id }]);
+      const [req] = await owner.query(`SELECT cancel_reason FROM core.email_change_request WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1`, [managerA.userId]);
+      expect(req.cancel_reason).toBe('email_unavailable');
     });
   });
 
