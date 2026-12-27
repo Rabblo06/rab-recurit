@@ -393,7 +393,13 @@ async function to060(p, check, label) {
   evidence(`${label}-v060-logbook.txt`, book.join('\n'));
   const instance = book.filter((l) => l.startsWith('-|'));
   check(instance.some((l) => /^-\|0\.6\.0_TypeOrmMigrations\|completed\|\d+\|0\.6\.0$/.test(l)), '0.6.0 recorded 0.6.0_TypeOrmMigrations completed (the adoption release)');
-  check(book.length > 0 && book.every((l) => l.endsWith('|0.6.0')), `every logbook row (${book.length}) was executed by 0.6.0`);
+  // Adoption (upgrade-runner.ts afterApply; upgrade-version-check: R254 → adopt, initialName 0.4.0_TypeOrmMigrations) writes
+  // exactly ONE is_initial row for the release the database already had, recorded as executed by that release (0.4.0).
+  // Every other row is 0.6.0's own. Exact: one initial row with exactly this text, nothing by any other version.
+  const INITIAL_ROW = '-|0.4.0_TypeOrmMigrations|completed|1|0.4.0';
+  const own = book.filter((l) => l !== INITIAL_ROW);
+  check(book.filter((l) => l === INITIAL_ROW).length === 1, `the adoption recorded exactly one initial row (${INITIAL_ROW})`);
+  check(own.length > 0 && own.every((l) => l.endsWith('|0.6.0')), `every other logbook row (${own.length}) was executed by 0.6.0`);
   compareFacts(check, before, facts(p), 'after 0.6.0');
   const filePassword = v060OwnerPassword(p);
   check(Boolean(filePassword) && filePassword === p.appPassword && p.ownerLoginWorks(filePassword), "0.6.0's db-setup (mode (c)) stored the hand-made crewflow_owner password unchanged in its password file, and it logs in");
