@@ -236,8 +236,13 @@ export function retentionFunctionProblems(rows: readonly RetentionFunctionFact[]
       problems.push(`${want.signature}: missing`);
       continue;
     }
-    for (const key of ['owner', 'definer', 'volatility', 'search_path'] as const) {
+    for (const key of ['owner', 'definer', 'volatility'] as const) {
       if (got[key] !== want[key]) problems.push(`${want.signature}: ${key} ${String(got[key])}, expected ${String(want[key])}`);
+    }
+    // Compared on its own, not in the key list above: tools/check-workspace-table-qualified.cjs reads a 'search_path'
+    // string inside an array literal as a query parameter (set_config($1, …) with ['search_path', …]).
+    if (got.search_path !== want.search_path) {
+      problems.push(`${want.signature}: search_path ${String(got.search_path)}, expected ${String(want.search_path)}`);
     }
     if (got.public_execute) problems.push(`${want.signature}: PUBLIC can execute it`);
     if (!got.app_execute) problems.push(`${want.signature}: crewflow_app cannot execute it`);
