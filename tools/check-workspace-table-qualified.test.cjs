@@ -162,6 +162,25 @@ test('flags core.<table>, any other qualifier, a QueryBuilder string table and a
   assert.deepEqual(rules("q('SELECT 1 FROM core.shift');", posture), ['core-qualified']); // only the search_path pin is waived
 });
 
+test('recruit §8 S8-1: flags an extension type or function written without a schema, in every file, binders included', () => {
+  assert.deepEqual(rules('m.query(`SELECT u.id FROM core.auth_find_users_by_email($1::citext) u`, [e]);'), ['unqualified-extension']);
+  assert.deepEqual(rules('m.query(`SELECT 1 FROM core.f($1 :: "citext")`, [e]);'), ['unqualified-extension']);
+  assert.deepEqual(rules("m.query('SELECT CAST($1 AS citext) AS e');"), ['unqualified-extension']);
+  assert.deepEqual(rules("m.query('SELECT $1::citext[] AS e');"), ['unqualified-extension']);
+  assert.deepEqual(rules("m.query('SELECT unaccent($1) AS n');"), ['unqualified-extension']);
+  assert.deepEqual(rules("m.query('SELECT similarity(a, b) FROM core.organisation');"), ['unqualified-extension']);
+  assert.deepEqual(rules("m.query('SELECT encode(digest($1, \\'sha256\\'), \\'hex\\')');"), ['unqualified-extension']);
+  const binder = 'packages/rab-server/src/engine/core-modules/tenant/tenant-context.service.ts';
+  assert.deepEqual(rules('m.query(`SELECT $1::citext`, [e]);', binder), ['unqualified-extension']);
+  // Qualified forms, look-alike names, comments and non-SQL strings pass.
+  assert.deepEqual(rules('m.query(`SELECT u.id FROM core.auth_find_users_by_email($1::public.citext) u`, [e]);'), []);
+  assert.deepEqual(rules("m.query('SELECT CAST($1 AS public.citext), public.unaccent($2), public.similarity(a, b)');"), []);
+  assert.deepEqual(rules("m.query('SELECT core.immutable_unaccent(lower($1)) AS n, x.citext_col FROM core.organisation x');"), []);
+  assert.deepEqual(rules("m.query(`SELECT 1 -- $1::citext, unaccent(x)\n`);"), []);
+  assert.deepEqual(rules("const msg = 'run unaccent(x) on the ::citext value';"), []); // not SQL (no upper-case keyword)
+  assert.deepEqual(rules("const h = createHash('sha256').update(hmac(salted, 'Client Key')).digest();"), []); // TypeScript, not SQL text
+});
+
 test('the binders may switch search_path; DDL that pins a function\'s own search_path is not a switch', () => {
   const binder = 'packages/rab-server/src/engine/core-modules/tenant/tenant-context.service.ts';
   assert.ok(check.SEARCH_PATH_BINDERS.includes(binder));

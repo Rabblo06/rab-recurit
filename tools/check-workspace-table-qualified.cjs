@@ -22,6 +22,10 @@
  *   global-entity-access  getRepository(<workspace entity>), @InjectRepository(<workspace entity>) or
  *                         <dataSource|connection>.manager.<method>(<workspace entity>): a repository / manager that is not the
  *                         transaction's schema-bound manager.
+ *   unqualified-extension a type or function of an extension installed in `public` (citext; unaccent / pg_trgm / pgcrypto
+ *                         functions) written without a schema: `$1::citext`, `CAST(x AS citext)`, `unaccent(x)`. It resolves
+ *                         only through a search_path that contains `public`; write `public.citext`, `public.unaccent(…)`
+ *                         (recruit §8, S8-1). Applies in every scanned file, binders included.
  * Workspace tables come from database/typeorm/workspace-schema/workspace-tables.ts (WORKSPACE_TABLES); workspace entities
  * are the @Entity classes mapped to one of them without a `schema` option.
  *
@@ -114,7 +118,7 @@ const SEARCH_PATH_BINDERS = Object.freeze([
  * cannot use this: the pattern is anchored to the engine's upgrade tree, which modules/ never contains.
  */
 const OTHER_QUALIFIED_EXEMPT = /^packages\/rab-server\/src\/engine\/core-modules\/upgrade\/upgrade-commands\/\d+-\d+\/[^/]+\.ts$/;
-const RULES = Object.freeze(['unqualified', 'core-qualified', 'other-qualified', 'qb-string-table', 'search-path-switch', 'global-entity-access', 'business-schema-bind']);
+const RULES = Object.freeze(['unqualified', 'core-qualified', 'other-qualified', 'qb-string-table', 'search-path-switch', 'global-entity-access', 'business-schema-bind', 'unqualified-extension']);
 
 function ts() {
   const mod = businessTableRef.loadTypeScript(ROOT);
@@ -154,6 +158,15 @@ const stripSqlComments = (text) => text.replace(/\/\*[\s\S]*?\*\//g, ' ').replac
 const isSearchPathSwitch = (raw) => {
   const text = stripSqlComments(raw);
   return SEARCH_PATH_SET_CONFIG.test(text) || SET_CONFIG_DYNAMIC_NAME.test(text) || (SEARCH_PATH_STATEMENT.test(text) && !DDL_WITH_PATH_ATTRIBUTE.test(text));
+};
+// Recruit §8 (S8-1): extension objects live in `public` (database/boot-checks/database-boot-gate-rules.ts REQUIRED_EXTENSIONS),
+// so an unqualified one resolves only while `public` is on the search_path. A type after `::` or `AS`, or a function call,
+// with no qualifier and no `"`/`.`/word character right before it. `core.immutable_unaccent(` and `::public.citext` pass.
+const EXTENSION_TYPE = /(?:::|\bAS\s+)\s*"?citext"?(?![\w$"])/gi;
+const EXTENSION_FUNCTION = /(?<![\w$."])"?(unaccent|similarity|word_similarity|strict_word_similarity|show_trgm|show_limit|set_limit|digest|hmac|crypt|gen_salt|gen_random_bytes|pgp_sym_encrypt|pgp_sym_decrypt|pgp_pub_encrypt|pgp_pub_decrypt|armor|dearmor)"?\s*\(/gi;
+const extensionSites = (raw) => {
+  const text = stripSqlComments(raw);
+  return [...text.matchAll(EXTENSION_TYPE)].map((m) => m[0].trim()).concat([...text.matchAll(EXTENSION_FUNCTION)].map((m) => `${m[1]}(`));
 };
 const BUSINESS_TABLES_SPECIFIER = /(?:^|\/)business-tables(?:\.[cm]?[jt]s)?$/;
 const QB_METHODS = new Set(['from', 'into', 'update', 'delete', 'leftJoin', 'leftJoinAndSelect', 'innerJoin', 'innerJoinAndSelect',
@@ -247,6 +260,7 @@ function scanSource(rel, src, tables, entities) {
     unverified = [];
     if (!binder && isSearchPathSwitch(text)) add(n, 'search-path-switch', text);
     if (!SQLISH.test(text)) return;
+    for (const e of extensionSites(text)) add(n, 'unqualified-extension', `${e} without a schema: write public.${e.replace(/^(?:::|AS)\s*/i, '').replace(/"/g, '')}`);
     for (const r of refs) add(n, 'other-qualified', `\${${r}} is not from const … = businessTables(manager), or is quoted`);
     const seen = new Set();
     let m;
