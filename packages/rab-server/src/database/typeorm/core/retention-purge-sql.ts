@@ -11,7 +11,7 @@
  *
  * Text: byte-for-byte as approved, with exactly two documented changes:
  *  - A2 (approved): the N1 DELETE branch is the CTE that bumps core.notification_inbox_revision in the same statement;
- *  - SQL DEVIATION PENDING OWNER (SQL-REVIEW §120 / H104 A): `pg_catalog.least(` -> `LEAST(` in core.worker_cleanup_user_sessions
+ *  - SQL DEVIATION APPROVED (SQL-REVIEW §120 A; owner H104 A, 2026-12-27 22:40 UTC): `pg_catalog.least(` -> `LEAST(` in core.worker_cleanup_user_sessions
  *    (3x) and core.worker_count_user_session_retention (1x). LEAST is SQL syntax, not a pg_catalog function: the approved
  *    spelling raises 42883 the first time the body runs. Same NULL handling and predicate.
  *
