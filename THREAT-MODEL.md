@@ -15413,6 +15413,84 @@ before: hashed static files are cached long-term, and index.html is no-cache."
   the owner. (7) A malformed request line, 431 or socket timeout answered by Node itself carries no API header; through
   the edge it gets `no-store`.
 
+## 2026-12-22 — C1 session cache: HKDF/HMAC key, session-id and per-user/organisation index keys, immediate deletes (branch feat/c1-session-cache-invalidation; owner decisions C1 (a), C2 (b), H12, H13, H19; flag stays OFF; no SQL, no migration)
+
+- **What is cached:** for a cookie (web) request only, the result of `core.auth_find_session_by_web_token_hash($1)`:
+  `{sessionId, userId, organisationId, applicationTarget, absoluteExpiresAt}`. Nothing that grants anything: no roles,
+  permissions, status, revocation or idle state. Bearer requests never touch the cache. Behind
+  `USER_SESSION_CACHE_ENABLED`, which stays `false` in the env defaults and in both compose files (switching it on is a
+  later PR, owner H14).
+- **Liveness is never cached.** A hit skips only the lookup statement and its pool checkout (`RESET ROLE`): 2 statements
+  per cookie request. `AuthSecuritySnapshotService.build` (the `WITH user_row ... live ... credential_mismatch` statement,
+  then `assertLivenessFlags`/`assertActive`) still runs in PostgreSQL on every request, hit or miss, and binds
+  `live` to `family_id + user_id + organisation_id` and `credential_mismatch` to the presented cookie's hash (F-06). A
+  stale or forged entry therefore cannot name another session, user or organisation: PostgreSQL refuses it (401).
+- **Key derivation (H12):** `K = HKDF-SHA256(auth-context MAC key, salt empty, info 'crewflow/c1-session-cache/v1', 32)`
+  in `keyring.util.ts` (`resolveUserSessionCacheKey`), the one place it is derived. No new env var or secret. Keys are
+  `crewflow:{env}:usersession:v1:{kind}:HMAC-SHA256(K, kind + '\n' + value)` for kinds `tok` (cookie hash → entry),
+  `sid`, `user`, `org` (index sets). A Redis reader sees no token hash, session id, user id or organisation id (tests:
+  the key is not sha256 of the hash, differs from the MAC key and the other derived keys, and differs per environment).
+  The key, tokens and hashes are never logged.
+- **Owner H19 (2026-12-23), verbatim:** "the Redis cache lasts at most 60 s; every revoke deletes the cache key, then
+  re-checks; if Redis is down, it falls back to PostgreSQL (fail closed)." How each rule is met is in the three bullets
+  below (TTLs, Invalidation + L3 re-check, Failure modes). Also from H19: `bumpRole` stays unhooked; the platform-admin
+  revoke IS hooked (defence in depth); deletes keep running with the flag off.
+- **TTLs (H19 rule 1):** an entry lives `min(USER_SESSION_CACHE_TTL_SECONDS, 60 s, until the session's absolute expiry)`
+  (TO-4). 60 s is a hard-coded ceiling (`USER_SESSION_CACHE_MAX_TTL_SECONDS`); `USER_SESSION_CACHE_TTL_SECONDS` (1–60,
+  default 60) can only shorten it: a value above 60, below 1 or not a whole number refuses to boot (no override), and the
+  service clamps to 60 again (and caches nothing on a non-integer), so not even a validation bypass can raise it. Each fill does one MULTI: SET the entry,
+  then SADD + EXPIRE 120 s on its `sid`, `user` and `org` index sets (H13: an index always outlives what it lists). If
+  that MULTI fails, the entry is deleted again and the request continues uncached.
+- **Invalidation (immediate, after commit):** each revoke primitive calls `invalidateUserSessionCacheAfterCommit`, which
+  runs the delete through `AfterCommitPublisher` on the outermost commit (never before it; nothing on rollback), or at
+  once with no open transaction. A delete is SMEMBERS of the index, then DEL of every listed entry plus SREM of just
+  those members, in batches of 500. H19 rule 2, "deletes the cache key, then re-checks": after each pass the index is read
+  again and anything a concurrent fill added meanwhile is deleted too (at most 3 passes; deleting more than needed is
+  always safe). The authoritative re-check of such a fill is PostgreSQL's (next bullet). Hooked: `RefreshTokenService.revokeFamily` (session; also `revokeByToken`),
+  `revokeAllForUser` (user), `revokeAllForUserExcept` (user, so the kept session refills on its next request),
+  `revokeAllForOrganisation` (organisation), `SecurityVersionService.bumpUser` (user), `bumpOrganisation`
+  (organisation), `bumpPlatformAdmin` (user), `revokeSessionsForPrivilegedGrant` (user), and (H19, defence in depth)
+  `PlatformAdminService.revoke` (user; its own raw `UPDATE core.platform_admin`, unchanged). Through these primitives:
+  logout, session supersede, refresh reuse detection, login handoff, password change/reset/admin reset, MFA
+  enable/disable/admin reset, admin sign-out everywhere, account/staff/manager suspension, user deletion, email change,
+  profile session revokes (one, all, all-but-this), organisation suspension and auth-provider changes, membership
+  changes, onboarding hand-over, the containment script, platform-admin grant (service, CLI, bootstrap) and platform-admin
+  revoke.
+- **L3 re-check after caching:** the guard writes the entry BEFORE the liveness statement runs, so that statement is the
+  re-read. Any 401 for a cookie request that hit or filled the entry deletes that entry (`dropRefusedSessionCacheEntry`).
+  So a revoke that commits between the lookup and the SET (the race) cannot leave a usable entry. 503s and the flag being
+  off delete nothing.
+- **Failure modes (fail closed, H19 rule 3):** Redis down, slow (150 ms command timeout, no offline queue), refusing (ACL)
+  or erroring → a GET is a miss and the request takes the uncached PostgreSQL path (the lookup and the liveness statement
+  both run in PostgreSQL), so a revoked session is refused; never fail open. A failed or timed-out SET leaves the request
+  uncached and deletes the entry again (best effort), so a half-applied MULTI never leaves an unindexed entry. A failed, skipped (in-flight cap) or
+  savepoint-discarded delete is logged as a warning (kind and reason only, no key or id) and never turns a successful
+  revoke into a failure. Warnings are throttled to one per 30 s per operation.
+- **Residual window:** an entry whose delete failed can live up to 60 s. During that time every request using it is still
+  refused by PostgreSQL liveness (and the refusal tries the delete again), so the residual is extra Redis reads, not
+  access. Deletes run even with the flag off (H19: keep), so turning the flag off and on cannot resurrect entries. Not
+  hooked, with the reason (H19: leave): `bumpRole` (no user or organisation to index; the entry holds no role data, and
+  roles are re-read every request).
+- **Known gap (H19 answer 4):** the A7 census job (counting live cache entries against live sessions) does not exist on
+  main; the PR that switches the flag on adds it. Until then the flag stays off.
+- **Tenant isolation:** the `org`/`user` index of organisation A lists only A's entries, so an organisation-wide revoke
+  for A deletes nothing of B's (integration test). The value comes only from the DB lookup keyed by the cookie hash.
+- **Tests:** unit (`user-session-cache.service.spec.ts`, `jwt-auth.guard.session-cache.spec.ts`,
+  `security-version.session-cache.spec.ts`, `after-commit-publisher.spec.ts`, `keyring.util.spec.ts`,
+  `refresh-token.service.spec.ts`, `request-path-redis-down.spec.ts`, and for H19 `env.validation.user-session-cache.spec.ts`
+  and `platform-admin.revoke-session-cache.spec.ts`), plus real-Redis integration
+  (`user-session-redis-cache.integration.spec.ts`, `auth-cache-integrity.integration.spec.ts`, both already run as the
+  restricted Redis user in CI). These cover the race, revoke followed by a request within 60 s, every revoke path, index
+  TTLs, a failed delete being logged while the request is still refused, Redis down, the key shape, tenant isolation, and
+  the statement count with the flag off and on (−2). H19 denials: a TTL above 60 refuses to boot, and a configured 600 s
+  (validation bypassed) still gives an entry of at most 60 s (unit and integration); a fill that lands while the revoke's
+  delete runs is deleted by the re-check pass, and the next request is refused; a revoke racing a fill whose guard-side
+  delete ALSO fails leaves a real HIT that PostgreSQL still refuses (401); Redis down for the revoke and the next request:
+  the revoke commits and the request is refused by PostgreSQL, a live session is served (guard unit test with the real
+  cache service over a dead Redis, including a read that times out, plus integration); the platform-admin revoke deletes
+  the demoted admin's entries after its commit (real cache service and after-commit publisher), and a refused, no-op or
+  rolled-back revoke (inspect-end or audit write failing after the hook) deletes nothing.
+
 ## 2026-12-22 — C2: the workspace routing cache is cleared by every state change that can make it wrong (owner decision TO-5, Phase D prerequisite; branch feat/c2-workspace-metadata-invalidation; no SQL; `WORKSPACE_METADATA_CACHE_ENABLED` stays OFF everywhere)
 
 - **What:** `WorkspaceMetadataCacheService` (the routing cache: workspace id → its READY physical schema, Redis, kind
@@ -15989,6 +16067,20 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **Not changed:** the timer rule (no elapsed time is computed here); server code; polling of the other three queues.
 - **SQL:** none.
 - **Tests:** `UpNext.paging.spec.tsx` (101 rows: the gap and the urgent offer at row 101 show; exactly 100: one request, row 100 used; 201 rows read with page 2 and exactly 200 stops at page 1; a pending request at row 101 is listed; empty queues show their empty states with one request each; the payroll month is read on open and again on a reopen inside 30 s; five minutes open re-reads shifts but not the payroll month; denial: no `payroll.view`, never requested; a 500 or 429 on page 2, a `{}`/`null`/HTML body from `/offers`, and page 2 repeating page 1's last row each show the Retry button, never an all-clear; a list past the page cap is walked once, not retried); `pagination.spec.ts` (non-list bodies on page 1 and page 2 reject; a repeated id rejects; a short page under `total` is accepted; rows without an id are kept).
+
+## 2026-12-26 — BUG-032 / H78: Settings → Members → Roles names the organisation in its role and holder queries (layer 3), not only RLS (branch fix/role-queries-org-predicate; SQL pending owner review H78)
+
+- **Gap (found by #494's separate security review, Info):** `RoleService.list()` read `core.role` with no `WHERE` at all, and the holder-count statement (`memberCountsTx`) joined `core.user_role` to `core.workspace_membership` with no organisation predicate. Tenant isolation for these reads rested on RLS alone (`role_tenant`, `user_role_select`, the membership policies): one of the five layers. Not a live disclosure, since RLS on the runtime login (`crewflow_app`, no BYPASSRLS) already hides another organisation's rows, but a single-layer control is not implemented by CLAUDE.md's rule.
+- **Actor → action → consequence considered:** *a Manager of organisation A opens Roles* → if role RLS ever regressed (a dropped or loosened policy, a migration run as a role that is not bound by FORCE), the list would show organisation B's role names and the counts would include B's holders. Now the statements themselves refuse B's rows. *Code that reaches RoleService directly (job, CLI, another service)* gets the same predicate, because it lives in the service, not the controller.
+- **Change (read-only statements; no migration, no schema, policy or grant change):** every statement takes the organisation from the verified `AuthContext.organisationId` (the value `TenantContextService` binds into `rab.organisation_id`), never from the request:
+  - `list()`: `find(Role, { where: { organisationId } })`, so `WHERE "Role"."organisation_id" = $1`;
+  - `memberCountsTx` (holder counts): `AND m.organisation_id = $2` on the membership join, plus `WHERE ur.organisation_id = $2`;
+  - `detailTx` (holder list): the same two predicates (`$3`);
+  - `loadRoleTx` (role by id, used by get / definition / update / delete): `WHERE id = $1 AND organisation_id = $2`. Another organisation's role is a 404, as before.
+- **Fail closed:** a context with no organisation (a platform-level actor) reads nothing: `list()` returns `[]` and a lookup by id is a 404, before any role, user_role or membership statement runs (the tenant bind, the ROLE_VIEW / ROLE_MANAGE check and, for update/delete, step-up run first; in practice a no-organisation actor is refused earlier by the ROLE_VIEW check). This guard is needed, not cosmetic: TypeORM 0.3 drops a `null` / `undefined` `where` value, so `{ organisationId: null }` would emit the statement with NO filter.
+- **Same results under current RLS:** RLS already restricts each table to `organisation_id = core.current_org()`, and `current_org()` is the same verified value, so the predicates only repeat what RLS allows. A context with no organisation got zero rows from RLS before; it gets `[]` / 404 now.
+- **Not changed (reported for follow-up, not the same trivial add):** `delete()`'s in-use guard (`count(*) FROM core.user_role WHERE role_id = $1`, and the same for `core.member_invitation`): narrowing a refusal guard does not strengthen it, so it is left as it is. Also the `role_id`-keyed reads of `role_object_permission` / `role_field_permission`, the name-clash check, and `MemberRolePolicyService`'s id-only `findOne(Role)` / `find(Role, { workspaceId })` lookups.
+- **Tests:** `modules/identity/__tests__/role-service-org-pin.spec.ts`: the SF-6 pattern. The integration suite cannot tell layer 3 from layer 4, so this pins each statement's `organisation_id = $n` with `$n` bound to the caller's organisation (list, counts, holder list, by-id for get and definition, and the `FOR UPDATE` by-id lookup for update and delete), and checks that no role statement runs with no organisation. All eight cases fail on the code before this change. `role-list-org-predicate.integration.spec.ts`: org B has more roles (an extra custom role) and more holders (two Staff on two roles). Org A's Manager gets exactly org A's role ids, org A's counts (1 + 1, total 2) and org A's holder list only, and B's role is a 404 for `get` and `getDefinition`. A control case shows B's Manager does see B's extra role with 2 holders, so the fixture is real.
 
 ## Web: a CEO issues a one-time recovery code for a member, with their own authenticator code (owner rules 26 Dec 21:00 R.3/R.4, like Twenty; tw-fe, depends on tw-be #512)
 
