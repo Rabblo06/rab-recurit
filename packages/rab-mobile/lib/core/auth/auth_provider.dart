@@ -256,10 +256,12 @@ class AuthProvider extends ChangeNotifier with WidgetsBindingObserver {
     try {
       final Map<String, dynamic> map;
       try {
-        map = await api.post(
-          '/auth/login',
-          body: {'email': email, 'password': password},
-        ) as Map<String, dynamic>;
+        map =
+            await api.post(
+                  '/auth/login',
+                  body: {'email': email, 'password': password},
+                )
+                as Map<String, dynamic>;
       } on ApiException catch (e) {
         if (e.statusCode == 409 && e.code == 'SECOND_FACTOR_REQUIRED') {
           if (generation != _sessionGeneration) return;
@@ -270,7 +272,9 @@ class AuthProvider extends ChangeNotifier with WidgetsBindingObserver {
           // server's readable message (screens come later).
           throw ApiException(
             409,
-            e.message.trim().isNotEmpty ? e.message : 'Update Crewflow to sign in.',
+            e.message.trim().isNotEmpty
+                ? e.message
+                : 'Update Crewflow to sign in.',
             body: e.body,
           );
         }
@@ -307,7 +311,10 @@ class AuthProvider extends ChangeNotifier with WidgetsBindingObserver {
       throw const SecondFactorRequired();
     }
     try {
-      await api.post('/auth/mfa/challenge/cancel', body: {'challengeToken': token});
+      await api.post(
+        '/auth/mfa/challenge/cancel',
+        body: {'challengeToken': token},
+      );
     } catch (_) {
       // Best effort: an abandoned challenge also expires on its own (≤ 5 min).
     }
@@ -333,10 +340,15 @@ class AuthProvider extends ChangeNotifier with WidgetsBindingObserver {
     try {
       final Map<String, dynamic> map;
       try {
-        map = await api.post(
-          '/auth/mfa/challenge/verify',
-          body: {'challengeToken': token, 'code': code.replaceAll(' ', '')},
-        ) as Map<String, dynamic>;
+        map =
+            await api.post(
+                  '/auth/mfa/challenge/verify',
+                  body: {
+                    'challengeToken': token,
+                    'code': code.replaceAll(' ', ''),
+                  },
+                )
+                as Map<String, dynamic>;
       } on ApiException catch (e) {
         // The server ended the challenge (expired / used up / wrong step): drop
         // it. A wrong code, the attempt cooldown, a timeout or a server error
@@ -368,7 +380,10 @@ class AuthProvider extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
     if (token == null) return;
     try {
-      await api.post('/auth/mfa/challenge/cancel', body: {'challengeToken': token});
+      await api.post(
+        '/auth/mfa/challenge/cancel',
+        body: {'challengeToken': token},
+      );
     } catch (_) {
       // Best effort: the challenge expires on its own.
     }
@@ -670,9 +685,8 @@ class AuthProvider extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
   }
 
-  /// Owner H67 (2a): the server already ended every session of the account
-  /// (two-factor turned off while the organisation requires it answers
-  /// `{signedOut: true}`). Drops the stored session locally and sends nothing:
+  /// Owner rules R.1: the server already ended every session of the account
+  /// (turning off your own two-factor answers `{signedOut: true}`). Drops the stored session locally and sends nothing:
   /// the refresh token family is already revoked, so a `/auth/logout` would
   /// only be refused. Like [logout], it keeps the remembered account, and it is
   /// not shown as an expired session.

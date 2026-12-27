@@ -125,16 +125,15 @@ class TwoFactorApi {
     ),
   );
 
-  /// [code] is a current TOTP or one recovery code. Two answers (owner H67
-  /// (2a), "same as Twenty"):
-  /// - 204 → false: two-factor is off and this session stays (the server ended
-  ///   the account's other sessions);
-  /// - 200 `{signedOut: true}` → true: the organisation requires two-factor, so
-  ///   the server ended EVERY session of the account, this one included, and
-  ///   the next sign-in asks for set-up again. The caller must leave the
-  ///   signed-in app at once.
+  /// [code] is a current TOTP or one recovery code. Owner rules R.1 (26 Dec
+  /// 21:00): turning off your own two-factor signs you out on all devices.
+  /// - 200 `{signedOut: true}` → true: the server ended EVERY session of the
+  ///   account, this one included. The caller must leave the signed-in app at
+  ///   once.
+  /// - 204 (an older server) → false: off, and this session stays.
   /// Only a literal `true` counts; a revoked session the app failed to notice
-  /// still ends on its next request's 401.
+  /// still ends on its next request's 401. While the organisation requires
+  /// two-factor the server refuses (403 `MFA_REQUIRED_BY_ORGANISATION`).
   Future<bool> disable({String? currentPassword, required String code}) async {
     final body = await _api.post(
       '/auth/mfa/disable',
@@ -178,6 +177,12 @@ class TwoFactorFailure {
       'happens on the Crewflow web console. Make this change there, or try '
       'again here right after signing in.';
 
+  /// Owner rules R.1: while the organisation's "Require two-factor" switch is
+  /// on, a member can't turn two-factor off.
+  static const requiredByOrganisation =
+      'Your organisation requires two-factor authentication for your account, '
+      'so it can’t be turned off.';
+
   static TwoFactorFailure from(Object error, {required bool hasPassword}) {
     if (error is ApiException) {
       final code = error.code;
@@ -195,9 +200,11 @@ class TwoFactorFailure {
                   field: TwoFactorFailureField.password,
                 )
               : const TwoFactorFailure(webOnlyProof);
-        case 'MFA_ENROLMENT_DISABLED':
-        // Only an older server still refuses turning off (before H67 (2a)).
+        case 'MFA_REQUIRED_BY_ORGANISATION':
+        // An older server's name for the same refusal.
         case 'MFA_REQUIRED_BY_POLICY':
+          return const TwoFactorFailure(requiredByOrganisation);
+        case 'MFA_ENROLMENT_DISABLED':
         case 'MFA_ALREADY_ENABLED':
         case 'MFA_NOT_ENABLED':
           return TwoFactorFailure(error.userMessage);

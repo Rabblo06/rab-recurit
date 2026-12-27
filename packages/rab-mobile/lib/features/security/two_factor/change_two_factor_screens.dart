@@ -8,10 +8,11 @@ import 'two_factor_api.dart';
 
 /// What turning 2FA off ended in, popped to the caller once the server agreed.
 enum TurnOffOutcome {
-  /// 204: off, and this session stays. The caller re-reads the status.
+  /// 204 (an older server): off, and this session stays. The caller re-reads
+  /// the status.
   off,
 
-  /// 200 `{signedOut: true}` (owner H67 (2a)): every session of the account
+  /// 200 `{signedOut: true}` (owner rules R.1): every session of the account
   /// ended, this one included. The caller signs out at once.
   signedOut,
 }
@@ -21,35 +22,30 @@ enum TurnOffOutcome {
 /// "Use a recovery code instead", one recovery code. Success only on the
 /// server's answer, popped as a [TurnOffOutcome].
 ///
-/// While the organisation requires two-factor ([enforced]) turning it off is
-/// allowed, like Twenty (owner H67 (2a); Twenty
-/// `DeleteTwoFactorAuthenticationMethod.tsx:76-77`): the screen warns first
-/// that it signs the person out everywhere. The outcome follows the server's
-/// answer, never [enforced] alone.
+/// Owner rules R.1 (26 Dec 21:00): turning off your own two-factor signs you
+/// out on all devices, so the screen says so before the person confirms
+/// (Twenty's warning copy: `DeleteTwoFactorAuthenticationMethod.tsx:76-77`).
+/// While the organisation requires two-factor the card offers no way here, and
+/// the server refuses anyway. The outcome follows the server's answer.
 class TurnOffTwoFactorScreen extends StatelessWidget {
   const TurnOffTwoFactorScreen({
     super.key,
     required this.api,
     required this.hasPassword,
-    this.enforced = false,
   });
   final TwoFactorApi api;
   final bool hasPassword;
-  final bool enforced;
 
   @override
   Widget build(BuildContext context) => _ProofScreen(
     hasPassword: hasPassword,
     glyph: SecurityGlyph.lock,
     title: 'Turn off two-factor authentication?',
-    body: enforced
-        ? 'Your organisation requires two-factor authentication, so you’ll set it up again at your next sign-in.'
-        : hasPassword
+    body: hasPassword
         ? 'Your password will be the only step needed to sign in.'
         : 'Google or Microsoft will be the only step needed to sign in.',
-    warning: enforced
-        ? 'Your authenticator and recovery codes will stop working. You’ll be signed out on all devices.'
-        : 'Your authenticator and recovery codes will stop working.',
+    warning:
+        'Your authenticator and recovery codes will stop working. You’ll be signed out on all devices.',
     actionLabel: 'Turn off 2FA',
     actionKind: SecurityButtonKind.danger,
     submit: (password, code) async {

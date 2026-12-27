@@ -91,17 +91,14 @@ class _SecurityScreenState extends State<SecurityScreen> {
   }
 
   /// Turn off (M12). On [TurnOffOutcome.signedOut] the server has already ended
-  /// every session of the account (owner H67 (2a)): no status re-read (it would
-  /// only 401), the app signs out at once and the next sign-in asks for set-up.
+  /// every session of the account (owner rules R.1): no status re-read (it
+  /// would only 401), and the app signs out at once.
   Future<void> _turnOff(TwoFactorStatus status) async {
     final auth = context.read<AuthProvider>();
     final outcome = await Navigator.of(context).push<TurnOffOutcome>(
       MaterialPageRoute<TurnOffOutcome>(
-        builder: (_) => TurnOffTwoFactorScreen(
-          api: _api,
-          hasPassword: status.hasPassword,
-          enforced: status.enforced,
-        ),
+        builder: (_) =>
+            TurnOffTwoFactorScreen(api: _api, hasPassword: status.hasPassword),
       ),
     );
     if (outcome == TurnOffOutcome.signedOut) {
@@ -379,24 +376,29 @@ class _TwoFactorCard extends StatelessWidget {
                 ? '${status.recoveryCodesRemaining} of ${status.recoveryCodesTotal} left'
                 : '${status.recoveryCodesRemaining} left',
           ),
-          // Owner H67 (2a): "Turn off" stays while enforced; it signs out.
-          if (status.enforced)
-            const SecurityNotice(
-              'Your organisation requires two-factor authentication for your account. If you turn it off, you’ll be signed out on all devices.',
+          // Owner rules R.1: while the organisation requires two-factor, a
+          // member can't turn it off, so there is no "Turn off" here.
+          if (status.enforced) ...[
+            SecurityButton(
+              label: 'Get new recovery codes',
+              kind: SecurityButtonKind.secondary,
+              onPressed: onRegenerate,
             ),
-          // One section: the link's 48px hit area already holds the gap.
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              SecurityButton(
-                label: 'Get new recovery codes',
-                kind: SecurityButtonKind.secondary,
-                onPressed: onRegenerate,
-              ),
-              const SizedBox(height: 4),
-              SecurityLink(label: 'Turn off 2FA', onPressed: onTurnOff),
-            ],
-          ),
+            const SecurityNotice(TwoFactorFailure.requiredByOrganisation),
+          ] else
+            // One section: the link's 48px hit area already holds the gap.
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                SecurityButton(
+                  label: 'Get new recovery codes',
+                  kind: SecurityButtonKind.secondary,
+                  onPressed: onRegenerate,
+                ),
+                const SizedBox(height: 4),
+                SecurityLink(label: 'Turn off 2FA', onPressed: onTurnOff),
+              ],
+            ),
         ] else if (status != null) ...[
           if (!status.enrolmentAvailable)
             const SecurityNotice('Two-factor setup isn’t available right now.'),

@@ -75,7 +75,7 @@ void main() {
   );
 
   test(
-    'H67 (2a): a session the server already ended is dropped locally, with no /auth/logout',
+    'R.1: a session the server already ended is dropped locally, with no /auth/logout',
     () async {
       stubSecureStorageChannel(secureStore);
       final log = <http.Request>[];
