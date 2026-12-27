@@ -16183,3 +16183,36 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **The cache is never an access control.** The server authorises every request (guard → service → org-scoped query → RLS) and stays the source of truth.
 - **SQL:** none. **Server:** no change.
 - **Tests:** `cache-policy.spec.tsx` (also: unclassified keys fail closed; key-factory keys swept; widened sensitive-segment sweep), `normalized-cache.spec.tsx`, `focus-marking.spec.tsx`, `features/venues/CreateVenueDrawer.spec.tsx` (edit updates every cached list without a refetch), `RoleEditor.spec.tsx` (a cached definition with a since-removed permission is never shown, editable or saved), `PayrollRunsView.spec.tsx` (a cached payroll.approve never shows Finalise), `AiAgentsU6.spec.tsx` (the agent role saves from the fresh flags), `ShiftApprovalDrawer.spec.tsx` (a cached pay rate never shows beside Approve).
+
+## 2026-12-27 — BUG-026: the built-in `execute_tool` path bounds the model's `args` before parsing and fails closed on a parse throw (P4, security Low, pre-existing; branch fix/bug-026; no SQL)
+
+### Before
+`AiToolRegistry.executeByName` ran `EXECUTE_TOOL_INPUT.safeParse(raw)` outside any try, and that schema's byte refine
+called `JSON.stringify(args)` with no depth bound. A model (or a prompt injection steering it) that emits extremely nested
+`args` made `JSON.stringify` throw `RangeError: Maximum call stack size exceeded` (reproduced on main), which surfaced as
+an SDK tool error instead of the audited `invalid_input`. It still failed closed (nothing ran), but the denial was not
+audited and the error path was not the designed one.
+
+### Actor → action → consequence closed
+A model output (or injected content steering it) → calls `execute_tool` with args nested hundreds of thousands deep →
+the call is the normal `invalid_input` (recorded, streamed, audited `ai.tool_denied`), no tool runs, no permission is
+re-checked, the turn continues.
+
+### Mechanism
+- New `ai-tool-args-bounds.ts`: `withinExecuteArgsBounds` walks `args` iteratively (explicit stack, never recursion) and
+  refuses depth > 8 (`AI_EXECUTE_MAX_ARGS_DEPTH`) or more than a lower bound of 2 KB of JSON, stopping at the first excess.
+  Every built-in read tool's input is at most 2 data levels deep (pinned by a spec).
+- `executeByName`: the bound runs first; the strict parse is inside a try; any throw is the same audited `invalid_input`
+  (`issues: []`, nothing about the input echoed).
+- `EXECUTE_TOOL_INPUT`'s byte refine treats a value `JSON.stringify` cannot serialise as over the limit (never a throw).
+- Same approach and bound as the Apps custom-tool fix (#494, `withinCustomArgsBounds`); the two can be merged into one
+  helper once #494 lands.
+
+### Residual risks
+- `propose_action` / `ask_question` / `request_form` inputs go through their own services' parsers; not changed here.
+
+### Tests
+`ai-tool-execute-bounds.spec.ts`: the hostile input really throws in `JSON.stringify`; the deep call is the audited
+`invalid_input` with no service call and no permission re-check; depth 9 and an unoffered name are refused the same way;
+a normal call still runs; every built-in input schema is inside the bound; the walker's depth / size / non-object cases;
+`EXECUTE_TOOL_INPUT` itself never throws (deep args, a BigInt). Three of these fail on main with the RangeError.
