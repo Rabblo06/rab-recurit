@@ -189,7 +189,7 @@ describeIfDb('CF-02 Admin Inspect read-only, current authority and expiry (integ
 
     // Owner rules R.4 (H100 (a)): revoke takes a reason and the actor's own fresh authenticator code, so the actor is a
     // third admin with two-factor (enrolling `admin` would turn every later password sign-in of it into a challenge).
-    const actor = await factory.createInternalManager(org, { platformAdmin: true, label: 'cf02c', permissions: [PermissionFlag.STAFF_VIEW] });
+    const actor = await factory.createInternalManager(org, { platformAdmin: true, label: 'cf02c', permissions: [PermissionFlag.STAFF_CREATE, PermissionFlag.STAFF_VIEW] }); // same set as `second`: one canonical role, one permission set
     const totp = new FreshTotpCodes(app, factory);
     const { ctx } = await totp.enrol(actor);
     await platformAdmin.revoke(ctx, second.userId, { reason: 'cf02 demotion test', code: await totp.code(actor) });
