@@ -3,6 +3,15 @@ import { DataSource } from 'typeorm';
 import { runScopedForOrg } from '../../core/database/scoped-job';
 import { withAdvisoryLock } from '../../core/locking/advisory-lock';
 import { OutboxRetentionConfig, OutboxRetentionTable, runOutboxRetentionCycle } from './outbox-retention.job';
+import {
+  NO_RETENTION_OVERRIDE,
+  PERSONAL_DATA_RETENTION_OFF,
+  PersonalDataRetentionConfig,
+  PersonalDataStepReport,
+  refusalLines,
+  RetentionOverride,
+  runPersonalDataRetention,
+} from './personal-data-retention.job';
 import { runTokenCleanupCycle, TOKEN_CLEANUP_BATCH, TokenCleanupResult } from './token-cleanup.job';
 
 /**
@@ -28,6 +37,9 @@ import { runTokenCleanupCycle, TOKEN_CLEANUP_BATCH, TokenCleanupResult } from '.
  *                           24 h after enqueue (floor fixed in SQL), ONLY while CREWFLOW_AUDIT_SINK=none — no destination,
  *                           so nothing will ever ship them (development and tests; production refuses to start with `none`).
  *                           Never core.audit_log. System scope (the definer is the only path; no tenant context).
+ *   6-8. notifications, sessions, login-history   Phase D-1 N1-N4 (owner H15 / H49): read / unread notifications, ended
+ *                           sessions whose refresh family is dead, login history. Each gated by its own *_RETENTION_MODE
+ *                           (default off), behind the 10 % guard with the one-day override: personal-data-retention.job.ts.
  *
  * WHAT IT NEVER DELETES: audit_log (insert-only), attendance, payroll and anything they depend on (6-year legal
  * retention). NEVER_DELETE_TABLE_PATTERNS is checked against DAILY_RETENTION_TARGETS when this module loads (fail closed:
@@ -50,7 +62,16 @@ import { runTokenCleanupCycle, TOKEN_CLEANUP_BATCH, TokenCleanupResult } from '.
  */
 
 /** The retention steps, in run order. */
-export const DAILY_RETENTION_STEPS = Object.freeze(['auth-tokens', 'oauth-transaction-state', 'outbox', 'ai-conversations', 'audit-ship-unshipped'] as const);
+export const DAILY_RETENTION_STEPS = Object.freeze([
+  'auth-tokens',
+  'oauth-transaction-state',
+  'outbox',
+  'ai-conversations',
+  'audit-ship-unshipped',
+  'notifications',
+  'sessions',
+  'login-history',
+] as const);
 export type DailyRetentionStepName = (typeof DAILY_RETENTION_STEPS)[number];
 
 export interface DailyRetentionTarget {
@@ -86,6 +107,26 @@ export const DAILY_RETENTION_TARGETS: readonly DailyRetentionTarget[] = Object.f
     fn: 'core.audit_ship_pending_purge_unshipped(integer)',
     tables: ['core.audit_ship_pending'],
     window: '24 h after enqueue (fixed in SQL); only while CREWFLOW_AUDIT_SINK=none',
+  },
+  {
+    step: 'notifications',
+    fn: 'core.purge_expired_notifications(interval,interval,integer,boolean)',
+    // push_delivery rows go with their notification (ON DELETE CASCADE).
+    tables: ['core.notification', 'core.push_delivery'],
+    window: 'read: NOTIFICATION_RETENTION_READ_DAYS (floor 90 d); unread: NOTIFICATION_RETENTION_UNREAD_DAYS (floor 180 d); both from created_at',
+  },
+  {
+    step: 'sessions',
+    fn: 'core.worker_cleanup_user_sessions(interval,integer,boolean)',
+    // login_handoff rows go with their source session (ON DELETE CASCADE).
+    tables: ['core.user_session', 'core.login_handoff'],
+    window: 'SESSION_RETENTION_DAYS (floor 30 d) after revocation / idle / absolute expiry, and only once the refresh family is dead',
+  },
+  {
+    step: 'login-history',
+    fn: 'core.worker_cleanup_login_history(interval,integer,boolean)',
+    tables: ['core.login_history'],
+    window: 'LOGIN_HISTORY_RETENTION_DAYS (floor 365 d), never while a ship row is pending',
   },
 ]);
 
@@ -163,6 +204,10 @@ export interface DailyRetentionConfig {
   aiMode: 'off' | 'report' | 'purge';
   /** #432 O5 (a): true ONLY when the security audit sink is `none` (no destination); absent = the step is skipped. */
   auditShipPurge?: boolean;
+  /** Phase D-1 N1-N4 (*_RETENTION_MODE / *_DAYS); absent = all three steps off. */
+  personalData?: PersonalDataRetentionConfig;
+  /** RETENTION_PURGE_OVERRIDE_DATE + _STEPS, parsed (parseRetentionOverride); absent = no override. */
+  retentionOverride?: RetentionOverride;
 }
 
 /** #432: rows per call of core.audit_ship_pending_purge_unshipped (the definer clamps to 10 000), and calls per run (× capScale). */
@@ -251,6 +296,10 @@ export interface DailyRetentionStepReport {
   capped?: boolean;
   /** SQLSTATE or error class name only. */
   error?: string;
+  /** N1-N4: scopes the 10 % guard refused (counts and period only). */
+  refusals?: PersonalDataStepReport['refusals'];
+  /** N1-N4: the one-day override lifted the 10 % refusal for this step. */
+  overridden?: boolean;
 }
 
 export interface DailyRetentionResult {
@@ -271,6 +320,7 @@ export interface DailyRetentionDeps {
   runTokenCleanup?: typeof runTokenCleanupCycle;
   runOutboxRetention?: typeof runOutboxRetentionCycle;
   runAuditShipPurge?: typeof runAuditShipUnshippedPurge;
+  runPersonalData?: typeof runPersonalDataRetention;
 }
 
 /** SQLSTATE (five characters) when the driver gave one, else the error's class name; never the message. */
@@ -373,6 +423,19 @@ export async function runDailyRetentionCycle(deps: DailyRetentionDeps, config: D
     steps.push({ step: 'audit-ship-unshipped', status: 'failed', rows: {}, error: errorLabelOf(error) });
   }
 
+  // 6-8. Phase D-1 N1-N4 (each owner-gated, off by default; every step isolated inside, so this never throws per step).
+  try {
+    const personal = await (deps.runPersonalData ?? runPersonalDataRetention)(
+      { runtimeDataSource: deps.runtimeDataSource, lockDataSource: deps.lockDataSource, tenantContext: deps.tenantContext, sleep: deps.sleep },
+      config.personalData ?? PERSONAL_DATA_RETENTION_OFF,
+      { pauseMs, capScale, ...budget, override: config.retentionOverride ?? NO_RETENTION_OVERRIDE, errorLabel: errorLabelOf },
+    );
+    steps.push(...personal);
+  } catch (error) {
+    const label = errorLabelOf(error);
+    for (const step of ['notifications', 'sessions', 'login-history'] as const) steps.push({ step, status: 'failed', rows: {}, error: label });
+  }
+
   return { steps };
 }
 
@@ -406,6 +469,8 @@ export function reportDailyRetentionResult(result: DailyRetentionResult, logger:
     total += Object.values(s.rows).reduce((a, b) => a + b, 0);
     const verb = s.mode === 'report' ? 'would delete (report mode, nothing deleted)' : 'deleted';
     logger.log(`daily retention: step ${s.step} ${verb}: ${rowsText(s.rows)}${s.batches !== undefined ? ` batches=${s.batches}` : ''}`);
+    if (s.overridden) logger.warn(`daily retention: step ${s.step} ran with the one-day 10 % guard override (RETENTION_PURGE_OVERRIDE_DATE / _STEPS)`);
+    for (const line of refusalLines(s)) logger.warn(line);
     if (s.capped) logger.warn(`daily retention: step ${s.step} stopped at its cap; the rest is handled on the next run`);
   }
   const failed = result.steps.filter((s) => s.status === 'failed');

@@ -51,6 +51,9 @@ const ALLOWED = Object.freeze({
   // SECURITY DEFINER bodies (rab_secure_owner) — the only write path for these two tables.
   'packages/rab-server/src/database/typeorm/core/host-label-namespace-sql.ts': ['released_host_label'],
   'packages/rab-server/src/database/typeorm/core/login-handoff-sql.ts': ['login_handoff'],
+  // Phase D-1 N3 (owner H49, SQL-REVIEW §93.2): core.worker_cleanup_user_sessions deletes ended sessions whose refresh
+  // family is dead (login_handoff rows go by ON DELETE CASCADE, not a write site here).
+  'packages/rab-server/src/database/typeorm/core/retention-purge-sql.ts': ['user_session'],
   // Session lifecycle owners.
   'packages/rab-server/src/engine/core-modules/auth/token/services/refresh-token.service.ts': ['user_session'],
   'packages/rab-server/src/engine/core-modules/auth/services/session-validity.service.ts': ['user_session'],

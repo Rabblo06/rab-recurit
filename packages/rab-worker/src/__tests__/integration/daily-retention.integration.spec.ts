@@ -197,6 +197,10 @@ describe('daily retention job (idle-quiet E)', () => {
   // ------------------------------------------------------------------------------------------- never delete
 
   const targetTables = [...new Set(DAILY_RETENTION_TARGETS.flatMap((t) => t.tables))];
+  /** Writes other than DELETE a target function may make (SQL-REVIEW §102 A2, owner H49). */
+  const REVIEWED_INSERTS: Record<string, string[]> = {
+    'core.purge_expired_notifications(interval,interval,integer,boolean)': ['core.notification_inbox_revision'],
+  };
 
   it('catalog: every allow-listed function deletes only from allow-listed tables (no TRUNCATE)', async () => {
     for (const t of DAILY_RETENTION_TARGETS) {
@@ -208,8 +212,12 @@ describe('daily retention job (idle-quiet E)', () => {
       // only touch an allow-listed table (today none of these functions updates anything).
       expect([t.fn, /\bEXECUTE\b/i.test(def)]).toEqual([t.fn, false]);
       // `FOR UPDATE [SKIP LOCKED]` is a row lock, not a write: excluded.
-      const updated = [...String(def).matchAll(/(?<!FOR\s+)\bUPDATE\s+(?:ONLY\s+)?([A-Za-z_."]+)/gi)].map((m) => m[1]!.replace(/"/g, ''));
+      // `ON CONFLICT ... DO UPDATE SET` updates the INSERT's own row (checked with the inserts below), not another table.
+      const updated = [...String(def).matchAll(/(?<!FOR\s+|DO\s+)\bUPDATE\s+(?:ONLY\s+)?([A-Za-z_."]+)/gi)].map((m) => m[1]!.replace(/"/g, ''));
       for (const table of updated) expect([t.fn, table, t.tables.includes(table)]).toEqual([t.fn, table, true]);
+      // Phase D-1 A2: the only write besides the deletes is the inbox-revision bump of the notification purge.
+      const inserted = [...String(def).matchAll(/\bINSERT\s+INTO\s+([A-Za-z_."]+)/gi)].map((m) => m[1]!.replace(/"/g, ''));
+      expect([t.fn, inserted]).toEqual([t.fn, REVIEWED_INSERTS[t.fn] ?? []]);
       const deleted = [...String(def).matchAll(/\bDELETE\s+FROM\s+(?:ONLY\s+)?([A-Za-z_."]+)/gi)].map((m) => m[1]!.replace(/"/g, ''));
       expect(deleted.length).toBeGreaterThan(0);
       for (const table of deleted) expect([t.fn, table, t.tables.includes(table)]).toEqual([t.fn, table, true]);
@@ -269,7 +277,16 @@ describe('daily retention job (idle-quiet E)', () => {
     await email('SENT', 400);
     const before = await auditCount();
     const result = await run(config({ aiMode: 'report' }));
-    expect(result.steps.map((s) => s.step)).toEqual(['auth-tokens', 'oauth-transaction-state', 'outbox', 'ai-conversations', 'audit-ship-unshipped']);
+    expect(result.steps.map((s) => s.step)).toEqual([
+      'auth-tokens',
+      'oauth-transaction-state',
+      'outbox',
+      'ai-conversations',
+      'audit-ship-unshipped',
+      'notifications',
+      'sessions',
+      'login-history',
+    ]);
     expect(result.steps.filter((s) => s.status === 'failed')).toEqual([]);
     expect(result.steps.find((s) => s.step === 'ai-conversations')).toMatchObject({ status: 'ran', mode: 'report' });
     expect(await auditCount()).toBe(before);
