@@ -420,6 +420,77 @@ void main() {
       await capture(tester, '02-sent-shift');
     });
 
+    testWidgets(
+      'a request older than the 90-day list window still shows its other responses',
+      (tester) async {
+        // M3: the unfiltered /offers no longer carries this request's offers.
+        final f = rosterFixture()..offersOutsideWindow = true;
+        await mount(
+          tester,
+          f,
+          page: (_) => const VenueSentShiftDetail(shiftId: 'shift-0'),
+        );
+        // One explicit seat-date read around the request (two days either side).
+        String day(DateTime d) => d.toUtc().toIso8601String().substring(0, 10);
+        final start = DateTime.parse(f.shifts.first['startsAt'] as String);
+        final end = DateTime.parse(f.shifts.first['endsAt'] as String);
+        final dated = f.offerQueries
+            .where((q) => q.containsKey('shiftDateFrom'))
+            .toList();
+        expect(dated, hasLength(1));
+        expect(
+          dated.single['shiftDateFrom'],
+          day(start.subtract(const Duration(days: 2))),
+        );
+        expect(
+          dated.single['shiftDateTo'],
+          day(end.add(const Duration(days: 2))),
+        );
+        // Alice accepted: still listed under Other responses, never "Confirmed".
+        expect(find.text('Other responses'), findsOneWidget);
+        expect(find.text('Alice Example'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'without report.view, an old request\'s confirmed staff come from its own offers',
+      (tester) async {
+        final f = rosterFixture()
+          ..offersOutsideWindow = true
+          ..reportView = false;
+        await mount(
+          tester,
+          f,
+          page: (_) => const VenueSentShiftDetail(shiftId: 'shift-0'),
+        );
+        expect(f.reportRequests, isEmpty);
+        for (final id in ['staff-1', 'staff-2']) {
+          expect(
+            find.byKey(ValueKey('sent-confirmed-row-$id')),
+            findsOneWidget,
+          );
+        }
+        expect(find.text('Other responses'), findsOneWidget);
+      },
+    );
+
+    testWidgets('a request inside the window reads no extra offers', (
+      tester,
+    ) async {
+      final f = rosterFixture();
+      await mount(
+        tester,
+        f,
+        page: (_) => const VenueSentShiftDetail(shiftId: 'shift-0'),
+      );
+      expect(find.text('Other responses'), findsOneWidget);
+      expect(
+        f.offerQueries.where((q) => q.containsKey('shiftDateFrom')),
+        isEmpty,
+      );
+    });
+
     testWidgets('a request that is gone shows a clear message', (tester) async {
       final f = rosterFixture();
       await mount(

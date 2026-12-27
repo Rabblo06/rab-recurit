@@ -814,12 +814,41 @@ class VenueManagerProvider extends ChangeNotifier {
     ),
   );
 
+  /// The offers of ONE sent request, for its detail screen. The full refresh
+  /// reads `/offers` with no date filter, which the server windows for a
+  /// Venue Manager to seats starting at most 90 days ago (M3). A request
+  /// older than that has its offers missing from [offers]: then they are read
+  /// with an explicit seat-date filter around the request (an explicit filter
+  /// replaces the window; the server still scopes it to this manager's
+  /// venues) and only this shift's are kept. Display only: the server decides
+  /// every action.
+  Future<List<OfferSummary>> offersForSentShift(SentShift shift) async {
+    final listed = offers.where((o) => o.shiftId == shift.id).toList();
+    final listedStaff = listed.map((o) => o.staffProfileId).toSet().length;
+    if (listedStaff >= shift.count('sent')) return listed;
+    String day(DateTime d) => d.toUtc().toIso8601String().substring(0, 10);
+    // Two days either side: a seat's own window can differ from the request's.
+    final from = day(shift.start.subtract(const Duration(days: 2)));
+    final to = day(shift.end.add(const Duration(days: 2)));
+    final rows = await all('/offers?shiftDateFrom=$from&shiftDateTo=$to');
+    return rows
+        .map(OfferSummary.fromJson)
+        .where((o) => o.shiftId == shift.id)
+        .toList();
+  }
+
   /// The confirmed seats of ONE shift. With `report.view` they come from the
   /// shift report (assignment-level, with real attendance); a report for a
   /// different shift is refused rather than shown under this shift's header.
   /// Without it, from this shift's `manager_confirmed` offers (no attendance).
-  Future<ShiftRoster> loadRoster(String shiftId) async {
-    if (!allows('report.view')) return ShiftRoster.fromOffers(shiftId, offers);
+  /// [shiftOffers] (from [offersForSentShift]) replaces the windowed list.
+  Future<ShiftRoster> loadRoster(
+    String shiftId, {
+    List<OfferSummary>? shiftOffers,
+  }) async {
+    if (!allows('report.view')) {
+      return ShiftRoster.fromOffers(shiftId, shiftOffers ?? offers);
+    }
     final report = await loadReport(shiftId);
     if (report.shiftId != shiftId) {
       throw StateError('The report returned belongs to another shift.');
