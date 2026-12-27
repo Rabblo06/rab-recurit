@@ -15,8 +15,10 @@ import type { CurrentProfile } from '../../../shared/hooks/useCurrentProfile';
  * - Nothing changes yet: the server mails a link to the new address (valid 1 hour) and the email changes only when the
  *   link is opened (ConfirmEmailChange). Until then this section says "check your new inbox" and offers a resend after
  *   the server's cool-down. The countdown is display only; the server enforces it.
- * - "In use elsewhere" and "the same as now" get one message, so this screen never tells anyone whether an address
- *   has an account.
+ * - Owner H118 (27 Dec 18:30, Twenty's way): an address another account uses (here or in another organisation, or
+ *   taken in a race) answers 409 `EMAIL_ALREADY_IN_USE` → "This email is already in use."; the same address as now
+ *   answers 409 `EMAIL_UNAVAILABLE`. The server's daily limit (429 `RATE_LIMITED`, the same answer for a free or a
+ *   used address) caps how many addresses anyone can probe here.
  *
  * tw-be's contract (27 Dec, final once the organisation-setting SQL is approved): `POST /profile/email`
  * `{ newEmail, code? }` → 202 `{ pendingEmail, resendAvailableAt, expiresAt }`; `POST /profile/email/resend` → 202
@@ -41,6 +43,7 @@ export const COPY = {
     'Your organisation doesn’t let members change their email here. Ask your manager if it needs to change.',
   invalidEmail: 'Enter a valid email address.',
   unavailable: 'You can’t use that email address. Enter a different one.',
+  inUse: 'This email is already in use.',
   codeNeeded:
     'Enter the 6-digit code from your authenticator app to confirm this change.',
   codeInvalid:
@@ -83,6 +86,8 @@ function retryMessage(seconds: unknown): string {
     typeof seconds === 'number' && seconds > 0 ? Math.ceil(seconds) : null;
   if (s === null)
     return 'Too many attempts. Please wait a few minutes and try again.';
+  if (s >= 2 * 60 * 60)
+    return `Too many attempts. Try again in ${Math.ceil(s / 3600)} hours.`;
   return s < 60
     ? `Too many attempts. Try again in ${s} seconds.`
     : `Too many attempts. Try again in ${Math.ceil(s / 60)} minutes.`;
@@ -206,6 +211,8 @@ export default function EmailChangeSection({
         setEditing(false);
         setError({ field: 'form', message: COPY.multipleWorkspaces });
         void qc.invalidateQueries({ queryKey: ['profile'] });
+      } else if (refusal === 'EMAIL_ALREADY_IN_USE') {
+        setError({ field: 'email', message: COPY.inUse });
       } else if (refusal === 'EMAIL_UNAVAILABLE' || status === 409) {
         setError({ field: 'email', message: COPY.unavailable });
       } else if (refusal === 'EMAIL_CHANGE_NOT_ALLOWED') {

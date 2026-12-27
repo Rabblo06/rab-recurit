@@ -206,14 +206,33 @@ describe('EmailChangeSection — a person changes their own email (owner H103, l
     expect(codeField).toHaveAttribute('aria-invalid', 'true');
   });
 
+  it('an address another account uses (409 EMAIL_ALREADY_IN_USE, owner H118) says so', async () => {
+    mockApi.post.mockRejectedValueOnce(
+      refusal(409, { code: 'EMAIL_ALREADY_IN_USE' }),
+    );
+    mount(allowed, false);
+    fireEvent.click(screen.getByRole('button', { name: 'Change email' }));
+    typeEmail('taken@example.test');
+    await waitFor(() =>
+      expect(
+        screen.getByRole('button', { name: 'Send verification link' }),
+      ).toBeEnabled(),
+    );
+    send();
+    expect(
+      await screen.findByText('This email is already in use.'),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/Check your new inbox/)).toBeNull();
+  });
+
   it.each([
     [
-      'in use (409 EMAIL_UNAVAILABLE)',
+      'the same address (409 EMAIL_UNAVAILABLE)',
       refusal(409, { code: 'EMAIL_UNAVAILABLE' }),
     ],
     ['any other 409', refusal(409, {})],
   ])(
-    'an address the server refuses as %s gets the one uniform message',
+    'an address the server refuses as %s gets the unavailable message',
     async (_name, error) => {
       mockApi.post.mockRejectedValueOnce(error);
       mount(allowed, false);
@@ -268,6 +287,11 @@ describe('EmailChangeSection — a person changes their own email (owner H103, l
       '429 with retryAfter',
       refusal(429, { code: 'RATE_LIMITED', retryAfter: 120 }),
       'Too many attempts. Try again in 2 minutes.',
+    ],
+    [
+      '429 RATE_LIMITED from the daily limit (hours away)',
+      refusal(429, { code: 'RATE_LIMITED', retryAfter: 20 * 60 * 60 }),
+      'Too many attempts. Try again in 20 hours.',
     ],
     [
       'a 400 carrying a refusal code (not a typo)',
