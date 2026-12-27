@@ -4,22 +4,8 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from '../../../shared/lib/toast';
 import AdminActionDialog from './AdminActionDialog';
 import { ADMIN_ERROR_TEXT, adminApi, formatDateTime, fullName, initials, patchCachedAdminUser, roleLabel, shortId, type AdminUser } from './adminPanelApi';
-import ResetTwoFactorDialog from './ResetTwoFactorDialog';
 
 export const INSPECT_OFF = 'Inspect is turned off in this release (organisation isolation policy, 15 Oct 2026).';
-export const RESET_TOOLTIP = {
-  off: 'This user has not turned on 2FA, so there is nothing to reset.',
-  self: 'Use Settings → Account to change your own two-factor authentication.',
-  admin: 'Resetting another platform admin needs a second administrator; this isn’t available yet.',
-};
-
-/** Why Reset 2FA is unavailable for this row (null = available). Same rules the server enforces, shown up front. */
-export function resetBlockedReason(user: Pick<AdminUser, 'id' | 'isPlatformAdmin' | 'twoFactor'>, meId: string | undefined): string | null {
-  if (meId && user.id === meId) return RESET_TOOLTIP.self;
-  if (user.isPlatformAdmin) return RESET_TOOLTIP.admin;
-  if (!user.twoFactor.enabled) return RESET_TOOLTIP.off;
-  return null;
-}
 
 const STATUS_TONE: Record<string, string> = { active: 'ap-ok', invited: 'ap-info', suspended: 'ap-warn', deactivated: 'ap-bad', invite_expired: 'ap-bad' };
 const STATUS_LABEL: Record<string, string> = { active: 'Active', invited: 'Invited', suspended: 'Suspended', deactivated: 'Deactivated', invite_expired: 'Invite expired', unknown: 'Unknown' };
@@ -27,11 +13,12 @@ const PROVIDER_LABEL = { password: 'Password', google: 'Google', microsoft: 'Mic
 
 /**
  * One user's admin card (mockup v2 `#userResult`). Every value comes from `GET /admin/users/:id/summary`; the actions call
- * the real routes through the shared reason + step-up dialog. Inspect stays OFF (owner decision D3).
+ * the real routes through the shared reason + step-up dialog. Inspect stays OFF (owner decision D3). There is no
+ * "Reset 2FA": the admin reset of another user's factor was removed (owner 27 Dec 2026, like Twenty).
  */
-export default function UserResultCard({ user, meId, onReset }: { user: AdminUser; meId?: string; onReset: (r: { name: string; revokedSessions: number }) => void }) {
+export default function UserResultCard({ user, meId }: { user: AdminUser; meId?: string }) {
   const qc = useQueryClient();
-  const [dialog, setDialog] = useState<'revoke' | 'mfa' | 'grant' | null>(null);
+  const [dialog, setDialog] = useState<'revoke' | 'grant' | null>(null);
   const { data: summary, isLoading, isError } = useQuery({
     queryKey: ['admin', 'users', 'summary', user.id],
     queryFn: () => adminApi.userSummary(user.id),
@@ -39,7 +26,6 @@ export default function UserResultCard({ user, meId, onReset }: { user: AdminUse
   });
   const name = fullName(user);
   const isMe = meId === user.id;
-  const blocked = resetBlockedReason(user, meId);
   const s = summary;
 
   return (
@@ -59,7 +45,6 @@ export default function UserResultCard({ user, meId, onReset }: { user: AdminUse
           <button type="button" className="ap-btn ap-sm" disabled={isMe} title={isMe ? 'To sign yourself out of other devices, use Settings → Profile → Devices.' : undefined} onClick={() => setDialog('revoke')}>
             Sign out everywhere
           </button>
-          <button type="button" className="ap-btn ap-sm" disabled={blocked !== null} title={blocked ?? undefined} onClick={() => setDialog('mfa')}>Reset 2FA</button>
           {!user.isPlatformAdmin && (
             <button type="button" className="ap-btn ap-sm" onClick={() => setDialog('grant')}>Make platform admin</button>
           )}
@@ -109,13 +94,10 @@ export default function UserResultCard({ user, meId, onReset }: { user: AdminUse
           onClose={() => setDialog(null)}
         />
       )}
-      {dialog === 'mfa' && (
-        <ResetTwoFactorDialog userId={user.id} userLabel={name} onClose={() => setDialog(null)} onDone={(r) => onReset({ name, revokedSessions: r.revokedSessions })} />
-      )}
       {dialog === 'grant' && (
         <AdminActionDialog
           title="Add a platform admin"
-          body={`Platform admins can see every organisation, suspend organisations and reset 2FA. ${name} will be signed out everywhere and must sign in again. Confirm with your password (and your code if you use 2FA), or leave it empty to be asked.`}
+          body={`Platform admins can see every organisation and suspend organisations. ${name} will be signed out everywhere and must sign in again. Confirm with your password (and your code if you use 2FA), or leave it empty to be asked.`}
           confirmLabel="Add platform admin"
           errorText={ADMIN_ERROR_TEXT}
           failureText={`Could not make ${name} a platform admin. Please try again.`}

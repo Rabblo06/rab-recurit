@@ -1,12 +1,12 @@
 import 'reflect-metadata';
 import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
-import { createHash } from 'node:crypto';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
 
 import { AppModule } from '../../app.module';
 import { AuthCacheRedisClientProvider } from '../../engine/core-modules/auth/services/auth-cache-redis-client.provider';
+import { MfaManagementService } from '../../engine/core-modules/auth/services/mfa-management.service';
 import { PasswordHashingService } from '../../engine/core-modules/auth/services/password-hashing.service';
 import { EnvironmentService } from '../../engine/core-modules/environment/environment.service';
 import { EnvironmentVariables } from '../../engine/core-modules/environment/environment-variables';
@@ -27,18 +27,18 @@ import { integrationTestDatabaseReady } from '../../database/typeorm/core/integr
  *   #9–#11      enrolled staff / venue manager verify on mobile; enrolment ON MOBILE is verified on web and mobile
  *   #13–#15     recovery code once, TOTP step reuse, parallel recovery-code consumption (one success)
  *   #16         disable needs proof and leaves nothing behind (password accounts; SSO-only in account-security-sso)
- *   #17         refresh refused after an admin reset and after deactivation
+ *   #17         refresh refused after deactivation
  *   #18         organisation suspension / deactivation between challenge and verify (host: account-security-host-recheck)
  *   #19         organisation isolation
  *   P2          mobile tokens reach ONLY the self-service MFA routes
  *   P3          old mobile clients (no `X-Client-Capabilities: mfa-verify`) get CLIENT_UPDATE_REQUIRED — no challenge/session
- *   P4          admin reset: reason, step-up, per-admin limit, platform-admin target refused, target sessions revoked
+ *   P4          REMOVED (owner 27 Dec 2026, like Twenty): the platform-admin reset of another account's factor is a 404
+ *               and changes nothing (factor, recovery codes, sessions, refresh tokens, audit, email)
  *   P7          security notification emails, with no secret in them
  */
 const RUN = integrationTestDatabaseReady();
 const describeIfDb = RUN ? describe : describe.skip;
 const ORIGIN = 'http://localhost:5173';
-const sha256 = (v: string) => createHash('sha256').update(v).digest('hex');
 
 describeIfDb('account security step 1 — optional 2FA, verified everywhere once enrolled (integration)', () => {
   jest.setTimeout(600_000);
@@ -79,8 +79,6 @@ describeIfDb('account security step 1 — optional 2FA, verified everywhere once
       mfa_enabled_at: Date | null;
     };
   const unusedCodes = async (userId: string) => (await owner.query(`SELECT count(*)::int AS n FROM core.user_mfa_recovery_code WHERE user_id = $1 AND used_at IS NULL`, [userId]))[0].n as number;
-  const sidOf = (token: string) => (JSON.parse(Buffer.from(token.split('.')[1]!, 'base64url').toString('utf8')) as { sid: string }).sid;
-  const grantKey = (sid: string) => `crewflow:test:step-up:${sha256(sid)}`;
 
   async function managerIn(label: string, opts: { platformAdmin?: boolean } = {}) {
     return factory.createOrganisationWithManagers(1, { permissions: 'production', workspace: true, label, firstIsPlatformAdmin: opts.platformAdmin });
@@ -219,7 +217,7 @@ describeIfDb('account security step 1 — optional 2FA, verified everywhere once
     }
   });
 
-  it('P2 (abuse): a mobile credential reaches ONLY the self-service MFA routes — never step-up or the admin reset, and a manager-tier phone token still cannot reach console APIs', async () => {
+  it('P2 (abuse): a mobile credential reaches ONLY the self-service MFA routes — never step-up or another account\'s factor (the removed admin reset is a 404), and a manager-tier phone token still cannot reach console APIs', async () => {
     const { organisation, managers } = await managerIn('as4', { platformAdmin: true });
     const admin = managers[0]!;
     const staff = await factory.createStaff(organisation, { owner: admin, label: 'as4s' });
@@ -233,7 +231,7 @@ describeIfDb('account security step 1 — optional 2FA, verified everywhere once
     const { accessToken: adminPhone } = await mobileToken(admin, 'staff_app');
     expect((await mobileReq('get', '/rest/v1/auth/mfa', adminPhone)).status).toBe(200);
     const reset = await mobileReq('post', `/rest/v1/admin/users/${staff.userId}/mfa/reset`, adminPhone).send({ reason: 'phone token', currentPassword: admin.password });
-    expect(reset.status).toBe(403);
+    expect(reset.status).toBe(404); // owner 27 Dec 2026: the route no longer exists
     expect((await mobileReq('get', '/rest/v1/roles', adminPhone)).status).toBe(403);
     expect((await mobileReq('post', '/rest/v1/auth/microsoft/reauthenticate', adminPhone).send({})).status).toBe(403);
     expect((await mfaRow(staff.userId)).totp_enabled).toBe(false);
@@ -394,80 +392,53 @@ describeIfDb('account security step 1 — optional 2FA, verified everywhere once
     expect(mails.filter((m) => m.rendered_subject.includes('Two-factor') || m.rendered_subject.includes('recovery')).every((m) => m.job_type === 'NOTIFICATION')).toBe(true);
   });
 
-  // ---------------------------------------------------------------- P4 + #17
+  // ---------------------------------------------------------------- P4 (removed) + #17
 
-  it('P4 (abuse): an active PLATFORM ADMIN target is refused (MFA_RESET_REQUIRES_SECOND_ADMIN, audited, nothing changes)', async () => {
-    const { managers } = await managerIn('as10', { platformAdmin: true });
-    const admin = managers[0]!;
-    const otherAdmin = (await managerIn('as10b', { platformAdmin: true })).managers[0]!;
-    await enrolOver(otherAdmin, await webToken(otherAdmin), false);
-    const res = await http().post(`/rest/v1/admin/users/${otherAdmin.userId}/mfa/reset`).set(bearer(await webToken(admin))).send({ reason: 'lost phone', currentPassword: admin.password });
-    expect(res.status).toBe(409);
-    expect(res.body.code).toBe('MFA_RESET_REQUIRES_SECOND_ADMIN');
-    expect((await mfaRow(otherAdmin.userId)).totp_enabled).toBe(true);
-    const [audit] = await owner.query(`SELECT metadata FROM core.audit_log WHERE action = 'user.mfa_reset_refused' AND target_user_id = $1`, [otherAdmin.userId]);
-    expect(audit.metadata).toMatchObject({ refusal: 'target_is_platform_admin', reason: 'lost phone' });
-    expect(await auditCount(otherAdmin.userId, 'user.mfa_reset_by_admin')).toBe(0);
-  });
-
-  it('P4 / #17: a reset by step-up grant (no inline password) revokes every session AND refresh token of the target, emails them, and a refresh afterwards is refused', async () => {
+  it('P4 REMOVED (abuse, owner 27 Dec 2026, like Twenty): a platform admin with a fresh step-up AND an inline password gets 404 from POST /admin/users/:userId/mfa/reset, and nothing about the target changes', async () => {
     const { organisation, managers } = await managerIn('as11', { platformAdmin: true });
     const admin = managers[0]!;
     const staff = await factory.createStaff(organisation, { owner: admin, label: 'as11s' });
     await earlyInStep(8);
     const { accessToken } = await mobileToken(staff);
-    const { secret } = await enrolOver(staff, accessToken, true);
+    const { secret, recoveryCodes } = await enrolOver(staff, accessToken, true);
+    expect(recoveryCodes.length).toBeGreaterThan(0);
     const signedIn = await verify((await loginMobile(staff)).body.challengeToken, codeAt(secret, 0), true);
-    const { refreshToken, accessToken: liveToken } = signedIn.body as { refreshToken: string; accessToken: string };
+    expect(signedIn.status).toBe(200);
+    const liveToken = signedIn.body.accessToken as string;
+    const liveRefreshTokens = async (userId: string) =>
+      (await owner.query(`SELECT count(*)::int AS n FROM core.refresh_token WHERE user_id = $1 AND revoked_at IS NULL`, [userId]))[0].n as number;
+    const factorBefore = await mfaRow(staff.userId);
+    const codesBefore = await unusedCodes(staff.userId);
+    const sessionsBefore = await liveSessions(staff.userId);
+    const refreshBefore = await liveRefreshTokens(staff.userId);
+    expect(codesBefore).toBeGreaterThan(0);
 
+    // The strongest proof the old route accepted: a fresh step-up grant, and the admin's password inline as well.
     const adminToken = await webToken(admin);
-    await redis.client.del(grantKey(sidOf(adminToken))); // a STALE admin session
-    const stale = await http().post(`/rest/v1/admin/users/${staff.userId}/mfa/reset`).set(bearer(adminToken)).send({ reason: 'lost phone' });
-    expect(stale.status).toBe(403);
-    expect(stale.body).toMatchObject({ code: 'STEP_UP_REQUIRED', mfa: false });
-    // A code without a password is no proof either.
-    expect((await http().post(`/rest/v1/admin/users/${staff.userId}/mfa/reset`).set(bearer(adminToken)).send({ reason: 'lost phone', code: '123456' })).status).toBe(403);
-    expect((await mfaRow(staff.userId)).totp_enabled).toBe(true);
-
     expect((await http().post('/rest/v1/auth/step-up').set(bearer(adminToken)).send({ currentPassword: admin.password })).status).toBe(200);
-    const done = await http().post(`/rest/v1/admin/users/${staff.userId}/mfa/reset`).set(bearer(adminToken)).send({ reason: '  Lost phone (ticket 7)  ' });
-    expect(done.status).toBe(200);
-    expect(done.body).toMatchObject({ reset: true });
-    expect(done.body.revokedSessions).toBeGreaterThanOrEqual(2);
-    expect(await liveSessions(staff.userId)).toBe(0);
-    expect((await owner.query(`SELECT count(*)::int AS n FROM core.refresh_token WHERE user_id = $1 AND revoked_at IS NULL`, [staff.userId]))[0].n).toBe(0);
-    expect((await mobileReq('get', '/rest/v1/auth/me', liveToken)).status).toBe(401);
-    const refresh = await http().post('/rest/v1/auth/refresh').set('x-client-platform', 'mobile').send({ refreshToken });
-    expect(refresh.status).toBe(401);
-    expect(refresh.body.accessToken).toBeUndefined();
-    const [mail] = await owner.query(`SELECT organisation_id, rendered_subject, rendered_text FROM core.email_outbox WHERE target_user_id = $1 AND rendered_subject LIKE 'An administrator reset%'`, [staff.userId]);
-    expect(mail).toMatchObject({ organisation_id: staff.organisationId });
-    expect(mail.rendered_text).not.toContain('ticket 7'); // the reason is for the audit trail, not the email
-    const reasons = await owner.query(`SELECT metadata->>'reason' AS reason FROM core.audit_log WHERE action = 'user.mfa_reset_by_admin' AND target_user_id = $1`, [staff.userId]);
-    expect(reasons.map((r: { reason: string }) => r.reason)).toEqual(['Lost phone (ticket 7)', 'Lost phone (ticket 7)']);
-    // The account signs in with the password again (2FA is optional) — on an old client too.
-    expect((await loginMobile(staff, { caps: null })).status).toBe(200);
-  });
-
-  it('P4 (abuse): the per-admin limit refuses the 6th reset attempt in an hour with 429 MFA_RESET_RATE_LIMITED + Retry-After, even when every attempt failed', async () => {
-    const { organisation, managers } = await managerIn('as12', { platformAdmin: true });
-    const admin = managers[0]!;
-    const staff = await factory.createStaff(organisation, { owner: admin, label: 'as12s' });
-    const adminToken = await webToken(admin);
-    const previous = process.env.RAB_DISABLE_RATE_LIMIT;
-    process.env.RAB_DISABLE_RATE_LIMIT = 'false';
-    try {
-      for (let i = 0; i < 5; i++) {
-        expect((await http().post(`/rest/v1/admin/users/${staff.userId}/mfa/reset`).set(bearer(adminToken)).send({ reason: 'probe', currentPassword: 'wrong' })).status).toBe(403);
-      }
-      const limited = await http().post(`/rest/v1/admin/users/${staff.userId}/mfa/reset`).set(bearer(adminToken)).send({ reason: 'probe', currentPassword: admin.password });
-      expect(limited.status).toBe(429);
-      expect(limited.body.code).toBe('MFA_RESET_RATE_LIMITED');
-      expect(Number(limited.headers['retry-after'])).toBeGreaterThan(0);
-    } finally {
-      if (previous === undefined) delete process.env.RAB_DISABLE_RATE_LIMIT;
-      else process.env.RAB_DISABLE_RATE_LIMIT = previous;
+    for (const body of [{ reason: 'Lost phone (ticket 7)' }, { reason: 'Lost phone (ticket 7)', currentPassword: admin.password }]) {
+      const res = await http().post(`/rest/v1/admin/users/${staff.userId}/mfa/reset`).set(bearer(adminToken)).send(body);
+      expect(res.status).toBe(404);
     }
+
+    const after = await mfaRow(staff.userId);
+    expect(after.totp_enabled).toBe(true);
+    expect(Buffer.compare(after.totp_secret_encrypted!, factorBefore.totp_secret_encrypted!)).toBe(0);
+    expect(after.mfa_enabled_at?.getTime()).toBe(factorBefore.mfa_enabled_at?.getTime());
+    expect(await unusedCodes(staff.userId)).toBe(codesBefore);
+    expect(await liveSessions(staff.userId)).toBe(sessionsBefore);
+    expect(await liveRefreshTokens(staff.userId)).toBe(refreshBefore);
+    const status = await mobileReq('get', '/rest/v1/auth/mfa', liveToken);
+    expect(status.status).toBe(200); // the target's session is still live
+    expect(status.body.enabled).toBe(true);
+    for (const who of [staff.userId, admin.userId]) {
+      expect(await auditCount(who, 'user.mfa_reset_by_admin')).toBe(0);
+      expect(await auditCount(who, 'user.mfa_reset_refused')).toBe(0);
+    }
+    const mails = await owner.query(`SELECT count(*)::int AS n FROM core.email_outbox WHERE target_user_id = $1 AND rendered_subject LIKE 'An administrator reset%'`, [staff.userId]);
+    expect(mails[0].n).toBe(0);
+    // Layer 2: no service method is left for a job, a CLI command or another service to call.
+    expect('adminReset' in MfaManagementService.prototype).toBe(false);
   });
 
   it('#17: a refresh after the account is deactivated is refused', async () => {
@@ -527,7 +498,7 @@ describeIfDb('account security step 1 — optional 2FA, verified everywhere once
       await owner.query(`UPDATE core.organisation SET password_auth_enabled = true WHERE id = $1`, [a.organisation.id]);
     }
     const crossReset = await http().post(`/rest/v1/admin/users/${managerB.userId}/mfa/reset`).set(bearer(tokenA)).send({ reason: 'cross org', currentPassword: managerA.password });
-    expect(crossReset.status).toBe(403);
+    expect(crossReset.status).toBe(404); // the admin reset was removed (owner 27 Dec 2026)
     expect((await mfaRow(managerB.userId)).totp_enabled).toBe(true);
     // Self-service is strictly the caller's own account: A's status says nothing about B.
     expect((await http().get('/rest/v1/auth/mfa').set(bearer(tokenA))).body.enabled).toBe(false);

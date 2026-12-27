@@ -340,8 +340,8 @@ export interface StepUpProof {
 
 /**
  * Writes a server-CONFIRMED change of one user into every cached Admin-panel user row (search results, recent users, the
- * card's summary), so a card never offers an action the server has just made impossible (e.g. "Reset 2FA" right after a
- * reset). Only for outcomes the server answered; the queries are refetched afterwards anyway.
+ * card's summary), so a card never offers an action the server has just made impossible (e.g. "Make platform admin"
+ * right after a grant). Only for outcomes the server answered; the queries are refetched afterwards anyway.
  */
 export function patchCachedAdminUser(
   qc: QueryClient,
@@ -430,21 +430,6 @@ export const adminApi = {
     (await api.get<{ ceo: { invitationStatus: string; pendingInvite: { sendNumber: number } | null } | null }>(`/admin/organisations/${encodeURIComponent(id)}`)).data,
 };
 
-/**
- * Admin "Reset 2FA" — ONE small adapter for the account-security step-1 contract (2026-10-24):
- *   POST /admin/users/:userId/mfa/reset  { reason (3–500), currentPassword?, code? }  →  { reset: true, revokedSessions }
- * Proof inline (password + own code only if enrolled) when the dialog collected a password; otherwise `{ reason }` alone
- * and the shared StepUpHost handles 403 STEP_UP_REQUIRED. Never double-prompts.
- */
-export async function resetTwoFactor(userId: string, input: { reason: string } & StepUpProof): Promise<{ reset: true; revokedSessions: number }> {
-  const body: Record<string, string> = { reason: input.reason };
-  if (input.currentPassword) {
-    body.currentPassword = input.currentPassword;
-    if (input.code) body.code = input.code;
-  }
-  return (await api.post<{ reset: true; revokedSessions: number }>(`/admin/users/${encodeURIComponent(userId)}/mfa/reset`, body)).data;
-}
-
 export interface OrganisationSuspensionStatus {
   organisationId: string;
   suspended: boolean;
@@ -464,16 +449,6 @@ export const ADMIN_ERROR_TEXT: Record<string, string> = {
   INVALID_JOB_IDS: 'Select between 1 and 100 jobs.',
   NO_BODY: 'This email carried a one-time link that was cleared. Ask the user to request a new link.',
   DELIVERY_UNCERTAIN: 'The provider may already have sent this email, so it was not replayed.',
-};
-
-/** User-facing text for the reset contract's error codes (the shared normaliser covers everything else). */
-export const RESET_2FA_ERROR_TEXT: Record<string, string> = {
-  STEP_UP_REQUIRED: ADMIN_ERROR_TEXT.STEP_UP_REQUIRED!,
-  MFA_RESET_SELF: 'You can’t reset your own two-factor authentication here. Use Settings → Account.',
-  STEP_UP_MFA_INVALID: 'That code didn’t work. Enter the current code from your own authenticator app.',
-  MFA_NOT_ENABLED: 'This user hasn’t turned on two-factor authentication, so there is nothing to reset.',
-  MFA_RESET_REQUIRES_SECOND_ADMIN: 'Resetting another platform admin needs a second administrator; this isn’t available yet.',
-  MFA_RESET_RATE_LIMITED: 'You’ve reached the limit of 5 resets an hour. Try again later.',
 };
 
 export const AUDIT_ACTION_LABELS: Record<string, string> = {

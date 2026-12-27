@@ -60,7 +60,7 @@ describe('routeCacheControl / finalCacheControl (H24 policy)', () => {
     '/rest/v1/workspace/security',
     '/rest/v1/admin/security',
     `/rest/v1/admin/organisations/${ID}/settings/security`,
-    `/rest/v1/admin/users/${ID}/mfa/reset`,
+    `/rest/v1/admin/users/${ID}/sessions/revoke`,
     '/rest/v1/payroll/period?month=2026-12',
     '/rest/v1/payroll/me/payslips',
     '/rest/v1/payroll/settings/holiday-pay',

@@ -9,7 +9,6 @@ import { useFeedbackMutation } from '../../../shared/hooks/useFeedbackMutation';
 import { toast } from '../../../shared/lib/toast';
 import AdminActionDialog from './AdminActionDialog';
 import { ADMIN_ERROR_TEXT, adminApi } from './adminPanelApi';
-import ResetTwoFactorDialog from './ResetTwoFactorDialog';
 import OrganisationSettingsSection from './OrganisationSettingsSection';
 
 interface ManagerDetail {
@@ -156,7 +155,6 @@ export default function OrganisationDetailDrawer({
   };
 
   const ceoActions = useCeoInviteActions(organisationId, invalidate);
-  const [resetCeo, setResetCeo] = useState(false);
 
   function close() {
     ceoActions.reset();
@@ -189,13 +187,6 @@ export default function OrganisationDetailDrawer({
 
             <CeoInviteSection manager={org.ceo} actions={ceoActions} />
 
-            {org.ceo && org.ceo.accountStatus === 'active' && (
-              <div className="detail-group">
-                <div className="detail-group-title">Two-factor authentication</div>
-                <p className="cell-muted" style={{ margin: '0 4px 8px' }}>If the CEO lost their authenticator, reset it after confirming their identity out of band. They’ll be signed out and can set it up again.</p>
-                <button type="button" className="btn btn-outline" style={{ margin: '0 4px' }} onClick={() => setResetCeo(true)}>Reset two-factor authentication</button>
-              </div>
-            )}
             {ceoActions.resendOpen && org.ceo && (
               <AdminActionDialog
                 title="Resend the CEO invitation"
@@ -213,7 +204,6 @@ export default function OrganisationDetailDrawer({
                 onClose={() => ceoActions.setResendOpen(false)}
               />
             )}
-            {resetCeo && org.ceo && <ResetTwoFactorDialog userId={org.ceo.id} userLabel={`${org.ceo.firstName} ${org.ceo.lastName}`.trim() || org.ceo.email} onClose={() => setResetCeo(false)} />}
 
             <div className="detail-group">
               <div className="detail-group-title">Initial Manager</div>

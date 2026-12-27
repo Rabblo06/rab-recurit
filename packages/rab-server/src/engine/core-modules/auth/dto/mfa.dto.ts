@@ -1,4 +1,3 @@
-import { Transform } from 'class-transformer';
 import { IsIn, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
 
 import { ACTION_BOUND_STEP_UP_ACTIONS, ActionBoundStepUpAction } from '../services/step-up-reauth.service';
@@ -68,29 +67,4 @@ export class MfaStepUpNowDto extends MfaStepUpDto {
   @IsOptional()
   @IsIn(ACTION_BOUND_STEP_UP_ACTIONS)
   action?: ActionBoundStepUpAction;
-}
-
-/**
- * Account security step 1 (P4): a platform administrator resets ANOTHER account's second factor. `reason` is required
- * (trimmed, 3–500 characters) and stored in the audit events of both organisations. Proof: `currentPassword` (+ the
- * admin's own `code` only when the admin is enrolled), or none inline and a fresh step-up grant of this session.
- */
-export class AdminMfaResetDto {
-  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
-  @IsString()
-  @MinLength(3)
-  @MaxLength(500)
-  reason!: string;
-
-  @IsOptional()
-  @IsString()
-  @MinLength(1)
-  @MaxLength(1024)
-  currentPassword?: string;
-
-  @IsOptional()
-  @IsString()
-  @MinLength(6)
-  @MaxLength(64)
-  code?: string;
 }

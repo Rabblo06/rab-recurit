@@ -1,14 +1,12 @@
 import { motion as arcMotion } from 'framer-motion';
 import { SearchField } from '../../../shared/components/arc/search-field/search-field';
 import { useRef, useState } from 'react';
-import { IconCheck } from '@tabler/icons-react';
 import { useQuery } from '@tanstack/react-query';
 
 import { toast } from '../../../shared/lib/toast';
 import { adminApi, formatDate, fullName, type AdminOrganisation, type AdminUser } from './adminPanelApi';
 import OrganisationResultCard from './OrganisationResultCard';
 import PlatformAdminsTable from './PlatformAdminsTable';
-import ResetTwoFactorDialog from './ResetTwoFactorDialog';
 import UserResultCard from './UserResultCard';
 import UserSecurityTable from './UserSecurityTable';
 
@@ -31,11 +29,9 @@ export default function GeneralTab({ meId }: { meId?: string }) {
   const [query, setQuery] = useState('');
   const [role, setRole] = useState('');
   // The selected row is kept as its id and read from the CURRENT results, so a card never shows (and acts on) a frozen
-  // copy after a reset / grant changed it server-side. The clicked row is only a fallback while it is not in the results.
+  // copy after a grant changed it server-side. The clicked row is only a fallback while it is not in the results.
   const [selectedUser, setSelectedUser] = useState<AdminUser | null>(null);
   const [selectedOrg, setSelectedOrg] = useState<AdminOrganisation | null>(null);
-  const [resetFor, setResetFor] = useState<AdminUser | null>(null);
-  const [resetDone, setResetDone] = useState<{ userId: string; name: string; revokedSessions: number } | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   const users = useQuery({
@@ -55,7 +51,6 @@ export default function GeneralTab({ meId }: { meId?: string }) {
     setQuery(q);
     setSelectedUser(null);
     setSelectedOrg(null);
-    setResetDone(null); // the confirmation belongs to the previous look-up
   }
 
   const v = general.data;
@@ -104,8 +99,8 @@ export default function GeneralTab({ meId }: { meId?: string }) {
         </div>
         <form className="ap-row" onSubmit={search} role="search">
           <div className="ap-seg" role="group" aria-label="Look up type">
-            <button type="button" aria-pressed={mode === 'user'} onClick={() => { setMode('user'); setQuery(''); setInput(''); setResetDone(null); }}>User</button>
-            <button type="button" aria-pressed={mode === 'org'} onClick={() => { setMode('org'); setQuery(''); setInput(''); setResetDone(null); }}>Organisation</button>
+            <button type="button" aria-pressed={mode === 'user'} onClick={() => { setMode('user'); setQuery(''); setInput(''); }}>User</button>
+            <button type="button" aria-pressed={mode === 'org'} onClick={() => { setMode('org'); setQuery(''); setInput(''); }}>Organisation</button>
           </div>
           <SearchField label="Search"
             ref={inputRef}
@@ -122,19 +117,8 @@ export default function GeneralTab({ meId }: { meId?: string }) {
 
         {mode === 'user' && (
           <>
-            {resetDone && (
-              <p className="ap-callout ap-success">
-                <IconCheck size={16} aria-hidden="true" />
-                Two-factor authentication was reset for {resetDone.name}. {resetDone.revokedSessions} session{resetDone.revokedSessions === 1 ? ' was' : 's were'} ended.
-              </p>
-            )}
             {shownUser && (
-              <UserResultCard
-                key={shownUser.id}
-                user={shownUser}
-                meId={meId}
-                onReset={(r) => setResetDone({ userId: shownUser.id, ...r })}
-              />
+              <UserResultCard key={shownUser.id} user={shownUser} meId={meId} />
             )}
             <UserSecurityTable
               users={userResults}
@@ -144,14 +128,7 @@ export default function GeneralTab({ meId }: { meId?: string }) {
               onRole={setRole}
               meId={meId}
               selectedId={shownUser?.id ?? null}
-              onSelect={(u) => {
-                setSelectedUser(u);
-                if (resetDone && resetDone.userId !== u.id) setResetDone(null);
-              }}
-              onReset={(u) => {
-                setResetDone(null);
-                setResetFor(u);
-              }}
+              onSelect={setSelectedUser}
             />
           </>
         )}
@@ -224,15 +201,6 @@ export default function GeneralTab({ meId }: { meId?: string }) {
           </table>
         </div>
       </section>
-
-      {resetFor && (
-        <ResetTwoFactorDialog
-          userId={resetFor.id}
-          userLabel={fullName(resetFor)}
-          onClose={() => setResetFor(null)}
-          onDone={(r) => setResetDone({ userId: resetFor.id, name: fullName(resetFor), revokedSessions: r.revokedSessions })}
-        />
-      )}
     </>
   );
 }

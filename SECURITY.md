@@ -110,8 +110,8 @@ addresses behave the same:
 - **Managing MFA:** turning it off or regenerating codes always needs the password and a current code.
 - **Step-up:** a grant lasts `AUTH_STEP_UP_WINDOW_SECONDS`=300. The older password-only step-up actions still accept
   the password alone unless `AUTH_STEP_UP_MFA_FOR_LEGACY_ACTIONS`=true.
-- **Admin reset:** a platform administrator can reset another user's MFA. The reset is audited and revokes the target's
-  sessions.
+- **No admin reset:** nobody can reset another user's MFA (owner decision 27 Dec 2026, like Twenty; the former
+  `POST /rest/v1/admin/users/:userId/mfa/reset` answers 404). A user who lost their phone signs in with a recovery code.
 
 **Key separation** (wave 2, `secret-encryption/keyring.util.ts`; see the secrets table above):
 - Each key role is derived from `APP_SECRET` by HKDF under its own purpose label, unless a dedicated key is configured.

@@ -1055,10 +1055,13 @@ the code whatever the switches say. The path is a second account:
 1. `grant-platform-admin` (owner CLI one-off on rab-api, section 7 "Operations commands") on a second ACTIVE,
    email-verified account that has a manager profile.
 2. That account signs in and enrols an authenticator (forced by step 1).
-3. It runs the audited MFA reset on the locked-out admin (the Admin panel user search, or `POST
-   /rest/v1/admin/users/:userId/mfa/reset` with a written reason, its own password and its current code). The reset revokes the
-   target's sessions and is in the audit log and the external audit sink.
-4. The locked-out admin signs in and enrols again. Revoke the second account's platform-admin grant if it was temporary.
+3. **Correction (27 Dec 2026):** the second account can NOT reset the locked-out admin's two-factor. There is no reset of
+   another account's two-factor in Crewflow any more (owner decision 27 Dec 2026, like Twenty: `POST
+   /rest/v1/admin/users/:userId/mfa/reset` was removed and answers 404). Even before that, a reset of another ACTIVE platform
+   administrator was always refused (409 `MFA_RESET_REQUIRES_SECOND_ADMIN`), so this step never worked for this case.
+4. What is true today: the locked-out admin gets back in only with one of their own recovery codes. If none is left, this
+   runbook has no tested procedure yet; the owner is being asked. Do not improvise one with database changes. The second
+   account (steps 1-2) still lets you operate the platform meanwhile; revoke its grant later if it was temporary.
 
 **The override (last resort, audited):** `AUTH_MFA_PLATFORM_ADMIN_OVERRIDE_UNSAFE=<a written reason, at least 20
 characters, e.g. the incident number>` in `runtime.env`, together with `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=false`, lets rab-api
