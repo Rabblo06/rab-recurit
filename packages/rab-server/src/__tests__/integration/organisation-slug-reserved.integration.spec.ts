@@ -94,6 +94,11 @@ describeIfDb('BUG-016: organisation_slug_taken refuses reserved host labels', ()
     await expect(resolveUniqueSlug(`API Team ${sfx}`)).resolves.toBe(`org-api-team-${sfx}`);
     await expect(resolveUniqueSlug(`WWW Cafe ${sfx}`)).resolves.toBe(`org-www-cafe-${sfx}`);
     await expect(resolveUniqueSlug(`Crewflow Partners ${sfx}`)).resolves.toBe(`org-crewflow-partners-${sfx}`);
+    // A name that is exactly a prefix stem: `api` is reserved and so is every `api-N`, so it gets the org- prefix too
+    // (`org-api`, or the next free `org-api-N` if another suite holds it), never a 409 after 50 round trips.
+    await expect(resolveUniqueSlug('API')).resolves.toMatch(/^org-api(-\d+)?$/);
+    await expect(resolveUniqueSlug('WWW')).resolves.toMatch(/^org-www(-\d+)?$/);
+    await expect(resolveUniqueSlug('Crewflow')).resolves.toMatch(/^org-crewflow(-\d+)?$/);
     expect(Date.now() - started).toBeLessThan(30_000);
     // `demo` is reserved as an exact label only; `demo-2` is free unless another suite took it.
     if (!(await taken(app, 'demo-2', NIL))) await expect(resolveUniqueSlug('Demo')).resolves.toBe('demo-2');

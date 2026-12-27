@@ -831,14 +831,16 @@ export class OrganisationOnboardingService {
   /**
    * The first free slug among `base`, `base-2` … `base-${MAX_SLUG_ATTEMPTS}`. BUG-016 (H39 B1 option a): since
    * `organisation_slug_taken` refuses reserved host labels, a base caught by a reserved PREFIX rule (for example "API Team"
-   * → `api-team`) would make every `${base}-N` reserved too, so such a base is prefixed with `org-` (`org-api-team`). A base
+   * → `api-team`) would make every `${base}-N` reserved too, so such a base is prefixed with `org-` (`org-api-team`). The
+   * same holds for a base that is exactly a prefix stem ("API" → `api`, "WWW", "Crewflow"): `api` itself does not match
+   * `^api-`, but every suffix candidate `api-N` does, so the test is also run on `${slug}-` (`org-api`). A base
    * that is reserved only as an exact label (`demo`, or the `organisation` fallback) keeps its name and gets `-2`. After
    * MAX_SLUG_ATTEMPTS taken candidates onboarding fails with a clear 409 instead of looping without end.
    */
   private async resolveUniqueSlug(name: string): Promise<string> {
     // Linear-time slug (engine/utils/slug.util.ts; byte-identical to the previous regex trim, CodeQL js/polynomial-redos).
     const slug = slugify(name, '-', 'organisation');
-    const base = RESERVED_SLUG_PREFIX.test(slug) ? `org-${slug}` : slug;
+    const base = RESERVED_SLUG_PREFIX.test(slug) || RESERVED_SLUG_PREFIX.test(`${slug}-`) ? `org-${slug}` : slug;
     for (let attempt = 1; attempt <= MAX_SLUG_ATTEMPTS; attempt += 1) {
       const candidate = attempt === 1 ? base : `${base}-${attempt}`;
       // `p_exclude_org_id` can never be a real organisation's id here — NIL_UUID makes the

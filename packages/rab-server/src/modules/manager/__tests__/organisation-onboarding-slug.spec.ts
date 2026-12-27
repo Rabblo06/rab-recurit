@@ -54,6 +54,18 @@ describe('OrganisationOnboardingService slug resolution (BUG-016)', () => {
     expect(asked).toEqual(['org-api-team']);
   });
 
+  it.each([
+    ['API', 'org-api'],
+    ['WWW', 'org-www'],
+    ['Crewflow', 'org-crewflow'],
+  ])('a base that is exactly a reserved prefix stem (%s) is prefixed with org- on the first query, never 50 round trips', async (name, expected) => {
+    // `api` is an exact reserved label AND every `api-N` matches the `api-` prefix rule, so without the prefix every
+    // candidate would be taken and onboarding would end in a 409 after MAX_SLUG_ATTEMPTS queries (security review L1).
+    const { resolve, asked } = build((slug) => slug === 'api' || slug === 'www' || slug === 'crewflow' || /^(api|www|crewflow)-/.test(slug));
+    expect(await resolve(name)).toBe(expected);
+    expect(asked).toEqual([expected]);
+  });
+
   it('a base reserved only as an exact label keeps its name and gets -2', async () => {
     const { resolve, asked } = build((slug) => slug === 'demo');
     expect(await resolve('Demo')).toBe('demo-2');

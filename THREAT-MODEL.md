@@ -16257,8 +16257,10 @@ the host-label namespace keeps for the platform. Onboarding's `resolveUniqueSlug
 
 ### Actor → action → consequence closed
 - A person onboarding an organisation named, for example, "API" or "WWW" → would get `api` / `www` as the organisation's
-  subdomain, a host the platform reserves (cookie scope, phishing look-alike of a platform host) → now gets `org-api` /
-  `org-www` (prefix rule) or `name-2` (exact label), never the reserved label.
+  subdomain, a host the platform reserves (cookie scope, phishing look-alike of a platform host) → now never gets the
+  reserved label: a name caught by a reserved prefix ("API Team" → `org-api-team`) or that is exactly a prefix stem
+  ("API" / "WWW" / "Crewflow" → `org-api` / `org-www` / `org-crewflow`, because every `api-N` is prefix-reserved too) gets
+  the `org-` prefix on the first query; a name reserved only as an exact label ("Demo") gets `demo-2`.
 - A platform admin → `PATCH /rest/v1/admin/organisations/:id/settings/domain` to a reserved label → 409 "This subdomain is
   already taken." (the same answer as for a slug another organisation holds, so the route does not reveal which labels are
   reserved), slug unchanged.
@@ -16269,7 +16271,8 @@ the host-label namespace keeps for the platform. Onboarding's `resolveUniqueSlug
   (`RETURN core.host_label_is_reserved(v) OR …` the unchanged existing checks). Owner, SECURITY DEFINER, `search_path`
   and EXECUTE grants are checked before and after and must be identical (else the migration throws). Authority check
   (rab_secure_owner) first. down() restores the previous body byte for byte. Transactional.
-- `organisation-onboarding.service.ts`: a base caught by `HOST_LABEL_RESERVED_PREFIX_PATTERN` is prefixed `org-`;
+- `organisation-onboarding.service.ts`: a base caught by `HOST_LABEL_RESERVED_PREFIX_PATTERN`, or whose `${base}-` is
+  (an exact prefix stem: `api`, `www`, `crewflow`), is prefixed `org-`;
   `MAX_SLUG_ATTEMPTS = 50`, then `ConflictException`.
 - The insert/update trigger is unchanged (owner H39 B). The semantic posture golden's body hash for the function changes
   (pg16/17/18, same hash); nothing else.
@@ -16286,10 +16289,12 @@ the host-label namespace keeps for the platform. Onboarding's `resolveUniqueSlug
 ### Tests
 `organisation-slug-reserved.integration.spec.ts`: reserved labels (exact, prefix, `xn--`, empty) are taken with the NIL id
 and with the organisation's own id; crewflow_app gets the same answer; free and collision controls; onboarding names
-(`API Team …` → `org-api-team-…`, WWW/Crewflow likewise, `Demo` → `demo-2`, `!!!` → `organisation-N`); the function's
+(`API Team …` → `org-api-team-…`, WWW/Crewflow likewise, `API`/`WWW`/`Crewflow` → `org-api`/`org-www`/`org-crewflow`,
+`Demo` → `demo-2`, `!!!` → `organisation-N`); the function's
 owner/definer/search_path/grants are unchanged; down()/up() round trip; re-run is a no-op; refusal as crewflow_app.
 `host-label-namespace.integration.spec.ts`: the exact `platform` label is taken. `settings-abuse-cases.integration.spec.ts`:
 a platform admin moving an organisation onto seven reserved labels gets 409 with the "already taken" message and the slug
 is unchanged; an organisation holding a reserved slug re-saves it (200), cannot move to another reserved one (409), can
 move to a free one. Unit `organisation-onboarding-slug.spec.ts`: exactly 50 queries then the 409; the 50th candidate;
-the `org-` prefix; the exact-label `-2`; the `organisation` fallback.
+the `org-` prefix (including the bare stems `API`/`WWW`/`Crewflow` on the first query); the exact-label `-2`; the
+`organisation` fallback.
