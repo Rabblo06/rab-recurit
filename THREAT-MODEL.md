@@ -16215,3 +16215,29 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   - `TwoFactorSettingsTests.swift`: both refusal codes map to that text.
   - `SessionTests.swift` `testSessionEndedByServerWipesLocallyWithoutCallingLogout`: no request at all; tokens, user and push registration cleared; epoch moved on; no expiry notice.
   - XCTest runs in CI only (no macOS here).
+
+## 2026-12-27 — iPhone: new recovery codes need a current authenticator code only (owner rules R.2, 26 Dec 21:00, like Twenty; branch tw-fe/iphone-backup-codes-code-only, on top of tw-fe/h67-turn-off-iphone; client only, no SQL)
+
+- **Surface (`packages/rab-iphone`):**
+  - `TwoFactorAPI.regenerateRecoveryCodes(code:)` sends `{code}` and nothing else.
+  - `TwoFactorProofModel`: `.regenerate` asks for no password and offers no "Use a recovery code instead". `asksPassword` and `allowsRecoveryCode` are true for turn-off only.
+  - `RegenerateCodesView` no longer takes `hasPassword`. A Google or Microsoft account can now get new codes on the phone, because no web-only re-authentication is involved.
+  - `TwoFactorErrorText.codeOnlyMessage(for:)` maps the refusals.
+- **Twenty reference (main 1cfdd015):** backup codes are created by the user with their current TOTP code (step-up on the code only).
+- **Actor → action → consequence considered:**
+  - *Someone with an unlocked phone replaces the codes:* they need a current authenticator code, which the server checks and spends. The old set stops working and the new set is shown once, behind the existing sensitive-content shield.
+  - *A backup code used to mint new backup codes:* not offered, and refused by the server. Only the authenticator proves possession of the factor.
+  - *Refusals:*
+    - `STEP_UP_MFA_INVALID` → "That code didn't work…";
+    - `STEP_UP_MFA_REQUIRED` → "Enter the 6-digit code…";
+    - an older server's `STEP_UP_REQUIRED` or plain 403 → "For your security, sign out and sign back in, then try again."
+    - None of them points at a password.
+    - The code is cleared, and nothing is retried automatically.
+- **Docs:** the `/auth/mfa/recovery-codes` row in `docs/API_CONTRACT_MAP.md`.
+- **Tests (XCTest, CI only):** `TwoFactorSettingsTests.swift`:
+  - a code alone submits, and only `{code}` is sent;
+  - code-only for password and SSO accounts;
+  - a recovery code can't submit;
+  - turn-off still asks for both;
+  - each refusal's text, with the code cleared;
+  - no automatic retry.

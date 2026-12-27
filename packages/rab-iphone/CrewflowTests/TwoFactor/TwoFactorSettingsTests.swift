@@ -437,20 +437,59 @@ final class TwoFactorFlowTests: XCTestCase {
             request.url!.path == "/rest/v1/auth/mfa/recovery-codes" ? .json(200, codesJSON) : .json(404, #"{"message":"Not found."}"#)
         }
         let model = TwoFactorProofModel(action: .regenerate, api: api, hasPassword: true)
-        model.password = "correct horse"
         model.code = "123456"
+        XCTAssertTrue(model.canSubmit, "a code alone is enough (R.2)")
         await model.submit()
+        XCTAssertEqual(server.requests(to: "/auth/mfa/recovery-codes").first?.jsonBody as? [String: String], ["code": "123456"], "only the code is sent")
         XCTAssertEqual(model.outcome, .newCodes(["AAAA-BBBB-CCCC-DDDD", "EEEE-FFFF-GGGG-HHHH"]))
         XCTAssertFalse(model.acknowledged)
         XCTAssertFalse(model.canSubmit, "nothing more to send once the codes are shown")
 
         server.setHandler { _ in .json(503, #"{"message":"Service Unavailable"}"#) }
         let second = TwoFactorProofModel(action: .regenerate, api: api, hasPassword: true)
-        second.password = "correct horse"
         second.code = "123456"
         await second.submit()
         XCTAssertEqual(second.error, TwoFactorErrorText.uncertain)
         XCTAssertEqual(server.requests(to: "/auth/mfa/recovery-codes").count, 2, "one call each, no automatic retry")
+    }
+
+    /// Owner rules R.2: new recovery codes take a current authenticator code
+    /// only, for a password account and a Google or Microsoft one alike.
+    func testRegenerateIsCodeOnly() async throws {
+        let (api, _) = try makeAPI()
+        for hasPassword in [true, false] {
+            let model = TwoFactorProofModel(action: .regenerate, api: api, hasPassword: hasPassword)
+            XCTAssertFalse(model.asksPassword)
+            XCTAssertFalse(model.allowsRecoveryCode)
+            model.toggleRecoveryCode()
+            model.recoveryCode = "AAAA-BBBB-CCCC-DDDD"
+            XCTAssertFalse(model.canSubmit, "a recovery code can't create recovery codes")
+            model.code = "123456"
+            XCTAssertTrue(model.canSubmit)
+        }
+        let turnOff = TwoFactorProofModel(action: .turnOff, api: api, hasPassword: true)
+        XCTAssertTrue(turnOff.asksPassword)
+        XCTAssertTrue(turnOff.allowsRecoveryCode)
+    }
+
+    func testRegenerateRefusalsNeverPointAtAPassword() async throws {
+        let (api, _) = try makeAPI()
+        let cases: [(String, String)] = [
+            (#"{"statusCode":403,"code":"STEP_UP_MFA_INVALID","message":"x"}"#, TwoFactorErrorText.wrongCode),
+            (#"{"statusCode":403,"code":"STEP_UP_MFA_REQUIRED","message":"x"}"#, TwoFactorErrorText.codeNeeded),
+            (#"{"statusCode":403,"code":"STEP_UP_REQUIRED","message":"x"}"#, TwoFactorErrorText.signInAgain),
+            (#"{"statusCode":403,"message":"Re-enter your current password to continue."}"#, TwoFactorErrorText.signInAgain),
+        ]
+        for (body, expected) in cases {
+            server.reset()
+            server.setHandler { _ in .json(403, body) }
+            let model = TwoFactorProofModel(action: .regenerate, api: api, hasPassword: true)
+            model.code = "123456"
+            await model.submit()
+            XCTAssertNil(model.outcome, body)
+            XCTAssertEqual(model.error, expected, body)
+            XCTAssertEqual(model.code, "", "the code is cleared")
+        }
     }
 
     func testAlreadyOffCountsAsTurnedOff() async throws {

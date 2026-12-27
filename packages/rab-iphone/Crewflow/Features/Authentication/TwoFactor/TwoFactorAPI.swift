@@ -175,8 +175,11 @@ struct TwoFactorAPI {
         try await api.post("/auth/mfa/enrolment/confirm", body: CodeBody(code: code), as: RecoveryCodesResponse.self).recoveryCodes
     }
 
-    func regenerateRecoveryCodes(currentPassword: String?, code: String) async throws -> [String] {
-        try await api.post("/auth/mfa/recovery-codes", body: ProofBody(currentPassword: currentPassword, code: code), as: RecoveryCodesResponse.self).recoveryCodes
+    /// Owner rules R.2: a current authenticator code, and nothing else. 403
+    /// `STEP_UP_MFA_REQUIRED` / `STEP_UP_MFA_INVALID`, 409 `MFA_NOT_ENABLED`,
+    /// 429 `MFA_RATE_LIMITED` (tw-be's contract).
+    func regenerateRecoveryCodes(code: String) async throws -> [String] {
+        try await api.post("/auth/mfa/recovery-codes", body: CodeBody(code: code), as: RecoveryCodesResponse.self).recoveryCodes
     }
 
     /// Owner rules R.1 (26 Dec 21:00): turning off your own two-factor signs you
@@ -254,5 +257,30 @@ enum TwoFactorErrorText {
             return wrongPassword
         }
         return apiError.userMessage
+    }
+
+    /// An older server still asking a code-only action (R.2) for a sign-in
+    /// window: signing in again opens one.
+    static let signInAgain = "For your security, sign out and sign back in, then try again."
+    static let codeNeeded = "Enter the 6-digit code from your authenticator app."
+
+    /// New recovery codes (R.2) take a code only, so no refusal points at a
+    /// password or offers a recovery code.
+    static func codeOnlyMessage(for error: Error) -> String {
+        guard let apiError = error as? APIError, !apiError.isUncertainOutcome else { return message(for: error) }
+        switch apiError.code {
+        case "STEP_UP_MFA_INVALID", "MFA_CODE_INVALID":
+            return wrongCode
+        case "STEP_UP_MFA_REQUIRED":
+            return codeNeeded
+        case "STEP_UP_REQUIRED":
+            return signInAgain
+        default:
+            break
+        }
+        if case .forbidden(let payload) = apiError, payload.code == nil {
+            return signInAgain
+        }
+        return message(for: error)
     }
 }
