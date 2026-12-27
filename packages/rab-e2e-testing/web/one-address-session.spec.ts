@@ -54,8 +54,7 @@ async function stepShown(control: Locator): Promise<void> {
 }
 
 async function passwordStep(page: Page, email: string, password: string): Promise<void> {
-  await paceSignedOutPageLoad();
-  await page.goto('/login');
+  await loadSignInPage(page);
   const start = page.getByRole('button', { name: 'Continue with email' });
   await stepShown(start);
   await start.click();
@@ -102,13 +101,20 @@ const ABANDONED_NAVIGATION = /NS_BINDING_ABORTED|NS_ERROR_FAILURE|Not attached t
 // browser-initiated GET / (Sec-Fetch-Site: none, reused connection), which loaded. Playwright passes Juggler's error
 // code through as is, so a code Juggler has no name for arrives as "<unknown error>". Other browsers never match it.
 const FIREFOX_ABANDONED_NAVIGATION = /page\.reload: <unknown error>$/m;
+// WebKit only, BUG-041 (owner question H117): "page.reload: Navigation canceled by policy check" (CI run 52099151890
+// attempt 2, 62b8cdea6, single-webkit: the first test's reloadSignedOut right after the sign-out, fullLoad's reload). The
+// app's own redirect to /login (api.ts clearSessionAndRedirect) started first, and WebKit cancelled the reload in its
+// navigation-policy step: the same supersession that "Frame load interrupted" reports later in a load. Other browsers
+// never match it.
+const WEBKIT_ABANDONED_NAVIGATION = /page\.reload: Navigation canceled by policy check/;
 
 function isAbandonedNavigation(page: Page, error: unknown): boolean {
   const message = String(error);
   if (ABANDONED_NAVIGATION.test(message)) return true;
+  const browserName = page.context().browser()?.browserType().name();
   return (
-    page.context().browser()?.browserType().name() === 'firefox' &&
-    FIREFOX_ABANDONED_NAVIGATION.test(message)
+    (browserName === 'firefox' && FIREFOX_ABANDONED_NAVIGATION.test(message)) ||
+    (browserName === 'webkit' && WEBKIT_ABANDONED_NAVIGATION.test(message))
   );
 }
 
@@ -143,6 +149,31 @@ async function fullLoad(page: Page): Promise<void> {
 
 async function expectFreshDocument(page: Page): Promise<void> {
   expect(await page.evaluate((marker) => (window as unknown as Record<string, unknown>)[marker], FRESH_MARKER)).toBeUndefined();
+}
+
+/**
+ * BUG-041: the sign-in screen as a NEW document. Right after a sign-out the app's own redirect to /login
+ * (api.ts clearSessionAndRedirect) can still be in flight, and it then abandons this goto ("interrupted by another
+ * navigation to /login": CI run 52099151890 attempt 1, 62b8cdea6, single-webkit). Same retry as `fullLoad`: the page is
+ * marked first, an abandoned attempt waits (bounded) for the navigation that won, and the next attempt loads /login again.
+ * Afterwards the marker must be gone, so a goto that never loaded a new document still fails.
+ */
+async function loadSignInPage(page: Page): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    await paceSignedOutPageLoad();
+    try {
+      await page.evaluate((marker) => {
+        (window as unknown as Record<string, unknown>)[marker] = true;
+      }, FRESH_MARKER);
+      await page.goto('/login');
+      break;
+    } catch (error) {
+      if (attempt >= 3 || !isAbandonedNavigation(page, error)) throw error;
+      await page.waitForEvent('load', { timeout: SUPERSEDING_LOAD_MS }).catch(() => undefined);
+    }
+  }
+  await expect(page).toHaveURL('/login');
+  await expectFreshDocument(page);
 }
 
 /** A signed-in full page load: still signed in afterwards. */
