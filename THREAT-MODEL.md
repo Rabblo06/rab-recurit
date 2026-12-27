@@ -16296,10 +16296,10 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   - `lane-d-mobile-mfa.integration.spec.ts`: an enforced manager's mobile enrol challenge now needs the token, and a
     build without it gets `CLIENT_UPDATE_REQUIRED` and no session.
 
-## 2026-12-27 — Recruit §8 S8-3b: the Worker's invite clean-up stops setting search_path (branch s8names/s8-3b-invite-cleanup; SQL pending owner review in plan-docs/s8names-SQL-DRAFT.md)
+## 2026-12-27 — Recruit §8 S8-3b: the Worker's invite clean-up stops setting search_path (branch s8names/s8-3b-invite-cleanup; SQL-REVIEW §122 as approved by the owner, H109 27 Dec 22:40)
 
 - **What changes:** `findBlockingDependency` and `clearLevel22WorkspaceReferences` (`account-invite-cleanup.job.ts`) switch between the core scope and a READY workspace schema with the `businessTables(manager)` binding and the `rab.organisation_id` / `rab.workspace_id` GUCs only. Their four `set_config('search_path', …)` statements are removed and their three `rab.*` statements lose the `search_path` item. The entry binding and the entry GUCs are restored exactly as before, and the per-candidate savepoint still rolls a failed candidate back. Like Twenty, which never sets search_path (`engine/workspace-datasource/utils/get-workspace-schema-name.util.ts:3`).
 - **Why it is safe:** every dependency check names its tables through `businessTables(manager)` or as `core.<table>` (ratchet baseline 0), and the Worker suite runs green on main with every binder binding search_path `''` (CI job `test-search-path-trap` in ci-worker).
 - **Lost / kept:** nothing lost. RLS reads the same `rab.*` GUCs, bound the same way; the trusted registry read, the READY/version checks, N1 (an unresolvable schema retains the candidate, fail closed) and the Level-22 visibility path are unchanged. Deletes still go only through `core.worker_delete_expired_invited_user`.
-- **SQL:** see `plan-docs/s8names-SQL-DRAFT.md` (S8-3b).
+- **SQL:** SQL-REVIEW §122 S8-3b, as approved (H109).
 - **Tests:** `account-invite-cleanup.job.spec.ts` asserts the scope binds carry two parameters and no statement sets search_path; the integration suites (`account-invite-cleanup*.integration.spec.ts`, `phase-d-account-invite-cleanup-worker.integration.spec.ts`) are unchanged and still hold.
