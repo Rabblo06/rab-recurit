@@ -10,6 +10,10 @@ import {
   ADMIN_AUDIT_ACTIONS_1786723600000,
   ADMIN_AUDIT_VIA_ACTIONS_1786723600000,
 } from '../../../database/typeorm/core/migrations/1786723600000-AdminAuditSmtpActions';
+import {
+  ADMIN_AUDIT_ACTIONS_1786724740000,
+  ADMIN_AUDIT_VIA_ACTIONS_1786724740000,
+} from '../../../database/typeorm/core/migrations/1786724740000-AdminAuditAccessChangedAction';
 import { PlatformAdminGuard } from '../../guards/platform-admin.guard';
 import { MANAGER_APPLICATION } from '../auth/guards/manager-application.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
@@ -31,7 +35,12 @@ const keysDeep = (v: unknown): string[] =>
 
 describe('Admin Panel — unit', () => {
   it('the service audit allowlist is identical to the SQL function allowlist (frozen in the newest migration that sets it)', () => {
-    expect([...ADMIN_TIMELINE_ACTIONS].sort()).toEqual([...ADMIN_AUDIT_ACTIONS_1786723600000, ...ADMIN_AUDIT_VIA_ACTIONS_1786723600000].sort());
+    expect([...ADMIN_TIMELINE_ACTIONS].sort()).toEqual([...ADMIN_AUDIT_ACTIONS_1786724740000, ...ADMIN_AUDIT_VIA_ACTIONS_1786724740000].sort());
+    // Owner H126 (SQL-REVIEW §128): only ADDS #573's two actions; nothing from 1786723600000 is dropped.
+    expect([...ADMIN_AUDIT_ACTIONS_1786724740000].sort()).toEqual(
+      [...ADMIN_AUDIT_ACTIONS_1786723600000, 'platform.admin.access_changed', 'admin.inspect_refused'].sort(),
+    );
+    expect(ADMIN_AUDIT_VIA_ACTIONS_1786724740000).toEqual(ADMIN_AUDIT_VIA_ACTIONS_1786723600000);
     // Decision 105 N2 only ADDS the two SMTP actions from #373; nothing from 1786720100000 is dropped.
     expect([...ADMIN_AUDIT_ACTIONS_1786723600000].sort()).toEqual(
       [...ADMIN_AUDIT_ACTIONS_1786720100000, 'platform_config.smtp_tested', 'platform_config.smtp_stored_password_refused'].sort(),

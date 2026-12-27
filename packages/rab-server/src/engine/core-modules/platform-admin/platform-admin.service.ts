@@ -161,7 +161,7 @@ export class PlatformAdminService {
         if (!counts?.target_active) return { revoked: false };
 
         const [, rowCount] = await manager.query<[unknown[], number]>(
-          `UPDATE core.platform_admin SET revoked_at = now(), revoked_by = $2, security_version = security_version + 1
+          `UPDATE core.platform_admin SET revoked_at = now(), revoked_by = $2, security_version = security_version + 1, can_impersonate = false
            WHERE user_id = $1 AND revoked_at IS NULL`,
           [targetUserId, actorCtx.userId],
         );

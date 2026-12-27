@@ -90,6 +90,8 @@ export interface RawPlatformAdminRow {
   grantedBy: string | null;
   grantedByFirstName: string | null;
   grantedByLastName: string | null;
+  /** AdminListPlatformAdminsCanImpersonate1786724730000 (SQL-REVIEW §133 §2): `core.platform_admin.can_impersonate`. */
+  canImpersonate?: boolean | null;
 }
 
 export interface AdminPlatformAdminItem {
@@ -103,6 +105,8 @@ export interface AdminPlatformAdminItem {
   /** null = the one-time bootstrap (no granting admin). */
   grantedBy: { userId: string; name: string } | null;
   isYou: boolean;
+  /** AS-12: may this admin use Admin Inspect (owner H130, for the Inspect switch). Fail closed: anything but true is false. */
+  canImpersonate: boolean;
 }
 
 export function toPlatformAdminItem(r: RawPlatformAdminRow, actorUserId: string): AdminPlatformAdminItem {
@@ -116,6 +120,7 @@ export function toPlatformAdminItem(r: RawPlatformAdminRow, actorUserId: string)
     grantedAt: iso(r.grantedAt)!,
     grantedBy: r.grantedBy ? { userId: str(r.grantedBy), name: `${str(r.grantedByFirstName)} ${str(r.grantedByLastName)}`.trim() } : null,
     isYou: str(r.userId) === actorUserId,
+    canImpersonate: r.canImpersonate === true,
   };
 }
 

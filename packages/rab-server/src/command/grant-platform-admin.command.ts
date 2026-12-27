@@ -122,7 +122,7 @@ export class GrantPlatformAdminCommand extends CommandRunner {
              VALUES ($1, NULL)
              ON CONFLICT (user_id) DO UPDATE
                SET granted_at = now(), granted_by = NULL, revoked_at = NULL, revoked_by = NULL,
-                   security_version = core.platform_admin.security_version + 1`,
+                   security_version = core.platform_admin.security_version + 1, can_impersonate = false`,
             [target.id],
           ),
         );

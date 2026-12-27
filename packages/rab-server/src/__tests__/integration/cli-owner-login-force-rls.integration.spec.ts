@@ -153,6 +153,19 @@ describeIfDb('CLI commands on the owner login under M-T1 FORCE RLS (O-2)', () =>
       expect(await admin.query(`SELECT revoked_at FROM core.platform_admin WHERE user_id = $1`, [target.userId])).toEqual([{ revoked_at: null }]);
     });
 
+    it('ABUSE (#573 review L-1, SQL-REVIEW §133 §1 A): a CLI re-grant resets can_impersonate, so a revoked admin never gets Admin Inspect back without a fresh decision', async () => {
+      const target = await seedOrgUser('regrant-inspect');
+      await grant.run([], { email: target.email });
+      expect(await admin.query(`SELECT can_impersonate FROM core.platform_admin WHERE user_id = $1`, [target.userId])).toEqual([{ can_impersonate: false }]);
+      // A row revoked while it held the right (e.g. revoked before option B, or by any path that does not clear it).
+      await admin.query(`UPDATE core.platform_admin SET can_impersonate = true, revoked_at = now(), security_version = security_version + 1 WHERE user_id = $1`, [target.userId]);
+      await grant.run([], { email: target.email });
+      expect(exitSpy).not.toHaveBeenCalled();
+      expect(await admin.query(`SELECT revoked_at, can_impersonate FROM core.platform_admin WHERE user_id = $1`, [target.userId])).toEqual([
+        { revoked_at: null, can_impersonate: false },
+      ]);
+    });
+
     it('abuse case: --org naming a different organisation refuses (exit 1) and writes nothing', async () => {
       const target = await seedOrgUser('grant-wrong-org');
       const other = await seedOrgUser('grant-other-org');
