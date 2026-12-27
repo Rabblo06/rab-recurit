@@ -240,6 +240,31 @@ describe('SessionSnapshotCacheService (recruit §7 PR B)', () => {
     }
   });
 
+  it('L1(c): a generation that moved after the store (another process bumped it and its delete failed) makes the entry a miss', async () => {
+    for (const index of [0, 1, 2]) {
+      const { service, redis } = make();
+      await stored(service);
+      expect(await service.get(cookie)).not.toBeNull();
+      // Another process (a CLI command, the worker) ran INCR, then its DEL failed: only the counter moved.
+      const key = service.generationKeys(IDS)[index]!;
+      redis.strings.set(key, { value: String(Number(redis.strings.get(key)?.value ?? '0') + 1), ttl: 86_400 });
+      expect(redis.strings.has(service.entryKey(cookie))).toBe(true);
+      expect(await service.get(cookie)).toBeNull();
+    }
+  });
+
+  it('L1(c): the generations cannot be read on a hit → a miss; an entry sealed without generations is a miss', async () => {
+    const { service, redis } = make();
+    await stored(service);
+    redis.failNext = 'mget';
+    expect(await service.get(cookie)).toBeNull();
+    expect(await service.get(cookie)).not.toBeNull();
+    const key = service.entryKey(cookie);
+    const { gens: _gens, ...withoutGens } = JSON.parse(JSON.parse(redis.strings.get(key)!.value).d) as SessionSnapshotEntry;
+    redis.strings.set(key, { value: service.sealForKey(key, withoutGens as SessionSnapshotEntry), ttl: 60 });
+    expect(await service.get(cookie)).toBeNull();
+  });
+
   it('F-1: a stale ticket, a ticket for another identity, or no TTL stores nothing', async () => {
     const { service, redis } = make();
     const ticket = (await service.readGenerations(IDS))!;

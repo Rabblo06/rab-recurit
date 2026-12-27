@@ -189,6 +189,18 @@ describeIfDb('Recruit §7 PR B — session-snapshot cache (integration)', () => 
     expect((await me(s.cookie)).status).toBe(401);
   });
 
+  it('L1(c): a change made in another process whose delete failed after its INCR: the entry is still there, yet the next request reads PostgreSQL and is refused', async () => {
+    const s = await warm('ssc-xproc');
+    // Another process (a containment CLI run, the worker) committed the suspension and INCRed the user generation, then
+    // its delete failed: its breaker opened, this process's did not. Only the counter moved.
+    await adminDataSource.query(`UPDATE core."user" SET status = 'suspended' WHERE id = $1`, [s.manager.userId]);
+    const [, userGen] = snapshotCache.generationKeys(ids(s));
+    await redis.client.incr(userGen);
+    expect(await redis.client.exists(snapshotCache.entryKey({ kind: 'cookie', hash: s.hash }))).toBe(1);
+    expect(snapshotCache.isActive()).toBe(true);
+    expect((await me(s.cookie)).status).toBe(401);
+  });
+
   it("Y4: a role permission edit (bumpRole) deletes every entry of the role's organisation, and bumps its generation", async () => {
     const s = await warm('ssc-role');
     const [role] = await adminDataSource.query<Array<{ role_id: string }>>('SELECT role_id FROM core.user_role WHERE user_id = $1 LIMIT 1', [s.manager.userId]);

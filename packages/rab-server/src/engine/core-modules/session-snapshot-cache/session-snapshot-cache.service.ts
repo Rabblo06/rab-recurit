@@ -49,6 +49,12 @@ import { registerSessionSnapshotGenerationBumper, unregisterSessionSnapshotGener
  * unchanged → the re-check (S6-2, `assertActiveReadOnly` in a fresh tenant-bound transaction). Refused → the entry is
  * deleted and the request gets 401; a re-check error → deleted, 503. Never an allow.
  *
+ * HIT (review-541 L1(c), the cross-process signal): the entry carries the three generations it was stored under, and a
+ * read MGETs the current ones; any difference is a miss. Every invalidation INCRs a generation BEFORE its delete, in
+ * whichever process runs it (API, CLI command, worker), so a delete that fails after its INCR landed can no longer leave
+ * an entry another process serves: the INCR alone retires it. Only when the INCR itself fails does the per-process breaker
+ * remain the signal (and a CLI command then exits 1 with the `cache:flush usersession` step).
+ *
  * FAIL CLOSED ON ACCESS, OPEN ON SPEED: any Redis error, timeout, malformed or un-MACed value is a miss (full PostgreSQL
  * path). While the delete breaker is open (a delete failed in this process) nothing is read or stored.
  */
@@ -69,6 +75,8 @@ export interface SessionSnapshotEntry {
   maintenanceModeEnabled: boolean;
   organisationSuspended: boolean;
   effectivePermissions: string[];
+  /** The session / user / organisation generations the fill read, still current when it was stored (F-1). */
+  gens: [string, string, string];
 }
 
 export type SnapshotCredential = { kind: 'cookie'; hash: string } | { kind: 'bearer'; sessionId: string };
@@ -149,7 +157,10 @@ function isEntry(value: unknown): value is SessionSnapshotEntry {
     isBool(v.maintenanceModeEnabled) &&
     isBool(v.organisationSuspended) &&
     Array.isArray(v.effectivePermissions) &&
-    v.effectivePermissions.every(isString)
+    v.effectivePermissions.every(isString) &&
+    Array.isArray(v.gens) &&
+    v.gens.length === 3 &&
+    v.gens.every(isString)
   );
 }
 
@@ -254,7 +265,8 @@ export class SessionSnapshotCacheService implements OnModuleInit, OnModuleDestro
 
   /**
    * A hit, or null (a miss) for: inactive, Redis error, no value, a bad MAC, a malformed entry, the other credential kind,
-   * a deadline already past on this clock, or (Bearer) an entry whose identity differs from the verified token's.
+   * a deadline already past on this clock, (Bearer) an entry whose identity differs from the verified token's, or a
+   * session / user / organisation generation that moved since the entry was stored (or cannot be read).
    */
   async get(
     credential: SnapshotCredential,
@@ -288,6 +300,15 @@ export class SessionSnapshotCacheService implements OnModuleInit, OnModuleDestro
     }
     const now = Date.now();
     if (now >= entry.idleExpiresAtMs || now >= entry.absoluteExpiresAtMs) return null;
+    // L1(c): an invalidation anywhere (another process whose delete failed included) has moved a generation.
+    let current: Array<string | null>;
+    try {
+      current = await this.redis.client.mget(...this.generationKeys(entry));
+    } catch (error) {
+      this.warnThrottled('generation MGET failed', error);
+      return null;
+    }
+    if (!Array.isArray(current) || current.length !== 3 || current.some((g, i) => (g ?? '') !== entry.gens[i])) return null;
     // Between the read and here a delete may have failed: re-check the breaker before serving.
     if (cacheDeleteBreakerOpen(now)) return null;
     return {
@@ -374,6 +395,7 @@ export class SessionSnapshotCacheService implements OnModuleInit, OnModuleDestro
       maintenanceModeEnabled: security.maintenanceModeEnabled,
       organisationSuspended: security.organisationSuspended,
       effectivePermissions: [...security.effectivePermissions].sort(),
+      gens: [...ticket.generations],
     };
     const keyName = this.entryKey(credential);
     const keys = [keyName, ...this.generationKeys(ticket), ...this.indexKeys(ticket)];
