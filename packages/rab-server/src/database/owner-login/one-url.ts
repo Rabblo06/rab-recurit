@@ -14,11 +14,15 @@
  *   - One-URL mode applies only when PG_DATABASE_URL's login is NOT crewflow_owner and NOT one of Crewflow's schema roles.
  *     A crewflow_owner URL is today's model and passes through untouched. A schema-role login (crewflow_app, ...) is never
  *     treated as an admin login; the existing refusals decide it.
- *   - TODO-OWNER H41: in one-URL mode a transaction-pooler-shaped URL is refused in EVERY environment, because the bootstrap
- *     needs one real session. The host name is never rewritten. The bootstrap's capability probe (pg-session-probe) still
- *     runs.
- *   - TODO-OWNER H42: an existing crewflow_owner whose password is not the derived one is NOT changed automatically. The
- *     bootstrap's existing refusal (owner decision 2026-11-20) stays until the owner answers H42.
+ *   - Owner decision H41 (2026-12-26, "yes"): capability decides, the host name is never rewritten. The bootstrap's
+ *     capability probe (pg-session-probe: advisory lock + a SET that survives a statement) runs on every start and refuses
+ *     with one line naming the provider's direct-host setting. A documented transaction-pooler URL shape is also refused
+ *     here before connecting, in EVERY environment, the same shape check main already applies to every crewflow_owner URL
+ *     (owner-credential.ts); the provider hint (Neon: the host without -pooler) is in the refusal text only.
+ *   - Owner decision H42 (2026-12-26, "yes, with the limits"): an existing crewflow_owner whose password is not the derived
+ *     one (APP_SECRET changed) is reset to it by the migrate child's bootstrap (one-url-start.ts, resetPasswordOnMismatch),
+ *     only when the derived password fails to log in, with one AUDIT line per reset (never the value), and never for a
+ *     SUPERUSER / BYPASSRLS (or otherwise privileged) role, which the bootstrap refuses before any write.
  *
  * Every error here is a OneUrlConfigError with fixed, value-free text: never a URL, login, host, password or secret. The
  * module is PURE except applyOneUrlEnv. That function replaces env.PG_DATABASE_URL in place and keeps only a SHA-256 digest
@@ -44,8 +48,8 @@ export const ONE_URL_RESERVED_LOGINS: readonly string[] = Object.freeze([OWNER_L
 
 /**
  * Settings of the retired db-setup / db-harden services. They are ambiguous in one-URL mode, so they are refused.
- * CREWFLOW_ROTATE_APP_PASSWORD (db-setup's one-deploy password change) is on the list as the TODO-OWNER H42 stub: until the
- * owner answers H42, one-URL mode never changes an existing crewflow_owner password, not even on request.
+ * CREWFLOW_ROTATE_APP_PASSWORD (db-setup's one-deploy password change) is on the list because one-URL mode resets the
+ * password itself when the derived one does not log in (owner decision H42); a separate opt-in would be ambiguous.
  */
 export const ONE_URL_CONFLICTING_SETTINGS: readonly string[] = Object.freeze(['PG_ADMIN_URL', 'PG_ADMIN_DIRECT_URL', 'PG_DATABASE_SESSION_URL', 'CREWFLOW_ROTATE_APP_PASSWORD']);
 
@@ -61,10 +65,10 @@ export class OneUrlConfigError extends Error {
 export const ONE_URL_MESSAGES = Object.freeze({
   appSecretMissing: `${URL_LABEL} logs in as your database's admin login (one-URL mode), and the crewflow_owner password is derived from APP_SECRET, which is empty or shorter than ${ONE_URL_APP_SECRET_MIN_LENGTH} characters. Set APP_SECRET (openssl rand -hex 48). Values not shown. Refusing before connecting.`,
   appSecretWeak: `${URL_LABEL} logs in as your database's admin login (one-URL mode), and the crewflow_owner password is derived from APP_SECRET, which is too weak (fewer than 8 different characters, or placeholder wording). Set a random APP_SECRET (openssl rand -hex 48). Values not shown. Refusing before connecting.`,
-  transactionPooler: `${URL_LABEL} logs in as your database's admin login (one-URL mode) but names a transaction pooler. Setting up the database needs one real session: use your provider's DIRECT host and port (Neon: the host without -pooler; DigitalOcean: the direct port, not the connection pool). TODO-OWNER H41. Host not shown. Refusing before connecting.`,
+  transactionPooler: `${URL_LABEL} logs in as your database's admin login (one-URL mode) but names a transaction pooler. Setting up the database needs one real session: use your provider's DIRECT host and port (Neon: the host without -pooler; DigitalOcean: the direct port, not the connection pool). (Owner decision H41: never rewritten.) Host not shown. Refusing before connecting.`,
   sessionRoleOption: `${URL_LABEL} sets a session role in its options (-c role=...). In one-URL mode the URL is your admin login as it is: remove the role option. Refusing before connecting.`,
   conflictingSetting: (name: string) =>
-    `${name} is set, but ${URL_LABEL} already logs in as your database's admin login (one-URL mode). ${name} belonged to the retired db-setup service: remove it.${name === 'CREWFLOW_ROTATE_APP_PASSWORD' ? ' One-URL mode never changes an existing crewflow_owner password (TODO-OWNER H42).' : ''} Value not shown. Refusing before connecting.`,
+    `${name} is set, but ${URL_LABEL} already logs in as your database's admin login (one-URL mode). ${name} belonged to the retired db-setup service: remove it.${name === 'CREWFLOW_ROTATE_APP_PASSWORD' ? ' One-URL mode resets crewflow_owner\'s password to the one derived from APP_SECRET itself when it does not log in (H42).' : ''} Value not shown. Refusing before connecting.`,
   lookAlikeLogin: `${URL_LABEL} logs in with a look-alike of a Crewflow role name (the same name in other letter case). Use your provider's admin login, or crewflow_owner itself. Login not shown. Refusing before connecting.`,
   deriveFailed: 'The crewflow_owner password could not be derived from APP_SECRET (fail closed). Values not shown. Refusing before connecting.',
   rebuildFailed: `${URL_LABEL} could not be turned into the crewflow_owner URL (same host, port, database and options). Use a plain postgresql://user:password@host:port/database?sslmode=verify-full URL. Value not shown. Refusing before connecting.`,

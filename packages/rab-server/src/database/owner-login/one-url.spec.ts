@@ -102,23 +102,24 @@ describe('planOneUrl: when one-URL mode applies', () => {
     expect(Object.keys(plan)).toEqual(['mode']);
   });
 
-  it('DENIAL (TODO-OWNER H41): a transaction-pooler shape is refused in every environment, never rewritten', () => {
+  it('DENIAL (owner decision H41): a transaction-pooler shape is refused in every environment, never rewritten', () => {
     for (const env of [{}, { NODE_ENV: 'production' }, { NODE_ENV: 'development' }, { NODE_ENV: 'test' }]) {
       const error = refusal(() => planOneUrl(base({ ...env, PG_DATABASE_URL: ADMIN_URL.replace(':25060/', ':25061/') })));
       expect(error.message).toBe(ONE_URL_MESSAGES.transactionPooler);
-      expect(error.message).toContain('TODO-OWNER H41');
+      expect(error.message).toContain('Owner decision H41: never rewritten.');
       expectValueFree(error.message);
     }
   });
 
-  it('DENIAL: every retired db-setup setting is refused in one-URL mode, CREWFLOW_ROTATE_APP_PASSWORD as the H42 stub', () => {
+  it('DENIAL: every retired db-setup setting is refused in one-URL mode, CREWFLOW_ROTATE_APP_PASSWORD too (H42: one-URL resets by itself)', () => {
     expect(ONE_URL_CONFLICTING_SETTINGS).toEqual(['PG_ADMIN_URL', 'PG_ADMIN_DIRECT_URL', 'PG_DATABASE_SESSION_URL', 'CREWFLOW_ROTATE_APP_PASSWORD']);
     for (const name of ONE_URL_CONFLICTING_SETTINGS) {
       const error = refusal(() => planOneUrl(base({ [name]: name === 'CREWFLOW_ROTATE_APP_PASSWORD' ? '1' : ADMIN_URL })));
       expect(error.message).toBe(ONE_URL_MESSAGES.conflictingSetting(name));
       expectValueFree(error.message);
     }
-    expect(ONE_URL_MESSAGES.conflictingSetting('CREWFLOW_ROTATE_APP_PASSWORD')).toContain('TODO-OWNER H42');
+    expect(ONE_URL_MESSAGES.conflictingSetting('CREWFLOW_ROTATE_APP_PASSWORD')).toContain('(H42)');
+    expect(ONE_URL_MESSAGES.conflictingSetting('CREWFLOW_ROTATE_APP_PASSWORD')).not.toContain('TODO-OWNER');
     // Blank = unset (the compose pin PG_ADMIN_URL="").
     expect(planOneUrl(base({ PG_ADMIN_URL: '', CREWFLOW_ROTATE_APP_PASSWORD: '' })).mode).toBe('one-url');
   });
@@ -210,7 +211,7 @@ describe('one-url-env.ts: the side-effect import of every runtime entrypoint', (
       });
       expect(exit).toHaveBeenCalledWith(64);
       const printed = error.mock.calls.map((c) => String(c[0])).join('\n');
-      expect(printed).toContain('TODO-OWNER H41');
+      expect(printed).toContain('Owner decision H41: never rewritten.');
       expectValueFree(printed);
     } finally {
       error.mockRestore();

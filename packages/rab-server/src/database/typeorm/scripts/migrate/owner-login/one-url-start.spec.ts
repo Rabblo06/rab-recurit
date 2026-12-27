@@ -29,20 +29,24 @@ describe('runOneUrlBootstrap', () => {
     const bootstrap = jest.fn(async () => result({ outcome: 'created', created: true, passwordSet: true, createRole: 'marked' }));
     const r = await runOneUrlBootstrap(ENV, ADMIN, { bootstrap, log: (l) => lines.push(l) });
     expect(r.ok).toBe(true);
-    const [env, options] = bootstrap.mock.calls[0] as unknown as [Record<string, string>, { manualSteps: boolean }];
+    const [env, options] = bootstrap.mock.calls[0] as unknown as [Record<string, string>, { manualSteps: boolean; resetPasswordOnMismatch: boolean }];
     expect(env.PG_ADMIN_URL).toBe(ADMIN);
     expect(env.PG_DATABASE_URL).toBe(OWNER);
     expect(options.manualSteps).toBe(false);
+    // H42: one-URL mode asks the bootstrap to reset a crewflow_owner password that is not the derived one.
+    expect(options.resetPasswordOnMismatch).toBe(true);
     expect(ENV).not.toHaveProperty('PG_ADMIN_URL'); // the caller's environment is never changed
     expect(lines.join('\n')).not.toContain('ADMINSENTINEL');
   });
 
-  it('DENIAL: a refusal is exit 64; a mismatched existing crewflow_owner password stays refused (TODO-OWNER H42)', async () => {
+  it('DENIAL: a refusal is exit 64; a 28P01 the bootstrap could not repair (e.g. the admin login) names both cases (H42)', async () => {
     const lines: string[] = [];
     const r = await runOneUrlBootstrap(ENV, ADMIN, { bootstrap: async () => result({ outcome: 'refused', exitCode: 64, code: '28P01' }), log: (l) => lines.push(l) });
     expect(r).toEqual({ ok: false, exitCode: STARTUP_EXIT_CODES.config, reason: 'one-URL bootstrap refused' });
     expect(lines).toContain(ONE_URL_START_MESSAGES.passwordMismatchH42);
-    expect(ONE_URL_START_MESSAGES.passwordMismatchH42).toContain('TODO-OWNER H42');
+    expect(ONE_URL_START_MESSAGES.passwordMismatchH42).toContain('H42');
+    expect(ONE_URL_START_MESSAGES.passwordMismatchH42).not.toContain('TODO-OWNER');
+    expect(lines.join('\n')).not.toContain('ADMINSENTINEL');
   });
 
   it('DENIAL: an unexpected bootstrap failure is exit 67, never 70 (the one nonzero code the API serves on)', async () => {

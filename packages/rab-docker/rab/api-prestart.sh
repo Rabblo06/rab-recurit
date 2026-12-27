@@ -389,7 +389,7 @@ crewflow_is_owner_login() {
 # when the URL can be one-URL mode's admin login: a non-empty login of plain characters (A-Z a-z 0-9 _ . -, so no
 # percent-escape can hide a name), with a non-empty password, that is NOT crewflow_owner and NOT one of the Crewflow schema
 # roles in any letter case (crewflow, crewflow_app, crewflow_worker, rab_owner, rab_app, rab_secure_owner). The node side
-# (database/owner-login/one-url.ts) decides the rest before connecting: the pooler shape (TODO-OWNER H41), APP_SECRET, the
+# (database/owner-login/one-url.ts) decides the rest before connecting: the pooler shape (owner decision H41), APP_SECRET, the
 # rebuilt crewflow_owner URL. Never connects, never prints or keeps the value. The block is identical in api-prestart.sh and
 # worker-start.sh (run-prestart-shell-tests.cjs compares them).
 crewflow_is_one_url_login() {

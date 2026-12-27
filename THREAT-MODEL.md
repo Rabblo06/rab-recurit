@@ -16245,3 +16245,17 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
     - `one-url-start.spec.ts`: the doctor gives exit 68, and runs after harden with the admin URL already dropped.
     - `database-boot-gates.integration.spec.ts`: the hook runs on the same crewflow_owner session; the doctor on a
       real database; a superuser login fails the roles check.
+
+## 2026-12-27 — #493 one-URL: H42 reset of a mismatched crewflow_owner password, H41 as decided
+
+- **What changes (owner decision H42, 26 Dec, "yes, follow §2.3, with the limits").** In one-URL mode the crewflow_owner password is derived from APP_SECRET. When APP_SECRET changes, the derived password no longer logs in, so the API start's migrate child resets crewflow_owner's password to it (`one-url-start.ts` passes `resetPasswordOnMismatch: true` to the bootstrap). Before this change it refused to start until the old APP_SECRET was put back.
+- **The limits, enforced in the bootstrap (`owner-bootstrap.ts`):**
+  - The reset happens only on a failed login (28P01). A password that logs in is never touched.
+  - It uses the existing, reviewed `CREWFLOW_ROTATE_APP_PASSWORD=1` path: the same statements and bound values (a unit test pins them as identical), and the same checks. The admin needs ADMIN OPTION on crewflow_owner, plus CREATEROLE or superuser. The role is never reset while another database of the cluster uses it (L4).
+  - A SUPERUSER, BYPASSRLS or otherwise privileged crewflow_owner is refused in `decideBeforeProbe`, before any probe or write, so it is never reset.
+  - Each reset writes one fixed line, `AUDIT crewflow_owner password reset (owner decision H42) … Value not shown.`, never the value, the URL or the old state.
+- **Not changed:** db-setup without one-URL mode keeps the 2026-11-20 rule (a mismatch is refused unless the one-deploy opt-in is set). `CREWFLOW_ROTATE_APP_PASSWORD` stays refused in one-URL mode, because the reset happens by itself there and an opt-in would be ambiguous.
+- **Residual risk (as recorded for H42):** whoever can change APP_SECRET and restart the API can now move the crewflow_owner password. They already held the admin URL in the same environment, which can do more. Rotating APP_SECRET also invalidates printed venue QR codes (`rab-qr-token-v1`). The crewflow_owner password cannot be rotated without rotating APP_SECRET.
+- **H41 (owner, "yes"):** capability decides. The bootstrap's session probe runs on every start. The pre-connect refusal of a documented transaction-pooler URL shape is the same check main applies to every crewflow_owner URL. Nothing is ever rewritten, and the provider hint appears in the refusal text only.
+- **SQL:** none new. SQL-REVIEW §104's existing statements run from the new caller.
+- **Tests (abuse cases):** a reset sends exactly the rotate path's statements and values and gives one AUDIT line, with no value in any line; a working password is never touched and never refused; a new role gives no reset line; a SUPERUSER or BYPASSRLS role is refused with no write; another database using the role is refused; an admin without ADMIN OPTION is refused; db-setup without the flag still refuses a mismatch; the one-URL start passes the flag and its 28P01 message names both cases.

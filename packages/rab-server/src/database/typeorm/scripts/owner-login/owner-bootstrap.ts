@@ -291,6 +291,9 @@ export const OWNER_BOOTSTRAP_MESSAGES = Object.freeze({
     'CREWFLOW_ROTATE_APP_PASSWORD=1 is set, but the password inside PG_DATABASE_URL already logs in: nothing to rotate. Remove CREWFLOW_ROTATE_APP_PASSWORD from db-setup, then deploy again.',
   rotateNothingCreated: 'crewflow_owner did not exist and was created with the password inside PG_DATABASE_URL: nothing to rotate; remove CREWFLOW_ROTATE_APP_PASSWORD.',
   rotateDone: "crewflow_owner's password is now the one inside PG_DATABASE_URL: remove CREWFLOW_ROTATE_APP_PASSWORD before the next deploy.",
+  // Owner decision H42 (one-URL mode): the audit line for each reset. Fixed text: never the value, the URL or the old state.
+  h42PasswordReset:
+    "AUDIT crewflow_owner password reset (owner decision H42): the password derived from APP_SECRET did not log in, so crewflow_owner's password was set to it. Value not shown.",
   rotateWithoutAdmin:
     'CREWFLOW_ROTATE_APP_PASSWORD has no effect without PG_ADMIN_URL (db-setup never changes the password then): remove CREWFLOW_ROTATE_APP_PASSWORD.',
   passwordlessCreated: 'crewflow_owner was created WITHOUT a password and NOLOGIN (nothing can log in as it yet), with its database grant.',
@@ -788,6 +791,17 @@ export interface OwnerBootstrapIo {
   /** CREWFLOW_ROTATE_APP_PASSWORD=1 (one deploy): change an existing crewflow_owner's password to the one in PG_DATABASE_URL. */
   rotateAppPassword?: boolean;
   /**
+   * One-URL mode, owner decision H42 (2026-12-26, "yes, with the limits"): the password inside PG_DATABASE_URL is DERIVED
+   * from APP_SECRET, so an existing crewflow_owner whose password does not log in (28P01) is reset to it on this start,
+   * through the same reviewed path and safety checks as CREWFLOW_ROTATE_APP_PASSWORD=1 (ADMIN OPTION + CREATEROLE or
+   * superuser; never while another database of the cluster uses the role; the reviewed password statements, unchanged).
+   * The limits: only when the derived password fails to log in (a password that logs in is never touched); one value-free
+   * line per reset (OWNER_BOOTSTRAP_MESSAGES.h42PasswordReset); a SUPERUSER / BYPASSRLS (or otherwise privileged) role is
+   * refused before any probe or write (decideBeforeProbe), so it is never reset. Unlike the one-deploy opt-in, nothing to
+   * reset is not a refusal: this runs on every start. Absent = today's behaviour (db-setup never resets by itself).
+   */
+  resetPasswordOnMismatch?: boolean;
+  /**
    * One-URL plan §2.6: false = no manual step is ever offered. The passwordless last resort, which creates a NOLOGIN
    * crewflow_owner and prints SQL for the operator to run, becomes a refusal (64) before anything is written. In one-URL
    * mode the operator cannot type the derived password into printed SQL. Absent = today's behaviour (db-setup).
@@ -896,7 +910,7 @@ async function planFromDatabase(session: SqlSession, io: OwnerBootstrapIo, logNo
   // that counts total failures over a time window can still be reached by many runs (one failed login each; documented).
   const wrongPasswordChecked = logNotes && probe?.ok === true;
   if (wrongPasswordChecked) await assertPasswordRequired(io);
-  const plan = planWrite(facts, probe, { rotate: io.rotateAppPassword === true });
+  const plan = planWrite(facts, probe, { rotate: io.rotateAppPassword === true || io.resetPasswordOnMismatch === true });
   // L4: the password of an existing role is never set while another database of the cluster uses the role.
   if (plan.needPassword && !plan.create) await assertNoOtherDatabase(session);
   return { ...plan, wrongPasswordChecked, awaiting: facts.ownerExists && facts.oAwaitingPassword };
@@ -1404,6 +1418,8 @@ export async function bootstrapOwnerWithIo(io: OwnerBootstrapIo, retryWindowMs =
       // Owner decision 2026-11-20 (F6 a): the opt-in cannot stay on: with nothing to rotate, a refusal (64).
       else throw new OwnerBootstrapRefusal(OWNER_BOOTSTRAP_MESSAGES.rotateNothingToDo);
     }
+    // H42 (one-URL mode): one value-free line for each reset of an existing role's password, never one for a new role.
+    if (io.resetPasswordOnMismatch === true && result.passwordSet && !result.created) io.log(OWNER_BOOTSTRAP_MESSAGES.h42PasswordReset);
     if (!io.schemaComplete) return result;
     const complete = await io.schemaComplete();
     lastRace = null;
@@ -1637,6 +1653,8 @@ export interface RunOwnerBootstrapOptions {
   expectedMigrations?: () => string[];
   /** One-URL plan §2.6 (the migrate child passes false): see OwnerBootstrapIo.manualSteps. Absent = today's behaviour. */
   manualSteps?: boolean;
+  /** One-URL mode, owner decision H42 (the migrate child passes true): see OwnerBootstrapIo.resetPasswordOnMismatch. */
+  resetPasswordOnMismatch?: boolean;
 }
 
 /**
@@ -1819,6 +1837,7 @@ export async function runOwnerBootstrap(env: Record<string, string | undefined>,
         adminTlsVerified: () => isVerifiedTlsConfig(adminConfig),
         rotateAppPassword: rotate,
         manualSteps: options.manualSteps,
+        resetPasswordOnMismatch: options.resetPasswordOnMismatch,
         probeWrongPassword: () => probeOwnerOnce(wrongProbeConfig),
         sessionProbe: async () => {
           await probePgSessionAffinity(adminConfig, { label: 'PG_ADMIN_URL connection' });

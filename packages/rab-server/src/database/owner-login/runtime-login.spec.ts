@@ -258,7 +258,7 @@ describe('runtime-login rule in the migrate child (twenty-migrate.ts), refused b
     });
 
   // One-URL plan §2 (Stream 2 PR 3): an admin login is one-URL mode now. Refused before connecting: without APP_SECRET (the
-  // crewflow_owner password cannot be derived), with a pooler shape (TODO-OWNER H41), and any schema-role login keeps
+  // crewflow_owner password cannot be derived), with a pooler shape (owner decision H41), and any schema-role login keeps
   // today's refusal. Control: crewflow_owner on the same dead port tries to connect.
   it('DENIAL production + admin URL without APP_SECRET: exit 64, configuration refused, value-free, nothing connects', () => {
     const refused = run(ADMIN_URL_UNREACHABLE);
@@ -283,11 +283,11 @@ describe('runtime-login rule in the migrate child (twenty-migrate.ts), refused b
     expect(`${control.stdout}\n${control.stderr}`).toMatch(/ECONNREFUSED/);
   }, 240_000);
 
-  it('DENIAL (TODO-OWNER H41) production + an admin URL with a transaction-pooler shape: exit 64 before connecting, never rewritten', () => {
+  it('DENIAL (owner decision H41) production + an admin URL with a transaction-pooler shape: exit 64 before connecting, never rewritten', () => {
     const refused = run(`postgres://${ADMIN_LOGIN}:${SECRET}@aws-0-eu-west-2.pooler.supabase.com:6543/crewflow?sslmode=verify-full`, { APP_SECRET: ONE_URL_TEST_APP_SECRET });
     const out = `${refused.stdout}\n${refused.stderr}`;
     expect(refused.status).toBe(STARTUP_EXIT_CODES.config);
-    expect(out).toMatch(/TODO-OWNER H41/);
+    expect(out).toMatch(/Owner decision H41: never rewritten\./);
     expect(out).not.toMatch(/ECONNREFUSED|ENOTFOUND|EAI_AGAIN/);
     expectValueFree(out);
     expect(out).not.toContain('supabase.com');
