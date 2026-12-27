@@ -1,5 +1,5 @@
 import AuthLayout from './AuthLayout';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useSearchParams, Link } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import { api } from '../../shared/api';
@@ -14,7 +14,14 @@ import { getApiErrorMessage } from '../../shared/lib/apiError';
  */
 export default function ConfirmEmailChange() {
   const [params] = useSearchParams();
-  const token = params.get('token') ?? '';
+  // The token is read once and kept here; the address bar and this history entry lose it at once (as
+  // LoginHandoffLanding does), so it isn't left in history, a shared screenshot or a later Referer.
+  const tokenRef = useRef<string | null>(null);
+  if (tokenRef.current === null) tokenRef.current = params.get('token') ?? '';
+  const token = tokenRef.current;
+  useEffect(() => {
+    window.history.replaceState(null, '', window.location.pathname);
+  }, []);
   const [loading, setLoading] = useState(false);
   const [done, setDone] = useState(false);
   const [error, setError] = useState('');

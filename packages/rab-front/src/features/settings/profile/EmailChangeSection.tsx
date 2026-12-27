@@ -128,15 +128,19 @@ export default function EmailChangeSection({
   const [pending, setPending] = useState<Pending | null>(null);
   const [resendNote, setResendNote] = useState('');
 
-  // A change requested earlier (another tab, or before a reload) still shows as "check your new inbox".
+  // A change requested earlier (another tab, or before a reload) still shows as "check your new inbox". Once the
+  // loaded profile says nothing is pending (the link was opened, it expired, or it was replaced), that notice goes.
   const serverPending = profile?.pendingEmailChange ?? null;
+  const serverSaysNone =
+    profile !== undefined && profile.pendingEmailChange === null;
   useEffect(() => {
     if (serverPending?.email)
       setPending({
         email: serverPending.email,
         resendAt: parseTime(serverPending.resendAvailableAt),
       });
-  }, [serverPending?.email, serverPending?.resendAvailableAt]);
+    else if (serverSaysNone) setPending(null);
+  }, [serverPending?.email, serverPending?.resendAvailableAt, serverSaysNone]);
 
   const now = useNow(pending?.resendAt ?? null);
   const askCode = mfa.data?.enabled === true || codeForced;
@@ -215,7 +219,8 @@ export default function EmailChangeSection({
           field: 'form',
           message: retryMessage(e?.response?.data?.retryAfter),
         });
-      } else if (status === 400) {
+      } else if (status === 400 && !refusal) {
+        // Only a plain validation 400 means a mistyped address; a 400 carrying a refusal code is not a typo.
         setError({ field: 'email', message: COPY.invalidEmail });
       } else {
         setError({ field: 'form', message: COPY.failed });

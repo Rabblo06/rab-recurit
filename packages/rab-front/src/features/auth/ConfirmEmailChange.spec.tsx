@@ -37,3 +37,15 @@ it('explains an incomplete link without calling the server', () => {
   expect(screen.getByRole('heading', { name: 'This link is incomplete' })).toBeInTheDocument();
   expect(post).not.toHaveBeenCalled();
 });
+
+it('takes the token out of the address bar and history at once, and still confirms with it', async () => {
+  const token = 'd'.repeat(64);
+  window.history.replaceState(null, '', `/confirm-email-change?token=${token}`);
+  post.mockResolvedValue({ data: { confirmed: true } });
+  mount(`?token=${token}`);
+  expect(window.location.search).toBe('');
+  expect(window.location.pathname).toBe('/confirm-email-change');
+  fireEvent.click(screen.getByRole('button', { name: 'Confirm this email' }));
+  expect(await screen.findByRole('heading', { name: 'Email confirmed' })).toBeInTheDocument();
+  expect(post).toHaveBeenCalledWith('/email-change/confirm', { token });
+});

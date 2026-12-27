@@ -48,11 +48,16 @@ function mount(
     return Promise.reject(new Error(`unexpected ${url}`));
   });
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(
+  const tree = (p: CurrentProfile) => (
     <QueryClientProvider client={qc}>
-      <EmailChangeSection profile={profile} />
-    </QueryClientProvider>,
+      <EmailChangeSection profile={p} />
+    </QueryClientProvider>
   );
+  const view = render(tree(profile));
+  return {
+    ...view,
+    reloadProfile: (p: CurrentProfile) => view.rerender(tree(p)),
+  };
 }
 
 const allowed = { ...base, canChangeEmail: true };
@@ -264,6 +269,11 @@ describe('EmailChangeSection — a person changes their own email (owner H103, l
       refusal(429, { code: 'RATE_LIMITED', retryAfter: 120 }),
       'Too many attempts. Try again in 2 minutes.',
     ],
+    [
+      'a 400 carrying a refusal code (not a typo)',
+      refusal(400, { code: 'EMAIL_CHANGE_REFUSED' }),
+      COPY.failed,
+    ],
     ['a server error', refusal(500, {}), COPY.failed],
   ])(
     'a refusal %s is explained, never a silent dead end',
@@ -282,6 +292,27 @@ describe('EmailChangeSection — a person changes their own email (owner H103, l
       expect(screen.queryByText(/Check your new inbox/)).toBeNull();
     },
   );
+
+  it('only a plain validation 400 (no refusal code) is treated as a mistyped address', async () => {
+    mockApi.post.mockRejectedValueOnce(
+      refusal(400, {
+        statusCode: 400,
+        message: ['newEmail must be an email'],
+        error: 'Bad Request',
+      }),
+    );
+    mount(allowed, false);
+    fireEvent.click(screen.getByRole('button', { name: 'Change email' }));
+    typeEmail('new@example.test');
+    await waitFor(() =>
+      expect(
+        screen.getByRole('button', { name: 'Send verification link' }),
+      ).toBeEnabled(),
+    );
+    send();
+    expect(await screen.findByText(COPY.invalidEmail)).toBeInTheDocument();
+    expect(screen.queryByText(COPY.failed)).toBeNull();
+  });
 
   describe('resend', () => {
     afterEach(() => jest.useRealTimers());
@@ -356,6 +387,38 @@ describe('EmailChangeSection — a person changes their own email (owner H103, l
       COPY.noLongerPending,
     );
     expect(screen.queryByText(/Check your new inbox/)).toBeNull();
+  });
+
+  it('"check your new inbox" goes once the loaded profile says nothing is pending (opened, expired or replaced)', () => {
+    const view = mount({
+      ...allowed,
+      pendingEmailChange: {
+        email: 'new@example.test',
+        resendAvailableAt: null,
+        expiresAt: null,
+      },
+    });
+    expect(screen.getByRole('status')).toHaveTextContent(
+      /Check your new inbox/,
+    );
+    view.reloadProfile({ ...allowed, pendingEmailChange: null });
+    expect(screen.queryByText(/Check your new inbox/)).toBeNull();
+  });
+
+  it('a just-sent link still shows while the profile has not been re-read yet (pendingEmailChange still null)', async () => {
+    mockApi.post.mockResolvedValue({
+      data: { pendingEmail: 'new@example.test', resendAvailableAt: null },
+    });
+    mount({ ...allowed, pendingEmailChange: null }, false);
+    fireEvent.click(screen.getByRole('button', { name: 'Change email' }));
+    typeEmail('new@example.test');
+    await waitFor(() =>
+      expect(
+        screen.getByRole('button', { name: 'Send verification link' }),
+      ).toBeEnabled(),
+    );
+    send();
+    expect(await screen.findByText(/Check your new inbox/)).toBeInTheDocument();
   });
 
   it('a change waiting for its link still shows after a reload', () => {
