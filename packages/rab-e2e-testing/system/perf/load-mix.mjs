@@ -96,16 +96,42 @@ function request(method, path, { cookie, bearer, body, mobile, ip, origin } = {}
 const T0 = Date.now() + 2_000; // measured window starts after preparation, see main()
 let phaseIdx = -1;
 let inFlight = 0;
-const samples = []; // [phase, group, endpoint, status, ms, lagMs, tRelS]
+const samples = []; // [phase, group, endpoint, status, ms, lagMs, tRelS, expectedDenialMatched]
 const errorsSample = [];
 const counters = { skippedNoBooking: 0, skippedNoOffer: 0, skippedNoConfirm: 0, clockOutsNotDue: 0, clientCapDrops: 0 };
 const CLIENT_CAP = 800;
+
+// Calls the mix makes on purpose as a user who must be refused. Each one is asserted: the exact status AND the denial
+// message, on every attempt. Any other answer (a 2xx above all, which would mean the refusal is gone) is a mismatch,
+// and check-thresholds.mjs fails the run on a mismatch or when the call was never made. Only a matched denial is left
+// out of a group's "other 4xx"; its latency still counts towards the group's percentiles.
+const PERMISSION_DENIED_MESSAGE = 'You do not have access to this. Ask an administrator if you need it.';
+const EXPECTED_DENIALS = {
+  'POST /payroll/records/bulk-approve (50)': {
+    status: 403,
+    message: PERMISSION_DENIED_MESSAGE,
+    why: 'the load user (PERF_MANAGER_EMAIL, default admin@acme.test) is a CEO; ROLE_DEFS[CEO] withholds PAYROLL_APPROVE, so PermissionGuard(PAYROLL_APPROVE) must refuse',
+  },
+};
+const expectedDenials = Object.fromEntries(
+  Object.entries(EXPECTED_DENIALS).map(([endpoint, e]) => [endpoint, { ...e, attempts: 0, matched: 0, mismatches: [] }]),
+);
+function checkExpectedDenial(endpoint, res) {
+  const e = expectedDenials[endpoint];
+  if (!e) return false;
+  e.attempts++;
+  const ok = res.status === e.status && (res.text ?? '').includes(e.message);
+  if (ok) e.matched++;
+  else if (e.mismatches.length < 20) e.mismatches.push({ status: res.status, body: (res.text ?? '').slice(0, 300) });
+  return ok;
+}
 
 /** Sends at `scheduledAt` (ms epoch) and records latency from the schedule (open model). */
 async function timed(group, endpoint, scheduledAt, fn) {
   if (inFlight >= CLIENT_CAP) {
     counters.clientCapDrops++;
-    samples.push([PHASES[phaseIdx]?.name ?? 'prep', group, endpoint, -2, 30_000, 0, (Date.now() - T0) / 1000]);
+    checkExpectedDenial(endpoint, { status: -2 });
+    samples.push([PHASES[phaseIdx]?.name ?? 'prep', group, endpoint, -2, 30_000, 0, (Date.now() - T0) / 1000, false]);
     return { status: -2 };
   }
   inFlight++;
@@ -113,7 +139,8 @@ async function timed(group, endpoint, scheduledAt, fn) {
   const res = await fn();
   inFlight--;
   const ms = Date.now() - scheduledAt;
-  samples.push([PHASES[phaseIdx]?.name ?? 'prep', group, endpoint, res.status, ms, lag, (scheduledAt - T0) / 1000]);
+  const denialMatched = checkExpectedDenial(endpoint, res);
+  samples.push([PHASES[phaseIdx]?.name ?? 'prep', group, endpoint, res.status, ms, lag, (scheduledAt - T0) / 1000, denialMatched]);
   if ((res.status < 200 || res.status >= 300) && errorsSample.length < 400) {
     errorsSample.push({ group, endpoint, status: res.status, body: (res.text ?? '').slice(0, 300) });
   }
@@ -373,6 +400,7 @@ async function payrollRun() {
   for (let i = 0; i < 2; i++) {
     const list = await webCall(m, 'payroll-run', 'GET /payroll/records (pending, 50)', 'GET', '/payroll/records?status=pending_approval&limit=50', undefined, Date.now());
     const ids = (list.json?.data ?? []).map((r) => r.id);
+    // An expected denial (EXPECTED_DENIALS): it pins the CEO's lack of PAYROLL_APPROVE; approving would fail the run.
     if (ids.length) await webCall(m, 'payroll-run', 'POST /payroll/records/bulk-approve (50)', 'POST', '/payroll/records/bulk-approve', { ids }, Date.now());
   }
 }
@@ -478,20 +506,21 @@ function pct(sorted, p) {
 function summarise(filter) {
   const rows = samples.filter(filter);
   const groups = {};
-  for (const [phase, group, endpoint, status, ms] of rows) {
+  for (const [phase, group, endpoint, status, ms, , , denialMatched] of rows) {
     for (const key of [`${group}`, `${group} | ${endpoint}`]) {
-      const g = (groups[key] ??= { n: 0, errors: 0, conflicts: 0, other4xx: 0, ms: [], statuses: {} });
+      const g = (groups[key] ??= { n: 0, errors: 0, conflicts: 0, other4xx: 0, expectedDenied: 0, ms: [], statuses: {} });
       g.n++;
       g.statuses[status] = (g.statuses[status] ?? 0) + 1;
       if (status < 0 || status >= 500) g.errors++;
       else if (status === 409) g.conflicts++;
+      else if (denialMatched) g.expectedDenied++; // asserted in EXPECTED_DENIALS; any other answer stays below
       else if (status >= 400) g.other4xx++;
       g.ms.push(ms);
     }
   }
   return Object.fromEntries(Object.entries(groups).sort().map(([k, g]) => {
     const s = g.ms.sort((a, b) => a - b);
-    return [k, { n: g.n, p50: pct(s, 50), p95: pct(s, 95), p99: pct(s, 99), max: s.at(-1), errors: g.errors, errorRatePct: Math.round((g.errors / g.n) * 10000) / 100, conflicts409: g.conflicts, other4xx: g.other4xx, statuses: g.statuses }];
+    return [k, { n: g.n, p50: pct(s, 50), p95: pct(s, 95), p99: pct(s, 99), max: s.at(-1), errors: g.errors, errorRatePct: Math.round((g.errors / g.n) * 10000) / 100, conflicts409: g.conflicts, other4xx: g.other4xx, expectedDenied: g.expectedDenied, statuses: g.statuses }];
   }));
 }
 
@@ -553,6 +582,7 @@ async function main() {
       return acc;
     }, {})).map((x) => ({ t: x.t, rps: Math.round((x.n / 30) * 10) / 10, p95: pct(x.ms.sort((a, b) => a - b), 95), errors: x.errors })),
     resources,
+    expectedDenials,
     errorsSample,
   };
   writeFileSync(outFile, JSON.stringify(out, null, 2));
