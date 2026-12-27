@@ -166,6 +166,10 @@ if (typeof BroadcastChannel !== 'undefined') {
       return;
     }
     if (message.type === 'identity' && message.userId && message.sessionId) {
+      // BUG-040: this tab's own sign-in is in flight (waiting on the Web Lock, posting, or reading /auth/me). Another
+      // tab's identity is not adopted now, and does not reload this tab either: the sign-in resolves its own identity
+      // through `/auth/me` from the cookie the browser holds when it finishes, which is the truth either way.
+      if (ownSignInsInFlight > 0) return;
       if (!shouldAdoptBroadcastIdentity(message.userId, getUserId())) {
         // A DIFFERENT user authenticated in another tab. Never silently adopt their identity into
         // this tab's own — a full reload rebuilds every piece of state (this module's own store,
@@ -180,12 +184,36 @@ if (typeof BroadcastChannel !== 'undefined') {
   };
 }
 
+/**
+ * BUG-040: how many of this tab's own sign-in steps are in flight. Before, a tab still on /login whose own sign-in was
+ * waiting on the Web Lock adopted another tab's broadcast identity (it had none yet), then, when the cookie moved on
+ * to its own sign-in, saw a "different" identity and reloaded while still on /login. Only the broadcast handler above
+ * reads this; the identity-mismatch reload is unchanged whenever no own sign-in is in flight.
+ */
+let ownSignInsInFlight = 0;
+
+/** Counts one of this tab's own sign-in steps in flight for as long as `run` takes (see `ownSignInsInFlight`). */
+async function asOwnSignIn<T>(run: () => Promise<T>): Promise<T> {
+  ownSignInsInFlight += 1;
+  try {
+    return await run();
+  } finally {
+    ownSignInsInFlight -= 1;
+  }
+}
+
 function broadcastIdentity(userId: string, sessionId: string, sessionExpiresAt?: string): void {
   refreshBroadcast?.postMessage({ type: 'identity', userId, sessionId, sessionExpiresAt } satisfies AuthBroadcastMessage);
 }
 
-/** Exported so Login/LogoutDialog can serialize a cookie-changing call across tabs the same way refresh already does — see this file's own doc comment above. */
-export function withAuthLock<T>(run: () => Promise<T>): Promise<T> {
+/**
+ * Exported so Login/LogoutDialog can serialize a cookie-changing call across tabs the same way refresh already does — see this file's own doc comment above.
+ * BUG-040: `ownSignIn` marks the call as this tab's own sign-in step (the password or second-factor POST), from the
+ * moment it starts waiting for the lock until its answer lands. `resolveIdentityViaCookie()` marks the read-back that
+ * finishes it, and the two run back to back with only microtasks between them.
+ */
+export function withAuthLock<T>(run: () => Promise<T>, opts: { ownSignIn?: boolean } = {}): Promise<T> {
+  if (opts.ownSignIn === true) return asOwnSignIn(() => withAuthLock(run));
   if (typeof navigator !== 'undefined' && 'locks' in navigator) {
     // lib.dom.d.ts types LockGrantedCallback as `(lock) => T`, not `T | PromiseLike<T>`, even
     // though the real Web Locks API is designed for async callbacks (MDN: "the callback usually
@@ -321,8 +349,9 @@ async function resolveCookieIdentity(background = false): Promise<CookieIdentity
 }
 
 export async function resolveIdentityViaCookie(): Promise<boolean> {
-  // Login / OAuth completion: the person's own sign-in, never background.
-  const result = await resolveCookieIdentity();
+  // Login / OAuth completion: the person's own sign-in, never background. BUG-040: while it reads `/auth/me`, another
+  // tab's identity broadcast is not adopted; this read decides the tab's identity.
+  const result = await asOwnSignIn(() => resolveCookieIdentity());
   lastIdentityFailure = result === 'ok' ? null : result === 'unavailable' ? 'unavailable' : 'rejected';
   return result === 'ok';
 }

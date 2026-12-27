@@ -12,6 +12,7 @@ import MfaChallengeStep from './mfa/MfaChallengeStep';
 import SecurityAuthLayout from './mfa/SecurityAuthLayout';
 import { SecondFactorChallenge, secondFactorChallengeOf } from './mfa/mfaApi';
 import { continueOnWorkspaceHost } from './workspaceHandoff';
+import { useSessionStatus } from '../../shared/lib/SessionProvider';
 
 /**
  * Legacy (non-handoff) Google/Microsoft sign-in hands a pending second factor back as `/login#mfa=<token>&requirement=…`
@@ -62,6 +63,20 @@ export default function Login() {
   const coolingDown = cooldownUntil > now;
   const credentialsError = error === INVALID_CREDENTIALS_MESSAGE;
 
+  // BUG-040, like Twenty (twenty-front `modules/app/hooks/usePageChangeEffectNavigateLocation.ts:192-209`: a signed-in
+  // visitor on the sign-in page goes to the landing page): this page load's own session check (SessionBootstrap's
+  // cookie `/auth/me`) decides once. A valid session goes to "/" (or "/set-password", as after a sign-in); anything
+  // else stays here. Never during this page's own sign-in or second-factor step: `finishSignIn` navigates itself
+  // (set-password, workspace host).
+  const sessionStatus = useSessionStatus();
+  const sessionChecked = useRef(false);
+  useEffect(() => {
+    if (sessionChecked.current || sessionStatus === 'loading') return;
+    sessionChecked.current = true;
+    if (sessionStatus !== 'authenticated' || pending.current || challenge) return;
+    nav(getLastMeSnapshot()?.mustResetPassword === true ? '/set-password' : '/', { replace: true });
+  }, [sessionStatus, challenge, nav]);
+
   // System-level view only (no organisation is known yet on this screen) — the server's own
   // AND-gate with the resolved organisation's flags is re-checked at the actual sign-in attempt
   // regardless of what this screen shows; hiding a button here is presentation only, never
@@ -105,7 +120,7 @@ export default function Login() {
       // another tab must not be allowed to interleave at the Set-Cookie level.
       let data: { mustResetPassword: boolean };
       try {
-        ({ data } = await withAuthLock(() => api.post('/auth/login', { email, password, applicationTarget: 'manager_web' })));
+        ({ data } = await withAuthLock(() => api.post('/auth/login', { email, password, applicationTarget: 'manager_web' }), { ownSignIn: true }));
       } catch (err) {
         // Wave 4 lane MFA: the password was right, the second factor is next. Nothing was issued yet.
         const pendingFactor = secondFactorChallengeOf(err);
