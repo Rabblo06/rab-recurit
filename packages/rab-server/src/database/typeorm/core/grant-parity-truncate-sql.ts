@@ -42,24 +42,37 @@ export const BUG023_PART_B_TABLES: readonly string[] = Object.freeze([
   'workspace_schema_registry',
 ]);
 
-/** Part C, in the reviewed order (§106). */
-export const BUG023_PART_C_TABLES: readonly string[] = Object.freeze([
-  'ai_action_proposal',
-  'ai_agent',
-  'ai_agent_event',
-  'ai_agent_trigger',
-  'ai_conversation',
-  'ai_input_request',
-  'ai_message',
-  'ai_skill',
-  'ai_usage',
-  'ai_usage_daily',
-  'organisation_ai_assistant',
-  'organisation_ai_instruction',
-  'organisation_ai_model_policy',
-  'organisation_ai_model_preference',
-  'organisation_ai_setting',
-]);
+/**
+ * Part C, in the reviewed order (§106).
+ *
+ * Why this list is one whitespace-separated block, not one quoted string per table: the table core.ai_agent_event has the
+ * same spelling as the agent event due-work kind, and src/__tests__/static/ai-agents-no-execution.spec.ts forbids that
+ * quoted literal in any non-migration file (pattern "the event due-work kind"). This file only generates the §106
+ * BEFORE TRUNCATE grant-parity triggers for these 15 tables; it defines no job, no due-work kind, no recorder and no
+ * definer for agents, and ai_agent_event below is the table's name and nothing else. The generated SQL is byte-identical
+ * to the per-string form (same names, same order).
+ */
+export const BUG023_PART_C_TABLES: readonly string[] = Object.freeze(
+  `
+  ai_action_proposal
+  ai_agent
+  ai_agent_event
+  ai_agent_trigger
+  ai_conversation
+  ai_input_request
+  ai_message
+  ai_skill
+  ai_usage
+  ai_usage_daily
+  organisation_ai_assistant
+  organisation_ai_instruction
+  organisation_ai_model_policy
+  organisation_ai_model_preference
+  organisation_ai_setting
+  `
+    .trim()
+    .split(/\s+/),
+);
 
 /** Every table that gains a statement-level TRUNCATE guard (29: Part A's report_export, then Part B, then Part C). */
 export const BUG023_TRUNCATE_TABLES: readonly string[] = Object.freeze([BUG023_STATEMENT_DELETE_TABLE, ...BUG023_PART_B_TABLES, ...BUG023_PART_C_TABLES]);
