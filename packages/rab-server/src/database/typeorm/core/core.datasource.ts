@@ -103,11 +103,12 @@ export const coreDataSourceOptions: DataSourceOptions = defineConnectionGetters(
   {
     type: 'postgres',
     // No DataSource-level default schema (HWS runtime cutover, Part 2). Core entities each declare `schema: 'core'`
-    // explicitly; the 14 workspace entities declare none and resolve through whatever search_path TenantContextService
-    // bound for the current transaction — 'core' when the caller has no workspace, or the caller's resolved physical
-    // workspace schema when ctx.workspaceId is set (Part C4: there is no runtime switch any more). Raw SQL is
-    // never affected either way: every occurrence in this codebase already schema-qualifies explicitly, and the postgres
-    // driver never issues its own SET search_path (verified: no match for it anywhere in node_modules/typeorm's driver).
+    // explicitly; the 14 workspace entities declare none and are named through the schema-bound entity manager (C2-1)
+    // the binders hand out — 'core' when the caller has no workspace, or the caller's resolved physical workspace schema
+    // when ctx.workspaceId is set. Recruit §8 (S8-2): no binder sets search_path any more, and under option P the runtime
+    // session pins it to pg_catalog,pg_temp, so an unbound use fails 42P01. Raw SQL is never affected either way: every
+    // occurrence in this codebase already schema-qualifies explicitly, and the postgres driver never issues its own SET
+    // search_path (verified: no match for it anywhere in node_modules/typeorm's driver).
     synchronize: false,
     // Custom logger, not the `logging: [...]` string-array option — TypeORM's
     // own built-in loggers print bound `parameters` on `logQueryError`
