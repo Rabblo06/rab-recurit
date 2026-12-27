@@ -30,6 +30,8 @@ import * as path from 'path';
 import { parse as parseDotenv } from 'dotenv';
 
 import { readDotenvValues } from '../core/database-target';
+import { STARTUP_EXIT_CODES } from '../../owner-login/runtime-db-config';
+import type { LockedMigrationResult } from './migrate/locked-migration-runner';
 import { redactConnectionStrings, runLockedMigrations } from './migrate/locked-migration-runner';
 import {
   assertMigrationApproval,
@@ -96,15 +98,30 @@ export function readSetupDbDotenvSources(
   return merged;
 }
 
-async function main(): Promise<void> {
-  const refusal = setupDbApprovalRefusal(process.env, readSetupDbDotenvSources());
+/**
+ * The setup-db run (`migration:run`, setup-db.js in the image). Review-591 M-1: it passes no `freshInstallFloor`, so the
+ * locked runner's DEFAULT applies (this code's release version): a database below the fresh-install floor is refused with
+ * FreshInstallRequiredError before anything is applied, exactly as on migrate-on-start and deploy-prepare.
+ */
+export async function runSetupDb(env: NodeJS.ProcessEnv = process.env): Promise<LockedMigrationResult> {
+  const refusal = setupDbApprovalRefusal(env, readSetupDbDotenvSources());
   if (refusal) throw new Error(refusal);
-  const approval = process.env.DB_TARGET?.trim() === 'production' ? readMigrationApproval(process.env) : null;
-  const result = await runLockedMigrations({
+  const approval = env.DB_TARGET?.trim() === 'production' ? readMigrationApproval(env) : null;
+  return runLockedMigrations({
     label: 'setup-db',
+    env,
     // F5: production only (setupDbApprovalRefusal required a token); local / test runs are unchanged.
     approvePending: approval === null ? undefined : (pending) => assertMigrationApproval(approval, pending),
   });
+}
+
+/** H140: the fresh-install refusal exits 65 (`behind`), as migrate-on-start and deploy-prepare do; any other failure 1. */
+export function setupDbExitCode(error: unknown): number {
+  return error instanceof Error && error.name === 'FreshInstallRequiredError' ? STARTUP_EXIT_CODES.behind : 1;
+}
+
+async function main(): Promise<void> {
+  const result = await runSetupDb(process.env);
   // eslint-disable-next-line no-console
   console.log(`Migrations applied: ${result.applied.length === 0 ? 'none pending' : result.applied.join(', ')}`);
 }
@@ -116,7 +133,7 @@ if (require.main === module) {
       const message = error instanceof Error ? `${error.name}: ${error.message}` : 'unknown error';
       // eslint-disable-next-line no-console
       console.error(`Migration run failed: ${redactConnectionStrings(message)}`);
-      process.exit(1);
+      process.exit(setupDbExitCode(error));
     },
   );
 }

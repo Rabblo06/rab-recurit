@@ -9,12 +9,14 @@
  * and a repeated start of a database 0.8.0 installed, go on. The real-database half is
  * src/__tests__/integration/fresh-install-floor.integration.spec.ts.
  */
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { join, relative } from 'node:path';
 
 import { STARTUP_EXIT_CODES } from '../../../database/owner-login/runtime-db-config';
 import { outcomeOf } from '../../../database/typeorm/scripts/migrate/owner-login/migrate-on-start';
 import { deployPrepareFailureExitCode } from '../../../database/typeorm/scripts/deploy-prepare';
+import { FreshInstallFloorOptOutError, resolveFreshInstallFloor } from '../../../database/typeorm/scripts/migrate/locked-migration-runner';
+import { setupDbExitCode } from '../../../database/typeorm/scripts/setup-db';
 import type { UpgradeSession } from './upgrade-migration.service';
 import { UpgradeRun } from './upgrade-runner';
 import { decideUpgradeStart, UpgradeStartFacts, UpgradeVersionTooOldError } from './upgrade-version-check';
@@ -194,6 +196,61 @@ describe('H140 abuse: the locked runner rule (assertFreshInstallFloor), every ow
     expect(runner.indexOf('assertFreshInstallFloor({')).toBeGreaterThan(0);
     expect(runner.indexOf('assertFreshInstallFloor({')).toBeLessThan(runner.indexOf('const floor = assertSupportedUpgradeStart({'));
     expect(runner.indexOf('assertFreshInstallFloor({')).toBeLessThan(runner.indexOf('runOwnerLoginBootstrap(query'));
+  });
+
+  it('review-591 M-1: the floor is DEFAULT ON in the locked runner; only a spec (NODE_ENV=test) can turn it off', () => {
+    // Omitted (setup-db, `migration:run`, the lifecycle check): this code's release version.
+    expect(resolveFreshInstallFloor(undefined, { NODE_ENV: 'production' })).toEqual({ codeVersion: '0.8.0' });
+    expect(resolveFreshInstallFloor(undefined, {})).toEqual({ codeVersion: '0.8.0' });
+    expect(resolveFreshInstallFloor({ codeVersion: '0.8.0' }, { NODE_ENV: 'production' })).toEqual({ codeVersion: '0.8.0' });
+    // An opt-out outside a spec refuses (fail closed), whatever NODE_ENV says other than 'test'.
+    for (const env of [{}, { NODE_ENV: 'production' }, { NODE_ENV: 'development' }, { NODE_ENV: 'TEST' }]) {
+      expect(() => resolveFreshInstallFloor(null, env)).toThrow(FreshInstallFloorOptOutError);
+      expect(() => resolveFreshInstallFloor({ codeVersion: '0.8.0', floor: null }, env)).toThrow(FreshInstallFloorOptOutError);
+    }
+    expect(resolveFreshInstallFloor(null, { NODE_ENV: 'test' })).toBeNull();
+    // An unverifiable code version refuses rather than skipping the floor.
+    expect(() => resolveFreshInstallFloor(undefined, { CREWFLOW_APP_VERSION: '0.6.0' })).toThrow(/differs from this code's release version/);
+    // setup-db exits 65 on the refusal, like migrate-on-start and deploy-prepare.
+    expect(setupDbExitCode(new FreshInstallRequiredError('x'))).toBe(STARTUP_EXIT_CODES.behind);
+    expect(setupDbExitCode(new Error('other'))).toBe(1);
+  });
+
+  it('review-591 M-1: EVERY non-spec caller of runLockedMigrations is listed here, and none can turn the floor off', () => {
+    const SRC = join(__dirname, '../../..');
+    const walk = (dir: string): string[] =>
+      readdirSync(dir).flatMap((name) => {
+        const p = join(dir, name);
+        if (statSync(p).isDirectory()) return name === 'node_modules' || name === 'dist' ? [] : walk(p);
+        return name.endsWith('.ts') ? [p] : [];
+      });
+    const callers = walk(SRC)
+      .map((f) => relative(SRC, f).replace(/\\/g, '/'))
+      .filter((rel) => !rel.endsWith('.spec.ts') && !rel.includes('__tests__/'))
+      .filter((rel) => /\brunLockedMigrations\b/.test(readFileSync(join(SRC, rel), 'utf8')))
+      .sort();
+    // A new caller fails this test until it is reviewed here. The runner's default puts the floor on for all of them.
+    expect(callers).toEqual([
+      'database/typeorm/scripts/deploy-prepare.ts',
+      'database/typeorm/scripts/migrate/locked-migration-runner.ts',
+      'database/typeorm/scripts/migrate/owner-login/migrate-on-start.ts',
+      'database/typeorm/scripts/migrate/owner-login/owner-login-lifecycle-check.ts',
+      'database/typeorm/scripts/setup-db.ts',
+    ]);
+    for (const rel of callers) {
+      const text = readFileSync(join(SRC, rel), 'utf8');
+      expect([rel, /freshInstallFloor:\s*(null|undefined)\b/.test(text)]).toEqual([rel, false]);
+      expect([rel, /\bfloor:\s*null\b/.test(text)]).toEqual([rel, false]);
+    }
+    // setup-db passes no option (the default applies) and maps the refusal to 65.
+    const setupDb = readFileSync(join(SRC, 'database/typeorm/scripts/setup-db.ts'), 'utf8');
+    expect(setupDb).not.toMatch(/freshInstallFloor\s*:/);
+    expect(setupDb).toMatch(/process\.exit\(setupDbExitCode\(error\)\)/);
+    // The runner resolves the default before it connects and checks the resolved value, never the raw option.
+    const runner = readFileSync(join(SRC, 'database/typeorm/scripts/migrate/locked-migration-runner.ts'), 'utf8');
+    expect(runner).toMatch(/const freshInstallFloor = resolveFreshInstallFloor\(options\.freshInstallFloor, env\);/);
+    expect(runner).not.toMatch(/if \(options\.freshInstallFloor\)/);
+    expect(runner.indexOf('resolveFreshInstallFloor(options.freshInstallFloor, env)')).toBeLessThan(runner.indexOf('dataSource.createQueryRunner()'));
   });
 });
 

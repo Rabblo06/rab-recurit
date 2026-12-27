@@ -80,7 +80,7 @@ import {
 import { assertProductionMigrationApproval } from '../../core/production-migration-approval';
 import { assertSupportedUpgradeStart } from './owner-login/release-floor';
 import { instanceVersions, upgradeLedgerExists, upgradeSessionOf, withUpgradeScope } from '../../../../engine/core-modules/upgrade/upgrade-migration.service';
-import { assertFreshInstallFloor, FreshInstallRequiredError } from '../../../../engine/core-modules/upgrade/upgrade-version';
+import { assertFreshInstallFloor, FreshInstallRequiredError, readAppVersion } from '../../../../engine/core-modules/upgrade/upgrade-version';
 import { OWNER_LOGIN } from './owner-login/bootstrap';
 import {
   assertFingerprintsComplete,
@@ -182,11 +182,14 @@ export interface LockedMigrationOptions {
   /**
    * H140 (owner decision 2026-12-27 22:55, fresh install only): the code version the fresh-install floor is checked for, on
    * the owner-login path, with the lock held, after the classifier and the identity rule and before the release floor and
-   * anything else (a check run too: it never reports a pre-floor database as merely "pending"). Every production caller passes
-   * it: migrate-on-start (start and `upgrade --dry-run`) and deploy-prepare (fresh-floor.spec.ts pins that). `floor` null =
-   * no floor (specs modelling pre-floor mechanics only). Refusal: FreshInstallRequiredError (exit 65), nothing applied.
+   * anything else (a check run too: it never reports a pre-floor database as merely "pending"). DEFAULT ON (review-591 M-1):
+   * omitted, it is `{ codeVersion: readAppVersion(env) }`, so a caller that passes nothing (setup-db, `migration:run`, the
+   * owner-login lifecycle check) gets the floor too. migrate-on-start (start and `upgrade --dry-run`) and deploy-prepare pass
+   * their own code version (fresh-install-floor.spec.ts pins every caller). `null` = no floor, and only under NODE_ENV=test
+   * (specs modelling pre-floor mechanics); anywhere else `null` refuses the run before it connects. `floor` null inside the
+   * object = no floor as well, under the same NODE_ENV=test rule. Refusal: FreshInstallRequiredError (exit 65), nothing applied.
    */
-  freshInstallFloor?: { codeVersion: string; floor?: string | null };
+  freshInstallFloor?: { codeVersion: string; floor?: string | null } | null;
   /**
    * OWNER-DB-ULTIMATE Part B (owner login, apply mode): the upgrade logbook's previous-version check. Runs with the lock held
    * after every other gate and before anything is applied (bootstrap included); a throw refuses the run with nothing
@@ -361,12 +364,37 @@ const defaultAssertTarget = async (
 /** Both target-guard calls defer an unreadable marker to after CF-41 (see GuardedTarget.identityDeferred). */
 const DEFER_UNREADABLE_MARKER: AssertDbTargetOptions = { deferUnreadableMarker: true };
 
+/**
+ * Review-591 M-1: the fresh-install floor is on unless a spec turns it off. Omitted → this code's release version
+ * (`readAppVersion`, which refuses an unverifiable version). `null`, or a null `floor` inside the object, is accepted only under NODE_ENV=test;
+ * anything else refuses (fail closed) before the run connects, so no env value or production caller can turn the floor off.
+ */
+export function resolveFreshInstallFloor(
+  option: LockedMigrationOptions['freshInstallFloor'],
+  env: NodeJS.ProcessEnv,
+): { codeVersion: string; floor?: string | null } | null {
+  const optOut = option === null || (option !== undefined && option.floor === null);
+  if (optOut && env.NODE_ENV !== 'test') {
+    throw new FreshInstallFloorOptOutError('the fresh-install floor can be turned off only by a spec (NODE_ENV=test). Refusing.');
+  }
+  if (option === null) return null;
+  return option ?? { codeVersion: readAppVersion(env) };
+}
+
+export class FreshInstallFloorOptOutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'FreshInstallFloorOptOutError';
+  }
+}
+
 export async function runLockedMigrations(options: LockedMigrationOptions): Promise<LockedMigrationResult> {
   const env = options.env ?? process.env;
   const log = options.log ?? ((message: string) => console.log(`[${options.label}] ${message}`)); // eslint-disable-line no-console
   const dotenvValues = options.dotenvValues ?? readDotenvValues();
   const assertTarget = options.assertTarget ?? defaultAssertTarget;
   const mode = options.mode ?? 'apply';
+  const freshInstallFloor = resolveFreshInstallFloor(options.freshInstallFloor, env);
 
   // 1. Before any migration session exists.
   const connection = resolveMigrationConnection(env, dotenvValues);
@@ -450,13 +478,13 @@ export async function runLockedMigrations(options: LockedMigrationOptions): Prom
         classification.state === 'BOOTSTRAP-PARTIAL' ||
         pendingBefore.some((n) => (timestampOrNull(n) ?? 0) <= LAST_ROLE_MIGRATION_TIMESTAMP);
       assertOwnerLoginMigrationIdentity(identity, { needCreateRole: roleWork && mode === 'apply' });
-      if (options.freshInstallFloor) {
+      if (freshInstallFloor) {
         // H140: read-only, existing logbook statements (upgradeLedgerExists, instanceVersions in a 'status' scope transaction).
         const versions = (await upgradeLedgerExists(query)) ? await withUpgradeScope(upgradeSessionOf(session), 'status', (q) => instanceVersions(q)) : [];
         try {
           assertFreshInstallFloor({
-            codeVersion: options.freshInstallFloor.codeVersion,
-            floor: options.freshInstallFloor.floor,
+            codeVersion: freshInstallFloor.codeVersion,
+            floor: freshInstallFloor.floor,
             instanceVersions: versions,
             fresh: classification.state === 'EMPTY' || classification.state === 'BOOTSTRAP-PARTIAL' || proof.fresh,
             pending: pendingBefore.length,

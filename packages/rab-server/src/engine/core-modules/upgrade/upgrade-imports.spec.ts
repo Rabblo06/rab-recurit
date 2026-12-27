@@ -84,6 +84,16 @@ describe('upgrade logbook import allowlist (security review L2a)', () => {
     expect(offenders).toEqual([]);
   });
 
+  it('review-591 I-1: the locked runner imports exactly the four read helpers of the logbook module, nothing else from it', () => {
+    const runner = readFileSync(join(SRC, 'database/typeorm/scripts/migrate/locked-migration-runner.ts'), 'utf8');
+    const imports = [...runner.matchAll(/import\s+(type\s+)?\{([^}]*)\}\s*from\s*['"]([^'"]+)['"]/g)]
+      .filter((m) => PROTECTED.includes(m[3]!.split('/').pop()!.replace(/\.(ts|js)$/, '')))
+      .map((m) => ({ module: m[3]!.split('/').pop(), names: m[2]!.split(',').map((n) => n.trim()).filter(Boolean).sort() }));
+    expect(imports).toEqual([{ module: 'upgrade-migration.service', names: ['instanceVersions', 'upgradeLedgerExists', 'upgradeSessionOf', 'withUpgradeScope'] }]);
+    // No other import form (namespace, default, dynamic, require) of a protected module.
+    expect(protectedImportsOf(runner)).toEqual(['upgrade-migration.service']);
+  });
+
   it('the allowlist names files that exist (no stale entry silently widening it)', () => {
     for (const p of ALLOWED_PREFIXES) {
       expect(statSync(join(SRC, p)).isFile() || statSync(join(SRC, p)).isDirectory()).toBe(true);
