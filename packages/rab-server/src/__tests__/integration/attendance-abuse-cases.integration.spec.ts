@@ -28,6 +28,7 @@ import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 import { businessSchema, businessTable, businessTableOf, siblingTable } from './helpers/hws-fixtures';
 import { businessTables } from '../../engine/core-modules/tenant/business-tables';
+import { completeShiftIfSettled } from '../../modules/scheduling/utils/complete-shift-if-settled';
 
 const FIXTURE_PASSWORD = generateFixturePassword();
 
@@ -290,12 +291,12 @@ describeIfDb('attendance abuse cases (integration)', () => {
   }
 
   /** Creates + publishes a shift with an explicit start/end — for the clock-in-window boundary tests. */
-  async function makeAndPublishShiftAt(organisation: Organisation, venue: Venue, managerToken: string, startsAt: Date, endsAt: Date): Promise<string> {
+  async function makeAndPublishShiftAt(organisation: Organisation, venue: Venue, managerToken: string, startsAt: Date, endsAt: Date, requiredCount = 1): Promise<string> {
     const jobRole = await seedJobRole(organisation, venue.workspaceId ?? null, venue.createdBy!);
     const createRes = await request(app.getHttpServer())
       .post('/rest/v1/shifts')
       .set('Authorization', `Bearer ${managerToken}`)
-      .send({ venueId: venue.id, jobRoleId: jobRole.id, startsAt: startsAt.toISOString(), endsAt: endsAt.toISOString(), requiredCount: 1 });
+      .send({ venueId: venue.id, jobRoleId: jobRole.id, startsAt: startsAt.toISOString(), endsAt: endsAt.toISOString(), requiredCount });
     expect(createRes.status).toBe(201);
     const publishRes = await request(app.getHttpServer())
       .post(`/rest/v1/shifts/${createRes.body.id}/publish`)
@@ -1493,5 +1494,149 @@ describeIfDb('attendance abuse cases (integration)', () => {
         await clearThrottleState(throttlerRedis);
       }
     }, 30_000);
+  });
+
+  /**
+   * Q4 (SQL-REVIEW §138, owner H154): the staff clock-in holds the shift row FOR KEY SHARE, and the shift cancel takes it FOR
+   * UPDATE before its claim. A second connection (the fixture superuser) stands in for the other side of each race and holds
+   * its lock in an open transaction, so every ordering is deterministic: no sleeps decide an outcome, the "still waiting"
+   * check only confirms a request has not finished while the lock is held.
+   */
+  describe('Q4 shift-row lock (§138)', () => {
+    const HOLD_MS = 700;
+
+    /** Resolves to the response, or to 'waiting' if it has not finished within `ms` (the request keeps running). */
+    function within<T>(p: Promise<T>, ms: number): Promise<T | 'waiting'> {
+      return Promise.race([p, new Promise<'waiting'>((resolve) => setTimeout(() => resolve('waiting'), ms))]);
+    }
+
+    /** An open superuser transaction on its own connection, holding `lockSql` on the shift row until release(). */
+    async function holdShiftLock(shiftId: string, lockSql: (table: string) => string, then?: { sql: (table: string) => string; params: unknown[] }) {
+      const table = await businessTableOf(adminDataSource, 'shift', shiftId);
+      const runner = adminDataSource.createQueryRunner();
+      await runner.connect();
+      await runner.startTransaction();
+      const rows = (await runner.query(lockSql(table), [shiftId])) as unknown[];
+      expect(rows).toHaveLength(1);
+      if (then) await runner.query(then.sql(table), then.params);
+      return {
+        table,
+        release: async () => {
+          try {
+            await runner.commitTransaction();
+          } finally {
+            await runner.release();
+          }
+        },
+      };
+    }
+
+    async function twoStaffOnOneShift() {
+      const { organisation, managerEmail, managerUserId, venue } = await seedOrg();
+      const managerToken = await login(managerEmail);
+      const staffA = await seedStaff(organisation, managerUserId);
+      const staffB = await seedStaff(organisation, managerUserId);
+      const staffAToken = await login(staffA.email, true);
+      const staffBToken = await login(staffB.email, true);
+      const shiftId = await makeAndPublishShiftAt(organisation, venue, managerToken, new Date(Date.now() - 5 * 60 * 1000), new Date(Date.now() + 8 * 3600 * 1000), 2);
+      await confirmShiftForStaff(managerToken, staffAToken, staffA.staffProfileId, shiftId);
+      await confirmShiftForStaff(managerToken, staffBToken, staffB.staffProfileId, shiftId);
+      return { organisation, managerToken, managerUserId, venue, staffA, staffB, staffAToken, staffBToken, shiftId };
+    }
+
+    async function attendanceCount(organisation: Organisation, venue: Venue, managerUserId: string, staffProfileId: string): Promise<number> {
+      const rows = await tenantContext.runInTenantContext(
+        { organisationId: organisation.id, workspaceId: venue.workspaceId!, userId: managerUserId, role: '' },
+        (manager) => manager.query(`SELECT count(*)::int AS n FROM ${businessTables(manager).attendance} WHERE staff_profile_id = $1`, [staffProfileId]),
+      );
+      return rows[0].n as number;
+    }
+
+    const KEY_SHARE = (t: string) => `SELECT 1 FROM ${t} WHERE id = $1 FOR KEY SHARE`;
+    const FOR_UPDATE = (t: string) => `SELECT status FROM ${t} WHERE id = $1 FOR UPDATE`;
+
+    it('clock-ins on one shift do not queue: another clock-in in flight (FOR KEY SHARE held) does not make this one wait', async () => {
+      const s = await twoStaffOnOneShift();
+      const inFlight = await holdShiftLock(s.shiftId, KEY_SHARE);
+      try {
+        // The first clock-in on the shift also flips it to in_progress (a non-key UPDATE): that does not conflict either.
+        const res = await within(clockIn(s.staffBToken, s.organisation, s.venue, s.managerUserId, s.shiftId), 10_000);
+        expect(res).not.toBe('waiting');
+        expect((res as request.Response).status).toBe(201);
+      } finally {
+        await inFlight.release();
+      }
+      const [{ status }] = await adminDataSource.query(`SELECT status FROM ${inFlight.table} WHERE id = $1`, [s.shiftId]);
+      expect(status).toBe('in_progress');
+    });
+
+    it('two first clock-ins at once on a shift not yet started: both succeed, no deadlock, the shift is in_progress', async () => {
+      const s = await twoStaffOnOneShift();
+      const [a, b] = await Promise.all([
+        clockIn(s.staffAToken, s.organisation, s.venue, s.managerUserId, s.shiftId),
+        clockIn(s.staffBToken, s.organisation, s.venue, s.managerUserId, s.shiftId),
+      ]);
+      expect([a.status, b.status]).toEqual([201, 201]);
+      const table = await businessTableOf(adminDataSource, 'shift', s.shiftId);
+      const [{ status }] = await adminDataSource.query(`SELECT status FROM ${table} WHERE id = $1`, [s.shiftId]);
+      expect(status).toBe('in_progress');
+    });
+
+    it('a shift cancel waits for an in-flight clock-in on a running shift, then cancels', async () => {
+      const s = await twoStaffOnOneShift();
+      expect((await clockIn(s.staffAToken, s.organisation, s.venue, s.managerUserId, s.shiftId)).status).toBe(201); // now in_progress
+      const inFlight = await holdShiftLock(s.shiftId, KEY_SHARE);
+      const cancel = Promise.resolve(
+        request(app.getHttpServer()).post(`/rest/v1/shifts/${s.shiftId}/cancel`).set('Authorization', `Bearer ${s.managerToken}`).send({ reason: 'q4 race' }),
+      );
+      try {
+        // Without the cancel's FOR UPDATE its claim (a non-key UPDATE) would not conflict with FOR KEY SHARE and would finish here.
+        expect(await within(cancel, HOLD_MS)).toBe('waiting');
+      } finally {
+        await inFlight.release();
+      }
+      expect((await cancel).status).toBe(201);
+    });
+
+    it('a clock-in waits for an in-flight cancel, then is refused (409) and writes no attendance', async () => {
+      const s = await twoStaffOnOneShift();
+      expect((await clockIn(s.staffAToken, s.organisation, s.venue, s.managerUserId, s.shiftId)).status).toBe(201); // now in_progress
+      const qrToken = await signQr(s.organisation, s.venue.workspaceId ?? null, s.managerUserId, s.shiftId);
+      // The cancel side: the row FOR UPDATE, then the cancel's own claim, still uncommitted.
+      const cancelling = await holdShiftLock(
+        s.shiftId,
+        FOR_UPDATE,
+        {
+          sql: (t) =>
+            `UPDATE ${t} SET status = 'cancelled', cancelled_reason = 'q4 race', cancelled_by = $2, cancelled_at = now(), updated_at = now() WHERE id = $1 AND status = 'in_progress'`,
+          params: [s.shiftId, s.managerUserId],
+        },
+      );
+      const clockInB = Promise.resolve(clockIn(s.staffBToken, s.organisation, s.venue, s.managerUserId, s.shiftId, { qrToken }));
+      try {
+        expect(await within(clockInB, HOLD_MS)).toBe('waiting');
+      } finally {
+        await cancelling.release();
+      }
+      expect((await clockInB).status).toBe(409);
+      expect(await attendanceCount(s.organisation, s.venue, s.managerUserId, s.staffB.staffProfileId)).toBe(0);
+    });
+
+    it("completion's lock (lockShiftRow, FOR UPDATE) waits for an in-flight clock-in", async () => {
+      const s = await twoStaffOnOneShift();
+      expect((await clockIn(s.staffAToken, s.organisation, s.venue, s.managerUserId, s.shiftId)).status).toBe(201);
+      const inFlight = await holdShiftLock(s.shiftId, KEY_SHARE);
+      const completion = tenantContext.runInTenantContext(
+        { organisationId: s.organisation.id, workspaceId: s.venue.workspaceId!, userId: s.managerUserId, role: '' },
+        (manager) => completeShiftIfSettled(manager, s.organisation.id, s.shiftId),
+      );
+      try {
+        expect(await within(completion, HOLD_MS)).toBe('waiting');
+      } finally {
+        await inFlight.release();
+      }
+      // Staff B's confirmed seat is still open, so the roll-up correctly leaves the shift running.
+      expect(await completion).toBe(false);
+    });
   });
 });

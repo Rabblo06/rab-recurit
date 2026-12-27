@@ -34,6 +34,25 @@ export async function lockShiftRow(manager: EntityManager, organisationId: strin
 }
 
 /**
+ * Q4 (SQL-REVIEW §138, owner H154): the staff clock-in's shift row lock, `FOR KEY SHARE` (it used to be FOR UPDATE). Exact
+ * text, pinned by clock-in-shift-lock.spec.ts; `$1` = the shift id, the table name is `businessTables(manager)` (a code
+ * constant). Clock-ins on one shift no longer queue behind each other: FOR KEY SHARE conflicts only with FOR UPDATE (and a
+ * key-changing UPDATE, which no shift writer makes). Every shift writer a clock-in must not interleave with takes the row
+ * FOR UPDATE first (`lockShiftRow`: completion and cancel; QR rotation; the offer paths), so each of them still waits for
+ * an in-flight clock-in, and a clock-in waits for them.
+ */
+export function shiftKeyShareSql(manager: EntityManager): string {
+  const t = businessTables(manager);
+  return `SELECT 1 FROM ${t.shift} WHERE id = $1 FOR KEY SHARE`;
+}
+
+/** Takes the clock-in's FOR KEY SHARE lock on the shift row (see `shiftKeyShareSql`). False: no such shift visible here. */
+export async function keyShareShiftRow(manager: EntityManager, shiftId: string): Promise<boolean> {
+  const rows = await manager.query<unknown[]>(shiftKeyShareSql(manager), [shiftId]);
+  return rows.length > 0;
+}
+
+/**
  * The open-seat predicate on `shift_assignment sa` (the one definition; `countOpenSeats` and the one-off repair command
  * `shift:complete-settled` use it). `manager` is the caller's bound transaction manager: the job_offer sub-selects are
  * schema-qualified through its `businessTables(manager)`. `statusesParam` is the 1-based index of the bound `OPEN_SEAT_STATUSES` parameter (a

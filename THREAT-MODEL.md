@@ -16295,3 +16295,31 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
     success row or cookie, and one audit row.
   - `lane-d-mobile-mfa.integration.spec.ts`: an enforced manager's mobile enrol challenge now needs the token, and a
     build without it gets `CLIENT_UPDATE_REQUIRED` and no session.
+
+## 2026-12-28 — Q4: the staff clock-in holds the shift row FOR KEY SHARE; shift cancel takes it FOR UPDATE before its claim (SQL-REVIEW §138, owner H154; branch feat/q4-clockin-key-share; no migration)
+
+- **Why:** when a roster clocks in at shift start, every clock-in queued on the shift row's FOR UPDATE. B3's single-shift test (#590) measured p95 7.8 s for 200 staff on one shift, against 4.0 s spread over 100 shifts, with 8 `tuple` lock waiters for the whole burst. The owner's Q4 rule: if it shows queuing, do the FOR KEY SHARE change.
+- **What changes (two statements, exactly as §138):**
+  - `AttendanceService.clockIn`: the shift row lock is `SELECT 1 FROM <shift> WHERE id = $1 FOR KEY SHARE` (`keyShareShiftRow`). It was the TypeORM `pessimistic_write` (FOR UPDATE).
+  - `SchedulingService.cancel`: the existing `lockShiftRow` text (`SELECT status FROM <shift> WHERE id = $1 AND organisation_id = $2 FOR UPDATE`) runs after the ownership check and before the claim. The claim uses the status read under that lock. The claim's own text is unchanged.
+- **Asset:** attendance (paid hours) on a cancelled, completed or re-QR'd shift; the shift state machine.
+- **Threat: a clock-in interleaving with a shift change it must see.** FOR KEY SHARE conflicts only with FOR UPDATE, and with an UPDATE that changes a key column (`id`, `(id, workspace_id)`), which no writer does. So any writer that only runs a plain UPDATE would no longer wait for an in-flight clock-in. Shift cancel was exactly that: a plain read, then a non-key compare-and-set. On a running shift, a clock-in could have committed an attendance after a cancel it never waited for (`clock_in_at` later than `cancelled_at`), which today's FOR UPDATE prevents. **Control:** cancel now takes the row FOR UPDATE first. Every other writer a clock-in must not interleave with already did: completion (`completeShiftIfSettled`), QR rotation, offer send/confirm/headcount/booking cancel, and the report seat actions. The source pins in `clock-in-shift-lock.spec.ts` keep them that way. The draft-only writers (publish, draft edit, archive, restore) are excluded on purpose, because a draft has no confirmed seat.
+- **Why not FOR SHARE:** first-wave clock-ins would deadlock. Each would hold SHARE, and each then flips the shift to `in_progress` with a non-key UPDATE, which conflicts with the other's SHARE (40P01).
+- **Unchanged:**
+  - The seat stays FOR UPDATE.
+  - The unique keys still stop a double clock-in.
+  - The manager clock-in and record-attendance paths keep FOR UPDATE (stricter).
+  - The parent-first lock order (shift, then seat) is unchanged, so no new deadlock cycle is introduced.
+  - RLS: a row lock checks the UPDATE policy's USING, the same as FOR UPDATE. Outside the tenant it locks 0 rows, and the clock-in still answers 404.
+  - `organisationId` comes from the session only; 404-not-403 holds; no migration, grant or policy change; worked minutes (`@rab/shared` duration.ts) are untouched; A1–A12 are untouched.
+- **Residual:** a FOR UPDATE writer arriving mid-burst (a QR rotation, a completion from a clock-out) now waits for the in-flight clock-ins, and later clock-ins queue behind it on the tuple lock. That is bounded by one clock-in transaction, and none of these writers run at shift start.
+- **Tests:**
+  - `clock-in-shift-lock.spec.ts`: both statement texts, byte for byte; clockIn takes FOR KEY SHARE before the seat's FOR UPDATE and no shift FOR UPDATE; the manager paths stay FOR UPDATE; cancel locks after the ownership check and before the claim, with the claim text unchanged; every other non-draft shift writer locks first.
+  - `attendance-abuse-cases.integration.spec.ts` "Q4 shift-row lock", on real PostgreSQL with a second connection holding the other side's lock:
+    - a clock-in does not wait for another in-flight clock-in;
+    - two first clock-ins at once both succeed, with no deadlock;
+    - a cancel waits for an in-flight clock-in;
+    - a clock-in waits for an in-flight cancel, then gets 409 with no attendance;
+    - completion's lock waits for an in-flight clock-in.
+  - Unchanged and still required: the existing double clock-in, simultaneous clock-in, cancelled-shift and QR-rotation tests in the same file.
+  - The queuing numbers for the owner come from B3's #590 harness, re-run on this branch at 50 and 200 staff on one shift.

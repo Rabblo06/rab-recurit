@@ -6,6 +6,7 @@ import { ListSentShiftsDto, SentShiftView } from '../dto/list-sent-shifts.dto';
 import { isJobRoleInScope } from '../utils/job-role-scope';
 import { assertPayRateSet, PayRateRequiredException } from '../utils/pay-rate-rules';
 import { utcDayRange } from '../utils/utc-day-range';
+import { lockShiftRow } from '../utils/complete-shift-if-settled';
 import { markShiftRateResolved } from '../../staff/services/staff-role-rate-resolution';
 import { validateAssignmentTime, effectiveAssignmentBreakMinutes, assignmentEnvelope, defaultAssignmentTime } from '../utils/assignment-time';
 import { resolveVenueOfferStatus } from '../../offer/services/venue-offer-presentation';
@@ -1083,6 +1084,14 @@ export class SchedulingService {
       const shift = await manager.findOne(Shift, { where: { id } });
       if (!shift) throw new NotFoundException('Shift not found.');
       await this.assertShiftOwned(manager, ctx, shift);
+      // Q4 (SQL-REVIEW §138, owner H154): the shift row FOR UPDATE before the claim. A staff clock-in holds only FOR KEY
+      // SHARE on the shift, which a plain (non-key) UPDATE does not conflict with, so without this lock a clock-in could
+      // commit after a cancel it never waited for. FOR UPDATE conflicts with FOR KEY SHARE: the cancel waits for every
+      // in-flight clock-in, and a clock-in arriving now waits for the cancel and then reads `cancelled` (409). The claim
+      // below uses the status read under this lock.
+      const lockedStatus = await lockShiftRow(manager, ctx.organisationId!, id);
+      if (lockedStatus === null) throw new NotFoundException('Shift not found.');
+      shift.status = lockedStatus as Shift['status'];
       // Fails fast with the existing clean InvalidTransitionError for an
       // inherently-invalid request (e.g. an already-COMPLETED shift) before
       // ever attempting the claim below — the claim's own zero-rows path
