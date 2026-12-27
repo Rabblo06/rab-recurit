@@ -16018,7 +16018,10 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   make the cutover's column-gap check refuse for good (lead confirmed, 26 Dec). The refusal names the failed step, says to
   fix its cause and start 0.8.0 again (it resumes at that step), and not to use --force to get past it. The failing
   step is recorded under its own name; `onApplyFailure` records nothing more. A workspace that fails a 0.7.0 step is blocked
-  (503, Worker paused) and the resolver cache epoch is bumped. The 0.7.0 pass never LIFTS a block (`keepBlocks`): only
+  (503, Worker paused) and the resolver cache epoch is bumped. This includes a failed DATA step whose structure still matches
+  level 27: `WorkspaceRunOptions.blockFailedBelow` (the full code level, set for this pass only) blocks it because it is below
+  what 0.8.0 serves, where D2's data-step rule alone would have left it routable (found by CI on 26 Dec, phased-upgrade
+  integration case B3). The 0.7.0 pass never LIFTS a block (`keepBlocks`): only
   0.8.0's own pass, after the remaining migrations, lifts one once the workspace matches 0.8.0's level. `afterApply` refuses
   to run 0.8.0's steps unless (2) completed (fail closed).
 - **Threat 4 (resume):** a crash in any phase. **Control:** the decision is phased again on every start until 0.7.0 is
