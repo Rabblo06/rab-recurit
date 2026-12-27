@@ -3,6 +3,7 @@ import { EntityManager } from 'typeorm';
 
 import { AuditAction, AuditService } from '../audit/audit.service';
 import { StepUpReauthService } from '../auth/services/step-up-reauth.service';
+import { invalidateUserSessionCacheAfterCommit } from '../auth/services/user-session-cache-invalidation';
 import { AuthContext } from '../tenant/auth-context.interface';
 import { TenantContextService } from '../tenant/tenant-context.service';
 import { isUuid, refuseInspection, requireReason } from './admin-actor';
@@ -155,6 +156,10 @@ export class PlatformAdminService {
           [targetUserId, actorCtx.userId],
         );
         if (rowCount === 0) return { revoked: false };
+        // C1 (owner H19, defence in depth): the demoted admin's cached cookie lookups go right after this commits (the user
+        // index; nothing on rollback; no SQL). The entry holds no admin flag — `isPlatformAdmin` is re-read in PostgreSQL on
+        // every request — so this only shortens what Redis keeps.
+        invalidateUserSessionCacheAfterCommit(manager, { kind: 'user', userId: targetUserId }, 'platform_admin_revoked');
         // CF-02: a demoted admin's open inspect sessions end in the same transaction (the guard's per-request
         // current-authority check already refuses them; this removes the rows too).
         const endedInspectSessions = await this.adminInspect.endAllForAdminTx(manager, targetUserId);

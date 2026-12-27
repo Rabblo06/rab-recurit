@@ -186,3 +186,31 @@ it('a run with hundreds of staff draws only the rows in view and exposes the tru
     else delete (HTMLElement.prototype as { clientHeight?: number }).clientHeight;
   }
 });
+
+describe('§4.4 review F2: an action is allowed only on a permission answer read since the screen opened', () => {
+  it('a cached payroll.approve: true never shows "Finalise run" when the server now says false', async () => {
+    const { usePayroll } = await import('./usePayroll');
+    const { createAppQueryClient } = await import('../../shared/lib/query/create-app-query-client');
+    runDetail = { ...runDetail, status: 'prepared' };
+    let answer: (value: { data: unknown }) => void = () => undefined;
+    const base = mockApi.get.getMockImplementation()!;
+    mockApi.get.mockImplementation(async (url: string, config?: unknown) => {
+      if (url === '/auth/capabilities') return new Promise((resolve) => { answer = resolve; });
+      if (url === '/payroll/period') return { data: { month: '2026-10', timezone: 'Europe/London', rows: [] } };
+      return base(url, config);
+    });
+    const qc = createAppQueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    qc.setQueryData(['auth', 'capabilities'], ALL); // the answer from before another admin removed payroll.approve
+    function Runs() {
+      const payroll = usePayroll('2026-10');
+      return <PayrollRunsView capabilities={payroll.capabilities} />;
+    }
+    render(<QueryClientProvider client={qc}><Runs /></QueryClientProvider>);
+    await userEvent.click(await screen.findByRole('button', { name: /Open run/ }));
+    await screen.findByText(/Ava Stone/);
+    expect(screen.queryByRole('button', { name: 'Finalise run' })).toBeNull(); // the cached true is not used
+    answer({ data: { ...ALL, 'payroll.approve': false } });
+    await waitFor(() => expect(qc.getQueryData(['auth', 'capabilities'])).toMatchObject({ 'payroll.approve': false }));
+    expect(screen.queryByRole('button', { name: 'Finalise run' })).toBeNull();
+  });
+});
