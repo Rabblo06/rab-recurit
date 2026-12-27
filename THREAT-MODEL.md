@@ -16105,6 +16105,49 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **SQL:** none.
 - **Tests:** `UpNext.paging.spec.tsx` (101 rows: the gap and the urgent offer at row 101 show; exactly 100: one request, row 100 used; 201 rows read with page 2 and exactly 200 stops at page 1; a pending request at row 101 is listed; empty queues show their empty states with one request each; the payroll month is read on open and again on a reopen inside 30 s; five minutes open re-reads shifts but not the payroll month; denial: no `payroll.view`, never requested; a 500 or 429 on page 2, a `{}`/`null`/HTML body from `/offers`, and page 2 repeating page 1's last row each show the Retry button, never an all-clear; a list past the page cap is walked once, not retried); `pagination.spec.ts` (non-list bodies on page 1 and page 2 reject; a repeated id rejects; a short page under `total` is accepted; rows without an id are kept).
 
+## 2026-12-26 — Web: granting or removing platform admin needs the acting admin's own authenticator code (owner rules 26 Dec 21:00 R.4, H100 (a), like Twenty; branch tw-fe/r4-admin-rights-code; client only, merges after tw-be #529)
+
+- **What changed (web only, `features/settings/admin-panel/`):**
+  - "Add platform admin" (`UserResultCard.tsx`) and "Remove" (`PlatformAdminsTable.tsx`) send `POST` / `DELETE /admin/platform-admins/:userId` with `{ reason, code }`. `code` is the acting admin's own current 6-digit authenticator code, checked by the server in the same request (tw-be #529).
+  - The dialog no longer calls `POST /auth/step-up` first. A session window doesn't count on these routes any more, so both requests opt out of the shared "Confirm it's you" prompt (`_stepUpRetried`, as `mfaApi.ts` does). Without the opt-out, the server's 403 `STEP_UP_MFA_REQUIRED` would open that prompt over the dialog, because the shared interceptor catches that code.
+  - Both routes use the shared `AdminActionDialog` in a new opt-in `ownCode` mode, wrapped by `AdminRightsDialog.tsx`. Its only change is that the password + "only if you use 2FA" pair becomes one required "Your authenticator code" field. A backup or recovery code is refused by the server.
+- **The admin's own two-factor status (presentation only):**
+  - The wrapper reads the acting admin's `GET /auth/mfa` through the existing `['auth', 'mfa']` query, the same cache entry as the Security page (#523 classifies it under `['auth']`). No new key is added.
+  - While the status loads, nothing can be sent.
+  - Two-factor off: "Set up two-factor on your own account first. You need it to change platform-admin rights." No field, and nothing can be sent.
+  - An unreadable status still shows the field, so the server decides.
+  - The server's answer is the authority. For an admin without two-factor it is always 403 `STEP_UP_MFA_ENROLMENT_REQUIRED`, with or without a code, and the dialog then shows the same message as an alert.
+- **Refusals (one constants map, `OWN_CODE_STEP_UP` in `AdminActionDialog.tsx`):**
+  - `STEP_UP_MFA_ENROLMENT_REQUIRED`: the set-up-first state.
+  - `STEP_UP_MFA_REQUIRED`: "Enter the 6-digit code from your authenticator app." under the field.
+  - `STEP_UP_MFA_INVALID` (wrong or already used): "That code didn't work. Enter the current code from your authenticator app." under the field.
+  - Everything else (`LAST_PLATFORM_ADMIN`, `PLATFORM_ADMIN_SELF_REMOVAL`, 404, 5xx) is unchanged: one alert in the dialog.
+- **The code:** it is held only in the dialog's component state and the request body. It is never put in a query cache, persisted state, a log or a URL. The server spends it on every attempt, including when the target is unknown (its 404 comes after the code check), so the field is cleared after every error. The dialog unmounts on close, which drops it.
+- **Other admin actions are unchanged:** the `ownCode` mode is opt-in, and the other callers of `AdminActionDialog` never pass it. `AdminActionDialogUnchanged.spec.tsx` compares the dialog's HTML and what each submit sends, for every prop shape those callers use (on open, after an empty submit, after a refusal), against a fixture generated from origin/main's component before this change. A refused `STEP_UP_MFA_REQUIRED` there is still the dialog's general alert, as before.
+- **Threats considered:**
+  - *A stolen platform-admin session grants admin to an attacker's account, or removes another admin:* it now also needs the admin's current authenticator code, and an admin without two-factor can't change admin rights at all (H100 (a)). The client checks are presentation only; the server enforces every one.
+  - *The shared prompt replays the request after a password-only step-up:* prevented by the per-request opt-out. A test replays the exact configs the client sends through a real axios instance with the real interceptor, and shows the prompt handler is never called. A control request without the opt-out does call it.
+  - *A reused code:* single use, refused as `STEP_UP_MFA_INVALID`. The field is empty again, so the admin has to type the next code.
+- **Twenty (fresh copy 1cfdd015):**
+  - `twenty-server/src/engine/core-modules/admin-panel/services/admin-panel-server-admin.service.ts:47-87`: `updateServerAdminAccess` takes the actor's `otp` and calls `assertFreshStepUpAuthenticationOrThrow`, which requires a code and refuses an actor without two-factor ("Enable two-factor authentication … to manage server administrators").
+  - `two-factor-authentication/two-factor-authentication.service.ts:338-375`: the fresh step-up check itself.
+  - Re-implemented, not copied.
+- **Docs fixture:** `packages/rab-docs/tools/web/admin-panel-fixtures.cjs` drops the retired `AUTH_MFA_ENFORCE_*` and `AUTH_MFA_MOBILE_POLICY` switch rows (R.1; #529 retires them).
+- **SQL:** none.
+- **Tests:**
+  - `AdminRightsDialog.spec.tsx`:
+    - the key equals `MFA_STATUS_KEY`;
+    - code-only field;
+    - loading → nothing sent;
+    - off → the set-up-first state, and a forced submit sends nothing;
+    - unreadable → field shown;
+    - each of the three refusals, with the code cleared and the reason kept;
+    - a code that isn't 6 digits is never sent;
+    - both requests carry the opt-out;
+    - the real-interceptor test.
+  - `AdminActionsFeedback.spec.tsx` and `GeneralTab.spec.tsx`: grant and remove send `{ reason, code }` with no `/auth/step-up` call, and a `LAST_PLATFORM_ADMIN` refusal clears the spent code.
+  - `AdminActionDialogUnchanged.spec.tsx`: the other callers are unchanged.
+
 ## 2026-12-26 — BUG-032 / H78: Settings → Members → Roles names the organisation in its role and holder queries (layer 3), not only RLS (branch fix/role-queries-org-predicate; SQL pending owner review H78)
 
 - **Gap (found by #494's separate security review, Info):** `RoleService.list()` read `core.role` with no `WHERE` at all, and the holder-count statement (`memberCountsTx`) joined `core.user_role` to `core.workspace_membership` with no organisation predicate. Tenant isolation for these reads rested on RLS alone (`role_tenant`, `user_role_select`, the membership policies): one of the five layers. Not a live disclosure, since RLS on the runtime login (`crewflow_app`, no BYPASSRLS) already hides another organisation's rows, but a single-layer control is not implemented by CLAUDE.md's rule.
