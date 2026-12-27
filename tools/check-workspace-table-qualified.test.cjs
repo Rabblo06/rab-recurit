@@ -181,6 +181,93 @@ test('recruit §8 S8-1: flags an extension type or function written without a sc
   assert.deepEqual(rules("const h = createHash('sha256').update(hmac(salted, 'Client Key')).digest();"), []); // TypeScript, not SQL text
 });
 
+test('recruit §8 S8-1, review L-1 of #546: citext values compared with a bare operator (the only silent case)', () => {
+  const flagged = [
+    "m.query('SELECT u.id FROM core.\"user\" u WHERE u.email = $1::public.citext');",
+    "m.query('SELECT u.id FROM core.\"user\" u WHERE u.email LIKE $1::public.citext');",
+    "m.query('SELECT u.id FROM core.\"user\" u WHERE u.email NOT ILIKE $1::public.citext');",
+    "m.query('SELECT u.id FROM core.\"user\" u WHERE u.email <> $1::public.citext');",
+    "m.query('SELECT u.id FROM core.\"user\" u WHERE $1::public.citext = u.email');",
+    "m.query('SELECT u.id FROM core.\"user\" u WHERE u.email = CAST($1 AS public.citext)');",
+    "m.query(`SELECT o.id FROM core.organisation o WHERE o.slug = 'acme'::public.citext`);",
+    "m.query(`SELECT o.id FROM core.organisation o WHERE o.slug = ${slug}::public.citext`);",
+  ];
+  for (const src of flagged) assert.deepEqual([src, rules(src)], [src, ['unqualified-extension']]);
+  // The qualified operator, a cast used as a function argument, and comparisons that are not next to a citext cast pass.
+  assert.deepEqual(rules("m.query('SELECT u.id FROM core.\"user\" u WHERE u.email OPERATOR(public.=) $1::public.citext')"), []);
+  assert.deepEqual(rules("m.query('SELECT u.id FROM core.\"user\" u WHERE u.email OPERATOR(public.~~) $1::public.citext')"), []);
+  assert.deepEqual(rules('m.query(`SELECT u.id, u.status FROM core.auth_find_users_by_email($1::public.citext) u`, [e]);'), []);
+  assert.deepEqual(rules("m.query('SELECT u.id FROM core.\"user\" u WHERE u.id = $1::uuid AND u.n >= 2')"), []);
+});
+
+test('recruit §8 S8-1, review L-1 of #546: the whole pgcrypto family, lower-case SQL, `--` in a literal, QueryBuilder fragments', () => {
+  for (const fn of ['encrypt', 'decrypt', 'encrypt_iv', 'decrypt_iv', 'pgp_sym_encrypt_bytea', 'pgp_sym_decrypt_bytea', 'pgp_pub_encrypt_bytea', 'pgp_pub_decrypt_bytea', 'pgp_key_id', 'pgp_armor_headers']) {
+    const src = `m.query('SELECT ${fn}($1, $2) AS x');`;
+    assert.deepEqual([fn, rules(src)], [fn, ['unqualified-extension']]);
+    assert.deepEqual([fn, rules(`m.query('SELECT public.${fn}($1, $2) AS x');`)], [fn, []]);
+  }
+  // gen_random_uuid is core since PostgreSQL 13 (pg_catalog); pgp_sym_encrypt is not double-counted as encrypt.
+  assert.deepEqual(rules("m.query('SELECT gen_random_uuid() AS id');"), []);
+  assert.deepEqual(check.scanSource(FILE, "m.query('SELECT pgp_sym_encrypt($1, $2) AS x');", TABLES, ENTITIES).map((x) => x.detail), [
+    'pgp_sym_encrypt( without a schema: write public.pgp_sym_encrypt(',
+  ]);
+  // Lower-case SQL.
+  assert.deepEqual(rules("m.query('select $1::citext as e');"), ['unqualified-extension']);
+  assert.deepEqual(rules("m.query('select u.id from core.organisation u where unaccent(u.name) = $1');"), ['unqualified-extension']);
+  // `--` inside a string literal or a quoted identifier is not a comment; a real comment still is.
+  assert.deepEqual(rules("m.query(\"SELECT '--', $1::citext\");"), ['unqualified-extension']);
+  assert.deepEqual(rules("m.query(`SELECT 'it''s -- not a comment', unaccent($1)`);"), ['unqualified-extension']);
+  assert.deepEqual(rules("m.query('SELECT \"a--b\".x, $1::citext FROM core.organisation \"a--b\"');"), ['unqualified-extension']);
+  assert.deepEqual(rules("m.query(`SELECT 1 -- $1::citext, unaccent(x)\n`);"), []);
+  // QueryBuilder fragments with no SQL keyword of their own.
+  assert.deepEqual(rules("qb.where('u.email = :e::citext', { e });"), ['unqualified-extension']);
+  assert.deepEqual(rules("qb.andWhere('x = CAST(:e AS citext)', { e });"), ['unqualified-extension']);
+  assert.deepEqual(rules("qb.orWhere('unaccent(u.name) = :n', { n });"), ['unqualified-extension']);
+  assert.deepEqual(rules("qb.where('u.email = :e::public.citext', { e });"), ['unqualified-extension']); // bare = next to a citext cast
+  assert.deepEqual(rules("qb.where('u.email OPERATOR(public.=) :e::public.citext', { e });"), []);
+  assert.deepEqual(rules("qb.addSelect('public.unaccent(u.name)', 'n');"), []);
+  // Prose and non-fragment strings stay out.
+  assert.deepEqual(rules("const msg = 'run unaccent(x) on the ::citext value';"), []);
+  assert.deepEqual(rules("logger.warn('decrypt(x) failed');"), []);
+});
+
+test('review M-1 of #546: workspace-table-qualified is a required part of the "ci-security gate" check', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const { spawnSync } = require('node:child_process');
+  const yaml = fs.readFileSync(path.join(__dirname, '..', '.github', 'workflows', 'ci-security.yaml'), 'utf8');
+  const job = (name) => {
+    const m = new RegExp(`^ {2}${name}:\\n([\\s\\S]*?)(?=^ {2}\\S|(?![\\s\\S]))`, 'm').exec(yaml);
+    assert.ok(m, `job ${name}`);
+    return m[1];
+  };
+  const gate = job('ci-security-gate');
+  assert.match(gate, /^ {4}name: ci-security gate$/m);
+  assert.match(gate, /^ {4}if: always\(\)$/m);
+  const needs = /^ {4}needs: \[([^\]]*)\]$/m.exec(gate);
+  assert.ok(needs, 'a one-line needs list');
+  assert.ok(needs[1].split(',').map((x) => x.trim()).includes('workspace-table-qualified'));
+  // The job can only be skipped by a failed dependency or a job-level condition: it has neither.
+  const own = job('workspace-table-qualified');
+  assert.doesNotMatch(own, /^ {4}(?:if|needs):/m);
+  assert.match(own, /run: node --test tools\/check-workspace-table-qualified\.test\.cjs/);
+  assert.match(own, /run: node tools\/check-workspace-table-qualified\.cjs\n/);
+  // The gate's own script: every result other than success (failure, cancelled, skipped) fails it.
+  const script = /python3 - <<'EOF'\n([\s\S]*?)\n\s*EOF\n/.exec(gate);
+  assert.ok(script, 'the gate script');
+  const body = script[1].replace(/^ {10}/gm, '');
+  const python = ['python3', 'python'].find((bin) => spawnSync(bin, ['-c', 'import sys; sys.exit(0 if sys.version_info[0] == 3 else 1)']).status === 0);
+  assert.ok(python, 'python 3 is on PATH (ubuntu-latest has python3)');
+  const results = (wtq) => JSON.stringify(Object.fromEntries(needs[1].split(',').map((x) => x.trim()).map((k) => [k, { result: k === 'workspace-table-qualified' ? wtq : 'success' }])));
+  const runGate = (wtq) => spawnSync(python, ['-c', body], { env: { ...process.env, RESULTS: results(wtq) }, encoding: 'utf8' });
+  assert.equal(runGate('success').status, 0, runGate('success').stdout + runGate('success').stderr);
+  for (const bad of ['failure', 'skipped', 'cancelled']) {
+    const r = runGate(bad);
+    assert.equal(r.status, 1, `${bad}: ${r.stdout}${r.stderr}`);
+    assert.match(r.stdout, /required jobs did not succeed: \{'workspace-table-qualified': '/);
+  }
+});
+
 test('the binders may switch search_path; DDL that pins a function\'s own search_path is not a switch', () => {
   const binder = 'packages/rab-server/src/engine/core-modules/tenant/tenant-context.service.ts';
   assert.ok(check.SEARCH_PATH_BINDERS.includes(binder));
