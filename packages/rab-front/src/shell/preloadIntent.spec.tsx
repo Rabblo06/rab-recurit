@@ -12,12 +12,12 @@ import SettingsSidebar from '../features/settings/layout/SettingsSidebar';
 import CommandPalette from './CommandPalette';
 import { OPERATIONAL_OBJECTS } from './operational-objects';
 import * as pages from './consolePages';
-import { CODE_ONLY_TARGETS, NAV_TARGETS, navTargetFor, preloadNavTarget } from './consolePages';
+import { CODE_ONLY_TARGETS, NAV_TARGETS, navTargetFor, preloadIntentFor, preloadNavTarget } from './consolePages';
 
 /**
  * Owner prompt 2026-12-26 §2: hover, keyboard focus or a palette highlight preloads the page that link opens, every
  * page once per page load (`lazyWithPreload` keeps the first import: shared/lib/lazyWithPreload.spec.tsx "preload()
- * downloads once"), and never prefetches money, attendance, session or network-only data.
+ * downloads once"), and never prefetches money, attendance, session or network-only data. The palette downloads code only.
  */
 jest.mock('../shared/api', () => ({ api: { get: jest.fn(), post: jest.fn(), put: jest.fn(), delete: jest.fn(), defaults: { baseURL: 'http://api.test/rest/v1' } } }));
 const get = api.get as jest.Mock;
@@ -49,7 +49,7 @@ function spyOnEveryPage() {
   return spies;
 }
 
-describe('every link that opens a console page has a preload target', () => {
+describe('every sidebar, settings and palette link has a preload target', () => {
   const sidebar = matches(source('Layout.tsx'), /\bto:\s*'([^']+)'/g);
   const settings = [
     ...matches(source('../features/settings/layout/SettingsSidebar.tsx'), /\bto:\s*'([^']+)'/g),
@@ -135,6 +135,17 @@ describe('no data prefetch for money, attendance, session or network-only keys',
   });
 });
 
+describe('the shell intent', () => {
+  it('a link prefetches its cache-first data; a code-only intent (the palette) asks for none', () => {
+    spyOnEveryPage();
+    const qc = { prefetchQuery: jest.fn(() => Promise.resolve()) };
+    preloadIntentFor(qc as never)('/calendar', { codeOnly: true });
+    expect(qc.prefetchQuery).not.toHaveBeenCalled();
+    preloadIntentFor(qc as never)('/calendar');
+    expect(qc.prefetchQuery).toHaveBeenCalled();
+  });
+});
+
 describe('Settings links preload on hover and keyboard focus', () => {
   const mountSidebar = (preload?: jest.Mock) => {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -166,52 +177,65 @@ describe('Settings links preload on hover and keyboard focus', () => {
   });
 });
 
-describe('Command palette preloads the highlighted command', () => {
+describe('Command palette preloads the highlighted command, code only', () => {
   function Where() {
     const location = useLocation();
     return <output data-testid="where">{location.pathname + location.search}</output>;
   }
 
-  const mountPalette = (preload: jest.Mock) => render(
-    <MemoryRouter initialEntries={['/']}>
-      <PreloadIntentProvider value={preload}>
-        <Routes>
-          <Route path="*" element={<><Where /><CommandPalette open onClose={jest.fn()} onOpenSearch={jest.fn()} onOpenTimeline={jest.fn()} /></>} />
-        </Routes>
-      </PreloadIntentProvider>
-    </MemoryRouter>,
-  );
+  /** The palette lists every command whatever the user may do, so a highlight never asks the server for data. */
+  const mountPalette = () => {
+    const qc = new QueryClient();
+    const prefetch = jest.spyOn(qc, 'prefetchQuery');
+    const spies = spyOnEveryPage();
+    const calls = () => [...spies.values()].reduce((sum, spy) => sum + spy.mock.calls.length, 0);
+    // The shell's real intent (what Layout provides), on a client whose prefetches are recorded.
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <PreloadIntentProvider value={preloadIntentFor(qc)}>
+          <Routes>
+            <Route path="*" element={<><Where /><CommandPalette open onClose={jest.fn()} onOpenSearch={jest.fn()} onOpenTimeline={jest.fn()} /></>} />
+          </Routes>
+        </PreloadIntentProvider>
+      </MemoryRouter>,
+    );
+    return { page: (component: unknown) => spies.get(component)!, calls, prefetch };
+  };
+
+  afterEach(() => expect(get).not.toHaveBeenCalled());
 
   it('opening the palette preloads nothing (the default first row is not intent)', () => {
-    const preload = jest.fn();
-    mountPalette(preload);
-    expect(preload).not.toHaveBeenCalled();
+    const { calls } = mountPalette();
+    expect(calls()).toBe(0);
   });
 
-  it('hovering a page command preloads that page; a command that opens no page preloads nothing', () => {
-    const preload = jest.fn();
-    mountPalette(preload);
+  it('hovering a page command downloads that page and asks for no data; a command that opens no page downloads nothing', () => {
+    const { page, calls, prefetch } = mountPalette();
     fireEvent.mouseEnter(screen.getByRole('button', { name: 'Go to Payroll' }));
-    expect(preload).toHaveBeenLastCalledWith('/payroll');
+    expect(page(pages.Payroll)).toHaveBeenCalledTimes(1);
+    fireEvent.mouseEnter(screen.getByRole('button', { name: 'Go to Calendar' })); // the sidebar link also prefetches reference data
+    expect(page(pages.Calendar)).toHaveBeenCalledTimes(1);
     fireEvent.mouseEnter(screen.getByRole('button', { name: 'Go to Role/Permission Settings' }));
-    expect(preload).toHaveBeenLastCalledWith('/settings/workspace/members?tab=roles');
-    preload.mockClear();
+    expect(page(pages.SettingsLayout)).toHaveBeenCalledTimes(1);
+    expect(page(pages.MembersPage)).toHaveBeenCalledTimes(1);
+    expect(prefetch).not.toHaveBeenCalled();
+    const before = calls();
     fireEvent.mouseEnter(screen.getByRole('button', { name: /^Search Users/ }));
     fireEvent.mouseEnter(screen.getByRole('button', { name: 'View Timeline Activities' }));
-    expect(preload).not.toHaveBeenCalled();
+    expect(calls()).toBe(before);
   });
 
   it('the arrow keys preload the row they move to, and Enter opens it', () => {
-    const preload = jest.fn();
-    mountPalette(preload);
+    const { page, prefetch } = mountPalette();
     const input = screen.getByRole('textbox', { name: 'Search commands' });
     // On the Dashboard the current-page commands come first: Up next, Calendar, Offers, Payroll.
     fireEvent.keyDown(input, { key: 'ArrowDown' });
-    expect(preload).toHaveBeenLastCalledWith('/calendar');
+    expect(page(pages.Calendar)).toHaveBeenCalledTimes(1);
     fireEvent.keyDown(input, { key: 'ArrowDown' });
-    expect(preload).toHaveBeenLastCalledWith('/offers');
+    expect(page(pages.Offers)).toHaveBeenCalledTimes(1);
     fireEvent.keyDown(input, { key: 'ArrowUp' });
-    expect(preload).toHaveBeenLastCalledWith('/calendar');
+    expect(page(pages.Calendar)).toHaveBeenCalledTimes(2);
+    expect(prefetch).not.toHaveBeenCalled();
     fireEvent.keyDown(input, { key: 'Enter' });
     expect(screen.getByTestId('where').textContent).toBe('/calendar');
   });

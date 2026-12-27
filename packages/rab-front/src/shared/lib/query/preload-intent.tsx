@@ -6,10 +6,13 @@ import { createContext, useContext } from 'react';
  * own links call it with their path. Features never import the shell, so the shell hands the function down here.
  * Outside the shell (tests, standalone pages) it does nothing.
  */
-const PreloadIntentContext = createContext<(path: string) => void>(() => undefined);
+export type PreloadIntent = (path: string, options?: { codeOnly?: boolean }) => void;
+
+/** `codeOnly`: download the page's code but ask the server for nothing (the command palette lists every command). */
+const PreloadIntentContext = createContext<PreloadIntent>(() => undefined);
 
 export const PreloadIntentProvider = PreloadIntentContext.Provider;
 
-export function usePreloadIntent(): (path: string) => void {
+export function usePreloadIntent(): PreloadIntent {
   return useContext(PreloadIntentContext);
 }

@@ -84,16 +84,40 @@ export async function importWithRetry<T>(
   }
 }
 
+/**
+ * The page imports in flight, each marked with whether rendering is waiting for it. Vite's `vite:preloadError` event does
+ * not say which import failed, so the reload listener below uses this: while only background preloads (idle, hover,
+ * palette highlight) are loading, a failure must not reload the page (that would throw away a half-filled form because
+ * the pointer crossed a link). A route that renders always may reload, also when it joined a preload already in flight.
+ */
+const inFlightLoads = new Set<{ rendering: boolean }>();
+
+/** True when page imports are loading and none of them is one a rendered route is waiting for. */
+export function onlyBackgroundPreloadsLoading(): boolean {
+  if (inFlightLoads.size === 0) return false;
+  for (const load of inFlightLoads) if (load.rendering) return false;
+  return true;
+}
+
 export function lazyWithPreload<T extends ComponentType<any>>(factory: Importer<T>): PreloadableComponent<T> {
   let pending: Promise<{ default: T }> | undefined;
-  // `allowReload`: only rendering the route may reload the page. A background preload (idle, hover) that fails just
-  // forgets its attempt, so the real navigation later tries again (and may then recover with the guarded reload).
-  const load = (allowReload: boolean) => {
+  let current: { rendering: boolean } | undefined;
+  // Only rendering the route may reload the page. A background preload (idle, hover) that fails just forgets its attempt,
+  // so the real navigation later tries again (and may then recover with the guarded reload). A route that renders while
+  // a preload of the same page is in flight upgrades it, so a failure there still reloads instead of leaving an error.
+  const load = (rendering: boolean) => {
     if (!pending) {
-      pending = importWithRetry(factory, allowReload ? {} : { onReload: () => false }).catch((error: unknown) => {
-        pending = undefined;
-        throw error;
-      });
+      const attempt = { rendering };
+      current = attempt;
+      inFlightLoads.add(attempt);
+      pending = importWithRetry(factory, { onReload: () => attempt.rendering && reloadOnceForNewBuild() })
+        .finally(() => inFlightLoads.delete(attempt))
+        .catch((error: unknown) => {
+          pending = undefined;
+          throw error;
+        });
+    } else if (rendering && current) {
+      current.rendering = true;
     }
     return pending;
   };
@@ -113,6 +137,8 @@ export function preloadQuietly(component: { preload: () => Promise<unknown> }): 
  */
 export function installChunkPreloadErrorReload(): void {
   window.addEventListener('vite:preloadError', (event) => {
+    // A background preload's failure is left to throw: the preload fails quietly and the route tries again when opened.
+    if (onlyBackgroundPreloadsLoading()) return;
     if (reloadOnceForNewBuild()) event.preventDefault();
   });
 }

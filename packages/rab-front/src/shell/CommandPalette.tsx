@@ -19,7 +19,7 @@ type Command = {
   section: string;
   Icon: any;
   hint?: string;
-  /** The page this command opens, if any: highlighting the command (hover or arrow keys) preloads it (§2). */
+  /** The page this command opens, if any: highlighting the command (hover or arrow keys) preloads its code (§2). */
   to?: string;
   run: () => void;
 };
@@ -141,12 +141,13 @@ export default function CommandPalette({ open, onClose, onOpenSearch, onOpenTime
   }, [filtered]);
 
   // Highlighting a command that opens a page (hover or arrow keys, not the default first row) = intent, like a hovered
-  // sidebar link: the shell downloads that page's code (once) and its fixed-key data before Enter.
+  // sidebar link: download that page's code (once) before Enter. Code only, never data: the palette lists every command
+  // whatever the user's permissions, so a data prefetch could ask the server for something it will refuse.
   const preload = usePreloadIntent();
   const highlight = (index: number) => {
     setActive(index);
     const to = filtered[index]?.to;
-    if (to) preload(to);
+    if (to) preload(to, { codeOnly: true });
   };
 
   useEffect(() => {

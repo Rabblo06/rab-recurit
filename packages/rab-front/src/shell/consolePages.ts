@@ -143,6 +143,11 @@ export function preloadNavTarget(path: string, qc?: QueryClient): void {
   if (qc) target.prefetch?.(qc);
 }
 
+/** What the shell hands to links through `PreloadIntentProvider`: `codeOnly` downloads the page and prefetches nothing. */
+export function preloadIntentFor(qc: QueryClient): (path: string, options?: { codeOnly?: boolean }) => void {
+  return (path, options) => preloadNavTarget(path, options?.codeOnly ? undefined : qc);
+}
+
 /** Idle preload after sign-in: code only (no API calls), one page after another so it never competes with real work. */
 export async function preloadMainPages(): Promise<void> {
   for (const path of IDLE_PRELOAD_PATHS) {
