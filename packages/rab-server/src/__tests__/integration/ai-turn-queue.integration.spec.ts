@@ -84,26 +84,18 @@ describeIfDb('AI Phase 2: queued turns, checkpoints, cancel channel (integration
     return total;
   };
   /**
-   * Sets a queued turn's created_at to `createdAtSql` (an SQL expression; it may use the row's own created_at) and moves
-   * the turn's reservation with it. Production reserves on the UTC day the turn is created and refunds on
-   * utcDay(created_at), which are the same day. Backdating only the row across UTC midnight would break that: the
-   * reservation would stay on today's counter and the refund would go to the previous day's counter, which does not exist,
-   * so AI_BUDGET_ADJUST_SCRIPT drops it (the 00:01 UTC failure: Expected 44000, Received 88000).
+   * Sets a queued turn's created_at to `createdAtSql` (an SQL expression; it may use the row's own created_at). BUG-011
+   * (AiMessageBudgetDay1786724540000): the turn stores the UTC day its reservation was taken against (`budget_day`) and
+   * every refund goes there, so backdating created_at — even across UTC midnight — leaves the reservation and its refund
+   * on the same counter, untouched. (Before BUG-011 refunds used utcDay(created_at), and this helper had to move the
+   * reservation with the row: the 00:01 UTC failure, Expected 44000, Received 88000.)
    */
   const backdateTurn = async (turnId: string, createdAtSql: string) => {
-    const [old] = await kit.owner.query(`SELECT created_at, reserved_tokens FROM core.ai_message WHERE id = $1`, [turnId]);
+    const [old] = await kit.owner.query(`SELECT created_at, budget_day::text AS budget_day FROM core.ai_message WHERE id = $1`, [turnId]);
     await kit.owner.query(`UPDATE core.ai_message SET created_at = ${createdAtSql} WHERE id = $1`, [turnId]);
-    const [moved] = await kit.owner.query(`SELECT created_at FROM core.ai_message WHERE id = $1`, [turnId]);
-    const fromDay = utcDay(new Date(old.created_at));
-    const toDay = utcDay(new Date(moved.created_at));
-    if (fromDay !== toDay) {
-      const reserved = Number(old.reserved_tokens);
-      const fromKey = quota.budgetKey(org.orgId, fromDay);
-      const toKey = quota.budgetKey(org.orgId, toDay);
-      const ttl = await kit.redis.ttl(fromKey);
-      await kit.redis.multi().decrby(fromKey, reserved).incrby(toKey, reserved).expire(toKey, ttl > 0 ? ttl : 2 * 86_400).exec();
-    }
-    return { fromDay, toDay };
+    const [moved] = await kit.owner.query(`SELECT created_at, budget_day::text AS budget_day FROM core.ai_message WHERE id = $1`, [turnId]);
+    expect(moved.budget_day).toBe(old.budget_day);
+    return { fromDay: utcDay(new Date(old.created_at)), toDay: utcDay(new Date(moved.created_at)), budgetDay: old.budget_day as string };
   };
   /** A turn left "running" under a live lease nobody holds (a predecessor without a model call). */
   const fakeRunning = (turnId: string) =>
@@ -212,7 +204,7 @@ describeIfDb('AI Phase 2: queued turns, checkpoints, cancel channel (integration
     }
   });
 
-  it('T2-3 across UTC midnight: a successor created on the previous UTC day is refunded on the counter of that day, exactly', async () => {
+  it('T2-3 across UTC midnight (BUG-011): a successor whose created_at falls on the previous UTC day is refunded on the day it was reserved on, exactly', async () => {
     const counting = countingDeterministicModel();
     kit.setModel(counting.model);
     const conversationId = await newConversation(kit, org.token);
@@ -224,12 +216,18 @@ describeIfDb('AI Phase 2: queued turns, checkpoints, cancel channel (integration
       const reserved = (await budgetUse()) - before;
       expect(reserved).toBeGreaterThan(0);
       // 200 s before the UTC midnight that began the turn's own day: always the previous day, and always past the wait cap.
-      const { fromDay, toDay } = await backdateTurn(second.turnId, `(date_trunc('day', created_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') - interval '200 seconds'`);
+      const { fromDay, toDay, budgetDay } = await backdateTurn(second.turnId, `(date_trunc('day', created_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') - interval '200 seconds'`);
       expect(toDay).toBe(shiftDay(fromDay, -1));
-      expect(await dayUse(toDay)).toBe(reserved);
+      // Reserved on the turn's own day, which is what budget_day records; nothing is on the previous day's counter.
+      expect(budgetDay).toBe(fromDay);
+      expect(await dayUse(toDay)).toBe(0);
+      const reservedDayBefore = await dayUse(budgetDay);
+      expect(reservedDayBefore).toBeGreaterThanOrEqual(reserved);
       expect(await run(conversationId, second.turnId)).toBe('failed');
       expect(await turnRow(kit, second.turnId)).toMatchObject({ status: 'failed', error_code: 'AI_SERVICE_UNAVAILABLE' });
       expect(counting.calls.n).toBe(0);
+      // The refund went to budget_day (not to utcDay(created_at), whose key does not exist and would have dropped it).
+      expect(await dayUse(budgetDay)).toBe(reservedDayBefore - reserved);
       expect(await dayUse(toDay)).toBe(0);
       expect(await budgetUse()).toBe(before);
     } finally {

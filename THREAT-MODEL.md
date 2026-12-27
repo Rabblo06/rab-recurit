@@ -16162,3 +16162,50 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **Not changed:** the verify step; challenge binding to the mobile transport; the 5-minute challenge; Profile → Security's own setup; step-up (H64 open).
 - **SQL:** none.
 - **Tests (CI only: XCTest does not run on Windows):** new `CrewflowTests/TwoFactor/SecondFactorSetupSignInTests.swift`, covering the full flow storing nothing until Done; a wrong first code; wrong step; `CLIENT_UPDATE_REQUIRED`; each malformed confirm (revoked with the token it carried); a verify without a refresh token; Back, logout and `/auth/me` failure each revoking the held session; late confirm and late verify answers after Back; the expired bearer (one refresh, a second logout, nothing stored), a refused refresh, and no refresh when the logout succeeds; the deep link on the codes; the turned-off 200 and a non-literal `"true"`; the 409 `enroll` after an issued code; a 409 that is not `enroll`, and one without a token. Plus the screen model: the first screen follows the requirement; the codes leave before the session is stored; ended and failed-finish states; the turned-off notice and its Back. Focused re-review: `/auth/me` 401, a refresh to a new pair, then 500 stores nothing; a late OLD `/auth/me` that fails after a newer sign-in leaves the newer tokens; an old session's expiry during verify still signs in; verify and confirm carry no bearer with a session stored. `SecondFactorSignInTests`: the old "cancelled and explained" test is replaced by "opens setup, stores nothing" and "unknown requirement fails closed"; `MFA_WRONG_STEP` and `MFA_ALREADY_ENABLED` map to `.ended`; the capability asserts in it, `NetworkingTests` and `TwoFactorSettingsTests` now expect `mfa-verify,mfa-enrol`.
+
+## 2026-12-27 — BUG-011: an AI turn's token refund goes to the UTC day its reservation was taken on (owner H39 D: D1 (a) the column, D2 no extra CHECK, no backfill, D3 follow-up; P3; branch fix/bug-011-h39; core migration AiMessageBudgetDay1786724540000; SQL as SQL-REVIEW §97 D, PENDING the separate security review)
+
+### Before
+A turn reserved tokens on the Node-computed day `utcDay()` before its database transaction, and every later refund or
+reconciliation worked the day out again from the row's `created_at` (or, in finalise with the row gone and nothing known,
+from "now"). Around 00:00 UTC, or whenever the two days differ, the refund went to the wrong Redis budget key: dropped by
+`AI_BUDGET_ADJUST_SCRIPT` on a missing key (the organisation's day stays charged for tokens it never used) or lowering
+the next day's use (the organisation gets more than its daily budget). Token budget only: no money, payroll, attendance or
+tenant-isolation effect.
+
+### Actor → action → consequence closed
+A member of an AI-enabled organisation → submits a question just before UTC midnight that is cancelled, deleted, deferred
+past the wait cap, swept as stale, fails to defer, or completes after midnight → the reservation is now given back to, or
+reconciled on, exactly the day it was taken on; no other day's counter moves.
+
+### Mechanism
+- New migration, no existing one edited: `ALTER TABLE core.ai_message ADD COLUMN IF NOT EXISTS budget_day date` (nullable,
+  no default, catalogue-only, `lock_timeout` 10 s) and its §97 comment. No GRANT (the table-level INSERT covers it), no
+  policy, RLS, FORCE, trigger or posture-golden change; no CHECK (D2); no backfill (D4).
+- Written once by the two queued-turn INSERTs (`ai-conversation.service.ts` submit, `ai-continuation.service.ts`) with the
+  same day string passed to `reserveBudget`. Never updated: crewflow_app has no UPDATE on the column (its column-list
+  grant does not include it) and the owner-login grant-parity UPDATE guard's allow-list does not gain it (42501).
+- Every refund path reads `to_char(COALESCE(budget_day, (created_at AT TIME ZONE 'UTC')::date), 'YYYY-MM-DD')`: conversation
+  delete, cancel queued, cancel successor, wait cap, stale-queued sweep, defer failure, finalise (row present, or the day
+  the Worker holds when the row is gone). A row from before BUG-011 (NULL) keeps exactly today's behaviour.
+- Finalise with the row gone and no known day now adjusts nothing instead of guessing "now" (fail closed: the budget key
+  expires with its day).
+- `usageDate`, `recordTurn` and the cost ledger stay on `created_at` (D3, follow-up).
+
+### Residual risks (flagged, not decided here)
+- **R1 (D3):** daily usage rows and the cost ledger can still land on the created_at day, one day off from the token
+  reservation around midnight. Follow-up per the owner.
+- **R2:** a Worker-held finalise with no known day (row deleted and the Worker restarted) leaves the reservation on its
+  day's key until that key expires; at most one turn's reservation, never another organisation's.
+
+### Tests
+`ai-message-budget-day.integration.spec.ts`: the column's type, nullability, no default and comment; crewflow_app can
+read and insert it but not update it, RLS and FORCE on; the runtime login in its own tenant context gets 42501 updating it
+and the day is unchanged; the runtime login with no tenant context reads zero rows; the migration SQL is §97 D and
+up()/down() are idempotent (rolled back); a new turn stores the day passed to `reserveBudget`; with `budget_day` and the
+reservation moved to another day, each refund path (delete, cancel queued, NULL day from before BUG-011, cancel successor,
+wait cap, defer failure, stale sweep, completed run) adjusts only that day and the original day's counter is unchanged;
+finalise of a gone row uses the held day, and with nothing known adjusts nothing; another organisation's cancel is 404
+and moves nothing. `ai-turn-queue.integration.spec.ts`: the midnight test now asserts the refund goes to `budget_day`
+and the previous day's counter stays 0. `ai-approvals-wiring.integration.spec.ts`: a continuation stores the day its
+reservation was taken on.

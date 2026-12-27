@@ -377,8 +377,9 @@ export class AiConversationService {
     const orgId = ctx.organisationId;
     const active = await this.tenantContext.runInTenantContext(ctx, async (m) => {
       await this.ownConversation(m, ctx, id);
-      const turns = await m.query<Array<{ id: string; status: string; reserved_tokens: number; created_at: Date }>>(
-        `SELECT id, status, reserved_tokens, created_at FROM core.ai_message WHERE conversation_id = $1 AND role = 'assistant' AND status IN ('queued', 'running')`,
+      // BUG-011: \`budget_day\` = the UTC day the reservation was taken against (pre-BUG-011 rows: their created_at day).
+      const turns = await m.query<Array<{ id: string; status: string; reserved_tokens: number; created_at: Date; budget_day: string }>>(
+        `SELECT id, status, reserved_tokens, created_at, to_char(COALESCE(budget_day, (created_at AT TIME ZONE 'UTC')::date), 'YYYY-MM-DD') AS budget_day FROM core.ai_message WHERE conversation_id = $1 AND role = 'assistant' AND status IN ('queued', 'running')`,
         [id],
       );
       await m.query(`DELETE FROM core.ai_conversation WHERE id = $1 AND organisation_id = $2 AND workspace_id = $3 AND user_id = $4`, [id, orgId, ctx.workspaceId, ctx.userId]);
@@ -388,7 +389,7 @@ export class AiConversationService {
     for (const t of active) {
       if (t.status === AiTurnStatus.QUEUED) {
         // Never claimed: refund the reservation (a running one is reconciled by its Worker).
-        await this.quota.adjustBudget(orgId, utcDay(new Date(t.created_at)), -Number(t.reserved_tokens));
+        await this.quota.adjustBudget(orgId, t.budget_day, -Number(t.reserved_tokens));
       } else {
         await this.streams.requestCancel(id, t.id).catch(() => undefined);
       }
@@ -478,9 +479,10 @@ export class AiConversationService {
         await m.query(
           // `level` on a QUEUED turn = the level named on submit (NULL = the organisation's chat level); the Worker
           // resolves it again at start with no fallback and stamps the level and effort it actually ran at.
-          `INSERT INTO core.ai_message (id, organisation_id, workspace_id, user_id, conversation_id, seq, role, status, request_message_id, reserved_tokens, session_id, model, level)
-           VALUES ($1, $2, $3, $4, $5, $6, 'assistant', 'queued', $7, $8, $9, $10, $11)`,
-          [turnId, orgId, ctx.workspaceId, ctx.userId, conversationId, seq + 2, userMessage.id, reservation, ctx.sessionId, model.id, dto.level ?? null],
+          // BUG-011: `budget_day` = `day`, the same UTC day the reservation above was taken against (written once, never updated).
+          `INSERT INTO core.ai_message (id, organisation_id, workspace_id, user_id, conversation_id, seq, role, status, request_message_id, reserved_tokens, session_id, model, level, budget_day)
+           VALUES ($1, $2, $3, $4, $5, $6, 'assistant', 'queued', $7, $8, $9, $10, $11, $12::date)`,
+          [turnId, orgId, ctx.workspaceId, ctx.userId, conversationId, seq + 2, userMessage.id, reservation, ctx.sessionId, model.id, dto.level ?? null, day],
         );
         await m.query(
           `UPDATE core.ai_conversation SET message_count = message_count + 2, last_message_at = now(), updated_at = now(), title = COALESCE(title, $2) WHERE id = $1`,
@@ -543,27 +545,27 @@ export class AiConversationService {
     await this.access.assertAvailable(ctx);
     const result = await this.tenantContext.runInTenantContext(ctx, async (m) => {
       await this.ownConversation(m, ctx, conversationId);
-      const [turn] = await m.query<Array<{ status: string; reserved_tokens: number; created_at: Date; model: string | null }>>(
-        `SELECT status, reserved_tokens, created_at, model FROM core.ai_message WHERE id = $1 AND conversation_id = $2 AND role = 'assistant' FOR UPDATE`,
+      const [turn] = await m.query<Array<{ status: string; reserved_tokens: number; created_at: Date; model: string | null; budget_day: string }>>(
+        `SELECT status, reserved_tokens, created_at, model, to_char(COALESCE(budget_day, (created_at AT TIME ZONE 'UTC')::date), 'YYYY-MM-DD') AS budget_day FROM core.ai_message WHERE id = $1 AND conversation_id = $2 AND role = 'assistant' FOR UPDATE`,
         [turnId, conversationId],
       );
       if (!turn) throw new AiRecordNotFoundException();
       const cancelled: CancelledQueued[] = [];
       let status = turn.status;
       if (turn.status === AiTurnStatus.QUEUED) {
-        if (await this.cancelQueuedTx(m, ctx, conversationId, turnId, 'queued')) cancelled.push({ turnId, refund: Number(turn.reserved_tokens), day: utcDay(new Date(turn.created_at)) });
+        if (await this.cancelQueuedTx(m, ctx, conversationId, turnId, 'queued')) cancelled.push({ turnId, refund: Number(turn.reserved_tokens), day: turn.budget_day });
         status = 'cancelled';
       } else if (turn.status === AiTurnStatus.WAITING_FOR_INPUT) {
         // S7: cancelling a turn that waits for an answer: its question is superseded and the turn ends `cancelled`.
         if (await this.inputs.cancelWaitingTx(m, ctx, conversationId, turnId)) status = 'cancelled';
       } else if (turn.status === AiTurnStatus.RUNNING) {
         await m.query(`UPDATE core.ai_message SET cancel_requested_at = COALESCE(cancel_requested_at, now()), updated_at = now() WHERE id = $1 AND status = 'running'`, [turnId]);
-        const [successor] = await m.query<Array<{ id: string; reserved_tokens: number; created_at: Date }>>(
-          `SELECT id, reserved_tokens, created_at FROM core.ai_message WHERE conversation_id = $1 AND role = 'assistant' AND status = 'queued' AND id <> $2 FOR UPDATE`,
+        const [successor] = await m.query<Array<{ id: string; reserved_tokens: number; created_at: Date; budget_day: string }>>(
+          `SELECT id, reserved_tokens, created_at, to_char(COALESCE(budget_day, (created_at AT TIME ZONE 'UTC')::date), 'YYYY-MM-DD') AS budget_day FROM core.ai_message WHERE conversation_id = $1 AND role = 'assistant' AND status = 'queued' AND id <> $2 FOR UPDATE`,
           [conversationId, turnId],
         );
         if (successor && (await this.cancelQueuedTx(m, ctx, conversationId, successor.id, 'queued_successor'))) {
-          cancelled.push({ turnId: successor.id, refund: Number(successor.reserved_tokens), day: utcDay(new Date(successor.created_at)) });
+          cancelled.push({ turnId: successor.id, refund: Number(successor.reserved_tokens), day: successor.budget_day });
         }
         status = 'cancelling';
       }
