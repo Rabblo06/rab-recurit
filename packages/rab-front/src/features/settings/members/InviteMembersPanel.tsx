@@ -2,6 +2,7 @@ import { motion as arcMotion } from 'framer-motion';
 import StaffSelect from '../../../shared/components/StaffSelect';
 import { useMemo, useRef, useState, type ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { freshAnswer } from '../../../shared/lib/query/fresh-answer';
 import { IconRefresh, IconTrash, IconMail, IconUser, IconSend } from '@tabler/icons-react';
 import { api } from '../../../shared/api';
 import ConfirmDialog from '../../../shared/components/ConfirmDialog';
@@ -108,7 +109,9 @@ export default function InviteMembersPanel({ workspaceName, modeSelect, onCreate
     queryKey: ['member-invitations', 'assignable-roles'],
     queryFn: async () => (await api.get<AssignableRole[]>('/member-invitations/assignable-roles')).data,
   });
-  const selectedRole = roles.data?.find((r) => r.id === roleId) ?? roles.data?.[0];
+  // §4.4: the roles that may be assigned come from an answer read since this panel opened, never a cached one.
+  const roleOptions = freshAnswer(roles);
+  const selectedRole = roleOptions?.find((r) => r.id === roleId) ?? roleOptions?.[0];
   const inFlightSince = useRef<number | null>(null);
   const invitations = useQuery({
     queryKey: ['member-invitations', 'list', page, statusFilter],
@@ -168,7 +171,7 @@ export default function InviteMembersPanel({ workspaceName, modeSelect, onCreate
   };
 
   const totalPages = Math.max(1, Math.ceil((invitations.data?.total ?? 0) / PAGE_SIZE));
-  const noRoles = roles.isSuccess && roles.data.length === 0;
+  const noRoles = roleOptions?.length === 0;
 
   return <>
     <section className="member-invite-card invite-by-email" aria-labelledby="invite-heading">
@@ -206,15 +209,15 @@ export default function InviteMembersPanel({ workspaceName, modeSelect, onCreate
             <div className="invite-field">
             <label htmlFor="member-role">Workspace role</label>
             <StaffSelect id="member-role" label="Workspace role" value={selectedRole?.id ?? ''} onChange={setRoleId}
-              options={(roles.data ?? []).map((role) => ({ value: role.id, label: role.name, icon: <IconUser size={14} aria-hidden="true" /> }))}
-              placeholder="Select role" searchable={false} compact disabled={send.isPending || !roles.data?.length} />
+              options={(roleOptions ?? []).map((role) => ({ value: role.id, label: role.name, icon: <IconUser size={14} aria-hidden="true" /> }))}
+              placeholder="Select role" searchable={false} compact disabled={send.isPending || !roleOptions?.length} />
             </div>
           </div>
           <p id="member-emails-help" className="invite-help">
             {selectedRole ? `${describeRole(selectedRole)} ` : ''}Separate several addresses with commas. Each link works for 24 hours.
           </p>
           {parsed.invalid.length > 0 && <p className="invite-invalid feedback-error" role="status">Check {parsed.invalid.length === 1 ? 'this address' : 'these addresses'}: {parsed.invalid.join(', ')}</p>}
-          <button className="btn btn-dark invite-submit" aria-label="Send invitation" disabled={!raw.trim() || send.isPending || !roles.data?.length}><IconSend size={14} aria-hidden="true" />{send.isPending ? 'Sending…' : 'Invite'}</button>
+          <button className="btn btn-dark invite-submit" aria-label="Send invitation" disabled={!raw.trim() || send.isPending || !roleOptions?.length}><IconSend size={14} aria-hidden="true" />{send.isPending ? 'Sending…' : 'Invite'}</button>
         </form>
       )}
       {results && results.some((r) => r.outcome !== 'invited') && (
