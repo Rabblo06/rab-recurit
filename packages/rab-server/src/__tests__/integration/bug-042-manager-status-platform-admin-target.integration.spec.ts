@@ -64,10 +64,11 @@ describeIfDb('BUG-042: manager status and avatar paths refuse a platform-admin t
   async function staffSnapshot(target: TestIdentity) {
     const table = await businessTableOf(owner, 'staff_profile', target.profileId);
     const [profile] = await owner.query(`SELECT employment_status, archived_at, archived_by FROM ${table} WHERE id = $1`, [target.profileId]);
-    const [user] = await owner.query(`SELECT status, security_version, avatar_file_id FROM core."user" WHERE id = $1`, [target.userId]);
+    const [user] = await owner.query(`SELECT status, security_version, avatar_file_id, first_name, last_name FROM core."user" WHERE id = $1`, [target.userId]);
     const memberships = await owner.query(`SELECT workspace_id, status FROM core.workspace_membership WHERE user_id = $1 ORDER BY workspace_id`, [target.userId]);
     const [{ n: liveTokens }] = await owner.query(`SELECT count(*)::int AS n FROM core.refresh_token WHERE user_id = $1 AND revoked_at IS NULL`, [target.userId]);
-    return { user, profile, memberships, liveTokens, table };
+    const [{ n: files }] = await owner.query(`SELECT count(*)::int AS n FROM core.stored_file WHERE resource_id = $1`, [target.userId]);
+    return { user, profile, memberships, liveTokens, files, table };
   }
 
   /** A fixture Staff starts in the column's default state; the deactivate cases need an employed member. */
@@ -197,7 +198,7 @@ describeIfDb('BUG-042: manager status and avatar paths refuse a platform-admin t
     expect(await auditRowsFor(target)).toEqual([]);
   });
 
-  it('/staff deactivate, reactivate, archive and restore: the owning manager gets 404 on a platform admin and nothing changes; the twin succeeds', async () => {
+  it('/staff deactivate, reactivate, archive, restore, edit and photo: the owning manager gets 404 on a platform admin and nothing changes; the twin succeeds', async () => {
     const { organisation, workspaceOwner } = await newOrg('b042s');
     const target = await factory.createStaff(organisation, { owner: workspaceOwner, label: 'b042spa' });
     await factory.grantPlatformAdmin(target.userId);
@@ -235,6 +236,20 @@ describeIfDb('BUG-042: manager status and avatar paths refuse a platform-admin t
     expect((await post(target, 'reactivate')).status).toBe(404);
     expect(await staffSnapshot(target)).toEqual(before);
     expect((await post(twin, 'reactivate')).status).toBe(201);
+
+    // L-1 (#583 review): profile edit and photo upload / remove (the staff twins of ManagerService.update and the
+    // Venue Manager photo paths). The target is active again here, so only the guard can refuse.
+    await owner.query(`UPDATE core."user" SET status = 'active' WHERE id = $1`, [target.userId]);
+    await owner.query(`UPDATE ${before.table} SET employment_status = 'active' WHERE id = $1`, [target.profileId]);
+    before = await staffSnapshot(target);
+    const auth = { Authorization: `Bearer ${token}` };
+    expect((await http().patch(`/rest/v1/staff/${target.profileId}`).set(auth).send({ firstName: 'Renamed' })).status).toBe(404);
+    expect((await http().post(`/rest/v1/staff/${target.profileId}/avatar`).set(auth).attach('file', PNG, { filename: 'a.png', contentType: 'image/png' })).status).toBe(404);
+    expect((await http().delete(`/rest/v1/staff/${target.profileId}/avatar`).set(auth)).status).toBe(404);
+    expect(await staffSnapshot(target)).toEqual(before);
+    expect((await http().patch(`/rest/v1/staff/${twin.profileId}`).set(auth).send({ firstName: 'Renamed' })).status).toBe(200);
+    expect((await http().post(`/rest/v1/staff/${twin.profileId}/avatar`).set(auth).attach('file', PNG, { filename: 'a.png', contentType: 'image/png' })).status).toBe(201);
+    expect((await http().delete(`/rest/v1/staff/${twin.profileId}/avatar`).set(auth)).status).toBe(200);
 
     expect(await auditRowsFor(target)).toEqual([]);
     expect((await auditRowsFor(twin)).length).toBeGreaterThanOrEqual(4);
