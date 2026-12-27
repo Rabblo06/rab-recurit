@@ -16216,3 +16216,33 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **The cache is never an access control.** The server authorises every request (guard → service → org-scoped query → RLS) and stays the source of truth.
 - **SQL:** none. **Server:** no change.
 - **Tests:** `cache-policy.spec.tsx` (also: unclassified keys fail closed; key-factory keys swept; widened sensitive-segment sweep), `normalized-cache.spec.tsx`, `focus-marking.spec.tsx`, `features/venues/CreateVenueDrawer.spec.tsx` (edit updates every cached list without a refetch), `RoleEditor.spec.tsx` (a cached definition with a since-removed permission is never shown, editable or saved), `PayrollRunsView.spec.tsx` (a cached payroll.approve never shows Finalise), `AiAgentsU6.spec.tsx` (the agent role saves from the fresh flags), `ShiftApprovalDrawer.spec.tsx` (a cached pay rate never shows beside Approve).
+
+## 2026-12-26 — Web: turning off your own two-factor signs you out on all devices; never while the organisation requires it (owner rules 26 Dec 21:00, R.1; branch tw-fe/h67-turn-off-web; client only, no SQL)
+
+- **Surface:** `packages/rab-front/src/features/auth/mfa/mfaApi.ts` (`disableTwoFactor` returns the server's
+  `signedOut`), `features/settings/security/two-factor/TurnOffDialog.tsx` (the warning, then sign-out) and
+  `TwoFactorCard.tsx` (no "Turn off" while the "Require two-factor" switch is on, and the card says why). The server side
+  (refuse while the switch is on; otherwise revoke every session, this one included, and answer 200
+  `{ signedOut: true }`) is tw-be's; this entry covers the screens only. It replaces this branch's earlier H67 (2a)
+  design (turning it off allowed under the switch), which the owner withdrew at 21:00.
+- **Twenty reference:** `twenty-front/src/modules/settings/two-factor-authentication/components/DeleteTwoFactorAuthenticationMethod.tsx:76-77`,
+  `:103-110` (warning copy). Crewflow is stricter on both points (owner rule): Twenty lets a member delete the method
+  under enforcement and does not end other sessions; Crewflow refuses under the switch and the server ends every session.
+- **Actor → action → consequence considered:**
+  - *A member turns two-factor off to dodge the organisation's rule:* the card offers no "Turn off" ("Your organisation
+    requires it for your account, so it can’t be turned off."), and the server refuses anyway (403
+    `MFA_REQUIRED_BY_ORGANISATION`, or `MFA_REQUIRED_BY_POLICY` from an older server, shown inside the dialog of a page whose status was stale; nothing changes, no sign-out).
+  - *Someone at an unlocked, signed-in browser turns it off:* the same proof as before (password and/or a current code or
+    recovery code), the dialog says "You’ll be signed out on all devices." before the request, and the result is a
+    sign-out everywhere, not continued access.
+  - *A stale page status or a malformed body:* only a literal `signedOut: true` leaves the app; a 204 (an older server)
+    keeps the session. A revoked session the client failed to notice still gets 401 on its next request (the existing
+    `clearSessionAndRedirect` path).
+- **Fail closed:** on `signedOut: true` the page does not re-read its status (that would only 401); it marks the session
+  unauthenticated and goes to `/login` at once, without calling `/logout` (the same 200 already cleared the auth cookies).
+  Errors (wrong code, wrong password, rate limit, the policy refusal) never sign out.
+- **Tests:** `mfaApi.spec.ts` (204 and no body → not signed out; 200 `{ signedOut: true }` → signed out; `"true"`, 1,
+  false, null → not signed out; the policy refusal rejects with its own copy). `SecurityPage.spec.tsx` (the enforced card
+  has no "Turn off" and says why; the warning before any request; `signedOut: true` → `clearSessionAndRedirect` once, no
+  status re-read, no success toast; a 204 keeps the session; a stale page's policy refusal is shown in the dialog and
+  never signs out; a wrong code never signs out).
