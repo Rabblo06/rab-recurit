@@ -16231,3 +16231,55 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   codes without the password (owner R.2, same as Twenty); a stolen session without the authenticator cannot.
   (c) *Security trade-off:* a password step-up now needs Redis (503 while it is down), where before it did not.
 - **SQL:** none.
+
+## 2026-12-27 — Admin Inspect needs the right AND two-factor, like Twenty (admin sign-in AS-12, owner H86 = (a) and H100; SQL-REVIEW §121 TW-4 rev 3, owner-approved H105 after its security review)
+
+- **What.** A new column `core.platform_admin.can_impersonate boolean NOT NULL DEFAULT false` (Twenty
+  `user.canImpersonate`). Every admin active at deploy keeps Admin Inspect (one-off backfill as `rab_secure_owner`); a new
+  admin starts false; a re-grant after a revoke resets it to false. `AdminInspectService.start` AND the inspect guard
+  (`resolveActiveTarget`, every request carrying `X-Inspect-Session-Id`) honour Inspect only when the admin's own active
+  row has `can_impersonate = true` AND the admin has two-factor on (Twenty impersonation-authorization.service.ts:57-80).
+  New route `PATCH /rest/v1/admin/platform-admins/:userId/access {canImpersonate, code, reason}`.
+- **Actor → action → consequence, and the control.**
+  - A newly granted (or compromised newly granted) platform admin reads any account as its owner: refused, 403
+    `INSPECT_NOT_ALLOWED`, nothing written (no session row, no `admin.inspect_started`). Someone with the right must give it.
+  - An admin with the right but no second factor (a stolen password is enough to be them) uses Inspect: refused (403), at
+    start and per request. Turning two-factor off stops an open session on its next request.
+  - An admin with a stolen session (no authenticator) hands Inspect to an accomplice admin, or to themselves: the change
+    needs the actor's OWN two-factor and a fresh current code in that request (`assertFreshCurrentCode`; owner H100, Twenty
+    admin-panel-server-admin.service.ts:74-86): no code → 403 `STEP_UP_MFA_REQUIRED`, wrong or replayed → 403
+    `STEP_UP_MFA_INVALID`, actor without two-factor → 403 `MFA_ENROLMENT_REQUIRED`; each audited (`auth.step_up_failed`),
+    nothing changes. A session step-up grant never stands in. Never yourself: 409 `PLATFORM_ADMIN_SELF_ACCESS_CHANGE`.
+  - The right is switched off while an inspect session is open: the guard re-reads it per request (the header stops
+    resolving at once) and the PATCH ends that admin's open inspect rows in the same transaction.
+  - Two admins change it at the same moment: serialised under `PLATFORM_ADMIN_MEMBERSHIP_LOCK`, the actor and the target
+    re-checked under the lock.
+  - Layer 2: `PlatformAdminService.setAccess` does every check itself (a job or CLI calling it gets the same rules); the
+    route adds only `PlatformAdminGuard` and the DTO (`forbidNonWhitelisted`: no `organisationId`, `userId`, ...).
+- **Assumption flagged (permissions, not invented silently):** "never yourself" for the access change. Without it a new
+  admin could give themselves Inspect with their own code, which would make H86's "new admins start false" meaningless.
+  Fails closed; the owner can lift it.
+- **RLS / grants.** RLS and FORCE on `core.platform_admin` unchanged (checked by the migration's post-condition). Column
+  grants SELECT and UPDATE (`can_impersonate`) to `crewflow_app` only; nothing to PUBLIC. The existing update policy
+  allows the write only by an active platform admin. No tenant context → no row (tested).
+- **Twenty (read-only, C:\twenty-main-fresh).** `user.entity.ts` `canImpersonate`; `impersonation-authorization.service.ts`
+  (canImpersonate + server-level two-factor); `admin-panel-server-admin.service.ts` (`assertFreshStepUpAuthenticationOrThrow`).
+- **Abuse cases.** `platform-admin-can-impersonate.integration.spec.ts`: a new admin is false and cannot start (403,
+  nothing written); the right without two-factor 403, two-factor without the right 403, both → 201; the right switched
+  off makes an open session read as the admin again; a fresh code gives the right (audited before → after) and taking it
+  away ends the open inspect session; no code / wrong / replayed → 403 with nothing changed; an actor without two-factor →
+  403 `MFA_ENROLMENT_REQUIRED`; never yourself 409; not an admin / unknown → 404 (no code spent); plain manager 403;
+  bad body 400; a re-grant starts false; no tenant context → no row. Unit: the migration's post-condition and refusals.
+  The suites that read through Inspect (admin-inspect-*, sc05, profile-devices-sessions, navigation-layout) now use an
+  admin with the right and two-factor (`TestIdentityFactory.loginInspectReady`); lane-d's inspect row now expects the
+  H86 refusal after its step-up passes.
+- **Residual.**
+  - (a) The Admin panel Audit tab does not show `platform.admin.access_changed` yet: its read function filters on a fixed
+    allow-list (SQL). The row is in `core.audit_log` and goes to the external audit sink (catalogue: access_grant,
+    critical). The allow-list change is drafted for the owner, not built.
+  - (b) Grant and revoke of platform admin still use the 300 s session step-up (`assertRecentStepUp`); R.4 / H100 move
+    them to a fresh code too. That is a separate PR (it changes the web contract and many suites).
+  - (c) Admin Inspect is still the only impersonation; any future one must set `ctx.inspectedBy` (#557 review I4).
+- **SQL:** §121 TW-4 rev 3 exactly as written (migration UP block, both post-conditions, the read, the write, and
+  `can_impersonate = false` in the re-grant's `DO UPDATE SET`), compared character for character with SQL-REVIEW §121.
+  Nothing else.

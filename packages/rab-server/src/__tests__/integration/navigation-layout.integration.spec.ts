@@ -215,7 +215,7 @@ describeIfDb('navigation layout (integration)', () => {
     expect((await put(mobile, { baseRevision: 0, requestId: randomUUID(), items: [] })).status).toBe(403);
 
     const admin = await factory.createInternalManager(org, { permissions: 'production', platformAdmin: true });
-    const adminToken = await factory.login(admin);
+    const { token: adminToken } = await factory.loginInspectReady(admin); // AS-12: can_impersonate + own two-factor
     const started = await http().post(`/rest/v1/admin/inspect/${m.userId}`).set(bearer(adminToken));
     expect(started.status).toBe(201);
     const inspect = { ...bearer(adminToken), 'x-inspect-session-id': started.body.sessionId as string };

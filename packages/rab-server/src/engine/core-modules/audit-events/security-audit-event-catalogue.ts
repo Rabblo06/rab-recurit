@@ -81,6 +81,7 @@ export const SHIPPED_AUDIT_ACTIONS: Readonly<Record<string, SecurityAuditClassif
   // ── grants and revokes (accounts, membership, access) ───────────────────────────────────────────────────────────
   'platform_admin.granted': c('access_grant', 'critical'),
   'platform_admin.revoked': c('access_grant', 'critical'),
+  'platform.admin.access_changed': c('access_grant', 'critical'),
   'platform_admin.bootstrapped': c('access_grant', 'critical'),
   'user.created': c('access_grant'),
   'manager.ceo_created': c('access_grant', 'warning'),

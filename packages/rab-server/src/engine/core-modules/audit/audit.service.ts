@@ -240,6 +240,8 @@ export const AuditAction = {
   LOGOUT_TOKEN_OWNERSHIP_MISMATCH: 'auth.logout_token_ownership_mismatch',
   PLATFORM_ADMIN_GRANTED: 'platform_admin.granted',
   PLATFORM_ADMIN_REVOKED: 'platform_admin.revoked',
+  /** AS-12 (owner H86 / H100, SQL-REVIEW §121 TW-4 rev 3): a platform admin's Admin Inspect right turned on or off (before → after). */
+  PLATFORM_ADMIN_ACCESS_CHANGED: 'platform.admin.access_changed',
   PLATFORM_ADMIN_BOOTSTRAPPED: 'platform_admin.bootstrapped',
   /** P2.8 — reversible, platform-admin-controlled. `metadata.reason` carries the suspension reason text. */
   ORGANISATION_SUSPENDED: 'organisation.suspended',

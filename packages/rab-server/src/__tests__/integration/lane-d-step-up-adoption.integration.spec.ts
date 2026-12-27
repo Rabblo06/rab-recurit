@@ -221,7 +221,10 @@ describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
     expect((await http().patch(`/rest/v1/admin/organisations/${org.id}/settings/security`).set(bearer(adminToken)).send({ passwordAuthEnabled: true })).status).toBe(200);
     expect((await http().patch('/rest/v1/admin/config/maintenance-mode').set(bearer(adminToken)).send({ enabled: false, reason: 'after step-up' })).status).toBe(200);
     const inspected = await http().post(`/rest/v1/admin/inspect/${staff.userId}`).set(bearer(adminToken)).send();
-    expect([200, 201]).toContain(inspected.status);
+    // AS-12 (owner H86): the step-up gate is passed (no STEP_UP_* refusal); this admin has neither `can_impersonate` nor
+    // two-factor, so the Admin Inspect right itself refuses next. The positive path is in admin-inspect-* specs.
+    expect(inspected.status).toBe(403);
+    expect(inspected.body.code).toBe('INSPECT_NOT_ALLOWED');
     // The grant belongs to THIS session only: another (stale) session of the same admin is still refused.
     const other = await staleToken(admin);
     expect((await http().patch('/rest/v1/admin/config/maintenance-mode').set(bearer(other)).send({ enabled: false, reason: 'other session' })).status).toBe(403);

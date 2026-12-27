@@ -18,7 +18,7 @@ import { UpdateSmtpConfigDto } from './dto/update-smtp-config.dto';
 import { RateLimitRequired } from '../throttler/rab-throttler.guard';
 import { AdminConfigService } from './admin-config.service';
 import { AdminHealthService } from './admin-health.service';
-import { AdminEmptyBodyDto, AdminReasonDto, ReactivateOrganisationDto } from './dto/admin-panel.dto';
+import { AdminEmptyBodyDto, AdminReasonDto, PlatformAdminAccessDto, ReactivateOrganisationDto } from './dto/admin-panel.dto';
 
 /**
  * Every route here requires PlatformAdminGuard, never a PermissionFlag —
@@ -60,6 +60,18 @@ export class AdminPanelController {
   @RateLimitRequired()
   revokePlatformAdmin(@AuthUser() ctx: AuthContext, @Param('userId') userId: string, @Body() dto: AdminReasonDto) {
     return this.platformAdminService.revoke(ctx, userId, { reason: dto.reason });
+  }
+
+  /**
+   * AS-12 (owner H86 + H100, SQL-REVIEW §121): turn another platform admin's Admin Inspect right on or off. The actor's
+   * own two-factor and a fresh code are required in `PlatformAdminService.setAccess` (layer 2), never yourself; audited
+   * `platform.admin.access_changed`; turning it off ends that admin's open inspect sessions.
+   */
+  @Patch('platform-admins/:userId/access')
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
+  @RateLimitRequired()
+  setPlatformAdminAccess(@AuthUser() ctx: AuthContext, @Param('userId') userId: string, @Body() dto: PlatformAdminAccessDto) {
+    return this.platformAdminService.setAccess(ctx, userId, { canImpersonate: dto.canImpersonate, code: dto.code, reason: dto.reason });
   }
 
   /** Version + (Admin Panel) the build's git commit, or null ("Unknown") when APP_GIT_COMMIT is not set. */

@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 
 import { ForbiddenException, HttpException, HttpStatus, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
+import { EntityManager } from 'typeorm';
 
 import { AuditAction, AuditService } from '../../audit/audit.service';
 import { EnvironmentService } from '../../environment/environment.service';
@@ -545,6 +546,15 @@ export class StepUpReauthService {
 
   private passwordBucketKey(userId: string): string {
     return `crewflow:${this.env.get('NODE_ENV')}:login-rate:step-up-password:${createHash('sha256').update(userId).digest('hex')}`;
+  }
+
+  /**
+   * AS-12 (owner H86, like Twenty impersonation-authorization.service.ts): whether `userId` has two-factor ON, read inside
+   * the caller's own transaction (Admin Inspect start and the inspect guard). The same read as `hasMfa`, no new SQL.
+   * Fail closed: anything but an enabled TOTP factor is false.
+   */
+  async hasTwoFactorTx(manager: EntityManager, userId: string): Promise<boolean> {
+    return (await this.factors.state(manager, userId))?.totpEnabled === true;
   }
 
   private async hasMfa(ctx: StepUpCtx): Promise<boolean> {

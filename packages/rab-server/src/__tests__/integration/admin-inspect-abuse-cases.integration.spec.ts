@@ -14,7 +14,7 @@ import { PasswordHashingService } from '../../engine/core-modules/auth/services/
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { idsOf, rowsOf } from './helpers/response-shapes';
-import { TestIdentityFactory } from './helpers/test-identities';
+import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { generateFixturePassword } from './helpers/fixture-password';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
@@ -59,6 +59,11 @@ describeIfDb('admin inspect abuse cases (integration)', () => {
 
   async function login(email: string): Promise<string> {
     return factory.loginByEmail(email);
+  }
+
+  /** AS-12 (owner H86): the inspecting admin has `can_impersonate` and their own two-factor (a fresh two-factor session). */
+  async function adminLogin(admin: { email: string; userId: string }): Promise<string> {
+    return (await factory.loginInspectReady(admin as TestIdentity)).token;
   }
 
   async function createStaff(token: string, prefix: string): Promise<string> {
@@ -111,7 +116,7 @@ describeIfDb('admin inspect abuse cases (integration)', () => {
   it('an admin inspecting a target sees exactly that target scoped data, not the admin own or a third manager', async () => {
     const { managers } = await seedOrgWithManagers(3);
     const [admin, managerB, managerC] = managers;
-    const adminToken = await login(admin!.email);
+    const adminToken = await adminLogin(admin!);
     const managerBToken = await login(managerB!.email);
     const managerCToken = await login(managerC!.email);
 
@@ -132,7 +137,7 @@ describeIfDb('admin inspect abuse cases (integration)', () => {
   it('mutating requests are blocked while inspecting, regardless of the admin own permissions', async () => {
     const { managers } = await seedOrgWithManagers(2);
     const [admin, managerB] = managers;
-    const adminToken = await login(admin!.email);
+    const adminToken = await adminLogin(admin!);
 
     const sessionId = await startInspect(adminToken, managerB!.userId);
 
@@ -175,7 +180,7 @@ describeIfDb('admin inspect abuse cases (integration)', () => {
   it('an ended session no longer scopes the response to the inspected target', async () => {
     const { managers } = await seedOrgWithManagers(2);
     const [admin, managerB] = managers;
-    const adminToken = await login(admin!.email);
+    const adminToken = await adminLogin(admin!);
     const managerBToken = await login(managerB!.email);
 
     const adminStaff = await createStaff(adminToken, 'AdminOwn');
@@ -207,7 +212,7 @@ describeIfDb('admin inspect abuse cases (integration)', () => {
   it('audit entries for inspect start/end attribute to the real admin, with inspectedTargetUserId metadata', async () => {
     const { organisation, managers } = await seedOrgWithManagers(2);
     const [admin, managerB] = managers;
-    const adminToken = await login(admin!.email);
+    const adminToken = await adminLogin(admin!);
 
     const sessionId = await startInspect(adminToken, managerB!.userId);
     await request(app.getHttpServer()).post('/rest/v1/admin/inspect/end').set('Authorization', `Bearer ${adminToken}`);
@@ -234,7 +239,7 @@ describeIfDb('admin inspect abuse cases (integration)', () => {
   it('POST /admin/inspect/end still works with the inspect header attached (route carve-out)', async () => {
     const { managers } = await seedOrgWithManagers(2);
     const [admin, managerB] = managers;
-    const adminToken = await login(admin!.email);
+    const adminToken = await adminLogin(admin!);
 
     const sessionId = await startInspect(adminToken, managerB!.userId);
 
@@ -256,7 +261,7 @@ describeIfDb('admin inspect abuse cases (integration)', () => {
   it('a normal, non-inspecting Platform Admin session cannot read Manager B\'s private staff — the org-wide admin bypass stays retired', async () => {
     const { managers } = await seedOrgWithManagers(2);
     const [admin, managerB] = managers;
-    const adminToken = await login(admin!.email);
+    const adminToken = await adminLogin(admin!);
     const managerBToken = await login(managerB!.email);
 
     const staffB = await createStaff(managerBToken, 'B');
@@ -272,7 +277,7 @@ describeIfDb('admin inspect abuse cases (integration)', () => {
   it('no token is ever minted for the inspected identity — starting inspection returns no accessToken/refreshToken, and the admin\'s own JWT (same sub claim) authenticates every request before, during, and after', async () => {
     const { managers } = await seedOrgWithManagers(2);
     const [admin, managerB] = managers;
-    const adminToken = await login(admin!.email);
+    const adminToken = await adminLogin(admin!);
 
     const before = accessTokenService.verify(adminToken);
     expect(before.sub).toBe(admin!.userId);
@@ -304,7 +309,7 @@ describeIfDb('admin inspect abuse cases (integration)', () => {
     it('a query with no tenant context bound returns zero rows for admin_inspect_session, even over the table-owner connection', async () => {
       const { managers } = await seedOrgWithManagers(2);
       const [admin, managerB] = managers;
-      const adminToken = await login(admin!.email);
+      const adminToken = await adminLogin(admin!);
       const sessionId = await startInspect(adminToken, managerB!.userId);
 
       const rows = await dataSource.manager.find(AdminInspectSession, { where: { id: sessionId } });

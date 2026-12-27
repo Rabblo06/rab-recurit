@@ -71,7 +71,7 @@ describeIfDb('CF-02 Admin Inspect read-only, current authority and expiry (integ
       label: 'cf02',
     });
     [admin, target] = seeded.managers as [TestIdentity, TestIdentity];
-    adminToken = await factory.login(admin);
+    adminToken = (await factory.loginInspectReady(admin)).token; // AS-12: can_impersonate + own two-factor
   });
 
   afterAll(async () => {
@@ -182,12 +182,18 @@ describeIfDb('CF-02 Admin Inspect read-only, current authority and expiry (integ
   it('a demoted platform admin cannot inspect any more, and revocation ends the open inspect rows in the same transaction', async () => {
     const org = { id: admin.organisationId } as never;
     const second = await factory.createInternalManager(org, { platformAdmin: true, label: 'cf02b', permissions: [PermissionFlag.STAFF_CREATE, PermissionFlag.STAFF_VIEW] });
-    const secondToken = await factory.login(second);
+    const { token: secondToken } = await factory.loginInspectReady(second);
     const sessionId = await startInspect(secondToken, target.userId);
     expect((await profileAs(secondToken, sessionId)).body.id).toBe(target.userId);
 
     // Admin panel follow-up (B3): revoke takes a reason and a fresh step-up of the actor's session (no inline password).
-    await platformAdmin.revoke(await factory.signedInContext(admin), second.userId, { reason: 'cf02 demotion test' });
+    // The admin is enrolled (AS-12), so a password sign-in would be challenged: act from its fresh two-factor session.
+    const adminSid = (JSON.parse(Buffer.from(adminToken.split('.')[1]!, 'base64url').toString('utf8')) as { sid: string }).sid;
+    await platformAdmin.revoke(
+      { organisationId: admin.organisationId, workspaceId: admin.workspaceId, userId: admin.userId, sessionId: adminSid },
+      second.userId,
+      { reason: 'cf02 demotion test' },
+    );
 
     const after = await profileAs(secondToken, sessionId);
     expect(after.status).toBe(200);

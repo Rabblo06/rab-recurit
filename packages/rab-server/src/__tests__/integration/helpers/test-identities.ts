@@ -13,6 +13,7 @@ import { ROLE_DEFS } from '../../../modules/manager/services/manager.service';
 import { ManagerWorkspace } from '../../../modules/manager-workspace/entities/manager-workspace.entity';
 import { STAFF_ROLE_KEY, STAFF_ROLE_PERMISSIONS } from '../../../modules/staff/services/staff.service';
 import { generateFixturePassword } from './fixture-password';
+import { codeAt, secretFromOtpauth } from './mfa-test-kit';
 import { trackFixtureOrganisation, trackFixtureWorkspace } from './fixture-workspace-tracker';
 
 /**
@@ -546,6 +547,43 @@ export class TestIdentityFactory {
     }
     probe.logins++;
     return res.body.accessToken as string;
+  }
+
+  /**
+   * AS-12 (owner H86): Admin Inspect needs the admin's `can_impersonate` AND their own two-factor. For a suite whose
+   * subject is something else that it reads through Admin Inspect: sets `can_impersonate = true` on the (already
+   * granted) active platform-admin row, enrols an authenticator through the real routes (code of step -1), and signs in
+   * again through the challenge with a recovery code. Returns that fresh, two-factor session's access token and the
+   * secret. Never used by the suites that test the H86 refusals themselves.
+   */
+  async loginInspectReady(
+    identity: Pick<TestIdentity, 'kind' | 'email' | 'password' | 'userId'> & Partial<Pick<TestIdentity, 'roleKey' | 'defaultApplication'>>,
+  ): Promise<{ token: string; secret: Buffer }> {
+    const [row] = await this.infra.adminDataSource.manager.query(
+      `UPDATE core.platform_admin SET can_impersonate = true WHERE user_id = $1 AND revoked_at IS NULL RETURNING can_impersonate`,
+      [identity.userId],
+    );
+    if (row?.[0]?.can_impersonate !== true && row?.can_impersonate !== true) {
+      throw new TestSetupError('loginInspectReady: the identity is not an active platform admin (grant it first)');
+    }
+    const http = () => request(this.infra.app.getHttpServer());
+    const first = await this.login(identity, { applicationTarget: 'manager_web' });
+    const started = await http().post('/rest/v1/auth/mfa/enrolment').set('Authorization', `Bearer ${first}`).send({ currentPassword: identity.password });
+    if (started.status !== 200) throw new TestSetupError(`loginInspectReady: enrolment start returned ${started.status} ${JSON.stringify(started.body)}`);
+    const secret = secretFromOtpauth(started.body.otpauthUri as string);
+    const confirmed = await http().post('/rest/v1/auth/mfa/enrolment/confirm').set('Authorization', `Bearer ${first}`).send({ code: codeAt(secret, -1) });
+    if (confirmed.status !== 200) throw new TestSetupError(`loginInspectReady: enrolment confirm returned ${confirmed.status} ${JSON.stringify(confirmed.body)}`);
+    const challenged = await this.loginRaw(identity, { applicationTarget: 'manager_web' });
+    if (challenged.status !== 409 || !challenged.body?.challengeToken) {
+      throw new TestSetupError(`loginInspectReady: expected the two-factor challenge, got ${challenged.status} ${JSON.stringify(challenged.body)}`);
+    }
+    const verified = await http()
+      .post('/rest/v1/auth/mfa/challenge/verify')
+      .set('Origin', 'http://localhost:5173')
+      .send({ challengeToken: challenged.body.challengeToken, code: (confirmed.body.recoveryCodes as string[])[0] });
+    if (verified.status !== 200) throw new TestSetupError(`loginInspectReady: challenge verify returned ${verified.status} ${JSON.stringify(verified.body)}`);
+    probe.logins++;
+    return { token: verified.body.accessToken as string, secret };
   }
 
   /** Access + refresh token as a mobile client receives them (refresh token in the JSON body). */

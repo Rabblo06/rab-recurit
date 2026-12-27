@@ -265,7 +265,7 @@ describeIfDb('profile devices and active sessions (integration)', () => {
     const target = await factory.createInternalManager(org, { permissions: 'production' });
     const targetMain = await webLogin(target);
     const targetOther = await webLogin(target);
-    const adminToken = await factory.login(admin);
+    const { token: adminToken } = await factory.loginInspectReady(admin); // AS-12: can_impersonate + own two-factor
     const started = await http().post(`/rest/v1/admin/inspect/${target.userId}`).set('Authorization', `Bearer ${adminToken}`);
     expect(started.status).toBe(201);
     const inspect = { Authorization: `Bearer ${adminToken}`, 'x-inspect-session-id': started.body.sessionId as string };

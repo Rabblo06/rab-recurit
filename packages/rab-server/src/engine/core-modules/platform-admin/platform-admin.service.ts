@@ -1,6 +1,10 @@
-import { ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { EntityManager } from 'typeorm';
 
+import {
+  PLATFORM_ADMIN_CAN_IMPERSONATE_READ_SQL,
+  PLATFORM_ADMIN_CAN_IMPERSONATE_WRITE_SQL,
+} from '../../../database/typeorm/core/platform-admin-can-impersonate-sql';
 import { AuditAction, AuditService } from '../audit/audit.service';
 import { StepUpReauthService } from '../auth/services/step-up-reauth.service';
 import { invalidateUserSessionCacheAfterCommit } from '../auth/services/user-session-cache-invalidation';
@@ -112,11 +116,13 @@ export class PlatformAdminService {
            VALUES ($1, $2)
            ON CONFLICT (user_id) DO UPDATE
              SET granted_at = now(), granted_by = $2, revoked_at = NULL, revoked_by = NULL,
-                 security_version = core.platform_admin.security_version + 1
+                 security_version = core.platform_admin.security_version + 1, can_impersonate = false
              WHERE core.platform_admin.revoked_at IS NOT NULL
            RETURNING user_id`,
           [targetUserId, actorCtx.userId],
         );
+        // AS-12 (owner H86, SQL-REVIEW §121): a new admin starts without Admin Inspect (the column default), and a re-grant
+        // after a revoke resets it to false (`can_impersonate = false` above), so nobody silently gets Inspect back.
         if (result.length === 0) return { granted: false, revokedSessions: 0 };
         // CF-07: no pre-existing (longer-lived, lower-privilege) session survives the promotion.
         const { revokedSessions } = await revokeSessionsForPrivilegedGrant(manager, targetUserId);
@@ -165,6 +171,66 @@ export class PlatformAdminService {
         const endedInspectSessions = await this.adminInspect.endAllForAdminTx(manager, targetUserId);
         await this.auditService.record(manager, actorCtx, AuditAction.PLATFORM_ADMIN_REVOKED, { targetUserId, metadata: { reason, endedInspectSessions } });
         return { revoked: true };
+      },
+    );
+  }
+
+  /**
+   * AS-12 (owner H86 + H100, 27 Dec 2026; SQL-REVIEW §121 TW-4 rev 3, like Twenty `canImpersonate` and
+   * admin-panel-server-admin.service.ts `assertFreshStepUpAuthenticationOrThrow`): turn another platform admin's Admin
+   * Inspect right on or off. In this order, each step throwing (fail closed):
+   *   1. Admin Inspect refused; 2. the actor is an ACTIVE platform admin (layer 2); 3. a reason (3–500) → 400;
+   *   4. `canImpersonate` must be a boolean → 400; never yourself → 409 `PLATFORM_ADMIN_SELF_ACCESS_CHANGE` (an admin
+   *      must not hand themselves Inspect: new admins start without it, H86);
+   *   5. the actor's OWN two-factor and a fresh current code in this request (`assertFreshCurrentCode`): two-factor off →
+   *      403 `MFA_ENROLMENT_REQUIRED`, no code → 403 `STEP_UP_MFA_REQUIRED`, wrong or replayed → 403 `STEP_UP_MFA_INVALID`
+   *      (each audited by StepUpReauthService; a session grant never stands in);
+   *   (before 5, the target must be an ACTIVE platform admin, 404 otherwise, so a wrong target spends no code);
+   *   6. one transaction under `PLATFORM_ADMIN_MEMBERSHIP_LOCK`: the actor re-checked, the target re-checked (404), the value read (§121 read) and written (§121 write); turning it off ends that
+   *      admin's open inspect sessions in the same transaction; audited `platform.admin.access_changed` (before → after).
+   * Unchanged value: nothing written, no audit row (`{changed:false}`), like grant/revoke.
+   */
+  async setAccess(
+    actorCtx: PlatformAdminActor,
+    targetUserId: string,
+    input: { canImpersonate?: unknown; code?: string; reason?: unknown },
+  ): Promise<{ changed: boolean; canImpersonate: boolean; endedInspectSessions: number }> {
+    const reason = await this.preflight(actorCtx, input);
+    if (typeof input?.canImpersonate !== 'boolean') throw new BadRequestException('canImpersonate must be true or false.');
+    const canImpersonate = input.canImpersonate;
+    if (!isUuid(targetUserId)) throw new NotFoundException('Platform admin not found.');
+    if (targetUserId === actorCtx.userId) {
+      throw new ConflictException({ code: 'PLATFORM_ADMIN_SELF_ACCESS_CHANGE', message: 'You can’t change your own Admin Inspect access. Ask another platform admin.' });
+    }
+    // The target must be an active platform admin; checked before the code so a typo'd target spends no code (re-checked
+    // under the lock below).
+    const actorBinding = { organisationId: actorCtx.organisationId, workspaceId: null, userId: actorCtx.userId, role: '' };
+    const [exists] = await this.tenantContext.runInTenantContext(actorBinding, (manager) =>
+      manager.query<Array<{ can_impersonate: boolean }>>(PLATFORM_ADMIN_CAN_IMPERSONATE_READ_SQL, [targetUserId]),
+    );
+    if (!exists) throw new NotFoundException('Platform admin not found.');
+    await this.stepUpReauth.assertFreshCurrentCode(stepUpCtxOf(actorCtx), input?.code, {
+      requiredMessage: 'Enter the code from your authenticator app to change Admin Inspect access.',
+      notEnabled: new ForbiddenException({ code: 'MFA_ENROLMENT_REQUIRED', message: 'Turn on two-factor authentication for your own account first.' }),
+    });
+    return this.tenantContext.runInTenantContext(
+      actorBinding,
+      async (manager) => {
+        await lockMembership(manager);
+        if (!(await this.isPlatformAdminTx(manager, actorCtx))) throw notAnAdmin();
+        const [current] = await manager.query<Array<{ can_impersonate: boolean }>>(PLATFORM_ADMIN_CAN_IMPERSONATE_READ_SQL, [targetUserId]);
+        if (!current) throw new NotFoundException('Platform admin not found.');
+        const before = current.can_impersonate === true;
+        if (before === canImpersonate) return { changed: false, canImpersonate, endedInspectSessions: 0 };
+
+        const [, rowCount] = await manager.query<[unknown[], number]>(PLATFORM_ADMIN_CAN_IMPERSONATE_WRITE_SQL, [targetUserId, canImpersonate]);
+        if (!rowCount) throw new NotFoundException('Platform admin not found.');
+        const endedInspectSessions = canImpersonate ? 0 : await this.adminInspect.endAllForAdminTx(manager, targetUserId);
+        await this.auditService.record(manager, actorCtx, AuditAction.PLATFORM_ADMIN_ACCESS_CHANGED, {
+          targetUserId,
+          metadata: { reason, canImpersonate: { before, after: canImpersonate }, endedInspectSessions },
+        });
+        return { changed: true, canImpersonate, endedInspectSessions };
       },
     );
   }

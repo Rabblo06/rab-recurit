@@ -197,6 +197,9 @@ describeIfDb('SC-05 GET /auth/capabilities answers from the resolved permission 
     let sessionId: string;
 
     beforeAll(async () => {
+      // AS-12 (owner H86): the inspecting admin needs `can_impersonate` and their own two-factor; enrolling ends the
+      // admin's other sessions, so the cached token is replaced by the fresh two-factor one.
+      tokens.set(admin.userId, (await factory.loginInspectReady(admin)).token);
       const res = await http().post(`/rest/v1/admin/inspect/${staff.userId}`).set({ Authorization: `Bearer ${await tokenOf(admin)}` });
       expect(res.status).toBe(201);
       sessionId = res.body.sessionId as string;
