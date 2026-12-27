@@ -29,6 +29,8 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import pg from 'pg';
 
+import { loopbackPgConfig } from './perf-db-url.mjs';
+
 const args = Object.fromEntries(
   process.argv
     .slice(2)
@@ -46,10 +48,8 @@ const APP_SECRET = process.env.PERF_APP_SECRET ?? '';
 if (!PASSWORD || !APP_SECRET) throw new Error('PERF_PASSWORD and PERF_APP_SECRET are required');
 const WORK = JSON.parse(readFileSync(process.env.PERF_WORK ?? '', 'utf8'));
 
-const dbUrl = new URL(process.env.PERF_ADMIN_URL ?? '');
-if (!['127.0.0.1', 'localhost', '::1', '[::1]'].includes(dbUrl.hostname)) throw new Error('refusing: PERF_ADMIN_URL is not a loopback host');
-dbUrl.searchParams.delete('sslmode');
-const ssl = process.env.PERF_PG_CA ? { ca: readFileSync(process.env.PERF_PG_CA, 'utf8'), rejectUnauthorized: true } : undefined;
+// Loopback only, explicit fields: no query parameter but sslmode, so `?host=` cannot redirect the client (#590 review L1).
+const pgConfig = loopbackPgConfig(process.env.PERF_ADMIN_URL, { ca: process.env.PERF_PG_CA ? readFileSync(process.env.PERF_PG_CA, 'utf8') : undefined });
 
 // ------------------------------------------------------------------------------------------------ HTTP
 const agent = new http.Agent({ keepAlive: true, maxSockets: 1024 });
@@ -109,7 +109,15 @@ function shiftQr(shiftId, venueId, ver) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const pct = (sorted, p) => (sorted.length ? sorted[Math.min(sorted.length - 1, Math.ceil((p / 100) * sorted.length) - 1)] : null);
 const statusCounts = (rows) => rows.reduce((acc, r) => ((acc[r.status] = (acc[r.status] ?? 0) + 1), acc), {});
-const bodySample = (rows) => [...new Set(rows.filter((r) => r.status < 200 || r.status >= 300).map((r) => `${r.status} ${(r.text ?? '').slice(0, 200)}`))].slice(0, 5);
+// #590 review I1: the HTTP status and the API's error `code` only, never body text (counts and timings only in the artifact).
+const errorCodes = (rows) => {
+  const out = {};
+  for (const r of rows.filter((x) => x.status < 200 || x.status >= 300)) {
+    const code = typeof r.json?.code === 'string' && /^[A-Z0-9_]{1,64}$/.test(r.json.code) ? r.json.code : '-';
+    out[`${r.status} ${code}`] = (out[`${r.status} ${code}`] ?? 0) + 1;
+  }
+  return out;
+};
 
 // ------------------------------------------------------------------------------------------------ main
 const bookings = WORK.liveBookings ?? [];
@@ -119,7 +127,7 @@ const N = bookings.length;
 const opensMs = Math.min(...bookings.map((b) => Date.parse(b.startsAt))) - 15 * 60_000; // CLOCK_IN_EARLY_MINUTES default
 console.log(`[single-shift ${LABEL}] ${N} bookings on ${shiftIds.length} shift(s)`);
 
-const db = new pg.Client({ connectionString: dbUrl.toString(), ssl });
+const db = new pg.Client(pgConfig);
 await db.connect();
 // The marker is read from the CATALOG (as seed-volume.mjs), never from current_setting(), which a connection option could fake.
 const guard = (await db.query(
@@ -157,12 +165,12 @@ const checkIns = [];
 await pool(bookings, 10, async (b) => {
   const s = sessions.get(b.email);
   const res = await request('POST', '/attendance/check-in', { ip: s.ip, bearer: s.bearer, body: { shiftId: b.shiftId, qrToken: shiftQr(b.shiftId, b.venueId, b.qrVersion) } });
-  checkIns.push({ status: res.status, text: res.text });
+  checkIns.push({ status: res.status, json: res.json });
 });
 const checkInOk = checkIns.filter((r) => r.status === 200 || r.status === 201).length;
 console.log(`[single-shift ${LABEL}] check-in ${checkInOk}/${N} ok`, statusCounts(checkIns));
 if (checkInOk !== N) {
-  writeFileSync(OUT, JSON.stringify({ label: LABEL, n: N, shifts: shiftIds.length, aborted: 'check-in failed', checkIn: statusCounts(checkIns), checkInErrors: bodySample(checkIns) }, null, 2));
+  writeFileSync(OUT, JSON.stringify({ label: LABEL, n: N, shifts: shiftIds.length, aborted: 'check-in failed', checkIn: statusCounts(checkIns), checkInErrors: errorCodes(checkIns) }, null, 2));
   throw new Error('refusing to measure: not every booking checked in');
 }
 await sleep(2000);
@@ -171,7 +179,7 @@ await sleep(2000);
 const lockSamples = [];
 let sampling = true;
 const sampler = (async () => {
-  const sdb = new pg.Client({ connectionString: dbUrl.toString(), ssl });
+  const sdb = new pg.Client(pgConfig);
   await sdb.connect();
   let last = Date.now();
   while (sampling) {
@@ -199,7 +207,7 @@ await sleep(fireAt - Date.now());
 const clockIns = await Promise.all(bookings.map(async (b) => {
   const s = sessions.get(b.email);
   const res = await request('POST', '/attendance/clock-in', { ip: s.ip, bearer: s.bearer, body: { shiftId: b.shiftId, qrToken: shiftQr(b.shiftId, b.venueId, b.qrVersion) } });
-  return { status: res.status, ms: Date.now() - fireAt, text: res.text };
+  return { status: res.status, ms: Date.now() - fireAt, json: res.json };
 }));
 const burstEnd = Date.now();
 await sleep(500);
@@ -236,7 +244,7 @@ const result = {
     // With one shift row, clock-ins inside PostgreSQL run one after another: (max - min) / (ok - 1) estimates the time
     // each one holds the shift lock (the serial cost), and the latencies rise in a straight line with arrival rank.
     serialMsPerClockIn: ok.length > 1 ? Math.round(((msOk.at(-1) - msOk[0]) / (ok.length - 1)) * 10) / 10 : null,
-    errors: bodySample(clockIns),
+    errors: errorCodes(clockIns),
   },
   locks: {
     sampleMs: SAMPLE_MS,

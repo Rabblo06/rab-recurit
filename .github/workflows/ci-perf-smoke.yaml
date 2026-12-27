@@ -50,6 +50,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # #590 review L1: PERF_ADMIN_URL stays on loopback (no ?host= / ?hostaddr= redirect). Plain node, no install needed.
+      - name: Perf script connection guard (node:test)
+        run: node --test packages/rab-e2e-testing/system/perf/perf-db-url.test.mjs
       - uses: ./.github/actions/yarn-install
       - uses: ./.github/actions/restore-cache
       - name: Build the workspace libraries and the API (the smoke runs dist/main.js, as deployed)

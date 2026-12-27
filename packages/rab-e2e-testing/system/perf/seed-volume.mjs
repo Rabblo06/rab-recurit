@@ -33,6 +33,8 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import pg from 'pg';
 
+import { loopbackPgConfig } from './perf-db-url.mjs';
+
 const args = Object.fromEntries(
   process.argv
     .slice(2)
@@ -57,11 +59,9 @@ const FUTURE_SHIFTS = LIVE_ONLY ? 0 : Math.round((SHIFTS - LIVE_SHIFTS - OFFERED
 const PAST_SHIFTS = LIVE_ONLY ? 0 : SHIFTS - LIVE_SHIFTS - OFFERED_SHIFTS - FUTURE_SHIFTS;
 if ((!LIVE_ONLY && PAST_SHIFTS <= 0) || LIVE_BOOKINGS + PENDING_OFFERS > STAFF) throw new Error('refusing: inconsistent volume arguments');
 
-const url = new URL(process.env.PERF_ADMIN_URL ?? '');
-if (!['127.0.0.1', 'localhost', '::1', '[::1]'].includes(url.hostname)) throw new Error('refusing: PERF_ADMIN_URL is not a loopback host');
-const ssl = process.env.PERF_PG_CA ? { ca: readFileSync(process.env.PERF_PG_CA, 'utf8'), rejectUnauthorized: true } : undefined;
-url.searchParams.delete('sslmode');
-const c = new pg.Client({ connectionString: url.toString(), ssl });
+// Loopback only, explicit fields: no query parameter but sslmode, so `?host=` cannot redirect the client (#590 review L1).
+const pgConfig = loopbackPgConfig(process.env.PERF_ADMIN_URL, { ca: process.env.PERF_PG_CA ? readFileSync(process.env.PERF_PG_CA, 'utf8') : undefined });
+const c = new pg.Client(pgConfig);
 await c.connect();
 const q = async (text, params = []) => (await c.query(text, params)).rows;
 
