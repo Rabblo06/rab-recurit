@@ -16318,13 +16318,30 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
     the real mode step and each gate's real script against synthetic inputs. It fails if any of the following holds:
     - a light run, a missing or malformed `full`, or a skipped or failed suite on a full run can pass a gate;
     - a ready PR, a `ci-full` draft, a push, or an empty value can come out light;
-    - a gate loses `always()`, gains `continue-on-error`, or drops a heavy job from its `needs`;
-    - a heavy job runs without the `full` condition;
+    - a gate loses `always()`, gains `continue-on-error`, gains a step-level `if:` (a skipped step would make the gate
+      job pass), or drops a heavy job from its `needs`;
+    - a heavy job runs without `full == 'true'` as a top-level `&&` condition (so `… || true` is refused);
+    - the mode step's `env` (event, draft flag, `ci-full` label) or the `full` output wiring (filter job output,
+      `workflow_call` output) is changed;
     - `ready_for_review` or `labeled` is missing from the triggers.
 
-    Its node:test suite mutates copies of the workflows to prove each of those is caught.
+    Its node:test suite has a mutation for each of these: the mode step (ready PR made light, light on an empty value,
+    an `if:`, the env rewired), both output wirings, each missing trigger, a gate without `always()`, with
+    `continue-on-error`, with a step `if:`, without its light-run or missing-`full` refusal, a heavy job dropped from the
+    `needs`, a heavy job without the condition or with `|| true`, and a missing workflow file.
+- **Not caught by the checker (review #589 I3, not introduced here):** under `pull_request`, a PR's own workflow files and
+  checker decide its gates, so a change that behaves differently only inside GitHub Actions (for example on
+  `GITHUB_ACTIONS`) passes any static check. Review covers this, and gate changes always need the owner's OK before
+  merge.
 - **Residual, stated plainly.** Adding any label re-runs the three workflows, and `cancel-in-progress` cancels the run in
   flight. The new run computes `full` afresh, so the result stays honest; it only costs CI time. Converting a ready PR
   back to draft does not start a run; the last full result stands for that commit. A new push to that draft then runs
-  light, and the gates fail until it is ready again.
+  light, and the gates fail until it is ready again. All of the following fail closed or are visible:
+  - **Re-runs keep the original payload.** Re-running a light run after marking the PR ready fails again (it is still a
+    draft event). Re-run the `ready_for_review` run instead, or push.
+  - **Out-of-order events.** A light `synchronize` run that starts after a `ready_for_review` run (rare out-of-order
+    delivery) cancels the full run through the shared concurrency group. The PR is then ready with failing gates until
+    someone re-runs the full run or pushes. It never shows a passing gate.
+  - **`e2e-all-browsers` on a ready PR** now also restarts ci-e2e (the `labeled` trigger) with all three browsers,
+    alongside ci-e2e-cross-browser. That costs CI time only.
 - **SQL:** none.

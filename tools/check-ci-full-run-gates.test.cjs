@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const { check, runModeStep } = require('./check-ci-full-run-gates.cjs');
+const { check, runModeStep, requiresFull } = require('./check-ci-full-run-gates.cjs');
 
 const REAL = path.join(__dirname, '..', '.github', 'workflows');
 const FILES = ['changed-files.yaml', 'ci-e2e.yaml', 'ci-server.yaml', 'ci-pdf-equality.yaml'];
@@ -77,6 +77,64 @@ test('a gate that accepts a missing full output is refused', () => {
 test('a heavy job that runs on a light draft is refused', () => {
   const dir = copyWith((f, t) => (f === 'ci-pdf-equality.yaml' ? replaceOnce(t, "    if: needs.changed.outputs.worker == 'true' && needs.changed.outputs.full == 'true'\n", "    if: needs.changed.outputs.worker == 'true'\n") : t));
   assert.ok(check(dir).some((p) => p.startsWith('ci-pdf-equality.yaml: heavy job pdf-equality runs without')));
+});
+
+test('a step-level if: on a gate step is refused (review #589 L1: the gate would pass every light run)', () => {
+  const anchor = '      - name: Every required ci-e2e job succeeded, or was skipped by the change filter\n';
+  const dir = copyWith((f, t) => (f === 'ci-e2e.yaml' ? replaceOnce(t, anchor, `${anchor}        if: needs.changed.outputs.full == 'true'\n`) : t));
+  assert.ok(check(dir).some((p) => p.startsWith('ci-e2e.yaml: step 1 of ci-e2e-gate has an if:')));
+});
+
+test('continue-on-error on a gate job is refused', () => {
+  const dir = copyWith((f, t) => (f === 'ci-server.yaml' ? replaceOnce(t, '    name: ci-server gate\n', '    name: ci-server gate\n    continue-on-error: true\n') : t));
+  assert.ok(check(dir).some((p) => p === 'ci-server.yaml: continue-on-error in ci-server-gate'));
+});
+
+test('a heavy job dropped from the gate needs is refused', () => {
+  const dir = copyWith((f, t) => (f === 'ci-e2e.yaml' ? replaceOnce(t, 'needs: [changed, spec-coverage, web-mocked, web-isolated, web-live]', 'needs: [changed, spec-coverage, web-mocked, web-isolated]') : t));
+  assert.ok(check(dir).some((p) => p === 'ci-e2e.yaml: ci-e2e-gate does not depend on heavy job web-live'));
+});
+
+test('a gated workflow not triggered on labeled is refused (ci-full could not start the full run)', () => {
+  const dir = copyWith((f, t) => (f === 'ci-pdf-equality.yaml' ? replaceOnce(t, 'ready_for_review, labeled]', 'ready_for_review]') : t));
+  assert.ok(check(dir).some((p) => p === 'ci-pdf-equality.yaml: on.pull_request.types lacks labeled'));
+});
+
+test('the mode step env rewired is refused (any label would make a draft full; the draft flag read from elsewhere)', () => {
+  const anyLabel = copyWith((f, t) => (f === 'changed-files.yaml' ? replaceOnce(t, "contains(github.event.pull_request.labels.*.name, 'ci-full')", 'github.event.pull_request.labels[0] != null') : t));
+  assert.ok(check(anyLabel).some((p) => p.startsWith('changed-files.yaml: mode step env CI_FULL is')));
+  const draft = copyWith((f, t) => (f === 'changed-files.yaml' ? replaceOnce(t, 'DRAFT: ${{ github.event.pull_request.draft }}', "DRAFT: 'true'") : t));
+  assert.ok(check(draft).some((p) => p.startsWith('changed-files.yaml: mode step env DRAFT is')));
+});
+
+test('the full output wiring (job output and workflow_call output) is refused when broken', () => {
+  const job = copyWith((f, t) => (f === 'changed-files.yaml' ? replaceOnce(t, 'full: ${{ steps.mode.outputs.full }}', "full: 'true'") : t));
+  assert.ok(check(job).some((p) => p.startsWith('changed-files.yaml: filter job output full is')));
+  const call = copyWith((f, t) => (f === 'changed-files.yaml' ? replaceOnce(t, 'value: ${{ jobs.filter.outputs.full }}', "value: 'true'") : t));
+  assert.ok(check(call).some((p) => p.startsWith('changed-files.yaml: workflow_call output full is')));
+});
+
+test('a heavy job whose full condition is not a top-level && conjunct is refused (review #589 I1)', () => {
+  const dir = copyWith((f, t) =>
+    f === 'ci-pdf-equality.yaml'
+      ? replaceOnce(t, "    if: needs.changed.outputs.worker == 'true' && needs.changed.outputs.full == 'true'\n", "    if: needs.changed.outputs.worker == 'true' && needs.changed.outputs.full == 'true' || true\n")
+      : t,
+  );
+  assert.ok(check(dir).some((p) => p.startsWith('ci-pdf-equality.yaml: heavy job pdf-equality runs without')));
+});
+
+test('requiresFull accepts only full as a top-level conjunct', () => {
+  const F = "needs.changed.outputs.full == 'true'";
+  assert.equal(requiresFull(F), true);
+  assert.equal(requiresFull(`${F} && (a == 'true' || b == 'true')`), true);
+  assert.equal(requiresFull(`a == 'true' && ${F} && c != 'x'`), true);
+  assert.equal(requiresFull(`\${{ a == 'true' && ${F} }}`), true);
+  assert.equal(requiresFull(`${F} || true`), false);
+  assert.equal(requiresFull(`a == 'true' && ${F} || always()`), false);
+  assert.equal(requiresFull(`(${F} || true) && a == 'true'`), false);
+  assert.equal(requiresFull(`!(${F}) && a == 'true'`), false);
+  assert.equal(requiresFull(`a == 'x && ${F}'`), false);
+  assert.equal(requiresFull(undefined), false);
 });
 
 test('a missing workflow file fails closed', () => {

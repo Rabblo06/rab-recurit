@@ -105,6 +105,45 @@ function checkChangedFiles(dir, problems) {
   return problems;
 }
 
+/**
+ * Splits a job-level `if:` expression at the top level (outside parentheses and quotes) on `op`. `${{ … }}` is unwrapped.
+ * Used to require `full == 'true'` as a TOP-LEVEL conjunct of every heavy job (review #589 I1): a substring match would
+ * accept `needs.changed.outputs.full == 'true' || true`.
+ */
+function splitTopLevel(expr, op) {
+  let e = String(expr).trim();
+  const wrapped = /^\$\{\{([\s\S]*)\}\}$/.exec(e);
+  if (wrapped) e = wrapped[1].trim();
+  const parts = [];
+  let depth = 0;
+  let quote = null;
+  let start = 0;
+  for (let i = 0; i < e.length; i++) {
+    const c = e[i];
+    if (quote) {
+      if (c === quote) quote = null;
+      continue;
+    }
+    if (c === "'" || c === '"') quote = c;
+    else if (c === '(') depth++;
+    else if (c === ')') depth--;
+    else if (depth === 0 && e.startsWith(op, i)) {
+      parts.push(e.slice(start, i).trim());
+      start = i + op.length;
+      i += op.length - 1;
+    }
+  }
+  parts.push(e.slice(start).trim());
+  return parts;
+}
+
+/** True when `expr` is `FULL && …` / `… && FULL && …` with no top-level `||` (fail closed on anything else). */
+function requiresFull(expr) {
+  if (expr === undefined || expr === null) return false;
+  if (splitTopLevel(expr, '||').length !== 1) return false;
+  return splitTopLevel(expr, '&&').includes(FULL);
+}
+
 /** Runs a gate's Python with synthetic needs; returns the exit status. */
 function runGate(script, stepEnv, needs, event) {
   const env = { PATH: process.env.PATH };
@@ -127,11 +166,16 @@ function checkGated(dir, file, spec, problems) {
   const [gateId, gate] = gateEntries[0];
   if (gate.if !== 'always()') problems.push(`${file}: ${gateId} if is ${JSON.stringify(gate.if)}, must be always()`);
   if (gate['continue-on-error'] !== undefined || (gate.steps || []).some((s) => s['continue-on-error'] !== undefined)) problems.push(`${file}: continue-on-error in ${gateId}`);
+  // Review #589 L1: the gate script is executed here directly, so a step condition that keeps it from running in real CI
+  // would be invisible to the scenarios below. No step of a gate job may have an `if:` (a skipped step = a passing job).
+  (gate.steps || []).forEach((s, i) => {
+    if (s.if !== undefined) problems.push(`${file}: step ${i + 1} of ${gateId} has an if: (${JSON.stringify(s.if)}); a gate step must always run`);
+  });
   const needs = Array.isArray(gate.needs) ? gate.needs : [gate.needs];
   if (!needs.includes('changed')) problems.push(`${file}: ${gateId} does not depend on changed`);
   for (const h of spec.heavy) {
     if (!jobs[h]) problems.push(`${file}: heavy job ${h} is missing`);
-    else if (!String(jobs[h].if || '').includes(FULL)) problems.push(`${file}: heavy job ${h} runs without ${FULL}`);
+    else if (!requiresFull(jobs[h].if)) problems.push(`${file}: heavy job ${h} runs without ${FULL} as a top-level && condition (if: ${JSON.stringify(jobs[h].if)})`);
     if (!needs.includes(h) && h !== 'web-ai-visual') problems.push(`${file}: ${gateId} does not depend on heavy job ${h}`);
   }
   const step = (gate.steps || []).find((s) => typeof s.run === 'string' && s.run.includes('python3'));
@@ -175,7 +219,7 @@ function check(dir) {
   return problems;
 }
 
-module.exports = { check, runModeStep, GATED, REQUIRED_TYPES };
+module.exports = { check, runModeStep, requiresFull, GATED, REQUIRED_TYPES };
 
 if (require.main === module) {
   const dir = process.argv[2] || path.join(__dirname, '..', '.github', 'workflows');

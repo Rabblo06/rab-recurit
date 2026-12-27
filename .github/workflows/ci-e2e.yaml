@@ -137,8 +137,9 @@ jobs:
     if: needs.changed.outputs.full == 'true' && (needs.changed.outputs.front == 'true' || needs.changed.outputs.server == 'true' || needs.changed.outputs.e2e == 'true')
     # The job itself lives in e2e-web-live.yaml (also called by the nightly ci-e2e-cross-browser.yaml).
     # Owner decision 2026-12-24 (plan §6g; SECURITY TRADE-OFF in THREAT-MODEL.md and CLAUDE.md "Required checks"):
-    # a PR runs it in Chromium only, unless it carries the `e2e-all-browsers` label (read when the PR is opened,
-    # reopened or pushed; adding the label also starts ci-e2e-cross-browser.yaml at once). A push to main runs all three.
+    # a PR runs it in Chromium only, unless it carries the `e2e-all-browsers` label (read on every run of this workflow:
+    # opened, synchronize, reopened, ready_for_review and labeled; so adding the label to a ready PR restarts this workflow
+    # with all three browsers, and also starts ci-e2e-cross-browser.yaml at once). A push to main runs all three.
     uses: ./.github/workflows/e2e-web-live.yaml
     with:
       browsers: ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'e2e-all-browsers')) && 'chromium' || 'all' }}
