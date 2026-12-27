@@ -1,3 +1,4 @@
+import { DAILY_RETENTION_TARGETS } from './daily-retention.job';
 import { runOutboxRetentionCycle } from './outbox-retention.job';
 
 /**
@@ -46,5 +47,9 @@ describe('outbox retention report mode and no-show flags (BUG-014)', () => {
     for (const s of counts.filter((x) => !x.includes('FROM core.worker_event'))) expect(s).not.toContain('no_show');
     // Report mode never calls a purge function.
     expect(mockSql.some((s) => /core\.purge_terminal_/.test(s))).toBe(false);
+  });
+
+  it('the daily retention job reaches core.worker_event only through core.purge_terminal_worker_event, which skips no_show (no other purge path)', () => {
+    expect(DAILY_RETENTION_TARGETS.filter((t) => t.tables.includes('core.worker_event')).map((t) => t.fn)).toEqual(['core.purge_terminal_worker_event(interval,integer)']);
   });
 });

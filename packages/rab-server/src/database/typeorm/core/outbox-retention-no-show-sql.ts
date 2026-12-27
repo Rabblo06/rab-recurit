@@ -14,8 +14,11 @@
  * signature, owner (crewflow), SECURITY DEFINER, search_path, ACL, floors and batch bounds; CREATE OR REPLACE keeps owner,
  * ACL and proconfig, and the migration proves it with a before/after signature read.
  *
- * NOT here (owner hard stop, §97 C1–C5 unanswered): C.2, the narrow purge of resolved no-show flags. Until it exists, every
- * terminal no-show flag is kept (C1 option (a) in effect). The outbox stays in report mode (owner H15).
+ * Owner, 2026-12-27 04:30: "C.1 alone now, outbox purge in report mode. C.2 (no-show flag) kept 6 years, never auto-deleted
+ * (attendance rule)". So §97 C.2 (a purge of resolved flags) is NOT built, and no purge path deletes a no_show row: this
+ * function is the only core function that deletes from core.worker_event, and crewflow_app has no DELETE on it (pinned by
+ * worker-event-no-show-retention.integration.spec.ts). The comment inside the approved body below still names the C.2
+ * function; it is a comment only, kept byte-for-byte as approved (a comment-only correction is with the owner).
  */
 
 /** The signature of the one function this module replaces (regprocedure text). */

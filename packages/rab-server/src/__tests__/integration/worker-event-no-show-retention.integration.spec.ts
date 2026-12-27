@@ -19,7 +19,8 @@ import { provisionServerPath, SeededWorkspace, seedWorkspace, sqlstateOf } from 
  *  - terminal `no_show` rows in every terminal status (completed, failed, cancelled) survive; other event types are purged
  *    exactly as before (old terminal ones go, young ones and non-terminal ones stay);
  *  - another organisation's rows are untouched; no tenant context bound → the purge returns 0 and the ledger reads no row;
- *  - crewflow_app still has no DELETE on core.worker_event (42501);
+ *  - crewflow_app still has no DELETE on core.worker_event (42501), and no core function other than this one deletes from it;
+ *    so a no-show flag (an attendance record, owner 2026-12-27: kept 6 years, never auto-deleted) has no purge path;
  *  - the migration: down() restores the pre-BUG-014 body (golden hash) and up() the new one, owner/ACL unchanged; it refuses
  *    without crewflow authority. Every DDL runs inside a transaction that is rolled back.
  */
@@ -182,6 +183,20 @@ describeIfDb('BUG-014: the terminal worker_event purge keeps no-show flags (inte
     const [{ sig }] = (await admin.query(NO_SHOW_RETENTION_SIGNATURE_SQL)).rows;
     expect(sig).toMatch(/^crewflow\|definer=true\|search_path=pg_catalog, pg_temp\|/);
     expect(sig).toContain('crewflow_app:EXECUTE');
+  });
+
+  it('no purge path deletes a no_show row: the only core function that deletes from core.worker_event is this one, and both of its DELETE predicates exclude no_show (owner 2026-12-27: no-show flags are attendance records, never auto-deleted)', async () => {
+    const rows = (
+      await admin.query(
+        `SELECT p.oid::regprocedure::text AS fn, p.prosrc AS src FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+          WHERE n.nspname = 'core' AND p.prosrc ~* 'delete\\s+from\\s+(only\\s+)?(core\\.)?"?worker_event"?\\M'`,
+      )
+    ).rows as Array<{ fn: string; src: string }>;
+    expect(rows.map((r) => r.fn)).toEqual(['core.purge_terminal_worker_event(interval,integer)']);
+    expect(rows[0]!.src).toContain("AND x.event_type <> 'no_show'");
+    expect(rows[0]!.src).toContain("AND o.event_type <> 'no_show'");
+    // No trigger function deletes worker_event rows either (covered by the scan above: trigger functions live in pg_proc too),
+    // and the runtime login cannot delete one directly (the 42501 case below).
   });
 
   it('no tenant context bound: the purge returns 0 and the runtime login reads no worker_event row', async () => {
