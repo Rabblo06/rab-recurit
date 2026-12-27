@@ -4,7 +4,7 @@ import ModalFrame from '../../shared/components/ModalFrame';
 /**
  * Owner decision 73 (b): deleting a user is a hold-to-confirm gesture (intent) FOLLOWED by the existing step-up: the actor
  * re-enters their own current password, which the DELETE routes verify server-side before anything else runs (P2.8).
- * The hold alone never deletes. Same `.modal` look as EmailChangeStepUpDialog / ConfirmDialog.
+ * The hold alone never deletes. Same `.modal` look as ConfirmDialog.
  */
 export default function DeletePasswordPrompt({
   title,

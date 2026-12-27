@@ -33,7 +33,6 @@ import { toast } from '../../shared/lib/toast';
 import { getStaffDisplayStatus, type InvitationStatus } from './staffStatus';
 import PhoneInput from './LazyPhoneInput';
 import AvatarUploadButton from './AvatarUploadButton';
-import EmailChangeStepUpDialog from './EmailChangeStepUpDialog';
 import VenueManagerTeamSection from './VenueManagerTeamSection';
 import { getApiErrorCode, getApiErrorMessage } from '../../shared/lib/apiError';
 
@@ -595,35 +594,6 @@ export default function UserDetailPanel() {
     onSuccess: invalidateRecord,
   });
 
-  // CF-04: for an account that can sign in, or an invited one (owner H99), the server refuses an email change without
-  // the administrator's own inline proof: their password and, with two-factor on, their current authenticator code
-  // (owner H64). A verified target then changes only once the new address confirms it (`pending_verification`); an
-  // invited one is corrected at once. Owner H99: these routes take that inline proof alone (no session window), so
-  // EmailChangeStepUpDialog is the one prompt, and these requests opt out of the shared "Confirm it's you" prompt
-  // (`_stepUpRetried`, as in mfaApi.ts; BUG-036). `gcTime: 0`: the typed password and code never stay in the
-  // MutationCache.
-  const changeEmail = useMutation({
-    mutationFn: (body: { email: string; currentPassword?: string; code?: string }) =>
-      api.patch(`/${endpoint}/${id}/email`, body, { _stepUpRetried: true } as unknown as Parameters<typeof api.patch>[2]),
-    gcTime: 0,
-    onSuccess: (res) => {
-      invalidateRecord();
-      if (res?.data?.status === 'pending_verification') setEmailStepUp(null);
-    },
-  });
-  const [emailStepUp, setEmailStepUp] = useState<string | null>(null);
-  const [emailPending, setEmailPending] = useState<string | null>(null);
-  async function saveEmail(email: string) {
-    try {
-      const res = await changeEmail.mutateAsync({ email });
-      if (res?.data?.status === 'pending_verification') setEmailPending(email);
-    } catch (e: any) {
-      const refusal = e?.response?.data?.code;
-      if (refusal === 'STEP_UP_REQUIRED' || refusal === 'STEP_UP_MFA_REQUIRED') { setEmailStepUp(email); return; }
-      throw e;
-    }
-  }
-
   const setActive = useMutation({
     mutationFn: (active: boolean) => api.post(`/${endpoint}/${id}/${active ? 'reactivate' : 'deactivate'}`),
     onSuccess: (_res, active) => { invalidateRecord(); setError(''); toast.success(active ? 'Account reactivated.' : 'Account deactivated.'); },
@@ -765,43 +735,19 @@ export default function UserDetailPanel() {
   // Venue Manager layout (reference design).
   const contactFields = record ? (
     <>
-        {/* Reuses the exact same hover-to-edit interaction as every
-            other field in this panel — see `EditableField`'s own
-            doc comment. Email goes through the separate
-            uniqueness-checked `changeEmail` endpoint (no `email`
-            field exists on `UpdateStaffDto`, by design); phone goes
-            through the ordinary `PATCH /staff/:id` path like any
-            other profile field. */}
+        {/* Owner decision 27 Dec 04:15 (H103, like Twenty): no one changes another user's email, so it is shown
+            read-only here. A person changes their own email in Settings → Account. Phone goes through the ordinary
+            `PATCH /staff/:id` path like any other profile field. */}
         <EditableField
           label="Email"
           value={record.email}
           type="email"
-          required
-          editable
+          editable={false}
           format={(v) => <span className="detail-contact-value">{v as string}</span>}
-          onSave={async (v) => { await saveEmail(v as string); }}
-          editing={editingField === 'email'}
-          onEditStart={() => setEditingField('email')}
-          onEditEnd={() => setEditingField(null)}
+          editing={false}
+          onEditStart={() => undefined}
+          onEditEnd={() => undefined}
         />
-        {emailPending && (
-          <p role="status" className="detail-contact-value" style={{ fontSize: 12, color: 'var(--font-secondary)' }}>
-            Confirmation link sent to {emailPending}. The current email stays until it is confirmed.
-          </p>
-        )}
-        {emailStepUp && (
-          <EmailChangeStepUpDialog
-            newEmail={emailStepUp}
-            invited={neverSignedIn}
-            onCancel={() => setEmailStepUp(null)}
-            onSubmit={async (proof) => {
-              const pending = emailStepUp;
-              const res = await changeEmail.mutateAsync({ email: pending, ...proof });
-              if (res?.data?.status === 'pending_verification') setEmailPending(pending);
-              setEmailStepUp(null);
-            }}
-          />
-        )}
         <EditableField
           label="Phone"
           value={record.phone}
