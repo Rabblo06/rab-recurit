@@ -16183,3 +16183,40 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **The cache is never an access control.** The server authorises every request (guard → service → org-scoped query → RLS) and stays the source of truth.
 - **SQL:** none. **Server:** no change.
 - **Tests:** `cache-policy.spec.tsx` (also: unclassified keys fail closed; key-factory keys swept; widened sensitive-segment sweep), `normalized-cache.spec.tsx`, `focus-marking.spec.tsx`, `features/venues/CreateVenueDrawer.spec.tsx` (edit updates every cached list without a refetch), `RoleEditor.spec.tsx` (a cached definition with a since-removed permission is never shown, editable or saved), `PayrollRunsView.spec.tsx` (a cached payroll.approve never shows Finalise), `AiAgentsU6.spec.tsx` (the agent role saves from the fresh flags), `ShiftApprovalDrawer.spec.tsx` (a cached pay rate never shows beside Approve).
+
+## 2026-12-27 — BUG-027: Android Venue Manager closes screens opened over a tab when a refresh shows a capability gone, with no 403 (P4, security Low, pre-existing; branch fix/bug-027; no SQL)
+
+### Before
+BUG-022 closes every screen opened over a tab (a report, a review, a PDF, a QR, a dialog) when a Venue Manager read is
+refused with a 403. A revocation can also show up only in `GET /auth/capabilities`: the refresh answers 200 with
+`report.view` now false, and no read is refused. Then nothing was closed: a report screen already open kept showing its
+staff rows, and the Reports/History totals on Home kept their last values (the report block was skipped, not reset).
+Found by the #495 re-review (Low 5). The server still refused any new report read; only data already on the phone stayed
+on screen.
+
+### Actor → action → consequence closed
+A workspace admin revokes `report.view` from a Venue Manager → the phone's next refresh (resume, realtime, pull) reads
+the new capabilities → every screen opened over a tab and any dialog closes, the report totals are dropped, and the
+Reports/History lists stay hidden (already gated by `allows('report.view')`). The schedule lists, still allowed, are
+re-read as normal.
+
+### Mechanism
+- `VenueManagerProvider._refresh`: if any capability that was `true` before is not `true` in the new answer, it counts as
+  a permission loss (`permissionLosses++`), the same counter the BUG-022 403 path uses. The shell's existing
+  `_closeScreensOnPermissionLoss` listener closes every tab's pushed screens and root dialogs, and screens that wait on
+  that counter (Send Shift, Sent Shifts, Shift report) stop as they do after a 403.
+- When `report.view` is not held, `currentReportCount`/`historyReportCount` are reset to null on every refresh.
+- A first load (no capabilities yet), the same capabilities, or a gained capability closes nothing.
+
+### Residual risks
+- The phone learns of a revocation only on its next refresh; until then a screen already open shows what it read under
+  the old permission. The server refuses every new read straight away.
+- Losing an unrelated capability (e.g. `offer.send`) also closes the screens opened over a tab. Fail-closed by choice:
+  capability changes are rare, and the tab pages stay open.
+
+### Tests
+- `packages/rab-mobile/test/bug027_vm_capability_loss_test.dart`: a 200 refresh with `report.view` false counts as a
+  loss and drops the report totals (fails on main); any lost capability counts (fails on main); same or gained
+  capabilities close nothing; an open report and its rows close (fails on main); a dialog over it closes (fails on main);
+  a refresh with the same capabilities keeps it open.
+- The existing Venue Manager suites (27 files, 483 tests including `bug022_vm_403_clears_test.dart`) still pass.

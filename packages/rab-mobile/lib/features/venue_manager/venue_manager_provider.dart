@@ -344,9 +344,10 @@ class VenueManagerProvider extends ChangeNotifier {
   /// list — sensitive records are never kept after the scope changed.
   bool refreshFailed = false;
 
-  /// How many times [permissionLost] cleared the lists: the shell closes
-  /// every screen opened over a tab when it changes, so no screen keeps its
-  /// own copy of what was read before the refusal.
+  /// How many times [permissionLost] cleared the lists, or a refresh found
+  /// a capability held before now gone (BUG-027): the shell closes every
+  /// screen opened over a tab when it changes, so no screen keeps its own
+  /// copy of what was read before the refusal.
   int permissionLosses = 0;
 
   void _backgroundFailure(Object e) {
@@ -600,7 +601,17 @@ class VenueManagerProvider extends ChangeNotifier {
         if (view != 'all') all('/shifts/sent?view=$view', background: bg),
       ]);
       if (_disposed || generation != _generation) return;
+      // BUG-027: a revocation can show up only here (200, the flag now
+      // false) with no read refused. Losing any capability held before
+      // counts as a permission loss: the shell closes every screen opened
+      // over a tab (each holds its own copy of what it read) and screens
+      // waiting on [permissionLosses] stop. The lists below are re-read
+      // under the new capabilities; nothing outside them is kept.
+      final lostCapability = capabilities.entries.any(
+        (c) => c.value == true && caps[c.key] != true,
+      );
       capabilities = caps;
+      if (lostCapability) permissionLosses++;
       venues = results[1].where((v) => !isArchivedVenue(v)).toList();
       jobRoles = results[2];
       final venueNames = {
@@ -679,6 +690,10 @@ class VenueManagerProvider extends ChangeNotifier {
           currentReportCount = null;
           historyReportCount = null;
         }
+      } else {
+        // BUG-027: no report totals kept from before report.view was lost.
+        currentReportCount = null;
+        historyReportCount = null;
       }
       if (_disposed || generation != _generation) return;
       error = null;
