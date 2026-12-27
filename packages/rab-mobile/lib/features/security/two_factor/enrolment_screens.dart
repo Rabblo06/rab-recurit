@@ -1,9 +1,10 @@
 import 'package:flutter/material.dart';
 
-import '../security_platform.dart';
+import '../../../core/auth/enrolment_material.dart';
+import '../../../core/services/security_platform.dart';
+import '../../../core/widgets/recovery_code_grid.dart';
 import '../security_tokens.dart';
 import '../widgets/otp_code_field.dart';
-import '../widgets/recovery_code_grid.dart';
 import '../widgets/security_icon.dart';
 import '../widgets/security_kit.dart';
 import 'two_factor_api.dart';

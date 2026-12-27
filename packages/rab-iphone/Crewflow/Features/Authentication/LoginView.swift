@@ -144,7 +144,7 @@ struct LoginView: View {
                 case .updateRequired(let notice):
                     password = ""
                     updateRequired = notice
-                case .enrolmentRequired(let message):
+                case .unsupportedChallenge(let message):
                     password = ""
                     self.error = message
                 case .superseded:
