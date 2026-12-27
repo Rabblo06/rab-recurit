@@ -18,7 +18,7 @@
  * (attendance rule)". So §97 C.2 (a purge of resolved flags) is NOT built, and no purge path deletes a no_show row: this
  * function is the only core function that deletes from core.worker_event, and crewflow_app has no DELETE on it (pinned by
  * worker-event-no-show-retention.integration.spec.ts). The comment inside the body below is the comment-only correction of
- * SQL-REVIEW §120 B (H104, plan-docs/retention-SQL-DRAFT.md R-1; owner 2026-12-27 18:30): the approved §97 C.1 comment named
+ * SQL-REVIEW §120 B (H104, plan-docs/retention-SQL-DRAFT.md R-1; owner H104 B yes, 2026-12-27 22:40 UTC): the approved §97 C.1 comment named
  * the C.2 function, which is never built. The logic is the approved C.1 text byte-for-byte.
  */
 
