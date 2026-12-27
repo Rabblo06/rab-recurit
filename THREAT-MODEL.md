@@ -16295,3 +16295,76 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
     success row or cookie, and one audit row.
   - `lane-d-mobile-mfa.integration.spec.ts`: an enforced manager's mobile enrol challenge now needs the token, and a
     build without it gets `CLIENT_UPDATE_REQUIRED` and no session.
+
+## 2026-12-27 — BUG-015 follow-ups (H110): pay-rate, shift-record and worker_event rows → organisation are ON DELETE RESTRICT (owner H110 = the recommendation, 22:40 UTC; branch fix/bug-015-h110; core migrations PayRateOrganisationRestrict1786724760000 (F1), ShiftRecordOrganisationRestrict1786724770000 (F2), WorkerEventOrganisationRestrict1786724780000 (F3); SQL as SQL-REVIEW §123 F.1, verbatim, these lists only)
+
+### Before
+Eleven more `core` tables referenced `core.organisation(id)` with `ON DELETE CASCADE`:
+- F1, the 6-year pay records: `staff_role_rate`, `venue_role_rate`, `shift_resolved_rate`;
+- F2, what the 6-year records depend on: `shift`, `shift_assignment`, `shift_report`, `staff_profile`, `stored_file`,
+  `shift_staff_review`, `report_export`;
+- F3: `worker_event` (no-show flags are attendance records: owner 27 Dec, kept 6 years, never auto-deleted).
+
+An organisation delete only failed by accident (the `audit_log` and `report_export_file` privilege walls). A later grant
+or owner change would have erased them silently. This is BUG-015's R2, which #549 left as a follow-up.
+
+### Actor → action → consequence closed
+Anyone able to delete a `core.organisation` row (a future offboarding job, a maintenance script, an operator as
+superuser) deletes an organisation that has a row in any of these tables. The delete is now refused by that table's
+foreign key itself (23503; PostgreSQL 18 reports `restrict_violation` 23001), and every row stays, whatever the grants.
+
+### Mechanism
+- Three new migrations (one per section, owner F-Q4), no existing one edited. Each has the #452 / #549 shape:
+  - per table, in its own short transaction with `SET LOCAL lock_timeout = '10s'`, the same-named constraint is dropped
+    and re-added `ON DELETE RESTRICT NOT VALID` in one ALTER, then `VALIDATE CONSTRAINT` runs separately;
+  - `transaction = false`, listed in `NON_TRANSACTIONAL_MIGRATIONS` (release-floor spec: seventeen);
+  - re-runnable, skips an absent table, post-checks action, validation and shape, refuses without crewflow authority
+    before any DDL;
+  - down() restores `ON DELETE CASCADE` the same way.
+- The module constants are (table, constraint) pairs, because `report_export_organisation_fkey` does not follow the
+  `<table>_organisation_id_fkey` pattern.
+- **`report_export_file` is NOT changed** (§123 F.3, owner: the recommendation). It stays CASCADE, so its grant wall
+  still refuses every organisation delete (42501), rows or not. It holds a 24-hour CSV, not a 6-year record, and its
+  parent `report_export` is RESTRICT now.
+- `staff_document`, `staff_document_requirement` and `staff_time_off` are not included (§123 F.5, owner: not now).
+- No table, column, RLS, FORCE, policy, grant, owner, function or trigger change. The posture goldens hold no core
+  foreign key and are unchanged: a PG16 build of this branch matches the golden.
+
+### Residual risks (flagged, not decided here)
+- **R1:** as before, no organisation can be hard-deleted at all with today's grants (42501 first). After F3, any
+  `worker_event` row also blocks the delete, so a future offboarding procedure must clear the outbox first. That needs an
+  owner decision on retention.
+- **R2 (§123 F.4):** RESTRICT covers an **organisation** hard delete only. The other CASCADE paths into these rows stay
+  unchanged:
+  - `manager_workspace` → `staff_role_rate` / `shift_resolved_rate`;
+  - `job_role` / `venue` → `venue_role_rate`;
+  - `shift` → `shift_assignment` / `shift_report` / `shift_staff_review`;
+  - `staff_profile` → `shift_assignment`;
+  - `user` → `staff_profile`;
+  - `report_export` → `report_export_file`.
+
+  `crewflow_app` has DELETE (RLS-bound) on several of those parents. Whether the app ever hard-deletes them is a separate
+  question, not answered or changed here.
+- **R3:** each swap takes ACCESS EXCLUSIVE on `core.organisation` and on the child table for milliseconds. `worker_event`
+  is the Worker's hot table, so run F3 in a quiet window. A swap that cannot get its lock in 10 s fails the migration,
+  which can then be re-run.
+- **Workspace copies:** not touched (they have no organisation foreign key at all).
+
+### Tests
+`rab-server/src/__tests__/integration/bug-015-h110-organisation-restrict.integration.spec.ts`:
+- the 11 deployed keys are the validated RESTRICT keys (3 + 7 + 1) with the same names, column and key;
+- report_export_file is still the validated CASCADE key, and its wall still refuses an empty organisation delete (42501);
+- per table, with the walls lifted inside a rolled-back transaction, the delete fails on that table's own constraint and
+  the row stays;
+- under down()'s CASCADE the same delete erases a row of every table (the regression);
+- with the deployed privileges unchanged, the delete is still refused and every row remains;
+- an organisation with no such rows still deletes (control);
+- the runtime login with no tenant context reads zero rows of all 11 (RLS unchanged);
+- per migration:
+  - up() on the deployed state sends no ALTER;
+  - down()/up() send exactly the §123 F.1 statements, in order;
+  - an interrupted run resumes with VALIDATE only;
+  - an absent table is skipped;
+  - it refuses without authority.
+
+`release-floor.spec.ts` counts seventeen non-transactional migrations.
