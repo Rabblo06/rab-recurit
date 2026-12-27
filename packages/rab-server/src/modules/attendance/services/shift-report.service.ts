@@ -120,6 +120,11 @@ export interface ShiftReportDetail {
   finalisable: boolean;
   /** Seats whose attendance review is still outstanding. */
   reviewsRemaining: number;
+  /**
+   * Phase B M6 (§98 B, H40): at least one seat and every seat's attendance reviewed (`staff.length > 0 &&
+   * reviewsRemaining === 0`): the same rule as the list's `allStaffReviewed`, so the two can be tested equal.
+   */
+  allStaffReviewed: boolean;
   originalFileId: string | null;
   signedFileId: string | null;
   finalisedByName: string | null;
@@ -167,6 +172,14 @@ export interface ShiftReportSummary {
   staffCount: number;
   clockedOut: number;
   noShows: number;
+  /**
+   * Phase B M6 (SQL-REVIEW §98 B1, owner-approved as H40): at least one confirmed / completed / no-show seat, and every
+   * one of them has its attendance review ("Approved means all staff attendance reviewed", owner 2026-11-30). `false` for
+   * a report with no seats. From the counts the list statement already computes (`staff_count`, `unreviewed`); no SQL change.
+   */
+  allStaffReviewed: boolean;
+  /** Seats whose attendance review is still outstanding (a count only, never who). */
+  reviewsRemaining: number;
   reportStatus: 'pending' | 'ready' | 'finalised';
   lifecycle: ReportLifecycle;
 }
@@ -337,6 +350,7 @@ export class ShiftReportService {
       clockOutByName: r.clockOutByName ?? null, clockOutReason: r.clockOutReason ?? null }) as ShiftReportStaffRow);
     const finaliser = report?.finalisedBy ? (await manager.query('SELECT first_name || \' \' || last_name AS name FROM core."user" WHERE id=$1', [report.finalisedBy]))[0] : null;
     const reportStatus = (report?.status as ShiftReportDetail['reportStatus']) ?? 'pending';
+    const reviewsRemaining = staff.filter((r) => !r.attendanceReviewed).length;
     const dbNow = loaded?.dbNow ?? new Date((await manager.query('SELECT now() AS db_now'))[0].db_now);
     const delivery = await this.deliveryCounts(manager, report?.finalFileId ?? null);
     const files = await this.fileRefs(manager, [report?.preShiftFileId ?? null, report?.finalFileId ?? null]);
@@ -346,14 +360,15 @@ export class ShiftReportService {
       staffCount: staff.length,
       openAttendance: staff.filter((r) => r.attendanceStatus === 'clocked_in' || r.attendanceStatus === 'on_break').length,
       unresolved: staff.filter((r) => r.assignmentStatus !== 'no_show' && !r.clockOutAt).length,
-      unreviewed: staff.filter((r) => !r.attendanceReviewed).length,
+      unreviewed: reviewsRemaining,
       anyClockIn: staff.some((r) => r.attendanceId !== null),
       reportStatus, finalQueuedAt: report?.finalPdfSentAt ?? null, delivery,
     });
     return { shiftId, venueName: summary.venue_name, roleName: summary.role_name, startsAt: new Date(summary.starts_at).toISOString(), endsAt: new Date(summary.ends_at).toISOString(),
       reportStatus, finalisedAt: report?.finalisedAt?.toISOString() ?? null, finalisedBy: report?.finalisedBy ?? null,
       finalisedByName: finaliser?.name ?? null, originalFileId: report?.originalFileId ?? null, signedFileId: report?.finalFileId ?? null, ready: isReportReady(staff), staff,
-      finalisable: reportStatus !== 'finalised' && isReportFinalisable(staff), reviewsRemaining: staff.filter((r) => !r.attendanceReviewed).length,
+      finalisable: reportStatus !== 'finalised' && isReportFinalisable(staff), reviewsRemaining,
+      allStaffReviewed: staff.length > 0 && reviewsRemaining === 0,
       lifecycle, serverNow: dbNow.toISOString(), qrWindow: this.qrWindow(new Date(summary.starts_at), new Date(summary.ends_at), dbNow),
       actions: reportActions({
         now: dbNow, startsAt: new Date(summary.starts_at), shiftStatus: shift.status,
@@ -705,7 +720,9 @@ function toSummary(r: Record<string, any>, now: Date): ShiftReportSummary {
     shiftId: r.shift_id, venueName: r.venue_name, roleName: r.role_name,
     startsAt: new Date(r.starts_at).toISOString(), endsAt: new Date(r.ends_at).toISOString(), shiftStatus: r.shift_status,
     requiredCount: Number(r.required_count), filledCount: Number(r.filled_count), staffCount: Number(r.staff_count),
-    clockedOut: Number(r.clocked_out), noShows: Number(r.no_shows), reportStatus,
+    clockedOut: Number(r.clocked_out), noShows: Number(r.no_shows),
+    allStaffReviewed: Number(r.staff_count) > 0 && Number(r.unreviewed) === 0, reviewsRemaining: Number(r.unreviewed),
+    reportStatus,
     lifecycle: reportLifecycle({
       now, shiftStatus: r.shift_status, startsAt: new Date(r.starts_at), endsAt: new Date(r.ends_at), staffCount: Number(r.staff_count),
       openAttendance: Number(r.open_attendance), unresolved: Number(r.unresolved), unreviewed: Number(r.unreviewed), anyClockIn: Number(r.any_attendance) > 0,

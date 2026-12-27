@@ -1,8 +1,9 @@
 import 'reflect-metadata';
-import { ShiftStatus } from '@rab/shared';
-import { INestApplication } from '@nestjs/common';
+import { PermissionFlag, ShiftStatus } from '@rab/shared';
+import { ForbiddenException, INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { randomUUID } from 'node:crypto';
+import request from 'supertest';
 import { DataSource, EntityManager } from 'typeorm';
 
 import { AppModule } from '../../app.module';
@@ -11,7 +12,7 @@ import { businessTables } from '../../engine/core-modules/tenant/business-tables
 import { AuthContext } from '../../engine/core-modules/tenant/auth-context.interface';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
 import { REPORT_IN_HISTORY_SQL, REPORT_NEEDS_ATTENTION_SQL } from '../../modules/attendance/services/report-lifecycle';
-import { REPORT_PAGE_SQL } from '../../modules/attendance/services/shift-report.service';
+import { REPORT_PAGE_SQL, ShiftReportService, ShiftReportSummary } from '../../modules/attendance/services/shift-report.service';
 import { Venue } from '../../modules/venue/entities/venue.entity';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
@@ -94,6 +95,13 @@ describeIfDb('shift-report list: page-first statement returns exactly what the o
   let managerB: TestIdentity;
   let deliveredShift: string;
   let otherCreatorShift: string;
+  let runtime: DataSource;
+  let ws: string;
+  /** M6 fixture handles: no seats; one reviewed + one provisional (unreviewed) no-show; every seat reviewed; venue B. */
+  let noSeatsShift: string;
+  let unreviewedNoShowShift: string;
+  let allReviewedShift: string;
+  let venueBShifts: string[];
   const sql = <T = Record<string, unknown>>(text: string, params: unknown[] = []) => admin.query(text, params) as Promise<T[]>;
 
   beforeAll(async () => {
@@ -101,6 +109,7 @@ describeIfDb('shift-report list: page-first statement returns exactly what the o
     app = applyGlobalValidationPipe(moduleRef.createNestApplication());
     await app.init();
     tenantContext = moduleRef.get(TenantContextService);
+    runtime = moduleRef.get(DataSource);
     admin = createAdminDataSource();
     await admin.initialize();
     factory = new TestIdentityFactory({ app, dataSource: moduleRef.get(DataSource), adminDataSource: admin, tenantContext, passwordHashing: moduleRef.get(PasswordHashingService) });
@@ -108,7 +117,7 @@ describeIfDb('shift-report list: page-first statement returns exactly what the o
     const org = await factory.createOrganisation('srleq');
     orgId = org.id;
     manager = await factory.createInternalManager(org, { permissions: 'production' });
-    const ws = manager.workspaceId!;
+    ws = manager.workspaceId!;
     const mctx = { organisationId: orgId, workspaceId: ws, userId: manager.userId, role: '' };
     const venue = (name: string) => tenantContext.runInTenantContext(mctx, (m) => m.save(Venue, { organisationId: orgId, name, workspaceId: ws, createdBy: manager.userId }));
     venueA = (await venue(`SRL A ${randomUUID().slice(0, 6)}`)).id;
@@ -178,20 +187,21 @@ describeIfDb('shift-report list: page-first statement returns exactly what the o
     };
 
     await seed(5, venueA, ShiftStatus.CONFIRMED, [{ staff: s1, status: 'confirmed' }]);
-    await seed(0.5, venueB, ShiftStatus.IN_PROGRESS, [{ staff: s2, status: 'confirmed' }, { staff: s1, status: 'no_show' }]);
-    await seed(-4.5, venueA, ShiftStatus.COMPLETED, [{ staff: s1, status: 'completed', attendance: true, reviewed: true }, { staff: s2, status: 'no_show' }]);
-    await seed(-6.5, venueB, ShiftStatus.COMPLETED, [{ staff: s2, status: 'completed', attendance: true }]);
+    venueBShifts = [];
+    venueBShifts.push((await seed(0.5, venueB, ShiftStatus.IN_PROGRESS, [{ staff: s2, status: 'confirmed' }, { staff: s1, status: 'no_show' }])).shiftId);
+    unreviewedNoShowShift = (await seed(-4.5, venueA, ShiftStatus.COMPLETED, [{ staff: s1, status: 'completed', attendance: true, reviewed: true }, { staff: s2, status: 'no_show' }])).shiftId;
+    venueBShifts.push((await seed(-6.5, venueB, ShiftStatus.COMPLETED, [{ staff: s2, status: 'completed', attendance: true }])).shiftId);
     const delivered = await seed(-30, venueA, ShiftStatus.COMPLETED, [{ staff: s1, status: 'completed', attendance: true, reviewed: true }, { staff: s2, status: 'no_show' }], { finalised: true, outbox: [{ status: 'SENT', sentAgoH: 20 }, { status: 'CANCELLED' }] });
     deliveredShift = delivered.shiftId;
-    await seed(-33, venueB, ShiftStatus.COMPLETED, [{ staff: s2, status: 'completed', attendance: true, reviewed: true }], { finalised: true, outbox: [{ status: 'SENT', sentAgoH: 2 }] });
-    await seed(-36, venueA, ShiftStatus.COMPLETED, [], { finalised: true, outbox: [{ status: 'FAILED' }] });
+    venueBShifts.push((await seed(-33, venueB, ShiftStatus.COMPLETED, [{ staff: s2, status: 'completed', attendance: true, reviewed: true }], { finalised: true, outbox: [{ status: 'SENT', sentAgoH: 2 }] })).shiftId);
+    noSeatsShift = (await seed(-36, venueA, ShiftStatus.COMPLETED, [], { finalised: true, outbox: [{ status: 'FAILED' }] })).shiftId;
     await seed(-39, venueB, ShiftStatus.COMPLETED, [{ staff: s1, status: 'completed', attendance: true }], { finalised: true, outbox: [{ status: 'PENDING' }] });
     await seed(-42, venueA, ShiftStatus.CANCELLED, []);
     await seed(10, venueA, ShiftStatus.DRAFT, []);
     await seed(-45, venueA, ShiftStatus.COMPLETED, [{ staff: s2, status: 'completed' }], { finalised: true, outbox: [] });
     await seed(-48, venueA, ShiftStatus.COMPLETED, [{ staff: s1, status: 'completed', attendance: true, reviewed: true }], { finalised: false, outbox: null });
     await seed(20, venueB, ShiftStatus.OPEN, []);
-    await seed(-51, venueA, ShiftStatus.COMPLETED, [{ staff: s2, status: 'completed', attendance: true, reviewed: true }], { finalised: true, outbox: [{ status: 'SENT', sentAgoH: 4.5 }] });
+    allReviewedShift = (await seed(-51, venueA, ShiftStatus.COMPLETED, [{ staff: s2, status: 'completed', attendance: true, reviewed: true }], { finalised: true, outbox: [{ status: 'SENT', sentAgoH: 4.5 }] })).shiftId;
     // Abuse-case fixtures. A shift at venue A that another user of the workspace created: outside the Manager's own scope,
     // inside the Venue Manager's.
     otherCreatorShift = (await seed(-54, venueA, ShiftStatus.COMPLETED, [{ staff: s1, status: 'completed', attendance: true, reviewed: true }], undefined, venueManager.userId)).shiftId;
@@ -291,5 +301,107 @@ describeIfDb('shift-report list: page-first statement returns exactly what the o
     expect(sum('clocked_out')).toBeGreaterThan(0);
     expect(sum('unreviewed')).toBeGreaterThan(0);
     expect(sum('d_sent')).toBeGreaterThan(0);
+  });
+
+  // ---------------------------------------------------------------------------------------------------------------------
+  // Phase B M6 (SQL-REVIEW §98 B1, owner-approved as H40): `allStaffReviewed` and `reviewsRemaining` on every list row,
+  // from the counts REPORT_PAGE_SQL already returns (no SQL change), and `allStaffReviewed` on the single report.
+
+  const listAll = async (who: TestIdentity, bucket: 'current' | 'history'): Promise<ShiftReportSummary[]> => {
+    const out: ShiftReportSummary[] = [];
+    for (let page = 1; page <= 20; page += 1) {
+      const res = await app.get(ShiftReportService).listReports(ctxOf(who), { bucket, page, limit: 50 } as never);
+      out.push(...res.data);
+      if (out.length >= res.total || res.data.length === 0) break;
+    }
+    return out;
+  };
+
+  it('M6: allStaffReviewed is true only with at least one seat and every seat reviewed; reviewsRemaining counts the rest', async () => {
+    const rows = [...(await listAll(manager, 'current')), ...(await listAll(manager, 'history'))];
+    const byId = new Map(rows.map((r) => [r.shiftId, r]));
+    // No seats → false (what the phone shows today), nothing remaining.
+    expect(byId.get(noSeatsShift)).toMatchObject({ staffCount: 0, allStaffReviewed: false, reviewsRemaining: 0 });
+    // One reviewed seat and one provisional no-show still unreviewed → false, one remaining.
+    expect(byId.get(unreviewedNoShowShift)).toMatchObject({ staffCount: 2, allStaffReviewed: false, reviewsRemaining: 1 });
+    // Every seat reviewed → true.
+    expect(byId.get(allReviewedShift)).toMatchObject({ staffCount: 1, allStaffReviewed: true, reviewsRemaining: 0 });
+    for (const r of rows) {
+      expect(r.allStaffReviewed).toBe(r.staffCount > 0 && r.reviewsRemaining === 0);
+      expect(r.reviewsRemaining).toBeGreaterThanOrEqual(0);
+      expect(r.reviewsRemaining).toBeLessThanOrEqual(r.staffCount);
+    }
+  });
+
+  it('M6: a cleared review (as a correction does) turns allStaffReviewed back to false', async () => {
+    const seatTable = businessTable(ws, 'shift_assignment');
+    const [seat] = await sql<{ id: string; at: Date; by: string }>(
+      `SELECT id, attendance_reviewed_at AS at, attendance_reviewed_by AS by FROM ${seatTable} WHERE shift_id = $1`, [allReviewedShift]);
+    try {
+      // The same UPDATE the correction path runs (attendance.service.ts: a correction clears the seat's review).
+      await sql(`UPDATE ${seatTable} SET attendance_reviewed_at = NULL, attendance_reviewed_by = NULL WHERE id = $1`, [seat!.id]);
+      const row = (await listAll(manager, 'history')).find((r) => r.shiftId === allReviewedShift);
+      expect(row).toMatchObject({ allStaffReviewed: false, reviewsRemaining: 1 });
+      const detail = await app.get(ShiftReportService).getReport(ctxOf(manager), allReviewedShift);
+      expect(detail).toMatchObject({ allStaffReviewed: false, reviewsRemaining: 1 });
+    } finally {
+      await sql(`UPDATE ${seatTable} SET attendance_reviewed_at = $2, attendance_reviewed_by = $3 WHERE id = $1`, [seat!.id, seat!.at, seat!.by]);
+    }
+  });
+
+  it.each(cases)('M6 equivalence, %s, %s bucket: every list row\'s allStaffReviewed / reviewsRemaining equal the single report\'s', async (who, bucket) => {
+    const identity = who === 'manager' ? manager : venueManager;
+    const rows = await listAll(identity, bucket);
+    expect(rows.length).toBeGreaterThan(0);
+    const service = app.get(ShiftReportService);
+    for (const r of rows) {
+      const detail = await service.getReport(ctxOf(identity), r.shiftId);
+      expect({ shiftId: r.shiftId, allStaffReviewed: detail.allStaffReviewed, reviewsRemaining: detail.reviewsRemaining })
+        .toEqual({ shiftId: r.shiftId, allStaffReviewed: r.allStaffReviewed, reviewsRemaining: r.reviewsRemaining });
+    }
+    // Not vacuous: both values of the flag occur in the scope across the two buckets.
+    const both = [...(await listAll(identity, 'current')), ...(await listAll(identity, 'history'))];
+    expect(new Set(both.map((r) => r.allStaffReviewed))).toEqual(new Set([true, false]));
+  });
+
+  it('M6 denial: a Venue Manager of venue A never gets venue B\'s rows; another organisation gets none of org A\'s', async () => {
+    const vmRows = [...(await listAll(venueManager, 'current')), ...(await listAll(venueManager, 'history'))];
+    for (const id of venueBShifts) expect(vmRows.map((r) => r.shiftId)).not.toContain(id);
+    const token = await factory.login(venueManager);
+    for (const bucket of ['current', 'history']) {
+      const res = await request(app.getHttpServer()).get(`/rest/v1/attendance/report/shifts?bucket=${bucket}&limit=200`).set('Authorization', `Bearer ${token}`);
+      expect(res.status).toBe(200);
+      for (const id of venueBShifts) expect(res.body.data.map((r: { shiftId: string }) => r.shiftId)).not.toContain(id);
+    }
+    const other = [...(await listAll(managerB, 'current')), ...(await listAll(managerB, 'history'))];
+    expect(other).toEqual([]);
+  });
+
+  it('M6 denial: without report.view → 403 at the route guard AND at the service called directly', async () => {
+    const orgC = await factory.createOrganisation('srleqc');
+    const ownerC = await factory.createInternalManager(orgC, { permissions: 'production' });
+    const venueC = await tenantContext.runInTenantContext(
+      { organisationId: orgC.id, workspaceId: ownerC.workspaceId, userId: ownerC.userId, role: '' },
+      (m) => m.save(Venue, { organisationId: orgC.id, name: 'SRL C', workspaceId: ownerC.workspaceId!, createdBy: ownerC.userId }),
+    );
+    const vmNoReports = await factory.createVenueManager(orgC, { owner: ownerC, venueIds: [venueC.id], permissions: [PermissionFlag.SCHEDULE_VIEW, PermissionFlag.VENUE_VIEW] });
+    const token = await factory.login(vmNoReports);
+    expect((await request(app.getHttpServer()).get('/rest/v1/attendance/report/shifts?bucket=history').set('Authorization', `Bearer ${token}`)).status).toBe(403);
+    await expect(app.get(ShiftReportService).listReports(ctxOf(vmNoReports), { bucket: 'history' } as never)).rejects.toBeInstanceOf(ForbiddenException);
+  });
+
+  it('M6: the summary carries counts only, never a staff id or name (key set pinned)', async () => {
+    const [row] = await listAll(manager, 'history');
+    expect(Object.keys(row!).sort()).toEqual([
+      'allStaffReviewed', 'clockedOut', 'endsAt', 'filledCount', 'lifecycle', 'noShows', 'reportStatus', 'requiredCount', 'reviewsRemaining',
+      'roleName', 'shiftId', 'shiftStatus', 'staffCount', 'startsAt', 'venueName',
+    ]);
+    expect(JSON.stringify(row)).not.toMatch(/staffProfileId|staffName|firstName|lastName/);
+  });
+
+  it('M6: no tenant context bound → zero seat and shift rows on the runtime login', async () => {
+    expect((await sql(`SELECT id FROM ${businessTable(ws, 'shift_assignment')}`)).length).toBeGreaterThan(0);
+    expect(await runtime.query(`SELECT id FROM ${businessTable(ws, 'shift_assignment')}`)).toEqual([]);
+    expect(await runtime.query(`SELECT id FROM ${businessTable(ws, 'shift')}`)).toEqual([]);
   });
 });
