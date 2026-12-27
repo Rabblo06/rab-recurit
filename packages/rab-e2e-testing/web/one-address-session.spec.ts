@@ -55,10 +55,7 @@ async function stepShown(control: Locator): Promise<void> {
 
 async function passwordStep(page: Page, email: string, password: string, opts: { onLoginPage?: boolean } = {}): Promise<void> {
   // `onLoginPage`: the app's own full load of /login has already landed (signOutToLoginPage); a second goto would race it.
-  if (!opts.onLoginPage) {
-    await paceSignedOutPageLoad();
-    await page.goto('/login');
-  }
+  if (!opts.onLoginPage) await loadSignInPage(page);
   const start = page.getByRole('button', { name: 'Continue with email' });
   await stepShown(start);
   await start.click();
@@ -177,6 +174,31 @@ async function fullLoad(page: Page): Promise<void> {
 
 async function expectFreshDocument(page: Page): Promise<void> {
   expect(await page.evaluate((marker) => (window as unknown as Record<string, unknown>)[marker], FRESH_MARKER)).toBeUndefined();
+}
+
+/**
+ * BUG-041: the sign-in screen as a NEW document. Right after a sign-out the app's own redirect to /login
+ * (api.ts clearSessionAndRedirect) can still be in flight, and it then abandons this goto ("interrupted by another
+ * navigation to /login": CI run 52099151890 attempt 1, 62b8cdea6, single-webkit). Same retry as `fullLoad`: the page is
+ * marked first, an abandoned attempt waits (bounded) for the navigation that won, and the next attempt loads /login again.
+ * Afterwards the marker must be gone, so a goto that never loaded a new document still fails.
+ */
+async function loadSignInPage(page: Page): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    await paceSignedOutPageLoad();
+    try {
+      await page.evaluate((marker) => {
+        (window as unknown as Record<string, unknown>)[marker] = true;
+      }, FRESH_MARKER);
+      await page.goto('/login');
+      break;
+    } catch (error) {
+      if (attempt >= 3 || !isAbandonedNavigation(page, error)) throw error;
+      await page.waitForEvent('load', { timeout: SUPERSEDING_LOAD_MS }).catch(() => undefined);
+    }
+  }
+  await expect(page).toHaveURL('/login');
+  await expectFreshDocument(page);
 }
 
 /** A signed-in full page load: still signed in afterwards. */
