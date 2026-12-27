@@ -268,6 +268,34 @@ export interface WorkspaceRunOptions {
   expectedFingerprint?: (level: number, major: FingerprintMajor) => string | undefined;
   /** Test seam (integration specs only, never from env): runs before each workspace's iteration. */
   onBeforeWorkspace?: (workspaceId: string) => Promise<void>;
+  /**
+   * H83 (the phased start's version filter, upgrade-runner.ts betweenPhases): run only the workspace commands of versions up
+   * to and including this one (the registry is cut at it, workspaceRegistryThrough), so the target structure level is the
+   * level that version reaches (27 for 0.7.0), not the code's. Undefined = every version up to the code (unchanged).
+   */
+  throughVersion?: string;
+  /** H83: never lift a block in this pass (the code's own pass, after the remaining migrations, lifts it). */
+  keepBlocks?: boolean;
+  /**
+   * H83 (fail closed): the structure level the code actually serves at (the full registry's level, above throughVersion's).
+   * A workspace whose step FAILED in this pass and that is below it is blocked, even when its structure matches the cut
+   * registry's level (D2's data-step rule alone would leave it routable: it is below what this code serves).
+   */
+  blockFailedBelow?: number;
+}
+
+/**
+ * H83, pure: the workspace registry cut at `version`: only the bundles of minor releases at or below it (`M-m` keys whose
+ * `M.m.0` <= version). A key that is not `M-m` refuses (the registry keys are checked elsewhere too).
+ */
+export function workspaceRegistryThrough(registry: WorkspaceRegistry, version: string): WorkspaceRegistry {
+  const out: Record<string, readonly WorkspaceUpgradeCommand[]> = {};
+  for (const [key, list] of Object.entries(registry)) {
+    const m = /^(0|[1-9][0-9]{0,3})-(0|[1-9][0-9]{0,3})$/.exec(key);
+    if (!m) throw new Error(`workspace registry key ${JSON.stringify(key)} is not <major>-<minor>`);
+    if (compareVersions(`${m[1]}.${m[2]}.0`, version) <= 0) out[key] = list;
+  }
+  return Object.freeze(out);
 }
 
 export interface ReadyWorkspaceScan {
@@ -388,13 +416,23 @@ export class WorkspaceCommandRunner {
   private major: FingerprintMajor | null = null;
   /** Review P1: the structure level this code needs (20 + the structural commands it knows). */
   private get codeLevel(): number {
-    return codeWorkspaceStructureLevel(this.options.workspaceRegistry);
+    return codeWorkspaceStructureLevel(this.workspaceRegistry);
   }
   private baselineSearchPath: string | null = null;
   /** N4: the session-level advisory locks held when the run started (the migration lock); anything else after a step leaked. */
   private baselineAdvisory = '';
 
-  constructor(private readonly options: WorkspaceRunOptions) {}
+  /**
+   * The workspace commands this run knows: the given registry (undefined = the defaults of the helpers it is passed to), or
+   * (H83 throughVersion) that registry cut at the version, which then must be given explicitly (the upgrade runner always
+   * passes its own; importing the registry here would close an import cycle through the 0-7 cutover command).
+   */
+  private readonly workspaceRegistry: WorkspaceRegistry | undefined;
+
+  constructor(private readonly options: WorkspaceRunOptions) {
+    if (options.throughVersion !== undefined && !options.workspaceRegistry) throw new Error('workspace runner: throughVersion needs an explicit workspace registry');
+    this.workspaceRegistry = options.throughVersion === undefined ? options.workspaceRegistry : workspaceRegistryThrough(options.workspaceRegistry!, options.throughVersion);
+  }
 
   private get lockTimeout(): number {
     return Math.max(100, Math.min(this.options.lockTimeoutMs ?? 5_000, 60_000));
@@ -402,7 +440,8 @@ export class WorkspaceCommandRunner {
 
   /** Runs every workspace; never throws for one workspace's failure (reported). Throws only for a run-level fault. */
   async run(session: UpgradeSession): Promise<WorkspaceRunReport> {
-    const { codeVersion, versions, log, registry, workspaceRegistry, force } = this.options;
+    const { codeVersion, versions, log, registry, force } = this.options;
+    const workspaceRegistry = this.workspaceRegistry;
     // N1: the M1 write counters (layer 4b) read zero when statistics are off, so the check would pass silently. Refuse.
     const [tc] = (await session.query(TRACK_COUNTS_SQL)) as Array<{ track_counts: string }>;
     if (tc?.track_counts !== 'on') {
@@ -457,6 +496,9 @@ export class WorkspaceCommandRunner {
       if (outcome.status === 'failed' && !report.failures.includes(outcome)) report.failures.push(outcome);
       // Review P1: a READY workspace still below this code's structure level (a data step failed before a pending structural
       // step, or any other reason the structural steps did not all complete) is never served by this code: blocked.
+      if (!outcome.needsBlock && outcome.status === 'failed' && this.options.blockFailedBelow !== undefined && ws.moduleVersion < this.options.blockFailedBelow) {
+        outcome.needsBlock = true;
+      }
       if (!outcome.needsBlock && outcome.status !== 'ahead' && outcome.status !== 'refused' && ws.moduleVersion < this.codeLevel) {
         outcome.needsBlock = true;
         if (outcome.status !== 'failed') Object.assign(outcome, { status: 'refused', step: outcome.step ?? `${codeVersion}_WorkspaceStructure`, errorClass: 'STRUCTURE_BEHIND' });
@@ -468,7 +510,7 @@ export class WorkspaceCommandRunner {
         outcome.blocked = true;
         if (!ws.blocked) report.blockChanged = true;
         log(`workspace ${ws.workspaceId} BLOCKED (${outcome.errorClass}): its requests get 503 and its Worker jobs pause until the step succeeds`);
-      } else if (ws.blocked && outcome.status !== 'refused') {
+      } else if (ws.blocked && outcome.status !== 'refused' && !this.options.keepBlocks) {
         outcome.blocked = !(await this.unblock(session, ws));
         if (!outcome.blocked) {
           report.blockChanged = true;
@@ -476,7 +518,7 @@ export class WorkspaceCommandRunner {
         }
       }
       delete outcome.needsBlock;
-      outcome.blocked = outcome.blocked === true || (ws.blocked === true && outcome.status === 'refused');
+      outcome.blocked = outcome.blocked === true || (ws.blocked === true && (outcome.status === 'refused' || this.options.keepBlocks === true));
     }
     log(`workspace upgrade: ${report.outcomes.length - report.failures.length} ok, ${report.failures.length} failed or refused`);
     return report;
@@ -938,7 +980,7 @@ export class WorkspaceCommandRunner {
     const major = this.major ?? workspaceFingerprintMajor();
     if (this.options.expectedFingerprint) return this.options.expectedFingerprint(level, major);
     if (level <= LATEST_WORKSPACE_MODULE_VERSION) return EXPECTED_WORKSPACE_FINGERPRINTS[level];
-    return declaredFingerprint(level, major, this.options.workspaceRegistry);
+    return declaredFingerprint(level, major, this.workspaceRegistry);
   }
 }
 

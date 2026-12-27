@@ -154,6 +154,11 @@ export interface OwnerLoginChainOptions {
   testFailAt?: string | null;
   /** Where the role migrations read the bootstrap passwords from (default process.env; the values are random and discarded). */
   env?: NodeJS.ProcessEnv;
+  /**
+   * H83 (locked-migration-runner.ts phasedApply): apply only the pending migrations whose timestamp is at or below this one
+   * (both phases); the later ones stay pending for the next call. Undefined = every pending migration (unchanged).
+   */
+  upToTimestamp?: number;
 }
 
 export interface OwnerLoginChainResult {
@@ -184,6 +189,11 @@ export async function runOwnerLoginChain(options: OwnerLoginChainOptions): Promi
         'which the owner login never has, and the D3(b) shim is fresh-install only. Nothing was applied. Refusing.',
     );
   }
+  const bound = options.upToTimestamp;
+  if (bound !== undefined && (!Number.isSafeInteger(bound) || bound <= 0)) throw new OwnerLoginChainError(`upToTimestamp ${String(bound)} is not a migration timestamp. Refusing.`);
+  if (bound !== undefined && options.rowCopyOverride) throw new OwnerLoginChainError('upToTimestamp is not supported with the reference-build rowCopyOverride seam. Refusing.');
+  /** H83: inside the bound (always true without one). */
+  const within = (m: Migration) => bound === undefined || m.timestamp <= bound;
   const start = await currentRole(query);
   if (start.current !== start.session) throw new OwnerLoginChainError(`the session starts as ${start.current}, not its login. Refusing.`);
 
@@ -197,10 +207,10 @@ export async function runOwnerLoginChain(options: OwnerLoginChainOptions): Promi
   };
 
   // ── Phase A, as rab_owner ─────────────────────────────────────────────────────────────────────────────────────────
-  if (pending.some((n) => timestampOf(n) < ROLE_SPLIT_TIMESTAMP)) {
+  if (pending.some((n) => timestampOf(n) < ROLE_SPLIT_TIMESTAMP && (bound === undefined || timestampOf(n) <= bound))) {
     await query(`SET ROLE rab_owner`);
     try {
-      result.phaseA = await run((m) => (m.timestamp < ROLE_SPLIT_TIMESTAMP ? m : null));
+      result.phaseA = await run((m) => (m.timestamp < ROLE_SPLIT_TIMESTAMP && within(m) ? m : null));
       const after = await currentRole(query);
       if (after.current !== 'rab_owner') throw new OwnerLoginChainError(`phase A ended as ${after.current}, not rab_owner: a phase-A migration changed the role. Refusing.`);
     } finally {
@@ -212,7 +222,7 @@ export async function runOwnerLoginChain(options: OwnerLoginChainOptions): Promi
   if (back.current !== back.session || back.session !== start.session) throw new OwnerLoginChainError(`RESET ROLE did not restore ${start.session}. Refusing.`);
 
   // ── The pre-0b hand-over window ───────────────────────────────────────────────────────────────────────────────────
-  const remaining = await pendingMigrationNames(query, dataSource);
+  const remaining = (await pendingMigrationNames(query, dataSource)).filter((n) => bound === undefined || timestampOf(n) <= bound);
   if (remaining.length === 0) return { ...result, applied: [...result.phaseA] };
   const [window] = (await query(
     `SELECT EXISTS (SELECT 1 FROM core.migrations WHERE name = $1) AS "phase0b",
@@ -247,7 +257,7 @@ export async function runOwnerLoginChain(options: OwnerLoginChainOptions): Promi
       result.phaseB.push(...(await run((m) => (m.timestamp >= ROLE_SPLIT_TIMESTAMP ? m : null))));
     } else {
       const pendingNow = new Set(await pendingMigrationNames(query, dataSource));
-      result.phaseB = await run((m) => selectPhaseBMigration(m, { pending: pendingNow, freshInstall: options.freshInstall, shimmed: result.shimmed }));
+      result.phaseB = await run((m) => (within(m) ? selectPhaseBMigration(m, { pending: pendingNow, freshInstall: options.freshInstall, shimmed: result.shimmed }) : null));
     }
   } finally {
     // Discard: neither value is kept, logged or returned.

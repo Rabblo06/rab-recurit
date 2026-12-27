@@ -21,8 +21,10 @@ import { WORKSPACE_SCAN_INDEXES_COMMAND } from './workspace-scan-indexes';
 export const UPGRADE_COMMANDS_0_8: readonly UpgradeCommand[] = Object.freeze([STAFF_DOCUMENT_PERMISSIONS_BACKFILL, FLAG_CEO_ROLE_WIDE_CATEGORIES]);
 
 /**
- * Release 0.8.0's WORKSPACE upgrade commands, run per workspace after the release's instance commands. 0.8.0 starts only on a
- * database that completed 0.7.0 (CREWFLOW_UPGRADE_FROM_VERSIONS['0.8.0']), so the HWS cutover is done before any of these run.
+ * Release 0.8.0's WORKSPACE upgrade commands, run per workspace after the release's instance commands. H83: 0.8.0 starts on a
+ * database that completed 0.6.0 (CREWFLOW_UPGRADE_FROM_VERSIONS['0.8.0']; 0.7.0 was never published) and runs 0.7.0's steps
+ * itself first, between its own migrations (upgrade-runner.ts phased start), so the HWS cutover and levels 23-27 are done
+ * before any of these run.
  *   - level 28: AttendanceBreaksReceipts (M4 design §13 PR 2: attendance_break + attendance_sync_receipt, and the attendance
  *     columns they need; DRAFT SQL, owner review first). Lead decision (e) / review E-2 moved it out of 0.7.0 (it was level
  *     27 there, "[after 0.7.0 cutover]", owner decision 44): the HWS cutover's column-gap check cannot verify a workspace

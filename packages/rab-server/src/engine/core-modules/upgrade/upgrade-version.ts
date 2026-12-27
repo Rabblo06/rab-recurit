@@ -30,9 +30,30 @@ export const VERSION_PATTERN = /^(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1
  * ascending, no duplicate (assertPreviousVersions; checked by every start decision). A backport patch on an OLDER line (say
  * 0.6.2 after 0.7.0) is never appended on main: it is built from that line's own branch, whose list ends at its own line.
  * 0.6.0 appended by the 0.7.0 release (C3 switched on): from 0.7.0 on the code upgrades strictly from 0.6.0 only.
- * 0.7.0 appended by the 0.8.0 release (#353, DRAFT): 0.8.0 upgrades strictly from 0.7.0 only.
+ * 0.7.0 appended by the 0.8.0 release (#353, DRAFT). 0.7.0 was never published (owner fact, H37 / H83, 2026-12-26; see
+ * UNPUBLISHED_MINOR_RELEASES), but it STAYS in this list: its bundle (the HWS cutover, workspace levels 22-27) is part of
+ * every later sequence (workspace cursors, the fresh-install replay, levels 22-27 before 28). Removing it would break both.
  */
 export const CREWFLOW_PREVIOUS_VERSIONS: readonly string[] = Object.freeze(['0.4.0', '0.5.0', '0.6.0', '0.7.0']);
+
+/**
+ * H83 (owner decision 2026-12-26 18:20, H37 "0.8.0 accepts an upgrade from 0.6.0"): the MINOR releases of
+ * CREWFLOW_PREVIOUS_VERSIONS that were built and released in code but never published as an image, so no real database
+ * ever ran them. Rules (assertUpgradeFromList):
+ *   - a later release may list a version on an OLDER line only when every minor line in between is in this list;
+ *   - a version of an unpublished line is never listed itself (no database can have completed it).
+ * A start that skips an unpublished minor runs that minor's steps itself, in the minor's own order, between its own
+ * migrations (upgrade-runner.ts phased start, locked-migration-runner.ts phasedApply): migrations up to the minor's
+ * release-floor manifest (UNPUBLISHED_MINOR_RELEASE_MANIFESTS), then the minor's instance and workspace steps under the
+ * minor's own step names, then the remaining migrations, then the code's own steps. Append only, by owner decision.
+ */
+export const UNPUBLISHED_MINOR_RELEASES: readonly string[] = Object.freeze(['0.7.0']);
+
+/**
+ * H83: the release-floor manifest (release-floor.ts RELEASE_MANIFESTS) of each unpublished minor release: the migration set
+ * its steps were built for. Its newest migration is the phased start's boundary.
+ */
+export const UNPUBLISHED_MINOR_RELEASE_MANIFESTS: Readonly<Record<string, string>> = Object.freeze({ '0.7.0': 'R284' });
 
 /**
  * The versions each MINOR release (`M.m.0`) upgrades FROM: an explicit list, reviewed with that release (owner decision
@@ -43,7 +64,9 @@ export const CREWFLOW_PREVIOUS_VERSIONS: readonly string[] = Object.freeze(['0.4
  *   - the adoption release 0.6.0 lists exactly its two adoptable histories (R254 = 0.4.0, R256 = 0.5.0);
  *   - any other release lists only versions of the PREVIOUS minor line (e.g. 0.7.0: 0.6.0, 0.6.1, 0.6.2): a release runs only
  *     its own instance commands, so an upgrade from an older line would skip that line's commands. Patches carry no
- *     commands (upgrade-sequence.ts), so every published version of the previous line is safe to list;
+ *     commands (upgrade-sequence.ts), so every published version of the previous line is safe to list. H83: the one
+ *     exception is a line whose newer lines are ALL unpublished (UNPUBLISHED_MINOR_RELEASES): the start then runs the
+ *     skipped minors' steps itself (phased start), so nothing is skipped. A version of an unpublished line is never listed;
  *   - a key is a minor release (`M.m.0`); a patch release has no entry (upgradeFromVersions: its own minor line).
  * Append the next release's entry in its release PR, together with the version bump and CREWFLOW_PREVIOUS_VERSIONS; never
  * edit a published release's entry.
@@ -53,10 +76,11 @@ export const CREWFLOW_UPGRADE_FROM_VERSIONS: Readonly<Record<string, readonly st
   // Release 0.7.0 (C3 switched on): every published 0.6.x (owner decision 2026-11-18). Only 0.6.0 was ever published (the
   // 0.6.0 rebuilds kept the version; there is no 0.6.1), so a 0.7.0 start accepts exactly a database that completed 0.6.0.
   '0.7.0': Object.freeze(['0.6.0']),
-  // Release 0.8.0 (DRAFT, #353: workspace structure level 28): every published 0.7.x. ASSUMPTION for the owner: 0.7.0 is the
-  // only 0.7.x published when 0.8.0 ships. A 0.8.0 start then accepts exactly a database that completed 0.7.0, so the HWS
-  // cutover is done before level 28 adds columns to the core copies (the cutover's column-gap check, lead decision (e)).
-  '0.8.0': Object.freeze(['0.7.0']),
+  // Release 0.8.0 (DRAFT, #353: workspace structure level 28). H83 (owner decision 2026-12-26 18:20): no 0.7.x was ever
+  // published (UNPUBLISHED_MINOR_RELEASES), so 0.8.0 upgrades from 0.6.0, the only published 0.6.x. Such a start runs 0.7.0's
+  // steps itself before any 0.8.0 migration past 0.7.0's manifest, so the HWS cutover is still done before level 28 adds
+  // columns to the core copies (the cutover's column-gap check, lead decision (e)); see upgrade-runner.ts (phased start).
+  '0.8.0': Object.freeze(['0.6.0']),
 });
 
 export type UpgradeFromVersions = Readonly<Record<string, readonly string[]>>;
@@ -139,11 +163,68 @@ export function minorReleaseOf(version: string): string {
 }
 
 /**
+ * H83: the unpublished-minor list that goes with a release history. The shipped history (the default upgrade-from lists)
+ * uses UNPUBLISHED_MINOR_RELEASES; a caller that supplies its own upgrade-from lists (a test's release history) supplies
+ * its own unpublished list too, default none (every listed minor published).
+ */
+export function defaultUnpublishedMinorReleases(upgradeFrom: UpgradeFromVersions): readonly string[] {
+  return upgradeFrom === CREWFLOW_UPGRADE_FROM_VERSIONS ? UNPUBLISHED_MINOR_RELEASES : [];
+}
+
+/** H83: each entry is a minor release (`M.m.0`), strictly ascending. Throws AppVersionError (config, 64). */
+export function assertUnpublishedMinorReleases(unpublished: readonly string[]): void {
+  for (let i = 0; i < unpublished.length; i += 1) {
+    const v = unpublished[i]!;
+    if (isPatchRelease(v)) throw new AppVersionError(`UNPUBLISHED_MINOR_RELEASES lists ${v}, which is not a minor release (M.m.0). Refusing.`);
+    if (i > 0 && compareVersions(unpublished[i - 1]!, v) >= 0) throw new AppVersionError(`UNPUBLISHED_MINOR_RELEASES must be strictly ascending with no duplicate. Refusing.`);
+  }
+}
+
+/**
+ * H83, pure: the minor lines of `previous` strictly newer than `from`'s line and older than `codeVersion`'s line, oldest
+ * first, as their `M.m.0`. Empty when `from` is on the newest previous line (or is the code version's own line).
+ */
+export function minorLinesBetween(codeVersion: string, from: string, previous: readonly string[]): string[] {
+  const low = minorReleaseOf(from);
+  const high = minorReleaseOf(codeVersion);
+  const lines = [...new Set(previous.map((v) => minorReleaseOf(v)))].sort(compareVersions);
+  return lines.filter((l) => compareVersions(l, low) > 0 && compareVersions(l, high) < 0);
+}
+
+/**
+ * H83, pure: the unpublished minor releases a start of `codeVersion` from a database that completed `from` must run itself
+ * (in order, before the code's own steps): every minor line between the two. Each of them must be unpublished, or the
+ * upgrade-from list that accepted `from` was invalid (AppVersionError, 64). ['0.7.0'] for 0.8.0 from 0.6.0; always [] for a
+ * patch release and for the adoption release 0.6.0.
+ */
+export function skippedMinorReleases(
+  codeVersion: string,
+  from: string,
+  previous: readonly string[] = CREWFLOW_PREVIOUS_VERSIONS,
+  unpublished: readonly string[] = UNPUBLISHED_MINOR_RELEASES,
+): string[] {
+  // A patch never changes line; the adoption release accepts its two adoptable histories by design (nothing to run for them).
+  if (isPatchRelease(codeVersion) || codeVersion === ADOPTION_RELEASE_VERSION) return [];
+  const between = minorLinesBetween(codeVersion, from, previous);
+  const published = between.filter((l) => !unpublished.includes(l));
+  if (published.length) {
+    throw new AppVersionError(`an upgrade of ${codeVersion} from ${from} would skip the published minor release(s) ${published.join(', ')}. Refusing.`);
+  }
+  return between;
+}
+
+/**
  * Fail closed (config, 64): the reviewed upgrade-from list of the MINOR release `codeVersion` (see
  * CREWFLOW_UPGRADE_FROM_VERSIONS). Returns the list. Pure.
  */
-export function assertUpgradeFromList(codeVersion: string, list: readonly string[] | undefined, previous: readonly string[]): readonly string[] {
+export function assertUpgradeFromList(
+  codeVersion: string,
+  list: readonly string[] | undefined,
+  previous: readonly string[],
+  unpublished: readonly string[] = UNPUBLISHED_MINOR_RELEASES,
+): readonly string[] {
   const where = `CREWFLOW_UPGRADE_FROM_VERSIONS['${codeVersion}']`;
+  assertUnpublishedMinorReleases(unpublished);
   if (!Array.isArray(list) || list.length === 0) {
     throw new AppVersionError(`${where} is missing: every minor release lists the versions it upgrades from (an explicit, reviewed list). Refusing.`);
   }
@@ -153,6 +234,10 @@ export function assertUpgradeFromList(codeVersion: string, list: readonly string
     if (i > 0 && compareVersions(list[i - 1]!, v) >= 0) throw new AppVersionError(`${where} must be strictly ascending with no duplicate: ${list[i - 1]} is followed by ${v}. Refusing.`);
     if (compareVersions(v, codeVersion) >= 0) throw new AppVersionError(`${where} lists ${v}, which is not older than ${codeVersion}. Refusing.`);
     if (!previous.includes(v)) throw new AppVersionError(`${where} lists ${v}, which is not a published version (CREWFLOW_PREVIOUS_VERSIONS). Refusing.`);
+    // H83: no database can have completed a version of a line that was never published.
+    if (unpublished.includes(minorReleaseOf(v))) {
+      throw new AppVersionError(`${where} lists ${v}, whose minor release ${minorReleaseOf(v)} was never published (UNPUBLISHED_MINOR_RELEASES). Refusing.`);
+    }
   }
   if (codeVersion === ADOPTION_RELEASE_VERSION) {
     const adoptable = [...Object.values(ADOPTION_VERSION_BY_RELEASE)].sort(compareVersions);
@@ -164,9 +249,14 @@ export function assertUpgradeFromList(codeVersion: string, list: readonly string
   const last = previous[previous.length - 1];
   const line = last ? minorReleaseOf(last) : null;
   for (const v of list) {
-    if (minorReleaseOf(v) !== line) {
+    if (minorReleaseOf(v) === line) continue;
+    // H83: an older line is allowed only when every minor line between it and the code is unpublished (the start then runs
+    // those minors' steps itself). A published line in between would be skipped: refused, as before.
+    const between = minorLinesBetween(codeVersion, v, previous);
+    const published = between.filter((l) => !unpublished.includes(l));
+    if (!between.length || published.length) {
       throw new AppVersionError(
-        `${where} lists ${v}, which is not on the previous minor line (${line ?? 'none'}): ${codeVersion} runs only its own commands, so an upgrade from ${v} would skip the commands of the releases in between. Refusing.`,
+        `${where} lists ${v}, which is not on the previous minor line (${line ?? 'none'}): ${codeVersion} runs only its own commands, so an upgrade from ${v} would skip the commands of the releases in between${published.length ? ` (${published.join(', ')} published)` : ''}. Refusing.`,
       );
     }
   }
@@ -190,6 +280,7 @@ export function upgradeFromVersions(
   codeVersion: string,
   previous: readonly string[] = CREWFLOW_PREVIOUS_VERSIONS,
   upgradeFrom: UpgradeFromVersions = CREWFLOW_UPGRADE_FROM_VERSIONS,
+  unpublished: readonly string[] = defaultUnpublishedMinorReleases(upgradeFrom),
 ): string[] {
   if (isPatchRelease(codeVersion)) {
     const line = minorReleaseOf(codeVersion);
@@ -201,7 +292,7 @@ export function upgradeFromVersions(
     return previous.filter((v) => minorReleaseOf(v) === line && compareVersions(v, codeVersion) < 0);
   }
   const own = Object.prototype.hasOwnProperty.call(upgradeFrom, codeVersion) ? upgradeFrom[codeVersion] : undefined;
-  return [...assertUpgradeFromList(codeVersion, own, previous)];
+  return [...assertUpgradeFromList(codeVersion, own, previous, unpublished)];
 }
 
 /**
@@ -212,8 +303,9 @@ export function crossUpgradeSupportedVersions(
   codeVersion: string,
   previous: readonly string[] = CREWFLOW_PREVIOUS_VERSIONS,
   upgradeFrom: UpgradeFromVersions = CREWFLOW_UPGRADE_FROM_VERSIONS,
+  unpublished: readonly string[] = defaultUnpublishedMinorReleases(upgradeFrom),
 ): string[] {
-  return [...upgradeFromVersions(codeVersion, previous, upgradeFrom), codeVersion];
+  return [...upgradeFromVersions(codeVersion, previous, upgradeFrom, unpublished), codeVersion];
 }
 
 /** The workspace root package.json (the one with `workspaces`), walking up from `start`. */

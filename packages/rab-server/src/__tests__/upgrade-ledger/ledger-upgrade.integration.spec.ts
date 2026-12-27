@@ -11,8 +11,10 @@
  *   - REWRITTEN against a "0.7.0-COMPLETE" baseline (Cluster.build070Complete: a 0.6.0-complete copy that ONE real 0.7.0
  *     start upgraded with a verified backup: cutover done, one activation row, every workspace at level 27,
  *     0.7.0's logbook): LU-2b, LU-4, LU-5, LU-6, LU-7, LU-8, LU-9, LU-10, LU-11, LU-12 (the --force cases), LU-13, LU-14;
- *   - NEW for 0.8.0: LU-15 a 0.6.0-complete database is refused with 65 (behind, serve=false), and LU-16 a database that
- *     is not 0.7.0-complete (0.7.0's cutover refused: no backup marker) is refused with 65;
+ *   - NEW for 0.8.0: LU-15 a 0.6.0-complete database upgrades in the phased start over the never-published 0.7.0 (H83,
+ *     owner decision 2026-12-26, option B; it was a 65 refusal before), LU-15b the same without the backup marker refuses
+ *     with 66 between the phases, and LU-16 a database that is not 0.7.0-complete (0.7.0's cutover refused: no backup
+ *     marker) is refused with 65;
  *   - UNCHANGED (no version-specific baseline): LU-1, LU-3, LU-12 (superuser, BYPASSRLS).
  *   Every start carries a backup marker the cutover's REAL checks accept (Cluster.backupEnv). No seam skips the cutover.
  *   The 0.6.0 adoption rules themselves are pinned by the pure decision specs (ledger-decision.spec, upgrade-version-check.spec).
@@ -35,7 +37,10 @@
  *          loosened known object (NO FORCE) -> refused at the API boot gate (`force-rls`).
  *   LU-12  security refusals stay fatal, also under --force: the superuser login, BYPASSRLS, RLS disabled (post-check 68),
  *          NO FORCE (the API boot gate; the migrate child checks ENABLE only).
- *   LU-15  a 0.6.0-complete database under 0.8.0: 65 (behind, serve=false), nothing applied, nothing recorded.
+ *   LU-15  a 0.6.0-complete database under 0.8.0 (H83): the phased start over the never-published 0.7.0, exit 0: every
+ *          migration applied, 0.7.0's steps completed under their own names (executed by 0.8.0), the data unchanged.
+ *   LU-15b the same without the cutover's backup marker: the migrations up to 0.7.0's boundary applied, the cutover
+ *          refuses, 66 (serve=false), the later migrations NOT applied; the next start with the marker resumes there.
  *   LU-16  a database whose 0.7.0 did not complete (its cutover refused without a backup marker: 70, workspaces pending): 0.8.0
  *          refuses with 65.
  *          (PG < 16: the container suite, L10, with a real PostgreSQL 15 image.)
@@ -263,15 +268,69 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
   });
 
   // ---------------------------------------------------------------------------------------------------- LU-15 / LU-16
-  it('LU-15 a 0.6.0-complete database under 0.8.0 is refused with 65 (behind, serve=false): nothing applied, nothing recorded', async () => {
-    const db = await from070('behind060', TPL060);
+  /** 0.7.0's boundary (the last migration of R284) and its HwsCutover instance step. */
+  const BOUNDARY_070 = 'WorkspacePayrollRunTransitionGuard1786723510000';
+  const ts = (n: string) => Number(n.slice(-13));
+
+  it('LU-15 (H83) a 0.6.0-complete database under 0.8.0 with its verified backup: the phased start over the never-published 0.7.0 (exit 0) applies every migration, records 0.7.0 steps under their own names (executed by 0.8.0), data unchanged', async () => {
+    const db = await from070('phased060', TPL060);
     const before = { names: await cl.migrationNames(db), ledger: ids(await cl.ledger(db)), facts: await cl.facts(db) };
     const out = await start(db);
-    expect([out.exitCode, out.serve]).toEqual([EXIT.behind, false]);
-    expect(await cl.migrationNames(db)).toEqual(before.names);
-    expect(ids(await cl.ledger(db))).toEqual(before.ledger);
+    expect([out.exitCode, out.serve]).toEqual([EXIT.ok, true]);
+    expect(out.lines.some((l) => l.includes(`phased start over the never-published 0.7.0: migrations up to ${BOUNDARY_070} (R284)`))).toBe(true);
+    expect([...(await cl.migrationNames(db))].sort()).toEqual([...codeMigrationNames()].sort());
+    const rows = await cl.ledger(db);
+    expect(ids(rows).filter((id) => before.ledger.includes(id))).toEqual(before.ledger);
+    for (const step of [...B1.stepsOf(V070), ...B1.stepsOf(V)]) {
+      expect([step, of(rows, step).slice(-1)]).toEqual([step, [['completed', 1]]]);
+    }
+    const added = rows.filter((r) => !before.ledger.includes(r.id));
+    expect(added.length).toBeGreaterThan(0);
+    expect(added.filter((r) => r.executed_by_version !== V).map((r) => r.name)).toEqual([]);
+    expect(rows.some((r) => r.executed_by_version === V070)).toBe(false);
+    // The allowed differences are exactly those of the two releases' own cases: the ONE insert-only audit record per seeded
+    // organisation the cutover writes (LU-2a), and the metadata 0.8.0_SyncStandardObjects writes (27 objects, 393 fields,
+    // 122 options per seeded organisation; the 0.7.0 -> 0.8.0 case above). Every other fact: no difference.
+    const AUDIT = /^rows\|audit_log\|(dot-seed-[a-z0-9-]+): 0:- -> 1:[0-9a-f]{32}$/;
+    const META = /^rows\|(object_metadata|field_metadata|field_metadata_option)\|(dot-seed-[a-z0-9-]+): 0:- -> (\d+):[0-9a-f]{32}$/;
+    const diffs = factDifferences(before.facts, await cl.facts(db));
+    expect(diffs.filter((d) => !AUDIT.test(d) && !META.test(d))).toEqual([]);
+    const seededOrgs = [...before.facts.keys()].filter((k) => k.startsWith('rows|object_metadata|')).map((k) => k.split('|')[2]!).sort();
+    expect(seededOrgs.length).toBeGreaterThan(0);
+    expect(diffs.filter((d) => AUDIT.test(d)).map((d) => d.replace(AUDIT, '$1')).sort()).toEqual(seededOrgs);
+    const expectedCounts: Record<string, number> = { object_metadata: 27, field_metadata: 393, field_metadata_option: 122 };
+    expect(diffs.filter((d) => META.test(d)).map((d) => d.replace(META, '$1|$2|$3')).sort()).toEqual(
+      seededOrgs.flatMap((o) => Object.entries(expectedCounts).map(([t, n]) => `${t}|${o}|${n}`)).sort(),
+    );
+    expect(await cl.admin(db, 'SELECT count(*)::int AS n FROM core.hws_cutover_activation')).toEqual([{ n: 1 }]);
+    // Every workspace at this code's structure level, READY (the phased start's workspace passes).
+    const levels = await cl.admin<{ module_version: number; status: string }>(db, 'SELECT module_version, status FROM core.workspace_schema_registry ORDER BY workspace_id');
+    expect(levels.length).toBeGreaterThan(0);
+    expect(levels.filter((l) => l.status !== 'READY' || l.module_version !== codeWorkspaceStructureLevel())).toEqual([]);
+  });
+
+  it('LU-15b (H83) the same without the backup marker: the migrations up to 0.7.0 boundary applied, the cutover refuses, 66 (serve=false), the later migrations NOT applied; the next start with the marker resumes at the cutover (exit 0)', async () => {
+    const db = await from070('phased060nobackup', TPL060);
+    const cutoverStep = B1.stepsOf(V070).find((n) => /_HwsCutover_/.test(n))!;
+    expect(cutoverStep).toBeTruthy();
+    const before = { names: await cl.migrationNames(db), facts: await cl.facts(db) };
+    const out = await B1.start(db);
+    expect([out.exitCode, out.serve]).toEqual([EXIT.migrationFailed, false]);
+    const names = await cl.migrationNames(db);
+    expect(names).toContain(BOUNDARY_070);
+    expect(names.filter((n) => !before.names.includes(n) && ts(n) > ts(BOUNDARY_070))).toEqual([]);
+    expect(codeMigrationNames().filter((n) => ts(n) <= ts(BOUNDARY_070) && !names.includes(n))).toEqual([]);
+    const rows = await cl.ledger(db);
+    expect(of(rows, cutoverStep)).toEqual([['failed', 1]]);
+    expect(of(rows, migrationsStep(V))).toEqual([]);
     expect(factDifferences(before.facts, await cl.facts(db))).toEqual([]);
-    expect(await cl.admin(db, 'SELECT count(*)::int AS n FROM core.hws_cutover_activation')).toEqual([{ n: 0 }]);
+    const resumed = await start(db);
+    expect([resumed.exitCode, resumed.serve]).toEqual([EXIT.ok, true]);
+    expect([...(await cl.migrationNames(db))].sort()).toEqual([...codeMigrationNames()].sort());
+    expect(of(await cl.ledger(db), cutoverStep)).toEqual([
+      ['failed', 1],
+      ['completed', 2],
+    ]);
   });
 
   it('LU-16 a database whose 0.7.0 did not complete (its HwsCutover refused) is refused by 0.8.0 with 65, nothing applied', async () => {
