@@ -24,7 +24,7 @@ describe('core.datasource connection fields (factory)', () => {
     }
   });
 
-  it('runtime: explicit target, no url, runtime timeouts, application_name, explicit max', () => {
+  it('runtime: explicit target, no url, runtime timeouts, application_name, explicit max, search_path pinned (recruit §8 option P)', () => {
     process.env.PG_DATABASE_URL = `postgres://crewflow_app:${SECRET}@localhost:5432/rab`;
     process.env.PG_POOL_MAX_CONNECTIONS = '7';
     const o = { ...coreDataSourceOptions } as PostgresConnectionOptions;
@@ -41,7 +41,8 @@ describe('core.datasource connection fields (factory)', () => {
       query_timeout: 30_000,
       connectionTimeoutMillis: 10_000,
       keepAlive: true,
-      options: '-c statement_timeout=30000 -c idle_in_transaction_session_timeout=60000 -c jit=off',
+      // Recruit §8 S8-2 (option P, runtime-search-path.ts): the runtime pool pins search_path; the migration one below does not.
+      options: '-c statement_timeout=30000 -c idle_in_transaction_session_timeout=60000 -c jit=off -c search_path=pg_catalog,pg_temp',
       application_name: 'crewflow-api',
     });
     expect(o.migrationsTableName).toBe('core.migrations');
