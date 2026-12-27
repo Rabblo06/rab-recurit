@@ -16300,3 +16300,8 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
     changes SQL text, drafted in plan-docs/573-L1-SQL-DRAFT.md, not built.
   - I-1 (owner decision): with "never yourself" and new admins false, a single-admin deployment can never use Inspect.
     Fails closed; no code change.
+  - Delta review (f736202ec), fixed: L-4, `endAllForAdminTx` restores the caller's organisation binding only on success.
+    On failure it tries the restore, swallows the restore's own error (an aborted transaction answers 25P02) and rethrows the
+    original error (unit test). I-5, `POST /rest/v1/admin/inspect/:id` is throttled like the admin-panel mutations
+    (20 a minute, `@RateLimitRequired`: 503 when the limiter's Redis is down), so refusals cannot flood the audit log.
+    I-6 accepted: if the refusal's audit write itself fails, the 403 becomes a 500 (still a denial).
