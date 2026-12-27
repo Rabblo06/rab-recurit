@@ -897,6 +897,10 @@ services:
       # Owner answer H52 (2026-12-26): a deploy key, redis://crewflow:<openssl rand -hex 32>@rab-redis:6379, the SAME value
       # rab-redis builds its crewflow ACL user from (it refuses to start on any other user, host, port or password shape).
       REDIS_URL: ${REDIS_URL:?set REDIS_URL=redis://crewflow:<openssl rand -hex 32>@rab-redis:6379 (the bundled Redis builds its crewflow ACL user from it)}
+      # PINNED (#506 security review L1): these apps use the bundled rab-redis, so on boot they refuse any REDIS_URL that
+      # rab-redis would refuse (user crewflow, host rab-redis, port 6379, 32+ lower-case hex). They do not rely on depends_on,
+      # which OpenShip drops. Not a secret. compose-one-image.cjs requires exactly "true".
+      CREWFLOW_BUNDLED_REDIS: "true"
       STORAGE_DRIVER: S3
       STORAGE_KEY_PREFIX: production
       S3_FORCE_PATH_STYLE: "true"
@@ -998,6 +1002,10 @@ services:
       # Owner answer H52 (2026-12-26): a deploy key, redis://crewflow:<openssl rand -hex 32>@rab-redis:6379, the SAME value
       # rab-redis builds its crewflow ACL user from (it refuses to start on any other user, host, port or password shape).
       REDIS_URL: ${REDIS_URL:?set REDIS_URL=redis://crewflow:<openssl rand -hex 32>@rab-redis:6379 (the bundled Redis builds its crewflow ACL user from it)}
+      # PINNED (#506 security review L1): these apps use the bundled rab-redis, so on boot they refuse any REDIS_URL that
+      # rab-redis would refuse (user crewflow, host rab-redis, port 6379, 32+ lower-case hex). They do not rely on depends_on,
+      # which OpenShip drops. Not a secret. compose-one-image.cjs requires exactly "true".
+      CREWFLOW_BUNDLED_REDIS: "true"
       STORAGE_DRIVER: S3
       STORAGE_KEY_PREFIX: production
       S3_FORCE_PATH_STYLE: "true"

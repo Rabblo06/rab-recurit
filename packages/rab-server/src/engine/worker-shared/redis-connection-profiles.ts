@@ -161,6 +161,8 @@ type RedisUrlName = 'REDIS_URL' | 'REDIS_QUEUE_URL';
 export function redisUrlProductionProblem(name: RedisUrlName, value: string | undefined, env: Env = {}): string | null {
   const shape = redisUrlShapeProblem(name, value);
   if (shape) return shape;
+  const bundled = bundledRedisUrlProblem(name, value, env);
+  if (bundled) return bundled;
   // Unset / blank: REDIS_URL's own "required" rule refuses it; an unset REDIS_QUEUE_URL means "use REDIS_URL".
   if (value === undefined || value.trim() === '') return null;
   const url = new URL(value);
@@ -182,6 +184,40 @@ export function redisUrlProductionProblem(name: RedisUrlName, value: string | un
   }
   if (env.NODE_TLS_REJECT_UNAUTHORIZED?.trim() === '0') {
     return `${name} points at a public Redis host while NODE_TLS_REJECT_UNAUTHORIZED=0 switches off certificate checking for every TLS connection of this process. Production refuses it: remove NODE_TLS_REJECT_UNAUTHORIZED.`;
+  }
+  return null;
+}
+
+/**
+ * The non-secret marker the production and external-db compose files pin on rab-api and rab-worker (#506 security review
+ * L1): "these apps use the bundled rab-redis". compose-one-image.cjs requires it, as the literal "true", on both services.
+ */
+export const BUNDLED_REDIS_MARKER = 'CREWFLOW_BUNDLED_REDIS';
+
+/**
+ * The only REDIS_URL shape the bundled rab-redis accepts. It is the same rule as that container's entrypoint (owner answer
+ * H52): user crewflow, host rab-redis, port 6379, a password of 32+ lower-case hex characters, and nothing else (no path,
+ * query or fragment).
+ */
+const BUNDLED_REDIS_URL = /^redis:\/\/crewflow:[0-9a-f]{32,}@rab-redis:6379$/;
+
+/**
+ * #506 security review L1. With the marker set, the app enforces the rab-redis entrypoint's rule itself, on boot, so the
+ * apps fail closed whether or not the platform honours depends_on (OpenShip drops its conditions). Without this check, a
+ * REDIS_URL naming another Redis would crash-loop rab-redis while rab-api and rab-worker ran against that other Redis.
+ * Marker unset: no change (a deploy with its own Redis keeps the general rules). Marker set to anything other than "true":
+ * refused (an unknown value is never read as "off"). An unset REDIS_QUEUE_URL means "use REDIS_URL", so it is not
+ * checked again here. The messages name the variable and the rule, never the value.
+ */
+export function bundledRedisUrlProblem(name: RedisUrlName, value: string | undefined, env: Env = {}): string | null {
+  const marker = env[BUNDLED_REDIS_MARKER];
+  if (marker === undefined) return null;
+  if (marker !== 'true') {
+    return `${BUNDLED_REDIS_MARKER} must be exactly "true" (the compose files pin it on rab-api and rab-worker) or unset. Production refuses any other value.`;
+  }
+  if (name === 'REDIS_QUEUE_URL' && (value === undefined || value.trim() === '')) return null;
+  if (value === undefined || !BUNDLED_REDIS_URL.test(value)) {
+    return `${name} does not name the bundled Redis while ${BUNDLED_REDIS_MARKER}=true. Production refuses it: it must be a redis URL with exactly the user crewflow, host rab-redis, port 6379 and a password of 32+ lower-case hex characters (openssl rand -hex 32), and nothing else, the same rule rab-redis starts with. Value not shown.`;
   }
   return null;
 }

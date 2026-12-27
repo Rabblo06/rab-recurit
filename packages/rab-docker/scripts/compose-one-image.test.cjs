@@ -837,6 +837,12 @@ test('DENIAL R2 (a): production rab-redis ACL users, image pin, flags, entrypoin
     // The app logs in as crewflow.
     [(m) => { m.services['rab-api'].environment.REDIS_URL = 'redis://crewflow:${X:?x}@rab-redis:6379'; }, /rab-api: REDIS_URL must be the same required/],
     [(m) => { m.services['rab-worker'].environment.REDIS_URL = '${REDIS_URL:?another message}'; }, /rab-worker: REDIS_URL must be the same required/],
+    // #506 security review L1: the bundled-Redis marker is pinned, literally "true", on both apps (the app-side boot check).
+    [(m) => { delete m.services['rab-api'].environment.CREWFLOW_BUNDLED_REDIS; }, /rab-api: environment CREWFLOW_BUNDLED_REDIS must be pinned to exactly "true"/],
+    [(m) => { delete m.services['rab-worker'].environment.CREWFLOW_BUNDLED_REDIS; }, /rab-worker: environment CREWFLOW_BUNDLED_REDIS must be pinned to exactly "true"/],
+    [(m) => { m.services['rab-api'].environment.CREWFLOW_BUNDLED_REDIS = '${CREWFLOW_BUNDLED_REDIS:-true}'; }, /rab-api: environment CREWFLOW_BUNDLED_REDIS must be pinned/],
+    [(m) => { m.services['rab-worker'].environment.CREWFLOW_BUNDLED_REDIS = 'false'; }, /rab-worker: environment CREWFLOW_BUNDLED_REDIS must be pinned/],
+    [(m) => { m.services['rab-api'].environment.CREWFLOW_BUNDLED_REDIS = ''; }, /rab-api: environment CREWFLOW_BUNDLED_REDIS must be pinned/],
   ]) {
     const m = fresh();
     edit(m);

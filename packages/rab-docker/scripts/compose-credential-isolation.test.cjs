@@ -329,6 +329,37 @@ test('owner decision 2026-11-18: the bundled crewflow_owner password appears onl
   }
 });
 
+test('#506 security review L2: the production REDIS_URL password appears only in REDIS_URL of rab-redis, rab-api and rab-worker', () => {
+  const R = isolation.REDIS_SENTINEL_PASSWORD;
+  const url = `redis://crewflow:${R}@rab-redis:6379`;
+  const ok = () => ({
+    'rab-redis': { environment: { REDIS_URL: url, REDISCLI_AUTH: 'healthcheck' }, healthcheck: { test: ['CMD', 'redis-cli', '--user', 'healthcheck', 'ping'] } },
+    'rab-api': { environment: { REDIS_URL: url, CREWFLOW_BUNDLED_REDIS: 'true' } },
+    'rab-worker': { environment: { REDIS_URL: url, CREWFLOW_BUNDLED_REDIS: 'true' } },
+    'db-setup': { environment: { PG_DATABASE_URL: 'x' } },
+    'db-harden': { environment: { PG_DATABASE_URL: 'x' } },
+  });
+  assert.deepEqual(failedLabels(isolation.redisUrlPasswordChecks('f.yml', ok())), []);
+  for (const [edit, re] of [
+    // The regression the review names: REDIS_URL added to db-setup.
+    [(s) => { s['db-setup'].environment.REDIS_URL = url; }, /db-setup carries the Redis password only as REDIS_URL of rab-redis, rab-api, rab-worker .*\(found in REDIS_URL\)/],
+    [(s) => { s['db-harden'].environment.CACHE = url; }, /db-harden carries the Redis password only as REDIS_URL .*\(found in CACHE\)/],
+    [(s) => { s['rab-api'].environment.REDIS_QUEUE_URL = url; }, /rab-api carries the Redis password only as REDIS_URL .*\(found in REDIS_QUEUE_URL\)/],
+    [(s) => { s['rab-redis'].environment.REDISCLI_AUTH = R; }, /rab-redis carries the Redis password only as REDIS_URL .*\(found in REDISCLI_AUTH\)/],
+    [(s) => { s['rab-redis'].healthcheck = { test: ['CMD', 'redis-cli', '-u', url, 'ping'] }; }, /rab-redis carries the Redis password nowhere outside its environment/],
+    [(s) => { s['rab-worker'].labels = { url }; }, /rab-worker carries the Redis password nowhere outside its environment/],
+    // Never vacuous: each of the three must actually receive it.
+    [(s) => { delete s['rab-worker'].environment.REDIS_URL; }, /rab-worker receives the deploy's REDIS_URL/],
+    [(s) => { s['rab-redis'].environment.REDIS_URL = 'redis://crewflow:other@rab-redis:6379'; }, /rab-redis receives the deploy's REDIS_URL/],
+  ]) {
+    const s = ok();
+    edit(s);
+    const checks = isolation.redisUrlPasswordChecks('f.yml', s);
+    refusedBy(checks, re);
+    assert.ok(!JSON.stringify(failedLabels(checks)).includes(R), 'a label never prints the password');
+  }
+});
+
 test('owner decision 2026-11-18: the retired crewflow-db-target volume is refused in every file, as a volume or any mount at /run/crewflow/db-target', () => {
   const ok = { services: partA(), volumes: { 'crewflow-db-data': {}, 'crewflow-db-ca': {} } };
   assert.deepEqual(failedLabels(isolation.retiredTargetVolumeChecks('f.yml', ok)), []);

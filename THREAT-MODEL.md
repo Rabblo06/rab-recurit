@@ -16241,12 +16241,20 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   - *An operator mistypes the hash (before) / the URL (now):* before, a hash not matching the password failed closed (the
     app could not log in); now there is one value, so they cannot drift apart. A malformed URL refuses to start.
   - *A percent-encoded password read differently by the shell and ioredis:* refused: hex only.
-  - *Pointing the app at another Redis through REDIS_URL:* rab-redis refuses, so on Compose the API and the Worker wait for
-    a healthy Redis forever (fail closed). On a platform that drops `depends_on` conditions (OpenShip), the API could start
-    against the other host; the app's own production Redis rules still apply (password 32+, `rediss://` for a public host,
-    no query parameters), as for any operator-supplied URL. (On Compose, `up` most likely fails on the unhealthy
-    dependency rather than waiting; either way neither app starts.) Accepted: only whoever controls the deploy
-    environment can do this, and pinning the host app-side would be a new rule for this one shape.
+  - *Pointing the app at another Redis through REDIS_URL* (security review of #506, L1; closed, not accepted): rab-redis
+    refuses it, and so do the API and the Worker on boot, without relying on `depends_on` (which OpenShip drops). Both
+    files pin the non-secret marker `CREWFLOW_BUNDLED_REDIS: "true"` on rab-api and rab-worker. With it set,
+    `bundledRedisUrlProblem` (`redis-connection-profiles.ts`, called from `redisUrlProductionProblem` in production env
+    validation) refuses any `REDIS_URL`, and any set `REDIS_QUEUE_URL`, that is not exactly the rab-redis entrypoint's
+    shape: user `crewflow`, host `rab-redis`, port 6379, 32+ lower-case hex, nothing else. A marker value other than
+    `true` is refused too, never read as "off". The message names the rule, never the value. `compose-one-image.cjs`
+    requires the literal `"true"` on both apps: missing, interpolated or any other value fails the gate. So the static pin
+    the review asked to keep is restored on the app side, and the gate is not loosened. With the marker unset (another
+    deploy shape with its own Redis), the general production rules apply unchanged.
+  - *REDIS_URL spreading to another service* (security review of #506, L2): `compose-credential-isolation.cjs` plants a
+    synthetic production `REDIS_URL`. It requires that the password appear only as `REDIS_URL` of rab-redis, rab-api and
+    rab-worker, that each of the three actually receives it, and that it appear nowhere outside a service's environment
+    (health check, command, entrypoint, labels), in both files. This is the same pattern as the database password checks.
   - *A later edit logs or weakens the entrypoint while the gate stays green* (security review of #506, M1): the gate now
     compares the whole script exactly; `set -x`, an echo of the URL or password, a forced `pw_ok`, a fixed password, a
     re-export, a shadowed `exit`, a write to a file and a command appended to a required line are all refused (tests).
@@ -16278,3 +16286,12 @@ Reversal:   restore the CREWFLOW_REDIS_PASSWORD_SHA256 environment line and the 
   refuses a non-required or missing `REDIS_URL`, an extra rab-redis variable, a retired key on rab-redis or rab-worker, an
   app URL that is not the same expression, and a dropped length rule or `unset`. `compose-credential-isolation`,
   `staging/verify-image-compose`, `compose-owner-login` and the Redis ACL tool tests pass with the new sentinel.
+  L1: `redis-connection-profiles.spec.ts` covers, with the marker set, 14 refused shapes (wrong user, no user, wrong
+  host, another private host, wrong port, no port, `rediss`, a path, a trailing slash, a query, upper-case, short,
+  non-hex or no password), a refused `REDIS_QUEUE_URL` to another host, refused marker values (`''`, `false`, `0`,
+  `TRUE`, padded, `yes`), the marker unset leaving the general rules unchanged, and no value in any message.
+  `env.validation.redis.spec.ts` covers the same refusal through `validate`. `compose-one-image.test.cjs` covers the
+  marker deleted from rab-api or rab-worker, interpolated, `false` or empty. L2: `compose-credential-isolation.test.cjs`
+  covers `REDIS_URL` added to db-setup, the password in another key of db-harden, rab-api's `REDIS_QUEUE_URL` or
+  rab-redis's `REDISCLI_AUTH`, the password in a health check or a label, and a holder that no longer receives it. No
+  label prints the value.

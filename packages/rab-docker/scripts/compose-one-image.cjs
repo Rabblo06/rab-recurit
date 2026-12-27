@@ -426,6 +426,7 @@ const REDIS_ENTRYPOINT_SCRIPT = Object.freeze([
 ]);
 const redisScriptLines = (script) => String(script ?? '').split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
 const PRODUCTION_REDIS_URL = /^\$\{REDIS_URL:\?[^}]+\}$/;
+const BUNDLED_REDIS_MARKER = 'CREWFLOW_BUNDLED_REDIS';
 const RETIRED_REDIS_KEYS = /\$\{CREWFLOW_REDIS_PASSWORD(_SHA256)?[:}?-]/;
 function productionRedisAclProblems(model, label) {
   const problems = [];
@@ -481,8 +482,13 @@ function productionRedisAclProblems(model, label) {
   for (const k of Object.keys(env)) if (k !== 'REDIS_URL' && k !== 'REDISCLI_AUTH') p(`environment ${k}: rab-redis receives only REDIS_URL and REDISCLI_AUTH`);
   if (!/--user healthcheck\b/.test(asText(s.healthcheck?.test))) p('healthcheck must run redis-cli --user healthcheck (PING-only, through REDISCLI_AUTH)');
   for (const name of ['rab-api', 'rab-worker']) {
-    const url = String(envOfService(services[name]).REDIS_URL ?? '');
+    const appEnv = envOfService(services[name]);
+    const url = String(appEnv.REDIS_URL ?? '');
     if (!PRODUCTION_REDIS_URL.test(url) || url !== redisUrl) problems.push(`${label}: ${name}: REDIS_URL must be the same required \${REDIS_URL:?...} rab-redis builds the crewflow ACL user from`);
+    // #506 security review L1: the app refuses on boot any REDIS_URL rab-redis would refuse (user crewflow, host rab-redis,
+    // port 6379, 32+ lower-case hex: bundledRedisUrlProblem, redis-connection-profiles.ts), without relying on depends_on.
+    // It does so only while this literal, non-secret marker is pinned; an interpolated or missing value fails here.
+    if (appEnv[BUNDLED_REDIS_MARKER] !== 'true') problems.push(`${label}: ${name}: environment ${BUNDLED_REDIS_MARKER} must be pinned to exactly "true" (the app then refuses any REDIS_URL that is not the bundled rab-redis's)`);
   }
   // The retired keys (H52) never come back, on any service.
   for (const [name, svc] of Object.entries(services)) {

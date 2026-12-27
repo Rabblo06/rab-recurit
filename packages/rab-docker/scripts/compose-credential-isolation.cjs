@@ -93,6 +93,8 @@ const OPS_SENTINEL_APP_URL = `postgresql://crewflow_app:${OPS_SENTINEL_PASSWORD}
 const DB_SENTINEL_PASSWORD = 'SENTINELDBPW0b7e41c9d2a8f3561e'; // gitleaks:allow (synthetic marker, not a credential)
 // Owner decision 2026-11-18: the bundled crewflow_owner password (synthetic marker, not a credential; URL-safe hex-like).
 const APP_SENTINEL_PASSWORD = 'SENTINELAPPPW7d2c90e1b4a6f8c35'; // gitleaks:allow (synthetic marker, not a credential)
+/** #506 security review L2: the password of the synthetic production REDIS_URL (32+ lower-case hex, the bundled rule). */
+const REDIS_SENTINEL_PASSWORD = '5e'.repeat(32);
 const OPS_ONLY_NAMES = ['CREWFLOW_OPS_RUN', 'PG_OPS_APP_DATABASE_URL', 'CREWFLOW_OPS_ACTOR_SOURCE', 'CREWFLOW_OPS_ACTOR_ID', 'CREWFLOW_OPS_CHANGE_REF'];
 
 const PRODUCTION_FILE = 'packages/rab-docker/docker-compose.production.yml';
@@ -147,7 +149,7 @@ const DUMMY_ENV = {
   // Owner decision 5a: the bundled Redis password of the local-build, QA and dev compose files, a synthetic marker.
   CREWFLOW_REDIS_PASSWORD: 'SENTINELREDISPW5a0c1e7b9d3f2468ac', // gitleaks:allow (synthetic marker, not a credential)
   // Owner answer H52 (2026-12-26): production's REDIS_URL (rab-api, rab-worker, and rab-redis, which hashes its password).
-  REDIS_URL: `redis://crewflow:${'5e'.repeat(32)}@rab-redis:6379`,
+  REDIS_URL: `redis://crewflow:${REDIS_SENTINEL_PASSWORD}@rab-redis:6379`,
 };
 
 let failures = 0;
@@ -290,6 +292,32 @@ function appPasswordChecks(rel, services, runtimeNames) {
     const rest = { ...(svc ?? {}) };
     delete rest.environment;
     out.push([!JSON.stringify(rest).includes(APP_SENTINEL_PASSWORD), `${rel}: ${name} carries the crewflow_owner password nowhere outside its environment (health check, command, labels)`]);
+  }
+  return out;
+}
+
+/**
+ * #506 security review L2 (owner answer H52): where the production REDIS_URL password may appear in one rendered model
+ * (rendered with the REDIS_URL sentinel). Pure: [ok, label] pairs. Only REDIS_URL of rab-redis (its entrypoint hashes the
+ * password, then removes it), rab-api and rab-worker may hold it, and each of the three must (so the check is never
+ * vacuous). No other key or service holds it, and nothing outside a service's environment (health check, command,
+ * entrypoint, labels) holds it. Labels name services and keys, never the value.
+ */
+const REDIS_URL_HOLDERS = Object.freeze(['rab-redis', 'rab-api', 'rab-worker']);
+function redisUrlPasswordChecks(rel, services) {
+  const out = [];
+  for (const name of REDIS_URL_HOLDERS) {
+    const value = String(envOf(services[name] ?? {}).REDIS_URL ?? '');
+    out.push([value.includes(REDIS_SENTINEL_PASSWORD), `${rel}: ${name} receives the deploy's REDIS_URL (the planted test value reaches it)`]);
+  }
+  for (const [name, svc] of Object.entries(services)) {
+    const env = envOf(svc ?? {});
+    const allowedKeys = REDIS_URL_HOLDERS.includes(name) ? ['REDIS_URL'] : [];
+    const holders = Object.entries(env).filter(([k, v]) => String(v ?? '').includes(REDIS_SENTINEL_PASSWORD) && !allowedKeys.includes(k)).map(([k]) => k);
+    out.push([holders.length === 0, `${rel}: ${name} carries the Redis password only as REDIS_URL of ${REDIS_URL_HOLDERS.join(', ')}${holders.length ? ` (found in ${holders.join(', ')})` : ''}`]);
+    const rest = { ...(svc ?? {}) };
+    delete rest.environment;
+    out.push([!JSON.stringify(rest).includes(REDIS_SENTINEL_PASSWORD), `${rel}: ${name} carries the Redis password nowhere outside its environment (health check, command, entrypoint, labels)`]);
   }
   return out;
 }
@@ -663,6 +691,7 @@ function main(options = {}) {
     for (const [ok, label] of opsRefusalChecks(rel, services, raw, { production })) check(ok, label);
     for (const [ok, label] of dbPasswordChecks(rel, services)) check(ok, label);
     for (const [ok, label] of appPasswordChecks(rel, services, runtimeNames)) check(ok, label);
+    if (rel === PRODUCTION_FILE || rel === EXTERNAL_FILE) for (const [ok, label] of redisUrlPasswordChecks(rel, services)) check(ok, label);
     for (const [ok, label] of retiredTargetVolumeChecks(rel, model)) check(ok, label);
     if (dbSetup) {
       const external = rel === EXTERNAL_FILE;
@@ -761,6 +790,8 @@ module.exports = {
   opsRefusalChecks,
   dbPasswordChecks,
   appPasswordChecks,
+  redisUrlPasswordChecks,
+  REDIS_SENTINEL_PASSWORD,
   retiredTargetVolumeChecks,
   dbSetupContractChecks,
   dbHardenContractChecks,
