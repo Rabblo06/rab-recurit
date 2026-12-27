@@ -375,6 +375,102 @@ describe('startRealtimeClient', () => {
     });
   });
 
+  describe('R2 item 6 — a mid-stream reset gets the same 0–10 s first-retry spread', () => {
+    /** The connection is reset mid-stream: the read after the next chunk rejects, as a real fetch body does. */
+    function resetStream(fake: FakeReader): void {
+      jest.spyOn(fake.reader, 'read').mockRejectedValueOnce(new TypeError('network error'));
+      fake.push(': keepalive\n\n'); // wakes the pending read; the following read rejects
+    }
+
+    /** Delay until the next fetch, measured in 100 ms steps (fake clock). */
+    async function delayUntilCall(n: number, maxMs = 40_000): Promise<number> {
+      let waited = 0;
+      while (fetchMock.mock.calls.length < n && waited < maxMs) {
+        await jest.advanceTimersByTimeAsync(100);
+        waited += 100;
+      }
+      return waited;
+    }
+
+    it.each([0, 0.5, 0.999])('a reset after the stream connected: the first retry is full jitter over 0–10 s (random %p)', async (r) => {
+      const readers = streamingFetch(fetchMock);
+      const handle = startRealtimeClient({ onEvent: jest.fn(), onStatusChange: jest.fn(), visibility: null, random: () => r });
+      await jest.advanceTimersByTimeAsync(0);
+      resetStream(readers[0]);
+      const waited = await delayUntilCall(2);
+      expect(waited).toBeGreaterThanOrEqual(Math.floor((r * FIRST_RETRY_SPREAD_MS) / 100) * 100);
+      expect(waited).toBeLessThanOrEqual(Math.ceil((r * FIRST_RETRY_SPREAD_MS) / 100) * 100 + 100);
+      expect(waited).toBeLessThanOrEqual(FIRST_RETRY_SPREAD_MS);
+      handle.stop();
+    });
+
+    it('a reset is not the old 0.5–1 s retry: random 0.7 waits ~7 s', async () => {
+      const readers = streamingFetch(fetchMock);
+      const handle = startRealtimeClient({ onEvent: jest.fn(), onStatusChange: jest.fn(), visibility: null, random: () => 0.7 });
+      await jest.advanceTimersByTimeAsync(0);
+      resetStream(readers[0]);
+      await jest.advanceTimersByTimeAsync(6_900);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await jest.advanceTimersByTimeAsync(200);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      handle.stop();
+    });
+
+    it('a reset of a connection that held (backoff already reset) is spread too', async () => {
+      const readers = streamingFetch(fetchMock);
+      const handle = startRealtimeClient({ onEvent: jest.fn(), onStatusChange: jest.fn(), visibility: null, random: () => 0.5 });
+      await jest.advanceTimersByTimeAsync(0);
+      for (let t = 0; t < STABLE_CONNECTION_MS + 1_000; t += 20_000) {
+        readers[0].push(': keepalive\n\n'); // stays inside the watchdog window
+        await jest.advanceTimersByTimeAsync(Math.min(20_000, STABLE_CONNECTION_MS + 1_000 - t));
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      resetStream(readers[0]);
+      await jest.advanceTimersByTimeAsync(4_900);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await jest.advanceTimersByTimeAsync(200);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      handle.stop();
+    });
+
+    it('only the first retry is spread: if the reconnect then fails, the backoff continues (2nd retry 1–2 s)', async () => {
+      const readers = streamingFetch(fetchMock);
+      const handle = startRealtimeClient({ onEvent: jest.fn(), onStatusChange: jest.fn(), visibility: null, random: () => 0.5 });
+      await jest.advanceTimersByTimeAsync(0);
+      fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+      resetStream(readers[0]);
+      await jest.advanceTimersByTimeAsync(5_100); // first: 0.5 × 10 s = 5 s, and that fetch fails
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      await jest.advanceTimersByTimeAsync(1_300); // second: 2 s × 0.75 = 1.5 s
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      await jest.advanceTimersByTimeAsync(300);
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      handle.stop();
+    });
+
+    it('a request that never connected keeps the 0.5–1 s first retry (random → 1)', async () => {
+      fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+      streamingFetch(fetchMock);
+      const handle = startRealtimeClient({ onEvent: jest.fn(), onStatusChange: jest.fn(), visibility: null, random: () => 0.999 });
+      const waited = await delayUntilCall(2);
+      expect(waited).toBeGreaterThanOrEqual(500);
+      expect(waited).toBeLessThanOrEqual(1_000);
+      handle.stop();
+    });
+
+    it("the watchdog's own abort of a silent stream is not a reset: it keeps the 0.5–1 s first retry", async () => {
+      const readers = streamingFetch(fetchMock);
+      const handle = startRealtimeClient({ onEvent: jest.fn(), onStatusChange: jest.fn(), visibility: null, random: () => 0.999 });
+      await jest.advanceTimersByTimeAsync(0);
+      await jest.advanceTimersByTimeAsync(WATCHDOG_MS);
+      expect(readers[0].aborted).toBe(true);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await jest.advanceTimersByTimeAsync(1_100); // a 0–10 s spread at random 0.999 would wait ~10 s
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      handle.stop();
+    });
+  });
+
   describe('R3 client follow-up — `: reconnect` is a planned close, not an error', () => {
     it('is never an event, and the stream that carried it is followed by a 0–10 s first retry', async () => {
       const readers = streamingFetch(fetchMock);

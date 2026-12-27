@@ -30,13 +30,15 @@ import { api } from '../api';
  *  - R3 client follow-up (REFERENCES.md topic 2, (a)2): when the SERVER ended things — a clean end of stream, a
  *    `: reconnect` comment (the shutdown drain's planned close), or any 5xx — the FIRST retry is full jitter over
  *    `random(0, FIRST_RETRY_SPREAD_MS)` instead of 0.5–1 s, so a fleet dropped together does not come back together.
- *    Later retries keep the backoff above. A network error or a watchdog abort keeps the 0.5–1 s first retry (one client
- *    losing its own link is not a fleet event). A `: reconnect` is planned, not a failure: it never grows the backoff.
+ *    Later retries keep the backoff above. A request that fails before the stream connects (offline, DNS) or a watchdog
+ *    abort keeps the 0.5–1 s first retry (one client losing its own link is not a fleet event). A `: reconnect` is
+ *    planned, not a failure: it never grows the backoff.
  *  - 503 + `Retry-After` (the R1 link-down and R3 shutting-down answers): waited the same way as a 429 (+0–20 %), and
  *    never shorter than the backoff already reached. A 503 without a readable Retry-After is an ordinary 5xx. Every
  *    Retry-After (429 or 503) is clamped to [1 s, 5 min].
- *  - A connection reset mid-stream keeps the 0.5–1 s first retry (the spec's `network` case); see the PR for the open
- *    question of spreading that one too.
+ *  - R2 item 6 (owner, accepted 2026-12-25 15:05): a connection RESET mid-stream (the read fails after the stream had
+ *    connected: an instance crash, an ingress reload, the drain's `closeAllConnections()` fallback) is a fleet event too,
+ *    so its first retry gets the same 0–10 s full jitter. The watchdog's own abort of a silent stream is not a reset.
  *  - R2 (refresh before the token's `exp`, then make-before-break) does not apply here: this stream is authenticated by
  *    the `crewflow_session` cookie, never a Bearer token, and the server never closes a cookie stream at an access-token
  *    `exp` (it closes it when the session ends — idle/absolute expiry, revocation — on a security-vector change, a Redis
@@ -142,13 +144,15 @@ export function parseRetryAfter(value: string | null | undefined, now: number = 
 
 /**
  * Why a stream went away, which decides the first retry's window:
- *  - `network`: the request threw, the read failed, or the watchdog aborted a silent stream — 0.5–1 s first retry;
+ *  - `network`: the request threw before the stream connected (offline, DNS), or the watchdog aborted a silent stream —
+ *    0.5–1 s first retry;
+ *  - `reset`: a read failed after the stream had connected (R2 item 6) — full jitter over 0–10 s first;
  *  - `server`: the server ended it (a clean end of stream, any 5xx) — full jitter over 0–10 s first;
  *  - `planned`: the server's `: reconnect` comment came first on a stream open ≥ one keepalive (25 s) — not a failure (backoff resets),
  *    then full jitter.
  * A non-5xx 4xx other than 401/403/429 is also handled as `network` (unchanged behaviour: 0.5–1 s, then the backoff).
  */
-type DropCause = 'network' | 'server' | 'planned';
+type DropCause = 'network' | 'reset' | 'server' | 'planned';
 
 /** True when an SSE frame carries the server's planned-close comment line (`: reconnect`). Comments are never events. */
 function isPlannedCloseFrame(raw: string): boolean {
@@ -202,6 +206,8 @@ export function startRealtimeClient(opts: {
   let retryTimer: Timer = null;
   let hiddenTimer: Timer = null;
   let watchdogTimer: Timer = null;
+  /** Streams the watchdog aborted itself: their read failure is this client's own silent link, not a reset (R2 item 6). */
+  const watchdogAborted = new WeakSet<AbortController>();
   let stableTimer: Timer = null;
   const seenEventIds: string[] = [];
   const seenEventIdSet = new Set<string>();
@@ -248,6 +254,7 @@ export function startRealtimeClient(opts: {
     watchdogTimer = clear(watchdogTimer);
     watchdogTimer = setTimeout(() => {
       watchdogTimer = null;
+      watchdogAborted.add(own); // a silent stream is this client's own link, not a fleet reset (R2 item 6)
       own.abort(); // the pending read rejects → handled as a drop → backoff reconnect
     }, WATCHDOG_MS);
   }
@@ -290,6 +297,8 @@ export function startRealtimeClient(opts: {
     // Set once the server's `: reconnect` comment arrives; a reset right after it is still the planned close.
     let plannedClose = false;
     let connectedAt = 0;
+    // True once the stream connected: a read failing after this is a mid-stream reset (R2 item 6).
+    let streamOpen = false;
     try {
       const sid = getSessionId();
       const response = await fetch(`${api.defaults.baseURL}/realtime/stream`, {
@@ -339,6 +348,7 @@ export function startRealtimeClient(opts: {
       }
       setStatus('connected');
       connectedAt = Date.now();
+      streamOpen = true;
       armWatchdog(own);
       // Only a connection that genuinely HELD resets the backoff (see the file comment).
       stableTimer = clear(stableTimer);
@@ -392,7 +402,9 @@ export function startRealtimeClient(opts: {
       // a server-side end. Either way the first retry is spread over 0–10 s.
       afterDrop(own, plannedClose ? 'planned' : 'server');
     } catch {
-      afterDrop(own, plannedClose ? 'planned' : 'network');
+      // R2 item 6: a read that fails after the stream connected is a reset (fleet event, 0–10 s first retry); a request
+      // that never connected, or the watchdog's own abort, stays `network` (0.5–1 s).
+      afterDrop(own, plannedClose ? 'planned' : streamOpen && !watchdogAborted.has(own) ? 'reset' : 'network');
     }
   }
 
