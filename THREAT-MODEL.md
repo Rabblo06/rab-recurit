@@ -16184,30 +16184,34 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **SQL:** none. **Server:** no change.
 - **Tests:** `cache-policy.spec.tsx` (also: unclassified keys fail closed; key-factory keys swept; widened sensitive-segment sweep), `normalized-cache.spec.tsx`, `focus-marking.spec.tsx`, `features/venues/CreateVenueDrawer.spec.tsx` (edit updates every cached list without a refetch), `RoleEditor.spec.tsx` (a cached definition with a since-removed permission is never shown, editable or saved), `PayrollRunsView.spec.tsx` (a cached payroll.approve never shows Finalise), `AiAgentsU6.spec.tsx` (the agent role saves from the fresh flags), `ShiftApprovalDrawer.spec.tsx` (a cached pay rate never shows beside Approve).
 
-## 2026-12-26 — iPhone: turning off your own two-factor while the organisation requires it signs you out everywhere (owner H67 (2a), "same as Twenty"; branch tw-fe/h67-turn-off-iphone; client only, no SQL)
+## 2026-12-26 (reworked 2026-12-27) — iPhone: turning off your own two-factor signs you out on all devices; never while the organisation requires it (owner rules R.1, 26 Dec 21:00, which replace H67 (2a); branch tw-fe/h67-turn-off-iphone; client only, no SQL)
 
-- **Surface:** `packages/rab-iphone/Crewflow/Features/Authentication/TwoFactor/TwoFactorAPI.swift` (`disable` returns the
-  server's `signedOut`, decoded leniently), `TwoFactorProofFlow.swift` (warning; new `.signedOut` outcome) and
-  `AccountSecurityScreen.swift` ("Turn off 2FA" no longer hidden while enforced; on `.signedOut` it calls
-  the new `SessionCoordinator.endSessionEndedByServer()` and skips the status re-read; the enforced caption and the
-  warning say "You’ll be signed out on all devices." before the member confirms). The server side is tw-be's. Same contract and reasoning as
-  the web (tw-fe/h67-turn-off-web) and Android (tw-fe/h67-turn-off-android) entries.
-- **Twenty reference:** `twenty-front/src/modules/settings/two-factor-authentication/components/DeleteTwoFactorAuthenticationMethod.tsx:76-77`,
-  `:103-110`. Crewflow's server, not only the client, ends every session.
+- **Surface:**
+  - `packages/rab-iphone/Crewflow/Features/Authentication/TwoFactor/TwoFactorAPI.swift`: `disable` returns the server's `signedOut`, decoded leniently. `MFA_REQUIRED_BY_ORGANISATION`, and an older server's `MFA_REQUIRED_BY_POLICY`, both read "Your organisation requires two-factor authentication for your account, so it can't be turned off."
+  - `TwoFactorProofFlow.swift`: the warning "Your authenticator and recovery codes will stop working. You'll be signed out on all devices." is shown before every turn-off is confirmed, and there is a new `.signedOut` outcome.
+  - `AccountSecurityScreen.swift`: while enforced, there is no "Turn off 2FA" and the card says why. On `.signedOut` it calls the new `SessionCoordinator.endSessionEndedByServer()` and skips the status re-read.
+  - The server side is tw-be's. Same contract and reasoning as the web (#518) and Android (#519) entries.
+- **Twenty reference (main 1cfdd015):** `twenty-front/src/modules/settings/two-factor-authentication/components/DeleteTwoFactorAuthenticationMethod.tsx:76-77` and `:103-110` (warning copy). Crewflow is stricter by owner rule. Twenty lets a member delete the method under enforcement and doesn't end other sessions. Here the switch blocks turn-off, and turning off ends every session.
 - **Actor → action → consequence considered:**
-  - *A member turns two-factor off to dodge the organisation's rule:* allowed (H67 (2a)); every session ends and the next
-    sign-in answers 409 `enroll` (in-app set-up from #505, or "update the app" on an older build via `mfa-enrol`).
-  - *A stale cached status, or a malformed body:* only a literal `true` signs out; anything else is the 204 case, and a
-    server that already turned two-factor off is never reported as a failure. A revoked session the app failed to
-    notice still ends on its next 401 (refresh refused → `handleSessionExpired`).
-  - *Signing out after the server already revoked:* `endSessionEndedByServer()` sends nothing (no `/auth/logout`, no
-    push deactivate: the server already ended every session). It moves the session epoch on, so late responses are
-    dropped, then wipes the Keychain session, cancels in-flight requests and clears the local push registration. The
-    remembered account stays, as after a normal sign-out; it is not shown as an expired session. Nothing else is kept.
-  - *An older server's 403 `MFA_REQUIRED_BY_POLICY`, a wrong code or a wrong password:* shown on the screen, never resent,
-    never a sign-out.
-- **Tests:** `CrewflowTests/TwoFactor/TwoFactorTurnOffPolicyTests.swift` (new): `{signedOut: true}` → `.signedOut`, sent
-  once, nothing typed kept; 204 → `.turnedOff`; `"true"`, 1, false, null and `{}` → `.turnedOff` with no error; the
-  lenient decoder; a wrong code and the older refusal never sign out. `CrewflowTests/SessionTests.swift`
-  `testSessionEndedByServerWipesLocallyWithoutCallingLogout`: no request at all, tokens, user and push registration
-  cleared, epoch moved on, no expiry notice. XCTest runs in CI only (no macOS here).
+  - *A member turns two-factor off to dodge the organisation's rule:* the card offers no way, and a stale screen's request is refused by the server (403). It is shown on the screen and never signs out.
+  - *A thief with an unlocked phone turns two-factor off:* it needs the password and a current code, and every session, the thief's included, ends at once.
+  - *A stale cached status, or a malformed body:* only a literal `true` signs out. Anything else is the 204 case (an older server), and a server that already turned two-factor off is never reported as a failure. A revoked session the app failed to notice still ends on its next 401 (refresh refused → `handleSessionExpired`).
+  - *Signing out after the server already revoked:* `endSessionEndedByServer()` sends nothing (no `/auth/logout`, no push deactivate), because the server already ended every session.
+    - It moves the session epoch on, so late responses are dropped.
+    - It then wipes the Keychain session, cancels in-flight requests and clears the local push registration.
+    - The remembered account stays, as after a normal sign-out, and it is not shown as an expired session.
+  - *A wrong code or a wrong password:* shown on the screen, never resent, never a sign-out.
+- **Docs:** `docs/API_CONTRACT_MAP.md`:
+  - the `/auth/mfa/disable` row follows R.1;
+  - the `/auth/login` row no longer names the removed `AUTH_MFA_ENFORCE_*` flags; it describes the in-app setup at sign-in (`mfa-enrol`).
+- **Tests:**
+  - `CrewflowTests/TwoFactor/TwoFactorTurnOffPolicyTests.swift`:
+    - `{signedOut: true}` → `.signedOut`, sent once, nothing typed kept;
+    - an older server's 204 → `.turnedOff`;
+    - `"true"`, 1, false, null and `{}` → `.turnedOff` with no error;
+    - the lenient decoder;
+    - a wrong code never signs out;
+    - the organisation's refusal (both codes) shows the "can't be turned off" text, is never resent and never signs out.
+  - `TwoFactorSettingsTests.swift`: both refusal codes map to that text.
+  - `SessionTests.swift` `testSessionEndedByServerWipesLocallyWithoutCallingLogout`: no request at all; tokens, user and push registration cleared; epoch moved on; no expiry notice.
+  - XCTest runs in CI only (no macOS here).

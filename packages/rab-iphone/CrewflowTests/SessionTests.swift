@@ -249,7 +249,7 @@ final class SessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(session.phase, .reauthRequired)
     }
 
-    /// H67 (2a): turning two-factor off under the organisation's policy
+    /// Owner rules R.1: turning off your own two-factor
     /// already revoked every session server-side. The app drops its local
     /// session without calling /auth/logout or push deactivate (the access
     /// token is dead, and the push row was revoked with the sessions).
