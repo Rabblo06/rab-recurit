@@ -217,6 +217,15 @@ export class VenueService {
   }
 
   /**
+   * BUG-035: a venue returned by a write (create, update, archive, restore) gets the same member-access projection as
+   * `get()` and `list()`, so a custom workspace-member never receives a field their roles hide (for example the site
+   * contact) in a write response, and every caller gets one response shape. A no-op for every other caller.
+   */
+  private async projectTx(manager: EntityManager, ctx: AuthContext, venue: Venue): Promise<Venue> {
+    return this.memberAccess.project(await this.memberAccess.resolveTx(manager, ctx, 'venue'), venue);
+  }
+
+  /**
    * READ-only variant of `assertVenueOwned`: identical, plus one branch for a custom workspace-member, who may read
    * the venues their workspace OWNER created (creator-based ownership is unchanged — the record still belongs to
    * that Manager). Never used on a write path; writes stay on `assertVenueOwned` (the caller's own `created_by`).
@@ -257,7 +266,7 @@ export class VenueService {
         createdBy: ctx.userId,
         workspaceId: ctx.workspaceId ?? undefined,
       });
-      return manager.save(venue);
+      return this.projectTx(manager, ctx, await manager.save(venue));
     });
   }
 
@@ -290,7 +299,7 @@ export class VenueService {
           metadata: { before, after },
         });
       }
-      return manager.findOneByOrFail(Venue, { id });
+      return this.projectTx(manager, ctx, await manager.findOneByOrFail(Venue, { id }));
     });
     await this.entityCache.invalidate('venue', id);
     return result;
@@ -430,7 +439,7 @@ export class VenueService {
       assertTransition(ARCHIVE_TRANSITIONS, archiveStateOf(venue.archivedAt), ArchiveState.ARCHIVED);
       await manager.update(Venue, id, { status: VenueStatus.ARCHIVED, archivedAt: () => 'now()', archivedBy: ctx.userId } as never);
       await this.auditService.record(manager, ctx, AuditAction.VENUE_ARCHIVED, { entityType: 'venue', entityId: id, metadata: { name: venue.name } });
-      return manager.findOneByOrFail(Venue, { id });
+      return this.projectTx(manager, ctx, await manager.findOneByOrFail(Venue, { id }));
     });
     await this.entityCache.invalidate('venue', id);
     return result;
@@ -450,7 +459,7 @@ export class VenueService {
       assertTransition(VENUE_TRANSITIONS, venue.status, VenueStatus.ACTIVE);
       await manager.update(Venue, id, { status: VenueStatus.ACTIVE, archivedAt: null, archivedBy: null });
       await this.auditService.record(manager, ctx, AuditAction.VENUE_RESTORED, { entityType: 'venue', entityId: id, metadata: { name: venue.name } });
-      return manager.findOneByOrFail(Venue, { id });
+      return this.projectTx(manager, ctx, await manager.findOneByOrFail(Venue, { id }));
     });
     await this.entityCache.invalidate('venue', id);
     return result;

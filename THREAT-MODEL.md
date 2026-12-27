@@ -16183,3 +16183,26 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **The cache is never an access control.** The server authorises every request (guard → service → org-scoped query → RLS) and stays the source of truth.
 - **SQL:** none. **Server:** no change.
 - **Tests:** `cache-policy.spec.tsx` (also: unclassified keys fail closed; key-factory keys swept; widened sensitive-segment sweep), `normalized-cache.spec.tsx`, `focus-marking.spec.tsx`, `features/venues/CreateVenueDrawer.spec.tsx` (edit updates every cached list without a refetch), `RoleEditor.spec.tsx` (a cached definition with a since-removed permission is never shown, editable or saved), `PayrollRunsView.spec.tsx` (a cached payroll.approve never shows Finalise), `AiAgentsU6.spec.tsx` (the agent role saves from the fresh flags), `ShiftApprovalDrawer.spec.tsx` (a cached pay rate never shows beside Approve).
+
+## 2026-12-27 — BUG-035: venue write responses use the same member-access projection as GET (Low, pre-existing; branch fix/bug-035; no SQL)
+
+### Before
+`VenueService.create`, `update`, `archive` and `restore` returned the raw `Venue` entity, while `get` and `list` returned
+`memberAccess.project(policy, venue)`. For every caller who can write a venue today the projection is the identity (a
+custom workspace-member role can never hold `venue.create` / `venue.edit`: the database trigger
+`enforce_member_role_permission_allowlist` refuses them), so no hidden field was exposed. But the write path had no
+projection at all: any future grant, job or service reaching a venue write as a restricted caller would have returned
+fields their roles hide (for example the site `contact`, hidden by default).
+
+### Actor → action → consequence closed
+A restricted caller (custom workspace-member) reaching a venue write by any path → gets only the properties their roles
+leave visible, as on GET. Every other caller: unchanged response, now provably the same shape as GET.
+
+### Mechanism
+`VenueService.projectTx(manager, ctx, venue)`, resolved in the write's own transaction, applied to all four writes.
+
+### Tests
+Unit `venue-write-projection.spec.ts`: each write returns only the visible properties to a restricted caller (fails on
+main) and the record unchanged to an unrestricted one. `venue-write-projection.integration.spec.ts`: create, update,
+archive and restore answer with exactly GET's fields; the database refuses `venue.create` / `venue.edit` on a member role
+(23514).
