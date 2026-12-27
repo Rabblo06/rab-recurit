@@ -16292,7 +16292,10 @@ no reuse detection.
   `auth/auth.resolver.ts:509, 560, 980, 993`). Only the ceiling changes (table CHECK and the `login_handoff_create`
   clamp, 60 s → 900 s; `AUTH_LOGIN_HANDOFF_TTL_SECONDS` default 30 → 900, max 900). Burn-first single use, audience,
   workspace, suspension, security-version and live-source-session checks, the cap of 5 live hand-overs per user, RLS
-  (ENABLE + FORCE), policies and grants are unchanged.
+  (ENABLE + FORCE), policies and grants are unchanged. The four migration statements that §115 did not hold verbatim (the
+  `down()` count `SELECT count(*)::int AS n ...`, the `SET LOCAL ROLE rab_secure_owner` / `RESET ROLE` switch, the
+  `pg_has_role` pre-check and the catalogue post-condition) were approved as built by the owner, H121, 27 Dec 22:40
+  (SQL-REVIEW §126); no SQL text changed.
 
   **SECURITY TRADE-OFF (H65, owner-chosen to match Twenty).**
   - *Convenience chosen:* a hand-over link stays usable for up to 15 minutes instead of 30 seconds (60 s ceiling).
