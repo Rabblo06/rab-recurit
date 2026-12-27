@@ -142,10 +142,11 @@ Set<RealtimeRefresh> realtimeRefreshesFor(
 ///   over 0–10 s instead of 0.5–1 s, so phones a deploy dropped together do
 ///   not return together. R2 item 6: a stream that opened and was then reset
 ///   gets the same 0–10 s first retry. A request that fails before the stream
-///   opens, or a watchdog drop, keeps the 0.5–1 s first retry. A `: reconnect` on a stream up ≥ one keepalive is a
-///   planned close, not a failure: the backoff starts over, also when the
-///   connection then resets or goes silent instead of ending cleanly. The
-///   reconnect reconcile waits 0–2 s of jitter.
+///   opens, or a watchdog drop, keeps the 0.5–1 s first retry. A
+///   `: reconnect` on a stream up ≥ one keepalive is a planned close, not a
+///   failure: the backoff starts over, also when the connection then resets
+///   or goes silent instead of ending cleanly. The reconnect reconcile waits
+///   0–2 s of jitter.
 /// - Watchdog: no byte for 2 × keepalive (50 s) → dropped and reconnected.
 /// - Foreground only (closed on paused/detached, reopened on resume; the
 ///   shells run their own resume reconcile). After a reconnect that followed a
@@ -420,9 +421,8 @@ class RealtimeConnectionService extends ChangeNotifier
   }
 
   /// R3: the server ended things (R2 item 6: or an open stream was reset).
-  /// A planned close is not a failure (the
-  /// backoff starts over); the first retry is full jitter over 0–10 s; later
-  /// ones keep the backoff.
+  /// A planned close is not a failure (the backoff starts over); the first
+  /// retry is full jitter over 0–10 s; later ones keep the backoff.
   Duration _afterServerEnd({required bool planned}) {
     if (planned) _attempt = 0;
     if (_attempt == 0) {
