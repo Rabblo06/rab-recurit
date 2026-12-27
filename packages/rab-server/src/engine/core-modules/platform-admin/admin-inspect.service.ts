@@ -216,14 +216,21 @@ export class AdminInspectService {
     if (!membership) return 0;
     const [{ previous }] = await manager.query<Array<{ previous: string | null }>>(`SELECT current_setting('rab.organisation_id', true) AS previous`);
     await manager.query(`SELECT set_config('rab.organisation_id', $1, true)`, [membership.organisation_id]);
+    const restore = () => manager.query(`SELECT set_config('rab.organisation_id', $1, true)`, [previous ?? '']);
+    let count: number;
     try {
-      const [, count] = await manager.query<[unknown[], number]>(
+      const [, rowCount] = await manager.query<[unknown[], number]>(
         `UPDATE core.admin_inspect_session SET ended_at = now() WHERE admin_user_id = $1 AND ended_at IS NULL`,
         [adminUserId],
       );
-      return count ?? 0;
-    } finally {
-      await manager.query(`SELECT set_config('rab.organisation_id', $1, true)`, [previous ?? '']);
+      count = rowCount ?? 0;
+    } catch (error) {
+      // #573 delta review L-4: after a failed statement the transaction is aborted (25P02), so the restore fails too.
+      // Try it, never let its error replace the real one; the caller's transaction rolls back either way.
+      await restore().catch(() => undefined);
+      throw error;
     }
+    await restore();
+    return count;
   }
 }

@@ -472,7 +472,6 @@ export const ADMIN_ERROR_TEXT: Record<string, string> = {
   // AS-12 (tw-be #573): starting Inspect without the Admin Inspect right, or without your own two-factor.
   INSPECT_NOT_ALLOWED: 'You can’t use Admin Inspect. It needs the Admin Inspect right, which another platform admin turns on for you, and two-factor authentication on your own account.',
   PLATFORM_ADMIN_SELF_ACCESS_CHANGE: 'You can’t change your own Admin Inspect access. Ask another platform admin.',
-  MFA_ENROLMENT_REQUIRED: 'Set up two-factor on your own account first. You need it to change Admin Inspect access.',
   QUEUE_ACTION_NOT_ALLOWED: 'This action isn’t available on this queue.',
   INVALID_JOB_IDS: 'Select between 1 and 100 jobs.',
   NO_BODY: 'This email carried a one-time link that was cleared. Ask the user to request a new link.',

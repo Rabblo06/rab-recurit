@@ -47,7 +47,7 @@ describeIfDb('AS-12: Admin Inspect needs can_impersonate and two-factor, like Tw
     (await owner.query(`SELECT count(*)::int AS n FROM core.admin_inspect_session WHERE admin_user_id = $1 AND ended_at IS NULL`, [adminUserId]))[0].n as number;
   const audits = async (action: string, where: { actor?: string; target?: string }) =>
     (await owner.query(
-      `SELECT metadata FROM core.audit_log WHERE action = $1 AND ($2::uuid IS NULL OR user_id = $2) AND ($3::uuid IS NULL OR target_user_id = $3) ORDER BY created_at`,
+      `SELECT metadata FROM core.audit_log WHERE action = $1 AND ($2::uuid IS NULL OR actor_user_id = $2) AND ($3::uuid IS NULL OR target_user_id = $3) ORDER BY created_at`,
       [action, where.actor ?? null, where.target ?? null],
     )) as Array<{ metadata: Record<string, unknown> }>;
   const startInspect = (token: string, targetUserId: string) => http().post(`/rest/v1/admin/inspect/${targetUserId}`).set(bearer(token)).send();
@@ -201,12 +201,12 @@ describeIfDb('AS-12: Admin Inspect needs can_impersonate and two-factor, like Tw
     expect(await flagOf(other.userId)).toBe(false);
   });
 
-  it('ABUSE: an actor without two-factor is refused (403 MFA_ENROLMENT_REQUIRED, audited) even with a session step-up; nothing changes', async () => {
+  it('ABUSE: an actor without two-factor is refused (403 STEP_UP_MFA_ENROLMENT_REQUIRED, audited) even with a session step-up; nothing changes', async () => {
     const { admins } = await seeded('as12f', 1);
     const [actor, other] = admins as [TestIdentity, TestIdentity];
     const token = await factory.login(actor); // fresh sign-in = a session step-up grant; it never stands in for a code
     const res = await setAccess(token, other.userId, { canImpersonate: true, code: '123456', reason: 'actor has no factor' });
-    expect({ status: res.status, code: res.body.code }).toEqual({ status: 403, code: 'MFA_ENROLMENT_REQUIRED' });
+    expect({ status: res.status, code: res.body.code }).toEqual({ status: 403, code: 'STEP_UP_MFA_ENROLMENT_REQUIRED' });
     expect(await flagOf(other.userId)).toBe(false);
     const failures = await audits('auth.step_up_failed', { target: actor.userId });
     expect(failures.map((f) => f.metadata.reason)).toContain('mfa_enrolment_required');

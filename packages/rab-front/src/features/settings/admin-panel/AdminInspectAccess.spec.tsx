@@ -105,11 +105,9 @@ it('an admin without two-factor of their own: the set-up-first message, nothing 
   expect(patch).not.toHaveBeenCalled();
 });
 
-it.each([
-  [409, 'PLATFORM_ADMIN_SELF_ACCESS_CHANGE'],
-  [403, 'MFA_ENROLMENT_REQUIRED'],
-])('a %s %s refusal shows its own line and changes nothing', async (status, code) => {
-  patch.mockRejectedValue(axiosError(status, { code, message: 'server text' }));
+it('a 409 PLATFORM_ADMIN_SELF_ACCESS_CHANGE refusal shows its own line and changes nothing', async () => {
+  const code = 'PLATFORM_ADMIN_SELF_ACCESS_CHANGE';
+  patch.mockRejectedValue(axiosError(409, { code, message: 'server text' }));
   renderTable([me, row({ canImpersonate: false })]);
   fireEvent.click(screen.getByRole('button', { name: 'Turn on' }));
   const dialog = screen.getByRole('dialog');
@@ -118,6 +116,22 @@ it.each([
   fireEvent.click(confirmButton(dialog, 'Turn on'));
   expect(await within(dialog).findByText(ADMIN_ERROR_TEXT[code]!)).toBeTruthy();
   expect(screen.getByRole('dialog')).toBeTruthy();
+});
+
+it('403 STEP_UP_MFA_ENROLMENT_REQUIRED (#573, the same code as #529): the set-up-first state, the field goes away, nothing more is sent', async () => {
+  patch.mockRejectedValue(axiosError(403, { code: 'STEP_UP_MFA_ENROLMENT_REQUIRED', message: 'Turn on two-factor authentication for your own account first.' }));
+  renderTable([me, row({ canImpersonate: false })]);
+  fireEvent.click(screen.getByRole('button', { name: 'Turn on' }));
+  const dialog = screen.getByRole('dialog');
+  await fill(dialog);
+  await waitFor(() => expect(confirmButton(dialog, 'Turn on').disabled).toBe(false));
+  fireEvent.click(confirmButton(dialog, 'Turn on'));
+  expect(await within(dialog).findByText(OWN_CODE_SET_UP_FIRST)).toBeTruthy();
+  expect(within(dialog).queryByLabelText('Your authenticator code')).toBeNull();
+  expect(confirmButton(dialog, 'Turn on').disabled).toBe(true);
+  fireEvent.submit(dialog.querySelector('form')!);
+  await new Promise((r) => setTimeout(r, 0));
+  expect(patch).toHaveBeenCalledTimes(1);
 });
 
 it('a wrong code is shown under the code field', async () => {

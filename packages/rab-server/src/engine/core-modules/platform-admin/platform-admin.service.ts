@@ -187,7 +187,7 @@ export class PlatformAdminService {
    *   4. `canImpersonate` must be a boolean → 400; never yourself → 409 `PLATFORM_ADMIN_SELF_ACCESS_CHANGE` (an admin
    *      must not hand themselves Inspect: new admins start without it, H86);
    *   5. the actor's OWN two-factor and a fresh current code in this request (`assertFreshCurrentCode`): two-factor off →
-   *      403 `MFA_ENROLMENT_REQUIRED`, no code → 403 `STEP_UP_MFA_REQUIRED`, wrong or replayed → 403 `STEP_UP_MFA_INVALID`
+   *      403 `STEP_UP_MFA_ENROLMENT_REQUIRED`, no code → 403 `STEP_UP_MFA_REQUIRED`, wrong or replayed → 403 `STEP_UP_MFA_INVALID`
    *      (each audited by StepUpReauthService; a session grant never stands in);
    *   (before 5, the target must be an ACTIVE platform admin, 404 otherwise, so a wrong target spends no code);
    *   6. one transaction under `PLATFORM_ADMIN_MEMBERSHIP_LOCK`: the actor re-checked, the target re-checked (404), the value read (§121 read) and written (§121 write); turning it off ends that
@@ -218,7 +218,7 @@ export class PlatformAdminService {
     if (!exists) throw new NotFoundException('Platform admin not found.');
     await this.stepUpReauth.assertFreshCurrentCode(stepUpCtxOf(actorCtx), input?.code, {
       requiredMessage: 'Enter the code from your authenticator app to change Admin Inspect access.',
-      notEnabled: new ForbiddenException({ code: 'MFA_ENROLMENT_REQUIRED', message: 'Turn on two-factor authentication for your own account first.' }),
+      notEnabled: new ForbiddenException({ code: 'STEP_UP_MFA_ENROLMENT_REQUIRED', message: 'Turn on two-factor authentication for your own account first.' }),
     });
     return this.tenantContext.runInTenantContext(
       actorBinding,

@@ -16444,7 +16444,7 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   - An admin with a stolen session (no authenticator) hands Inspect to an accomplice admin, or to themselves: the change
     needs the actor's OWN two-factor and a fresh current code in that request (`assertFreshCurrentCode`; owner H100, Twenty
     admin-panel-server-admin.service.ts:74-86): no code → 403 `STEP_UP_MFA_REQUIRED`, wrong or replayed → 403
-    `STEP_UP_MFA_INVALID`, actor without two-factor → 403 `MFA_ENROLMENT_REQUIRED`; each audited (`auth.step_up_failed`),
+    `STEP_UP_MFA_INVALID`, actor without two-factor → 403 `STEP_UP_MFA_ENROLMENT_REQUIRED`; each audited (`auth.step_up_failed`),
     nothing changes. A session step-up grant never stands in. Never yourself: 409 `PLATFORM_ADMIN_SELF_ACCESS_CHANGE`.
   - The right is switched off while an inspect session is open: the guard re-reads it per request (the header stops
     resolving at once) and the PATCH ends that admin's open inspect rows in the same transaction.
@@ -16464,7 +16464,7 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   nothing written); the right without two-factor 403, two-factor without the right 403, both → 201; the right switched
   off makes an open session read as the admin again; a fresh code gives the right (audited before → after) and taking it
   away ends the open inspect session; no code / wrong / replayed → 403 with nothing changed; an actor without two-factor →
-  403 `MFA_ENROLMENT_REQUIRED`; never yourself 409; not an admin / unknown → 404 (no code spent); plain manager 403;
+  403 `STEP_UP_MFA_ENROLMENT_REQUIRED`; never yourself 409; not an admin / unknown → 404 (no code spent); plain manager 403;
   bad body 400; a re-grant starts false; no tenant context → no row. Unit: the migration's post-condition and refusals.
   The suites that read through Inspect (admin-inspect-*, sc05, profile-devices-sessions, navigation-layout) now use an
   admin with the right and two-factor (`TestIdentityFactory.loginInspectReady`); lane-d's inspect row now expects the
@@ -16496,15 +16496,20 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
     changes SQL text, drafted in plan-docs/573-L1-SQL-DRAFT.md, not built.
   - I-1 (owner decision): with "never yourself" and new admins false, a single-admin deployment can never use Inspect.
     Fails closed; no code change.
+  - Delta review (f736202ec), fixed: L-4, `endAllForAdminTx` restores the caller's organisation binding only on success.
+    On failure it tries the restore, swallows the restore's own error (an aborted transaction answers 25P02) and rethrows the
+    original error (unit test). I-5, `POST /rest/v1/admin/inspect/:id` is throttled like the admin-panel mutations
+    (20 a minute, `@RateLimitRequired`: 503 when the limiter's Redis is down), so refusals cannot flood the audit log.
+    I-6 accepted: if the refusal's audit write itself fails, the 403 becomes a 500 (still a denial).
 
 ## 2026-12-27 — Web: a per-platform-admin "Admin Inspect" switch (AS-12, owner H86 + H100, like Twenty's `canImpersonate`; tw-fe, on top of tw-be #573; client only, no SQL)
 
-- **Surface:** `packages/rab-front/src/features/settings/admin-panel/PlatformAdminsTable.tsx` (an "Admin Inspect" column and its dialog), `adminPanelApi.ts` (`setPlatformAdminAccess`, the optional `canImpersonate` row field, three refusal lines). Calls only #573's `PATCH /admin/platform-admins/:userId/access` with `{ canImpersonate, reason, code }`. No new stored data.
+- **Surface:** `packages/rab-front/src/features/settings/admin-panel/PlatformAdminsTable.tsx` (an "Admin Inspect" column and its dialog), `adminPanelApi.ts` (`setPlatformAdminAccess`, the optional `canImpersonate` row field, two refusal lines). Calls only #573's `PATCH /admin/platform-admins/:userId/access` with `{ canImpersonate, reason, code }`. No new stored data.
 - **Twenty reference:** `twenty-server/src/engine/core-modules/admin-panel/services/admin-panel-server-admin.service.ts` `updateServerAdminAccess` (`assertFreshStepUpAuthenticationOrThrow` for impersonation rights). Behaviour re-implemented, nothing copied.
 - **Actor → action → consequence considered:**
-  - A platform admin turns another admin's Inspect right on or off → a reason and their own current authenticator code in the same request (the R.4 dialog, as for adding or removing an admin; the shared "Confirm it's you" prompt never opens). An admin without two-factor sees "Set up two-factor on your own account first." and nothing is sent; the server refuses anyway (403 `MFA_ENROLMENT_REQUIRED`).
+  - A platform admin turns another admin's Inspect right on or off → a reason and their own current authenticator code in the same request (the R.4 dialog, as for adding or removing an admin; the shared "Confirm it's you" prompt never opens). An admin without two-factor sees "Set up two-factor on your own account first." and nothing is sent; the server refuses anyway (403 `STEP_UP_MFA_ENROLMENT_REQUIRED`, the same code as #529, which switches the dialog to that state).
   - An admin tries to give themselves Inspect → no switch on their own row; the server refuses (409 `PLATFORM_ADMIN_SELF_ACCESS_CHANGE`), and the dialog shows that line.
   - The list does not (yet) return `canImpersonate` → no column and no switch. The state is never guessed, so the screen cannot claim a right is off when it is on. The list field needs SQL in `core.admin_list_platform_admins()`, drafted by tw-be for the owner.
   - Starting Inspect without the right → 403 `INSPECT_NOT_ALLOWED` has its own line in the admin error map (the web start control stays off, owner D3).
 - **Fail closed:** every rule is the server's (`PlatformAdminService.setAccess`: never yourself, active admin target, reason, the actor's own two-factor and a fresh code, audited, ends open inspect sessions on turn-off). The client only hides what the server would refuse.
-- **Tests:** `features/settings/admin-panel/AdminInspectAccess.spec.tsx`: no column without the field; On/Off per row and no switch for yourself; turn on sends exactly `{ canImpersonate: true, reason, code }` with `_stepUpRetried`; turn off says sessions end; an admin without two-factor can send nothing; 409 self-change and 403 enrolment-required show their lines and change nothing; a wrong code; the `INSPECT_NOT_ALLOWED` line.
+- **Tests:** `features/settings/admin-panel/AdminInspectAccess.spec.tsx`: no column without the field; On/Off per row and no switch for yourself; turn on sends exactly `{ canImpersonate: true, reason, code }` with `_stepUpRetried`; turn off says sessions end; an admin without two-factor can send nothing; 409 self-change shows its line and changes nothing; 403 `STEP_UP_MFA_ENROLMENT_REQUIRED` switches the dialog to set-up-first; a wrong code; the `INSPECT_NOT_ALLOWED` line.
