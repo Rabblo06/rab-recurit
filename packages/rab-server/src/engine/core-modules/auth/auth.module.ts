@@ -4,6 +4,7 @@ import { JwtModule } from '@nestjs/jwt';
 
 import { ThrottlerRedisClientModule } from '../throttler/throttler-redis-client.module';
 import { AwaitCacheDeletesInterceptor } from '../session-snapshot-cache/await-cache-deletes.interceptor';
+import { SessionSnapshotCacheService } from '../session-snapshot-cache/session-snapshot-cache.service';
 import { AuthController } from './controllers/auth.controller';
 import { GoogleAuthController } from './controllers/google-auth.controller';
 import { MicrosoftAuthController } from './controllers/microsoft-auth.controller';
@@ -70,6 +71,8 @@ import { OrganisationSuspendedGuard } from './guards/organisation-suspended.guar
     UserSessionCacheService,
     // Recruit §7 (H47 Y3): a request answers only after its session-cache deletes land (USER_SESSION_SNAPSHOT_CACHE_ENABLED only).
     { provide: APP_INTERCEPTOR, useClass: AwaitCacheDeletesInterceptor },
+    // Recruit §7 PR B: the session-snapshot cache (USER_SESSION_SNAPSHOT_CACHE_ENABLED, default false).
+    SessionSnapshotCacheService,
     OrganisationAuthProvidersService,
     UserAuthIdentityService,
     OAuthTransactionStateService,
@@ -117,6 +120,7 @@ import { OrganisationSuspendedGuard } from './guards/organisation-suspended.guar
     SecurityVersionService,
     AuthContextCacheService,
     UserSessionCacheService,
+    SessionSnapshotCacheService,
     OrganisationAuthProvidersService,
     UserAuthIdentityService,
     StepUpReauthService,

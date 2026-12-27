@@ -15,6 +15,7 @@ import {
 } from './user-session-cache-invalidation';
 import { tripCacheDeleteBreaker } from '../../session-snapshot-cache/cache-delete-breaker';
 import { trackPendingCacheDelete } from '../../session-snapshot-cache/pending-cache-deletes';
+import { bumpSessionSnapshotGenerations } from '../../session-snapshot-cache/session-snapshot-generations';
 
 /**
  * C1 session cache ("Cache 1", `USER_SESSION_CACHE_ENABLED`, default false), deliberately SEPARATE from
@@ -311,6 +312,8 @@ export class UserSessionCacheService implements UserSessionCacheInvalidator, OnM
    * `ok: false`.
    */
   async invalidate(target: UserSessionCacheTarget, reason: string): Promise<{ ok: boolean; deleted: number }> {
+    // §7 PR B, F-1: the target's generation counter first, then the delete (no-op unless the session-snapshot cache is on).
+    await bumpSessionSnapshotGenerations(target);
     const index = this.indexKey(target);
     let deleted = 0;
     try {

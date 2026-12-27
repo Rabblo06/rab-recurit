@@ -73,6 +73,36 @@ interface SecurityRow {
 /** M3: the security row plus the session-liveness flags and whether the `last_seen_at` bump is due, from ONE statement. */
 interface SecurityAndLivenessRow extends SecurityRow, SessionLivenessFlags {
   bump_due: boolean;
+  /** S6-1 (owner H47 Y9): PostgreSQL's own clock and the session's deadlines, read only to bound a session-snapshot cache TTL. */
+  db_now: Date | string | null;
+  idle_expires_at: Date | string | null;
+  absolute_expires_at: Date | string | null;
+}
+
+/**
+ * S6-1 (recruit §7, owner H47 Y9): the session's deadlines and PostgreSQL's `now()`, from the same statement and snapshot as
+ * the security row. Used only to bound the session-snapshot cache entry's TTL by DATABASE time (never the app clock); never
+ * to decide liveness (the flags above decide that, unchanged). Null when the statement did not run (an AUTH_CONTEXT_CACHE hit)
+ * or a deadline is missing (a pre-P2.2 row, or no session row): the entry is then not cached.
+ */
+export interface SessionDeadlines {
+  dbNowMs: number;
+  idleExpiresAtMs: number;
+  absoluteExpiresAtMs: number;
+}
+
+function toMs(value: Date | string | null | undefined): number | null {
+  if (value === null || value === undefined) return null;
+  const ms = value instanceof Date ? value.getTime() : new Date(value).getTime();
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function deadlinesOf(row: SecurityAndLivenessRow): SessionDeadlines | null {
+  const dbNowMs = toMs(row.db_now);
+  const idleExpiresAtMs = toMs(row.idle_expires_at);
+  const absoluteExpiresAtMs = toMs(row.absolute_expires_at);
+  if (dbNowMs === null || idleExpiresAtMs === null || absoluteExpiresAtMs === null) return null;
+  return { dbNowMs, idleExpiresAtMs, absoluteExpiresAtMs };
 }
 
 const MAX_SERIALIZATION_RETRIES = 3;
@@ -101,7 +131,33 @@ export class AuthSecuritySnapshotService {
    * when the session itself is not currently active — propagated unchanged, exactly as today.
    */
   async build(params: { sid: string; sub: string; org: string; webSessionTokenHash?: string | null; background?: boolean }): Promise<AuthSecuritySnapshot | null> {
-    return this.withSerializationRetry(() =>
+    return (await this.buildWithDeadlines(params)).snapshot;
+  }
+
+  /**
+   * `build`, plus the S6-1 deadlines read by the same statement (recruit §7: the session-snapshot cache's TTL). Same
+   * transaction, same statements, same decisions; the deadlines are only reported, never used to allow anything.
+   */
+  async buildWithDeadlines(params: {
+    sid: string;
+    sub: string;
+    org: string;
+    webSessionTokenHash?: string | null;
+    background?: boolean;
+  }): Promise<{ snapshot: AuthSecuritySnapshot | null; deadlines: SessionDeadlines | null }> {
+    let deadlines: SessionDeadlines | null = null;
+    const snapshot = await this.withSerializationRetry(() => {
+      deadlines = null;
+      return this.buildOnce(params, (d) => (deadlines = d));
+    });
+    return { snapshot, deadlines };
+  }
+
+  private async buildOnce(
+    params: { sid: string; sub: string; org: string; webSessionTokenHash?: string | null; background?: boolean },
+    reportDeadlines: (deadlines: SessionDeadlines | null) => void,
+  ): Promise<AuthSecuritySnapshot | null> {
+    return (
       // M4 (SQL-4): the same REPEATABLE READ transaction, opened with ONE statement.
       repeatableReadTransaction(this.dataSource, async (manager) => {
         // M2 (SQL-2): membership resolution, the transaction-local role reset (TO-1) and the core identity bind in ONE
@@ -172,6 +228,7 @@ export class AuthSecuritySnapshotService {
           );
           this.sessionValidity.assertLivenessFlags(row);
           bumpDue = row.bump_due === true;
+          reportDeadlines(deadlinesOf(row));
           security = {
             accountStatus: row.status,
             mustResetPassword: row.must_reset_password,
@@ -228,7 +285,7 @@ export class AuthSecuritySnapshotService {
           workspaceId: resolved.workspaceId,
           ...security,
         } satisfies AuthSecuritySnapshot;
-      }),
+      })
     );
   }
 
@@ -294,7 +351,7 @@ export class AuthSecuritySnapshotService {
           LIMIT 1
        ),
        session_row AS (
-         SELECT revoked_at, idle_expires_at, last_seen_at, web_session_token_hash FROM core.user_session WHERE id = $3 LIMIT 1
+         SELECT revoked_at, idle_expires_at, last_seen_at, web_session_token_hash, absolute_expires_at FROM core.user_session WHERE id = $3 LIMIT 1
        )
        SELECT
          (SELECT status FROM user_row) AS status,
@@ -309,7 +366,10 @@ export class AuthSecuritySnapshotService {
          EXISTS (SELECT 1 FROM session_row WHERE revoked_at IS NOT NULL) AS session_revoked,
          EXISTS (SELECT 1 FROM session_row WHERE idle_expires_at IS NOT NULL AND idle_expires_at <= now()) AS idle_expired,
          ($4::text IS NOT NULL AND NOT EXISTS (SELECT 1 FROM session_row WHERE web_session_token_hash = $4::text)) AS credential_mismatch,
-         EXISTS (SELECT 1 FROM session_row WHERE revoked_at IS NULL AND last_seen_at < now() - interval '${LAST_SEEN_BUMP_THRESHOLD}') AS bump_due`,
+         EXISTS (SELECT 1 FROM session_row WHERE revoked_at IS NULL AND last_seen_at < now() - interval '${LAST_SEEN_BUMP_THRESHOLD}') AS bump_due,
+         now() AS db_now,
+         (SELECT idle_expires_at FROM session_row) AS idle_expires_at,
+         (SELECT absolute_expires_at FROM session_row) AS absolute_expires_at`,
       [userId, organisationId, sid, webSessionTokenHash],
     );
     if (!row || row.status === undefined || row.status === null) {

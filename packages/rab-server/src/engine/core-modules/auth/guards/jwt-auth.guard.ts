@@ -2,7 +2,7 @@ import { Reflector } from '@nestjs/core';
 import { MANAGER_APPLICATION } from './manager-application.decorator';
 import { MOBILE_APPLICATION, MobileApplicationTarget } from './mobile-application.decorator';
 import { ApplicationTarget, applicationAllowed, applicationDenied, APPLICATION_TARGETS, memberWithoutWorkspace } from '../application-access';
-import { CanActivate, ExecutionContext, ForbiddenException, HttpException, Injectable, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
+import { CanActivate, ExecutionContext, ForbiddenException, HttpException, Injectable, Optional, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import { DataSource } from 'typeorm';
 import { Request } from 'express';
@@ -22,6 +22,7 @@ import { MustResetPasswordGuard } from './must-reset-password.guard';
 import { OrganisationSuspendedGuard } from './organisation-suspended.guard';
 import { UserSessionCacheService } from '../services/user-session-cache.service';
 import { timeStage } from '../../../observability/request-context';
+import { SessionSnapshotCacheService, type SessionSnapshotHit, type SnapshotCredential } from '../../session-snapshot-cache/session-snapshot-cache.service';
 
 const INSPECT_SESSION_HEADER = 'x-inspect-session-id';
 /** CF-20: set by clients on automatic background requests (polling); such requests never extend the idle window. */
@@ -72,6 +73,14 @@ interface ResolvedCredential {
    * written to it ('filled'). If PostgreSQL then refuses the session, the guard deletes that entry.
    */
   sessionCache?: 'hit' | 'filled';
+  /** Recruit §7 PR B: this request's whole sign-in input came from the session-snapshot cache (0 PostgreSQL statements). */
+  snapshotHit?: SessionSnapshotHit;
+  /** Recruit §7 PR B: this request wrote (or may have written) a session-snapshot entry; a refusal deletes it. */
+  snapshotFilled?: boolean;
+}
+
+function snapshotCredentialOf(resolved: ResolvedCredential): SnapshotCredential {
+  return resolved.webSessionTokenHash ? { kind: 'cookie', hash: resolved.webSessionTokenHash } : { kind: 'bearer', sessionId: resolved.sid };
 }
 
 /**
@@ -121,6 +130,8 @@ export class JwtAuthGuard implements CanActivate {
     private readonly dataSource: DataSource,
     private readonly env: EnvironmentService,
     private readonly userSessionCache: UserSessionCacheService,
+    // Recruit §7 PR B. Optional so a context without it (and every existing unit spec) takes today's path unchanged.
+    @Optional() private readonly sessionSnapshotCache?: SessionSnapshotCacheService,
   ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
@@ -155,18 +166,37 @@ export class JwtAuthGuard implements CanActivate {
     // creation, P1C.1B), the JWT path's from the signed claims — either way, PostgreSQL remains
     // the sole authority for everything past this point.
     let security: Awaited<ReturnType<AuthSecuritySnapshotService['build']>>;
-    try {
-      security = await timeStage('security_snapshot', () =>
-        this.securitySnapshot.build({ sid: resolved.sid, sub: resolved.sub, org: resolved.org, webSessionTokenHash: resolved.webSessionTokenHash ?? null, background: request.headers[BACKGROUND_REQUEST_HEADER] === '1' }),
-      );
-    } catch (error) {
-      if (error instanceof UnauthorizedException) throw error;
-      // Still fail-closed (the request is refused), but as 503, not 401: an infrastructure failure (database blip,
-      // deploy) must not be indistinguishable from "your session ended" — clients log out only on 401 (audit F5).
-      throw authUnavailable(error);
-    }
-    if (!security) {
-      throw new UnauthorizedException('Please sign in again.');
+    if (resolved.snapshotHit) {
+      // Recruit §7 PR B, a session-snapshot hit: the snapshot PostgreSQL built at the fill (≤ 60 s ago, MACed, deleted by
+      // every change that could alter it). Every check below still runs on it, unchanged. No last_seen_at bump (Y8).
+      security = resolved.snapshotHit.security;
+    } else {
+      const params = { sid: resolved.sid, sub: resolved.sub, org: resolved.org, webSessionTokenHash: resolved.webSessionTokenHash ?? null, background: request.headers[BACKGROUND_REQUEST_HEADER] === '1' };
+      // F-1: the generations are read BEFORE the PostgreSQL snapshot (null when the cache is off or its breaker is open).
+      const ticket = this.sessionSnapshotCache?.isActive()
+        ? await timeStage('session_snapshot_generations', () => this.sessionSnapshotCache!.readGenerations({ sessionId: resolved.sid, userId: resolved.sub, organisationId: resolved.org }))
+        : null;
+      let deadlines: Awaited<ReturnType<AuthSecuritySnapshotService['buildWithDeadlines']>>['deadlines'] = null;
+      try {
+        if (ticket) {
+          const built = await timeStage('security_snapshot', () => this.securitySnapshot.buildWithDeadlines(params));
+          security = built.snapshot;
+          deadlines = built.deadlines;
+        } else {
+          security = await timeStage('security_snapshot', () => this.securitySnapshot.build(params));
+        }
+      } catch (error) {
+        if (error instanceof UnauthorizedException) throw error;
+        // Still fail-closed (the request is refused), but as 503, not 401: an infrastructure failure (database blip,
+        // deploy) must not be indistinguishable from "your session ended" — clients log out only on 401 (audit F5).
+        throw authUnavailable(error);
+      }
+      if (!security) {
+        throw new UnauthorizedException('Please sign in again.');
+      }
+      if (ticket && deadlines && resolved.applicationTarget) {
+        await this.fillSessionSnapshot(resolved, ticket, security, deadlines);
+      }
     }
     request.authContext = {
       userId: security.userId,
@@ -205,12 +235,42 @@ export class JwtAuthGuard implements CanActivate {
   }
 
   /**
+   * Recruit §7 PR B, a miss: store the snapshot PostgreSQL just built (only if no invalidation of this session, user or
+   * organisation ran since the generations were read, F-1), then the re-check (S6-2): liveness re-read in a NEW tenant-bound
+   * transaction. Refused → the entry is deleted, 401. A re-check error → deleted, 503. Never an allow.
+   */
+  private async fillSessionSnapshot(
+    resolved: ResolvedCredential,
+    ticket: NonNullable<Awaited<ReturnType<SessionSnapshotCacheService['readGenerations']>>>,
+    security: NonNullable<Awaited<ReturnType<AuthSecuritySnapshotService['build']>>>,
+    deadlines: NonNullable<Awaited<ReturnType<AuthSecuritySnapshotService['buildWithDeadlines']>>['deadlines']>,
+  ): Promise<void> {
+    const cache = this.sessionSnapshotCache!;
+    const credential = snapshotCredentialOf(resolved);
+    const outcome = await timeStage('session_snapshot_fill', () =>
+      cache.fill(ticket, credential, { applicationTarget: resolved.applicationTarget!, security }, deadlines),
+    );
+    if (outcome !== 'stored' && outcome !== 'uncertain') return;
+    resolved.snapshotFilled = true;
+    try {
+      await timeStage('session_snapshot_recheck', () => cache.recheckAfterFill({ sessionId: resolved.sid, userId: security.userId, organisationId: security.organisationId }));
+    } catch (error) {
+      await cache.drop(credential, { sessionId: resolved.sid, userId: security.userId, organisationId: security.organisationId });
+      if (error instanceof UnauthorizedException) throw error;
+      throw authUnavailable(error);
+    }
+  }
+
+  /**
    * C1, L3 re-check after caching: PostgreSQL just refused (401) a session whose identity this request read from, or wrote
    * to, the user-session cache — delete that entry, so a revoke racing the fill can never leave it behind. Awaited (bounded
    * by the cache client's command timeout) so the next request can't race it; never throws (a failure is logged by the
    * cache service, and the next request is refused by PostgreSQL again anyway).
    */
   private async dropRefusedSessionCacheEntry(resolved: ResolvedCredential): Promise<void> {
+    if ((resolved.snapshotHit || resolved.snapshotFilled) && this.sessionSnapshotCache) {
+      await this.sessionSnapshotCache.drop(snapshotCredentialOf(resolved), { sessionId: resolved.sid, userId: resolved.sub, organisationId: resolved.org });
+    }
     if (!resolved.sessionCache || !resolved.webSessionTokenHash) return;
     await this.userSessionCache
       .invalidateEntry(resolved.webSessionTokenHash, { sessionId: resolved.sid, userId: resolved.sub, organisationId: resolved.org })
@@ -260,8 +320,12 @@ export class JwtAuthGuard implements CanActivate {
       // PostgreSQL on every request, hit or miss — see `UserSessionCacheService`'s doc comment. A miss writes the entry
       // BEFORE that check runs, so the check is the L3 re-read after caching: if it refuses the session, the entry is
       // deleted again (`dropRefusedSessionCacheEntry`).
-      let row = await timeStage('user_session_cache_get', () => this.userSessionCache.get(hash));
-      let sessionCache: ResolvedCredential['sessionCache'] = row ? 'hit' : undefined;
+      // Recruit §7 PR B: a session-snapshot hit carries the identity AND the security snapshot (no C1 read, no statement).
+      const snapshotHit = this.sessionSnapshotCache?.isActive()
+        ? await timeStage('session_snapshot_get', () => this.sessionSnapshotCache!.get({ kind: 'cookie', hash }))
+        : null;
+      let row = snapshotHit ?? (await timeStage('user_session_cache_get', () => this.userSessionCache.get(hash)));
+      let sessionCache: ResolvedCredential['sessionCache'] = row && !snapshotHit ? 'hit' : undefined;
       if (!row) {
         const [dbRow] = await this.dataSource.query<
           Array<{ sessionId: string; userId: string; organisationId: string; applicationTarget: string; absoluteExpiresAt: string }>
@@ -293,7 +357,15 @@ export class JwtAuthGuard implements CanActivate {
       }
 
       // F-06: the presented credential's hash travels with the lookup result, so the authoritative session check can bind it.
-      return { sid: row.sessionId, sub: row.userId, org: row.organisationId, applicationTarget: row.applicationTarget as ApplicationTarget, webSessionTokenHash: hash, sessionCache };
+      return {
+        sid: row.sessionId,
+        sub: row.userId,
+        org: row.organisationId,
+        applicationTarget: row.applicationTarget as ApplicationTarget,
+        webSessionTokenHash: hash,
+        sessionCache,
+        ...(snapshotHit ? { snapshotHit } : {}),
+      };
     }
 
     if (!bearerToken) {
@@ -306,7 +378,17 @@ export class JwtAuthGuard implements CanActivate {
     } catch {
       throw new UnauthorizedException('Invalid or expired access token');
     }
-    return { sid: payload.sid, sub: payload.sub, org: payload.org, applicationTarget: payload.applicationTarget };
+    // Recruit §7 PR B: a Bearer entry is keyed by the verified token's session id and served only when its identity and
+    // application target equal the token's own claims (anything else is a miss → PostgreSQL decides, as today).
+    const snapshotHit = this.sessionSnapshotCache?.isActive()
+      ? await timeStage('session_snapshot_get', () =>
+          this.sessionSnapshotCache!.get(
+            { kind: 'bearer', sessionId: payload.sid },
+            { sessionId: payload.sid, userId: payload.sub, organisationId: payload.org, applicationTarget: payload.applicationTarget },
+          ),
+        )
+      : null;
+    return { sid: payload.sid, sub: payload.sub, org: payload.org, applicationTarget: payload.applicationTarget, ...(snapshotHit ? { snapshotHit } : {}) };
   }
 
   /**
