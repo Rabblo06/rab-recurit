@@ -60,11 +60,12 @@ export function SessionBootstrap({ children }: { children: ReactNode }) {
     attempt(0);
   }, [queryClient]);
 
-  // A tab an authenticated user leaves open makes zero requests while idle
-  // (React Query's refetchOnWindowFocus is off, and there's no polling), so
-  // nothing ever discovers a session that ended while the tab sat in the
-  // background — it would keep rendering the dashboard indefinitely, even
-  // though the server would correctly reject the next real request. Revalidate
+  // A tab an authenticated user leaves open makes almost no requests while
+  // idle (there's no polling, and the cache policy refetches a session-class
+  // query on focus only once its answer is over 5 minutes old, see
+  // shared/lib/query/cache-policy.ts), so a session that ended while the tab
+  // sat in the background could go unnoticed — the tab would keep rendering
+  // the dashboard even though the server would reject the next real request. Revalidate
   // whenever the tab regains visibility instead: cheap (shares the same
   // single-flight bootstrapSession/refreshAccessToken every other refresh
   // path uses), and the standard place to catch this class of staleness.
