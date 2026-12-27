@@ -37,6 +37,38 @@ const describeIfDb = RUN ? describe : describe.skip;
 const ORIGIN = 'http://localhost:5173';
 const sha256 = (v: string) => createHash('sha256').update(v).digest('hex');
 
+/**
+ * Owner H87 (2026-12-26): these actions no longer ask for a step-up, like Twenty (its only step-up sites are your own
+ * email, your own backup codes, issuing a recovery code and server-admin rights). Each lane-h87 PR removes its rows from
+ * the STALE-session matrix below; its own `h87-*-no-step-up` spec covers the new behaviour and the permission denials.
+ */
+const H87_NO_STEP_UP: readonly string[] = [
+  'platform.smtp_config.update',
+  'platform.smtp_config.test',
+  'platform.maintenance_mode.update',
+  'platform.queue_jobs.retry',
+  'platform.queue_jobs.delete',
+  'organisation.suspend',
+  'organisation.reactivate',
+  'platform.email.replay',
+  'user.sessions.revoke',
+  'organisation.ai.update',
+  'organisation.ai.model.update',
+  'organisation.ai.skill.update',
+  'organisation.ai.instructions.update',
+  'organisation.ai.agent.update',
+  'ai.proposal.approve_high_impact',
+  'role.create',
+  'role.update',
+  'role.delete',
+  'member.role.change',
+  'member.suspend',
+  'member.reinstate',
+  'user.deactivate',
+  'user.reactivate',
+  'user.password_reset',
+];
+
 describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
   jest.setTimeout(300_000);
 
@@ -142,19 +174,6 @@ describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
       { token: adminToken, actor: admin, method: 'post', path: `/rest/v1/admin/outbox/organisations/${org.id}/emails/${someone}/replay`, body: { reason: 'stale probe' }, action: 'platform.email.replay' },
       // AI Phase 1 (AI-F2): the per-organisation AI switch.
       { token: adminToken, actor: admin, method: 'put', path: `/rest/v1/admin/ai/organisations/${org.id}/setting`, body: { enabled: true, reason: 'stale probe' }, action: 'organisation.ai.update' },
-      // AI Phase 1 real models (D7): the CEO pinning / clearing a tier's model in Settings → AI.
-      { token: ceoToken, actor: ceo, method: 'put', path: '/rest/v1/ai/settings/models/fast', body: { modelId: 'anthropic-claude-haiku-5-5', reason: 'stale probe' }, action: 'organisation.ai.model.update' },
-      { token: ceoToken, actor: ceo, method: 'delete', path: '/rest/v1/ai/settings/models/fast', body: { reason: 'stale probe' }, action: 'organisation.ai.model.update' },
-      // AI Phase 5a: approving a high-impact AI write proposal (> 10 people) needs this session's step-up (+ a reason).
-      { token: ceoToken, actor: ceo, method: 'post', path: `/rest/v1/ai/proposals/${highImpactProposalId}/approve`, body: { reason: 'stale probe' }, action: 'ai.proposal.approve_high_impact' },
-      // AI Phase 4 (P4-D4): every skill write, built-in toggles included.
-      { token: ceoToken, actor: ceo, method: 'post', path: '/rest/v1/ai/settings/skills', body: { name: 'stale-probe', label: 'Stale probe', description: 'A stale probe.', content: 'Stale probe.', reason: 'stale probe' }, action: 'organisation.ai.skill.update' },
-      { token: ceoToken, actor: ceo, method: 'post', path: '/rest/v1/ai/settings/skills/builtin/crewflow-help/deactivate', body: { reason: 'stale probe' }, action: 'organisation.ai.skill.update' },
-      // C1 / CD-4 (p4 merge): setting or clearing the workspace instructions.
-      { token: ceoToken, actor: ceo, method: 'put', path: '/rest/v1/ai/settings/instructions', body: { content: 'Stale probe.', reason: 'stale probe' }, action: 'organisation.ai.instructions.update' },
-      { token: ceoToken, actor: ceo, method: 'delete', path: '/rest/v1/ai/settings/instructions', body: { reason: 'stale probe' }, action: 'organisation.ai.instructions.update' },
-      // AI Phase 6a (agents, storage only until EX-3): every agent, trigger and agent-role write needs this session's step-up.
-      { token: ceoToken, actor: ceo, method: 'post', path: '/rest/v1/ai/agents', body: { name: 'stale-probe', label: 'Stale probe', prompt: 'Stale probe.', model: { tier: 'fast', modelId: null }, reason: 'stale probe' }, action: 'organisation.ai.agent.update' },
     ];
     // The settings routes exist only while AI is on for the platform and the organisation (else the uniform 404 comes
     // before the step-up); the switch row is a fixture write as the bootstrap identity.
@@ -182,7 +201,7 @@ describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
     const covered = new Set(routes.map((r) => r.action));
     // Owner decision 5: the action-bound approval proofs (2FA required, single use) have their own denial suite
     // (payroll-approval / payroll-runs integration specs), not this password-step-up matrix.
-    for (const action of STEP_UP_ACTIONS) if (!(ACTION_BOUND_STEP_UP_ACTIONS as readonly string[]).includes(action)) expect(covered.has(action)).toBe(true);
+    for (const action of STEP_UP_ACTIONS) if (!(ACTION_BOUND_STEP_UP_ACTIONS as readonly string[]).includes(action) && !H87_NO_STEP_UP.includes(action)) expect(covered.has(action)).toBe(true);
 
     const before = {
       user: await owner.query(`SELECT status, email, security_version FROM core."user" WHERE id = ANY($1) ORDER BY id`, [[staff.userId, vm.userId, manager.userId]]),

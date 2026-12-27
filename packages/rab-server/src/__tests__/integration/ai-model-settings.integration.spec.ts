@@ -15,7 +15,7 @@ import { integrationTestDatabaseReady } from '../../database/typeorm/core/integr
 /**
  * T-S1 / T-S2 (docs/ai/PHASE1_TWENTY_PLAN.md §7, D6/D7): Settings → AI "AI models" on the real AppModule, PostgreSQL
  * (crewflow_app, FORCE RLS) and Redis. Five layers: PermissionGuard(ai.settings) → service (flag re-read, CEO, both
- * switches, Inspect refusal, step-up + reason) → org-scoped query → RLS (organisation) → RLS writer predicate
+ * switches, Inspect refusal, reason; no step-up since owner H87) → org-scoped query → RLS (organisation) → RLS writer predicate
  * `core.ai_settings_writer()` (CEO only). Pins are lookup keys: only an AVAILABLE model of the tier can be written.
  */
 const RUN = integrationTestDatabaseReady();
@@ -139,17 +139,24 @@ describeIfDb('Settings → AI model choice (integration)', () => {
     expect(await pins(org.orgId)).toEqual([expect.objectContaining({ tier: 'fast', model_id: TEST_MOCK_MODEL_ID })]);
   });
 
-  it('step-up: a STALE session is refused 403 STEP_UP_REQUIRED (nothing written, refusal audited); after POST /auth/step-up it works', async () => {
-    const org = await aiOrganisation(kit, 'ai-set-stepup');
+  it('H87: a STALE session (no step-up grant) pins and clears with a reason, audited, never asked to step up; ABUSE: without ai.settings a stale session still gets the uniform 404', async () => {
+    // Owner H87 (2026-12-26): no step-up here, like Twenty (`workspace.resolver.ts` `updateWorkspace`, access policy only).
+    const org = await aiOrganisation(kit, 'ai-set-h87');
     const stale = await staleToken(org.ceo);
-    for (const res of [await put(stale, 'fast', { modelId: TEST_MOCK_MODEL_ID, reason: 'stale probe' }), await del(stale, 'fast', { reason: 'stale probe' })]) {
-      expect({ status: res.status, code: res.body.code }).toEqual({ status: 403, code: 'STEP_UP_REQUIRED' });
-    }
+    expect((await put(stale, 'fast', { modelId: TEST_MOCK_MODEL_ID, reason: 'no step-up needed' })).status).toBe(200);
+    expect(await pins(org.orgId)).toEqual([{ tier: 'fast', model_id: TEST_MOCK_MODEL_ID, updated_by: org.ceo.userId, reason: 'no step-up needed' }]);
+    expect((await del(stale, 'fast', { reason: 'back to automatic' })).status).toBe(200);
     expect(await pins(org.orgId)).toEqual([]);
-    const [{ n }] = await kit.owner.query(`SELECT count(*)::int AS n FROM core.audit_log WHERE actor_user_id = $1 AND action = 'auth.step_up_failed' AND metadata->>'action' = 'organisation.ai.model.update'`, [org.ceo.userId]);
-    expect(n).toBe(2);
-    expect((await kit.http().post('/rest/v1/auth/step-up').set(bearer(stale)).set('Origin', ORIGIN).send({ currentPassword: org.ceo.password })).status).toBe(200);
-    expect((await put(stale, 'fast', { modelId: TEST_MOCK_MODEL_ID, reason: 'after step-up' })).status).toBe(200);
+    const audit = await kit.owner.query(`SELECT metadata->>'reason' AS reason FROM core.audit_log WHERE organisation_id = $1 AND action = 'ai.default_changed' ORDER BY created_at`, [org.orgId]);
+    expect(audit).toEqual([{ reason: 'no step-up needed' }, { reason: 'back to automatic' }]);
+    const [{ n }] = await kit.owner.query(`SELECT count(*)::int AS n FROM core.audit_log WHERE actor_user_id = $1 AND action = 'auth.step_up_failed'`, [org.ceo.userId]);
+    expect(n).toBe(0);
+
+    const im = await manager(kit, org.orgId, { initial: true });
+    const staleIm = await staleToken(im.id);
+    expect((await put(staleIm, 'fast', { modelId: TEST_MOCK_MODEL_ID, reason: 'not mine' })).status).toBe(404);
+    expect((await del(staleIm, 'fast', { reason: 'not mine' })).status).toBe(404);
+    expect(await pins(org.orgId)).toEqual([]);
   });
 
   it('both switches gate the settings: organisation AI off or the platform kill switch ⇒ 404 (no model choice for an AI-off organisation)', async () => {
