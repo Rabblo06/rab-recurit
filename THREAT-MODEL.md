@@ -16247,13 +16247,21 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
     inbox, the old address is told at request and at change, and the change ends every session.
   - An administrator using Admin Inspect tries to change the inspected person's email: 403 at the inspect read-only
     guard and again in the service (layer 2, `IMPERSONATION_NOT_ALLOWED`).
-  - A signed-in caller probes whether an address is registered (enumeration): "the same as now", "in use here" and "in use in
-    another organisation" share one 409 `EMAIL_UNAVAILABLE` and one message, so they can't be told apart. **But 409 vs
-    202 does show whether an address is registered anywhere on the platform, across organisations** (#543 security
-    review, MEDIUM). *Security trade-off, owner-decided (H118, 27 Dec 18:30): "Twenty's way ('address already in use'
-    can be shown), plus a daily limit per user on email-change attempts".* The limit is 5 requests a day per user and
-    per recipient (Redis), debited before the availability check, so every probe costs one. A caller with two-factor on
-    also spends a fresh code on every probe. Every refused probe is audited (`user.email_change_refused`, below).
+  - A signed-in caller probes whether an address is registered (enumeration). *Security trade-off, owner-decided (H118,
+    27 Dec 18:30): "Twenty's way ('address already in use' can be shown), plus a daily limit per user on email-change
+    attempts".* Built that way: an address another account uses, in this organisation or in another one (or the
+    cross-organisation unique index firing in a race), is 409 `EMAIL_ALREADY_IN_USE` "This email is already in use."
+    (Twenty `UserExceptionCode.EMAIL_ALREADY_IN_USE`). **So a signed-in caller who may change their email can learn
+    whether an address is registered anywhere on the platform, across organisations** (#543 security review, MEDIUM;
+    409 vs 202 already showed it before the explicit code). Bounded by: the limit of 5 requests a day per user and per
+    recipient (Redis), debited BEFORE the availability check, so every probe costs one and the 429 after the fifth says
+    nothing about the address; a caller with two-factor on also spends a fresh code on every probe; only callers the
+    organisation setting allows, never while impersonating, never a platform admin; every refused probe is audited
+    (`user.email_change_refused {reason: 'EMAIL_ALREADY_IN_USE'}`, never the address). Everything the owner has not opened
+    up keeps the generic 409 `EMAIL_UNAVAILABLE` "You can't use that email address." (today: "the same as now"); the
+    confirm step and sign-up/invitation refusals are unchanged. Tests (own-email-change.integration.spec.ts): in use here /
+    elsewhere / upper-case → `EMAIL_ALREADY_IN_USE`, nothing written, one refusal row each without the address; the same
+    as now → `EMAIL_UNAVAILABLE`; after 5 probes an in-use and a free address get the same 429 `RATE_LIMITED`.
   - A caller uses the route to flood an inbox: 1 minute between sends, 5 a day per user AND per recipient (atomic
     Redis bucket); Redis down → 503, never unlimited.
   - A platform administrator's sign-in address (the highest-value target) can't be changed here

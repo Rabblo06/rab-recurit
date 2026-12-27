@@ -24,7 +24,8 @@ import { integrationTestDatabaseReady } from '../../database/typeorm/core/integr
  *  - POST /rest/v1/profile/email {newEmail, code?} → 202; nothing changes until the 1-hour link is used.
  *  - The organisation setting `self_email_change_roles` (default managers only) decides who may.
  *  - Two-factor on: a fresh current code (missing / wrong / replayed → 403). Two-factor off: no code and no password.
- *  - The same answer (409 EMAIL_UNAVAILABLE) for "the same as now", "in use here" and "in use in another organisation".
+ *  - In use by another account, here or in another organisation: 409 EMAIL_ALREADY_IN_USE "This email is already in use."
+ *    (owner H118, like Twenty), behind the daily limit; "the same as now" keeps the generic 409 EMAIL_UNAVAILABLE.
  *  - Refused while impersonating, for a platform administrator, and for a member of more than one workspace.
  *  - 1 minute between sends, 5 a day per user and per recipient; a new request supersedes the open one.
  *  - Audited, and the old address gets a notice when it is requested and when it changes.
@@ -280,32 +281,75 @@ describeIfDb('H103: change your own email, like Twenty (integration)', () => {
     expect(await allRequests(me.userId)).toBe(0);
   });
 
-  // ---------------------------------------------------------------------------------------------- one uniform answer
+  // ------------------------------------------------------------------------------- in use (H118) / the same as now
 
-  it('ABUSE: "the same as now", "in use here" and "in use in another organisation" all give the same 409 and write nothing', async () => {
+  it('"in use here" and "in use in another organisation" are 409 EMAIL_ALREADY_IN_USE (owner H118, like Twenty); nothing written', async () => {
     const { managers } = await seededOrg('own5', 2);
     const [me, colleague] = managers as [TestIdentity, TestIdentity];
     const elsewhere = (await seededOrg('own5x')).managers[0]!;
     const token = await webToken(me);
+    try {
+      for (const newEmail of [colleague.email, elsewhere.email, elsewhere.email.toUpperCase()]) {
+        const res = await changeEmail(token, { newEmail });
+        expect({ status: res.status, code: res.body.code, message: res.body.message }).toEqual({
+          status: 409,
+          code: 'EMAIL_ALREADY_IN_USE',
+          message: 'This email is already in use.',
+        });
+      }
+      expect(await allRequests(me.userId)).toBe(0);
+      expect(await audits(me.userId, 'user.email_change_requested')).toHaveLength(0);
+      // #557 review L3: every probe leaves one refusal row of its own, and none of them carries the address probed.
+      const refusals = await audits(me.userId, 'user.email_change_refused');
+      expect(refusals).toHaveLength(3);
+      for (const r of refusals) {
+        expect(r.metadata).toEqual({ self: true, operation: 'request', reason: 'EMAIL_ALREADY_IN_USE' });
+        expect(JSON.stringify(r.metadata)).not.toContain('@');
+      }
+    } finally {
+      await redis.client.del(redisKey('user', me.userId), redisKey('cooldown', me.userId), redisKey('recipient', colleague.email.toLowerCase()), redisKey('recipient', elsewhere.email.toLowerCase()));
+    }
+  });
 
-    const answers = [];
-    for (const newEmail of [me.email, me.email.toUpperCase(), colleague.email, elsewhere.email]) {
-      const res = await changeEmail(token, { newEmail });
-      answers.push({ status: res.status, body: res.body });
+  it('ABUSE: "the same as now" keeps the generic 409 EMAIL_UNAVAILABLE (not opened up by H118); nothing written', async () => {
+    const { managers } = await seededOrg('own5s');
+    const me = managers[0]!;
+    const token = await webToken(me);
+    try {
+      for (const newEmail of [me.email, me.email.toUpperCase()]) {
+        const res = await changeEmail(token, { newEmail });
+        expect({ status: res.status, code: res.body.code }).toEqual({ status: 409, code: 'EMAIL_UNAVAILABLE' });
+      }
+      expect(await allRequests(me.userId)).toBe(0);
+      const refusals = await audits(me.userId, 'user.email_change_refused');
+      expect(refusals.map((r) => r.metadata)).toEqual([
+        { self: true, operation: 'request', reason: 'EMAIL_UNAVAILABLE' },
+        { self: true, operation: 'request', reason: 'EMAIL_UNAVAILABLE' },
+      ]);
+    } finally {
+      await redis.client.del(redisKey('user', me.userId), redisKey('cooldown', me.userId));
     }
-    for (const a of answers) {
-      expect(a.status).toBe(409);
-      expect(a.body.code).toBe('EMAIL_UNAVAILABLE');
-    }
-    expect(new Set(answers.map((a) => JSON.stringify(a.body))).size).toBe(1);
-    expect(await allRequests(me.userId)).toBe(0);
-    expect(await audits(me.userId, 'user.email_change_requested')).toHaveLength(0);
-    // #557 review L3: every probe leaves one refusal row of its own, and none of them carries the address probed.
-    const refusals = await audits(me.userId, 'user.email_change_refused');
-    expect(refusals).toHaveLength(4);
-    for (const r of refusals) {
-      expect(r.metadata).toEqual({ self: true, operation: 'request', reason: 'EMAIL_UNAVAILABLE' });
-      expect(JSON.stringify(r.metadata)).not.toContain('@');
+  });
+
+  it(`ABUSE (H118 enumeration cap): each in-use probe spends the daily limit; after ${OWN_EMAIL_CHANGE_DAILY_LIMIT.capacity} the next probe is 429 and says nothing about the address`, async () => {
+    const { managers } = await seededOrg('own5e', 2);
+    const [me, colleague] = managers as [TestIdentity, TestIdentity];
+    const token = await webToken(me);
+    try {
+      for (let i = 0; i < OWN_EMAIL_CHANGE_DAILY_LIMIT.capacity; i++) {
+        const probe = await changeEmail(token, { newEmail: i % 2 === 0 ? colleague.email : freshEmail(`own5e-${i}`) });
+        expect(probe.status).toBe(i % 2 === 0 ? 409 : 202);
+        await clearCooldown(me.userId);
+      }
+      // The limit answers before the availability check: an address in use and a free one get the same 429.
+      for (const newEmail of [colleague.email, freshEmail('own5e-free')]) {
+        const limited = await changeEmail(token, { newEmail });
+        expect(limited.status).toBe(429);
+        expect(limited.body).toMatchObject({ code: 'RATE_LIMITED' });
+        expect(JSON.stringify(limited.body)).not.toContain('IN_USE');
+      }
+    } finally {
+      await redis.client.del(redisKey('user', me.userId), redisKey('cooldown', me.userId), redisKey('recipient', colleague.email.toLowerCase()));
     }
   });
 

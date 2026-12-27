@@ -39,7 +39,14 @@ export interface OwnEmailChangeState {
   pendingEmailChange: { email: string; resendAvailableAt: string; expiresAt: string } | null;
 }
 
-/** Same answer for "already in use", "in use in another organisation" and "the same as now" (owner H103). */
+/**
+ * Owner H118 (27 Dec 18:30), Twenty's way (user.service.ts `updateUserEmail`, UserExceptionCode.EMAIL_ALREADY_IN_USE): an
+ * address another account already uses, in this organisation or another one, is answered as such. The daily limit per user
+ * (OWN_EMAIL_CHANGE_DAILY_LIMIT, debited before this check) caps how many addresses a caller can probe.
+ */
+export const EMAIL_ALREADY_IN_USE_CODE = 'EMAIL_ALREADY_IN_USE';
+const EMAIL_ALREADY_IN_USE = () => new ConflictException({ code: EMAIL_ALREADY_IN_USE_CODE, message: 'This email is already in use.' });
+/** Everything else the owner has not opened up keeps the generic answer (today: "the same as now"; owner H103). */
 const EMAIL_UNAVAILABLE = () => new ConflictException({ code: EMAIL_UNAVAILABLE_CODE, message: 'You can’t use that email address.' });
 const MULTIPLE_WORKSPACES_MESSAGE = 'Email can only be updated when you belong to a single workspace.';
 /** The same length limit as RequestOwnEmailChangeDto (RFC 5321 path limit). */
@@ -80,7 +87,8 @@ export function assertOwnEmailChangeAddress(raw: unknown): string {
  *  - a platform administrator's email is not changed this way (EmailChangeService.confirm refuses it too; owner Q1);
  *  - a fresh current code when the caller has two-factor on; no code and no password when it is off
  *    (`assertStepUpAuthenticationIfEnabledOrThrow` semantics);
- *  - the new address must differ and not be in use, with one answer for every case;
+ *  - the new address must differ (409 `EMAIL_UNAVAILABLE`) and not be used by another account, here or in another
+ *    organisation (409 `EMAIL_ALREADY_IN_USE`, "This email is already in use.", owner H118 like Twenty);
  *  - a 1-hour link goes to the new address and a notice to the old one; nothing changes until the link is used
  *    (EmailChangeService.confirm: ends every session, bumps the security version, audits, tells the old address);
  *  - limits: 1 minute between sends, 5 a day per user and per recipient (Redis; Redis failing refuses with 503). The resend
@@ -279,12 +287,12 @@ export class OwnEmailChangeService {
 
   private async assertEmailAvailableTx(manager: EntityManager, organisationId: string, email: string): Promise<void> {
     const [local] = await manager.query<unknown[]>(`SELECT 1 FROM core."user" WHERE organisation_id = $1 AND email = $2`, [organisationId, email]);
-    if (local) throw EMAIL_UNAVAILABLE();
+    if (local) throw EMAIL_ALREADY_IN_USE();
     try {
       const [elsewhere] = await manager.query<Array<{ taken: boolean }>>(`SELECT core.email_registered_in_another_organisation($1) AS taken`, [email]);
-      if (elsewhere?.taken) throw EMAIL_UNAVAILABLE();
+      if (elsewhere?.taken) throw EMAIL_ALREADY_IN_USE();
     } catch (error) {
-      if (isEmailUnavailableViolation(error)) throw EMAIL_UNAVAILABLE();
+      if (isEmailUnavailableViolation(error)) throw EMAIL_ALREADY_IN_USE();
       throw error;
     }
   }
