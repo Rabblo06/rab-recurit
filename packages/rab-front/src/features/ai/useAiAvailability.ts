@@ -1,4 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
+import { freshAnswer } from '../../shared/lib/query/fresh-answer';
 
 import { aiApi, aiKeys, isAiBlocked } from './aiApi';
 import { useAiChat } from './AiChatProvider';
@@ -25,7 +26,9 @@ export function useAiAvailability(enabled = true) {
     retry: 1,
     meta: { silent: true },
   });
-  const usable = query.data?.available === true;
+  // §4.4: what can be asked or sent (`usable`) follows only an availability answer read since this screen opened; the
+  // chrome and the "not set up" notice (display, no action) may show the last answer while it is asked again.
+  const usable = freshAnswer(query)?.available === true;
   const blocked = isAiBlocked(query.data);
-  return { ...query, eligible: usable || blocked, usable, blocked };
+  return { ...query, eligible: query.data?.available === true || blocked, usable, blocked };
 }

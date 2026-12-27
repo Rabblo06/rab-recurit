@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { capabilitiesQuery } from '../../shared/queries/navQueries';
+import { freshAnswer } from '../../shared/lib/query/fresh-answer';
 import { payrollPeriodQuery } from './payrollQueries';
 import { api } from '../../shared/api';
 import { toast } from '../../shared/lib/toast';
@@ -31,7 +32,9 @@ export function usePayroll(month: string) {
   const watchingIds = Object.keys(watching);
 
   const capabilities = useQuery(capabilitiesQuery);
-  const canApprove = capabilities.data?.['payroll.approve'] === true;
+  // §4.4: only a permission answer read since this screen opened enables an action (never a cached one).
+  const freshCapabilities = freshAnswer(capabilities);
+  const canApprove = freshCapabilities?.['payroll.approve'] === true;
 
   const period = useQuery({
     ...payrollPeriodQuery(month),
@@ -122,7 +125,7 @@ export function usePayroll(month: string) {
     bulkPending: bulkApprove.isPending,
     reject,
     retryStatement,
-    capabilities: capabilities.data ?? {},
+    capabilities: freshCapabilities ?? {},
     busy: approve.isPending || bulkApprove.isPending || reject.isPending || retryStatement.isPending,
   };
 }
