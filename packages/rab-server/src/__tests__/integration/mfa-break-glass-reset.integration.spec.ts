@@ -14,6 +14,7 @@
  */
 import 'reflect-metadata';
 import { INestApplication } from '@nestjs/common';
+import { ModuleRef } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
 import { randomBytes } from 'node:crypto';
 import request from 'supertest';
@@ -132,12 +133,16 @@ const userOf = (url: string) => decodeURIComponent(new URL(url).username);
       tenantContext,
       moduleRef.get(PlatformAdminService),
       moduleRef.get(AdminInspectService),
-      moduleRef.get(MfaFactorService),
       moduleRef.get(RefreshTokenService),
       moduleRef.get(SecurityVersionService),
-      moduleRef.get(MfaSecurityNoticeService),
       moduleRef.get(AuditService),
+      // #580 review L2: the command looks AuthModule's private MfaFactorService / MfaSecurityNoticeService up itself.
+      moduleRef.get(ModuleRef),
     );
+    // The lookup returns the app's own instances (not exported from AuthModule, still reachable from the CLI graph).
+    const lookup = (command as unknown as { authPrivate<T>(token: new (...args: never[]) => T): T }).authPrivate.bind(command);
+    expect(lookup(MfaFactorService)).toBe(moduleRef.get(MfaFactorService));
+    expect(lookup(MfaSecurityNoticeService)).toBe(moduleRef.get(MfaSecurityNoticeService));
 
     const org = await factory.createOrganisationWithManagers(3, { permissions: 'production', workspace: true, firstIsPlatformAdmin: true, label: 'h119' });
     [admin, adminWithoutFactor, plain] = org.managers as [TestIdentity, TestIdentity, TestIdentity];

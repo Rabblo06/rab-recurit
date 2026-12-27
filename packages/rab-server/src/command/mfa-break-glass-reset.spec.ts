@@ -1,9 +1,12 @@
 import { EntityManager } from 'typeorm';
 
+import { formatSecurityAuditEvent, SecurityAuditEvent } from '../engine/core-modules/audit-sink/security-audit-sink';
 import { renderMfaSecurityNoticeEmail } from '../engine/core-modules/email/templates';
 import { CliUserCandidate } from './cli-user-lookup';
 import {
+  buildBreakGlassRefusalEvent,
   MFA_BREAK_GLASS_COMMAND,
+  MFA_BREAK_GLASS_REFUSED_EVENT_TYPE,
   MFA_BREAK_GLASS_REVOKE_REASON,
   MfaBreakGlassDeps,
   MfaBreakGlassRefusal,
@@ -28,6 +31,8 @@ function harness(overrides: Partial<World> = {}) {
   const calls: string[] = [];
   const audits: Array<{ action: string; metadata: Record<string, unknown> }> = [];
   const lines: string[] = [];
+  const txModes: Array<'read-write' | 'read-only'> = [];
+  const sinkEvents: SecurityAuditEvent[] = [];
   let committed = false;
   const deps: MfaBreakGlassDeps = {
     verifyAppSession: async () => {
@@ -38,8 +43,9 @@ function harness(overrides: Partial<World> = {}) {
       calls.push(`find:${email}:${org ?? ''}`);
       return world.candidates;
     },
-    inTargetTransaction: async (target, fn) => {
+    inTargetTransaction: async (target, readWrite, fn) => {
       calls.push(`tx:${target.id}`);
+      txModes.push(readWrite ? 'read-write' : 'read-only');
       const result = await fn(MANAGER);
       committed = true;
       return result;
@@ -80,9 +86,12 @@ function harness(overrides: Partial<World> = {}) {
       expect(committed).toBe(true);
       calls.push(`publish:${row?.id ?? 'none'}`);
     },
+    shipRefusal: async (event) => {
+      sinkEvents.push(event);
+    },
     log: (line) => lines.push(line),
   };
-  return { deps, calls, audits, lines, world };
+  return { deps, calls, audits, lines, world, txModes, sinkEvents };
 }
 
 const label = (mode: 'dry-run' | 'execute') => readOpsLabelFromFlags({ operator: 'Jane Smith', changeRef: 'OPS-119' }, MFA_BREAK_GLASS_COMMAND, mode);
@@ -190,5 +199,94 @@ describe('mfa:break-glass-reset (H119)', () => {
     expect(text).toMatch(/signed out on every device/);
     expect(text).toMatch(/tell your other platform administrator or your security contact/);
     expect(text).not.toMatch(/https?:\/\/|otpauth|secret/i);
+  });
+
+  it('#580 review I3: a dry run runs in a READ ONLY transaction; only --execute opens a read-write one', async () => {
+    const dry = harness();
+    await runMfaBreakGlassReset(label('dry-run'), { email: 'admin@example.com' }, dry.deps);
+    expect(dry.txModes).toEqual(['read-only']);
+    const exec = harness();
+    await runMfaBreakGlassReset(label('execute'), { email: 'admin@example.com', execute: true }, exec.deps);
+    expect(exec.txModes).toEqual(['read-write']);
+  });
+
+  describe('#580 review L1: --execute refusals with no audit row go to the external sink, address masked', () => {
+    const RAW = 'nobody.here@example.com';
+    const expectNoRawAddress = (events: SecurityAuditEvent[], raw: string) => {
+      const shipped = events.map((e) => formatSecurityAuditEvent(e)).join('\n');
+      expect(shipped).not.toContain(raw);
+      expect(JSON.stringify(events)).not.toContain(raw);
+    };
+
+    it('no match: one sink event (masked address, run id, change ref); nothing else written', async () => {
+      const h = harness({ candidates: [] });
+      const run = label('execute');
+      await expect(runMfaBreakGlassReset(run, { email: RAW, execute: true }, h.deps)).rejects.toThrow(/no live user has that email/);
+      expect(h.sinkEvents).toHaveLength(1);
+      expect(h.sinkEvents[0]).toMatchObject({
+        type: MFA_BREAK_GLASS_REFUSED_EVENT_TYPE,
+        severity: 'warning',
+        process: `cli:${MFA_BREAK_GLASS_COMMAND}`,
+        organisationId: null,
+        actorUserId: null,
+        detail: { category: 'mfa', refusal: 'no_match', matches: 0, email: 'n***@example.com', operationalLabel: { runId: run.runId, changeRef: 'OPS-119', operator: 'Jane Smith' } },
+      });
+      expectNoRawAddress(h.sinkEvents, RAW);
+      expect(h.audits).toEqual([]);
+    });
+
+    it('several organisations: one sink event with the count, never the slugs or the address', async () => {
+      const h = harness({ candidates: [TARGET, { ...TARGET, id: '33333333-3333-4333-8333-333333333333', organisation_id: '44444444-4444-4444-8444-444444444444', org_slug: 'other' }] });
+      await expect(runMfaBreakGlassReset(label('execute'), { email: 'admin@example.com', execute: true }, h.deps)).rejects.toThrow(/matches 2 users/);
+      expect(h.sinkEvents.map((e) => e.detail)).toEqual([expect.objectContaining({ refusal: 'several_organisations', matches: 2, email: 'a***@example.com' })]);
+      expect(JSON.stringify(h.sinkEvents)).not.toMatch(/acme|other|admin@example\.com/);
+    });
+
+    it('a malformed --email or --org: one sink event, before any database statement', async () => {
+      const bad = harness();
+      await expect(runMfaBreakGlassReset(label('execute'), { email: 'admin@exa mple.com', execute: true }, bad.deps)).rejects.toThrow(/needs --email/);
+      expect(bad.calls).toEqual([]);
+      expect(bad.sinkEvents.map((e) => e.detail)).toEqual([expect.objectContaining({ refusal: 'invalid_email', email: '[not-an-email]' })]);
+      expectNoRawAddress(bad.sinkEvents, 'admin@exa mple.com');
+
+      const org = harness();
+      await expect(runMfaBreakGlassReset(label('execute'), { email: 'admin@example.com', org: "acme'; --", execute: true }, org.deps)).rejects.toThrow(/--org must be/);
+      expect(org.calls).toEqual([]);
+      expect(org.sinkEvents.map((e) => e.detail)).toEqual([expect.objectContaining({ refusal: 'invalid_org', email: 'a***@example.com' })]);
+      expect(JSON.stringify(org.sinkEvents)).not.toContain("acme'");
+    });
+
+    it('the race refusal (rolled back with its transaction): one sink event naming the target ids', async () => {
+      const h = harness({ disableResult: false });
+      await expect(runMfaBreakGlassReset(label('execute'), { email: 'admin@example.com', execute: true }, h.deps)).rejects.toThrow(/switched off while this ran/);
+      expect(h.sinkEvents.map((e) => ({ org: e.organisationId, detail: e.detail }))).toEqual([
+        { org: TARGET.organisation_id, detail: expect.objectContaining({ refusal: 'switched_off_during_run', targetUserId: TARGET.id, email: 'a***@example.com' }) },
+      ]);
+      expect(h.audits).toEqual([]);
+    });
+
+    it('a refusal inside the target transaction is an audit row, not a sink-only event; a dry run ships nothing', async () => {
+      const inTx = harness({ admin: false });
+      await expect(runMfaBreakGlassReset(label('execute'), { email: 'admin@example.com', execute: true }, inTx.deps)).rejects.toBeInstanceOf(MfaBreakGlassRefusal);
+      expect(inTx.sinkEvents).toEqual([]);
+      expect(inTx.audits).toHaveLength(1);
+
+      for (const world of [{ candidates: [] }, { disableResult: false }]) {
+        const dry = harness(world);
+        await runMfaBreakGlassReset(label('dry-run'), { email: RAW }, dry.deps).catch(() => undefined);
+        expect(dry.sinkEvents).toEqual([]);
+      }
+      const dryBad = harness();
+      await expect(runMfaBreakGlassReset(label('dry-run'), { email: 'nope' }, dryBad.deps)).rejects.toThrow(/needs --email/);
+      expect(dryBad.sinkEvents).toEqual([]);
+    });
+
+    it('the event shape passes the sink formatter and carries no secret-like value', () => {
+      const event = buildBreakGlassRefusalEvent(label('execute'), { refusal: 'no_match', email: 'Jane.Doe@Example.com', matches: 0 });
+      const line = formatSecurityAuditEvent(event);
+      expect(line).toContain('j***@example.com');
+      expect(line).not.toMatch(/jane\.doe@/i);
+      expect(line).not.toMatch(SECRETISH);
+    });
   });
 });

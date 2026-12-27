@@ -117,10 +117,6 @@ import { OrganisationSuspendedGuard } from './guards/organisation-suspended.guar
     UserAuthIdentityService,
     StepUpReauthService,
     OAuthInvitationHandlerRegistry,
-    // H119 (owner 27 Dec): the server-shell break-glass reset (command/mfa-break-glass-reset.command.ts) clears a platform
-    // admin's factor and sends the notice through these same services, so the CLI can never differ from the app.
-    MfaFactorService,
-    MfaSecurityNoticeService,
     // Redis checkpoint — Core/Workspace Metadata Cache: exported so EntityCacheModule can reuse
     // this exact fail-fast client (same REDIS_URL, same bounded-timeout config already tuned for
     // a request's hot path) instead of opening a second connection. See that provider's own doc

@@ -16300,7 +16300,9 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 
 - **Surface.** New CLI command `mfa:break-glass-reset --email <admin> [--org <slug>] --operator "<name>" --change-ref <ref>
   [--execute]` (`command/mfa-break-glass-reset.command.ts`). It exists for the case where the only platform admin lost the
-  authenticator AND every recovery code, now that the in-app admin reset is removed (owner, 27 Dec, #569). No new SQL: it
+  authenticator AND every recovery code. The owner has agreed to remove the in-app admin reset (#569, merging after
+  #511/#512); this command does not depend on which of the two merges first, and is the path for a locked-out platform
+  admin either way (the in-app reset already refuses a platform-admin target). No new SQL: it
   reuses the services the app uses (`core.mfa_disable` through MfaFactorService, RefreshTokenService.revokeAllForUser,
   SecurityVersionService.bumpUser, AdminInspectService.endAllForAdminTx, AuditService, the MFA notice outbox) and the CLI's
   existing pre-auth email lookup (moved unchanged from grant-platform-admin into `command/cli-user-lookup.ts`).
@@ -16312,6 +16314,23 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   - An operator with shell access tries to strip the factor of an ordinary user, or of several users → refused: exactly
     one live user must match the email (more than one → `--org`), and it must be an ACTIVE platform admin; anyone else is
     refused with nothing changed (audited with `--execute`: `user.mfa_reset_refused`, `refusal: not_platform_admin`).
+  - An operator probes or retries quietly (#580 review L1): every `--execute` refusal is recorded off the database host.
+    A refusal found in the target transaction (not a platform admin, two-factor off, not visible) is an audit row
+    (`user.mfa_reset_refused`, shipped by the catalogue). A refusal with no row possible — a malformed `--email` /
+    `--org`, no match, several organisations (no organisation to write a row in yet), and the race refusal (its
+    transaction rolled back) — goes to the external audit sink ONLY, as `mfa.break_glass_refused` (`process
+    cli:mfa:break-glass-reset`, the refusal code, the match count, the address MASKED with maskEmailForAudit as for
+    pre-auth login failures, never raw, the run id, change ref and operator label; the race event also names the target
+    ids). A sink that is missing or fails is reported on the console and the refusal stands. **Not recorded (accepted):**
+    a dry run, including its refusals and a "would reset", writes nothing anywhere but the console, by definition; so a
+    shell holder can learn from a dry run whether an address is an active platform admin with two-factor on. That holder
+    already has the owner login, which can read `core.platform_admin` directly.
+  - A future route, resolver or AI action reproduces the reset with the same building blocks (#580 review L2) → blocked
+    by structure: MfaFactorService and MfaSecurityNoticeService are NOT exported from AuthModule (no other module can
+    inject them); the command looks the app's instances up through `ModuleRef.get(…, { strict: false })`, and the static
+    spec allows that lookup, and any reference to the two services, only in engine/core-modules/auth and this command;
+    `core.mfa_disable` is called only by AuthModule, user deletion and its own SQL; no file under `modules/` imports the
+    MFA services; the `reset_by_server` notice is sent only by this command.
   - The command run inside the API or Worker process, under another database login, or without saying who and why →
     refused before any statement: it is an ops command (`OPS_COMMANDS`): CLI process only, owner login `crewflow_owner`
     only (checked from the URL and again on the database), operator label `--operator` + `--change-ref` required.
@@ -16323,7 +16342,8 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
     sink after commit; and a notice email to the account ("reset from the Crewflow server").
 - **Never prints or stores a secret.** Console output: ids, organisation slug, mode, counts, run id. No code, secret,
   token, password, connection string or the email address itself.
-- **Dry run by default.** Without `--execute` nothing is written.
+- **Dry run by default.** Without `--execute` nothing is written, and the target transaction is READ ONLY
+  (`transaction_read_only`, #580 review I3), so a write added there by mistake fails closed instead of committing.
 - **Assumption flagged:** the audit row reuses the existing action `user.mfa_reset_by_admin` (distinguished by `via:
   server_cli` and no actor) so it shows in the Admin panel Audit tab without changing that tab's SQL allow-list. A separate
   action name would need SQL; it can be split later if the owner prefers.
@@ -16332,7 +16352,10 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **Abuse cases.** Unit `mfa-break-glass-reset.spec.ts`: execute order and the after-commit notice; dry run writes
   nothing; not-an-admin / two-factor off / not visible refused with nothing changed (refusal audited on --execute); a
   factor gone between read and write rolls back; zero or several matches refused before any transaction; email and org
-  validation; no secret in the output or the email. Integration `mfa-break-glass-reset.integration.spec.ts` (CI): refused
+  validation; no secret in the output or the email; the dry run is read-only; each sink-only refusal (malformed email /
+  org, no match, several organisations, the race) ships one event with the masked address and never the raw one, while
+  in-transaction refusals are audit rows and dry runs ship nothing. Static `mfa-break-glass-reset-cli-only.spec.ts`: the
+  L2 allow-lists above. Integration `mfa-break-glass-reset.integration.spec.ts` (CI): refused
   without the label, under another login, inside the API process; plain manager refused and audited; admin without
   two-factor refused; dry run writes nothing; --execute clears the factor and codes, ends every session (old token 401),
   moves the security version, one audit row with no actor and the label, one notice email; password sign-in works again;

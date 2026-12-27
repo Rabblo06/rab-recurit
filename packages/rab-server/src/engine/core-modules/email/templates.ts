@@ -150,8 +150,8 @@ export function renderEmailChangeNoticeEmail(params: { firstName: string; stage:
 /** Account security step 1 (P7): which second-factor change a security notice reports. */
 /**
  * `reset_by_server` (H119, owner 27 Dec): the break-glass reset of a platform administrator's factor by the server-shell
- * command `mfa:break-glass-reset` (command/mfa-break-glass-reset.command.ts). `reset_by_admin` stays for rows queued
- * before the in-app admin reset was removed.
+ * command `mfa:break-glass-reset` (command/mfa-break-glass-reset.command.ts). `reset_by_admin` is the in-app platform-admin
+ * reset's notice; it stays even after that reset is removed (#569, planned), so rows already queued still render.
  */
 export type MfaSecurityNoticeKind = 'enabled' | 'disabled' | 'recovery_codes_regenerated' | 'reset_by_admin' | 'reset_by_server';
 

@@ -6,7 +6,11 @@
  *  2. nothing outside src/command imports the CommandModule, the CLI entry or this command, so AppModule (the HTTP
  *     application) and the Worker can never load it;
  *  3. no controller or resolver (an HTTP / GraphQL route) references it, and no route path names a break-glass reset;
- *  4. it is an ops command: owner login only, operator label required (ops-run.ts OPS_COMMANDS).
+ *  4. it is an ops command: owner login only, operator label required (ops-run.ts OPS_COMMANDS);
+ *  5. (#580 review L2) the two-factor primitives it uses stay private to AuthModule: MfaFactorService and
+ *     MfaSecurityNoticeService are not exported, only engine/core-modules/auth and this command reference them, no file
+ *     under modules/ imports them, `core.mfa_disable` is called only where it was before, and the `reset_by_server`
+ *     notice is sent only by this command. So a new route, resolver or AI action cannot reproduce the reset with them.
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -56,9 +60,8 @@ describe('mfa:break-glass-reset is server-shell only (H119)', () => {
       'command/ops/ops-run.ts',
       // Comment only: the shared pre-auth lookup names its two callers.
       'command/cli-user-lookup.ts',
-      // Comments only: where the notice kind and the exported services say who uses them.
+      // Comment only: where the notice kind says who sends it.
       'engine/core-modules/email/templates.ts',
-      'engine/core-modules/auth/auth.module.ts',
     ]);
     const referencing = FILES.filter((f) => BREAK_GLASS_REFERENCE.test(f.text)).map((f) => f.name);
     expect(referencing).toEqual(expect.arrayContaining(['command/mfa-break-glass-reset.command.ts', 'command/command.module.ts']));
@@ -94,5 +97,45 @@ describe('mfa:break-glass-reset is server-shell only (H119)', () => {
 
   it('is an ops command: owner login only, operator label required', () => {
     expect(OPS_COMMANDS).toContain(MFA_BREAK_GLASS_COMMAND);
+  });
+
+  describe('the two-factor primitives stay private to AuthModule (#580 review L2)', () => {
+    const names = (re: RegExp) => FILES.filter((f) => re.test(f.text)).map((f) => f.name);
+    const inAuth = (name: string) => name.startsWith('engine/core-modules/auth/');
+
+    it('AuthModule does not export MfaFactorService or MfaSecurityNoticeService', () => {
+      const authModule = FILES.find((f) => f.name === 'engine/core-modules/auth/auth.module.ts')!;
+      const exportsBlock = /exports:\s*\[([\s\S]*?)\]/.exec(authModule.text);
+      expect(exportsBlock).not.toBeNull();
+      expect(exportsBlock![1]).not.toMatch(/\bMfaFactorService\b|\bMfaSecurityNoticeService\b/);
+    });
+
+    it('only engine/core-modules/auth and this command reference MfaFactorService or MfaSecurityNoticeService', () => {
+      const referencing = names(/\bMfaFactorService\b|\bMfaSecurityNoticeService\b|mfa-factor\.service|mfa-security-notice\.service/);
+      expect(referencing).toContain('command/mfa-break-glass-reset.command.ts');
+      expect(referencing.filter((name) => !inAuth(name) && name !== 'command/mfa-break-glass-reset.command.ts')).toEqual([]);
+    });
+
+    it('no file under modules/ (the staffing domain) imports anything from engine/core-modules/auth/services/mfa-*', () => {
+      expect(names(/from\s+['"][^'"]*core-modules\/auth\/(?:services\/mfa-|mfa\/)/).filter((name) => name.startsWith('modules/'))).toEqual([]);
+    });
+
+    it('core.mfa_disable is called only by AuthModule, user deletion and its own SQL definitions (and named in this command\'s docs)', () => {
+      const allowed = (name: string) =>
+        inAuth(name) ||
+        name.startsWith('database/') ||
+        name === 'engine/core-modules/user-deletion/user-deletion.service.ts' ||
+        name === 'command/mfa-break-glass-reset.command.ts';
+      expect(names(/\bcore\.mfa_disable\s*\(/).filter((name) => !allowed(name))).toEqual([]);
+    });
+
+    it("the 'reset_by_server' notice is sent only by this command (the template defines it)", () => {
+      const referencing = names(/['"]reset_by_server['"]/);
+      expect(referencing.filter((name) => !['command/mfa-break-glass-reset.command.ts', 'engine/core-modules/email/templates.ts', 'engine/core-modules/auth/services/mfa-security-notice.service.ts'].includes(name))).toEqual([]);
+    });
+
+    it('a lookup that bypasses module exports (ModuleRef `strict: false`) appears in no production file but this command', () => {
+      expect(names(/strict:\s*false/)).toEqual(['command/mfa-break-glass-reset.command.ts']);
+    });
   });
 });
