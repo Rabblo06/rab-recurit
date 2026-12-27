@@ -322,3 +322,41 @@ describe('regression: "This role could not be opened" — every load failure has
     expect(await screen.findByRole('heading', { name: 'We couldn’t load this role' })).toBeInTheDocument();
   });
 });
+
+describe('§4 review F1: the editor starts only from the server answer read after it opened', () => {
+  it.each(['the app client (network-only class)', 'a plain client (the editor guard alone)'])('%s: a cached definition with a since-removed permission is never shown, editable or saved', async (which) => {
+    const { createAppQueryClient } = await import('../../../shared/lib/query/create-app-query-client');
+    let answer: (value: { data: unknown }) => void = () => undefined;
+    get.mockImplementation((url: string) => {
+      if (url === '/roles/object-metadata') return Promise.resolve({ data: METADATA });
+      if (url === '/roles/role-1/definition') return new Promise((resolve) => { answer = resolve; });
+      return Promise.resolve({ data: [] });
+    });
+    put.mockResolvedValue({ data: { ...CUSTOM, name: 'Floor lead' } });
+    const options = { defaultOptions: { queries: { retry: false }, mutations: { retry: false } } };
+    const qc = which.startsWith('the app') ? createAppQueryClient(options) : new QueryClient(options);
+    // Another admin has since removed "read all objects"; this browser still holds the old copy.
+    qc.setQueryData(['roles', 'definition', 'role-1'], { ...CUSTOM, readAllObjects: true });
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={['/settings/workspace/members/roles/role-1']}>
+          <Routes>
+            <Route path="/settings/workspace/members/roles/:roleId" element={<RoleEditorLayout />}>
+              <Route index element={<RoleEditorMain />} />
+            </Route>
+            <Route path="/settings/workspace/members" element={<p>Roles list</p>} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(get).toHaveBeenCalledWith('/roles/role-1/definition'));
+    // Not interactive before the fresh answer: no rename, no Save.
+    expect(screen.queryByRole('button', { name: /Click to rename/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Save' })).toBeNull();
+    await act(async () => answer({ data: CUSTOM }));
+    fireEvent.blur(await rename('Floor lead'));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(put).toHaveBeenCalledTimes(1));
+    expect(put.mock.calls[0][1]).toMatchObject({ name: 'Floor lead', readAllObjects: false });
+  });
+});

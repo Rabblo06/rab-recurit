@@ -229,7 +229,8 @@ function AgentRole({ agent, readOnly }: { agent: AiAgentRow; readOnly: boolean }
   const role = useQuery({ queryKey: key, queryFn: () => aiSettingsApi.agentRole(agent.id), retry: false });
   const [draft, setDraft] = useState<AiAgentRoleFlag[] | null>(null);
   const [confirm, setConfirm] = useState(false);
-  if (role.isLoading) return <p className="ai-set-muted" role="status">Loading the agent’s role…</p>;
+  // §4 (review F3): Save sends the whole flag list, so the form starts only from the answer read since it opened.
+  if (role.isLoading || (!role.isFetchedAfterMount && !role.isError)) return <p className="ai-set-muted" role="status">Loading the agent’s role…</p>;
   if (role.isError || !role.data) return <p className="ai-set-notice" role="alert">The agent’s role could not be loaded. Refresh the page to try again.</p>;
   const view = role.data;
   const held = draft ?? view.flags.filter((f) => f.held).map((f) => f.flag);
