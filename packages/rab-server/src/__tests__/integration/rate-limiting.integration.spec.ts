@@ -157,6 +157,30 @@ describeIfDb('rate limiting (integration)', () => {
     expect((await hit()).status).toBe(429);
   });
 
+  it.each([
+    ['/rest/v1/auth/login', 5, () => ({ email: `ratelimit-${randomUUID()}@example.test`, password: 'wrong' })],
+    ['/rest/v1/auth/forgot-password', 5, () => ({ email: `ratelimit-${randomUUID()}@example.test` })],
+    ['/rest/v1/auth/mfa/challenge/verify', 10, () => ({ challengeToken: randomUUID(), code: '000000' })],
+  ] as const)(
+    '#572 M-1: %s stays per address when the caller attaches their own valid tokens (no extra credential budget per account)',
+    async (path, limit, body) => {
+      // A person holding several real accounts (a tenant admin can create staff accounts) attaches one of their own
+      // verified tokens to each batch of attempts. Credential routes (@RateLimitRequired) never use the per-user counter,
+      // so the second account's token, and a bare request, meet the same exhausted address counter.
+      const clientIp = `192.0.2.${10 + Math.floor(Math.random() * 200)}`;
+      const own = () => accessTokens.sign({ sub: randomUUID(), org: randomUUID(), roles: ['staff'], sid: randomUUID() });
+      const tA = own();
+      const tB = own();
+      const attempt = (token?: string) => {
+        const req = request(app.getHttpServer()).post(path).set('CF-Connecting-IP', clientIp).send(body());
+        return token ? req.set('Authorization', `Bearer ${token}`) : req;
+      };
+      for (let i = 0; i < limit; i++) expect((await attempt(tA)).status).not.toBe(429);
+      expect((await attempt(tB)).status).toBe(429);
+      expect((await attempt()).status).toBe(429);
+    },
+  );
+
   it('does not throttle a normal authenticated GET route at the same volume', async () => {
     for (let i = 0; i < 6; i++) {
       const res = await request(app.getHttpServer()).get('/readyz');

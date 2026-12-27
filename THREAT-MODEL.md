@@ -16258,25 +16258,45 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   algorithm, issuer, audience, expiry; no database read) counts as `<address>|u:<sub>`. Everything else counts as `<address>`,
   exactly as before: no header, a non-Bearer scheme, a forged/expired/unsigned/over-long (> 4096 chars) token, a token whose
   `sub` is not an id, a web session value sent as Bearer, and any request carrying a web session cookie (either name).
+  **Credential routes and public probes are excluded by the tracker itself:** on any route marked `@RateLimitRequired` (handler
+  or class) or `@ThrottlePerAddress` (the public workspace-host lookup, which keeps its non-503 Redis-outage behaviour) no
+  verifier is passed, so a token is never read there (`routeCountsPerAddressOnly`, fails closed to per address when the
+  route context is missing or unreadable).
 - **Actor → action → consequence considered:**
   - *An attacker with no valid token floods one route from one address:* unchanged, 120/min per address, because every
     made-up token collapses to the address counter (it cannot buy a fresh counter per request). Integration test: 119 forged
     tokens with random `sub` plus one bare request fill the address's 120; the next forged and bare requests get 429.
   - *One signed-in user floods from one address:* unchanged, 120/min (the address and the user are both in the key).
   - *One stolen token used from many addresses:* unchanged, one counter per address, as before.
-  - *Several real accounts behind one address:* each now has its own 120/min per route (the intended change). Each needs a
-    genuine access token, so each needs a real sign-in, which keeps its own per-email / per-address limits (unauthenticated,
-    still per address). This is the loosening the owner decides (Q1).
-  - *A revoked session's still-unexpired token:* gets its own counter, then JwtAuthGuard refuses it (401) exactly as before;
-    the throttler never authenticates or authorises anything.
-  - *Credential routes (login, refresh, forgot/reset password, invite redemption, MFA challenge):* carry no access token, so
-    they stay per address with their own tighter per-route numbers; the Redis-outage rule (CF-17) is unchanged.
+  - *Several real accounts behind one address:* K accounts that one actor controls give K × 120/min per route from one
+    address on signed-in routes, for as long as their sessions live: one sign-in per account is enough, because refresh
+    keeps minting access tokens for the same `sub` for the session lifetime (180 / 30 days under H88), and an organisation
+    admin with `STAFF_CREATE` can create staff accounts in their own organisation. That is about the same as the actor
+    having K addresses. This is the loosening the owner decides (Q1).
+  - *A revoked session's, or a suspended / deactivated / deleted user's, still-unexpired token:* the tracker checks the
+    signature only (no database read on every request), so such a token keeps choosing its own counter for at most the
+    access-token lifetime (15 min, `ACCESS_TOKEN_TTL_MS`, session-policy.ts). JwtAuthGuard still refuses it (401/403)
+    exactly as before, so it gains no access, only a separate counter for refused requests; the address counter is never
+    cleared or reused by it. Accepted as time-bounded (#572 review L-1).
+  - *An attacker attaches their OWN valid tokens to sign-in or other credential requests (#572 review M-1):* credential
+    routes (login, refresh, MFA challenge, forgot / reset / set password, activate, OAuth and handoff, invitation redemption,
+    email-change confirm) and the public workspace-host lookup always count per address, token or not, because the tracker
+    refuses a per-user key on them (see Rule). The client chooses whether to send a header, so the exclusion is by route,
+    never by "these requests carry no token". Their tighter per-route numbers and the Redis-outage rule (CF-17) are unchanged.
 - **SECURITY TRADE-OFF (owner decision Q1, not yet approved):** convenience = phones on a shared Wi-Fi stop sharing one
-  budget; cost = N real signed-in accounts behind one address get N × 120/min per route instead of 120 together. Not
+  budget; cost = K real signed-in accounts behind one address (accounts one actor can hold through admin-created staff
+  accounts, each alive for its session lifetime) get K × 120/min per route on signed-in routes instead of 120 together;
+  credential routes are unaffected. Not
   chosen: keying by an unverified token (lets a client mint counters) and dropping the address from the key (lets one user
   spread one budget over many addresses unchanged, but loses the per-address bound for a single user). Alternative offered:
-  an additional per-address ceiling for signed-in traffic (Q1 b).
+  an additional per-address ceiling for signed-in traffic (Q1 b: for example a second named throttler keyed by address only
+  at 2,000/min per route, so one address can never exceed that whatever accounts it holds).
 - **Tests:** `throttle-tracker.spec.ts` (real AccessTokenService: verified → per user; other key, random strings, `alg: none`,
   expired, over-long, web-session-as-Bearer, odd `sub` → per address; session cookie → per address; unrelated cookie keeps
-  the per-user counter; limit still 120/60 s); `rate-limiting.integration.spec.ts` (two users behind one address, forged
-  tokens fill the address counter).
+  the per-user counter; limit still 120/60 s; a `@RateLimitRequired` handler or class, a `@ThrottlePerAddress` route, and a
+  missing or throwing route context all count per address with a valid token); `throttle-per-address-routes.spec.ts` (the
+  real AuthController / Google / workspace-host handlers are per address only, an ordinary signed-in route is not; a scan of
+  every controller fails if an unauthenticated `@Throttle` route lacks `@RateLimitRequired` or `@ThrottlePerAddress`);
+  `rate-limiting.integration.spec.ts` (two users behind one address, forged tokens fill the address counter; login,
+  forgot-password and MFA challenge: after the limit with one account's token, a second account's token and a bare request
+  both get 429).

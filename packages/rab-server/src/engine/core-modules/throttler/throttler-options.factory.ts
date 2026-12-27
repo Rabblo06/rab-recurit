@@ -1,10 +1,11 @@
+import type { ExecutionContext } from '@nestjs/common';
 import { ThrottlerStorageRedisService } from '@nest-lab/throttler-storage-redis';
 import type { ThrottlerModuleOptions } from '@nestjs/throttler';
 
 import type { AccessTokenService } from '../auth/token/services/access-token.service';
 import type { EnvironmentService } from '../environment/environment.service';
 import { isRateLimitBypassEnabled } from './rate-limit-bypass';
-import { resolveThrottleTracker } from './throttle-tracker';
+import { resolveThrottleTracker, routeCountsPerAddressOnly } from './throttle-tracker';
 import type { ThrottlerRedisClientProvider } from './throttler-redis-client.provider';
 
 /**
@@ -28,8 +29,13 @@ export function rabThrottlerOptions(
     // runtime; `resolveClientIp` only reads the fields it declares.
     // B1 (venue Wi-Fi, owner hard stop): a request whose Bearer access token verifies in memory counts per address AND
     // user; everything else (no token, a forged/expired one, a web cookie) stays per address (throttle-tracker.ts).
-    getTracker: (req: Record<string, any>) =>
-      resolveThrottleTracker(req as { headers: Record<string, any>; ip?: string; socket?: { remoteAddress?: string } }, environmentService.trustedProxyCidrs, verify),
+    // Credential routes (@RateLimitRequired) and @ThrottlePerAddress probes always count per address, token or not.
+    getTracker: (req: Record<string, any>, context: ExecutionContext) =>
+      resolveThrottleTracker(
+        req as { headers: Record<string, any>; ip?: string; socket?: { remoteAddress?: string } },
+        environmentService.trustedProxyCidrs,
+        routeCountsPerAddressOnly(context) ? undefined : verify,
+      ),
     // The ONE rate-limit switch (rate-limit-bypass.ts, X1.2): on only when explicitly set, never in a production
     // runtime, and production refuses to boot with it set. The Jest setup sets it because the integration suite shares one
     // IP (the local supertest client) across many spec files that each call /auth/login, /auth/refresh etc. repeatedly

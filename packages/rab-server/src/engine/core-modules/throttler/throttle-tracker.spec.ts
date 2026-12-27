@@ -1,10 +1,12 @@
+import type { ExecutionContext, Type } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import jwt from 'jsonwebtoken';
 
 import { AccessTokenService } from '../auth/token/services/access-token.service';
 import type { EnvironmentService } from '../environment/environment.service';
 import { rabThrottlerOptions } from './throttler-options.factory';
-import { MAX_TRACKED_BEARER_LENGTH, resolveThrottleTracker } from './throttle-tracker';
+import { RateLimitRequired } from './rab-throttler.guard';
+import { MAX_TRACKED_BEARER_LENGTH, resolveThrottleTracker, routeCountsPerAddressOnly, ThrottlePerAddress } from './throttle-tracker';
 import type { ThrottlerRedisClientProvider } from './throttler-redis-client.provider';
 
 /**
@@ -130,11 +132,67 @@ describe('rabThrottlerOptions wiring', () => {
     expect(options.throttlers).toEqual([{ name: 'default', ttl: 60_000, limit: 120 }]);
   });
 
-  it('getTracker uses the verified user when the module passes AccessTokenService', async () => {
-    const options = rabThrottlerOptions(redis, env, tokens) as { getTracker: (r: unknown) => string | Promise<string> };
-    await expect(Promise.resolve(options.getTracker(req({ authorization: `Bearer ${tokenFor(USER_A)}` })))).resolves.toBe(
+  type GetTracker = (r: unknown, context?: unknown) => string | Promise<string>;
+  const getTracker = () => (rabThrottlerOptions(redis, env, tokens) as { getTracker: GetTracker }).getTracker;
+
+  it('getTracker uses the verified user on an ordinary route when the module passes AccessTokenService', async () => {
+    const context = contextFor(OrdinaryController, 'list');
+    await expect(Promise.resolve(getTracker()(req({ authorization: `Bearer ${tokenFor(USER_A)}` }), context))).resolves.toBe(
       `${VENUE_IP}|u:${USER_A}`,
     );
-    await expect(Promise.resolve(options.getTracker(req({ authorization: 'Bearer forged.token.here' })))).resolves.toBe(VENUE_IP);
+    await expect(Promise.resolve(getTracker()(req({ authorization: 'Bearer forged.token.here' }), context))).resolves.toBe(VENUE_IP);
+  });
+
+  it('#572 M-1: a credential route counts per address even with the caller\'s own valid token (no extra sign-in budget per account)', async () => {
+    for (const [cls, handler] of [
+      [CredentialController, 'login'],
+      [MarkedClassController, 'anything'],
+      [ProbeController, 'lookup'],
+    ] as const) {
+      await expect(Promise.resolve(getTracker()(req({ authorization: `Bearer ${tokenFor(USER_A)}` }), contextFor(cls, handler)))).resolves.toBe(
+        VENUE_IP,
+      );
+    }
+  });
+
+  it('fails closed: no route context, or one that throws, counts per address', async () => {
+    const bearer = req({ authorization: `Bearer ${tokenFor(USER_A)}` });
+    await expect(Promise.resolve(getTracker()(bearer))).resolves.toBe(VENUE_IP);
+    const broken = { getHandler: () => { throw new Error('boom'); }, getClass: () => OrdinaryController };
+    await expect(Promise.resolve(getTracker()(bearer, broken))).resolves.toBe(VENUE_IP);
   });
 });
+
+describe('routeCountsPerAddressOnly', () => {
+  it('true for @RateLimitRequired on the handler or the class, and for @ThrottlePerAddress; false otherwise', () => {
+    expect(routeCountsPerAddressOnly(contextFor(CredentialController, 'login'))).toBe(true);
+    expect(routeCountsPerAddressOnly(contextFor(MarkedClassController, 'anything'))).toBe(true);
+    expect(routeCountsPerAddressOnly(contextFor(ProbeController, 'lookup'))).toBe(true);
+    expect(routeCountsPerAddressOnly(contextFor(OrdinaryController, 'list'))).toBe(false);
+    expect(routeCountsPerAddressOnly(undefined)).toBe(true);
+  });
+});
+
+class CredentialController {
+  @RateLimitRequired()
+  login(): void {}
+}
+
+@RateLimitRequired()
+class MarkedClassController {
+  anything(): void {}
+}
+
+class ProbeController {
+  @ThrottlePerAddress()
+  lookup(): void {}
+}
+
+class OrdinaryController {
+  list(): void {}
+}
+
+function contextFor(cls: Type<unknown>, handler: string): Pick<ExecutionContext, 'getHandler' | 'getClass'> {
+  const fn = (cls.prototype as Record<string, unknown>)[handler] as () => void;
+  return { getHandler: () => fn, getClass: (() => cls) as ExecutionContext['getClass'] };
+}
