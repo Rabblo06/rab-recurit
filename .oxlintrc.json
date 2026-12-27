@@ -1,0 +1,53 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["eslint", "typescript", "unicorn", "oxc", "import"],
+  "categories": {
+    "correctness": "warn"
+  },
+  "env": {
+    "builtin": true,
+    "es2024": true,
+    "node": true
+  },
+  "ignorePatterns": [
+    "**/node_modules/**",
+    "**/dist/**",
+    "**/dist-esm/**",
+    "**/dist-cjs/**",
+    "**/build/**",
+    "**/coverage/**",
+    ".yarn/**",
+    ".nx/**",
+    "packages/rab-server/src/database/typeorm/core/migrations/**",
+    "**/gated-migrations/**",
+    "packages/rab-website/**",
+    "packages/rab-mobile/**",
+    "packages/rab-iphone/**",
+    "packages/rab-docs/**",
+    "packages/rab-docker/**"
+  ],
+  "overrides": [
+    {
+      "files": ["packages/rab-front/**", "packages/rab-ui/**"],
+      "plugins": ["react"],
+      "env": {
+        "browser": true
+      }
+    },
+    {
+      "files": [
+        "packages/rab-server/**/*.spec.ts",
+        "packages/rab-worker/**/*.spec.ts",
+        "packages/rab-front/**/*.{spec,test}.{ts,tsx}",
+        "packages/rab-shared/**/*.spec.ts",
+        "packages/rab-ui/**/*.{spec,test}.{ts,tsx}",
+        "packages/rab-emails/**/*.spec.{ts,tsx}",
+        "packages/rab-utils/**/*.spec.ts"
+      ],
+      "plugins": ["jest"],
+      "env": {
+        "jest": true
+      }
+    }
+  ]
+}
