@@ -14,10 +14,14 @@ import {
   ONE_URL_MESSAGES,
   ONE_URL_PASSWORD_INFO,
   ONE_URL_RESERVED_LOGINS,
+  ONE_URL_SOURCE_DIGEST_ENV,
   OneUrlConfigError,
+  oneUrlNotSwappedProblem,
+  oneUrlSourceDigestHex,
   planOneUrl,
   resetOneUrlStateForTests,
 } from './one-url';
+import { PgConfigError, resolvePgEnvironment } from '../postgres/pg-config';
 import { isStrongOwnerPassword } from './owner-credential';
 import { OWNER_APP_PASSWORD_PATTERN } from '../typeorm/scripts/owner-login/owner-bootstrap';
 
@@ -252,5 +256,174 @@ describe('every runtime entrypoint loads one-url-env.ts before anything reads PG
     expect(resolved.primary.target.user).toBe('crewflow_owner');
     expect(resolved.primary.target.password).toBe(deriveOwnerPassword(SECRET));
     expect(JSON.stringify(resolved)).not.toContain(ADMIN_PW);
+  });
+});
+
+describe('security review of #493, I2: APP_SECRET with surrounding whitespace is refused, never trimmed', () => {
+  it.each([
+    ['a leading space', ` ${SECRET}`],
+    ['a trailing CR (an env file written on Windows)', `${SECRET}\r`],
+    ['a trailing newline', `${SECRET}\n`],
+    ['a leading tab', `\t${SECRET}`],
+  ])('DENIAL: %s', (_label, secret) => {
+    const error = refusal(() => deriveOwnerPassword(secret));
+    expect(error.message).toBe(ONE_URL_MESSAGES.appSecretWhitespace);
+    expectValueFree(error.message);
+    expect(refusal(() => planOneUrl(base({ APP_SECRET: secret }))).message).toBe(ONE_URL_MESSAGES.appSecretWhitespace);
+  });
+
+  it('whitespace inside the secret is part of it (only the ends are refused)', () => {
+    expect(isStrongOwnerPassword(deriveOwnerPassword(`${SECRET.slice(0, 10)} ${SECRET.slice(10)}`))).toBe(true);
+  });
+});
+
+describe('security review of #493, L1: the start scripts swap before exec and carry only the digest', () => {
+  it('the digest is the SHA-256 of the admin URL, 64 lower-case hex, and never the URL', () => {
+    const hex = oneUrlSourceDigestHex(ADMIN_URL);
+    expect(hex).toMatch(/^[0-9a-f]{64}$/);
+    expect(hex).toBe(oneUrlSourceDigestHex(` ${ADMIN_URL} `));
+    expect(hex).not.toContain(ADMIN_PW);
+  });
+
+  it('after the swap, the carried digest keeps the .env-file check working; the process sees only crewflow_owner', () => {
+    const plan = planOneUrl(base()) as Extract<ReturnType<typeof planOneUrl>, { mode: 'one-url' }>;
+    const env = { APP_SECRET: SECRET, PG_DATABASE_URL: plan.ownerUrl, [ONE_URL_SOURCE_DIGEST_ENV]: oneUrlSourceDigestHex(ADMIN_URL) };
+    expect(applyOneUrlEnv(env).mode).toBe('pass-through');
+    expect(env.PG_DATABASE_URL).toBe(plan.ownerUrl);
+    expect(isOneUrlSourceValue(ADMIN_URL)).toBe(true);
+    expect(isOneUrlSourceValue(plan.ownerUrl)).toBe(false);
+  });
+
+  it.each([
+    ['not hex', () => ({ PG_DATABASE_URL: (planOneUrl(base()) as { ownerUrl: string }).ownerUrl, [ONE_URL_SOURCE_DIGEST_ENV]: 'z'.repeat(64) })],
+    ['upper-case hex', () => ({ PG_DATABASE_URL: (planOneUrl(base()) as { ownerUrl: string }).ownerUrl, [ONE_URL_SOURCE_DIGEST_ENV]: 'A'.repeat(64) })],
+    ['too short', () => ({ PG_DATABASE_URL: (planOneUrl(base()) as { ownerUrl: string }).ownerUrl, [ONE_URL_SOURCE_DIGEST_ENV]: 'a'.repeat(63) })],
+    ['empty', () => ({ PG_DATABASE_URL: (planOneUrl(base()) as { ownerUrl: string }).ownerUrl, [ONE_URL_SOURCE_DIGEST_ENV]: '' })],
+    ['beside a schema-role URL', () => ({ PG_DATABASE_URL: ADMIN_URL.replace('doadmin:', 'crewflow_app:'), [ONE_URL_SOURCE_DIGEST_ENV]: 'a'.repeat(64) })],
+    ['beside no URL', () => ({ [ONE_URL_SOURCE_DIGEST_ENV]: 'a'.repeat(64) })],
+    ['beside the admin URL itself (the script never sets that pair)', () => base({ [ONE_URL_SOURCE_DIGEST_ENV]: oneUrlSourceDigestHex(ADMIN_URL) })],
+  ])('DENIAL: a carried digest %s is refused, value-free, and records nothing', (_label, make) => {
+    const env = { APP_SECRET: SECRET, ...make() } as Record<string, string | undefined>;
+    const before = { ...env };
+    const error = refusal(() => applyOneUrlEnv(env));
+    expect(error.message).toBe(ONE_URL_MESSAGES.sourceDigestMalformed);
+    expectValueFree(error.message);
+    expect(env).toEqual(before);
+    expect(isOneUrlSourceValue(ADMIN_URL)).toBe(false);
+  });
+
+  describe('one-url-owner-url.ts (the helper the scripts run in a command substitution)', () => {
+    const saved = { ...process.env };
+    afterEach(() => {
+      for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+      Object.assign(process.env, saved);
+      process.exitCode = undefined;
+    });
+    const runHelper = (): { stdout: string; stderr: string; code: number | string | null | undefined } => {
+      const out = jest.spyOn(process.stdout, 'write').mockImplementation(() => true);
+      const err = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      try {
+        jest.isolateModules(() => {
+          require('../typeorm/scripts/owner-login/one-url-owner-url'); // eslint-disable-line @typescript-eslint/no-require-imports
+        });
+        return { stdout: out.mock.calls.map((c) => String(c[0])).join(''), stderr: err.mock.calls.map((c) => String(c[0])).join('\n'), code: process.exitCode };
+      } finally {
+        out.mockRestore();
+        err.mockRestore();
+      }
+    };
+
+    it('prints exactly `<digest>:<crewflow_owner URL>` on stdout and nothing else', () => {
+      process.env.PG_DATABASE_URL = ADMIN_URL;
+      process.env.APP_SECRET = SECRET;
+      delete process.env.PG_ADMIN_URL;
+      const r = runHelper();
+      expect(r.code).toBe(0);
+      expect(r.stderr).toBe('');
+      const plan = planOneUrl(base()) as { ownerUrl: string };
+      expect(r.stdout).toBe(`${oneUrlSourceDigestHex(ADMIN_URL)}:${plan.ownerUrl}\n`);
+      expect(parsePgUrl(r.stdout.slice(65).trim(), 'PG_DATABASE_URL').user).toBe('crewflow_owner');
+      expect(process.env.PG_DATABASE_URL).toBe(ADMIN_URL); // it never edits its own environment
+    });
+
+    it.each([
+      ['a crewflow_owner URL (nothing to swap)', () => (planOneUrl(base()) as { ownerUrl: string }).ownerUrl, SECRET],
+      ['the H41 pooler shape', () => ADMIN_URL.replace(':25060/', ':25061/'), SECRET],
+      ['an APP_SECRET with a trailing CR', () => ADMIN_URL, `${SECRET}\r`],
+    ])('DENIAL: %s -> exit 64, nothing on stdout, one value-free line on stderr', (_label, url, secret) => {
+      process.env.PG_DATABASE_URL = url();
+      process.env.APP_SECRET = secret;
+      delete process.env.PG_ADMIN_URL;
+      const r = runHelper();
+      expect(r.code).toBe(64);
+      expect(r.stdout).toBe('');
+      expect(r.stderr).toMatch(/^\[one-url\] REFUSED - /);
+      expectValueFree(r.stderr);
+    });
+  });
+});
+
+describe('security review of #493, L2: resolving this process\'s own settings without the swap fails closed', () => {
+  const saved = { ...process.env };
+  afterEach(() => {
+    for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+    Object.assign(process.env, saved);
+  });
+  const productionAdmin = (): void => {
+    process.env.NODE_ENV = 'production';
+    process.env.RAB_RUNTIME_ENV = 'production';
+    delete process.env.DB_TARGET;
+    process.env.PG_DATABASE_URL = ADMIN_URL;
+    process.env.APP_SECRET = SECRET;
+    delete process.env.PG_ADMIN_URL;
+  };
+
+  it.each(['migrate', 'cli', 'api', 'worker'] as const)('DENIAL: the %s role with an admin-shaped PG_DATABASE_URL and no swap throws before any connection', (processRole) => {
+    productionAdmin();
+    let thrown: unknown;
+    try {
+      resolvePgEnvironment(process.env, { processRole });
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(PgConfigError);
+    expect((thrown as Error).message).toBe(ONE_URL_MESSAGES.notSwapped);
+    expectValueFree((thrown as Error).message);
+  });
+
+  it('DENIAL: a plan that cannot be made (a weak APP_SECRET) is a refusal too', () => {
+    productionAdmin();
+    process.env.APP_SECRET = 'changeme'.repeat(5);
+    expect(() => resolvePgEnvironment(process.env, { processRole: 'migrate' })).toThrow(ONE_URL_MESSAGES.appSecretWeak);
+  });
+
+  it('after the swap in this process the same call resolves crewflow_owner; a COPY of the environment is never checked', () => {
+    productionAdmin();
+    const copy = { ...process.env };
+    // The copy names the admin URL on purpose (the reviewed admin paths): the factory does not apply this rule to it.
+    let copyError: unknown;
+    try {
+      resolvePgEnvironment(copy, { processRole: 'migrate' });
+    } catch (error) {
+      copyError = error;
+    }
+    expect((copyError as Error | undefined)?.message).not.toBe(ONE_URL_MESSAGES.notSwapped);
+    applyOneUrlEnv(process.env);
+    expect(oneUrlNotSwappedProblem(process.env, true)).toBeNull();
+    let resolved: ReturnType<typeof resolvePgEnvironment> | undefined;
+    try {
+      resolved = resolvePgEnvironment(process.env, { processRole: 'migrate' });
+    } catch (error) {
+      expect((error as Error).message).not.toBe(ONE_URL_MESSAGES.notSwapped);
+    }
+    if (resolved) expect(resolved.primary.target.user).toBe('crewflow_owner');
+  });
+
+  it('test databases outside production are exempt (fixtures resolve a superuser URL on purpose); production never is', () => {
+    expect(oneUrlNotSwappedProblem(base({ NODE_ENV: 'test' }), false)).toBeNull();
+    expect(oneUrlNotSwappedProblem(base({ DB_TARGET: 'test' }), false)).toBeNull();
+    expect(oneUrlNotSwappedProblem(base({ DB_TARGET: 'test', NODE_ENV: 'production' }), true)).toBe(ONE_URL_MESSAGES.notSwapped);
+    expect(oneUrlNotSwappedProblem(base({ NODE_ENV: 'development' }), false)).toBe(ONE_URL_MESSAGES.notSwapped);
+    expect(oneUrlNotSwappedProblem(base({ PG_DATABASE_URL: ADMIN_URL.replace('doadmin:', 'crewflow_owner:') }), true)).toBeNull();
   });
 });

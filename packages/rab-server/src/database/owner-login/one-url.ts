@@ -55,6 +55,13 @@ export const ONE_URL_CONFLICTING_SETTINGS: readonly string[] = Object.freeze(['P
 
 const URL_LABEL = 'PG_DATABASE_URL';
 
+/**
+ * Security review of #493, L1: api-prestart.sh and worker-start.sh derive the crewflow_owner URL BEFORE their final exec
+ * (one-url-owner-url.ts), so tini, main.js and the Worker never start with the admin URL in their environment. The SHA-256
+ * of the admin URL travels in this variable (never the URL), so isOneUrlSourceValue keeps working after the swap.
+ */
+export const ONE_URL_SOURCE_DIGEST_ENV = 'CREWFLOW_ONE_URL_SOURCE_DIGEST';
+
 export class OneUrlConfigError extends Error {
   constructor(message: string) {
     super(message);
@@ -72,6 +79,12 @@ export const ONE_URL_MESSAGES = Object.freeze({
   lookAlikeLogin: `${URL_LABEL} logs in with a look-alike of a Crewflow role name (the same name in other letter case). Use your provider's admin login, or crewflow_owner itself. Login not shown. Refusing before connecting.`,
   deriveFailed: 'The crewflow_owner password could not be derived from APP_SECRET (fail closed). Values not shown. Refusing before connecting.',
   rebuildFailed: `${URL_LABEL} could not be turned into the crewflow_owner URL (same host, port, database and options). Use a plain postgresql://user:password@host:port/database?sslmode=verify-full URL. Value not shown. Refusing before connecting.`,
+  // Security review of #493, I2: refused, never trimmed (a trimmed and an untrimmed secret derive different passwords).
+  appSecretWhitespace: `${URL_LABEL} logs in as your database's admin login (one-URL mode), and the crewflow_owner password is derived from APP_SECRET, which starts or ends with whitespace (a space, a tab, or a CR from an env file). Remove it. Values not shown. Refusing before connecting.`,
+  // Security review of #493, L2: a process that resolves its own database settings without the swap.
+  notSwapped: `${URL_LABEL} is your database's admin login (one-URL mode), but this process did not swap it for the derived crewflow_owner URL before resolving its database settings, so it would connect as the admin login. Run it through the API or Worker start (api-prestart.sh / worker-start.sh), or set PG_DATABASE_URL to the crewflow_owner URL. Value not shown. Refusing before connecting.`,
+  // Security review of #493, L1: the source digest the start script carries in its own variable.
+  sourceDigestMalformed: `${ONE_URL_SOURCE_DIGEST_ENV} must be the 64 lower-case hex characters the start script sets, and only beside the crewflow_owner URL it derived. Value not shown. Refusing before connecting.`,
 });
 
 const present = (env: Record<string, string | undefined>, name: string): string | undefined => {
@@ -87,6 +100,9 @@ const present = (env: Record<string, string | undefined>, name: string): string 
  */
 export function deriveOwnerPassword(appSecret: string | undefined | null): string {
   if (typeof appSecret !== 'string' || appSecret.trim().length < ONE_URL_APP_SECRET_MIN_LENGTH) throw new OneUrlConfigError(ONE_URL_MESSAGES.appSecretMissing);
+  // Security review of #493, I2: HKDF reads the exact bytes, so surrounding whitespace is refused, never trimmed (a CR from an
+  // env file on one service only would derive a different password there).
+  if (appSecret !== appSecret.trim()) throw new OneUrlConfigError(ONE_URL_MESSAGES.appSecretWhitespace);
   // Security review F1 of #493: the secret becomes the schema owner's password, so production's weak-secret rule (env
   // validation, which the migrate child never runs) applies here in EVERY environment, before anything connects.
   if (weakKeyMaterialReason(appSecret) !== null) throw new OneUrlConfigError(ONE_URL_MESSAGES.appSecretWeak);
@@ -161,8 +177,16 @@ export function planOneUrl(env: Record<string, string | undefined>): OneUrlPlan 
 
 const digest = (value: string): Buffer => createHash('sha256').update(value.trim(), 'utf8').digest();
 
+/** The SHA-256 (64 lower-case hex) of an admin URL, as the start script carries it in ONE_URL_SOURCE_DIGEST_ENV. */
+export function oneUrlSourceDigestHex(adminUrl: string): string {
+  return digest(adminUrl).toString('hex');
+}
+
 /** SHA-256 of the admin URL this process was given (one-URL mode), for the production .env-file check. Never the URL. */
 let sourceDigest: Buffer | null = null;
+
+/** Security review of #493, L2: true once applyOneUrlEnv has run in this process (either mode). */
+let swapApplied = false;
 
 /**
  * True when `value` is the admin URL this process was started with (one-URL mode). It compares digests in constant time;
@@ -187,7 +211,22 @@ export interface AppliedOneUrl {
  */
 export function applyOneUrlEnv(env: Record<string, string | undefined>, options: { keepAdminUrl?: boolean } = {}): AppliedOneUrl {
   const plan = planOneUrl(env);
-  if (plan.mode !== 'one-url') return { mode: plan.mode };
+  const carried = env[ONE_URL_SOURCE_DIGEST_ENV];
+  if (plan.mode !== 'one-url') {
+    // L1: the start script already swapped PG_DATABASE_URL; it carries only the admin URL's digest. Accepted only as 64
+    // lower-case hex beside a crewflow_owner URL (fail closed on anything else).
+    if (carried !== undefined) {
+      const current = present(env, URL_LABEL);
+      const owner = current === undefined ? null : parseOrNull(current);
+      if (!/^[0-9a-f]{64}$/.test(carried) || owner === null || owner.user !== OWNER_LOGIN) throw new OneUrlConfigError(ONE_URL_MESSAGES.sourceDigestMalformed);
+      sourceDigest = Buffer.from(carried, 'hex');
+    }
+    swapApplied = true;
+    return { mode: plan.mode };
+  }
+  // A digest beside the admin URL itself: the start script never sets that pair, so it is refused, not trusted.
+  if (carried !== undefined) throw new OneUrlConfigError(ONE_URL_MESSAGES.sourceDigestMalformed);
+  swapApplied = true;
   sourceDigest = digest(plan.adminUrl);
   env[URL_LABEL] = plan.ownerUrl;
   const applied = { mode: 'one-url' as const } as AppliedOneUrl;
@@ -199,7 +238,27 @@ export function applyOneUrlEnv(env: Record<string, string | undefined>, options:
 export const ONE_URL_ACTIVE_LINE =
   'one-URL mode: PG_DATABASE_URL is your database admin login; this process connects only as crewflow_owner, with the password derived from APP_SECRET (values not shown).';
 
-/** Test seam only: forgets the recorded digest. */
+/**
+ * Security review of #493, L2: the problem (fixed text) when THIS process resolves its own settings (`process.env`) while
+ * PG_DATABASE_URL is still an admin login (one-URL mode) and applyOneUrlEnv has not run here, or null. This covers every
+ * entrypoint that skips one-url-env (deploy-prepare.js, setup-db.js, migrate-workspace-schemas.js, the TypeORM CLI through
+ * core.datasource.ts, a run outside Docker). pg-config.ts calls it from resolvePgEnvironment. Test databases (NODE_ENV=test
+ * or DB_TARGET=test, never production) are exempt: their fixtures resolve a superuser URL on purpose. A plan that cannot
+ * be made (a OneUrlConfigError) is a refusal too.
+ */
+export function oneUrlNotSwappedProblem(env: Record<string, string | undefined>, production: boolean): string | null {
+  if (swapApplied) return null;
+  if (!production && (env.NODE_ENV === 'test' || env.DB_TARGET === 'test')) return null;
+  try {
+    return planOneUrl(env).mode === 'one-url' ? ONE_URL_MESSAGES.notSwapped : null;
+  } catch (error) {
+    if (error instanceof OneUrlConfigError) return error.message;
+    throw error;
+  }
+}
+
+/** Test seam only: forgets the recorded digest and the swap flag. */
 export function resetOneUrlStateForTests(): void {
   sourceDigest = null;
+  swapApplied = false;
 }

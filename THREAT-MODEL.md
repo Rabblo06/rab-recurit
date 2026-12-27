@@ -16282,9 +16282,10 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
     without the migrate child: CREWFLOW_MIGRATE_ON_START=false or DISABLE_DB_MIGRATIONS=true is refused (64), so a failed
     harden can never be followed by a serving start (security review F2 of #493).
   ```
-- **Stubs awaiting the owner:** H41: a pooler-shaped URL is refused, never rewritten. H42: an existing crewflow_owner whose
-  password does not match the derived one is never changed (exit 64, "TODO-OWNER H42"). Until H42 is answered, rotating
-  APP_SECRET on an installed database stops the API from starting until the old secret is restored.
+- **Owner decisions H41 and H42 (built, see the 2026-12-27 entry below):** H41: a pooler-shaped URL is refused, never
+  rewritten. H42: when the derived password fails to log in (28P01), the migrate child resets crewflow_owner's password
+  to it through the reviewed rotate path. A password that logs in is never touched, a SUPERUSER or BYPASSRLS
+  crewflow_owner is never reset, and each reset writes one AUDIT line with no value.
 - **Actor → action → consequence considered:**
   - An operator pastes the admin URL: one-URL mode, and every process runs as crewflow_owner.
   - An operator pastes a crewflow_app or Crewflow_App URL: refused (64) before node runs.
@@ -16343,3 +16344,16 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **H41 (owner, "yes"):** capability decides. The bootstrap's session probe runs on every start. The pre-connect refusal of a documented transaction-pooler URL shape is the same check main applies to every crewflow_owner URL. Nothing is ever rewritten, and the provider hint appears in the refusal text only.
 - **SQL:** none new. SQL-REVIEW §104's existing statements run from the new caller.
 - **Tests (abuse cases):** a reset sends exactly the rotate path's statements and values and gives one AUDIT line, with no value in any line; a working password is never touched and never refused; a new role gives no reset line; a SUPERUSER or BYPASSRLS role is refused with no write; another database using the role is refused; an admin without ADMIN OPTION is refused; db-setup without the flag still refuses a mismatch; the one-URL start passes the flag and its 28P01 message names both cases.
+
+## 2026-12-27 — #493 one-URL: security review L1, L2, I1, I2
+
+- **L1 (the admin URL in long-lived process environments).** The swap used to happen only inside Node, so `/proc/<pid>/environ` of tini, main.js and the Worker kept the provider admin URL. Now `api-prestart.sh` and `worker-start.sh` derive the owner URL in the shell before every long-lived exec, with a small helper (`typeorm/scripts/owner-login/one-url-owner-url.js`). The helper reads env only and prints `<digest>:<owner URL>` once on stdout, which is captured by command substitution, never put in argv and never echoed. The shell checks both parts (a 64-hex digest, a `crewflow_owner` login) and exports `PG_DATABASE_URL` and `CREWFLOW_ONE_URL_SOURCE_DIGEST`. The API derives after the migrate child, which is the only process that keeps the admin URL, so register-schedulers, tini, main.js, the Worker and the one-off CLI all start with the owner URL. In Node, a carried digest is accepted only as exactly 64 hex characters beside a crewflow_owner URL, and a digest beside an admin URL is refused.
+  - **Residual risk:** the container's configured environment (what `docker exec` and the platform's settings show) still holds the admin URL. L2 covers processes started that way.
+- **L2 (the swap was opt-in per entrypoint).** `resolvePgEnvironment` now refuses, before any connection, when it resolves `process.env` in one-URL mode and `applyOneUrlEnv` has not run in this process (a module flag). So a `docker exec` of deploy-prepare, setup-db, migrate-workspace-schemas or the TypeORM CLI cannot connect as the admin login.
+  - **Deliberate scope, for the lead's review:** only `process.env` is checked. The reviewed admin paths (owner-bootstrap, `createPgClientForUrl`, the bootstrap login check) resolve copies that hold the admin URL on purpose. Outside production, a test database (`NODE_ENV=test` or `DB_TARGET=test`) is exempt, because CI's setup-db runs with the superuser URL under `DB_TARGET=test`. Production and development are always checked.
+- **I1:** the stale "Stubs awaiting the owner" bullet above now describes H41 and H42 as built.
+- **I2 (APP_SECRET whitespace).** An APP_SECRET with leading or trailing whitespace (for example a CR from an env file) is refused, never trimmed, in Node (`deriveOwnerPassword`) and in both shells' one-URL branch. Before, the API and the Worker could derive different passwords, and every API start would then reset the password under H42.
+- **SQL:** none new. No migration, no statement changed.
+- **Tests (abuse cases):**
+  - `one-url.spec.ts`: leading, trailing and CR whitespace refused (inner whitespace accepted); the digest helper; a carried digest accepted only after a swap; seven malformed-digest denials; the helper prints only digest and URL and refuses pass-through or a weak secret with a value-free message; the migrate, cli, api and worker roles throw before connecting when the swap has not run in production; a copy is not checked; the test exemption never applies in production.
+  - `run-prestart-shell-tests.cjs`: 16c to 16c3 (the migrate child gets the admin URL, and every later process gets crewflow_owner, no admin URL and the digest); 16f (helper failure, a bad digest, a wrong login: refused, 64); 16f2 (an owner URL never runs the helper); 16g (APP_SECRET whitespace refused in the shells); 16d2 (the swap blocks are identical in both scripts and the helper output is never echoed).

@@ -422,6 +422,40 @@ crewflow_is_one_url_login() {
   return 1
 }
 # END crewflow one-URL login check
+# BEGIN crewflow one-URL swap
+# Security review of #493, L1: in one-URL mode this script derives the crewflow_owner URL itself (one-url-owner-url.js reads
+# the environment only; its stdout goes into this command substitution, never into argv or the log) and exports it, with
+# the admin URL's SHA-256 in CREWFLOW_ONE_URL_SOURCE_DIGEST, BEFORE the final exec. tini, main.js and the Worker therefore
+# start with crewflow_owner in their environment, never the admin URL (/proc/<pid>/environ keeps a process's start
+# environment). Any failure or unexpected shape refuses (64). Values are never printed.
+crewflow_one_url_swap() {
+  ou_status=0
+  ou_line=$(node packages/rab-server/dist/database/typeorm/scripts/owner-login/one-url-owner-url.js) || ou_status=$?
+  if [ "$ou_status" -ne 0 ]; then
+    unset ou_line ou_status
+    refuse 'one-URL mode: the crewflow_owner URL could not be derived (see the [one-url] line above). Values not shown. Refusing to start.'
+  fi
+  ou_digest=${ou_line%%:*}
+  ou_url=${ou_line#*:}
+  ou_ok=0
+  case "$ou_digest" in
+    *[!0-9a-f]*) ;;
+    *) if [ "${#ou_digest}" -eq 64 ]; then ou_ok=1; fi ;;
+  esac
+  case "$ou_url" in
+    postgres://crewflow_owner:?*@* | postgresql://crewflow_owner:?*@*) ;;
+    *) ou_ok=0 ;;
+  esac
+  if [ "$ou_ok" != 1 ]; then
+    unset ou_line ou_digest ou_url ou_ok ou_status
+    refuse 'one-URL mode: the derived crewflow_owner URL has an unexpected shape. Values not shown. Refusing to start.'
+  fi
+  PG_DATABASE_URL=$ou_url
+  CREWFLOW_ONE_URL_SOURCE_DIGEST=$ou_digest
+  export PG_DATABASE_URL CREWFLOW_ONE_URL_SOURCE_DIGEST
+  unset ou_line ou_digest ou_url ou_ok ou_status
+}
+# END crewflow one-URL swap
 # One-URL plan §2 (SECURITY TRADE-OFF, PR 3): a non-crewflow_owner login is accepted ONLY as one-URL mode's admin login (the
 # check above); every node process then swaps it for the derived crewflow_owner URL before reading it (one-url-env.ts).
 ONE_URL_MODE=false
@@ -433,6 +467,10 @@ if ! crewflow_is_owner_login "$PG_DATABASE_URL"; then
   if [ "${#one_url_secret}" -lt 32 ]; then
     refuse 'PG_DATABASE_URL is your database admin login (one-URL mode), and the crewflow_owner password is derived from APP_SECRET, which is empty or shorter than 32 characters. Set APP_SECRET (openssl rand -hex 48). Values not shown. Refusing to start.'
   fi
+  case "$one_url_secret" in
+    [[:space:]]* | *[[:space:]])
+      refuse 'PG_DATABASE_URL is your database admin login (one-URL mode), and APP_SECRET starts or ends with whitespace (a space, a tab, or a CR from an env file). The crewflow_owner password is derived from its exact bytes, so it is refused, never trimmed. Remove it. Values not shown. Refusing to start.' ;;
+  esac
   unset one_url_secret
   ONE_URL_MODE=true
   echo "api-prestart: one-URL mode: PG_DATABASE_URL is your database admin login; the migrate child sets up crewflow_owner with it (and removes CREATEROLE in the same start), and every process connects only as crewflow_owner (values not shown)"
@@ -450,6 +488,7 @@ if [ "$#" -gt 0 ]; then
       *) refuse 'one-URL mode: the only one-off command is the owner CLI (node packages/rab-server/dist/command/main.js <command>), which connects only as crewflow_owner. Any other command would hold the admin login. Refusing.' ;;
     esac
   fi
+  if [ "$ONE_URL_MODE" = true ]; then crewflow_one_url_swap; fi
   trap - TERM INT
   echo "api-prestart: one-off command: running it as crewflow_owner (no migration, no scheduler registration, no API)"
   if [ -n "$ONEOFF_DB_TARGET" ]; then export DB_TARGET="$ONEOFF_DB_TARGET"; fi
@@ -555,6 +594,13 @@ else
   if [ "$STATUS" -ne 0 ]; then
     fail_after_delay 65 "the schema is behind this code (or the database login is wrong). Run the release migration step for this release first, or set CREWFLOW_MIGRATE_ON_START=true (and DISABLE_DB_MIGRATIONS unset or false)"
   fi
+fi
+
+# Security review of #493, L1: the migrate child (the only process that holds the admin URL) is done; from here on the
+# scheduler registration, tini and main.js start with the derived crewflow_owner URL only.
+if [ "$ONE_URL_MODE" = true ]; then
+  crewflow_one_url_swap
+  echo "api-prestart: one-URL mode: the scheduler registration and the API start with the crewflow_owner URL only (values not shown)"
 fi
 
 # O3 C2 — job scheduler registration, like Twenty's entrypoint: after the migrate step, before main.js. Idempotent (fixed
