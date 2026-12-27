@@ -12,6 +12,14 @@
   ],
   "approved": [
     {
+      "rule": "front-feature-to-feature",
+      "file": "packages/rab-front/src/features/settings/members/IssueRecoveryCodeDialog.tsx",
+      "from": 0,
+      "to": 3,
+      "approved": "owner 2026-12-26",
+      "reason": "PR #511 (owner answer H77: \"Approved by Rab, 26 Dec 2026.\", A4 precedent, one dated entry): the CEO's issue-recovery-code dialog reuses the auth feature's account-security kit (features/auth/mfa/ui: SecurityModal, primitives, icons) instead of moving it to shared/ (2 features, below CLAUDE.md's 3+ rule); exactly these 3 edges; delete this entry in the PR that uses it (#511), once used"
+    },
+    {
       "rule": "worker-deep-import",
       "file": "packages/rab-worker/src/worker.module.ts",
       "from": 18,
