@@ -32,6 +32,9 @@ describeIfDb('auth cache integrity with Redis caches enabled (F-06)', () => {
   let factory: TestIdentityFactory;
   let victim: TestIdentity;
   let victimSession: string;
+  // C1: entry keys are HMAC-named (key from HKDF of the auth-context MAC key). These tests take the WORST case — an attacker
+  // who can write Redis AND name keys — by naming keys through the application's own service.
+  let sessionKey: (session: string) => string;
 
   const http = () => request(app.getHttpServer());
   const cookie = (session: string) => ({ Cookie: `crewflow_session=${session}`, Origin: ORIGIN });
@@ -60,6 +63,9 @@ describeIfDb('auth cache integrity with Redis caches enabled (F-06)', () => {
     await owner.initialize();
     const { TenantContextService } = await import('../../engine/core-modules/tenant/tenant-context.service');
     const { PasswordHashingService } = await import('../../engine/core-modules/auth/services/password-hashing.service');
+    const { UserSessionCacheService } = await import('../../engine/core-modules/auth/services/user-session-cache.service');
+    const sessionCache = app.get(UserSessionCacheService);
+    sessionKey = (session: string) => sessionCache.tokenEntryKey(sha256(session));
     factory = new TestIdentityFactory({
       app,
       dataSource: app.get(DataSource),
@@ -82,14 +88,14 @@ describeIfDb('auth cache integrity with Redis caches enabled (F-06)', () => {
   it('the genuine cookie path works and really populates both caches (the protections below are not vacuous)', async () => {
     expect((await http().get('/rest/v1/auth/me').set(cookie(victimSession))).status).toBe(200);
     expect((await http().get('/rest/v1/auth/me').set(cookie(victimSession))).status).toBe(200);
-    expect(await redis.exists(`crewflow:test:usersession:${sha256(victimSession)}`)).toBe(1);
+    expect(await redis.exists(sessionKey(victimSession))).toBe(1);
     expect((await authctxKeys()).length).toBeGreaterThan(0);
   });
 
   it('cache 1: a forged entry mapping an attacker-chosen cookie to the victim’s LIVE session is refused (401)', async () => {
-    const genuine = JSON.parse((await redis.get(`crewflow:test:usersession:${sha256(victimSession)}`))!);
+    const genuine = JSON.parse((await redis.get(sessionKey(victimSession)))!);
     const attackerCookie = `crewflow_sess_${randomBytes(32).toString('base64url')}`;
-    await redis.set(`crewflow:test:usersession:${sha256(attackerCookie)}`, JSON.stringify(genuine), 'EX', 300);
+    await redis.set(sessionKey(attackerCookie), JSON.stringify(genuine), 'EX', 300);
 
     const res = await http().get('/rest/v1/auth/me').set(cookie(attackerCookie));
     expect(res.status).toBe(401);
@@ -121,9 +127,10 @@ describeIfDb('auth cache integrity with Redis caches enabled (F-06)', () => {
     const login = await http().post('/rest/v1/auth/login').set('Origin', ORIGIN).send({ email: victim.email, password: victim.password, applicationTarget: 'manager_web' });
     const session = ([] as string[]).concat(login.headers['set-cookie'] ?? []).find((c) => c.startsWith('crewflow_session='))!.split(';')[0]!.split('=')[1]!;
     expect((await http().get('/rest/v1/auth/me').set(cookie(session))).status).toBe(200);
-    const cached = await redis.get(`crewflow:test:usersession:${sha256(session)}`);
+    const cached = await redis.get(sessionKey(session));
     expect((await http().post('/rest/v1/auth/logout').set(cookie(session)).send({})).status).toBeLessThan(300);
-    if (cached) await redis.set(`crewflow:test:usersession:${sha256(session)}`, cached, 'EX', 300); // re-plant the old entry
+    await new Promise((r) => setTimeout(r, 300)); // C1: logout's own after-commit delete is detached; let it finish first
+    if (cached) await redis.set(sessionKey(session), cached, 'EX', 300); // re-plant the old entry (logout deleted it, C1)
     expect((await http().get('/rest/v1/auth/me').set(cookie(session))).status).toBe(401);
   });
 
@@ -140,7 +147,6 @@ describeIfDb('auth cache integrity with Redis caches enabled (F-06)', () => {
     const foreignOrg = await factory.createOrganisation('f06-foreign');
     const flushAudits = async (organisationId: string): Promise<Array<{ actor_user_id: string; metadata: Record<string, unknown> }>> =>
       owner.query(`SELECT actor_user_id, metadata FROM core.audit_log WHERE organisation_id = $1 AND action = 'ops.cache_flushed' ORDER BY created_at, id`, [organisationId]);
-    const sessionKey = (session: string) => `crewflow:test:usersession:${sha256(session)}`;
 
     // A session that is cached, then revoked; its stale cache entry is planted back so the flush has something real to remove.
     const login = await http().post('/rest/v1/auth/login').set('Origin', ORIGIN).send({ email: victim.email, password: victim.password, applicationTarget: 'manager_web' });
@@ -151,6 +157,7 @@ describeIfDb('auth cache integrity with Redis caches enabled (F-06)', () => {
     expect(stale).not.toBeNull(); // the cache really held it (not vacuous)
     expect((await http().post('/rest/v1/auth/logout').set(cookie(revoked)).send({})).status).toBeLessThan(300);
     expect((await http().get('/rest/v1/auth/me').set(cookie(revoked))).status).toBe(401);
+    await new Promise((r) => setTimeout(r, 300)); // C1: logout's own after-commit delete is detached; let it finish first
     await redis.set(sessionKey(revoked), stale!, 'EX', 300); // planted after the 401, so nothing else can have removed it
     expect((await http().get('/rest/v1/auth/me').set(cookie(victimSession))).status).toBe(200);
     expect(await redis.exists(sessionKey(revoked))).toBe(1);
