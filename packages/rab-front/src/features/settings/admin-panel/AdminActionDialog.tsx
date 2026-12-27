@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { focusWhenEnabled } from './focusWhenEnabled';
 
 import ModalFrame from '../../../shared/components/ModalFrame';
 import { getApiErrorCode, getApiErrorStatus, getApiFieldErrors, normalizeApiError } from '../../../shared/lib/apiError';
@@ -155,7 +156,7 @@ export default function AdminActionDialog({
 
   /** After a failure the controls are enabled again: put focus where the admin acts next (the field, or the button). */
   function focusLater(target: () => HTMLElement | null | undefined): void {
-    window.setTimeout(() => target()?.focus(), 0);
+    focusWhenEnabled(target);
   }
 
   async function run(input: AdminActionInput): Promise<void> {

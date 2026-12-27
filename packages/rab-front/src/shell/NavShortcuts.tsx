@@ -60,7 +60,7 @@ type Draft = { kind: ShortcutKind; target?: string; label: string; icon: Shortcu
 
 /** The Operations "+" control and its "Add menu item" flow: category → choose/search → confirm name, icon, folder. */
 export function AddMenuItem({ existingObjectTargets = [], shortcuts, canSeeAudit, onAdd, sectionLabel = "Operations", inline = false, onOpenChange, folderId, initiallyOpen = false, anchorRef }: {
-  anchorRef?: React.RefObject<HTMLButtonElement>;
+  anchorRef?: React.RefObject<HTMLButtonElement | null>;
   existingObjectTargets?: string[];
   initiallyOpen?: boolean;
   folderId?: string;

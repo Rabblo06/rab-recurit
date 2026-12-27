@@ -43,7 +43,7 @@ const MANIFEST: Record<string, Partial<Record<Pattern, [count: number, how: How]
   'features/ai/useAiConversation.ts': { setInterval: [1, 'no-request'] }, // usage-limit countdown
   'features/auth/Login.tsx': { setInterval: [1, 'no-request'] }, // lockout countdown
   'features/auth/OAuthCallbackComplete.tsx': { rawTransport: [1, 'person'] }, // the Cancel button
-  'features/auth/stepup/StepUpHost.tsx': { timer: [1, 'no-request'] }, // focus
+  'features/auth/stepup/StepUpHost.tsx': { timer: [2, 'no-request'] }, // focus, retried until the field is enabled
   'features/dashboard/Dashboard.tsx': { timer: [2, 'no-request'] }, // entry animation phases
   'features/notifications/NotificationBell.tsx': { pollingOptions: [1, 'query-interval'] },
   'features/offers/Offers.tsx': { pollingOptions: [1, 'query-interval'] },
@@ -60,7 +60,6 @@ const MANIFEST: Record<string, Partial<Record<Pattern, [count: number, how: How]
   'features/settings/admin-panel/AdminPanelPage.tsx': { pollingOptions: [1, 'query-interval'] },
   'features/settings/admin-panel/AiAdminSections.tsx': { pollingOptions: [2, 'query-interval'] },
   'features/settings/admin-panel/HealthTab.tsx': { pollingOptions: [5, 'query-interval'], setInterval: [1, 'no-request'] }, // "checked N s ago"
-  'features/settings/admin-panel/OrganisationSettingsSection.tsx': { timer: [1, 'no-request'] },
   'features/settings/domains/WorkspaceDomainsPage.tsx': { timer: [1, 'no-request'] }, // "Copied"
   'features/settings/members/InviteMembersPanel.tsx': { pollingOptions: [1, 'query-interval'] },
   'features/settings/members/TeamMembersPanel.tsx': { timer: [1, 'person'] }, // search debounce
