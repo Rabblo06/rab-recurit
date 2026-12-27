@@ -954,6 +954,9 @@ export class AuthService {
    */
   async setPassword(ctx: AuthContext, newPassword: string): Promise<void> {
     await this.tenantContext.runInTenantContext(ctx, async (manager) => {
+      // Owner H124 A1, FIRST (#557 delta review I2): the request row is locked before the user row, the order confirm()
+      // uses. Any refusal below rolls this back with the rest.
+      const emailChangeCancelled = await cancelOpenEmailChangesTx(manager, ctx.userId);
       const user = await manager.findOneOrFail(User, { where: { id: ctx.userId } });
       if (!user.mustResetPassword) {
         throw new ConflictException('Your password does not need to be reset.');
@@ -968,7 +971,6 @@ export class AuthService {
       await manager.update(User, user.id, { passwordHash, mustResetPassword: false });
       await this.securityVersion.bumpUser(manager, user.id);
       await this.refreshTokenService.revokeAllForUser(manager, user.id, 'password_changed');
-      const emailChangeCancelled = await cancelOpenEmailChangesTx(manager, user.id); // owner H124 A1
       await this.auditService.record(manager, ctx, AuditAction.PASSWORD_CHANGED, { targetUserId: user.id, metadata: { emailChangeCancelled } });
       await this.sendPasswordUpdatedEmail(manager, ctx.organisationId!, user.id, user.email, user.firstName);
     });
@@ -1122,6 +1124,10 @@ export class AuthService {
     const workspaceId = await this.workspaceResolver.resolveForUser(org.userId);
     const ctx: AuthContext = { organisationId: org.organisationId, workspaceId, userId: org.userId, role: '' };
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
+      // Owner H124 A1, FIRST (#557 delta review I2), inside the transaction bound to the token's organisation: the request
+      // row is locked before the reset token and the user, the order confirm() uses. An invalid token or any refusal below
+      // rolls this back with the rest.
+      const emailChangeCancelled = await cancelOpenEmailChangesTx(manager, org.userId);
       const consumed = await this.passwordResetTokenService.consume(manager, dto.token);
       if (!consumed) {
         throw new BadRequestException('This reset link is invalid or has expired.');
@@ -1148,8 +1154,6 @@ export class AuthService {
       await manager.update(User, user.id, { passwordHash, mustResetPassword: false });
       await this.securityVersion.bumpUser(manager, user.id);
       await this.refreshTokenService.revokeAllForUser(manager, user.id, 'password_reset');
-      // Owner H124 A1: inside the transaction bound to the token's organisation (runInTenantContext above).
-      const emailChangeCancelled = await cancelOpenEmailChangesTx(manager, user.id);
       await this.auditService.record(manager, ctx, AuditAction.PASSWORD_RESET_COMPLETED, { targetUserId: user.id, metadata: { emailChangeCancelled } });
 
       // INITIAL_SETUP is the very first password this account has ever

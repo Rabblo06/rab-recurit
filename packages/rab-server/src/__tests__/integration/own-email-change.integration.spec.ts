@@ -720,4 +720,32 @@ describeIfDb('H103: change your own email, like Twenty (integration)', () => {
     );
     await expectCancelledBySecurityReset(me, link, before.email, AuditAction.ADMIN_PASSWORD_RESET);
   });
+  it('ABUSE (#557 delta review I5): A1 cancels only the reset user\'s own request: another user\'s open change, and the administrator\'s own, stay open', async () => {
+    const { organisationId, managers } = await seededOrg('own25', 2);
+    const [a, b] = [managers[0]!, managers[1]!];
+    const aToken = await webToken(a);
+    await openChange(a, aToken);
+    await openChange(b, await webToken(b));
+
+    // A signs out everywhere: only A's request is cancelled.
+    expect((await http().post('/rest/v1/profile/sessions/logout-all').set(bearer(aToken)).send({})).status).toBeLessThan(300);
+    expect(await openRequests(a.userId)).toHaveLength(0);
+    expect(await openRequests(b.userId)).toHaveLength(1);
+
+    // B, as the administrator, has an open change of their own and resets A's password: B's request stays open.
+    await openChange(a, await webToken(a));
+    const bEmail = (await userRow(b.userId)).email;
+    const aEmail = (await userRow(a.userId)).email;
+    await tenantContext.runInTenantContext({ organisationId, workspaceId: null, userId: b.userId, role: '' }, (manager) =>
+      lifecycle.adminResetPassword(manager, { organisationId, workspaceId: null, userId: b.userId, role: '' }, {
+        targetUserId: a.userId,
+        targetEmail: aEmail,
+        targetFirstName: 'Pat',
+        organisationName: 'Own25',
+      }),
+    );
+    expect(await openRequests(a.userId)).toHaveLength(0);
+    expect(await openRequests(b.userId)).toHaveLength(1);
+    expect((await userRow(b.userId)).email).toBe(bEmail);
+  });
 });

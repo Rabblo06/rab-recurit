@@ -1,5 +1,5 @@
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join, relative, sep } from 'node:path';
 
 import { cancelOpenEmailChangesTx } from './email-change-security-reset';
 
@@ -37,18 +37,49 @@ describe('H124 A1: cancel the open own-email change on a password / session rese
   };
 
   it.each([
-    ['AuthService.setPassword (forced password change)', './auth.service.ts', 'async setPassword(', 'AuditAction.PASSWORD_CHANGED'],
-    ['AuthService.resetPassword (reset completion)', './auth.service.ts', 'async resetPassword(', 'AuditAction.PASSWORD_RESET_COMPLETED'],
-    ['AccountLifecycleService.adminResetPassword', './account-lifecycle.service.ts', 'async adminResetPassword(', 'AuditAction.ADMIN_PASSWORD_RESET'],
-    ['ProfileService.revokeAllSessions (sign out everywhere)', '../../../../modules/identity/services/profile.service.ts', 'async revokeAllSessions(', 'AuditAction.SESSION_REVOKED'],
-  ])('%s cancels with its own manager, after revoking sessions, and audits emailChangeCancelled', (_name, file, signature, action) => {
+    ['AuthService.setPassword (forced password change)', './auth.service.ts', 'async setPassword(', 'AuditAction.PASSWORD_CHANGED', 'manager.update(User'],
+    ['AuthService.resetPassword (reset completion)', './auth.service.ts', 'async resetPassword(', 'AuditAction.PASSWORD_RESET_COMPLETED', 'passwordResetTokenService.consume(manager'],
+    ['AccountLifecycleService.adminResetPassword', './account-lifecycle.service.ts', 'async adminResetPassword(', 'AuditAction.ADMIN_PASSWORD_RESET', 'manager.update(User'],
+    ['ProfileService.revokeAllSessions (sign out everywhere)', '../../../../modules/identity/services/profile.service.ts', 'async revokeAllSessions(', 'AuditAction.SESSION_REVOKED', 'liveSessionsQuery(manager'],
+  ])('%s cancels with its own manager FIRST (before its row writes and the session revoke, #557 I2) and audits emailChangeCancelled', (_name, file, signature, action, firstWrite) => {
     const method = body(src(file), signature);
-    const revoke = method.indexOf('revokeAllForUser(manager');
     const cancel = method.indexOf('cancelOpenEmailChangesTx(manager');
+    const write = method.indexOf(firstWrite);
+    const revoke = method.indexOf('revokeAllForUser(manager');
     const audit = method.indexOf(action);
-    expect(revoke).toBeGreaterThan(-1);
-    expect(cancel).toBeGreaterThan(revoke);
+    expect(cancel).toBeGreaterThan(-1);
+    expect(method.indexOf('cancelOpenEmailChangesTx(manager', cancel + 1)).toBe(-1); // exactly once
+    expect(write).toBeGreaterThan(cancel);
+    expect(revoke).toBeGreaterThan(cancel);
     expect(audit).toBeGreaterThan(cancel);
     expect(method.slice(audit, method.indexOf('\n', audit))).toContain('emailChangeCancelled');
+  });
+
+  // #557 delta review I4: the protected-table gate tracks writes per FILE; these pins make a second statement in the file,
+  // or a new caller, a reviewed change.
+  const SERVER_SRC = join(__dirname, '../../../..');
+  const walk = (dir: string): string[] =>
+    readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+      const full = join(dir, e.name);
+      if (e.isDirectory()) return e.name === 'node_modules' ? [] : walk(full);
+      return /\.ts$/.test(e.name) && !/\.spec\.ts$/.test(e.name) ? [full] : [];
+    });
+
+  it('the file holds exactly one email_change_request write (the approved §127 statement)', () => {
+    const text = src('./email-change-security-reset.ts');
+    expect(text.match(/\b(INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+core\.email_change_request\b/g)).toEqual(['UPDATE core.email_change_request']);
+    expect(text).toContain(APPROVED_SQL);
+  });
+
+  it('only the four approved writers import cancelOpenEmailChangesTx', () => {
+    const importers = walk(SERVER_SRC)
+      .filter((f) => !f.endsWith('email-change-security-reset.ts') && /cancelOpenEmailChangesTx/.test(readFileSync(f, 'utf8')))
+      .map((f) => relative(SERVER_SRC, f).split(sep).join('/'))
+      .sort();
+    expect(importers).toEqual([
+      'engine/core-modules/auth/services/account-lifecycle.service.ts',
+      'engine/core-modules/auth/services/auth.service.ts',
+      'modules/identity/services/profile.service.ts',
+    ]);
   });
 });

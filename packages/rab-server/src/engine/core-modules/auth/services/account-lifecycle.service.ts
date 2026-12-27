@@ -175,10 +175,12 @@ export class AccountLifecycleService {
     ctx: AuthContext,
     params: { targetUserId: string; targetEmail: string; targetFirstName: string; organisationName: string },
   ): Promise<void> {
+    // Owner H124 A1, before this method's user / session writes (#557 delta review I2). The callers (ManagerService,
+    // StaffService) lock the user row earlier with lockLiveUser, so there the order is still user, then request.
+    const emailChangeCancelled = await cancelOpenEmailChangesTx(manager, params.targetUserId);
     await manager.update(User, params.targetUserId, { mustResetPassword: true });
     await this.securityVersion.bumpUser(manager, params.targetUserId);
     await this.refreshTokenService.revokeAllForUser(manager, params.targetUserId, 'admin_password_reset');
-    const emailChangeCancelled = await cancelOpenEmailChangesTx(manager, params.targetUserId); // owner H124 A1
 
     const { token, id: tokenId } = await this.passwordResetTokenService.issue(manager, {
       organisationId: ctx.organisationId!,

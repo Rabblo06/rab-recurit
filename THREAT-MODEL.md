@@ -16418,8 +16418,8 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   - (b) *Security trade-off:* the cool-down and the daily limits live in Redis, not the database, so a Redis flush resets them (they fail closed while Redis is down).
   - (c) Until the follow-up route lands, an organisation cannot change the default `{manager}`.
 - **#557 security review (27 Dec, PASS-WITH-LOWS: 0 High, 0 Medium, 4 Low), fixed in this PR:**
-  - L1: the "requested" notice to the old address said "change your password", but a password change does NOT cancel the
-    open request, so an attacker's link would still confirm within the hour. The copy now says: contact your administrator
+  - L1: the "requested" notice to the old address said "change your password", but at the time a password change did NOT
+    cancel the open request, so an attacker's link would still confirm within the hour (since H124 A1, below, it does). The copy now says: contact your administrator
     straight away; they can suspend the account, which stops the change (`confirm()` cancels an open request on an account
     that is not active, `account_not_active`). Old → new text is in the PR body (owner-visible email text). Regression:
     `templates.spec.ts` (no "change your password", exact text). *Still open, SQL to the owner first (plan-docs
@@ -16484,8 +16484,20 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
     (`password.changed`, `password.reset_completed`, `password.admin_reset`, `auth.session_revoked`). Closes #557 L1: the
     real owner's natural reaction now stops an attacker's open change. The statement lives in one engine file,
     `email-change-security-reset.ts`, added to `tools/check-protected-table-writes.cjs` as the only other reviewed writer
-    of that table (engine/ cannot import EmailChangeService). Not covered, and not added without the owner: a platform
-    administrator's "sign out everywhere" for another user (`AdminUsersService`) and A2 (`DELETE /profile/email`, after 2 January).
+    of that table (engine/ cannot import EmailChangeService). Not covered, and not added without the owner (#557 delta
+    review L1 → owner H148): a platform administrator's "sign out everywhere" for another user (`AdminUsersService`);
+    "sign out other devices" (`DELETE /profile/sessions`, `ProfileService.revokeAllOtherSessions`); two-factor enrolment
+    (settings and the sign-in challenge, which end the other sessions); two-factor turn-off (ends every session); the MFA
+    admin reset; the privileged-grant session reset (`privileged-grant-session-reset.ts`); and A2 (`DELETE /profile/email`,
+    after 2 January).
+    - Lock order (#557 delta review I2): each writer now runs the cancel FIRST in its transaction (request row, then the
+      user / reset-token / session rows), the order `confirm()` uses, so a racing pair no longer deadlocks there. Same
+      statement, byte-identical; only the call moved. Exception: the administrator reset's callers (ManagerService,
+      StaffService) lock the user row with `lockLiveUser` before `adminResetPassword` runs, so there it stays user → request
+      (a deadlock would roll one side back whole and answer 500, never unsafe).
+    - Pins (#557 delta review I4, I5): the file holds exactly one `email_change_request` write and only the approved
+      writers import it (email-change-security-reset.spec.ts); A1 leaves another user's open request, and the
+      administrator's own, open (own-email-change.integration.spec.ts).
   - **Abuse cases added.** `own-email-change.integration.spec.ts`: enrolment required → request, resend and confirm 403
     with nothing written (same email and security version, the same single open request, the session still works, no
     confirm audit, no "changed" mail); a link that is not open is still 400; enrolled → the same link completes; a used link

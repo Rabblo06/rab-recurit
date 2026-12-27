@@ -336,9 +336,10 @@ export class ProfileService implements OnModuleInit {
   async revokeAllSessions(ctx: AuthContext): Promise<{ revokedCount: number }> {
     this.assertNotInspecting(ctx);
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
+      // Owner H124 A1, FIRST (#557 delta review I2): the request row before the session rows, the order confirm() uses.
+      const emailChangeCancelled = await cancelOpenEmailChangesTx(manager, ctx.userId);
       const revokedCount = await this.liveSessionsQuery(manager, ctx.userId).getCount();
       await this.refreshTokenService.revokeAllForUser(manager, ctx.userId, 'revoked_by_user');
-      const emailChangeCancelled = await cancelOpenEmailChangesTx(manager, ctx.userId); // owner H124 A1
       await this.auditService.record(manager, ctx, AuditAction.SESSION_REVOKED, { metadata: { bulk: 'all_sessions', revokedCount, emailChangeCancelled } });
       return { revokedCount };
     });

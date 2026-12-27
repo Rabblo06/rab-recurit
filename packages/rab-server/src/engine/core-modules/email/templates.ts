@@ -136,8 +136,9 @@ export function renderEmailChangeVerificationEmail(params: { confirmUrl: string;
 
 /**
  * CF-04: sent to the OLD address, when a change is requested and again when it completes. Never contains the new address.
- * #557 security review L1: the "requested" copy does not tell the owner to change their password, because a password
- * change does not cancel the open request. Suspending the account does (EmailChangeService.confirm cancels it).
+ * #557 security review L1: the "requested" copy (owner-approved, H107) points to the administrator, who can suspend the
+ * account (EmailChangeService.confirm then cancels the request). Since owner H124 A1 a password change, a password reset,
+ * an administrator password reset and "sign out everywhere" also cancel the open request; the copy is unchanged.
  */
 export function renderEmailChangeNoticeEmail(params: { firstName: string; stage: 'requested' | 'completed' }): RenderedEmail {
   const greeting = `Hello ${params.firstName},`;
