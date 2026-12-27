@@ -119,6 +119,8 @@ export function useRetryUnlessPermanent(): (failureCount: number, error: unknown
   return (failureCount, error) => {
     const status = listErrorStatus(error);
     if (status === 401 || status === 403 || status === 404) return false;
+    // A list past fetchAllPages' page cap is just as permanent: a retry would walk all 200 pages again.
+    if ((error as Error | undefined)?.name === 'ListTooLargeError') return false;
     if (typeof fallback === 'function') return Boolean((fallback as (n: number, e: unknown) => boolean)(failureCount, error));
     if (typeof fallback === 'number') return failureCount < fallback;
     if (typeof fallback === 'boolean') return fallback;
