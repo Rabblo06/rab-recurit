@@ -1,5 +1,5 @@
 import type { QueryClient } from '@tanstack/react-query';
-import { lazyWithPreload, preloadQuietly } from '../shared/lib/lazyWithPreload';
+import { lazyWithPreload } from '../shared/lib/lazyWithPreload';
 import { capabilitiesQuery, jobRolesQuery } from '../shared/queries/navQueries';
 import { authMeQuery, venuesWithArchivedQuery } from '../features/scheduling/schedulingQueries';
 import { payrollPeriodQuery } from '../features/payroll/payrollQueries';
@@ -95,11 +95,59 @@ export const NAV_TARGETS: Record<string, NavTarget> = {
 /** The pages most people open first: preloaded (code only) when the browser is idle after sign-in. */
 const IDLE_PRELOAD_PATHS = ['/', '/users', '/shifts', '/payroll', '/offers', '/calendar', '/venues', '/settings/profile'];
 
-/** Hover/focus on a nav link: the page's code plus its fixed-key data. Unknown paths do nothing. */
+/**
+ * Owner prompt 2026-12-26 §2: every other destination a sidebar, settings or command-palette link can open, code only
+ * (like Twenty's hover preload, navigation/components/MainNavigationDrawerEditButton.tsx:43 → a lazy component's
+ * `.preload()`). No data: these pages' first reads are settings, sessions or permission checks the page asks the server
+ * for when it opens.
+ */
+export const CODE_ONLY_TARGETS: Record<string, NavTarget> = {
+  '/shifts/open': { pages: [Shifts] },
+  '/shifts/draft': { pages: [Shifts] },
+  '/shifts/completed': { pages: [Shifts] },
+  '/offers/pending': { pages: [Offers] },
+  '/offers/awaiting-confirmation': { pages: [Offers] },
+  '/offers/confirmed': { pages: [Offers] },
+  '/venues/archived': { pages: [Venues] },
+  '/settings': { pages: [SettingsLayout, ProfilePage] }, // its index redirects to the profile page
+  '/settings/experience': { pages: [SettingsLayout, ExperiencePage] },
+  '/settings/account': { pages: [SettingsLayout, AccountPage] },
+  '/settings/account/emails': { pages: [SettingsLayout, AccountPage] },
+  '/settings/account/calendar': { pages: [SettingsLayout, AccountPage] },
+  '/settings/security': { pages: [SettingsLayout, ProfilePage] },
+  '/settings/my-workspace': { pages: [SettingsLayout, MyWorkspaceGeneralPage] },
+  '/settings/my-workspace/domains': { pages: [SettingsLayout, MyWorkspaceDomainsPage] },
+  '/settings/workspace': { pages: [SettingsLayout, WorkspaceGeneralPage] },
+  '/settings/workspace/security': { pages: [SettingsLayout, SecurityAuthenticationPage] },
+  '/settings/workspace/domains': { pages: [SettingsLayout, WorkspaceDomainsPage] },
+  '/settings/workspace/members': { pages: [SettingsLayout, MembersPage] },
+  '/settings/workspace/roles': { pages: [SettingsLayout, WorkspaceRolesPage] },
+  '/settings/workspace/team': { pages: [SettingsLayout, InitialManagerPage] },
+  '/settings/ai': { pages: [SettingsLayout, AiSettingsPage] },
+  '/settings/admin': { pages: [SettingsLayout, AdminPanelPage] },
+};
+
+/** The target for a link's path; a query string or fragment (`?tab=roles`) and a trailing slash are ignored. */
+export function navTargetFor(path: string): NavTarget | undefined {
+  const bare = path.split(/[?#]/, 1)[0].replace(/(.)\/+$/, '$1');
+  return Object.hasOwn(NAV_TARGETS, bare) ? NAV_TARGETS[bare] : Object.hasOwn(CODE_ONLY_TARGETS, bare) ? CODE_ONLY_TARGETS[bare] : undefined;
+}
+
+/** Pages whose code this page load has already asked for (or downloaded): a repeated hover does nothing more. */
+const preloadedPages = new Set<Preloadable>();
+
+/**
+ * Hover/focus on a nav link: the page's code (once per page load) plus its fixed-key data (react-query sends nothing
+ * while that data is still fresh). Unknown paths do nothing.
+ */
 export function preloadNavTarget(path: string, qc?: QueryClient): void {
-  const target = NAV_TARGETS[path];
+  const target = navTargetFor(path);
   if (!target) return;
-  target.pages.forEach(preloadQuietly);
+  for (const page of target.pages) {
+    if (preloadedPages.has(page)) continue;
+    preloadedPages.add(page);
+    page.preload().catch(() => preloadedPages.delete(page)); // a failed download may be tried again on the next hover
+  }
   if (qc) target.prefetch?.(qc);
 }
 
