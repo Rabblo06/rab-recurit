@@ -41,9 +41,9 @@ name: rab-qa
 # RUN (C is shorthand for the compose prefix). The server applies the whole migration chain on its first start:
 #   C="docker compose --env-file packages/rab-docker/.env.qa.local -f packages/rab-docker/docker-compose.qa.yml"
 #   $C up -d --build
-# First platform admin, once the server is healthy:
-#   $C run --rm --no-deps -e DB_TARGET=local -e BOOTSTRAP_ADMIN_EMAIL=you@example.test server \
-#     node packages/rab-server/dist/command/main.js bootstrap-admin
+# First platform admin, once the server is healthy: sign up at /first-run, or the one-off
+#   $C run --rm --no-deps -e DB_TARGET=local server \
+#     node packages/rab-server/dist/command/main.js bootstrap-admin --email you@example.test
 # psql: `$C exec -e PGPASSWORD db psql -U postgres -d crewflow` (PGPASSWORD = CREWFLOW_QA_DB_PASSWORD).
 # Reset: `$C down -v` (QA data is disposable; this never touches dev volumes).
 #

@@ -42,7 +42,8 @@ name: crewflow-e2e
 #   C="docker compose --env-file <scratchpad>/e2e.env -f packages/rab-e2e-testing/system/docker-compose.e2e.yml"
 #   $C up -d postgres redis
 #   $C up -d server worker                                      # the server migrates on start; the worker follows it
-#   BOOTSTRAP_ADMIN_EMAIL=... $C --profile ops run --rm --no-deps bootstrap      # as crewflow_owner, never the superuser
+#   $C --profile ops run --rm --no-deps bootstrap \
+#     node packages/rab-server/dist/command/main.js bootstrap-admin --email ...   # as crewflow_owner, never the superuser
 # run-system.sh `up` does exactly this. Teardown: `$C --profile ops down -v` (removes ONLY this project's containers and
 # volumes).
 
@@ -223,8 +224,9 @@ services:
         condition: service_healthy
 
   # The first platform admin: a one-off of the server image on the same owner login, run by run-system.sh AFTER the server
-  # is healthy (`run --rm --no-deps bootstrap`). DB_TARGET=local is command authority for this one run only; the server and
-  # the worker refuse it in their own environment.
+  # is healthy (`run --rm --no-deps bootstrap node ... bootstrap-admin --email <admin> ...`: the inputs are command flags,
+  # the BOOTSTRAP_ADMIN_* variables are retired). DB_TARGET=local is command authority for this one run only; the server
+  # and the worker refuse it in their own environment.
   bootstrap:
     profiles: ['ops']
     image: ${E2E_SERVER_IMAGE:-rab-server:latest}
@@ -232,16 +234,13 @@ services:
       <<: *app-env
       DB_TARGET: local
       PG_DATABASE_URL: postgres://crewflow_owner:${E2E_CREWFLOW_OWNER_PASSWORD:?set E2E_CREWFLOW_OWNER_PASSWORD}@postgres:5432/rab_e2e
-      BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-}
-      BOOTSTRAP_ADMIN_FIRST_NAME: ${BOOTSTRAP_ADMIN_FIRST_NAME:-}
-      BOOTSTRAP_ADMIN_LAST_NAME: ${BOOTSTRAP_ADMIN_LAST_NAME:-}
     restart: 'no'
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
-    command: ['node', 'packages/rab-server/dist/command/main.js', 'bootstrap-admin']
+    command: ['node', 'packages/rab-server/dist/command/main.js', 'bootstrap-admin', '--email', 'w6.admin@crewflow-e2e.test', '--first-name', 'Wave', '--last-name', 'Admin']
 
 secrets:
   # The crewflow_owner password for 01-crewflow-owner.sql, mounted at /run/secrets/crewflow-owner-password (the file the SQL

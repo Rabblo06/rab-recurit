@@ -248,7 +248,7 @@ npx nx run-many -t start -p rab-server rab-front
 npx nx run rab-worker:start
 ```
 
-Create the first platform administrator by setting `BOOTSTRAP_ADMIN_EMAIL=<you>` for the API: on start, if no platform admin exists yet, it creates one and emails an activation link to that address (this needs `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true`, so the admin sets up two-factor authentication at first sign-in). The `bootstrap-admin` command does the same (`BOOTSTRAP_ADMIN_EMAIL=<you> npx nx run rab-server:command bootstrap-admin`). Neither takes a password.
+Create the first platform administrator by signing up first, before sharing the address: open the site straight after the first start and create the first account at `/first-run`. The first account on an empty install becomes the platform admin, and the page then closes for good. Operator alternative: the one-off `bootstrap-admin --email <you>` command (`npx nx run rab-server:command -- bootstrap-admin --email <you>`), which emails an activation link and takes no password.
 
 For mobile, from `packages/rab-mobile`:
 

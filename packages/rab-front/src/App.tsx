@@ -75,6 +75,7 @@ const ResetPassword = lazyWithPreload(() => import('./features/auth/ResetPasswor
 const ConfirmEmailChange = lazyWithPreload(() => import('./features/auth/ConfirmEmailChange'));
 const ActivateAccount = lazyWithPreload(() => import('./features/auth/ActivateAccount'));
 const AcceptInvitation = lazyWithPreload(() => import('./features/auth/AcceptInvitation'));
+const FirstRun = lazyWithPreload(() => import('./features/auth/first-run/FirstRun'));
 const SetPassword = lazyWithPreload(() => import('./features/auth/SetPassword'));
 const OAuthCallbackComplete = lazyWithPreload(() => import('./features/auth/OAuthCallbackComplete'));
 const LoginHandoffLanding = lazyWithPreload(() => import('./features/auth/LoginHandoffLanding'));
@@ -401,6 +402,7 @@ export default function App() {
           <Route path="/confirm-email-change" element={<ConfirmEmailChange />} />
           <Route path="/activate-account" element={<ActivateAccount />} />
           <Route path="/accept-invitation" element={<AcceptInvitation />} />
+          <Route path="/first-run" element={<FirstRun />} />
           <Route path="/set-password" element={<RequireAuth><SetPassword /></RequireAuth>} />
           <Route path="/onboarding/workspace" element={<RequireAuth><OnboardingRouteGuard><CreateWorkspaceScreen /></OnboardingRouteGuard></RequireAuth>} />
           <Route path="/onboarding/profile" element={<RequireAuth><OnboardingRouteGuard><CreateProfileScreen /></OnboardingRouteGuard></RequireAuth>} />

@@ -38,9 +38,10 @@ name: rab
 # database volume ONCE (it is external, see VOLUMES), then start:
 #   docker volume create crewflow_dev_db_data
 #   docker compose -f packages/rab-docker/docker-compose.yml up -d --build
-# First platform admin, once the server is healthy (a one-off of the server image, on the same PG_DATABASE_URL):
+# First platform admin, once the server is healthy: sign up at /first-run (the first account on an empty install becomes
+# the platform admin; the page then closes). Or a one-off of the server image, on the same PG_DATABASE_URL:
 #   docker compose -f packages/rab-docker/docker-compose.yml run --rm --no-deps -e DB_TARGET=local \
-#     -e BOOTSTRAP_ADMIN_EMAIL=you@example.test server node packages/rab-server/dist/command/main.js bootstrap-admin
+#     server node packages/rab-server/dist/command/main.js bootstrap-admin --email you@example.test
 # psql (inside the db container; every login needs the password, PGPASSWORD = CREWFLOW_DEV_DB_PASSWORD):
 #   docker compose -f packages/rab-docker/docker-compose.yml exec -e PGPASSWORD db psql -U postgres -d crewflow
 # `down -v` KEEPS the database (owner decision 2026-11-14): it removes the project-scoped volumes only. To really start

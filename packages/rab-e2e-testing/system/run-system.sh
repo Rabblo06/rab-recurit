@@ -81,8 +81,8 @@ up() {
   echo "$sched" >"$E2E_OUT/logs/schedulers.json"
   step "schedulers: $(node -e 'const j=JSON.parse(process.argv[1]);console.log(Object.keys(j.expected).length+" registered = the worker plan; email every "+(j.expected["crewflow:crewflow-scan-email:email-dispatch"]/1000)+" s")' "$sched")"
   step "bootstrap-admin as crewflow_owner (one-off, after the server is healthy)"
-  BOOTSTRAP_ADMIN_EMAIL="${E2E_ADMIN_EMAIL:-w6.admin@crewflow-e2e.test}" BOOTSTRAP_ADMIN_FIRST_NAME=Wave BOOTSTRAP_ADMIN_LAST_NAME=Admin \
-    "${C[@]}" --profile ops run --rm --no-deps bootstrap 2>&1 | redact >"$E2E_OUT/logs/bootstrap.log"
+  "${C[@]}" --profile ops run --rm --no-deps bootstrap node packages/rab-server/dist/command/main.js bootstrap-admin \
+    --email "${E2E_ADMIN_EMAIL:-w6.admin@crewflow-e2e.test}" --first-name Wave --last-name Admin 2>&1 | redact >"$E2E_OUT/logs/bootstrap.log"
   step "stack healthy; app sessions by login: $(q -c "select string_agg(usename || '=' || n, ',') from (select usename, count(*) n from pg_stat_activity where datname = 'rab_e2e' and usename <> 'rab' group by 1 order by 1) x")"
 }
 

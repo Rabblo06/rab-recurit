@@ -1,5 +1,4 @@
 import { Injectable } from '@nestjs/common';
-import { ManagerType } from '@rab/shared';
 import { DataSource, EntityManager } from 'typeorm';
 
 import { AuditAction, AuditService } from '../../../../engine/core-modules/audit/audit.service';
@@ -8,10 +7,7 @@ import { renderSuperAdminActivationEmail } from '../../../../engine/core-modules
 import { revokeSessionsForPrivilegedGrant } from '../../../../engine/core-modules/platform-admin/privileged-grant-session-reset';
 import { AuthContext } from '../../../../engine/core-modules/tenant/auth-context.interface';
 import { TenantContextService } from '../../../../engine/core-modules/tenant/tenant-context.service';
-import { ManagerProfile } from '../../../manager/entities/manager-profile.entity';
-import { ROLE_DEFS } from '../../../manager/services/manager.service';
-import { OrganisationMember, Role, RolePermission, UserRole } from '../../entities';
-import { loadSystemRoleDefaultPermissions } from '../../services/system-role-permissions';
+import { ensureOperationalIdentity } from './operational-identity';
 
 /** `core.bootstrap_first_platform_admin` — see BootstrapFirstPlatformAdminFunction1786719620000. */
 export const BOOTSTRAP_FUNCTION = 'core.bootstrap_first_platform_admin(public.citext, text, text, public.citext, text)';
@@ -33,9 +29,10 @@ interface BootstrapRow {
 }
 
 /**
- * The bootstrap inputs, read from the environment by ONE function for both callers (the `bootstrap-admin` CLI command and
- * the API's boot-time bootstrap). There is deliberately no password field: the first administrator is created INVITED with
- * no password and activates through the emailed, expiring link (P2.9A).
+ * The bootstrap inputs, from the `bootstrap-admin` command's flags (owner H66/H90, §117 Q2 option 1: the BOOTSTRAP_ADMIN_*
+ * environment keys are retired; the first admin of an ordinary install is the first sign-up, FirstRunService). There is
+ * deliberately no password field: the administrator is created INVITED with no password and activates through the emailed,
+ * expiring link (P2.9A).
  */
 export interface PlatformAdminBootstrapInput {
   /** Trimmed and lower-cased. The database function validates the shape again (22023 on anything malformed). */
@@ -46,16 +43,25 @@ export interface PlatformAdminBootstrapInput {
   orgName: string | null;
 }
 
-/** The input from BOOTSTRAP_ADMIN_EMAIL (+ the optional name / organisation variables), or null when the email is unset. */
-export function readPlatformAdminBootstrapInput(env: Record<string, string | undefined>): PlatformAdminBootstrapInput | null {
-  const email = env.BOOTSTRAP_ADMIN_EMAIL;
-  if (!email) return null; // not configured: nothing to do
+/** The command's flags (`--email`, `--first-name`, `--last-name`, `--org-slug`, `--org-name`). */
+export interface PlatformAdminBootstrapFlags {
+  email?: string;
+  firstName?: string;
+  lastName?: string;
+  orgSlug?: string;
+  orgName?: string;
+}
+
+/** The input from the command's flags, or null when `--email` is missing or blank. Same defaults as the retired keys had. */
+export function platformAdminBootstrapInputFromFlags(flags: PlatformAdminBootstrapFlags): PlatformAdminBootstrapInput | null {
+  const email = flags.email?.trim();
+  if (!email) return null;
   return {
-    email: email.trim().toLowerCase(),
-    firstName: (env.BOOTSTRAP_ADMIN_FIRST_NAME ?? 'Admin').trim(),
-    lastName: (env.BOOTSTRAP_ADMIN_LAST_NAME ?? '').trim(),
-    orgSlug: env.BOOTSTRAP_ADMIN_ORG_SLUG?.trim().toLowerCase() || null,
-    orgName: env.BOOTSTRAP_ADMIN_ORG_NAME?.trim() || null,
+    email: email.toLowerCase(),
+    firstName: (flags.firstName ?? 'Admin').trim(),
+    lastName: (flags.lastName ?? '').trim(),
+    orgSlug: flags.orgSlug?.trim().toLowerCase() || null,
+    orgName: flags.orgName?.trim() || null,
   };
 }
 
@@ -66,22 +72,12 @@ export type PlatformAdminBootstrapEvent =
   | { kind: 'operational-role-granted'; userId: string; organisationId: string };
 
 export type PlatformAdminBootstrapResult =
-  /**
-   * An active platform admin already exists. Nothing was created; no email was queued. `activation` is reported only with
-   * `inspectExistingAdminActivation`: 'expired' = the admin is still invited and holds no unexpired, unused invite.
-   */
-  | { outcome: 'ALREADY_BOOTSTRAPPED'; userId: string; organisationId: string; activation?: 'done' | 'pending' | 'expired' }
+  /** An active platform admin already exists. Nothing was created; no email was queued. */
+  | { outcome: 'ALREADY_BOOTSTRAPPED'; userId: string; organisationId: string }
   /** Platform admins have existed and none is active: the one-time bootstrap is spent. Nothing was changed. */
   | { outcome: 'CLOSED' }
   | { outcome: 'REFUSED_AMBIGUOUS_EMAIL' }
   | { outcome: 'REFUSED_AMBIGUOUS_ORGANISATION' }
-  /**
-   * `requireProvenExistingAccount` only: the email matches one existing account that is not ACTIVE with a verified email
-   * (e.g. a pending invitation whose address was never proven). Rolled back: nothing was written, no email queued.
-   */
-  | { outcome: 'REFUSED_EXISTING_ACCOUNT_UNVERIFIED' }
-  /** `requireProvenExistingAccount` only: the matching account has no manager-tier profile (e.g. staff only). Rolled back. */
-  | { outcome: 'REFUSED_EXISTING_ACCOUNT_NOT_MANAGER' }
   /** An existing account was granted (no invite: it can already sign in); its existing sessions were ended. */
   | { outcome: 'GRANTED_EXISTING'; userId: string; organisationId: string; createdOrganisation: boolean }
   /** A new INVITED account (no password) was created and ONE activation email was queued to the input email. */
@@ -102,30 +98,19 @@ export class PlatformAdminBootstrapError extends Error {
 
 export interface PlatformAdminBootstrapOptions {
   /**
-   * Who is running it. Recorded in the audit entry only for the API boot (`trigger: 'api_boot'`); the CLI's audit metadata
-   * stays exactly what it always was.
-   */
-  trigger: 'command' | 'api_boot';
-  /**
    * ALREADY_BOOTSTRAPPED: also make sure the existing admin has its operational CEO-shaped identity (idempotent self-heal).
-   * The CLI does this (unchanged behaviour); the API boot does NOT — once an admin exists the boot path writes nothing.
+   * The command does this (unchanged behaviour).
    */
   selfHealExistingAdmin: boolean;
-  /**
-   * GRANTED_EXISTING (security review of #264, F2/F3): grant an existing account only when it is ACTIVE, its email was
-   * verified (`email_verified_at` set at activation) and it has a manager-tier profile; otherwise roll the whole
-   * transaction back and report a REFUSED_EXISTING_ACCOUNT_* outcome. The API boot sets it; the CLI does not (unchanged).
-   */
-  requireProvenExistingAccount?: boolean;
-  /** ALREADY_BOOTSTRAPPED: also report whether the existing admin's activation is done, pending or expired (read only). */
-  inspectExistingAdminActivation?: boolean;
   onEvent?: (event: PlatformAdminBootstrapEvent) => void;
 }
 
 /**
- * The ONE implementation of the first-Platform-Admin bootstrap, shared verbatim by the `bootstrap-admin` CLI command and by
- * the API's boot-time bootstrap (PlatformAdminBootstrapOnBoot). Moved here unchanged from bootstrap-admin.command.ts; see
- * that file's header for the full history and BootstrapFirstPlatformAdminFunction1786719620000 for the database function.
+ * The operator's first-Platform-Admin bootstrap, used by the `bootstrap-admin` CLI command (moved here from
+ * bootstrap-admin.command.ts; see that file's header for the full history and BootstrapFirstPlatformAdminFunction1786719620000
+ * for the database function). The API's boot-time bootstrap (PlatformAdminBootstrapOnBoot, BOOTSTRAP_ADMIN_*) was removed by
+ * owner decision H66/H90 (a): on an ordinary install the first admin is the first sign-up (FirstRunService,
+ * FirstRunPlatformAdmin1786724490000), which takes the same advisory lock, so the two never both create an admin.
  *
  * Guarantees (all come from the database function and this single transaction, not from the caller):
  *   - ONE-TIME: the function returns ALREADY_BOOTSTRAPPED once an active platform admin exists and CLOSED once any has ever
@@ -156,12 +141,7 @@ export class PlatformAdminBootstrapService {
   async run(input: PlatformAdminBootstrapInput, options: PlatformAdminBootstrapOptions): Promise<PlatformAdminBootstrapResult> {
     const emit = options.onEvent ?? (() => undefined);
 
-    try {
-      return await this.runTransaction(input, options, emit);
-    } catch (error) {
-      if (error instanceof ExistingAccountRefusal) return { outcome: error.outcome };
-      throw error;
-    }
+    return this.runTransaction(input, options, emit);
   }
 
   private async runTransaction(
@@ -192,11 +172,6 @@ export class PlatformAdminBootstrapService {
             await this.bindContext(manager, result.organisation_id!, result.user_id!);
             await this.ensureOperationalIdentity(manager, result.organisation_id!, result.user_id!, emit);
           }
-          if (options.inspectExistingAdminActivation) {
-            await this.bindContext(manager, result.organisation_id!, result.user_id!);
-            const activation = await this.existingAdminActivation(manager, result.user_id!);
-            return { outcome: 'ALREADY_BOOTSTRAPPED', userId: result.user_id!, organisationId: result.organisation_id!, activation };
-          }
           return { outcome: 'ALREADY_BOOTSTRAPPED', userId: result.user_id!, organisationId: result.organisation_id! };
         }
         case 'CLOSED':
@@ -221,12 +196,6 @@ export class PlatformAdminBootstrapService {
       // the same helper every tenant-context entry point uses, on THIS transaction (the advisory lock above must cover
       // these writes, so no second transaction is opened).
       await this.bindContext(manager, organisationId, userId);
-
-      // F2/F3 (API boot): never hand platform-wide authority to an account whose email ownership was never proven, or to a
-      // staff-only account. Thrown to ROLL BACK this transaction (the function's platform_admin row included); run() turns
-      // it into the outcome. Checked here, in the same transaction and under the function's advisory lock, on the row the
-      // function itself resolved (locked FOR UPDATE), so nothing can change it between the check and the grant.
-      if (!isNewUser && options.requireProvenExistingAccount) await this.assertProvenExistingAccount(manager, userId);
 
       await this.ensureOperationalIdentity(manager, organisationId, userId, emit);
 
@@ -256,10 +225,9 @@ export class PlatformAdminBootstrapService {
         targetUserId: userId,
         actorUserId: null,
         metadata: {
-          via: 'env_bootstrap',
+          via: 'cli_bootstrap',
           pendingActivation: isNewUser,
           createdOrganisation: result.created_organisation,
-          ...(options.trigger === 'api_boot' ? { trigger: 'api_boot' } : {}),
         },
       });
 
@@ -296,83 +264,17 @@ export class PlatformAdminBootstrapService {
     }
   }
 
-  private async assertProvenExistingAccount(manager: EntityManager, userId: string): Promise<void> {
-    const [row] = await manager.query<Array<{ status: string; verified: boolean; manager_tier: boolean }>>(
-      `SELECT u.status, u.email_verified_at IS NOT NULL AS verified,
-              EXISTS (SELECT 1 FROM core.manager_profile mp WHERE mp.user_id = u.id) AS manager_tier
-         FROM core."user" u
-        WHERE u.id = $1 AND u.deleted_at IS NULL
-        FOR UPDATE OF u`,
-      [userId],
-    );
-    // Fail closed: an account this transaction cannot see is treated as unproven.
-    if (!row || row.status !== 'active' || row.verified !== true) throw new ExistingAccountRefusal('REFUSED_EXISTING_ACCOUNT_UNVERIFIED');
-    if (row.manager_tier !== true) throw new ExistingAccountRefusal('REFUSED_EXISTING_ACCOUNT_NOT_MANAGER');
-  }
-
-  /** Read only: is the existing admin still waiting for activation, and does it still hold a usable (unexpired) invite? */
-  private async existingAdminActivation(manager: EntityManager, userId: string): Promise<'done' | 'pending' | 'expired'> {
-    const [row] = await manager.query<Array<{ status: string; live_invite: boolean }>>(
-      `SELECT u.status,
-              EXISTS (SELECT 1 FROM core.account_invite i
-                       WHERE i.user_id = u.id AND i.accepted_at IS NULL AND i.revoked_at IS NULL AND i.expires_at > now()) AS live_invite
-         FROM core."user" u
-        WHERE u.id = $1`,
-      [userId],
-    );
-    if (!row || (row.status !== 'invited' && row.status !== 'invite_expired')) return 'done';
-    return row.live_invite ? 'pending' : 'expired';
-  }
-
   private async bindContext(manager: EntityManager, organisationId: string, userId: string): Promise<void> {
     await this.tenantContext.bindCoreIdentityGucs(manager, { organisationId, workspaceId: null, userId, role: '' });
   }
 
-  /**
-   * Universal-self-service-onboarding checkpoint — the owner's own explicit requirement: "Super Admin = normal authorised
-   * Crewflow workspace experience + extra Admin Panel in Settings," not a platform-only console. `platform_admin` itself stays
-   * exactly as narrow and separate as it already was (`core.platform_admin`, no FK to `user_role`/`role`) — this grants a
-   * completely independent, ordinary CEO-shaped operational role in the SAME bootstrap organisation the admin's own `User`
-   * row already lives in. Reuses `ManagerService.ROLE_DEFS`/the identical role/permission-seeding shape
-   * `ManagerService.ensureRole()`/`createWithin()` already use for an ordinary CEO — never a second, competing
-   * role-creation path. `ManagerService` itself is NOT injected (the CLI's module graph is deliberately smaller than
-   * `AppModule`, and `ManagerService` pulls in a long dependency chain); only the plain, dependency-free `ROLE_DEFS`
-   * constant and the TypeORM entities are imported.
-   *
-   * Idempotent — a no-op once the user already has any `ManagerProfile`.
-   */
+  /** The shared operational identity (operational-identity.ts), with the command's progress line. Idempotent. */
   private async ensureOperationalIdentity(
     manager: EntityManager,
     organisationId: string,
     userId: string,
     emit: (event: PlatformAdminBootstrapEvent) => void,
   ): Promise<void> {
-    const existingProfile = await manager.findOne(ManagerProfile, { where: { userId } });
-    if (existingProfile) return;
-
-    const def = ROLE_DEFS[ManagerType.CEO]!;
-    let role = await manager.findOne(Role, { where: { organisationId, key: def.key } });
-    if (!role) {
-      const result = await manager.insert(Role, { organisationId, key: def.key, name: def.name, isSystem: true });
-      role = await manager.findOneByOrFail(Role, { id: result.identifiers[0]!.id as string });
-      // Fail closed: an incomplete catalogue must stop the bootstrap, not mint a CEO role missing most of its access.
-      const permissions = await loadSystemRoleDefaultPermissions(manager, def.key, def.permissions);
-      if (permissions.length > 0) {
-        await manager.insert(RolePermission, permissions.map((permission) => ({ roleId: role!.id, permissionId: permission.id, organisationId })));
-      }
-    }
-
-    await manager.insert(UserRole, { userId, roleId: role.id, organisationId });
-    await manager.insert(OrganisationMember, { organisationId, userId });
-    await manager.insert(ManagerProfile, { organisationId, userId, type: ManagerType.CEO });
-    emit({ kind: 'operational-role-granted', userId, organisationId });
-  }
-}
-
-/** Thrown inside the transaction to roll it back; never escapes PlatformAdminBootstrapService.run. */
-class ExistingAccountRefusal extends Error {
-  constructor(readonly outcome: 'REFUSED_EXISTING_ACCOUNT_UNVERIFIED' | 'REFUSED_EXISTING_ACCOUNT_NOT_MANAGER') {
-    super(outcome);
-    this.name = 'ExistingAccountRefusal';
+    if (await ensureOperationalIdentity(manager, organisationId, userId)) emit({ kind: 'operational-role-granted', userId, organisationId });
   }
 }

@@ -49,6 +49,8 @@ const PUBLIC_ROUTES: Readonly<Record<string, string>> = {
   'POST /rest/v1/auth/forgot-password': `uniform 204 for every address (${PRE_AUTH})`,
   'POST /rest/v1/auth/reset-password': `the only credential is the single-use hashed reset token in the body (${PRE_AUTH})`,
   'POST /rest/v1/auth/activate-account': `the only credential is the single-use hashed setup token in the body (${PRE_AUTH})`,
+  'GET /rest/v1/auth/first-run': `whether this install is still empty (first sign-up becomes the platform admin, owner H66/H90 (a)); { open } only (${PRE_AUTH})`,
+  'POST /rest/v1/auth/first-run': `first sign-up on an EMPTY install only (no platform admin, organisation or user), under the bootstrap advisory lock, then 404 for good (${PRE_AUTH}; trusted Origin)`,
   'POST /rest/v1/auth/mfa/challenge/verify': `second factor of a sign-in in progress; credential = the single-use challenge token (${PRE_AUTH}; trusted Origin)`,
   'POST /rest/v1/auth/mfa/challenge/enrolment': `forced enrolment inside a sign-in challenge (${PRE_AUTH}; trusted Origin)`,
   'POST /rest/v1/auth/mfa/challenge/enrolment/confirm': `confirms that enrolment with a code (${PRE_AUTH}; trusted Origin)`,

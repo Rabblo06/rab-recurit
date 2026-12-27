@@ -4,6 +4,7 @@ import { DataSource } from 'typeorm';
 
 import { CommandModule } from '../../command/command.module';
 import { BootstrapAdminCommand } from '../../command/bootstrap-admin.command';
+import { PlatformAdminBootstrapFlags } from '../../modules/identity/platform-admin-bootstrap/services/platform-admin-bootstrap.service';
 import { AuditAction, AuditService } from '../../engine/core-modules/audit/audit.service';
 import { AccountLifecycleService } from '../../engine/core-modules/auth/services/account-lifecycle.service';
 import { PasswordHashingService } from '../../engine/core-modules/auth/services/password-hashing.service';
@@ -79,20 +80,16 @@ describeIfDb('bootstrap-admin as the crewflow identity (integration, P2)', () =>
     await admin.query(`DELETE FROM core.platform_admin`);
   }
 
-  function withEnv(vars: Record<string, string | undefined>, fn: () => Promise<void>): Promise<void> {
-    const prev: Record<string, string | undefined> = {};
-    for (const key of Object.keys(vars)) prev[key] = process.env[key];
-    for (const [key, value] of Object.entries(vars)) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
+  /** The command's flags for the duration of `fn` (the BOOTSTRAP_ADMIN_* environment keys are retired, owner H66/H90). */
+  let currentFlags: PlatformAdminBootstrapFlags = {};
+  function withFlags(flags: PlatformAdminBootstrapFlags, fn: () => Promise<void>): Promise<void> {
+    const previous = currentFlags;
+    currentFlags = flags;
     return fn().finally(() => {
-      for (const [key, value] of Object.entries(prev)) {
-        if (value === undefined) delete process.env[key];
-        else process.env[key] = value;
-      }
+      currentFlags = previous;
     });
   }
+
 
   it('identities: the legacy connection acts as the schema role crewflow (no superuser, no BYPASSRLS); the runtime login is crewflow_owner (BC-02)', async () => {
     const [who] = await crewflow.query(`SELECT current_user AS u, r.rolsuper AS s, r.rolbypassrls AS b FROM pg_roles r WHERE r.rolname = current_user`);
@@ -109,7 +106,7 @@ describeIfDb('bootstrap-admin as the crewflow identity (integration, P2)', () =>
   it('the legacy ci_bootstrap -> SET ROLE crewflow path is refused by pool safety, and nothing is created', async () => {
     await clearPlatformAdmins();
     const slug = `p2-legacy-${Date.now()}`;
-    await expect(withEnv({ BOOTSTRAP_ADMIN_EMAIL: `admin-${slug}@example.test`, BOOTSTRAP_ADMIN_ORG_SLUG: slug }, () => commandAsLegacyCrewflow.run())).rejects.toThrow(
+    await expect(withFlags({ email: `admin-${slug}@example.test`, orgSlug: slug }, () => commandAsLegacyCrewflow.run([], currentFlags))).rejects.toThrow(
       /refusing the tenant transaction: the session acts as "crewflow"/,
     );
     expect(await admin.query(`SELECT id FROM core.organisation WHERE slug = $1`, [slug])).toHaveLength(0);
@@ -123,7 +120,7 @@ describeIfDb('bootstrap-admin as the crewflow identity (integration, P2)', () =>
     await clearPlatformAdmins();
     const slug = `p2-crewflow-fresh-${Date.now()}`;
     const email = `admin-${slug}@example.test`;
-    await withEnv({ BOOTSTRAP_ADMIN_EMAIL: email, BOOTSTRAP_ADMIN_ORG_SLUG: slug, BOOTSTRAP_ADMIN_ORG_NAME: 'P2 Org' }, () => commandAsRuntime.run());
+    await withFlags({ email: email, orgSlug: slug, orgName: 'P2 Org' }, () => commandAsRuntime.run([], currentFlags));
 
     const [org] = await admin.query(`SELECT id FROM core.organisation WHERE slug = $1`, [slug]);
     const users = await admin.query(`SELECT id, status, password_hash FROM core."user" WHERE organisation_id = $1`, [org.id]);
@@ -142,15 +139,15 @@ describeIfDb('bootstrap-admin as the crewflow identity (integration, P2)', () =>
       AuditAction.PLATFORM_ADMIN_BOOTSTRAPPED,
     ]);
     expect(audit).toHaveLength(1);
-    expect(audit[0]).toMatchObject({ actor_user_id: null, target_user_id: userId, metadata: { via: 'env_bootstrap', pendingActivation: true, createdOrganisation: true } });
+    expect(audit[0]).toMatchObject({ actor_user_id: null, target_user_id: userId, metadata: { via: 'cli_bootstrap', pendingActivation: true, createdOrganisation: true } });
   });
 
   it('idempotent: re-running (restart) and three overlapping runs create no second user, admin, invite or organisation', async () => {
     await clearPlatformAdmins();
     const slug = `p2-crewflow-race-${Date.now()}`;
-    await withEnv({ BOOTSTRAP_ADMIN_EMAIL: `admin-${slug}@example.test`, BOOTSTRAP_ADMIN_ORG_SLUG: slug }, async () => {
-      await Promise.all([commandAsRuntime.run(), commandAsRuntime.run(), commandAsRuntime.run()]);
-      await commandAsRuntime.run();
+    await withFlags({ email: `admin-${slug}@example.test`, orgSlug: slug }, async () => {
+      await Promise.all([commandAsRuntime.run([], currentFlags), commandAsRuntime.run([], currentFlags), commandAsRuntime.run([], currentFlags)]);
+      await commandAsRuntime.run([], currentFlags);
     });
     const orgs = await admin.query(`SELECT id FROM core.organisation WHERE slug = $1`, [slug]);
     expect(orgs).toHaveLength(1);
@@ -165,8 +162,8 @@ describeIfDb('bootstrap-admin as the crewflow identity (integration, P2)', () =>
     await clearPlatformAdmins();
     const first = `p2-crewflow-first-${Date.now()}`;
     const second = `p2-crewflow-second-${Date.now()}`;
-    await withEnv({ BOOTSTRAP_ADMIN_EMAIL: `admin-${first}@example.test`, BOOTSTRAP_ADMIN_ORG_SLUG: first }, () => commandAsRuntime.run());
-    await withEnv({ BOOTSTRAP_ADMIN_EMAIL: `admin-${second}@example.test`, BOOTSTRAP_ADMIN_ORG_SLUG: second }, () => commandAsRuntime.run());
+    await withFlags({ email: `admin-${first}@example.test`, orgSlug: first }, () => commandAsRuntime.run([], currentFlags));
+    await withFlags({ email: `admin-${second}@example.test`, orgSlug: second }, () => commandAsRuntime.run([], currentFlags));
     expect(await admin.query(`SELECT id FROM core.organisation WHERE slug = $1`, [second])).toHaveLength(0);
     expect(await admin.query(`SELECT user_id FROM core.platform_admin`)).toHaveLength(1);
 
@@ -179,10 +176,10 @@ describeIfDb('bootstrap-admin as the crewflow identity (integration, P2)', () =>
   it('one-time: once every admin has been revoked the bootstrap is CLOSED (fails loudly, changes nothing) — it can never mint a replacement', async () => {
     await clearPlatformAdmins();
     const slug = `p2-crewflow-closed-${Date.now()}`;
-    await withEnv({ BOOTSTRAP_ADMIN_EMAIL: `admin-${slug}@example.test`, BOOTSTRAP_ADMIN_ORG_SLUG: slug }, () => commandAsRuntime.run());
+    await withFlags({ email: `admin-${slug}@example.test`, orgSlug: slug }, () => commandAsRuntime.run([], currentFlags));
     await admin.query(`UPDATE core.platform_admin SET revoked_at = now(), security_version = security_version + 1`);
     const other = `p2-crewflow-closed-other-${Date.now()}`;
-    await expect(withEnv({ BOOTSTRAP_ADMIN_EMAIL: `admin-${other}@example.test`, BOOTSTRAP_ADMIN_ORG_SLUG: other }, () => commandAsRuntime.run())).rejects.toThrow(
+    await expect(withFlags({ email: `admin-${other}@example.test`, orgSlug: other }, () => commandAsRuntime.run([], currentFlags))).rejects.toThrow(
       /bootstrap is closed/,
     );
     expect(await admin.query(`SELECT id FROM core.organisation WHERE slug = $1`, [other])).toHaveLength(0);
@@ -199,7 +196,7 @@ describeIfDb('bootstrap-admin as the crewflow identity (integration, P2)', () =>
       `INSERT INTO core."user" (organisation_id, email, password_hash, first_name, last_name, status) VALUES ($1, $2, $3, 'Existing', 'Person', 'active') RETURNING id`,
       [org.id, email, hash],
     );
-    await withEnv({ BOOTSTRAP_ADMIN_EMAIL: email }, () => commandAsRuntime.run());
+    await withFlags({ email: email }, () => commandAsRuntime.run([], currentFlags));
     expect(await admin.query(`SELECT user_id FROM core.platform_admin WHERE revoked_at IS NULL`)).toEqual([{ user_id: user.id }]);
     expect(await admin.query(`SELECT id FROM core."user" WHERE organisation_id = $1`, [org.id])).toHaveLength(1);
     expect(await admin.query(`SELECT id FROM core.account_invite WHERE user_id = $1`, [user.id])).toHaveLength(0);
@@ -211,7 +208,7 @@ describeIfDb('bootstrap-admin as the crewflow identity (integration, P2)', () =>
     it('the schema role crewflow_app is refused by the command and by the database, and nothing is created', async () => {
       await clearPlatformAdmins();
       const slug = `p2-runtime-${Date.now()}`;
-      await expect(withEnv({ BOOTSTRAP_ADMIN_EMAIL: `admin-${slug}@example.test`, BOOTSTRAP_ADMIN_ORG_SLUG: slug }, () => commandAsSchemaApp.run())).rejects.toThrow(
+      await expect(withFlags({ email: `admin-${slug}@example.test`, orgSlug: slug }, () => commandAsSchemaApp.run([], currentFlags))).rejects.toThrow(
         /"crewflow_app" may not run the bootstrap/,
       );
       await expect(schemaApp.query(`SELECT * FROM core.bootstrap_first_platform_admin($1, 'A', 'B', $2, NULL)`, [`admin-${slug}@example.test`, slug])).rejects.toMatchObject({

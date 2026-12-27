@@ -297,31 +297,42 @@ const FORBIDDEN_PATTERNS = Object.freeze([
   [/^CREWFLOW_MIGRATION_TEST_/, 'a migration test seam (test harnesses only; never in a compose or env file)'],
   [/^(CREWFLOW_OPS_|PG_OPS_)/, 'a retired separated-mode operations variable (rab-ops was removed; never valid)'],
   [/^CREWFLOW_.*BOOTSTRAP_PASSWORD$/, 'a role password (role passwords never belong in app config)'],
-  // First platform administrator at boot (2026-11-19): the five RAB_API_BOOTSTRAP_ADMIN_KEYS are allowed on rab-api only
-  // (bootstrapAdminPlacementProblem); a bootstrap password, or any other BOOTSTRAP_ADMIN_* name, is refused everywhere.
-  [/^BOOTSTRAP_ADMIN_PASSWORD$/, 'a bootstrap password (the first platform administrator is created without one and activates through an emailed, expiring link; nothing reads it)'],
-  [/^BOOTSTRAP_ADMIN_(?!(EMAIL|FIRST_NAME|LAST_NAME|ORG_SLUG|ORG_NAME)$)/, `an unknown bootstrap-admin input (rab-api reads only BOOTSTRAP_ADMIN_EMAIL, _FIRST_NAME, _LAST_NAME, _ORG_SLUG and _ORG_NAME)`],
+  // First platform administrator (owner decision H66/H90 (a)): the first sign-up on an empty install becomes the platform
+  // admin, so nothing reads a BOOTSTRAP_ADMIN_* variable any more. The five RETIRED_BOOTSTRAP_ADMIN_KEYS are tolerated in an
+  // operator's env file with a warning (owner H43: a retired key warns, never refuses) and refused in a committed compose
+  // file (bootstrapAdminPlacementProblem); a bootstrap password, or any other BOOTSTRAP_ADMIN_* name, is refused everywhere.
+  [/^BOOTSTRAP_ADMIN_PASSWORD$/, 'a bootstrap password (the first platform administrator is the first sign-up and sets their own password; nothing reads it)'],
+  [/^BOOTSTRAP_ADMIN_(?!(EMAIL|FIRST_NAME|LAST_NAME|ORG_SLUG|ORG_NAME)$)/, `an unknown bootstrap-admin input (nothing reads any BOOTSTRAP_ADMIN_* variable: the first platform admin is the first sign-up at /first-run, or the one-off bootstrap-admin --email command)`],
   [/^AUTH_.*_ISSUER_URL$/, 'a test-only issuer override'],
 ]);
 /**
- * First platform administrator at boot (owner request 2026-11-19): rab-api creates the first platform admin at start from
- * these (PlatformAdminBootstrapOnBoot, the bootstrap-admin command's own code path). They belong to rab-api ONLY: never on
- * another service, and never in database.env / runtime.env (both reach rab-worker too). compose.env, the interpolation
- * file, may carry them for rab-api's committed `${BOOTSTRAP_ADMIN_*:-}` expressions; a platform (OpenShip) sets them as
- * rab-api variables. No password variable exists (FORBIDDEN_PATTERNS refuses BOOTSTRAP_ADMIN_PASSWORD).
+ * RETIRED (owner decision H66/H90 (a), 2026-12-26): the five former boot-time bootstrap inputs. The API no longer creates a
+ * platform admin at start; the first sign-up on an empty install becomes the platform admin (/first-run), and the operator
+ * alternative is the one-off `bootstrap-admin --email ...` command, which takes flags, not variables. Nothing reads these.
+ * Owner H43: a retired key warns, never refuses, so an operator's env file that still carries one is accepted with a warning
+ * (retiredBootstrapAdminWarning); the committed compose files must not pass any of them to a service (refused).
  */
-const RAB_API_BOOTSTRAP_ADMIN_KEYS = Object.freeze([
+const RETIRED_BOOTSTRAP_ADMIN_KEYS = Object.freeze([
   'BOOTSTRAP_ADMIN_EMAIL', 'BOOTSTRAP_ADMIN_FIRST_NAME', 'BOOTSTRAP_ADMIN_LAST_NAME', 'BOOTSTRAP_ADMIN_ORG_SLUG', 'BOOTSTRAP_ADMIN_ORG_NAME',
 ]);
+const RETIRED_BOOTSTRAP_ADMIN_REASON =
+  'retired: nothing reads it; the first platform admin is the first sign-up at /first-run, or the one-off bootstrap-admin --email command';
 /**
- * Where a RAB_API_BOOTSTRAP_ADMIN_KEYS name may appear: a compose service (`service`: its name) or an env file (`envKind`).
- * Returns the problem text, or null when the placement is allowed (rab-api; compose.env) or the key is not one of them.
+ * Where a RETIRED_BOOTSTRAP_ADMIN_KEYS name may appear: never on a compose service (`service`: its name; the committed files
+ * pass none of them); in an env file (`envKind`) it is tolerated (null) and reported by retiredBootstrapAdminWarning instead.
+ * Returns the problem text, or null when the key is not one of them or the placement is tolerated.
  */
-function bootstrapAdminPlacementProblem(key, { service, envKind } = {}) {
-  if (!RAB_API_BOOTSTRAP_ADMIN_KEYS.includes(key)) return null;
-  if (service !== undefined) return service === 'rab-api' ? null : `rab-api only (the first-platform-admin bootstrap runs in the API; ${service} never reads it)`;
-  if (envKind === 'compose') return null;
-  return 'rab-api only: set it in compose.env (interpolated into rab-api\'s committed expression) or as the platform\'s rab-api variable; database.env and runtime.env also reach rab-worker';
+function bootstrapAdminPlacementProblem(key, { service } = {}) {
+  if (!RETIRED_BOOTSTRAP_ADMIN_KEYS.includes(key)) return null;
+  if (service !== undefined) return RETIRED_BOOTSTRAP_ADMIN_REASON;
+  return null;
+}
+
+/** Owner H43: ONE warning line naming the retired BOOTSTRAP_ADMIN_* keys an env file still carries (names only), or null. */
+function retiredBootstrapAdminWarning(text) {
+  const names = [...new Set(parseEnvText(text).map((e) => e.key).filter((k) => RETIRED_BOOTSTRAP_ADMIN_KEYS.includes(k)))].sort();
+  if (names.length === 0) return null;
+  return `${names.join(', ')}: ${RETIRED_BOOTSTRAP_ADMIN_REASON}. Remove when convenient (value not shown).`;
 }
 const URL_KEY = 'PG_DATABASE_URL';
 /** Keys the compose files commit; an env file must not re-enter them. */
@@ -1525,8 +1536,7 @@ function lintEnvText(kind, text, { template = false } = {}) {
     seen.add(key);
     const why = kind === 'compose' && (key === DB_PASSWORD_KEY || key === APP_PASSWORD_KEY) ? null : forbiddenReason(key);
     if (why) problems.push(`${key}: ${why}`);
-    const bootstrapPlacement = bootstrapAdminPlacementProblem(key, { envKind: kind });
-    if (bootstrapPlacement) problems.push(`${key}: ${bootstrapPlacement}`);
+    // Owner H43: a retired BOOTSTRAP_ADMIN_* input is tolerated in an env file (the CLI prints one WARNING line naming it).
     if (kind !== 'compose' && key === HARDEN_TIMEOUT_KEY) problems.push(`${key}: set it in compose.env (the interpolation file): db-harden's committed ${HARDEN_TIMEOUT_EXPR} would silently override a value here`);
     if (kind !== 'compose' && key === ROTATE_KEY) problems.push(`${key}: set it in compose.env (the interpolation file), for one deploy: it belongs to db-setup only`);
     if (kind === 'compose' && key === ROTATE_KEY && !ROTATE_VALUES.includes(value)) problems.push(`${key}: must be exactly 1 (for one deploy) or empty (value not shown)`);
@@ -1537,7 +1547,7 @@ function lintEnvText(kind, text, { template = false } = {}) {
     if (kind !== 'compose' && key === WAIT_SECONDS_KEY) problems.push(`${key}: set it in compose.env (the interpolation file): db-setup's committed \${${WAIT_SECONDS_KEY}:-170} would silently override a value here`);
     if (kind === 'compose' && key === WAIT_SECONDS_KEY && waitSecondsProblem(value)) problems.push(waitSecondsProblem(value));
     if (kind !== 'compose' && key === URL_KEY) problems.push(`${key}: set it in compose.env (the interpolation file): db-setup, rab-api and rab-worker receive it from the committed \${PG_DATABASE_URL:-...} expression, which would override a value here`);
-    if (kind === 'database' && !why && key !== URL_KEY && !DATABASE_ALLOWED.includes(key)) problems.push(`${key}: does not belong in the shared database file (only ${DATABASE_ALLOWED.join(', ')})`);
+    if (kind === 'database' && !why && key !== URL_KEY && !DATABASE_ALLOWED.includes(key) && !RETIRED_BOOTSTRAP_ADMIN_KEYS.includes(key)) problems.push(`${key}: does not belong in the shared database file (only ${DATABASE_ALLOWED.join(', ')})`);
     if (kind === 'runtime' && DATABASE_ENV_ONLY.includes(key)) problems.push(`${key}: belongs in database.env only (so rab-api and rab-worker see the same value)`);
     // Review J2-1 (fail closed): a feature switch is exactly true or false once read the way Compose reads it.
     if (Object.hasOwn(FEATURE_SWEEPS, key) && !SWITCH_VALUES.includes(value)) problems.push(`${key}: must be exactly true or false (quotes and an inline # comment are read as Compose reads them)`);
@@ -1574,12 +1584,12 @@ function lintEnvText(kind, text, { template = false } = {}) {
       // DB-SETUP (T-1 / T-2): the two database values are the only secrets compose.env holds; everything else stays
       // CREWFLOW_* and secret-free.
       const dbKey = COMPOSE_DATABASE_KEYS.includes(key);
-      // First platform administrator at boot: rab-api's BOOTSTRAP_ADMIN_* inputs are interpolation values too (no secret).
-      const bootstrapKey = RAB_API_BOOTSTRAP_ADMIN_KEYS.includes(key);
+      // Owner H43: a retired BOOTSTRAP_ADMIN_* input left in compose.env is tolerated (warned by the CLI), not refused.
+      const bootstrapKey = RETIRED_BOOTSTRAP_ADMIN_KEYS.includes(key);
       // The platform AI switch (owner decision 2026-11-20): an interpolation value of rab-api's and rab-worker's committed
       // ${AI_ENABLED:-false} (no secret).
       const aiKey = key === AI_ENABLED_KEY;
-      if (!key.startsWith('CREWFLOW_') && !dbKey && !bootstrapKey && !aiKey) problems.push(`${key}: compose.env holds only CREWFLOW_* interpolation values (and ${COMPOSE_DATABASE_KEYS.join(', ')}, rab-api's ${RAB_API_BOOTSTRAP_ADMIN_KEYS.join(', ')}, and ${AI_ENABLED_KEY})`);
+      if (!key.startsWith('CREWFLOW_') && !dbKey && !bootstrapKey && !aiKey) problems.push(`${key}: compose.env holds only CREWFLOW_* interpolation values (and ${COMPOSE_DATABASE_KEYS.join(', ')}, and ${AI_ENABLED_KEY})`);
       // CREWFLOW_SECRETS_DIR names a directory, not a secret.
       // CREWFLOW_ROTATE_APP_PASSWORD is a switch (1 or empty, checked above), not a password.
       if (key !== 'CREWFLOW_SECRETS_DIR' && key !== ROTATE_KEY && !dbKey && /PASSWORD|SECRET|TOKEN|APPROVED|_URL$|_KEY$/.test(key)) problems.push(`${key}: a secret-like name in the interpolation file`);
@@ -1677,10 +1687,9 @@ function databaseExpressionProblems(rel, text) {
 }
 
 /**
- * First platform administrator at start (security review of #264, I1), on the raw text of a deploy compose file: a
- * BOOTSTRAP_ADMIN_* key may appear only under the rab-api service, only as one of RAB_API_BOOTSTRAP_ADMIN_KEYS, and only as
- * the plain pass-through `KEY: ${KEY:-}` (no committed value: the email is the operator's, set once and removed). Comments
- * are ignored. Absent keys are fine (a platform may also set them as rab-api variables).
+ * First platform administrator (security review of #264, I1; retired by owner decision H66/H90 (a)), on the raw text of a
+ * deploy compose file: NO uncommented BOOTSTRAP_ADMIN_* key on any service (the first platform admin is the first sign-up;
+ * nothing reads these variables). Comments are ignored.
  */
 function bootstrapAdminComposeTextProblems(rel, text) {
   const problems = [];
@@ -1702,17 +1711,7 @@ function bootstrapAdminComposeTextProblems(rel, text) {
     if (!m) continue;
     const key = m[1];
     const where = service ? `service ${service}` : 'outside any service';
-    if (!RAB_API_BOOTSTRAP_ADMIN_KEYS.includes(key)) {
-      problems.push(`${rel}: ${where} sets ${key} (${forbiddenReason(key) ?? 'not a bootstrap input'})`);
-      continue;
-    }
-    if (service !== 'rab-api') {
-      problems.push(`${rel}: ${where} sets ${key} (rab-api only)`);
-      continue;
-    }
-    const value = m[2].replace(/^(['"])(.*)\1$/, '$2');
-    const passThrough = '${' + key + ':-}';
-    if (value !== passThrough) problems.push(`${rel}: rab-api must pass ${key} through as ${key}: ${passThrough} (no committed value)`);
+    problems.push(`${rel}: ${where} sets ${key} (${forbiddenReason(key) ?? RETIRED_BOOTSTRAP_ADMIN_REASON})`);
   }
   return problems;
 }
@@ -1946,6 +1945,8 @@ function main(argv) {
       }
     }
     for (const msg of problems) console.log(`[owner-login] FAIL ${kind} env file: ${msg}`);
+    const retiredWarning = retiredBootstrapAdminWarning(text);
+    if (retiredWarning) console.log(`[owner-login] WARNING ${kind} env file: ${retiredWarning}`);
     console.log(`[owner-login] ${problems.length === 0 ? 'PASS' : 'FAIL'} ${kind} env file (${parseEnvText(text).length} entries; names only, no value printed)`);
     return problems.length === 0 ? 0 : 1;
   }
@@ -1986,6 +1987,6 @@ module.exports = {
   DB_HARDEN_SERVICE, ADMIN_SERVICES, HARDEN_TIMEOUT_KEY, HARDEN_TIMEOUT_EXPR, HARDEN_ENTRYPOINT, dbHardenProblems, hardenTimeoutOk,
   FILES, TEMPLATES, COMBOS, STATIC_COMBO, DB_SERVICE, DB_SETUP_SERVICE, DB_TARGET_VOLUME, DB_TARGET_DIR, SENTINEL_ADMIN_PW, SENTINEL_ADMIN_URL, dbSetupProblems, appCredentialProblems, credentialMountProblems, topLevelVolumeProblems, bundledDbEnvironmentProblems, DB_INITDB_ARGS, DB_ENV_KEYS, DB_PASSWORD_KEY, BUNDLED_DB_KEY, bundledDbProblems, SENTINEL_DB_PW, BUNDLED_URL, NOT_THE_APP_LOGIN, NOTIFICATION_DELIVERY, PHASE_D_SWITCHES, PHASE_D_UNCHANGED, STATEMENT_DISPATCH, FEATURE_SWEEPS, SWITCH_VALUES, STRICT_SWITCHES, X31_SWITCHES, scanStrictSwitches, ENVIRONMENT_VARIABLES_TS, strictSwitchProblems, featureSweepProblems, composeEnvValue, AUDIT_SINK_MODES, AUDIT_SINK_PRODUCTION_MODES, AUDIT_SINK_FAILURES,
   AUDIT_SINK_PRODUCTION_FAILURES, SENTINEL_URL, SENTINEL_OWNER_PW, SENTINEL_APP_SECRET,
-  SENTINEL_REDIS_PW, SENTINEL_LEGACY_PW, forbiddenReason, RAB_API_BOOTSTRAP_ADMIN_KEYS, bootstrapAdminPlacementProblem, bootstrapAdminComposeTextProblems, durationSeconds, checkModel, checkStaticModel, parseEnvText,
+  SENTINEL_REDIS_PW, SENTINEL_LEGACY_PW, forbiddenReason, RETIRED_BOOTSTRAP_ADMIN_KEYS, RETIRED_BOOTSTRAP_ADMIN_REASON, retiredBootstrapAdminWarning, bootstrapAdminPlacementProblem, bootstrapAdminComposeTextProblems, durationSeconds, checkModel, checkStaticModel, parseEnvText,
   lintEnvText, lintComposeText, databaseExpressionProblems, PRODUCTION_FILE, renderModels, staticProblems, main,
 };
