@@ -64,10 +64,12 @@ export default function Login() {
   const credentialsError = error === INVALID_CREDENTIALS_MESSAGE;
 
   // BUG-040, like Twenty (twenty-front `modules/app/hooks/usePageChangeEffectNavigateLocation.ts:192-209`: a signed-in
-  // visitor on the sign-in page goes to the landing page): this page load's own session check (SessionBootstrap's
-  // cookie `/auth/me`) decides once. A valid session goes to "/" (or "/set-password", as after a sign-in); anything
-  // else stays here. Never during this page's own sign-in or second-factor step: `finishSignIn` navigates itself
-  // (set-password, workspace host).
+  // visitor on the sign-in page goes to the landing page): the first settled session status decides, once. That is
+  // usually SessionBootstrap's cookie `/auth/me`, but it can be another tab's identity broadcast this tab adopted first
+  // (it had none). Authenticated goes to "/" (or "/set-password"); anything else stays here. This is navigation only:
+  // the route guards and the server still decide what the session may see (must-reset is the server's
+  // MustResetPasswordGuard). Never during this page's own sign-in or second-factor step: `finishSignIn` navigates
+  // itself (set-password, workspace host).
   const sessionStatus = useSessionStatus();
   const sessionChecked = useRef(false);
   useEffect(() => {

@@ -53,11 +53,11 @@ function setStatus(next: SessionStatus): void {
   });
 }
 
-function renderLogin() {
+function renderLogin(at = '/login') {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={qc}>
-      <MemoryRouter initialEntries={['/login']}>
+      <MemoryRouter initialEntries={[at]}>
         <Routes>
           <Route path="/login" element={<Login />} />
           <Route path="/" element={<p>Home page</p>} />
@@ -71,13 +71,11 @@ function renderLogin() {
 beforeEach(() => {
   mockSession.status = 'loading';
   snapshot.mockReset().mockReturnValue(null);
-  get
-    .mockReset()
-    .mockResolvedValue({
-      data: {
-        authProviders: { password: true, google: false, microsoft: false },
-      },
-    });
+  get.mockReset().mockResolvedValue({
+    data: {
+      authProviders: { password: true, google: false, microsoft: false },
+    },
+  });
   post.mockReset();
 });
 
@@ -88,6 +86,12 @@ describe('Login: a visitor who is already signed in', () => {
       await screen.findByRole('button', { name: 'Continue with email' }),
     ).toBeInTheDocument();
     setStatus('authenticated');
+    expect(await screen.findByText('Home page')).toBeInTheDocument();
+  });
+
+  it('ignores ?returnTo= (never an open redirect): //evil.example still lands on "/"', async () => {
+    mockSession.status = 'authenticated';
+    renderLogin('/login?returnTo=%2F%2Fevil.example');
     expect(await screen.findByText('Home page')).toBeInTheDocument();
   });
 
