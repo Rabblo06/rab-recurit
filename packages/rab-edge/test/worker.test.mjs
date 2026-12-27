@@ -132,14 +132,24 @@ test('every response header comes back, Set-Cookie included (one per cookie); no
   ]);
 });
 
-test("L4: the API's own Cache-Control is passed through unchanged (private, no-cache + ETag), never replaced by no-store", async () => {
-  const h = harness(() => new Response('{"rows":[]}', { status: 200, headers: { 'content-type': 'application/json', 'cache-control': 'private, no-cache', etag: 'W/"abc"' } }));
-  const res = await handleRequest(req('/rest/v1/shifts'), h.env, h.fetchImpl);
-  assert.equal(res.headers.get('cache-control'), 'private, no-cache');
-  assert.equal(res.headers.get('etag'), 'W/"abc"');
+test("L4/H24: the API's private, no-cache (with its ETag) and no-store pass through unchanged", async () => {
+  for (const value of ['private, no-cache', 'no-store', 'private, no-cache, no-transform']) {
+    const h = harness(() => new Response('{"rows":[]}', { status: 200, headers: { 'content-type': 'application/json', 'cache-control': value, etag: 'W/"abc"' } }));
+    const res = await handleRequest(req('/rest/v1/shifts'), h.env, h.fetchImpl);
+    assert.equal(res.headers.get('cache-control'), value);
+    assert.equal(res.headers.get('etag'), 'W/"abc"');
+  }
 });
 
-test('L4: a 304 revalidation passes through with the API headers and If-None-Match reaches the API', async () => {
+test('H24: anything more cacheable than private, no-cache leaves the edge as no-store', async () => {
+  for (const value of ['public, max-age=31536000, immutable', 'private, max-age=3600', 'no-cache', 'max-age=0', 'private, no-cache, max-age=60']) {
+    const h = harness(() => new Response('{}', { status: 200, headers: { 'cache-control': value } }));
+    const res = await handleRequest(req('/rest/v1/shifts'), h.env, h.fetchImpl);
+    assert.equal(res.headers.get('cache-control'), 'no-store', value);
+  }
+});
+
+test('L4/H24: a 304 revalidation passes through with the API headers and If-None-Match reaches the API', async () => {
   const h = harness(() => new Response(null, { status: 304, headers: { 'cache-control': 'private, no-cache', etag: 'W/"abc"' } }));
   const res = await handleRequest(req('/rest/v1/shifts', { headers: { 'if-none-match': 'W/"abc"' } }), h.env, h.fetchImpl);
   assert.equal(res.status, 304);
@@ -148,8 +158,27 @@ test('L4: a 304 revalidation passes through with the API headers and If-None-Mat
   assert.equal(h.calls[0].init.headers.get('if-none-match'), 'W/"abc"');
 });
 
-test('L4: an API response without Cache-Control gets no-store (errors and empty bodies too)', async () => {
-  for (const status of [200, 204, 401, 500]) {
+test('H24: a response that sets a cookie is never private, no-cache: it leaves as no-store', async () => {
+  const h = harness(() => {
+    const headers = new Headers({ 'content-type': 'application/json', 'cache-control': 'private, no-cache' });
+    headers.append('set-cookie', '__Host-crewflow_session=s; Path=/; Secure; HttpOnly; SameSite=Lax');
+    return new Response('{}', { status: 200, headers });
+  });
+  const res = await handleRequest(req('/rest/v1/dashboard/summary'), h.env, h.fetchImpl);
+  assert.equal(res.headers.getSetCookie().length, 1);
+  assert.equal(res.headers.get('cache-control'), 'no-store');
+});
+
+test('H24: an error answer is no-store even if the API said private, no-cache', async () => {
+  for (const status of [400, 401, 403, 404, 429, 500]) {
+    const h = harness(() => new Response('{}', { status, headers: { 'cache-control': 'private, no-cache' } }));
+    const res = await handleRequest(req('/rest/v1/shifts'), h.env, h.fetchImpl);
+    assert.equal(res.headers.get('cache-control'), 'no-store', String(status));
+  }
+});
+
+test('an API response without Cache-Control gets no-store (errors and empty bodies too)', async () => {
+  for (const status of [200, 204, 401, 404, 500]) {
     const h = harness(() => new Response(status === 204 ? null : '{}', { status }));
     const res = await handleRequest(req('/rest/v1/auth/me'), h.env, h.fetchImpl);
     assert.equal(res.status, status);

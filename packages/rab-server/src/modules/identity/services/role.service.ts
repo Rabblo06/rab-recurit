@@ -122,7 +122,13 @@ export class RoleService {
   async list(ctx: AuthContext): Promise<RoleSummary[]> {
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
       await this.assertPermissionTx(manager, ctx, PermissionFlag.ROLE_VIEW);
-      const roles = await manager.find(Role, { order: { isSystem: 'DESC', name: 'ASC' } });
+      // BUG-032 (layer 3): the statement names the caller's verified organisation itself, not only role RLS (layer 4).
+      // No organisation (a platform-level actor): [] before any role, user_role or membership statement runs (in practice
+      // such an actor is refused earlier by the ROLE_VIEW check). TypeORM drops a null/undefined `where` value, so one is
+      // never passed down.
+      const organisationId = ctx.organisationId;
+      if (!organisationId) return [];
+      const roles = await manager.find(Role, { where: { organisationId }, order: { isSystem: 'DESC', name: 'ASC' } });
       const counts = await this.memberCountsTx(manager, ctx);
       return roles.map((role) => this.toSummary(role, ctx, counts.get(role.id) ?? 0));
     });
@@ -213,7 +219,7 @@ export class RoleService {
     await this.stepUp.assertRecentStepUp(ctx, 'role.update');
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
       await this.assertPermissionTx(manager, ctx, PermissionFlag.ROLE_MANAGE);
-      const role = await this.loadRoleTx(manager, id, true);
+      const role = await this.loadRoleTx(manager, ctx, id, true);
       if (role.assignableToAgents) throw agentRoleManagedElsewhere();
       if (!this.isMemberRole(role, ctx)) {
         throw new ConflictException('System roles apply to the whole organisation and cannot be changed here. Create a custom role instead.');
@@ -248,7 +254,7 @@ export class RoleService {
     await this.stepUp.assertRecentStepUp(ctx, 'role.delete');
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
       await this.assertPermissionTx(manager, ctx, PermissionFlag.ROLE_MANAGE);
-      const role = await this.loadRoleTx(manager, id, true);
+      const role = await this.loadRoleTx(manager, ctx, id, true);
       if (role.assignableToAgents) throw agentRoleManagedElsewhere();
       if (!this.isMemberRole(role, ctx)) throw new ConflictException('System roles cannot be deleted.');
       const [{ holders }] = await manager.query<Array<{ holders: number }>>(`SELECT count(*)::int AS holders FROM core.user_role WHERE role_id = $1`, [role.id]);
@@ -402,9 +408,14 @@ export class RoleService {
     return !role.isSystem && !role.assignableToAgents && !!ctx.workspaceId && role.workspaceId === ctx.workspaceId && isCustomRoleKey(role.key);
   }
 
-  private async loadRoleTx(manager: EntityManager, id: string, lock = false): Promise<Role> {
-    if (!UUID.test(id)) throw new NotFoundException('Role not found.');
-    const role = await manager.findOne(Role, { where: { id }, ...(lock ? { lock: { mode: 'pessimistic_write' as const } } : {}) });
+  /**
+   * BUG-032 (layer 3): by id AND the caller's verified organisation; another organisation's role is a 404. No organisation:
+   * a 404 before any role statement runs (in practice such an actor is refused earlier by the ROLE_VIEW / ROLE_MANAGE check).
+   */
+  private async loadRoleTx(manager: EntityManager, ctx: AuthContext, id: string, lock = false): Promise<Role> {
+    const organisationId = ctx.organisationId;
+    if (!UUID.test(id) || !organisationId) throw new NotFoundException('Role not found.');
+    const role = await manager.findOne(Role, { where: { id, organisationId }, ...(lock ? { lock: { mode: 'pessimistic_write' as const } } : {}) });
     if (!role) throw new NotFoundException('Role not found.');
     return role;
   }
@@ -424,21 +435,25 @@ export class RoleService {
     };
   }
 
-  /** Holder counts limited to active members of the caller's workspace (membership RLS: owner sees all, others themselves). */
+  /**
+   * Holder counts limited to active members of the caller's workspace (membership RLS: owner sees all, others themselves).
+   * BUG-032 (layer 3): both tables are filtered on the caller's verified organisation in the statement itself.
+   */
   private async memberCountsTx(manager: EntityManager, ctx: AuthContext): Promise<Map<string, number>> {
-    if (!ctx.workspaceId) return new Map();
+    if (!ctx.workspaceId || !ctx.organisationId) return new Map();
     const rows = await manager.query<Array<{ role_id: string; count: string }>>(
       `SELECT ur.role_id, count(DISTINCT ur.user_id)::text AS count
          FROM core.user_role ur
-         JOIN core.workspace_membership m ON m.user_id = ur.user_id AND m.workspace_id = $1 AND m.status = 'active'
+         JOIN core.workspace_membership m ON m.user_id = ur.user_id AND m.workspace_id = $1 AND m.status = 'active' AND m.organisation_id = $2
+        WHERE ur.organisation_id = $2
         GROUP BY ur.role_id`,
-      [ctx.workspaceId],
+      [ctx.workspaceId, ctx.organisationId],
     );
     return new Map(rows.map((r) => [r.role_id, Number(r.count)]));
   }
 
   private async definitionTx(manager: EntityManager, ctx: AuthContext, id: string): Promise<RoleDefinition> {
-    const role = await this.loadRoleTx(manager, id);
+    const role = await this.loadRoleTx(manager, ctx, id);
     const permissionKeys = await this.memberRolePolicy.permissionKeysTx(manager, role.id);
     const objectRows = await manager.query<Array<{ object_key: MemberObjectKey; can_read: boolean | null; record_filter: unknown }>>(
       `SELECT object_key, can_read, record_filter FROM core.role_object_permission WHERE role_id = $1 ORDER BY object_key`,
@@ -471,18 +486,20 @@ export class RoleService {
   }
 
   private async detailTx(manager: EntityManager, ctx: AuthContext, id: string): Promise<RoleDetail> {
-    const role = await this.loadRoleTx(manager, id);
-    const members: RoleMember[] = ctx.workspaceId
+    const role = await this.loadRoleTx(manager, ctx, id);
+    // BUG-032 (layer 3): holders of this role in the caller's verified organisation only (the user row is tied to the
+    // user_role row's organisation by user_role_user_org_fkey).
+    const members: RoleMember[] = ctx.workspaceId && ctx.organisationId
       ? (
           await manager.query<Array<{ user_id: string; first_name: string; last_name: string; email: string }>>(
             `SELECT u.id AS user_id, u.first_name, u.last_name, u.email::text AS email
                FROM core.user_role ur
-               JOIN core.workspace_membership m ON m.user_id = ur.user_id AND m.workspace_id = $2 AND m.status = 'active'
+               JOIN core.workspace_membership m ON m.user_id = ur.user_id AND m.workspace_id = $2 AND m.status = 'active' AND m.organisation_id = $3
                JOIN core."user" u ON u.id = ur.user_id
-              WHERE ur.role_id = $1
+              WHERE ur.role_id = $1 AND ur.organisation_id = $3
               ORDER BY u.first_name, u.last_name
               LIMIT 200`,
-            [id, ctx.workspaceId],
+            [id, ctx.workspaceId, ctx.organisationId],
           )
         ).map((m) => ({ userId: m.user_id, firstName: m.first_name, lastName: m.last_name, email: m.email }))
       : [];
