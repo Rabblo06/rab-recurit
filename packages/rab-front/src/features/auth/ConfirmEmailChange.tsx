@@ -33,6 +33,8 @@ export default function ConfirmEmailChange() {
       await api.post('/email-change/confirm', { token });
       setDone(true);
     } catch (err: any) {
+      // Owner H123: a 403 STEP_UP_MFA_ENROLMENT_REQUIRED (the organisation requires two-factor and the person hasn't set
+      // it up) shows the server's own message, like every other refusal here.
       const fallback = 'This confirmation link is invalid or has expired.';
       setError(getApiErrorMessage(err, { fallback, messages: { unauthorized: fallback, not_found: fallback } }));
     } finally {

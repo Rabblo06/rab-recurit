@@ -95,6 +95,7 @@ describe('EmailChangeSection — a person changes their own email (owner H103, l
     ['IMPERSONATING', COPY.impersonating],
     ['MULTIPLE_WORKSPACES', COPY.multipleWorkspaces],
     ['PLATFORM_ADMIN', COPY.platformAdmin],
+    ['TWO_FACTOR_ENROLMENT_REQUIRED', COPY.enrolFirst],
     [null, COPY.notAllowed],
   ] as const)(
     'blocked (%s): says why and offers no change',
@@ -277,6 +278,11 @@ describe('EmailChangeSection — a person changes their own email (owner H103, l
       'EMAIL_CHANGE_MULTIPLE_WORKSPACES',
       refusal(409, { code: 'EMAIL_CHANGE_MULTIPLE_WORKSPACES' }),
       COPY.multipleWorkspaces,
+    ],
+    [
+      'STEP_UP_MFA_ENROLMENT_REQUIRED (organisation requires two-factor, not set up yet; owner H123)',
+      refusal(403, { code: 'STEP_UP_MFA_ENROLMENT_REQUIRED' }),
+      COPY.enrolFirst,
     ],
     [
       'STEP_UP_REQUIRED (older server)',

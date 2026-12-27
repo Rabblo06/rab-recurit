@@ -32,6 +32,16 @@ it('shows the server refusal for an invalid or expired link', async () => {
   expect(await screen.findByRole('alert')).toHaveTextContent('invalid or has expired');
 });
 
+it('owner H123: while the organisation requires two-factor and the person has not set it up, the server refusal is shown and nothing is confirmed', async () => {
+  const message = 'Your organisation requires two-factor authentication. Set it up, then open this link again.';
+  post.mockRejectedValue({ response: { status: 403, data: { statusCode: 403, code: 'STEP_UP_MFA_ENROLMENT_REQUIRED', message } } });
+  mount('?token=' + 'e'.repeat(64));
+  fireEvent.click(screen.getByRole('button', { name: 'Confirm this email' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent(message);
+  expect(screen.queryByRole('heading', { name: 'Email confirmed' })).toBeNull();
+  expect(post).toHaveBeenCalledTimes(1);
+});
+
 it('explains an incomplete link without calling the server', () => {
   mount('');
   expect(screen.getByRole('heading', { name: 'This link is incomplete' })).toBeInTheDocument();

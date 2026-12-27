@@ -12,6 +12,10 @@ import type { CurrentProfile } from '../../../shared/hooks/useCurrentProfile';
  *   `emailChangeBlockedReason`. Absent (an older server) → read-only.
  * - A fresh authenticator code is asked for only if the person's own two-factor is on (their `GET /auth/mfa`); no
  *   password. A 403 `STEP_UP_MFA_REQUIRED` (status stale) reveals the code field.
+ * - Owner H123 (27 Dec 22:40): while the organisation's "Require two-factor" switch is on and the person hasn't set
+ *   two-factor up, the server refuses until they enrol: `GET /profile` says `TWO_FACTOR_ENROLMENT_REQUIRED`, and the
+ *   request (if the profile was stale) answers 403 `STEP_UP_MFA_ENROLMENT_REQUIRED`. Both show the same set-up-first
+ *   line. The server decides; this screen only says why.
  * - Nothing changes yet: the server mails a link to the new address (valid 1 hour) and the email changes only when the
  *   link is opened (ConfirmEmailChange). Until then this section says "check your new inbox" and offers a resend after
  *   the server's cool-down. The countdown is display only; the server enforces it.
@@ -58,6 +62,8 @@ export const COPY = {
     'That email change has ended. Choose “Change email” to start again.',
   failed: 'Could not start the email change. Please try again.',
   resendFailed: 'Could not send a new link. Please try again.',
+  enrolFirst:
+    'Your organisation requires two-factor authentication. Set it up in Settings → Security, then change your email.',
 } as const;
 
 type FieldError = { field: 'email' | 'code' | 'form'; message: string };
@@ -72,6 +78,7 @@ function blockedMessage(
   if (reason === 'IMPERSONATING') return COPY.impersonating;
   if (reason === 'MULTIPLE_WORKSPACES') return COPY.multipleWorkspaces;
   if (reason === 'PLATFORM_ADMIN') return COPY.platformAdmin;
+  if (reason === 'TWO_FACTOR_ENROLMENT_REQUIRED') return COPY.enrolFirst;
   return COPY.notAllowed;
 }
 
@@ -203,6 +210,10 @@ export default function EmailChangeSection({
       if (refusal === 'STEP_UP_MFA_REQUIRED') {
         setCodeForced(true);
         setError({ field: 'code', message: COPY.codeNeeded });
+      } else if (refusal === 'STEP_UP_MFA_ENROLMENT_REQUIRED') {
+        setEditing(false);
+        setError({ field: 'form', message: COPY.enrolFirst });
+        void qc.invalidateQueries({ queryKey: ['profile'] });
       } else if (refusal === 'STEP_UP_MFA_INVALID') {
         setError({ field: 'code', message: COPY.codeInvalid });
       } else if (refusal === 'STEP_UP_REQUIRED') {
