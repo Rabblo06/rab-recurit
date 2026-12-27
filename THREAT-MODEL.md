@@ -16217,6 +16217,85 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **SQL:** none. **Server:** no change.
 - **Tests:** `cache-policy.spec.tsx` (also: unclassified keys fail closed; key-factory keys swept; widened sensitive-segment sweep), `normalized-cache.spec.tsx`, `focus-marking.spec.tsx`, `features/venues/CreateVenueDrawer.spec.tsx` (edit updates every cached list without a refetch), `RoleEditor.spec.tsx` (a cached definition with a since-removed permission is never shown, editable or saved), `PayrollRunsView.spec.tsx` (a cached payroll.approve never shows Finalise), `AiAgentsU6.spec.tsx` (the agent role saves from the fresh flags), `ShiftApprovalDrawer.spec.tsx` (a cached pay rate never shows beside Approve).
 
+## 2026-12-26 — Web: turning off your own two-factor signs you out on all devices; never while the organisation requires it (owner rules 26 Dec 21:00, R.1; branch tw-fe/h67-turn-off-web; client only, no SQL)
+
+- **Surface:** `packages/rab-front/src/features/auth/mfa/mfaApi.ts` (`disableTwoFactor` returns the server's
+  `signedOut`), `features/settings/security/two-factor/TurnOffDialog.tsx` (the warning, then sign-out) and
+  `TwoFactorCard.tsx` (no "Turn off" while the "Require two-factor" switch is on, and the card says why). The server side
+  (refuse while the switch is on; otherwise revoke every session, this one included, and answer 200
+  `{ signedOut: true }`) is tw-be's; this entry covers the screens only. It replaces this branch's earlier H67 (2a)
+  design (turning it off allowed under the switch), which the owner withdrew at 21:00.
+- **Twenty reference:** `twenty-front/src/modules/settings/two-factor-authentication/components/DeleteTwoFactorAuthenticationMethod.tsx:76-77`,
+  `:103-110` (warning copy). Crewflow is stricter on both points (owner rule): Twenty lets a member delete the method
+  under enforcement and does not end other sessions; Crewflow refuses under the switch and the server ends every session.
+- **Actor → action → consequence considered:**
+  - *A member turns two-factor off to dodge the organisation's rule:* the card offers no "Turn off" ("Your organisation
+    requires it for your account, so it can’t be turned off."), and the server refuses anyway (403
+    `MFA_REQUIRED_BY_ORGANISATION`, or `MFA_REQUIRED_BY_POLICY` from an older server, shown inside the dialog of a page whose status was stale; nothing changes, no sign-out).
+  - *Someone at an unlocked, signed-in browser turns it off:* the same proof as before (password and/or a current code or
+    recovery code), the dialog says "You’ll be signed out on all devices." before the request, and the result is a
+    sign-out everywhere, not continued access.
+  - *A stale page status or a malformed body:* only a literal `signedOut: true` leaves the app; a 204 (an older server)
+    keeps the session. A revoked session the client failed to notice still gets 401 on its next request (the existing
+    `clearSessionAndRedirect` path).
+- **Fail closed:** on `signedOut: true` the page does not re-read its status (that would only 401); it marks the session
+  unauthenticated and goes to `/login` at once, without calling `/logout` (the same 200 already cleared the auth cookies).
+  Errors (wrong code, wrong password, rate limit, the policy refusal) never sign out.
+- **Tests:** `mfaApi.spec.ts` (204 and no body → not signed out; 200 `{ signedOut: true }` → signed out; `"true"`, 1,
+  false, null → not signed out; the policy refusal rejects with its own copy). `SecurityPage.spec.tsx` (the enforced card
+  has no "Turn off" and says why; the warning before any request; `signedOut: true` → `clearSessionAndRedirect` once, no
+  status re-read, no success toast; a 204 keeps the session; a stale page's policy refusal is shown in the dialog and
+  never signs out; a wrong code never signs out).
+
+### Admin sign-in like Twenty, PR 4a: the `mfa-enrol` capability gate at sign-in (2026-12-26, lane tw-be)
+
+- **What changed.** A sign-in on a mobile transport (`X-Client-Platform: mobile`, or any application target other than
+  `manager_web`) whose second-factor requirement is `enroll` now needs the `mfa-enrol` token in `X-Client-Capabilities`,
+  exactly as `verify` already needed `mfa-verify` (account security step 1, P3). Without it the answer is
+  409 `CLIENT_UPDATE_REQUIRED` ("Your account needs two-factor set up, and this version of the app can't do that. Update
+  Crewflow, or set up two-factor in the web console first and then sign in here."). The wording is the same for everyone,
+  and it keeps the existing remedy: set it up on the web, then sign in on the phone with `verify`. No challenge, session, `login_history` success row or token is created, and the refusal is audited
+  as `MFA_CLIENT_UPDATE_REQUIRED` with `requirement: 'enroll'` and `requiredCapability: 'mfa-enrol'`. Web is unchanged:
+  the header is never read there. API contract §7 C7 in `ADMIN-SIGNIN-LIKE-TWENTY.md`.
+- **Why.** Before this, an old phone build was sent an enrol challenge it had no screen for. It could not finish it,
+  and fell back to its own message ("set it up in the web console first, then sign in", `packages/rab-mobile/lib/core/auth/auth_provider.dart:294-327`).
+  That old answer was a working remedy, not a dead end, which is why the new message keeps it. This change makes the
+  server say so explicitly, and only builds that really have a set-up screen get an enrol challenge. Once the per-organisation
+  "Require two-factor" switch (PR 4) exists, `enroll` becomes reachable for managers signing in on the phones.
+- **Security effect: none weakened.** The header can only turn a challenge into a refusal, never a challenge into a
+  session: the check runs only when a factor is already required, and both of its outcomes issue nothing. A client that
+  declares `mfa-enrol` without having been updated can only finish by really enrolling a factor (the challenge accepts
+  nothing else), which is safe; at worst it gets a challenge it cannot finish. The two tokens are not interchangeable: `mfa-verify` alone
+  never satisfies `enroll`, and `mfa-enrol` alone never satisfies `verify`. A malformed or oversized header gives no
+  capabilities (fail closed, `parseClientCapabilities`).
+- **Twenty.** No equivalent: Twenty has no mobile app. Its sign-in answers `TWO_FACTOR_AUTHENTICATION_PROVISION_REQUIRED`
+  to every client (`two-factor-authentication.service.ts:86-108`).
+- **Google sign-in.** Crewflow's Google flow is a browser redirect (`OAuthSignInFlowService`), so it always reaches
+  `completeLogin` as a web sign-in and the gate never applies. The tests pin that: the header changes nothing there.
+- **Rollout order (lead decision, 26 Dec).** No shipped client sends `mfa-enrol` yet. This PR merges only after
+  #501 and #505 (the web and phone builds that send it), and enforcement for phone users stays off until those builds
+  ship.
+- **Production effect depends on the environment.** Where every `AUTH_MFA_ENFORCE_*` flag is off and
+  `AUTH_MFA_MOBILE_POLICY=exempt`, `enroll` is unreachable on a phone and nothing changes. The production compose file,
+  however, defaults `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true`, so there a platform admin with no factor who signs in on a
+  mobile target now gets this 409. Before, they could not sign in either: they were sent an enrol challenge their build
+  could not finish. Same outcome (no session); only the answer is clearer.
+- **Five layers.** A pre-session control enforced in the service (`AuthService.completeLogin`, the one convergence point
+  every provider and transport reaches). No tenant data is read beyond the existing requirement lookup, and no SQL changed.
+- **SQL:** none.
+- **Tests:**
+  - `constants/client-capabilities.spec.ts`: the requirement-to-token mapping and the refusal matrix (transport, header
+    and requirement).
+  - `services/auth-mfa-enrol-capability.spec.ts`: real `AuthService` with faked I/O. It covers password sign-in on mobile
+    with `mfa-enrol` present, missing, empty, `mfa-verify` only and a look-alike token; a mobile target without the
+    mobile header; web with any header; the `verify` case with `mfa-enrol` only; requirement `none` with no header; and
+    Google with the token present, missing and `mfa-verify` only. Each refusal asserts no challenge, session or success
+    row, no limiter refund (`recordSuccess` never called), plus exactly one audit row.
+  - `login-second-factor-gate.integration.spec.ts`: the same cases over real HTTP and PostgreSQL, with no session,
+    success row or cookie, and one audit row.
+  - `lane-d-mobile-mfa.integration.spec.ts`: an enforced manager's mobile enrol challenge now needs the token, and a
+    build without it gets `CLIENT_UPDATE_REQUIRED` and no session.
+
 ## 2026-12-27 — H87: custom role create / update / delete no longer ask for a step-up (lane h87, PR h87-4; owner decision H87, 26 Dec 22:38; no SQL)
 
 - **Surface:** `packages/rab-server/src/modules/identity/services/role.service.ts`: `create`, `update` and `delete` no longer call `StepUpReauthService.assertRecentStepUp` (`role.create`, `role.update`, `role.delete`); the service no longer injects `StepUpReauthService`.
