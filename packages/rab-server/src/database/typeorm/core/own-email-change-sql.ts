@@ -65,21 +65,16 @@ export function organisationSelfEmailChangeRolesProblems(row: OrganisationSelfEm
 export const ORGANISATION_SELF_EMAIL_CHANGE_ROLES_DOWN_REFUSAL =
   "refusing down(): dropping core.organisation.self_email_change_roles would delete organisations' own-email settings. Nothing was changed.";
 
-// ── Runtime (TW-12 R1–R4), always inside the caller's own tenant context ─────────────────────────────────────────────
+// ── Runtime (TW-12 addendum 1: R1, R3, R4, R5 here), always inside the caller's own tenant context ─────────────────────────────────────────────
 /** R1: the bound organisation's setting (organisation_self policy: only the caller's own organisation is visible). */
 export const SELF_EMAIL_CHANGE_ROLES_READ_SQL = 'SELECT self_email_change_roles FROM core.organisation WHERE id = core.current_org()';
-/** R2: owner 04:30 / Twenty countUserWorkspaces > 1 (workspace_membership is FORCE; the member sees their own rows). */
+/** R3: owner 04:30 / Twenty countUserWorkspaces > 1 (workspace_membership is FORCE; the member sees their own rows). */
 export const OWN_WORKSPACE_MEMBERSHIP_COUNT_SQL = 'SELECT count(*)::int AS n FROM core.workspace_membership WHERE user_id = $1';
-/** R3: one open request per user — supersede the older one, then insert (1 hour, like Twenty EMAIL_VERIFICATION_TOKEN_EXPIRES_IN). */
-export const OWN_EMAIL_CHANGE_SUPERSEDE_SQL = `UPDATE core.email_change_request SET cancelled_at = now(), cancel_reason = 'superseded'
- WHERE user_id = $1 AND confirmed_at IS NULL AND cancelled_at IS NULL`;
-export const OWN_EMAIL_CHANGE_INSERT_SQL = `INSERT INTO core.email_change_request (organisation_id, user_id, new_email, token_hash, requested_by, expires_at)
-VALUES ($1, $2, $3, $4, $2, now() + interval '1 hour')
-RETURNING expires_at`;
+// R2 (supersede + insert) and R10 (resend) write core.email_change_request, so they live in its owning service,
+// EmailChangeService (openOwnRequestTx / refreshOwnRequestTx), per tools/check-protected-table-writes.cjs.
+/** R5: the caller's kind for the setting: a live (not archived) Manager profile in the bound organisation means `manager`. */
+export const OWN_EMAIL_CHANGE_CALLER_IS_MANAGER_SQL =
+  'SELECT 1 FROM core.manager_profile WHERE user_id = $1 AND organisation_id = $2 AND archived_at IS NULL';
 /** R4: the caller's own open request (GET /profile, resend). */
 export const OWN_EMAIL_CHANGE_PENDING_SQL = `SELECT id, new_email, expires_at FROM core.email_change_request
  WHERE user_id = $1 AND confirmed_at IS NULL AND cancelled_at IS NULL AND expires_at > now()`;
-/** Resend: a fresh token on the same open request, for one more hour (the old link stops working). */
-export const OWN_EMAIL_CHANGE_RESEND_SQL = `UPDATE core.email_change_request SET token_hash = $2, expires_at = now() + interval '1 hour'
- WHERE id = $1 AND user_id = $3 AND confirmed_at IS NULL AND cancelled_at IS NULL AND expires_at > now()
-RETURNING new_email, expires_at`;

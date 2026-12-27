@@ -1,0 +1,394 @@
+import 'reflect-metadata';
+import { INestApplication } from '@nestjs/common';
+import { Test } from '@nestjs/testing';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import request from 'supertest';
+import { DataSource } from 'typeorm';
+
+import { AppModule } from '../../app.module';
+import { AuthCacheRedisClientProvider } from '../../engine/core-modules/auth/services/auth-cache-redis-client.provider';
+import { PasswordHashingService } from '../../engine/core-modules/auth/services/password-hashing.service';
+import { AuthContext } from '../../engine/core-modules/tenant/auth-context.interface';
+import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
+import { OWN_EMAIL_CHANGE_DAILY_LIMIT, OwnEmailChangeService } from '../../modules/identity/services/own-email-change.service';
+import { createAdminDataSource } from './helpers/admin-datasource';
+import { codeAt, earlyInStep, secretFromOtpauth } from './helpers/mfa-test-kit';
+import { insertMembership, TestIdentity, TestIdentityFactory } from './helpers/test-identities';
+import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
+import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
+
+/**
+ * Owner H103 / §R.7 (27 Dec 2026 04:15 and 04:30), like Twenty: a signed-in user changes THEIR OWN sign-in email.
+ * Twenty: user.resolver.ts:785 updateUserEmail (editableProfileFields :790, step-up if enabled :799-806),
+ * user.service.ts:662 updateUserEmail (different, single workspace, not in use) and :624 updateEmailFromVerificationToken.
+ *  - POST /rest/v1/profile/email {newEmail, code?} → 202; nothing changes until the 1-hour link is used.
+ *  - The organisation setting `self_email_change_roles` (default managers only) decides who may.
+ *  - Two-factor on: a fresh current code (missing / wrong / replayed → 403). Two-factor off: no code and no password.
+ *  - The same answer (409 EMAIL_UNAVAILABLE) for "the same as now", "in use here" and "in use in another organisation".
+ *  - Refused while impersonating, for a platform administrator, and for a member of more than one workspace.
+ *  - 1 minute between sends, 5 a day per user and per recipient; a new request supersedes the open one.
+ *  - Audited, and the old address gets a notice when it is requested and when it changes.
+ * Real PostgreSQL with RLS, real Redis, real HTTP.
+ */
+const RUN = integrationTestDatabaseReady();
+const describeIfDb = RUN ? describe : describe.skip;
+const ORIGIN = 'http://localhost:5173';
+const VERIFY_SUBJECT = 'Confirm your new Crewflow sign-in email';
+const REQUESTED_SUBJECT = 'A change to your Crewflow sign-in email was requested';
+const CHANGED_SUBJECT = 'Your Crewflow sign-in email was changed';
+
+describeIfDb('H103: change your own email, like Twenty (integration)', () => {
+  jest.setTimeout(300_000);
+
+  let app: INestApplication;
+  let owner: DataSource;
+  let appDataSource: DataSource;
+  let factory: TestIdentityFactory;
+  let redis: AuthCacheRedisClientProvider;
+  let service: OwnEmailChangeService;
+
+  const http = () => request(app.getHttpServer());
+  const bearer = (token: string) => ({ Authorization: `Bearer ${token}` });
+  const sha256 = (v: string) => createHash('sha256').update(v).digest('hex');
+  const freshEmail = (label: string) => `${label}-${randomUUID().slice(0, 8)}@example.test`;
+  const changeEmail = (token: string, body: Record<string, unknown>) => http().post('/rest/v1/profile/email').set(bearer(token)).send(body);
+  const resend = (token: string) => http().post('/rest/v1/profile/email/resend').set(bearer(token)).send({});
+  const profile = (token: string) => http().get('/rest/v1/profile').set(bearer(token));
+  const confirm = (token: string) => http().post('/rest/v1/email-change/confirm').send({ token });
+
+  const userRow = async (userId: string) =>
+    (await owner.query(`SELECT email, security_version::int AS v FROM core."user" WHERE id = $1`, [userId]))[0] as { email: string; v: number };
+  const openRequests = async (userId: string) =>
+    (await owner.query(
+      `SELECT id, new_email, token_hash, created_at, expires_at FROM core.email_change_request
+        WHERE user_id = $1 AND confirmed_at IS NULL AND cancelled_at IS NULL ORDER BY created_at`,
+      [userId],
+    )) as Array<{ id: string; new_email: string; token_hash: string; created_at: Date; expires_at: Date }>;
+  const allRequests = async (userId: string) =>
+    (await owner.query(`SELECT count(*)::int AS n FROM core.email_change_request WHERE user_id = $1`, [userId]))[0].n as number;
+  const outboxTo = async (recipient: string, subject: string) =>
+    (await owner.query(`SELECT count(*)::int AS n FROM core.email_outbox WHERE recipient_email = $1 AND rendered_subject = $2`, [recipient, subject]))[0].n as number;
+  const audits = async (userId: string, action: string) =>
+    (await owner.query(`SELECT metadata FROM core.audit_log WHERE target_user_id = $1 AND action = $2 ORDER BY created_at`, [userId, action])) as Array<{
+      metadata: Record<string, unknown>;
+    }>;
+  /** Replaces the open request's token with one the test knows (only the SHA-256 is stored; the real one is only in the email). */
+  const knownToken = async (userId: string): Promise<string> => {
+    const token = randomBytes(32).toString('hex');
+    if ((await openRequests(userId)).length !== 1) throw new Error('knownToken: expected exactly one open request');
+    await owner.query(
+      `UPDATE core.email_change_request SET token_hash = $2 WHERE user_id = $1 AND confirmed_at IS NULL AND cancelled_at IS NULL`,
+      [userId, sha256(token)],
+    );
+    return token;
+  };
+  const setRoles = (organisationId: string, roles: string[]) =>
+    owner.query(`UPDATE core.organisation SET self_email_change_roles = $2::text[] WHERE id = $1`, [organisationId, roles]);
+  const redisKey = (kind: string, value: string) => `crewflow:test:login-rate:own-email-${kind}:${sha256(value)}`;
+  const clearCooldown = (userId: string) => redis.client.del(redisKey('cooldown', userId));
+
+  async function seededOrg(label: string, managers = 1, opts: { firstIsPlatformAdmin?: boolean } = {}) {
+    const seeded = await factory.createOrganisationWithManagers(managers, { permissions: 'production', workspace: true, label, ...opts });
+    return { organisationId: seeded.organisation.id, organisation: seeded.organisation, managers: seeded.managers as TestIdentity[] };
+  }
+
+  async function webToken(who: TestIdentity): Promise<string> {
+    const res = await http().post('/rest/v1/auth/login').set('Origin', ORIGIN).send({ email: who.email, password: who.password });
+    if (res.status !== 200) throw new Error(`setup login returned ${res.status} ${JSON.stringify(res.body)}`);
+    return res.body.accessToken as string;
+  }
+
+  /** Enrols with the code of step -1, then signs in again through the challenge with a backup code (step 0 stays unused). */
+  async function enrolledSession(who: TestIdentity): Promise<{ token: string; secret: Buffer }> {
+    const first = await webToken(who);
+    const started = await http().post('/rest/v1/auth/mfa/enrolment').set(bearer(first)).send({ currentPassword: who.password });
+    expect(started.status).toBe(200);
+    const secret = secretFromOtpauth(started.body.otpauthUri);
+    const confirmed = await http().post('/rest/v1/auth/mfa/enrolment/confirm').set(bearer(first)).send({ code: codeAt(secret, -1) });
+    expect(confirmed.status).toBe(200);
+    const challenged = await http().post('/rest/v1/auth/login').set('Origin', ORIGIN).send({ email: who.email, password: who.password });
+    expect(challenged.status).toBe(409);
+    const verified = await http()
+      .post('/rest/v1/auth/mfa/challenge/verify')
+      .set('Origin', ORIGIN)
+      .send({ challengeToken: challenged.body.challengeToken, code: (confirmed.body.recoveryCodes as string[])[0] });
+    expect(verified.status).toBe(200);
+    return { token: verified.body.accessToken as string, secret };
+  }
+
+  beforeAll(async () => {
+    const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
+    app = applyGlobalValidationPipe(moduleRef.createNestApplication());
+    await app.init();
+    owner = createAdminDataSource();
+    await owner.initialize();
+    appDataSource = moduleRef.get(DataSource);
+    redis = moduleRef.get(AuthCacheRedisClientProvider);
+    service = moduleRef.get(OwnEmailChangeService);
+    factory = new TestIdentityFactory({
+      app,
+      dataSource: appDataSource,
+      adminDataSource: owner,
+      tenantContext: moduleRef.get(TenantContextService),
+      passwordHashing: moduleRef.get(PasswordHashingService),
+    });
+  });
+
+  afterAll(async () => {
+    await owner?.destroy();
+    await app?.close();
+  });
+
+  // ------------------------------------------------------------------------------------------------ the whole journey
+
+  it('a manager with two-factor off: no code and no password; a 1-hour link; nothing changes until it is used; audited; the old address is told twice', async () => {
+    const { managers } = await seededOrg('own1');
+    const me = managers[0]!;
+    const token = await webToken(me);
+    const before = await userRow(me.userId);
+    const target = freshEmail('own1-new');
+
+    const view = await profile(token);
+    expect(view.status).toBe(200);
+    expect(view.body).toMatchObject({ canChangeEmail: true, emailChangeBlockedReason: null, pendingEmailChange: null });
+
+    const res = await changeEmail(token, { newEmail: `  ${target.toUpperCase()} ` });
+    expect(res.status).toBe(202);
+    expect(res.body).toMatchObject({ pendingEmail: target, resendAvailableAt: expect.any(String), expiresAt: expect.any(String) });
+
+    // Nothing changed yet; one open request for exactly 1 hour; the verification went to the NEW address only.
+    expect(await userRow(me.userId)).toEqual(before);
+    const [open] = await openRequests(me.userId);
+    expect(open!.new_email).toBe(target);
+    expect(new Date(open!.expires_at).getTime() - new Date(open!.created_at).getTime()).toBeGreaterThan(59 * 60_000);
+    expect(new Date(open!.expires_at).getTime() - new Date(open!.created_at).getTime()).toBeLessThanOrEqual(60 * 60_000 + 5_000);
+    expect(await outboxTo(target, VERIFY_SUBJECT)).toBe(1);
+    expect(await outboxTo(before.email, VERIFY_SUBJECT)).toBe(0);
+    expect(await outboxTo(before.email, REQUESTED_SUBJECT)).toBe(1);
+    const [requested] = await audits(me.userId, 'user.email_change_requested');
+    expect(requested!.metadata).toMatchObject({ from: before.email, to: target, self: true });
+
+    const pending = await profile(token);
+    expect(pending.body.pendingEmailChange).toMatchObject({ email: target, expiresAt: expect.any(String), resendAvailableAt: expect.any(String) });
+
+    // The link: the email changes now, every session ends, and the old address is told.
+    const done = await confirm(await knownToken(me.userId));
+    expect(done.status).toBe(200);
+    const after = await userRow(me.userId);
+    expect(after.email).toBe(target);
+    expect(after.v).toBe(before.v + 1);
+    expect((await profile(token)).status).toBe(401);
+    expect(await audits(me.userId, 'user.email_change_confirmed')).toHaveLength(1);
+    expect(await outboxTo(before.email, CHANGED_SUBJECT)).toBe(1);
+    expect((await http().post('/rest/v1/auth/login').set('Origin', ORIGIN).send({ email: target, password: me.password })).status).toBe(200);
+  });
+
+  // ------------------------------------------------------------------------------------------- the organisation setting
+
+  it('ABUSE: staff may not by default; the organisation can allow staff, and can stop managers; every refusal writes nothing', async () => {
+    const { organisationId, organisation, managers } = await seededOrg('own2');
+    const manager = managers[0]!;
+    const staff = await factory.createStaff(organisation, { owner: manager, label: 'own2s' });
+    const staffToken = await factory.login(staff);
+    const managerToken = await webToken(manager);
+
+    const view = await profile(staffToken);
+    expect(view.body).toMatchObject({ canChangeEmail: false, emailChangeBlockedReason: 'ORGANISATION_SETTING' });
+    const target = freshEmail('own2-staff');
+    const refused = await changeEmail(staffToken, { newEmail: target });
+    expect(refused.status).toBe(403);
+    expect(refused.body).toMatchObject({ code: 'EMAIL_CHANGE_NOT_ALLOWED', reason: 'ORGANISATION_SETTING' });
+    expect(await allRequests(staff.userId)).toBe(0);
+    expect(await outboxTo(target, VERIFY_SUBJECT)).toBe(0);
+    expect(await audits(staff.userId, 'user.email_change_requested')).toHaveLength(0);
+
+    await setRoles(organisationId, ['manager', 'staff']);
+    expect((await profile(staffToken)).body).toMatchObject({ canChangeEmail: true, emailChangeBlockedReason: null });
+    expect((await changeEmail(staffToken, { newEmail: target })).status).toBe(202);
+
+    await setRoles(organisationId, []);
+    const managerRefused = await changeEmail(managerToken, { newEmail: freshEmail('own2-mgr') });
+    expect(managerRefused.status).toBe(403);
+    expect(managerRefused.body).toMatchObject({ code: 'EMAIL_CHANGE_NOT_ALLOWED', reason: 'ORGANISATION_SETTING' });
+    expect(await allRequests(manager.userId)).toBe(0);
+    // An open request does not survive a switch-off for resend either.
+    await clearCooldown(staff.userId);
+    expect((await resend(staffToken)).status).toBe(403);
+  });
+
+  it('ABUSE: with no tenant context bound, the runtime role reads no organisation setting at all (fail closed)', async () => {
+    const rows = await appDataSource.query(`SELECT self_email_change_roles FROM core.organisation`);
+    expect(rows).toEqual([]);
+  });
+
+  // ----------------------------------------------------------------------------------------------------- two-factor on
+
+  it('ABUSE: two-factor on: a missing, wrong or replayed code is 403 and writes nothing; a fresh current code is accepted', async () => {
+    const { managers } = await seededOrg('own3');
+    const me = managers[0]!;
+    const { token, secret } = await enrolledSession(me);
+
+    const missing = await changeEmail(token, { newEmail: freshEmail('own3-a') });
+    expect(missing.status).toBe(403);
+    expect(missing.body.code).toBe('STEP_UP_MFA_REQUIRED');
+    const wrong = await changeEmail(token, { newEmail: freshEmail('own3-b'), code: codeAt(secret, 0) === '000000' ? '111111' : '000000' });
+    expect(wrong.status).toBe(403);
+    expect(wrong.body.code).toBe('STEP_UP_MFA_INVALID');
+    expect(await allRequests(me.userId)).toBe(0);
+
+    await earlyInStep(10);
+    const code = codeAt(secret, 0);
+    expect((await changeEmail(token, { newEmail: freshEmail('own3-c'), code })).status).toBe(202);
+    const replayed = await changeEmail(token, { newEmail: freshEmail('own3-d'), code });
+    expect(replayed.status).toBe(403);
+    expect(replayed.body.code).toBe('STEP_UP_MFA_INVALID');
+    expect(await allRequests(me.userId)).toBe(1);
+  });
+
+  it('ABUSE: the body cannot carry anything else (organisationId, userId, a password): 400, nothing written', async () => {
+    const { organisationId, managers } = await seededOrg('own4');
+    const me = managers[0]!;
+    const token = await webToken(me);
+    for (const extra of [{ organisationId }, { userId: randomUUID() }, { currentPassword: me.password }]) {
+      expect((await changeEmail(token, { newEmail: freshEmail('own4'), ...extra })).status).toBe(400);
+    }
+    expect((await changeEmail(token, { newEmail: 'not-an-email' })).status).toBe(400);
+    expect((await changeEmail(token, { newEmail: freshEmail('own4'), code: '12ab56' })).status).toBe(400);
+    expect(await allRequests(me.userId)).toBe(0);
+  });
+
+  // ---------------------------------------------------------------------------------------------- one uniform answer
+
+  it('ABUSE: "the same as now", "in use here" and "in use in another organisation" all give the same 409 and write nothing', async () => {
+    const { managers } = await seededOrg('own5', 2);
+    const [me, colleague] = managers as [TestIdentity, TestIdentity];
+    const elsewhere = (await seededOrg('own5x')).managers[0]!;
+    const token = await webToken(me);
+
+    const answers = [];
+    for (const newEmail of [me.email, me.email.toUpperCase(), colleague.email, elsewhere.email]) {
+      const res = await changeEmail(token, { newEmail });
+      answers.push({ status: res.status, body: res.body });
+    }
+    for (const a of answers) {
+      expect(a.status).toBe(409);
+      expect(a.body.code).toBe('EMAIL_UNAVAILABLE');
+    }
+    expect(new Set(answers.map((a) => JSON.stringify(a.body))).size).toBe(1);
+    expect(await allRequests(me.userId)).toBe(0);
+    expect(await audits(me.userId, 'user.email_change_requested')).toHaveLength(0);
+  });
+
+  // ------------------------------------------------------------------------------------------- who can never do it
+
+  it('ABUSE: a member of more than one workspace is refused with Twenty\'s message (owner 04:30)', async () => {
+    const { organisationId, managers } = await seededOrg('own6', 2);
+    const [me, other] = managers as [TestIdentity, TestIdentity];
+    await owner.transaction((m) => insertMembership(m, organisationId, me.userId, other.workspaceId!));
+    const token = await webToken(me);
+
+    expect((await profile(token)).body).toMatchObject({ canChangeEmail: false, emailChangeBlockedReason: 'MULTIPLE_WORKSPACES' });
+    const res = await changeEmail(token, { newEmail: freshEmail('own6') });
+    expect(res.status).toBe(409);
+    expect(res.body).toMatchObject({ code: 'EMAIL_CHANGE_MULTIPLE_WORKSPACES', message: 'Email can only be updated when you belong to a single workspace.' });
+    expect(await allRequests(me.userId)).toBe(0);
+  });
+
+  it('ABUSE: a platform administrator cannot change their own email here (owner Q1, the same rule as the confirm step)', async () => {
+    const { managers } = await seededOrg('own7');
+    const me = managers[0]!;
+    await factory.grantPlatformAdmin(me.userId);
+    const token = await factory.login(me);
+
+    expect((await profile(token)).body).toMatchObject({ canChangeEmail: false, emailChangeBlockedReason: 'PLATFORM_ADMIN' });
+    const res = await changeEmail(token, { newEmail: freshEmail('own7') });
+    expect(res.status).toBe(403);
+    expect(res.body).toMatchObject({ code: 'EMAIL_CHANGE_NOT_ALLOWED', reason: 'PLATFORM_ADMIN' });
+    expect(await allRequests(me.userId)).toBe(0);
+  });
+
+  it('ABUSE: while impersonating (Admin Inspect) it is refused at the route AND in the service (layer 2); nothing is written', async () => {
+    const { managers } = await seededOrg('own8', 2, { firstIsPlatformAdmin: true });
+    const [admin, target] = managers as [TestIdentity, TestIdentity];
+    const adminToken = await factory.login(admin);
+    const started = await http().post(`/rest/v1/admin/inspect/${target.userId}`).set(bearer(adminToken));
+    expect(started.status).toBe(201);
+    const sessionId = started.body.sessionId as string;
+
+    const view = await profile(adminToken).set('X-Inspect-Session-Id', sessionId);
+    expect(view.status).toBe(200);
+    expect(view.body).toMatchObject({ id: target.userId, canChangeEmail: false, emailChangeBlockedReason: 'IMPERSONATING', pendingEmailChange: null });
+    const viaRoute = await http().post('/rest/v1/profile/email').set(bearer(adminToken)).set('X-Inspect-Session-Id', sessionId).send({ newEmail: freshEmail('own8') });
+    expect(viaRoute.status).toBe(403);
+
+    // Layer 2: a job or another service calling the service directly with an inspecting context gets the same refusal.
+    const ctx = { ...(await factory.signedInContext(target)), inspectedBy: admin.userId } as unknown as AuthContext;
+    await expect(service.request(ctx, { newEmail: freshEmail('own8b') })).rejects.toMatchObject({ response: { code: 'IMPERSONATION_NOT_ALLOWED' } });
+    await expect(service.resend(ctx)).rejects.toMatchObject({ response: { code: 'IMPERSONATION_NOT_ALLOWED' } });
+    expect(await allRequests(target.userId)).toBe(0);
+  });
+
+  // ---------------------------------------------------------------------------------------------------------- limits
+
+  it('resend: 1 minute between sends; then a new link and the old one stops working; with nothing open it is 404', async () => {
+    const { managers } = await seededOrg('own9');
+    const me = managers[0]!;
+    const token = await webToken(me);
+
+    const nothingOpen = await resend(token);
+    expect(nothingOpen.status).toBe(404);
+    expect(nothingOpen.body.code).toBe('EMAIL_CHANGE_NOT_PENDING');
+    await clearCooldown(me.userId);
+    const target = freshEmail('own9');
+    const oldToken = await (async () => {
+      expect((await changeEmail(token, { newEmail: target })).status).toBe(202);
+      return knownToken(me.userId);
+    })();
+
+    const tooSoon = await resend(token);
+    expect(tooSoon.status).toBe(429);
+    expect(tooSoon.body).toMatchObject({ code: 'EMAIL_CHANGE_RESEND_TOO_SOON', retryAfter: expect.any(Number) });
+
+    await clearCooldown(me.userId);
+    const again = await resend(token);
+    expect(again.status).toBe(202);
+    expect(again.body).toMatchObject({ resendAvailableAt: expect.any(String) });
+    expect(await outboxTo(target, VERIFY_SUBJECT)).toBe(2);
+    const [open] = await openRequests(me.userId);
+    expect(open!.token_hash).not.toBe(sha256(oldToken));
+    expect((await confirm(oldToken)).status).toBe(400);
+    expect((await userRow(me.userId)).email).toBe(me.email);
+  });
+
+  it('a new request supersedes the open one: the first link stops working', async () => {
+    const { managers } = await seededOrg('own10');
+    const me = managers[0]!;
+    const token = await webToken(me);
+    expect((await changeEmail(token, { newEmail: freshEmail('own10a') })).status).toBe(202);
+    const first = await knownToken(me.userId);
+    const second = freshEmail('own10b');
+    expect((await changeEmail(token, { newEmail: second })).status).toBe(202);
+    const open = await openRequests(me.userId);
+    expect(open.map((r) => r.new_email)).toEqual([second]);
+    expect((await confirm(first)).status).toBe(400);
+    expect((await userRow(me.userId)).email).toBe(me.email);
+  });
+
+  it(`ABUSE: at most ${OWN_EMAIL_CHANGE_DAILY_LIMIT.capacity} sends a day per user; the next one is 429 and writes nothing`, async () => {
+    const { managers } = await seededOrg('own11');
+    const me = managers[0]!;
+    const token = await webToken(me);
+    try {
+      for (let i = 0; i < OWN_EMAIL_CHANGE_DAILY_LIMIT.capacity; i++) {
+        expect((await changeEmail(token, { newEmail: freshEmail(`own11-${i}`) })).status).toBe(202);
+      }
+      const beforeRows = await allRequests(me.userId);
+      const limited = await changeEmail(token, { newEmail: freshEmail('own11-x') });
+      expect(limited.status).toBe(429);
+      expect(limited.body).toMatchObject({ code: 'RATE_LIMITED', retryAfter: expect.any(Number) });
+      expect(await allRequests(me.userId)).toBe(beforeRows);
+    } finally {
+      await redis.client.del(redisKey('user', me.userId), redisKey('cooldown', me.userId));
+    }
+  });
+});

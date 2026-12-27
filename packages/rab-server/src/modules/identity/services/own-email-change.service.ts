@@ -4,10 +4,8 @@ import { createHash, randomBytes } from 'node:crypto';
 import { EntityManager } from 'typeorm';
 
 import {
-  OWN_EMAIL_CHANGE_INSERT_SQL,
+  OWN_EMAIL_CHANGE_CALLER_IS_MANAGER_SQL,
   OWN_EMAIL_CHANGE_PENDING_SQL,
-  OWN_EMAIL_CHANGE_RESEND_SQL,
-  OWN_EMAIL_CHANGE_SUPERSEDE_SQL,
   OWN_WORKSPACE_MEMBERSHIP_COUNT_SQL,
   SELF_EMAIL_CHANGE_ROLES_READ_SQL,
   SelfEmailChangeRole,
@@ -23,6 +21,7 @@ import { TOKEN_BUCKET_SCRIPT } from '../../../engine/core-modules/rate-limit/tok
 import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.interface';
 import { TenantContextService } from '../../../engine/core-modules/tenant/tenant-context.service';
 import { EMAIL_UNAVAILABLE_CODE, isEmailUnavailableViolation } from '../../../engine/filters/email-unavailable';
+import { EmailChangeService } from './email-change.service';
 
 /** Twenty EMAIL_VERIFICATION_TOKEN_EXPIRES_IN: the link to the new address is valid for 1 hour. */
 export const OWN_EMAIL_CHANGE_TTL_HOURS = 1;
@@ -73,6 +72,7 @@ export class OwnEmailChangeService {
     private readonly emailQueue: EmailQueueService,
     private readonly env: EnvironmentService,
     private readonly redis: AuthCacheRedisClientProvider,
+    private readonly emailChange: EmailChangeService,
   ) {}
 
   /** For GET /profile: whether the caller may change their email now, and their own open request (never anyone else's). */
@@ -112,8 +112,7 @@ export class OwnEmailChangeService {
       if (normalizeEmail(me.email) === newEmail) throw EMAIL_UNAVAILABLE();
       await this.assertEmailAvailableTx(manager, ctx.organisationId!, newEmail);
 
-      await manager.query(OWN_EMAIL_CHANGE_SUPERSEDE_SQL, [ctx.userId]);
-      const [row] = await manager.query<Array<{ expires_at: Date }>>(OWN_EMAIL_CHANGE_INSERT_SQL, [ctx.organisationId, ctx.userId, newEmail, tokenHash]);
+      const opened = await this.emailChange.openOwnRequestTx(manager, { organisationId: ctx.organisationId!, userId: ctx.userId, newEmail, tokenHash });
       const verification = await this.emailOutbox.enqueue(manager, {
         organisationId: ctx.organisationId!,
         jobType: EmailOutboxJobType.NOTIFICATION,
@@ -132,7 +131,7 @@ export class OwnEmailChangeService {
         targetUserId: ctx.userId,
         metadata: { from: me.email, to: newEmail, self: true },
       });
-      return { rows: [verification, notice], expiresAt: new Date(row!.expires_at).toISOString() };
+      return { rows: [verification, notice], expiresAt: new Date(opened.expiresAt).toISOString() };
     });
     for (const row of queued.rows) void this.emailOutbox.tryFastPublish((id, orgId) => this.emailQueue.publish(id, orgId), row);
     const resendAvailableAt = await this.startCooldown(ctx.userId);
@@ -153,12 +152,12 @@ export class OwnEmailChangeService {
     const token = randomBytes(32).toString('hex');
     const tokenHash = createHash('sha256').update(token).digest('hex');
     const row = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
-      const [updated] = await manager.query<Array<{ new_email: string; expires_at: Date }>>(OWN_EMAIL_CHANGE_RESEND_SQL, [pending.id, tokenHash, ctx.userId]);
+      const updated = await this.emailChange.refreshOwnRequestTx(manager, { requestId: pending.id, userId: ctx.userId, tokenHash });
       if (!updated) return null;
       return this.emailOutbox.enqueue(manager, {
         organisationId: ctx.organisationId!,
         jobType: EmailOutboxJobType.NOTIFICATION,
-        recipientEmail: updated.new_email,
+        recipientEmail: updated.newEmail,
         targetUserId: ctx.userId,
         rendered: renderEmailChangeVerificationEmail({ confirmUrl: this.confirmUrl(token), expiresInHours: OWN_EMAIL_CHANGE_TTL_HOURS }),
       });
@@ -198,9 +197,9 @@ export class OwnEmailChangeService {
     return null;
   }
 
-  /** `manager` for any Manager profile (CEO, Internal, Venue) of the bound organisation; otherwise `staff`. */
+  /** `manager` for a live Manager profile (CEO, Internal, Venue) of the bound organisation; otherwise `staff` (the stricter default). */
   private async kindOfTx(manager: EntityManager, ctx: AuthContext): Promise<SelfEmailChangeRole> {
-    const [profile] = await manager.query<unknown[]>(`SELECT 1 FROM core.manager_profile WHERE user_id = $1 AND organisation_id = $2`, [ctx.userId, ctx.organisationId]);
+    const [profile] = await manager.query<unknown[]>(OWN_EMAIL_CHANGE_CALLER_IS_MANAGER_SQL, [ctx.userId, ctx.organisationId]);
     return profile ? 'manager' : 'staff';
   }
 

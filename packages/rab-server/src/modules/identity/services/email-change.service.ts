@@ -17,12 +17,29 @@ import { EMAIL_UNAVAILABLE_CODE, EMAIL_UNAVAILABLE_MESSAGE, isEmailUnavailableVi
 const INVALID_LINK = 'This confirmation link is invalid or has expired.';
 
 /**
+ * Own-email change (owner H103 / §R.7, SQL draft TW-12 addendum 1 R2 and R10): the request writes, kept in this service
+ * because it owns `core.email_change_request` (tools/check-protected-table-writes.cjs). One open request per user: the
+ * older one is superseded, then a new one lives 1 hour (Twenty EMAIL_VERIFICATION_TOKEN_EXPIRES_IN). Only the token's
+ * SHA-256 is stored.
+ */
+const OWN_REQUEST_SUPERSEDE_SQL = `UPDATE core.email_change_request SET cancelled_at = now(), cancel_reason = 'superseded'
+ WHERE user_id = $1 AND confirmed_at IS NULL AND cancelled_at IS NULL`;
+const OWN_REQUEST_INSERT_SQL = `INSERT INTO core.email_change_request (organisation_id, user_id, new_email, token_hash, requested_by, expires_at)
+VALUES ($1, $2, $3, $4, $2, now() + interval '1 hour')
+RETURNING expires_at`;
+/** Resend: a fresh token on the same open request, one more hour (the old link stops working). */
+const OWN_REQUEST_REFRESH_SQL = `UPDATE core.email_change_request SET token_hash = $2, expires_at = now() + interval '1 hour'
+ WHERE id = $1 AND user_id = $3 AND confirmed_at IS NULL AND cancelled_at IS NULL AND expires_at > now()
+RETURNING new_email, expires_at`;
+
+/**
  * CF-04 (October 15 audit): an email change on an ACTIVE account is a credential change, not a data edit.
  *
  * H103 (owner, 27 Dec 04:15, like Twenty): no one changes another person's email. The manager, Venue Manager and staff
  * routes that started a change for someone else (and their `request()` here) are gone; a mistyped invitation is fixed by
  * deleting the never-activated invite and inviting again. Changing your OWN email (Twenty user.resolver.ts:785
- * updateUserEmail) arrives in its own PR and reuses `confirm()`.
+ * updateUserEmail) is OwnEmailChangeService: it checks every rule, then calls `openOwnRequestTx` / `refreshOwnRequestTx`
+ * here (the only writers of a request) and reuses `confirm()`.
  *
  * confirm():  pre-auth, by token. Locks the request and the user, re-checks eligibility and uniqueness, then in one
  *             transaction: changes the email, ends every session, bumps the security version, removes Google/Microsoft
@@ -119,6 +136,22 @@ export class EmailChangeService {
     await this.entityCache.invalidate('user', found.userId);
     void this.emailOutbox.tryFastPublish((id, orgId) => this.emailQueue.publish(id, orgId), notice.row);
     return { confirmed: true };
+  }
+
+  /**
+   * Opens the caller's own request inside the caller's transaction (OwnEmailChangeService has already checked every rule
+   * with the user row locked). The user is always the requester: there is no other-person path (H103).
+   */
+  async openOwnRequestTx(manager: EntityManager, p: { organisationId: string; userId: string; newEmail: string; tokenHash: string }): Promise<{ expiresAt: Date }> {
+    await manager.query(OWN_REQUEST_SUPERSEDE_SQL, [p.userId]);
+    const [row] = await manager.query<Array<{ expires_at: Date }>>(OWN_REQUEST_INSERT_SQL, [p.organisationId, p.userId, p.newEmail, p.tokenHash]);
+    return { expiresAt: row!.expires_at };
+  }
+
+  /** A fresh token for the caller's own open request; null when it is no longer open (confirmed, cancelled or expired). */
+  async refreshOwnRequestTx(manager: EntityManager, p: { requestId: string; userId: string; tokenHash: string }): Promise<{ newEmail: string; expiresAt: Date } | null> {
+    const [row] = await manager.query<Array<{ new_email: string; expires_at: Date }>>(OWN_REQUEST_REFRESH_SQL, [p.requestId, p.tokenHash, p.userId]);
+    return row ? { newEmail: row.new_email, expiresAt: row.expires_at } : null;
   }
 
   private async isProtectedTx(manager: EntityManager, userId: string): Promise<boolean> {

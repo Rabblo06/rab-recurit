@@ -112,3 +112,44 @@ describe('StepUpReauthService.assertFreshCurrentCode — new backup codes (owner
     expect(h.factors.admitAttempt).toHaveBeenCalledWith(USER);
   });
 });
+
+describe('StepUpReauthService.assertCurrentCodeIfEnabled — changing your own email (owner H103, Twenty assertStepUpAuthenticationIfEnabledOrThrow)', () => {
+  const ifEnabled = (h: ReturnType<typeof harness>, code: string | undefined, extra: Record<string, unknown> = {}) =>
+    h.service.assertCurrentCodeIfEnabled({ ...ctx, ...extra } as never, code, { requiredMessage: 'Enter your code to change your email.' });
+
+  it('two-factor off → allowed with no code and no password; nothing is checked or spent', async () => {
+    const h = harness(async () => [1, 0, 0]);
+    await expect(ifEnabled(h, undefined)).resolves.toBeUndefined();
+    expect(h.verify).not.toHaveBeenCalled();
+    expect(h.factors.admitAttempt).not.toHaveBeenCalled();
+    expect(h.factors.verify).not.toHaveBeenCalled();
+    expect(h.redis.client.eval).not.toHaveBeenCalled();
+  });
+
+  it('ABUSE: two-factor on and no code (or an empty one) → 403 STEP_UP_MFA_REQUIRED with the caller\'s message, audited; a session grant does not count', async () => {
+    for (const code of [undefined, '']) {
+      const h = harness(async () => [1, 0, 0], { mfa: true, grant: { via: 'password', mfa: true } });
+      const error = (await ifEnabled(h, code).catch((e: HttpException) => e)) as HttpException;
+      expect(error.getStatus()).toBe(403);
+      expect(error.getResponse()).toMatchObject({ code: 'STEP_UP_MFA_REQUIRED', message: 'Enter your code to change your email.' });
+      expect(h.reasons()).toEqual(['mfa_code_missing']);
+      expect(h.verify).not.toHaveBeenCalled();
+    }
+  });
+
+  it('ABUSE: two-factor on: a wrong code or a backup code is 403 STEP_UP_MFA_INVALID (TOTP only); a current code is accepted', async () => {
+    const h = harness(async () => [1, 0, 0], { mfa: true });
+    await expect(ifEnabled(h, '000000')).rejects.toMatchObject({ response: { code: 'STEP_UP_MFA_INVALID' } });
+    await expect(ifEnabled(h, 'ABCDE-FGHJK')).rejects.toMatchObject({ response: { code: 'STEP_UP_MFA_INVALID' } });
+    expect(h.factors.verify).toHaveBeenLastCalledWith(expect.anything(), USER, 'ABCDE-FGHJK', { allowRecoveryCode: false });
+    h.factors.verify.mockResolvedValueOnce({ method: 'totp' } as never);
+    await expect(ifEnabled(h, '123456')).resolves.toBeUndefined();
+    expect(h.verify).not.toHaveBeenCalled();
+  });
+
+  it('ABUSE: refused while inspecting another account, before anything is looked at', async () => {
+    const h = harness(async () => [1, 0, 0]);
+    expect(await statusOf(ifEnabled(h, undefined, { inspectedBy: '00000000-0000-4000-8000-0000000c0001' }))).toBe(403);
+    expect(h.factors.state).not.toHaveBeenCalled();
+  });
+});
