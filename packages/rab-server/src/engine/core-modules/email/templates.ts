@@ -6,7 +6,7 @@ import {
   PasswordUpdatedEmail,
   WelcomeEmail,
 } from '@rab/emails';
-import { toPlainText } from '@react-email/render';
+import { plainTextSelectors, toPlainText } from '@react-email/render';
 import { renderToStaticMarkup } from 'react-dom/server';
 
 import { escapeHtml } from '../../utils/escape-html';
@@ -31,14 +31,29 @@ function toEmailHtml(node: React.ReactElement): string {
   return `<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">${markup.replace(/<!DOCTYPE.*?>/, '')}`;
 }
 
+/**
+ * The plain-text part of a React email. `<Preview>` renders a hidden `display:none` div that only inbox list views
+ * read. React 18 hoisted it between `</head>` and `<body>`, so `toPlainText` (which reads `<body>` only) never saw
+ * it. React 19 keeps it inside `<body>`, which would prepend the preview sentence and several hundred invisible
+ * filler characters to every plain-text email. Skipping that div keeps the plain text exactly as recipients read
+ * it today; `@react-email/render`'s own selectors (images skipped, link formatting) still apply.
+ */
+const EMAIL_TEXT_OPTIONS = {
+  selectors: [...plainTextSelectors, { selector: 'div[style*="display:none"]', format: 'skip' }],
+};
+
+function toEmailText(html: string): string {
+  return toPlainText(html, EMAIL_TEXT_OPTIONS);
+}
+
 export function renderAccountInviteEmail(params: { firstName: string; organisationName: string; setupUrl: string }): RenderedEmail {
   const html = toEmailHtml(AccountInviteEmail(params));
-  return { subject: 'Your account has been created', html, text: toPlainText(html) };
+  return { subject: 'Your account has been created', html, text: toEmailText(html) };
 }
 
 export function renderAccountActivationEmail(params: { recipientEmail: string; activationUrl: string }): RenderedEmail {
   const html = toEmailHtml(AccountActivationEmail(params));
-  return { subject: 'Welcome to RAB', html, text: toPlainText(html) };
+  return { subject: 'Welcome to RAB', html, text: toEmailText(html) };
 }
 
 /**
@@ -50,17 +65,17 @@ export function renderAccountActivationEmail(params: { recipientEmail: string; a
  */
 export function renderSuperAdminActivationEmail(params: { recipientEmail: string; activationUrl: string }): RenderedEmail {
   const html = toEmailHtml(AccountActivationEmail(params));
-  return { subject: 'Activate your Crewflow Super Admin account', html, text: toPlainText(html) };
+  return { subject: 'Activate your Crewflow Super Admin account', html, text: toEmailText(html) };
 }
 
 export function renderCeoInvitationEmail(params: { recipientEmail: string; activationUrl: string }): RenderedEmail {
   const html = toEmailHtml(AccountActivationEmail(params));
-  return { subject: "You've been invited to lead your organisation on Crewflow", html, text: toPlainText(html) };
+  return { subject: "You've been invited to lead your organisation on Crewflow", html, text: toEmailText(html) };
 }
 
 export function renderInitialManagerInvitationEmail(params: { recipientEmail: string; activationUrl: string }): RenderedEmail {
   const html = toEmailHtml(AccountActivationEmail(params));
-  return { subject: "You've been invited to manage your organisation on Crewflow", html, text: toPlainText(html) };
+  return { subject: "You've been invited to manage your organisation on Crewflow", html, text: toEmailText(html) };
 }
 
 /**
@@ -70,7 +85,7 @@ export function renderInitialManagerInvitationEmail(params: { recipientEmail: st
  */
 export function renderMemberInvitationEmail(params: { recipientEmail: string; activationUrl: string }): RenderedEmail {
   const html = toEmailHtml(AccountActivationEmail(params));
-  return { subject: "You've been invited to join your team on Crewflow", html, text: toPlainText(html) };
+  return { subject: "You've been invited to join your team on Crewflow", html, text: toEmailText(html) };
 }
 
 export function renderPasswordResetEmail(params: {
@@ -79,22 +94,22 @@ export function renderPasswordResetEmail(params: {
   selfRequested: boolean;
 }): RenderedEmail {
   const html = toEmailHtml(PasswordResetEmail(params));
-  return { subject: 'Reset your rab password', html, text: toPlainText(html) };
+  return { subject: 'Reset your rab password', html, text: toEmailText(html) };
 }
 
 export function renderWelcomeEmail(params: { firstName: string; organisationName: string }): RenderedEmail {
   const html = toEmailHtml(WelcomeEmail(params));
-  return { subject: `Welcome to ${params.organisationName}`, html, text: toPlainText(html) };
+  return { subject: `Welcome to ${params.organisationName}`, html, text: toEmailText(html) };
 }
 
 export function renderPasswordUpdatedEmail(params: { firstName: string }): RenderedEmail {
   const html = toEmailHtml(PasswordUpdatedEmail(params));
-  return { subject: 'Your rab password was changed', html, text: toPlainText(html) };
+  return { subject: 'Your rab password was changed', html, text: toEmailText(html) };
 }
 
 export function renderAccountSuspendedEmail(params: { firstName: string; organisationName: string }): RenderedEmail {
   const html = toEmailHtml(AccountSuspendedEmail(params));
-  return { subject: 'Your account access has been suspended', html, text: toPlainText(html) };
+  return { subject: 'Your account access has been suspended', html, text: toEmailText(html) };
 }
 
 /**
