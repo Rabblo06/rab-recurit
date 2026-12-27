@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { freshAnswer } from '../../../shared/lib/query/fresh-answer';
 import { Link } from 'react-router-dom';
 import { IconChevronRight, IconUser, IconShield, IconUpload, IconTrash } from '@tabler/icons-react';
 import MemberPermissionSummary from './MemberPermissionSummary';
@@ -83,11 +84,13 @@ export default function TeamMembersPanel({ action, onDetailChange, platformAdmin
   const totalPages = Math.max(1, Math.ceil((members.data?.total ?? 0) / PAGE_SIZE));
   const qc = useQueryClient();
   const manageable = platformAdmin && (members.data?.data ?? []).some(isManageableMember);
-  const assignable = useQuery({
+  const assignableQuery = useQuery({
     queryKey: ['member-invitations', 'assignable-roles'],
     queryFn: async () => (await api.get<Array<{ id: string; name: string }>>('/member-invitations/assignable-roles')).data,
     enabled: manageable,
   });
+  // §4.4: the roles that may be assigned come from an answer read since this panel opened, never a cached one.
+  const assignable = { data: freshAnswer(assignableQuery) };
   // Results are temporary: a green success toast or a red error toast (shared/lib/toast).
   const memberAction = useMutation({
     mutationFn: async (action: { kind: 'role'; userId: string; roleId: string } | { kind: 'suspend' | 'reinstate'; userId: string }) => {
