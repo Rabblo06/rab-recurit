@@ -121,6 +121,12 @@ export function validate(config: Record<string, unknown>): EnvironmentVariables 
     );
   }
 
+  // Recruit prompt §7 (owner H47): the session-snapshot cache relies on the C1 index sets (user/organisation/session) that every
+  // revoke path deletes. Without C1 those deletes would still run, but the flag combination is a misconfiguration: refused.
+  if (validated.USER_SESSION_SNAPSHOT_CACHE_ENABLED === true && validated.USER_SESSION_CACHE_ENABLED !== true) {
+    throw new Error('Invalid environment configuration:\nUSER_SESSION_SNAPSHOT_CACHE_ENABLED=true requires USER_SESSION_CACHE_ENABLED=true.');
+  }
+
   // Cross-field rule: an S3 deployment missing any of these must fail at boot, not on the first upload at 2am.
   // S3_ENDPOINT is required here (not merely "optional, only for non-AWS providers") because production's actual
   // target is Cloudflare R2, which has no default AWS endpoint to fall back to — a boot with S3 selected and no

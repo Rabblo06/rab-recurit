@@ -516,6 +516,6 @@ export class RoleService {
     }
     // P1D: one bump per role definition change — invalidates every cached snapshot of every holder (the version
     // vector sums role.permission_version), in the same transaction as the change itself.
-    await this.securityVersion.bumpRole(manager, roleId);
+    await this.securityVersion.bumpRole(manager, roleId, organisationId);
   }
 }

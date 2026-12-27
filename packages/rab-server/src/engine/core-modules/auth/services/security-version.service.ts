@@ -33,10 +33,18 @@ export class SecurityVersionService {
     invalidateUserSessionCacheAfterCommit(manager, { kind: 'user', userId }, 'user_security_version');
   }
 
-  /** Bump after `core.role_permission` changes for this role — once per role, never fanned out to its holders. */
-  async bumpRole(manager: EntityManager, roleId: string): Promise<void> {
+  /**
+   * Bump after `core.role_permission` changes for this role — once per role, never fanned out to its holders.
+   *
+   * Recruit §7 / SESSIONS-LIKE-TWENTY Y4 (owner H47; reverses H19's "bumpRole stays unhooked"): a role belongs to exactly one
+   * organisation, so every session-cache entry of that organisation is deleted right after commit (each refills from
+   * PostgreSQL once). `organisationId` is the caller's own server-side context (`ctx.organisationId`), never client input.
+   * The UPDATE is unchanged; no new SQL.
+   */
+  async bumpRole(manager: EntityManager, roleId: string, organisationId: string): Promise<void> {
     await manager.increment(Role, { id: roleId }, 'permissionVersion', 1);
     forgetTxPermissions(manager); // C5
+    invalidateUserSessionCacheAfterCommit(manager, { kind: 'organisation', organisationId }, 'role_permission_version');
   }
 
   /** Bump after an organisation-level security-configuration change (auth-provider toggles, maintenance mode). */

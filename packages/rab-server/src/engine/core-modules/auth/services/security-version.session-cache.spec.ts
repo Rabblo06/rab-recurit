@@ -34,9 +34,9 @@ describe('security-version bumps and the platform-admin grant → user-session c
     expect(recorded).toEqual([{ target: { kind: 'user', userId: 'user-2' }, reason: 'platform_admin_security_version' }]);
   });
 
-  it('bumpRole names no user or organisation, so there is no index to delete (the entry holds no role data; roles are read in PostgreSQL every request)', async () => {
-    await new SecurityVersionService().bumpRole(manager(), 'role-1');
-    expect(recorded).toEqual([]);
+  it('bumpRole (role permission edit, §7 / H47 Y4): the role\'s organisation index, from the caller\'s own context', async () => {
+    await new SecurityVersionService().bumpRole(manager(), 'role-1', 'org-r');
+    expect(recorded).toEqual([{ target: { kind: 'organisation', organisationId: 'org-r' }, reason: 'role_permission_version' }]);
   });
 
   it('platform-admin grant (service and both CLIs): the target user index, after the session revoke', async () => {

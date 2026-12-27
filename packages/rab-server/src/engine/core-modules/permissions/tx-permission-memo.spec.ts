@@ -112,7 +112,7 @@ describe('C5 transaction-local permission set', () => {
     expect(manager.query).toHaveBeenCalledTimes(2);
     for (const bump of [
       () => versions.bumpUser(manager, 'user-1'),
-      () => versions.bumpRole(manager, 'role-1'),
+      () => versions.bumpRole(manager, 'role-1', 'org-1'),
       () => versions.bumpOrganisation(manager, 'org-1'),
       () => versions.bumpPlatformAdmin(manager, 'user-1'),
     ]) {

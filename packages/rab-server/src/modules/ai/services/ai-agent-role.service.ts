@@ -119,7 +119,7 @@ export class AiAgentRoleService {
             [scope.organisationId, roleId, sorted],
           );
         }
-        await this.securityVersion.bumpRole(m, roleId);
+        await this.securityVersion.bumpRole(m, roleId, scope.organisationId);
         await this.audit.record(m, ctx, AuditAction.AI_AGENT_ROLE_UPDATED, {
           entityType: 'ai_agent',
           entityId: agent.id,
