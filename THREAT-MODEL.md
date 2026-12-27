@@ -16329,8 +16329,11 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
     by structure: MfaFactorService and MfaSecurityNoticeService are NOT exported from AuthModule (no other module can
     inject them); the command looks the app's instances up through `ModuleRef.get(…, { strict: false })`, and the static
     spec allows that lookup, and any reference to the two services, only in engine/core-modules/auth and this command;
-    `core.mfa_disable` is called only by AuthModule, user deletion and its own SQL; no file under `modules/` imports the
-    MFA services; the `reset_by_server` notice is sent only by this command.
+    `mfa_disable` (qualified, unqualified or quoted) appears only in AuthModule, user deletion, its own SQL and this
+    command's docs; no file anywhere re-exports, renames or aliases the two services (star / named re-export, renamed
+    import, value alias, provider alias; each pattern has a negative control); no file under `modules/` imports the MFA
+    services; the `reset_by_server` notice is sent only by this command. A sink that throws, refuses or cannot be built
+    never replaces the refusal (unit test, #580 delta N2).
   - The command run inside the API or Worker process, under another database login, or without saying who and why →
     refused before any statement: it is an ops command (`OPS_COMMANDS`): CLI process only, owner login `crewflow_owner`
     only (checked from the URL and again on the database), operator label `--operator` + `--change-ref` required.

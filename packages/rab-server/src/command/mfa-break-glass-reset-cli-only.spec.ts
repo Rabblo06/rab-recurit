@@ -120,13 +120,14 @@ describe('mfa:break-glass-reset is server-shell only (H119)', () => {
       expect(names(/from\s+['"][^'"]*core-modules\/auth\/(?:services\/mfa-|mfa\/)/).filter((name) => name.startsWith('modules/'))).toEqual([]);
     });
 
-    it('core.mfa_disable is called only by AuthModule, user deletion and its own SQL definitions (and named in this command\'s docs)', () => {
+    it('mfa_disable (qualified, unqualified or quoted) appears only in AuthModule, user deletion, its own SQL and this command\'s docs', () => {
       const allowed = (name: string) =>
         inAuth(name) ||
         name.startsWith('database/') ||
         name === 'engine/core-modules/user-deletion/user-deletion.service.ts' ||
         name === 'command/mfa-break-glass-reset.command.ts';
-      expect(names(/\bcore\.mfa_disable\s*\(/).filter((name) => !allowed(name))).toEqual([]);
+      // #580 delta N1: any mention, not only `core.mfa_disable(`: catches `mfa_disable(`, `"mfa_disable"` and `core."mfa_disable"`.
+      expect(names(/\bmfa_disable\b/).filter((name) => !allowed(name))).toEqual([]);
     });
 
     it("the 'reset_by_server' notice is sent only by this command (the template defines it)", () => {
@@ -136,7 +137,40 @@ describe('mfa:break-glass-reset is server-shell only (H119)', () => {
 
     it('a lookup that bypasses module exports (ModuleRef `strict: false`) appears in no rab-server production file but this command', () => {
       // The Worker has its own module graph without AuthModule; the class-name allow-list above already covers its files.
-      expect(names(/strict:\s*false/).filter((name) => !name.startsWith('../'))).toEqual(['command/mfa-break-glass-reset.command.ts']);
+      expect(names(/strict\s*:\s*false/).filter((name) => !name.startsWith('../'))).toEqual(['command/mfa-break-glass-reset.command.ts']);
+    });
+
+    it('nothing inside or outside auth re-exports or aliases the two services under another name (#580 delta N1)', () => {
+      const SERVICE = '(?:MfaFactorService|MfaSecurityNoticeService)';
+      const SERVICE_FILE = "['\"][^'\"]*(?:mfa-factor|mfa-security-notice)\\.service['\"]";
+      const patterns: Array<[string, RegExp]> = [
+        // export * from './services/mfa-factor.service'  /  export * as x from …
+        ['star re-export', new RegExp(`export\\s*\\*(?:\\s*as\\s+\\w+)?\\s*from\\s*${SERVICE_FILE}`)],
+        // export { MfaFactorService } / export { MfaFactorService as Factors } (with or without `from`)
+        ['named re-export', new RegExp(`export\\s*(?:type\\s*)?\\{[^}]*\\b${SERVICE}\\b[^}]*\\}`)],
+        // import { MfaFactorService as X }: a renamed import is the first step of every alias
+        ['renamed import', new RegExp(`\\b${SERVICE}\\s+as\\s+\\w+`)],
+        // const X = MfaFactorService / X: typeof MfaFactorService = …
+        ['value alias', new RegExp(`(?:=|typeof)\\s*${SERVICE}\\b(?!\\s*[.(<])`)],
+        // a provider under another token: { provide: X, useExisting / useClass: MfaFactorService } or a factory injecting it
+        ['provider alias', new RegExp(`use(?:Existing|Class)\\s*:\\s*${SERVICE}\\b|inject\\s*:\\s*\\[[^\\]]*\\b${SERVICE}\\b`)],
+      ];
+      // Negative control: each pattern catches the form it is named after (the scan below is not vacuous).
+      const samples: Record<string, string> = {
+        'star re-export': "export * from './services/mfa-factor.service';",
+        'named re-export': "export { MfaFactorService as Factors } from './services/mfa-factor.service';",
+        'renamed import': "import { MfaSecurityNoticeService as Notices } from '../auth/services/mfa-security-notice.service';",
+        'value alias': 'export const Factors = MfaFactorService;',
+        'provider alias': "{ provide: 'FACTORS', useExisting: MfaFactorService }",
+      };
+      for (const [kind, re] of patterns) expect({ kind, caught: re.test(samples[kind]!) }).toEqual({ kind, caught: true });
+      // The command's own lookup and the services' own definitions are not aliases.
+      for (const [, re] of patterns) {
+        expect(re.test('const factors = this.authPrivate(MfaFactorService);')).toBe(false);
+        expect(re.test('export class MfaFactorService {')).toBe(false);
+      }
+      const offenders = FILES.flatMap((f) => patterns.filter(([, re]) => re.test(f.text)).map(([kind]) => `${f.name}: ${kind}`));
+      expect(offenders).toEqual([]);
     });
   });
 });

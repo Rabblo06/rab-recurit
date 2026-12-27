@@ -93,6 +93,20 @@ export function parseBreakGlassEmail(raw: string | undefined): string {
   return value;
 }
 
+/**
+ * Sends one sink-only refusal event. NEVER throws: a sink that cannot be built (bad configuration) or refuses / fails the
+ * write is reported through `warn` (no address, no event body), and the caller's refusal stands either way.
+ */
+export async function shipRefusalToSink(sink: () => SecurityAuditSink, event: SecurityAuditEvent, warn: (line: string) => void): Promise<void> {
+  try {
+    const target = sink();
+    const accepted = await target.emit(event);
+    if (accepted !== true) warn(`[${MFA_BREAK_GLASS_COMMAND}] refusal NOT recorded in the external audit sink (sink ${target.mode}).`);
+  } catch (error) {
+    warn(`[${MFA_BREAK_GLASS_COMMAND}] refusal NOT recorded in the external audit sink (${(error as Error)?.name ?? 'Error'}).`);
+  }
+}
+
 /** What one target transaction found (and, with --execute, did). */
 export type BreakGlassOutcome =
   | { kind: 'not_found' }
@@ -273,14 +287,12 @@ export class MfaBreakGlassResetCommand extends OpsCommandRunner {
   private sink?: SecurityAuditSink;
 
   /** Never throws: a sink that is missing or fails is reported on the console; the refusal itself stands either way. */
-  private async shipToSink(event: SecurityAuditEvent): Promise<void> {
-    try {
-      this.sink ??= createSecurityAuditSink(securityAuditSinkConfig(process.env));
-      const accepted = await this.sink.emit(event);
-      if (accepted !== true) console.warn(`[${MFA_BREAK_GLASS_COMMAND}] refusal NOT recorded in the external audit sink (sink ${this.sink.mode}).`); // eslint-disable-line no-console
-    } catch (error) {
-      console.warn(`[${MFA_BREAK_GLASS_COMMAND}] refusal NOT recorded in the external audit sink (${(error as Error)?.name ?? 'Error'}).`); // eslint-disable-line no-console
-    }
+  private shipToSink(event: SecurityAuditEvent): Promise<void> {
+    return shipRefusalToSink(
+      () => (this.sink ??= createSecurityAuditSink(securityAuditSinkConfig(process.env))),
+      event,
+      (line) => console.warn(line), // eslint-disable-line no-console
+    );
   }
 
   @Option({ flags: '-e, --email <email>', description: "The platform administrator's sign-in email (required)" })

@@ -1,6 +1,6 @@
 import { EntityManager } from 'typeorm';
 
-import { formatSecurityAuditEvent, SecurityAuditEvent } from '../engine/core-modules/audit-sink/security-audit-sink';
+import { AuditSinkConfigError, AuditSinkError, formatSecurityAuditEvent, SecurityAuditEvent, SecurityAuditSink } from '../engine/core-modules/audit-sink/security-audit-sink';
 import { renderMfaSecurityNoticeEmail } from '../engine/core-modules/email/templates';
 import { CliUserCandidate } from './cli-user-lookup';
 import {
@@ -12,6 +12,7 @@ import {
   MfaBreakGlassRefusal,
   parseBreakGlassEmail,
   runMfaBreakGlassReset,
+  shipRefusalToSink,
 } from './mfa-break-glass-reset.command';
 import { readOpsLabelFromFlags } from './ops/ops-run';
 
@@ -279,6 +280,36 @@ describe('mfa:break-glass-reset (H119)', () => {
       const dryBad = harness();
       await expect(runMfaBreakGlassReset(label('dry-run'), { email: 'nope' }, dryBad.deps)).rejects.toThrow(/needs --email/);
       expect(dryBad.sinkEvents).toEqual([]);
+    });
+
+    it('#580 delta N2: a sink that throws (policy refuse), refuses or cannot be built never replaces the refusal; the warning names no address', async () => {
+      const throwing: SecurityAuditSink = {
+        mode: 'stdout',
+        emit: async () => {
+          throw new AuditSinkError('sink write failed');
+        },
+      };
+      const notAccepted: SecurityAuditSink = { mode: 'none', emit: async () => false };
+      const unbuildable = (): SecurityAuditSink => {
+        throw new AuditSinkConfigError('bad sink config');
+      };
+      for (const sink of [() => throwing, () => notAccepted, unbuildable]) {
+        const warnings: string[] = [];
+        const h = harness({ candidates: [] });
+        h.deps.shipRefusal = (event) => shipRefusalToSink(sink, event, (line) => warnings.push(line));
+        const run = runMfaBreakGlassReset(label('execute'), { email: RAW, execute: true }, h.deps);
+        await expect(run).rejects.toBeInstanceOf(MfaBreakGlassRefusal);
+        await expect(run).rejects.toThrow(/no live user has that email/);
+        expect(warnings).toHaveLength(1);
+        expect(warnings[0]).toMatch(/refusal NOT recorded in the external audit sink/);
+        expect(warnings.join('\n')).not.toContain(RAW);
+      }
+      // The race refusal too: the rollback's own error comes out, not the sink's.
+      const warnings: string[] = [];
+      const race = harness({ disableResult: false });
+      race.deps.shipRefusal = (event) => shipRefusalToSink(() => throwing, event, (line) => warnings.push(line));
+      await expect(runMfaBreakGlassReset(label('execute'), { email: 'admin@example.com', execute: true }, race.deps)).rejects.toThrow(/switched off while this ran/);
+      expect(warnings).toEqual([expect.stringMatching(/AuditSinkError/)]);
     });
 
     it('the event shape passes the sink formatter and carries no secret-like value', () => {
