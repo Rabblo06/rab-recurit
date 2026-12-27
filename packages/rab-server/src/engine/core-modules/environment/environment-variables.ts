@@ -383,7 +383,7 @@ export class EnvironmentVariables {
    * Staff/Manager account invite at creation
    * (AccountLifecycleService.isEmailDeliveryEnabled()); `false` creates the
    * account with no invite (a Manager can send one later). It is NOT a global
-   * email kill switch: Resend invite, change-pending-email, password reset,
+   * email kill switch: Resend invite, email-change links, password reset,
    * welcome, MFA notices, member/organisation invitations and notify() emails
    * do not read it (the Admin Panel only displays it). Since the owner's
    * "always queue" decision (Phase D-Q §12.1 #3) the Worker's Redis heartbeat
@@ -444,6 +444,19 @@ export class EnvironmentVariables {
   @Transform(({ value }) => strictBoolean(value))
   @IsBoolean({ message: STRICT_BOOLEAN_MESSAGE })
   USER_SESSION_CACHE_ENABLED: boolean = false;
+
+  /**
+   * C1 (owner decision H19, 2026-12-23: "the Redis cache lasts at most 60 s"): the session-cache entry TTL, whole seconds,
+   * 1–60, default 60. Config can only SHORTEN it: above 60 refuses to boot (no override), and `UserSessionCacheService`
+   * also clamps to its hard-coded `USER_SESSION_CACHE_MAX_TTL_SECONDS` (60) and to the session's absolute expiry, so not
+   * even a validation bypass can raise it.
+   */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt({ message: 'USER_SESSION_CACHE_TTL_SECONDS must be a whole number of seconds' })
+  @Min(1, { message: 'USER_SESSION_CACHE_TTL_SECONDS must be at least 1' })
+  @Max(60, { message: 'USER_SESSION_CACHE_TTL_SECONDS must be at most 60 (owner H19: the session cache lasts at most 60 s; no override)' })
+  USER_SESSION_CACHE_TTL_SECONDS: number = 60;
 
   /**
    * Redis checkpoint — Core Entity Cache (`CoreEntityCacheService`). A read-through, Redis-backed

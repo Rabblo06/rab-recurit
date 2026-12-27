@@ -98,7 +98,10 @@ class _LoginSheetContentState extends State<LoginSheetContent> {
       if (!mounted) return;
       if (e.statusCode == 409 && e.code == 'CLIENT_UPDATE_REQUIRED') {
         // No challenge and no session exist (design M11).
-        next = UpdateRequiredScreen(updateUrl: e.body?['updateUrl']);
+        next = UpdateRequiredScreen(
+          updateUrl: e.body?['updateUrl'],
+          message: e.body?['message'],
+        );
         return;
       }
       if (e.statusCode == 429) {
