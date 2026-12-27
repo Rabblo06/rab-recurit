@@ -16447,3 +16447,15 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
     changes SQL text, drafted in plan-docs/573-L1-SQL-DRAFT.md, not built.
   - I-1 (owner decision): with "never yourself" and new admins false, a single-admin deployment can never use Inspect.
     Fails closed; no code change.
+
+## 2026-12-27 — Web: a per-platform-admin "Admin Inspect" switch (AS-12, owner H86 + H100, like Twenty's `canImpersonate`; tw-fe, on top of tw-be #573; client only, no SQL)
+
+- **Surface:** `packages/rab-front/src/features/settings/admin-panel/PlatformAdminsTable.tsx` (an "Admin Inspect" column and its dialog), `adminPanelApi.ts` (`setPlatformAdminAccess`, the optional `canImpersonate` row field, three refusal lines). Calls only #573's `PATCH /admin/platform-admins/:userId/access` with `{ canImpersonate, reason, code }`. No new stored data.
+- **Twenty reference:** `twenty-server/src/engine/core-modules/admin-panel/services/admin-panel-server-admin.service.ts` `updateServerAdminAccess` (`assertFreshStepUpAuthenticationOrThrow` for impersonation rights). Behaviour re-implemented, nothing copied.
+- **Actor → action → consequence considered:**
+  - A platform admin turns another admin's Inspect right on or off → a reason and their own current authenticator code in the same request (the R.4 dialog, as for adding or removing an admin; the shared "Confirm it's you" prompt never opens). An admin without two-factor sees "Set up two-factor on your own account first." and nothing is sent; the server refuses anyway (403 `MFA_ENROLMENT_REQUIRED`).
+  - An admin tries to give themselves Inspect → no switch on their own row; the server refuses (409 `PLATFORM_ADMIN_SELF_ACCESS_CHANGE`), and the dialog shows that line.
+  - The list does not (yet) return `canImpersonate` → no column and no switch. The state is never guessed, so the screen cannot claim a right is off when it is on. The list field needs SQL in `core.admin_list_platform_admins()`, drafted by tw-be for the owner.
+  - Starting Inspect without the right → 403 `INSPECT_NOT_ALLOWED` has its own line in the admin error map (the web start control stays off, owner D3).
+- **Fail closed:** every rule is the server's (`PlatformAdminService.setAccess`: never yourself, active admin target, reason, the actor's own two-factor and a fresh code, audited, ends open inspect sessions on turn-off). The client only hides what the server would refuse.
+- **Tests:** `features/settings/admin-panel/AdminInspectAccess.spec.tsx`: no column without the field; On/Off per row and no switch for yourself; turn on sends exactly `{ canImpersonate: true, reason, code }` with `_stepUpRetried`; turn off says sessions end; an admin without two-factor can send nothing; 409 self-change and 403 enrolment-required show their lines and change nothing; a wrong code; the `INSPECT_NOT_ALLOWED` line.
