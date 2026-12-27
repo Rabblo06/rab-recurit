@@ -39,31 +39,12 @@ const sha256 = (v: string) => createHash('sha256').update(v).digest('hex');
 
 /**
  * Owner H87 (2026-12-26): these actions no longer ask for a step-up, like Twenty (its only step-up sites are your own
- * email, your own backup codes, issuing a recovery code and server-admin rights). Each lane-h87 PR removes its rows from
- * the STALE-session matrix below; its own `h87-*-no-step-up` spec covers the new behaviour and the permission denials.
+ * email, your own backup codes, issuing a recovery code and server-admin rights). Each lane-h87 PR adds ONLY the actions
+ * it removes itself, together with their rows in the STALE-session matrix below, so the coverage check still holds every
+ * other action; its own `h87-*-no-step-up` spec covers the new behaviour and the permission denials.
  */
 const H87_NO_STEP_UP: readonly string[] = [
-  'platform.smtp_config.update',
-  'platform.smtp_config.test',
-  'platform.maintenance_mode.update',
-  'platform.queue_jobs.retry',
-  'platform.queue_jobs.delete',
-  'organisation.suspend',
-  'organisation.reactivate',
-  'platform.email.replay',
-  'user.sessions.revoke',
-  'organisation.ai.update',
-  'organisation.ai.model.update',
-  'organisation.ai.skill.update',
-  'organisation.ai.instructions.update',
-  'organisation.ai.agent.update',
-  'ai.proposal.approve_high_impact',
-  'role.create',
-  'role.update',
-  'role.delete',
-  'member.role.change',
-  'member.suspend',
-  'member.reinstate',
+  // #582 (user lifecycle): staff / manager / venue-manager deactivate, reactivate and reset-password.
   'user.deactivate',
   'user.reactivate',
   'user.password_reset',

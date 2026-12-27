@@ -151,6 +151,18 @@ describeIfDb('H87 — user lifecycle actions need no step-up; the permission che
     expect((await account(staff.userId))!.first_name).toBe('Deleted');
   });
 
+  it('ABUSE: an older client\'s ignored currentPassword is still bounded: over 1024 characters is 400 and nothing is deleted', async () => {
+    const staff = await factory.createStaff(org, { owner: managerA, label: 'h87ulm' });
+    await factory.loginTokens(staff); // an activated account, so the delete is soft and its row can be read afterwards
+    const token = await staleToken(managerA);
+    const tooLong = await http().delete(`/rest/v1/staff/${staff.profileId}`).set(bearer(token)).set('Origin', ORIGIN).send({ currentPassword: 'x'.repeat(1025) });
+    expect(tooLong.status).toBe(400);
+    expect((await account(staff.userId))!.deleted).toBe(false);
+    // At the bound it is accepted and ignored (any value, never checked).
+    expect((await http().delete(`/rest/v1/staff/${staff.profileId}`).set(bearer(token)).set('Origin', ORIGIN).send({ currentPassword: 'x'.repeat(1024) })).status).toBe(204);
+    expect((await account(staff.userId))!.deleted).toBe(true);
+  });
+
   it('ABUSE: without the route flag every action is 403 over HTTP and nothing changes', async () => {
     const staff = await factory.createStaff(org, { owner: managerA, label: 'h87uld' });
     const employmentBefore = await employment(staff.profileId!);
@@ -205,5 +217,28 @@ describeIfDb('H87 — user lifecycle actions need no step-up; the permission che
     }
     expect(await employment(staff.profileId!)).toBe(employmentBefore);
     expect(await account(staff.userId)).toMatchObject({ status: 'active', deleted: false });
+  });
+
+  it('ABUSE: another organisation gets 404 on the /venue-managers and /managers actions too, and nothing changes', async () => {
+    const vm = await factory.createVenueManager(org, { owner: managerA, label: 'h87ulvo' });
+    const target = await factory.createInternalManager(org, { permissions: 'production', label: 'h87ulmo' });
+    const ceoB = await factory.createCeo({ id: managerB.organisationId }, { permissions: 'production' });
+    const vmToken = await staleToken(managerB);
+    const ceoToken = await staleToken(ceoB);
+    for (const [token, method, path] of [
+      [vmToken, 'post', `/rest/v1/venue-managers/${vm.profileId}/deactivate`],
+      [vmToken, 'post', `/rest/v1/venue-managers/${vm.profileId}/reactivate`],
+      [vmToken, 'post', `/rest/v1/venue-managers/${vm.profileId}/reset-password`],
+      [vmToken, 'delete', `/rest/v1/venue-managers/${vm.profileId}`],
+      [ceoToken, 'post', `/rest/v1/managers/${target.profileId}/deactivate`],
+      [ceoToken, 'post', `/rest/v1/managers/${target.profileId}/reactivate`],
+      [ceoToken, 'post', `/rest/v1/managers/${target.profileId}/reset-password`],
+      [ceoToken, 'delete', `/rest/v1/managers/${target.profileId}`],
+    ] as const) {
+      const res = await http()[method](path).set(bearer(token)).set('Origin', ORIGIN).send();
+      expect({ path, status: res.status }).toEqual({ path, status: 404 });
+    }
+    expect(await account(vm.userId)).toMatchObject({ status: 'active', deleted: false });
+    expect(await account(target.userId)).toMatchObject({ status: 'active', deleted: false });
   });
 });
