@@ -48,10 +48,12 @@ struct APIRealtimeTransport: RealtimeTransport {
 /// - R3 follow-up: when the SERVER ended things (a clean end of stream, a
 ///   `: reconnect` comment, any 5xx without Retry-After), the FIRST retry is
 ///   full jitter over 0–`firstRetrySpread` (10 s) instead of 0.5–1 s, so
-///   phones dropped together by a deploy do not return together. A network
-///   failure or a watchdog drop keeps the 0.5–1 s first retry. A
-///   `: reconnect` on a stream that held ≥ 5 s is a planned close, not a
-///   failure: the backoff starts over.
+///   phones dropped together by a deploy do not return together. R2 item 6:
+///   a stream that opened and was then reset (an instance crash, an ingress
+///   reload, the drain's fallback) gets the same 0–10 s first retry. A
+///   request that fails before the stream opens, or a watchdog drop, keeps
+///   the 0.5–1 s first retry. A `: reconnect` on a stream that held ≥ 5 s is
+///   a planned close, not a failure: the backoff starts over.
 /// - R2 make-before-break: the server closes a Bearer stream at the access
 ///   token's `exp` (within one 30 s heartbeat; unchanged). At a jittered
 ///   moment 60–120 s before that `exp` the client refreshes the token through
@@ -370,7 +372,11 @@ final class RealtimeClient: ObservableObject {
     }
 
     private enum DropCause {
+        /// The request failed before the stream opened, or this client dropped
+        /// the stream itself (watchdog, handover): its own link, 0.5–1 s.
         case network
+        /// R2 item 6: an open stream's transport failed: a fleet event, 0–10 s.
+        case reset
         case server
         case planned
     }
@@ -455,7 +461,12 @@ final class RealtimeClient: ObservableObject {
             reconcile.set(nil)
             guard !Task.isCancelled, canConnect else { return nil }
             if now() - stream.connectedAt >= configuration.sustainedConnection { attempt = 0 }
-            let cause: DropCause = stream.plannedClose ? .planned : (stream.failed || stream.abandoned ? .network : .server)
+            // `abandoned` first: the watchdog's cancel also makes the read throw.
+            let cause: DropCause =
+                stream.plannedClose ? .planned
+                : stream.abandoned ? .network
+                : stream.failed ? .reset
+                : .server
             return reconnectDelay(after: cause)
         }
     }
