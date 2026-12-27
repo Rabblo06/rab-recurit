@@ -235,11 +235,11 @@ describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
     const token = await staleToken(manager);
     expect((await stepUpWith(token, { currentPassword: 'not-the-password' })).status).toBe(403);
     // Owner H87: staff deactivate / reactivate (the probes here) no longer ask for a step-up, so the grant is checked directly.
-    await expect(stepUp.assertRecentStepUp({ organisationId: manager.organisationId, workspaceId: manager.workspaceId, userId: manager.userId, role: '', sessionId: sidOf(token) })).rejects.toMatchObject({ response: { code: 'STEP_UP_REQUIRED' } });
+    await expect(stepUp.assertRecentStepUp({ organisationId: manager.organisationId, workspaceId: manager.workspaceId, userId: manager.userId, sessionId: sidOf(token) })).rejects.toMatchObject({ response: { code: 'STEP_UP_REQUIRED' } });
     const granted = await stepUpWith(token, { currentPassword: manager.password });
     expect(granted.status).toBe(200);
     expect(granted.body.mfa).toBe(false);
-    await expect(stepUp.assertRecentStepUp({ organisationId: manager.organisationId, workspaceId: manager.workspaceId, userId: manager.userId, role: '', sessionId: sidOf(token) })).resolves.toBeUndefined();
+    await expect(stepUp.assertRecentStepUp({ organisationId: manager.organisationId, workspaceId: manager.workspaceId, userId: manager.userId, sessionId: sidOf(token) })).resolves.toBeUndefined();
     const role = await http().post('/rest/v1/roles').set(bearer(token)).send({ name: `Ok ${randomUUID().slice(0, 6)}`, assignableToMembers: true, readAllObjects: false, objects: [] });
     expect(role.status).toBe(201);
     expect((await http().delete(`/rest/v1/roles/${role.body.id}`).set(bearer(token)).send()).status).toBe(204);
@@ -258,14 +258,14 @@ describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
   it('a FRESH sign-in counts as the step-up for its own session (no prompt right after signing in); a refresh never creates one', async () => {
     // Owner H87: staff deactivate / reactivate (the probes here) no longer ask for a step-up, so the grant is checked directly.
     const fresh = await factory.login(manager, { applicationTarget: 'manager_web' });
-    await expect(stepUp.assertRecentStepUp({ organisationId: manager.organisationId, workspaceId: manager.workspaceId, userId: manager.userId, role: '', sessionId: sidOf(fresh) })).resolves.toBeUndefined();
+    await expect(stepUp.assertRecentStepUp({ organisationId: manager.organisationId, workspaceId: manager.workspaceId, userId: manager.userId, sessionId: sidOf(fresh) })).resolves.toBeUndefined();
 
     // Mobile-style login (refresh token in the body) → expire the grant → refresh → still refused.
     const tokens = await factory.loginTokens(manager);
     await redis.client.del(grantKey(sidOf(tokens.accessToken)));
     const refreshed = await http().post('/rest/v1/auth/refresh').set('x-client-platform', 'mobile').send({ refreshToken: tokens.refreshToken });
     expect(refreshed.status).toBe(200);
-    await expect(stepUp.assertRecentStepUp({ organisationId: manager.organisationId, workspaceId: manager.workspaceId, userId: manager.userId, role: '', sessionId: sidOf(refreshed.body.accessToken) })).rejects.toMatchObject({ response: { code: 'STEP_UP_REQUIRED' } });
+    await expect(stepUp.assertRecentStepUp({ organisationId: manager.organisationId, workspaceId: manager.workspaceId, userId: manager.userId, sessionId: sidOf(refreshed.body.accessToken) })).rejects.toMatchObject({ response: { code: 'STEP_UP_REQUIRED' } });
   });
 
   it('ABUSE: an MFA-ENROLLED actor must present the code — password alone grants nothing; the code is single use', async () => {
