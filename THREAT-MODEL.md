@@ -16216,3 +16216,36 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **The cache is never an access control.** The server authorises every request (guard → service → org-scoped query → RLS) and stays the source of truth.
 - **SQL:** none. **Server:** no change.
 - **Tests:** `cache-policy.spec.tsx` (also: unclassified keys fail closed; key-factory keys swept; widened sensitive-segment sweep), `normalized-cache.spec.tsx`, `focus-marking.spec.tsx`, `features/venues/CreateVenueDrawer.spec.tsx` (edit updates every cached list without a refetch), `RoleEditor.spec.tsx` (a cached definition with a since-removed permission is never shown, editable or saved), `PayrollRunsView.spec.tsx` (a cached payroll.approve never shows Finalise), `AiAgentsU6.spec.tsx` (the agent role saves from the fresh flags), `ShiftApprovalDrawer.spec.tsx` (a cached pay rate never shows beside Approve).
+
+## 2026-12-27 — H87: custom role create / update / delete no longer ask for a step-up (lane h87, PR h87-4; owner decision H87, 26 Dec 22:38; no SQL)
+
+- **Surface:** `packages/rab-server/src/modules/identity/services/role.service.ts`: `create`, `update` and `delete` no longer call `StepUpReauthService.assertRecentStepUp` (`role.create`, `role.update`, `role.delete`); the service no longer injects `StepUpReauthService`.
+- **Owner decision H87:** "remove the other step-up checks like Twenty, except payroll approval and payment actions, which keep their check." Call-site list: plan-docs/h87-CALLSITES.md, row 17 (built after #522, as agreed).
+- **Twenty reference (behaviour only):** Twenty has exactly four step-up call sites (`user/user.resolver.ts:799`, `two-factor-authentication/two-factor-authentication.resolver.ts:333`, `two-factor-authentication/services/two-factor-authentication-recovery.service.ts:116`, `admin-panel/services/admin-panel-server-admin.service.ts:77`). Its role writes (`metadata-modules/role/role.resolver.ts`) run their access policy only.
+- **Actor → action → consequence considered:**
+  - *A stolen but live manager session:* it can now define, change or delete its workspace's custom roles without re-entering the password. This is the control H87 removes; see the trade-off below.
+  - *A caller without `role.manage`:* still 403 from `PermissionGuard(ROLE_MANAGE)`, and again from the service's own re-check for a direct call.
+  - *Another workspace's or organisation's role:* still 404 (workspace-scoped role lookup since #522, plus RLS).
+  - *Escalation through a role definition:* unchanged. `validateDefinitionTx` still refuses flags the caller may not grant, and system roles and agent roles cannot be changed here.
+  - *Admin Inspect:* the step-up's own inspect refusal is gone. Writes while inspecting are still refused by `JwtAuthGuard` (`INSPECT_READ_ONLY`), by `PermissionGuard`, and by the read-only tenant transaction in PostgreSQL.
+- **SECURITY TRADE-OFF**
+  ```
+  SECURITY TRADE-OFF
+  Decision:   Custom role create / update / delete run on any live session that holds role.manage, with no recent
+              step-up (re-entered password, plus the code when enrolled).
+  Reason:     Owner decision H87 (26 Dec 2026): remove the other step-up checks like Twenty; only payroll approval and
+              payment actions keep theirs.
+  Risk:       Someone holding a stolen live manager session can change what the workspace's custom roles allow without
+              knowing the password.
+  Mitigation: The permission flag, the service re-check, the workspace-scoped lookup, RLS and the definition validation
+              (no flag the caller cannot grant, system and agent roles locked) are unchanged. Every write is audited
+              (role.created / updated / deleted) and bumps the holders' security version. Sessions keep their idle and
+              absolute limits. Admin Inspect stays read-only.
+  Reversal:   Restore the three assertRecentStepUp calls and the StepUpReauthService injection.
+  ```
+- **Not changed:** payroll approval / finalise / adjustment / holiday-pay step-ups (byte-for-byte); the step-up mechanism itself; every other step-up site (separate h87 PRs or tw-be).
+- **SQL:** none.
+- **Tests:**
+  - New `__tests__/integration/h87-roles-no-step-up.integration.spec.ts`: a stale session (no grant) creates, updates and deletes a role, each audited, with no step-up refusal.
+  - ABUSE: without `role.manage` every write is 403 over HTTP; service-direct calls with no session still re-check it (403); another organisation's manager gets 404 on update and delete; nothing changes on any denial.
+  - Updated: `role-service-org-pin.spec.ts` (constructor), `lane-d-step-up-adoption` (three role rows leave the stale-session matrix; the MFA-enrolled test checks the grant directly instead of probing a role create), `account-security-sso` (P6 enrolled SSO test checks the grant directly).
