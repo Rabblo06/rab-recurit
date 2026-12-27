@@ -4,6 +4,7 @@ import {
   confirmSettingsEnrolment,
   disableTwoFactor,
   mfaErrorMessage,
+  normalizeRecoveryCode,
   otpauthLabel,
   proofFailureOf,
   regenerateRecoveryCodes,
@@ -49,6 +50,26 @@ describe('challengeFailureOf (the server’s failure states, never a client coun
       ),
     ).toEqual({ kind: 'rate-limited', minutes: 2 });
     expect(challengeFailureOf(httpError(500, {})).kind).toBe('other');
+  });
+
+  it('tw-be C2: the recovery-code limit is the same cooldown as the code limit', () => {
+    expect(
+      challengeFailureOf(
+        httpError(429, { code: 'MFA_RECOVERY_RATE_LIMITED', retryAfter: 900 }),
+      ),
+    ).toEqual({ kind: 'rate-limited', minutes: 15 });
+    expect(
+      mfaErrorMessage(
+        httpError(429, { code: 'MFA_RECOVERY_RATE_LIMITED', retryAfter: 60 }),
+      ),
+    ).toBe('Too many attempts. Please try again in 1 minute.');
+  });
+
+  it('tw-be C3: a recovery code loses spaces and dashes and is upper-cased; letters are never rewritten', () => {
+    expect(normalizeRecoveryCode(' abcd-efgh jkmn\tpqrs ')).toBe(
+      'ABCDEFGHJKMNPQRS',
+    );
+    expect(normalizeRecoveryCode('o0il-1')).toBe('O0IL1');
   });
 
   it('tries-left copy', () => {
@@ -121,6 +142,45 @@ it('the three self-service calls opt out of the global step-up prompt (the dialo
   ]);
 });
 
+describe('disableTwoFactor (owner rules R.1: the server says whether this session ended)', () => {
+  it('204 (an older server, no body) → still signed in', async () => {
+    post.mockResolvedValueOnce({ status: 204, data: undefined });
+    await expect(disableTwoFactor({ code: '123456' })).resolves.toEqual({
+      signedOut: false,
+    });
+    post.mockResolvedValueOnce(undefined);
+    await expect(disableTwoFactor({ code: '123456' })).resolves.toEqual({
+      signedOut: false,
+    });
+  });
+
+  it('200 { signedOut: true } → signed out (every session revoked, this one included)', async () => {
+    post.mockResolvedValueOnce({ status: 200, data: { signedOut: true } });
+    await expect(disableTwoFactor({ code: '123456' })).resolves.toEqual({
+      signedOut: true,
+    });
+  });
+
+  it('only a literal true counts: "true", 1 or false are the 204 case', async () => {
+    for (const signedOut of ['true', 1, false, null]) {
+      post.mockResolvedValueOnce({ status: 200, data: { signedOut } });
+      await expect(disableTwoFactor({ code: '123456' })).resolves.toEqual({
+        signedOut: false,
+      });
+    }
+  });
+
+  it.each(['MFA_REQUIRED_BY_ORGANISATION', 'MFA_REQUIRED_BY_POLICY'])(
+    'while the organisation requires it (403 %s) it rejects, with its own copy',
+    async (code) => {
+      const refusal = httpError(403, { code });
+      post.mockRejectedValueOnce(refusal);
+      await expect(disableTwoFactor({ code: '123456' })).rejects.toBe(refusal);
+      expect(mfaErrorMessage(refusal, 'x')).toMatch(/can’t be turned off/);
+    },
+  );
+});
+
 describe('confirmSettingsEnrolment', () => {
   it('a wrong code (400 MFA_CODE_INVALID) rejects once, through the normal error path, with no retry', async () => {
     post.mockRejectedValueOnce(httpError(400, { code: 'MFA_CODE_INVALID' }));
@@ -158,7 +218,10 @@ it('otpauthLabel reads the issuer and account from the server URI', () => {
 });
 
 it('feedback follow-up: a 5xx says what failed (the caller’s fallback), not the generic text', () => {
-  expect(mfaErrorMessage(httpError(503, { message: 'Internal server error' }), 'Couldn’t turn off two-factor authentication. Try again.')).toBe(
-    'Couldn’t turn off two-factor authentication. Try again.',
-  );
+  expect(
+    mfaErrorMessage(
+      httpError(503, { message: 'Internal server error' }),
+      'Couldn’t turn off two-factor authentication. Try again.',
+    ),
+  ).toBe('Couldn’t turn off two-factor authentication. Try again.');
 });

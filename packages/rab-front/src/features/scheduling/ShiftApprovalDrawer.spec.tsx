@@ -105,3 +105,24 @@ describe('Phase C1: the staffing board refreshes at once after approve / decline
     expect(spy).toHaveBeenCalledWith({ queryKey: ['venue-offers'] });
   });
 });
+describe('§4 review F5: the pay rate next to Approve is always the one read since the drawer opened', () => {
+  it('a cached £12.00 rate is never shown beside an enabled Approve; the fresh £13.00 is', async () => {
+    const base = mock.get.getMockImplementation()!;
+    let answer: (value: { data: unknown }) => void = () => undefined;
+    const shift = { id: 'shift-1', venueId: 'venue', jobRoleId: 'role', status: 'pending_manager_approval', requiredCount: 3, startsAt: '2026-10-01T12:00:00Z', endsAt: '2026-10-01T18:00:00Z', breakMinutes: 30, payRatePence: 1300 };
+    mock.get.mockImplementation(async (url: string, options?: never) => {
+      if (url === '/shifts/shift-1') return new Promise((resolve) => { answer = resolve; });
+      return base(url, options);
+    });
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 60_000 }, mutations: { retry: false } } });
+    qc.setQueryData(['shift', 'shift-1'], { ...shift, payRatePence: 1200 });
+    render(<QueryClientProvider client={qc}><ShiftApprovalDrawer /></QueryClientProvider>);
+    open();
+    await waitFor(() => expect(mock.get).toHaveBeenCalledWith('/shifts/shift-1'));
+    expect(screen.queryByText(/£12\.00/)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Approve' })).toBeNull();
+    await act(async () => answer({ data: shift }));
+    expect(await screen.findByText(/£13\.00/)).toBeTruthy();
+    expect(screen.queryByText(/£12\.00/)).toBeNull();
+  });
+});
