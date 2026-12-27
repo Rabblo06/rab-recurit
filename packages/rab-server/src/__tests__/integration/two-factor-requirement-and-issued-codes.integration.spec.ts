@@ -524,14 +524,49 @@ describeIfDb('PR 4: two-factor switch and issued recovery codes (integration)', 
       }
     });
 
-    it('R.1: with the switch off the factor goes off and EVERY session ends, this one included ({ signedOut: true })', async () => {
+    it('R.1: with the switch off the factor goes off and EVERY session ends: the calling token, a web cookie session and a mobile refresh token ({ signedOut: true })', async () => {
       const member = await factory.createInternalManager(orgA, { label: 'pr4-r1-off' });
       const token = await enrolIssuer(member);
+      // Review of #512, L2: two more sessions, signed in AFTER enrolment (enrolment ends the others) through the real
+      // challenge: a web console cookie session and a phone with a refresh token. The disable then runs from the first.
+      const ORIGIN = 'http://localhost:5173';
+      const webChallenge = await http().post('/rest/v1/auth/login').set('Origin', ORIGIN).send({ email: member.email, password: member.password });
+      expect(webChallenge.status).toBe(409);
+      const web = await http().post('/rest/v1/auth/mfa/challenge/verify').set('Origin', ORIGIN).send({ challengeToken: webChallenge.body.challengeToken, code: await freshCode(member) });
+      expect(web.status).toBe(200);
+      const sessionCookie = ([] as string[])
+        .concat(web.headers['set-cookie'] ?? [])
+        .map((c) => /^((?:__Host-)?crewflow_session)=([^;]+)/.exec(c))
+        .find((m): m is RegExpExecArray => m !== null);
+      expect(sessionCookie).toBeDefined();
+      const withCookie = (req: request.Test) => req.set('Origin', ORIGIN).set('Cookie', `${sessionCookie![1]}=${sessionCookie![2]}`);
+      expect((await withCookie(http().get('/rest/v1/auth/mfa'))).status).toBe(200);
+      const phoneChallenge = await http()
+        .post('/rest/v1/auth/login')
+        .set('x-client-platform', 'mobile')
+        .set('x-client-capabilities', 'mfa-verify')
+        .send({ email: member.email, password: member.password });
+      expect(phoneChallenge.status).toBe(409);
+      const phone = await http()
+        .post('/rest/v1/auth/mfa/challenge/verify')
+        .set('x-client-platform', 'mobile')
+        .set('x-client-capabilities', 'mfa-verify')
+        .send({ challengeToken: phoneChallenge.body.challengeToken, code: await freshCode(member) });
+      expect(phone.status).toBe(200);
+      const refreshToken = phone.body.refreshToken as string;
+      expect(refreshToken).toBeTruthy();
+
       const res = await disable(token, member, await freshCode(member));
       expect(res.status).toBe(200);
       expect(res.body).toEqual({ signedOut: true });
       expect((await factorRow(member)).totp_enabled).toBe(false);
       expect((await http().get('/rest/v1/auth/mfa').set(bearer(token))).status).toBe(401);
+      expect((await withCookie(http().get('/rest/v1/auth/mfa'))).status).toBe(401);
+      const refreshed = await http().post('/rest/v1/auth/refresh').set('x-client-platform', 'mobile').send({ refreshToken });
+      expect(refreshed.status).toBe(401);
+      expect(refreshed.body.accessToken).toBeUndefined();
+      expect(await admin.query(`SELECT 1 FROM core.user_session WHERE user_id = $1 AND revoked_at IS NULL`, [member.userId])).toEqual([]);
+      expect(await admin.query(`SELECT 1 FROM core.refresh_token WHERE user_id = $1 AND revoked_at IS NULL`, [member.userId])).toEqual([]);
       // A fresh sign-in is password-only again (two-factor is optional while the switch is off).
       expect((await passwordLogin(member)).status).toBe(200);
     });

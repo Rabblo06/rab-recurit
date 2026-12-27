@@ -72,8 +72,9 @@ export abstract class IssuedRecoveryCodeStore {
   /**
    * The locking peek of the redeem path (`SELECT … FOR NO KEY UPDATE`, TW-5 revision 4): the live, unexpired, unrevoked code with this hash,
    * or null. Run in the SAME transaction as `consume`, so a refusal between them (the PR 4a capability gate) rolls back
-   * with the code still unused. The match is a hash equality done by the database on the SHA-256 of an 80-bit code
-   * (no timing-sensitive comparison in application code); the presented code itself is never logged or stored.
+   * with the code still unused. The match is a hash equality done by the database on the SHA-256 of a 100-bit code
+   * (20 Crockford base32 symbols; no timing-sensitive comparison in application code); the presented code itself is never
+   * logged or stored.
    */
   abstract findRedeemable(manager: EntityManager, userId: string, codeHash: string): Promise<IssuedRecoveryCodeRow | null>;
 
