@@ -16248,7 +16248,7 @@ no reuse detection.
     `RefreshTokenService` revoke method); `session-revoke-lock-order.arch.spec.ts`; `refresh-token.service.spec.ts`
     (database-clock expiry, missing-row rule); `cookie-csrf.util.spec.ts` and `origin-trust.integration.spec.ts`
     (BUG-028: form, text/plain and untrusted-Origin JSON refused with no cookie; web and phone refresh still work).
-  - **Known pre-existing race, pending an owner decision (H71, #499 re-review L-B; not fixed in this PR):** a password
+  - **Known pre-existing race (H71, #499 re-review L-B; history, closed below by H71 (a)):** a password
     sign-in that runs while a CEO or platform admin turns "password sign-in" off for the organisation can still issue a
     new password session. `completeLogin` reads `password_auth_enabled` without a lock, so a sign-in that read `true`
     commits its session after the change, and `PasswordSessionRevocationService` (which ran inside the change's
@@ -16272,7 +16272,8 @@ no reuse detection.
     disagree. Lock order: the login takes no lock that the switch-off holds before its UPDATE, so there is no cycle.
   - **Abuse cases / tests:** `password-sign-in-switch-race-h71.integration.spec.ts` (two connections, both orders, the
     waiting backend seen in `pg_stat_activity`; uniform 401; no live session left; audited; ordinary sign-in unchanged).
-- **H69 (1b), owner 2026-12-26 — a renew from a new client is audited** (SQL draft TW-10, waits for the owner).
+- **H69 (1b), owner 2026-12-26 — a renew from a new client is audited** (SQL draft TW-10, approved by the owner as
+  part of H88, 27 Dec 18:30).
   - Threat: without rotation, a stolen refresh token renewed elsewhere looked like the victim's own session.
   - Control: the renew's last transaction reads `SELECT host(ip_address) AS ip, user_agent FROM core.user_session
     WHERE id = $1` (tenant-bound, RLS) and, when the request's IP or user agent differs from the sign-in values, writes
