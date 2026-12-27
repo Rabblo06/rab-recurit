@@ -16248,7 +16248,7 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   - An admin with a stolen session (no authenticator) hands Inspect to an accomplice admin, or to themselves: the change
     needs the actor's OWN two-factor and a fresh current code in that request (`assertFreshCurrentCode`; owner H100, Twenty
     admin-panel-server-admin.service.ts:74-86): no code → 403 `STEP_UP_MFA_REQUIRED`, wrong or replayed → 403
-    `STEP_UP_MFA_INVALID`, actor without two-factor → 403 `MFA_ENROLMENT_REQUIRED`; each audited (`auth.step_up_failed`),
+    `STEP_UP_MFA_INVALID`, actor without two-factor → 403 `STEP_UP_MFA_ENROLMENT_REQUIRED`; each audited (`auth.step_up_failed`),
     nothing changes. A session step-up grant never stands in. Never yourself: 409 `PLATFORM_ADMIN_SELF_ACCESS_CHANGE`.
   - The right is switched off while an inspect session is open: the guard re-reads it per request (the header stops
     resolving at once) and the PATCH ends that admin's open inspect rows in the same transaction.
@@ -16268,7 +16268,7 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   nothing written); the right without two-factor 403, two-factor without the right 403, both → 201; the right switched
   off makes an open session read as the admin again; a fresh code gives the right (audited before → after) and taking it
   away ends the open inspect session; no code / wrong / replayed → 403 with nothing changed; an actor without two-factor →
-  403 `MFA_ENROLMENT_REQUIRED`; never yourself 409; not an admin / unknown → 404 (no code spent); plain manager 403;
+  403 `STEP_UP_MFA_ENROLMENT_REQUIRED`; never yourself 409; not an admin / unknown → 404 (no code spent); plain manager 403;
   bad body 400; a re-grant starts false; no tenant context → no row. Unit: the migration's post-condition and refusals.
   The suites that read through Inspect (admin-inspect-*, sc05, profile-devices-sessions, navigation-layout) now use an
   admin with the right and two-factor (`TestIdentityFactory.loginInspectReady`); lane-d's inspect row now expects the
