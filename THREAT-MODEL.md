@@ -15331,6 +15331,166 @@ own; no tenant context → 0 everywhere and no ledger row readable.
 - **One switch:** `resumeRefreshIsBackground` in `resume_gate.dart` (H18 a). Setting it to `false` restores "resume counts as activity" everywhere at once; tab and screen switches are never marked either way (H18 b).
 - **Security trade-off (vetoable):** a person who reopens the app and only reads (no tap, no pull-to-refresh) no longer extends their idle window; their next real action does. Same rule and wording as iPhone #457.
 
+## 2026-12-22 — Web WB3: cache headers (owner H24, corrected 23 Dec 2026 11:05); WB2 full reload on sign-out; WB1 Offers poll 30 s
+
+Owner answers WB1-WB3 (OWNER-ANSWERS-AUDIT-2026-12-19), then H24 as corrected on 23 Dec 2026 at 11:05 (verbatim):
+"no-store (never cached) applies to: sign-in, sign-out, refresh, MFA and password-reset endpoints; account, security and
+admin settings; payroll, timesheets, attendance and invoices; staff personal details; every response that sets a
+cookie; error responses. All other API responses (shift lists, offers, notifications, dashboards and other polled data)
+get `private, no-cache` plus an ETag. The browser has to check with the server before reusing them, and an unchanged
+response gets a 304, as #439 does today. Keep #439's 304 behaviour working on web and mobile. Pages and files stay as
+before: hashed static files are cached long-term, and index.html is no-cache."
+
+- **Threat (WB3):** a person signs out on a shared computer, and the next person reads the earlier person's payroll,
+  timesheets, staff details, identity or tokens from the browser's HTTP cache (back button, disk cache, devtools), or a
+  shared cache between the browser and the API keeps a copy of an authenticated answer; or a stale `index.html` keeps
+  an old build (and its old security fixes) running.
+- **Control, API (`engine/core-modules/http-cache/cache-control-policy.ts`):** only two values ever leave the API.
+  `no-store` on every route under `NO_STORE_ROUTES` (each prefix and every path below it): `/auth` (sign-in, sign-out,
+  refresh, identity, MFA and step-up, set / forgot / reset password, OAuth, login handoff), `/invitations` and
+  `/member-invitations` (first password), `/profile`, `/email-change`, `/push/devices` (account settings),
+  `/workspace` (workspace settings, including `/workspace/security`), `/roles`, `/ai/settings`, `/audit-logs`, `/admin`
+  (admin settings and the platform admin panel), `/payroll`, `/timeline/payroll-records`, `/reports` (timesheet,
+  attendance and payroll exports), `/attendance`, `/timeline/attendance`, `/staff`,
+  `/timeline/staff`, `/staff-documents`, `/files`, `/time-off`, `/me/time-off`, `/managers`, `/venue-managers`,
+  `/org-admin/venue-managers`, `/members` (personal details); any path with a `role-rates` (pay rates),
+  `reset-password` or `mfa` segment under any prefix; the class is decided on the lower-cased path, because Express
+  matches routes case-insensitively (`/rest/v1/Payroll` reaches the payroll handler); also on every response that sets a cookie, every status
+  400 and above (guards, Nest's 404 for an unknown route, the exception filter, a body the JSON parser refuses) and any
+  path outside `/rest/v1`. Everything else is `private, no-cache`, with Express's ETag on every JSON body (and the
+  notification routes' own tag, #439), so a browser or app revalidates and an unchanged answer is a 304. There is no
+  invoice endpoint yet; one must be added to the list.
+  `enforceCacheControl` wraps `res.writeHead`, so the value is decided when the status line is written, with the final
+  status and `Set-Cookie` known: a handler, an `@Header()`, a library or a header object handed straight to `writeHead`
+  cannot make an answer looser (it may make it `no-store`; the event stream keeps `private, no-cache, no-transform`).
+  Installed twice (idempotent): `app.use` first in main.ts (ahead of the body parsers) and `CacheControlMiddleware` for
+  every route in `AppModule.configure` (test bootstraps never run main.ts). Inline file previews were
+  `private, max-age=3600`; they are `no-store` now, and a signed S3 download asks the store for `no-store`.
+- **Control, edge Worker (`packages/rab-edge/src/worker.mjs`, second layer):** the API's `private, no-cache` (with its
+  ETag, so 304s keep working) or `no-store` passes through; a cookie, an error, a missing value or any other value
+  leaves as `no-store`. The edge's own 404/502 stay `no-store`.
+- **Control, web app files (`packages/rab-front/public/_headers`, applied by Cloudflare static assets; also emulated by
+  `packages/rab-edge/dev/serve-local.mjs` for the live e2e):** `/assets/*` (Vite's content-hashed JS, CSS, fonts,
+  images) `public, max-age=31536000, immutable`; every other path `no-cache` (index.html, the SPA fallback, unhashed
+  `public/` files); `no-store` on the page routes `/login`, `/oauth`, `/auth`, `/forgot-password`, `/reset-password`,
+  `/set-password`, `/activate-account`, `/accept-invitation`, `/confirm-email-change`, `/settings`, `/payroll`,
+  `/reports`, `/users`, and in advance `/timesheets`, `/attendance`, `/invoices`, `/staff`, each path and everything
+  below it. Rules match the request path, so a page route served as index.html gets its own rule.
+- **Unchanged:** sign-out (`POST /auth/logout`) still sends `Clear-Site-Data: "cache"`, so what `private, no-cache`
+  let the browser keep is dropped at sign-out; the server-side revoke, cookies, CSRF, MFA, idle sign-out and
+  one-address sign-in are untouched.
+- **Control (WB2):** every web sign-out (settings Log out, the onboarding sign-out, the wrong-workspace gate, the
+  onboarding route guard, and a sign-out broadcast from another tab) clears this tab's `sessionStorage` and does a full
+  page load of `/login`, so no React state, query cache or in-memory token survives into the next session. If the
+  server revoke fails, the warning toast is kept in `sessionStorage` across the reload and shown once on the login page.
+- **WB1:** the Offers venue-request poll (now BUG-006's server-paged infinite query) runs every 30 s (was 10 s) on the
+  shared polling policy (jitter, paused when the tab is hidden).
+- **Tests:** `cache-control.middleware.spec.ts` (the policy table for every no-store class and the polled routes;
+  errors, cookies and looser handler values; a polled route's 304 with Express's tag and the #439 tag; 401 / 404 /
+  unknown-route 404 / 500 / parser 400; a cookie on a polled route; `writeHead` header objects and arrays; HEAD and
+  OPTIONS; both bootstraps; a static check that no rab-server source sets a Cache-Control other than the two classes);
+  `cache-control-headers.integration.spec.ts` (real API on a migrated database: authenticated no-store endpoints, the
+  304 of polled lists and notifications, 401/404/400, sign-in with `Set-Cookie`, refresh and sign-out, and a sweep of
+  EVERY registered route, unauthenticated for every method and authenticated for every GET, asserting the class and
+  that no `private, no-cache` answer carries a cookie); `storage-s3-driver.integration.spec.ts`;
+  `packages/rab-edge/test/worker.test.mjs` and `static-cache-headers.test.mjs` (immutable / no-cache / no-store per
+  path through Cloudflare's rule semantics, one Cache-Control value per response, security headers kept, Cloudflare
+  limits, no unhashed file under `/assets/`, and a static check that every route in `rab-front/src/App.tsx` is
+  classified); `sign-out.spec.ts`, `LogoutDialog.spec.tsx`, `WorkspacePreparationScreen.spec.tsx`,
+  `Offers.venuePoll.spec.tsx`.
+- **Residual:** (1) the API no-store list is by route prefix: a new route with personal data outside it gets
+  `private, no-cache` until a prefix is added (the browser may keep it until sign-out clears it). Lists that show
+  names but are not on the owner's list (shifts, offers, venue offers, search, AI conversations) are
+  `private, no-cache`.
+  (2) The page-route rules are case-sensitive while React Router matches case-insensitively, so `/Payroll` gets
+  `no-cache` (the same static shell; no data is in it). (3) The Vercel config (`packages/rab-front/vercel.json`, the
+  temporary deploy, out of scope) and the Vite dev server set no H24 headers. (4) A Cloudflare zone setting (Browser
+  Cache TTL, a Cache Rule) could override what `_headers` sends; the owner's deploy steps check it. (5) `Clear-Site-Data`
+  is not honoured by every browser (older Safari). (6) The `/assets/*` rule matches the request path: a request for a
+  MISSING hashed file (an old chunk after a deploy) gets the SPA index.html with `immutable`, kept under that dead URL; a
+  new build never reuses a missing name and Cloudflare uploads all assets before a version goes live. A 404 for missing
+  assets would need the Worker to run first for `/assets/*` (every asset request billed as a Worker request), left to
+  the owner. (7) A malformed request line, 431 or socket timeout answered by Node itself carries no API header; through
+  the edge it gets `no-store`.
+
+## 2026-12-22 — C1 session cache: HKDF/HMAC key, session-id and per-user/organisation index keys, immediate deletes (branch feat/c1-session-cache-invalidation; owner decisions C1 (a), C2 (b), H12, H13, H19; flag stays OFF; no SQL, no migration)
+
+- **What is cached:** for a cookie (web) request only, the result of `core.auth_find_session_by_web_token_hash($1)`:
+  `{sessionId, userId, organisationId, applicationTarget, absoluteExpiresAt}`. Nothing that grants anything: no roles,
+  permissions, status, revocation or idle state. Bearer requests never touch the cache. Behind
+  `USER_SESSION_CACHE_ENABLED`, which stays `false` in the env defaults and in both compose files (switching it on is a
+  later PR, owner H14).
+- **Liveness is never cached.** A hit skips only the lookup statement and its pool checkout (`RESET ROLE`): 2 statements
+  per cookie request. `AuthSecuritySnapshotService.build` (the `WITH user_row ... live ... credential_mismatch` statement,
+  then `assertLivenessFlags`/`assertActive`) still runs in PostgreSQL on every request, hit or miss, and binds
+  `live` to `family_id + user_id + organisation_id` and `credential_mismatch` to the presented cookie's hash (F-06). A
+  stale or forged entry therefore cannot name another session, user or organisation: PostgreSQL refuses it (401).
+- **Key derivation (H12):** `K = HKDF-SHA256(auth-context MAC key, salt empty, info 'crewflow/c1-session-cache/v1', 32)`
+  in `keyring.util.ts` (`resolveUserSessionCacheKey`), the one place it is derived. No new env var or secret. Keys are
+  `crewflow:{env}:usersession:v1:{kind}:HMAC-SHA256(K, kind + '\n' + value)` for kinds `tok` (cookie hash → entry),
+  `sid`, `user`, `org` (index sets). A Redis reader sees no token hash, session id, user id or organisation id (tests:
+  the key is not sha256 of the hash, differs from the MAC key and the other derived keys, and differs per environment).
+  The key, tokens and hashes are never logged.
+- **Owner H19 (2026-12-23), verbatim:** "the Redis cache lasts at most 60 s; every revoke deletes the cache key, then
+  re-checks; if Redis is down, it falls back to PostgreSQL (fail closed)." How each rule is met is in the three bullets
+  below (TTLs, Invalidation + L3 re-check, Failure modes). Also from H19: `bumpRole` stays unhooked; the platform-admin
+  revoke IS hooked (defence in depth); deletes keep running with the flag off.
+- **TTLs (H19 rule 1):** an entry lives `min(USER_SESSION_CACHE_TTL_SECONDS, 60 s, until the session's absolute expiry)`
+  (TO-4). 60 s is a hard-coded ceiling (`USER_SESSION_CACHE_MAX_TTL_SECONDS`); `USER_SESSION_CACHE_TTL_SECONDS` (1–60,
+  default 60) can only shorten it: a value above 60, below 1 or not a whole number refuses to boot (no override), and the
+  service clamps to 60 again (and caches nothing on a non-integer), so not even a validation bypass can raise it. Each fill does one MULTI: SET the entry,
+  then SADD + EXPIRE 120 s on its `sid`, `user` and `org` index sets (H13: an index always outlives what it lists). If
+  that MULTI fails, the entry is deleted again and the request continues uncached.
+- **Invalidation (immediate, after commit):** each revoke primitive calls `invalidateUserSessionCacheAfterCommit`, which
+  runs the delete through `AfterCommitPublisher` on the outermost commit (never before it; nothing on rollback), or at
+  once with no open transaction. A delete is SMEMBERS of the index, then DEL of every listed entry plus SREM of just
+  those members, in batches of 500. H19 rule 2, "deletes the cache key, then re-checks": after each pass the index is read
+  again and anything a concurrent fill added meanwhile is deleted too (at most 3 passes; deleting more than needed is
+  always safe). The authoritative re-check of such a fill is PostgreSQL's (next bullet). Hooked: `RefreshTokenService.revokeFamily` (session; also `revokeByToken`),
+  `revokeAllForUser` (user), `revokeAllForUserExcept` (user, so the kept session refills on its next request),
+  `revokeAllForOrganisation` (organisation), `SecurityVersionService.bumpUser` (user), `bumpOrganisation`
+  (organisation), `bumpPlatformAdmin` (user), `revokeSessionsForPrivilegedGrant` (user), and (H19, defence in depth)
+  `PlatformAdminService.revoke` (user; its own raw `UPDATE core.platform_admin`, unchanged). Through these primitives:
+  logout, session supersede, refresh reuse detection, login handoff, password change/reset/admin reset, MFA
+  enable/disable/admin reset, admin sign-out everywhere, account/staff/manager suspension, user deletion, email change,
+  profile session revokes (one, all, all-but-this), organisation suspension and auth-provider changes, membership
+  changes, onboarding hand-over, the containment script, platform-admin grant (service, CLI, bootstrap) and platform-admin
+  revoke.
+- **L3 re-check after caching:** the guard writes the entry BEFORE the liveness statement runs, so that statement is the
+  re-read. Any 401 for a cookie request that hit or filled the entry deletes that entry (`dropRefusedSessionCacheEntry`).
+  So a revoke that commits between the lookup and the SET (the race) cannot leave a usable entry. 503s and the flag being
+  off delete nothing.
+- **Failure modes (fail closed, H19 rule 3):** Redis down, slow (150 ms command timeout, no offline queue), refusing (ACL)
+  or erroring → a GET is a miss and the request takes the uncached PostgreSQL path (the lookup and the liveness statement
+  both run in PostgreSQL), so a revoked session is refused; never fail open. A failed or timed-out SET leaves the request
+  uncached and deletes the entry again (best effort), so a half-applied MULTI never leaves an unindexed entry. A failed, skipped (in-flight cap) or
+  savepoint-discarded delete is logged as a warning (kind and reason only, no key or id) and never turns a successful
+  revoke into a failure. Warnings are throttled to one per 30 s per operation.
+- **Residual window:** an entry whose delete failed can live up to 60 s. During that time every request using it is still
+  refused by PostgreSQL liveness (and the refusal tries the delete again), so the residual is extra Redis reads, not
+  access. Deletes run even with the flag off (H19: keep), so turning the flag off and on cannot resurrect entries. Not
+  hooked, with the reason (H19: leave): `bumpRole` (no user or organisation to index; the entry holds no role data, and
+  roles are re-read every request).
+- **Known gap (H19 answer 4):** the A7 census job (counting live cache entries against live sessions) does not exist on
+  main; the PR that switches the flag on adds it. Until then the flag stays off.
+- **Tenant isolation:** the `org`/`user` index of organisation A lists only A's entries, so an organisation-wide revoke
+  for A deletes nothing of B's (integration test). The value comes only from the DB lookup keyed by the cookie hash.
+- **Tests:** unit (`user-session-cache.service.spec.ts`, `jwt-auth.guard.session-cache.spec.ts`,
+  `security-version.session-cache.spec.ts`, `after-commit-publisher.spec.ts`, `keyring.util.spec.ts`,
+  `refresh-token.service.spec.ts`, `request-path-redis-down.spec.ts`, and for H19 `env.validation.user-session-cache.spec.ts`
+  and `platform-admin.revoke-session-cache.spec.ts`), plus real-Redis integration
+  (`user-session-redis-cache.integration.spec.ts`, `auth-cache-integrity.integration.spec.ts`, both already run as the
+  restricted Redis user in CI). These cover the race, revoke followed by a request within 60 s, every revoke path, index
+  TTLs, a failed delete being logged while the request is still refused, Redis down, the key shape, tenant isolation, and
+  the statement count with the flag off and on (−2). H19 denials: a TTL above 60 refuses to boot, and a configured 600 s
+  (validation bypassed) still gives an entry of at most 60 s (unit and integration); a fill that lands while the revoke's
+  delete runs is deleted by the re-check pass, and the next request is refused; a revoke racing a fill whose guard-side
+  delete ALSO fails leaves a real HIT that PostgreSQL still refuses (401); Redis down for the revoke and the next request:
+  the revoke commits and the request is refused by PostgreSQL, a live session is served (guard unit test with the real
+  cache service over a dead Redis, including a read that times out, plus integration); the platform-admin revoke deletes
+  the demoted admin's entries after its commit (real cache service and after-commit publisher), and a refused, no-op or
+  rolled-back revoke (inspect-end or audit write failing after the hook) deletes nothing.
+
 ## 2026-12-22 — C2: the workspace routing cache is cleared by every state change that can make it wrong (owner decision TO-5, Phase D prerequisite; branch feat/c2-workspace-metadata-invalidation; no SQL; `WORKSPACE_METADATA_CACHE_ENABLED` stays OFF everywhere)
 
 - **What:** `WorkspaceMetadataCacheService` (the routing cache: workspace id → its READY physical schema, Redis, kind
@@ -15838,6 +15998,170 @@ Mitigation: only an empty or bootstrap-only database qualifies; every foreign, u
             refused at once; the limit is a hard total; nothing runs while waiting; every boot gate runs after it.
 Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour), or drop the emptyDatabase option in main.ts.
 ```
+
+## 2026-12-26 — Web sign-in follow-ups to tw-be's contract: recovery codes typed freely, an issued recovery code that resets the factor continues as setup, the new limiter answers (branch tw-fe/web-contract-followups; client only, no SQL, no server change)
+
+- **Surface:** `packages/rab-front/src/features/auth/` only: `authErrors.ts`, `mfa/mfaApi.ts`, `mfa/MfaChallengeStep.tsx`. The routes and bodies are tw-be's contract §7 (C1, C2, C3, 7.4b), plan-docs/tw-ADMIN-SIGNIN-LIKE-TWENTY.md. No new route, header or stored data. The challenge token stays in component state only.
+- **Twenty reference:** `twenty-front/src/modules/auth/sign-in-up/components/internal/SignInUpTwoFactorAuthenticationRecovery.tsx:60-101` (a recovery that returns a provisioning URI goes straight to setup, `:77-80`); `twenty-server/.../two-factor-authentication/services/two-factor-authentication-recovery.service.ts:386-437`.
+- **Actor → action → consequence considered:**
+  - *Someone redeems an issued recovery code in an organisation that requires two-factor:* the server turns the old factor off, revokes the other sessions and answers 409 `enroll` with a NEW challenge. The screen swaps to that token and shows setup. Nothing is issued until the new factor is confirmed; "Back to sign in" cancels the new challenge, never the spent one. A 409 that is not `enroll` is still shown as a failure, never as a reset. The setup screen opens with "Two-factor authentication was turned off for your account. Your organisation requires it, so set it up again now to finish signing in." only when the 409 body carries `twoFactorTurnedOff: true` (a literal `true`; security review 12-26, N2). Setup continues either way.
+  - *Someone redeems an issued recovery code where two-factor is not required (200 with `twoFactorTurnedOff: true`):* two-factor is never removed silently. Before the sign-in finishes, a screen says "Two-factor authentication was turned off for your account. Set it up again in Settings → Security." Focus is on "Continue", which is described by that line, and it finishes the sign-in exactly once. If finishing fails, the user is sent back to sign in, never retried on the spent challenge. The member's email (`issued_recovery_code_used`) is the server's job and depends on tw-be PR 4; no screen sends email. Until PR 4 ships, the server sends neither the field nor the email, and this screen simply never appears (review N3).
+  - *A reused or already-used code (TOTP or recovery):* the server's answer is identical to a wrong code (C2), so the screen shows the same words and the server's tries-left count. Nothing says the code was once valid.
+  - *Brute-forcing recovery codes:* the new 5-per-15-min limit (`MFA_RECOVERY_RATE_LIMITED`) ends at the same "Too many attempts" view as the code limit, with the server's minutes. The client never counts attempts itself.
+  - *Typing a recovery code with spaces, dashes or lower case:* stripped and upper-cased before the length check and the request. The button is enabled only at exactly 16 characters, and a forced submit of any other length sends nothing (review L4). Letters are never rewritten on the client; the server does its own O/0 and I/L/1 reading (C3). The field holds at most 64 characters, the server's ceiling.
+  - *The sign-in limiter's store is down:* the server refuses the sign-in (503 `RATE_LIMIT_UNAVAILABLE`, fail closed). The screen waits out the server's Retry-After and says sign-in is busy. It never says the credentials were wrong, and it never signs in.
+  - *Any of the three sign-in limits (email + IP, email, IP):* one message and the server's Retry-After (C1), so the answer never shows which limit was hit or whether the email exists. The copy is built from the Retry-After minutes only, never from the server's `message` (review L5).
+- **Not changed:** the uniform 401; challenge binding to the web transport; the 300 s challenge (C7; the copy already says "a few minutes"); step-up screens (H64 open).
+- **SQL:** none.
+- **Tests:** `authErrors.spec.ts` (C1: three buckets with different server messages and waits get copy that depends only on the minutes, the same from the header or the body; a 503 limiter refusal with its cooldown; another 503 unchanged); `mfaApi.spec.ts` (the recovery limit is a cooldown; normalisation never rewrites letters); `MfaChallengeStep.spec.tsx` (free-form entry waits for 16 characters and sends the normalised code; a used code gets the wrong-code answer; the recovery limit is a cooldown, not a restart; a reset continues as setup on the new token, with the turned-off line only when `twoFactorTurnedOff` is literally `true` (no field, or the string "true", shows setup without it); cancel after a reset cancels the new token; a 409 `verify` is not a reset; 17 characters keep the button disabled and a forced submit sends nothing; a 200 with `twoFactorTurnedOff` shows the notice, focuses "Continue" and finishes once; a 200 without it finishes at once; a failed finish after the notice ends at "We couldn't finish signing you in").
+
+## 2026-12-26 — A11 (a): a revoked session's open realtime streams close right after the revoke commits; the 30 s heartbeat stays the backstop (owner A11 via main, 26 Dec; branch feat/a11-realtime-kill-on-revoke; no SQL)
+
+- **Threat:** an attacker holding a stolen session keeps an open SSE stream (`GET /rest/v1/realtime/stream`) after the owner
+  of the account, an admin or "sign out everywhere" revokes that session. Before this change the stream kept receiving
+  events until its next heartbeat (`REALTIME_HEARTBEAT_INTERVAL_MS`, 30 s): up to 30 s of offer, shift, attendance,
+  notification and payroll-record events (ids and types only, never payloads) after the revoke.
+- **Control:** `RealtimeKillService.killAfterCommit(manager, targets, reason)` (engine/core-modules/realtime) publishes a
+  `session.kill` frame on `crewflow:{env}:rt:user:{userId}` after the revoke's OUTERMOST commit. It reuses the engine
+  `AfterCommitPublisher` (the same mechanism as the notify fast path and the audit-event producer): never inside the
+  transaction, discarded by any TypeORM-managed rollback on the query runner (savepoint included; a raw-SQL `ROLLBACK TO
+  SAVEPOINT` is not seen, so the follow-up registers kills outside raw savepoints: review L1), detached from the caller. The gateway
+  recognises the frame FIRST in its channel handler and, in every branch, never forwards it or any part of it: a frame for
+  this user and organisation whose selector matches (`all`, `session:<this session>`, `except:<another session>`) ends the
+  stream (`subscriber.complete()`); the client reconnects through `JwtAuthGuard`, which refuses the revoked session.
+- **Fail closed / never fail the revoke:** a kill frame for this user that cannot be read, or a stream with no session id,
+  closes. A failed, slow (2 s bound; the request-path client already fails fast) or unavailable Redis PUBLISH is one warning
+  with the reason code, the target count and the error NAME only (no ids, channel, URL or message) and never reaches the
+  revoke; the 30 s heartbeat (session liveness, security vector, mobile JWT `exp`) is unchanged and closes the stream anyway.
+  Bounded: 1,000 targets per call, 50 kills per transaction, 200 in flight. A no-op while `REALTIME_ENABLED` is false.
+- **Opening race (review L2):** Pub/Sub keeps no backlog, so a kill published before a new stream's subscription is live
+  is never seen. The gateway therefore re-reads the security vector once right after SUBSCRIBE: a revoke in that window
+  (it bumps the session's `security_version`) or an unreadable vector closes the stream before its first byte.
+- **Forgery:** Redis is private and never an authorisation boundary. A forged frame can only close streams (the client
+  reconnects); it can never open a stream, deliver data, or extend or restore a session. `session.kill` is not in
+  `KNOWN_REALTIME_EVENT_TYPES` (asserted at module load and in a test), so an outbox row of that type is refused by the
+  Worker as poison and never forwarded. The frame carries ids only (organisation, user, session selector): no reason,
+  actor, token or hash.
+- **Not in this PR:** the revoke call sites (auth/** and platform-admin/**: refresh-token, security-version,
+  mfa-management, password-session-revocation, admin-users, platform-admin, privileged-grant-session-reset) and the
+  `AuthModule` provider wiring, deferred by main until #499 merges (listed with file:line in the A11 plan). Until then the
+  service is not called and behaviour is exactly the heartbeat's. Main's rule for the follow-up: no new SQL. The
+  organisation id (and user ids) come from the caller where it already has them; where it does not
+  (`revokeAllForOrganisation`, `bumpRole`, `bumpOrganisation`, and any revoke or bump call made without the id to hand)
+  the close stays heartbeat-only (within 30 s), and the follow-up's entry names each such site.
+- **Tests:** `realtime-kill.spec.ts` (frame shape, UUID-only targets, every selector decision, fail-closed cases, the type
+  not forwardable); `realtime-kill.service.spec.ts` (nothing before the outermost commit, nothing after a rollback, at once
+  with no transaction, failure / not-ready / timeout never reach the caller and log names only, disabled no-op, bounds);
+  `realtime-gateway.controller.spec.ts` (each selector closes and frees the slot and subscription with nothing forwarded;
+  another session, the kept session, another user or organisation stays open; two sessions of one user; the heartbeat
+  backstop unchanged); `realtime-kill.redis.spec.ts` against a real Redis (the revoked session closes within 1 s of the
+  commit with a 60 s heartbeat, the other session stays open, a rolled-back revoke closes nothing).
+
+## 2026-12-26 — BUG-007 + WB4: Up next reads every row of its queues, and the payroll month once per open (owner B1 2026-12-19, P3; WB4 "fetch on open now"; branch fix/web-bug007-up-next)
+- **What changed (web only, `features/up-next/UpNext.tsx`):** the shifts, accepted-offers, venue-request and venue reads walk every page (`fetchAllPages`, pages of 200 until `total`) instead of one 100-row call. The payroll-month read (`GET /payroll/period`) no longer polls every 60 s; it is read each time Up next opens (`refetchOnMount: 'always'`, so also inside the app-wide 30 s cache window) and when the London month changes.
+- **Threats considered:**
+  - *Seeing more than one may see:* none. The same endpoints, filters and capability gates as before; every row still comes through the server's guard, service check, org-scoped query and RLS. Only the page count changed. Without `payroll.view` the payroll month is never requested (test).
+  - *Silent truncation hiding work (the bug):* an unfilled shift, an urgent offer or a pending venue request past row 100 was dropped, so the page said "Nothing needs immediate attention" or "You're up to date". Now every row is read; a failed page (including a 429 from the API's per-IP limit on a very large queue) or a list beyond the helper's 200-page cap fails the whole read and shows the section's retry, never a partial or empty queue (test).
+  - *Load:* a queue under 200 rows is still one request per poll; larger queues cost one request per 200 rows per poll (shifts and requests 60 s, offers 30 s, hidden tabs paused, ticks marked background, I1). The payroll month drops from one download a minute to one per open.
+  - *A 200 that is not the list (proxy HTML page, `{}`, `null`) or a list that moves between pages:* `fetchAllPages` (shared by Up next, Dashboard, Calendar, Reports and the scheduling pickers) now rejects the read (`ListUnreadableError`) instead of returning an empty or partial list, so no screen says "You're up to date" on a broken answer; a row id repeated across pages is the move signal, rows without an id are not checked (kept as before), and a short page while fewer than `total` rows are in hand is accepted (deletes mid-walk must not make the screen flap). `ListTooLargeError` is not retried (it would re-walk 200 pages): `App.tsx`'s default retry and `useRetryUnlessPermanent`.
+- **Not changed:** the timer rule (no elapsed time is computed here); server code; polling of the other three queues.
+- **SQL:** none.
+- **Tests:** `UpNext.paging.spec.tsx` (101 rows: the gap and the urgent offer at row 101 show; exactly 100: one request, row 100 used; 201 rows read with page 2 and exactly 200 stops at page 1; a pending request at row 101 is listed; empty queues show their empty states with one request each; the payroll month is read on open and again on a reopen inside 30 s; five minutes open re-reads shifts but not the payroll month; denial: no `payroll.view`, never requested; a 500 or 429 on page 2, a `{}`/`null`/HTML body from `/offers`, and page 2 repeating page 1's last row each show the Retry button, never an all-clear; a list past the page cap is walked once, not retried); `pagination.spec.ts` (non-list bodies on page 1 and page 2 reject; a repeated id rejects; a short page under `total` is accepted; rows without an id are kept).
+
+## 2026-12-26 — BUG-032 / H78: Settings → Members → Roles names the organisation in its role and holder queries (layer 3), not only RLS (branch fix/role-queries-org-predicate; SQL pending owner review H78)
+
+- **Gap (found by #494's separate security review, Info):** `RoleService.list()` read `core.role` with no `WHERE` at all, and the holder-count statement (`memberCountsTx`) joined `core.user_role` to `core.workspace_membership` with no organisation predicate. Tenant isolation for these reads rested on RLS alone (`role_tenant`, `user_role_select`, the membership policies): one of the five layers. Not a live disclosure, since RLS on the runtime login (`crewflow_app`, no BYPASSRLS) already hides another organisation's rows, but a single-layer control is not implemented by CLAUDE.md's rule.
+- **Actor → action → consequence considered:** *a Manager of organisation A opens Roles* → if role RLS ever regressed (a dropped or loosened policy, a migration run as a role that is not bound by FORCE), the list would show organisation B's role names and the counts would include B's holders. Now the statements themselves refuse B's rows. *Code that reaches RoleService directly (job, CLI, another service)* gets the same predicate, because it lives in the service, not the controller.
+- **Change (read-only statements; no migration, no schema, policy or grant change):** every statement takes the organisation from the verified `AuthContext.organisationId` (the value `TenantContextService` binds into `rab.organisation_id`), never from the request:
+  - `list()`: `find(Role, { where: { organisationId } })`, so `WHERE "Role"."organisation_id" = $1`;
+  - `memberCountsTx` (holder counts): `AND m.organisation_id = $2` on the membership join, plus `WHERE ur.organisation_id = $2`;
+  - `detailTx` (holder list): the same two predicates (`$3`);
+  - `loadRoleTx` (role by id, used by get / definition / update / delete): `WHERE id = $1 AND organisation_id = $2`. Another organisation's role is a 404, as before.
+- **Fail closed:** a context with no organisation (a platform-level actor) reads nothing: `list()` returns `[]` and a lookup by id is a 404, before any role, user_role or membership statement runs (the tenant bind, the ROLE_VIEW / ROLE_MANAGE check and, for update/delete, step-up run first; in practice a no-organisation actor is refused earlier by the ROLE_VIEW check). This guard is needed, not cosmetic: TypeORM 0.3 drops a `null` / `undefined` `where` value, so `{ organisationId: null }` would emit the statement with NO filter.
+- **Same results under current RLS:** RLS already restricts each table to `organisation_id = core.current_org()`, and `current_org()` is the same verified value, so the predicates only repeat what RLS allows. A context with no organisation got zero rows from RLS before; it gets `[]` / 404 now.
+- **Not changed (reported for follow-up, not the same trivial add):** `delete()`'s in-use guard (`count(*) FROM core.user_role WHERE role_id = $1`, and the same for `core.member_invitation`): narrowing a refusal guard does not strengthen it, so it is left as it is. Also the `role_id`-keyed reads of `role_object_permission` / `role_field_permission`, the name-clash check, and `MemberRolePolicyService`'s id-only `findOne(Role)` / `find(Role, { workspaceId })` lookups.
+- **Tests:** `modules/identity/__tests__/role-service-org-pin.spec.ts`: the SF-6 pattern. The integration suite cannot tell layer 3 from layer 4, so this pins each statement's `organisation_id = $n` with `$n` bound to the caller's organisation (list, counts, holder list, by-id for get and definition, and the `FOR UPDATE` by-id lookup for update and delete), and checks that no role statement runs with no organisation. All eight cases fail on the code before this change. `role-list-org-predicate.integration.spec.ts`: org B has more roles (an extra custom role) and more holders (two Staff on two roles). Org A's Manager gets exactly org A's role ids, org A's counts (1 + 1, total 2) and org A's holder list only, and B's role is a 404 for `get` and `getDefinition`. A control case shows B's Manager does see B's extra role with 2 holders, so the fixture is real.
+
+## 2026-12-26 — Android: two-factor setup at sign-in, and the "two-factor was turned off" notice (owner decision 2026-12-26, same as Twenty's PROVISION_REQUIRED; branch tw-fe/android-setup-at-sign-in; client only, no SQL, no server change; the `mfa-enrol` gate on the server is tw-be PR 4)
+
+- **Surface:** `packages/rab-mobile/lib/core/auth/auth_provider.dart`, `lib/features/login/second_factor_screen.dart`, and one line in `lib/core/api/api_client.dart` (`kClientCapabilities = 'mfa-verify,mfa-enrol'`). Calls only the existing challenge routes: `/auth/mfa/challenge/enrolment`, `/enrolment/confirm`, `/verify` and `/cancel` (tw-be contract §7). No new stored data. The challenge token, the setup key and the recovery codes stay in memory only.
+- **Twenty reference:** `twenty-server/src/engine/core-modules/two-factor-authentication/two-factor-authentication.service.ts:86-108` (an enforced workspace without a factor → set it up at sign-in, nobody signed out); `twenty-front/src/modules/auth/sign-in-up/components/internal/SignInUpTwoFactorAuthenticationProvision.tsx:44-94` (the provisioning step: URI and setup key, then Next to verification) and `SignInUpTwoFactorAuthenticationVerification.tsx`. Behaviour re-implemented, nothing copied.
+- **Old → new:** until now the phone met `requirement: 'enroll'` by abandoning the challenge and telling the person to use the web console, a dead end for staff. Now the app sets it up right there: intro → connect the authenticator (open the `otpauth://` link or copy the key; no QR on the phone) → confirm the first code → save the recovery codes → Continue. Whether `enroll` ever reaches the phone is still the server's call (`AUTH_MFA_MOBILE_POLICY`, H67 O2, and from tw-be PR 4 the `mfa-enrol` capability).
+- **Actor → action → consequence considered:**
+  - *The app moves on before the codes are saved:* the confirm answer carries the session tokens and the codes. `AuthProvider` holds that session in memory only (`_heldSession`) and stores nothing until "Continue" after "I've saved these codes". So the root gate cannot leave the codes screen, and an app killed mid-setup has stored no session. Back is held until the box is ticked. A cancel, a logout or a new sign-in drops the held session. The confirm answer must carry both tokens and a non-empty code list, or the sign-in fails closed ("We couldn't finish signing you in").
+  - *Screenshots of the key or the codes:* the connect and codes views run inside `SecureWindow` (Android `FLAG_SECURE`), like Profile → Security's setup.
+  - *A wrong first code:* the server's `MFA_CODE_INVALID` with its tries-left count; the step stays. The client never counts attempts. A rate limit is the server's Retry-After.
+  - *The challenge ends mid-setup* (expired, exhausted, `MFA_WRONG_STEP`, `MFA_ALREADY_ENABLED` when set up elsewhere meanwhile): the challenge is dropped and the screen is "Let's start again", with the server's words for the last two. Nothing is stored.
+  - *An unknown requirement:* still fails closed. The challenge is cancelled server-side and nothing is stored.
+  - *An older server, or a build without `mfa-enrol`:* `CLIENT_UPDATE_REQUIRED` still shows the update screen and stores nothing (tested). The capability is client-asserted and never a credential: it can only let the server offer a step, never skip one.
+  - *An issued recovery code turned two-factor off (tw-be contract §7.4b):* on a 200 with `twoFactorTurnedOff: true`, the session is held and the screen says "Two-factor authentication was turned off for your account. Set it up again in Settings → Security." before "Continue" signs in. On the 409 `enroll` that follows when the organisation requires it, setup opens on the NEW challenge, and the line "…Your organisation requires it, so set it up again now to finish signing in." shows only when the body says `twoFactorTurnedOff: true` (a literal `true`). The member's email is the server's (tw-be PR 4); no screen sends email.
+- **Security review of #501 (fixed in the same PR):**
+  - *M1, the codes redrawn after the secure window closes:* the login → home curtain draws a snapshot of the last painted frame for about 700 ms. "Continue" now first swaps to a "Signing you in" view (the codes and the secure window leave the tree), waits for that frame to paint, and only then stores the session. Separately, the curtain never snapshots while a `SecureWindow` is mounted (`SecureWindow.isActive`); it draws the white fallback instead. A test runs the full setup with animations on and checks, at the instant the app unlocks and on every curtain frame, that no code is in the tree and no secure window is mounted. It fails without the swap (checked locally).
+  - *L1, a late answer after a cancel:* `cancelSecondFactor` moves the session generation on, so a confirm or verify answer that lands after it holds and stores nothing. The session it carries is revoked. A superseded failure no longer touches the newer state.
+  - *L2, a dropped held session stays live on the server:* whenever a held session is dropped (cancel, logout, new sign-in, a bad answer, `/auth/me` failing after "Continue"), the app sends a best-effort `POST /auth/logout` with that session's own bearer and refresh token (`ApiClient.revokeUnstoredSession`). The tokens are never stored. If the revoke fails, the session still ends at its idle and absolute limits.
+  - *L3, `rab://login` during setup:* any app can open it. While a challenge is pending or a session is held, the link is ignored (its route pops) and the screen underneath (the codes, for instance) stays; Continue still signs in.
+  - *L4, Back on "two-factor is off":* Back no longer signs in. It drops and revokes the held session and returns to sign-in. Only Continue signs in.
+  - *L5:* the confirm answer must carry both tokens and a non-empty list whose every entry is a non-empty string; otherwise the sign-in fails closed and any session it carried is revoked (with whichever token it carried; see N3). A turned-off 200 without tokens, a 409 after verify that is not `enroll`, and a 409 `enroll` without a token all fail closed.
+- **Re-review of #501 (fixed in the same PR):**
+  - *N1, an expired bearer:* if the notice or the codes stay open past the access-token lifetime (15 minutes today, 30 after tw-be #499), the revoke's `POST /auth/logout` gets 401. The app then exchanges that session's own refresh token once (`POST /auth/refresh`), keeps the new pair in memory only, and sends the logout once more with it. Nothing is written to secure storage, and the stored session (there is none during sign-in) is never touched. A refused refresh ends it there.
+  - *N2:* a test now covers the `SecureWindow.isActive` guard itself: with a secure window mounted over the login screen, a plain staff sign-in's curtain never draws a snapshot (`RawImage`); the control case without the window does. It fails without the guard (checked locally).
+  - *N3, an answer with one token:* the revoke needs only one token. With only an access token it logs out with that bearer and an empty body (the refresh token is optional server-side); with only a refresh token it is exchanged once, as in N1. A confirm 200 without a refresh token fails closed and is still revoked.
+- **Accepted residual risks (no change):**
+  - *The app killed on the codes screen:* the server has already turned the factor on and issued the session; it is held in memory only, so after a kill the codes are lost and the session stays live until its idle and absolute limits. The person signs in again with the authenticator and can get new codes in Profile → Security.
+  - *Maintenance mode:* while the server is in maintenance mode, `POST /auth/logout` from a non-admin gets 503, so a revoke of a dropped session fails and that session ends at its own limits.
+- **#505 review, Android twin and #507 follow-up (fixed in the same PR):**
+  - *A direct verify drops an unrevoked session:* after a verify 200 the tokens are stored before `/auth/me` loads the account. If that load fails, or the sign-in is superseded meanwhile, the local copy was wiped but the server's session stayed live. Now the session is also revoked (`_revokeDiscarded`, with its own tokens). On Android, Back is already off while a code is with the server, and a new sign-in cannot start while one is in flight (tested), so the iPhone's "a late load wipes a newer sign-in" case cannot happen here. A failed or superseded sign-in wipes the stored pair.
+  - *The update screen ignored the server:* `CLIENT_UPDATE_REQUIRED` now shows the server's own message (a non-empty string of at most 400 characters, plain text), so an `enroll` refusal (#507: "…needs two-factor set up…") is not described as "enter your verification code". Without a usable message the built-in line stays. The iPhone app already shows the server's message (`ClientUpdateRequired(payload:)`).
+- **Focused re-review of #505/#501 (fixed in the same PR):**
+  - *Item 1 (LOW), a refresh defeats the "only our tokens" check:* the wipe compared the stored access token with the one the sign-in wrote. A 401 on `/auth/me` refreshes and rewrites the pair, so a later failure left the new, live pair stored after a sign-in reported as failed (and kept it if the revoke also failed, offline for example). Now `_completeCredentialSession` keeps a local `completed` flag, set only once the sign-in has finished, and wipes the pair unconditionally otherwise. This is safe because no other sign-in can write tokens meanwhile: every caller holds `_loginPending` (tested).
+  - *Item 4 (INFO), reauthRequired:* the callers judged "not kept" by `user == null`, but after a restore into reauthRequired `user` still holds the earlier account, so a direct verify whose `/auth/me` failed kept the new, now revoked, tokens. The callers now use the returned `completed` flag.
+  - *Item 3 (INFO), pinned:* a 401-character and a whitespace-only update message fall back to the built-in line; a 400-character message is shown.
+- **SECURITY TRADE-OFF (accepted, as in Profile → Security's setup):** "Open authenticator app" hands the `otpauth://` link, which carries the TOTP secret, to Android as an implicit VIEW intent. Any installed app registered for the `otpauth` scheme can receive it, so a hostile app that claimed the scheme could read the secret. This is inherent to same-phone setup: there is no way to address "the user's authenticator" explicitly. Mitigations: the person chooses to tap it; the setup key can be copied instead (the clipboard copy is marked sensitive); the secret alone does not sign anyone in without the password; and the secure window stops screenshots and recording. A device with a hostile app installed is outside what the app can defend.
+- **Not changed:** the verify step; challenge binding to the mobile transport; the 5-minute challenge; Profile → Security's own setup; step-up (H64 open). The iPhone app follows in its own PR.
+- **SQL:** none.
+- **Tests (review additions):** `test/mfa_sign_in_curtain_test.dart` (M1, animations on); in `test/mfa_sign_in_enrolment_test.dart`, L1 (a late confirm, and late verify answers with and without `twoFactorTurnedOff`), L2 (logout() during a held session revokes once with refresh-1; `/auth/me` failing after Continue revokes), L3 (the deep link on the codes screen), L4 (Back on the notice) and L5 (each fail-closed answer). Re-review: N1 (a 401 logout, then one refresh and a second logout with the new bearer, nothing stored; a refused refresh stops there; a first-time success never refreshes), N2 (in `test/mfa_sign_in_curtain_test.dart`, with and without a secure window) and N3 (a confirm 200 without a refresh token, one logout with the access token). Focused re-review: `/auth/me` 401, a refresh to a new pair, then `/auth/me` 500 stores nothing; restored into reauthRequired, a direct verify whose `/auth/me` fails stores nothing (both fail on the earlier code); in `test/mfa_challenge_test.dart`, the 401-character, whitespace-only and 400-character messages.
+- **Tests:** `test/mfa_sign_in_enrolment_test.dart`: the full setup (nothing stored until Continue, a wrong first code keeps the step, the window is secure, Back is held on the codes); "Back to sign in" on the intro cancels the challenge; expired and wrong step during setup; already enabled; a held session never outlives a cancel or a new sign-in; the turned-off 200 (notice, then signed in) and a 200 without the field; the 409 `enroll` after a code, with and without the field. `test/mfa_challenge_test.dart`: the old "sent to the web console" test is replaced by "opens setup, sends nothing on its own"; an unknown requirement still fails closed; every request and the refresh declare `mfa-verify,mfa-enrol`; `CLIENT_UPDATE_REQUIRED` shows the update screen.
+
+## 2026-12-26 — iPhone: two-factor setup at sign-in, and the "two-factor was turned off" notice (owner decision 2026-12-26, same as Twenty's PROVISION_REQUIRED; branch tw-fe/iphone-setup-at-sign-in; client only, no SQL, no server change; the `mfa-enrol` gate on the server is tw-be PR 4)
+
+- **Surface:** `packages/rab-iphone/Crewflow/Core/Authentication/SessionCoordinator.swift` and `SecondFactor.swift`, `Features/Authentication/TwoFactor/SecondFactorView.swift`, `Features/Authentication/LoginView.swift` (one case renamed), and in `Core/Networking/APIClient.swift` the capability line (`mfa-verify,mfa-enrol`) plus `revokeUnstoredSession`. Calls only the existing challenge routes `/auth/mfa/challenge/enrolment`, `/enrolment/confirm`, `/verify` and `/cancel` (tw-be contract §7), plus `/auth/logout` and `/auth/refresh` to revoke a session the app will not keep. No new stored data: the challenge token, the setup key, the recovery codes and any held session stay in memory only.
+- **Twenty reference:** `twenty-server/src/engine/core-modules/two-factor-authentication/two-factor-authentication.service.ts:86-108` (an enforced workspace without a factor → set it up at sign-in); `twenty-front/src/modules/auth/sign-in-up/components/internal/SignInUpTwoFactorAuthenticationProvision.tsx:44-94` (the provisioning step) and `SignInUpTwoFactorAuthenticationVerification.tsx`. Behaviour re-implemented, nothing copied. Same behaviour as the Android PR (#501).
+- **Old → new:**
+
+  | Situation | Before | Now |
+  |---|---|---|
+  | `requirement: enroll` | The challenge was cancelled; "set it up on the web, then sign in here" | Set up right here: intro → connect the authenticator (open the `otpauth://` link or copy the key; no QR on the phone) → confirm the first code → save the recovery codes → Done |
+  | Unknown requirement | Cancelled, web message | Cancelled, "Unable to sign in right now. Please try again." (fails closed) |
+  | `MFA_WRONG_STEP`, `MFA_ALREADY_ENABLED` | An inline error, challenge kept | "Let's start again" with the server's words; the challenge is spent |
+  | Issued recovery code, 200 `twoFactorTurnedOff: true` | Signed in silently | Session held; "Two-factor authentication was turned off for your account. Set it up again in Settings → Security."; only Continue signs in |
+  | Issued recovery code, 409 `enroll` | Treated as an error | Setup opens on the NEW challenge; the "…Your organisation requires it, so set it up again now to finish signing in." line only for a literal `true` |
+  | `X-Client-Capabilities` | `mfa-verify` | `mfa-verify,mfa-enrol` |
+
+- **Actor → action → consequence considered (and the lessons of the #501 review, applied here):**
+  - *The app moves on before the codes are saved:* the confirm answer carries the session and the codes. `SessionCoordinator` holds that session in memory only (`heldSignIn`) and the phase stays `.secondFactor`, so `RootView` cannot leave the codes screen. Done is gated on "I've saved these codes somewhere safe" and only then stores the session. An app killed mid-setup has stored nothing.
+  - *The codes shown after they should be gone:* Done first swaps to a "Signing you in" view (the codes leave the tree and the model), then stores the session. The iPhone app has no login → home snapshot (the Android curtain issue, M1, does not exist here). The connect and codes views carry `sensitiveContentShield()`, which covers them in the app switcher and while the screen is recorded or mirrored, like Profile → Security's setup. iOS cannot block a screenshot; the codes view says so when one is taken.
+  - *A late answer after Back (Android L1):* `cancelSecondFactor` moves the identity epoch on, so a verify or confirm answer that lands afterwards is never held or stored.
+  - *A dropped server-issued session stays live (Android L2; #505 review M1 for the direct verify):* whenever a held, late or just-issued session is dropped (Back, logout, a late answer, a malformed answer, `/auth/me` failing or being superseded after Done, AND after a direct verify, whose session is stored before the account loads), the app sends `POST /auth/logout` with that session's own bearer (`APIClient.revokeUnstoredSession`), never the stored session's. With only an access token, the logout has an empty body (the refresh token is optional server-side). If the bearer has expired while the notice or codes stayed open (a 401: 15 minutes today, 30 after tw-be #499), that session's refresh token is exchanged once, the new pair is kept in that function only, and the logout is sent once more (Android re-review N1). A refused refresh ends it there. Nothing is stored either way; a revoke that fails still leaves the session to end at its idle and absolute limits.
+  - *A late account load wipes a newer sign-in (#505 review M1):* a superseded or failed sign-in wipes the stored tokens only while it is still the last sign-in to have stored them, so Back → a new sign-in → the old `/auth/me` answering (or failing) never logs the new session out locally.
+  - *An old session's expiry loses a new answer (#505 review L2):* the verify and setup-confirm answers run on their own URLSession, outside the identity-generation guard, so a logout or a background expiry of an OLD stored session (the re-auth sign-in) can neither cancel them nor turn a 200 into "connection error". The coordinator's epoch and phase checks decide: a current answer is held or stored, a stale one is revoked. The revoke runs on the same URLSession.
+  - *Back while a code is with the server (#505 review info):* Back and "Back to sign in" do nothing while a verify or setup call is in flight.
+  - *A challenge without a requirement (#505 review info):* the server always names the step (contract §7 C1; every server version sends it), so a missing or non-string `requirement` is treated as an unknown step: the challenge is cancelled and nothing is stored.
+  - *Logout during a held session (#505 review info):* the Keychain is wiped first; the held session's revoke runs after that, so no network wait delays the wipe.
+  - *A refresh defeats the "only our tokens" check (focused re-review item 1, LOW):* ownership was judged by comparing token values, but a 401 on `/auth/me` refreshes and rewrites the pair under the same attempt, so a later failure (or Back) left the new, live pair stored after a sign-in reported as failed, and kept it if the revoke also failed (offline). Ownership is now tracked by writer: `finishSignIn`, the coordinator's only token writer, records which attempt last stored tokens; a failed or superseded attempt ends the local session only while it is still that writer and something is still stored (a logout meanwhile already wiped it).
+  - *The stored bearer on pre-session answers (focused re-review item 2, INFO):* verify and setup-confirm carried the stored account's bearer (the re-auth case). They now carry none: the challenge token in the body is their only credential.
+  - *`rab://login` during setup (Android L3):* any app can open it. While the phase is `.secondFactor` it is ignored, so the codes stay on screen and nothing is dropped.
+  - *Back on "two-factor is off" (Android L4):* Back cancels and revokes the held session. Only Continue signs in.
+  - *Malformed answers (Android L5):* the answer decoder is lenient on purpose, so a session the server issued stays revocable even when the rest is malformed. A confirm answer must carry both tokens and a non-empty list of non-empty codes; a verify answer must carry both tokens; otherwise the sign-in fails closed ("Let's start again") and whatever session it carried is revoked. A 2xx with no session at all, a 409 after verify that is not `enroll`, and a 409 `enroll` without a token all end the challenge. `twoFactorTurnedOff` counts only as a literal `true`.
+  - *A wrong first code:* the server's `MFA_CODE_INVALID` with its tries-left count; the step stays and the boxes turn red until edited. The client never counts attempts. A rate limit is the server's message.
+  - *An older server, or a build without `mfa-enrol`:* `CLIENT_UPDATE_REQUIRED` still returns the update screen and stores nothing (tested). The capability is client-asserted and never a credential: it can only let the server offer a step, never skip one.
+- **Accepted residual risks (#505 review info, no change):**
+  - *The app killed on the codes screen:* the server has already turned the factor on and issued the session. The session is held in memory only, so after a kill the codes are lost and the session stays live on the server until its idle and absolute limits (it cannot be revoked: nothing was stored). The person signs in again with the authenticator, and can get a new set of codes in Settings → Security.
+  - *The codes screen's share sheet:* "Share or save codes" can send the codes off the device (AirDrop, Mail, Notes). This is the existing Settings → Security decision (owner), reused unchanged.
+  - *Maintenance mode:* while the server is in maintenance mode, `POST /auth/logout` from a non-admin gets 503, so a revoke of a dropped session fails and that session ends at its own limits. Noted only.
+- **SECURITY TRADE-OFF (accepted, as in Profile → Security's setup):** "Open authenticator app" hands the `otpauth://` link, which carries the TOTP secret, to iOS. iOS gives a custom scheme to whichever installed app registered it, so a hostile app that claimed `otpauth` could receive the secret. This is inherent to same-phone setup: there is no way to address "the user's authenticator" explicitly. Mitigations: the person chooses to tap it; the setup key can be copied instead (copied with a local-only, expiring pasteboard item); the secret alone does not sign anyone in without the password. A device with a hostile app installed is outside what the app can defend.
+- **Not changed:** the verify step; challenge binding to the mobile transport; the 5-minute challenge; Profile → Security's own setup; step-up (H64 open).
+- **SQL:** none.
+- **Tests (CI only: XCTest does not run on Windows):** new `CrewflowTests/TwoFactor/SecondFactorSetupSignInTests.swift`, covering the full flow storing nothing until Done; a wrong first code; wrong step; `CLIENT_UPDATE_REQUIRED`; each malformed confirm (revoked with the token it carried); a verify without a refresh token; Back, logout and `/auth/me` failure each revoking the held session; late confirm and late verify answers after Back; the expired bearer (one refresh, a second logout, nothing stored), a refused refresh, and no refresh when the logout succeeds; the deep link on the codes; the turned-off 200 and a non-literal `"true"`; the 409 `enroll` after an issued code; a 409 that is not `enroll`, and one without a token. Plus the screen model: the first screen follows the requirement; the codes leave before the session is stored; ended and failed-finish states; the turned-off notice and its Back. Focused re-review: `/auth/me` 401, a refresh to a new pair, then 500 stores nothing; a late OLD `/auth/me` that fails after a newer sign-in leaves the newer tokens; an old session's expiry during verify still signs in; verify and confirm carry no bearer with a session stored. `SecondFactorSignInTests`: the old "cancelled and explained" test is replaced by "opens setup, stores nothing" and "unknown requirement fails closed"; `MFA_WRONG_STEP` and `MFA_ALREADY_ENABLED` map to `.ended`; the capability asserts in it, `NetworkingTests` and `TwoFactorSettingsTests` now expect `mfa-verify,mfa-enrol`.
 
 ## 2026-12-26 — H52: the bundled production Redis builds its `crewflow` ACL user from `REDIS_URL`; `CREWFLOW_REDIS_PASSWORD` and `_SHA256` are retired there (owner answer H52 / Q-ENV-C, 2026-12-26 07:40; branch feat/s5-env-h52-redis-acl-from-url; deploy configuration and gates only, no SQL)
 

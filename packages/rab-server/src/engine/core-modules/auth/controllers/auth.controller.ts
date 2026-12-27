@@ -424,6 +424,8 @@ export class AuthController {
       response.clearCookie(legacyAuthCookieName('refresh'), legacyAuthCookieClearOptions('refresh', mode));
       response.clearCookie(legacyAuthCookieName('session'), legacyAuthCookieClearOptions('session', mode));
     }
+    // WB3/H24: the browser drops what it cached for this site (the `private, no-cache` API answers, the static files).
+    response.setHeader('Clear-Site-Data', '"cache"');
   }
 
   @MobileApplication()
