@@ -17,8 +17,8 @@ import {
   withBusinessSchema,
   withBusinessSchemaScope,
 } from './business-tables';
-import { type RegistryReadWithSearchPath, SchemaResolverService, workspaceSchemaName } from './schema-resolver.service';
-import { REGISTRY_READ_WITH_SEARCH_PATH_SQL, TenantContextService } from './tenant-context.service';
+import { SchemaResolverService, workspaceSchemaName } from './schema-resolver.service';
+import { TenantContextService } from './tenant-context.service';
 import { WorkspaceExecutionContext } from './workspace-execution-context';
 
 // C2-1: these binder fakes have no real QueryRunner/DataSource, so the entity-metadata binding is the identity here (the
@@ -62,22 +62,22 @@ function dataSourceOf(managers: Array<ReturnType<typeof liveManager>>) {
 }
 
 /**
- * `resolve` answers `schema` after reading the registry through the binder's own folded read (M5, the production default:
- * routing cache off), exactly as the real resolver does: ONE statement, REGISTRY_READ (the binder's
- * REGISTRY_READ_WITH_SEARCH_PATH_SQL), carrying search_path = the path of the name DERIVED from the workspace id. So a
- * resolver answer that is not the canonical name is still caught by bindBusinessSchema, and never reaches any set_config.
+ * `resolve` answers `schema` after its own registry read on the manager (the production default: routing cache off), as the
+ * real resolver does: ONE statement, REGISTRY_READ (a stand-in text here; schema-resolver.service.spec.ts pins the real one).
+ * Recruit §8 (S8-2): the binder no longer hands it a read that also sets search_path. A resolver answer that is not the
+ * canonical name is still caught by bindBusinessSchema before anything is recorded or handed out.
  */
-const REGISTRY_READ = REGISTRY_READ_WITH_SEARCH_PATH_SQL;
+const REGISTRY_READ = 'SELECT /* the resolver\'s registry read */ 1';
 const resolverFor = (schema: string) =>
   ({
-    resolve: jest.fn(async (m: EntityManager, workspaceId: string, folded?: RegistryReadWithSearchPath) => {
-      if (folded) {
-        await folded.read(m, workspaceId);
-        folded.used = true;
-      }
+    resolve: jest.fn(async (m: EntityManager, workspaceId: string) => {
+      await m.query(REGISTRY_READ, [workspaceId]);
       return schema;
     }),
   }) as unknown as SchemaResolverService;
+/** The statements a manager received that name search_path (recruit §8, S8-2: none from TenantContextService). */
+const searchPathCalls = (m: EntityManager) =>
+  ((m.query as jest.Mock).mock.calls as Array<[string, unknown[]?]>).filter(([sql]) => String(sql).includes('search_path'));
 const CTX = { organisationId: '22222222-3333-4444-8555-666666666666', workspaceId: WS, userId: '33333333-4444-4555-8666-777777777777', role: 'manager' };
 
 // Restore (never just delete) whatever the run started with: the C2 trap CI job sets it for the whole run.
@@ -233,7 +233,8 @@ describe('the binders bind it (and nothing leaks across transactions)', () => {
       return { shift: kept.shift, schema };
     });
     expect(inside).toEqual({ shift: `"${SCHEMA}"."shift"`, schema: SCHEMA });
-    expect(managers[0]!.query).toHaveBeenCalledWith(REGISTRY_READ, [WS, SCHEMA]); // still bound (M5: by the registry read): behaviour identical
+    expect(managers[0]!.query).toHaveBeenCalledWith(REGISTRY_READ, [WS]);
+    expect(searchPathCalls(managers[0]!)).toEqual([]); // recruit §8 (S8-2): the schema is recorded, never bound as search_path
     expect(() => kept!.shift).toThrow(BusinessTablesError);
     expect(() => businessTables(managers[0]!)).toThrow(BusinessTablesError);
 
@@ -248,15 +249,14 @@ describe('the binders bind it (and nothing leaks across transactions)', () => {
     await expect(service.runInWorkspaceContext(CTX, async () => 'never')).rejects.toThrow(BusinessTablesError);
   });
 
-  it('review #7: a refused schema never reaches set_config (validated and recorded first)', async () => {
+  it('review #7: a refused schema never reaches any statement (validated before it is recorded)', async () => {
     const managers: Array<ReturnType<typeof liveManager>> = [];
     const service = new TenantContextService(dataSourceOf(managers), resolverFor(OTHER_SCHEMA));
     await expect(service.runInWorkspaceContext(CTX, async () => 'never')).rejects.toThrow(BusinessTablesError);
     const calls = (managers[0]!.query as jest.Mock).mock.calls as Array<[string, unknown[]?]>;
-    // M5: the only search_path any statement carried is the DERIVED name's (bound before the resolver answered); the refused
-    // answer never reached a set_config, and no separate search_path statement ran.
+    // The refused answer never reached a statement, and no statement set search_path (recruit §8, S8-2).
     expect(calls.some(([, params]) => (params ?? []).includes(OTHER_SCHEMA))).toBe(false);
-    expect(calls.filter(([sql]) => sql.includes(`set_config('search_path'`)).map(([sql, params]) => [sql, params])).toEqual([[REGISTRY_READ, [WS, SCHEMA]]]);
+    expect(searchPathCalls(managers[0]!)).toEqual([]);
     expect(peekBusinessSchema(managers[0]!)).toBeUndefined();
     const exec = new WorkspaceExecutionContext(dataSourceOf(managers), resolverFor(OTHER_SCHEMA));
     await expect(exec.run(CTX, async () => 'never')).rejects.toThrow(BusinessTablesError);
@@ -293,7 +293,7 @@ describe('the binders bind it (and nothing leaks across transactions)', () => {
     expect(() => businessTables(replicaManagers[0]!)).toThrow(BusinessTablesError);
   });
 
-  it('bindCoreIdentityGucs binds no search_path and therefore no business schema', async () => {
+  it('bindCoreIdentityGucs records no business schema', async () => {
     const service = new TenantContextService(dataSourceOf([]), resolverFor(SCHEMA));
     const m = liveManager();
     await service.bindCoreIdentityGucs(m, CTX);
@@ -309,7 +309,7 @@ describe('the binders bind it (and nothing leaks across transactions)', () => {
 });
 
 describe('the test-only search_path trap', () => {
-  it('is off unless set; with NODE_ENV=test every binder sets search_path to \'\' while businessTables keeps the real schema', async () => {
+  it('is off unless set; with NODE_ENV=test the remaining binders set search_path to \'\' while businessTables keeps the real schema', async () => {
     expect(searchPathTrapEnabled({ NODE_ENV: 'test' })).toBe(false);
     expect(businessSearchPath(SCHEMA, { NODE_ENV: 'test' })).toBe(SCHEMA);
     expect(businessSearchPath('core', { NODE_ENV: 'production' })).toBe('core');
@@ -321,11 +321,12 @@ describe('the test-only search_path trap', () => {
     const managers: Array<ReturnType<typeof liveManager>> = [];
     const on = new TenantContextService(dataSourceOf(managers), resolverFor(SCHEMA));
     await expect(on.runInWorkspaceContext(CTX, async (m) => businessTables(m).shift)).resolves.toBe(`"${SCHEMA}"."shift"`);
-    expect(managers[0]!.query).toHaveBeenCalledWith(REGISTRY_READ, [WS, '']); // M5: the registry read binds '' too
+    // Recruit §8 (S8-2): TenantContextService sets no search_path at all, trap or not (the pools pin it instead:
+    // database/postgres/runtime-search-path.ts).
+    expect(searchPathCalls(managers[0]!)).toEqual([]);
 
     await expect(on.runInTenantContext({ ...CTX, workspaceId: null }, async (m) => businessTables(m).shift)).resolves.toBe('"core"."shift"');
-    const folded = (managers[1]!.query as jest.Mock).mock.calls.find(([sql]) => String(sql).includes(`set_config('search_path', $6, true)`));
-    expect(folded?.[1]?.[5]).toBe(''); // the folded $6
+    expect(searchPathCalls(managers[1]!)).toEqual([]);
 
     const exec = new WorkspaceExecutionContext(dataSourceOf(managers), resolverFor(SCHEMA));
     await exec.run(CTX, async () => undefined);

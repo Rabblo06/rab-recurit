@@ -31,6 +31,7 @@ import { coreDataSourceOptions } from '@rab/server/database/typeorm/core/core.da
 import { installSessionRoleResetOnDataSource } from '@rab/server/database/postgres/session-role-reset';
 import { securityReady, startSecurityPostureMonitoring } from '@rab/server/engine/core-modules/health/security-readiness';
 import { createPgClient, createPgDataSource, pgClientConfig, probePgSessionAffinity, resolvePgEnvironmentCached, setPgProcessRole } from '@rab/server/database/postgres/index';
+import { runtimeSearchPathPinned } from '@rab/server/database/postgres/runtime-search-path';
 import { AttendanceQrService } from '@rab/server/modules/attendance/services/attendance-qr.service';
 import { QrImageService } from '@rab/server/modules/attendance/services/qr-image.service';
 import { NotificationService } from '@rab/server/modules/notification/services/notification.service';
@@ -450,7 +451,8 @@ async function bootstrap(): Promise<void> {
   // explicit TLS object, application_name `crewflow-worker-lock`, idle-in-transaction timeout and an explicit max.
   const directDataSource = createPgDataSource(
     pg,
-    { endpoint: 'lock', purpose: 'lock', max: WORKER_DIRECT_POOL_MAX },
+    // Recruit §8 (S8-2): the same session search_path as the runtime pool (runtime-search-path.ts).
+    { endpoint: 'lock', purpose: 'lock', max: WORKER_DIRECT_POOL_MAX, pinnedSearchPath: runtimeSearchPathPinned() },
     { schema: 'core', entities: [], synchronize: false },
   );
   await bootStep('session-lock pool', () => directDataSource.initialize());

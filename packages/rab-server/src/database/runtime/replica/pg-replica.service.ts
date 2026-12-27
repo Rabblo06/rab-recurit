@@ -37,6 +37,7 @@ import {
   readReplicaDatabaseUrl,
   resolvePgEnvironmentCached,
 } from '../../postgres';
+import { runtimeSearchPathPinned } from '../../postgres/runtime-search-path';
 import { isDatabaseUnreachable } from '../../boot-checks/database-boot-gate-rules';
 import { readDeploymentShape, readServerCapacity, usableCapacity } from '../connection-budget';
 import { DatabaseMetrics, databaseMetrics, isPoolAcquisitionTimeout, ReplicaFallbackReason, ReplicaStateName, registerDataSourcePoolMetrics } from '../database-metrics';
@@ -366,6 +367,8 @@ export class PgReplicaService implements OnModuleInit, OnApplicationShutdown {
       urlLabel: 'PG_DATABASE_REPLICA_URL',
       role: 'replica',
       purpose: 'runtime',
+      // Recruit §8 (S8-2): the same session search_path as the primary runtime pool (runtime-search-path.ts).
+      pinnedSearchPath: runtimeSearchPathPinned(env),
       queryTimeoutMs: timeoutMs,
       max: this.replicaPoolMax(env),
       connectTimeoutMs: REPLICA_CONNECT_TIMEOUT_MS,

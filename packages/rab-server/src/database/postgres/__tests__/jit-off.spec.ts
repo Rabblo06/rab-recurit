@@ -32,7 +32,7 @@ describe('JIT off (engine/worker-shared/jit-off.constants.ts)', () => {
   });
 
   it('layer 1: every variant of the tenant binding statement carries it exactly once', () => {
-    for (const base of [{}, { readOnly: true }, { searchPath: 'core' }, { searchPath: 'core', readOnly: true }]) {
+    for (const base of [{}, { readOnly: true }]) {
      for (const extras of [base, { ...base, resetRole: true }]) {
       const sql = bindGucsSql(extras);
       expect(sql.split(JIT_OFF_SET_CONFIG)).toHaveLength(2);
