@@ -40,6 +40,7 @@ import {
 } from './ai-meta-tools';
 import { AiToolOutputRefused, jsonBytes, redactForModel, sanitiseText } from './ai-output-guard';
 import { AiSessionPermissionChecker } from './ai-session-permission-checker';
+import { withinExecuteArgsBounds } from './ai-tool-args-bounds';
 import { suggestTools } from './ai-tool-suggest';
 import {
   AI_ACCESS_FULL_RECHECK_MS,
@@ -522,12 +523,21 @@ export class AiToolRegistry implements AiToolRegistryContract {
       await this.auditCall(run, AuditAction.AI_TOOL_DENIED, auditName, 'tool_call_limit', null).catch(() => undefined);
       return wrapToolData('execute_tool', { error: 'tool_call_limit' });
     }
-    const parsed = EXECUTE_TOOL_INPUT.safeParse(raw);
-    if (!parsed.success) {
+    // BUG-026: the model's arguments are bounded (depth and size, iteratively) before any parser or JSON.stringify sees them,
+    // and the parse is guarded: a throw (a RangeError from a deep value, a schema bug) is the same audited invalid_input.
+    let parsed: ReturnType<typeof EXECUTE_TOOL_INPUT.safeParse> | null = null;
+    if (withinExecuteArgsBounds(raw)) {
+      try {
+        parsed = EXECUTE_TOOL_INPUT.safeParse(raw);
+      } catch {
+        parsed = null;
+      }
+    }
+    if (!parsed || !parsed.success) {
       this.record(run, shown, 'invalid_input', null, def ? 'read' : undefined);
       finish('invalid_input', null);
       await this.auditCall(run, AuditAction.AI_TOOL_DENIED, auditName, 'invalid_input', null).catch(() => undefined);
-      return wrapToolData(def?.name ?? 'execute_tool', { error: 'invalid_input', issues: safeIssues(parsed.error, META_KEYS.execute_tool) });
+      return wrapToolData(def?.name ?? 'execute_tool', { error: 'invalid_input', issues: parsed ? safeIssues(parsed.error, META_KEYS.execute_tool) : [] });
     }
     if (!def) {
       this.record(run, shown, 'unknown_tool', null);

@@ -29,7 +29,17 @@ export const EXECUTE_TOOL_INPUT = z
     name: toolName.describe('A tool name from the catalogue.'),
     args: z.record(z.string().max(64), z.unknown()).default({}).describe("The tool's arguments, exactly as learn_tools described them."),
   })
-  .refine((v) => Buffer.byteLength(JSON.stringify(v.args), 'utf8') <= AI_EXECUTE_MAX_ARGS_BYTES, { message: `args must be at most ${AI_EXECUTE_MAX_ARGS_BYTES} bytes of JSON.` });
+  // BUG-026: a value JSON.stringify cannot serialise (a RangeError on extreme nesting) is over the limit, never a throw.
+  .refine((v) => argsJsonBytes(v.args) <= AI_EXECUTE_MAX_ARGS_BYTES, { message: `args must be at most ${AI_EXECUTE_MAX_ARGS_BYTES} bytes of JSON.` });
+
+/** The UTF-8 JSON size of `args`, or Infinity when it cannot be serialised (fail closed). */
+function argsJsonBytes(args: unknown): number {
+  try {
+    return Buffer.byteLength(JSON.stringify(args) ?? '', 'utf8');
+  } catch {
+    return Number.POSITIVE_INFINITY;
+  }
+}
 
 export const LEARN_TOOLS_DESCRIPTION =
   'Returns the description, arguments (JSON schema), output fields and limits of up to 5 tools named in the "Tools you may use" catalogue. Learning is optional; it never runs a tool. Read-only.';
