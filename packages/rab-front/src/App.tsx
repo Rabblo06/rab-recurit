@@ -3,7 +3,8 @@ import { MotionConfig } from 'framer-motion';
 import { Suspense, useEffect, useRef, useState } from 'react';
 import { lazyWithPreload } from './shared/lib/lazyWithPreload';
 import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
-import { MutationCache, QueryClient, QueryClientProvider, useQuery, useQueryClient, type Mutation } from '@tanstack/react-query';
+import { MutationCache, QueryClientProvider, useQuery, useQueryClient, type Mutation } from '@tanstack/react-query';
+import { createAppQueryClient } from './shared/lib/query/create-app-query-client';
 import { api } from './shared/api';
 import { signOut } from './shared/lib/sign-out';
 import { bindQueryCacheToSession } from './shared/lib/query-cache-scope';
@@ -132,19 +133,14 @@ export function createAppMutationCache(): MutationCache {
   return cache;
 }
 
-const qc = new QueryClient({
+// §4 (owner prompt 2026-12-26): cache-first reads with a per-data-class policy (shared/lib/query/cache-policy.ts and
+// docs/WEB-CACHE-RULES.md). Lists 60 s, settings and reference data 10 min, refetch on returning to the tab only after
+// 5 min; sign-in and session checks, permission checks, money and attendance always ask the server. The policy client
+// sets staleTime / refetchOnWindowFocus per class, so no global value for them here.
+const qc = createAppQueryClient({
   mutationCache: createAppMutationCache(),
   defaultOptions: {
     queries: {
-      // Default (0) means every remount and every window-focus refetches —
-      // real cost under the guard-chain's per-request round-trip tax. 30s
-      // is a debounce, not long-term caching: still near-real-time, but a
-      // route revisit or tab-refocus inside that window reuses the cache
-      // instead of re-paying a full request. Individual queries override
-      // this where business semantics call for something else (e.g. /me at
-      // 5 min, already set at its own call site).
-      staleTime: 30_000,
-      refetchOnWindowFocus: false,
       // Default retry: 3 with exponential backoff (1s/2s/4s) means one
       // flaky request holds a loading state for ~7s extra on top of its
       // own latency. One retry is enough to smooth a genuine transient
@@ -157,6 +153,8 @@ const qc = new QueryClient({
       retry: (failureCount, error) => {
         const status = (error as { response?: { status?: number } } | undefined)?.response?.status;
         if (typeof status === 'number' && status >= 400 && status < 500) return false;
+        // fetchAllPages' page cap (shared/table-toolbar/pagination.ts) is permanent too; a retry re-walks 200 pages.
+        if ((error as Error | undefined)?.name === 'ListTooLargeError') return false;
         return failureCount < 1;
       },
     },
