@@ -446,6 +446,19 @@ export class EnvironmentVariables {
   USER_SESSION_CACHE_ENABLED: boolean = false;
 
   /**
+   * C1 (owner decision H19, 2026-12-23: "the Redis cache lasts at most 60 s"): the session-cache entry TTL, whole seconds,
+   * 1–60, default 60. Config can only SHORTEN it: above 60 refuses to boot (no override), and `UserSessionCacheService`
+   * also clamps to its hard-coded `USER_SESSION_CACHE_MAX_TTL_SECONDS` (60) and to the session's absolute expiry, so not
+   * even a validation bypass can raise it.
+   */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt({ message: 'USER_SESSION_CACHE_TTL_SECONDS must be a whole number of seconds' })
+  @Min(1, { message: 'USER_SESSION_CACHE_TTL_SECONDS must be at least 1' })
+  @Max(60, { message: 'USER_SESSION_CACHE_TTL_SECONDS must be at most 60 (owner H19: the session cache lasts at most 60 s; no override)' })
+  USER_SESSION_CACHE_TTL_SECONDS: number = 60;
+
+  /**
    * Redis checkpoint — Core Entity Cache (`CoreEntityCacheService`). A read-through, Redis-backed
    * cache for a handful of frequently re-fetched, low-sensitivity DISPLAY projections (user
    * name/email/avatar, organisation name/slug/logo, manager profile summary, manager workspace

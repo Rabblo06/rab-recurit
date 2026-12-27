@@ -450,3 +450,27 @@ it('hides client name and saves address fields with the existing custom category
   })));
   expect(await screen.findByText('Pay Details')).toBeTruthy();
 });
+
+describe('Edit Venue drawer — §4 normalised cache update', () => {
+  it('saving an edit shows the new name in every cached venue list without refetching them', async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    const listKey = ['venues', { page: 1, limit: 25 }];
+    qc.setQueryData(listKey, { data: [{ id: 'venue-1', name: 'The Grand Hotel', status: 'active' }, { id: 'venue-2', name: 'Riverside', status: 'active' }], total: 2 });
+    qc.setQueryData(['venues', 'with-archived'], [{ id: 'venue-1', name: 'The Grand Hotel' }]);
+    mockApi.patch.mockResolvedValue({ data: { ...savedVenue, name: 'The Grand' } });
+    render(
+      <QueryClientProvider client={qc}>
+        <CreateVenueDrawer />
+      </QueryClientProvider>,
+    );
+    openEdit(savedVenue);
+    await screen.findByText('Edit venue');
+    await typeInto(nameInput(), 'The Grand');
+    await userEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect((qc.getQueryData(listKey) as { data: { name: string }[] }).data[0]!.name).toBe('The Grand'));
+    expect((qc.getQueryData(listKey) as { data: { name: string }[] }).data[1]!.name).toBe('Riverside');
+    expect((qc.getQueryData(['venues', 'with-archived']) as { name: string }[])[0]!.name).toBe('The Grand');
+    // The list endpoint was not asked again.
+    expect(mockApi.get.mock.calls.filter(([url]) => url === '/venues')).toEqual([]);
+  });
+});
