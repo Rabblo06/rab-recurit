@@ -436,7 +436,7 @@ export class EnvironmentVariables {
    * warm HIT, revoked-despite-HIT, forged-stale-entry rejection, cross-session isolation, Redis
    * outage fallback, concurrent cold fill, mobile-path non-interference), 38/38 across the full
    * cookie-auth + P1E/P1F regression sweep, 113/113 auth unit tests, zero regressions, plus a
-   * measured OFF-vs-ON benchmark (p50 15ms→10ms, p95 18ms→12ms, 100% steady-state hit rate, zero
+   * benchmark (its OFF/ON toggle never took effect until 2026-12-27: no timing measured; census: -2 SQL per cookie hit, zero
    * errors). `.env.example`'s default is `true` for local/deployment use.
    */
   @IsOptional()
