@@ -1,15 +1,15 @@
 import { motion as arcMotion } from 'framer-motion';
-import { IconDeviceMobile, IconInfoCircle, IconKey, IconShieldCheck } from '@tabler/icons-react';
+import { IconDeviceMobile, IconKey, IconShieldCheck } from '@tabler/icons-react';
 
 import { formatDate, fullName, initials, ROLE_FILTERS, roleLabel, type AdminUser } from './adminPanelApi';
-import { resetBlockedReason } from './UserResultCard';
 
 /**
  * "User security" — the owner's account-security design (docs/design/crewflow-account-security.html, admin()), placed
  * under General → Look up → User. Columns User | Organisation | Role | Two-factor | Enabled | Recovery codes | Actions.
  * The design's Staff / Venue managers tabs become a role filter; rows come from `GET /admin/users/search` (the
  * admin_search_users function's fixed columns: 2FA on/off, enabled date, recovery-code counts — never a secret).
- * The three summary cards are static explanatory copy (owner-approved).
+ * The three summary cards are static explanatory copy (owner-approved). There is no per-row action: the admin reset of
+ * another user's factor was removed (owner 27 Dec 2026, like Twenty); a user who lost their phone uses a recovery code.
  */
 export default function UserSecurityTable({
   users,
@@ -20,7 +20,6 @@ export default function UserSecurityTable({
   meId,
   selectedId,
   onSelect,
-  onReset,
 }: {
   users: AdminUser[] | undefined;
   loading: boolean;
@@ -30,7 +29,6 @@ export default function UserSecurityTable({
   meId?: string;
   selectedId: string | null;
   onSelect: (u: AdminUser) => void;
-  onReset: (u: AdminUser) => void;
 }) {
   const roleText = ROLE_FILTERS.find((r) => r.value === role)?.label ?? 'All roles';
   const count = users?.length ?? 0;
@@ -51,7 +49,7 @@ export default function UserSecurityTable({
         </div>
         <div className="ap-card">
           <span className="ap-sec-icon" aria-hidden="true"><IconKey size={18} /></span>
-          <div><h3>Secure account recovery</h3><p>Admin resets require identity verification.</p></div>
+          <div><h3>Secure account recovery</h3><p>A user who lost their phone signs in with a recovery code.</p></div>
         </div>
       </div>
       <div className="ap-tablewrap">
@@ -65,19 +63,18 @@ export default function UserSecurityTable({
         </div>
         <table className="ap-table">
           <thead>
-            <tr><th>User</th><th>Organisation</th><th>Role</th><th>Two-factor</th><th>Enabled</th><th>Recovery codes</th><th>Actions</th></tr>
+            <tr><th>User</th><th>Organisation</th><th>Role</th><th>Two-factor</th><th>Enabled</th><th>Recovery codes</th></tr>
           </thead>
           <tbody>
             {loading ? (
-              <tr><td colSpan={7} className="ap-empty">Loading users…</td></tr>
+              <tr><td colSpan={6} className="ap-empty">Loading users…</td></tr>
             ) : error ? (
-              <tr><td colSpan={7} className="ap-empty">Users could not be loaded. Try again.</td></tr>
+              <tr><td colSpan={6} className="ap-empty">Users could not be loaded. Try again.</td></tr>
             ) : count === 0 ? (
-              <tr><td colSpan={7} className="ap-empty">No users match this search.</td></tr>
+              <tr><td colSpan={6} className="ap-empty">No users match this search.</td></tr>
             ) : (
               users!.map((u) => {
                 const name = fullName(u);
-                const blocked = resetBlockedReason(u, meId);
                 return (
                   <arcMotion.tr layout="position" initial={false} transition={{layout:{type:"spring",stiffness:340,damping:34}}} key={u.id} data-selected={selectedId === u.id || undefined}>
                     <td>
@@ -94,11 +91,6 @@ export default function UserSecurityTable({
                     <td>{u.twoFactor.enabled ? <span className="ap-pill ap-ok">On</span> : <span className="ap-pill">Off</span>}</td>
                     <td className="ap-muted">{u.twoFactor.enabled ? formatDate(u.twoFactor.enabledAt) : '—'}</td>
                     <td className="ap-muted">{u.twoFactor.enabled && u.twoFactor.recoveryCodesTotal ? `${u.twoFactor.recoveryCodesRemaining ?? 0} of ${u.twoFactor.recoveryCodesTotal}` : '—'}</td>
-                    <td>
-                      <button type="button" className="ap-btn ap-sm" disabled={blocked !== null} title={blocked ?? undefined} onClick={() => onReset(u)} aria-label={`Reset 2FA for ${name}`}>
-                        Reset 2FA
-                      </button>
-                    </td>
                   </arcMotion.tr>
                 );
               })
@@ -107,10 +99,8 @@ export default function UserSecurityTable({
         </table>
         <div className="ap-table-foot">
           <span>{count} user{count === 1 ? '' : 's'}</span>
-          <span>A reset signs the user out on all devices.</span>
         </div>
       </div>
-      <p className="ap-footnote"><IconInfoCircle size={14} aria-hidden="true" />Use a reset only when a user can’t access their authenticator or recovery codes.</p>
     </section>
   );
 }

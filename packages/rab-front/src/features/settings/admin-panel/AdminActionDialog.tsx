@@ -14,7 +14,7 @@ export interface AdminActionInput {
 export interface AdminActionDialogProps {
   title: string;
   body?: ReactNode;
-  /** A warning notice above the fields (e.g. the Reset 2FA design's "This removes their authenticator…"). */
+  /** A warning notice above the fields (a short warning about what the action does). */
   notice?: ReactNode;
   confirmLabel: string;
   tone?: 'primary' | 'danger';

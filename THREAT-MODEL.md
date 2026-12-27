@@ -2499,14 +2499,17 @@ web, staff_app, venue_manager_app). No role or app bypasses an enrolled factor. 
 ### AS-3: self-service 2FA changes from a stolen or young session, now on mobile too
 - **Threat:** a stolen phone token (or a young web session) binds an attacker's authenticator, or removes / re-keys the
   victim's factor; a manager-tier phone token uses the new reachability to touch console or admin APIs.
-- **Control:** only status / enrol start / confirm / regenerate / disable carry `@MobileApplication()`; step-up and the
-  admin reset stay `@ManagerApplication()`. Enrolment start needs proof NOW (password inline, or a fresh grant from
+- **Control:** only status / enrol start / confirm / regenerate / disable carry `@MobileApplication()`; step-up stays
+  `@ManagerApplication()` (the admin reset was removed on 27 Dec 2026, see AS-4; P2 now expects its 404). Enrolment start needs proof NOW (password inline, or a fresh grant from
   POST /auth/step-up or an SSO re-authentication; a password account's own sign-in grant does NOT count). Regenerate and
   disable also need a current code inline (TOTP or recovery). Disable leaves no secret, counter or recovery code.
 - **Tests:** `account-security-policy` "P2 (abuse)", #16/P7, `mfa-totp-wave4` (enrolment → 403 STEP_UP_REQUIRED, nothing
   staged). Mutations: step-up made mobile-reachable, or a password account's sign-in grant accepted → those tests fail.
 
-### AS-4: a platform administrator strips another person's second factor
+### AS-4: a platform administrator strips another person's second factor — ROUTE REMOVED 27 Dec 2026
+- **Now (owner decision 27 Dec 2026, "remove the admin reset like Twenty"):** `POST /rest/v1/admin/users/:userId/mfa/reset`
+  and `MfaManagementService.adminReset` no longer exist, so the threat below has no surface: every caller gets 404 and
+  nothing changes. See the 2026-12-27 entry at the end of this file. The text below is the history of the removed control.
 - **Threat:** a phished admin password (or hijacked admin session) resets factors in bulk, or resets ANOTHER platform
   administrator's factor to take over that account.
 - **Control:** guard + service platform-admin check; never self; required reason (3–500, both orgs' audit rows);
@@ -2515,8 +2518,9 @@ web, staff_app, venue_manager_app). No role or app bypasses an enrolled factor. 
   `MFA_NOT_ENABLED`; an ACTIVE PLATFORM ADMIN target → 409 `MFA_RESET_REQUIRES_SECOND_ADMIN` (audited); a reset revokes
   every session and refresh token of the target, bumps their security version and emails them.
 - **Removed safeguard (owner decision E3):** the admin no longer has to hold their own TOTP (TO-1).
-- **Tests:** `mfa-totp-wave4` admin-reset case, `account-security-policy` P4 ×3, `lane-d-step-up-adoption`,
-  `account-security-sso`. Mutations: platform-admin check, rate limit, old "admin must enrol" rule → each test fails.
+- **Tests (until 27 Dec 2026):** `mfa-totp-wave4` admin-reset case, `account-security-policy` P4 ×3,
+  `lane-d-step-up-adoption`, `account-security-sso`; all removed with the route. Replaced by `account-security-policy`
+  "P4 REMOVED" (404, nothing changes).
 
 ### AS-5: SSO re-authentication used to forge a step-up
 - **Threat:** re-auth with the attacker's provider account; replay of an old callback; reuse of a provider browser
@@ -2542,8 +2546,8 @@ web, staff_app, venue_manager_app). No role or app bypasses an enrolled factor. 
 ### AS-7: failure answers as an oracle; notification emails as a leak
 - **Control:** MFA_CODE_INVALID carries only `attemptsRemaining` (the real atomic Redis counter); unknown, malformed,
   expired, used and other-transport tokens return ONE identical MFA_CHALLENGE_EXPIRED body. Security emails (on, off,
-  codes regenerated, reset by admin) are plain NOTIFICATION outbox rows with no link, secret, code, URI or admin reason.
-- **Tests:** `account-security-policy` "challenge failures …" (byte-identical bodies), #16/P7, P4.
+  codes regenerated; "reset by admin" only for rows queued before 27 Dec 2026) are plain NOTIFICATION outbox rows with no link, secret, code, URI or admin reason.
+- **Tests:** `account-security-policy` "challenge failures …" (byte-identical bodies), #16/P7, "P4 REMOVED" (no reset email).
 
 ### AS-8: enrolment confirm answered a wrong code with 401, which signed the user out (fixed 2026-10-25, `7ca15c73`)
 - **Threat:** `POST /auth/mfa/enrolment/confirm` answered a wrong first code with 401 `MFA_CODE_INVALID`. The web client
@@ -2582,7 +2586,7 @@ web, staff_app, venue_manager_app). No role or app bypasses an enrolled factor. 
 
 | ID | Decision | Status |
 |---|---|---|
-| TO-1 | An un-enrolled platform admin can reset another user's 2FA with a fresh password or SSO re-auth + reason; own TOTP only when enrolled. Risk: a phished admin password + live admin session can strip a non-admin's factor. Mitigation: reason in both audit trails, target email, 5/h/admin, 10/min/IP, all target sessions revoked, platform-admin targets refused, 5-min window. Reversal: require `method !== null` for the admin reset. | **Accepted by the owner, 2026-10-24** (decision E3; the build is stricter than E3: platform-admin targets are refused outright) |
+| TO-1 | An un-enrolled platform admin can reset another user's 2FA with a fresh password or SSO re-auth + reason; own TOTP only when enrolled. Risk: a phished admin password + live admin session can strip a non-admin's factor. Mitigation: reason in both audit trails, target email, 5/h/admin, 10/min/IP, all target sessions revoked, platform-admin targets refused, 5-min window. Reversal: require `method !== null` for the admin reset. | **Withdrawn 2026-12-27:** the admin reset was removed (owner, like Twenty), so this trade-off no longer exists. Was: accepted by the owner, 2026-10-24 (decision E3) |
 | TO-2 | For an account WITHOUT a password, the fresh SSO sign-in grant (≤ `AUTH_STEP_UP_WINDOW_SECONDS`) is identity proof for enrolment start / regenerate / disable (disable and regenerate still need a code). Risk: a session stolen within 5 min of an SSO sign-in can start enrolment for an account with no password and no factor. | **Accepted by the owner, 2026-10-24** (decision E2, phase 1) |
 | TO-3 | Google is not offered for SSO re-auth (no documented forced re-login or guaranteed `auth_time`); Microsoft is, and fails closed (`auth_time_missing`) unless the `auth_time` optional claim is configured on the app registration. | Stricter; no acceptance needed. Release gate: the Microsoft claim (`docs/CREWFLOW_RELEASE_READINESS_CHECKLIST.md`) |
 | TO-4 | `X-Client-Capabilities` is client-asserted. It only chooses between two refusals and never enables a session or skips verification. | **Accepted by the owner, 2026-10-24** (decision E7) |
@@ -16015,6 +16019,39 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **SQL:** none.
 - **Tests:** `authErrors.spec.ts` (C1: three buckets with different server messages and waits get copy that depends only on the minutes, the same from the header or the body; a 503 limiter refusal with its cooldown; another 503 unchanged); `mfaApi.spec.ts` (the recovery limit is a cooldown; normalisation never rewrites letters); `MfaChallengeStep.spec.tsx` (free-form entry waits for 16 characters and sends the normalised code; a used code gets the wrong-code answer; the recovery limit is a cooldown, not a restart; a reset continues as setup on the new token, with the turned-off line only when `twoFactorTurnedOff` is literally `true` (no field, or the string "true", shows setup without it); cancel after a reset cancels the new token; a 409 `verify` is not a reset; 17 characters keep the button disabled and a forced submit sends nothing; a 200 with `twoFactorTurnedOff` shows the notice, focuses "Continue" and finishes once; a 200 without it finishes at once; a failed finish after the notice ends at "We couldn't finish signing you in").
 
+## 2026-12-26 — BUG-032 / H78: Settings → Members → Roles names the organisation in its role and holder queries (layer 3), not only RLS (branch fix/role-queries-org-predicate; SQL pending owner review H78)
+
+- **Gap (found by #494's separate security review, Info):** `RoleService.list()` read `core.role` with no `WHERE` at all, and the holder-count statement (`memberCountsTx`) joined `core.user_role` to `core.workspace_membership` with no organisation predicate. Tenant isolation for these reads rested on RLS alone (`role_tenant`, `user_role_select`, the membership policies): one of the five layers. Not a live disclosure, since RLS on the runtime login (`crewflow_app`, no BYPASSRLS) already hides another organisation's rows, but a single-layer control is not implemented by CLAUDE.md's rule.
+- **Actor → action → consequence considered:** *a Manager of organisation A opens Roles* → if role RLS ever regressed (a dropped or loosened policy, a migration run as a role that is not bound by FORCE), the list would show organisation B's role names and the counts would include B's holders. Now the statements themselves refuse B's rows. *Code that reaches RoleService directly (job, CLI, another service)* gets the same predicate, because it lives in the service, not the controller.
+- **Change (read-only statements; no migration, no schema, policy or grant change):** every statement takes the organisation from the verified `AuthContext.organisationId` (the value `TenantContextService` binds into `rab.organisation_id`), never from the request:
+  - `list()`: `find(Role, { where: { organisationId } })`, so `WHERE "Role"."organisation_id" = $1`;
+  - `memberCountsTx` (holder counts): `AND m.organisation_id = $2` on the membership join, plus `WHERE ur.organisation_id = $2`;
+  - `detailTx` (holder list): the same two predicates (`$3`);
+  - `loadRoleTx` (role by id, used by get / definition / update / delete): `WHERE id = $1 AND organisation_id = $2`. Another organisation's role is a 404, as before.
+- **Fail closed:** a context with no organisation (a platform-level actor) reads nothing: `list()` returns `[]` and a lookup by id is a 404, before any role, user_role or membership statement runs (the tenant bind, the ROLE_VIEW / ROLE_MANAGE check and, for update/delete, step-up run first; in practice a no-organisation actor is refused earlier by the ROLE_VIEW check). This guard is needed, not cosmetic: TypeORM 0.3 drops a `null` / `undefined` `where` value, so `{ organisationId: null }` would emit the statement with NO filter.
+- **Same results under current RLS:** RLS already restricts each table to `organisation_id = core.current_org()`, and `current_org()` is the same verified value, so the predicates only repeat what RLS allows. A context with no organisation got zero rows from RLS before; it gets `[]` / 404 now.
+- **Not changed (reported for follow-up, not the same trivial add):** `delete()`'s in-use guard (`count(*) FROM core.user_role WHERE role_id = $1`, and the same for `core.member_invitation`): narrowing a refusal guard does not strengthen it, so it is left as it is. Also the `role_id`-keyed reads of `role_object_permission` / `role_field_permission`, the name-clash check, and `MemberRolePolicyService`'s id-only `findOne(Role)` / `find(Role, { workspaceId })` lookups.
+- **Tests:** `modules/identity/__tests__/role-service-org-pin.spec.ts`: the SF-6 pattern. The integration suite cannot tell layer 3 from layer 4, so this pins each statement's `organisation_id = $n` with `$n` bound to the caller's organisation (list, counts, holder list, by-id for get and definition, and the `FOR UPDATE` by-id lookup for update and delete), and checks that no role statement runs with no organisation. All eight cases fail on the code before this change. `role-list-org-predicate.integration.spec.ts`: org B has more roles (an extra custom role) and more holders (two Staff on two roles). Org A's Manager gets exactly org A's role ids, org A's counts (1 + 1, total 2) and org A's holder list only, and B's role is a 404 for `get` and `getDefinition`. A control case shows B's Manager does see B's extra role with 2 holders, so the fixture is real.
+
+## 2026-12-26 — H78 workspace follow-up: role reads also name the caller's WORKSPACE (owner 26 Dec 17:40 "yes, plus the workspace follow-up"; SQL-REVIEW §114, queue H84; builds on #515)
+
+- **Surface:** `RoleService.list()` and `RoleService.loadRoleTx` (used by `get`, `getDefinition`, `update` and `delete`, the last two with `FOR UPDATE`). Routes: `GET /rest/v1/roles`, `GET /rest/v1/roles/:id`, `GET /rest/v1/roles/:id/definition`, `PUT /rest/v1/roles/:id`, `DELETE /rest/v1/roles/:id`.
+- **Actor → action → consequence considered:** a Manager in workspace 1 lists, reads, renames or deletes a custom role that belongs to workspace 2 of the same organisation (its name, permission set and holders). Before this change, only RLS (`role_tenant`: `organisation_id = current_org() AND (workspace_id IS NULL OR workspace_id = current_workspace())`, layer 4) kept workspace 2's custom roles out. The statement itself named only the organisation (#515, layer 3). If a future policy change, or a code path that binds a different workspace, loosened RLS, the role would have been readable and, through the locked lookup, writable.
+- **Change (layer 3):** the statements now state the `role_tenant` rule themselves, from the verified session (`ctx.organisationId`, `ctx.workspaceId`), through one helper (`roleScope`):
+  - with a workspace: organisation-wide roles (`workspace_id IS NULL`) OR the caller's own workspace's (`workspace_id = ctx.workspaceId`), each branch with the organisation;
+  - with no workspace: `workspace_id IS NULL` only.
+  - The SQL text is in SQL-REVIEW §114 (generated by TypeORM 0.3 from these exact find options).
+- **Same results under current RLS:** `current_workspace()` is bound from the same `ctx.workspaceId`, so the predicate repeats what RLS allows. Nothing that was visible becomes hidden, and nothing hidden becomes visible.
+- **Fail closed:** the #515 guard stays (no organisation → `[]` / 404 before any role statement). A session with no workspace never gets "any workspace": the query names `workspace_id IS NULL`.
+- **Not changed:** no migration, no RLS / FORCE / policy / grant change, nothing deleted. Not changed either: the holder counts and holder list (already filtered by `workspace_membership.workspace_id` plus the §111 organisation predicates); `create()`'s key-clash check (keys are unique per organisation, so it must see the whole organisation); `MemberRolePolicyService`'s reads. #494's `AppsInventoryService.roles` gets the same rule only after H84 is answered (§C.3).
+- **Tests:**
+  - `modules/identity/__tests__/role-service-org-pin.spec.ts`: each where clause is the two-branch array bound to the session's organisation and workspace. With no workspace, it is `workspace_id IS NULL` only, for list, get, getDefinition and the locked update lookup.
+  - `role-workspace-predicate.integration.spec.ts`: one organisation, two workspaces, with a custom role in each and two holders on workspace 2's role.
+    - Workspace 1's Manager gets exactly the organisation-wide roles plus its own, and a total holder count of 1.
+    - Workspace 2's role is a 404 for get and getDefinition (service and HTTP).
+    - With a fresh step-up, update and delete are also a 404, and the role, its workspace and its 2 holders stay unchanged.
+    - Control: workspace 2's Manager sees its role with 2 holders.
+
 ## 2026-12-26 — A11 (a): a revoked session's open realtime streams close right after the revoke commits; the 30 s heartbeat stays the backstop (owner A11 via main, 26 Dec; branch feat/a11-realtime-kill-on-revoke; no SQL)
 
 - **Threat:** an attacker holding a stolen session keeps an open SSE stream (`GET /rest/v1/realtime/stream`) after the owner
@@ -16183,6 +16220,73 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **The cache is never an access control.** The server authorises every request (guard → service → org-scoped query → RLS) and stays the source of truth.
 - **SQL:** none. **Server:** no change.
 - **Tests:** `cache-policy.spec.tsx` (also: unclassified keys fail closed; key-factory keys swept; widened sensitive-segment sweep), `normalized-cache.spec.tsx`, `focus-marking.spec.tsx`, `features/venues/CreateVenueDrawer.spec.tsx` (edit updates every cached list without a refetch), `RoleEditor.spec.tsx` (a cached definition with a since-removed permission is never shown, editable or saved), `PayrollRunsView.spec.tsx` (a cached payroll.approve never shows Finalise), `AiAgentsU6.spec.tsx` (the agent role saves from the fresh flags), `ShiftApprovalDrawer.spec.tsx` (a cached pay rate never shows beside Approve).
+
+## 2026-12-26 — Web: turning off your own two-factor signs you out on all devices; never while the organisation requires it (owner rules 26 Dec 21:00, R.1; branch tw-fe/h67-turn-off-web; client only, no SQL)
+
+- **Surface:** `packages/rab-front/src/features/auth/mfa/mfaApi.ts` (`disableTwoFactor` returns the server's
+  `signedOut`), `features/settings/security/two-factor/TurnOffDialog.tsx` (the warning, then sign-out) and
+  `TwoFactorCard.tsx` (no "Turn off" while the "Require two-factor" switch is on, and the card says why). The server side
+  (refuse while the switch is on; otherwise revoke every session, this one included, and answer 200
+  `{ signedOut: true }`) is tw-be's; this entry covers the screens only. It replaces this branch's earlier H67 (2a)
+  design (turning it off allowed under the switch), which the owner withdrew at 21:00.
+- **Twenty reference:** `twenty-front/src/modules/settings/two-factor-authentication/components/DeleteTwoFactorAuthenticationMethod.tsx:76-77`,
+  `:103-110` (warning copy). Crewflow is stricter on both points (owner rule): Twenty lets a member delete the method
+  under enforcement and does not end other sessions; Crewflow refuses under the switch and the server ends every session.
+- **Actor → action → consequence considered:**
+  - *A member turns two-factor off to dodge the organisation's rule:* the card offers no "Turn off" ("Your organisation
+    requires it for your account, so it can’t be turned off."), and the server refuses anyway (403
+    `MFA_REQUIRED_BY_ORGANISATION`, or `MFA_REQUIRED_BY_POLICY` from an older server, shown inside the dialog of a page whose status was stale; nothing changes, no sign-out).
+  - *Someone at an unlocked, signed-in browser turns it off:* the same proof as before (password and/or a current code or
+    recovery code), the dialog says "You’ll be signed out on all devices." before the request, and the result is a
+    sign-out everywhere, not continued access.
+  - *A stale page status or a malformed body:* only a literal `signedOut: true` leaves the app; a 204 (an older server)
+    keeps the session. A revoked session the client failed to notice still gets 401 on its next request (the existing
+    `clearSessionAndRedirect` path).
+- **Fail closed:** on `signedOut: true` the page does not re-read its status (that would only 401); it marks the session
+  unauthenticated and goes to `/login` at once, without calling `/logout` (the same 200 already cleared the auth cookies).
+  Errors (wrong code, wrong password, rate limit, the policy refusal) never sign out.
+- **Tests:** `mfaApi.spec.ts` (204 and no body → not signed out; 200 `{ signedOut: true }` → signed out; `"true"`, 1,
+  false, null → not signed out; the policy refusal rejects with its own copy). `SecurityPage.spec.tsx` (the enforced card
+  has no "Turn off" and says why; the warning before any request; `signedOut: true` → `clearSessionAndRedirect` once, no
+  status re-read, no success toast; a 204 keeps the session; a stale page's policy refusal is shown in the dialog and
+  never signs out; a wrong code never signs out).
+
+## 2026-12-27 — The platform-admin reset of another user's two-factor is removed (owner decision 27 Dec 2026 ~18:00 UTC, "remove the admin reset like Twenty"; branch feat/remove-admin-mfa-reset; no SQL, no migration)
+
+- **Surface removed:** `POST /rest/v1/admin/users/:userId/mfa/reset` (the handler in `MfaAdminController`, which stays as an
+  empty platform-admin shell), `AdminMfaResetDto`, `MfaManagementService.adminReset`, `ADMIN_MFA_RESET_LIMIT` /
+  `LoginAttemptLimiterService.admitAdminMfaReset`, the `user.mfa.reset` step-up action, and on the web
+  `ResetTwoFactorDialog`, every "Reset 2FA" button (User security table, user card, the organisation drawer's CEO block)
+  and `resetTwoFactor`.
+- **Twenty reference:** Twenty has no administrator reset of another member's two-factor method; only the member removes
+  their own. Re-implemented by removal; nothing copied.
+- **The only lost-phone path** is a recovery code: the user's own backup codes today, and the one-time recovery code
+  issued with the issuer's own current code (R.3, PRs #511 / #512). This PR is to merge only AFTER #511 and #512, so main
+  never has a window with no recovery path beyond the user's own codes.
+- **Actor → action → consequence considered:**
+  - *A phished or hijacked platform-admin session tries to strip a member's factor (the old AS-4 threat):* 404, no
+    write. The target's factor, secret, recovery codes, sessions and refresh tokens are unchanged; no audit row, no email.
+  - *A job, CLI command or another service calls the old service method (layer 2):* the method no longer exists; the
+    regression test asserts it is not on `MfaManagementService.prototype`.
+  - *A mobile token or a non-admin manager of another organisation posts to the old path:* 404 (was 403), nothing
+    changes. 404 discloses nothing about the target.
+  - *Old audit rows:* kept 6 years, so the action strings `user.mfa_reset_by_admin` and `user.mfa_reset_refused`, their
+    catalogue entries and the admin-panel label stay; the migrations that name them are untouched. The `reset_by_admin`
+    email template stays so a notification queued before the deploy still renders.
+- **Not changed:** the recovery-code path, `AccountLifecycleService.adminResetPassword` (a different feature), the
+  `'mfa'` no-store cache segment (kept: no weakening).
+- **Break-glass:** `OWNER-LOGIN-DEPLOYMENT.md` step 3 (second admin resets the locked-out admin) was already wrong (another
+  platform admin's reset was refused with 409) and is corrected. The "lost authenticator AND every code" case for the
+  only platform admin: owner H119 (a), 27 Dec 2026 18:30, an audited command run only from the server's shell (not over
+  HTTP) that resets two-factor for one named active platform admin, written to the audit log and the external audit sink,
+  built in its own PR; and the deployment guide says to always keep a second platform admin. Until that PR merges, the
+  guide names no procedure. #569 security review L-1: the guide's MFA-rollout lines that still described a reset are
+  corrected too.
+- **Tests:** `account-security-policy` "P4 REMOVED (abuse …)": a platform admin with a fresh step-up AND an inline password
+  gets 404 twice; factor, secret, enabled-at, unused recovery codes, live sessions and refresh tokens unchanged; the
+  target's session still answers 200; zero `user.mfa_reset_by_admin` / `user.mfa_reset_refused` rows for target and admin;
+  no "An administrator reset" email; `adminReset` not on the service prototype. P2 (mobile token) and #19 (cross-org)
+  now expect 404. Web: `GeneralTab.spec.tsx` asserts no "Reset 2FA" on any row or card, no Actions column, no POST.
 
 ## 2026-12-27 — No one changes another person's email; new backup codes need a fresh code; step-up password limit (admin sign-in PR 6, owner H103 + R.2; branch tw-be/pr6-step-up-scope; no SQL)
 

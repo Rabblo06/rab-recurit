@@ -1,12 +1,11 @@
-import { Body, Controller, Get, HttpCode, HttpException, HttpStatus, Param, ParseUUIDPipe, Post, Res, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, HttpStatus, Post, UseGuards } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
-import { Response } from 'express';
 
 import { AuthUser } from '../../../decorators/auth-user.decorator';
 import { PlatformAdminGuard } from '../../../guards/platform-admin.guard';
 import { AuthContext } from '../../tenant/auth-context.interface';
 import { RateLimitRequired } from '../../throttler/rab-throttler.guard';
-import { AdminMfaResetDto, MfaCodeDto, MfaEnrolmentStartDto, MfaStepUpDto, MfaStepUpNowDto } from '../dto/mfa.dto';
+import { MfaCodeDto, MfaEnrolmentStartDto, MfaStepUpDto, MfaStepUpNowDto } from '../dto/mfa.dto';
 import { JwtAuthGuard } from '../guards/jwt-auth.guard';
 import { ManagerApplication } from '../guards/manager-application.decorator';
 import { MobileApplication } from '../guards/mobile-application.decorator';
@@ -94,29 +93,14 @@ export class MfaController {
 }
 
 /**
- * Platform administrators only (PlatformAdminGuard here, and again inside `MfaManagementService.adminReset`), manager web
- * only. Account security step 1 (P4): a required `reason`; proof = the admin's password inline (+ own code only if the
- * admin is enrolled) or a fresh step-up grant of this session; a per-admin rate limit (ADMIN_MFA_RESET_LIMIT).
+ * Platform administrators only (PlatformAdminGuard), manager web only: routes about ANOTHER user's second factor.
+ * Owner decision 27 Dec 2026 ("remove the admin reset like Twenty"): there is no direct reset of another user's factor
+ * (the former `POST :userId/mfa/reset` is gone, so it answers 404). A user who lost their phone signs in with a recovery
+ * code. Twenty has no admin reset either.
  */
 @ManagerApplication()
 @Controller('rest/v1/admin/users')
 @UseGuards(JwtAuthGuard, PlatformAdminGuard)
 export class MfaAdminController {
   constructor(private readonly mfa: MfaManagementService) {}
-
-  @Post(':userId/mfa/reset')
-  @HttpCode(HttpStatus.OK)
-  @Throttle(MFA_THROTTLE)
-  @RateLimitRequired()
-  async reset(@AuthUser() ctx: AuthContext, @Param('userId', ParseUUIDPipe) userId: string, @Body() dto: AdminMfaResetDto, @Res({ passthrough: true }) response: Response) {
-    try {
-      return await this.mfa.adminReset(ctx, userId, { reason: dto.reason, currentPassword: dto.currentPassword, code: dto.code });
-    } catch (error) {
-      if (error instanceof HttpException && error.getStatus() === HttpStatus.TOO_MANY_REQUESTS) {
-        const body = error.getResponse() as { retryAfter?: number };
-        if (body.retryAfter) response.setHeader('Retry-After', body.retryAfter);
-      }
-      throw error;
-    }
-  }
 }

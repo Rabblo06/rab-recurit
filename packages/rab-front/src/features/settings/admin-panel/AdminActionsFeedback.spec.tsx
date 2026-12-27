@@ -137,7 +137,7 @@ describe('B3 platform-admin grant / remove', () => {
   it('Make platform admin: POST { reason } (no password in the body); the toast reports the server’s real session count', async () => {
     routeGet(get, { [`/admin/users/${user().id}/summary`]: { ...user(), sessions: { total: 1, managerWeb: 1, venueManagerApp: 0, staffApp: 0 }, lastSignInProvider: 'password', failedSignIns24h: 0 } });
     post.mockResolvedValue({ data: { granted: true, revokedSessions: 2 } });
-    renderWithQuery(<UserResultCard user={user() as never} meId="me" onReset={jest.fn()} />);
+    renderWithQuery(<UserResultCard user={user() as never} meId="me" />);
     fireEvent.click(screen.getByRole('button', { name: 'Make platform admin' }));
     const dialog = screen.getByRole('dialog');
     fireEvent.change(within(dialog).getByLabelText('Reason (saved to the audit log)'), { target: { value: 'New on-call engineer' } });

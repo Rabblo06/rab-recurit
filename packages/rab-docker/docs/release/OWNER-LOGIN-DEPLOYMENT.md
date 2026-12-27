@@ -1016,7 +1016,9 @@ Use plain Docker Compose (`OWNER-LOGIN-ORACLE-VM-PLAN.md`).
 ### Two-step sign-in (MFA) rollout (owner decision 2, 2026-11-21)
 
 Enforcement means: a covered user who has no authenticator app is asked to set one up during that sign-in (nobody is
-locked out); recovery codes and a platform-admin reset (audited, with a reason, revokes the target's sessions) exist.
+locked out). A user who lost their phone signs in with one of their own recovery codes (and, once #511/#512 ship, with a
+one-time recovery code a platform admin issues). There is no reset of another account's two-factor: it was removed on 27
+Dec 2026 (owner decision, like Twenty).
 Someone who enrolled voluntarily is always asked for the code on web sign-in, whatever the switches say. The switches are
 strict `true`/`false` on rab-api (anything else refuses the boot). The code default of all four is `false`; only step 1 is
 a committed production default. **Steps 2 and 3 are the owner's changes on the server, made on the dates below; agents
@@ -1032,16 +1034,19 @@ never change them, and the compose defaults for them stay `false`.**
   `runtime.env` that does not set it to exactly `true`. The only exception is the audited break-glass override below.
   Check: Admin panel, Configuration, MFA shows enforcement on for platform admins; a platform admin without an
   authenticator is asked to enrol at the next sign-in. **Keep at least two platform admins, both enrolled, from this step
-  on** (`grant-platform-admin` on a second active, email-verified manager account), so one can always reset the other.
+  on** (`grant-platform-admin` on a second active, email-verified manager account), so the platform is never left with no
+  admin who can sign in (owner H119, 27 Dec 2026). One admin can NOT reset the other's two-factor; see the break-glass
+  recovery below.
 - [ ] **Step 2, at the DigitalOcean move, before any real data: organisation owners and the Initial Manager.** On rab-api
   set `AUTH_MFA_ENFORCE_ORGANISATION_OWNER=true` (role `ceo`) and `AUTH_MFA_ENFORCE_INITIAL_MANAGER=true` in the new
   server's `runtime.env` (or the platform's rab-api variables), lint, deploy. Before the switch: tell those users they will
-  be asked to set up an authenticator app at their next sign-in, and make sure at least one platform admin (already
-  enrolled, step 1) can do an MFA reset. After: sign in as one owner and one Initial Manager in a test organisation and
+  be asked to set up an authenticator app at their next sign-in and to keep their recovery codes, and make sure at least
+  two platform admins are enrolled (step 1) and know the lost-phone path (the user's own recovery codes; once #511/#512
+  ship, a one-time recovery code a platform admin issues). After: sign in as one owner and one Initial Manager in a test organisation and
   confirm the enrol prompt, then a code prompt on the next sign-in.
 - [ ] **Step 3, about 4 weeks after step 2: every other web-console user** (managers, custom roles, organisation admins).
-  `AUTH_MFA_ENFORCE_OTHER_WEB_USERS=true` on rab-api. Only once the reset process has been used for real at least once
-  (step 2's support load). Decision 5 (payroll approval needs a 2FA check) depends on this step: a payroll approver must
+  `AUTH_MFA_ENFORCE_OTHER_WEB_USERS=true` on rab-api. Only once the lost-phone recovery path has been used for real at
+  least once (step 2's support load). Decision 5 (payroll approval needs a 2FA check) depends on this step: a payroll approver must
   have MFA set up.
 - [ ] **Step 4: mobile staff and Venue Managers are not forced.** `AUTH_MFA_MOBILE_POLICY` stays `exempt`: the mobile app
   has no enrol-at-sign-in screen yet. Revisit only after mobile enrolment is built (optional follow-up of decision 2).
@@ -1055,10 +1060,17 @@ the code whatever the switches say. The path is a second account:
 1. `grant-platform-admin` (owner CLI one-off on rab-api, section 7 "Operations commands") on a second ACTIVE,
    email-verified account that has a manager profile.
 2. That account signs in and enrols an authenticator (forced by step 1).
-3. It runs the audited MFA reset on the locked-out admin (the Admin panel user search, or `POST
-   /rest/v1/admin/users/:userId/mfa/reset` with a written reason, its own password and its current code). The reset revokes the
-   target's sessions and is in the audit log and the external audit sink.
-4. The locked-out admin signs in and enrols again. Revoke the second account's platform-admin grant if it was temporary.
+3. **Correction (27 Dec 2026):** the second account can NOT reset the locked-out admin's two-factor. There is no reset of
+   another account's two-factor in Crewflow any more (owner decision 27 Dec 2026, like Twenty: `POST
+   /rest/v1/admin/users/:userId/mfa/reset` was removed and answers 404). Even before that, a reset of another ACTIVE platform
+   administrator was always refused (409 `MFA_RESET_REQUIRES_SECOND_ADMIN`), so this step never worked for this case.
+4. What is true today: the locked-out admin gets back in only with one of their own recovery codes.
+5. If none is left: the owner decided (H119 (a), 27 Dec 2026, like Twenty's server commands) on an audited command run only
+   from the server's shell, never over HTTP. It resets two-factor for one named, active platform admin only, and is written
+   to the audit log and the external audit sink. It is built in its own PR; until that PR merges and this runbook names the
+   command, there is no tested procedure. Do not improvise one with database changes. The second account (steps 1-2) still
+   lets you operate the platform meanwhile. **Always keep a second enrolled platform admin**, so this command is never the
+   only way back in; revoke a temporary grant later.
 
 **The override (last resort, audited):** `AUTH_MFA_PLATFORM_ADMIN_OVERRIDE_UNSAFE=<a written reason, at least 20
 characters, e.g. the incident number>` in `runtime.env`, together with `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=false`, lets rab-api

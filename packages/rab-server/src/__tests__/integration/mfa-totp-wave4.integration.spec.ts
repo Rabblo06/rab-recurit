@@ -22,8 +22,9 @@ import { integrationTestDatabaseReady } from '../../database/typeorm/core/integr
  * Wave 4 lane MFA — TOTP second factor end to end on the REAL database functions of lane DB5
  * (`MfaTotpRecoveryCodes1786719900000`; contract docs/evidence/w45-db5/CONTRACT.md §1), real Redis challenges, real HTTP.
  * Every abuse case named in the lane brief has a test here (replay of the same code, an older step, parallel replay,
- * wrong-code exhaustion, recovery-code reuse, disable without step-up, a stolen session trying to disable, admin-reset
- * authorisation, challenge reuse/expiry/transport binding, enforced role without enrolment, mobile unaffected).
+ * wrong-code exhaustion, recovery-code reuse, disable without step-up, a stolen session trying to disable, challenge
+ * reuse/expiry/transport binding, enforced role without enrolment, mobile unaffected). The platform-admin reset of another
+ * account's factor was removed (owner 27 Dec 2026); its regression test is in account-security-policy ("P4 REMOVED").
  *
  * Requires a database with DB5's migrations applied (fails loudly otherwise — never reported as passed).
  */
@@ -31,7 +32,7 @@ const RUN = integrationTestDatabaseReady();
 const describeIfDb = RUN ? describe : describe.skip;
 const ORIGIN = 'http://localhost:5173';
 
-describeIfDb('wave 4 lane MFA — TOTP, recovery codes, challenge, step-up, admin reset (integration)', () => {
+describeIfDb('wave 4 lane MFA — TOTP, recovery codes, challenge, step-up (integration)', () => {
   jest.setTimeout(300_000);
 
   let app: INestApplication;
@@ -343,72 +344,6 @@ describeIfDb('wave 4 lane MFA — TOTP, recovery codes, challenge, step-up, admi
     expect((await http().post('/rest/v1/auth/step-up').set(bearer(token)).send({ currentPassword: who.password, code: codeAt(secret, 0) })).status).toBe(403);
     const actions = (await auditActions(who.userId)).map((a) => a.action);
     expect(actions).toEqual(expect.arrayContaining(['auth.step_up_failed', 'auth.step_up_succeeded']));
-  });
-
-  // ---------------------------------------------------------------- admin reset
-
-  // Account security step 1 (P4): the old rule "the admin must hold their own TOTP" contradicted the owner policy (no role
-  // is ever forced to enrol). Now: a required reason + fresh proof (password, or a step-up / SSO re-auth grant) + the
-  // admin's own code ONLY when the admin is enrolled. Every denial of the old test is kept.
-  it('ABUSE: admin reset is platform-admin only, needs a reason + the admin\'s fresh proof (+ own code only if enrolled), never self, and revokes the target\'s sessions (audited in both orgs)', async () => {
-    const reset = (token: string, userId: string, body: object) => http().post(`/rest/v1/admin/users/${userId}/mfa/reset`).set(bearer(token)).send(body);
-    const target = await manager('w4t');
-    const targetToken = await accessToken(target);
-    const { recoveryCodes } = await enrol(target, targetToken, 0);
-    const targetSession = (await verify(await challenge(target), recoveryCodes[0]!)).body.accessToken as string;
-
-    const ordinary = await manager('w4o');
-    const ordinaryToken = await accessToken(ordinary);
-    const denied = await reset(ordinaryToken, target.userId, { reason: 'lost phone', currentPassword: ordinary.password, code: '123456' });
-    expect(denied.status).toBe(403);
-
-    const admin = (await factory.createOrganisationWithManagers(1, { permissions: 'production', workspace: true, firstIsPlatformAdmin: true, label: 'w4adm' })).managers[0]!;
-    const adminToken = await accessToken(admin);
-    // A reason is required (trimmed, 3–500 characters).
-    expect((await reset(adminToken, target.userId, { currentPassword: admin.password })).status).toBe(400);
-    expect((await reset(adminToken, target.userId, { reason: '  x ', currentPassword: admin.password })).status).toBe(400);
-    expect((await reset(adminToken, target.userId, { reason: 'y'.repeat(501), currentPassword: admin.password })).status).toBe(400);
-    // Wrong password: refused, nothing changes.
-    expect((await reset(adminToken, target.userId, { reason: 'lost phone', currentPassword: 'wrong' })).status).toBe(403);
-    expect((await mfaRow(target.userId)).totp_enabled).toBe(true);
-
-    // An UN-ENROLLED admin is never forced to enrol: reason + own password resets another account's factor.
-    const target2 = await manager('w4t2');
-    await enrol(target2, await accessToken(target2), 0);
-    const byUnenrolled = await reset(adminToken, target2.userId, { reason: '  Lost phone, ticket #42  ', currentPassword: admin.password });
-    expect(byUnenrolled.status).toBe(200);
-    expect(byUnenrolled.body).toMatchObject({ reset: true });
-    expect((await mfaRow(target2.userId)).totp_enabled).toBe(false);
-    const reasons = await owner.query(`SELECT metadata->>'reason' AS reason FROM core.audit_log WHERE action = 'user.mfa_reset_by_admin' AND target_user_id = $1`, [target2.userId]);
-    expect(reasons.map((r: { reason: string }) => r.reason)).toEqual(['Lost phone, ticket #42', 'Lost phone, ticket #42']);
-    // Nothing left to reset: a clear no-op error, nothing changes.
-    const again = await reset(adminToken, target2.userId, { reason: 'again', currentPassword: admin.password });
-    expect(again.status).toBe(409);
-    expect(again.body.code).toBe('MFA_NOT_ENABLED');
-
-    await earlyInStep(10);
-    const adminMfa = await enrol(admin, adminToken, -1);
-    // Admin now has MFA: every login needs it; keep using the enrolling session (still valid).
-    const self = await reset(adminToken, admin.userId, { reason: 'self', currentPassword: admin.password, code: codeAt(adminMfa.secret, 0) });
-    expect(self.status).toBe(400);
-    expect(self.body.code).toBe('MFA_RESET_SELF');
-    // An ENROLLED admin must add their own current code; the password alone is refused.
-    expect((await reset(adminToken, target.userId, { reason: 'lost phone', currentPassword: admin.password })).status).toBe(403);
-    expect((await reset(adminToken, target.userId, { reason: 'lost phone', currentPassword: 'wrong', code: codeAt(adminMfa.secret, 1) })).status).toBe(403);
-    expect((await reset(adminToken, target.userId, { reason: 'lost phone', currentPassword: admin.password, code: '000000' })).status).toBe(403);
-    // A recovery code is not accepted as the ADMIN's proof (TOTP only for this action).
-    expect((await reset(adminToken, target.userId, { reason: 'lost phone', currentPassword: admin.password, code: adminMfa.recoveryCodes[0] })).status).toBe(403);
-    expect((await mfaRow(target.userId)).totp_enabled).toBe(true);
-
-    const done = await reset(adminToken, target.userId, { reason: 'lost phone', currentPassword: admin.password, code: codeAt(adminMfa.secret, 1) });
-    expect(done.status).toBe(200);
-    expect(done.body.reset).toBe(true);
-    expect(done.body.revokedSessions).toBeGreaterThanOrEqual(1);
-    expect((await mfaRow(target.userId)).totp_enabled).toBe(false);
-    expect(await sessions(target.userId)).toBe(0);
-    expect((await http().get('/rest/v1/auth/me').set(bearer(targetSession))).status).toBe(401);
-    const rows = await owner.query(`SELECT organisation_id FROM core.audit_log WHERE action = 'user.mfa_reset_by_admin' AND target_user_id = $1`, [target.userId]);
-    expect(rows.map((r: { organisation_id: string }) => r.organisation_id).sort()).toEqual([admin.organisationId, target.organisationId].sort());
   });
 
   // ---------------------------------------------------------------- enforcement

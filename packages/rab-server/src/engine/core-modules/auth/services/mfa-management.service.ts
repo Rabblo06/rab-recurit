@@ -8,7 +8,6 @@ import { AuthContext } from '../../tenant/auth-context.interface';
 import { TenantContextService } from '../../tenant/tenant-context.service';
 import { RECOVERY_CODE_COUNT } from '../mfa/recovery-codes';
 import { RefreshTokenService } from '../token/services/refresh-token.service';
-import { LoginAttemptLimiterService } from './login-attempt-limiter.service';
 import { LoginSecondFactorPolicyService } from './login-second-factor-policy.service';
 import { MfaFactorService } from './mfa-factor.service';
 import { EnrolmentMaterial, MfaLoginService } from './mfa-login.service';
@@ -38,17 +37,10 @@ export interface MfaStatus {
   ssoReauthProviders: SsoReauthProvider[];
 }
 
-export interface AdminMfaResetInput extends OptionalPasswordProof {
-  reason: string;
-}
-
-const REASON_MIN = 3;
-const REASON_MAX = 500;
-
 /**
- * Wave 4 lane MFA — the signed-in user's own second factor (status, enrol, confirm, regenerate recovery codes, disable)
- * and the platform administrator's reset of ANOTHER user's factor. Business rules live here (CLAUDE.md layer 2), so the
- * controller is a transport adapter only and any future caller (CLI, job) gets the same checks.
+ * Wave 4 lane MFA — the signed-in user's own second factor (status, enrol, confirm, regenerate recovery codes, disable).
+ * Business rules live here (CLAUDE.md layer 2), so the controller is a transport adapter only and any future caller
+ * (CLI, job) gets the same checks.
  *
  * Account security step 1 (owner policy 2026-10-24): 2FA is optional for every role on every app; once enrolled it is
  * verified at every sign-in. The self-service routes are reachable from manager_web AND both mobile apps.
@@ -65,13 +57,8 @@ const REASON_MAX = 500;
  *    in the same request: one compromised session can never silently remove or re-key the factor. Disable is refused
  *    while an enforcement flag applies, ends every other session, bumps the security version, leaves no secret, no
  *    replay counter and no recovery code behind (core.mfa_disable), and emails the account.
- *  - Admin reset (P4): platform admin only (guard + this service), never on themselves, a required reason, a per-admin
- *    rate limit, `assertRecentStepUp(ctx, 'user.mfa.reset')` semantics (fresh password or SSO re-auth, + the admin's own
- *    code ONLY if the admin is enrolled — an admin is never forced to enrol). The target must currently have a factor
- *    (409 MFA_NOT_ENABLED otherwise). A target who is an ACTIVE PLATFORM ADMINISTRATOR is refused (409
- *    MFA_RESET_REQUIRES_SECOND_ADMIN, audited): independent authorisation for that case is not designed yet, so it fails
- *    closed. A reset clears the factor and every recovery code, ends ALL the target's sessions and refresh tokens, bumps
- *    their security version, is audited in both organisations with the reason, and emails the target.
+ *  - There is no reset of ANOTHER user's factor (owner decision 27 Dec 2026, like Twenty): the former platform-admin
+ *    `adminReset` was removed. A user who lost their phone signs in with a recovery code.
  */
 @Injectable()
 export class MfaManagementService {
@@ -86,7 +73,6 @@ export class MfaManagementService {
     private readonly securityVersion: SecurityVersionService,
     private readonly platformAdmin: PlatformAdminService,
     private readonly env: EnvironmentService,
-    private readonly limiter: LoginAttemptLimiterService,
     private readonly notices: MfaSecurityNoticeService,
     private readonly reauth: OidcReauthService,
   ) {}
@@ -188,76 +174,6 @@ export class MfaManagementService {
     await this.stepUp.clearGrant(ctx.sessionId);
   }
 
-  async adminReset(actorCtx: AuthContext, targetUserId: string, input: AdminMfaResetInput): Promise<{ reset: true; revokedSessions: number }> {
-    this.refuseInspection(actorCtx);
-    // Layer 2: never rely on the route guard alone.
-    if (!(await this.platformAdmin.isPlatformAdmin(actorCtx))) throw new ForbiddenException('You do not have access to this. Ask an administrator if you need it.');
-    if (targetUserId === actorCtx.userId) throw new BadRequestException({ code: 'MFA_RESET_SELF', message: 'Use your own security settings to change your two-factor authentication.' });
-    // Layer 2 for the reason too (the DTO already trims and bounds it; a CLI/job caller has no DTO).
-    const reason = typeof input.reason === 'string' ? input.reason.trim() : '';
-    if (reason.length < REASON_MIN || reason.length > REASON_MAX) {
-      throw new BadRequestException({ code: 'MFA_RESET_REASON_REQUIRED', message: `Give a reason for the reset (${REASON_MIN}–${REASON_MAX} characters).` });
-    }
-    // Per-admin limit BEFORE the proof: a wrong password or code still costs the attempt.
-    await this.limiter.admitAdminMfaReset(actorCtx.userId);
-    // Fresh password or SSO re-auth (inline or a step-up grant of this session), + own code ONLY when the admin is enrolled.
-    await this.stepUp.assertProofOrRecentStepUp(actorCtx, 'user.mfa.reset', { currentPassword: input.currentPassword, code: input.code });
-
-    const outcome = await this.tenantContext.runInTenantContext(actorCtx, async (manager) => {
-      const [membership] = await manager.query<Array<{ organisation_id: string }>>('SELECT organisation_id FROM core.resolve_membership_for_user($1)', [targetUserId]);
-      // resolve_membership_for_user rebinds the GUCs itself; restore the actor's binding before the next step either way.
-      await this.bind(manager, actorCtx);
-      if (!membership) return { kind: 'not_found' as const };
-      const targetOrg = membership.organisation_id;
-
-      // Fail closed: resetting ANOTHER PLATFORM ADMINISTRATOR's factor needs independent authorisation (a second admin or
-      // a verified recovery procedure) that does not exist yet. Refused and audited; nothing changes.
-      if (await this.platformAdmin.isPlatformAdminTx(manager, { userId: targetUserId })) {
-        await this.audit.record(manager, actorCtx, AuditAction.MFA_RESET_REFUSED, { targetUserId, metadata: { refusal: 'target_is_platform_admin', reason, targetOrganisationId: targetOrg } });
-        return { kind: 'target_is_platform_admin' as const };
-      }
-
-      let revokedSessions = 0;
-      let notice: { id: string; organisationId: string } | null = null;
-      await this.bind(manager, { organisationId: targetOrg, userId: actorCtx.userId });
-      try {
-        const state = await this.factors.state(manager, targetUserId);
-        if (!state) return { kind: 'not_found' as const };
-        if (!state.totpEnabled) return { kind: 'not_enabled' as const };
-        if (!(await this.factors.disable(manager, targetUserId))) return { kind: 'not_enabled' as const };
-        const [, count] = await manager.query<[unknown[], number]>(
-          `UPDATE core.user_session SET revoked_at = now(), revoked_reason = 'mfa_reset_by_admin', security_version = security_version + 1 WHERE user_id = $1 AND revoked_at IS NULL`,
-          [targetUserId],
-        );
-        revokedSessions = count ?? 0;
-        await manager.query('UPDATE core.refresh_token SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL', [targetUserId]);
-        await this.securityVersion.bumpUser(manager, targetUserId);
-        // The target organisation's own audit trail shows who reset it and why (platform-admin actor: allowed cross-org).
-        await this.audit.record(manager, { organisationId: targetOrg, userId: actorCtx.userId }, AuditAction.MFA_RESET_BY_ADMIN, { targetUserId, metadata: { revokedSessions, reason } });
-        notice = await this.notices.enqueue(manager, targetOrg, targetUserId, 'reset_by_admin');
-      } finally {
-        await this.bind(manager, actorCtx);
-      }
-      await this.audit.record(manager, actorCtx, AuditAction.MFA_RESET_BY_ADMIN, { targetUserId, metadata: { revokedSessions, targetOrganisationId: targetOrg, reason } });
-      return { kind: 'reset' as const, revokedSessions, notice };
-    });
-
-    switch (outcome.kind) {
-      case 'not_found':
-        throw new NotFoundException();
-      case 'target_is_platform_admin':
-        throw new ConflictException({
-          code: 'MFA_RESET_REQUIRES_SECOND_ADMIN',
-          message: 'Resetting another platform administrator’s two-factor authentication needs a second administrator’s approval, which isn’t available yet. Nothing was changed.',
-        });
-      case 'not_enabled':
-        throw new ConflictException({ code: 'MFA_NOT_ENABLED', message: 'This account doesn’t have two-factor authentication turned on. Nothing was changed.' });
-      case 'reset':
-        this.notices.publish(outcome.notice);
-        return { reset: true, revokedSessions: outcome.revokedSessions };
-    }
-  }
-
   // ------------------------------------------------------------------ internals
 
   private refuseInspection(ctx: AuthContext): void {
@@ -275,10 +191,6 @@ export class MfaManagementService {
     if (ctx.sessionId) await this.refreshTokens.revokeAllForUserExcept(manager, ctx.userId, ctx.sessionId, reason);
     else await this.refreshTokens.revokeAllForUser(manager, ctx.userId, reason);
     await this.securityVersion.bumpUser(manager, ctx.userId);
-  }
-
-  private async bind(manager: EntityManager, ctx: { organisationId: string | null; userId: string }): Promise<void> {
-    await manager.query(`SELECT set_config('rab.organisation_id', $1, true), set_config('rab.user_id', $2, true)`, [ctx.organisationId ?? '', ctx.userId]);
   }
 
   private async recordFailure(ctx: AuthContext, reason: string): Promise<void> {

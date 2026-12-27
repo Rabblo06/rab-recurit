@@ -379,22 +379,4 @@ describeIfDb('account security step 1 — provider sign-in is verified; SSO re-a
     expect((await startReauth('microsoft', session, {}, 'https://evil.example')).status).toBe(403);
     expect((await owner.query(`SELECT count(*)::int AS n FROM core.oauth_transaction_state WHERE reauth_user_id = $1`, [who.userId]))[0].n).toBe(statesBefore);
   });
-
-  it('P4 via P6: an SSO-only platform administrator can reset another account\'s factor after a fresh Microsoft re-authentication (never forced to have a password or enrol)', async () => {
-    const { who: admin, account, session } = await ssoOnlyManager('ass10', { platformAdmin: true });
-    const target = (await factory.createOrganisationWithManagers(1, { permissions: 'production', workspace: true, label: 'ass10t' })).managers[0]!;
-    const login = await http().post('/rest/v1/auth/login').set('Origin', ORIGIN).send({ email: target.email, password: target.password });
-    const started = await http().post('/rest/v1/auth/mfa/enrolment').set('Authorization', `Bearer ${login.body.accessToken}`).send({ currentPassword: target.password });
-    await earlyInStep(8);
-    expect((await http().post('/rest/v1/auth/mfa/enrolment/confirm').set('Authorization', `Bearer ${login.body.accessToken}`).send({ code: codeAt(secretFromOtpauth(started.body.otpauthUri), -1) })).status).toBe(200);
-
-    await expireGrant(session);
-    expect((await withSession(http().post(`/rest/v1/admin/users/${target.userId}/mfa/reset`), session).send({ reason: 'lost phone' })).body.code).toBe('STEP_UP_REQUIRED');
-    await finishReauth(await startReauth('microsoft', session, { returnTo: '/settings/admin' }), { ...account, extra: { ...account.extra, auth_time: nowSeconds() } }, session);
-    const reset = await withSession(http().post(`/rest/v1/admin/users/${target.userId}/mfa/reset`), session).send({ reason: 'lost phone' });
-    expect(reset.status).toBe(200);
-    expect(reset.body.reset).toBe(true);
-    expect((await owner.query(`SELECT totp_enabled FROM core."user" WHERE id = $1`, [target.userId]))[0].totp_enabled).toBe(false);
-    void admin;
-  });
 });
