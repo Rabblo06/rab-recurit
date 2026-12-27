@@ -284,7 +284,9 @@ x-crewflow-optional-env: &optional-env
   WORKSPACE_HOST_ROUTING_ENABLED: ${WORKSPACE_HOST_ROUTING_ENABLED:-false}
   # -- Redis-backed caches (rollout flags) --
   AUTH_CONTEXT_CACHE_ENABLED: ${AUTH_CONTEXT_CACHE_ENABLED:-false}
-  USER_SESSION_CACHE_ENABLED: ${USER_SESSION_CACHE_ENABLED:-false}
+  # C1 on by default (owner H14/H50, after the measured saving: -2 statements per web cookie request on a hit; liveness
+  # is still checked in PostgreSQL every request). Rollback: USER_SESSION_CACHE_ENABLED=false.
+  USER_SESSION_CACHE_ENABLED: ${USER_SESSION_CACHE_ENABLED:-true}
   CORE_ENTITY_CACHE_ENABLED: ${CORE_ENTITY_CACHE_ENABLED:-false}
   WORKSPACE_METADATA_CACHE_ENABLED: ${WORKSPACE_METADATA_CACHE_ENABLED:-false}
   METADATA_L1_CACHE_ENABLED: ${METADATA_L1_CACHE_ENABLED:-false}
