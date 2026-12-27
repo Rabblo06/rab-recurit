@@ -22,7 +22,7 @@ import { AdminAuditController } from './admin-audit.controller';
 import { ENVIRONMENT_ALLOWLIST, environmentRows, maskEmail } from './admin-config.service';
 import { ADMIN_TIMELINE_ACTIONS } from './admin-panel-audit-actions';
 import { AdminPanelController } from './admin-panel.controller';
-import { safeErrorLabel, toAuditItem, toUserListItem, toWorkspaceListItem } from './admin-panel.mappers';
+import { RawPlatformAdminRow, safeErrorLabel, toAuditItem, toPlatformAdminItem, toUserListItem, toWorkspaceListItem } from './admin-panel.mappers';
 import { AdminQueuesController } from './admin-queues.controller';
 import { classifyFailure, parseCycles, toJobItem } from './admin-queues.service';
 import { AdminUsersController } from './admin-users.controller';
@@ -34,6 +34,26 @@ const keysDeep = (v: unknown): string[] =>
   Array.isArray(v) ? v.flatMap(keysDeep) : v && typeof v === 'object' ? Object.entries(v as object).flatMap(([k, x]) => [k, ...keysDeep(x)]) : [];
 
 describe('Admin Panel — unit', () => {
+  it('toPlatformAdminItem: canImpersonate is true only for the boolean true (H130, fail closed; #573 delta review I-9)', () => {
+    const row = (canImpersonate: unknown): RawPlatformAdminRow =>
+      ({
+        userId: 'u1',
+        firstName: 'Ada',
+        lastName: 'Admin',
+        email: 'ada@example.test',
+        organisationId: 'o1',
+        organisationName: 'Org',
+        totpEnabled: true,
+        grantedAt: '2026-12-27T00:00:00.000Z',
+        grantedBy: null,
+        grantedByFirstName: null,
+        grantedByLastName: null,
+        canImpersonate,
+      }) as RawPlatformAdminRow;
+    expect(toPlatformAdminItem(row(true), 'u2').canImpersonate).toBe(true);
+    for (const value of [false, null, undefined, 'true', 't', 1, {}, []]) expect(toPlatformAdminItem(row(value), 'u2').canImpersonate).toBe(false);
+  });
+
   it('the service audit allowlist is identical to the SQL function allowlist (frozen in the newest migration that sets it)', () => {
     expect([...ADMIN_TIMELINE_ACTIONS].sort()).toEqual([...ADMIN_AUDIT_ACTIONS_1786724740000, ...ADMIN_AUDIT_VIA_ACTIONS_1786724740000].sort());
     // Owner H126 (SQL-REVIEW §128): only ADDS #573's two actions; nothing from 1786723600000 is dropped.
