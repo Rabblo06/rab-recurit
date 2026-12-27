@@ -69,12 +69,17 @@ export default function ShiftApprovalDrawer() {
   const [declineReason, setDeclineReason] = useState('');
   const [selection, setSelection] = useState<RequestedStaff[] | null>(null);
   const selectionActive = useRef(false);
+  /** How many answers the shift query had when the drawer opened: only a later one is shown and approved (§4, F5). */
+  const [openedCount, setOpenedCount] = useState(0);
 
   useEffect(() => {
     const handler = (e: Event) => {
       const id = (e as CustomEvent).detail?.shiftId as string | undefined;
       if (!id || selectionActive.current) return;
       setShiftId(id);
+      // The drawer stays mounted between opens, so "since it opened" is counted here, and the shift is asked for again.
+      setOpenedCount(qc.getQueryState(['shift', id])?.dataUpdateCount ?? 0);
+      void qc.invalidateQueries({ queryKey: ['shift', id], exact: true });
       setDeclining(false);
       setDeclineReason('');
 
@@ -82,13 +87,19 @@ export default function ShiftApprovalDrawer() {
     };
     document.addEventListener('open-shift-approval', handler);
     return () => document.removeEventListener('open-shift-approval', handler);
-  }, []);
+  }, [qc]);
 
-  const { data: shift, isLoading: loadingShift } = useQuery({
+  const shiftQuery = useQuery({
     queryKey: ['shift', shiftId],
     queryFn: async () => { const { data } = await api.get<Shift>(`/shifts/${shiftId}`); return data; },
     enabled: open && !!shiftId,
+    // §4 (review F5): the drawer shows the pay rate next to Approve, so it reads the shift again on every open and
+    // shows (and approves) only the answer read since it opened — never a cached rate.
+    refetchOnMount: 'always',
   });
+  const shiftFresh = !shiftQuery.isError && (qc.getQueryState(['shift', shiftId])?.dataUpdateCount ?? 0) > openedCount;
+  const shift = shiftFresh ? shiftQuery.data : undefined;
+  const loadingShift = shiftQuery.isLoading || !shiftFresh;
   const { data: venue } = useQuery({
     queryKey: ['venue', shift?.venueId],
     queryFn: async () => { const { data } = await api.get<Venue>(`/venues/${shift!.venueId}`); return data; },
@@ -192,7 +203,7 @@ export default function ShiftApprovalDrawer() {
               onClick={() => { selectionActive.current = true; setSelection([...requestedStaff]); }}>
               {openCount ? `Select ${openCount} Staff` : 'Staff Complete ✓'}
             </button>
-            <button className="btn btn-dark" onClick={() => { if (!approve.isPending) approve.mutate(undefined); }} disabled={approve.isPending || removeStaff.isPending || loadingStaff || staffError || selectedCount === 0 || selectedCount > requiredCount} aria-busy={approve.isPending || undefined}>
+            <button className="btn btn-dark" onClick={() => { if (!approve.isPending) approve.mutate(undefined); }} disabled={!shiftFresh || approve.isPending || removeStaff.isPending || loadingStaff || staffError || selectedCount === 0 || selectedCount > requiredCount} aria-busy={approve.isPending || undefined}>
               {approve.isPending ? 'Approving…' : 'Approve'}
             </button>
           </>
