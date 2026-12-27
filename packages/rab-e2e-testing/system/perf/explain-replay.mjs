@@ -10,17 +10,18 @@
 // SET LOCAL ROLE crewflow_owner (NOBYPASSRLS, FORCE RLS applies). Read-only: only SELECT / WITH statements are replayed,
 // each inside a transaction that is rolled back.
 import { readFileSync, writeFileSync } from 'node:fs';
-import pg from 'pg';
+
+import { loopbackPgConfig } from './perf-db-url.mjs';
 
 const [logFile, outFile, ...rest] = process.argv.slice(2);
 const opt = Object.fromEntries(rest.reduce((acc, a, i, all) => (a.startsWith('--') ? [...acc, [a.slice(2), all[i + 1]]] : acc), []));
 const TOP = Number(opt.top ?? 10);
 const RUNS = Number(opt.runs ?? 3);
 const JITS = (opt.jit ?? 'both') === 'both' ? ['on', 'off'] : [opt.jit];
-const url = new URL(process.env.PERF_ADMIN_URL ?? '');
-if (!['127.0.0.1', 'localhost'].includes(url.hostname)) throw new Error('refusing: PERF_ADMIN_URL is not a loopback host');
-url.searchParams.delete('sslmode');
-const ssl = process.env.PERF_PG_CA ? { ca: readFileSync(process.env.PERF_PG_CA, 'utf8'), rejectUnauthorized: true } : undefined;
+// Loopback only, explicit fields: no query parameter but sslmode, so `?host=` / `?hostaddr=` cannot redirect the client
+// (#590 review L1, perf-db-url.mjs). Checked before pg is even loaded, so a refusal can never open a connection.
+const pgConfig = loopbackPgConfig(process.env.PERF_ADMIN_URL, { ca: process.env.PERF_PG_CA ? readFileSync(process.env.PERF_PG_CA, 'utf8') : undefined });
+const { default: pg } = await import('pg');
 
 // ---- parse auto_explain blocks: duration, query text, parameters
 const text = readFileSync(logFile, 'utf8');
@@ -51,7 +52,7 @@ for (const b of blocks) {
 const top = [...statements.values()].sort((a, b) => b.maxMs - a.maxMs).slice(0, TOP);
 
 // ---- replay
-const c = new pg.Client({ connectionString: url.toString(), ssl });
+const c = new pg.Client(pgConfig);
 await c.connect();
 const [guard] = (await c.query(`select (select rolsuper from pg_roles where rolname = current_user) su, inet_server_addr() addr`)).rows;
 if (!guard.su) throw new Error('refusing: the replay needs the disposable cluster superuser (it sets the runtime role itself)');
