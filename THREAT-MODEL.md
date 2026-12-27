@@ -16247,8 +16247,12 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
     inbox, the old address is told at request and at change, and the change ends every session.
   - An administrator using Admin Inspect tries to change the inspected person's email: 403 at the inspect read-only
     guard and again in the service (layer 2, `IMPERSONATION_NOT_ALLOWED`).
-  - A caller probes whether an address has an account (enumeration): one 409 `EMAIL_UNAVAILABLE` with one message for "the same as now", "in
-    use here" and "in use in another organisation".
+  - A signed-in caller probes whether an address is registered (enumeration): "the same as now", "in use here" and "in use in
+    another organisation" share one 409 `EMAIL_UNAVAILABLE` and one message, so they can't be told apart. **But 409 vs
+    202 does show whether an address is registered anywhere on the platform, across organisations** (#543 security
+    review, MEDIUM). *Security trade-off, pending owner question H118:* this is Twenty's behaviour (H103 "exactly like
+    Twenty"). The limit is 5 requests a day per user and per recipient (Redis). A caller with two-factor on also spends a
+    fresh code on every probe. The always-202 variant (H118 (a)) is not built until the owner answers.
   - A caller uses the route to flood an inbox: 1 minute between sends, 5 a day per user AND per recipient (atomic
     Redis bucket); Redis down → 503, never unlimited.
   - A platform administrator's sign-in address (the highest-value target) can't be changed here
@@ -16258,6 +16262,11 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
     tenant context (no context → zero rows → refused) and re-checked in the writing transaction with the user row locked.
 - **No one changes another person's email** (H103, previous entry). Only `ctx.userId` is ever written, and the body
   cannot name a user or an organisation (400, `forbidNonWhitelisted`).
+- **#543 security review (HIGH, 27 Dec):** the fresh code is enforced in the SERVICE (`OwnEmailChangeService.request` →
+  `assertCurrentCodeIfEnabled`), not only in the screen. It is tested over HTTP and by calling the service directly. With
+  two-factor on: no code → 403 `STEP_UP_MFA_REQUIRED`, a wrong or replayed code → 403 `STEP_UP_MFA_INVALID`, and in
+  each case no `email_change_request` row is written. The SQL-REVIEW §121 Q4 "no step-up" is about changing the
+  organisation SETTING (addendum 2), not about changing your own email.
 - **Twenty (read-only, C:\twenty-main-fresh).** `user/user.resolver.ts:785` `updateUserEmail` (`:790`
   editableProfileFields, `:799-806` step-up if enabled); `user/services/user.service.ts:662` (unchanged, single workspace,
   not in use), `:624` `updateEmailFromVerificationToken` (changes only on the link); `workspace/workspace.entity.ts:399`

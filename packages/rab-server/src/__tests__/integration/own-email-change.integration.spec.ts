@@ -48,6 +48,7 @@ describeIfDb('H103: change your own email, like Twenty (integration)', () => {
   let service: OwnEmailChangeService;
 
   const http = () => request(app.getHttpServer());
+  const sidOf = (token: string) => (JSON.parse(Buffer.from(token.split('.')[1]!, 'base64url').toString('utf8')) as { sid: string }).sid;
   const bearer = (token: string) => ({ Authorization: `Bearer ${token}` });
   const sha256 = (v: string) => createHash('sha256').update(v).digest('hex');
   const freshEmail = (label: string) => `${label}-${randomUUID().slice(0, 8)}@example.test`;
@@ -245,6 +246,28 @@ describeIfDb('H103: change your own email, like Twenty (integration)', () => {
     expect(await allRequests(me.userId)).toBe(1);
   });
 
+  it('ABUSE (#543 review, HIGH): two-factor on, called on the SERVICE directly (no route, no DTO): no code or a wrong code is refused, nothing written', async () => {
+    const { managers } = await seededOrg('own3s');
+    const me = managers[0]!;
+    const { token, secret } = await enrolledSession(me);
+    // The enrolled user's own signed-in context (layer 2: a job or another service calling OwnEmailChangeService).
+    const ctx = { organisationId: me.organisationId, workspaceId: me.workspaceId ?? null, userId: me.userId, role: '', sessionId: sidOf(token), applicationTarget: 'manager_web' } as unknown as AuthContext;
+
+    await expect(service.request(ctx, { newEmail: freshEmail('own3s-a') })).rejects.toMatchObject({ response: { code: 'STEP_UP_MFA_REQUIRED' } });
+    await expect(service.request(ctx, { newEmail: freshEmail('own3s-b'), code: '' })).rejects.toMatchObject({ response: { code: 'STEP_UP_MFA_REQUIRED' } });
+    const wrong = codeAt(secret, 0) === '000000' ? '111111' : '000000';
+    await expect(service.request(ctx, { newEmail: freshEmail('own3s-c'), code: wrong })).rejects.toMatchObject({ response: { code: 'STEP_UP_MFA_INVALID' } });
+    expect(await allRequests(me.userId)).toBe(0);
+    expect(await audits(me.userId, 'user.email_change_requested')).toHaveLength(0);
+
+    // A fresh code through the service works once; the same code again is a replay.
+    await earlyInStep(10);
+    const code = codeAt(secret, 0);
+    await expect(service.request(ctx, { newEmail: freshEmail('own3s-d'), code })).resolves.toMatchObject({ pendingEmail: expect.any(String) });
+    await expect(service.request(ctx, { newEmail: freshEmail('own3s-e'), code })).rejects.toMatchObject({ response: { code: 'STEP_UP_MFA_INVALID' } });
+    expect(await allRequests(me.userId)).toBe(1);
+  });
+
   it('ABUSE: the body cannot carry anything else (organisationId, userId, a password): 400, nothing written', async () => {
     const { organisationId, managers } = await seededOrg('own4');
     const me = managers[0]!;
@@ -323,6 +346,9 @@ describeIfDb('H103: change your own email, like Twenty (integration)', () => {
     expect(view.body).toMatchObject({ id: target.userId, canChangeEmail: false, emailChangeBlockedReason: 'IMPERSONATING', pendingEmailChange: null });
     const viaRoute = await http().post('/rest/v1/profile/email').set(bearer(adminToken)).set('X-Inspect-Session-Id', sessionId).send({ newEmail: freshEmail('own8') });
     expect(viaRoute.status).toBe(403);
+    // #543 review (INFO): resend is refused while impersonating too, at the route.
+    const resendViaRoute = await http().post('/rest/v1/profile/email/resend').set(bearer(adminToken)).set('X-Inspect-Session-Id', sessionId).send({});
+    expect(resendViaRoute.status).toBe(403);
 
     // Layer 2: a job or another service calling the service directly with an inspecting context gets the same refusal.
     const ctx = { ...(await factory.signedInContext(target)), inspectedBy: admin.userId } as unknown as AuthContext;
