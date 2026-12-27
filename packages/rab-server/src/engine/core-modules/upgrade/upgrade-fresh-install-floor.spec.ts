@@ -178,6 +178,11 @@ describe('H140 abuse: the locked runner rule (assertFreshInstallFloor), every ow
     // Lead B (2026-12-28): this exact case names the release-step setting as a possible cause (a setting name, no value or secret).
     const detail = (refusal({}) as FreshInstallRequiredError).detail;
     expect(detail).toMatch(/CREWFLOW_MIGRATE_ON_START=false, which record no logbook row/);
+    // Re-review L-1: the hint names the only working remedy (on for the first start, before any data) and promises no fix for a
+    // database that already holds data (layer 2's FR-8 needs empty tenant tables, so such a start is refused too).
+    expect(detail).toMatch(/must be on for the first start right after a fresh install, before any data exists/);
+    expect(detail).toMatch(/once data exists there is no supported path yet/);
+    expect(detail).not.toMatch(/nothing pending, before the next release step/);
     expect(detail).not.toMatch(/postgres|:\/\/|password/i);
     // ...and only this case: the older-rows refusal does not carry it.
     expect((refusal({ instanceVersions: ['0.6.0'] }) as FreshInstallRequiredError).detail).not.toMatch(/CREWFLOW_MIGRATE_ON_START/);
@@ -222,6 +227,50 @@ describe('H140 abuse: the locked runner rule (assertFreshInstallFloor), every ow
     expect(setupDbExitCode(new Error('other'))).toBe(1);
   });
 
+  it('re-review L-2 (a): EVERY place that can apply migrations (runMigrations( / executePendingMigrations( / runLockedMigrations) is reviewed here', () => {
+    const SRC = join(__dirname, '../../..');
+    const WORKER_SRC = join(SRC, '..', '..', 'rab-worker', 'src');
+    const walk = (dir: string): string[] => {
+      let names: string[];
+      try {
+        names = readdirSync(dir);
+      } catch {
+        return [];
+      }
+      return names.flatMap((name) => {
+        const p = join(dir, name);
+        if (statSync(p).isDirectory()) return name === 'node_modules' || name === 'dist' ? [] : walk(p);
+        return name.endsWith('.ts') ? [p] : [];
+      });
+    };
+    const APPLIER = /\brunMigrations\(|\bexecutePendingMigrations\(|\brunLockedMigrations\b/;
+    const found = [
+      ...walk(SRC).map((f) => relative(SRC, f).replace(/\\/g, '/')),
+      ...walk(WORKER_SRC).map((f) => `rab-worker/${relative(WORKER_SRC, f).replace(/\\/g, '/')}`),
+    ]
+      .filter((rel) => !rel.endsWith('.spec.ts') && !rel.includes('__tests__/'))
+      .filter((rel) => APPLIER.test(readFileSync(rel.startsWith('rab-worker/') ? join(WORKER_SRC, rel.slice('rab-worker/'.length)) : join(SRC, rel), 'utf8')))
+      .sort();
+    // Each one with the reason it is (or is not) behind the fresh-install floor. A new applier fails here until reviewed.
+    const REVIEWED: Record<string, string> = {
+      // Behind the floor (the locked runner's default, or an explicit code version).
+      'database/typeorm/scripts/deploy-prepare.ts': 'floor: passes its code version to the locked runner',
+      'database/typeorm/scripts/setup-db.ts': 'floor: the runner default (owner login); legacy login = floor-free branch (ii), N1 outside local / test',
+      'database/typeorm/scripts/migrate/owner-login/migrate-on-start.ts': 'floor: passes its code version (start and dry run)',
+      'database/typeorm/scripts/migrate/locked-migration-runner.ts': 'the runner: floor on the owner-login branch before executePendingMigrations; legacy branch = floor-free (ii)',
+      'database/typeorm/scripts/migrate/owner-login/owner-login-chain.ts': 'called only by the locked runner, after the floor',
+      // Floor-free on local / test only (THREAT-MODEL H140 residual, re-review L-2); refused on staging / production by N1.
+      'database/typeorm/core/core.datasource.ts': 'floor-free (i): GuardedMigrationDataSource.runMigrations (`typeorm migration:run`, the CI database builds)',
+      // CI harnesses on disposable clusters (never a deployment).
+      'database/typeorm/scripts/migration-security-check.ts': 'harness: builds the CI test databases through GuardedMigrationDataSource, phase by phase',
+      'database/typeorm/scripts/migrate/owner-login/owner-login-lifecycle-check.ts': 'harness: reference / partial builds through the runner (default floor) and the separated-layout build through GuardedMigrationDataSource',
+    };
+    expect(found).toEqual(Object.keys(REVIEWED).sort());
+    // The chain is reached only from the runner (after the floor), never directly.
+    const chainCallers = found.filter((rel) => readFileSync(join(SRC, rel), 'utf8').includes('runOwnerLoginChain('));
+    expect(chainCallers.sort()).toEqual(['database/typeorm/scripts/migrate/locked-migration-runner.ts', 'database/typeorm/scripts/migrate/owner-login/owner-login-chain.ts']);
+  });
+
   it('review-591 M-1: EVERY non-spec caller of runLockedMigrations is listed here, and none can turn the floor off', () => {
     const SRC = join(__dirname, '../../..');
     const walk = (dir: string): string[] =>
@@ -256,6 +305,9 @@ describe('H140 abuse: the locked runner rule (assertFreshInstallFloor), every ow
     const runner = readFileSync(join(SRC, 'database/typeorm/scripts/migrate/locked-migration-runner.ts'), 'utf8');
     expect(runner).toMatch(/const freshInstallFloor = resolveFreshInstallFloor\(options\.freshInstallFloor, env\);/);
     expect(runner).not.toMatch(/if \(options\.freshInstallFloor\)/);
+    // Re-review I-1: an opt-out also needs the server-side disposable-test-database marker and a non-production target.
+    expect(runner).toMatch(/if \(freshInstallFloor === null \|\| freshInstallFloor\.floor === null\) \{[\s\S]{0,400}readDeploymentMarker\(query as never\);[\s\S]{0,120}if \(!disposableTestDatabase \|\| guarded\.target === 'production'\)/);
+    expect(runner.indexOf('readDeploymentMarker(query as never)')).toBeLessThan(runner.indexOf('assertFreshInstallFloor({'));
     // Review-591 L-1 (3): the floor call carries no target (no local / test exemption).
     const call = runner.slice(runner.indexOf('assertFreshInstallFloor({'), runner.indexOf('});', runner.indexOf('assertFreshInstallFloor({')));
     expect(call).not.toMatch(/unrestrictedTarget|guarded\.target/);

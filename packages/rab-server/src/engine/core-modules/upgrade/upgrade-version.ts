@@ -112,9 +112,9 @@ export const freshInstallOlderRowsDetail = (older: readonly string[], floor: str
  * Pure, the one fresh-install floor rule (H140), shared by the locked migration runner (every owner-login start, release
  * step and dry run, before anything is applied) and decideUpgradeStart (the upgrade logbook check):
  *   - an upgrade logbook instance row executed by a version older than the floor -> refused, in EVERY target;
- *   - outside local / test: a database that is not a proven fresh install, has migrations pending, and has no instance row
- *     executed at or after the floor (a pre-logbook or pre-floor history, e.g. R254 / R256 / a 0.6.0 that never recorded a
- *     row) -> refused. local / test keeps the release floor's harness exemption for that second case only.
+ *   - a database that is not a proven fresh install, has migrations pending, and has no instance row executed at or after
+ *     the floor (a pre-logbook or pre-floor history, e.g. R254 / R256 / a 0.6.0 that never recorded a row) -> refused, in
+ *     EVERY target as well: there is no local / test exemption (review-591 L-1, option (3); the rule takes no target).
  * Returns nothing when the start may go on; throws FreshInstallRequiredError otherwise. `floor` null = no floor (specs that
  * model the pre-floor mechanics only).
  */
@@ -141,7 +141,7 @@ export function assertFreshInstallFloor(input: {
   if (input.fresh || input.pending === 0) return;
   if (input.instanceVersions.length === 0) {
     throw new FreshInstallRequiredError(
-      `this database is not a proven fresh install, has ${input.pending} migration(s) pending and no upgrade logbook row of ${floor} or later: it was installed by a release older than the fresh-install floor ${floor} (owner decision H140), or only ever migrated by release steps with CREWFLOW_MIGRATE_ON_START=false, which record no logbook row (start the release it runs now once with CREWFLOW_MIGRATE_ON_START=true, nothing pending, before the next release step). --force does not skip this. Nothing was applied.`,
+      `this database is not a proven fresh install, has ${input.pending} migration(s) pending and no upgrade logbook row of ${floor} or later: it was installed by a release older than the fresh-install floor ${floor} (owner decision H140), or a fresh install that only ever migrated by release steps with CREWFLOW_MIGRATE_ON_START=false, which record no logbook row (that setting must be on for the first start right after a fresh install, before any data exists; once data exists there is no supported path yet, an owner decision). --force does not skip this. Nothing was applied.`,
     );
   }
 }

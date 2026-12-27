@@ -78,6 +78,7 @@ import {
   ROLE_SPLIT_MIGRATION,
 } from '../../core/migration-identity';
 import { assertProductionMigrationApproval } from '../../core/production-migration-approval';
+import { readDeploymentMarker } from '../../../deployment-identity/deployment-identity';
 import { assertSupportedUpgradeStart } from './owner-login/release-floor';
 import { instanceVersions, upgradeLedgerExists, upgradeSessionOf, withUpgradeScope } from '../../../../engine/core-modules/upgrade/upgrade-migration.service';
 import { assertFreshInstallFloor, FreshInstallRequiredError, readAppVersion } from '../../../../engine/core-modules/upgrade/upgrade-version';
@@ -368,6 +369,8 @@ const DEFER_UNREADABLE_MARKER: AssertDbTargetOptions = { deferUnreadableMarker: 
  * Review-591 M-1: the fresh-install floor is on unless a spec turns it off. Omitted → this code's release version
  * (`readAppVersion`, which refuses an unverifiable version). `null`, or a null `floor` inside the object, is accepted only under NODE_ENV=test;
  * anything else refuses (fail closed) before the run connects, so no env value or production caller can turn the floor off.
+ * Re-review I-1: on the locked session the opt-out additionally needs the disposable-test-database marker and a
+ * non-production target (checked in runLockedMigrations, owner-login branch, before the floor would run).
  */
 export function resolveFreshInstallFloor(
   option: LockedMigrationOptions['freshInstallFloor'],
@@ -478,7 +481,15 @@ export async function runLockedMigrations(options: LockedMigrationOptions): Prom
         classification.state === 'BOOTSTRAP-PARTIAL' ||
         pendingBefore.some((n) => (timestampOrNull(n) ?? 0) <= LAST_ROLE_MIGRATION_TIMESTAMP);
       assertOwnerLoginMigrationIdentity(identity, { needCreateRole: roleWork && mode === 'apply' });
-      if (freshInstallFloor) {
+      if (freshInstallFloor === null || freshInstallFloor.floor === null) {
+        // Re-review I-1: a spec's opt-out also needs the server-side disposable-test-database marker and a non-production
+        // target, as the testUpgrade seam does (existing statement: readDeploymentMarker's MARKER_PRESENT_SQL / MARKER_READ_SQL).
+        const { disposableTestDatabase } = await readDeploymentMarker(query as never);
+        if (!disposableTestDatabase || guarded.target === 'production') {
+          throw new FreshInstallFloorOptOutError('the fresh-install floor can be turned off only by a spec on a disposable test database, never production. Refusing.');
+        }
+      }
+      if (freshInstallFloor && freshInstallFloor.floor !== null) {
         // H140: read-only, existing logbook statements (upgradeLedgerExists, instanceVersions in a 'status' scope transaction).
         const versions = (await upgradeLedgerExists(query)) ? await withUpgradeScope(upgradeSessionOf(session), 'status', (q) => instanceVersions(q)) : [];
         try {
