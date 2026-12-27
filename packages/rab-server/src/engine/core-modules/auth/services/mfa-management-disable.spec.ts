@@ -144,6 +144,20 @@ describe('MfaManagementService.disable (owner rules R.1, H98 E)', () => {
     expect(h.committed).toEqual([]);
   });
 
+  it('ABUSE (fail closed, review of #512 L1): no organisation bound → the same 403 before any read, proof or write', async () => {
+    for (const organisationId of [null, undefined, '']) {
+      const h = harness();
+      expect(await outcome(() => h.service.disable(ctx({ organisationId: organisationId as string | null }), { currentPassword: 'pw', code: '123456' }))).toMatchObject({
+        status: 403,
+        body: { code: 'MFA_REQUIRED_BY_ORGANISATION' },
+      });
+      expect(h.order).toEqual([]);
+      expect(h.stepUp.assertIdentityProof).not.toHaveBeenCalled();
+      expect(h.committed).toEqual([]);
+      expect(h.refreshTokens.revokeAllForUser).not.toHaveBeenCalled();
+    }
+  });
+
   it('a failed proof changes nothing and signs nobody out', async () => {
     const h = harness({ proofFails: true });
     expect((await outcome(() => h.service.disable(ctx(), { currentPassword: 'pw', code: '000000' }))).status).toBe(403);

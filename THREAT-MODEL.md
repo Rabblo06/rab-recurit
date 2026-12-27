@@ -16087,7 +16087,7 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
     rolls back: the code is unused, the factor on, no session revoked, no notice, one `MFA_CLIENT_UPDATE_REQUIRED` audit
     row. If the switch flips on between that check and the re-run gate, the member gets CLIENT_UPDATE_REQUIRED with
     `twoFactorTurnedOff: true` and can still sign in from the web or an updated app.
-  - *Guessing issued codes.* An issued code is 80 bits. Every recovery-shaped input costs one attempt from the new
+  - *Guessing issued codes.* An issued code is about 100 bits (20 characters since R.3; 80 bits before). Every recovery-shaped input costs one attempt from the new
     per-member bucket (5 per 15 min, 429 `MFA_RECOVERY_RATE_LIMITED`, Redis down → 503), on top of the per-user code
     bucket and the 5 attempts per challenge. A wrong code gives the uniform MFA_CODE_INVALID.
   - *Code material leaks.* The code is shown once to the issuer. Only its SHA-256 is stored, in its own hash domain
@@ -16237,6 +16237,18 @@ entry above.
     the security version moves in the same transaction. The answer is always 200 `{ signedOut: true }` (the web route
     clears the cookies), so a stolen session that also holds the password and a factor cannot keep a foothold by
     disabling two-factor. The AUTH_MFA_ENFORCE_* env classes no longer refuse it; they are retired in the next PR.
+    - Fail closed (review of #512, L1): a caller with no organisation bound cannot have the switch read, so the disable
+      is refused with the same 403 before any proof is checked or anything is written.
+    - What the integration test proves (review of #512, L2): after a disable from one session, that session's bearer
+      token, a web console cookie session and a phone's refresh token (both signed in through the real challenge after
+      enrolment) each get 401, and no `user_session` or `refresh_token` row of the account is left unrevoked.
+    - Known follow-up (review of #512, I2): redeeming an issued code and issuing or disabling take their row locks in a
+      different order, so two of them racing for the same member can deadlock (PostgreSQL 40P01). The loser's
+      transaction rolls back and the request fails; nothing is half-written (fail closed). Changing the lock order is new
+      SQL, so it goes to the owner first.
+    - Accepted (review of #512, I3): the redeem path reads the switch without a lock. Under R.1 that is enough: a redeem
+      turns the factor OFF only to reset it, and the next sign-in reads the switch itself, so a switch turned on during a
+      redeem still forces set-up at that sign-in.
   - *Issuing a recovery code (R.3/R.4).* The issuer must have two-factor on their own account and send a fresh current
     authenticator code in the request (`{ code }`). No backup code, no step-up window. This mirrors Twenty's
     `assertFreshStepUpAuthenticationOrThrow` (two-factor-authentication.service.ts:338-374) and `generateRecoveryCode`
@@ -16264,9 +16276,9 @@ entry above.
     restricts which authenticator is used for the re-enrolment; it does not force it.
   - *Tests:*
     - unit: `mfa-management-disable.spec.ts` (refusal before the proof, the race under the share lock, rollback, sign
-      out everywhere, fail closed); `step-up-fresh-code.spec.ts`; `issued-recovery-code.service.spec.ts` (step-up
+      out everywhere, fail closed, no organisation bound refused); `step-up-fresh-code.spec.ts`; `issued-recovery-code.service.spec.ts` (step-up
       order and refusals, admin → admin allowed, CEO-and-admin issuer allowed); the redeem spec (20-character codes,
       a CEO's code refused for an admin, an admin's code accepted); the H98 E text pinned in
       `mfa-issued-recovery-code-sql.spec.ts`;
     - integration: the refusal under the switch with the code not spent, the switch-on race on a real row lock, sign
-      out everywhere, issuer step-up on both routes, admin → admin end to end, soft delete removing all codes.
+      out everywhere (the calling token, a web cookie session and a mobile refresh token all 401), issuer step-up on both routes, admin → admin end to end, soft delete removing all codes.
