@@ -47,7 +47,7 @@ describeIfDb('AS-12: Admin Inspect needs can_impersonate and two-factor, like Tw
     (await owner.query(`SELECT count(*)::int AS n FROM core.admin_inspect_session WHERE admin_user_id = $1 AND ended_at IS NULL`, [adminUserId]))[0].n as number;
   const audits = async (action: string, where: { actor?: string; target?: string }) =>
     (await owner.query(
-      `SELECT metadata FROM core.audit_log WHERE action = $1 AND ($2::uuid IS NULL OR user_id = $2) AND ($3::uuid IS NULL OR target_user_id = $3) ORDER BY created_at`,
+      `SELECT metadata FROM core.audit_log WHERE action = $1 AND ($2::uuid IS NULL OR actor_user_id = $2) AND ($3::uuid IS NULL OR target_user_id = $3) ORDER BY created_at`,
       [action, where.actor ?? null, where.target ?? null],
     )) as Array<{ metadata: Record<string, unknown> }>;
   const startInspect = (token: string, targetUserId: string) => http().post(`/rest/v1/admin/inspect/${targetUserId}`).set(bearer(token)).send();
