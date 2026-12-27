@@ -362,7 +362,7 @@ export class ManagerService {
    * and `/venue-managers` (`venue_manager.create`, passed by VenueManagerService after its own-workspace gate). The flag
    * of the caller's route is re-checked first, inside the action's own transaction (403 for any id, before a row is
    * read). Anything but those two flags (e.g. through an `as never` cast) fails closed. `alsoRequires` adds a route's
-   * extra method guard (`user.reset_password` on reset / pending-email).
+   * extra method guard (`user.reset_password` on reset; H103 removed pending-email).
    */
   /**
    * Owner decision 101 (F3, 2026-12-09): on the `/managers` routes (flag `manager.manage`) a workspace-less caller needs an
