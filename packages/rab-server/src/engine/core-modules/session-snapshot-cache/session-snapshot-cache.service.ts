@@ -16,7 +16,7 @@ import {
 import type { UserSessionCacheTarget } from '../auth/services/user-session-cache-invalidation';
 import type { AuthSecuritySnapshot } from '../tenant/auth-context.interface';
 import { TenantContextService } from '../tenant/tenant-context.service';
-import { cacheDeleteBreakerOpen } from './cache-delete-breaker';
+import { cacheDeleteBreakerOpen, tripCacheDeleteBreaker } from './cache-delete-breaker';
 import { registerSessionSnapshotGenerationBumper, unregisterSessionSnapshotGenerationBumper } from './session-snapshot-generations';
 
 /**
@@ -53,7 +53,9 @@ import { registerSessionSnapshotGenerationBumper, unregisterSessionSnapshotGener
  * read MGETs the current ones; any difference is a miss. Every invalidation INCRs a generation BEFORE its delete, in
  * whichever process runs it (API, CLI command, worker), so a delete that fails after its INCR landed can no longer leave
  * an entry another process serves: the INCR alone retires it. Only when the INCR itself fails does the per-process breaker
- * remain the signal (and a CLI command then exits 1 with the `cache:flush usersession` step).
+ * remain the signal. That breaker is per process: a CLI command or the worker whose INCR and DEL both fail trips only its own
+ * breaker and still exits 0, so rab-api may serve the old snapshot until the entry's TTL (at most 60 s) runs out. This is a
+ * listed residual (THREAT-MODEL); the operator step is `cache:flush usersession`.
  *
  * FAIL CLOSED ON ACCESS, OPEN ON SPEED: any Redis error, timeout, malformed or un-MACed value is a miss (full PostgreSQL
  * path). While the delete breaker is open (a delete failed in this process) nothing is read or stored.
@@ -410,16 +412,23 @@ export class SessionSnapshotCacheService implements OnModuleInit, OnModuleDestro
     }
   }
 
-  /** Deletes one entry and its index memberships. Runs whatever the flag says. Never throws; true when it completed. */
+  /**
+   * Deletes one entry and its index memberships. Runs whatever the flag says. Never throws; true when it completed.
+   * A failed or incomplete delete trips this process's breaker (review-552 L-2, the same rule as C1's `invalidateEntry`):
+   * the entry PostgreSQL just refused may still be in Redis, so this process serves no hit until it has expired.
+   */
   async drop(credential: SnapshotCredential, ids: { sessionId: string; userId: string; organisationId: string }): Promise<boolean> {
     const keyName = this.entryKey(credential);
     try {
       let tx = this.redis.client.multi().del(keyName);
       for (const index of this.indexKeys(ids)) tx = tx.srem(index, keyName);
       const results = await tx.exec();
-      return !!results && !results.some(([error]) => error);
+      if (results && !results.some(([error]) => error)) return true;
+      tripCacheDeleteBreaker('snapshot_drop_failed');
+      return false;
     } catch (error) {
       this.warnThrottled('DEL failed', error);
+      tripCacheDeleteBreaker('snapshot_drop_failed');
       return false;
     }
   }
@@ -427,7 +436,7 @@ export class SessionSnapshotCacheService implements OnModuleInit, OnModuleDestro
   /**
    * S6-2 (owner H47 Y6 option a; text unchanged): after a fill, re-read liveness in a NEW READ COMMITTED transaction bound to
    * the session's own tenant (`runInTenantContext`; `workspaceId: null`, so search_path is `core` and `rab.workspace_id` is
-   * '' — pending owner H106, see PR body). Throws what `assertActiveReadOnly` throws (401) or any database error.
+   * '' — owner H106 option (a), 27 Dec 22:40). Throws what `assertActiveReadOnly` throws (401) or any database error.
    */
   async recheckAfterFill(ids: { sessionId: string; userId: string; organisationId: string }): Promise<void> {
     await this.tenantContext.runInTenantContext({ organisationId: ids.organisationId, workspaceId: null, userId: ids.userId, role: '' }, (manager) =>

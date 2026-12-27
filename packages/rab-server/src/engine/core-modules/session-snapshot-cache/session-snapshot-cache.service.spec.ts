@@ -335,5 +335,34 @@ describe('SessionSnapshotCacheService (recruit §7 PR B)', () => {
     expect(await service.drop(cookie, IDS)).toBe(true);
     expect(redis.strings.has(key)).toBe(false);
     expect(redis.sets.get(`idx:user:${IDS.userId}`)?.has(key)).toBe(false);
+    expect(cacheDeleteBreakerOpen()).toBe(false);
+  });
+
+  it('review-552 L-2: a drop whose MULTI fails trips the breaker, so the entry PostgreSQL refused is never served', async () => {
+    const { service, redis } = make();
+    await stored(service);
+    const key = service.entryKey(cookie);
+    redis.failNext = 'exec';
+    expect(await service.drop(cookie, IDS)).toBe(false);
+    expect(redis.strings.has(key)).toBe(true); // the entry is still in Redis ...
+    expect(cacheDeleteBreakerOpen()).toBe(true); // ... but this process no longer reads it
+    const get = jest.spyOn(redis, 'get');
+    expect(await service.get(cookie)).toBeNull();
+    expect(get).not.toHaveBeenCalled();
+    for (const [message] of warn.mock.calls) expect(String(message)).not.toMatch(/crewflow:/);
+  });
+
+  it('review-552 L-2: a drop whose MULTI reports a per-command error also trips the breaker', async () => {
+    const { service, redis } = make();
+    await stored(service);
+    const multi = redis.multi.bind(redis);
+    jest.spyOn(redis, 'multi').mockImplementation(() => {
+      const tx = multi();
+      tx.exec = async () => [[new Error('fake DEL error'), null]] as never;
+      return tx;
+    });
+    expect(await service.drop(cookie, IDS)).toBe(false);
+    expect(cacheDeleteBreakerOpen()).toBe(true);
+    expect(await service.get(cookie)).toBeNull();
   });
 });
