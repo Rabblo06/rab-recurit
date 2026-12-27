@@ -16518,18 +16518,23 @@ no reuse detection.
   other mutations were refused only later, by the interceptor's 404.
 - **Where:** `auth/guards/jwt-auth.guard.ts` (the cookie CSRF check), `auth/controllers/auth.controller.ts`
   `assertTrustedOriginForCookieAuth` (`/auth/refresh` with the refresh cookie), `auth/guards/credential-request-provenance.guard.ts`
-  `RefreshRequestProvenanceGuard`.
+  `RefreshRequestProvenanceGuard`, and `auth/controllers/oauth-handoff.controller.ts` (`/auth/oauth/complete` and
+  `/cancel`: a simple, no-preflight POST carrying only the handoff cookie, so a sibling page could finish or throw away
+  the victim's own pending Google / Microsoft sign-in on A's address; #584 review L-1).
 - **Root cause:** "is this Origin trusted?" was answered globally. The rule that binds an origin to the address it may
   read from already existed for CORS (`WorkspaceHostResolverService.originMayReadRequestHost`, W6-E2E-03), but the cookie
   checks did not use it.
 - **Fix:** one pure rule, `workspace-host/origin-host-policy.ts` `originMayActOnRequestHost(origin, req, env)`. On a
   workspace address, only that workspace's own origin and the configured platform origins (CORS_ORIGINS) may act; the
-  default, app or API host and host-routing-off are unchanged. The CORS check now delegates to it, and the three cookie
-  checks above require `isTrustedOrigin(origin) && originMayActOnRequestHost(...)`. Answer: 403 "Untrusted origin.", the
+  default, app or API host and host-routing-off are unchanged. A request the edge Worker proxied without a forwarded
+  host, or with an ambiguous or malformed host, is refused rather than read as the default host (#584 review I-1). The
+  CORS check now delegates to it, and the four cookie checks above require
+  `isTrustedOrigin(origin) && originMayActOnRequestHost(...)` (a missing Origin is refused on the OAuth handoff, as before). Answer: 403 "Untrusted origin.", the
   same as any other untrusted Origin, before any work.
 - **Not changed:** `CredentialRequestProvenanceGuard` (login and the login handoff, which is BUG-002's own PR's lease): a
   JSON login from a sibling page needs a CORS preflight, which the same rule already refuses on a workspace address. The
-  login handoff and OAuth handoff code is untouched.
+  login handoff code is untouched (BUG-002's #571). `ACCOUNTS_URL` alone is not a mutation origin on a workspace
+  address; it must also be in `CORS_ORIGINS` (fails safe; deploy guide `DIGITALOCEAN.md`, #584 review I-3).
 - **Five layers:** a pre-session transport control; guard and controller only, no tenant data read. Nothing loosened: a
   request that passed before passes now only if it also passes the new binding.
 - **SQL:** none.
@@ -16537,7 +16542,11 @@ no reuse detection.
   - `bug-001-one-address.integration.spec.ts`: the `it.failing` KNOWN GAP is now a passing test: a sibling workspace
     origin gets 403 on a cookie PATCH and on `/auth/logout` on another workspace address, the session survives, and its
     own address may still act;
+  - the same spec: a sibling origin gets 403 on `POST /auth/oauth/complete` and `/cancel` on another workspace address,
+    with no cookie set; its own origin is not refused;
   - `workspace-host/origin-host-policy.spec.ts`: own origin, sibling (refused), look-alike and `null` (refused),
-    configured platform origin, default host and routing off (unchanged);
+    configured platform origin, default host and routing off (unchanged); host inputs (#584 review I-2): edge-proxied
+    with a forwarded host, edge-proxied with none or an ambiguous one (refused), edge-configured direct request, a
+    malformed or repeated Host (refused), `X-Forwarded-Host` from an untrusted peer (ignored) and from a trusted proxy;
   - `auth/guards/credential-request-provenance.guard.spec.ts`: refresh from a sibling origin is 403; own origin, platform
     origin, no Origin and the default host still pass.

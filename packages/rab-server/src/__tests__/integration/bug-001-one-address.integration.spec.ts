@@ -230,6 +230,21 @@ describeIfDb('BUG-001 — one address: the API behind the edge Worker (integrati
       expect(own.status).not.toBe(403);
     });
 
+    // #584 review L-1: the OAuth handoff routes take a simple (no-preflight) POST with only the handoff cookie, so they
+    // get the same binding. The Origin check runs before the cookie is read, so a placeholder cookie is enough to show
+    // the refusal; a real pending handoff is covered by google-oauth-handoff.integration.spec.ts.
+    it('BUG-002: a sibling workspace origin gets 403 on POST /auth/oauth/complete and /cancel on another workspace address; its own origin is not refused', async () => {
+      const sibling = `http://${labelB}.rab.test`;
+      const handoffCookie = '__Host-crewflow_oauth_handoff=placeholder';
+      for (const path of ['/rest/v1/auth/oauth/complete', '/rest/v1/auth/oauth/cancel']) {
+        const refused = await viaEdge(http().post(path), labelA, sibling).set('Cookie', handoffCookie).send();
+        expect({ path, status: refused.status }).toEqual({ path, status: 403 });
+        expect(setCookieLines(refused).some((c) => c.includes('crewflow_oauth_handoff') || c.includes(SESSION))).toBe(false);
+        const own = await viaEdge(http().post(path), labelA).set('Cookie', handoffCookie).send();
+        expect({ path, refused: own.status === 403 }).toEqual({ path, refused: false });
+      }
+    });
+
     it('POST /auth/refresh with the refresh cookie from another site (or no Origin): 403, nothing renewed', async () => {
       const login = await signInDefault(a);
       const rt = cookiePair(login, REFRESH)!;

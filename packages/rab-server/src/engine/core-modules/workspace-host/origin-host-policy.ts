@@ -1,3 +1,4 @@
+import { edgeProxyVerdictOf } from '../../utils/edge-proxy.util';
 import type { EnvironmentService } from '../environment/environment.service';
 import { classifyRequestHost, classifyRequestOrigin, MinimalHostRequest, platformAuthoritiesFrom, requestHostHeader } from './request-host.util';
 
@@ -14,6 +15,7 @@ export type OriginHostPolicyEnv = Pick<EnvironmentService, 'corsOrigins' | 'trus
  * - Requests to the default, app or API host keep the existing behaviour (the fixed-API-host topology, where every
  *   workspace front calls the API cross-origin).
  * - Host routing off: unchanged (true).
+ * - A request the edge proxied with no forwarded host, or an ambiguous or malformed host: refused (false).
  *
  * The same rule decides who may READ credentialed responses (CORS, `buildCorsOptionsDelegate`) and who may send a
  * cookie-authenticated MUTATION (`JwtAuthGuard`, `/auth/refresh`). It is pure: no lookup. Comparing labels is enough
@@ -22,6 +24,10 @@ export type OriginHostPolicyEnv = Pick<EnvironmentService, 'corsOrigins' | 'trus
 export function originMayActOnRequestHost(origin: string, req: MinimalHostRequest, env: OriginHostPolicyEnv): boolean {
   const baseDomain = env.get('WORKSPACE_BASE_DOMAIN');
   if (env.get('WORKSPACE_HOST_ROUTING_ENABLED') !== true || typeof baseDomain !== 'string' || baseDomain.length === 0) return true;
+  // #584 review I-1: a request the edge Worker proxied but that names no host is refused (fail closed), never read as
+  // the permissive default host. The Worker always forwards one today.
+  const edge = edgeProxyVerdictOf(req);
+  if (edge?.kind === 'proxied' && edge.host === undefined) return false;
   const config = {
     baseDomain,
     platformAuthorities: platformAuthoritiesFrom([env.get('APP_URL') as string | undefined, env.get('ACCOUNTS_URL') as string | undefined, ...env.corsOrigins]),
