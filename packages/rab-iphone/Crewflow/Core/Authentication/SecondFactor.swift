@@ -15,6 +15,15 @@ import Foundation
 ///   `MFA_CHALLENGE_EXHAUSTED`, 429 `MFA_RATE_LIMITED` (+ Retry-After).
 /// - A mobile sign-in WITHOUT `X-Client-Capabilities: mfa-verify` gets
 ///   `409 CLIENT_UPDATE_REQUIRED {message}` instead of a challenge.
+/// - Owner decision 2026-12-26 (Twenty's PROVISION_REQUIRED): `requirement:
+///   enroll` = the organisation requires two-factor and the account has none.
+///   It is set up during sign-in: `POST /auth/mfa/challenge/enrolment
+///   {challengeToken}` → `{otpauthUri, manualKey}`, then `POST
+///   /auth/mfa/challenge/enrolment/confirm {challengeToken, code}` → the login
+///   body plus `recoveryCodes` (shown once). From tw-be PR 4 the server only
+///   offers it to a build declaring `mfa-enrol`.
+/// - tw-be contract §7.4b: after an issued recovery code, the verify 200 and
+///   the 409 `enroll` that may follow carry `twoFactorTurnedOff: true`.
 public enum SecondFactorContract {
     public static let challengeRequiredCode = "SECOND_FACTOR_REQUIRED"
     public static let clientUpdateRequiredCode = "CLIENT_UPDATE_REQUIRED"
@@ -22,13 +31,34 @@ public enum SecondFactorContract {
     public static let challengeExpiredCode = "MFA_CHALLENGE_EXPIRED"
     public static let challengeExhaustedCode = "MFA_CHALLENGE_EXHAUSTED"
     public static let rateLimitedCode = "MFA_RATE_LIMITED"
-    /// The only requirement this build completes. `enroll` (an enforced role
-    /// without a factor; dormant while every AUTH_MFA_ENFORCE_* flag is off)
-    /// is set up on the web.
+    public static let wrongStepCode = "MFA_WRONG_STEP"
+    public static let alreadyEnabledCode = "MFA_ALREADY_ENABLED"
+    /// The two requirements this build completes. Anything else fails closed.
     public static let verifyRequirement = "verify"
+    public static let enrolRequirement = "enroll"
 
     static let verifyPath = "/auth/mfa/challenge/verify"
     static let cancelPath = "/auth/mfa/challenge/cancel"
+    static let enrolmentPath = "/auth/mfa/challenge/enrolment"
+    static let enrolmentConfirmPath = "/auth/mfa/challenge/enrolment/confirm"
+}
+
+/// Which step the server asked for. The server decides; this client never
+/// picks one.
+public enum SecondFactorRequirement: Equatable, Sendable {
+    /// The account has a factor: enter a code.
+    case verify
+    /// The organisation requires two-factor and the account has none: set it
+    /// up now, during this sign-in.
+    case enrol
+
+    init?(server raw: String) {
+        switch raw {
+        case SecondFactorContract.verifyRequirement: self = .verify
+        case SecondFactorContract.enrolRequirement: self = .enrol
+        default: return nil
+        }
+    }
 }
 
 /// A pending sign-in that needs the second factor. Lives in memory only and
@@ -40,17 +70,23 @@ public struct SecondFactorChallenge: Equatable, Sendable, CustomStringConvertibl
     /// What the person typed on the sign-in screen (the account chip). Not
     /// sent anywhere by this type.
     public let email: String
+    public let requirement: SecondFactorRequirement
+    /// tw-be contract §7.4b: the server said an issued recovery code just
+    /// turned this account's two-factor off (only a literal `true` counts).
+    public let twoFactorTurnedOff: Bool
 
-    init(token: String, expiresAt: Date?, email: String) {
+    init(token: String, expiresAt: Date?, email: String, requirement: SecondFactorRequirement = .verify, twoFactorTurnedOff: Bool = false) {
         self.token = token
         self.expiresAt = expiresAt
         self.email = email
+        self.requirement = requirement
+        self.twoFactorTurnedOff = twoFactorTurnedOff
     }
 
     public var description: String { "SecondFactorChallenge(token: <redacted>)" }
     public var debugDescription: String { description }
     public var customMirror: Mirror {
-        Mirror(self, children: ["token": "<redacted>", "expiresAt": expiresAt as Any], displayStyle: .struct)
+        Mirror(self, children: ["token": "<redacted>", "expiresAt": expiresAt as Any, "requirement": requirement], displayStyle: .struct)
     }
 }
 
@@ -98,9 +134,9 @@ public enum SignInOutcome: Equatable, Sendable {
     case secondFactorRequired
     /// This build cannot finish the sign-in; nothing was stored.
     case updateRequired(ClientUpdateRequired)
-    /// The account must SET UP 2FA before signing in (an enforcement flag).
-    /// Not completed in this build; the challenge was cancelled.
-    case enrolmentRequired(message: String)
+    /// The server asked for a step this build does not know. FAIL CLOSED:
+    /// the challenge was cancelled and nothing was stored.
+    case unsupportedChallenge(message: String)
     /// A logout or another sign-in replaced this one while it was in flight.
     case superseded
 }
@@ -125,8 +161,11 @@ public enum SecondFactorFailure: Equatable, Sendable {
     /// Offline, timeout or 5xx: the outcome is unknown. Nothing is resent;
     /// the person may try again (a used challenge then reads as expired).
     case connection(message: String)
-    /// Any other refusal (validation, wrong step).
+    /// Any other refusal (validation).
     case rejected(message: String)
+    /// The server ended this challenge for a stated reason (`MFA_WRONG_STEP`,
+    /// or `MFA_ALREADY_ENABLED` when set up elsewhere meanwhile). Its words.
+    case ended(message: String)
     /// The code was accepted and the session issued, but loading the account
     /// failed, so the local session was wiped. The challenge is used up.
     case signInIncomplete(message: String)
@@ -134,7 +173,7 @@ public enum SecondFactorFailure: Equatable, Sendable {
     /// The challenge can no longer be used: the person must start again.
     public var endsChallenge: Bool {
         switch self {
-        case .expired, .locked, .signInIncomplete: return true
+        case .expired, .locked, .signInIncomplete, .ended: return true
         case .invalidCode, .rateLimited, .connection, .rejected: return false
         }
     }
@@ -160,6 +199,8 @@ public enum SecondFactorFailure: Equatable, Sendable {
             return .expired
         case SecondFactorContract.challengeExhaustedCode:
             return .locked
+        case SecondFactorContract.wrongStepCode, SecondFactorContract.alreadyEnabledCode:
+            return .ended(message: apiError.userMessage)
         default:
             // A 401 the client cannot attribute: the challenge is unusable.
             if case .unauthorized = apiError { return .expired }
@@ -170,15 +211,84 @@ public enum SecondFactorFailure: Equatable, Sendable {
 
 public enum SecondFactorVerifyResult: Equatable, Sendable {
     case signedIn
+    /// tw-be contract §7.4b: an issued recovery code reset the factor and the
+    /// organisation requires one. The challenge is now a NEW `enroll` one;
+    /// setup continues on this screen. Nothing was stored.
+    case setupRequired
+    /// An issued recovery code signed the person in and the server turned
+    /// two-factor off. The session is held in memory until the person has
+    /// read that (`finishHeldSignIn`). Nothing was stored yet.
+    case twoFactorTurnedOff
     case failed(SecondFactorFailure)
     /// Not attempted (no live challenge, a check already in flight) or
     /// superseded while in flight. Nothing to show.
     case ignored
 }
 
+/// Sign-in setup, step 1: the material for the pending `enroll` challenge.
+public enum SecondFactorEnrolmentStartResult: Equatable, Sendable {
+    case material(otpauthUri: String, manualKey: String)
+    case failed(SecondFactorFailure)
+    case ignored
+}
+
+/// Sign-in setup, step 2: the first code was accepted. The session is held in
+/// memory until the codes are saved (`finishHeldSignIn`).
+public enum SecondFactorEnrolmentConfirmResult: Equatable, Sendable {
+    case recoveryCodes([String])
+    case failed(SecondFactorFailure)
+    case ignored
+}
+
+/// The login body of a second-factor answer: verify (maybe with
+/// `twoFactorTurnedOff`) or the setup confirm (with `recoveryCodes`).
+struct SecondFactorSignInResponse: Decodable {
+    let accessToken: String
+    let refreshToken: String
+    let refreshExpiresAt: Date?
+    let sessionExpiresAt: Date?
+    let mustResetPassword: Bool?
+    let recoveryCodes: [String]?
+    let twoFactorTurnedOff: Bool?
+
+    private enum CodingKeys: String, CodingKey {
+        case accessToken, refreshToken, refreshExpiresAt, sessionExpiresAt, mustResetPassword, recoveryCodes, twoFactorTurnedOff
+    }
+
+    /// Lenient on purpose: a session the server issued must stay revocable
+    /// even when the rest of the answer is malformed. A missing token decodes
+    /// as "" (never stored: `hasBothTokens` fails closed), a malformed code
+    /// list as nil, anything but a literal `true` as not turned off.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        accessToken = (try? c.decodeIfPresent(String.self, forKey: .accessToken)) ?? ""
+        refreshToken = (try? c.decodeIfPresent(String.self, forKey: .refreshToken)) ?? ""
+        guard !accessToken.isEmpty || !refreshToken.isEmpty else {
+            throw DecodingError.dataCorruptedError(forKey: .accessToken, in: c, debugDescription: "No session in the answer")
+        }
+        refreshExpiresAt = try? c.decodeIfPresent(Date.self, forKey: .refreshExpiresAt)
+        sessionExpiresAt = try? c.decodeIfPresent(Date.self, forKey: .sessionExpiresAt)
+        mustResetPassword = try? c.decodeIfPresent(Bool.self, forKey: .mustResetPassword)
+        recoveryCodes = try? c.decodeIfPresent([String].self, forKey: .recoveryCodes)
+        twoFactorTurnedOff = try? c.decodeIfPresent(Bool.self, forKey: .twoFactorTurnedOff)
+    }
+
+    var hasBothTokens: Bool { !accessToken.isEmpty && !refreshToken.isEmpty }
+
+    var login: LoginResponse {
+        LoginResponse(
+            accessToken: accessToken,
+            refreshToken: refreshToken,
+            refreshExpiresAt: refreshExpiresAt,
+            sessionExpiresAt: sessionExpiresAt,
+            mustResetPassword: mustResetPassword
+        )
+    }
+}
+
 /// A 409 from a sign-in call that is not an error but the next step.
 enum SignInInterruption: Equatable {
-    case secondFactor(requirement: String, token: String, expiresAt: Date?, message: String?)
+    case secondFactor(requirement: String, token: String, expiresAt: Date?, message: String?, twoFactorTurnedOff: Bool)
     case updateRequired(ClientUpdateRequired)
 
     /// nil when `error` is not one of the two 409s. Throws when the server
@@ -190,9 +300,13 @@ enum SignInInterruption: Equatable {
             guard let token = payload.body?["challengeToken"]?.stringValue, !token.isEmpty, token.count <= 128 else {
                 throw APIError.decoding("SecondFactorChallenge")
             }
-            let requirement = payload.body?["requirement"]?.stringValue ?? SecondFactorContract.verifyRequirement
+            // The server always names the step (tw-be contract §7 C1; every
+            // version since the challenge existed). A missing or non-string
+            // one fails closed as an unknown step (cancelled, nothing stored).
+            let requirement = payload.body?["requirement"]?.stringValue ?? ""
             let expiresAt = payload.body?["challengeExpiresAt"]?.stringValue.flatMap(ISO8601.date(from:))
-            return .secondFactor(requirement: requirement, token: token, expiresAt: expiresAt, message: payload.userFacingMessage)
+            let turnedOff = payload.body?["twoFactorTurnedOff"]?.boolValue == true
+            return .secondFactor(requirement: requirement, token: token, expiresAt: expiresAt, message: payload.userFacingMessage, twoFactorTurnedOff: turnedOff)
         case SecondFactorContract.clientUpdateRequiredCode:
             return .updateRequired(ClientUpdateRequired(payload: payload))
         default:
@@ -208,4 +322,9 @@ struct SecondFactorVerifyBody: Encodable {
 
 struct SecondFactorChallengeBody: Encodable {
     let challengeToken: String
+}
+
+struct SecondFactorEnrolmentMaterialResponse: Decodable {
+    let otpauthUri: String
+    let manualKey: String
 }
