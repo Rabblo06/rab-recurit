@@ -252,6 +252,134 @@ void main() {
     poll.dispose();
   });
 
+  group('Q3: a 503 with Retry-After', () {
+    ApiException unavailable(Duration? retryAfter) => ApiException(
+      503,
+      'This is temporarily unavailable.',
+      retryAfter: retryAfter,
+      body: const {'code': 'RATE_LIMIT_UNAVAILABLE'},
+    );
+
+    testWidgets(
+      'waits the server\'s time when it is longer than the backoff, then recovers',
+      (tester) async {
+        final poll = scheduler(random: 0)..start();
+        failWith = unavailable(const Duration(seconds: 90));
+        await tester.pump(interval * .8);
+        expect(runs, hasLength(1));
+        // The ordinary first backoff would be 60 s × 0.8 = 48 s; the server asked for 90 s, so 90 s (+0 jitter).
+        expect(poll.lastDelay, const Duration(seconds: 90));
+        expect(poll.failures, 1, reason: 'still counted as a failure');
+        failWith = null;
+        await tester.pump(const Duration(seconds: 89));
+        expect(runs, hasLength(1), reason: 'still inside Retry-After');
+        await tester.pump(const Duration(seconds: 2));
+        expect(runs, hasLength(2));
+        expect(poll.failures, 0);
+        expect(
+          poll.lastDelay,
+          interval * .8,
+          reason: 'healthy again: normal interval, the 503 wait is gone',
+        );
+        poll.dispose();
+      },
+    );
+
+    testWidgets(
+      'a Retry-After shorter than the backoff never makes polling faster',
+      (tester) async {
+        final poll = scheduler(random: 0)..start();
+        failWith = unavailable(
+          const Duration(seconds: 5),
+        ); // what RabThrottlerGuard sends on RATE_LIMIT_UNAVAILABLE
+        await tester.pump(interval * .8);
+        expect(runs, hasLength(1));
+        expect(
+          poll.lastDelay,
+          interval * 2 * .8,
+          reason: 'the ordinary backoff, unchanged',
+        );
+        poll.dispose();
+      },
+    );
+
+    testWidgets(
+      'a huge Retry-After is capped at maxBackoff (5 min), so a bad header cannot park polling',
+      (tester) async {
+        final poll = scheduler(random: 0)..start();
+        failWith = unavailable(const Duration(days: 3));
+        await tester.pump(interval * .8);
+        expect(runs, hasLength(1));
+        expect(poll.lastDelay, const Duration(minutes: 5));
+        poll.dispose();
+      },
+    );
+
+    testWidgets(
+      'without Retry-After: the ordinary backoff, exactly as before',
+      (tester) async {
+        final poll = scheduler(random: 0)..start();
+        failWith = unavailable(null);
+        await tester.pump(interval * .8);
+        expect(runs, hasLength(1));
+        expect(poll.lastDelay, interval * 2 * .8);
+        poll.dispose();
+      },
+    );
+
+    testWidgets(
+      'another status with a Retry-After (500) is ignored: ordinary backoff',
+      (tester) async {
+        final poll = scheduler(random: 0)..start();
+        failWith = ApiException(
+          500,
+          'Server error.',
+          retryAfter: const Duration(seconds: 90),
+        );
+        await tester.pump(interval * .8);
+        expect(poll.lastDelay, interval * 2 * .8);
+        poll.dispose();
+      },
+    );
+
+    testWidgets('a later failure without Retry-After drops the old 503 wait', (
+      tester,
+    ) async {
+      final poll = scheduler(random: 0)..start();
+      failWith = unavailable(const Duration(seconds: 200));
+      await tester.pump(interval * .8);
+      expect(poll.lastDelay, const Duration(seconds: 200));
+      failWith = unavailable(null);
+      await tester.pump(const Duration(seconds: 200));
+      expect(runs, hasLength(2));
+      expect(
+        poll.lastDelay,
+        interval * 4 * .8,
+        reason: 'second failure: ×4 backoff, no 200 s floor',
+      );
+      poll.dispose();
+    });
+
+    testWidgets(
+      'a 429 after a 503 uses its own Retry-After (the 429 path is unchanged)',
+      (tester) async {
+        final poll = scheduler(random: 0)..start();
+        failWith = unavailable(const Duration(seconds: 200));
+        await tester.pump(interval * .8);
+        failWith = ApiException(
+          429,
+          'Too many requests.',
+          retryAfterSeconds: 7,
+          retryAfter: const Duration(seconds: 7),
+        );
+        await tester.pump(const Duration(seconds: 200));
+        expect(runs, hasLength(2));
+        expect(poll.lastDelay, const Duration(seconds: 7));
+        poll.dispose();
+      },
+    );
+  });
+
   testWidgets('failures back off ×2 up to 5 min, reset by a success', (
     tester,
   ) async {

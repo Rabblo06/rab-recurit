@@ -16246,3 +16246,21 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   has no "Turn off" and says why; the warning before any request; `signedOut: true` → `clearSessionAndRedirect` once, no
   status re-read, no success toast; a 204 keeps the session; a stale page's policy refusal is shown in the dialog and
   never signs out; a wrong code never signs out).
+
+## 2026-12-27 — Staff app polls honour a 503's Retry-After as a floor under the backoff (B1, Phase B, owner Q3; DRAFT)
+
+- **Surface:** `packages/rab-mobile/lib/core/api/api_client.dart` (a 503 response, or a 503 refresh, now carries its
+  parsed `Retry-After` on `ApiException.retryAfter`; nothing else changes), `lib/core/polling/poll_scheduler.dart`.
+- **Rule:** a poll that fails with 503 and a readable `Retry-After` (RATE_LIMIT_UNAVAILABLE sends 5 s; realtime shutting
+  down; auth unavailable) is still an ordinary failure (same ×2 backoff, same failure count), but the next poll is never
+  earlier than the server's value. The value is untrusted input: floored at 1 s (`parseRetryAfter`) and capped at the
+  scheduler's existing `maxBackoff` (5 min), so a bad or hostile header can neither park polling nor make it faster than
+  the backoff. Any other status, or a 503 without a readable header, keeps the current backoff exactly. 429 handling is
+  unchanged. No limit, retry count or timeout changes; no session is touched (a 503 never signs anyone out, CF-19).
+- **Actor → action → consequence considered:** *a proxy or attacker in the path sends `Retry-After: 999999999` on a 503:*
+  the phone waits at most 5 min (the same as today's backoff ceiling) and then polls; *a short `Retry-After: 1`:* the
+  ordinary backoff applies (never a retry storm); *garbage:* ignored, ordinary backoff.
+- **Tests:** `poll_scheduler_test.dart` (longer wait honoured then cleared by success; shorter one never speeds polling;
+  huge one capped at 5 min; no header, and a 500 with one, keep the ordinary backoff; a later failure drops the old wait;
+  a 429 after a 503 uses its own Retry-After); `api_client_resilience_test.dart` (503 `5` → 5 s; garbage or empty → none;
+  `-3`/`0` → 1 s floor; 500/502 → none; a refresh 503 carries it and keeps the tokens; 429 unchanged).

@@ -66,6 +66,66 @@ void main() {
     expect(await api.getRefreshToken(), 'refresh-B');
   });
 
+  group('Q3: a 503 carries the server\'s Retry-After to the poller', () {
+    Future<ApiException> failure(int status, Map<String, String> headers) async {
+      final client = MockClient((request) async => http.Response(jsonEncode({'code': 'RATE_LIMIT_UNAVAILABLE'}), status, headers: headers));
+      final api = ApiClient(httpClient: client);
+      await api.storeTokens('access-1', 'refresh-1');
+      try {
+        await api.get('/offers/mine');
+      } on ApiException catch (e) {
+        return e;
+      }
+      fail('expected an ApiException');
+    }
+
+    test('503 with Retry-After: 5 → 5 s', () async {
+      final e = await failure(503, {'retry-after': '5'});
+      expect(e.statusCode, 503);
+      expect(e.retryAfter, const Duration(seconds: 5));
+      expect(e.code, 'RATE_LIMIT_UNAVAILABLE');
+    });
+
+    test('503 with a garbage Retry-After → none (the poller keeps its backoff)', () async {
+      expect((await failure(503, {'retry-after': 'soon'})).retryAfter, isNull);
+      expect((await failure(503, {'retry-after': ''})).retryAfter, isNull);
+    });
+
+    test('503 with a negative or zero Retry-After → the 1 s floor (below any backoff, so ignored in practice)', () async {
+      expect((await failure(503, {'retry-after': '-3'})).retryAfter, const Duration(seconds: 1));
+      expect((await failure(503, {'retry-after': '0'})).retryAfter, const Duration(seconds: 1));
+    });
+
+    test('503 without Retry-After, and other statuses with one → none', () async {
+      expect((await failure(503, {})).retryAfter, isNull);
+      expect((await failure(500, {'retry-after': '5'})).retryAfter, isNull);
+      expect((await failure(502, {'retry-after': '5'})).retryAfter, isNull);
+    });
+
+    test('a refresh answered 503 with Retry-After carries it too, and keeps the tokens', () async {
+      final client = MockClient((request) async {
+        if (request.url.path.endsWith('/auth/refresh')) {
+          return http.Response(jsonEncode({'code': 'RATE_LIMIT_UNAVAILABLE'}), 503, headers: {'retry-after': '5'});
+        }
+        return http.Response('{}', 401);
+      });
+      final api = ApiClient(httpClient: client);
+      await api.storeTokens('access-1', 'refresh-1');
+      await expectLater(
+        api.get('/offers/mine'),
+        throwsA(isA<ApiException>().having((e) => e.statusCode, 'status', 503).having((e) => e.retryAfter, 'retryAfter', const Duration(seconds: 5))),
+      );
+      expect(await api.getRefreshToken(), 'refresh-1');
+    });
+
+    test('429 is unchanged: Retry-After and the minutes message', () async {
+      final e = await failure(429, {'retry-after': '90'});
+      expect(e.retryAfter, const Duration(seconds: 90));
+      expect(e.retryAfterSeconds, 90);
+      expect(e.message, 'Too many requests. Please try again in 2 minutes.');
+    });
+  });
+
   test('CF-19 / CF-17: a refresh answered with 503 (rate-limit store down) keeps the tokens', () async {
     final client = MockClient((request) async {
       if (request.url.path.endsWith('/auth/refresh')) return http.Response(jsonEncode({'code': 'RATE_LIMIT_UNAVAILABLE'}), 503);

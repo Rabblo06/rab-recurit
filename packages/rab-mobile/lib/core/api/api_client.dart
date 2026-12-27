@@ -26,9 +26,10 @@ class ApiException implements Exception {
   final String message;
   final int? retryAfterSeconds;
 
-  /// The server's own `Retry-After` on a 429 (seconds or HTTP date), or null when it sent none. Unlike
-  /// [retryAfterSeconds] (which falls back to 60 s for the message text) this is never a guess: pollers use their own
-  /// default when it is absent.
+  /// The server's own `Retry-After` on a 429 or a 503 (seconds or HTTP date), or null when it sent none or it was
+  /// unreadable. Unlike [retryAfterSeconds] (which falls back to 60 s for the message text) this is never a guess:
+  /// pollers use their own default when it is absent. On a 503 it is only a floor under the poller's own backoff
+  /// (owner Q3, [PollScheduler]).
   final Duration? retryAfter;
 
   /// The decoded JSON error body, when the response was structured JSON
@@ -607,6 +608,10 @@ class ApiClient {
       throw ApiException(
         res.statusCode,
         _extractMessage(res.body),
+        // Q3: a 503 (rate-limit store down, realtime shutting down, auth unavailable) may say when to come back.
+        retryAfter: res.statusCode == 503
+            ? parseRetryAfter(res.headers['retry-after'])
+            : null,
         body: _tryDecodeBody(res.body),
       );
     }
@@ -668,7 +673,14 @@ class ApiClient {
     }
     if (res.statusCode == 401 || res.statusCode == 403) return false;
     if (res.statusCode >= 400) {
-      throw ApiException(res.statusCode, _extractMessage(res.body));
+      throw ApiException(
+        res.statusCode,
+        _extractMessage(res.body),
+        // Q3: a refresh refused with 503 (auth or rate-limit store unavailable) may say when to come back.
+        retryAfter: res.statusCode == 503
+            ? parseRetryAfter(res.headers['retry-after'])
+            : null,
+      );
     }
     final data = jsonDecode(res.body) as Map<String, dynamic>;
     if (generation != _tokenGeneration) {

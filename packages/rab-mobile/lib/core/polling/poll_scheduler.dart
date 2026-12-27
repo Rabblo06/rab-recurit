@@ -35,6 +35,9 @@ extension PollTriggerX on PollTrigger {
 /// - HTTP 429: waits the server's `Retry-After` (default [defaultRetryAfter]) plus up to +[jitter], never less;
 /// - any other failure: exponential backoff (×2 per consecutive failure, capped at [maxBackoff]), jittered, reset
 ///   by the first success;
+/// - HTTP 503 with a readable `Retry-After` (rate-limit store down, realtime shutting down, auth unavailable): the same
+///   backoff, but never earlier than the server asked (owner Q3). The server's value is capped at [maxBackoff], so a
+///   bad or hostile header cannot park polling, and a short one never makes polling faster than the backoff;
 /// - [identity] (e.g. `ApiClient.sessionGeneration`): when it changes (logout / account switch) the scheduler stops
 ///   for good and never runs the task again under the new identity.
 ///
@@ -80,6 +83,9 @@ class PollScheduler with WidgetsBindingObserver {
   Object? _identity;
   int _failures = 0;
   Duration? _retryAfter;
+
+  /// The server's `Retry-After` from the last 503 (capped at [maxBackoff]): a floor under the ordinary backoff.
+  Duration? _serverWait;
 
   /// Consecutive failures since the last success (0 = healthy).
   int get failures => _failures;
@@ -168,6 +174,7 @@ class PollScheduler with WidgetsBindingObserver {
         if (_stopped || _identityChanged()) return;
         _failures = 0;
         _retryAfter = null;
+        _serverWait = null;
         onSuccess?.call();
       } catch (error) {
         if (_stopped || _identityChanged()) return;
@@ -175,10 +182,22 @@ class PollScheduler with WidgetsBindingObserver {
           final wait = error.retryAfter ?? defaultRetryAfter;
           // Never an immediate retry, whatever the header said.
           _retryAfter = wait < minRetryAfter ? minRetryAfter : wait;
+          _serverWait = null;
         } else {
           // An ordinary failure: back off from here; an older Retry-After no longer applies.
           _retryAfter = null;
           _failures++;
+          // Q3: a 503 that says when to come back is still a failure (same backoff), with the server's wait as a floor.
+          final serverWait = error is ApiException && error.statusCode == 503
+              ? error.retryAfter
+              : null;
+          _serverWait = serverWait == null
+              ? null
+              : serverWait > maxBackoff
+              ? maxBackoff
+              : serverWait < minRetryAfter
+              ? minRetryAfter
+              : serverWait;
         }
         onError?.call(error);
       }
@@ -217,7 +236,13 @@ class PollScheduler with WidgetsBindingObserver {
       base = backedOff > maxBackoff ? maxBackoff : backedOff;
       if (base < interval) base = interval;
     }
-    return base + _scale(base, (_random.nextDouble() * 2 - 1) * jitter);
+    final delay = base + _scale(base, (_random.nextDouble() * 2 - 1) * jitter);
+    final serverWait = _serverWait;
+    if (serverWait != null && delay < serverWait) {
+      // Never earlier than the 503's Retry-After; the extra jitter spreads the recovery, as for a 429.
+      return serverWait + _scale(serverWait, _random.nextDouble() * jitter);
+    }
+    return delay;
   }
 
   static Duration _scale(Duration d, double factor) =>
