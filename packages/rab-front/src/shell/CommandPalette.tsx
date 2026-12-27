@@ -2,8 +2,7 @@ import { SearchField } from '../shared/components/arc/search-field/search-field'
 import { OPERATIONAL_OBJECTS } from './operational-objects';
 import { useState, useEffect, useMemo, useRef } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { useQueryClient } from '@tanstack/react-query';
-import { preloadNavTarget } from './consolePages';
+import { usePreloadIntent } from '../shared/lib/query/preload-intent';
 import {
   IconSearch, IconClock, IconChartPie, IconUsers, IconBuildingSkyscraper, IconChecklist,
   IconCalendarMonth, IconCash, IconMapPin, IconHistory, IconSettings,
@@ -142,12 +141,12 @@ export default function CommandPalette({ open, onClose, onOpenSearch, onOpenTime
   }, [filtered]);
 
   // Highlighting a command that opens a page (hover or arrow keys, not the default first row) = intent, like a hovered
-  // sidebar link: download that page's code (once) and its fixed-key data before Enter.
-  const qc = useQueryClient();
+  // sidebar link: the shell downloads that page's code (once) and its fixed-key data before Enter.
+  const preload = usePreloadIntent();
   const highlight = (index: number) => {
     setActive(index);
     const to = filtered[index]?.to;
-    if (to) preloadNavTarget(to, qc);
+    if (to) preload(to);
   };
 
   useEffect(() => {
