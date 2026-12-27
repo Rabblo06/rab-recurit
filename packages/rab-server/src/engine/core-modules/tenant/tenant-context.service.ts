@@ -7,8 +7,8 @@ import { databaseMetrics, DbPoolName } from '../../../database/runtime/database-
 import { PgReplicaService } from '../../../database/runtime/replica/pg-replica.service';
 import { timeStage } from '../../observability/request-context';
 import { AuthContext } from './auth-context.interface';
-import { bindBusinessSchema, BusinessTablesError, businessSearchPath, CORE_BUSINESS_SCHEMA, peekBusinessSchema, withBusinessSchema, withBusinessSchemaScope } from './business-tables';
-import { type RegistryReadWithSearchPath, ROUTING_COLUMNS_SQL, type RoutingRow, SchemaResolverService, WorkspaceRoutingError, workspaceSchemaName } from './schema-resolver.service';
+import { bindBusinessSchema, BusinessTablesError, CORE_BUSINESS_SCHEMA, peekBusinessSchema, withBusinessSchema, withBusinessSchemaScope } from './business-tables';
+import { SchemaResolverService, WorkspaceRoutingError } from './schema-resolver.service';
 import { bindEntityManagerToSchema } from './schema-bound-entity-manager';
 import { isUpgradeBlocked } from '../upgrade/workspace-upgrade-block';
 import { CUTOVER_ROUTING_COLUMNS_SQL, cutoverStateRefused } from '../upgrade/hws-cutover-routing';
@@ -21,25 +21,24 @@ import { CUTOVER_ROUTING_COLUMNS_SQL, cutoverStateRefused } from '../upgrade/hws
  * tenant-scoped table runs inside `runInTenantContext`, not a bare
  * `dataSource.manager` call.
  *
- * HWS runtime cutover (Part 2): search_path is ALWAYS set explicitly here, transaction-local, never left to whatever a
- * pooled connection happened to have before. Part C4: one schema per workspace is the only mode (the HWS_RUNTIME_ENABLED
- * switch and its off path are gone; the variable now refuses to boot, never-in-runtime-env.ts). There are exactly two
- * cases, and they are mutually exclusive — never a fallback chain like 'workspace, core':
+ * Recruit §8 (S8-2, like Twenty): this binder no longer sets search_path. Every runtime name carries its schema (Part C2:
+ * businessTables(manager) for the workspace tables, `core.` for the rest, `public.` for extension objects; the ratchet
+ * tools/check-workspace-table-qualified.cjs has an empty baseline). What the binder records is the TRUSTED schema for
+ * businessTables() and the schema-bound entity manager. There are exactly two cases, mutually exclusive, never a fallback:
  *   1. ctx.workspaceId is set: the trusted physical schema is resolved from the registry (SchemaResolverService — FORCE
- *      RLS, fail closed if the workspace is missing, not READY, or an unsupported version) and search_path is set to
- *      EXACTLY that schema. No core fallback: a not-READY workspace throws here, before any business query runs.
+ *      RLS, fail closed if the workspace is missing, not READY, the name does not match, or an unsupported version) and
+ *      recorded. No core fallback: a not-READY workspace throws here, before any business query runs.
  *   2. ctx.workspaceId is null (a workspace-less actor — CEO/admin, pre-onboarding Manager, login/session resolution):
- *      search_path = 'core'. Such a caller was never routable to a workspace table in the first place
- *      (RequireWorkspaceGuard already refuses those endpoints); this only keeps core-only entity calls (ManagerProfile,
- *      ManagerWorkspace, ...) resolving exactly as before.
+ *      the constant 'core' is recorded. Such a caller was never routable to a workspace table in the first place
+ *      (RequireWorkspaceGuard already refuses those endpoints).
+ * The session's own search_path is whatever the pool opened it with: database/postgres/runtime-search-path.ts (option P:
+ * pinned to 'pg_catalog,pg_temp' on every runtime pool, so a name without a schema fails with 42P01 in every environment).
  *
  * Core entities (explicit `schema: 'core'`) and explicitly `core.`-qualified raw SQL are never affected by any of this.
  *
  * Part C2-1: the manager handed to the callback is SCHEMA-BOUND (schema-bound-entity-manager.ts): its entity metadata carries
- * the schema just recorded for businessTables() and bound as search_path, so the 14 workspace entities issue
- * `"<schema>"."<table>"` themselves instead of relying on search_path. Same connection, same transaction, same GUCs; only the
- * entity SQL text changes. Raw SQL through `manager.query` still resolves bare table names through search_path until its
- * own C2 PR (or uses businessTables(), which is bound on the handed-out manager too).
+ * the schema just recorded for businessTables(), so the 14 workspace entities issue `"<schema>"."<table>"` themselves. Raw SQL
+ * through `manager.query` names the schema through businessTables() (bound on the handed-out manager too).
  *
  * `runInTenantContext` is the general-purpose entry point (core/global services, and anything that may legitimately
  * run with no workspace bound). `runInWorkspaceContext` (below) is the stricter boundary for the 15 physical
@@ -51,7 +50,7 @@ import { CUTOVER_ROUTING_COLUMNS_SQL, cutoverStateRefused } from '../upgrade/hws
  *   - runs in a READ ONLY transaction (M7: set by the binding SELECT, its first statement) on the replica when PgReplicaService
  *     says it is validated and fresh, otherwise on the PRIMARY — also READ ONLY, so a hidden write in a registered read
  *     fails with 25006 everywhere (development without a replica included), never only in production;
- *   - binds exactly the same transaction-local GUCs (set_config(..., true)) and search_path, so RLS (FORCE) applies on
+ *   - binds exactly the same transaction-local GUCs (set_config(..., true)) and records the same schema, so RLS (FORCE) applies on
  *     the replica exactly as on the primary; nothing session-scoped is ever set;
  *   - with a workspace, resolves the workspace schema on the PRIMARY first (a short read-only
  *     transaction, finished before the replica one opens — sequential, never nested), so a replica-lagged registry row is
@@ -89,8 +88,6 @@ export interface TenantContextOptions {
 
 /** What bindGucs folds into its one SELECT besides the identity GUCs (T-1). Absent = not bound there. */
 export interface BindExtras {
-  /** ST-01: a schema already known BEFORE the bind ('core', or a schema validated before this transaction opened). */
-  searchPath?: string;
   /** ST-02: switch the transaction to READ ONLY in the same SELECT. */
   readOnly?: boolean;
   /**
@@ -120,7 +117,7 @@ const IDENTITY_BIND_ITEMS = `set_config('rab.organisation_id', $1, true), set_co
 
 /**
  * T-1: the one binding statement. The GUC names and the `'on'` literal are constants; every request-derived value is a
- * bound parameter ($1-$5, and $6 = the search_path when it is folded in). Exported for the exact-text tests.
+ * bound parameter ($1-$5). Recruit §8 (S8-2): it no longer carries search_path. Exported for the exact-text tests.
  * `jit = off` (engine/worker-shared/jit-off.constants.ts; M9 load test §4.1, owner decision 49 and 2026-12-09): the RLS sub-plans push
  * list queries past jit_above_cost, and PostgreSQL then JIT-compiles them on every execution (up to 7 s of an 11 s attendance
  * page; it saturated the 2 database CPUs). Transaction-local like every GUC here, so it never outlives the transaction on a
@@ -130,7 +127,6 @@ const IDENTITY_BIND_ITEMS = `set_config('rab.organisation_id', $1, true), set_co
 export function bindGucsSql(extras: BindExtras = {}): string {
   const items =
     IDENTITY_BIND_ITEMS +
-    (extras.searchPath !== undefined ? `, set_config('search_path', $6, true)` : '') +
     (extras.readOnly ? `, set_config('transaction_read_only', 'on', true)` : '');
   // TO-1: the role reset and every set_config run inside a fenced subquery (OFFSET 0 is never flattened), and current_user /
   // session_user are read by the outer query, after it. Were that order ever reversed, the outer query would see the
@@ -163,21 +159,6 @@ export const MEMBERSHIP_BIND_SQL =
   // sql-injection-reviewed: interpolates TX_ROLE_RESET_ITEM and IDENTITY_BIND_ITEMS (code constants) with $1..$5 replaced by the code constants above; every value is a bound $n parameter.
   `SELECT b.user_id, b.organisation_id, b.workspace_id, current_user::text AS cu, session_user::text AS su FROM (SELECT m.user_id, m.organisation_id, m.workspace_id, ${TX_ROLE_RESET_ITEM}, ${IDENTITY_BIND_ITEMS.replace(/\$([1-5])\b/g, (_, n: string) => MEMBERSHIP_BIND_VALUES[n]!)} FROM core.resolve_membership_for_session($1) AS m WHERE m.user_id::text = $2 AND m.organisation_id::text = $3 OFFSET 0) AS b`;
 
-/** The search_path statement used when the schema was not bound in the registry read (cache hit). Exported for tests. */
-export const SEARCH_PATH_SQL = `SELECT set_config('search_path', $1, true)`;
-
-/**
- * M5 (SQL-5): the workspace registry read that also sets search_path, run by this binder and validated by
- * SchemaResolverService.resolve() exactly like its own read. `$2` is businessSearchPath() of the name DERIVED from the
- * server-side workspace id, computed (and validated) before the statement. set_config runs per returned row: a workspace
- * the caller's tenant cannot see (FORCE RLS) returns no row and sets nothing ('registry-missing', 404).
- */
-export const REGISTRY_READ_WITH_SEARCH_PATH_SQL =
-  // sql-injection-reviewed: ROUTING_COLUMNS_SQL is a code constant (schema-resolver.service.ts); the values are $1 and $2.
-  `SELECT ${ROUTING_COLUMNS_SQL},
-              set_config('search_path', $2, true) AS search_path
-         FROM core.workspace_schema_registry r WHERE r.workspace_id = $1`;
-
 /** A session's live membership, as core.resolve_membership_for_session returned it (and as it is now bound). */
 export interface SessionMembership {
   userId: string;
@@ -198,7 +179,6 @@ export type BindQuery = (sql: string, params: unknown[]) => Promise<unknown>;
  */
 async function runBindStatement(query: BindQuery, ctx: BindIdentity, extras: BindExtras): Promise<{ cu: string; su: string } | undefined> {
   const params: string[] = [ctx.organisationId ?? '', ctx.workspaceId ?? '', ctx.userId, ctx.role, ctx.actorType ?? ''];
-  if (extras.searchPath !== undefined) params.push(extras.searchPath);
   const rows = (await query(bindGucsSql(extras), params)) as Array<{ cu: string; su: string }> | undefined;
   return rows?.[0];
 }
@@ -263,16 +243,15 @@ export class TenantContextService {
       await timeStage('tenant_context_setup', async () => {
         await this.enforceInspectReadOnly(manager, ctx);
         if (ctx.workspaceId) {
-          // With a workspace: the registry is FORCE RLS and needs the GUCs bound first; M5: search_path is set by the
-          // registry read itself (or its own statement on a routing-cache hit).
+          // With a workspace: the registry is FORCE RLS and needs the GUCs bound first, then the schema is resolved and
+          // recorded (a routing-cache hit sends no statement after the bind).
           await this.bindGucs(manager, ctx, { readOnly });
           await this.resolveAndBindWorkspaceSchema(manager, ctx);
           return;
         }
-        // ST-01: no workspace, the schema is the constant 'core', bound in the same SELECT as the identity GUCs (C2-0:
-        // recorded first).
+        // No workspace: the schema is the constant 'core' (C2-0: recorded first), then the one binding SELECT.
         bindBusinessSchema(manager, CORE_BUSINESS_SCHEMA, ctx.workspaceId);
-        await this.bindGucs(manager, ctx, { searchPath: businessSearchPath(CORE_BUSINESS_SCHEMA), readOnly });
+        await this.bindGucs(manager, ctx, { readOnly });
       });
       return this.handOut(manager, ctx, (bound) => fn(bound));
     })));
@@ -288,8 +267,8 @@ export class TenantContextService {
    * caller's actual physical schema.
    *
    * Unlike `runInTenantContext`, the business/core split for workspace-domain services never falls through to case 2
-   * (no-workspace → core) — that case doesn't exist here, by construction: search_path = the resolved physical workspace
-   * schema, fail-closed via `SchemaResolverService` (missing registry row, not-READY, unsupported version all throw before
+   * (no-workspace → core) — that case doesn't exist here, by construction: the recorded schema is the resolved physical
+   * workspace schema, fail-closed via `SchemaResolverService` (missing registry row, not-READY, unsupported version all throw before
    * `fn` runs).
    *
    * Returns the resolved schema alongside the manager so callers that need it (e.g. to build a schema-qualified
@@ -306,7 +285,7 @@ export class TenantContextService {
     return this.observe('primary', () => this.dataSource.transaction((manager) => withBusinessSchemaScope(manager, async () => {
       const schema = await timeStage('tenant_context_setup', async () => {
         await this.enforceInspectReadOnly(manager, ctx);
-        // The registry is FORCE RLS and needs the GUCs bound first; M5: the registry read sets search_path itself.
+        // The registry is FORCE RLS and needs the GUCs bound first; then the schema is resolved and recorded.
         await this.bindGucs(manager, ctx, { readOnly });
         return this.resolveAndBindWorkspaceSchema(manager, ctx);
       });
@@ -351,12 +330,12 @@ export class TenantContextService {
   ): Promise<T> {
     return dataSource.transaction((manager) => withBusinessSchemaScope(manager, async () => {
       const bound = await timeStage('tenant_context_setup', async () => {
-        // ST-01: a schema known before the bind (resolved and validated on the primary already, or 'core') is folded into
-        // the binding SELECT; one resolved here (a workspace, on the primary) needs the GUCs first.
+        // A schema known before the bind (resolved and validated on the primary already, or 'core') is recorded here; one
+        // resolved here (a workspace, on the primary) needs the GUCs first.
         const known = schema ?? (ctx.workspaceId ? null : CORE_BUSINESS_SCHEMA);
         if (known !== null) {
-          bindBusinessSchema(manager, known, ctx.workspaceId); // C2-0: validated and recorded before it reaches set_config
-          await this.bindGucs(manager, ctx, { searchPath: businessSearchPath(known), readOnly: true });
+          bindBusinessSchema(manager, known, ctx.workspaceId); // C2-0: validated ('core' or exactly ctx.workspaceId's name) and recorded
+          await this.bindGucs(manager, ctx, { readOnly: true });
           return known;
         }
         await this.bindGucs(manager, ctx, { readOnly: true });
@@ -388,7 +367,7 @@ export class TenantContextService {
   }
 
   /**
-   * P1C: exposes GUC binding alone — no search_path, no new transaction — for a caller that
+   * P1C: exposes GUC binding alone — no schema recorded, no new transaction — for a caller that
    * already holds an open transaction's manager and needs ONLY the core RLS identity bound,
    * never a physical workspace schema. `AuthSecuritySnapshotService` is the canonical caller: it
    * must call a pre-auth SECURITY DEFINER function (`resolve_membership_for_session`) BEFORE
@@ -400,7 +379,7 @@ export class TenantContextService {
    *
    * Every query run against these bound GUCs must schema-qualify its own tables explicitly
    * (`core.xxx`) or use an entity with an explicit `schema: 'core'` option — deliberately no
-   * search_path is bound here, since the security snapshot never touches a physical workspace
+   * business schema is recorded here, since the security snapshot never touches a physical workspace
    * schema by design (HWS routing boundary, P1C §11).
    */
   async bindCoreIdentityGucs(manager: EntityManager, ctx: BindIdentity): Promise<void> {
@@ -410,7 +389,7 @@ export class TenantContextService {
   /**
    * M2 (SQL-2): for AuthSecuritySnapshotService, inside its own open transaction. Resolves the session's live membership,
    * resets the role transaction-locally (TO-1) and binds the core identity (exactly what bindCoreIdentityGucs binds for that
-   * membership: rab.role and rab.actor_type '', no search_path) in ONE statement. `claim` is the token's own user and
+   * membership: rab.role and rab.actor_type '') in ONE statement. `claim` is the token's own user and
    * organisation, a lookup filter only: a membership that disagrees with it binds nothing and returns null, as does an
    * unknown session. Fails closed with TenantSessionRoleError (nothing else runs) when the session still acts as another
    * role after the reset, exactly like every other binder here.
@@ -454,16 +433,8 @@ export class TenantContextService {
     // closed if they differ. Layer 1 (RESET ROLE on every pool checkout) is unchanged and cleans the connection itself.
     // Reset the optional read-only roster capability and the org-admin Assigned Staff scope (VenueManagerService) on every
     // transaction; only the service method that needs one binds it, after this.
-    // T-1: when the schema is already known (ST-01) search_path is set in this same SELECT, and when the caller asked for a
-    // read-only transaction (ST-02) so is transaction_read_only; both transaction-local, like the identity GUCs.
-    // The search_path value is a bound parameter, which stops SQL injection but NOT a comma-separated list ('a, core' would
-    // be two schemas). C2-0: every caller now passes it through businessSearchPath(), which refuses anything but 'core' or
-    // `workspace_` + 32 lowercase hex (and returns '' under the test-only trap); provenance is still decided where it comes
-    // from, and only there:
-    //   - the literal constant 'core' in the callers above; or
-    //   - a schema returned by SchemaResolverService.resolve(): `workspaceSchemaName()` (`workspace_` + 32 lowercase hex, from
-    //     a UUID) plus an exact match with the registry row, and, for a cached value, the same exact-name comparison (ST-07).
-    // Never pass anything else here (no request field, header, claim or other string).
+    // T-1: when the caller asked for a read-only transaction (ST-02) transaction_read_only is set in this same SELECT,
+    // transaction-local like the identity GUCs. Recruit §8 (S8-2): no search_path here any more (runtime-search-path.ts).
     const identity = await runBindStatement((sql, params) => manager.query(sql, params), ctx, { ...extras, resetRole: true });
     if (!identity || identity.cu !== identity.su) throw new TenantSessionRoleError(String(identity?.cu), String(identity?.su));
   }
@@ -483,28 +454,16 @@ export class TenantContextService {
   }
 
   /**
-   * Resolves the workspace's trusted schema (SchemaResolverService, fail closed), records it for businessTables(manager) and
-   * binds search_path to it — or to '' under the test-only trap (business-tables.ts).
-   *
-   * M5 (SQL-5): when the registry is read (routing cache off or missed), that same statement sets search_path. Its value is
-   * businessSearchPath() of the name DERIVED from the server-side workspace id (workspaceSchemaName: `workspace_` + 32 hex;
-   * businessSearchPath refuses anything else before the statement runs), and the resolver only succeeds when the registry
-   * row names exactly that schema. Any failed check still throws before the callback runs, and the transaction rolls back
-   * (search_path is transaction-local). Another tenant's workspace still returns no row, so nothing is set and the answer is
-   * 'registry-missing' (404). On a routing-cache hit the registry is not read and search_path is its own statement, as before.
-   * C2-0: bindBusinessSchema validates the schema ('core' or exactly the canonical name of ctx.workspaceId) before the
-   * separate statement; in the folded case the value was validated by businessSearchPath before the read, and is the canonical
-   * name by construction. The enclosing withBusinessSchemaScope puts the entry binding back when the callback settles.
+   * Resolves the workspace's trusted schema (SchemaResolverService, fail closed) and records it for businessTables(manager)
+   * and the schema-bound entity manager. Recruit §8 (S8-2): no statement of its own. When the registry is read (routing
+   * cache off or missed) it is the resolver's plain read; on a routing-cache hit nothing is sent. Another tenant's workspace
+   * returns no row ('registry-missing', 404); any failed check throws before the callback runs. bindBusinessSchema validates
+   * the schema ('core' or exactly the canonical name of ctx.workspaceId) before it is recorded. The enclosing
+   * withBusinessSchemaScope puts the entry binding back when the callback settles.
    */
   private async resolveAndBindWorkspaceSchema(manager: EntityManager, ctx: Pick<AuthContext, 'workspaceId'>): Promise<string> {
-    const folded: RegistryReadWithSearchPath = {
-      used: false,
-      // Called by resolve() only after it accepted the workspace id; the path is derived and validated before the statement.
-      read: async (m, workspaceId) => (await m.query(REGISTRY_READ_WITH_SEARCH_PATH_SQL, [workspaceId, businessSearchPath(workspaceSchemaName(workspaceId))])) as RoutingRow[],
-    };
-    const schema = await this.schemaResolver.resolve(manager, ctx.workspaceId, folded);
+    const schema = await this.schemaResolver.resolve(manager, ctx.workspaceId);
     bindBusinessSchema(manager, schema, ctx.workspaceId);
-    if (!folded.used) await manager.query(SEARCH_PATH_SQL, [businessSearchPath(schema)]);
     return schema;
   }
 }

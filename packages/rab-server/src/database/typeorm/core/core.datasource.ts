@@ -9,6 +9,7 @@ import { DataSource, DataSourceOptions } from 'typeorm';
 import { PostgresConnectionOptions } from 'typeorm/driver/postgres/PostgresConnectionOptions';
 
 import { PgConfigError, pgTypeOrmConnectionOptions, resolvePgEnvironmentCached, selectMigrationEndpoint } from '../../postgres';
+import { runtimeSearchPathPinned } from '../../postgres/runtime-search-path';
 import { readRuntimeDotenvValues } from './runtime-database-guard';
 import { assertDbTarget, assertDeferredDeploymentIdentity, DbTarget } from './database-target';
 import { assertMigrationIdentity, MIGRATION_IDENTITY_FACTS_QUERY, MigrationIdentityError, ROLE_SPLIT_MIGRATION } from './migration-identity';
@@ -67,9 +68,12 @@ function defineConnectionGetters<T extends object>(options: T, build: () => PgCo
   return options;
 }
 
-/** Runtime pool: PG_DATABASE_URL (legacy DATABASE_URL outside production) as this process's role, with the runtime timeouts. */
+/**
+ * Runtime pool: PG_DATABASE_URL (legacy DATABASE_URL outside production) as this process's role, with the runtime timeouts.
+ * Recruit §8 (S8-2): its sessions start with the runtime search_path (runtime-search-path.ts; option P pins pg_catalog,pg_temp).
+ */
 function runtimeConnection(): PgConnectionFields {
-  return pgTypeOrmConnectionOptions(resolvePgEnvironmentCached(process.env), { endpoint: 'primary', purpose: 'runtime' });
+  return pgTypeOrmConnectionOptions(resolvePgEnvironmentCached(process.env), { endpoint: 'primary', purpose: 'runtime', pinnedSearchPath: runtimeSearchPathPinned() });
 }
 
 /**
