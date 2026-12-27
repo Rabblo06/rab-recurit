@@ -1,0 +1,17 @@
+{
+  "_comment": "§6f image size budget: tools/check-image-size.cjs fails the image gate when THE image (per platform) is more than 10 % above these values. Lowering a value is always allowed; raising one, or adding a platform, needs an owner-dated entry in tools/image-size.approved.json merged FIRST, in its own PR (the import-boundary baseline's rule). compressed_bytes = the layer blobs as published; uncompressed_bytes = the layers decompressed. The other fields are notes.",
+  "platforms": {
+    "linux/amd64": {
+      "compressed_bytes": 126895824,
+      "uncompressed_bytes": 510157824,
+      "recorded": "2026-12-25",
+      "source": "measured: PR #489 image gate, run 51726468093 (main 0da5c551 + this PR; the image is unchanged by it)"
+    },
+    "linux/arm64": {
+      "compressed_bytes": 126837903,
+      "uncompressed_bytes": 510157824,
+      "recorded": "2026-12-25",
+      "source": "compressed measured on main 0862fc4a (run 51710555333); uncompressed PROVISIONAL = the amd64 value (a PR run builds arm64 only when Docker inputs change; its image-fs size is 5 MB below amd64). Lower it to the first measured arm64 value"
+    }
+  }
+}

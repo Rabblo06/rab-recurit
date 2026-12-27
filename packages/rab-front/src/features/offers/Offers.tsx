@@ -14,6 +14,7 @@ import {
   IconClock, IconBan, IconCheck, IconX, IconUsers, IconChevronDown, IconDots,
 } from '@tabler/icons-react';
 import { api } from '../../shared/api';
+import { pollingOptions } from '../../shared/lib/polling';
 import { LIST_PAGE_SIZE } from '../../shared/table-toolbar/pageSize';
 import { toast } from '../../shared/lib/toast';
 import { getApiErrorMessage } from '../../shared/lib/apiError';
@@ -177,6 +178,9 @@ const fmtMoney = (pence: number) => `£${(pence / 100).toFixed(2)}`;
 const fmtDate = (d: string) => new Date(d).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
 const fmtTime = (d: string) => new Date(d).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
 
+/** WB1 (owner, OWNER-ANSWERS-AUDIT-2026-12-19): the venue-request poll, nominal 30 s (was 10 s); jittered ±20 % by `pollingOptions`. */
+export const VENUE_REQUESTS_POLL_MS = 30_000;
+
 export default function Offers({ fixedStatus, title = "Staff & Venue Offers" }: { fixedStatus?: string; title?: string } = {}) {
   const navigate = useNavigate();
   const reducedMotion = useReducedMotion();
@@ -200,7 +204,8 @@ export default function Offers({ fixedStatus, title = "Staff & Venue Offers" }: 
   const requests = useInfiniteQuery({
     // Own key under ['venue-offers'] (approve/decline/send still refresh it): an infinite query's cache entry has a
     // different shape from the Venue Offers page's plain query and must never share its key.
-    queryKey: ['venue-offers', 'offers-page', requestParams], refetchInterval: 10000, enabled: !fixedStatus,
+    // WB1: 30 s on the shared polling policy (was a raw 10 s: jitter, backoff and the tab-visible catch-up now apply).
+    queryKey: ['venue-offers', 'offers-page', requestParams], ...pollingOptions(VENUE_REQUESTS_POLL_MS), enabled: !fixedStatus,
     initialPageParam: null as string | null,
     queryFn: async ({ pageParam }) => (await api.get<VenueRequestPage>('/shifts/requests', { params: { ...requestParams, ...(pageParam ? { cursor: pageParam } : {}) } })).data,
     getNextPageParam: (last) => last.nextCursor ?? undefined,

@@ -126,6 +126,12 @@ export class SchemaCompatibilityError extends Error {
     readonly gate: 'pending-migrations' | 'schema-compatibility',
     readonly findings: readonly CompatibilityFinding[],
     message: string,
+    /**
+     * Set ONLY by readLedgerNames when `core.migrations` could not be read: that read's SQLSTATE ('no-sqlstate' when the
+     * error carried none). The Worker's bounded empty-database wait (rab-worker schema-wait.ts, BUG-020) looks only at
+     * '42P01' here, and then still classifies the database before it waits; every other value stays a refusal.
+     */
+    readonly ledgerSqlState?: string,
   ) {
     super(message);
     this.name = 'SchemaCompatibilityError';
@@ -296,7 +302,7 @@ export async function readLedgerNames(query: CompatibilityQuery, label: string):
     return rows.map((r) => r.name);
   } catch (error) {
     const code = (error as { code?: string })?.code ?? 'no-sqlstate';
-    throw new SchemaCompatibilityError('pending-migrations', [], `Refusing to start the ${label}: the migration ledger could not be read (SQLSTATE ${code}).`);
+    throw new SchemaCompatibilityError('pending-migrations', [], `Refusing to start the ${label}: the migration ledger could not be read (SQLSTATE ${code}).`, code);
   }
 }
 
