@@ -16,8 +16,13 @@ import 'realtime_envelope.dart';
 
 /// Why a stream went away (R3): it decides the first retry's window.
 enum _DropCause {
-  /// The request or read failed, or the watchdog dropped a silent stream.
+  /// The request failed before the stream opened, or the watchdog dropped a
+  /// silent stream: this phone's own link, not a fleet event.
   network,
+
+  /// R2 item 6: the stream had opened and its read then failed (an instance
+  /// crash, an ingress reload, the drain's fallback): a fleet event.
+  reset,
 
   /// The server ended the stream cleanly.
   server,
@@ -135,8 +140,9 @@ Set<RealtimeRefresh> realtimeRefreshesFor(
 /// - R3 follow-up: when the SERVER ended things (a clean end of stream, a
 ///   `: reconnect` comment, any other 5xx), the FIRST retry is full jitter
 ///   over 0–10 s instead of 0.5–1 s, so phones a deploy dropped together do
-///   not return together. A network error or a watchdog drop keeps the
-///   0.5–1 s first retry. A `: reconnect` on a stream up ≥ one keepalive is a
+///   not return together. R2 item 6: a stream that opened and was then reset
+///   gets the same 0–10 s first retry. A request that fails before the stream
+///   opens, or a watchdog drop, keeps the 0.5–1 s first retry. A `: reconnect` on a stream up ≥ one keepalive is a
 ///   planned close, not a failure: the backoff starts over, also when the
 ///   connection then resets or goes silent instead of ending cleanly. The
 ///   reconnect reconcile waits 0–2 s of jitter.
@@ -360,13 +366,12 @@ class RealtimeConnectionService extends ChangeNotifier
               _handleFrame(frame);
             }
           },
-          // A reset right after `: reconnect` is still the planned close.
-          onError: (Object _) => _dropped(
-            _plannedClose ? _DropCause.planned : _DropCause.network,
-          ),
-          onDone: () => _dropped(
-            _plannedClose ? _DropCause.planned : _DropCause.server,
-          ),
+          // A reset right after `: reconnect` is still the planned close; any
+          // other reset of an open stream is a fleet event (R2 item 6).
+          onError: (Object _) =>
+              _dropped(_plannedClose ? _DropCause.planned : _DropCause.reset),
+          onDone: () =>
+              _dropped(_plannedClose ? _DropCause.planned : _DropCause.server),
           cancelOnError: true,
         );
   }
@@ -414,7 +419,8 @@ class RealtimeConnectionService extends ChangeNotifier
     );
   }
 
-  /// R3: the server ended things. A planned close is not a failure (the
+  /// R3: the server ended things (R2 item 6: or an open stream was reset).
+  /// A planned close is not a failure (the
   /// backoff starts over); the first retry is full jitter over 0–10 s; later
   /// ones keep the backoff.
   Duration _afterServerEnd({required bool planned}) {

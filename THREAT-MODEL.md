@@ -16183,3 +16183,15 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **The cache is never an access control.** The server authorises every request (guard → service → org-scoped query → RLS) and stays the source of truth.
 - **SQL:** none. **Server:** no change.
 - **Tests:** `cache-policy.spec.tsx` (also: unclassified keys fail closed; key-factory keys swept; widened sensitive-segment sweep), `normalized-cache.spec.tsx`, `focus-marking.spec.tsx`, `features/venues/CreateVenueDrawer.spec.tsx` (edit updates every cached list without a refetch), `RoleEditor.spec.tsx` (a cached definition with a since-removed permission is never shown, editable or saved), `PayrollRunsView.spec.tsx` (a cached payroll.approve never shows Finalise), `AiAgentsU6.spec.tsx` (the agent role saves from the fresh flags), `ShiftApprovalDrawer.spec.tsx` (a cached pay rate never shows beside Approve).
+
+## 2026-12-27 — R2 item 6 (Android/Flutter): a reset of an open real-time stream gets the 0–10 s first-retry spread (owner R2 yes 2026-12-25; branch fix/realtime-flutter-midstream-reset-jitter; client only, no SQL, no server change)
+
+- **What changed:** `packages/rab-mobile/lib/core/realtime/realtime_connection_service.dart`. A stream that opened and whose read then fails (an instance crash, an ingress reload, the shutdown drain's fallback) is now a `reset`, and its FIRST retry is uniform over 0–10 s, like a clean end of stream or a 5xx (R3). Before, it kept the 0.5–1 s first retry, so every phone on a crashed instance came back within one second.
+- **Unchanged on purpose:** a stream request that fails before any response (offline, DNS) and the watchdog's drop of a silent stream keep the 0.5–1 s first retry: one phone losing its own link is not a fleet event. Retries after the first keep the exponential backoff (cap 30 s). 429 / 503 Retry-After, the planned `: reconnect` close, the 401/403 single refresh then stop, background close and resume are unchanged.
+- **Threats:**
+  - *Reconnect storm against a recovering API (availability):* reduced. A fleet-wide reset now spreads its reconnects over 10 s instead of 0.5 s.
+  - *Slower recovery for one user (availability, accepted):* after a reset a phone may wait up to 10 s before reconnecting. It misses nothing: the reconnect runs the jittered reconcile, and the shells' own polling still runs.
+  - *A hostile network forcing slow reconnects:* no new capability. Anyone who can reset the connection can already block it.
+  - *Auth / tenancy:* unchanged. The reconnect is the same Bearer request through `ApiClient`, re-authorised by the server every time.
+- **SQL:** none. **Server:** no change.
+- **Tests:** `test/realtime_connection_service_test.dart`, group "R2 item 6": the reset window bounds at random 0 / 0.5 / 0.999, a reset is not the old 0.5–1 s retry, a reset after a held connection is spread, only the first retry is spread, the watchdog drop stays 0.5–1 s. The old "a network error keeps 0.5–1 s" test now fails the request before the stream opens (`failNextStreams`). Turning the change off fails 6 of them.

@@ -54,6 +54,9 @@ class _Server {
   final reads = <_Read>[];
   StreamController<List<int>>? live;
 
+  /// The next N stream requests fail before any response (offline, DNS).
+  int failNextStreams = 0;
+
   /// `/auth/me` answers 403 from this call on (1 = the sign-in's own read).
   int? refuseAuthMeFrom;
   int authMeCalls = 0;
@@ -73,6 +76,10 @@ class _Server {
     if (path == RealtimeConnectionService.streamPath) {
       streamHeaders.add(request.headers);
       streamUrls.add(request.url);
+      if (failNextStreams > 0) {
+        failNextStreams--;
+        throw http.ClientException('Failed host lookup');
+      }
       final status = statuses.isEmpty ? 200 : statuses.removeAt(0);
       if (status != 200) {
         return http.StreamedResponse(
@@ -537,6 +544,88 @@ void main() {
     expect(server.readsOf('/notifications/unread-count'), greaterThan(before));
   });
 
+  group('R2 item 6: a reset of an open stream gets the 0–10 s first retry', () {
+    for (final r in [0.0, 0.5, 0.999]) {
+      _rt('a reset after the stream opened: full jitter over 0–10 s '
+          '(random $r)', (tester) async {
+        final server = _Server();
+        final s = await start(tester, server, random: r);
+        server.live!.addError(Exception('connection reset'));
+        await tester.pump();
+        final expected = Duration(microseconds: (10e6 * r).round());
+        expect(s.service.lastDelay, expected);
+        expect(s.service.lastDelay!, lessThan(const Duration(seconds: 10)));
+        if (expected > Duration.zero) {
+          await tester.pump(expected - const Duration(milliseconds: 1));
+          expect(server.streams, 1);
+        }
+        await tester.pump(const Duration(milliseconds: 2));
+        expect(server.streams, 2);
+      });
+    }
+
+    _rt('a reset is not the old 0.5–1 s retry (random .5 waits 5 s, not '
+        '750 ms)', (tester) async {
+      final server = _Server();
+      final s = await start(tester, server, random: .5);
+      server.live!.addError(Exception('connection reset'));
+      await tester.pump();
+      expect(s.service.lastDelay, const Duration(seconds: 5));
+      await tester.pump(const Duration(seconds: 1));
+      expect(server.streams, 1);
+    });
+
+    _rt('a reset of a connection that held (backoff reset) is spread too', (
+      tester,
+    ) async {
+      final server = _Server()..statuses.add(502);
+      final s = await start(tester, server, random: .5);
+      await tester.pump(const Duration(seconds: 5)); // live, attempt 1
+      expect(s.service.attempt, 1);
+      for (var i = 0; i < 3; i++) {
+        await tester.pump(const Duration(seconds: 20));
+        server.push(': keepalive\n\n'); // inside the 50 s watchdog
+      }
+      await tester.pump(const Duration(seconds: 5)); // up 65 s ≥ 60 s
+      server.live!.addError(Exception('connection reset'));
+      await tester.pump();
+      expect(s.service.attempt, 1);
+      expect(s.service.lastDelay, const Duration(seconds: 5));
+    });
+
+    _rt('only the first retry is spread: a failed reconnect continues the '
+        'backoff (2nd retry 1–2 s)', (tester) async {
+      final server = _Server();
+      final s = await start(tester, server, random: .5);
+      server.failNextStreams = 1;
+      server.live!.addError(Exception('connection reset'));
+      await tester.pump();
+      expect(s.service.lastDelay, const Duration(seconds: 5));
+      await tester.pump(const Duration(seconds: 5));
+      expect(server.streams, 2);
+      // 2 s × (0.5 + 0.25) = 1.5 s
+      expect(s.service.lastDelay, const Duration(milliseconds: 1500));
+      await tester.pump(const Duration(milliseconds: 1501));
+      expect(server.streams, 3);
+      expect(s.service.status, RealtimeConnectionStatus.connected);
+    });
+
+    _rt('the watchdog drop of a silent stream is not a reset: 0.5–1 s even '
+        'at random → 1', (tester) async {
+      final server = _Server();
+      final s = await start(tester, server, random: .999);
+      await tester.pump(const Duration(seconds: 51));
+      expect(
+        s.service.lastDelay!,
+        greaterThanOrEqualTo(const Duration(milliseconds: 500)),
+      );
+      expect(
+        s.service.lastDelay!,
+        lessThanOrEqualTo(const Duration(seconds: 1)),
+      );
+    });
+  });
+
   group('R3 client follow-up', () {
     for (final r in [0.0, 0.5, 0.999]) {
       _rt('a clean end of stream: the first retry is full jitter over 0–10 s '
@@ -547,10 +636,7 @@ void main() {
         await tester.pump();
         final expected = Duration(microseconds: (10e6 * r).round());
         expect(s.service.lastDelay, expected);
-        expect(
-          s.service.lastDelay!,
-          lessThan(const Duration(seconds: 10)),
-        );
+        expect(s.service.lastDelay!, lessThan(const Duration(seconds: 10)));
         if (expected > Duration.zero) {
           await tester.pump(expected - const Duration(milliseconds: 1));
           expect(server.streams, 1);
@@ -573,12 +659,15 @@ void main() {
       });
     }
 
-    _rt('a network error keeps the 0.5–1 s first retry', (tester) async {
-      final server = _Server();
+    _rt('a request that fails before the stream opens keeps the 0.5–1 s '
+        'first retry', (tester) async {
+      final server = _Server()..failNextStreams = 1;
       final s = await start(tester, server, random: .5);
-      server.live!.addError(Exception('connection reset'));
-      await tester.pump();
+      expect(server.streams, 1);
       expect(s.service.lastDelay, const Duration(milliseconds: 750));
+      await tester.pump(const Duration(milliseconds: 751));
+      expect(server.streams, 2);
+      expect(s.service.status, RealtimeConnectionStatus.connected);
     });
 
     _rt('503 + Retry-After: 5 waits 5 s plus up to 20 %, then connects', (
@@ -712,7 +801,11 @@ void main() {
       await tester.pump(const Duration(milliseconds: 500)); // inside 1.5 s
       await server.drop();
       await tester.pump(const Duration(seconds: 2));
-      expect(server.readsOf('/offers/mine'), 0, reason: 'dropped before it ran');
+      expect(
+        server.readsOf('/offers/mine'),
+        0,
+        reason: 'dropped before it ran',
+      );
       await tester.pump(const Duration(seconds: 8)); // reconnected (2nd retry)
       await tester.pump(const Duration(seconds: 2));
       expect(server.readsOf('/offers/mine'), 1);
@@ -772,7 +865,11 @@ void main() {
       await tester.pump();
       expect(server.streams, 2);
       await tester.pump(const Duration(milliseconds: 1400)); // 0.75 × 2 s
-      expect(server.readsOf('/offers/mine'), 0, reason: 'not before the jitter');
+      expect(
+        server.readsOf('/offers/mine'),
+        0,
+        reason: 'not before the jitter',
+      );
       await tester.pump(const Duration(milliseconds: 200));
       expect(server.readsOf('/offers/mine'), 1);
     });
