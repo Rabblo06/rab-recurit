@@ -16162,3 +16162,52 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **Not changed:** the verify step; challenge binding to the mobile transport; the 5-minute challenge; Profile → Security's own setup; step-up (H64 open).
 - **SQL:** none.
 - **Tests (CI only: XCTest does not run on Windows):** new `CrewflowTests/TwoFactor/SecondFactorSetupSignInTests.swift`, covering the full flow storing nothing until Done; a wrong first code; wrong step; `CLIENT_UPDATE_REQUIRED`; each malformed confirm (revoked with the token it carried); a verify without a refresh token; Back, logout and `/auth/me` failure each revoking the held session; late confirm and late verify answers after Back; the expired bearer (one refresh, a second logout, nothing stored), a refused refresh, and no refresh when the logout succeeds; the deep link on the codes; the turned-off 200 and a non-literal `"true"`; the 409 `enroll` after an issued code; a 409 that is not `enroll`, and one without a token. Plus the screen model: the first screen follows the requirement; the codes leave before the session is stored; ended and failed-finish states; the turned-off notice and its Back. Focused re-review: `/auth/me` 401, a refresh to a new pair, then 500 stores nothing; a late OLD `/auth/me` that fails after a newer sign-in leaves the newer tokens; an old session's expiry during verify still signs in; verify and confirm carry no bearer with a session stored. `SecondFactorSignInTests`: the old "cancelled and explained" test is replaced by "opens setup, stores nothing" and "unknown requirement fails closed"; `MFA_WRONG_STEP` and `MFA_ALREADY_ENABLED` map to `.ended`; the capability asserts in it, `NetworkingTests` and `TwoFactorSettingsTests` now expect `mfa-verify,mfa-enrol`.
+
+## 2026-12-27 — BUG-015: attendance and payroll rows → organisation are ON DELETE RESTRICT (owner H39 A, option A1 (a): the 16 tables now; P3; branch fix/bug-015-h39; core migration AttendancePayrollOrganisationRestrict1786724520000; SQL as SQL-REVIEW §97 A, PENDING the separate security review)
+
+### Before
+Sixteen attendance and payroll tables referenced `core.organisation(id)` with `ON DELETE CASCADE`: `attendance`,
+`attendance_correction`, `attendance_break`, `attendance_sync_receipt`, `attendance_device_key`, `payroll_record`,
+`payroll_run`, `payroll_run_line`, `payslip`, `payslip_document`, `payroll_calendar`, `payroll_calendar_period`,
+`payroll_adjustment`, `payroll_run_event`, `organisation_payroll_setting`, `payroll_record_holiday_pay`. These hold A11
+6-year records (BUG-009 R2). An organisation delete only failed by accident (privilege walls: `audit_log` and
+`report_export_file`); a later grant or owner change would have erased them silently.
+
+### Actor → action → consequence closed
+Anyone able to delete a `core.organisation` row (a future offboarding job, a maintenance script, an operator as superuser)
+→ deletes an organisation that has attendance or payroll rows → the delete is refused by these foreign keys themselves
+(23503; PostgreSQL 18 reports `restrict_violation` 23001) and every row stays, whatever the grants. The indirect path
+(organisation → shift → seat → attendance) is refused too: second-level cascades are queued after the first-level RI
+checks, so `attendance_organisation_id_fkey` refuses first (proven in the test, with and without a payroll record).
+
+### Mechanism
+- New migration, no existing one edited. Per table, in its own short transaction with `SET LOCAL lock_timeout = '10s'`:
+  the same-named constraint is dropped and re-added `ON DELETE RESTRICT NOT VALID` in one ALTER, committed, then
+  `VALIDATE CONSTRAINT` separately (SHARE UPDATE EXCLUSIVE: writes keep flowing while rows are checked). `transaction =
+  false`, listed in `NON_TRANSACTIONAL_MIGRATIONS` (release-floor spec updated to fifteen). Re-runnable: a table already
+  RESTRICT is not altered, a half-applied NOT VALID key is only validated; a table that does not exist is skipped (C5).
+  Post-check of action, validation and shape, else the run throws and is not recorded. Refuses to run without crewflow
+  authority, before any DDL. down() restores `ON DELETE CASCADE` the same way.
+- No table, column, RLS, FORCE, policy, grant, owner, function or trigger change; the posture goldens hold no core foreign
+  key and are unchanged.
+- Lock timeout as written in §97 (A5): `'10s'`, no retry loop. A swap that cannot get its lock in 10 s fails the
+  migration, which is re-runnable.
+
+### Residual risks (flagged, not decided here)
+- **R1:** as BUG-009 R1, no organisation can be hard-deleted at all with today's grants (42501 before 23503). An
+  offboarding feature needs an owner decision on retention first.
+- **R2:** the three rate tables (owner H39 A1: follow-up) and the other BUG-009 R2 tables (shift, shift_assignment,
+  shift_report, shift_staff_review, stored_file, report_export, report_export_file) still cascade. Not changed here.
+- **R3:** the migration takes ACCESS EXCLUSIVE on each table for the swap only (milliseconds); on a busy table the 10 s
+  lock timeout may fail the run, which is then re-run.
+
+### Tests
+`rab-server/src/__tests__/integration/attendance-payroll-organisation-restrict.integration.spec.ts`: the 16 deployed keys
+are validated RESTRICT with the same names, column and key; per table, with the walls lifted inside a rolled-back
+transaction, the delete fails on that table's constraint (23503 / 23001) and the row stays; under down()'s CASCADE the
+same delete erases a row of every table (the regression); the indirect path, with and without an approved payroll record,
+is refused and every row survives; with the deployed privileges unchanged the delete is still refused; an organisation
+with no such rows still deletes (control); the runtime login with no tenant context reads zero rows of all 16 (RLS
+unchanged); up() on the deployed state sends no ALTER; down()/up() order; an interrupted run resumes with VALIDATE only;
+with C5's nine tables absent the other seven swap; refusal without authority. `release-floor.spec.ts` counts fifteen
+non-transactional migrations.
