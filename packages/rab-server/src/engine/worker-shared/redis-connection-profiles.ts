@@ -28,13 +28,33 @@ import { isProductionRuntime } from '../core-modules/throttler/rate-limit-bypass
  * connect. The restricted ACL user (`crewflow`) does not allow it; ioredis would swallow the NOPERM but fill ACL LOG. It
  * is switched off here instead of widening the user (redis-client-info.spec.ts checks every client construction).
  */
+/** The request-path reconnect backoff's linear step and cap (ms). */
+export const REQUEST_PATH_RETRY_STEP_MS = 200;
+export const REQUEST_PATH_RETRY_CAP_MS = 2_000;
+/** R2 item 5 (owner, accepted 2026-12-25 15:05): the jitter added to every reconnect delay is uniform over [0, this) ms. */
+export const REQUEST_PATH_RETRY_JITTER_MS = 200;
+
+/**
+ * R2 item 5: the request-path reconnect delay. Linear 200 ms -> 2 s as before, plus 0-199 ms of jitter (the ioredis default
+ * style, README "retryStrategy"), so API and Worker instances that lose the same Redis together do not all reconnect in the
+ * same millisecond. Bounded: [200, 2199] ms for every attempt >= 1. `random` is injectable for the bounds tests only.
+ * Never returns null: the request path keeps reconnecting (fail closed is per command, through the command timeout and
+ * the disabled offline queue, not by giving up the connection).
+ */
+export function requestPathRetryDelayMs(times: number, random: () => number = Math.random): number {
+  const attempt = Number.isFinite(times) && times >= 1 ? Math.floor(times) : 1;
+  const r = random();
+  const unit = Number.isFinite(r) && r >= 0 && r < 1 ? r : 0;
+  return Math.min(attempt * REQUEST_PATH_RETRY_STEP_MS, REQUEST_PATH_RETRY_CAP_MS) + Math.floor(unit * REQUEST_PATH_RETRY_JITTER_MS);
+}
+
 export const REQUEST_PATH_CACHE_REDIS_OPTIONS: Readonly<RedisOptions> = Object.freeze({
   enableOfflineQueue: false,
   maxRetriesPerRequest: 1,
   connectTimeout: 500,
   commandTimeout: 150,
   lazyConnect: false,
-  retryStrategy: (times: number) => Math.min(times * 200, 2_000),
+  retryStrategy: (times: number) => requestPathRetryDelayMs(times),
   disableClientInfo: true,
 });
 

@@ -10,6 +10,8 @@ import {
   queueRedisUrl,
   queueRedisUrlOf,
   REQUEST_PATH_CACHE_REDIS_OPTIONS,
+  REQUEST_PATH_RETRY_JITTER_MS,
+  requestPathRetryDelayMs,
   redisUrlProductionProblem,
   redisUrlProductionWarning,
   redisUrlShapeProblem,
@@ -21,9 +23,38 @@ describe('redis-connection-profiles', () => {
   it('request-path profile fails fast: no offline queue, one retry, short timeouts, bounded backoff', () => {
     expect(REQUEST_PATH_CACHE_REDIS_OPTIONS).toMatchObject({ enableOfflineQueue: false, maxRetriesPerRequest: 1, connectTimeout: 500, commandTimeout: 150, disableClientInfo: true });
     const retry = REQUEST_PATH_CACHE_REDIS_OPTIONS.retryStrategy!;
-    expect(retry(1)).toBe(200);
-    expect(retry(1_000)).toBe(2_000);
+    // R2 item 5: linear 200 ms -> 2 s plus 0-199 ms jitter.
+    for (let i = 0; i < 200; i++) {
+      const first = retry(1) as number;
+      expect(first).toBeGreaterThanOrEqual(200);
+      expect(first).toBeLessThan(400);
+      const capped = retry(1_000) as number;
+      expect(capped).toBeGreaterThanOrEqual(2_000);
+      expect(capped).toBeLessThan(2_200);
+    }
     expect(Object.isFrozen(REQUEST_PATH_CACHE_REDIS_OPTIONS)).toBe(true);
+  });
+
+  it('R2 item 5: the request-path reconnect delay is linear 200 ms -> 2 s plus [0, 200) ms jitter, never null', () => {
+    expect(REQUEST_PATH_RETRY_JITTER_MS).toBe(200);
+    // the jitter bounds (random 0, 0.5 and just under 1)
+    expect(requestPathRetryDelayMs(1, () => 0)).toBe(200);
+    expect(requestPathRetryDelayMs(1, () => 0.5)).toBe(300);
+    expect(requestPathRetryDelayMs(1, () => 0.999999)).toBe(399);
+    expect(requestPathRetryDelayMs(5, () => 0)).toBe(1_000);
+    expect(requestPathRetryDelayMs(10, () => 0)).toBe(2_000);
+    expect(requestPathRetryDelayMs(10, () => 0.999999)).toBe(2_199);
+    expect(requestPathRetryDelayMs(1_000_000, () => 0.999999)).toBe(2_199);
+    // A bad random source or a bad attempt count never widens the bounds.
+    for (const r of [NaN, -1, 1, 2, Infinity]) expect(requestPathRetryDelayMs(1, () => r)).toBe(200);
+    for (const t of [0, -3, NaN, Infinity]) expect(requestPathRetryDelayMs(t, () => 0)).toBe(200);
+    // Spread: 1,000 draws for the same attempt are not all equal (two instances dropped together don't retry together).
+    const draws = new Set(Array.from({ length: 1_000 }, () => requestPathRetryDelayMs(3)));
+    expect(draws.size).toBeGreaterThan(50);
+    for (const d of draws) {
+      expect(d).toBeGreaterThanOrEqual(600);
+      expect(d).toBeLessThan(800);
+    }
   });
 
   it('queue / subscriber profile waits: maxRetriesPerRequest null (BullMQ Workers), ready check, offline queue on', () => {

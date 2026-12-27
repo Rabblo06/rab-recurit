@@ -16183,3 +16183,11 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **The cache is never an access control.** The server authorises every request (guard → service → org-scoped query → RLS) and stays the source of truth.
 - **SQL:** none. **Server:** no change.
 - **Tests:** `cache-policy.spec.tsx` (also: unclassified keys fail closed; key-factory keys swept; widened sensitive-segment sweep), `normalized-cache.spec.tsx`, `focus-marking.spec.tsx`, `features/venues/CreateVenueDrawer.spec.tsx` (edit updates every cached list without a refetch), `RoleEditor.spec.tsx` (a cached definition with a since-removed permission is never shown, editable or saved), `PayrollRunsView.spec.tsx` (a cached payroll.approve never shows Finalise), `AiAgentsU6.spec.tsx` (the agent role saves from the fresh flags), `ShiftApprovalDrawer.spec.tsx` (a cached pay rate never shows beside Approve).
+
+## 2026-12-27 — R2 item 5: jitter on the request-path Redis reconnect delay (owner, auto-decided 12-25 14:54, accepted 15:05; branch fix/redis-retry-jitter; server only, no SQL)
+- **What changes:** `REQUEST_PATH_CACHE_REDIS_OPTIONS.retryStrategy` (`redis-connection-profiles.ts`), and so every request-path client and the realtime subscribers duplicated from it, waits linear 200 ms → 2 s **plus 0–199 ms of jitter** before reconnecting, instead of exactly 200 ms × attempt. Bounded to [200, 2199] ms, never null (the client keeps reconnecting).
+- **Threats considered:**
+  - *Reconnect storm against Redis after a shared outage (availability):* reduced. Instances that lose the same Redis no longer reconnect in the same millisecond.
+  - *Fail closed during the outage:* unchanged. Commands still fail fast (150 ms command timeout, no offline queue, one retry), and every cache falls back to PostgreSQL (`request-path-redis-down.spec.ts`). The realtime gateway still answers 503 + `Retry-After` while the link is down (R1, #462). The jitter only shifts when the connection is re-tried, by at most 199 ms.
+  - *Another person's data, auth, money:* not affected. No key, value, ACL or command changes.
+- **Tests:** `redis-connection-profiles.spec.ts`: the jitter bounds (random 0, 0.5 and just under 1), the cap, bad random or attempt inputs never widening the bounds, and a spread check over 1,000 draws.
