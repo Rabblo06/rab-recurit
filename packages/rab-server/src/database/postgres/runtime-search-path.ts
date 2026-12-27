@@ -18,7 +18,7 @@
  */
 export type RuntimeSearchPathMode = 'pinned' | 'server-default';
 
-/** Option P (lead recommendation, pending the owner's decision). Switching to option N is this one line. */
+/** Option P (owner decision H109, 27 Dec 22:40; SQL-REVIEW §122). Switching to option N is this one line. */
 export const RUNTIME_SEARCH_PATH_MODE: RuntimeSearchPathMode = 'pinned';
 
 /**
