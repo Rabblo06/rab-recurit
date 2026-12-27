@@ -134,8 +134,9 @@ describe('mfa:break-glass-reset is server-shell only (H119)', () => {
       expect(referencing.filter((name) => !['command/mfa-break-glass-reset.command.ts', 'engine/core-modules/email/templates.ts', 'engine/core-modules/auth/services/mfa-security-notice.service.ts'].includes(name))).toEqual([]);
     });
 
-    it('a lookup that bypasses module exports (ModuleRef `strict: false`) appears in no production file but this command', () => {
-      expect(names(/strict:\s*false/)).toEqual(['command/mfa-break-glass-reset.command.ts']);
+    it('a lookup that bypasses module exports (ModuleRef `strict: false`) appears in no rab-server production file but this command', () => {
+      // The Worker has its own module graph without AuthModule; the class-name allow-list above already covers its files.
+      expect(names(/strict:\s*false/).filter((name) => !name.startsWith('../'))).toEqual(['command/mfa-break-glass-reset.command.ts']);
     });
   });
 });
