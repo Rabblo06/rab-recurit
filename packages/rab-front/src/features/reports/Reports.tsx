@@ -4,6 +4,7 @@ import { REPORT_EXPORT_FILE_RETENTION_HOURS, REPORT_KEYS, REPORT_LABELS, ReportK
 import type { ReportExportErrorType, ReportExportSummary, ReportKeyType } from '@rab/shared';
 import PageHeader from '../../shared/components/PageHeader';
 import { capabilitiesQuery } from '../../shared/queries/navQueries';
+import { freshAnswer } from '../../shared/lib/query/fresh-answer';
 import { fetchAllPages } from '../../shared/table-toolbar/pagination';
 import { api } from '../../shared/api';
 import { getApiErrorMessage } from '../../shared/lib/apiError';
@@ -61,9 +62,9 @@ function statusText(e: ReportExportSummary): string {
  */
 export default function Reports() {
   const queryClient = useQueryClient();
-  const capabilities = useQuery(capabilitiesQuery);
-  const canExport = capabilities.data?.['report.export'] === true;
-  const canSeePay = capabilities.data?.['payroll.view'] === true;
+  const capabilities = freshAnswer(useQuery(capabilitiesQuery)); // §4.4: never a cached permission answer
+  const canExport = capabilities?.['report.export'] === true;
+  const canSeePay = capabilities?.['payroll.view'] === true;
   const keys = REPORT_KEYS.filter((k) => !reportIsPayOnly(k) || canSeePay);
 
   const [reportKey, setReportKey] = useState<ReportKeyType>(ReportKey.HOURS_AND_PAY_BY_VENUE);
