@@ -27,6 +27,7 @@ import { randomUUID } from 'node:crypto';
 import request from 'supertest';
 
 import { AppModule } from '../../app.module';
+import { AccessTokenService } from '../../engine/core-modules/auth/token/services/access-token.service';
 import { EnvironmentService } from '../../engine/core-modules/environment/environment.service';
 import { ThrottlerRedisClientProvider } from '../../engine/core-modules/throttler/throttler-redis-client.provider';
 import { buildTrustProxyPredicate } from '../../engine/utils/trusted-proxy.util';
@@ -40,10 +41,12 @@ const describeIfDb = RUN ? describe : describe.skip;
 describeIfDb('rate limiting (integration)', () => {
   let app: INestApplication;
   let redis: ThrottlerRedisClientProvider;
+  let accessTokens: AccessTokenService;
 
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
     redis = moduleRef.get(ThrottlerRedisClientProvider);
+    accessTokens = moduleRef.get(AccessTokenService);
     // Buckets left by an earlier suite in the same minute (e.g. attendance's throttle test) would make the first
     // login attempts below already count against this IP.
     await clearThrottleState(redis);
@@ -127,6 +130,31 @@ describeIfDb('rate limiting (integration)', () => {
     expect(Number.isInteger(retryAfter)).toBe(true);
     expect(retryAfter).toBeGreaterThan(0);
     expect(retryAfter).toBeLessThanOrEqual(60);
+  });
+
+  it('B1 venue Wi-Fi: behind ONE address each verified user has their own 120/min per route; no-token and forged-token requests share the address counter', async () => {
+    // Phones on one venue Wi-Fi share one public address. A verified Bearer access token (signature only, checked in
+    // memory) counts per address + user; the session behind it need not exist (these get 401 from JwtAuthGuard, which
+    // still runs after the throttler and still refuses them). Anything without a verifiable token counts per address.
+    const clientIp = `203.0.113.${10 + Math.floor(Math.random() * 200)}`;
+    const bearer = () => accessTokens.sign({ sub: randomUUID(), org: randomUUID(), roles: ['staff'], sid: randomUUID() });
+    const userA = bearer();
+    const userB = bearer();
+    const hit = (token?: string) => {
+      const req = request(app.getHttpServer()).get('/rest/v1/offers/mine').set('CF-Connecting-IP', clientIp);
+      return token ? req.set('Authorization', `Bearer ${token}`) : req;
+    };
+
+    for (let i = 0; i < 120; i++) expect((await hit(userA)).status).not.toBe(429);
+    expect((await hit(userA)).status).toBe(429); // user A's own 121st: the limit per counter is unchanged
+    expect((await hit(userB)).status).not.toBe(429); // the next person on the same Wi-Fi is unaffected
+    expect((await hit()).status).toBe(401); // the address's own counter was not used by user A
+
+    // Abuse case: forged tokens (a new made-up sub each time) never buy new counters; they fill the address's one.
+    const forged = () => `eyJhbGciOiJIUzI1NiJ9.${Buffer.from(JSON.stringify({ sub: randomUUID() })).toString('base64url')}.forged`;
+    for (let i = 0; i < 119; i++) expect((await hit(forged())).status).toBe(401);
+    expect((await hit(forged())).status).toBe(429);
+    expect((await hit()).status).toBe(429);
   });
 
   it('does not throttle a normal authenticated GET route at the same volume', async () => {

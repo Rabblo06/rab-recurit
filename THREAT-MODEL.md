@@ -16246,3 +16246,37 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   has no "Turn off" and says why; the warning before any request; `signedOut: true` → `clearSessionAndRedirect` once, no
   status re-read, no success toast; a 204 keeps the session; a stale page's policy refusal is shown in the dialog and
   never signs out; a wrong code never signs out).
+
+## 2026-12-27 — Venue Wi-Fi: the global throttle counts a verified phone token per address + user (B1, Phase B; DRAFT, owner hard stop)
+
+- **Surface:** `packages/rab-server/src/engine/core-modules/throttler/throttle-tracker.ts` (new), `throttler-options.factory.ts`
+  (`getTracker`), `throttler.module.ts` (imports `AuthModule` for `AccessTokenService.verify`, read-only). The limit itself is
+  unchanged: 120 per 60 s per counter per route (`throttler-options.factory.ts`). Only which counter a request lands in changes.
+- **Why:** every phone on one venue Wi-Fi shares one public address. Today they share one 120/min per route, so about 60
+  phones polling `/offers/mine` every 30 s get 429s (docs/plans/PHASE-C1-EXECUTION-PLAN.md:11; Track R, docs/conversation.md).
+- **Rule:** a request whose `Authorization: Bearer` access token verifies in memory (HS256 signature against the keyring,
+  algorithm, issuer, audience, expiry; no database read) counts as `<address>|u:<sub>`. Everything else counts as `<address>`,
+  exactly as before: no header, a non-Bearer scheme, a forged/expired/unsigned/over-long (> 4096 chars) token, a token whose
+  `sub` is not an id, a web session value sent as Bearer, and any request carrying a web session cookie (either name).
+- **Actor → action → consequence considered:**
+  - *An attacker with no valid token floods one route from one address:* unchanged, 120/min per address, because every
+    made-up token collapses to the address counter (it cannot buy a fresh counter per request). Integration test: 119 forged
+    tokens with random `sub` plus one bare request fill the address's 120; the next forged and bare requests get 429.
+  - *One signed-in user floods from one address:* unchanged, 120/min (the address and the user are both in the key).
+  - *One stolen token used from many addresses:* unchanged, one counter per address, as before.
+  - *Several real accounts behind one address:* each now has its own 120/min per route (the intended change). Each needs a
+    genuine access token, so each needs a real sign-in, which keeps its own per-email / per-address limits (unauthenticated,
+    still per address). This is the loosening the owner decides (Q1).
+  - *A revoked session's still-unexpired token:* gets its own counter, then JwtAuthGuard refuses it (401) exactly as before;
+    the throttler never authenticates or authorises anything.
+  - *Credential routes (login, refresh, forgot/reset password, invite redemption, MFA challenge):* carry no access token, so
+    they stay per address with their own tighter per-route numbers; the Redis-outage rule (CF-17) is unchanged.
+- **SECURITY TRADE-OFF (owner decision Q1, not yet approved):** convenience = phones on a shared Wi-Fi stop sharing one
+  budget; cost = N real signed-in accounts behind one address get N × 120/min per route instead of 120 together. Not
+  chosen: keying by an unverified token (lets a client mint counters) and dropping the address from the key (lets one user
+  spread one budget over many addresses unchanged, but loses the per-address bound for a single user). Alternative offered:
+  an additional per-address ceiling for signed-in traffic (Q1 b).
+- **Tests:** `throttle-tracker.spec.ts` (real AccessTokenService: verified → per user; other key, random strings, `alg: none`,
+  expired, over-long, web-session-as-Bearer, odd `sub` → per address; session cookie → per address; unrelated cookie keeps
+  the per-user counter; limit still 120/60 s); `rate-limiting.integration.spec.ts` (two users behind one address, forged
+  tokens fill the address counter).
