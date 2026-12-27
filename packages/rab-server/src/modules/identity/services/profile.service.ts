@@ -4,6 +4,7 @@ import { EntityManager } from 'typeorm';
 
 import { ManagerProfile } from '../../manager/entities/manager-profile.entity';
 import { AuditAction, AuditService } from '../../../engine/core-modules/audit/audit.service';
+import { cancelOpenEmailChangesTx } from '../../../engine/core-modules/auth/services/email-change-security-reset';
 import { RefreshTokenService } from '../../../engine/core-modules/auth/token/services/refresh-token.service';
 import { CoreEntityCacheService } from '../../../engine/core-modules/entity-cache/core-entity-cache.service';
 import { FileAccessRegistry } from '../../../engine/core-modules/storage/file-access.registry';
@@ -337,7 +338,8 @@ export class ProfileService implements OnModuleInit {
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
       const revokedCount = await this.liveSessionsQuery(manager, ctx.userId).getCount();
       await this.refreshTokenService.revokeAllForUser(manager, ctx.userId, 'revoked_by_user');
-      await this.auditService.record(manager, ctx, AuditAction.SESSION_REVOKED, { metadata: { bulk: 'all_sessions', revokedCount } });
+      const emailChangeCancelled = await cancelOpenEmailChangesTx(manager, ctx.userId); // owner H124 A1
+      await this.auditService.record(manager, ctx, AuditAction.SESSION_REVOKED, { metadata: { bulk: 'all_sessions', revokedCount, emailChangeCancelled } });
       return { revokedCount };
     });
   }

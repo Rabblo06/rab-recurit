@@ -16424,7 +16424,8 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
     that is not active, `account_not_active`). Old → new text is in the PR body (owner-visible email text). Regression:
     `templates.spec.ts` (no "change your password", exact text). *Still open, SQL to the owner first (plan-docs
     tw-be-SQL-DRAFT.md "TW-12 addendum 3"):* cancel the user's open requests in the same transaction as a password change,
-    a password reset and "sign out everywhere", plus an optional `DELETE /profile/email`. Not built.
+    a password reset and "sign out everywhere", plus an optional `DELETE /profile/email`. **Now built (A1, owner H124,
+    below); A2 after 2 January.**
   - L2: regression tests for the fail-closed path (Redis `eval` / `set` / `pttl` failing → 503 for request AND resend, no
     request row, no outbox row, the open link unchanged) and for the per-RECIPIENT budget (two users share one recipient's
     5 a day; the 6th is 429 though that user's own budget is not spent).
@@ -16451,3 +16452,45 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   review, which found every runtime statement and the ALTER / COMMENT byte-for-byte §121. The migration's read-only
   post-condition catalog SELECT is not written in §121; it goes to the owner as written. The #557 review fixes add no
   SQL (the audit rows use the existing `AuditService.record` insert).
+- **Owner answers, 27 Dec 22:40 (OWNER-DECISION-2026-12-27-2240.md), built in this PR:**
+  - **H120 yes:** the migration's read-only post-condition catalog SELECT (SQL-REVIEW §125) is approved as written; unchanged.
+  - **H107 yes:** the owner-visible email texts (verification, "requested" and "changed" notices, PR body) are approved; unchanged.
+  - **H123 (correction), like Twenty:** changing your own email needs no two-factor. The one exception: while the
+    organisation's "Require two-factor" switch is on and the member is not enrolled, refuse until they enrol. Built as
+    `LoginSecondFactorPolicyService.requirementFor(...) === 'enroll'` (the one place that answers that; the switch itself
+    is #512, OR-ed into the same answer), checked at request (after the allow checks, before the code check), at resend
+    (before any send) and **at confirm** (a link opened before the switch went on must not complete: fail closed). All
+    three answer 403 `STEP_UP_MFA_ENROLMENT_REQUIRED` with `reason: 'ORGANISATION_REQUIRES_TWO_FACTOR'`; request / resend
+    say "Your organisation requires two-factor authentication. Set it up in your security settings before you change your
+    email." and confirm says "Your organisation requires two-factor authentication. Set it up in Settings → Security, then
+    request the email change again." (no address, token or internal detail). `GET /profile` shows
+    `emailChangeBlockedReason: 'TWO_FACTOR_ENROLMENT_REQUIRED'`. Request / resend refusals are audited
+    (`user.email_change_refused {reason: 'STEP_UP_MFA_ENROLMENT_REQUIRED:ORGANISATION_REQUIRES_TWO_FACTOR'}`).
+    - Confirm is pre-auth, so the policy is asked about the account alone (its user and organisation, no roles, not a
+      platform admin, the web target): the organisation switch covers every member whatever their roles, so the owner's
+      rule is fully checked there; the role-based AUTH_MFA_ENFORCE_* env classes (all off, retiring) are checked at request
+      and resend, where the session's roles are known. The policy read runs before the confirm transaction (its own
+      existing tenant-context read; no new SQL) and is enforced inside it only after the request is locked and known to be
+      open, so a used or expired link still answers the ordinary 400 (no oracle), and the 403 rolls the transaction back
+      with nothing written. A policy read error propagates (no change). *Residual:* a switch turned on in the
+      milliseconds between that read and the transaction is not seen by that one confirm.
+    - I5 above still holds: the enrolment gate's allow-list must not contain `/profile/email*`.
+  - **H124 A1 (SQL-REVIEW §127, built exactly as written):** a forced password change (`AuthService.setPassword`), a
+    completed password reset (`AuthService.resetPassword`, inside the transaction bound to the token's organisation), an
+    administrator password reset (`AccountLifecycleService.adminResetPassword`) and "sign out everywhere"
+    (`ProfileService.revokeAllSessions`) run `UPDATE core.email_change_request SET cancelled_at = now(), cancel_reason =
+    'security_reset' WHERE user_id = $1 AND confirmed_at IS NULL AND cancelled_at IS NULL` in the SAME transaction, after
+    the sessions are revoked, and record `metadata.emailChangeCancelled: <count>` on their existing audit row
+    (`password.changed`, `password.reset_completed`, `password.admin_reset`, `auth.session_revoked`). Closes #557 L1: the
+    real owner's natural reaction now stops an attacker's open change. The statement lives in one engine file,
+    `email-change-security-reset.ts`, added to `tools/check-protected-table-writes.cjs` as the only other reviewed writer
+    of that table (engine/ cannot import EmailChangeService). Not covered, and not added without the owner: a platform
+    administrator's "sign out everywhere" for another user (`AdminUsersService`) and A2 (`DELETE /profile/email`, after 2 January).
+  - **Abuse cases added.** `own-email-change.integration.spec.ts`: enrolment required → request, resend and confirm 403
+    with nothing written (same email and security version, the same single open request, the session still works, no
+    confirm audit, no "changed" mail); a link that is not open is still 400; enrolled → the same link completes; a used link
+    stays 400. H124 A1: request → reset completion / sign out everywhere / set-password / administrator reset → `confirm`
+    is 400, the email is unchanged, `cancel_reason = 'security_reset'`, the audit says `emailChangeCancelled: 1`. Unit:
+    `email-change-confirm-enrolment.spec.ts` (confirm refuses with the exact message, writes nothing, fail closed on a
+    policy error, the policy subject), `email-change-security-reset.spec.ts` (the statement byte-for-byte §127, the four
+    writers call it with their own transaction between the revoke and the audit).

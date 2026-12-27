@@ -9,6 +9,7 @@ import { EmailOutboxService } from '../../email/email-outbox.service';
 import { EmailQueueService } from '../../email/email-queue.service';
 import { renderAccountActivationEmail, renderAccountSuspendedEmail, renderPasswordResetEmail } from '../../email/templates';
 import { AuthContext } from '../../tenant/auth-context.interface';
+import { cancelOpenEmailChangesTx } from './email-change-security-reset';
 import { AccountInviteService } from './account-invite.service';
 import { PasswordResetTokenService } from '../token/services/password-reset-token.service';
 import { RefreshTokenService } from '../token/services/refresh-token.service';
@@ -177,6 +178,7 @@ export class AccountLifecycleService {
     await manager.update(User, params.targetUserId, { mustResetPassword: true });
     await this.securityVersion.bumpUser(manager, params.targetUserId);
     await this.refreshTokenService.revokeAllForUser(manager, params.targetUserId, 'admin_password_reset');
+    const emailChangeCancelled = await cancelOpenEmailChangesTx(manager, params.targetUserId); // owner H124 A1
 
     const { token, id: tokenId } = await this.passwordResetTokenService.issue(manager, {
       organisationId: ctx.organisationId!,
@@ -198,7 +200,7 @@ export class AccountLifecycleService {
     });
     this.schedulePublish(manager, outboxRow);
 
-    await this.auditService.record(manager, ctx, AuditAction.ADMIN_PASSWORD_RESET, { targetUserId: params.targetUserId });
+    await this.auditService.record(manager, ctx, AuditAction.ADMIN_PASSWORD_RESET, { targetUserId: params.targetUserId, metadata: { emailChangeCancelled } });
   }
 
   /**

@@ -13,6 +13,7 @@ import {
 } from '../../../database/typeorm/core/own-email-change-sql';
 import { AuditAction, AuditService } from '../../../engine/core-modules/audit/audit.service';
 import { AuthCacheRedisClientProvider } from '../../../engine/core-modules/auth/services/auth-cache-redis-client.provider';
+import { LoginSecondFactorPolicyService } from '../../../engine/core-modules/auth/services/login-second-factor-policy.service';
 import { StepUpReauthService } from '../../../engine/core-modules/auth/services/step-up-reauth.service';
 import { EmailOutboxService } from '../../../engine/core-modules/email/email-outbox.service';
 import { EmailQueueService } from '../../../engine/core-modules/email/email-queue.service';
@@ -31,7 +32,7 @@ export const OWN_EMAIL_CHANGE_RESEND_COOLDOWN_MS = 60_000;
 /** Twenty verification-email-sending-throttle: 5 a day per user and 5 a day per recipient address. */
 export const OWN_EMAIL_CHANGE_DAILY_LIMIT = Object.freeze({ capacity: 5, windowMs: 24 * 60 * 60 * 1000 });
 
-export type EmailChangeBlockedReason = 'ORGANISATION_SETTING' | 'IMPERSONATING' | 'MULTIPLE_WORKSPACES' | 'PLATFORM_ADMIN';
+export type EmailChangeBlockedReason = 'ORGANISATION_SETTING' | 'IMPERSONATING' | 'MULTIPLE_WORKSPACES' | 'PLATFORM_ADMIN' | 'TWO_FACTOR_ENROLMENT_REQUIRED';
 
 export interface OwnEmailChangeState {
   canChangeEmail: boolean;
@@ -49,6 +50,10 @@ const EMAIL_ALREADY_IN_USE = () => new ConflictException({ code: EMAIL_ALREADY_I
 /** Everything else the owner has not opened up keeps the generic answer (today: "the same as now"; owner H103). */
 const EMAIL_UNAVAILABLE = () => new ConflictException({ code: EMAIL_UNAVAILABLE_CODE, message: 'You can’t use that email address.' });
 const MULTIPLE_WORKSPACES_MESSAGE = 'Email can only be updated when you belong to a single workspace.';
+/** Owner H123 (27 Dec 22:40): the same status and code as the other "set up two-factor first" refusals (StepUpReauthService). */
+export const OWN_EMAIL_ENROLMENT_REQUIRED_CODE = 'STEP_UP_MFA_ENROLMENT_REQUIRED';
+const ENROLMENT_REQUIRED_REASON = 'ORGANISATION_REQUIRES_TWO_FACTOR';
+const ENROLMENT_REQUIRED_MESSAGE = 'Your organisation requires two-factor authentication. Set it up in your security settings before you change your email.';
 /** The same length limit as RequestOwnEmailChangeDto (RFC 5321 path limit). */
 const NEW_EMAIL_MAX_LENGTH = 254;
 /** Whitespace (incl. CR/LF) and C0/DEL control characters: never part of an address this service sends to. */
@@ -87,6 +92,11 @@ export function assertOwnEmailChangeAddress(raw: unknown): string {
  *  - a platform administrator's email is not changed this way (EmailChangeService.confirm refuses it too; owner Q1);
  *  - a fresh current code when the caller has two-factor on; no code and no password when it is off
  *    (`assertStepUpAuthenticationIfEnabledOrThrow` semantics);
+ *  - owner H123 (27 Dec 22:40): no two-factor is needed to change your own email, except while an enrolment is
+ *    required for this account and it has no factor yet (the organisation's "Require two-factor" switch, or an
+ *    AUTH_MFA_ENFORCE_* class: `LoginSecondFactorPolicyService.requirementFor` answers `enroll`). Then the request, a
+ *    resend and the confirm link are refused (403 STEP_UP_MFA_ENROLMENT_REQUIRED) until they enrol; GET /profile
+ *    reports `TWO_FACTOR_ENROLMENT_REQUIRED`. This closes the gap where a session older than the switch had no code;
  *  - the new address must differ (409 `EMAIL_UNAVAILABLE`) and not be used by another account, here or in another
  *    organisation (409 `EMAIL_ALREADY_IN_USE`, "This email is already in use.", owner H118 like Twenty);
  *  - a 1-hour link goes to the new address and a notice to the old one; nothing changes until the link is used
@@ -111,6 +121,7 @@ export class OwnEmailChangeService {
     private readonly env: EnvironmentService,
     private readonly redis: AuthCacheRedisClientProvider,
     private readonly emailChange: EmailChangeService,
+    private readonly secondFactor: LoginSecondFactorPolicyService,
   ) {}
 
   /** For GET /profile: whether the caller may change their email now, and their own open request (never anyone else's). */
@@ -121,9 +132,10 @@ export class OwnEmailChangeService {
       pending: await this.pendingTx(manager, ctx.userId),
     }));
     const resendAvailableAt = pending ? await this.resendAvailableAt(ctx.userId) : null;
+    const reason = blocked ?? ((await this.enrolmentRequired(ctx)) ? 'TWO_FACTOR_ENROLMENT_REQUIRED' : null);
     return {
-      canChangeEmail: blocked === null,
-      emailChangeBlockedReason: blocked,
+      canChangeEmail: reason === null,
+      emailChangeBlockedReason: reason,
       pendingEmailChange: pending && resendAvailableAt ? { email: pending.new_email, resendAvailableAt, expiresAt: new Date(pending.expires_at).toISOString() } : null,
     };
   }
@@ -137,6 +149,8 @@ export class OwnEmailChangeService {
   private async requestChecked(ctx: AuthContext, newEmail: string, code: string | undefined): Promise<{ pendingEmail: string; resendAvailableAt: string; expiresAt: string }> {
     // Eligibility first (nothing about the new address is looked at, and no code is spent, for a caller who may not).
     await this.tenantContext.runInTenantContext(ctx, async (manager) => this.assertAllowedTx(manager, ctx));
+    // Owner H123: an account that must enrol and has not is refused before any code is asked for.
+    await this.assertEnrolledIfRequired(ctx);
     // Twenty assertStepUpAuthenticationIfEnabledOrThrow: a fresh current code only when two-factor is on.
     await this.stepUp.assertCurrentCodeIfEnabled(ctx, code, { requiredMessage: 'Enter your two-factor authentication code to change your email.' });
     await this.admitSend(ctx.userId, newEmail);
@@ -194,6 +208,7 @@ export class OwnEmailChangeService {
       return this.pendingTx(manager, ctx.userId);
     });
     if (!pending) throw new NotFoundException({ code: 'EMAIL_CHANGE_NOT_PENDING', message: 'There is no email change waiting to be confirmed.' });
+    await this.assertEnrolledIfRequired(ctx); // owner H123: a new link is a new chance to change the address
     await this.admitSend(ctx.userId, pending.new_email);
 
     const token = randomBytes(32).toString('hex');
@@ -245,6 +260,30 @@ export class OwnEmailChangeService {
   }
 
   // ── rules ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+  /**
+   * Owner H123: true when this account must enrol a second factor and has none (the policy answers `enroll`). The policy
+   * reads the account's own facts in its own tenant transaction (no new SQL); a database error propagates (fail closed).
+   * The web target is used when the session has none, so the mobile-workforce exemption can never be claimed by omission.
+   */
+  private async enrolmentRequired(ctx: AuthContext): Promise<boolean> {
+    if (!ctx.organisationId) return false; // blocked earlier (ORGANISATION_SETTING)
+    const requirement = await this.secondFactor.requirementFor({
+      userId: ctx.userId,
+      organisationId: ctx.organisationId,
+      workspaceId: ctx.workspaceId,
+      roles: ctx.security?.roles ?? [],
+      isPlatformAdmin: ctx.security?.isPlatformAdmin ?? false,
+      applicationTarget: ctx.applicationTarget ?? 'manager_web',
+    });
+    return requirement === 'enroll';
+  }
+
+  private async assertEnrolledIfRequired(ctx: AuthContext): Promise<void> {
+    if (await this.enrolmentRequired(ctx)) {
+      throw new ForbiddenException({ code: OWN_EMAIL_ENROLMENT_REQUIRED_CODE, reason: ENROLMENT_REQUIRED_REASON, message: ENROLMENT_REQUIRED_MESSAGE });
+    }
+  }
 
   private refuseImpersonation(ctx: AuthContext): void {
     if (ctx.inspectedBy) throw new ForbiddenException({ code: 'IMPERSONATION_NOT_ALLOWED', message: 'You can’t change the email while viewing another account.' });
@@ -378,7 +417,8 @@ function refusalReasonOf(error: unknown): string | null {
   if (status !== HttpStatus.FORBIDDEN && status !== HttpStatus.CONFLICT && status !== HttpStatus.TOO_MANY_REQUESTS) return null;
   const body = error.getResponse() as { code?: unknown; reason?: unknown } | string;
   const code = typeof body === 'object' && typeof body?.code === 'string' ? body.code : String(status);
-  if (code.startsWith('STEP_UP_') || code === 'IMPERSONATION_NOT_ALLOWED') return null;
   const detail = typeof body === 'object' && typeof body?.reason === 'string' ? body.reason : null;
+  // Step-up refusals are audited by StepUpReauthService, except this service's own H123 enrolment refusal (it carries a reason).
+  if ((code.startsWith('STEP_UP_') && detail !== ENROLMENT_REQUIRED_REASON) || code === 'IMPERSONATION_NOT_ALLOWED') return null;
   return detail ? `${code}:${detail}` : code;
 }

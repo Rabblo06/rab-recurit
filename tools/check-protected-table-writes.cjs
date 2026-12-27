@@ -64,6 +64,9 @@ const ALLOWED = Object.freeze({
   // Single owning services.
   'packages/rab-server/src/engine/core-modules/auth/services/user-auth-identity.service.ts': ['user_auth_identity'],
   'packages/rab-server/src/modules/identity/services/email-change.service.ts': ['email_change_request'],
+  // Owner H124 A1 (SQL-REVIEW §127): the one cancel run in the same transaction as a password change / reset / sign-out
+  // everywhere. In engine/ because AuthService and AccountLifecycleService (engine) call it; engine never imports modules.
+  'packages/rab-server/src/engine/core-modules/auth/services/email-change-security-reset.ts': ['email_change_request'],
   'packages/rab-server/src/modules/membership/services/member-invitation.service.ts': ['member_invitation'],
 });
 

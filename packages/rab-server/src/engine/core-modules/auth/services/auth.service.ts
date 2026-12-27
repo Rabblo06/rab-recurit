@@ -14,6 +14,7 @@ import { AuthContext } from '../../tenant/auth-context.interface';
 import { TenantContextService } from '../../tenant/tenant-context.service';
 import { WorkspaceResolverService } from '../../tenant/workspace-resolver.service';
 import { PlatformAdminService } from '../../platform-admin/platform-admin.service';
+import { cancelOpenEmailChangesTx } from './email-change-security-reset';
 import { AccountInviteService } from './account-invite.service';
 import { OrganisationAuthProvidersService } from './organisation-auth-providers.service';
 import { SecurityVersionService } from './security-version.service';
@@ -967,7 +968,8 @@ export class AuthService {
       await manager.update(User, user.id, { passwordHash, mustResetPassword: false });
       await this.securityVersion.bumpUser(manager, user.id);
       await this.refreshTokenService.revokeAllForUser(manager, user.id, 'password_changed');
-      await this.auditService.record(manager, ctx, AuditAction.PASSWORD_CHANGED, { targetUserId: user.id });
+      const emailChangeCancelled = await cancelOpenEmailChangesTx(manager, user.id); // owner H124 A1
+      await this.auditService.record(manager, ctx, AuditAction.PASSWORD_CHANGED, { targetUserId: user.id, metadata: { emailChangeCancelled } });
       await this.sendPasswordUpdatedEmail(manager, ctx.organisationId!, user.id, user.email, user.firstName);
     });
   }
@@ -1146,7 +1148,9 @@ export class AuthService {
       await manager.update(User, user.id, { passwordHash, mustResetPassword: false });
       await this.securityVersion.bumpUser(manager, user.id);
       await this.refreshTokenService.revokeAllForUser(manager, user.id, 'password_reset');
-      await this.auditService.record(manager, ctx, AuditAction.PASSWORD_RESET_COMPLETED, { targetUserId: user.id });
+      // Owner H124 A1: inside the transaction bound to the token's organisation (runInTenantContext above).
+      const emailChangeCancelled = await cancelOpenEmailChangesTx(manager, user.id);
+      await this.auditService.record(manager, ctx, AuditAction.PASSWORD_RESET_COMPLETED, { targetUserId: user.id, metadata: { emailChangeCancelled } });
 
       // INITIAL_SETUP is the very first password this account has ever
       // had — nothing has "changed" from the owner's point of view, so this

@@ -1,9 +1,10 @@
 import { EmailOutboxJobType, UserStatus } from '@rab/shared';
-import { BadRequestException, ConflictException, Inject, Injectable } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import { DataSource, EntityManager } from 'typeorm';
 
 import { AuditAction, AuditService } from '../../../engine/core-modules/audit/audit.service';
+import { LoginSecondFactorPolicyService } from '../../../engine/core-modules/auth/services/login-second-factor-policy.service';
 import { SecurityVersionService } from '../../../engine/core-modules/auth/services/security-version.service';
 import { RefreshTokenService } from '../../../engine/core-modules/auth/token/services/refresh-token.service';
 import { EmailOutboxService } from '../../../engine/core-modules/email/email-outbox.service';
@@ -15,6 +16,16 @@ import { TenantContextService } from '../../../engine/core-modules/tenant/tenant
 import { EMAIL_UNAVAILABLE_CODE, EMAIL_UNAVAILABLE_MESSAGE, isEmailUnavailableViolation } from '../../../engine/filters/email-unavailable';
 
 const INVALID_LINK = 'This confirmation link is invalid or has expired.';
+/**
+ * Owner H123 (27 Dec 22:40): while the organisation's "Require two-factor" switch is on and the member has not enrolled,
+ * the change is refused until they enrol, at confirm too (a link opened before the switch went on must not complete).
+ * The same status and code as the request-time refusal (OwnEmailChangeService); a plain, user-safe message (no address,
+ * token or internal detail), shown as-is by the confirm page.
+ */
+export const CONFIRM_ENROLMENT_REQUIRED_CODE = 'STEP_UP_MFA_ENROLMENT_REQUIRED';
+export const CONFIRM_ENROLMENT_REQUIRED_REASON = 'ORGANISATION_REQUIRES_TWO_FACTOR';
+export const CONFIRM_ENROLMENT_REQUIRED_MESSAGE =
+  'Your organisation requires two-factor authentication. Set it up in Settings → Security, then request the email change again.';
 
 /**
  * Own-email change (owner H103 / §R.7, SQL draft TW-12 addendum 1 R2 and R10): the request writes, kept in this service
@@ -63,6 +74,7 @@ export class EmailChangeService {
     private readonly auditService: AuditService,
     private readonly emailOutbox: EmailOutboxService,
     private readonly emailQueue: EmailQueueService,
+    private readonly secondFactor: LoginSecondFactorPolicyService,
   ) {}
 
   async confirm(token: string): Promise<{ confirmed: true }> {
@@ -74,6 +86,10 @@ export class EmailChangeService {
     );
     if (!found) throw new BadRequestException(INVALID_LINK);
     const ctx: AuthContext = { organisationId: found.organisationId, workspaceId: null, userId: found.userId, role: '' };
+    // Owner H123: read before the transaction (the policy runs its own tenant-context read; no new SQL), enforced inside it
+    // only once the request is known to be open, so a used or expired link still answers INVALID_LINK. A database error
+    // propagates: no change (fail closed).
+    const enrolmentRequired = await this.enrolmentRequiredAtConfirm(found.userId, found.organisationId);
 
     const notice = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       // Lock order: request, then user.
@@ -95,6 +111,15 @@ export class EmailChangeService {
       if (await this.isProtectedTx(manager, user.id)) {
         await this.cancelTx(manager, request.id, 'protected_account');
         return { cancelled: true as const };
+      }
+      // Owner H123: thrown inside the transaction, so it rolls back with nothing written (the email, sessions and
+      // request are unchanged).
+      if (enrolmentRequired) {
+        throw new ForbiddenException({
+          code: CONFIRM_ENROLMENT_REQUIRED_CODE,
+          reason: CONFIRM_ENROLMENT_REQUIRED_REASON,
+          message: CONFIRM_ENROLMENT_REQUIRED_MESSAGE,
+        });
       }
       // Savepoint: the cross-organisation uniqueness trigger raises inside this transaction, and the request must still be
       // cancelled (committed) when the new address turned out to be taken in the meantime.
@@ -154,6 +179,24 @@ export class EmailChangeService {
     const [rows] = await manager.query<[Array<{ new_email: string; expires_at: Date }>, number]>(OWN_REQUEST_REFRESH_SQL, [p.requestId, p.tokenHash, p.userId]);
     const row = rows?.[0];
     return row ? { newEmail: row.new_email, expiresAt: row.expires_at } : null;
+  }
+
+  /**
+   * Owner H123 at confirm. The confirm is pre-auth, so the session's roles are not known: the subject is the account
+   * alone (no roles, not a platform admin, the web target). The organisation switch covers every member whatever their
+   * roles, so the owner's rule is fully checked; the role-based AUTH_MFA_ENFORCE_* env classes (all off, retiring) are
+   * checked at request and resend, where the session's roles are known.
+   */
+  private async enrolmentRequiredAtConfirm(userId: string, organisationId: string): Promise<boolean> {
+    const requirement = await this.secondFactor.requirementFor({
+      userId,
+      organisationId,
+      workspaceId: null,
+      roles: [],
+      isPlatformAdmin: false,
+      applicationTarget: 'manager_web',
+    });
+    return requirement === 'enroll';
   }
 
   private async isProtectedTx(manager: EntityManager, userId: string): Promise<boolean> {

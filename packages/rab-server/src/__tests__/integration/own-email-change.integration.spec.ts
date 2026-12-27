@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import { PasswordResetTokenPurpose } from '@rab/shared';
 import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
@@ -6,10 +7,15 @@ import request from 'supertest';
 import { DataSource } from 'typeorm';
 
 import { AppModule } from '../../app.module';
+import { AuditAction } from '../../engine/core-modules/audit/audit.service';
+import { AccountLifecycleService } from '../../engine/core-modules/auth/services/account-lifecycle.service';
+import { LoginSecondFactorPolicyService } from '../../engine/core-modules/auth/services/login-second-factor-policy.service';
+import { PasswordResetTokenService } from '../../engine/core-modules/auth/token/services/password-reset-token.service';
 import { AuthCacheRedisClientProvider } from '../../engine/core-modules/auth/services/auth-cache-redis-client.provider';
 import { PasswordHashingService } from '../../engine/core-modules/auth/services/password-hashing.service';
 import { AuthContext } from '../../engine/core-modules/tenant/auth-context.interface';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
+import { CONFIRM_ENROLMENT_REQUIRED_MESSAGE } from '../../modules/identity/services/email-change.service';
 import { OWN_EMAIL_CHANGE_DAILY_LIMIT, OwnEmailChangeService } from '../../modules/identity/services/own-email-change.service';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { codeAt, earlyInStep, secretFromOtpauth } from './helpers/mfa-test-kit';
@@ -47,6 +53,10 @@ describeIfDb('H103: change your own email, like Twenty (integration)', () => {
   let factory: TestIdentityFactory;
   let redis: AuthCacheRedisClientProvider;
   let service: OwnEmailChangeService;
+  let secondFactor: LoginSecondFactorPolicyService;
+  let lifecycle: AccountLifecycleService;
+  let resetTokens: PasswordResetTokenService;
+  let tenantContext: TenantContextService;
 
   const http = () => request(app.getHttpServer());
   const sidOf = (token: string) => (JSON.parse(Buffer.from(token.split('.')[1]!, 'base64url').toString('utf8')) as { sid: string }).sid;
@@ -127,6 +137,10 @@ describeIfDb('H103: change your own email, like Twenty (integration)', () => {
     appDataSource = moduleRef.get(DataSource);
     redis = moduleRef.get(AuthCacheRedisClientProvider);
     service = moduleRef.get(OwnEmailChangeService);
+    secondFactor = moduleRef.get(LoginSecondFactorPolicyService, { strict: false });
+    lifecycle = moduleRef.get(AccountLifecycleService, { strict: false });
+    resetTokens = moduleRef.get(PasswordResetTokenService, { strict: false });
+    tenantContext = moduleRef.get(TenantContextService);
     factory = new TestIdentityFactory({
       app,
       dataSource: appDataSource,
@@ -550,5 +564,160 @@ describeIfDb('H103: change your own email, like Twenty (integration)', () => {
     }
     expect(await allRequests(me.userId)).toBe(0);
     expect(await audits(me.userId, 'user.email_change_requested')).toHaveLength(0);
+  });
+  // ------------------------------------------------------------------------- owner H123: "Require two-factor" on, not enrolled
+
+  /**
+   * Owner H123 (27 Dec 22:40): the one exception to "no two-factor needed": while the organisation's "Require two-factor"
+   * switch is on and the member is not enrolled, refuse until they enrol. The switch itself is #512; until it merges the
+   * policy's answer for this one account is pinned to `enroll` (every other account keeps the real policy), so this test
+   * proves the email-change side on its own.
+   */
+  const requireEnrolmentFor = (userId: string) => {
+    const real = secondFactor.requirementFor.bind(secondFactor);
+    return jest.spyOn(secondFactor, 'requirementFor').mockImplementation(async (subject) => (subject.userId === userId ? 'enroll' : real(subject)));
+  };
+
+  it('ABUSE (owner H123): "Require two-factor" on and not enrolled: request, resend AND confirm are refused (403 STEP_UP_MFA_ENROLMENT_REQUIRED); nothing changes; once enrolled the open link works', async () => {
+    const { managers } = await seededOrg('own20');
+    const me = managers[0]!;
+    const token = await webToken(me);
+    const target = freshEmail('own20-new');
+    // A change opened BEFORE the switch went on.
+    expect((await changeEmail(token, { newEmail: target })).status).toBe(202);
+    const link = await knownToken(me.userId);
+    const before = await userRow(me.userId);
+    const [opened] = await openRequests(me.userId);
+
+    const spy = requireEnrolmentFor(me.userId);
+    try {
+      expect((await profile(token)).body).toMatchObject({ canChangeEmail: false, emailChangeBlockedReason: 'TWO_FACTOR_ENROLMENT_REQUIRED' });
+
+      const other = freshEmail('own20-other');
+      const requested = await changeEmail(token, { newEmail: other });
+      expect(requested.status).toBe(403);
+      expect(requested.body).toMatchObject({ code: 'STEP_UP_MFA_ENROLMENT_REQUIRED', reason: 'ORGANISATION_REQUIRES_TWO_FACTOR' });
+      expect(await outboxTo(other, VERIFY_SUBJECT)).toBe(0);
+      const refusals = await audits(me.userId, 'user.email_change_refused');
+      expect(refusals[refusals.length - 1]!.metadata).toMatchObject({ operation: 'request', reason: 'STEP_UP_MFA_ENROLMENT_REQUIRED:ORGANISATION_REQUIRES_TWO_FACTOR' });
+
+      await clearCooldown(me.userId);
+      const resent = await resend(token);
+      expect(resent.status).toBe(403);
+      expect(resent.body).toMatchObject({ code: 'STEP_UP_MFA_ENROLMENT_REQUIRED', reason: 'ORGANISATION_REQUIRES_TWO_FACTOR' });
+      expect(await outboxTo(target, VERIFY_SUBJECT)).toBe(1);
+
+      // The link opened before the switch went on does not complete either (fail closed), with a plain message.
+      const confirmed = await confirm(link);
+      expect(confirmed.status).toBe(403);
+      expect(confirmed.body).toMatchObject({ code: 'STEP_UP_MFA_ENROLMENT_REQUIRED', reason: 'ORGANISATION_REQUIRES_TWO_FACTOR', message: CONFIRM_ENROLMENT_REQUIRED_MESSAGE });
+      expect(JSON.stringify(confirmed.body)).not.toContain(target);
+      expect(JSON.stringify(confirmed.body)).not.toContain(before.email);
+      expect(JSON.stringify(confirmed.body)).not.toContain(link);
+
+      // Nothing written: same email and security version, the same single open request, the session still works.
+      expect(await userRow(me.userId)).toEqual(before);
+      const still = await openRequests(me.userId);
+      expect(still).toHaveLength(1);
+      expect(still[0]!.id).toBe(opened!.id);
+      expect((await profile(token)).status).toBe(200);
+      expect(await audits(me.userId, 'user.email_change_confirmed')).toHaveLength(0);
+      expect(await outboxTo(before.email, CHANGED_SUBJECT)).toBe(0);
+
+      // No oracle: a link that is not open still answers the ordinary invalid-link 400, not the 403.
+      expect((await confirm(randomBytes(32).toString('hex'))).status).toBe(400);
+    } finally {
+      spy.mockRestore();
+    }
+
+    // Enrolled (or the switch off): the same open link now completes.
+    expect((await confirm(link)).status).toBe(200);
+    expect((await userRow(me.userId)).email).toBe(target);
+    // And a used link stays a plain 400 even while enrolment would be required.
+    const again = requireEnrolmentFor(me.userId);
+    try {
+      expect((await confirm(link)).status).toBe(400);
+    } finally {
+      again.mockRestore();
+    }
+  });
+
+  // ------------------------------------- owner H124 A1: a password / session reset cancels the open own-email change
+
+  const latestAudit = async (userId: string, action: string) =>
+    ((await owner.query(
+      `SELECT metadata FROM core.audit_log WHERE action = $2 AND (target_user_id = $1 OR actor_user_id = $1) ORDER BY created_at DESC LIMIT 1`,
+      [userId, action],
+    )) as Array<{ metadata: Record<string, unknown> }>)[0];
+
+  /** Opens a change for `who` and returns a link the test knows. */
+  async function openChange(who: TestIdentity, token: string): Promise<string> {
+    expect((await changeEmail(token, { newEmail: freshEmail('a1') })).status).toBe(202);
+    return knownToken(who.userId);
+  }
+
+  async function expectCancelledBySecurityReset(who: TestIdentity, link: string, emailBefore: string, action: string): Promise<void> {
+    expect((await confirm(link)).status).toBe(400);
+    expect((await userRow(who.userId)).email).toBe(emailBefore);
+    expect(await openRequests(who.userId)).toHaveLength(0);
+    const [last] = (await owner.query(
+      `SELECT cancel_reason FROM core.email_change_request WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1`,
+      [who.userId],
+    )) as Array<{ cancel_reason: string }>;
+    expect(last!.cancel_reason).toBe('security_reset');
+    expect((await latestAudit(who.userId, action))!.metadata).toMatchObject({ emailChangeCancelled: 1 });
+    expect(await audits(who.userId, 'user.email_change_confirmed')).toHaveLength(0);
+  }
+
+  const A1_PASSWORD = 'An entirely new S3cret, owner H124!';
+
+  it('owner H124 A1: a completed password reset (pre-auth, by link) cancels the open change; its link is then 400 and the email is unchanged', async () => {
+    const { organisationId, managers } = await seededOrg('own21');
+    const me = managers[0]!;
+    const link = await openChange(me, await webToken(me));
+    const before = await userRow(me.userId);
+    const { token: resetToken } = await tenantContext.runInTenantContext({ organisationId, workspaceId: null, userId: me.userId, role: '' }, (manager) =>
+      resetTokens.issue(manager, { organisationId, userId: me.userId, purpose: PasswordResetTokenPurpose.FORGOT_PASSWORD }),
+    );
+    expect((await http().post('/rest/v1/auth/reset-password').send({ token: resetToken, newPassword: A1_PASSWORD })).status).toBe(200);
+    await expectCancelledBySecurityReset(me, link, before.email, AuditAction.PASSWORD_RESET_COMPLETED);
+  });
+
+  it('owner H124 A1: "sign out everywhere" cancels the open change; its link is then 400 and the email is unchanged', async () => {
+    const { managers } = await seededOrg('own22');
+    const me = managers[0]!;
+    const token = await webToken(me);
+    const link = await openChange(me, token);
+    const before = await userRow(me.userId);
+    const out = await http().post('/rest/v1/profile/sessions/logout-all').set(bearer(token)).send({});
+    expect(out.status).toBeLessThan(300);
+    await expectCancelledBySecurityReset(me, link, before.email, AuditAction.SESSION_REVOKED);
+  });
+
+  it('owner H124 A1: the forced password change (set-password) cancels the open change; its link is then 400 and the email is unchanged', async () => {
+    const { managers } = await seededOrg('own23');
+    const me = managers[0]!;
+    const link = await openChange(me, await webToken(me));
+    const before = await userRow(me.userId);
+    await owner.query(`UPDATE core."user" SET must_reset_password = true WHERE id = $1`, [me.userId]);
+    const forced = await webToken(me);
+    expect((await http().post('/rest/v1/auth/set-password').set(bearer(forced)).send({ newPassword: A1_PASSWORD })).status).toBe(204);
+    await expectCancelledBySecurityReset(me, link, before.email, AuditAction.PASSWORD_CHANGED);
+  });
+
+  it('owner H124 A1: an administrator password reset cancels the open change (layer 2: AccountLifecycleService itself); its link is then 400', async () => {
+    const { organisationId, managers } = await seededOrg('own24', 2);
+    const [admin, me] = [managers[0]!, managers[1]!];
+    const link = await openChange(me, await webToken(me));
+    const before = await userRow(me.userId);
+    await tenantContext.runInTenantContext({ organisationId, workspaceId: null, userId: admin.userId, role: '' }, (manager) =>
+      lifecycle.adminResetPassword(manager, { organisationId, workspaceId: null, userId: admin.userId, role: '' }, {
+        targetUserId: me.userId,
+        targetEmail: before.email,
+        targetFirstName: 'Pat',
+        organisationName: 'Own24',
+      }),
+    );
+    await expectCancelledBySecurityReset(me, link, before.email, AuditAction.ADMIN_PASSWORD_RESET);
   });
 });

@@ -116,6 +116,8 @@ import { OrganisationSuspendedGuard } from './guards/organisation-suspended.guar
     OrganisationAuthProvidersService,
     UserAuthIdentityService,
     StepUpReauthService,
+    // Owner H123: the own-email change asks the same policy whether an enrolment is required and missing.
+    LoginSecondFactorPolicyService,
     OAuthInvitationHandlerRegistry,
     // Redis checkpoint — Core/Workspace Metadata Cache: exported so EntityCacheModule can reuse
     // this exact fail-fast client (same REDIS_URL, same bounded-timeout config already tuned for
