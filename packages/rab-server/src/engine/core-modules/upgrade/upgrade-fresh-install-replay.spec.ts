@@ -95,6 +95,9 @@ const run = (codeVersion: string, lines: string[], previousVersions = PREVIOUS_0
     codeVersion,
     previousVersions,
     upgradeFrom: { '0.7.0': ['0.6.0'], '0.8.0': ['0.7.0'] },
+    // H140: these cases model the replay MECHANICS with 0.8.0 as "the release after 0.7.0" (pre-floor lists); the shipped
+    // 0.8.0 is the fresh-install floor (upgrade-fresh-install-floor.spec.ts), so the floor is off for this model only.
+    freshInstallFloor: null,
     force,
     log: (l) => lines.push(l),
     registry: { '0-7': [cutover], '0-8': [] },
@@ -425,6 +428,7 @@ describe('fresh-install replay rule: through the runner', () => {
       codeVersion: '0.8.1',
       previousVersions: PREVIOUS_081,
       upgradeFrom: { '0.7.0': ['0.6.0'], '0.8.0': ['0.7.0'] },
+      freshInstallFloor: null, // H140: the pre-floor replay model (see run() above)
       force: false,
       log: (l) => lines.push(l),
       registry: { '0-7': [cutover], '0-8': [probe08] },

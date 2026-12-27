@@ -79,6 +79,8 @@ import {
 } from '../../core/migration-identity';
 import { assertProductionMigrationApproval } from '../../core/production-migration-approval';
 import { assertSupportedUpgradeStart } from './owner-login/release-floor';
+import { instanceVersions, upgradeLedgerExists, upgradeSessionOf, withUpgradeScope } from '../../../../engine/core-modules/upgrade/upgrade-migration.service';
+import { assertFreshInstallFloor, FreshInstallRequiredError } from '../../../../engine/core-modules/upgrade/upgrade-version';
 import { OWNER_LOGIN } from './owner-login/bootstrap';
 import {
   assertFingerprintsComplete,
@@ -177,6 +179,14 @@ export interface LockedMigrationOptions {
     /** The guarded target of this run (target, database, host). */
     guarded?: GuardedTarget;
   }) => Promise<void>;
+  /**
+   * H140 (owner decision 2026-12-27 22:55, fresh install only): the code version the fresh-install floor is checked for, on
+   * the owner-login path, with the lock held, after the classifier and the identity rule and before the release floor and
+   * anything else (a check run too: it never reports a pre-floor database as merely "pending"). Every production caller passes
+   * it: migrate-on-start (start and `upgrade --dry-run`) and deploy-prepare (fresh-floor.spec.ts pins that). `floor` null =
+   * no floor (specs modelling pre-floor mechanics only). Refusal: FreshInstallRequiredError (exit 65), nothing applied.
+   */
+  freshInstallFloor?: { codeVersion: string; floor?: string | null };
   /**
    * OWNER-DB-ULTIMATE Part B (owner login, apply mode): the upgrade logbook's previous-version check. Runs with the lock held
    * after every other gate and before anything is applied (bootstrap included); a throw refuses the run with nothing
@@ -440,6 +450,23 @@ export async function runLockedMigrations(options: LockedMigrationOptions): Prom
         classification.state === 'BOOTSTRAP-PARTIAL' ||
         pendingBefore.some((n) => (timestampOrNull(n) ?? 0) <= LAST_ROLE_MIGRATION_TIMESTAMP);
       assertOwnerLoginMigrationIdentity(identity, { needCreateRole: roleWork && mode === 'apply' });
+      if (options.freshInstallFloor) {
+        // H140: read-only, existing logbook statements (upgradeLedgerExists, instanceVersions in a 'status' scope transaction).
+        const versions = (await upgradeLedgerExists(query)) ? await withUpgradeScope(upgradeSessionOf(session), 'status', (q) => instanceVersions(q)) : [];
+        try {
+          assertFreshInstallFloor({
+            codeVersion: options.freshInstallFloor.codeVersion,
+            floor: options.freshInstallFloor.floor,
+            instanceVersions: versions,
+            fresh: classification.state === 'EMPTY' || classification.state === 'BOOTSTRAP-PARTIAL' || proof.fresh,
+            pending: pendingBefore.length,
+            unrestrictedTarget: guarded.target === 'local' || guarded.target === 'test',
+          });
+        } catch (error) {
+          if (error instanceof FreshInstallRequiredError) log(`fresh-install floor: refused: ${error.detail}`);
+          throw error;
+        }
+      }
       if (!proof.fresh) {
         const floor = assertSupportedUpgradeStart({
           target: guarded.target,

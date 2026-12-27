@@ -869,7 +869,7 @@ describeIfDb('C3 HWS cutover copy path (option A′)', () => {
         // The next release, without --force: 0.7.0 is not complete, so its previous-version check refuses (65).
         // A 0.8.0 release upgrades from 0.7.0: its CREWFLOW_UPGRADE_FROM_VERSIONS entry ships in the 0.8.0 release PR, so this
         // test supplies it (without it the start refuses earlier, AppVersionError 64, before the previous-version check).
-        const next = new UpgradeRun({ codeVersion: '0.8.0', previousVersions: ['0.4.0', '0.5.0', '0.6.0', '0.7.0'], force: false, upgradeFrom: { '0.7.0': ['0.6.0'], '0.8.0': ['0.7.0'] }, log, registry, workspaceRegistry: {}, workspaceRunner: { workspaceIds: [] }, host: host() });
+        const next = new UpgradeRun({ codeVersion: '0.8.0', previousVersions: ['0.4.0', '0.5.0', '0.6.0', '0.7.0'], force: false, upgradeFrom: { '0.7.0': ['0.6.0'], '0.8.0': ['0.7.0'] }, freshInstallFloor: null /* H140: pre-floor model */, log, registry, workspaceRegistry: {}, workspaceRunner: { workspaceIds: [] }, host: host() });
         await expect(next.beforeApply(session, { fresh: false, attribution: null, unrestrictedTarget: true })).rejects.toBeInstanceOf(UpgradeVersionTooOldError);
       }
     } finally {

@@ -31,6 +31,8 @@ export const VERSION_PATTERN = /^(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1
  * 0.6.2 after 0.7.0) is never appended on main: it is built from that line's own branch, whose list ends at its own line.
  * 0.6.0 appended by the 0.7.0 release (C3 switched on): from 0.7.0 on the code upgrades strictly from 0.6.0 only.
  * 0.7.0 appended by the 0.8.0 release (#353, DRAFT): 0.8.0 upgrades strictly from 0.7.0 only.
+ * H140 (2026-12-27): numbering kept as is (append only). 0.8.0 is the fresh-install floor (FRESH_INSTALL_FLOOR_VERSION): it
+ * upgrades from none of these; 0.9.0 appends 0.8.0 here and lists it as its only upgrade-from version.
  */
 export const CREWFLOW_PREVIOUS_VERSIONS: readonly string[] = Object.freeze(['0.4.0', '0.5.0', '0.6.0', '0.7.0']);
 
@@ -53,11 +55,95 @@ export const CREWFLOW_UPGRADE_FROM_VERSIONS: Readonly<Record<string, readonly st
   // Release 0.7.0 (C3 switched on): every published 0.6.x (owner decision 2026-11-18). Only 0.6.0 was ever published (the
   // 0.6.0 rebuilds kept the version; there is no 0.6.1), so a 0.7.0 start accepts exactly a database that completed 0.6.0.
   '0.7.0': Object.freeze(['0.6.0']),
-  // Release 0.8.0 (DRAFT, #353: workspace structure level 28): every published 0.7.x. ASSUMPTION for the owner: 0.7.0 is the
-  // only 0.7.x published when 0.8.0 ships. A 0.8.0 start then accepts exactly a database that completed 0.7.0, so the HWS
-  // cutover is done before level 28 adds columns to the core copies (the cutover's column-gap check, lead decision (e)).
-  '0.8.0': Object.freeze(['0.7.0']),
+  // Release 0.8.0 is the FRESH-INSTALL FLOOR (owner decision H140 / BUG-045, 2026-12-27 22:55: "fresh install, no upgrade
+  // from 0.6.0"): it upgrades from NOTHING. 0.7.0 was never published (no rab/v0.7.0 tag; production runs 0.6.0), and 0.6.0 is
+  // refused. The empty list is allowed for the floor only (assertUpgradeFromList); 0.9.0 will list ['0.8.0'] (and any later
+  // 0.8.x it ships after). Until 2026-12-27 this entry was ['0.7.0'] (#353): see FRESH_INSTALL_FLOOR_VERSION.
+  '0.8.0': Object.freeze([]),
 });
+
+/**
+ * Owner decision H140 / BUG-045 (2026-12-27 22:55): FRESH INSTALL ONLY. The first release a database may be upgraded FROM is
+ * this one: a release at or after the floor never upgrades a database that a release older than the floor wrote (an upgrade
+ * logbook row executed by an older version, or, outside local / test, a migration history with no logbook row at or after the
+ * floor). Such a start is refused with FRESH_INSTALL_REQUIRED_MESSAGE (FreshInstallRequiredError, outcome `behind`, exit 65)
+ * before anything is applied, bootstrapped, bound or recorded, and `--force` does not skip it. The 0.6.0 -> 0.8.0 upgrade
+ * path (#524, H83 option B) and the 0.6.0 upgrade-with-data test (#475, BUG-010) are dropped; their code stays in git history
+ * (docs/HANDOFF.md names the PRs, branches and SHAs). CREWFLOW_PREVIOUS_VERSIONS keeps its numbering (append only): the floor
+ * is a separate constant, so the published history, the bump check and the published-steps pin are unchanged.
+ * Moving the floor is an owner decision.
+ */
+export const FRESH_INSTALL_FLOOR_VERSION = '0.8.0';
+
+/** The owner's exact refusal text (H140, 2026-12-27 22:55). */
+export const FRESH_INSTALL_REQUIRED_MESSAGE = 'fresh install required; restore your backup into a separate database if you need old data';
+
+/**
+ * Whether the fresh-install floor applies to `codeVersion`. `floor` null = no floor: ONLY for specs that model the pre-floor
+ * upgrade mechanics (0.6.0 / 0.7.x -> 0.8.0) with injected lists; production passes nothing and gets the constant.
+ */
+export function freshInstallFloorApplies(codeVersion: string, floor: string | null = FRESH_INSTALL_FLOOR_VERSION): boolean {
+  return floor !== null && compareVersions(codeVersion, floor) >= 0;
+}
+
+/** Pure: the versions older than the floor (a value that is not MAJOR.MINOR.PATCH counts as older: fail closed). Sorted, unique. */
+export function versionsBelowFloor(versions: readonly string[], floor: string): string[] {
+  const below = versions.filter((v) => !isVersion(v) || compareVersions(v, floor) < 0).map((v) => (isVersion(v) ? v : JSON.stringify(String(v).slice(0, 20))));
+  return [...new Set(below)].sort();
+}
+
+/**
+ * H140 (owner decision 2026-12-27 22:55, fresh install only): this release does not upgrade a database written by a release
+ * older than the fresh-install floor. The message is exactly the owner's text; `detail` (never a value from the database other
+ * than version strings) says why, and is logged separately. Its name maps to outcome `behind` (exit 65, nothing applied) in
+ * migrate-on-start.ts outcomeOf and deploy-prepare. --force never skips it.
+ */
+export class FreshInstallRequiredError extends Error {
+  constructor(readonly detail: string) {
+    super(FRESH_INSTALL_REQUIRED_MESSAGE);
+    this.name = 'FreshInstallRequiredError';
+  }
+}
+
+export const freshInstallOlderRowsDetail = (older: readonly string[], floor: string, codeVersion: string): string =>
+  `the upgrade logbook holds rows written by ${older.join(', ')}, older than the fresh-install floor ${floor}: ${codeVersion} installs only on an empty database or upgrades a database a release at or after ${floor} installed (owner decision H140). --force does not skip this. Nothing was applied.`;
+
+/**
+ * Pure, the one fresh-install floor rule (H140), shared by the locked migration runner (every owner-login start, release
+ * step and dry run, before anything is applied) and decideUpgradeStart (the upgrade logbook check):
+ *   - an upgrade logbook instance row executed by a version older than the floor -> refused, in EVERY target;
+ *   - outside local / test: a database that is not a proven fresh install, has migrations pending, and has no instance row
+ *     executed at or after the floor (a pre-logbook or pre-floor history, e.g. R254 / R256 / a 0.6.0 that never recorded a
+ *     row) -> refused. local / test keeps the release floor's harness exemption for that second case only.
+ * Returns nothing when the start may go on; throws FreshInstallRequiredError otherwise. `floor` null = no floor (specs that
+ * model the pre-floor mechanics only).
+ */
+export function assertFreshInstallFloor(input: {
+  codeVersion: string;
+  floor?: string | null;
+  /** Every executed_by_version on an instance row of core.upgrade_migration (empty when the table does not exist). */
+  instanceVersions: readonly string[];
+  /** A proven fresh install (EMPTY / BOOTSTRAP-PARTIAL / the fresh proof / FR-8). */
+  fresh: boolean;
+  /** Migrations this start would apply (0 = nothing to change; CURRENT / AHEAD). */
+  pending: number;
+  unrestrictedTarget: boolean;
+}): void {
+  const floor = input.floor === undefined ? FRESH_INSTALL_FLOOR_VERSION : input.floor;
+  if (floor === null || !freshInstallFloorApplies(input.codeVersion, floor)) return;
+  const older = versionsBelowFloor(input.instanceVersions, floor);
+  if (older.length) {
+    throw new FreshInstallRequiredError(
+      freshInstallOlderRowsDetail(older, floor, input.codeVersion),
+    );
+  }
+  if (input.fresh || input.pending === 0 || input.unrestrictedTarget) return;
+  if (input.instanceVersions.length === 0) {
+    throw new FreshInstallRequiredError(
+      `this database is not a proven fresh install, has ${input.pending} migration(s) pending and no upgrade logbook row of ${floor} or later: it was installed by a release older than the fresh-install floor ${floor} (owner decision H140). --force does not skip this. Nothing was applied.`,
+    );
+  }
+}
 
 export type UpgradeFromVersions = Readonly<Record<string, readonly string[]>>;
 
@@ -142,8 +228,22 @@ export function minorReleaseOf(version: string): string {
  * Fail closed (config, 64): the reviewed upgrade-from list of the MINOR release `codeVersion` (see
  * CREWFLOW_UPGRADE_FROM_VERSIONS). Returns the list. Pure.
  */
-export function assertUpgradeFromList(codeVersion: string, list: readonly string[] | undefined, previous: readonly string[]): readonly string[] {
+export function assertUpgradeFromList(
+  codeVersion: string,
+  list: readonly string[] | undefined,
+  previous: readonly string[],
+  floor: string | null = FRESH_INSTALL_FLOOR_VERSION,
+): readonly string[] {
   const where = `CREWFLOW_UPGRADE_FROM_VERSIONS['${codeVersion}']`;
+  // H140: the fresh-install floor upgrades from nothing; its entry must be present and EMPTY (a listed version would reopen an
+  // upgrade from a release older than the floor). A release after the floor lists only versions at or after the floor.
+  if (floor !== null && codeVersion === floor) {
+    if (!Array.isArray(list)) throw new AppVersionError(`${where} is missing: the fresh-install floor ${floor} needs an explicit empty list. Refusing.`);
+    if (list.length !== 0) {
+      throw new AppVersionError(`${where} lists ${list.join(', ')}, but ${floor} is the fresh-install floor: it upgrades from nothing (owner decision H140). Refusing.`);
+    }
+    return list;
+  }
   if (!Array.isArray(list) || list.length === 0) {
     throw new AppVersionError(`${where} is missing: every minor release lists the versions it upgrades from (an explicit, reviewed list). Refusing.`);
   }
@@ -153,6 +253,9 @@ export function assertUpgradeFromList(codeVersion: string, list: readonly string
     if (i > 0 && compareVersions(list[i - 1]!, v) >= 0) throw new AppVersionError(`${where} must be strictly ascending with no duplicate: ${list[i - 1]} is followed by ${v}. Refusing.`);
     if (compareVersions(v, codeVersion) >= 0) throw new AppVersionError(`${where} lists ${v}, which is not older than ${codeVersion}. Refusing.`);
     if (!previous.includes(v)) throw new AppVersionError(`${where} lists ${v}, which is not a published version (CREWFLOW_PREVIOUS_VERSIONS). Refusing.`);
+    if (freshInstallFloorApplies(codeVersion, floor) && compareVersions(v, floor!) < 0) {
+      throw new AppVersionError(`${where} lists ${v}, which is older than the fresh-install floor ${floor} (owner decision H140). Refusing.`);
+    }
   }
   if (codeVersion === ADOPTION_RELEASE_VERSION) {
     const adoptable = [...Object.values(ADOPTION_VERSION_BY_RELEASE)].sort(compareVersions);
@@ -190,6 +293,7 @@ export function upgradeFromVersions(
   codeVersion: string,
   previous: readonly string[] = CREWFLOW_PREVIOUS_VERSIONS,
   upgradeFrom: UpgradeFromVersions = CREWFLOW_UPGRADE_FROM_VERSIONS,
+  floor: string | null = FRESH_INSTALL_FLOOR_VERSION,
 ): string[] {
   if (isPatchRelease(codeVersion)) {
     const line = minorReleaseOf(codeVersion);
@@ -198,10 +302,11 @@ export function upgradeFromVersions(
         `the patch release ${codeVersion} needs its minor release ${line} in CREWFLOW_PREVIOUS_VERSIONS (a patch upgrades only from its own minor line). Refusing.`,
       );
     }
-    return previous.filter((v) => minorReleaseOf(v) === line && compareVersions(v, codeVersion) < 0);
+    // H140: a patch of a line below the floor is never built on main; were it, the floor still applies (nothing below it).
+    return previous.filter((v) => minorReleaseOf(v) === line && compareVersions(v, codeVersion) < 0 && !(freshInstallFloorApplies(codeVersion, floor) && compareVersions(v, floor!) < 0));
   }
   const own = Object.prototype.hasOwnProperty.call(upgradeFrom, codeVersion) ? upgradeFrom[codeVersion] : undefined;
-  return [...assertUpgradeFromList(codeVersion, own, previous)];
+  return [...assertUpgradeFromList(codeVersion, own, previous, floor)];
 }
 
 /**
@@ -212,8 +317,9 @@ export function crossUpgradeSupportedVersions(
   codeVersion: string,
   previous: readonly string[] = CREWFLOW_PREVIOUS_VERSIONS,
   upgradeFrom: UpgradeFromVersions = CREWFLOW_UPGRADE_FROM_VERSIONS,
+  floor: string | null = FRESH_INSTALL_FLOOR_VERSION,
 ): string[] {
-  return [...upgradeFromVersions(codeVersion, previous, upgradeFrom), codeVersion];
+  return [...upgradeFromVersions(codeVersion, previous, upgradeFrom, floor), codeVersion];
 }
 
 /** The workspace root package.json (the one with `workspaces`), walking up from `start`. */

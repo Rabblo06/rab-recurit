@@ -36,12 +36,20 @@ import {
   CREWFLOW_PREVIOUS_VERSIONS,
   CREWFLOW_UPGRADE_FROM_VERSIONS,
   crossUpgradeSupportedVersions,
+  FRESH_INSTALL_FLOOR_VERSION,
+  FreshInstallRequiredError,
+  freshInstallFloorApplies,
+  freshInstallOlderRowsDetail,
   isPatchRelease,
   minorReleaseOf,
   UpgradeFromVersions,
   upgradeFromVersions,
+  versionsBelowFloor,
 } from './upgrade-version';
 import { migrationsStepName } from './upgrade-sequence';
+
+// H140: the floor rule lives in upgrade-version.ts (no heavy imports: the locked migration runner reads it too); re-exported.
+export { assertFreshInstallFloor, FreshInstallRequiredError } from './upgrade-version';
 
 /** Refused by the previous-version check. Mapped to outcome `behind` (exit 65) in migrate-on-start.ts outcomeOf. */
 export class UpgradeVersionTooOldError extends Error {
@@ -75,6 +83,13 @@ export interface UpgradeStartFacts {
   /** The reviewed upgrade-from lists (default CREWFLOW_UPGRADE_FROM_VERSIONS). */
   upgradeFrom?: UpgradeFromVersions;
   /**
+   * H140: every executed_by_version on an instance row (completed or not, forced or not, is_initial included). Default: the
+   * versions named by `newerVersions` only (a caller that does not read them cannot claim a floor pass: see decideUpgradeStart).
+   */
+  instanceVersions?: readonly string[];
+  /** H140: the fresh-install floor (default FRESH_INSTALL_FLOOR_VERSION; null only in specs modelling pre-floor mechanics). */
+  freshInstallFloor?: string | null;
+  /**
    * A PATCH code version only: an earlier UNFORCED start recorded an instance row of its minor .0 (that start passed this
    * check), and every READY workspace has a logbook row. The patch then resumes the .0's incomplete steps.
    */
@@ -98,9 +113,10 @@ export function versionsToCheck(
   codeVersion: string,
   previous: readonly string[] = CREWFLOW_PREVIOUS_VERSIONS,
   upgradeFrom: UpgradeFromVersions = CREWFLOW_UPGRADE_FROM_VERSIONS,
+  floor: string | null = FRESH_INSTALL_FLOOR_VERSION,
 ): string[] {
   assertPreviousVersions(previous);
-  const supported = crossUpgradeSupportedVersions(codeVersion, previous, upgradeFrom);
+  const supported = crossUpgradeSupportedVersions(codeVersion, previous, upgradeFrom, floor);
   const from = supported.filter((v) => v !== codeVersion);
   return [...new Set([...from, ...from.filter((v) => isPatchRelease(v)).map((v) => minorReleaseOf(v)), codeVersion])];
 }
@@ -131,7 +147,18 @@ export function decideUpgradeStart(f: UpgradeStartFacts): UpgradeStartDecision {
   }
   // Before any outcome (fresh and rollback included): a patch release whose minor .0 is not published, or a minor release
   // without a valid reviewed upgrade-from list, refuses (config, 64).
-  const from = upgradeFromVersions(f.codeVersion, previous, f.upgradeFrom ?? CREWFLOW_UPGRADE_FROM_VERSIONS);
+  const floor = f.freshInstallFloor === undefined ? FRESH_INSTALL_FLOOR_VERSION : f.freshInstallFloor;
+  const from = upgradeFromVersions(f.codeVersion, previous, f.upgradeFrom ?? CREWFLOW_UPGRADE_FROM_VERSIONS, floor);
+  const floorApplies = freshInstallFloorApplies(f.codeVersion, floor);
+  // H140, before every outcome (fresh, rollback and --force included): a logbook row older than the floor refuses.
+  if (floorApplies) {
+    const older = versionsBelowFloor([...(f.instanceVersions ?? []), ...f.newerVersions], floor!);
+    if (older.length) {
+      throw new FreshInstallRequiredError(
+        freshInstallOlderRowsDetail(older, floor!, f.codeVersion),
+      );
+    }
+  }
   if (f.newerVersions.length) {
     return { kind: 'rollback', newer: [...f.newerVersions], reason: `the logbook holds newer version(s) ${f.newerVersions.join(', ')} than this image (${f.codeVersion}): rollback, nothing recorded` };
   }
@@ -150,7 +177,14 @@ export function decideUpgradeStart(f: UpgradeStartFacts): UpgradeStartDecision {
         reason: `${minor} was already started by an unforced run (past the previous-version check) but is not complete; ${f.codeVersion} resumes its incomplete steps under their own names`,
       };
     }
-    if (f.force) return { kind: 'forced', reason: `--force: the previous-version check is skipped (none of ${from.join(', ')} is complete)` };
+    if (f.force) return { kind: 'forced', reason: `--force: the previous-version check is skipped (none of ${from.join(', ') || f.codeVersion} is complete)` };
+    if (floorApplies && from.length === 0) {
+      // Only rows of the floor release itself (none older: refused above), none completed and no unforced start: an earlier
+      // --force start of this release. Refused as any database this release did not install.
+      throw new FreshInstallRequiredError(
+        `the upgrade logbook holds rows of ${f.codeVersion} but no completed or unforced start of it, and ${f.codeVersion} is the fresh-install floor: it upgrades from nothing (owner decision H140). Nothing was applied.`,
+      );
+    }
     const accepted = isPatchRelease(f.codeVersion)
       ? `${from.join(' or ')} (a patch upgrades only from its own minor line)`
       : `any version ${f.codeVersion} upgrades from (${from.join(', ')}: its reviewed list in CREWFLOW_UPGRADE_FROM_VERSIONS)`;
@@ -161,6 +195,14 @@ export function decideUpgradeStart(f: UpgradeStartFacts): UpgradeStartDecision {
 
   // No instance row yet: Twenty's "nothing recorded" case. Only the adoption release adopts (B3).
   const attribution = f.attribution;
+  if (floorApplies) {
+    // H140: a release at or after the floor never adopts and --force never skips this: a history with no logbook row was
+    // written by a release older than the floor. local / test keeps the harness exemption (as the release floor).
+    if (f.unrestrictedTarget) return { kind: 'unchecked', reason: 'local / test target: an unattributable history is allowed (as the release floor), no is_initial row' };
+    throw new FreshInstallRequiredError(
+      `this database has a migration history but no upgrade logbook row (${attribution === null ? 'its history could not be attributed' : attribution.kind === 'release' ? `history ${attribution.release}` : `history ${attribution.kind}: ${attribution.detail}`}): it was installed by a release older than the fresh-install floor ${floor} (owner decision H140). --force does not skip this. Nothing was applied.`,
+    );
+  }
   if (f.codeVersion === ADOPTION_RELEASE_VERSION && attribution?.kind === 'release') {
     const version = ADOPTION_VERSION_BY_RELEASE[attribution.release];
     if (version) {

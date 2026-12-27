@@ -39,6 +39,7 @@
 import { assertFlushableNamespace, CacheFlushError } from './migrate/entity-cache-flush';
 import { deployPostCheckProblems } from './migrate/deploy-post-checks';
 import { Query, redactConnectionStrings, runLockedMigrations } from './migrate/locked-migration-runner';
+import { readAppVersion } from '../../../engine/core-modules/upgrade/upgrade-version';
 import {
   assertMigrationApproval,
   MIGRATION_APPROVAL_VAR,
@@ -138,9 +139,12 @@ export async function deployPrepare(deps: DeployPrepareDeps = {}): Promise<numbe
   // the migrate-on-start child (ST-3), re-derived after the lock; the approval follows CREWFLOW_MIGRATION_APPROVAL_MODE.
   const derived = await (deps.deriveGuardEnv ?? deriveOwnerLoginGuardEnv)(env);
   if (derived) log(`owner login without DB_TARGET: target ${derived.DB_TARGET} derived from CREWFLOW_DEPLOYMENT_ENVIRONMENT (in memory)`);
+  // H140: the release step applies the fresh-install floor too (a 0.6.0 database is refused before anything is applied).
+  const codeVersion = readAppVersion(env);
   const result = await runner({
     label: 'deploy-prepare',
     env: derived ?? env,
+    freshInstallFloor: { codeVersion },
     ...(derived ? { refreshGuardEnv: async () => (await (deps.deriveGuardEnv ?? deriveOwnerLoginGuardEnv)(env)) ?? derived } : {}),
     log,
     mode: approved ? 'apply' : 'check',

@@ -19,6 +19,10 @@ const ALLOWED_PREFIXES = [
   'engine/core-modules/platform-admin/admin-health.service.ts',
   'command/upgrade.command.ts',
   'database/typeorm/scripts/migrate/owner-login/migrate-on-start.ts',
+  // H140 (owner decision 2026-12-27 22:55, fresh install only): the locked runner reads the instance rows' versions
+  // (upgradeLedgerExists + instanceVersions in a 'status' scope, read only) for the fresh-install floor, so the release step
+  // (deploy-prepare) refuses a pre-floor database too, not only the start. No write helper is used there.
+  'database/typeorm/scripts/migrate/locked-migration-runner.ts',
   'database/typeorm/core/upgrade-migration-ledger-sql.spec.ts',
   'modules/manager-workspace/services/manager-workspace.service.ts',
   // Owner decision 2026-12-12: the dev/QA seed writes its new workspace's is_initial logbook row (refused in production).

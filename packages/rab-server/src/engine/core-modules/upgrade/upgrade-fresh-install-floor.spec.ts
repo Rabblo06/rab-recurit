@@ -1,0 +1,263 @@
+/**
+ * H140 / BUG-045 (owner decision 2026-12-27 22:55): FRESH INSTALL ONLY. Release 0.8.0 is the fresh-install floor: it installs
+ * on an empty database, or continues a database a release at or after the floor installed, and refuses anything older with
+ * exactly "fresh install required; restore your backup into a separate database if you need old data" (exit 65, nothing
+ * applied, --force does not skip it).
+ *
+ * Abuse cases (CLAUDE.md testing floor): a 0.6.0-shaped database is refused at both layers (the locked runner's
+ * assertFreshInstallFloor and the upgrade logbook check), under --force too, and the start writes nothing; a fresh install,
+ * and a repeated start of a database 0.8.0 installed, go on. The real-database half is
+ * src/__tests__/integration/fresh-install-floor.integration.spec.ts.
+ */
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+import { STARTUP_EXIT_CODES } from '../../../database/owner-login/runtime-db-config';
+import { outcomeOf } from '../../../database/typeorm/scripts/migrate/owner-login/migrate-on-start';
+import { deployPrepareFailureExitCode } from '../../../database/typeorm/scripts/deploy-prepare';
+import type { UpgradeSession } from './upgrade-migration.service';
+import { UpgradeRun } from './upgrade-runner';
+import { decideUpgradeStart, UpgradeStartFacts, UpgradeVersionTooOldError } from './upgrade-version-check';
+import {
+  AppVersionError,
+  assertFreshInstallFloor,
+  assertUpgradeFromList,
+  CREWFLOW_PREVIOUS_VERSIONS,
+  CREWFLOW_UPGRADE_FROM_VERSIONS,
+  FRESH_INSTALL_FLOOR_VERSION,
+  FRESH_INSTALL_REQUIRED_MESSAGE,
+  FreshInstallRequiredError,
+  readAppVersion,
+  upgradeFromVersions,
+  versionsBelowFloor,
+} from './upgrade-version';
+
+/** The in-memory logbook (core.upgrade_migration stand-in) and every write the runner would make. */
+interface MockRow {
+  name: string;
+  status: 'completed' | 'failed';
+  attempt: number;
+  v: string;
+  forced: boolean;
+  initial: boolean;
+}
+const mockLedger: MockRow[] = [];
+const writes: string[] = [];
+
+jest.mock('./upgrade-migration.service', () => {
+  const actual = jest.requireActual('./upgrade-migration.service');
+  const last = (name: string) => mockLedger.filter((r) => r.name === name).sort((a, b) => b.attempt - a.attempt)[0];
+  return {
+    ...actual,
+    withUpgradeScope: async (_s: unknown, _scope: string, fn: (q: unknown) => Promise<unknown>) => fn(async () => []),
+    upgradeLedgerExists: async () => true,
+    hasInstanceRows: async () => mockLedger.length > 0,
+    instanceVersions: async () => [...new Set(mockLedger.map((r) => r.v))],
+    unforcedInstanceVersions: async () => [...new Set(mockLedger.filter((r) => !r.forced && !r.initial).map((r) => r.v))],
+    versionStartedUnforced: async (_q: unknown, version: string) => mockLedger.some((r) => r.v === version && !r.forced && !r.initial),
+    isLastAttemptCompleted: async (_q: unknown, input: { name: string }) => last(input.name)?.status === 'completed',
+    lastInstanceAttemptExecutedBy: async (_q: unknown, name: string) => last(name)?.v ?? null,
+    upgradeRowCounts: async () => ({ instance: mockLedger.length, workspace: 0, ownFailedMigrations: 0, ownMigrations: 0, ownCompletedMigrations: 0 }),
+    anyForcedInstanceAttempt: async () => false,
+    markAsInstanceInitial: async () => {
+      writes.push('markAsInstanceInitial');
+      return false;
+    },
+    recordUpgradeMigration: async (_q: unknown, input: { name: string }) => {
+      writes.push(`recordUpgradeMigration ${input.name}`);
+      return 1;
+    },
+  };
+});
+
+/** Every statement the runner sends on the session itself (the logbook helpers above are mocked). */
+const statements: string[] = [];
+const session = {
+  upgradeSession: true,
+  query: async (sql: string) => {
+    statements.push(sql);
+    return /track_counts/.test(sql) ? [{ track_counts: 'on' }] : [];
+  },
+} as unknown as UpgradeSession;
+const WRITE = /^\s*(INSERT|UPDATE|DELETE|MERGE|CREATE|ALTER|DROP|TRUNCATE|GRANT|REVOKE|COPY)\b/i;
+
+/** A 0.6.0-shaped logbook: the R254 adoption's is_initial row (0.4.0) and 0.6.0's completed migrations step. */
+const seed060 = () => {
+  mockLedger.length = 0;
+  mockLedger.push({ name: '0.4.0_TypeOrmMigrations', status: 'completed', attempt: 1, v: '0.4.0', forced: false, initial: true });
+  mockLedger.push({ name: '0.6.0_TypeOrmMigrations', status: 'completed', attempt: 1, v: '0.6.0', forced: false, initial: false });
+};
+
+const facts = (over: Partial<UpgradeStartFacts>): UpgradeStartFacts => ({
+  codeVersion: FRESH_INSTALL_FLOOR_VERSION,
+  fresh: false,
+  force: false,
+  ledgerExists: true,
+  hasInstanceRows: true,
+  complete: {},
+  newerVersions: [],
+  instanceVersions: [],
+  attribution: null,
+  unrestrictedTarget: false,
+  ...over,
+});
+const thrown = (fn: () => unknown): Error | null => {
+  try {
+    fn();
+    return null;
+  } catch (e) {
+    return e as Error;
+  }
+};
+
+beforeEach(() => {
+  mockLedger.length = 0;
+  writes.length = 0;
+  statements.length = 0;
+});
+
+describe('H140: the shipped floor', () => {
+  it('0.8.0 is the floor, the message is exactly the owner text, and the published numbering is unchanged (append only)', () => {
+    expect(FRESH_INSTALL_FLOOR_VERSION).toBe('0.8.0');
+    expect(readAppVersion({})).toBe(FRESH_INSTALL_FLOOR_VERSION);
+    expect(FRESH_INSTALL_REQUIRED_MESSAGE).toBe('fresh install required; restore your backup into a separate database if you need old data');
+    expect(CREWFLOW_PREVIOUS_VERSIONS).toEqual(['0.4.0', '0.5.0', '0.6.0', '0.7.0']);
+    expect(CREWFLOW_UPGRADE_FROM_VERSIONS['0.8.0']).toEqual([]);
+    expect(upgradeFromVersions('0.8.0')).toEqual([]);
+    expect(new FreshInstallRequiredError('x').message).toBe(FRESH_INSTALL_REQUIRED_MESSAGE);
+  });
+
+  it('the refusal is outcome `behind`, exit 65 (start and release step)', () => {
+    const error = new FreshInstallRequiredError('detail');
+    expect(outcomeOf(error)).toBe('behind');
+    expect(STARTUP_EXIT_CODES[outcomeOf(error)]).toBe(65);
+    expect(deployPrepareFailureExitCode(error)).toBe(65);
+  });
+
+  it('the floor list cannot be reopened, and a later release cannot list a version older than the floor (config, 64)', () => {
+    const before = [...CREWFLOW_PREVIOUS_VERSIONS];
+    expect(() => assertUpgradeFromList('0.8.0', ['0.7.0'], before)).toThrow(/fresh-install floor: it upgrades from nothing/);
+    expect(() => assertUpgradeFromList('0.8.0', undefined, before)).toThrow(/needs an explicit empty list/);
+    expect(() => assertUpgradeFromList('0.8.0', [], before)).not.toThrow();
+    const at090 = [...before, '0.8.0'];
+    expect(() => assertUpgradeFromList('0.9.0', ['0.7.0'], at090)).toThrow(AppVersionError);
+    expect(() => assertUpgradeFromList('0.9.0', ['0.7.0'], at090)).toThrow(/older than the fresh-install floor 0\.8\.0/);
+    expect(() => assertUpgradeFromList('0.9.0', ['0.8.0'], at090)).not.toThrow();
+    expect(() => assertUpgradeFromList('0.9.0', [], at090)).toThrow(/is missing/);
+    // A patch of the floor line upgrades from the floor (a version published from now on).
+    expect(upgradeFromVersions('0.8.1', at090)).toEqual(['0.8.0']);
+    // The pre-floor releases keep their published lists (history, not reopened by this change).
+    expect(upgradeFromVersions('0.7.0', ['0.4.0', '0.5.0', '0.6.0'])).toEqual(['0.6.0']);
+  });
+
+  it('versionsBelowFloor fails closed on a value that is not a version', () => {
+    expect(versionsBelowFloor(['0.8.0', '0.6.0', '0.4.0', '0.6.0', '0.9.1'], '0.8.0')).toEqual(['0.4.0', '0.6.0']);
+    expect(versionsBelowFloor(['garbage'], '0.8.0')).toEqual(['"garbage"']);
+  });
+});
+
+describe('H140 abuse: the locked runner rule (assertFreshInstallFloor), every owner-login start / release step / dry run', () => {
+  const base = { codeVersion: '0.8.0', instanceVersions: [] as string[], fresh: false, pending: 3, unrestrictedTarget: false };
+  const refusal = (over: Partial<typeof base>) => thrown(() => assertFreshInstallFloor({ ...base, ...over }));
+
+  it('a 0.6.0 logbook is refused in EVERY target, with or without pending migrations, fresh proof or not', () => {
+    for (const over of [{}, { pending: 0 }, { unrestrictedTarget: true }, { fresh: true }, { instanceVersions: ['0.6.0', '0.8.0'] }]) {
+      const error = refusal({ instanceVersions: ['0.4.0', '0.6.0'], ...over });
+      expect(error).toBeInstanceOf(FreshInstallRequiredError);
+      expect(error!.message).toBe(FRESH_INSTALL_REQUIRED_MESSAGE);
+      expect((error as FreshInstallRequiredError).detail).toMatch(/rows written by (0\.4\.0, )?0\.6\.0, older than the fresh-install floor 0\.8\.0/);
+    }
+  });
+
+  it('production: a pre-logbook history with migrations pending is refused (R254 / R256 / a 0.6.0 that never recorded a row)', () => {
+    expect(refusal({})).toBeInstanceOf(FreshInstallRequiredError);
+    expect((refusal({}) as FreshInstallRequiredError).detail).toMatch(/no upgrade logbook row of 0\.8\.0 or later/);
+  });
+
+  it('allowed: a fresh install, nothing pending, a database 0.8.0 installed, local / test without a logbook, an older code version', () => {
+    expect(refusal({ fresh: true })).toBeNull();
+    expect(refusal({ pending: 0 })).toBeNull();
+    expect(refusal({ instanceVersions: ['0.8.0'] })).toBeNull();
+    expect(refusal({ instanceVersions: ['0.8.0', '0.8.1'], codeVersion: '0.9.0' })).toBeNull();
+    expect(refusal({ unrestrictedTarget: true })).toBeNull();
+    expect(refusal({ codeVersion: '0.7.1', instanceVersions: ['0.6.0'] })).toBeNull();
+    expect(thrown(() => assertFreshInstallFloor({ ...base, floor: null, instanceVersions: ['0.6.0'] }))).toBeNull();
+  });
+
+  it('migrate-on-start (start and dry run) and deploy-prepare pass the floor to the locked runner', () => {
+    const src = (p: string) => readFileSync(join(__dirname, '../../../database/typeorm/scripts', p), 'utf8');
+    const start = src('migrate/owner-login/migrate-on-start.ts');
+    expect(start.match(/freshInstallFloor: \{ codeVersion \}/g)?.length).toBe(2);
+    expect(src('deploy-prepare.ts')).toMatch(/freshInstallFloor: \{ codeVersion \}/);
+    const runner = src('migrate/locked-migration-runner.ts');
+    // Before the release floor and before anything is applied.
+    expect(runner.indexOf('assertFreshInstallFloor({')).toBeGreaterThan(0);
+    expect(runner.indexOf('assertFreshInstallFloor({')).toBeLessThan(runner.indexOf('const floor = assertSupportedUpgradeStart({'));
+    expect(runner.indexOf('assertFreshInstallFloor({')).toBeLessThan(runner.indexOf('runOwnerLoginBootstrap(query'));
+  });
+});
+
+describe('H140 abuse: the upgrade logbook check (decideUpgradeStart) at 0.8.0 with the shipped lists', () => {
+  it('a 0.6.0-shaped logbook is refused before every outcome: plain, --force, "fresh", rollback, completed', () => {
+    const older = { instanceVersions: ['0.4.0', '0.6.0'], complete: { '0.6.0': true } };
+    for (const over of [{}, { force: true }, { fresh: true }, { newerVersions: ['0.9.0'] }, { complete: { '0.8.0': true } }, { codeVersionStarted: true }]) {
+      const error = thrown(() => decideUpgradeStart(facts({ ...older, ...over })));
+      expect([JSON.stringify(over), error?.name, error?.message]).toEqual([JSON.stringify(over), 'FreshInstallRequiredError', FRESH_INSTALL_REQUIRED_MESSAGE]);
+    }
+  });
+
+  it('nothing recorded: no adoption at the floor, --force does not skip it; local / test stays unchecked (harness exemption)', () => {
+    const r256 = { kind: 'release' as const, release: 'R256', beyond: [], remaining: 9 };
+    for (const over of [{ attribution: r256 }, { attribution: r256, force: true }, { attribution: null }, { attribution: { kind: 'older' as const, detail: 'x' }, force: true }]) {
+      expect(thrown(() => decideUpgradeStart(facts({ ledgerExists: false, hasInstanceRows: false, ...over })))?.name).toBe('FreshInstallRequiredError');
+    }
+    expect(decideUpgradeStart(facts({ ledgerExists: false, hasInstanceRows: false, attribution: r256, unrestrictedTarget: true }))).toMatchObject({ kind: 'unchecked' });
+  });
+
+  it('a fresh install, a repeated or resumed start of 0.8.0 go on; only forced 0.8.0 rows are refused unless --force', () => {
+    expect(decideUpgradeStart(facts({ fresh: true, ledgerExists: false, hasInstanceRows: false }))).toMatchObject({ kind: 'fresh' });
+    expect(decideUpgradeStart(facts({ instanceVersions: ['0.8.0'], complete: { '0.8.0': true } }))).toMatchObject({ kind: 'continue', from: '0.8.0' });
+    expect(decideUpgradeStart(facts({ instanceVersions: ['0.8.0'], codeVersionStarted: true }))).toMatchObject({ kind: 'continue', from: '0.8.0' });
+    expect(thrown(() => decideUpgradeStart(facts({ instanceVersions: ['0.8.0'] })))?.name).toBe('FreshInstallRequiredError');
+    expect(decideUpgradeStart(facts({ instanceVersions: ['0.8.0'], force: true }))).toMatchObject({ kind: 'forced' });
+  });
+
+  it('the next release upgrades from the floor only (versions published from now on)', () => {
+    const at090 = { codeVersion: '0.9.0', previousVersions: [...CREWFLOW_PREVIOUS_VERSIONS, '0.8.0'], upgradeFrom: { ...CREWFLOW_UPGRADE_FROM_VERSIONS, '0.9.0': ['0.8.0'] } };
+    expect(decideUpgradeStart(facts({ ...at090, instanceVersions: ['0.8.0'], complete: { '0.8.0': true } }))).toMatchObject({ kind: 'continue', from: '0.8.0' });
+    expect(thrown(() => decideUpgradeStart(facts({ ...at090, instanceVersions: ['0.6.0', '0.8.0'], complete: { '0.8.0': true } })))?.name).toBe('FreshInstallRequiredError');
+    const notDone = thrown(() => decideUpgradeStart(facts({ ...at090, instanceVersions: ['0.8.0'] })));
+    expect(notDone).toBeInstanceOf(UpgradeVersionTooOldError);
+    expect(notDone?.name).toBe('UpgradeVersionTooOldError');
+  });
+
+  it('floor null (specs modelling the pre-floor mechanics only) keeps the earlier rule', () => {
+    const error = thrown(() => decideUpgradeStart(facts({ freshInstallFloor: null, upgradeFrom: { '0.8.0': ['0.7.0'] }, instanceVersions: ['0.6.0'] })));
+    expect(error?.name).toBe('UpgradeVersionTooOldError');
+  });
+});
+
+describe('H140 abuse: UpgradeRun.beforeApply on a 0.6.0-shaped logbook writes nothing', () => {
+  const run = (force: boolean, lines: string[]) =>
+    new UpgradeRun({ codeVersion: '0.8.0', force, log: (l) => lines.push(l), registry: { '0-8': [] }, workspaceRegistry: {}, host: {} as never });
+
+  it.each([false, true])('force=%s: refused with the exact message, the reason logged once, no logbook write, no write statement', async (force) => {
+    seed060();
+    const lines: string[] = [];
+    const error = await run(force, lines)
+      .beforeApply(session, { fresh: false, attribution: null, unrestrictedTarget: false })
+      .then(() => null, (e: unknown) => e as Error);
+    expect(error).toBeInstanceOf(FreshInstallRequiredError);
+    expect(error!.message).toBe(FRESH_INSTALL_REQUIRED_MESSAGE);
+    expect(lines.filter((l) => /refused: the upgrade logbook holds rows written by 0\.4\.0, 0\.6\.0/.test(l))).toHaveLength(1);
+    expect(writes).toEqual([]);
+    expect(statements.filter((s) => WRITE.test(s))).toEqual([]);
+    expect(mockLedger).toHaveLength(2);
+  });
+
+  it('a fresh install is not refused by the floor', async () => {
+    const lines: string[] = [];
+    const decision = await run(false, lines).beforeApply(session, { fresh: true, attribution: null, unrestrictedTarget: false });
+    expect(decision).toMatchObject({ kind: 'fresh' });
+  });
+});
