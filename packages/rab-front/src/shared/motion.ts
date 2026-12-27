@@ -83,8 +83,9 @@ export const modal: Variants = {
 export const backdrop: Variants = {
   hidden: { opacity: 0 },
   visible: { opacity: 1, transition: { duration: duration.modalIn, ease: ease.out } },
-  // Non-interactive while leaving: a confirm button can never be pressed again mid-exit.
-  exit: { opacity: 0, pointerEvents: 'none', transition: { duration: duration.modalOut, ease: ease.in } },
+  // Interactivity is NOT a variant value: ModalFrame sets pointer-events from the live `open` at React commit (a variant value is
+  // applied one animation frame late, which left a reopened-mid-exit dialog unclickable, and a closing one clickable).
+  exit: { opacity: 0, transition: { duration: duration.modalOut, ease: ease.in } },
 };
 
 /** Drawer body content swap (another record opened in the same drawer, or a tab change): short fade + 4px. */
