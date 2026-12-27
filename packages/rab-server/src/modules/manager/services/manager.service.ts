@@ -812,7 +812,7 @@ export class ManagerService {
    * same message/shape as `resetPassword`'s pre-existing identical guard.
    */
   async setActive(ctx: AuthContext, id: string, active: boolean, requiredPermission: ManagerRouteFlag = PermissionFlag.MANAGER_MANAGE): Promise<ManagerSummary> {
-    await this.stepUpReauth.assertRecentStepUp(ctx, active ? 'user.reactivate' : 'user.deactivate');
+    // Owner decision H87: no step-up, like Twenty. The route flag, scope, venue-target and CEO checks below still run.
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
       await this.assertRouteFlagTx(manager, ctx, requiredPermission);
       await this.assertManagerRouteScopeTx(manager, ctx, requiredPermission); // decision 101 (F3)
@@ -907,7 +907,7 @@ export class ManagerService {
 
   /** Admin-triggered reset — see `StaffService.resetPassword` / `AccountLifecycleService.adminResetPassword`. */
   async resetPassword(ctx: AuthContext, id: string, requiredPermission: ManagerRouteFlag = PermissionFlag.MANAGER_MANAGE): Promise<void> {
-    await this.stepUpReauth.assertRecentStepUp(ctx, 'user.password_reset');
+    // Owner decision H87: no step-up, like Twenty. USER_RESET_PASSWORD and the scope checks below still run.
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
       // SF-2 layer 2: the route's class flag AND its method guard user.reset_password.
       await this.assertRouteFlagTx(manager, ctx, requiredPermission, PermissionFlag.USER_RESET_PASSWORD);
@@ -1403,11 +1403,9 @@ export class ManagerService {
    * workspace owner = last admin) and decides soft vs hard: an account with any history is SOFT deleted (row kept,
    * `deleted_at` set, every session and membership revoked); only a never-activated invite with no history is removed.
    *
-   * P2.8 — step-up reauth checked FIRST, before even loading the target: a hijacked-but-live session alone can never
-   * delete a user.
+   * Owner decision H87: no password re-entry, like Twenty (the MANAGER_MANAGE, org-admin scope and CEO checks still run).
    */
-  async deleteUser(ctx: AuthContext, id: string, currentPassword: string): Promise<void> {
-    await this.stepUpReauth.assertCurrentPassword(ctx, currentPassword);
+  async deleteUser(ctx: AuthContext, id: string): Promise<void> {
     const deletedUserId = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       // Layer 2 (security review M1): the /managers route's class guard MANAGER_MANAGE, re-checked in the service.
       await this.assertCanManageManagersTx(manager, ctx);
@@ -1419,10 +1417,9 @@ export class ManagerService {
   /**
    * The Venue Manager route's delete: VenueManagerService has already run its own layer-2 check (VENUE_MANAGER_CREATE +
    * the target is a Venue Manager of the caller's own workspace) — a workspace owner may lack MANAGER_MANAGE, so this
-   * variant does not require it. Step-up reauth first, like `deleteUser`.
+   * variant does not require it. No password re-entry (owner decision H87), like `deleteUser`.
    */
-  async deleteVenueManagerUser(ctx: AuthContext, id: string, currentPassword: string): Promise<void> {
-    await this.stepUpReauth.assertCurrentPassword(ctx, currentPassword);
+  async deleteVenueManagerUser(ctx: AuthContext, id: string): Promise<void> {
     // The own-workspace Venue Manager scope AND the route's venue_manager.create (SF-2 layer 2: no implicit call-order
     // rule on the caller's earlier, separate check) are re-checked inside this transaction.
     const deletedUserId = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
@@ -1455,12 +1452,11 @@ export class ManagerService {
   /**
    * GDPR erasure of an already deleted Manager / Venue Manager account (owner 0g; who may run it is FLAGGED for the owner
    * in USER-DELETION.md: today the same people who may delete it — org-wide MANAGER_MANAGE, a CEO target only by the
-   * platform administrator — with step-up reauth). `UserDeletionService.erasePersonalData` refuses (409 USER_NOT_DELETED)
+   * platform administrator; no password re-entry since owner decision H87). `UserDeletionService.erasePersonalData` refuses (409 USER_NOT_DELETED)
    * an account that was not deleted first. Found by the manager PROFILE id, deleted account included (the profile row
    * stays after a soft delete).
    */
-  async erasePersonalData(ctx: AuthContext, id: string, currentPassword: string): Promise<void> {
-    await this.stepUpReauth.assertCurrentPassword(ctx, currentPassword);
+  async erasePersonalData(ctx: AuthContext, id: string): Promise<void> {
     let erasedUserId: string | null = null;
     await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       await this.assertCanManageManagersTx(manager, ctx);

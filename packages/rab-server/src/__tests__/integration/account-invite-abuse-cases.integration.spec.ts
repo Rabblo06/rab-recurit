@@ -1162,14 +1162,16 @@ describeIfDb('account invitation abuse cases (integration)', () => {
       expect(detail.body).toMatchObject({ accountStatus: 'active', invitationStatus: null });
     });
 
-    it('DELETE requires the actor\'s current password: none → 400, wrong → 403, and the account is untouched', async () => {
+    it('DELETE needs no password since owner decision H87: an unknown body field is 400 and untouched; an ignored wrong password still deletes', async () => {
       const s = await acceptedVenueManager();
       const auth = { Authorization: `Bearer ${s.ownerToken}` };
-      const noBody = await request(app.getHttpServer()).delete(`/rest/v1/managers/${s.profileId}`).set(auth);
-      expect(noBody.status).toBe(400);
-      const wrong = await request(app.getHttpServer()).delete(`/rest/v1/managers/${s.profileId}`).set(auth).send({ currentPassword: 'not-the-owner-password' });
-      expect(wrong.status).toBe(403);
+      const extra = await request(app.getHttpServer()).delete(`/rest/v1/managers/${s.profileId}`).set(auth).send({ organisationId: s.organisation.id });
+      expect(extra.status).toBe(400);
       expect(await adminDataSource.manager.findOneBy(User, { email: s.email })).not.toBeNull();
+      const ignored = await request(app.getHttpServer()).delete(`/rest/v1/managers/${s.profileId}`).set(auth).send({ currentPassword: 'not-the-owner-password' });
+      expect(ignored.status).toBe(204);
+      const again = await request(app.getHttpServer()).delete(`/rest/v1/managers/${s.profileId}`).set(auth);
+      expect(again.status).toBe(404);
     });
   });
 

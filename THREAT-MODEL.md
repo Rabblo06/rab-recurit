@@ -16162,3 +16162,41 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **Not changed:** the verify step; challenge binding to the mobile transport; the 5-minute challenge; Profile → Security's own setup; step-up (H64 open).
 - **SQL:** none.
 - **Tests (CI only: XCTest does not run on Windows):** new `CrewflowTests/TwoFactor/SecondFactorSetupSignInTests.swift`, covering the full flow storing nothing until Done; a wrong first code; wrong step; `CLIENT_UPDATE_REQUIRED`; each malformed confirm (revoked with the token it carried); a verify without a refresh token; Back, logout and `/auth/me` failure each revoking the held session; late confirm and late verify answers after Back; the expired bearer (one refresh, a second logout, nothing stored), a refused refresh, and no refresh when the logout succeeds; the deep link on the codes; the turned-off 200 and a non-literal `"true"`; the 409 `enroll` after an issued code; a 409 that is not `enroll`, and one without a token. Plus the screen model: the first screen follows the requirement; the codes leave before the session is stored; ended and failed-finish states; the turned-off notice and its Back. Focused re-review: `/auth/me` 401, a refresh to a new pair, then 500 stores nothing; a late OLD `/auth/me` that fails after a newer sign-in leaves the newer tokens; an old session's expiry during verify still signs in; verify and confirm carry no bearer with a session stored. `SecondFactorSignInTests`: the old "cancelled and explained" test is replaced by "opens setup, stores nothing" and "unknown requirement fails closed"; `MFA_WRONG_STEP` and `MFA_ALREADY_ENABLED` map to `.ended`; the capability asserts in it, `NetworkingTests` and `TwoFactorSettingsTests` now expect `mfa-verify,mfa-enrol`.
+
+## 2026-12-27 — H87: user suspend / reactivate, admin password reset, delete and erasure no longer ask for a step-up or the password (lane h87, PR h87-5; owner decision H87, 26 Dec 22:38; no SQL)
+
+- **Surface (`packages/rab-server/src/modules/`):**
+  - `staff/services/staff.service.ts`: `deactivate`, `reactivate` and `resetPassword` no longer call `StepUpReauthService.assertRecentStepUp` (`user.deactivate`, `user.reactivate`, `user.password_reset`). `deleteUser` and `erasePersonalData` no longer call `assertCurrentPassword` and lose their password parameter.
+  - `manager/services/manager.service.ts`: the same for `setActive`, `resetPassword`, `deleteUser`, `deleteVenueManagerUser` and `erasePersonalData`. `venue-manager.service.ts` `deleteUser` follows.
+  - Controllers (`staff.controller.ts`, `manager.controller.ts`, `venue-manager.controller.ts`): the delete and erase routes take the new `staff/dto/destructive-action-body.dto.ts`, whose `currentPassword` is optional and ignored (lead answer Q6 (a)): it keeps an older web client working until the web follow-up drops the prompt, then a one-line server PR removes the field. It is never checked, logged or stored. Any other body field is still a 400 (`forbidNonWhitelisted`).
+  - Not in this PR: the other-user email change and pending-email step-ups in the same two services (tw-be's #525 rework).
+- **Owner decision H87:** "remove the other step-up checks like Twenty, except payroll approval and payment actions, which keep their check." Call-site list: plan-docs/h87-CALLSITES.md, rows 20-26.
+- **Twenty reference (behaviour only):** Twenty has exactly four step-up call sites (`user/user.resolver.ts:799`, `two-factor-authentication/two-factor-authentication.resolver.ts:333`, `two-factor-authentication/services/two-factor-authentication-recovery.service.ts:116`, `admin-panel/services/admin-panel-server-admin.service.ts:77`). Removing or deleting a workspace member (`core-modules/user/user.resolver.ts` `deleteUserFromWorkspace`) checks its access policy only and asks for no password.
+- **Actor → action → consequence considered:**
+  - *A stolen but live manager session:* it can now suspend, reactivate, reset the password of, delete or erase the users that session already manages, without re-entering the password. This is the control H87 removes; see the trade-off below. A reset still only emails a one-time setup link to the target's own address: the actor never sees or sets the new password.
+  - *A caller without the route flag (`staff.deactivate`, `user.reset_password`, `manager.manage`, `venue_manager.create`):* still 403 from `PermissionGuard`, and again from the service's own re-check for a direct call (SF-2 layer 2).
+  - *Another manager's, workspace's or organisation's user:* still 404 (`assertOwned`, the venue-target and own-workspace Venue Manager checks, workspace RLS, tenant RLS).
+  - *A CEO target, the last admin, self, a platform admin:* unchanged (`assertCeoMutationAllowed`, `UserDeletionService` gates).
+  - *Erasure before deletion:* still 409 `USER_NOT_DELETED`.
+  - *Admin Inspect:* the step-up's own inspect refusal is gone. Writes while inspecting are still refused by `JwtAuthGuard` (`INSPECT_READ_ONLY`), by `PermissionGuard`, and by the read-only tenant transaction in PostgreSQL.
+- **SECURITY TRADE-OFF**
+  ```
+  SECURITY TRADE-OFF
+  Decision:   Suspend / reactivate, the admin password reset, user deletion and GDPR erasure (staff, managers, venue
+              managers) run on any live session that holds the permission, with no recent step-up and no password.
+  Reason:     Owner decision H87 (26 Dec 2026): remove the other step-up checks like Twenty; only payroll approval and
+              payment actions keep theirs.
+  Risk:       Someone holding a stolen live manager session can suspend, reset, delete or erase the users that manager
+              already manages without knowing the password. Erasure is irreversible.
+  Mitigation: The permission flags, the service re-checks, the owner / workspace / venue scope, RLS, the CEO and last-admin
+              gates and the delete-before-erase rule are unchanged. Every action is audited; suspend and delete revoke
+              the target's sessions; a reset only emails the target. Sessions keep their idle and absolute limits.
+              Admin Inspect stays read-only.
+  Reversal:   Restore the assertRecentStepUp / assertCurrentPassword calls and the required StepUpReauthDto body.
+  ```
+- **Not changed:** payroll approval / finalise / adjustment / holiday-pay step-ups (byte-for-byte); the step-up mechanism itself (`StepUpReauthService`, `POST /auth/step-up`); every other step-up site (separate h87 PRs or tw-be).
+- **SQL:** none.
+- **Tests:**
+  - New `__tests__/integration/h87-user-lifecycle-no-step-up.integration.spec.ts`: a stale session (no grant) deactivates, reactivates and resets its own staff member; suspends and reactivates a Venue Manager and (as the CEO) a Manager; deletes and then erases a staff member with an empty body; no step-up refusal is audited.
+  - ABUSE: without the route flag every action is 403 over HTTP; service-direct calls with no session still re-check the flag (403); another organisation's manager gets 404 on every action; nothing changes on any denial.
+  - Updated: `user-deletion-abuse-cases` (the P2.8 password describe becomes the H87 body rules: no body and an ignored wrong password delete, an unknown field is 400), `user-soft-delete`, `account-invite-abuse-cases`, `venue-manager-venue-assignment` (unknown field 400, no password needed), `sf2-layer2-staff-manager` (direct calls lose the password argument), `lane-d-step-up-adoption` (seven rows leave the stale-session matrix; the probes that used staff deactivate check the grant directly).

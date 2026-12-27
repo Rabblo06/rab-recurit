@@ -1002,8 +1002,9 @@ export class StaffService {
     });
   }
 
+  // Owner decision H87: deactivate, reactivate and password reset no longer ask for a step-up, like Twenty. The
+  // permission flags, owner scope and workspace RLS in the shared bodies still run.
   async deactivate(ctx: AuthContext, id: string): Promise<StaffSummary> {
-    await this.stepUpReauth.assertRecentStepUp(ctx, 'user.deactivate');
     return this.setEmploymentStatus(ctx, id, EmploymentStatus.INACTIVE, async (manager, profile) => {
       const organisation = await manager.findOneByOrFail(Organisation, { id: ctx.organisationId! });
       await this.accountLifecycle.sendSuspensionNotice(manager, ctx, {
@@ -1016,7 +1017,6 @@ export class StaffService {
   }
 
   async reactivate(ctx: AuthContext, id: string): Promise<StaffSummary> {
-    await this.stepUpReauth.assertRecentStepUp(ctx, 'user.reactivate');
     return this.setEmploymentStatus(ctx, id, EmploymentStatus.ACTIVE);
   }
 
@@ -1090,7 +1090,6 @@ export class StaffService {
    * `AccountLifecycleService.adminResetPassword`.
    */
   async resetPassword(ctx: AuthContext, id: string): Promise<void> {
-    await this.stepUpReauth.assertRecentStepUp(ctx, 'user.password_reset');
     return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
       await this.directoryPermissions.assertPermissionTx(manager, ctx, PermissionFlag.USER_RESET_PASSWORD, 'Resetting passwords is not permitted.');
       const profile = await manager.findOne(StaffProfile, { where: { id }, relations: { user: true } });
@@ -1384,11 +1383,9 @@ export class StaffService {
    * profile's employment is set to inactive in the same transaction, so the scheduling and offer paths (which check
    * employment status) can no longer pick them. Only a never-activated invite with no history is removed (with its profile).
    *
-   * P2.8 — step-up reauth checked FIRST, before even loading the target: a hijacked-but-live session alone can never
-   * delete a user.
+   * Owner decision H87: no password re-entry, like Twenty (STAFF_DEACTIVATE and the owner scope still run).
    */
-  async deleteUser(ctx: AuthContext, id: string, currentPassword: string): Promise<void> {
-    await this.stepUpReauth.assertCurrentPassword(ctx, currentPassword);
+  async deleteUser(ctx: AuthContext, id: string): Promise<void> {
     let deletedUserId: string | null = null;
     await this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
       // Layer 2 (security review M1): the route's PermissionGuard(STAFF_DEACTIVATE) is re-checked here, so a direct
@@ -1412,13 +1409,12 @@ export class StaffService {
 
   /**
    * GDPR erasure of an already deleted Staff account (owner 0g; who may run it is FLAGGED for the owner in
-   * USER-DELETION.md: today the same people who may delete it — STAFF_DEACTIVATE, creator-private — with step-up reauth).
+   * USER-DELETION.md: today the same people who may delete it — STAFF_DEACTIVATE, creator-private; no password re-entry since owner decision H87).
    * The profile is found with its deleted account (`withDeleted`); `UserDeletionService.erasePersonalData` refuses
    * (409 USER_NOT_DELETED) an account that was not deleted first. Only core."user" is anonymised; the staff profile's own
    * personal fields are listed for the owner (payroll / right-to-work retention), not changed.
    */
-  async erasePersonalData(ctx: AuthContext, id: string, currentPassword: string): Promise<void> {
-    await this.stepUpReauth.assertCurrentPassword(ctx, currentPassword);
+  async erasePersonalData(ctx: AuthContext, id: string): Promise<void> {
     let erasedUserId: string | null = null;
     await this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
       if (!(await this.directoryPermissions.userHasPermissionTx(manager, ctx, PermissionFlag.STAFF_DEACTIVATE))) {
