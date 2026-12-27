@@ -67,6 +67,11 @@ interface ResolvedCredential {
   applicationTarget: ApplicationTarget | undefined;
   /** Cookie requests only: sha256 of the presented web-session credential, bound to the session row by assertActive (F-06). */
   webSessionTokenHash?: string;
+  /**
+   * C1 (L3 re-check after caching): set when this request's identity came from the user-session cache ('hit') or was just
+   * written to it ('filled'). If PostgreSQL then refuses the session, the guard deletes that entry.
+   */
+  sessionCache?: 'hit' | 'filled';
 }
 
 /**
@@ -129,6 +134,16 @@ export class JwtAuthGuard implements CanActivate {
       throw authUnavailable(error);
     }
 
+    try {
+      return await this.authorizeResolved(context, request, resolved);
+    } catch (error) {
+      // C1, L3: any 401 means the session is not (or no longer) usable — never leave its cache entry behind.
+      if (error instanceof UnauthorizedException) await this.dropRefusedSessionCacheEntry(resolved);
+      throw error;
+    }
+  }
+
+  private async authorizeResolved(context: ExecutionContext, request: AuthenticatedRequest, resolved: ResolvedCredential): Promise<boolean> {
     // P1C (FULL-ARCHITECTURE-UPGRADE-PLAN.md — P1 program): ONE consolidated, request-local
     // PostgreSQL security snapshot — see `AuthSecuritySnapshotService`'s own doc comment for the
     // full design, the authorization linearization point, and exactly what's reused unchanged
@@ -190,6 +205,19 @@ export class JwtAuthGuard implements CanActivate {
   }
 
   /**
+   * C1, L3 re-check after caching: PostgreSQL just refused (401) a session whose identity this request read from, or wrote
+   * to, the user-session cache — delete that entry, so a revoke racing the fill can never leave it behind. Awaited (bounded
+   * by the cache client's command timeout) so the next request can't race it; never throws (a failure is logged by the
+   * cache service, and the next request is refused by PostgreSQL again anyway).
+   */
+  private async dropRefusedSessionCacheEntry(resolved: ResolvedCredential): Promise<void> {
+    if (!resolved.sessionCache || !resolved.webSessionTokenHash) return;
+    await this.userSessionCache
+      .invalidateEntry(resolved.webSessionTokenHash, { sessionId: resolved.sid, userId: resolved.sub, organisationId: resolved.org })
+      .catch(() => undefined);
+  }
+
+  /**
    * Resolves to the `{sid, sub, org, applicationTarget}` lookup inputs the security snapshot
    * needs, from whichever credential transport the request actually carries — see this class's
    * own doc comment for the full precedence policy. Throws `UnauthorizedException` for every
@@ -227,11 +255,13 @@ export class JwtAuthGuard implements CanActivate {
       }
       const hash = hashWebSessionToken(cookieToken);
 
-      // Redis checkpoint — Twenty-style UserSession cache. A HIT here only shortcuts THIS identity
-      // lookup; it can never substitute for `SessionValidityService.assertActive()`, which still
-      // runs unconditionally below regardless of hit or miss — see `UserSessionCacheService`'s own
-      // doc comment for why a hit can never let a revoked/idle-expired session through.
+      // C1 session cache (USER_SESSION_CACHE_ENABLED). A HIT here only shortcuts THIS identity lookup (the statement below
+      // and its pool checkout); it never substitutes for the liveness check, which the security snapshot runs in
+      // PostgreSQL on every request, hit or miss — see `UserSessionCacheService`'s doc comment. A miss writes the entry
+      // BEFORE that check runs, so the check is the L3 re-read after caching: if it refuses the session, the entry is
+      // deleted again (`dropRefusedSessionCacheEntry`).
       let row = await timeStage('user_session_cache_get', () => this.userSessionCache.get(hash));
+      let sessionCache: ResolvedCredential['sessionCache'] = row ? 'hit' : undefined;
       if (!row) {
         const [dbRow] = await this.dataSource.query<
           Array<{ sessionId: string; userId: string; organisationId: string; applicationTarget: string; absoluteExpiresAt: string }>
@@ -241,6 +271,9 @@ export class JwtAuthGuard implements CanActivate {
         }
         row = dbRow;
         await timeStage('user_session_cache_set', () => this.userSessionCache.set(hash, dbRow));
+        // 'filled' whenever a write was attempted, even one reported as failed: a SET that timed out on the client may
+        // still land in Redis, and a refused session must not leave it behind.
+        if (this.userSessionCache.isEnabled()) sessionCache = 'filled';
       }
 
       // CSRF (P1C.1C brief §10): every unsafe (state-changing) cookie-authenticated request —
@@ -260,7 +293,7 @@ export class JwtAuthGuard implements CanActivate {
       }
 
       // F-06: the presented credential's hash travels with the lookup result, so the authoritative session check can bind it.
-      return { sid: row.sessionId, sub: row.userId, org: row.organisationId, applicationTarget: row.applicationTarget as ApplicationTarget, webSessionTokenHash: hash };
+      return { sid: row.sessionId, sub: row.userId, org: row.organisationId, applicationTarget: row.applicationTarget as ApplicationTarget, webSessionTokenHash: hash, sessionCache };
     }
 
     if (!bearerToken) {
