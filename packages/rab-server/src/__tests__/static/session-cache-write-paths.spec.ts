@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import * as ts from 'typescript';
 
 /**
  * Recruit prompt §7 (owner H47, SESSIONS-LIKE-TWENTY §6): the session-snapshot cache serves the sign-in check's input
@@ -12,6 +13,10 @@ import * as path from 'path';
  * file must either reach an invalidation primitive itself (one of INVALIDATION_PRIMITIVES), or be on REVIEWED_WITHOUT_DELETE
  * with the reason it is safe. A new writer fails this test until it is wired or reviewed. File-level on purpose: a finer
  * (per-function) check would be a parser; the integration tests prove each real path deletes at once.
+ *
+ * Comments never count, neither as a write nor as an invalidation: they are blanked first with the TypeScript parser's own
+ * comment ranges (`stripComments`), so a doc comment that quotes SQL is not a writer, and `//` inside a string or a
+ * template literal (a URL, SQL text) is never mistaken for a comment.
  */
 const SERVER_SRC = path.resolve(__dirname, '../..');
 
@@ -52,8 +57,6 @@ const REVIEWED_WITHOUT_DELETE: Readonly<Record<string, string>> = {
   'command/storage-migrate-local.command.ts': 'avatar_file_id / logo_file_id links only (display fields, never in the cached input)',
   'database/typeorm/core/mfa-schema-sql.ts':
     'SQL text of the MFA SECURITY DEFINER functions; MFA state is not in the cached input, and the TypeScript callers (mfa-management, mfa-login) revoke sessions and bumpUser',
-  'database/typeorm/core/metadata-tables-sql.ts': "matched by a doc comment only (test teardowns' TRUNCATE core.organisation CASCADE); its SQL writes the workspace metadata tables",
-  'database/typeorm/core/metadata-version-sql.ts': "matched by a doc comment only (the fixture's TRUNCATE core.organisation CASCADE); its SQL writes workspace_metadata_state",
   'database/typeorm/core/worker-dispatch-pointer-sql.ts': "invite expiry: status 'invited' → 'invite_expired' only; an invited account has never signed in, so it has no session",
   'database/typeorm/scripts/generate-workspace-fingerprints.ts': 'offline script against a scratch database',
   'database/typeorm/scripts/migrate/owner-login/owner-login-lifecycle-check.ts': 'migration-time owner-login check (runs before the process serves traffic)',
@@ -100,12 +103,48 @@ const PATTERNS = Object.entries(TABLES).map(([table, entity]) => ({ table, patte
 const INVALIDATES = new RegExp(String.raw`\b(?:${INVALIDATION_PRIMITIVES.join('|')})\s*\(`);
 const rel = (file: string) => path.relative(SERVER_SRC, file).split(path.sep).join('/');
 
+/**
+ * The source with every comment replaced by spaces (newlines kept). Comment ranges come from the TypeScript parser: the
+ * leading and trailing comment trivia of every node and of the end-of-file token. Text inside string, template and regex
+ * literals is never trivia, so it is never touched.
+ */
+export function stripComments(text: string, fileName = 'file.ts'): string {
+  const source = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, false, ts.ScriptKind.TS);
+  const ranges = new Map<number, number>();
+  const collect = (pos: number) => {
+    for (const r of [...(ts.getLeadingCommentRanges(text, pos) ?? []), ...(ts.getTrailingCommentRanges(text, pos) ?? [])]) ranges.set(r.pos, r.end);
+  };
+  const visit = (node: ts.Node) => {
+    collect(node.getFullStart());
+    collect(node.getEnd());
+    node.forEachChild(visit);
+  };
+  visit(source);
+  collect(source.endOfFileToken.getFullStart());
+  let out = '';
+  let at = 0;
+  for (const [start, end] of [...ranges.entries()].sort((a, b) => a[0] - b[0])) {
+    if (start < at) continue;
+    out += text.slice(at, start) + text.slice(start, end).replace(/[^\n]/g, ' ');
+    at = end;
+  }
+  return out + text.slice(at);
+}
+
+/** Tables `text` writes, and whether it reaches an invalidation primitive; comments never count for either. */
+export function scanWrites(text: string): { tables: string[]; invalidates: boolean } {
+  const code = stripComments(text);
+  return { tables: PATTERNS.filter(({ patterns }) => patterns.some((p) => p.test(code))).map(({ table }) => table), invalidates: INVALIDATES.test(code) };
+}
+
 function writers(): Map<string, { tables: string[]; invalidates: boolean }> {
   const found = new Map<string, { tables: string[]; invalidates: boolean }>();
   for (const file of sources(SERVER_SRC)) {
     const text = fs.readFileSync(file, 'utf8');
-    const tables = PATTERNS.filter(({ patterns }) => patterns.some((p) => p.test(text))).map(({ table }) => table);
-    if (tables.length > 0) found.set(rel(file), { tables, invalidates: INVALIDATES.test(text) });
+    // Cheap pre-filter on the raw text; only a candidate is parsed.
+    if (!PATTERNS.some(({ patterns }) => patterns.some((p) => p.test(text)))) continue;
+    const scanned = scanWrites(text);
+    if (scanned.tables.length > 0) found.set(rel(file), scanned);
   }
   return found;
 }
@@ -123,6 +162,17 @@ describe('§7 session-snapshot cache: every writer of a cached sign-in input del
     ]) {
       expect(found.get(file)?.invalidates).toBe(true);
     }
+  });
+
+  it('a comment is never a write or an invalidation; SQL in strings and templates (even next to a URL) still is', () => {
+    expect(scanWrites(`/** test teardowns run TRUNCATE core.organisation CASCADE */\nexport const x = 1;`).tables).toEqual([]);
+    expect(scanWrites(`// UPDATE core."user" SET status = 'suspended'\nconst y = 2; /* DELETE FROM core.user_role */`).tables).toEqual([]);
+    expect(scanWrites(`await m.query('UPDATE core.user_role SET x = 1'); // bumpUser(m, id) later`)).toEqual({ tables: ['user_role'], invalidates: false });
+    expect(scanWrites("const u = 'https://example.test'; await m.query(`DELETE FROM core.refresh_token WHERE note = 'a//b'`);").tables).toEqual(['refresh_token']);
+    expect(scanWrites("await m.query(`/* not a comment: SQL text */ UPDATE core.platform_config SET a = 1`); await this.v.bumpOrganisation(m, o);")).toEqual({
+      tables: ['platform_config'],
+      invalidates: true,
+    });
   });
 
   it('no writer is left without an invalidation primitive or a reviewed reason', () => {
