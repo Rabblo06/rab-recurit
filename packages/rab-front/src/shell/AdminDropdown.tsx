@@ -8,6 +8,7 @@ import {
 } from '@tabler/icons-react';
 import { cycleTheme, getTheme, type Theme } from '../shared/lib/theme';
 import { useQuery } from '@tanstack/react-query';
+import { freshAnswer } from '../shared/lib/query/fresh-answer';
 import { api } from '../shared/api';
 import Avatar from '../shared/components/Avatar';
 import { useCurrentProfile } from '../shared/hooks/useCurrentProfile';
@@ -39,12 +40,12 @@ export default function AdminDropdown({ open, onClose, onLogout, triggerRef }: {
   const { data: profile } = useCurrentProfile();
   const operational = !!me?.roles?.some((role) => role === 'manager' || role === 'ceo');
   const mayCreateManager = operational && !!(me?.isPlatformAdmin || me?.roles.includes('ceo'));
-  const { data: caps } = useQuery({
+  const caps = freshAnswer(useQuery({
     queryKey: ['auth', 'capabilities'],
     enabled: open && operational,
     queryFn: async () => (await api.get<Record<string, boolean>>('/auth/capabilities')).data,
     staleTime: 300_000,
-  });
+  })); // §4.4: never a cached permission answer
   const mayAddStaff = operational && caps?.['staff.create'] === true;
   const mayAddVenueManager = operational && !mayCreateManager && caps?.['venue_manager.create'] === true;
   const fullName = [profile?.firstName, profile?.lastName].filter(Boolean).join(' ');

@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { freshAnswer } from '../../shared/lib/query/fresh-answer';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   IconAlertCircle,
@@ -301,7 +302,7 @@ export default function VenueOfferPipeline() {
     staleTime: 300_000,
   });
   const canSendOffer =
-    capabilities.data?.['offer.send'] === true &&
+    freshAnswer(capabilities)?.['offer.send'] === true && // §4.4: never a cached permission answer
     Array.isArray(me.data?.roles) &&
     !me.data!.roles.includes('venue_manager');
   const avatarIds = [
