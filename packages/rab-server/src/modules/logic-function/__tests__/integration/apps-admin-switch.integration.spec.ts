@@ -54,6 +54,8 @@ describeIfDb('Apps / logic functions: the H80 admin switch (integration)', () =>
     expect(status(await createFn(t))).toEqual(NOT_AVAILABLE);
     expect(status(await http().get(`/rest/v1/logic-functions/${randomUUID()}`).set(bearer(t)))).toEqual(NOT_AVAILABLE);
     expect(status(await http().post('/rest/v1/logic-functions/test').set(bearer(t)).send({ mode: 'code', source: CALC, timeoutSeconds: 30, input: CALC_INPUT }))).toEqual(NOT_AVAILABLE);
+    // Review Low-1 of #494: the lookups route (LogicFunctionRunGuard, the switch at the guard) gives the same uniform 404.
+    expect(status(await http().get('/rest/v1/logic-function-lookups').set(bearer(t)))).toEqual(NOT_AVAILABLE);
     const custom = await http().get('/rest/v1/apps/custom').set(bearer(t));
     expect(custom.status).toBe(200);
     expect(custom.body.logicFunctions).toMatchObject({ available: false, count: 0, items: [] });
