@@ -6,12 +6,11 @@ name: ci-iphone
 
 on:
   workflow_dispatch:
+  # CI speed Step 2 (owner: nothing skipped on main; review L-1): every push to main runs it, unfiltered. Pushes to other
+  # branches no longer start it (before, any branch push touching these paths did): a PR runs it through the filter below,
+  # and macOS runners are capped at 5 concurrent jobs.
   push:
-    paths:
-      - 'packages/rab-iphone/**'
-      # Shared money-display cases, bundled into the unit tests (project.yml).
-      - 'packages/rab-shared/src/utils/money-format-cases.json'
-      - '.github/workflows/ci-iphone.yaml'
+    branches: [main]
   pull_request:
     paths:
       - 'packages/rab-iphone/**'

@@ -22,6 +22,9 @@
  *   6. The gate's `if:` is exactly always(), never `!cancelled()` (in a cancelled run that gate would be "skipped", and
  *      branch protection counts a skipped required check as passing; always() runs it and it fails). A required gate workflow has no paths/paths-ignore on pull_request (a required check that never starts
  *      blocks the merge), and cancels in progress only on pull_request: a push to main is grouped by its own commit.
+ *   8. Every workflow in the folder (review I-5 / L-1): one with a pull_request trigger cancels in progress only on
+ *      pull_request, and groups a push by its commit when it has a push trigger; no workflow path-filters its push trigger
+ *      (owner rule: nothing skipped on main).
  *   7. ci-security: CodeQL, rls-coverage and image-gate are skipped only on a pull_request whose `changes` succeeded and
  *      whose output for that job (code, rls, image) is exactly 'false' (each job's `if:` is checked verbatim), and the
  *      gate's Python, run here, accepts that skip and nothing else (push, schedule, dispatch, a failed filter, a missing
@@ -311,11 +314,33 @@ function checkSecurity(dir, problems) {
   return problems;
 }
 
+/** 8. above: every workflow file in the folder, required or not. */
+function checkAllWorkflows(dir, problems) {
+  for (const file of fs.readdirSync(dir).filter((f) => /\.ya?ml$/.test(f)).sort()) {
+    const wf = readWorkflow(dir, file);
+    const on = wf?.on && typeof wf.on === 'object' ? wf.on : {};
+    const push = on.push;
+    if (push && typeof push === 'object' && (push.paths !== undefined || push['paths-ignore'] !== undefined)) {
+      problems.push(`${file}: on.push has a paths filter; a push to main must run it every time`);
+    }
+    if (!('pull_request' in on)) continue;
+    const c = wf?.concurrency;
+    if (!c || typeof c !== 'object') {
+      problems.push(`${file}: a pull_request workflow without a concurrency block`);
+      continue;
+    }
+    if (c['cancel-in-progress'] !== PR_ONLY_CANCEL) problems.push(`${file}: cancel-in-progress is ${JSON.stringify(c['cancel-in-progress'])}, must be ${PR_ONLY_CANCEL} (never cancel main)`);
+    if ('push' in on && !String(c.group || '').includes(MAIN_BY_COMMIT)) problems.push(`${file}: concurrency group ${JSON.stringify(c.group)} must group a push by its commit (${MAIN_BY_COMMIT})`);
+  }
+  return problems;
+}
+
 function check(dir) {
   const problems = [];
   checkChangedFiles(dir, problems);
   for (const [file, spec] of Object.entries(GATED)) checkGated(dir, file, spec, problems);
   checkSecurity(dir, problems);
+  checkAllWorkflows(dir, problems);
   return problems;
 }
 

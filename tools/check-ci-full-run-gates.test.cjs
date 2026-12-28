@@ -198,3 +198,18 @@ test('a required gate with !cancelled() is refused (a skipped required check cou
     assert.ok(check(dir).some((p) => p.startsWith(`${file}: `) && p.includes('must be exactly always()')), file);
   }
 });
+
+test('every workflow: a push paths filter, or a non-required PR workflow that cancels main, is refused (review L-1 / I-5)', () => {
+  const extra = (name, text) => {
+    const dir = copyWith();
+    fs.writeFileSync(path.join(dir, name), text);
+    return check(dir);
+  };
+  const base = "on:\n  pull_request:\n    paths: ['x/**']\n  push:\n    branches: [main]\n";
+  const good = "concurrency:\n  group: x-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}\n  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\njobs: {}\n";
+  assert.deepEqual(extra('ci-extra.yaml', `name: x\n${base}${good}`), []);
+  assert.ok(extra('ci-extra.yaml', `name: x\n${base}concurrency:\n  group: x-\${{ github.ref }}\n  cancel-in-progress: true\njobs: {}\n`).some((p) => p.startsWith('ci-extra.yaml: cancel-in-progress is true')));
+  assert.ok(extra('ci-extra.yaml', `name: x\n${base}concurrency:\n  group: x-\${{ github.ref }}\n  cancel-in-progress: \${{ github.event_name == 'pull_request' }}\njobs: {}\n`).some((p) => p.startsWith('ci-extra.yaml: concurrency group')));
+  assert.ok(extra('ci-extra.yaml', `name: x\n${base}jobs: {}\n`).some((p) => p.startsWith('ci-extra.yaml: a pull_request workflow without a concurrency block')));
+  assert.ok(extra('ci-extra.yaml', `name: x\non:\n  push:\n    branches: [main]\n    paths: ['x/**']\njobs: {}\n`).some((p) => p.startsWith('ci-extra.yaml: on.push has a paths filter')));
+});
