@@ -1,7 +1,7 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { api } from '../../shared/api';
-import ConfirmEmailChange from './ConfirmEmailChange';
+import ConfirmEmailChange, { ENROL_FIRST } from './ConfirmEmailChange';
 
 jest.mock('../../shared/api', () => ({ api: { post: jest.fn() } }));
 const post = api.post as jest.Mock;
@@ -33,11 +33,13 @@ it('shows the server refusal for an invalid or expired link', async () => {
 });
 
 it('owner H123: while the organisation requires two-factor and the person has not set it up, the server refusal is shown and nothing is confirmed', async () => {
-  const message = 'Your organisation requires two-factor authentication. Set it up, then open this link again.';
-  post.mockRejectedValue({ response: { status: 403, data: { statusCode: 403, code: 'STEP_UP_MFA_ENROLMENT_REQUIRED', message } } });
+  // The code alone decides the text, whatever message came with it.
+  const message = 'Forbidden resource';
+  post.mockRejectedValue({ response: { status: 403, data: { statusCode: 403, code: 'STEP_UP_MFA_ENROLMENT_REQUIRED', reason: 'ORGANISATION_REQUIRES_TWO_FACTOR', message } } });
   mount('?token=' + 'e'.repeat(64));
   fireEvent.click(screen.getByRole('button', { name: 'Confirm this email' }));
-  expect(await screen.findByRole('alert')).toHaveTextContent(message);
+  expect(await screen.findByRole('alert')).toHaveTextContent(ENROL_FIRST);
+  expect(ENROL_FIRST).toBe('Your organisation requires two-factor authentication. Set it up in Settings → Security, then request the email change again.');
   expect(screen.queryByRole('heading', { name: 'Email confirmed' })).toBeNull();
   expect(post).toHaveBeenCalledTimes(1);
 });

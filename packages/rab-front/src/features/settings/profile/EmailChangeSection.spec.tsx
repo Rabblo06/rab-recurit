@@ -400,6 +400,35 @@ describe('EmailChangeSection — a person changes their own email (owner H103, l
     });
   });
 
+  it('owner H123: the set-up-first line is the server\'s own text (#557)', () => {
+    expect(COPY.enrolFirst).toBe(
+      'Your organisation requires two-factor authentication. Set it up in Settings → Security, then request the email change again.',
+    );
+  });
+
+  it('a resend refused with 403 STEP_UP_MFA_ENROLMENT_REQUIRED (owner H123) shows the set-up-first text and sends no link', async () => {
+    mockApi.post.mockRejectedValueOnce(
+      refusal(403, {
+        code: 'STEP_UP_MFA_ENROLMENT_REQUIRED',
+        reason: 'ORGANISATION_REQUIRES_TWO_FACTOR',
+      }),
+    );
+    mount({
+      ...allowed,
+      pendingEmailChange: {
+        email: 'new@example.test',
+        resendAvailableAt: null,
+        expiresAt: null,
+      },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Resend link' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      COPY.enrolFirst,
+    );
+    expect(screen.queryByText(/We sent a new link/)).toBeNull();
+    expect(mockApi.post).toHaveBeenCalledTimes(1);
+  });
+
   it('a resend answered 404 (nothing pending any more) ends the waiting state and says so', async () => {
     mockApi.post.mockRejectedValueOnce(
       refusal(404, { code: 'EMAIL_CHANGE_NOT_PENDING' }),

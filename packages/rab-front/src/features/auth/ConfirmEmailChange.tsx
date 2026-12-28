@@ -12,6 +12,10 @@ import { getApiErrorMessage } from '../../shared/lib/apiError';
  * does the account's email change (and every existing session ends). Nothing happens until the person presses the
  * button, so a mail scanner that merely opens the link cannot confirm the change.
  */
+/** The server's text for the H123 refusal (#557); the same line as EmailChangeSection's `COPY.enrolFirst`. */
+export const ENROL_FIRST =
+  'Your organisation requires two-factor authentication. Set it up in Settings → Security, then request the email change again.';
+
 export default function ConfirmEmailChange() {
   const [params] = useSearchParams();
   // The token is read once and kept here; the address bar and this history entry lose it at once (as
@@ -34,9 +38,15 @@ export default function ConfirmEmailChange() {
       setDone(true);
     } catch (err: any) {
       // Owner H123: a 403 STEP_UP_MFA_ENROLMENT_REQUIRED (the organisation requires two-factor and the person hasn't set
-      // it up) shows the server's own message, like every other refusal here.
+      // it up) gets the server's own text for it (#557), so it reads the same even if the message were filtered.
       const fallback = 'This confirmation link is invalid or has expired.';
-      setError(getApiErrorMessage(err, { fallback, messages: { unauthorized: fallback, not_found: fallback } }));
+      setError(
+        getApiErrorMessage(err, {
+          fallback,
+          messages: { unauthorized: fallback, not_found: fallback },
+          codes: { STEP_UP_MFA_ENROLMENT_REQUIRED: ENROL_FIRST },
+        }),
+      );
     } finally {
       setLoading(false);
     }

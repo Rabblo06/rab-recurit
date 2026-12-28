@@ -14,8 +14,8 @@ import type { CurrentProfile } from '../../../shared/hooks/useCurrentProfile';
  *   password. A 403 `STEP_UP_MFA_REQUIRED` (status stale) reveals the code field.
  * - Owner H123 (27 Dec 22:40): while the organisation's "Require two-factor" switch is on and the person hasn't set
  *   two-factor up, the server refuses until they enrol: `GET /profile` says `TWO_FACTOR_ENROLMENT_REQUIRED`, and the
- *   request (if the profile was stale) answers 403 `STEP_UP_MFA_ENROLMENT_REQUIRED`. Both show the same set-up-first
- *   line. The server decides; this screen only says why.
+ *   request or resend (if the profile was stale) answers 403 `STEP_UP_MFA_ENROLMENT_REQUIRED`. All show the
+ *   server's set-up-first text. The server decides; this screen only says why.
  * - Nothing changes yet: the server mails a link to the new address (valid 1 hour) and the email changes only when the
  *   link is opened (ConfirmEmailChange). Until then this section says "check your new inbox" and offers a resend after
  *   the server's cool-down. The countdown is display only; the server enforces it.
@@ -62,8 +62,9 @@ export const COPY = {
     'That email change has ended. Choose “Change email” to start again.',
   failed: 'Could not start the email change. Please try again.',
   resendFailed: 'Could not send a new link. Please try again.',
+  // The server's own text for this refusal (#557); keep the two in step.
   enrolFirst:
-    'Your organisation requires two-factor authentication. Set it up in Settings → Security, then change your email.',
+    'Your organisation requires two-factor authentication. Set it up in Settings → Security, then request the email change again.',
 } as const;
 
 type FieldError = { field: 'email' | 'code' | 'form'; message: string };
@@ -274,6 +275,12 @@ export default function EmailChangeSection({
             Date.now() +
             (typeof after === 'number' && after > 0 ? after : 60) * 1000,
         });
+      } else if (
+        e?.response?.data?.code === 'STEP_UP_MFA_ENROLMENT_REQUIRED'
+      ) {
+        // Owner H123: no new link until two-factor is set up.
+        setError({ field: 'form', message: COPY.enrolFirst });
+        void qc.invalidateQueries({ queryKey: ['profile'] });
       } else if (e?.response?.status === 404) {
         // EMAIL_CHANGE_NOT_PENDING: expired or already confirmed.
         setPending(null);
