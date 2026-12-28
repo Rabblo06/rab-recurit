@@ -6,6 +6,7 @@ import { readSemanticPosture, semanticDriftFromSnapshot } from '../../database/p
 import { GRANT_PARITY_ORDER_SQL, GRANT_PARITY_TARGETS } from '../../database/typeorm/core/grant-parity-guard-sql';
 import { BUG023_PARITY_TRIGGERS_ADDED, BUG023_TRUNCATE_TABLES } from '../../database/typeorm/core/grant-parity-truncate-sql';
 import { PAYROLL_ADJUSTMENT_PARITY_TRIGGERS } from '../../database/typeorm/core/payroll-adjustment-sql';
+import { MFA_ISSUED_RECOVERY_CODE_PARITY_TRIGGERS } from '../../database/typeorm/core/mfa-issued-recovery-code-sql';
 import { HOLIDAY_PAY_PARITY_TRIGGERS } from '../../database/typeorm/core/payroll-holiday-pay-sql';
 import { PREAUTH_FORCE_TABLES } from '../../database/typeorm/core/preauth-force-sql';
 import { STAFF_TIME_OFF_PARITY_TRIGGERS } from '../../database/typeorm/core/staff-time-off-sql';
@@ -217,9 +218,10 @@ suite('owner-login guards (real PostgreSQL, as crewflow_owner)', () => {
       );
       // + the parity triggers later migrations add with the same reviewed function: core.staff_role_rate 1786722210000,
       // core.shift_resolved_rate 1786722220000, core.payroll_adjustment 1786723100000, core.organisation_payroll_setting and
-      // core.payroll_record_holiday_pay 1786723110000, core.staff_time_off 1786723230000, core.report_export 1786723410000, and
+      // core.payroll_record_holiday_pay 1786723110000, core.staff_time_off 1786723230000, core.report_export 1786723410000,
+      // core.mfa_issued_recovery_code 1786724412000, and
       // BUG-023's 29 TRUNCATE guards 1786724420000 (its report_export DELETE guard replaces the row-level one under the same name).
-      expect(rows[0]!.n).toBe(Object.values(GRANT_PARITY_TARGETS).reduce((n, ops) => n + ops.length, 0) + PAYROLL_ADJUSTMENT_PARITY_TRIGGERS.length + HOLIDAY_PAY_PARITY_TRIGGERS.length + STAFF_ROLE_RATE_PARITY_TRIGGERS.length + SHIFT_RESOLVED_RATE_PARITY_TRIGGERS.length + STAFF_TIME_OFF_PARITY_TRIGGERS.length + REPORT_EXPORT_PARITY_TRIGGERS.length + BUG023_PARITY_TRIGGERS_ADDED.length);
+      expect(rows[0]!.n).toBe(Object.values(GRANT_PARITY_TARGETS).reduce((n, ops) => n + ops.length, 0) + PAYROLL_ADJUSTMENT_PARITY_TRIGGERS.length + HOLIDAY_PAY_PARITY_TRIGGERS.length + STAFF_ROLE_RATE_PARITY_TRIGGERS.length + SHIFT_RESOLVED_RATE_PARITY_TRIGGERS.length + STAFF_TIME_OFF_PARITY_TRIGGERS.length + REPORT_EXPORT_PARITY_TRIGGERS.length + MFA_ISSUED_RECOVERY_CODE_PARITY_TRIGGERS.length + BUG023_PARITY_TRIGGERS_ADDED.length);
     });
 
     it('PAY-1b: an operation crewflow_app lacked entirely is refused per statement, even when RLS leaves no row', async () => {
