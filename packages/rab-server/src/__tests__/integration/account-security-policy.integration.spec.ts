@@ -370,7 +370,10 @@ describeIfDb('account security step 1 — optional 2FA, verified everywhere once
     expect((await mobileReq('post', '/rest/v1/auth/mfa/disable', accessToken).send({ currentPassword: staff.password, code: recoveryCodes[0] })).status).toBe(403);
     expect((await mfaRow(staff.userId)).totp_enabled).toBe(true);
     const off = await mobileReq('post', '/rest/v1/auth/mfa/disable', accessToken).send({ currentPassword: staff.password, code: fresh[0] });
-    expect(off.status).toBe(204);
+    // Owner rules R.1 (26 Dec): signed out on every device, this one included.
+    expect(off.status).toBe(200);
+    expect(off.body).toEqual({ signedOut: true });
+    expect((await mobileReq('get', '/rest/v1/auth/me', accessToken)).status).toBe(401);
     const row = await mfaRow(staff.userId);
     expect(row).toMatchObject({ totp_enabled: false, totp_secret_encrypted: null, totp_last_used_step: null, mfa_enabled_at: null });
     expect((await owner.query(`SELECT count(*)::int AS n FROM core.user_mfa_recovery_code WHERE user_id = $1`, [staff.userId]))[0].n).toBe(0);
