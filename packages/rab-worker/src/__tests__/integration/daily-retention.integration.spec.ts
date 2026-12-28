@@ -168,22 +168,15 @@ describe('daily retention job (idle-quiet E)', () => {
     const outbox = first.steps.find((s) => s.step === 'outbox')!;
     if (outbox.capped !== true) {
       // Diagnostic only (run 52223485341 saw capped=false once; cause unknown): read-only, superuser, nothing asserted.
-      // Rows gone → something else deleted them during the sweep; rows still SENT and past the window → the sweep could not
-      // see or lock them (another session held them). Other sessions on this database show who could have.
+      // Rows gone → the sweep (or something else) deleted more than the bound; rows still SENT and past the window → the
+      // sweep could not see or lock them. Only the test's own rows are read (owner H167: no other session's SQL in CI logs).
       const own = await adminDataSource.query(
         `SELECT id, status, organisation_id = $2 AS own_org, round(extract(epoch FROM now() - sent_at) / 86400) AS sent_days_ago
            FROM core.email_outbox WHERE id = ANY ($1::uuid[]) ORDER BY id`,
         [ids, org.id],
       );
-      const sessions = await adminDataSource.query(
-        `SELECT pid, usename, application_name, state, wait_event_type, backend_xid IS NOT NULL AS has_xid,
-                round(extract(epoch FROM now() - xact_start)) AS xact_seconds, left(query, 80) AS query
-           FROM pg_stat_activity
-          WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
-          ORDER BY xact_start NULLS LAST`,
-      );
       // eslint-disable-next-line no-console
-      console.error('daily-retention batches diagnostic', JSON.stringify({ step: outbox, fixtureRowsLeft: own.length, own, sessions }, null, 1));
+      console.error('daily-retention batches diagnostic', JSON.stringify({ step: outbox, fixtureRowsLeft: own.length, own }, null, 1));
     }
     expect(outbox.capped).toBe(true);
     const left = async () => (await Promise.all(ids.map((id) => exists('email_outbox', id)))).filter(Boolean).length;
