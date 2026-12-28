@@ -18,7 +18,7 @@ import {
   withBusinessSchemaScope,
 } from './business-tables';
 import { SchemaResolverService, workspaceSchemaName } from './schema-resolver.service';
-import { TenantContextService } from './tenant-context.service';
+import { SEARCH_PATH_PIN_ITEM, TenantContextService } from './tenant-context.service';
 import { WorkspaceExecutionContext } from './workspace-execution-context';
 
 // C2-1: these binder fakes have no real QueryRunner/DataSource, so the entity-metadata binding is the identity here (the
@@ -75,9 +75,12 @@ const resolverFor = (schema: string) =>
       return schema;
     }),
   }) as unknown as SchemaResolverService;
-/** The statements a manager received that name search_path (recruit §8, S8-2: none from TenantContextService). */
+/**
+ * The statements a manager received that name search_path OTHER than through TenantContextService's one fixed,
+ * transaction-local pin item (recruit §8, S8-2: no bound search_path from TenantContextService; H144 (b): only the pin).
+ */
 const searchPathCalls = (m: EntityManager) =>
-  ((m.query as jest.Mock).mock.calls as Array<[string, unknown[]?]>).filter(([sql]) => String(sql).includes('search_path'));
+  ((m.query as jest.Mock).mock.calls as Array<[string, unknown[]?]>).filter(([sql]) => String(sql).split(SEARCH_PATH_PIN_ITEM).join('').includes('search_path'));
 const CTX = { organisationId: '22222222-3333-4444-8555-666666666666', workspaceId: WS, userId: '33333333-4444-4555-8666-777777777777', role: 'manager' };
 
 // Restore (never just delete) whatever the run started with: the C2 trap CI job sets it for the whole run.
@@ -260,7 +263,7 @@ describe('the binders bind it (and nothing leaks across transactions)', () => {
     expect(peekBusinessSchema(managers[0]!)).toBeUndefined();
     const exec = new WorkspaceExecutionContext(dataSourceOf(managers), resolverFor(OTHER_SCHEMA));
     await expect(exec.run(CTX, async () => 'never')).rejects.toThrow(BusinessTablesError);
-    expect((managers[1]!.query as jest.Mock).mock.calls.some(([sql]) => String(sql).includes(`set_config('search_path'`))).toBe(false);
+    expect((managers[1]!.query as jest.Mock).mock.calls.some(([sql]) => String(sql).split(SEARCH_PATH_PIN_ITEM).join('').includes(`set_config('search_path'`))).toBe(false);
   });
 
   it('runInTenantContext: "core" with no workspace; the workspace schema with a workspace (Part C4: no off mode)', async () => {

@@ -3,6 +3,7 @@ import { DataSource, EntityManager } from 'typeorm';
 
 import { JIT_OFF_SET_CONFIG } from '../../worker-shared/jit-off.constants';
 import { installSessionRoleResetOnDataSource } from '../../../database/postgres/session-role-reset';
+import { RUNTIME_SEARCH_PATH_MODE, RuntimeSearchPathMode } from '../../../database/postgres/runtime-search-path';
 import { databaseMetrics, DbPoolName } from '../../../database/runtime/database-metrics';
 import { PgReplicaService } from '../../../database/runtime/replica/pg-replica.service';
 import { timeStage } from '../../observability/request-context';
@@ -108,6 +109,24 @@ export interface BindExtras {
 export const TX_ROLE_RESET_ITEM = `set_config('role', NULL, true)`;
 
 /**
+ * H144 (b) (owner 2026-12-28 09:00; SQL draft plan-docs/587-h144-SQL-DRAFT.md): the tenant binders' transaction-local
+ * search_path pin. A FIXED value written into the statement text (never a bound parameter), equal to the pools' startup
+ * pin (create-pg-pool.ts PG_PINNED_SEARCH_PATH, asserted by tenant-context.service.spec.ts). The startup option alone is
+ * lost if a connection pooler drops startup options (review L-2 of #587); this item puts the pin back on every tenant
+ * transaction whichever backend serves it, so a planted `ALTER ROLE / ALTER DATABASE ... SET search_path` never reaches
+ * one. Transaction-local like every other item: it reverts at COMMIT / ROLLBACK. Only the TENANT binders carry it (the
+ * resetRole variant of bindGucsSql: runInTenantContext / runInWorkspaceContext / bindCoreIdentityGucs; and
+ * MEMBERSHIP_BIND_SQL). bindMaintenanceSessionGucs is unchanged (its two callers are listed in the SQL draft, with the
+ * owner's options for them). Option N ('server-default') leaves every statement exactly as before.
+ */
+export const SEARCH_PATH_PIN_ITEM = `set_config('search_path', 'pg_catalog,pg_temp', true)`;
+
+/** The suffix the tenant binders append after their last item: the pin under option P, nothing under option N. */
+export function tenantSearchPathPinSuffix(mode: RuntimeSearchPathMode = RUNTIME_SEARCH_PATH_MODE): string {
+  return mode === 'pinned' ? `, ${SEARCH_PATH_PIN_ITEM}` : '';
+}
+
+/**
  * The identity items every binding SELECT sets, with $1..$5 = organisation, workspace, user, role, actor type. The ONE
  * place the rab.* identity GUCs are spelled (worker-actor-type-trusted-only.spec.ts counts them); MEMBERSHIP_BIND_SQL
  * reuses it with its own value expressions.
@@ -117,22 +136,24 @@ const IDENTITY_BIND_ITEMS = `set_config('rab.organisation_id', $1, true), set_co
 
 /**
  * T-1: the one binding statement. The GUC names and the `'on'` literal are constants; every request-derived value is a
- * bound parameter ($1-$5). Recruit §8 (S8-2): it no longer carries search_path. Exported for the exact-text tests.
+ * bound parameter ($1-$5). Recruit §8 (S8-2): no bound search_path any more; H144 (b): the tenant (resetRole) variant ends
+ * with the fixed SEARCH_PATH_PIN_ITEM under option P. Exported for the exact-text tests.
  * `jit = off` (engine/worker-shared/jit-off.constants.ts; M9 load test §4.1, owner decision 49 and 2026-12-09): the RLS sub-plans push
  * list queries past jit_above_cost, and PostgreSQL then JIT-compiles them on every execution (up to 7 s of an 11 s attendance
  * page; it saturated the 2 database CPUs). Transaction-local like every GUC here, so it never outlives the transaction on a
  * pooled connection. Every caller of this statement gets it: runInTenantContext / runInWorkspaceContext (read-only and
  * replica reads included), bindCoreIdentityGucs and bindMaintenanceSessionGucs.
  */
-export function bindGucsSql(extras: BindExtras = {}): string {
+export function bindGucsSql(extras: BindExtras = {}, mode: RuntimeSearchPathMode = RUNTIME_SEARCH_PATH_MODE): string {
   const items =
     IDENTITY_BIND_ITEMS +
     (extras.readOnly ? `, set_config('transaction_read_only', 'on', true)` : '');
   // TO-1: the role reset and every set_config run inside a fenced subquery (OFFSET 0 is never flattened), and current_user /
   // session_user are read by the outer query, after it. Were that order ever reversed, the outer query would see the
   // un-reset role and the caller refuses the transaction (fail closed), never the opposite.
-  // sql-injection-reviewed: interpolates TX_ROLE_RESET_ITEM (a code constant) and `items` (built above from code constants and $n placeholders only).
-  if (extras.resetRole) return `SELECT current_user::text AS cu, session_user::text AS su FROM (SELECT ${TX_ROLE_RESET_ITEM}, ${items} OFFSET 0) AS bind`;
+  // H144 (b): the TENANT binder (resetRole) also pins search_path transaction-locally, after every other item.
+  // sql-injection-reviewed: interpolates TX_ROLE_RESET_ITEM and tenantSearchPathPinSuffix (code constants) and `items` (built above from code constants and $n placeholders only).
+  if (extras.resetRole) return `SELECT current_user::text AS cu, session_user::text AS su FROM (SELECT ${TX_ROLE_RESET_ITEM}, ${items}${tenantSearchPathPinSuffix(mode)} OFFSET 0) AS bind`;
   // sql-injection-reviewed: `items` is built above from code constants and $n placeholders only.
   return `SELECT ${items}, current_user::text AS cu, session_user::text AS su`;
 }
@@ -155,9 +176,12 @@ const MEMBERSHIP_BIND_VALUES: Record<string, string> = {
   '4': "''",
   '5': "''",
 };
-export const MEMBERSHIP_BIND_SQL =
-  // sql-injection-reviewed: interpolates TX_ROLE_RESET_ITEM and IDENTITY_BIND_ITEMS (code constants) with $1..$5 replaced by the code constants above; every value is a bound $n parameter.
-  `SELECT b.user_id, b.organisation_id, b.workspace_id, current_user::text AS cu, session_user::text AS su FROM (SELECT m.user_id, m.organisation_id, m.workspace_id, ${TX_ROLE_RESET_ITEM}, ${IDENTITY_BIND_ITEMS.replace(/\$([1-5])\b/g, (_, n: string) => MEMBERSHIP_BIND_VALUES[n]!)} FROM core.resolve_membership_for_session($1) AS m WHERE m.user_id::text = $2 AND m.organisation_id::text = $3 OFFSET 0) AS b`;
+/** MEMBERSHIP_BIND_SQL for a given search_path mode (H144 (b): the pin is the last item under option P). Exported for the exact-text tests. */
+export function membershipBindSql(mode: RuntimeSearchPathMode = RUNTIME_SEARCH_PATH_MODE): string {
+  // sql-injection-reviewed: interpolates TX_ROLE_RESET_ITEM, IDENTITY_BIND_ITEMS and tenantSearchPathPinSuffix (code constants) with $1..$5 replaced by the code constants above; every value is a bound $n parameter.
+  return `SELECT b.user_id, b.organisation_id, b.workspace_id, current_user::text AS cu, session_user::text AS su FROM (SELECT m.user_id, m.organisation_id, m.workspace_id, ${TX_ROLE_RESET_ITEM}, ${IDENTITY_BIND_ITEMS.replace(/\$([1-5])\b/g, (_, n: string) => MEMBERSHIP_BIND_VALUES[n]!)}${tenantSearchPathPinSuffix(mode)} FROM core.resolve_membership_for_session($1) AS m WHERE m.user_id::text = $2 AND m.organisation_id::text = $3 OFFSET 0) AS b`;
+}
+export const MEMBERSHIP_BIND_SQL = membershipBindSql();
 
 /** A session's live membership, as core.resolve_membership_for_session returned it (and as it is now bound). */
 export interface SessionMembership {
@@ -434,7 +458,7 @@ export class TenantContextService {
     // Reset the optional read-only roster capability and the org-admin Assigned Staff scope (VenueManagerService) on every
     // transaction; only the service method that needs one binds it, after this.
     // T-1: when the caller asked for a read-only transaction (ST-02) transaction_read_only is set in this same SELECT,
-    // transaction-local like the identity GUCs. Recruit §8 (S8-2): no search_path here any more (runtime-search-path.ts).
+    // transaction-local like the identity GUCs. Recruit §8 (S8-2): no bound search_path any more; H144 (b): the fixed pin item ends this SELECT under option P.
     const identity = await runBindStatement((sql, params) => manager.query(sql, params), ctx, { ...extras, resetRole: true });
     if (!identity || identity.cu !== identity.su) throw new TenantSessionRoleError(String(identity?.cu), String(identity?.su));
   }

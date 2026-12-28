@@ -260,7 +260,9 @@ export class PgReplicaService implements OnModuleInit, OnApplicationShutdown {
 
   private async validate(): Promise<void> {
     const production = this.options.production ?? isPgProductionEnvironment(this.options.env ?? process.env);
-    const result = await validateReplica({ primary: this.primaryQuery, replica: this.replicaQuery, production });
+    const env = this.options.env ?? process.env;
+    // H144 (a): the same pin flag the pool was built with (buildDataSource).
+    const result = await validateReplica({ primary: this.primaryQuery, replica: this.replicaQuery, production, pinnedSearchPath: runtimeSearchPathPinned(env) });
     for (const warning of result.warnings) this.logger.warn(`read replica: ${warning}`);
     if (result.ok) {
       if (this.state !== 'validated') this.logger.log('read replica validated (standby, crewflow_app, same cluster, FORCE RLS, identity, ledger head).');

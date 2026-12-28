@@ -36,3 +36,71 @@ export function runtimeSearchPathPinned(
   if (mode === 'pinned') return true;
   return env[SEARCH_PATH_TRAP_VAR] === 'true' && env.NODE_ENV === 'test';
 }
+
+/**
+ * H144 (a) (owner 2026-12-28 09:00; SQL draft plan-docs/587-h144-SQL-DRAFT.md): the boot check that a pinned runtime pool's
+ * sessions really start with the pin. A connection pooler (PgBouncer, a managed pool, a "-pooler" address) may drop the
+ * `-c search_path=...` startup option without an error (review L-2 of #587); this read, on one session checked out of the
+ * pool, outside any transaction, sees the SESSION value and the process refuses to start when it is not the pin.
+ * One fixed statement, no parameter, read-only.
+ */
+export const RUNTIME_SEARCH_PATH_READ_SQL = `SELECT pg_catalog.current_setting('search_path') AS search_path`;
+
+/** The pin, element by element (create-pg-pool.ts PG_PINNED_SEARCH_PATH, asserted equal by runtime-search-path.spec.ts). */
+export const PINNED_SEARCH_PATH_ELEMENTS: readonly string[] = Object.freeze([
+  'pg_catalog',
+  'pg_temp',
+]);
+
+export class RuntimeSearchPathPinError extends Error {
+  constructor(
+    readonly pool: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'RuntimeSearchPathPinError';
+  }
+}
+
+/**
+ * Whether a reported search_path is exactly the pin: split on ',', each element trimmed, compared as written (a quoted
+ * element keeps its quotes and never matches), same elements in the same order, nothing else.
+ */
+export function searchPathIsPinned(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  const elements = value.split(',').map((e) => e.trim());
+  return (
+    elements.length === PINNED_SEARCH_PATH_ELEMENTS.length &&
+    elements.every((e, i) => e === PINNED_SEARCH_PATH_ELEMENTS[i])
+  );
+}
+
+function shown(value: unknown): string {
+  const text = typeof value === 'string' ? value : String(value);
+  return text.length > 120 ? `${text.slice(0, 120)}...` : text;
+}
+
+/**
+ * Reads the session search_path through `query` (one statement on a session of the pool, outside a transaction) and throws
+ * RuntimeSearchPathPinError unless it is the pin; a failed read throws its own error (fail closed). Only for a pool built pinned
+ * (`pinned`, default runtimeSearchPathPinned()); a pool that is not pinned is not checked ('not-pinned').
+ */
+export async function assertRuntimeSearchPathPinned(
+  pool: string,
+  query: (sql: string) => Promise<unknown>,
+  pinned: boolean = runtimeSearchPathPinned(),
+): Promise<'checked' | 'not-pinned'> {
+  if (!pinned) return 'not-pinned';
+  // A failed read propagates as it is (never a pass): the API refuses to start, and the Worker's bootStep retries it only
+  // while the database is not reachable yet, exactly like every other boot read, then refuses anything else.
+  const rows = (await query(RUNTIME_SEARCH_PATH_READ_SQL)) as
+    Array<{ search_path?: unknown }> | undefined;
+  const value = rows?.[0]?.search_path;
+  if (!searchPathIsPinned(value)) {
+    throw new RuntimeSearchPathPinError(
+      pool,
+      `${pool}: the session search_path is "${shown(value)}", not "${PINNED_SEARCH_PATH_ELEMENTS.join(',')}". The startup option -c search_path=${PINNED_SEARCH_PATH_ELEMENTS.join(',')} did not take effect (a connection pooler that drops startup options?). Refusing to start (H144).`,
+    );
+  }
+  return 'checked';
+}

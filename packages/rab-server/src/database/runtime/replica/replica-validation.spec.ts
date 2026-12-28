@@ -1,5 +1,6 @@
 import { BOOT_FACTS_SQL, FORCE_RLS_SPOT_CHECK_TABLES, FORCE_RLS_SQL, RLS_DISABLED_TENANT_TABLES_SQL } from '../../boot-checks/database-boot-gate-rules';
 import { MARKER_PRESENT_SQL, MARKER_READ_SQL } from '../../deployment-identity/deployment-identity';
+import { RUNTIME_SEARCH_PATH_READ_SQL } from '../../postgres/runtime-search-path';
 import { IN_RECOVERY_SQL, LEDGER_HEAD_SQL, ReplicaConfigurationError, ReplicaQuery, SYSTEM_IDENTIFIER_SQL, validateReplica } from './replica-validation';
 
 type Side = {
@@ -10,6 +11,7 @@ type Side = {
   forced?: boolean;
   marker?: 'absent' | 'unbound' | { environment: string; deploymentId: string; boundDatabase?: string; boundHosts?: string[] };
   head?: string;
+  searchPath?: string;
 };
 
 // Owner-login architecture: the replica connection is the same owner login as the primary (no separate replica URL /
@@ -50,6 +52,7 @@ function fake(side: Side): ReplicaQuery {
         ? [{ environment: m.environment, deployment_id: m.deploymentId, bound_database: m.boundDatabase ?? 'crewflow', bound_hosts: m.boundHosts ?? ['db.primary.internal'] }]
         : [];
     }
+    if (sql === RUNTIME_SEARCH_PATH_READ_SQL) return [{ search_path: side.searchPath ?? 'pg_catalog,pg_temp' }];
     if (sql === LEDGER_HEAD_SQL) return [{ name: side.head ?? 'NavigationLayoutCrewflowOwner1786721110000' }];
     throw new Error(`unexpected SQL in fake: ${sql.slice(0, 60)}`);
   };
@@ -59,6 +62,26 @@ const primary = (o: Side = {}) => fake({ inRecovery: false, ...o });
 const standby = (o: Side = {}) => fake({ inRecovery: true, ...o });
 
 describe('replica validation (B4)', () => {
+  describe('H144 (a): the replica pool search_path pin', () => {
+    it('accepts a pinned replica pool whose sessions start with the pin', async () => {
+      await expect(validateReplica({ primary: primary(), replica: standby(), production: false, pinnedSearchPath: true })).resolves.toEqual({ ok: true, warnings: [] });
+    });
+
+    it.each(['"$user", public', 'public', 'pg_catalog,pg_temp,public'])('refuses a pinned replica pool whose sessions start with %j', async (searchPath) => {
+      const error = await validateReplica({ primary: primary(), replica: standby({ searchPath }), production: false, pinnedSearchPath: true }).catch((e) => e);
+      expect(error).toBeInstanceOf(ReplicaConfigurationError);
+      expect((error as ReplicaConfigurationError).check).toBe('search-path');
+      expect((error as Error).message).toMatch(/^PG_DATABASE_REPLICA_URL refused \(search-path\): replica pool: the session search_path is ".*", not "pg_catalog,pg_temp"\./);
+    });
+
+    it('does not read search_path for a pool that is not pinned', async () => {
+      const seen: string[] = [];
+      const replica = standby({ searchPath: 'public' });
+      await validateReplica({ primary: primary(), replica: async (sql, params) => (seen.push(sql), replica(sql, params)), production: false }).catch(() => undefined);
+      expect(seen).not.toContain(RUNTIME_SEARCH_PATH_READ_SQL);
+    });
+  });
+
   it('accepts a standby with the runtime role, same cluster, FORCE RLS, same identity and ledger head', async () => {
     await expect(validateReplica({ primary: primary(), replica: standby(), production: false })).resolves.toEqual({ ok: true, warnings: [] });
   });

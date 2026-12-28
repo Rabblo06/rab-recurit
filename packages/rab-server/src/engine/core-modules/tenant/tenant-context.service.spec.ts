@@ -2,7 +2,8 @@ import { DataSource, EntityManager } from 'typeorm';
 
 import { SEARCH_PATH_TRAP_VAR } from './business-tables';
 import { SchemaResolverService, WorkspaceRoutingError } from './schema-resolver.service';
-import { bindGucsSql, MEMBERSHIP_BIND_SQL, TenantContextService, TenantSessionRoleError } from './tenant-context.service';
+import { PG_PINNED_SEARCH_PATH } from '../../../database/postgres/create-pg-pool';
+import { bindGucsSql, MEMBERSHIP_BIND_SQL, membershipBindSql, SEARCH_PATH_PIN_ITEM, TenantContextService, TenantSessionRoleError } from './tenant-context.service';
 
 /** C2-0: a canonical workspace id; the HWS-on schema below (workspace_deadbeef…) is its registry name, as businessTables requires. */
 const WS_ID = 'deadbeef-dead-beef-dead-beefdeadbeef';
@@ -36,14 +37,31 @@ describe('TenantContextService', () => {
   // (set_config('role', NULL, true)), inside a fenced subquery read before current_user / session_user.
   const ITEMS = `set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true), set_config('rab.user_id', $3, true), set_config('rab.role', $4, true), set_config('rab.actor_type', $5, true), set_config('rab.team_shift_id', '', true), set_config('rab.team_staff_id', '', true), set_config('rab.admin_scope', '', true), set_config('rab.upgrade_scope', '', true), set_config('jit', 'off', true)`;
   const folded = (items: string) => `SELECT current_user::text AS cu, session_user::text AS su FROM (SELECT set_config('role', NULL, true), ${items} OFFSET 0) AS bind`;
-  const BIND_GUCS_SQL = folded(ITEMS);
-  // Recruit §8 (S8-2): no shape carries search_path any more (the former $6). ST-02 adds transaction_read_only.
-  const BIND_READ_ONLY_SQL = folded(`${ITEMS}, set_config('transaction_read_only', 'on', true)`);
+  // H144 (b) (SQL draft plan-docs/587-h144-SQL-DRAFT.md): under option P the tenant (resetRole) bind ends with the FIXED
+  // transaction-local search_path pin, never a bound value (the former $6 is gone, recruit §8 S8-2).
+  const PIN = `, set_config('search_path', 'pg_catalog,pg_temp', true)`;
+  const BIND_GUCS_SQL = folded(`${ITEMS}${PIN}`);
+  // ST-02 adds transaction_read_only, before the pin.
+  const BIND_READ_ONLY_SQL = folded(`${ITEMS}, set_config('transaction_read_only', 'on', true)${PIN}`);
+  // Option N ('server-default'): exactly #587's statements before H144, no pin.
+  const BIND_GUCS_SQL_N = folded(ITEMS);
+  const BIND_READ_ONLY_SQL_N = folded(`${ITEMS}, set_config('transaction_read_only', 'on', true)`);
   // bindMaintenanceSessionGucs's statement (no role reset): byte-identical to the pre-TO-1 text.
   const MAINTENANCE_BIND_SQL = `SELECT ${ITEMS}, current_user::text AS cu, session_user::text AS su`;
-  /** Recruit §8 (S8-2): no statement this binder sends names search_path, in any shape. */
-  const noSearchPath = (manager: EntityManager) =>
-    expect(((manager.query as jest.Mock).mock.calls as Array<[string]>).filter(([sql]) => /search_path/i.test(sql))).toEqual([]);
+  /** H144 (b): a statement with the one fixed pin item taken out (it must then name search_path nowhere). */
+  const withoutPin = (sql: string) => sql.split(SEARCH_PATH_PIN_ITEM).join('');
+  /**
+   * Recruit §8 (S8-2) + H144 (b): no statement this binder sends names search_path in any shape OTHER than the one fixed
+   * pin item, and only the tenant bind carries that item (exactly once).
+   */
+  const noSearchPath = (manager: EntityManager) => {
+    const sent = ((manager.query as jest.Mock).mock.calls as Array<[string]>).map(([sql]) => sql);
+    expect(sent.filter((sql) => /search_path/i.test(withoutPin(sql)))).toEqual([]);
+    for (const sql of sent.filter((q) => q.includes(SEARCH_PATH_PIN_ITEM))) {
+      expect(isBind(sql)).toBe(true);
+      expect(sql.split(SEARCH_PATH_PIN_ITEM)).toHaveLength(2);
+    }
+  };
   const isBind = (sql: string) => sql.includes(`set_config('rab.organisation_id'`);
 
   /** The bind answers with the session identity; every other statement with nothing. `actingAs` simulates a SET ROLE. */
@@ -123,7 +141,9 @@ describe('TenantContextService', () => {
     expect(sql).toContain(`set_config('rab.team_staff_id', '', true)`);
     // T-1: $1-$5 are the five client-derived values, nothing beyond them.
     expect(sql).not.toMatch(/\$6/);
-    expect(sql).not.toContain('search_path');
+    // H144 (b): the only search_path is the fixed pin item, at the end of the fenced subquery.
+    expect(withoutPin(sql)).not.toContain('search_path');
+    expect(sql).toContain(`${SEARCH_PATH_PIN_ITEM} OFFSET 0) AS bind`);
     expect(params).toEqual(['org-1', '', 'user-1', 'STAFF', '']);
   });
 
@@ -387,23 +407,36 @@ describe('TenantContextService', () => {
       expect(calls(manager)).toEqual([[BIND_GUCS_SQL, ['org-1', '', 'u', 'MANAGER', '']]]);
     });
 
-    it('bindGucsSql: GUC names and the read-only literal are constants; only $1-$5 carry values; no shape sets search_path', () => {
+    it('bindGucsSql: GUC names and the read-only literal are constants; only $1-$5 carry values; search_path only as the fixed pin', () => {
       expect(bindGucsSql({ resetRole: true })).toBe(BIND_GUCS_SQL);
       expect(bindGucsSql({ readOnly: true, resetRole: true })).toBe(BIND_READ_ONLY_SQL);
-      // bindMaintenanceSessionGucs's statement (no role reset) is unchanged, byte for byte.
+      // bindMaintenanceSessionGucs's statement (no role reset) is unchanged, byte for byte, and carries no pin (H144 (b)).
       expect(bindGucsSql()).toBe(MAINTENANCE_BIND_SQL);
+      expect(bindGucsSql({ readOnly: true })).toBe(`SELECT ${ITEMS}, set_config('transaction_read_only', 'on', true), current_user::text AS cu, session_user::text AS su`);
       expect(bindGucsSql()).not.toContain(`set_config('role'`);
+      expect(bindGucsSql()).not.toContain('search_path');
+      expect(bindGucsSql({ readOnly: true })).not.toContain('search_path');
+      // H144 (b): the pin is a literal equal to the pools' startup pin (create-pg-pool.ts), never a parameter.
+      expect(SEARCH_PATH_PIN_ITEM).toBe(`set_config('search_path', '${PG_PINNED_SEARCH_PATH}', true)`);
       for (const sql of [BIND_GUCS_SQL, BIND_READ_ONLY_SQL, MAINTENANCE_BIND_SQL, MEMBERSHIP_BIND_SQL]) {
         expect(sql).not.toMatch(/set_config\([^)]*,\s*false\)/); // nothing session-scoped (TO-1: the role reset included)
-        expect(sql).not.toContain('search_path'); // recruit §8 (S8-2)
+        expect(withoutPin(sql)).not.toContain('search_path'); // recruit §8 (S8-2): no bound search_path in any shape
+        expect(sql.split(SEARCH_PATH_PIN_ITEM).length).toBeLessThanOrEqual(2);
         expect(sql).not.toMatch(/\$6/);
       }
+      // Option N leaves every statement exactly as #587 had it before H144.
+      expect(bindGucsSql({ resetRole: true }, 'server-default')).toBe(BIND_GUCS_SQL_N);
+      expect(bindGucsSql({ readOnly: true, resetRole: true }, 'server-default')).toBe(BIND_READ_ONLY_SQL_N);
+      expect(bindGucsSql({}, 'server-default')).toBe(MAINTENANCE_BIND_SQL);
+      expect(membershipBindSql('server-default')).not.toContain('search_path');
     });
 
     it('M2: resolveMembershipAndBindCoreIdentity is ONE statement (membership, role reset, identity bind); the claim is a filter only', async () => {
       expect(MEMBERSHIP_BIND_SQL).toBe(
-        `SELECT b.user_id, b.organisation_id, b.workspace_id, current_user::text AS cu, session_user::text AS su FROM (SELECT m.user_id, m.organisation_id, m.workspace_id, set_config('role', NULL, true), set_config('rab.organisation_id', m.organisation_id::text, true), set_config('rab.workspace_id', COALESCE(m.workspace_id::text, ''), true), set_config('rab.user_id', m.user_id::text, true), set_config('rab.role', '', true), set_config('rab.actor_type', '', true), set_config('rab.team_shift_id', '', true), set_config('rab.team_staff_id', '', true), set_config('rab.admin_scope', '', true), set_config('rab.upgrade_scope', '', true), set_config('jit', 'off', true) FROM core.resolve_membership_for_session($1) AS m WHERE m.user_id::text = $2 AND m.organisation_id::text = $3 OFFSET 0) AS b`,
+        `SELECT b.user_id, b.organisation_id, b.workspace_id, current_user::text AS cu, session_user::text AS su FROM (SELECT m.user_id, m.organisation_id, m.workspace_id, set_config('role', NULL, true), set_config('rab.organisation_id', m.organisation_id::text, true), set_config('rab.workspace_id', COALESCE(m.workspace_id::text, ''), true), set_config('rab.user_id', m.user_id::text, true), set_config('rab.role', '', true), set_config('rab.actor_type', '', true), set_config('rab.team_shift_id', '', true), set_config('rab.team_staff_id', '', true), set_config('rab.admin_scope', '', true), set_config('rab.upgrade_scope', '', true), set_config('jit', 'off', true), set_config('search_path', 'pg_catalog,pg_temp', true) FROM core.resolve_membership_for_session($1) AS m WHERE m.user_id::text = $2 AND m.organisation_id::text = $3 OFFSET 0) AS b`,
       );
+      // Option N: the same statement without the H144 (b) pin.
+      expect(membershipBindSql('server-default')).toBe(MEMBERSHIP_BIND_SQL.replace(`${PIN} FROM core.`, ' FROM core.'));
       const row = { user_id: 'u-1', organisation_id: 'o-1', workspace_id: null, cu: 'crewflow_app', su: 'crewflow_app' };
       const manager = { query: jest.fn(async () => [row]) } as unknown as EntityManager;
       const service = new TenantContextService(buildDataSource(manager), buildSchemaResolver());
@@ -493,7 +526,7 @@ describe('TenantContextService', () => {
       expect(c.framing[2]).toBe('COMMIT');
       expect(c.framing).not.toContain('RESET ROLE');
       expect(c.framing).not.toContain('SET TRANSACTION READ ONLY');
-      expect(c.framing.filter((sql) => sql.includes('search_path'))).toEqual([]);
+      expect(c.framing.filter((sql) => withoutPin(sql).includes('search_path'))).toEqual([]);
     });
 
     it('Admin Inspect: 4 with a workspace (its own first-statement READ ONLY is kept on purpose)', async () => {

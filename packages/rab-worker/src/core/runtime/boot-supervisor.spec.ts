@@ -87,6 +87,7 @@ describe('classifyBootFailure', () => {
     ['Redis authentication', new Error('NOAUTH Authentication required.')],
     ['Redis wrong password', new Error('WRONGPASS invalid username-password pair')],
     ['the runtime role check', new Error('Refusing to start: runtime role "x" has BYPASSRLS/SUPERUSER — row-level security would not apply.')],
+    ['a runtime search_path pin refusal (H144 (a))', named('RuntimeSearchPathPinError', 'Worker runtime pool: the session search_path is "public", not "pg_catalog,pg_temp".')],
     ['a programming error', new TypeError("Cannot read properties of undefined (reading 'x')")],
     ['an already-logged refusal', new BootRefusal(new Error('x'))],
     ['nothing at all', undefined],
