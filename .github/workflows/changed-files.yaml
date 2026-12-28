@@ -19,6 +19,10 @@ on:
         value: ${{ jobs.filter.outputs.docker }}
       e2e:
         value: ${{ jobs.filter.outputs.e2e }}
+      # CI capacity (owner 2026-12-27 22:40): 'false' ONLY for a draft pull request without the ci-full label (a light run:
+      # ci-e2e, ci-server and ci-pdf-equality skip their heavy suites and their gates fail); 'true' for everything else.
+      full:
+        value: ${{ jobs.filter.outputs.full }}
 
 permissions:
   contents: read
@@ -37,7 +41,20 @@ jobs:
       ui: ${{ steps.all.outputs.ui || steps.filter.outputs.ui }}
       docker: ${{ steps.all.outputs.docker || steps.filter.outputs.docker }}
       e2e: ${{ steps.all.outputs.e2e || steps.filter.outputs.e2e }}
+      full: ${{ steps.mode.outputs.full }}
     steps:
+      # Light only when ALL three hold: a pull_request event, the PR is a draft, and it has no ci-full label. Anything else,
+      # including a missing or unexpected value, is a full run (fail closed: a doubt never skips a suite).
+      - name: Full or light run
+        id: mode
+        env:
+          EVENT: ${{ github.event_name }}
+          DRAFT: ${{ github.event.pull_request.draft }}
+          CI_FULL: ${{ contains(github.event.pull_request.labels.*.name, 'ci-full') }}
+        run: |
+          if [ "$EVENT" = "pull_request" ] && [ "$DRAFT" = "true" ] && [ "$CI_FULL" != "true" ]; then full=false; else full=true; fi
+          echo "full=$full (event=$EVENT draft=$DRAFT ci-full=$CI_FULL)"
+          echo "full=$full" >> "$GITHUB_OUTPUT"
       - name: Scheduled or manual run, every suite
         id: all
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

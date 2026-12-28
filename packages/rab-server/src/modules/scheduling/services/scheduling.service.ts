@@ -56,6 +56,7 @@ import { ShiftParty } from '../entities/shift-party.entity';
 import { ShiftStaffRole } from '../entities/shift-staff-role.entity';
 import { resolvePayRate, resolveRequestRolePayRate } from '../utils/resolve-pay-rate';
 import { REQUEST_ROLE_UNPRICED } from '../utils/staff-role';
+import { VENUE_MANAGER_LIST_DAYS_BACK } from '../constants/venue-manager-list-window';
 import { SHIFT_PARTY_NAME_MAX } from '../../../database/typeorm/core/shift-party-staff-role-sql';
 import { VenueService } from '../../venue/services/venue.service';
 import { AvailabilityService } from './availability.service';
@@ -606,6 +607,9 @@ export class SchedulingService {
 
       if (dto.from && dto.to) {
         qb.andWhere('shift.startsAt BETWEEN :from AND :to', { from: new Date(dto.from), to: new Date(dto.to) });
+      } else if (scope.kind === 'venue') {
+        // M3: a Venue Manager's default list is 90 days back plus all future work (owner, 2026-12-19). Explicit from+to still wins.
+        qb.andWhere('shift.startsAt >= now() - make_interval(days => :vmListDaysBack)', { vmListDaysBack: VENUE_MANAGER_LIST_DAYS_BACK });
       }
       if (dto.q) {
         qb.andWhere('(v.name ILIKE :q OR jr.name ILIKE :q)', { q: toIlikePattern(dto.q) });
@@ -791,7 +795,8 @@ export class SchedulingService {
       // XP-05: one statement for the page rows and the tab counts (sent-shifts-sql.ts).
       const result: Array<Record<string, unknown>> = await manager.query(
         // sql-injection-reviewed: dynamic WHERE assembled only from literal fragments and $n / :named placeholders (values pushed to params); identifiers come from allow-lists. Reviewed 2026-11-04.
-        sentShiftsPageAndCountsSql(manager, id ? 'TRUE' : SENT_SHIFT_VIEW_SQL[view], bound),
+        // M3 (§98 A1): the list is windowed (90 days back + all future, database time); one request by id is not.
+        sentShiftsPageAndCountsSql(manager, id ? 'TRUE' : SENT_SHIFT_VIEW_SQL[view], bound, !id),
         pageParams,
       );
       // Tab counts + the distinct number of submitted requests (one request = one, however many recipients).
