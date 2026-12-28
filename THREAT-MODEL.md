@@ -16321,9 +16321,9 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   (no default wait, unlike 429's 30 s). 429 handling is unchanged. A 503 still never signs anyone out (audit F5,
   `shared/api.ts`).
 - **The header is untrusted input:** 0, negative or a past date → 1 s; anything else unreadable (`soon`, `1.5`, empty) →
-  ignored; at most `POLL_MAX_BACKOFF_MS` (5 min, today's backoff ceiling).
+  ignored; at most `POLL_MAX_BACKOFF_MS` (5 min, today's backoff ceiling), so the wait is at most 5 min plus up to 20 % jitter.
 - **Actor → action → consequence considered:** *a proxy or attacker in the path sends `Retry-After: 999999999` on a 503:*
-  the tab waits at most 5 min (as today's backoff ceiling), then polls; *a short `Retry-After: 1`:* the ordinary backoff
+  the tab waits at most 5 min plus up to 20 % jitter (as today's backoff ceiling), then polls; *a short `Retry-After: 1`:* the ordinary backoff
   applies (never faster polling); *garbage:* ignored, ordinary backoff.
 - **Tests:** `polling.spec.ts` "503 with Retry-After: a floor under the backoff" (reading: seconds, HTTP date, 0/−3/past
   → 1 s, 3 days → 5 min, garbage → none, 500/502/429 → none, the 429 reader unchanged; a longer wait honoured then cleared
