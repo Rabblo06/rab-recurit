@@ -16366,9 +16366,11 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   but cannot touch inherited ownership. So on `core.login_history` and `core.user_session` only FORCE RLS and the
   owner-only policy stopped its direct UPDATE / DELETE, and the result was "0 rows", not a refusal. Actor → action →
   consequence: any runtime code path (API, Worker, CLI) running a mistaken or injected statement → UPDATE / DELETE /
-  TRUNCATE of failed-login evidence or live sessions → today mostly 0 rows. But TRUNCATE is not filtered by RLS at all,
-  and one later policy change would let it erase the lockout count's evidence or every session row. RLS was the only
-  layer: `retention-purge-functions.integration.spec.ts:356` was red.
+  TRUNCATE of failed-login evidence or live sessions. For UPDATE / DELETE that meant 0 rows today, and one later policy
+  change would have let it erase the lockout count's evidence or every session row. TRUNCATE is not subject to RLS:
+  before R-8 one TRUNCATE by the runtime login would empty either table (the TRUNCATE privilege is inherited from the
+  owner, and no revoke or trigger stood in the way). RLS was the only layer for UPDATE / DELETE and there was no layer for
+  TRUNCATE: `retention-purge-functions.integration.spec.ts:356` was red.
 - **Fix (§137 byte for byte).** `core.secure_table_runtime_write_guard()`: plpgsql, SECURITY INVOKER, search_path pinned,
   owned by `rab_secure_owner`, no PUBLIC EXECUTE. Two statement-level BEFORE triggers use it:
   - `core.login_history`: UPDATE, DELETE, TRUNCATE;
@@ -16389,6 +16391,13 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **Not in scope (stated so it is not over-read).** A user_session UPDATE column allow-list (the PAY-1 row-level pattern)
   is not proposed. It is more SQL on the hot last-seen path, and `user_session_mutation_guard` already enforces the
   session invariants. It can be its own item after 2 January.
+- **Bounded.** It protects every normal code path and any single mistaken or injected statement. A session that can
+  run arbitrary SQL as crewflow_owner can still `SET ROLE rab_secure_owner`, or disable, drop or replace the guard
+  through inherited ownership (G-02 / BC-01, owner-accepted; the same residual as the PAY-1b and MFA-SESS-1 guards). A
+  persisted disable or drop changes the posture fingerprints (`enabled=O`, the def / body hashes) and fails the drift
+  checks; a disable inside one transaction does not show there. A refused TRUNCATE still takes ACCESS EXCLUSIVE on the
+  table for the moment before the error (PostgreSQL locks before BEFORE TRUNCATE triggers fire), so sign-ins and session
+  lookups queue briefly; only code that already runs a TRUNCATE can cause that.
 - **Five layers.** It adds a database-layer refusal below RLS for these two tables. Guard → service → org-scope → RLS are
   unchanged.
 - **Tests:** `secure-table-runtime-write-guard.integration.spec.ts` runs as the runtime login, connected as itself. It
