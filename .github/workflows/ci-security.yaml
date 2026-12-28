@@ -8,14 +8,20 @@ on:
   push:
     branches: [main]
 
+# CI speed Step 2.5 (owner 2026-12-28; ci-server.yaml's pattern): a newer push to a PR cancels that PR's older run; a push to
+# main is grouped by its own commit and never cancelled, so every main commit is fully checked.
 concurrency:
-  group: ci-security-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-security-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
+  # The small "what changed" job (changed-files.yaml) every heavy job below and the gate read.
+  changes:
+    uses: ./.github/workflows/changed-files.yaml
+
   audit:
     runs-on: ubuntu-latest
     steps:
@@ -68,7 +74,13 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+  # CI speed Step 2.2 (owner 2026-12-28): CodeQL, rls-coverage and image-gate are the heavy jobs. On a pull_request each is
+  # skipped ONLY when `changes` succeeded and its own output (code, rls, image) is exactly 'false'; on push, schedule and
+  # dispatch, after a change-detection failure, or with the output missing or anything else, it runs. The gate accepts
+  # their skip under exactly that rule (tools/check-ci-full-run-gates.cjs runs the gate against every case).
   codeql:
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -81,6 +93,8 @@ jobs:
       - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
 
   rls-coverage:
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.rls != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -367,12 +381,9 @@ jobs:
   # structural check fail the PR; release-only items (unfixed High/Critical without an owner decision, H3's
   # development packages, the unpinned Dockerfile frontend) are reported as HOLD (NEEDS OWNER APPROVAL) and block a
   # release. arm64 (native runner) is added when the Docker inputs change; every release gates both architectures.
-  changes:
-    uses: ./.github/workflows/changed-files.yaml
-
   image-gate:
     needs: changes
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.image != 'false') }}
     uses: ./.github/workflows/image-security-gate.yaml
     permissions:
       contents: read
@@ -382,25 +393,48 @@ jobs:
       mode: pr
       platforms: ${{ needs.changes.outputs.docker == 'true' && '["linux/amd64","linux/arm64"]' || '["linux/amd64"]' }}
 
-  # One required status for the whole workflow: fails if any job above failed, was cancelled or was skipped.
+  # One required status for the whole workflow: fails if any job above failed or was cancelled, and if any was skipped,
+  # except a heavy job (SKIPPABLE: job -> its changes output) on a pull_request whose change filter succeeded and said
+  # exactly 'false' for it. On any other event, or when change detection did not succeed, every job must have succeeded.
   ci-security-gate:
     name: ci-security gate
     # `changes` too: if change detection fails, the image gate falls back to amd64 only, which must not read as passed.
     needs: [audit, constraints-and-licenses, gitleaks, codeql, rls-coverage, sql-injection-lint, import-boundaries, protected-table-writes, action-pins, deployment-config, changes, image-gate]
+    # always(), deliberately NOT always() && !cancelled() (CI speed Step 2, lead 2026-12-28): a gate skipped in a cancelled
+    # run reports "skipped", which branch protection counts as passing. This gate runs and fails on the cancelled needs.
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Every required ci-security job succeeded
+      - name: Every required ci-security job succeeded, or a heavy job was skipped by the PR change filter
         env:
           RESULTS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
+          SKIPPABLE: codeql=code rls-coverage=rls image-gate=image
         run: |
           python3 - <<'EOF'
           import json, os, sys
           needs = json.loads(os.environ['RESULTS'])
-          bad = {k: v['result'] for k, v in needs.items() if v['result'] != 'success'}
+          event = os.environ.get('EVENT', '')
+          skippable = dict(x.split('=', 1) for x in os.environ.get('SKIPPABLE', '').split())
           for k, v in sorted(needs.items()):
               print(f"{k}: {v['result']}")
+          changes = needs.get('changes') or {}
+          outputs = changes.get('outputs') or {}
+          filter_ok = changes.get('result') == 'success'
+          if not needs or not skippable or any(k not in needs for k in skippable):
+              print(f"::error::ci-security: the gate's needs {sorted(needs)} do not include every skippable job {sorted(skippable)}")
+              sys.exit(1)
+          bad = {}
+          for k, v in needs.items():
+              r = v.get('result')
+              if r == 'success':
+                  continue
+              out = skippable.get(k)
+              if r == 'skipped' and out and event == 'pull_request' and filter_ok and outputs.get(out) == 'false':
+                  print(f"{k}: skipped by the change filter ({out}=false on this pull request)")
+                  continue
+              bad[k] = r
           if bad:
               print(f"::error::ci-security: required jobs did not succeed: {bad}")
               sys.exit(1)

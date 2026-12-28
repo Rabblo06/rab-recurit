@@ -20,6 +20,11 @@ on:
         description: "chromium: the single stack's Chromium project only. all: Chromium, Firefox, WebKit and Firefox with third-party cookies blocked."
         type: string
         required: true
+      shard:
+        description: "Empty: every live spec of this mode. N/M (Chromium mode only): the spec files `playwright test --list --shard=N/M` gives shard N (live/live-shard.mjs); ci-e2e.yaml's web-live-shards job proves the M shards together ran the unsharded set once."
+        type: string
+        required: false
+        default: ''
     outputs:
       failed-specs:
         description: The live spec files (and browser projects) that failed, as run-live.sh names them; empty when none did
@@ -30,8 +35,9 @@ permissions:
 
 jobs:
   live:
-    # publish-image.yaml looks for "... / web-live (chromium, firefox, webkit)": change both together.
-    name: ${{ inputs.browsers == 'all' && 'web-live (chromium, firefox, webkit)' || 'web-live (chromium)' }}
+    # publish-image.yaml looks for "... / web-live (chromium, firefox, webkit)": change both together. The all-browser mode is
+    # never sharded (live-shard.mjs refuses it), so that name always means the whole three-browser suite in one job.
+    name: ${{ inputs.browsers == 'all' && 'web-live (chromium, firefox, webkit)' || (inputs.shard != '' && format('web-live (chromium, shard {0})', inputs.shard) || 'web-live (chromium)') }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     outputs:
@@ -53,14 +59,26 @@ jobs:
       REDIS_URL: redis://127.0.0.1:6379
       # live/run-live.sh reads it: which browser projects of the single stack run (live/live-specs.json "singleProjects").
       E2E_LIVE_BROWSERS: ${{ inputs.browsers }}
+      # CI speed Step 2.3: empty (the whole mode) or N/M (Chromium only); validated below and again by live-shard.mjs.
+      E2E_LIVE_SHARD: ${{ inputs.shard }}
+      E2E_LIVE_SHARD_DIR: ${{ github.workspace }}/test-results/e2e-live/shard
     steps:
-      - name: Browser set is known (fail closed on anything else)
+      - name: Browser set and shard are known (fail closed on anything else)
+        id: mode
         run: |
           case "$E2E_LIVE_BROWSERS" in
             chromium) echo "live e2e browsers: Chromium only (PR default; Firefox and WebKit run on main, nightly and before release)" ;;
             all) echo "live e2e browsers: Chromium, Firefox and WebKit" ;;
             *) echo "::error::unknown browsers input '$E2E_LIVE_BROWSERS' (expected chromium or all)"; exit 1 ;;
           esac
+          if [ -z "$E2E_LIVE_SHARD" ]; then
+            slug=all; echo "live e2e shard: none (every live spec of this mode)"
+          elif [[ "$E2E_LIVE_SHARD" =~ ^([1-9][0-9]?)/([1-9][0-9]?)$ ]] && [ "${BASH_REMATCH[1]}" -le "${BASH_REMATCH[2]}" ] && [ "$E2E_LIVE_BROWSERS" = chromium ]; then
+            slug="${BASH_REMATCH[1]}-of-${BASH_REMATCH[2]}"; echo "live e2e shard: $E2E_LIVE_SHARD"
+          else
+            echo "::error::shard '$E2E_LIVE_SHARD' is not N/M with N <= M, or is combined with browsers=$E2E_LIVE_BROWSERS (only chromium is sharded)"; exit 1
+          fi
+          echo "slug=$slug" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -83,6 +101,10 @@ jobs:
       # Chromium and Firefox resolve *.localhost to loopback themselves; WebKit asks the system resolver.
       - name: Resolve issac.localhost to loopback (the single stack's web host)
         run: echo '127.0.0.1 issac.localhost' | sudo tee -a /etc/hosts
+      # Playwright decides the shard (`--list --shard=N/M`) and the unsharded set is listed too; the plan fails closed when the
+      # unsharded set differs from live/live-specs.json or the shard is empty. No database exists yet: nothing secret here.
+      - name: Plan this shard of the live suite (playwright --list)
+        run: node packages/rab-e2e-testing/live/live-shard.mjs plan --browsers "$E2E_LIVE_BROWSERS" --shard "$E2E_LIVE_SHARD" --out "$E2E_LIVE_SHARD_DIR"
       - uses: ./.github/actions/disposable-postgres
       # Owner-login architecture: the live API (dist/main.js) accepts only crewflow_owner, so the database is built the
       # owner-login way (provider SQL + migrate child + head-state checks), as a real install is.
@@ -107,7 +129,11 @@ jobs:
           # The runner's own console output, kept so the next step can name the failed specs (spec names only). It holds
           # the per-run ::add-mask:: lines in plain text: keep it in RUNNER_TEMP, never under E2E_LIVE_WORK or test-results/
           # (both are uploaded).
-          bash packages/rab-e2e-testing/live/run-live.sh 2>&1 | tee "${RUNNER_TEMP}/e2e-live-runner.log"
+          # The shard's spec files (none listed = every spec of this mode, the unsharded run); each run is recorded in ran.tsv.
+          mapfile -t shard_specs < "${E2E_LIVE_SHARD_DIR}/specs.txt"
+          if [ -n "$E2E_LIVE_SHARD" ] && [ "${#shard_specs[@]}" -eq 0 ]; then echo "::error::shard $E2E_LIVE_SHARD planned no spec"; exit 1; fi
+          export E2E_LIVE_RAN_FILE="${E2E_LIVE_SHARD_DIR}/ran.tsv"
+          bash packages/rab-e2e-testing/live/run-live.sh "${shard_specs[@]}" 2>&1 | tee "${RUNNER_TEMP}/e2e-live-runner.log"
       - name: Name the failed specs (for the nightly issue)
         id: failed
         if: always()
@@ -126,12 +152,24 @@ jobs:
         if: always()
         with:
           # The mode in the name, so a downloaded artifact says which browsers it covers.
-          name: playwright-results-live-${{ inputs.browsers }}
+          name: playwright-results-live-${{ inputs.browsers }}-${{ steps.mode.outputs.slug }}
           path: test-results/e2e-live/
           # Owner Q12 (2026-12-22): 3 days. A failed run's trace records the run's random E2E password (CI masks it in
           # logs only); the stack it opens is torn down with the job.
           retention-days: 3
           if-no-files-found: ignore
+          # "Re-run failed jobs" uploads again under the same name in the same run.
+          overwrite: true
+      # The shard's plan and run record only (spec and project names; no trace, no log): ci-e2e.yaml's web-live-shards job
+      # downloads every shard's copy and checks that together they ran the unsharded set exactly once.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: live-shard-plan-${{ inputs.browsers }}-${{ steps.mode.outputs.slug }}
+          path: test-results/e2e-live/shard/
+          retention-days: 3
+          if-no-files-found: ignore
+          overwrite: true
       - uses: ./.github/actions/save-cache
         if: always()
       - name: Stop PostgreSQL

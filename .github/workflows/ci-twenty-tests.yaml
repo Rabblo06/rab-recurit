@@ -15,13 +15,25 @@ on:
       # rab-server imports @rab/emails; the job builds it before the server.
       - 'packages/rab-emails/**'
       - '.github/workflows/ci-twenty-tests.yaml'
+      # CI speed Step 2.1: the root manifests, Node version and composite actions every job here runs through.
+      - '.nvmrc'
+      - 'package.json'
+      - 'yarn.lock'
+      - '.yarnrc.yml'
+      - '.yarn/**'
+      - 'nx.json'
+      - 'tsconfig.base.json'
+      - '.github/actions/**'
+      - 'jest.preset.js'
       # The digest-pinned postgres:<major>-alpine images this workflow pulls (a Dependabot digest bump).
       - '.github/ci-images/**'
   workflow_dispatch:
 
+# CI speed Step 2.5 (owner 2026-12-28; ci-server.yaml's pattern): a newer push to a PR cancels that PR's older run; a push
+# (main) is grouped by its own commit and never cancelled.
 concurrency:
-  group: ci-twenty-tests-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-twenty-tests-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read

@@ -34,13 +34,23 @@ on:
       - '.github/actions/disposable-postgres/**'
       - '.github/ci-images/**'
       - '.github/workflows/ci-migration-security.yaml'
+      # CI speed Step 2.1: the root manifests, Node version and composite actions every job here runs through.
+      - '.nvmrc'
+      - '.yarnrc.yml'
+      - '.yarn/**'
+      - 'nx.json'
+      - 'tsconfig.base.json'
+      - '.github/actions/**'
+      - 'packages/rab-emails/**'
       - 'packages/rab-docker/postgres-init/owner-login/**'
   push:
     branches: [main]
 
+# CI speed Step 2.5 (owner 2026-12-28; ci-server.yaml's pattern): a newer push to a PR cancels that PR's older run; a push
+# (main) is grouped by its own commit and never cancelled.
 concurrency:
-  group: ci-migration-security-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-migration-security-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
