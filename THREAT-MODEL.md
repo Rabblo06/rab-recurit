@@ -16346,9 +16346,9 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
     alongside ci-e2e-cross-browser. That costs CI time only.
 - **SQL:** none.
 
-## 2026-12-28 — CI speed Step 2: ci-server and ci-worker in shards, built once, pushes to main run every suite (owner CI speed, 28 Dec 00:30; branch ci/speed-step2; workflows, CI tooling and one Jest config only, no SQL, no app code)
+## 2026-12-28 — CI speed Step 2: ci-server and ci-worker in shards, built once, pushes to main run every suite; live e2e in shards, ci-security PR-only skips, path filters on non-required workflows (owner CI speed, 28 Dec 00:30; branches ci/speed-step2 + ci/speed-step2-e2e, PR #594; workflows, CI tooling and one Jest config only, no SQL, no app code)
 - **Surface:** `.github/workflows/changed-files.yaml` (every non-pull-request event runs every suite; a failed filter runs
-  every suite; new `rls`, `image`, `code` outputs for ci-security), `ci-server.yaml`, `ci-worker.yaml`, the new composite
+  every suite; new `rls`, `image_paths`, `code` outputs for ci-security), `ci-server.yaml`, `ci-worker.yaml`, the new composite
   actions `.github/actions/build-artifact` and `.github/actions/test-cache`, `tools/ci-jest-shard-plan.cjs` + `.test.cjs`,
   and `packages/rab-worker/jest.config.ts` (the repo's duration sequencer for `--shard`).
 - **Change.** ci-server's suites run in 4 shards (affected PR runs 1-4) and so does its main-only search_path-trap variant;
@@ -16406,4 +16406,64 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   - Jest `--listTests` and the shards resolve the same config on different runners. If they ever disagreed, `verify`
     fails the shard (fail closed); it never passes.
   - Pushes to main now run every suite, so main uses more runner time per merge.
+- **CI-B's part (ci/speed-step2-e2e: ci-e2e, e2e-web-live, ci-security, ci-pdf-equality, the non-required workflows and
+  `tools/check-ci-full-run-gates.cjs`).** The changed-files output for the image gate is named `image_paths`, not
+  `image`: `tools/check-image-pins.cjs` reads every `image` key as a container image reference.
+  - **The gates always start.** ci-e2e, ci-pdf-equality and ci-security keep no `paths`/`paths-ignore` on `pull_request`. A
+    required check that never starts blocks the merge. `tools/check-ci-full-run-gates.cjs` now refuses a paths filter on
+    any of the five gate workflows.
+  - **The gate condition is exactly `if: always()`.** This deliberately deviates from the owner's "always() && !cancelled()".
+    In a cancelled run, such a gate would report "skipped", and branch protection counts a skipped required check as
+    passing. With `always()`, the gate runs and fails on the cancelled needs. The checker refuses `!cancelled()` on all five
+    gates.
+  - **Cancel-in-progress only on pull_request.** The concurrency group carries the event, and a push is grouped by its own
+    commit SHA (ci-server.yaml's pattern), so a second push to main never cancels the first commit's run. The checker
+    enforces this on the five gate workflows. The same pattern is applied to every non-required PR workflow.
+  - **ci-security skips its three heavy jobs only on a pull_request.** CodeQL, rls-coverage and image-gate are skipped only
+    when changed-files succeeded and the job's own output (`code`, `rls`, `image_paths`) is exactly `'false'`.
+    - On push, schedule or dispatch, after a change-detection failure (`!cancelled()` plus `needs.changes.result !=
+      'success'`), or with a missing or malformed output, the job runs.
+    - The gate accepts the skip under exactly that rule. Any other skipped, failed or cancelled job fails it, and so does a
+      failed `changes` job.
+    - The checker pins each `if:` verbatim and runs the gate's Python against 14 scenarios (push, schedule and dispatch
+      skips; failed filter; missing, malformed or true outputs; a light job skipped; a heavy job failed or cancelled).
+    - Every light text-scan job still runs on every PR.
+    - SECURITY TRADE-OFF: a PR touching only docs or images gets no CodeQL analysis. A front-only PR gets no image rebuild
+      and no RLS fresh install, because none of their inputs changed. main runs all three on every push.
+  - **Live e2e runs in 3 shards on PRs (Chromium).** Playwright itself (`--list --shard=N/3`) assigns each (project, spec
+    file) to a shard.
+    - Each shard's plan fails closed: the unsharded `--list` set must equal live/live-specs.json, and an empty shard fails.
+    - The `web-live-shards` job (a `needs` of the gate) proves the union of the shards equals the unsharded set with no pair
+      in two shards, and that every planned pair ran exactly once and passed. It re-checks against live-specs.json.
+    - The three-browser run on main, nightly, release and labelled PRs is one unsharded job whose name publish-image.yaml
+      matches. live-shard.mjs refuses to shard it.
+    - Each shard has its own disposable PostgreSQL, Redis service, seed and random passwords, so no credential or
+      database is shared between runners.
+    - The shard artifact carries spec and project names only.
+  - **Non-required workflows get pull_request path filters** that mirror their changed-files output, the workflow file,
+    @rab/shared and @rab/ui, root manifests and the composite actions. This covers ci-front, ci-ui, ci-shared, ci-mobile,
+    and wider filters on ci-twenty-tests, ci-perf-smoke, perf-web-lighthouse, ci-migration-security and
+    ci-deployment-owner-login. Push to main is unfiltered and runs them every time.
+    - Review L-1: ci-deployment-owner-login and ci-iphone no longer path-filter their push trigger. ci-iphone's push now runs
+      on main only, where before it ran on any branch push that touched its paths. The checker refuses a push paths filter
+      on any workflow, and checks every pull_request workflow's concurrency (cancel only on pull_request, pushes grouped by
+      commit).
+    - Known limit, from a community report and not GitHub's docs: a PR with more than 300 changed files may not start a
+      path-filtered workflow. This never affects a required gate.
+  - **No new cross-run cache.** Nothing in CI-B's part writes a cache. Reuse inside a run goes through run-scoped
+    artifacts, uploaded with `overwrite: true` so that "Re-run failed jobs" works.
 - **SQL:** none.
+
+## 2026-12-27 — Phase B M3: a Venue Manager's default lists are 90 days back plus all future work (owner H40 A, SQL-REVIEW-DB-PRS.md §98 A exactly as written; branch mb/m3-vm-90-day-window; runtime predicate only, no DDL)
+
+- **What changes:** `GET /shifts`, `GET /offers` and `GET /shifts/sent` called by a Venue Manager (`scope.kind === 'venue'`) with no date filter of their own now return only work whose shift starts (for `/offers`: the seat's own start, `COALESCE(lower(sa.period), s.starts_at)`, the same basis as `shiftDateFrom`) at or after `now() - make_interval(days => 90)`, database time. The 90 is a code constant (`modules/scheduling/constants/venue-manager-list-window.ts`), not an environment setting and not a request parameter. `/shifts/sent`'s predicate sits in the `rows` CTE, so the page, `view_total` and every tab count see the same window. Managers (owner or delegated scope) are unchanged.
+- **Actor → action → consequence considered:**
+  - *A Venue Manager tries to widen the window* (`?window=all`, `?daysBack=…`) → 400 (`forbidNonWhitelisted`): there is no parameter to widen it. Explicit dates (`from`+`to` on `/shifts`; `shiftDateFrom`/`shiftDateTo`/`sentAtFrom`/`sentAtTo` on `/offers`) replace the default, as approved (§98 Q-A4), and stay ANDed onto the venue scope, so they can reach older rows only at the caller's own venues; a lone `from` or `to` on `/shifts` is still ignored and so gets the default window.
+  - *A Venue Manager of venue A reads venue B's work* → unchanged: the venue predicate is still the first condition and RLS still applies; the window is ANDed on and can only remove rows. B's request by id is a 404, not a 403.
+  - *History opens an old request by id* (`GET /shifts/sent/:id`) → not windowed (`windowed = !id`, byte-identical statement to before), still the caller's own request at one of their venues, 404 otherwise.
+  - *The client's clock is wrong* → irrelevant: the window is computed by PostgreSQL (`now()`, the transaction start; on the replica the replica's transaction start).
+- **Fail closed:** the permission re-checks (`schedule.view` in each service), scope resolution and the empty-venue early returns run before any row is read, unchanged. No tenant context bound → zero rows (RLS, tested).
+- **Effect on data:** none written; fewer rows read and sent. No index needed (`shift_venue_starts_idx (venue_id, starts_at DESC)` serves `/shifts` and `/shifts/sent`; `/offers`' seat-start expression is not index-searchable and only reads fewer rows).
+- **Client effect (no client change needed; old installed apps get the window at once):** Android's sent-request detail lists "Other responses" from the `/offers` list, so a request older than 90 days opened from History shows its seats (from `/shifts/sent/:id` and the roster) but not the other recipients' responses. Display only; follow-up in the client PRs.
+- **SQL (exactly §98 A, verbatim):** A1 `/shifts/sent` list: `AND s.starts_at >= now() - make_interval(days => 90)` appended to the `rows` WHERE; A2 `/shifts` (TypeORM): `"shift"."starts_at" >= now() - make_interval(days => $k)`; A3 `/offers`: `COALESCE(lower(sa.period), s.starts_at) >= now() - make_interval(days => $k)` in both statements. No migration, no policy, no grant.
+- **Tests:** new `venue-manager-list-window.integration.spec.ts` (real runtime login, tenant context, RLS, HTTP): the ±1 minute boundary and a shift 2 years ahead on all three lists; `/shifts/sent` tab counts equal the windowed rows per view; the caller's own 200-day-old request by id is 200; venue A's manager never sees venue B's rows in any list and gets 404 by id (B's own manager does); another organisation's request carrying the caller's user id is in no list and 404; a Manager still sees their 200-day-old shift and offer; explicit dates win but stay venue-scoped; a lone `from` keeps the window; unknown parameters are 400; the cursor walk neither repeats nor skips; zero rows with no tenant context; the TypeORM `/shifts` statements carry the window (text logged in CI for SQL-REVIEW). `sent-shifts-one-statement.integration.spec.ts` passes `windowed` like the service.
