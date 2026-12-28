@@ -206,16 +206,43 @@ describeIfDb('wave 4 lane MFA — cross-host login handoff (integration, real fu
     expect((await exchange(labelA, token)).status).toBe(200);
   });
 
-  it('ABUSE: session fixation — a session cookie the target host already holds (e.g. planted) is ended; the browser gets a brand-new one', async () => {
-    const planted = await signInDefault(b); // an attacker's own session value
+  it('session fixation, another user (H142 b, SECURITY TRADE-OFF pinned): a live session of a DIFFERENT user on the target host refuses the hand-over (no session issued) and that session is kept', async () => {
+    const planted = await signInDefault(b); // an attacker's own session value, or simply another account signed in there
     const token = tokenOf((await createHandoff(await signInDefault(a))).body.redirectUrl);
     const done = await exchange(labelA, token, { cookie: planted });
+    expect(done.status).toBe(401);
+    expect(done.body.code).toBe('LOGIN_HANDOFF_INVALID');
+    expect(sessionCookie(done)).toBeUndefined();
+    // Owner H142 (b): "keep the existing session signed in". The server cannot tell a planted session from a colleague's,
+    // so this one stays too (LD-3 SECURITY TRADE-OFF); a change here must come back to the owner.
+    const kept = await http().get('/rest/v1/auth/me').set('Cookie', planted);
+    expect(kept.status).toBe(200);
+    expect(kept.body.id).toBe(b.userId);
+    const [{ consumed }] = await owner.query(`SELECT consumed_at IS NOT NULL AS consumed FROM core.login_handoff WHERE token_hash = encode(sha256(convert_to($1, 'UTF8')), 'hex')`, [token]);
+    expect(consumed).toBe(true);
+  });
+
+  it('session fixation, same user — an older session of the SAME user the target host already holds is ended; the browser gets a brand-new one', async () => {
+    const older = await signInDefault(a);
+    const token = tokenOf((await createHandoff(await signInDefault(a))).body.redirectUrl);
+    const done = await exchange(labelA, token, { cookie: older });
     expect(done.status).toBe(200);
     const fresh = sessionCookie(done)!;
-    expect(fresh).not.toBe(planted);
-    expect((await http().get('/rest/v1/auth/me').set('Cookie', planted)).status).toBe(401);
+    expect(fresh).not.toBe(older);
+    expect((await http().get('/rest/v1/auth/me').set('Cookie', older)).status).toBe(401);
     const me = await http().get('/rest/v1/auth/me').set('Host', `${labelA}.rab.test`).set('Cookie', fresh);
     expect(me.status).toBe(200);
+    expect(me.body.id).toBe(a.userId);
+  });
+
+  it('a DEAD session of another user (signed out) does not block the hand-over (only a live one does)', async () => {
+    const dead = await signInDefault(b);
+    expect((await http().post('/rest/v1/auth/logout').set('Origin', DEFAULT_ORIGIN).set('Cookie', dead).send({})).status).toBeLessThan(300);
+    expect((await http().get('/rest/v1/auth/me').set('Cookie', dead)).status).toBe(401);
+    const token = tokenOf((await createHandoff(await signInDefault(a))).body.redirectUrl);
+    const done = await exchange(labelA, token, { cookie: dead });
+    expect(done.status).toBe(200);
+    const me = await http().get('/rest/v1/auth/me').set('Host', `${labelA}.rab.test`).set('Cookie', sessionCookie(done)!);
     expect(me.body.id).toBe(a.userId);
   });
 

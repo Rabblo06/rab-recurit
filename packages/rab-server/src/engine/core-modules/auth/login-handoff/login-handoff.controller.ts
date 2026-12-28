@@ -61,9 +61,12 @@ export class LoginHandoffController {
   @UseGuards(CredentialRequestProvenanceGuard)
   async exchange(@Body() dto: LoginHandoffExchangeDto, @Req() req: AuthenticatedRequest & WorkspaceHostRequest, @Res({ passthrough: true }) res: Response) {
     this.assertTrustedOrigin(req);
-    const result = await this.handoffs.exchange(dto.token, req.workspaceHost, { ip: resolveClientIp(req, this.env.trustedProxyCidrs), userAgent: req.headers['user-agent'] });
+    const presentedSessions = presentedWebSessionTokens(req, authCookieModeFromEnv(this.env));
+    // H142 (b): the service refuses (uniform 401) when one of these is a live session of a different user.
+    const result = await this.handoffs.exchange(dto.token, req.workspaceHost, { ip: resolveClientIp(req, this.env.trustedProxyCidrs), userAgent: req.headers['user-agent'] }, presentedSessions);
     // Session fixation: whatever session cookie THIS host already presented is ended; the browser only keeps the new one.
-    for (const presented of presentedWebSessionTokens(req, authCookieModeFromEnv(this.env))) {
+    // After (b), only the same user's session (or a dead one) can reach this point.
+    for (const presented of presentedSessions) {
       try {
         await this.authService.revokeSupersededWebSession(presented);
       } catch (error) {

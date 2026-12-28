@@ -10,6 +10,8 @@ import { WorkspaceHostResolverService } from '../../workspace-host/workspace-hos
 import { WorkspaceHostContext } from '../../workspace-host/workspace-host.types';
 import { AuthService, LoginResult, RequestMeta } from '../services/auth.service';
 import { RefreshTokenService } from '../token/services/refresh-token.service';
+import { isWellFormedWebSessionToken } from '../constants/web-session-cookie.constants';
+import { SessionValidityService } from '../services/session-validity.service';
 
 const TOKEN_PREFIX = 'lho_';
 /** Uniform refusal for every exchange failure (unknown, used, expired, wrong host, revoked source, changed account). */
@@ -63,6 +65,7 @@ export class LoginHandoffService {
     private readonly authService: AuthService,
     private readonly refreshTokens: RefreshTokenService,
     private readonly audit: AuditService,
+    private readonly sessionValidity: SessionValidityService,
   ) {}
 
   get enabled(): boolean {
@@ -71,6 +74,32 @@ export class LoginHandoffService {
 
   static isWellFormedToken(token: unknown): token is string {
     return typeof token === 'string' && token.length === TOKEN_PREFIX.length + 43 && token.startsWith(TOKEN_PREFIX) && /^[A-Za-z0-9_-]+$/.test(token.slice(TOKEN_PREFIX.length));
+  }
+
+  /**
+   * The user of a presented web session when it is LIVE (same lookup and read-only liveness check as every
+   * cookie-authenticated request: core.auth_find_session_by_web_token_hash, then SessionValidityService, never bumping the
+   * idle clock), else null (malformed, unknown, revoked, idle- or absolutely expired). Any other error propagates: the
+   * exchange then fails and issues nothing (fail closed).
+   */
+  private async liveSessionUserId(raw: string): Promise<string | null> {
+    if (!isWellFormedWebSessionToken(raw)) return null;
+    const [found] = await this.dataSource.query<Array<{ sessionId: string; userId: string; organisationId: string; absoluteExpiresAt: Date | null }>>(
+      'SELECT * FROM core.auth_find_session_by_web_token_hash($1)',
+      [createHash('sha256').update(raw).digest('hex')],
+    );
+    if (!found) return null;
+    if (found.absoluteExpiresAt && new Date(found.absoluteExpiresAt).getTime() <= Date.now()) return null;
+    const ctx: AuthContext = { organisationId: found.organisationId, workspaceId: null, userId: found.userId, role: '' };
+    try {
+      await this.tenantContext.runInTenantContext(ctx, (manager) =>
+        this.sessionValidity.assertActiveReadOnly(manager, { userId: found.userId, organisationId: found.organisationId, sid: found.sessionId }),
+      );
+    } catch (error) {
+      if (error instanceof UnauthorizedException) return null;
+      throw error;
+    }
+    return found.userId;
   }
 
   private hash(token: string): string {
@@ -116,7 +145,16 @@ export class LoginHandoffService {
   }
 
   /** Target side. Burns the handoff and issues a brand-new host-only session for THIS workspace host. */
-  async exchange(token: unknown, requestHost: WorkspaceHostContext | undefined, meta: RequestMeta): Promise<LoginResult> {
+  /**
+   * `presentedWebSessionTokens`: the web-session cookies this browser presented on this (host-only) workspace host.
+   * H142, owner decision (b) 2026-12-28 09:00 UTC: "Refuse the link and keep the existing session signed in." When one of
+   * them is a LIVE session of a DIFFERENT user, the hand-over is refused with the uniform 401 (the token is already burned),
+   * nothing is issued, and the presented sessions are left exactly as they are. That closes the same-organisation LD-3
+   * residual (a colleague's link can no longer swap the victim into the colleague's account). SECURITY TRADE-OFF (LD-3 in
+   * THREAT-MODEL): the server cannot tell a colleague's link from a planted session, so a session of another user already
+   * planted on this host is kept too, and the person stays signed in as that account (the identity notice names it).
+   */
+  async exchange(token: unknown, requestHost: WorkspaceHostContext | undefined, meta: RequestMeta, presentedWebSessionTokens: readonly string[] = []): Promise<LoginResult> {
     if (!this.enabled) throw new UnauthorizedException(HANDOFF_INVALID);
     // Audience comes ONLY from the request's own, registry-resolved workspace host — never from the body.
     if (requestHost?.kind !== 'workspace' || !LoginHandoffService.isWellFormedToken(token)) throw new UnauthorizedException(HANDOFF_INVALID);
@@ -124,6 +162,14 @@ export class LoginHandoffService {
     if (!row || row.workspace_id !== requestHost.workspaceId || row.application_target !== 'manager_web') {
       this.logger.warn(`login_handoff_exchange_refused host_kind=${requestHost.kind}`);
       throw new UnauthorizedException(HANDOFF_INVALID);
+    }
+    for (const presented of presentedWebSessionTokens) {
+      const holder = await this.liveSessionUserId(presented);
+      if (holder !== null && holder !== row.user_id) {
+        // H142 (b): refused; the presented sessions are NOT ended (the existing session stays signed in).
+        this.logger.warn('login_handoff_exchange_refused reason=another_user_signed_in_on_host');
+        throw new UnauthorizedException(HANDOFF_INVALID);
+      }
     }
     const result = await this.authService.issueHandedOffSession(
       { organisationId: row.organisation_id, userId: row.user_id, workspaceId: row.workspace_id, authProvider: row.auth_provider, sourceSessionId: row.source_session_id },

@@ -174,7 +174,7 @@ describeIfDb('BUG-002 — silent login hand-over, no peek (integration, real fun
     expect(await victimSessions()).toBe(before);
   });
 
-  it('LD-3 accepted residual, SAME organisation (pinned so it cannot widen silently): a colleague\'s link works on the SHARED workspace host, ends the victim\'s own session there, and the browser continues as the colleague', async () => {
+  it('ABUSE (H142 b), SAME organisation: a colleague\'s link on the SHARED workspace host is refused while the victim is signed in there; nothing is issued and the victim stays signed in as themselves (never swapped into the colleague)', async () => {
     const [{ id: workspaceId }] = (await owner.query(`SELECT id FROM core.manager_workspace WHERE subdomain::text = $1`, [labelA])) as Array<{ id: string }>;
     const colleague = await factory.createWorkspaceCoManager({ id: a.organisationId }, { workspaceId }, { permissions: 'production', label: 'ldpa2' });
     const latestSessionOf = async (userId: string) =>
@@ -189,25 +189,30 @@ describeIfDb('BUG-002 — silent login hand-over, no peek (integration, real fun
     expect(JSON.stringify(victimMe.body)).toContain(a.userId);
 
     // The colleague's link, opened in the victim's browser on that host (the victim's cookie is presented).
+    const colleagueToken = await mint(colleague);
+    const sessionsOf = async (userId: string) => (await owner.query(`SELECT count(*)::int AS n FROM core.user_session WHERE user_id = $1`, [userId]))[0].n as number;
+    const colleagueSessions = await sessionsOf(colleague.userId);
     const swap = await http()
       .post('/rest/v1/auth/login-handoff/exchange')
       .set('Host', `${labelA}.rab.test`)
       .set('Origin', `http://${labelA}.rab.test`)
       .set('Cookie', victimCookie)
-      .send({ token: await mint(colleague) });
-    expect(swap.status).toBe(200);
-    const swappedCookie = sessionCookie(swap)!;
-    expect(swappedCookie).toBeTruthy();
-
-    // The victim's own session on that host is ended ...
+      .send({ token: colleagueToken });
+    // The uniform 401, no cookie: the browser is never signed in as the colleague.
+    expect(swap.status).toBe(401);
+    expect(swap.body.code).toBe('LOGIN_HANDOFF_INVALID');
+    expect(swap.body.message).toBe('This sign-in link has expired. Please sign in again.');
+    expect(setCookies(swap)).toEqual([]);
+    // The colleague's token is burned, and no session of the colleague was issued on that host.
+    expect((await handoffRow(colleagueToken)).consumed_at).not.toBeNull();
+    // H142 (b): the victim's own session there is kept, and the browser is still the victim.
     const [{ revoked_at: revokedAt }] = await owner.query(`SELECT revoked_at FROM core.user_session WHERE id = $1`, [victimSessionId]);
-    expect(revokedAt).not.toBeNull();
-    expect((await meOnA(victimCookie)).status).toBe(401);
-    // ... and the browser now acts as the colleague (actions audited to the colleague; the identity notice names them).
-    const me = await meOnA(swappedCookie);
-    expect(me.status).toBe(200);
-    expect(JSON.stringify(me.body)).toContain(colleague.userId);
-    expect(JSON.stringify(me.body)).not.toContain(a.userId);
+    expect(revokedAt).toBeNull();
+    const still = await meOnA(victimCookie);
+    expect(still.status).toBe(200);
+    expect(JSON.stringify(still.body)).toContain(a.userId);
+    expect(JSON.stringify(still.body)).not.toContain(colleague.userId);
+    expect(await sessionsOf(colleague.userId)).toBe(colleagueSessions);
   });
 
   it('ABUSE: login CSRF / transport on the exchange — untrusted or missing Origin → 403, a form body is refused, a body cannot pick the audience; none of it consumes', async () => {
