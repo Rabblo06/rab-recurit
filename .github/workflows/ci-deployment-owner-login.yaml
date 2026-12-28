@@ -44,6 +44,10 @@ on:
       - packages/rab-docker/rab/worker-start.sh
       - packages/rab-docker/staging/verify-image-compose*.cjs
       - .github/workflows/ci-deployment-owner-login.yaml
+      # CI speed Step 2.1: the root manifests, Node version and composite actions every job here runs through.
+      - 'package.json'
+      - 'yarn.lock'
+      - '.github/actions/**'
       - .nvmrc
       - packages/rab-docker/rab/db-setup.sh
       - packages/rab-server/src/database/typeorm/scripts/owner-login/**
@@ -66,6 +70,10 @@ on:
       - packages/rab-docker/rab/worker-start.sh
       - packages/rab-docker/staging/verify-image-compose*.cjs
       - .github/workflows/ci-deployment-owner-login.yaml
+      # CI speed Step 2.1: the root manifests, Node version and composite actions every job here runs through.
+      - 'package.json'
+      - 'yarn.lock'
+      - '.github/actions/**'
       - .nvmrc
       - packages/rab-docker/rab/db-setup.sh
       - packages/rab-server/src/database/typeorm/scripts/owner-login/**
@@ -74,9 +82,11 @@ on:
 permissions:
   contents: read
 
+# CI speed Step 2.5 (owner 2026-12-28; ci-server.yaml's pattern): a newer push to a PR cancels that PR's older run; a push
+# (main) is grouped by its own commit and never cancelled.
 concurrency:
-  group: ci-deployment-owner-login-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-deployment-owner-login-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   deployment-config:

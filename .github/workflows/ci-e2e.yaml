@@ -8,9 +8,11 @@ on:
   push:
     branches: [main]
 
+# CI speed Step 2.5 (owner 2026-12-28; ci-server.yaml's pattern): a newer push to a PR cancels that PR's older run; a push to
+# main is grouped by its own commit and never cancelled, so every main commit is fully checked.
 concurrency:
-  group: ci-e2e-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-e2e-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -25,6 +27,9 @@ permissions:
 #   web-live       playwright.live.config.ts      a REAL API (built server) + PostgreSQL + Redis, seeded, via live/run-live.sh
 #                                                 (e2e-web-live.yaml: Chromium on PRs; Chromium, Firefox and WebKit on main,
 #                                                 nightly, before release and on PRs labelled `e2e-all-browsers`)
+#                                                 Chromium PR runs are split in 3 shards (playwright --list --shard=N/3,
+#                                                 live/live-shard.mjs); `web-live-shards` proves the shards together ran the
+#                                                 unsharded set exactly once. The all-browser run is one job, never sharded.
 #
 # `yarn playwright`, never `npx playwright`: npx resolves node_modules/.bin/playwright, whichever hoisted `playwright` the
 # install happens to link (until P5 the Worker's own, a different version from this package's @playwright/test; since P5
@@ -49,6 +54,8 @@ jobs:
         run: npx nx run-many -t build -p rab-shared,rab-ui
       - name: Every web spec runs in exactly one CI job
         run: node packages/rab-e2e-testing/check-spec-coverage.mjs
+      - name: Live e2e shard planner and checker, self-tests (CI speed Step 2.3)
+        run: node --test packages/rab-e2e-testing/live/live-shard.test.mjs
       - name: AI e2e harness children get no test superuser URL (X1.8 / DBT-12)
         run: node --test packages/rab-e2e-testing/ai/run-ai-e2e-env.test.cjs
       # BUG-001: the edge Worker's own tests (header stripping, the secret added, /rest/v1 only, no-store, SSE streaming).
@@ -140,9 +147,38 @@ jobs:
     # a PR runs it in Chromium only, unless it carries the `e2e-all-browsers` label (read on every run of this workflow:
     # opened, synchronize, reopened, ready_for_review and labeled; so adding the label to a ready PR restarts this workflow
     # with all three browsers, and also starts ci-e2e-cross-browser.yaml at once). A push to main runs all three.
+    # CI speed Step 2.3 (owner 2026-12-28): the Chromium PR run in 3 shards (each its own runner, seed and stacks); the
+    # all-browser run stays ONE job ("all"), whose name publish-image.yaml looks for. fail-fast off: every shard reports.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON((github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'e2e-all-browsers')) && '["1/3","2/3","3/3"]' || '["all"]') }}
     uses: ./.github/workflows/e2e-web-live.yaml
     with:
       browsers: ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'e2e-all-browsers')) && 'chromium' || 'all' }}
+      shard: ${{ matrix.shard != 'all' && matrix.shard || '' }}
+
+  # The shards together = the unsharded live suite, exactly once (live/live-shard.mjs check): every shard's plan names the
+  # unsharded `playwright --list` set (itself checked against live/live-specs.json), the shards are 1/M..M/M, no pair is in
+  # two, their union is that set, and every planned pair ran once and passed. Runs after failed shards too (!cancelled()),
+  # so the record is complete; any problem fails it, and the gate needs it. Node built-ins only: no yarn install.
+  web-live-shards:
+    name: web-live shards cover the live suite
+    needs: [changed, web-live]
+    if: ${{ !cancelled() && needs.changed.outputs.full == 'true' && (needs.changed.outputs.front == 'true' || needs.changed.outputs.server == 'true' || needs.changed.outputs.e2e == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: packages/rab-e2e-testing/live
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: live-shard-plan-*
+          path: ${{ runner.temp }}/live-shards
+      - name: The shards ran the whole unsharded live suite, each spec once
+        run: node packages/rab-e2e-testing/live/live-shard.mjs check --dir "${RUNNER_TEMP}/live-shards"
 
   # One always-reporting status for branch protection. A skipped matrix job never reports its expanded names
   # ("test (1)", ...), so a PR the change filter skips could never satisfy those required checks. This job always runs:
@@ -150,7 +186,9 @@ jobs:
   # filter output(s) (front, server, e2e) said there was nothing to run; when the filter said run, every job must succeed.
   ci-e2e-gate:
     name: ci-e2e gate
-    needs: [changed, spec-coverage, web-mocked, web-isolated, web-live]
+    needs: [changed, spec-coverage, web-mocked, web-isolated, web-live, web-live-shards]
+    # always(), deliberately NOT always() && !cancelled() (CI speed Step 2, lead 2026-12-28): a gate skipped in a cancelled
+    # run reports "skipped", which branch protection counts as passing. This gate runs and fails on the cancelled needs.
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

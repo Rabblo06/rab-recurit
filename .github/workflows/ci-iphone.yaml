@@ -19,9 +19,11 @@ on:
       - 'packages/rab-shared/src/utils/money-format-cases.json'
       - '.github/workflows/ci-iphone.yaml'
 
+# CI speed Step 2.5 (owner 2026-12-28; ci-server.yaml's pattern): a newer push to a PR cancels that PR's older run; a push
+# (main) is grouped by its own commit and never cancelled.
 concurrency:
-  group: ci-iphone-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-iphone-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read

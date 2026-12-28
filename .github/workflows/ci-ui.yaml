@@ -2,12 +2,34 @@ name: ci-ui
 
 on:
   pull_request:
+    # CI speed Step 2.1 (owner 2026-12-28): not a required check, so it does not start when none of its inputs changed. The
+    # same inputs as this workflow's changed-files output (ui); push to main has no filter and runs it every time.
+    paths:
+      - '.nvmrc'
+      - 'packages/rab-ui/**'
+      - 'package.json'
+      - 'yarn.lock'
+      - '.yarnrc.yml'
+      - '.yarn/**'
+      - 'yarn.config.cjs'
+      - 'tsconfig.base.json'
+      - 'jest.preset.js'
+      - 'nx.json'
+      - '.github/workflows/changed-files.yaml'
+      - '.github/actions/**'
+      - '.github/ci-images/**'
+      - 'tools/jest-duration-sequencer*'
+      - 'tools/jest-shard-timings.cjs'
+      - 'tools/ci-affected-tests*'
+      - '.github/workflows/ci-ui.yaml'
   push:
     branches: [main]
 
+# CI speed Step 2.5 (owner 2026-12-28; ci-server.yaml's pattern): a newer push to a PR cancels that PR's older run; a push
+# (main) is grouped by its own commit and never cancelled.
 concurrency:
-  group: ci-ui-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-ui-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read

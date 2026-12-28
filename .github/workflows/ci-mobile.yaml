@@ -2,12 +2,23 @@ name: ci-mobile
 
 on:
   pull_request:
+    # CI speed Step 2.1 (owner 2026-12-28): not a required check, so it does not start when none of its inputs changed. The
+    # same inputs as this workflow's changed-files output (mobile); push to main has no filter and runs it every time.
+    paths:
+      - '.nvmrc'
+      - 'packages/rab-shared/**'
+      - 'packages/rab-ui/**'
+      - 'packages/rab-mobile/**'
+      - '.github/workflows/ci-mobile.yaml'
+      - '.github/workflows/changed-files.yaml'
   push:
     branches: [main]
 
+# CI speed Step 2.5 (owner 2026-12-28; ci-server.yaml's pattern): a newer push to a PR cancels that PR's older run; a push
+# (main) is grouped by its own commit and never cancelled.
 concurrency:
-  group: ci-mobile-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-mobile-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read

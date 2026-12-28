@@ -18,6 +18,15 @@
  *      suite succeeded; nothing to run passes in both modes.
  *   5. Each heavy job's `if:` requires full == 'true' (what actually saves the capacity on a draft).
  *
+ * CI speed Step 2 (owner 2026-12-28) adds, for these three and for ci-security:
+ *   6. The gate's `if:` is exactly always(), never `!cancelled()` (in a cancelled run that gate would be "skipped", and
+ *      branch protection counts a skipped required check as passing; always() runs it and it fails). A required gate workflow has no paths/paths-ignore on pull_request (a required check that never starts
+ *      blocks the merge), and cancels in progress only on pull_request: a push to main is grouped by its own commit.
+ *   7. ci-security: CodeQL, rls-coverage and image-gate are skipped only on a pull_request whose `changes` succeeded and
+ *      whose output for that job (code, rls, image) is exactly 'false' (each job's `if:` is checked verbatim), and the
+ *      gate's Python, run here, accepts that skip and nothing else (push, schedule, dispatch, a failed filter, a missing
+ *      output or any other job skipped all FAIL).
+ *
  * Fails closed: a missing file, job, step or expression is a failure, never "nothing to check". Node built-ins plus the
  * real YAML parser (`yaml`, a root devDependency installed by yarn-install); python3 and bash run the extracted scripts.
  */
@@ -27,11 +36,16 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
 const FULL = "needs.changed.outputs.full == 'true'";
+// Exactly always(): `!cancelled()` would leave a cancelled run's gate "skipped", which branch protection counts as passing.
+const GATE_IFS = ['always()'];
+const PR_ONLY_CANCEL = "${{ github.event_name == 'pull_request' }}";
+const MAIN_BY_COMMIT = "github.event_name == 'push' && github.sha";
 const REQUIRED_TYPES = ['opened', 'synchronize', 'reopened', 'ready_for_review', 'labeled'];
 const GATED = {
-  'ci-e2e.yaml': { gate: 'ci-e2e gate', heavy: ['web-mocked', 'web-isolated', 'web-ai-visual', 'web-live'] },
+  'ci-e2e.yaml': { gate: 'ci-e2e gate', heavy: ['web-mocked', 'web-isolated', 'web-ai-visual', 'web-live', 'web-live-shards'] },
   'ci-server.yaml': { gate: 'ci-server gate', heavy: ['prepare', 'test', 'test-search-path-trap'] },
   'ci-pdf-equality.yaml': { gate: 'ci-pdf-equality gate', heavy: ['pdf-equality'] },
+  'ci-worker.yaml': { gate: 'ci-worker gate', heavy: ['prepare', 'test', 'phase-d', 'test-search-path-trap', 'restricted-redis-acl'] },
 };
 
 function loadYaml() {
@@ -164,7 +178,8 @@ function checkGated(dir, file, spec, problems) {
   const gateEntries = Object.entries(jobs).filter(([, j]) => j?.name === spec.gate);
   if (gateEntries.length !== 1) return problems.push(`${file}: ${gateEntries.length} jobs named "${spec.gate}"`);
   const [gateId, gate] = gateEntries[0];
-  if (gate.if !== 'always()') problems.push(`${file}: ${gateId} if is ${JSON.stringify(gate.if)}, must be always()`);
+  if (!GATE_IFS.includes(gate.if)) problems.push(`${file}: ${gateId} if is ${JSON.stringify(gate.if)}, must be exactly always() (never !cancelled(): a skipped required gate counts as passing)`);
+  checkTriggerAndConcurrency(file, wf, problems);
   if (gate['continue-on-error'] !== undefined || (gate.steps || []).some((s) => s['continue-on-error'] !== undefined)) problems.push(`${file}: continue-on-error in ${gateId}`);
   // Review #589 L1: the gate script is executed here directly, so a step condition that keeps it from running in real CI
   // would be invisible to the scenarios below. No step of a gate job may have an `if:` (a skipped step = a passing job).
@@ -212,14 +227,99 @@ function checkGated(dir, file, spec, problems) {
   return problems;
 }
 
+/** Step 2 rules shared by every required gate workflow checked here (6. above). */
+function checkTriggerAndConcurrency(file, wf, problems) {
+  const pr = wf?.on?.pull_request;
+  if (pr && typeof pr === 'object' && (pr.paths !== undefined || pr['paths-ignore'] !== undefined)) {
+    problems.push(`${file}: on.pull_request has a paths filter; a required gate must always start (skip heavy jobs inside it instead)`);
+  }
+  const c = wf?.concurrency;
+  if (!c || typeof c !== 'object') return problems.push(`${file}: no concurrency block`);
+  if (c['cancel-in-progress'] !== PR_ONLY_CANCEL) problems.push(`${file}: cancel-in-progress is ${JSON.stringify(c['cancel-in-progress'])}, must be ${PR_ONLY_CANCEL} (never cancel main)`);
+  if (!String(c.group || '').includes(MAIN_BY_COMMIT) || !String(c.group || '').includes('github.event_name }}')) {
+    problems.push(`${file}: concurrency group ${JSON.stringify(c.group)} must include the event and group a push by its commit (${MAIN_BY_COMMIT})`);
+  }
+  return problems;
+}
+
+// ci-security (7. above): job -> its changes output, and the exact `if:` each skippable job must carry.
+const SECURITY_SKIPPABLE = { codeql: 'code', 'rls-coverage': 'rls', 'image-gate': 'image' };
+const securitySkipIf = (out) => `\${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.${out} != 'false') }}`;
+
+function checkSecurity(dir, problems) {
+  const file = 'ci-security.yaml';
+  const wf = readWorkflow(dir, file);
+  checkTriggerAndConcurrency(file, wf, problems);
+  const jobs = wf?.jobs || {};
+  if (!jobs.changes || jobs.changes.uses !== './.github/workflows/changed-files.yaml') problems.push(`${file}: no changes job calling changed-files.yaml`);
+  const gateEntries = Object.entries(jobs).filter(([, j]) => j?.name === 'ci-security gate');
+  if (gateEntries.length !== 1) return problems.push(`${file}: ${gateEntries.length} jobs named "ci-security gate"`);
+  const [gateId, gate] = gateEntries[0];
+  if (!GATE_IFS.includes(gate.if)) problems.push(`${file}: ${gateId} if is ${JSON.stringify(gate.if)}, must be exactly always() (never !cancelled(): a skipped required gate counts as passing)`);
+  if (gate['continue-on-error'] !== undefined || (gate.steps || []).some((s) => s['continue-on-error'] !== undefined)) problems.push(`${file}: continue-on-error in ${gateId}`);
+  (gate.steps || []).forEach((s, i) => {
+    if (s.if !== undefined) problems.push(`${file}: step ${i + 1} of ${gateId} has an if: (${JSON.stringify(s.if)}); a gate step must always run`);
+  });
+  const needs = Array.isArray(gate.needs) ? gate.needs : [gate.needs];
+  const others = Object.keys(jobs).filter((j) => j !== gateId && j !== 'workspace-table-qualified');
+  for (const j of others) if (!needs.includes(j)) problems.push(`${file}: ${gateId} does not depend on ${j}`);
+  for (const [job, out] of Object.entries(SECURITY_SKIPPABLE)) {
+    if (!jobs[job]) {
+      problems.push(`${file}: skippable job ${job} is missing`);
+      continue;
+    }
+    const jn = Array.isArray(jobs[job].needs) ? jobs[job].needs : [jobs[job].needs];
+    if (!jn.includes('changes')) problems.push(`${file}: ${job} does not depend on changes`);
+    if (jobs[job].if !== securitySkipIf(out)) problems.push(`${file}: ${job} if is ${JSON.stringify(jobs[job].if)}, must be exactly ${securitySkipIf(out)}`);
+  }
+  for (const j of others) if (!(j in SECURITY_SKIPPABLE) && j !== 'changes' && jobs[j]?.if !== undefined) problems.push(`${file}: ${j} has an if: (${JSON.stringify(jobs[j].if)}); only ${Object.keys(SECURITY_SKIPPABLE).join(', ')} may skip`);
+  const step = (gate.steps || []).find((s) => typeof s.run === 'string' && s.run.includes('python3'));
+  if (!step) return problems.push(`${file}: ${gateId} has no python gate step`);
+  const want = Object.entries(SECURITY_SKIPPABLE).map(([j, o]) => `${j}=${o}`).join(' ');
+  if (step.env?.SKIPPABLE !== want) problems.push(`${file}: ${gateId} SKIPPABLE is ${JSON.stringify(step.env?.SKIPPABLE)}, must be ${want}`);
+  if (step.env?.EVENT !== '${{ github.event_name }}') problems.push(`${file}: ${gateId} EVENT is ${JSON.stringify(step.env?.EVENT)}`);
+  const deps = needs.filter((n) => n !== 'changes');
+  const skipJobs = Object.keys(SECURITY_SKIPPABLE);
+  const allFalse = Object.fromEntries(Object.values(SECURITY_SKIPPABLE).map((o) => [o, 'false']));
+  const mk = (changesResult, outputs, result) => {
+    const n = { changes: { result: changesResult, outputs } };
+    for (const d of deps) n[d] = { result: typeof result === 'function' ? result(d) : result };
+    return n;
+  };
+  const skipHeavy = (d) => (skipJobs.includes(d) ? 'skipped' : 'success');
+  const firstLight = deps.find((d) => !skipJobs.includes(d));
+  const scenarios = [
+    ['every job succeeded, pull_request', mk('success', allFalse, 'success'), 'pull_request', true],
+    ['every job succeeded, push', mk('success', {}, 'success'), 'push', true],
+    ['heavy jobs skipped, outputs false, pull_request', mk('success', allFalse, skipHeavy), 'pull_request', true],
+    ['heavy jobs skipped on push', mk('success', allFalse, skipHeavy), 'push', false],
+    ['heavy jobs skipped on schedule', mk('success', allFalse, skipHeavy), 'schedule', false],
+    ['heavy jobs skipped on workflow_dispatch', mk('success', allFalse, skipHeavy), 'workflow_dispatch', false],
+    ['heavy jobs skipped, change detection failed', mk('failure', allFalse, skipHeavy), 'pull_request', false],
+    ['heavy jobs skipped, outputs missing', mk('success', {}, skipHeavy), 'pull_request', false],
+    ['heavy jobs skipped, outputs malformed', mk('success', Object.fromEntries(Object.keys(allFalse).map((o) => [o, 'FALSE'])), skipHeavy), 'pull_request', false],
+    ['codeql skipped while code is true', mk('success', { ...allFalse, code: 'true' }, skipHeavy), 'pull_request', false],
+    ['a light job skipped', mk('success', allFalse, (d) => (d === firstLight ? 'skipped' : 'success')), 'pull_request', false],
+    ['a heavy job failed', mk('success', allFalse, (d) => (d === 'rls-coverage' ? 'failure' : 'success')), 'pull_request', false],
+    ['a heavy job cancelled', mk('success', allFalse, (d) => (d === 'image-gate' ? 'cancelled' : 'success')), 'pull_request', false],
+    ['changes skipped', mk('skipped', allFalse, skipHeavy), 'pull_request', false],
+  ];
+  for (const [label, n, event, pass] of scenarios) {
+    const r = runGate(step.run, step.env, n, event);
+    if ((r.status === 0) !== pass) problems.push(`${file}: ${gateId} ${pass ? 'failed' : 'passed'} for "${label}" (exit ${r.status}): ${r.out.trim().split('\n').slice(-2).join(' | ')}`);
+  }
+  return problems;
+}
+
 function check(dir) {
   const problems = [];
   checkChangedFiles(dir, problems);
   for (const [file, spec] of Object.entries(GATED)) checkGated(dir, file, spec, problems);
+  checkSecurity(dir, problems);
   return problems;
 }
 
-module.exports = { check, runModeStep, requiresFull, GATED, REQUIRED_TYPES };
+module.exports = { check, runModeStep, requiresFull, GATED, REQUIRED_TYPES, SECURITY_SKIPPABLE };
 
 if (require.main === module) {
   const dir = process.argv[2] || path.join(__dirname, '..', '.github', 'workflows');
@@ -235,4 +335,5 @@ if (require.main === module) {
     process.exit(1);
   }
   console.log('ci-e2e, ci-server and ci-pdf-equality: a light draft run never passes a gate; ready_for_review and ci-full start the full run.');
+  console.log('ci-security: CodeQL, rls-coverage and image-gate skip only on a pull_request whose change filter said false; every gate always starts and never cancels main.');
 }
