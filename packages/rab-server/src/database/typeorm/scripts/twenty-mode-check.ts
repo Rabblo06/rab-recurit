@@ -599,7 +599,12 @@ async function lifecycle(ctx: Ctx, major: number): Promise<ScenarioReport[]> {
    * onApplyFailure records `0.8.0_TypeOrmMigrations` failed, executed by 0.8.0: the instance row that puts it past the
    * fresh-install floor. Asserted from the child's own log line (no extra SQL). Then tenant data (the existing statement).
    */
-  const installedByFloorRelease = async (db: string, label: string, r: ScenarioReport) => {
+  /** The tenant row of each BEHIND-*b case: two complete literal statements (no interpolation in SQL text), chosen by key. */
+  const TENANT_INSERT_BY_LABEL = {
+    behind1b: "INSERT INTO core.organisation (id, name, slug) VALUES ($1, 'twa t5 behind1b tenant', $2)",
+    behind2b: "INSERT INTO core.organisation (id, name, slug) VALUES ($1, 'twa t5 behind2b tenant', $2)",
+  } as const;
+  const installedByFloorRelease = async (db: string, label: 'behind1b' | 'behind2b', r: ScenarioReport) => {
     const stopBefore = '1786721480000';
     await createEmptyDatabase(ctx, db);
     await providerStep(ctx, db, r);
@@ -608,7 +613,7 @@ async function lifecycle(ctx: Ctx, major: number): Promise<ScenarioReport[]> {
     expect(r, built.exitCode === EXIT.ok || (built.exitCode === EXIT.postCheck && built.result?.serve === false), `partial install before ${stopBefore}: exit 0 or 68, never serving (${summary(built)})`);
     expect(r, JSON.stringify((await readState(ctx, db)).ledger) === JSON.stringify(expected), `ledger = exactly the ${expected.length} migrations before ${stopBefore}`);
     expect(r, built.lines.some((l) => /upgrade logbook: 0\.8\.0_TypeOrmMigrations failed \(attempt \d+\)/.test(l)), 'the stop-before start recorded a 0.8.0 instance row (0.8.0_TypeOrmMigrations failed)');
-    await withClient(withDb(ctx.admin, db), (c) => c.query(`INSERT INTO core.organisation (id, name, slug) VALUES ($1, 'twa t5 ${label} tenant', $2)`, [randomUUID(), `twa-t5-${label}-${RUN_ID}`]));
+    await withClient(withDb(ctx.admin, db), (c) => c.query(TENANT_INSERT_BY_LABEL[label], [randomUUID(), `twa-t5-${label}-${RUN_ID}`]));
   };
 
   await step('TW-I1d', 'fresh NON-production install that DECLARES its deployment (test/<id>): installs and auto-binds the marker (D6)', async (r) => {
