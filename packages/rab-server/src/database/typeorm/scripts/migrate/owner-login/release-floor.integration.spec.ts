@@ -28,6 +28,7 @@
  *   unknown (hole)    R254 + 1786721450000 recorded, 1786721440000 not     65 behind, nothing applied
  *   wrong database    the guard names another database                     67 identity (MigrationSessionDatabaseError)
  *   legacy login      the cluster superuser on an R254 database            N1 still refuses there (UnapprovedProduction…)
+ *                                                                          (H140 / M-1: superseded below)
  *
  * H140 (owner decision 2026-12-27 22:55, fresh install only: 0.8.0 is the fresh-install floor and upgrades from nothing).
  * The locked runner's floor runs BEFORE the release floor, so at 0.8.0 every pre-floor history is refused by it (65, the
@@ -50,13 +51,30 @@
  *                    CURRENT. Why: the upgraded database no longer exists under H140.
  *   resume     (old) 0.7.0-complete + the first of 0.8.0's migrations applies exactly the rest, tenant row kept
  *              (new) an interrupted FRESH install (R254 + the first later migration, no logbook, no data) applies exactly
- *                    the rest, ledger = before + rest. The tenant-row check has no H140 path here (a database with tenant
- *                    data and migrations pending is refused: R254 / older / hole / 0.7.0-complete pin that, rows intact).
+ *                    the rest, ledger = before + rest. The tenant-row check moves to INSTALLED-080 (below): a database
+ *                    with tenant data and migrations pending is refused by the fresh-install floor UNLESS an upgrade
+ *                    logbook row of 0.8.0 or later exists (B3 review-591 L-1 corrected this sentence), and a database
+ *                    0.8.0 itself installed has one.
+ *   INSTALLED-080 (NEW, B3 review-591 L-1) a NON-fresh database 0.8.0 installed, behind its code (the real start stopped
+ *                    after UpgradeMigrationLedger1786721470000 by the test seam, which records the 0.8.0 instance row
+ *                    0.8.0_TypeOrmMigrations failed), plus one tenant row. It passes the fresh-install floor and the
+ *                    release floor. The real start (production seam) is then refused 65 by the fresh-install replay
+ *                    rule (refused-populated: 0.7.0's instance commands never ran on it and it holds data; fail
+ *                    closed, existing behaviour), nothing applied, rows intact; the release step (deploy-prepare, owner
+ *                    login, mode none, production seam) applies exactly the rest, exit 0, the tenant rows unchanged.
  *   older      (old) reason /UnsupportedUpgradeStartError: .*older than every supported release.*Nothing was applied/
  *              (new) reason exactly 'FreshInstallRequiredError: <owner message>', the not-proven-fresh floor line, no
  *                    'upgrade floor:' line. Same why as R254.
  *   unknown (hole) (old) reason /not a supported release .*not contiguously/
  *              (new) as 'older'; the index is still not created and the ledger unchanged.
+ *   legacy login (old) the cluster superuser on an R254 database: N1 refuses (UnapprovedProductionMigrationError)
+ *              (new, B3 review-591 M-1, fix (a)) the runner checks the fresh-install floor on the legacy CF-41 branch too,
+ *                    before N1: a legacy-login setup-db AND a legacy-login deploy-prepare (an approved apply run, the
+ *                    real target guard, DB_TARGET=test, where nothing else would stop it) on R254 each give exit 65 with
+ *                    exactly 'FreshInstallRequiredError: <owner message>', the not-proven-fresh floor line where the log
+ *                    is visible, ledger and rows unchanged. N1 itself stays pinned on the legacy branch on an EMPTY
+ *                    database (a proven fresh install passes the floor; N1 still refuses its unapproved migrations on
+ *                    production, nothing created). Why: H140 refuses a pre-floor database on every login.
  *   The release floor's own refusals (older, hole, R254 passes) stay pinned by the pure release-floor.spec.ts.
  *   Fixture complete060 models 0.6.0's own start, so it passes freshInstallFloor: null (test target and disposable
  *   database only; refused anywhere else).
@@ -75,6 +93,9 @@ import { UPGRADE_COMMANDS, WORKSPACE_UPGRADE_COMMANDS } from '../../../../../eng
 import { GuardedTarget, LockedMigrationOptions, runLockedMigrations } from '../locked-migration-runner';
 import { codeMigrationNames, runMigrateOnStart } from './migrate-on-start';
 import { RELEASE_MANIFESTS } from './release-floor';
+import { migrationApprovalToken } from '../migration-approval';
+import { runSetupDb, setupDbExitCode } from '../../setup-db';
+import { deployPrepare, deployPrepareFailureExitCode } from '../../deploy-prepare';
 import { FRESH_INSTALL_REQUIRED_MESSAGE } from '../../../../../engine/core-modules/upgrade/upgrade-version';
 import { integrationTestDatabase } from '../../../core/integration-test-database-gate';
 
@@ -450,9 +471,67 @@ describeIfOwnerCluster('the upgrade floor on real databases (production target s
     expect(await indexExists(db, 'email_outbox_claim_idx')).toBe(false);
   });
 
-  it('the legacy (non-owner) login keeps N1: the cluster superuser on an R254 database is refused by the approval list', async () => {
-    const db = dbName('legacy');
+  /** B3 review-591 M-1: a legacy (non-owner) login's environment: the cluster superuser, the real target guard, DB_TARGET=test. */
+  const legacyEnv = (db: string, extra: Record<string, string> = {}): NodeJS.ProcessEnv => {
+    const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, NODE_ENV: 'test', DB_TARGET: 'test', PG_DATABASE_URL: withDb(ADMIN_URL, db), ...extra };
+    if (process.platform === 'win32' && process.env.SystemRoot) env.SystemRoot = process.env.SystemRoot;
+    return env;
+  };
+
+  it('review-591 M-1: a legacy-login setup-db (apply, DB_TARGET=test) on an R254 database: exit 65 with the exact owner line, nothing applied, rows intact', async () => {
+    const db = dbName('legacysetup');
     await createDatabase(db, TPL);
+    const before = { ledger: await ledger(db), rows: await tenantRows(db) };
+    expect(before.ledger).toEqual([...R254]);
+    const error = await runSetupDb(legacyEnv(db)).then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(error).toBeInstanceOf(Error);
+    expect(`${(error as Error).name}: ${(error as Error).message}`).toBe(FRESH_INSTALL_REQUIRED);
+    expect(setupDbExitCode(error)).toBe(65);
+    expect(await ledger(db)).toEqual(before.ledger);
+    expect(await tenantRows(db)).toEqual(before.rows);
+  });
+
+  it('review-591 M-1: a legacy-login deploy-prepare (an approved apply run, DB_TARGET=test) on an R254 database: exit 65 with the exact owner line, nothing applied, rows intact', async () => {
+    const db = dbName('legacyprep');
+    await createDatabase(db, TPL);
+    const before = { ledger: await ledger(db), rows: await tenantRows(db) };
+    expect(before.ledger).toEqual([...R254]);
+    // The token of exactly the set pending on R254, so without the floor this run WOULD apply (F5 approves it).
+    const token = migrationApprovalToken(codeMigrationNames(MIGRATIONS_DIR).filter((n) => !R254.includes(n)));
+    const lines: string[] = [];
+    const error = await deployPrepare({
+      env: legacyEnv(db, { CREWFLOW_MIGRATION_APPROVED: token }),
+      argv: [],
+      log: (line) => lines.push(line),
+      runner: (options) => runLockedMigrations({ ...options, dotenvValues: {} }),
+      deriveGuardEnv: async () => null,
+      cacheFlush: async () => {
+        throw new Error('not reached: nothing may be flushed');
+      },
+      postChecks: async () => {
+        throw new Error('not reached: nothing was applied');
+      },
+    }).then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(error).toBeInstanceOf(Error);
+    expect(`${(error as Error).name}: ${(error as Error).message}`).toBe(FRESH_INSTALL_REQUIRED);
+    expect(deployPrepareFailureExitCode(error)).toBe(65);
+    expect(lines.some((l) => l.startsWith('apply run:'))).toBe(true);
+    expect(lines.some((l) => l.includes('LEGACY migration identity'))).toBe(true);
+    expect(lines.some((l) => FLOOR_NOT_FRESH.test(l))).toBe(true);
+    expect(await ledger(db)).toEqual(before.ledger);
+    expect(await tenantRows(db)).toEqual(before.rows);
+  });
+
+  it('the legacy (non-owner) login keeps N1 (review-591 M-1: now on an EMPTY database, which passes the floor): the cluster superuser on production is refused by the approval list, nothing created', async () => {
+    const db = dbName('legacy');
+    await createDatabase(db);
+    const lines: string[] = [];
     await expect(
       runLockedMigrations({
         label: 'u1a-floor-legacy',
@@ -460,9 +539,68 @@ describeIfOwnerCluster('the upgrade floor on real databases (production target s
         dotenvValues: {},
         mode: 'check',
         assertTarget: productionSeam(db),
-        log: () => undefined,
+        log: (line) => lines.push(line),
       }),
     ).rejects.toMatchObject({ name: 'UnapprovedProductionMigrationError' });
-    expect(await ledger(db)).toEqual([...R254]);
+    expect(lines.some((l) => l.includes('fresh-install floor: refused'))).toBe(false);
+    expect(await indexExists(db, 'migrations')).toBe(false);
+  });
+
+  it('INSTALLED-080 (B3 review-591 L-1): a NON-fresh database 0.8.0 installed, behind its code, with tenant data: past the floor; the start refuses it (replay rule), the release step applies exactly the rest and keeps the tenant rows', async () => {
+    const db = dbName('installed080');
+    await createDatabase(db);
+    // The real 0.8.0 start, stopped after UpgradeMigrationLedger1786721470000 by the test seam (test target, the disposable
+    // marker): it ends in its post-checks (68, never serving) or ok, and records the 0.8.0 instance row on the way.
+    const stopBefore = '1786721480000';
+    const built: string[] = [];
+    const partial = await runMigrateOnStart(
+      { migrationApprovalMode: 'none' },
+      {
+        env: { NODE_ENV: 'test', PG_DATABASE_URL: withDb(OWNER_URL, db), CREWFLOW_MIGRATION_TEST_STOP_BEFORE: stopBefore } as NodeJS.ProcessEnv,
+        log: (line) => built.push(line),
+        runner: (options) => runLockedMigrations({ ...options, assertTarget: testSeam(db), dotenvValues: {} }),
+      },
+    );
+    expect(partial.outcome === 'ok' || (partial.outcome === 'postCheck' && partial.serve === false)).toBe(true);
+    const all = codeMigrationNames(MIGRATIONS_DIR);
+    const before = await ledger(db);
+    expect(before).toEqual(all.filter((n) => Number(n.slice(-13)) < Number(stopBefore)));
+    expect(built.some((l) => /upgrade logbook: 0\.8\.0_TypeOrmMigrations failed \(attempt \d+\)/.test(l))).toBe(true);
+    // Tenant data (the template's existing statement): from here on the fresh-install proof fails, as on a real deployment.
+    await adminQuery(db, `INSERT INTO core.organisation (name, slug) VALUES ('U-1a floor organisation', $1)`, [`u1a-floor-${RUN_ID}`]);
+    const rows = await tenantRows(db);
+    expect(rows.named).toBe(1);
+    const rest = all.filter((n) => !before.includes(n));
+    expect(rest.length).toBeGreaterThanOrEqual(1);
+    // The real start: past the fresh-install floor (its 0.8.0 instance row) and the release floor, then refused by the
+    // fresh-install replay rule (refused-populated: 0.7.0's instance commands never ran here and the database holds data;
+    // fail closed, existing behaviour). Nothing applied, the rows intact.
+    const start = await migrateOnStart(db);
+    expect(start.result).toMatchObject({ outcome: 'behind', serve: false, applied: [] });
+    expect(start.result.reason).toMatch(/^FreshInstallReplayRefusedError: refused-populated: /);
+    expect(start.lines.some((l) => l.includes('fresh-install floor: refused'))).toBe(false);
+    expect(start.lines.some((l) => l.includes('fresh install not proven'))).toBe(true);
+    expect(start.lines.some((l) => l.includes('upgrade floor: upgrade floor passed'))).toBe(true);
+    expect(await ledger(db)).toEqual(before);
+    expect(await tenantRows(db)).toEqual(rows);
+    // The release step (deploy-prepare, owner login, approval mode none, the production seam): past both floors, it applies
+    // exactly the rest and the tenant rows are unchanged (what BEHIND-2b runs as a child, plus the rows).
+    const lines: string[] = [];
+    const code = await deployPrepare({
+      env: { PATH: process.env.PATH, NODE_ENV: 'test', PG_DATABASE_URL: withDb(OWNER_URL, db), ...(process.platform === 'win32' && process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}) },
+      argv: [],
+      log: (line) => lines.push(line),
+      runner: (options) => runLockedMigrations({ ...options, assertTarget: productionSeam(db), dotenvValues: {} }),
+      deriveGuardEnv: async () => null,
+      cacheFlush: async () => {
+        throw new Error('not reached: no flush was requested');
+      },
+    });
+    expect(code).toBe(0);
+    expect(lines.some((l) => l.includes('fresh-install floor: refused'))).toBe(false);
+    expect(lines.some((l) => l.includes('fresh install not proven'))).toBe(true);
+    expect(lines).toContain(`done: applied ${rest.join(', ')}`);
+    expect(await ledger(db)).toEqual([...before, ...rest]);
+    expect(await tenantRows(db)).toEqual(rows);
   });
 });

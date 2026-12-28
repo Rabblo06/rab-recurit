@@ -277,10 +277,14 @@ describe('error → startup outcome (SU-07: every refusal is a named class)', ()
 
   it('the runner refuses the old way only on the legacy path: N1 stays there, the floor replaces it for the owner login', () => {
     const src = readFileSync(join(__dirname, '..', 'locked-migration-runner.ts'), 'utf8');
-    const owner = src.slice(src.indexOf('if (ownerLogin) {\n      // Classify first'), src.indexOf('} else {\n      assertProductionMigrationApproval'));
+    const LEGACY = '} else {\n      // Review-591 M-1, fix (a)';
+    const owner = src.slice(src.indexOf('if (ownerLogin) {\n      // Classify first'), src.indexOf(LEGACY));
     expect(owner).toContain('assertSupportedUpgradeStart(');
     expect(owner).not.toContain('assertProductionMigrationApproval(');
-    expect(src).toMatch(/\} else \{\n\s+assertProductionMigrationApproval\(\{ target: guarded\.target, pendingMigrationNames: pendingBefore \}\);/);
+    // B3 review-591 M-1: the legacy branch runs the fresh-install floor first, then N1 (never the release floor).
+    const legacy = src.slice(src.indexOf(LEGACY), src.indexOf('const facts = await readMigrationIdentityFacts('));
+    expect(legacy).toMatch(/await enforceFreshInstallFloor\(classification, proof\);\n\s+assertProductionMigrationApproval\(\{ target: guarded\.target, pendingMigrationNames: pendingBefore \}\);\n\s+\}/);
+    expect(legacy).not.toContain('assertSupportedUpgradeStart(');
     expect(src).not.toMatch(/throw new Error\(`the migration session is connected/);
     expect(src).not.toMatch(/throw new Error\(`\$\{still\.length\} migration/);
   });

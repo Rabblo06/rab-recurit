@@ -207,6 +207,17 @@ describe('H140 abuse: the locked runner rule (assertFreshInstallFloor), every ow
     expect(runner.indexOf('assertFreshInstallFloor({')).toBeGreaterThan(0);
     expect(runner.indexOf('assertFreshInstallFloor({')).toBeLessThan(runner.indexOf('const floor = assertSupportedUpgradeStart({'));
     expect(runner.indexOf('assertFreshInstallFloor({')).toBeLessThan(runner.indexOf('runOwnerLoginBootstrap(query'));
+    // B3 review-591 M-1 (fix (a)): ONE floor helper, called on BOTH login branches: the owner login before the release floor,
+    // the legacy CF-41 login before N1, so a legacy-login deploy-prepare or setup-db is refused too.
+    expect(runner.match(/assertFreshInstallFloor\(\{/g)?.length).toBe(1);
+    expect(runner.match(/await enforceFreshInstallFloor\(classification, proof\);/g)?.length).toBe(2);
+    const LEGACY = '} else {\n      // Review-591 M-1, fix (a)';
+    const owner = runner.slice(runner.indexOf('if (ownerLogin) {\n      // Classify first'), runner.indexOf(LEGACY));
+    const legacy = runner.slice(runner.indexOf(LEGACY), runner.indexOf('const facts = await readMigrationIdentityFacts('));
+    expect(owner.indexOf('await enforceFreshInstallFloor(classification, proof);')).toBeGreaterThan(0);
+    expect(owner.indexOf('await enforceFreshInstallFloor(classification, proof);')).toBeLessThan(owner.indexOf('assertSupportedUpgradeStart('));
+    expect(legacy.indexOf('await enforceFreshInstallFloor(classification, proof);')).toBeGreaterThan(0);
+    expect(legacy.indexOf('await enforceFreshInstallFloor(classification, proof);')).toBeLessThan(legacy.indexOf('assertProductionMigrationApproval('));
   });
 
   it('review-591 M-1: the floor is DEFAULT ON in the locked runner; only a spec (NODE_ENV=test) can turn it off', () => {
@@ -255,9 +266,9 @@ describe('H140 abuse: the locked runner rule (assertFreshInstallFloor), every ow
     const REVIEWED: Record<string, string> = {
       // Behind the floor (the locked runner's default, or an explicit code version).
       'database/typeorm/scripts/deploy-prepare.ts': 'floor: passes its code version to the locked runner',
-      'database/typeorm/scripts/setup-db.ts': 'floor: the runner default (owner login); legacy login = floor-free branch (ii), N1 outside local / test',
+      'database/typeorm/scripts/setup-db.ts': 'floor: the runner default, on the owner AND the legacy login (B3 review-591 M-1)',
       'database/typeorm/scripts/migrate/owner-login/migrate-on-start.ts': 'floor: passes its code version (start and dry run)',
-      'database/typeorm/scripts/migrate/locked-migration-runner.ts': 'the runner: floor on the owner-login branch before executePendingMigrations; legacy branch = floor-free (ii)',
+      'database/typeorm/scripts/migrate/locked-migration-runner.ts': 'the runner: floor on both login branches before executePendingMigrations (B3 review-591 M-1)',
       'database/typeorm/scripts/migrate/owner-login/owner-login-chain.ts': 'called only by the locked runner, after the floor',
       // Floor-free on local / test only (THREAT-MODEL H140 residual, re-review L-2); refused on staging / production by N1.
       'database/typeorm/core/core.datasource.ts': 'floor-free (i): GuardedMigrationDataSource.runMigrations (`typeorm migration:run`, the CI database builds)',

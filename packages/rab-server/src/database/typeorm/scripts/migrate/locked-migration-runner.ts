@@ -465,11 +465,41 @@ export async function runLockedMigrations(options: LockedMigrationOptions): Prom
     if (db !== guarded.app.database) throw new MigrationSessionDatabaseError(db, guarded.app.database);
     const pendingBefore = await pendingMigrationNames(query, dataSource);
     let ownerState: { classification: Classification; proof: FreshInstallProof } | null = null;
+    const expected = dataSource.migrations.map((m) => m.name || m.constructor.name);
+    /**
+     * H140, the fresh-install floor, on BOTH login branches (review-591 M-1: it ran on the owner-login branch only, so a legacy
+     * CF-41 deploy-prepare or setup-db on a pre-floor database skipped it). The same rule, inputs and existing read-only
+     * statements on either branch; any read error propagates (fail closed). Runs before anything is applied.
+     */
+    const enforceFreshInstallFloor = async (classification: Classification, proof: FreshInstallProof): Promise<void> => {
+      if (freshInstallFloor === null || freshInstallFloor.floor === null) {
+        // Re-review I-1: a spec's opt-out also needs the server-side disposable-test-database marker and a non-production
+        // target, as the testUpgrade seam does (existing statement: readDeploymentMarker's MARKER_PRESENT_SQL / MARKER_READ_SQL).
+        const { disposableTestDatabase } = await readDeploymentMarker(query as never);
+        if (!disposableTestDatabase || guarded.target === 'production') {
+          throw new FreshInstallFloorOptOutError('the fresh-install floor can be turned off only by a spec on a disposable test database, never production. Refusing.');
+        }
+        return;
+      }
+      // H140: read-only, existing logbook statements (upgradeLedgerExists, instanceVersions in a 'status' scope transaction).
+      const versions = (await upgradeLedgerExists(query)) ? await withUpgradeScope(upgradeSessionOf(session), 'status', (q) => instanceVersions(q)) : [];
+      try {
+        assertFreshInstallFloor({
+          codeVersion: freshInstallFloor.codeVersion,
+          floor: freshInstallFloor.floor,
+          instanceVersions: versions,
+          fresh: classification.state === 'EMPTY' || classification.state === 'BOOTSTRAP-PARTIAL' || proof.fresh,
+          pending: pendingBefore.length,
+        });
+      } catch (error) {
+        if (error instanceof FreshInstallRequiredError) log(`fresh-install floor: refused: ${error.detail}`);
+        throw error;
+      }
+    };
     if (ownerLogin) {
       // Classify first (FOREIGN refuses before any other decision), then the exact identity rule, then the upgrade floor
       // unless this is a proven fresh install (owner rule: on EMPTY the full chain is allowed under the shim). Phase X U-1
       // (owner decision 2026-11-11): the floor replaces N1 on this path only; the legacy branch below keeps N1.
-      const expected = dataSource.migrations.map((m) => m.name || m.constructor.name);
       const classification = await classifyDatabaseState(query, expected);
       const proof = await readFreshInstallProof(query, classification.state);
       options.onClassified?.(classification, proof);
@@ -481,30 +511,7 @@ export async function runLockedMigrations(options: LockedMigrationOptions): Prom
         classification.state === 'BOOTSTRAP-PARTIAL' ||
         pendingBefore.some((n) => (timestampOrNull(n) ?? 0) <= LAST_ROLE_MIGRATION_TIMESTAMP);
       assertOwnerLoginMigrationIdentity(identity, { needCreateRole: roleWork && mode === 'apply' });
-      if (freshInstallFloor === null || freshInstallFloor.floor === null) {
-        // Re-review I-1: a spec's opt-out also needs the server-side disposable-test-database marker and a non-production
-        // target, as the testUpgrade seam does (existing statement: readDeploymentMarker's MARKER_PRESENT_SQL / MARKER_READ_SQL).
-        const { disposableTestDatabase } = await readDeploymentMarker(query as never);
-        if (!disposableTestDatabase || guarded.target === 'production') {
-          throw new FreshInstallFloorOptOutError('the fresh-install floor can be turned off only by a spec on a disposable test database, never production. Refusing.');
-        }
-      }
-      if (freshInstallFloor && freshInstallFloor.floor !== null) {
-        // H140: read-only, existing logbook statements (upgradeLedgerExists, instanceVersions in a 'status' scope transaction).
-        const versions = (await upgradeLedgerExists(query)) ? await withUpgradeScope(upgradeSessionOf(session), 'status', (q) => instanceVersions(q)) : [];
-        try {
-          assertFreshInstallFloor({
-            codeVersion: freshInstallFloor.codeVersion,
-            floor: freshInstallFloor.floor,
-            instanceVersions: versions,
-            fresh: classification.state === 'EMPTY' || classification.state === 'BOOTSTRAP-PARTIAL' || proof.fresh,
-            pending: pendingBefore.length,
-          });
-        } catch (error) {
-          if (error instanceof FreshInstallRequiredError) log(`fresh-install floor: refused: ${error.detail}`);
-          throw error;
-        }
-      }
+      await enforceFreshInstallFloor(classification, proof);
       if (!proof.fresh) {
         const floor = assertSupportedUpgradeStart({
           target: guarded.target,
@@ -517,6 +524,13 @@ export async function runLockedMigrations(options: LockedMigrationOptions): Prom
       }
       ownerState = { classification, proof };
     } else {
+      // Review-591 M-1, fix (a): the legacy login gets the same fresh-install floor, before N1 and before anything is applied.
+      // Classification and proof are read only for the floor here (no FOREIGN refusal and no release floor on this branch:
+      // unchanged legacy behaviour apart from the floor).
+      const classification = await classifyDatabaseState(query, expected);
+      const proof = await readFreshInstallProof(query, classification.state);
+      log(`database state ${classification.state} (${classification.reason}); fresh install ${proof.fresh ? 'PROVEN' : `not proven: ${proof.reasons.join('; ')}`}`);
+      await enforceFreshInstallFloor(classification, proof);
       assertProductionMigrationApproval({ target: guarded.target, pendingMigrationNames: pendingBefore });
     }
     const facts = await readMigrationIdentityFacts(query, dataSource);

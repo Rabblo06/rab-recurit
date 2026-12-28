@@ -101,7 +101,8 @@ export function readSetupDbDotenvSources(
 /**
  * The setup-db run (`migration:run`, setup-db.js in the image). Review-591 M-1: it passes no `freshInstallFloor`, so the
  * locked runner's DEFAULT applies (this code's release version): a database below the fresh-install floor is refused with
- * FreshInstallRequiredError before anything is applied, exactly as on migrate-on-start and deploy-prepare.
+ * FreshInstallRequiredError before anything is applied, exactly as on migrate-on-start and deploy-prepare, on the owner login
+ * AND on a legacy CF-41 login (B3 review-591 M-1: the runner checks the floor on both branches, before N1).
  */
 export async function runSetupDb(env: NodeJS.ProcessEnv = process.env): Promise<LockedMigrationResult> {
   const refusal = setupDbApprovalRefusal(env, readSetupDbDotenvSources());
