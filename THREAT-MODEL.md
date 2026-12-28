@@ -16448,9 +16448,9 @@ A separate read-only security review of #512 found no Critical. What changed:
 Supersedes the "Not live yet", the H67 O2/O3 and the "table-level tests arrive with the migration" points of the PR 4
 entry above.
 
-- **Live state.** OrganisationRequireTwoFactor1786724620000 adds `core.organisation.require_two_factor` (TW-2; TW-3 is
+- **Live state.** OrganisationRequireTwoFactor1786724411000 adds `core.organisation.require_two_factor` (TW-2; TW-3 is
   not needed because crewflow_app already holds table-level SELECT/UPDATE, and the migration refuses to record itself if
-  that ever stops being true). MfaIssuedRecoveryCode1786724630000 creates `core.mfa_issued_recovery_code` (TW-5 revision
+  that ever stops being true). MfaIssuedRecoveryCode1786724412000 creates `core.mfa_issued_recovery_code` (TW-5 revision
   4: ENABLE + FORCE, tenant policy USING + WITH CHECK, RESTRICTIVE "issuer is the bound user" INSERT policy, column
   grants, no DELETE/TRUNCATE, grant-parity triggers, every key RESTRICT, composite member key). The SQL stores replace
   the pending ones in AuthModule. Both down() methods refuse rather than delete data.
