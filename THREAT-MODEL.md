@@ -16309,3 +16309,25 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **Client effect (no client change needed; old installed apps get the window at once):** Android's sent-request detail lists "Other responses" from the `/offers` list, so a request older than 90 days opened from History shows its seats (from `/shifts/sent/:id` and the roster) but not the other recipients' responses. Display only; follow-up in the client PRs.
 - **SQL (exactly §98 A, verbatim):** A1 `/shifts/sent` list: `AND s.starts_at >= now() - make_interval(days => 90)` appended to the `rows` WHERE; A2 `/shifts` (TypeORM): `"shift"."starts_at" >= now() - make_interval(days => $k)`; A3 `/offers`: `COALESCE(lower(sa.period), s.starts_at) >= now() - make_interval(days => $k)` in both statements. No migration, no policy, no grant.
 - **Tests:** new `venue-manager-list-window.integration.spec.ts` (real runtime login, tenant context, RLS, HTTP): the ±1 minute boundary and a shift 2 years ahead on all three lists; `/shifts/sent` tab counts equal the windowed rows per view; the caller's own 200-day-old request by id is 200; venue A's manager never sees venue B's rows in any list and gets 404 by id (B's own manager does); another organisation's request carrying the caller's user id is in no list and 404; a Manager still sees their 200-day-old shift and offer; explicit dates win but stay venue-scoped; a lone `from` keeps the window; unknown parameters are 400; the cursor walk neither repeats nor skips; zero rows with no tenant context; the TypeORM `/shifts` statements carry the window (text logged in CI for SQL-REVIEW). `sent-shifts-one-statement.integration.spec.ts` passes `windowed` like the service.
+
+## 2026-12-28 — Web console polls honour a 503's Retry-After as a floor under the backoff (B1, Phase B; parity with #576, owner question: does Q3 cover web? NOT approved yet, DRAFT)
+
+- **Surface:** `packages/rab-front/src/shared/lib/polling.ts` only (`unavailableRetryAfterMs`, `plannedDelay`,
+  `nextPollDelay`, `insideRetryAfter`). No server, API client, session or limit change.
+- **Rule (the same as the staff app's #576):** a poll that fails with 503 and a readable `Retry-After` (seconds or an
+  HTTP date) is still an ordinary failure (same ×2 backoff, same failure count), but the next poll is never earlier than
+  the server's value; above the backoff it is jittered only later (as a 429's wait). The visible-tab catch-up refresh
+  also waits out that window. Any other status, or a 503 without a readable header, keeps the current backoff exactly
+  (no default wait, unlike 429's 30 s). 429 handling is unchanged. A 503 still never signs anyone out (audit F5,
+  `shared/api.ts`).
+- **The header is untrusted input:** 0, negative or a past date → 1 s; anything else unreadable (`soon`, `1.5`, empty) →
+  ignored; at most `POLL_MAX_BACKOFF_MS` (5 min, today's backoff ceiling).
+- **Actor → action → consequence considered:** *a proxy or attacker in the path sends `Retry-After: 999999999` on a 503:*
+  the tab waits at most 5 min (as today's backoff ceiling), then polls; *a short `Retry-After: 1`:* the ordinary backoff
+  applies (never faster polling); *garbage:* ignored, ordinary backoff.
+- **Tests:** `polling.spec.ts` "503 with Retry-After: a floor under the backoff" (reading: seconds, HTTP date, 0/−3/past
+  → 1 s, 3 days → 5 min, garbage → none, 500/502/429 → none, the 429 reader unchanged; a longer wait honoured then cleared
+  by success; a short one never speeds polling and the jittered backoff never lands under it; huge capped; no header and
+  a 500 with one keep the ordinary backoff; a later failure without the header drops the old wait; a 429 after a 503 uses
+  its own) and a fake-timer QueryClient case (no poll and no visible catch-up before 90 s). A mutation without the floor
+  fails 5 of them.

@@ -12,7 +12,10 @@ import { hashKey, type Query, type QueryClient, type QueryKey } from '@tanstack/
  * - ±20 % jitter, stable within one cycle (a re-render must not re-arm the timer with a new random value, or a busy
  *   screen would never poll at all);
  * - backoff: HTTP 429 waits `Retry-After` (seconds or HTTP date, 30 s when absent, never earlier); any other failure
- *   doubles the interval per consecutive failure, capped at 5 minutes, and resets after the next success;
+ *   doubles the interval per consecutive failure, capped at 5 minutes, and resets after the next success. A 503 with a
+ *   readable `Retry-After` (Redis briefly down, a deploy draining) is still such a failure, but the next poll is never
+ *   earlier than the server's value (at least 1 s, capped at the same 5 minutes): the parity of the staff app's #576
+ *   (owner Q3). Without the header a 503 keeps the ordinary backoff;
  * - one catch-up refresh when the tab becomes visible again (the app keeps `refetchOnWindowFocus: false` globally;
  *   only polled queries opt in, and only while their poll is active and not inside a Retry-After window);
  * - `refreshQuery`: a refresh after the user's own action that waits for an in-flight poll and then runs once
@@ -35,19 +38,49 @@ export function jittered(ms: number, random: () => number = Math.random): number
   return Math.round(ms * (1 - POLL_JITTER + 2 * POLL_JITTER * random()));
 }
 
-/** For an HTTP 429 answer: how long the server asked us to wait (Retry-After seconds or HTTP date; 30 s when absent). */
-export function retryAfterMs(error: unknown, now: number = Date.now()): number | null {
-  const response = (error as { response?: { status?: number; headers?: unknown } } | null | undefined)?.response;
-  if (response?.status !== 429) return null;
+type ErrorResponse = { status?: number; headers?: unknown };
+
+function errorResponse(error: unknown): ErrorResponse | undefined {
+  return (error as { response?: ErrorResponse } | null | undefined)?.response;
+}
+
+/** The raw `Retry-After` header of a response, trimmed ('' when absent). */
+function retryAfterHeader(response: ErrorResponse): string {
   const headers = response.headers as { get?: (name: string) => unknown; [name: string]: unknown } | undefined;
   const raw = headers?.['retry-after'] ?? headers?.['Retry-After'] ?? (typeof headers?.get === 'function' ? headers.get('retry-after') : undefined);
-  const text = raw == null ? '' : String(raw).trim();
+  return raw == null ? '' : String(raw).trim();
+}
+
+/** For an HTTP 429 answer: how long the server asked us to wait (Retry-After seconds or HTTP date; 30 s when absent). */
+export function retryAfterMs(error: unknown, now: number = Date.now()): number | null {
+  const response = errorResponse(error);
+  if (response?.status !== 429) return null;
+  const text = retryAfterHeader(response);
   if (/^\d+$/.test(text)) return Number(text) * 1000;
   if (text) {
     const at = Date.parse(text);
     if (!Number.isNaN(at)) return Math.max(0, at - now);
   }
   return DEFAULT_RETRY_AFTER_MS;
+}
+
+/** The shortest wait a 503's Retry-After can ask for: 0, a negative value or a time already past count as this. */
+export const MIN_UNAVAILABLE_RETRY_AFTER_MS = 1_000;
+
+/**
+ * For an HTTP 503 answer with a readable Retry-After (seconds or an HTTP date): the floor under the next poll's backoff,
+ * at least 1 s and at most `POLL_MAX_BACKOFF_MS` (the header is untrusted: a huge value must not park polling). `null`
+ * for any other status, or when the header is absent or unreadable (the ordinary backoff applies, no default wait).
+ */
+export function unavailableRetryAfterMs(error: unknown, now: number = Date.now()): number | null {
+  const response = errorResponse(error);
+  if (response?.status !== 503) return null;
+  const text = retryAfterHeader(response);
+  let ms: number;
+  if (/^-?\d+$/.test(text)) ms = Number(text) * 1000;
+  else if (/[A-Za-z]/.test(text) && !Number.isNaN(Date.parse(text))) ms = Date.parse(text) - now;
+  else return null;
+  return Math.min(Math.max(ms, MIN_UNAVAILABLE_RETRY_AFTER_MS), POLL_MAX_BACKOFF_MS);
 }
 
 /**
@@ -82,12 +115,14 @@ export function consecutiveFailures(query: Query<any, any, any, any>): number {
 }
 
 /** The next delay for a poll with base interval `baseMs`, before jitter. */
-function plannedDelay(query: Query<any, any, any, any>, baseMs: number, now: number): { ms: number; retryAfter: boolean } {
+function plannedDelay(query: Query<any, any, any, any>, baseMs: number, now: number): { ms: number; retryAfter: boolean; floor: number } {
   const failures = consecutiveFailures(query);
-  if (failures === 0) return { ms: baseMs, retryAfter: false };
+  if (failures === 0) return { ms: baseMs, retryAfter: false, floor: 0 };
   const wait = retryAfterMs(query.state.error, now);
-  if (wait != null) return { ms: Math.max(wait, Math.min(baseMs, POLL_MAX_BACKOFF_MS)), retryAfter: true };
-  return { ms: Math.min(baseMs * 2 ** failures, POLL_MAX_BACKOFF_MS), retryAfter: false };
+  if (wait != null) return { ms: Math.max(wait, Math.min(baseMs, POLL_MAX_BACKOFF_MS)), retryAfter: true, floor: 0 };
+  // A 503's Retry-After only raises the backoff (it is still a counted failure); it never makes polling sooner.
+  const floor = unavailableRetryAfterMs(query.state.error, query.state.errorUpdatedAt || now) ?? 0;
+  return { ms: Math.min(baseMs * 2 ** failures, POLL_MAX_BACKOFF_MS), retryAfter: false, floor };
 }
 
 /**
@@ -104,17 +139,21 @@ export function nextPollDelay(query: Query<any, any, any, any>, baseMs: number, 
   if (cached && cached.stamp === stamp) return cached.value;
   const planned = plannedDelay(query, baseMs, now);
   // Retry-After is a floor: jitter only ever pushes that wait later, so clients behind one IP do not return together.
-  const value = planned.retryAfter
+  let value = planned.retryAfter
     ? Math.round(planned.ms * (1 + POLL_JITTER * random()))
     : Math.min(jittered(planned.ms, random), Math.round(POLL_MAX_BACKOFF_MS * (1 + POLL_JITTER)));
+  // A 503's Retry-After above the backoff: that wait, jittered only later (as a 429's). At or below it: the jittered
+  // backoff, but never under the server's value.
+  if (planned.floor > 0) value = planned.floor > planned.ms ? Math.round(planned.floor * (1 + POLL_JITTER * random())) : Math.max(value, planned.floor);
   perBase.set(key, { stamp, value });
   return value;
 }
 
-/** True while a 429's Retry-After window from the latest failure has not elapsed yet. */
+/** True while a 429's (or a 503's) Retry-After window from the latest failure has not elapsed yet. */
 function insideRetryAfter(query: Query<any, any, any, any>, now: number): boolean {
   if (query.state.status !== 'error') return false;
-  const wait = retryAfterMs(query.state.error, query.state.errorUpdatedAt || now);
+  const at = query.state.errorUpdatedAt || now;
+  const wait = retryAfterMs(query.state.error, at) ?? unavailableRetryAfterMs(query.state.error, at);
   return wait != null && now < query.state.errorUpdatedAt + wait;
 }
 
