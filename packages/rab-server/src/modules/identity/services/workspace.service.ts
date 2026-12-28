@@ -2,6 +2,7 @@ import { PermissionFlag } from '@rab/shared';
 import { Inject, Injectable } from '@nestjs/common';
 
 import { EffectiveAuthProviders, OrganisationAuthProvidersService } from '../../../engine/core-modules/auth/services/organisation-auth-providers.service';
+import { OrganisationTwoFactorRequirementService, TwoFactorRequirementView } from '../../../engine/core-modules/auth/two-factor/organisation-two-factor-requirement.service';
 import { CoreEntityCacheService } from '../../../engine/core-modules/entity-cache/core-entity-cache.service';
 import { PermissionsService } from '../../../engine/core-modules/permissions/permissions.service';
 import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.interface';
@@ -33,6 +34,10 @@ export class WorkspaceService {
   @Inject(PermissionsService)
   private readonly permissions!: PermissionsService;
 
+  /** PR 4: the "Require two-factor" read for `getAuthProviders`. Property-injected (same reason as above). */
+  @Inject(OrganisationTwoFactorRequirementService)
+  private readonly twoFactorRequirement!: OrganisationTwoFactorRequirementService;
+
   constructor(
     private readonly tenantContext: TenantContextService,
     private readonly organisationAuthProviders: OrganisationAuthProvidersService,
@@ -55,12 +60,14 @@ export class WorkspaceService {
    * organisation's own flag and the system-level flag per provider, so the page can truthfully render "Unavailable on
    * this deployment" instead of implying a provider is usable when the system has it disabled.
    */
-  async getAuthProviders(ctx: AuthContext): Promise<AuthProvidersView> {
-    const org = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
+  async getAuthProviders(ctx: AuthContext): Promise<AuthProvidersView & TwoFactorRequirementView> {
+    const { org, twoFactor } = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       await this.permissions.assertPermissionTx(manager, ctx, PermissionFlag.SETTINGS_VIEW);
-      return manager.findOneOrFail(Organisation, { where: { id: ctx.organisationId! } });
+      const org = await manager.findOneOrFail(Organisation, { where: { id: ctx.organisationId! } });
+      // PR 4 (API contract C5): the "Require two-factor" switch and whether THIS caller (the CEO only) may change it.
+      return { org, twoFactor: await this.twoFactorRequirement.viewTx(manager, ctx) };
     });
-    return this.authProvidersView(org);
+    return { ...this.authProvidersView(org), ...twoFactor };
   }
 
   authProvidersView(org: Pick<Organisation, 'passwordAuthEnabled' | 'googleAuthEnabled' | 'microsoftAuthEnabled'>): AuthProvidersView {
