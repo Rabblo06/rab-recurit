@@ -215,6 +215,35 @@ export class Cluster {
   }
 
   /**
+   * H140 (fresh install only): the deploy-order seed on a database the REAL 0.8.0 start installed fresh, its workspaces
+   * provisioned at the code version as workspace creation leaves them (the current template, then the is_initial cursor at
+   * `version`'s last workspace step, as markNewWorkspaceInitial writes it). Superuser fixture on a disposable database; the
+   * statements are build060Complete's (the provisioning call and the existing cursor INSERT), with the code version's values.
+   */
+  async seedAt(db: string, version: string): Promise<void> {
+    await this.seed(db);
+    const registry = WORKSPACE_UPGRADE_COMMANDS;
+    const c = new Client({ connectionString: withDatabase(this.adminUrl, db), application_name: 'b2-ledger-080' });
+    await c.connect();
+    try {
+      await selectWorkspaceFingerprintsForServer(async (sql) => (await c.query(sql)).rows);
+      const ids = (await c.query('SELECT id::text AS id FROM core.manager_workspace ORDER BY id')).rows.map((r) => String(r.id));
+      await c.query('SET ROLE crewflow');
+      for (const id of ids) {
+        const out = await provisionWorkspaceSchema(c, id, { workspaceRegistry: registry });
+        if (out.outcome !== 'READY') throw new Error(`${version} template: workspace provisioning returned ${out.outcome}`);
+      }
+      await c.query('RESET ROLE');
+      const cursor = lastStepOfVersion(version, undefined, registry);
+      for (const id of ids) {
+        await c.query("INSERT INTO core.upgrade_migration (name, status, attempt, executed_by_version, is_initial, workspace_id, forced) VALUES ($1, 'completed', 1, $2, true, $3::uuid, false)", [cursor, version, id]);
+      }
+    } finally {
+      await c.end();
+    }
+  }
+
+  /**
    * Release 0.8.0 (lead ruling on #353: the 0.7.0 cases are pinned to 0.7.0 where the harness allows): ONE start of release
    * 0.7.0 on `db`, IN PROCESS, through the REAL start path (runMigrateOnStart -> runLockedMigrations, the owner login, the
    * migration lock, the 0.7.0 HwsCutover and workspace pass, the post-checks), with the code pinned to 0.7.0 by the
