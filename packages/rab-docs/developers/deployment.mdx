@@ -44,6 +44,8 @@ The operational procedure (per-service environment variable names, migration pha
 
 An older database is refused at start. The API exits 65, applies nothing, logs `fresh install required; restore your backup into a separate database if you need old data`, and stays down. `--force` does not skip this. There is no upgrade path from 0.6.0.
 
+**0.8.0+ needs `CREWFLOW_MIGRATE_ON_START=true`** (owner decision H155, 2026-12-28). The release-step-only model (`CREWFLOW_MIGRATE_ON_START=false`, migrations only through deploy-prepare) is not supported from 0.8.0 on: it never records the upgrade-logbook row, so the next release with pending migrations is refused (exit 65, nothing applied). Allowing it is a decision for after 2 January.
+
 1. **If an old install exists, back it up first.** Follow [Before wiping an old install](#before-wiping-an-old-install) below. Do not skip it.
 2. **Start on an empty database.** Use a new database, or the bundled `db` on a new volume. Follow the runbook's fresh install (`packages/rab-docker/docs/release/OWNER-LOGIN-DEPLOYMENT.md`, section 2).
 3. **Keep `CREWFLOW_MIGRATE_ON_START=true` on the first start.** Every deploy compose file pins it on `rab-api`, so don't override it. The first start applies every migration and writes the first upgrade-logbook row, which later releases need. Without that row, a later release with pending migrations is refused (exit 65). Once data exists there is no supported way to recover from that: start over on an empty database.

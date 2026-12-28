@@ -379,7 +379,10 @@ existing database. A database of 0.6.0, 0.7.x, R254, R256 or any other earlier r
 data"). Nothing is applied, and `--force` does not skip it. Install fresh: take and check the backup first (developer
 guide `packages/rab-docs/developers/deployment.mdx`, "Before wiping an old install"), then run section 2 with
 `CREWFLOW_MIGRATE_ON_START=true` on the first start. Later releases upgrade only from the versions in their
-`CREWFLOW_PREVIOUS_VERSIONS` entry. The paragraph below describes the pre-0.8.0 window and is kept for history only.
+`CREWFLOW_PREVIOUS_VERSIONS` entry. **0.8.0+ needs `CREWFLOW_MIGRATE_ON_START=true`** (owner decision H155, 2026-12-28):
+the release-step-only model (`CREWFLOW_MIGRATE_ON_START=false`, migrations only through deploy-prepare) never records
+the upgrade-logbook row, so its next release with pending migrations is refused (exit 65, nothing applied); it is not
+supported until a decision after 2 January. The paragraph below describes the pre-0.8.0 window and is kept for history only.
 
 *Historical (before 0.8.0, Phase X U-1):* The API's migrate step upgrades an existing database only when its ledger
 is at or past a supported release: R254 (rab/v0.4.0, cd7c7e32, 4c38aa1a) or R256 (0e0a6edd, main). A partial upgrade (a
