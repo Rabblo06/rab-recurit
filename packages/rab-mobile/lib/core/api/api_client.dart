@@ -642,7 +642,8 @@ class ApiClient {
   /// F9 (R2 make-before-break): refreshes the access token AHEAD of its expiry through the same single-flight refresh a
   /// 401 uses, unless the stored token already expires after [streamTokenExpiresAt] (it was rotated meanwhile: nothing to
   /// do). Only the realtime client calls it, at most once per half token lifetime. Throws [ApiException] 401 when there
-  /// is no token, the identity changed while refreshing (CF-36: nothing is cleared then), or the refresh was refused, in
+  /// is no token, the identity changed before or while refreshing (CF-36: nothing is refreshed or cleared then), or the
+  /// refresh was refused, in
   /// which case the session ends exactly as a refused 401-refresh ends it (tokens cleared, [onSessionExpired]). A
   /// network failure or a 5xx passes through unchanged and touches no stored token.
   Future<void> refreshAccessTokenAhead({required DateTime streamTokenExpiresAt}) async {
@@ -653,6 +654,11 @@ class ApiClient {
     }
     final stored = AccessTokenExpiry.read(token);
     if (stored != null && stored.expiresAt.isAfter(streamTokenExpiresAt)) return;
+    // CF-36 (#F9 review L-1), as `_request` and `downloadFile` do: an identity signed out across the read above must
+    // never refresh (and so rotate) the account that is signed in now.
+    if (generation != _tokenGeneration) {
+      throw ApiException(401, 'Your session changed while this was loading. Please try again.');
+    }
     final refreshed = await _refreshAccessToken();
     if (generation != _tokenGeneration) {
       throw ApiException(401, 'Your session changed while this was loading. Please try again.');

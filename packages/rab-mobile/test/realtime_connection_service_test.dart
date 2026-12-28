@@ -69,6 +69,12 @@ class _Server {
   int refreshCalls = 0;
   String? lastIssuedToken;
 
+  /// F9 review I-1: holds `/auth/refresh` open until completed.
+  Completer<void>? refreshGate;
+
+  /// F9 review I-1: each path answers 401 once (an expired access token).
+  final unauthorizedOnce = <String>{};
+
   /// The next N stream requests fail before any response (offline, DNS).
   int failNextStreams = 0;
 
@@ -118,11 +124,14 @@ class _Server {
     reads.add(_Read(path, request.headers[kBackgroundRequestHeader]));
     if (path == '/auth/refresh') {
       refreshCalls++;
+      final gate = refreshGate;
+      if (gate != null) await gate.future;
       if (refreshFailsOffline) throw http.ClientException('Network is unreachable');
       if (refreshStatus != 200) return _json({'message': 'no'}, refreshStatus);
       final token = lastIssuedToken = (nextAccessToken ?? () => 'tok-r$refreshCalls')();
       return _json({'accessToken': token, 'refreshToken': 'ref-r$refreshCalls'});
     }
+    if (unauthorizedOnce.remove(path)) return _json({'message': 'expired'}, 401);
     return switch (path) {
       '/auth/login' => _json({'accessToken': loginAccessToken, 'refreshToken': 'ref-a'}),
       '/auth/me' =>
@@ -1242,6 +1251,55 @@ void main() {
       await server.lives[0].close();
       await tester.pump(const Duration(milliseconds: 1));
       expect(server.streams, 2);
+    });
+
+    _rt('review I-1: F9\'s refresh racing a 401 refresh is one refresh (single-flight); both continue on the new token', (
+      tester,
+    ) async {
+      final server = _Server()..refreshGate = Completer<void>();
+      final s = await startWithToken(tester, server);
+      await hold(tester, server, const Duration(seconds: 841));
+      expect(server.refreshCalls, 1, reason: "F9's refresh is in flight (held open)");
+      expect(server.streams, 1);
+      server
+        ..unauthorizedOnce.add('/offers/mine')
+        ..reads.clear();
+      unawaited(s.offers.load(silent: true));
+      await tester.pump();
+      expect(server.readsOf('/offers/mine'), 1, reason: 'answered 401; now waits for the shared refresh');
+      server.refreshGate!.complete();
+      await tester.pump();
+      await tester.pump();
+      expect(server.refreshCalls, 1, reason: 'the 401 joined the refresh already in flight');
+      expect(server.readsOf('/offers/mine'), 2, reason: 'the 401 caller retried after it');
+      expect(server.streams, 2);
+      expect(server.streamHeaders[1]['authorization'], 'Bearer ${server.lastIssuedToken}');
+      expect(s.auth.user?.id, _userId);
+    });
+
+    _rt('review I-2: a 5xx on the refresh keeps the stream and the session', (tester) async {
+      final server = _Server()..refreshStatus = 500;
+      final s = await startWithToken(tester, server);
+      await hold(tester, server, const Duration(seconds: 841));
+      expect(server.refreshCalls, 1);
+      expect(server.streams, 1);
+      expect(server.isCancelled(0), isFalse);
+      expect(s.service.status, RealtimeConnectionStatus.connected);
+      expect(s.service.lastDelay, isNull);
+      expect(s.auth.user?.id, _userId);
+    });
+
+    _rt('review I-2: a 503 on the second stream keeps the first', (tester) async {
+      final server = _Server()..statuses.addAll([200, 503]);
+      final s = await startWithToken(tester, server);
+      await hold(tester, server, const Duration(seconds: 841));
+      expect(server.refreshCalls, 1);
+      expect(server.streams, 2);
+      expect(server.lives.length, 1, reason: 'the 503 opened no stream');
+      expect(server.isCancelled(0), isFalse);
+      expect(s.service.status, RealtimeConnectionStatus.connected);
+      expect(s.service.lastDelay, isNull);
+      expect(s.auth.user?.id, _userId);
     });
 
     _rt('the stored token was already rotated: no second refresh, the new stream uses it', (
