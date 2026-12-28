@@ -3,6 +3,7 @@ import { EntityManager } from 'typeorm';
 import { businessTables } from '../../../engine/core-modules/tenant/business-tables';
 import { keysetTimestampSql } from '../../../engine/dto/keyset-cursor';
 import { SentShiftView } from '../dto/list-sent-shifts.dto';
+import { VENUE_MANAGER_LIST_DAYS_BACK } from '../constants/venue-manager-list-window';
 import { SHIFT_ACTION_WINDOW_HOURS } from '../utils/shift-action-window';
 
 /**
@@ -18,7 +19,10 @@ import { SHIFT_ACTION_WINDOW_HOURS } from '../utils/shift-action-window';
 // volume (EXPLAIN ANALYZE, 100k offers in one organisation): the organisation-wide CTE cost ~0.2 s per call, and restricting it by
 // a sub-select made the planner (blind to the RLS predicates' selectivity) re-aggregate it once per request (~18 s).
 // `manager` is the caller's bound transaction manager: every workspace table is schema-qualified through businessTables(manager).
-export function sentShiftRowsSql(manager: EntityManager): string {
+// Phase B M3 (SQL-REVIEW §98 A1): `windowed` (the list, no `id`) adds ONE predicate to `rows`, so the page, `view_total`
+// and every tab count see the same 90-days-back-plus-future window on the shift's start, in database time. With
+// `windowed = false` (`GET /shifts/sent/:id`, the History tab opening an old request) the text is byte-identical to before.
+export function sentShiftRowsSql(manager: EntityManager, windowed: boolean): string {
   const t = businessTables(manager);
   // sql-injection-reviewed: code-constant SQL fragment from a helper called with literal aliases plus businessTables() names; values are bound $n parameters.
   return `WITH rows AS (
@@ -55,7 +59,8 @@ export function sentShiftRowsSql(manager: EntityManager): string {
          ORDER BY o.staff_profile_id, o.sent_at DESC, o.id DESC
       ) latest
     ) c ON true
-    WHERE s.organisation_id = $1 AND s.requested_by = $2 AND s.venue_id = ANY($3::uuid[]) AND ($4::uuid IS NULL OR s.id = $4)
+    WHERE s.organisation_id = $1 AND s.requested_by = $2 AND s.venue_id = ANY($3::uuid[]) AND ($4::uuid IS NULL OR s.id = $4)${windowed ? `
+      AND s.starts_at >= now() - make_interval(days => ${VENUE_MANAGER_LIST_DAYS_BACK})` : ''}
   ), classified AS (
     SELECT r.*,
       -- Genuinely expired: past the shift action window, or every recipient's latest offer expired with nobody
@@ -80,11 +85,12 @@ export const SENT_SHIFT_VIEW_SQL: Readonly<Record<SentShiftView, string>> = Obje
  * second statement. The counts come back as one JSON object (`tab_counts`); the page is LEFT JOINed onto the single
  * counts row, so an empty page still returns the counts (one row whose page columns are all NULL). Same predicates,
  * parameters and order as the two statements it replaced (rows, then `count(*) FILTER` per tab); both now read one snapshot.
- * `viewSql` is SENT_SHIFT_VIEW_SQL[view] or 'TRUE'; `bound` is '' or the keyset WHERE built from literal fragments.
+ * `viewSql` is SENT_SHIFT_VIEW_SQL[view] or 'TRUE'; `bound` is '' or the keyset WHERE built from literal fragments;
+ * `windowed` is passed through to sentShiftRowsSql (true for the list, false for one request by id).
  */
-export function sentShiftsPageAndCountsSql(manager: EntityManager, viewSql: string, bound: string): string {
+export function sentShiftsPageAndCountsSql(manager: EntityManager, viewSql: string, bound: string, windowed: boolean): string {
   // sql-injection-reviewed: composes code constants only (sentShiftRowsSql over businessTables() names, SENT_SHIFT_VIEW_SQL keys and predicates, the caller's literal viewSql/bound); every value is a bound $n parameter.
-  return `${sentShiftRowsSql(manager)}, tabs AS (
+  return `${sentShiftRowsSql(manager, windowed)}, tabs AS (
       SELECT json_build_object(${Object.entries(SENT_SHIFT_VIEW_SQL).map(([k, w]) => `'${k}', count(*) FILTER (WHERE ${w})::int`).join(', ')},
         'submitted', count(*)::int) AS tab_counts FROM classified
     ), page AS (
