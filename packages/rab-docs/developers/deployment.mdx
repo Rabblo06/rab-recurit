@@ -56,11 +56,11 @@ Wipe nothing until all four steps are done:
 
 1. **Take a full backup.** Use `pg_dump` as the cluster superuser, or a provider snapshot. The app login (`crewflow_owner`) cannot take one: tables with forced row-level security dump empty. On the bundled database, run from the operator's shell with `PGPASSWORD` set to `PG_DATABASE_PASSWORD`, never on the command line:
    ```bash
-   docker compose exec -T -e PGPASSWORD db pg_dumpall -U postgres --roles-only > /var/backups/crewflow-before-0.8.0-roles.sql
+   docker compose exec -T -e PGPASSWORD db pg_dumpall -U postgres --roles-only --no-role-passwords > /var/backups/crewflow-before-0.8.0-roles.sql
    docker compose exec -T -e PGPASSWORD db pg_dump -U postgres -d crewflow -Fc > /var/backups/crewflow-before-0.8.0.dump
    ```
-   The roles file is needed because the database's policies and grants name Crewflow's roles.
-2. **Store both files safely.** Set them to `0600` and keep copies off the host. The dump holds every tenant's data, and the roles file holds password hashes.
+   The roles file is needed because the database's policies and grants name Crewflow's roles: without them the restore fails with `role "crewflow_owner" does not exist`. It holds no passwords.
+2. **Store both files safely.** Set them to `0600` and keep copies off the host, encrypted. The dump holds every tenant's data.
 3. **Check that it restores, on a throwaway database.** Use a separate, disposable PostgreSQL of the old install's major version (16, 17 or 18; the example uses 16), never the old or the new install:
    ```bash
    docker run -d --name crewflow-restore-check -e POSTGRES_PASSWORD=<throwaway> postgres:16
