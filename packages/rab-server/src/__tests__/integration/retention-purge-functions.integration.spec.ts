@@ -396,7 +396,7 @@ describeIfDb('Phase D-1 retention purge functions N1-N4 (integration, runtime lo
       await q.connect();
       await q.startTransaction('REPEATABLE READ');
       try {
-        const lockout = async () => Number((await q.query(`SELECT core.auth_count_recent_login_failures($1::citext, now() - interval '48 hours') AS n`, [email]))[0].n);
+        const lockout = async () => Number((await q.query(`SELECT core.auth_count_recent_login_failures($1::public.citext, now() - interval '48 hours') AS n`, [email]))[0].n);
         const before = await lockout();
         expect(before).toBeGreaterThanOrEqual(1);
         await q.query('SET LOCAL ROLE crewflow_app');
