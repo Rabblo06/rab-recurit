@@ -262,6 +262,26 @@ final class APIClientTests: XCTestCase {
         XCTAssertEqual(tokens.refreshToken(), "r1", "AUTH_UNAVAILABLE must never log anyone out")
     }
 
+    /// Review I-3: a refresh 503 that carries Retry-After keeps the session
+    /// too, and the error carries the server's wait.
+    func testRefresh503WithRetryAfterKeepsTheSession() async throws {
+        let (client, tokens) = makeClient()
+        try tokens.store(accessToken: "old", refreshToken: "r1")
+        server.setHandler { request in
+            request.url!.path.hasSuffix("/auth/refresh")
+                ? .json(503, #"{"code":"AUTH_UNAVAILABLE","message":"x"}"#, headers: ["Retry-After": "5"])
+                : .json(401, "{}")
+        }
+        do {
+            _ = try await client.request(.post, "/attendance/clock-in", body: ["shiftId": "s"], as: Probe.self)
+            XCTFail("expected failure")
+        } catch {
+            XCTAssertEqual(error as? APIError, .server(status: 503, retryAfterSeconds: 5))
+        }
+        XCTAssertEqual(tokens.refreshToken(), "r1", "a 503 refresh with Retry-After must never log anyone out")
+        XCTAssertEqual(tokens.accessToken(), "old")
+    }
+
     func test503OnARequestNeverLogsOut() async throws {
         let (client, tokens) = makeClient()
         try tokens.store(accessToken: "A", refreshToken: "R")

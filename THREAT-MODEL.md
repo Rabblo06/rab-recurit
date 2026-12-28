@@ -16322,8 +16322,8 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   keeps the current backoff exactly. 429 handling is unchanged. A 503 still never signs anyone out (`endsSession` false;
   a 503 refresh keeps the tokens).
 - **The header is untrusted input:** 0, negative or a past date → 1 s; unreadable (`soon`, `1.5`, empty) → ignored;
-  capped at the scheduler's existing `maxBackoff` (5 min).
-- **Actor → action → consequence considered:** *`Retry-After: 999999999` on a 503* → at most 5 min, then a poll; *a
+  capped at the scheduler's existing `maxBackoff` (5 min; the wait is then at most 5 min plus up to 20 % jitter).
+- **Actor → action → consequence considered:** *`Retry-After: 999999999` on a 503* → at most 5 min plus up to 20 % jitter, then a poll; *a
   short value* → the ordinary backoff (never faster polling); *garbage* → ignored.
 - **Tests (written, NOT run locally — no macOS here; ci-iphone on the draft PR is the test):**
   `NetworkingTests.testA503CarriesItsRetryAfterAndNothingElseDoes` (5 → 5; −3/0/past → 1; nil/empty/`soon`/`1.5` → none;
