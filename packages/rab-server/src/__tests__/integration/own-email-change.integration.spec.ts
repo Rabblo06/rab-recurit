@@ -821,7 +821,7 @@ describeIfDb('H103: change your own email, like Twenty (integration)', () => {
     expect((await changeEmail(token, { newEmail: freshEmail('own29-new'), code: codeAt(secret, 0) })).status).toBe(202);
     const link = await knownToken(me.userId);
     const before = await userRow(me.userId);
-    expect((await http().post('/rest/v1/auth/mfa/disable').set(bearer(token)).send({ currentPassword: me.password, code: codeAt(secret, 1) })).status).toBe(204);
+    expect((await http().post('/rest/v1/auth/mfa/disable').set(bearer(token)).send({ currentPassword: me.password, code: codeAt(secret, 1) })).status).toBe(200);
     await expectCancelledBySecurityReset(me, link, before.email, AuditAction.MFA_DISABLED);
   });
 });

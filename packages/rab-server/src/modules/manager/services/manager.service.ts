@@ -816,6 +816,8 @@ export class ManagerService {
       const profile = await manager.findOne(ManagerProfile, { where: { id }, relations: { user: true } });
       if (!profile?.user) throw new NotFoundException('Manager not found.');
       await lockLiveUser(manager, profile.userId, 'Manager not found.');
+      // BUG-042 (#582 review I2): a tenant-side actor never suspends, reactivates, archives or restores a platform admin's account.
+      await assertPlatformAdminTargetAllowed(manager, ctx.userId, profile.userId, 'Manager not found.');
       await this.assertCeoMutationAllowed(manager, ctx, profile);
       if (profile.user!.status === UserStatus.INVITED || profile.user!.status === UserStatus.INVITE_EXPIRED) {
         throw new ConflictException('This account has not been activated yet — use Resend Invitation or Re-invite instead.');
@@ -856,6 +858,8 @@ export class ManagerService {
       const profile = await manager.findOne(ManagerProfile, { where: { id, organisationId: ctx.organisationId! }, relations: { user: true } });
       if (!profile?.user) throw new NotFoundException('Manager not found.');
       await lockLiveUser(manager, profile.userId, 'Manager not found.');
+      // BUG-042 (#582 review I2): a tenant-side actor never suspends, reactivates, archives or restores a platform admin's account.
+      await assertPlatformAdminTargetAllowed(manager, ctx.userId, profile.userId, 'Manager not found.');
       await this.assertCeoMutationAllowed(manager, ctx, profile);
       assertTransition(ARCHIVE_TRANSITIONS, archiveStateOf(profile.archivedAt), ArchiveState.ARCHIVED);
       if (profile.userId === ctx.userId || profile.userId === ctx.inspectedBy) {
@@ -883,6 +887,8 @@ export class ManagerService {
       const profile = await manager.findOne(ManagerProfile, { where: { id, organisationId: ctx.organisationId! }, relations: { user: true } });
       if (!profile?.user) throw new NotFoundException('Manager not found.');
       await lockLiveUser(manager, profile.userId, 'Manager not found.');
+      // BUG-042 (#582 review I2): a tenant-side actor never suspends, reactivates, archives or restores a platform admin's account.
+      await assertPlatformAdminTargetAllowed(manager, ctx.userId, profile.userId, 'Manager not found.');
       await this.assertCeoMutationAllowed(manager, ctx, profile);
       assertTransition(ARCHIVE_TRANSITIONS, archiveStateOf(profile.archivedAt), ArchiveState.ACTIVE);
       await manager.update(ManagerProfile, id, { archivedAt: null, archivedBy: null });

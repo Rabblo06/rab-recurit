@@ -205,12 +205,12 @@ export class StepUpReauthService {
   }
 
   /**
-   * Owner rules 26 Dec 21:00, R.2 / R.4 (like Twenty's `assertFreshStepUpAuthenticationOrThrow`, two-factor-authentication
-   * .service.ts:338-374, used by generateTwoFactorAuthenticationBackupCodes): a fresh CURRENT authenticator code in this
-   * request. TOTP only: no backup or recovery code, no password, and a session grant never stands in for it. The account
-   * must have two-factor on (`notEnabled` is thrown otherwise, checked first so no attempt is spent). A missing code is 403
-   * STEP_UP_MFA_REQUIRED, a wrong or replayed one 403 STEP_UP_MFA_INVALID (the step is burned in its own transaction, the
-   * per-user code bucket is debited); all audited.
+   * Owner rules R.3/R.4 (26 Dec), like Twenty's `assertFreshStepUpAuthenticationOrThrow`
+   * (two-factor-authentication.service.ts:338-374): a fresh CURRENT authenticator code in THIS request, nothing else.
+   * No password, no backup code, no earlier step-up window. The account must have a factor (`opts.notEnabled`
+   * otherwise); a missing code is 403 STEP_UP_MFA_REQUIRED with `opts.requiredMessage`; a wrong or replayed code is
+   * 403 STEP_UP_MFA_INVALID. The code is burned in its own committed transaction (replay protection holds even if the
+   * caller's action then fails), and every attempt costs the per-user factor bucket.
    */
   async assertFreshCurrentCode(ctx: StepUpCtx, code: string | undefined, opts: { requiredMessage: string; notEnabled: HttpException }): Promise<void> {
     this.refuseInspection(ctx);
