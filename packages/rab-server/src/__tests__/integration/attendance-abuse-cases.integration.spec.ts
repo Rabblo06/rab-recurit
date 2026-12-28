@@ -1638,5 +1638,191 @@ describeIfDb('attendance abuse cases (integration)', () => {
       // Staff B's confirmed seat is still open, so the roll-up correctly leaves the shift running.
       expect(await completion).toBe(false);
     });
+
+    /**
+     * Owner H154 (2026-12-28 09:00), the four proofs before merge, each on a whole roster booked on ONE shift:
+     *   1. the roster clocks in without queuing behind each other;
+     *   2. a cancel during the rush either waits or makes the clock-ins fail cleanly;
+     *   3. nobody can clock in on a cancelled shift;
+     *   4. no deadlocks and no double clock-ins.
+     * The 50 / 200 timings come from the #590 harness (ci-perf-smoke single-shift); these tests prove the behaviour on every
+     * supported PostgreSQL major (ci-twenty-tests runs this describe on 16, 17 and 18). "Cleanly" means a 409 and nothing
+     * written: a deadlock (40P01) or any other database error would surface as a 500, which no assertion here accepts.
+     */
+    describe('owner H154: a roster rush on one shift', () => {
+      const ROSTER = 12;
+      const RUSH_MS = 60_000;
+
+      type Member = { email: string; staffProfileId: string; userId: string; token: string };
+
+      /** ROSTER staff, each with a confirmed seat on one shift that started 5 minutes ago (no one clocked in yet). */
+      async function rosterOnOneShift(n = ROSTER) {
+        const { organisation, managerEmail, managerUserId, venue } = await seedOrg();
+        const managerToken = await login(managerEmail);
+        const staff: Member[] = [];
+        for (let i = 0; i < n; i++) {
+          const s = await seedStaff(organisation, managerUserId);
+          staff.push({ ...s, token: await login(s.email, true) });
+        }
+        const shiftId = await makeAndPublishShiftAt(organisation, venue, managerToken, new Date(Date.now() - 5 * 60 * 1000), new Date(Date.now() + 8 * 3600 * 1000), n);
+        await bookBeforeDeadline(adminDataSource, shiftId, async () => {
+          for (const s of staff) await sendAcceptConfirm(managerToken, s.token, s.staffProfileId, shiftId);
+        });
+        const shiftTable = await businessTableOf(adminDataSource, 'shift', shiftId);
+        // Bookings made before Check In shipped, as confirmShiftForStaff above (fixture only).
+        await adminDataSource.query(`UPDATE ${siblingTable(shiftTable, 'shift_assignment')} SET check_in_required = false WHERE shift_id = $1`, [shiftId]);
+        const qrToken = await signQr(organisation, venue.workspaceId ?? null, managerUserId, shiftId);
+        const rush = (members: Member[]) =>
+          members.map((m) => Promise.resolve(clockIn(m.token, organisation, venue, managerUserId, shiftId, { qrToken })));
+        const cancel = () =>
+          Promise.resolve(request(app.getHttpServer()).post(`/rest/v1/shifts/${shiftId}/cancel`).set('Authorization', `Bearer ${managerToken}`).send({ reason: 'h154 rush' }));
+        /** Attendance rows per staff profile on this shift (superuser fixture read). */
+        const rowsByStaff = async (): Promise<Map<string, number>> => {
+          const rows = await adminDataSource.query<Array<{ staff_profile_id: string; n: number }>>(
+            `SELECT staff_profile_id, count(*)::int AS n FROM ${siblingTable(shiftTable, 'attendance')} WHERE shift_id = $1 GROUP BY staff_profile_id`,
+            [shiftId],
+          );
+          return new Map(rows.map((r) => [r.staff_profile_id, r.n]));
+        };
+        const shiftStatus = async (): Promise<string> => (await adminDataSource.query(`SELECT status FROM ${shiftTable} WHERE id = $1`, [shiftId]))[0].status;
+        return { organisation, venue, managerUserId, staff, shiftId, shiftTable, qrToken, rush, cancel, rowsByStaff, shiftStatus };
+      }
+
+      /** Backends of this database waiting on a lock while running the cancel's shift-row FOR UPDATE (lockShiftRow). */
+      async function cancelLockWaiters(): Promise<number> {
+        const [{ n }] = await adminDataSource.query(
+          `SELECT count(*)::int AS n FROM pg_stat_activity
+            WHERE datname = current_database() AND wait_event_type = 'Lock'
+              AND query LIKE 'SELECT status FROM %."shift" WHERE id = $1 AND organisation_id = $2 FOR UPDATE'`,
+        );
+        return n as number;
+      }
+
+      /** Polls `read` (every 100 ms, up to 10 s) until it returns `want`; returns the last value read. */
+      async function eventually<T>(read: () => Promise<T>, want: T): Promise<T> {
+        let last = await read();
+        for (let i = 0; i < 100 && last !== want; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          last = await read();
+        }
+        return last;
+      }
+
+      const statuses = (responses: request.Response[]) => responses.map((r) => r.status);
+
+      it('1. the roster clocks in without queuing: every clock-in finishes while another clock-in holds the shift row (first wave and running shift)', async () => {
+        const r = await rosterOnOneShift();
+        const firstWave = r.staff.slice(0, ROSTER / 2);
+        const secondWave = r.staff.slice(ROSTER / 2);
+        // An in-flight clock-in that has not committed: FOR KEY SHARE on the shift row, held across both waves.
+        const inFlight = await holdShiftLock(r.shiftId, KEY_SHARE);
+        try {
+          // First wave: the shift has not started yet, so these also race the in_progress compare-and-set.
+          const first = await within(Promise.all(r.rush(firstWave)), RUSH_MS);
+          expect(first).not.toBe('waiting');
+          expect(statuses(first as request.Response[])).toEqual(firstWave.map(() => 201));
+          expect(await r.shiftStatus()).toBe('in_progress');
+          // Second wave: the shift is running.
+          const second = await within(Promise.all(r.rush(secondWave)), RUSH_MS);
+          expect(second).not.toBe('waiting');
+          expect(statuses(second as request.Response[])).toEqual(secondWave.map(() => 201));
+        } finally {
+          await inFlight.release();
+        }
+        const rows = await r.rowsByStaff();
+        expect(r.staff.map((m) => rows.get(m.staffProfileId) ?? 0)).toEqual(r.staff.map(() => 1));
+      }, 180_000);
+
+      it('2a. a cancel during the rush waits: it blocks on the shift row until every in-flight clock-in commits, clock-ins started before it takes effect succeed, every later one is refused', async () => {
+        const r = await rosterOnOneShift();
+        const [opener, ...rest] = r.staff;
+        expect((await Promise.all(r.rush([opener!])))[0]!.status).toBe(201); // the shift is running
+        const during = rest.slice(0, 5);
+        const after = rest.slice(5);
+        const inFlight = await holdShiftLock(r.shiftId, KEY_SHARE);
+        const cancel = r.cancel();
+        let duringRes: request.Response[];
+        try {
+          expect(await within(cancel, HOLD_MS)).toBe('waiting');
+          expect(await eventually(cancelLockWaiters, 1)).toBe(1); // waiting on the row lock, not merely slow
+          // Clock-ins arriving while the cancel waits are ordered before it (it has not taken effect): they succeed.
+          const res = await within(Promise.all(r.rush(during)), RUSH_MS);
+          expect(res).not.toBe('waiting');
+          duringRes = res as request.Response[];
+          expect(statuses(duringRes)).toEqual(during.map(() => 201));
+          expect(await within(cancel, HOLD_MS)).toBe('waiting'); // still waiting for the in-flight clock-in
+        } finally {
+          await inFlight.release();
+        }
+        expect((await cancel).status).toBe(201);
+        expect(await r.shiftStatus()).toBe('cancelled');
+        // 3. After the cancel: every remaining member is refused cleanly, and nothing is written for them.
+        expect(statuses(await Promise.all(r.rush(after)))).toEqual(after.map(() => 409));
+        const rows = await r.rowsByStaff();
+        expect([opener!, ...during].map((m) => rows.get(m.staffProfileId) ?? 0)).toEqual([opener!, ...during].map(() => 1));
+        expect(after.map((m) => rows.get(m.staffProfileId) ?? 0)).toEqual(after.map(() => 0));
+      }, 180_000);
+
+      it('2b. a cancel in flight during the rush makes the clock-ins fail cleanly: they wait for it, then every one is a 409 with no attendance', async () => {
+        const r = await rosterOnOneShift();
+        const [opener, ...rest] = r.staff;
+        expect((await Promise.all(r.rush([opener!])))[0]!.status).toBe(201); // the shift is running
+        // The cancel side, exactly as SchedulingService.cancel runs it: the row FOR UPDATE, then its claim, not yet committed.
+        const cancelling = await holdShiftLock(r.shiftId, FOR_UPDATE, {
+          sql: (t) =>
+            `UPDATE ${t} SET status = 'cancelled', cancelled_reason = 'h154 rush', cancelled_by = $2, cancelled_at = now(), updated_at = now() WHERE id = $1 AND status = 'in_progress'`,
+          params: [r.shiftId, r.managerUserId],
+        });
+        const rush = Promise.all(r.rush(rest));
+        try {
+          expect(await within(rush, HOLD_MS)).toBe('waiting');
+        } finally {
+          await cancelling.release();
+        }
+        expect(statuses(await rush)).toEqual(rest.map(() => 409));
+        const rows = await r.rowsByStaff();
+        expect(rest.map((m) => rows.get(m.staffProfileId) ?? 0)).toEqual(rest.map(() => 0));
+        expect(rows.get(opener!.staffProfileId)).toBe(1);
+      }, 180_000);
+
+      it.each([
+        ['before the shift has a clock-in (first wave: the in_progress compare-and-set races the cancel)', false],
+        ['on a running shift', true],
+      ])('2c / 4. an unscripted rush with a cancel fired in the middle, %s: only 201 or 409, never a deadlock; the rows match the 201s; then nobody can clock in', async (_label, running) => {
+        const r = await rosterOnOneShift();
+        let members = r.staff;
+        if (running) {
+          expect((await Promise.all(r.rush([members[0]!])))[0]!.status).toBe(201);
+          members = members.slice(1);
+        }
+        const half = Math.floor(members.length / 2);
+        const early = r.rush(members.slice(0, half));
+        const cancel = r.cancel();
+        const late = r.rush(members.slice(half));
+        const [clockIns, cancelRes] = await Promise.all([Promise.all([...early, ...late]), cancel]);
+        expect(cancelRes.status).toBe(201);
+        for (const res of clockIns) expect([201, 409]).toContain(res.status);
+        const rows = await r.rowsByStaff();
+        members.forEach((m, i) => expect(rows.get(m.staffProfileId) ?? 0).toBe(clockIns[i]!.status === 201 ? 1 : 0));
+        expect(await r.shiftStatus()).toBe('cancelled');
+        // 3. Nobody can clock in on the cancelled shift, whether they clocked in during the rush or not.
+        const refused = members.filter((_m, i) => clockIns[i]!.status === 409);
+        expect(statuses(await Promise.all(r.rush(refused)))).toEqual(refused.map(() => 409));
+        expect([...(await r.rowsByStaff()).values()].reduce((a, b) => a + b, 0)).toBe([...rows.values()].reduce((a, b) => a + b, 0));
+      }, 180_000);
+
+      it('4. no deadlocks and no double clock-ins: every member sends two clock-ins at once on a shift not yet started; exactly one succeeds each', async () => {
+        const r = await rosterOnOneShift();
+        const twice = [...r.staff, ...r.staff];
+        const res = await within(Promise.all(r.rush(twice)), RUSH_MS);
+        expect(res).not.toBe('waiting');
+        const all = res as request.Response[];
+        for (const x of all) expect([201, 409]).toContain(x.status);
+        r.staff.forEach((_m, i) => expect([all[i]!.status, all[i + r.staff.length]!.status].sort()).toEqual([201, 409]));
+        const rows = await r.rowsByStaff();
+        expect(r.staff.map((m) => rows.get(m.staffProfileId) ?? 0)).toEqual(r.staff.map(() => 1));
+        expect(await r.shiftStatus()).toBe('in_progress');
+      }, 180_000);
+    });
   });
 });
