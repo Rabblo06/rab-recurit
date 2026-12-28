@@ -16358,3 +16358,49 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   - the still-working sign-in INSERT.
   The migration chain on PostgreSQL 16 / 17 / 18 runs in ci-migration-security (fresh, lifecycle, transition), with the
   post-condition inside it.
+
+## 2026-12-28 — R-8: a secure-owner statement guard refuses the runtime login's UPDATE / DELETE / TRUNCATE on core.login_history and DELETE / TRUNCATE on core.user_session (SecureTableRuntimeWriteGuard1786724800000; SQL-REVIEW-DB-PRS §137, owner H141 PENDING; branch fix/r8-secure-table-write-guard)
+
+- **Finding (Medium, a single-layer control).** The one runtime login `crewflow_owner` is a member of `rab_secure_owner`,
+  the owner of both tables, WITH INHERIT TRUE (owner-login bootstrap). BUG-043 (#588) removed the schema roles' grants
+  but cannot touch inherited ownership. So on `core.login_history` and `core.user_session` only FORCE RLS and the
+  owner-only policy stopped its direct UPDATE / DELETE, and the result was "0 rows", not a refusal. Actor → action →
+  consequence: any runtime code path (API, Worker, CLI) running a mistaken or injected statement → UPDATE / DELETE /
+  TRUNCATE of failed-login evidence or live sessions → today mostly 0 rows. But TRUNCATE is not filtered by RLS at all,
+  and one later policy change would let it erase the lockout count's evidence or every session row. RLS was the only
+  layer: `retention-purge-functions.integration.spec.ts:356` was red.
+- **Fix (§137 byte for byte).** `core.secure_table_runtime_write_guard()`: plpgsql, SECURITY INVOKER, search_path pinned,
+  owned by `rab_secure_owner`, no PUBLIC EXECUTE. Two statement-level BEFORE triggers use it:
+  - `core.login_history`: UPDATE, DELETE, TRUNCATE;
+  - `core.user_session`: DELETE, TRUNCATE.
+
+  It raises 42501 unless `current_user` is `rab_secure_owner` or a superuser. The statement-level trigger fires whatever
+  the row count, so the 0-rows case is now a refusal. The trigger function names no crewflow-owned table (R4 rule).
+- **Still allowed, and why.**
+  - The sign-in INSERT into both tables, and the user_session UPDATE paths (revoke, last-seen, idle expiry,
+    security_version), which stay under `user_session_mutation_guard` and MFA-SESS-1.
+  - The N3 / N4 retention definers (owned by rab_secure_owner, so current_user = rab_secure_owner inside them).
+  - The user / organisation delete cascades: PostgreSQL runs referential actions as the referencing table's owner
+    (rab_secure_owner).
+  - Superusers: disposable-cluster fixtures and restores, exactly as PAY-1b's guard allows them; a superuser bypasses
+    privileges anyway.
+
+  `crewflow` is NOT exempted (unlike PAY-1b): after #588 it holds no UPDATE / DELETE here.
+- **Not in scope (stated so it is not over-read).** A user_session UPDATE column allow-list (the PAY-1 row-level pattern)
+  is not proposed. It is more SQL on the hot last-seen path, and `user_session_mutation_guard` already enforces the
+  session invariants. It can be its own item after 2 January.
+- **Five layers.** It adds a database-layer refusal below RLS for these two tables. Guard → service → org-scope → RLS are
+  unchanged.
+- **Tests:** `secure-table-runtime-write-guard.integration.spec.ts` runs as the runtime login, connected as itself. It
+  covers:
+  - the five refused statements: 42501 with the guard's message, with and without a tenant context, and a DELETE aimed
+    at a real row touching nothing;
+  - what still works: the sign-in INSERTs, last-seen and revoke UPDATEs, the unchanged MFA-SESS-1 refusal, and the N3 / N4
+    definers deleting (rolled back);
+  - a user delete by the runtime login cascading (sessions removed, login_history.user_id NULL);
+  - §137's post-condition, the deployed body md5 equal to the module text, and the post-condition refusing drift;
+  - the migration round-trip (down, up, up twice refuses).
+
+  `retention-purge-functions.integration.spec.ts:356` turns green unchanged. The semantic goldens (PG16 / 17 / 18) and
+  `security-posture.golden.txt` gain the function, the two triggers, and the EXECUTE / owner lines.
+- **Status.** PENDING OWNER (H141). Built only for its CI proof; it stays a draft and does not merge before the owner's yes.

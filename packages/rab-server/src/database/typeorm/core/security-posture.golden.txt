@@ -544,6 +544,8 @@ execute|resolve_workspace_by_host_label(text)|crewflow_app|true
 execute|resolve_workspace_by_host_label(text)|crewflow|false
 execute|role_wide_categories_guard()|crewflow_app|false
 execute|role_wide_categories_guard()|crewflow|true
+execute|secure_table_runtime_write_guard()|crewflow_app|false
+execute|secure_table_runtime_write_guard()|crewflow|false
 execute|staff_document_guard()|crewflow_app|false
 execute|staff_document_guard()|crewflow|true
 execute|staff_document_offer_block(uuid,text[],date)|PUBLIC|false
@@ -834,6 +836,7 @@ owner|function|resolve_membership_for_user(uuid)|rab_secure_owner|definer=true|s
 owner|function|resolve_released_host_label(text)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|resolve_workspace_by_host_label(text)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|role_wide_categories_guard()|crewflow|definer=false
+owner|function|secure_table_runtime_write_guard()|rab_secure_owner|definer=false
 owner|function|staff_document_guard()|crewflow|definer=false
 owner|function|staff_document_offer_block(uuid,text[],date)|crewflow|definer=true|search_path=pg_catalog, pg_temp
 owner|function|staff_document_record_scan(uuid,text)|crewflow|definer=true|search_path=pg_catalog, pg_temp
