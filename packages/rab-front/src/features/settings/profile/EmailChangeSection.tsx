@@ -275,9 +275,7 @@ export default function EmailChangeSection({
             Date.now() +
             (typeof after === 'number' && after > 0 ? after : 60) * 1000,
         });
-      } else if (
-        e?.response?.data?.code === 'STEP_UP_MFA_ENROLMENT_REQUIRED'
-      ) {
+      } else if (e?.response?.data?.code === 'STEP_UP_MFA_ENROLMENT_REQUIRED') {
         // Owner H123: no new link until two-factor is set up.
         setError({ field: 'form', message: COPY.enrolFirst });
         void qc.invalidateQueries({ queryKey: ['profile'] });

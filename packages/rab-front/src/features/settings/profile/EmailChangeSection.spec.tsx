@@ -400,7 +400,7 @@ describe('EmailChangeSection — a person changes their own email (owner H103, l
     });
   });
 
-  it('owner H123: the set-up-first line is the server\'s own text (#557)', () => {
+  it("owner H123: the set-up-first line is the server's own text (#557)", () => {
     expect(COPY.enrolFirst).toBe(
       'Your organisation requires two-factor authentication. Set it up in Settings → Security, then request the email change again.',
     );
@@ -422,9 +422,7 @@ describe('EmailChangeSection — a person changes their own email (owner H103, l
       },
     });
     fireEvent.click(screen.getByRole('button', { name: 'Resend link' }));
-    expect(await screen.findByRole('alert')).toHaveTextContent(
-      COPY.enrolFirst,
-    );
+    expect(await screen.findByRole('alert')).toHaveTextContent(COPY.enrolFirst);
     expect(screen.queryByText(/We sent a new link/)).toBeNull();
     expect(mockApi.post).toHaveBeenCalledTimes(1);
   });
