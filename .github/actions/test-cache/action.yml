@@ -62,7 +62,8 @@ runs:
         set -euo pipefail
         find .cache/jest -name 'perf-cache-*' -type f -print -delete | sed 's/^/removed /'
         # Fail closed (review I-1): a duration record that survived would reorder the in-band files.
-        if find .cache/jest -name 'perf-cache-*' | grep -q .; then echo "Jest duration records survived the delete" >&2; exit 1; fi
+        # -print -quit, not `| grep -q .`: under pipefail a SIGPIPE'd find could read as "nothing survived" (review I-5).
+        if [ -n "$(find .cache/jest -name 'perf-cache-*' -print -quit)" ]; then echo "Jest duration records survived the delete" >&2; exit 1; fi
         echo "jest cache: $(du -sh .cache/jest | cut -f1); node compile cache: $(du -sh .cache/node-compile | cut -f1)"
     - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       if: inputs.mode == 'save' && github.event_name == 'schedule' && github.ref == 'refs/heads/main'
