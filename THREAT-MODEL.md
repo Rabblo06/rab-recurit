@@ -16345,3 +16345,59 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   - **`e2e-all-browsers` on a ready PR** now also restarts ci-e2e (the `labeled` trigger) with all three browsers,
     alongside ci-e2e-cross-browser. That costs CI time only.
 - **SQL:** none.
+
+## 2026-12-28 — CI speed Step 2: ci-server and ci-worker in shards, built once, pushes to main run every suite (owner CI speed, 28 Dec 00:30; branch ci/speed-step2; workflows, CI tooling and one Jest config only, no SQL, no app code)
+- **Surface:** `.github/workflows/changed-files.yaml` (every non-pull-request event runs every suite; a failed filter runs
+  every suite; new `rls`, `image`, `code` outputs for ci-security), `ci-server.yaml`, `ci-worker.yaml`, the new composite
+  actions `.github/actions/build-artifact` and `.github/actions/test-cache`, `tools/ci-jest-shard-plan.cjs` + `.test.cjs`,
+  and `packages/rab-worker/jest.config.ts` (the repo's duration sequencer for `--shard`).
+- **Change.** ci-server's suites run in 4 shards (affected PR runs 1-4) and so does its main-only search_path-trap variant;
+  ci-worker's `test` and its trap variant run in 3. `prepare` builds the libraries (and, for the Worker, rab-server) once
+  and the shards unpack that build instead of building again. Jest's cache and Node's compile cache are restored in the
+  shards. ci-worker drafts run light, as ci-server's already do (#589). The required checks keep their exact names
+  ("ci-server gate", "ci-worker gate"); branch protection is unchanged.
+- **Threat 1, skipped-gate logic: a skip turns a failure into a pass.**
+  - Each gate stays `if: always()` (not `always() && !cancelled()`): on a cancelled run the gate still runs and fails on the
+    cancelled jobs, where a skipped gate would count as passing. No step of a gate has an `if:` or `continue-on-error`.
+  - A skipped job passes the gate only when `changed` succeeded, its filter output for this workflow is exactly `'false'`
+    and the event is a pull request. Any other skip fails, and a light run with something to run fails ("LIGHT RUN").
+  - `changed-files.yaml` answers `'true'` for every output on every event except `pull_request` (push to main, schedule,
+    manual run, any later event such as `merge_group`), and each gate now fails a non-pull-request run whose filter said
+    nothing to run. Before this, a push to main was compared with the previous commit and could skip suites.
+  - On a pull request a failed checkout or paths-filter step (`continue-on-error` on those two steps only) makes the
+    `fallback` step answer `'true'` for every output: a broken filter runs everything, it never skips.
+- **Threat 2, sharding drops a test file silently.**
+  - `prepare` runs `tools/ci-jest-shard-plan.cjs plan`: Jest itself (`--listTests`, the same config and selection as the
+    shards) gives the unsharded file set and each shard's set (`--shard=i/N`). `prepare` fails unless the shards are
+    non-empty, pairwise disjoint and their union (plus worker-scan-adapters, which shard 1 runs alone first) is exactly the
+    unsharded set; in affected mode Jest's set must also equal the selection tool's own related-test list.
+  - Every shard then runs `verify` on its Jest `--json` results: exactly its planned files ran (none missing, none extra,
+    none twice), no file failed or failed to run, no test failed, at least one passed; a missing result file fails. The
+    gate needs the whole matrix: `needs.test.result` is `failure` or `cancelled` when any one shard is.
+  - Worker shards now pass `--skip-nx-cache` (Nx does not hash the `--shard` argument, so a cached shard could otherwise
+    be replayed as another, or as main's earlier result).
+- **Threat 3, build and cache reuse: a shard tests a stale, foreign or poisoned build.**
+  - Built code a test imports goes ONLY through `build-artifact`: a tar uploaded by `prepare` in the same run, its SHA-256
+    passed through `prepare`'s job output, checked before unpacking (no expected hash, or a different one, refuses), never
+    unpacked over an existing build output, absolute and `..` paths refused. `download-artifact` without a run id reads
+    the current run only. Built code is never put in the Actions cache. The shards run Nx with `--excludeTaskDependencies`
+    so Nx cannot substitute another build.
+  - `test-cache` holds only Jest's transform/haste-map cache and Node's compile cache, which Jest and Node key by content
+    (file content, config, transformer and V8 version) themselves. It is written only by the nightly schedule on
+    `refs/heads/main`; a pull request never writes an entry main restores (GitHub's cache scope also keeps a PR's entries
+    to that PR). Its key holds the OS, architecture, runner image, exact Node version and the git blob hashes of the lock
+    file, the shared configs and every tracked file of the projects; the fallback restore is main's newest entry for the
+    same OS/Node/name, where anything whose content changed only misses. Jest's per-file duration records are deleted on
+    restore so the in-band run order (one shared database per shard) stays what it was without a cache.
+  - The Nx cache is unchanged: written only by pushes to main, read by everyone else.
+- **Threat 4, concurrency cancel turns into a pass.** Unchanged groups: pull-request runs cancel the older run of the same
+  PR; main pushes are grouped by commit and never cancelled. A cancelled needed job fails the gate (it is not
+  `success`, and not a filter-approved `skipped`); with `fail-fast: false` one failing shard does not cancel the others,
+  so every shard still reports.
+- **Residual, stated plainly.**
+  - Pull requests run their own workflow files (review #589 I3): a PR could change these checks; review and the owner's
+    OK on gate changes cover that.
+  - Jest `--listTests` and the shards resolve the same config on different runners. If they ever disagreed, `verify`
+    fails the shard (fail closed); it never passes.
+  - Pushes to main now run every suite, so main uses more runner time per merge.
+- **SQL:** none.

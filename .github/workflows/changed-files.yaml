@@ -19,6 +19,14 @@ on:
         value: ${{ jobs.filter.outputs.docker }}
       e2e:
         value: ${{ jobs.filter.outputs.e2e }}
+      # CI speed Step 2 (owner 2026-12-28), for ci-security / image-security-gate: rls = the RLS-coverage inputs, image = what
+      # goes into the container images, code = anything but documentation and images (CodeQL).
+      rls:
+        value: ${{ jobs.filter.outputs.rls }}
+      image:
+        value: ${{ jobs.filter.outputs.image }}
+      code:
+        value: ${{ jobs.filter.outputs.code }}
       # CI capacity (owner 2026-12-27 22:40): 'false' ONLY for a draft pull request without the ci-full label (a light run:
       # ci-e2e, ci-server and ci-pdf-equality skip their heavy suites and their gates fail); 'true' for everything else.
       full:
@@ -30,17 +38,24 @@ permissions:
 jobs:
   filter:
     runs-on: ubuntu-latest
-    # A scheduled or manual run has no change to compare: it runs every suite (CI audit 2026-12-09, owner decision 5:
-    # main and nightly run everything). The `all` step answers 'true' for every output; the filter does not run.
+    # Path skipping is for pull requests ONLY (owner rule 2026-12-28, "nothing skipped on main, nightly or before release";
+    # CI audit 2026-12-09, owner decision 5). Every other event (a push to main, the nightly schedule, a manual run, and any
+    # event added later, e.g. merge_group) runs every suite: the `all` step answers 'true' for every output and the filter
+    # does not run. Before 2026-12-28 a push to main was compared with the previous commit, so its unrelated suites were
+    # skipped. On a pull request a filter that FAILS (checkout or paths-filter error) also runs every suite (`fallback`):
+    # a doubt never skips a suite.
     outputs:
-      server: ${{ steps.all.outputs.server || steps.filter.outputs.server }}
-      worker: ${{ steps.all.outputs.worker || steps.filter.outputs.worker }}
-      front: ${{ steps.all.outputs.front || steps.filter.outputs.front }}
-      mobile: ${{ steps.all.outputs.mobile || steps.filter.outputs.mobile }}
-      shared: ${{ steps.all.outputs.shared || steps.filter.outputs.shared }}
-      ui: ${{ steps.all.outputs.ui || steps.filter.outputs.ui }}
-      docker: ${{ steps.all.outputs.docker || steps.filter.outputs.docker }}
-      e2e: ${{ steps.all.outputs.e2e || steps.filter.outputs.e2e }}
+      server: ${{ steps.all.outputs.server || steps.fallback.outputs.server || steps.filter.outputs.server }}
+      worker: ${{ steps.all.outputs.worker || steps.fallback.outputs.worker || steps.filter.outputs.worker }}
+      front: ${{ steps.all.outputs.front || steps.fallback.outputs.front || steps.filter.outputs.front }}
+      mobile: ${{ steps.all.outputs.mobile || steps.fallback.outputs.mobile || steps.filter.outputs.mobile }}
+      shared: ${{ steps.all.outputs.shared || steps.fallback.outputs.shared || steps.filter.outputs.shared }}
+      ui: ${{ steps.all.outputs.ui || steps.fallback.outputs.ui || steps.filter.outputs.ui }}
+      docker: ${{ steps.all.outputs.docker || steps.fallback.outputs.docker || steps.filter.outputs.docker }}
+      e2e: ${{ steps.all.outputs.e2e || steps.fallback.outputs.e2e || steps.filter.outputs.e2e }}
+      rls: ${{ steps.all.outputs.rls || steps.fallback.outputs.rls || steps.filter.outputs.rls }}
+      image: ${{ steps.all.outputs.image || steps.fallback.outputs.image || steps.filter.outputs.image }}
+      code: ${{ steps.all.outputs.code || steps.fallback.outputs.code || steps.code.outputs.code }}
       full: ${{ steps.mode.outputs.full }}
     steps:
       # Light only when ALL three hold: a pull_request event, the PR is a draft, and it has no ci-full label. Anything else,
@@ -55,15 +70,19 @@ jobs:
           if [ "$EVENT" = "pull_request" ] && [ "$DRAFT" = "true" ] && [ "$CI_FULL" != "true" ]; then full=false; else full=true; fi
           echo "full=$full (event=$EVENT draft=$DRAFT ci-full=$CI_FULL)"
           echo "full=$full" >> "$GITHUB_OUTPUT"
-      - name: Scheduled or manual run, every suite
+      - name: Not a pull request (push to main, schedule, manual run), every suite
         id: all
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        if: github.event_name != 'pull_request'
         run: |
-          { for k in server worker front mobile shared ui e2e; do echo "$k=true"; done; echo "docker=true"; } >> "$GITHUB_OUTPUT"
+          { for k in server worker front mobile shared ui e2e rls image code; do echo "$k=true"; done; echo "docker=true"; } >> "$GITHUB_OUTPUT"
+      # continue-on-error on these two steps ONLY: a failed checkout or filter must not fail this job (the gates would then
+      # fail on change detection) but run every suite instead, through the `fallback` step below.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
-        if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
         id: filter
         with:
           filters: |
@@ -95,6 +114,8 @@ jobs:
               - 'tools/jest-duration-sequencer*'
               - 'tools/jest-shard-timings.cjs'
               - 'tools/ci-affected-tests*'
+              # The shard plan (every test file in exactly one shard) and the per-shard result check of ci-server/ci-worker.
+              - 'tools/ci-jest-shard-plan*'
             # Source of each package plus everything it imports (the Nx project graph: server -> shared, emails;
             # worker -> server; front -> shared, ui). The *-lib keys are anchors; the outputs below add the triggers that
             # must not spread to other packages (root manifests, CI wiring, the package's own workflow file).
@@ -207,3 +228,63 @@ jobs:
               # BUG-001: the edge Worker (and its unit tests, run by ci-e2e's spec-coverage job; the live single stack serves
               # the web app through it).
               - 'packages/rab-edge/**'
+            # ci-security's RLS coverage job: the server and its migrations, the database init scripts and the checkers.
+            rls:
+              - *server
+              - *node
+              - *ciwiring
+              - 'packages/rab-docker/postgres-init/**'
+              - 'tools/check-rls-coverage.ts'
+              - 'tools/check-index-migrations*'
+              - '.github/workflows/ci-security.yaml'
+            # What goes into the container images (the image gate builds and measures them).
+            image:
+              - 'packages/rab-docker/**'
+              - 'package.json'
+              - 'yarn.lock'
+              - '.yarnrc.yml'
+              - '.yarn/**'
+              - '.dockerignore'
+              - '.nvmrc'
+              - 'nx.json'
+              - 'tsconfig.base.json'
+              - 'packages/*/package.json'
+              - 'packages/rab-shared/**'
+              - 'packages/rab-emails/**'
+              - 'packages/rab-server/**'
+              - 'packages/rab-worker/**'
+              - 'tools/check-image-size*'
+              - 'tools/image-size.*'
+              - 'tools/check-no-browser-in-worker.cjs'
+              - '.github/workflows/image-security-gate.yaml'
+              - '.github/workflows/ci-security.yaml'
+              - *ciwiring
+      # CodeQL: 'false' only when EVERY changed file is documentation or an image. A second step, because
+      # predicate-quantifier applies to all the filters of a step.
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        id: code
+        with:
+          predicate-quantifier: 'every'
+          filters: |
+            code:
+              - '**'
+              - '!**/*.md'
+              - '!**/*.mdx'
+              - '!docs/**'
+              - '!**/*.png'
+              - '!**/*.jpg'
+              - '!**/*.jpeg'
+              - '!**/*.gif'
+              - '!**/*.webp'
+      # Fail safe: on a pull request where either filter step did not succeed, every output is 'true' (the job outputs read this step
+      # before the filter's own, possibly partial, outputs).
+      - name: The change filter failed, every suite
+        id: fallback
+        if: github.event_name == 'pull_request' && (steps.filter.outcome != 'success' || steps.code.outcome != 'success')
+        env:
+          OUTCOME: ${{ steps.filter.outcome }}/${{ steps.code.outcome }}
+        run: |
+          echo "::warning::the change filters ended '${OUTCOME}': running every suite"
+          { for k in server worker front mobile shared ui e2e rls image code; do echo "$k=true"; done; echo "docker=true"; } >> "$GITHUB_OUTPUT"

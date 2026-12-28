@@ -1,0 +1,70 @@
+name: Jest and Node compile cache
+description: >-
+  CI speed Step 2 (owner 2026-12-28): Jest's transform and haste-map cache (.cache/jest, passed to Jest as
+  --cacheDirectory) and Node's on-disk compile cache (.cache/node-compile, NODE_COMPILE_CACHE). These hold only derived
+  data that Jest and Node key by content themselves (file content, config, transformer and V8 version), never built code
+  a test imports: the build a shard tests comes from .github/actions/build-artifact (this run only).
+  Written ONLY by the nightly schedule on main (`save`, refs/heads/main), so a pull request never writes an entry that main
+  or another pull request restores (GitHub's cache scope also keeps a PR's entries to that PR), and the cache adds at most
+  one entry per workflow per night. The key holds every input: OS, architecture, runner image, exact Node version, the
+  cache name, and the git blob hashes of the lockfile, the shared Jest/TypeScript config and every tracked file of the
+  listed projects. `restore` takes the exact key or else main's newest entry for the same OS/Node/name (an entry built
+  from older sources only misses, Jest and Node re-derive anything whose content changed).
+
+inputs:
+  mode:
+    description: restore | save
+    required: true
+  name:
+    description: Cache name, e.g. ci-server (one entry per workflow).
+    required: true
+  projects:
+    description: Project directories whose tracked files are part of the key, space-separated.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Cache key
+      id: key
+      shell: bash
+      env:
+        NAME: ${{ inputs.name }}
+        PROJECTS: ${{ inputs.projects }}
+      run: |
+        set -euo pipefail
+        node_version="$(node --version)"
+        read -r -a projects <<< "$PROJECTS"
+        [ "${#projects[@]}" -gt 0 ] || { echo "no projects for the cache key" >&2; exit 1; }
+        inputs="$(git ls-files -s -- yarn.lock .yarnrc.yml package.json jest.preset.js tsconfig.base.json nx.json tools/jest-duration-sequencer.cjs "${projects[@]}")"
+        [ -n "$inputs" ] || { echo "no tracked inputs for the cache key" >&2; exit 1; }
+        hash="$(printf '%s\n' "$inputs" | sha256sum | cut -d' ' -f1)"
+        prefix="test-cache-v1-${RUNNER_OS}-${RUNNER_ARCH}-${ImageOS:-noimage}-${node_version}-${NAME}-"
+        echo "prefix=${prefix}" >> "$GITHUB_OUTPUT"
+        echo "key=${prefix}${hash}" >> "$GITHUB_OUTPUT"
+        mkdir -p .cache/jest .cache/node-compile
+    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      if: inputs.mode == 'restore'
+      with:
+        path: |
+          .cache/jest
+          .cache/node-compile
+        key: ${{ steps.key.outputs.key }}
+        restore-keys: |
+          ${{ steps.key.outputs.prefix }}
+    # Jest also keeps per-file durations (perf-cache-*) in its cache directory and orders the files of a run by them. The
+    # in-band suites share one database, so the order stays what it was before this cache existed (Jest's default for an
+    # empty cache): those files are removed after every restore. Transforms and the haste map stay.
+    - name: Keep the test order unchanged (drop Jest's duration records)
+      if: inputs.mode == 'restore'
+      shell: bash
+      run: |
+        find .cache/jest -name 'perf-cache-*' -type f -print -delete | sed 's/^/removed /' || true
+        echo "jest cache: $(du -sh .cache/jest | cut -f1); node compile cache: $(du -sh .cache/node-compile | cut -f1)"
+    - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      if: inputs.mode == 'save' && github.event_name == 'schedule' && github.ref == 'refs/heads/main'
+      with:
+        path: |
+          .cache/jest
+          .cache/node-compile
+        key: ${{ steps.key.outputs.key }}

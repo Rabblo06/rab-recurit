@@ -4,7 +4,12 @@ name: ci-server
 #   - pull requests run the server suites once (`test`), on duration-balanced shards (tools/jest-duration-sequencer.cjs),
 #     and only the tests the change affects when every change is a server .ts source (tools/ci-affected-tests.cjs);
 #   - push to main, the nightly schedule and a manual run execute EVERYTHING: the full `test` suite plus the
-#     search_path-trap variant (3 shards);
+#     search_path-trap variant;
+#   - CI speed Step 2 (owner 2026-12-28): 4 shards (full runs; affected PR runs 1-4). `prepare` builds the libraries ONCE
+#     and hands that exact build to every shard as an artifact of this run (.github/actions/build-artifact, SHA-256
+#     checked), and writes the shard plan (tools/ci-jest-shard-plan.cjs: Jest's unsharded file list = the disjoint union of
+#     the shards, or prepare fails); every shard then proves it ran exactly its planned files. Jest's and Node's own
+#     caches (.github/actions/test-cache) are restored in the shards and written by the nightly run on main only;
 #   - the test database is built once per run (`prepare`, every owner-login check included) and restored,
 #     re-verified, in each shard (.github/actions/test-database).
 #   - Part C4 (owner decision 2026-12-11): the HWS-off variant is gone (one schema per workspace is the only mode).
@@ -47,6 +52,7 @@ jobs:
       DB_TARGET: local
     outputs:
       db_sha256: ${{ steps.testdb.outputs.sha256 }}
+      build_sha256: ${{ steps.build.outputs.sha256 }}
       mode: ${{ steps.affected.outputs.mode }}
       shards: ${{ steps.affected.outputs.shards }}
       shard_count: ${{ steps.affected.outputs.shard_count }}
@@ -59,10 +65,20 @@ jobs:
       - uses: ./.github/actions/yarn-install
       # After the install: the shard sequencer requires @jest/test-sequencer (a fresh checkout has no node_modules).
       - name: The CI tooling's own tests (shard sequencer, affected-test selection)
-        run: node --test tools/jest-duration-sequencer.test.cjs tools/ci-affected-tests.test.cjs
+        run: node --test tools/jest-duration-sequencer.test.cjs tools/ci-affected-tests.test.cjs tools/ci-jest-shard-plan.test.cjs
       - uses: ./.github/actions/restore-cache
       - name: Build the workspace libraries (the migration harness imports them)
         run: npx nx run-many -t build -p rab-shared,rab-emails
+      # Build once: the shards unpack exactly this build (SHA-256 checked) instead of building again.
+      - uses: ./.github/actions/build-artifact
+        id: build
+        with:
+          mode: upload
+          name: server-build
+          paths: |
+            packages/rab-shared/dist-esm
+            packages/rab-shared/dist-cjs
+            packages/rab-emails/dist
       - name: Which server tests this run executes
         id: affected
         env:
@@ -71,12 +87,22 @@ jobs:
           set -euo pipefail
           base=""; head=""
           if [ "$EVENT" = pull_request ]; then base="$(git rev-parse HEAD^1)"; head="$(git rev-parse HEAD)"; fi
+          mkdir -p "${RUNNER_TEMP}/server-affected"
           node tools/ci-affected-tests.cjs --project packages/rab-server --event "$EVENT" ${base:+--base "$base"} ${head:+--head "$head"} \
-            --out "${RUNNER_TEMP}/server-affected.json" --max-shards 3
+            --out "${RUNNER_TEMP}/server-affected/server-affected.json" --max-shards 4
+      # The shard-union check: fails unless every file Jest lists for this selection is in exactly one shard.
+      - name: Shard plan (every selected test file in exactly one shard)
+        env:
+          SHARD_COUNT: ${{ steps.affected.outputs.shard_count }}
+        run: |
+          node tools/ci-jest-shard-plan.cjs plan --config packages/rab-server/jest.config.ts --shards "$SHARD_COUNT" \
+            --affected "${RUNNER_TEMP}/server-affected/server-affected.json" --out "${RUNNER_TEMP}/server-affected/server-shard-plan.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: server-affected
-          path: ${{ runner.temp }}/server-affected.json
+          path: |
+            ${{ runner.temp }}/server-affected/server-affected.json
+            ${{ runner.temp }}/server-affected/server-shard-plan.json
           retention-days: 7
           if-no-files-found: error
       - uses: ./.github/actions/test-database
@@ -96,7 +122,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     # C1b: HWS on makes the full in-band server suite exceed 120 min on one database, so it runs in shards, one database
-    # each. Full runs: 3 shards. Affected PR runs: as many as the selected tests need (1-3, prepare decides).
+    # each. Full runs: 4 shards (CI speed Step 2). Affected PR runs: as many as the selected tests need (1-4, prepare
+    # decides). fail-fast stays off: every shard reports, and the gate fails if ANY shard failed or was cancelled.
     strategy:
       fail-fast: false
       matrix:
@@ -113,6 +140,8 @@ jobs:
       # Required by the command/migration target guard (database-target.ts). The test cluster is loopback: DB_TARGET=local.
       DB_TARGET: local
       REDIS_URL: redis://localhost:6379
+      # Node's on-disk compile cache (.github/actions/test-cache restores and, nightly on main, saves it).
+      NODE_COMPILE_CACHE: ${{ github.workspace }}/.cache/node-compile
       # PostgreSQL: started after checkout (.github/actions/disposable-postgres, never a service: a service volume broke
       # checkout with EACCES), restored from the database `prepare` built the owner-login way and re-verified here. The
       # application connects as crewflow_owner (TEST_DATABASE_URL, NOBYPASSRLS, as itself); fixtures as the disposable
@@ -123,17 +152,30 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/yarn-install
       - uses: ./.github/actions/restore-cache
-      # lint and test get their library builds from Nx (nx.json: `dependsOn: ["^build"]`). This step stays because the
-      # test-database harness below runs on ts-node outside Nx and imports @rab/shared and @rab/emails through their built dist.
-      - name: Build the workspace libraries (the migration harness imports them)
-        run: npx nx run-many -t build -p rab-shared,rab-emails
+      # Build once (CI speed Step 2): the libraries `prepare` built in THIS run, SHA-256 checked, instead of a rebuild per
+      # shard. The test-database harness (ts-node, outside Nx) and the suites import @rab/shared and @rab/emails through
+      # this dist; lint and test below run with --excludeTaskDependencies so Nx does not rebuild it (nx.json: ^build).
+      - uses: ./.github/actions/build-artifact
+        with:
+          mode: download
+          name: server-build
+          expected-sha256: ${{ needs.prepare.outputs.build_sha256 }}
+          paths: |
+            packages/rab-shared/dist-esm
+            packages/rab-shared/dist-cjs
+            packages/rab-emails/dist
+      - uses: ./.github/actions/test-cache
+        with:
+          mode: restore
+          name: ci-server
+          projects: packages/rab-server packages/rab-shared packages/rab-emails
       # Once per run, not once per shard: the type-check is the same on every shard. Since CI audit S3 the suites are
       # transpile-only (jest.config.ts), so this step (tsc over tsconfig.app.json AND tsconfig.spec.json) is what
       # type-checks the server and its specs; a failure here fails shard 1 and so the ci-server gate. It runs on every
       # PR, affected-only or not.
       - name: Type-check rab-server (app and specs) and rab-shared
         if: matrix.shard == 1
-        run: npx nx run-many -t lint -p rab-server,rab-shared
+        run: npx nx run-many -t lint -p rab-server,rab-shared --excludeTaskDependencies
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: server-affected
@@ -163,7 +205,7 @@ jobs:
           status=0
           mkdir -p "${RUNNER_TEMP}/jest-results"
           if [ "$SHARD" = 1 ]; then
-            npx nx run-many -t test -p rab-shared --runInBand --output-style=stream --json "--outputFile=${RUNNER_TEMP}/jest-results/rab-shared.json" || status=$?
+            npx nx run-many -t test -p rab-shared --excludeTaskDependencies --runInBand --output-style=stream --json "--outputFile=${RUNNER_TEMP}/jest-results/rab-shared.json" || status=$?
           fi
           mode="$(node -p 'require(process.argv[1]).mode' "${RUNNER_TEMP}/affected/server-affected.json")"
           echo "server test selection: ${mode}, shard ${SHARD}/${SHARD_COUNT}"
@@ -176,9 +218,14 @@ jobs:
           esac
           if [ "${select[*]:-}" != skip ]; then
             # --skip-nx-cache: nx caches per task, not per --shard argument (a cached shard 1 must never be replayed as shard 2).
-            npx nx run-many -t test -p rab-server --skip-nx-cache --runInBand --testTimeout=180000 --output-style=stream "${select[@]}" "--shard=${SHARD}/${SHARD_COUNT}" --json "--outputFile=${RUNNER_TEMP}/jest-results/rab-server-${SHARD}.json" || status=$?
+            npx nx run-many -t test -p rab-server --excludeTaskDependencies --skip-nx-cache --runInBand --testTimeout=180000 --output-style=stream \
+              "--cacheDirectory=${GITHUB_WORKSPACE}/.cache/jest" "${select[@]}" "--shard=${SHARD}/${SHARD_COUNT}" --json "--outputFile=${RUNNER_TEMP}/jest-results/rab-server-${SHARD}.json" || status=$?
           fi
           node -e 'const fs=require("fs");for(const f of process.argv.slice(1)){if(!fs.existsSync(f)){console.log(`no jest result: ${f}`);continue}const r=JSON.parse(fs.readFileSync(f,"utf8"));for(const t of r.testResults){const n=s=>t.assertionResults.filter(a=>a.status===s).length;const name=t.name.split(/[\\/]/).slice(-2).join("/");if(t.status!=="passed"||n("failed"))console.log(`FAILED-FILE ${name} passed=${n("passed")} failed=${n("failed")}${t.testExecError||(!t.assertionResults.length&&t.failureMessage)?" (file failed to run)":""}`)}console.log(`jest ${f.split(/[\\/]/).pop()}: suites=${r.numTotalTestSuites} failedSuites=${r.numFailedTestSuites} tests=${r.numTotalTests} failed=${r.numFailedTests}`)}' "${RUNNER_TEMP}"/jest-results/*.json
+          # Shard union, run side: exactly the files prepare's plan gave this shard ran (none missing, none extra), none
+          # failed, and something passed. A missing result file fails here ('none' selection: no file may have run).
+          node tools/ci-jest-shard-plan.cjs verify --plan "${RUNNER_TEMP}/affected/server-shard-plan.json" --shard "$SHARD" \
+            --results "${RUNNER_TEMP}/jest-results/rab-server-${SHARD}.json" || status=1
           exit $status
       # The per-file durations in these results are what tools/jest-shard-timings.cjs refreshes jest-shard-timings.json
       # from (take them from a green main run: a PR's affected run holds only part of the suite).
@@ -192,6 +239,12 @@ jobs:
         run: npx nx run-many -t build -p rab-server,rab-shared,rab-ui
       - uses: ./.github/actions/save-cache
         if: always() && matrix.shard == 1
+      - uses: ./.github/actions/test-cache
+        if: success() && matrix.shard == 1
+        with:
+          mode: save
+          name: ci-server
+          projects: packages/rab-server packages/rab-shared packages/rab-emails
       - name: Stop PostgreSQL
         if: always()
         run: docker rm -f disposable-postgres > /dev/null 2>&1 || true
@@ -227,10 +280,11 @@ jobs:
     if: needs.changed.outputs.server == 'true' && needs.changed.outputs.full == 'true' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    # The same plan as `test`: on push/schedule/dispatch the selection is always the full suite, 4 shards.
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: ${{ fromJSON(needs.prepare.outputs.shards) }}
     services:
       redis:
         # redis:7-alpine index digest, read 2026-11-18 (7.4.12); equal to .github/ci-images/redis (Dependabot renews both)
@@ -243,14 +297,31 @@ jobs:
       DB_TARGET: local
       REDIS_URL: redis://localhost:6379
       CREWFLOW_TEST_SEARCH_PATH_TRAP: 'true'
+      NODE_COMPILE_CACHE: ${{ github.workspace }}/.cache/node-compile
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/yarn-install
       - uses: ./.github/actions/restore-cache
-      - name: Build the workspace libraries
-        run: npx nx run-many -t build -p rab-shared,rab-emails
+      - uses: ./.github/actions/build-artifact
+        with:
+          mode: download
+          name: server-build
+          expected-sha256: ${{ needs.prepare.outputs.build_sha256 }}
+          paths: |
+            packages/rab-shared/dist-esm
+            packages/rab-shared/dist-cjs
+            packages/rab-emails/dist
+      - uses: ./.github/actions/test-cache
+        with:
+          mode: restore
+          name: ci-server
+          projects: packages/rab-server packages/rab-shared packages/rab-emails
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: server-affected
+          path: ${{ runner.temp }}/affected
       - uses: ./.github/actions/test-database
         with:
           mode: restore
@@ -259,16 +330,22 @@ jobs:
       - name: Server tests under the search_path trap
         env:
           SHARD: ${{ matrix.shard }}
+          SHARD_COUNT: ${{ needs.prepare.outputs.shard_count }}
         run: |
           set -euo pipefail
           set -a; source "${RUNNER_TEMP}/test-database.env"; set +a
+          mode="$(node -p 'require(process.argv[1]).mode' "${RUNNER_TEMP}/affected/server-affected.json")"
+          [ "$mode" = full ] || { echo "the search_path-trap variant runs the full suite only (selection: ${mode})" >&2; exit 1; }
           test_env="$(node packages/rab-server/src/database/typeorm/scripts/twenty-test-env.cjs "$OWNER_DB" --source bootstrap)"
           eval "$test_env"
           unset TWENTY_MODE_TESTS CREWFLOW_OWNER_BOOTSTRAP_PASSWORD CREWFLOW_WORKER_BOOTSTRAP_PASSWORD CREWFLOW_APP_BOOTSTRAP_PASSWORD CREWFLOW_BOOTSTRAP_PASSWORD
           status=0
           mkdir -p "${RUNNER_TEMP}/jest-results"
-          npx nx run-many -t test -p rab-server --skip-nx-cache --runInBand --testTimeout=180000 --output-style=stream "--shard=${SHARD}/3" --json "--outputFile=${RUNNER_TEMP}/jest-results/rab-server-trap-${SHARD}.json" || status=$?
+          npx nx run-many -t test -p rab-server --excludeTaskDependencies --skip-nx-cache --runInBand --testTimeout=180000 --output-style=stream \
+            "--cacheDirectory=${GITHUB_WORKSPACE}/.cache/jest" "--shard=${SHARD}/${SHARD_COUNT}" --json "--outputFile=${RUNNER_TEMP}/jest-results/rab-server-trap-${SHARD}.json" || status=$?
           node -e 'const fs=require("fs");for(const f of process.argv.slice(1)){if(!fs.existsSync(f)){console.log(`no jest result: ${f}`);continue}const r=JSON.parse(fs.readFileSync(f,"utf8"));for(const t of r.testResults){const n=s=>t.assertionResults.filter(a=>a.status===s).length;const name=t.name.split(/[\/]/).slice(-2).join("/");if(t.status!=="passed"||n("failed"))console.log(`FAILED-FILE ${name} passed=${n("passed")} failed=${n("failed")}`)}console.log(`jest ${f.split(/[\/]/).pop()}: suites=${r.numTotalTestSuites} failedSuites=${r.numFailedTestSuites} tests=${r.numTotalTests} failed=${r.numFailedTests}`)}' "${RUNNER_TEMP}"/jest-results/*.json
+          node tools/ci-jest-shard-plan.cjs verify --plan "${RUNNER_TEMP}/affected/server-shard-plan.json" --shard "$SHARD" \
+            --results "${RUNNER_TEMP}/jest-results/rab-server-trap-${SHARD}.json" || status=1
           exit $status
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -286,6 +363,11 @@ jobs:
   # filter output(s) (server) said there was nothing to run; when the filter said run, every job must succeed, EXCEPT
   # the main/nightly-only jobs on a pull request, which are skipped there (owner decision 2026-12-09, 6); if one does
   # run on a pull request it must still succeed.
+  # Status job (CI speed Step 2, owner 2026-12-28). Kept `if: always()` rather than `always() && !cancelled()`: on a
+  # cancelled run this gate still runs and FAILS on the cancelled jobs, where a gate skipped by !cancelled() would report
+  # 'skipped', which branch protection counts as passing. The shard matrices (`test`, `test-search-path-trap`) count here
+  # as 'failure' or 'cancelled' when ANY of their shards is. A skip passes only when `changed` succeeded and its filter
+  # said nothing relevant changed (never Twenty's "any skipped job passes").
   ci-server-gate:
     name: ci-server gate
     needs: [changed, prepare, test, test-search-path-trap]
@@ -335,7 +417,9 @@ jobs:
               print(f"::error::the gate does not depend on {sorted(missing)}")
               sys.exit(1)
           should_run = 'true' in flags.values()
-          if event in ('schedule', 'workflow_dispatch') and not should_run:
+          # Owner rule 2026-12-28 ("nothing skipped on main, nightly or before release"): changed-files.yaml answers 'true'
+          # for every event but pull_request, so a push, schedule or manual run that has nothing to run is an error.
+          if event != 'pull_request' and not should_run:
               print(f"::error::a {event} run must run every suite, but the filter said nothing to run")
               sys.exit(1)
           jobs = {k: v['result'] for k, v in needs.items() if k != 'changed'}
