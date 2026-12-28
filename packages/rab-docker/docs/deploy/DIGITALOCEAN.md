@@ -17,8 +17,9 @@ Names in angle brackets (`<your-domain>`, `<api-host>`, `<console-host>`, `<drop
 name, address, e-mail or secret belongs in this file.
 
 **Where to start:** §0 (what must be merged first), then §3 (what only you can do), §4 (the steps in order), and the
-go-live checklist (§11). The current Neon / OpenShip / Vercel setup is a **temporary test deploy**: the default is a
-fresh install (§4.13); carrying its data over is an option with a warning (§4.13a).
+go-live checklist (§11). The current Neon / OpenShip / Vercel setup is a **temporary test deploy**. Production is a
+**fresh install only** (owner H140, 2026-12-27 22:55 UTC, §4.13): there is no upgrade from 0.6.0, and the old install is
+backed up and restore-checked before it is wiped. §4.13a (carrying the data over) is kept for the record only.
 
 | File | What it is |
 |---|---|
@@ -121,8 +122,9 @@ Agents never create accounts, hold credentials, or change DNS. These steps are y
    `AUTH_MFA_ENFORCE_INITIAL_MANAGER=true`) is yours to set, on the server, when you decide; its decided target is before
    any real data enters production (§4.12 step 6, §11). Agents never change these flags.
 6. **First admin:** receive the activation email, activate, enrol your authenticator (§4.12).
-7. **Cutover:** decide fresh install (default) or carrying the test data (§4.13a, with its warning); switch the `api`
-   record and the front end, then turn OpenShip / Vercel off and, once happy, delete the Neon project (§4.13).
+7. **Cutover:** a fresh install (H140; §4.13a is not supported); switch the `api` record and the front end, then turn
+   OpenShip / Vercel off. Before you delete or wipe anything, take, store and restore-check the old database's backup
+   (§4.13 step 5), and only then delete the Neon project.
 8. **Weekly:** run (or watch) the restore drill and keep its record (§5.2).
 
 ## 4. Steps, in order
@@ -178,7 +180,7 @@ Notes:
 - **This differs from the older "separated" model** (a `crewflow` migrator login, a `crewflow_app` runtime login, a
   `crewflow_worker` login) that parts of `CLAUDE.md` still describe. That model is retired for new installs; do not
   create those logins with passwords on DigitalOcean. A database still on the separated model moves with
-  `postgres-init/owner-login/transition-from-separated.sql` (only relevant to §4.13a).
+  `postgres-init/owner-login/transition-from-separated.sql` (only relevant to §4.13a, not supported since H140).
 - **What owner-login means for RLS** (accepted by you as PT-01; read `OWNER-LOGIN-DEPLOYMENT.md` §1 before go-live):
   `crewflow_owner` is NOBYPASSRLS and the tenant tables FORCE RLS, but a schema-owning login is exempt from RLS on the
   tables that do not FORCE it and can change policies. Container isolation does not limit what the database login can
@@ -598,11 +600,24 @@ deploy follows "Before every deploy after the first" (§4.10a) and adds its PITR
 6. Decision 2, step 2 (your decision, §3.5; decided target: before any real data): when you decide, set
    `AUTH_MFA_ENFORCE_ORGANISATION_OWNER=true` and `AUTH_MFA_ENFORCE_INITIAL_MANAGER=true` in runtime.env, then `$C up -d`.
 
-### 4.13 Cutover from the temporary test deploy (decision step 7: by default a fresh install)
+### 4.13 Cutover from the temporary test deploy: a fresh install only (owner H140)
 
-The current Neon / OpenShip / Vercel setup is a temporary test deploy holding test data only. The default, and the
-recommended path, is a **fresh install: nothing is copied** (plan "P-fresh", `MIGRATION-AND-ROLLBACK-PLAN.md` §2.3).
-If you decide to carry the data over, read §4.13a first; it replaces step 1 below.
+The current Neon / OpenShip / Vercel setup is a temporary test deploy holding test data only. Production is a **fresh
+install: nothing is copied** (plan "P-fresh", `MIGRATION-AND-ROLLBACK-PLAN.md` §2.3). Owner H140 (2026-12-27 22:55 UTC):
+no upgrade from 0.6.0 is supported. The release installs fresh, or upgrades only from versions published from now on
+(`CREWFLOW_PREVIOUS_VERSIONS`).
+
+**What "fresh" means:** the DigitalOcean cluster's database is new and empty (no `core` schema, no migrations table); the
+first start builds everything from the migrations; the first sign-up creates the first platform admin (§4.12).
+
+**If a 0.6.0 database is pointed at by mistake,** the API refuses to start before any migration runs (exit 65, outcome
+`behind`) and logs:
+
+> FreshInstallRequiredError: fresh install required; restore your backup into a separate database if you need old data
+
+Nothing was changed. Check that `PG_DATABASE_URL` (or `PG_ADMIN_URL`) points at the new, empty database and start again.
+Never "fix" the refusal by editing the migrations table or the upgrade logbook. (This refusal arrives with the H140 PR,
+#591; until it merges, a 0.6.0 database takes the old 0.7.0 path, so do not point production at one.)
 
 1. DigitalOcean is up, healthy, rehearsed, first admin active (§4.10-4.12).
 2. The web console build for production is ready on Cloudflare (§4.8a), built with `VITE_API_URL` = the API host.
@@ -612,10 +627,54 @@ If you decide to carry the data over, read §4.13a first; it replaces step 1 bel
 4. Watch for 30 minutes: `$C logs -f rab-api rab-worker`, Caddy's `/var/log/caddy/api-access.log`, Cloudflare
    Analytics. Everyone signs in again (a new `APP_SECRET` and a new database).
 5. **You:** turn the OpenShip services and the Vercel project off (do not delete them yet). After you are happy
-   (suggest one week), delete the OpenShip project, the Vercel project and then the Neon project. Agents never touch
-   any of them.
+   (suggest one week), and **only after the "before wiping" steps below pass**, delete the OpenShip project, the Vercel
+   project and then the Neon project. Agents never touch any of them.
 
-### 4.13a OPTION: carry the test deploy's data over ("P-carry") — read the warning first
+**Before wiping an old install** (this one, or any later one). Owner only, from your own machine; a "no" at any step is
+a stop: do not wipe.
+
+1. **Take a full dump**, read-only, with a `pg_dump` of the old server's major version or newer, as the provider's admin
+   role (it must see every row: a role without BYPASSRLS gets an **error** on the FORCE RLS tables, not a partial dump;
+   never add `--enable-row-security`). As in `MIGRATION-AND-ROLLBACK-PLAN.md` §5.1, stream it straight into `age` to the
+   public half of an **offline** key, so no clear-text copy is written. Type the address at the prompt:
+
+   ```bash
+   set -euo pipefail
+   read -rs OLD_DB_URL     # the old database's direct (not pooled) URL
+   pg_dump --format=custom --no-password --dbname="$OLD_DB_URL" | age -r <offline-recipient> > crewflow-old-YYYYMMDD.dump.age
+   pg_dumpall --roles-only --no-role-passwords --dbname="$OLD_DB_URL" | age -r <offline-recipient> > crewflow-old-YYYYMMDD.roles.sql.age \
+     || echo "roles dump refused by the provider: note it; the data dump is still the backup"
+   unset OLD_DB_URL
+   sha256sum crewflow-old-YYYYMMDD.*.age > crewflow-old-YYYYMMDD.sha256
+   ```
+
+2. **Store it safely, off the server:** the `.age` files and the `.sha256` in two places you control, never on the
+   droplet, in the repository, a ticket or a chat. The offline key's private half stays in your password manager.
+   **To decide (retention):** if the old database holds real attendance or payroll rows, keep the dump 6 years, like the
+   monthly dump; if it holds only test data, you choose.
+3. **Restore it into a throwaway database** (a local PostgreSQL of the same major, or a throwaway DigitalOcean cluster;
+   never production, never rab-devdb). This check proves the data is complete and readable, so it skips owners and
+   grants; a full-fidelity restore (ownership kept) is §5.2's method, needed only if you ever bring the old data back:
+
+   ```bash
+   sha256sum --check crewflow-old-YYYYMMDD.sha256
+   createdb -T template0 crewflow_restore_check
+   age -d -i <offline-key-file> crewflow-old-YYYYMMDD.dump.age \
+     | pg_restore --exit-on-error --single-transaction --no-owner --no-privileges -d crewflow_restore_check
+   ```
+
+4. **Check the copy:** `pg_restore` exited 0, and the tables you care about have the same row counts as the old database
+   (count both sides, read-only: `core.organisation`, `core."user"`, each workspace's `attendance` and `payroll_record`).
+   Write the counts next to the file names and SHA-256.
+5. **Delete the throwaway copy** (it holds personal data). Only then wipe the old install. Record the date, the SHA-256
+   and where the dump is stored.
+
+### 4.13a NOT SUPPORTED since owner H140: carrying the test deploy's data over ("P-carry")
+
+> **Not supported.** Owner H140 (2026-12-27 22:55 UTC): production is a fresh install only, and 0.8.0 refuses a 0.6.0
+> database at start (§4.13). If you need the old data, restore your backup (§4.13 step 5) into a **separate** database.
+> The text below is kept for the record only, in case an upgrade path is ever wanted again; HANDOFF names where the
+> 0.6.0 upgrade code and tests are kept.
 
 > **Warning.** The test deploy is temporary and was never treated as production: its migration ledger is **unknown**
 > (`MIGRATION-AND-ROLLBACK-PLAN.md` §2.2, "DO NOT MIGRATE", R4), it may still be on the retired separated role model,
@@ -955,7 +1014,11 @@ Tick every line; any "no" is a stop. Nothing here is done by an agent.
       `AUTH_MFA_ENFORCE_INITIAL_MANAGER=true` set before any real data, or your decision to defer them recorded.
 
 **Cutover (§4.13)**
-- [ ] Fresh install chosen, or §4.13a completed on a throwaway copy first and every approval it needs given.
+- [ ] Fresh install (H140): production runs on a new, empty database built only by the migrations, and the first start
+      never logged "fresh install required".
+- [ ] Before any wipe of the old install: the full dump taken (provider admin role, `age` to an offline key), stored in
+      two places off the server, restored into a throwaway database with matching row counts, the throwaway copy
+      deleted (§4.13 step 5).
 - [ ] Rollback options of §4.14 understood; OpenShip / Vercel switched off but not deleted for the first week.
 - [ ] Weekly restore drill scheduled; monthly Cloudflare-range re-check scheduled (§8).
 
