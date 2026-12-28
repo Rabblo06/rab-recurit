@@ -16,6 +16,7 @@ import { MfaSecurityNoticeService } from './mfa-security-notice.service';
 import { OidcReauthService, SsoReauthProvider } from './oidc-reauth.service';
 import { SecurityVersionService } from './security-version.service';
 import { OptionalPasswordProof, StepUpReauthService } from './step-up-reauth.service';
+import { cancelOpenEmailChangesTx } from './email-change-security-reset';
 
 export interface MfaStatus {
   enabled: boolean;
@@ -43,6 +44,8 @@ export interface AdminMfaResetInput extends OptionalPasswordProof {
 }
 
 const REASON_MIN = 3;
+/** Thrown inside the enrolment transaction on a refused code, so the H148 cancel that ran first rolls back with it. */
+class EnrolmentRefused extends Error {}
 const REASON_MAX = 500;
 
 /**
@@ -132,14 +135,26 @@ export class MfaManagementService {
   async confirmEnrolment(ctx: AuthContext, code: string): Promise<{ recoveryCodes: string[] }> {
     this.refuseInspection(ctx);
     await this.factors.admitAttempt(ctx.userId);
-    const outcome = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
-      const enrolled = await this.factors.confirmEnrolment(manager, ctx.userId, code);
-      if (!enrolled) return null;
-      await this.audit.record(manager, ctx, AuditAction.MFA_ENABLED, { targetUserId: ctx.userId, metadata: { during: 'settings', recoveryCodes: enrolled.length, applicationTarget: ctx.applicationTarget ?? null } });
-      await this.endOtherSessions(manager, ctx, 'mfa_enabled');
-      const notice = await this.notices.enqueue(manager, ctx.organisationId!, ctx.userId, 'enabled');
-      return { enrolled, notice };
-    });
+    const outcome = await this.tenantContext
+      .runInTenantContext(ctx, async (manager) => {
+        // Owner H148 (a), 28 Dec 09:00 (#557 delta review L1): the approved §127 cancel, FIRST (the request row before the
+        // user row mfa_enable_totp writes, the order confirm() uses). A refused code throws, so the cancel rolls back:
+        // only a successful enrolment cancels the open email change.
+        const emailChangeCancelled = await cancelOpenEmailChangesTx(manager, ctx.userId);
+        const enrolled = await this.factors.confirmEnrolment(manager, ctx.userId, code);
+        if (!enrolled) throw new EnrolmentRefused();
+        await this.audit.record(manager, ctx, AuditAction.MFA_ENABLED, {
+          targetUserId: ctx.userId,
+          metadata: { during: 'settings', recoveryCodes: enrolled.length, applicationTarget: ctx.applicationTarget ?? null, emailChangeCancelled },
+        });
+        await this.endOtherSessions(manager, ctx, 'mfa_enabled');
+        const notice = await this.notices.enqueue(manager, ctx.organisationId!, ctx.userId, 'enabled');
+        return { enrolled, notice };
+      })
+      .catch((error: unknown) => {
+        if (error instanceof EnrolmentRefused) return null;
+        throw error;
+      });
     if (!outcome) {
       await this.recordFailure(ctx, 'enrolment_code');
       // 400, not 401: the caller IS signed in; a wrong code is a validation failure, never an expired session (a 401
@@ -179,8 +194,11 @@ export class MfaManagementService {
     const { method } = await this.stepUp.assertIdentityProof(ctx, proof, { requireFactor: true, allowRecoveryCode: true });
     if (method === null) throw new ConflictException({ code: 'MFA_NOT_ENABLED', message: 'Two-factor authentication is already off.' });
     const notice = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
+      // Owner H148 (a), 28 Dec 09:00 (#557 delta review L1): the approved §127 cancel, FIRST (the request row before the
+      // user row mfa_disable writes, the order confirm() uses). "Already off" throws below and rolls it back.
+      const emailChangeCancelled = await cancelOpenEmailChangesTx(manager, ctx.userId);
       if (!(await this.factors.disable(manager, ctx.userId))) throw new ConflictException({ code: 'MFA_NOT_ENABLED', message: 'Two-factor authentication is already off.' });
-      await this.audit.record(manager, ctx, AuditAction.MFA_DISABLED, { targetUserId: ctx.userId, metadata: { provedWith: method } });
+      await this.audit.record(manager, ctx, AuditAction.MFA_DISABLED, { targetUserId: ctx.userId, metadata: { provedWith: method, emailChangeCancelled } });
       await this.endOtherSessions(manager, ctx, 'mfa_disabled');
       return this.notices.enqueue(manager, ctx.organisationId!, ctx.userId, 'disabled');
     });

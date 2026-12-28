@@ -55,6 +55,32 @@ describe('H124 A1: cancel the open own-email change on a password / session rese
     expect(method.slice(audit, method.indexOf('\n', audit))).toContain('emailChangeCancelled');
   });
 
+  // Owner H148 (a), 28 Dec 09:00 (#557 delta review L1): the same approved statement at three more security reactions
+  // (four methods: enrolment happens in Settings and at sign-in). Each cancels FIRST, before its own row writes (the
+  // order confirm() uses); an enrolment refused for a wrong code throws inside the transaction, so the cancel rolls back.
+  it.each([
+    ['ProfileService.revokeAllOtherSessions (sign out all other devices)', '../../../../modules/identity/services/profile.service.ts', 'async revokeAllOtherSessions(', 'AuditAction.SESSION_REVOKED', 'revokeAllForUserExcept(manager', null],
+    ['MfaManagementService.confirmEnrolment (two-factor on, Settings)', './mfa-management.service.ts', 'async confirmEnrolment(', 'AuditAction.MFA_ENABLED', 'factors.confirmEnrolment(manager', 'throw new EnrolmentRefused()'],
+    ['MfaLoginService.confirmEnrolment (two-factor on, at sign-in)', './mfa-login.service.ts', 'async confirmEnrolment(', 'AuditAction.MFA_ENABLED', 'factors.confirmEnrolment(manager', 'throw new EnrolmentRefused()'],
+    ['MfaManagementService.disable (two-factor off)', './mfa-management.service.ts', 'async disable(', 'AuditAction.MFA_DISABLED', 'factors.disable(manager', null],
+  ])('H148: %s cancels with its own manager FIRST and audits emailChangeCancelled', (_name, file, signature, action, firstWrite, refusal) => {
+    const method = body(src(file), signature);
+    const cancel = method.indexOf('cancelOpenEmailChangesTx(manager');
+    const write = method.indexOf(firstWrite);
+    const audit = method.indexOf(action);
+    expect(cancel).toBeGreaterThan(-1);
+    expect(method.indexOf('cancelOpenEmailChangesTx(manager', cancel + 1)).toBe(-1); // exactly once
+    expect(write).toBeGreaterThan(cancel);
+    expect(audit).toBeGreaterThan(write);
+    expect(method.slice(audit, method.indexOf('});', audit))).toContain('emailChangeCancelled');
+    if (refusal) {
+      // A refused code never returns null from the transaction (that would commit the cancel): it throws.
+      expect(method.indexOf(refusal)).toBeGreaterThan(write);
+      expect(method.slice(write, audit)).not.toMatch(/if \(!enrolled\) return null/);
+      expect(method).toMatch(/instanceof EnrolmentRefused\) return null/);
+    }
+  });
+
   // #557 delta review I4: the protected-table gate tracks writes per FILE; these pins make a second statement in the file,
   // or a new caller, a reviewed change.
   const SERVER_SRC = join(__dirname, '../../../..');
@@ -71,7 +97,7 @@ describe('H124 A1: cancel the open own-email change on a password / session rese
     expect(text).toContain(APPROVED_SQL);
   });
 
-  it('only the four approved writers import cancelOpenEmailChangesTx', () => {
+  it('only the approved writers import cancelOpenEmailChangesTx (H124 A1 and H148 (a))', () => {
     const importers = walk(SERVER_SRC)
       .filter((f) => !f.endsWith('email-change-security-reset.ts') && /cancelOpenEmailChangesTx/.test(readFileSync(f, 'utf8')))
       .map((f) => relative(SERVER_SRC, f).split(sep).join('/'))
@@ -79,6 +105,8 @@ describe('H124 A1: cancel the open own-email change on a password / session rese
     expect(importers).toEqual([
       'engine/core-modules/auth/services/account-lifecycle.service.ts',
       'engine/core-modules/auth/services/auth.service.ts',
+      'engine/core-modules/auth/services/mfa-login.service.ts',
+      'engine/core-modules/auth/services/mfa-management.service.ts',
       'modules/identity/services/profile.service.ts',
     ]);
   });

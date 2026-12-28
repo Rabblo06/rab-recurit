@@ -316,10 +316,13 @@ export class ProfileService implements OnModuleInit {
     this.assertNotInspecting(ctx);
     if (!ctx.sessionId) throw new ForbiddenException('No current session to preserve.');
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
+      // Owner H148 (a), 28 Dec 09:00 (#557 delta review L1): the approved §127 cancel, FIRST (the request row before the
+      // session rows, the order confirm() uses), so the session this ends cannot still complete its open email change.
+      const emailChangeCancelled = await cancelOpenEmailChangesTx(manager, ctx.userId);
       // Counted with the SAME live predicate the list uses, so "signed out of N devices" matches what the person could see.
       const revokedCount = await this.liveSessionsQuery(manager, ctx.userId).andWhere('us.id <> :current', { current: ctx.sessionId }).getCount();
       await this.refreshTokenService.revokeAllForUserExcept(manager, ctx.userId, ctx.sessionId!, 'revoked_by_user');
-      await this.auditService.record(manager, ctx, AuditAction.SESSION_REVOKED, { metadata: { bulk: 'all_other_sessions', revokedCount } });
+      await this.auditService.record(manager, ctx, AuditAction.SESSION_REVOKED, { metadata: { bulk: 'all_other_sessions', revokedCount, emailChangeCancelled } });
       return { revokedCount };
     });
   }

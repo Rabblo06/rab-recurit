@@ -578,7 +578,7 @@ describeIfDb('H103: change your own email, like Twenty (integration)', () => {
     return jest.spyOn(secondFactor, 'requirementFor').mockImplementation(async (subject) => (subject.userId === userId ? 'enroll' : real(subject)));
   };
 
-  it('ABUSE (owner H123): "Require two-factor" on and not enrolled: request, resend AND confirm are refused (403 STEP_UP_MFA_ENROLMENT_REQUIRED); nothing changes; once enrolled the open link works', async () => {
+  it('ABUSE (owner H123): "Require two-factor" on and not enrolled: request, resend AND confirm are refused (403 STEP_UP_MFA_ENROLMENT_REQUIRED); nothing changes; with the switch off again the open link works', async () => {
     const { managers } = await seededOrg('own20');
     const me = managers[0]!;
     const token = await webToken(me);
@@ -630,7 +630,7 @@ describeIfDb('H103: change your own email, like Twenty (integration)', () => {
       spy.mockRestore();
     }
 
-    // Enrolled (or the switch off): the same open link now completes.
+    // The switch off again: the same open link now completes. (Enrolling instead cancels it: owner H148 (a), below.)
     expect((await confirm(link)).status).toBe(200);
     expect((await userRow(me.userId)).email).toBe(target);
     // And a used link stays a plain 400 even while enrolment would be required.
@@ -747,5 +747,81 @@ describeIfDb('H103: change your own email, like Twenty (integration)', () => {
     expect(await openRequests(a.userId)).toHaveLength(0);
     expect(await openRequests(b.userId)).toHaveLength(1);
     expect((await userRow(b.userId)).email).toBe(bEmail);
+  });
+
+  // ------------- owner H148 (a), 28 Dec 09:00 (#557 delta review L1): the same §127 cancel at three more security reactions
+
+  it('owner H148 (a): "sign out all other devices" (DELETE /profile/sessions, the web button) cancels the open change; the caller stays signed in', async () => {
+    const { managers } = await seededOrg('own26');
+    const me = managers[0]!;
+    const other = await webToken(me); // the session this ends (e.g. a stolen one)
+    const token = await webToken(me);
+    const link = await openChange(me, other);
+    const before = await userRow(me.userId);
+    expect((await http().delete('/rest/v1/profile/sessions').set(bearer(token))).status).toBeLessThan(300);
+    expect((await profile(token)).status).toBe(200);
+    await expectCancelledBySecurityReset(me, link, before.email, AuditAction.SESSION_REVOKED);
+    expect((await latestAudit(me.userId, AuditAction.SESSION_REVOKED))!.metadata).toMatchObject({ bulk: 'all_other_sessions' });
+  });
+
+  it('owner H148 (a): turning two-factor on in Settings cancels the open change; a refused code cancels nothing (the cancel rolls back)', async () => {
+    const { managers } = await seededOrg('own27');
+    const me = managers[0]!;
+    const token = await webToken(me);
+    const link = await openChange(me, token);
+    const before = await userRow(me.userId);
+    const started = await http().post('/rest/v1/auth/mfa/enrolment').set(bearer(token)).send({ currentPassword: me.password });
+    expect(started.status).toBe(200);
+    const secret = secretFromOtpauth(started.body.otpauthUri);
+
+    const wrong = await http().post('/rest/v1/auth/mfa/enrolment/confirm').set(bearer(token)).send({ code: codeAt(secret, 0) === '000000' ? '111111' : '000000' });
+    expect(wrong.status).toBe(400);
+    expect(wrong.body.code).toBe('MFA_CODE_INVALID');
+    expect(await openRequests(me.userId)).toHaveLength(1);
+
+    expect((await http().post('/rest/v1/auth/mfa/enrolment/confirm').set(bearer(token)).send({ code: codeAt(secret, -1) })).status).toBe(200);
+    await expectCancelledBySecurityReset(me, link, before.email, AuditAction.MFA_ENABLED);
+  });
+
+  it('owner H148 (a): enrolling at sign-in (the enrolment challenge) cancels the open change; a refused code cancels nothing', async () => {
+    const { managers } = await seededOrg('own28');
+    const me = managers[0]!;
+    const link = await openChange(me, await webToken(me));
+    const before = await userRow(me.userId);
+    const spy = requireEnrolmentFor(me.userId);
+    try {
+      const challenged = await http().post('/rest/v1/auth/login').set('Origin', ORIGIN).send({ email: me.email, password: me.password });
+      expect(challenged.status).toBe(409);
+      const challengeToken = challenged.body.challengeToken as string;
+      const started = await http().post('/rest/v1/auth/mfa/challenge/enrolment').set('Origin', ORIGIN).send({ challengeToken });
+      expect(started.status).toBe(200);
+      const secret = secretFromOtpauth(started.body.otpauthUri);
+
+      const wrong = await http()
+        .post('/rest/v1/auth/mfa/challenge/enrolment/confirm')
+        .set('Origin', ORIGIN)
+        .send({ challengeToken, code: codeAt(secret, 0) === '000000' ? '111111' : '000000' });
+      expect(wrong.status).toBe(401);
+      expect(await openRequests(me.userId)).toHaveLength(1);
+
+      const enrolled = await http().post('/rest/v1/auth/mfa/challenge/enrolment/confirm').set('Origin', ORIGIN).send({ challengeToken, code: codeAt(secret, -1) });
+      expect(enrolled.status).toBe(200);
+    } finally {
+      spy.mockRestore();
+    }
+    await expectCancelledBySecurityReset(me, link, before.email, AuditAction.MFA_ENABLED);
+    expect((await latestAudit(me.userId, AuditAction.MFA_ENABLED))!.metadata).toMatchObject({ during: 'sign_in' });
+  });
+
+  it('owner H148 (a): turning two-factor off cancels the open change', async () => {
+    const { managers } = await seededOrg('own29');
+    const me = managers[0]!;
+    const { token, secret } = await enrolledSession(me);
+    await earlyInStep(10);
+    expect((await changeEmail(token, { newEmail: freshEmail('own29-new'), code: codeAt(secret, 0) })).status).toBe(202);
+    const link = await knownToken(me.userId);
+    const before = await userRow(me.userId);
+    expect((await http().post('/rest/v1/auth/mfa/disable').set(bearer(token)).send({ currentPassword: me.password, code: codeAt(secret, 1) })).status).toBe(204);
+    await expectCancelledBySecurityReset(me, link, before.email, AuditAction.MFA_DISABLED);
   });
 });
