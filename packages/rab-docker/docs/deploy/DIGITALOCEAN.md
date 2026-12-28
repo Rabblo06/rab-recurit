@@ -652,16 +652,26 @@ a stop: do not wipe.
    droplet, in the repository, a ticket or a chat. The offline key's private half stays in your password manager.
    **To decide (retention):** if the old database holds real attendance or payroll rows, keep the dump 6 years, like the
    monthly dump; if it holds only test data, you choose.
-3. **Restore it into a throwaway database** (a local PostgreSQL of the same major, or a throwaway DigitalOcean cluster;
-   never production, never rab-devdb). This check proves the data is complete and readable, so it skips owners and
-   grants; a full-fidelity restore (ownership kept) is §5.2's method, needed only if you ever bring the old data back:
+3. **Restore it into a throwaway database** (a separate, disposable PostgreSQL of the old server's major version: a local
+   container or a throwaway DigitalOcean cluster; never the old install, never the new one, never rab-devdb). The same
+   order as `packages/rab-docs/developers/deployment.mdx` "Before wiping an old install": the roles first, because the
+   database's policies and owners name Crewflow's roles (without them the restore fails with
+   `role "crewflow_owner" does not exist`, from `CREATE POLICY … TO crewflow_owner`; `--no-privileges` does not skip
+   that), then an empty database, then the restore:
 
    ```bash
    sha256sum --check crewflow-old-YYYYMMDD.sha256
-   createdb -T template0 crewflow_restore_check
-   age -d -i <offline-key-file> crewflow-old-YYYYMMDD.dump.age \
-     | pg_restore --exit-on-error --single-transaction --no-owner --no-privileges -d crewflow_restore_check
+   age -d -i <offline-key-file> crewflow-old-YYYYMMDD.roles.sql.age | psql -U postgres -d postgres -v ON_ERROR_STOP=0
+   #   one harmless error is expected: role "postgres" already exists
+   # Only if the provider refused the roles dump: create the role names as NOLOGIN instead (no passwords, no rights):
+   #   for r in rab_owner rab_app rab_secure_owner crewflow crewflow_app crewflow_worker crewflow_owner <provider-admin-role>; do
+   #     psql -U postgres -d postgres -c "CREATE ROLE $r NOLOGIN"; done
+   createdb -U postgres -T template0 crewflow_restore_check
+   age -d -i <offline-key-file> crewflow-old-YYYYMMDD.dump.age | pg_restore -U postgres -d crewflow_restore_check --exit-on-error
    ```
+
+   `pg_restore` must exit 0. If it stops on `role "<name>" does not exist`, create that name as NOLOGIN, drop
+   `crewflow_restore_check` and run the last two commands again.
 
 4. **Check the copy:** `pg_restore` exited 0, and the tables you care about have the same row counts as the old database
    (count both sides, read-only: `core.organisation`, `core."user"`, each workspace's `attendance` and `payroll_record`).
@@ -1016,8 +1026,9 @@ Tick every line; any "no" is a stop. Nothing here is done by an agent.
 **Cutover (§4.13)**
 - [ ] Fresh install (H140): production runs on a new, empty database built only by the migrations, and the first start
       never logged "fresh install required".
-- [ ] Before any wipe of the old install: the full dump taken (provider admin role, `age` to an offline key), stored in
-      two places off the server, restored into a throwaway database with matching row counts, the throwaway copy
+- [ ] Before any wipe of the old install: the full dump and the roles dump taken (provider admin role, `age` to an
+      offline key), stored in two places off the server; on a throwaway database the roles applied first (or the role
+      names created NOLOGIN), then `pg_restore --exit-on-error` exiting 0 with matching row counts; the throwaway copy
       deleted (§4.13 step 5).
 - [ ] Rollback options of §4.14 understood; OpenShip / Vercel switched off but not deleted for the first week.
 - [ ] Weekly restore drill scheduled; monthly Cloudflare-range re-check scheduled (§8).
