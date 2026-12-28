@@ -50,6 +50,36 @@ final class APIErrorMappingTests: XCTestCase {
                        .rateLimited(retryAfterSeconds: 60, message: "Too many requests. Please try again in 1 minute."))
     }
 
+    /// Parity with Flutter #576: a 503 carries its readable `Retry-After`
+    /// (at least 1 s); nothing else does, and the 429 path is unchanged.
+    func testA503CarriesItsRetryAfterAndNothingElseDoes() {
+        XCTAssertEqual(APIError.from(status: 503, payload: payload("x", code: "RATE_LIMIT_UNAVAILABLE"), retryAfter: "5"),
+                       .server(status: 503, retryAfterSeconds: 5))
+        XCTAssertEqual(APIError.from(status: 503, payload: payload("x"), retryAfter: "-3"), .server(status: 503, retryAfterSeconds: 1))
+        XCTAssertEqual(APIError.from(status: 503, payload: payload("x"), retryAfter: "0"), .server(status: 503, retryAfterSeconds: 1))
+        for header in [nil, "", "soon", "1.5"] as [String?] {
+            XCTAssertEqual(APIError.from(status: 503, payload: payload("x"), retryAfter: header), .server(status: 503), "unreadable: \(String(describing: header))")
+        }
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "GMT")
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        XCTAssertEqual(APIError.from(status: 503, payload: payload("x"), retryAfter: formatter.string(from: now.addingTimeInterval(90)), now: now),
+                       .server(status: 503, retryAfterSeconds: 90))
+        XCTAssertEqual(APIError.from(status: 503, payload: payload("x"), retryAfter: formatter.string(from: now.addingTimeInterval(-60)), now: now),
+                       .server(status: 503, retryAfterSeconds: 1), "a past date counts as 1 s")
+        XCTAssertEqual(APIError.from(status: 500, payload: payload("x"), retryAfter: "90"), .server(status: 500))
+        XCTAssertEqual(APIError.from(status: 502, payload: payload("x"), retryAfter: "90"), .server(status: 502))
+        let unavailable = APIError.from(status: 503, payload: payload("x"), retryAfter: "5")
+        XCTAssertEqual(unavailable.statusCode, 503)
+        XCTAssertTrue(unavailable.isTransient)
+        XCTAssertFalse(unavailable.endsSession, "a 503 never signs anyone out")
+        XCTAssertEqual(unavailable.userMessage, APIMessages.serverError)
+        XCTAssertEqual(APIError.from(status: 429, payload: payload("x"), retryAfter: "90"),
+                       .rateLimited(retryAfterSeconds: 90, message: "Too many requests. Please try again in 2 minutes."))
+    }
+
     func testServerErrorsNeverShowServerText() {
         let error = APIError.from(status: 500, payload: payload("relation \"core.user\" does not exist"))
         XCTAssertEqual(error, .server(status: 500))

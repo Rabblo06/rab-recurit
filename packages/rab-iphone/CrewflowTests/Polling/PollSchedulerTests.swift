@@ -203,6 +203,90 @@ final class PollSchedulerTests: XCTestCase {
         XCTAssertEqual(poll.lastDelay, 30, "the first success resets the backoff")
     }
 
+    // MARK: 503 Retry-After (parity with Flutter #576)
+
+    /// Starts a scheduler (interval 30 s, jitter factor from `random`) whose
+    /// first timer run fails with `failure`; returns once it re-armed.
+    private func failOnce(
+        _ failure: Error,
+        random: Double = 0
+    ) async -> (poll: PollScheduler, probe: PollProbe, clock: VirtualClock) {
+        let clock = VirtualClock()
+        let probe = PollProbe()
+        probe.failure = failure
+        let poll = makeScheduler(clock: clock, random: random)
+        await poll.start(foreground: true) { try await probe.run($0) }
+        await waitUntil { clock.pending == 1 }
+        clock.advance(poll.lastDelay ?? 0)
+        await waitUntil { probe.triggers.count == 1 }
+        await waitUntil { poll.failures == 1 && clock.pending == 1 }
+        return (poll, probe, clock)
+    }
+
+    func testA503RetryAfterAboveTheBackoffIsHonouredThenClearedBySuccess() async {
+        let (poll, probe, clock) = await failOnce(APIError.server(status: 503, retryAfterSeconds: 90))
+        XCTAssertEqual(poll.lastDelay ?? 0, 90, accuracy: 0.001, "the server's 90 s, not the 48 s jittered backoff")
+        XCTAssertEqual(poll.failures, 1, "still a counted failure")
+        XCTAssertEqual(poll.unavailableFloor, 90)
+
+        probe.failure = nil
+        clock.advance(poll.lastDelay ?? 0)
+        await waitUntil { probe.triggers.count == 2 }
+        await waitUntil { poll.failures == 0 && clock.pending == 1 }
+        XCTAssertNil(poll.unavailableFloor, "a success clears it")
+        XCTAssertEqual(poll.lastDelay ?? 0, 24, accuracy: 0.001, "back to the interval (−20 % jitter at random 0)")
+    }
+
+    func testA503RetryAfterAboveTheBackoffIsJitteredOnlyLater() async {
+        let (poll, _, _) = await failOnce(APIError.server(status: 503, retryAfterSeconds: 90), random: 0.999_999)
+        XCTAssertGreaterThanOrEqual(poll.lastDelay ?? 0, 90)
+        XCTAssertLessThanOrEqual(poll.lastDelay ?? 0, 90 * 1.2 + 0.001)
+    }
+
+    func testAShort503RetryAfterNeverSpeedsPollingUp() async {
+        let (poll, _, _) = await failOnce(APIError.server(status: 503, retryAfterSeconds: 5))
+        XCTAssertEqual(poll.lastDelay ?? 0, 48, accuracy: 0.001, "the ordinary jittered backoff (60 s −20 %)")
+    }
+
+    func testTheJitteredBackoffNeverLandsUnderA503RetryAfter() async {
+        let (poll, _, _) = await failOnce(APIError.server(status: 503, retryAfterSeconds: 55))
+        XCTAssertEqual(poll.lastDelay ?? 0, 55, accuracy: 0.001, "48 s jittered backoff, raised to the server's 55 s")
+    }
+
+    func testAHuge503RetryAfterIsCappedAtMaxBackoff() async {
+        let (poll, _, _) = await failOnce(APIError.server(status: 503, retryAfterSeconds: 3 * 24 * 3600))
+        XCTAssertEqual(poll.unavailableFloor, 300)
+        XCTAssertEqual(poll.lastDelay ?? 0, 300, accuracy: 0.001, "at most 5 minutes, today's backoff ceiling")
+    }
+
+    func testA503WithoutRetryAfterOrA500KeepsTheOrdinaryBackoff() async {
+        let (plain, _, _) = await failOnce(APIError.server(status: 503))
+        XCTAssertNil(plain.unavailableFloor)
+        XCTAssertEqual(plain.lastDelay ?? 0, 48, accuracy: 0.001)
+        let (other, _, _) = await failOnce(APIError.server(status: 500, retryAfterSeconds: 90))
+        XCTAssertNil(other.unavailableFloor, "only a 503's Retry-After is read")
+        XCTAssertEqual(other.lastDelay ?? 0, 48, accuracy: 0.001)
+    }
+
+    func testALaterFailureDropsTheOldWaitAndA429UsesItsOwn() async {
+        let (poll, probe, clock) = await failOnce(APIError.server(status: 503, retryAfterSeconds: 200))
+        XCTAssertEqual(poll.lastDelay ?? 0, 200, accuracy: 0.001)
+
+        probe.failure = APIError.server(status: 503)
+        clock.advance(poll.lastDelay ?? 0)
+        await waitUntil { probe.triggers.count == 2 }
+        await waitUntil { poll.failures == 2 && clock.pending == 1 }
+        XCTAssertNil(poll.unavailableFloor)
+        XCTAssertEqual(poll.lastDelay ?? 0, 96, accuracy: 0.001, "the ordinary backoff (120 s −20 %)")
+
+        probe.failure = APIError.rateLimited(retryAfterSeconds: 40, message: "x")
+        clock.advance(poll.lastDelay ?? 0)
+        await waitUntil { probe.triggers.count == 3 }
+        await waitUntil { poll.retryAfter == 40 && clock.pending == 1 }
+        XCTAssertNil(poll.unavailableFloor)
+        XCTAssertEqual(poll.lastDelay ?? 0, 40, accuracy: 0.001, "the 429's own Retry-After")
+    }
+
     // MARK: Session change
 
     func testIdentityChangeStopsForGood() async {

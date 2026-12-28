@@ -37,6 +37,17 @@ enum PollFailure {
         return nil
     }
 
+    /// 503 with a readable `Retry-After` (parsed by `APIError.from`): the
+    /// server's value, never shorter than one second. A floor under the
+    /// ordinary backoff, never a reason to poll sooner (parity with Flutter
+    /// #576). Any other status, or a 503 without the header: nil.
+    static func unavailableFloor(_ error: Error) -> TimeInterval? {
+        if case .server(status: 503, retryAfterSeconds: let seconds?) = error as? APIError {
+            return TimeInterval(max(seconds, 1))
+        }
+        return nil
+    }
+
     /// The identity the poll was started under is gone: stop for good.
     static func endsPolling(_ error: Error) -> Bool {
         (error as? APIError) == .sessionChanged
@@ -173,7 +184,9 @@ final class PollTimerHandle: @unchecked Sendable {
 /// - HTTP 429: waits the server's `Retry-After` plus up to +`jitter`, never
 ///   less;
 /// - any other failure: exponential backoff (×2 per consecutive failure,
-///   capped at `maxBackoff`), jittered, reset by the first success;
+///   capped at `maxBackoff`), jittered, reset by the first success. A 503
+///   with a readable `Retry-After` is such a failure too, but the next run is
+///   never earlier than the server's value (capped at `maxBackoff`);
 /// - `identity` (the `APIClient` session generation): when it changes
 ///   (logout / account switch / forced expiry) the scheduler stops for good
 ///   and never runs the task under the new identity. An
@@ -196,6 +209,9 @@ final class PollScheduler: ObservableObject {
     private(set) var failures = 0
     /// The server's last 429 wait, until the next success.
     private(set) var retryAfter: TimeInterval?
+    /// The last 503's `Retry-After` (capped at `maxBackoff`): a floor under
+    /// the backoff until the next success or the next failure without it.
+    private(set) var unavailableFloor: TimeInterval?
     /// The delay the last armed timer used (tests and diagnostics).
     private(set) var lastDelay: TimeInterval?
     private(set) var isStarted = false
@@ -336,6 +352,7 @@ final class PollScheduler: ObservableObject {
                 guard !self.isStopped else { return }
                 self.failures = 0
                 self.retryAfter = nil
+                self.unavailableFloor = nil
                 self.onSuccess?()
             } catch {
                 guard !self.isStopped else { return }
@@ -358,9 +375,11 @@ final class PollScheduler: ObservableObject {
         if PollFailure.isCancellation(error) { return }
         if let wait = PollFailure.retryAfter(error) {
             retryAfter = wait
+            unavailableFloor = nil
         } else {
             retryAfter = nil
             failures += 1
+            unavailableFloor = PollFailure.unavailableFloor(error).map { min($0, maxBackoff) }
         }
         onError?(error)
     }
@@ -378,7 +397,15 @@ final class PollScheduler: ObservableObject {
             let factor = pow(2.0, Double(min(failures, 20)))
             base = max(min(interval * factor, maxBackoff), interval)
         }
-        return base + base * (random() * 2 - 1) * jitter
+        // A 503's Retry-After above the backoff: that wait, jittered only
+        // later (as a 429's). At or below it: the jittered backoff, but never
+        // under the server's value. It never makes polling sooner.
+        if let floor = unavailableFloor, floor > base {
+            return floor + floor * random() * jitter
+        }
+        let delay = base + base * (random() * 2 - 1) * jitter
+        if let floor = unavailableFloor { return max(delay, floor) }
+        return delay
     }
 
     private func schedule() {

@@ -16309,3 +16309,25 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **Client effect (no client change needed; old installed apps get the window at once):** Android's sent-request detail lists "Other responses" from the `/offers` list, so a request older than 90 days opened from History shows its seats (from `/shifts/sent/:id` and the roster) but not the other recipients' responses. Display only; follow-up in the client PRs.
 - **SQL (exactly §98 A, verbatim):** A1 `/shifts/sent` list: `AND s.starts_at >= now() - make_interval(days => 90)` appended to the `rows` WHERE; A2 `/shifts` (TypeORM): `"shift"."starts_at" >= now() - make_interval(days => $k)`; A3 `/offers`: `COALESCE(lower(sa.period), s.starts_at) >= now() - make_interval(days => $k)` in both statements. No migration, no policy, no grant.
 - **Tests:** new `venue-manager-list-window.integration.spec.ts` (real runtime login, tenant context, RLS, HTTP): the ±1 minute boundary and a shift 2 years ahead on all three lists; `/shifts/sent` tab counts equal the windowed rows per view; the caller's own 200-day-old request by id is 200; venue A's manager never sees venue B's rows in any list and gets 404 by id (B's own manager does); another organisation's request carrying the caller's user id is in no list and 404; a Manager still sees their 200-day-old shift and offer; explicit dates win but stay venue-scoped; a lone `from` keeps the window; unknown parameters are 400; the cursor walk neither repeats nor skips; zero rows with no tenant context; the TypeORM `/shifts` statements carry the window (text logged in CI for SQL-REVIEW). `sent-shifts-one-statement.integration.spec.ts` passes `windowed` like the service.
+
+## 2026-12-28 — iPhone app polls honour a 503's Retry-After as a floor under the backoff (B1, Phase B; parity with #576, owner question: does Q3 cover iPhone? NOT approved yet, DRAFT)
+
+- **Surface:** `packages/rab-iphone/Crewflow/Core/Networking/APIError.swift` (`.server(status:retryAfterSeconds:)`, the
+  new field defaulting to nil; `APIError.from` fills it for a 503 only, through `RetryAfter.unavailableSeconds`) and
+  `Core/Polling/PollScheduler.swift` (`PollFailure.unavailableFloor`, `unavailableFloor`, `nextDelay`). No server,
+  limit, timeout or session change.
+- **Rule (the same as the staff app's #576):** a poll that fails with 503 and a readable `Retry-After` is still an
+  ordinary failure (same ×2 backoff, same failure count), but the next run is never earlier than the server's value;
+  above the backoff it is jittered only later (as a 429's wait). Any other status, or a 503 without a readable header,
+  keeps the current backoff exactly. 429 handling is unchanged. A 503 still never signs anyone out (`endsSession` false;
+  a 503 refresh keeps the tokens).
+- **The header is untrusted input:** 0, negative or a past date → 1 s; unreadable (`soon`, `1.5`, empty) → ignored;
+  capped at the scheduler's existing `maxBackoff` (5 min).
+- **Actor → action → consequence considered:** *`Retry-After: 999999999` on a 503* → at most 5 min, then a poll; *a
+  short value* → the ordinary backoff (never faster polling); *garbage* → ignored.
+- **Tests (written, NOT run locally — no macOS here; ci-iphone on the draft PR is the test):**
+  `NetworkingTests.testA503CarriesItsRetryAfterAndNothingElseDoes` (5 → 5; −3/0/past → 1; nil/empty/`soon`/`1.5` → none;
+  HTTP date → 90; 500/502 → none; still transient, never a sign-out, generic message; 429 unchanged) and 7
+  `PollSchedulerTests` cases (90 s honoured then cleared by success; jitter only later; 5 s never speeds polling; the
+  jittered backoff never lands under 55 s; 3 days capped at 300 s; no header and a 500 keep the backoff; a later failure
+  drops the old wait and a 429 uses its own).

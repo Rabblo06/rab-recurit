@@ -86,8 +86,10 @@ public enum APIError: Error, Equatable, Sendable {
     case validation(status: Int, ServerErrorPayload)
     /// 429 — `message` is client-authored from `Retry-After`.
     case rateLimited(retryAfterSeconds: Int, message: String)
-    /// 5xx — server text is never shown.
-    case server(status: Int)
+    /// 5xx — server text is never shown. `retryAfterSeconds`: a 503's
+    /// readable `Retry-After` (at least 1 s), nil otherwise. A poll waits at
+    /// least that long (a floor under its backoff, parity with Flutter #576).
+    case server(status: Int, retryAfterSeconds: Int? = nil)
     /// Any other 3xx/4xx status.
     case http(status: Int, ServerErrorPayload)
     /// No connectivity, DNS, TLS or socket failure.
@@ -129,7 +131,7 @@ public enum APIError: Error, Equatable, Sendable {
         case .conflict: return 409
         case .validation(let status, _): return status
         case .rateLimited: return 429
-        case .server(let status): return status
+        case .server(let status, _): return status
         case .http(let status, _): return status
         case .timeout: return 408
         case .offline, .decoding, .cancelled, .invalidRequest: return 0
@@ -159,7 +161,7 @@ public enum APIError: Error, Equatable, Sendable {
     public var isTransient: Bool {
         switch self {
         case .offline, .timeout: return true
-        case .server(let status): return status == 502 || status == 503 || status == 504
+        case .server(let status, _): return status == 502 || status == 503 || status == 504
         case .http(let status, _): return status == 408
         default: return false
         }
@@ -252,6 +254,7 @@ public enum APIError: Error, Equatable, Sendable {
         case 429:
             let seconds = RetryAfter.seconds(from: retryAfter, now: now)
             return .rateLimited(retryAfterSeconds: seconds, message: RetryAfter.message(seconds: seconds))
+        case 503: return .server(status: 503, retryAfterSeconds: RetryAfter.unavailableSeconds(from: retryAfter, now: now))
         case 500...: return .server(status: status)
         default: return .http(status: status, payload)
         }
@@ -291,6 +294,14 @@ enum RetryAfter {
             return max(0, Int((date.timeIntervalSince(now)).rounded(.up)))
         }
         return nil
+    }
+
+    /// A 503's `Retry-After`: delta-seconds or an HTTP date, at least 1 s (0,
+    /// negative or a past date count as 1 s); nil when absent or unreadable
+    /// (no default: a poll then keeps its ordinary backoff). Untrusted input:
+    /// `PollScheduler` caps it at its `maxBackoff`.
+    static func unavailableSeconds(from header: String?, now: Date) -> Int? {
+        parse(header, now: now).map { max($0, 1) }
     }
 
     /// Same wording as Flutter's ApiClient 429 branch.
