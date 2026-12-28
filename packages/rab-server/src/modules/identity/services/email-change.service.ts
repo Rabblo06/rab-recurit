@@ -7,6 +7,7 @@ import { AuditAction, AuditService } from '../../../engine/core-modules/audit/au
 import { LoginSecondFactorPolicyService } from '../../../engine/core-modules/auth/services/login-second-factor-policy.service';
 import { SecurityVersionService } from '../../../engine/core-modules/auth/services/security-version.service';
 import { RefreshTokenService } from '../../../engine/core-modules/auth/token/services/refresh-token.service';
+import { OrganisationTwoFactorRequirementStore } from '../../../engine/core-modules/auth/two-factor/two-factor-stores';
 import { EmailOutboxService } from '../../../engine/core-modules/email/email-outbox.service';
 import { EmailQueueService } from '../../../engine/core-modules/email/email-queue.service';
 import { renderEmailChangeNoticeEmail } from '../../../engine/core-modules/email/templates';
@@ -75,6 +76,7 @@ export class EmailChangeService {
     private readonly emailOutbox: EmailOutboxService,
     private readonly emailQueue: EmailQueueService,
     private readonly secondFactor: LoginSecondFactorPolicyService,
+    private readonly organisationRequirement: OrganisationTwoFactorRequirementStore,
   ) {}
 
   async confirm(token: string): Promise<{ confirmed: true }> {
@@ -100,8 +102,13 @@ export class EmailChangeService {
         [found.requestId, tokenHash],
       );
       if (!request) throw new BadRequestException(INVALID_LINK);
-      const [user] = await manager.query<Array<{ id: string; email: string; first_name: string; status: string }>>(
-        `SELECT id, email, first_name, status FROM core."user" WHERE id = $1 FOR UPDATE`,
+      // #557 delta review I1 (owner first): the "Require two-factor" switch read again INSIDE this transaction with the
+      // share lock (H98 E's statement), between the request and the user lock, the order the factor-disable transaction
+      // uses. A switch-on (FOR NO KEY UPDATE on the same row) either waits for this commit, or is seen here and refuses.
+      // An invisible organisation throws (fail closed).
+      const switchOn = await this.organisationRequirement.readForShare(manager, found.organisationId);
+      const [user] = await manager.query<Array<{ id: string; email: string; first_name: string; status: string; totp_enabled: boolean }>>(
+        `SELECT id, email, first_name, status, totp_enabled FROM core."user" WHERE id = $1 FOR UPDATE`,
         [found.userId],
       );
       if (!user || user.status !== UserStatus.ACTIVE) {
@@ -114,7 +121,7 @@ export class EmailChangeService {
       }
       // Owner H123: thrown inside the transaction, so it rolls back with nothing written (the email, sessions and
       // request are unchanged).
-      if (enrolmentRequired) {
+      if (enrolmentRequired || (switchOn && user.totp_enabled !== true)) {
         throw new ForbiddenException({
           code: CONFIRM_ENROLMENT_REQUIRED_CODE,
           reason: CONFIRM_ENROLMENT_REQUIRED_REASON,

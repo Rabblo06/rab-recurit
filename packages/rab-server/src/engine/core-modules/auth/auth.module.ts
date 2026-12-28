@@ -139,6 +139,8 @@ import { IssuedRecoveryCodeStore, OrganisationTwoFactorRequirementStore, SqlIssu
     IssuedRecoveryCodeService,
     // UserDeletionService revokes a deleted account's live issued codes in the soft-delete transaction (TW-5 §5.4 rev 4).
     IssuedRecoveryCodeStore,
+    // #557 delta review I1: EmailChangeService.confirm reads the switch again inside its transaction (FOR SHARE).
+    OrganisationTwoFactorRequirementStore,
   ],
 })
 export class AuthModule {}
