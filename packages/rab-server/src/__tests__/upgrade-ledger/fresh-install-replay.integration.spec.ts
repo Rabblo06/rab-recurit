@@ -53,6 +53,8 @@
  *               H140 no-instance-row branch refuses before the replay decision.
  *   FR-9c (old) decision line 'refused-prior-upgrade-rows'
  *         (new) the same 'upgrade check' refusal as FR-9a, no decision line. Why: a workspace-only row is no instance row.
+ * Added (B3 review-591 L-2): FR-4, FR-5, FR-9a, FR-9c and FR-10's populated case also pin the exact user-visible line
+ * 'FreshInstallRequiredError: <owner message>' (FRESH_INSTALL_REQUIRED_MESSAGE), the H140 text the operator sees.
  * The replay decision's own refused-populated / refused-prior-upgrade-rows branches stay pinned by the unit model
  * (upgrade-fresh-install-replay.spec.ts, freshInstallFloor: null) and by FR-6 / FR-7 / FR-10 here.
  */
@@ -64,6 +66,7 @@ import { b1, EXIT, LedgerRow, loginOf, migrationsStep, urls } from './ledger-con
 import { lastStepOfVersion } from '../../engine/core-modules/upgrade/upgrade-sequence';
 import { WORKSPACE_UPGRADE_COMMANDS } from '../../engine/core-modules/upgrade/upgrade-commands/registry';
 import { Cluster, RELEASE_081 } from './ledger-fixtures';
+import { FRESH_INSTALL_REQUIRED_MESSAGE } from '../../engine/core-modules/upgrade/upgrade-version';
 
 jest.setTimeout(1_800_000);
 
@@ -88,6 +91,8 @@ describeIfB1('fresh-install replay rule on real databases (lead ruling on #353, 
   const FLOOR_REFUSED_PENDING = /fresh-install floor: refused: this database is not a proven fresh install, has [1-9][0-9]* migration\(s\) pending and no upgrade logbook row of 0\.8\.0 or later/;
   /** H140: decideUpgradeStart's refusal of a history with no instance row (nothing pending: the runner's floor passed). */
   const FLOOR_REFUSED_NO_ROW = `upgrade check (0.8.0): refused: this database has a migration history but no upgrade logbook row`;
+  /** B3 review-591 L-2: the exact user-visible refusal (the owner's H140 text), pinned wherever FreshInstallRequiredError is the outcome. */
+  const FRESH_INSTALL_REQUIRED = `FreshInstallRequiredError: ${FRESH_INSTALL_REQUIRED_MESSAGE}`;
   const logbookCheckLines = (lines: string[]) => lines.filter((l) => l.includes('upgrade check ('));
   /** D6: the deployment identity marker of `db` (null: unbound), read as the cluster superuser. */
   const marker = async (db: string) =>
@@ -230,6 +235,7 @@ describeIfB1('fresh-install replay rule on real databases (lead ruling on #353, 
     expect([a.exitCode, a.serve]).toEqual([EXIT.behind, false]);
     // H140 (see the header): refused by the floor in the logbook check, before the replay decision.
     expect(a.lines.some((l) => l.includes(FLOOR_REFUSED_NO_ROW))).toBe(true);
+    expect(a.lines.some((l) => l.includes(FRESH_INSTALL_REQUIRED))).toBe(true);
     expect(decisionLines(a.lines)).toEqual([]);
     expect(a.lines.some((l) => l.includes('FR-8 proof holds'))).toBe(false);
     expect(await marker(populated)).toBeNull();
@@ -270,6 +276,7 @@ describeIfB1('fresh-install replay rule on real databases (lead ruling on #353, 
     expect([out.exitCode, out.serve]).toEqual([EXIT.behind, false]);
     // H140 (see the header): refused by the floor in the logbook check, before the replay decision.
     expect(out.lines.some((l) => l.includes(FLOOR_REFUSED_NO_ROW))).toBe(true);
+    expect(out.lines.some((l) => l.includes(FRESH_INSTALL_REQUIRED))).toBe(true);
     expect(decisionLines(out.lines)).toEqual([]);
     expect(out.lines.some((l) => l.includes(`upgrade ${V}: every migration was applied by a migrations-only step`))).toBe(false);
     expect(await marker(db)).toBeNull();
@@ -303,6 +310,7 @@ describeIfB1('fresh-install replay rule on real databases (lead ruling on #353, 
     const refused = await cl.startProductionDeclared(populated, HOST, { CREWFLOW_DEPLOYMENT_ENVIRONMENT: 'production', CREWFLOW_DEPLOYMENT_ID: randomUUID() });
     expect([refused.outcome, refused.serve]).toEqual(['behind', false]);
     expect(refused.lines.some((l) => l.includes('FR-8 proof holds'))).toBe(false);
+    expect(refused.lines.some((l) => l.includes(FRESH_INSTALL_REQUIRED))).toBe(true);
     expect(await marker(populated)).toBeNull();
     expect(await cl.ledger(populated)).toEqual([]);
   });
@@ -335,6 +343,7 @@ describeIfB1('fresh-install replay rule on real databases (lead ruling on #353, 
     expect([out.exitCode, out.serve]).toEqual([EXIT.behind, false]);
     // H140 (see the header): refused by the locked runner's floor, before the logbook check and the replay decision.
     expect(out.lines.some((l) => FLOOR_REFUSED_PENDING.test(l))).toBe(true);
+    expect(out.lines.some((l) => l.includes(FRESH_INSTALL_REQUIRED))).toBe(true);
     expect(logbookCheckLines(out.lines)).toEqual([]);
     expect(decisionLines(out.lines)).toEqual([]);
     expect(await cl.migrationNames(db)).toEqual(before);
@@ -352,6 +361,7 @@ describeIfB1('fresh-install replay rule on real databases (lead ruling on #353, 
     expect([out.exitCode, out.serve]).toEqual([EXIT.behind, false]);
     // H140 (see the header): refused by the locked runner's floor, before the logbook check and the replay decision.
     expect(out.lines.some((l) => FLOOR_REFUSED_PENDING.test(l))).toBe(true);
+    expect(out.lines.some((l) => l.includes(FRESH_INSTALL_REQUIRED))).toBe(true);
     expect(logbookCheckLines(out.lines)).toEqual([]);
     expect(decisionLines(out.lines)).toEqual([]);
     expect({ migrations: await cl.migrationNames(db), ledger: (await cl.ledger(db)).map((r) => r.id).sort() }).toEqual(before);

@@ -49,7 +49,9 @@
  *   Baselines (new): TPL080 = an EMPTY database the REAL 0.8.0 child start installed fresh, then the deploy-order seed and
  *     its workspaces provisioned at 0.8.0 as workspace creation leaves them (Cluster.seedAt, the statements of
  *     build060Complete); EMPTY = a new empty database (a fresh install, for the cases that need migrations pending: under
- *     H140 a database with tenant data and migrations pending is refused, so pending migrations exist only there);
+ *     H140 a database with tenant data and migrations pending is refused unless an upgrade logbook row of 0.8.0 or later
+ *     exists (B3 review-591 L-1 corrected this sentence); these cases need no tenant data, and the apply-keeps-tenant-data
+ *     check on such a database is release-floor.integration.spec.ts INSTALLED-080);
  *     FORCED = an EMPTY database installed by `upgrade --force` whose last (probe) command failed (only forced 0.8.0 rows,
  *     0.8.0 not complete), then seeded like TPL080: the one H140 history where the --force mechanics still apply.
  *   LU-2b (old) from 0.7.0-complete: one 0.8.0 start applies 0.8.0 (exit 0), steps once, workspaces at the code level,
@@ -58,7 +60,9 @@
  *               count unchanged, the floor line naming 0.6.0 and 0.7.0's rows; AND on TPL080: every instance step
  *               (0.7.0's replayed ones, 0.8.0's migrations step and both organisation steps) completed exactly once, the
  *               workspaces READY at the code level, one activation row, a restart adds NO row and NO fact difference
- *               (stronger than the old META allowance). The SyncStandardObjects-on-existing-workspaces count has no H140
+ *               (stronger than the old META allowance). Note (B3 review-591 I-1): on TPL080 "READY at the code level" comes
+ *               from the seedAt fixture (it provisions the workspaces at the current template), not from the start's
+ *               workspace stepping. The SyncStandardObjects-on-existing-workspaces count has no H140
  *               path (a workspace 0.8.0 creates is built from the current template, its cursor at 0.8.0's last step);
  *               a new workspace's 27 objects / 393 fields stay pinned by standard-objects-new-workspace.integration.spec.ts.
  *   LU-10 (66) (old) from 0.7.0-complete (new) EMPTY, the failing migration = the code's last one (after the logbook
@@ -78,6 +82,9 @@
  *               instance row executed by 0.8.0" (FORCED has forced 0.8.0 rows by construction; "version started" counts
  *               unforced rows only, so the case still proves the workspace is_initial row does not count). Why: the skipped release is now refused by the floor under --force too, so it
  *               no longer separates "--force applies" from "the environment cannot force".
+ *   Added (B3 review-591 L-2): LU-2b's 0.7.0-complete refusal, LU-8's refused start and both LU-8b refusals pin the exact
+ *     user-visible line 'FreshInstallRequiredError: <owner message>' (LU-8b's --force check was a bare
+ *     'FreshInstallRequiredError'; now the whole line).
  */
 import { randomBytes } from 'node:crypto';
 
@@ -88,6 +95,7 @@ import { codeMigrationNames } from '../../database/typeorm/scripts/migrate/owner
 import { codeWorkspaceStructureLevel } from '../../engine/core-modules/upgrade/workspace-structure-level';
 import { apiBootGateRefusal, b1, EXIT, LedgerRow, loginOf, migrationsStep, Query, urls, withDatabase } from './ledger-contract';
 import { attemptProblems, Cluster, factDifferences, R254_LAST, R256_LAST, V070 } from './ledger-fixtures';
+import { FRESH_INSTALL_REQUIRED_MESSAGE } from '../../engine/core-modules/upgrade/upgrade-version';
 
 jest.setTimeout(1_800_000);
 
@@ -204,6 +212,8 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
   const lastMigration = () => codeMigrationNames().at(-1)!;
   /** H140: the logbook check's refusal of a database with only forced rows of the floor release. */
   const FORCED_ONLY_REFUSED = 'upgrade check (0.8.0): refused: the upgrade logbook holds rows of 0.8.0 but no completed or unforced start';
+  /** B3 review-591 L-2: the exact user-visible refusal (the owner's H140 text), pinned wherever FreshInstallRequiredError is the outcome. */
+  const FRESH_INSTALL_REQUIRED = `FreshInstallRequiredError: ${FRESH_INSTALL_REQUIRED_MESSAGE}`;
   /**
    * H140 FORCED: an EMPTY database installed by `upgrade --force` whose last probe command failed, so every instance row is
    * forced and 0.8.0 (with the probes) is not complete; then seeded like TPL080 (data written after the install).
@@ -288,6 +298,7 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
     const refused = await start(db);
     expect([refused.exitCode, refused.serve]).toEqual([EXIT.behind, false]);
     expect(refused.lines.some((l) => l.includes('fresh-install floor: refused: the upgrade logbook holds rows written by 0.6.0, 0.7.0, older than the fresh-install floor 0.8.0'))).toBe(true);
+    expect(refused.lines.some((l) => l.includes(FRESH_INSTALL_REQUIRED))).toBe(true);
     expect(await cl.migrationNames(db)).toEqual(before.names);
     expect(ids(await cl.ledger(db))).toEqual(before.ids);
     expect(factDifferences(before.facts, await cl.facts(db))).toEqual([]);
@@ -533,6 +544,7 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
       const refused = await start(db, { env: probeEnv });
       expect([refused.exitCode, refused.serve]).toEqual([EXIT.behind, false]);
       expect(refused.lines.some((l) => l.includes(FORCED_ONLY_REFUSED))).toBe(true);
+      expect(refused.lines.some((l) => l.includes(FRESH_INSTALL_REQUIRED))).toBe(true);
       expect(await cl.migrationNames(db)).toEqual(before.names);
       expect(ids(await cl.ledger(db))).toEqual(before.ledger);
 
@@ -554,9 +566,10 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
       const refused = await start(db);
       expect([refused.exitCode, refused.serve]).toEqual([EXIT.behind, false]);
       expect(refused.lines.some((l) => l.includes('fresh-install floor: refused: the upgrade logbook holds rows written by 0.3.0, older than the fresh-install floor 0.8.0'))).toBe(true);
+      expect(refused.lines.some((l) => l.includes(FRESH_INSTALL_REQUIRED))).toBe(true);
       const forced = await B1.forceUpgrade(db, { env: await backupOf(db) });
       expect(forced.exitCode).toBe(EXIT.behind);
-      expect(forced.lines.some((l) => l.includes('FreshInstallRequiredError'))).toBe(true);
+      expect(forced.lines.some((l) => l.includes(FRESH_INSTALL_REQUIRED))).toBe(true);
       expect(await cl.migrationNames(db)).toEqual(before.names);
       expect(ids(await cl.ledger(db))).toEqual(before.ledger);
     });
