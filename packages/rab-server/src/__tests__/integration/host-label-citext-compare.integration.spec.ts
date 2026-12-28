@@ -28,6 +28,8 @@ import { HostLabelCitextCompare1786724560000 } from '../../database/typeorm/core
  *     silently reset);
  *  7. down() / up() round-trip md5(prosrc) and the signature of both functions; re-running up() is a no-op.
  * No new table, so no RLS zero-rows case. Every fixture write is inside a transaction that is rolled back.
+ * Test SQL: every statement this file runs is SQL-REVIEW §142 T1–T10, owner approved (H161, 2026-12-28 09:00 UTC), test only
+ * and rolled back. A new or changed statement here goes back to the owner first.
  */
 jest.setTimeout(120_000);
 
