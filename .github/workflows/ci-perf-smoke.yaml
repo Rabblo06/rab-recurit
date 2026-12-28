@@ -16,6 +16,12 @@ on:
       - 'packages/rab-e2e-testing/live/seed-live-e2e.ts'
       - '.github/workflows/ci-perf-smoke.yaml'
   workflow_dispatch:
+    inputs:
+      scenario:
+        description: 'smoke (the PR smoke) or single-shift (owner Q4: 50 and 200 staff clocking in on ONE shift, plus a 200-staff control over 100 shifts)'
+        type: choice
+        options: [smoke, single-shift]
+        default: smoke
 
 concurrency:
   group: ci-perf-smoke-${{ github.ref }}
@@ -26,6 +32,8 @@ permissions:
 
 jobs:
   perf-smoke:
+    # Unchanged for pull_request; a single-shift dispatch runs only the job below.
+    if: github.event_name != 'workflow_dispatch' || inputs.scenario != 'single-shift'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     services:
@@ -42,6 +50,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # #590 review L1: PERF_ADMIN_URL stays on loopback (no ?host= / ?hostaddr= redirect). Plain node, no install needed.
+      - name: Perf script connection guard (node:test)
+        run: node --test packages/rab-e2e-testing/system/perf/perf-db-url.test.mjs
       - uses: ./.github/actions/yarn-install
       - uses: ./.github/actions/restore-cache
       - name: Build the workspace libraries and the API (the smoke runs dist/main.js, as deployed)
@@ -99,6 +110,98 @@ jobs:
         with:
           name: perf-smoke
           path: test-results/perf-smoke/
+          retention-days: 14
+          if-no-files-found: ignore
+      - uses: ./.github/actions/save-cache
+        if: always()
+      - name: Stop PostgreSQL
+        if: always()
+        run: docker rm -f disposable-postgres > /dev/null 2>&1 || true
+
+  # Owner Q4 (27 Dec 22:40 UTC): the single-shift clock-in test. Dispatch only (never on a PR, never a gate):
+  #   gh workflow run ci-perf-smoke.yaml --ref <branch> -f scenario=single-shift
+  # Same build, database and API as the smoke (pool 9 per API process, as the DigitalOcean template), then three bursts of
+  # simultaneous clock-ins, each from fresh staff: 50 on one shift, 200 on one shift, and 200 over 100 shifts (the control:
+  # the same pool and request cost, no shared shift row). single-shift-clockin.mjs records p50/p95/max and the lock waits.
+  single-shift-clockin:
+    if: github.event_name == 'workflow_dispatch' && inputs.scenario == 'single-shift'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      redis:
+        # redis:7-alpine index digest, equal to the perf-smoke job above
+        image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+        ports: ['127.0.0.1:6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DB_TARGET: local
+      REDIS_URL: redis://127.0.0.1:6379
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/yarn-install
+      - uses: ./.github/actions/restore-cache
+      - name: Build the workspace libraries and the API
+        run: |
+          npx nx run-many -t build -p rab-shared,rab-emails,rab-ui
+          npx nx build rab-server
+      - uses: ./.github/actions/disposable-postgres
+      - name: Build the database the owner-login way
+        run: |
+          npx ts-node --transpile-only -P packages/rab-server/tsconfig.app.json packages/rab-server/src/database/typeorm/scripts/twenty-mode-check.ts ci-db
+        env:
+          NODE_ENV: test
+          TWENTY_PG_CONTAINER: disposable-postgres
+          TWENTY_CI_DB_FILE: ${{ runner.temp }}/perf-smoke-database.env
+      - name: Seed, start the API, run the three clock-in bursts
+        env:
+          WORK: ${{ runner.temp }}/perf-single-shift
+        run: |
+          set -euo pipefail
+          set -a; source "${RUNNER_TEMP}/perf-smoke-database.env"; set +a
+          eval "$(node packages/rab-server/src/database/typeorm/scripts/twenty-test-env.cjs "$OWNER_DB" --source bootstrap)"
+          unset TWENTY_MODE_TESTS CREWFLOW_OWNER_BOOTSTRAP_PASSWORD CREWFLOW_WORKER_BOOTSTRAP_PASSWORD CREWFLOW_APP_BOOTSTRAP_PASSWORD CREWFLOW_BOOTSTRAP_PASSWORD
+          mkdir -p "$WORK"
+          NODE_ENV=test REDIS_URL=redis://127.0.0.1:6379/3 E2E_LIVE_OUT="$WORK" PG_DATABASE_URL='' DATABASE_URL='' DATABASE_URL_UNPOOLED='' \
+            node node_modules/ts-node/dist/bin.js --transpile-only -P packages/rab-server/tsconfig.spec.json packages/rab-e2e-testing/live/seed-live-e2e.ts > "$WORK/seed-live.log" 2>&1 \
+            || { tail -40 "$WORK/seed-live.log"; exit 1; }
+          # shellcheck disable=SC1091
+          source "$WORK/live.env"
+          echo "::add-mask::${E2E_SEED_PASSWORD}"
+          SEED="node packages/rab-e2e-testing/system/perf/seed-volume.mjs"
+          PERF_ADMIN_URL="$TEST_DATABASE_ADMIN_URL" $SEED --staff 600 --shifts 2000 --live-bookings 0 --pending-offers 0 --out "$WORK/volume.json"
+          # Each batch takes the next block of staff (seed-volume's STAFF_OFFSET), so no one clocks in twice.
+          START="$(date -u -d '+5 minutes' +%FT%TZ)"
+          PERF_ADMIN_URL="$TEST_DATABASE_ADMIN_URL" $SEED --batch live --staff 600 --live-bookings 50 --live-seats-per-shift 50 --pending-offers 0 --live-start "$START" --live-minutes 1 --out "$WORK/work-single-50.json"
+          PERF_ADMIN_URL="$TEST_DATABASE_ADMIN_URL" $SEED --batch live --staff 600 --live-bookings 200 --live-seats-per-shift 200 --pending-offers 0 --live-start "$START" --live-minutes 1 --out "$WORK/work-single-200.json"
+          PERF_ADMIN_URL="$TEST_DATABASE_ADMIN_URL" $SEED --batch live --staff 600 --live-bookings 200 --pending-offers 0 --live-start "$START" --live-minutes 1 --out "$WORK/work-control-200.json"
+          (cd "$WORK" && exec env -u DATABASE_URL -u DATABASE_DIRECT_URL -u DATABASE_URL_UNPOOLED -u TEST_DATABASE_ADMIN_URL -u TEST_DATABASE_URL_UNPOOLED -u TEST_DATABASE_URL -u MIGRATION_SECURITY_ADMIN_URL -u DB_TARGET \
+            NODE_ENV=development RAB_RUNTIME_ENV=development PG_DATABASE_URL="$TEST_DATABASE_URL" PG_POOL_MAX_CONNECTIONS=9 REDIS_URL=redis://127.0.0.1:6379/1 APP_SECRET="$APP_SECRET" PORT=3490 \
+            APP_URL=http://127.0.0.1:5173 ACCOUNTS_URL=http://127.0.0.1:5173 CORS_ORIGINS=http://127.0.0.1:5173 TRUSTED_PROXY_CIDRS=127.0.0.1/32 \
+            EMAIL_DRIVER=LOGGER STORAGE_DRIVER=LOCAL STORAGE_LOCAL_ROOT="$WORK/storage" SENTRY_DSN= \
+            node "$GITHUB_WORKSPACE/packages/rab-server/dist/main.js") > "$WORK/api.log" 2>&1 &
+          for _ in $(seq 1 180); do curl -s -o /dev/null --max-time 2 http://127.0.0.1:3490/healthz && break; sleep 1; done
+          curl -sf --max-time 5 http://127.0.0.1:3490/healthz > /dev/null || { tail -60 "$WORK/api.log"; exit 1; }
+          rc=0
+          for run in single-50 single-200 control-200; do
+            PERF_API=http://127.0.0.1:3490 PERF_PASSWORD="$E2E_SEED_PASSWORD" PERF_APP_SECRET="$APP_SECRET" PERF_ADMIN_URL="$TEST_DATABASE_ADMIN_URL" \
+              PERF_WORK="$WORK/work-$run.json" PERF_POOL_MAX=9 \
+              node packages/rab-e2e-testing/system/perf/single-shift-clockin.mjs --label "$run" --out "$WORK/result-$run.json" || rc=1
+          done
+          exit "$rc"
+      # Results only (counts and timings): never the API or seed logs, the work lists (they hold the seeded emails) or live.env.
+      - name: Collect the results
+        if: always()
+        run: |
+          mkdir -p test-results/perf-single-shift
+          cp "${RUNNER_TEMP}"/perf-single-shift/result-*.json test-results/perf-single-shift/ 2> /dev/null || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: perf-single-shift
+          path: test-results/perf-single-shift/
           retention-days: 14
           if-no-files-found: ignore
       - uses: ./.github/actions/save-cache
