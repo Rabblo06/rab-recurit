@@ -16359,7 +16359,7 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   The migration chain on PostgreSQL 16 / 17 / 18 runs in ci-migration-security (fresh, lifecycle, transition), with the
   post-condition inside it.
 
-## 2026-12-28 — R-8: a secure-owner statement guard refuses the runtime login's UPDATE / DELETE / TRUNCATE on core.login_history and DELETE / TRUNCATE on core.user_session (SecureTableRuntimeWriteGuard1786724800000; SQL-REVIEW-DB-PRS §137, owner H141 PENDING; branch fix/r8-secure-table-write-guard)
+## 2026-12-28 — R-8: a secure-owner statement guard refuses the runtime login's UPDATE / DELETE / TRUNCATE on core.login_history and DELETE / TRUNCATE on core.user_session (SecureTableRuntimeWriteGuard1786724800000; SQL-REVIEW-DB-PRS §137, approved by the owner 2026-12-28 09:00 (H141); branch fix/r8-secure-table-write-guard)
 
 - **Finding (Medium, a single-layer control).** The one runtime login `crewflow_owner` is a member of `rab_secure_owner`,
   the owner of both tables, WITH INHERIT TRUE (owner-login bootstrap). BUG-043 (#588) removed the schema roles' grants
@@ -16414,7 +16414,8 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 
   `retention-purge-functions.integration.spec.ts:356` turns green unchanged. The semantic goldens (PG16 / 17 / 18) and
   `security-posture.golden.txt` gain the function, the two triggers, and the EXECUTE / owner lines.
-- **Status.** PENDING OWNER (H141). Built only for its CI proof; it stays a draft and does not merge before the owner's yes.
+- **Status.** Approved by the owner 2026-12-28 09:00 (H141), after the separate security review (PASS-WITH-LOWS). It merges only when the
+  required ci-server gate is green on its head, with the R-8 behaviour specs among the passing files.
 
 ## 2026-12-27 — Phase B M3: a Venue Manager's default lists are 90 days back plus all future work (owner H40 A, SQL-REVIEW-DB-PRS.md §98 A exactly as written; branch mb/m3-vm-90-day-window; runtime predicate only, no DDL)
 

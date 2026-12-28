@@ -1,6 +1,6 @@
 /**
- * R-8 (SQL-REVIEW-DB-PRS §137, owner H141; PENDING OWNER: built for its CI proof only, not approved, never merged before the
- * owner's yes): a statement guard owned by rab_secure_owner that refuses the owner login's direct UPDATE / DELETE /
+ * R-8 (SQL-REVIEW-DB-PRS §137, owner H141; approved by the owner 2026-12-28 09:00, after the separate security review): a
+ * statement guard owned by rab_secure_owner that refuses the owner login's direct UPDATE / DELETE /
  * TRUNCATE on core.login_history and DELETE / TRUNCATE on core.user_session (42501), as PAY-1b did for the crewflow-owned
  * tables. Allowed: rab_secure_owner itself (the N3 / N4 definers, and the user / organisation delete cascades, which
  * PostgreSQL runs as the referencing table's owner) and superusers. user_session UPDATE and both tables' INSERT stay

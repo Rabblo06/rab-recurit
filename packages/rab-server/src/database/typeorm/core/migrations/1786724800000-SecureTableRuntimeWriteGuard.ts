@@ -11,8 +11,7 @@ import {
 import { BOOTSTRAP_IDENTITY_SQL, BootstrapIdentityFacts, bootstrapIdentityProblems } from '../worker-dispatch-pointer-sql';
 
 /**
- * R-8 (SQL-REVIEW-DB-PRS §137, owner H141). PENDING OWNER: built only so CI can prove it; it does not merge before the
- * owner's yes.
+ * R-8 (SQL-REVIEW-DB-PRS §137, owner H141). Approved by the owner 2026-12-28 09:00, after the separate security review.
  *
  * Why: the owner login `crewflow_owner` is a member of rab_secure_owner WITH INHERIT TRUE, so on core.login_history and
  * core.user_session only FORCE RLS stopped its direct UPDATE / DELETE: it got "0 rows", not a refusal. BUG-043 (#588)

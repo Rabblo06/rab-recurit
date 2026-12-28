@@ -17,7 +17,7 @@ import { resolveIntegrationTestDatabase } from '../../database/typeorm/core/test
 import { SeededWorkspace, seedWorkspace, sqlstateOf } from './helpers/workspace-fixtures';
 
 /**
- * R-8 — SecureTableRuntimeWriteGuard1786724800000 (SQL-REVIEW-DB-PRS §137, owner H141; PENDING OWNER). Disposable database
+ * R-8 — SecureTableRuntimeWriteGuard1786724800000 (SQL-REVIEW-DB-PRS §137, owner H141; approved by the owner 2026-12-28 09:00). Disposable database
  * only: the application login (TEST_DATABASE_URL, crewflow_owner, the one runtime login, connected as itself) and the
  * bootstrap superuser for fixtures (TEST_DATABASE_ADMIN_URL).
  *
@@ -181,6 +181,48 @@ describeIfDb('R-8: the runtime login cannot UPDATE / DELETE / TRUNCATE the secur
     expect(out.map((r) => r.code)).toEqual(['42501', '42501']);
     expect((await admin.query(`SELECT count(*)::int AS n FROM core.user_session WHERE id = $1`, [probe.session])).rows[0].n).toBe(1);
     expect((await admin.query(`SELECT count(*)::int AS n FROM core.login_history WHERE id = $1`, [probe.history])).rows[0].n).toBe(1);
+  });
+
+  // Review L-3: the other statement forms that reach a guarded DELETE / TRUNCATE. A data-changing CTE and a MERGE with a
+  // DELETE action fire the BEFORE DELETE statement trigger even when no row matches; a TRUNCATE ... CASCADE from
+  // core."user" reaches both tables (a privilege check or either guard may refuse first, so only the code is asserted).
+  const REFUSED_FORMS = [
+    `WITH d AS (DELETE FROM core.user_session WHERE false RETURNING 1) SELECT count(*) FROM d`,
+    `MERGE INTO core.login_history h USING (SELECT '${randomUUID()}'::uuid AS id) s ON h.id = s.id WHEN MATCHED THEN DELETE`,
+  ] as const;
+
+  it('abuse: a DELETE inside a WITH clause and a MERGE that deletes get 42501 from the guard, with and without a tenant context', async () => {
+    for (const ctx of [null, { org: w.org }]) {
+      const out = await attempts(ctx, REFUSED_FORMS);
+      expect(out.map((r) => r.code)).toEqual(['42501', '42501']);
+      for (const r of out) expect(r.message).toMatch(GUARD_MESSAGE);
+    }
+  });
+
+  it('abuse: TRUNCATE core."user" CASCADE (which would reach user_session and login_history) is refused with 42501', async () => {
+    const probe = await seedUserWithHistory('truncate');
+    const out = await attempts(null, [`TRUNCATE core."user" CASCADE`]);
+    expect(out.map((r) => r.code)).toEqual(['42501']);
+    expect((await admin.query(`SELECT count(*)::int AS n FROM core.user_session WHERE id = $1`, [probe.session])).rows[0].n).toBe(1);
+  });
+
+  it('abuse: crewflow (the migration role) is not exempt: given DELETE on user_session, the guard still refuses it (42501)', async () => {
+    // crewflow holds no DELETE on core.user_session, so a bare attempt stops at the privilege check before any trigger
+    // fires. The grant below exists only inside this rolled-back transaction, so the refusal seen is the guard's own.
+    await admin.query('BEGIN');
+    try {
+      expect((await admin.query(`SELECT has_table_privilege('crewflow', 'core.user_session', 'DELETE') AS d`)).rows[0].d).toBe(false);
+      await admin.query('GRANT DELETE ON core.user_session TO crewflow');
+      await admin.query('SET LOCAL ROLE crewflow');
+      const r = await admin.query(`DELETE FROM core.user_session WHERE false`).then(
+        () => ({ code: 'ACCEPTED', message: '' }),
+        (e: { code?: string; message: string }) => ({ code: e.code ?? 'NO-CODE', message: e.message }),
+      );
+      expect(r.code).toBe('42501');
+      expect(r.message).toMatch(GUARD_MESSAGE);
+    } finally {
+      await admin.query('ROLLBACK');
+    }
   });
 
   // ------------------------------------------------------------------------------------------- still working

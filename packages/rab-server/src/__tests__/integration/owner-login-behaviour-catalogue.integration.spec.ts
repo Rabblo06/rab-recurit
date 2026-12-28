@@ -308,6 +308,9 @@ suite('owner-login behaviour-change catalogue (real PostgreSQL, as crewflow_owne
     // The X2 statement: refused (42501) for crewflow_app, accepted for the owner login; without tenant context RLS leaves 0 rows.
     const result = await rolledBack(owner, () => owner.query(`DELETE FROM core.member_invitation`));
     expect(result.rowCount).toBe(0);
+    // Except user_session since R-8 (SecureTableRuntimeWriteGuard1786724800000, §137): the privilege is still held (above),
+    // but the rab_secure_owner statement guard refuses the owner login's DELETE, even one that matches no row.
+    await rolledBack(owner, () => expect(owner.query(`DELETE FROM core.user_session WHERE false`)).rejects.toMatchObject({ code: '42501' }));
   });
 
   // ── Agent 5's differential findings (PR #74). Each reproduces the difference; none is a passing control. ──
