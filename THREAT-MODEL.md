@@ -16506,3 +16506,18 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
     `email-change-confirm-enrolment.spec.ts` (confirm refuses with the exact message, writes nothing, fail closed on a
     policy error, the policy subject), `email-change-security-reset.spec.ts` (the statement byte-for-byte §127, the four
     writers call it with their own transaction between the revoke and the audit).
+
+## 2026-12-28 — Own email change: three more security reactions cancel the open change (owner H148 (a), 28 Dec 09:00; #557 delta review L1; server only, no new SQL)
+- **Threat (from the review):** an attacker holding a stolen session, with two-factor off, opens an own-email change to their inbox. The real owner reacts by pressing "sign out all other devices" (the button the web console shows) or by turning two-factor on or off. Each of these ends the attacker's session, but the open `email_change_request` survived, so the attacker's link still confirmed within the hour.
+- **Control:** the approved SQL-REVIEW §127 statement (`cancelOpenEmailChangesTx`, unchanged, the one allow-listed writer in `email-change-security-reset.ts`) now also runs in:
+  - `ProfileService.revokeAllOtherSessions` (`DELETE /profile/sessions`);
+  - `MfaManagementService.confirmEnrolment` (two-factor on, in Settings) and `MfaLoginService.confirmEnrolment` (two-factor on, at sign-in);
+  - `MfaManagementService.disable` (two-factor off).
+  Each runs it in the same transaction as the session or factor write, and records `emailChangeCancelled` on its existing audit (`auth.session_revoked`, `user.mfa_enabled`, `user.mfa_disabled`).
+- **Lock order:** the cancel runs FIRST in each transaction, so the request row is locked before the user row (`mfa_enable_totp` and `mfa_disable` write `core."user"`), the same order `EmailChangeService.confirm` uses (#557 delta review I2). A confirm racing the reaction either commits first, so the cancel finds a confirmed row and leaves it, or waits and then finds the row cancelled.
+- **A refused code cancels nothing:** a wrong enrolment code used to return null from the transaction and commit. It now throws inside it, so the cancel rolls back with the rest. Only a successful enrolment cancels. "Already off" on disable already threw. As a side effect, a lost enrolment race no longer commits a replacement recovery-code set while two-factor stays as the other tab left it.
+- **Unchanged:** the statement, its RLS (the caller's bound organisation, `crewflow_app`), the allow-list in `tools/check-protected-table-writes.cjs` (still exactly one entry for this file), and the H123 refusals. The H123 integration test now completes the old link by turning the switch off again, not by enrolling, because enrolling cancels it.
+- **Tests:**
+  - `own-email-change.integration.spec.ts`: one case per reaction (sign out other devices, Settings enrolment, sign-in enrolment, turn-off). Each expects the link then 400, the email unchanged, `cancel_reason = 'security_reset'` and `emailChangeCancelled: 1`. The two enrolment cases also check that a wrong code leaves the request open.
+  - `email-change-security-reset.spec.ts`: pins cancel-first, the audit key, throw-on-refusal, and the list of importers.
+- **SQL:** none new (the approved §127 statement, unchanged).
