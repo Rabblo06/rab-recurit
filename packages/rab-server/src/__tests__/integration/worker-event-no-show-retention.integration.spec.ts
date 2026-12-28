@@ -31,6 +31,9 @@ const describeIfDb = RUN ? describe : describe.skip;
 const SFX = Math.random().toString(36).replace(/[^a-z]/g, '').slice(0, 6) || 'x';
 const BEFORE_BODY_HASH = '7cdadb8de31a38622211c8c1ee01f592';
 const AFTER_BODY_HASH = 'ad521619ff50b830e33525ddb8846e0a';
+// BUG-046 (OutboxPurgeBatchBound1786724810000) later replaces the BUG-014 body with the batch-bounded one that keeps BOTH
+// no_show predicates; a fully migrated database carries that body (outbox-purge-batch-bound-sql.spec.ts pins it).
+const DEPLOYED_BODY_HASH = '9b5736e2ff4f67da53baf972ed7bfe54';
 
 interface Org {
   w: SeededWorkspace;
@@ -172,14 +175,14 @@ describeIfDb('BUG-014: the terminal worker_event purge keeps no-show flags (inte
     await admin?.end();
   });
 
-  it('the deployed function carries the BUG-014 body (golden hash), owned by crewflow, definer, EXECUTE for crewflow_app only', async () => {
+  it('the deployed function carries the BUG-014 rule in the BUG-046 bounded body (golden hash), owned by crewflow, definer, EXECUTE for crewflow_app only', async () => {
     const [row] = (
       await admin.query(
         `SELECT pg_catalog.md5(coalesce(p.prosrc, '') || '|' || coalesce(pg_catalog.pg_get_function_sqlbody(p.oid), '')) AS body FROM pg_proc p
           WHERE p.oid = to_regprocedure('core.purge_terminal_worker_event(interval,integer)')`,
       )
     ).rows;
-    expect(row.body).toBe(AFTER_BODY_HASH);
+    expect(row.body).toBe(DEPLOYED_BODY_HASH);
     const [{ sig }] = (await admin.query(NO_SHOW_RETENTION_SIGNATURE_SQL)).rows;
     expect(sig).toMatch(/^crewflow\|definer=true\|search_path=pg_catalog, pg_temp\|/);
     expect(sig).toContain('crewflow_app:EXECUTE');
@@ -283,7 +286,7 @@ describeIfDb('BUG-014: the terminal worker_event purge keeps no-show flags (inte
       } finally {
         await admin.query('ROLLBACK');
       }
-      expect(await bodyHash()).toBe(AFTER_BODY_HASH);
+      expect(await bodyHash()).toBe(DEPLOYED_BODY_HASH);
     });
 
     it('refuses without crewflow authority, before any DDL', async () => {
@@ -313,5 +316,8 @@ describeIfDb('BUG-014: the terminal worker_event purge keeps no-show flags (inte
     const hash = (sql: string) => createHash('md5').update(`${/AS \$f\$([\s\S]*)\$f\$;/.exec(sql)![1]}|`).digest('hex');
     expect(hash(mod.PURGE_TERMINAL_WORKER_EVENT_BEFORE_SQL)).toBe(BEFORE_BODY_HASH);
     expect(hash(mod.PURGE_TERMINAL_WORKER_EVENT_SKIPS_NO_SHOW_SQL)).toBe(AFTER_BODY_HASH);
+    const bound = await import('../../database/typeorm/core/outbox-purge-batch-bound-sql');
+    const worker = (await import('../../database/typeorm/core/outbox-retention-sql')).OUTBOX_PURGE_SPECS.find((s) => s.table === 'worker_event')!;
+    expect(createHash('md5').update(`${bound.boundedPurgeBody(worker)}|`).digest('hex')).toBe(DEPLOYED_BODY_HASH);
   });
 });

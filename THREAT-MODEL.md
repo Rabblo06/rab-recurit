@@ -16451,3 +16451,56 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   - the migration's down/up round trip (pre-BUG-014 body hash `7cdadb8d…`, new `92320b45…`) leaves owner and ACL unchanged, and it refuses without crewflow authority or with a missing or foreign-owned function.
   `outbox-retention.no-show.spec.ts` (unit) pins the report-mode count SQL in every scope, and that the daily job's only worker_event target is that function.
 - **Goldens:** `semantic-golden.pg16/17/18.ts` change one line each (the function's body hash). `security-posture.golden.txt` is unchanged (no owner or ACL change).
+
+## 2026-12-28 — BUG-046: an outbox purge call deletes at most its batch again (branch fix/bug-046-purge-batch-bound; core migration OutboxPurgeBatchBound1786724810000; SQL PENDING OWNER REVIEW)
+
+### Before
+`core.purge_terminal_{email_outbox,push_delivery,realtime_event,worker_event}(p_retention, p_batch)`
+(OutboxRetentionReplay1786719940000) deleted with `WHERE o.id IN (SELECT ... ORDER BY <age> LIMIT p_batch FOR UPDATE SKIP
+LOCKED)`. PostgreSQL can plan that as a Nested Loop Semi Join that re-runs the LIMIT subquery for each outer row; on each
+re-run the lock step skips the rows the same DELETE has already removed, so the LIMIT refills and one call deletes every
+eligible row of the bound organisation. Measured on PostgreSQL 16.15, 17.12 and 18.6: 7 eligible rows, batch 2, one call
+deleted 7. Which plan is chosen depends on table statistics, so the daily retention integration test failed only under
+some test orders (ci-worker runs 52223485341 and 52231143760: `capped = false`, 5 of 5 fixture rows gone in one run).
+
+### Actor → action → consequence closed
+The daily retention job (Worker, system actor, per organisation) → purges terminal outbox rows with the configured batch
+size, per-scope cap and pause → before: one statement could remove an organisation's whole backlog in one long
+transaction (a WAL burst, replication lag and table bloat on a busy table, no pause between batches; the row locks are on
+terminal rows the dispatchers never claim) and the job reported "not capped", so the capped-streak warning never fired. After: each call removes at most `p_batch` rows, so the configured bounds apply.
+WHICH rows may be deleted never changed: terminal status, past the table's window, the bound organisation only (FORCE RLS
+binds the definer too). No data outside the policy was deleted.
+
+### Mechanism
+- New migration and a new frozen SQL file (outbox-purge-batch-bound-sql.ts); the frozen outbox-retention-sql.ts is not
+  edited. Four `CREATE OR REPLACE FUNCTION` statements with the same signature: the batch is chosen and locked once in a
+  `MATERIALIZED` CTE (evaluated once whatever the join plan) and the DELETE joins to exactly those ids, re-checking the
+  organisation and the terminal status. The checks (22023 for a retention below the floor, a NULL retention, a batch
+  outside 1..10000; 0 with no tenant context) are the same text as before.
+- worker_event keeps BUG-014 (WorkerEventNoShowRetention1786724510000, #535, which must merge first): its bounded body
+  carries `event_type <> 'no_show'` in the batch CTE and in the DELETE re-check, and BUG-014's comment, so a no-show flag
+  (an attendance record, owner 2026-12-27: kept 6 years, never auto-deleted) is still never purged. Without this, BUG-046's
+  later timestamp would have silently replaced BUG-014's body and dropped the exclusion (review B3, X-1).
+- Owner (crewflow), SECURITY DEFINER, `SET search_path = pg_catalog, pg_temp`, EXECUTE for crewflow_app only (re-asserted;
+  `CREATE OR REPLACE` keeps them anyway). No table, index, policy, RLS or grant changes. The semantic posture goldens
+  change only in the four functions' body hashes (16, 17, 18).
+- Post-condition (both directions): each function exists once, is a definer owned by crewflow, pins its search_path and
+  stores exactly the expected body; otherwise the migration is refused. down() restores the immediately previous bodies
+  byte-for-byte: the OutboxRetentionReplay1786719940000 bodies for three tables, BUG-014's body for worker_event
+  (outbox-purge-batch-bound-sql.spec.ts compares them with the frozen files and the previous golden hashes).
+
+### Regression tests
+- outbox-purge-batch-bound.integration.spec.ts (ci-server on 16; ci-twenty-tests on 16, 17 and 18): per table, inside one
+  rolled-back transaction, as the runtime login with the tenant bound, purge(30 days, 2) over 7 eligible rows returns
+  2, 2, 2, 1, 0 with the planner as configured and with hash join, merge join, hash aggregation and sort disabled; young,
+  non-terminal and another organisation's rows stay. Under the forced plan the PREVIOUS body (a temporary copy) deletes
+  more than 2 in one call, so the test proves it exercises the failing plan.
+- The same file, worker_event under the forced plan: three old terminal `no_show` rows (completed, failed, cancelled)
+  survive purge(30 days, 2) → 2, 1, 0 and a final purge(30 days, 10000) → 0. worker-event-no-show-retention.integration.spec.ts
+  (#535) still proves both DELETE predicates exclude no_show in the deployed body, and now pins the BUG-046 body hash.
+- The daily retention integration test (`batches`: batch 2 × cap 2 is reported as capped) is unchanged and passes again.
+
+### Residual risks (flagged, not decided here)
+- **R1:** the other batch-limited cleanups use `IN (SELECT ... LIMIT n)` WITHOUT `SKIP LOCKED` (token cleanup, login
+  handoff, web session, OAuth state, AI retention). Without a lock step a re-run returns the same rows, so their bound
+  holds; they are not changed here. A future batch DELETE with `SKIP LOCKED` must use the MATERIALIZED CTE form.

@@ -224,6 +224,33 @@ jobs:
             }
             process.exit(bad);' "${RUNNER_TEMP}/rt-live-family-pg${{ matrix.pg }}.json" "${{ matrix.pg }}" || status=1
           exit $status
+      # BUG-046 (OutboxPurgeBatchBound1786724810000): one call of core.purge_terminal_<table>(p_retention, p_batch) deletes
+      # at most p_batch rows under the planner as configured AND with a nested loop forced (the plan that made the previous
+      # body delete every eligible row in one call), on every supported major. ci-server runs the same file on 16 only. One
+      # file, in band; it must run and pass with nothing skipped (a renamed file or zero passed tests fails the step).
+      - name: BUG-046 outbox purge batch bound on PostgreSQL ${{ matrix.pg }}
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          set -a; source "${RUNNER_TEMP}/test-database.env"; set +a
+          eval "$(node packages/rab-server/src/database/typeorm/scripts/twenty-test-env.cjs "$OWNER_DB" --source bootstrap)"
+          unset TWENTY_MODE_TESTS CREWFLOW_OWNER_BOOTSTRAP_PASSWORD CREWFLOW_WORKER_BOOTSTRAP_PASSWORD CREWFLOW_APP_BOOTSTRAP_PASSWORD CREWFLOW_BOOTSTRAP_PASSWORD
+          status=0
+          npx jest -c packages/rab-server/jest.config.ts --runInBand --testTimeout=180000 \
+            packages/rab-server/src/__tests__/integration/outbox-purge-batch-bound.integration.spec.ts \
+            --json "--outputFile=${RUNNER_TEMP}/bug046-pg${{ matrix.pg }}.json" || status=$?
+          node -e '
+            const fs = require("fs"); const f = process.argv[1];
+            if (!fs.existsSync(f)) { console.error(`no jest result: ${f}`); process.exit(1); }
+            const r = JSON.parse(fs.readFileSync(f, "utf8")); let bad = 0;
+            if (r.testResults.length !== 1) { console.error(`expected 1 spec file, ran ${r.testResults.length}`); bad = 1; }
+            for (const t of r.testResults) {
+              const n = (s) => t.assertionResults.filter((a) => a.status === s).length;
+              console.log(`${t.name.split(/[\\/]/).pop()} (PG${process.argv[2]}): passed=${n("passed")} failed=${n("failed")} pending=${n("pending")}`);
+              if (n("passed") !== 10 || n("failed") > 0 || n("pending") > 0 || t.status !== "passed") bad = 1;
+            }
+            process.exit(bad);' "${RUNNER_TEMP}/bug046-pg${{ matrix.pg }}.json" "${{ matrix.pg }}" || status=1
+          exit $status
       # #432 (owner-approved, SQL-REVIEW §85.9a): T23 of the audit-ship outbox spec on every supported major, not only on
       # ci-server's 16. The real claim function at a 100k backlog, calls 1-6 on one fresh connection (PG18's SQL-function
       # plan cache makes calls 1-5 custom plans unless the function forces a generic one): each must use

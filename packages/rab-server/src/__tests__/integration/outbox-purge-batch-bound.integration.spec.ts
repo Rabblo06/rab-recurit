@@ -1,0 +1,188 @@
+import { Client } from 'pg';
+
+import { integrationTestDatabase, integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
+import { boundedPurgeBody, previousPurgeBody, PURGE_FUNCTION_STATE_SQL } from '../../database/typeorm/core/outbox-purge-batch-bound-sql';
+import { OUTBOX_PURGE_SPECS } from '../../database/typeorm/core/outbox-retention-sql';
+
+/**
+ * BUG-046 (OutboxPurgeBatchBound1786724810000): one call of core.purge_terminal_<table>(p_retention, p_batch) deletes at most
+ * p_batch rows, whatever join plan PostgreSQL picks.
+ *
+ * Before the fix the DELETE used `id IN (SELECT ... LIMIT p_batch FOR UPDATE SKIP LOCKED)`. Planned as a Nested Loop Semi
+ * Join, the LIMIT subquery re-ran for each outer row and skipped the rows the DELETE had already removed, so one call deleted
+ * every eligible row (measured on PostgreSQL 16.15: batch 2, 5 eligible rows, one call deleted 5). The daily retention job's
+ * integration test caught it as "capped = false" (ci-worker run 52231143760).
+ *
+ * For each of the four tables, on its own connection and inside ONE transaction that is always rolled back (nothing is left
+ * for other suites): the test cluster's superuser seeds a synthetic organisation with 7 eligible rows (terminal, 40 days
+ * old) plus rows that must survive (non-terminal and old, terminal and young, another organisation's). Then, with the
+ * tenant bound and as the runtime login (the role production calls the function as):
+ *
+ *  - planner as configured, and planner forced to a nested loop (`SET LOCAL enable_hashjoin / enable_mergejoin /
+ *    enable_hashagg / enable_sort = off`): purge(30 days, 2) returns 2, 2, 2, 1, 0, and the rows that must survive are all still there;
+ *  - the forced plan really is the one that broke the old body: the PREVIOUS body, created as a temporary function in the
+ *    same rolled-back transaction, deletes more than 2 rows in one call under it (so a planner change that stops forcing the
+ *    nested loop fails this test instead of silently proving nothing);
+ *  - the deployed functions are exactly the migration's bodies (definer, owner crewflow, pinned search_path);
+ *  - worker_event keeps BUG-014 (WorkerEventNoShowRetention1786724510000): a terminal `no_show` row older than the window
+ *    (the provisional no-show flag, an attendance record kept 6 years) survives the bounded purge, under the forced plan.
+ *
+ * CI runs this file on PostgreSQL 16 (ci-server) and on 16, 17 and 18 (ci-twenty-tests, catalogue matrix).
+ */
+const RUN = integrationTestDatabaseReady();
+const describeIfDb = RUN ? describe : describe.skip;
+jest.setTimeout(120_000);
+
+const ORG = 'b0460000-0000-4000-8000-000000000001';
+const OTHER = 'b0460000-0000-4000-8000-000000000002';
+const ELIGIBLE = 7;
+const BATCH = 2;
+const EXPECTED = [2, 2, 2, 1, 0];
+
+type Spec = (typeof OUTBOX_PURGE_SPECS)[number];
+
+/** One synthetic row of `table` (superuser, replica mode: the synthetic parents are not checked). */
+function insertSql(s: Spec): string {
+  switch (s.table) {
+    case 'email_outbox':
+      return `INSERT INTO core.email_outbox (organisation_id, job_type, status, recipient_email, rendered_subject, sent_at, failed_at, created_at, updated_at)
+              SELECT $1, 'NOTIFICATION', $2, 'bug046-' || g || '@example.test', 's',
+                     CASE WHEN $2 = 'SENT' THEN now() - make_interval(days => $3) - g * interval '1 second' END,
+                     CASE WHEN $2 = 'FAILED' THEN now() - make_interval(days => $3) - g * interval '1 second' END,
+                     now() - make_interval(days => $3 + 1), now() - make_interval(days => $3) - g * interval '1 second'
+                FROM generate_series(1, $4) g`;
+    case 'push_delivery':
+      return `INSERT INTO core.push_delivery (organisation_id, notification_id, push_device_id, status, accepted_at, created_at, updated_at)
+              SELECT $1, gen_random_uuid(), gen_random_uuid(), $2,
+                     CASE WHEN $2 = 'ACCEPTED' THEN now() - make_interval(days => $3) - g * interval '1 second' END,
+                     now() - make_interval(days => $3 + 1), now() - make_interval(days => $3) - g * interval '1 second'
+                FROM generate_series(1, $4) g`;
+    default:
+      return `INSERT INTO core.${s.table} (organisation_id, workspace_id, event_key, event_type, entity_type, entity_id, status, processed_at, updated_at)
+              SELECT $1, NULL, 'bug046-' || gen_random_uuid(), 't', 'e', gen_random_uuid(), $2,
+                     CASE WHEN $2 = 'completed' THEN now() - make_interval(days => $3) - g * interval '1 second' END,
+                     now() - make_interval(days => $3) - g * interval '1 second'
+                FROM generate_series(1, $4) g`;
+  }
+}
+const pendingStatus = (s: Spec) => (s.table === 'email_outbox' || s.table === 'push_delivery' ? 'PENDING' : 'pending');
+
+describeIfDb('BUG-046: a purge call deletes at most p_batch rows, under any join plan (integration)', () => {
+  const db = integrationTestDatabase();
+  let runtimeRole: string;
+
+  beforeAll(async () => {
+    const app = new Client({ connectionString: db.appUrl });
+    await app.connect();
+    try {
+      runtimeRole = (await app.query('SELECT current_user AS r')).rows[0].r as string;
+    } finally {
+      await app.end();
+    }
+  });
+
+  it('the deployed functions are the migration bodies (definer, owner crewflow, pinned search_path)', async () => {
+    const admin = new Client({ connectionString: db.adminUrl });
+    await admin.connect();
+    try {
+      const rows = (await admin.query(PURGE_FUNCTION_STATE_SQL, [OUTBOX_PURGE_SPECS.map((s) => `purge_terminal_${s.table}`), OUTBOX_PURGE_SPECS.map(boundedPurgeBody)])).rows;
+      expect(rows).toEqual(
+        OUTBOX_PURGE_SPECS.map((s) => ({ name: `purge_terminal_${s.table}`, n: 1, definer: true, owner_ok: true, config_ok: true, body_ok: true })).sort((a, b) => a.name.localeCompare(b.name)),
+      );
+    } finally {
+      await admin.end();
+    }
+  });
+
+  it(`worker_event, planner nested loop forced: a no_show row older than the window survives the bounded purge (BUG-014)`, async () => {
+    const c = new Client({ connectionString: db.adminUrl });
+    await c.connect();
+    try {
+      await c.query('BEGIN');
+      if (!(await c.query('SELECT rolsuper FROM pg_roles WHERE rolname = current_user')).rows[0].rolsuper) throw new Error('needs the test cluster superuser');
+      await c.query('SET LOCAL session_replication_role = replica');
+      await c.query(`INSERT INTO core.organisation (id, name, slug) VALUES ($1, 'bug046-a', 'bug046-a')`, [ORG]);
+      // 3 eligible events of another type, and one old no_show flag in each terminal status (all 40 days old).
+      await c.query(
+        `INSERT INTO core.worker_event (organisation_id, workspace_id, event_key, event_type, entity_type, entity_id, status, processed_at, last_error_at, updated_at)
+         SELECT $1, NULL, 'bug046-' || gen_random_uuid(), t.event_type, 'e', gen_random_uuid(), t.status,
+                CASE WHEN t.status = 'completed' THEN now() - interval '40 days' - g * interval '1 second' END,
+                CASE WHEN t.status = 'failed' THEN now() - interval '40 days' - g * interval '1 second' END,
+                now() - interval '40 days' - g * interval '1 second'
+           FROM (VALUES ('t', 'completed', 3), ('no_show', 'completed', 1), ('no_show', 'failed', 1), ('no_show', 'cancelled', 1)) AS t(event_type, status, k),
+                generate_series(1, t.k) g`,
+        [ORG],
+      );
+      await c.query('SET LOCAL session_replication_role = origin');
+      const count = async (type: string) => Number((await c.query(`SELECT count(*)::int AS n FROM core.worker_event WHERE organisation_id = $1 AND event_type = $2`, [ORG, type])).rows[0].n);
+      expect([await count('t'), await count('no_show')]).toEqual([3, 3]);
+      await c.query('SET LOCAL enable_hashjoin = off');
+      await c.query('SET LOCAL enable_mergejoin = off');
+      await c.query('SET LOCAL enable_hashagg = off');
+      await c.query('SET LOCAL enable_sort = off');
+      await c.query(`SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', '', true), set_config('rab.user_id', '', true)`, [ORG]);
+      await c.query(`SELECT set_config('role', $1, true)`, [runtimeRole]);
+      const calls: number[] = [];
+      for (let i = 0; i < 3; i++) calls.push(Number((await c.query(`SELECT core.purge_terminal_worker_event(interval '30 days', $1) AS n`, [BATCH])).rows[0].n));
+      // The largest batch finds nothing more: a no_show row is never a candidate.
+      calls.push(Number((await c.query(`SELECT core.purge_terminal_worker_event(interval '30 days', 10000) AS n`)).rows[0].n));
+      expect(calls).toEqual([2, 1, 0, 0]);
+      await c.query('RESET role');
+      expect([await count('t'), await count('no_show')]).toEqual([0, 3]);
+    } finally {
+      await c.query('ROLLBACK').catch(() => undefined);
+      await c.end().catch(() => undefined);
+    }
+  });
+
+  for (const plan of ['as configured', 'nested loop forced'] as const) {
+    it.each(OUTBOX_PURGE_SPECS.map((s) => [s.table, s] as const))(`%s, planner ${plan}: purge(30 days, ${BATCH}) returns ${EXPECTED.join(', ')}; nothing else is deleted`, async (table, s) => {
+      const c = new Client({ connectionString: db.adminUrl });
+      await c.connect();
+      try {
+        await c.query('BEGIN');
+        if (!(await c.query('SELECT rolsuper FROM pg_roles WHERE rolname = current_user')).rows[0].rolsuper) throw new Error('needs the test cluster superuser');
+        await c.query('SET LOCAL session_replication_role = replica');
+        await c.query(`INSERT INTO core.organisation (id, name, slug) VALUES ($1, 'bug046-a', 'bug046-a'), ($2, 'bug046-b', 'bug046-b')`, [ORG, OTHER]);
+        const terminal = s.terminal[0]!;
+        await c.query(insertSql(s), [ORG, terminal, 40, ELIGIBLE]); // eligible
+        await c.query(insertSql(s), [ORG, terminal, 2, 2]); // terminal but inside the window
+        await c.query(insertSql(s), [ORG, pendingStatus(s), 40, 2]); // old but not terminal
+        await c.query(insertSql(s), [OTHER, terminal, 40, 3]); // another organisation's
+        await c.query('SET LOCAL session_replication_role = origin');
+        // sql-injection-reviewed: table names come from OUTBOX_PURGE_SPECS (code constants)
+        const count = async (org: string) => Number((await c.query(`SELECT count(*)::int AS n FROM core.${table} WHERE organisation_id = $1`, [org])).rows[0].n);
+        expect([await count(ORG), await count(OTHER)]).toEqual([ELIGIBLE + 4, 3]);
+        if (plan === 'nested loop forced') {
+          await c.query('SET LOCAL enable_hashjoin = off');
+          await c.query('SET LOCAL enable_mergejoin = off');
+          await c.query('SET LOCAL enable_hashagg = off');
+          await c.query('SET LOCAL enable_sort = off'); // also rules out a sort-unique of the subquery as the outer side
+        }
+
+        await c.query('SAVEPOINT fresh');
+        if (plan === 'nested loop forced') {
+          // The forced plan reproduces the bug on the previous body (temporary copy, superuser, same transaction).
+          await c.query(`CREATE FUNCTION pg_temp.bug046_previous(p_retention interval, p_batch integer) RETURNS integer LANGUAGE plpgsql AS $f$${previousPurgeBody(s).replace(/core\.current_org\(\)/, `'${ORG}'::uuid`)}$f$`);
+          const once = Number((await c.query(`SELECT pg_temp.bug046_previous(interval '30 days', ${BATCH}) AS n`)).rows[0].n);
+          expect(once).toBeGreaterThan(BATCH);
+          await c.query('ROLLBACK TO SAVEPOINT fresh');
+        }
+
+        await c.query(`SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', '', true), set_config('rab.user_id', '', true)`, [ORG]);
+        await c.query(`SELECT set_config('role', $1, true)`, [runtimeRole]);
+        const calls: number[] = [];
+        for (let i = 0; i < EXPECTED.length; i++) {
+          // sql-injection-reviewed: table name from OUTBOX_PURGE_SPECS; values are bound
+          calls.push(Number((await c.query(`SELECT core.purge_terminal_${table}(interval '30 days', $1) AS n`, [BATCH])).rows[0].n));
+        }
+        expect(calls).toEqual(EXPECTED);
+        await c.query('RESET role');
+        expect([await count(ORG), await count(OTHER)]).toEqual([4, 3]); // young + non-terminal kept; the other organisation untouched
+      } finally {
+        await c.query('ROLLBACK').catch(() => undefined);
+        await c.end().catch(() => undefined);
+      }
+    });
+  }
+});
