@@ -16325,3 +16325,36 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   - `env.validation.personal-data-retention.spec.ts` covers the env settings.
   - The never-delete, daily-retention unit and daily-retention integration specs are extended.
   - The posture goldens are updated.
+
+## 2026-12-27 — BUG-043: the schema roles lose the unused UPDATE / DELETE on core.login_history (LoginHistoryRevokeUnusedWrites1786724750000; owner H136, SQL-REVIEW-DB-PRS §134 exactly; branch fix/bug-043-login-history-revoke)
+
+- **Finding (Low, defence in depth).** `crewflow` held table-level DELETE / INSERT / SELECT / UPDATE on `core.login_history`
+  (1786682000000:238, copied 1:1 from the rab_app-era ACL), and 1786687000000's copy loop gave all four to `crewflow_app`.
+  No code path updates or deletes login history: every runtime write is an INSERT (auth.service.ts, oauth-sign-in-flow
+  .service.ts), and the only DELETE is the N4 retention definer, which runs as `rab_secure_owner`. Only RLS stopped those
+  two privileges, because the table has no UPDATE / DELETE policy for these roles. Actor → action → consequence: any code path
+  running as `crewflow_worker` (the Worker's login, a member of crewflow_app WITH INHERIT TRUE) or as the schema roles →
+  UPDATE / DELETE of failed-login evidence → today 0 rows, but a single later policy change (an `ALL` or `DELETE` policy)
+  would have let it erase brute-force evidence and the lockout count.
+- **Fix.** As `rab_secure_owner`: `REVOKE UPDATE, DELETE ON core.login_history FROM crewflow_app` and `… FROM crewflow`.
+  A post-condition reads the table's ACL with `aclexplode`, so a silent no-op REVOKE or a role membership cannot hide a
+  remaining grant. Both roles must end with exactly {INSERT, SELECT}, and crewflow_app must have no DELETE / UPDATE. down()
+  is a no-op, because re-granting would restore the defect. No RLS, FORCE or policy change. Nothing is granted to PUBLIC, and
+  no data is touched.
+- **What this does NOT fix (stated so it is not over-read).** The owner login `crewflow_owner` is a member of
+  `rab_secure_owner`, the table's owner, WITH INHERIT TRUE (owner-login bootstrap), so it keeps the owner's privileges.
+  Its UPDATE / DELETE still meet only FORCE RLS and the owner-only policy: 0 rows, not a 42501. The same holds on
+  `core.user_session`. Neither secure table has a per-statement guard like the PAY-1b grant-parity guards on the
+  crewflow-owned tables. So #555's assertion (retention-purge-functions spec :356, a direct DELETE by the runtime login
+  must raise 42501) stays red after this PR. Refusing the owner login per statement is a separate, owner-pending SQL item
+  (plan-docs/retention-SQL-DRAFT.md R-8).
+- **Five layers.** It removes a grant-layer privilege that no layer above uses. The guard → service → org-scope → RLS
+  layers are unchanged.
+- **Tests:** `login-history-revoke-unused-writes.integration.spec.ts` covers:
+  - the ACL catalogue (both roles hold exactly {INSERT, SELECT});
+  - the post-condition's refusal of drift (not vacuous);
+  - crewflow_worker's effective privileges (no UPDATE / DELETE);
+  - the abuse case: crewflow_app's UPDATE and DELETE get 42501 with and without a tenant context;
+  - the still-working sign-in INSERT.
+  The migration chain on PostgreSQL 16 / 17 / 18 runs in ci-migration-security (fresh, lifecycle, transition), with the
+  post-condition inside it.
