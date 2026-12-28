@@ -383,7 +383,7 @@ jobs:
   # release. arm64 (native runner) is added when the Docker inputs change; every release gates both architectures.
   image-gate:
     needs: changes
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.image != 'false') }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.image_paths != 'false') }}
     uses: ./.github/workflows/image-security-gate.yaml
     permissions:
       contents: read
@@ -410,7 +410,7 @@ jobs:
         env:
           RESULTS: ${{ toJSON(needs) }}
           EVENT: ${{ github.event_name }}
-          SKIPPABLE: codeql=code rls-coverage=rls image-gate=image
+          SKIPPABLE: codeql=code rls-coverage=rls image-gate=image_paths
         run: |
           python3 - <<'EOF'
           import json, os, sys

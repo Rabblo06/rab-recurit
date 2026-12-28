@@ -19,12 +19,13 @@ on:
         value: ${{ jobs.filter.outputs.docker }}
       e2e:
         value: ${{ jobs.filter.outputs.e2e }}
-      # CI speed Step 2 (owner 2026-12-28), for ci-security / image-security-gate: rls = the RLS-coverage inputs, image = what
-      # goes into the container images, code = anything but documentation and images (CodeQL).
+      # CI speed Step 2 (owner 2026-12-28), for ci-security / image-security-gate: rls = the RLS-coverage inputs, image_paths =
+      # what goes into the container images (not named `image`: tools/check-image-pins.cjs reads every `image` key as a
+      # container image reference), code = anything but documentation and images (CodeQL).
       rls:
         value: ${{ jobs.filter.outputs.rls }}
-      image:
-        value: ${{ jobs.filter.outputs.image }}
+      image_paths:
+        value: ${{ jobs.filter.outputs.image_paths }}
       code:
         value: ${{ jobs.filter.outputs.code }}
       # CI capacity (owner 2026-12-27 22:40): 'false' ONLY for a draft pull request without the ci-full label (a light run:
@@ -54,7 +55,7 @@ jobs:
       docker: ${{ steps.all.outputs.docker || steps.fallback.outputs.docker || steps.filter.outputs.docker }}
       e2e: ${{ steps.all.outputs.e2e || steps.fallback.outputs.e2e || steps.filter.outputs.e2e }}
       rls: ${{ steps.all.outputs.rls || steps.fallback.outputs.rls || steps.filter.outputs.rls }}
-      image: ${{ steps.all.outputs.image || steps.fallback.outputs.image || steps.filter.outputs.image }}
+      image_paths: ${{ steps.all.outputs.image_paths || steps.fallback.outputs.image_paths || steps.filter.outputs.image_paths }}
       code: ${{ steps.all.outputs.code || steps.fallback.outputs.code || steps.code.outputs.code }}
       full: ${{ steps.mode.outputs.full }}
     steps:
@@ -74,7 +75,7 @@ jobs:
         id: all
         if: github.event_name != 'pull_request'
         run: |
-          { for k in server worker front mobile shared ui e2e rls image code; do echo "$k=true"; done; echo "docker=true"; } >> "$GITHUB_OUTPUT"
+          { for k in server worker front mobile shared ui e2e rls image_paths code; do echo "$k=true"; done; echo "docker=true"; } >> "$GITHUB_OUTPUT"
       # continue-on-error on these two steps ONLY: a failed checkout or filter must not fail this job (the gates would then
       # fail on change detection) but run every suite instead, through the `fallback` step below.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -238,7 +239,7 @@ jobs:
               - 'tools/check-index-migrations*'
               - '.github/workflows/ci-security.yaml'
             # What goes into the container images (the image gate builds and measures them).
-            image:
+            image_paths:
               - 'packages/rab-docker/**'
               - 'package.json'
               - 'yarn.lock'
@@ -291,4 +292,4 @@ jobs:
           CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
         run: |
           echo "::warning::the change filters ended '${OUTCOME}' with ${CHANGED_FILES} changed files: running every suite"
-          { for k in server worker front mobile shared ui e2e rls image code; do echo "$k=true"; done; echo "docker=true"; } >> "$GITHUB_OUTPUT"
+          { for k in server worker front mobile shared ui e2e rls image_paths code; do echo "$k=true"; done; echo "docker=true"; } >> "$GITHUB_OUTPUT"

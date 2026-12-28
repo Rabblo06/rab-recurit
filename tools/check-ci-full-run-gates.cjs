@@ -246,7 +246,7 @@ function checkTriggerAndConcurrency(file, wf, problems) {
 }
 
 // ci-security (7. above): job -> its changes output, and the exact `if:` each skippable job must carry.
-const SECURITY_SKIPPABLE = { codeql: 'code', 'rls-coverage': 'rls', 'image-gate': 'image' };
+const SECURITY_SKIPPABLE = { codeql: 'code', 'rls-coverage': 'rls', 'image-gate': 'image_paths' };
 const securitySkipIf = (out) => `\${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.${out} != 'false') }}`;
 
 function checkSecurity(dir, problems) {

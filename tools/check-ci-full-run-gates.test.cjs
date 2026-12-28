@@ -187,7 +187,7 @@ test('ci-security: a gate that accepts a skip on push, schedule or dispatch, wit
 });
 
 test('ci-security: the SKIPPABLE list widened is refused', () => {
-  const dir = copyWith((f, t) => (f === 'ci-security.yaml' ? replaceOnce(t, 'SKIPPABLE: codeql=code rls-coverage=rls image-gate=image', 'SKIPPABLE: codeql=code rls-coverage=rls image-gate=image gitleaks=code') : t));
+  const dir = copyWith((f, t) => (f === 'ci-security.yaml' ? replaceOnce(t, 'SKIPPABLE: codeql=code rls-coverage=rls image-gate=image_paths', 'SKIPPABLE: codeql=code rls-coverage=rls image-gate=image_paths gitleaks=code') : t));
   assert.ok(check(dir).some((p) => p.startsWith('ci-security.yaml: ci-security-gate SKIPPABLE is')));
 });
 
