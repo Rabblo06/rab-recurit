@@ -24,7 +24,8 @@ import { HostLabelCitextCompare1786724560000 } from '../../database/typeorm/core
  *  4. the function's compare shape uses the organisation slug unique index under the function's search_path; the bare form
  *     cannot (the regression "a bare = sneaks back");
  *  6. the migration refuses: without rab_secure_owner authority, before #550 (order guard), and when the CREATE OR REPLACE
- *     would change a function's signature (a drifted search_path or SECURITY INVOKER is never silently reset);
+ *     would change a function's signature, in up() and in down() (a drifted search_path or SECURITY INVOKER is never
+ *     silently reset);
  *  7. down() / up() round-trip md5(prosrc) and the signature of both functions; re-running up() is a no-op.
  * No new table, so no RLS zero-rows case. Every fixture write is inside a transaction that is rolled back.
  */
@@ -229,12 +230,14 @@ describeIfDb('BUG-039: host-label availability compares citext with citext (case
   });
 
   it.each([
-    ['a drifted search_path', 'workspace_subdomain_taken', `ALTER FUNCTION core.workspace_subdomain_taken(citext, uuid) SET search_path = pg_catalog, core, public, pg_temp`],
-    ['SECURITY INVOKER', 'organisation_slug_taken', `ALTER FUNCTION core.organisation_slug_taken(citext, uuid) SECURITY INVOKER`],
-  ])('6c. refuses when the CREATE OR REPLACE would silently reset %s on %s (rolled back)', async (_what, fn, drift) => {
+    ['up', 'a drifted search_path', 'workspace_subdomain_taken', `ALTER FUNCTION core.workspace_subdomain_taken(citext, uuid) SET search_path = pg_catalog, core, public, pg_temp`],
+    ['up', 'SECURITY INVOKER', 'organisation_slug_taken', `ALTER FUNCTION core.organisation_slug_taken(citext, uuid) SECURITY INVOKER`],
+    ['down', 'a drifted search_path', 'workspace_subdomain_taken', `ALTER FUNCTION core.workspace_subdomain_taken(citext, uuid) SET search_path = pg_catalog, core, public, pg_temp`],
+    ['down', 'SECURITY INVOKER', 'organisation_slug_taken', `ALTER FUNCTION core.organisation_slug_taken(citext, uuid) SECURITY INVOKER`],
+  ] as const)('6c. %s() refuses when the CREATE OR REPLACE would silently reset %s on %s (rolled back)', async (direction, _what, fn, drift) => {
     await rolledBack(async () => {
       await admin.query(drift);
-      await expect(new HostLabelCitextCompare1786724560000().up(runner(admin) as never)).rejects.toThrow(new RegExp(`core\\.${fn}\\(citext, uuid\\)'s signature changed`));
+      await expect(new HostLabelCitextCompare1786724560000()[direction](runner(admin) as never)).rejects.toThrow(new RegExp(`core\\.${fn}\\(citext, uuid\\)'s signature changed`));
     });
     expect(await sig(admin, WORKSPACE_SUBDOMAIN_TAKEN_SIGNATURE_SQL)).toBe(SIGNATURE);
     expect(await sig(admin, ORGANISATION_SLUG_TAKEN_CITEXT_SIGNATURE_SQL)).toBe(SIGNATURE);

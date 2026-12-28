@@ -140,13 +140,14 @@ describe('HostLabelCitextCompare1786724560000 refusals (fake runner, no database
   });
 
   it.each([
-    ['the ACL', `${SIG.replace(',crewflow_app:EXECUTE', '')}`, 0],
-    ['the owner', SIG.replace('rab_secure_owner|', 'crewflow|'), 0],
-    ['the ACL, on the second function', SIG.replace('crewflow:EXECUTE,', 'PUBLIC:EXECUTE,crewflow:EXECUTE,'), 2],
-  ])('refuses (so the transaction rolls back) when %s differs after the CREATE OR REPLACE', async (_what, changed, at) => {
+    ['up', 'the ACL', `${SIG.replace(',crewflow_app:EXECUTE', '')}`, 0],
+    ['up', 'the owner', SIG.replace('rab_secure_owner|', 'crewflow|'), 0],
+    ['up', 'the ACL, on the second function', SIG.replace('crewflow:EXECUTE,', 'PUBLIC:EXECUTE,crewflow:EXECUTE,'), 2],
+    ['down', 'the ACL, on the second function', SIG.replace('crewflow:EXECUTE,', 'PUBLIC:EXECUTE,crewflow:EXECUTE,'), 2],
+  ] as const)('%s() refuses (so the transaction rolls back) when %s differs after the CREATE OR REPLACE', async (direction, _what, changed, at) => {
     const signatures = [SIG, SIG, SIG, SIG];
     signatures[at + 1] = changed;
     const { runner } = fakeRunner({ signatures });
-    await expect(new HostLabelCitextCompare1786724560000().up(runner as never)).rejects.toThrow(/signature changed \(owner \/ DEFINER \/ search_path \/ ACL\); refusing/);
+    await expect(new HostLabelCitextCompare1786724560000()[direction](runner as never)).rejects.toThrow(/signature changed \(owner \/ DEFINER \/ search_path \/ ACL\); refusing/);
   });
 });

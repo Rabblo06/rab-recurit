@@ -16348,7 +16348,7 @@ move to a free one. Unit `organisation-onboarding-slug.spec.ts`: exactly 50 quer
 the `org-` prefix (including the bare stems `API`/`WWW`/`Crewflow` on the first query); the exact-label `-2`; the
 `organisation` fallback.
 
-## 2026-12-28 — BUG-039: the host-label availability functions compare citext with citext (Low, latent; core migration HostLabelCitextCompare1786724560000, after #550; SQL as SQL-REVIEW §132, owner approved 2026-12-27 22:40 exactly as written, PENDING the separate security review; branch fix/bug-039-citext)
+## 2026-12-28 — BUG-039: the host-label availability functions compare citext with citext (Low, latent; core migration HostLabelCitextCompare1786724560000, after #550; SQL as SQL-REVIEW §132, owner approved 2026-12-27 22:40 exactly as written; separate security review by agent 3 2026-12-28: PASS-WITH-LOWS, L-1 addressed; branch fix/bug-039-citext)
 
 ### Before
 `core.organisation_slug_taken` and `core.workspace_subdomain_taken` are SECURITY DEFINER with `search_path = pg_catalog,
@@ -16389,10 +16389,10 @@ id, the same as crewflow_app, and was free before (down()); a workspace subdomai
 `host_label_status` calls INVALID (fixture with the guard bypassed inside a rolled-back transaction), is taken, not with its
 own id, and was free before; EXPLAIN under the function's search_path shows an Index Cond on the slug unique index for the
 fixed compare and none for the bare one; no other live core function has a bare citext compare outside the known one;
-refusals as crewflow_app (42501), before #550 (order guard, up and down) and on signature drift; down()/up() round-trips
+refusals as crewflow_app (42501), before #550 (order guard, up and down) and on signature drift (up and down); down()/up() round-trips
 md5(prosrc) and the signature, and re-running up() is a no-op. `__tests__/static/host-label-citext-compare.spec.ts`: no new
 bare compare in the host-label SQL modules (counted allow-list of the superseded frozen bodies), up() differs from down()
 only in the operator and the comment line, the frozen module interpolates nothing, and the migration's statement order and
-refusals with a fake runner (missing function, owner/ACL change on either function). Unchanged and passing:
+refusals with a fake runner (missing function, owner/ACL change on either function, in up and in down). Unchanged and passing:
 host-label-namespace, host-label-registry-contract, organisation-slug-reserved, settings-abuse-cases,
 manager-workspace-abuse-cases.
