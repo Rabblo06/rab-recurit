@@ -16448,7 +16448,7 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   - floors and bounds still raise 22023;
   - the deployed body equals the golden hash;
   - the no-purge-path catalog scan;
-  - the migration's down/up round trip (pre-BUG-014 body hash `7cdadb8d…`, new `92320b45…`) leaves owner and ACL unchanged, and it refuses without crewflow authority or with a missing or foreign-owned function.
+  - the migration's down/up round trip (pre-BUG-014 body hash `7cdadb8d…`, new `ad521619…`) leaves owner and ACL unchanged, and it refuses without crewflow authority or with a missing or foreign-owned function.
   `outbox-retention.no-show.spec.ts` (unit) pins the report-mode count SQL in every scope, and that the daily job's only worker_event target is that function.
 - **Goldens:** `semantic-golden.pg16/17/18.ts` change one line each (the function's body hash). `security-posture.golden.txt` is unchanged (no owner or ACL change).
 
