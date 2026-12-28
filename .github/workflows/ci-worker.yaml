@@ -85,6 +85,8 @@ jobs:
             --out "${RUNNER_TEMP}/worker-plan/worker-shard-plan.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          # "Re-run failed jobs" uploads again under the same name; a stale copy is replaced, never mixed.
+          overwrite: true
           name: worker-plan
           path: ${{ runner.temp }}/worker-plan/worker-shard-plan.json
           retention-days: 7
@@ -243,6 +245,8 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
+          # "Re-run failed jobs" uploads again under the same name; a stale copy is replaced, never mixed.
+          overwrite: true
           name: jest-results-worker-${{ matrix.shard }}
           path: ${{ runner.temp }}/jest-results/
           if-no-files-found: ignore

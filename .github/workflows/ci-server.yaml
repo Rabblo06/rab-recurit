@@ -99,6 +99,8 @@ jobs:
             --affected "${RUNNER_TEMP}/server-affected/server-affected.json" --out "${RUNNER_TEMP}/server-affected/server-shard-plan.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          # "Re-run failed jobs" uploads again under the same name; a stale copy is replaced, never mixed.
+          overwrite: true
           name: server-affected
           path: |
             ${{ runner.temp }}/server-affected/server-affected.json
@@ -232,6 +234,8 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
+          # "Re-run failed jobs" uploads again under the same name; a stale copy is replaced, never mixed.
+          overwrite: true
           name: jest-results-server-${{ matrix.shard }}
           path: ${{ runner.temp }}/jest-results/
           if-no-files-found: ignore
@@ -350,6 +354,8 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
+          # "Re-run failed jobs" uploads again under the same name; a stale copy is replaced, never mixed.
+          overwrite: true
           name: jest-results-server-trap-${{ matrix.shard }}
           path: ${{ runner.temp }}/jest-results/
           if-no-files-found: ignore
