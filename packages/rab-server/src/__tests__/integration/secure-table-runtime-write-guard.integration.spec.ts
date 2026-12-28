@@ -157,7 +157,9 @@ describeIfDb('R-8: the runtime login cannot UPDATE / DELETE / TRUNCATE the secur
     `DELETE FROM core.login_history WHERE id = '${randomUUID()}'`,
     `TRUNCATE core.login_history`,
     `DELETE FROM core.user_session WHERE id = '${randomUUID()}'`,
-    `TRUNCATE core.user_session`,
+    // CASCADE: core.login_handoff references user_session, so a plain TRUNCATE already stops at the FK check (0A000)
+    // before any trigger fires; with CASCADE it would empty both, and the guard is what refuses it.
+    `TRUNCATE core.user_session CASCADE`,
   ] as const;
 
   it('abuse: login_history UPDATE / DELETE / TRUNCATE and user_session DELETE / TRUNCATE get 42501 from the guard, with no tenant context', async () => {

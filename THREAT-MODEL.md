@@ -16368,8 +16368,9 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   consequence: any runtime code path (API, Worker, CLI) running a mistaken or injected statement → UPDATE / DELETE /
   TRUNCATE of failed-login evidence or live sessions. For UPDATE / DELETE that meant 0 rows today, and one later policy
   change would have let it erase the lockout count's evidence or every session row. TRUNCATE is not subject to RLS:
-  before R-8 one TRUNCATE by the runtime login would empty either table (the TRUNCATE privilege is inherited from the
-  owner, and no revoke or trigger stood in the way). RLS was the only layer for UPDATE / DELETE and there was no layer for
+  before R-8 one TRUNCATE by the runtime login would empty either table (`TRUNCATE core.user_session CASCADE`, since
+  core.login_handoff references it, also empties login_handoff; the TRUNCATE privilege is inherited from the owner, and
+  no revoke or trigger stood in the way). RLS was the only layer for UPDATE / DELETE and there was no layer for
   TRUNCATE: `retention-purge-functions.integration.spec.ts:356` was red.
 - **Fix (§137 byte for byte).** `core.secure_table_runtime_write_guard()`: plpgsql, SECURITY INVOKER, search_path pinned,
   owned by `rab_secure_owner`, no PUBLIC EXECUTE. Two statement-level BEFORE triggers use it:
@@ -16402,7 +16403,8 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   unchanged.
 - **Tests:** `secure-table-runtime-write-guard.integration.spec.ts` runs as the runtime login, connected as itself. It
   covers:
-  - the five refused statements: 42501 with the guard's message, with and without a tenant context, and a DELETE aimed
+  - the five refused statements (user_session's TRUNCATE with CASCADE: without it the FK check stops it first, 0A000):
+    42501 with the guard's message, with and without a tenant context, and a DELETE aimed
     at a real row touching nothing;
   - what still works: the sign-in INSERTs, last-seen and revoke UPDATEs, the unchanged MFA-SESS-1 refusal, and the N3 / N4
     definers deleting (rolled back);
