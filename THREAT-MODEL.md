@@ -16296,6 +16296,134 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   - `lane-d-mobile-mfa.integration.spec.ts`: an enforced manager's mobile enrol challenge now needs the token, and a
     build without it gets `CLIENT_UPDATE_REQUIRED` and no session.
 
+## 2026-12-27 — Phase B M3: a Venue Manager's default lists are 90 days back plus all future work (owner H40 A, SQL-REVIEW-DB-PRS.md §98 A exactly as written; branch mb/m3-vm-90-day-window; runtime predicate only, no DDL)
+
+- **What changes:** `GET /shifts`, `GET /offers` and `GET /shifts/sent` called by a Venue Manager (`scope.kind === 'venue'`) with no date filter of their own now return only work whose shift starts (for `/offers`: the seat's own start, `COALESCE(lower(sa.period), s.starts_at)`, the same basis as `shiftDateFrom`) at or after `now() - make_interval(days => 90)`, database time. The 90 is a code constant (`modules/scheduling/constants/venue-manager-list-window.ts`), not an environment setting and not a request parameter. `/shifts/sent`'s predicate sits in the `rows` CTE, so the page, `view_total` and every tab count see the same window. Managers (owner or delegated scope) are unchanged.
+- **Actor → action → consequence considered:**
+  - *A Venue Manager tries to widen the window* (`?window=all`, `?daysBack=…`) → 400 (`forbidNonWhitelisted`): there is no parameter to widen it. Explicit dates (`from`+`to` on `/shifts`; `shiftDateFrom`/`shiftDateTo`/`sentAtFrom`/`sentAtTo` on `/offers`) replace the default, as approved (§98 Q-A4), and stay ANDed onto the venue scope, so they can reach older rows only at the caller's own venues; a lone `from` or `to` on `/shifts` is still ignored and so gets the default window.
+  - *A Venue Manager of venue A reads venue B's work* → unchanged: the venue predicate is still the first condition and RLS still applies; the window is ANDed on and can only remove rows. B's request by id is a 404, not a 403.
+  - *History opens an old request by id* (`GET /shifts/sent/:id`) → not windowed (`windowed = !id`, byte-identical statement to before), still the caller's own request at one of their venues, 404 otherwise.
+  - *The client's clock is wrong* → irrelevant: the window is computed by PostgreSQL (`now()`, the transaction start; on the replica the replica's transaction start).
+- **Fail closed:** the permission re-checks (`schedule.view` in each service), scope resolution and the empty-venue early returns run before any row is read, unchanged. No tenant context bound → zero rows (RLS, tested).
+- **Effect on data:** none written; fewer rows read and sent. No index needed (`shift_venue_starts_idx (venue_id, starts_at DESC)` serves `/shifts` and `/shifts/sent`; `/offers`' seat-start expression is not index-searchable and only reads fewer rows).
+- **Client effect (no client change needed; old installed apps get the window at once):** Android's sent-request detail lists "Other responses" from the `/offers` list, so a request older than 90 days opened from History shows its seats (from `/shifts/sent/:id` and the roster) but not the other recipients' responses. Display only; follow-up in the client PRs.
+- **SQL (exactly §98 A, verbatim):** A1 `/shifts/sent` list: `AND s.starts_at >= now() - make_interval(days => 90)` appended to the `rows` WHERE; A2 `/shifts` (TypeORM): `"shift"."starts_at" >= now() - make_interval(days => $k)`; A3 `/offers`: `COALESCE(lower(sa.period), s.starts_at) >= now() - make_interval(days => $k)` in both statements. No migration, no policy, no grant.
+- **Tests:** new `venue-manager-list-window.integration.spec.ts` (real runtime login, tenant context, RLS, HTTP): the ±1 minute boundary and a shift 2 years ahead on all three lists; `/shifts/sent` tab counts equal the windowed rows per view; the caller's own 200-day-old request by id is 200; venue A's manager never sees venue B's rows in any list and gets 404 by id (B's own manager does); another organisation's request carrying the caller's user id is in no list and 404; a Manager still sees their 200-day-old shift and offer; explicit dates win but stay venue-scoped; a lone `from` keeps the window; unknown parameters are 400; the cursor walk neither repeats nor skips; zero rows with no tenant context; the TypeORM `/shifts` statements carry the window (text logged in CI for SQL-REVIEW). `sent-shifts-one-statement.integration.spec.ts` passes `windowed` like the service.
+
+## 2026-12-27 — CI: drafts run light, the full suite runs before a PR goes ready (owner CI capacity (b), 27 Dec 22:40; branch ci/draft-light-full-on-ready; workflows only, no SQL, no app code)
+- **Surface:** `.github/workflows/changed-files.yaml` (a new `full` output), `ci-e2e.yaml`, `ci-server.yaml`,
+  `ci-pdf-equality.yaml` (heavy jobs and gates), `ci-security.yaml` (runs the new check), and
+  `tools/check-ci-full-run-gates.cjs` + `.test.cjs`.
+- **Change.** `full` is `false` only for a `pull_request` event on a **draft** PR **without** the `ci-full` label. Every
+  other case is `true`: a ready PR, a draft with `ci-full`, a push to main, the nightly and manual runs, and any missing
+  or unexpected value. On a light run the heavy jobs (the e2e projects, server integration, the PDF equality run) do not
+  start. Lint, unit and security checks still run. `ci-worker` and `ci-security` are unchanged and run fully on drafts.
+  The three workflows also start on `ready_for_review` and `labeled`, so marking a PR ready, or adding `ci-full`, starts
+  the full run.
+- **Threat:** a required gate (GitHub counts a skipped required check as passing) reports success for a PR whose suite
+  never ran, and the PR merges untested.
+- **Controls.**
+  - Each of the three gates stays `if: always()`. It now also refuses a missing or malformed `full` output, and it
+    **fails** with "LIGHT RUN" whenever a suite is due (a filter output is `true`) and `full` is not `true`. A light
+    draft therefore shows a failing gate, never a passing or skipped one. A PR can only merge after the full run on its
+    latest commit has passed.
+  - The full run's own checks are unchanged: every due suite must have succeeded; a skipped or failed suite fails.
+  - `tools/check-ci-full-run-gates.cjs` runs in `ci-security` (required) on every PR. It parses the workflows and executes
+    the real mode step and each gate's real script against synthetic inputs. It fails if any of the following holds:
+    - a light run, a missing or malformed `full`, or a skipped or failed suite on a full run can pass a gate;
+    - a ready PR, a `ci-full` draft, a push, or an empty value can come out light;
+    - a gate loses `always()`, gains `continue-on-error`, gains a step-level `if:` (a skipped step would make the gate
+      job pass), or drops a heavy job from its `needs`;
+    - a heavy job runs without `full == 'true'` as a top-level `&&` condition (so `… || true` is refused);
+    - the mode step's `env` (event, draft flag, `ci-full` label) or the `full` output wiring (filter job output,
+      `workflow_call` output) is changed;
+    - `ready_for_review` or `labeled` is missing from the triggers.
+
+    Its node:test suite has a mutation for each of these: the mode step (ready PR made light, light on an empty value,
+    an `if:`, the env rewired), both output wirings, each missing trigger, a gate without `always()`, with
+    `continue-on-error`, with a step `if:`, without its light-run or missing-`full` refusal, a heavy job dropped from the
+    `needs`, a heavy job without the condition or with `|| true`, and a missing workflow file.
+- **Not caught by the checker (review #589 I3, not introduced here):** under `pull_request`, a PR's own workflow files and
+  checker decide its gates, so a change that behaves differently only inside GitHub Actions (for example on
+  `GITHUB_ACTIONS`) passes any static check. Review covers this, and gate changes always need the owner's OK before
+  merge.
+- **Residual, stated plainly.** Adding any label re-runs the three workflows, and `cancel-in-progress` cancels the run in
+  flight. The new run computes `full` afresh, so the result stays honest; it only costs CI time. Converting a ready PR
+  back to draft does not start a run; the last full result stands for that commit. A new push to that draft then runs
+  light, and the gates fail until it is ready again. All of the following fail closed or are visible:
+  - **Re-runs keep the original payload.** Re-running a light run after marking the PR ready fails again (it is still a
+    draft event). Re-run the `ready_for_review` run instead, or push.
+  - **Out-of-order events.** A light `synchronize` run that starts after a `ready_for_review` run (rare out-of-order
+    delivery) cancels the full run through the shared concurrency group. The PR is then ready with failing gates until
+    someone re-runs the full run or pushes. It never shows a passing gate.
+  - **`e2e-all-browsers` on a ready PR** now also restarts ci-e2e (the `labeled` trigger) with all three browsers,
+    alongside ci-e2e-cross-browser. That costs CI time only.
+- **SQL:** none.
+
+## 2026-12-27 — BUG-042: manager status, Venue Manager photo and staff archive / restore refuse a platform-admin target; staff edit and photo too (#582 review I2, #583 review L-1 / I-3; branch fix/manager-status-platform-admin-target; no SQL)
+
+**Security finding (§5.8).** Found in the security review of #582 (finding I2), confirmed on main.
+
+- **Severity:** MEDIUM (integrity and availability of the platform administrator's account; needs a signed-in tenant
+  actor who already holds `manager.manage` or the workspace-owner Venue Manager rights in the same organisation; no data
+  disclosure).
+- **Actor → action → consequence:** a CEO (or any holder of `manager.manage`) in an organisation where a platform admin
+  also has a manager profile → `POST /rest/v1/managers/:id/deactivate` → the platform admin's account is suspended,
+  its security version bumped, its workspace memberships suspended and every refresh token revoked: the tenant locks the
+  platform's own administrator out. The same actor could then archive the profile, and later restore or reactivate it.
+  A workspace owner could do the same to a platform admin who is one of their Venue Managers
+  (`/rest/v1/venue-managers/:id/deactivate|reactivate`, which call the same service), and replace or remove that
+  account's profile photo (`/rest/v1/venue-managers/:id/avatar`). The owning manager of a staff member who is a
+  platform admin could archive and restore that staff profile (`/rest/v1/staff/:id/archive|restore`), and edit its
+  name, phone and photo (`PATCH /rest/v1/staff/:id`, `/rest/v1/staff/:id/avatar`; #583 review L-1, Low on its own:
+  no privilege change, but the admin's name in the admin panel and audit views becomes whatever the tenant chose).
+- **A platform admin can hold any profile.** The grant (`PlatformAdminService.grant` from the admin panel, and the
+  `grant-platform-admin` server command) only requires a real, active user, of any kind; there is no database
+  constraint tying `platform_admin` to a manager profile. Only the first-admin bootstrap refuses a staff-only account.
+  So the staff paths are reachable, not theoretical.
+- **Where:** `packages/rab-server/src/modules/manager/services/manager.service.ts` `setActive`, `archive`, `restore`;
+  `packages/rab-server/src/modules/manager/services/venue-manager.service.ts` `uploadAvatar`, `removeAvatar`;
+  `packages/rab-server/src/modules/staff/services/staff.service.ts` `archive`, `restore`, `update`, `uploadAvatar`,
+  `removeAvatar`.
+- **Root cause:** the #264 F2 / N1 defence (`assertPlatformAdminTargetAllowed`, "a tenant-side actor never acts on a
+  platform admin's account") was added to `update`, `resetPassword`, the pending-email / resend / cancel paths and
+  delete (and the shared staff `setEmploymentStatus` behind staff deactivate / reactivate), but not to these
+  status-changing, archive and photo paths.
+- **Fix:** the same check, in the service (layer 2), in the same transaction, right after the target row is locked
+  and before any other rule: 404 ("Manager not found." / "Venue Manager not found.") unless the target is not an active
+  platform admin or the actor is one. Answered by the existing SECURITY DEFINER `core.is_active_platform_admin(uuid)`;
+  fails closed when no answer comes back. `VenueManagerService.setActive` delegates to `ManagerService.setActive`, so it
+  is covered by the same line. Staff `deactivate` / `reactivate` were already guarded through `setEmploymentStatus`
+  (#264 N1); they are now pinned by the tests below too. Other paths checked and already covered: `update`,
+  `resetPassword`, pending-profile actions, delete; `replaceInitialManager` only acts on invited accounts.
+- **Kept closed (I-3):** `modules/manager/__tests__/platform-admin-target-guard-coverage.spec.ts` scans the three
+  services: every method that calls `lockLiveUser` must call `assertPlatformAdminTargetAllowed` after the lock and
+  before its first write, or call a named guarded helper (`findPendingProfileOrFail`, `setEmploymentStatus`, each
+  checked itself). The allow-list for intended exceptions is empty and each entry would need a comment. Negative
+  controls prove the checker flags a missing guard, a guard after a write and a guard only before the lock.
+- **Not in this fix (owner question, #583 review I-1):** venue assignment and Venue Manager team edits on a platform
+  admin's manager profile re-scope only its tenant role and give no platform authority; whether a tenant may do that
+  goes to the owner. Notes and bulk email change no account (I-2) and stay as on main.
+- **404, not 403:** a 403 would confirm that the account exists and is special.
+- **Five layers:** guard and route flag unchanged; service check added here; org-scoped lookups unchanged; RLS and the
+  platform_admin table's own RLS unchanged. No route, flag, policy or grant loosened.
+- **SQL:** none new. The check reuses `core.is_active_platform_admin(uuid)`, already called by
+  `assertPlatformAdminTargetAllowed` on main.
+- **Regression tests:** `src/__tests__/integration/bug-042-manager-status-platform-admin-target.integration.spec.ts`:
+  - a CEO gets 404 on deactivate, archive, restore and reactivate of a platform admin's manager profile; user status,
+    security version, avatar, archive state, memberships and live refresh tokens are unchanged, and no audit row names
+    the target; the same CEO succeeds on an ordinary twin each time (so the 404 is the guard, not a miss);
+  - a platform-admin actor in the same organisation still deactivates, archives, restores and reactivates the platform
+    admin (4 audit rows);
+  - a workspace owner gets 404 on deactivate, reactivate, avatar upload and avatar remove of a platform-admin Venue
+    Manager, with nothing changed (no stored file, no audit row); the ordinary twin succeeds;
+  - the owning manager gets 404 on deactivate, archive, restore, reactivate, profile edit, photo upload and photo
+    remove of a platform-admin staff member (employment status, archive state, user status, name, security version,
+    avatar, stored files, memberships, live refresh tokens unchanged; no audit row); the ordinary twin succeeds each
+    time;
+  - a platform-admin workspace owner still deactivates, archives, restores and reactivates a platform-admin staff
+    member (4 audit rows).
+
 ## 2026-12-26 — Admin sign-in like Twenty, PR 4: the organisation's "Require two-factor" switch and one-time recovery codes issued by the CEO or a platform admin (branch tw-be/pr4-two-factor-switch, stacked on #507; SQL TW-2, TW-3, TW-5 revision 3, TW-7 pending owner H68; INCOMPLETE until then)
 - **What changes.**
   - The organisation gets a "Require two-factor" switch. When it is on, members without a factor must set one up at
