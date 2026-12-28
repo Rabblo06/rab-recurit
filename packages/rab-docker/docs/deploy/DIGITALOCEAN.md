@@ -124,7 +124,7 @@ Agents never create accounts, hold credentials, or change DNS. These steps are y
 6. **First admin:** receive the activation email, activate, enrol your authenticator (§4.12).
 7. **Cutover:** a fresh install (H140; §4.13a is not supported); switch the `api` record and the front end, then turn
    OpenShip / Vercel off. Before you delete or wipe anything, take, store and restore-check the old database's backup
-   (§4.13 step 5), and only then delete the Neon project.
+   (§4.13 "Before wiping an old install", steps 1–4), and only then delete the Neon project.
 8. **Weekly:** run (or watch) the restore drill and keep its record (§5.2).
 
 ## 4. Steps, in order
@@ -682,7 +682,7 @@ a stop: do not wipe.
 ### 4.13a NOT SUPPORTED since owner H140: carrying the test deploy's data over ("P-carry")
 
 > **Not supported.** Owner H140 (2026-12-27 22:55 UTC): production is a fresh install only, and 0.8.0 refuses a 0.6.0
-> database at start (§4.13). If you need the old data, restore your backup (§4.13 step 5) into a **separate** database.
+> database at start (§4.13). If you need the old data, restore your backup (§4.13 "Before wiping an old install", step 3) into a **separate** database.
 > The text below is kept for the record only, in case an upgrade path is ever wanted again; HANDOFF names where the
 > 0.6.0 upgrade code and tests are kept.
 
