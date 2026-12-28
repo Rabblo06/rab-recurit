@@ -373,7 +373,15 @@ login. Set it explicitly in `runtime.env`; it is never committed in a compose fi
 
    The release is rollback-safe only if every pending migration only **adds** (tables, nullable or defaulted columns, indexes, functions, policies) and drops, renames, retypes or narrows nothing the previous image uses. Otherwise rollback is a restore (3.6b). Get the owner's go-ahead.
 
-**3.2a Supported upgrade window (Phase X U-1).** The API's migrate step upgrades an existing database only when its ledger
+**3.2a Supported upgrade window: 0.8.0 is fresh install only (H140, owner decision 2026-12-27).** 0.8.0 upgrades no
+existing database. A database of 0.6.0, 0.7.x, R254, R256 or any other earlier release is refused at start with exit 65
+(`FreshInstallRequiredError`: "fresh install required; restore your backup into a separate database if you need old
+data"). Nothing is applied, and `--force` does not skip it. Install fresh: take and check the backup first (developer
+guide `packages/rab-docs/developers/deployment.mdx`, "Before wiping an old install"), then run section 2 with
+`CREWFLOW_MIGRATE_ON_START=true` on the first start. Later releases upgrade only from the versions in their
+`CREWFLOW_PREVIOUS_VERSIONS` entry. The paragraph below describes the pre-0.8.0 window and is kept for history only.
+
+*Historical (before 0.8.0, Phase X U-1):* The API's migrate step upgrades an existing database only when its ledger
 is at or past a supported release: R254 (rab/v0.4.0, cd7c7e32, 4c38aa1a) or R256 (0e0a6edd, main). A partial upgrade (a
 failed or interrupted earlier start) resumes. Anything older or unrecognised is refused with exit 65
 (`UnsupportedUpgradeStartError`, "Upgrades are supported only from R254, R256 or later"), nothing is applied, and the API
@@ -395,7 +403,7 @@ Redis problem there is only a WARNING.
   ```
   Use `0600` and keep a copy off the host, or snapshot the volume with the stack stopped. Test restores periodically.
 - Check that the backup is non-empty and record where it is. **No backup, no upgrade.**
-- **Upgrading to 0.6.0 (OWNER-DB-ULTIMATE Part B, owner decision 2026-11-14): back up the database before deploying
+- *Historical, not supported by 0.8.0 (H140):* **Upgrading to 0.6.0 (OWNER-DB-ULTIMATE Part B, owner decision 2026-11-14): back up the database before deploying
   0.6.0. Going back to an image older than 0.6.0 (e.g. R256) is only possible by restoring that backup.** Why: 0.6.0
   adds the upgrade logbook `core.upgrade_migration` (owner `rab_secure_owner`, five policies, ENABLE + FORCE RLS). An older
   image's semantic-posture boot gate compares the database with ITS golden and reads those objects as drift: measured with

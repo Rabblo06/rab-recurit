@@ -38,13 +38,40 @@ Workspace provisioning has one path (Part C4). The API builds a new workspace's 
 
 The operational procedure (per-service environment variable names, migration phases, rollback) is in the production release runbook. Values are never committed.
 
-### Upgrading to 0.6.0
+### Fresh install only (0.8.0)
 
-1. **Back up the database before deploying 0.6.0.** Going back to an image older than 0.6.0 (for example R256) is only possible by restoring that backup. Take it as the runbook's mandatory pre-upgrade backup describes (`packages/rab-docker/docs/release/OWNER-LOGIN-DEPLOYMENT.md`, section 3.3) and record where it is.
-2. Deploy as usual: `docker compose pull && docker compose up -d`.
-3. Check that `/readyz` returns 200 with `upgradeFailed: false` (`/healthz` never shows it).
+0.8.0 installs fresh. It does not upgrade a database from 0.6.0, 0.7.x, R256 or any older release (owner decision H140, 2026-12-27). The upgrade floor is 0.8.0: later releases upgrade only from the versions listed for them in `CREWFLOW_PREVIOUS_VERSIONS`, which for 0.8.0 is none.
 
-Why restoring is the only way back: 0.6.0 adds the upgrade logbook (`core.upgrade_migration`, with its row-level security policies and grants). An older image's start-up security check compares the database with what that older code expects. It sees the logbook as unexpected security objects and refuses to start. This was measured with R256 on a 0.6.0 database. To go back, restore the backup from step 1, then start the previous release with its own compose files.
+An older database is refused at start. The API exits 65, applies nothing, logs `fresh install required; restore your backup into a separate database if you need old data`, and stays down. `--force` does not skip this. There is no upgrade path from 0.6.0.
+
+1. **If an old install exists, back it up first.** Follow [Before wiping an old install](#before-wiping-an-old-install) below. Do not skip it.
+2. **Start on an empty database.** Use a new database, or the bundled `db` on a new volume. Follow the runbook's fresh install (`packages/rab-docker/docs/release/OWNER-LOGIN-DEPLOYMENT.md`, section 2).
+3. **Keep `CREWFLOW_MIGRATE_ON_START=true` on the first start.** Every deploy compose file pins it on `rab-api`, so don't override it. The first start applies every migration and writes the first upgrade-logbook row, which later releases need. Without that row, a later release with pending migrations is refused (exit 65). Once data exists there is no supported way to recover from that: start over on an empty database.
+4. Deploy: `docker compose pull && docker compose up -d`. Check that `/readyz` returns 200 with `upgradeFailed: false` (`/healthz` never shows it).
+5. **Need the old data?** Restore your backup into a separate database or server, never into the new install's database. 0.8.0 does not read it, and no tool copies data across.
+
+### Before wiping an old install
+
+Wipe nothing until all four steps are done:
+
+1. **Take a full backup.** Use `pg_dump` as the cluster superuser, or a provider snapshot. The app login (`crewflow_owner`) cannot take one: tables with forced row-level security dump empty. On the bundled database, run from the operator's shell with `PGPASSWORD` set to `PG_DATABASE_PASSWORD`, never on the command line:
+   ```bash
+   docker compose exec -T -e PGPASSWORD db pg_dumpall -U postgres --roles-only > /var/backups/crewflow-before-0.8.0-roles.sql
+   docker compose exec -T -e PGPASSWORD db pg_dump -U postgres -d crewflow -Fc > /var/backups/crewflow-before-0.8.0.dump
+   ```
+   The roles file is needed because the database's policies and grants name Crewflow's roles.
+2. **Store both files safely.** Set them to `0600` and keep copies off the host. The dump holds every tenant's data, and the roles file holds password hashes.
+3. **Check that it restores, on a throwaway database.** Use a separate, disposable PostgreSQL of the old install's major version (16, 17 or 18; the example uses 16), never the old or the new install:
+   ```bash
+   docker run -d --name crewflow-restore-check -e POSTGRES_PASSWORD=<throwaway> postgres:16
+   docker exec -i crewflow-restore-check psql -U postgres -v ON_ERROR_STOP=0 < /var/backups/crewflow-before-0.8.0-roles.sql
+   docker exec -i crewflow-restore-check createdb -U postgres crewflow
+   docker exec -i crewflow-restore-check pg_restore -U postgres -d crewflow --exit-on-error < /var/backups/crewflow-before-0.8.0.dump
+   ```
+   `pg_restore` must exit 0. The roles step reports one harmless error, because the `postgres` role already exists. Then sign in to the throwaway server as `postgres` and check that your data is there: for example, the number of organisations and staff matches the old install. Afterwards remove it with `docker rm -f crewflow-restore-check`. On a managed provider, restore the snapshot to a new instance and check it the same way.
+4. **Only then wipe** the old database or volume.
+
+Earlier upgrade notes (0.6.0) are kept in git history only. 0.8.0 does not support them.
 
 **Render is retired.** `render.yaml` was removed on 2026-10-23: it described the pre-cutover database roles and migrated at start, which the current guards refuse. Removing the file does not stop any Render service that still exists. Suspend or delete those services in the Render dashboard.
 
