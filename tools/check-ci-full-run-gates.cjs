@@ -3,14 +3,14 @@
 /**
  * CI capacity (owner 2026-12-27 22:40): "Drafts run light tests, and the full suite runs before a PR goes ready."
  *
- * A draft pull request without the `ci-full` label is a LIGHT run: ci-e2e, ci-server and ci-pdf-equality skip their heavy
- * suites. This check proves, from the workflow files themselves, that such a skip can never turn into a passing required
+ * A draft pull request without the `ci-full` label is a LIGHT run: ci-e2e, ci-server, ci-worker (since CI speed Step 2) and
+ * ci-pdf-equality skip their heavy suites. This check proves, from the workflow files themselves, that such a skip can never turn into a passing required
  * gate on a ready pull request (or on main, the nightly schedule or a manual run):
  *
  *   1. .github/workflows/changed-files.yaml computes `full`, and its step answers 'false' ONLY for a pull_request event on a
  *      draft without the ci-full label. The step's own shell is executed here for every combination (and for missing or
  *      unexpected values, which must be a full run). The output is wired through the job and the workflow_call outputs.
- *   2. Each gated workflow (ci-e2e, ci-server, ci-pdf-equality) is triggered on ready_for_review and labeled as well as
+ *   2. Each gated workflow (ci-e2e, ci-server, ci-worker, ci-pdf-equality) is triggered on ready_for_review and labeled as well as
  *      opened/synchronize/reopened, so marking a light draft ready (or adding ci-full) starts its full run.
  *   3. Each gate job always runs (`if: always()`, no continue-on-error anywhere in it) and depends on `changed`.
  *   4. Each gate's own Python is executed here with synthetic `needs` results: a light run with something to run FAILS
@@ -18,7 +18,7 @@
  *      suite succeeded; nothing to run passes in both modes.
  *   5. Each heavy job's `if:` requires full == 'true' (what actually saves the capacity on a draft).
  *
- * CI speed Step 2 (owner 2026-12-28) adds, for these three and for ci-security:
+ * CI speed Step 2 (owner 2026-12-28) adds, for these four and for ci-security:
  *   6. The gate's `if:` is exactly always(), never `!cancelled()` (in a cancelled run that gate would be "skipped", and
  *      branch protection counts a skipped required check as passing; always() runs it and it fails). A required gate workflow has no paths/paths-ignore on pull_request (a required check that never starts
  *      blocks the merge), and cancels in progress only on pull_request: a push to main is grouped by its own commit.
@@ -26,7 +26,7 @@
  *      pull_request, and groups a push by its commit when it has a push trigger; no workflow path-filters its push trigger
  *      (owner rule: nothing skipped on main).
  *   7. ci-security: CodeQL, rls-coverage and image-gate are skipped only on a pull_request whose `changes` succeeded and
- *      whose output for that job (code, rls, image) is exactly 'false' (each job's `if:` is checked verbatim), and the
+ *      whose output for that job (code, rls, image_paths) is exactly 'false' (each job's `if:` is checked verbatim), and the
  *      gate's Python, run here, accepts that skip and nothing else (push, schedule, dispatch, a failed filter, a missing
  *      output or any other job skipped all FAIL).
  *
@@ -359,6 +359,6 @@ if (require.main === module) {
     console.error(`${problems.length} problem(s): a light (draft) run could pass a required gate, or a ready PR could skip its full run.`);
     process.exit(1);
   }
-  console.log('ci-e2e, ci-server and ci-pdf-equality: a light draft run never passes a gate; ready_for_review and ci-full start the full run.');
+  console.log('ci-e2e, ci-server, ci-worker and ci-pdf-equality: a light draft run never passes a gate; ready_for_review and ci-full start the full run.');
   console.log('ci-security: CodeQL, rls-coverage and image-gate skip only on a pull_request whose change filter said false; every gate always starts and never cancels main.');
 }
