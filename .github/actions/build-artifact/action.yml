@@ -4,8 +4,10 @@ description: >-
   outputs into one tar, records its SHA-256 and uploads it as an artifact of THIS workflow run. `download` (in each test
   shard) fetches that artifact from this run only, refuses it unless its SHA-256 equals the one `prepare` recorded (passed
   in through the job output), refuses to unpack over an existing build output, and unpacks it. A shard therefore tests
-  exactly the build `prepare` made from the same commit, never a build from a cache, another run, another branch or a
-  pull request. Built code is never put in the Actions cache.
+  exactly the build `prepare` made from the same commit, never a build from another run, another branch or a pull
+  request. `prepare`'s own Nx build may replay an Nx cache entry (content-hashed by Nx, written only by pushes to main,
+  the same trust as before this action); the shards never read a cache for built code, and built code is never put in
+  the Actions cache by this action.
 
 inputs:
   mode:

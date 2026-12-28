@@ -49,6 +49,10 @@ jobs:
     outputs:
       db_sha256: ${{ steps.testdb.outputs.sha256 }}
       build_sha256: ${{ steps.build.outputs.sha256 }}
+      # The shard matrix of `test` and `test-search-path-trap`, written by the plan from its own count (review L-1): the
+      # number 3 appears once, in the plan step, and the matrix can never have fewer legs than the plan has shards.
+      shards: ${{ steps.plan.outputs.shards }}
+      shard_count: ${{ steps.plan.outputs.shard_count }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -73,6 +77,7 @@ jobs:
       # The shard-union check: worker-scan-adapters (run first, alone, in shard 1) plus the 3 shards of every other file
       # must be exactly the files Jest lists, each once, or prepare fails.
       - name: Shard plan (every Worker test file in exactly one shard)
+        id: plan
         run: |
           mkdir -p "${RUNNER_TEMP}/worker-plan"
           node tools/ci-jest-shard-plan.cjs plan --config packages/rab-worker/jest.config.ts --shards 3 \
@@ -98,12 +103,12 @@ jobs:
     if: needs.changed.outputs.worker == 'true' && needs.changed.outputs.full == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    # CI speed Step 2: 3 shards, one restored database each. fail-fast off: every shard reports, and the gate fails if ANY
+    # CI speed Step 2: 3 shards (prepare's plan decides), one restored database each. fail-fast off: every shard reports, and the gate fails if ANY
     # shard failed or was cancelled (needs.test.result is then 'failure' / 'cancelled').
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: ${{ fromJSON(needs.prepare.outputs.shards) }}
     services:
       redis:
         # redis:7-alpine index digest, read 2026-11-18 (7.4.12); equal to .github/ci-images/redis (Dependabot renews both)
@@ -192,6 +197,7 @@ jobs:
       - name: Worker tests
         env:
           SHARD: ${{ matrix.shard }}
+          SHARD_COUNT: ${{ needs.prepare.outputs.shard_count }}
         run: |
           set -euo pipefail
           set -a; source "${RUNNER_TEMP}/test-database.env"; set +a
@@ -225,13 +231,13 @@ jobs:
             results+=("${RUNNER_TEMP}/jest-results/worker-scan-adapters.json")
           fi
           npx nx run-many -t test -p rab-worker --excludeTaskDependencies --skip-nx-cache --runInBand --testTimeout=180000 --output-style=stream \
-            "--cacheDirectory=${GITHUB_WORKSPACE}/.cache/jest" '--testFile=^(?!.*worker-scan-adapters\.integration)' "--shard=${SHARD}/3" \
+            "--cacheDirectory=${GITHUB_WORKSPACE}/.cache/jest" '--testFile=^(?!.*worker-scan-adapters\.integration)' "--shard=${SHARD}/${SHARD_COUNT}" \
             --json "--outputFile=${RUNNER_TEMP}/jest-results/worker-rest-${SHARD}.json" || status=$?
           results+=("${RUNNER_TEMP}/jest-results/worker-rest-${SHARD}.json")
           node -e 'const fs=require("fs");for(const f of process.argv.slice(1)){if(!fs.existsSync(f)){console.log(`no jest result: ${f}`);continue}const r=JSON.parse(fs.readFileSync(f,"utf8"));for(const t of r.testResults){const n=s=>t.assertionResults.filter(a=>a.status===s).length;const name=t.name.split(/[\\/]/).slice(-2).join("/");if(t.status!=="passed"||n("failed"))console.log(`FAILED-FILE ${name} passed=${n("passed")} failed=${n("failed")}${t.testExecError||(!t.assertionResults.length&&t.failureMessage)?" (file failed to run)":""}`)}console.log(`jest ${f.split(/[\\/]/).pop()}: suites=${r.numTotalTestSuites} failedSuites=${r.numFailedTestSuites} tests=${r.numTotalTests} failed=${r.numFailedTests}`)}' "${RUNNER_TEMP}"/jest-results/*.json
           # Shard union, run side: exactly the files prepare's plan gave this shard ran (shard 1: worker-scan-adapters too),
           # none missing, none extra, none failed, something passed. A missing result file fails here.
-          node tools/ci-jest-shard-plan.cjs verify --plan "${RUNNER_TEMP}/plan/worker-shard-plan.json" --shard "$SHARD" --results "${results[@]}" || status=1
+          node tools/ci-jest-shard-plan.cjs verify --plan "${RUNNER_TEMP}/plan/worker-shard-plan.json" --shard "$SHARD" --shard-count "$SHARD_COUNT" --results "${results[@]}" || status=1
           exit $status
       # Per-file durations for a later worker jest-shard-timings.json (tools/jest-shard-timings.cjs; take them from main).
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -358,11 +364,11 @@ jobs:
     if: needs.changed.outputs.worker == 'true' && needs.changed.outputs.full == 'true' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    # The same 3-shard plan as `test`.
+    # The same plan (and so the same shards) as `test`.
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: ${{ fromJSON(needs.prepare.outputs.shards) }}
     services:
       redis:
         # redis:7-alpine index digest, read 2026-11-18 (7.4.12); equal to .github/ci-images/redis (Dependabot renews both)
@@ -418,6 +424,7 @@ jobs:
       - name: Worker tests under the search_path trap
         env:
           SHARD: ${{ matrix.shard }}
+          SHARD_COUNT: ${{ needs.prepare.outputs.shard_count }}
         run: |
           set -euo pipefail
           set -a; source "${RUNNER_TEMP}/test-database.env"; set +a
@@ -434,10 +441,10 @@ jobs:
             results+=("${RUNNER_TEMP}/jest-results/trap-worker-scan-adapters.json")
           fi
           npx nx run-many -t test -p rab-worker --excludeTaskDependencies --skip-nx-cache --runInBand --testTimeout=180000 --output-style=stream \
-            "--cacheDirectory=${GITHUB_WORKSPACE}/.cache/jest" '--testFile=^(?!.*worker-scan-adapters\.integration)' "--shard=${SHARD}/3" \
+            "--cacheDirectory=${GITHUB_WORKSPACE}/.cache/jest" '--testFile=^(?!.*worker-scan-adapters\.integration)' "--shard=${SHARD}/${SHARD_COUNT}" \
             --json "--outputFile=${RUNNER_TEMP}/jest-results/trap-worker-rest-${SHARD}.json" || status=$?
           results+=("${RUNNER_TEMP}/jest-results/trap-worker-rest-${SHARD}.json")
-          node tools/ci-jest-shard-plan.cjs verify --plan "${RUNNER_TEMP}/plan/worker-shard-plan.json" --shard "$SHARD" --results "${results[@]}" || status=1
+          node tools/ci-jest-shard-plan.cjs verify --plan "${RUNNER_TEMP}/plan/worker-shard-plan.json" --shard "$SHARD" --shard-count "$SHARD_COUNT" --results "${results[@]}" || status=1
           exit $status
       - name: Stop PostgreSQL
         if: always()

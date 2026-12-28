@@ -96,6 +96,13 @@ const RUN_LAST = Object.freeze([
  */
 const RUN_FIRST = Object.freeze(['src/__tests__/upgrade-ledger/ledger-http.integration.spec.ts']);
 
+/*
+ * Both pin lists are project-relative (relKey), and since CI speed Step 2 (2026-12-28) rab-worker's jest.config.ts uses this
+ * sequencer too: a file at one of these paths in ANY project using it is pinned the same way. Today every entry is a
+ * rab-server path and rab-worker has no file at any of them; a worker file that needs no pin must not be created at one of
+ * these paths (or scope the lists by project first). Review I-4.
+ */
+
 /**
  * Pure: `ordered` keeps its order, with the RUN_FIRST keys moved to the front and the RUN_LAST keys to the end, each in its
  * list's order. Exported for the unit test.

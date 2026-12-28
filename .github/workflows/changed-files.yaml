@@ -278,13 +278,17 @@ jobs:
               - '!**/*.jpeg'
               - '!**/*.gif'
               - '!**/*.webp'
-      # Fail safe: on a pull request where either filter step did not succeed, every output is 'true' (the job outputs read this step
+      # Fail safe: on a pull request where either filter step did not succeed, or the file list may be truncated, every output is 'true' (the job outputs read this step
       # before the filter's own, possibly partial, outputs).
       - name: The change filter failed, every suite
         id: fallback
-        if: github.event_name == 'pull_request' && (steps.filter.outcome != 'success' || steps.code.outcome != 'success')
+        # Review L-2: GitHub's pull-request files API lists at most 3,000 files, so a bigger PR would be filtered on a
+        # truncated list (a suite whose files are all past the cap would read 'false'). The payload's changed_files is the
+        # true count: at 3,000 or more, every suite runs.
+        if: github.event_name == 'pull_request' && (steps.filter.outcome != 'success' || steps.code.outcome != 'success' || github.event.pull_request.changed_files >= 3000)
         env:
           OUTCOME: ${{ steps.filter.outcome }}/${{ steps.code.outcome }}
+          CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
         run: |
-          echo "::warning::the change filters ended '${OUTCOME}': running every suite"
+          echo "::warning::the change filters ended '${OUTCOME}' with ${CHANGED_FILES} changed files: running every suite"
           { for k in server worker front mobile shared ui e2e rls image code; do echo "$k=true"; done; echo "docker=true"; } >> "$GITHUB_OUTPUT"

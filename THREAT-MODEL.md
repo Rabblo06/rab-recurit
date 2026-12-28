@@ -16374,14 +16374,20 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   - Every shard then runs `verify` on its Jest `--json` results: exactly its planned files ran (none missing, none extra,
     none twice), no file failed or failed to run, no test failed, at least one passed; a missing result file fails. The
     gate needs the whole matrix: `needs.test.result` is `failure` or `cancelled` when any one shard is.
+  - The worker matrix, every `--shard=i/N` and `verify --shard-count` all come from the plan's own count (prepare's
+    outputs), and `verify` refuses a matrix size that differs from the plan's, so a planned shard can never lack a leg
+    (review L-1; a test in `ci-jest-shard-plan.test.cjs` fails on a literal matrix or `/N` in any job that runs `verify`).
+  - A pull request with 3,000 or more changed files (the limit of GitHub's PR-files API, review L-2) runs every suite.
   - Worker shards now pass `--skip-nx-cache` (Nx does not hash the `--shard` argument, so a cached shard could otherwise
     be replayed as another, or as main's earlier result).
 - **Threat 3, build and cache reuse: a shard tests a stale, foreign or poisoned build.**
   - Built code a test imports goes ONLY through `build-artifact`: a tar uploaded by `prepare` in the same run, its SHA-256
     passed through `prepare`'s job output, checked before unpacking (no expected hash, or a different one, refuses), never
     unpacked over an existing build output, absolute and `..` paths refused. `download-artifact` without a run id reads
-    the current run only. Built code is never put in the Actions cache. The shards run Nx with `--excludeTaskDependencies`
-    so Nx cannot substitute another build.
+    the current run only. The shards run Nx with `--excludeTaskDependencies` so Nx cannot substitute another build.
+    `prepare`'s own Nx build may replay an Nx cache entry (content-hashed by Nx, written only by pushes to main): the
+    same trust as before this change, and the one cache read on the path of built code. This change puts no built code
+    in the Actions cache.
   - `test-cache` holds only Jest's transform/haste-map cache and Node's compile cache, which Jest and Node key by content
     (file content, config, transformer and V8 version) themselves. It is written only by the nightly schedule on
     `refs/heads/main`; a pull request never writes an entry main restores (GitHub's cache scope also keeps a PR's entries

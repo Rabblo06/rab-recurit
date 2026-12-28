@@ -21,7 +21,11 @@
  * Usage:
  *   node tools/ci-jest-shard-plan.cjs plan --config packages/rab-server/jest.config.ts --shards 4 --out plan.json
  *        [--affected server-affected.json] [--first <regex> --rest <regex>]
- *   node tools/ci-jest-shard-plan.cjs verify --plan plan.json --shard 2 --results a.json [b.json ...]
+ *   node tools/ci-jest-shard-plan.cjs verify --plan plan.json --shard 2 --shard-count 4 --results a.json [b.json ...]
+ *
+ * `plan` also writes `shard_count` and `shards` (the JSON list 1..N) to $GITHUB_OUTPUT: the workflows build their shard
+ * matrix and every `--shard=i/N` from those outputs, so the plan and the matrix cannot drift apart (review L-1). `verify`
+ * refuses a --shard-count that differs from the plan's (a matrix that is not the plan's).
  *
  * Paths in the plan are workspace-relative with forward slashes. Fails closed: any doubt is an error, never a pass.
  */
@@ -53,6 +57,7 @@ function parseArgs(argv) {
     else if (k === '--rest') o.rest = v;
     else if (k === '--plan') o.plan = v;
     else if (k === '--shard') o.shard = Number(v);
+    else if (k === '--shard-count') o.shardCount = Number(v);
     else throw new Error(`unknown argument ${k}`);
     i += 1;
   }
@@ -126,6 +131,13 @@ function checkPlan({ all, first = [], rest, shards, related }) {
   return problems;
 }
 
+/** The matrix inputs, from the plan's own count: shard_count=N and shards=[1..N]. */
+function writeOutputs(shardCount) {
+  const lines = [`shard_count=${shardCount}`, `shards=${JSON.stringify(Array.from({ length: shardCount }, (_, i) => i + 1))}`];
+  if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, `${lines.join('\n')}\n`);
+  process.stdout.write(`${lines.join('\n')}\n`);
+}
+
 function plan(o) {
   if (!o.config || !o.out) throw new Error('plan needs --config and --out');
   if (!!o.first !== !!o.rest) throw new Error('--first and --rest go together');
@@ -152,6 +164,7 @@ function plan(o) {
   if (mode === 'none') {
     const p = { version: 1, config, mode, shardCount, all: [], first: [], shards: Array.from({ length: shardCount }, () => []) };
     fs.writeFileSync(o.out, `${JSON.stringify(p, null, 2)}\n`);
+    writeOutputs(shardCount);
     process.stdout.write(`${config}: selection 'none', no test file runs; every shard must report no result\n`);
     return 0;
   }
@@ -170,6 +183,7 @@ function plan(o) {
   }
   const p = { version: 1, config, mode, shardCount, all, first, shards };
   fs.writeFileSync(o.out, `${JSON.stringify(p, null, 2)}\n`);
+  writeOutputs(shardCount);
   process.stdout.write(
     `${config}: ${all.length} test files (${mode}) = ${first.length} first + ${shards.map((s) => s.length).join(' + ')} in ${shardCount} shard(s); every file in exactly one shard\n`,
   );
@@ -177,9 +191,10 @@ function plan(o) {
 }
 
 /** Pure: checks one shard's Jest results against the plan. `results` = [{ file, json }] (json undefined = missing). */
-function verifyShard(p, shard, results) {
+function verifyShard(p, shard, results, shardCount) {
   const problems = [];
   if (!p || p.version !== 1 || !Array.isArray(p.shards) || !Array.isArray(p.first)) return ['the plan is missing or malformed'];
+  if (shardCount !== p.shards.length) return [`the matrix runs ${shardCount} shard(s) but the plan has ${p.shards.length}: refusing`];
   if (!Number.isInteger(shard) || shard < 1 || shard > p.shards.length) return [`shard ${shard} is not in the plan (1..${p.shards.length})`];
   const expected = new Set([...p.shards[shard - 1], ...(shard === 1 ? p.first : [])]);
   const ran = [];
@@ -225,7 +240,7 @@ function verify(o) {
       return { file, json: null };
     }
   });
-  const problems = verifyShard(p, o.shard, results);
+  const problems = verifyShard(p, o.shard, results, o.shardCount);
   if (problems.length) {
     for (const x of problems.slice(0, 100)) process.stderr.write(`::error::${x}\n`);
     process.stderr.write(`shard ${o.shard}: ${problems.length} problem(s)\n`);
