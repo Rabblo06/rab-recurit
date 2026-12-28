@@ -16228,3 +16228,25 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   - *Auth / tenancy:* unchanged. The reconnect is the same Bearer request through `ApiClient`, re-authorised by the server every time.
 - **SQL:** none. **Server:** no change.
 - **Tests:** `test/realtime_connection_service_test.dart`, group "R2 item 6": the reset window bounds at random 0 / 0.5 / 0.999, a reset is not the old 0.5–1 s retry, a reset after a held connection is spread, only the first retry is spread, the watchdog drop stays 0.5–1 s. The old "a network error keeps 0.5–1 s" test now fails the request before the stream opens (`failNextStreams`). Turning the change off fails 6 of them.
+
+## 2026-12-28 — F9 (Android/Flutter): the real-time stream refreshes its token ahead and hands over make-before-break (approved R1–R3 plan, L1 in phase-c-REALTIME-LEFT; branch feat/f9-mobile-make-before-break on R2 item 6; client only, no SQL, no server change)
+
+- **What changed:** `packages/rab-mobile/lib/core/realtime/realtime_connection_service.dart` and an additive `ApiClient.refreshAccessTokenAhead` plus `AccessTokenExpiry` in `lib/core/api/api_client.dart`. The server already closes a Bearer stream at its access token's `exp` (`realtime-gateway.controller.ts:188-199`, `:348`). At a jittered 60–120 s before that `exp` the phone now refreshes the token through `ApiClient`'s existing single-flight refresh, opens a second stream, and closes the first only after the second sent its first line. This is the same behaviour as iPhone #487 (`RealtimeClient.swift`).
+- **Bounds:**
+  - The `exp` is read from the token, never assumed, so today's 15-minute and #499's 30-minute lifetimes both work.
+  - At most one refresh-ahead per half token lifetime.
+  - No handover is armed sooner than 30 s after a stream opened.
+  - At most two streams of this client are open at once; the per-user cap is 3, and a 429 there keeps the current stream.
+  - The second stream is given up after one keepalive without a line.
+  - An unreadable token arms nothing: today's behaviour.
+- **Threats:**
+  - *A token payload read without verification (integrity):* used only to decide WHEN to refresh. The server verifies every request and every stream as before. A forged or odd `exp` can at worst make the phone refresh at most once per half lifetime, or not at all. The parsed value is bounded: 8 KiB of input at most and a lifetime capped at 24 h.
+  - *Idle sessions kept alive by the automatic refresh (session policy):* no change. `/auth/refresh` checks `idle_expires_at` but never extends it (`refresh-token.service.ts:215-233`). The stream is background traffic (`X-Crewflow-Background: 1`), so an unattended phone still reaches its idle timeout, then the refresh is refused and the session ends.
+  - *A refused refresh:* ends the session exactly as a refused 401-refresh does: tokens cleared, `onSessionExpired`, and the service stops. A refresh that changed identity mid-flight clears nothing (CF-36). A network failure or 5xx keeps the stream and touches no token.
+  - *Refresh-token rotation races:* none new. The same single-flight `_refreshAccessToken` is used, and it is skipped when the stored token already outlives the stream's.
+  - *Load on the API (availability):* one refresh and one extra stream request per stream lifetime, spread over 60 s, instead of a reconnect at `exp`. No change to limits.
+  - *Auth / tenancy:* unchanged. Every stream is the same Bearer request, re-authorised by the server, and the identity generation is re-checked before the handover lands.
+- **SQL:** none. **Server:** no change.
+- **Tests:**
+  - `test/realtime_connection_service_test.dart`, group "F9 (R2) make-before-break" (11 tests): due time from `exp`; the second stream uses the refreshed token; make-before-break order; the chain plans from the new token; a quiet old stream reconciles; the given-up second stream; 429 keeps the first; a refused refresh stops; a network failure keeps the stream; a rotated stored token is not refreshed again; too-short and opaque tokens arm nothing; background cancels; and the half-lifetime cooldown, which fails with the cooldown removed.
+  - `test/access_token_expiry_test.dart` (4 tests): the reader, including malformed and over-long tokens.
