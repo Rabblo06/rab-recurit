@@ -824,4 +824,55 @@ describeIfDb('H103: change your own email, like Twenty (integration)', () => {
     expect((await http().post('/rest/v1/auth/mfa/disable').set(bearer(token)).send({ currentPassword: me.password, code: codeAt(secret, 1) })).status).toBe(200);
     await expectCancelledBySecurityReset(me, link, before.email, AuditAction.MFA_DISABLED);
   });
+
+  // #557 delta review L2: the same H123 refusal with the REAL "Require two-factor" switch (#512), turned on and off by the
+  // organisation's CEO through its own route. No spy, so the policy, the store and the confirm path are all real.
+  it('ABUSE (owner H123, real switch): the CEO turns "Require two-factor" on → request and confirm 403 STEP_UP_MFA_ENROLMENT_REQUIRED, nothing changes; switched off again, the open link works', async () => {
+    const { organisation, managers } = await seededOrg('own30');
+    const me = managers[0]!;
+    const ceo = await factory.createCeo(organisation);
+    const ceoToken = await webToken(ceo);
+    const setSwitch = async (on: boolean) => {
+      const res = await http().patch('/rest/v1/workspace/security/two-factor').set(bearer(ceoToken)).send({ twoFactorRequired: on });
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({ twoFactorRequired: on });
+    };
+    // Signed in and the change opened BEFORE the switch goes on (turning it on revokes no session).
+    const token = await webToken(me);
+    const target = freshEmail('own30-new');
+    expect((await changeEmail(token, { newEmail: target })).status).toBe(202);
+    const link = await knownToken(me.userId);
+    const before = await userRow(me.userId);
+    const [opened] = await openRequests(me.userId);
+
+    await setSwitch(true);
+    try {
+      expect((await profile(token)).body).toMatchObject({ canChangeEmail: false, emailChangeBlockedReason: 'TWO_FACTOR_ENROLMENT_REQUIRED' });
+
+      const other = freshEmail('own30-other');
+      const requested = await changeEmail(token, { newEmail: other });
+      expect(requested.status).toBe(403);
+      expect(requested.body).toMatchObject({ code: 'STEP_UP_MFA_ENROLMENT_REQUIRED', reason: 'ORGANISATION_REQUIRES_TWO_FACTOR' });
+      expect(await outboxTo(other, VERIFY_SUBJECT)).toBe(0);
+
+      const confirmed = await confirm(link);
+      expect(confirmed.status).toBe(403);
+      expect(confirmed.body).toMatchObject({ code: 'STEP_UP_MFA_ENROLMENT_REQUIRED', reason: 'ORGANISATION_REQUIRES_TWO_FACTOR', message: CONFIRM_ENROLMENT_REQUIRED_MESSAGE });
+      expect(JSON.stringify(confirmed.body)).not.toContain(target);
+
+      // Nothing written: same email and security version, the same single open request, no confirmation audit.
+      expect(await userRow(me.userId)).toEqual(before);
+      const still = await openRequests(me.userId);
+      expect(still).toHaveLength(1);
+      expect(still[0]!.id).toBe(opened!.id);
+      expect(await audits(me.userId, 'user.email_change_confirmed')).toHaveLength(0);
+      // No oracle: a link that is not open is still the ordinary 400.
+      expect((await confirm(randomBytes(32).toString('hex'))).status).toBe(400);
+    } finally {
+      await setSwitch(false);
+    }
+
+    expect((await confirm(link)).status).toBe(200);
+    expect((await userRow(me.userId)).email).toBe(target);
+  });
 });
