@@ -9,6 +9,7 @@
  *   complete cases of 0.7.0 are REWRITTEN against a 0.7.0-complete baseline (complete070: a 0.6.0-complete copy upgraded by
  *   ONE real 0.7.0 start, in process, the code pinned to 0.7.0 by the testUpgrade seam); the 0.6.0-complete database
  *   becomes a refusal case of its own (NEW).
+ *   (The table below is the pre-H140 restatement of #353; the H140 list after it supersedes every row it names.)
  *   fresh             an EMPTY database                                   ok, the whole chain (floor not consulted)
  *   R254              a v0.4.0 / cd7c7e32 / 4c38aa1a ledger + tenant rows  65 behind: the floor passes, the previous-version
  *                                                                          check refuses (never adopts), nothing applied,
@@ -28,6 +29,38 @@
  *   wrong database    the guard names another database                     67 identity (MigrationSessionDatabaseError)
  *   legacy login      the cluster superuser on an R254 database            N1 still refuses there (UnapprovedProduction…)
  *
+ * H140 (owner decision 2026-12-27 22:55, fresh install only: 0.8.0 is the fresh-install floor and upgrades from nothing).
+ * The locked runner's floor runs BEFORE the release floor, so at 0.8.0 every pre-floor history is refused by it (65, the
+ * owner's message) and the release floor / previous-version check are never reached on these databases. Changed
+ * expectations, for review (every "nothing applied, ledger / rows / logbook / Redis unchanged" assertion is kept):
+ *   R254       (old) reason /only 0\.6\.0 adopts a database without logbook rows/, line 'upgrade floor: upgrade floor
+ *                    passed: the ledger contains R254'
+ *              (new) reason exactly 'FreshInstallRequiredError: <owner message>', the floor line 'fresh-install floor:
+ *                    refused: this database is not a proven fresh install, has N migration(s) pending ...', and NO
+ *                    'upgrade floor:' and NO 'upgrade check (' line (neither later gate ran). Why: no logbook row +
+ *                    pending migrations + tenant data = a history a release older than the floor wrote.
+ *   0.7.0-complete (old) ok, applies exactly the migrations after 0.7.0's, epoch 3 -> 4
+ *              (new) 65 behind, serve=false, nothing applied, ledger / rows / logbook unchanged, epoch stays 3 and every
+ *                    other Redis key intact, the floor line 'rows written by 0.6.0, 0.7.0, older than the fresh-install
+ *                    floor 0.8.0'. Why: CREWFLOW_UPGRADE_FROM_VERSIONS['0.8.0'] is [] (0.7.0 was never published).
+ *              The apply mechanics move to a database 0.8.0 itself installs (FRESH-080, below): applies the whole chain,
+ *              bumps the epoch exactly once (3 -> 4), leaves every other Redis key intact.
+ *   CURRENT / AHEAD / wrong database (old) on the upgraded 0.7.0-complete database
+ *              (new) on FRESH-080 after its install plus one tenant row; same assertions, plus "tenant rows unchanged" on
+ *                    CURRENT. Why: the upgraded database no longer exists under H140.
+ *   resume     (old) 0.7.0-complete + the first of 0.8.0's migrations applies exactly the rest, tenant row kept
+ *              (new) an interrupted FRESH install (R254 + the first later migration, no logbook, no data) applies exactly
+ *                    the rest, ledger = before + rest. The tenant-row check has no H140 path here (a database with tenant
+ *                    data and migrations pending is refused: R254 / older / hole / 0.7.0-complete pin that, rows intact).
+ *   older      (old) reason /UnsupportedUpgradeStartError: .*older than every supported release.*Nothing was applied/
+ *              (new) reason exactly 'FreshInstallRequiredError: <owner message>', the not-proven-fresh floor line, no
+ *                    'upgrade floor:' line. Same why as R254.
+ *   unknown (hole) (old) reason /not a supported release .*not contiguously/
+ *              (new) as 'older'; the index is still not created and the ledger unchanged.
+ *   The release floor's own refusals (older, hole, R254 passes) stay pinned by the pure release-floor.spec.ts.
+ *   Fixture complete060 models 0.6.0's own start, so it passes freshInstallFloor: null (test target and disposable
+ *   database only; refused anywhere else).
+ *
  * GATED: TEST_DATABASE_URL must be crewflow_owner and TEST_DATABASE_URL_UNPOOLED the superuser of a loopback cluster marked
  * crewflow.disposable_cluster=on (ci-server's twenty-mode-check ci-db build). Databases are created per run and dropped.
  */
@@ -42,6 +75,7 @@ import { UPGRADE_COMMANDS, WORKSPACE_UPGRADE_COMMANDS } from '../../../../../eng
 import { GuardedTarget, LockedMigrationOptions, runLockedMigrations } from '../locked-migration-runner';
 import { codeMigrationNames, runMigrateOnStart } from './migrate-on-start';
 import { RELEASE_MANIFESTS } from './release-floor';
+import { FRESH_INSTALL_REQUIRED_MESSAGE } from '../../../../../engine/core-modules/upgrade/upgrade-version';
 import { integrationTestDatabase } from '../../../core/integration-test-database-gate';
 
 jest.setTimeout(900_000);
@@ -65,14 +99,19 @@ if (NEWER[0] !== 'OutboxClaimIndexes1786721440000' || NEWER[1] !== 'RefreshToken
 const V060_LAST = 1786721560000;
 /** Release 0.8.0: the last migration 0.7.0 ships (WorkspacePayrollRunTransitionGuard1786723510000, #370). */
 const V070_LAST = 1786723510000;
-/** The migrations after 0.7.0's (what a 0.8.0 start applies to a 0.7.0-complete database). */
-const AFTER_070 = codeMigrationNames(MIGRATIONS_DIR).filter((n) => Number(n.slice(-13)) > V070_LAST);
 /** Release 0.7.0's registries (0.8.0's bundles are not 0.7.0's). */
 const throughMinor7 = <T,>(r: Readonly<Record<string, readonly T[]>>): Record<string, readonly T[]> => Object.fromEntries(Object.entries(r).filter(([k]) => /^0-[0-7]$/.test(k)));
 const filesThrough = (lastTimestamp: number) =>
   readdirSync(MIGRATIONS_DIR)
     .filter((f) => /^\d{13}-[^.]+\.(ts|js)$/.test(f) && Number(f.slice(0, 13)) <= lastTimestamp)
     .map((f) => join(MIGRATIONS_DIR, f));
+
+/** H140: the exact refusal a 0.8.0 start returns for a database a release older than the floor wrote. */
+const FRESH_INSTALL_REQUIRED = `FreshInstallRequiredError: ${FRESH_INSTALL_REQUIRED_MESSAGE}`;
+/** H140: the locked runner's floor line for a pre-floor history with no logbook row and migrations pending. */
+const FLOOR_NOT_FRESH = /fresh-install floor: refused: this database is not a proven fresh install, has [1-9][0-9]* migration\(s\) pending and no upgrade logbook row of 0\.8\.0 or later/;
+/** H140: neither later gate ran (the release floor logs 'upgrade floor:', the logbook check 'upgrade check ('). */
+const laterGates = (lines: string[]) => lines.filter((l) => l.includes('upgrade floor:') || l.includes('upgrade check ('));
 
 const RUN_ID = randomBytes(4).toString('hex');
 const dbName = (kind: string) => `u1a_floor_${RUN_ID}_${kind}`;
@@ -193,6 +232,9 @@ describeIfOwnerCluster('the upgrade floor on real databases (production target s
       mode: 'apply',
       approvalMode: 'none',
       requireOwnerLogin: true,
+      // H140: this fixture models 0.6.0's OWN start (pre-floor code), so the floor is off for it (test target + the
+      // disposable-database marker createDatabase sets; refused anywhere else).
+      freshInstallFloor: null,
       assertTarget: testSeam(db),
       dataSourceOverrides: { migrations: filesThrough(last) },
       log: () => undefined,
@@ -226,23 +268,30 @@ describeIfOwnerCluster('the upgrade floor on real databases (production target s
     const db = dbName('behind060');
     await complete060(db);
     const before = { ledger: await ledger(db), rows: await tenantRows(db), logbook: await adminQuery(db, 'SELECT id::text FROM core.upgrade_migration ORDER BY id') };
-    const { result } = await migrateOnStart(db);
+    const { result, lines } = await migrateOnStart(db);
     expect(result).toMatchObject({ outcome: 'behind', serve: false, applied: [] });
+    // H140 (added): refused by the fresh-install floor, naming 0.6.0's row; no later gate ran.
+    expect(result.reason).toBe(FRESH_INSTALL_REQUIRED);
+    expect(lines.some((l) => l.includes('fresh-install floor: refused: the upgrade logbook holds rows written by 0.6.0, older than the fresh-install floor 0.8.0'))).toBe(true);
+    expect(laterGates(lines)).toEqual([]);
     expect(await ledger(db)).toEqual(before.ledger);
     expect(await tenantRows(db)).toEqual(before.rows);
     expect(await adminQuery(db, 'SELECT id::text FROM core.upgrade_migration ORDER BY id')).toEqual(before.logbook);
   });
 
-  describe('an existing R254 database is refused by 0.8.0; a 0.7.0-complete one upgrades, then is CURRENT, then tolerates AHEAD', () => {
+  describe('R254 and 0.7.0-complete databases are refused by 0.8.0 (H140); a database 0.8.0 installs is CURRENT, then tolerates AHEAD', () => {
     const r254 = dbName('r254');
-    const db = dbName('v070');
+    const v070 = dbName('v070');
+    /** FRESH-080: an EMPTY database the real 0.8.0 start installs (H140: the only way a database reaches 0.8.0). */
+    const db = dbName('fresh080');
     const ns = `u1afloor${RUN_ID}`;
     let redis: Redis | null = null;
     const k = (rest: string) => `crewflow:${ns}:${rest}`;
 
     beforeAll(async () => {
       await createDatabase(r254, TPL);
-      await complete070(db);
+      await complete070(v070);
+      await createDatabase(db);
       if (REDIS_URL) {
         redis = new Redis(REDIS_URL, { lazyConnect: true, maxRetriesPerRequest: 1 });
         await redis.connect();
@@ -261,14 +310,15 @@ describeIfOwnerCluster('the upgrade floor on real databases (production target s
       }
     });
 
-    it('R254 under 0.8.0: the floor passes, the previous-version check refuses (65 behind), nothing applied, rows and Redis untouched', async () => {
+    it('R254 under 0.8.0 (H140): refused by the fresh-install floor (65 behind) before the release floor, nothing applied, rows and Redis untouched', async () => {
       const before = { ledger: await ledger(r254), rows: await tenantRows(r254) };
       expect(before.rows.named).toBe(1);
       const env: Record<string, string> = REDIS_URL ? { REDIS_URL, NODE_ENV: ns } : {};
       const { result, lines } = await migrateOnStart(r254, env);
       expect(result).toMatchObject({ outcome: 'behind', serve: false, applied: [] });
-      expect(result.reason).toMatch(/only 0\.6\.0 adopts a database without logbook rows/);
-      expect(lines.join('\n')).toContain('upgrade floor: upgrade floor passed: the ledger contains R254');
+      expect(result.reason).toBe(FRESH_INSTALL_REQUIRED);
+      expect(lines.some((l) => FLOOR_NOT_FRESH.test(l))).toBe(true);
+      expect(laterGates(lines)).toEqual([]);
       expect(await ledger(r254)).toEqual(before.ledger);
       expect(await tenantRows(r254)).toEqual(before.rows);
       if (redis) {
@@ -277,23 +327,21 @@ describeIfOwnerCluster('the upgrade floor on real databases (production target s
       }
     });
 
-    it('0.7.0-complete: applies exactly the migrations after 0.7.0\'s, keeps the tenant rows, bumps the entity-cache epoch only when one applied', async () => {
-      const before = await tenantRows(db);
-      expect(before.named).toBe(1);
-      const ledgerBefore = await ledger(db);
+    it('0.7.0-complete under 0.8.0 (H140): 65 behind, nothing applied, ledger / rows / logbook unchanged, Redis untouched', async () => {
+      const before = { ledger: await ledger(v070), rows: await tenantRows(v070), logbook: await adminQuery(v070, 'SELECT id::text FROM core.upgrade_migration ORDER BY id') };
+      expect(before.rows.named).toBe(1);
       const env: Record<string, string> = REDIS_URL ? { REDIS_URL, NODE_ENV: ns } : {};
-      const { result, lines } = await migrateOnStart(db, env);
-      expect(result).toMatchObject({ outcome: 'ok', serve: true, state: AFTER_070.length ? 'CHAIN-PARTIAL' : 'CURRENT' });
-      expect(result.applied).toEqual(AFTER_070);
-      expect(await ledger(db)).toEqual([...ledgerBefore, ...AFTER_070]);
-      expect(await tenantRows(db)).toEqual(before);
+      const { result, lines } = await migrateOnStart(v070, env);
+      expect(result).toMatchObject({ outcome: 'behind', serve: false, applied: [] });
+      expect(result.reason).toBe(FRESH_INSTALL_REQUIRED);
+      expect(lines.some((l) => l.includes('fresh-install floor: refused: the upgrade logbook holds rows written by 0.6.0, 0.7.0, older than the fresh-install floor 0.8.0'))).toBe(true);
+      expect(laterGates(lines)).toEqual([]);
+      expect(await ledger(v070)).toEqual(before.ledger);
+      expect(await tenantRows(v070)).toEqual(before.rows);
+      expect(await adminQuery(v070, 'SELECT id::text FROM core.upgrade_migration ORDER BY id')).toEqual(before.logbook);
       if (redis) {
-        if (AFTER_070.length) {
-          expect(lines.join('\n')).toContain(`entity-cache epoch bumped after ${AFTER_070.length} applied migration`);
-          expect(await redis.get(k('entitycache:user:u1:epoch'))).toBe('4');
-        } else {
-          expect(await redis.get(k('entitycache:user:u1:epoch'))).toBe('3');
-        }
+        expect(lines.join('\n')).not.toMatch(/entity-cache epoch bumped/);
+        expect(await redis.get(k('entitycache:user:u1:epoch'))).toBe('3');
         expect(await redis.get(k('entitycache:user:u1:v3'))).toBe('{"cached":true}');
         expect(await redis.get(`bull:${ns}:queue:1`)).toBe('job');
         expect(await redis.get(`${ns}-throttler-key`)).toBe('7');
@@ -301,13 +349,35 @@ describeIfOwnerCluster('the upgrade floor on real databases (production target s
       }
     });
 
-    it('CURRENT: nothing applied, no epoch bump', async () => {
+    it('FRESH-080: the real 0.8.0 start installs an EMPTY database (the whole chain), bumps the entity-cache epoch exactly once, leaves every other Redis key intact', async () => {
+      const all = codeMigrationNames(MIGRATIONS_DIR);
+      const env: Record<string, string> = REDIS_URL ? { REDIS_URL, NODE_ENV: ns } : {};
+      const { result, lines } = await migrateOnStart(db, env);
+      expect(result).toMatchObject({ outcome: 'ok', serve: true, state: 'EMPTY' });
+      expect(result.applied).toEqual(all);
+      expect(await ledger(db)).toEqual(all);
+      if (redis) {
+        expect(lines.join('\n')).toContain(`entity-cache epoch bumped after ${all.length} applied migration`);
+        expect(await redis.get(k('entitycache:user:u1:epoch'))).toBe('4');
+        expect(await redis.get(k('entitycache:user:u1:v3'))).toBe('{"cached":true}');
+        expect(await redis.get(`bull:${ns}:queue:1`)).toBe('job');
+        expect(await redis.get(`${ns}-throttler-key`)).toBe('7');
+        expect(await redis.get(`rab:${ns}:heartbeat`)).toBe('alive');
+      }
+      // The tenant row CURRENT then checks (the template's existing statement).
+      await adminQuery(db, `INSERT INTO core.organisation (name, slug) VALUES ('U-1a floor organisation', $1)`, [`u1a-floor-${RUN_ID}`]);
+      expect((await tenantRows(db)).named).toBe(1);
+    });
+
+    it('CURRENT: nothing applied, no epoch bump, the tenant rows unchanged', async () => {
       const epoch = redis ? await redis.get(k('entitycache:user:u1:epoch')) : null;
+      const rows = await tenantRows(db);
       const env: Record<string, string> = REDIS_URL ? { REDIS_URL, NODE_ENV: ns } : {};
       const { result, lines } = await migrateOnStart(db, env);
       expect(result).toMatchObject({ outcome: 'ok', serve: true, state: 'CURRENT', applied: [] });
       expect(lines.join('\n')).not.toMatch(/entity-cache epoch bumped/);
       if (redis) expect(await redis.get(k('entitycache:user:u1:epoch'))).toBe(epoch);
+      expect(await tenantRows(db)).toEqual(rows);
     });
 
     it('AHEAD (an image rollback): allowed, nothing applied', async () => {
@@ -325,11 +395,11 @@ describeIfOwnerCluster('the upgrade floor on real databases (production target s
     });
   });
 
-  it('resume: a 0.7.0-complete database a 0.8.0 start left with only the first of 0.8.0\'s migrations (a partial upgrade) applies exactly the rest', async () => {
+  it('resume (H140): an interrupted FRESH install (R254 + the first later migration, no logbook, no data) applies exactly the rest', async () => {
     const db = dbName('resume');
-    await complete070(db);
-    // What an interrupted 0.8.0 start leaves: its first migration committed, nothing recorded in the logbook for 0.8.0.
-    expect(AFTER_070.length).toBeGreaterThanOrEqual(2);
+    await createDatabase(db);
+    // What an interrupted fresh install leaves: the migrations through the first one after R254 committed, no logbook row,
+    // no tenant data (a fixture build on the test target, as the template is built).
     await runLockedMigrations({
       label: 'u1a-floor-080-partial',
       env: { NODE_ENV: 'test', PG_DATABASE_URL: withDb(OWNER_URL, db) },
@@ -338,40 +408,44 @@ describeIfOwnerCluster('the upgrade floor on real databases (production target s
       approvalMode: 'none',
       requireOwnerLogin: true,
       assertTarget: testSeam(db),
-      dataSourceOverrides: { migrations: filesThrough(Number(AFTER_070[0]!.slice(-13))) },
+      dataSourceOverrides: { migrations: filesThrough(Number(NEWER[0]!.slice(-13))) },
       log: () => undefined,
     });
     const before = await ledger(db);
-    expect(before).toContain(AFTER_070[0]);
+    expect(before).toEqual([...R254, NEWER[0]]);
     const rest = codeMigrationNames(MIGRATIONS_DIR).filter((n) => !before.includes(n));
     expect(rest.length).toBeGreaterThanOrEqual(1);
-    const { result } = await migrateOnStart(db);
+    const { result, lines } = await migrateOnStart(db);
     expect(result).toMatchObject({ outcome: 'ok', serve: true, applied: rest });
+    expect(lines.some((l) => l.includes('fresh-install floor: refused'))).toBe(false);
     expect(await ledger(db)).toEqual([...before, ...rest]);
-    expect((await tenantRows(db)).named).toBe(1);
   });
 
-  it('older than the floor: 65 behind (UnsupportedUpgradeStartError), serve=false (Part B: there is no failure policy), ledger and rows unchanged', async () => {
+  it('older than the floor (H140): 65 behind, refused by the fresh-install floor before the release floor, serve=false (Part B: there is no failure policy), ledger and rows unchanged', async () => {
     const db = dbName('older');
     await createDatabase(db, TPL);
     await adminQuery(db, `DELETE FROM core.migrations WHERE name = ANY($1::text[])`, [R254.slice(-4)]);
     const ledgerBefore = await ledger(db);
     const rowsBefore = await tenantRows(db);
-    const { result } = await migrateOnStart(db);
+    const { result, lines } = await migrateOnStart(db);
     expect(result).toMatchObject({ outcome: 'behind', serve: false, applied: [] });
     expect(result).not.toHaveProperty('policy'); // CREWFLOW_UPGRADE_FAILURE and its policy were removed (Part B3)
-    expect(result.reason).toMatch(/UnsupportedUpgradeStartError: .*older than every supported release.*Nothing was applied/);
+    expect(result.reason).toBe(FRESH_INSTALL_REQUIRED);
+    expect(lines.some((l) => FLOOR_NOT_FRESH.test(l))).toBe(true);
+    expect(laterGates(lines)).toEqual([]);
     expect(await ledger(db)).toEqual(ledgerBefore);
     expect(await tenantRows(db)).toEqual(rowsBefore);
   });
 
-  it('unknown history (a hole: 1786721450000 recorded, 1786721440000 not): 65 behind, nothing applied', async () => {
+  it('unknown history (a hole: 1786721450000 recorded, 1786721440000 not; H140): 65 behind, refused by the fresh-install floor, nothing applied', async () => {
     const db = dbName('hole');
     await createDatabase(db, TPL);
     await adminQuery(db, `INSERT INTO core.migrations (timestamp, name) VALUES (1786721450000, $1)`, [NEWER[1]]);
-    const { result } = await migrateOnStart(db);
+    const { result, lines } = await migrateOnStart(db);
     expect(result).toMatchObject({ outcome: 'behind', serve: false, applied: [] });
-    expect(result.reason).toMatch(/not a supported release .*not contiguously/);
+    expect(result.reason).toBe(FRESH_INSTALL_REQUIRED);
+    expect(lines.some((l) => FLOOR_NOT_FRESH.test(l))).toBe(true);
+    expect(laterGates(lines)).toEqual([]);
     expect(await ledger(db)).toEqual([...R254, NEWER[1]]);
     expect(await indexExists(db, 'email_outbox_claim_idx')).toBe(false);
   });
