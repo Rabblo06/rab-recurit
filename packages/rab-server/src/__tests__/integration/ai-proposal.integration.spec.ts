@@ -198,21 +198,24 @@ describeIfDb('AI write proposals: approve / reject / execute (integration)', () 
     ]);
   });
 
-  it('T5-A5: high impact (> 10 people) needs a reason (400) and a recent step-up (403 STEP_UP_REQUIRED), nothing changes until both', async () => {
+  it('T5-A5 (owner H87): high impact (> 10 people) needs a reason (400) but no step-up: a stale session approves; ABUSE: without ai.use the same stale approval is the uniform 404 and nothing changes', async () => {
+    // Owner H87 (2026-12-26): approving needs no step-up any more (Twenty's only step-up sites are own email, own backup
+    // codes, issuing a recovery code and server-admin rights). The reason and the server-recomputed impact stay.
     const turn = await freshTurn();
     const id = await proposeOk(kit, turn, 'create_draft_shift', draftArgs({ requiredCount: 12 }));
     expect(await proposalRow(kit, id)).toMatchObject({ impact: 'high', affected_count: 12 });
     const token = await freshToken();
     const before = await shiftCount(kit, venueId);
     const list = await kit.http().get(`/rest/v1/ai/conversations/${turn.conversationId}/proposals`).set(bearer(token));
-    expect(list.body[0]).toMatchObject({ id, requiresStepUp: true, requiresReason: true, impact: 'high' });
+    expect(list.body[0]).toMatchObject({ id, requiresStepUp: false, requiresReason: true, impact: 'high' });
     expect((await approve(token, id)).status).toBe(400);
     await expireStepUp(kit, token);
-    const refused = await approve(token, id, { reason: 'Big event on Saturday' });
-    expect([refused.status, refused.body.code]).toEqual([403, 'STEP_UP_REQUIRED']);
+    await withRevoked(kit, org.ceo, PermissionFlag.AI_USE, async () => {
+      expect((await approve(token, id, { reason: 'Big event on Saturday' })).status).toBe(404);
+    });
     expect((await proposalRow(kit, id)).status).toBe('PENDING');
     expect(await shiftCount(kit, venueId)).toBe(before);
-    const ok = await approve(await freshToken(), id, { reason: 'Big event on Saturday' });
+    const ok = await approve(token, id, { reason: 'Big event on Saturday' });
     expect(ok.status).toBe(200);
     expect(await proposalRow(kit, id)).toMatchObject({ status: 'EXECUTED', decision_reason: 'Big event on Saturday' });
     expect(await shiftCount(kit, venueId)).toBe(before + 1);
@@ -275,7 +278,7 @@ describeIfDb('AI write proposals: approve / reject / execute (integration)', () 
     expect((await kit.owner.query(`SELECT required_count FROM ${await businessTableOf(kit.owner, 'shift', draft.id)} WHERE id = $1`, [draft.id]))[0].required_count).toBe(1);
   });
 
-  it('T5-A8: edits only the proposed fields; a non-proposed field, an unknown key or organisationId in the body is a 400; an edit that raises impact needs step-up', async () => {
+  it('T5-A8: edits only the proposed fields; a non-proposed field, an unknown key or organisationId in the body is a 400; an edit that raises impact needs a reason', async () => {
     const turn = await freshTurn();
     const id = await proposeOk(kit, turn, 'create_draft_shift', draftArgs());
     const token = await freshToken();
@@ -293,9 +296,8 @@ describeIfDb('AI write proposals: approve / reject / execute (integration)', () 
     }
     expect((await proposalRow(kit, id)).status).toBe('PENDING');
     const raised = await approve(token, id, { edits: { requiredCount: 15 } });
-    expect(raised.status).toBe(400); // high impact now: a reason is required first
-    await expireStepUp(kit, token);
-    expect((await approve(token, id, { edits: { requiredCount: 15 }, reason: 'Conference' })).body.code).toBe('STEP_UP_REQUIRED');
+    expect(raised.status).toBe(400); // high impact now: a reason is required first (owner H87: no step-up)
+    expect((await proposalRow(kit, id)).status).toBe('PENDING');
     const ok = await approve(token, id, { edits: { requiredCount: 3 } });
     expect(ok.status).toBe(200);
     const row = await proposalRow(kit, id);

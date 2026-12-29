@@ -383,7 +383,7 @@ export class EnvironmentVariables {
    * Staff/Manager account invite at creation
    * (AccountLifecycleService.isEmailDeliveryEnabled()); `false` creates the
    * account with no invite (a Manager can send one later). It is NOT a global
-   * email kill switch: Resend invite, change-pending-email, password reset,
+   * email kill switch: Resend invite, email-change links, password reset,
    * welcome, MFA notices, member/organisation invitations and notify() emails
    * do not read it (the Admin Panel only displays it). Since the owner's
    * "always queue" decision (Phase D-Q §12.1 #3) the Worker's Redis heartbeat
