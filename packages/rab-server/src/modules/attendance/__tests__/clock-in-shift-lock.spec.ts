@@ -4,7 +4,15 @@ import { EntityManager } from 'typeorm';
 
 import { bindBusinessSchema, unbindBusinessSchema } from '../../../engine/core-modules/tenant/business-tables';
 import { workspaceSchemaName } from '../../../database/typeorm/workspace-schema/provision-workspace-schema';
-import { keyShareShiftRow, lockShiftRow, shiftKeyShareSql } from '../../scheduling/utils/complete-shift-if-settled';
+import {
+  closeShiftGate,
+  keyShareShiftRow,
+  lockShiftRow,
+  passShiftGate,
+  shiftGateExclusiveSql,
+  shiftGateSharedSql,
+  shiftKeyShareSql,
+} from '../../scheduling/utils/complete-shift-if-settled';
 
 /**
  * Q4 (SQL-REVIEW §138, owner H154): the staff clock-in holds the shift row FOR KEY SHARE (it used to be FOR UPDATE), and
@@ -65,6 +73,48 @@ describe('Q4 clock-in shift-row lock (§138, H154)', () => {
     } finally {
       unbindBusinessSchema(m);
     }
+  });
+
+  describe('H154 B1 shift gate (SQL-REVIEW §157): exact texts and call order', () => {
+    const SHARED = `SELECT pg_advisory_xact_lock_shared(hashtextextended('shift-gate:' || id::text, 0)) FROM ${SHIFT} WHERE id = $1`;
+    const EXCLUSIVE = `SELECT pg_advisory_xact_lock(hashtextextended('shift-gate:' || id::text, 0)) FROM ${SHIFT} WHERE id = $1 AND organisation_id = $2`;
+
+    it('both statements are exactly the §157 texts, on the schema-qualified shift, with only the listed parameters', async () => {
+      const query = jest.fn().mockResolvedValue([{ pg_advisory_xact_lock_shared: '' }]);
+      const m = boundManager(query);
+      try {
+        expect(shiftGateSharedSql(m)).toBe(SHARED);
+        expect(shiftGateExclusiveSql(m)).toBe(EXCLUSIVE);
+        await passShiftGate(m, 'shift-1');
+        expect(query).toHaveBeenLastCalledWith(SHARED, ['shift-1']);
+        await closeShiftGate(m, 'org-1', 'shift-1');
+        expect(query).toHaveBeenLastCalledWith(EXCLUSIVE, ['shift-1', 'org-1']);
+      } finally {
+        unbindBusinessSchema(m);
+      }
+    });
+
+    const attendanceSrc = src('../services/attendance.service.ts');
+    const schedulingSrc = src('../../scheduling/services/scheduling.service.ts');
+
+    it('staff clockIn passes the gate before its FOR KEY SHARE (the reverse order would deadlock against a cancel)', () => {
+      const body = methodBody(attendanceSrc, 'clockIn');
+      const gate = body.indexOf('passShiftGate(manager, dto.shiftId)');
+      expect(gate).toBeGreaterThan(-1);
+      expect(gate).toBeLessThan(body.indexOf('keyShareShiftRow(manager, dto.shiftId)'));
+      expect(body.indexOf('passShiftGate(')).toBe(body.lastIndexOf('passShiftGate('));
+    });
+
+    it('cancel closes the gate after the ownership check and before lockShiftRow; rotation closes it before its row lock; both through lockOrShiftBusy', () => {
+      const cancel = methodBody(schedulingSrc, 'cancel');
+      const gate = cancel.indexOf('lockOrShiftBusy(() => closeShiftGate(manager, ctx.organisationId!, id))');
+      expect(gate).toBeGreaterThan(cancel.indexOf('assertShiftOwned(manager, ctx, shift)'));
+      expect(gate).toBeLessThan(cancel.indexOf('lockShiftRow(manager, ctx.organisationId!, id)'));
+      const rotate = methodBody(schedulingSrc, 'rotateShiftQr');
+      const rgate = rotate.indexOf('lockOrShiftBusy(() => closeShiftGate(manager, ctx.organisationId!, id))');
+      expect(rgate).toBeGreaterThan(rotate.indexOf('assertShiftOwned(manager, ctx, shift)'));
+      expect(rgate).toBeLessThan(rotate.indexOf('rotateShiftQrLockSql(manager)'));
+    });
   });
 
   describe('source pins', () => {

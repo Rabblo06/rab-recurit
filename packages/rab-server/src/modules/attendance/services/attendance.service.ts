@@ -3,7 +3,7 @@ import { effectiveAssignmentBreakMinutes } from '../../scheduling/utils/assignme
 import { beginAssistantRead } from '../../../engine/utils/assistant-read.util';
 import { effectiveAssignmentTime, assignmentTimeSql, ScheduledWindow } from '../../scheduling/utils/assignment-time';
 import { lateArrivalMetadata, noShowFlagKeySql, provisionalNoShowSql } from './no-show-policy';
-import { completeShiftIfSettled, keyShareShiftRow } from '../../scheduling/utils/complete-shift-if-settled';
+import { completeShiftIfSettled, keyShareShiftRow, passShiftGate } from '../../scheduling/utils/complete-shift-if-settled';
 import { effectiveRoleSql, staffRoleJoinSql } from '../../scheduling/utils/staff-role';
 import {
   assertSafePence,
@@ -579,6 +579,9 @@ export class AttendanceService {
       // Q4 (SQL-REVIEW §138, owner H154): the shift row is held FOR KEY SHARE, not FOR UPDATE, so a roster clocking in
       // together no longer queues on one row. Every shift writer this must not interleave with (cancel, completion, QR
       // rotation, the offer paths) takes FOR UPDATE first, which still conflicts with this. The seat stays FOR UPDATE.
+      // H154 B1 (SQL-REVIEW §157): pass the shift gate (shared) first. Once a cancel or QR rotation waits for it, this
+      // clock-in waits behind that writer and then sees its result, so nobody clocks in after a cancel was requested.
+      await passShiftGate(manager, dto.shiftId);
       await keyShareShiftRow(manager, dto.shiftId);
       const assignment = await manager.findOne(ShiftAssignment, {
         where: { shiftId: dto.shiftId, staffProfileId: staffProfile.id },

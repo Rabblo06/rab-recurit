@@ -16856,6 +16856,20 @@ the `org-` prefix (including the bare stems `API`/`WWW`/`Crewflow` on the first 
     - There is no SQL change.
     - Real bursts last seconds: 200 staff on one shift finished in 5.5 s in the #590 run.
   - **The same applies to a QR rotation (review L-1).** The old QR keeps working until the rotation gets its gap. A clock-out that completes the shift also waits in `completeShiftIfSettled`, holding its own seat and attendance rows.
+  - **B1, the shift gate (SQL-REVIEW §157; branch feat/q4-b1-shift-gate, stacked on this one, needs its own review):**
+    - The two statements:
+      - the staff clock-in takes `SELECT pg_advisory_xact_lock_shared(hashtextextended('shift-gate:' || id::text, 0)) FROM <shift> WHERE id = $1` before its FOR KEY SHARE;
+      - the cancel and the QR rotation take `SELECT pg_advisory_xact_lock(hashtextextended('shift-gate:' || id::text, 0)) FROM <shift> WHERE id = $1 AND organisation_id = $2` before their FOR UPDATE.
+    - Why it works: PostgreSQL queues a new advisory request behind a waiting conflicting one, which a row lock does not do.
+    - So once a cancel or rotation has requested the gate:
+      - it waits only for the clock-ins already in flight;
+      - every clock-in that starts after it waits, then reads `cancelled` (409) or the new `qr_version` (the old QR is `revoked`);
+      - nobody clocks in after a cancel was requested, and the old QR stops working when a rotation is requested.
+    - Normal clock-ins take the gate shared and still do not queue.
+    - Lock order is gate → shift row → seat. The gate never comes after the row lock, because the reverse order would deadlock.
+    - Tenancy: the gate function runs only for a row the caller's RLS shows, so a foreign shift id takes no gate and the clock-in still answers 404 (tested while that gate is held exclusive).
+    - The gate statement of the cancel and the rotation also runs through `lockOrShiftBusy`.
+    - **Residual:** the manager paths `clockInOnBehalf` and `recordAttendance` do not take the gate. They keep their shift FOR UPDATE, which serialises them with the cancel's own FOR UPDATE. However, one pressed while a cancel waits for the gate (at most for the in-flight staff clock-ins) can still commit before the cancel. Closing that needs the same shared-gate statement at two more call sites, which goes to the owner first.
   - **Owner decision (H172, 2026-12-29 13:30):**
     - take A0 now;
     - B1, the advisory shift gate in SQL-REVIEW §157, follows on its own branch after review, before 2 January, so that nobody can clock in after a cancel;
@@ -16878,6 +16892,7 @@ the `org-` prefix (including the bare stems `API`/`WWW`/`Crewflow` on the first 
       - 4: two clock-ins per member at once, exactly one each, no deadlock;
     - a clock-in into a shift that has just completed gets 409;
     - a QR rotation waits for an in-flight clock-in: a clock-in admitted during the wait still uses the old QR, and after the rotation commits the old QR is refused (`revoked`) and the new one accepted.
+    - B1: tests 2a and 6 are rewritten for the gate (an in-flight clock-in holds the gate and its FOR KEY SHARE; clock-ins started after the cancel or rotation was requested wait, then get 409 or `revoked`); a foreign shift id takes no gate; randomised rounds check that every clock-in started after the cancel requested the gate is refused. ci-twenty-tests expects 18.
     - A0: a cancel, and separately a QR rotation, that waits out the statement timeout behind a held clock-in gets 409 `SHIFT_BUSY`. The shift and its `qr_version` are unchanged, and a retry after the gap succeeds. Unit: `shift-busy.spec.ts` covers 57014 and the client timeout, raw and wrapped by TypeORM, and checks that every other error (40P01, 55P03, 23505, 40001, 08006) is rethrown unchanged. A source pin checks that the cancel and rotation locks run through `lockOrShiftBusy`.
   - ci-twenty-tests runs the "Q4 shift-row lock" describe on PostgreSQL 16, 17 and 18.
   - Unchanged and still required: the existing double clock-in, simultaneous clock-in, cancelled-shift and QR-rotation tests in the same file.
