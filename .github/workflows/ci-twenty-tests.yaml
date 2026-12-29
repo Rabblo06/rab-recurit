@@ -213,8 +213,11 @@ jobs:
           npx jest -c packages/rab-server/jest.config.ts --runInBand --testTimeout=180000 \
             packages/rab-server/src/__tests__/integration/attendance-abuse-cases.integration.spec.ts -t 'Q4 shift-row lock' \
             --json "--outputFile=${RUNNER_TEMP}/q4-lock-pg${{ matrix.pg }}.json" || status=$?
+          echo "jest exit code: ${status}"
           node -e '
             const r = require(process.argv[1]); let bad = 0;
+            console.log(`jest summary: success=${r.success} failedSuites=${r.numFailedTestSuites} runtimeErrorSuites=${r.numRuntimeErrorTestSuites} failedTests=${r.numFailedTests} interrupted=${r.wasInterrupted}`);
+            if (!r.success) bad = 1;
             for (const t of r.testResults) {
               const n = (s) => t.assertionResults.filter((a) => a.status === s).length;
               console.log(`attendance-abuse-cases "Q4 shift-row lock" (PG${process.argv[2]}): passed=${n("passed")} failed=${n("failed")}`);

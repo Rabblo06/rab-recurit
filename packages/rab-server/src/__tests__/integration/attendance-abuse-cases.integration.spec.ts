@@ -1507,7 +1507,10 @@ describeIfDb('attendance abuse cases (integration)', () => {
 
     /** Resolves to the response, or to 'waiting' if it has not finished within `ms` (the request keeps running). */
     function within<T>(p: Promise<T>, ms: number): Promise<T | 'waiting'> {
-      return Promise.race([p, new Promise<'waiting'>((resolve) => setTimeout(() => resolve('waiting'), ms))]);
+      // The timer is cleared as soon as either side settles, so no timer outlives the test (Jest would wait for it at exit).
+      let timer: NodeJS.Timeout | undefined;
+      const waiting = new Promise<'waiting'>((resolve) => (timer = setTimeout(() => resolve('waiting'), ms)));
+      return Promise.race([p, waiting]).finally(() => clearTimeout(timer));
     }
 
     /** An open superuser transaction on its own connection, holding `lockSql` on the shift row until release(). */
