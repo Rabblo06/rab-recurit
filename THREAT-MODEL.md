@@ -17070,6 +17070,61 @@ the `org-` prefix (including the bare stems `API`/`WWW`/`Crewflow` on the first 
   - `MfaChallengeStep.spec.tsx`, `LoginHandoffLanding.spec.tsx` and `OAuthCallbackComplete.spec.tsx` pin the `ownSignIn` mark on the verify, enrolment confirm and exchange calls.
   - The e2e "multi-tab race 4" is unchanged.
 
+## 2026-12-27 — H87: Admin Panel SMTP settings / SMTP test / maintenance mode, organisation suspend / reactivate, queue retry / delete and email replay no longer ask for a step-up (lane h87, PR h87-1; owner decision H87, 26 Dec 22:38; no SQL)
+
+- **Surface (`packages/rab-server/src/engine/core-modules/platform-admin/`):**
+  - `admin-panel.service.ts` (`updateSmtpConfig`, `testSmtp`, `setMaintenanceMode`) no longer calls `assertRecentStepUp`. It gains its own **layer-2** check, `refuseInspection` plus `assertActivePlatformAdmin`, the pattern every other panel service already uses.
+  - `admin-queues.service.ts` (retry / delete), `organisation-suspension.service.ts` (suspend / reactivate) and `outbox-operations.service.ts` (`replayFailedEmailAsAdmin`) drop the call. They already refuse Inspect and re-check the platform admin.
+  - The actions: `platform.smtp_config.update`, `platform.smtp_config.test`, `platform.maintenance_mode.update`, `platform.queue_jobs.retry`, `platform.queue_jobs.delete`, `organisation.suspend`, `organisation.reactivate`, `platform.email.replay`.
+- **Not here:**
+  - "Sign out everywhere" (`admin-users.service.ts`): #499 edits that file, so it waits for h87-1b.
+  - Platform-admin grant / revoke: kept (§R.4, fresh code; tw-be #529).
+  - Admin Inspect start: tw-be, H86.
+- **Owner decision H87:** "remove the other step-up checks like Twenty, except payroll approval and payment actions, which keep their check." The call-site list is in plan-docs/h87-CALLSITES.md, rows 1-7.
+- **Twenty reference (behaviour only):**
+  - Twenty's only step-up sites are `user/user.resolver.ts:799`, `two-factor-authentication/two-factor-authentication.resolver.ts:333`, `two-factor-authentication/services/two-factor-authentication-recovery.service.ts:116` and `admin-panel/services/admin-panel-server-admin.service.ts:77` (server-admin rights).
+  - Its admin-panel mutations run `AccessPolicyGuard(ADMIN_PANEL_ACCESS_POLICY)` + `AdminPanelGuard` only: `admin-panel.resolver.ts:467/:479/:491` (config variables), `:521` `retryJobs`, `:535` `deleteJobs`, `:670` `setMaintenanceMode`, `:684` `clearMaintenanceMode`.
+- **Actor → action → consequence considered:**
+  - *A stolen but live platform-admin session:* it can now change the SMTP settings, run an SMTP test, switch maintenance mode, suspend or reactivate an organisation, retry or delete queue jobs and replay an email, all without re-entering the password. This is what H87 removes; see the trade-off below.
+  - *The SMTP settings are informational only:* real sends (password resets, invitations, every outbox email) use the `EMAIL_SMTP_*` environment (`email-driver.factory.ts`), and no sender in the server or the Worker reads the stored `platform_config` SMTP fields (host, port, encryption, username, from name/address). So a stolen admin session that edits them changes only what the Admin Panel shows (audited); it **cannot** redirect any real email, and it cannot read an SMTP password (none is stored since Decision 105). With the SMTP test it **can** make the server open one bounded SMTP connection to a public host it types (loopback, private, link-local and metadata addresses refused by `assertPublicHost`; the residual DNS-rebinding risk is in that function's comment), authenticating only with a password typed in the same request, and optionally send the fixed test message (no link, token or data) to an address it chooses. Each test is audited before the socket opens.
+  - *A non-admin:* still 403 at `PlatformAdminGuard`, and now also at the service for the three `AdminPanelService` writes.
+  - *A direct service caller (job, CLI) that is not a platform admin, or runs in an Admin Inspect context:* refused 403 at the service.
+  - *Before this PR:* `AdminPanelService` had no service-level admin check. Its only layer-2 gate was the step-up, which refused session-less and Inspect contexts but did not check platform-admin status. This PR closes that gap rather than leaving the writes behind the guard alone.
+  - *Fail closed:* `assertActivePlatformAdmin` denies when the lookup throws.
+  - *Unchanged:*
+    - The required reasons (T1).
+    - The suspension's explicit slug confirmation.
+    - The D7 queue rules: nothing on rab-shift-statements, and no delete on rab-email / rab-push.
+    - SMTP-TLS-01: the test never reads a stored password, the typed password is required, and plain text with credentials is refused in production.
+    - Every audit row.
+    - The `outbox:replay` CLI path.
+- **SECURITY TRADE-OFF**
+  ```
+  SECURITY TRADE-OFF
+  Decision:   The listed Admin Panel writes run on any live platform-admin session, with no recent step-up.
+  Reason:     Owner decision H87 (26 Dec 2026): remove the other step-up checks like Twenty; only payroll approval and
+              payment actions keep theirs.
+  Risk:       Someone holding a stolen live platform-admin session can, without the password, put the platform into
+              maintenance mode, suspend an organisation, retry or delete queue jobs, replay an email (to its original
+              recipient only), edit the stored SMTP settings, and run an SMTP test. The stored SMTP settings are not
+              used for sending (real email uses EMAIL_SMTP_*), so editing them cannot redirect any email. The test can
+              only reach a public host the attacker types, with a password typed in the same request, and can send
+              only the fixed test message to an address the attacker chooses.
+  Mitigation: PlatformAdminGuard plus a service-level platform-admin check on every one of these writes (new for the
+              three AdminPanelService writes); Admin Inspect refused at the service and read-only at the guard; required
+              reasons; the slug confirmation; D7 limits; every write audited. Platform-admin rights themselves still
+              need a fresh code (R.4). Sessions keep their idle and absolute limits.
+  Reversal:   Restore the assertRecentStepUp calls (the action names stay in STEP_UP_ACTIONS until tw-be prunes them).
+  ```
+- **SQL:** none (the platform-admin check reuses `PlatformAdminService.isPlatformAdmin`).
+- **Tests:**
+  - `admin-panel.smtp-test.spec.ts`: the step-up mocks become ABUSE tests. A non-admin, a failing admin lookup or an Inspect context is refused 403 before any read, audit or socket. Production plain-text is still refused before the admin check.
+  - `admin-panel-followup`: a stale session suspends, reactivates and switches maintenance mode, with no step-up refusal written. ABUSE: a non-admin gets 403 at the guard; direct calls by a non-admin or in Inspect get 403 at both services; nothing changes.
+  - `admin-panel-queues`: ABUSE: a non-admin gets 403 at the guard and at the service, and Inspect gets 403. The retry happy path now runs on a stale session.
+  - `organisation-suspension`: a stale session suspends; an inline password body is still a 400.
+  - `lane-d-step-up-adoption`: the eight rows leave the stale-session matrix, and `H87_NO_STEP_UP` lists exactly their eight actions (SMTP update and test, maintenance mode, queue retry and delete, organisation suspend and reactivate, email replay). `user.sessions.revoke` keeps its step-up and its row. A new check fails if a listed action still has a matrix row.
+  - `lane-d-step-up-adoption`, mechanism tests: the "another session has no grant" probe now calls `assertRecentStepUp` directly, and the service-direct maintenance probe is a non-admin 403.
+
 ## 2026-12-27 — No one changes another person's email; new backup codes need a fresh code; step-up password limit (admin sign-in PR 6, owner H103 + R.2; branch tw-be/pr6-step-up-scope; no SQL)
 
 - **What changed.** (1) Owner H103 (27 Dec 04:15 and 04:30, like Twenty; replaces H93/H99): changing someone else's

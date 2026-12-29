@@ -37,6 +37,26 @@ const describeIfDb = RUN ? describe : describe.skip;
 const ORIGIN = 'http://localhost:5173';
 const sha256 = (v: string) => createHash('sha256').update(v).digest('hex');
 
+/**
+ * Owner H87 (2026-12-26): these actions no longer ask for a step-up, like Twenty (its only step-up sites are your own
+ * email, your own backup codes, issuing a recovery code and server-admin rights). Each lane-h87 PR removes its rows from
+ * the STALE-session matrix below and adds EXACTLY those actions here, in its own group (when two h87 PRs meet, keep both
+ * groups). Never list an action that still calls assertRecentStepUp: the matrix must keep covering it, and the check
+ * after the coverage loop fails if a listed action still has a matrix row. Its own `h87-*-no-step-up` spec covers the
+ * new behaviour and the permission denials.
+ */
+const H87_NO_STEP_UP: readonly string[] = [
+  // h87-1 (#544, Admin Panel): SMTP settings and test, maintenance mode, queue retry/delete, organisation suspend/reactivate, email replay.
+  'platform.smtp_config.update',
+  'platform.smtp_config.test',
+  'platform.maintenance_mode.update',
+  'platform.queue_jobs.retry',
+  'platform.queue_jobs.delete',
+  'organisation.suspend',
+  'organisation.reactivate',
+  'platform.email.replay',
+];
+
 describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
   jest.setTimeout(300_000);
 
@@ -121,10 +141,7 @@ describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
     // `mfa`: the refusal body says whether the actor is enrolled (the capable admin is; every other actor here is not).
     const routes: Array<{ token: string; actor: TestIdentity; method: 'post' | 'put' | 'patch' | 'delete'; path: string; body?: object; action: string; mfa?: true }> = [
       { token: adminToken, actor: admin, method: 'patch', path: `/rest/v1/admin/organisations/${org.id}/settings/security`, body: { passwordAuthEnabled: true }, action: 'organisation.auth_providers.update' },
-      { token: adminToken, actor: admin, method: 'patch', path: '/rest/v1/admin/config/smtp', body: { host: 'smtp.example.com', port: 587, encryption: 'starttls', fromEmail: 'noreply@example.com' }, action: 'platform.smtp_config.update' },
       // SMTP-TLS-01 follow-up (#373 review F1): the SMTP test can use the stored password, so it needs a fresh step-up too.
-      { token: adminToken, actor: admin, method: 'post', path: '/rest/v1/admin/config/smtp/test', body: { host: 'smtp.example.com', port: 587, encryption: 'starttls', username: 'relay-user' }, action: 'platform.smtp_config.test' },
-      { token: adminToken, actor: admin, method: 'patch', path: '/rest/v1/admin/config/maintenance-mode', body: { enabled: true, reason: 'stale probe' }, action: 'platform.maintenance_mode.update' },
       { token: capable2fa.token, actor: capable, method: 'post', path: `/rest/v1/admin/inspect/${capableTarget.userId}`, action: 'platform.admin_inspect.start', mfa: true },
       { token: mgrToken, actor: manager, method: 'post', path: '/rest/v1/roles', body: { name: `R ${randomUUID().slice(0, 6)}`, assignableToMembers: true, readAllObjects: false, objects: [] }, action: 'role.create' },
       { token: mgrToken, actor: manager, method: 'put', path: `/rest/v1/roles/${someone}`, body: { name: 'X', assignableToMembers: true, readAllObjects: false, objects: [] }, action: 'role.update' },
@@ -144,13 +161,7 @@ describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
       // Admin panel follow-up (B3 / P7): platform-admin membership, suspension, sign-out-everywhere, queue actions, replay.
       { token: adminToken, actor: admin, method: 'post', path: `/rest/v1/admin/platform-admins/${someone}`, body: { reason: 'stale probe' }, action: 'platform.admin.grant' },
       { token: adminToken, actor: admin, method: 'delete', path: `/rest/v1/admin/platform-admins/${someone}`, body: { reason: 'stale probe' }, action: 'platform.admin.revoke' },
-      { token: adminToken, actor: admin, method: 'post', path: `/rest/v1/admin/organisations/${org.id}/suspend`, body: { reason: 'stale probe', confirmSlug: 'not-checked-before-step-up' }, action: 'organisation.suspend' },
-      { token: adminToken, actor: admin, method: 'post', path: `/rest/v1/admin/organisations/${org.id}/reactivate`, body: { reason: 'stale probe' }, action: 'organisation.reactivate' },
       { token: adminToken, actor: admin, method: 'post', path: `/rest/v1/admin/users/${staff.userId}/sessions/revoke`, body: { reason: 'stale probe' }, action: 'user.sessions.revoke' },
-      { token: adminToken, actor: admin, method: 'post', path: '/rest/v1/admin/queues/rab-email/jobs/retry', body: { jobIds: ['stale-probe'], reason: 'stale probe' }, action: 'platform.queue_jobs.retry' },
-      // Delete is offered on the scan queues only, which are listed while a bullmq scheduler status is live (set below).
-      { token: adminToken, actor: admin, method: 'post', path: '/rest/v1/admin/queues/crewflow-scan-email/jobs/delete', body: { jobIds: ['stale-probe'], reason: 'stale probe' }, action: 'platform.queue_jobs.delete' },
-      { token: adminToken, actor: admin, method: 'post', path: `/rest/v1/admin/outbox/organisations/${org.id}/emails/${someone}/replay`, body: { reason: 'stale probe' }, action: 'platform.email.replay' },
       // AI Phase 1 (AI-F2): the per-organisation AI switch.
       { token: adminToken, actor: admin, method: 'put', path: `/rest/v1/admin/ai/organisations/${org.id}/setting`, body: { enabled: true, reason: 'stale probe' }, action: 'organisation.ai.update' },
       // AI Phase 1 real models (D7): the CEO pinning / clearing a tier's model in Settings → AI.
@@ -193,7 +204,13 @@ describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
     const covered = new Set(routes.map((r) => r.action));
     // Owner decision 5: the action-bound approval proofs (2FA required, single use) have their own denial suite
     // (payroll-approval / payroll-runs integration specs), not this password-step-up matrix.
-    for (const action of STEP_UP_ACTIONS) if (!(ACTION_BOUND_STEP_UP_ACTIONS as readonly string[]).includes(action)) expect(covered.has(action)).toBe(true);
+    for (const action of STEP_UP_ACTIONS) if (!(ACTION_BOUND_STEP_UP_ACTIONS as readonly string[]).includes(action) && !H87_NO_STEP_UP.includes(action)) expect(covered.has(action)).toBe(true);
+    // The H87 exclusion never hides a control that is still there: every listed action is a real step-up action whose
+    // matrix row was removed. One that still has a row (so still calls assertRecentStepUp) must not be listed.
+    for (const action of H87_NO_STEP_UP) {
+      expect(STEP_UP_ACTIONS as readonly string[]).toContain(action);
+      expect(covered.has(action)).toBe(false);
+    }
 
     const before = {
       user: await owner.query(`SELECT status, email, security_version FROM core."user" WHERE id = ANY($1) ORDER BY id`, [[staff.userId, vm.userId, manager.userId]]),
@@ -242,9 +259,10 @@ describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
     // the capable admin below and in the stale-session matrix.
     expect(inspected.status).toBe(403);
     expect(inspected.body.code).toBe('INSPECT_NOT_ALLOWED');
-    // The grant belongs to THIS session only: another (stale) session of the same admin is still refused.
+    // The grant belongs to THIS session only: another (stale) session of the same admin has none (owner H87 removed the
+    // maintenance-mode step-up this used to probe, so the mechanism is checked directly).
     const other = await staleToken(admin);
-    expect((await http().patch('/rest/v1/admin/config/maintenance-mode').set(bearer(other)).send({ enabled: false, reason: 'other session' })).status).toBe(403);
+    await expect(stepUp.assertRecentStepUp({ organisationId: admin.organisationId, workspaceId: null, userId: admin.userId, sessionId: sidOf(other) })).rejects.toMatchObject({ response: { code: 'STEP_UP_REQUIRED' } });
   });
 
   it('Admin Inspect (capable admin): a stale session is refused STEP_UP_REQUIRED; after POST /auth/step-up with password AND code the same session may start Inspect', async () => {
@@ -319,7 +337,9 @@ describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
     await expect(services.staff.deactivate({ ...base, sessionId: sidOf(stale) }, staff.profileId!)).rejects.toMatchObject({ response: { code: 'STEP_UP_REQUIRED' } });
     const fresh = await factory.signedInContext(manager);
     await expect(services.staff.deactivate({ ...fresh, inspectedBy: admin.userId }, staff.profileId!)).rejects.toBeInstanceOf(ForbiddenException);
-    await expect(services.panel.setMaintenanceMode({ organisationId: admin.organisationId, workspaceId: null, userId: admin.userId, role: '' }, { enabled: true, reason: 'service-direct probe' })).rejects.toMatchObject({ response: { code: 'STEP_UP_REQUIRED' } });
+    // Owner H87: maintenance mode has no step-up any more; its layer 2 is the service's platform-admin check (403 for a
+    // non-admin direct caller; admin-panel-followup and admin-panel.smtp-test.spec cover the Inspect cases).
+    await expect(services.panel.setMaintenanceMode({ organisationId: manager.organisationId, workspaceId: null, userId: manager.userId, role: '' }, { enabled: true, reason: 'service-direct probe' })).rejects.toMatchObject({ status: 403 });
     const [{ status }] = await owner.query(`SELECT status FROM core."user" WHERE id = $1`, [staff.userId]);
     expect(status).toBe('active');
     // A grant of ANOTHER user's session never satisfies (grant is bound to user AND session).
