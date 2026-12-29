@@ -56,6 +56,10 @@ const H87_NO_STEP_UP: readonly string[] = [
   'organisation.ai.instructions.update',
   'organisation.ai.agent.update',
   'ai.proposal.approve_high_impact',
+  // h87-3 (#539, Team members): change role, suspend, reinstate.
+  'member.role.change',
+  'member.suspend',
+  'member.reinstate',
 ];
 
 describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
@@ -133,9 +137,6 @@ describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
       { token: adminToken, actor: admin, method: 'post', path: '/rest/v1/admin/config/smtp/test', body: { host: 'smtp.example.com', port: 587, encryption: 'starttls', username: 'relay-user' }, action: 'platform.smtp_config.test' },
       { token: adminToken, actor: admin, method: 'patch', path: '/rest/v1/admin/config/maintenance-mode', body: { enabled: true, reason: 'stale probe' }, action: 'platform.maintenance_mode.update' },
       { token: adminToken, actor: admin, method: 'post', path: `/rest/v1/admin/inspect/${staff.userId}`, action: 'platform.admin_inspect.start' },
-      { token: mgrToken, actor: manager, method: 'patch', path: `/rest/v1/members/${someone}/role`, body: { roleId: someone }, action: 'member.role.change' },
-      { token: mgrToken, actor: manager, method: 'post', path: `/rest/v1/members/${someone}/suspend`, action: 'member.suspend' },
-      { token: mgrToken, actor: manager, method: 'post', path: `/rest/v1/members/${someone}/reinstate`, action: 'member.reinstate' },
       { token: mgrToken, actor: manager, method: 'post', path: `/rest/v1/staff/${staff.profileId}/deactivate`, action: 'user.deactivate' },
       { token: mgrToken, actor: manager, method: 'post', path: `/rest/v1/staff/${staff.profileId}/reactivate`, action: 'user.reactivate' },
       { token: mgrToken, actor: manager, method: 'post', path: `/rest/v1/staff/${staff.profileId}/reset-password`, action: 'user.password_reset' },
