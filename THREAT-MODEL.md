@@ -17272,3 +17272,35 @@ Reversal:   drop the `known` check in admit() so the account bucket is always ch
   - I4: a sign-in-level integration test makes the runtime `DataSource.query` reject for `LIMITER_EMAIL_KEY_SQL`: for a
     real and an unknown email the answer is 503 `RATE_LIMIT_UNAVAILABLE`, with no `auth_find_users_by_email` call, no
     argon2 verify and no `login_history` row; once the fold works again the same sign-in succeeds.
+
+## 2026-12-27 — Web: a person changes their own email, like Twenty (owner decision 27 Dec 04:15, H103; branch tw-fe/own-email-change; client only, no SQL; the server routes and the organisation setting are tw-be's, SQL with the owner)
+
+- **What:** Settings → Profile → "Email address" (`features/settings/profile/EmailChangeSection.tsx`) replaces the read-only field. "Change email" is offered only when `GET /profile` says `canChangeEmail: true`. Otherwise `emailChangeBlockedReason` (organisation setting, impersonating, platform admin, more than one workspace) is shown in words. An older server that sends no flag gets the read-only field (fail closed).
+- **Twenty, read only and re-implemented (AGPL), main 1cfdd015:** `twenty-front/src/modules/settings/profile/components/EmailField.tsx` and `hooks/useUpdateEmail.ts` (an OTP dialog only when TOTP is verified; "check your inbox" after the request), and `twenty-server/.../user/user.resolver.ts` `updateUserEmail` (the signed-in user only, `assertStepUpAuthenticationIfEnabledOrThrow`).
+- **Actor → action → consequence considered:**
+  - *Someone at an unlocked session changes the sign-in email to take the account:* with two-factor on, the request needs a fresh authenticator code, typed inline (a recovery code is refused by the server and the hint says so). Even then nothing changes until a link mailed to the NEW address is opened (1 hour). The old address gets a notice when it changes (server). With two-factor off, Twenty's rule applies: no code and no password (owner H103). That is the accepted residual.
+  - *Not enrolled while the organisation requires two-factor (owner H123, 27 Dec 22:40):* the server refuses until the person sets two-factor up. `GET /profile` says `emailChangeBlockedReason: 'TWO_FACTOR_ENROLMENT_REQUIRED'` (no Change button), a stale profile's request or resend answers 403 `STEP_UP_MFA_ENROLMENT_REQUIRED`, and all show the server's text (#557): "Your organisation requires two-factor authentication. Set it up in Settings → Security, then request the email change again." A resend and the confirm link are refused the same way (403 `STEP_UP_MFA_ENROLMENT_REQUIRED`, reason `ORGANISATION_REQUIRES_TWO_FACTOR`) and show the same text. The screen decides nothing.
+  - *Learning whether an address has an account (recorded trade-off, owner H118, 27 Dec 18:30):* this is **not** closed, by the owner's decision ("Twenty's way, 'address already in use' can be shown, plus a daily limit per user on email-change attempts"). `POST /profile/email` answers 409 `EMAIL_ALREADY_IN_USE` ("This email is already in use.") for an address another account uses, in this organisation or another (including one taken in a race), 409 `EMAIL_UNAVAILABLE` ("You can't use that email address.") for the same address as now, and 202 for a free one. So a signed-in member who may change their email can tell whether an address belongs to an account. The server's per-user daily limit (5 attempts a day, 429 `RATE_LIMITED`, the same answer for a free or a used address, debited before the address check; #557 dd7b84ff8) caps the probing. The screen only maps these codes; it decides nothing. The client checks "the same as now" itself only against the person's own address, which tells the person nothing new. (Corrected after the separate security review of #543, 27 Dec; updated for H118.)
+  - *Changing someone else's email:* there is no such screen (H103). This section only ever posts the signed-in person's own `POST /profile/email`. While impersonating, the server refuses (`IMPERSONATION_NOT_ALLOWED`) and says why on `GET /profile`.
+  - *A code reused or left in memory:* the code field is cleared after every answer (the server spends a code before it checks the address), and the request opts out of the shared "Confirm it's you" prompt (`_stepUpRetried`), so the code is asked for once, here.
+  - *Resend flooding the new inbox:* the button counts down from the server's `resendAvailableAt` and, after a 429, from its `retryAfter`. The countdown is display only; the server enforces the 1-minute cool-down and the daily limits. A resend answered 404 (nothing pending) ends the waiting state.
+  - *A stale two-factor status:* while `GET /auth/mfa` loads, the request can't be sent. A 403 `STEP_UP_MFA_REQUIRED` reveals the code field, and nothing was changed.
+- **ConfirmEmailChange:** the copy now says "You asked to make this address…" (it said "Your administrator asked…"), because the only change left is your own.
+  - The confirmation token is read once and at once removed from the address bar and the history entry (`history.replaceState`, as LoginHandoffLanding does), so it is not left in history, a screenshot or a later Referer. Nothing is sent until the person presses Confirm.
+- **SQL:** none in this PR.
+- **Tests:** `EmailChangeSection.spec.tsx`:
+  - the cache key equals `MFA_STATUS_KEY`;
+  - an older server and each blocked reason: read-only, no button, no `/auth/mfa` read;
+  - two-factor off: no code or password, the request body is `{ newEmail }`, "check your new inbox", and the email is unchanged;
+  - two-factor on: 6 digits required, letters dropped, the code is sent;
+  - status loading: can't send;
+  - `STEP_UP_MFA_REQUIRED` reveals the field; `STEP_UP_MFA_INVALID` shows under it and the field is cleared;
+  - 409 `EMAIL_ALREADY_IN_USE`: "This email is already in use."; 409 `EMAIL_UNAVAILABLE`, any other 409 and "same as now": "You can't use that email address.";
+  - 429 `RATE_LIMITED` from the daily limit: "Try again in N hours";
+  - not allowed / impersonating / multiple workspaces / older server / 429 / 500: each explained;
+  - `TWO_FACTOR_ENROLMENT_REQUIRED` (read-only, the set-up-first line) and 403 `STEP_UP_MFA_ENROLMENT_REQUIRED` (the same line, nothing sent on);
+  - `ConfirmEmailChange.spec.tsx`: 403 `STEP_UP_MFA_ENROLMENT_REQUIRED` shows the server's message and nothing is confirmed;
+  - resend: the cool-down, then a send; 429 restarts the countdown; 404 ends the waiting state;
+  - a pending change survives a reload, and the notice goes once the loaded profile says nothing is pending (a just-sent link stays until the profile is re-read);
+  - a 400 with no refusal code means a mistyped address; a 400 carrying a code shows the general failure;
+  - `ConfirmEmailChange.spec.tsx`: after mount the address bar has no `?token=`, and Confirm still posts the token.
