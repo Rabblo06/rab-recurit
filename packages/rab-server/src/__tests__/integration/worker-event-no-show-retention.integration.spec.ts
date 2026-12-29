@@ -31,7 +31,7 @@ const describeIfDb = RUN ? describe : describe.skip;
 const SFX = Math.random().toString(36).replace(/[^a-z]/g, '').slice(0, 6) || 'x';
 const BEFORE_BODY_HASH = '7cdadb8de31a38622211c8c1ee01f592';
 const AFTER_BODY_HASH = 'ad521619ff50b830e33525ddb8846e0a';
-// BUG-046 (OutboxPurgeBatchBound1786724810000) later replaces the BUG-014 body with the batch-bounded one that keeps BOTH
+// BUG-046 (OutboxPurgeBatchBound1786724535000) later replaces the BUG-014 body with the batch-bounded one that keeps BOTH
 // no_show predicates; a fully migrated database carries that body (outbox-purge-batch-bound-sql.spec.ts pins it).
 const DEPLOYED_BODY_HASH = '9b5736e2ff4f67da53baf972ed7bfe54';
 

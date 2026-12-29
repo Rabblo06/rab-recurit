@@ -224,7 +224,7 @@ jobs:
             }
             process.exit(bad);' "${RUNNER_TEMP}/rt-live-family-pg${{ matrix.pg }}.json" "${{ matrix.pg }}" || status=1
           exit $status
-      # BUG-046 (OutboxPurgeBatchBound1786724810000): one call of core.purge_terminal_<table>(p_retention, p_batch) deletes
+      # BUG-046 (OutboxPurgeBatchBound1786724535000): one call of core.purge_terminal_<table>(p_retention, p_batch) deletes
       # at most p_batch rows under the planner as configured AND with a nested loop forced (the plan that made the previous
       # body delete every eligible row in one call), on every supported major. ci-server runs the same file on 16 only. One
       # file, in band; it must run and pass with nothing skipped (a renamed file or zero passed tests fails the step).

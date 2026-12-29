@@ -1,6 +1,6 @@
 // sql-injection-reviewed-file: SQL definition / check module (database layer). Every interpolation is a code constant of this repository (table names, terminal statuses, age expressions and floors from OUTBOX_PURGE_SPECS; BUG-014's fixed no_show predicate and comment); no request or row data reaches these templates. Reviewed 2026-12-28 (BUG-046).
 /**
- * FROZEN with migration OutboxPurgeBatchBound1786724810000 (never edited after merge; a change is a new file + migration).
+ * FROZEN with migration OutboxPurgeBatchBound1786724535000 (never edited after merge; a change is a new file + migration).
  *
  * BUG-046 (2026-12-28): the four `core.purge_terminal_<table>(p_retention interval, p_batch integer)` functions of
  * OutboxRetentionReplay1786719940000 (outbox-retention-sql.ts, frozen; worker_event as redefined by BUG-014,

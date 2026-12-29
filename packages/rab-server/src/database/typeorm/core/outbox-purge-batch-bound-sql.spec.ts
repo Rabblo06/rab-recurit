@@ -14,7 +14,7 @@ import { OUTBOX_PURGE_SPECS, OUTBOX_RETENTION_UP_SQL } from './outbox-retention-
 import { SEMANTIC_GOLDEN_BY_MAJOR } from '../../posture-drift/semantic-golden';
 
 /**
- * BUG-046 (OutboxPurgeBatchBound1786724810000), no database: down() must put back EXACTLY the bodies each function has right
+ * BUG-046 (OutboxPurgeBatchBound1786724535000), no database: down() must put back EXACTLY the bodies each function has right
  * before it (OutboxRetentionReplay1786719940000's for three tables; BUG-014's WorkerEventNoShowRetention1786724510000 body for
  * worker_event), up() must keep BUG-014's no-show exclusion, and the committed goldens must carry the new bodies' hashes.
  * The semantic posture hashes a function body as md5(prosrc || '|' || coalesce(pg_get_function_sqlbody(oid), '')), and a

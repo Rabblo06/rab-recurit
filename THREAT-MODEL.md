@@ -16452,7 +16452,7 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   `outbox-retention.no-show.spec.ts` (unit) pins the report-mode count SQL in every scope, and that the daily job's only worker_event target is that function.
 - **Goldens:** `semantic-golden.pg16/17/18.ts` change one line each (the function's body hash). `security-posture.golden.txt` is unchanged (no owner or ACL change).
 
-## 2026-12-28 — BUG-046: an outbox purge call deletes at most its batch again (branch fix/bug-046-purge-batch-bound; core migration OutboxPurgeBatchBound1786724810000; SQL PENDING OWNER REVIEW)
+## 2026-12-28 — BUG-046: an outbox purge call deletes at most its batch again (branch fix/bug-046-purge-batch-bound; core migration OutboxPurgeBatchBound1786724535000; SQL PENDING OWNER REVIEW)
 
 ### Before
 `core.purge_terminal_{email_outbox,push_delivery,realtime_event,worker_event}(p_retention, p_batch)`

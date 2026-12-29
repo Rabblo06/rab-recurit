@@ -29,8 +29,8 @@ import { OUTBOX_PURGE_SPECS } from '../outbox-retention-sql';
  * previous bodies byte-for-byte (BUG-014's for worker_event), with the same post-condition. Dev/test only, like the migration it corrects: deliberately NOT in
  * production-migration-approval.ts. Runs as the bootstrap identity (or crewflow, the functions' owner).
  */
-export class OutboxPurgeBatchBound1786724810000 implements MigrationInterface {
-  name = 'OutboxPurgeBatchBound1786724810000';
+export class OutboxPurgeBatchBound1786724535000 implements MigrationInterface {
+  name = 'OutboxPurgeBatchBound1786724535000';
 
   public async up(queryRunner: QueryRunner): Promise<void> {
     await this.assertAuthority(queryRunner);

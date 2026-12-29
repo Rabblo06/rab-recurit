@@ -5,7 +5,7 @@ import { boundedPurgeBody, previousPurgeBody, PURGE_FUNCTION_STATE_SQL } from '.
 import { OUTBOX_PURGE_SPECS } from '../../database/typeorm/core/outbox-retention-sql';
 
 /**
- * BUG-046 (OutboxPurgeBatchBound1786724810000): one call of core.purge_terminal_<table>(p_retention, p_batch) deletes at most
+ * BUG-046 (OutboxPurgeBatchBound1786724535000): one call of core.purge_terminal_<table>(p_retention, p_batch) deletes at most
  * p_batch rows, whatever join plan PostgreSQL picks.
  *
  * Before the fix the DELETE used `id IN (SELECT ... LIMIT p_batch FOR UPDATE SKIP LOCKED)`. Planned as a Nested Loop Semi
