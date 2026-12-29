@@ -10,16 +10,43 @@ const ORG = '11111111-2222-4333-8444-555555555555';
 
 describe('security audit sink: configuration (fail closed)', () => {
   it('development defaults to none / log; stdout and file are accepted', () => {
-    expect(securityAuditSinkConfig({})).toEqual({ mode: 'none', file: null, failure: 'log', production: false });
+    expect(securityAuditSinkConfig({})).toEqual({ mode: 'none', file: null, failure: 'log', production: false, defaulted: false });
     expect(securityAuditSinkConfig({ CREWFLOW_AUDIT_SINK: 'stdout' })).toMatchObject({ mode: 'stdout', failure: 'log' });
     expect(securityAuditSinkConfig({ CREWFLOW_AUDIT_SINK: 'file', CREWFLOW_AUDIT_SINK_FILE: '/var/log/crewflow/audit.jsonl' })).toMatchObject({ mode: 'file' });
   });
 
-  it('production REQUIRES a sink (owner login: audit_log alone is not tamper-evident) and defaults to refuse', () => {
-    for (const env of [{ NODE_ENV: 'production' }, { RAB_RUNTIME_ENV: 'production' }, { NODE_ENV: 'production', CREWFLOW_AUDIT_SINK: 'none' }]) {
+  it('production defaults to stdout when unset (owner A12), and defaults to refuse', () => {
+    for (const env of [{ NODE_ENV: 'production' }, { RAB_RUNTIME_ENV: 'production' }, { NODE_ENV: 'production', CREWFLOW_AUDIT_SINK: '' }, { RAB_RUNTIME_ENV: ' production ' }]) {
+      expect(securityAuditSinkConfig(env)).toEqual({ mode: 'stdout', file: null, failure: 'refuse', production: true, defaulted: true });
+    }
+    // The default never weakens the failure rule: an unset sink with FAILURE=log is still refused in production.
+    expect(() => securityAuditSinkConfig({ NODE_ENV: 'production', CREWFLOW_AUDIT_SINK_FAILURE: 'log' })).toThrow(/requires CREWFLOW_AUDIT_SINK_FAILURE=refuse/);
+    // Nor does it make a FILE path acceptable without the file mode.
+    expect(() => securityAuditSinkConfig({ NODE_ENV: 'production', CREWFLOW_AUDIT_SINK_FILE: '/x' })).toThrow(/CREWFLOW_AUDIT_SINK_FILE is set but CREWFLOW_AUDIT_SINK is not file/);
+  });
+
+  it('the production default is never silent: one warning names the variable, never a value (review of #502, L3)', () => {
+    const logs: string[] = [];
+    createSecurityAuditSink(securityAuditSinkConfig({ NODE_ENV: 'production' }), { stdout: async () => undefined, log: (l) => void logs.push(l) });
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toMatch(/CREWFLOW_AUDIT_SINK is unset in production: using the stdout default/);
+    const quiet: string[] = [];
+    createSecurityAuditSink(securityAuditSinkConfig({ NODE_ENV: 'production', CREWFLOW_AUDIT_SINK: 'stdout' }), { stdout: async () => undefined, log: (l) => void quiet.push(l) });
+    createSecurityAuditSink(securityAuditSinkConfig({}), { log: (l) => void quiet.push(l) });
+    expect(quiet).toEqual([]);
+  });
+
+  it('in production only unset or empty takes the default: blank, case and spacing variants are refused', () => {
+    for (const mode of [' ', 'NONE', 'None', ' none', 'STDOUT', 'Stdout', ' stdout', 'stdout ']) {
+      expect(() => securityAuditSinkConfig({ NODE_ENV: 'production', CREWFLOW_AUDIT_SINK: mode })).toThrow(/exactly none, stdout or file/);
+    }
+  });
+
+  it('production REQUIRES a sink: an explicit none is refused (owner login: audit_log alone is not tamper-evident)', () => {
+    for (const env of [{ NODE_ENV: 'production', CREWFLOW_AUDIT_SINK: 'none' }, { RAB_RUNTIME_ENV: 'production', CREWFLOW_AUDIT_SINK: 'none' }]) {
       expect(() => securityAuditSinkConfig(env)).toThrow(/production requires an external security audit sink/);
     }
-    expect(securityAuditSinkConfig({ NODE_ENV: 'production', CREWFLOW_AUDIT_SINK: 'stdout' })).toEqual({ mode: 'stdout', file: null, failure: 'refuse', production: true });
+    expect(securityAuditSinkConfig({ NODE_ENV: 'production', CREWFLOW_AUDIT_SINK: 'stdout' })).toEqual({ mode: 'stdout', file: null, failure: 'refuse', production: true, defaulted: false });
     expect(() => securityAuditSinkConfig({ NODE_ENV: 'production', CREWFLOW_AUDIT_SINK: 'stdout', CREWFLOW_AUDIT_SINK_FAILURE: 'log' })).toThrow(/requires CREWFLOW_AUDIT_SINK_FAILURE=refuse/);
     expect(() => securityAuditSinkConfig({ NODE_ENV: 'production', CREWFLOW_AUDIT_SINK: 'file', CREWFLOW_AUDIT_SINK_FILE: '/x' })).toThrow(/development only/);
   });
