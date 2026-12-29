@@ -1,6 +1,5 @@
 import {
   AI_PROPOSAL_LIMITS,
-  AI_PROPOSAL_STEP_UP_ACTION,
   AI_PROPOSAL_TRANSITIONS,
   AI_WRITE_TOOL_NAMES,
   AiProposalApproveRequest,
@@ -20,7 +19,6 @@ import { EntityManager } from 'typeorm';
 import { z } from 'zod';
 
 import { AuditAction, AuditService } from '../../../engine/core-modules/audit/audit.service';
-import { StepUpReauthService } from '../../../engine/core-modules/auth/services/step-up-reauth.service';
 import { PermissionsService } from '../../../engine/core-modules/permissions/permissions.service';
 import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.interface';
 import { businessTables } from '../../../engine/core-modules/tenant/business-tables';
@@ -83,7 +81,7 @@ export function failureCodeFor(error: unknown): AiProposalFailureCode {
  *  - `createFromTool`: what 5b's `propose_action` calls. Re-parses strictly, re-checks the write tool's flag, runs
  *    `prepare()` in a READ ONLY transaction, inserts PENDING as the user (≤ 5 per turn, ≤ 3 per alternatives group).
  *  - `list`: the conversation's proposals (lazy expiry applied first).
- *  - `approve`: edits only the proposed fields; step-up + reason for high impact; then ONE transaction through the
+ *  - `approve`: edits only the proposed fields; a reason for high impact (owner H87: no step-up); then ONE transaction through the
  *    executor. Stale / domain failure → rollback, then FAILED with a fixed code in a separate transaction; never retried.
  *  - `reject`: compare-and-set PENDING → REJECTED with the reason; nothing else changes.
  * 5b adds `listInputRequests` / `answer` (questions and forms) and the continuation turn; until then
@@ -99,7 +97,6 @@ export class AiProposalService implements Omit<AiProposalServiceContract, 'listI
     private readonly access: AiProposalAccessService,
     private readonly tenantContext: TenantContextService,
     private readonly permissions: PermissionsService,
-    private readonly stepUp: StepUpReauthService,
     private readonly audit: AuditService,
     // 5b: the continuation turn after a decision (AiCoreModule). Optional only for hand-built unit harnesses.
     @Optional() private readonly continuation?: AiContinuationService,
@@ -280,10 +277,9 @@ export class AiProposalService implements Omit<AiProposalServiceContract, 'listI
 
     const reason = typeof body?.reason === 'string' ? body.reason.trim() : null;
     if (reason !== null && (reason.length < AI_PROPOSAL_LIMITS.reasonMinChars || reason.length > AI_PROPOSAL_LIMITS.reasonMaxChars)) throw new AiProposalReasonRequiredException();
-    if (impact === 'high') {
-      if (!reason) throw new AiProposalReasonRequiredException();
-      await this.stepUp.assertRecentStepUp(ctx, AI_PROPOSAL_STEP_UP_ACTION);
-    }
+    // Owner H87: a high-impact approval needs a reason, but no step-up (Twenty's only step-up sites are own email, own
+    // backup codes, issuing a recovery code and server-admin rights). No AI write tool touches pay (`touchesPay: false`).
+    if (impact === 'high' && !reason) throw new AiProposalReasonRequiredException();
 
     try {
       await this.tenantContext.runInWorkspaceContext(ctx, (m) =>
@@ -517,7 +513,8 @@ export class AiProposalService implements Omit<AiProposalServiceContract, 'listI
       affectedCount: r.affectedCount,
       target: r.targetType && r.targetId ? { type: r.targetType, id: r.targetId, label: labels.get(r.targetId) ?? null } : null,
       fields,
-      requiresStepUp: r.impact === 'high',
+      // Owner H87: approving never asks for a step-up any more; the contract field stays, always false.
+      requiresStepUp: false,
       requiresReason: r.impact === 'high',
       expiresAt: iso(r.expiresAt)!,
       serverNow: iso(r.dbNow)!,

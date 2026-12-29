@@ -12,7 +12,8 @@ jest.mock('./utils/assert-public-host.util', () => ({ assertPublicHost: jest.fn(
 
 /**
  * SMTP-TLS-01 (#373 reviews): the admin SMTP test never reads or decrypts the STORED SMTP password (owner decision on the
- * re-review of ed15009f8), needs a recent step-up, refuses plain text with credentials in production, and 'starttls'
+ * re-review of ed15009f8), is platform-admin only at the service too (no step-up since owner H87), refuses plain text with
+ * credentials in production, and 'starttls'
  * requires STARTTLS. Decision 105 (owner, 2026-12-09): no SMTP password is stored at all any more, so updateSmtpConfig
  * neither takes nor keeps one and getConfig reports no `hasPassword`. A LOCAL fake SMTP server (net) advertises AUTH but
  * never STARTTLS and records every verb; nothing leaves the machine.
@@ -67,9 +68,9 @@ async function inProduction<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
-function build(opts: { stored?: Record<string, unknown> | null; stepUp?: jest.Mock; record?: jest.Mock }) {
+function build(opts: { stored?: Record<string, unknown> | null; isPlatformAdmin?: jest.Mock; record?: jest.Mock }) {
   const record = opts.record ?? jest.fn().mockResolvedValue(undefined);
-  const stepUp = opts.stepUp ?? jest.fn().mockResolvedValue(undefined);
+  const isPlatformAdmin = opts.isPlatformAdmin ?? jest.fn().mockResolvedValue(true);
   const stored = opts.stored ?? null;
   const manager = {
     findOne: jest.fn().mockResolvedValue(stored),
@@ -92,9 +93,9 @@ function build(opts: { stored?: Record<string, unknown> | null; stepUp?: jest.Mo
     {} as never,
     {} as never,
     {} as never,
-    { assertRecentStepUp: stepUp } as never,
+    { isPlatformAdmin } as never,
   );
-  return { service, record, stepUp, manager, tenantContext };
+  return { service, record, isPlatformAdmin, manager, tenantContext };
 }
 
 describe('AdminPanelService.testSmtp: only the password typed in the request (SMTP-TLS-01, #373 reviews; Decision 105)', () => {
@@ -139,25 +140,31 @@ describe('AdminPanelService.testSmtp: only the password typed in the request (SM
     expect(fake.verbs).toEqual([]);
   });
 
-  it('ABUSE: no recent step-up -> refused before any read, audit or socket', async () => {
-    const stepUp = jest.fn().mockRejectedValue(new ForbiddenException({ code: 'STEP_UP_REQUIRED' }));
-    const { service, record, manager } = build({ stored: savedFor(), stepUp });
-    await expect(service.testSmtp(ctx, dto({ password: 'typed' }))).rejects.toBeInstanceOf(ForbiddenException);
-    expect(stepUp).toHaveBeenCalledWith(ctx, 'platform.smtp_config.test');
-    expect(manager.findOne).not.toHaveBeenCalled();
-    expect(record).not.toHaveBeenCalled();
+  it('ABUSE (layer 2, owner H87 removed the step-up): a direct caller who is not a platform admin, or an Admin Inspect context, is refused 403 before any read, audit or socket', async () => {
+    const notAdmin = build({ stored: savedFor(), isPlatformAdmin: jest.fn().mockResolvedValue(false) });
+    await expect(notAdmin.service.testSmtp(ctx, dto({ password: 'typed' }))).rejects.toBeInstanceOf(ForbiddenException);
+    expect(notAdmin.isPlatformAdmin).toHaveBeenCalledWith(ctx);
+    const failing = build({ stored: savedFor(), isPlatformAdmin: jest.fn().mockRejectedValue(new Error('db down')) });
+    await expect(failing.service.testSmtp(ctx, dto({ password: 'typed' }))).rejects.toBeInstanceOf(ForbiddenException);
+    const inspected = build({ stored: savedFor() });
+    await expect(inspected.service.testSmtp({ ...(ctx as object), inspectedBy: 'admin-1' } as never, dto({ password: 'typed' }))).rejects.toBeInstanceOf(ForbiddenException);
+    expect(inspected.isPlatformAdmin).not.toHaveBeenCalled();
+    for (const b of [notAdmin, failing, inspected]) {
+      expect(b.manager.findOne).not.toHaveBeenCalled();
+      expect(b.record).not.toHaveBeenCalled();
+    }
     expect(fake.verbs).toEqual([]);
   });
 
   it.each([
     ['a username', { username: 'relay-user' }],
     ['a password', { username: undefined, password: 'typed' }],
-  ])("ABUSE: production refuses encryption 'none' with %s (400, before the step-up and any socket)", async (_n, over) => {
-    const { service, stepUp } = build({ stored: savedFor() });
+  ])("ABUSE: production refuses encryption 'none' with %s (400, before the admin check and any socket)", async (_n, over) => {
+    const { service, isPlatformAdmin } = build({ stored: savedFor() });
     await inProduction(() =>
       expect(service.testSmtp(ctx, dto({ encryption: 'none', ...over } as Partial<TestSmtpDto>))).rejects.toBeInstanceOf(BadRequestException),
     );
-    expect(stepUp).not.toHaveBeenCalled();
+    expect(isPlatformAdmin).not.toHaveBeenCalled();
     expect(fake.verbs).toEqual([]);
   });
 
@@ -233,13 +240,17 @@ describe('AdminPanelService.updateSmtpConfig: settings only, no password stored 
     expect(JSON.stringify(record.mock.calls)).not.toContain('smuggled-password');
   });
 
-  it('the step-up comes first: a stale session is refused before any read or write', async () => {
-    const stepUp = jest.fn().mockRejectedValue(new ForbiddenException({ code: 'STEP_UP_REQUIRED' }));
-    const { service, manager } = build({ stored: saved, stepUp });
-    await expect(service.updateSmtpConfig(ctx, update({ host: 'smtp.attacker.example' }))).rejects.toBeInstanceOf(ForbiddenException);
-    expect(stepUp).toHaveBeenCalledWith(ctx, 'platform.smtp_config.update');
-    expect(manager.findOne).not.toHaveBeenCalled();
-    expect(manager.update).not.toHaveBeenCalled();
+  it('ABUSE (layer 2, owner H87 removed the step-up): the platform-admin check comes first; a non-admin direct caller or an Inspect context is refused before any read or write', async () => {
+    const notAdmin = build({ stored: saved, isPlatformAdmin: jest.fn().mockResolvedValue(false) });
+    await expect(notAdmin.service.updateSmtpConfig(ctx, update({ host: 'smtp.attacker.example' }))).rejects.toBeInstanceOf(ForbiddenException);
+    expect(notAdmin.isPlatformAdmin).toHaveBeenCalledWith(ctx);
+    const inspected = build({ stored: saved });
+    await expect(inspected.service.updateSmtpConfig({ ...(ctx as object), inspectedBy: 'admin-1' } as never, update({ host: 'smtp.attacker.example' }))).rejects.toBeInstanceOf(ForbiddenException);
+    for (const b of [notAdmin, inspected]) {
+      expect(b.manager.findOne).not.toHaveBeenCalled();
+      expect(b.manager.update).not.toHaveBeenCalled();
+      expect(b.manager.insert).not.toHaveBeenCalled();
+    }
   });
 });
 
