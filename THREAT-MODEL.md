@@ -16916,8 +16916,13 @@ the `org-` prefix (including the bare stems `API`/`WWW`/`Crewflow` on the first 
   403 `STEP_UP_MFA_ENROLMENT_REQUIRED`; never yourself 409; not an admin / unknown → 404 (no code spent); plain manager 403;
   bad body 400; a re-grant starts false; no tenant context → no row. Unit: the migration's post-condition and refusals.
   The suites that read through Inspect (admin-inspect-*, sc05, profile-devices-sessions, navigation-layout) now use an
-  admin with the right and two-factor (`TestIdentityFactory.loginInspectReady`); lane-d's inspect row now expects the
-  H86 refusal after its step-up passes.
+  admin with the right and two-factor (`TestIdentityFactory.loginInspectReady`). lane-d (corrected 2026-12-29, run
+  52187194488): the right is checked BEFORE the step-up, so the stale-session matrix row for
+  `platform.admin_inspect.start` now uses a second, capable admin (`loginInspectReady`, its grant removed) and still
+  expects 403 `STEP_UP_REQUIRED` (`mfa: true`), one audited refusal and no inspect row. A new case proves the positive
+  path: that admin's stale session is refused, a password-only step-up is `STEP_UP_MFA_INVALID`, and after a step-up
+  with password and code the same session starts Inspect. The incapable admin keeps the H86 case: 403
+  `INSPECT_NOT_ALLOWED`, whatever the step-up.
 - **Residual.**
   - (a) The Admin panel Audit tab does not show `platform.admin.access_changed` yet: its read function filters on a fixed
     allow-list (SQL). The row is in `core.audit_log` and goes to the external audit sink (catalogue: access_grant,

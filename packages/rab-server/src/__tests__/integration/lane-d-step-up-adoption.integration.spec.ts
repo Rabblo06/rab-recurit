@@ -66,6 +66,12 @@ describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
   let org: { id: string };
   let manager: TestIdentity;
   let admin: TestIdentity;
+  // AS-12 (owner H86): Admin Inspect is checked for the right (`can_impersonate` + the admin's own two-factor) BEFORE
+  // the step-up, so `admin` (a new admin: neither) never reaches the step-up there. This second, CAPABLE platform admin
+  // (its own organisation; `loginInspectReady` sets the flag and enrols an authenticator) carries the Inspect step-up.
+  let capable: TestIdentity;
+  let capableTarget: TestIdentity;
+  let capable2fa: { token: string; secret: Buffer };
 
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
@@ -82,6 +88,11 @@ describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
     const seeded = await factory.createOrganisationWithManagers(2, { permissions: 'production', workspace: true, label: 'ldsu', firstIsPlatformAdmin: true });
     org = seeded.organisation;
     [admin, manager] = seeded.managers as [TestIdentity, TestIdentity];
+    const capableSeeded = await factory.createOrganisationWithManagers(2, { permissions: 'production', workspace: true, label: 'ldsucap', firstIsPlatformAdmin: true });
+    const [capableAdmin, capableManager] = capableSeeded.managers as [TestIdentity, TestIdentity];
+    capable = capableAdmin;
+    capableTarget = await factory.createStaff(capableSeeded.organisation, { owner: capableManager, label: 'ldsucapt' });
+    capable2fa = await factory.loginInspectReady(capable);
     (app as unknown as { __services: unknown }).__services = { staff: moduleRef.get(StaffService), panel: moduleRef.get(AdminPanelService) };
   });
 
@@ -105,13 +116,16 @@ describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
     const someone = randomUUID();
     // AI Phase 5a: a HIGH-impact (12 people) PENDING proposal of the CEO, written below as a fixture by the bootstrap identity.
     const highImpactProposalId = randomUUID();
-    const routes: Array<{ token: string; actor: TestIdentity; method: 'post' | 'put' | 'patch' | 'delete'; path: string; body?: object; action: string }> = [
+    // The capable admin's two-factor session with its step-up grant removed (exactly what expiry does): stale.
+    await redis.client.del(grantKey(sidOf(capable2fa.token)));
+    // `mfa`: the refusal body says whether the actor is enrolled (the capable admin is; every other actor here is not).
+    const routes: Array<{ token: string; actor: TestIdentity; method: 'post' | 'put' | 'patch' | 'delete'; path: string; body?: object; action: string; mfa?: true }> = [
       { token: adminToken, actor: admin, method: 'patch', path: `/rest/v1/admin/organisations/${org.id}/settings/security`, body: { passwordAuthEnabled: true }, action: 'organisation.auth_providers.update' },
       { token: adminToken, actor: admin, method: 'patch', path: '/rest/v1/admin/config/smtp', body: { host: 'smtp.example.com', port: 587, encryption: 'starttls', fromEmail: 'noreply@example.com' }, action: 'platform.smtp_config.update' },
       // SMTP-TLS-01 follow-up (#373 review F1): the SMTP test can use the stored password, so it needs a fresh step-up too.
       { token: adminToken, actor: admin, method: 'post', path: '/rest/v1/admin/config/smtp/test', body: { host: 'smtp.example.com', port: 587, encryption: 'starttls', username: 'relay-user' }, action: 'platform.smtp_config.test' },
       { token: adminToken, actor: admin, method: 'patch', path: '/rest/v1/admin/config/maintenance-mode', body: { enabled: true, reason: 'stale probe' }, action: 'platform.maintenance_mode.update' },
-      { token: adminToken, actor: admin, method: 'post', path: `/rest/v1/admin/inspect/${staff.userId}`, action: 'platform.admin_inspect.start' },
+      { token: capable2fa.token, actor: capable, method: 'post', path: `/rest/v1/admin/inspect/${capableTarget.userId}`, action: 'platform.admin_inspect.start', mfa: true },
       { token: mgrToken, actor: manager, method: 'post', path: '/rest/v1/roles', body: { name: `R ${randomUUID().slice(0, 6)}`, assignableToMembers: true, readAllObjects: false, objects: [] }, action: 'role.create' },
       { token: mgrToken, actor: manager, method: 'put', path: `/rest/v1/roles/${someone}`, body: { name: 'X', assignableToMembers: true, readAllObjects: false, objects: [] }, action: 'role.update' },
       { token: mgrToken, actor: manager, method: 'delete', path: `/rest/v1/roles/${someone}`, action: 'role.delete' },
@@ -186,19 +200,21 @@ describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
       org: await owner.query(`SELECT password_auth_enabled, security_version FROM core.organisation WHERE id = $1`, [org.id]),
       roles: (await owner.query(`SELECT count(*)::int AS n FROM core.role WHERE organisation_id = $1`, [org.id]))[0].n,
       inspect: (await owner.query(`SELECT count(*)::int AS n FROM core.admin_inspect_session WHERE admin_user_id = $1`, [admin.userId]))[0].n,
+      capableInspect: (await owner.query(`SELECT count(*)::int AS n FROM core.admin_inspect_session WHERE admin_user_id = $1`, [capable.userId]))[0].n,
     };
     for (const r of routes) {
       const refusalsBefore = await refusals(r.actor.userId, r.action);
       const req = http()[r.method](r.path).set(bearer(r.token)).set('Origin', ORIGIN);
       const res = await (r.body ? req.send(r.body) : req.send());
       expect({ path: r.path, status: res.status, code: res.body.code }).toEqual({ path: r.path, status: 403, code: 'STEP_UP_REQUIRED' });
-      expect(res.body.mfa).toBe(false);
+      expect({ path: r.path, mfa: res.body.mfa }).toEqual({ path: r.path, mfa: r.mfa ?? false });
       expect(await refusals(r.actor.userId, r.action)).toBe(refusalsBefore + 1);
     }
     expect(await owner.query(`SELECT status, email, security_version FROM core."user" WHERE id = ANY($1) ORDER BY id`, [[staff.userId, vm.userId, manager.userId]])).toEqual(before.user);
     expect(await owner.query(`SELECT password_auth_enabled, security_version FROM core.organisation WHERE id = $1`, [org.id])).toEqual(before.org);
     expect((await owner.query(`SELECT count(*)::int AS n FROM core.role WHERE organisation_id = $1`, [org.id]))[0].n).toBe(before.roles);
     expect((await owner.query(`SELECT count(*)::int AS n FROM core.admin_inspect_session WHERE admin_user_id = $1`, [admin.userId]))[0].n).toBe(before.inspect);
+    expect((await owner.query(`SELECT count(*)::int AS n FROM core.admin_inspect_session WHERE admin_user_id = $1`, [capable.userId]))[0].n).toBe(before.capableInspect);
     await redis.client.del(WORKER_SCHEDULER_STATUS_KEY);
   });
 
@@ -221,13 +237,34 @@ describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
     expect((await http().patch(`/rest/v1/admin/organisations/${org.id}/settings/security`).set(bearer(adminToken)).send({ passwordAuthEnabled: true })).status).toBe(200);
     expect((await http().patch('/rest/v1/admin/config/maintenance-mode').set(bearer(adminToken)).send({ enabled: false, reason: 'after step-up' })).status).toBe(200);
     const inspected = await http().post(`/rest/v1/admin/inspect/${staff.userId}`).set(bearer(adminToken)).send();
-    // AS-12 (owner H86): the step-up gate is passed (no STEP_UP_* refusal); this admin has neither `can_impersonate` nor
-    // two-factor, so the Admin Inspect right itself refuses next. The positive path is in admin-inspect-* specs.
+    // AS-12 (owner H86): this admin has neither `can_impersonate` nor two-factor, so the H86 right refuses first, before
+    // the step-up is consulted (it would refuse a stale session the same way). The step-up for Inspect is proven with
+    // the capable admin below and in the stale-session matrix.
     expect(inspected.status).toBe(403);
     expect(inspected.body.code).toBe('INSPECT_NOT_ALLOWED');
     // The grant belongs to THIS session only: another (stale) session of the same admin is still refused.
     const other = await staleToken(admin);
     expect((await http().patch('/rest/v1/admin/config/maintenance-mode').set(bearer(other)).send({ enabled: false, reason: 'other session' })).status).toBe(403);
+  });
+
+  it('Admin Inspect (capable admin): a stale session is refused STEP_UP_REQUIRED; after POST /auth/step-up with password AND code the same session may start Inspect', async () => {
+    const token = capable2fa.token;
+    await redis.client.del(grantKey(sidOf(token)));
+    const refused = await http().post(`/rest/v1/admin/inspect/${capableTarget.userId}`).set(bearer(token)).set('Origin', ORIGIN).send();
+    expect(refused.status).toBe(403);
+    expect(refused.body).toMatchObject({ code: 'STEP_UP_REQUIRED', mfa: true });
+    // Enrolled: the password alone grants nothing.
+    const passwordOnly = await stepUpWith(token, { currentPassword: capable.password });
+    expect(passwordOnly.status).toBe(403);
+    expect(passwordOnly.body.code).toBe('STEP_UP_MFA_INVALID');
+    expect((await http().post(`/rest/v1/admin/inspect/${capableTarget.userId}`).set(bearer(token)).set('Origin', ORIGIN).send()).status).toBe(403);
+    const granted = await stepUpWith(token, { currentPassword: capable.password, code: codeAt(capable2fa.secret, 0) });
+    expect(granted.status).toBe(200);
+    expect(granted.body.mfa).toBe(true);
+    const started = await http().post(`/rest/v1/admin/inspect/${capableTarget.userId}`).set(bearer(token)).set('Origin', ORIGIN).send();
+    expect([200, 201]).toContain(started.status);
+    expect(typeof started.body.sessionId).toBe('string');
+    expect((await http().post('/rest/v1/admin/inspect/end').set(bearer(token)).set('Origin', ORIGIN).send()).status).toBe(204);
   });
 
   it('a FRESH sign-in counts as the step-up for its own session (no prompt right after signing in); a refresh never creates one', async () => {
