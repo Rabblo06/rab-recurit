@@ -887,6 +887,10 @@ async function bootstrap(): Promise<void> {
     runtime: provisioningRuntime,
     logger,
     actAsCrewflow: true,
+    // H144 option (ii): the orphan-check sessions are pinned like the runtime pools, and the gate checks it once.
+    ...(runtimeSearchPathPinned()
+      ? { orphanSearchPathPin: { assertPinned: (label: string, query: (sql: string) => Promise<unknown>) => assertRuntimeSearchPathPinned(label, query, true) } }
+      : {}),
     // XR-12: the daily drift and orphan checks run once per interval for the whole cluster (not at every start, not per replica).
     dailyLease: redisClusterIntervalLease(redis, `${hostname()}:${process.pid}`),
   }));

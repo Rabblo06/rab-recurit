@@ -5,6 +5,7 @@ import { Client } from 'pg';
 import { resolveIntegrationTestDatabase } from '@rab/server/database/typeorm/core/test-database-guard';
 import { createPgClient, pgClientConfig, probePgSessionAffinity, resolvePgEnvironmentCached, ResolvedPgEnvironment } from '@rab/server/database/postgres/index';
 import { integrationTestDatabaseReady } from '@rab/server/database/typeorm/core/integration-test-database-gate';
+import { assertRuntimeSearchPathPinned, RuntimeSearchPathPinError } from '@rab/server/database/postgres/runtime-search-path';
 import { ReconnectingPgClient } from '../../core/database/reconnecting-pg-client';
 import { actAsProvisioningRole, DailyChecksPg, ProvisioningIdentityError, startWorkspaceDailyCheckLoops } from '../../queues/rab-maintenance/workspace-daily-checks.loops';
 
@@ -16,7 +17,9 @@ import { actAsProvisioningRole, DailyChecksPg, ProvisioningIdentityError, startW
  *
  *  1. (was 1, identity half) the owner login's session acts as crewflow (SET ROLE), re-asserted on every reconnect;
  *  2. (was 7) permission failures: a login that cannot SET crewflow, and crewflow_app, are refused, and the daily checks
- *     refuse to START on such a login (before any loop is registered); the owner login starts them.
+ *     refuse to START on such a login (before any loop is registered); the owner login starts them;
+ *  3. H144 option (ii): the core-orphan check session opens with the search_path pin and the start-up gate reads it back
+ *     (as crewflow, after SET ROLE); a session that lost the startup option (a pooler that drops it) refuses the start.
  * Deleted with the Worker cycle, each covered on the server path or gone with its subject: (was 1, structure half) §12.15
  * server-path-provisioning-db (the server builds exactly what the TypeScript builder builds); 2 and 3 (several
  * organisations, two replicas) §12.9 / §12.11 and the -api race tests; 4 (failure then retry) §12.12 / §12.13 and the -api
@@ -120,5 +123,23 @@ describeIfDb('C4: the Worker daily workspace checks on the owner login (integrat
     const ownerPg = resolvePgEnvironmentCached({ NODE_ENV: 'test', PG_DATABASE_URL: ownerUrl }, { processRole: 'worker' });
     await startWorkspaceDailyCheckLoops({ pg: boundPg(ownerPg), endpoint: 'primary', runtime: runtime(started), logger, actAsCrewflow: true });
     expect(started).toEqual(['workspace schema drift', 'workspace core orphans']);
+  });
+
+  it('3. H144 option (ii): the orphan-check session starts pinned (checked after SET ROLE); one that lost the startup option refuses the start', async () => {
+    const runtime = (registered: string[]) => ({ every: (def: { name: string }) => void registered.push(def.name), isShuttingDown: false }) as never;
+    const orphanSearchPathPin = { assertPinned: (label: string, query: (sql: string) => Promise<unknown>) => assertRuntimeSearchPathPinned(label, query, true) };
+    const ownerPg = resolvePgEnvironmentCached({ NODE_ENV: 'test', PG_DATABASE_URL: ownerUrl }, { processRole: 'worker' });
+    const started: string[] = [];
+    await startWorkspaceDailyCheckLoops({ pg: boundPg(ownerPg), endpoint: 'primary', runtime: runtime(started), logger, actAsCrewflow: true, orphanSearchPathPin });
+    expect(started).toEqual(['workspace schema drift', 'workspace core orphans']);
+
+    // A pooler that drops startup options: the same helpers, but the pin never reaches PostgreSQL.
+    const real = boundPg(ownerPg);
+    const dropsOptions: DailyChecksPg = { ...real, createClient: ({ pinnedSearchPath: _dropped, ...request }) => real.createClient(request) };
+    const refused: string[] = [];
+    const error = await startWorkspaceDailyCheckLoops({ pg: dropsOptions, endpoint: 'primary', runtime: runtime(refused), logger, actAsCrewflow: true, orphanSearchPathPin }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(RuntimeSearchPathPinError);
+    expect((error as Error).message).toMatch(/^the Worker core-orphan check session: the session search_path is ".*", not "pg_catalog,pg_temp"\./);
+    expect(refused).toEqual([]);
   });
 });

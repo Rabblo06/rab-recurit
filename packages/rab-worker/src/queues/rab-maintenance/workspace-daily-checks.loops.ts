@@ -103,6 +103,21 @@ export interface DailyChecksConnectionRequest {
   sessionAffinity: true;
   statementTimeoutMs: number;
   queryTimeoutMs?: number;
+  /** H144 option (ii): open the session with the runtime search_path pin (create-pg-pool.ts `pinnedSearchPath`). */
+  pinnedSearchPath?: true;
+}
+
+/**
+ * H144 option (ii) (follow-up to #587; SQL draft plan-docs/587-h144-SQL-DRAFT.md, "The maintenance binder, left out of
+ * (b)"): the core-orphan check's dedicated session opens with the runtime search_path pin, and the start-up gate reads it
+ * back once with the (a) boot check, so a planted `ALTER ROLE / ALTER DATABASE ... SET search_path`, or a pooler that
+ * drops the startup option, never reaches the orphan scan unseen. The check itself is injected (main.ts binds
+ * runtime-search-path.ts assertRuntimeSearchPathPinned): this file adds no deep import into rab-server. Only the
+ * orphan check: the schema-drift sessions render catalog text (search_path-dependent) and are unchanged.
+ */
+export interface DailyChecksSearchPathPin {
+  /** Reads the session search_path through `query` (one fixed statement) and throws unless it is the pin. */
+  assertPinned(label: string, query: (sql: string) => Promise<unknown>): Promise<unknown>;
 }
 
 /**
@@ -129,6 +144,8 @@ export interface WorkspaceDailyChecksOptions {
    * where a test drives the loops by hand: the daily loops then run on every tick, as before.
    */
   dailyLease?: ClusterIntervalLease;
+  /** H144 option (ii): present when the runtime pools are pinned (main.ts: runtimeSearchPathPinned()). */
+  orphanSearchPathPin?: DailyChecksSearchPathPin;
 }
 
 export async function startWorkspaceDailyCheckLoops(options: WorkspaceDailyChecksOptions): Promise<void> {
@@ -147,6 +164,29 @@ export async function startWorkspaceDailyCheckLoops(options: WorkspaceDailyCheck
     try {
       await client.connect();
       await onConnect(client);
+    } finally {
+      await client.end().catch(() => undefined);
+    }
+  }
+
+  // H144 option (ii): one orphan-check session, opened exactly as the loop opens it (pinned, the same SET ROLE), must start
+  // with the pin before any loop is registered. A refusal (or a failed read) propagates: the Worker does not start.
+  const pin = options.orphanSearchPathPin;
+  const orphanRequest = (statementTimeoutMs: number, queryTimeoutMs?: number): DailyChecksConnectionRequest => ({
+    endpoint,
+    purpose: 'orphans',
+    sessionAffinity: true,
+    statementTimeoutMs,
+    ...(queryTimeoutMs === undefined ? {} : { queryTimeoutMs }),
+    ...(pin ? { pinnedSearchPath: true as const } : {}),
+  });
+  if (pin) {
+    const client = pg.createClient(orphanRequest(5_000, 5_000));
+    client.on('error', () => undefined);
+    try {
+      await client.connect();
+      if (onConnect) await onConnect(client);
+      await pin.assertPinned('the Worker core-orphan check session', async (sql) => (await client.query(sql)).rows);
     } finally {
       await client.end().catch(() => undefined);
     }
@@ -178,7 +218,7 @@ export async function startWorkspaceDailyCheckLoops(options: WorkspaceDailyCheck
       lease: options.dailyLease,
       run: async () => {
         // Report only (owner decision pending on repair): counts per workspace / table / column, never ids or values.
-        const r = await runWorkspaceCoreOrphanCycle(() => pg.createClient({ endpoint, purpose: 'orphans', sessionAffinity: true, statementTimeoutMs: 60_000 }), onConnect);
+        const r = await runWorkspaceCoreOrphanCycle(() => pg.createClient(orphanRequest(60_000)), onConnect);
         for (const f of r.findings) logger.warn(`workspace core orphans: workspace=${f.workspaceId} ${f.table}.${f.column} -> ${f.target}: ${f.rows} row(s)`);
         for (const e of r.errors) logger.warn(`workspace core orphans: workspace=${e.workspaceId} ${e.detail}`);
         logger.log(`workspace core orphans: checked=${r.checked} findings=${r.findings.length} errors=${r.errors.length}`);
