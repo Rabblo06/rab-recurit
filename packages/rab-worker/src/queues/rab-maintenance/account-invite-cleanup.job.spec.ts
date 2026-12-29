@@ -1,5 +1,5 @@
 import { asLiveTransactionManager } from '../../__tests__/helpers/business-tables-fakes';
-import { businessSearchPath, peekBusinessSchema } from '@rab/server/engine/core-modules/tenant/business-tables';
+import { peekBusinessSchema } from '@rab/server/engine/core-modules/tenant/business-tables';
 import { workspaceSchemaName } from '@rab/server/engine/core-modules/tenant/schema-resolver.service';
 
 import { InviteAutoDeleteConfigError, resolveInviteAutoDeleteEnabled, runAccountInviteCleanupCycle } from './account-invite-cleanup.job';
@@ -108,11 +108,12 @@ describe('account invite cleanup — F-1 definer path (WORKER_INVITE_AUTO_DELETE
     // The definer reported the global blocks: the Worker no longer reads core.platform_admin / manager_workspace / refresh_token.
     expect(h.statements.some((s) => /core\.platform_admin|core\.refresh_token|FROM core\.manager_workspace/.test(s.sql))).toBe(false);
     // Workspace history checks ran bound to the candidate's own organisation and workspace (only ORG's workspace).
-    // C2-0: the search_path is now the bound $3 ('core'; '' only under the test-only trap), not a literal in the SQL text.
+    // Recruit §8 (S8-3b): the scope binds carry the two rab.* GUCs only; no statement sets search_path.
     const binds = h.statements
       .filter((s) => s.sql.startsWith(`SELECT set_config('rab.organisation_id',$1,true), set_config('rab.workspace_id',$2,true)`))
       .map((s) => s.params);
-    expect(binds.every((params) => params[2] === businessSearchPath('core'))).toBe(true); // C2-7: the binders' own value in either mode
+    expect(binds.every((params) => params.length === 2)).toBe(true);
+    expect(h.statements.some((s) => s.sql.includes(`set_config('search_path'`))).toBe(false);
     expect(binds.map((params) => params.slice(0, 2))).toContainEqual([ORG, WS]);
     expect(binds.map((params) => params.slice(0, 2))).not.toContainEqual([OTHER_ORG, OTHER_WS]);
     // Deletes only through the definer, never for a blocked candidate.

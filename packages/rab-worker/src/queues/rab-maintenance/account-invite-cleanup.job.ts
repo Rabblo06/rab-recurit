@@ -6,7 +6,6 @@ import { shipAuditRowAfterCommit } from '@rab/server/engine/core-modules/audit-e
 import { isUpgradeBlocked } from '@rab/server/engine/core-modules/upgrade/workspace-upgrade-block';
 import {
   bindBusinessSchema,
-  businessSearchPath,
   businessTables,
   CORE_BUSINESS_SCHEMA,
   restoreBusinessSchema,
@@ -121,7 +120,7 @@ export function resolveInviteAutoDeleteEnabled(env: { get(key: string): unknown 
  *
  *     HWS runtime cutover, Part 11 — of those six tables, five (`shift`, `job_role`, `venue`, `job_offer`,
  *     `shift_assignment`, `staff_profile`) are physical workspace-business tables once a workspace is cut over; this
- *     job runs on the owner connection with no `TenantContextService`/search_path binding, so `core.<table>` stays
+ *     job runs on the owner connection with no `TenantContextService` binding (and no search_path: recruit §8), so `core.<table>` stays
  *     correct for the ones still legacy, but checking ONLY `core.*` would silently under-scan any workspace whose
  *     rows already live in its physical schema — exactly the gap flagged in HANDOFF.md §32e. `findBlockingDependency`
  *     below therefore checks BOTH `core.<table>` (always — legacy rows may still exist regardless of cutover status,
@@ -278,7 +277,7 @@ export async function runAccountInviteCleanupCycle(
         // successful delete/expire in this same transaction. Same per-row
         // SAVEPOINT isolation this codebase already uses for exactly this
         // reason (`OfferService.sendBulk`/`approveShiftRequest`).
-        // C2-0 (review #4): ROLLBACK TO SAVEPOINT reverts search_path but not the businessTables binding: snapshot it here.
+        // C2-0 (review #4): ROLLBACK TO SAVEPOINT reverts the rab.* GUCs but not the businessTables binding: snapshot it here.
         const bindingAtSavepoint = snapshotBusinessSchema(manager);
         await manager.query('SAVEPOINT sp_invite_cleanup_candidate');
         try {
@@ -378,7 +377,7 @@ async function runDefinerCleanup(manager: EntityManager): Promise<AccountInviteC
     if (candidates.length === 0) break;
 
     for (const candidate of candidates) {
-      // C2-0 (review #4): ROLLBACK TO SAVEPOINT reverts search_path but not the businessTables binding: snapshot it here.
+      // C2-0 (review #4): ROLLBACK TO SAVEPOINT reverts the rab.* GUCs but not the businessTables binding: snapshot it here.
       const bindingAtSavepoint = snapshotBusinessSchema(manager);
       await manager.query('SAVEPOINT sp_invite_cleanup_candidate');
       try {
@@ -546,7 +545,7 @@ async function findBlockingDependency(
       ]
     : await manager.query(`SELECT id, organisation_id FROM core.manager_workspace
     WHERE organisation_id = (SELECT organisation_id FROM core."user" WHERE id=$1) ORDER BY id`, [userId]);
-  // C2-0: the businessTables(manager) binding follows every search_path switch below and is put back on exit (review #4).
+  // C2-0: the businessTables(manager) binding follows every scope switch below and is put back on exit (review #4).
   const entryBinding = snapshotBusinessSchema(manager);
   try {
     if (!definerScopes) {
@@ -558,16 +557,16 @@ async function findBlockingDependency(
     // Include the original org context for org-wide references, even with no workspace (definer path: the scopes above
     // already start with the candidate's organisation-wide scope).
     for (const scope of definerScopes ? scopes : [{ id: previous.workspace ?? '', organisation_id: previous.org ?? '' }, ...scopes]) {
-      // C2-0: the binding is recorded (validated) before each search_path switch in this loop ('' under the test-only trap).
+      // C2-0: the binding is recorded (validated) at each scope switch in this loop. Recruit §8: names only, no search_path.
       bindBusinessSchema(manager, CORE_BUSINESS_SCHEMA, null);
-      await manager.query(`SELECT set_config('rab.organisation_id',$1,true), set_config('rab.workspace_id',$2,true), set_config('search_path',$3,true)`,
-        [scope.organisation_id, scope.id, businessSearchPath(CORE_BUSINESS_SCHEMA)]);
+      await manager.query(`SELECT set_config('rab.organisation_id',$1,true), set_config('rab.workspace_id',$2,true)`,
+        [scope.organisation_id, scope.id]);
       for (const [reason, sql] of workspaceTableDependencyChecks(manager)) {
         if ((await manager.query(sql, [userId])).length > 0) return reason;
       }
 
       // Part 11: the same 5 checks again, against the physical schema, ONLY when the trusted registry reports this
-      // workspace READY. search_path and the businessTables binding are switched to EXACTLY that one schema — never
+      // workspace READY. The businessTables binding is switched to EXACTLY that one schema — never
       // 'workspace, core' — so the same checks name the physical tables here and the core tables immediately above.
       if (!scope.id) continue;
       const physicalSchema = await resolveReadyPhysicalSchema(manager, scope.id);
@@ -579,7 +578,6 @@ async function findBlockingDependency(
         continue;
       }
       bindBusinessSchema(manager, physicalSchema, scope.id);
-      await manager.query(`SELECT set_config('search_path',$1,true)`, [businessSearchPath(physicalSchema)]);
       for (const [reason, sql] of workspaceTableDependencyChecks(manager)) {
         if ((await manager.query(sql, [userId])).length > 0) return `${reason}_physical`;
       }
@@ -596,16 +594,15 @@ async function findBlockingDependency(
         if (hit) return hit;
       }
       bindBusinessSchema(manager, CORE_BUSINESS_SCHEMA, null);
-      await manager.query(`SELECT set_config('search_path',$1,true)`, [businessSearchPath(CORE_BUSINESS_SCHEMA)]);
     }
     return null;
   } finally {
-    // The entry binding comes back (review #4: not 'core'), and search_path with it: the entry schema when one was bound,
-    // else 'core' exactly as before. The binding is restored first: if this statement fails (an aborted transaction), the
-    // caller's ROLLBACK TO SAVEPOINT reverts search_path and restores its own snapshot.
+    // The entry binding comes back (review #4: not 'core'), and the entry rab.* GUCs with it. The binding is restored first:
+    // if this statement fails (an aborted transaction), the caller's ROLLBACK TO SAVEPOINT reverts the GUCs and restores its
+    // own snapshot.
     restoreBusinessSchema(manager, entryBinding);
-    await manager.query(`SELECT set_config('rab.organisation_id',$1,true), set_config('rab.workspace_id',$2,true), set_config('search_path',$3,true)`,
-      [previous.org ?? '', previous.workspace ?? '', businessSearchPath(entryBinding.schema ?? CORE_BUSINESS_SCHEMA)]);
+    await manager.query(`SELECT set_config('rab.organisation_id',$1,true), set_config('rab.workspace_id',$2,true)`,
+      [previous.org ?? '', previous.workspace ?? '']);
   }
 }
 
@@ -695,11 +692,7 @@ async function clearLevel22WorkspaceReferences(manager: EntityManager, userId: s
     // The registry rows are read under the workspace's own tenant binding (the production login sees nothing otherwise and
     // would resolve no schema at all: N1 below would then retain every candidate).
     bindBusinessSchema(manager, CORE_BUSINESS_SCHEMA, null);
-    await manager.query(`SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true), set_config('search_path', $3, true)`, [
-      organisationId,
-      workspaceId,
-      businessSearchPath(CORE_BUSINESS_SCHEMA),
-    ]);
+    await manager.query(`SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true)`, [organisationId, workspaceId]);
     const physicalSchema = await resolveReadyPhysicalSchema(manager, workspaceId);
     if (physicalSchema === WORKSPACE_UPGRADING) throw new Level22Retain('workspace_upgrading');
     if (!physicalSchema) {
@@ -708,7 +701,6 @@ async function clearLevel22WorkspaceReferences(manager: EntityManager, userId: s
     }
     if (!(await isLevel22(manager, workspaceId))) continue;
     bindBusinessSchema(manager, physicalSchema, workspaceId);
-    await manager.query(`SELECT set_config('search_path', $1, true)`, [businessSearchPath(physicalSchema)]);
     await withLevel22Visibility(manager, workspaceId, async () => {
       await clearWorkspaceUserReferences(manager, userId);
       const t = businessTables(manager);
@@ -720,11 +712,7 @@ async function clearLevel22WorkspaceReferences(manager: EntityManager, userId: s
     });
   }
   restoreBusinessSchema(manager, entryBinding);
-  await manager.query(`SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true), set_config('search_path', $3, true)`, [
-    previous?.org ?? '',
-    previous?.workspace ?? '',
-    businessSearchPath(entryBinding.schema ?? CORE_BUSINESS_SCHEMA),
-  ]);
+  await manager.query(`SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true)`, [previous?.org ?? '', previous?.workspace ?? '']);
 }
 
 /**
