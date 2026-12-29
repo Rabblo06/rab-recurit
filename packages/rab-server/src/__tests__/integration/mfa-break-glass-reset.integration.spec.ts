@@ -59,6 +59,7 @@ const userOf = (url: string) => decodeURIComponent(new URL(url).username);
   let admin: TestIdentity;
   let adminWithoutFactor: TestIdentity;
   let plain: TestIdentity;
+  let orgSlug: string;
 
   const http = () => request(app.getHttpServer());
 
@@ -146,6 +147,7 @@ const userOf = (url: string) => decodeURIComponent(new URL(url).username);
 
     const org = await factory.createOrganisationWithManagers(3, { permissions: 'production', workspace: true, firstIsPlatformAdmin: true, label: 'h119' });
     [admin, adminWithoutFactor, plain] = org.managers as [TestIdentity, TestIdentity, TestIdentity];
+    orgSlug = org.organisation.slug;
     await factory.grantPlatformAdmin(adminWithoutFactor.userId);
   });
 
@@ -192,6 +194,8 @@ const userOf = (url: string) => decodeURIComponent(new URL(url).username);
 
     // Dry run (the default): nothing written.
     await run({ email: admin.email.toUpperCase(), ...LABEL });
+    // §160 (S8-1 statement 4 at the shared CLI lookup): an upper-case --org still matches (citext, OPERATOR(public.=)).
+    await run({ email: admin.email.toUpperCase(), org: orgSlug.toUpperCase(), ...LABEL });
     expect(await factorOf(admin.userId)).toEqual(enrolled);
     expect(await labelledAudits(admin.userId)).toEqual([]);
 
