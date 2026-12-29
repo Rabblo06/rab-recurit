@@ -1459,6 +1459,38 @@ export class EnvironmentVariables {
   // an organisation requires it with its own switch). A value still set only logs a start-up warning
   // (retired-second-factor-settings.ts).
 
+  /**
+   * Admin sign-in like Twenty, PR 7 (doc row 12): the optional platform-admin identity proxy, modelled on Twenty's
+   * SERVER_ADMIN_IDENTITY_ASSERTION_* (twenty-config/config-variables.ts:620-663). Off by default: leave all four unset.
+   * When all four are set, EVERY authenticated request by a platform admin must carry, in this header, a JWT signed by a
+   * key from the JWKS URL, with exactly this issuer and audience, unexpired, issued to the admin's own email. For
+   * Cloudflare Access: header `Cf-Access-Jwt-Assertion`, JWKS `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`,
+   * issuer `https://<team>.cloudflareaccess.com`, audience the application's AUD tag. All or nothing: setting some but
+   * not all refuses to boot (env.validation.ts, admin-identity-assertion.config.ts). An empty value counts as unset.
+   */
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  SERVER_ADMIN_IDENTITY_ASSERTION_HEADER?: string;
+
+  /** See SERVER_ADMIN_IDENTITY_ASSERTION_HEADER. https:// (production: not localhost); no credentials in the URL. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(2048)
+  SERVER_ADMIN_IDENTITY_ASSERTION_JWKS_URL?: string;
+
+  /** See SERVER_ADMIN_IDENTITY_ASSERTION_HEADER. Compared exactly with the assertion's `iss`. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(2048)
+  SERVER_ADMIN_IDENTITY_ASSERTION_ISSUER?: string;
+
+  /** See SERVER_ADMIN_IDENTITY_ASSERTION_HEADER. Must appear in the assertion's `aud`. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(2048)
+  SERVER_ADMIN_IDENTITY_ASSERTION_AUDIENCE?: string;
+
   /** Lifetime of a pending sign-in second-factor challenge (single use). */
   @IsOptional()
   @Type(() => Number)
