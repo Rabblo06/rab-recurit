@@ -56,6 +56,10 @@ const H87_NO_STEP_UP: readonly string[] = [
   'user.deactivate',
   'user.reactivate',
   'user.password_reset',
+  // h87-3 (#539, Team members): change role, suspend, reinstate.
+  'member.role.change',
+  'member.suspend',
+  'member.reinstate',
 ];
 
 describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
@@ -136,9 +140,6 @@ describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
       { token: mgrToken, actor: manager, method: 'post', path: '/rest/v1/roles', body: { name: `R ${randomUUID().slice(0, 6)}`, assignableToMembers: true, readAllObjects: false, objects: [] }, action: 'role.create' },
       { token: mgrToken, actor: manager, method: 'put', path: `/rest/v1/roles/${someone}`, body: { name: 'X', assignableToMembers: true, readAllObjects: false, objects: [] }, action: 'role.update' },
       { token: mgrToken, actor: manager, method: 'delete', path: `/rest/v1/roles/${someone}`, action: 'role.delete' },
-      { token: mgrToken, actor: manager, method: 'patch', path: `/rest/v1/members/${someone}/role`, body: { roleId: someone }, action: 'member.role.change' },
-      { token: mgrToken, actor: manager, method: 'post', path: `/rest/v1/members/${someone}/suspend`, action: 'member.suspend' },
-      { token: mgrToken, actor: manager, method: 'post', path: `/rest/v1/members/${someone}/reinstate`, action: 'member.reinstate' },
       { token: mgrToken, actor: manager, method: 'patch', path: `/rest/v1/staff/${staff.profileId}/email`, body: { email: `taken-${randomUUID().slice(0, 6)}@example.test` }, action: 'user.email.change' },
       { token: mgrToken, actor: manager, method: 'patch', path: `/rest/v1/staff/${staff.profileId}/pending-email`, body: { email: `pending-${randomUUID().slice(0, 6)}@example.test` }, action: 'user.pending_email.change' },
       // Account security step 1 (P4): an admin's 2FA reset of another account, with no inline password, is a step-up action.
