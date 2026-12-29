@@ -26,7 +26,7 @@ import { AccessTokenService } from '../token/services/access-token.service';
 import { PasswordHashingService } from './password-hashing.service';
 import { ProviderSignInError, ProviderSignInIdentity } from './provider-sign-in.error';
 import { isWellFormedWebSessionToken } from '../constants/web-session-cookie.constants';
-import { LoginAttemptLimiterService } from './login-attempt-limiter.service';
+import { LoginAttemptCharge, LoginAttemptLimiterService } from './login-attempt-limiter.service';
 import { PasswordResetEmailLimiterService } from './password-reset-email-limiter.service';
 import { LoginSecondFactorPolicyService } from './login-second-factor-policy.service';
 import { StepUpReauthService } from './step-up-reauth.service';
@@ -98,6 +98,11 @@ interface CompleteLoginOptions {
   providerLink?: PendingProviderLink | null;
   /** Set ONLY by `completeChallengedLogin`, after `MfaLoginService` verified the factor and consumed the challenge. */
   secondFactorVerified?: boolean;
+  /**
+   * Password sign-in only: what the limiter charged for this attempt. When the second factor interrupts the sign-in it
+   * travels with the challenge, so the refund on success goes to the address that paid (#503 review L2).
+   */
+  limiterCharge?: LoginAttemptCharge | null;
   /**
    * PR 4: set ONLY by `completeChallengedLogin` after an issued recovery code turned the factor off. The second-factor
    * gate runs again (it may now answer `enroll` if the organisation requires two-factor), and every answer — the 200,
@@ -235,7 +240,7 @@ export class AuthService {
     // account before — see LoginAttemptLimiterService. Runs before the account lookup for EVERY submitted address, so
     // an unknown email is throttled exactly like a real one (a distinct, honest 429 message is fine: being slowed down is
     // not the secret the uniform wrong-credentials response protects). Redis unavailable ⇒ 503, never unlimited.
-    await this.loginLimiter.admit(email, meta.ip);
+    const limiterCharge = await this.loginLimiter.admit(email, meta.ip);
 
     // Raw, parameterized call into the SECURITY DEFINER function from
     // PreAuthLookupFunctions1786667400000 — see that migration's own doc
@@ -326,10 +331,10 @@ export class AuthService {
       throw new UnauthorizedException('Invalid email or password.');
     }
 
-    const result = await this.completeLogin(matched, meta, mobile, dto.applicationTarget, 'password');
+    const result = await this.completeLogin(matched, meta, mobile, dto.applicationTarget, 'password', { limiterCharge });
     // Only once a session has actually been issued: never after a refusal that followed a correct password (password
     // sign-in disabled, second factor required, application denied), which would turn the limiter into an oracle.
-    await this.loginLimiter.recordSuccess(email, meta.ip);
+    await this.loginLimiter.recordSuccess(limiterCharge);
     return result;
   }
 
@@ -479,6 +484,7 @@ export class AuthService {
           mobile,
           requestedApplicationTarget: requestedApplicationTarget ?? null,
           providerLink: opts.providerLink ?? null,
+          limiterCharge: opts.limiterCharge ?? null,
           securityVersion,
         });
         await this.tenantContext.runInTenantContext(ctx, (manager) =>
@@ -799,8 +805,10 @@ export class AuthService {
       secondFactorVerified: opts.afterFactorRemoved !== true,
       twoFactorTurnedOff: opts.afterFactorRemoved === true,
     });
-    // Same rule as login(): only once a session has actually been issued.
-    if (login.authProvider === 'password') await this.loginLimiter.recordSuccess(login.email, meta.ip);
+    // Same rule as login(): only once a session has actually been issued. The refund is exactly what the password step
+    // was charged (its address, and the account bucket only if charged), never the address that verified the code
+    // (#503 review L2). A challenge without a charge (issued before this change) refunds nothing: fail safe.
+    if (login.authProvider === 'password' && login.limiterCharge) await this.loginLimiter.recordSuccess(login.limiterCharge);
     return result;
   }
 
@@ -1191,7 +1199,7 @@ export class AuthService {
    * expiry, single-use enforcement) then runs inside `runInTenantContext`
    * for that org, through the normal RLS-enforced path.
    */
-  async resetPassword(dto: { token: string; newPassword: string }): Promise<{ applicationTarget: ApplicationTarget; managerLoginUrl: string }> {
+  async resetPassword(dto: { token: string; newPassword: string }, meta: { ip?: string } = {}): Promise<{ applicationTarget: ApplicationTarget; managerLoginUrl: string }> {
     const tokenHash = this.passwordResetTokenService.hashToken(dto.token);
     const [org] = await this.dataSource.query<[{ organisationId: string; userId: string }]>(
       'SELECT * FROM core.auth_find_password_reset_token_org($1)',
@@ -1203,10 +1211,11 @@ export class AuthService {
 
     const workspaceId = await this.workspaceResolver.resolveForUser(org.userId);
     const ctx: AuthContext = { organisationId: org.organisationId, workspaceId, userId: org.userId, role: '' };
+    let resetEmail: string | undefined;
     // #557 delta review L2/L4: a deadlock with a concurrent own-email request() (user row → request row) is retried once,
     // as a fresh transaction. The consumed token rolled back with the deadlocked attempt, so the retry consumes it again;
     // an invalid token or any other refusal is never retried.
-    return retryOnceOnDeadlock(() => this.tenantContext.runInTenantContext(ctx, async (manager) => {
+    const result = await retryOnceOnDeadlock(() => this.tenantContext.runInTenantContext(ctx, async (manager) => {
       // Owner H124 A1, FIRST (#557 delta review I2), inside the transaction bound to the token's organisation: the request
       // row is locked before the reset token and the user, the order confirm() uses. An invalid token or any refusal below
       // rolls this back with the rest.
@@ -1235,6 +1244,7 @@ export class AuthService {
 
       const passwordHash = await this.passwordHashing.hash(dto.newPassword);
       await manager.update(User, user.id, { passwordHash, mustResetPassword: false });
+      resetEmail = user.email;
       await this.securityVersion.bumpUser(manager, user.id);
       await this.refreshTokenService.revokeAllForUser(manager, user.id, 'password_reset');
       await this.auditService.record(manager, ctx, AuditAction.PASSWORD_RESET_COMPLETED, { targetUserId: user.id, metadata: { emailChangeCancelled } });
@@ -1262,6 +1272,10 @@ export class AuthService {
       const applicationTarget = consumed.applicationTarget ?? (await this.platformAdmin.isPlatformAdminTx(manager, ctx) ? 'manager_web' : defaultApplication(roles.map((r: {key: string}) => r.key)));
       return { applicationTarget, managerLoginUrl: this.managerLoginUrl() };
     }));
+    // Twenty parity (ADMIN-SIGNIN-LIKE-TWENTY.md row 6; Twenty refills the email's sign-in throttle on reset,
+    // auth.resolver.ts:1395). Only AFTER the reset committed: a rolled-back reset refills nothing. Best effort.
+    if (resetEmail) await this.loginLimiter.refillAfterPasswordReset(normalizeEmail(resetEmail), meta.ip);
+    return result;
   }
 
   /**
