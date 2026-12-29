@@ -102,10 +102,13 @@ describeIfRedis('session-cache reconnect clear (owner H153, real Redis)', () => 
     for (const [k, v] of Object.entries(keep)) await admin.set(k, v, 'EX', 600);
     for (const k of sessionKeys) await admin.set(k, 'session', 'EX', 600);
 
+    // The first connection's clear (above) already set lastClear: wait for the RECONNECT's own clear, a newer record.
+    const firstClear = sessionCacheGateState().lastClear;
+    expect(firstClear).toMatchObject({ ok: true, deletedKeys: 0 });
     const closedSeen = new Promise<boolean>((resolve) => client.once('close', () => resolve(sessionCacheGateOpen())));
     client.disconnect(true); // a lost connection, then ioredis reconnects
     expect(await closedSeen).toBe(false); // closed from the moment the connection was lost
-    await waitFor(() => sessionCacheGateState().lastClear !== null);
+    await waitFor(() => sessionCacheGateState().lastClear !== firstClear);
 
     expect(sessionCacheGateState().lastClear).toMatchObject({ ok: true, deletedKeys: sessionKeys.length });
     expect(sessionCacheGateOpen()).toBe(true);
