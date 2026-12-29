@@ -26,7 +26,7 @@ function build(replayResult: string) {
   const platformAdmin = { isPlatformAdmin: async () => true };
   const emailQueue = { republish: jest.fn(async () => undefined) };
   const audit = { record: jest.fn(async () => undefined) };
-  const service = new OutboxOperationsService({} as never, tenantContext as never, platformAdmin as never, {} as never, {} as never, emailQueue as never, {} as never, audit as never);
+  const service = new OutboxOperationsService({} as never, tenantContext as never, platformAdmin as never, {} as never, {} as never, emailQueue as never, audit as never);
   return { service, manager, statements };
 }
 
