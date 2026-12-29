@@ -46,10 +46,6 @@ const sha256 = (v: string) => createHash('sha256').update(v).digest('hex');
  * new behaviour and the permission denials.
  */
 const H87_NO_STEP_UP: readonly string[] = [
-  // h87-4 (#561, custom roles): role create, update and delete.
-  'role.create',
-  'role.update',
-  'role.delete',
   // h87-2 (#540, AI settings): model, skill, instructions and agent writes; high-impact proposal approval.
   'organisation.ai.model.update',
   'organisation.ai.skill.update',
@@ -69,6 +65,10 @@ const H87_NO_STEP_UP: readonly string[] = [
   'organisation.suspend',
   'organisation.reactivate',
   'platform.email.replay',
+  // h87-4 (#561, custom roles): role create, update and delete.
+  'role.create',
+  'role.update',
+  'role.delete',
 ];
 
 describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
