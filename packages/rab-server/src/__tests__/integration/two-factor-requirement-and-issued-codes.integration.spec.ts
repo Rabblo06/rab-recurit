@@ -20,7 +20,7 @@ import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 /**
  * Admin sign-in like Twenty, PR 4: the organisation's "Require two-factor" switch and issued recovery codes, on a real
  * PostgreSQL with RLS and the restricted runtime role (no mocks), over the owner-approved migrations (H68):
- * OrganisationRequireTwoFactor1786724620000 (TW-2) and MfaIssuedRecoveryCode1786724630000 (TW-5 revision 4).
+ * OrganisationRequireTwoFactor1786724411000 (TW-2) and MfaIssuedRecoveryCode1786724412000 (TW-5 revision 4).
  *  - the CEO definition (`isOrganisationCeoTx`, runtime SQL TW-7);
  *  - `PATCH /workspace/security/two-factor`: CEO only (a Manager gets 403, a body organisationId is 400), audited, and the
  *    next sign-in of a member without a factor is the forced set-up; sessions already signed in keep working;

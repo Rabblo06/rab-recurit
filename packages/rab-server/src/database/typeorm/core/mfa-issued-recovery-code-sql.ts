@@ -3,10 +3,10 @@
  * migrations, the runtime stores and their specs. TypeORM loads every function export of a migration file as a migration
  * class, so the statements live here and each migration file exports its class only (migration-exports.spec.ts).
  *
- *  - OrganisationRequireTwoFactor1786724620000: SQL draft TW-2 (SQL-REVIEW §107). TW-3 is dropped by its own condition:
+ *  - OrganisationRequireTwoFactor1786724411000: SQL draft TW-2 (SQL-REVIEW §107). TW-3 is dropped by its own condition:
  *    crewflow_app holds table-level UPDATE on core.organisation (posture golden `table|organisation|crewflow_app|S,I,U,D`),
  *    so no column grant is issued. The migration checks that before it records itself.
- *  - MfaIssuedRecoveryCode1786724630000: SQL draft TW-5 revision 4 (SQL-REVIEW §110), statements in the reviewed order.
+ *  - MfaIssuedRecoveryCode1786724412000: SQL draft TW-5 revision 4 (SQL-REVIEW §110), statements in the reviewed order.
  *    Only the three index names carry the repository's suffix (_uidx / _idx), which tools/check-index-migrations.cjs and
  *    core/index-hygiene.ts require (H81, SQL-REVIEW §112: back to the owner, 26 Dec).
  */
