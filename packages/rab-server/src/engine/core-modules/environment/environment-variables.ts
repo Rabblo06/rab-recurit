@@ -1543,7 +1543,7 @@ export class EnvironmentVariables {
    * host is returned and exchanged on the workspace host for a host-only session. Requires WORKSPACE_HOST_ROUTING_ENABLED.
    * Its lifetime (AUTH_LOGIN_HANDOFF_TTL_SECONDS below): 15 minutes by default, one use, like Twenty's login token
    * (`LOGIN_TOKEN_EXPIRES_IN = '15m'`, twenty-config/config-variables.ts:440; one use: login-token.service.ts:92-110). Owner
-   * decision H65; the database ceiling is 900 s (LoginHandoffFifteenMinutes1786724640000).
+   * decision H65; the database ceiling is 900 s (LoginHandoffFifteenMinutes1786724590000).
    */
   @IsOptional()
   @Type(() => String)

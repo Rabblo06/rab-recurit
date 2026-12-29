@@ -16287,7 +16287,7 @@ no reuse detection.
     user agent: one row in the right organisation; another IP: `ipChanged`; a refused renew: nothing);
     `renew-client-change.spec.ts`.
 - **H65 / H85, owner 2026-12-26 — the cross-host login hand-over lives 15 minutes, one use, like Twenty** (TW-9,
-  SQL-REVIEW §115, migration `LoginHandoffFifteenMinutes1786724640000`). Twenty: `LOGIN_TOKEN_EXPIRES_IN = '15m'`
+  SQL-REVIEW §115, migration `LoginHandoffFifteenMinutes1786724590000`). Twenty: `LOGIN_TOKEN_EXPIRES_IN = '15m'`
   (`twenty-config/config-variables.ts:440`), one use (`auth/token/services/login-token.service.ts:92-110`, called at
   `auth/auth.resolver.ts:509, 560, 980, 993`). Only the ceiling changes (table CHECK and the `login_handoff_create`
   clamp, 60 s → 900 s; `AUTH_LOGIN_HANDOFF_TTL_SECONDS` default 30 → 900, max 900). Burn-first single use, audience,
