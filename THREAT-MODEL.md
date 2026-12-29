@@ -16909,3 +16909,31 @@ is unchanged; an organisation holding a reserved slug re-saves it (200), cannot 
 move to a free one. Unit `organisation-onboarding-slug.spec.ts`: exactly 50 queries then the 409; the 50th candidate;
 the `org-` prefix (including the bare stems `API`/`WWW`/`Crewflow` on the first query); the exact-label `-2`; the
 `organisation` fallback.
+
+## 2026-12-27 — Web: two tabs signing in at once (BUG-040; cross-tab identity; client only, no SQL, no server change)
+
+- **Surface:** `packages/rab-front/src/shared/api.ts` (the BroadcastChannel identity handler, `withAuthLock`, `resolveIdentityViaCookie`), `src/features/auth/Login.tsx`, `src/features/auth/mfa/MfaChallengeStep.tsx`, and the exchange POSTs in `src/features/auth/LoginHandoffLanding.tsx` and `OAuthCallbackComplete.tsx`. No new stored data, no new route, no new message type.
+- **What went wrong (main run 52080282808, `session-race.spec.ts` "multi-tab race 4"):** tab B signed in first and broadcast its identity; tab A, still on /login with its own sign-in waiting on the cross-tab Web Lock, had no identity yet and adopted B's. A's own sign-in then moved the cookie on; B re-resolved and broadcast A's identity; tab A, whose store still held B's, did the identity-mismatch reload while its URL was still /login, and /login never sent a signed-in visitor on. No identity mixing (the server's session fencing held), but the tab was stuck on the sign-in page with a valid session.
+- **Fix (a), the hold:** while one of this tab's own sign-in steps is in flight (the password POST, the second-factor verify or enrolment confirm, the handoff and OAuth exchanges, from the moment each waits for the lock; and the `/auth/me` read-back that finishes a sign-in), an identity broadcast from another tab is neither adopted nor turned into a reload. The tab's identity is decided by its own `/auth/me` read-back, from the cookie the browser holds at that moment. A logout broadcast is handled before the hold check and is never held. Lock calls that are not a sign-in (logout, refresh, devices) hold nothing off. Outside a hold nothing changed: a tab with no identity adopts a broadcast, a tab with a different identity reloads.
+- **The hold is checked when it ends and is bounded (#574 review L1):** the newest dropped broadcast is kept. When the last hold ends (one task later, so the steps of one sign-in count as one) and it names another session than the tab now has, `/auth/me` is read once, as an automatic request, and that answer is handled exactly as the broadcast would have been: adopted when the tab has no identity or the same user, a full reload when the identity really moved on. A failed read changes nothing; the 401 path handles an ended session as before. Reading `/auth/me` instead of trusting the dropped message keeps the BUG-040 race closed. A hold lasts at most 120 s (`OWN_SIGN_IN_HOLD_MAX_MS`, the longest request timeout the web client sets; no auth request has one). The limit ends only the hold, never the request.
+- **Fix (b), like Twenty** (`twenty-front/src/modules/app/hooks/usePageChangeEffectNavigateLocation.ts:192-209`, behaviour only): /login acts once, on the first settled session status. That is usually SessionBootstrap's cookie `/auth/me`, but it can be another tab's identity broadcast that this tab, with no identity yet, adopted first. Authenticated goes to "/" (or "/set-password" when `/auth/me` says the password must be reset); signed out or unreachable stays. The targets are fixed; `returnTo` is not read. This is navigation only: the route guards and the server still decide what the session may see (must-reset is the server's `MustResetPasswordGuard`). Never during the page's own sign-in or second-factor step, which navigates itself.
+- **Actor → action → consequence considered:**
+  - Another tab (or a script in another same-origin tab) broadcasts an identity while this tab signs in → not adopted; this tab's `/auth/me` decides, and the end-of-hold check catches a real move. A broadcast cannot make this tab show or act as someone else.
+  - Another tab signs out during a hold → this tab signs out at once, as before.
+  - A sign-in step that never answers → broadcasts are handled again after 120 s.
+  - Between this tab's `/auth/me` answer and the end-of-hold check, the tab believes the identity it just read. Every request still carries `X-Crewflow-Expected-Session-Id`; the server refuses a request whose cookie session differs, and responses captured under the old identity are rejected (`shouldAcceptResponse`). Fail closed.
+  - A signed-in visitor opens /login (any `returnTo`) → sent to "/" or "/set-password" only; no open redirect, no account switch.
+- **Tests:**
+  - `src/shared/lib/cross-tab-sign-in.spec.ts` runs the real `api.ts` against a fake BroadcastChannel and a recording adapter (16 cases):
+    - the hold: during the pending POST and the read-back; ended by a failed sign-in, a wrong second-factor code, a refused enrolment confirm, and a read-back answered 401 or 503; a non-sign-in lock call holds nothing off;
+    - a logout broadcast during a hold still signs the tab out;
+    - after the sign-in, a different identity still reloads; with no sign-in, a no-identity tab adopts as before;
+    - the end-of-hold check: Z dropped and the re-read shows Z → one reload; it shows A → none; a dropped broadcast for the tab's own session → no re-read; a failed re-read → no change;
+    - the 120 s bound, with the request still pending.
+  - `src/features/auth/LoginSignedInRedirect.spec.tsx`:
+    - valid session → "/" (after mount or on arrival), and `?returnTo=//evil.example` still → "/";
+    - must reset → "/set-password";
+    - signed out stays, and a later status change is not a second decision; unavailable stays;
+    - never during the page's own sign-in.
+  - `MfaChallengeStep.spec.tsx`, `LoginHandoffLanding.spec.tsx` and `OAuthCallbackComplete.spec.tsx` pin the `ownSignIn` mark on the verify, enrolment confirm and exchange calls.
+  - The e2e "multi-tab race 4" is unchanged.
