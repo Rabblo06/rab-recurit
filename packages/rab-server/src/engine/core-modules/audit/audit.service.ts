@@ -336,6 +336,15 @@ export const AuditAction = {
   MFA_CLIENT_UPDATE_REQUIRED: 'user.mfa_client_update_required',
   /** Step 1 (P4): an admin reset of another account's factor was refused (metadata.reason; e.g. the target is a platform admin). */
   MFA_RESET_REFUSED: 'user.mfa_reset_refused',
+  // Admin sign-in like Twenty, PR 4. Metadata never carries a code, a code hash or an email.
+  /** The organisation's "Require two-factor" switch was written (metadata: previous, next, changed, via 'ceo' | 'platform_admin'). Audited even when unchanged. */
+  ORGANISATION_TWO_FACTOR_REQUIREMENT_CHANGED: 'organisation.two_factor_requirement_changed',
+  /** A CEO or platform administrator issued a member a one-time recovery code (metadata: via, expiresAt). */
+  MFA_ISSUED_RECOVERY_CODE_ISSUED: 'mfa.issued_recovery_code_issued',
+  /** A member signed in with an issued recovery code; their factor was turned off (metadata: issuerId, organisationRequiresTwoFactor). */
+  MFA_ISSUED_RECOVERY_CODE_REDEEMED: 'mfa.issued_recovery_code_redeemed',
+  /** Issuing a recovery code was refused after the target was found (metadata.refusal, e.g. target_is_platform_admin). */
+  MFA_ISSUED_RECOVERY_CODE_REFUSED: 'mfa.issued_recovery_code_refused',
   /** Step 1 (P6): a provider re-authentication (step-up for SSO accounts) was refused (metadata.reason, provider). */
   SSO_REAUTH_FAILED: 'auth.sso_reauth_failed',
   STEP_UP_SUCCEEDED: 'auth.step_up_succeeded',
