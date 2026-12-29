@@ -51,14 +51,15 @@ const ALLOWED = Object.freeze({
   // SECURITY DEFINER bodies (rab_secure_owner) — the only write path for these two tables.
   'packages/rab-server/src/database/typeorm/core/host-label-namespace-sql.ts': ['released_host_label'],
   'packages/rab-server/src/database/typeorm/core/login-handoff-sql.ts': ['login_handoff'],
+  // TW-9 (H85): the same login_handoff_create definer, re-created with the 15-minute clamp (SQL-REVIEW §115/§116).
+  'packages/rab-server/src/database/typeorm/core/login-handoff-fifteen-minutes-sql.ts': ['login_handoff'],
   // Session lifecycle owners.
   'packages/rab-server/src/engine/core-modules/auth/token/services/refresh-token.service.ts': ['user_session'],
   'packages/rab-server/src/engine/core-modules/auth/services/session-validity.service.ts': ['user_session'],
   'packages/rab-server/src/engine/core-modules/auth/token/backfill/user-session-backfill.service.ts': ['user_session'],
-  // Finding PTW-1 (LOW, audit 2026-11-04): three security revocations write user_session directly (revoked_at /
+  // Finding PTW-1 (LOW, audit 2026-11-04): two security revocations write user_session directly (revoked_at /
   // revoked_reason / security_version only, user-scoped, tenant-bound) instead of calling the session owner
   // (RefreshTokenService). Allow-listed so they stay visible; consolidation recommended.
-  'packages/rab-server/src/engine/core-modules/auth/services/mfa-management.service.ts': ['user_session'],
   'packages/rab-server/src/engine/core-modules/platform-admin/admin-users.service.ts': ['user_session'],
   'packages/rab-server/src/engine/core-modules/platform-admin/privileged-grant-session-reset.ts': ['user_session'],
   // Single owning services.

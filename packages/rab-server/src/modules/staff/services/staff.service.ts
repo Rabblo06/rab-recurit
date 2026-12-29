@@ -873,6 +873,8 @@ export class StaffService {
       const profile = await manager.findOne(StaffProfile, { where: { id }, relations: { user: true } });
       if (!profile?.user) throw new NotFoundException('Staff member not found.');
       await lockLiveUser(manager, profile.userId, 'Staff member not found.');
+      // BUG-042 (#583 review L-1): like ManagerService.update, a tenant-side actor never edits a platform admin's account.
+      await assertPlatformAdminTargetAllowed(manager, ctx.userId, profile.userId, 'Staff member not found.');
       this.assertOwned(ctx, profile);
 
       if (dto.jobRoleId) {
@@ -1033,6 +1035,8 @@ export class StaffService {
       const profile = await manager.findOne(StaffProfile, { where: { id }, relations: { user: true } });
       if (!profile?.user) throw new NotFoundException('Staff member not found.');
       await lockLiveUser(manager, profile.userId, 'Staff member not found.');
+      // BUG-042: like setEmploymentStatus, a tenant-side actor never archives or restores a platform admin's account.
+      await assertPlatformAdminTargetAllowed(manager, ctx.userId, profile.userId, 'Staff member not found.');
       this.assertOwned(ctx, profile);
       assertTransition(ARCHIVE_TRANSITIONS, archiveStateOf(profile.archivedAt), ArchiveState.ARCHIVED);
       if (profile.employmentStatus !== EmploymentStatus.INACTIVE) {
@@ -1069,6 +1073,8 @@ export class StaffService {
       const profile = await manager.findOne(StaffProfile, { where: { id }, relations: { user: true } });
       if (!profile?.user) throw new NotFoundException('Staff member not found.');
       await lockLiveUser(manager, profile.userId, 'Staff member not found.');
+      // BUG-042: like setEmploymentStatus, a tenant-side actor never archives or restores a platform admin's account.
+      await assertPlatformAdminTargetAllowed(manager, ctx.userId, profile.userId, 'Staff member not found.');
       this.assertOwned(ctx, profile);
       assertTransition(ARCHIVE_TRANSITIONS, archiveStateOf(profile.archivedAt), ArchiveState.ACTIVE);
       await manager.update(StaffProfile, id, { archivedAt: null, archivedBy: null });
@@ -1356,6 +1362,8 @@ export class StaffService {
       const profile = await manager.findOne(StaffProfile, { where: { id }, relations: { user: true } });
       if (!profile?.user) throw new NotFoundException('Staff member not found.');
       await lockLiveUser(manager, profile.userId, 'Staff member not found.');
+      // BUG-042 (#583 review L-1): like ManagerService.update, a tenant-side actor never edits a platform admin's account.
+      await assertPlatformAdminTargetAllowed(manager, ctx.userId, profile.userId, 'Staff member not found.');
       this.assertOwned(ctx, profile);
 
       const before = profile.user!.avatarFileId;
@@ -1390,6 +1398,8 @@ export class StaffService {
       const profile = await manager.findOne(StaffProfile, { where: { id }, relations: { user: true } });
       if (!profile?.user) throw new NotFoundException('Staff member not found.');
       await lockLiveUser(manager, profile.userId, 'Staff member not found.');
+      // BUG-042 (#583 review L-1): like ManagerService.update, a tenant-side actor never edits a platform admin's account.
+      await assertPlatformAdminTargetAllowed(manager, ctx.userId, profile.userId, 'Staff member not found.');
       this.assertOwned(ctx, profile);
 
       const before = profile.user!.avatarFileId;
