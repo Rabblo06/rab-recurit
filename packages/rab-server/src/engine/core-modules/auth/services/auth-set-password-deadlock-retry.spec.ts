@@ -134,6 +134,8 @@ function resetHarness(o: { deadlocks?: number; invalidToken?: boolean } = {}) {
     auditService: { record: jest.fn(async () => undefined) },
     sendPasswordUpdatedEmail: jest.fn(async () => undefined),
     managerLoginUrl: jest.fn(() => 'https://manager.example.test/login'),
+    // #503 (sign-in limits like Twenty): the sign-in throttle refill, only after the reset committed.
+    loginLimiter: { refillAfterPasswordReset: jest.fn(async () => undefined) },
   };
   const resetPassword = () =>
     AuthService.prototype.resetPassword.call(fake as unknown as AuthService, { token: 'raw-token', newPassword: STRONG });
@@ -149,6 +151,8 @@ describe('AuthService.resetPassword: one retry on deadlock (#557 delta review L4
     expect(h.committed).toEqual(['emailChange.cancel', 'user.update']);
     expect(h.fake.auditService.record).toHaveBeenCalledTimes(1);
     expect(h.fake.auditService.record).toHaveBeenCalledWith(expect.anything(), expect.anything(), AuditAction.PASSWORD_RESET_COMPLETED, expect.anything());
+    // #503's refill runs once, after the retried transaction committed (never once per attempt).
+    expect(h.fake.loginLimiter.refillAfterPasswordReset).toHaveBeenCalledTimes(1);
   });
 
   it('a second deadlock is thrown unchanged and nothing commits', async () => {
@@ -156,6 +160,7 @@ describe('AuthService.resetPassword: one retry on deadlock (#557 delta review L4
     await expect(h.resetPassword()).rejects.toMatchObject({ code: '40P01' });
     expect(h.committed).toEqual([]);
     expect(h.fake.auditService.record).not.toHaveBeenCalled();
+    expect(h.fake.loginLimiter.refillAfterPasswordReset).not.toHaveBeenCalled();
   });
 
   it('an invalid or used token is a 400 at once, never retried, and the cancel rolls back', async () => {
@@ -163,5 +168,6 @@ describe('AuthService.resetPassword: one retry on deadlock (#557 delta review L4
     await expect(h.resetPassword()).rejects.toBeInstanceOf(BadRequestException);
     expect(h.fake.tenantContext.runInTenantContext).toHaveBeenCalledTimes(1);
     expect(h.committed).toEqual([]);
+    expect(h.fake.loginLimiter.refillAfterPasswordReset).not.toHaveBeenCalled();
   });
 });
