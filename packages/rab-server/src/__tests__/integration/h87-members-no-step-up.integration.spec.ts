@@ -9,6 +9,7 @@ import { AppModule } from '../../app.module';
 import { AuthCacheRedisClientProvider } from '../../engine/core-modules/auth/services/auth-cache-redis-client.provider';
 import { PasswordHashingService } from '../../engine/core-modules/auth/services/password-hashing.service';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
+import { MembersService } from '../../modules/membership/services/members.service';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
@@ -36,6 +37,7 @@ describeIfDb('H87 — Team member actions need no step-up; the permission checks
   let owner: DataSource;
   let factory: TestIdentityFactory;
   let redis: AuthCacheRedisClientProvider;
+  let members: MembersService;
   let managerA: TestIdentity;
   let managerB: TestIdentity;
   const http = () => request(app.getHttpServer());
@@ -88,6 +90,7 @@ describeIfDb('H87 — Team member actions need no step-up; the permission checks
     owner = createAdminDataSource();
     await owner.initialize();
     redis = moduleRef.get(AuthCacheRedisClientProvider);
+    members = moduleRef.get(MembersService);
     factory = new TestIdentityFactory({ app, dataSource: moduleRef.get(DataSource), adminDataSource: owner, tenantContext: moduleRef.get(TenantContextService), passwordHashing: moduleRef.get(PasswordHashingService) });
     const seeded = await factory.createOrganisationWithManagers(2, { permissions: 'production', workspace: true, label: 'h87mem' });
     [managerA, managerB] = seeded.managers as [TestIdentity, TestIdentity];
@@ -144,6 +147,33 @@ describeIfDb('H87 — Team member actions need no step-up; the permission checks
     }
     expect(await customRoles(target.userId)).toEqual([roleId]);
     expect(await membership(target.userId, managerA.workspaceId!)).toBe('active');
+  });
+
+  it('ABUSE: a DIRECT service call under Admin Inspect is refused 403 INSPECT_READ_ONLY (layer 2), and nothing changes', async () => {
+    const fresh = await factory.login(managerA, { applicationTarget: 'manager_web' });
+    const roleId = await createRole(fresh);
+    const other = await createRole(fresh);
+    const target = await onboardMember(fresh, roleId);
+    // The owner's own signed-in context, and the same context as an inspecting platform admin would hold it (no guard,
+    // no HTTP).
+    const ownerCtx = await factory.signedInContext(managerA);
+    const inspectCtx = { ...ownerCtx, inspectedBy: randomUUID() };
+    const inspectRefusal = { status: 403, response: { code: 'INSPECT_READ_ONLY' } };
+
+    await expect(members.changeRole(inspectCtx, target.userId, other)).rejects.toMatchObject(inspectRefusal);
+    await expect(members.suspend(inspectCtx, target.userId)).rejects.toMatchObject(inspectRefusal);
+    expect(await customRoles(target.userId)).toEqual([roleId]);
+    expect(await membership(target.userId, managerA.workspaceId!)).toBe('active');
+
+    // Reinstate needs a suspended member: the same context without inspectedBy suspends (so the refusal is
+    // inspect-specific), then reinstating under inspect is refused.
+    await members.suspend(ownerCtx, target.userId);
+    expect(await membership(target.userId, managerA.workspaceId!)).toBe('suspended');
+    await expect(members.reinstate(inspectCtx, target.userId)).rejects.toMatchObject(inspectRefusal);
+    expect(await membership(target.userId, managerA.workspaceId!)).toBe('suspended');
+    expect(await audits(managerA.userId, 'member.suspended', target.userId)).toBe(1);
+    expect(await audits(managerA.userId, 'member.role_changed', target.userId)).toBe(0);
+    expect(await audits(managerA.userId, 'member.reinstated', target.userId)).toBe(0);
   });
 
   it('ABUSE: another workspace owner (stale session too) gets the uniform 404 for this workspace\'s member, and nothing changes', async () => {

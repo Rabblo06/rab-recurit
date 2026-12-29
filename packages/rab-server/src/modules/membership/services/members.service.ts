@@ -12,6 +12,7 @@ import { UserRole } from '../../identity/entities';
 import { MemberRolePolicyService } from '../../identity/services/member-role-policy.service';
 import { deactivateAllPushDevicesForUser } from '../../../engine/core-modules/push/push-device-deactivation';
 import { assertPlatformAdminTargetAllowed } from '../../../engine/core-modules/platform-admin/platform-admin-target-guard';
+import { refuseInspection } from '../../../engine/core-modules/platform-admin/admin-actor';
 
 export type MemberStatus = 'active' | 'pending_setup' | 'suspended' | 'inactive';
 
@@ -65,6 +66,9 @@ export class MembersService {
   async changeRole(ctx: AuthContext, userId: string, roleId: string): Promise<void> {
     // Owner H87 (2026-12-26): no step-up here, like Twenty (`role.resolver.ts` `updateWorkspaceMemberRole`: access
     // policy only). The owner check, the assignable-role policy, RLS and the security-version bump below still apply.
+    // Admin Inspect is read-only, refused here (layer 2) for direct service callers too: the removed step-up used to
+    // carry this refusal, and without it the READ ONLY transaction would answer with a database error instead.
+    refuseInspection(ctx);
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
       await this.assertOwnerTx(manager, ctx, PermissionFlag.ROLE_MANAGE);
       const target = await this.loadManagedMemberTx(manager, ctx, userId);
@@ -88,6 +92,7 @@ export class MembersService {
 
   /** Suspend a member's access to this workspace (reversible). Owner-only; never the owner themselves. */
   async suspend(ctx: AuthContext, userId: string): Promise<void> {
+    refuseInspection(ctx);
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
       await this.assertOwnerTx(manager, ctx, PermissionFlag.ROLE_MANAGE);
       const target = await this.loadManagedMemberTx(manager, ctx, userId);
@@ -104,6 +109,7 @@ export class MembersService {
   }
 
   async reinstate(ctx: AuthContext, userId: string): Promise<void> {
+    refuseInspection(ctx);
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
       await this.assertOwnerTx(manager, ctx, PermissionFlag.ROLE_MANAGE);
       const target = await this.loadManagedMemberTx(manager, ctx, userId);
