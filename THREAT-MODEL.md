@@ -16873,4 +16873,4 @@ the `org-` prefix (including the bare stems `API`/`WWW`/`Crewflow` on the first 
   - `ai-model-settings`, `ai-skill`, `ai-instructions` and `ai-agents` integration specs: each stale-session test is now "a stale session writes, with no step-up refusal", plus ABUSE: the Initial Manager (no flag) on a stale session still gets the uniform 404 and nothing changes.
   - `ai-proposal` T5-A5: high impact still needs a reason; a stale session approves; ABUSE: without `ai.use` the same approval is 404 and nothing changes.
   - `ai-proposal` T5-A8: the raised-impact edit still needs a reason.
-  - `lane-d-step-up-adoption`: the eight AI settings and proposal rows leave the stale-session matrix (shared `H87_NO_STEP_UP` list).
+  - `lane-d-step-up-adoption`: the eight AI settings and proposal rows leave the stale-session matrix, and `H87_NO_STEP_UP` lists exactly their five actions (`organisation.ai.model.update`, `.skill.update`, `.instructions.update`, `.agent.update`, `ai.proposal.approve_high_impact`). `organisation.ai.update` (the AI switch) keeps its step-up and its row. A new check fails if a listed action still has a matrix row.
