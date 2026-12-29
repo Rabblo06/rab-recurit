@@ -86,6 +86,11 @@ class SecureWindow extends StatefulWidget {
   @visibleForTesting
   static int get holders => _holders;
 
+  /// True while any secure screen is mounted. The login → home transition
+  /// never snapshots the window then (it would redraw the secret after the
+  /// flag is cleared).
+  static bool get isActive => _holders > 0;
+
   @visibleForTesting
   static void resetForTest() => _holders = 0;
 
