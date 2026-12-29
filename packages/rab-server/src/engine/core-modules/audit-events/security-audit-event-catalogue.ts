@@ -71,6 +71,10 @@ export const SHIPPED_AUDIT_ACTIONS: Readonly<Record<string, SecurityAuditClassif
   'user.mfa_recovery_code_used': c('mfa', 'warning'),
   'user.mfa_client_update_required': c('mfa', 'warning'),
   'user.mfa_reset_refused': c('mfa', 'warning'),
+  'organisation.two_factor_requirement_changed': c('security_configuration', 'critical'),
+  'mfa.issued_recovery_code_issued': c('mfa', 'critical'),
+  'mfa.issued_recovery_code_redeemed': c('mfa', 'critical'),
+  'mfa.issued_recovery_code_refused': c('mfa', 'warning'),
   // ── password reset / change ─────────────────────────────────────────────────────────────────────────────────────
   'password.changed': c('password'),
   'password.reset_requested': c('password'),
