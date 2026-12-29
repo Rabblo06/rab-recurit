@@ -9,8 +9,8 @@ on:
     branches: [main]
 
 concurrency:
-  group: ci-e2e-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-e2e-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
