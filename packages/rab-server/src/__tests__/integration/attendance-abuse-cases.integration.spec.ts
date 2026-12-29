@@ -2017,7 +2017,8 @@ describeIfDb('attendance abuse cases (integration)', () => {
           const managerJobs: Job[] = [
             { m: onBehalfStaff, kind: 'onBehalf', run: () => clockInOnBehalf(r.managerToken, r.shiftId, onBehalfStaff) },
             { m: recordStaff, kind: 'record', run: () => recordAttendance(r.managerToken, r.shiftId, recordStaff) },
-          ].sort(() => Math.random() - 0.5);
+          ];
+          if (Math.random() < 0.5) managerJobs.reverse();
           // At most ONE manager job starts before the cancel: two would also wait for each other on the report lock (an
           // advisory lock too), and the wait below must see only waits behind the cancel's gate request.
           const managerEarly = Math.floor(Math.random() * 2);
