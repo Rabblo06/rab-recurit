@@ -1036,7 +1036,9 @@ never change them, and the compose defaults for them stay `false`.**
   authenticator is asked to enrol at the next sign-in. **Keep at least two platform admins, both enrolled, from this step
   on** (`grant-platform-admin` on a second active, email-verified manager account), so the platform is never left with no
   admin who can sign in (owner H119, 27 Dec 2026). One admin can NOT reset the other's two-factor; see the break-glass
-  recovery below.
+  recovery below. Admin Inspect also needs that second admin (owner H128 (b)): every admin starts without the Inspect
+  right and no admin can give it to themselves, so one admin gives it to the other (Admin panel, Platform admins, a fresh
+  authenticator code).
 - [ ] **Step 2, at the DigitalOcean move, before any real data: organisation owners and the Initial Manager.** On rab-api
   set `AUTH_MFA_ENFORCE_ORGANISATION_OWNER=true` (role `ceo`) and `AUTH_MFA_ENFORCE_INITIAL_MANAGER=true` in the new
   server's `runtime.env` (or the platform's rab-api variables), lint, deploy. Before the switch: tell those users they will

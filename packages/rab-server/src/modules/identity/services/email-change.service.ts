@@ -24,7 +24,9 @@ const INVALID_LINK = 'This confirmation link is invalid or has expired.';
  * deleting the never-activated invite and inviting again. Changing your OWN email (Twenty user.resolver.ts:785
  * updateUserEmail) arrives in its own PR and reuses `confirm()`.
  *
- * confirm():  pre-auth, by token. Locks the request and the user, re-checks eligibility and uniqueness, then in one
+ * confirm():  pre-auth, by token. Applies only a request the person made for their own email (`requested_by` is the user
+ *             whose email changes); any other is refused like an invalid link (#525 review F2). Locks the request and the
+ *             user, re-checks eligibility and uniqueness, then in one
  *             transaction: changes the email, ends every session, bumps the security version, removes Google/Microsoft
  *             links (they re-link only with a provider-verified match of the new address — a subject never silently
  *             follows the old email), voids outstanding password-reset tokens, audits and notifies the old address.
@@ -67,6 +69,11 @@ export class EmailChangeService {
         [found.requestId, tokenHash],
       );
       if (!request) throw new BadRequestException(INVALID_LINK);
+      // H103 (#525 separate review F2): only a change the person asked for themselves is ever applied. A request someone
+      // else started before H103 removed those routes (a manager or CEO; or one whose requester was deleted, so
+      // `requested_by` is NULL) is refused with the same uniform answer. Nothing is written: the transaction rolls back,
+      // the request is left as it is and simply expires (no new cancel reason).
+      if (request.requested_by !== found.userId) throw new BadRequestException(INVALID_LINK);
       const [user] = await manager.query<Array<{ id: string; email: string; first_name: string; status: string }>>(
         `SELECT id, email, first_name, status FROM core."user" WHERE id = $1 FOR UPDATE`,
         [found.userId],

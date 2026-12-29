@@ -110,7 +110,9 @@ describeIfDb('bootstrap CLI --org flag — no authorization/privilege semantics 
     // below is kept current rather than dropped, since an addition this test doesn't expect is
     // exactly the kind of drift it exists to catch; this test's own name is about the absence of
     // organisation_id/workspace_id, which the two explicit assertions above already cover directly.
-    expect(names.sort()).toEqual(['granted_at', 'granted_by', 'revoked_at', 'revoked_by', 'security_version', 'user_id'].sort());
+    // can_impersonate added by AS-12 (PlatformAdminCanImpersonate1786724720000, owner H86/H105): a global per-admin flag
+    // (may this admin use Admin Inspect at all), not an organisation-scoped grant, so the two absence checks above hold.
+    expect(names.sort()).toEqual(['can_impersonate', 'granted_at', 'granted_by', 'revoked_at', 'revoked_by', 'security_version', 'user_id'].sort());
   });
 
   it('core.is_active_platform_admin() takes a single user id and no organisation parameter — the check itself cannot be scoped by org', async () => {

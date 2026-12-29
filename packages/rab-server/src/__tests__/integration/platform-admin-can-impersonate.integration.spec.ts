@@ -295,6 +295,11 @@ describeIfDb('AS-12: Admin Inspect needs can_impersonate and two-factor, like Tw
     await setFlag(other.userId, true);
 
     expect(await platformAdmin.revoke(actorCtx, other.userId, { reason: 'as12 revoke' })).toEqual({ revoked: true });
+    // SQL-REVIEW §133 §1 B: revoking clears the right too, so every re-grant path starts from false. (Read without the
+    // active-row filter: flagOf() only sees active rows; #573 delta review L-5.)
+    expect(await owner.query(`SELECT revoked_at IS NOT NULL AS revoked, can_impersonate FROM core.platform_admin WHERE user_id = $1`, [other.userId])).toEqual([
+      { revoked: true, can_impersonate: false },
+    ]);
     expect(await platformAdmin.grant(actorCtx, other.userId, { reason: 'as12 re-grant' })).toMatchObject({ granted: true });
     expect(await flagOf(other.userId)).toBe(false);
   });
