@@ -16869,3 +16869,81 @@ the `org-` prefix (including the bare stems `API`/`WWW`/`Crewflow` on the first 
   - Unit `modules/staff/__tests__/staff.service.inspect.spec.ts` and `modules/manager/__tests__/manager.service.inspect.spec.ts`: each method refuses an inspect context before opening a transaction; without `inspectedBy` the same call reaches the transaction.
   - ABUSE (#582 review L2): an ignored `currentPassword` over 1024 characters is 400 and deletes nothing; at 1024 it is accepted and ignored.
   - Updated: `user-deletion-abuse-cases` (the P2.8 password describe becomes the H87 body rules: no body and an ignored wrong password delete, an unknown field is 400), `user-soft-delete`, `account-invite-abuse-cases`, `venue-manager-venue-assignment` (unknown field 400, no password needed), `sf2-layer2-staff-manager` (direct calls lose the password argument), `lane-d-step-up-adoption` (seven rows leave the stale-session matrix; the probes that used staff deactivate check the grant directly; its H87 exemption list names only this PR's three actions, `user.deactivate`, `user.reactivate` and `user.password_reset`, so every other action keeps its coverage check, #582 review L1).
+
+## 2026-12-27 — Web: two tabs signing in at once (BUG-040; cross-tab identity; client only, no SQL, no server change)
+
+- **Surface:** `packages/rab-front/src/shared/api.ts` (the BroadcastChannel identity handler, `withAuthLock`, `resolveIdentityViaCookie`), `src/features/auth/Login.tsx`, `src/features/auth/mfa/MfaChallengeStep.tsx`, and the exchange POSTs in `src/features/auth/LoginHandoffLanding.tsx` and `OAuthCallbackComplete.tsx`. No new stored data, no new route, no new message type.
+- **What went wrong (main run 52080282808, `session-race.spec.ts` "multi-tab race 4"):** tab B signed in first and broadcast its identity; tab A, still on /login with its own sign-in waiting on the cross-tab Web Lock, had no identity yet and adopted B's. A's own sign-in then moved the cookie on; B re-resolved and broadcast A's identity; tab A, whose store still held B's, did the identity-mismatch reload while its URL was still /login, and /login never sent a signed-in visitor on. No identity mixing (the server's session fencing held), but the tab was stuck on the sign-in page with a valid session.
+- **Fix (a), the hold:** while one of this tab's own sign-in steps is in flight (the password POST, the second-factor verify or enrolment confirm, the handoff and OAuth exchanges, from the moment each waits for the lock; and the `/auth/me` read-back that finishes a sign-in), an identity broadcast from another tab is neither adopted nor turned into a reload. The tab's identity is decided by its own `/auth/me` read-back, from the cookie the browser holds at that moment. A logout broadcast is handled before the hold check and is never held. Lock calls that are not a sign-in (logout, refresh, devices) hold nothing off. Outside a hold nothing changed: a tab with no identity adopts a broadcast, a tab with a different identity reloads.
+- **The hold is checked when it ends and is bounded (#574 review L1):** the newest dropped broadcast is kept. When the last hold ends (one task later, so the steps of one sign-in count as one) and it names another session than the tab now has, `/auth/me` is read once, as an automatic request, and that answer is handled exactly as the broadcast would have been: adopted when the tab has no identity or the same user, a full reload when the identity really moved on. A failed read changes nothing; the 401 path handles an ended session as before. Reading `/auth/me` instead of trusting the dropped message keeps the BUG-040 race closed. A hold lasts at most 120 s (`OWN_SIGN_IN_HOLD_MAX_MS`, the longest request timeout the web client sets; no auth request has one). The limit ends only the hold, never the request.
+- **Fix (b), like Twenty** (`twenty-front/src/modules/app/hooks/usePageChangeEffectNavigateLocation.ts:192-209`, behaviour only): /login acts once, on the first settled session status. That is usually SessionBootstrap's cookie `/auth/me`, but it can be another tab's identity broadcast that this tab, with no identity yet, adopted first. Authenticated goes to "/" (or "/set-password" when `/auth/me` says the password must be reset); signed out or unreachable stays. The targets are fixed; `returnTo` is not read. This is navigation only: the route guards and the server still decide what the session may see (must-reset is the server's `MustResetPasswordGuard`). Never during the page's own sign-in or second-factor step, which navigates itself.
+- **Actor → action → consequence considered:**
+  - Another tab (or a script in another same-origin tab) broadcasts an identity while this tab signs in → not adopted; this tab's `/auth/me` decides, and the end-of-hold check catches a real move. A broadcast cannot make this tab show or act as someone else.
+  - Another tab signs out during a hold → this tab signs out at once, as before.
+  - A sign-in step that never answers → broadcasts are handled again after 120 s.
+  - Between this tab's `/auth/me` answer and the end-of-hold check, the tab believes the identity it just read. Every request still carries `X-Crewflow-Expected-Session-Id`; the server refuses a request whose cookie session differs, and responses captured under the old identity are rejected (`shouldAcceptResponse`). Fail closed.
+  - A signed-in visitor opens /login (any `returnTo`) → sent to "/" or "/set-password" only; no open redirect, no account switch.
+- **Tests:**
+  - `src/shared/lib/cross-tab-sign-in.spec.ts` runs the real `api.ts` against a fake BroadcastChannel and a recording adapter (16 cases):
+    - the hold: during the pending POST and the read-back; ended by a failed sign-in, a wrong second-factor code, a refused enrolment confirm, and a read-back answered 401 or 503; a non-sign-in lock call holds nothing off;
+    - a logout broadcast during a hold still signs the tab out;
+    - after the sign-in, a different identity still reloads; with no sign-in, a no-identity tab adopts as before;
+    - the end-of-hold check: Z dropped and the re-read shows Z → one reload; it shows A → none; a dropped broadcast for the tab's own session → no re-read; a failed re-read → no change;
+    - the 120 s bound, with the request still pending.
+  - `src/features/auth/LoginSignedInRedirect.spec.tsx`:
+    - valid session → "/" (after mount or on arrival), and `?returnTo=//evil.example` still → "/";
+    - must reset → "/set-password";
+    - signed out stays, and a later status change is not a second decision; unavailable stays;
+    - never during the page's own sign-in.
+  - `MfaChallengeStep.spec.tsx`, `LoginHandoffLanding.spec.tsx` and `OAuthCallbackComplete.spec.tsx` pin the `ownSignIn` mark on the verify, enrolment confirm and exchange calls.
+  - The e2e "multi-tab race 4" is unchanged.
+
+## 2026-12-27 — H87: AI settings writes and high-impact AI approvals no longer ask for a step-up (lane h87, PR h87-2; owner decision H87, 26 Dec 22:38; no SQL)
+
+- **Surface:** `packages/rab-server/src/modules/ai/`. These no longer call `StepUpReauthService.assertRecentStepUp`:
+  - `services/ai-model-settings.service.ts`: model pin / clear and the model policy, `organisation.ai.model.update`;
+  - `services/ai-skill.service.ts`: every skill write and toggle, `organisation.ai.skill.update`;
+  - `services/ai-instructions.service.ts`: set / clear, `organisation.ai.instructions.update`;
+  - `services/ai-agent-authority.service.ts`: every agent, trigger and agent-role write, `organisation.ai.agent.update`;
+  - `actions/ai-proposal.service.ts`: approving a HIGH-impact proposal, `ai.proposal.approve_high_impact`. The proposal view's `requiresStepUp` is now always `false`; the contract field stays.
+
+  Not in this PR: the platform admin's per-organisation AI switch (`ai-admin.service.ts`). #494 is editing that file, so it waits for h87-2b.
+- **Owner decision H87:** "remove the other step-up checks like Twenty, except payroll approval and payment actions, which keep their check." The call-site list is in plan-docs/h87-CALLSITES.md, rows 12-16.
+- **Twenty reference (behaviour only):**
+  - Twenty's only step-up sites are `user/user.resolver.ts:799`, `two-factor-authentication/two-factor-authentication.resolver.ts:333`, `two-factor-authentication/services/two-factor-authentication-recovery.service.ts:116` and `admin-panel/services/admin-panel-server-admin.service.ts:77`.
+  - Its AI equivalents run their access policy only: `metadata-modules/ai/ai-agent/agent.resolver.ts:111/:143/:181`, `metadata-modules/skill/skill.resolver.ts:139/:151/:169/:190/:211`, and `core-modules/workspace/workspace.resolver.ts:198` `updateWorkspace` (`aiModelIdByTier`, `aiAdditionalInstructions`).
+- **Actor → action → consequence considered:**
+  - *A stolen but live CEO session:* it can now pin models, change the model policy (chat and agent level, allowed levels and the AI data residency, `'eu'` ↔ `'global'`: `PUT /ai/settings/model-policy`, `ai-model-settings.service.ts` `updatePolicy`), edit skills, instructions and agents, or approve a high-impact AI proposal without re-entering the password. This is what H87 removes; see the trade-off below.
+  - *A user without `ai.settings` / `ai.agents.manage` / `ai.use`, or a non-CEO with the flag:* still the uniform 404 (`AiSettingsAuthority`, `AiAgentAuthority.assertManagerTx`, `AiProposalAccessService`). RLS writer predicates are unchanged.
+  - *Pay:* no AI write tool touches pay (`touchesPay: false` on every tool in `actions/ai-write-tools.ts`). A pay change would still go through the payroll service's own step-up, which is untouched.
+  - *High impact:* a reason is still required (400 without one). The impact is still recomputed by the server and never lowered.
+  - *Admin Inspect:* each AI authority refuses an inspected context itself (the uniform 404), and `JwtAuthGuard` refuses every write while inspecting (`INSPECT_READ_ONLY`).
+- **SECURITY TRADE-OFF**
+  ```
+  SECURITY TRADE-OFF
+  Decision:   AI settings writes (models, skills, instructions, agents) and high-impact AI proposal approvals run on any
+              live session of an authorised user, with no recent step-up.
+  Reason:     Owner decision H87 (26 Dec 2026): remove the other step-up checks like Twenty; only payroll approval and
+              payment actions keep theirs.
+  Risk:       Someone holding a stolen live CEO session can change the organisation's AI configuration, or approve an
+              AI proposal affecting more than 10 people (a draft shift or a staff note; never pay), without the password.
+              That includes the AI data residency in the model policy (ai-model-settings.service.ts:127-150): switching
+              'eu' to 'global' lets 'global'-region models, not only EU ones, process the organisation's AI requests
+              ('us' models stay refused, and once real data is permitted a non-synthetic organisation resolves EU
+              models only, whatever the setting).
+  Mitigation: Permission flags, the CEO / writer checks, both AI switches, RLS writer predicates, the required reason,
+              server-side impact, and audit rows are unchanged. No AI tool can touch pay. Sessions keep their idle and
+              absolute limits. Admin Inspect stays read-only.
+  Reversal:   Restore the assertRecentStepUp calls (the action names are still in STEP_UP_ACTIONS until tw-be prunes
+              them) and `requiresStepUp: r.impact === 'high'`.
+  ```
+- **Not changed:** payroll approval / finalise / adjustment / holiday-pay step-ups (byte-for-byte); the AI switch (h87-2b).
+- **Follow-ups:**
+  - Web: `rab-front/src/features/ai/AiApprovalCard.tsx:224` keys its "needs a reason and you'll be asked to confirm it's you" line on `requiresStepUp`. It should key on `requiresReason` and drop "confirm it's you".
+  - `@rab/shared` `types/ai-proposals.ts:116` still documents a step-up.
+- **SQL:** none.
+- **Tests:**
+  - `ai-model-settings`, `ai-skill`, `ai-instructions` and `ai-agents` integration specs: each stale-session test is now "a stale session writes, with no step-up refusal", plus ABUSE: the Initial Manager (no flag) on a stale session still gets the uniform 404 and nothing changes.
+  - `ai-proposal` T5-A5: high impact still needs a reason; a stale session approves; ABUSE: without `ai.use` the same approval is 404 and nothing changes.
+  - `ai-proposal` T5-A8: the raised-impact edit still needs a reason.
+  - `lane-d-step-up-adoption`: the eight AI settings and proposal rows leave the stale-session matrix, and `H87_NO_STEP_UP` lists exactly their five actions (`organisation.ai.model.update`, `.skill.update`, `.instructions.update`, `.agent.update`, `ai.proposal.approve_high_impact`). `organisation.ai.update` (the AI switch) keeps its step-up and its row. A new check fails if a listed action still has a matrix row.
