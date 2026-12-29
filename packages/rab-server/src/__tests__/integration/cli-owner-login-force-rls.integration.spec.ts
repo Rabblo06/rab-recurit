@@ -166,6 +166,13 @@ describeIfDb('CLI commands on the owner login under M-T1 FORCE RLS (O-2)', () =>
       ]);
     });
 
+    it('recruit §8 S8-1: --email and --org match case-insensitively (citext, OPERATOR(public.=)), whatever the search_path', async () => {
+      const target = await seedOrgUser('grant-case');
+      await grant.run([], { email: target.email.toUpperCase(), org: target.slug.toUpperCase() });
+      expect(exitSpy).not.toHaveBeenCalled();
+      expect(await admin.query(`SELECT revoked_at FROM core.platform_admin WHERE user_id = $1`, [target.userId])).toEqual([{ revoked_at: null }]);
+    });
+
     it('abuse case: --org naming a different organisation refuses (exit 1) and writes nothing', async () => {
       const target = await seedOrgUser('grant-wrong-org');
       const other = await seedOrgUser('grant-other-org');
