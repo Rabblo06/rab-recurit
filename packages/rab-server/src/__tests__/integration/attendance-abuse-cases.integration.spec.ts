@@ -1688,7 +1688,7 @@ describeIfDb('attendance abuse cases (integration)', () => {
           return new Map(rows.map((r) => [r.staff_profile_id, r.n]));
         };
         const shiftStatus = async (): Promise<string> => (await adminDataSource.query(`SELECT status FROM ${shiftTable} WHERE id = $1`, [shiftId]))[0].status;
-        return { organisation, venue, managerUserId, staff, shiftId, shiftTable, qrToken, rush, cancel, rowsByStaff, shiftStatus };
+        return { organisation, venue, managerUserId, managerToken, staff, shiftId, shiftTable, qrToken, rush, cancel, rowsByStaff, shiftStatus };
       }
 
       /** Backends of this database waiting on a lock while running the cancel's shift-row FOR UPDATE (lockShiftRow). */
@@ -1757,8 +1757,15 @@ describeIfDb('attendance abuse cases (integration)', () => {
         } finally {
           await inFlight.release();
         }
-        expect((await cancel).status).toBe(201);
+        const cancelled = await cancel;
+        expect(cancelled.status).toBe(201);
         expect(await r.shiftStatus()).toBe('cancelled');
+        // What really happens (H154 review M-2): the clock-ins admitted while the cancel waited are recorded BEFORE it, yet
+        // their clock_in_at is later than cancelled_at, because cancelled_at = now() is the cancel transaction's start, from
+        // before its lock wait. This pins the current rule; owner option B (h154-cancel-options.md) would change it.
+        const cancelledAt = Date.parse(cancelled.body.cancelledAt);
+        expect(Number.isFinite(cancelledAt)).toBe(true);
+        for (const res of duringRes!) expect(Date.parse(res.body.clockInAt)).toBeGreaterThan(cancelledAt);
         // 3. After the cancel: every remaining member is refused cleanly, and nothing is written for them.
         expect(statuses(await Promise.all(r.rush(after)))).toEqual(after.map(() => 409));
         const rows = await r.rowsByStaff();
@@ -1812,6 +1819,77 @@ describeIfDb('attendance abuse cases (integration)', () => {
         const refused = members.filter((_m, i) => clockIns[i]!.status === 409);
         expect(statuses(await Promise.all(r.rush(refused)))).toEqual(refused.map(() => 409));
         expect([...(await r.rowsByStaff()).values()].reduce((a, b) => a + b, 0)).toBe([...rows.values()].reduce((a, b) => a + b, 0));
+      }, 180_000);
+
+      it('2d. randomised rounds (cancel at a random point of the rush): every recorded clock-in is earlier than the moment the cancel answered, and nothing is recorded after it', async () => {
+        for (let round = 0; round < 3; round++) {
+          const r = await rosterOnOneShift();
+          const running = round % 2 === 1;
+          let members = r.staff;
+          if (running) {
+            expect((await Promise.all(r.rush([members[0]!])))[0]!.status).toBe(201);
+            members = members.slice(1);
+          }
+          const split = Math.floor(Math.random() * (members.length + 1));
+          const pauseMs = Math.floor(Math.random() * 40);
+          const early = r.rush(members.slice(0, split));
+          await new Promise((resolve) => setTimeout(resolve, pauseMs));
+          const cancel = r.cancel().then((res) => ({ res, answeredAt: Date.now() }));
+          const late = r.rush(members.slice(split));
+          const [clockIns, { res: cancelRes, answeredAt }] = await Promise.all([Promise.all([...early, ...late]), cancel]);
+          const label = `round ${round} (running=${running}, split=${split}, pause=${pauseMs} ms)`;
+          expect({ label, status: cancelRes.status }).toEqual({ label, status: 201 });
+          for (const res of clockIns) expect({ label, status: [201, 409].includes(res.status) }).toEqual({ label, status: true });
+          // The invariant that holds (M-2): an admitted clock-in commits before the cancel's lock is granted, so its
+          // clock_in_at (set before its commit) is earlier than the cancel's answer. Same process clock: the API runs here.
+          for (const res of clockIns.filter((x) => x.status === 201)) expect(Date.parse(res.body.clockInAt)).toBeLessThanOrEqual(answeredAt);
+          const rows = await r.rowsByStaff();
+          members.forEach((m, i) => expect(rows.get(m.staffProfileId) ?? 0).toBe(clockIns[i]!.status === 201 ? 1 : 0));
+          // Nothing is recorded after the cancel answered.
+          expect(statuses(await Promise.all(r.rush(members)))).toEqual(members.map(() => 409));
+          expect(await r.rowsByStaff()).toEqual(rows);
+        }
+      }, 600_000);
+
+      it('5b. a clock-in into a shift that has just completed gets 409, and writes nothing', async () => {
+        const r = await rosterOnOneShift(1);
+        const [only] = r.staff;
+        expect((await Promise.all(r.rush([only!])))[0]!.status).toBe(201);
+        // The clock-out closes the last open seat, so completeShiftIfSettled (FOR UPDATE) completes the shift in the same transaction.
+        expect((await clockOut(only!.token, r.organisation, r.venue, r.managerUserId, r.shiftId)).status).toBe(201);
+        expect(await r.shiftStatus()).toBe('completed');
+        const again = (await Promise.all(r.rush([only!])))[0]!;
+        // The settled seat refuses it first ("not confirmed for you"); the shift-status check ("not open for attendance") backs it up.
+        expect(again.status).toBe(409);
+        expect(['This shift is not confirmed for you.', 'This shift is not open for attendance.']).toContain(again.body.message);
+        expect((await r.rowsByStaff()).get(only!.staffProfileId)).toBe(1);
+      }, 180_000);
+
+      it('6. QR rotation race: the rotation waits for an in-flight clock-in; a clock-in admitted during the wait still uses the old QR; after the rotation commits the old QR is refused and the new one accepted', async () => {
+        const r = await rosterOnOneShift(3);
+        const [opener, admitted, late] = r.staff;
+        expect((await Promise.all(r.rush([opener!])))[0]!.status).toBe(201); // running; r.qrToken is the pre-rotation QR
+        const inFlight = await holdShiftLock(r.shiftId, KEY_SHARE);
+        const rotation = Promise.resolve(
+          request(app.getHttpServer()).post(`/rest/v1/shifts/${r.shiftId}/rotate-qr`).set('Authorization', `Bearer ${r.managerToken}`).send(),
+        );
+        try {
+          expect(await within(rotation, HOLD_MS)).toBe('waiting');
+          // Admitted while the rotation waits (M-2 / L-1: the rotation has not taken effect), so the old QR still works.
+          const res = await within(Promise.all(r.rush([admitted!])), RUSH_MS);
+          expect(res).not.toBe('waiting');
+          expect((res as request.Response[])[0]!.status).toBe(201);
+          expect(await within(rotation, HOLD_MS)).toBe('waiting');
+        } finally {
+          await inFlight.release();
+        }
+        expect((await rotation).status).toBe(201);
+        const refused = (await Promise.all(r.rush([late!])))[0]!; // still the old QR
+        expect(refused.status).toBe(409);
+        expect(refused.body).toMatchObject({ code: 'INVALID_QR', reason: 'revoked' });
+        expect((await clockIn(late!.token, r.organisation, r.venue, r.managerUserId, r.shiftId)).status).toBe(201); // signs from the rotated row
+        const rows = await r.rowsByStaff();
+        expect(r.staff.map((m) => rows.get(m.staffProfileId) ?? 0)).toEqual([1, 1, 1]);
       }, 180_000);
 
       it('4. no deadlocks and no double clock-ins: every member sends two clock-ins at once on a shift not yet started; exactly one succeeds each', async () => {

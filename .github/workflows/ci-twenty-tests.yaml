@@ -201,7 +201,9 @@ jobs:
       # takes it FOR UPDATE. Row-lock conflicts are PostgreSQL behaviour, so the owner's four proofs (a roster clocks in without
       # queuing; a cancel during the rush waits or the clock-ins fail cleanly; nobody clocks in on a cancelled shift; no
       # deadlocks, no double clock-ins) run on every supported major, not only on ci-server's 16. Only the "Q4 shift-row lock"
-      # describe of the attendance suite runs here (-t); it must report at least 11 passed and none failed.
+      # describe of the attendance suite runs here (-t). With -t the other tests of the file are pending, so Jest reports the
+      # file as "focused", not "passed" (@jest/test-result formatTestResults). The check: the file is "passed" or "focused",
+      # with no failure message, no failed test, no suite run error, and exactly Q4_EXPECTED passed.
       - name: Q4 clock-in shift-row lock (owner H154 proofs) on PostgreSQL ${{ matrix.pg }}
         if: success() || failure()
         run: |
@@ -214,14 +216,15 @@ jobs:
             packages/rab-server/src/__tests__/integration/attendance-abuse-cases.integration.spec.ts -t 'Q4 shift-row lock' \
             --json "--outputFile=${RUNNER_TEMP}/q4-lock-pg${{ matrix.pg }}.json" || status=$?
           echo "jest exit code: ${status}"
-          node -e '
+          Q4_EXPECTED=14 node -e '
             const r = require(process.argv[1]); let bad = 0;
+            const expected = Number(process.env.Q4_EXPECTED);
             console.log(`jest summary: success=${r.success} failedSuites=${r.numFailedTestSuites} runtimeErrorSuites=${r.numRuntimeErrorTestSuites} failedTests=${r.numFailedTests} interrupted=${r.wasInterrupted}`);
-            if (!r.success) bad = 1;
+            if (!r.success || r.numFailedTests !== 0 || r.numRuntimeErrorTestSuites !== 0 || r.wasInterrupted) bad = 1;
             for (const t of r.testResults) {
               const n = (s) => t.assertionResults.filter((a) => a.status === s).length;
-              console.log(`attendance-abuse-cases "Q4 shift-row lock" (PG${process.argv[2]}): passed=${n("passed")} failed=${n("failed")}`);
-              if (n("passed") < 11 || n("failed") > 0 || t.status !== "passed") bad = 1;
+              console.log(`attendance-abuse-cases "Q4 shift-row lock" (PG${process.argv[2]}): status=${t.status} passed=${n("passed")} (expected ${expected}) failed=${n("failed")}`);
+              if (!["passed", "focused"].includes(t.status) || (t.message ?? "") !== "" || n("failed") > 0 || n("passed") !== expected) bad = 1;
             }
             if (r.testResults.length !== 1) { console.error(`expected 1 spec file, ran ${r.testResults.length}`); bad = 1; }
             process.exit(bad);' "${RUNNER_TEMP}/q4-lock-pg${{ matrix.pg }}.json" "${{ matrix.pg }}" || status=1
