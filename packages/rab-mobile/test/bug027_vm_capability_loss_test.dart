@@ -32,6 +32,10 @@ class _Server {
     'offer.send': false,
   };
 
+  /// When set, `/shifts` answers 500: a list read after the capabilities
+  /// read fails without a 403.
+  bool failShifts = false;
+
   Map<String, dynamic> report(String id) {
     final day = DateTime(DateTime.now().year, DateTime.now().month, 4, 12);
     return {
@@ -105,6 +109,7 @@ class _Server {
         case '/staff/venue-directory':
           body = {'data': <Object>[], 'total': 3};
         case '/shifts':
+          if (failShifts) return http.Response('{}', 500);
           body = {
             'data': [
               {
@@ -199,6 +204,22 @@ void main() {
       // Still allowed to see schedules: those lists are re-read, not denied.
       expect(p.error, isNull);
       expect(p.events, isNotEmpty);
+    });
+
+    test('the loss still counts and the totals still go when a later list '
+        'read fails without a 403 (5xx)', () async {
+      final (p, server) = await loaded();
+      final before = p.permissionLosses;
+      server.caps['report.view'] = false;
+      server.failShifts = true;
+      await p.refresh();
+      expect(p.permissionLosses, before + 1);
+      expect(p.allows('report.view'), isFalse);
+      expect(p.currentReportCount, isNull);
+      expect(p.historyReportCount, isNull);
+      // A plain refresh failure: the non-blocking notice, not a denial.
+      expect(p.refreshFailed, isTrue);
+      expect(p.error, isNull);
     });
 
     test('any capability held before and now gone counts', () async {

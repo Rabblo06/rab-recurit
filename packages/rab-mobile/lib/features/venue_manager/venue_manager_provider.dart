@@ -580,6 +580,27 @@ class VenueManagerProvider extends ChangeNotifier {
       if (caps['schedule.view'] != true || caps['venue.view'] != true) {
         throw ApiException(403, 'Your account cannot view venue schedules.');
       }
+      if (_disposed || generation != _generation) return;
+      // BUG-027: a revocation can show up only here (200, the flag now
+      // false) with no read refused. Losing any capability held before
+      // counts as a permission loss: the shell closes every screen opened
+      // over a tab (each holds its own copy of what it read) and screens
+      // waiting on [permissionLosses] stop. It is applied now, before the
+      // list reads, so a later read that fails without a 403 (5xx, timeout,
+      // offline) cannot keep the old capabilities or what they showed.
+      final lostCapability = capabilities.entries.any(
+        (c) => c.value == true && caps[c.key] != true,
+      );
+      capabilities = caps;
+      if (!allows('report.view')) {
+        // No report totals kept from before report.view was lost.
+        currentReportCount = null;
+        historyReportCount = null;
+      }
+      if (lostCapability) {
+        permissionLosses++;
+        notifyListeners();
+      }
       Map<String, dynamic>? sentMeta;
       final view = sentView;
       final allTicket = _recentSentView('all').begin();
@@ -601,17 +622,6 @@ class VenueManagerProvider extends ChangeNotifier {
         if (view != 'all') all('/shifts/sent?view=$view', background: bg),
       ]);
       if (_disposed || generation != _generation) return;
-      // BUG-027: a revocation can show up only here (200, the flag now
-      // false) with no read refused. Losing any capability held before
-      // counts as a permission loss: the shell closes every screen opened
-      // over a tab (each holds its own copy of what it read) and screens
-      // waiting on [permissionLosses] stop. The lists below are re-read
-      // under the new capabilities; nothing outside them is kept.
-      final lostCapability = capabilities.entries.any(
-        (c) => c.value == true && caps[c.key] != true,
-      );
-      capabilities = caps;
-      if (lostCapability) permissionLosses++;
       venues = results[1].where((v) => !isArchivedVenue(v)).toList();
       jobRoles = results[2];
       final venueNames = {

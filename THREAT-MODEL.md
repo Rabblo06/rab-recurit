@@ -16851,6 +16851,9 @@ re-read as normal.
   `_closeScreensOnPermissionLoss` listener closes every tab's pushed screens and root dialogs, and screens that wait on
   that counter (Send Shift, Sent Shifts, Shift report) stop as they do after a 403.
 - When `report.view` is not held, `currentReportCount`/`historyReportCount` are reset to null on every refresh.
+- The capability answer is applied as soon as `GET /auth/capabilities` returns (after its `schedule.view`/`venue.view`
+  check), before the list reads, and a loss notifies at once. A later list read that fails without a 403 (5xx, timeout,
+  offline) therefore cannot keep the old capabilities, the report totals or the open screens (review L1, 2026-12-29).
 - A first load (no capabilities yet), the same capabilities, or a gained capability closes nothing.
 
 ### Residual risks
@@ -16861,7 +16864,8 @@ re-read as normal.
 
 ### Tests
 - `packages/rab-mobile/test/bug027_vm_capability_loss_test.dart`: a 200 refresh with `report.view` false counts as a
-  loss and drops the report totals (fails on main); any lost capability counts (fails on main); same or gained
+  loss and drops the report totals (fails on main); the same with `/shifts` answering 500 still counts the loss and drops
+  the totals (review L1); any lost capability counts (fails on main); same or gained
   capabilities close nothing; an open report and its rows close (fails on main); a dialog over it closes (fails on main);
   a refresh with the same capabilities keeps it open.
 - The existing Venue Manager suites (27 files, 483 tests including `bug022_vm_403_clears_test.dart`) still pass.
