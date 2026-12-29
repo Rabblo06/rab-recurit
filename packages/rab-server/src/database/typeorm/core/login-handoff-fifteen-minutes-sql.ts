@@ -1,6 +1,6 @@
 // sql-injection-reviewed-file: SQL definition / check module (database layer). Every interpolation is a code constant of this repository (the two lifetime ceilings, 60 and 900, and the live cap 5); no request or row data reaches these templates. Reviewed 2026-12-26 (lane tw-be, SQL draft TW-9).
 /**
- * FROZEN with migration LoginHandoffFifteenMinutes1786724640000 (never edited after merge; a change is a new file + migration).
+ * FROZEN with migration LoginHandoffFifteenMinutes1786724590000 (never edited after merge; a change is a new file + migration).
  *
  * Owner decision H65 (2026-12-26, "the login token works like Twenty's (15 minutes)"), SQL draft TW-9
  * (plan-docs/tw-be-SQL-DRAFT.md; SQL-REVIEW §115, queue H85). Twenty's login token lives 15 minutes and is ONE USE:

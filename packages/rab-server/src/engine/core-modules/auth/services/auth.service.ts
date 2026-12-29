@@ -78,6 +78,12 @@ export interface AuthTokens {
 
 export interface LoginResult extends AuthTokens {
   mustResetPassword: boolean;
+  /**
+   * Admin sign-in like Twenty, PR 4 (API contract 7.4b): present (always `true`) only when THIS sign-in redeemed an
+   * issued one-time recovery code, which turned the account's second factor off. Two-factor is never removed silently:
+   * the clients show it, and the account is emailed.
+   */
+  twoFactorTurnedOff?: true;
 }
 
 /** Wave 4 lane MFA — options of the one session-issuing convergence point. Never derived from a client request. */
@@ -90,6 +96,12 @@ interface CompleteLoginOptions {
   providerLink?: PendingProviderLink | null;
   /** Set ONLY by `completeChallengedLogin`, after `MfaLoginService` verified the factor and consumed the challenge. */
   secondFactorVerified?: boolean;
+  /**
+   * PR 4: set ONLY by `completeChallengedLogin` after an issued recovery code turned the factor off. The second-factor
+   * gate runs again (it may now answer `enroll` if the organisation requires two-factor), and every answer — the 200,
+   * the 409 `enroll` challenge, or a 409 CLIENT_UPDATE_REQUIRED — carries `twoFactorTurnedOff: true`.
+   */
+  twoFactorTurnedOff?: boolean;
 }
 
 /** Shape returned by `core.auth_find_users_by_email` — see PreAuthLookupFunctions1786667400000. */
@@ -408,7 +420,7 @@ export class AuthService {
     // every password sign-in reaches, with the owner-approved mobile-workforce exemption. Uniform message: refusing with a
     // provider-specific error would confirm that the password was right.
     if (authProvider === 'password' && !(await this.passwordProviderPermits(ctx, roles, isPlatformAdmin, mobile ? applicationTarget : null))) {
-      return this.refusePasswordSignInTurnedOff(ctx, user, meta, applicationTarget);
+      throw await this.refusePasswordSignInTurnedOff(ctx, user, meta, applicationTarget);
     }
     if (!applicationAllowed(roles, applicationTarget, isPlatformAdmin) || memberWithoutWorkspace(roles, workspaceId, isPlatformAdmin)) {
       await this.tenantContext.runInTenantContext(ctx, manager => this.auditService.record(manager, ctx, AuditAction.APPLICATION_ACCESS_DENIED, { metadata: { applicationTarget } }));
@@ -449,7 +461,7 @@ export class AuthService {
             metadata: { requirement, authProvider, applicationTarget, requiredCapability: capabilityForSecondFactor(requirement) },
           }),
         );
-        throw new ConflictException(clientUpdateRequiredBody(requirement));
+        throw new ConflictException({ ...clientUpdateRequiredBody(requirement), ...(opts.twoFactorTurnedOff ? { twoFactorTurnedOff: true as const } : {}) });
       }
       if (requirement !== 'none') {
         const securityVersion = await this.readUserSecurityVersion(ctx, user.id);
@@ -476,6 +488,7 @@ export class AuthService {
           challengeToken: challenge.token,
           challengeExpiresAt: challenge.expiresAt.toISOString(),
           message: requirement === 'enroll' ? 'Set up two-factor authentication to finish signing in.' : 'Enter the code from your authenticator app to finish signing in.',
+          ...(opts.twoFactorTurnedOff ? { twoFactorTurnedOff: true as const } : {}),
         });
       }
     }
@@ -562,13 +575,13 @@ export class AuthService {
         return { accessToken, refreshToken: issued.token, refreshExpiresAt: issued.expiresAt, sessionExpiresAt: issued.familyExpiresAt, mustResetPassword: user.mustResetPassword, webSessionToken: issued.webSessionToken };
       });
     } catch (error) {
-      if (error instanceof PasswordSignInTurnedOffDuringLogin) return this.refusePasswordSignInTurnedOff(ctx, user, meta, applicationTarget);
+      if (error instanceof PasswordSignInTurnedOffDuringLogin) throw await this.refusePasswordSignInTurnedOff(ctx, user, meta, applicationTarget);
       throw error;
     }
     // Lane D (M10-2): this sign-in just proved the credential (and the second factor whenever the account has one), so
     // the NEW session holds a step-up grant for the usual window (OIDC max_age semantics). Never on refresh/restore.
     await this.stepUp.recordSignInGrant(sid, user.id, opts.secondFactorVerified === true);
-    return result;
+    return opts.twoFactorTurnedOff ? { ...result, twoFactorTurnedOff: true } : result;
   }
 
   /**
@@ -768,8 +781,12 @@ export class AuthService {
    * account status, the account's security version (a password reset, MFA change or revocation since the challenge was
    * issued kills it), organisation suspension, application access, workspace membership, password-provider settings,
    * and the provider link. Only the second-factor gate itself is skipped, because it was just satisfied.
+   *
+   * PR 4: `afterFactorRemoved` (the issued recovery code path, after it turned the factor off and moved the security
+   * version — `login.securityVersion` must already be the NEW one) does NOT skip the gate: it runs again, because the
+   * account no longer has a factor and its organisation may require one (409 `enroll`, a fresh challenge).
    */
-  async completeChallengedLogin(login: PendingLogin, meta: RequestMeta): Promise<LoginResult> {
+  async completeChallengedLogin(login: PendingLogin, meta: RequestMeta, opts: { afterFactorRemoved?: boolean } = {}): Promise<LoginResult> {
     const workspaceId = await this.workspaceResolver.resolveForUser(login.userId);
     const ctx: AuthContext = { organisationId: login.organisationId, workspaceId, userId: login.userId, role: '' };
     const user = await this.tenantContext.runInTenantContext(ctx, (manager) => manager.findOne(User, { where: { id: login.userId } }));
@@ -777,7 +794,8 @@ export class AuthService {
     if ((await this.readUserSecurityVersion(ctx, user.id)) !== login.securityVersion) throw new UnauthorizedException('Please sign in again.');
     const result = await this.completeLogin(user, meta, login.mobile, login.requestedApplicationTarget ?? undefined, login.authProvider, {
       providerLink: login.providerLink,
-      secondFactorVerified: true,
+      secondFactorVerified: opts.afterFactorRemoved !== true,
+      twoFactorTurnedOff: opts.afterFactorRemoved === true,
     });
     // Same rule as login(): only once a session has actually been issued.
     if (login.authProvider === 'password') await this.loginLimiter.recordSuccess(login.email, meta.ip);
@@ -1038,7 +1056,7 @@ export class AuthService {
     user: Pick<LoginCandidate, 'id' | 'email'>,
     meta: RequestMeta,
     applicationTarget: ApplicationTarget,
-  ): Promise<never> {
+  ): Promise<UnauthorizedException> {
     await this.dataSource.query(
       `INSERT INTO core.login_history (organisation_id, user_id, email, ip, user_agent, success, provider) VALUES ($1, $2, $3, $4, $5, false, 'password')`,
       [null, null, user.email, meta.ip ?? null, meta.userAgent ?? null],
@@ -1046,7 +1064,7 @@ export class AuthService {
     await this.tenantContext.runInTenantContext(ctx, (manager) =>
       this.auditService.record(manager, ctx, AuditAction.PASSWORD_SIGN_IN_PROVIDER_DISABLED, { targetUserId: user.id, metadata: { applicationTarget } }),
     );
-    throw new UnauthorizedException('Invalid email or password.');
+    return new UnauthorizedException('Invalid email or password.');
   }
 
   /**
