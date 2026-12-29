@@ -4,6 +4,7 @@ import { ForbiddenException, HttpException, HttpStatus, Injectable, Logger, Serv
 
 import { AuditAction, AuditService } from '../../audit/audit.service';
 import { EnvironmentService } from '../../environment/environment.service';
+import { TOKEN_BUCKET_SCRIPT } from '../../rate-limit/token-bucket';
 import { AuthContext } from '../../tenant/auth-context.interface';
 import { TenantContextService } from '../../tenant/tenant-context.service';
 import { AuthCacheRedisClientProvider } from './auth-cache-redis-client.provider';
@@ -51,6 +52,16 @@ interface StepUpGrant {
 const PASSWORD_MESSAGE = 'Re-enter your current password to continue.';
 
 /**
+ * #525 review (LOW): per USER, how many step-up password checks may be attempted (every entry point here that checks a
+ * password: POST /auth/step-up, the inline proofs, the legacy password-only sites). A code constant like
+ * ADMIN_MFA_RESET_LIMIT: 10, refilling over 15 minutes (one more every 90 s). A correct password empties the account's
+ * count, so normal use never reaches it; someone holding a live session but not the password is slowed to ten guesses,
+ * then one per 90 s, across every route and session. Fail closed: Redis unavailable → 503, never "allow".
+ * The same atomic token bucket the sign-in limiter uses; key `crewflow:{NODE_ENV}:login-rate:step-up-password:{sha256(userId)}`.
+ */
+export const STEP_UP_PASSWORD_LIMIT = { capacity: 10, windowMs: 15 * 60 * 1000 } as const;
+
+/**
  * Lane D (M10-2): the sensitive operations gated by `assertRecentStepUp` (recorded on the refusal audit row). Adding an
  * operation = calling `assertRecentStepUp(ctx, '<action>')` in its service before any write, plus an abuse-case test.
  */
@@ -70,8 +81,8 @@ export const STEP_UP_ACTIONS = [
   'user.deactivate',
   'user.reactivate',
   'user.password_reset',
-  'user.email.change',
-  'user.pending_email.change',
+  // 'user.email.change' and 'user.pending_email.change' are gone (H103, owner 27 Dec 04:15, like Twenty): no one changes
+  // another person's email, so the routes that needed them were removed.
   // Account security step 1 (P4): a platform administrator resetting ANOTHER user's second factor.
   'user.mfa.reset',
   // Admin panel follow-up (B3 / P7): organisation suspension, "Sign out everywhere", queue job retry/delete and email
@@ -123,7 +134,7 @@ export type ActionBoundStepUpAction = (typeof ACTION_BOUND_STEP_UP_ACTIONS)[numb
  */
 export type FreshCodeAuditAction = 'platform.admin.grant' | 'platform.admin.revoke';
 
-type FailureReason = 'password' | 'mfa_code' | 'mfa_code_missing' | 'step_up_required' | 'sso_reauth_required' | 'mfa_enrolment_required';
+type FailureReason = 'password' | 'password_rate_limited' | 'mfa_code' | 'mfa_code_missing' | 'step_up_required' | 'sso_reauth_required' | 'mfa_enrolment_required';
 
 const ENROLMENT_MESSAGE = 'Set up two-step sign-in (an authenticator app) in your account settings before you approve pay.';
 
@@ -142,8 +153,8 @@ const ENROLMENT_MESSAGE = 'Set up two-step sign-in (an authenticator app) in you
  *    AUTH_STEP_UP_WINDOW_SECONDS, default 5 min; keyed by a hash of the session id); any service can then require a recent
  *    password+MFA proof without its own password field. Fail closed: Redis unavailable ⇒ 503.
  *  - `assertCurrentPassword(ctx, password, mfaCode?)`: the pre-existing password-only call sites (platform-admin
- *    grant/revoke, organisation suspend/reactivate, user deletion, email change). With
- *    AUTH_STEP_UP_MFA_FOR_LEGACY_ACTIONS=true an enrolled actor must ALSO present `mfaCode` or hold a recent step-up.
+ *    grant/revoke, organisation suspend/reactivate, user deletion). With AUTH_STEP_UP_MFA_FOR_LEGACY_ACTIONS=true an
+ *    enrolled actor must ALSO present `mfaCode` or hold a recent step-up.
  *    Default false until those dialogs gain a code field (see the security trade-off in WAVE4_LANE_MFA_REPORT.md).
  *
  * Lane D (M10-2) — `assertRecentStepUp` now HAS callers: every sensitive operation listed in `STEP_UP_ACTIONS` calls it
@@ -199,12 +210,14 @@ export class StepUpReauthService {
   }
 
   /**
-   * Owner rules R.3/R.4 (26 Dec), like Twenty's `assertFreshStepUpAuthenticationOrThrow`
-   * (two-factor-authentication.service.ts:338-374): a fresh CURRENT authenticator code in THIS request, nothing else.
-   * No password, no backup code, no earlier step-up window. The account must have a factor (`opts.notEnabled`
-   * otherwise); a missing code is 403 STEP_UP_MFA_REQUIRED with `opts.requiredMessage`; a wrong or replayed code is
-   * 403 STEP_UP_MFA_INVALID. The code is burned in its own committed transaction (replay protection holds even if the
-   * caller's action then fails), and every attempt costs the per-user factor bucket.
+   * Owner rules 26 Dec 21:00, R.2 / R.3 / R.4 (like Twenty's `assertFreshStepUpAuthenticationOrThrow`,
+   * two-factor-authentication.service.ts:338-374, used by generateTwoFactorAuthenticationBackupCodes): a fresh CURRENT
+   * authenticator code in THIS request, nothing else. TOTP only: no backup or recovery code, no password, and neither a
+   * session grant nor an earlier step-up window ever stands in for it. The account must have two-factor on
+   * (`opts.notEnabled` is thrown otherwise, checked first so no attempt is spent). A missing code is 403
+   * STEP_UP_MFA_REQUIRED with `opts.requiredMessage`; a wrong or replayed code is 403 STEP_UP_MFA_INVALID. The code is
+   * burned in its own committed transaction (replay protection holds even if the caller's action then fails), and every
+   * attempt costs the per-user factor bucket; all audited.
    */
   async assertFreshCurrentCode(
     ctx: StepUpCtx,
@@ -222,6 +235,22 @@ export class StepUpReauthService {
       throw new ForbiddenException({ code: 'STEP_UP_MFA_REQUIRED', message: opts.requiredMessage });
     }
     await this.verifySecondFactor(ctx, code, false, opts.action);
+  }
+
+  /**
+   * Owner H103 / §R.4 (changing your own email), like Twenty's `assertStepUpAuthenticationIfEnabledOrThrow`
+   * (user.resolver.ts:799-806): when the account has two-factor on, a fresh CURRENT authenticator code in this request
+   * (TOTP only, replay-protected, no grant stands in); when it is off, nothing (no code and no password). Admin Inspect is
+   * always refused. Missing → 403 STEP_UP_MFA_REQUIRED, wrong or replayed → 403 STEP_UP_MFA_INVALID; both audited.
+   */
+  async assertCurrentCodeIfEnabled(ctx: StepUpCtx, code: string | undefined, opts: { requiredMessage: string }): Promise<void> {
+    this.refuseInspection(ctx);
+    if (!(await this.hasMfa(ctx))) return;
+    if (code === undefined || code === '') {
+      await this.recordFailure(ctx, 'mfa_code_missing');
+      throw new ForbiddenException({ code: 'STEP_UP_MFA_REQUIRED', message: opts.requiredMessage });
+    }
+    await this.verifySecondFactor(ctx, code, false);
   }
 
   /**
@@ -496,6 +525,8 @@ export class StepUpReauthService {
   }
 
   private async verifyPassword(ctx: StepUpCtx, currentPassword: string): Promise<void> {
+    // Debited BEFORE the hash is checked, so a wrong guess always costs; a refused attempt checks nothing.
+    await this.admitPasswordAttempt(ctx);
     const hash = await this.readPasswordHash(ctx);
     const valid = hash
       ? await this.passwordHashing.verify(hash, currentPassword)
@@ -504,6 +535,44 @@ export class StepUpReauthService {
       await this.recordFailure(ctx, 'password');
       throw new ForbiddenException(PASSWORD_MESSAGE);
     }
+    await this.clearPasswordAttempts(ctx.userId);
+  }
+
+  /** STEP_UP_PASSWORD_LIMIT: 429 STEP_UP_RATE_LIMITED (Retry-After seconds in `retryAfter`), or 503 when Redis fails. */
+  private async admitPasswordAttempt(ctx: StepUpCtx): Promise<void> {
+    let reply: unknown;
+    try {
+      reply = await this.redis.client.eval(TOKEN_BUCKET_SCRIPT, 1, this.passwordBucketKey(ctx.userId), JSON.stringify([{ capacity: STEP_UP_PASSWORD_LIMIT.capacity, windowMs: STEP_UP_PASSWORD_LIMIT.windowMs, cost: 1 }]));
+    } catch (error) {
+      throw this.unavailable(error);
+    }
+    if (!Array.isArray(reply) || reply.length !== 3) throw this.unavailable(new Error('unexpected token-bucket reply'));
+    if (Number(reply[0]) === 1) return;
+    const retryAfter = Math.max(1, Math.ceil(Math.max(1000, Number(reply[2])) / 1000));
+    const minutes = Math.max(1, Math.ceil(retryAfter / 60));
+    await this.recordFailure(ctx, 'password_rate_limited');
+    throw new HttpException(
+      {
+        statusCode: HttpStatus.TOO_MANY_REQUESTS,
+        code: 'STEP_UP_RATE_LIMITED',
+        message: `Too many password attempts. Please try again in ${minutes} minute${minutes === 1 ? '' : 's'}.`,
+        retryAfter,
+      },
+      HttpStatus.TOO_MANY_REQUESTS,
+    );
+  }
+
+  /** After a correct password. Best effort: a Redis failure only leaves the count to refill on its own. */
+  private async clearPasswordAttempts(userId: string): Promise<void> {
+    try {
+      await this.redis.client.del(this.passwordBucketKey(userId));
+    } catch (error) {
+      this.logger.warn(`step-up password count not cleared: ${maskRedisSecrets((error as Error).message)}`);
+    }
+  }
+
+  private passwordBucketKey(userId: string): string {
+    return `crewflow:${this.env.get('NODE_ENV')}:login-rate:step-up-password:${createHash('sha256').update(userId).digest('hex')}`;
   }
 
   private async hasMfa(ctx: StepUpCtx): Promise<boolean> {

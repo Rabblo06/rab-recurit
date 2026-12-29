@@ -71,7 +71,7 @@ describeIfDb('CF-07 promotion to platform admin ends existing sessions (integrat
     await app?.close();
   });
 
-  it('same organisation: the promoted user’s pre-existing session is refused on its next request; a new sign-in is platform-admin class', async () => {
+  it('same organisation: the promoted user’s pre-existing session is refused on its next request; a new sign-in works (one session policy, owner row 7)', async () => {
     const target = await factory.createInternalManager({ id: actor.organisationId } as never, { permissions: 'production', label: 'cf07b' });
     const dormant = await factory.login(target);
     expect((await me(dormant)).status).toBe(200);
@@ -84,7 +84,9 @@ describeIfDb('CF-07 promotion to platform admin ends existing sessions (integrat
     expect((await me(dormant)).status).toBe(401);
     const fresh = await factory.login(target);
     expect((await me(fresh)).status).toBe(200);
-    expect(await lifetimeOfLatestSession(target.userId)).toBeLessThanOrEqual(DAY_MS + 1_000); // 24 h class (ms of clock skew between created_at and the deadline)
+    // Owner row 7 (like Twenty): admins get the same 180-day session as everyone; what CF-07 guarantees is the revoke above.
+    expect(await lifetimeOfLatestSession(target.userId)).toBeGreaterThan(179 * DAY_MS);
+    expect(await lifetimeOfLatestSession(target.userId)).toBeLessThanOrEqual(180 * DAY_MS + 1_000);
     const [audit] = await owner.query(
       `SELECT metadata FROM core.audit_log WHERE action = 'platform_admin.granted' AND target_user_id = $1 ORDER BY created_at DESC LIMIT 1`,
       [target.userId],

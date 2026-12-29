@@ -9,6 +9,7 @@ import { EmailOutboxService } from '../../email/email-outbox.service';
 import { EmailQueueService } from '../../email/email-queue.service';
 import { renderAccountActivationEmail, renderAccountSuspendedEmail, renderPasswordResetEmail } from '../../email/templates';
 import { AuthContext } from '../../tenant/auth-context.interface';
+import { cancelOpenEmailChangesTx } from './email-change-security-reset';
 import { AccountInviteService } from './account-invite.service';
 import { PasswordResetTokenService } from '../token/services/password-reset-token.service';
 import { RefreshTokenService } from '../token/services/refresh-token.service';
@@ -60,7 +61,7 @@ export class AccountLifecycleService {
    *
    * ASSUMPTION (flagged for the owner, unchanged behaviour): `EMAIL_DELIVERY_ENABLED=false` still means "do not queue
    * an invite at creation" — that is operator configuration, not Worker health. It gates only this creation-time
-   * decision; resend, change-pending-email, password reset and notify() emails do not read it. Purely synchronous and
+   * decision; resend, email-change links, password reset and notify() emails do not read it. Purely synchronous and
    * Redis-free: it can neither fail nor slow the caller's request.
    */
   isEmailDeliveryEnabled(): boolean {
@@ -174,6 +175,9 @@ export class AccountLifecycleService {
     ctx: AuthContext,
     params: { targetUserId: string; targetEmail: string; targetFirstName: string; organisationName: string },
   ): Promise<void> {
+    // Owner H124 A1, before this method's user / session writes (#557 delta review I2). The callers (ManagerService,
+    // StaffService) lock the user row earlier with lockLiveUser, so there the order is still user, then request.
+    const emailChangeCancelled = await cancelOpenEmailChangesTx(manager, params.targetUserId);
     await manager.update(User, params.targetUserId, { mustResetPassword: true });
     await this.securityVersion.bumpUser(manager, params.targetUserId);
     await this.refreshTokenService.revokeAllForUser(manager, params.targetUserId, 'admin_password_reset');
@@ -198,7 +202,7 @@ export class AccountLifecycleService {
     });
     this.schedulePublish(manager, outboxRow);
 
-    await this.auditService.record(manager, ctx, AuditAction.ADMIN_PASSWORD_RESET, { targetUserId: params.targetUserId });
+    await this.auditService.record(manager, ctx, AuditAction.ADMIN_PASSWORD_RESET, { targetUserId: params.targetUserId, metadata: { emailChangeCancelled } });
   }
 
   /**

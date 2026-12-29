@@ -4,6 +4,7 @@ import { EntityManager } from 'typeorm';
 
 import { ManagerProfile } from '../../manager/entities/manager-profile.entity';
 import { AuditAction, AuditService } from '../../../engine/core-modules/audit/audit.service';
+import { cancelOpenEmailChangesTx } from '../../../engine/core-modules/auth/services/email-change-security-reset';
 import { RefreshTokenService } from '../../../engine/core-modules/auth/token/services/refresh-token.service';
 import { CoreEntityCacheService } from '../../../engine/core-modules/entity-cache/core-entity-cache.service';
 import { FileAccessRegistry } from '../../../engine/core-modules/storage/file-access.registry';
@@ -18,6 +19,7 @@ import { UpdateProfileDto } from '../dto/update-profile.dto';
 import { UpdateUserPreferenceDto } from '../dto/update-user-preference.dto';
 import { NotificationPreference, User, UserPreference, UserSession } from '../entities';
 import { usableUserSessionSql } from '../../../engine/core-modules/auth/services/session-validity.service';
+import { OwnEmailChangeService, OwnEmailChangeState } from './own-email-change.service';
 
 export interface ProfileResponse {
   id: string;
@@ -27,6 +29,9 @@ export interface ProfileResponse {
   jobTitle: string | null;
   avatarKey: string | null;
 }
+
+/** GET /profile only: whether the caller may change their own email now, and their own open request (owner H103). */
+export type ProfileWithEmailChange = ProfileResponse & OwnEmailChangeState;
 
 export interface SessionSummary {
   familyId: string;
@@ -66,14 +71,16 @@ export class ProfileService implements OnModuleInit {
     private readonly fileService: FileService,
     private readonly fileRegistry: FileAccessRegistry,
     private readonly entityCache: CoreEntityCacheService,
+    private readonly ownEmailChange: OwnEmailChangeService,
   ) {}
 
-  async getProfile(ctx: AuthContext): Promise<ProfileResponse> {
-    return this.tenantContext.runInTenantContext(ctx, async (manager) => {
+  async getProfile(ctx: AuthContext): Promise<ProfileWithEmailChange> {
+    const profile = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       const user = await manager.findOneOrFail(User, { where: { id: ctx.userId } });
       const jobTitle = await this.getJobTitle(manager, ctx.userId);
       return this.toProfileResponse(user, jobTitle);
     });
+    return { ...profile, ...(await this.ownEmailChange.state(ctx)) };
   }
 
   async updateProfile(ctx: AuthContext, dto: UpdateProfileDto): Promise<ProfileResponse> {
@@ -309,10 +316,13 @@ export class ProfileService implements OnModuleInit {
     this.assertNotInspecting(ctx);
     if (!ctx.sessionId) throw new ForbiddenException('No current session to preserve.');
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
+      // Owner H148 (a), 28 Dec 09:00 (#557 delta review L1): the approved §127 cancel, FIRST (the request row before the
+      // session rows, the order confirm() uses), so the session this ends cannot still complete its open email change.
+      const emailChangeCancelled = await cancelOpenEmailChangesTx(manager, ctx.userId);
       // Counted with the SAME live predicate the list uses, so "signed out of N devices" matches what the person could see.
       const revokedCount = await this.liveSessionsQuery(manager, ctx.userId).andWhere('us.id <> :current', { current: ctx.sessionId }).getCount();
       await this.refreshTokenService.revokeAllForUserExcept(manager, ctx.userId, ctx.sessionId!, 'revoked_by_user');
-      await this.auditService.record(manager, ctx, AuditAction.SESSION_REVOKED, { metadata: { bulk: 'all_other_sessions', revokedCount } });
+      await this.auditService.record(manager, ctx, AuditAction.SESSION_REVOKED, { metadata: { bulk: 'all_other_sessions', revokedCount, emailChangeCancelled } });
       return { revokedCount };
     });
   }
@@ -329,9 +339,11 @@ export class ProfileService implements OnModuleInit {
   async revokeAllSessions(ctx: AuthContext): Promise<{ revokedCount: number }> {
     this.assertNotInspecting(ctx);
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
+      // Owner H124 A1, FIRST (#557 delta review I2): the request row before the session rows, the order confirm() uses.
+      const emailChangeCancelled = await cancelOpenEmailChangesTx(manager, ctx.userId);
       const revokedCount = await this.liveSessionsQuery(manager, ctx.userId).getCount();
       await this.refreshTokenService.revokeAllForUser(manager, ctx.userId, 'revoked_by_user');
-      await this.auditService.record(manager, ctx, AuditAction.SESSION_REVOKED, { metadata: { bulk: 'all_sessions', revokedCount } });
+      await this.auditService.record(manager, ctx, AuditAction.SESSION_REVOKED, { metadata: { bulk: 'all_sessions', revokedCount, emailChangeCancelled } });
       return { revokedCount };
     });
   }
