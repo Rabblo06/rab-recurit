@@ -92,6 +92,18 @@ export async function importWithRetry<T>(
  */
 const inFlightLoads = new Set<{ rendering: boolean }>();
 
+/**
+ * Errors a page import made through `lazyWithPreload` rejected with. Vite's `vite:preloadError` event carries the failure as
+ * `payload` and, when nobody calls preventDefault, throws that SAME object into the failing import. So after the event the
+ * reload listener can tell a background preload's own failure (the preload rejects with the payload) from another import's
+ * failure (a plain `lazy()` or dynamic import, which never claims it).
+ */
+const claimedByPageImport = new WeakSet<object>();
+
+function claimPageImportError(error: unknown): void {
+  if (error && typeof error === 'object') claimedByPageImport.add(error);
+}
+
 /** True when page imports are loading and none of them is one a rendered route is waiting for. */
 export function onlyBackgroundPreloadsLoading(): boolean {
   if (inFlightLoads.size === 0) return false;
@@ -102,6 +114,15 @@ export function onlyBackgroundPreloadsLoading(): boolean {
 export function lazyWithPreload<T extends ComponentType<any>>(factory: Importer<T>): PreloadableComponent<T> {
   let pending: Promise<{ default: T }> | undefined;
   let current: { rendering: boolean } | undefined;
+  // Every rejection of this page's import is recorded, so the vite:preloadError listener knows the failure was this one's.
+  const tracked: Importer<T> = async () => {
+    try {
+      return await factory();
+    } catch (error) {
+      claimPageImportError(error);
+      throw error;
+    }
+  };
   // Only rendering the route may reload the page. A background preload (idle, hover) that fails just forgets its attempt,
   // so the real navigation later tries again (and may then recover with the guarded reload). A route that renders while
   // a preload of the same page is in flight upgrades it, so a failure there still reloads instead of leaving an error.
@@ -110,7 +131,7 @@ export function lazyWithPreload<T extends ComponentType<any>>(factory: Importer<
       const attempt = { rendering };
       current = attempt;
       inFlightLoads.add(attempt);
-      pending = importWithRetry(factory, { onReload: () => attempt.rendering && reloadOnceForNewBuild() })
+      pending = importWithRetry(tracked, { onReload: () => attempt.rendering && reloadOnceForNewBuild() })
         .finally(() => inFlightLoads.delete(attempt))
         .catch((error: unknown) => {
           pending = undefined;
@@ -137,8 +158,19 @@ export function preloadQuietly(component: { preload: () => Promise<unknown> }): 
  */
 export function installChunkPreloadErrorReload(): void {
   window.addEventListener('vite:preloadError', (event) => {
-    // A background preload's failure is left to throw: the preload fails quietly and the route tries again when opened.
-    if (onlyBackgroundPreloadsLoading()) return;
+    if (onlyBackgroundPreloadsLoading()) {
+      // The event does not say which import failed, so it is left to throw (no preventDefault) and attributed afterwards.
+      // A background preload's own failure rejects that preload with this payload (claimed): it fails quietly and the
+      // route tries again when opened. Any other import (a plain lazy() or dynamic import) never claims it, so it still
+      // gets the one guarded reload, a moment later, once the failure has propagated (after the pending microtasks).
+      const payload = (event as Event & { payload?: unknown }).payload;
+      if (payload && typeof payload === 'object') {
+        setTimeout(() => {
+          if (!claimedByPageImport.has(payload)) reloadOnceForNewBuild();
+        }, 0);
+      }
+      return;
+    }
     if (reloadOnceForNewBuild()) event.preventDefault();
   });
 }
