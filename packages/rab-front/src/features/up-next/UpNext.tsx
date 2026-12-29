@@ -1,4 +1,5 @@
 import { useEffect, useState, type ComponentType, type ReactNode } from 'react';
+import { flushSync } from 'react-dom';
 import { useQuery } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import {
@@ -10,13 +11,14 @@ import {
   IconClipboardCheck,
 } from '@tabler/icons-react';
 import { api } from '../../shared/api';
+import { fetchAllPages } from '../../shared/table-toolbar/pagination';
+import { runAutomatic } from '../../shared/lib/user-activity';
 import PageHeader from '../../shared/components/PageHeader';
 import { ListSkeleton } from '../../shared/components/LoadingState';
 import { ListError, useRetryUnlessPermanent } from '../../shared/table-toolbar/ListPresentation';
 import {
   upcomingShifts,
   awaitingOffers,
-  rows,
   when,
   londonDate,
   LONDON,
@@ -25,7 +27,6 @@ import {
   type Shift,
   type Offer,
   type Request,
-  type Page,
   type PayrollReviewPeriod,
   type PayrollReviewRow,
 } from './upNextModel';
@@ -142,7 +143,9 @@ function UpNextContent({ scope, composer, ShiftTimeline, isPayrollApprovable }: 
   const [now, setNow] = useState(() => new Date());
   const [timeline, setTimeline] = useState<Shift | null>(null);
   useEffect(() => {
-    const timer = window.setInterval(() => setNow(new Date()), 30000);
+    // I1: the clock tick is automatic. Rendered synchronously inside the automatic window, so the fetch a new London day
+    // (a new query key) starts is marked background like a poll.
+    const timer = window.setInterval(() => runAutomatic(() => flushSync(() => setNow(new Date()))), 30000);
     return () => window.clearInterval(timer);
   }, []);
   const retry = useRetryUnlessPermanent();
@@ -164,67 +167,43 @@ function UpNextContent({ scope, composer, ShiftTimeline, isPayrollApprovable }: 
     enabled: readSchedule,
     retry,
     refetchInterval: 60000,
-    queryFn: async () =>
-      rows(
-        (
-          await api.get<Page<Shift> | Shift[]>('/shifts', {
-            params: {
-              from: new Date(now.getTime() - 86400000).toISOString(),
-              to: new Date(now.getTime() + 14 * 86400000).toISOString(),
-              sort: 'startsAt',
-              direction: 'asc',
-              limit: 100,
-            },
-          })
-        ).data,
-      ),
+    // BUG-007: every page of the window, not the first 100 rows. Past, draft and cancelled rows in the window used to
+    // take up the cap, so an unfilled shift further on (or an urgent offer, below) never reached the page.
+    queryFn: () =>
+      fetchAllPages<Shift>('/shifts', {
+        from: new Date(now.getTime() - 86400000).toISOString(),
+        to: new Date(now.getTime() + 14 * 86400000).toISOString(),
+        sort: 'startsAt',
+        direction: 'asc',
+      }),
   });
   const venues = useQuery({
     queryKey: ['up-next', scope, 'venues'],
     enabled: readSchedule && can('venue.view'),
     retry,
-    queryFn: async () =>
-      rows(
-        (
-          await api.get<Page<{ id: string; name: string }> | { id: string; name: string }[]>('/venues', {
-            params: { limit: 100 },
-          })
-        ).data,
-      ),
+    queryFn: () => fetchAllPages<{ id: string; name: string }>('/venues'),
   });
   const offers = useQuery({
     queryKey: ['up-next', scope, 'offers'],
     enabled: reviewOffers,
     retry,
     refetchInterval: 30000,
-    queryFn: async () =>
-      rows(
-        (
-          await api.get<Page<Offer> | Offer[]>('/offers', {
-            params: { status: 'staff_accepted', sort: 'sentAt', direction: 'asc', limit: 100 },
-          })
-        ).data,
-      ),
+    queryFn: () => fetchAllPages<Offer>('/offers', { status: 'staff_accepted', sort: 'sentAt', direction: 'asc' }),
   });
   const requests = useQuery({
     queryKey: ['up-next', scope, 'requests'],
     enabled: reviewRequests,
     retry,
     refetchInterval: 60000,
-    queryFn: async () =>
-      rows(
-        (
-          await api.get<Page<Request> | Request[]>('/shifts/requests', {
-            params: { status: 'pending', limit: 100 },
-          })
-        ).data,
-      ),
+    queryFn: () => fetchAllPages<Request>('/shifts/requests', { status: 'pending' }),
   });
   const payroll = useQuery({
     queryKey: ['up-next', scope, 'payroll', month],
     enabled: reviewPayroll,
     retry,
-    refetchInterval: 60000,
+    // WB4 (owner, 2026-12-19: "fetch on open now"): the whole payroll month is read once each time Up next opens, not
+    // re-downloaded every 60 s. 'always' so a reopen inside the 30 s app-wide staleTime still reads it again.
+    refetchOnMount: 'always',
     queryFn: async () => (await api.get<PayrollReviewPeriod>('/payroll/period', { params: { month } })).data,
   });
   const upcoming = upcomingShifts(shifts.data ?? [], now),

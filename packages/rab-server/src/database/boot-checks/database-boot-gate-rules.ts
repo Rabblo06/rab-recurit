@@ -18,14 +18,14 @@ import {
 } from './owner-login-posture';
 import { SchemaCompatibilityError } from './schema-compatibility';
 
-export type BootProcess = 'api' | 'worker' | 'cli' | 'provisioner';
+export type BootProcess = 'api' | 'worker' | 'cli';
 export type BootRole = 'crewflow_owner' | 'crewflow_app' | 'crewflow' | 'crewflow_worker';
 
 /**
  * Owner-login architecture (owner's final decision 2026-11-04, PERMANENT): every process — API, Worker (either claim
- * mode), CLI, provisioner (in-process), replica validation and the migration child — connects as the ONE schema-owning
+ * mode), CLI, replica validation and the migration child — connects as the ONE schema-owning
  * login `crewflow_owner` (M0 §5.1 shape). A code constant, never env. The former per-process restricted logins
- * (crewflow_app for the API/CLI, crewflow_worker for the global-mode Worker, crewflow for the provisioner) are SCHEMA roles
+ * (crewflow_app for the API/CLI, crewflow_worker for the global-mode Worker, crewflow for the former provisioner) are SCHEMA roles
  * now; a process that connects as one of them is refused (gate 1). Every behaviour that changed is catalogued with a test
  * and a severity in owner-login-behaviour-catalogue.ts.
  */
@@ -304,28 +304,49 @@ export function assertRoleGate(facts: BootGateFacts, expected: readonly BootRole
  * Worker would refuse for the whole grace period. The expiry bounds the window for both processes.
  * Outside production nothing is reported (test and development databases keep a CREATEROLE crewflow_owner). Returns the
  * warnings. Pure.
+ *
+ * Perf step 7 (operator text only, no new SQL): when the gate's connection host is a Neon endpoint (`*.neon.tech`), where
+ * there is no db-harden admin login and the operator's admin is the project's `neondb_owner`, the refusal (and the
+ * warning) end with the same two statements as two lines to paste into Neon's SQL Editor (neonSqlEditorLines).
  */
 export function assertCreateRoleGate(
   facts: Pick<BootGateFacts, 'who' | 'loginCreateRole' | 'loginCreateRolePending' | 'loginCreateRoleMarkExpired'>,
   production: boolean,
   label: string,
+  connectionHost?: string,
 ): string[] {
   if (!production || !facts.loginCreateRole) return [];
+  const neon = isNeonHost(connectionHost) ? `\n${neonSqlEditorLines(facts.who)}` : '';
   if (!facts.loginCreateRolePending) {
     throw new DatabaseBootGateError(
       'role',
-      `the ${label} login "${facts.who}" has CREATEROLE after the schema bootstrap, and no admin marked it as waiting for it. Remove it as your admin: ALTER ROLE ${facts.who} NOCREATEROLE; COMMENT ON ROLE ${facts.who} IS NULL; (with an admin login, db-harden / db-setup do it: docker compose up -d). A release that needs it back says so in its notes.`,
+      `the ${label} login "${facts.who}" has CREATEROLE after the schema bootstrap, and no admin marked it as waiting for it. Remove it as your admin: ALTER ROLE ${facts.who} NOCREATEROLE; COMMENT ON ROLE ${facts.who} IS NULL; (with an admin login, db-harden / db-setup do it: docker compose up -d). A release that needs it back says so in its notes.${neon}`,
     );
   }
   if (facts.loginCreateRoleMarkExpired) {
     throw new DatabaseBootGateError(
       'role',
-      `the ${label} login "${facts.who}" still has CREATEROLE and its grace period (the admin's mark) has expired. The schema bootstrap is complete: as your admin run ALTER ROLE ${facts.who} NOCREATEROLE; COMMENT ON ROLE ${facts.who} IS NULL; then start again (with an admin login, db-harden / db-setup do it: docker compose up -d).`,
+      `the ${label} login "${facts.who}" still has CREATEROLE and its grace period (the admin's mark) has expired. The schema bootstrap is complete: as your admin run ALTER ROLE ${facts.who} NOCREATEROLE; COMMENT ON ROLE ${facts.who} IS NULL; then start again (with an admin login, db-harden / db-setup do it: docker compose up -d).${neon}`,
     );
   }
   return [
-    `the login "${facts.who}" still has CREATEROLE, marked by an admin for the schema bootstrap; db-harden removes it once the schema is complete (mode c: run ALTER ROLE ${facts.who} NOCREATEROLE; COMMENT ON ROLE ${facts.who} IS NULL; before the mark expires, or the next start is refused).`,
+    `the login "${facts.who}" still has CREATEROLE, marked by an admin for the schema bootstrap; db-harden removes it once the schema is complete (mode c: run ALTER ROLE ${facts.who} NOCREATEROLE; COMMENT ON ROLE ${facts.who} IS NULL; before the mark expires, or the next start is refused).${neon}`,
   ];
+}
+
+/** A Neon endpoint host (the same `.neon.tech` suffix pg-url-policy.ts recognises). Case-insensitive; a trailing dot is ignored. */
+export function isNeonHost(host: string | undefined): boolean {
+  if (typeof host !== 'string') return false;
+  return host.trim().toLowerCase().replace(/\.$/, '').endsWith('.neon.tech');
+}
+
+/**
+ * The operator text for a Neon database: the two statements this gate already names (assertCreateRoleGate), one per line,
+ * to run as the project's `neondb_owner`. `who` is always the code constant OWNER_LOGIN (gate 1 refuses any other login
+ * before this gate), never a value read from the environment.
+ */
+export function neonSqlEditorLines(who: string): string {
+  return [`run these two lines in Neon's SQL Editor (as neondb_owner), then start again:`, `ALTER ROLE ${who} NOCREATEROLE;`, `COMMENT ON ROLE ${who} IS NULL;`].join('\n');
 }
 
 /**
@@ -361,7 +382,7 @@ export async function assertOwnerLoginObjectGate(query: Query): Promise<void> {
  * setting `crewflow.dispatch_notify` is 'on', and that must only ever come from the process's own startup option
  * (`-c crewflow.dispatch_notify=on`: event mode, API/Worker writable sessions — pg-config.ts dispatchNotifyFor). A STORED
  * setting (ALTER ROLE … [IN DATABASE …] SET / ALTER DATABASE … SET) would switch NOTIFY on for every session of that
- * role/database — poll-mode processes, the CLI, the provisioner — without any process opting in. pg_db_role_setting is
+ * role/database — poll-mode processes, the CLI — without any process opting in. pg_db_role_setting is
  * readable by every role. Scope: rows for this database or every database (setdatabase = 0), for every role
  * (setrole = 0) or for a role the connecting role is a member of (any membership — stricter than PostgreSQL, which applies
  * only the session role's own rows). `current_user` is the connecting role: gate 1 has already refused SET ROLE
@@ -661,7 +682,7 @@ export interface BootGateReport {
   tls: boolean | null;
   forceRlsTables: number;
   warnings: string[];
-  /** The migration names the schema-compatibility gate compared (set by runDatabaseBootGates; the provisioner re-checks per cycle). */
+  /** The migration names the schema-compatibility gate compared (set by runDatabaseBootGates). */
   expectedMigrations?: readonly string[];
   /** Phase D: the Worker's WORKER_CLAIM_MODE as the gate read it (Worker only). */
   claimMode?: WorkerClaimMode;
@@ -687,7 +708,7 @@ export async function evaluateBootGates(input: EvaluateBootGatesInput): Promise<
   const [factsRow] = await query(BOOT_FACTS_SQL);
   const facts = parseBootFacts(factsRow);
   assertRoleGate(facts, expectedRolesFor(processName, input.cliCommand, claimMode), label);
-  const createRoleWarnings = assertCreateRoleGate(facts, production, label);
+  const createRoleWarnings = assertCreateRoleGate(facts, production, label, input.connectionHost);
   assertDatabaseOwnershipGate(facts, production, label);
   assertVersionGate(facts);
   // After the version gate: the walk and the inventory read PG16-only pg_auth_members columns (D10: < 16 is refused).

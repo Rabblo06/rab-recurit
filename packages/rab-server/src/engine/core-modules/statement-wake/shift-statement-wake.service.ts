@@ -8,6 +8,7 @@ import { EnvironmentService } from '../environment/environment.service';
 import { outboxDispatchWakeJob } from '../../worker-shared/dispatch-wake/outbox-dispatch-wake';
 import { boundedPublish, closeQueueProducer, createQueueProducerConnection, ProducerRedisConnection } from '../../worker-shared/queue-producer-connection';
 import { resolveScanPrefix, SCAN_QUEUES } from '../../worker-shared/queue-registry';
+import { queueRedisUrlOf } from '../../worker-shared/redis-connection-profiles';
 
 /** The scan queue and job the wake adds: the Worker's own, unchanged statement dispatcher (scan-jobs.ts). */
 export const STATEMENT_WAKE_QUEUE = SCAN_QUEUES.reports;
@@ -58,7 +59,7 @@ export class ShiftStatementWakeService implements OnModuleDestroy {
   constructor(env: EnvironmentService) {
     if (env.get('WORKER_SCHEDULER') !== 'bullmq') return;
     const prefix = resolveScanPrefix(String(env.get('NODE_ENV') ?? 'development'), env.get('BULLMQ_PREFIX'));
-    this.connection = createQueueProducerConnection(env.get('REDIS_URL'));
+    this.connection = createQueueProducerConnection(queueRedisUrlOf(env));
     this.queue = new Queue(STATEMENT_WAKE_QUEUE, { connection: this.connection, prefix }, ProducerRedisConnection);
     this.queue.on('error', () => undefined);
   }

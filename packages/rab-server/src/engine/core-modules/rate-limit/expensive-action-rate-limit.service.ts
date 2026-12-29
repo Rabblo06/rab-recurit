@@ -5,6 +5,7 @@ import { AuthCacheRedisClientProvider } from '../auth/services/auth-cache-redis-
 import { EnvironmentService } from '../environment/environment.service';
 import { isRateLimitBypassEnabled } from '../throttler/rate-limit-bypass';
 import { TOKEN_BUCKET_SCRIPT } from './token-bucket';
+import { maskRedisSecrets } from '../../worker-shared/redis-connection-profiles';
 
 /**
  * The EXPENSIVE request class of rab-workforce-architecture.md §5.5 (reports, search, bulk scheduling): at most
@@ -42,7 +43,7 @@ export class ExpensiveActionRateLimitService {
     try {
       reply = await this.redis.client.eval(TOKEN_BUCKET_SCRIPT, keys.length, ...keys, specs);
     } catch (error) {
-      this.logger.warn(`expensive-action limiter unavailable (Redis): ${(error as Error)?.message ?? 'unknown error'}; refused with 503`);
+      this.logger.warn(`expensive-action limiter unavailable (Redis): ${maskRedisSecrets((error as Error)?.message ?? 'unknown error')}; refused with 503`);
       throw this.unavailable();
     }
     if (!Array.isArray(reply) || reply.length !== 3) {

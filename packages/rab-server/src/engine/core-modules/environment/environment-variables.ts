@@ -3,6 +3,7 @@ import { IsBoolean, IsIn, IsInt, IsNumber, IsOptional, IsUrl, IsString, Matches,
 
 // Phase A pa-intervals
 import { WORKER_SCAN_INTERVAL_SETTINGS as SCAN_INTERVALS } from './worker-scan-intervals';
+import { AUTH_COOKIE_SAME_SITE_VALUES, type AuthCookieSameSite } from '../auth/constants/cookie-attributes';
 import { TIMER_TRIGGER_KINDS_PATTERN } from '../../worker-shared/timer-trigger.contract';
 // Phase B (B3): the deployment identity's accepted values, from their one definition.
 import { DEPLOYMENT_ENVIRONMENTS, IDENTITY_BOOTSTRAP_VALUE } from '../../../database/deployment-identity/deployment-identity';
@@ -194,6 +195,16 @@ export class EnvironmentVariables {
   REDIS_URL!: string;
 
   /**
+   * Step 6: optional separate Redis for BullMQ only (consumer and scan queues, job schedulers). Unset (the default) =
+   * REDIS_URL for everything. Caches, rate limits, MFA / step-up state and the Worker's coordination state (heartbeats,
+   * stats, leases) stay in REDIS_URL. Validated like REDIS_URL (env.validation.ts: redis:// or rediss://; in production a
+   * host that is not private needs a password and rediss://). The queue Redis must be persistent (AOF) and noeviction.
+   */
+  @IsOptional()
+  @IsString()
+  REDIS_QUEUE_URL?: string;
+
+  /**
    * Root secret. Refusing to boot without it is deliberate — see
    * rab-workforce-architecture.md §5.5. Wave 2 lane A2: it is never used
    * directly as a signing/MAC key any more, only as HKDF input with a purpose
@@ -307,6 +318,26 @@ export class EnvironmentVariables {
   @IsBoolean()
   AUTH_COOKIE_LEGACY_MIGRATION_ENABLED: boolean = true;
 
+  /**
+   * BUG-001 (Twenty's AUTH_COOKIE_SAME_SITE): SameSite of the browser session, refresh and OAuth handoff cookies, in both
+   * cookie modes. `lax` (default): the web app reaches the API on its own address (`/rest/v1`), so the cookies are
+   * first-party. `strict` is allowed. `none` is an opt-in only: it forces Secure and logs a startup warning (production
+   * still refuses a web app that is not on the API's address, main.ts / one-address.ts). The OAuth transaction cookie is
+   * always Lax. See auth-cookie-policy.ts.
+   */
+  @IsOptional()
+  @IsIn(AUTH_COOKIE_SAME_SITE_VALUES, { message: 'AUTH_COOKIE_SAME_SITE must be lax, strict or none' })
+  AUTH_COOKIE_SAME_SITE: AuthCookieSameSite = 'lax';
+
+  /**
+   * BUG-001 (owner, L1): production refuses AUTH_COOKIE_SAME_SITE=none unless this holds a written reason (20+ characters)
+   * for the owner-approved rollback to a cross-site web app. rab-api then logs a WARNING line at every start (one-address.ts).
+   * Never set otherwise.
+   */
+  @IsOptional()
+  @IsString()
+  AUTH_COOKIE_SAME_SITE_NONE_OVERRIDE_UNSAFE?: string;
+
   @IsOptional()
   @IsUrl({ require_tld: false })
   SENTRY_DSN?: string;
@@ -415,6 +446,19 @@ export class EnvironmentVariables {
   USER_SESSION_CACHE_ENABLED: boolean = false;
 
   /**
+   * C1 (owner decision H19, 2026-12-23: "the Redis cache lasts at most 60 s"): the session-cache entry TTL, whole seconds,
+   * 1–60, default 60. Config can only SHORTEN it: above 60 refuses to boot (no override), and `UserSessionCacheService`
+   * also clamps to its hard-coded `USER_SESSION_CACHE_MAX_TTL_SECONDS` (60) and to the session's absolute expiry, so not
+   * even a validation bypass can raise it.
+   */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt({ message: 'USER_SESSION_CACHE_TTL_SECONDS must be a whole number of seconds' })
+  @Min(1, { message: 'USER_SESSION_CACHE_TTL_SECONDS must be at least 1' })
+  @Max(60, { message: 'USER_SESSION_CACHE_TTL_SECONDS must be at most 60 (owner H19: the session cache lasts at most 60 s; no override)' })
+  USER_SESSION_CACHE_TTL_SECONDS: number = 60;
+
+  /**
    * Redis checkpoint — Core Entity Cache (`CoreEntityCacheService`). A read-through, Redis-backed
    * cache for a handful of frequently re-fetched, low-sensitivity DISPLAY projections (user
    * name/email/avatar, organisation name/slug/logo, manager profile summary, manager workspace
@@ -433,6 +477,19 @@ export class EnvironmentVariables {
   @Transform(({ value }) => strictBoolean(value))
   @IsBoolean({ message: STRICT_BOOLEAN_MESSAGE })
   CORE_ENTITY_CACHE_ENABLED: boolean = false;
+
+  /**
+   * Step 9 — the Redis unread-badge cache (`NotificationUnreadCacheService`): `GET /notifications/unread-count` answers from
+   * `crewflow:{env}:notifunread:{org}:{workspace}:{user}:r{revision}`, the revision being `core.notification_inbox_revision`
+   * (bumped in the same transaction as every notification insert / read-state change). Display data only, never an access
+   * decision; a miss, a Redis error or this flag off reads PostgreSQL exactly as before. Code-level default `false` for
+   * the same reason `AUTH_CONTEXT_CACHE_ENABLED` above is: turning it on is a deployment decision, not a retroactive one.
+   */
+  @IsOptional()
+  @Type(() => String)
+  @Transform(({ value }) => strictBoolean(value))
+  @IsBoolean({ message: STRICT_BOOLEAN_MESSAGE })
+  NOTIFICATION_UNREAD_CACHE_ENABLED: boolean = false;
 
   /**
    * Redis checkpoint — Workspace Metadata Cache (`WorkspaceMetadataCacheService`). Caches only
@@ -1657,6 +1714,30 @@ export class EnvironmentVariables {
   @IsOptional()
   @IsUrl({ require_tld: false })
   ACCOUNTS_URL: string = 'http://localhost:5173';
+
+  /**
+   * BUG-001 (owner decision 2026-12-19, option c): the shared secret the Cloudflare edge Worker (packages/rab-edge) sends
+   * as `X-Crewflow-Proxy-Secret` on every `/rest/v1/*` request it forwards from a workspace host. Only a request carrying
+   * this exact value (compared in constant time) has its `X-Forwarded-Host` / `X-Forwarded-For` believed
+   * (engine/utils/edge-proxy.util.ts); a request with a wrong value is refused (403). When set, a request WITHOUT it can
+   * never name a workspace by its `Host` or `X-Forwarded-Host` (a direct call to the API origin). TRUSTED_PROXY_CIDRS
+   * plays no part in this: every Cloudflare Worker shares Cloudflare's address ranges. Production rab-api refuses to boot
+   * without it (main.ts, one-address.ts); 32+ characters of A-Z a-z 0-9 _ - (e.g. `openssl rand -hex 32`). Never logged.
+   */
+  @IsOptional()
+  @IsString()
+  @MinLength(32, { message: 'CREWFLOW_EDGE_PROXY_SECRET must be at least 32 characters' })
+  @Matches(/^[A-Za-z0-9_-]+$/, { message: 'CREWFLOW_EDGE_PROXY_SECRET may contain only A-Z a-z 0-9 _ -' })
+  CREWFLOW_EDGE_PROXY_SECRET?: string;
+
+  /**
+   * BUG-001: the web app's API URL is a BUILD setting of rab-front (Cloudflare), which this process cannot see; the front
+   * build itself refuses anything but `/rest/v1` in production (rab-front/vite.config.ts). If an operator also puts it in
+   * this API's environment (a shared env file), production rab-api refuses any value but the relative `/rest/v1`.
+   */
+  @IsOptional()
+  @IsString()
+  VITE_API_URL?: string;
 
   /**
    * Dynamic-domain-display checkpoint (docs/HANDOFF.md) — the `host[:port]` a workspace's

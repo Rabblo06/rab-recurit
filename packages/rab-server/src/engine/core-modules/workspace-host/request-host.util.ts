@@ -1,5 +1,6 @@
 import { classifyWorkspaceHost, formatHostAuthority, HostAuthority, parseHostAuthority } from '@rab/shared';
 
+import { edgeProxyVerdictOf } from '../../utils/edge-proxy.util';
 import { isTrustedProxyPeer } from '../../utils/trusted-proxy.util';
 
 /** Structural (like `client-ip.util.ts`), so unit tests can pass a plain object. */
@@ -27,13 +28,23 @@ function singleHeader(value: string | string[] | undefined): string | undefined 
 }
 
 /**
- * The host this request was addressed to, from VALIDATED sources only:
+ * The host this request was addressed to, from VALIDATED sources only.
+ *
+ * Edge mode (CREWFLOW_EDGE_PROXY_SECRET set; production, BUG-001 option c — engine/utils/edge-proxy.util.ts):
+ *   - a request the edge Worker forwarded with the matching secret: its `X-Forwarded-Host` (the workspace host the
+ *     browser addressed); a multi-valued value is refused (null);
+ *   - ANY other request (a direct call to the API origin): undefined — neither `Host` nor `X-Forwarded-Host` can name a
+ *     workspace, whatever the socket peer (TRUSTED_PROXY_CIDRS is never enough: every Cloudflare Worker shares its ranges).
+ * Otherwise (development, tests, a deployment without the Worker), unchanged:
  *   - `X-Forwarded-Host`, only when the immediate socket peer is in TRUSTED_PROXY_CIDRS (the same predicate as
  *     `trust proxy` and `resolveClientIp`); a multi-valued value is refused (null), never "first wins";
  *   - otherwise the `Host` header itself. An untrusted peer's `X-Forwarded-Host` is ignored entirely.
  * Returns undefined when there is no host information, null when the chosen header is ambiguous.
  */
-export function requestHostHeader(req: MinimalHostRequest, trustedProxyCidrs: readonly string[]): string | undefined | null {
+export function requestHostHeader(req: MinimalHostRequest, trustedProxyCidrs: readonly string[], edgeProxyConfigured = false): string | undefined | null {
+  const edge = edgeProxyVerdictOf(req);
+  if (edge?.kind === 'proxied') return edge.host;
+  if (edgeProxyConfigured) return undefined;
   if (isTrustedProxyPeer(req.socket?.remoteAddress, trustedProxyCidrs)) {
     const forwarded = singleHeader(req.headers['x-forwarded-host']);
     if (forwarded !== undefined) return forwarded;

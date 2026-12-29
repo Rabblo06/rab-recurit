@@ -9,17 +9,12 @@ A small or free managed PostgreSQL plan usually charges by compute time and data
 
 The "idle-quiet" work makes Crewflow do that. When nobody is using the app, Crewflow should send no queries on short timers. The database is woken only by real requests, by work that falls due, and by a few long safety sweeps.
 
-<Warning>
-  **Status (2026-12-09): this describes six open pull requests, not `main`.** The behaviour and settings below arrive with
-  [#383](https://github.com/Rabblo06/rab-recurit/pull/383) (Worker boot retry),
-  [#384](https://github.com/Rabblo06/rab-recurit/pull/384) (`/healthz` and `/readyz`),
-  [#385](https://github.com/Rabblo06/rab-recurit/pull/385) (daily retention and size report),
-  [#386](https://github.com/Rabblo06/rab-recurit/pull/386) (business timers),
-  [#387](https://github.com/Rabblo06/rab-recurit/pull/387) (outbox wake after commit) and
-  [#388](https://github.com/Rabblo06/rab-recurit/pull/388) (workspace provisioning, stacked on #383).
-  Until each one merges, the running code keeps the old behaviour. The settings these PRs add, change or retire are listed in
-  [Environment configuration](/developers/environment-configuration#idle-quiet-settings-pending-prs-383-to-388).
-</Warning>
+<Note>
+  **Status (2026-12-18).** The idle-quiet pull requests listed below (#383 to #388, #397) are merged. Perf step 7
+  (branch `perf/idle-and-restart-backoff`) adds the maintenance window, the aligned posture check, the growing back-off
+  after a refused start and the Neon CREATEROLE text described in [One maintenance window](#one-maintenance-window) and
+  [Refused starts do not restart in a loop](#refused-starts-do-not-restart-in-a-loop).
+</Note>
 
 ## What stays quiet at idle
 
@@ -41,18 +36,64 @@ Some timers keep running at idle. Each wakes the database at its own interval:
 
 | What | Setting | Default | Notes |
 | --- | --- | --- | --- |
-| Account-invite clean-up | `WORKER_ACCOUNT_INVITE_CLEANUP_INTERVAL_SECONDS` | 900 s | Bounds 60 to 3600. Not changed by these PRs |
-| Login-handoff clean-up | `LOGIN_HANDOFF_CLEANUP_INTERVAL_MINUTES` (with `LOGIN_HANDOFF_CLEANUP_ENABLED`) | 15 min | Bounds 1 to 1440. Not changed by these PRs |
-| Payroll-period attention | `WORKER_PAYROLL_PERIOD_ATTENTION_INTERVAL_SECONDS` | 1800 s | Not changed |
-| Staff-document expiry | `WORKER_STAFF_DOCUMENT_EXPIRY_INTERVAL_SECONDS` | 3600 s | Not changed |
-| Storage clean-up | `WORKER_STORAGE_CLEANUP_INTERVAL_SECONDS` | 86 400 s | Not changed |
-| Security-posture check | `SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES` | 30 min | Runs in the API **and** in the Worker. Accepts 1 to 60 and warns above 30. A value below 15 is honoured, but it keeps a scale-to-zero database awake |
-| Business-timer fallback | `WORKER_BUSINESS_SCAN_FALLBACK_SECONDS` | 1800 s | All nine planned timers share this tick, aligned to the clock |
-| Outbox safety sweeps | `WORKER_*_DISPATCH_INTERVAL_SECONDS`, `WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS`, `WORKER_REPORT_EXPORT_INTERVAL_SECONDS` | 300 s, backing off to 2400 s | The five sweeps share the same ticks. The push and realtime sweeps exist only when push or realtime is enabled |
+| Account-invite clean-up | `WORKER_ACCOUNT_INVITE_CLEANUP_INTERVAL_SECONDS` | 900 s | Bounds 60 to 3600. In the maintenance window (step 7): runs on the window's slots, so every 1800 s at the defaults |
+| Login-handoff clean-up | `LOGIN_HANDOFF_CLEANUP_INTERVAL_MINUTES` (with `LOGIN_HANDOFF_CLEANUP_ENABLED`) | 15 min | Bounds 1 to 1440. In the maintenance window: every 30 min at the defaults |
+| Payroll-period attention | `WORKER_PAYROLL_PERIOD_ATTENTION_INTERVAL_SECONDS` | 1800 s | Not changed (aligned to the clock since #386) |
+| Staff-document expiry | `WORKER_STAFF_DOCUMENT_EXPIRY_INTERVAL_SECONDS` | 3600 s | Not changed (aligned to the clock since #386) |
+| Storage clean-up | `WORKER_STORAGE_CLEANUP_INTERVAL_SECONDS` | 86 400 s | In the maintenance window: daily at 00:00 UTC |
+| Daily retention | `WORKER_DAILY_RETENTION_INTERVAL_SECONDS` | 86 400 s | In the maintenance window: daily at 00:00 UTC |
+| Security-posture check | `SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES` | 30 min | Runs in the API **and** in the Worker, on the multiples of the interval on the clock (hh:00 and hh:30 at the default; step 7). Accepts 1 to 60 and warns above 30. A value below 15 is honoured, but it keeps a scale-to-zero database awake |
+| Business-timer fallback | `WORKER_BUSINESS_SCAN_FALLBACK_SECONDS` | 1800 s | All nine planned timers share this tick, aligned to the clock. It is also the maintenance window |
+| Outbox safety sweeps | `WORKER_*_DISPATCH_INTERVAL_SECONDS`, `WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS`, `WORKER_REPORT_EXPORT_INTERVAL_SECONDS` | 300 s, backing off to the 1800 s window | The five sweeps share the same ticks, aligned to the clock; fully backed off they sweep only on the window's slots. The push and realtime sweeps exist only when push or realtime is enabled |
 | Provisioning safety sweep | `WORKSPACE_PROVISIONER_INTERVAL_SECONDS` | Retired in Part C4 (refused by every process) | |
 | Scheduler reconcile | `WORKER_SCHEDULER_RECONCILE_SECONDS` | 60 s | Redis only. It sends no PostgreSQL query |
 
-Each scan also takes the scan lock, which costs about two statements on a held lock session (#388 lists this as the next idle-quiet opportunity). These timers are not all aligned. On a database that suspends after 5 idle minutes, every wake keeps the compute running for at least those 5 minutes. A job every 15 minutes therefore keeps the compute up about a third of the time, even with no users. To find which timer wakes your database, measure it ([below](#measure-idle-queries-yourself)) rather than guessing.
+Each scan also takes the scan lock, which costs about two statements on a held lock session. On a database that suspends after 5 idle minutes, every wake keeps the compute running for at least those 5 minutes, so what matters is how many *separate* instants wake it. To find which timer wakes your database, measure it ([below](#measure-idle-queries-yourself)) rather than guessing.
+
+### One maintenance window
+
+Perf step 7 puts everything that is not business-time-critical on the same instants as the business fallback tick, so an
+idle database is woken at hh:00 and hh:30 UTC (with the 1800 s default) and can suspend in between:
+
+- the housekeeping scans (account-invite and login-handoff clean-ups, storage clean-up, workspace-provisioning health,
+  daily retention) run on the window's slots, never more often than their own interval (it is rounded **up** to whole
+  windows); the daily ones run at 00:00 UTC;
+- the outbox safety sweeps tick on a clock-aligned 300 s grid and, once backed off, sweep only on the window's slots
+  (when the window is longer than their own 40-minute maximum, for example 3600 s, they keep the old back-off);
+- the running posture check (API and Worker) runs on the multiples of its interval on the clock.
+
+The window is `WORKER_BUSINESS_SCAN_FALLBACK_SECONDS`, and exists only under the bullmq scheduler with planning on
+(production). `WORKER_BUSINESS_SCAN_PLANNING=off`, interval mode and combined shift scans keep every old cadence.
+
+**Not in the window, on purpose:** offer expiry, manager confirmation, replacement staff, the shift and attendance
+monitors, late clock-in, cancellation follow-up, shift report and final timesheet run at their exact due time (BullMQ
+delayed jobs, kept in Redis across a Worker restart), and payroll-period attention and staff-document expiry keep their
+cadence. Their timing is not changed by step 7.
+
+### Refused starts do not restart in a loop
+
+A refused start (a boot gate such as CREATEROLE, the identity probe, a migrate-child refusal) used to exit after a fixed 15 s,
+and the restart policy started it again: on Neon, a new round of connections every 15 to 25 s, so the compute never
+suspended. Now the API waits **15 s, 30 s, 60 s, ... up to 30 minutes** (doubling with each consecutive refusal; 5 minutes
+when Redis cannot count; `CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS` is the first step, 0 turns the wait off) before it exits.
+The count is kept in Redis, so it survives restarts and works on platforms that ignore restart delays; a successful start
+resets it, and a manual restart after a fix starts at once (the wait only follows a refusal). The refusal itself uses one
+database connection; the wait uses none. The Worker never exits on a refusal: it stays up, unhealthy and idle.
+
+Each refusal logs its reason once, then one line with the wait. After **more than 3 refusals in a row** the API also logs
+one `ALERT` line, and while it waits it answers `GET /healthz` (and `/readyz`) itself with `503` and
+`{"startup": {"status": "down", "reason": "start-refused-repeatedly", "consecutiveRefusals": N, "retryInSeconds": S}}`,
+so an uptime monitor shows why the API is down. The body has the count and the wait only; the reason stays in the log.
+Every other request answers `503` with `Retry-After` and no body during that wait (clients treat it as "down, retry").
+Health probes must check for a `2xx`, never only an open port. The alert ends with the next successful start.
+
+On Neon, the CREATEROLE refusal ends with the exact text to paste:
+
+```text
+run these two lines in Neon's SQL Editor (as neondb_owner), then start again:
+ALTER ROLE crewflow_owner NOCREATEROLE;
+COMMENT ON ROLE crewflow_owner IS NULL;
+```
 
 <Note>
   Raising an interval within its bounds is an operator setting, not a code change. Some of these timers carry a security or
@@ -83,7 +124,7 @@ Normal paths get faster or stay the same. The trade-off is in the **fallback pat
 
 | Path | Normal case | Worst case on the fallback path |
 | --- | --- | --- |
-| Email, push, realtime, report export, pay statement (#387) | About 1 s after commit (before: up to 15 to 30 s) | Up to 5 minutes. After a long idle period, up to 40 minutes (was at most 30 s) |
+| Email, push, realtime, report export, pay statement (#387) | About 1 s after commit (before: up to 15 to 30 s) | Up to 5 minutes. After a long idle period, up to 30 minutes with the maintenance window (40 minutes before step 7; at most 30 s before #387) |
 | Business timers (#386) | About 2 s after the due time | A write with no wake, or a lost wake, waits up to the fallback tick: 30 minutes. Before, the wait was at most the old interval (60 to 300 s). Replacement staff, cancellation follow-up and final timesheet are woken within one old interval of the write (≤ 122 s, ≤ 62 s, ≤ 302 s) |
 | Deferred or retried workspace build (#388) | About 10 s after commit (was 5 s or less). A build done inline in the request is unchanged | A lost wake is picked up by the sweep within 5 to 20 minutes |
 | Outbox and AI retention (#385) | Same windows, so the same rows are deleted | Rows can stay up to a day longer than before, when retention ran hourly |

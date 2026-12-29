@@ -87,10 +87,11 @@ describe('venue_manager_staff_worker_scan (core + structure level 30)', () => {
     expect(VERIFY_WORKSPACE_SCHEMA_V1_BEFORE_LEVEL_30_SQL).toBe(VERIFY_WORKSPACE_SCHEMA_V1_LEVEL_28_SQL);
   });
 
-  it('release 0.8.0 registers it as level 30, last, additive (no drop), with its provision literal mapped to 30 and a fingerprint per major', () => {
+  it('release 0.8.0 registers it as level 30, additive (no drop), with its provision literal mapped to 30 and a fingerprint per major', () => {
+    // The speed sweep's level 31 (WorkspaceScanIndexes, three indexes) follows it in the same bucket.
     const list = WORKSPACE_UPGRADE_COMMANDS['0-8']!;
-    expect(list[list.length - 1]).toBe(VENUE_MANAGER_STAFF_WORKER_SCAN);
-    expect(codeWorkspaceStructureLevel()).toBe(30);
+    expect(list.indexOf(VENUE_MANAGER_STAFF_WORKER_SCAN)).toBe(3);
+    expect(codeWorkspaceStructureLevel()).toBeGreaterThanOrEqual(30);
     expect(VENUE_MANAGER_STAFF_WORKER_SCAN).toMatchObject({ kind: 'workspace', name: 'VenueManagerStaffWorkerScan', timestamp: 1786724010000 });
     expect(VENUE_MANAGER_STAFF_WORKER_SCAN.structure).toMatchObject({ level: 30, provisionFunctionLiteral: 'db:provision_workspace@WorkspaceVenueManagerStaffWorkerScan1786724010000' });
     expect(VENUE_MANAGER_STAFF_WORKER_SCAN.structure?.mayDrop).toBeUndefined();

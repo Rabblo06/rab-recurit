@@ -103,6 +103,9 @@ const os = require('node:os');
 const path = require('node:path');
 const { pgCaPemProblem } = require('./pg-ca-pem.cjs');
 const { dbSetupStartProblems, waitSecondsProblem, WAIT_SECONDS_KEY, WAIT_SECONDS_DEFAULT } = require('./db-setup-wait.cjs');
+// Compose split (owner decisions 2026-12-19, 3.1-3.4): the include allow-list and the standalone external-db file.
+const { stageIncludedFiles, repoIncludeTextProblems, INCLUDED_TEXT_FILES } = require('./compose-include.cjs');
+const { committedExternalTextProblems, EXTERNAL_DB_PATH } = require('./compose-external-db.cjs');
 
 const DOCKER_DIR = path.resolve(__dirname, '..');
 const FILES = Object.freeze({
@@ -230,7 +233,8 @@ const DB_INITDB_AUTH = Object.freeze(['--auth-local=scram-sha-256', '--auth-host
 /** The exact initdb arguments (SCRAM for the cluster's own pg_hba.conf, data checksums). */
 const DB_INITDB_ARGS = `${DB_INITDB_AUTH.join(' ')} --data-checksums`;
 /** The bundled db's whole environment: these keys and no other (PR #125 review, finding 6). */
-const DB_ENV_KEYS = Object.freeze(['POSTGRES_USER', 'POSTGRES_DB', 'POSTGRES_PASSWORD', 'POSTGRES_INITDB_ARGS', 'PGDATA', 'HOME']);
+// CREWFLOW_BUNDLED_DB (compose split 3.2 b): the same switch as deploy.replicas, so the entrypoint refuses 0 where db runs.
+const DB_ENV_KEYS = Object.freeze(['POSTGRES_USER', 'POSTGRES_DB', 'CREWFLOW_BUNDLED_DB', 'POSTGRES_PASSWORD', 'POSTGRES_INITDB_ARGS', 'PGDATA', 'HOME']);
 /** PR #125 review, finding 5: the server reads the pg_hba.conf the entrypoint writes on every start, TLS-only for TCP. */
 const DB_HBA_FILE = '/var/lib/postgresql/tls/pg_hba.conf';
 const DB_HBA_PRINTF = "printf 'local all all scram-sha-256\\nhostssl all all 0.0.0.0/0 scram-sha-256\\nhostssl all all ::/0 scram-sha-256\\n' > /var/lib/postgresql/tls/pg_hba.conf.new";
@@ -1023,7 +1027,7 @@ function bundledDbProblems(services, model, p, { replicas: wantReplicas = 1, exp
   // PR #124's rule for every deploy service: no profile (a profile-gated db would not start with the stack, or would hide).
   if (Array.isArray(db.profiles) && db.profiles.length) p(`${DB_SERVICE}: has profiles (it would not start with the stack)`);
   if (!DB_IMAGE.test(String(db.image ?? ''))) p(`${DB_SERVICE}: image is not the official postgres repository pinned by digest (postgres@sha256:<64 hex>)`);
-  for (const msg of bundledDbEnvironmentProblems(db.environment ?? {}, { expectedPassword })) p(msg);
+  for (const msg of bundledDbEnvironmentProblems(db.environment ?? {}, { expectedPassword, replicas })) p(msg);
   const cmd = (db.command ?? []).map(String);
   if (!cmd.includes(`hba_file=${DB_HBA_FILE}`)) p(`${DB_SERVICE}: the server does not read the TLS-only pg_hba.conf the entrypoint writes (hba_file=${DB_HBA_FILE})`);
   if (!cmd.includes('ssl=on')) p(`${DB_SERVICE}: TLS is not on (verify-full clients need it)`);
@@ -1048,6 +1052,12 @@ function bundledDbProblems(services, model, p, { replicas: wantReplicas = 1, exp
   const shapeAt = entry.search(/if \[ ! -s "\$\{PGDATA\}\/PG_VERSION" \]; then\n\s*case "\$\{POSTGRES_PASSWORD\}" in\n\s*\*\[!A-Za-z0-9_-\]\*\) crewflow_pw_ok=no ;;\n[^\n]*-ge 32 \][^\n]*\n\s*esac\n[^\n]*\n[^\n]*must be 32\+ characters[^\n]*\n\s*exit 64/);
   if (shapeAt < 0 || shapeAt > entry.indexOf('chmod') || (lockAt >= 0 && shapeAt > lockAt)) {
     p(`${DB_SERVICE}: the entrypoint does not refuse a weak ${DB_PASSWORD_KEY} (32+ of A-Z a-z 0-9 _ -) on a first initialisation, before it touches the volume`);
+  }
+  // Owner decision 2026-12-19 (compose split 3.2 b): CREWFLOW_BUNDLED_DB other than 1 is refused (exit 64) FIRST, before
+  // the password check, the lock and the volume: where this db runs although the switch says your own database.
+  const switchAt = entry.search(/if \[ "\$\{CREWFLOW_BUNDLED_DB:-1\}" != 1 \]; then\n[^\n]*REFUSED - CREWFLOW_BUNDLED_DB is not 1[^\n]*\n\s*exit 64\n\s*fi/);
+  if (switchAt < 0 || (pwCheckAt >= 0 && switchAt > pwCheckAt) || (lockAt >= 0 && switchAt > lockAt) || switchAt > entry.indexOf('chmod')) {
+    p(`${DB_SERVICE}: the entrypoint does not refuse ${BUNDLED_DB_KEY} other than 1 (exit 64) first, before the password check, the lock and the volume (owner decision 3.2 b: refuse 0 where the bundled db actually runs)`);
   }
   if (pwCheckAt < 0 || (lockAt >= 0 && pwCheckAt > lockAt) || pwCheckAt > entry.indexOf('chmod')) {
     p(`${DB_SERVICE}: the entrypoint does not refuse an empty POSTGRES_PASSWORD (${DB_PASSWORD_KEY}, exit 64) before it touches the volume (no compose \`:?\`: required only while the bundled db runs)`);
@@ -1239,7 +1249,7 @@ function appCredentialProblems(services, p, expectedUrl) {
  * staging/verify-image-compose.cjs (the deployed model). Pure; names and rules only, never a value. `expectedPassword`:
  * the gate's sentinel (exact match); without it (a real deployment) the password must be present and URL-safe.
  */
-function bundledDbEnvironmentProblems(env, { expectedPassword, requirePassword = true } = {}) {
+function bundledDbEnvironmentProblems(env, { expectedPassword, requirePassword = true, replicas } = {}) {
   const out = [];
   const p = (m) => out.push(`${DB_SERVICE}: ${m}`);
   for (const [k, v] of Object.entries(env)) {
@@ -1262,6 +1272,11 @@ function bundledDbEnvironmentProblems(env, { expectedPassword, requirePassword =
   if (!('PGDATA' in env)) p(`PGDATA is not set (the image default differs per major; ${DB_PGDATA} for all)`);
   else if (env.PGDATA !== DB_PGDATA) p(`PGDATA must be ${DB_PGDATA} (in the data volume beside its TLS key; fixed for every major)`);
   if (String(env.HOME ?? '') !== '/tmp') p('HOME must be /tmp (the private tmpfs, never a volume)');
+  // Owner decision 2026-12-19 (compose split 3.2 b): db receives CREWFLOW_BUNDLED_DB, rendered exactly as its replica count
+  // (both are ${CREWFLOW_BUNDLED_DB:-1}), so its entrypoint can refuse 0 wherever it runs anyway.
+  if (!(BUNDLED_DB_KEY in env)) p(`${BUNDLED_DB_KEY} is not set (its entrypoint refuses 0 where the bundled db runs; committed as \${${BUNDLED_DB_KEY}:-1})`);
+  else if (!BUNDLED_DB_VALUES.includes(String(env[BUNDLED_DB_KEY]))) p(`${BUNDLED_DB_KEY} must render 0 or 1`);
+  else if (replicas !== undefined && String(env[BUNDLED_DB_KEY]) !== String(replicas)) p(`${BUNDLED_DB_KEY} renders ${env[BUNDLED_DB_KEY]} but deploy.replicas is ${replicas} (one switch: \${${BUNDLED_DB_KEY}:-1} on both)`);
   return out;
 }
 
@@ -1808,6 +1823,8 @@ function renderModels(combos = COMBOS, extraComposeEnv = [], extraRuntimeEnv = [
     const project = path.join(tmp, 'project');
     fs.mkdirSync(secrets);
     fs.mkdirSync(project);
+    // Compose resolves `include:` against the project directory: the committed docker-compose.bundled-db.yml, copied.
+    stageIncludedFiles(project);
     fs.writeFileSync(path.join(secrets, 'database.env'), DATABASE_ENV_TEXT + extraDatabaseEnv.map((l) => `${l}\n`).join(''), { mode: 0o600 });
     fs.writeFileSync(path.join(secrets, 'runtime.env'), RUNTIME_ENV_TEXT + extraRuntimeEnv.map((l) => `${l}\n`).join(''), { mode: 0o600 });
     // The separated-mode env files (project-relative .env.migrate, the retired .env.ops, per-service staging files) exist
@@ -1866,8 +1883,12 @@ function staticProblems() {
     const rel = path.relative(DOCKER_DIR, file).split(path.sep).join('/');
     for (const msg of lintEnvText(kind, fs.readFileSync(file, 'utf8'), { template: true })) problems.push(`${rel}: ${msg}`);
   }
-  for (const file of Object.values(FILES)) {
-    if (!fs.existsSync(file)) continue;
+  // Compose split 3.1: every raw-text check of the including files runs on the included file too (required to exist).
+  // The standalone external-db file (3.3) gets production.yml's rules below (it commits per-service environment, as
+  // production.yml does for OpenShip, so the env_file deployment's lint does not apply to either).
+  for (const file of [...Object.values(FILES), ...INCLUDED_TEXT_FILES]) {
+    if (!fs.existsSync(file) && !INCLUDED_TEXT_FILES.includes(file)) continue;
+    if (!fs.existsSync(file)) { problems.push(`${path.relative(DOCKER_DIR, file).split(path.sep).join('/')}: missing (compose split)`); continue; }
     problems.push(...lintComposeText(path.relative(DOCKER_DIR, file).split(path.sep).join('/'), fs.readFileSync(file, 'utf8')));
   }
   // The database expression and the retired setup volume on docker-compose.production.yml too (its other rules are
@@ -1876,6 +1897,18 @@ function staticProblems() {
   if (fs.existsSync(PRODUCTION_FILE)) problems.push(...bootstrapAdminComposeTextProblems('docker-compose.production.yml', fs.readFileSync(PRODUCTION_FILE, 'utf8')));
   if (fs.existsSync(PRODUCTION_FILE)) problems.push(...aiEnabledExpressionProblems('docker-compose.production.yml', fs.readFileSync(PRODUCTION_FILE, 'utf8'), { required: true }));
   if (fs.existsSync(PRODUCTION_FILE)) problems.push(...platformAdminMfaProblems('docker-compose.production.yml', fs.readFileSync(PRODUCTION_FILE, 'utf8'), { required: true }));
+  // The standalone external-db file (3.3) is a production file: the same production-only text rules, required.
+  if (!fs.existsSync(EXTERNAL_DB_PATH)) problems.push('docker-compose.external-db.yml: missing (owner decision 3.3)');
+  else {
+    const ext = fs.readFileSync(EXTERNAL_DB_PATH, 'utf8');
+    const rel = path.relative(DOCKER_DIR, EXTERNAL_DB_PATH).split(path.sep).join('/');
+    problems.push(...databaseExpressionProblems(rel, ext), ...bootstrapAdminComposeTextProblems(rel, ext));
+    problems.push(...aiEnabledExpressionProblems(rel, ext, { required: true }), ...platformAdminMfaProblems(rel, ext, { required: true }));
+  }
+  // Compose split 3.1: `include:` names only the local docker-compose.bundled-db.yml, only from image.yml and production.yml
+  // (every compose file of the repository is read); 3.3 / 3.4: the external-db file is production's minus the bundled db.
+  problems.push(...repoIncludeTextProblems(composeFilesInRepo()));
+  problems.push(...committedExternalTextProblems());
   // ADMIN_URL_PLACEMENT, every compose file of the repository (dev, QA, test overlays included), not only the deploy files.
   for (const file of composeFilesInRepo()) {
     problems.push(...adminUrlPlacementProblems(path.relative(path.resolve(DOCKER_DIR, '../..'), file).split(path.sep).join('/'), fs.readFileSync(file, 'utf8')));

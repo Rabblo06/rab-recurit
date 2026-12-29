@@ -7,6 +7,7 @@ import request from 'supertest';
 import { DataSource } from 'typeorm';
 
 import { createAdminDataSource } from './helpers/admin-datasource';
+import { scanKeys } from './helpers/test-redis';
 import { MockAccount, MockOidcProvider, Tamper } from './helpers/mock-oidc-provider';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
@@ -139,7 +140,7 @@ describeIfDb('Google / Microsoft sign-in with one-time handoff (integration, moc
       passwordHashing: moduleRef.get(PasswordHashingService),
     });
     const redis = new Redis(process.env.REDIS_URL!);
-    const keys = await redis.keys('crewflow:test:invite-rate:*');
+    const keys = await scanKeys(redis, 'crewflow:test:invite-rate:*'); // SCAN: the restricted crewflow user may not run KEYS
     if (keys.length) await redis.del(...keys);
     await redis.quit();
 

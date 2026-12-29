@@ -17,6 +17,7 @@ import { RefreshTokenService } from '../../engine/core-modules/auth/token/servic
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
 import { Role, RolePermission, Permission } from '../../modules/identity/entities';
 import { createAdminDataSource } from './helpers/admin-datasource';
+import { scanKeys } from './helpers/test-redis';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { generateFixturePassword } from './helpers/fixture-password';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
@@ -106,7 +107,7 @@ describeIfDb('P1E AuthContext cache (integration)', () => {
       expect(first).not.toBeNull();
 
       // Prove a key now actually exists in Redis — not just that build() returned a plausible value.
-      const keys = await redisProvider.client.keys(`crewflow:*:authctx:${identity.organisationId}:*`);
+      const keys = await scanKeys(redisProvider.client, `crewflow:*:authctx:${identity.organisationId}:*`);
       expect(keys.length).toBeGreaterThan(0);
 
       const second = await snapshotService.build({ sid, sub: identity.userId, org: identity.organisationId });
@@ -125,7 +126,7 @@ describeIfDb('P1E AuthContext cache (integration)', () => {
       const before = await snapshotService.build({ sid, sub: identity.userId, org: identity.organisationId });
       expect([...before!.effectivePermissions]).toContain('staff.create');
 
-      const staleKeys = await redisProvider.client.keys(`crewflow:*:authctx:${organisation.id}:*`);
+      const staleKeys = await scanKeys(redisProvider.client, `crewflow:*:authctx:${organisation.id}:*`);
       expect(staleKeys.length).toBe(1);
       const staleKey = staleKeys[0]!;
 
@@ -154,7 +155,7 @@ describeIfDb('P1E AuthContext cache (integration)', () => {
       expect(JSON.parse(envelope.d).effectivePermissions).toContain('staff.create');
 
       // And the NEW key (post-bump) is a genuinely different key from the stale one.
-      const newKeys = await redisProvider.client.keys(`crewflow:*:authctx:${organisation.id}:*`);
+      const newKeys = await scanKeys(redisProvider.client, `crewflow:*:authctx:${organisation.id}:*`);
       expect(newKeys).toContain(staleKey);
       expect(newKeys.length).toBe(2);
       void RolePermission;
@@ -171,7 +172,7 @@ describeIfDb('P1E AuthContext cache (integration)', () => {
 
       const before = await snapshotService.build({ sid, sub: identity.userId, org: identity.organisationId });
       expect(before!.isPlatformAdmin).toBe(false);
-      const preBumpKeys = await redisProvider.client.keys(`crewflow:*:authctx:${identity.organisationId}:*`);
+      const preBumpKeys = await scanKeys(redisProvider.client, `crewflow:*:authctx:${identity.organisationId}:*`);
       const preBumpKey = preBumpKeys[0]!;
 
       // Bump the user's own version directly (the real effect of e.g. a password change), simulating

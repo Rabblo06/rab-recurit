@@ -5,7 +5,8 @@
  * Opens <origin>/login in Chromium and waits for the sign-in screen to render. Exits non-zero if it never does.
  *
  * It never reaches the API: every request to another origin (the API, whose /auth/me and /auth/refresh the signed-out
- * page calls, and anything else) is answered 401 in the browser, as isolated-warmup.ts does for the isolated suite. So the
+ * page calls, and anything else) and every request to the page's own /rest/ path (the one-address stack proxies it to the
+ * API) is answered 401 in the browser, as isolated-warmup.ts does for the isolated suite. So the
  * warm-up spends none of the real auth throttle's budget (login/refresh 5 per minute per IP), and run-live.sh can start the
  * first spec on a freshly started stack without waiting out a throttle window first (CI audit S4). The number of answered
  * requests is printed; a request that reached the API anyway would be a bug here, not in the specs.
@@ -25,7 +26,8 @@ try {
     const page = await browser.newPage();
     let answered = 0;
     await page.route(
-      (url) => url.origin !== new URL(origin).origin,
+      // Another origin (the API), or the page's own /rest proxy (the one-address stack, BUG-001): never the real API.
+      (url) => url.origin !== new URL(origin).origin || url.pathname.startsWith('/rest/'),
       (route) => {
         answered += 1;
         return route.fulfill({

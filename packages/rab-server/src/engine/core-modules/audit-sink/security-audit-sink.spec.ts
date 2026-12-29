@@ -87,7 +87,7 @@ describe('security audit sink: adapters and failure behaviour', () => {
   it('stdout writes one prefixed JSON line per event', async () => {
     const lines: string[] = [];
     const sink = createSecurityAuditSink({ mode: 'stdout', file: null, failure: 'refuse', production: true }, { stdout: async (l) => void lines.push(l) });
-    await sink.emit(event);
+    await expect(sink.emit(event)).resolves.toBe(true); // #432: accepted (the outbox acks only on true)
     expect(lines).toHaveLength(1);
     expect(lines[0]).toMatch(/^CREWFLOW_SECURITY_AUDIT \{"v":1,/);
   });
@@ -95,7 +95,7 @@ describe('security audit sink: adapters and failure behaviour', () => {
   it('file appends to the configured absolute path', async () => {
     const writes: Array<[string, string]> = [];
     const sink = createSecurityAuditSink({ mode: 'file', file: '/var/log/a.jsonl', failure: 'log', production: false }, { appendFile: async (p, l) => void writes.push([p, l]) });
-    await sink.emit(event);
+    await expect(sink.emit(event)).resolves.toBe(true);
     expect(writes[0]![0]).toBe('/var/log/a.jsonl');
     expect(JSON.parse(writes[0]![1]).type).toBe('security.posture.drift');
   });
@@ -106,13 +106,13 @@ describe('security audit sink: adapters and failure behaviour', () => {
     await expect(refuse.emit(event)).rejects.toThrow(/could not record security\.posture\.drift \(code ENOSPC\)/);
     const logs: string[] = [];
     const lenient = createSecurityAuditSink({ mode: 'stdout', file: null, failure: 'log', production: false }, { stdout: failing, log: (l) => void logs.push(l) });
-    await expect(lenient.emit(event)).resolves.toBeUndefined();
+    await expect(lenient.emit(event)).resolves.toBe(false); // not accepted: the outbox keeps the pending row
     expect(logs[0]).toMatch(/could not record security\.posture\.drift \(code ENOSPC\); continuing/);
   });
 
   it('none records nothing but still validates the event shape', async () => {
     const sink = createSecurityAuditSink({ mode: 'none', file: null, failure: 'log', production: false });
-    await expect(sink.emit(event)).resolves.toBeUndefined();
+    await expect(sink.emit(event)).resolves.toBe(false);
     await expect(sink.emit({ ...event, type: 'NOPE' })).rejects.toThrow(AuditSinkError);
   });
 });

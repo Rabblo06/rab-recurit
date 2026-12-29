@@ -3,6 +3,7 @@ import type Redis from 'ioredis';
 
 import { scanJobTemplate } from '@rab/server/engine/worker-shared/queue-enqueue';
 import { ProducerRedisConnection } from '@rab/server/engine/worker-shared/queue-producer-connection';
+import { maskRedisSecrets } from '@rab/server/engine/worker-shared/redis-connection-profiles';
 import { JobNameOf, SCAN_JOB_DATA, ScanQueueName } from './queue-registry';
 import { crewflowSchedulerPrefixOf, ScanJobDefinition, schedulerIdOf } from './scan-jobs';
 import { alignUp, plannedJobId, plannedScanJob } from '@rab/server/engine/worker-shared/business-scan-planning.contract';
@@ -88,7 +89,7 @@ export class CrewflowSchedulerManager {
       // Reconnect attempts during a Redis outage re-emit here; the next reconcile reports the real outcome.
       if (Date.now() - lastWarn < 60_000) return;
       lastWarn = Date.now();
-      options.logger.warn(`scheduler queue connection error: ${error.message}`);
+      options.logger.warn(`scheduler queue connection error: ${maskRedisSecrets(error.message)}`);
     };
     for (const def of options.jobs) {
       if (this.queues.has(def.queue)) continue;

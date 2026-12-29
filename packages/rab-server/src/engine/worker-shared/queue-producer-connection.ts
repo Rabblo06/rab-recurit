@@ -19,6 +19,8 @@ export const QUEUE_PRODUCER_REDIS_OPTIONS: Readonly<RedisOptions> = Object.freez
   maxRetriesPerRequest: 1,
   connectTimeout: 2_000,
   commandTimeout: 3_000,
+  // Owner decision R7: no CLIENT SETINFO on connect (redis-connection-profiles.ts).
+  disableClientInfo: true,
 });
 
 /**

@@ -57,7 +57,12 @@ export interface SecurityAuditEvent {
 
 export interface SecurityAuditSink {
   readonly mode: AuditSinkMode;
-  emit(event: SecurityAuditEvent): Promise<void>;
+  /**
+   * Resolves `true` ONLY when the destination accepted the line (#432: the audit-ship outbox deletes a pending row only
+   * then). `false` = not recorded: the `none` sink, or a failed write swallowed by policy `log`. `void` is accepted from
+   * test fakes and read as "not accepted". Policy `refuse` throws instead of resolving `false`.
+   */
+  emit(event: SecurityAuditEvent): Promise<boolean | void>;
 }
 
 export class AuditSinkConfigError extends Error {
@@ -301,14 +306,16 @@ class FailurePolicySink implements SecurityAuditSink {
     private readonly log: (line: string) => void,
   ) {}
 
-  async emit(event: SecurityAuditEvent): Promise<void> {
+  async emit(event: SecurityAuditEvent): Promise<boolean> {
     const line = formatSecurityAuditEvent(event);
     try {
       await this.write(line);
+      return true;
     } catch (error) {
       const code = (error as { code?: string })?.code ?? 'unknown';
       if (this.failure === 'refuse') throw new AuditSinkError(`the security audit sink (${this.mode}) could not record ${event.type} (code ${code}); the operation must not be reported as done`);
       this.log(`[audit-sink] could not record ${event.type} (code ${code}); continuing (CREWFLOW_AUDIT_SINK_FAILURE=log)`);
+      return false;
     }
   }
 }
@@ -316,8 +323,9 @@ class FailurePolicySink implements SecurityAuditSink {
 /** A sink that records nothing: allowed only outside production (securityAuditSinkConfig refuses it there). */
 class NoSink implements SecurityAuditSink {
   readonly mode = 'none' as const;
-  async emit(event: SecurityAuditEvent): Promise<void> {
+  async emit(event: SecurityAuditEvent): Promise<boolean> {
     formatSecurityAuditEvent(event); // still validates the event shape
+    return false; // nothing was recorded anywhere
   }
 }
 

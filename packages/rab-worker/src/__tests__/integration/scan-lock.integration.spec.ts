@@ -57,7 +57,7 @@ describeIfDb('scan lock (integration, crewflow_app)', () => {
   });
 
   it('separate key namespace: no scan-lock key equals an inner cycle lock key', async () => {
-    // By name: exactly the 21 expected scans (19 pre-migration + ai-retention + workspace-provisioning-health) get a scan lock, one per scheduler id.
+    // By name: exactly the 21 expected scans (19 pre-migration + ai-retention + workspace-setup-health) get a scan lock, one per scheduler id.
     expect(SCAN_JOBS.map(schedulerIdOf)).toEqual([...EXPECTED_SCAN_SCHEDULER_IDS]);
     const outer = SCAN_JOBS.map((d) => scanLockName(schedulerIdOf(d)));
     expect(outer).toEqual(EXPECTED_SCAN_SCHEDULER_IDS.map(scanLockName));

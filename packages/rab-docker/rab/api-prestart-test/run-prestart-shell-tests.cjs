@@ -191,9 +191,10 @@ const FORBIDDEN = [
   'DB_TARGET', 'CREWFLOW_DEPLOYMENT_IDENTITY_BOOTSTRAP',
   // Retired separated-mode operations variables (the removed rab-ops container): refused if present.
   'CREWFLOW_OPS_RUN', 'PG_OPS_APP_DATABASE_URL', 'CREWFLOW_OPS_ACTOR_SOURCE', 'CREWFLOW_OPS_ACTOR_ID', 'CREWFLOW_OPS_CHANGE_REF',
-  // Owner-login architecture: one PG_DATABASE_URL, no role password, no mode switch, no provisioner setting on the API.
+  // Owner-login architecture: one PG_DATABASE_URL, no role password, no mode switch. (One-URL plan §3.4: the retired
+  // provisioner switches left this list; they are accepted and ignored, case 3r below. Its credential stays above.)
   'DATABASE_URL', 'DATABASE_DIRECT_URL', 'PG_DATABASE_REPLICA_URL', 'PG_WORKER_DATABASE_URL', 'CREWFLOW_WORKER_BOOTSTRAP_PASSWORD',
-  'CREWFLOW_OWNER_PASSWORD', 'CREWFLOW_OWNER_BOOTSTRAP_PASSWORD', 'PG_DATABASE_PASSWORD', 'PG_DATABASE_APP_PASSWORD', 'CREWFLOW_DB_MODE', 'CREWFLOW_PROVISIONER_ENABLED', 'CREWFLOW_PROVISIONER_ANYTHING',
+  'CREWFLOW_OWNER_PASSWORD', 'CREWFLOW_OWNER_BOOTSTRAP_PASSWORD', 'PG_DATABASE_PASSWORD', 'PG_DATABASE_APP_PASSWORD', 'CREWFLOW_DB_MODE',
   // ASSERTION CHANGE (owner decision C1, 2026-11-05): DISABLE_DB_MIGRATIONS left this list — it is accepted (case 9).
   // CREWFLOW_UPGRADE_INCOMPLETE is retired (OWNER-DB-ULTIMATE Part B3): an inherited value is refused.
   'CREWFLOW_UPGRADE_INCOMPLETE',
@@ -206,6 +207,15 @@ const APPROVAL_TOKEN = `pending-1-${'0'.repeat(64)}`;
 for (const name of FORBIDDEN) {
   r = run(`forbidden-${name}`, { ...BASE, [name]: name === 'CREWFLOW_MIGRATION_APPROVED' ? APPROVAL_TOKEN : 'x' });
   check(`3 ${name} on the api service -> refused (64), nothing ran`, r.code === 64 && !line(r.out, 'check') && !line(r.out, 'main') && !line(r.out, 'bootstrap') && noMigration(r.out), r.out);
+}
+// 3r. One-URL plan §3.4 (Stream 2): the retired provisioner switches and the retired sweep interval are no longer refused
+// (main.js ignores them and logs one warning); the provisioner CREDENTIAL is still refused (the FORBIDDEN list above).
+r = run('retired-provisioner-switches', { ...BASE, CREWFLOW_PROVISIONER_ENABLED: 'true', CREWFLOW_PROVISIONER_ANYTHING: 'x', WORKSPACE_PROVISIONER_INTERVAL_SECONDS: '300' });
+check('3r retired provisioner switches / interval on the api service -> not refused: check ran, main started, nothing migrated', r.code === 0 && line(r.out, 'check') && line(r.out, 'main') && noMigration(r.out), r.out);
+// 3s. DENIAL (security review of PR #484, LOW): a retired-prefix name shaped like a credential is still refused, value never shown.
+for (const name of ['CREWFLOW_PROVISIONER_PASSWORD', 'CREWFLOW_PROVISIONER_DIRECT_URL', 'CREWFLOW_PROVISIONER_api_token', 'CREWFLOW_PROVISIONER_SECRET_KEY']) {
+  r = run(`retired-credential-${name}`, { ...BASE, [name]: 'S3cret-do-not-print' });
+  check(`3s ${name} on the api service -> refused (64), named, value not shown, nothing ran`, r.code === 64 && r.out.includes(name) && !r.out.includes('S3cret-do-not-print') && !line(r.out, 'check') && !line(r.out, 'main') && noMigration(r.out), r.out);
 }
 r = run('forbidden-legacy-approval', { ...BASE, CREWFLOW_MIGRATION_APPROVED: 'apply-pending-migrations' });
 check('3 CREWFLOW_MIGRATION_APPROVED=apply-pending-migrations (retired) on the api service -> refused (64), nothing ran', r.code === 64 && !line(r.out, 'check') && !line(r.out, 'main') && noMigration(r.out), r.out);
@@ -347,6 +357,18 @@ r = run('migrate-69-retry', MIGRATE_ON, { ctl: { 'migrate-seq': '69,0' } });
 check('8k exit 69 (lock timeout) is retried with backoff; the second attempt succeeds -> main starts', r.code === 0 && /attempt=2/.test(r.out) && /retrying in 10s/.test(r.out) && line(r.out, 'main'), r.out);
 r = run('migrate-delay', { ...MIGRATE_ON, CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS: '2' }, { ctl: { 'migrate-seq': '66' } });
 check('8l a failure waits CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS before exiting (bounded backoff)', r.code === 66 && /waiting 2s before exiting/.test(r.out), r.out);
+// Perf step 7: with the growing back-off helper in the image (boot-refusal-wait.js, stubbed: it reports its argv/env and
+// exits with /ctl/backoff), the helper does the wait and the fixed sleep is skipped; a failing helper falls back to it.
+// With FAILURE_DELAY=0 the helper never runs. The exit code is the child's in every case.
+const BACKOFF_HELPER = `${SCRIPTS_DIR}/boot-refusal-wait.js`;
+fs.writeFileSync(path.join(stubs, 'backoff.js'), stub('backoff'));
+const withHelper = ['-v', `${path.join(stubs, 'backoff.js')}:${BACKOFF_HELPER}:ro`];
+r = run('migrate-backoff-helper', { ...MIGRATE_ON, CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS: '2' }, { ctl: { 'migrate-seq': '67' }, dockerArgs: withHelper });
+check('8l2 perf step 7: the growing back-off helper waits instead of the fixed sleep; same exit code; main never runs', r.code === 67 && Boolean(line(r.out, 'backoff')) && !/waiting 2s before exiting/.test(r.out) && !line(r.out, 'main'), r.out);
+r = run('migrate-backoff-helper-fails', { ...MIGRATE_ON, CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS: '2' }, { ctl: { 'migrate-seq': '67', backoff: '1' }, dockerArgs: withHelper });
+check('8l3 perf step 7: a failing helper falls back to the fixed wait; same exit code', r.code === 67 && Boolean(line(r.out, 'backoff')) && /waiting 2s before exiting/.test(r.out), r.out);
+r = run('migrate-backoff-zero', { ...MIGRATE_ON, CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS: '0' }, { ctl: { 'migrate-seq': '67' }, dockerArgs: withHelper });
+check('8l4 perf step 7: CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS=0 -> no helper, no wait', r.code === 67 && !line(r.out, 'backoff') && !/waiting/.test(r.out), r.out);
 
 const TOKEN = `pending-1-${'a'.repeat(64)}`;
 r = run('migrate-token', { ...MIGRATE_ON, CREWFLOW_MIGRATION_APPROVAL_MODE: 'token', CREWFLOW_MIGRATION_APPROVED: TOKEN }, { ctl: { 'migrate-seq': '0' } });

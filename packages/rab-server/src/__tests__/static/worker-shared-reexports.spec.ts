@@ -18,6 +18,22 @@ import * as ts from 'typescript';
 const SURFACE = path.resolve(__dirname, '../../engine/worker-shared');
 
 const ALLOWED_RUNTIME_REEXPORTS: Record<string, { reexports: string[]; why: string }> = {
+  'audit-ship.ts': {
+    reexports: [
+      'AUDIT_SHIP_ACK_MAX from ../../database/typeorm/core/audit-ship-outbox-sql',
+      'AUDIT_SHIP_ALERT_OLDEST_SECONDS from ../../database/typeorm/core/audit-ship-outbox-sql',
+      'AUDIT_SHIP_MIN_AGE_DEFAULT_SECONDS from ../../database/typeorm/core/audit-ship-outbox-sql',
+      'SHIPPED_AUDIT_ACTIONS from ../core-modules/audit-events/security-audit-event-catalogue',
+      'buildAuditRowSecurityEvent from ../core-modules/audit-events/build-security-audit-event',
+      'buildLoginFailedSecurityEvent from ../core-modules/audit-events/build-security-audit-event',
+      'formatSecurityAuditEvent from ../core-modules/audit-sink/security-audit-sink',
+    ],
+    why:
+      '#432 durable audit-ship sweep (rab-worker/src/core/audit-ship/audit-ship-sweep.ts): the same event builders, catalogue ' +
+      'and sink formatter the rab-audit-events handler already deep-imports (in the boundary baseline), plus three constants ' +
+      'of the outbox (SQL-REVIEW §85.9). Pure functions and constants: no database, Redis or tenant-context access. Owner to ' +
+      'accept with #432.',
+  },
   'maintenance-session-binder.ts': {
     reexports: ['bindMaintenanceSessionGucs from ../core-modules/tenant/tenant-context.service'],
     why:

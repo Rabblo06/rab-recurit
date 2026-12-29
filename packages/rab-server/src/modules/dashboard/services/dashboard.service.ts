@@ -97,9 +97,14 @@ export class DashboardService {
       const scope = await this.resourceScope.resolveTx(manager, ctx);
       // Custom workspace-members: counters respect object denial and record filters exactly like the lists do,
       // so a count can never reveal records the member cannot list. No-op for everyone else.
-      const staffPolicy = await this.memberAccess.resolveTx(manager, ctx, 'staff');
-      const venuePolicy = await this.memberAccess.resolveTx(manager, ctx, 'venue');
-      const shiftPolicy = await this.memberAccess.resolveTx(manager, ctx, 'shift');
+      // Step 9: the three objects in one resolution, reusing the scope resolved just above (was the scope 4 times and, for a
+      // custom member, roles / object rules / field rules 3 times each).
+      const { staff: staffPolicy, venue: venuePolicy, shift: shiftPolicy } = await this.memberAccess.resolveManyTx(
+        manager,
+        ctx,
+        ['staff', 'venue', 'shift'],
+        scope,
+      );
 
       // §84 C5 / Decision 101: a caller with no workspace is bound to `core`, which holds no workspace table any more, and
       // sees no workspace data: its staff, venue and offer counters are 0 (what the RLS on the dropped core copies counted),
@@ -140,14 +145,10 @@ export class DashboardService {
   private async countStaff(manager: EntityManager, ctx: AuthContext, scope: ResourceScope, policy: ObjectAccessPolicy): Promise<{ total: number; active: number }> {
     const t = businessTables(manager);
     const filter = this.memberAccess.rawWhere(policy, 'staff_profile', 3);
-    const [{ total }] = await manager.query(
+    // Step 9: total and active in one pass over the same rows (was two statements with the same predicate).
+    const [{ total, active }] = await manager.query(
       // sql-injection-reviewed: interpolates a module-level SQL constant / constant fragment; every request value is a bound $n parameter.
-      `SELECT COUNT(*)::int AS total FROM ${t.staff_profile} ${OWNER_WORKSPACE_PREDICATE} AND (${filter.sql})`,
-      [ctx.workspaceId, this.ownerOf(ctx, scope), ...filter.positional],
-    );
-    const [{ active }] = await manager.query(
-      // sql-injection-reviewed: interpolates a module-level SQL constant / constant fragment; every request value is a bound $n parameter.
-      `SELECT COUNT(*)::int AS active FROM ${t.staff_profile} ${OWNER_WORKSPACE_PREDICATE} AND employment_status = 'active' AND (${filter.sql})`,
+      `SELECT COUNT(*)::int AS total, (COUNT(*) FILTER (WHERE employment_status = 'active'))::int AS active FROM ${t.staff_profile} ${OWNER_WORKSPACE_PREDICATE} AND (${filter.sql})`,
       [ctx.workspaceId, this.ownerOf(ctx, scope), ...filter.positional],
     );
     return { total, active };

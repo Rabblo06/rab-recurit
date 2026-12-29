@@ -53,14 +53,21 @@ services:
 
   rab-redis:
     image: redis:7-alpine
-    # AOF + noeviction (an evicting policy can drop BullMQ jobs and locks). No ACL file here: a platform without a host
-    # secret directory cannot mount one, so this Redis is unauthenticated and must stay unpublished (docker-compose.image.yml
-    # has the ACL).
-    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    # AOF (fsync every second) + noeviction (an evicting policy can drop BullMQ jobs and locks) + an explicit maxmemory sized
+    # from a measured peak (Step 6, docs/deploy/REDIS.md: 65 MiB at the retention caps; 256mb default). No ACL file here: a
+    # platform without a host secret directory cannot mount one, so this Redis is unauthenticated and must stay unpublished
+    # (docker-compose.image.yml has the ACL; X1.6).
+    # Owner decisions 5a-5c: a 32+ character password (requirepass; Redis replaces its process title, so `ps` does not show it),
+    # AOF fsync every second, noeviction, and maxmemory 512mb. At the limit Redis REFUSES writes (OOM error), never evicts.
+    command: ["redis-server", "--requirepass", "${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD (32+ characters, hex only, openssl rand -hex 32)}", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory-policy", "noeviction", "--maxmemory", "${CREWFLOW_REDIS_MAXMEMORY:-512mb}"]
+    # The health check authenticates through REDISCLI_AUTH (never a command-line password).
+    environment:
+      REDISCLI_AUTH: ${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD (32+ characters, hex only, openssl rand -hex 32)}
+    mem_limit: ${CREWFLOW_REDIS_MEM_LIMIT:-768m}
     volumes:
       - rab-redis-data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning ping | grep -qx PONG"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -79,7 +86,10 @@ services:
       NODE_ENV: production
       RAB_RUNTIME_ENV: production
       AI_ENABLED: ${AI_ENABLED:-false}
-      REDIS_URL: redis://rab-redis:6379
+      REDIS_URL: redis://:${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD (32+ characters, hex only, openssl rand -hex 32)}@rab-redis:6379
+      # Owner answers 2026-12-19 R6: the notification unread-count cache stays OFF in every compose file (the switch arrives
+      # with PR #439; an unknown key is ignored until then).
+      NOTIFICATION_UNREAD_CACHE_ENABLED: ${NOTIFICATION_UNREAD_CACHE_ENABLED:-false}
       STORAGE_DRIVER: S3
       STORAGE_KEY_PREFIX: production
       S3_FORCE_PATH_STYLE: "true"
@@ -156,7 +166,10 @@ services:
       NODE_ENV: production
       RAB_RUNTIME_ENV: production
       AI_ENABLED: ${AI_ENABLED:-false}
-      REDIS_URL: redis://rab-redis:6379
+      REDIS_URL: redis://:${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD (32+ characters, hex only, openssl rand -hex 32)}@rab-redis:6379
+      # Owner answers 2026-12-19 R6: the notification unread-count cache stays OFF in every compose file (the switch arrives
+      # with PR #439; an unknown key is ignored until then).
+      NOTIFICATION_UNREAD_CACHE_ENABLED: ${NOTIFICATION_UNREAD_CACHE_ENABLED:-false}
       STORAGE_DRIVER: S3
       STORAGE_KEY_PREFIX: production
       S3_FORCE_PATH_STYLE: "true"

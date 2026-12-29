@@ -38,6 +38,7 @@ import { ShiftRequestStaff } from '../../scheduling/entities/shift-request-staff
 import { toTstzRange } from '../../scheduling/utils/tstzrange';
 import { effectiveRoleSql, staffRoleJoinSql } from '../../scheduling/utils/staff-role';
 import { assertShiftActionWindowOpen } from '../../scheduling/utils/shift-action-window';
+import { VENUE_MANAGER_LIST_DAYS_BACK } from '../../scheduling/constants/venue-manager-list-window';
 import { AuditAction, AuditService } from '../../../engine/core-modules/audit/audit.service';
 import { RealtimeEventService, RealtimeEventType } from '../../../engine/core-modules/realtime/realtime-event.service';
 import { approverAudience, offerAudience, shiftAudience } from '../../../engine/core-modules/realtime/realtime-recipients';
@@ -63,7 +64,7 @@ import { JobOffer } from '../entities/job-offer.entity';
 import { applyOfferConfirmation, ConfirmationDeadlinePassedException } from './apply-offer-confirmation';
 import { withdrawUnconfirmedOffer } from './withdraw-unconfirmed-offer';
 import { completeShiftIfSettled, lockShiftRow } from '../../scheduling/utils/complete-shift-if-settled';
-import { claimExpiredOffer } from './claim-expired-offer';
+import { claimExpiredOffer, OFFER_EXPIRED_MESSAGE } from './claim-expired-offer';
 import { resolveStaffShiftPresentation } from './staff-shift-presentation';
 import { assertPayRateSet } from '../../scheduling/utils/pay-rate-rules';
 import { schedulePointer } from '../../../engine/core-modules/due-work/schedule-due-work';
@@ -454,6 +455,10 @@ export class OfferService {
         exclusive.setUTCDate(exclusive.getUTCDate() + 1);
         conditions.push(`o.sent_at < ${nextParam(exclusive)}`);
       }
+      if (scope.kind === 'venue' && !dto.shiftDateFrom && !dto.shiftDateTo && !dto.sentAtFrom && !dto.sentAtTo) {
+        // M3: the seat's own start, the same basis as `shiftDateFrom`.
+        conditions.push(`${assignmentTimeSql().start} >= now() - make_interval(days => ${nextParam(VENUE_MANAGER_LIST_DAYS_BACK)})`);
+      }
 
       // sql-injection-reviewed: dynamic WHERE assembled only from literal fragments and $n / :named placeholders (values pushed to params); identifiers come from allow-lists. Reviewed 2026-11-04.
       const where = `WHERE ${conditions.join(' AND ')}`;
@@ -551,7 +556,8 @@ export class OfferService {
       // Validated before anything is read, so a malformed cursor is a 400 whoever calls (no staff profile included).
       const after = legacy ? null : decodeOptionalKeysetCursor(dto.cursor);
       const paging = legacy ? null : keysetSkipTake(dto);
-      const staffProfile = await manager.findOne(StaffProfile, { where: { userId: ctx.userId } });
+      // Step 9: only the id is used below — the full row was ~1.9 KB of columns read on every 30 s poll.
+      const staffProfile = await manager.findOne(StaffProfile, { where: { userId: ctx.userId }, select: { id: true } });
       if (!staffProfile) return legacy ? [] : { data: [], nextCursor: null };
 
       // Two steps, same rows and order as one joined query (Phase C1, measured with EXPLAIN ANALYZE on 200k offers /
@@ -597,10 +603,10 @@ export class OfferService {
       );
       const page = legacy ? { data: keys, nextCursor: null } : keysetPage(keys, take, (k) => ({ t: k.keyset_ts, i: k.id }));
       // Hydrate key by key: a fenced (OFFSET 0) LATERAL per id is one primary-key lookup each, whatever the planner
-      // estimates (with `o.id = ANY(<500 ids>)` it went back to starting from the venues). JIT off for this transaction
-      // only: the RLS sub-plans inflate the estimate past jit_above_cost, and compiling (~0.2 s measured) can never pay
-      // off for a few hundred primary-key lookups.
-      if (page.data.length) await manager.query(`SELECT set_config('jit', 'off', true)`);
+      // estimates (with `o.id = ANY(<500 ids>)` it went back to starting from the venues). JIT is off for this transaction
+      // already (every tenant transaction's binding statement sets it, JIT_OFF_SET_CONFIG; M6 removed the separate statement
+      // that was here): the RLS sub-plans inflate the estimate past jit_above_cost, and compiling (~0.2 s measured) can
+      // never pay off for a few hundred primary-key lookups.
       const rows: Array<Record<string, unknown>> = page.data.length
         ? await manager.query(
             // sql-injection-reviewed: interpolates a module-level SQL constant / constant fragment; every request value is a bound $n parameter.
@@ -1476,8 +1482,12 @@ export class OfferService {
     });
   }
 
-  /** Transactional individual booking cancellation. Caller owns and locks the shift. */
-  async cancelBookingWithManager(manager: EntityManager, ctx: AuthContext, shift: Shift, offerId: string, reason?: string): Promise<void> {
+  /**
+   * Transactional individual booking cancellation. Caller owns and locks the shift. Returns 'expired' (BUG-005) when the
+   * offer was still pending past its `expires_at`: the expiry was claimed in the caller's transaction instead of a
+   * withdrawal, and the caller must let that transaction COMMIT before it answers 409 (`OFFER_EXPIRED_MESSAGE`).
+   */
+  async cancelBookingWithManager(manager: EntityManager, ctx: AuthContext, shift: Shift, offerId: string, reason?: string): Promise<'cancelled' | 'expired'> {
     const offer = await manager.findOne(JobOffer, { where: { id: offerId }, lock: { mode: 'pessimistic_write' } });
     if (!offer) throw new NotFoundException('Offer not found.');
     this.assertOfferOwned(ctx, offer);
@@ -1491,6 +1501,8 @@ export class OfferService {
     }
     const staff = await manager.findOne(StaffProfile, { where: { id: offer.staffProfileId } });
     if (!staff || staff.createdBy !== ctx.userId || staff.workspaceId !== ctx.workspaceId) throw new NotFoundException('Staff not found.');
+    // BUG-005: a pending offer already past its expiry is expired, never withdrawn (shift and offer are locked above).
+    if (await this.expireIfPastExpiry(manager, ctx, offer, assignment.assignedBy ?? null, 'cancel')) return 'expired';
     const nextAssignment = offer.status === OfferStatus.PENDING ? ShiftAssignmentStatus.WITHDRAWN : ShiftAssignmentStatus.CANCELLED;
     assertTransition(SHIFT_ASSIGNMENT_TRANSITIONS, assignment.status, nextAssignment);
     if (offer.status === OfferStatus.PENDING) {
@@ -1523,10 +1535,60 @@ export class OfferService {
     await this.realtimeEventService.recordForRecipients(manager, {
       organisationId: ctx.organisationId!, eventKey: `${cancelledAs}:${offer.id}`, eventType: cancelledAs, entityType: 'offer', entityId: offer.id, payload: { shiftId: shift.id },
     }, (m) => offerAudience(m, offer.id));
+    return 'cancelled';
+  }
+
+  /**
+   * BUG-005 (#431 Q2, owner decision 2026-12-19). A still-`pending` offer whose `expires_at` has passed by database time
+   * is EXPIRED at action time — never recorded as declined, withdrawn or cancelled. Called inside the action's own
+   * transaction, after its ownership checks and its shift row lock, immediately before its own write. The transition is
+   * checked by `assertTransition` and claimed by the one canonical `claimExpiredOffer` (CAS `status = 'pending' AND
+   * expires_at <= now()`, unchanged): `now()` is the transaction's start, so "not expired here" holds for the action's own
+   * write in the same transaction, and the Worker's expiry waits on the shift lock taken first. True when this call claimed
+   * the expiry (audit `OFFER_EXPIRED`, sender notified, realtime `offer.expired`): the caller must then RETURN so the
+   * transaction commits, and answer 409 only afterwards — throwing inside would roll the expiry back.
+   */
+  private async expireIfPastExpiry(
+    manager: EntityManager,
+    ctx: AuthContext,
+    offer: JobOffer,
+    assignedBy: string | null,
+    attemptedAction: 'decline' | 'withdraw' | 'cancel',
+  ): Promise<boolean> {
+    if (offer.status !== OfferStatus.PENDING) return false;
+    assertTransition(OFFER_TRANSITIONS, offer.status, OfferStatus.EXPIRED);
+    const expired = await claimExpiredOffer(manager, offer.id);
+    if (!expired) return false;
+    await this.recordOfferExpiry(manager, ctx, expired, assignedBy, { attemptedAction });
+    return true;
+  }
+
+  /** The side effects of a lazy (action-time) expiry claim: one copy for accept, decline, withdraw and cancel. */
+  private async recordOfferExpiry(manager: EntityManager, ctx: AuthContext, offer: JobOffer, assignedBy: string | null, extraMetadata: Record<string, unknown> = {}): Promise<void> {
+    await this.auditService.record(manager, ctx, AuditAction.OFFER_EXPIRED, {
+      entityType: 'offer',
+      entityId: offer.id,
+      metadata: { offerBatchId: offer.offerBatchId, ...extraMetadata },
+    });
+    if (assignedBy) {
+      await this.notificationService.notify(manager, {
+        organisationId: ctx.organisationId!,
+        userId: assignedBy,
+        type: 'offer_expired',
+        title: 'Offer expired',
+        message: 'A shift offer expired before the staff member responded.',
+        relatedEntityType: 'offer',
+        relatedEntityId: offer.id,
+      });
+    }
+    // C1b realtime (same transaction as the expiry claim): offer.expired → staff, sender, shift owner, venue managers.
+    await this.realtimeEventService.recordForRecipients(manager, {
+      organisationId: ctx.organisationId!, eventKey: `offer.expired:${offer.id}`, eventType: RealtimeEventType.OFFER_EXPIRED, entityType: 'offer', entityId: offer.id,
+    }, (m) => offerAudience(m, offer.id));
   }
 
   async withdraw(ctx: AuthContext, offerId: string): Promise<JobOffer> {
-    return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
+    const result = await this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
       await this.permissions.assertPermissionTx(manager, ctx, PermissionFlag.OFFER_WITHDRAW);
       const offer = await manager.findOne(JobOffer, { where: { id: offerId } });
       if (!offer) throw new NotFoundException('Offer not found.');
@@ -1537,6 +1599,8 @@ export class OfferService {
       assertTransition(SHIFT_ASSIGNMENT_TRANSITIONS, assignment.status, ShiftAssignmentStatus.WITHDRAWN);
       // Shift row lock before the offer claim (shift → offer → assignment, as confirm and accept) — for the roll-up below.
       await lockShiftRow(manager, ctx.organisationId!, assignment.shiftId);
+      // BUG-005: past its expiry it is expired, not withdrawn — returned (committed) here, the 409 is thrown below.
+      if (await this.expireIfPastExpiry(manager, ctx, offer, assignment.assignedBy ?? null, 'withdraw')) return { expired: true as const };
 
       // WHERE status = :priorStatus (the status we just read and validated
       // via assertTransition) — a concurrent duplicate request (double-tap,
@@ -1564,8 +1628,10 @@ export class OfferService {
         organisationId: ctx.organisationId!, eventKey: `offer.withdrawn:${offer.id}`, eventType: RealtimeEventType.OFFER_WITHDRAWN, entityType: 'offer', entityId: offer.id, payload: { shiftId: assignment.shiftId },
       }, (m) => offerAudience(m, offer.id));
 
-      return manager.findOneByOrFail(JobOffer, { id: offer.id });
+      return { expired: false as const, offer: await manager.findOneByOrFail(JobOffer, { id: offer.id }) };
     });
+    if (result.expired) throw new ConflictException(OFFER_EXPIRED_MESSAGE);
+    return result.offer;
   }
 
   /**
@@ -1745,42 +1811,21 @@ export class OfferService {
     // actually commits.
     const expiredOffer = await this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
       const offer = await claimExpiredOffer(manager, offerId);
-      if (offer) {
-        await this.auditService.record(manager, ctx, AuditAction.OFFER_EXPIRED, {
-          entityType: 'offer',
-          entityId: offer.id,
-          metadata: { offerBatchId: offer.offerBatchId },
-        });
-        if (claim.assignmentAssignedBy) {
-          await this.notificationService.notify(manager, {
-            organisationId: ctx.organisationId!,
-            userId: claim.assignmentAssignedBy,
-            type: 'offer_expired',
-            title: 'Offer expired',
-            message: 'A shift offer expired before the staff member responded.',
-            relatedEntityType: 'offer',
-            relatedEntityId: offer.id,
-          });
-        }
-        // C1b realtime (same transaction as the expiry claim): offer.expired → staff, sender, shift owner, venue managers.
-        await this.realtimeEventService.recordForRecipients(manager, {
-          organisationId: ctx.organisationId!, eventKey: `offer.expired:${offer.id}`, eventType: RealtimeEventType.OFFER_EXPIRED, entityType: 'offer', entityId: offer.id,
-        }, (m) => offerAudience(m, offer.id));
-      }
+      if (offer) await this.recordOfferExpiry(manager, ctx, offer, claim.assignmentAssignedBy ?? null);
       return offer;
     });
     if (expiredOffer) {
-      throw new ConflictException('This offer has expired.');
+      throw new ConflictException(OFFER_EXPIRED_MESSAGE);
     }
     const current = await this.tenantContext.runInWorkspaceContext(ctx, (manager) => manager.findOneByOrFail(JobOffer, { id: offerId }));
     if (current.status === OfferStatus.EXPIRED) {
-      throw new ConflictException('This offer has expired.');
+      throw new ConflictException(OFFER_EXPIRED_MESSAGE);
     }
     throw new ConflictException('This offer was already responded to — please refresh and try again.');
   }
 
   async decline(ctx: AuthContext, offerId: string, dto: DeclineOfferDto): Promise<JobOffer> {
-    return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
+    const result = await this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
       await this.permissions.assertPermissionTx(manager, ctx, PermissionFlag.OFFER_RESPOND);
       const staffProfile = await manager.findOne(StaffProfile, { where: { userId: ctx.userId } });
       if (!staffProfile) throw new NotFoundException('Offer not found.');
@@ -1795,6 +1840,8 @@ export class OfferService {
       assertTransition(SHIFT_ASSIGNMENT_TRANSITIONS, assignment.status, ShiftAssignmentStatus.DECLINED);
       // Shift row lock before the offer claim (shift → offer → assignment, as confirm and accept) — for the roll-up below.
       await lockShiftRow(manager, ctx.organisationId!, assignment.shiftId);
+      // BUG-005: past its expiry it is expired, not declined — returned (committed) here, the 409 is thrown below.
+      if (await this.expireIfPastExpiry(manager, ctx, offer, assignment.assignedBy ?? null, 'decline')) return { expired: true as const };
 
       // WHERE status = :priorStatus — see staffAccept's identical guard.
       const t = businessTables(manager);
@@ -1830,8 +1877,10 @@ export class OfferService {
         organisationId: ctx.organisationId!, eventKey: `offer.declined:${offer.id}`, eventType: RealtimeEventType.OFFER_DECLINED, entityType: 'offer', entityId: offer.id, payload: { shiftId: assignment.shiftId },
       }, (m) => offerAudience(m, offer.id));
 
-      return manager.findOneByOrFail(JobOffer, { id: offer.id });
+      return { expired: false as const, offer: await manager.findOneByOrFail(JobOffer, { id: offer.id }) };
     });
+    if (result.expired) throw new ConflictException(OFFER_EXPIRED_MESSAGE);
+    return result.offer;
   }
 
   /**

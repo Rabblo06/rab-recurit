@@ -21,6 +21,7 @@ import { OutboxKind } from './dto/outbox-operations.dto';
 import { optionalReason, refuseInspection, requireReason } from './admin-actor';
 import { recordAdminPanelAudit } from './admin-panel-audit-actions';
 import { PlatformAdminService } from './platform-admin.service';
+import { maskRedisSecrets, queueRedisUrlOf } from '../../worker-shared/redis-connection-profiles';
 
 /**
  * One FAILED outbox/event row as an operator may see it: identifiers, type, counters, error CODE and timestamps.
@@ -233,7 +234,7 @@ export class OutboxOperationsService implements OnModuleDestroy {
     // recovery still sends it later; if both run, the processor's PROCESSING compare-and-set lets exactly one send.
     if (result === 'REPLAYED' && generation !== null) {
       await this.emailQueue.republish(emailId, organisationId, generation).catch((error: Error) => {
-        this.logger.warn(`email replay: immediate publish failed (the dispatcher recovers it): ${error.message}`);
+        this.logger.warn(`email replay: immediate publish failed (the dispatcher recovers it): ${maskRedisSecrets(error.message)}`);
       });
     }
     this.logger.log(`email replay ${result}: organisation=${organisationId} email=${emailId} actor=${actor.userId}`);
@@ -294,7 +295,7 @@ export class OutboxOperationsService implements OnModuleDestroy {
         queues.push({ name, counts });
       } catch (error) {
         queues.push({ name, counts: null, error: 'unavailable' });
-        this.logger.debug(`queue counts for ${name} failed: ${(error as Error).message}`);
+        this.logger.debug(`queue counts for ${name} failed: ${maskRedisSecrets((error as Error).message)}`);
       }
     }
     let heartbeatAgeSeconds: number | null = null;
@@ -319,7 +320,7 @@ export class OutboxOperationsService implements OnModuleDestroy {
   private queue(name: string): Queue {
     let queue = this.queues.get(name);
     if (!queue) {
-      this.queueConnection ??= new Redis(this.env.get('REDIS_URL'), { maxRetriesPerRequest: null, connectTimeout: 1_000, lazyConnect: true });
+      this.queueConnection ??= new Redis(queueRedisUrlOf(this.env), { maxRetriesPerRequest: null, connectTimeout: 1_000, lazyConnect: true, disableClientInfo: true });
       this.queueConnection.on('error', () => undefined);
       // ProducerRedisConnection: closing this queue while its lazy client is still connecting never leaks an unhandled 'error'.
       queue = new Queue(name, { connection: this.queueConnection }, ProducerRedisConnection);

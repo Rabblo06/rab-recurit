@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../core/models/offer.dart';
+import '../../core/polling/resume_gate.dart';
 import '../../core/theme/schedule_tokens.dart';
 import '../../core/theme/shift_visual_style.dart';
 import 'offers_provider.dart';
@@ -28,6 +29,10 @@ class _ShiftStatusControlState extends State<ShiftStatusControl>
     with WidgetsBindingObserver {
   Timer? _tick;
   DateTime? _requestedBoundary;
+
+  /// Audit F3: reload on resume only after real backgrounding, never after a
+  /// system dialog or the notification shade (`inactive` only).
+  final _resume = ResumeGate();
   @override
   void initState() {
     super.initState();
@@ -56,8 +61,13 @@ class _ShiftStatusControlState extends State<ShiftStatusControl>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     // Shares AppShell's resume reload when both fire for the same resume.
-    if (state == AppLifecycleState.resumed) {
-      context.read<OffersProvider>().load(silent: true, joinInFlight: true);
+    // Automatic, so marked background (owner I1).
+    if (_resume.shouldRefresh(state)) {
+      context.read<OffersProvider>().load(
+        silent: true,
+        joinInFlight: true,
+        background: resumeRefreshIsBackground,
+      );
     }
   }
 

@@ -86,11 +86,12 @@ void main() {
     }
   });
 
-  testWidgets('timer runs are background; resume/visible/manual are not', (
+  testWidgets('timer and resume runs are background; visible/manual are not', (
     tester,
   ) async {
     expect(PollTrigger.timer.isBackground, isTrue);
-    expect(PollTrigger.resume.isBackground, isFalse);
+    // Owner I1 (H18 a): returning from the background is automatic traffic.
+    expect(PollTrigger.resume.isBackground, isTrue);
     expect(PollTrigger.visible.isBackground, isFalse);
     expect(PollTrigger.manual.isBackground, isFalse);
   });

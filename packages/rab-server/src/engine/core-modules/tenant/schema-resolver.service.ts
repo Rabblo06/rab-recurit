@@ -53,7 +53,7 @@ export function assertHwsServingLevel(moduleVersion: number, cutoverActive: bool
   if (!Number.isInteger(moduleVersion) || moduleVersion < minimum) throw new WorkspaceRoutingError('upgrading');
 }
 
-interface RoutingRow {
+export interface RoutingRow {
   schema_name: string;
   status: string;
   schema_version: number;
@@ -61,6 +61,24 @@ interface RoutingRow {
   migration_error: string | null;
   cutover_state: string | null;
   cutover_active: boolean;
+}
+
+/**
+ * The registry read's select list (the RoutingRow columns). Exported so the binder's own registry read (M5, in
+ * tenant-context.service.ts, a reviewed search_path binder) returns exactly the row this service validates.
+ */
+// sql-injection-reviewed: CUTOVER_ROUTING_COLUMNS_SQL is a code constant (hws-cutover-routing.ts).
+export const ROUTING_COLUMNS_SQL = `r.schema_name, r.status, r.schema_version, r.module_version, r.migration_error,
+              ${CUTOVER_ROUTING_COLUMNS_SQL}`;
+
+/**
+ * M5: a binder's registry read that ALSO sets search_path (tenant-context.service.ts). `read` must return the
+ * ROUTING_COLUMNS_SQL row of `core.workspace_schema_registry` for that workspace id; resolve() sets `used` once it has
+ * run, and validates the row exactly as its own read (any refusal throws; the caller's transaction then rolls back).
+ */
+export interface RegistryReadWithSearchPath {
+  read: (manager: EntityManager, workspaceId: string) => Promise<RoutingRow[]>;
+  used: boolean;
 }
 
 @Injectable()
@@ -71,15 +89,24 @@ export class SchemaResolverService {
 
   constructor(private readonly workspaceMetadataCache: WorkspaceMetadataCacheService) {}
 
-  /** The registry row with its cutover columns, checked for presence, derived name, READY and schema version (both paths). */
-  private async readRoutingRow(manager: EntityManager, workspaceId: string, expected: string): Promise<RoutingRow> {
-    const rows: RoutingRow[] = await manager.query(
-      // sql-injection-reviewed: CUTOVER_ROUTING_COLUMNS_SQL is a code constant (hws-cutover-routing.ts); the only value is $1
-      `SELECT r.schema_name, r.status, r.schema_version, r.module_version, r.migration_error,
-              ${CUTOVER_ROUTING_COLUMNS_SQL}
+  /**
+   * The registry row with its cutover columns, checked for presence, derived name, READY and schema version (both paths).
+   * M5: with `folded` (a binder's read that also sets search_path), that read is used instead of this service's own; its
+   * row is checked exactly the same way below.
+   */
+  private async readRoutingRow(manager: EntityManager, workspaceId: string, expected: string, folded?: RegistryReadWithSearchPath): Promise<RoutingRow> {
+    let rows: RoutingRow[];
+    if (folded) {
+      rows = await folded.read(manager, workspaceId);
+      folded.used = true;
+    } else {
+      rows = await manager.query(
+        // sql-injection-reviewed: ROUTING_COLUMNS_SQL is a code constant (above); the only value is $1
+        `SELECT ${ROUTING_COLUMNS_SQL}
          FROM core.workspace_schema_registry r WHERE r.workspace_id = $1`,
-      [workspaceId],
-    );
+        [workspaceId],
+      );
+    }
     if (rows.length !== 1) throw new WorkspaceRoutingError('registry-missing');
     const row = rows[0]!;
     if (row.schema_name !== expected) throw new WorkspaceRoutingError('name-mismatch');
@@ -111,7 +138,13 @@ export class SchemaResolverService {
    * list). So a cached name is still compared with the name derived from the server-side workspace id, in memory (no
    * round trip): anything else is dropped from the cache and decided from Postgres again, which throws on any mismatch.
    */
-  async resolve(manager: EntityManager, workspaceId: string | null | undefined): Promise<string> {
+  async resolve(
+    manager: EntityManager,
+    workspaceId: string | null | undefined,
+    // M5: the binder's registry read that also sets search_path (TenantContextService only). Used whenever the registry is
+    // read; on a routing-cache hit it is not called and `used` stays false.
+    folded?: RegistryReadWithSearchPath,
+  ): Promise<string> {
     if (!workspaceId) throw new WorkspaceRoutingError('missing-context');
     const expected = workspaceSchemaName(workspaceId);
 
@@ -119,7 +152,7 @@ export class SchemaResolverService {
       // Part C3 (review H-1b, fail closed): a workspace whose cutover copy has STARTED but not verified is refused like a
       // blocked one, even if its block marker were lost; once the cutover is active (the one-way DB sentinel), so is one with
       // NO verified state (hws-cutover-routing.ts). An unreadable state makes this query fail: refused.
-      const row = await this.readRoutingRow(manager, workspaceId, expected);
+      const row = await this.readRoutingRow(manager, workspaceId, expected, folded);
       // Part D, owner decisions D2/D3: an upgrade step failed with a structure that does not match this code: the workspace is
       // blocked until the step succeeds (503 "being upgraded"; never cached). Raised only after the caller's organisation is
       // bound and the row is visible to it, so another tenant still gets 'registry-missing' (404).

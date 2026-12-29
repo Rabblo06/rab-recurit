@@ -6,4 +6,5 @@ import type Redis from 'ioredis';
  * not compile; `admin-health-indicators.integration.spec.ts` also checks every command that reaches Redis against the
  * server's own `COMMAND INFO` flags (no `write` flag allowed).
  */
-export type HealthRedisReader = Pick<Redis, 'info' | 'get' | 'hgetall' | 'llen' | 'zcard'>;
+/** Step 6: `lindex` + `hget` (both read-only) read the oldest waiting job's enqueue time for the Worker card. */
+export type HealthRedisReader = Pick<Redis, 'info' | 'get' | 'hgetall' | 'hget' | 'llen' | 'lindex' | 'zcard'>;

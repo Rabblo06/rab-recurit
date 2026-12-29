@@ -39,11 +39,12 @@ export const auditEventJobId = (auditLogId: string): string => `audit-event.${au
 /**
  * X1.1 owner decision 2026-11-12 (b): the pre-authentication FAILED LOGIN (no audit row, no organisation) also rides this
  * queue, as a SYSTEM-scoped job (registry `systemScopedJobs`). Its payload is small scalars only: the already-masked
- * address (`a***@domain` / `[not-an-email]`), the reason and provider codes and the time — never a password, a raw
- * address, an IP or a user id. jobId `audit-preauth.<random uuid>` (every failure is its own event).
+ * address (`a***@domain` / `[not-an-email]`), the reason and provider codes, the time and (owner decision 3a) the durable
+ * login_history row id — never a password, a raw address, an IP or a user id. jobId `audit-preauth.<login_history id>`, or
+ * `audit-preauth.<random uuid>` when no durable row was written (every failure is its own event).
  */
 export const AUDIT_PREAUTH_JOB_NAME = 'audit-preauth-login-failed';
-export const AUDIT_PREAUTH_PAYLOAD_KEYS = Object.freeze(['v', 'reason', 'provider', 'providerReason', 'email', 'at'] as const);
+export const AUDIT_PREAUTH_PAYLOAD_KEYS = Object.freeze(['v', 'reason', 'provider', 'providerReason', 'email', 'at', 'loginHistoryId'] as const);
 
 export interface AuditPreAuthJobData {
   v: 1;
@@ -54,6 +55,8 @@ export interface AuditPreAuthJobData {
   email: string;
   /** Epoch milliseconds of the failure. */
   at: number;
+  /** Owner decision 3a: the durable `core.login_history` row's id (a UUID), when one was written — the de-duplication key. */
+  loginHistoryId?: string;
 }
 
 export const auditPreAuthJobId = (id: string): string => `audit-preauth.${id}`;

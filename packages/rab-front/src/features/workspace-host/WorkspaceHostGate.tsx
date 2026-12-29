@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { api, broadcastLogout, observeIdentityErrors, withAuthLock } from '../../shared/api';
-import { markUnauthenticated } from '../../shared/lib/auth-session';
+import { api, observeIdentityErrors } from '../../shared/api';
+import { signOut as signOutAndReload } from '../../shared/lib/sign-out';
 import { DEFAULT_WORKSPACE_HOST, isSafeWorkspaceUrl, WorkspaceHostContext, type WorkspaceHostState } from '../../shared/lib/workspace-host';
 import { installHostMismatchWatcher, notifyIfHostMismatch, onHostMismatch } from './host-mismatch';
 import { WorkspaceNotFoundScreen, WrongHostScreen } from './WorkspaceHostScreens';
@@ -80,16 +80,14 @@ export default function WorkspaceHostGate({ children, location = browserLocation
   }, [renamedTarget, location]);
 
   async function signOut(): Promise<void> {
-    try {
-      await withAuthLock(() => api.post('/auth/logout'));
-    } catch {
-      // Best-effort, like every other sign-out path: local state is cleared either way.
-    }
-    markUnauthenticated();
-    broadcastLogout();
-    qc.clear();
-    setMismatch(null);
-    location.replace('/login');
+    // WB2: the shared sign-out (best-effort revoke, sessionStorage cleared), then this gate's own full page load.
+    await signOutAndReload({
+      queryClient: qc,
+      navigate: (url) => {
+        setMismatch(null);
+        location.replace(url);
+      },
+    });
   }
 
   if (isLoading) return null;

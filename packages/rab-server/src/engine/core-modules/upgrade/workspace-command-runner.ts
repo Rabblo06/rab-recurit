@@ -23,7 +23,7 @@
  *
  * Runs only on the LOCKED migration session (the migrate-on-start child, `upgrade --force`), never from a request path.
  */
-import type { WorkspaceStructureDeclaration, WorkspaceUpgradeCommand } from './upgrade-commands/workspace-upgrade-command';
+import type { WorkspaceConcurrentIndex, WorkspaceStructureDeclaration, WorkspaceUpgradeCommand } from './upgrade-commands/workspace-upgrade-command';
 import {
   adoptWorkspaceInitial,
   getWorkspaceCursors,
@@ -114,6 +114,72 @@ export function metadataWriteProblems(
 
 const FINGERPRINT_V1_SQL ='SELECT core.workspace_schema_fingerprint($1) AS f';
 const FINGERPRINT_V2_SQL = 'SELECT core.workspace_schema_fingerprint_v2($1) AS f';
+
+/** Whether the session may act as the migration role: it is crewflow / rab_secure_owner / a superuser, or can SET ROLE crewflow. */
+const MIGRATION_ROLE_SQL = `SELECT (current_user IN ('crewflow'::name, 'rab_secure_owner'::name)
+               OR coalesce((SELECT x.rolsuper FROM pg_catalog.pg_roles x WHERE x.rolname = current_user), false)) AS allowed,
+              EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'crewflow') AND pg_catalog.pg_has_role(current_user, 'crewflow', 'SET') AS can_set`;
+
+/**
+ * SW-4/5/6: true only when this statement is its own transaction (outside a transaction block PostgreSQL starts the transaction
+ * at the statement's start, so now() = statement_timestamp(); inside a block now() is the BEGIN time, an earlier statement).
+ */
+export const OUTSIDE_TRANSACTION_SQL = 'SELECT pg_catalog.now() = pg_catalog.statement_timestamp() AS outside';
+
+/** The core CONCURRENTLY index migrations' lock_timeout (LoadTestListIndexes1786724310000), for the per-workspace builds. */
+export const CONCURRENT_INDEX_LOCK_TIMEOUT_MS = 60_000;
+
+/**
+ * SW-4/5/6: one concurrent index of a workspace ($1 schema, $2 index name, $3 its table). One row always; `present` false = no
+ * relation of that name in the schema. `is_index_on_table`: it is an index on $3 of the same schema. Read with search_path
+ * pg_catalog, so pg_get_indexdef qualifies the table with its schema.
+ */
+export const CONCURRENT_INDEX_STATE_SQL = `SELECT c.oid IS NOT NULL AS present,
+       coalesce(c.relkind = 'i' AND t.relname = $3 AND t.relnamespace = c.relnamespace, false) AS is_index_on_table,
+       coalesce(i.indisvalid, false) AS valid, coalesce(i.indisready, false) AS ready,
+       pg_catalog.pg_get_indexdef(i.indexrelid) AS def, pg_catalog.pg_get_userbyid(c.relowner) AS owner
+  FROM (SELECT 1) one
+  LEFT JOIN pg_catalog.pg_class c ON c.relname = $2 AND c.relnamespace = (SELECT n.oid FROM pg_catalog.pg_namespace n WHERE n.nspname = $1)
+  LEFT JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid
+  LEFT JOIN pg_catalog.pg_class t ON t.oid = i.indrelid`;
+
+interface ConcurrentIndexState {
+  present: boolean;
+  is_index_on_table: boolean;
+  valid: boolean;
+  ready: boolean;
+  def: string | null;
+  owner: string | null;
+}
+
+const IDENT_RE = /^[a-z][a-z0-9_]{0,62}$/;
+
+/**
+ * Pure (SW-4/5/6): a concurrent index's definition rendered for one workspace schema, after validating it: plain identifiers,
+ * `{schema}` exactly once as `ON {schema}.<table> USING `, no statement separator or comment, never UNIQUE, and no other
+ * workspace schema named. Throws WorkspaceStepRefused('CONCURRENT_INDEX_DECLARATION') otherwise.
+ */
+export function concurrentIndexDefinition(index: WorkspaceConcurrentIndex, schemaName: string): string {
+  const bad = (why: string) => new WorkspaceStepRefused('CONCURRENT_INDEX_DECLARATION', `index ${JSON.stringify(index.name)}: ${why}`);
+  if (!/^workspace_[0-9a-f]{32}$/.test(schemaName)) throw bad('the schema is not a workspace schema');
+  if (!IDENT_RE.test(index.name) || !IDENT_RE.test(index.table)) throw bad('the index and table must be plain lower-case identifiers');
+  const d = index.definition;
+  if (d.split('{schema}').length !== 2 || !d.startsWith(`ON {schema}.${index.table} USING `)) throw bad('the definition must start "ON {schema}.<table> USING " and name {schema} once');
+  if (/[;\\$]|--|\/\*|\bunique\b|\bconcurrently\b/i.test(d)) throw bad('the definition may not contain ; $ \\ comments, UNIQUE or CONCURRENTLY');
+  const rendered = d.replace('{schema}', schemaName);
+  assertOnlyTargetSchema(rendered, schemaName);
+  return rendered;
+}
+
+/** Runs one CONCURRENTLY statement; PostgreSQL's own refusal inside a transaction block (25001) becomes a step refusal. */
+async function runConcurrently(q: Query, sql: string, name: string): Promise<void> {
+  try {
+    await q(sql);
+  } catch (error) {
+    if ((error as { code?: unknown })?.code === '25001') throw new WorkspaceStepRefused('CONCURRENT_INDEX_IN_TRANSACTION', `${name}: CONCURRENTLY refused inside a transaction`);
+    throw error;
+  }
+}
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const WORKSPACE_SCHEMA_RE = /workspace_[0-9a-f]{32}/gi;
@@ -462,6 +528,8 @@ export class WorkspaceCommandRunner {
       const command = step.command!;
       let stepError: unknown = null;
       try {
+        // SW-4/5/6: a structural command's CONCURRENT indexes first, outside any transaction (refused inside one).
+        if (command.concurrentIndexes?.length) await this.buildConcurrentIndexes(session, ws, step.name, command);
         await this.runStep(session, ws, step.name, command, levels);
       } catch (error) {
         stepError = error;
@@ -642,6 +710,94 @@ export class WorkspaceCommandRunner {
   }
 
   /**
+   * Backend speed sweep SW-4/5/6 (owner-approved 2026-12-18): build a structural command's `concurrentIndexes` on this existing
+   * workspace with CREATE INDEX CONCURRENTLY, so writes to its tables go on during the build. Rules (owner): built per workspace
+   * schema, refused inside a transaction, re-runnable, owned by the table owner `crewflow` (the role every workspace table and
+   * index belongs to), never by the runtime login.
+   *   - only for a structural command, and only while the workspace is exactly one level below it (re-checked under the
+   *     per-schema lock); at the level or above there is nothing to build, below it the step itself refuses (LEVEL_MISMATCH);
+   *   - every name and definition is validated and must name only this workspace's schema, before anything runs;
+   *   - outside a transaction: `now() = statement_timestamp()` holds only for a statement that is its own transaction, and
+   *     PostgreSQL itself refuses CONCURRENTLY inside one (25001); either refuses the step, nothing built;
+   *   - the session acts as crewflow (SET ROLE at session level, as enterWorkspace does per transaction), with search_path
+   *     pg_catalog and a 60 s lock_timeout (the core CONCURRENTLY migrations' value); all three are put back afterwards, and
+   *     assertSessionClean checks the session after the step as for every step;
+   *   - per index: an INVALID leftover of a failed build is dropped CONCURRENTLY and built again; a VALID one is kept; the
+   *     result must be VALID, READY, exactly the declared definition and owned by crewflow, else the step is refused.
+   * A failure here is a failed structural step (recorded, the workspace blocked, retried on the next start), never a partial
+   * success: the step's transaction does not run.
+   */
+  private async buildConcurrentIndexes(session: UpgradeSession, ws: ReadyWorkspace, name: string, command: WorkspaceUpgradeCommand): Promise<void> {
+    const q = session.query;
+    const { log } = this.options;
+    const indexes = command.concurrentIndexes ?? [];
+    if (!command.structure) throw new WorkspaceStepRefused('CONCURRENT_INDEX_IN_DATA_STEP', `${name} declares concurrent indexes but no structure level`);
+    const planned = indexes.map((index) => ({ index, rendered: concurrentIndexDefinition(index, ws.schemaName) }));
+    if (ws.moduleVersion !== command.structure.level - 1) return;
+    const [outside] = (await q(OUTSIDE_TRANSACTION_SQL)) as Array<{ outside: boolean }>;
+    // sql-injection-reviewed: not SQL: an error message; name is the code step name, never executed
+    if (outside?.outside !== true) throw new WorkspaceStepRefused('CONCURRENT_INDEX_IN_TRANSACTION', `${name}: the session is inside a transaction; CREATE INDEX CONCURRENTLY cannot run there`);
+    // The registry row, read under the per-schema lock (released at COMMIT; the builds are serialised by the single locked
+    // migration session): still READY under the derived name and still one level below.
+    let level: number;
+    await q('BEGIN');
+    try {
+      await this.enterWorkspace(q, ws);
+      level = await this.lockRegistry(q, ws);
+      await q('COMMIT');
+    } catch (error) {
+      await q('ROLLBACK').catch(() => undefined);
+      throw error;
+    }
+    if (level !== command.structure.level - 1) return;
+
+    const [role] = (await q(MIGRATION_ROLE_SQL)) as Array<{ allowed: boolean; can_set: boolean }>;
+    if (!role?.allowed && !role?.can_set) throw new WorkspaceStepRefused('NO_MIGRATION_ROLE', 'this session is neither crewflow nor able to SET ROLE crewflow');
+    const [saved] = (await q(`SELECT pg_catalog.current_setting('search_path') AS search_path, pg_catalog.current_setting('lock_timeout') AS lock_timeout`)) as Array<{
+      search_path: string;
+      lock_timeout: string;
+    }>;
+    try {
+      await q(`SELECT pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', false), pg_catalog.set_config('lock_timeout', $1, false)`, [`${CONCURRENT_INDEX_LOCK_TIMEOUT_MS}ms`]);
+      if (!role.allowed) await q(`SELECT pg_catalog.set_config('role', 'crewflow', false)`);
+      for (const { index, rendered } of planned) {
+        // sql-injection-reviewed: not executed: the expected pg_get_indexdef text, compared as a string; index.name was validated by concurrentIndexDefinition above
+        const expected = `CREATE INDEX ${index.name} ${rendered}`;
+        const read = async () => ((await q(CONCURRENT_INDEX_STATE_SQL, [ws.schemaName, index.name, index.table])) as ConcurrentIndexState[])[0]!;
+        let state = await read();
+        if (state.present && !state.is_index_on_table) {
+          throw new WorkspaceStepRefused('CONCURRENT_INDEX_NAME_TAKEN', `${name}: ${ws.schemaName}.${index.name} exists and is not an index on ${index.table}`);
+        }
+        if (state.present && !(state.valid && state.ready)) {
+          // sql-injection-reviewed: the schema is the validated derived name; the index name is checked by concurrentIndexDefinition.
+          await runConcurrently(q, `DROP INDEX CONCURRENTLY IF EXISTS ${ws.schemaName}.${index.name}`, name);
+          log(`workspace ${ws.workspaceId}: ${name}: dropped the INVALID leftover ${index.name} of a failed build`);
+          state = await read();
+        }
+        if (!state.present) {
+          // sql-injection-reviewed: the frozen, owner-reviewed definition rendered for the validated schema (concurrentIndexDefinition).
+          await runConcurrently(q, `CREATE INDEX CONCURRENTLY IF NOT EXISTS ${index.name} ${rendered}`, name);
+          log(`workspace ${ws.workspaceId}: ${name}: built ${index.name} CONCURRENTLY`);
+          state = await read();
+        }
+        if (!state.present || !state.valid || !state.ready) throw new WorkspaceStepRefused('CONCURRENT_INDEX_INVALID', `${name}: ${index.name} is not VALID after its build`);
+        if (state.def !== expected) throw new WorkspaceStepRefused('CONCURRENT_INDEX_DEFINITION', `${name}: ${index.name} exists with another definition; refusing (nothing dropped)`);
+        if (state.owner !== 'crewflow') throw new WorkspaceStepRefused('CONCURRENT_INDEX_OWNER', `${name}: ${index.name} is owned by ${state.owner}, not crewflow`);
+      }
+    } finally {
+      // Review L1: a session that cannot be put back (role, search_path, lock_timeout) stops the run (fail closed); the
+      // session-clean check does not read lock_timeout, so this is where a leaked 60 s value would otherwise go unseen.
+      const restored = await q(`SELECT pg_catalog.set_config('role', 'none', false)`)
+        .then(() => q(`SELECT pg_catalog.set_config('search_path', $1, false), pg_catalog.set_config('lock_timeout', $2, false)`, [saved!.search_path, saved!.lock_timeout]))
+        .then(
+          () => true,
+          () => false,
+        );
+      if (!restored) throw new WorkspaceRunFault(`${name}: the migration session could not be restored after the concurrent index builds. Refusing to continue.`);
+    }
+  }
+
+  /**
    * L2: after COMMIT / ROLLBACK nothing may remain at session level. Returns null when clean; otherwise resets the session
    * (role none, every rab.* empty) and returns what was found. Throws a run-level fault when it cannot be made clean.
    */
@@ -727,11 +883,7 @@ export class WorkspaceCommandRunner {
    * transaction. L2: a session that is neither allowed nor able to SET ROLE crewflow is refused (never fail-open).
    */
   private async enterWorkspace(q: Query, ws: ReadyWorkspace): Promise<void> {
-    const [r] = (await q(
-      `SELECT (current_user IN ('crewflow'::name, 'rab_secure_owner'::name)
-               OR coalesce((SELECT x.rolsuper FROM pg_catalog.pg_roles x WHERE x.rolname = current_user), false)) AS allowed,
-              EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'crewflow') AND pg_catalog.pg_has_role(current_user, 'crewflow', 'SET') AS can_set`,
-    )) as Array<{ allowed: boolean; can_set: boolean }>;
+    const [r] = (await q(MIGRATION_ROLE_SQL)) as Array<{ allowed: boolean; can_set: boolean }>;
     if (!r?.allowed) {
       if (!r?.can_set) throw new WorkspaceStepRefused('NO_MIGRATION_ROLE', 'this session is neither crewflow nor able to SET ROLE crewflow');
       await q(`SELECT pg_catalog.set_config('role', 'crewflow', true)`);

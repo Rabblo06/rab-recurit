@@ -43,8 +43,9 @@
 #   5. execs main.js ONLY after exit 0 or a verified 70 (main.js runs its own boot gates as well; a 70 leaves no migration
 #      pending, so its gate 7 passes unchanged). A fresh-install failure never serves: the child never reports 70 for one,
 #      and the relay below vetoes a 70 result that names one, names a failed migration, or names no failed command.
-# Every failure other than a configuration refusal waits CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS (default 15, 0-300) before
-# exiting, so a restart policy cannot turn a broken release into a tight restart storm against the database.
+# Every failure other than a configuration refusal waits before exiting, growing from CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS
+# (default 15, 0-300; 0 = no wait) with each consecutive refusal (perf step 7, fail_after_delay below), so a restart policy
+# cannot turn a broken release into a tight restart storm against the database.
 # The Worker never runs this, and never migrates: its entrypoint is worker-start.sh (the same refusals, never the admin).
 set -eu
 
@@ -177,11 +178,19 @@ case "${CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS:-15}" in
 esac
 FAILURE_DELAY="${CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS:-15}"
 if [ "$FAILURE_DELAY" -gt 300 ]; then refuse 'CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS must be a whole number of seconds from 0 to 300 (unset = 15).'; fi
+# Perf step 7: the wait GROWS with consecutive refusals (FAILURE_DELAY x 2^(n-1): 15 s, 30 s, 60 s ... at most 30 min; 5 min
+# when Redis cannot count), counted in Redis across restarts by boot-refusal-wait.js (no database connection) and reset by
+# main.js once it listens, so a restart policy (or a platform that ignores restart delays) cannot turn a refusal into a
+# restart storm against the database. The fixed FAILURE_DELAY is the fallback when that helper is missing or fails.
 fail_after_delay() {
   echo "api-prestart: REFUSED - $2 (exit $1)" >&2
   if [ "$FAILURE_DELAY" -gt 0 ]; then
-    echo "api-prestart: waiting ${FAILURE_DELAY}s before exiting (bounded backoff; CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS)" >&2
-    run_step sleep "$FAILURE_DELAY" || true
+    if [ -f "$SCRIPTS/boot-refusal-wait.js" ] && run_step node "$SCRIPTS/boot-refusal-wait.js"; then
+      :
+    else
+      echo "api-prestart: waiting ${FAILURE_DELAY}s before exiting (bounded backoff; CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS)" >&2
+      run_step sleep "$FAILURE_DELAY" || true
+    fi
   fi
   exit "$1"
 }
@@ -228,10 +237,18 @@ for name in HWS_RUNTIME_ENABLED; do
   eval "value=\${$name:-}"
   if [ -n "$value" ]; then refuse "$name must never be set on the api service: it is the retired HWS runtime switch (one schema per workspace is the only mode; any value, true included, is refused). Remove it."; fi
 done
-# Part C4: the retired Worker provisioning sweep interval. Workspace schemas are built only on the server; any value is refused.
-for name in WORKSPACE_PROVISIONER_INTERVAL_SECONDS; do
-  eval "value=\${$name:-}"
-  if [ -n "$value" ]; then refuse "$name must never be set on the api service: it is the retired Worker provisioning sweep interval (workspace schemas are built only on the server). Remove it."; fi
+# One-URL plan §3.4 (Stream 2): the retired provisioner switches and timings (WORKSPACE_PROVISIONER_INTERVAL_SECONDS,
+# CREWFLOW_PROVISIONER_* except the credential CREWFLOW_PROVISIONER_DATABASE_URL, which the first loop still refuses) are
+# no longer refused here. main.js ignores them and logs one warning (never-in-runtime-env.ts retiredRuntimeEnvWarning).
+# Security review of PR #484 (LOW): a CREWFLOW_PROVISIONER_* name shaped like a credential is still refused (the same pattern
+# as never-in-runtime-env.ts RETIRED_CREDENTIAL_SHAPED_NAME; names only, never a value).
+for retired in $(env | sed -n 's/^\(CREWFLOW_PROVISIONER_[A-Za-z0-9_]*\)=.*/\1/p' | sort -u); do
+  case "$(printf '%s' "$retired" | tr '[:lower:]' '[:upper:]')" in
+    *PASS*|*SECRET*|*TOKEN*|*KEY*|*URL*|*URI*|*DSN*|*CRED*|*CERT*)
+      eval "value=\${$retired:-}"
+      if [ -n "$value" ]; then refuse "$retired must never be set on the api service: a retired workspace-provisioner variable whose name marks it as a credential. Nothing reads it. Remove it. Value not shown."; fi
+      ;;
+  esac
 done
 # Owner-login architecture: ONE database URL (PG_DATABASE_URL). Legacy and second database URLs and role passwords never
 # belong here. (The removed CREWFLOW_DB_MODE is refused above by the runtime-db-config copy, with its own message.)
@@ -261,12 +278,6 @@ done
 # only; the value is never printed.
 for forbidden in $(crewflow_db_url_names); do
   refuse "$forbidden holds a PostgreSQL URL or a libpq password DSN: no database credential ever reaches the api service (the api service holds exactly one, PG_DATABASE_URL, the crewflow_owner URL; an admin URL belongs to db-setup's PG_ADMIN_URL only). Value not shown."
-done
-# Name prefixes — a literal copy of forbiddenRuntimeEnvPrefixes('api'): the separate provisioner's settings never belong here.
-for prefix in CREWFLOW_PROVISIONER_; do
-  for forbidden in $(env | sed -n "s/^\(${prefix}[A-Za-z0-9_]*\)=..*/\1/p" | sort); do
-    refuse "$forbidden must never be set on the api service: workspace provisioning runs inside the Worker on the one owner login."
-  done
 done
 
 # Docker hardening H6: the container isolation this process actually received, compared with what

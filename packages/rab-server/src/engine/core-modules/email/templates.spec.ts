@@ -1,9 +1,11 @@
 import {
+  renderAccountActivationEmail,
   renderAccountInviteEmail,
   renderAccountSuspendedEmail,
   renderBulkNotificationEmail,
   renderPasswordResetEmail,
   renderPasswordUpdatedEmail,
+  renderMfaSecurityNoticeEmail,
   renderWelcomeEmail,
 } from './templates';
 
@@ -84,6 +86,50 @@ describe('production email rendering', () => {
     expect(() => renderAccountSuspendedEmail({ firstName: 'A', organisationName: 'B' })).not.toThrow();
   });
 
+  // The plain-text part, byte for byte. Captured with domutils 3.2.2 (html-to-text 9.0.5 → htmlparser2 8.0.2) before the
+  // GHSA-42h4-gpjh-8xhf / GHSA-67qx-9g9r-35qr upgrade to domutils 4.1.2, so a dependency change that alters what
+  // recipients read fails here. The organisation name and query string carry characters that are entity-encoded in HTML.
+  describe('plain-text part (exact output)', () => {
+    it('account invite', () => {
+      const { text } = renderAccountInviteEmail({
+        firstName: 'Test',
+        organisationName: 'Acme & Sons <Ltd>',
+        setupUrl: 'https://example.test/setup/abc123',
+      });
+      expect(text).toBe(
+        'R\n\n\nHELLO TEST\n\nYour account has been created for Acme & Sons <Ltd> on rab.\n\n' +
+          "For security, you'll need to set your own password before you can sign in.\n\n" +
+          'Set your password https://example.test/setup/abc123\n\n' +
+          'This link expires in 48 hours and can only be used once. If you did not expect this account, please contact your administrator — do not share this link with anyone.\n\n' +
+          "This is an automated message — please don't reply to this email.",
+      );
+    });
+
+    it('account activation', () => {
+      const { text } = renderAccountActivationEmail({
+        recipientEmail: 'person@example.test',
+        activationUrl: 'https://example.test/activate/abc?x=1&y=2',
+      });
+      expect(text).toBe(
+        'R\n\n\nWELCOME TO RAB\n\nAn account has been created for person@example.test. Activate it to set your own password and get started.\n\n' +
+          'Activate account https://example.test/activate/abc?x=1&y=2\n\n' +
+          "This link expires in 24 hours and can only be used once. If you weren't expecting this, you can safely ignore this email.\n\n" +
+          "This is an automated message — please don't reply to this email.",
+      );
+    });
+
+    it('password reset (self-requested)', () => {
+      const { text } = renderPasswordResetEmail({ firstName: 'Test', resetUrl: 'https://example.test/reset/xyz', selfRequested: true });
+      expect(text).toBe(
+        'R\n\n\nHELLO TEST\n\nWe received a request to reset your rab password.\n\n' +
+          "Click below to set a new password. You'll need to sign in with it afterward.\n\n" +
+          'Reset your password https://example.test/reset/xyz\n\n' +
+          'This link expires soon and can only be used once. If you did not request this, you can safely ignore this email — your password will not change.\n\n' +
+          "This is an automated message — please don't reply to this email.",
+      );
+    });
+  });
+
   // SF-1: a manager-written bulk-email message is plain text. None of it may reach the HTML part as markup.
   describe('renderBulkNotificationEmail (SF-1)', () => {
     const hostile = [
@@ -114,6 +160,27 @@ describe('production email rendering', () => {
       const result = renderBulkNotificationEmail({ subject: 'Rota <update>', message: hostile });
       expect(result.text).toBe(hostile);
       expect(result.subject).toBe('Rota <update>');
+    });
+  });
+
+  // Admin sign-in like Twenty, PR 4: the notice a member gets when an issued one-time recovery code signed them in.
+  describe('issued recovery code used notice', () => {
+    it('says what happened and what to do, and carries no code, no issuer and no link', () => {
+      const result = renderMfaSecurityNoticeEmail({ firstName: 'Test', kind: 'issued_recovery_code_used' });
+      expect(result.subject).toBe('A one-time recovery code was used to sign in to your Crewflow account');
+      expect(result.text).toContain('Hello Test,');
+      expect(result.text).toContain('A one-time recovery code from your administrator was used to sign in.');
+      expect(result.text).toContain('Two-factor authentication was turned off and your other devices were signed out.');
+      expect(result.text).toContain('Set it up again in Settings → Security.');
+      expect(result.text).toContain("If this wasn't you, contact your administrator.");
+      for (const body of [result.subject, result.html, result.text]) {
+        // No recovery code (XXXX-XXXX-XXXX-XXXX in any case), no 6-digit code, no link, no issuer name or address.
+        expect(body).not.toMatch(/[0-9A-Z]{4}-[0-9A-Z]{4}-[0-9A-Z]{4}-[0-9A-Z]{4}/i);
+        expect(body).not.toMatch(/\b\d{6}\b/);
+        expect(body).not.toMatch(/https?:\/\/|<a\s/i);
+        expect(body).not.toMatch(/@/);
+        expect(body).not.toMatch(/issued by|platform administrator|\bCEO\b/i);
+      }
     });
   });
 });

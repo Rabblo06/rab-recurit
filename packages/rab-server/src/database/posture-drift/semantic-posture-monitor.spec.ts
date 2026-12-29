@@ -8,6 +8,7 @@ import type { SecurityAuditSink } from '../../engine/core-modules/audit-sink/sec
 import { ownerLoginPostureAnswer } from '../../__tests__/helpers/owner-login-posture-fake';
 import { OWNER_LOGIN_CREATEROLE_MARK_SQL } from '../boot-checks/owner-login-posture';
 import {
+  nextAlignedCheckAt,
   postureMonitorIntervalMsFromEnv,
   SEMANTIC_MONITOR_DEFAULT_INTERVAL_MS,
   SEMANTIC_MONITOR_MAX_INTERVAL_MS,
@@ -166,38 +167,125 @@ describe('running check interval (idle-quiet): default 30 min, an explicit 1-60 
     expect(semanticMonitorIntervalMs(24 * 60 * 60_000)).toBe(60 * 60_000);
   });
 
-  it('start() schedules exactly one timer at the bounded interval, unref-ed', async () => {
+  it('start() schedules exactly one timer, for the next multiple of the bounded interval on the epoch, unref-ed', async () => {
     const db = fakeDb({ roles: [ownerLine(false)] });
     const baseline = await readSemanticPosture(db.query);
     const unref = jest.fn();
-    const spy = jest.spyOn(global, 'setInterval').mockImplementation((() => ({ unref })) as never);
-    jest.spyOn(global, 'clearInterval').mockImplementation(() => undefined);
-    for (const [asked, used] of [[30_000, 60_000], [undefined, 30 * 60_000], [45 * 60_000, 45 * 60_000], [2 * 60 * 60_000, 60 * 60_000]] as const) {
+    const spy = jest.spyOn(global, 'setTimeout').mockImplementation((() => ({ unref })) as never);
+    jest.spyOn(global, 'clearTimeout').mockImplementation(() => undefined);
+    const now = Date.UTC(2026, 11, 18, 10, 7, 13, 250); // 10:07:13.250 UTC
+    for (const [asked, used, slot] of [
+      [30_000, 60_000, Date.UTC(2026, 11, 18, 10, 8)],
+      [undefined, 30 * 60_000, Date.UTC(2026, 11, 18, 10, 30)],
+      [45 * 60_000, 45 * 60_000, Date.UTC(2026, 11, 18, 10, 30)], // 45-minute slots on the epoch: ..., 09:45, 10:30
+      [2 * 60 * 60_000, 60 * 60_000, Date.UTC(2026, 11, 18, 11, 0)],
+    ] as const) {
       spy.mockClear();
-      const monitor = new SemanticPostureMonitor({ session: async () => ({ query: db.query, release: async () => undefined }), baseline, processLabel: 'api process', intervalMs: asked });
+      const monitor = new SemanticPostureMonitor({ session: async () => ({ query: db.query, release: async () => undefined }), baseline, processLabel: 'api process', intervalMs: asked, now: () => now });
       monitor.start();
       monitor.start(); // idempotent
       expect(spy).toHaveBeenCalledTimes(1);
-      expect(spy.mock.calls[0]![1]).toBe(used);
+      const delay = spy.mock.calls[0]![1] as number;
+      expect(now + delay).toBe(slot);
+      expect((now + delay) % used).toBe(0);
+      expect(delay).toBeGreaterThan(0);
+      expect(delay).toBeLessThanOrEqual(used); // never later than the old relative timer
       monitor.stop();
     }
     expect(unref).toHaveBeenCalled();
   });
 
+  it('nextAlignedCheckAt: the first multiple strictly after; exactly on a slot -> the following one; refuses a bad interval', () => {
+    const m30 = 30 * 60_000;
+    expect(nextAlignedCheckAt(Date.UTC(2026, 11, 18, 10, 29, 59, 999), m30)).toBe(Date.UTC(2026, 11, 18, 10, 30));
+    expect(nextAlignedCheckAt(Date.UTC(2026, 11, 18, 10, 30), m30)).toBe(Date.UTC(2026, 11, 18, 11, 0));
+    expect(nextAlignedCheckAt(Date.UTC(2026, 11, 18, 10, 30, 0, 1), m30)).toBe(Date.UTC(2026, 11, 18, 11, 0));
+    for (const bad of [0, -1, 1.5, Number.NaN]) expect(() => nextAlignedCheckAt(0, bad)).toThrow();
+  });
+
+  it('the aligned timer re-arms for the following slot after each check, one check per slot, and stop() ends it', async () => {
+    jest.useFakeTimers();
+    try {
+      const start = Date.UTC(2026, 11, 18, 10, 7, 13);
+      jest.setSystemTime(start);
+      const db = fakeDb({ roles: [ownerLine(false)] });
+      const baseline = await readSemanticPosture(db.query);
+      let sessions = 0;
+      const monitor = new SemanticPostureMonitor({
+        session: async () => {
+          sessions += 1;
+          return { query: db.query, release: async () => undefined };
+        },
+        baseline,
+        processLabel: 'worker process',
+        intervalMs: 30 * 60_000,
+        log: () => undefined,
+      });
+      monitor.start();
+      await jest.advanceTimersByTimeAsync(Date.UTC(2026, 11, 18, 10, 30) - start - 1);
+      expect(sessions).toBe(0); // nothing before the 10:30 slot
+      await jest.advanceTimersByTimeAsync(1);
+      expect(sessions).toBe(1); // 10:30
+      await jest.advanceTimersByTimeAsync(30 * 60_000);
+      expect(sessions).toBe(2); // 11:00
+      await jest.advanceTimersByTimeAsync(60 * 60_000);
+      expect(sessions).toBe(4); // 11:30, 12:00
+      monitor.stop();
+      await jest.advanceTimersByTimeAsync(2 * 60 * 60_000);
+      expect(sessions).toBe(4);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('review L2: a wall clock that steps BACK by 2 h never delays the next check by more than one interval', async () => {
+    jest.useFakeTimers();
+    try {
+      const start = Date.UTC(2026, 11, 18, 10, 7, 13);
+      jest.setSystemTime(start);
+      const db = fakeDb({ roles: [ownerLine(false)] });
+      const baseline = await readSemanticPosture(db.query);
+      let sessions = 0;
+      const monitor = new SemanticPostureMonitor({
+        session: async () => {
+          sessions += 1;
+          return { query: db.query, release: async () => undefined };
+        },
+        baseline,
+        processLabel: 'api process',
+        intervalMs: 30 * 60_000,
+        log: () => undefined,
+      });
+      monitor.start();
+      await jest.advanceTimersByTimeAsync(Date.UTC(2026, 11, 18, 10, 30) - start);
+      expect(sessions).toBe(1); // 10:30
+      jest.setSystemTime(Date.now() - 2 * 60 * 60_000); // the clock jumps back to ~08:30 (timers keep their own time)
+      await jest.advanceTimersByTimeAsync(30 * 60_000);
+      expect(sessions).toBe(2); // one interval later, not 2 h + one interval
+      await jest.advanceTimersByTimeAsync(30 * 60_000);
+      expect(sessions).toBe(3);
+      monitor.stop();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('no interval passed (the API and the Worker pass none): start() reads SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES in the monitor module', async () => {
     const db = fakeDb({ roles: [ownerLine(false)] });
     const baseline = await readSemanticPosture(db.query);
-    const spy = jest.spyOn(global, 'setInterval').mockImplementation((() => ({ unref: () => undefined })) as never);
-    jest.spyOn(global, 'clearInterval').mockImplementation(() => undefined);
+    const spy = jest.spyOn(global, 'setTimeout').mockImplementation((() => ({ unref: () => undefined })) as never);
+    jest.spyOn(global, 'clearTimeout').mockImplementation(() => undefined);
     const before = process.env.SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES;
+    const now = Date.UTC(2026, 11, 18, 0, 0, 0, 1); // just after midnight: the first slot is one whole interval away
     try {
       for (const [setting, used] of [['45', 45 * 60_000], ['5', 5 * 60_000], ['1', 60_000], [undefined, 30 * 60_000], ['', 30 * 60_000]] as const) {
         if (setting === undefined) delete process.env.SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES;
         else process.env.SECURITY_POSTURE_MONITOR_INTERVAL_MINUTES = setting;
         spy.mockClear();
-        const monitor = new SemanticPostureMonitor({ session: async () => ({ query: db.query, release: async () => undefined }), baseline, processLabel: 'worker process', log: () => undefined });
+        const monitor = new SemanticPostureMonitor({ session: async () => ({ query: db.query, release: async () => undefined }), baseline, processLabel: 'worker process', log: () => undefined, now: () => now });
         monitor.start();
-        expect(spy.mock.calls[0]![1]).toBe(used);
+        expect(spy.mock.calls[0]![1]).toBe(nextAlignedCheckAt(now, used) - now);
+        expect(nextAlignedCheckAt(now, used) % used).toBe(0);
         monitor.stop();
       }
     } finally {

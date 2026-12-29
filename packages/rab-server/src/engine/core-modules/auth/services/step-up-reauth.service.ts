@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 
-import { ForbiddenException, HttpStatus, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
+import { ForbiddenException, HttpException, HttpStatus, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 
 import { AuditAction, AuditService } from '../../audit/audit.service';
 import { EnvironmentService } from '../../environment/environment.service';
@@ -9,6 +9,7 @@ import { TenantContextService } from '../../tenant/tenant-context.service';
 import { AuthCacheRedisClientProvider } from './auth-cache-redis-client.provider';
 import { MfaFactorService } from './mfa-factor.service';
 import { PasswordHashingService } from './password-hashing.service';
+import { maskRedisSecrets } from '../../../worker-shared/redis-connection-profiles';
 
 type StepUpCtx = Pick<AuthContext, 'organisationId' | 'workspaceId' | 'userId'> & Partial<Pick<AuthContext, 'sessionId' | 'inspectedBy'>>;
 
@@ -190,6 +191,27 @@ export class StepUpReauthService {
     if (await this.hasRecentGrant(ctx, true)) return;
     await this.recordFailure(ctx, 'mfa_code_missing');
     throw new ForbiddenException({ code: 'STEP_UP_MFA_REQUIRED', message: 'Enter the code from your authenticator app to continue.' });
+  }
+
+  /**
+   * Owner rules R.3/R.4 (26 Dec), like Twenty's `assertFreshStepUpAuthenticationOrThrow`
+   * (two-factor-authentication.service.ts:338-374): a fresh CURRENT authenticator code in THIS request, nothing else.
+   * No password, no backup code, no earlier step-up window. The account must have a factor (`opts.notEnabled`
+   * otherwise); a missing code is 403 STEP_UP_MFA_REQUIRED with `opts.requiredMessage`; a wrong or replayed code is
+   * 403 STEP_UP_MFA_INVALID. The code is burned in its own committed transaction (replay protection holds even if the
+   * caller's action then fails), and every attempt costs the per-user factor bucket.
+   */
+  async assertFreshCurrentCode(ctx: StepUpCtx, code: string | undefined, opts: { requiredMessage: string; notEnabled: HttpException }): Promise<void> {
+    this.refuseInspection(ctx);
+    if (!(await this.hasMfa(ctx))) {
+      await this.recordFailure(ctx, 'mfa_enrolment_required');
+      throw opts.notEnabled;
+    }
+    if (code === undefined || code === '') {
+      await this.recordFailure(ctx, 'mfa_code_missing');
+      throw new ForbiddenException({ code: 'STEP_UP_MFA_REQUIRED', message: opts.requiredMessage });
+    }
+    await this.verifySecondFactor(ctx, code, false);
   }
 
   /**
@@ -382,7 +404,7 @@ export class StepUpReauthService {
     try {
       await this.redis.client.set(this.grantKey(sessionId), JSON.stringify({ u: userId, mfa, at: Date.now(), via: 'sign_in' } satisfies StepUpGrant), 'PX', windowMs);
     } catch (error) {
-      this.logger.warn(`sign-in step-up grant not recorded: ${(error as Error).message}`);
+      this.logger.warn(`sign-in step-up grant not recorded: ${maskRedisSecrets((error as Error).message)}`);
     }
   }
 
@@ -402,7 +424,7 @@ export class StepUpReauthService {
       await this.redis.client.set(this.grantKey(targetSessionId), raw, 'PX', remaining);
       await this.redis.client.del(this.grantKey(sourceSessionId));
     } catch (error) {
-      this.logger.warn(`step-up grant not carried over the login handoff: ${(error as Error).message}`);
+      this.logger.warn(`step-up grant not carried over the login handoff: ${maskRedisSecrets((error as Error).message)}`);
     }
   }
 
@@ -412,7 +434,7 @@ export class StepUpReauthService {
     try {
       await this.redis.client.del(this.grantKey(sessionId));
     } catch (error) {
-      this.logger.warn(`step-up grant clear failed: ${(error as Error).message}`);
+      this.logger.warn(`step-up grant clear failed: ${maskRedisSecrets((error as Error).message)}`);
     }
   }
 
@@ -537,12 +559,12 @@ export class StepUpReauthService {
         this.audit.record(manager, ctx, AuditAction.STEP_UP_FAILED, { targetUserId: ctx.userId, metadata: action ? { reason, action } : { reason } }),
       );
     } catch (error) {
-      this.logger.warn(`step-up failure audit not written: ${(error as Error).message}`);
+      this.logger.warn(`step-up failure audit not written: ${maskRedisSecrets((error as Error).message)}`);
     }
   }
 
   private unavailable(error: unknown): ServiceUnavailableException {
-    this.logger.warn(`step-up grant store unavailable (Redis): ${(error as Error)?.message ?? 'unknown'}; refused with 503`);
+    this.logger.warn(`step-up grant store unavailable (Redis): ${maskRedisSecrets((error as Error)?.message ?? 'unknown')}; refused with 503`);
     return new ServiceUnavailableException({ statusCode: HttpStatus.SERVICE_UNAVAILABLE, code: 'STEP_UP_UNAVAILABLE', message: 'This is temporarily unavailable. Try again in a moment.', retryAfter: 5 });
   }
 }

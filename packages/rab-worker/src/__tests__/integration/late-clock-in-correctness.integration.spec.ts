@@ -22,7 +22,7 @@ import { StaffProfile } from '@rab/server/modules/staff/entities/staff-profile.e
 import { Venue } from '@rab/server/modules/venue/entities/venue.entity';
 import { isLockUnavailable } from '../helpers/legacy-discovery-lock';
 import { resolveResponsibleManager } from '../../core/domain/resolve-responsible-manager';
-import { discoverLateClockInInWorkspace, runLateClockInCycle } from '../../queues/rab-shifts/late-clock-in.job';
+import { discoverLateClockInInWorkspace, LATE_CLOCK_IN_WINDOW_HOURS, runLateClockInCycle } from '../../queues/rab-shifts/late-clock-in.job';
 import { discoverConfirmationDeadlineInWorkspace, discoverOfferExpiryInWorkspace } from '../../queues/rab-offers/offer-expiry.job';
 import { discoverMissingClockOutInWorkspace } from '../../queues/rab-shifts/attendance-monitor.job';
 import { discoverShiftReportCandidates } from '../../queues/rab-reports/shift-report-scheduler.job';
@@ -673,6 +673,45 @@ describeIfDb('late clock-in correctness (integration)', () => {
       // Same displayed local time, but the late-threshold arithmetic underneath operates on the real (different) instants — proven directly:
       const graceMs = 10 * 60_000;
       expect(firstOccurrence.getTime() + graceMs).not.toBe(secondOccurrence.getTime() + graceMs);
+    });
+  });
+
+  // ===================================================================
+  // W. The owner's window (decision 2026-12-18, backend speed sweep item 4a)
+  // ===================================================================
+  describe('W. late clock-in looks back at most 24 h after the booking end', () => {
+    const HOUR = 3_600_000;
+    const ago = (hours: number) => new Date(Date.now() - hours * HOUR);
+    const discovered = async (fx: OrgFixture) =>
+      (await discoverInWorkspaces(adminDataSource, tenantContext, (m) => discoverLateClockInInWorkspace(m, 10), fx.organisationId)).map((c) => c.assignment_id);
+
+    it('W1: a booking that ended 23 h ago is still discovered and flagged; one that ended 25 h ago is never discovered', async () => {
+      expect(LATE_CLOCK_IN_WINDOW_HOURS).toBe(24);
+      const fx = await seedOrgFixture('windowLate');
+      // One staff member: the two bookings must not overlap (shift_assignment_no_double_booking).
+      const inside = await seedConfirmedAssignment(fx, ago(24), ago(23));
+      const outside = await seedConfirmedAssignment(fx, ago(33), ago(25));
+      const found = await discovered(fx);
+      expect(found).toContain(inside.assignmentId);
+      expect(found).not.toContain(outside.assignmentId);
+      await runLateClockInCycle(adminDataSource, tenantContext, notificationService, auditService, 10);
+      expect((await workerEventStatus(fx, `late-clock-in:${inside.assignmentId}`))?.status).toBe('completed');
+      expect(await workerEventStatus(fx, `late-clock-in:${outside.assignmentId}`)).toBeNull();
+    });
+
+    it('W2: the window follows the BOOKING end (the assignment period), not the shift end', async () => {
+      const fx = await seedOrgFixture('windowBooking');
+      // The shift ended 2 h ago, but this seat's own booking ended 26 h ago: outside the window.
+      const seat = await seedConfirmedAssignment(fx, ago(34), ago(2));
+      await withContext({ organisationId: fx.organisationId, workspaceId: fx.workspaceId, userId: fx.assigningManagerUserId }, (m) =>
+        m.update(ShiftAssignment, seat.assignmentId, { period: toTstzRange(ago(34), ago(26)) }),
+      );
+      expect(await discovered(fx)).not.toContain(seat.assignmentId);
+      // The same seat with its booking ending 22 h ago is inside again.
+      await withContext({ organisationId: fx.organisationId, workspaceId: fx.workspaceId, userId: fx.assigningManagerUserId }, (m) =>
+        m.update(ShiftAssignment, seat.assignmentId, { period: toTstzRange(ago(34), ago(22)) }),
+      );
+      expect(await discovered(fx)).toContain(seat.assignmentId);
     });
   });
 

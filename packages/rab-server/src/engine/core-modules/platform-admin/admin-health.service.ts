@@ -1,5 +1,7 @@
-import { Injectable, Logger, Optional } from '@nestjs/common';
+import { Injectable, Logger, OnModuleDestroy, Optional } from '@nestjs/common';
+import Redis from 'ioredis';
 import nodemailer from 'nodemailer';
+import type { AdminHealthCardKey, AdminHealthCardStatus } from '@rab/shared';
 import { DataSource } from 'typeorm';
 
 import { AuditAction, AuditService } from '../audit/audit.service';
@@ -11,8 +13,11 @@ import { AuthContext } from '../tenant/auth-context.interface';
 import { TenantContextService } from '../tenant/tenant-context.service';
 import { ThrottlerRedisClientProvider } from '../throttler/throttler-redis-client.provider';
 import { AUDIT_PREAUTH_BACKLOG_LIMIT } from '../../worker-shared/audit-event.contract';
-import { PROVISIONER_HEARTBEAT_KEY, WORKER_HEARTBEAT_KEY, WORKER_HEARTBEAT_TTL_SECONDS, WORKER_SCHEDULER_STATUS_KEY } from '../../worker-shared/heartbeat.constants';
+import { WORKSPACE_DAILY_CHECKS_HEARTBEAT_KEY, WORKER_HEARTBEAT_KEY, WORKER_HEARTBEAT_TTL_SECONDS, WORKER_SCHEDULER_STATUS_KEY } from '../../worker-shared/heartbeat.constants';
 import { CONSUMER_QUEUES, LEGACY_BULL_PREFIX, SCAN_QUEUE_NAMES, resolveScanPrefix } from '../../worker-shared/queue-registry';
+import { QUEUE_PRODUCER_REDIS_OPTIONS } from '../../worker-shared/queue-producer-connection';
+import { isQueueRedisSplit } from '../../worker-shared/redis-connection-profiles';
+import type { HealthRedisReader } from './indicators/health-redis-reader';
 import { assertActivePlatformAdmin, withTimeout } from './admin-actor';
 import { apiIndicator } from './indicators/api.indicator';
 import { databaseIndicator } from './indicators/database.indicator';
@@ -22,11 +27,12 @@ import { HealthQueueRef, heartbeatAgeSeconds, workerIndicator } from './indicato
 import { PlatformAdminService } from './platform-admin.service';
 import { HeldBackStep, UpgradeStatus, UpgradeStatusService } from '../upgrade/upgrade-status.service';
 
-/** The panel's status model (mockup v2): healthy / warning / degraded / unavailable. */
-export type AdminHealthStatus = 'healthy' | 'warning' | 'degraded' | 'unavailable';
+/** The panel's status model (mockup v2): healthy / warning / degraded / unavailable. Shared with the web console. */
+export type AdminHealthStatus = AdminHealthCardStatus;
 
 export interface AdminHealthCard {
-  key: 'api' | 'database' | 'redis' | 'worker' | 'scheduler' | 'provisioner' | 'email' | 'storage' | 'auditEvents' | 'upgrade';
+  /** From @rab/shared, so the web console's lookups keyed by card (icon, label) cannot miss a key the server sends. */
+  key: AdminHealthCardKey;
   status: AdminHealthStatus;
   /** Fixed, operator-facing text built here — never a raw error message, host name, URL or credential. */
   detail: string;
@@ -93,7 +99,7 @@ const SLOW_MS = 500;
  * ONE in-flight probe set, so `?refresh=1` cannot multiply probes.
  */
 @Injectable()
-export class AdminHealthService {
+export class AdminHealthService implements OnModuleDestroy {
   private readonly logger = new Logger(AdminHealthService.name);
 
   constructor(
@@ -134,10 +140,18 @@ export class AdminHealthService {
     const cards = await Promise.all([
       this.probe('api', async () => apiIndicator({ version: this.env.get('APP_VERSION') || 'dev', commit: this.env.get('APP_GIT_COMMIT') ?? null, nodeVersion: process.version, uptimeSeconds: process.uptime() })),
       this.probe('database', () => databaseIndicator(this.dataSource)),
-      this.probe('redis', () => redisIndicator(this.redis.client, this.redisPasswordSet())),
-      this.probe('worker', () => workerIndicator(this.redis.client, { heartbeatKey: WORKER_HEARTBEAT_KEY, heartbeatTtlSeconds: WORKER_HEARTBEAT_TTL_SECONDS, queues: this.healthQueues() })),
-      this.probe('scheduler', () => schedulerIndicator(this.redis.client, { configuredMode: this.schedulerMode(), statusKey: WORKER_SCHEDULER_STATUS_KEY, fallbackPrefix: this.scanPrefix(), scanQueues: SCAN_QUEUE_NAMES })),
-      this.probe('provisioner', () => this.heartbeat('provisioner', PROVISIONER_HEARTBEAT_KEY, 'Provisioner')),
+      this.probe('redis', () =>
+        redisIndicator(this.redis.client, this.redisPasswordSet('REDIS_URL'), this.isSplit() ? { client: this.queueReader(), passwordSet: this.redisPasswordSet('REDIS_QUEUE_URL') } : undefined),
+      ),
+      // Step 6: BullMQ keys (queue counts, job schedulers) are read from the QUEUE Redis (REDIS_QUEUE_URL when set, else
+      // REDIS_URL — then this is the same client as before); the Worker's heartbeat and scheduler report stay in REDIS_URL.
+      this.probe('worker', () =>
+        workerIndicator(this.redis.client, { heartbeatKey: WORKER_HEARTBEAT_KEY, heartbeatTtlSeconds: WORKER_HEARTBEAT_TTL_SECONDS, queues: this.healthQueues(), queueClient: this.queueReader() }),
+      ),
+      this.probe('scheduler', () =>
+        schedulerIndicator(this.redis.client, { configuredMode: this.schedulerMode(), statusKey: WORKER_SCHEDULER_STATUS_KEY, fallbackPrefix: this.scanPrefix(), scanQueues: SCAN_QUEUE_NAMES, queueClient: this.queueReader() }),
+      ),
+      this.probe('provisioner', () => this.heartbeat('provisioner', WORKSPACE_DAILY_CHECKS_HEARTBEAT_KEY, 'Workspace daily checks')),
       this.probe('email', () => this.email()),
       this.probe('storage', () => this.storage()),
       this.probe('auditEvents', () => this.auditEventsCard()),
@@ -200,12 +214,33 @@ export class AdminHealthService {
     return resolveScanPrefix(this.env.get('NODE_ENV'), this.env.get('BULLMQ_PREFIX'));
   }
 
-  private redisPasswordSet(): boolean {
+  private redisPasswordSet(name: 'REDIS_URL' | 'REDIS_QUEUE_URL'): boolean {
     try {
-      return new URL(this.env.get('REDIS_URL')).password !== '';
+      return new URL(String(this.env.get(name) ?? '')).password !== '';
     } catch {
       return false;
     }
+  }
+
+  private isSplit(): boolean {
+    return isQueueRedisSplit({ REDIS_QUEUE_URL: this.env.get('REDIS_QUEUE_URL') });
+  }
+
+  /** Step 6: a lazily opened, fail-fast connection to the separate queue Redis, used ONLY through the read-only reader type. */
+  private queueClient: Redis | null = null;
+
+  private queueReader(): HealthRedisReader {
+    if (!this.isSplit()) return this.redis.client;
+    if (!this.queueClient) {
+      this.queueClient = new Redis(String(this.env.get('REDIS_QUEUE_URL')), { ...QUEUE_PRODUCER_REDIS_OPTIONS });
+      // Errors surface per probe as a fixed "Not reachable" card; never an unhandled 'error' event, never the URL.
+      this.queueClient.on('error', () => undefined);
+    }
+    return this.queueClient;
+  }
+
+  async onModuleDestroy(): Promise<void> {
+    if (this.queueClient) await this.queueClient.quit().catch(() => this.queueClient?.disconnect());
   }
 
   /** Bounds one probe at 2 s; a timeout or any throw becomes a fixed "unavailable" card (never the error text). */

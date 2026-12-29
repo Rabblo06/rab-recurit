@@ -366,7 +366,7 @@ describeIfDb('worker operations abuse cases (integration)', () => {
   });
 
   describe('shift monitor — no-show detection', () => {
-    it('a confirmed assignment on a shift that started 40 minutes ago with no attendance transitions to NO_SHOW and notifies the assigning manager', async () => {
+    it('a confirmed assignment on a shift that started 40 minutes ago with no attendance is FLAGGED as a no-show (seat stays CONFIRMED, BUG-004) and notifies the assigning manager', async () => {
       const fx = await seedOrgFixture('noshow');
       const startsAt = new Date(Date.now() - 40 * 60 * 1000);
       const { assignmentId } = await seedConfirmedAssignment(fx, startsAt, new Date(startsAt.getTime() + 8 * 3600 * 1000));
@@ -376,7 +376,11 @@ describeIfDb('worker operations abuse cases (integration)', () => {
       const assignment = await withContext({ organisationId: fx.organisationId, workspaceId: fx.workspaceId, userId: fx.managerUserId }, (m) =>
         m.findOneByOrFail(ShiftAssignment, { id: assignmentId }),
       );
-      expect(assignment.status).toBe(ShiftAssignmentStatus.NO_SHOW);
+      expect(assignment.status).toBe(ShiftAssignmentStatus.CONFIRMED); // BUG-004 (W4 (a)): the mark is a flag, not a status change
+      const [flag] = await withContext({ organisationId: fx.organisationId, workspaceId: fx.workspaceId, userId: fx.managerUserId }, (m) =>
+        m.query(`SELECT status FROM core.worker_event WHERE event_key = $1`, [`no-show:${assignmentId}`]),
+      );
+      expect(flag?.status).toBe('completed');
 
       const notified = await withContext({ organisationId: fx.organisationId, workspaceId: fx.workspaceId, userId: fx.managerUserId }, (m) =>
         m.find(Notification, { where: { userId: fx.managerUserId, type: NotificationType.SHIFT_ASSIGNMENT_NO_SHOW, relatedEntityId: assignmentId } }),
@@ -689,8 +693,17 @@ describeIfDb('worker operations abuse cases (integration)', () => {
       const assignmentBAfter = await withContext({ organisationId: fxB.organisationId, workspaceId: fxB.workspaceId, userId: fxB.managerUserId }, (m) =>
         m.findOneByOrFail(ShiftAssignment, { id: assignmentB }),
       );
-      expect(assignmentAAfter.status).toBe(ShiftAssignmentStatus.NO_SHOW);
-      expect(assignmentBAfter.status).toBe(ShiftAssignmentStatus.NO_SHOW);
+      // BUG-004: the no-show is a flag (the seat stays confirmed); each org's own ledger row proves each was processed in scope.
+      expect(assignmentAAfter.status).toBe(ShiftAssignmentStatus.CONFIRMED);
+      expect(assignmentBAfter.status).toBe(ShiftAssignmentStatus.CONFIRMED);
+      const flagA = await withContext({ organisationId: fxA.organisationId, workspaceId: fxA.workspaceId, userId: fxA.managerUserId }, (m) =>
+        m.query(`SELECT status, organisation_id FROM core.worker_event WHERE event_key = $1`, [`no-show:${assignmentA}`]),
+      );
+      const flagB = await withContext({ organisationId: fxB.organisationId, workspaceId: fxB.workspaceId, userId: fxB.managerUserId }, (m) =>
+        m.query(`SELECT status, organisation_id FROM core.worker_event WHERE event_key = $1`, [`no-show:${assignmentB}`]),
+      );
+      expect(flagA).toEqual([{ status: 'completed', organisation_id: fxA.organisationId }]);
+      expect(flagB).toEqual([{ status: 'completed', organisation_id: fxB.organisationId }]);
 
       // Org A's manager can never see org B's no-show notification, and vice versa (real RLS, not just a filtered query).
       const orgAVisibleToOrgB = await withContext({ organisationId: fxB.organisationId, workspaceId: fxB.workspaceId, userId: fxB.managerUserId }, (m) =>

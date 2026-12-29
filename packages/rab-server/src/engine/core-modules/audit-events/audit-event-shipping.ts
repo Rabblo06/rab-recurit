@@ -28,6 +28,11 @@ export interface PreAuthLoginFailure {
   provider: string;
   /** A provider refusal code (`state_invalid`, `ambiguous_accounts`, ...), never an error message. */
   providerReason?: string;
+  /**
+   * Owner decision 3a: `core.login_history.id` of the durable failure row, when it was written. The sweep's re-ship of that
+   * row carries the same id, so the collector can de-duplicate the two copies.
+   */
+  loginHistoryId?: string;
 }
 
 export interface AuditEventShipper {

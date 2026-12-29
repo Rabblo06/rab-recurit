@@ -4,6 +4,15 @@
 // decorated class directly — without ever going through Nest bootstrap —
 // does not get that for free.
 import 'reflect-metadata';
+import Redis, { RedisOptions } from 'ioredis';
+
+// Owner answers 2026-12-19 (R7): the restricted-ACL CI job (ci-worker `restricted-redis-acl`) runs suites as the `crewflow`
+// ACL user and fails on ANY denial in Redis's ACL LOG. The application's clients switch ioredis CLIENT SETINFO off themselves
+// (redis-client-info.spec.ts fails on one that does not); this switches it off for the raw clients the TEST files open too,
+// in that job only, so a test helper's SETINFO cannot be mistaken for an application denial. Exactly 'true'; off elsewhere.
+if (process.env.CREWFLOW_TEST_REDIS_RESTRICTED_ACL === 'true') {
+  (Redis as unknown as { defaultOptions: RedisOptions }).defaultOptions.disableClientInfo = true;
+}
 
 // The one rate-limit switch (engine/core-modules/throttler/rate-limit-bypass.ts, X1.2): RabThrottlerModule, the login/MFA
 // limiter and the attendance per-user throttle skip rate limiting while this is exactly 'true', never in a production runtime

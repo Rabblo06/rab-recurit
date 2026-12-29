@@ -156,3 +156,61 @@ it('calendar import is offered only to the Initial Manager (server canManage), e
   await userEvent.click(screen.getByRole('button', { name: /Open run/ }));
   expect(await screen.findByRole('button', { name: 'Mark paid Ben Hall' })).toBeInTheDocument();
 });
+
+it('a run with hundreds of staff draws only the rows in view and exposes the true count (W4)', async () => {
+  const many = Array.from({ length: 600 }, (_, i) => ({
+    ...runDetail.staff[0]!, staffProfileId: `sp-${i}`, staffName: `Staff ${String(i).padStart(3, '0')}`, payslip: null,
+  }));
+  runDetail = { ...runDetail, status: 'prepared', staff: many, totals: { ...runDetail.totals, staff: 600, records: 600 } };
+  const height = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight');
+  Object.defineProperty(HTMLElement.prototype, 'clientHeight', {
+    configurable: true,
+    get(this: HTMLElement) { return this.classList.contains('page-scroll') ? 400 : 0; },
+  });
+  try {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    render(<QueryClientProvider client={qc}><div className="page-scroll"><PayrollRunsView capabilities={ALL} /></div></QueryClientProvider>);
+    await userEvent.click(await screen.findByRole('button', { name: /Open run/ }));
+    const runCard = await screen.findByRole('region', { name: 'Payroll run' });
+    await within(runCard).findByText('Staff 000');
+    const staffTable = within(runCard).getByRole('table');
+    expect(staffTable).toHaveAttribute('aria-rowcount', '601');
+    const drawn = staffTable.querySelectorAll('tbody tr:not(.virtual-row-spacer)').length;
+    expect(drawn).toBeGreaterThan(0);
+    expect(drawn).toBeLessThan(60);
+    expect(within(runCard).queryByText('Staff 599')).not.toBeInTheDocument();
+    // The totals line still describes the whole run.
+    expect(within(runCard).getByText(/600 records · 600 staff/)).toBeInTheDocument();
+  } finally {
+    if (height) Object.defineProperty(HTMLElement.prototype, 'clientHeight', height);
+    else delete (HTMLElement.prototype as { clientHeight?: number }).clientHeight;
+  }
+});
+
+describe('§4.4 review F2: an action is allowed only on a permission answer read since the screen opened', () => {
+  it('a cached payroll.approve: true never shows "Finalise run" when the server now says false', async () => {
+    const { usePayroll } = await import('./usePayroll');
+    const { createAppQueryClient } = await import('../../shared/lib/query/create-app-query-client');
+    runDetail = { ...runDetail, status: 'prepared' };
+    let answer: (value: { data: unknown }) => void = () => undefined;
+    const base = mockApi.get.getMockImplementation()!;
+    mockApi.get.mockImplementation(async (url: string, config?: unknown) => {
+      if (url === '/auth/capabilities') return new Promise((resolve) => { answer = resolve; });
+      if (url === '/payroll/period') return { data: { month: '2026-10', timezone: 'Europe/London', rows: [] } };
+      return base(url, config);
+    });
+    const qc = createAppQueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    qc.setQueryData(['auth', 'capabilities'], ALL); // the answer from before another admin removed payroll.approve
+    function Runs() {
+      const payroll = usePayroll('2026-10');
+      return <PayrollRunsView capabilities={payroll.capabilities} />;
+    }
+    render(<QueryClientProvider client={qc}><Runs /></QueryClientProvider>);
+    await userEvent.click(await screen.findByRole('button', { name: /Open run/ }));
+    await screen.findByText(/Ava Stone/);
+    expect(screen.queryByRole('button', { name: 'Finalise run' })).toBeNull(); // the cached true is not used
+    answer({ data: { ...ALL, 'payroll.approve': false } });
+    await waitFor(() => expect(qc.getQueryData(['auth', 'capabilities'])).toMatchObject({ 'payroll.approve': false }));
+    expect(screen.queryByRole('button', { name: 'Finalise run' })).toBeNull();
+  });
+});

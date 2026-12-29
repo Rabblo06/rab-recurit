@@ -31,6 +31,7 @@ const FLAGS: Array<{ flag: Flag; defaultValue: boolean; whenTrue?: Record<string
   { flag: 'AUTH_CONTEXT_CACHE_ENABLED', defaultValue: false },
   { flag: 'USER_SESSION_CACHE_ENABLED', defaultValue: false },
   { flag: 'CORE_ENTITY_CACHE_ENABLED', defaultValue: false },
+  { flag: 'NOTIFICATION_UNREAD_CACHE_ENABLED', defaultValue: false },
   { flag: 'WORKSPACE_METADATA_CACHE_ENABLED', defaultValue: false },
   { flag: 'WORKER_FAST_PUBLISH_NOTIFY', defaultValue: false },
   { flag: 'USER_SESSION_ENFORCEMENT_CUTOVER', defaultValue: false },

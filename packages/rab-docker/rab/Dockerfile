@@ -7,14 +7,15 @@
 # through a build-time bind mount (nothing is copied into an image); a version below a floor FAILS the build, there is no
 # warn-only mode. A build argument of the same name can only RAISE a floor, never lower it.
 #
-# node:24-alpine (= 24.22.3-alpine3.24) = Node 24.22.3 on Alpine 3.24.4, pinned by its multi-arch OCI INDEX digest
-# (linux/amd64 + linux/arm64/v8 + linux/s390x). Verified 2026-11-19 from the Docker Hub registry API: the 24-alpine,
-# 24.22.3-alpine and 24.22.3-alpine3.24 tags all resolve to this index, whose amd64 and arm64 configs carry
-# NODE_VERSION=24.22.3 on alpine-minirootfs-3.24.4. Node 24.22.3 fixes the 2026-11 Node 24 security release (Alpine secdb
-# nodejs 24.22.3-r0). The base layer still carries libssl3/libcrypto3 3.5.9-r0; the final stage's `apk upgrade` takes
+# node:24.24.0-alpine3.24 = Node 24.24.0 on Alpine 3.24, pinned by its multi-arch OCI INDEX digest (linux/amd64 +
+# linux/arm64/v8 + linux/s390x, every platform on base alpine:3.24). Verified 2026-12-17 with
+# `docker buildx imagetools inspect node:24.24.0-alpine3.24`. The alpine3.24 variant on purpose: the plain 24-alpine and
+# 24.24.0-alpine tags moved to Alpine 3.25, and security-floors.env holds apk to ALPINE_BRANCH=v3.24. Node 24.24.0 fixes
+# CVE-2026-143941, -143942, -143943 and -143948 (High; the image gate's grype finding on 24.22.3, 2026-12-17).
+# (Was node:24-alpine = 24.22.3-alpine3.24, digest 116b800c..., 2026-11-19.) The base layer still carries libssl3/libcrypto3 3.5.9-r0; the final stage's `apk upgrade` takes
 # 3.5.9-r1 from v3.24/main (CVE-2026-88822, -88823, -95691, -95692, -107496). All three FROM lines (base, worker-modules,
 # rab) use the SAME digest: keep them in step.
-FROM node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS base
+FROM node:24.24.0-alpine3.24@sha256:0a86784c21bbebb1d901d01fcfb06659da580c0d7e81a712d93e4fa2fb3a89f0 AS base
 ARG MIN_NODE_VERSION
 # The Node that compiles the native modules (argon2) in `deps` is held to the same floor as the runtime.
 RUN --mount=type=bind,source=packages/rab-docker/rab/security-floors.sh,target=/tmp/security-floors.sh \
@@ -40,7 +41,18 @@ COPY packages/rab-utils/package.json packages/rab-utils/package.json
 RUN yarn install --immutable
 
 FROM deps AS build
-COPY . .
+# §6f: only what `nx run-many -t build -p rab-server,rab-worker,rab-shared` reads, not the whole build context, so an edit
+# to the web app, the docs or any other package never re-runs this stage. The root manifests are already here from
+# `deps`; the Nx workspace configuration and the base tsconfig every package extends come next, then the four packages the
+# build compiles: rab-shared and rab-emails (built first, through Nx's ^build edges from rab-server's and rab-worker's
+# workspace dependencies), rab-server and rab-worker. Least often changed first, so a rab-worker edit keeps the earlier
+# layers. The other workspaces are package.json only (from `deps`): Nx sees them as projects and builds none of them.
+# The `runtime-fingerprint` lines printed below prove the result: they must equal the previous build's.
+COPY nx.json tsconfig.base.json ./
+COPY packages/rab-shared packages/rab-shared
+COPY packages/rab-emails packages/rab-emails
+COPY packages/rab-server packages/rab-server
+COPY packages/rab-worker packages/rab-worker
 # rab-worker depends on rab-server/rab-shared via `workspace:*` — Nx's own
 # dependency graph builds those first automatically, no explicit ordering
 # needed here (verified: rab-worker's package.json declares the dependency,
@@ -81,6 +93,28 @@ RUN set -eu; \
     if [ "$rc" -gt 1 ]; then echo "FATAL: the import scan itself failed (grep exit $rc)"; exit 1; fi; \
     if [ -n "$refs" ]; then echo "FATAL: runtime code imports a removed test file:"; echo "$refs"; exit 1; fi; \
     find $dists ! -type l -perm /022 -exec chmod go-w {} +
+# §6f: the build's runtime fingerprint, printed to the build log (nothing is written to any layer): one sha256 over the
+# content, and one over the mode, of every file the final stage copies from this stage (the four dist folders after the
+# clean-up above, and the five package.json files). Two builds with the same fingerprint ship the same compiled code,
+# whatever else changed in the build context: this is how a change to the build inputs (e.g. narrower COPYs) is proved
+# not to change the runtime.
+# Every value is computed into a variable under pipefail first (a failing find/sha256sum/stat fails the build instead of
+# printing a hash of partial input); names are passed NUL-separated; symbolic links are hashed as `path -> target`.
+RUN set -euo pipefail; \
+    roots="packages/rab-server/dist packages/rab-worker/dist packages/rab-shared/dist-cjs packages/rab-emails/dist"; \
+    pkgs="package.json packages/rab-server/package.json packages/rab-worker/package.json packages/rab-shared/package.json packages/rab-emails/package.json"; \
+    files() { { find "$@" -type f; } | LC_ALL=C sort; }; \
+    content() { tr '\n' '\0' | xargs -0 sha256sum; }; \
+    links() { find "$@" -type l | LC_ALL=C sort | while read -r l; do printf '%s -> %s\n' "$l" "$(readlink "$l")"; done; }; \
+    for r in $roots; do \
+      n="$(files "$r" | wc -l)"; nl="$(links "$r" | wc -l)"; h="$( { files "$r" | content; links "$r"; } | sha256sum | cut -c1-64)"; \
+      echo "runtime-fingerprint $r: $n files, $nl links, $h"; \
+    done; \
+    all="$( { files $roots; printf '%s\n' $pkgs; } | LC_ALL=C sort)"; \
+    c="$( { printf '%s\n' "$all" | content; links $roots; } | sha256sum | cut -c1-64)"; \
+    m="$(printf '%s\n' "$all" | tr '\n' '\0' | xargs -0 stat -c '%a %n' | sha256sum | cut -c1-64)"; \
+    echo "runtime-fingerprint content: $c"; \
+    echo "runtime-fingerprint modes: $m"
 
 # H3: the runtime node_modules is the PRODUCTION dependency closure of @rab/server alone, not the deps stage's whole
 # workspace install (which also holds the front end's, the e2e suite's and every test and build package: Nx, TypeScript,
@@ -121,7 +155,7 @@ RUN --mount=type=bind,source=packages/rab-docker/rab/runtime-deps.cjs,target=/tm
 # packages) reaches the final stage, on top of the API tree above. The Worker tree is pruned exactly like the API tree first
 # (node-gyp also reaches it through bullmq > msgpackr > msgpackr-extract), or the delta would carry node-gyp's tree back;
 # its roots are both processes this tree serves: @rab/worker and @rab/server.
-FROM node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS worker-modules
+FROM node:24.24.0-alpine3.24@sha256:0a86784c21bbebb1d901d01fcfb06659da580c0d7e81a712d93e4fa2fb3a89f0 AS worker-modules
 WORKDIR /app
 COPY package.json yarn.lock .yarnrc.yml ./
 COPY .yarn ./.yarn
@@ -146,6 +180,14 @@ RUN --mount=type=bind,from=runtime-modules,source=/app/node_modules,target=/api/
     node /tmp/runtime-deps.cjs worker-delta /api/node_modules /app/node_modules /worker-delta; \
     test -d /worker-delta/node_modules; \
     find /worker-delta ! -type l -perm /022 -exec chmod go-w {} +
+# §6f: size report, printed to the build log (nothing is written): the runtime node_modules (the API tree plus the Worker
+# delta, exactly what the final stage copies) in total and its ten largest top-level packages, nested dependencies included.
+RUN --mount=type=bind,from=runtime-modules,source=/app/node_modules,target=/api/node_modules \
+    set -eu; \
+    echo "node-modules-size total: $(du -sck /api/node_modules /worker-delta/node_modules | tail -n 1 | cut -f1) KiB"; \
+    for t in /api/node_modules /worker-delta/node_modules; do \
+      cd "$t"; for p in * @*/*; do case "$p" in @*/*|[!@]*) if [ -d "$p" ]; then echo "$(du -sk "$p" | cut -f1) $p"; fi;; esac; done; \
+    done | awk '{s[$2]+=$1} END {for (k in s) print s[k], k}' | sort -rn | head -n 10 | sed 's/^/node-modules-top10 KiB /'
 
 # Final stage = THE image (O1, owner decision "exactly like Twenty"): ONE image runs every Crewflow process, chosen by
 # command: rab-api (the default CMD, ./api-prestart.sh), rab-worker (`node packages/rab-worker/dist/main.js`), and the
@@ -159,7 +201,7 @@ RUN --mount=type=bind,from=runtime-modules,source=/app/node_modules,target=/api/
 # Chromium's dependency tree (ffmpeg, libxml2, cups, pulse, …) or its unfixable advisories; it re-checks
 # apk-absent:chromium, a build-time guard refuses every OS package of the former browser stack by name, and the image gate
 # fails on any browser-stack package (policy.json forbidden_apk/_npm).
-FROM node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS rab
+FROM node:24.24.0-alpine3.24@sha256:0a86784c21bbebb1d901d01fcfb06659da580c0d7e81a712d93e4fa2fb3a89f0 AS rab
 ARG MIN_NODE_VERSION
 ARG MIN_LIBEXPAT_VERSION
 WORKDIR /app
@@ -207,7 +249,7 @@ RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 # O1: the API and the Worker share this one tree. The Worker-only packages (the native PDF renderer's closure) are the
 # worker-modules DELTA, copied on top of the API's production tree; they are present in the API's filesystem but never
 # imported by the API process (the import-graph checks of the image gate are the guard).
-# Host umask independence: the package.json files come from the build context (`COPY . .` keeps the checkout's modes, so
+# Host umask independence: the package.json files come from the build context (a COPY keeps the checkout's modes, so
 # a checkout made with umask 0002 has them 0664) and are therefore copied with an explicit --chmod=0644. Everything else
 # copied here was already normalised in its own stage (`find ... -perm /022 -exec chmod go-w`: the dist folders in
 # `build`, node_modules in `runtime-modules` and `worker-modules`). The gate below stays unchanged and strict;
@@ -264,6 +306,7 @@ RUN set -eu; \
     test -f /app/packages/rab-worker/dist/main.js; \
     test -f /app/packages/rab-server/dist/database/typeorm/workspace-schema/provision-workspace-schema.js; \
     test -f /app/packages/rab-server/dist/database/typeorm/scripts/owner-login/bootstrap-owner-login.js; \
+    test -f /app/packages/rab-server/dist/database/typeorm/scripts/boot-refusal-wait.js; \
     test ! -e /app/packages/rab-server/dist/database/typeorm/scripts/owner-login/derive-runtime-url.js; \
     ls /app/packages/rab-server/dist/database/typeorm/core/migrations/ | grep -Eq '^[0-9]{13}-[A-Za-z0-9]+\.js$'; \
     test "$(stat -c %a /app/db-setup.sh)" = 555; \

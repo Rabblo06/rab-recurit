@@ -4,6 +4,10 @@
   //   npx wrangler deploy --assets=../../dist/packages/rab-front --name=crewflow-front --compatibility-date=2026-11-01
   // Without this file, any deep link (for example /activate-account?token=...) returns an empty 404 because the
   // app is a single-page app. This makes Cloudflare serve index.html for unknown paths so client-side routing works.
+  //
+  // BUG-001 (owner decision, option c): production now deploys packages/rab-edge/wrangler.jsonc instead, which serves this
+  // same build AND forwards /rest/v1/* to the API so the web app and the API share one address. This assets-only config
+  // stays as the rollback until the owner switches the Cloudflare build over (BUG-001 deploy steps).
   "assets": {
     "directory": "../../dist/packages/rab-front",
     "not_found_handling": "single-page-application"

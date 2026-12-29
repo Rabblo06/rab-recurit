@@ -31,7 +31,7 @@ import { LoginSecondFactorPolicyService } from './login-second-factor-policy.ser
 import { StepUpReauthService } from './step-up-reauth.service';
 import { MfaChallengeService, PendingLogin, PendingProviderLink } from './mfa-challenge.service';
 import type { WorkspaceHostContext } from '../../workspace-host/workspace-host.types';
-import { CAPABILITY_MFA_VERIFY, CLIENT_UPDATE_REQUIRED_BODY, hasClientCapability } from '../constants/client-capabilities';
+import { capabilityForSecondFactor, clientCannotFinishSecondFactor, clientUpdateRequiredBody } from '../constants/client-capabilities';
 import { deactivatePushDeviceForUser } from '../../push/push-device-deactivation';
 import { shipPreAuthLoginFailure } from '../../audit-events/audit-event-shipping';
 
@@ -79,6 +79,12 @@ export interface AuthTokens {
 
 export interface LoginResult extends AuthTokens {
   mustResetPassword: boolean;
+  /**
+   * Admin sign-in like Twenty, PR 4 (API contract 7.4b): present (always `true`) only when THIS sign-in redeemed an
+   * issued one-time recovery code, which turned the account's second factor off. Two-factor is never removed silently:
+   * the clients show it, and the account is emailed.
+   */
+  twoFactorTurnedOff?: true;
 }
 
 /** Wave 4 lane MFA — options of the one session-issuing convergence point. Never derived from a client request. */
@@ -91,6 +97,12 @@ interface CompleteLoginOptions {
   providerLink?: PendingProviderLink | null;
   /** Set ONLY by `completeChallengedLogin`, after `MfaLoginService` verified the factor and consumed the challenge. */
   secondFactorVerified?: boolean;
+  /**
+   * PR 4: set ONLY by `completeChallengedLogin` after an issued recovery code turned the factor off. The second-factor
+   * gate runs again (it may now answer `enroll` if the organisation requires two-factor), and every answer — the 200,
+   * the 409 `enroll` challenge, or a 409 CLIENT_UPDATE_REQUIRED — carries `twoFactorTurnedOff: true`.
+   */
+  twoFactorTurnedOff?: boolean;
 }
 
 /** Shape returned by `core.auth_find_users_by_email` — see PreAuthLookupFunctions1786667400000. */
@@ -247,13 +259,16 @@ export class AuthService {
       }
     }
     if (ambiguous) {
+      // Owner decision 3a: the id is chosen here so the live audit copy carries the SAME loginHistoryId as the durable
+      // sweep's re-ship of this row (the collector dedupes by it). Still no RETURNING (see the comment below).
+      const loginHistoryId = randomUUID();
       await this.dataSource.query(
-        `INSERT INTO core.login_history (organisation_id, user_id, email, ip, user_agent, success)
-         VALUES ($1, $2, $3, $4, $5, $6)`,
-        [null, null, email, meta.ip ?? null, meta.userAgent ?? null, false],
+        `INSERT INTO core.login_history (id, organisation_id, user_id, email, ip, user_agent, success)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [loginHistoryId, null, null, email, meta.ip ?? null, meta.userAgent ?? null, false],
       );
       // X1.1: no organisation and no audit row exist yet: a system-scoped audit-queue job, fire-and-forget (never awaited).
-      shipPreAuthLoginFailure({ email, reason: 'ambiguous_accounts', provider: 'password' });
+      shipPreAuthLoginFailure({ email, reason: 'ambiguous_accounts', provider: 'password', loginHistoryId });
       // Only someone holding the password of BOTH accounts ever sees this, so it discloses nothing the uniform message protects.
       throw new UnauthorizedException({
         code: 'AMBIGUOUS_ACCOUNTS',
@@ -268,17 +283,19 @@ export class AuthService {
     // confirmed live: identical to `login_history_insert`'s `WITH CHECK
     // true`, this insert only succeeds under `rab_app` with no context
     // bound when RETURNING is omitted entirely.
+    // Owner decision 3a: the id is chosen here (same reason as above).
+    const failedLoginHistoryId = randomUUID();
     if (!matched) await this.dataSource.query(
-      `INSERT INTO core.login_history (organisation_id, user_id, email, ip, user_agent, success)
-       VALUES ($1, $2, $3, $4, $5, $6)`,
-      [null, null, email, meta.ip ?? null, meta.userAgent ?? null, false],
+      `INSERT INTO core.login_history (id, organisation_id, user_id, email, ip, user_agent, success)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [failedLoginHistoryId, null, null, email, meta.ip ?? null, meta.userAgent ?? null, false],
     );
 
     if (!matched) {
       // X1.1: the pre-auth login failure — no organisation, no audit row: queued fire-and-forget (never awaited; dropped and
       // counted above the 10,000 audit backlog, owner decision 2026-11-12). The
       // event is the same for a wrong e-mail and a wrong password (uniform, like the response) and masks the address.
-      shipPreAuthLoginFailure({ email, reason: 'invalid_credentials', provider: 'password' });
+      shipPreAuthLoginFailure({ email, reason: 'invalid_credentials', provider: 'password', loginHistoryId: failedLoginHistoryId });
       throw new UnauthorizedException('Invalid email or password.');
     }
 
@@ -415,11 +432,18 @@ export class AuthService {
       // the code screen — Flutter before lane D, the SwiftUI app today) can never finish a challenge. Instead of issuing one
       // it cannot use, answer 409 CLIENT_UPDATE_REQUIRED: no challenge, no session, no login_history success row, no token.
       // The header can only ENABLE the challenge path; omitting it never skips the factor. Web is unaffected.
-      if (requirement === 'verify' && (mobile || applicationTarget !== 'manager_web') && !hasClientCapability(meta.clientCapabilities, CAPABILITY_MFA_VERIFY)) {
+      // Admin sign-in like Twenty, PR 4a (API contract §7 C7): the same rule for `enroll`, with its own token `mfa-enrol`
+      // (a build that can type a code may have no set-up screen). `mfa-verify` alone never satisfies `enroll`, nor the
+      // reverse. Twenty has no mobile app and so no equivalent; its sign-in answers PROVISION_REQUIRED to every client
+      // (twenty-server two-factor-authentication.service.ts:86-108).
+      if (requirement !== 'none' && clientCannotFinishSecondFactor(requirement, mobile || applicationTarget !== 'manager_web', meta.clientCapabilities)) {
         await this.tenantContext.runInTenantContext(ctx, (manager) =>
-          this.auditService.record(manager, ctx, AuditAction.MFA_CLIENT_UPDATE_REQUIRED, { targetUserId: user.id, metadata: { requirement, authProvider, applicationTarget } }),
+          this.auditService.record(manager, ctx, AuditAction.MFA_CLIENT_UPDATE_REQUIRED, {
+            targetUserId: user.id,
+            metadata: { requirement, authProvider, applicationTarget, requiredCapability: capabilityForSecondFactor(requirement) },
+          }),
         );
-        throw new ConflictException(CLIENT_UPDATE_REQUIRED_BODY);
+        throw new ConflictException({ ...clientUpdateRequiredBody(requirement), ...(opts.twoFactorTurnedOff ? { twoFactorTurnedOff: true as const } : {}) });
       }
       if (requirement !== 'none') {
         const securityVersion = await this.readUserSecurityVersion(ctx, user.id);
@@ -446,6 +470,7 @@ export class AuthService {
           challengeToken: challenge.token,
           challengeExpiresAt: challenge.expiresAt.toISOString(),
           message: requirement === 'enroll' ? 'Set up two-factor authentication to finish signing in.' : 'Enter the code from your authenticator app to finish signing in.',
+          ...(opts.twoFactorTurnedOff ? { twoFactorTurnedOff: true as const } : {}),
         });
       }
     }
@@ -515,7 +540,7 @@ export class AuthService {
     // Lane D (M10-2): this sign-in just proved the credential (and the second factor whenever the account has one), so
     // the NEW session holds a step-up grant for the usual window (OIDC max_age semantics). Never on refresh/restore.
     await this.stepUp.recordSignInGrant(sid, user.id, opts.secondFactorVerified === true);
-    return result;
+    return opts.twoFactorTurnedOff ? { ...result, twoFactorTurnedOff: true } : result;
   }
 
   /**
@@ -715,8 +740,12 @@ export class AuthService {
    * account status, the account's security version (a password reset, MFA change or revocation since the challenge was
    * issued kills it), organisation suspension, application access, workspace membership, password-provider settings,
    * and the provider link. Only the second-factor gate itself is skipped, because it was just satisfied.
+   *
+   * PR 4: `afterFactorRemoved` (the issued recovery code path, after it turned the factor off and moved the security
+   * version — `login.securityVersion` must already be the NEW one) does NOT skip the gate: it runs again, because the
+   * account no longer has a factor and its organisation may require one (409 `enroll`, a fresh challenge).
    */
-  async completeChallengedLogin(login: PendingLogin, meta: RequestMeta): Promise<LoginResult> {
+  async completeChallengedLogin(login: PendingLogin, meta: RequestMeta, opts: { afterFactorRemoved?: boolean } = {}): Promise<LoginResult> {
     const workspaceId = await this.workspaceResolver.resolveForUser(login.userId);
     const ctx: AuthContext = { organisationId: login.organisationId, workspaceId, userId: login.userId, role: '' };
     const user = await this.tenantContext.runInTenantContext(ctx, (manager) => manager.findOne(User, { where: { id: login.userId } }));
@@ -724,7 +753,8 @@ export class AuthService {
     if ((await this.readUserSecurityVersion(ctx, user.id)) !== login.securityVersion) throw new UnauthorizedException('Please sign in again.');
     const result = await this.completeLogin(user, meta, login.mobile, login.requestedApplicationTarget ?? undefined, login.authProvider, {
       providerLink: login.providerLink,
-      secondFactorVerified: true,
+      secondFactorVerified: opts.afterFactorRemoved !== true,
+      twoFactorTurnedOff: opts.afterFactorRemoved === true,
     });
     // Same rule as login(): only once a session has actually been issued.
     if (login.authProvider === 'password') await this.loginLimiter.recordSuccess(login.email, meta.ip);

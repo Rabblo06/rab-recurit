@@ -22,6 +22,11 @@ export interface SchedulerIndicatorInput {
   fallbackPrefix: string;
   scanQueues: readonly string[];
   nowMs?: () => number;
+  /**
+   * Step 6: the BullMQ Redis the `:repeat` sets are counted in, when REDIS_QUEUE_URL splits it from REDIS_URL. The Worker's
+   * report (`statusKey`) stays in REDIS_URL (`client`). Omitted = `client` (one Redis).
+   */
+  queueClient?: HealthRedisReader;
 }
 
 const PREFIX = /^[A-Za-z0-9:_-]{1,80}$/;
@@ -33,7 +38,8 @@ export async function schedulerIndicator(client: HealthRedisReader, input: Sched
     ? { prefix: raw.prefix, schedulers: int(raw.schedulers), missing: int(raw.missing) ?? 0, reconciledAt: int(raw.reconciledAt), registration: raw.registration === 'api' ? 'API' : 'Worker' }
     : null;
   const prefix = report?.prefix ?? input.fallbackPrefix;
-  const perQueue = await Promise.all(input.scanQueues.map((q) => client.zcard(`${prefix}:${q}:repeat`)));
+  const queueClient = input.queueClient ?? client;
+  const perQueue = await Promise.all(input.scanQueues.map((q) => queueClient.zcard(`${prefix}:${q}:repeat`)));
   const live = perQueue.reduce((sum, n) => sum + Number(n), 0);
   const age = report?.reconciledAt ? heartbeatAgeSeconds(String(report.reconciledAt), (input.nowMs ?? Date.now)()) : null;
   const expected = report?.schedulers !== null && report?.schedulers !== undefined ? report.schedulers + report.missing : null;

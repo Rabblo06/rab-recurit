@@ -3,6 +3,7 @@ import { join, relative, sep } from 'node:path';
 
 import { AuditAction } from '../audit/audit.service';
 import { PRIVILEGED_COPY_AUDIT_ACTION, PRIVILEGED_COPY_SKIPPED_AUDIT_ACTION } from '../../../database/typeorm/workspace-schema/backfill/privileged-copy';
+import { AUDIT_SHIP_NOT_ENQUEUED_ACTIONS_V1 } from '../../../database/typeorm/core/audit-ship-outbox-sql';
 import { classifyAuditAction, LOGIN_FAILED_EVENT_TYPE, NOT_SHIPPED_AUDIT_ACTIONS, SECURITY_AUDIT_CATEGORIES, SHIPPED_AUDIT_ACTIONS } from './security-audit-event-catalogue';
 
 /**
@@ -124,5 +125,20 @@ describe('security audit event catalogue (X1.1)', () => {
 
   it('every shipped action is a valid sink event type', () => {
     for (const action of shipped) expect(action).toMatch(/^[a-z][a-z0-9_]*(\.[a-z0-9_]+){1,5}$/);
+  });
+  // #432 outbox (owner decision O1 (a), SQL-REVIEW §85.9): the audit_log enqueue trigger skips the actions frozen in
+  // AUDIT_SHIP_NOT_ENQUEUED_ACTIONS_V1 (a migration never changes after merge). A SHIPPED action on that list would never be
+  // durable: hard failure. A NOT_SHIPPED action missing from it is only enqueued and acked without an emit (fail closed,
+  // an extra insert and delete): reported, not failed.
+  it('the outbox trigger skips no shipped action (frozen not-enqueued list)', () => {
+    const frozen = new Set(AUDIT_SHIP_NOT_ENQUEUED_ACTIONS_V1);
+    expect(shipped.filter((action) => frozen.has(action))).toEqual([]);
+    expect([...AUDIT_SHIP_NOT_ENQUEUED_ACTIONS_V1].sort()).toEqual([...AUDIT_SHIP_NOT_ENQUEUED_ACTIONS_V1]);
+    expect(new Set(AUDIT_SHIP_NOT_ENQUEUED_ACTIONS_V1).size).toBe(AUDIT_SHIP_NOT_ENQUEUED_ACTIONS_V1.length);
+    const enqueuedAnyway = NOT_SHIPPED_AUDIT_ACTIONS.filter((action) => !frozen.has(action));
+    if (enqueuedAnyway.length) {
+      // eslint-disable-next-line no-console
+      console.warn(`audit ship outbox: ${enqueuedAnyway.length} not-shipped action(s) are enqueued and acked without an emit: ${enqueuedAnyway.join(', ')}`);
+    }
   });
 });

@@ -550,7 +550,7 @@ describeIfDb('worker event idempotency (integration)', () => {
   });
 
   describe('no-show — the ledger adds real cross-replica protection this job never had before', () => {
-    it('FIVE concurrent worker cycles for the same overdue assignment flip to NO_SHOW exactly once, with exactly one notification and one audit row', async () => {
+    it('FIVE concurrent worker cycles for the same overdue assignment flag the no-show exactly once (seat stays CONFIRMED, BUG-004), with exactly one notification and one audit row', async () => {
       const fx = await seedOrgFixture('noshowconcurrent');
       const startsAt = new Date(Date.now() - 45 * 60 * 1000); // started 45 minutes ago — past the 30-minute grace period
       const { assignmentId } = await seedConfirmedAssignment(fx, startsAt, new Date(startsAt.getTime() + 8 * 3600 * 1000));
@@ -573,7 +573,7 @@ describeIfDb('worker event idempotency (integration)', () => {
       const assignment = await withContext({ organisationId: fx.organisationId, workspaceId: fx.workspaceId, userId: fx.managerUserId }, (m) =>
         m.findOneByOrFail(ShiftAssignment, { id: assignmentId }),
       );
-      expect(assignment.status).toBe(ShiftAssignmentStatus.NO_SHOW);
+      expect(assignment.status).toBe(ShiftAssignmentStatus.CONFIRMED); // BUG-004 (W4 (a)): a flag, not a status change
 
       const notifications = await withContext({ organisationId: fx.organisationId, workspaceId: fx.workspaceId, userId: fx.managerUserId }, (m) =>
         m.find(Notification, { where: { relatedEntityType: 'shift_assignment', relatedEntityId: assignmentId, type: NotificationType.SHIFT_ASSIGNMENT_NO_SHOW } }),
@@ -623,7 +623,7 @@ describeIfDb('worker event idempotency (integration)', () => {
       expect(auditRow[0]!.metadata.managerResolutionSource).toBe('assigned_by');
     });
 
-    it('both notification channels disabled: the assignment still flips to NO_SHOW exactly once and the worker_event still completes', async () => {
+    it('both notification channels disabled: the no-show is still flagged exactly once (worker_event completes) and the seat stays CONFIRMED', async () => {
       const fx = await seedOrgFixture('noshowbothoff');
       const startsAt = new Date(Date.now() - 45 * 60 * 1000);
       const { assignmentId } = await seedConfirmedAssignment(fx, startsAt, new Date(startsAt.getTime() + 8 * 3600 * 1000));
@@ -642,7 +642,7 @@ describeIfDb('worker event idempotency (integration)', () => {
       const assignmentAfterSecond = await withContext({ organisationId: fx.organisationId, workspaceId: fx.workspaceId, userId: fx.managerUserId }, (m) =>
         m.findOneByOrFail(ShiftAssignment, { id: assignmentId }),
       );
-      expect(assignmentAfterSecond.status).toBe(ShiftAssignmentStatus.NO_SHOW); // still exactly the one flip — status transition itself excludes reprocessing
+      expect(assignmentAfterSecond.status).toBe(ShiftAssignmentStatus.CONFIRMED); // BUG-004: never flipped; the no-show ledger (not the status) excludes reprocessing
     });
 
     // VENUE MANAGER PER-STAFF ASSIGNMENT-TIME VERIFICATION — case 3: no-show
@@ -677,8 +677,8 @@ describeIfDb('worker event idempotency (integration)', () => {
       await withContext(ctx, (m) => m.update(ShiftAssignment, assignmentId, { period: toTstzRange(new Date(Date.now() - 45 * 60 * 1000), parentEnd) }));
       await runShiftMonitorCycle(adminDataSource, tenantContext, notificationService, auditService, 0);
       expect((await workerEventStatus(fx, `no-show:${assignmentId}`))?.status).toBe('completed');
-      const flipped = await withContext(ctx, (m) => m.findOneByOrFail(ShiftAssignment, { id: assignmentId }));
-      expect(flipped.status).toBe(ShiftAssignmentStatus.NO_SHOW);
+      const flagged = await withContext(ctx, (m) => m.findOneByOrFail(ShiftAssignment, { id: assignmentId }));
+      expect(flagged.status).toBe(ShiftAssignmentStatus.CONFIRMED); // BUG-004: flagged via the ledger, seat stays confirmed
     });
   });
 

@@ -4,6 +4,11 @@
 >
 > **O1 (one image, 2026-11-05).** The API and the Worker are one image whose default user is the non-root `node` (1000), so a platform that drops `user:` no longer runs the Worker as root. The other dropped keys (read-only root, capabilities, no-new-privileges, PID limits, tmpfs, init) still make OpenShip unsupported. The rows below describe the earlier two-image, launcher-based deployment.
 
+> **Compose split (owner decisions 2026-12-19, 3.1-3.5; audit X14).** The bundled `db` and its data volume moved into
+> `docker-compose.bundled-db.yml`, which `docker-compose.image.yml` and `docker-compose.production.yml` pull in with
+> `include:`. OpenShip with your own database (e.g. Neon) imports **`docker-compose.external-db.yml`** instead: a standalone
+> copy of `docker-compose.production.yml` with no `db`, no `include:` and no bundled-db volume or network. See §7.
+
 Status: analysis from public source, 2026-11-03. Owner decision R5: verify every H6 restriction against OpenShip and
 never drop a security setting silently. Nothing was deployed, imported or connected.
 
@@ -160,3 +165,36 @@ grep -n "UNSUPPORTED_SERVICE_KEYS" -A 50 packages/platform/src/engine/lib/compos
 If `user`, `read_only`, `tmpfs`, `cap_drop`, `cap_add`, `security_opt` or `pids_limit` leaves the unsupported table, check
 that `docker.ts` really sends the matching `HostConfig` field before relying on it. Repeat the runtime proof: the API's
 and the launcher's "runtime isolation as declared" line must appear.
+
+## 7. Compose split: which file OpenShip imports (owner decisions 2026-12-19, 3.1-3.5; audit X14)
+
+Since the compose split, OpenShip with your own database (Neon on the temporary deployment) imports
+**`packages/rab-docker/docker-compose.external-db.yml`**, not `docker-compose.production.yml`.
+
+| Item | What it is | Why |
+|---|---|---|
+| `docker-compose.bundled-db.yml` | The bundled PostgreSQL `db` and its data volume `crewflow-db-data`, and nothing else. | 3.1: one definition of the bundled db, shared by the image and production files. |
+| `include:` in `docker-compose.image.yml` and `docker-compose.production.yml` | Exactly `include:` / `  - docker-compose.bundled-db.yml` (the local file, short form, one entry). | 3.1. `scripts/compose-include.cjs` refuses an `include:` anywhere else, any other form (another file, `../`, an absolute path, a git or OCI source, the long form, a second entry), and an `include:` or any extra top-level key inside the included file. Compose resolves the path against the **project directory** (the first `-f` file's directory unless `--project-directory` says otherwise), so keep the two files side by side. |
+| `docker-compose.external-db.yml` | A standalone copy of `docker-compose.production.yml` without the bundled db: no `include:`, no `db`, no `crewflow-db-data` / `crewflow-db-ca` volume and no mount of them, no internal `crewflow-db` network. `CREWFLOW_BUNDLED_DB` is the literal `'0'` on db-setup and db-harden, and the bundled superuser URL (`CREWFLOW_BUNDLED_DB_ADMIN_URL`, the only user of `PG_DATABASE_PASSWORD`) is gone. Everything else is word for word production's (#430's Redis setup, R6's `NOTIFICATION_UNREAD_CACHE_ENABLED=false`, every pinned value). | 3.3 / 3.4 / X14. OpenShip parses compose files itself, drops `env_file` and does not document `include:` (owner: it ignores it), so the file must work on its own. `scripts/compose-external-db.cjs` derives it from production.yml and fails CI on any other difference (text and parsed YAML); it renders standalone in an empty project directory in CI. |
+| `CREWFLOW_BUNDLED_DB=0` where the bundled db runs | The `db` entrypoint refuses it first (exit 64, before the password check, the lock and the volume): only exactly `1` (unset = `1`) runs the bundled db. | 3.2 (b). With plain Compose the db has 0 replicas when the switch is 0 and never starts; OpenShip ignores `deploy.replicas` (top of this file), so on the old file the db container would start and now refuses instead. The gates check that db's own `CREWFLOW_BUNDLED_DB` renders exactly its replica count. |
+
+**On OpenShip with `docker-compose.external-db.yml`:**
+
+- There is no `db` service, so the earlier "switch `db` off in OpenShip" step is no longer needed, and no
+  `depends_on` points at a missing container.
+- `PG_DATABASE_URL` must name your own database. If it is left on the default (host `db`), db-setup refuses at once
+  (exit 64: `CREWFLOW_BUNDLED_DB=0 (your own database) but PG_DATABASE_URL still names the bundled host db`) and rab-api
+  does not start: fail closed. `PG_DATABASE_PASSWORD` is not used by this file.
+- `CREWFLOW_BUNDLED_DB` cannot be switched back on from the platform's variables: it is a literal in the file.
+- Everything in §3 and §4 about the dropped security keys still applies (the same services and keys as production).
+- NOT VERIFIED on a running OpenShip: how it re-scans a project whose compose file path changes (W10 step 1 below).
+
+**Caution before the switch.** Redeploying the temporary OpenShip project from `docker-compose.production.yml` after this
+change is not equivalent to before: OpenShip ignores `include:`, so the bundled `db` would be missing from the import,
+and a `db` container started with `CREWFLOW_BUNDLED_DB=0` refuses to run. Switch the path first (W10).
+
+**Owner step (3.5 / W10), in this order.** Nothing here was done by the change itself; OpenShip was not touched.
+
+1. Confirm your OpenShip version and how it re-scans the compose file after the path changes.
+2. Stop the `db` service, and back up its volume.
+3. In OpenShip, set Compose file → Path to `packages/rab-docker/docker-compose.external-db.yml`, press Scan.

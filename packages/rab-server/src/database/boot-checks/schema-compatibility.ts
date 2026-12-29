@@ -4,7 +4,8 @@
  *   API / Worker jobs / CLI   database-boot-gates.ts gate 7 (via assertNoPendingMigrations) and the API prestart
  *                             (scripts/check-pending-migrations.ts)
  *   (In-process provisioner   removed in Part C4: workspace schemas are built only on the server, whose
- *                             core.provision_workspace body gate 7 checks; the 'provisioner' rules stay for that role)
+ *                             core.provision_workspace body gate 7 checks; its 'provisioner' rules were removed with the
+ *                             process role, one-URL plan Stream 2)
  *   rab-migrate               scripts/migrate/locked-migration-runner.ts (ledger, before applying) and
  *                             scripts/migrate/deploy-post-checks.ts (provision function + READY workspaces, after applying)
  *
@@ -18,7 +19,7 @@
  *   function    `core.provision_workspace(uuid)`'s app_version literal (pg_proc.prosrc) through the frozen map in
  *               workspace-schema/provision-function-versions.ts, vs LATEST_WORKSPACE_MODULE_VERSION   (d1 unknown,
  *               d2 behind, d3 ahead)
- *   workspaces  READY workspaces' `module_version` vs LATEST (provisioner and rab-migrate only; the API/Worker check
+ *   workspaces  READY workspaces' `module_version` vs LATEST (rab-migrate only; the API/Worker check
  *               the module version per request in SchemaResolverService instead)   (c1 behind, c2 ahead)
  *
  * The policy per process is the table below (POLICIES). Principle: refuse whatever can corrupt data, attest a wrong
@@ -29,7 +30,7 @@ import { RETIRED_MIGRATIONS } from '../typeorm/core/retired-migrations';
 import { describeProvisionFunctionState, ProvisionFunctionState, readProvisionFunctionState } from '../typeorm/workspace-schema/provision-function-versions';
 import { codeWorkspaceStructureLevel } from '../../engine/core-modules/upgrade/workspace-structure-level';
 
-export type CompatibilityProcess = 'api' | 'worker' | 'cli' | 'provisioner' | 'migrate-apply' | 'migrate-check';
+export type CompatibilityProcess = 'api' | 'worker' | 'cli' | 'migrate-apply' | 'migrate-check';
 /** 'refuse-in-production': refuse when the process is production, warn otherwise. */
 export type Verdict = 'refuse' | 'warn' | 'ignore' | 'refuse-in-production';
 
@@ -84,18 +85,6 @@ export const POLICIES: Readonly<Record<CompatibilityProcess, CompatibilityPolicy
     workspaceBehind: 'ignore',
     workspaceAhead: 'ignore',
   },
-  // The TypeScript provisioner builds schemas at ITS OWN LATEST: on a database at a newer level it would create a mixed
-  // fleet its verifier cannot check, so every "ahead" refuses. Behind workspaces are the migrator's job, not a refusal.
-  provisioner: {
-    pending: 'refuse',
-    ledgerAhead: 'refuse',
-    ledgerInterleaved: 'refuse',
-    functionUnknown: 'refuse',
-    functionBehind: 'refuse',
-    functionAhead: 'refuse',
-    workspaceBehind: 'ignore',
-    workspaceAhead: 'refuse',
-  },
   // deploy-prepare without approval: reports; an older image must still be able to look at a newer ledger.
   'migrate-check': {
     pending: 'ignore',
@@ -137,6 +126,12 @@ export class SchemaCompatibilityError extends Error {
     readonly gate: 'pending-migrations' | 'schema-compatibility',
     readonly findings: readonly CompatibilityFinding[],
     message: string,
+    /**
+     * Set ONLY by readLedgerNames when `core.migrations` could not be read: that read's SQLSTATE ('no-sqlstate' when the
+     * error carried none). The Worker's bounded empty-database wait (rab-worker schema-wait.ts, BUG-020) looks only at
+     * '42P01' here, and then still classifies the database before it waits; every other value stays a refusal.
+     */
+    readonly ledgerSqlState?: string,
   ) {
     super(message);
     this.name = 'SchemaCompatibilityError';
@@ -307,7 +302,7 @@ export async function readLedgerNames(query: CompatibilityQuery, label: string):
     return rows.map((r) => r.name);
   } catch (error) {
     const code = (error as { code?: string })?.code ?? 'no-sqlstate';
-    throw new SchemaCompatibilityError('pending-migrations', [], `Refusing to start the ${label}: the migration ledger could not be read (SQLSTATE ${code}).`);
+    throw new SchemaCompatibilityError('pending-migrations', [], `Refusing to start the ${label}: the migration ledger could not be read (SQLSTATE ${code}).`, code);
   }
 }
 

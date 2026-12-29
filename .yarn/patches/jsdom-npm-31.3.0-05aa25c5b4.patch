@@ -1,0 +1,15 @@
+diff --git a/lib/jsdom/browser/Window.js b/lib/jsdom/browser/Window.js
+index 4e60ee668661744cd7fdeaa5459a9aa1fcc15ef1..f7d2a1739360e1cccdc3e59d2abe1b27855aaba3 100644
+--- a/lib/jsdom/browser/Window.js
++++ b/lib/jsdom/browser/Window.js
+@@ -444,7 +444,9 @@ function installOwnProperties(window, { settings, documentOptions, commonForOrig
+     // [LegacyUnforgeable]:
+     window: { configurable: false },
+     document: { configurable: false },
+-    location: { configurable: false },
++    // Crewflow patch (rab-front's Jest environment only): `location` stays configurable, as it was up to jsdom 20,
++    // so specs can stand in for navigation (location.replace / reload) that jsdom does not implement.
++    location: { configurable: true },
+     top: { configurable: false },
+   });
+ 

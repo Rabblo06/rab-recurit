@@ -40,7 +40,8 @@ import { toTstzRange } from '@rab/server/modules/scheduling/utils/tstzrange';
 import { StaffProfile } from '@rab/server/modules/staff/entities/staff-profile.entity';
 import { Venue } from '@rab/server/modules/venue/entities/venue.entity';
 import { isLockUnavailable } from '../helpers/legacy-discovery-lock';
-import { runReplacementStaffCycle } from '../../queues/rab-offers/replacement-staff.job';
+import { SHIFT_ACTION_WINDOW_HOURS } from '@rab/server/modules/scheduling/utils/shift-action-window';
+import { REPLACEMENT_SCAN_WINDOW_HOURS, runReplacementStaffCycle } from '../../queues/rab-offers/replacement-staff.job';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { generateFixturePassword } from './helpers/fixture-password';
 import { integrationTestDatabaseReady } from '@rab/server/database/typeorm/core/integration-test-database-gate';
@@ -394,6 +395,13 @@ describeIfDb('replacement-staff workflow (integration)', () => {
   // ===================================================================
   // A. Request creation idempotency (worker)
   // ===================================================================
+  /** YYYY-MM-DD of next year's first Thursday on or after 16 July: always BST, always in the future. */
+  function futureBstThursday(): string {
+    const d = new Date(Date.UTC(new Date().getUTCFullYear() + 1, 6, 16));
+    while (d.getUTCDay() !== 4) d.setUTCDate(d.getUTCDate() + 1);
+    return d.toISOString().slice(0, 10);
+  }
+
   describe('A. request creation idempotency', () => {
     it('A1: two concurrent worker cycles for the same decline create exactly one replacement_request row', async () => {
       const fx = await seedOrgFixture('idemA1');
@@ -452,6 +460,25 @@ describeIfDb('replacement-staff workflow (integration)', () => {
         m.findOne(ReplacementRequest, { where: { declinedShiftAssignmentId: fixture.declinedAssignmentId } }),
       );
       expect(row).toBeNull();
+    });
+
+    it('A6 (SW-2): a decline on a shift that ended more than SHIFT_ACTION_WINDOW_HOURS (5 h) ago is never discovered; one that ended inside the window still is', async () => {
+      // Nothing can be done for a shift that ended over 5 h ago: sending, accepting and confirming an offer are all refused
+      // past end + SHIFT_ACTION_WINDOW_HOURS (assertShiftActionWindowOpen), and an approved replacement sends an offer.
+      expect(REPLACEMENT_SCAN_WINDOW_HOURS).toBe(SHIFT_ACTION_WINDOW_HOURS);
+      expect(SHIFT_ACTION_WINDOW_HOURS).toBe(5);
+      const fx = await seedOrgFixture('idemA6');
+      const declining = await seedStaff(fx, 'declining');
+      const HOUR = 3600 * 1000;
+      const outside = await seedDeclinedOfferShift(fx, declining, { startsAt: new Date(Date.now() - 14 * HOUR), endsAt: new Date(Date.now() - 6 * HOUR) });
+      const inside = await seedDeclinedOfferShift(fx, declining, { startsAt: new Date(Date.now() - 12 * HOUR), endsAt: new Date(Date.now() - 4 * HOUR) });
+      await runReplacementStaffCycle(adminDataSource, tenantContext, notificationService, auditService);
+      const rowFor = (fixture: DeclinedOfferFixture) =>
+        withContext({ organisationId: fx.organisationId, workspaceId: fx.workspaceId, userId: fx.managerUserId }, (m) =>
+          m.findOne(ReplacementRequest, { where: { declinedShiftAssignmentId: fixture.declinedAssignmentId } }),
+        );
+      expect(await rowFor(outside)).toBeNull();
+      expect(await rowFor(inside)).not.toBeNull();
     });
   });
 
@@ -576,7 +603,9 @@ describeIfDb('replacement-staff workflow (integration)', () => {
       // particular date, so pick a date where the UTC and BST calendar dates
       // actually differ: 2026-07-16T23:30:00Z is UTC Thursday 16th, but BST
       // local time is 00:30 on Friday 17th — a genuinely different weekday.
-      const startsAt = new Date('2026-07-16T23:30:00.000Z'); // UTC Thu, London Fri
+      // Backend speed sweep SW-2: the scan reads only shifts that end after now() - 5 h, so the fixture is a FUTURE BST
+      // Thursday (next year's first Thursday on/after 16 July), not a fixed 2026 date that has since passed.
+      const startsAt = new Date(`${futureBstThursday()}T23:30:00.000Z`); // UTC Thu, London Fri
       const candidate = await seedStaff(fx, 'fridayOnly', { availableDays: ['Friday'] });
       const fixture = await seedDeclinedOfferShift(fx, declining, { startsAt, endsAt: new Date(startsAt.getTime() + 4 * 3600 * 1000) });
       await runReplacementStaffCycle(adminDataSource, tenantContext, notificationService, auditService);
@@ -591,7 +620,7 @@ describeIfDb('replacement-staff workflow (integration)', () => {
     it('B6b: the same Friday-only candidate is NOT ELIGIBLE (listed with the reason) for a genuinely Thursday (UTC and London agree) shift', async () => {
       const fx = await seedOrgFixture('eligB6b');
       const declining = await seedStaff(fx, 'declining');
-      const startsAt = new Date('2026-07-16T10:00:00.000Z'); // 11:00 BST, still Thursday in both zones
+      const startsAt = new Date(`${futureBstThursday()}T10:00:00.000Z`); // 11:00 BST, still Thursday in both zones
       const candidate = await seedStaff(fx, 'fridayOnly', { availableDays: ['Friday'] });
       const fixture = await seedDeclinedOfferShift(fx, declining, { startsAt, endsAt: new Date(startsAt.getTime() + 4 * 3600 * 1000) });
       await runReplacementStaffCycle(adminDataSource, tenantContext, notificationService, auditService);

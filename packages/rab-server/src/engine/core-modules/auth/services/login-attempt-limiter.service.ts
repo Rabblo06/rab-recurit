@@ -5,6 +5,7 @@ import { EnvironmentService } from '../../environment/environment.service';
 import { TOKEN_BUCKET_SCRIPT, TokenBucketDecision, TokenBucketSpec } from '../../rate-limit/token-bucket';
 import { isRateLimitBypassEnabled } from '../../throttler/rate-limit-bypass';
 import { AuthCacheRedisClientProvider } from './auth-cache-redis-client.provider';
+import { maskRedisSecrets } from '../../../worker-shared/redis-connection-profiles';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -19,6 +20,10 @@ const UNAVAILABLE_RETRY_AFTER_SECONDS = 5;
  * The route also keeps its per-IP @Throttle (10/min).
  */
 export const ADMIN_MFA_RESET_LIMIT = { capacity: 5, windowMs: 60 * 60 * 1000 } as const;
+/** Admin sign-in like Twenty, PR 4 (Twenty two-factor-authentication-recovery-code.constant.ts): recovery-code redemptions per member. */
+export const RECOVERY_CODE_REDEMPTION_LIMIT = { capacity: 5, windowMs: 15 * 60 * 1000 } as const;
+/** Admin sign-in like Twenty, PR 4: one-time recovery codes issued per issuer (CEO or platform administrator). */
+export const ISSUED_RECOVERY_CODE_ISSUE_LIMIT = { capacity: 10, windowMs: 60 * 60 * 1000 } as const;
 
 /**
  * Wave 1 lane A — finding D-A1 (targeted login lockout). Owner decision: "per email + IP, slowing down".
@@ -150,6 +155,51 @@ export class LoginAttemptLimiterService {
   }
 
   /**
+   * Admin sign-in like Twenty, PR 4: one recovery-code attempt at the sign-in challenge (a backup code or an issued
+   * one-time code: any input shaped like a recovery code). Per USER, RECOVERY_CODE_REDEMPTION_LIMIT, on top of the
+   * per-user code bucket. Debited BEFORE the code is checked, so a wrong code still costs the attempt. 429
+   * MFA_RECOVERY_RATE_LIMITED (state `locked`, Retry-After) or the shared fail-closed 503.
+   */
+  async admitRecoveryCodeAttempt(userId: string): Promise<void> {
+    if (this.skipped()) return;
+    const decision = await this.consume([{ scope: 'mfa-recovery', identifier: userId, capacity: RECOVERY_CODE_REDEMPTION_LIMIT.capacity, windowMs: RECOVERY_CODE_REDEMPTION_LIMIT.windowMs, cost: 1 }]);
+    if (!decision.admitted) {
+      const retryAfter = Math.max(1, Math.ceil(decision.retryAfterMs / 1000));
+      throw new HttpException(
+        {
+          statusCode: HttpStatus.TOO_MANY_REQUESTS,
+          code: 'MFA_RECOVERY_RATE_LIMITED',
+          state: 'locked',
+          message: 'Too many recovery code attempts. Please try again later.',
+          retryAfter,
+        },
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+  }
+
+  /**
+   * Admin sign-in like Twenty, PR 4: one issued recovery code by `issuerUserId` (ISSUED_RECOVERY_CODE_ISSUE_LIMIT).
+   * 429 MFA_RECOVERY_ISSUE_RATE_LIMITED (Retry-After) or the shared fail-closed 503.
+   */
+  async admitIssuedRecoveryCode(issuerUserId: string): Promise<void> {
+    if (this.skipped()) return;
+    const decision = await this.consume([{ scope: 'mfa-recovery-issue', identifier: issuerUserId, capacity: ISSUED_RECOVERY_CODE_ISSUE_LIMIT.capacity, windowMs: ISSUED_RECOVERY_CODE_ISSUE_LIMIT.windowMs, cost: 1 }]);
+    if (!decision.admitted) {
+      const retryAfter = Math.max(1, Math.ceil(decision.retryAfterMs / 1000));
+      throw new HttpException(
+        {
+          statusCode: HttpStatus.TOO_MANY_REQUESTS,
+          code: 'MFA_RECOVERY_ISSUE_RATE_LIMITED',
+          message: 'You have issued several recovery codes recently. Try again later.',
+          retryAfter,
+        },
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+  }
+
+  /**
    * Account security step 1 (P4): one admin reset attempt by `actorUserId` (ADMIN_MFA_RESET_LIMIT). Debited BEFORE the
    * proof is checked, so a bad password or code still costs the attempt. 429 MFA_RESET_RATE_LIMITED (Retry-After) or the
    * shared fail-closed 503. Skipped by the one bypass switch exactly like every other bucket here.
@@ -186,7 +236,7 @@ export class LoginAttemptLimiterService {
         .set(this.keyFor('known-ip', pair), '1', 'PX', this.env.get('AUTH_LOGIN_KNOWN_IP_TTL_DAYS') * DAY_MS)
         .exec();
     } catch (error) {
-      this.logger.warn(`login limiter: could not record a successful sign-in (${(error as Error).message})`);
+      this.logger.warn(`login limiter: could not record a successful sign-in (${maskRedisSecrets((error as Error).message)})`);
     }
   }
 
@@ -221,7 +271,7 @@ export class LoginAttemptLimiterService {
   }
 
   private unavailable(error: unknown): ServiceUnavailableException {
-    this.logger.warn(`login limiter unavailable (Redis): ${(error as Error)?.message ?? 'unknown error'}; sign-in refused with 503`);
+    this.logger.warn(`login limiter unavailable (Redis): ${maskRedisSecrets((error as Error)?.message ?? 'unknown error')}; sign-in refused with 503`);
     return new ServiceUnavailableException({
       statusCode: HttpStatus.SERVICE_UNAVAILABLE,
       code: 'RATE_LIMIT_UNAVAILABLE',

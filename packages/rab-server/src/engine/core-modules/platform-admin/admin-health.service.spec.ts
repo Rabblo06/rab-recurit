@@ -9,15 +9,17 @@ import { DATABASE_INDICATOR_SQL } from './indicators/database.indicator';
  * 5-minute audit dedupe and the manual-Refresh row, the in-process 10 s cache (no Redis write), and failure isolation (one
  * failing dependency turns its own cards `unavailable`, the report still answers).
  */
-const READ_ONLY = new Set(['info', 'get', 'hgetall', 'llen', 'zcard']);
+const READ_ONLY = new Set(['info', 'get', 'hgetall', 'hget', 'llen', 'lindex', 'zcard']);
 
-function setup(opts: { redisDown?: boolean; dbDown?: boolean; admin?: boolean; auditFails?: boolean; auditHangs?: boolean; slowDbMs?: number; upgrades?: unknown } = {}) {
+function setup(opts: { redisDown?: boolean; dbDown?: boolean; admin?: boolean; auditFails?: boolean; auditHangs?: boolean; slowDbMs?: number; upgrades?: unknown; queueUrl?: string } = {}) {
   const redisCalls: string[] = [];
   const answers: Record<string, (arg: string) => unknown> = {
     info: (section) => (section === 'server' ? 'redis_version:7.2.4\r\n' : 'used_memory:1024\r\nmaxmemory:0\r\n'),
     get: () => String(Date.now()),
     hgetall: () => ({}),
+    hget: () => null,
     llen: () => 0,
+    lindex: () => null,
     zcard: () => 0,
   };
   const client = new Proxy({} as Record<string, unknown>, {
@@ -37,7 +39,7 @@ function setup(opts: { redisDown?: boolean; dbDown?: boolean; admin?: boolean; a
     if (sql === DATABASE_INDICATOR_SQL) return [{ connections: 5, max_connections: 100, superuser_reserved_connections: 3, reserved_connections: 0, server_version_num: 160004 }];
     return [];
   });
-  const env: Record<string, unknown> = { APP_VERSION: '2.4.0', REDIS_URL: 'redis://:pw@redis:6379', EMAIL_DRIVER: 'LOGGER', STORAGE_DRIVER: 'LOCAL', NODE_ENV: 'test', WORKER_SCHEDULER: 'interval' };
+  const env: Record<string, unknown> = { APP_VERSION: '2.4.0', REDIS_URL: 'redis://:pw@redis:6379', EMAIL_DRIVER: 'LOGGER', STORAGE_DRIVER: 'LOCAL', NODE_ENV: 'test', WORKER_SCHEDULER: 'interval', REDIS_QUEUE_URL: opts.queueUrl };
   const record = jest.fn(async () => {
     if (opts.auditHangs) await new Promise<void>(() => undefined);
     if (opts.auditFails) throw new Error('audit insert failed');
@@ -78,7 +80,7 @@ describe('AdminHealthService (X2.4)', () => {
     expect(card(report, 'redis').detail).toContain('Redis 7.2.4');
   });
 
-  it('read-only on Redis: only info/get/hgetall/llen/zcard are ever called (no cache SET any more)', async () => {
+  it('read-only on Redis: only info/get/hgetall/hget/llen/lindex/zcard are ever called (no cache SET any more)', async () => {
     const { service, redisCalls } = setup();
     const report = await service.report(actor, { refresh: true });
     expect(report.cards.filter((c) => ['redis', 'worker', 'scheduler', 'provisioner'].includes(c.key)).every((c) => c.status !== 'unavailable')).toBe(true);
@@ -186,6 +188,23 @@ describe('AdminHealthService (X2.4)', () => {
     expect(card(report, 'database').status).toBe('healthy');
     expect(card(report, 'api').status).toBe('healthy');
     expect(JSON.stringify(report)).not.toMatch(/planted|ECONNREFUSED/);
+  });
+
+  it('Step 6: REDIS_QUEUE_URL set and that Redis down: the redis card is degraded and says so; the worker card (queue keys) is unavailable; the heartbeat cards still read REDIS_URL', async () => {
+    const { service, redisCalls } = setup({ queueUrl: 'redis://127.0.0.1:1' });
+    try {
+      const report = await service.report(actor, { refresh: true });
+      expect(card(report, 'redis').status).toBe('degraded');
+      expect(card(report, 'redis').facts).toContainEqual({ label: 'Queue Redis', value: 'Not reachable' });
+      expect(card(report, 'worker')).toMatchObject({ status: 'unavailable', detail: 'Not reachable.' });
+      expect(card(report, 'provisioner').status).not.toBe('unavailable');
+      // The REDIS_URL client still answered the cache figures and the heartbeat.
+      expect(redisCalls).toContain('info');
+      expect(redisCalls).toContain('get');
+      expect(JSON.stringify(report)).not.toMatch(/127\.0\.0\.1|ECONNREFUSED|redis:\/\//);
+    } finally {
+      await service.onModuleDestroy();
+    }
   });
 
   it('database down: only the database card is unavailable; the report still answers', async () => {

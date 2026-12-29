@@ -23,7 +23,10 @@ import { OWNER_LOGIN_CREATEROLE_MARK_SQL, ownerLoginCreateRoleExpiryProblems, ow
  *   - returns the snapshot, the baseline for the monitor.
  * Monitor (`SemanticPostureMonitor`, started by the API / Worker after boot):
  *   - every `intervalMs` (default 30 min; an explicit 1-60 min: SEMANTIC_MONITOR_*_INTERVAL_MS; idle-quiet,
- *     perf/idle-health-readyz — it was 5 min / 30 s, which kept a scale-to-zero database awake): the full posture (objects,
+ *     perf/idle-health-readyz — it was 5 min / 30 s, which kept a scale-to-zero database awake), on the multiples of the
+ *     interval on the epoch (perf step 7: the API's and the Worker's checks run at the same instants as the Worker's other
+ *     aligned background work, hh:00 and hh:30 UTC by default, instead of each at its own boot phase; the first running
+ *     check comes at most one interval after start, as before, never later): the full posture (objects,
  *     workspaces, roles) is compared with the boot baseline, and the owner-login role rules (backdoor logins, reachability,
  *     inventory) are re-run. Never per request and never per health check: /readyz reads only `ready()` (memory);
  *   - on drift: `ready()` turns false (the readiness endpoint reports unready, so an orchestrator stops routing / restarts
@@ -104,6 +107,15 @@ export function postureMonitorIntervalMsFromEnv(env: Record<string, string | und
   return ms;
 }
 
+/**
+ * Perf step 7: the next running check, the first multiple of `intervalMs` on the epoch strictly after `afterMs`. Every API
+ * and Worker process with the same interval checks at the same instants, together with the Worker's aligned scans.
+ */
+export function nextAlignedCheckAt(afterMs: number, intervalMs: number): number {
+  if (!Number.isInteger(intervalMs) || intervalMs <= 0) throw new Error('posture monitor: the interval must be a positive whole number of ms');
+  return (Math.floor(afterMs / intervalMs) + 1) * intervalMs;
+}
+
 /** The interval the monitor actually uses: the 30-minute default when none is given, otherwise kept within 1-60 minutes. */
 export function semanticMonitorIntervalMs(intervalMs?: number): number {
   const wanted = intervalMs === undefined || !Number.isFinite(intervalMs) ? SEMANTIC_MONITOR_DEFAULT_INTERVAL_MS : intervalMs;
@@ -120,6 +132,8 @@ export interface SemanticMonitorOptions {
   processLabel: string;
   /** Production: rule 1 also refuses ownership of the current database (owner decision 2026-11-19; owner-login-posture.ts). */
   production?: boolean;
+  /** Test seam: the clock the aligned schedule reads (default Date.now). */
+  now?: () => number;
 }
 
 export interface SemanticMonitorState {
@@ -154,12 +168,30 @@ export class SemanticPostureMonitor {
     if (this.timer) return;
     // No interval passed (the API and the Worker pass none): the environment setting, else the 30-minute default.
     const interval = semanticMonitorIntervalMs(this.options.intervalMs ?? postureMonitorIntervalMsFromEnv(process.env, this.options.log));
-    this.timer = setInterval(() => void this.checkOnce(), interval);
-    this.timer.unref();
+    this.scheduleNext(interval, -Infinity);
+  }
+
+  /**
+   * Perf step 7: one timer at a time, each for the next aligned slot (nextAlignedCheckAt), re-armed after it fires. A timer
+   * that fires a few ms early still waits for the FOLLOWING slot (never two checks for one slot); a process that slept
+   * past several slots checks once at the next one. The gap between two checks is never more than one interval.
+   */
+  private scheduleNext(interval: number, lastSlot: number): void {
+    const now = (this.options.now ?? Date.now)();
+    const slot = nextAlignedCheckAt(Math.max(now, lastSlot), interval);
+    // Review L2: the delay is never more than one interval, even when the wall clock stepped back (an NTP step, a VM
+    // resume): the check then comes one interval after the last one, and re-aligns once the clock passes the slot again.
+    const timer = setTimeout(() => {
+      if (this.timer !== timer) return; // stopped (or restarted) meanwhile
+      void this.checkOnce();
+      this.scheduleNext(interval, slot);
+    }, Math.min(interval, Math.max(0, slot - now)));
+    timer.unref();
+    this.timer = timer;
   }
 
   stop(): void {
-    if (this.timer) clearInterval(this.timer);
+    if (this.timer) clearTimeout(this.timer);
     this.timer = null;
   }
 

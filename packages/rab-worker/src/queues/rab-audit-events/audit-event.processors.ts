@@ -1,6 +1,7 @@
 import { Job } from 'bullmq';
 
 import { createSecurityAuditSink, SecurityAuditSink, securityAuditSinkConfig } from '@rab/server/engine/core-modules/audit-sink/security-audit-sink';
+import { ackPending } from '../../core/audit-ship/audit-ship-outbox-calls';
 import { runScopedForOrg } from '../../core/database/scoped-job';
 import { Process, Processor } from '../../core/scheduler/decorators';
 import { CONSUMER_QUEUES } from '../../core/scheduler/queue-registry';
@@ -21,15 +22,20 @@ export class AuditEventConsumer {
 
   @Process(CONSUMER_QUEUES.auditEvents.jobName)
   async ship(job: Job<unknown>): Promise<{ outcome: AuditEventShipOutcome }> {
-    const { tenantContext, logger } = this.deps.get();
+    const { tenantContext, logger, runtimeDataSource } = this.deps.get();
     this.sink ??= createSecurityAuditSink(securityAuditSinkConfig(process.env), { log: (line) => logger.warn(line) });
+    // #432 O2 (a): after an ACCEPTED emit, delete the pending outbox row of the same id (one autocommit statement on the
+    // runtime pool; the definer is reached through rab_secure_owner membership, no grant).
+    const ack = (stream: 'audit_row' | 'login_failed', rowId: string) => ackPending(runtimeDataSource, stream, [rowId]);
     // X1.1 (b): the system-scoped pre-auth failed login (every accepted job name of this queue reaches this one method).
-    if (job.name === AUDIT_PREAUTH_JOB_NAME) return shipPreAuthEventJob(job, { sink: this.sink });
+    if (job.name === AUDIT_PREAUTH_JOB_NAME) return shipPreAuthEventJob(job, { sink: this.sink, ack, logger });
     return shipAuditEventJob(job, {
       readRow: (organisationId, auditLogId) =>
         readAuditRowForShipping((org, fn) => runScopedForOrg(tenantContext, org, null, (manager) => fn(manager)), organisationId, auditLogId),
       sink: this.sink,
       processLabel: 'worker',
+      ack,
+      logger,
     });
   }
 }

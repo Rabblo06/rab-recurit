@@ -38,7 +38,7 @@ async function bootstrap(): Promise<void> {
     // (`set -e`) and to any operator script. Any command failure now exits non-zero. Only the message is printed.
     serviceErrorHandler: (error: Error) => {
       // eslint-disable-next-line no-console
-      console.error(error.message.replace(/postgres(ql)?:\/\/\S+/g, '<url>'));
+      console.error(error.message.replace(/(?:postgres(?:ql)?|rediss?):\/\/\S+/g, '<url>'));
       process.exitCode = 1;
     },
   });

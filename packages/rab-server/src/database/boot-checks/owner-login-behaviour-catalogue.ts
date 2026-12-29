@@ -62,7 +62,7 @@ export const OWNER_LOGIN_BEHAVIOUR_CATALOGUE: readonly CatalogueEntry[] = Object
     refs: ['G-01'],
     before: 'crewflow_app saw zero pre-auth rows without tenant context (not the owner).',
     after: 'Without M-T1 a logic bug alone exposed every tenant. With M-T1 normal paths see zero rows without context; one injected SET ROLE rab_secure_owner (or set_config role) reads every tenant.',
-    controls: 'M-T1 (FORCE + owner-only definer policy); pool safety (RESET ROLE on checkout and per tenant transaction). Injection: not covered.',
+    controls: 'M-T1 (FORCE + owner-only definer policy); pool safety (RESET ROLE on checkout and a transaction-local role reset per tenant transaction, TO-1). Injection: not covered.',
   },
   {
     id: 'BC-04',
@@ -173,7 +173,7 @@ export const OWNER_LOGIN_BEHAVIOUR_CATALOGUE: readonly CatalogueEntry[] = Object
     refs: ['G-09'],
     before: 'crewflow_app could not SET ROLE to anything.',
     after: 'Without a reset, one injected SET ROLE rab_secure_owner made later requests on that pooled connection run as the owner.',
-    controls: 'RESET ROLE on every pool checkout and at the start of every tenant transaction, plus current_user = session_user asserted (fail closed). Residual: other session-level settings; anything injection does within its own request.',
+    controls: 'RESET ROLE on every pool checkout and a transaction-local role reset (TO-1, in the binding SELECT) at the start of every tenant transaction, plus current_user = session_user asserted (fail closed). Residual: other session-level settings; anything injection does within its own request.',
   },
   {
     id: 'BC-15',

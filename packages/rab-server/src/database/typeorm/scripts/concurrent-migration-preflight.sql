@@ -37,14 +37,16 @@ SELECT blocked.pid AS blocked_pid, left(blocked.query, 120) AS blocked_query,
 -- venue_manager_staff composite-FK migrations: manager_profile (core.staff_profile and core.venue_manager_staff were dropped
 -- by §84 C5, DropCoreWorkspaceCopies1786724500000; a ::regclass cast of a dropped name would abort the script).
 -- Index fix (OutboxClaimIndexes1786721440000, RefreshTokenReplacedByIndex1786721450000): email_outbox, push_delivery,
--- refresh_token, login_history. A long transaction holding ANY lock on one of these makes the concurrent
+-- refresh_token, login_history; RefreshTokenLiveFamilyIndex1786724340000: refresh_token; NotificationUnreadUserIndex1786724350000:
+-- notification. A long transaction holding ANY lock on one of these makes the concurrent
 -- build wait (sections 1 and 2 show it).
 SELECT a.pid, a.state, l.relation::regclass AS relation, l.mode, l.granted,
        now() - a.query_start AS query_age, left(a.query, 120) AS query
   FROM pg_locks l
   JOIN pg_stat_activity a ON a.pid = l.pid
  WHERE l.relation IN ('core.manager_profile'::regclass, 'core.email_outbox'::regclass, 'core.push_delivery'::regclass,
-                      'core.refresh_token'::regclass, 'core.login_history'::regclass)
+                      'core.refresh_token'::regclass, 'core.login_history'::regclass,
+                      'core.notification'::regclass)
    AND a.pid <> pg_backend_pid()
  ORDER BY l.granted, query_age DESC NULLS LAST;
 
@@ -52,7 +54,8 @@ SELECT a.pid, a.state, l.relation::regclass AS relation, l.mode, l.granted,
 SELECT c.oid::regclass AS relation, pg_size_pretty(pg_table_size(c.oid)) AS table_size, c.reltuples::bigint AS estimated_rows
   FROM pg_class c
  WHERE c.oid IN ('core.email_outbox'::regclass, 'core.push_delivery'::regclass,
-                 'core.refresh_token'::regclass, 'core.login_history'::regclass)
+                 'core.refresh_token'::regclass, 'core.login_history'::regclass,
+                 'core.notification'::regclass)
  ORDER BY pg_table_size(c.oid) DESC;
 
 \echo '== 5. Concurrent index builds already in progress'

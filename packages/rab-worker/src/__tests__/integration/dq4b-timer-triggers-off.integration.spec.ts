@@ -27,6 +27,7 @@ import { buildHandlerRegistry } from '../../core/scheduler/processor-explorer';
 import { CONSUMER_QUEUES } from '../../core/scheduler/queue-registry';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { createTestIdentityFactory, TestIdentity } from './helpers/test-identities';
+import { scanKeys, testRedisAdminUrl, wipeTestRedis } from './helpers/test-redis-admin';
 import { integrationTestDatabaseReady } from '@rab/server/database/typeorm/core/integration-test-database-gate';
 
 const RUN = integrationTestDatabaseReady();
@@ -45,7 +46,13 @@ describeIfDb('D-Q4b WORKER_TIMER_TRIGGERS=off (default): no trigger job, no cons
     admin = createAdminDataSource();
     await admin.initialize();
     redis = new Redis(process.env.REDIS_URL!, { maxRetriesPerRequest: null });
-    await redis.flushdb();
+    // FLUSHDB is the test's own reset: a separate test-only connection (helpers/test-redis-admin.ts), never the app user.
+    const redisAdmin = new Redis(testRedisAdminUrl(), { maxRetriesPerRequest: null });
+    try {
+      await wipeTestRedis(redisAdmin, redis);
+    } finally {
+      await redisAdmin.quit();
+    }
   }, 90_000);
 
   afterAll(async () => {
@@ -80,7 +87,7 @@ describeIfDb('D-Q4b WORKER_TIMER_TRIGGERS=off (default): no trigger job, no cons
     const offer = await offers.send(ctx(manager, 'manager'), shiftId, { staffProfileId: staff.profileId! });
     await offers.staffAccept(ctx(staff, 'staff'), offer.id);
     await new Promise((r) => setTimeout(r, 500));
-    expect(await redis.keys(`bull:${TIMER_TRIGGER_QUEUE_NAME}:*`)).toEqual([]);
+    expect(await scanKeys(redis, `bull:${TIMER_TRIGGER_QUEUE_NAME}:*`)).toEqual([]); // SCAN: crewflow may not run KEYS
   });
 
   it("main.ts's consumer predicate with mode off creates no trigger consumer (the other consumers are unaffected)", async () => {

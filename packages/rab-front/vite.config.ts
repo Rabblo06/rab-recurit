@@ -1,5 +1,9 @@
-import react from '@vitejs/plugin-react';
-import { defineConfig, loadEnv } from 'vite';
+import react from '@vitejs/plugin-react-swc';
+import { defineConfig, loadEnv, type PluginOption, type UserConfig } from 'vite';
+
+import { bundleGraphPlugin, PERF_OUT_DIR } from './perf/bundle-graph-plugin';
+import { chunkSizeLimitPlugin } from './perf/chunk-size-limit-plugin';
+import { assertProductionApiUrl } from './production-api-url';
 
 /**
  * Wave 3 lane H — local workspace-host testing at http://<label>.localhost:5173 (browsers resolve *.localhost to
@@ -11,8 +15,24 @@ import { defineConfig, loadEnv } from 'vite';
  * workspace host in this topology, and the session cookie is then host-only on that workspace host. Without it the app
  * calls VITE_API_URL cross-origin, and on `*.localhost` a SameSite=Lax session cookie for `localhost:3000` is cross-site.
  */
-export default defineConfig(({ mode }) => {
+export default defineConfig(async ({ command, mode }): Promise<UserConfig> => {
   const env = loadEnv(mode, __dirname, 'VITE_');
+  // W1 (web speed, measure): ANALYZE=true adds the bundle visualizer and the chunk-graph report (perf/BASELINE.md). Off by
+  // default, so an ordinary build neither loads the plugin nor writes the report. The output goes to dist/perf/rab-front,
+  // NEVER the deployed outDir.
+  const analyze = command === 'build' && process.env.ANALYZE === 'true';
+  const analyzePlugins: PluginOption[] = [];
+  if (analyze) {
+    const { visualizer } = await import('rollup-plugin-visualizer');
+    analyzePlugins.push(
+      visualizer({ filename: `${PERF_OUT_DIR}/stats.html`, template: 'treemap', gzipSize: true, brotliSize: true, open: false }) as PluginOption,
+      bundleGraphPlugin(),
+    );
+  }
+  // BUG-001: production builds call /rest/v1 on their own address. Rollback (owner-approved): uncomment a
+  // VITE_API_URL=https://<api-host>/rest/v1 line AND set CREWFLOW_CROSS_SITE_API_ROLLBACK_UNSAFE=<reason> (production-api-url.ts).
+  const rollbackWarning = assertProductionApiUrl(command, mode, env.VITE_API_URL ?? process.env.VITE_API_URL, process.env.CREWFLOW_CROSS_SITE_API_ROLLBACK_UNSAFE);
+  if (rollbackWarning) console.warn(rollbackWarning);
   const extraHosts = (env.VITE_ALLOWED_HOSTS ?? '')
     .split(',')
     .map((h) => h.trim())
@@ -23,10 +43,22 @@ export default defineConfig(({ mode }) => {
   return {
     root: __dirname,
     cacheDir: '../../node_modules/.vite/rab-front',
-    plugins: [react()],
+    // W3 (web speed): every production build fails when a chunk is over its limit (perf/chunk-size-limit-plugin.ts), so
+    // ci-front's `nx run rab-front:build`, the live e2e's production build and the deploy build all refuse a bundle that
+    // grew past it. Never disabled by an environment flag.
+    plugins: [react(), chunkSizeLimitPlugin(), ...analyzePlugins],
     build: {
       outDir: '../../dist/packages/rab-front',
       emptyOutDir: true,
+      // W5 (Phase C, owner decision Q18): Lightning CSS MINIFIES the CSS (Vite 8's default, stated so it cannot drift);
+      // the CSS TRANSFORMER stays PostCSS (`css.transformer` below). JavaScript: Vite 8's Oxc minifier.
+      cssMinify: 'lightningcss',
+      // Vite 8's default target ('baseline-widely-available': Chrome/Edge 111, Firefox 114, Safari 16.4) would drop
+      // browsers the app supports today. Keep Vite 6's default ('modules') until the owner decides otherwise.
+      target: ['es2020', 'edge88', 'firefox78', 'chrome87', 'safari14'],
+    },
+    css: {
+      transformer: 'postcss',
     },
     server: {
       port: 5173,

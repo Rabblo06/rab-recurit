@@ -3,6 +3,7 @@ import { UnrecoverableError } from 'bullmq';
 import type { SecurityAuditSink } from '@rab/server/engine/core-modules/audit-sink/security-audit-sink';
 import { AuditLogShippingRow, buildAuditRowSecurityEvent, buildLoginFailedSecurityEvent, LoginFailureReason } from '@rab/server/engine/core-modules/audit-events/build-security-audit-event';
 import { AUDIT_EVENT_PAYLOAD_KEYS, AUDIT_PREAUTH_PAYLOAD_KEYS } from '@rab/server/engine/worker-shared/audit-event.contract';
+import type { AuditShipStream } from '@rab/server/engine/worker-shared/audit-ship';
 
 /**
  * Phase X Part 2, X1.1: the Worker side of the off-host copy (Twenty's event-log ingestion: the queued event is written to
@@ -17,14 +18,40 @@ import { AUDIT_EVENT_PAYLOAD_KEYS, AUDIT_PREAUTH_PAYLOAD_KEYS } from '@rab/serve
  *      (queue-registry.ts: 10 attempts, exponential from 5 s). Under policy `log` (development) the sink logs and the job
  *      completes.
  * Nothing here touches the action that produced the row: it committed before the job existed.
+ *
+ * #432 owner decision O2 (a) (SQL-REVIEW §85.9): once the sink ACCEPTED the event (emit resolved `true`), the pending
+ * outbox row of the same id (core.audit_ship_pending, written by the audit_log / login_history trigger in the row's own
+ * transaction) is acknowledged, so the durable sweep normally does not ship it a second time. A failed ack is logged and
+ * the job still completes: the sweep ships the row again later (same id; the collector de-duplicates). Nothing is acked
+ * when the sink did not accept the event.
  */
 export type AuditEventShipOutcome = 'shipped' | 'not-found' | 'not-shipped';
+
+/** Acknowledges one pending outbox row (core.audit_ship_pending_ack); never called before the sink accepted the event. */
+export type AuditShipAck = (stream: AuditShipStream, rowId: string) => Promise<unknown>;
 
 export interface AuditEventHandlerDeps {
   /** Reads the row by id under the organisation's tenant context; null when RLS shows no such row. */
   readRow(organisationId: string, auditLogId: string): Promise<AuditLogShippingRow | null>;
   sink: SecurityAuditSink;
   processLabel: string;
+  ack?: AuditShipAck;
+  logger?: { warn(message: string): void };
+}
+
+/** After an accepted emit only. A failure is logged, never thrown (the event is shipped; the sweep re-ships a duplicate). */
+async function ackAccepted(
+  accepted: boolean | void,
+  stream: AuditShipStream,
+  rowId: string | undefined,
+  deps: { ack?: AuditShipAck; logger?: { warn(message: string): void } },
+): Promise<void> {
+  if (accepted !== true || !rowId || !deps.ack) return;
+  try {
+    await deps.ack(stream, rowId);
+  } catch (error) {
+    deps.logger?.warn(`audit ship: the ${stream} outbox row was not acknowledged (${(error as Error)?.name ?? 'Error'}); the durable sweep ships it again`);
+  }
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -46,7 +73,8 @@ export async function shipAuditEventJob(job: { data: unknown }, deps: AuditEvent
   if (!row || row.id !== auditLogId || row.organisation_id !== organisationId) return { outcome: 'not-found' };
   const event = buildAuditRowSecurityEvent(row, deps.processLabel);
   if (!event) return { outcome: 'not-shipped' };
-  await deps.sink.emit(event); // throws under `refuse` → BullMQ retries
+  const accepted = await deps.sink.emit(event); // throws under `refuse` → BullMQ retries
+  await ackAccepted(accepted, 'audit_row', auditLogId, deps);
   return { outcome: 'shipped' };
 }
 
@@ -77,7 +105,7 @@ const CODE = /^[A-Za-z0-9_.-]{1,64}$/;
  * queue. Checked strictly (exactly the contract's keys, known reason, short codes, a sane time); anything else fails
  * without a retry. The address is masked again (idempotent) and the sink's redaction applies as for every event.
  */
-export function parseAuditPreAuthJobData(data: unknown): { reason: LoginFailureReason; provider: string; providerReason?: string; email: string; at: number } {
+export function parseAuditPreAuthJobData(data: unknown): { reason: LoginFailureReason; provider: string; providerReason?: string; email: string; at: number; loginHistoryId?: string } {
   if (!data || typeof data !== 'object' || Array.isArray(data)) throw new UnrecoverableError('pre-auth audit job: the payload must be an object');
   const d = data as Record<string, unknown>;
   const allowed = new Set<string>(AUDIT_PREAUTH_PAYLOAD_KEYS);
@@ -88,12 +116,28 @@ export function parseAuditPreAuthJobData(data: unknown): { reason: LoginFailureR
   if (d.providerReason !== undefined && (typeof d.providerReason !== 'string' || !CODE.test(d.providerReason))) throw new UnrecoverableError('pre-auth audit job: invalid provider reason');
   if (typeof d.email !== 'string' || d.email.length > 128) throw new UnrecoverableError('pre-auth audit job: invalid masked address');
   if (typeof at !== 'number' || !Number.isFinite(at) || at < 1_500_000_000_000 || at > 4_000_000_000_000) throw new UnrecoverableError('pre-auth audit job: invalid time');
-  return { reason: d.reason as LoginFailureReason, provider: d.provider, ...(d.providerReason ? { providerReason: d.providerReason as string } : {}), email: d.email, at };
+  if (d.loginHistoryId !== undefined && (typeof d.loginHistoryId !== 'string' || !UUID.test(d.loginHistoryId))) throw new UnrecoverableError('pre-auth audit job: invalid login history id');
+  return {
+    reason: d.reason as LoginFailureReason,
+    provider: d.provider,
+    ...(d.providerReason ? { providerReason: d.providerReason as string } : {}),
+    email: d.email,
+    at,
+    ...(d.loginHistoryId ? { loginHistoryId: d.loginHistoryId as string } : {}),
+  };
 }
 
-export async function shipPreAuthEventJob(job: { data: unknown }, deps: { sink: SecurityAuditSink }): Promise<{ outcome: AuditEventShipOutcome }> {
+/**
+ * #432 O2 (a): the "API ack" of the owner's decision. The API never emits these itself; it queues them (with the
+ * login_history id when the failure was recorded) and this Worker job emits them, so the ack happens here, by that id.
+ */
+export async function shipPreAuthEventJob(
+  job: { data: unknown },
+  deps: { sink: SecurityAuditSink; ack?: AuditShipAck; logger?: { warn(message: string): void } },
+): Promise<{ outcome: AuditEventShipOutcome }> {
   const p = parseAuditPreAuthJobData(job.data);
-  const event = buildLoginFailedSecurityEvent({ email: p.email, reason: p.reason, provider: p.provider, detailReason: p.providerReason, occurredAt: p.at }, 'api');
-  await deps.sink.emit(event); // throws under `refuse` → BullMQ retries
+  const event = buildLoginFailedSecurityEvent({ email: p.email, reason: p.reason, provider: p.provider, detailReason: p.providerReason, occurredAt: p.at, loginHistoryId: p.loginHistoryId }, 'api');
+  const accepted = await deps.sink.emit(event); // throws under `refuse` → BullMQ retries
+  await ackAccepted(accepted, 'login_failed', p.loginHistoryId, deps);
   return { outcome: 'shipped' };
 }

@@ -7,6 +7,7 @@ import { NestFactory } from '@nestjs/core';
 import { Worker } from 'bullmq';
 import Redis from 'ioredis';
 import { hostname } from 'node:os';
+import { performance } from 'node:perf_hooks';
 import type { Client as PgClient } from 'pg';
 import { DataSource } from 'typeorm';
 
@@ -35,9 +36,9 @@ import { QrImageService } from '@rab/server/modules/attendance/services/qr-image
 import { NotificationService } from '@rab/server/modules/notification/services/notification.service';
 import { StorageReconcileCommand } from '@rab/server/command/storage-reconcile.command';
 import {
-  PROVISIONER_CYCLE_DURATIONS_KEY,
-  PROVISIONER_HEARTBEAT_KEY,
-  PROVISIONER_STATS_KEY,
+  WORKSPACE_DAILY_CHECKS_CYCLE_DURATIONS_KEY,
+  WORKSPACE_DAILY_CHECKS_HEARTBEAT_KEY,
+  WORKSPACE_DAILY_CHECKS_STATS_KEY,
   WORKER_CYCLE_DURATIONS_KEY,
   WORKER_HEARTBEAT_KEY,
   WORKER_HEARTBEAT_TTL_SECONDS,
@@ -46,12 +47,13 @@ import {
 } from '@rab/server/engine/worker-shared/heartbeat.constants';
 import { SHIFT_STATEMENT_QUEUE_NAME, ShiftStatementJobData } from '@rab/server/modules/payroll/constants/shift-statement';
 import { boundedPublish, createQueueProducerConnection, QUEUE_PRODUCER_REDIS_OPTIONS } from '@rab/server/engine/worker-shared/queue-producer-connection';
+import { maskRedisSecrets, QUEUE_CONNECTION_REDIS_OPTIONS, queueRedisUrl, redisProductionWarnings } from '@rab/server/engine/worker-shared/redis-connection-profiles';
 import { parseWorkerShutdownTimeoutMs, WORKER_SHUTDOWN_HARD_EXIT_MARGIN_MS } from '@rab/server/engine/worker-shared/worker-shutdown-timeout.contract';
 import { ReconnectingPgClient } from './core/database/reconnecting-pg-client';
 import { BoundedProducerQueue } from './core/runtime/bounded-producer-queue';
 import { createInstanceHeartbeat } from './core/runtime/instance-heartbeat';
 import { resolveWatchdogStaleMs, startEventLoopWatchdog } from './core/runtime/event-loop-watchdog';
-import { isOwnerPasswordMismatch, retryWhileOwnerPasswordStale } from './core/runtime/owner-password-wait';
+import { isOwnerPasswordMismatch, retryWhileOwnerPasswordStale } from './core/runtime/owner-login-wait';
 import {
   BOOT_RESTART_DELAY_MS,
   BootRefusal,
@@ -65,7 +67,7 @@ import {
   startGatedWorkers,
 } from './core/runtime/boot-supervisor';
 import { enforceRuntimeIsolation } from './core/runtime/runtime-isolation';
-import { resolveSchemaWaitMs, waitForWorkerSchemaOn } from './core/runtime/schema-wait';
+import { type EmptyDatabaseClock, resolveEmptyDatabaseWaitMs, resolveSchemaWaitMs, waitForWorkerSchemaOn } from './core/runtime/schema-wait';
 import { startWorkspaceDailyCheckLoops } from './queues/rab-maintenance/workspace-daily-checks.loops';
 import { WORKER_SCAN_CONCURRENCY, WorkerRuntime } from './core/runtime/worker-runtime';
 import { describeWorkerPoolDemand, workerPoolDemand } from './core/runtime/pool-demand';
@@ -86,6 +88,9 @@ import { WorkerDependencies } from './core/scheduler/worker-dependencies';
 import { DispatchCoordinator } from './core/wake/dispatch-coordinator';
 import { DispatchWakeListener } from './core/wake/dispatch-listener';
 import { createNotificationQueueMonitor, NotificationQueueMonitor } from './core/wake/notification-queue-monitor';
+import { AuditShipSweeper, auditShipSweepIntervalMs } from './core/audit-ship/audit-ship-sweep';
+import { runScopedForOrg } from './core/database/scoped-job';
+import { resolveBusinessScanPlanning } from '@rab/server/engine/worker-shared/business-scan-planning.contract';
 import { resolveInviteAutoDeleteEnabled } from './queues/rab-maintenance/account-invite-cleanup.job';
 import { buildDispatchBindings, DISPATCH_SCAN_JOBS, resolveDispatchConfig, withGlobalDispatch } from './core/wake/dispatch-wiring';
 import { WorkerModule } from './worker.module';
@@ -232,8 +237,15 @@ function bootStep<T>(step: string, run: () => Promise<T>, slow?: SlowBootWait): 
  * The Worker's bounded wait for "schema current" (core/runtime/schema-wait.ts), on one short-lived boot-gate connection of
  * its own login, with the same expected-migration list and policy the pending-migration boot gate uses.
  */
+/**
+ * BUG-020: the empty-database wait's clock, at module scope so every re-run of the 'schema wait' step (bootStep after a
+ * transient error) shares it: the CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS limit is a hard total, never restarted. Monotonic.
+ */
+const emptyDatabaseClock: EmptyDatabaseClock = { firstSeenAt: null };
+
 async function waitForWorkerSchema(pg: ReturnType<typeof resolvePgEnvironmentCached>): Promise<void> {
   const maxWaitMs = resolveSchemaWaitMs(process.env);
+  const emptyDatabaseWaitMs = resolveEmptyDatabaseWaitMs(process.env);
   const dataSource = createPgDataSource(
     pg,
     { endpoint: 'primary', purpose: 'boot-gates', max: 1 },
@@ -256,6 +268,10 @@ async function waitForWorkerSchema(pg: ReturnType<typeof resolvePgEnvironmentCac
       expected,
       production,
       maxWaitMs,
+      // BUG-020: a still-EMPTY database (no ledger, the API has not created the schema yet) is waited for, bounded; a limit
+      // of 0 is no wait. Everything else is refused exactly as before (schema-wait.ts).
+      emptyDatabaseWait: { maxWaitMs: emptyDatabaseWaitMs, clock: emptyDatabaseClock },
+      now: () => performance.now(),
       // eslint-disable-next-line no-console
       log: (line) => console.log(line),
     });
@@ -314,6 +330,8 @@ async function bootstrap(): Promise<void> {
   // Owner-login architecture: the Worker NEVER migrates (the API start or the release step does). While the only schema
   // finding is "pending" — that migration still running — it waits, bounded (CREWFLOW_WORKER_SCHEMA_WAIT_SECONDS), instead
   // of the boot gate refusing it; anything else is refused exactly as before, by the wait or by the boot gates below.
+  // BUG-020: a database that is still EMPTY (db-setup ran, the API has not created the schema yet) is waited for too, for
+  // at most CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS in total (default and ceiling 600); past it the Worker refuses, one line.
   await bootStep('schema wait', () => waitForWorkerSchema(pg));
   // ---- Phase B (A2): database boot gates (role, version, extensions, deployment identity, FORCE RLS, TLS, pending
   // migrations), before any queue consumer or pool. ----
@@ -329,18 +347,35 @@ async function bootstrap(): Promise<void> {
     }),
   );
   const logger = new NestLogger('RabWorker');
+  // Step 6, owner decision 5d: a production Redis without a password (private network only) or with a short password warns.
+  for (const warning of redisProductionWarnings(process.env)) logger.warn(warning);
 
-  const redisUrl = process.env.REDIS_URL;
+  // Trimmed like queueRedisUrl() trims, so a trailing newline in a secret file never looks like a separate queue Redis.
+  const redisUrl = process.env.REDIS_URL?.trim();
   if (!redisUrl) {
     refuseStartup(new Error('REDIS_URL is required — the worker must not start without it'));
   }
 
   // Idle-quiet D: wait for Redis with a fail-fast probe client (no offline queue, no reconnect of its own) and bootStep's
   // backoff. The main client below queues commands while disconnected, so its ping would hang without a word.
+  // Step 6: REDIS_URL keeps the Worker's coordination state (heartbeats, stats, scan ticks and outcomes, leases, scheduler
+  // status: every reader of those, in the API and here, uses REDIS_URL) and the realtime PUBLISH. The QUEUE Redis
+  // (REDIS_QUEUE_URL when set, else the same REDIS_URL) holds BullMQ only: consumer and scan queues, job schedulers, wakes.
+  const queueUrl = queueRedisUrl(process.env);
   await bootStep('redis', () => probeRedisOnce(() => new Redis(redisUrl, { ...QUEUE_PRODUCER_REDIS_OPTIONS, lazyConnect: true, retryStrategy: () => null })));
-  const redis = new Redis(redisUrl, { maxRetriesPerRequest: null });
+  if (queueUrl !== redisUrl) {
+    await bootStep('queue redis', () => probeRedisOnce(() => new Redis(queueUrl, { ...QUEUE_PRODUCER_REDIS_OPTIONS, lazyConnect: true, retryStrategy: () => null })));
+  }
+  // Profile (b): BullMQ needs maxRetriesPerRequest null on Worker connections; enableReadyCheck waits for the AOF load.
+  const redis = new Redis(redisUrl, { ...QUEUE_CONNECTION_REDIS_OPTIONS });
   refusalHold.onRefusal(() => redis.disconnect());
   await redis.ping();
+  // The BullMQ connection: the same client when REDIS_QUEUE_URL is unset (today's single Redis), else its own (profile b).
+  const queueRedis = queueUrl === redisUrl ? redis : new Redis(queueUrl, { ...QUEUE_CONNECTION_REDIS_OPTIONS });
+  if (queueRedis !== redis) {
+    refusalHold.onRefusal(() => queueRedis.disconnect());
+    await queueRedis.ping();
+  }
   // Realtime outbox publisher — ITS OWN connection (`.duplicate()`, ioredis's own documented way
   // to clone a client's connection options into an independent connection), never the BullMQ/
   // heartbeat `redis` above. Not because PUBLISH itself needs isolation (it's an ordinary command,
@@ -445,7 +480,7 @@ async function bootstrap(): Promise<void> {
   // claim is re-queued by its lease (per_scope) / re-claimed via its pointer (global) — the runner is never wedged.
   const shiftStatementQueue = new BoundedProducerQueue<ShiftStatementJobData>(
     SHIFT_STATEMENT_QUEUE_NAME,
-    createQueueProducerConnection(redisUrl),
+    createQueueProducerConnection(queueUrl),
     'shift-statement publish',
   );
   appContext.get(WorkerDependencies).provide({
@@ -582,7 +617,7 @@ async function bootstrap(): Promise<void> {
   );
   const consumers = createConsumerWorkers(
     registry,
-    redis,
+    queueRedis,
     logger,
     (def) => (def.key !== 'timerTriggers' || timerTriggers.mode !== 'off') && (def.key !== 'auditEvents' || auditSinkMode !== 'none'),
     false,
@@ -603,7 +638,7 @@ async function bootstrap(): Promise<void> {
     (demand.exceedsPool ? logger.warn.bind(logger) : logger.log.bind(logger))(describeWorkerPoolDemand(demandInput, demand));
   } catch (error) {
     // A diagnostic line never stops the Worker.
-    logger.warn(`db pool demand: not computed (${error instanceof Error ? error.message : String(error)})`);
+    logger.warn(`db pool demand: not computed (${maskRedisSecrets(error instanceof Error ? error.message : String(error))})`);
   }
 
   const runtime = new WorkerRuntime(redis, {
@@ -714,17 +749,17 @@ async function bootstrap(): Promise<void> {
   }, HEARTBEAT_INTERVAL_MS);
 
   // ---- The daily workspace checks (schema drift, core orphans) on their own runtime. ----
-  // Part C4: the Worker no longer provisions. The two daily, report-only checks keep the runtime the in-process provisioner
-  // had (its stats, heartbeat and cycle-duration keys, so Admin health's "Provisioner" probe and queue page are unchanged)
-  // and its own drain on shutdown.
+  // Part C4: the Worker no longer provisions. The two daily, report-only checks have their own runtime (stats, heartbeat and
+  // cycle-duration keys, rab:workspace-daily-checks:*, read by Admin health's card and the queue page) and their own drain
+  // on shutdown.
   const provisioningRuntime = new WorkerRuntime(redis, {
-    statsKey: PROVISIONER_STATS_KEY,
+    statsKey: WORKSPACE_DAILY_CHECKS_STATS_KEY,
     mirrorKey: WORKER_STATS_KEY,
-    durationsKey: PROVISIONER_CYCLE_DURATIONS_KEY,
+    durationsKey: WORKSPACE_DAILY_CHECKS_CYCLE_DURATIONS_KEY,
   });
   refusalHold.onRefusal(() => provisioningRuntime.beginShutdown(), { stopsJobs: true });
   const provisioningBeat = () => {
-    redis.set(PROVISIONER_HEARTBEAT_KEY, Date.now().toString(), 'EX', 30).catch(() => undefined);
+    redis.set(WORKSPACE_DAILY_CHECKS_HEARTBEAT_KEY, Date.now().toString(), 'EX', 30).catch(() => undefined);
   };
   provisioningBeat();
   provisioningRuntime.interval(provisioningBeat, 15_000);
@@ -740,7 +775,9 @@ async function bootstrap(): Promise<void> {
     if (schedulerRole === 'consume') logger.log('bullmq scheduler: consume only (DISABLE_CRON_JOBS_REGISTRATION=true) - the API registers the job schedulers at start-up');
     scheduler = await bootStep('bullmq scheduler', () => startBullmqScheduler({
       redis,
-      redisUrl,
+      queueRedis,
+      redisUrl: queueUrl,
+      coordinationRedisUrl: redisUrl,
       // Phase B: the factory's lock endpoint as an explicit pg config (target, TLS object, application_name, startup
       // options; pooler denylist applied), with ScanLock's own 5 s timeouts.
       lockConnection: pgClientConfig(pg, { endpoint: 'lock', purpose: 'scan-lock', statementTimeoutMs: 5_000, queryTimeoutMs: 5_000 }),
@@ -758,6 +795,8 @@ async function bootstrap(): Promise<void> {
       registerSchedulers: schedulerRole === 'register',
       // Security review F1 of #383: created STOPPED; run only after the last start-up gate (startGatedWorkers, below).
       autorunScanWorkers: false,
+      // Perf step 7: the outbox safety sweeps back off to the maintenance window (null while planning is off).
+      maintenanceWindowMs: schedulerPlan.maintenanceWindowMs,
     }));
     const started = scheduler;
     refusalHold.onRefusal(
@@ -863,14 +902,47 @@ async function bootstrap(): Promise<void> {
     refusalHold.onRefusal(() => notificationQueueMonitor.stop());
   }
 
+  // #432 (SQL-REVIEW §85.9, owner decisions W1 (A) / W3 / W8, O5 / O6 / O8): the DURABLE audit shipping sweep
+  // (core/audit-ship/audit-ship-sweep.ts). With a sink: each maintenance slot it ships what is still pending in
+  // core.audit_ship_pending (written by the audit_log / login_history triggers in the audited transaction) straight from
+  // PostgreSQL to this process's sink — no Redis on the path — and acks it after the sink accepted it; claims use FOR UPDATE
+  // SKIP LOCKED, so replicas never ship the same row at once. With sink `none` (never production) it does nothing: the daily
+  // retention job's `audit-ship-unshipped` step clears pending rows older than the definer's 24 h floor (O5 (a)). Cadence:
+  // #431's maintenance window (W8).
+  const auditShipIntervalMs = (() => {
+    try {
+      return auditShipSweepIntervalMs(resolveBusinessScanPlanning({ get: (key: string) => environmentService.get(key as never) }));
+    } catch (error) {
+      return refuseStartup(error);
+    }
+  })();
+  const auditShipSweeper = new AuditShipSweeper(
+    {
+      sinkMode: auditSinkMode,
+      sink: securityMonitoring.sink,
+      withTransaction: (fn) => runtimeDataSource.transaction((manager) => fn(manager)),
+      runForOrganisation: (organisationId, fn) =>
+        runScopedForOrg(appContext.get(TenantContextService), organisationId, null, (manager) => fn(manager), { readOnly: true }),
+      logger,
+    },
+    auditShipIntervalMs,
+  );
+  refusalHold.onRefusal(() => auditShipSweeper.stop());
+  logger.log(
+    auditSinkMode === 'none'
+      ? 'security audit events: CREWFLOW_AUDIT_SINK=none — no outbox sweep; the daily retention job clears pending rows older than 24 h'
+      : `security audit events: durable outbox sweep every ${auditShipIntervalMs / 60_000} min on the maintenance slots (core.audit_ship_pending; ALERT when the oldest pending row is over 2 h)`,
+  );
+
   // Security review F1 of #383: every start-up gate has passed (identity, schema, boot gates and posture, session probe, Redis,
   // runtime role, HWS, Redis preflight, wake-listener identity, daily-check identity). Only now does any consumer or scan
   // Worker take a job. Never when held.
   if (refusalHold.held) throw new BootRefusal(null);
   startGatedWorkers([...consumers.values(), ...(scheduler?.scanWorkers ?? [])], {
     held: () => refusalHold.held,
-    onError: (error) => logger.error(`BullMQ worker stopped running: ${error instanceof Error ? error.message : String(error)}`),
+    onError: (error) => logger.error(`BullMQ worker stopped running: ${maskRedisSecrets(error instanceof Error ? error.message : String(error))}`),
   });
+  auditShipSweeper.start(); // after the last start-up gate, like every job processor
   beat();
 
   // eslint-disable-next-line no-console
@@ -902,6 +974,7 @@ async function bootstrap(): Promise<void> {
       // Phase D: no new wake-up or claim run; the LISTEN session closes (its in-flight runs are runtime cycles → drained below).
       coordinator?.stop();
       notificationQueueMonitor?.stop();
+      await auditShipSweeper.stop(); // the run in flight commits or rolls back on its own; no new run
       await wakeListener?.stop().catch(() => undefined);
       // AI Phase 1: in-flight AI turns stop calling the model now and finalise as AI_WORKER_INTERRUPTED (no partial re-run).
       const abortedTurns = aiTurns.abortAll();
@@ -939,6 +1012,7 @@ async function bootstrap(): Promise<void> {
       await directDataSource.destroy();
       await realtimePublisherRedis.quit().catch(() => realtimePublisherRedis.disconnect());
       await scanTicksRedis.quit().catch(() => scanTicksRedis.disconnect());
+      if (queueRedis !== redis) await queueRedis.quit().catch(() => queueRedis.disconnect());
       await redis.quit();
       // eslint-disable-next-line no-console
       console.log('Worker shut down cleanly');

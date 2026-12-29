@@ -18,6 +18,7 @@ import { TenantContextService } from '../../engine/core-modules/tenant/tenant-co
 import { ThrottlerRedisClientProvider } from '../../engine/core-modules/throttler/throttler-redis-client.provider';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { createAdminDataSource } from './helpers/admin-datasource';
+import { testRedisAdminUrl } from './helpers/test-redis';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 
@@ -213,7 +214,10 @@ describeIfDb('admin health indicators (X2.4, integration)', () => {
     const info = String(await throttlerRedis.client.client('INFO'));
     const addr = /(?:^|\s)addr=(\S+)/.exec(info)?.[1];
     expect(addr).toBeTruthy();
-    const monitor = await side.monitor();
+    // MONITOR is the test's own observer, on a separate test-only connection (helpers/test-redis.ts): the app user
+    // (crewflow) may not run it, and is never widened for a test. It sees every connection's commands either way.
+    const observer = new Redis(testRedisAdminUrl(), { maxRetriesPerRequest: 1 });
+    const monitor = await observer.monitor();
     const seen: Array<{ source: string; args: string[] }> = [];
     monitor.on('monitor', (_time: string, args: string[], source: string) => seen.push({ source, args }));
     try {
@@ -224,6 +228,7 @@ describeIfDb('admin health indicators (X2.4, integration)', () => {
       await new Promise((r) => setTimeout(r, 300));
     } finally {
       monitor.disconnect();
+      observer.disconnect();
     }
     const mine = seen.filter((s) => s.source === addr || s.source === 'lua');
     const names = [...new Set(mine.map((s) => s.args[0]!.toLowerCase()))].sort();

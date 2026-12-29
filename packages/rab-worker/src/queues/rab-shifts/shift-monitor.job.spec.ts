@@ -17,6 +17,12 @@ const ORG = '00000000-0000-4000-8000-00000000000a';
 const WS = '00000000-0000-4000-8000-0000000000a1';
 const SA = '00000000-0000-4000-8000-0000000000b1';
 const HOUR = 3_600_000;
+/**
+ * The D6 short-circuit read, identified by its own predicate (`reminderWindowsAlreadyClaimed`). A bare
+ * 'FROM core.worker_event we' also matches the discovery UNION ALL, whose no-show branch excludes already-flagged
+ * seats with a `core.worker_event we` NOT EXISTS since BUG-004 (SQL-REVIEW §85.10 change 2).
+ */
+const SHORT_CIRCUIT_READ = 'FROM core.worker_event we WHERE we.event_key = ANY($2::text[])';
 
 function harness(opts: { startsInMs: number; claimed: string[]; period?: string | null; visible?: boolean }) {
   const statements: string[] = [];
@@ -27,7 +33,7 @@ function harness(opts: { startsInMs: number; claimed: string[]; period?: string 
     statements.push(sql);
     if (sql.includes('worker_list_workspaces')) return pageServed++ === 0 ? [{ workspace_id: WS, organisation_id: ORG }] : [];
     if (sql.includes('UNION ALL')) return [{ assignment_id: SA, organisation_id: ORG, workspace_id: WS, starts_at: startsAt.toISOString() }];
-    if (sql.includes('FROM core.worker_event we')) {
+    if (sql.includes(SHORT_CIRCUIT_READ)) {
       if (opts.visible === false) return [];
       const keys = params[1] as string[];
       return [{ period: opts.period ?? null, starts_at: startsAt, ends_at: endsAt, claimed: keys.filter((k) => opts.claimed.includes(k)) }];
@@ -52,7 +58,9 @@ describe('shift monitor — D6 idempotency short-circuit', () => {
     await expect(h.run()).resolves.toMatchObject({ remindersSent: 0, noShowsFlagged: 0 });
     expect(h.findOne).not.toHaveBeenCalled();
     expect(h.statements.filter((s) => s.startsWith('INSERT INTO core.worker_event'))).toHaveLength(0);
-    expect(h.statements.filter((s) => s.includes('FROM core.worker_event we'))).toHaveLength(1);
+    expect(h.statements.filter((s) => s.includes(SHORT_CIRCUIT_READ))).toHaveLength(1);
+    // Exactly one statement reads the ledger outside discovery: the short-circuit read, nothing else.
+    expect(h.statements.filter((s) => s.includes('core.worker_event') && !s.includes('UNION ALL'))).toHaveLength(1);
   });
 
   it('a window that applies but is NOT claimed yet → the existing path runs (entities loaded, Pass A, claim)', async () => {

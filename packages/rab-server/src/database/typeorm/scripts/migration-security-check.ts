@@ -390,6 +390,30 @@ export const REVIEWED_MIGRATION_DRIFT: Readonly<Record<string, readonly string[]
     '+ policy|upgrade_organisation_step|upgrade_organisation_step_runtime_deny|*|permissive=false|roles=crewflow_app|using=false|check=false',
     "+ policy|upgrade_organisation_step|upgrade_organisation_step_select|r|permissive=true|roles=public|using=((current_setting('rab.upgrade_scope'::text, true) = ANY (ARRAY['upgrade'::text, 'status'::text])) AND ((core.current_org() IS NULL) OR (organisation_id = core.current_org())))|check=",
   ],
+  // #439 Step 9 (SQL-REVIEW §85.8 §8, owner-approved 2026-12-19): the one tenant policy of the NEW table
+  // core.notification_inbox_revision, added only. Owner, FORCE RLS and grants are pinned by the golden posture snapshots and
+  // the migration's own post-condition; no runtime login gains a privilege. Measured on PG16.
+  '1786724385000-NotificationInboxRevision': [
+    '+ policy|notification_inbox_revision|notification_inbox_revision_tenant|*|permissive=true|roles=public|using=(organisation_id = core.current_org())|check=(organisation_id = core.current_org())',
+  ],
+  // #432 transactional outbox (SQL-REVIEW §85.9, owner decisions W1 / W2 / W3, 2026-12-19; THREAT-MODEL "Durable off-host
+  // audit shipping"): the two policies of the NEW table core.audit_ship_pending, added only — the definer-only permissive
+  // policy (CURRENT_USER = rab_secure_owner, true only inside the outbox definers) and the RESTRICTIVE deny-all for the three
+  // runtime roles. Owner, FORCE RLS, the guard and enqueue triggers and the grants (none: crewflow_owner reaches the
+  // definers through rab_secure_owner ownership) are pinned by the golden posture snapshots and the migration's own
+  // post-condition (audit-ship-outbox-sql.ts). Replaces the unmerged AuditShipCursor entry at the same timestamp.
+  '1786724400000-AuditShipOutbox': [
+    "+ policy|audit_ship_pending|audit_ship_pending_definer|*|permissive=true|roles=rab_secure_owner|using=(CURRENT_USER = 'rab_secure_owner'::name)|check=(CURRENT_USER = 'rab_secure_owner'::name)",
+    '+ policy|audit_ship_pending|audit_ship_pending_runtime_deny|*|permissive=false|roles=crewflow,crewflow_app,crewflow_worker|using=false|check=false',
+  ],
+  // Admin sign-in like Twenty, PR 4 (TW-5 revision 4, SQL-REVIEW §110, owner H68 2026-12-26): the two policies of the NEW
+  // table core.mfa_issued_recovery_code, added only — the tenant policy and the RESTRICTIVE "the issuer is the bound user"
+  // INSERT policy. Owner, FORCE RLS, the parity triggers and the column grants are pinned by the golden posture snapshots
+  // and the migration's own post-condition (mfa-issued-recovery-code-sql.ts).
+  '1786724412000-MfaIssuedRecoveryCode': [
+    '+ policy|mfa_issued_recovery_code|mfa_issued_recovery_code_issuer_is_caller|a|permissive=false|roles=public|using=|check=(issued_by = core.current_uid())',
+    '+ policy|mfa_issued_recovery_code|mfa_issued_recovery_code_tenant|*|permissive=true|roles=public|using=(organisation_id = core.current_org())|check=(organisation_id = core.current_org())',
+  ],
 };
 
 /**

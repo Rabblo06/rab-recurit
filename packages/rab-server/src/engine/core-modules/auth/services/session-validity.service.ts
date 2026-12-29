@@ -45,7 +45,7 @@ import { idleSessionTimeoutMsByTarget } from '../session-policy';
  * device/session list never looks stale to a human glancing at it, coarse enough that even a
  * busy client polling every few seconds causes at most one extra UPDATE per session per window.
  */
-const LAST_SEEN_BUMP_THRESHOLD = '5 minutes';
+export const LAST_SEEN_BUMP_THRESHOLD = '5 minutes';
 
 /**
  * Devices (2026-10-19): the ONE SQL definition of "this `core.user_session` row is a usable session", for any caller that lists
@@ -67,9 +67,35 @@ export function usableUserSessionSql(alias: string): string {
                    AND rt.revoked_at IS NULL AND rt.family_expires_at > now())`;
 }
 
+/** The five liveness flags assertActive's statement returns (and the M3 merged security statement returns too). */
+export interface SessionLivenessFlags {
+  live: boolean;
+  session_exists: boolean;
+  session_revoked: boolean;
+  idle_expired: boolean;
+  credential_mismatch: boolean;
+}
+
 @Injectable()
 export class SessionValidityService {
   constructor(private readonly environment: EnvironmentService) {}
+
+  /**
+   * THE one denial decision over the liveness flags (assertActive below, and AuthSecuritySnapshotService's merged M3
+   * statement, which reads the same flags with the same definitions). Denies (401) on a dead family, an explicitly revoked
+   * or idle-expired session row, a cookie whose hash is not this session's (F-06), or, after the cutover, a missing row.
+   * A missing result row denies too (fail closed).
+   */
+  assertLivenessFlags(row: SessionLivenessFlags | undefined): void {
+    const cutover = this.environment.get('USER_SESSION_ENFORCEMENT_CUTOVER');
+    // idle_expired is enforced unconditionally, same as session_revoked (both are explicit signals on an EXISTING row —
+    // only the no-row-at-all case is cutover-gated, per assertActive's doc comment: "ABSENCE of a row is not itself a
+    // denial; only an EXPLICIT [state] is").
+    const denied = !row?.live || row.session_revoked || row.idle_expired || row.credential_mismatch || (cutover && !row.session_exists);
+    if (denied) {
+      throw new UnauthorizedException('Please sign in again.');
+    }
+  }
 
   /**
    * P1B.1 — the UserSession enforcement cutover (`USER_SESSION_ENFORCEMENT_CUTOVER`, see that
@@ -123,7 +149,7 @@ export class SessionValidityService {
     // canonical source of every duration this file enforces.
     const idleMs = idleSessionTimeoutMsByTarget();
     const overrideMs = params.idleOverrideMs ?? null;
-    const rows = await manager.query<Array<{ live: boolean; session_exists: boolean; session_revoked: boolean; idle_expired: boolean; credential_mismatch: boolean }>>(
+    const rows = await manager.query<SessionLivenessFlags[]>(
       // sql-injection-reviewed: interpolates a module-level SQL constant / constant fragment; every request value is a bound $n parameter.
       `WITH live AS (
          SELECT 1 FROM core.refresh_token
@@ -189,15 +215,7 @@ export class SessionValidityService {
         params.background === true,
       ],
     );
-    const row = rows[0];
-    const cutover = this.environment.get('USER_SESSION_ENFORCEMENT_CUTOVER');
-    // idle_expired is enforced unconditionally, same as session_revoked above (both are explicit
-    // signals on an EXISTING row — only the no-row-at-all case is cutover-gated, per this method's
-    // own doc comment: "ABSENCE of a row is not itself a denial; only an EXPLICIT [state] is").
-    const denied = !row?.live || row.session_revoked || row.idle_expired || row.credential_mismatch || (cutover && !row.session_exists);
-    if (denied) {
-      throw new UnauthorizedException('Please sign in again.');
-    }
+    this.assertLivenessFlags(rows[0]);
   }
 
   /**

@@ -126,7 +126,7 @@ export function AddMenuItem({ existingObjectTargets = [], shortcuts, canSeeAudit
     const I = ICON[icon];
     return (
       <button key={key} type="button" className="add-menu-row" disabled={disabled} onClick={onClick}>
-        <I size={16} stroke={1.6} aria-hidden="true" /><span>{label}</span>{extra}
+        <I size={16} stroke={1.6} aria-hidden="true" /><span>{label}</span>{extra ? <>{' '}{extra}</> : null}
       </button>
     );
   };

@@ -177,5 +177,13 @@ void main() {
       expect(frames, hasLength(1));
       expect(frames.first.data, 'café');
     });
+
+    test('R3: a `: reconnect` comment is reported, never a frame', () {
+      final comments = <String>[];
+      final parser = SseStreamParser(onComment: comments.add);
+      final frames = parser.addChunk(': connected\n\n: keepalive\n\n: reconnect\n\n');
+      expect(frames, isEmpty);
+      expect(comments, ['connected', 'keepalive', 'reconnect']);
+    });
   });
 }

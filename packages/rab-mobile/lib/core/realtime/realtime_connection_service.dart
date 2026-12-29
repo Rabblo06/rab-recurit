@@ -14,6 +14,18 @@ import '../../features/offers/offers_provider.dart';
 import '../../features/venue_manager/venue_manager_provider.dart';
 import 'realtime_envelope.dart';
 
+/// Why a stream went away (R3): it decides the first retry's window.
+enum _DropCause {
+  /// The request or read failed, or the watchdog dropped a silent stream.
+  network,
+
+  /// The server ended the stream cleanly.
+  server,
+
+  /// The server's `: reconnect` came first, on a stream that had held.
+  planned,
+}
+
 enum RealtimeConnectionStatus {
   connecting,
   connected,
@@ -38,6 +50,9 @@ class RealtimeTimings {
     this.sustainedConnection = const Duration(seconds: 60),
     this.defaultRetryAfter = const Duration(seconds: 30),
     this.coalesce = const Duration(milliseconds: 500),
+    this.firstRetrySpread = const Duration(seconds: 10),
+    this.reconcileSpread = const Duration(seconds: 2),
+    this.maxRetryAfter = const Duration(minutes: 5),
   });
 
   final Duration keepalive;
@@ -46,6 +61,20 @@ class RealtimeTimings {
   final Duration sustainedConnection;
   final Duration defaultRetryAfter;
   final Duration coalesce;
+
+  /// R3: the first retry after a server-side end is uniform over [0, this).
+  final Duration firstRetrySpread;
+
+  /// R3: the reconnect reconcile waits a uniform 0–this.
+  final Duration reconcileSpread;
+
+  /// Every Retry-After is clamped to [minRetryAfter] … this.
+  final Duration maxRetryAfter;
+
+  /// A `: reconnect` resets the backoff only on a stream up this long (one
+  /// keepalive): a server writing it on every short stream cannot hold the
+  /// backoff down.
+  Duration get plannedCloseMinimumUptime => keepalive;
 
   /// No byte (event or `: keepalive` comment) for this long → reconnect.
   Duration get watchdog => keepalive * 2;
@@ -98,8 +127,19 @@ Set<RealtimeRefresh> realtimeRefreshesFor(
 /// - 401/403: ONE refresh through the shared path (`GET /auth/me`, which runs
 ///   `ApiClient`'s single-flight refresh-or-expire); refused again → stopped.
 /// - 429: waits `Retry-After` (default 30 s) plus up to 20 % jitter.
+/// - 503 with `Retry-After` (R1 link down, R3 shutting down): waited like a
+///   429, never shorter than the backoff already reached. Every Retry-After
+///   is clamped to 1 s … 5 min before the jitter.
 /// - Any other failure or a dropped stream: backoff 1 s ×2 up to 30 s at
 ///   50–100 % jitter, reset only after a connection that stayed up ≥ 60 s.
+/// - R3 follow-up: when the SERVER ended things (a clean end of stream, a
+///   `: reconnect` comment, any other 5xx), the FIRST retry is full jitter
+///   over 0–10 s instead of 0.5–1 s, so phones a deploy dropped together do
+///   not return together. A network error or a watchdog drop keeps the
+///   0.5–1 s first retry. A `: reconnect` on a stream up ≥ one keepalive is a
+///   planned close, not a failure: the backoff starts over, also when the
+///   connection then resets or goes silent instead of ending cleanly. The
+///   reconnect reconcile waits 0–2 s of jitter.
 /// - Watchdog: no byte for 2 × keepalive (50 s) → dropped and reconnected.
 /// - Foreground only (closed on paused/detached, reopened on resume; the
 ///   shells run their own resume reconcile). After a reconnect that followed a
@@ -168,7 +208,14 @@ class RealtimeConnectionService extends ChangeNotifier
   /// Fires once the current connection has stayed up long enough to reset
   /// the backoff (a Timer, not a Stopwatch: it follows the app's clock).
   Timer? _sustainedTimer;
+  Timer? _reconcileTimer;
   bool _sustained = false;
+
+  /// The server's `: reconnect` arrived on the current stream after it had
+  /// been up one keepalive (R3).
+  bool _plannedClose = false;
+  Timer? _plannedCloseArmed;
+  bool _plannedCloseEligible = false;
   int _attempt = 0;
   bool _disposed = false;
   bool _backgrounded = false;
@@ -223,6 +270,7 @@ class RealtimeConnectionService extends ChangeNotifier
       _drain(response);
       return;
     }
+    final retryAfter = parseRetryAfter(response.headers['retry-after']);
     switch (response.statusCode) {
       case 200
           when (response.headers['content-type'] ?? '').contains(
@@ -239,14 +287,25 @@ class RealtimeConnectionService extends ChangeNotifier
         await _refreshOnceThenRetry();
       case 429:
         _drain(response);
-        final parsed =
-            parseRetryAfter(response.headers['retry-after']) ??
-            _timings.defaultRetryAfter;
-        final wait = parsed < minRetryAfter ? minRetryAfter : parsed;
+        final parsed = retryAfter ?? _timings.defaultRetryAfter;
+        final wait = _clampRetryAfter(parsed);
         _retry(wait + _scale(wait, _random.nextDouble() * 0.2));
+      case 503 when retryAfter != null:
+        // R1/R3: the server said how long to wait. Never shorter than the
+        // backoff already reached, so a long outage still backs off to 30 s.
+        _drain(response);
+        final wait = _clampRetryAfter(retryAfter);
+        _attempt++;
+        final floor = _attempt > 1 ? _backoffStep() : Duration.zero;
+        final jittered = wait + _scale(wait, _random.nextDouble() * 0.2);
+        _retry(jittered > floor ? jittered : floor);
       default:
         _drain(response);
-        _retry(_backoff());
+        _retry(
+          response.statusCode >= 500
+              ? _afterServerEnd(planned: false)
+              : _backoff(),
+        );
     }
   }
 
@@ -275,13 +334,23 @@ class RealtimeConnectionService extends ChangeNotifier
       _timings.sustainedConnection,
       () => _sustained = true,
     );
+    _plannedClose = false;
+    _plannedCloseEligible = false;
+    _plannedCloseArmed?.cancel();
+    _plannedCloseArmed = Timer(
+      _timings.plannedCloseMinimumUptime,
+      () => _plannedCloseEligible = true,
+    );
     _setStatus(RealtimeConnectionStatus.connected);
-    if (_needsReconcile) {
-      _needsReconcile = false;
-      reconcile();
-    }
+    if (_needsReconcile) _scheduleReconcile();
     _armWatchdog();
-    final parser = SseStreamParser();
+    final parser = SseStreamParser(
+      onComment: (comment) {
+        if (comment == 'reconnect' && _plannedCloseEligible) {
+          _plannedClose = true;
+        }
+      },
+    );
     _subscription = response.stream
         .transform(utf8.decoder)
         .listen(
@@ -291,8 +360,13 @@ class RealtimeConnectionService extends ChangeNotifier
               _handleFrame(frame);
             }
           },
-          onError: (Object _) => _dropped(),
-          onDone: _dropped,
+          // A reset right after `: reconnect` is still the planned close.
+          onError: (Object _) => _dropped(
+            _plannedClose ? _DropCause.planned : _DropCause.network,
+          ),
+          onDone: () => _dropped(
+            _plannedClose ? _DropCause.planned : _DropCause.server,
+          ),
           cancelOnError: true,
         );
   }
@@ -301,24 +375,72 @@ class RealtimeConnectionService extends ChangeNotifier
     _watchdog?.cancel();
     _watchdog = Timer(_timings.watchdog, () {
       unawaited(_subscription?.cancel());
-      _dropped();
+      // A silent stream after `: reconnect` (its FIN lost) is still the planned close.
+      _dropped(_plannedClose ? _DropCause.planned : _DropCause.network);
     });
   }
 
-  void _dropped() {
+  /// The reconnect reconcile, after 0–[RealtimeTimings.reconcileSpread] of
+  /// jitter (R3): N phones a deploy reconnected together do not all refetch
+  /// in the same second. A drop before it fires leaves [_needsReconcile] set,
+  /// so the next connect reconciles instead.
+  void _scheduleReconcile() {
+    _reconcileTimer?.cancel();
+    _reconcileTimer = Timer(
+      _scale(_timings.reconcileSpread, _random.nextDouble()),
+      () {
+        _reconcileTimer = null;
+        if (!isLive || !_needsReconcile) return;
+        _needsReconcile = false;
+        reconcile();
+      },
+    );
+  }
+
+  void _dropped(_DropCause cause) {
     if (_subscription == null) return;
     _subscription = null;
     _watchdog?.cancel();
     _sustainedTimer?.cancel();
+    _plannedCloseArmed?.cancel();
+    _reconcileTimer?.cancel();
     if (!_canConnect) return;
     if (_sustained) _attempt = 0;
     if (_identityChanged()) return;
-    _retry(_backoff());
+    _retry(
+      cause == _DropCause.network
+          ? _backoff()
+          : _afterServerEnd(planned: cause == _DropCause.planned),
+    );
+  }
+
+  /// R3: the server ended things. A planned close is not a failure (the
+  /// backoff starts over); the first retry is full jitter over 0–10 s; later
+  /// ones keep the backoff.
+  Duration _afterServerEnd({required bool planned}) {
+    if (planned) _attempt = 0;
+    if (_attempt == 0) {
+      _attempt = 1;
+      return _scale(_timings.firstRetrySpread, _random.nextDouble());
+    }
+    return _backoff();
   }
 
   Duration _backoff() {
     _attempt++;
-    final step = _timings.baseBackoff * pow(2, min(_attempt - 1, 20)).toInt();
+    return _backoffStep();
+  }
+
+  Duration _clampRetryAfter(Duration wait) {
+    if (wait < minRetryAfter) return minRetryAfter;
+    if (wait > _timings.maxRetryAfter) return _timings.maxRetryAfter;
+    return wait;
+  }
+
+  /// The jittered step for the current attempt (1 s ×2 up to 30 s).
+  Duration _backoffStep() {
+    final step =
+        _timings.baseBackoff * pow(2, min(max(_attempt - 1, 0), 20)).toInt();
     final base = step > _timings.maxBackoff ? _timings.maxBackoff : step;
     // 50–100 % of the step: phones that lost the server together do not come
     // back together.
@@ -343,6 +465,8 @@ class RealtimeConnectionService extends ChangeNotifier
     _reconnectTimer?.cancel();
     _watchdog?.cancel();
     _sustainedTimer?.cancel();
+    _plannedCloseArmed?.cancel();
+    _reconcileTimer?.cancel();
     _dispatchTimer?.cancel();
     _dispatchTimer = null;
     _pendingTypes.clear();
@@ -405,11 +529,23 @@ class RealtimeConnectionService extends ChangeNotifier
           unawaited(_offers?.load(silent: true, background: background));
         case RealtimeRefresh.attendance:
           unawaited(
-            _attendance?.refreshActive(silent: true, background: background),
+            _attendance?.refreshActive(
+              silent: true,
+              background: background,
+              // F4: an event needs a read sent after it: one trailing read
+              // after the one in flight (a burst costs at most two).
+              afterInFlight: background,
+            ),
           );
         case RealtimeRefresh.history:
           unawaited(
-            _attendance?.loadHistory(silent: true, background: background),
+            _attendance?.loadHistory(
+              silent: true,
+              background: background,
+              // F4: an event needs a read sent after it: one trailing read
+              // after the one in flight (a burst costs at most two).
+              afterInFlight: background,
+            ),
           );
         case RealtimeRefresh.venueManager:
           unawaited(

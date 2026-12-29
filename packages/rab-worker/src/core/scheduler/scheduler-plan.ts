@@ -18,7 +18,8 @@ import {
   plannedScanJob,
   resolveBusinessScanPlanning,
 } from '@rab/server/engine/worker-shared/business-scan-planning.contract';
-import { intervalModeOutboxPollMs } from './outbox-sweep';
+import { intervalModeOutboxPollMs, isOutboxDispatchScan } from './outbox-sweep';
+import { isMaintenanceWindowScan, maintenanceWindowIntervalMs } from './maintenance-window';
 
 /**
  * O3 C2 (owner decision 2026-11-05, "exactly like Twenty"): the ONE place that turns the validated configuration into the
@@ -48,6 +49,11 @@ export interface SchedulerPlan {
    */
   planning: BusinessScanPlanningSettings;
   alignOf: (def: ScanJobDefinition) => boolean;
+  /**
+   * Perf step 7 (maintenance-window.ts): the maintenance window in ms (the business fallback interval) while planning is on,
+   * else null (every cadence as before). The maintenance scans run on its slots; the outbox safety sweeps back off to it.
+   */
+  maintenanceWindowMs: number | null;
 }
 
 export function buildSchedulerPlan(env: SchedulerPlanEnv, dispatchConfig: DispatchConfig = resolveDispatchConfig(env)): SchedulerPlan {
@@ -62,12 +68,20 @@ export function buildSchedulerPlan(env: SchedulerPlanEnv, dispatchConfig: Dispat
     const configured = resolveIntervalMs(def, env as { get(key: IntervalSourceEnvKey): number });
     return dispatchIntervalOf(def, intervalMode ? intervalModeOutboxPollMs(def, configured) : configured, dispatchConfig);
   };
+  // Perf step 7: one maintenance window = the fallback interval, only while planning is on (off: every cadence as before).
+  const maintenanceWindowMs = planning.enabled ? planning.fallbackSeconds * 1000 : null;
   // B2: a planned scan's scheduler is its fallback tick (its own interval is still resolved above: fail closed on a bad value).
+  // Step 7: a maintenance scan runs on the window's slots, never more often than its own interval (rounded UP to windows).
   const intervalOf = (def: ScanJobDefinition) => {
     const own = baseIntervalOf(def);
-    return planning.enabled && plannedScanJob(def.jobName) ? planning.fallbackSeconds * 1000 : own;
+    if (planning.enabled && plannedScanJob(def.jobName)) return planning.fallbackSeconds * 1000;
+    if (maintenanceWindowMs !== null && isMaintenanceWindowScan(def)) return maintenanceWindowIntervalMs(own, maintenanceWindowMs);
+    return own;
   };
-  const alignOf = (def: ScanJobDefinition) => planning.enabled && ALIGNED_SCAN_JOB_NAMES.includes(def.jobName);
+  // Aligned on the epoch: B2's planned and fixed business timers; step 7 adds the maintenance scans and the outbox safety
+  // sweeps' tick grid (the sweep's own interval; its backoff then picks the window's slots, outbox-sweep.ts).
+  const alignOf = (def: ScanJobDefinition) =>
+    planning.enabled && (ALIGNED_SCAN_JOB_NAMES.includes(def.jobName) || isMaintenanceWindowScan(def) || isOutboxDispatchScan(def));
   // Phase A pa-intervals: push-dispatch only with PUSH_ENABLED=true, realtime-outbox-publish only with REALTIME_ENABLED=true.
   const isEnabled = (def: ScanJobDefinition) => isScanJobEnabled(def, env as { get(key: ScanEnableKey | 'WORKER_SHIFT_SCAN_MODE'): unknown });
   // Fail closed before anything is scheduled: every scan interval must resolve (validated env + bounds).
@@ -82,7 +96,7 @@ export function buildSchedulerPlan(env: SchedulerPlanEnv, dispatchConfig: Dispat
   const nodeEnv = env.get('NODE_ENV');
   const configuredPrefix = env.get('BULLMQ_PREFIX');
   const prefix = resolveScanPrefix(typeof nodeEnv === 'string' ? nodeEnv : 'development', typeof configuredPrefix === 'string' ? configuredPrefix : undefined);
-  return { jobs: SCAN_JOBS, intervalOf, isEnabled, prefix, dispatchConfig, shiftScanMode, planning, alignOf };
+  return { jobs: SCAN_JOBS, intervalOf, isEnabled, prefix, dispatchConfig, shiftScanMode, planning, alignOf, maintenanceWindowMs };
 }
 
 /**

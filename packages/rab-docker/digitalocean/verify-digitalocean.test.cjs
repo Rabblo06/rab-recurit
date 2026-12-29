@@ -69,7 +69,7 @@ test('the connection-budget constants match connection-budget.ts (the lint compu
   const num = (name) => Number(new RegExp(`export const ${name} = (\\d+);`).exec(ts)?.[1]);
   assert.equal(v.BUDGET.workerDirect, num('WORKER_DIRECT_POOL_MAX_BUDGET'));
   assert.equal(v.BUDGET.workerLocks, num('WORKER_SCAN_LOCK_CONNECTIONS') + num('WORKER_STORAGE_LOCK_CONNECTIONS'));
-  assert.equal(v.BUDGET.workerProvisioner, num('WORKER_PROVISIONER_CONNECTIONS'));
+  assert.equal(v.BUDGET.workerDailyChecks, num('WORKER_DAILY_CHECK_CONNECTIONS'));
   assert.equal(v.BUDGET.apiHealthProbe, num('API_HEALTH_LOGIN_PROBE_CONNECTIONS'));
   assert.equal(v.BUDGET.bootProbes, num('BOOT_PROBE_ALLOWANCE'));
   assert.equal(v.BUDGET.apiPoolDefault, num('DEFAULT_API_POOL_MAX'));
@@ -219,6 +219,15 @@ test('ACL: the template passes; the default user must be ON with its own SHA-256
   assertRefused(v.lintRedisAcl(def((l) => l.replace(/ \+@all.*$/, ' -@all'))), /exactly the crewflow user's command and key permissions/);
   assertRefused(v.lintRedisAcl(acl.split('\n').filter((l) => !l.startsWith('user default ')).join('\n')), /user default: missing/);
   assertRefused(v.lintRedisAcl(def((l) => l.replace(/#b{64}/, '#BADHASH'))), /not 64 lower-case hex/);
+});
+
+test('ACL (owner decision 2026-12-19, R7 option a): both users must deny CLIENT SETINFO, after +@all; it is never granted', () => {
+  const acl = aclTemplate();
+  assert.ok(/-client\|setinfo$/m.test(acl), 'the template denies client|setinfo');
+  const both = (fn) => acl.split('\n').map((l) => (/^user (default|crewflow) /.test(l) ? fn(l) : l)).join('\n');
+  assertRefused(v.lintRedisAcl(both((l) => l.replace(' -client|setinfo', ''))), /user crewflow: -client\|setinfo is missing/);
+  assertRefused(v.lintRedisAcl(both((l) => l.replace(' +@all', ' -client|setinfo +@all').replace(/ -client\|setinfo$/, ''))), /user crewflow: -client\|setinfo must come after \+@all/);
+  assertRefused(v.lintRedisAcl(both((l) => l.replace(' -client|setinfo', ' +client|setinfo'))), /permission \+client\|setinfo is not allowed/);
 });
 
 test('ACL: the app user needs its password; only the PING-only health-check user may have none', () => {

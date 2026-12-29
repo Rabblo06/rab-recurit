@@ -25,7 +25,8 @@ import { AttendanceCorrection } from '../entities/attendance-correction.entity';
 import { ShiftReport } from '../entities/shift-report.entity';
 import { PayrollService } from '../../payroll/services/payroll.service';
 import { FieldPolicyService } from '../../identity/member-access/field-policy.service';
-import { NO_SHOW_GRACE_MINUTES } from './no-show-policy';
+import { isLateArrival, NO_SHOW_GRACE_MINUTES } from './no-show-policy';
+import { completeShiftIfSettled } from '../../scheduling/utils/complete-shift-if-settled';
 import { loadShiftVacancy } from '../../offer/services/shift-vacancy';
 import { OwnAttendanceReviewException } from '../exceptions/attendance.exceptions';
 import { mapAttendanceGuardError } from './attendance-guard-errors';
@@ -81,6 +82,12 @@ export interface ShiftReportStaffRow {
   noShowConfirmed: boolean;
   /** Earliest moment a manager may confirm this seat as a no-show (scheduled start + NO_SHOW_GRACE_MINUTES). */
   noShowConfirmableAt: string;
+  /**
+   * BUG-004 (W4 (a)): the staff member's first arrival evidence (Check In, else the clock-in) came at or after the
+   * no-show threshold (scheduled start + NO_SHOW_GRACE_MINUTES) — the point where the Worker flags a provisional no-show.
+   * Late attendance for the manager's review (the seat's attendance review still gates finalisation). Derived, no column.
+   */
+  lateArrival: boolean;
   /** The booking must be checked in before clock-in (false only for bookings made before Check In shipped). */
   checkInRequired: boolean;
   /** Server time of the staff member's Check In (arrival evidence, not worked time), or null. */
@@ -272,8 +279,18 @@ export class ShiftReportService {
   }
 
   /** Existing report projection, batched and callable inside the pipeline transaction. */
-  async getReportWithManager(manager: EntityManager, ctx: AuthContext, shiftId: string): Promise<ShiftReportDetail> {
-    const shift = await manager.findOne(Shift, { where: { id: shiftId } });
+  /**
+   * `loaded` (Step 9, the pipeline only): the Shift row the caller already read in THIS transaction, and that
+   * transaction's `now()`, so neither is read a second time. The organisation check and the ownership check below run
+   * on it exactly as on a fresh read; a row for another shift id is ignored and the requested id is read again.
+   */
+  async getReportWithManager(
+    manager: EntityManager,
+    ctx: AuthContext,
+    shiftId: string,
+    loaded?: { shift?: Shift; dbNow?: Date },
+  ): Promise<ShiftReportDetail> {
+    const shift = loaded?.shift && loaded.shift.id === shiftId ? loaded.shift : await manager.findOne(Shift, { where: { id: shiftId } });
     if (!shift || shift.organisationId !== ctx.organisationId) throw new NotFoundException('Shift not found.');
     await this.assertShiftOwned(manager, ctx, shift);
     const t = businessTables(manager);
@@ -313,14 +330,14 @@ export class ShiftReportService {
         new Date(r.clockInAt).getTime() < new Date(r.scheduledStart).getTime() - this.env.get('CLOCK_IN_EARLY_MINUTES') * 60_000,
       noShowConfirmed: r.assignmentStatus === 'no_show' && !!r.attendanceReviewedAt,
       noShowConfirmableAt: new Date(new Date(r.scheduledStart).getTime() + NO_SHOW_GRACE_MINUTES * 60_000).toISOString(),
+      lateArrival: isLateArrival(new Date(r.scheduledStart), r.checkedInAt ?? r.clockInAt ?? null),
       checkInRequired: !!r.checkInRequired, checkedInAt: r.checkedInAt ? new Date(r.checkedInAt).toISOString() : null,
       checkInSource: r.checkInSource ?? null, checkInLocationVerified: !!r.checkInLocationVerified, clockInMethod: r.clockInMethod ?? null,
       clockInByName: r.clockInByName ?? null, clockInReason: r.clockInReason ?? null,
       clockOutByName: r.clockOutByName ?? null, clockOutReason: r.clockOutReason ?? null }) as ShiftReportStaffRow);
     const finaliser = report?.finalisedBy ? (await manager.query('SELECT first_name || \' \' || last_name AS name FROM core."user" WHERE id=$1', [report.finalisedBy]))[0] : null;
     const reportStatus = (report?.status as ShiftReportDetail['reportStatus']) ?? 'pending';
-    const [{ db_now: dbNowRaw }] = await manager.query('SELECT now() AS db_now');
-    const dbNow = new Date(dbNowRaw);
+    const dbNow = loaded?.dbNow ?? new Date((await manager.query('SELECT now() AS db_now'))[0].db_now);
     const delivery = await this.deliveryCounts(manager, report?.finalFileId ?? null);
     const files = await this.fileRefs(manager, [report?.preShiftFileId ?? null, report?.finalFileId ?? null]);
     const [signOffRow] = report ? await manager.query(`SELECT signed_off_name, break_confirmed FROM ${t.shift_report} WHERE id = $1`, [report.id]) : [];
@@ -433,7 +450,9 @@ export class ShiftReportService {
    */
   async confirmNoShow(ctx: AuthContext, shiftId: string, staffProfileId: string): Promise<ShiftReportDetail> {
     return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
-      const seat = await this.lockSeat(manager, ctx, shiftId, staffProfileId, 'This shift report has been finalised; attendance can no longer be changed.');
+      // BUG-004: the shift row lock first (parent-first, as clock-in and Record attendance), because confirming can close
+      // the shift's last open seat and the completion roll-up below takes the same lock.
+      const seat = await this.lockSeat(manager, ctx, shiftId, staffProfileId, 'This shift report has been finalised; attendance can no longer be changed.', true);
       const t = businessTables(manager);
       if (seat.attendance_id) {
         throw new ConflictException('Attendance has been recorded for this staff member, so they cannot be confirmed as a no-show. Review the recorded attendance instead.');
@@ -454,6 +473,9 @@ export class ShiftReportService {
         entityId: seat.id,
         metadata: { shiftId, staffProfileId, provisionalMarkedBy: seat.assignment_status === 'no_show' ? 'worker' : 'manager' },
       });
+      // BUG-004 (W4 (a)): the Worker's mark no longer closes the seat (it stays `confirmed` until this decision), so the
+      // confirmation is now the transition that can close a running shift's last open seat: run the shared roll-up.
+      await completeShiftIfSettled(manager, ctx.organisationId!, shiftId);
       return this.getReportWithManager(manager, ctx, shiftId);
     });
   }

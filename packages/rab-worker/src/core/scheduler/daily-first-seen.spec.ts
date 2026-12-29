@@ -37,7 +37,7 @@ describe('dailyScansMissingStamp', () => {
   const enabled = () => true;
 
   it('the registry has exactly the three daily housekeeping scans (the set this fix applies to)', () => {
-    expect(DAILY.map((def) => def.jobName).sort()).toEqual(['daily-retention', 'storage-cleanup', 'workspace-provisioning-health']);
+    expect(DAILY.map((def) => def.jobName).sort()).toEqual(['daily-retention', 'storage-cleanup', 'workspace-setup-health']);
   });
 
   it('lists every enabled daily scan whose stamp is missing, with its interval', () => {

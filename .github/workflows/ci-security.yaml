@@ -242,6 +242,27 @@ jobs:
         run: node --test tools/check-protected-table-writes.test.cjs
       - name: Writes to the seven owner-accepted pre-auth tables stay in their owning code
         run: node tools/check-protected-table-writes.cjs
+      # Step 6 (owner rule: never flush Redis broadly): no FLUSHALL / FLUSHDB in non-test code. Another Node built-ins text
+      # scan, so it runs in this job and the ci-security-gate `needs` list is unchanged.
+      - name: The Redis flush guard's own tests
+        run: node --test tools/check-no-redis-flushall.test.cjs
+      - name: No whole-database Redis flush outside tests (clear caches with cache:flush <namespace>)
+        run: node tools/check-no-redis-flushall.cjs
+      # Owner 2026-12-21: every rab-server / rab-worker suite whose own client reaches REDIS_URL also runs in ci-worker's
+      # restricted-redis-acl job, as the restricted crewflow ACL user. Same Node built-ins text scan, same job, so the
+      # ci-security-gate `needs` list is unchanged. No exception list: a suite that cannot run as crewflow is the owner's call.
+      - name: The restricted-Redis suite list check's own tests
+        run: node --test tools/check-restricted-redis-suites.test.cjs
+      - name: Every real-Redis suite runs as the restricted crewflow user (ci-worker restricted-redis-acl)
+        run: node tools/check-restricted-redis-suites.cjs
+      # Owner decision 2026-12-22 (H3 (b)): only the CI-only citest user may run CLIENT KILL. No production or app Redis ACL
+      # (docker-compose.production.yml, both redis-users.acl.example files, the staging rehearsal's ACL) may grant it:
+      # +client|kill, +client, +@admin, +@dangerous, or +@all / allcommands without -@admin -@dangerous after it. Node
+      # built-ins plus `git ls-files`, same job, so the ci-security-gate `needs` list is unchanged.
+      - name: The no-CLIENT-KILL ACL check's own tests
+        run: node --test tools/check-redis-acl-no-client-kill.test.cjs
+      - name: No production or app Redis ACL grants CLIENT KILL (only the CI-only citest user may)
+        run: node tools/check-redis-acl-no-client-kill.cjs
 
   # Supply chain: every `uses:` in .github/workflows/** and .github/actions/** is a full 40-character commit SHA with a
   # `# vX.Y.Z` comment (local ./ actions exempt; docker:// needs a digest). --remote asks the GitHub API that each SHA is a
@@ -263,6 +284,13 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }} # read-only lookups of the actions' public repositories
         run: node tools/check-action-pins.cjs --remote
+      # Owner CI capacity (b), 2026-12-27: drafts run light, the full suite runs before a PR goes ready. This proves no
+      # required gate (ci-e2e, ci-server, ci-pdf-equality) can report success for a light run, and that ready_for_review
+      # and the ci-full label always start the full run. It runs on every pull request, draft or not.
+      - name: Light-draft / full-ready CI, the check's own tests
+        run: node --test tools/check-ci-full-run-gates.test.cjs
+      - name: No required gate can pass a light draft run
+        run: node tools/check-ci-full-run-gates.cjs
 
   # Phase B (B6-A/B7): the deployment configuration, without a database: the API start scripts (api-prestart.sh / start.sh
   # never migrate, refuse migration credentials), every committed compose definition that runs the Worker (O1: the one
@@ -316,6 +344,10 @@ jobs:
         run: node --test packages/rab-docker/scripts/compose-credential-isolation.test.cjs
       - name: Compose credential isolation (docker compose config)
         run: node packages/rab-docker/scripts/compose-credential-isolation.cjs
+      # Compose split (owner decisions 2026-12-19, 3.1-3.4, audit X14): the `include:` allow-list and the standalone
+      # docker-compose.external-db.yml. Needs the `yaml` parser and docker compose (config only); without them it fails.
+      - name: Compose split, include allow-list and standalone external-db file (self-tests)
+        run: node --test packages/rab-docker/scripts/compose-include.test.cjs packages/rab-docker/scripts/compose-external-db.test.cjs
       # rab-ops removal (PR 2): the gate's refusals of the retired operations container and its environment.
       - name: Compose credential isolation, retired-ops refusals (self-tests)
         run: node --test packages/rab-docker/scripts/compose-credential-isolation.ops.test.cjs

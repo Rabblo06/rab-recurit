@@ -236,7 +236,7 @@ describe('pg-config: strict numbers and booleans (the DB_POOL_MAX fallback bug)'
 describe('pg-config: pooler policy (P4)', () => {
   const pooled = `postgres://crewflow_app:${SECRET}@ep-a-1-pooler.eu-west-2.aws.neon.tech/neondb?sslmode=require`;
 
-  it.each(['worker', 'provisioner', 'migrate'] as const)('the %s process (session advisory locks) refuses a transaction-pooler shape', (role) => {
+  it.each(['worker', 'migrate'] as const)('the %s process (session advisory locks) refuses a transaction-pooler shape', (role) => {
     expect(refusal({ PG_DATABASE_URL: pooled }, { processRole: role })).toMatch(new RegExp(`The ${role} process holds session advisory locks`));
   });
 
@@ -443,7 +443,7 @@ describe('pg-config: the retired operations-container variables (rab-ops removed
     CREWFLOW_OPS_ACTOR_ID: 'repo:org/repo:environment:production',
     CREWFLOW_OPS_CHANGE_REF: 'OPS-1',
   };
-  const ALL_ROLES: readonly PgProcessRole[] = ['api', 'worker', 'provisioner', 'cli', 'migrate'];
+  const ALL_ROLES: readonly PgProcessRole[] = ['api', 'worker', 'cli', 'migrate'];
 
   it('names exactly the five retired variables, and every one is also on the in-process runtime refusal list', () => {
     expect([...RETIRED_OPS_ENV_NAMES].sort()).toEqual(Object.keys(RETIRED).sort());

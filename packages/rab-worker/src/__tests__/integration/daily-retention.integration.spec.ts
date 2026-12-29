@@ -269,7 +269,7 @@ describe('daily retention job (idle-quiet E)', () => {
     await email('SENT', 400);
     const before = await auditCount();
     const result = await run(config({ aiMode: 'report' }));
-    expect(result.steps.map((s) => s.step)).toEqual(['auth-tokens', 'oauth-transaction-state', 'outbox', 'ai-conversations']);
+    expect(result.steps.map((s) => s.step)).toEqual(['auth-tokens', 'oauth-transaction-state', 'outbox', 'ai-conversations', 'audit-ship-unshipped']);
     expect(result.steps.filter((s) => s.status === 'failed')).toEqual([]);
     expect(result.steps.find((s) => s.step === 'ai-conversations')).toMatchObject({ status: 'ran', mode: 'report' });
     expect(await auditCount()).toBe(before);

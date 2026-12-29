@@ -72,7 +72,10 @@ class _SignOffSheetState extends State<SignOffSheet> {
         signedOffName: _name.text.trim(),
         breakConfirmed: true,
       );
-      if (mounted) Navigator.of(context).pop(true);
+      // Not if a 403 meanwhile closed this sheet: never pop the tab's root.
+      if (mounted && (ModalRoute.of(context)?.isCurrent ?? false)) {
+        Navigator.of(context).pop(true);
+      }
     } on ApiException catch (e) {
       if (mounted) setState(() => _error = e.userMessage);
     } catch (_) {

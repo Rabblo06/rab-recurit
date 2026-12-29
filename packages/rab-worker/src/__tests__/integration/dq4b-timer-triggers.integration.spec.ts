@@ -39,6 +39,7 @@ import { ShiftAssignment } from '@rab/server/modules/scheduling/entities/shift-a
 import { toTstzRange } from '@rab/server/modules/scheduling/utils/tstzrange';
 import { Venue } from '@rab/server/modules/venue/entities/venue.entity';
 import { runScopedForOrg } from '../../core/database/scoped-job';
+import { testRedisAdminUrl, wipeTestRedis } from './helpers/test-redis-admin';
 import { createConsumerWorkers } from '../../core/scheduler/bullmq-scheduler';
 import { buildHandlerRegistry } from '../../core/scheduler/processor-explorer';
 import { CONSUMER_QUEUES } from '../../core/scheduler/queue-registry';
@@ -81,6 +82,8 @@ describeIfDb('D-Q4b delayed timer triggers (WORKER_TIMER_TRIGGERS=on, integratio
   let env: EnvironmentService;
   let factory: TestIdentityFactory;
   let redis: Redis;
+  // FLUSHDB is the test's own reset: a separate test-only connection (helpers/test-redis-admin.ts), never the app user.
+  let redisAdmin: Redis;
   let triggers: Queue<TimerTriggerJobData>;
   const outcomes: Array<[TimerTriggerKind, TimerTriggerOutcome]> = [];
 
@@ -192,7 +195,8 @@ describeIfDb('D-Q4b delayed timer triggers (WORKER_TIMER_TRIGGERS=on, integratio
     await admin.initialize();
     factory = createTestIdentityFactory({ app, dataSource, adminDataSource: admin, tenantContext, passwordHashing: app.get(PasswordHashingService) });
     redis = new Redis(process.env.REDIS_URL!, { maxRetriesPerRequest: null });
-    await redis.flushdb();
+    redisAdmin = new Redis(testRedisAdminUrl(), { maxRetriesPerRequest: null });
+    await wipeTestRedis(redisAdmin, redis);
     triggers = new Queue<TimerTriggerJobData>(TIMER_TRIGGER_QUEUE_NAME, { connection: redis });
   }, 90_000);
 
@@ -200,6 +204,7 @@ describeIfDb('D-Q4b delayed timer triggers (WORKER_TIMER_TRIGGERS=on, integratio
     await triggers?.obliterate({ force: true }).catch(() => undefined);
     await triggers?.close();
     await redis?.quit();
+    await redisAdmin?.quit();
     await app?.close();
     await admin?.destroy();
   });
@@ -309,7 +314,7 @@ describeIfDb('D-Q4b delayed timer triggers (WORKER_TIMER_TRIGGERS=on, integratio
     const fx = await seedFx('dq4bLost');
     const { offer } = await sendOffer(fx);
     await until(async () => (await jobsFor(offer.id))[0]);
-    await redis.flushdb();
+    await wipeTestRedis(redisAdmin, redis);
     expect(await jobsFor(offer.id)).toEqual([]);
     await makeDue(fx, offer.id);
     await runOfferExpiryCycle(dataSource, tenantContext, notificationService, auditService, realtimeEventService);
@@ -607,7 +612,9 @@ describeIfDb('D-Q4b delayed timer triggers (WORKER_TIMER_TRIGGERS=on, integratio
       await expect(fire('no-show', seat.payload('no-show', 30), 'shadow')).resolves.toEqual({ outcome: 'would-act' });
       expect(await statusOf(fx, seat.assignmentId)).toBe(ShiftAssignmentStatus.CONFIRMED);
       await expect(fire('no-show', seat.payload('no-show', 30))).resolves.toEqual({ outcome: 'acted' });
-      expect(await statusOf(fx, seat.assignmentId)).toBe(ShiftAssignmentStatus.NO_SHOW);
+      // BUG-004 (W4 (a)): flagged through the ledger; the seat stays confirmed.
+      expect(await statusOf(fx, seat.assignmentId)).toBe(ShiftAssignmentStatus.CONFIRMED);
+      expect(await eventCount(fx, `no-show:${seat.assignmentId}`)).toBe(1);
       await expect(fire('no-show', seat.payload('no-show', 30))).resolves.toEqual({ outcome: 'noop' });
       const before = await eventCount(fx, `no-show:${seat.assignmentId}`);
       await runShiftMonitorCycle(dataSource, tenantContext, notificationService, auditService, env.get('CLOCK_IN_EARLY_MINUTES'));
@@ -684,6 +691,32 @@ describeIfDb('D-Q4b delayed timer triggers (WORKER_TIMER_TRIGGERS=on, integratio
       await expect(fire('late-clock-in', seat.payload('late-clock-in', grace))).resolves.toEqual({ outcome: 'noop' });
       await runLateClockInCycle(dataSource, tenantContext, notificationService, auditService, grace);
       expect(await eventCount(fx, `late-clock-in:${seat.assignmentId}`)).toBe(1);
+    });
+
+    it('BUG-004 (§85.10a B): a late clock-in trigger that fires AFTER the no-show flag sends no notice and writes no worker_event; without the flag it still notifies', async () => {
+      const fx = await seedFx('dq4bLateAfterFlag');
+      const grace = env.get('LATE_CLOCK_IN_GRACE_MINUTES');
+      // Counted on the admin connection (no RLS), so a zero is a real zero, not a row hidden from the reader.
+      const lateNotices = async (assignmentId: string) =>
+        (await admin.query(`SELECT count(*)::int AS n FROM core.notification WHERE related_entity_id::text = $1 AND type = 'late_clock_in'`, [assignmentId]))[0].n as number;
+      const lateEvents = async (assignmentId: string) =>
+        (await admin.query(`SELECT count(*)::int AS n FROM core.worker_event WHERE event_key = $1`, [`late-clock-in:${assignmentId}`]))[0].n as number;
+      const startsAt = new Date(Math.floor(Date.now() / 1000) * 1000 - 45 * 60_000);
+
+      // Flagged first (the no-show trigger acts), then the late clock-in trigger fires.
+      const flagged = await confirmedSeat(fx, startsAt);
+      await expect(fire('no-show', flagged.payload('no-show', 30))).resolves.toEqual({ outcome: 'acted' });
+      expect(await eventCount(fx, `no-show:${flagged.assignmentId}`)).toBe(1);
+      expect(await statusOf(fx, flagged.assignmentId)).toBe(ShiftAssignmentStatus.CONFIRMED);
+      await expect(fire('late-clock-in', flagged.payload('late-clock-in', grace))).resolves.toEqual({ outcome: 'noop' });
+      expect(await lateEvents(flagged.assignmentId)).toBe(0);
+      expect(await lateNotices(flagged.assignmentId)).toBe(0);
+
+      // Control: the same timing without the flag still sends the late clock-in notice and writes its event.
+      const unflagged = await confirmedSeat(fx, startsAt);
+      await expect(fire('late-clock-in', unflagged.payload('late-clock-in', grace))).resolves.toEqual({ outcome: 'acted' });
+      expect(await lateEvents(unflagged.assignmentId)).toBe(1);
+      expect(await lateNotices(unflagged.assignmentId)).toBeGreaterThanOrEqual(1);
     });
 
     it('ARMING from shift-monitor discovery: an assignment starting within the horizon gets no-show + late triggers (deduplicated)', async () => {

@@ -3,6 +3,7 @@ import type { EntityManager } from 'typeorm';
 
 import { AuthCacheRedisClientProvider } from '../../core-modules/auth/services/auth-cache-redis-client.provider';
 import { EnvironmentService } from '../../core-modules/environment/environment.service';
+import { maskRedisSecrets } from '../../worker-shared/redis-connection-profiles';
 import { resolveAuthCacheMacKey } from '../../core-modules/secret-encryption/keyring.util';
 import { decodeEnvelope, deriveMetadataMacKey, encodeEnvelope, MacKey } from './metadata-cache-envelope';
 import { MetadataCacheContextError, MetadataVersionConflictError } from './metadata-cache.errors';
@@ -318,7 +319,7 @@ export class MetadataCacheService {
       this.counters.redisWrites += 1;
     } catch (error) {
       this.counters.redisErrors += 1;
-      this.logger.debug(`metadata cache SET failed, continuing uncached in Redis: ${(error as Error).message}`);
+      this.logger.debug(`metadata cache SET failed, continuing uncached in Redis: ${maskRedisSecrets((error as Error).message)}`);
     }
   }
 
@@ -330,7 +331,7 @@ export class MetadataCacheService {
       raw = await this.redis.client.get(key);
     } catch (error) {
       this.counters.redisErrors += 1;
-      this.logger.debug(`metadata cache GET failed, reading PostgreSQL: ${(error as Error).message}`);
+      this.logger.debug(`metadata cache GET failed, reading PostgreSQL: ${maskRedisSecrets((error as Error).message)}`);
       return null;
     }
     if (raw === null) return null;

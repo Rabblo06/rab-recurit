@@ -112,12 +112,13 @@ export async function decideTimerTrigger(
     const at = assignmentTimeSql();
     const eventKey = `${kind}:${payload.subjectId}`;
     const [row] = await manager.query<
-      Array<{ status: string; shift_status: string; checked_in: boolean; has_attendance: boolean; already_claimed: boolean; starts_at: Date; db_now: Date }>
+      Array<{ status: string; shift_status: string; checked_in: boolean; has_attendance: boolean; already_claimed: boolean; no_show_flagged: boolean; starts_at: Date; db_now: Date }>
     >(
       // sql-injection-reviewed: code-constant SQL fragment from a helper called with literal aliases; values are bound $n parameters.
       `SELECT sa.status, s.status AS shift_status, sa.checked_in_at IS NOT NULL AS checked_in,
               EXISTS (SELECT 1 FROM ${t.attendance} a WHERE a.shift_assignment_id = sa.id) AS has_attendance,
               EXISTS (SELECT 1 FROM core.worker_event we WHERE we.event_key = $2 AND we.status IN ('completed', 'cancelled')) AS already_claimed,
+              EXISTS (SELECT 1 FROM core.worker_event we WHERE we.event_key = 'no-show:' || sa.id::text) AS no_show_flagged,
               ${at.start} AS starts_at, now() AS db_now
          FROM ${t.shift_assignment} sa
          JOIN ${t.shift} s ON s.id = sa.shift_id
@@ -130,6 +131,9 @@ export async function decideTimerTrigger(
     if (row.status !== 'confirmed' || row.shift_status === 'cancelled' || row.shift_status === 'completed') return { outcome: 'noop' };
     if (row.has_attendance || row.already_claimed) return { outcome: 'noop' };
     if (kind === 'no-show' && row.checked_in) return { outcome: 'noop' };
+    // BUG-004 (SQL-REVIEW §85.10a B): a seat already flagged as a provisional no-show stays 'confirmed'; the no-show
+    // ledger keeps a late-clock-in timer that fires after the flag from sending a notice (the scan's change 3, here).
+    if (kind === 'late-clock-in' && row.no_show_flagged) return { outcome: 'noop' };
     const start = epoch(row.starts_at);
     if (start === null) return { outcome: 'noop' };
     dueAt = start + (kind === 'no-show' ? NO_SHOW_GRACE_MINUTES : settings.lateClockInGraceMinutes) * 60_000;

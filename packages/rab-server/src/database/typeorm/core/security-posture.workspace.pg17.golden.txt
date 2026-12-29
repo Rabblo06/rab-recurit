@@ -187,6 +187,7 @@ ws|owner|i|attendance_workspace_id_idx|crewflow
 ws|owner|i|job_offer_batch_idx|crewflow
 ws|owner|i|job_offer_created_by_sent_at_idx|crewflow
 ws|owner|i|job_offer_org_owner_idx|crewflow
+ws|owner|i|job_offer_owner_active_idx|crewflow
 ws|owner|i|job_offer_pending_expiry_idx|crewflow
 ws|owner|i|job_offer_pkey|crewflow
 ws|owner|i|job_offer_shift_assignment_id_key|crewflow
@@ -227,7 +228,9 @@ ws|owner|i|shift_assignment_pkey|crewflow
 ws|owner|i|shift_assignment_shift_id_staff_profile_id_key|crewflow
 ws|owner|i|shift_assignment_staff_status_idx|crewflow
 ws|owner|i|shift_assignment_workspace_id_idx|crewflow
+ws|owner|i|shift_cancelled_idx|crewflow
 ws|owner|i|shift_id_workspace_id_key|crewflow
+ws|owner|i|shift_live_ends_idx|crewflow
 ws|owner|i|shift_open_status_idx|crewflow
 ws|owner|i|shift_org_starts_idx|crewflow
 ws|owner|i|shift_pending_approval_idx|crewflow

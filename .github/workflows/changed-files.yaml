@@ -19,6 +19,10 @@ on:
         value: ${{ jobs.filter.outputs.docker }}
       e2e:
         value: ${{ jobs.filter.outputs.e2e }}
+      # CI capacity (owner 2026-12-27 22:40): 'false' ONLY for a draft pull request without the ci-full label (a light run:
+      # ci-e2e, ci-server and ci-pdf-equality skip their heavy suites and their gates fail); 'true' for everything else.
+      full:
+        value: ${{ jobs.filter.outputs.full }}
 
 permissions:
   contents: read
@@ -37,7 +41,20 @@ jobs:
       ui: ${{ steps.all.outputs.ui || steps.filter.outputs.ui }}
       docker: ${{ steps.all.outputs.docker || steps.filter.outputs.docker }}
       e2e: ${{ steps.all.outputs.e2e || steps.filter.outputs.e2e }}
+      full: ${{ steps.mode.outputs.full }}
     steps:
+      # Light only when ALL three hold: a pull_request event, the PR is a draft, and it has no ci-full label. Anything else,
+      # including a missing or unexpected value, is a full run (fail closed: a doubt never skips a suite).
+      - name: Full or light run
+        id: mode
+        env:
+          EVENT: ${{ github.event_name }}
+          DRAFT: ${{ github.event.pull_request.draft }}
+          CI_FULL: ${{ contains(github.event.pull_request.labels.*.name, 'ci-full') }}
+        run: |
+          if [ "$EVENT" = "pull_request" ] && [ "$DRAFT" = "true" ] && [ "$CI_FULL" != "true" ]; then full=false; else full=true; fi
+          echo "full=$full (event=$EVENT draft=$DRAFT ci-full=$CI_FULL)"
+          echo "full=$full" >> "$GITHUB_OUTPUT"
       - name: Scheduled or manual run, every suite
         id: all
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
@@ -124,6 +141,15 @@ jobs:
               - '.github/workflows/ci-pdf-equality.yaml'
               - 'tools/check-no-browser-in-worker.cjs'
               - '.github/workflows/ci-server.yaml'
+              # Owner answers 2026-12-19 (R1/R2/R7): ci-worker's restricted-redis-acl job starts the production rab-redis from
+              # these files; a change to them must run it.
+              - 'packages/rab-docker/docker-compose.production.yml'
+              # Compose split (owner decisions 2026-12-19, 3.1): production.yml includes this file, so it is part of the
+              # render that job takes rab-redis from.
+              - 'packages/rab-docker/docker-compose.bundled-db.yml'
+              - 'packages/rab-docker/scripts/ci-restricted-redis.cjs'
+              - 'packages/rab-docker/scripts/compose-one-image.cjs'
+              - 'packages/rab-docker/digitalocean/verify-digitalocean.cjs'
             front:
               - *shared
               - *ui
@@ -153,6 +179,9 @@ jobs:
               - 'packages/rab-shared/**'
               - 'packages/rab-ui/**'
               - 'packages/rab-emails/**'
+              # §6f: the build stage copies these two root files by name.
+              - 'nx.json'
+              - 'tsconfig.base.json'
             # The e2e package itself, the fixtures its AI visual suites load, and the CI wiring that runs it: a change
             # to any of these must run ci-e2e even when no application package changed.
             e2e:
@@ -160,6 +189,9 @@ jobs:
               - 'packages/rab-e2e-testing/**'
               - 'packages/rab-docs/tools/web/**'
               - '.github/workflows/ci-e2e.yaml'
+              # Plan §6g: the web-live job's body (called by ci-e2e.yaml) and the nightly that also calls it.
+              - '.github/workflows/e2e-web-live.yaml'
+              - '.github/workflows/ci-e2e-cross-browser.yaml'
               - '.github/workflows/changed-files.yaml'
               - '.github/actions/**'
               # The digest-pinned CI images disposable-postgres and the inline `docker run`s pull (a Dependabot digest bump).
@@ -172,3 +204,6 @@ jobs:
               - 'package.json'
               - 'yarn.lock'
               - 'nx.json'
+              # BUG-001: the edge Worker (and its unit tests, run by ci-e2e's spec-coverage job; the live single stack serves
+              # the web app through it).
+              - 'packages/rab-edge/**'

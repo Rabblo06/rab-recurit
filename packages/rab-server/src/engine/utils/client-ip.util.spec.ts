@@ -2,6 +2,7 @@ import express from 'express';
 import request from 'supertest';
 
 import { describeClientIp, resolveClientIp } from './client-ip.util';
+import { applyEdgeProxy } from './edge-proxy.util';
 import { buildTrustProxyPredicate } from './trusted-proxy.util';
 
 const TRUSTED = ['10.0.0.0/8'];
@@ -126,5 +127,26 @@ describe('X-Forwarded-For through real Express trust-proxy (the same predicate m
     const res = await request(appTrusting([])).get('/').set('X-Forwarded-For', '1.2.3.4').set('CF-Connecting-IP', '1.2.3.4');
     expect(res.body.ip).not.toBe('1.2.3.4');
     expect(describeClientIp(res.body.ip)?.scope).toBe('private');
+  });
+});
+
+describe('resolveClientIp — BUG-001 edge Worker (secret-verified X-Forwarded-For)', () => {
+  const SECRET = 's'.repeat(64);
+  const withEdge = (headers: Record<string, string>, remoteAddress: string) => {
+    const r = { headers: { ...headers } as Record<string, string | string[] | undefined>, socket: { remoteAddress } };
+    applyEdgeProxy(r, SECRET);
+    return r;
+  };
+
+  it('the Worker with the matching secret: the first X-Forwarded-For entry (the CF-Connecting-IP it wrote)', () => {
+    expect(resolveClientIp(withEdge({ 'x-crewflow-proxy-secret': SECRET, 'x-forwarded-for': '198.51.100.7, 10.1.2.3' }, '10.1.2.3'), [])).toBe('198.51.100.7');
+  });
+
+  it('abuse: a forged X-Forwarded-For without the secret is ignored — the socket address wins', () => {
+    expect(resolveClientIp(withEdge({ 'x-forwarded-for': '203.0.113.77' }, '198.51.100.10'), [])).toBe('198.51.100.10');
+  });
+
+  it('a direct request keeps the existing trusted-proxy rule unchanged (CF-Connecting-IP from a trusted peer)', () => {
+    expect(resolveClientIp(withEdge({ 'cf-connecting-ip': '203.0.113.5' }, '10.0.0.9'), TRUSTED)).toBe('203.0.113.5');
   });
 });

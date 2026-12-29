@@ -2,7 +2,7 @@ import type { ReactNode } from 'react';
 import { act, render } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 
-import { EVENT_INVALIDATION_DEBOUNCE_MS, RECONCILE_DEBOUNCE_MS, REALTIME_EVENT_QUERY_KEYS, RealtimeProvider, useIsRealtimeLive, useRealtimeStatus } from './RealtimeProvider';
+import { EVENT_INVALIDATION_DEBOUNCE_MS, RECONCILE_DEBOUNCE_MS, RECONCILE_JITTER_MS, reconcileDelayMs, REALTIME_EVENT_QUERY_KEYS, RealtimeProvider, useIsRealtimeLive, useRealtimeStatus } from './RealtimeProvider';
 import { useSessionStatus } from './SessionProvider';
 import { getIdentitySnapshot, subscribeToSession } from './auth-session';
 import { startRealtimeClient } from './realtime-client';
@@ -61,6 +61,8 @@ describe('RealtimeProvider', () => {
 
   beforeEach(() => {
     jest.useFakeTimers();
+    // The reconcile jitter (R3 follow-up) at its low end, so the debounce tests below read exact; its bounds are tested on their own.
+    jest.spyOn(Math, 'random').mockReturnValue(0);
     mockUseSessionStatus.mockReturnValue('authenticated');
     mockGetIdentitySnapshot.mockReturnValue({ userId: 'user-1', sessionId: 'sess-1', generation: 1 });
     mockSubscribeToSession.mockReturnValue(() => {});
@@ -188,13 +190,32 @@ describe('RealtimeProvider', () => {
       expect(invalidatedKeys(qc)).toContain('["offers"]');
     });
 
+    it('R3: the reconcile delay is the debounce plus 0–2 s of jitter (bounds)', () => {
+      expect(reconcileDelayMs(() => 0)).toBe(RECONCILE_DEBOUNCE_MS);
+      expect(reconcileDelayMs(() => 0.5)).toBe(RECONCILE_DEBOUNCE_MS + RECONCILE_JITTER_MS / 2);
+      expect(reconcileDelayMs(() => 0.999999)).toBeLessThan(RECONCILE_DEBOUNCE_MS + RECONCILE_JITTER_MS);
+      expect(RECONCILE_JITTER_MS).toBe(2_000);
+    });
+
+    it('R3: a reconnect at the top of the jitter window reconciles only after debounce + jitter, never before', () => {
+      (Math.random as jest.Mock).mockReturnValue(0.99);
+      const { qc } = renderProvider(<RealtimeProvider><StatusProbe/></RealtimeProvider>);
+      status('connected');
+      status('reconnecting');
+      status('connected');
+      advance(RECONCILE_DEBOUNCE_MS + RECONCILE_JITTER_MS * 0.99 - 20);
+      expect(qc.invalidateQueries).not.toHaveBeenCalled();
+      advance(40);
+      expect(invalidatedKeys(qc)).toContain('["offers"]');
+    });
+
     it('a pending reconcile is dropped if the stream drops again before it fires (the next connect reconciles instead)', () => {
       const { qc } = renderProvider(<RealtimeProvider><StatusProbe/></RealtimeProvider>);
       status('connected');
       status('reconnecting');
       status('connected');
       status('reconnecting');
-      advance(RECONCILE_DEBOUNCE_MS * 2);
+      advance(RECONCILE_DEBOUNCE_MS + RECONCILE_JITTER_MS * 2);
       expect(qc.invalidateQueries).not.toHaveBeenCalled();
     });
   });

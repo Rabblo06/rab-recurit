@@ -318,8 +318,8 @@ describeIfDb('first platform admin at API boot (integration)', () => {
   });
 
   it('DENIAL: BOOTSTRAP_ADMIN_PASSWORD is never accepted: the API refuses to start with it, and the boot hook refuses it too', async () => {
-    // The in-process runtime guard (main.ts, before Nest) refuses the variable in the API, the Worker and the provisioner.
-    for (const processName of ['api', 'worker', 'provisioner'] as const) {
+    // The in-process runtime guard (main.ts, before Nest) refuses the variable in the API and the Worker.
+    for (const processName of ['api', 'worker'] as const) {
       expect(runtimeEnvRefusal({ NODE_ENV: 'production', BOOTSTRAP_ADMIN_PASSWORD: 'x' }, processName)?.name).toBe('BOOTSTRAP_ADMIN_PASSWORD');
     }
     // ...while the five inputs the API reads are allowed.

@@ -721,7 +721,7 @@ void main() {
 
   testWidgets(
     'Teams poll: 30 s ±20 % background reads, rows kept with a notice on '
-    'failure, nothing while backgrounded, foreground read on resume',
+    'failure, nothing while backgrounded, background-marked read on resume',
     (tester) async {
       final f = TeamsFixture();
       await mount(tester, f, teams);
@@ -755,7 +755,7 @@ void main() {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pumpAndSettle();
       expect(f.reportReads, hasLength(4));
-      expect(f.reportReads.last, isNull, reason: 'resume: user action');
+      expect(f.reportReads.last, '1', reason: 'resume: automatic (I1)');
       expect(find.byKey(const ValueKey('stale-refresh-notice')), findsNothing);
       await tester.pumpWidget(const SizedBox());
     },

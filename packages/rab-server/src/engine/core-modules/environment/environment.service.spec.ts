@@ -135,3 +135,36 @@ describe('EnvironmentService.isTrustedOrigin', () => {
     });
   });
 });
+
+describe('BUG-001: trusted origins refuse anything but a real http(s) origin', () => {
+  const on = { WORKSPACE_HOST_ROUTING_ENABLED: true, WORKSPACE_SUBDOMAIN_ORIGIN_TRUST_ENABLED: true };
+  const prodVars = { CORS_ORIGINS: 'https://app.rab.com,null,file://', WORKSPACE_BASE_DOMAIN: 'rab.com', NODE_ENV: 'production' } as Partial<EnvironmentVariables>;
+
+  it.each(['null', 'file://', 'file:///etc/passwd', 'data:text/html,x', 'javascript:alert(1)', 'chrome-extension://abc'])('refuses %s even when CORS_ORIGINS lists it', (origin) => {
+    expect(makeService({ ...prodVars, ...on }, registryTrusting(origin)).isTrustedOrigin(origin)).toBe(false);
+  });
+
+  it('refuses an unknown workspace host (not in the registry)', () => {
+    expect(makeService({ ...prodVars, ...on }, registryTrusting('https://acme.rab.com')).isTrustedOrigin('https://unknown.rab.com')).toBe(false);
+  });
+
+  it.each(['https://acme.rab.com.evil.test', 'https://acme-rab.com', 'https://acmerab.com', 'https://acme.rab.co', 'https://xn--acme-rab.com', 'https://app.rab.com.evil.test'])(
+    'refuses the lookalike host %s',
+    (origin) => {
+      expect(makeService({ ...prodVars, ...on }, registryTrusting('https://acme.rab.com', origin)).isTrustedOrigin(origin)).toBe(false);
+    },
+  );
+
+  it.each(['https://APP.rab.com', 'https://app.rab.com/', 'https://app.rab.com:443', 'https://app.rab.com/path', 'https://user@app.rab.com'])(
+    'refuses the non-canonical spelling %s of a trusted origin',
+    (origin) => {
+      expect(makeService({ ...prodVars, ...on }).isTrustedOrigin(origin)).toBe(false);
+    },
+  );
+
+  it('still trusts the configured origin and a registered workspace host', () => {
+    const env = makeService({ ...prodVars, ...on }, registryTrusting('https://acme.rab.com'));
+    expect(env.isTrustedOrigin('https://app.rab.com')).toBe(true);
+    expect(env.isTrustedOrigin('https://acme.rab.com')).toBe(true);
+  });
+});

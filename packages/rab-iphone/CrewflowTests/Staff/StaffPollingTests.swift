@@ -251,6 +251,25 @@ final class StaffPollingTests: XCTestCase {
         XCTAssertEqual(store.unreadCount, 1)
     }
 
+    func testWhileTheReconcileIsSlowedTheBellRidesEveryRun() async throws {
+        server.setHandler { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/offers/mine") { return .json(200, #"{"data":[],"nextCursor":null}"#) }
+            if path.hasSuffix("/attendance/me/active") { return .json(200, StaffFixtures.activeJSON()) }
+            if path.hasSuffix("/notifications/unread-count") { return .json(200, #"{"count":2}"#) }
+            return .json(404, #"{"message":"Not found."}"#)
+        }
+        let store = makeStaffStore()
+        let slowed = StaffRootView.pollInterval(for: .connected) >= StaffRootView.unreadPollInterval
+        XCTAssertTrue(slowed)
+        for _ in 0..<3 { try await store.pollReconcile(background: true, unreadEveryRun: slowed) }
+        let unread = server.requests.filter { ($0.url?.path ?? "").hasSuffix("/notifications/unread-count") }
+        XCTAssertEqual(unread.count, 3, "120 s reconcile: the bell every 120 s, never every 240 s")
+        XCTAssertFalse(StaffRootView.pollInterval(for: .disabled) >= StaffRootView.unreadPollInterval,
+                       "realtime off: every second run, exactly today's 60 s")
+        XCTAssertEqual(store.unreadCount, 2)
+    }
+
     func testOnlyTimerRunsCarryTheBackgroundHeader() async {
         server.setHandler { request in
             let path = request.url?.path ?? ""

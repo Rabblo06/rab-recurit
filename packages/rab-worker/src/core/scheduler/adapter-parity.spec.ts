@@ -230,7 +230,16 @@ describe('scan adapters call the existing cycles exactly as main.ts did', () => 
     (retention.runOutboxRetentionCycle as jest.Mock).mockResolvedValue({ ran: true, mode: 'report', rows: { email_outbox: 1, push_delivery: 2, realtime_event: 3, worker_event: 4 }, scopes: 1, truncated: 0 });
     const retentionService = { runCycle: jest.fn() };
     const p = new AiMaintenanceProcessor(holder, retentionService as never);
-    await p.dailyRetention(ctx as never);
+    // #432 step 5 runs only with CREWFLOW_AUDIT_SINK=none (unset = none); this parity case is about the other steps, so a
+    // sink is configured here (step 5 skipped). Step 5 is covered in ai.processors.spec.ts and daily-retention.job.spec.ts.
+    const savedSink = process.env.CREWFLOW_AUDIT_SINK;
+    process.env.CREWFLOW_AUDIT_SINK = 'stdout';
+    try {
+      await p.dailyRetention(ctx as never);
+    } finally {
+      if (savedSink === undefined) delete process.env.CREWFLOW_AUDIT_SINK;
+      else process.env.CREWFLOW_AUDIT_SINK = savedSink;
+    }
     expect((token.runTokenCleanupCycle as jest.Mock).mock.calls[0]).toEqual([d.runtimeDataSource, { batchSize: 1000, pauseMs: 0, sleep: undefined }]);
     expect((retention.runOutboxRetentionCycle as jest.Mock).mock.calls[0]).toEqual([
       d.runtimeDataSource, d.directDataSource, d.tenantContext,

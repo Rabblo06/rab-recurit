@@ -116,6 +116,20 @@ describe('security audit event builder + sink redaction (X1.1)', () => {
     expect(event.detail).toMatchObject({ email: 'a***@example.com', providerReason: 'state_invalid', occurredAt: new Date(1_800_000_000_000).toISOString() });
   });
 
+  it('owner decision 3a: the durable row id travels as the de-duplication key; a sweep copy says reshipped', async () => {
+    const id = '0B9A8C7D-6E5F-4A3B-9C2D-1E0F2A3B4C5D';
+    const live = buildLoginFailedSecurityEvent({ email: 'a@example.com', reason: 'invalid_credentials', provider: 'password', loginHistoryId: id }, 'api');
+    expect(live.detail).toMatchObject({ loginHistoryId: id.toLowerCase() });
+    expect(live.detail).not.toHaveProperty('reshipped');
+    const swept = buildLoginFailedSecurityEvent({ email: 'a@example.com', reason: 'invalid_credentials', provider: 'password', loginHistoryId: id }, 'worker', { reshipped: true });
+    expect(swept.detail).toMatchObject({ loginHistoryId: id.toLowerCase(), reshipped: true });
+    // Anything that is not a UUID is dropped, never shipped.
+    expect(buildLoginFailedSecurityEvent({ email: 'a@example.com', reason: 'invalid_credentials', provider: 'password', loginHistoryId: 'x; DROP' }, 'api').detail).not.toHaveProperty('loginHistoryId');
+    const rowEvent = buildAuditRowSecurityEvent(row(AuditAction.USER_DELETED, {}), 'worker', { reshipped: true });
+    expect(rowEvent?.detail).toMatchObject({ auditLogId: expect.any(String), reshipped: true });
+    expect(buildAuditRowSecurityEvent(row(AuditAction.USER_DELETED, {}), 'worker')?.detail).not.toHaveProperty('reshipped');
+  });
+
   it('login failure: a password typed into the e-mail field is never shipped', async () => {
     const line = await written(buildLoginFailedSecurityEvent({ email: SECRETS.password, reason: 'invalid_credentials', provider: 'password' }, 'api'));
     expect(line).not.toContain(SECRETS.password);

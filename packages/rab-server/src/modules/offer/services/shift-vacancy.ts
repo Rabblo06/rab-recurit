@@ -1,6 +1,7 @@
 import { EntityManager } from 'typeorm';
 
 import { businessTables } from '../../../engine/core-modules/tenant/business-tables';
+import { noShowFlagKeySql, provisionalNoShowSql } from '../../attendance/services/no-show-policy';
 
 /**
  * The ONE definition of "this assignment occupies a seat on its shift", shared by the replacement form's vacancy read,
@@ -30,7 +31,10 @@ export interface ShiftVacancy {
   occupied: number;
   /** Manager-confirmed no-shows on this shift — history only, they no longer occupy a seat. */
   confirmedNoShows: number;
-  /** Worker-flagged, unconfirmed no-shows — they still occupy their seat. */
+  /**
+   * Worker-flagged, unconfirmed no-shows — they still occupy their seat. BUG-008: a legacy `no_show` seat without a review,
+   * or (since BUG-004) a still-unresolved `confirmed` seat with the Worker's completed `no-show:` flag (`provisionalNoShowSql`).
+   */
   provisionalNoShows: number;
   /** Offers sent and not yet answered / accepted and awaiting a manager — informational, never reserve a seat. */
   pendingOffers: number;
@@ -54,11 +58,17 @@ export async function loadShiftVacancy(manager: EntityManager, shiftId: string):
     `SELECT s.required_count, s.filled_count,
             count(sa.id) FILTER (WHERE ${occupiedSeatSql('sa')})::int AS occupied,
             count(sa.id) FILTER (WHERE sa.status = 'no_show' AND sa.attendance_reviewed_at IS NOT NULL)::int AS confirmed_no_shows,
-            count(sa.id) FILTER (WHERE sa.status = 'no_show' AND sa.attendance_reviewed_at IS NULL)::int AS provisional_no_shows,
+            count(sa.id) FILTER (WHERE ${provisionalNoShowSql('sa')})::int AS provisional_no_shows,
             count(sa.id) FILTER (WHERE sa.status = 'offered')::int AS pending_offers,
             count(sa.id) FILTER (WHERE sa.status = 'staff_accepted')::int AS accepted_awaiting
        FROM ${t.shift} s
-       LEFT JOIN ${t.shift_assignment} sa ON sa.shift_id = s.id
+       LEFT JOIN (
+         SELECT sa.id, sa.shift_id, sa.organisation_id, sa.status, sa.attendance_reviewed_at,
+                ${noShowFlagKeySql('sa', t.attendance)} AS no_show_key
+           FROM ${t.shift_assignment} sa
+          WHERE sa.shift_id = $1
+         OFFSET 0
+       ) sa ON sa.shift_id = s.id
       WHERE s.id = $1
       GROUP BY s.id, s.required_count, s.filled_count`,
     [shiftId],

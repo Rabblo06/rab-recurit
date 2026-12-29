@@ -172,4 +172,11 @@ describe('decideTimerTrigger: due time per kind, from the row (never the payload
     await expect(run([{ ...row, checked_in: true }], 'late-clock-in', DUE)).resolves.toMatchObject({ outcome: 'due' });
     await expect(run([{ ...row, has_attendance: true }], 'late-clock-in', DUE)).resolves.toEqual({ outcome: 'noop' });
   });
+
+  it('BUG-004 (§85.10a B): a late-clock-in trigger for a seat already flagged as a no-show is a no-op; the no-show kind ignores the column', async () => {
+    const late = assignment({ starts_at: new Date(DUE - 10 * 60_000) });
+    await expect(run([{ ...late, no_show_flagged: true }], 'late-clock-in', DUE)).resolves.toEqual({ outcome: 'noop' });
+    await expect(run([{ ...late, no_show_flagged: false }], 'late-clock-in', DUE)).resolves.toMatchObject({ outcome: 'due' });
+    await expect(run([assignment({ no_show_flagged: true })], 'no-show', DUE)).resolves.toMatchObject({ outcome: 'due' });
+  });
 });

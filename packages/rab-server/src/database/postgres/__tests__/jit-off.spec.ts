@@ -1,13 +1,13 @@
 import * as fs from 'fs';
 import * as path from 'path';
 
-import { bindGucsSql } from '../../../engine/core-modules/tenant/tenant-context.service';
+import { bindGucsSql, MEMBERSHIP_BIND_SQL } from '../../../engine/core-modules/tenant/tenant-context.service';
 import { stripComments } from '../../../__tests__/helpers/strip-comments';
-import { JIT_OFF_SET_CONFIG, JIT_OFF_STARTUP_OPTION } from '../jit-off';
+import { JIT_OFF_SET_CONFIG, JIT_OFF_STARTUP_OPTION } from '../../../engine/worker-shared/jit-off.constants';
 import { pgStartupOptions } from '../create-pg-pool';
 
 /**
- * JIT off everywhere for the runtime connections (jit-off.ts; owner decision 2026-12-09). Pins both layers:
+ * JIT off everywhere for the runtime connections (engine/worker-shared/jit-off.constants.ts; owner decision 2026-12-09). Pins both layers:
  *   1. the transaction-local binding item, in every variant of the tenant binding statement and in the transactions that
  *      bind their own GUCs (a tripwire: a listed file that stops naming the constant in code fails);
  *   2. the startup option, for every kind of connection the factory builds.
@@ -25,17 +25,21 @@ const OWN_BINDERS: Record<string, [number, string]> = {
   [path.join(WORKER_SRC, 'queues/rab-maintenance/account-invite-cleanup.job.ts')]: [1, "the cleanup transaction's advisory lock statement"],
 };
 
-describe('JIT off (jit-off.ts)', () => {
+describe('JIT off (engine/worker-shared/jit-off.constants.ts)', () => {
   it('the binding item is the transaction-local constant (is_local = true, no parameter)', () => {
     expect(JIT_OFF_SET_CONFIG).toBe(`set_config('jit', 'off', true)`);
     expect(JIT_OFF_STARTUP_OPTION).toBe('-c jit=off');
   });
 
   it('layer 1: every variant of the tenant binding statement carries it exactly once', () => {
-    for (const extras of [{}, { readOnly: true }, { searchPath: 'core' }, { searchPath: 'core', readOnly: true }]) {
+    for (const base of [{}, { readOnly: true }, { searchPath: 'core' }, { searchPath: 'core', readOnly: true }]) {
+     for (const extras of [base, { ...base, resetRole: true }]) {
       const sql = bindGucsSql(extras);
       expect(sql.split(JIT_OFF_SET_CONFIG)).toHaveLength(2);
+     }
     }
+    // M2: the auth snapshot's membership + identity bind carries it too.
+    expect(MEMBERSHIP_BIND_SQL.split(JIT_OFF_SET_CONFIG)).toHaveLength(2);
   });
 
   it.each(Object.entries(OWN_BINDERS).map(([file, [sites, what]]) => [file, sites, what] as const))(

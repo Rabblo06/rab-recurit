@@ -18,7 +18,8 @@ exact generated name.
                                            package list and size measurements
   scan       <role> <image> --image-id ID  Trivy (vuln, secret, CycloneDX, SARIF) + Grype, both pinned by digest; proves
                                            the scanned image ID and DB freshness
-  vulns      <role>                        policy evaluation of the Trivy + Grype findings and the scanner-blind watch list
+  vulns      <role> [--platform os/arch]   policy evaluation of the Trivy + Grype findings and the scanner-blind watch list
+                                           (--platform: only then can a platform-scoped decision apply)
   secrets    <role>                        any secret Trivy finds in any layer or the image config fails
   attest     <role> <oci-layout> --image-id ID --revision SHA --platform os/arch   SBOM + provenance in the build output
   manifest   --expect-platforms a,b --revision SHA --out DIR role=platform=layout...   merged multi-platform index checks
@@ -32,6 +33,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
+import io
 import json
 import os
 import re
@@ -40,6 +42,7 @@ import subprocess
 import sys
 import tarfile
 import time
+import urllib.request
 import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -57,6 +60,13 @@ SEVERITY_RANK = {'UNKNOWN': 0, 'NEGLIGIBLE': 0, 'LOW': 1, 'MEDIUM': 2, 'HIGH': 3
 SHA_RE = re.compile(r'^[0-9a-f]{40}$')
 DIGEST_RE = re.compile(r'^sha256:[0-9a-f]{64}$')
 MAX_DECISION_DAYS = 180
+# 'fix-unpublished' (owner decision 2026-12-18, #427): the ONLY decision type that may cover a FIXABLE finding, and only
+# while the fixed Alpine release is missing from the image's own architecture index. At most 14 days, one platform list.
+MAX_FIX_UNPUBLISHED_DAYS = 14
+DECISION_TYPES = ('accepted-risk', 'not-affected', 'false-positive', 'fix-unpublished')
+PLATFORM_ARCH = {'linux/amd64': 'x86_64', 'linux/arm64': 'aarch64'}
+APKINDEX_URL = 'https://dl-cdn.alpinelinux.org/alpine/{branch}/{repo}/{arch}/APKINDEX.tar.gz'
+APK_REPOS = ('main', 'community')
 
 
 # ----------------------------------------------------------------------------------------------------------- results
@@ -194,6 +204,88 @@ def parse_npm_floor(spec: str) -> tuple[str, str]:
     return m[1], m[2]
 
 
+_APK_VERSION = re.compile(r'^(\d+(?:\.\d+)*)-r(\d+)$')
+
+
+def apk_version_key(v: str) -> tuple:
+    """'1.37.0-r34' -> ((1, 37, 0), 34). Only plain dotted versions with a release; anything else raises ValueError so
+    a fix-unpublished check can never pass on a version it cannot compare (fail closed)."""
+    m = _APK_VERSION.match(v.strip())
+    if not m:
+        raise ValueError(f'not a plain Alpine version (X.Y.Z-rN): {v!r}')
+    return tuple(int(x) for x in m[1].split('.')), int(m[2])
+
+
+_APKINDEX_CACHE: dict[tuple[str, str], dict[str, list[str]]] = {}
+
+
+def load_apkindex(branch: str, arch: str) -> dict[str, list[str]]:
+    """Package -> versions in Alpine <branch> main + community for <arch>, fetched from dl-cdn (the only repositories
+    the image may use). Any fetch or parse problem raises: the caller fails closed."""
+    key = (branch, arch)
+    if key in _APKINDEX_CACHE:
+        return _APKINDEX_CACHE[key]
+    if not re.fullmatch(r'v\d+\.\d+', branch) or arch not in PLATFORM_ARCH.values():
+        raise ValueError(f'bad Alpine branch/arch {branch!r}/{arch!r}')
+    out: dict[str, list[str]] = {}
+    for repo in APK_REPOS:
+        url = APKINDEX_URL.format(branch=branch, repo=repo, arch=arch)
+        last = None
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(url, timeout=60) as r:
+                    data = r.read()
+                break
+            except OSError as e:
+                last = e
+                time.sleep(2 * (attempt + 1))
+        else:
+            raise RuntimeError(f'cannot fetch {url}: {last}')
+        with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as tf:
+            member = tf.extractfile('APKINDEX')
+            if member is None:
+                raise RuntimeError(f'{url}: no APKINDEX member')
+            text = member.read().decode('utf-8')
+        pkg = None
+        for line in text.splitlines():
+            if line.startswith('P:'):
+                pkg = line[2:]
+            elif line.startswith('V:') and pkg:
+                out.setdefault(pkg, []).append(line[2:])
+            elif not line:
+                pkg = None
+    if not out:
+        raise RuntimeError(f'empty APKINDEX for {branch}/{arch}')
+    _APKINDEX_CACHE[key] = out
+    return out
+
+
+def fix_unpublished_problem(d: dict, platform: str) -> str | None:
+    """None while NO listed package has a version >= fixed_version in <platform>'s Alpine index; otherwise the reason
+    the decision cannot apply (fix published, package missing from the index, index unreadable): fail closed."""
+    try:
+        branch = read_floors()[0].get('ALPINE_BRANCH', '')
+        index = load_apkindex(branch, PLATFORM_ARCH[platform])
+        fixed = apk_version_key(d['fixed_version'])
+    except Exception as e:  # noqa: BLE001 - any failure to prove "unpublished" means the decision does not apply
+        return f'cannot verify that the fix is unpublished for {platform} ({type(e).__name__}: {e})'
+    for p in d['packages']:
+        versions = index.get(p)
+        if not versions:
+            return f'{p} is not in the Alpine {branch} index for {platform}: cannot verify that the fix is unpublished'
+        published = []
+        for v in versions:
+            try:
+                if apk_version_key(v) >= fixed:
+                    published.append(v)
+            except ValueError:
+                return f'{p} {v} in the {platform} index is not comparable: cannot verify that the fix is unpublished'
+        if published:
+            return (f'the fix is now PUBLISHED for {platform}: {p} {", ".join(sorted(published))} >= {d["fixed_version"]} '
+                    f'in Alpine {branch}; rebuild and remove the register entry')
+    return None
+
+
 def name_matches(name: str, patterns: list[str]) -> bool:
     """Exact name, or a prefix pattern ending in '*' ('@nx/*' = a whole scope, 'ffmpeg-*' = every ffmpeg library)."""
     return any(name == p or (p.endswith('*') and name.startswith(p[:-1])) for p in patterns)
@@ -211,8 +303,12 @@ def today(mode: str = 'release') -> dt.date:
 
 
 # ----------------------------------------------------------------------------------------------------------- static
-def validate_decisions(c: Check) -> list[dict]:
-    """Owner risk decisions: every entry complete, one advisory + one package, not expired, at most 180 days long."""
+def validate_decisions(c: Check, platform: str | None = None) -> list[dict]:
+    """Owner risk decisions: every entry complete, one advisory + one package, not expired, at most 180 days long.
+
+    A 'fix-unpublished' entry also needs platforms + fixed_version, lasts at most 14 days, and FAILS the gate once any
+    listed package reaches fixed_version in the Alpine index of a listed platform (or that cannot be verified). With
+    platform=None (static) every listed platform is checked; with a platform (vulns) only that one, if listed."""
     reg = load_json(DECISIONS_FILE)
     if reg.get('schema') != 1 or not isinstance(reg.get('decisions'), list):
         c.fail('vulnerability-decisions.json: schema must be 1 and decisions a list')
@@ -234,9 +330,23 @@ def validate_decisions(c: Check) -> list[dict]:
                 isinstance(p, str) and p and not any(ch in p for ch in '*?[]') for p in d['packages']):
             c.fail(f'{where}: packages must be a list of exact package names (no wildcards)')
             continue
-        if d['decision'] not in ('accepted-risk', 'not-affected', 'false-positive'):
-            c.fail(f'{where}: decision must be accepted-risk, not-affected or false-positive')
+        if d['decision'] not in DECISION_TYPES:
+            c.fail(f'{where}: decision must be one of {", ".join(DECISION_TYPES)}')
             continue
+        if 'platforms' in d and (not isinstance(d['platforms'], list) or not d['platforms']
+                                 or not set(d['platforms']) <= set(PLATFORM_ARCH)):
+            c.fail(f'{where}: platforms must be a non-empty subset of {sorted(PLATFORM_ARCH)}')
+            continue
+        unpublished = d['decision'] == 'fix-unpublished'
+        if unpublished:
+            if not d.get('platforms'):
+                c.fail(f'{where}: a fix-unpublished decision must name its platforms (never every platform)')
+                continue
+            try:
+                apk_version_key(str(d.get('fixed_version') or ''))
+            except ValueError:
+                c.fail(f'{where}: a fix-unpublished decision needs fixed_version as an Alpine version X.Y.Z-rN')
+                continue
         if not isinstance(d['images'], list) or not set(d['images']) <= set(policy()['roles']) or not d['images']:
             c.fail(f'{where}: images must be a non-empty subset of {sorted(policy()["roles"])} (O1: one image)')
             continue
@@ -253,9 +363,17 @@ def validate_decisions(c: Check) -> list[dict]:
             c.fail(f'{where}: decided_on {decided} is in the future (the {MAX_DECISION_DAYS}-day limit counts from the '
                    'actual decision)')
             continue
-        if (expires - decided).days > MAX_DECISION_DAYS or expires < decided:
-            c.fail(f'{where}: expires must be within {MAX_DECISION_DAYS} days after decided_on')
+        limit = MAX_FIX_UNPUBLISHED_DAYS if unpublished else MAX_DECISION_DAYS
+        if (expires - decided).days > limit or expires < decided:
+            c.fail(f'{where}: expires must be within {limit} days after decided_on')
             continue
+        if unpublished:
+            problems = [(pf, fix_unpublished_problem(d, pf)) for pf in d['platforms'] if platform in (None, pf)]
+            problems = [(pf, m) for pf, m in problems if m]
+            if problems:
+                for pf, m in problems:
+                    c.fail(f'{where}: fix-unpublished decision {d["owner_decision_ref"]} for {d["id"]}: {m}')
+                continue
         keys = {(d['id'], p) for p in d['packages']}
         if keys & seen:
             c.fail(f'{where}: duplicate decision for {sorted(keys & seen)}')
@@ -888,12 +1006,25 @@ def collect_findings(trivy: dict, grype: dict) -> dict:
     return found
 
 
+def fix_unpublished_applies(d: dict, installed: str, fixed_in) -> bool:
+    """fixed_version must be a version the scanners report as the fix, and the installed version must be below it."""
+    if d['fixed_version'] not in fixed_in:
+        return False
+    try:
+        return apk_version_key(installed) < apk_version_key(d['fixed_version'])
+    except ValueError:
+        return False
+
+
 def cmd_vulns(a, c: Check) -> None:
     res = a.results
     trivy = load_json(os.path.join(res, f'{a.role}-trivy-vuln.json'))
     grype = load_json(os.path.join(res, f'{a.role}-grype.json'))
     apk = load_json(os.path.join(res, f'{a.role}-apk.json'))
-    decisions = [d for d in validate_decisions(c) if a.role in d['images']]
+    platform = getattr(a, 'platform', None)
+    # a platform-scoped decision applies only on a job that names that platform (no --platform: none of them apply)
+    decisions = [d for d in validate_decisions(c, platform) if a.role in d['images']
+                 and ('platforms' not in d or platform in d['platforms'])]
     watch = validate_watchlist(c)
     found = collect_findings(trivy, grype)
     # scanner-blind watch list: adds findings the scanners miss; never removes or downgrades one
@@ -921,12 +1052,24 @@ def cmd_vulns(a, c: Check) -> None:
                'severity': sev, 'fixable': f['fixable'], 'fixed_in': sorted(f['fixed_in']),
                'scanners': sorted(f['scanners']), 'decision': None, 'verdict': 'report'}
         if SEVERITY_RANK[sev] >= SEVERITY_RANK['HIGH']:
-            dec = next((d for d in decisions if pkg in d['packages'] and (d['id'] == aid or d['id'] in f['aliases'])),
-                       None)
-            if f['fixable']:
+            matches = [d for d in decisions if pkg in d['packages'] and (d['id'] == aid or d['id'] in f['aliases'])]
+            dec = next((d for d in matches if d['decision'] != 'fix-unpublished'), None)
+            unpub = next((d for d in matches if d['decision'] == 'fix-unpublished'), None)
+            if f['fixable'] and unpub and fix_unpublished_applies(unpub, ver, f['fixed_in']):
+                # The one exception to F3 (owner decision 2026-12-18): the scanner knows a fixed version, but it is not
+                # yet in THIS platform's Alpine index (validate_decisions just verified that and fails the gate the
+                # moment it is), so the image cannot be fixed by upgrading here. Platform-scoped, at most 14 days.
+                used.add((unpub['id'], pkg))
+                row['decision'] = unpub['owner_decision_ref']
+                row['verdict'] = f'decided (fix-unpublished on {platform}, expires {unpub["expires"]})'
+                c.info(f'{sev} {aid} {pkg} {ver}: fixed in {unpub["fixed_version"]} but not yet published for '
+                       f'{platform}; owner decision {unpub["owner_decision_ref"]} (fix-unpublished) until '
+                       f'{unpub["expires"]}')
+            elif f['fixable']:
                 # Review F3: a FIXABLE High/Critical always fails, whatever the register says. A decision can only
-                # cover a finding that cannot be fixed by upgrading.
+                # cover a finding that cannot be fixed by upgrading (fix-unpublished above is the only exception).
                 row['verdict'] = 'FAIL: fixable'
+                dec = dec or unpub
                 if dec:
                     used.add((dec['id'], pkg))
                     row['decision'] = dec['owner_decision_ref']
@@ -2072,6 +2215,7 @@ def main(argv: list[str]) -> int:
     for n in ('vulns', 'secrets'):
         p = sub.add_parser(n)
         p.add_argument('role')
+    sub.choices['vulns'].add_argument('--platform', choices=sorted(PLATFORM_ARCH))
     p = sub.add_parser('attest')
     p.add_argument('role'), p.add_argument('layout'), p.add_argument('--image-id', required=True)
     p.add_argument('--image', help='the loaded image; its ID and layer chain must match the build output')

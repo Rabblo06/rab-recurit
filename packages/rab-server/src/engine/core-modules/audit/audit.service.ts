@@ -336,6 +336,15 @@ export const AuditAction = {
   MFA_CLIENT_UPDATE_REQUIRED: 'user.mfa_client_update_required',
   /** Step 1 (P4): an admin reset of another account's factor was refused (metadata.reason; e.g. the target is a platform admin). */
   MFA_RESET_REFUSED: 'user.mfa_reset_refused',
+  // Admin sign-in like Twenty, PR 4. Metadata never carries a code, a code hash or an email.
+  /** The organisation's "Require two-factor" switch was written (metadata: previous, next, changed, via 'ceo' | 'platform_admin'). Audited even when unchanged. */
+  ORGANISATION_TWO_FACTOR_REQUIREMENT_CHANGED: 'organisation.two_factor_requirement_changed',
+  /** A CEO or platform administrator issued a member a one-time recovery code (metadata: via, expiresAt). */
+  MFA_ISSUED_RECOVERY_CODE_ISSUED: 'mfa.issued_recovery_code_issued',
+  /** A member signed in with an issued recovery code; their factor was turned off (metadata: issuerId, organisationRequiresTwoFactor). */
+  MFA_ISSUED_RECOVERY_CODE_REDEEMED: 'mfa.issued_recovery_code_redeemed',
+  /** Issuing a recovery code was refused after the target was found (metadata.refusal, e.g. target_is_platform_admin). */
+  MFA_ISSUED_RECOVERY_CODE_REFUSED: 'mfa.issued_recovery_code_refused',
   /** Step 1 (P6): a provider re-authentication (step-up for SSO accounts) was refused (metadata.reason, provider). */
   SSO_REAUTH_FAILED: 'auth.sso_reauth_failed',
   STEP_UP_SUCCEEDED: 'auth.step_up_succeeded',
@@ -442,6 +451,11 @@ export const AuditAction = {
    */
   OPS_USER_SESSION_BACKFILL_APPLIED: 'ops.user_session_backfill_applied',
   OPS_HWS_BACKFILL_APPLIED: 'ops.hws_backfill_applied',
+  /**
+   * Step 6 / owner decision 6 (2026-12-18): one run of the `cache:flush <namespace>` CLI. Actor = the platform admin named by
+   * --actor-email (checked active); metadata: namespace, environment, outcome and key counts. Never a key or a URL.
+   */
+  OPS_CACHE_FLUSHED: 'ops.cache_flushed',
 } as const;
 export type AuditActionType = (typeof AuditAction)[keyof typeof AuditAction];
 
@@ -514,6 +528,15 @@ export class AuditService {
     // Idle-quiet B2: a write that can bring a business scan's next due time nearer wakes that scan after this transaction
     // commits (never awaited, never thrown; with planning off nothing is registered). Only WHEN the scan runs changes.
     wakeBusinessScansAfterCommit(manager, action);
+  }
+
+  /**
+   * Step 6 `cache:flush`: the SAME identity check record() runs (assertRecordedIdentitiesExist, unchanged), exposed so a CLI
+   * can refuse BEFORE an action it cannot undo when the audit row could not be written afterwards (an actor outside the
+   * transaction's bound organisation). Throws the same error record() would.
+   */
+  async assertActorCanBeRecorded(manager: EntityManager, action: AuditActionType, actorUserId: string): Promise<void> {
+    await this.assertRecordedIdentitiesExist(manager, action, actorUserId, undefined);
   }
 
   /**
