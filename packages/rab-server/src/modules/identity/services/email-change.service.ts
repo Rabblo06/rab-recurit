@@ -53,7 +53,9 @@ RETURNING new_email, expires_at`;
  * updateUserEmail) is OwnEmailChangeService: it checks every rule, then calls `openOwnRequestTx` / `refreshOwnRequestTx`
  * here (the only writers of a request) and reuses `confirm()`.
  *
- * confirm():  pre-auth, by token. Locks the request and the user, re-checks eligibility and uniqueness, then in one
+ * confirm():  pre-auth, by token. Applies only a request the person made for their own email (`requested_by` is the user
+ *             whose email changes); any other is refused like an invalid link (#525 review F2). Locks the request and the
+ *             user, re-checks eligibility and uniqueness, then in one
  *             transaction: changes the email, ends every session, bumps the security version, removes Google/Microsoft
  *             links (they re-link only with a provider-verified match of the new address — a subject never silently
  *             follows the old email), voids outstanding password-reset tokens, audits and notifies the old address.
@@ -102,6 +104,11 @@ export class EmailChangeService {
         [found.requestId, tokenHash],
       );
       if (!request) throw new BadRequestException(INVALID_LINK);
+      // H103 (#525 separate review F2): only a change the person asked for themselves is ever applied. A request someone
+      // else started before H103 removed those routes (a manager or CEO; or one whose requester was deleted, so
+      // `requested_by` is NULL) is refused with the same uniform answer. Nothing is written: the transaction rolls back,
+      // the request is left as it is and simply expires (no new cancel reason).
+      if (request.requested_by !== found.userId) throw new BadRequestException(INVALID_LINK);
       // #557 delta review I1 (owner first): the "Require two-factor" switch read again INSIDE this transaction with the
       // share lock (H98 E's statement), between the request and the user lock, the order the factor-disable transaction
       // uses. A switch-on (FOR NO KEY UPDATE on the same row) either waits for this commit, or is seen here and refuses.
