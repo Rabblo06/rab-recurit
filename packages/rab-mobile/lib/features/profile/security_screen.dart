@@ -165,12 +165,7 @@ class _SecurityScreenState extends State<SecurityScreen> {
                 ),
           onRegenerate: status == null
               ? null
-              : () => _open(
-                  RegenerateCodesScreen(
-                    api: _api,
-                    hasPassword: status.hasPassword,
-                  ),
-                ),
+              : () => _open(RegenerateCodesScreen(api: _api)),
           onTurnOff: status == null ? null : () => _turnOff(status),
         ),
         FutureBuilder<BiometricCapability>(
