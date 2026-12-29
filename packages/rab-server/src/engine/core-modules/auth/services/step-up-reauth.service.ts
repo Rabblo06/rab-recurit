@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 
-import { ForbiddenException, HttpStatus, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
+import { ForbiddenException, HttpException, HttpStatus, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 
 import { AuditAction, AuditService } from '../../audit/audit.service';
 import { EnvironmentService } from '../../environment/environment.service';
@@ -189,6 +189,27 @@ export class StepUpReauthService {
     if (await this.hasRecentGrant(ctx, true)) return;
     await this.recordFailure(ctx, 'mfa_code_missing');
     throw new ForbiddenException({ code: 'STEP_UP_MFA_REQUIRED', message: 'Enter the code from your authenticator app to continue.' });
+  }
+
+  /**
+   * Owner rules R.3/R.4 (26 Dec), like Twenty's `assertFreshStepUpAuthenticationOrThrow`
+   * (two-factor-authentication.service.ts:338-374): a fresh CURRENT authenticator code in THIS request, nothing else.
+   * No password, no backup code, no earlier step-up window. The account must have a factor (`opts.notEnabled`
+   * otherwise); a missing code is 403 STEP_UP_MFA_REQUIRED with `opts.requiredMessage`; a wrong or replayed code is
+   * 403 STEP_UP_MFA_INVALID. The code is burned in its own committed transaction (replay protection holds even if the
+   * caller's action then fails), and every attempt costs the per-user factor bucket.
+   */
+  async assertFreshCurrentCode(ctx: StepUpCtx, code: string | undefined, opts: { requiredMessage: string; notEnabled: HttpException }): Promise<void> {
+    this.refuseInspection(ctx);
+    if (!(await this.hasMfa(ctx))) {
+      await this.recordFailure(ctx, 'mfa_enrolment_required');
+      throw opts.notEnabled;
+    }
+    if (code === undefined || code === '') {
+      await this.recordFailure(ctx, 'mfa_code_missing');
+      throw new ForbiddenException({ code: 'STEP_UP_MFA_REQUIRED', message: opts.requiredMessage });
+    }
+    await this.verifySecondFactor(ctx, code, false);
   }
 
   /**
