@@ -1,4 +1,4 @@
-import { EntityManager } from 'typeorm';
+import { EntityManager, IsNull } from 'typeorm';
 import { ConflictException, NotFoundException } from '@nestjs/common';
 
 import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.interface';
@@ -18,6 +18,9 @@ describe('RoleService organisation pin (BUG-032, H78)', () => {
   const WS = '33333333-3333-4333-8333-333333333333';
   const ROLE_ID = '44444444-4444-4444-8444-444444444444';
   const ctx = (over: Partial<AuthContext> = {}): AuthContext => ({ organisationId: ORG, workspaceId: WS, userId: '22222222-2222-4222-8222-222222222222', role: '', ...over });
+
+  /** H78 (SQL-REVIEW §114): organisation-wide roles OR the caller's own workspace's, the role_tenant rule stated in the query. */
+  const scoped = (base: Record<string, unknown>) => [{ ...base, workspaceId: IsNull() }, { ...base, workspaceId: WS }];
 
   const role = { id: ROLE_ID, organisationId: ORG, key: 'manager', name: 'Manager', isSystem: true, workspaceId: null, assignableToMembers: true, assignableToAgents: false } as Role;
 
@@ -59,7 +62,7 @@ describe('RoleService organisation pin (BUG-032, H78)', () => {
     await service.list(ctx());
     expect(finds).toHaveLength(1);
     expect(finds[0]!.entity).toBe(Role);
-    expect(finds[0]!.options.where).toEqual({ organisationId: ORG });
+    expect(finds[0]!.options.where).toEqual(scoped({ organisationId: ORG }));
   });
 
   it('list(): the holder-count statement filters user_role (WHERE) and workspace_membership (JOIN) on the caller organisation', async () => {
@@ -78,7 +81,7 @@ describe('RoleService organisation pin (BUG-032, H78)', () => {
     const { service, findOnes, queries } = harness();
     await service.get(ctx(), ROLE_ID);
     expect(findOnes).toHaveLength(1);
-    expect(findOnes[0]!.options.where).toEqual({ id: ROLE_ID, organisationId: ORG });
+    expect(findOnes[0]!.options.where).toEqual(scoped({ id: ROLE_ID, organisationId: ORG }));
     const holders = queries.filter((q) => q.sql.includes('JOIN core."user" u'));
     expect(holders).toHaveLength(1);
     expectOrgPredicate(holders[0]!, 'ur');
@@ -89,13 +92,13 @@ describe('RoleService organisation pin (BUG-032, H78)', () => {
   it('getDefinition(): the role lookup filters on the caller organisation', async () => {
     const { service, findOnes } = harness();
     await service.getDefinition(ctx(), ROLE_ID);
-    expect(findOnes[0]!.options.where).toEqual({ id: ROLE_ID, organisationId: ORG });
+    expect(findOnes[0]!.options.where).toEqual(scoped({ id: ROLE_ID, organisationId: ORG }));
   });
 
   // update() / delete(): the locked (FOR UPDATE) lookup. The fixture is a system role, so each then stops with a 409
   // after the lookup; the lookup itself is what is pinned here.
   const dto = { name: 'Renamed', assignableToMembers: true, readAllObjects: false, objects: [] } as unknown as RoleDefinitionDto;
-  const locked = { where: { id: ROLE_ID, organisationId: ORG }, lock: { mode: 'pessimistic_write' } };
+  const locked = { where: scoped({ id: ROLE_ID, organisationId: ORG }), lock: { mode: 'pessimistic_write' } };
 
   it('update(): the locked role lookup filters on the caller organisation', async () => {
     const { service, findOnes } = harness();
@@ -126,5 +129,27 @@ describe('RoleService organisation pin (BUG-032, H78)', () => {
     await expect(service.get(ctx({ organisationId: null }), ROLE_ID)).rejects.toBeInstanceOf(NotFoundException);
     await expect(service.getDefinition(ctx({ organisationId: null }), ROLE_ID)).rejects.toBeInstanceOf(NotFoundException);
     expect(findOnes).toHaveLength(0);
+  });
+
+  // H78 workspace follow-up: with no workspace in the session, current_workspace() is NULL and RLS shows only the
+  // organisation-wide roles; the query names exactly that, never "any workspace".
+  it('H78: with no workspace in the session, list() and every lookup read organisation-wide roles only', async () => {
+    const { service, finds, findOnes } = harness();
+    const noWs = ctx({ workspaceId: null });
+    await service.list(noWs);
+    expect(finds[0]!.options.where).toEqual({ organisationId: ORG, workspaceId: IsNull() });
+    await service.getDefinition(noWs, ROLE_ID);
+    expect(findOnes[0]!.options.where).toEqual({ id: ROLE_ID, organisationId: ORG, workspaceId: IsNull() });
+    await expect(service.update(noWs, ROLE_ID, dto)).rejects.toBeInstanceOf(ConflictException);
+    expect(findOnes[1]!.options).toEqual({ where: { id: ROLE_ID, organisationId: ORG, workspaceId: IsNull() }, lock: { mode: 'pessimistic_write' } });
+  });
+
+  it('H78: the workspace branch is bound to the session workspace, and the organisation is in both branches', async () => {
+    const { service, finds } = harness();
+    await service.list(ctx());
+    const where = finds[0]!.options.where as Array<Record<string, unknown>>;
+    expect(where).toHaveLength(2);
+    expect(where.every((w) => w.organisationId === ORG)).toBe(true);
+    expect(where[1]!.workspaceId).toBe(WS);
   });
 });
