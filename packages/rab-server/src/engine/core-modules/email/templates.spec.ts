@@ -3,6 +3,7 @@ import {
   renderAccountInviteEmail,
   renderAccountSuspendedEmail,
   renderBulkNotificationEmail,
+  renderEmailChangeNoticeEmail,
   renderPasswordResetEmail,
   renderPasswordUpdatedEmail,
   renderMfaSecurityNoticeEmail,
@@ -160,6 +161,29 @@ describe('production email rendering', () => {
       const result = renderBulkNotificationEmail({ subject: 'Rota <update>', message: hostile });
       expect(result.text).toBe(hostile);
       expect(result.subject).toBe('Rota <update>');
+    });
+  });
+  describe('renderEmailChangeNoticeEmail (#557 security review L1)', () => {
+    it('the "requested" notice does not tell the owner a password change helps; it names what does stop the change', () => {
+      const { subject, text, html } = renderEmailChangeNoticeEmail({ firstName: 'Ada', stage: 'requested' });
+      expect(subject).toBe('A change to your Crewflow sign-in email was requested');
+      // The approved copy (H107) names the administrator / suspension; it is pinned exactly, so it never changes silently.
+      // (Since owner H124 A1 a password change also cancels the open request; the copy was not changed for that.)
+      expect(text.toLowerCase()).not.toContain('change your password');
+      expect(html.toLowerCase()).not.toContain('change your password');
+      expect(text).toBe(
+        [
+          'Hello Ada,',
+          'Someone signed in to your Crewflow account asked to change its sign-in email. It only changes once the new address is confirmed.',
+          'If this was not you, contact your administrator straight away. They can suspend the account, which stops the change.',
+        ].join('\n\n'),
+      );
+    });
+
+    it('never names the new address', () => {
+      for (const stage of ['requested', 'completed'] as const) {
+        expect(renderEmailChangeNoticeEmail({ firstName: 'Ada', stage }).text).not.toContain('@');
+      }
     });
   });
 

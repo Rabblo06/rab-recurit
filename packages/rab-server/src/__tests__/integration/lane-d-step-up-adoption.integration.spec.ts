@@ -147,11 +147,8 @@ describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
       { token: adminToken, actor: admin, method: 'patch', path: `/rest/v1/admin/organisations/${org.id}/settings/security`, body: { passwordAuthEnabled: true }, action: 'organisation.auth_providers.update' },
       // SMTP-TLS-01 follow-up (#373 review F1): the SMTP test can use the stored password, so it needs a fresh step-up too.
       { token: adminToken, actor: admin, method: 'post', path: `/rest/v1/admin/inspect/${staff.userId}`, action: 'platform.admin_inspect.start' },
-      { token: mgrToken, actor: manager, method: 'patch', path: `/rest/v1/staff/${staff.profileId}/email`, body: { email: `taken-${randomUUID().slice(0, 6)}@example.test` }, action: 'user.email.change' },
-      { token: mgrToken, actor: manager, method: 'patch', path: `/rest/v1/staff/${staff.profileId}/pending-email`, body: { email: `pending-${randomUUID().slice(0, 6)}@example.test` }, action: 'user.pending_email.change' },
       // Account security step 1 (P4): an admin's 2FA reset of another account, with no inline password, is a step-up action.
       { token: adminToken, actor: admin, method: 'post', path: `/rest/v1/admin/users/${staff.userId}/mfa/reset`, body: { reason: 'lost phone' }, action: 'user.mfa.reset' },
-      { token: ceoToken, actor: ceo, method: 'patch', path: `/rest/v1/managers/${manager.profileId}/email`, body: { email: `mgr-${randomUUID().slice(0, 6)}@example.test` }, action: 'user.email.change' },
       // Admin panel follow-up (B3 / P7): suspension, sign-out-everywhere, queue actions, replay. Platform-admin grant/revoke
       // are no longer window step-ups (owner rules R.4, H100 (a): the actor's own fresh code in the request), so they
       // are tested in admin-panel-followup and below, not in this matrix.

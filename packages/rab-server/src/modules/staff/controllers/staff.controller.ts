@@ -9,7 +9,6 @@ import { RequireWorkspaceGuard } from '../../../engine/core-modules/tenant/guard
 import { PermissionGuard } from '../../../engine/guards/permission.guard';
 import { AVATAR_MAX_BYTES, singleImageUploadOptions } from '../../../engine/core-modules/storage/upload-limits';
 import { AddNoteDto } from '../../identity/dto/add-note.dto';
-import { ChangePendingEmailDto } from '../../identity/dto/change-pending-email.dto';
 import { BulkEmailDto } from '../dto/bulk-email.dto';
 import { CreateStaffDto } from '../dto/create-staff.dto';
 import { DestructiveActionBodyDto } from '../dto/destructive-action-body.dto';
@@ -19,7 +18,6 @@ import { VenueStaffTagsDto } from '../dto/venue-staff-tags.dto';
 import { UpdateStaffDto } from '../dto/update-staff.dto';
 import { StaffService } from '../services/staff.service';
 import { MobileApplication } from '../../../engine/core-modules/auth/guards/mobile-application.decorator';
-import { ChangeEmailDto } from '../../identity/dto/change-email.dto';
 
 // fast-fail before the buffer is fully read; StorageService re-checks server-side — same shape as ProfileController's own identical constant.
 const AVATAR_UPLOAD_OPTIONS = singleImageUploadOptions(AVATAR_MAX_BYTES);
@@ -139,19 +137,6 @@ export class StaffController {
   @UseGuards(PermissionGuard(PermissionFlag.USER_RESET_PASSWORD))
   resendInvite(@AuthUser() ctx: AuthContext, @Param('id') id: string) {
     return this.staffService.resendInvite(ctx, id);
-  }
-
-  @Patch(':id/pending-email')
-  @UseGuards(PermissionGuard(PermissionFlag.USER_RESET_PASSWORD))
-  changePendingEmail(@AuthUser() ctx: AuthContext, @Param('id') id: string, @Body() dto: ChangePendingEmailDto) {
-    return this.staffService.changePendingEmail(ctx, id, dto);
-  }
-
-  /** General "change email" — active or pending, one mutation either way (see `StaffService.changeEmail`'s own doc comment). */
-  @Patch(':id/email')
-  @UseGuards(PermissionGuard(PermissionFlag.STAFF_EDIT))
-  changeEmail(@AuthUser() ctx: AuthContext, @Param('id') id: string, @Body() dto: ChangeEmailDto) {
-    return this.staffService.changeEmail(ctx, id, dto);
   }
 
   @Get(':id/timeline')

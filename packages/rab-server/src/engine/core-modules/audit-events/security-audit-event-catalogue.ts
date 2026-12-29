@@ -52,6 +52,7 @@ export const SHIPPED_AUDIT_ACTIONS: Readonly<Record<string, SecurityAuditClassif
   'auth.login_handoff_created': c('login'),
   'auth.login_handoff_exchanged': c('login'),
   'auth.refresh_reuse_detected': c('login', 'critical'),
+  'auth.session_renewed_from_new_client': c('login', 'warning'),
   'auth.logout_token_ownership_mismatch': c('login', 'warning'),
   'auth.session_revoked': c('login'),
   'auth.sso_reauth_failed': c('login', 'warning'),
@@ -82,6 +83,7 @@ export const SHIPPED_AUDIT_ACTIONS: Readonly<Record<string, SecurityAuditClassif
   'password.admin_reset': c('password', 'warning'),
   'user.email_change_requested': c('password', 'warning'),
   'user.email_change_confirmed': c('password', 'warning'),
+  'user.email_change_refused': c('password'),
   // ── grants and revokes (accounts, membership, access) ───────────────────────────────────────────────────────────
   'platform_admin.granted': c('access_grant', 'critical'),
   'platform_admin.revoked': c('access_grant', 'critical'),

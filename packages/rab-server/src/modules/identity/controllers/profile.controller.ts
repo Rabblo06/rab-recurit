@@ -19,9 +19,11 @@ import { AuthUser } from '../../../engine/decorators/auth-user.decorator';
 import { JwtAuthGuard } from '../../../engine/core-modules/auth/guards/jwt-auth.guard';
 import { AVATAR_MAX_BYTES, singleImageUploadOptions } from '../../../engine/core-modules/storage/upload-limits';
 import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.interface';
+import { RequestOwnEmailChangeDto } from '../dto/request-own-email-change.dto';
 import { UpdateNotificationPreferenceDto } from '../dto/update-notification-preference.dto';
 import { UpdateProfileDto } from '../dto/update-profile.dto';
 import { UpdateUserPreferenceDto } from '../dto/update-user-preference.dto';
+import { OwnEmailChangeService } from '../services/own-email-change.service';
 import { ProfileService } from '../services/profile.service';
 import { MobileApplication } from '../../../engine/core-modules/auth/guards/mobile-application.decorator';
 
@@ -39,7 +41,10 @@ const AVATAR_UPLOAD_OPTIONS = singleImageUploadOptions(AVATAR_MAX_BYTES);
 // account or on files the storage service authorises for the caller.
 @MobileApplication()
 export class ProfileController {
-  constructor(private readonly profileService: ProfileService) {}
+  constructor(
+    private readonly profileService: ProfileService,
+    private readonly ownEmailChange: OwnEmailChangeService,
+  ) {}
 
   @Get()
   getProfile(@AuthUser() ctx: AuthContext) {
@@ -49,6 +54,19 @@ export class ProfileController {
   @Patch()
   updateProfile(@AuthUser() ctx: AuthContext, @Body() dto: UpdateProfileDto) {
     return this.profileService.updateProfile(ctx, dto);
+  }
+
+  /** Owner H103: change your own sign-in email. Nothing changes until the link sent to the new address is used. */
+  @Post('email')
+  @HttpCode(HttpStatus.ACCEPTED)
+  requestEmailChange(@AuthUser() ctx: AuthContext, @Body() dto: RequestOwnEmailChangeDto) {
+    return this.ownEmailChange.request(ctx, { newEmail: dto.newEmail, code: dto.code });
+  }
+
+  @Post('email/resend')
+  @HttpCode(HttpStatus.ACCEPTED)
+  resendEmailChange(@AuthUser() ctx: AuthContext) {
+    return this.ownEmailChange.resend(ctx);
   }
 
   @Post('avatar')
