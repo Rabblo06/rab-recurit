@@ -16776,3 +16776,55 @@ with no such rows still deletes (control); the runtime login with no tenant cont
 unchanged); up() on the deployed state sends no ALTER; down()/up() order; an interrupted run resumes with VALIDATE only;
 with C5's nine tables absent the other seven swap; refusal without authority. `release-floor.spec.ts` counts fifteen
 non-transactional migrations.
+
+## 2026-12-27 — BUG-016: an organisation can no longer take a reserved host label as its slug (owner H39 B: `org-` fallback, 50-attempt cap, trigger unchanged, B4 keeps "already taken"; P2; branch fix/bug-016-h39; core migration OrganisationSlugReserved1786724530000; SQL as SQL-REVIEW §97 B, PENDING the separate security review)
+
+### Before
+`core.organisation_slug_taken(slug, exclude_org_id)` answered only "does another organisation hold this slug, or was it
+released". It did not ask `core.host_label_is_reserved`, so onboarding and the platform-admin domain route could give an
+organisation a reserved label (`www`, `api`, `platform`, a reserved prefix such as `api-…`, `xn--…`, `crewflow-…`) that
+the host-label namespace keeps for the platform. Onboarding's `resolveUniqueSlug` also looped without end.
+
+### Actor → action → consequence closed
+- A person onboarding an organisation named, for example, "API" or "WWW" → would get `api` / `www` as the organisation's
+  subdomain, a host the platform reserves (cookie scope, phishing look-alike of a platform host) → now never gets the
+  reserved label: a name caught by a reserved prefix ("API Team" → `org-api-team`) or that is exactly a prefix stem
+  ("API" / "WWW" / "Crewflow" → `org-api` / `org-www` / `org-crewflow`, because every `api-N` is prefix-reserved too) gets
+  the `org-` prefix on the first query; a name reserved only as an exact label ("Demo") gets `demo-2`.
+- A platform admin → `PATCH /rest/v1/admin/organisations/:id/settings/domain` to a reserved label → 409 "This subdomain is
+  already taken." (the same answer as for a slug another organisation holds, so the route does not reveal which labels are
+  reserved), slug unchanged.
+- A name whose every candidate is taken → onboarding stops after 50 queries with a 409, not an endless loop.
+
+### Mechanism
+- New migration, no existing one edited: `CREATE OR REPLACE FUNCTION core.organisation_slug_taken` with the §97 B body
+  (`RETURN core.host_label_is_reserved(v) OR …` the unchanged existing checks). Owner, SECURITY DEFINER, `search_path`
+  and EXECUTE grants are checked before and after and must be identical (else the migration throws). Authority check
+  (rab_secure_owner) first. down() restores the previous body byte for byte. Transactional.
+- `organisation-onboarding.service.ts`: a base caught by `HOST_LABEL_RESERVED_PREFIX_PATTERN`, or whose `${base}-` is
+  (an exact prefix stem: `api`, `www`, `crewflow`), is prefixed `org-`;
+  `MAX_SLUG_ATTEMPTS = 50`, then `ConflictException`.
+- The insert/update trigger is unchanged (owner H39 B). The semantic posture golden's body hash for the function changes
+  (pg16/17/18, same hash); nothing else.
+- A read-only pre-check (§97 B) lists any organisation that already holds a reserved slug; the owner runs it before merge.
+  Such an organisation keeps its slug and can re-save it (the route's `dto.slug === org.slug` no-op), but cannot move to
+  another reserved label.
+
+### Residual risks (flagged, not decided here)
+- **R1:** organisations that already hold a reserved slug (if the pre-check finds any) keep it until someone changes it;
+  renaming them is an owner decision.
+- **R2:** "already taken" for a reserved label is deliberate (B4) and may confuse an admin who sees the label is free; the
+  message is unchanged by owner decision.
+
+### Tests
+`organisation-slug-reserved.integration.spec.ts`: reserved labels (exact, prefix, `xn--`, empty) are taken with the NIL id
+and with the organisation's own id; crewflow_app gets the same answer; free and collision controls; onboarding names
+(`API Team …` → `org-api-team-…`, WWW/Crewflow likewise, `API`/`WWW`/`Crewflow` → `org-api`/`org-www`/`org-crewflow`,
+`Demo` → `demo-2`, `!!!` → `organisation-N`); the function's
+owner/definer/search_path/grants are unchanged; down()/up() round trip; re-run is a no-op; refusal as crewflow_app.
+`host-label-namespace.integration.spec.ts`: the exact `platform` label is taken. `settings-abuse-cases.integration.spec.ts`:
+a platform admin moving an organisation onto seven reserved labels gets 409 with the "already taken" message and the slug
+is unchanged; an organisation holding a reserved slug re-saves it (200), cannot move to another reserved one (409), can
+move to a free one. Unit `organisation-onboarding-slug.spec.ts`: exactly 50 queries then the 409; the 50th candidate;
+the `org-` prefix (including the bare stems `API`/`WWW`/`Crewflow` on the first query); the exact-label `-2`; the
+`organisation` fallback.
