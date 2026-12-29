@@ -581,7 +581,7 @@ export class AttendanceService {
       // rotation, the offer paths) takes FOR UPDATE first, which still conflicts with this. The seat stays FOR UPDATE.
       // H154 B1 (SQL-REVIEW §157): pass the shift gate (shared) first. Once a cancel or QR rotation waits for it, this
       // clock-in waits behind that writer and then sees its result, so nobody clocks in after a cancel was requested.
-      await passShiftGate(manager, dto.shiftId);
+      await passShiftGate(manager, ctx.organisationId!, dto.shiftId);
       await keyShareShiftRow(manager, dto.shiftId);
       const assignment = await manager.findOne(ShiftAssignment, {
         where: { shiftId: dto.shiftId, staffProfileId: staffProfile.id },
@@ -851,8 +851,13 @@ export class AttendanceService {
    * shift in another workspace) → the seat (404 when the staff member is not booked on it) → the shift's finalise lock
    * (refused once the report is finalised).
    */
-  private async openOnBehalf(manager: EntityManager, ctx: AuthContext, shiftId: string, staffProfileId: string) {
+  private async openOnBehalf(manager: EntityManager, ctx: AuthContext, shiftId: string, staffProfileId: string, opts: { passGate?: boolean } = {}) {
     if (!(await this.permissions.userHasPermissionTx(manager, ctx, PermissionFlag.ATTENDANCE_EDIT))) throw new ForbiddenException('Permission required.');
+    // H154 B1 residual (SQL-REVIEW §159, owner 2026-12-29 15:15): a clock-in on behalf passes the shift gate (shared) before
+    // it reads the shift and before the report lock and shift FOR UPDATE, the same gate-first order as the staff clock-in.
+    // Once a cancel waits for the gate, this waits behind it and then reads `cancelled`. Another organisation's shift id
+    // finds no row, so no gate is taken and the read below answers 404.
+    if (opts.passGate) await passShiftGate(manager, ctx.organisationId!, shiftId);
     const shift = await manager.findOne(Shift, { where: { id: shiftId } });
     if (!shift || shift.organisationId !== ctx.organisationId || !(await this.shiftReports.canReadShift(manager, ctx, shift))) {
       throw new NotFoundException('Shift not found.');
@@ -883,7 +888,7 @@ export class AttendanceService {
   async clockInOnBehalf(ctx: AuthContext, shiftId: string, staffProfileId: string, dto: OnBehalfPunchDto): Promise<ShiftReportDetail> {
     const reason = this.assertOnBehalfReason(dto.reason);
     return this.attendanceWriteTx(ctx, async (manager) => {
-      const { seat } = await this.openOnBehalf(manager, ctx, shiftId, staffProfileId);
+      const { seat } = await this.openOnBehalf(manager, ctx, shiftId, staffProfileId, { passGate: true });
       const shift = await manager.findOneOrFail(Shift, { where: { id: shiftId }, lock: { mode: 'pessimistic_write' } });
       const assignment = await manager.findOneOrFail(ShiftAssignment, { where: { id: seat.id }, lock: { mode: 'pessimistic_write' } });
 
@@ -1627,6 +1632,11 @@ export class AttendanceService {
 
     return this.attendanceWriteTx(ctx, async (manager) => {
       if (!(await this.permissions.userHasPermissionTx(manager, ctx, PermissionFlag.ATTENDANCE_EDIT))) throw new ForbiddenException('Permission required.');
+      // H154 B1 residual (SQL-REVIEW §159, owner 2026-12-29 15:15): pass the shift gate (shared) BEFORE the shift is read,
+      // so the cancelled check below reads the status after any cancel that was waiting for the gate; then the report lock
+      // and the shift FOR UPDATE, the same gate-first order as the staff clock-in. Another organisation's shift id finds no
+      // row, so no gate is taken and the read below answers 404.
+      await passShiftGate(manager, ctx.organisationId!, shiftId);
       const shift = await manager.findOne(Shift, { where: { id: shiftId } });
       if (!shift || shift.organisationId !== ctx.organisationId || !(await this.shiftReports.canReadShift(manager, ctx, shift))) {
         throw new NotFoundException('Shift not found.');

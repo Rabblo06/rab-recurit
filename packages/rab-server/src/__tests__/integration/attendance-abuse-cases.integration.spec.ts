@@ -1945,6 +1945,117 @@ describeIfDb('attendance abuse cases (integration)', () => {
         }
       }, 600_000);
 
+      // H154 B1 residual (owner 2026-12-29 15:15): the two manager paths that create a clock-in pass the same gate.
+      const ON_BEHALF_REASON = 'The staff member checked in at the door but their phone battery then died';
+      const checkIn = (r: Awaited<ReturnType<typeof rosterOnOneShift>>, m: Member) =>
+        Promise.resolve(request(app.getHttpServer()).post('/rest/v1/attendance/check-in').set('Authorization', `Bearer ${m.token}`).send({ shiftId: r.shiftId, qrToken: r.qrToken }));
+      const clockInOnBehalf = (token: string, shiftId: string, m: Member) =>
+        Promise.resolve(request(app.getHttpServer()).post(`/rest/v1/attendance/report/shift/${shiftId}/staff/${m.staffProfileId}/clock-in-on-behalf`)
+          .set('Authorization', `Bearer ${token}`).send({ reason: ON_BEHALF_REASON }));
+      /** Both punches, already past (4 and 1 minutes ago; the shift started at least 5 minutes ago), no break. */
+      const recordAttendance = (token: string, shiftId: string, m: Member) =>
+        Promise.resolve(request(app.getHttpServer()).post(`/rest/v1/attendance/report/shift/${shiftId}/staff/${m.staffProfileId}/record-attendance`)
+          .set('Authorization', `Bearer ${token}`)
+          .send({ clockInAt: new Date(Date.now() - 4 * 60_000).toISOString(), clockOutAt: new Date(Date.now() - 60_000).toISOString(), breakMinutes: 0, reasonCode: 'app_issue' }));
+      const expectCancelledRefusal = (onBehalf: request.Response, recorded: request.Response, label = '') => {
+        expect({ label, status: onBehalf.status, code: onBehalf.body.code }).toEqual({ label, status: 409, code: 'SHIFT_NOT_OPEN' });
+        expect({ label, status: recorded.status, message: recorded.body.message }).toEqual({ label, status: 409, message: 'This shift was cancelled, so attendance cannot be recorded.' });
+      };
+
+      it('B1 residual. a cancel closes the gate for the manager paths too: a clock-in on behalf and a recorded attendance started after it wait behind it, then are refused (409); nothing is written', async () => {
+        const r = await rosterOnOneShift(3);
+        const [opener, onBehalfStaff, recordStaff] = r.staff as [Member, Member, Member];
+        expect((await Promise.all(r.rush([opener])))[0]!.status).toBe(201); // the shift is running
+        expect([200, 201]).toContain((await checkIn(r, onBehalfStaff)).status); // the on-behalf presence proof
+        const inFlight = await holdShiftLock(r.shiftId, GATE_SHARED, { sql: KEY_SHARE, params: [r.shiftId] });
+        const cancel = r.cancel();
+        let managerRes!: Promise<request.Response[]>;
+        try {
+          expect(await within(cancel, HOLD_MS)).toBe('waiting');
+          expect(await eventually(advisoryWaiters, 1)).toBe(1); // the cancel waits on the gate
+          managerRes = Promise.all([clockInOnBehalf(r.managerToken, r.shiftId, onBehalfStaff), recordAttendance(r.managerToken, r.shiftId, recordStaff)]);
+          expect(await within(managerRes, HOLD_MS)).toBe('waiting'); // not admitted: queued behind the waiting cancel
+          expect(await eventually(advisoryWaiters, 3)).toBe(3);
+        } finally {
+          await inFlight.release();
+        }
+        expect((await cancel).status).toBe(201);
+        expect(await r.shiftStatus()).toBe('cancelled');
+        const [onBehalf, recorded] = await managerRes;
+        expectCancelledRefusal(onBehalf!, recorded!);
+        const rows = await r.rowsByStaff();
+        expect(rows.get(opener.staffProfileId)).toBe(1);
+        expect([rows.get(onBehalfStaff.staffProfileId) ?? 0, rows.get(recordStaff.staffProfileId) ?? 0]).toEqual([0, 0]);
+      }, 180_000);
+
+      it("B1 residual. the manager paths' gate is tenant-scoped: another organisation's manager naming this shift takes no gate and gets 404 at once on both paths, even while this shift's gate is held exclusive", async () => {
+        const mine = await rosterOnOneShift(2);
+        const theirs = await rosterOnOneShift(1);
+        const [a, b] = mine.staff as [Member, Member];
+        expect([200, 201]).toContain((await checkIn(mine, a)).status);
+        const held = await holdShiftLock(mine.shiftId, GATE_EXCLUSIVE);
+        try {
+          const res = await within(Promise.all([clockInOnBehalf(theirs.managerToken, mine.shiftId, a), recordAttendance(theirs.managerToken, mine.shiftId, b)]), 10_000);
+          expect(res).not.toBe('waiting'); // their gate statement finds no row (RLS and organisation_id), so no gate is requested
+          expect((res as request.Response[]).map((x) => [x.status, x.body.message])).toEqual([[404, 'Shift not found.'], [404, 'Shift not found.']]);
+        } finally {
+          await held.release();
+        }
+        expect((await mine.rowsByStaff()).size).toBe(0);
+      }, 180_000);
+
+      it('B1 residual. randomised mixed rush (staff clock-ins, a clock-in on behalf, a recorded attendance, a cancel at a random point): no 5xx (no deadlock), at most one attendance per seat, and nothing admitted once the cancel has requested the gate', async () => {
+        for (let round = 0; round < 3; round++) {
+          const r = await rosterOnOneShift(8);
+          const [opener, ...others] = r.staff as Member[];
+          expect((await Promise.all(r.rush([opener!])))[0]!.status).toBe(201); // the shift is running
+          const onBehalfStaff = others.pop()!;
+          const recordStaff = others.pop()!;
+          expect([200, 201]).toContain((await checkIn(r, onBehalfStaff)).status);
+          type Job = { m: Member; kind: 'staff' | 'onBehalf' | 'record'; run: () => Promise<request.Response> };
+          const staffJobs = others.map((m): Job => ({ m, kind: 'staff', run: () => r.rush([m])[0]! }));
+          const managerJobs: Job[] = [
+            { m: onBehalfStaff, kind: 'onBehalf', run: () => clockInOnBehalf(r.managerToken, r.shiftId, onBehalfStaff) },
+            { m: recordStaff, kind: 'record', run: () => recordAttendance(r.managerToken, r.shiftId, recordStaff) },
+          ];
+          if (Math.random() < 0.5) managerJobs.reverse();
+          // At most ONE manager job starts before the cancel: two would also wait for each other on the report lock (an
+          // advisory lock too), and the wait below must see only waits behind the cancel's gate request.
+          const managerEarly = Math.floor(Math.random() * 2);
+          const staffSplit = Math.floor(Math.random() * (staffJobs.length + 1));
+          const jobs = [...staffJobs.slice(0, staffSplit), ...managerJobs.slice(0, managerEarly), ...staffJobs.slice(staffSplit), ...managerJobs.slice(managerEarly)];
+          const split = staffSplit + managerEarly;
+          const pauseMs = Math.floor(Math.random() * 30);
+          const early = jobs.slice(0, split).map((j) => j.run());
+          await new Promise((resolve) => setTimeout(resolve, pauseMs));
+          let settled = false;
+          const cancel = r.cancel().then((res) => {
+            settled = true;
+            return res;
+          });
+          for (let i = 0; i < 500 && !settled && (await advisoryWaiters()) === 0; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+          const lateJobs = jobs.slice(split);
+          const late = lateJobs.map((j) => j.run());
+          const [earlyRes, lateRes, cancelRes] = await Promise.all([Promise.all(early), Promise.all(late), cancel]);
+          const label = `round ${round} (split=${split}, pause=${pauseMs} ms, order=${jobs.map((j) => j.kind).join(',')})`;
+          expect({ label, status: cancelRes.status }).toEqual({ label, status: 201 });
+          for (const res of [...earlyRes, ...lateRes]) expect({ label, below500: res.status < 500 }).toEqual({ label, below500: true });
+          const ok = (j: Job) => (j.kind === 'staff' ? 201 : 200);
+          jobs.slice(0, split).forEach((j, i) => expect({ label, kind: j.kind, status: [ok(j), 409].includes(earlyRes[i]!.status) }).toEqual({ label, kind: j.kind, status: true }));
+          lateJobs.forEach((j, i) => expect({ label, kind: j.kind, status: lateRes[i]!.status }).toEqual({ label, kind: j.kind, status: 409 }));
+          const rows = await r.rowsByStaff();
+          jobs.slice(0, split).forEach((j, i) => expect({ label, kind: j.kind, rows: rows.get(j.m.staffProfileId) ?? 0 }).toEqual({ label, kind: j.kind, rows: earlyRes[i]!.status === ok(j) ? 1 : 0 }));
+          lateJobs.forEach((j) => expect({ label, kind: j.kind, rows: rows.get(j.m.staffProfileId) ?? 0 }).toEqual({ label, kind: j.kind, rows: 0 }));
+          // After the cancel answered, every path is refused and nothing changes.
+          const [onBehalfAgain, recordAgain] = await Promise.all([clockInOnBehalf(r.managerToken, r.shiftId, onBehalfStaff), recordAttendance(r.managerToken, r.shiftId, recordStaff)]);
+          if ((rows.get(onBehalfStaff.staffProfileId) ?? 0) === 0) expect({ label, status: onBehalfAgain.status, code: onBehalfAgain.body.code }).toEqual({ label, status: 409, code: 'SHIFT_NOT_OPEN' });
+          else expect({ label, status: onBehalfAgain.status }).toEqual({ label, status: 409 });
+          expect({ label, status: recordAgain.status }).toEqual({ label, status: 409 });
+          expect(statuses(await Promise.all(r.rush(others)))).toEqual(others.map(() => 409));
+          expect(await r.rowsByStaff()).toEqual(rows);
+        }
+      }, 600_000);
+
       const SHIFT_BUSY = { code: 'SHIFT_BUSY', message: 'Staff are clocking in on this shift right now. Try again in a few seconds.' };
       // Longer than the runtime statement / query timeout (30 s), so the waiting lock statement is cancelled.
       const PAST_TIMEOUT_MS = 50_000;
