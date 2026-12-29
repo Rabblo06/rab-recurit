@@ -16296,6 +16296,539 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   - `lane-d-mobile-mfa.integration.spec.ts`: an enforced manager's mobile enrol challenge now needs the token, and a
     build without it gets `CLIENT_UPDATE_REQUIRED` and no session.
 
+## 2026-12-27 — Phase B M3: a Venue Manager's default lists are 90 days back plus all future work (owner H40 A, SQL-REVIEW-DB-PRS.md §98 A exactly as written; branch mb/m3-vm-90-day-window; runtime predicate only, no DDL)
+
+- **What changes:** `GET /shifts`, `GET /offers` and `GET /shifts/sent` called by a Venue Manager (`scope.kind === 'venue'`) with no date filter of their own now return only work whose shift starts (for `/offers`: the seat's own start, `COALESCE(lower(sa.period), s.starts_at)`, the same basis as `shiftDateFrom`) at or after `now() - make_interval(days => 90)`, database time. The 90 is a code constant (`modules/scheduling/constants/venue-manager-list-window.ts`), not an environment setting and not a request parameter. `/shifts/sent`'s predicate sits in the `rows` CTE, so the page, `view_total` and every tab count see the same window. Managers (owner or delegated scope) are unchanged.
+- **Actor → action → consequence considered:**
+  - *A Venue Manager tries to widen the window* (`?window=all`, `?daysBack=…`) → 400 (`forbidNonWhitelisted`): there is no parameter to widen it. Explicit dates (`from`+`to` on `/shifts`; `shiftDateFrom`/`shiftDateTo`/`sentAtFrom`/`sentAtTo` on `/offers`) replace the default, as approved (§98 Q-A4), and stay ANDed onto the venue scope, so they can reach older rows only at the caller's own venues; a lone `from` or `to` on `/shifts` is still ignored and so gets the default window.
+  - *A Venue Manager of venue A reads venue B's work* → unchanged: the venue predicate is still the first condition and RLS still applies; the window is ANDed on and can only remove rows. B's request by id is a 404, not a 403.
+  - *History opens an old request by id* (`GET /shifts/sent/:id`) → not windowed (`windowed = !id`, byte-identical statement to before), still the caller's own request at one of their venues, 404 otherwise.
+  - *The client's clock is wrong* → irrelevant: the window is computed by PostgreSQL (`now()`, the transaction start; on the replica the replica's transaction start).
+- **Fail closed:** the permission re-checks (`schedule.view` in each service), scope resolution and the empty-venue early returns run before any row is read, unchanged. No tenant context bound → zero rows (RLS, tested).
+- **Effect on data:** none written; fewer rows read and sent. No index needed (`shift_venue_starts_idx (venue_id, starts_at DESC)` serves `/shifts` and `/shifts/sent`; `/offers`' seat-start expression is not index-searchable and only reads fewer rows).
+- **Client effect (no client change needed; old installed apps get the window at once):** Android's sent-request detail lists "Other responses" from the `/offers` list, so a request older than 90 days opened from History shows its seats (from `/shifts/sent/:id` and the roster) but not the other recipients' responses. Display only; follow-up in the client PRs.
+- **SQL (exactly §98 A, verbatim):** A1 `/shifts/sent` list: `AND s.starts_at >= now() - make_interval(days => 90)` appended to the `rows` WHERE; A2 `/shifts` (TypeORM): `"shift"."starts_at" >= now() - make_interval(days => $k)`; A3 `/offers`: `COALESCE(lower(sa.period), s.starts_at) >= now() - make_interval(days => $k)` in both statements. No migration, no policy, no grant.
+- **Tests:** new `venue-manager-list-window.integration.spec.ts` (real runtime login, tenant context, RLS, HTTP): the ±1 minute boundary and a shift 2 years ahead on all three lists; `/shifts/sent` tab counts equal the windowed rows per view; the caller's own 200-day-old request by id is 200; venue A's manager never sees venue B's rows in any list and gets 404 by id (B's own manager does); another organisation's request carrying the caller's user id is in no list and 404; a Manager still sees their 200-day-old shift and offer; explicit dates win but stay venue-scoped; a lone `from` keeps the window; unknown parameters are 400; the cursor walk neither repeats nor skips; zero rows with no tenant context; the TypeORM `/shifts` statements carry the window (text logged in CI for SQL-REVIEW). `sent-shifts-one-statement.integration.spec.ts` passes `windowed` like the service.
+
+## 2026-12-27 — CI: drafts run light, the full suite runs before a PR goes ready (owner CI capacity (b), 27 Dec 22:40; branch ci/draft-light-full-on-ready; workflows only, no SQL, no app code)
+- **Surface:** `.github/workflows/changed-files.yaml` (a new `full` output), `ci-e2e.yaml`, `ci-server.yaml`,
+  `ci-pdf-equality.yaml` (heavy jobs and gates), `ci-security.yaml` (runs the new check), and
+  `tools/check-ci-full-run-gates.cjs` + `.test.cjs`.
+- **Change.** `full` is `false` only for a `pull_request` event on a **draft** PR **without** the `ci-full` label. Every
+  other case is `true`: a ready PR, a draft with `ci-full`, a push to main, the nightly and manual runs, and any missing
+  or unexpected value. On a light run the heavy jobs (the e2e projects, server integration, the PDF equality run) do not
+  start. Lint, unit and security checks still run. `ci-worker` and `ci-security` are unchanged and run fully on drafts.
+  The three workflows also start on `ready_for_review` and `labeled`, so marking a PR ready, or adding `ci-full`, starts
+  the full run.
+- **Threat:** a required gate (GitHub counts a skipped required check as passing) reports success for a PR whose suite
+  never ran, and the PR merges untested.
+- **Controls.**
+  - Each of the three gates stays `if: always()`. It now also refuses a missing or malformed `full` output, and it
+    **fails** with "LIGHT RUN" whenever a suite is due (a filter output is `true`) and `full` is not `true`. A light
+    draft therefore shows a failing gate, never a passing or skipped one. A PR can only merge after the full run on its
+    latest commit has passed.
+  - The full run's own checks are unchanged: every due suite must have succeeded; a skipped or failed suite fails.
+  - `tools/check-ci-full-run-gates.cjs` runs in `ci-security` (required) on every PR. It parses the workflows and executes
+    the real mode step and each gate's real script against synthetic inputs. It fails if any of the following holds:
+    - a light run, a missing or malformed `full`, or a skipped or failed suite on a full run can pass a gate;
+    - a ready PR, a `ci-full` draft, a push, or an empty value can come out light;
+    - a gate loses `always()`, gains `continue-on-error`, gains a step-level `if:` (a skipped step would make the gate
+      job pass), or drops a heavy job from its `needs`;
+    - a heavy job runs without `full == 'true'` as a top-level `&&` condition (so `… || true` is refused);
+    - the mode step's `env` (event, draft flag, `ci-full` label) or the `full` output wiring (filter job output,
+      `workflow_call` output) is changed;
+    - `ready_for_review` or `labeled` is missing from the triggers.
+
+    Its node:test suite has a mutation for each of these: the mode step (ready PR made light, light on an empty value,
+    an `if:`, the env rewired), both output wirings, each missing trigger, a gate without `always()`, with
+    `continue-on-error`, with a step `if:`, without its light-run or missing-`full` refusal, a heavy job dropped from the
+    `needs`, a heavy job without the condition or with `|| true`, and a missing workflow file.
+- **Not caught by the checker (review #589 I3, not introduced here):** under `pull_request`, a PR's own workflow files and
+  checker decide its gates, so a change that behaves differently only inside GitHub Actions (for example on
+  `GITHUB_ACTIONS`) passes any static check. Review covers this, and gate changes always need the owner's OK before
+  merge.
+- **Residual, stated plainly.** Adding any label re-runs the three workflows, and `cancel-in-progress` cancels the run in
+  flight. The new run computes `full` afresh, so the result stays honest; it only costs CI time. Converting a ready PR
+  back to draft does not start a run; the last full result stands for that commit. A new push to that draft then runs
+  light, and the gates fail until it is ready again. All of the following fail closed or are visible:
+  - **Re-runs keep the original payload.** Re-running a light run after marking the PR ready fails again (it is still a
+    draft event). Re-run the `ready_for_review` run instead, or push.
+  - **Out-of-order events.** A light `synchronize` run that starts after a `ready_for_review` run (rare out-of-order
+    delivery) cancels the full run through the shared concurrency group. The PR is then ready with failing gates until
+    someone re-runs the full run or pushes. It never shows a passing gate.
+  - **`e2e-all-browsers` on a ready PR** now also restarts ci-e2e (the `labeled` trigger) with all three browsers,
+    alongside ci-e2e-cross-browser. That costs CI time only.
+- **SQL:** none.
+
+## 2026-12-27 — BUG-042: manager status, Venue Manager photo and staff archive / restore refuse a platform-admin target; staff edit and photo too (#582 review I2, #583 review L-1 / I-3; branch fix/manager-status-platform-admin-target; no SQL)
+
+**Security finding (§5.8).** Found in the security review of #582 (finding I2), confirmed on main.
+
+- **Severity:** MEDIUM (integrity and availability of the platform administrator's account; needs a signed-in tenant
+  actor who already holds `manager.manage` or the workspace-owner Venue Manager rights in the same organisation; no data
+  disclosure).
+- **Actor → action → consequence:** a CEO (or any holder of `manager.manage`) in an organisation where a platform admin
+  also has a manager profile → `POST /rest/v1/managers/:id/deactivate` → the platform admin's account is suspended,
+  its security version bumped, its workspace memberships suspended and every refresh token revoked: the tenant locks the
+  platform's own administrator out. The same actor could then archive the profile, and later restore or reactivate it.
+  A workspace owner could do the same to a platform admin who is one of their Venue Managers
+  (`/rest/v1/venue-managers/:id/deactivate|reactivate`, which call the same service), and replace or remove that
+  account's profile photo (`/rest/v1/venue-managers/:id/avatar`). The owning manager of a staff member who is a
+  platform admin could archive and restore that staff profile (`/rest/v1/staff/:id/archive|restore`), and edit its
+  name, phone and photo (`PATCH /rest/v1/staff/:id`, `/rest/v1/staff/:id/avatar`; #583 review L-1, Low on its own:
+  no privilege change, but the admin's name in the admin panel and audit views becomes whatever the tenant chose).
+- **A platform admin can hold any profile.** The grant (`PlatformAdminService.grant` from the admin panel, and the
+  `grant-platform-admin` server command) only requires a real, active user, of any kind; there is no database
+  constraint tying `platform_admin` to a manager profile. Only the first-admin bootstrap refuses a staff-only account.
+  So the staff paths are reachable, not theoretical.
+- **Where:** `packages/rab-server/src/modules/manager/services/manager.service.ts` `setActive`, `archive`, `restore`;
+  `packages/rab-server/src/modules/manager/services/venue-manager.service.ts` `uploadAvatar`, `removeAvatar`;
+  `packages/rab-server/src/modules/staff/services/staff.service.ts` `archive`, `restore`, `update`, `uploadAvatar`,
+  `removeAvatar`.
+- **Root cause:** the #264 F2 / N1 defence (`assertPlatformAdminTargetAllowed`, "a tenant-side actor never acts on a
+  platform admin's account") was added to `update`, `resetPassword`, the pending-email / resend / cancel paths and
+  delete (and the shared staff `setEmploymentStatus` behind staff deactivate / reactivate), but not to these
+  status-changing, archive and photo paths.
+- **Fix:** the same check, in the service (layer 2), in the same transaction, right after the target row is locked
+  and before any other rule: 404 ("Manager not found." / "Venue Manager not found.") unless the target is not an active
+  platform admin or the actor is one. Answered by the existing SECURITY DEFINER `core.is_active_platform_admin(uuid)`;
+  fails closed when no answer comes back. `VenueManagerService.setActive` delegates to `ManagerService.setActive`, so it
+  is covered by the same line. Staff `deactivate` / `reactivate` were already guarded through `setEmploymentStatus`
+  (#264 N1); they are now pinned by the tests below too. Other paths checked and already covered: `update`,
+  `resetPassword`, pending-profile actions, delete; `replaceInitialManager` only acts on invited accounts.
+- **Kept closed (I-3):** `modules/manager/__tests__/platform-admin-target-guard-coverage.spec.ts` scans the three
+  services: every method that calls `lockLiveUser` must call `assertPlatformAdminTargetAllowed` after the lock and
+  before its first write, or call a named guarded helper (`findPendingProfileOrFail`, `setEmploymentStatus`, each
+  checked itself). The allow-list for intended exceptions is empty and each entry would need a comment. Negative
+  controls prove the checker flags a missing guard, a guard after a write and a guard only before the lock.
+- **Not in this fix (owner question, #583 review I-1):** venue assignment and Venue Manager team edits on a platform
+  admin's manager profile re-scope only its tenant role and give no platform authority; whether a tenant may do that
+  goes to the owner. Notes and bulk email change no account (I-2) and stay as on main.
+- **404, not 403:** a 403 would confirm that the account exists and is special.
+- **Five layers:** guard and route flag unchanged; service check added here; org-scoped lookups unchanged; RLS and the
+  platform_admin table's own RLS unchanged. No route, flag, policy or grant loosened.
+- **SQL:** none new. The check reuses `core.is_active_platform_admin(uuid)`, already called by
+  `assertPlatformAdminTargetAllowed` on main.
+- **Regression tests:** `src/__tests__/integration/bug-042-manager-status-platform-admin-target.integration.spec.ts`:
+  - a CEO gets 404 on deactivate, archive, restore and reactivate of a platform admin's manager profile; user status,
+    security version, avatar, archive state, memberships and live refresh tokens are unchanged, and no audit row names
+    the target; the same CEO succeeds on an ordinary twin each time (so the 404 is the guard, not a miss);
+  - a platform-admin actor in the same organisation still deactivates, archives, restores and reactivates the platform
+    admin (4 audit rows);
+  - a workspace owner gets 404 on deactivate, reactivate, avatar upload and avatar remove of a platform-admin Venue
+    Manager, with nothing changed (no stored file, no audit row); the ordinary twin succeeds;
+  - the owning manager gets 404 on deactivate, archive, restore, reactivate, profile edit, photo upload and photo
+    remove of a platform-admin staff member (employment status, archive state, user status, name, security version,
+    avatar, stored files, memberships, live refresh tokens unchanged; no audit row); the ordinary twin succeeds each
+    time;
+  - a platform-admin workspace owner still deactivates, archives, restores and reactivates a platform-admin staff
+    member (4 audit rows).
+
+## 2026-12-26 — Admin sign-in like Twenty, PR 4: the organisation's "Require two-factor" switch and one-time recovery codes issued by the CEO or a platform admin (branch tw-be/pr4-two-factor-switch, stacked on #507; SQL TW-2, TW-3, TW-5 revision 3, TW-7 pending owner H68; INCOMPLETE until then)
+- **What changes.**
+  - The organisation gets a "Require two-factor" switch. When it is on, members without a factor must set one up at
+    their next sign-in (409 `enroll`). This copies Twenty's `isTwoFactorAuthenticationEnforced`
+    (two-factor-authentication.service.ts:86-108). Nobody already signed in is logged out.
+  - The CEO changes it with `PATCH /workspace/security/two-factor`. A platform admin changes it on the existing
+    `PATCH /admin/organisations/:id/settings/security` (field `twoFactorRequired`).
+  - A CEO (own organisation) or a platform admin can issue a member who lost their factor a one-time recovery code:
+    `POST /members/:userId/two-factor/recovery-code` or `POST /admin/users/:userId/two-factor/recovery-code`. It lasts
+    1 hour and is shown once. Limits: 10 issued per hour per issuer, 5 recovery attempts per 15 min per member (Twenty
+    two-factor-authentication-recovery-code.constant.ts).
+  - The member types the code into the normal sign-in challenge. Redeeming it turns their factor off, revokes every
+    session and any other live code, bumps their security version, audits `mfa.issued_recovery_code_redeemed`, and
+    emails them (`issued_recovery_code_used`). The answer carries `twoFactorTurnedOff: true`: either a 200, or a 409
+    `enroll` with a fresh challenge when the organisation requires two-factor. Two-factor is never removed silently.
+- **Not live yet (fail closed).** The schema isn't migrated (H68). Both pieces of state are ports with PENDING
+  implementations: the switch reads false for every organisation, no issued code exists, and every write answers 503
+  (`TWO_FACTOR_SETTING_UNAVAILABLE` / `MFA_RECOVERY_ISSUE_UNAVAILABLE`) and changes nothing. Behaviour today is unchanged.
+  Unit tests pin that nothing reads as "required" by accident.
+- **The switch is OR-ed with the env flags.** `AUTH_MFA_ENFORCE_*` (all off) stay until their own retirement PR (rows 2
+  and 3, H43). The mobile-workforce exemption (`AUTH_MFA_MOBILE_POLICY`, H67 O2) suppresses only `enroll`, for the
+  switch exactly as for the flags. While the switch is on, `GET /auth/mfa` reports `enforced`, and
+  `POST /auth/mfa/disable` gives 403 `MFA_REQUIRED_BY_POLICY` (H67 O3), also for staff.
+- **Abuse cases and the control for each.**
+  - *A manager, an org admin, a member holding every flag, or a platform admin signed in to the organisation turns the
+    switch off.* The CEO check is in the service (`setAsCeo`, layer 2), not only the route. 403 `FORBIDDEN`, nothing
+    written. The route guard is `settings.view`, because the CEO deliberately does not hold `settings.edit` (W6-E2E-04).
+    The CEO check is new runtime SQL (TW-7): a live CEO `manager_profile` (not archived) AND the role key `ceo`, in the
+    session's organisation, under RLS. An archived profile, a role-key mismatch and another organisation's CEO are all
+    refused.
+  - *The client names another organisation.* `organisationId` comes only from the session. The body DTOs declare one
+    field (or none), so anything else is a 400.
+  - *A platform admin route caller who is not a live admin.* `PlatformAdminGuard`, plus `isPlatformAdminTx` re-checked
+    in the transaction. An unknown organisation is 404. When the switch is sent with sign-in-method flags, both are
+    written in ONE transaction (`OrganisationAuthProvidersService.update` hook).
+  - *A CEO issues a code for another organisation's member.* The member is looked up under the CEO's own binding (RLS),
+    so the answer is 404, never 403. TW-5's composite FK `(user_id, organisation_id)` is the database backstop.
+  - *A manager holding `role.manage` issues a code.* The CEO check gives 403, and the limiter is not even debited.
+  - *A stolen CEO or admin session signs in as the member.* An issued code is accepted ONLY at the post-first-factor
+    sign-in challenge (`MfaLoginService.verifyChallenge`). That challenge exists only after the member's own password or
+    SSO sign-in succeeded (`AuthService.completeLogin`). So the code alone, or the issuer's session alone, can't sign
+    anyone in. #511 review point 2.
+  - *A retried or replayed issue (a lost response, a replayed request) leaves two working codes.* Every check runs before
+    the only write. Each issue revokes the member's earlier live code in the same transaction (TW-5 §5.4), and the
+    `one_live` unique index backs that up. Only the newest code redeems; the tests show the older one is refused.
+    Issuing takes no step-up today (H64 may add the issuer's own code), so there is no step-up grant to replay.
+  - *A CEO strips a platform admin's second factor* (for example, one who is a member of the CEO's organisation).
+    Refused on both routes and audited (`mfa.issued_recovery_code_refused`), mirroring the admin reset
+    (MFA_RESET_REQUIRES_SECOND_ADMIN). **Pending owner confirmation (H76).** The platform-admin route says
+    `MFA_RECOVERY_REQUIRES_SECOND_ADMIN`. The CEO route says the less specific `MFA_RECOVERY_NOT_AVAILABLE`, so a CEO is
+    not told that a member of their organisation holds the platform-admin claim. That is a small disclosure, but nothing
+    on the CEO's screens shows the claim today, so there is no reason to add it (#511 review point 3; tw-fe told).
+  - *Redeem on an old phone build strands the member* (no factor, no session, an enrol step it can't show). The PR 4a
+    capability gate runs inside the redeem transaction AFTER the locking peek and BEFORE the code is consumed or the
+    factor turned off. It runs whenever enrolment could follow: the switch is on, or any `AUTH_MFA_ENFORCE_*` flag is on
+    (a deliberate superset). A mobile client without `mfa-enrol` gets 409 CLIENT_UPDATE_REQUIRED, and the transaction
+    rolls back: the code is unused, the factor on, no session revoked, no notice, one `MFA_CLIENT_UPDATE_REQUIRED` audit
+    row. If the switch flips on between that check and the re-run gate, the member gets CLIENT_UPDATE_REQUIRED with
+    `twoFactorTurnedOff: true` and can still sign in from the web or an updated app.
+  - *Guessing issued codes.* An issued code is about 100 bits (20 characters since R.3; 80 bits before). Every recovery-shaped input costs one attempt from the new
+    per-member bucket (5 per 15 min, 429 `MFA_RECOVERY_RATE_LIMITED`, Redis down → 503), on top of the per-user code
+    bucket and the 5 attempts per challenge. A wrong code gives the uniform MFA_CODE_INVALID.
+  - *Code material leaks.* The code is shown once to the issuer. Only its SHA-256 is stored, in its own hash domain
+    (`crewflow-issued-recovery-code-v1:`), so it never matches a backup-code hash. Matching is a SQL equality on the
+    hash. The code, its hash and any email are never logged or audited, and the member's email names neither the code
+    nor the issuer.
+  - *An audit write fails.* Every switch change, issue, refusal and redeem is audited in the same transaction, so a
+    failed audit rolls the change back.
+- **Five layers.**
+  1. Guard: `settings.view`, `role.view` + `role.manage`, or `PlatformAdminGuard`.
+  2. Service: CEO check / live-admin re-check, self refused (400 `MFA_RECOVERY_SELF`), inspection refused.
+  3. Org-scoped query: the session's organisation, or the member's server-resolved organisation for the admin route.
+  4. RLS: `organisation_self`, the org-scoped `manager_profile`/`user_role`/`role`, and TW-5's FORCEd table.
+  5. Database backstop: TW-5's composite FK and its `not_self` CHECK.
+- **SQL (owner, H68):** TW-2 (column) and TW-3 (grant check), with their runtime read/write; TW-5 revision 3 (table, and
+  the redeem as a locking peek plus a guarded consume in one transaction); TW-7 (the CEO check). All are in
+  plan-docs/tw-be-SQL-DRAFT.md, verbatim, and none is built.
+- **Trade-off flagged.** Issuing needs no fresh code from the issuer (Twenty asks for one,
+  two-factor-authentication-recovery.service.ts:116-124). That is H64, deliberately not built. The per-issuer limit,
+  the 1-hour life, the single live code, the audit and the member's email bound the damage until then.
+- **Tests:**
+  - `two-factor/organisation-two-factor-requirement.service.spec.ts`: the pending stores, and the CEO and admin
+    denials called directly on the service.
+  - `two-factor/issued-recovery-code.service.spec.ts`: every issue denial, with nothing issued.
+  - `services/mfa-login-issued-recovery-code.spec.ts`: the redeem path against an in-memory transactional store,
+    including the gate rollback, single use, newest-only, expiry, limits and the notice.
+  - `services/auth-mfa-enrol-capability.spec.ts`: `twoFactorTurnedOff` on the 409 `enroll` and on CLIENT_UPDATE_REQUIRED,
+    with the gate re-run.
+  - `services/login-second-factor-policy.service.spec.ts`: the switch is OR-ed with the flags, the exemption is kept,
+    and the pending store never reads as required.
+  - `email/templates.spec.ts`: the notice carries no code and no issuer.
+  - `__tests__/integration/two-factor-requirement-and-issued-codes.integration.spec.ts`: the CEO definition and the
+    route denials on real PostgreSQL.
+  - The table-level tests (TW-5 §5.5) arrive with the migration.
+
+### 2026-12-26 — PR 4 (#512) security review fixes (addendum to the entry above)
+
+A separate read-only security review of #512 found no Critical. What changed:
+
+- **H1, a stale challenge.** Before, a redeem ignored the challenge's security version, so a password reset or "sign
+  out everywhere" did not kill a pending challenge on this path. Now the redeem transaction locks the member row
+  (`SELECT security_version, status … FOR NO KEY UPDATE`, TW-8). A version that differs from the challenge's snapshot
+  answers 401 `MFA_CHALLENGE_EXPIRED`, and the code stays unused.
+- **M1, a removal that is hidden.** A suspended or deactivated account is refused before anything is consumed. Any
+  refusal after the factor was removed keeps its status and code and adds `twoFactorTurnedOff: true`. That covers a
+  later sign-in gate, a lost challenge, and the challenge store failing after commit.
+- **M2, step-up. Known residual, pending H64.** Changing the "Require two-factor" switch needs no recent step-up:
+  - the CEO route (`PATCH /workspace/security/two-factor`);
+  - the admin route when only the switch is sent. When it is sent with sign-in methods, their step-up covers the one
+    transaction.
+  - So a stolen CEO or admin session can turn the requirement off. Each change is audited, and turning it off revokes
+    nothing.
+  - Not built, because the owner's direction is "step-up removed" (prompt row 9), and keeping Twenty's narrow step-up
+    is H64. The lead added a sub-question to H64: if the narrow step-up is kept, require it for the switch too.
+  - The change is ready on local branch tw-be/pr4-m2-stepup-parked (commit e000989f7) and can be re-added in a small
+    follow-up.
+- **M3, issuer proof.** Issuing still needs no fresh proof from the issuer. This is H64 and is not built. The trade-off
+  above stands.
+- **M4, CEO for CEO.** On the CEO route, a target who is also this organisation's CEO is refused (409
+  `MFA_RECOVERY_NOT_AVAILABLE`, audited `target_is_ceo`). This matches "only a platform admin manages a CEO account".
+  The platform-admin route may still issue for a CEO.
+- **L1, codes outliving a change.** At redeem, the issuer must still be a live platform admin or this organisation's
+  CEO, and the member must not have become a platform admin. Otherwise the code is MFA_CODE_INVALID and nothing is
+  written. Enrolment confirm, at sign-in and in settings, now revokes every issued code. Fixed after CI (26 Dec): the
+  CEO half of that check ran under the member's own RLS view, which cannot see another user's CEO profile, so every
+  CEO-issued code was refused. It now runs bound as the issuer (same organisation, same transaction, the TW-7 statement
+  unchanged), and the member's identity is bound again before anything is written. Tests: the CEO-issued code redeems;
+  a code from a CEO who was archived after issuing is refused with the factor left on and the code unused. Unit (H95
+  review): only the CEO read runs bound as the issuer and it runs before any write; every write is bound as the member;
+  a throwing read still binds the member back and writes nothing; the issuer bound is the one on the code row (the
+  request has no identity field); a platform-admin issuer causes no rebind. Owner H95: keep this, or a definer check.
+- **L2, issue racing a disable.** Issue locks the member row before it reads the factor state. A code that still
+  outlives a disable is dead: redeem needs the factor on, and enrolling again revokes it.
+- **L3, a masked error.** The admin issue path no longer rebinds the actor in a `finally` on an aborted transaction,
+  so the real error (for example 23505) surfaces instead of 25P02.
+- **L4, fail-open read.** The switch store contract now fails closed: the SQL read throws when the organisation row is
+  not visible. Only the pending store reads false.
+- **L5 and Info, SQL.** TW-5 and TW-2 locks move to `FOR NO KEY UPDATE`. TW-5 statements gain
+  `organisation_id = core.current_org()`, and TW-5 gets a RESTRICTIVE INSERT policy `issued_by = core.current_uid()`.
+  The new runtime locks are listed as TW-8 in plan-docs/tw-be-SQL-DRAFT.md.
+- **Tests.**
+  - The redeem spec covers a stale version, inactive status, an issuer who lost the right, a target who became an
+    admin, a refusal after removal, and the challenge store failing.
+  - The issue spec covers CEO for CEO, the lock order, and the 23505 surfacing.
+- **Gap.** The revoke on disable and admin reset has no unit test (MfaManagementService has none). It becomes testable
+  on real rows when TW-5 lands.
+
+## 2026-12-26 — Admin sign-in like Twenty, PR 4 goes live: the TW-2 and TW-5 migrations, and owner H67 (a, a) (branch tw-be/pr4-two-factor-switch; SQL H68 approved 17:40, index names H81 answered yes, 18:20)
+
+Supersedes the "Not live yet", the H67 O2/O3 and the "table-level tests arrive with the migration" points of the PR 4
+entry above.
+
+- **Live state.** OrganisationRequireTwoFactor1786724411000 adds `core.organisation.require_two_factor` (TW-2; TW-3 is
+  not needed because crewflow_app already holds table-level SELECT/UPDATE, and the migration refuses to record itself if
+  that ever stops being true). MfaIssuedRecoveryCode1786724412000 creates `core.mfa_issued_recovery_code` (TW-5 revision
+  4: ENABLE + FORCE, tenant policy USING + WITH CHECK, RESTRICTIVE "issuer is the bound user" INSERT policy, column
+  grants, no DELETE/TRUNCATE, grant-parity triggers, every key RESTRICT, composite member key). The SQL stores replace
+  the pending ones in AuthModule. Both down() methods refuse rather than delete data.
+- **H67 (1a): the switch covers everyone.** Staff and Venue Managers on the phone apps are no longer exempt from the
+  organisation's switch (`AUTH_MFA_MOBILE_POLICY` now applies only to the retiring env flags). There is no exemption
+  code; the protection is the merge order and the PR 4a capability gate:
+  - *An older Android or iPhone build, after an organisation turns the switch on.* It gets 409 CLIENT_UPDATE_REQUIRED
+    (no session, no challenge) instead of a set-up screen it can't show. A current build (`mfa-enrol`) gets the set-up
+    challenge. #512 merges only after #507, which merges only after the in-app set-up (#501, #505).
+  - *Risk accepted by the owner:* a staff member on an un-updated phone cannot sign in until they update the app.
+- **H67 (2a): turning your own two-factor off while the organisation requires it**, like Twenty. It is allowed, with the
+  same proof as before (password and a current or recovery code; step-up unchanged until H64), and then the server
+  revokes EVERY session of the account, this one included, bumps its security version, revokes any live issued code,
+  writes `MFA_DISABLED` with `signedOutEverywhere: true`, and sends the usual "two-factor turned off" email. The answer
+  is 200 `{ signedOut: true }` and the web auth cookies are cleared. The next sign-in is the forced set-up (409
+  `enroll`), so the account cannot keep working without two-factor. `MFA_REQUIRED_BY_POLICY` is no longer answered.
+  - *Abuse: a stolen session turns the victim's factor off.* It still needs the password and a current code (or a
+    recovery code), and the victim is emailed. Afterwards the attacker's session is also revoked, and signing in again
+    demands set-up of a NEW factor, which needs the password and an authenticator the attacker would have to enrol on
+    the victim's account; that enrolment then revokes every other session and emails the victim again.
+  - *Abuse: a race with the switch.* The requirement is read in the request; if it flips between the read and the
+    disable, the worst case is that only other sessions end (switch turned on concurrently). The next sign-in still
+    enforces set-up, because `requirementFor` reads the switch at sign-in.
+- **H76:** kept. A platform admin's factor can't be removed with an issued code (409 on both routes, audited).
+- **Tests (new):** the table abuse cases on real PostgreSQL as the runtime role (no context = zero rows, an insert
+  without context or for another organisation fails WITH CHECK, another issuer fails the restrictive policy, the
+  composite key 23503, self-issue / over 1 hour / bad hash 23514, a second live code 23505, a row invisible from
+  another organisation, DELETE with and without a matching row, TRUNCATE and an out-of-list UPDATE all 42501); the
+  switch end to end (CEO on, audited, sessions kept, next sign-in `enroll`, a staff phone build without `mfa-enrol`
+  told to update, off again); an issued code end to end (a new issue kills the earlier code, one redeem turns the
+  factor off and signs the member out elsewhere); the H67 (2a) disable (200 `signedOut`, the token dead, the next
+  sign-in `enroll`); the SQL text pinned in `mfa-issued-recovery-code-sql.spec.ts`; the stores in
+  `two-factor-stores.spec.ts`.
+- **#512 review, last round (26 Dec):** deleting an account (`UserDeletionService` soft delete) now revokes its live
+  issued codes in the same transaction, through the approved revoke statement (no new SQL); a code row RESTRICTs the
+  hard delete of an invite, so such an invite is soft-deleted and the row is kept, revoked (integration test). A code
+  that exists but is refused at redeem is audited with its own reason (`issuer_no_longer_allowed`,
+  `target_is_platform_admin`); the client still gets `MFA_CODE_INVALID`, so a member learns nothing about the issuer.
+  New tests: the session that enrolled is dead after a redeem; a failing bind to the issuer or back to the member writes
+  nothing and leaves the code live; a platform-admin-issued code redeemed end to end, and dead once that claim is
+  revoked; H76 on both issue routes and at redeem. The turn-off race with the switch (read before the transaction) is
+  documented on `disable()`; closing it needs new SQL and is with the owner (H98).
+- **#512, owner rules R.1 and R.3 (26 Dec 21:00; source: docs/ADMIN-SIGNIN-LIKE-TWENTY.md §R).**
+  - *Turning your own two-factor off (R.1, H98 E).* While the organisation's "Require two-factor" switch is on, `POST
+    /auth/mfa/disable` is refused: 403 `MFA_REQUIRED_BY_ORGANISATION`, nothing changes. The switch is read before the
+    proof, so a refused attempt spends no code. It is read again inside the disable transaction with the approved
+    statement `SELECT require_two_factor FROM core.organisation WHERE id = $1 FOR SHARE`. A concurrent switch-on (FOR NO
+    KEY UPDATE on the same row) either waits for the disable to commit, or is seen and rolls the disable back with the
+    same 403. That closes the race documented in the last round. This is stricter than Twenty: its
+    `deleteTwoFactorAuthenticationMethod` (two-factor-authentication.resolver.ts:234-275, 1cfdd015) allows an enforced
+    member to remove their method. Outside the switch, every session of the account is revoked, this one included, and
+    the security version moves in the same transaction. The answer is always 200 `{ signedOut: true }` (the web route
+    clears the cookies), so a stolen session that also holds the password and a factor cannot keep a foothold by
+    disabling two-factor. The AUTH_MFA_ENFORCE_* env classes no longer refuse it; they are retired in the next PR.
+    - Fail closed (review of #512, L1): a caller with no organisation bound cannot have the switch read, so the disable
+      is refused with the same 403 before any proof is checked or anything is written.
+    - What the integration test proves (review of #512, L2): after a disable from one session, that session's bearer
+      token, a web console cookie session and a phone's refresh token (both signed in through the real challenge after
+      enrolment) each get 401, and no `user_session` or `refresh_token` row of the account is left unrevoked.
+    - Known follow-up (review of #512, I2): redeeming an issued code and issuing or disabling take their row locks in a
+      different order, so two of them racing for the same member can deadlock (PostgreSQL 40P01). The loser's
+      transaction rolls back and the request fails; nothing is half-written (fail closed). Changing the lock order is new
+      SQL, so it goes to the owner first.
+    - Accepted (review of #512, I3): the redeem path reads the switch without a lock. Under R.1 that is enough: a redeem
+      turns the factor OFF only to reset it, and the next sign-in reads the switch itself, so a switch turned on during a
+      redeem still forces set-up at that sign-in.
+  - *Issuing a recovery code (R.3/R.4).* The issuer must have two-factor on their own account and send a fresh current
+    authenticator code in the request (`{ code }`). No backup code, no step-up window. This mirrors Twenty's
+    `assertFreshStepUpAuthenticationOrThrow` (two-factor-authentication.service.ts:338-374) and `generateRecoveryCode`
+    (two-factor-authentication-recovery.service.ts:84-194), with its messages.
+    - The refusals: no factor → 403 `STEP_UP_MFA_ENROLMENT_REQUIRED`; missing code → 403 `STEP_UP_MFA_REQUIRED`;
+      wrong or replayed code → 403 `STEP_UP_MFA_INVALID`.
+    - The code is burned in its own transaction, under the per-user factor bucket.
+    - The check runs after the role and self checks and before the per-issuer limit and any member lookup. A probe for
+      members therefore needs a live factor too.
+    - Actor → action → consequence closed: a stolen CEO or platform-admin session alone can no longer issue a code
+      that resets a member's two-factor.
+  - *Who may recover an administrator (R.3, like Twenty).* Only a live platform administrator may issue a code for a
+    platform administrator (on either route). Any other issuer gets 409 `MFA_RECOVERY_NOT_AVAILABLE`, audited
+    `target_is_platform_admin`, deliberately unspecific. Redeeming re-checks the rule: a CEO's code is dead if its
+    member has become an administrator since; an administrator's code is not. `MFA_RECOVERY_REQUIRES_SECOND_ADMIN`
+    is no longer answered by the issue routes. The admin RESET route still refuses an administrator target; that
+    route is unchanged.
+  - *Code format (R.3).* An issued code is 20 Crockford characters (no I L O U) in groups of 5, about 100 bits, and
+    lasts 1 hour. A backup code stays 16 characters in groups of 4. The two shapes never overlap, so only a 20-character
+    input is looked up as an issued code. The stored hash is still 64 hex characters in its own domain; no SQL changed.
+  - *Soft delete.* `core.mfa_disable` already deletes every backup code, and the live issued codes are revoked in the
+    same transaction (integration test with an enrolled member).
+  - *After a redeem* the factor is off and every session ends. The next sign-in forces set-up only while the
+    organisation switch is on; two-factor is otherwise optional (R.1). Twenty's `isAwaitingRecoveryEnrollment` only
+    restricts which authenticator is used for the re-enrolment; it does not force it.
+  - *Tests:*
+    - unit: `mfa-management-disable.spec.ts` (refusal before the proof, the race under the share lock, rollback, sign
+      out everywhere, fail closed, no organisation bound refused); `step-up-fresh-code.spec.ts`; `issued-recovery-code.service.spec.ts` (step-up
+      order and refusals, admin → admin allowed, CEO-and-admin issuer allowed); the redeem spec (20-character codes,
+      a CEO's code refused for an admin, an admin's code accepted); the H98 E text pinned in
+      `mfa-issued-recovery-code-sql.spec.ts`;
+    - integration: the refusal under the switch with the code not spent, the switch-on race on a real row lock, sign
+      out everywhere (the calling token, a web cookie session and a mobile refresh token all 401), issuer step-up on both routes, admin → admin end to end, soft delete removing all codes.
+
+## 2026-12-26 — BUG-023: the owner login could TRUNCATE 29 core tables, and a DELETE on report_export "succeeded" on 0 rows (DB defence in depth; branch fix/bug023-parity-truncate; SQL-REVIEW §106 Parts A + B + C, owner answer A6 / H60)
+
+- **Surface:** one new core migration, `GrantParityTruncateAndStatementDelete1786724420000`, whose SQL is built in `core/grant-parity-truncate-sql.ts`. No application code, route, grant, RLS policy or function changes. Every new trigger calls the existing, unchanged `core.owner_login_grant_parity_guard()`.
+- **Gap:** RLS never filters `TRUNCATE`. `crewflow_owner` (the one runtime login) inherits `crewflow`'s table privileges, so one `TRUNCATE` sent as the runtime login emptied the table for every tenant on 29 tables, where `crewflow_app` (which holds no `TRUNCATE` there) is refused. On `core.report_export` the grant-parity `DELETE` guard was `FOR EACH ROW`, so a `DELETE` that FORCE RLS left with no row reported success on 0 rows for the owner login while `crewflow_app` got 42501.
+- **Actor → action → consequence considered:**
+  - *Code running as the runtime login on a normal code path (a bug, a mistaken script, an injected single statement) sends `TRUNCATE` on an AI table, an outbox, a file table or a workspace table:* now refused with 42501 before any row goes, on all 29 tables: `report_export` (Part A), the 13 older generator tables (Part B: `email_outbox`, `host_label_claim`, `hws_backfill_checkpoint`, `navigation_layout`, `oauth_transaction_state`, `push_delivery`, `realtime_event`, `reserved_host_label`, `shift_staff_review`, `stored_file`, `worker_event`, `workspace_membership`, `workspace_schema_registry`) and the 15 AI tables (Part C). Part C reverses catalogue entry AI-1's accepted "Not covered: TRUNCATE" (owner, 2026-12-26).
+  - *The same login sends `DELETE` on `report_export` with a predicate RLS hides:* refused per statement with 42501, the same answer `crewflow_app` gets, instead of a silent 0-row success.
+  - *Legitimate callers:* `crewflow`, `rab_secure_owner` (definer bodies, FK actions), a superuser (test teardown) and the migrator after `SET LOCAL ROLE crewflow` still pass. The integration tests show, per table, that the `SET LOCAL ROLE crewflow` path is not refused by the guard (`rab_secure_owner` and the superuser pass by the guard's existing, unchanged rule; not re-tested here).
+  - *A migration that later grants `crewflow_app` TRUNCATE on one of these tables, or a table that is missing or owned by another role:* the shared builder refuses before any DDL ("review the parity list, never silently guard"). The migration's self-check refuses an end state where any of the 30 triggers is missing, duplicated, disabled, row-level, or calls another function.
+- **Not changed:** `has_table_privilege(..., 'TRUNCATE')` is still true for the owner login on these tables (the trigger refuses, the privilege is unchanged), so the AI specs that assert it still pass. `core.workspace_schema_migration` is not listed because `workspace_schema_migration_no_truncate` already refuses `TRUNCATE` for every role.
+- **Known limits:**
+  - 30 `crewflow`-owned core tables are still open to the same `TRUNCATE`, measured on a migrations-only database (main 46ec4eaa9 + this migration): 28 tenant tables (`shift`, `shift_assignment`, `attendance`, `staff_profile`, `venue`, `user_role`, `notification`, `job_offer` and others), `admin_inspect_session`, `workspace_metadata_state`, plus `core.notification_inbox_revision` (BUG-024, §106 Part D, which also lacks UPDATE and DELETE parity). The owner's "other 62" (bug023-AUDIT) was counted before this migration's 29. They are the follow-up after 2 January (owner answer A6.3 / A6.4, Tier 3). `audit_log` (TRUNCATE revoked from crewflow), `permission` and `migrations` (REF-1, accepted) are out of it.
+  - The per-workspace copies are not covered: for example the workspace `shift_staff_review` copy has a DELETE guard only (`workspace-schema/v1/grant-parity-guards.ts`), so the runtime login can still `TRUNCATE` one workspace's copy. Guarding them needs a new workspace module version with its own review.
+  - These guards cover the runtime login's normal statements only. Code that can run stacked statements as the runtime login can `SET ROLE crewflow`, `DISABLE TRIGGER` or replace the guard function's body and then `TRUNCATE`; that is the accepted BC-01 residual (`grant-parity-guard-sql.ts`), unchanged here.
+- **SQL:** exactly §106 Parts A + B + C (31 statements up, 31 down), approved by the owner 2026-12-26. Nothing beyond it.
+- **Tests:**
+  - `core/grant-parity-truncate-sql.spec.ts`: the exact up and down DDL against the reviewed §106 text, the builder's refusals and the self-check.
+  - `owner-login-guards.integration.spec.ts`: `TRUNCATE` by the owner login refused with 42501 on each of the 29 tables, by the guard's own message on 27 of them and by a cascaded table outside the list on `report_export` and `stored_file` (DENIAL); `report_export` `DELETE ... WHERE false` refused for the owner login while `crewflow` passes (DENIAL); a catalogue test that no row-level grant-parity `DELETE` guard is left in core and every listed table has the statement `TRUNCATE` guard; and after `SET LOCAL ROLE crewflow` the TRUNCATE succeeds on 27 tables and is refused only by that cascaded table on the other two. The core parity-trigger count rises by 29.
+  - `report-exports.integration.spec.ts`: the owner-login `DELETE` now expects 42501, and the row stays.
+  - The posture goldens (pg16 generated from a migrations-only database; pg17/18 carry the same lines) and the AI-1 catalogue and expected-differences text.
+
+## 2026-12-27 — BUG-014 (§97 C.1): the terminal worker_event purge keeps no-show flags (owner H39, 26 Dec, "approved exactly as written in SQL-REVIEW"; branch retention/bug-014-c1; migration WorkerEventNoShowRetention1786724510000)
+
+- **Asset:** the provisional no-show flag (the completed `no-show:<seat>` row in `core.worker_event`). It is attendance-related data about another person. The manager's provisional no-show counts (`provisionalNoShowSql`: the AI attendance summary, the shift vacancy read, the attendance-exceptions export) and the no-show backlog report read it while the seat is unresolved.
+- **Threat / gap (BUG-014, P3, latent):** once an operator switches the outbox to purge mode, `core.purge_terminal_worker_event` would delete any terminal worker_event older than `OUTBOX_RETENTION_WORKER_EVENT_DAYS` (floor 30 d). A seat still unresolved after that window would then silently drop out of the counts and the export. Today this is latent: `OUTBOX_RETENTION_ENABLED=false` and `OUTBOX_RETENTION_MODE=report` by default, and the owner (H15) keeps the outbox in report mode.
+- **Change:** `CREATE OR REPLACE` of that one function, with the §97 C.1 text byte-for-byte. Both the inner candidate query and the outer re-check under the row lock now carry `event_type <> 'no_show'` (`event_type` is `text NOT NULL`, so no NULL slips through). The report-mode count in `outbox-retention.job.ts` gains the same line, so report counts still equal what a purge would delete.
+- **Unchanged (proved by the migration):** signature, owner `crewflow`, `SECURITY DEFINER`, `search_path = pg_catalog, pg_temp`, the EXECUTE ACL (crewflow_app only, not PUBLIC), the 30-day floor and the 1..10000 batch bound. The migration reads owner, definer flag, proconfig and ACL before and after and refuses if they differ or the owner is not crewflow. FORCE RLS on `core.worker_event` still binds the definer to the bound organisation/workspace, and with no tenant context it returns 0. crewflow_app still has no DELETE on the table. No table, index, policy or grant changes, and no row changes on migration.
+- **Fails closed:** every terminal no_show row (completed, failed, cancelled) is kept, and nothing gains a delete path.
+- **Retention of the flag (owner, 27 Dec 04:30):** "C.1 alone now, outbox purge in report mode. C.2 (no-show flag) kept 6 years, never auto-deleted (attendance rule)". So §97 C.2, the purge of resolved flags, is **not built**. C.1 alone satisfies the rule with no further SQL: after it, no purge path deletes a no_show row. A test pins all three parts:
+  - the only core function whose body deletes from `core.worker_event` is `purge_terminal_worker_event`, and both of its DELETE predicates exclude no_show (catalog scan);
+  - the daily retention job reaches `core.worker_event` only through that function;
+  - crewflow_app has no DELETE on the table.
+  Flags are therefore kept beyond 6 years, never auto-deleted. Any later deletion would be a separate owner decision with its own SQL. The approved function body's comment named the C.2 function that will never exist; it carries the comment-only correction of SQL-REVIEW §120 B (H104), so it now says the flag is an attendance record that no retention purge deletes. The logic is unchanged.
+- **Residual (latent, not changed here):** `core.worker_event.organisation_id` is `ON DELETE CASCADE`, so an organisation hard delete would take the flags with it. Today no organisation can be hard-deleted (the grant walls refuse first, 42501; BUG-015). This is listed for the owner with the BUG-015 follow-ups, and there is no SQL in this PR.
+- **Never touched:** audit_log, attendance, payroll (6-year records). The `shift_assignment.no_show` audit row, which is insert-only, stays the permanent record. The worker_event is only the live marker.
+- **Tests:** `worker-event-no-show-retention.integration.spec.ts` (rab-server, real PostgreSQL 16/17/18 in CI, runtime login under RLS) covers:
+  - an unresolved seat's 40-day-old flag survives the purge, and the seat is still a provisional no-show before and after (the regression);
+  - old terminal no_show rows in each terminal status survive;
+  - old terminal rows of other types are purged, while young and pending ones stay;
+  - another organisation's rows are untouched, and that organisation is purged only in its own context;
+  - with no tenant context the purge returns 0 and the ledger reads zero rows;
+  - a direct DELETE by crewflow_app gets 42501;
+  - floors and bounds still raise 22023;
+  - the deployed body equals the golden hash;
+  - the no-purge-path catalog scan;
+  - the migration's down/up round trip (pre-BUG-014 body hash `7cdadb8d…`, new `92320b45…`) leaves owner and ACL unchanged, and it refuses without crewflow authority or with a missing or foreign-owned function.
+  `outbox-retention.no-show.spec.ts` (unit) pins the report-mode count SQL in every scope, and that the daily job's only worker_event target is that function.
+- **Goldens:** `semantic-golden.pg16/17/18.ts` change one line each (the function's body hash). `security-posture.golden.txt` is unchanged (no owner or ACL change).
+
+## 2026-12-27 — BUG-015: attendance and payroll rows → organisation are ON DELETE RESTRICT (owner H39 A, option A1 (a): the 16 tables now; P3; branch fix/bug-015-h39; core migration AttendancePayrollOrganisationRestrict1786724520000; SQL as SQL-REVIEW §97 A, PENDING the separate security review)
+
+### Before
+Sixteen attendance and payroll tables referenced `core.organisation(id)` with `ON DELETE CASCADE`: `attendance`,
+`attendance_correction`, `attendance_break`, `attendance_sync_receipt`, `attendance_device_key`, `payroll_record`,
+`payroll_run`, `payroll_run_line`, `payslip`, `payslip_document`, `payroll_calendar`, `payroll_calendar_period`,
+`payroll_adjustment`, `payroll_run_event`, `organisation_payroll_setting`, `payroll_record_holiday_pay`. These hold A11
+6-year records (BUG-009 R2). An organisation delete only failed by accident (privilege walls: `audit_log` and
+`report_export_file`); a later grant or owner change would have erased them silently.
+
+### Actor → action → consequence closed
+Anyone able to delete a `core.organisation` row (a future offboarding job, a maintenance script, an operator as superuser)
+→ deletes an organisation that has attendance or payroll rows → the delete is refused by these foreign keys themselves
+(23503; PostgreSQL 18 reports `restrict_violation` 23001) and every row stays, whatever the grants. The indirect path
+(organisation → shift → seat → attendance) is refused too: second-level cascades are queued after the first-level RI
+checks, so `attendance_organisation_id_fkey` refuses first (proven in the test, with and without a payroll record).
+
+### Mechanism
+- New migration, no existing one edited. Per table, in its own short transaction with `SET LOCAL lock_timeout = '10s'`:
+  the same-named constraint is dropped and re-added `ON DELETE RESTRICT NOT VALID` in one ALTER, committed, then
+  `VALIDATE CONSTRAINT` separately (SHARE UPDATE EXCLUSIVE: writes keep flowing while rows are checked). `transaction =
+  false`, listed in `NON_TRANSACTIONAL_MIGRATIONS` (release-floor spec updated to fifteen). Re-runnable: a table already
+  RESTRICT is not altered, a half-applied NOT VALID key is only validated; a table that does not exist is skipped (C5).
+  Post-check of action, validation and shape, else the run throws and is not recorded. Refuses to run without crewflow
+  authority, before any DDL. down() restores `ON DELETE CASCADE` the same way.
+- No table, column, RLS, FORCE, policy, grant, owner, function or trigger change; the posture goldens hold no core foreign
+  key and are unchanged.
+- Lock timeout as written in §97 (A5): `'10s'`, no retry loop. A swap that cannot get its lock in 10 s fails the
+  migration, which is re-runnable.
+
+### Residual risks (flagged, not decided here)
+- **R1:** as BUG-009 R1, no organisation can be hard-deleted at all with today's grants (42501 before 23503). An
+  offboarding feature needs an owner decision on retention first.
+- **R2:** the three rate tables (owner H39 A1: follow-up) and the other BUG-009 R2 tables (shift, shift_assignment,
+  shift_report, shift_staff_review, stored_file, report_export, report_export_file) still cascade. Not changed here.
+- **R3:** the migration takes ACCESS EXCLUSIVE on each table for the swap only (milliseconds); on a busy table the 10 s
+  lock timeout may fail the run, which is then re-run.
+
+### Tests
+`rab-server/src/__tests__/integration/attendance-payroll-organisation-restrict.integration.spec.ts`: the 16 deployed keys
+are validated RESTRICT with the same names, column and key; per table, with the walls lifted inside a rolled-back
+transaction, the delete fails on that table's constraint (23503 / 23001) and the row stays; under down()'s CASCADE the
+same delete erases a row of every table (the regression); the indirect path, with and without an approved payroll record,
+is refused and every row survives; with the deployed privileges unchanged the delete is still refused; an organisation
+with no such rows still deletes (control); the runtime login with no tenant context reads zero rows of all 16 (RLS
+unchanged); up() on the deployed state sends no ALTER; down()/up() order; an interrupted run resumes with VALIDATE only;
+with C5's nine tables absent the other seven swap; refusal without authority. `release-floor.spec.ts` counts fifteen
+non-transactional migrations.
+
+## 2026-12-27 — BUG-016: an organisation can no longer take a reserved host label as its slug (owner H39 B: `org-` fallback, 50-attempt cap, trigger unchanged, B4 keeps "already taken"; P2; branch fix/bug-016-h39; core migration OrganisationSlugReserved1786724530000; SQL as SQL-REVIEW §97 B, PENDING the separate security review)
+
+### Before
+`core.organisation_slug_taken(slug, exclude_org_id)` answered only "does another organisation hold this slug, or was it
+released". It did not ask `core.host_label_is_reserved`, so onboarding and the platform-admin domain route could give an
+organisation a reserved label (`www`, `api`, `platform`, a reserved prefix such as `api-…`, `xn--…`, `crewflow-…`) that
+the host-label namespace keeps for the platform. Onboarding's `resolveUniqueSlug` also looped without end.
+
+### Actor → action → consequence closed
+- A person onboarding an organisation named, for example, "API" or "WWW" → would get `api` / `www` as the organisation's
+  subdomain, a host the platform reserves (cookie scope, phishing look-alike of a platform host) → now never gets the
+  reserved label: a name caught by a reserved prefix ("API Team" → `org-api-team`) or that is exactly a prefix stem
+  ("API" / "WWW" / "Crewflow" → `org-api` / `org-www` / `org-crewflow`, because every `api-N` is prefix-reserved too) gets
+  the `org-` prefix on the first query; a name reserved only as an exact label ("Demo") gets `demo-2`.
+- A platform admin → `PATCH /rest/v1/admin/organisations/:id/settings/domain` to a reserved label → 409 "This subdomain is
+  already taken." (the same answer as for a slug another organisation holds, so the route does not reveal which labels are
+  reserved), slug unchanged.
+- A name whose every candidate is taken → onboarding stops after 50 queries with a 409, not an endless loop.
+
+### Mechanism
+- New migration, no existing one edited: `CREATE OR REPLACE FUNCTION core.organisation_slug_taken` with the §97 B body
+  (`RETURN core.host_label_is_reserved(v) OR …` the unchanged existing checks). Owner, SECURITY DEFINER, `search_path`
+  and EXECUTE grants are checked before and after and must be identical (else the migration throws). Authority check
+  (rab_secure_owner) first. down() restores the previous body byte for byte. Transactional.
+- `organisation-onboarding.service.ts`: a base caught by `HOST_LABEL_RESERVED_PREFIX_PATTERN`, or whose `${base}-` is
+  (an exact prefix stem: `api`, `www`, `crewflow`), is prefixed `org-`;
+  `MAX_SLUG_ATTEMPTS = 50`, then `ConflictException`.
+- The insert/update trigger is unchanged (owner H39 B). The semantic posture golden's body hash for the function changes
+  (pg16/17/18, same hash); nothing else.
+- A read-only pre-check (§97 B) lists any organisation that already holds a reserved slug; the owner runs it before merge.
+  Such an organisation keeps its slug and can re-save it (the route's `dto.slug === org.slug` no-op), but cannot move to
+  another reserved label.
+
+### Residual risks (flagged, not decided here)
+- **R1:** organisations that already hold a reserved slug (if the pre-check finds any) keep it until someone changes it;
+  renaming them is an owner decision.
+- **R2:** "already taken" for a reserved label is deliberate (B4) and may confuse an admin who sees the label is free; the
+  message is unchanged by owner decision.
+
+### Tests
+`organisation-slug-reserved.integration.spec.ts`: reserved labels (exact, prefix, `xn--`, empty) are taken with the NIL id
+and with the organisation's own id; crewflow_app gets the same answer; free and collision controls; onboarding names
+(`API Team …` → `org-api-team-…`, WWW/Crewflow likewise, `API`/`WWW`/`Crewflow` → `org-api`/`org-www`/`org-crewflow`,
+`Demo` → `demo-2`, `!!!` → `organisation-N`); the function's
+owner/definer/search_path/grants are unchanged; down()/up() round trip; re-run is a no-op; refusal as crewflow_app.
+`host-label-namespace.integration.spec.ts`: the exact `platform` label is taken. `settings-abuse-cases.integration.spec.ts`:
+a platform admin moving an organisation onto seven reserved labels gets 409 with the "already taken" message and the slug
+is unchanged; an organisation holding a reserved slug re-saves it (200), cannot move to another reserved one (409), can
+move to a free one. Unit `organisation-onboarding-slug.spec.ts`: exactly 50 queries then the 409; the 50th candidate;
+the `org-` prefix (including the bare stems `API`/`WWW`/`Crewflow` on the first query); the exact-label `-2`; the
+`organisation` fallback.
+
 ## 2026-12-27 — Web: two tabs signing in at once (BUG-040; cross-tab identity; client only, no SQL, no server change)
 
 - **Surface:** `packages/rab-front/src/shared/api.ts` (the BroadcastChannel identity handler, `withAuthLock`, `resolveIdentityViaCookie`), `src/features/auth/Login.tsx`, `src/features/auth/mfa/MfaChallengeStep.tsx`, and the exchange POSTs in `src/features/auth/LoginHandoffLanding.tsx` and `OAuthCallbackComplete.tsx`. No new stored data, no new route, no new message type.
