@@ -24,6 +24,7 @@ import { PlatformAdminService } from '../../../engine/core-modules/platform-admi
 import { UserDeletionService } from '../../../engine/core-modules/user-deletion/user-deletion.service';
 import { PaginationDto, paginationSkipTake } from '../../../engine/dto/pagination.dto';
 import { toIlikePattern } from '../../../engine/utils/ilike-pattern.util';
+import { retryOnceOnDeadlock } from '../../../engine/utils/retry-once-on-deadlock';
 import { Venue } from '../../venue/entities/venue.entity';
 import { BulkEmailDto } from '../../staff/dto/bulk-email.dto';
 import { AddNoteDto, NOTE_BODY_MAX_LENGTH } from '../../identity/dto/add-note.dto';
@@ -910,7 +911,10 @@ export class ManagerService {
   /** Admin-triggered reset — see `StaffService.resetPassword` / `AccountLifecycleService.adminResetPassword`. */
   async resetPassword(ctx: AuthContext, id: string, requiredPermission: ManagerRouteFlag = PermissionFlag.MANAGER_MANAGE): Promise<void> {
     await this.stepUpReauth.assertRecentStepUp(ctx, 'user.password_reset');
-    return this.tenantContext.runInTenantContext(ctx, async (manager) => {
+    // #557 delta review L4: this transaction locks the user row and then (adminResetPassword's H124 A1 cancel) the request
+    // row, the reverse of confirm() and the two-factor reactions; a deadlock is retried once, as a fresh transaction (every
+    // check below runs again; the step-up above is not asked again).
+    return retryOnceOnDeadlock(() => this.tenantContext.runInTenantContext(ctx, async (manager) => {
       // SF-2 layer 2: the route's class flag AND its method guard user.reset_password.
       await this.assertRouteFlagTx(manager, ctx, requiredPermission, PermissionFlag.USER_RESET_PASSWORD);
       await this.assertManagerRouteScopeTx(manager, ctx, requiredPermission); // decision 101 (F3)
@@ -931,7 +935,7 @@ export class ManagerService {
         targetFirstName: profile.user!.firstName,
         organisationName: organisation.name,
       });
-    });
+    }));
   }
 
   private async findPendingProfileOrFail(manager: EntityManager, ctx: AuthContext, id: string): Promise<ManagerProfile> {

@@ -83,18 +83,31 @@ describe('H124 A1: cancel the open own-email change on a password / session rese
     }
   });
 
-  // #557 delta review L2: the four reactions that lock the request row before the user row (the reverse of the
+  // #557 delta review L2/L4: the five reactions that lock the request row before the user row (the reverse of the
   // own-email request()) retry ONCE on a deadlock, as a fresh transaction around the whole runInTenantContext call.
   it.each([
     ['MfaManagementService.confirmEnrolment', './mfa-management.service.ts', 'async confirmEnrolment('],
     ['MfaLoginService.confirmEnrolment', './mfa-login.service.ts', 'async confirmEnrolment('],
     ['MfaManagementService.disable', './mfa-management.service.ts', 'async disable('],
     ['AuthService.setPassword (forced password change)', './auth.service.ts', 'async setPassword('],
+    ['AuthService.resetPassword (completed reset by link)', './auth.service.ts', 'async resetPassword('],
   ])('L2: %s wraps its transaction in retryOnceOnDeadlock', (_name, file, signature) => {
     const method = body(src(file), signature);
     const retry = method.search(/retryOnceOnDeadlock\(\(\) =>\s*this\.tenantContext\.runInTenantContext\(/);
     expect(retry).toBeGreaterThan(-1);
     expect(retry).toBeLessThan(method.indexOf('cancelOpenEmailChangesTx(manager'));
+  });
+
+  // #557 delta review L4: adminResetPassword runs inside its callers' transactions (user row locked first), so the retry
+  // wraps those transactions.
+  it.each([
+    ['ManagerService.resetPassword', '../../../../modules/manager/services/manager.service.ts', /retryOnceOnDeadlock\(\(\) =>\s*this\.tenantContext\.runInTenantContext\(/],
+    ['StaffService.resetPassword', '../../../../modules/staff/services/staff.service.ts', /retryOnceOnDeadlock\(\(\) =>\s*this\.tenantContext\.runInWorkspaceContext\(/],
+  ])('L4: %s wraps the transaction that calls adminResetPassword in retryOnceOnDeadlock', (_name, file, wrap) => {
+    const method = body(src(file), 'async resetPassword(ctx: AuthContext, id: string');
+    const retry = method.search(wrap);
+    expect(retry).toBeGreaterThan(-1);
+    expect(retry).toBeLessThan(method.indexOf('accountLifecycle.adminResetPassword(manager'));
   });
 
   // #557 delta review I4: the protected-table gate tracks writes per FILE; these pins make a second statement in the file,
