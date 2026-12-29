@@ -650,8 +650,9 @@ a stop: do not wipe.
 
 2. **Store it safely, off the server:** the `.age` files and the `.sha256` in two places you control, never on the
    droplet, in the repository, a ticket or a chat. The offline key's private half stays in your password manager.
-   **To decide (retention):** if the old database holds real attendance or payroll rows, keep the dump 6 years, like the
-   monthly dump; if it holds only test data, you choose.
+   **Retention (owner H147, 2026-12-28):** keep the dump **6 years** if the old database holds real attendance, payroll
+   or audit rows (like the monthly dump); otherwise keep it **90 days**. Write the delete-after date next to the file
+   names and SHA-256.
 3. **Restore it into a throwaway database** (a separate, disposable PostgreSQL of the old server's major version: a local
    container or a throwaway DigitalOcean cluster; never the old install, never the new one, never rab-devdb). The same
    order as `packages/rab-docs/developers/deployment.mdx` "Before wiping an old install": the roles first, because the
