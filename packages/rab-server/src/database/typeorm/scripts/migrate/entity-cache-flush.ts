@@ -197,7 +197,13 @@ export async function deleteCacheNamespace(
   redis: Pick<Redis, 'scan' | 'unlink'>,
   namespace: FlushableCacheNamespace,
   envName: string,
-  options: { bullmqPrefix?: string; scanCount?: number; batchSize?: number } = {},
+  options: {
+    bullmqPrefix?: string;
+    scanCount?: number;
+    batchSize?: number;
+    /** Narrows the delete further (never widens it): a key this answers true for is left alone and counted as skipped. */
+    keepKey?: (key: string) => boolean;
+  } = {},
 ): Promise<CacheNamespaceDeleteResult> {
   if (namespace === 'entitycache') throw new CacheFlushError('entitycache is flushed by epoch bump (flushEntityCache), never by delete.');
   const prefix = cacheNamespacePrefix(namespace, envName);
@@ -215,7 +221,7 @@ export async function deleteCacheNamespace(
     const [next, keys] = await redis.scan(cursor, 'MATCH', `${prefix}*`, 'COUNT', scanCount);
     cursor = next;
     scannedKeys += keys.length;
-    const doomed = keys.filter((k) => isFlushableKey(k, prefix, queuePrefixes));
+    const doomed = keys.filter((k) => isFlushableKey(k, prefix, queuePrefixes) && !options.keepKey?.(k));
     skippedKeys += keys.length - doomed.length;
     for (let i = 0; i < doomed.length; i += batchSize) {
       deletedKeys += Number(await redis.unlink(...doomed.slice(i, i + batchSize)));

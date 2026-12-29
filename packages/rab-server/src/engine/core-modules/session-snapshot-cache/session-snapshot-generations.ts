@@ -1,5 +1,6 @@
 import type { UserSessionCacheTarget } from '../auth/services/user-session-cache-invalidation';
 import { tripCacheDeleteBreaker } from './cache-delete-breaker';
+import { markRequestCacheDeleteFailed } from './pending-cache-deletes';
 
 /**
  * Recruit prompt §7 PR B, F-1 generation fence (lead OK 27 Dec, a tightening of SESSIONS-LIKE-TWENTY Y6; Redis only, no SQL).
@@ -42,5 +43,6 @@ export async function bumpSessionSnapshotGenerations(target: UserSessionCacheTar
     await bumper.bumpGeneration(target);
   } catch {
     tripCacheDeleteBreaker('generation_bump_failed');
+    markRequestCacheDeleteFailed(); // H153: sign-out shows it (the breaker only protects THIS process).
   }
 }

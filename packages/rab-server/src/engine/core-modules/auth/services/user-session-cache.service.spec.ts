@@ -18,7 +18,13 @@ import {
 } from './user-session-cache.service';
 import { runWithRequestContext, type RequestContextValue } from '../../../observability/request-context';
 import { cacheDeleteBreakerOpen, resetCacheDeleteBreakerForTests } from '../../session-snapshot-cache/cache-delete-breaker';
-import { awaitAllPendingCacheDeletes, awaitRequestCacheDeletes, pendingCacheDeleteCount } from '../../session-snapshot-cache/pending-cache-deletes';
+import {
+  awaitAllPendingCacheDeletes,
+  awaitRequestCacheDeletes,
+  pendingCacheDeleteCount,
+  requestCacheDeletesOutcome,
+} from '../../session-snapshot-cache/pending-cache-deletes';
+import { resetSessionCacheGateForTests, sessionCacheGateOpen } from '../../session-snapshot-cache/session-cache-reconnect-clear';
 
 /**
  * C1 session cache, unit level (no Redis, no database): an in-memory stand-in for the ioredis subset the service uses
@@ -43,6 +49,28 @@ class FakeRedis {
   readonly ttls = new Map<string, number>();
   failNext: 'all' | 'exec' | 'smembers' | 'get' | null = null;
   down = false;
+  /** The ioredis connection surface the H153 reconnect gate attaches to (events are emitted by the gate tests only). */
+  status = 'ready';
+  readonly listeners = new Map<string, Array<() => void>>();
+  on(event: string, listener: () => void): this {
+    this.listeners.set(event, [...(this.listeners.get(event) ?? []), listener]);
+    return this;
+  }
+  removeListener(event: string, listener: () => void): this {
+    this.listeners.set(event, (this.listeners.get(event) ?? []).filter((l) => l !== listener));
+    return this;
+  }
+  emit(event: string): void {
+    for (const l of this.listeners.get(event) ?? []) l();
+  }
+  async scan(): Promise<[string, string[]]> {
+    this.check('scan');
+    return ['0', [...this.strings.keys(), ...this.sets.keys()].filter((k) => k.startsWith('crewflow:test:usersession:'))];
+  }
+  async unlink(...keys: string[]): Promise<number> {
+    this.check('unlink');
+    return this.delSync(keys);
+  }
 
   private check(op: string): void {
     if (this.down) throw new Error("Stream isn't writeable and enableOfflineQueue options is false");
@@ -574,5 +602,85 @@ describe('UserSessionCacheService — §7 (H47 Y3): deletes are tracked for the 
     } finally {
       warn.mockRestore();
     }
+  });
+});
+
+describe('UserSessionCacheService — owner H153: a failed delete is shown to sign-out; no cache use after a lost connection until cleared', () => {
+  const context = (): RequestContextValue => ({ requestId: 'r', method: 'POST', routeTemplate: '/t', startedAt: 0, metrics: { sqlCount: 0, transactionCount: 0, stages: {} } });
+  let warn: jest.SpyInstance;
+  let log: jest.SpyInstance;
+  beforeEach(() => {
+    resetCacheDeleteBreakerForTests();
+    warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    log = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+  });
+  afterEach(async () => {
+    const current = currentUserSessionCacheInvalidatorForTests();
+    if (current) unregisterUserSessionCacheInvalidator(current);
+    await awaitAllPendingCacheDeletes(200);
+    resetCacheDeleteBreakerForTests();
+    resetSessionCacheGateForTests();
+    warn.mockRestore();
+    log.mockRestore();
+  });
+
+  it("the after-commit delete that fails marks its request 'failed'; one that completes leaves it 'ok'", async () => {
+    const { service, redis } = make();
+    service.onModuleInit();
+    const run = (fail: boolean) =>
+      runWithRequestContext(context(), async () => {
+        if (fail) redis.failNext = 'smembers';
+        const tx = fakeTransaction();
+        invalidateUserSessionCacheAfterCommit(tx.manager, { kind: 'session', sessionId: 's-1' }, 'logout');
+        tx.commit();
+        return requestCacheDeletesOutcome(1_000);
+      });
+    await expect(run(false)).resolves.toBe('ok');
+    await expect(run(true)).resolves.toBe('failed');
+  });
+
+  it('a delete that cannot be scheduled (too many in one transaction) marks the request failed', async () => {
+    const { service } = make();
+    service.onModuleInit();
+    const outcome = await runWithRequestContext(context(), async () => {
+      const tx = fakeTransaction();
+      for (let i = 0; i < 65; i++) invalidateUserSessionCacheAfterCommit(tx.manager, { kind: 'user', userId: USER_A }, 'logout');
+      tx.commit();
+      return requestCacheDeletesOutcome(1_000);
+    });
+    expect(outcome).toBe('failed');
+  });
+
+  it('after a lost connection: no read and no write until the session-cache keys are cleared on the new connection', async () => {
+    const { service, redis } = make();
+    service.onModuleInit();
+    const hash = hashOf('g');
+    expect(await service.set(hash, projection())).toBe(true);
+    redis.status = 'reconnecting';
+    redis.emit('close');
+    expect(sessionCacheGateOpen()).toBe(false);
+    const get = jest.spyOn(redis, 'get');
+    expect(await service.get(hash)).toBeNull(); // read from PostgreSQL instead
+    expect(await service.set(hashOf('g2'), projection())).toBe(false);
+    expect(get).not.toHaveBeenCalled();
+    redis.status = 'ready';
+    redis.emit('ready');
+    await settle();
+    expect(sessionCacheGateOpen()).toBe(true);
+    expect(redis.strings.has(service.tokenEntryKey(hash))).toBe(false); // the entry from before the loss is gone
+    expect(await service.set(hash, projection())).toBe(true);
+    expect(await service.get(hash)).not.toBeNull();
+  });
+
+  it('flag off: nothing is attached (no Redis command, gate always open); destroy detaches', () => {
+    const off = make({ USER_SESSION_CACHE_ENABLED: false });
+    off.service.onModuleInit();
+    expect(off.redis.listeners.size).toBe(0);
+    off.service.onModuleDestroy();
+    const on = make();
+    on.service.onModuleInit();
+    expect((on.redis.listeners.get('ready') ?? []).length).toBe(1);
+    on.service.onModuleDestroy();
+    expect((on.redis.listeners.get('ready') ?? []).length).toBe(0);
   });
 });

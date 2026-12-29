@@ -14,8 +14,13 @@ import {
   type UserSessionCacheTarget,
 } from './user-session-cache-invalidation';
 import { tripCacheDeleteBreaker } from '../../session-snapshot-cache/cache-delete-breaker';
-import { trackPendingCacheDelete } from '../../session-snapshot-cache/pending-cache-deletes';
+import { markRequestCacheDeleteFailed, trackPendingCacheDelete } from '../../session-snapshot-cache/pending-cache-deletes';
 import { bumpSessionSnapshotGenerations } from '../../session-snapshot-cache/session-snapshot-generations';
+import {
+  attachSessionCacheReconnectClear,
+  sessionCacheGateOpen,
+  type ReconnectClearClient,
+} from '../../session-snapshot-cache/session-cache-reconnect-clear';
 
 /**
  * C1 session cache ("Cache 1", `USER_SESSION_CACHE_ENABLED`, default false), deliberately SEPARATE from
@@ -128,6 +133,7 @@ export class UserSessionCacheService implements UserSessionCacheInvalidator, OnM
   private readonly keyNameKey: Buffer;
   private readonly lastWarnAt: Record<Operation, number> = { get: 0, set: 0 };
   private readonly afterCommitDeletes: AfterCommitPublisher;
+  private detachReconnectClear: (() => void) | null = null;
 
   constructor(
     private readonly env: EnvironmentService,
@@ -142,6 +148,7 @@ export class UserSessionCacheService implements UserSessionCacheInvalidator, OnM
       // §7 (H47 Y3): a delete that does not run trips the breaker (no session-snapshot hits from this process for 60 s).
       onSkipped: (tasks) => {
         tripCacheDeleteBreaker('delete_skipped');
+        markRequestCacheDeleteFailed(); // H153: runs in the committing request's context, so its sign-out shows it.
         this.logger.warn(`user session cache delete skipped (${tasks}; too many deletes in flight); ${STALE_WINDOW}`);
       },
       onDiscardedBySavepointRollback: (tasks) => {
@@ -153,10 +160,22 @@ export class UserSessionCacheService implements UserSessionCacheInvalidator, OnM
 
   onModuleInit(): void {
     registerUserSessionCacheInvalidator(this);
+    // Owner H153: after a lost Redis connection, no session-cache read or write until the session-cache namespace has been
+    // cleared on the new connection (session-cache-reconnect-clear.ts). Only while the cache is on (off = no Redis command).
+    if (this.isEnabled()) {
+      // ioredis's overloaded `scan` is not structurally the rest-args form; the instance is the real ioredis client.
+      this.detachReconnectClear = attachSessionCacheReconnectClear(this.redis.client as unknown as ReconnectClearClient, {
+        envName: String(this.env.get('NODE_ENV')),
+        bullmqPrefix: this.env.get('BULLMQ_PREFIX') as string | undefined,
+        logger: this.logger,
+      });
+    }
   }
 
   onModuleDestroy(): void {
     unregisterUserSessionCacheInvalidator(this);
+    this.detachReconnectClear?.();
+    this.detachReconnectClear = null;
   }
 
   isEnabled(): boolean {
@@ -209,7 +228,8 @@ export class UserSessionCacheService implements UserSessionCacheInvalidator, OnM
    * hit) for an entry whose `absoluteExpiresAt` has passed, even if Redis's own TTL hasn't expired it yet.
    */
   async get(hash: string): Promise<CachedSessionProjection | null> {
-    if (!this.isEnabled()) return null;
+    // H153: closed after a lost connection until the reconnect clear finished (the request reads PostgreSQL).
+    if (!this.isEnabled() || !sessionCacheGateOpen()) return null;
     try {
       const raw = await this.redis.client.get(this.tokenEntryKey(hash));
       if (!raw) return null;
@@ -246,7 +266,7 @@ export class UserSessionCacheService implements UserSessionCacheInvalidator, OnM
    * True when the entry was written (the guard then deletes it again if this request's liveness check refuses the session).
    */
   async set(hash: string, data: CachedSessionProjection): Promise<boolean> {
-    if (!this.isEnabled()) return false;
+    if (!this.isEnabled() || !sessionCacheGateOpen()) return false;
     const msUntilExpiry = new Date(data.absoluteExpiresAt).getTime() - Date.now();
     if (!Number.isFinite(msUntilExpiry) || msUntilExpiry <= 0) return false;
     const configured = this.entryTtlSeconds();
@@ -347,14 +367,17 @@ export class UserSessionCacheService implements UserSessionCacheInvalidator, OnM
   afterCommit(manager: EntityManager, target: UserSessionCacheTarget, reason: string): void {
     const runner = manager.queryRunner;
     // §7 (H47 Y3): every delete is tracked, so the request that caused it (and a CLI command before it exits) waits for it.
+    // H153: a delete that ends `ok: false` marks the request, so sign-out can show the failure.
+    const failed = (result: { ok: boolean }) => !result.ok;
     if (!runner || runner.isReleased || !runner.isTransactionActive) {
-      void trackPendingCacheDelete(this.invalidate(target, reason));
+      void trackPendingCacheDelete(this.invalidate(target, reason), failed);
       return;
     }
     const registered = this.afterCommitDeletes.defer(manager, async () => {
-      await trackPendingCacheDelete(this.invalidate(target, reason));
+      await trackPendingCacheDelete(this.invalidate(target, reason), failed);
     });
     if (!registered) {
+      markRequestCacheDeleteFailed();
       tripCacheDeleteBreaker('delete_not_scheduled');
       this.logger.warn(`user session cache delete could not be scheduled after commit (${target.kind}, after ${safeLabel(reason)}); ${STALE_WINDOW}`);
     }

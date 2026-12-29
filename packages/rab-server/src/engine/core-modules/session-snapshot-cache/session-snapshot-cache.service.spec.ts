@@ -3,6 +3,7 @@ import { Logger } from '@nestjs/common';
 import type { AuthSecuritySnapshot } from '../tenant/auth-context.interface';
 import { resetCacheDeleteBreakerForTests, tripCacheDeleteBreaker, cacheDeleteBreakerOpen } from './cache-delete-breaker';
 import { bumpSessionSnapshotGenerations } from './session-snapshot-generations';
+import { attachSessionCacheReconnectClear, resetSessionCacheGateForTests, type ReconnectClearClient } from './session-cache-reconnect-clear';
 import { FILL_MAX_AGE_MS, SessionSnapshotCacheService, type SessionSnapshotEntry } from './session-snapshot-cache.service';
 
 /**
@@ -365,4 +366,69 @@ describe('SessionSnapshotCacheService (recruit §7 PR B)', () => {
     expect(cacheDeleteBreakerOpen()).toBe(true);
     expect(await service.get(cookie)).toBeNull();
   });
+
+  describe('owner H153: after a lost Redis connection, no hit and no store until the reconnect clear finished', () => {
+    const events = new Map<string, Array<() => void>>();
+    const conn = {
+      status: 'ready',
+      on: (e: string, l: () => void) => events.set(e, [...(events.get(e) ?? []), l]),
+      removeListener: (e: string, l: () => void) => events.set(e, (events.get(e) ?? []).filter((x) => x !== l)),
+      scan: async () => ['0', []] as [string, string[]],
+      unlink: async () => 0,
+    } as unknown as ReconnectClearClient & { status: string };
+    const emit = (e: string) => (events.get(e) ?? []).forEach((l) => l());
+    let release: (() => void) | null = null;
+    beforeEach(() => {
+      events.clear();
+      conn.status = 'ready';
+      attachSessionCacheReconnectClear(conn, {
+        envName: 'test',
+        logger: { log: () => undefined, warn: () => undefined },
+        clear: () => new Promise((resolve) => (release = () => resolve({ scannedKeys: 0, deletedKeys: 0, skippedKeys: 0 }))),
+      });
+    });
+    afterEach(() => resetSessionCacheGateForTests());
+
+    it('gate closed: inactive, no read, no generations', async () => {
+      const { service, redis } = make();
+      await stored(service);
+      emit('close');
+      const get = jest.spyOn(redis, 'get');
+      expect(service.isActive()).toBe(false);
+      expect(await service.get(cookie)).toBeNull();
+      expect(await service.readGenerations(IDS)).toBeNull();
+      expect(get).not.toHaveBeenCalled();
+      emit('ready');
+      expect(service.isActive()).toBe(false); // still clearing
+      release!();
+      await new Promise((r) => setImmediate(r));
+      expect(service.isActive()).toBe(true);
+    });
+
+    it('a fill whose ticket was read before a lost connection stores nothing, even after the clear', async () => {
+      const { service, redis } = make();
+      const ticket = (await service.readGenerations(IDS))!;
+      emit('close');
+      emit('ready');
+      release!();
+      await new Promise((r) => setImmediate(r));
+      expect(service.isActive()).toBe(true);
+      expect(await service.fill(ticket, cookie, { applicationTarget: 'manager_web', security: SECURITY }, deadlines())).toBe('skipped');
+      expect(redis.strings.has(service.entryKey(cookie))).toBe(false);
+    });
+
+    it('a hit whose read straddles a lost connection is a miss', async () => {
+      const { service, redis } = make();
+      await stored(service);
+      const realMget = redis.mget.bind(redis);
+      jest.spyOn(redis, 'mget').mockImplementationOnce(async (...keys: string[]) => {
+        emit('close'); // lost between the entry read and the generation read
+        emit('ready');
+        release!();
+        return realMget(...keys);
+      });
+      expect(await service.get(cookie)).toBeNull();
+    });
+  });
 });
+

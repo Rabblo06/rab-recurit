@@ -1,6 +1,13 @@
 import { runWithRequestContext, type RequestContextValue } from '../../observability/request-context';
 import { cacheDeleteBreakerOpen, resetCacheDeleteBreakerForTests } from './cache-delete-breaker';
-import { awaitAllPendingCacheDeletes, awaitRequestCacheDeletes, pendingCacheDeleteCount, trackPendingCacheDelete } from './pending-cache-deletes';
+import {
+  awaitAllPendingCacheDeletes,
+  awaitRequestCacheDeletes,
+  markRequestCacheDeleteFailed,
+  pendingCacheDeleteCount,
+  requestCacheDeletesOutcome,
+  trackPendingCacheDelete,
+} from './pending-cache-deletes';
 
 function context(): RequestContextValue {
   return { requestId: 'r', method: 'POST', routeTemplate: '/t', startedAt: 0, metrics: { sqlCount: 0, transactionCount: 0, stages: {} } };
@@ -81,5 +88,57 @@ describe('pending session-cache deletes (§7, H47 Y3: the revoking request waits
     expect(cacheDeleteBreakerOpen()).toBe(true);
     stuck.resolve();
     await awaitAllPendingCacheDeletes(100);
+  });
+
+  describe('owner H153: how this request\'s deletes ended (sign-out shows a failure)', () => {
+    it("'ok' when every delete of this request completed; another request's failure is not this one's", async () => {
+      const other = runWithRequestContext(context(), async () => {
+        void trackPendingCacheDelete(Promise.reject(new Error('down'))).catch(() => undefined);
+        return requestCacheDeletesOutcome(1_000);
+      });
+      const own = runWithRequestContext(context(), async () => {
+        void trackPendingCacheDelete(Promise.resolve({ ok: true }), (r) => !r.ok);
+        return requestCacheDeletesOutcome(1_000);
+      });
+      await expect(other).resolves.toBe('failed');
+      await expect(own).resolves.toBe('ok');
+    });
+
+    it("'failed' for a rejected delete, a delete that answered ok: false, or one that could not be scheduled", async () => {
+      const rejected = runWithRequestContext(context(), async () => {
+        void trackPendingCacheDelete(Promise.reject(new Error('down'))).catch(() => undefined);
+        return requestCacheDeletesOutcome(1_000);
+      });
+      const notOk = runWithRequestContext(context(), async () => {
+        void trackPendingCacheDelete(Promise.resolve({ ok: false }), (r) => !r.ok);
+        return requestCacheDeletesOutcome(1_000);
+      });
+      const unscheduled = runWithRequestContext(context(), async () => {
+        markRequestCacheDeleteFailed();
+        return requestCacheDeletesOutcome(1_000);
+      });
+      await expect(rejected).resolves.toBe('failed');
+      await expect(notOk).resolves.toBe('failed');
+      await expect(unscheduled).resolves.toBe('failed');
+    });
+
+    it("'timeout' when a delete is still pending at the end of the budget (and the breaker opens)", async () => {
+      const d = deferred();
+      const result = await runWithRequestContext(context(), async () => {
+        void trackPendingCacheDelete(d.promise);
+        return requestCacheDeletesOutcome(20);
+      });
+      expect(result).toBe('timeout');
+      expect(cacheDeleteBreakerOpen()).toBe(true);
+      d.resolve();
+      await awaitAllPendingCacheDeletes(100);
+    });
+
+    it("outside a request (a CLI command) nothing is marked and the answer is 'ok'", async () => {
+      markRequestCacheDeleteFailed();
+      void trackPendingCacheDelete(Promise.reject(new Error('down'))).catch(() => undefined);
+      await awaitAllPendingCacheDeletes(100);
+      await expect(requestCacheDeletesOutcome(1)).resolves.toBe('ok');
+    });
   });
 });

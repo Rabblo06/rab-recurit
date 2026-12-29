@@ -17,6 +17,7 @@ import type { UserSessionCacheTarget } from '../auth/services/user-session-cache
 import type { AuthSecuritySnapshot } from '../tenant/auth-context.interface';
 import { TenantContextService } from '../tenant/tenant-context.service';
 import { cacheDeleteBreakerOpen, tripCacheDeleteBreaker } from './cache-delete-breaker';
+import { sessionCacheEpoch, sessionCacheGateOpen } from './session-cache-reconnect-clear';
 import { registerSessionSnapshotGenerationBumper, unregisterSessionSnapshotGenerationBumper } from './session-snapshot-generations';
 
 /**
@@ -99,6 +100,8 @@ export interface FillTicket {
   organisationId: string;
   generations: [string, string, string];
   readAtMs: number;
+  /** H153: the reconnect gate's epoch when the generations were read; a fill after a lost connection stores nothing. */
+  epoch: number;
 }
 
 export type FillOutcome = 'stored' | 'fenced' | 'skipped' | 'uncertain';
@@ -202,7 +205,7 @@ export class SessionSnapshotCacheService implements OnModuleInit, OnModuleDestro
 
   /** Enabled and the delete breaker closed: only then is anything read or stored. */
   isActive(now: number = Date.now()): boolean {
-    return this.isEnabled() && !cacheDeleteBreakerOpen(now);
+    return this.isEnabled() && !cacheDeleteBreakerOpen(now) && sessionCacheGateOpen();
   }
 
   private keyName(kind: KeyKind, value: string): string {
@@ -275,6 +278,7 @@ export class SessionSnapshotCacheService implements OnModuleInit, OnModuleDestro
     expect?: { sessionId: string; userId: string; organisationId: string; applicationTarget: string | undefined },
   ): Promise<SessionSnapshotHit | null> {
     if (!this.isActive()) return null;
+    const startEpoch = sessionCacheEpoch();
     const keyName = this.entryKey(credential);
     let raw: string | null;
     try {
@@ -311,8 +315,8 @@ export class SessionSnapshotCacheService implements OnModuleInit, OnModuleDestro
       return null;
     }
     if (!Array.isArray(current) || current.length !== 3 || current.some((g, i) => (g ?? '') !== entry.gens[i])) return null;
-    // Between the read and here a delete may have failed: re-check the breaker before serving.
-    if (cacheDeleteBreakerOpen(now)) return null;
+    // Between the read and here a delete may have failed, or the connection may have been lost (H153): re-check before serving.
+    if (cacheDeleteBreakerOpen(now) || !sessionCacheGateOpen() || sessionCacheEpoch() !== startEpoch) return null;
     return {
       sessionId: entry.sessionId,
       userId: entry.userId,
@@ -346,6 +350,7 @@ export class SessionSnapshotCacheService implements OnModuleInit, OnModuleDestro
         organisationId: ids.organisationId,
         generations: [values[0] ?? '', values[1] ?? '', values[2] ?? ''],
         readAtMs: Date.now(),
+        epoch: sessionCacheEpoch(),
       };
     } catch (error) {
       this.warnThrottled('MGET failed', error);
@@ -378,6 +383,8 @@ export class SessionSnapshotCacheService implements OnModuleInit, OnModuleDestro
     const { security } = data;
     if (security.userId !== ticket.userId || security.organisationId !== ticket.organisationId) return 'skipped';
     if (Date.now() - ticket.readAtMs > FILL_MAX_AGE_MS) return 'skipped';
+    // H153: the connection was lost (and the namespace cleared, or about to be) since this fill read its generations.
+    if (ticket.epoch !== sessionCacheEpoch()) return 'skipped';
     const ttl = this.ttlSeconds(deadlines);
     if (ttl === null) return 'skipped';
     const entry: SessionSnapshotEntry = {

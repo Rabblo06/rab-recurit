@@ -1,0 +1,190 @@
+import { EventEmitter } from 'node:events';
+
+import {
+  attachSessionCacheReconnectClear,
+  isSessionGenerationKey,
+  resetSessionCacheGateForTests,
+  sessionCacheEpoch,
+  sessionCacheGateOpen,
+  sessionCacheGateState,
+  type ReconnectClearClient,
+} from './session-cache-reconnect-clear';
+
+/**
+ * Owner H153 (28 Dec 09:00): "when Redis reconnects, clear only the session-cache keys … before using the cache again. Read
+ * from Postgres until that finishes." Unit level: a fake client that emits the ioredis connection events. The real scoped
+ * SCAN + UNLINK on the restricted Redis user is session-cache-reconnect-clear.integration.spec.ts.
+ */
+class FakeClient extends EventEmitter implements ReconnectClearClient {
+  status = 'ready';
+  scan = jest.fn(async () => ['0', []] as [string, string[]]);
+  unlink = jest.fn(async () => 0);
+  lose(): void {
+    this.status = 'reconnecting';
+    this.emit('close');
+    this.emit('reconnecting');
+  }
+  back(): void {
+    this.status = 'ready';
+    this.emit('ready');
+  }
+}
+
+function deferred<T>(): { promise: Promise<T>; resolve: (v: T) => void; reject: (e: Error) => void } {
+  let resolve!: (v: T) => void;
+  let reject!: (e: Error) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+const flush = () => new Promise((r) => setImmediate(r));
+const RESULT = { scannedKeys: 3, deletedKeys: 2, skippedKeys: 1 };
+
+describe('session-cache reconnect clear (owner H153)', () => {
+  const logger = { log: jest.fn(), warn: jest.fn() };
+  afterEach(() => {
+    resetSessionCacheGateForTests();
+    jest.useRealTimers();
+    logger.log.mockReset();
+    logger.warn.mockReset();
+  });
+
+  it('not attached (both session caches off): always open, no Redis command', () => {
+    expect(sessionCacheGateOpen()).toBe(true);
+    expect(sessionCacheGateState().attached).toBe(false);
+  });
+
+  it('first connection: open with no clear; a lost connection closes it and changes the epoch', async () => {
+    const client = new FakeClient();
+    const clear = jest.fn(async () => RESULT);
+    attachSessionCacheReconnectClear(client, { envName: 'test', logger, clear });
+    expect(sessionCacheGateOpen()).toBe(true);
+    client.emit('ready'); // a 'ready' while open (the first connection) runs no clear
+    await flush();
+    expect(clear).not.toHaveBeenCalled();
+    const before = sessionCacheEpoch();
+    client.lose();
+    expect(sessionCacheGateOpen()).toBe(false);
+    expect(sessionCacheEpoch()).not.toBe(before);
+  });
+
+  it('reconnect: stays closed while the clear runs (requests read PostgreSQL), opens only once it finished', async () => {
+    const client = new FakeClient();
+    const pending = deferred<typeof RESULT>();
+    const clear = jest.fn(() => pending.promise);
+    attachSessionCacheReconnectClear(client, { envName: 'test', logger, clear });
+    client.lose();
+    client.back();
+    expect(clear).toHaveBeenCalledTimes(1);
+    expect(sessionCacheGateState().state).toBe('clearing');
+    expect(sessionCacheGateOpen()).toBe(false);
+    pending.resolve(RESULT);
+    await flush();
+    expect(sessionCacheGateOpen()).toBe(true);
+    expect(sessionCacheGateState().lastClear).toMatchObject({ ok: true, deletedKeys: 2 });
+    expect(logger.log.mock.calls[0]![0]).toContain('2 key(s) removed of 3 scanned, 1 left alone');
+  });
+
+  it('a failed clear keeps the cache off (fail closed), logs no Redis message, and is retried while connected', async () => {
+    jest.useFakeTimers();
+    const client = new FakeClient();
+    const clear = jest
+      .fn<Promise<typeof RESULT>, [ReconnectClearClient]>()
+      .mockRejectedValueOnce(new Error('NOPERM crewflow:test:usersession:v1:tok:secret'))
+      .mockResolvedValueOnce(RESULT);
+    attachSessionCacheReconnectClear(client, { envName: 'test', logger, clear, retryMs: 1_000 });
+    client.lose();
+    client.back();
+    await jest.advanceTimersByTimeAsync(0);
+    expect(sessionCacheGateOpen()).toBe(false);
+    expect(sessionCacheGateState().lastClear).toMatchObject({ ok: false });
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+    expect(logger.warn.mock.calls[0]![0]).toContain('reconnect_clear_failed');
+    expect(logger.warn.mock.calls[0]![0]).not.toContain('usersession');
+    expect(logger.warn.mock.calls[0]![0]).not.toContain('NOPERM');
+    await jest.advanceTimersByTimeAsync(1_000);
+    expect(clear).toHaveBeenCalledTimes(2);
+    expect(sessionCacheGateOpen()).toBe(true);
+  });
+
+  it('no retry while disconnected; the next ready starts a fresh clear', async () => {
+    jest.useFakeTimers();
+    const client = new FakeClient();
+    const clear = jest.fn<Promise<typeof RESULT>, [ReconnectClearClient]>().mockRejectedValueOnce(new Error('x')).mockResolvedValue(RESULT);
+    attachSessionCacheReconnectClear(client, { envName: 'test', logger, clear, retryMs: 1_000 });
+    client.lose();
+    client.back();
+    await jest.advanceTimersByTimeAsync(0);
+    client.lose();
+    await jest.advanceTimersByTimeAsync(5_000);
+    expect(clear).toHaveBeenCalledTimes(1);
+    client.back();
+    await jest.advanceTimersByTimeAsync(0);
+    expect(clear).toHaveBeenCalledTimes(2);
+    expect(sessionCacheGateOpen()).toBe(true);
+  });
+
+  it('a clear overtaken by a newer disconnect never opens the gate', async () => {
+    const client = new FakeClient();
+    const first = deferred<typeof RESULT>();
+    const clear = jest.fn<Promise<typeof RESULT>, [ReconnectClearClient]>().mockReturnValueOnce(first.promise);
+    attachSessionCacheReconnectClear(client, { envName: 'test', logger, clear });
+    client.lose();
+    client.back();
+    client.lose(); // lost again while the first clear is still running
+    first.resolve(RESULT);
+    await flush();
+    expect(sessionCacheGateOpen()).toBe(false);
+    expect(logger.log).not.toHaveBeenCalled();
+  });
+
+  it('attached while the connection is already lost (a start while Redis is down): closed until a clear', async () => {
+    const client = new FakeClient();
+    client.status = 'reconnecting';
+    const clear = jest.fn(async () => RESULT);
+    attachSessionCacheReconnectClear(client, { envName: 'test', logger, clear });
+    expect(sessionCacheGateOpen()).toBe(false);
+    client.back();
+    await flush();
+    expect(clear).toHaveBeenCalledTimes(1);
+    expect(sessionCacheGateOpen()).toBe(true);
+  });
+
+  it('detach removes every listener and reopens (nothing attached = today\'s behaviour)', async () => {
+    const client = new FakeClient();
+    const detach = attachSessionCacheReconnectClear(client, { envName: 'test', logger, clear: async () => RESULT });
+    client.lose();
+    expect(sessionCacheGateOpen()).toBe(false);
+    detach();
+    expect(sessionCacheGateOpen()).toBe(true);
+    for (const event of ['close', 'reconnecting', 'end', 'ready']) expect(client.listenerCount(event)).toBe(0);
+  });
+
+  it('the default clear is the scoped usersession SCAN (never FLUSHDB/FLUSHALL, never a wider pattern) and keeps the generation counters', async () => {
+    const client = new FakeClient();
+    client.scan.mockResolvedValueOnce([
+      '0',
+      [
+        'crewflow:test:usersession:v1:tok:aaa',
+        'crewflow:test:usersession:v2:tok:bbb',
+        'crewflow:test:usersession:v2:bsid:ccc',
+        'crewflow:test:usersession:v2:sgen:ddd',
+        'crewflow:test:usersession:v2:ugen:eee',
+        'crewflow:test:usersession:v2:ogen:fff',
+      ],
+    ]);
+    client.unlink.mockResolvedValueOnce(3);
+    attachSessionCacheReconnectClear(client, { envName: 'test', logger, bullmqPrefix: 'bull' });
+    client.lose();
+    client.back();
+    await flush();
+    expect(client.scan).toHaveBeenCalledWith('0', 'MATCH', 'crewflow:test:usersession:*', 'COUNT', 500);
+    expect(client.unlink).toHaveBeenCalledWith('crewflow:test:usersession:v1:tok:aaa', 'crewflow:test:usersession:v2:tok:bbb', 'crewflow:test:usersession:v2:bsid:ccc');
+    expect(sessionCacheGateOpen()).toBe(true);
+    expect(isSessionGenerationKey('crewflow:test:usersession:v2:tok:x')).toBe(false);
+    expect(isSessionGenerationKey('crewflow:test:usersession:v2:ugen:x')).toBe(true);
+  });
+});

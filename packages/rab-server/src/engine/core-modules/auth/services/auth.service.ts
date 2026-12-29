@@ -34,6 +34,7 @@ import type { WorkspaceHostContext } from '../../workspace-host/workspace-host.t
 import { capabilityForSecondFactor, clientCannotFinishSecondFactor, clientUpdateRequiredBody } from '../constants/client-capabilities';
 import { deactivatePushDeviceForUser } from '../../push/push-device-deactivation';
 import { shipPreAuthLoginFailure } from '../../audit-events/audit-event-shipping';
+import { assertSignOutCacheCleared, SIGN_OUT_CACHE_NOT_CLEARED } from './sign-out-cache-check';
 
 export interface RequestMeta {
   ip?: string;
@@ -892,6 +893,15 @@ export class AuthService {
     });
     if (outcome === 'mismatch') {
       throw new UnauthorizedException('Invalid refresh token');
+    }
+    // Owner H153: the revoke above has committed; its session-cache delete ran after that commit. A delete that failed (or
+    // did not finish in time) is shown to the caller as a 503 SIGN_OUT_CACHE_NOT_CLEARED, never hidden. Layer 2 (here, not
+    // the controller), so every caller of logout sees it.
+    try {
+      await assertSignOutCacheCleared(this.env.get('USER_SESSION_CACHE_ENABLED') === true);
+    } catch (error) {
+      this.logger.error(`sign-out: session revoked in PostgreSQL but its session-cache delete failed (${SIGN_OUT_CACHE_NOT_CLEARED})`);
+      throw error;
     }
   }
 
