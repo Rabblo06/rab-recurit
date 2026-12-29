@@ -877,6 +877,8 @@ describeIfDb('H103: change your own email, like Twenty (integration)', () => {
   });
 
   // #557 delta review I2: turning two-factor off is refused (403) while the REAL switch is on; the refusal cancels nothing.
+  // (This is the refusal from the read BEFORE the transaction, so the cancel never runs. The in-transaction refusal rolling
+  // the cancel back is proven in mfa-management-disable.spec.ts: #557 delta review I4.)
   it('ABUSE (owner H148 (a) + R.1, real switch): two-factor off refused while "Require two-factor" is on → 403, the open change is NOT cancelled; it still confirms', async () => {
     const { organisation, managers } = await seededOrg('own31');
     const me = managers[0]!;
