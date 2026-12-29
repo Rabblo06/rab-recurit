@@ -16828,3 +16828,52 @@ is unchanged; an organisation holding a reserved slug re-saves it (200), cannot 
 move to a free one. Unit `organisation-onboarding-slug.spec.ts`: exactly 50 queries then the 409; the 50th candidate;
 the `org-` prefix (including the bare stems `API`/`WWW`/`Crewflow` on the first query); the exact-label `-2`; the
 `organisation` fallback.
+
+## 2026-12-28 — BUG-039: the host-label availability functions compare citext with citext (Low, latent; core migration HostLabelCitextCompare1786724560000, after #550; SQL as SQL-REVIEW §132, owner approved 2026-12-27 22:40 exactly as written; separate security review by agent 3 2026-12-28: PASS-WITH-LOWS, L-1 addressed; branch fix/bug-039-citext)
+
+### Before
+`core.organisation_slug_taken` and `core.workspace_subdomain_taken` are SECURITY DEFINER with `search_path = pg_catalog,
+core, pg_temp`. citext lives in `public`, which is not on that path, so their bare `slug = p_slug` / `subdomain =
+p_subdomain` resolved through citext's implicit cast to a case-sensitive `text = text`: a stored `Acme` read as free for a
+probe `acme`, and the compare could not use the citext unique index (a sequential scan). Latent: writes are lower-cased
+today and `core.host_label_claim` still refuses a cross-case duplicate at insert.
+
+### Actor → action → consequence closed
+- Anyone whose request reaches an availability check (onboarding, the platform-admin domain route, the workspace
+  subdomain check) with a label that differs only in case from a stored legacy mixed-case slug or subdomain → was told the
+  label is free, and the write then failed later (citext unique index, claim registry or guard trigger): a wrong answer,
+  not a takeover → now the label reads as taken, as the citext column intends.
+- No denial-of-service lever: the organisation compare is index-backed again instead of a sequential scan per probe.
+
+### Mechanism
+- New migration, no existing one edited, transactional, two CREATE OR REPLACE FUNCTION statements; the only change is
+  `=` → `OPERATOR(public.=)` on the two citext compares, plus one comment line each. No data touched, no slug renamed.
+- Authority check first (rab_secure_owner). Order guard: the live `organisation_slug_taken` body must be #550's
+  (`core.host_label_is_reserved(v)`), so BUG-016's reserved-label check can never be dropped by a wrong order. Each
+  function's owner / DEFINER / search_path / ACL signature is read before and after its CREATE OR REPLACE; any difference
+  (for example a drifted search_path or SECURITY INVOKER that the definition would silently reset) refuses and rolls back.
+  No ALTER OWNER, GRANT or REVOKE; PUBLIC stays revoked. down() restores §132 3a / 3b byte for byte with the same checks.
+- The semantic golden changes in exactly two lines per major (the two body hashes; pg16 regenerated from a migrations-only
+  database, the same two lines on pg17/pg18).
+
+### Residual risks (flagged, not decided here)
+- **R1:** `core.auth_find_organisation_by_slug` (OrganisationAuthProviders1786680100000) has the same bare `slug = p_slug`
+  under a search_path without `public`. Effect: `GET /rest/v1/auth/config?org=<Mixed-Case>` answers the system providers
+  instead of the organisation's. Display only (sign-in enforcement reads the organisation by id,
+  `assertProviderEnabledOrThrow`), so not fixed here; a fix is new SQL for the owner. The catalogue test lists it as the
+  one known exception and fails on any new one.
+
+### Tests
+`host-label-citext-compare.integration.spec.ts` (§132 section 6): the deployed bodies carry `OPERATOR(public.=)` and keep
+the BUG-016 check and the signature; a stored `B039-Mixed-…` slug is taken for its lower/upper-case forms and not for its own
+id, the same as crewflow_app, and was free before (down()); a workspace subdomain differing only in case, probed with a label
+`host_label_status` calls INVALID (fixture with the guard bypassed inside a rolled-back transaction), is taken, not with its
+own id, and was free before; EXPLAIN under the function's search_path shows an Index Cond on the slug unique index for the
+fixed compare and none for the bare one; no other live core function has a bare citext compare outside the known one;
+refusals as crewflow_app (42501), before #550 (order guard, up and down) and on signature drift (up and down); down()/up() round-trips
+md5(prosrc) and the signature, and re-running up() is a no-op. `__tests__/static/host-label-citext-compare.spec.ts`: no new
+bare compare in the host-label SQL modules (counted allow-list of the superseded frozen bodies), up() differs from down()
+only in the operator and the comment line, the frozen module interpolates nothing, and the migration's statement order and
+refusals with a fake runner (missing function, owner/ACL change on either function, in up and in down). Unchanged and passing:
+host-label-namespace, host-label-registry-contract, organisation-slug-reserved, settings-abuse-cases,
+manager-workspace-abuse-cases.

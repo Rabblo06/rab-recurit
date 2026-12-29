@@ -3,6 +3,7 @@ import { Client } from 'pg';
 
 import { integrationTestDatabase, integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 import { OrganisationSlugReserved1786724530000 } from '../../database/typeorm/core/migrations/1786724530000-OrganisationSlugReserved';
+import { HostLabelCitextCompare1786724560000 } from '../../database/typeorm/core/migrations/1786724560000-HostLabelCitextCompare';
 import { ORGANISATION_SLUG_TAKEN_SIGNATURE_SQL } from '../../database/typeorm/core/organisation-slug-reserved-sql';
 import { OrganisationOnboardingService } from '../../modules/manager/services/organisation-onboarding.service';
 import { SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
@@ -127,11 +128,13 @@ describeIfDb('BUG-016: organisation_slug_taken refuses reserved host labels', ()
     expect(await taken(app, 'api', NIL)).toBe(true);
   });
 
-  it('re-running up() on the deployed state is a no-op (same body, same signature)', async () => {
+  it('re-running up() on the state it deployed is a no-op (same body, same signature)', async () => {
     const body = async () => (await admin.query(`SELECT md5(prosrc) AS h FROM pg_proc WHERE oid = to_regprocedure('core.organisation_slug_taken(citext,uuid)')`)).rows[0].h as string;
-    const [sig, hash] = [await signature(), await body()];
     await admin.query('BEGIN');
     try {
+      // BUG-039 (HostLabelCitextCompare1786724560000) replaces this body after it; step back to the state this migration left.
+      await new HostLabelCitextCompare1786724560000().down(runner(admin) as never);
+      const [sig, hash] = [await signature(), await body()];
       await new OrganisationSlugReserved1786724530000().up(runner(admin) as never);
       expect(await signature()).toBe(sig);
       expect(await body()).toBe(hash);
