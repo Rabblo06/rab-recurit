@@ -17041,6 +17041,26 @@ move to a free one. Unit `organisation-onboarding-slug.spec.ts`: exactly 50 quer
 the `org-` prefix (including the bare stems `API`/`WWW`/`Crewflow` on the first query); the exact-label `-2`; the
 `organisation` fallback.
 
+## 2026-12-28 — Recruit §8 S8-1: extension objects named with their schema in four CLI lookups, plus a new ci-security rule `unqualified-extension` (owner H109 yes, 27 Dec 22:40; SQL-REVIEW §122 S8-1 as written; the rule counts as a GATE change, owner ruling)
+
+- **Surface:** `cache-flush`, `outbox-replay` and `shift-complete-settled` (`$1::citext` → `$1::public.citext`); `grant-platform-admin` (candidate lookup `u.email OPERATOR(public.=) $1::public.citext`, and `o.slug` likewise); `tools/check-workspace-table-qualified.cjs` rule `unqualified-extension`.
+- **Actor → action → consequence considered:**
+  - *An operator runs a CLI command after §8 pins the runtime search_path to `pg_catalog, pg_temp` (option P):* without the change, the cast fails with 42704 and the command's `.catch(() => [])` turns it into a silent "actor not found". The bare `=` on citext would silently become a case-sensitive `text = text`, so `grant-platform-admin --email Owner@…` would miss `owner@…`. With the change, the behaviour is identical today and under P.
+  - *`grant-platform-admin` matching the wrong account:* the match is still the citext equality the column has today, case-insensitive and exact. No pattern matching, no new candidate. The `--org` slug narrows it as before.
+  - *A future change writes an extension type or function without a schema:* the new rule fails ci-security when runtime SQL text (any case, QueryBuilder `where`/`andWhere`/`orWhere`/`having`/`select`/`orderBy`/`groupBy` fragments included) holds one of these without a schema, in every scanned runtime file, binders included:
+    - `::citext` or `AS citext`;
+    - an unaccent or pg_trgm function call;
+    - any pgcrypto function: digest, hmac, crypt, gen_salt, gen_random_bytes, encrypt/decrypt (and `_iv`), every `pgp_*`, armor/dearmor;
+    - a bare comparison (`=`, `<>`, `!=`, `LIKE`, `ILIKE`, `NOT [I]LIKE`) next to an explicit `public.citext` cast. Under P that is the silent case: a case-sensitive text comparison. The qualified form is `OPERATOR(public.=)`.
+    - The baseline is empty, and the tree has 0 sites.
+    - **Limits (review L-1):** the rule is lexical and uses a name list. It does not know column types, so it misses a citext comparison with no cast in the text (two citext columns, `= ANY(...)`, `IN (...)`) and pg_trgm's operators (`%`, `<->`, `<%`, `%>`). Under P an unresolvable operator or type fails loudly (42883 / 42704) in the ci-server integration suites. citext `=`/`LIKE` without a cast is the residual silent case. `--` inside a string literal or a quoted identifier is no longer treated as a comment.
+- **CI / gate note (owner H109, review M-1):** the owner ruled that the new rule counts as a gate, so the `workspace-table-qualified` job is now in `ci-security-gate`'s `needs` (`.github/workflows/ci-security.yaml`). Before this change the job ran, but its result did not reach the required **ci-security gate** check. Now a failed, cancelled or skipped run fails that required check.
+  - This also makes the existing C2 table ratchet in the same job required (stricter only; reported to the owner).
+  - `tools/check-workspace-table-qualified.test.cjs` pins it. It checks that the job is in the gate's `needs`, that the gate is `if: always()` and that the job has no `if`/`needs` of its own. It also runs the gate's own Python script with this job `failure`, `skipped` and `cancelled` (exit 1) and `success` (exit 0).
+  - Because this changes what a required gate enforces, it gets its own separate review before this PR goes ready.
+- **SQL:** the 4 statements of SQL-REVIEW §122 S8-1, verbatim. No migration, function, policy, grant or role.
+- **Tests:** `cli-owner-login-force-rls.integration.spec.ts` (an upper-cased `--email` and `--org` still match); `tools/check-workspace-table-qualified.test.cjs` (20/20: the new rule's positive and negative cases, the L-1 forms, and the M-1 required-gate test).
+
 ## 2026-12-27 — No one changes another person's email; new backup codes need a fresh code; step-up password limit (admin sign-in PR 6, owner H103 + R.2; branch tw-be/pr6-step-up-scope; no SQL)
 
 - **What changed.** (1) Owner H103 (27 Dec 04:15 and 04:30, like Twenty; replaces H93/H99): changing someone else's
@@ -17401,6 +17421,79 @@ Reversal:   drop the `known` check in admit() so the account bucket is always ch
     - never during the page's own sign-in.
   - `MfaChallengeStep.spec.tsx`, `LoginHandoffLanding.spec.tsx` and `OAuthCallbackComplete.spec.tsx` pin the `ownSignIn` mark on the verify, enrolment confirm and exchange calls.
   - The e2e "multi-tab race 4" is unchanged.
+
+## 2026-12-27 — Break-glass two-factor reset of ONE platform admin, server shell only (owner decision H119, option a, like Twenty's server commands)
+
+- **Surface.** New CLI command `mfa:break-glass-reset --email <admin> [--org <slug>] --operator "<name>" --change-ref <ref>
+  [--execute]` (`command/mfa-break-glass-reset.command.ts`). It exists for the case where the only platform admin lost the
+  authenticator AND every recovery code. The owner has agreed to remove the in-app admin reset (#569, merging after
+  #511/#512); this command does not depend on which of the two merges first, and is the path for a locked-out platform
+  admin either way (the in-app reset already refuses a platform-admin target). No new SQL: it
+  reuses the services the app uses (`core.mfa_disable` through MfaFactorService, RefreshTokenService.revokeAllForUser,
+  SecurityVersionService.bumpUser, AdminInspectService.endAllForAdminTx, AuditService, the MFA notice outbox) and the CLI's
+  existing pre-auth email lookup (moved unchanged from grant-platform-admin into `command/cli-user-lookup.ts`). Since #546
+  (S8-1) that lookup is S8-1 statement 4 byte for byte (citext, `OPERATOR(public.=)`, SQL-REVIEW §122), here at the shared
+  call site (owner §160, 29 Dec); an upper-case `--email`/`--org` matches for both commands.
+- **Actor → action → consequence (what it prevents).**
+  - Someone over the network (a stolen session, a stolen admin password, an XSS) tries to strip a platform admin's second
+    factor → impossible: no HTTP or GraphQL route reaches the command. Static proof `mfa-break-glass-reset-cli-only.spec.ts`:
+    only the CLI module graph references it, nothing outside `src/command` imports the CommandModule, no controller or
+    resolver references it, and AppModule never loads it.
+  - An operator with shell access tries to strip the factor of an ordinary user, or of several users → refused: exactly
+    one live user must match the email (more than one → `--org`), and it must be an ACTIVE platform admin; anyone else is
+    refused with nothing changed (audited with `--execute`: `user.mfa_reset_refused`, `refusal: not_platform_admin`).
+  - An operator probes or retries quietly (#580 review L1): every `--execute` refusal is recorded off the database host.
+    A refusal found in the target transaction (not a platform admin, two-factor off, not visible) is an audit row
+    (`user.mfa_reset_refused`, shipped by the catalogue). A refusal with no row possible — a malformed `--email` /
+    `--org`, no match, several organisations (no organisation to write a row in yet), and the race refusal (its
+    transaction rolled back) — goes to the external audit sink ONLY, as `mfa.break_glass_refused` (`process
+    cli:mfa:break-glass-reset`, the refusal code, the match count, the address MASKED with maskEmailForAudit as for
+    pre-auth login failures, never raw, the run id, change ref and operator label; the race event also names the target
+    ids). A sink that is missing or fails is reported on the console and the refusal stands. **Not recorded (accepted):**
+    a dry run, including its refusals and a "would reset", writes nothing anywhere but the console, by definition; so a
+    shell holder can learn from a dry run whether an address is an active platform admin with two-factor on. That holder
+    already has the owner login, which can read `core.platform_admin` directly.
+  - A future route, resolver or AI action reproduces the reset with the same building blocks (#580 review L2) → blocked
+    by structure: MfaFactorService and MfaSecurityNoticeService are NOT exported from AuthModule (no other module can
+    inject them); the command looks the app's instances up through `ModuleRef.get(…, { strict: false })`, and the static
+    spec allows that lookup, and any reference to the two services, only in engine/core-modules/auth and this command;
+    `mfa_disable` (qualified, unqualified or quoted) appears only in AuthModule, user deletion, its own SQL and this
+    command's docs; no file anywhere re-exports, renames or aliases the two services (star / named re-export, renamed
+    import, value alias, provider alias; each pattern has a negative control); no file under `modules/` imports the MFA
+    services; the `reset_by_server` notice is sent only by this command. A sink that throws, refuses or cannot be built
+    never replaces the refusal (unit test, #580 delta N2).
+  - The command run inside the API or Worker process, under another database login, or without saying who and why →
+    refused before any statement: it is an ops command (`OPS_COMMANDS`): CLI process only, owner login `crewflow_owner`
+    only (checked from the URL and again on the database), operator label `--operator` + `--change-ref` required.
+  - A reset that leaves a stolen session alive → no: in ONE transaction, the factor, replay step and every recovery code
+    are cleared, every session and refresh token is revoked (`mfa_reset_break_glass`), the security version moves (cached
+    lookups dropped after commit) and open Admin Inspect sessions end.
+  - An unnoticed reset → no: one `user.mfa_reset_by_admin` audit row (actor NULL, `actor: server_cli`, the operator label
+    and the verified database login), in the security catalogue (mfa, critical), so it is shipped to the external audit
+    sink after commit; and a notice email to the account ("reset from the Crewflow server").
+- **Never prints or stores a secret.** Console output: ids, organisation slug, mode, counts, run id. No code, secret,
+  token, password, connection string or the email address itself.
+- **Dry run by default.** Without `--execute` nothing is written, and the target transaction is READ ONLY
+  (`transaction_read_only`, #580 review I3), so a write added there by mistake fails closed instead of committing.
+- **Assumption flagged:** the audit row reuses the existing action `user.mfa_reset_by_admin` (distinguished by `via:
+  server_cli` and no actor) so it shows in the Admin panel Audit tab without changing that tab's SQL allow-list. A separate
+  action name would need SQL; it can be split later if the owner prefers.
+- **Deploy guide.** OWNER-LOGIN-DEPLOYMENT.md section 7: the command, its dry run, and "keep at least two platform
+  admins with two-factor on" so this stays a last resort.
+- **Abuse cases.** Unit `mfa-break-glass-reset.spec.ts`: execute order and the after-commit notice; dry run writes
+  nothing; not-an-admin / two-factor off / not visible refused with nothing changed (refusal audited on --execute); a
+  factor gone between read and write rolls back; zero or several matches refused before any transaction; email and org
+  validation; no secret in the output or the email; the dry run is read-only; each sink-only refusal (malformed email /
+  org, no match, several organisations, the race) ships one event with the masked address and never the raw one, while
+  in-transaction refusals are audit rows and dry runs ship nothing. Static `mfa-break-glass-reset-cli-only.spec.ts`: the
+  L2 allow-lists above. Integration `mfa-break-glass-reset.integration.spec.ts` (CI): refused
+  without the label, under another login, inside the API process; plain manager refused and audited; admin without
+  two-factor refused; dry run writes nothing; --execute clears the factor and codes, ends every session (old token 401),
+  moves the security version, one audit row with no actor and the label, one notice email; password sign-in works again;
+  a second run is refused.
+- **Residual.** The operator label is a claim, not a verified identity (as for every ops command); who ran it is
+  established by the platform's own controls (protected environments, approvals). Anyone with the owner login and a shell
+  can run it; that access already allows far more.
 
 ## 2026-12-26 — §6d A12: the production audit sink defaults to stdout when unset (owner answer A12 / Q37 D (a); branch feat/s5-env-a12-audit-sink-default; no SQL)
 

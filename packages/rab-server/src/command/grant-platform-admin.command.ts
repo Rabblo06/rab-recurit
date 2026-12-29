@@ -5,6 +5,7 @@ import { revokeSessionsForPrivilegedGrant } from '../engine/core-modules/platfor
 
 import { AuditAction, AuditService } from '../engine/core-modules/audit/audit.service';
 import { TenantContextService } from '../engine/core-modules/tenant/tenant-context.service';
+import { findCliUsersByEmail } from './cli-user-lookup';
 import { inSecureOwnerTransaction, withSecureOwner } from './ops/secure-owner-acting';
 
 interface GrantPlatformAdminOptions {
@@ -69,24 +70,8 @@ export class GrantPlatformAdminCommand extends CommandRunner {
       process.exit(1);
     }
 
-    const params: unknown[] = [email];
-    let orgFilter = '';
-    if (options.org) {
-      params.push(options.org);
-      orgFilter = `AND o.slug = $${params.length}`;
-    }
-
     // Pre-auth lookup: no tenant context can exist yet, so it reads as the table owner, READ ONLY (O-2).
-    const candidates = await inSecureOwnerTransaction(this.dataSource, { readOnly: true }, (manager) =>
-      manager.query<Array<{ id: string; organisation_id: string; org_slug: string; email: string }>>(
-        // sql-injection-reviewed: dynamic WHERE assembled only from literal fragments and $n / :named placeholders (values pushed to params); identifiers come from allow-lists. Reviewed 2026-11-04.
-        `SELECT u.id, u.organisation_id, o.slug AS org_slug, u.email
-           FROM core."user" u
-           JOIN core.organisation o ON o.id = u.organisation_id
-          WHERE u.email = $1 AND u.deleted_at IS NULL ${orgFilter}`,
-        params,
-      ),
-    );
+    const candidates = await findCliUsersByEmail(this.dataSource, email, options.org);
 
     if (candidates.length === 0) {
       console.error(`No active user found with email "${email}"${options.org ? ` in organisation "${options.org}"` : ''}.`);
