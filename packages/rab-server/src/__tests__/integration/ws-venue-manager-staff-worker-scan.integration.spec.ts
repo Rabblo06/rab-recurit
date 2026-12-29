@@ -18,13 +18,13 @@ import { STAFF_WRITE_GUARD } from '../../engine/core-modules/upgrade/upgrade-com
 import {
   VENUE_MANAGER_STAFF_WORKER_SCAN,
   VENUE_MANAGER_STAFF_WORKER_SCAN_USING,
-  venueManagerStaffWorkerScanDownSql,
   workspaceVenueManagerStaffWorkerScanSql,
 } from '../../engine/core-modules/upgrade/upgrade-commands/0-8/venue-manager-staff-worker-scan';
 import { WORKSPACE_UPGRADE_COMMANDS } from '../../engine/core-modules/upgrade/upgrade-commands/registry';
 import { upgradeSessionOf, UpgradeSession } from '../../engine/core-modules/upgrade/upgrade-migration.service';
 import { WorkspaceCommandRunner, WorkspaceRunOptions } from '../../engine/core-modules/upgrade/workspace-command-runner';
 import { codeWorkspaceStructureLevel, declaredFingerprint } from '../../engine/core-modules/upgrade/workspace-structure-level';
+import { takeAttendanceLevelsDownTo } from './helpers/attendance-levels-down';
 import { dropWorkspaceSchema, provisionServerPath, provisionTypeScript, registryOf, SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
 import { workspaceScanIndexesDownSql } from '../../engine/core-modules/upgrade/upgrade-commands/0-8/workspace-scan-indexes';
 
@@ -332,14 +332,9 @@ describeIfDb('#334 L4: the worker-only venue_manager_staff read, core + structur
     const [provBefore, verifyBefore] = [await prosrc('core.provision_workspace(uuid)'), await prosrc('core.verify_workspace_schema_v1(uuid)')];
     await admin.query('BEGIN');
     try {
-      // The owner-run rollback of level 30: every workspace schema back to level 29, then the migration's own down().
-      const schemas = (
-        await admin.query(
-          `SELECT n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname ~ '^workspace_[0-9a-f]{32}$' AND c.relname = 'venue_manager_staff' AND c.relkind = 'r'`,
-        )
-      ).rows.map((r) => String(r.nspname));
-      for (const s of schemas) await admin.query(venueManagerStaffWorkerScanDownSql(s));
-      await new WorkspaceVenueManagerStaffWorkerScan1786724010000().down(runnerOf(admin));
+      // The owner-run rollback to level 29, newest level first (the shared helper, as on main): level 31 (WorkspaceScanIndexes)
+      // goes down before level 30, because this migration's down() needs its own level-30 provision body installed.
+      await takeAttendanceLevelsDownTo(admin, 29);
       expect((await admin.query(LEVEL_30_WORKSPACES_SQL)).rows[0].n).toBe(0);
       expect((await prosrc('core.provision_workspace(uuid)')).includes(STAFF_WRITE_GUARD.structure!.provisionFunctionLiteral!)).toBe(true);
       expect(await prosrc('core.provision_workspace(uuid)')).not.toContain('venue_manager_staff_worker_scan');
