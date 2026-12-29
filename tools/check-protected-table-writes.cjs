@@ -57,10 +57,9 @@ const ALLOWED = Object.freeze({
   'packages/rab-server/src/engine/core-modules/auth/token/services/refresh-token.service.ts': ['user_session'],
   'packages/rab-server/src/engine/core-modules/auth/services/session-validity.service.ts': ['user_session'],
   'packages/rab-server/src/engine/core-modules/auth/token/backfill/user-session-backfill.service.ts': ['user_session'],
-  // Finding PTW-1 (LOW, audit 2026-11-04): three security revocations write user_session directly (revoked_at /
+  // Finding PTW-1 (LOW, audit 2026-11-04): two security revocations write user_session directly (revoked_at /
   // revoked_reason / security_version only, user-scoped, tenant-bound) instead of calling the session owner
   // (RefreshTokenService). Allow-listed so they stay visible; consolidation recommended.
-  'packages/rab-server/src/engine/core-modules/auth/services/mfa-management.service.ts': ['user_session'],
   'packages/rab-server/src/engine/core-modules/platform-admin/admin-users.service.ts': ['user_session'],
   'packages/rab-server/src/engine/core-modules/platform-admin/privileged-grant-session-reset.ts': ['user_session'],
   // Single owning services.
