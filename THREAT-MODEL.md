@@ -17041,6 +17041,47 @@ move to a free one. Unit `organisation-onboarding-slug.spec.ts`: exactly 50 quer
 the `org-` prefix (including the bare stems `API`/`WWW`/`Crewflow` on the first query); the exact-label `-2`; the
 `organisation` fallback.
 
+## 2026-12-27 — H87: user suspend / reactivate, admin password reset, delete and erasure no longer ask for a step-up or the password (lane h87, PR h87-5; owner decision H87, 26 Dec 22:38; no SQL)
+
+- **Surface (`packages/rab-server/src/modules/`):**
+  - `staff/services/staff.service.ts`: `deactivate`, `reactivate` and `resetPassword` no longer call `StepUpReauthService.assertRecentStepUp` (`user.deactivate`, `user.reactivate`, `user.password_reset`). `deleteUser` and `erasePersonalData` no longer call `assertCurrentPassword` and lose their password parameter.
+  - `manager/services/manager.service.ts`: the same for `setActive`, `resetPassword`, `deleteUser`, `deleteVenueManagerUser` and `erasePersonalData`. `venue-manager.service.ts` `deleteUser` follows.
+  - Controllers (`staff.controller.ts`, `manager.controller.ts`, `venue-manager.controller.ts`): the delete and erase routes take the new `staff/dto/destructive-action-body.dto.ts`, whose `currentPassword` is optional and ignored (lead answer Q6 (a)): it keeps an older web client working until the web follow-up drops the prompt, then a one-line server PR removes the field. It is never checked, logged or stored. Any other body field is still a 400 (`forbidNonWhitelisted`). The ignored value is capped at 1024 characters (`@MaxLength(1024)`, the bound `currentPassword` has on the two-factor routes; #582 review L2), so a client cannot push an oversized value through it; the cap goes with the field.
+  - Not in this PR: the other-user email change and pending-email step-ups in the same two services (tw-be's #525 rework).
+- **Owner decision H87:** "remove the other step-up checks like Twenty, except payroll approval and payment actions, which keep their check." Call-site list: plan-docs/h87-CALLSITES.md, rows 20-26.
+- **Twenty reference (behaviour only):** Twenty has exactly four step-up call sites (`user/user.resolver.ts:799`, `two-factor-authentication/two-factor-authentication.resolver.ts:333`, `two-factor-authentication/services/two-factor-authentication-recovery.service.ts:116`, `admin-panel/services/admin-panel-server-admin.service.ts:77`). Removing or deleting a workspace member (`core-modules/user/user.resolver.ts` `deleteUserFromWorkspace`) checks its access policy only and asks for no password.
+- **Actor → action → consequence considered:**
+  - *A stolen but live manager session:* it can now suspend, reactivate, reset the password of, delete or erase the users that session already manages, without re-entering the password. This is the control H87 removes; see the trade-off below. A reset still only emails a one-time setup link to the target's own address: the actor never sees or sets the new password.
+  - *A caller without the route flag (`staff.deactivate`, `user.reset_password`, `manager.manage`, `venue_manager.create`):* still 403 from `PermissionGuard`, and again from the service's own re-check for a direct call (SF-2 layer 2).
+  - *Another manager's, workspace's or organisation's user:* still 404 (`assertOwned`, the venue-target and own-workspace Venue Manager checks, workspace RLS, tenant RLS).
+  - *A CEO target, the last admin, self, a platform admin:* unchanged (`assertCeoMutationAllowed`, `UserDeletionService` gates).
+  - *Erasure before deletion:* still 409 `USER_NOT_DELETED`.
+  - *Admin Inspect:* the removed step-up and password re-entry both carried an inspect refusal; the services now make it themselves (the same helper and error as #539's MembersService fix, 29 Dec). `StaffService` `deactivate`, `reactivate`, `resetPassword`, `deleteUser`, `erasePersonalData` and `ManagerService` `setActive`, `resetPassword`, `deleteUser`, `deleteVenueManagerUser`, `erasePersonalData` call `refuseInspection(ctx)` first, so a direct service caller (no guard) with `inspectedBy` gets 403 `INSPECT_READ_ONLY` before any transaction, not a database error from the read-only transaction. The `/venue-managers` routes reach the same `ManagerService` methods. Over HTTP, `JwtAuthGuard` (`INSPECT_READ_ONLY`) and `PermissionGuard` still refuse first, and the tenant transaction stays READ ONLY in PostgreSQL.
+- **SECURITY TRADE-OFF**
+  ```
+  SECURITY TRADE-OFF
+  Decision:   Suspend / reactivate, the admin password reset, user deletion and GDPR erasure (staff, managers, venue
+              managers) run on any live session that holds the permission, with no recent step-up and no password.
+  Reason:     Owner decision H87 (26 Dec 2026): remove the other step-up checks like Twenty; only payroll approval and
+              payment actions keep theirs.
+  Risk:       Someone holding a stolen live manager session can suspend, reset, delete or erase the users that manager
+              already manages without knowing the password. Erasure is irreversible.
+  Mitigation: The permission flags, the service re-checks, the owner / workspace / venue scope, RLS, the CEO and last-admin
+              gates and the delete-before-erase rule are unchanged. Every action is audited; suspend and delete revoke
+              the target's sessions; a reset only emails the target. Sessions keep their idle and absolute limits.
+              Admin Inspect stays read-only.
+  Reversal:   Restore the assertRecentStepUp / assertCurrentPassword calls and the required StepUpReauthDto body.
+  ```
+- **Not changed:** payroll approval / finalise / adjustment / holiday-pay step-ups (byte-for-byte); the step-up mechanism itself (`StepUpReauthService`, `POST /auth/step-up`); every other step-up site (separate h87 PRs or tw-be).
+- **SQL:** none.
+- **Tests:**
+  - New `__tests__/integration/h87-user-lifecycle-no-step-up.integration.spec.ts`: a stale session (no grant) deactivates, reactivates and resets its own staff member; suspends and reactivates a Venue Manager and (as the CEO) a Manager; deletes and then erases a staff member with an empty body; no step-up refusal is audited.
+  - ABUSE: without the route flag every action is 403 over HTTP; service-direct calls with no session still re-check the flag (403); another organisation's manager gets 404 on every action, and another organisation's manager and CEO get 404 on the `/venue-managers` and `/managers` deactivate, reactivate, reset-password and delete routes (#582 review I1); nothing changes on any denial.
+  - ABUSE: a direct `StaffService` / `ManagerService` call under Admin Inspect (nine of the ten methods above; `deleteVenueManagerUser` is in the unit spec) is 403 `INSPECT_READ_ONLY`; employment, account status and deletion unchanged (same spec, real database).
+  - Unit `modules/staff/__tests__/staff.service.inspect.spec.ts` and `modules/manager/__tests__/manager.service.inspect.spec.ts`: each method refuses an inspect context before opening a transaction; without `inspectedBy` the same call reaches the transaction.
+  - ABUSE (#582 review L2): an ignored `currentPassword` over 1024 characters is 400 and deletes nothing; at 1024 it is accepted and ignored.
+  - Updated: `user-deletion-abuse-cases` (the P2.8 password describe becomes the H87 body rules: no body and an ignored wrong password delete, an unknown field is 400), `user-soft-delete`, `account-invite-abuse-cases`, `venue-manager-venue-assignment` (unknown field 400, no password needed), `sf2-layer2-staff-manager` (direct calls lose the password argument), `lane-d-step-up-adoption` (seven rows leave the stale-session matrix; the probes that used staff deactivate check the grant directly; its H87 exemption list names only this PR's three actions, `user.deactivate`, `user.reactivate` and `user.password_reset`, so every other action keeps its coverage check, #582 review L1).
+
 ## 2026-12-27 — H87: custom role create / update / delete no longer ask for a step-up (lane h87, PR h87-4; owner decision H87, 26 Dec 22:38; no SQL)
 
 - **Surface:** `packages/rab-server/src/modules/identity/services/role.service.ts`: `create`, `update` and `delete` no longer call `StepUpReauthService.assertRecentStepUp` (`role.create`, `role.update`, `role.delete`); the service no longer injects `StepUpReauthService`.

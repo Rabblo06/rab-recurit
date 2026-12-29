@@ -110,7 +110,7 @@ describeIfDb('user deletion abuse cases (integration)', () => {
     return factory.loginTokens({ kind: 'internal_manager', email, password: passwordFor(email) });
   }
 
-  /** P2.8 — step-up reauth: every DELETE /managers|staff/:id call below now needs the ACTOR's real password in the body, not just a bearer token. */
+  /** The actor's password, still sent by the calls below the way an older client does (owner decision H87: accepted and ignored). */
   function passwordFor(email: string): string {
     return managerPasswordsByEmail.get(email) ?? password;
   }
@@ -634,53 +634,50 @@ describeIfDb('user deletion abuse cases (integration)', () => {
     });
   });
 
-  describe('P2.8 — step-up reauth (currentPassword) gates deletion before anything else runs', () => {
-    it('a valid session with the WRONG current password is rejected (403) and the target is never touched', async () => {
-      const { organisation, email } = await seedOrgWithManager('stepup-wrong');
-      const token = (await login(email)).accessToken;
-
+  describe('Owner decision H87 — deletion no longer asks for the password, like Twenty; the body is still validated', () => {
+    async function createInvitedStaff(token: string, label: string): Promise<{ id: string; email: string }> {
       const create = await request(app.getHttpServer())
         .post('/rest/v1/staff')
         .set('Authorization', `Bearer ${token}`)
-        .send({ email: `stepupwrong-${randomUUID()}@example.test`, firstName: 'Step', lastName: 'Up' });
+        .send({ email: `${label}-${randomUUID()}@example.test`, firstName: 'Step', lastName: 'Up' });
       expect(create.status).toBe(201);
+      return { id: create.body.id as string, email: create.body.email as string };
+    }
+
+    it('no body at all: the delete runs (204) and the never-activated invite is removed', async () => {
+      const { organisation, email } = await seedOrgWithManager('h87-nobody');
+      const token = (await login(email)).accessToken;
+      const target = await createInvitedStaff(token, 'h87nobody');
+
+      const del = await request(app.getHttpServer()).delete(`/rest/v1/staff/${target.id}`).set('Authorization', `Bearer ${token}`);
+      expect(del.status).toBe(204);
+      expect(await withTenant(organisation.id, (m) => m.findOne(User, { where: { email: target.email } }))).toBeNull();
+    });
+
+    it('an older client\'s currentPassword is accepted and ignored, even a wrong one (204)', async () => {
+      const { organisation, email } = await seedOrgWithManager('h87-ignored');
+      const token = (await login(email)).accessToken;
+      const target = await createInvitedStaff(token, 'h87ignored');
 
       const del = await request(app.getHttpServer())
-        .delete(`/rest/v1/staff/${create.body.id}`)
+        .delete(`/rest/v1/staff/${target.id}`)
         .set('Authorization', `Bearer ${token}`)
         .send({ currentPassword: 'definitely-not-the-real-password' });
-      expect(del.status).toBe(403);
-
-      const stillThere = await withTenant(organisation.id, (m) => m.findOne(User, { where: { email: create.body.email } }));
-      expect(stillThere).not.toBeNull();
+      expect(del.status).toBe(204);
+      expect(await withTenant(organisation.id, (m) => m.findOne(User, { where: { email: target.email } }))).toBeNull();
     });
 
-    it('a valid session with NO currentPassword in the body is rejected (400, DTO validation) before the service is even reached', async () => {
-      const { email } = await seedOrgWithManager('stepup-missing');
+    it('ABUSE: any other body field is still a 400 (forbidNonWhitelisted) and the target is never touched', async () => {
+      const { organisation, email } = await seedOrgWithManager('h87-extra');
       const token = (await login(email)).accessToken;
-
-      const del = await request(app.getHttpServer()).delete(`/rest/v1/staff/${randomUUID()}`).set('Authorization', `Bearer ${token}`);
-      expect(del.status).toBe(400);
-    });
-
-    it('the SAME action with the correct current password succeeds — step-up reauth is not merely a permanent block', async () => {
-      const { organisation, email } = await seedOrgWithManager('stepup-right');
-      const token = (await login(email)).accessToken;
-
-      const create = await request(app.getHttpServer())
-        .post('/rest/v1/staff')
-        .set('Authorization', `Bearer ${token}`)
-        .send({ email: `stepupright-${randomUUID()}@example.test`, firstName: 'Step', lastName: 'Up' });
-      expect(create.status).toBe(201);
+      const target = await createInvitedStaff(token, 'h87extra');
 
       const del = await request(app.getHttpServer())
-        .delete(`/rest/v1/staff/${create.body.id}`)
+        .delete(`/rest/v1/staff/${target.id}`)
         .set('Authorization', `Bearer ${token}`)
-        .send({ currentPassword: passwordFor(email) });
-      expect(del.status).toBe(204);
-
-      const gone = await withTenant(organisation.id, (m) => m.findOne(User, { where: { email: create.body.email } }));
-      expect(gone).toBeNull();
+        .send({ organisationId: organisation.id });
+      expect(del.status).toBe(400);
+      expect(await withTenant(organisation.id, (m) => m.findOne(User, { where: { email: target.email } }))).not.toBeNull();
     });
   });
 });
