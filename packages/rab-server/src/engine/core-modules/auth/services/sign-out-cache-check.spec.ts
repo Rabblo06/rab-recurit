@@ -1,6 +1,6 @@
 import { HttpStatus } from '@nestjs/common';
 
-import { runWithRequestContext, type RequestContextValue } from '../../observability/request-context';
+import { runWithRequestContext, type RequestContextValue } from '../../../observability/request-context';
 import { resetCacheDeleteBreakerForTests } from '../../session-snapshot-cache/cache-delete-breaker';
 import { awaitAllPendingCacheDeletes, markRequestCacheDeleteFailed, trackPendingCacheDelete } from '../../session-snapshot-cache/pending-cache-deletes';
 import { assertSignOutCacheCleared, SIGN_OUT_CACHE_NOT_CLEARED, SignOutCacheNotClearedException } from './sign-out-cache-check';
