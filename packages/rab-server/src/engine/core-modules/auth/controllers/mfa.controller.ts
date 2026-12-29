@@ -117,10 +117,7 @@ export class MfaController {
 @Controller('rest/v1/admin/users')
 @UseGuards(JwtAuthGuard, PlatformAdminGuard)
 export class MfaAdminController {
-  constructor(
-    private readonly mfa: MfaManagementService,
-    private readonly issuedRecoveryCodes: IssuedRecoveryCodeService,
-  ) {}
+  constructor(private readonly issuedRecoveryCodes: IssuedRecoveryCodeService) {}
 
   /**
    * Admin sign-in like Twenty, PR 4 (API contract 7.4b): a platform administrator issues a member a one-time recovery

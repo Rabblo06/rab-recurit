@@ -16684,8 +16684,9 @@ no reuse detection.
     `one_live` unique index backs that up. Only the newest code redeems; the tests show the older one is refused.
     Issuing takes no step-up today (H64 may add the issuer's own code), so there is no step-up grant to replay.
   - *A CEO strips a platform admin's second factor* (for example, one who is a member of the CEO's organisation).
-    Refused on both routes and audited (`mfa.issued_recovery_code_refused`), mirroring the admin reset
-    (MFA_RESET_REQUIRES_SECOND_ADMIN). **Pending owner confirmation (H76).** The platform-admin route says
+    Refused on both routes and audited (`mfa.issued_recovery_code_refused`), mirroring the former admin reset
+    (MFA_RESET_REQUIRES_SECOND_ADMIN; that reset was removed on 2026-12-27, see the entry "The platform-admin reset of
+    another user's two-factor is removed"; corrected 2026-12-29, #569). **Pending owner confirmation (H76).** The platform-admin route says
     `MFA_RECOVERY_REQUIRES_SECOND_ADMIN`. The CEO route says the less specific `MFA_RECOVERY_NOT_AVAILABLE`, so a CEO is
     not told that a member of their organisation holds the platform-admin claim. That is a small disclosure, but nothing
     on the CEO's screens shows the claim today, so there is no reason to add it (#511 review point 3; tw-fe told).
@@ -16781,7 +16782,8 @@ A separate read-only security review of #512 found no Critical. What changed:
   - The redeem spec covers a stale version, inactive status, an issuer who lost the right, a target who became an
     admin, a refusal after removal, and the challenge store failing.
   - The issue spec covers CEO for CEO, the lock order, and the 23505 surfacing.
-- **Gap.** The revoke on disable and admin reset has no unit test (MfaManagementService has none). It becomes testable
+- **Gap.** The revoke on disable has no unit test (MfaManagementService has none; the admin reset it also covered was
+  removed, corrected 2026-12-29, #569). It becomes testable
   on real rows when TW-5 lands.
 
 ## 2026-12-26 — Admin sign-in like Twenty, PR 4 goes live: the TW-2 and TW-5 migrations, and owner H67 (a, a) (branch tw-be/pr4-two-factor-switch; SQL H68 approved 17:40, index names H81 answered yes, 18:20)
@@ -17044,8 +17046,8 @@ the `org-` prefix (including the bare stems `API`/`WWW`/`Crewflow` on the first 
 
 ## 2026-12-27 — The platform-admin reset of another user's two-factor is removed (owner decision 27 Dec 2026 ~18:00 UTC, "remove the admin reset like Twenty"; branch feat/remove-admin-mfa-reset; no SQL, no migration)
 
-- **Surface removed:** `POST /rest/v1/admin/users/:userId/mfa/reset` (the handler in `MfaAdminController`, which stays as an
-  empty platform-admin shell), `AdminMfaResetDto`, `MfaManagementService.adminReset`, `ADMIN_MFA_RESET_LIMIT` /
+- **Surface removed:** `POST /rest/v1/admin/users/:userId/mfa/reset` (the handler in `MfaAdminController`, which stays
+  for #512's `POST :userId/two-factor/recovery-code`, the platform-admin issued one-time code), `AdminMfaResetDto`, `MfaManagementService.adminReset`, `ADMIN_MFA_RESET_LIMIT` /
   `LoginAttemptLimiterService.admitAdminMfaReset`, the `user.mfa.reset` step-up action, and on the web
   `ResetTwoFactorDialog`, every "Reset 2FA" button (User security table, user card, the organisation drawer's CEO block)
   and `resetTwoFactor`.
@@ -17078,3 +17080,9 @@ the `org-` prefix (including the bare stems `API`/`WWW`/`Crewflow` on the first 
   target's session still answers 200; zero `user.mfa_reset_by_admin` / `user.mfa_reset_refused` rows for target and admin;
   no "An administrator reset" email; `adminReset` not on the service prototype. P2 (mobile token) and #19 (cross-org)
   now expect 404. Web: `GeneralTab.spec.tsx` asserts no "Reset 2FA" on any row or card, no Actions column, no POST.
+- **Corrections after merging main (2026-12-29, #569 delta review I-1/I-2):** #512 is in main, so `MfaAdminController`
+  now holds only the platform-admin issue route (`POST :userId/two-factor/recovery-code`). It is not an empty shell, and
+  it no longer injects `MfaManagementService`. Two of #512's lines that described the reset as current are corrected in
+  place, each marked "corrected 2026-12-29, #569": the CEO-strips-a-platform-admin refusal ("mirroring the former admin
+  reset") and the revoke-on-disable test gap. The removed `adminReset` also called `issuedCodes.revokeAllForUser`.
+  Nothing else in main depended on that, and the break-glass reset (#580) must do the same revoke itself.
