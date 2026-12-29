@@ -16864,4 +16864,4 @@ the `org-` prefix (including the bare stems `API`/`WWW`/`Crewflow` on the first 
   - ABUSE: another workspace's owner gets 404 and nothing changes.
   - ABUSE: a direct `MembersService` call under Admin Inspect (changeRole, suspend, reinstate) is 403 `INSPECT_READ_ONLY`; role, membership and audit unchanged (same spec, real database).
   - Unit `modules/membership/__tests__/members.service.inspect.spec.ts`: each of the three methods refuses an inspect context before opening a transaction (nothing bumped, suspended, reinstated or audited); without `inspectedBy` the same call reaches the transaction.
-  - `lane-d-step-up-adoption.integration.spec.ts`: the three member rows leave the stale-session matrix, and the coverage check skips the H87 list.
+  - `lane-d-step-up-adoption.integration.spec.ts`: the three member rows leave the stale-session matrix, and `H87_NO_STEP_UP` lists exactly those three actions (`member.role.change`, `member.suspend`, `member.reinstate`) for the coverage check to skip. A new check fails if a listed action still has a matrix row, so an action that keeps its step-up can never be skipped.
