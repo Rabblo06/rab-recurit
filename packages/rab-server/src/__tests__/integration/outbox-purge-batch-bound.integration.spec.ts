@@ -22,7 +22,9 @@ import { OUTBOX_PURGE_SPECS } from '../../database/typeorm/core/outbox-retention
  *    enable_hashagg / enable_sort = off`): purge(30 days, 2) returns 2, 2, 2, 1, 0, and the rows that must survive are all still there;
  *  - the forced plan really is the one that broke the old body: the PREVIOUS body, created as a temporary function in the
  *    same rolled-back transaction, deletes more than 2 rows in one call under it (so a planner change that stops forcing the
- *    nested loop fails this test instead of silently proving nothing);
+ *    nested loop fails this test instead of silently proving nothing). For that step only (inside a savepoint) materialization
+ *    is also off, the rows' physical order is checked to be their age order, and the plan is checked to be a Nested Loop Semi
+ *    Join with no Materialize;
  *  - the deployed functions are exactly the migration's bodies (definer, owner crewflow, pinned search_path);
  *  - worker_event keeps BUG-014 (WorkerEventNoShowRetention1786724510000): a terminal `no_show` row older than the window
  *    (the provisional no-show flag, an attendance record kept 6 years) survives the bounded purge, under the forced plan.
@@ -41,7 +43,10 @@ const EXPECTED = [2, 2, 2, 1, 0];
 
 type Spec = (typeof OUTBOX_PURGE_SPECS)[number];
 
-/** One synthetic row of `table` (superuser, replica mode: the synthetic parents are not checked). */
+/**
+ * One synthetic row of `table` per g (superuser, replica mode: the synthetic parents are not checked). Rows are inserted
+ * oldest first (g counts down; row g is g seconds older), so their physical order is their age order: see the control step.
+ */
 function insertSql(s: Spec): string {
   switch (s.table) {
     case 'email_outbox':
@@ -50,19 +55,19 @@ function insertSql(s: Spec): string {
                      CASE WHEN $2 = 'SENT' THEN now() - make_interval(days => $3) - g * interval '1 second' END,
                      CASE WHEN $2 = 'FAILED' THEN now() - make_interval(days => $3) - g * interval '1 second' END,
                      now() - make_interval(days => $3 + 1), now() - make_interval(days => $3) - g * interval '1 second'
-                FROM generate_series(1, $4) g`;
+                FROM generate_series($4, 1, -1) g`;
     case 'push_delivery':
       return `INSERT INTO core.push_delivery (organisation_id, notification_id, push_device_id, status, accepted_at, created_at, updated_at)
               SELECT $1, gen_random_uuid(), gen_random_uuid(), $2,
                      CASE WHEN $2 = 'ACCEPTED' THEN now() - make_interval(days => $3) - g * interval '1 second' END,
                      now() - make_interval(days => $3 + 1), now() - make_interval(days => $3) - g * interval '1 second'
-                FROM generate_series(1, $4) g`;
+                FROM generate_series($4, 1, -1) g`;
     default:
       return `INSERT INTO core.${s.table} (organisation_id, workspace_id, event_key, event_type, entity_type, entity_id, status, processed_at, updated_at)
               SELECT $1, NULL, 'bug046-' || gen_random_uuid(), 't', 'e', gen_random_uuid(), $2,
                      CASE WHEN $2 = 'completed' THEN now() - make_interval(days => $3) - g * interval '1 second' END,
                      now() - make_interval(days => $3) - g * interval '1 second'
-                FROM generate_series(1, $4) g`;
+                FROM generate_series($4, 1, -1) g`;
   }
 }
 const pendingStatus = (s: Spec) => (s.table === 'email_outbox' || s.table === 'push_delivery' ? 'PENDING' : 'pending');
@@ -163,6 +168,34 @@ describeIfDb('BUG-046: a purge call deletes at most p_batch rows, under any join
         await c.query('SAVEPOINT fresh');
         if (plan === 'nested loop forced') {
           // The forced plan reproduces the bug on the previous body (temporary copy, superuser, same transaction).
+          // The old body over-deletes only when the LIMIT subquery is re-run for each outer row AND the outer rows come in
+          // age order (each one is then among the p_batch oldest left). The planner can lose either, depending on the
+          // table's statistics (as in a ci-server shard where other suites have used the table; reproduced on PostgreSQL 16):
+          //  - a Materialize node over the subquery runs it once: so materialization is turned off here;
+          //  - an outer Seq Scan, Bitmap Heap Scan or plain organisation_id index scan walks the rows in physical order:
+          //    so the rows are inserted oldest first (insertSql), and their physical order is checked to be age order.
+          // Both are set inside the savepoint only: ROLLBACK TO SAVEPOINT below undoes them, so the bounded body's
+          // assertions run under exactly the GUCs above. The plan of the previous DELETE is checked before the count.
+          await c.query('SET LOCAL enable_material = off');
+          // sql-injection-reviewed: table name, terminal statuses and age expression come from OUTBOX_PURGE_SPECS (code constants)
+          const age = s.age.replace(/\b(sent_at|failed_at|cancelled_at|accepted_at|processed_at|last_error_at|updated_at)\b/g, 'x.$1');
+          const physical = (
+            await c.query(
+              `SELECT array_agg(x.id ORDER BY x.ctid) = array_agg(x.id ORDER BY ${age}) AS age_order FROM core.${table} x
+                WHERE x.organisation_id = $1 AND x.status IN (${s.terminal.map((t) => `'${t}'`).join(', ')}) AND ${age} < now() - interval '30 days'`,
+              [ORG],
+            )
+          ).rows[0].age_order;
+          expect(physical).toBe(true);
+          const previousDelete = /DELETE FROM[\s\S]*?(?=;)/
+            .exec(previousPurgeBody(s))![0]
+            .replace(/\bv_org\b/g, `'${ORG}'::uuid`)
+            .replace(/\bp_batch\b/g, String(BATCH))
+            .replace(/\bp_retention\b/g, `interval '30 days'`);
+          // sql-injection-reviewed: the frozen previous body (code constant) with the test's own constants substituted
+          const shape = (await c.query(`EXPLAIN (COSTS OFF) ${previousDelete}`)).rows.map((r: Record<string, string>) => r['QUERY PLAN']).join('\n');
+          expect(shape).toMatch(/Nested Loop Semi Join/);
+          expect(shape).not.toMatch(/Materialize/);
           await c.query(`CREATE FUNCTION pg_temp.bug046_previous(p_retention interval, p_batch integer) RETURNS integer LANGUAGE plpgsql AS $f$${previousPurgeBody(s).replace(/core\.current_org\(\)/, `'${ORG}'::uuid`)}$f$`);
           const once = Number((await c.query(`SELECT pg_temp.bug046_previous(interval '30 days', ${BATCH}) AS n`)).rows[0].n);
           expect(once).toBeGreaterThan(BATCH);
