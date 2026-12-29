@@ -55,8 +55,11 @@ export const CORE_WORKSPACE_COPY_TABLES = Object.freeze([
   'attendance_sync_receipt',
 ] as const);
 
-/** Owner's exact wording (2026-12-12). The migration throws exactly this, with no prefix. */
-export const PRE_HWS_DATA_REFUSAL = 'this database still holds pre-HWS data: run the 0.7.0 cutover first';
+/**
+ * Owner's exact wording (H171, 2026-12-29; replaces the 2026-12-12 text, which pointed at a 0.7.0 cutover that fresh-install-only
+ * (H140) no longer supports). The migration throws exactly this, with no prefix.
+ */
+export const PRE_HWS_DATA_REFUSAL = 'this database still holds pre-HWS data; upgrading from 0.6.0 or 0.7.0 is not supported: start from a fresh install';
 
 /** crewflow-owned cutover functions that only read or fenced the copies (hws_cutover_started_any: owner Q5). */
 export const DROPPED_CREWFLOW_FUNCTIONS = Object.freeze([

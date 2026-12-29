@@ -356,7 +356,7 @@ published 0.7.0 image itself is unchanged and still behaves as described above.)
 (Part C5, §84, after 0.7.0: migration `DropCoreWorkspaceCopies1786724500000` deletes the 23 old `core` copies of the
 workspace business tables, `core.hws_backfill_checkpoint` and the functions that read them. It refuses, and drops nothing,
 while any of the 23 still holds a row that a verified 0.7.0 cutover did not cover (rows of a database that never cut over,
-or of a workspace whose cutover is not verified): "this database still holds pre-HWS data: run the 0.7.0 cutover first"
+or of a workspace whose cutover is not verified): "this database still holds pre-HWS data; upgrading from 0.6.0 or 0.7.0 is not supported: start from a fresh install"
 (exit 66 on start). After a complete, verified cutover it drops the copies, the copied rows with them. It also refuses while `core.worker_dispatch_pointer` holds a statement pointer to a core row. Later images no
 longer read the backup marker, and the compose files no longer mount `CREWFLOW_HWS_CUTOVER_BACKUP_DIR`: a database that
 still needs the 0.7.0 cutover must take the published 0.7.0 image **with the 0.7.0 release's compose files** first,

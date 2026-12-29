@@ -4,7 +4,7 @@
  *
  * WHY IT STILL EXISTS. Release 0.7.0 copied each workspace's rows out of the shared core tables into its own schema. Since
  * DropCoreWorkspaceCopies1786724500000 those core copies no longer exist: the migration refuses to drop them while any holds
- * a row ("run the 0.7.0 cutover first"), so on any database this code runs on there is nothing left to copy. The step stays
+ * a row ("start from a fresh install"), so on any database this code runs on there is nothing left to copy. The step stays
  * registered under its 0.7.0 name and timestamp because a fresh 0.8.0 install REPLAYS 0.7.0's instance commands
  * (fresh-install-replay.ts), and a 0.7.0 database whose step ended failed retries it on the next start. What remains is the
  * part that does not read the copies:

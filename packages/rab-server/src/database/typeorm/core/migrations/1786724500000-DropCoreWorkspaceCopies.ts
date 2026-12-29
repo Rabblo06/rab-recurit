@@ -27,8 +27,7 @@ import { BOOTSTRAP_IDENTITY_SQL, BootstrapIdentityFacts, bootstrapIdentityProble
  * reasoning live in ../drop-core-workspace-copies-sql.ts.
  *
  * Refuses (throws, the whole transaction rolls back, NO FORCE included) when any of the 23 holds a row that a verified 0.7.0
- * cutover did not cover (owner's rule (b), 2026-12-12) — exactly "this database still holds pre-HWS data: run the 0.7.0
- * cutover first" — or while a statement pointer still names a core row (R4). down() refuses unconditionally.
+ * cutover did not cover (owner's rule (b), 2026-12-12) — exactly PRE_HWS_DATA_REFUSAL ("this database still holds pre-HWS data; upgrading from 0.6.0 or 0.7.0 is not supported: start from a fresh install", H171) — or while a statement pointer still names a core row (R4). down() refuses unconditionally.
  *
  * Identity: the CF-41 bootstrap identity (the owner login, or a superuser on a disposable cluster), able to act as crewflow
  * and to SET ROLE rab_secure_owner.

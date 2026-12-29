@@ -14040,7 +14040,8 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   verified 0.7.0 cutover did not cover** (owner's rule (b)): any row without the 0.7.0 activation, a row of a workspace
   whose cutover state is not `verified` (`user_note`: of an organisation with any workspace not verified), and any row of
   `attendance_break` / `attendance_sync_receipt` (created after the cutover). Message: "this database still holds
-  pre-HWS data: run the 0.7.0 cutover first" (owner's exact text). An empty database, and one whose every workspace was
+  pre-HWS data; upgrading from 0.6.0 or 0.7.0 is not supported: start from a fresh install" (owner's exact text, H171,
+  2026-12-29; fresh install only, H140). An empty database, and one whose every workspace was
   cut over and verified, drops (the copied rows go with the tables). It also refuses while
   `core.worker_dispatch_pointer` holds a statement pointer whose source is `core` (counted as `rab_secure_owner`). Then
   it drops the 23 `RESTRICT` (an unexpected dependant fails the migration instead of cascading), the seven `crewflow`

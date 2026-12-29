@@ -23,7 +23,7 @@
  *   (Cluster.start070Published, which answers the reduced step's table probe only after reading all 23 copies empty).
  *   C5's own cases (owner's rule (b): refuse rows a verified cutover did not cover): LU-17 a database whose core copies
  *   still hold rows and that never cut over: the migration
- *   refuses with exactly "this database still holds pre-HWS data: run the 0.7.0 cutover first", nothing dropped; LU-18 (R4)
+ *   refuses with exactly PRE_HWS_DATA_REFUSAL ("this database still holds pre-HWS data; upgrading from 0.6.0 or 0.7.0 is not supported: start from a fresh install"), nothing dropped; LU-18 (R4)
  *   a statement pointer still naming a core row refuses too; LU-19 rows left in the copies by a finished, verified cutover
  *   are dropped (one workspace not verified refuses); LU-2b the 0.7.0-complete baseline (copies empty) drops them.
  *   (Fresh install, no data: fresh-install-replay.integration.spec.ts FR-1.)
