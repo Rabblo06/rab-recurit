@@ -415,6 +415,11 @@ jobs:
           # Every selected file ran and passed something (a suite that skipped itself would prove nothing).
           node -e 'const fs=require("fs");let bad=0;for(const f of process.argv.slice(1)){if(!fs.existsSync(f)){console.log(`::error::no jest result: ${f}`);bad=1;continue}const r=JSON.parse(fs.readFileSync(f,"utf8"));for(const t of r.testResults){const n=s=>t.assertionResults.filter(a=>a.status===s).length;const name=t.name.split(/[\\/]/).slice(-2).join("/");const ok=t.status==="passed"&&n("failed")===0&&n("passed")>0;console.log(`${ok?"OK":"FAILED-FILE"} ${name} passed=${n("passed")} failed=${n("failed")} skipped=${n("pending")}`);if(!ok)bad=1}console.log(`jest ${f.split(/[\\/]/).pop()}: suites=${r.numTotalTestSuites} tests=${r.numTotalTests} failed=${r.numFailedTests}`);if(!r.numTotalTestSuites)bad=1}process.exit(bad)' "${RUNNER_TEMP}"/jest-results/restricted-worker.json "${RUNNER_TEMP}"/jest-results/restricted-server.json || status=1
           exit $status
+      # Owner H192: diagnostic output only, after a failed suite. It prints Redis's persistence state, every error counter,
+      # the /data mount and the container log, and always exits 0: it changes no pass/fail decision.
+      - name: Redis diagnostics after a failure (output only)
+        if: failure() && steps.redis.outcome == 'success'
+        run: node packages/rab-docker/scripts/ci-restricted-redis.cjs diagnose
       - name: No ACL denial was recorded while the suites ran as crewflow
         if: always() && steps.redis.outcome == 'success'
         run: node packages/rab-docker/scripts/ci-restricted-redis.cjs check
