@@ -1,6 +1,6 @@
 import { getIdentitySnapshot, getSessionId } from './auth-session';
 import { BACKGROUND_REQUEST_HEADER } from './user-activity';
-import { api } from '../api';
+import { api, bootstrapSession, clearSessionAndRedirect, getLastIdentityFailure } from '../api';
 
 /**
  * Stage 4 — the React Manager Web real-time client. Mirrors Stage 3's own test-harness SSE parser
@@ -21,7 +21,8 @@ import { api } from '../api';
  * Phase C1b connection lifecycle (`c1-API-CONTRACT.md` §4):
  *  - 204 → `disabled`: real-time is off on the server; stop until a new session/identity (the provider restarts us).
  *  - 401/403 → `unauthorized`: stop; the app's ordinary re-auth path (the API interceptor on the next request, or a
- *    new login, which changes the identity generation) is what brings a stream back — never a retry loop.
+ *    new login, which changes the identity generation) is what brings a stream back — never a retry loop. The refusal
+ *    also triggers ONE background `/auth/me` re-check (`recheckSessionOnce`); only that answer may sign the person out.
  *  - 429 → `limited`: the per-user stream cap is reached (other tabs hold the slots); wait `Retry-After` (seconds or
  *    HTTP date, 30 s when absent, plus 0–20 % jitter), then try again. Polling keeps this tab current meanwhile.
  *  - anything else (network error, 5xx, a stream that ends) → `reconnecting` with bounded, jittered exponential backoff
@@ -211,6 +212,31 @@ export function startRealtimeClient(opts: {
     opts.onStatusChange(status);
   }
 
+  /**
+   * §1 follow-up: the stream was refused. That alone never signs anyone out — the stream may be refused for a reason
+   * that is not the session (a proxy, a 403 on the stream route). It asks `/auth/me` once, through the same path the
+   * tab-visible re-check uses (`bootstrapSession({ background: true })`), and only that answer decides: a rejected
+   * session runs the ordinary `clearSessionAndRedirect()` (which empties the saved query cache like any other 401);
+   * an unreachable API or a confirmed session changes nothing. One re-check per refusal: the client has stopped and
+   * does not retry, and a refusal while a re-check is still running does not start a second one. If the identity
+   * changed meanwhile (sign-out, another account), the answer is about someone else's session and is ignored.
+   */
+  let sessionRecheck: Promise<void> | null = null;
+  function recheckSessionOnce(): void {
+    if (sessionRecheck) return;
+    const generation = getIdentitySnapshot().generation;
+    sessionRecheck = bootstrapSession({ background: true })
+      .then((ok) => {
+        if (ok || getLastIdentityFailure() !== 'rejected') return;
+        if (getIdentitySnapshot().generation !== generation) return;
+        clearSessionAndRedirect();
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        sessionRecheck = null;
+      });
+  }
+
   function clear(timer: Timer): null {
     if (timer) clearTimeout(timer);
     return null;
@@ -313,6 +339,7 @@ export function startRealtimeClient(opts: {
       if (response.status === 401 || response.status === 403) {
         controller = null;
         setStatus('unauthorized');
+        recheckSessionOnce();
         return;
       }
       if (response.status === 429) {
