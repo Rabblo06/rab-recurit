@@ -420,7 +420,7 @@ export class AuthService {
     // every password sign-in reaches, with the owner-approved mobile-workforce exemption. Uniform message: refusing with a
     // provider-specific error would confirm that the password was right.
     if (authProvider === 'password' && !(await this.passwordProviderPermits(ctx, roles, isPlatformAdmin, mobile ? applicationTarget : null))) {
-      return this.refusePasswordSignInTurnedOff(ctx, user, meta, applicationTarget);
+      throw await this.refusePasswordSignInTurnedOff(ctx, user, meta, applicationTarget);
     }
     if (!applicationAllowed(roles, applicationTarget, isPlatformAdmin) || memberWithoutWorkspace(roles, workspaceId, isPlatformAdmin)) {
       await this.tenantContext.runInTenantContext(ctx, manager => this.auditService.record(manager, ctx, AuditAction.APPLICATION_ACCESS_DENIED, { metadata: { applicationTarget } }));
@@ -575,7 +575,7 @@ export class AuthService {
         return { accessToken, refreshToken: issued.token, refreshExpiresAt: issued.expiresAt, sessionExpiresAt: issued.familyExpiresAt, mustResetPassword: user.mustResetPassword, webSessionToken: issued.webSessionToken };
       });
     } catch (error) {
-      if (error instanceof PasswordSignInTurnedOffDuringLogin) return this.refusePasswordSignInTurnedOff(ctx, user, meta, applicationTarget);
+      if (error instanceof PasswordSignInTurnedOffDuringLogin) throw await this.refusePasswordSignInTurnedOff(ctx, user, meta, applicationTarget);
       throw error;
     }
     // Lane D (M10-2): this sign-in just proved the credential (and the second factor whenever the account has one), so
@@ -1056,7 +1056,7 @@ export class AuthService {
     user: Pick<LoginCandidate, 'id' | 'email'>,
     meta: RequestMeta,
     applicationTarget: ApplicationTarget,
-  ): Promise<never> {
+  ): Promise<UnauthorizedException> {
     await this.dataSource.query(
       `INSERT INTO core.login_history (organisation_id, user_id, email, ip, user_agent, success, provider) VALUES ($1, $2, $3, $4, $5, false, 'password')`,
       [null, null, user.email, meta.ip ?? null, meta.userAgent ?? null],
@@ -1064,7 +1064,7 @@ export class AuthService {
     await this.tenantContext.runInTenantContext(ctx, (manager) =>
       this.auditService.record(manager, ctx, AuditAction.PASSWORD_SIGN_IN_PROVIDER_DISABLED, { targetUserId: user.id, metadata: { applicationTarget } }),
     );
-    throw new UnauthorizedException('Invalid email or password.');
+    return new UnauthorizedException('Invalid email or password.');
   }
 
   /**

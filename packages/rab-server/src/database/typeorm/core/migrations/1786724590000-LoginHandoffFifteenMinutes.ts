@@ -17,8 +17,8 @@ import {
  * Must run as the migration identity that is a member of rab_secure_owner (the owner of the table and the function), as
  * MfaHandoffFollowups1786719980000 does. down() refuses while a handoff longer than 60 s exists, instead of deleting it.
  */
-export class LoginHandoffFifteenMinutes1786724640000 implements MigrationInterface {
-  name = 'LoginHandoffFifteenMinutes1786724640000';
+export class LoginHandoffFifteenMinutes1786724590000 implements MigrationInterface {
+  name = 'LoginHandoffFifteenMinutes1786724590000';
 
   public async up(queryRunner: QueryRunner): Promise<void> {
     await this.assertSecureOwnerMember(queryRunner);
