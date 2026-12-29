@@ -159,8 +159,11 @@ export class AdminPanelService {
   }
 
   async updateSmtpConfig(ctx: AuthContext, dto: UpdateSmtpConfigDto): Promise<ConfigResponse> {
-    // Who receives every outgoing email (incl. password-reset links). Owner H87 (2026-12-26): no step-up, like Twenty
-    // (`admin-panel.resolver.ts` `updateDatabaseConfigVariable`: guards only). Layer 2 is the platform-admin check.
+    // Informational only: real sends (password resets, invitations, every outbox email) use the EMAIL_SMTP_* environment
+    // (email-driver.factory.ts), and no sender in the server or the Worker reads these stored fields. So a stolen admin
+    // session that edits them changes only what the Admin Panel shows (audited); it cannot redirect any email or read a
+    // password (none is stored). Owner H87 (2026-12-26): no step-up, like Twenty (`admin-panel.resolver.ts`
+    // `updateDatabaseConfigVariable`: guards only). Layer 2 is the platform-admin check.
     await this.assertAdminActor(ctx);
     // Decision 105 (owner, 2026-12-09): no SMTP password is stored any more (the column is dropped by
     // DropSmtpPasswordEncrypted1786724300000). Real sends use EMAIL_SMTP_*; the admin test takes the password per request.
