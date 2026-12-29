@@ -462,7 +462,7 @@ describeIfDb('H103: change your own email, like Twenty (integration)', () => {
     expect((await userRow(me.userId)).email).toBe(me.email);
   });
 
-  it('a new request supersedes the open one: the first link stops working', async () => {
+  it('a new request supersedes the open one: the first link stops working; the newer link works, once', async () => {
     const { managers } = await seededOrg('own10');
     const me = managers[0]!;
     const token = await webToken(me);
@@ -474,6 +474,45 @@ describeIfDb('H103: change your own email, like Twenty (integration)', () => {
     expect(open.map((r) => r.new_email)).toEqual([second]);
     expect((await confirm(first)).status).toBe(400);
     expect((await userRow(me.userId)).email).toBe(me.email);
+    // Restored from #525's removed request() test ("a newer request supersedes an older one", #504/#526 review): the
+    // superseding request is the live one. Its link applies the NEWER address, and only once.
+    const newer = await knownToken(me.userId);
+    expect((await confirm(newer)).status).toBe(200);
+    expect((await userRow(me.userId)).email).toBe(second);
+    expect((await confirm(newer)).status).toBe(400);
+  });
+
+  it('a pending change does nothing until it is confirmed: the old address stays the sign-in, the old address is told without the new one, a reset asked at the new address issues nothing, the session keeps working', async () => {
+    // Restored from #525's removed request() test ("the takeover chain is broken: the change is only pending…",
+    // #504/#526 review), against the own-email flow. Same statements as main's email-change-takeover spec.
+    const { managers } = await seededOrg('own34');
+    const me = managers[0]!;
+    const token = await webToken(me);
+    const before = await userRow(me.userId);
+    const target = freshEmail('own34-new');
+    expect((await changeEmail(token, { newEmail: target })).status).toBe(202);
+    expect(await userRow(me.userId)).toEqual(before); // the old address stays authoritative
+    expect((await openRequests(me.userId)).map((r) => r.new_email)).toEqual([target]);
+
+    // The old address is told, and the notice never discloses the new address.
+    const [notice] = await owner.query(
+      `SELECT rendered_text FROM core.email_outbox WHERE recipient_email = $1 AND rendered_subject LIKE 'A change to your Crewflow sign-in email%' ORDER BY created_at DESC LIMIT 1`,
+      [before.email],
+    );
+    expect(notice).toBeDefined();
+    expect(notice.rendered_text).not.toContain(target);
+
+    // A password reset asked for at the NEW address issues no reset token for this account.
+    const resetTokenCount = async () =>
+      (await owner.query(`SELECT count(*)::int AS n FROM core.password_reset_token WHERE user_id = $1`, [me.userId]))[0].n as number;
+    const tokensBefore = await resetTokenCount();
+    await http().post('/rest/v1/auth/forgot-password').set('x-client-platform', 'mobile').send({ email: target });
+    expect(await resetTokenCount()).toBe(tokensBefore);
+
+    // The new address cannot sign in yet (the uniform 401), and the current session is untouched.
+    expect((await http().post('/rest/v1/auth/login').set('Origin', ORIGIN).send({ email: target, password: me.password })).status).toBe(401);
+    expect((await profile(token)).status).toBe(200);
+    expect(await userRow(me.userId)).toEqual(before);
   });
 
   it(`ABUSE: at most ${OWN_EMAIL_CHANGE_DAILY_LIMIT.capacity} sends a day per user; the next one is 429 and writes nothing`, async () => {
