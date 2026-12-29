@@ -16,6 +16,7 @@ import {
   requestHostHeader,
   requestOriginHeader,
 } from './request-host.util';
+import { originMayActOnRequestHost } from './origin-host-policy';
 import { WorkspaceHostLookupService } from './workspace-host-lookup.service';
 import { HostLabelResolution, WorkspaceHostContext, WorkspaceHostSource } from './workspace-host.types';
 
@@ -184,14 +185,8 @@ export class WorkspaceHostResolverService {
    * because `ensure()`/`isTrustedOrigin` has already proven the origin canonical and routable.
    */
   originMayReadRequestHost(origin: string, req: MinimalHostRequest): boolean {
-    if (!this.isRoutingEnabled()) return true;
-    const config = this.classificationConfig(this.baseDomain()!);
-    const fromHost = classifyRequestHost(requestHostHeader(req, this.env.trustedProxyCidrs, this.env.edgeProxyConfigured), config);
-    if (fromHost.kind === 'none') return true;
-    if (this.env.corsOrigins.includes(origin)) return true;
-    if (fromHost.kind !== 'label') return false;
-    const fromOrigin = classifyRequestOrigin(origin, config);
-    return fromOrigin.kind === 'label' && fromOrigin.label.toLowerCase() === fromHost.label.toLowerCase();
+    // BUG-002: one rule for reading (CORS) and for cookie mutations (JwtAuthGuard, /auth/refresh); see origin-host-policy.ts.
+    return originMayActOnRequestHost(origin, req, this.env);
   }
 
   async contextForLabel(label: string, source: WorkspaceHostSource): Promise<WorkspaceHostContext> {

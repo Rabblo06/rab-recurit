@@ -39,6 +39,7 @@ import { MobileApplication } from '../guards/mobile-application.decorator';
 import { MfaChallengeCodeDto, MfaChallengeDto } from '../dto/mfa.dto';
 import { MfaLoginService } from '../services/mfa-login.service';
 import { RateLimitRequired } from '../../throttler/rab-throttler.guard';
+import { originMayActOnRequestHost } from '../../workspace-host/origin-host-policy';
 import type { WorkspaceHostRequest } from '../../workspace-host/workspace-host.types';
 
 function requestMeta(request: AuthenticatedRequest, trustedProxyCidrs: readonly string[]) {
@@ -268,7 +269,9 @@ export class AuthController {
    */
   private assertTrustedOriginForCookieAuth(request: AuthenticatedRequest, fromCookie: boolean): void {
     if (!fromCookie) return; // A body-supplied token was never CSRF-forgeable in the first place.
-    if (!this.env.isTrustedOrigin(request.headers.origin)) {
+    const origin = request.headers.origin;
+    // BUG-002: and the trusted Origin must be allowed to act on this request's host (a sibling workspace's origin may not).
+    if (!this.env.isTrustedOrigin(origin) || origin === undefined || !originMayActOnRequestHost(origin, request, this.env)) {
       throw new ForbiddenException('Untrusted origin.');
     }
   }
