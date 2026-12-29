@@ -16700,6 +16700,135 @@ entry above.
   - `report-exports.integration.spec.ts`: the owner-login `DELETE` now expects 42501, and the row stays.
   - The posture goldens (pg16 generated from a migrations-only database; pg17/18 carry the same lines) and the AI-1 catalogue and expected-differences text.
 
+## 2026-12-27 — BUG-014 (§97 C.1): the terminal worker_event purge keeps no-show flags (owner H39, 26 Dec, "approved exactly as written in SQL-REVIEW"; branch retention/bug-014-c1; migration WorkerEventNoShowRetention1786724510000)
+
+- **Asset:** the provisional no-show flag (the completed `no-show:<seat>` row in `core.worker_event`). It is attendance-related data about another person. The manager's provisional no-show counts (`provisionalNoShowSql`: the AI attendance summary, the shift vacancy read, the attendance-exceptions export) and the no-show backlog report read it while the seat is unresolved.
+- **Threat / gap (BUG-014, P3, latent):** once an operator switches the outbox to purge mode, `core.purge_terminal_worker_event` would delete any terminal worker_event older than `OUTBOX_RETENTION_WORKER_EVENT_DAYS` (floor 30 d). A seat still unresolved after that window would then silently drop out of the counts and the export. Today this is latent: `OUTBOX_RETENTION_ENABLED=false` and `OUTBOX_RETENTION_MODE=report` by default, and the owner (H15) keeps the outbox in report mode.
+- **Change:** `CREATE OR REPLACE` of that one function, with the §97 C.1 text byte-for-byte. Both the inner candidate query and the outer re-check under the row lock now carry `event_type <> 'no_show'` (`event_type` is `text NOT NULL`, so no NULL slips through). The report-mode count in `outbox-retention.job.ts` gains the same line, so report counts still equal what a purge would delete.
+- **Unchanged (proved by the migration):** signature, owner `crewflow`, `SECURITY DEFINER`, `search_path = pg_catalog, pg_temp`, the EXECUTE ACL (crewflow_app only, not PUBLIC), the 30-day floor and the 1..10000 batch bound. The migration reads owner, definer flag, proconfig and ACL before and after and refuses if they differ or the owner is not crewflow. FORCE RLS on `core.worker_event` still binds the definer to the bound organisation/workspace, and with no tenant context it returns 0. crewflow_app still has no DELETE on the table. No table, index, policy or grant changes, and no row changes on migration.
+- **Fails closed:** every terminal no_show row (completed, failed, cancelled) is kept, and nothing gains a delete path.
+- **Retention of the flag (owner, 27 Dec 04:30):** "C.1 alone now, outbox purge in report mode. C.2 (no-show flag) kept 6 years, never auto-deleted (attendance rule)". So §97 C.2, the purge of resolved flags, is **not built**. C.1 alone satisfies the rule with no further SQL: after it, no purge path deletes a no_show row. A test pins all three parts:
+  - the only core function whose body deletes from `core.worker_event` is `purge_terminal_worker_event`, and both of its DELETE predicates exclude no_show (catalog scan);
+  - the daily retention job reaches `core.worker_event` only through that function;
+  - crewflow_app has no DELETE on the table.
+  Flags are therefore kept beyond 6 years, never auto-deleted. Any later deletion would be a separate owner decision with its own SQL. The approved function body's comment named the C.2 function that will never exist; it carries the comment-only correction of SQL-REVIEW §120 B (H104), so it now says the flag is an attendance record that no retention purge deletes. The logic is unchanged.
+- **Residual (latent, not changed here):** `core.worker_event.organisation_id` is `ON DELETE CASCADE`, so an organisation hard delete would take the flags with it. Today no organisation can be hard-deleted (the grant walls refuse first, 42501; BUG-015). This is listed for the owner with the BUG-015 follow-ups, and there is no SQL in this PR.
+- **Never touched:** audit_log, attendance, payroll (6-year records). The `shift_assignment.no_show` audit row, which is insert-only, stays the permanent record. The worker_event is only the live marker.
+- **Tests:** `worker-event-no-show-retention.integration.spec.ts` (rab-server, real PostgreSQL 16/17/18 in CI, runtime login under RLS) covers:
+  - an unresolved seat's 40-day-old flag survives the purge, and the seat is still a provisional no-show before and after (the regression);
+  - old terminal no_show rows in each terminal status survive;
+  - old terminal rows of other types are purged, while young and pending ones stay;
+  - another organisation's rows are untouched, and that organisation is purged only in its own context;
+  - with no tenant context the purge returns 0 and the ledger reads zero rows;
+  - a direct DELETE by crewflow_app gets 42501;
+  - floors and bounds still raise 22023;
+  - the deployed body equals the golden hash;
+  - the no-purge-path catalog scan;
+  - the migration's down/up round trip (pre-BUG-014 body hash `7cdadb8d…`, new `92320b45…`) leaves owner and ACL unchanged, and it refuses without crewflow authority or with a missing or foreign-owned function.
+  `outbox-retention.no-show.spec.ts` (unit) pins the report-mode count SQL in every scope, and that the daily job's only worker_event target is that function.
+- **Goldens:** `semantic-golden.pg16/17/18.ts` change one line each (the function's body hash). `security-posture.golden.txt` is unchanged (no owner or ACL change).
+
+## 2026-12-27 — BUG-015: attendance and payroll rows → organisation are ON DELETE RESTRICT (owner H39 A, option A1 (a): the 16 tables now; P3; branch fix/bug-015-h39; core migration AttendancePayrollOrganisationRestrict1786724520000; SQL as SQL-REVIEW §97 A, PENDING the separate security review)
+
+### Before
+Sixteen attendance and payroll tables referenced `core.organisation(id)` with `ON DELETE CASCADE`: `attendance`,
+`attendance_correction`, `attendance_break`, `attendance_sync_receipt`, `attendance_device_key`, `payroll_record`,
+`payroll_run`, `payroll_run_line`, `payslip`, `payslip_document`, `payroll_calendar`, `payroll_calendar_period`,
+`payroll_adjustment`, `payroll_run_event`, `organisation_payroll_setting`, `payroll_record_holiday_pay`. These hold A11
+6-year records (BUG-009 R2). An organisation delete only failed by accident (privilege walls: `audit_log` and
+`report_export_file`); a later grant or owner change would have erased them silently.
+
+### Actor → action → consequence closed
+Anyone able to delete a `core.organisation` row (a future offboarding job, a maintenance script, an operator as superuser)
+→ deletes an organisation that has attendance or payroll rows → the delete is refused by these foreign keys themselves
+(23503; PostgreSQL 18 reports `restrict_violation` 23001) and every row stays, whatever the grants. The indirect path
+(organisation → shift → seat → attendance) is refused too: second-level cascades are queued after the first-level RI
+checks, so `attendance_organisation_id_fkey` refuses first (proven in the test, with and without a payroll record).
+
+### Mechanism
+- New migration, no existing one edited. Per table, in its own short transaction with `SET LOCAL lock_timeout = '10s'`:
+  the same-named constraint is dropped and re-added `ON DELETE RESTRICT NOT VALID` in one ALTER, committed, then
+  `VALIDATE CONSTRAINT` separately (SHARE UPDATE EXCLUSIVE: writes keep flowing while rows are checked). `transaction =
+  false`, listed in `NON_TRANSACTIONAL_MIGRATIONS` (release-floor spec updated to fifteen). Re-runnable: a table already
+  RESTRICT is not altered, a half-applied NOT VALID key is only validated; a table that does not exist is skipped (C5).
+  Post-check of action, validation and shape, else the run throws and is not recorded. Refuses to run without crewflow
+  authority, before any DDL. down() restores `ON DELETE CASCADE` the same way.
+- No table, column, RLS, FORCE, policy, grant, owner, function or trigger change; the posture goldens hold no core foreign
+  key and are unchanged.
+- Lock timeout as written in §97 (A5): `'10s'`, no retry loop. A swap that cannot get its lock in 10 s fails the
+  migration, which is re-runnable.
+
+### Residual risks (flagged, not decided here)
+- **R1:** as BUG-009 R1, no organisation can be hard-deleted at all with today's grants (42501 before 23503). An
+  offboarding feature needs an owner decision on retention first.
+- **R2:** the three rate tables (owner H39 A1: follow-up) and the other BUG-009 R2 tables (shift, shift_assignment,
+  shift_report, shift_staff_review, stored_file, report_export, report_export_file) still cascade. Not changed here.
+- **R3:** the migration takes ACCESS EXCLUSIVE on each table for the swap only (milliseconds); on a busy table the 10 s
+  lock timeout may fail the run, which is then re-run.
+
+### Tests
+`rab-server/src/__tests__/integration/attendance-payroll-organisation-restrict.integration.spec.ts`: the 16 deployed keys
+are validated RESTRICT with the same names, column and key; per table, with the walls lifted inside a rolled-back
+transaction, the delete fails on that table's constraint (23503 / 23001) and the row stays; under down()'s CASCADE the
+same delete erases a row of every table (the regression); the indirect path, with and without an approved payroll record,
+is refused and every row survives; with the deployed privileges unchanged the delete is still refused; an organisation
+with no such rows still deletes (control); the runtime login with no tenant context reads zero rows of all 16 (RLS
+unchanged); up() on the deployed state sends no ALTER; down()/up() order; an interrupted run resumes with VALIDATE only;
+with C5's nine tables absent the other seven swap; refusal without authority. `release-floor.spec.ts` counts fifteen
+non-transactional migrations.
+
+## 2026-12-27 — BUG-016: an organisation can no longer take a reserved host label as its slug (owner H39 B: `org-` fallback, 50-attempt cap, trigger unchanged, B4 keeps "already taken"; P2; branch fix/bug-016-h39; core migration OrganisationSlugReserved1786724530000; SQL as SQL-REVIEW §97 B, PENDING the separate security review)
+
+### Before
+`core.organisation_slug_taken(slug, exclude_org_id)` answered only "does another organisation hold this slug, or was it
+released". It did not ask `core.host_label_is_reserved`, so onboarding and the platform-admin domain route could give an
+organisation a reserved label (`www`, `api`, `platform`, a reserved prefix such as `api-…`, `xn--…`, `crewflow-…`) that
+the host-label namespace keeps for the platform. Onboarding's `resolveUniqueSlug` also looped without end.
+
+### Actor → action → consequence closed
+- A person onboarding an organisation named, for example, "API" or "WWW" → would get `api` / `www` as the organisation's
+  subdomain, a host the platform reserves (cookie scope, phishing look-alike of a platform host) → now never gets the
+  reserved label: a name caught by a reserved prefix ("API Team" → `org-api-team`) or that is exactly a prefix stem
+  ("API" / "WWW" / "Crewflow" → `org-api` / `org-www` / `org-crewflow`, because every `api-N` is prefix-reserved too) gets
+  the `org-` prefix on the first query; a name reserved only as an exact label ("Demo") gets `demo-2`.
+- A platform admin → `PATCH /rest/v1/admin/organisations/:id/settings/domain` to a reserved label → 409 "This subdomain is
+  already taken." (the same answer as for a slug another organisation holds, so the route does not reveal which labels are
+  reserved), slug unchanged.
+- A name whose every candidate is taken → onboarding stops after 50 queries with a 409, not an endless loop.
+
+### Mechanism
+- New migration, no existing one edited: `CREATE OR REPLACE FUNCTION core.organisation_slug_taken` with the §97 B body
+  (`RETURN core.host_label_is_reserved(v) OR …` the unchanged existing checks). Owner, SECURITY DEFINER, `search_path`
+  and EXECUTE grants are checked before and after and must be identical (else the migration throws). Authority check
+  (rab_secure_owner) first. down() restores the previous body byte for byte. Transactional.
+- `organisation-onboarding.service.ts`: a base caught by `HOST_LABEL_RESERVED_PREFIX_PATTERN`, or whose `${base}-` is
+  (an exact prefix stem: `api`, `www`, `crewflow`), is prefixed `org-`;
+  `MAX_SLUG_ATTEMPTS = 50`, then `ConflictException`.
+- The insert/update trigger is unchanged (owner H39 B). The semantic posture golden's body hash for the function changes
+  (pg16/17/18, same hash); nothing else.
+- A read-only pre-check (§97 B) lists any organisation that already holds a reserved slug; the owner runs it before merge.
+  Such an organisation keeps its slug and can re-save it (the route's `dto.slug === org.slug` no-op), but cannot move to
+  another reserved label.
+
+### Residual risks (flagged, not decided here)
+- **R1:** organisations that already hold a reserved slug (if the pre-check finds any) keep it until someone changes it;
+  renaming them is an owner decision.
+- **R2:** "already taken" for a reserved label is deliberate (B4) and may confuse an admin who sees the label is free; the
+  message is unchanged by owner decision.
+
+### Tests
+`organisation-slug-reserved.integration.spec.ts`: reserved labels (exact, prefix, `xn--`, empty) are taken with the NIL id
+and with the organisation's own id; crewflow_app gets the same answer; free and collision controls; onboarding names
+(`API Team …` → `org-api-team-…`, WWW/Crewflow likewise, `API`/`WWW`/`Crewflow` → `org-api`/`org-www`/`org-crewflow`,
+`Demo` → `demo-2`, `!!!` → `organisation-N`); the function's
+owner/definer/search_path/grants are unchanged; down()/up() round trip; re-run is a no-op; refusal as crewflow_app.
+`host-label-namespace.integration.spec.ts`: the exact `platform` label is taken. `settings-abuse-cases.integration.spec.ts`:
+a platform admin moving an organisation onto seven reserved labels gets 409 with the "already taken" message and the slug
+is unchanged; an organisation holding a reserved slug re-saves it (200), cannot move to another reserved one (409), can
+move to a free one. Unit `organisation-onboarding-slug.spec.ts`: exactly 50 queries then the 409; the 50th candidate;
+the `org-` prefix (including the bare stems `API`/`WWW`/`Crewflow` on the first query); the exact-label `-2`; the
+`organisation` fallback.
+
 ## 2026-12-27 — No one changes another person's email; new backup codes need a fresh code; step-up password limit (admin sign-in PR 6, owner H103 + R.2; branch tw-be/pr6-step-up-scope; no SQL)
 
 - **What changed.** (1) Owner H103 (27 Dec 04:15 and 04:30, like Twenty; replaces H93/H99): changing someone else's
