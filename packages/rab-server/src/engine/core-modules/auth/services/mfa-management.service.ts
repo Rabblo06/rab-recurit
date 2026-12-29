@@ -269,6 +269,8 @@ export class MfaManagementService {
 
     // #557 delta review L2: this transaction writes the user row (factor off) and then the request row (the H169 cancel),
     // the reverse of confirm(); a deadlock is retried once, as a fresh transaction (the proof above is not asked again).
+    // That only works because the target-organisation block below restores the binding on success only (review L5): a
+    // `finally` that ran a query on the aborted transaction would replace the 40P01 with 25P02 and defeat the retry.
     const outcome = await retryOnceOnDeadlock(() => this.tenantContext.runInTenantContext(actorCtx, async (manager) => {
       const [membership] = await manager.query<Array<{ organisation_id: string }>>('SELECT organisation_id FROM core.resolve_membership_for_user($1)', [targetUserId]);
       // resolve_membership_for_user rebinds the GUCs itself; restore the actor's binding before the next step either way.
@@ -287,6 +289,10 @@ export class MfaManagementService {
       let emailChangeCancelled = 0;
       let notice: { id: string; organisationId: string } | null = null;
       await this.bind(manager, { organisationId: targetOrg, userId: actorCtx.userId });
+      // #557 delta review L5: on an error the transaction is aborted and rolls back, so the actor's binding is restored only
+      // when the block did not throw. A query in `finally` would fail with 25P02 and hide the original error (a 40P01 that
+      // retryOnceOnDeadlock must see). set_config(..., true) is transaction-local, so nothing can leak on the error path.
+      let threw = false;
       try {
         const state = await this.factors.state(manager, targetUserId);
         if (!state) return { kind: 'not_found' as const };
@@ -307,8 +313,11 @@ export class MfaManagementService {
         // The target organisation's own audit trail shows who reset it and why (platform-admin actor: allowed cross-org).
         await this.audit.record(manager, { organisationId: targetOrg, userId: actorCtx.userId }, AuditAction.MFA_RESET_BY_ADMIN, { targetUserId, metadata: { revokedSessions, reason, emailChangeCancelled } });
         notice = await this.notices.enqueue(manager, targetOrg, targetUserId, 'reset_by_admin');
+      } catch (error) {
+        threw = true;
+        throw error;
       } finally {
-        await this.bind(manager, actorCtx);
+        if (!threw) await this.bind(manager, actorCtx);
       }
       await this.audit.record(manager, actorCtx, AuditAction.MFA_RESET_BY_ADMIN, { targetUserId, metadata: { revokedSessions, targetOrganisationId: targetOrg, reason, emailChangeCancelled } });
       return { kind: 'reset' as const, revokedSessions, notice };
