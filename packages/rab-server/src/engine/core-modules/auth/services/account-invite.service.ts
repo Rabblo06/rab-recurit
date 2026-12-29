@@ -252,7 +252,7 @@ export class AccountInviteService {
     return 'pending';
   }
 
-  /** Used by change-pending-email and cancel — every currently-active row (and its outbox job, if still in flight) for this user becomes unusable immediately. */
+  /** Used by cancel and by user deletion (H103: there is no change-pending-email any more) — every currently-active row (and its outbox job, if still in flight) for this user becomes unusable immediately. */
   async revokeActive(manager: EntityManager, userId: string): Promise<void> {
     await manager
       .createQueryBuilder()

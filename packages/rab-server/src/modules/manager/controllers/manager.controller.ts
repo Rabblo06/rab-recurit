@@ -8,7 +8,6 @@ import { JwtAuthGuard } from '../../../engine/core-modules/auth/guards/jwt-auth.
 import { PermissionGuard } from '../../../engine/guards/permission.guard';
 import { OrgAdminScopeGuard } from '../../../engine/guards/org-admin-scope.guard';
 import { AddNoteDto } from '../../identity/dto/add-note.dto';
-import { ChangePendingEmailDto } from '../../identity/dto/change-pending-email.dto';
 import { BulkEmailDto } from '../../staff/dto/bulk-email.dto';
 import { AssignVenueDto } from '../dto/assign-venue.dto';
 import { StepUpReauthDto } from '../../../engine/core-modules/auth/dto/step-up-reauth.dto';
@@ -20,7 +19,6 @@ import { UpdateManagerDto } from '../dto/update-manager.dto';
 import { CeoCreationGuard } from '../guards/ceo-creation.guard';
 import { ManagerService } from '../services/manager.service';
 import { OrganisationOnboardingService } from '../services/organisation-onboarding.service';
-import { ChangeEmailDto } from '../../identity/dto/change-email.dto';
 
 @ManagerApplication()
 @Controller('rest/v1/managers')
@@ -99,25 +97,11 @@ export class ManagerController {
     return this.managerService.resendInvite(ctx, id);
   }
 
-  @Patch(':id/pending-email')
-  @UseGuards(OrgAdminScopeGuard) // decision 101: a workspace-less caller needs an explicit manager.manage grant (404)
-  @UseGuards(PermissionGuard(PermissionFlag.USER_RESET_PASSWORD))
-  changePendingEmail(@AuthUser() ctx: AuthContext, @Param('id') id: string, @Body() dto: ChangePendingEmailDto) {
-    return this.managerService.changePendingEmail(ctx, id, dto);
-  }
-
   @Post(':id/cancel-invite')
   @HttpCode(HttpStatus.NO_CONTENT)
   @UseGuards(PermissionGuard(PermissionFlag.USER_RESET_PASSWORD))
   cancelInvite(@AuthUser() ctx: AuthContext, @Param('id') id: string) {
     return this.managerService.cancelInvite(ctx, id);
-  }
-
-  /** General "change email" — active or pending, one mutation either way. */
-  @Patch(':id/email')
-  @UseGuards(OrgAdminScopeGuard) // decision 101: a workspace-less caller needs an explicit manager.manage grant (404)
-  changeEmail(@AuthUser() ctx: AuthContext, @Param('id') id: string, @Body() dto: ChangeEmailDto) {
-    return this.managerService.changeEmail(ctx, id, dto);
   }
 
   @Get(':id/timeline')

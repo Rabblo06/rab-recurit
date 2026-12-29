@@ -16,8 +16,6 @@ import { CreateVenueManagerDto } from '../dto/create-venue-manager.dto';
 import { ListVenueManagersDto } from '../dto/list-venue-managers.dto';
 import { UpdateManagerDto } from '../dto/update-manager.dto';
 import { AddNoteDto } from '../../identity/dto/add-note.dto';
-import { ChangeEmailDto } from '../../identity/dto/change-email.dto';
-import { ChangePendingEmailDto } from '../../identity/dto/change-pending-email.dto';
 import { BulkEmailDto } from '../../staff/dto/bulk-email.dto';
 import { AssignVenueTeamStaffDto } from '../dto/assign-venue-team-staff.dto';
 import { ListVenueTeamCandidatesDto } from '../dto/list-venue-team-candidates.dto';
@@ -133,20 +131,10 @@ export class VenueManagerService {
     return this.managerService.resendInvite(ctx, id);
   }
 
-  async changePendingEmail(ctx: AuthContext, id: string, dto: ChangePendingEmailDto) {
-    await this.assertOwnWorkspaceVenueManager(ctx, id);
-    return this.managerService.changePendingEmail(ctx, id, dto, PermissionFlag.VENUE_MANAGER_CREATE);
-  }
-
   async cancelInvite(ctx: AuthContext, id: string) {
     // Same as resendInvite: ManagerService.cancelInvite has no flag re-check yet (owner decision pending).
     await this.assertOwnWorkspaceVenueManager(ctx, id, PermissionFlag.USER_RESET_PASSWORD);
     return this.managerService.cancelInvite(ctx, id);
-  }
-
-  async changeEmail(ctx: AuthContext, id: string, dto: ChangeEmailDto) {
-    await this.assertOwnWorkspaceVenueManager(ctx, id);
-    return this.managerService.changeEmail(ctx, id, dto, PermissionFlag.VENUE_MANAGER_CREATE);
   }
 
   async getTimeline(ctx: AuthContext, id: string) {
