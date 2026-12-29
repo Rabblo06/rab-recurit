@@ -17090,6 +17090,56 @@ the `org-` prefix (including the bare stems `API`/`WWW`/`Crewflow` on the first 
   - `MfaChallengeStep.spec.tsx`, `LoginHandoffLanding.spec.tsx` and `OAuthCallbackComplete.spec.tsx` pin the `ownSignIn` mark on the verify, enrolment confirm and exchange calls.
   - The e2e "multi-tab race 4" is unchanged.
 
+## 2026-12-27 — H87: AI settings writes and high-impact AI approvals no longer ask for a step-up (lane h87, PR h87-2; owner decision H87, 26 Dec 22:38; no SQL)
+
+- **Surface:** `packages/rab-server/src/modules/ai/`. These no longer call `StepUpReauthService.assertRecentStepUp`:
+  - `services/ai-model-settings.service.ts`: model pin / clear and the model policy, `organisation.ai.model.update`;
+  - `services/ai-skill.service.ts`: every skill write and toggle, `organisation.ai.skill.update`;
+  - `services/ai-instructions.service.ts`: set / clear, `organisation.ai.instructions.update`;
+  - `services/ai-agent-authority.service.ts`: every agent, trigger and agent-role write, `organisation.ai.agent.update`;
+  - `actions/ai-proposal.service.ts`: approving a HIGH-impact proposal, `ai.proposal.approve_high_impact`. The proposal view's `requiresStepUp` is now always `false`; the contract field stays.
+
+  Not in this PR: the platform admin's per-organisation AI switch (`ai-admin.service.ts`). #494 is editing that file, so it waits for h87-2b.
+- **Owner decision H87:** "remove the other step-up checks like Twenty, except payroll approval and payment actions, which keep their check." The call-site list is in plan-docs/h87-CALLSITES.md, rows 12-16.
+- **Twenty reference (behaviour only):**
+  - Twenty's only step-up sites are `user/user.resolver.ts:799`, `two-factor-authentication/two-factor-authentication.resolver.ts:333`, `two-factor-authentication/services/two-factor-authentication-recovery.service.ts:116` and `admin-panel/services/admin-panel-server-admin.service.ts:77`.
+  - Its AI equivalents run their access policy only: `metadata-modules/ai/ai-agent/agent.resolver.ts:111/:143/:181`, `metadata-modules/skill/skill.resolver.ts:139/:151/:169/:190/:211`, and `core-modules/workspace/workspace.resolver.ts:198` `updateWorkspace` (`aiModelIdByTier`, `aiAdditionalInstructions`).
+- **Actor → action → consequence considered:**
+  - *A stolen but live CEO session:* it can now pin models, change the model policy (chat and agent level, allowed levels and the AI data residency, `'eu'` ↔ `'global'`: `PUT /ai/settings/model-policy`, `ai-model-settings.service.ts` `updatePolicy`), edit skills, instructions and agents, or approve a high-impact AI proposal without re-entering the password. This is what H87 removes; see the trade-off below.
+  - *A user without `ai.settings` / `ai.agents.manage` / `ai.use`, or a non-CEO with the flag:* still the uniform 404 (`AiSettingsAuthority`, `AiAgentAuthority.assertManagerTx`, `AiProposalAccessService`). RLS writer predicates are unchanged.
+  - *Pay:* no AI write tool touches pay (`touchesPay: false` on every tool in `actions/ai-write-tools.ts`). A pay change would still go through the payroll service's own step-up, which is untouched.
+  - *High impact:* a reason is still required (400 without one). The impact is still recomputed by the server and never lowered.
+  - *Admin Inspect:* each AI authority refuses an inspected context itself (the uniform 404), and `JwtAuthGuard` refuses every write while inspecting (`INSPECT_READ_ONLY`).
+- **SECURITY TRADE-OFF**
+  ```
+  SECURITY TRADE-OFF
+  Decision:   AI settings writes (models, skills, instructions, agents) and high-impact AI proposal approvals run on any
+              live session of an authorised user, with no recent step-up.
+  Reason:     Owner decision H87 (26 Dec 2026): remove the other step-up checks like Twenty; only payroll approval and
+              payment actions keep theirs.
+  Risk:       Someone holding a stolen live CEO session can change the organisation's AI configuration, or approve an
+              AI proposal affecting more than 10 people (a draft shift or a staff note; never pay), without the password.
+              That includes the AI data residency in the model policy (ai-model-settings.service.ts:127-150): switching
+              'eu' to 'global' lets 'global'-region models, not only EU ones, process the organisation's AI requests
+              ('us' models stay refused, and once real data is permitted a non-synthetic organisation resolves EU
+              models only, whatever the setting).
+  Mitigation: Permission flags, the CEO / writer checks, both AI switches, RLS writer predicates, the required reason,
+              server-side impact, and audit rows are unchanged. No AI tool can touch pay. Sessions keep their idle and
+              absolute limits. Admin Inspect stays read-only.
+  Reversal:   Restore the assertRecentStepUp calls (the action names are still in STEP_UP_ACTIONS until tw-be prunes
+              them) and `requiresStepUp: r.impact === 'high'`.
+  ```
+- **Not changed:** payroll approval / finalise / adjustment / holiday-pay step-ups (byte-for-byte); the AI switch (h87-2b).
+- **Follow-ups:**
+  - Web: `rab-front/src/features/ai/AiApprovalCard.tsx:224` keys its "needs a reason and you'll be asked to confirm it's you" line on `requiresStepUp`. It should key on `requiresReason` and drop "confirm it's you".
+  - `@rab/shared` `types/ai-proposals.ts:116` still documents a step-up.
+- **SQL:** none.
+- **Tests:**
+  - `ai-model-settings`, `ai-skill`, `ai-instructions` and `ai-agents` integration specs: each stale-session test is now "a stale session writes, with no step-up refusal", plus ABUSE: the Initial Manager (no flag) on a stale session still gets the uniform 404 and nothing changes.
+  - `ai-proposal` T5-A5: high impact still needs a reason; a stale session approves; ABUSE: without `ai.use` the same approval is 404 and nothing changes.
+  - `ai-proposal` T5-A8: the raised-impact edit still needs a reason.
+  - `lane-d-step-up-adoption`: the eight AI settings and proposal rows leave the stale-session matrix, and `H87_NO_STEP_UP` lists exactly their five actions (`organisation.ai.model.update`, `.skill.update`, `.instructions.update`, `.agent.update`, `ai.proposal.approve_high_impact`). `organisation.ai.update` (the AI switch) keeps its step-up and its row. A new check fails if a listed action still has a matrix row.
+
 ### Admin sign-in like Twenty, PR 7: the optional platform-admin identity proxy (2026-12-26, lane tw-be)
 
 - **What changed.** There are four new optional settings, `SERVER_ADMIN_IDENTITY_ASSERTION_{HEADER,JWKS_URL,ISSUER,AUDIENCE}`,
