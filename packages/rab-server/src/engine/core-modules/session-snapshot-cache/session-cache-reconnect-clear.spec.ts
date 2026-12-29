@@ -4,6 +4,7 @@ import {
   attachSessionCacheReconnectClear,
   isSessionGenerationKey,
   resetSessionCacheGateForTests,
+  sessionCacheClearRefused,
   sessionCacheEpoch,
   sessionCacheGateOpen,
   sessionCacheGateState,
@@ -205,4 +206,26 @@ describe('session-cache reconnect clear (owner H153)', () => {
     expect(isSessionGenerationKey('crewflow:test:usersession:v2:tok:x')).toBe(false);
     expect(isSessionGenerationKey('crewflow:test:usersession:v2:ugen:x')).toBe(true);
   });
+
+  it('review I-4: an overlapping BULLMQ_PREFIX is warned about once at boot (the cache stays off); the line holds no key or prefix', async () => {
+    const client = new FakeClient();
+    attachSessionCacheReconnectClear(client, { envName: 'test', logger, bullmqPrefix: 'crewflow:test:usersession' });
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+    const line = String(logger.warn.mock.calls[0]![0]);
+    expect(line).toContain('bullmq_prefix_overlaps_session_cache');
+    expect(line).not.toMatch(/crewflow:|redis:\/\//);
+    client.back();
+    await flush();
+    expect(sessionCacheGateOpen()).toBe(false); // every clear refuses: fail closed
+    expect(client.scan).not.toHaveBeenCalled();
+
+    resetSessionCacheGateForTests();
+    logger.warn.mockReset();
+    attachSessionCacheReconnectClear(new FakeClient(), { envName: 'test', logger, bullmqPrefix: 'crewflow:test:bull' });
+    expect(logger.warn).not.toHaveBeenCalled();
+    expect(sessionCacheClearRefused('test', undefined)).toBe(false);
+    expect(sessionCacheClearRefused('test', 'crewflow:test')).toBe(true);
+    expect(sessionCacheClearRefused('Bad Env!', undefined)).toBe(true);
+  });
 });
+

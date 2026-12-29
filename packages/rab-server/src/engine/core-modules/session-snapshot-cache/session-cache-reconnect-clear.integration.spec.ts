@@ -128,7 +128,10 @@ describeIfRedis('session-cache reconnect clear (owner H153, real Redis)', () => 
     expect(sessionCacheGateOpen()).toBe(false);
     expect(await admin.exists(...sessionKeys)).toBe(sessionKeys.length);
     for (const [k, v] of Object.entries(keep)) expect(await admin.get(k)).toBe(v);
-    expect(logger.warn.mock.calls[0]![0]).toContain('reconnect_clear_failed');
+    const warned = logger.warn.mock.calls.map((c) => String(c[0]));
+    expect(warned.some((l) => l.includes('bullmq_prefix_overlaps_session_cache'))).toBe(true); // review I-4: said at attach
+    expect(warned.some((l) => l.includes('reconnect_clear_failed'))).toBe(true);
+    for (const l of warned) expect(l).not.toContain(`crewflow:${env}`);
   });
 
   it('L-1: a process start (a fresh client) clears what a previous instance left, before the cache is used', async () => {

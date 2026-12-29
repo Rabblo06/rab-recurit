@@ -58,7 +58,7 @@ const REVIEWED_WITHOUT_DELETE: Readonly<Record<string, string>> = {
   'database/typeorm/core/mfa-schema-sql.ts':
     'SQL text of the MFA SECURITY DEFINER functions; MFA state is not in the cached input, and the TypeScript callers (mfa-management, mfa-login) revoke sessions and bumpUser',
   'database/typeorm/core/mfa-issued-recovery-code-sql.ts':
-    "SQL text from #512: the require_two_factor DDL and ORGANISATION_REQUIRE_TWO_FACTOR_WRITE_SQL. The column is not in the cached input, and its one runtime writer (OrganisationTwoFactorRequirementService) calls securityVersion.bumpOrganisation on a change",
+    "SQL text from #512: the require_two_factor DDL and ORGANISATION_REQUIRE_TWO_FACTOR_WRITE_SQL (require_two_factor, updated_at; neither is in the cached input). The statement is run only by SqlOrganisationTwoFactorRequirementStore.write (engine/core-modules/auth/two-factor/two-factor-stores.ts:154-158), reached only through OrganisationTwoFactorRequirementService.applyTx, which calls securityVersion.bumpOrganisation on a change (organisation-two-factor-requirement.service.ts:108)",
   'database/typeorm/core/worker-dispatch-pointer-sql.ts': "invite expiry: status 'invited' → 'invite_expired' only; an invited account has never signed in, so it has no session",
   'database/typeorm/scripts/generate-workspace-fingerprints.ts': 'offline script against a scratch database',
   'database/typeorm/scripts/migrate/owner-login/owner-login-lifecycle-check.ts': 'migration-time owner-login check (runs before the process serves traffic)',

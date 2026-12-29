@@ -1,4 +1,4 @@
-import { deleteCacheNamespace } from '../../../database/typeorm/scripts/migrate/entity-cache-flush';
+import { deleteCacheNamespace, queuePrefixOverlapsNamespace } from '../../../database/typeorm/scripts/migrate/entity-cache-flush';
 
 /**
  * Owner H153 (28 Dec 09:00), one step on top of Twenty: "when Redis reconnects, clear only the session-cache keys (a scoped
@@ -35,6 +35,15 @@ import { deleteCacheNamespace } from '../../../database/typeorm/scripts/migrate/
 export const RECONNECT_CLEAR_RETRY_MS = 5_000;
 
 export { isSessionGenerationKey } from '../../../database/typeorm/scripts/migrate/entity-cache-flush';
+
+/** True when the scoped clear can never run for this configuration (an invalid env name counts: it refuses too). */
+export function sessionCacheClearRefused(envName: string, bullmqPrefix: string | undefined): boolean {
+  try {
+    return queuePrefixOverlapsNamespace('usersession', envName, bullmqPrefix);
+  } catch {
+    return true;
+  }
+}
 
 /** The ioredis surface the gate uses (events + the two commands of the scoped clear). */
 export interface ReconnectClearClient {
@@ -85,6 +94,13 @@ export function sessionCacheGateState(): { attached: boolean; state: GateState; 
  */
 export function attachSessionCacheReconnectClear(client: ReconnectClearClient, options: ReconnectClearOptions): () => void {
   detachCurrent?.();
+  // Review I-4: a BULLMQ_PREFIX that overlaps the session-cache prefix makes every clear refuse, so the gate never opens
+  // and the cache stays off (fail closed). Say so once at boot; the line names the setting, never a key or a prefix value.
+  if (!options.clear && sessionCacheClearRefused(options.envName, options.bullmqPrefix)) {
+    options.logger.warn(
+      'session cache stays OFF (bullmq_prefix_overlaps_session_cache): BULLMQ_PREFIX overlaps the session-cache key prefix, so the scoped clear always refuses; requests read PostgreSQL. Set BULLMQ_PREFIX outside the session-cache namespace',
+    );
+  }
   const retryMs = options.retryMs ?? RECONNECT_CLEAR_RETRY_MS;
   const clear =
     options.clear ?? ((c: ReconnectClearClient) => deleteCacheNamespace(c as never, 'usersession', options.envName, { bullmqPrefix: options.bullmqPrefix }));

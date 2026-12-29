@@ -84,6 +84,15 @@ export function bullmqKeyPrefixes(envName: string, bullmqPrefix: string | undefi
 }
 
 /**
+ * True when a BullMQ key prefix and the namespace's prefix overlap (either starts with the other): every delete of that
+ * namespace is then refused (queue keys could match). Pure; also used for the session cache's boot warning (review I-4).
+ */
+export function queuePrefixOverlapsNamespace(namespace: FlushableCacheNamespace, envName: string, bullmqPrefix: string | undefined): boolean {
+  const prefix = cacheNamespacePrefix(namespace, envName);
+  return bullmqKeyPrefixes(envName, bullmqPrefix).some((q) => q.startsWith(prefix) || prefix.startsWith(q));
+}
+
+/**
  * Owner decision 6 (2026-12-18): key families a flush must NEVER touch, whatever the namespace: BullMQ, locks and leases,
  * every rate limiter, MFA / step-up state, AI state, realtime, cache invalidation and Worker state. Matched per ':'-separated
  * segment (and by the `rab:` / `bull:` roots), so a cache key is never refused for a substring of a UUID or hash. The cache
@@ -213,7 +222,7 @@ export async function deleteCacheNamespace(
   if (namespace === 'entitycache') throw new CacheFlushError('entitycache is flushed by epoch bump (flushEntityCache), never by delete.');
   const prefix = cacheNamespacePrefix(namespace, envName);
   const queuePrefixes = bullmqKeyPrefixes(envName, options.bullmqPrefix);
-  if (queuePrefixes.some((q) => q.startsWith(prefix) || prefix.startsWith(q))) {
+  if (queuePrefixOverlapsNamespace(namespace, envName, options.bullmqPrefix)) {
     throw new CacheFlushError(`BULLMQ_PREFIX overlaps the ${namespace} cache namespace; refusing to flush (queue keys could match).`);
   }
   const scanCount = options.scanCount ?? 500;
