@@ -10,7 +10,7 @@ export interface ChatComposerProps {
   disabled?: boolean;
   unavailable?: boolean;
   error?: string;
-  inputRef?: RefObject<HTMLTextAreaElement>;
+  inputRef?: RefObject<HTMLTextAreaElement | null>;
   models?: string[];
   model?: string;
   onModelChange?: (model: string) => void;
