@@ -51,6 +51,8 @@ const ALLOWED = Object.freeze({
   // SECURITY DEFINER bodies (rab_secure_owner) — the only write path for these two tables.
   'packages/rab-server/src/database/typeorm/core/host-label-namespace-sql.ts': ['released_host_label'],
   'packages/rab-server/src/database/typeorm/core/login-handoff-sql.ts': ['login_handoff'],
+  // TW-9 (H85): the same login_handoff_create definer, re-created with the 15-minute clamp (SQL-REVIEW §115/§116).
+  'packages/rab-server/src/database/typeorm/core/login-handoff-fifteen-minutes-sql.ts': ['login_handoff'],
   // Session lifecycle owners.
   'packages/rab-server/src/engine/core-modules/auth/token/services/refresh-token.service.ts': ['user_session'],
   'packages/rab-server/src/engine/core-modules/auth/services/session-validity.service.ts': ['user_session'],
