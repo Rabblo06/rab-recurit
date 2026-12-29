@@ -83,12 +83,13 @@ describe('H124 A1: cancel the open own-email change on a password / session rese
     }
   });
 
-  // #557 delta review L2: the three reactions that lock the request row before the user row (the reverse of the
+  // #557 delta review L2: the four reactions that lock the request row before the user row (the reverse of the
   // own-email request()) retry ONCE on a deadlock, as a fresh transaction around the whole runInTenantContext call.
   it.each([
     ['MfaManagementService.confirmEnrolment', './mfa-management.service.ts', 'async confirmEnrolment('],
     ['MfaLoginService.confirmEnrolment', './mfa-login.service.ts', 'async confirmEnrolment('],
     ['MfaManagementService.disable', './mfa-management.service.ts', 'async disable('],
+    ['AuthService.setPassword (forced password change)', './auth.service.ts', 'async setPassword('],
   ])('L2: %s wraps its transaction in retryOnceOnDeadlock', (_name, file, signature) => {
     const method = body(src(file), signature);
     const retry = method.search(/retryOnceOnDeadlock\(\(\) =>\s*this\.tenantContext\.runInTenantContext\(/);

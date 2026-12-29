@@ -15,6 +15,7 @@ import { TenantContextService } from '../../tenant/tenant-context.service';
 import { WorkspaceResolverService } from '../../tenant/workspace-resolver.service';
 import { PlatformAdminService } from '../../platform-admin/platform-admin.service';
 import { cancelOpenEmailChangesTx } from './email-change-security-reset';
+import { retryOnceOnDeadlock } from '../../../utils/retry-once-on-deadlock';
 import { AccountInviteService } from './account-invite.service';
 import { OrganisationAuthProvidersService } from './organisation-auth-providers.service';
 import { SecurityVersionService } from './security-version.service';
@@ -971,7 +972,9 @@ export class AuthService {
    * isn't part of this feature and would need its own endpoint.
    */
   async setPassword(ctx: AuthContext, newPassword: string): Promise<void> {
-    await this.tenantContext.runInTenantContext(ctx, async (manager) => {
+    // #557 delta review L2: a deadlock with a concurrent own-email request() (user row → request row) is retried once,
+    // as a fresh transaction (every check below runs again).
+    await retryOnceOnDeadlock(() => this.tenantContext.runInTenantContext(ctx, async (manager) => {
       // Owner H124 A1, FIRST (#557 delta review I2): the request row is locked before the user row, the order confirm()
       // uses. Any refusal below rolls this back with the rest.
       const emailChangeCancelled = await cancelOpenEmailChangesTx(manager, ctx.userId);
@@ -991,7 +994,7 @@ export class AuthService {
       await this.refreshTokenService.revokeAllForUser(manager, user.id, 'password_changed');
       await this.auditService.record(manager, ctx, AuditAction.PASSWORD_CHANGED, { targetUserId: user.id, metadata: { emailChangeCancelled } });
       await this.sendPasswordUpdatedEmail(manager, ctx.organisationId!, user.id, user.email, user.firstName);
-    });
+    }));
   }
 
   /**
