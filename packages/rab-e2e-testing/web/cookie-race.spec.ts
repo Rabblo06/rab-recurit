@@ -52,9 +52,23 @@ async function pacedGoto(page: Page, url: string): Promise<void> {
   await page.goto(url);
 }
 
-async function login(page: Page, email: string, password: string): Promise<void> {
+/**
+ * BUG-040 (b), like Twenty: a sign-in page loaded while this browser already has a valid session goes to "/" and
+ * shows no form. So a second tab that is to sign in as someone else opens its form first, while signed out, and
+ * completes the sign-in later (`completeLogin`). Setup only: every race step and assertion is unchanged.
+ */
+async function openLoginForm(page: Page): Promise<void> {
   await pacedGoto(page, `${BASE_URL}/login`);
   await page.getByRole('button', { name: 'Continue with email' }).click();
+}
+
+async function login(page: Page, email: string, password: string): Promise<void> {
+  await openLoginForm(page);
+  await completeLogin(page, email, password);
+}
+
+/** The rest of `login`, on a form `openLoginForm` opened. */
+async function completeLogin(page: Page, email: string, password: string): Promise<void> {
   await page.getByLabel('Email').fill(email);
   await page.getByRole('button', { name: 'Continue', exact: true }).click();
   await page.getByLabel('Password', { exact: true }).fill(password);
@@ -196,6 +210,10 @@ test('cookie race 4: a logout fired from Tab A racing Tab B logging in as Manage
   const tabA = await context.newPage();
   const tabB = await context.newPage();
 
+  // Tab B's sign-in form is open (signed out) before Tab A signs in: see `openLoginForm`. Loading it after the
+  // logout is fired would make the page-load check race the logout too, and a check that still finds A's session
+  // goes to "/" with no form (BUG-040 (b)).
+  await openLoginForm(tabB);
   await login(tabA, MANAGER_A_EMAIL, PASSWORD);
   await openSettingsProfileInApp(tabA);
   const meA = await tabA.request.get(`${API_ORIGIN}/rest/v1/auth/me`);
@@ -215,7 +233,7 @@ test('cookie race 4: a logout fired from Tab A racing Tab B logging in as Manage
     { sessionId: aSessionId, apiOrigin: API_ORIGIN },
   );
 
-  await login(tabB, MANAGER_C_EMAIL, PASSWORD);
+  await completeLogin(tabB, MANAGER_C_EMAIL, PASSWORD);
   await logoutPromise.catch(() => {});
 
   // Decisive, regardless of how the race actually resolved: C is still fully authenticated and
@@ -237,6 +255,8 @@ test('cookie race 5: a reload-triggered bootstrap on Tab A racing Tab B logging 
   const tabA = await context.newPage();
   const tabB = await context.newPage();
 
+  // Tab B's sign-in form is open (signed out) before Tab A signs in: see `openLoginForm`.
+  await openLoginForm(tabB);
   await login(tabA, MANAGER_A_EMAIL, PASSWORD);
 
   // Fired and left running, no gate — a real reload competing with real timing against Tab Bs login.
@@ -244,7 +264,7 @@ test('cookie race 5: a reload-triggered bootstrap on Tab A racing Tab B logging 
   await paceSignedOutPageLoad();
   const reloadPromise = tabA.goto(`${BASE_URL}/settings/profile`).catch(() => {});
 
-  await login(tabB, MANAGER_C_EMAIL, PASSWORD);
+  await completeLogin(tabB, MANAGER_C_EMAIL, PASSWORD);
   await reloadPromise;
   await tabA.waitForTimeout(1000);
 
