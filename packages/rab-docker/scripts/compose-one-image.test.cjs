@@ -673,6 +673,29 @@ test('DENIAL option A: db-setup missing, on another image, with another entrypoi
   m = good();
   m.services['db-setup'].environment.CREWFLOW_DB_WAIT_SECONDS = '${CREWFLOW_DB_WAIT_SECONDS:-5}';
   refused(m, /db-setup: CREWFLOW_DB_WAIT_SECONDS is not the committed/);
+  // The KEY=value list form Compose renders once an override adds keys to db-setup (the DigitalOcean A13 CA path): the same
+  // rule, read from the list: the committed expression passes; missing, another value, or a bare key is refused.
+  m = good();
+  m.services['db-setup'].environment = [`CREWFLOW_DB_WAIT_SECONDS=${WAIT_SECONDS_EXPR}`, 'PG_SSL_CA_CERT_PATH=/run/secrets/do-pg-ca.crt'];
+  assert.deepEqual(checkModel(m, 'list'), []);
+  m.services['db-setup'].environment = ['PG_SSL_CA_CERT_PATH=/run/secrets/do-pg-ca.crt'];
+  refused(m, /db-setup: CREWFLOW_DB_WAIT_SECONDS is missing/);
+  m.services['db-setup'].environment = ['CREWFLOW_DB_WAIT_SECONDS=${CREWFLOW_DB_WAIT_SECONDS:-5}'];
+  refused(m, /db-setup: CREWFLOW_DB_WAIT_SECONDS is not the committed/);
+  m.services['db-setup'].environment = ['CREWFLOW_DB_WAIT_SECONDS'];
+  refused(m, /db-setup: CREWFLOW_DB_WAIT_SECONDS is not the committed/);
+  // The deployed-model mode (renderedWait null: any value db-setup.sh accepts) refuses a bare key too, in both forms.
+  {
+    const { dbSetupStartProblems } = require('./db-setup-wait.cjs');
+    for (const environment of [['CREWFLOW_DB_WAIT_SECONDS'], { CREWFLOW_DB_WAIT_SECONDS: null }]) {
+      const svc = good().services;
+      svc['db-setup'].environment = environment;
+      assert.ok(dbSetupStartProblems(svc, { requireWait: true, renderedWait: null }).some((x) => /CREWFLOW_DB_WAIT_SECONDS is not the committed .*bare key/.test(x)), JSON.stringify(environment));
+    }
+    const svc = good().services;
+    svc['db-setup'].environment = ['CREWFLOW_DB_WAIT_SECONDS=120'];
+    assert.deepEqual(dbSetupStartProblems(svc, { requireWait: true, renderedWait: null }), []);
+  }
   m = good();
   m.services['db-setup'].init = true;
   refused(m, /db-setup: init: true is refused/);

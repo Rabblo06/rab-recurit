@@ -12,6 +12,7 @@ import { ConnectionBudgetError, readDeploymentShape } from '../../../database/ru
 import { parseTimerTriggerKinds } from '../../worker-shared/timer-trigger.contract';
 import { runtimeDbConfigProblems } from '../../../database/owner-login/runtime-db-config';
 import { isProductionRuntime, rateLimitBypassProductionProblem } from '../throttler/rate-limit-bypass';
+import { adminIdentityAssertionConfigProblems } from '../platform-admin/identity-assertion/admin-identity-assertion.config';
 import { assertPdfNativeMemoryFits, parsePdfNativeMemoryBudgetMb, PDF_NATIVE_CONCURRENCY_DEFAULT } from '../../worker-shared/pdf-native-memory.contract';
 import { parseWorkerShutdownTimeoutMs } from '../../worker-shared/worker-shutdown-timeout.contract';
 import { ATTENDANCE_STAFF_CLOCK_IN_EARLY_MINUTES, ATTENDANCE_STAFF_CLOCK_OUT_GRACE_MINUTES } from '../upgrade/upgrade-commands/0-7/attendance-staff-punch-guard';
@@ -251,6 +252,14 @@ ${(error as Error).message}`);
     throw new Error(`Invalid environment configuration:\n${aiProblems.join('\n')}`);
   }
 
+  // Admin sign-in like Twenty, PR 7: the platform-admin identity proxy is all or nothing (as Twenty's
+  // config-variables.ts:2907-2917). A partial or unusable configuration must never leave platform admins unchecked, so it
+  // refuses to boot in every environment. Names only, never values.
+  const assertionProblems = adminIdentityAssertionConfigProblems(validated, isProductionRuntime(config as Record<string, string | undefined>));
+  if (assertionProblems.length > 0) {
+    throw new Error(`Invalid environment configuration:\n${assertionProblems.join('\n')}`);
+  }
+
   // Issuer overrides exist only for local mock identity providers in tests — never in production.
   if (validated.NODE_ENV === 'production' && (validated.AUTH_GOOGLE_ISSUER_URL || validated.AUTH_MICROSOFT_ISSUER_URL)) {
     throw new Error(
@@ -276,19 +285,21 @@ ${(error as Error).message}`);
   // unauthenticated Redis outside a private network, and a remote Redis without TLS, for REDIS_URL and REDIS_QUEUE_URL.
   // Variable names and the rule only, never the URL, host or password (redis-connection-profiles.ts).
   const redisProblems = isProductionRuntime(config as Record<string, string | undefined>) ? redisProductionProblems(validated, config as Record<string, string | undefined>) : [];
+  const loginWindowProblems = isProductionRuntime(config as Record<string, string | undefined>) ? loginWindowProductionProblems(validated) : [];
   if (validated.NODE_ENV === 'production') {
     const problems = [
       ...productionConfigurationProblems(validated),
       ...(databaseProblem ? [databaseProblem] : []),
       ...(rateLimitBypassProblem ? [rateLimitBypassProblem] : []),
       ...redisProblems,
+      ...loginWindowProblems,
     ];
     if (problems.length > 0) {
       throw new Error(`Invalid environment configuration for production:\n${problems.join('\n')}`);
     }
-  } else if (rateLimitBypassProblem || offlineProblem || redisProblems.length > 0) {
+  } else if (rateLimitBypassProblem || offlineProblem || redisProblems.length > 0 || loginWindowProblems.length > 0) {
     // RAB_RUNTIME_ENV or DB_TARGET says production while NODE_ENV does not: still a production runtime for these rules.
-    const problems = [rateLimitBypassProblem, offlineProblem, ...redisProblems].filter((p): p is string => Boolean(p));
+    const problems = [rateLimitBypassProblem, offlineProblem, ...redisProblems, ...loginWindowProblems].filter((p): p is string => Boolean(p));
     throw new Error(`Invalid environment configuration for production:\n${problems.join('\n')}`);
   } else if (databaseProblem) {
     throw new Error(`Invalid environment configuration:\n${databaseProblem}`);
@@ -408,6 +419,24 @@ export function productionConfigurationProblems(env: EnvironmentVariables): stri
   } else {
     const broad = cidrs.filter(isOverBroadCidr);
     if (broad.length > 0) problems.push(`TRUSTED_PROXY_CIDRS contains over-broad range(s) (${broad.length}): anyone inside them could choose their own client IP. Use the exact proxy addresses (IPv4 /16 or narrower, IPv6 /48 or narrower).`);
+  }
+  return problems;
+}
+
+/** Twenty's password sign-in window (`password-sign-in-rate-limit.constant.ts`): the production floor for every AUTH_LOGIN_*_WINDOW_SECONDS. */
+export const LOGIN_WINDOW_FLOOR_SECONDS = 900;
+
+/**
+ * #503 review I6b: in a production runtime the password sign-in windows are never shorter (looser) than Twenty's
+ * 15 minutes. The bursts are capped at Twenty's values by @Max in every environment (environment-variables.ts). Applied
+ * through `isProductionRuntime` (any of NODE_ENV, RAB_RUNTIME_ENV, DB_TARGET), not NODE_ENV alone. Names and values only.
+ */
+export function loginWindowProductionProblems(env: Pick<EnvironmentVariables, 'AUTH_LOGIN_EMAIL_IP_WINDOW_SECONDS' | 'AUTH_LOGIN_IP_WINDOW_SECONDS' | 'AUTH_LOGIN_ACCOUNT_WINDOW_SECONDS'>): string[] {
+  const problems: string[] = [];
+  for (const key of ['AUTH_LOGIN_EMAIL_IP_WINDOW_SECONDS', 'AUTH_LOGIN_IP_WINDOW_SECONDS', 'AUTH_LOGIN_ACCOUNT_WINDOW_SECONDS'] as const) {
+    if (env[key] < LOGIN_WINDOW_FLOOR_SECONDS) {
+      problems.push(`${key}=${env[key]} is shorter than ${LOGIN_WINDOW_FLOOR_SECONDS} seconds, which refills sign-in attempts faster than Twenty's 15-minute window. Use ${LOGIN_WINDOW_FLOOR_SECONDS} or more.`);
+    }
   }
   return problems;
 }

@@ -30,6 +30,7 @@ import { ForgotPasswordDto } from '../dto/forgot-password.dto';
 import { LoginDto } from '../dto/login.dto';
 import { RefreshDto } from '../dto/refresh.dto';
 import { LogoutDto } from '../dto/logout.dto';
+import { AllowWithoutAdminIdentityAssertion } from '../guards/allow-without-admin-identity-assertion.decorator';
 import { ResetPasswordDto } from '../dto/reset-password.dto';
 import { SetPasswordDto } from '../dto/set-password.dto';
 import { AuthenticatedRequest, JwtAuthGuard } from '../guards/jwt-auth.guard';
@@ -400,6 +401,8 @@ export class AuthController {
 
   @Post('logout')
   @HttpCode(HttpStatus.NO_CONTENT)
+  // #509 review M1: an admin refused by the identity proxy can still sign out. The only route allowed this.
+  @AllowWithoutAdminIdentityAssertion()
   @UseGuards(JwtAuthGuard)
   async logout(
     @Body() dto: LogoutDto,
@@ -459,8 +462,9 @@ export class AuthController {
   @HttpCode(HttpStatus.OK)
   @Throttle(AUTH_THROTTLE)
   @RateLimitRequired()
-  async resetPassword(@Body() dto: ResetPasswordDto) {
-    return this.authService.resetPassword(dto);
+  async resetPassword(@Body() dto: ResetPasswordDto, @Req() request: AuthenticatedRequest) {
+    // The client address only picks which (email, IP) sign-in bucket the committed reset refills (Twenty parity).
+    return this.authService.resetPassword(dto, { ip: resolveClientIp(request, this.env.trustedProxyCidrs) });
   }
 
   @Post('activate-account')

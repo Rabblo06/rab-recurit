@@ -176,6 +176,13 @@ function harness(
       applicationTarget: 'staff_app',
     })),
   };
+  // Twenty parity (row 6): resetPassword refills the sign-in limiter AFTER its transaction. Records whether it was still open.
+  const refillCalls: Array<{ email: string; ip: string | undefined; inTransaction: boolean }> = [];
+  const loginLimiter = {
+    refillAfterPasswordReset: jest.fn(async (email: string, ip: string | undefined) => {
+      refillCalls.push({ email, ip, inTransaction });
+    }),
+  };
   const auth = new AuthService(
     dataSource as never,
     tenantContext as never,
@@ -196,7 +203,7 @@ function harness(
     undefined as never,
     providers,
     { bumpUser: jest.fn(async () => undefined) } as never,
-    undefined as never,
+    loginLimiter as never,
     undefined as never,
     undefined as never,
     undefined as never,
@@ -208,6 +215,7 @@ function harness(
     isPlatformAdmin,
     isPlatformAdminTx,
     getEffective,
+    refillCalls,
     transactions: () => transactions,
   };
 }
@@ -264,6 +272,21 @@ describe('auth flows never ask the pool for a second connection while holding on
         userId: USER,
       });
       expect(h.transactions()).toBe(1);
+    });
+
+    it('Twenty parity (row 6): a committed reset refills the sign-in limiter once, after the transaction, with the email and client IP', async () => {
+      const h = harness();
+      await h.auth.resetPassword({ token: 'reset-token', newPassword: STRONG_PASSWORD }, { ip: '203.0.113.9' });
+      expect(h.refillCalls).toEqual([{ email: 'person@example.test', ip: '203.0.113.9', inTransaction: false }]);
+    });
+
+    it('a refused reset refills nothing (denial)', async () => {
+      const h = harness({ orgPasswordEnabled: false, roles: ['manager'] });
+      await expect(h.auth.resetPassword({ token: 'reset-token', newPassword: STRONG_PASSWORD }, { ip: '203.0.113.9' })).rejects.toThrow(BadRequestException);
+      const weak = harness();
+      await expect(weak.auth.resetPassword({ token: 'reset-token', newPassword: 'short' }, { ip: '203.0.113.9' })).rejects.toThrow(BadRequestException);
+      expect(h.refillCalls).toEqual([]);
+      expect(weak.refillCalls).toEqual([]);
     });
 
     it('CF-06 denial unchanged: organisation password sign-in off, a manager-tier identity is refused (no password set)', async () => {
