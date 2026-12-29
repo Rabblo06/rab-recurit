@@ -126,8 +126,11 @@ const TABLES: readonly TableSpec[] = [
   {
     table: 'worker_event',
     purgeFn: 'core.purge_terminal_worker_event',
+    // BUG-014 (SQL-REVIEW §97 C.1): core.purge_terminal_worker_event never deletes a `no_show` row (the live provisional
+    // no-show flag), so report mode does not count one either.
     countSql: `SELECT count(*)::int AS n FROM core.worker_event
                 WHERE status IN ('completed', 'failed', 'cancelled')
+                  AND event_type <> 'no_show'
                   AND coalesce(processed_at, last_error_at, updated_at) < now() - make_interval(days => $1)
                   AND workspace_id IS NOT DISTINCT FROM core.current_workspace()`,
     workspaceTagged: true,
