@@ -59,6 +59,9 @@ it('archive asks for confirmation first, then calls the NAMED action (never a st
   expect(within(dialog).getByText('Archive venue?')).toBeInTheDocument();
   await userEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
   expect(mock.post).not.toHaveBeenCalled();
+  // The cancelled dialog plays its exit animation with pointer events off (ModalFrame), so reopening before it has
+  // gone can find that closing dialog and its unclickable buttons. Wait until it has left the page first.
+  await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument());
 
   await userEvent.click(screen.getByRole('button', { name: 'Archive Venue A' }));
   await userEvent.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Archive' }));
