@@ -43,14 +43,17 @@ BEGIN
        AND (n.read_at IS NOT NULL OR n.created_at < pg_catalog.now() - p_unread_retention);
     RETURN v_n;
   END IF;
-  WITH d AS (
+  WITH batch AS MATERIALIZED (
+    SELECT n.id FROM core.notification n
+     WHERE n.organisation_id = v_org
+       AND n.created_at < pg_catalog.now() - p_read_retention
+       AND (n.read_at IS NOT NULL OR n.created_at < pg_catalog.now() - p_unread_retention)
+     ORDER BY n.created_at
+     LIMIT p_batch FOR UPDATE SKIP LOCKED
+  ), d AS (
     DELETE FROM core.notification o
-     WHERE o.id IN (SELECT n.id FROM core.notification n
-                     WHERE n.organisation_id = v_org
-                       AND n.created_at < pg_catalog.now() - p_read_retention
-                       AND (n.read_at IS NOT NULL OR n.created_at < pg_catalog.now() - p_unread_retention)
-                     ORDER BY n.created_at
-                     LIMIT p_batch FOR UPDATE SKIP LOCKED)
+     USING batch b
+     WHERE o.id = b.id
        AND o.organisation_id = v_org
     RETURNING o.organisation_id, o.user_id
   ), bump AS (
@@ -105,13 +108,17 @@ BEGIN
                         WHERE rt.family_id = s.id AND rt.revoked_at IS NULL AND rt.family_expires_at > pg_catalog.now());
     RETURN v_n;
   END IF;
+  WITH batch AS MATERIALIZED (
+    SELECT s.id FROM core.user_session s
+     WHERE LEAST(s.revoked_at, s.absolute_expires_at, s.idle_expires_at) < pg_catalog.now() - p_retention
+       AND NOT EXISTS (SELECT 1 FROM core.refresh_token rt
+                        WHERE rt.family_id = s.id AND rt.revoked_at IS NULL AND rt.family_expires_at > pg_catalog.now())
+     ORDER BY LEAST(s.revoked_at, s.absolute_expires_at, s.idle_expires_at)
+     LIMIT p_batch FOR UPDATE SKIP LOCKED
+  )
   DELETE FROM core.user_session o
-   WHERE o.id IN (SELECT s.id FROM core.user_session s
-                   WHERE LEAST(s.revoked_at, s.absolute_expires_at, s.idle_expires_at) < pg_catalog.now() - p_retention
-                     AND NOT EXISTS (SELECT 1 FROM core.refresh_token rt
-                                      WHERE rt.family_id = s.id AND rt.revoked_at IS NULL AND rt.family_expires_at > pg_catalog.now())
-                   ORDER BY LEAST(s.revoked_at, s.absolute_expires_at, s.idle_expires_at)
-                   LIMIT p_batch FOR UPDATE SKIP LOCKED);
+   USING batch b
+   WHERE o.id = b.id;
   GET DIAGNOSTICS v_n = ROW_COUNT; RETURN v_n;           -- login_handoff rows go with them (ON DELETE CASCADE)
 END; $f$;
 ALTER FUNCTION core.worker_cleanup_user_sessions(interval, integer, boolean) OWNER TO rab_secure_owner;
@@ -151,12 +158,16 @@ BEGIN
        AND NOT EXISTS (SELECT 1 FROM core.audit_ship_pending p WHERE p.stream = 'login_failed' AND p.row_id = h.id);
     RETURN v_n;
   END IF;
+  WITH batch AS MATERIALIZED (
+    SELECT h.id FROM core.login_history h
+     WHERE h.created_at < pg_catalog.now() - p_retention
+       AND NOT EXISTS (SELECT 1 FROM core.audit_ship_pending p WHERE p.stream = 'login_failed' AND p.row_id = h.id)
+     ORDER BY h.created_at
+     LIMIT p_batch FOR UPDATE SKIP LOCKED
+  )
   DELETE FROM core.login_history o
-   WHERE o.id IN (SELECT h.id FROM core.login_history h
-                   WHERE h.created_at < pg_catalog.now() - p_retention
-                     AND NOT EXISTS (SELECT 1 FROM core.audit_ship_pending p WHERE p.stream = 'login_failed' AND p.row_id = h.id)
-                   ORDER BY h.created_at
-                   LIMIT p_batch FOR UPDATE SKIP LOCKED);
+   USING batch b
+   WHERE o.id = b.id;
   GET DIAGNOSTICS v_n = ROW_COUNT; RETURN v_n;
 END; $f$;
 ALTER FUNCTION core.worker_cleanup_login_history(interval, integer, boolean) OWNER TO rab_secure_owner;
