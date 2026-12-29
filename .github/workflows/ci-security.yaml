@@ -286,6 +286,13 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }} # read-only lookups of the actions' public repositories
         run: node tools/check-action-pins.cjs --remote
+      # Owner CI capacity (b), 2026-12-27: drafts run light, the full suite runs before a PR goes ready. This proves no
+      # required gate (ci-e2e, ci-server, ci-pdf-equality) can report success for a light run, and that ready_for_review
+      # and the ci-full label always start the full run. It runs on every pull request, draft or not.
+      - name: Light-draft / full-ready CI, the check's own tests
+        run: node --test tools/check-ci-full-run-gates.test.cjs
+      - name: No required gate can pass a light draft run
+        run: node tools/check-ci-full-run-gates.cjs
 
   # Phase B (B6-A/B7): the deployment configuration, without a database: the API start scripts (api-prestart.sh / start.sh
   # never migrate, refuse migration credentials), every committed compose definition that runs the Worker (O1: the one
