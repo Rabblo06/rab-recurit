@@ -17378,6 +17378,19 @@ Reversal:   drop the `known` check in admit() so the account bucket is always ch
 - **SQL:** none. One existing-pattern read, `SELECT email::text FROM core."user" WHERE id = $1 AND deleted_at IS NULL`,
   runs under the admin's own tenant context (`crewflow_app`, RLS applies).
 - **Tests:**
+  - `AdminRightsDialog.spec.tsx`:
+    - the key equals `MFA_STATUS_KEY`;
+    - code-only field;
+    - loading → nothing sent;
+    - off → the set-up-first state, and a forced submit sends nothing;
+    - unreadable → field shown;
+    - each of the three refusals, with the code cleared and the reason kept;
+    - a code that isn't 6 digits is never sent;
+    - both requests carry the opt-out;
+    - the real-interceptor test.
+  - `AdminActionsFeedback.spec.tsx` and `GeneralTab.spec.tsx`: grant and remove send `{ reason, code }` with no `/auth/step-up` call, and a `LAST_PLATFORM_ADMIN` refusal clears the spent code.
+  - `AdminActionDialogUnchanged.spec.tsx`: the other callers are unchanged.
+
   - `platform-admin/identity-assertion/admin-identity-assertion.service.spec.ts` uses real keys and signatures. Accepted:
     the right RS256 and ES256 assertions. Refused with 403: missing, empty, wrong email, look-alike email, no email,
     expired, no `exp`, future `nbf`, wrong audience, wrong issuer, bad signature, tampered payload, `alg: none`, HS256
@@ -17543,6 +17556,7 @@ Reversal:   unset the four variables.
   place, each marked "corrected 2026-12-29, #569": the CEO-strips-a-platform-admin refusal ("mirroring the former admin
   reset") and the revoke-on-disable test gap. The removed `adminReset` also called `issuedCodes.revokeAllForUser`.
   Nothing else in main depended on that, and the break-glass reset (#580) must do the same revoke itself.
+
 
 ## 2026-12-27 — No one changes another person's email; new backup codes need a fresh code; step-up password limit (admin sign-in PR 6, owner H103 + R.2; branch tw-be/pr6-step-up-scope; no SQL)
 
