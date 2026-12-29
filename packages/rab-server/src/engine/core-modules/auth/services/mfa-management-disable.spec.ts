@@ -7,7 +7,6 @@ import { AuthContext } from '../../tenant/auth-context.interface';
 import { TenantContextService } from '../../tenant/tenant-context.service';
 import { RefreshTokenService } from '../token/services/refresh-token.service';
 import { IssuedRecoveryCodeStore, OrganisationTwoFactorRequirementStore } from '../two-factor/two-factor-stores';
-import { LoginAttemptLimiterService } from './login-attempt-limiter.service';
 import { LoginSecondFactorPolicyService } from './login-second-factor-policy.service';
 import { MfaFactorService } from './mfa-factor.service';
 import { MfaLoginService } from './mfa-login.service';
@@ -85,7 +84,6 @@ function harness(o: { switchOn?: boolean; switchOnInTx?: boolean; factorOn?: boo
     securityVersion as unknown as SecurityVersionService,
     {} as PlatformAdminService,
     { get: () => undefined } as unknown as EnvironmentService,
-    {} as LoginAttemptLimiterService,
     notices as unknown as MfaSecurityNoticeService,
     {} as OidcReauthService,
     issuedCodes as unknown as IssuedRecoveryCodeStore,
