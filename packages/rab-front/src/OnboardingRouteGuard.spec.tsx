@@ -65,6 +65,13 @@ beforeEach(() => {
   markUnauthenticated();
 });
 
+// The mid-flow tests are the first to need the lazy CreateProfileScreen route. Loading that module (compiled on first
+// use, slow on a cold CI runner) inside findByText's 1 s window could time out. Load it once up front so the timed
+// wait covers only the guard and the render. The route stays lazy in the app; the waits and assertions are unchanged.
+beforeAll(async () => {
+  await import('./features/onboarding/CreateProfileScreen');
+});
+
 describe('OnboardingRouteGuard — browser Back after completed onboarding', () => {
   it('a completed workspace landing on /onboarding/profile (e.g. via Back) is signed out, not shown the stale form', async () => {
     mockApi.get.mockImplementation((url: string) => {
