@@ -65,6 +65,10 @@ const H87_NO_STEP_UP: readonly string[] = [
   'organisation.suspend',
   'organisation.reactivate',
   'platform.email.replay',
+  // h87-4 (#561, custom roles): role create, update and delete.
+  'role.create',
+  'role.update',
+  'role.delete',
 ];
 
 describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
@@ -153,9 +157,6 @@ describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
       { token: adminToken, actor: admin, method: 'patch', path: `/rest/v1/admin/organisations/${org.id}/settings/security`, body: { passwordAuthEnabled: true }, action: 'organisation.auth_providers.update' },
       // SMTP-TLS-01 follow-up (#373 review F1): the SMTP test can use the stored password, so it needs a fresh step-up too.
       { token: capable2fa.token, actor: capable, method: 'post', path: `/rest/v1/admin/inspect/${capableTarget.userId}`, action: 'platform.admin_inspect.start', mfa: true },
-      { token: mgrToken, actor: manager, method: 'post', path: '/rest/v1/roles', body: { name: `R ${randomUUID().slice(0, 6)}`, assignableToMembers: true, readAllObjects: false, objects: [] }, action: 'role.create' },
-      { token: mgrToken, actor: manager, method: 'put', path: `/rest/v1/roles/${someone}`, body: { name: 'X', assignableToMembers: true, readAllObjects: false, objects: [] }, action: 'role.update' },
-      { token: mgrToken, actor: manager, method: 'delete', path: `/rest/v1/roles/${someone}`, action: 'role.delete' },
       { token: mgrToken, actor: manager, method: 'post', path: `/rest/v1/staff/${staff.profileId}/deactivate`, action: 'user.deactivate' },
       { token: mgrToken, actor: manager, method: 'post', path: `/rest/v1/staff/${staff.profileId}/reactivate`, action: 'user.reactivate' },
       { token: mgrToken, actor: manager, method: 'post', path: `/rest/v1/staff/${staff.profileId}/reset-password`, action: 'user.password_reset' },
@@ -302,19 +303,18 @@ describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
     const secret = secretFromOtpauth(started.body.otpauthUri);
     expect((await http().post('/rest/v1/auth/mfa/enrolment/confirm').set(bearer(setup)).send({ code: codeAt(secret, -1) })).status).toBe(200);
     // Enrolling ended every OTHER session; this one's (password-only) sign-in grant no longer satisfies an MFA account.
-    const roleBody = () => ({ name: `M ${randomUUID().slice(0, 6)}`, assignableToMembers: true, readAllObjects: false, objects: [] });
-    const refused = await http().post('/rest/v1/roles').set(bearer(setup)).send(roleBody());
-    expect(refused.status).toBe(403);
-    expect(refused.body).toMatchObject({ code: 'STEP_UP_REQUIRED', mfa: true });
+    // Owner H87: roles (the probe this used) no longer ask for a step-up, so the session's grant is checked directly.
+    const gated = () => stepUp.assertRecentStepUp({ organisationId: who.organisationId, workspaceId: who.workspaceId, userId: who.userId, sessionId: sidOf(setup) });
+    await expect(gated()).rejects.toMatchObject({ response: { code: 'STEP_UP_REQUIRED', mfa: true } });
 
     const passwordOnly = await stepUpWith(setup, { currentPassword: who.password });
     expect(passwordOnly.status).toBe(403);
     expect(passwordOnly.body.code).toBe('STEP_UP_MFA_INVALID');
-    expect((await http().post('/rest/v1/roles').set(bearer(setup)).send(roleBody())).status).toBe(403);
+    await expect(gated()).rejects.toMatchObject({ response: { code: 'STEP_UP_REQUIRED' } });
 
     const code = codeAt(secret, 0);
     expect((await stepUpWith(setup, { currentPassword: who.password, code })).status).toBe(200);
-    expect((await http().post('/rest/v1/roles').set(bearer(setup)).send(roleBody())).status).toBe(201);
+    await expect(gated()).resolves.toBeUndefined();
     // Replay: the same code cannot mint a second grant (the step is burned).
     await redis.client.del(grantKey(sidOf(setup)));
     const replay = await stepUpWith(setup, { currentPassword: who.password, code });
