@@ -16325,6 +16325,16 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   - `env.validation.personal-data-retention.spec.ts` covers the env settings.
   - The never-delete, daily-retention unit and daily-retention integration specs are extended.
   - The posture goldens are updated.
+- **R-10 (SQL-REVIEW-DB-PRS §147, owner H162 2026-12-28; the BUG-046 pattern).** Finding: the N1/N2, N3 and N4 DELETEs were
+  `WHERE id IN (SELECT ... LIMIT p_batch FOR UPDATE SKIP LOCKED)`. Under a nested-loop semi join the LIMIT subquery is rescanned
+  per outer row, LockRows skips the rows the same command already deleted, and the LIMIT refills, so one call could delete
+  the whole eligible backlog instead of p_batch (actor: the daily retention job → consequence: the per-call and per-run caps
+  do not hold). Fix: §147's text exactly: each DELETE takes its ids from `WITH batch AS MATERIALIZED (... LIMIT p_batch FOR
+  UPDATE SKIP LOCKED)`, `USING batch`. A CTE Scan rescan re-reads the stored result, so a call deletes at most p_batch under
+  any plan. Eligibility predicates, grants, owners and definers are unchanged; only the three body hashes in the PG16 / 17 /
+  18 goldens change. Test: `retention-purge-functions.integration.spec.ts` "R-10 (§147)": per function, as configured and
+  with the BUG-046 plan forced (test-only, rolled back: planner switches off, an index on the ORDER BY key, a pg_temp copy of
+  the previous body that must delete more than p_batch in one call), every call returns min(p_batch, left) and the survivors stay.
 
 ## 2026-12-27 — BUG-043: the schema roles lose the unused UPDATE / DELETE on core.login_history (LoginHistoryRevokeUnusedWrites1786724750000; owner H136, SQL-REVIEW-DB-PRS §134 exactly; branch fix/bug-043-login-history-revoke)
 
