@@ -189,6 +189,17 @@ export interface CacheNamespaceDeleteResult {
 }
 
 /**
+ * The F-1 generation counters of the session-snapshot cache (`usersession:v2:{sgen|ugen|ogen}:`). They hold no session
+ * data, only a number that must never go backwards: deleting one lets a fill that read the counter as absent before a
+ * revoke store its pre-revoke answer after the revoke's INCR (counter 1, deleted, reads absent again: an ABA on the
+ * fence). So EVERY delete of the `usersession` namespace keeps them (the Redis-reconnect clear and `cache:flush
+ * usersession` alike, review-552-H153 L-3); they expire on their own TTL. Every entry (`v1:*`, `v2:tok`, `v2:bsid`) goes.
+ */
+export function isSessionGenerationKey(key: string): boolean {
+  return /:usersession:v2:(?:sgen|ugen|ogen):/.test(key);
+}
+
+/**
  * Step 6: deletes one delete-able cache namespace (usersession, authctx, metadata) by SCAN MATCH over its exact prefix and
  * UNLINK in batches. Refuses `entitycache` (that namespace is flushed by epoch bump, flushEntityCache) and a BULLMQ_PREFIX
  * that overlaps the namespace. Never reads a value; never prints a key.
@@ -197,13 +208,7 @@ export async function deleteCacheNamespace(
   redis: Pick<Redis, 'scan' | 'unlink'>,
   namespace: FlushableCacheNamespace,
   envName: string,
-  options: {
-    bullmqPrefix?: string;
-    scanCount?: number;
-    batchSize?: number;
-    /** Narrows the delete further (never widens it): a key this answers true for is left alone and counted as skipped. */
-    keepKey?: (key: string) => boolean;
-  } = {},
+  options: { bullmqPrefix?: string; scanCount?: number; batchSize?: number } = {},
 ): Promise<CacheNamespaceDeleteResult> {
   if (namespace === 'entitycache') throw new CacheFlushError('entitycache is flushed by epoch bump (flushEntityCache), never by delete.');
   const prefix = cacheNamespacePrefix(namespace, envName);
@@ -221,7 +226,7 @@ export async function deleteCacheNamespace(
     const [next, keys] = await redis.scan(cursor, 'MATCH', `${prefix}*`, 'COUNT', scanCount);
     cursor = next;
     scannedKeys += keys.length;
-    const doomed = keys.filter((k) => isFlushableKey(k, prefix, queuePrefixes) && !options.keepKey?.(k));
+    const doomed = keys.filter((k) => isFlushableKey(k, prefix, queuePrefixes) && !(namespace === 'usersession' && isSessionGenerationKey(k)));
     skippedKeys += keys.length - doomed.length;
     for (let i = 0; i < doomed.length; i += batchSize) {
       deletedKeys += Number(await redis.unlink(...doomed.slice(i, i + batchSize)));

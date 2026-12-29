@@ -96,11 +96,11 @@ describeIfRedis('session-cache reconnect clear (owner H153, real Redis)', () => 
   });
 
   it('a reconnect removes only the session-cache entries; queue, lock and rate-limit keys survive; the gate opens after', async () => {
+    attachSessionCacheReconnectClear(client as unknown as ReconnectClearClient, { envName: env, logger });
+    await waitFor(() => sessionCacheGateOpen()); // L-1: the first connection's own clear (nothing planted yet)
     const keep = survivors();
     for (const [k, v] of Object.entries(keep)) await admin.set(k, v, 'EX', 600);
     for (const k of sessionKeys) await admin.set(k, 'session', 'EX', 600);
-    attachSessionCacheReconnectClear(client as unknown as ReconnectClearClient, { envName: env, logger });
-    expect(sessionCacheGateOpen()).toBe(true);
 
     const closedSeen = new Promise<boolean>((resolve) => client.once('close', () => resolve(sessionCacheGateOpen())));
     client.disconnect(true); // a lost connection, then ioredis reconnects
@@ -122,14 +122,31 @@ describeIfRedis('session-cache reconnect clear (owner H153, real Redis)', () => 
     for (const [k, v] of Object.entries(keep)) await admin.set(k, v, 'EX', 600);
     for (const k of sessionKeys) await admin.set(k, 'session', 'EX', 600);
     attachSessionCacheReconnectClear(client as unknown as ReconnectClearClient, { envName: env, logger, bullmqPrefix: `crewflow:${env}:usersession`, retryMs: 60_000 });
-
-    client.disconnect(true);
-    await waitFor(() => sessionCacheGateState().lastClear !== null);
+    await waitFor(() => sessionCacheGateState().lastClear !== null); // the first connection's clear refuses at once
 
     expect(sessionCacheGateState().lastClear).toMatchObject({ ok: false });
     expect(sessionCacheGateOpen()).toBe(false);
     expect(await admin.exists(...sessionKeys)).toBe(sessionKeys.length);
     for (const [k, v] of Object.entries(keep)) expect(await admin.get(k)).toBe(v);
     expect(logger.warn.mock.calls[0]![0]).toContain('reconnect_clear_failed');
+  });
+
+  it('L-1: a process start (a fresh client) clears what a previous instance left, before the cache is used', async () => {
+    const keep = survivors();
+    for (const [k, v] of Object.entries(keep)) await admin.set(k, v, 'EX', 600);
+    for (const k of sessionKeys) await admin.set(k, 'left-by-the-previous-instance', 'EX', 600);
+    const fresh = new Redis(REDIS_URL as string, { lazyConnect: true, maxRetriesPerRequest: 1, retryStrategy: () => 50 });
+    try {
+      attachSessionCacheReconnectClear(fresh as unknown as ReconnectClearClient, { envName: env, logger });
+      expect(sessionCacheGateOpen()).toBe(false); // closed before the first connection exists
+      await fresh.connect();
+      await waitFor(() => sessionCacheGateOpen());
+      expect(sessionCacheGateState().lastClear).toMatchObject({ ok: true, deletedKeys: sessionKeys.length });
+      expect(await admin.exists(...sessionKeys)).toBe(0);
+      for (const [k, v] of Object.entries(keep)) expect(await admin.get(k)).toBe(v); // counters, queues, locks, limits stay
+    } finally {
+      resetSessionCacheGateForTests();
+      fresh.disconnect();
+    }
   });
 });

@@ -5,6 +5,8 @@ import { EntityManager } from 'typeorm';
 import { ManagerProfile } from '../../manager/entities/manager-profile.entity';
 import { AuditAction, AuditService } from '../../../engine/core-modules/audit/audit.service';
 import { RefreshTokenService } from '../../../engine/core-modules/auth/token/services/refresh-token.service';
+import { assertSignOutCacheCleared } from '../../../engine/core-modules/auth/services/sign-out-cache-check';
+import { EnvironmentService } from '../../../engine/core-modules/environment/environment.service';
 import { CoreEntityCacheService } from '../../../engine/core-modules/entity-cache/core-entity-cache.service';
 import { FileAccessRegistry } from '../../../engine/core-modules/storage/file-access.registry';
 import { FileKind } from '../../../engine/core-modules/storage/file-kinds';
@@ -66,7 +68,17 @@ export class ProfileService implements OnModuleInit {
     private readonly fileService: FileService,
     private readonly fileRegistry: FileAccessRegistry,
     private readonly entityCache: CoreEntityCacheService,
+    private readonly env: EnvironmentService,
   ) {}
+
+  /**
+   * Owner H153 (review-552-H153 M-1): every self-service sign-out shows a failed session-cache delete (503
+   * SIGN_OUT_CACHE_NOT_CLEARED), the same rule as POST /auth/logout. Runs after the revoke's transaction committed (the
+   * sessions are revoked in PostgreSQL either way); layer 2, so the rule holds for every caller of these methods.
+   */
+  private async assertSignedOutOfCache(): Promise<void> {
+    await assertSignOutCacheCleared(this.env.get('USER_SESSION_CACHE_ENABLED') === true, { revoked: true });
+  }
 
   async getProfile(ctx: AuthContext): Promise<ProfileResponse> {
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
@@ -294,6 +306,7 @@ export class ProfileService implements OnModuleInit {
       await this.refreshTokenService.revokeFamily(manager, familyId, 'revoked_by_user');
       await this.auditService.record(manager, ctx, AuditAction.SESSION_REVOKED, { metadata: { sessionId: familyId } });
     });
+    await this.assertSignedOutOfCache();
   }
 
   /**
@@ -308,13 +321,15 @@ export class ProfileService implements OnModuleInit {
     // than guess which session (if any) should survive.
     this.assertNotInspecting(ctx);
     if (!ctx.sessionId) throw new ForbiddenException('No current session to preserve.');
-    return this.tenantContext.runInTenantContext(ctx, async (manager) => {
+    const result = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       // Counted with the SAME live predicate the list uses, so "signed out of N devices" matches what the person could see.
       const revokedCount = await this.liveSessionsQuery(manager, ctx.userId).andWhere('us.id <> :current', { current: ctx.sessionId }).getCount();
       await this.refreshTokenService.revokeAllForUserExcept(manager, ctx.userId, ctx.sessionId!, 'revoked_by_user');
       await this.auditService.record(manager, ctx, AuditAction.SESSION_REVOKED, { metadata: { bulk: 'all_other_sessions', revokedCount } });
       return { revokedCount };
     });
+    await this.assertSignedOutOfCache();
+    return result;
   }
 
   /**
@@ -328,12 +343,14 @@ export class ProfileService implements OnModuleInit {
    */
   async revokeAllSessions(ctx: AuthContext): Promise<{ revokedCount: number }> {
     this.assertNotInspecting(ctx);
-    return this.tenantContext.runInTenantContext(ctx, async (manager) => {
+    const result = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       const revokedCount = await this.liveSessionsQuery(manager, ctx.userId).getCount();
       await this.refreshTokenService.revokeAllForUser(manager, ctx.userId, 'revoked_by_user');
       await this.auditService.record(manager, ctx, AuditAction.SESSION_REVOKED, { metadata: { bulk: 'all_sessions', revokedCount } });
       return { revokedCount };
     });
+    await this.assertSignedOutOfCache();
+    return result;
   }
 
   async listNotificationPreferences(ctx: AuthContext): Promise<NotificationPreferenceResponse[]> {

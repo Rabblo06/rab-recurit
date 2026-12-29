@@ -12,14 +12,16 @@ import { deleteCacheNamespace } from '../../../database/typeorm/scripts/migrate/
  * happens until the session-cache namespace has been cleared on the new connection.
  *
  * The gate:
- *   - starts OPEN when attached to a client that is connecting or connected (the first connection needs no clear: this
- *     process has attempted no delete yet), CLOSED when attached to one whose connection is already lost;
+ *   - starts CLOSED, whatever the client's state (review-552-H153 L-1): the failed deletes that matter may come from the
+ *     previous instance of this deployment (a restart within the 60 s TTL loses the breaker) or from the worker or a CLI
+ *     command, none of which leaves state in this process. So the FIRST connection is cleared too: at once when attached
+ *     to a client that is already ready, otherwise on its first 'ready';
  *   - CLOSES on the client's 'close', 'reconnecting' or 'end' event (a lost connection, or a start while Redis is down);
- *   - on the next 'ready' (a new connection) runs `deleteCacheNamespace('usersession')`: SCAN MATCH
+ *   - on every 'ready' that finds it closed (a new connection, or the first one) runs `deleteCacheNamespace('usersession')`: SCAN MATCH
  *     `crewflow:<NODE_ENV>:usersession:*` and UNLINK, skipping every protected key family (queues, locks, leases, rate
  *     limits, MFA / step-up state; entity-cache-flush.ts `isFlushableKey`) and refusing a BULLMQ_PREFIX that overlaps the
- *     namespace. The same function `cache:flush usersession` uses, minus the generation counters (`isSessionGenerationKey`).
- *     Never FLUSHDB / FLUSHALL, never a broader pattern;
+ *     namespace. The same function `cache:flush usersession` uses; for this namespace it always keeps the F-1 generation
+ *     counters (entity-cache-flush.ts `isSessionGenerationKey`). Never FLUSHDB / FLUSHALL, never a broader pattern;
  *   - OPENS only when that clear completed on the connection it started on. A clear that fails, or that a newer disconnect
  *     overtook, leaves the gate closed (fail closed: requests read PostgreSQL); a failed clear is retried every
  *     `RECONNECT_CLEAR_RETRY_MS` while the connection is up, and the next 'ready' starts a fresh one.
@@ -32,15 +34,7 @@ import { deleteCacheNamespace } from '../../../database/typeorm/scripts/migrate/
  */
 export const RECONNECT_CLEAR_RETRY_MS = 5_000;
 
-/**
- * The F-1 generation counters (`usersession:v2:{sgen|ugen|ogen}:`) are KEPT by the reconnect clear. They hold no session
- * data, only a number that must never go backwards: deleting one would let another replica's fill that read the counter
- * as absent before a revoke store its pre-revoke answer after the revoke's bump (counter 1, then deleted, reads absent
- * again). Keeping them makes the clear narrower, never wider; every entry (`v1:*`, `v2:tok`, `v2:bsid`) is removed.
- */
-export function isSessionGenerationKey(key: string): boolean {
-  return /:usersession:v2:(?:sgen|ugen|ogen):/.test(key);
-}
+export { isSessionGenerationKey } from '../../../database/typeorm/scripts/migrate/entity-cache-flush';
 
 /** The ioredis surface the gate uses (events + the two commands of the scoped clear). */
 export interface ReconnectClearClient {
@@ -93,7 +87,7 @@ export function attachSessionCacheReconnectClear(client: ReconnectClearClient, o
   detachCurrent?.();
   const retryMs = options.retryMs ?? RECONNECT_CLEAR_RETRY_MS;
   const clear =
-    options.clear ?? ((c: ReconnectClearClient) => deleteCacheNamespace(c as never, 'usersession', options.envName, { bullmqPrefix: options.bullmqPrefix, keepKey: isSessionGenerationKey }));
+    options.clear ?? ((c: ReconnectClearClient) => deleteCacheNamespace(c as never, 'usersession', options.envName, { bullmqPrefix: options.bullmqPrefix }));
   let retryTimer: NodeJS.Timeout | null = null;
 
   const cancelRetry = (): void => {
@@ -140,24 +134,22 @@ export function attachSessionCacheReconnectClear(client: ReconnectClearClient, o
   };
 
   const onReady = (): void => {
-    // The first connection (gate still open) needs no clear; a connection that follows a lost one does.
-    if (state === 'open') return;
+    // Open = this connection was already cleared; clearing = a clear for it is running. Closed: clear now.
+    if (state !== 'closed') return;
     epoch += 1;
     startClear();
   };
 
   attachedClient = client;
-  // Attached while the connection is already lost (a start while Redis is down): closed until a clear on the next 'ready'.
-  if (client.status === 'close' || client.status === 'reconnecting' || client.status === 'end') {
-    epoch += 1;
-    state = 'closed';
-  } else {
-    state = 'open';
-  }
+  // L-1: closed from the start; PostgreSQL serves until the first clear finished.
+  epoch += 1;
+  state = 'closed';
   client.on('close', close);
   client.on('reconnecting', close);
   client.on('end', close);
   client.on('ready', onReady);
+  // Already connected when attached: no 'ready' will follow, so clear now.
+  if (client.status === 'ready') startClear();
 
   const detach = (): void => {
     cancelRetry();

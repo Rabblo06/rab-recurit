@@ -26,10 +26,23 @@ const inFlight = new Set<Promise<unknown>>();
  */
 const failedByRequest = new WeakSet<RequestContextValue>();
 
+/**
+ * Review-552-H153 L-2: how many session-cache deletes the request started or tried to start (tracked, or marked failed).
+ * A sign-out that revoked a session must show at least one: none means the delete never reached this request's tracking
+ * (a lost async context, a path that defers elsewhere), and "no evidence" is never read as success.
+ */
+const attemptsByRequest = new WeakMap<RequestContextValue, number>();
+
+function countAttempt(context: RequestContextValue): void {
+  attemptsByRequest.set(context, (attemptsByRequest.get(context) ?? 0) + 1);
+}
+
 /** Marks the CURRENT request as having a session-cache delete that failed. No request context: nothing to mark. */
 export function markRequestCacheDeleteFailed(): void {
   const context = getRequestContext();
-  if (context) failedByRequest.add(context);
+  if (!context) return;
+  failedByRequest.add(context);
+  countAttempt(context);
 }
 
 /**
@@ -49,6 +62,7 @@ export function trackPendingCacheDelete<T>(promise: Promise<T>, isFailure?: (val
   inFlight.add(settled);
   void settled.then(() => inFlight.delete(settled));
   if (context) {
+    countAttempt(context);
     let set = byRequest.get(context);
     if (!set) {
       set = new Set();
@@ -97,11 +111,18 @@ export async function awaitRequestCacheDeletes(budgetMs: number = REQUEST_DELETE
 /**
  * Owner H153 ("sign-out revokes the session in the database first, then deletes the cache key; if that delete fails, the
  * error is shown, not hidden"): waits like `awaitRequestCacheDeletes`, then says how the CURRENT request's deletes ended.
- * 'timeout' = still pending at the end of the budget (the breaker is tripped); 'failed' = at least one failed.
+ * 'timeout' = still pending at the end of the budget (the breaker is tripped); 'failed' = at least one failed, or fewer than
+ * `expectAtLeast` deletes were started in this request (review L-2: missing evidence is never success).
  */
-export async function requestCacheDeletesOutcome(budgetMs: number = REQUEST_DELETE_BUDGET_MS): Promise<'ok' | 'failed' | 'timeout'> {
+export async function requestCacheDeletesOutcome(
+  budgetMs: number = REQUEST_DELETE_BUDGET_MS,
+  options: { expectAtLeast?: number } = {},
+): Promise<'ok' | 'failed' | 'timeout'> {
   if (!(await awaitRequestCacheDeletes(budgetMs))) return 'timeout';
   const context = getRequestContext();
+  const expected = options.expectAtLeast ?? 0;
+  // L-2: a caller that knows it revoked something expects evidence; none (or no request context to hold it) fails closed.
+  if (expected > 0 && (!context || (attemptsByRequest.get(context) ?? 0) < expected)) return 'failed';
   return context && failedByRequest.has(context) ? 'failed' : 'ok';
 }
 

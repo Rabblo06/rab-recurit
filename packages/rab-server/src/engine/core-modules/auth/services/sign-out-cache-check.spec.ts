@@ -52,4 +52,12 @@ describe('sign-out session-cache check (owner H153)', () => {
       }),
     ).resolves.toBeUndefined();
   });
+
+  it('review L-2: revoked but no delete started in this request is a 503; outside a request too (fail closed)', async () => {
+    await expect(runWithRequestContext(context(), () => assertSignOutCacheCleared(true, { revoked: true }))).rejects.toBeInstanceOf(
+      SignOutCacheNotClearedException,
+    );
+    await expect(assertSignOutCacheCleared(true, { revoked: true })).rejects.toBeInstanceOf(SignOutCacheNotClearedException);
+    await expect(runWithRequestContext(context(), () => assertSignOutCacheCleared(true))).resolves.toBeUndefined();
+  });
 });

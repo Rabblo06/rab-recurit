@@ -16,7 +16,7 @@ import {
  * SCAN + UNLINK on the restricted Redis user is session-cache-reconnect-clear.integration.spec.ts.
  */
 class FakeClient extends EventEmitter implements ReconnectClearClient {
-  status = 'ready';
+  status = 'connecting'; // a freshly constructed ioredis client (the AuthCacheRedisClientProvider's, at module init)
   scan = jest.fn(async () => ['0', []] as [string, string[]]);
   unlink = jest.fn(async () => 0);
   lose(): void {
@@ -57,18 +57,36 @@ describe('session-cache reconnect clear (owner H153)', () => {
     expect(sessionCacheGateState().attached).toBe(false);
   });
 
-  it('first connection: open with no clear; a lost connection closes it and changes the epoch', async () => {
+  it('L-1: closed from process start; the FIRST connection is cleared too, and only then is the cache used', async () => {
     const client = new FakeClient();
-    const clear = jest.fn(async () => RESULT);
+    const pending = deferred<typeof RESULT>();
+    const clear = jest.fn(() => pending.promise);
     attachSessionCacheReconnectClear(client, { envName: 'test', logger, clear });
-    expect(sessionCacheGateOpen()).toBe(true);
-    client.emit('ready'); // a 'ready' while open (the first connection) runs no clear
+    expect(sessionCacheGateOpen()).toBe(false); // a restart within 60 s of a failed delete must not serve the old entry
+    expect(clear).not.toHaveBeenCalled(); // not connected yet
+    client.back(); // the first 'ready'
+    expect(clear).toHaveBeenCalledTimes(1);
+    expect(sessionCacheGateOpen()).toBe(false); // PostgreSQL until the clear finished
+    client.emit('ready'); // a duplicate 'ready' while clearing starts no second clear
+    expect(clear).toHaveBeenCalledTimes(1);
+    pending.resolve(RESULT);
     await flush();
-    expect(clear).not.toHaveBeenCalled();
+    expect(sessionCacheGateOpen()).toBe(true);
     const before = sessionCacheEpoch();
     client.lose();
     expect(sessionCacheGateOpen()).toBe(false);
     expect(sessionCacheEpoch()).not.toBe(before);
+  });
+
+  it('L-1: attached to a client that is already connected: closed, and the clear starts at once', async () => {
+    const client = new FakeClient();
+    client.status = 'ready';
+    const clear = jest.fn(async () => RESULT);
+    attachSessionCacheReconnectClear(client, { envName: 'test', logger, clear });
+    expect(sessionCacheGateOpen()).toBe(false);
+    expect(clear).toHaveBeenCalledTimes(1);
+    await flush();
+    expect(sessionCacheGateOpen()).toBe(true);
   });
 
   it('reconnect: stays closed while the clear runs (requests read PostgreSQL), opens only once it finished', async () => {

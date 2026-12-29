@@ -134,6 +134,23 @@ describe('pending session-cache deletes (§7, H47 Y3: the revoking request waits
       await awaitAllPendingCacheDeletes(100);
     });
 
+    it("review L-2: expectAtLeast — fewer deletes started than expected is 'failed'; a marked failure counts as started", async () => {
+      await expect(runWithRequestContext(context(), () => requestCacheDeletesOutcome(1_000, { expectAtLeast: 1 }))).resolves.toBe('failed');
+      await expect(
+        runWithRequestContext(context(), async () => {
+          void trackPendingCacheDelete(Promise.resolve({ ok: true }), (r) => !r.ok);
+          return requestCacheDeletesOutcome(1_000, { expectAtLeast: 1 });
+        }),
+      ).resolves.toBe('ok');
+      await expect(
+        runWithRequestContext(context(), async () => {
+          markRequestCacheDeleteFailed();
+          return requestCacheDeletesOutcome(1_000, { expectAtLeast: 1 });
+        }),
+      ).resolves.toBe('failed');
+      await expect(requestCacheDeletesOutcome(1, { expectAtLeast: 1 })).resolves.toBe('failed'); // no request context
+    });
+
     it("outside a request (a CLI command) nothing is marked and the answer is 'ok'", async () => {
       markRequestCacheDeleteFailed();
       void trackPendingCacheDelete(Promise.reject(new Error('down'))).catch(() => undefined);

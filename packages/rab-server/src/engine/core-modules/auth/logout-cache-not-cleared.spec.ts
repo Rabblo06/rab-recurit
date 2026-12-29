@@ -15,7 +15,7 @@ import { SIGN_OUT_CACHE_NOT_CLEARED, SignOutCacheNotClearedException } from './s
 const CTX = { userId: 'u-1', organisationId: 'o-1', sessionId: 's-1', workspaceId: null, role: 'manager' } as never;
 const requestContext = (): RequestContextValue => ({ requestId: 'r', method: 'POST', routeTemplate: '/auth/logout', startedAt: 0, metrics: { sqlCount: 0, transactionCount: 0, stages: {} } });
 
-function service(opts: { cacheOn: boolean; deleteOk: boolean }) {
+function service(opts: { cacheOn: boolean; deleteOk: boolean; track?: boolean }) {
   const order: string[] = [];
   const refreshTokenService = {
     revokeByToken: jest.fn(async () => 'revoked'),
@@ -28,6 +28,7 @@ function service(opts: { cacheOn: boolean; deleteOk: boolean }) {
       const result = await fn({});
       order.push('commit');
       // After the commit: the session-cache delete (UserSessionCacheService.afterCommit tracks it against this request).
+      if (opts.track === false) return result; // a delete that never reached this request's tracking (review L-2)
       void trackPendingCacheDelete(
         Promise.resolve({ ok: opts.deleteOk }).then((r) => (order.push('cache_delete'), r)),
         (r) => !r.ok,
@@ -67,6 +68,17 @@ describe('sign-out when the session-cache delete fails (owner H153)', () => {
     const { auth, order } = service({ cacheOn: true, deleteOk: true });
     await expect(runWithRequestContext(requestContext(), () => auth.logout(CTX, undefined))).resolves.toBeUndefined();
     expect(order).toEqual(['db_revoke', 'commit', 'cache_delete']);
+  });
+
+  it('review L-2: a revoke whose delete never reached this request\'s tracking is a 503 (no evidence is not success)', async () => {
+    const { auth } = service({ cacheOn: true, deleteOk: true, track: false });
+    await expect(runWithRequestContext(requestContext(), () => auth.logout(CTX, undefined))).rejects.toBeInstanceOf(SignOutCacheNotClearedException);
+  });
+
+  it('review L-2: nothing revoked (no session id, no refresh token found) expects no delete', async () => {
+    const { auth } = service({ cacheOn: true, deleteOk: true, track: false });
+    const noSession = { ...(CTX as object), sessionId: undefined } as never;
+    await expect(runWithRequestContext(requestContext(), () => auth.logout(noSession, undefined))).resolves.toBeUndefined();
   });
 
   it('no session cache on: nothing to clear, nothing awaited', async () => {

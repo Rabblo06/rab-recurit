@@ -166,6 +166,8 @@ function fakeTransaction() {
   };
 }
 const settle = () => new Promise((r) => setImmediate(r));
+// H153: the reconnect gate is process-wide; every test starts from 'not attached'.
+afterEach(() => resetSessionCacheGateForTests());
 
 describe('UserSessionCacheService — C1 keys (owner H12: HKDF of the auth-context MAC key, its own label, HMAC names)', () => {
   it('the key-naming key is HKDF(auth-context MAC key, "crewflow/c1-session-cache/v1") and equals no other derived key', () => {
@@ -501,6 +503,7 @@ describe('UserSessionCacheService — deletes run right AFTER the commit (never 
   it('inside a transaction nothing is deleted until the outermost commit; then the target’s entries go', async () => {
     const { service, redis } = make();
     service.onModuleInit();
+    await settle(); // H153 L-1: the gate opens once the first connection was cleared
     await service.set(hashOf('t'), projection({ sessionId: 's-t' }));
     const tx = fakeTransaction();
     invalidateUserSessionCacheAfterCommit(tx.manager, { kind: 'session', sessionId: 's-t' }, 'logout');
@@ -515,6 +518,7 @@ describe('UserSessionCacheService — deletes run right AFTER the commit (never 
   it('a rolled-back transaction deletes nothing (nothing was revoked)', async () => {
     const { service, redis } = make();
     service.onModuleInit();
+    await settle(); // H153 L-1: the gate opens once the first connection was cleared
     await service.set(hashOf('r'), projection());
     const tx = fakeTransaction();
     invalidateUserSessionCacheAfterCommit(tx.manager, { kind: 'user', userId: USER_A }, 'password_changed');
@@ -526,6 +530,7 @@ describe('UserSessionCacheService — deletes run right AFTER the commit (never 
   it('with no open transaction (the change already committed) the delete starts at once', async () => {
     const { service, redis } = make();
     service.onModuleInit();
+    await settle(); // H153 L-1: the gate opens once the first connection was cleared
     await service.set(hashOf('n'), projection());
     invalidateUserSessionCacheAfterCommit({ queryRunner: undefined } as never, { kind: 'organisation', organisationId: ORG_A }, 'organisation_suspended');
     await settle();
@@ -560,6 +565,7 @@ describe('UserSessionCacheService — §7 (H47 Y3): deletes are tracked for the 
   it('the after-commit delete is tracked against the request it ran in, so that request can wait for it', async () => {
     const { service, redis } = make();
     service.onModuleInit();
+    await settle(); // H153 L-1: the gate opens once the first connection was cleared
     await service.set(hashOf('w'), projection({ sessionId: 's-w' }));
     const value: RequestContextValue = { requestId: 'r', method: 'POST', routeTemplate: '/t', startedAt: 0, metrics: { sqlCount: 0, transactionCount: 0, stages: {} } };
     await runWithRequestContext(value, async () => {
@@ -627,6 +633,7 @@ describe('UserSessionCacheService — owner H153: a failed delete is shown to si
   it("the after-commit delete that fails marks its request 'failed'; one that completes leaves it 'ok'", async () => {
     const { service, redis } = make();
     service.onModuleInit();
+    await settle(); // H153 L-1: the gate opens once the first connection was cleared
     const run = (fail: boolean) =>
       runWithRequestContext(context(), async () => {
         if (fail) redis.failNext = 'smembers';
@@ -642,6 +649,7 @@ describe('UserSessionCacheService — owner H153: a failed delete is shown to si
   it('a delete that cannot be scheduled (too many in one transaction) marks the request failed', async () => {
     const { service } = make();
     service.onModuleInit();
+    await settle(); // H153 L-1: the gate opens once the first connection was cleared
     const outcome = await runWithRequestContext(context(), async () => {
       const tx = fakeTransaction();
       for (let i = 0; i < 65; i++) invalidateUserSessionCacheAfterCommit(tx.manager, { kind: 'user', userId: USER_A }, 'logout');
@@ -654,6 +662,7 @@ describe('UserSessionCacheService — owner H153: a failed delete is shown to si
   it('after a lost connection: no read and no write until the session-cache keys are cleared on the new connection', async () => {
     const { service, redis } = make();
     service.onModuleInit();
+    await settle(); // H153 L-1: the gate opens once the first connection was cleared
     const hash = hashOf('g');
     expect(await service.set(hash, projection())).toBe(true);
     redis.status = 'reconnecting';

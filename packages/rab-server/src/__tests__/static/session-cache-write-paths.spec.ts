@@ -57,6 +57,8 @@ const REVIEWED_WITHOUT_DELETE: Readonly<Record<string, string>> = {
   'command/storage-migrate-local.command.ts': 'avatar_file_id / logo_file_id links only (display fields, never in the cached input)',
   'database/typeorm/core/mfa-schema-sql.ts':
     'SQL text of the MFA SECURITY DEFINER functions; MFA state is not in the cached input, and the TypeScript callers (mfa-management, mfa-login) revoke sessions and bumpUser',
+  'database/typeorm/core/mfa-issued-recovery-code-sql.ts':
+    "SQL text from #512: the require_two_factor DDL and ORGANISATION_REQUIRE_TWO_FACTOR_WRITE_SQL. The column is not in the cached input, and its one runtime writer (OrganisationTwoFactorRequirementService) calls securityVersion.bumpOrganisation on a change",
   'database/typeorm/core/worker-dispatch-pointer-sql.ts': "invite expiry: status 'invited' → 'invite_expired' only; an invited account has never signed in, so it has no session",
   'database/typeorm/scripts/generate-workspace-fingerprints.ts': 'offline script against a scratch database',
   'database/typeorm/scripts/migrate/owner-login/owner-login-lifecycle-check.ts': 'migration-time owner-login check (runs before the process serves traffic)',
@@ -193,3 +195,42 @@ describe('§7 session-snapshot cache: every writer of a cached sign-in input del
     expect(bumpRole).toMatch(/invalidateUserSessionCacheAfterCommit\(manager, \{ kind: 'organisation', organisationId \}/);
   });
 });
+
+/**
+ * Owner H153 (review-552-H153 M-1): every self-service sign-out route shows a failed session-cache delete (503
+ * SIGN_OUT_CACHE_NOT_CLEARED). The check lives in the SERVICE method (layer 2), after its transaction; a new sign-out
+ * method, or one that loses the call, fails here.
+ */
+describe('owner H153: every self-service sign-out checks its session-cache delete', () => {
+  const SIGN_OUTS: ReadonlyArray<[file: string, method: string, route: string]> = [
+    ['engine/core-modules/auth/services/auth.service.ts', 'logout', 'POST /auth/logout'],
+    ['modules/identity/services/profile.service.ts', 'revokeSession', 'DELETE /profile/sessions/:familyId'],
+    ['modules/identity/services/profile.service.ts', 'revokeAllOtherSessions', 'DELETE /profile/sessions'],
+    ['modules/identity/services/profile.service.ts', 'revokeAllSessions', 'POST /profile/sessions/logout-all'],
+  ];
+
+  function methodBody(file: string, method: string): string {
+    const text = fs.readFileSync(path.join(SERVER_SRC, file), 'utf8');
+    const start = text.search(new RegExp(String.raw`\n  async ${method}\(`));
+    if (start < 0) throw new Error(`${file}: method ${method} not found`);
+    const rest = text.slice(start + 1);
+    const next = rest.slice(1).search(/\n  (?:async |private |public |\/\*\*|[a-zA-Z]+\()/);
+    return next < 0 ? rest : rest.slice(0, next + 1);
+  }
+
+  it.each(SIGN_OUTS)('%s %s (%s) calls the sign-out cache check', (file, method) => {
+    const body = methodBody(file, method);
+    expect(body).toMatch(/\b(?:assertSignOutCacheCleared|assertSignedOutOfCache)\(/);
+    // ... after the transaction, not inside it (the delete only runs after the commit).
+    const check = body.search(/\b(?:assertSignOutCacheCleared|assertSignedOutOfCache)\(/);
+    const tx = body.search(/runInTenantContext\(/);
+    expect(tx).toBeGreaterThanOrEqual(0);
+    expect(check).toBeGreaterThan(tx);
+  });
+
+  it('the profile helper asks for evidence of a delete (revoked: true)', () => {
+    const text = fs.readFileSync(path.join(SERVER_SRC, 'modules/identity/services/profile.service.ts'), 'utf8');
+    expect(text).toMatch(/assertSignOutCacheCleared\(this\.env\.get\('USER_SESSION_CACHE_ENABLED'\) === true, \{ revoked: true \}\)/);
+  });
+});
+

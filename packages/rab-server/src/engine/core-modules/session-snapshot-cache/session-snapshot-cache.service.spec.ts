@@ -387,6 +387,28 @@ describe('SessionSnapshotCacheService (recruit §7 PR B)', () => {
         clear: () => new Promise((resolve) => (release = () => resolve({ scannedKeys: 0, deletedKeys: 0, skippedKeys: 0 }))),
       });
     });
+    // L-1: attached to a connected client the gate starts closed and clears at once; open it for each test.
+    beforeEach(async () => {
+      release!();
+      await new Promise((r) => setImmediate(r));
+    });
+
+    it('L-1: from process start nothing is read or stored until the first clear finished', async () => {
+      resetSessionCacheGateForTests();
+      attachSessionCacheReconnectClear(conn, {
+        envName: 'test',
+        logger: { log: () => undefined, warn: () => undefined },
+        clear: () => new Promise((resolve) => (release = () => resolve({ scannedKeys: 0, deletedKeys: 0, skippedKeys: 0 }))),
+      });
+      const { service, redis } = make();
+      const mget = jest.spyOn(redis, 'mget');
+      expect(service.isActive()).toBe(false);
+      expect(await service.readGenerations(IDS)).toBeNull();
+      expect(mget).not.toHaveBeenCalled();
+      release!();
+      await new Promise((r) => setImmediate(r));
+      expect(service.isActive()).toBe(true);
+    });
     afterEach(() => resetSessionCacheGateForTests());
 
     it('gate closed: inactive, no read, no generations', async () => {

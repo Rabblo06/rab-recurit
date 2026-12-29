@@ -894,11 +894,13 @@ export class AuthService {
     if (outcome === 'mismatch') {
       throw new UnauthorizedException('Invalid refresh token');
     }
+    // A session was revoked (this request's own, or the presented token's family), so a cache delete must have started.
+    const revoked = Boolean(ctx.sessionId) || (refreshToken !== undefined && outcome === 'revoked');
     // Owner H153: the revoke above has committed; its session-cache delete ran after that commit. A delete that failed (or
     // did not finish in time) is shown to the caller as a 503 SIGN_OUT_CACHE_NOT_CLEARED, never hidden. Layer 2 (here, not
     // the controller), so every caller of logout sees it.
     try {
-      await assertSignOutCacheCleared(this.env.get('USER_SESSION_CACHE_ENABLED') === true);
+      await assertSignOutCacheCleared(this.env.get('USER_SESSION_CACHE_ENABLED') === true, { revoked });
     } catch (error) {
       this.logger.error(`sign-out: session revoked in PostgreSQL but its session-cache delete failed (${SIGN_OUT_CACHE_NOT_CLEARED})`);
       throw error;

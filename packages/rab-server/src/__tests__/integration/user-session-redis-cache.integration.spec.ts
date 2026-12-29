@@ -29,6 +29,7 @@ import { scanKeys } from './helpers/test-redis';
 import { TestIdentityFactory } from './helpers/test-identities';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
+import { resetCacheDeleteBreakerForTests } from '../../engine/core-modules/session-snapshot-cache/cache-delete-breaker';
 
 /**
  * Redis checkpoint — the Twenty-style UserSession cache, exercised with `USER_SESSION_CACHE_ENABLED=true`
@@ -498,6 +499,60 @@ describeIfDb('Redis checkpoint — UserSession cache (integration)', () => {
       expect(await redisProvider.client.exists(cacheService.tokenEntryKey(w.hash))).toBe(1); // the stale entry survived the failed delete
       expect((await meWith(w.cookie)).status).toBe(401); // PostgreSQL refuses it
       expect(await redisProvider.client.exists(cacheService.tokenEntryKey(w.hash))).toBe(0); // and the refusal removed it
+    });
+
+    describe('owner H153 / review-552-H153 L-2: the real chain (revoke → AfterCommitPublisher → afterCommit → request tracking)', () => {
+      async function withFailingDeletes<T>(fn: () => Promise<T>): Promise<T> {
+        const smembers = jest.spyOn(redisProvider.client, 'smembers').mockRejectedValue(new Error('simulated Redis failure'));
+        const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+        const error = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+        try {
+          return await fn();
+        } finally {
+          smembers.mockRestore();
+          warn.mockRestore();
+          error.mockRestore();
+          resetCacheDeleteBreakerForTests();
+        }
+      }
+
+      it('POST /auth/logout whose cache delete fails: 503 SIGN_OUT_CACHE_NOT_CLEARED, every cookie cleared, the session dead', async () => {
+        const org = await factory.createOrganisation('h153-logout-delete-fails');
+        const manager = await factory.createInternalManager(org);
+        const session = await loginFull(manager);
+        const res = await withFailingDeletes(() => logout(session));
+        expect(res.status).toBe(503);
+        expect(res.body).toMatchObject({ code: 'SIGN_OUT_CACHE_NOT_CLEARED' });
+        const cleared = ((res.headers['set-cookie'] as unknown as string[] | undefined) ?? []).map((c) => c.split(';')[0]);
+        expect(cleared).toEqual(expect.arrayContaining([`${WEB_SESSION_COOKIE_NAME}=`, 'rab_rt=']));
+        expect(res.headers['clear-site-data']).toBe('"cache"');
+        expect((await meWith(session.cookie)).status).toBe(401); // revoked in PostgreSQL either way
+      });
+
+      it('the same sign-out with a healthy Redis: 204', async () => {
+        const org = await factory.createOrganisation('h153-logout-healthy');
+        const manager = await factory.createInternalManager(org);
+        expect((await logout(await loginFull(manager))).status).toBe(204);
+      });
+
+      it('POST /profile/sessions/logout-all and DELETE /profile/sessions whose cache delete fails: 503, not 200 (review M-1)', async () => {
+        const org = await factory.createOrganisation('h153-profile-delete-fails');
+        const manager = await factory.createInternalManager(org);
+        const a = await loginFull(manager);
+        const b = await loginFull(manager);
+        const others = await withFailingDeletes(() =>
+          request(app.getHttpServer()).delete('/rest/v1/profile/sessions').set('Authorization', `Bearer ${a.accessToken}`),
+        );
+        expect(others.status).toBe(503);
+        expect(others.body).toMatchObject({ code: 'SIGN_OUT_CACHE_NOT_CLEARED' });
+        expect((await meWith(b.cookie)).status).toBe(401); // b was revoked
+        const everywhere = await withFailingDeletes(() =>
+          request(app.getHttpServer()).post('/rest/v1/profile/sessions/logout-all').set('Authorization', `Bearer ${a.accessToken}`).send({}),
+        );
+        expect(everywhere.status).toBe(503);
+        expect(everywhere.body).toMatchObject({ code: 'SIGN_OUT_CACHE_NOT_CLEARED' });
+        expect((await meWith(a.cookie)).status).toBe(401);
+      });
     });
 
     it('Redis down: a revoked session is refused and a live one is served, both from PostgreSQL (never fail open)', async () => {

@@ -25,10 +25,15 @@ export class SignOutCacheNotClearedException extends ServiceUnavailableException
 /**
  * Waits (bounded, REQUEST_DELETE_BUDGET_MS) for this request's session-cache deletes and throws
  * `SignOutCacheNotClearedException` if one failed or did not finish in time. With no session cache on there is nothing
- * to delete and nothing is awaited.
+ * to delete and nothing is awaited. `revoked`: the caller revoked at least one session in this request, so at least one
+ * delete must have been started here (review-552-H153 L-2); none is a failure, never a silent success.
+ *
+ * Callers (every self-service sign-out, layer 2): `AuthService.logout` (POST /auth/logout), and `ProfileService`
+ * `revokeSession` (DELETE /profile/sessions/:familyId), `revokeAllOtherSessions` (DELETE /profile/sessions) and
+ * `revokeAllSessions` (POST /profile/sessions/logout-all).
  */
-export async function assertSignOutCacheCleared(sessionCacheOn: boolean): Promise<void> {
+export async function assertSignOutCacheCleared(sessionCacheOn: boolean, options: { revoked?: boolean } = {}): Promise<void> {
   if (!sessionCacheOn) return;
-  const outcome = await requestCacheDeletesOutcome();
+  const outcome = await requestCacheDeletesOutcome(undefined, { expectAtLeast: options.revoked ? 1 : 0 });
   if (outcome !== 'ok') throw new SignOutCacheNotClearedException();
 }
