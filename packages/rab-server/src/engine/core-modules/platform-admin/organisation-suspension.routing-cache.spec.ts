@@ -31,7 +31,6 @@ function harness(opts: { transaction?: () => Promise<unknown>; workspaceMetadata
   const service = new OrganisationSuspensionService(
     tenantContext as never,
     { record: jest.fn() } as never,
-    { assertRecentStepUp: jest.fn(async () => undefined) } as never,
     { bumpOrganisation: jest.fn() } as never,
     { isPlatformAdmin: jest.fn(async () => true) } as never,
     { revokeAllForOrganisation: jest.fn() } as never,
