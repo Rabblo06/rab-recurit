@@ -329,9 +329,19 @@ class _HistoryContentState extends State<_HistoryContent> {
           background: background,
         ),
       );
+      // Phase B M6 (#538): the row says itself whether every seat is
+      // reviewed, so no report is read for it. Only a row from a server
+      // without that field falls back to reading its report (as before).
+      for (final r in rows) {
+        final all = r.allStaffReviewed;
+        if (all != null) {
+          _approval[r.shiftId] = (signature: _signature(r), approved: all);
+        }
+      }
       final stale = rows
           .where(
             (r) =>
+                r.allStaffReviewed == null &&
                 _period.contains(r.startsAt) &&
                 _approval[r.shiftId]?.signature != _signature(r),
           )

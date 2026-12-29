@@ -15,8 +15,12 @@ import 'package:rab_staff/features/venue_manager/shift_report.dart';
 import 'package:rab_staff/features/venue_manager/venue_manager_provider.dart';
 import 'support/biometric_test_support.dart';
 
-ReportSummary summary(String id, DateTime date, {bool review = false}) =>
-    ReportSummary.fromJson({
+ReportSummary summary(
+  String id,
+  DateTime date, {
+  bool review = false,
+  bool? allReviewed,
+}) => ReportSummary.fromJson({
       'shiftId': id,
       'roleName': 'Bartender $id',
       'venueName': 'The Riverside Hotel',
@@ -29,6 +33,8 @@ ReportSummary summary(String id, DateTime date, {bool review = false}) =>
       'clockedOut': 2,
       'noShows': 0,
       'reportStatus': 'pending',
+      if (allReviewed != null) 'allStaffReviewed': allReviewed,
+      if (allReviewed != null) 'reviewsRemaining': allReviewed ? 0 : 1,
       'lifecycle': {
         'displayStatus': review ? 'needs_review' : 'waiting_clock_in',
         'displayLabel': review ? 'Needs review' : 'Waiting for clock-in',
@@ -50,6 +56,10 @@ class HistoryFixture extends VenueManagerProvider {
     updatedAt = DateTime.now();
   }
   bool approved = false, fail = false;
+
+  /// Phase B M6: the server sends `allStaffReviewed` on each row (#538).
+  bool serverFlag = false;
+  bool? _flag(bool value) => serverFlag ? value : null;
   final calls = <String>[];
   final detailCalls = <String>[];
   DateTime get day =>
@@ -76,8 +86,16 @@ class HistoryFixture extends VenueManagerProvider {
     }
     return (
       rows: page == 1
-          ? [summary('review', day, review: !approved), summary('overlap', day)]
-          : [summary('reviewed', day)],
+          ? [
+              summary(
+                'review',
+                day,
+                review: !approved,
+                allReviewed: _flag(approved),
+              ),
+              summary('overlap', day, allReviewed: _flag(false)),
+            ]
+          : [summary('reviewed', day, allReviewed: _flag(true))],
       total: 3,
     );
   }
@@ -252,6 +270,36 @@ void main() {
     await t.pumpAndSettle();
     expect(find.text('Nothing to review'), findsOneWidget);
     expect(t.takeException(), isNull);
+  });
+  testWidgets(
+    'M6: with allStaffReviewed on each row, Need review and Approved need no report reads, also after a review',
+    (t) async {
+      final f = HistoryFixture()..serverFlag = true;
+      await mount(t, f);
+      expect(find.text('3'), findsOneWidget);
+      await t.tap(find.widgetWithText(TextButton, 'Approved'));
+      await t.pumpAndSettle();
+      expect(find.text('1'), findsOneWidget);
+      expect(find.text('Bartender reviewed'), findsOneWidget);
+      expect(find.text('Bartender overlap'), findsNothing);
+      f.reviewAll();
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 700));
+      await t.pumpAndSettle();
+      expect(find.text('2'), findsOneWidget);
+      expect(find.text('Bartender review'), findsOneWidget);
+      // The old N+1 is gone: not one report detail was read.
+      expect(f.detailCalls, isEmpty);
+      expect(t.takeException(), isNull);
+    },
+  );
+  test('M6: a row without allStaffReviewed (a server without #538) parses as null', () {
+    final row = summary('old', DateTime(2026, 12, 4));
+    expect(row.allStaffReviewed, isNull);
+    expect(row.reviewsRemaining, isNull);
+    final flagged = summary('new', DateTime(2026, 12, 4), allReviewed: false);
+    expect(flagged.allStaffReviewed, isFalse);
+    expect(flagged.reviewsRemaining, 1);
   });
   test('a list response without total ends paging instead of throwing', () async {
     stubSecureStorageChannel({'rab.accessToken': 'test'});

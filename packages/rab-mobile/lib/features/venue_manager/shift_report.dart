@@ -345,6 +345,8 @@ class ReportSummary {
       clockedOut = (json['clockedOut'] as num).toInt(),
       noShows = (json['noShows'] as num).toInt(),
       reportStatus = json['reportStatus'] as String,
+      allStaffReviewed = json['allStaffReviewed'] as bool?,
+      reviewsRemaining = (json['reviewsRemaining'] as num?)?.toInt(),
       lifecycle = ReportLifecycle.fromJson(
         json['lifecycle'] as Map<String, dynamic>,
       );
@@ -352,6 +354,14 @@ class ReportSummary {
   final String shiftId, venueName, roleName, shiftStatus, reportStatus;
   final DateTime startsAt, endsAt;
   final int requiredCount, filledCount, staffCount, clockedOut, noShows;
+
+  /// Phase B M6 (#538): true when the shift has at least one seat and every
+  /// seat's attendance is reviewed ("Approved"), computed by the server from
+  /// the same seats as the report detail. Null from a server without #538.
+  final bool? allStaffReviewed;
+
+  /// Phase B M6 (#538): seats still waiting for review. Null without #538.
+  final int? reviewsRemaining;
   final ReportLifecycle lifecycle;
   int get open => (requiredCount - filledCount).clamp(0, requiredCount);
 }
