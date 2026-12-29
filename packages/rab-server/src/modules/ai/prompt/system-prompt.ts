@@ -61,8 +61,9 @@ export function buildSystemPromptSections(ctx: AiPromptBuildContext): readonly A
   // 4w: ONE skill-catalogue builder (skills/skill-catalogue.ts): sorted, escaped again, '' when there is no skill.
   const skills = buildSkillCatalogue(ctx.skills);
   if (skills) sections.push({ key: 'skills', title: 'Skills', text: skills });
-  // 3w: ONE catalogue renderer (tools/ai-meta-tools.ts `renderToolCatalogue`): permitted read tools, name-sorted, fixed
-  // server text, byte-stable per permission set. Omitted when the user holds no data tool.
+  // 3w: ONE catalogue renderer (tools/ai-meta-tools.ts `renderToolCatalogue`): permitted read tools, name-sorted,
+  // byte-stable per permission set. Built-in summaries are fixed server text; a custom `fn_*` line carries the owner's own
+  // sanitised description (their turns only). Omitted when the user holds no data tool.
   if (ctx.tools.length) sections.push({ key: 'tools', title: 'Tools', text: renderToolCatalogue(ctx.tools.map((t) => ({ name: clean(t.name), summary: clean(t.summary) }))) });
   const tz = ctx.timezone ? ` (${clean(ctx.timezone)})` : '';
   sections.push({

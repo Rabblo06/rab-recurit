@@ -31,6 +31,7 @@ beforeEach(() => {
     'get /ai/settings/skills': skillsFixture(),
     'get /ai/settings/instructions': { content: null, contentLength: 0, contentSha256: null, updatedAt: null, limits: { maxChars: 2000, reasonMinChars: 3, reasonMaxChars: 500 } },
     'get /ai/settings/models': { models: [], tiers: [], setup: null },
+    'get /apps/custom': { logicFunctions: { available: true, count: 0, items: [] }, roles: { available: false, count: 0, items: [] }, defaultRoles: { available: false, count: 0 } },
   };
   install();
 });
@@ -262,5 +263,65 @@ describe('light and dark themes', () => {
   it('the Settings → AI stylesheet uses design tokens only (no literal colour), so both themes come from index.css', () => {
     const css = readFileSync(join(__dirname, 'ai-settings.css'), 'utf8');
     expect(css.match(/#[0-9a-f]{3,8}\b|rgba?\(|hsla?\(/gi) ?? []).toEqual([]);
+  });
+});
+
+describe('Apps: New tool entry on Tools', () => {
+  it('links to the Apps function editor (Guided, from=ai) when the person holds a read tool, and writes nothing', async () => {
+    renderSettings('/settings/ai?tab=tools');
+    const link = await screen.findByRole('link', { name: 'New tool' });
+    expect(link).toHaveAttribute('href', '/settings/apps/custom/functions/new?from=ai');
+    expect(writes()).toEqual([]);
+  });
+  it('is not shown when the person holds no read tool', async () => {
+    const t = toolsFixture();
+    t.tools = t.tools.map((tool) => ({ ...tool, held: false }));
+    routes['get /ai/settings/tools'] = t;
+    install();
+    renderSettings('/settings/ai?tab=tools');
+    await screen.findByRole('table', { name: 'Assistant tools' });
+    expect(screen.queryByRole('link', { name: 'New tool' })).toBeNull();
+  });
+  // §11a / H82: the organisation's logic-functions switch is off (or the person lacks Workspace AI access): the server
+  // answers available: false, or refuses. Either way New tool is not offered.
+  it.each([
+    ['the switch is off', { logicFunctions: { available: false, count: 0, items: [] }, roles: { available: false, count: 0, items: [] }, defaultRoles: { available: false, count: 0 } }],
+    ['the server refuses', { httpStatus: 404, statusCode: 404, code: 'NOT_FOUND', message: 'Not found.' }],
+    ['the answer has an unexpected shape', { logicFunctions: { available: 'yes' } }],
+  ])('ABUSE: is not shown when %s, even holding read tools', async (_case, answer) => {
+    routes['get /apps/custom'] = answer;
+    install();
+    renderSettings('/settings/ai?tab=tools');
+    await screen.findByRole('table', { name: 'Assistant tools' });
+    await waitFor(() => expect(calls.some((c) => c.url === '/apps/custom')).toBe(true));
+    expect(screen.queryByRole('link', { name: 'New tool' })).toBeNull();
+  });
+  // apps-qa (b)1: `btn btn-primary` had no CSS rule anywhere, so New Tool rendered as a browser-default blue link.
+  it('uses the Apps primary button (as New function does), and every class it carries has a rule in a loaded stylesheet', async () => {
+    renderSettings('/settings/ai?tab=tools');
+    const link = await screen.findByRole('link', { name: 'New tool' });
+    expect(link).toHaveClass('cfa-primary', 'cfa-create');
+    expect(link).not.toHaveClass('btn');
+    expect(link).not.toHaveClass('btn-primary');
+    const source = readFileSync(join(__dirname, 'AiToolsTab.tsx'), 'utf8');
+    expect(source).toMatch(/^import '\.\.\/apps\/apps\.css';$/m);
+    const sheets = [join(__dirname, 'ai-settings.css'), join(__dirname, '../apps/apps.css'), join(__dirname, '../../../index.css')]
+      .map((f) => readFileSync(f, 'utf8'))
+      .join('\n');
+    const undefinedClasses = Array.from(link.classList).filter((c) => !new RegExp(`\\.${c}(?![\\w-])`).test(sheets));
+    expect(undefinedClasses).toEqual([]);
+    const apps = readFileSync(join(__dirname, '../apps/apps.css'), 'utf8');
+    expect(apps).toMatch(/\.cfa-primary \{[^}]*background: var\(--color-brand\);[^}]*color: white;/);
+    expect(apps).toMatch(/\.settings-header-actions a\.cfa-create[^{]*\{ color: white; text-decoration: none; \}/);
+  });
+  // apps-qa (b)2: at 390 px the label pushed the header's "…" button onto a second row.
+  it('on a phone the label is hidden visually but stays the link’s name, so the settings header keeps one row', async () => {
+    renderSettings('/settings/ai?tab=tools');
+    const link = await screen.findByRole('link', { name: 'New tool' });
+    expect(link.querySelector('.ai-new-tool-label')?.textContent).toBe('New tool');
+    const css = readFileSync(join(__dirname, 'ai-settings.css'), 'utf8');
+    const phone = css.match(/@media \(max-width: 600px\) \{\n  a\.ai-new-tool \{[^}]*\}\n  \.ai-new-tool-label \{([^}]*)\}\n\}/);
+    expect(phone?.[1]).toMatch(/position: absolute; width: 1px; height: 1px;.*clip: rect\(0 0 0 0\)/);
+    expect(phone?.[1]).not.toMatch(/display: none|visibility: hidden/);
   });
 });

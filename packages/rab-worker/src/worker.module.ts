@@ -21,6 +21,7 @@ import { AttendanceModule } from '@rab/server/modules/attendance/attendance.modu
 import { MemberAccessModule } from '@rab/server/modules/identity/member-access/member-access.module';
 import { NotificationModule } from '@rab/server/modules/notification/notification.module';
 import { AiWorkerCoreModule } from '@rab/server/modules/ai/ai-worker-core.module';
+import { LogicFunctionWorkerModule } from '@rab/server/modules/logic-function/logic-function-executor/logic-function-worker.module';
 // `@Command()`-decorated classes are plain NestJS providers underneath —
 // `nest-commander`'s own CLI bootstrap is a separate, unrelated entrypoint
 // (`command/main.ts`, never invoked here). Registering the class directly
@@ -159,6 +160,10 @@ export const WORKER_PROCESSORS = [
     // AI Phase 1: the shared AI services (tools, quotas, streams) — the SAME code the API uses — plus (Phase 2, P2-C11)
     // the Worker-only model side: gateway, model factory, turn runner, title service. Only this process can call a model.
     AiWorkerCoreModule,
+    // Apps (#494, owner A4 / H58): the one-file wrapper that registers LogicFunctionToolProvider with this process's
+    // AiToolRegistry, so a chat turn offers the owner's AI-tool functions. The registry still applies its own generic
+    // checks to every listing and call (owner A5 / H59). No Apps route is served: this graph has no HTTP adapter.
+    LogicFunctionWorkerModule,
     // BullMQ migration: processor discovery (built into @nestjs/core — no new dependency).
     DiscoveryModule,
   ],

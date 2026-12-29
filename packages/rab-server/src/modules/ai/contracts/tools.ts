@@ -131,7 +131,10 @@ export interface AiToolRunContextV2 {
   mode: 'interactive' | 'agent';
 }
 
-/** One permitted read tool in the system prompt's "Tools you may use" block, name-sorted, byte-stable. */
+/**
+ * One permitted read tool in the system prompt's "Tools you may use" block, name-sorted, byte-stable. `summary` is fixed
+ * server text for a built-in tool, or the owner's own sanitised description for their custom `fn_*` tool.
+ */
 export interface AiToolCatalogueLine {
   name: string;
   summary: string;
@@ -153,6 +156,69 @@ export interface AiToolRegistryContract {
   forTurn(run: AiToolRunContextV2, checker: AiPermissionChecker): Promise<AiTurnToolBinding>;
   /** Admin / Settings view: every registered tool (no schemas). */
   catalogue(): ReadonlyArray<Pick<AiToolDefinitionV2, 'name' | 'kind' | 'permission' | 'maxRows' | 'maxBytes' | 'summary'> & { label: string; parameters: readonly AiToolParameterView[] }>;
+}
+
+/**
+ * Apps / logic functions (be-exec): ONE tool a custom tool source offers a turn (for logic functions: a saved function its
+ * OWNER enabled as an AI tool). Built fresh for every turn by the source (never cached); the registry only ever ADDS these
+ * under the source's declared prefix, and a custom tool can never shadow, replace or edit a built-in tool.
+ */
+export interface AiCustomToolDescriptor {
+  /** The source's prefix + a slug; matches AI_TOOL_NAME_PATTERN. */
+  name: string;
+  /** One line of owner-written text, already sanitised (no control characters or markup, masked, ≤ 160). */
+  summary: string;
+  /** Strict zod object built from the saved parameter schema (type + required); the registry's argument check. */
+  input: z.ZodType;
+  /**
+   * The source's own reference to what it listed (for logic functions: the function id and the version the line was built
+   * from). The registry never reads it: it hands the whole descriptor back to `invoke`, where the source re-checks it.
+   */
+  ref: Readonly<Record<string, string | number>>;
+}
+
+/** What one custom tool call returns to the registry (a fixed code on failure; never an exception message). */
+export type AiCustomToolResult =
+  | { ok: true; output: unknown }
+  | { ok: false; code: 'unknown_tool' | 'denied' | 'invalid_input' | 'tool_call_limit' | 'tool_failed' };
+
+/**
+ * How one custom tool appears in audit rows: `learned` is its `learn_tools` entry (`<auditLabel>:<id>`), `extra` the
+ * metadata of its `ai.tool_called` / `ai.tool_denied` rows. Safe identifiers only, never the tool's name or owner text; the
+ * registry refuses (does not offer) a tool whose audit identity is not of that shape.
+ */
+export interface AiCustomToolAudit {
+  learned: string;
+  extra: Readonly<Record<string, string>>;
+}
+
+/**
+ * The ONE source of custom tools (`AiToolRegistry.registerCustomToolSource`, registered once at boot by the
+ * logic-function tool provider; AI never imports that module, so there is no cycle). The source owns everything specific
+ * to its tools (A5 / H59, owner 2026-12-26): their naming, audit label and identity, version re-checks, result shape and
+ * error mapping. Both `listFor` and `invoke` re-check the actor's authority themselves; the registry still applies its own
+ * generic checks around them on every listing and every call: name collisions and pattern, strict schema and forbidden
+ * keys, per-turn budget and argument bounds, the access re-check, the output guard and the `ai.tool_called` audit row.
+ */
+export interface AiCustomToolSource {
+  /**
+   * Fixed for the life of the process, checked once at registration: `prefix` starts every tool name this source offers
+   * (no built-in or SDK tool may start with it); `auditLabel` is the tool label audit rows carry instead of a custom tool's
+   * private name, also for a prefixed name not bound this turn; `outputFields` are the top-level keys of `wrapOutput`.
+   */
+  readonly naming: Readonly<{ prefix: string; auditLabel: string; outputFields: readonly string[] }>;
+  /** The actor's OWN enabled tools right now (owner + org + RLS; fresh read). Throws ⇒ the turn offers none. */
+  listFor(actor: AiActor): Promise<readonly AiCustomToolDescriptor[]>;
+  /** Audit identity of one listed tool (safe ids only). Throws or malformed ⇒ the tool is not offered. */
+  auditOf(tool: AiCustomToolDescriptor): AiCustomToolAudit;
+  /**
+   * Run one: the descriptor exactly as this turn listed it; the source reloads by its `ref` (still owned, enabled, same
+   * version), re-checks every gate and lookup flag, evaluates, and maps its own failures to the fixed codes.
+   * `signal`: the turn's abort (cancel, timeout, revocation); the run stops and releases its slot.
+   */
+  invoke(actor: AiActor, tool: AiCustomToolDescriptor, args: Record<string, unknown>, signal?: AbortSignal): Promise<AiCustomToolResult>;
+  /** The model-facing shape of a successful output, keyed by `naming.outputFields`; the output guard still runs on it. */
+  wrapOutput(output: unknown): Record<string, unknown>;
 }
 
 /** `learn_tools` input (strict; 1..AI_TOOL_LIMITS.maxNamesPerLearn names matching the pattern). */

@@ -58,7 +58,7 @@
       "packages/rab-worker/src/queues/rab-timer-triggers/timer-trigger.handler.ts": 3,
       "packages/rab-worker/src/queues/rab-timer-triggers/timer-trigger.processors.ts": 2,
       "packages/rab-worker/src/register-schedulers.ts": 2,
-      "packages/rab-worker/src/worker.module.ts": 18
+      "packages/rab-worker/src/worker.module.ts": 19
     },
     "front-feature-to-feature": {
       "packages/rab-front/src/features/auth/AcceptInvitation.tsx": 1,

@@ -14,6 +14,20 @@ export class UpdateAiOrganisationSettingDto {
   reason?: string;
 }
 
+/**
+ * `PUT /rest/v1/admin/ai/organisations/:organisationId/logic-functions` — the per-organisation logic-functions admin switch
+ * (owner decision H80, 2026-12-26; platform admin only). The reason is REQUIRED (audited).
+ */
+export class UpdateLogicFunctionsSettingDto {
+  @IsBoolean()
+  enabled!: boolean;
+
+  @IsString()
+  @MinLength(3)
+  @MaxLength(500)
+  reason!: string;
+}
+
 /** `GET /rest/v1/admin/ai/usage?from=YYYY-MM-DD&to=YYYY-MM-DD&limit=` — UTC days, at most 93 days (the database refuses more). */
 export class AiUsageQueryDto {
   @IsISO8601({ strict: true })
