@@ -22,14 +22,14 @@ describe('RoleService — Admin Inspect is refused at the service layer (direct 
 
   let runInTenantContext: jest.Mock;
   let audit: { record: jest.Mock };
-  let securityVersion: { bumpUser: jest.Mock };
+  let securityVersion: { bumpRole: jest.Mock };
   let service: RoleService;
 
   beforeEach(() => {
     // Never reached on the refusal path; on the control path it stands in for the transaction without running it.
     runInTenantContext = jest.fn().mockResolvedValue(undefined);
     audit = { record: jest.fn() };
-    securityVersion = { bumpUser: jest.fn() };
+    securityVersion = { bumpRole: jest.fn() };
     service = new RoleService(
       { runInTenantContext } as never,
       audit as never,
@@ -56,7 +56,7 @@ describe('RoleService — Admin Inspect is refused at the service layer (direct 
     expect((thrown as ForbiddenException).getStatus()).toBe(403);
     expect((thrown as ForbiddenException).getResponse()).toMatchObject({ code: 'INSPECT_READ_ONLY' });
     expect(runInTenantContext).not.toHaveBeenCalled();
-    expect(securityVersion.bumpUser).not.toHaveBeenCalled();
+    expect(securityVersion.bumpRole).not.toHaveBeenCalled();
     expect(audit.record).not.toHaveBeenCalled();
   });
 
