@@ -482,6 +482,30 @@ describeIfDb('H103: change your own email, like Twenty (integration)', () => {
     expect((await confirm(newer)).status).toBe(400);
   });
 
+  it('the confirmation link lasts 1 hour: used 61 minutes after it was issued it is refused (400, the uniform invalid-link answer) and nothing changes', async () => {
+    // Replaces #499's "row 10 ... refused after 61 minutes" check, which lived on the manager route #525 removed.
+    const { managers } = await seededOrg('own10x');
+    const me = managers[0]!;
+    const token = await webToken(me);
+    const before = await userRow(me.userId);
+    const target = freshEmail('own10x');
+    expect((await changeEmail(token, { newEmail: target })).status).toBe(202);
+    const link = await knownToken(me.userId);
+    await owner.query(
+      `UPDATE core.email_change_request SET created_at = now() - interval '61 minutes', expires_at = now() - interval '1 minute' WHERE user_id = $1 AND confirmed_at IS NULL AND cancelled_at IS NULL`,
+      [me.userId],
+    );
+    const refused = await confirm(link);
+    expect(refused.status).toBe(400);
+    expect(refused.body.message).toBe('This confirmation link is invalid or has expired.');
+    // Nothing changed: same email and security version, nothing confirmed or audited, no "changed" notice, and the
+    // session still works.
+    expect(await userRow(me.userId)).toEqual(before);
+    expect(await audits(me.userId, 'user.email_change_confirmed')).toHaveLength(0);
+    expect(await outboxTo(before.email, CHANGED_SUBJECT)).toBe(0);
+    expect((await profile(token)).status).toBe(200);
+  });
+
   it('a pending change does nothing until it is confirmed: the old address stays the sign-in, the old address is told without the new one, a reset asked at the new address issues nothing, the session keeps working', async () => {
     // Restored from #525's removed request() test ("the takeover chain is broken: the change is only pending…",
     // #504/#526 review), against the own-email flow. Same statements as main's email-change-takeover spec.
