@@ -20,7 +20,7 @@ import { integrationTestDatabaseReady } from '../../database/typeorm/core/integr
  *         the workspace binding CHECK (workspace schemas only)
  * C2: every state-transition table in @rab/shared equals the DB CHECK list of its column, in core and every workspace.
  *
- * §84 C5 (DropCoreWorkspaceCopies1786724500000): the core copies of the 23 workspace tables are gone, so the C1 cases and the
+ * §84 C5 (DropCoreWorkspaceCopies1786724900000): the core copies of the 23 workspace tables are gone, so the C1 cases and the
  * C2 rows of those tables run in the two workspace schemas only, and `core` is asserted to hold no table of those names
  * (to_regclass IS NULL). Core-only tables (payroll calendar, user, AI, time off, documents, adjustments, exports) keep their
  * core cases unchanged.
@@ -114,7 +114,7 @@ describeIfDb('constraint + state regression in core and every workspace schema (
     await admin?.end();
   });
 
-  it('§84 C5: core holds none of the workspace tables these cases exercise (dropped by DropCoreWorkspaceCopies1786724500000)', async () => {
+  it('§84 C5: core holds none of the workspace tables these cases exercise (dropped by DropCoreWorkspaceCopies1786724900000)', async () => {
     const used = ['venue', 'job_role', 'staff_profile', 'shift', 'shift_assignment', 'attendance', 'payroll_record', 'job_offer', 'payroll_run'];
     expect(CORE_WORKSPACE_COPY_TABLES).toEqual(expect.arrayContaining(used));
     const { rows } = await admin.query(`SELECT t FROM unnest($1::text[]) t WHERE to_regclass(format('core.%I', t)) IS NOT NULL`, [used]);

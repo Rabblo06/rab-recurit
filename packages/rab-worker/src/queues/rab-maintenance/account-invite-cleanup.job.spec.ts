@@ -49,7 +49,7 @@ function harness(opts: {
       ];
     }
     if (sql.startsWith('SELECT current_setting')) return [{ org: null, workspace: null }];
-    // §84 C5 (DropCoreWorkspaceCopies1786724500000): the workspace history lives only in WS's physical schema, which the
+    // §84 C5 (DropCoreWorkspaceCopies1786724900000): the workspace history lives only in WS's physical schema, which the
     // trusted registry reports READY (supported schema_version, derived name); the job checks it there and nowhere else.
     if (sql === `SELECT 1 FROM "${workspaceSchemaName(WS)}"."shift" WHERE created_by = $1 LIMIT 1`) return params[0] === opts.workspaceDependency ? [{ '?column?': 1 }] : [];
     if (sql.startsWith('SELECT schema_name, status, schema_version, migration_error FROM core.workspace_schema_registry') && params[0] === WS) {

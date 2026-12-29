@@ -32,8 +32,8 @@ import { BOOTSTRAP_IDENTITY_SQL, BootstrapIdentityFacts, bootstrapIdentityProble
  * Identity: the CF-41 bootstrap identity (the owner login, or a superuser on a disposable cluster), able to act as crewflow
  * and to SET ROLE rab_secure_owner.
  */
-export class DropCoreWorkspaceCopies1786724500000 implements MigrationInterface {
-  name = 'DropCoreWorkspaceCopies1786724500000';
+export class DropCoreWorkspaceCopies1786724900000 implements MigrationInterface {
+  name = 'DropCoreWorkspaceCopies1786724900000';
 
   public async up(queryRunner: QueryRunner): Promise<void> {
     this.assertInTransaction(queryRunner);

@@ -115,7 +115,7 @@ const SEARCH_PATH_BINDERS = Object.freeze([
  */
 const OTHER_QUALIFIED_EXEMPT = /^packages\/rab-server\/src\/engine\/core-modules\/upgrade\/upgrade-commands\/\d+-\d+\/[^/]+\.ts$/;
 /**
- * §84 C5 (DropCoreWorkspaceCopies1786724500000): the reviewed core.<workspace table> references that the migration dropping
+ * §84 C5 (DropCoreWorkspaceCopies1786724900000): the reviewed core.<workspace table> references that the migration dropping
  * the copies, and the check that tolerates their absence, must name. EXACT (file, reference, count), rule `core-qualified`
  * only, never a whole file or another rule: one more occurrence, another table or another file is still a new site. These
  * are not runtime reads of the legacy copies (what this rule stops): they are the drop itself and its preconditions, and

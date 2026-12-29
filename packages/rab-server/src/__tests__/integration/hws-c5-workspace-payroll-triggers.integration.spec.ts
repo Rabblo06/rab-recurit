@@ -13,7 +13,7 @@ import { assertCutoverFixtureDatabase } from './helpers/hws-fixtures';
 import { provisionServerPath, provisionTypeScript, SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
 
 /**
- * §84 C5, owner condition 2 (2026-12-17): once DropCoreWorkspaceCopies1786724500000 has dropped core.payroll_record and
+ * §84 C5, owner condition 2 (2026-12-17): once DropCoreWorkspaceCopies1786724900000 has dropped core.payroll_record and
  * core.payroll_run (and with them the core copies of their triggers), the payroll protection lives ONLY in each workspace
  * schema. On a real database, after C5 and after the HwsCutover step, with two workspaces (one built by the server path
  * core.provision_workspace, one by the TypeScript provisioner), every workspace schema's payroll tables carry exactly the
@@ -130,7 +130,7 @@ describeIfDb('§84 C5, owner condition 2: every workspace schema carries the pay
   });
 
   it('C5 has run on this database: its migration is recorded and none of the 23 old core copies (core.payroll_record, core.payroll_run among them) exists', async () => {
-    expect((await admin.query(`SELECT count(*)::int AS n FROM core.migrations WHERE name = 'DropCoreWorkspaceCopies1786724500000'`)).rows[0].n).toBe(1);
+    expect((await admin.query(`SELECT count(*)::int AS n FROM core.migrations WHERE name = 'DropCoreWorkspaceCopies1786724900000'`)).rows[0].n).toBe(1);
     expect((await app.query(HWS_CUTOVER_CORE_COPIES_SQL, [[...CORE_WORKSPACE_COPY_TABLES]])).rows).toEqual([]);
     expect(CORE_WORKSPACE_COPY_TABLES).toEqual(expect.arrayContaining(['payroll_record', 'payroll_run']));
     for (const ws of [a, b]) expect((await admin.query('SELECT state FROM core.hws_cutover_state WHERE workspace_id = $1', [ws.id])).rows[0]?.state).toBe('verified');

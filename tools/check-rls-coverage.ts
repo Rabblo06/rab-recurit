@@ -203,7 +203,7 @@ interface WorkspaceCoverage {
 }
 
 /**
- * §84 C5: the workspace tables' core counterparts are gone (DropCoreWorkspaceCopies1786724500000), so a workspace table's
+ * §84 C5: the workspace tables' core counterparts are gone (DropCoreWorkspaceCopies1786724900000), so a workspace table's
  * grants are compared with the REVIEWED workspace template instead: the `ws|acl|<table>|…` and `ws|column|<table>.…` lines
  * of the committed security-posture golden for this server's major (the same lines the posture gate pins). Same line format
  * as WORKSPACE_POSTURE_QUERY. Plus: no grantee other than the owner may hold a privilege WITH GRANT OPTION.

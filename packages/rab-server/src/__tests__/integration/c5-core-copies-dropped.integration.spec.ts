@@ -11,7 +11,7 @@ import { integrationTestDatabase } from '../../database/typeorm/core/integration
 /**
  * §84 C5 (owner-approved 2026-12-12), rab-workforce-architecture.md §5.4: the runtime login has no privilege on any old core
  * copy of a workspace table, because the tables do not exist. C4 deferred this test ("the old core copies are still in the
- * database and nothing reads them"); after DropCoreWorkspaceCopies1786724500000 the assertion is the strongest form: no
+ * database and nothing reads them"); after DropCoreWorkspaceCopies1786724900000 the assertion is the strongest form: no
  * relation of that name in `core`, and a read or write by the runtime login fails with undefined_table (42P01) — never an
  * empty result that a later grant could turn into rows. Also: the nine cutover functions that read or fenced the copies and
  * core.hws_backfill_checkpoint are gone; the kept cutover objects (state, activation) are still there.

@@ -20,7 +20,7 @@ import { trackFixtureOrganisation, trackFixtureWorkspace } from './helpers/fixtu
  * bookings/attendance cascade), and the migration's down()/up() round trip restores CASCADE and the 1786719500000 function
  * body byte for byte (inside a rolled-back transaction).
  *
- * §84 C5 (DropCoreWorkspaceCopies1786724500000): the core copies of payroll_record and its parents are gone, so the evidence
+ * §84 C5 (DropCoreWorkspaceCopies1786724900000): the core copies of payroll_record and its parents are gone, so the evidence
  * cases run in the two workspace schemas only and `core` is asserted to hold none of those tables (to_regclass IS NULL). The
  * frozen migration's up() now refuses (it requires core.payroll_record); the round trip proves down() on the workspaces, that
  * refusal, and the workspace RESTRICT re-applied by the same SQL up() runs per schema (payrollEvidenceRestrictSql).
@@ -163,7 +163,7 @@ describeIfDb('F3: payroll evidence is never deleted by cascade (core + workspace
     await admin?.end();
   });
 
-  it('§84 C5: core holds no payroll_record nor any of its parent tables (dropped by DropCoreWorkspaceCopies1786724500000)', async () => {
+  it('§84 C5: core holds no payroll_record nor any of its parent tables (dropped by DropCoreWorkspaceCopies1786724900000)', async () => {
     const tables = ['payroll_record', 'staff_profile', 'shift', 'shift_assignment', 'attendance', 'venue', 'job_role'];
     expect(CORE_WORKSPACE_COPY_TABLES).toEqual(expect.arrayContaining(tables));
     const { rows } = await admin.query(`SELECT t FROM unnest($1::text[]) t WHERE to_regclass(format('core.%I', t)) IS NOT NULL`, [tables]);

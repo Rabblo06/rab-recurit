@@ -15,7 +15,7 @@
  *   - NEW for 0.8.0: LU-15 a 0.6.0-complete database is refused with 65 (behind, serve=false), and LU-16 a database that
  *     is not 0.7.0-complete (0.7.0's cutover refused) is refused with 65;
  *   - UNCHANGED (no version-specific baseline): LU-1, LU-3, LU-12 (superuser, BYPASSRLS).
- *   §84 C5 (DropCoreWorkspaceCopies1786724500000, a 0.8.0 migration): this code's 0.7.0 HwsCutover is the reduced step: it
+ *   §84 C5 (DropCoreWorkspaceCopies1786724900000, a 0.8.0 migration): this code's 0.7.0 HwsCutover is the reduced step: it
  *   refuses while any old core copy table exists, so a 0.7.0 start of THIS code never completes its cutover (LU-2a, LU-16).
  *   The published 0.7.0 copied the core rows; that copy is gone from the code. The 0.7.0-complete baseline therefore starts
  *   from the state the copy left once the core copies are empty (Cluster.buildWorkspaceData060: the seeded rows moved into
@@ -33,7 +33,7 @@
  *          (CORE_COPIES_PRESENT: 70, serves, nothing written, no activation); from the same database with its rows in the
  *          workspaces, the published step's path: one start applies 0.7.0, every step recorded once, every workspace
  *          verified at level 27 (lead decision (e) on a real 0.7.0 schema), seeded facts identical, a restart adds NO row.
- *   LU-2b  from a 0.7.0-complete database: one 0.8.0 start applies 0.8.0 (DropCoreWorkspaceCopies1786724500000 included:
+ *   LU-2b  from a 0.7.0-complete database: one 0.8.0 start applies 0.8.0 (DropCoreWorkspaceCopies1786724900000 included:
  *          the 23 copies and the checkpoint table gone), its one instance step recorded once, every workspace at the code
  *          level, seeded facts identical, a restart adds NO row.
  *   LU-3   an older history (R254 minus its last four) and a holed one -> 65, nothing applied, no logbook row.
@@ -52,7 +52,7 @@
  *   LU-15  a 0.6.0-complete database under 0.8.0: 65 (behind, serve=false), nothing applied, nothing recorded.
  *   LU-16  a database whose 0.7.0 did not complete (its cutover refused: 70, workspaces pending): 0.8.0 refuses with 65.
  *   LU-17  §84 C5 owner rule: seeded core rows and no cutover (a 0.6.0-complete database): a migrations-only release step and
- *          `upgrade --force` both reach DropCoreWorkspaceCopies1786724500000, which refuses with the owner's exact message;
+ *          `upgrade --force` both reach DropCoreWorkspaceCopies1786724900000, which refuses with the owner's exact message;
  *          the migration is not recorded, the 23 copies stay, every seeded fact identical.
  *   LU-19  §84 C5 rule (b): a 0.7.0-complete database (every workspace verified, released) whose core copies hold the copied
  *          rows again, as a real cutover leaves them: one workspace not verified refuses (exact message, nothing dropped);
@@ -107,7 +107,7 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
   const TPL060 = cl.dbName('tpl060');
   const TPL060W = cl.dbName('tpl060w');
   const TPL070 = cl.dbName('tpl070');
-  const C5 = 'DropCoreWorkspaceCopies1786724500000';
+  const C5 = 'DropCoreWorkspaceCopies1786724900000';
   /** The 23 old core copies and the checkpoint table that still exist in `db` (superuser catalog read). */
   const coreCopiesLeft = async (db: string) =>
     (await cl.admin<{ t: string }>(db, `SELECT t FROM unnest($1::text[]) t WHERE to_regclass('core.' || t) IS NOT NULL ORDER BY 1`, [[...CORE_WORKSPACE_COPY_TABLES, ...DROPPED_OTHER_TABLES]])).map((r) => r.t);
@@ -264,7 +264,7 @@ describeIfB1("the upgrade logbook on real databases (Part B3, B1's start path an
     const pending = codeMigrationNames().filter((n) => !before.names.includes(n));
     expect(pending.length).toBeGreaterThan(0);
     expect(await cl.migrationNames(db)).toEqual([...before.names, ...pending]);
-    // §84 C5: the copies were empty, so 0.8.0's DropCoreWorkspaceCopies1786724500000 dropped them (and the checkpoint table).
+    // §84 C5: the copies were empty, so 0.8.0's DropCoreWorkspaceCopies1786724900000 dropped them (and the checkpoint table).
     expect(pending).toContain(C5);
     expect(await coreCopiesLeft(db)).toEqual([]);
     const rows = await cl.ledger(db);

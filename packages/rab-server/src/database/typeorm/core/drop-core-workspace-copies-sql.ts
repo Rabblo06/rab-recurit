@@ -1,6 +1,6 @@
 /**
  * §84 C5 (owner decision 2026-12-12: "yes to all 5, like Twenty (no shared copies)"): the exact SQL of
- * DropCoreWorkspaceCopies1786724500000, shared by the migration and its specs.
+ * DropCoreWorkspaceCopies1786724900000, shared by the migration and its specs.
  *
  * WHAT. Since C4 (only mode) every workspace-scoped staffing row lives in its workspace schema `workspace_<32 hex>`; the 23
  * old core copies below are no longer read or written by any code path. This migration drops them, with the 0.7.0 cutover

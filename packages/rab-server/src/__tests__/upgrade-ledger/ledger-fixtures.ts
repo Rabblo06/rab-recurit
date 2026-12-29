@@ -228,7 +228,7 @@ export class Cluster {
   /**
    * §84 C5: ONE start of release 0.7.0 as start070, but with the PUBLISHED 0.7.0 HwsCutover's "nothing to copy" behaviour
    * in place of the reduced step this code carries. The copy tables exist through V070_LAST (only
-   * DropCoreWorkspaceCopies1786724500000, a 0.8.0 migration, drops them); the reduced step refuses while any holds a row
+   * DropCoreWorkspaceCopies1786724900000, a 0.8.0 migration, drops them); the reduced step refuses while any holds a row
    * (owner condition 3). The published 0.7.0 marked a workspace verified with nothing copied when its core rows were
    * absent; this stand-in answers the reduced step's table-existence probe with "none" ONLY after the cluster superuser
    * (RLS does not apply to it) has read every one of the 23 copies empty, and throws otherwise. Every other step,
@@ -258,7 +258,7 @@ export class Cluster {
    * §84 C5: a copy of a 0.6.0-complete template whose seeded staffing rows were MOVED (superuser fixture on a disposable
    * database) out of the 23 old core copies into each seeded workspace's own schema, ids and values unchanged, and the core
    * statement pointers of the moved payroll records removed: the state a populated database is in after the 0.7.0 cutover
-   * once its core copies are empty, which DropCoreWorkspaceCopies1786724500000 requires. Triggers and foreign-key checks are
+   * once its core copies are empty, which DropCoreWorkspaceCopies1786724900000 requires. Triggers and foreign-key checks are
    * off for the move only (session_replication_role = replica, this transaction): the rows are the seed's own, already
    * checked when it wrote them; the columns copied are the ones both tables have (generated ones recompute).
    */
@@ -496,7 +496,7 @@ export function factDifferences(before: Map<string, string>, after: Map<string, 
   const out: string[] = [];
   for (const [k, v] of before) {
     if (k.startsWith('fk|') || k.startsWith('own|')) continue;
-    // §84 C5: DropCoreWorkspaceCopies1786724500000 drops tables only while they are EMPTY, so an empty row set whose table
+    // §84 C5: DropCoreWorkspaceCopies1786724900000 drops tables only while they are EMPTY, so an empty row set whose table
     // is gone is no difference. A row set that held rows must still be there (data-facts.sql reads core and the workspace
     // schemas together, so rows moved to a workspace are the same fact).
     if (k.startsWith('rows|') && v === '0:-' && !after.has(k)) continue;

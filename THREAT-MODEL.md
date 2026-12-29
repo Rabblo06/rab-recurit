@@ -14029,13 +14029,13 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   `w5-timeline-field-permissions`.
 ## 2026-12-09 — Decision 102: per-person request roles fail closed at submission, and a cross-day replacement rate is refused when unsure (branch feat/d102-request-role-fail-closed; no SQL)
 
-## 2026-12-12 — Part C5 (§84): the 23 old core copies of the workspace tables are deleted (branch feat/c5-drop-core-copies; owner-approved 2026-12-12 "delete, don't archive", refusal rule (b); final SQL and the three security-check changes owner-approved 2026-12-15; new migration DropCoreWorkspaceCopies1786724500000, SQL §84a plus rule (b)'s three read-only checks; no merged migration edited)
+## 2026-12-12 — Part C5 (§84): the 23 old core copies of the workspace tables are deleted (branch feat/c5-drop-core-copies; owner-approved 2026-12-12 "delete, don't archive", refusal rule (b); final SQL and the three security-check changes owner-approved 2026-12-15; new migration DropCoreWorkspaceCopies1786724900000, SQL §84a plus rule (b)'s three read-only checks; no merged migration edited)
 - **Problem:** after C4 nothing served workspace business data from `core`, but the 23 `core` copies of the workspace
   tables, `core.hws_backfill_checkpoint` and nine cutover functions that read or fenced them were still in every database.
   A dormant copy of payroll, attendance and staff data is a second place for a bug, a stale grant or a misdirected
   `search_path` to read or write tenant rows, and every code path that still visited it (hard user delete, invite
   cleanup, test helpers, cost scripts) kept that second path alive.
-- **Change (migration):** `DropCoreWorkspaceCopies1786724500000` (SQL in `drop-core-workspace-copies-sql.ts`) locks all 23,
+- **Change (migration):** `DropCoreWorkspaceCopies1786724900000` (SQL in `drop-core-workspace-copies-sql.ts`) locks all 23,
   turns FORCE off so the owner's count sees every row, and **refuses, dropping nothing, while any of the 23 holds a row a
   verified 0.7.0 cutover did not cover** (owner's rule (b)): any row without the 0.7.0 activation, a row of a workspace
   whose cutover state is not `verified` (`user_note`: of an organisation with any workspace not verified), and any row of

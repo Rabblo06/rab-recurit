@@ -421,11 +421,11 @@ export const REVIEWED_MIGRATION_DRIFT: Readonly<Record<string, readonly string[]
  * RLS policies of exactly these tables (each table must lose at least one, so the list cannot go stale), and afterwards none
  * of them may exist. Any other drift, an added line or a policy of any other table fails. Listing the dropped policies'
  * full text would only restate what the tables' own migrations already pinned.
- *   1786724500000-DropCoreWorkspaceCopies (§84 C5, owner-approved 2026-12-12, SQL §84a): the 23 old core copies of the
+ *   1786724900000-DropCoreWorkspaceCopies (§84 C5, owner-approved 2026-12-12, SQL §84a): the 23 old core copies of the
  *   workspace-scoped staffing tables and core.hws_backfill_checkpoint.
  */
 export const REVIEWED_MIGRATION_TABLE_DROPS: Readonly<Record<string, readonly string[]>> = {
-  '1786724500000-DropCoreWorkspaceCopies': [...CORE_WORKSPACE_COPY_TABLES, ...DROPPED_OTHER_TABLES],
+  '1786724900000-DropCoreWorkspaceCopies': [...CORE_WORKSPACE_COPY_TABLES, ...DROPPED_OTHER_TABLES],
 };
 
 /** Problems of a reviewed table-drop migration (REVIEWED_MIGRATION_TABLE_DROPS): unexpected drift lines and dropped tables never seen. */

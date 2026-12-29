@@ -23,7 +23,7 @@ import { assertCutoverFixtureDatabase } from './helpers/hws-fixtures';
 /**
  * OWNER-DB-ULTIMATE Part C3, reduced by §84 C5 (owner decision 2026-12-12): the 0.7.0 HwsCutover step on a real, disposable
  * database, through the one runtime login (TEST_DATABASE_URL = crewflow_owner) holding the migration lock, exactly as the
- * migrate-on-start child runs an upgrade command. DropCoreWorkspaceCopies1786724500000 dropped the 23 old core copies, so the
+ * migrate-on-start child runs an upgrade command. DropCoreWorkspaceCopies1786724900000 dropped the 23 old core copies, so the
  * step has nothing to copy any more; it stays registered under its 0.7.0 name because a fresh install replays it. Proves:
  *  - C5 precondition (owner condition 3, 2026-12-17): with any of the 23 old core copies present WITH ROWS the step refuses
  *    (CORE_COPIES_PRESENT, naming the table) before anything is written, also when the table is FORCE ROW LEVEL SECURITY

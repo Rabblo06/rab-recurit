@@ -36,7 +36,7 @@ import { workspaceScanIndexesDownSql } from '../../engine/core-modules/upgrade/u
  * workspace copy: the Worker bound to (organisation, workspace) reads that workspace's team-pool rows and nothing else, a
  * session without rab.actor_type = 'worker' reads none, no tenant context reads none, the Worker writes nothing; the
  * migrations' down() guards.
- * §84 C5 (DropCoreWorkspaceCopies1786724500000) dropped core.venue_manager_staff with its policies: the core-copy cases (the
+ * §84 C5 (DropCoreWorkspaceCopies1786724900000) dropped core.venue_manager_staff with its policies: the core-copy cases (the
  * policy on core, the core migration's down()/up(), the workspace migration's up() core-state and predecessor refusals, which
  * read core.venue_manager_staff first) have no table left to run on and are replaced by the check that the core copy is gone.
  */

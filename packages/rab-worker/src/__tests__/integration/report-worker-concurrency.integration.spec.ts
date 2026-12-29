@@ -88,7 +88,7 @@ describeIfDb('report worker multi-instance concurrency (integration)', () => {
 
   const protectedTables = ['shift_report', 'shift', 'shift_assignment', 'attendance'] as const;
   /**
-   * §84 C5 (DropCoreWorkspaceCopies1786724500000): the four tables exist only in the workspace schemas. Core holds none of
+   * §84 C5 (DropCoreWorkspaceCopies1786724900000): the four tables exist only in the workspace schemas. Core holds none of
    * them, and in EVERY workspace schema (at least the one provisioned in beforeAll) all four are present with RLS enabled
    * and FORCED.
    */

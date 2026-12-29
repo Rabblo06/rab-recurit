@@ -924,7 +924,7 @@ describeIfDb('venue manager scoping (integration)', () => {
       expect(cancelled.counters.confirmed).toBe(false);
       expect(cancelled.filters).toContain('cancelled');
       expect(cancelled.offerCounts.cancelled).toBe(1);
-      // §84 C5 (DropCoreWorkspaceCopies1786724500000): the core copies are gone; the workspace tables holding these rows keep RLS forced.
+      // §84 C5 (DropCoreWorkspaceCopies1786724900000): the core copies are gone; the workspace tables holding these rows keep RLS forced.
       const gone = await adminDataSource.query("SELECT to_regclass('core.shift') AS a,to_regclass('core.shift_assignment') AS b,to_regclass('core.job_offer') AS c");
       expect(gone).toEqual([{a:null,b:null,c:null}]);
       const flags = await adminDataSource.query("SELECT relrowsecurity,relforcerowsecurity FROM pg_class JOIN pg_namespace n ON n.oid=relnamespace WHERE n.nspname=$1 AND relname IN ('shift','shift_assignment','job_offer')",[businessSchema(seed.ctx.workspaceId)]);

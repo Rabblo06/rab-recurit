@@ -6,7 +6,7 @@
  *
  *   FR-1  a fresh 0.8.0 install: one start replays 0.7.0's HwsCutover; exactly 1 hws_cutover_activation row; the 0.7.0
  *         instance steps and 0.8.0's migrations step recorded once each. §84 C5 (fresh install, no data): the empty old core
- *         copies are dropped by DropCoreWorkspaceCopies1786724500000 (applied, recorded), before the replayed step (which
+ *         copies are dropped by DropCoreWorkspaceCopies1786724900000 (applied, recorded), before the replayed step (which
  *         refuses while any exists) runs. (Part C4: one schema per workspace is the only mode,
  *         so a brand-new database comes up HWS-only on its first migrate-on-start with no manual step. The former FR-2, the
  *         HWS-off deferral, is gone with the off path.)
@@ -97,7 +97,7 @@ describeIfB1('fresh-install replay rule on real databases (lead ruling on #353, 
     expect(await activations(db)).toBe(1);
     expect(instance(await cl.ledger(db))).toEqual([...steps070(), migrationsStep(V), ...ORG_STEPS].map((n) => `${n}:completed:1`));
     // §84 C5 on a fresh install: the migration ran (nothing to refuse) and none of the 23 copies or the checkpoint table exists.
-    expect(await cl.migrationNames(db)).toContain('DropCoreWorkspaceCopies1786724500000');
+    expect(await cl.migrationNames(db)).toContain('DropCoreWorkspaceCopies1786724900000');
     expect(
       await cl.admin(db, `SELECT t FROM unnest($1::text[]) t WHERE to_regclass('core.' || t) IS NOT NULL`, [[...CORE_WORKSPACE_COPY_TABLES, ...DROPPED_OTHER_TABLES]]),
     ).toEqual([]);

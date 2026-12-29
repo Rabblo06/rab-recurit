@@ -898,7 +898,7 @@ export async function dispatchTriggerProblems(query: ParamQuery): Promise<string
   );
   if (live[0]?.live) {
     const prefix = 'payroll_record_statement_pointer_';
-    // §84 C5: core.payroll_record is gone (DropCoreWorkspaceCopies1786724500000); only the workspace copies remain. Before
+    // §84 C5: core.payroll_record is gone (DropCoreWorkspaceCopies1786724900000); only the workspace copies remain. Before
     // that migration the core copy still carries the set and must carry all four.
     const core = await triggersOn('core.payroll_record', prefix);
     if ((await query(`SELECT to_regclass('core.payroll_record') IS NOT NULL AS present`))[0]?.present) expectSet('core.payroll_record', core, prefix, STATEMENT_TRIGGER_FUNCTION);

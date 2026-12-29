@@ -3,7 +3,7 @@
  * cutover, an INSTANCE upgrade command in Part B's logbook (one row when it ends: completed, or failed with attempt + 1).
  *
  * WHY IT STILL EXISTS. Release 0.7.0 copied each workspace's rows out of the shared core tables into its own schema. Since
- * DropCoreWorkspaceCopies1786724500000 those core copies no longer exist: the migration refuses to drop them while any holds
+ * DropCoreWorkspaceCopies1786724900000 those core copies no longer exist: the migration refuses to drop them while any holds
  * a row ("start from a fresh install"), so on any database this code runs on there is nothing left to copy. The step stays
  * registered under its 0.7.0 name and timestamp because a fresh 0.8.0 install REPLAYS 0.7.0's instance commands
  * (fresh-install-replay.ts), and a 0.7.0 database whose step ended failed retries it on the next start. What remains is the
@@ -52,7 +52,7 @@ export const HWS_CUTOVER_PAYROLL_GUARD_SQL = `SELECT coalesce((SELECT pg_catalog
 
 /**
  * Step 1 of the old-core-copy check: which of the 23 old core copies still exist ($1 = CORE_WORKSPACE_COPY_TABLES). Catalog
- * only, any role. None (every database DropCoreWorkspaceCopies1786724500000 has run on) → the check passes here.
+ * only, any role. None (every database DropCoreWorkspaceCopies1786724900000 has run on) → the check passes here.
  */
 export const HWS_CUTOVER_CORE_COPIES_SQL = `SELECT t::text AS tbl FROM pg_catalog.unnest($1::text[]) t
  WHERE pg_catalog.to_regclass('core.' || pg_catalog.quote_ident(t)) IS NOT NULL ORDER BY 1`;
@@ -188,7 +188,7 @@ export async function checkCoreCopiesEmpty(q: Query): Promise<string[]> {
   if (withRows.length) {
     throw new HwsCutoverRefused(
       'CORE_COPIES_PRESENT',
-      `hws cutover refused: ${withRows.length} old core copy table(s) still hold rows (${withRows.map((t) => `core.${t}`).join(', ')}); run DropCoreWorkspaceCopies1786724500000 (which refuses while they hold pre-HWS data). Nothing was written.`,
+      `hws cutover refused: ${withRows.length} old core copy table(s) still hold rows (${withRows.map((t) => `core.${t}`).join(', ')}); run DropCoreWorkspaceCopies1786724900000 (which refuses while they hold pre-HWS data). Nothing was written.`,
     );
   }
   return present;
@@ -318,7 +318,7 @@ export async function runHwsCutover(ctx: UpgradeCommandContext, options: HwsCuto
   for (const w of pending.filter((x) => !ready(x))) failOutcome(w, 'WORKSPACE_NOT_READY', ['no READY schema under its derived name; provision it first']);
   for (const w of pending.filter((x) => ready(x) && blockedByOther(x.migrationError))) failOutcome(w, 'WORKSPACE_UPGRADE_BLOCKED', ['blocked by another upgrade step']);
 
-  // 1. The core copies are gone (DropCoreWorkspaceCopies1786724500000 proved them empty): nothing to copy, served at once.
+  // 1. The core copies are gone (DropCoreWorkspaceCopies1786724900000 proved them empty): nothing to copy, served at once.
   for (const w of pending.filter((x) => ready(x) && !blockedByOther(x.migrationError))) {
     await setVerified(q, w);
     await recordAudit(q, w, { step: HWS_CUTOVER_NAME, outcome: 'nothing-to-copy' });
