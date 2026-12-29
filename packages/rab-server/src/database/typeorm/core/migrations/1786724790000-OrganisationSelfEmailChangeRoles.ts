@@ -23,8 +23,8 @@ import {
  * down() refuses: dropping the column would delete organisations' settings, and no migration identity can see them to
  * count them (core.organisation is FORCE and owned by rab_secure_owner).
  */
-export class OrganisationSelfEmailChangeRoles1786724700000 implements MigrationInterface {
-  name = 'OrganisationSelfEmailChangeRoles1786724700000';
+export class OrganisationSelfEmailChangeRoles1786724790000 implements MigrationInterface {
+  name = 'OrganisationSelfEmailChangeRoles1786724790000';
 
   public async up(queryRunner: QueryRunner): Promise<void> {
     if (!queryRunner.isTransactionActive) throw new Error(`${this.name}: refusing to run up outside a transaction.`);

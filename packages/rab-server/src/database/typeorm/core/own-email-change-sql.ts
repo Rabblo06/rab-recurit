@@ -1,6 +1,6 @@
 /**
  * Own-email change (owner H103 / §R.7, 27 Dec 2026, like Twenty `updateUserEmail`): the SQL of migration
- * OrganisationSelfEmailChangeRoles1786724700000 (SQL draft TW-12, option A) and the runtime statements of
+ * OrganisationSelfEmailChangeRoles1786724790000 (SQL draft TW-12, option A) and the runtime statements of
  * OwnEmailChangeService, in one place so the reviewed text is the text that runs.
  *
  * SQL status (27 Dec 2026): owner H105 (18:30) approved SQL-REVIEW §121 (TW-12 option A + addendum 1) exactly as
