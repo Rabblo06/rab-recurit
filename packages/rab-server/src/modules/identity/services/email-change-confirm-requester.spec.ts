@@ -28,6 +28,9 @@ function build(requestedBy: string | null) {
   const audit = { record: jest.fn() };
   const outbox = { enqueue: jest.fn(), tryFastPublish: jest.fn() };
   const queue = { publish: jest.fn() };
+  // #557 (owner H123 / I1): confirm()'s two-factor checks. Nothing required and the switch off, so they never refuse here.
+  const secondFactor = { requirementFor: jest.fn(async () => 'none') };
+  const organisationRequirement = { readForShare: jest.fn(async () => false) };
   const service = new EmailChangeService(
     dataSource as never,
     tenantContext as never,
@@ -36,10 +39,12 @@ function build(requestedBy: string | null) {
     audit as never,
     outbox as never,
     queue as never,
+    secondFactor as never,
+    organisationRequirement as never,
   );
   const entityCache = { invalidate: jest.fn() };
   Object.assign(service, { entityCache });
-  return { service, managerQuery, refreshTokens, securityVersion, audit, outbox, entityCache };
+  return { service, managerQuery, refreshTokens, securityVersion, audit, outbox, entityCache, organisationRequirement };
 }
 
 describe('EmailChangeService.confirm only applies a request the person made for their own email (#525 F2, H103)', () => {
@@ -61,6 +66,8 @@ describe('EmailChangeService.confirm only applies a request the person made for 
     expect(t.audit.record).not.toHaveBeenCalled();
     expect(t.outbox.enqueue).not.toHaveBeenCalled();
     expect(t.entityCache.invalidate).not.toHaveBeenCalled();
+    // F2 runs first: the "Require two-factor" switch (#557 I1's share-locked read) is never read for a refused request.
+    expect(t.organisationRequirement.readForShare).not.toHaveBeenCalled();
   });
 
   it("goes on past the check for the person's own request (requested_by is the user)", async () => {
