@@ -75,18 +75,18 @@ describe('Q4 clock-in shift-row lock (§138, H154)', () => {
     }
   });
 
-  describe('H154 B1 shift gate (SQL-REVIEW §157): exact texts and call order', () => {
-    const SHARED = `SELECT pg_advisory_xact_lock_shared(hashtextextended('shift-gate:' || id::text, 0)) FROM ${SHIFT} WHERE id = $1`;
+  describe('H154 B1 shift gate (SQL-REVIEW §157, §159 as approved 2026-12-29 15:15): exact texts and call order', () => {
+    const SHARED = `SELECT pg_advisory_xact_lock_shared(hashtextextended('shift-gate:' || id::text, 0)) FROM ${SHIFT} WHERE id = $1 AND organisation_id = $2`;
     const EXCLUSIVE = `SELECT pg_advisory_xact_lock(hashtextextended('shift-gate:' || id::text, 0)) FROM ${SHIFT} WHERE id = $1 AND organisation_id = $2`;
 
-    it('both statements are exactly the §157 texts, on the schema-qualified shift, with only the listed parameters', async () => {
+    it('both statements are exactly the §159 texts, on the schema-qualified shift, with only the listed parameters', async () => {
       const query = jest.fn().mockResolvedValue([{ pg_advisory_xact_lock_shared: '' }]);
       const m = boundManager(query);
       try {
         expect(shiftGateSharedSql(m)).toBe(SHARED);
         expect(shiftGateExclusiveSql(m)).toBe(EXCLUSIVE);
-        await passShiftGate(m, 'shift-1');
-        expect(query).toHaveBeenLastCalledWith(SHARED, ['shift-1']);
+        await passShiftGate(m, 'org-1', 'shift-1');
+        expect(query).toHaveBeenLastCalledWith(SHARED, ['shift-1', 'org-1']);
         await closeShiftGate(m, 'org-1', 'shift-1');
         expect(query).toHaveBeenLastCalledWith(EXCLUSIVE, ['shift-1', 'org-1']);
       } finally {
@@ -99,10 +99,38 @@ describe('Q4 clock-in shift-row lock (§138, H154)', () => {
 
     it('staff clockIn passes the gate before its FOR KEY SHARE (the reverse order would deadlock against a cancel)', () => {
       const body = methodBody(attendanceSrc, 'clockIn');
-      const gate = body.indexOf('passShiftGate(manager, dto.shiftId)');
+      const gate = body.indexOf('passShiftGate(manager, ctx.organisationId!, dto.shiftId)');
       expect(gate).toBeGreaterThan(-1);
       expect(gate).toBeLessThan(body.indexOf('keyShareShiftRow(manager, dto.shiftId)'));
       expect(body.indexOf('passShiftGate(')).toBe(body.lastIndexOf('passShiftGate('));
+    });
+
+    it('clockInOnBehalf passes the gate (through openOnBehalf) after the permission check and before the shift read, the report lock and the shift FOR UPDATE; clockOutOnBehalf takes no gate', () => {
+      const open = attendanceSrc.slice(attendanceSrc.indexOf('  private async openOnBehalf('));
+      const openBody = open.slice(0, open.indexOf('\n  }\n') + 4);
+      const gate = openBody.indexOf('if (opts.passGate) await passShiftGate(manager, ctx.organisationId!, shiftId)');
+      expect(gate).toBeGreaterThan(openBody.indexOf('PermissionFlag.ATTENDANCE_EDIT'));
+      expect(gate).toBeLessThan(openBody.indexOf('manager.findOne(Shift, { where: { id: shiftId } })'));
+      expect(gate).toBeLessThan(openBody.indexOf('this.lockOpenReport(manager, shiftId)'));
+      const onBehalf = methodBody(attendanceSrc, 'clockInOnBehalf');
+      const opened = onBehalf.indexOf('this.openOnBehalf(manager, ctx, shiftId, staffProfileId, { passGate: true })');
+      expect(opened).toBeGreaterThan(-1);
+      expect(opened).toBeLessThan(onBehalf.indexOf("findOneOrFail(Shift, { where: { id: shiftId }, lock: { mode: 'pessimistic_write' } })"));
+      expect(methodBody(attendanceSrc, 'clockOutOnBehalf')).toContain('this.openOnBehalf(manager, ctx, shiftId, staffProfileId);');
+    });
+
+    it('recordAttendance passes the gate after the permission check and before the shift read (so the cancelled check reads the status after a waiting cancel), the report lock and the shift FOR UPDATE', () => {
+      const body = methodBody(attendanceSrc, 'recordAttendance');
+      const gate = body.indexOf('passShiftGate(manager, ctx.organisationId!, shiftId)');
+      expect(gate).toBeGreaterThan(body.indexOf('PermissionFlag.ATTENDANCE_EDIT'));
+      expect(gate).toBeLessThan(body.indexOf('manager.findOne(Shift, { where: { id: shiftId } })'));
+      expect(gate).toBeLessThan(body.indexOf('this.lockOpenReport(manager, shiftId)'));
+      expect(gate).toBeLessThan(body.indexOf("findOne(Shift, { where: { id: shiftId }, lock: { mode: 'pessimistic_write' } })"));
+      expect(body.indexOf('passShiftGate(')).toBe(body.lastIndexOf('passShiftGate('));
+    });
+
+    it('the gate runs only at the three clock-in paths (no other caller of passShiftGate)', () => {
+      expect(attendanceSrc.split('passShiftGate(manager, ctx.organisationId!, ').length - 1).toBe(3);
     });
 
     it('cancel closes the gate after the ownership check and before lockShiftRow; rotation closes it before its row lock; both through lockOrShiftBusy', () => {

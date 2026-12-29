@@ -16856,9 +16856,9 @@ the `org-` prefix (including the bare stems `API`/`WWW`/`Crewflow` on the first 
     - There is no SQL change.
     - Real bursts last seconds: 200 staff on one shift finished in 5.5 s in the #590 run.
   - **The same applies to a QR rotation (review L-1).** The old QR keeps working until the rotation gets its gap. A clock-out that completes the shift also waits in `completeShiftIfSettled`, holding its own seat and attendance rows.
-  - **B1, the shift gate (SQL-REVIEW §157; branch feat/q4-b1-shift-gate, stacked on this one, needs its own review):**
+  - **B1, the shift gate (SQL-REVIEW §157, approved as §159 by the owner 2026-12-29 15:15 with one change: the clock-in gate also checks `organisation_id = $2`; branch feat/q4-b1-shift-gate, stacked on this one, needs its own review):**
     - The two statements:
-      - the staff clock-in takes `SELECT pg_advisory_xact_lock_shared(hashtextextended('shift-gate:' || id::text, 0)) FROM <shift> WHERE id = $1` before its FOR KEY SHARE;
+      - every clock-in takes `SELECT pg_advisory_xact_lock_shared(hashtextextended('shift-gate:' || id::text, 0)) FROM <shift> WHERE id = $1 AND organisation_id = $2` (`$2` from the verified session, never the client): the staff clock-in before its FOR KEY SHARE, and the clock-in on behalf and record attendance before their report lock and shift FOR UPDATE;
       - the cancel and the QR rotation take `SELECT pg_advisory_xact_lock(hashtextextended('shift-gate:' || id::text, 0)) FROM <shift> WHERE id = $1 AND organisation_id = $2` before their FOR UPDATE.
     - Why it works: PostgreSQL queues a new advisory request behind a waiting conflicting one, which a row lock does not do.
     - So once a cancel or rotation has requested the gate:
@@ -16867,9 +16867,10 @@ the `org-` prefix (including the bare stems `API`/`WWW`/`Crewflow` on the first 
       - nobody clocks in after a cancel was requested, and the old QR stops working when a rotation is requested.
     - Normal clock-ins take the gate shared and still do not queue.
     - Lock order is gate → shift row → seat. The gate never comes after the row lock, because the reverse order would deadlock.
-    - Tenancy: the gate function runs only for a row the caller's RLS shows, so a foreign shift id takes no gate and the clock-in still answers 404 (tested while that gate is held exclusive).
+    - Tenancy: the gate function runs only for a row the caller's RLS shows in the caller's own organisation, so a foreign shift id takes no gate; the staff clock-in, the clock-in on behalf and record attendance all still answer 404 (tested while that gate is held exclusive).
+    - The manager paths take the gate after their permission check but before their shift read and visibility check (`canReadShift`), so record attendance's cancelled check reads the status after a waiting cancel. A manager of the same workspace who may not see that shift can therefore hold the shared gate for the few milliseconds before the 404. That delays a cancel by at most that long and reveals nothing: the answer is the same 404, and no row is read or written.
     - The gate statement of the cancel and the rotation also runs through `lockOrShiftBusy`.
-    - **Residual:** the manager paths `clockInOnBehalf` and `recordAttendance` do not take the gate. They keep their shift FOR UPDATE, which serialises them with the cancel's own FOR UPDATE. However, one pressed while a cancel waits for the gate (at most for the in-flight staff clock-ins) can still commit before the cancel. Closing that needs the same shared-gate statement at two more call sites, which goes to the owner first.
+    - **Residual closed (owner 2026-12-29 15:15, "managers included"):** `clockInOnBehalf` and `recordAttendance` take the same shared gate first, so no clock-in of any kind (staff, on behalf, recorded) is admitted once a cancel has requested the gate. Lock order on both: gate → report lock (`finalise:<shift>` advisory) → shift FOR UPDATE → seat; the cancel never takes the report lock, so no cycle. `clockOutOnBehalf` creates no clock-in and takes no gate.
   - **Owner decision (H172, 2026-12-29 13:30):**
     - take A0 now;
     - B1, the advisory shift gate in SQL-REVIEW §157, follows on its own branch after review, before 2 January, so that nobody can clock in after a cancel;
@@ -16892,7 +16893,7 @@ the `org-` prefix (including the bare stems `API`/`WWW`/`Crewflow` on the first 
       - 4: two clock-ins per member at once, exactly one each, no deadlock;
     - a clock-in into a shift that has just completed gets 409;
     - a QR rotation waits for an in-flight clock-in: a clock-in admitted during the wait still uses the old QR, and after the rotation commits the old QR is refused (`revoked`) and the new one accepted.
-    - B1: tests 2a and 6 are rewritten for the gate (an in-flight clock-in holds the gate and its FOR KEY SHARE; clock-ins started after the cancel or rotation was requested wait, then get 409 or `revoked`); a foreign shift id takes no gate; randomised rounds check that every clock-in started after the cancel requested the gate is refused. ci-twenty-tests expects 18.
+    - B1: tests 2a and 6 are rewritten for the gate (an in-flight clock-in holds the gate and its FOR KEY SHARE; clock-ins started after the cancel or rotation was requested wait, then get 409 or `revoked`); a foreign shift id takes no gate; randomised rounds check that every clock-in started after the cancel requested the gate is refused. Residual tests: a clock-in on behalf and a recorded attendance started after the cancel wait behind it, then get 409 (`SHIFT_NOT_OPEN`, "This shift was cancelled…") with nothing written; another organisation's manager gets 404 at once on both paths while the gate is held exclusive; randomised mixed rounds (staff clock-ins, one on behalf, one recorded, a cancel) show no 5xx (no deadlock), at most one attendance per seat, and nothing admitted after the cancel requested the gate. ci-twenty-tests expects 21.
     - A0: a cancel, and separately a QR rotation, that waits out the statement timeout behind a held clock-in gets 409 `SHIFT_BUSY`. The shift and its `qr_version` are unchanged, and a retry after the gap succeeds. Unit: `shift-busy.spec.ts` covers 57014 and the client timeout, raw and wrapped by TypeORM, and checks that every other error (40P01, 55P03, 23505, 40001, 08006) is rethrown unchanged. A source pin checks that the cancel and rotation locks run through `lockOrShiftBusy`.
   - ci-twenty-tests runs the "Q4 shift-row lock" describe on PostgreSQL 16, 17 and 18.
   - Unchanged and still required: the existing double clock-in, simultaneous clock-in, cancelled-shift and QR-rotation tests in the same file.
