@@ -287,19 +287,20 @@ describe('error → startup outcome (SU-07: every refusal is a named class)', ()
 });
 
 describe('NON_TRANSACTIONAL_MIGRATIONS (SU-03): derived from the migration sources', () => {
-  it('equals the set of migrations that declare `transaction = false` (seventeen, 1786721430000, 1786724310000, 1786724340000, 1786724350000, 1786724410000, 1786724760000, 1786724770000 and 1786724780000 included)', () => {
+  it('equals the set of migrations that declare `transaction = false` (eighteen, 1786721430000, 1786724310000, 1786724340000, 1786724350000, 1786724410000, 1786724520000, 1786724760000, 1786724770000 and 1786724780000 included)', () => {
     const fromSources = readdirSync(MIGRATIONS_DIR)
       .filter((f) => /^\d{13}-[^.]+\.ts$/.test(f))
       .filter((f) => /^\s*(public\s+|readonly\s+)*transaction\s*=\s*false\s*;/m.test(readFileSync(join(MIGRATIONS_DIR, f), 'utf8')))
       .map((f) => Number(f.slice(0, 13)))
       .sort((a, b) => a - b);
     expect([...NON_TRANSACTIONAL_MIGRATIONS].sort((a, b) => a - b)).toEqual(fromSources);
-    expect(NON_TRANSACTIONAL_MIGRATIONS).toHaveLength(17);
+    expect(NON_TRANSACTIONAL_MIGRATIONS).toHaveLength(18);
     expect(NON_TRANSACTIONAL_MIGRATIONS).toContain(1786721430000);
     expect(NON_TRANSACTIONAL_MIGRATIONS).toContain(1786724310000);
     expect(NON_TRANSACTIONAL_MIGRATIONS).toContain(1786724340000);
     expect(NON_TRANSACTIONAL_MIGRATIONS).toContain(1786724350000);
     expect(NON_TRANSACTIONAL_MIGRATIONS).toContain(1786724410000);
+    expect(NON_TRANSACTIONAL_MIGRATIONS).toContain(1786724520000);
     expect(NON_TRANSACTIONAL_MIGRATIONS).toContain(1786724760000);
     expect(NON_TRANSACTIONAL_MIGRATIONS).toContain(1786724770000);
     expect(NON_TRANSACTIONAL_MIGRATIONS).toContain(1786724780000);
