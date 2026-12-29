@@ -17,6 +17,18 @@ const TOKEN_PREFIX = 'lho_';
 /** Uniform refusal for every exchange failure (unknown, used, expired, wrong host, revoked source, changed account). */
 const HANDOFF_INVALID = { code: 'LOGIN_HANDOFF_INVALID', message: 'This sign-in link has expired. Please sign in again.' } as const;
 
+/**
+ * The web-session cookies this browser presented on the target host (H142 b), and whether one of the session cookie names
+ * came more than once (CF-14 cookie tossing: the cookie parser keeps only the first copy, so a planted second copy could
+ * hide the real session from the H142 check). Built by the controller from the raw Cookie header; decided on here.
+ */
+export interface PresentedWebSessions {
+  readonly tokens: readonly string[];
+  readonly duplicated: boolean;
+}
+
+const NONE_PRESENTED: PresentedWebSessions = { tokens: [], duplicated: false };
+
 interface ConsumedHandoff {
   organisation_id: string;
   user_id: string;
@@ -89,6 +101,9 @@ export class LoginHandoffService {
       [createHash('sha256').update(raw).digest('hex')],
     );
     if (!found) return null;
+    // Kept on purpose (review I-1, 2026-12-28): this is the only check of the session ROW's own absolute deadline;
+    // assertActiveReadOnly below checks the refresh-token FAMILY's (equal by construction, but a separate column), and it
+    // is not redundant under app/DB clock skew. Removing it is a behaviour change, so it stays unless the owner decides.
     if (found.absoluteExpiresAt && new Date(found.absoluteExpiresAt).getTime() <= Date.now()) return null;
     const ctx: AuthContext = { organisationId: found.organisationId, workspaceId: null, userId: found.userId, role: '' };
     try {
@@ -146,7 +161,9 @@ export class LoginHandoffService {
 
   /** Target side. Burns the handoff and issues a brand-new host-only session for THIS workspace host. */
   /**
-   * `presentedWebSessionTokens`: the web-session cookies this browser presented on this (host-only) workspace host.
+   * `presented`: the web-session cookies this browser presented on this (host-only) workspace host. A duplicated session
+   * cookie name is refused first, with the uniform 401 and BEFORE consume (the token is not burned), the same way the
+   * guard refuses it (CF-14, jwt-auth.guard.ts): otherwise a tossed copy could blind the H142 check below.
    * H142, owner decision (b) 2026-12-28 09:00 UTC: "Refuse the link and keep the existing session signed in." When one of
    * them is a LIVE session of a DIFFERENT user, the hand-over is refused with the uniform 401 (the token is already burned),
    * nothing is issued, and the presented sessions are left exactly as they are. That closes the same-organisation LD-3
@@ -154,17 +171,21 @@ export class LoginHandoffService {
    * THREAT-MODEL): the server cannot tell a colleague's link from a planted session, so a session of another user already
    * planted on this host is kept too, and the person stays signed in as that account (the identity notice names it).
    */
-  async exchange(token: unknown, requestHost: WorkspaceHostContext | undefined, meta: RequestMeta, presentedWebSessionTokens: readonly string[] = []): Promise<LoginResult> {
+  async exchange(token: unknown, requestHost: WorkspaceHostContext | undefined, meta: RequestMeta, presented: PresentedWebSessions = NONE_PRESENTED): Promise<LoginResult> {
     if (!this.enabled) throw new UnauthorizedException(HANDOFF_INVALID);
     // Audience comes ONLY from the request's own, registry-resolved workspace host — never from the body.
     if (requestHost?.kind !== 'workspace' || !LoginHandoffService.isWellFormedToken(token)) throw new UnauthorizedException(HANDOFF_INVALID);
+    if (presented.duplicated) {
+      this.logger.warn('login_handoff_exchange_refused reason=duplicate_session_cookie');
+      throw new UnauthorizedException(HANDOFF_INVALID);
+    }
     const [row] = await this.dataSource.query<ConsumedHandoff[]>('SELECT * FROM core.login_handoff_consume($1::text, $2::text)', [this.hash(token), requestHost.canonicalLabel]);
     if (!row || row.workspace_id !== requestHost.workspaceId || row.application_target !== 'manager_web') {
       this.logger.warn(`login_handoff_exchange_refused host_kind=${requestHost.kind}`);
       throw new UnauthorizedException(HANDOFF_INVALID);
     }
-    for (const presented of presentedWebSessionTokens) {
-      const holder = await this.liveSessionUserId(presented);
+    for (const presentedToken of presented.tokens) {
+      const holder = await this.liveSessionUserId(presentedToken);
       if (holder !== null && holder !== row.user_id) {
         // H142 (b): refused; the presented sessions are NOT ended (the existing session stays signed in).
         this.logger.warn('login_handoff_exchange_refused reason=another_user_signed_in_on_host');

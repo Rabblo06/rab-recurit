@@ -9,12 +9,20 @@ import { EnvironmentService } from '../../environment/environment.service';
 import { AuthContext } from '../../tenant/auth-context.interface';
 import { RateLimitRequired } from '../../throttler/rab-throttler.guard';
 import { WorkspaceHostRequest } from '../../workspace-host/workspace-host.types';
-import { authCookieModeFromEnv, authCookieName, authCookieSetOptions, clearLegacyAuthCookieIfPresent, presentedWebSessionTokens } from '../constants/auth-cookie-policy';
+import {
+  authCookieModeFromEnv,
+  authCookieName,
+  authCookieSetOptions,
+  clearLegacyAuthCookieIfPresent,
+  countCookieOccurrences,
+  legacyAuthCookieName,
+  presentedWebSessionTokens,
+} from '../constants/auth-cookie-policy';
 import { CredentialRequestProvenanceGuard } from '../guards/credential-request-provenance.guard';
 import { AuthenticatedRequest, JwtAuthGuard } from '../guards/jwt-auth.guard';
 import { ManagerApplication } from '../guards/manager-application.decorator';
 import { AuthService } from '../services/auth.service';
-import { LoginHandoffService } from './login-handoff.service';
+import { LoginHandoffService, PresentedWebSessions } from './login-handoff.service';
 
 export class LoginHandoffExchangeDto {
   @IsString()
@@ -61,19 +69,25 @@ export class LoginHandoffController {
   @UseGuards(CredentialRequestProvenanceGuard)
   async exchange(@Body() dto: LoginHandoffExchangeDto, @Req() req: AuthenticatedRequest & WorkspaceHostRequest, @Res({ passthrough: true }) res: Response) {
     this.assertTrustedOrigin(req);
-    const presentedSessions = presentedWebSessionTokens(req, authCookieModeFromEnv(this.env));
+    const mode = authCookieModeFromEnv(this.env);
+    // Every session cookie name a credential can arrive under here: this mode's, plus the legacy one in host mode (it is
+    // read for supersede). Either name sent twice is a tossed copy (CF-14); the service refuses it before consume.
+    const sessionCookieNames = mode.hostPrefix ? [authCookieName('session', mode), legacyAuthCookieName('session')] : [authCookieName('session', mode)];
+    const presented: PresentedWebSessions = {
+      tokens: presentedWebSessionTokens(req, mode),
+      duplicated: sessionCookieNames.some((name) => countCookieOccurrences(req.headers.cookie, name) > 1),
+    };
     // H142 (b): the service refuses (uniform 401) when one of these is a live session of a different user.
-    const result = await this.handoffs.exchange(dto.token, req.workspaceHost, { ip: resolveClientIp(req, this.env.trustedProxyCidrs), userAgent: req.headers['user-agent'] }, presentedSessions);
+    const result = await this.handoffs.exchange(dto.token, req.workspaceHost, { ip: resolveClientIp(req, this.env.trustedProxyCidrs), userAgent: req.headers['user-agent'] }, presented);
     // Session fixation: whatever session cookie THIS host already presented is ended; the browser only keeps the new one.
     // After (b), only the same user's session (or a dead one) can reach this point.
-    for (const presented of presentedSessions) {
+    for (const presentedToken of presented.tokens) {
       try {
-        await this.authService.revokeSupersededWebSession(presented);
+        await this.authService.revokeSupersededWebSession(presentedToken);
       } catch (error) {
         this.logger.warn(`supersede_previous_session_failed reason=${(error as Error).name}`);
       }
     }
-    const mode = authCookieModeFromEnv(this.env);
     res.cookie(authCookieName('refresh', mode), result.refreshToken, authCookieSetOptions('refresh', mode, Math.max(0, result.refreshExpiresAt.getTime() - Date.now())));
     clearLegacyAuthCookieIfPresent(req, res, 'refresh', mode);
     if (result.webSessionToken) {

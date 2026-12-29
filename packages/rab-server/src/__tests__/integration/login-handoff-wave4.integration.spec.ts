@@ -15,12 +15,14 @@ process.env.AUTH_LOGIN_HANDOFF_ENABLED = 'true';
 import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import cookieParser from 'cookie-parser';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
 
 import { AppModule } from '../../app.module';
+import { WEB_SESSION_TOKEN_PREFIX } from '../../engine/core-modules/auth/constants/web-session-cookie.constants';
 import { PasswordHashingService } from '../../engine/core-modules/auth/services/password-hashing.service';
+import { RefreshTokenService } from '../../engine/core-modules/auth/token/services/refresh-token.service';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
@@ -37,6 +39,8 @@ describeIfDb('wave 4 lane MFA — cross-host login handoff (integration, real fu
   let app: INestApplication;
   let owner: DataSource;
   let factory: TestIdentityFactory;
+  let tenantContext: TenantContextService;
+  let refreshTokens: RefreshTokenService;
   let a: TestIdentity;
   let b: TestIdentity;
   const labelA = `w4ha-${randomUUID().slice(0, 8)}`;
@@ -85,6 +89,8 @@ describeIfDb('wave 4 lane MFA — cross-host login handoff (integration, real fu
     app = applyGlobalValidationPipe(moduleRef.createNestApplication());
     app.use(cookieParser());
     await app.init();
+    tenantContext = moduleRef.get(TenantContextService);
+    refreshTokens = moduleRef.get(RefreshTokenService);
     owner = createAdminDataSource();
     await owner.initialize();
     const [{ present }] = await owner.query(`SELECT to_regprocedure('core.login_handoff_consume(text,text)') IS NOT NULL AS present`);
@@ -244,6 +250,86 @@ describeIfDb('wave 4 lane MFA — cross-host login handoff (integration, real fu
     expect(done.status).toBe(200);
     const me = await http().get('/rest/v1/auth/me').set('Host', `${labelA}.rab.test`).set('Cookie', sessionCookie(done)!);
     expect(me.body.id).toBe(a.userId);
+  });
+
+  // #571 review L-1 (CF-14 on the exchange): a tossed second copy of the session cookie must not hide the real one from the
+  // H142 check. Refused before consume, like the guard refuses it: the token is NOT burned (decided: nothing about the
+  // hand-over is decided while the request is ambiguous; the same link still works once the browser sends one copy).
+  it('ABUSE (CF-14): a duplicated session cookie name refuses the exchange with the uniform 401 before consume; the victim stays signed in', async () => {
+    const victim = await signInDefault(b);
+    const token = tokenOf((await createHandoff(await signInDefault(a))).body.redirectUrl);
+    const tossed = `crewflow_session=${WEB_SESSION_TOKEN_PREFIX}${randomBytes(32).toString('base64url')}`;
+    const done = await exchange(labelA, token, { cookie: `${tossed}; ${victim}` });
+    expect(done.status).toBe(401);
+    expect(done.body).toMatchObject({ code: 'LOGIN_HANDOFF_INVALID', message: 'This sign-in link has expired. Please sign in again.' });
+    expect(done.headers['set-cookie']).toBeUndefined();
+    const kept = await http().get('/rest/v1/auth/me').set('Cookie', victim);
+    expect(kept.status).toBe(200);
+    expect(kept.body.id).toBe(b.userId);
+    const [{ consumed }] = await owner.query(`SELECT consumed_at IS NOT NULL AS consumed FROM core.login_handoff WHERE token_hash = encode(sha256(convert_to($1, 'UTF8')), 'hex')`, [token]);
+    expect(consumed).toBe(false);
+    // With a single, live other-user cookie the H142 (b) refusal then applies (and burns it), as pinned above.
+    expect((await exchange(labelA, token, { cookie: victim })).status).toBe(401);
+    expect((await http().get('/rest/v1/auth/me').set('Cookie', victim)).status).toBe(200);
+  });
+
+  // #571 review L-2: every kind of "not live" other-user session is superseded, never blocks, and is never revived.
+  describe('a session of another user that is NOT live does not block, and stays dead (not revived)', () => {
+    async function sessionOf(who: TestIdentity): Promise<{ cookie: string; sid: string }> {
+      const cookie = await signInDefault(who);
+      const me = await http().get('/rest/v1/auth/me').set('Cookie', cookie);
+      expect(me.status).toBe(200);
+      expect(me.body.sessionId).toEqual(expect.any(String));
+      return { cookie, sid: me.body.sessionId as string };
+    }
+
+    async function handOverPast(deadCookie: string): Promise<void> {
+      expect((await http().get('/rest/v1/auth/me').set('Cookie', deadCookie)).status).toBe(401);
+      const token = tokenOf((await createHandoff(await signInDefault(a))).body.redirectUrl);
+      const done = await exchange(labelA, token, { cookie: deadCookie });
+      expect(done.status).toBe(200);
+      const me = await http().get('/rest/v1/auth/me').set('Host', `${labelA}.rab.test`).set('Cookie', sessionCookie(done)!);
+      expect(me.body.id).toBe(a.userId);
+      // Not revived: still refused afterwards.
+      expect((await http().get('/rest/v1/auth/me').set('Cookie', deadCookie)).status).toBe(401);
+    }
+
+    it('idle-expired: the hand-over goes ahead, and the liveness read never moved its idle clock', async () => {
+      const { cookie, sid } = await sessionOf(b);
+      await owner.query(`UPDATE core.user_session SET last_seen_at = now() - interval '31 days', idle_expires_at = now() - interval '1 minute' WHERE id = $1`, [sid]);
+      const [before] = await owner.query(`SELECT idle_expires_at FROM core.user_session WHERE id = $1`, [sid]);
+      await handOverPast(cookie);
+      const [after] = await owner.query(`SELECT idle_expires_at FROM core.user_session WHERE id = $1`, [sid]);
+      expect(new Date(after.idle_expires_at).getTime()).toBe(new Date(before.idle_expires_at).getTime());
+    });
+
+    it('absolutely expired (created expired, as bug-001-one-address does: the deadline is immutable): the hand-over goes ahead', async () => {
+      const { sid } = await sessionOf(b);
+      const id = randomUUID();
+      const raw = `${WEB_SESSION_TOKEN_PREFIX}${randomBytes(32).toString('base64url')}`;
+      const absolute = `now() - interval '1 minute'`;
+      await owner.query(
+        `INSERT INTO core.user_session (id, organisation_id, user_id, workspace_id, application_target, user_agent, created_at, last_seen_at, idle_expires_at, absolute_expires_at, security_version, web_session_token_hash, auth_provider)
+           SELECT $2, organisation_id, user_id, workspace_id, application_target, user_agent, now() - interval '181 days', now(), NULL, ${absolute}, security_version, $3, auth_provider
+           FROM core.user_session WHERE id = $1`,
+        [sid, id, createHash('sha256').update(raw).digest('hex')],
+      );
+      await owner.query(
+        `INSERT INTO core.refresh_token (id, organisation_id, user_id, token_hash, application_target, family_id, created_at, expires_at, family_expires_at)
+           SELECT gen_random_uuid(), organisation_id, user_id, $2, application_target, id, created_at, LEAST(now() + interval '1 hour', absolute_expires_at), absolute_expires_at
+           FROM core.user_session WHERE id = $1`,
+        [id, randomBytes(32).toString('hex')],
+      );
+      await handOverPast(`crewflow_session=${raw}`);
+    });
+
+    it('revoked by an admin password reset (every family of the user ended, the real service call): the hand-over goes ahead', async () => {
+      const { cookie } = await sessionOf(b);
+      await tenantContext.runInTenantContext({ organisationId: b.organisationId, workspaceId: null, userId: b.userId, role: '' }, (manager) =>
+        refreshTokens.revokeAllForUser(manager, b.userId, 'admin_password_reset'),
+      );
+      await handOverPast(cookie);
+    });
   });
 
   it('no handoff when it does not apply: already on the own workspace host, no workspace (platform admin), Bearer mobile credential', async () => {

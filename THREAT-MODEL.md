@@ -2433,11 +2433,20 @@ old session, and how a cross-host sign-in is accepted.
               colleague's link opened while the victim was signed out there), the victim's own hand-over to that host
               is refused and the planted session is kept: the victim stays signed in as the attacker's account on that
               host, and anything they enter there is visible to the attacker. The attacker still never gets the
-              victim's session and cannot act as the victim.
+              victim's session and cannot act as the victim. One-bit insider signal (review I-2): a colleague who sends
+              the victim's browser to their own link can tell whether the victim is signed in on the shared host right
+              now (refused: their own source session is not ended and no session appears; accepted: it is ended and a
+              new one appears). Nothing in the victim's account is read and nothing can be done as the victim.
   Mitigation: the persistent "Signed in as <full address>" notice (owner L5) and Log out in the account menu; host-only
               cookies (other hosts untouched); audience binding, single use, 10-60 s life, trusted Origin, per-IP
               fail-closed limiter (all unchanged). A hand-over for the SAME user still ends the older session (no
-              fixation of the same account), and a dead session never blocks.
+              fixation of the same account). A session that is not live (revoked, idle- or absolutely expired, dead
+              family) never blocks; "live" here is the session/family check only, narrower than the guard (account
+              status, organisation suspension and roles are not consulted), so such a session can only cause a refused
+              hand-over, never an accepted one (review I-1). A duplicated session cookie name (a tossed copy, CF-14)
+              refuses the exchange before consume, the same way the guard does, so a planted copy cannot hide the real
+              session from this check (review L-1). No audit row is written for this refusal (like every exchange
+              refusal; review I-3, an audit event is an owner follow-up after 2 January).
   Reversal:   (b2), prepared on local branch prep/h142-b2 (e97754481): on the same refusal also end every presented
               session, so the browser lands on sign-in signed out. Its own residual: any page can sign a user out of
               that workspace host by sending them a fresh link of another account (forced logout, no impersonation).
@@ -2451,7 +2460,12 @@ old session, and how a cross-host sign-in is accepted.
   session is issued and the victim's session is kept (`/auth/me` is still the victim; H142 b); untrusted / missing Origin and form bodies refused without consuming; the exchange is throttled and
   rate-limit-required; the step-up grant carry-over), `login-handoff-wave4.integration.spec.ts` (a live session of
   another user on the target host refuses the hand-over and is kept, pinning the H142 trade-off below; an older session
-  of the SAME user is ended and replaced (fixation); a dead session of another user does not block),
+  of the SAME user is ended and replaced (fixation); a dead session of another user does not block: signed out,
+  idle-expired (its idle clock never moved), absolutely expired, revoked by an admin password reset, each still 401
+  afterwards (not revived); a duplicated session cookie name refuses before consume and keeps the victim signed in),
+  `login-handoff.service.spec.ts` (no database: the duplicate refusal in legacy and `__Host-` mode for both names, the
+  legacy-named cookie of a live other user in `__Host-` mode refuses, a lookup or liveness check that throws issues
+  nothing and ends nothing, a session that is not live never blocks),
   front `LoginHandoffLanding.spec.tsx` (silent single swap, no peek, the identity notice, toast + sign-in on every
   failure, never retried).
 
