@@ -211,7 +211,8 @@ export class MfaLoginService {
     const mobileTransport = login.mobile || (login.requestedApplicationTarget !== null && login.requestedApplicationTarget !== 'manager_web');
     let outcome: { notice: { id: string; organisationId: string } | null; securityVersion: number } | null;
     try {
-      outcome = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
+      // #557 delta review L2: a deadlock with a concurrent own-email request() (user row → request row) is retried once.
+      outcome = await retryOnceOnDeadlock(() => this.tenantContext.runInTenantContext(ctx, async (manager) => {
         const found = await this.issuedCodes.findRedeemable(manager, login.userId, hashIssuedRecoveryCode(normalised));
         if (!found) return null;
         // #512 review H1: the challenge is bound to the account's security version when it was issued. A password reset,
@@ -251,6 +252,10 @@ export class MfaLoginService {
         if (enrolmentCouldFollow && clientCannotFinishSecondFactor('enroll', mobileTransport, meta.clientCapabilities)) {
           throw new IssuedCodeRedeemAborted('client_update_required', organisationRequiresTwoFactor);
         }
+        // Owner H169 (29 Dec 13:30): the approved §127 cancel, after every check (so a refusal, which returns or throws above,
+        // cancels nothing, and the H95 rule "the issuer-bound read comes before any write" holds) and before the first write.
+        // Bound as the member, in the member's organisation. A failed consume or factor-off below throws and rolls it back.
+        const emailChangeCancelled = await cancelOpenEmailChangesTx(manager, login.userId);
         if (!(await this.issuedCodes.consume(manager, found.id))) throw new IssuedCodeRedeemAborted('invalid');
         // The challenge is a `verify` one, so a factor existed; if it was switched off meanwhile, nothing is consumed.
         if (!(await this.factors.disable(manager, login.userId))) throw new IssuedCodeRedeemAborted('invalid');
@@ -259,11 +264,11 @@ export class MfaLoginService {
         await this.securityVersion.bumpUser(manager, login.userId);
         await this.audit.record(manager, ctx, AuditAction.MFA_CHALLENGE_SUCCEEDED, { targetUserId: login.userId, metadata: { method: 'issued_recovery_code', authProvider: login.authProvider } });
         await this.audit.record(manager, ctx, AuditAction.MFA_ISSUED_RECOVERY_CODE_REDEEMED, { targetUserId: login.userId, metadata: { issuerId: found.issuedBy, organisationRequiresTwoFactor } });
-        await this.audit.record(manager, ctx, AuditAction.MFA_DISABLED, { targetUserId: login.userId, metadata: { via: 'issued_recovery_code' } });
+        await this.audit.record(manager, ctx, AuditAction.MFA_DISABLED, { targetUserId: login.userId, metadata: { via: 'issued_recovery_code', emailChangeCancelled } });
         const notice = await this.notices.enqueue(manager, login.organisationId, login.userId, 'issued_recovery_code_used');
         const [row] = await manager.query<Array<{ security_version: string | number }>>('SELECT security_version FROM core."user" WHERE id = $1', [login.userId]);
         return { notice, securityVersion: Number(row?.security_version) };
-      });
+      }));
     } catch (error) {
       if (!(error instanceof IssuedCodeRedeemAborted)) throw error;
       if (error.reason === 'invalid') return error.refusal ? { kind: 'refused', refusal: error.refusal } : null;

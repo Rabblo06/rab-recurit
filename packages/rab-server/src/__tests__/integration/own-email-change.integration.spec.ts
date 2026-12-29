@@ -912,4 +912,72 @@ describeIfDb('H103: change your own email, like Twenty (integration)', () => {
     expect((await confirm(link)).status).toBe(200);
     expect((await userRow(me.userId)).email).toBe(target);
   });
+
+  // ------------------------------------- owner H169 (29 Dec 13:30): two more reactions that turn two-factor off
+
+  it('owner H169: signing in with a recovery code the CEO issued (two-factor off) cancels the open change', async () => {
+    const { organisation, managers } = await seededOrg('own32');
+    const me = managers[0]!;
+    const ceo = await factory.createCeo(organisation);
+    const { token: ceoToken, secret: ceoSecret } = await enrolledSession(ceo);
+    const { token, secret } = await enrolledSession(me);
+    await earlyInStep(10);
+    expect((await changeEmail(token, { newEmail: freshEmail('own32-new'), code: codeAt(secret, 0) })).status).toBe(202);
+    const link = await knownToken(me.userId);
+    const before = await userRow(me.userId);
+
+    const issued = await http().post(`/rest/v1/members/${me.userId}/two-factor/recovery-code`).set(bearer(ceoToken)).send({ code: codeAt(ceoSecret, 0) });
+    expect(issued.status).toBe(200);
+    const challenged = await http().post('/rest/v1/auth/login').set('Origin', ORIGIN).send({ email: me.email, password: me.password });
+    expect(challenged.status).toBe(409);
+    expect(challenged.body.requirement).toBe('verify');
+    // A code that is not the issued one is refused and cancels nothing.
+    const wrong = await http().post('/rest/v1/auth/mfa/challenge/verify').set('Origin', ORIGIN).send({ challengeToken: challenged.body.challengeToken, code: 'ZZZZZ-YYYYY-XXXXX-WWWWW' });
+    expect(wrong.status).toBe(401);
+    expect(await openRequests(me.userId)).toHaveLength(1);
+    const again = await http().post('/rest/v1/auth/login').set('Origin', ORIGIN).send({ email: me.email, password: me.password });
+    expect(again.status).toBe(409);
+    const redeemed = await http().post('/rest/v1/auth/mfa/challenge/verify').set('Origin', ORIGIN).send({ challengeToken: again.body.challengeToken, code: issued.body.recoveryCode });
+    expect(redeemed.status).toBe(200);
+    expect(redeemed.body.twoFactorTurnedOff).toBe(true);
+
+    await expectCancelledBySecurityReset(me, link, before.email, AuditAction.MFA_DISABLED);
+    expect((await latestAudit(me.userId, AuditAction.MFA_DISABLED))!.metadata).toMatchObject({ via: 'issued_recovery_code' });
+  });
+
+  it('owner H169: a platform administrator from ANOTHER organisation resets the member\'s two-factor → the member\'s open change (in the member\'s organisation) is really cancelled', async () => {
+    const { organisationId, managers } = await seededOrg('own33');
+    const me = managers[0]!;
+    const { managers: admins } = await seededOrg('own33-admin', 1, { firstIsPlatformAdmin: true });
+    const platformAdmin = admins[0]!;
+    const adminToken = await webToken(platformAdmin);
+    const { token, secret } = await enrolledSession(me);
+    await earlyInStep(10);
+    expect((await changeEmail(token, { newEmail: freshEmail('own33-new'), code: codeAt(secret, 0) })).status).toBe(202);
+    const link = await knownToken(me.userId);
+    const before = await userRow(me.userId);
+    const [opened] = (await owner.query(`SELECT id, organisation_id FROM core.email_change_request WHERE user_id = $1 AND confirmed_at IS NULL AND cancelled_at IS NULL`, [me.userId])) as Array<{
+      id: string;
+      organisation_id: string;
+    }>;
+    expect(opened!.organisation_id).toBe(organisationId);
+
+    const reset = await http().post(`/rest/v1/admin/users/${me.userId}/mfa/reset`).set(bearer(adminToken)).send({ reason: 'lost phone', currentPassword: platformAdmin.password });
+    expect(reset.status).toBe(200);
+    expect(reset.body).toMatchObject({ reset: true });
+
+    // The row itself is cancelled (not silently skipped by RLS under the administrator's own organisation).
+    const [row] = (await owner.query(`SELECT cancelled_at, cancel_reason FROM core.email_change_request WHERE id = $1`, [opened!.id])) as Array<{ cancelled_at: Date | null; cancel_reason: string | null }>;
+    expect(row!.cancelled_at).not.toBeNull();
+    expect(row!.cancel_reason).toBe('security_reset');
+    await expectCancelledBySecurityReset(me, link, before.email, AuditAction.MFA_RESET_BY_ADMIN);
+    // Both audit rows (the member's organisation and the administrator's) carry the count.
+    const rows = (await owner.query(`SELECT organisation_id, metadata FROM core.audit_log WHERE action = $2 AND target_user_id = $1 ORDER BY created_at`, [me.userId, AuditAction.MFA_RESET_BY_ADMIN])) as Array<{
+      organisation_id: string;
+      metadata: Record<string, unknown>;
+    }>;
+    expect(rows).toHaveLength(2);
+    for (const r of rows) expect(r.metadata).toMatchObject({ emailChangeCancelled: 1 });
+    expect(rows.map((r) => r.organisation_id)).toContain(organisationId);
+  });
 });

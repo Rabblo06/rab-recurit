@@ -4,9 +4,10 @@ import { join, relative, sep } from 'node:path';
 import { cancelOpenEmailChangesTx } from './email-change-security-reset';
 
 /**
- * Owner H124 A1 (SQL-REVIEW §127) and H148 (a): the statement is built EXACTLY as approved, and each of the eight
+ * Owner H124 A1 (SQL-REVIEW §127), H148 (a) and H169: the statement is built EXACTLY as approved, and each of the ten
  * approved call sites (four for H124 A1: setPassword, resetPassword, adminResetPassword, revokeAllSessions; four for
- * H148 (a): revokeAllOtherSessions, the two confirmEnrolment methods, disable) runs it in its own transaction (the same
+ * H148 (a): revokeAllOtherSessions, the two confirmEnrolment methods, disable; two for H169: the issued-recovery-code
+ * redeem and the platform admin's MFA reset) runs it in its own transaction (the same
  * `manager`) and records the count on its existing audit. Behaviour (the link is then 400, the email unchanged) is
  * proven against real PostgreSQL in own-email-change.integration.spec.ts.
  */
@@ -91,11 +92,40 @@ describe('H124 A1: cancel the open own-email change on a password / session rese
     ['MfaManagementService.disable', './mfa-management.service.ts', 'async disable('],
     ['AuthService.setPassword (forced password change)', './auth.service.ts', 'async setPassword('],
     ['AuthService.resetPassword (completed reset by link)', './auth.service.ts', 'async resetPassword('],
+    ['MfaLoginService.redeemIssuedCode (H169)', './mfa-login.service.ts', 'private async redeemIssuedCode('],
   ])('L2: %s wraps its transaction in retryOnceOnDeadlock', (_name, file, signature) => {
     const method = body(src(file), signature);
     const retry = method.search(/retryOnceOnDeadlock\(\(\) =>\s*this\.tenantContext\.runInTenantContext\(/);
     expect(retry).toBeGreaterThan(-1);
     expect(retry).toBeLessThan(method.indexOf('cancelOpenEmailChangesTx(manager'));
+  });
+
+  // Owner H169 (29 Dec 13:30): the two more reactions that turn two-factor off.
+  it('H169: the issued-recovery-code redeem cancels after every check and before the first write, and audits emailChangeCancelled on MFA_DISABLED', () => {
+    const method = body(src('./mfa-login.service.ts'), 'private async redeemIssuedCode(');
+    const cancel = method.indexOf('cancelOpenEmailChangesTx(manager, login.userId)');
+    expect(cancel).toBeGreaterThan(-1);
+    expect(method.indexOf('cancelOpenEmailChangesTx(manager', cancel + 1)).toBe(-1);
+    // After the last refusal (the capability gate) and before the first write (consume).
+    expect(cancel).toBeGreaterThan(method.indexOf("throw new IssuedCodeRedeemAborted('client_update_required'"));
+    expect(cancel).toBeLessThan(method.indexOf('issuedCodes.consume(manager'));
+    const disabled = method.indexOf('AuditAction.MFA_DISABLED');
+    expect(method.slice(disabled, method.indexOf('});', disabled))).toContain('emailChangeCancelled');
+  });
+
+  it('H169: the platform admin\'s MFA reset cancels INSIDE the target-organisation binding, after the factor is off, and both audit rows carry the count', () => {
+    const method = body(src('./mfa-management.service.ts'), 'async adminReset(');
+    const bindTarget = method.indexOf('await this.bind(manager, { organisationId: targetOrg, userId: actorCtx.userId })');
+    const disable = method.indexOf('factors.disable(manager, targetUserId)');
+    const cancel = method.indexOf('cancelOpenEmailChangesTx(manager, targetUserId)');
+    const restore = method.indexOf('await this.bind(manager, actorCtx);', bindTarget);
+    expect(bindTarget).toBeGreaterThan(-1);
+    expect(cancel).toBeGreaterThan(disable);
+    expect(disable).toBeGreaterThan(bindTarget);
+    expect(restore).toBeGreaterThan(cancel);
+    expect(method.indexOf('cancelOpenEmailChangesTx(manager', cancel + 1)).toBe(-1);
+    expect(method.match(/AuditAction\.MFA_RESET_BY_ADMIN, \{ targetUserId, metadata: \{[^}]*emailChangeCancelled[^}]*\} \}/g)).toHaveLength(2);
+    expect(method).toMatch(/retryOnceOnDeadlock\(\(\) => this\.tenantContext\.runInTenantContext\(actorCtx,/);
   });
 
   // #557 delta review L4: adminResetPassword runs inside its callers' transactions (user row locked first), so the retry

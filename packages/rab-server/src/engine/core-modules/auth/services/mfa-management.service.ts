@@ -267,7 +267,9 @@ export class MfaManagementService {
     // Fresh password or SSO re-auth (inline or a step-up grant of this session), + own code ONLY when the admin is enrolled.
     await this.stepUp.assertProofOrRecentStepUp(actorCtx, 'user.mfa.reset', { currentPassword: input.currentPassword, code: input.code });
 
-    const outcome = await this.tenantContext.runInTenantContext(actorCtx, async (manager) => {
+    // #557 delta review L2: this transaction writes the user row (factor off) and then the request row (the H169 cancel),
+    // the reverse of confirm(); a deadlock is retried once, as a fresh transaction (the proof above is not asked again).
+    const outcome = await retryOnceOnDeadlock(() => this.tenantContext.runInTenantContext(actorCtx, async (manager) => {
       const [membership] = await manager.query<Array<{ organisation_id: string }>>('SELECT organisation_id FROM core.resolve_membership_for_user($1)', [targetUserId]);
       // resolve_membership_for_user rebinds the GUCs itself; restore the actor's binding before the next step either way.
       await this.bind(manager, actorCtx);
@@ -282,6 +284,7 @@ export class MfaManagementService {
       }
 
       let revokedSessions = 0;
+      let emailChangeCancelled = 0;
       let notice: { id: string; organisationId: string } | null = null;
       await this.bind(manager, { organisationId: targetOrg, userId: actorCtx.userId });
       try {
@@ -289,6 +292,10 @@ export class MfaManagementService {
         if (!state) return { kind: 'not_found' as const };
         if (!state.totpEnabled) return { kind: 'not_enabled' as const };
         if (!(await this.factors.disable(manager, targetUserId))) return { kind: 'not_enabled' as const };
+        // Owner H169 (29 Dec 13:30): the approved §127 cancel, INSIDE this block, bound to the TARGET's organisation (the
+        // table's RLS is the bound organisation; under the administrator's own binding it would match no row and silently
+        // cancel nothing). After the factor is off, so the refusals above (each a plain return that commits) cancel nothing.
+        emailChangeCancelled = await cancelOpenEmailChangesTx(manager, targetUserId);
         await this.issuedCodes.revokeAllForUser(manager, targetUserId);
         const [, count] = await manager.query<[unknown[], number]>(
           `UPDATE core.user_session SET revoked_at = now(), revoked_reason = 'mfa_reset_by_admin', security_version = security_version + 1 WHERE user_id = $1 AND revoked_at IS NULL`,
@@ -298,14 +305,14 @@ export class MfaManagementService {
         await manager.query('UPDATE core.refresh_token SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL', [targetUserId]);
         await this.securityVersion.bumpUser(manager, targetUserId);
         // The target organisation's own audit trail shows who reset it and why (platform-admin actor: allowed cross-org).
-        await this.audit.record(manager, { organisationId: targetOrg, userId: actorCtx.userId }, AuditAction.MFA_RESET_BY_ADMIN, { targetUserId, metadata: { revokedSessions, reason } });
+        await this.audit.record(manager, { organisationId: targetOrg, userId: actorCtx.userId }, AuditAction.MFA_RESET_BY_ADMIN, { targetUserId, metadata: { revokedSessions, reason, emailChangeCancelled } });
         notice = await this.notices.enqueue(manager, targetOrg, targetUserId, 'reset_by_admin');
       } finally {
         await this.bind(manager, actorCtx);
       }
-      await this.audit.record(manager, actorCtx, AuditAction.MFA_RESET_BY_ADMIN, { targetUserId, metadata: { revokedSessions, targetOrganisationId: targetOrg, reason } });
+      await this.audit.record(manager, actorCtx, AuditAction.MFA_RESET_BY_ADMIN, { targetUserId, metadata: { revokedSessions, targetOrganisationId: targetOrg, reason, emailChangeCancelled } });
       return { kind: 'reset' as const, revokedSessions, notice };
-    });
+    }));
 
     switch (outcome.kind) {
       case 'not_found':

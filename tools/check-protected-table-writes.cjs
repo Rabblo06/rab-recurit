@@ -64,9 +64,10 @@ const ALLOWED = Object.freeze({
   // Single owning services.
   'packages/rab-server/src/engine/core-modules/auth/services/user-auth-identity.service.ts': ['user_auth_identity'],
   'packages/rab-server/src/modules/identity/services/email-change.service.ts': ['email_change_request'],
-  // Owner H124 A1 (SQL-REVIEW §127) and H148 (a): the one cancel, run in the same transaction as a password change / reset
-  // / admin reset / sign out everywhere (H124 A1), and sign out other devices / two-factor on (Settings, sign-in) /
-  // two-factor off (H148 (a)). Only that statement; the call sites are pinned in email-change-security-reset.spec.ts.
+  // Owner H124 A1 (SQL-REVIEW §127), H148 (a) and H169: the one cancel, run in the same transaction as a password change /
+  // reset / admin reset / sign out everywhere (H124 A1), sign out other devices / two-factor on (Settings, sign-in) /
+  // two-factor off (H148 (a)), and an issued-recovery-code sign-in / the platform admin's MFA reset (H169). Only that
+  // statement; the call sites are pinned in email-change-security-reset.spec.ts.
   // In engine/ because AuthService, AccountLifecycleService and the MFA services (engine) call it; engine never imports
   // modules.
   'packages/rab-server/src/engine/core-modules/auth/services/email-change-security-reset.ts': ['email_change_request'],
