@@ -13,6 +13,7 @@ import { PlatformAdminService } from './platform-admin.service';
  */
 const ACTOR = { userId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', organisationId: '11111111-1111-4111-8111-111111111111' };
 const TARGET = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+const CODE = '123456';
 
 function make(opts: { targetActive?: boolean; others?: number; updated?: number } = {}) {
   const order: string[] = [];
@@ -30,7 +31,8 @@ function make(opts: { targetActive?: boolean; others?: number; updated?: number 
   };
   const tenantContext = { runInTenantContext: jest.fn(async (_ctx: unknown, fn: (m: unknown) => unknown) => fn(manager)) };
   const audit = { record: jest.fn(async () => void order.push('audit')) };
-  const stepUp = { assertRecentStepUp: jest.fn(async () => undefined) };
+  // R.4 (H100 (a), #529): grant and revoke take the actor's own fresh authenticator code (`assertFreshCurrentCode`).
+  const stepUp = { assertFreshCurrentCode: jest.fn(async (_ctx: unknown, _code: unknown, _opts?: unknown) => void order.push('fresh-code')) };
   const inspect = { endAllForAdminTx: jest.fn(async () => 0) };
   const service = new PlatformAdminService(tenantContext as never, audit as never, stepUp as never, inspect as never);
   const recorder = {
@@ -41,7 +43,7 @@ function make(opts: { targetActive?: boolean; others?: number; updated?: number 
     },
   };
   registerUserSessionCacheInvalidator(recorder as never);
-  return { service, order, recorded, cleanup: () => unregisterUserSessionCacheInvalidator(recorder as never) };
+  return { service, order, recorded, stepUp, cleanup: () => unregisterUserSessionCacheInvalidator(recorder as never) };
 }
 
 describe('PlatformAdminService.revoke → user-session cache delete (C1, owner H19 (2))', () => {
@@ -50,24 +52,28 @@ describe('PlatformAdminService.revoke → user-session cache delete (C1, owner H
 
   it('a revoke that ends an active admin row deletes the target user’s cache entries, after the UPDATE in the same transaction', async () => {
     ctx = make();
-    await expect(ctx.service.revoke(ACTOR, TARGET, { reason: 'left the company' })).resolves.toEqual({ revoked: true });
+    await expect(ctx.service.revoke(ACTOR, TARGET, { reason: 'left the company', code: CODE })).resolves.toEqual({ revoked: true });
     expect(ctx.recorded).toEqual([{ target: { kind: 'user', userId: TARGET }, reason: 'platform_admin_revoked' }]);
     expect(ctx.order.indexOf('cache')).toBeGreaterThan(ctx.order.indexOf('sql.revoke'));
+    // R.4: the actor's own fresh code was checked once, with the presented code, before anything was written.
+    expect(ctx.stepUp.assertFreshCurrentCode).toHaveBeenCalledTimes(1);
+    expect(ctx.stepUp.assertFreshCurrentCode.mock.calls[0]![1]).toBe(CODE);
+    expect(ctx.order.indexOf('fresh-code')).toBeLessThan(ctx.order.indexOf('sql.revoke'));
   });
 
   it('nothing to revoke (already inactive, or the UPDATE matched no row): nothing is deleted', async () => {
     ctx = make({ targetActive: false });
-    await expect(ctx.service.revoke(ACTOR, TARGET, { reason: 'left the company' })).resolves.toEqual({ revoked: false });
+    await expect(ctx.service.revoke(ACTOR, TARGET, { reason: 'left the company', code: CODE })).resolves.toEqual({ revoked: false });
     expect(ctx.recorded).toEqual([]);
     ctx.cleanup();
     ctx = make({ updated: 0 });
-    await expect(ctx.service.revoke(ACTOR, TARGET, { reason: 'left the company' })).resolves.toEqual({ revoked: false });
+    await expect(ctx.service.revoke(ACTOR, TARGET, { reason: 'left the company', code: CODE })).resolves.toEqual({ revoked: false });
     expect(ctx.recorded).toEqual([]);
   });
 
   it('a refused revoke (the last platform admin) deletes nothing', async () => {
     ctx = make({ others: 0 });
-    await expect(ctx.service.revoke(ACTOR, TARGET, { reason: 'left the company' })).rejects.toBeInstanceOf(ConflictException);
+    await expect(ctx.service.revoke(ACTOR, TARGET, { reason: 'left the company', code: CODE })).rejects.toBeInstanceOf(ConflictException);
     expect(ctx.recorded).toEqual([]);
   });
 
@@ -125,7 +131,7 @@ describe('PlatformAdminService.revoke → user-session cache delete (C1, owner H
       };
       const audit = { record: jest.fn(async () => (opts.auditFails ? Promise.reject(new Error('audit write failed')) : undefined)) };
       const inspect = { endAllForAdminTx: jest.fn(async () => (opts.endInspectFails ? Promise.reject(new Error('inspect end failed')) : 0)) };
-      const service = new PlatformAdminService(tenantContext as never, audit as never, { assertRecentStepUp: async () => undefined } as never, inspect as never);
+      const service = new PlatformAdminService(tenantContext as never, audit as never, { assertFreshCurrentCode: async () => undefined } as never, inspect as never);
       registerUserSessionCacheInvalidator(cache);
       return { service, cached: () => strings.has(entry), cleanup: () => unregisterUserSessionCacheInvalidator(cache) };
     }
@@ -134,7 +140,7 @@ describe('PlatformAdminService.revoke → user-session cache delete (C1, owner H
     it('commit: the demoted admin’s entry is deleted', async () => {
       const r = realSetup();
       ctx = { cleanup: r.cleanup } as never;
-      await expect(r.service.revoke(ACTOR, TARGET, { reason: 'left the company' })).resolves.toEqual({ revoked: true });
+      await expect(r.service.revoke(ACTOR, TARGET, { reason: 'left the company', code: CODE })).resolves.toEqual({ revoked: true });
       await settle();
       expect(r.cached()).toBe(false);
     });
@@ -145,7 +151,7 @@ describe('PlatformAdminService.revoke → user-session cache delete (C1, owner H
     ])('a failure in %s after the hook rolls the revoke back, and nothing is deleted', async (_label, opts) => {
       const r = realSetup(opts);
       ctx = { cleanup: r.cleanup } as never;
-      await expect(r.service.revoke(ACTOR, TARGET, { reason: 'left the company' })).rejects.toThrow(/failed/);
+      await expect(r.service.revoke(ACTOR, TARGET, { reason: 'left the company', code: CODE })).rejects.toThrow(/failed/);
       await settle();
       expect(r.cached()).toBe(true);
     });
