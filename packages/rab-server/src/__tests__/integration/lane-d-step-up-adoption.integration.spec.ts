@@ -257,12 +257,14 @@ describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
     const passwordOnly = await stepUpWith(token, { currentPassword: capable.password });
     expect(passwordOnly.status).toBe(403);
     expect(passwordOnly.body.code).toBe('STEP_UP_MFA_INVALID');
-    expect((await http().post(`/rest/v1/admin/inspect/${capableTarget.userId}`).set(bearer(token)).set('Origin', ORIGIN).send()).status).toBe(403);
+    const stillRefused = await http().post(`/rest/v1/admin/inspect/${capableTarget.userId}`).set(bearer(token)).set('Origin', ORIGIN).send();
+    expect(stillRefused.status).toBe(403);
+    expect(stillRefused.body.code).toBe('STEP_UP_REQUIRED');
     const granted = await stepUpWith(token, { currentPassword: capable.password, code: codeAt(capable2fa.secret, 0) });
     expect(granted.status).toBe(200);
     expect(granted.body.mfa).toBe(true);
     const started = await http().post(`/rest/v1/admin/inspect/${capableTarget.userId}`).set(bearer(token)).set('Origin', ORIGIN).send();
-    expect([200, 201]).toContain(started.status);
+    expect(started.status).toBe(201);
     expect(typeof started.body.sessionId).toBe('string');
     expect((await http().post('/rest/v1/admin/inspect/end').set(bearer(token)).set('Origin', ORIGIN).send()).status).toBe(204);
   });
