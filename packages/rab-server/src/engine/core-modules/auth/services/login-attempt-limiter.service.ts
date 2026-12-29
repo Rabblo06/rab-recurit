@@ -20,6 +20,10 @@ const UNAVAILABLE_RETRY_AFTER_SECONDS = 5;
  * The route also keeps its per-IP @Throttle (10/min).
  */
 export const ADMIN_MFA_RESET_LIMIT = { capacity: 5, windowMs: 60 * 60 * 1000 } as const;
+/** Admin sign-in like Twenty, PR 4 (Twenty two-factor-authentication-recovery-code.constant.ts): recovery-code redemptions per member. */
+export const RECOVERY_CODE_REDEMPTION_LIMIT = { capacity: 5, windowMs: 15 * 60 * 1000 } as const;
+/** Admin sign-in like Twenty, PR 4: one-time recovery codes issued per issuer (CEO or platform administrator). */
+export const ISSUED_RECOVERY_CODE_ISSUE_LIMIT = { capacity: 10, windowMs: 60 * 60 * 1000 } as const;
 
 /**
  * Wave 1 lane A — finding D-A1 (targeted login lockout). Owner decision: "per email + IP, slowing down".
@@ -143,6 +147,51 @@ export class LoginAttemptLimiterService {
           // Account security step 1: the sign-in screens map this to their "locked / start again" state.
           state: 'locked',
           message: `Too many verification attempts. Please try again in ${minutes} minute${minutes === 1 ? '' : 's'}.`,
+          retryAfter,
+        },
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+  }
+
+  /**
+   * Admin sign-in like Twenty, PR 4: one recovery-code attempt at the sign-in challenge (a backup code or an issued
+   * one-time code: any input shaped like a recovery code). Per USER, RECOVERY_CODE_REDEMPTION_LIMIT, on top of the
+   * per-user code bucket. Debited BEFORE the code is checked, so a wrong code still costs the attempt. 429
+   * MFA_RECOVERY_RATE_LIMITED (state `locked`, Retry-After) or the shared fail-closed 503.
+   */
+  async admitRecoveryCodeAttempt(userId: string): Promise<void> {
+    if (this.skipped()) return;
+    const decision = await this.consume([{ scope: 'mfa-recovery', identifier: userId, capacity: RECOVERY_CODE_REDEMPTION_LIMIT.capacity, windowMs: RECOVERY_CODE_REDEMPTION_LIMIT.windowMs, cost: 1 }]);
+    if (!decision.admitted) {
+      const retryAfter = Math.max(1, Math.ceil(decision.retryAfterMs / 1000));
+      throw new HttpException(
+        {
+          statusCode: HttpStatus.TOO_MANY_REQUESTS,
+          code: 'MFA_RECOVERY_RATE_LIMITED',
+          state: 'locked',
+          message: 'Too many recovery code attempts. Please try again later.',
+          retryAfter,
+        },
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+  }
+
+  /**
+   * Admin sign-in like Twenty, PR 4: one issued recovery code by `issuerUserId` (ISSUED_RECOVERY_CODE_ISSUE_LIMIT).
+   * 429 MFA_RECOVERY_ISSUE_RATE_LIMITED (Retry-After) or the shared fail-closed 503.
+   */
+  async admitIssuedRecoveryCode(issuerUserId: string): Promise<void> {
+    if (this.skipped()) return;
+    const decision = await this.consume([{ scope: 'mfa-recovery-issue', identifier: issuerUserId, capacity: ISSUED_RECOVERY_CODE_ISSUE_LIMIT.capacity, windowMs: ISSUED_RECOVERY_CODE_ISSUE_LIMIT.windowMs, cost: 1 }]);
+    if (!decision.admitted) {
+      const retryAfter = Math.max(1, Math.ceil(decision.retryAfterMs / 1000));
+      throw new HttpException(
+        {
+          statusCode: HttpStatus.TOO_MANY_REQUESTS,
+          code: 'MFA_RECOVERY_ISSUE_RATE_LIMITED',
+          message: 'You have issued several recovery codes recently. Try again later.',
           retryAfter,
         },
         HttpStatus.TOO_MANY_REQUESTS,
