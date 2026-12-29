@@ -4,9 +4,11 @@ import { join, relative, sep } from 'node:path';
 import { cancelOpenEmailChangesTx } from './email-change-security-reset';
 
 /**
- * Owner H124 A1 (SQL-REVIEW §127): the statement is built EXACTLY as approved, and each of the four approved writers runs
- * it in its own transaction (the same `manager`) and records the count on its existing audit. Behaviour (the link is
- * then 400, the email unchanged) is proven against real PostgreSQL in own-email-change.integration.spec.ts.
+ * Owner H124 A1 (SQL-REVIEW §127) and H148 (a): the statement is built EXACTLY as approved, and each of the eight
+ * approved call sites (four for H124 A1: setPassword, resetPassword, adminResetPassword, revokeAllSessions; four for
+ * H148 (a): revokeAllOtherSessions, the two confirmEnrolment methods, disable) runs it in its own transaction (the same
+ * `manager`) and records the count on its existing audit. Behaviour (the link is then 400, the email unchanged) is
+ * proven against real PostgreSQL in own-email-change.integration.spec.ts.
  */
 const APPROVED_SQL = `UPDATE core.email_change_request
    SET cancelled_at = now(), cancel_reason = 'security_reset'
@@ -79,6 +81,19 @@ describe('H124 A1: cancel the open own-email change on a password / session rese
       expect(method.slice(write, audit)).not.toMatch(/if \(!enrolled\) return null/);
       expect(method).toMatch(/instanceof EnrolmentRefused\) return null/);
     }
+  });
+
+  // #557 delta review L2: the three reactions that lock the request row before the user row (the reverse of the
+  // own-email request()) retry ONCE on a deadlock, as a fresh transaction around the whole runInTenantContext call.
+  it.each([
+    ['MfaManagementService.confirmEnrolment', './mfa-management.service.ts', 'async confirmEnrolment('],
+    ['MfaLoginService.confirmEnrolment', './mfa-login.service.ts', 'async confirmEnrolment('],
+    ['MfaManagementService.disable', './mfa-management.service.ts', 'async disable('],
+  ])('L2: %s wraps its transaction in retryOnceOnDeadlock', (_name, file, signature) => {
+    const method = body(src(file), signature);
+    const retry = method.search(/retryOnceOnDeadlock\(\(\) =>\s*this\.tenantContext\.runInTenantContext\(/);
+    expect(retry).toBeGreaterThan(-1);
+    expect(retry).toBeLessThan(method.indexOf('cancelOpenEmailChangesTx(manager'));
   });
 
   // #557 delta review I4: the protected-table gate tracks writes per FILE; these pins make a second statement in the file,

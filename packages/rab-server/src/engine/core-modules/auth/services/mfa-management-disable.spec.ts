@@ -27,7 +27,8 @@ const ORG = '00000000-0000-4000-8000-0000000f0001';
 const USER = '00000000-0000-4000-8000-0000000f0002';
 const ctx = (over: Partial<AuthContext> = {}): AuthContext => ({ organisationId: ORG, workspaceId: null, userId: USER, role: 'manager', sessionId: 'sid-1', ...over });
 
-function harness(o: { switchOn?: boolean; switchOnInTx?: boolean; factorOn?: boolean; proofFails?: boolean; readFails?: boolean } = {}) {
+function harness(o: { switchOn?: boolean; switchOnInTx?: boolean; factorOn?: boolean; proofFails?: boolean; readFails?: boolean; deadlocks?: number } = {}) {
+  let deadlocksLeft = o.deadlocks ?? 0;
   const committed: string[] = [];
   const order: string[] = [];
   const tenantContext = {
@@ -69,6 +70,11 @@ function harness(o: { switchOn?: boolean; switchOnInTx?: boolean; factorOn?: boo
   const factors = {
     disable: jest.fn(async (m: { pending: string[] }) => {
       order.push('factor.disable');
+      // #557 delta review L2: PostgreSQL picks this transaction as a deadlock victim (a concurrent own-email request()).
+      if (deadlocksLeft > 0) {
+        deadlocksLeft -= 1;
+        throw Object.assign(new Error('deadlock detected'), { code: '40P01' });
+      }
       write('factor.disable')(m);
       return o.factorOn !== false;
     }),
@@ -141,6 +147,30 @@ describe('MfaManagementService.disable (owner rules R.1, H98 E)', () => {
     const h = harness({ switchOn: false, switchOnInTx: true });
     expect(await outcome(() => h.service.disable(ctx(), { currentPassword: 'pw', code: '123456' }))).toMatchObject({ status: 403, body: { code: 'MFA_REQUIRED_BY_ORGANISATION' } });
     expect(h.order).not.toContain('factor.disable');
+    expect(h.committed).toEqual([]);
+    expect(h.notices.publish).not.toHaveBeenCalled();
+  });
+
+  it('ABUSE (#557 review I2): "already off" found INSIDE the transaction → 409 MFA_NOT_ENABLED, and the H148 cancel that ran first rolls back', async () => {
+    const h = harness({ factorOn: false });
+    expect(await outcome(() => h.service.disable(ctx(), { currentPassword: 'pw', code: '123456' }))).toMatchObject({ status: 409, body: { code: 'MFA_NOT_ENABLED' } });
+    expect(h.order).toEqual(['read', 'proof', 'emailChange.cancel', 'readForShare', 'factor.disable']);
+    expect(h.committed).toEqual([]);
+    expect(h.notices.publish).not.toHaveBeenCalled();
+  });
+
+  it('#557 review L2: a deadlock victim is retried ONCE as a fresh transaction; the proof is not asked again; one set of writes commits', async () => {
+    const h = harness({ deadlocks: 1 });
+    expect(await outcome(() => h.service.disable(ctx(), { currentPassword: 'pw', code: '123456' }))).toEqual({ status: 200, body: { signedOut: true } });
+    expect(h.order).toEqual(['read', 'proof', 'emailChange.cancel', 'readForShare', 'factor.disable', 'emailChange.cancel', 'readForShare', 'factor.disable']);
+    expect(h.stepUp.assertIdentityProof).toHaveBeenCalledTimes(1);
+    expect(h.committed).toEqual(['emailChange.cancel', 'factor.disable', 'issued.revokeAll', `audit:${AuditAction.MFA_DISABLED}`, 'sessions.revokeAll', 'version.bump', 'notice']);
+  });
+
+  it('#557 review L2: a second deadlock is not retried again: the error propagates and nothing commits', async () => {
+    const h = harness({ deadlocks: 2 });
+    await expect(h.service.disable(ctx(), { currentPassword: 'pw', code: '123456' })).rejects.toMatchObject({ code: '40P01' });
+    expect(h.order.filter((step) => step === 'factor.disable')).toHaveLength(2);
     expect(h.committed).toEqual([]);
     expect(h.notices.publish).not.toHaveBeenCalled();
   });

@@ -875,4 +875,39 @@ describeIfDb('H103: change your own email, like Twenty (integration)', () => {
     expect((await confirm(link)).status).toBe(200);
     expect((await userRow(me.userId)).email).toBe(target);
   });
+
+  // #557 delta review I2: turning two-factor off is refused (403) while the REAL switch is on; the refusal cancels nothing.
+  it('ABUSE (owner H148 (a) + R.1, real switch): two-factor off refused while "Require two-factor" is on → 403, the open change is NOT cancelled; it still confirms', async () => {
+    const { organisation, managers } = await seededOrg('own31');
+    const me = managers[0]!;
+    const ceo = await factory.createCeo(organisation);
+    const ceoToken = await webToken(ceo);
+    const setSwitch = async (on: boolean) => {
+      const res = await http().patch('/rest/v1/workspace/security/two-factor').set(bearer(ceoToken)).send({ twoFactorRequired: on });
+      expect(res.status).toBe(200);
+    };
+    const { token, secret } = await enrolledSession(me);
+    await earlyInStep(10);
+    const target = freshEmail('own31-new');
+    expect((await changeEmail(token, { newEmail: target, code: codeAt(secret, 0) })).status).toBe(202);
+    const link = await knownToken(me.userId);
+    const [opened] = await openRequests(me.userId);
+
+    await setSwitch(true);
+    try {
+      const refused = await http().post('/rest/v1/auth/mfa/disable').set(bearer(token)).send({ currentPassword: me.password, code: codeAt(secret, 1) });
+      expect(refused.status).toBe(403);
+      expect(refused.body).toMatchObject({ code: 'MFA_REQUIRED_BY_ORGANISATION' });
+      const still = await openRequests(me.userId);
+      expect(still).toHaveLength(1);
+      expect(still[0]!.id).toBe(opened!.id);
+      expect(await audits(me.userId, AuditAction.MFA_DISABLED)).toHaveLength(0);
+      // The session lives (a refusal signs nobody out).
+      expect((await profile(token)).status).toBe(200);
+    } finally {
+      await setSwitch(false);
+    }
+    expect((await confirm(link)).status).toBe(200);
+    expect((await userRow(me.userId)).email).toBe(target);
+  });
 });
