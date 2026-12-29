@@ -146,6 +146,22 @@ describeIfDb('H87 — role writes need no step-up; the permission checks still d
     expect(await roleCount(managerA.organisationId)).toBe(before.count);
   });
 
+  it('ABUSE: a DIRECT service call under Admin Inspect is refused 403 INSPECT_READ_ONLY (layer 2), and nothing changes', async () => {
+    // The removed H87 step-up also refused an inspect session; RoleService now refuses it first (same helper and error
+    // as #539's MembersService fix). The manager's own signed-in context, as an inspecting platform admin would hold it
+    // (no guard, no HTTP).
+    const id = await createRole(await staleToken(managerA));
+    const before = { name: (await roleRow(id))!.name, count: await roleCount(managerA.organisationId) };
+    const inspectCtx = { ...(await factory.signedInContext(managerA)), inspectedBy: randomUUID() };
+    const inspectRefusal = { status: 403, response: { code: 'INSPECT_READ_ONLY' } };
+
+    await expect(roles.create(inspectCtx, definition() as never)).rejects.toMatchObject(inspectRefusal);
+    await expect(roles.update(inspectCtx, id, definition('Hijacked') as never)).rejects.toMatchObject(inspectRefusal);
+    await expect(roles.delete(inspectCtx, id)).rejects.toMatchObject(inspectRefusal);
+    expect((await roleRow(id))!.name).toBe(before.name);
+    expect(await roleCount(managerA.organisationId)).toBe(before.count);
+  });
+
   it("ABUSE: a manager of ANOTHER organisation gets 404 on update and delete, and the role is unchanged", async () => {
     const id = await createRole(await staleToken(managerA));
     const name = (await roleRow(id))!.name;

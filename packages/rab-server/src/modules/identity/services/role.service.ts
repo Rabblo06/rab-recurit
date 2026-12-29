@@ -6,6 +6,7 @@ import { AuditAction, AuditService } from '../../../engine/core-modules/audit/au
 import { SecurityVersionService } from '../../../engine/core-modules/auth/services/security-version.service';
 import { PermissionCatalogueCacheService } from '../../../engine/core-modules/entity-cache/permission-catalogue-cache.service';
 import { PermissionsService } from '../../../engine/core-modules/permissions/permissions.service';
+import { refuseInspection } from '../../../engine/core-modules/platform-admin/admin-actor';
 import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.interface';
 import { businessTables } from '../../../engine/core-modules/tenant/business-tables';
 import { TenantContextService } from '../../../engine/core-modules/tenant/tenant-context.service';
@@ -185,6 +186,9 @@ export class RoleService {
   async create(ctx: AuthContext, dto: RoleDefinitionDto): Promise<RoleDefinition> {
     // Owner decision H87: defining / changing / deleting a role no longer asks for a step-up, like Twenty (its role
     // resolver checks the access policy only). PermissionGuard(ROLE_MANAGE) at the route and the re-check below still apply.
+    // Admin Inspect is read-only, refused here (layer 2) for direct service callers too: the removed H87 step-up used to
+    // carry this refusal, and without it the READ ONLY transaction would answer with a database error instead.
+    refuseInspection(ctx);
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
       await this.assertPermissionTx(manager, ctx, PermissionFlag.ROLE_MANAGE);
       if (!ctx.workspaceId) throw new ForbiddenException('Complete your Workspace setup before creating roles — your account has no Workspace yet.');
@@ -214,6 +218,7 @@ export class RoleService {
   }
 
   async update(ctx: AuthContext, id: string, dto: RoleDefinitionDto): Promise<RoleDefinition> {
+    refuseInspection(ctx);
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
       await this.assertPermissionTx(manager, ctx, PermissionFlag.ROLE_MANAGE);
       const role = await this.loadRoleTx(manager, ctx, id, true);
@@ -248,6 +253,7 @@ export class RoleService {
 
   /** Custom roles only; refused while any member holds it or any invitation (live or historical) references it. */
   async delete(ctx: AuthContext, id: string): Promise<void> {
+    refuseInspection(ctx);
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
       await this.assertPermissionTx(manager, ctx, PermissionFlag.ROLE_MANAGE);
       const role = await this.loadRoleTx(manager, ctx, id, true);
