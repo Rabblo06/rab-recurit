@@ -1953,7 +1953,7 @@ describeIfDb('attendance abuse cases (integration)', () => {
         const r = await rosterOnOneShift(2);
         expect((await Promise.all(r.rush([r.staff[0]!])))[0]!.status).toBe(201); // running
         const inFlight = await holdShiftLock(r.shiftId, KEY_SHARE); // a clock-in that never finishes: no gap
-        let busy: request.Response | 'waiting';
+        let busy!: request.Response | 'waiting';
         try {
           busy = await within(r.cancel(), PAST_TIMEOUT_MS);
         } finally {
@@ -1974,7 +1974,7 @@ describeIfDb('attendance abuse cases (integration)', () => {
           Promise.resolve(request(app.getHttpServer()).post(`/rest/v1/shifts/${r.shiftId}/rotate-qr`).set('Authorization', `Bearer ${r.managerToken}`).send());
         const [before] = await adminDataSource.query(`SELECT qr_version FROM ${await businessTableOf(adminDataSource, 'shift', r.shiftId)} WHERE id = $1`, [r.shiftId]);
         const inFlight = await holdShiftLock(r.shiftId, KEY_SHARE);
-        let busy: request.Response | 'waiting';
+        let busy!: request.Response | 'waiting';
         try {
           busy = await within(rotate(), PAST_TIMEOUT_MS);
         } finally {
