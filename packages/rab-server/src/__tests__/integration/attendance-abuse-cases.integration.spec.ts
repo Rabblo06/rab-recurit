@@ -1892,6 +1892,51 @@ describeIfDb('attendance abuse cases (integration)', () => {
         expect(r.staff.map((m) => rows.get(m.staffProfileId) ?? 0)).toEqual([1, 1, 1]);
       }, 180_000);
 
+      const SHIFT_BUSY = { code: 'SHIFT_BUSY', message: 'Staff are clocking in on this shift right now. Try again in a few seconds.' };
+      // Longer than the runtime statement / query timeout (30 s), so the waiting lock statement is cancelled.
+      const PAST_TIMEOUT_MS = 50_000;
+
+      it('A0. a cancel that waits out the statement timeout behind a rush (no gap) gets 409 SHIFT_BUSY; nothing changes, and a retry after the gap cancels', async () => {
+        const r = await rosterOnOneShift(2);
+        expect((await Promise.all(r.rush([r.staff[0]!])))[0]!.status).toBe(201); // running
+        const inFlight = await holdShiftLock(r.shiftId, KEY_SHARE); // a clock-in that never finishes: no gap
+        let busy: request.Response | 'waiting';
+        try {
+          busy = await within(r.cancel(), PAST_TIMEOUT_MS);
+        } finally {
+          await inFlight.release();
+        }
+        expect(busy).not.toBe('waiting');
+        expect((busy as request.Response).status).toBe(409);
+        expect((busy as request.Response).body).toMatchObject(SHIFT_BUSY);
+        expect(await r.shiftStatus()).toBe('in_progress');
+        expect((await Promise.all(r.rush([r.staff[1]!])))[0]!.status).toBe(201); // the shift really was left as it was
+        expect((await r.cancel()).status).toBe(201);
+      }, 180_000);
+
+      it('A0. a QR rotation that waits out the statement timeout behind a rush gets 409 SHIFT_BUSY; qr_version is unchanged, and a retry after the gap rotates', async () => {
+        const r = await rosterOnOneShift(1);
+        expect((await Promise.all(r.rush([r.staff[0]!])))[0]!.status).toBe(201); // running
+        const rotate = () =>
+          Promise.resolve(request(app.getHttpServer()).post(`/rest/v1/shifts/${r.shiftId}/rotate-qr`).set('Authorization', `Bearer ${r.managerToken}`).send());
+        const [before] = await adminDataSource.query(`SELECT qr_version FROM ${await businessTableOf(adminDataSource, 'shift', r.shiftId)} WHERE id = $1`, [r.shiftId]);
+        const inFlight = await holdShiftLock(r.shiftId, KEY_SHARE);
+        let busy: request.Response | 'waiting';
+        try {
+          busy = await within(rotate(), PAST_TIMEOUT_MS);
+        } finally {
+          await inFlight.release();
+        }
+        expect(busy).not.toBe('waiting');
+        expect((busy as request.Response).status).toBe(409);
+        expect((busy as request.Response).body).toMatchObject(SHIFT_BUSY);
+        const [after] = await adminDataSource.query(`SELECT qr_version FROM ${await businessTableOf(adminDataSource, 'shift', r.shiftId)} WHERE id = $1`, [r.shiftId]);
+        expect(after.qr_version).toBe(before.qr_version);
+        const retried = await rotate();
+        expect(retried.status).toBe(201);
+        expect(retried.body.qrVersion).toBe(before.qr_version + 1);
+      }, 180_000);
+
       it('4. no deadlocks and no double clock-ins: every member sends two clock-ins at once on a shift not yet started; exactly one succeeds each', async () => {
         const r = await rosterOnOneShift();
         const twice = [...r.staff, ...r.staff];

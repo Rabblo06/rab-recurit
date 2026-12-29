@@ -16719,9 +16719,18 @@ entry above.
 - **Residual (the writer waits for a gap in the rush; corrected 2026-12-29 after the H154 review, M-2):**
   - **Later clock-ins do NOT queue behind a waiting writer.** A FOR UPDATE writer that arrives mid-burst (a cancel, a QR rotation, or a completion from a clock-out) waits for the clock-ins in flight. While it waits, every new clock-in's FOR KEY SHARE is still granted at once: PostgreSQL grants a non-conflicting row lock without sleeping, so the new clock-in passes the waiting writer. Test 2a shows exactly this. So the cancel or rotation waits until there is a gap in the rush, with no clock-in in flight. It does not wait for one clock-in transaction.
   - **Every clock-in admitted meanwhile is recorded before the cancel.** It commits first and is a valid attendance on a shift that is cancelled a moment later. `cancelled_at = now()` is the cancel transaction's start time, from before its lock wait, so `clock_in_at > cancelled_at` is possible. It was already possible by milliseconds under the old FOR UPDATE queue; the window is now as long as the rush. No clock-in commits after the cancel: the owner's points 2 and 3 hold. Test 2a asserts that the clock-ins admitted during the wait have `clockInAt` later than `cancelledAt`. Test 2d asserts the invariant that does hold: every recorded `clock_in_at` is earlier than the moment the cancel answered.
-  - **A rush with no gap for 30 s ends the writer with a 500.** The runtime `statement_timeout` (30 s, `PG_RUNTIME_STATEMENT_TIMEOUT_MS`) cancels the waiting statement (57014), and the cancel or rotation answers 500. Nothing is written, and the manager can retry. Real bursts last seconds: 200 staff on one shift finished in 5.5 s in the #590 run.
+  - **A rush with no gap for 30 s: 409 SHIFT_BUSY (option A0, owner 2026-12-29 13:30).**
+    - What happens: the runtime `statement_timeout` (30 s, `PG_RUNTIME_STATEMENT_TIMEOUT_MS`) cancels the waiting lock statement with 57014. node-postgres's client `query_timeout` has the same 30 s default and can fire a moment earlier with "Query read timeout" and no SQLSTATE.
+    - The answer: `lockOrShiftBusy` (scheduling/utils/shift-busy.ts) turns either error, raised only by the cancel's `lockShiftRow` or the rotation's lock statement, into 409 `SHIFT_BUSY` with the text "Staff are clocking in on this shift right now. Try again in a few seconds." It is no longer a 500.
+    - Nothing is written: the transaction rolls back. The manager retries after the rush.
+    - Every other error is rethrown unchanged. This includes a deadlock, which stays a 500 and is never disguised as busy.
+    - There is no SQL change.
+    - Real bursts last seconds: 200 staff on one shift finished in 5.5 s in the #590 run.
   - **The same applies to a QR rotation (review L-1).** The old QR keeps working until the rotation gets its gap. A clock-out that completes the shift also waits in `completeShiftIfSettled`, holding its own seat and attendance rows.
-  - **Owner options** (C:/rab-ai-wt/plan-docs/h154-cancel-options.md): (A) keep this design and answer a timed-out cancel with a clean 409 "shift busy, try again"; (B) a gate where no clock-in is admitted once a cancel is waiting.
+  - **Owner decision (H172, 2026-12-29 13:30):**
+    - take A0 now;
+    - B1, the advisory shift gate in SQL-REVIEW §157, follows on its own branch after review, before 2 January, so that nobody can clock in after a cancel;
+    - the options are in C:/rab-ai-wt/plan-docs/h154-cancel-options.md.
 - **Tests:**
   - `clock-in-shift-lock.spec.ts`: both statement texts, byte for byte; clockIn takes FOR KEY SHARE before the seat's FOR UPDATE and no shift FOR UPDATE; the manager paths stay FOR UPDATE; cancel locks after the ownership check and before the claim, with the claim text unchanged; every other non-draft shift writer locks first.
   - `attendance-abuse-cases.integration.spec.ts` "Q4 shift-row lock", on real PostgreSQL with a second connection holding the other side's lock:
@@ -16740,6 +16749,7 @@ entry above.
       - 4: two clock-ins per member at once, exactly one each, no deadlock;
     - a clock-in into a shift that has just completed gets 409;
     - a QR rotation waits for an in-flight clock-in: a clock-in admitted during the wait still uses the old QR, and after the rotation commits the old QR is refused (`revoked`) and the new one accepted.
+    - A0: a cancel, and separately a QR rotation, that waits out the statement timeout behind a held clock-in gets 409 `SHIFT_BUSY`. The shift and its `qr_version` are unchanged, and a retry after the gap succeeds. Unit: `shift-busy.spec.ts` covers 57014 and the client timeout, raw and wrapped by TypeORM, and checks that every other error (40P01, 55P03, 23505, 40001, 08006) is rethrown unchanged. A source pin checks that the cancel and rotation locks run through `lockOrShiftBusy`.
   - ci-twenty-tests runs the "Q4 shift-row lock" describe on PostgreSQL 16, 17 and 18.
   - Unchanged and still required: the existing double clock-in, simultaneous clock-in, cancelled-shift and QR-rotation tests in the same file.
   - The queuing numbers for the owner come from B3's #590 harness, re-run on this branch at 50 and 200 staff on one shift. Runs 52263221839 (before) and 52263225621 (after) measured lock waiter-seconds at 200 on one shift falling from 61.3 to 1.3, and the single-shift / control p95 ratio falling from 1.95 to 0.89.

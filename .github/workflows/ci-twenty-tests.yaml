@@ -216,7 +216,7 @@ jobs:
             packages/rab-server/src/__tests__/integration/attendance-abuse-cases.integration.spec.ts -t 'Q4 shift-row lock' \
             --json "--outputFile=${RUNNER_TEMP}/q4-lock-pg${{ matrix.pg }}.json" || status=$?
           echo "jest exit code: ${status}"
-          Q4_EXPECTED=14 node -e '
+          Q4_EXPECTED=16 node -e '
             const r = require(process.argv[1]); let bad = 0;
             const expected = Number(process.env.Q4_EXPECTED);
             console.log(`jest summary: success=${r.success} failedSuites=${r.numFailedTestSuites} runtimeErrorSuites=${r.numRuntimeErrorTestSuites} failedTests=${r.numFailedTests} interrupted=${r.wasInterrupted}`);

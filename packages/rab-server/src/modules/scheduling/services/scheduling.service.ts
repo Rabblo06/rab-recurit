@@ -7,6 +7,7 @@ import { isJobRoleInScope } from '../utils/job-role-scope';
 import { assertPayRateSet, PayRateRequiredException } from '../utils/pay-rate-rules';
 import { utcDayRange } from '../utils/utc-day-range';
 import { lockShiftRow } from '../utils/complete-shift-if-settled';
+import { lockOrShiftBusy } from '../utils/shift-busy';
 import { markShiftRateResolved } from '../../staff/services/staff-role-rate-resolution';
 import { validateAssignmentTime, effectiveAssignmentBreakMinutes, assignmentEnvelope, defaultAssignmentTime } from '../utils/assignment-time';
 import { resolveVenueOfferStatus } from '../../offer/services/venue-offer-presentation';
@@ -541,7 +542,8 @@ export class SchedulingService {
       // Row lock first, then the compare-and-set on the values read above (rotate-shift-qr.sql.ts): a concurrent rotation
       // or status change is a clean 409, and a rotation that waited on the pre-shift report's lock writes its updated_at
       // after that report's generation stamp, so the report is regenerated with the new QR (QR review M1).
-      const [locked] = (await manager.query(rotateShiftQrLockSql(manager), [id])) as Array<{ id: string; not_ended: boolean | null }>;
+      // H154 A0: a rotation that waits out the statement timeout behind a clock-in rush is a clean 409 SHIFT_BUSY, not a 500.
+      const [locked] = (await lockOrShiftBusy(() => manager.query(rotateShiftQrLockSql(manager), [id]))) as Array<{ id: string; not_ended: boolean | null }>;
       // Owner decision M2 (2026-11-15): never after the shift's end (database clock). The pre-shift report is only
       // regenerated while the shift has not ended, so a rotation then would revoke the printed QR with no replacement
       // for staff still inside their clock-out grace. Fail closed: a missing row or unreadable end refuses.
@@ -1094,7 +1096,8 @@ export class SchedulingService {
       // commit after a cancel it never waited for. FOR UPDATE conflicts with FOR KEY SHARE: the cancel waits for every
       // in-flight clock-in, and a clock-in arriving now waits for the cancel and then reads `cancelled` (409). The claim
       // below uses the status read under this lock.
-      const lockedStatus = await lockShiftRow(manager, ctx.organisationId!, id);
+      // H154 A0: waiting out the statement timeout (a rush with no gap) is a clean 409 SHIFT_BUSY, not a 500; nothing is written.
+      const lockedStatus = await lockOrShiftBusy(() => lockShiftRow(manager, ctx.organisationId!, id));
       if (lockedStatus === null) throw new NotFoundException('Shift not found.');
       shift.status = lockedStatus as Shift['status'];
       // Fails fast with the existing clean InvalidTransitionError for an

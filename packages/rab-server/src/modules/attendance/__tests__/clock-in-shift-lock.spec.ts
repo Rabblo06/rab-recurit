@@ -105,6 +105,11 @@ describe('Q4 clock-in shift-row lock (§138, H154)', () => {
       );
     });
 
+    it('H154 A0: the cancel and the QR rotation run their shift-row lock through lockOrShiftBusy (statement timeout -> 409 SHIFT_BUSY)', () => {
+      expect(methodBody(scheduling, 'cancel')).toContain('lockOrShiftBusy(() => lockShiftRow(manager, ctx.organisationId!, id))');
+      expect(methodBody(scheduling, 'rotateShiftQr')).toContain('lockOrShiftBusy(() => manager.query(rotateShiftQrLockSql(manager), [id]))');
+    });
+
     it('every other status / QR / time writer of a non-draft shift still locks the row FOR UPDATE first (the §138 table)', () => {
       const offer = src('../../offer/services/offer.service.ts');
       const confirm = src('../../offer/services/apply-offer-confirmation.ts');
