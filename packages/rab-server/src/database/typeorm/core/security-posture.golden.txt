@@ -899,6 +899,7 @@ owner|table|manager_profile|crewflow
 owner|table|manager_venue|crewflow
 owner|table|manager_workspace|rab_secure_owner
 owner|table|member_invitation|rab_secure_owner
+owner|table|mfa_issued_recovery_code|crewflow
 owner|table|migrations_id_seq|crewflow
 owner|table|migrations|crewflow
 owner|table|navigation_layout|crewflow
@@ -1016,6 +1017,7 @@ rls|manager_profile|enable=true|force=true
 rls|manager_venue|enable=true|force=true
 rls|manager_workspace|enable=true|force=true
 rls|member_invitation|enable=true|force=true
+rls|mfa_issued_recovery_code|enable=true|force=true
 rls|migrations|enable=false|force=false
 rls|navigation_layout|enable=true|force=true
 rls|notification_inbox_revision|enable=true|force=true
@@ -1177,6 +1179,8 @@ table|manager_workspace|crewflow_app|S,I,U,D
 table|manager_workspace|crewflow|S,I,U,D,R
 table|member_invitation|crewflow_app|S,I,U
 table|member_invitation|crewflow|S,I,U
+table|mfa_issued_recovery_code|crewflow_app|S
+table|mfa_issued_recovery_code|crewflow|S,I,U,D,T,R,G
 table|migrations_id_seq|crewflow_app|
 table|migrations_id_seq|crewflow|S,U
 table|migrations|crewflow_app|S
