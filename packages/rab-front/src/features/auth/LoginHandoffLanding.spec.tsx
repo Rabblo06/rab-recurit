@@ -2,7 +2,7 @@ import { render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 
-import { api, getLastMeSnapshot, resolveIdentityViaCookie } from '../../shared/api';
+import { api, getLastMeSnapshot, resolveIdentityViaCookie, withAuthLock } from '../../shared/api';
 import { toast } from '../../shared/lib/toast';
 import LoginHandoffLanding, { HANDOFF_EXPIRED_MESSAGE, HANDOFF_UNREACHABLE_MESSAGE } from './LoginHandoffLanding';
 
@@ -65,6 +65,10 @@ it('BUG-002: strips the token BEFORE anything is sent and swaps it silently, onc
   expect(resolveIdentity).toHaveBeenCalledTimes(1);
   expect(screen.queryByRole('button')).not.toBeInTheDocument();
   expect(toastError).not.toHaveBeenCalled();
+  expect(calls('/auth/login-handoff/exchange')).toEqual([['/auth/login-handoff/exchange', { token }]]);
+  expect(resolveIdentity).toHaveBeenCalled();
+  // BUG-040: the exchange is this tab's own sign-in step.
+  expect(withAuthLock).toHaveBeenCalledWith(expect.any(Function), { ownSignIn: true });
 });
 
 it('BUG-002 (owner L5): after the swap an identity notice names the signed-in account and stays until dismissed', async () => {

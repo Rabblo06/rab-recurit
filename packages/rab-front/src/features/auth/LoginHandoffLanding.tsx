@@ -47,7 +47,8 @@ export default function LoginHandoffLanding() {
 
   async function exchange(token: string): Promise<void> {
     try {
-      const { data } = await withAuthLock(() => api.post<{ mustResetPassword: boolean }>('/auth/login-handoff/exchange', { token }));
+      // BUG-040: this tab's own sign-in step; another tab's identity broadcast is not adopted while it runs.
+      const { data } = await withAuthLock(() => api.post<{ mustResetPassword: boolean }>('/auth/login-handoff/exchange', { token }), { ownSignIn: true });
       const ok = await resolveIdentityViaCookie();
       if (!ok) {
         fail(getLastIdentityFailure() === 'unavailable' ? HANDOFF_UNREACHABLE_MESSAGE : HANDOFF_EXPIRED_MESSAGE);
