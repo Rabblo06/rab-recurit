@@ -345,6 +345,42 @@ describeIfDb('settings abuse cases (integration)', () => {
         .send({ slug: taken.organisation.slug });
       expect(res.status).toBe(409);
     });
+
+    it('BUG-016: a platform admin cannot move an organisation onto a reserved host label (409, the same "already taken" answer, slug unchanged)', async () => {
+      // OrganisationSlugReserved1786724530000: core.organisation_slug_taken also answers true for core.host_label_is_reserved.
+      const target = await seedOrgWithFullyPermissionedUser();
+      const admin = await factory.createInternalManager(await factory.createOrganisation(), { platformAdmin: true, label: 'slug-admin-reserved' });
+      const auth = `Bearer ${await login(admin.email)}`;
+      const slugOf = async () => (await adminDataSource.query(`SELECT slug::text AS slug FROM core.organisation WHERE id = $1`, [target.organisation.id]))[0].slug as string;
+      const before = await slugOf();
+      const sfx = randomUUID().slice(0, 8);
+      for (const slug of ['www', 'api', 'platform', `api-${sfx}`, `www-${sfx}`, `crewflow-${sfx}`, `xn--${sfx}`]) {
+        const res = await request(app.getHttpServer())
+          .patch(`/rest/v1/admin/organisations/${target.organisation.id}/settings/domain`)
+          .set('Authorization', auth)
+          .send({ slug });
+        expect([slug, res.status, res.body.message]).toEqual([slug, 409, 'This subdomain is already taken.']);
+      }
+      expect(await slugOf()).toBe(before);
+    });
+
+    it('BUG-016: an organisation that already holds a reserved slug (from before BUG-016) can re-save it unchanged (200, no-op); it cannot move to another reserved label', async () => {
+      const target = await seedOrgWithFullyPermissionedUser();
+      const admin = await factory.createInternalManager(await factory.createOrganisation(), { platformAdmin: true, label: 'slug-admin-legacy' });
+      const auth = `Bearer ${await login(admin.email)}`;
+      const sfx = randomUUID().slice(0, 8);
+      // Fixture (bootstrap identity): the legacy state BUG-016's read-only pre-check reports.
+      await adminDataSource.query(`UPDATE core.organisation SET slug = $2 WHERE id = $1`, [target.organisation.id, `api-${sfx}`]);
+      const patch = (slug: string) =>
+        request(app.getHttpServer()).patch(`/rest/v1/admin/organisations/${target.organisation.id}/settings/domain`).set('Authorization', auth).send({ slug });
+      expect((await patch(`api-${sfx}`)).status).toBe(200);
+      expect((await patch(`www-${sfx}`)).status).toBe(409);
+      expect((await adminDataSource.query(`SELECT slug::text AS slug FROM core.organisation WHERE id = $1`, [target.organisation.id]))[0].slug).toBe(`api-${sfx}`);
+      // Moving off the reserved slug to a free one still works.
+      const free = `free-${sfx}`;
+      expect((await patch(free)).status).toBe(200);
+      expect((await adminDataSource.query(`SELECT slug::text AS slug FROM core.organisation WHERE id = $1`, [target.organisation.id]))[0].slug).toBe(free);
+    });
   });
 
   describe('row-level security — the fail-closed guarantee', () => {

@@ -32,8 +32,8 @@ import { secureOwnerInvariantViolations } from '../secure-owner-invariants';
  * Self-check before commit (rolled back on any difference): §5.2 (owner, RLS, policies, triggers, grants, keys), then
  * secureOwnerInvariantViolations() empty. down() refuses while any row exists (retention).
  */
-export class MfaIssuedRecoveryCode1786724630000 implements MigrationInterface {
-  name = 'MfaIssuedRecoveryCode1786724630000';
+export class MfaIssuedRecoveryCode1786724412000 implements MigrationInterface {
+  name = 'MfaIssuedRecoveryCode1786724412000';
 
   public async up(queryRunner: QueryRunner): Promise<void> {
     this.assertInTransaction(queryRunner, 'up');

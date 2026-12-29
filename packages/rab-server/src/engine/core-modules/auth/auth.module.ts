@@ -98,7 +98,7 @@ import { IssuedRecoveryCodeStore, OrganisationTwoFactorRequirementStore, SqlIssu
     MfaSecurityNoticeService,
     OidcReauthService,
     // Admin sign-in like Twenty, PR 4 (owner H68): the SQL stores over the TW-2 column and the TW-5 table
-    // (OrganisationRequireTwoFactor1786724620000, MfaIssuedRecoveryCode1786724630000).
+    // (OrganisationRequireTwoFactor1786724411000, MfaIssuedRecoveryCode1786724412000).
     { provide: OrganisationTwoFactorRequirementStore, useClass: SqlOrganisationTwoFactorRequirementStore },
     { provide: IssuedRecoveryCodeStore, useClass: SqlIssuedRecoveryCodeStore },
     OrganisationTwoFactorRequirementService,

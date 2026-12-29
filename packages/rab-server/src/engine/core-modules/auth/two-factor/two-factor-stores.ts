@@ -21,8 +21,8 @@ import { ISSUED_RECOVERY_CODE_TTL_MS } from '../mfa/recovery-codes';
  *  - Issued one-time recovery codes (SQL draft TW-5: `core.mfa_issued_recovery_code`, RLS + FORCE in the same migration).
  *
  * Both are ports (abstract classes used as Nest tokens). The SQL implementations (owner decision H68: TW-2 runtime
- * revision 2 and TW-5 §5.4 revision 4, migrations OrganisationRequireTwoFactor1786724620000 and
- * MfaIssuedRecoveryCode1786724630000) are the ones wired in AuthModule. The PENDING implementations are kept for unit
+ * revision 2 and TW-5 §5.4 revision 4, migrations OrganisationRequireTwoFactor1786724411000 and
+ * MfaIssuedRecoveryCode1786724412000) are the ones wired in AuthModule. The PENDING implementations are kept for unit
  * specs that pin the pre-migration behaviour; they fail closed:
  *  - nothing ever reads as "required" (the switch reads false, as every organisation behaves today);
  *  - no issued code ever exists (a redeem finds nothing, a revoke revokes nothing);
