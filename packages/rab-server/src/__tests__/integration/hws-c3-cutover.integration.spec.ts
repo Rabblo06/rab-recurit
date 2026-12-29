@@ -17,6 +17,7 @@ import {
 import type { UpgradeCommandHost } from '../../engine/core-modules/upgrade/upgrade-commands/upgrade-command';
 import { upgradeSessionOf } from '../../engine/core-modules/upgrade/upgrade-migration.service';
 import { UpgradeRun } from '../../engine/core-modules/upgrade/upgrade-runner';
+import { UpgradeVersionTooOldError } from '../../engine/core-modules/upgrade/upgrade-version-check';
 import { dropWorkspaceSchema, hideInstanceRowsNewerThan, provisionTypeScript, SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
 import { assertCutoverFixtureDatabase } from './helpers/hws-fixtures';
 
@@ -414,6 +415,41 @@ describeIfDb('C3 HWS cutover, reduced by §84 C5 (nothing left to copy)', () => 
     const d = await start(NOOP_CASE_TIMESTAMP, [v.id]);
     expect(d.report.deferred).toEqual([]);
     expect(await ledgerRows(NOOP_CASE_TIMESTAMP)).toEqual([{ status: 'completed', attempt: 1, forced: true }]);
+  });
+
+  // Restored from main (#425 review L-1): it runs synthetic commands only, never the dropped core copies.
+  it('security review L1: a deferral STOPS the release (no later step runs), so the next release refuses (65) without --force', async () => {
+    const session = upgradeSessionOf(app);
+    const T_DEFER = 1786721549990;
+    const T_LATER = 1786721549991;
+    const deferring = { name: 'L1Deferring', timestamp: T_DEFER, run: async () => ({ deferred: 'test: not applicable in this configuration' }) };
+    let laterRan = false;
+    const laterNoop = { name: 'L1LaterNoop', timestamp: T_LATER, run: async () => void (laterRan = true) };
+    const names = [`0.7.0_L1Deferring_${T_DEFER}`, `0.7.0_L1LaterNoop_${T_LATER}`];
+    const rowsOf = async (name: string) => (await admin.query(`SELECT status FROM core.upgrade_migration WHERE workspace_id IS NULL AND name = $1`, [name])).rows;
+    try {
+      for (const [label, registry] of [
+        ['a deferring test command before a no-op one', { '0-7': [deferring, laterNoop] }],
+      ] as const) {
+        laterRan = false;
+        const run = new UpgradeRun({ codeVersion: '0.7.0', previousVersions: ['0.4.0', '0.5.0', '0.6.0'], force: true, log, registry, workspaceRegistry: {}, workspaceRunner: { workspaceIds: [] }, host: host() });
+        await run.beforeApply(session, { fresh: false, attribution: null, unrestrictedTarget: true });
+        try {
+          await run.afterApply(session);
+        } finally {
+          await deactivate();
+        }
+        expect([label, run.report.deferred.length, laterRan, run.report.workspaces]).toEqual([label, 1, false, null]);
+        expect([label, await rowsOf(names[1]!)]).toEqual([label, []]);
+        // The next release, without --force: 0.7.0 is not complete, so its previous-version check refuses (65).
+        // A 0.8.0 release upgrades from 0.7.0: its CREWFLOW_UPGRADE_FROM_VERSIONS entry ships in the 0.8.0 release PR, so this
+        // test supplies it (without it the start refuses earlier, AppVersionError 64, before the previous-version check).
+        const next = new UpgradeRun({ codeVersion: '0.8.0', previousVersions: ['0.4.0', '0.5.0', '0.6.0', '0.7.0'], force: false, upgradeFrom: { '0.7.0': ['0.6.0'], '0.8.0': ['0.7.0'] }, log, registry, workspaceRegistry: {}, workspaceRunner: { workspaceIds: [] }, host: host() });
+        await expect(next.beforeApply(session, { fresh: false, attribution: null, unrestrictedTarget: true })).rejects.toBeInstanceOf(UpgradeVersionTooOldError);
+      }
+    } finally {
+      await admin.query(`DELETE FROM core.upgrade_migration WHERE workspace_id IS NULL AND name = ANY($1::text[])`, [names]);
+    }
   });
 
   it('re-check N-1: crewflow_app and crewflow_worker cannot forge a verified state (no app-callable marker; the trigger is INSERT-only)', async () => {
