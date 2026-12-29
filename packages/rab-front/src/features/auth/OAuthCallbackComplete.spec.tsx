@@ -2,7 +2,7 @@ import axios from 'axios';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { api, getLastIdentityFailure, resolveIdentityViaCookie } from '../../shared/api';
+import { api, getLastIdentityFailure, resolveIdentityViaCookie, withAuthLock } from '../../shared/api';
 import OAuthCallbackComplete from './OAuthCallbackComplete';
 
 jest.mock('axios', () => {
@@ -62,6 +62,8 @@ it('handoff sign-in completes automatically with a credentialed POST (no credent
   expect(get).toHaveBeenCalledWith('http://api.test/rest/v1/auth/oauth/handoff', { withCredentials: true });
   expect(post).toHaveBeenCalledWith('http://api.test/rest/v1/auth/oauth/complete', {}, { withCredentials: true });
   expect(resolveIdentity).toHaveBeenCalled();
+  // BUG-040: the exchange is this tab's own sign-in step.
+  expect(withAuthLock).toHaveBeenCalledWith(expect.any(Function), { ownSignIn: true });
 });
 
 it('a forced password reset goes to set-password', async () => {
