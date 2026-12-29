@@ -2,7 +2,7 @@ import 'reflect-metadata';
 import { PermissionFlag, PermissionFlagType } from '@rab/shared';
 import { ForbiddenException, INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
 
@@ -196,6 +196,32 @@ describeIfDb('H87 — user lifecycle actions need no step-up; the permission che
       await expect(managerService.setActive(ctxOf(ceoA), target.profileId!, false)).rejects.toMatchObject({ status: 403 });
       await expect(managerService.deleteUser(ctxOf(ceoA), target.profileId!)).rejects.toMatchObject({ status: 403 });
     });
+    expect(await employment(staff.profileId!)).toBe(employmentBefore);
+    expect(await account(staff.userId)).toMatchObject({ status: 'active', deleted: false });
+    expect(await account(target.userId)).toMatchObject({ status: 'active', deleted: false });
+  });
+
+  it('ABUSE: a DIRECT service call under Admin Inspect is refused 403 INSPECT_READ_ONLY (layer 2), and nothing changes', async () => {
+    // The removed H87 step-up / password re-entry also refused an inspect session; the services now refuse it first
+    // (same helper and error as #539's MembersService fix). The caller's own signed-in context, as an inspecting platform
+    // admin would hold it (no guard, no HTTP).
+    const staff = await factory.createStaff(org, { owner: managerA, label: 'h87ulinsp' });
+    const target = await factory.createInternalManager(org, { permissions: 'production', label: 'h87ulinspm' });
+    const employmentBefore = await employment(staff.profileId!);
+    const mgrInspect = { ...(await factory.signedInContext(managerA)), inspectedBy: randomUUID() };
+    const ceoInspect = { ...(await factory.signedInContext(ceoA)), inspectedBy: randomUUID() };
+    const inspectRefusal = { status: 403, response: { code: 'INSPECT_READ_ONLY' } };
+
+    await expect(staffService.deactivate(mgrInspect, staff.profileId!)).rejects.toMatchObject(inspectRefusal);
+    await expect(staffService.reactivate(mgrInspect, staff.profileId!)).rejects.toMatchObject(inspectRefusal);
+    await expect(staffService.resetPassword(mgrInspect, staff.profileId!)).rejects.toMatchObject(inspectRefusal);
+    await expect(staffService.deleteUser(mgrInspect, staff.profileId!)).rejects.toMatchObject(inspectRefusal);
+    await expect(staffService.erasePersonalData(mgrInspect, staff.profileId!)).rejects.toMatchObject(inspectRefusal);
+    await expect(managerService.setActive(ceoInspect, target.profileId!, false)).rejects.toMatchObject(inspectRefusal);
+    await expect(managerService.resetPassword(ceoInspect, target.profileId!)).rejects.toMatchObject(inspectRefusal);
+    await expect(managerService.deleteUser(ceoInspect, target.profileId!)).rejects.toMatchObject(inspectRefusal);
+    await expect(managerService.erasePersonalData(ceoInspect, target.profileId!)).rejects.toMatchObject(inspectRefusal);
+
     expect(await employment(staff.profileId!)).toBe(employmentBefore);
     expect(await account(staff.userId)).toMatchObject({ status: 'active', deleted: false });
     expect(await account(target.userId)).toMatchObject({ status: 'active', deleted: false });

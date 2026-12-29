@@ -39,6 +39,7 @@ import { ManagerVenue } from '../entities';
 import { EmailChangeRequestResult, EmailChangeService } from '../../identity/services/email-change.service';
 import { ChangeEmailDto } from '../../identity/dto/change-email.dto';
 import { assertPlatformAdminTargetAllowed } from '../../../engine/core-modules/platform-admin/platform-admin-target-guard';
+import { refuseInspection } from '../../../engine/core-modules/platform-admin/admin-actor';
 
 /** Same allowlist-via-lookup-map pattern as `StaffService`'s `STAFF_SORT_COLUMNS` — see that file's comment. */
 const MANAGER_SORT_COLUMNS: Record<string, string> = {
@@ -813,6 +814,9 @@ export class ManagerService {
    */
   async setActive(ctx: AuthContext, id: string, active: boolean, requiredPermission: ManagerRouteFlag = PermissionFlag.MANAGER_MANAGE): Promise<ManagerSummary> {
     // Owner decision H87: no step-up, like Twenty. The route flag, scope, venue-target and CEO checks below still run.
+    // Admin Inspect is read-only, refused here (layer 2) for direct service callers too: the removed H87 step-up used to
+    // carry this refusal, and without it the READ ONLY transaction would answer with a database error instead.
+    refuseInspection(ctx);
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
       await this.assertRouteFlagTx(manager, ctx, requiredPermission);
       await this.assertManagerRouteScopeTx(manager, ctx, requiredPermission); // decision 101 (F3)
@@ -914,6 +918,7 @@ export class ManagerService {
   /** Admin-triggered reset — see `StaffService.resetPassword` / `AccountLifecycleService.adminResetPassword`. */
   async resetPassword(ctx: AuthContext, id: string, requiredPermission: ManagerRouteFlag = PermissionFlag.MANAGER_MANAGE): Promise<void> {
     // Owner decision H87: no step-up, like Twenty. USER_RESET_PASSWORD and the scope checks below still run.
+    refuseInspection(ctx);
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
       // SF-2 layer 2: the route's class flag AND its method guard user.reset_password.
       await this.assertRouteFlagTx(manager, ctx, requiredPermission, PermissionFlag.USER_RESET_PASSWORD);
@@ -1412,6 +1417,7 @@ export class ManagerService {
    * Owner decision H87: no password re-entry, like Twenty (the MANAGER_MANAGE, org-admin scope and CEO checks still run).
    */
   async deleteUser(ctx: AuthContext, id: string): Promise<void> {
+    refuseInspection(ctx);
     const deletedUserId = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       // Layer 2 (security review M1): the /managers route's class guard MANAGER_MANAGE, re-checked in the service.
       await this.assertCanManageManagersTx(manager, ctx);
@@ -1426,6 +1432,7 @@ export class ManagerService {
    * variant does not require it. No password re-entry (owner decision H87), like `deleteUser`.
    */
   async deleteVenueManagerUser(ctx: AuthContext, id: string): Promise<void> {
+    refuseInspection(ctx);
     // The own-workspace Venue Manager scope AND the route's venue_manager.create (SF-2 layer 2: no implicit call-order
     // rule on the caller's earlier, separate check) are re-checked inside this transaction.
     const deletedUserId = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
@@ -1463,6 +1470,7 @@ export class ManagerService {
    * stays after a soft delete).
    */
   async erasePersonalData(ctx: AuthContext, id: string): Promise<void> {
+    refuseInspection(ctx);
     let erasedUserId: string | null = null;
     await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       await this.assertCanManageManagersTx(manager, ctx);

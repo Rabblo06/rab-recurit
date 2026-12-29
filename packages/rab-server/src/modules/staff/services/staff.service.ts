@@ -17,6 +17,7 @@ import {
 import { isEmailUnavailableViolation } from '../../../engine/filters/email-unavailable';
 import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { PermissionsService } from '../../../engine/core-modules/permissions/permissions.service';
+import { refuseInspection } from '../../../engine/core-modules/platform-admin/admin-actor';
 import { EntityManager, In, QueryFailedError } from 'typeorm';
 
 import { AccountInvite, EmailOutbox, Organisation, OrganisationMember, Permission, Role, RolePermission, User, UserRole } from '../../identity/entities';
@@ -1007,6 +1008,9 @@ export class StaffService {
   // Owner decision H87: deactivate, reactivate and password reset no longer ask for a step-up, like Twenty. The
   // permission flags, owner scope and workspace RLS in the shared bodies still run.
   async deactivate(ctx: AuthContext, id: string): Promise<StaffSummary> {
+    // Admin Inspect is read-only, refused here (layer 2) for direct service callers too: the removed H87 step-up used to
+    // carry this refusal, and without it the READ ONLY transaction would answer with a database error instead.
+    refuseInspection(ctx);
     return this.setEmploymentStatus(ctx, id, EmploymentStatus.INACTIVE, async (manager, profile) => {
       const organisation = await manager.findOneByOrFail(Organisation, { id: ctx.organisationId! });
       await this.accountLifecycle.sendSuspensionNotice(manager, ctx, {
@@ -1019,6 +1023,7 @@ export class StaffService {
   }
 
   async reactivate(ctx: AuthContext, id: string): Promise<StaffSummary> {
+    refuseInspection(ctx);
     return this.setEmploymentStatus(ctx, id, EmploymentStatus.ACTIVE);
   }
 
@@ -1096,6 +1101,7 @@ export class StaffService {
    * `AccountLifecycleService.adminResetPassword`.
    */
   async resetPassword(ctx: AuthContext, id: string): Promise<void> {
+    refuseInspection(ctx);
     return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
       await this.directoryPermissions.assertPermissionTx(manager, ctx, PermissionFlag.USER_RESET_PASSWORD, 'Resetting passwords is not permitted.');
       const profile = await manager.findOne(StaffProfile, { where: { id }, relations: { user: true } });
@@ -1392,6 +1398,7 @@ export class StaffService {
    * Owner decision H87: no password re-entry, like Twenty (STAFF_DEACTIVATE and the owner scope still run).
    */
   async deleteUser(ctx: AuthContext, id: string): Promise<void> {
+    refuseInspection(ctx);
     let deletedUserId: string | null = null;
     await this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
       // Layer 2 (security review M1): the route's PermissionGuard(STAFF_DEACTIVATE) is re-checked here, so a direct
@@ -1421,6 +1428,7 @@ export class StaffService {
    * personal fields are listed for the owner (payroll / right-to-work retention), not changed.
    */
   async erasePersonalData(ctx: AuthContext, id: string): Promise<void> {
+    refuseInspection(ctx);
     let erasedUserId: string | null = null;
     await this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
       if (!(await this.directoryPermissions.userHasPermissionTx(manager, ctx, PermissionFlag.STAFF_DEACTIVATE))) {
