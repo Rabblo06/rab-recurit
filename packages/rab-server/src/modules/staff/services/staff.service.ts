@@ -44,6 +44,7 @@ import { FileService } from '../../../engine/core-modules/storage/file.service';
 import { StoredFile } from '../../../engine/core-modules/storage/entities/stored-file.entity';
 import { PaginationDto, paginationSkipTake } from '../../../engine/dto/pagination.dto';
 import { toIlikePattern } from '../../../engine/utils/ilike-pattern.util';
+import { retryOnceOnDeadlock } from '../../../engine/utils/retry-once-on-deadlock';
 import { BulkEmailDto } from '../dto/bulk-email.dto';
 import { AddNoteDto, NOTE_BODY_MAX_LENGTH } from '../../identity/dto/add-note.dto';
 import { UserNoteItem, UserNoteService } from '../../identity/services/user-note.service';
@@ -1093,7 +1094,10 @@ export class StaffService {
    */
   async resetPassword(ctx: AuthContext, id: string): Promise<void> {
     await this.stepUpReauth.assertRecentStepUp(ctx, 'user.password_reset');
-    return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
+    // #557 delta review L4: this transaction locks the user row and then (adminResetPassword's H124 A1 cancel) the request
+    // row, the reverse of confirm() and the two-factor reactions; a deadlock is retried once, as a fresh transaction (every
+    // check below runs again; the step-up above is not asked again).
+    return retryOnceOnDeadlock(() => this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
       await this.directoryPermissions.assertPermissionTx(manager, ctx, PermissionFlag.USER_RESET_PASSWORD, 'Resetting passwords is not permitted.');
       const profile = await manager.findOne(StaffProfile, { where: { id }, relations: { user: true } });
       if (!profile?.user) throw new NotFoundException('Staff member not found.');
@@ -1111,7 +1115,7 @@ export class StaffService {
         targetFirstName: profile.user!.firstName,
         organisationName: organisation.name,
       });
-    });
+    }));
   }
 
   /**

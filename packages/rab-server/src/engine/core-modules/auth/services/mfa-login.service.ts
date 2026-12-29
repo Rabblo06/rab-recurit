@@ -18,6 +18,7 @@ import { MfaFactorService } from './mfa-factor.service';
 import { MfaSecurityNoticeService } from './mfa-security-notice.service';
 import { SecurityVersionService } from './security-version.service';
 import { cancelOpenEmailChangesTx } from './email-change-security-reset';
+import { retryOnceOnDeadlock } from '../../../utils/retry-once-on-deadlock';
 import { RefreshTokenService } from '../token/services/refresh-token.service';
 
 export interface EnrolmentMaterial {
@@ -145,8 +146,9 @@ export class MfaLoginService {
     const { login, attempt } = await this.admitted(token, mobile, 'enroll');
     await this.factors.admitAttempt(login.userId);
     const ctx = this.ctxFor(login);
-    const enrolledOutcome = await this.tenantContext
-      .runInTenantContext(ctx, async (manager) => {
+    // #557 delta review L2: a deadlock with a concurrent own-email request() (user row → request row) is retried once.
+    const enrolledOutcome = await retryOnceOnDeadlock(() =>
+      this.tenantContext.runInTenantContext(ctx, async (manager) => {
         // Owner H148 (a), 28 Dec 09:00 (#557 delta review L1): the approved §127 cancel, FIRST (the request row before the
         // user row mfa_enable_totp writes, the order confirm() uses), in the transaction that turns two-factor on, so no
         // moment exists with two-factor on and the open change still alive. A refused code throws and rolls it back.
@@ -158,11 +160,11 @@ export class MfaLoginService {
         await this.audit.record(manager, ctx, AuditAction.MFA_ENABLED, { targetUserId: login.userId, metadata: { during: 'sign_in', recoveryCodes: enrolled.length, emailChangeCancelled } });
         // Account security step 1 (P7): the account is told its factor was turned on (no secret or code in the email).
         return { enrolled, notice: await this.notices.enqueue(manager, login.organisationId, login.userId, 'enabled') };
-      })
-      .catch((error: unknown) => {
-        if (error instanceof EnrolmentRefused) return null;
-        throw error;
-      });
+      }),
+    ).catch((error: unknown) => {
+      if (error instanceof EnrolmentRefused) return null;
+      throw error;
+    });
     const codes = enrolledOutcome?.enrolled ?? null;
     if (enrolledOutcome) this.notices.publish(enrolledOutcome.notice);
     if (!codes) {

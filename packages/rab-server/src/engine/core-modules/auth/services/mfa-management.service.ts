@@ -18,6 +18,7 @@ import { OidcReauthService, SsoReauthProvider } from './oidc-reauth.service';
 import { SecurityVersionService } from './security-version.service';
 import { OptionalPasswordProof, StepUpReauthService } from './step-up-reauth.service';
 import { cancelOpenEmailChangesTx } from './email-change-security-reset';
+import { retryOnceOnDeadlock } from '../../../utils/retry-once-on-deadlock';
 
 export interface MfaStatus {
   enabled: boolean;
@@ -45,9 +46,9 @@ export interface AdminMfaResetInput extends OptionalPasswordProof {
 }
 
 const REASON_MIN = 3;
+const REASON_MAX = 500;
 /** Thrown inside the enrolment transaction on a refused code, so the H148 cancel that ran first rolls back with it. */
 class EnrolmentRefused extends Error {}
-const REASON_MAX = 500;
 
 /**
  * Wave 4 lane MFA — the signed-in user's own second factor (status, enrol, confirm, regenerate recovery codes, disable)
@@ -144,8 +145,9 @@ export class MfaManagementService {
   async confirmEnrolment(ctx: AuthContext, code: string): Promise<{ recoveryCodes: string[] }> {
     this.refuseInspection(ctx);
     await this.factors.admitAttempt(ctx.userId);
-    const outcome = await this.tenantContext
-      .runInTenantContext(ctx, async (manager) => {
+    // #557 delta review L2: a deadlock with a concurrent own-email request() (user row → request row) is retried once.
+    const outcome = await retryOnceOnDeadlock(() =>
+      this.tenantContext.runInTenantContext(ctx, async (manager) => {
         // Owner H148 (a), 28 Dec 09:00 (#557 delta review L1): the approved §127 cancel, FIRST (the request row before the
         // user row mfa_enable_totp writes, the order confirm() uses). A refused code throws, so the cancel rolls back:
         // only a successful enrolment cancels the open email change.
@@ -161,11 +163,11 @@ export class MfaManagementService {
         await this.endOtherSessions(manager, ctx, 'mfa_enabled');
         const notice = await this.notices.enqueue(manager, ctx.organisationId!, ctx.userId, 'enabled');
         return { enrolled, notice };
-      })
-      .catch((error: unknown) => {
-        if (error instanceof EnrolmentRefused) return null;
-        throw error;
-      });
+      }),
+    ).catch((error: unknown) => {
+      if (error instanceof EnrolmentRefused) return null;
+      throw error;
+    });
     if (!outcome) {
       await this.recordFailure(ctx, 'enrolment_code');
       // 400, not 401: the caller IS signed in; a wrong code is a validation failure, never an expired session (a 401
@@ -228,7 +230,9 @@ export class MfaManagementService {
     }
     const { method } = await this.stepUp.assertIdentityProof(ctx, proof, { requireFactor: true, allowRecoveryCode: true });
     if (method === null) throw new ConflictException({ code: 'MFA_NOT_ENABLED', message: 'Two-factor authentication is already off.' });
-    const notice = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
+    // #557 delta review L2: a deadlock with a concurrent own-email request() (user row → request row) is retried once.
+    // The proof above is not re-asked: it was checked once, for this one action.
+    const notice = await retryOnceOnDeadlock(() => this.tenantContext.runInTenantContext(ctx, async (manager) => {
       // Owner H148 (a), 28 Dec 09:00 (#557 delta review L1): the approved §127 cancel, FIRST (the request row before the
       // organisation row read FOR SHARE and the user row mfa_disable writes; confirm() also takes the request row before
       // the user row). The switch refusal and "already off" both throw below and roll it back.
@@ -242,7 +246,7 @@ export class MfaManagementService {
       await this.refreshTokens.revokeAllForUser(manager, ctx.userId, 'mfa_disabled');
       await this.securityVersion.bumpUser(manager, ctx.userId);
       return this.notices.enqueue(manager, organisationId, ctx.userId, 'disabled');
-    });
+    }));
     this.notices.publish(notice);
     await this.stepUp.clearGrant(ctx.sessionId);
     return { signedOut: true };
