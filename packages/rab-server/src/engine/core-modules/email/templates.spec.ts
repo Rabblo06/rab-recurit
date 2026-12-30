@@ -1,8 +1,13 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+
+import * as templates from './templates';
 import {
   renderAccountActivationEmail,
   renderAccountInviteEmail,
   renderAccountSuspendedEmail,
   renderBulkNotificationEmail,
+  renderEmailChangeNoticeEmail,
   renderPasswordResetEmail,
   renderPasswordUpdatedEmail,
   renderMfaSecurityNoticeEmail,
@@ -160,6 +165,80 @@ describe('production email rendering', () => {
       const result = renderBulkNotificationEmail({ subject: 'Rota <update>', message: hostile });
       expect(result.text).toBe(hostile);
       expect(result.subject).toBe('Rota <update>');
+    });
+  });
+  // React 19 (§3): every email's subject and plain-text part, byte for byte, as React 18.3.1 rendered them. React 19
+  // moves `<Preview>`'s hidden div inside `<body>`; without `toEmailText`'s skip, its sentence and invisible filler
+  // would lead every plain-text email. The baseline file was captured on React 18.3.1 with these exact inputs.
+  describe('subject and plain text match the React 18 baseline (all 19 renders)', () => {
+    const baseline: Record<string, { subject: string; text: string }> = JSON.parse(
+      readFileSync(path.join(__dirname, 'templates.plain-text.baseline.json'), 'utf8'),
+    );
+    const act = { recipientEmail: 'sam@example.test', activationUrl: 'https://app.example.test/activate?token=abc123' };
+    const cases: Record<string, () => { subject: string; html: string; text: string }> = {
+      accountInvite: () =>
+        templates.renderAccountInviteEmail({ firstName: 'Sam', organisationName: 'Hotel & Co <Ltd>', setupUrl: 'https://app.example.test/setup?x=1&y=2' }),
+      accountActivation: () => templates.renderAccountActivationEmail(act),
+      superAdminActivation: () => templates.renderSuperAdminActivationEmail(act),
+      ceoInvitation: () => templates.renderCeoInvitationEmail(act),
+      initialManagerInvitation: () => templates.renderInitialManagerInvitationEmail(act),
+      memberInvitation: () => templates.renderMemberInvitationEmail(act),
+      passwordResetSelf: () =>
+        templates.renderPasswordResetEmail({ firstName: 'Sam', resetUrl: 'https://app.example.test/reset?t=1', selfRequested: true }),
+      passwordResetAdmin: () =>
+        templates.renderPasswordResetEmail({ firstName: 'Sam', resetUrl: 'https://app.example.test/reset?t=1', selfRequested: false }),
+      welcome: () => templates.renderWelcomeEmail({ firstName: 'Sam', organisationName: 'Hotel & Co' }),
+      passwordUpdated: () => templates.renderPasswordUpdatedEmail({ firstName: 'Sam' }),
+      accountSuspended: () => templates.renderAccountSuspendedEmail({ firstName: 'Sam', organisationName: 'Hotel & Co' }),
+      bulkNotification: () => templates.renderBulkNotificationEmail({ subject: 'Rota "update"', message: 'Line one\nLine <two> & three' }),
+      emailChangeVerification: () =>
+        templates.renderEmailChangeVerificationEmail({ confirmUrl: 'https://app.example.test/confirm?t=9', expiresInHours: 1 }),
+      emailChangeNoticeRequested: () => templates.renderEmailChangeNoticeEmail({ firstName: 'Sam', stage: 'requested' }),
+      emailChangeNoticeCompleted: () => templates.renderEmailChangeNoticeEmail({ firstName: 'Sam', stage: 'completed' }),
+      mfaEnabled: () => templates.renderMfaSecurityNoticeEmail({ firstName: 'Sam', kind: 'enabled' }),
+      mfaDisabled: () => templates.renderMfaSecurityNoticeEmail({ firstName: 'Sam', kind: 'disabled' }),
+      mfaRecoveryCodes: () => templates.renderMfaSecurityNoticeEmail({ firstName: 'Sam', kind: 'recovery_codes_regenerated' }),
+      mfaResetByAdmin: () => templates.renderMfaSecurityNoticeEmail({ firstName: 'Sam', kind: 'reset_by_admin' }),
+    };
+
+    it('covers exactly the 19 baseline renders', () => {
+      expect(Object.keys(cases).sort()).toEqual(Object.keys(baseline).sort());
+    });
+
+    it.each(Object.keys(cases))('%s', (name) => {
+      const rendered = cases[name]();
+      expect(rendered.subject).toBe(baseline[name].subject);
+      expect(rendered.text).toBe(baseline[name].text);
+    });
+
+    it('the hidden preview stays in the HTML, so inbox list views still show it', () => {
+      const { html, text } = templates.renderAccountActivationEmail(act);
+      expect(html).toContain('Activate your rab account to get started');
+      expect(text).not.toContain('Activate your rab account to get started');
+    });
+  });
+
+  describe('renderEmailChangeNoticeEmail (#557 security review L1)', () => {
+    it('the "requested" notice does not tell the owner a password change helps; it names what does stop the change', () => {
+      const { subject, text, html } = renderEmailChangeNoticeEmail({ firstName: 'Ada', stage: 'requested' });
+      expect(subject).toBe('A change to your Crewflow sign-in email was requested');
+      // The approved copy (H107) names the administrator / suspension; it is pinned exactly, so it never changes silently.
+      // (Since owner H124 A1 a password change also cancels the open request; the copy was not changed for that.)
+      expect(text.toLowerCase()).not.toContain('change your password');
+      expect(html.toLowerCase()).not.toContain('change your password');
+      expect(text).toBe(
+        [
+          'Hello Ada,',
+          'Someone signed in to your Crewflow account asked to change its sign-in email. It only changes once the new address is confirmed.',
+          'If this was not you, contact your administrator straight away. They can suspend the account, which stops the change.',
+        ].join('\n\n'),
+      );
+    });
+
+    it('never names the new address', () => {
+      for (const stage of ['requested', 'completed'] as const) {
+        expect(renderEmailChangeNoticeEmail({ firstName: 'Ada', stage }).text).not.toContain('@');
+      }
     });
   });
 

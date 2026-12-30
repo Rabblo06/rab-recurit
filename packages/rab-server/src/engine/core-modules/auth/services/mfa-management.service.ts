@@ -16,6 +16,8 @@ import { MfaSecurityNoticeService } from './mfa-security-notice.service';
 import { OidcReauthService, SsoReauthProvider } from './oidc-reauth.service';
 import { SecurityVersionService } from './security-version.service';
 import { OptionalPasswordProof, StepUpReauthService } from './step-up-reauth.service';
+import { cancelOpenEmailChangesTx } from './email-change-security-reset';
+import { retryOnceOnDeadlock } from '../../../utils/retry-once-on-deadlock';
 
 export interface MfaStatus {
   enabled: boolean;
@@ -37,6 +39,9 @@ export interface MfaStatus {
   /** Linked providers this account can re-authenticate with RIGHT NOW (supported for re-auth and enabled for the org). */
   ssoReauthProviders: SsoReauthProvider[];
 }
+
+/** Thrown inside the enrolment transaction on a refused code, so the H148 cancel that ran first rolls back with it. */
+class EnrolmentRefused extends Error {}
 
 /**
  * Wave 4 lane MFA — the signed-in user's own second factor (status, enrol, confirm, regenerate recovery codes, disable).
@@ -127,15 +132,28 @@ export class MfaManagementService {
   async confirmEnrolment(ctx: AuthContext, code: string): Promise<{ recoveryCodes: string[] }> {
     this.refuseInspection(ctx);
     await this.factors.admitAttempt(ctx.userId);
-    const outcome = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
-      const enrolled = await this.factors.confirmEnrolment(manager, ctx.userId, code);
-      if (!enrolled) return null;
-      // #512 review L1: a code issued while the factor was off (or before a reset) never outlives a new enrolment.
-      await this.issuedCodes.revokeAllForUser(manager, ctx.userId);
-      await this.audit.record(manager, ctx, AuditAction.MFA_ENABLED, { targetUserId: ctx.userId, metadata: { during: 'settings', recoveryCodes: enrolled.length, applicationTarget: ctx.applicationTarget ?? null } });
-      await this.endOtherSessions(manager, ctx, 'mfa_enabled');
-      const notice = await this.notices.enqueue(manager, ctx.organisationId!, ctx.userId, 'enabled');
-      return { enrolled, notice };
+    // #557 delta review L2: a deadlock with a concurrent own-email request() (user row → request row) is retried once.
+    const outcome = await retryOnceOnDeadlock(() =>
+      this.tenantContext.runInTenantContext(ctx, async (manager) => {
+        // Owner H148 (a), 28 Dec 09:00 (#557 delta review L1): the approved §127 cancel, FIRST (the request row before the
+        // user row mfa_enable_totp writes, the order confirm() uses). A refused code throws, so the cancel rolls back:
+        // only a successful enrolment cancels the open email change.
+        const emailChangeCancelled = await cancelOpenEmailChangesTx(manager, ctx.userId);
+        const enrolled = await this.factors.confirmEnrolment(manager, ctx.userId, code);
+        if (!enrolled) throw new EnrolmentRefused();
+        // #512 review L1: a code issued while the factor was off (or before a reset) never outlives a new enrolment.
+        await this.issuedCodes.revokeAllForUser(manager, ctx.userId);
+        await this.audit.record(manager, ctx, AuditAction.MFA_ENABLED, {
+          targetUserId: ctx.userId,
+          metadata: { during: 'settings', recoveryCodes: enrolled.length, applicationTarget: ctx.applicationTarget ?? null, emailChangeCancelled },
+        });
+        await this.endOtherSessions(manager, ctx, 'mfa_enabled');
+        const notice = await this.notices.enqueue(manager, ctx.organisationId!, ctx.userId, 'enabled');
+        return { enrolled, notice };
+      }),
+    ).catch((error: unknown) => {
+      if (error instanceof EnrolmentRefused) return null;
+      throw error;
     });
     if (!outcome) {
       await this.recordFailure(ctx, 'enrolment_code');
@@ -199,17 +217,23 @@ export class MfaManagementService {
     }
     const { method } = await this.stepUp.assertIdentityProof(ctx, proof, { requireFactor: true, allowRecoveryCode: true });
     if (method === null) throw new ConflictException({ code: 'MFA_NOT_ENABLED', message: 'Two-factor authentication is already off.' });
-    const notice = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
+    // #557 delta review L2: a deadlock with a concurrent own-email request() (user row → request row) is retried once.
+    // The proof above is not re-asked: it was checked once, for this one action.
+    const notice = await retryOnceOnDeadlock(() => this.tenantContext.runInTenantContext(ctx, async (manager) => {
+      // Owner H148 (a), 28 Dec 09:00 (#557 delta review L1): the approved §127 cancel, FIRST (the request row before the
+      // organisation row read FOR SHARE and the user row mfa_disable writes; confirm() also takes the request row before
+      // the user row). The switch refusal and "already off" both throw below and roll it back.
+      const emailChangeCancelled = await cancelOpenEmailChangesTx(manager, ctx.userId);
       if (await this.organisationRequirement.readForShare(manager, organisationId)) throw new ForbiddenException(REQUIRED_BY_ORGANISATION);
       if (!(await this.factors.disable(manager, ctx.userId))) throw new ConflictException({ code: 'MFA_NOT_ENABLED', message: 'Two-factor authentication is already off.' });
       // PR 4 (TW-5 §5.4): a one-time code issued for this account dies with the factor it was meant to replace.
       await this.issuedCodes.revokeAllForUser(manager, ctx.userId);
-      await this.audit.record(manager, ctx, AuditAction.MFA_DISABLED, { targetUserId: ctx.userId, metadata: { provedWith: method, signedOutEverywhere: true } });
+      await this.audit.record(manager, ctx, AuditAction.MFA_DISABLED, { targetUserId: ctx.userId, metadata: { provedWith: method, signedOutEverywhere: true, emailChangeCancelled } });
       // R.1: every session, the current one included; each revoke deletes its session-cache key after commit.
       await this.refreshTokens.revokeAllForUser(manager, ctx.userId, 'mfa_disabled');
       await this.securityVersion.bumpUser(manager, ctx.userId);
       return this.notices.enqueue(manager, organisationId, ctx.userId, 'disabled');
-    });
+    }));
     this.notices.publish(notice);
     await this.stepUp.clearGrant(ctx.sessionId);
     return { signedOut: true };

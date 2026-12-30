@@ -126,6 +126,8 @@ import { IssuedRecoveryCodeStore, OrganisationTwoFactorRequirementStore, SqlIssu
     OrganisationAuthProvidersService,
     UserAuthIdentityService,
     StepUpReauthService,
+    // Owner H123: the own-email change asks the same policy whether an enrolment is required and missing.
+    LoginSecondFactorPolicyService,
     OAuthInvitationHandlerRegistry,
     // Redis checkpoint — Core/Workspace Metadata Cache: exported so EntityCacheModule can reuse
     // this exact fail-fast client (same REDIS_URL, same bounded-timeout config already tuned for
@@ -137,6 +139,8 @@ import { IssuedRecoveryCodeStore, OrganisationTwoFactorRequirementStore, SqlIssu
     IssuedRecoveryCodeService,
     // UserDeletionService revokes a deleted account's live issued codes in the soft-delete transaction (TW-5 §5.4 rev 4).
     IssuedRecoveryCodeStore,
+    // #557 delta review I1: EmailChangeService.confirm reads the switch again inside its transaction (FOR SHARE).
+    OrganisationTwoFactorRequirementStore,
   ],
 })
 export class AuthModule {}
