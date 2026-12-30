@@ -263,7 +263,7 @@ function Month({ month, range, tabbable, today, minDate, maxDate, weekStartsOn, 
 /** The visible months travel together; a leaving set turns inert so focus and queries only find the current one. */
 function Months({ children, direction, reduced }: { children: ReactNode; direction: number; reduced: boolean }) {
   const present = useIsPresent();
-  return <motion.div className={styles.months} data-current={present || undefined} {...{inert: !present ? "" : undefined}} aria-hidden={!present || undefined} custom={direction}
+  return <motion.div className={styles.months} data-current={present || undefined} inert={!present} aria-hidden={!present || undefined} custom={direction}
     variants={reduced ? fade : slide} initial="enter" animate="center" exit="exit">{children}</motion.div>;
 }
 
@@ -579,7 +579,7 @@ export function DateRangePicker({ value, defaultValue = null, onChange, label = 
   return <motion.div ref={rootRef} className={[styles.root, className].filter(Boolean).join(" ")} style={{ width: rootWidth }} data-open={open || undefined} onKeyDown={onRootKey} onBlur={onRootBlur}>
     {/* The trigger stays in place under the panel. Its icons fade, while the value itself flies to the panel footer and back. */}
     <button ref={triggerRef} type="button" className={styles.trigger} aria-haspopup="dialog" aria-expanded={open} aria-controls={open ? `${uid}-panel` : undefined}
-      aria-label={`${label}: ${committedText}`} disabled={!today} {...{inert: open ? "" : undefined}} onClick={openPanel}>
+      aria-label={`${label}: ${committedText}`} disabled={!today} inert={open} onClick={openPanel}>
       <motion.span className={styles.triggerIcon} initial={false} animate={quiet} transition={quietTransition}><CalendarDays size={16} strokeWidth={1.75} aria-hidden="true" /></motion.span>
       {open || !layoutId
         ? <motion.span key="resting" className={styles.value} data-empty={!committed || undefined} initial={false} animate={open ? { opacity: 0 } : { opacity: 1 }} transition={quietTransition}>

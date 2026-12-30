@@ -10,6 +10,7 @@ import { AuditAction, AuditService } from '../../engine/core-modules/audit/audit
 import { PasswordHashingService } from '../../engine/core-modules/auth/services/password-hashing.service';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
 import { createAdminDataSource } from './helpers/admin-datasource';
+import { FreshTotpCodes } from './helpers/fresh-totp';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { sqlStateAsSchemaRole } from './helpers/schema-role';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
@@ -226,15 +227,6 @@ describeIfDb('audit_log cross-organisation identity references (integration, P1)
       const adminToken = await factory.login(managerA);
       const server = app.getHttpServer();
 
-      const grant = await request(server).post(`/rest/v1/admin/platform-admins/${managerB.userId}`).set('Authorization', `Bearer ${adminToken}`).send({ reason: 'P1 cross-organisation audit test' });
-      expect(grant.status).toBe(201);
-      const revoke = await request(server).delete(`/rest/v1/admin/platform-admins/${managerB.userId}`).set('Authorization', `Bearer ${adminToken}`).send({ reason: 'P1 cross-organisation audit test' });
-      expect([200, 204]).toContain(revoke.status);
-      expect(await auditRows(`action IN ($1, $2) AND target_user_id = $3 ORDER BY created_at`, [AuditAction.PLATFORM_ADMIN_GRANTED, AuditAction.PLATFORM_ADMIN_REVOKED, managerB.userId])).toEqual([
-        { organisation_id: orgA.id, actor_user_id: managerA.userId, target_user_id: managerB.userId },
-        { organisation_id: orgA.id, actor_user_id: managerA.userId, target_user_id: managerB.userId },
-      ]);
-
       const suspend = await request(server)
         .post(`/rest/v1/admin/organisations/${orgB.id}/suspend`)
         .set('Authorization', `Bearer ${adminToken}`)
@@ -248,6 +240,19 @@ describeIfDb('audit_log cross-organisation identity references (integration, P1)
       expect(await auditRows(`entity_id = $1 AND action IN ($2, $3) ORDER BY created_at`, [orgB.id, AuditAction.ORGANISATION_SUSPENDED, AuditAction.ORGANISATION_REACTIVATED])).toEqual([
         { organisation_id: orgB.id, actor_user_id: managerA.userId, target_user_id: null },
         { organisation_id: orgB.id, actor_user_id: managerA.userId, target_user_id: null },
+      ]);
+
+      // Owner rules R.4 (H100 (a)): grant/revoke need the actor's own fresh authenticator code, so the admin enrols now
+      // (after the suspension steps: enrolling ends its other sessions) and uses the session that enrolled.
+      const totp = new FreshTotpCodes(app, factory);
+      const { token: enrolledToken } = await totp.enrol(managerA);
+      const grant = await request(server).post(`/rest/v1/admin/platform-admins/${managerB.userId}`).set('Authorization', `Bearer ${enrolledToken}`).send({ reason: 'P1 cross-organisation audit test', code: await totp.code(managerA) });
+      expect(grant.status).toBe(201);
+      const revoke = await request(server).delete(`/rest/v1/admin/platform-admins/${managerB.userId}`).set('Authorization', `Bearer ${enrolledToken}`).send({ reason: 'P1 cross-organisation audit test', code: await totp.code(managerA) });
+      expect([200, 204]).toContain(revoke.status);
+      expect(await auditRows(`action IN ($1, $2) AND target_user_id = $3 ORDER BY created_at`, [AuditAction.PLATFORM_ADMIN_GRANTED, AuditAction.PLATFORM_ADMIN_REVOKED, managerB.userId])).toEqual([
+        { organisation_id: orgA.id, actor_user_id: managerA.userId, target_user_id: managerB.userId },
+        { organisation_id: orgA.id, actor_user_id: managerA.userId, target_user_id: managerB.userId },
       ]);
 
       await adminDataSource.manager.query(`UPDATE core.platform_admin SET revoked_at = now(), security_version = security_version + 1 WHERE user_id = $1 AND revoked_at IS NULL`, [managerA.userId]);

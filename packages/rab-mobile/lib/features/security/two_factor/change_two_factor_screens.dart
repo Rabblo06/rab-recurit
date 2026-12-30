@@ -6,10 +6,27 @@ import '../widgets/security_kit.dart';
 import 'enrolment_screens.dart';
 import 'two_factor_api.dart';
 
+/// What turning 2FA off ended in, popped to the caller once the server agreed.
+enum TurnOffOutcome {
+  /// 204 (an older server): off, and this session stays. The caller re-reads
+  /// the status.
+  off,
+
+  /// 200 `{signedOut: true}` (owner rules R.1): every session of the account
+  /// ended, this one included. The caller signs out at once.
+  signedOut,
+}
+
 /// Design state `disable` (M12): turn 2FA off. Proof per the API: the current
 /// password (when the account has one) AND a current code — a TOTP or, via
 /// "Use a recovery code instead", one recovery code. Success only on the
-/// server's 204; the caller re-reads the status.
+/// server's answer, popped as a [TurnOffOutcome].
+///
+/// Owner rules R.1 (26 Dec 21:00): turning off your own two-factor signs you
+/// out on all devices, so the screen says so before the person confirms
+/// (Twenty's warning copy: `DeleteTwoFactorAuthenticationMethod.tsx:76-77`).
+/// While the organisation requires two-factor the card offers no way here, and
+/// the server refuses anyway. The outcome follows the server's answer.
 class TurnOffTwoFactorScreen extends StatelessWidget {
   const TurnOffTwoFactorScreen({
     super.key,
@@ -27,42 +44,49 @@ class TurnOffTwoFactorScreen extends StatelessWidget {
     body: hasPassword
         ? 'Your password will be the only step needed to sign in.'
         : 'Google or Microsoft will be the only step needed to sign in.',
-    warning: 'Your authenticator and recovery codes will stop working.',
+    warning:
+        'Your authenticator and recovery codes will stop working. You’ll be signed out on all devices.',
     actionLabel: 'Turn off 2FA',
     actionKind: SecurityButtonKind.danger,
     submit: (password, code) async {
-      await api.disable(currentPassword: password, code: code);
-      if (context.mounted) Navigator.of(context).pop(true);
+      final signedOut = await api.disable(
+        currentPassword: password,
+        code: code,
+      );
+      if (context.mounted) {
+        Navigator.of(
+          context,
+        ).pop(signedOut ? TurnOffOutcome.signedOut : TurnOffOutcome.off);
+      }
     },
   );
 }
 
 /// Design state `regenerate` (M13 input): replace the recovery codes. Same
 /// proof as turning off; the new set opens on [RecoveryCodesScreen].
+/// Owner rules R.2 (26 Dec 21:00, like Twenty): new recovery codes need only a
+/// current code from the authenticator app. No password, and no recovery code
+/// (a backup code can't create backup codes), so an account that signs in with
+/// Google or Microsoft can do this on the phone too.
 class RegenerateCodesScreen extends StatelessWidget {
-  const RegenerateCodesScreen({
-    super.key,
-    required this.api,
-    required this.hasPassword,
-  });
+  const RegenerateCodesScreen({super.key, required this.api});
   final TwoFactorApi api;
-  final bool hasPassword;
 
   @override
   Widget build(BuildContext context) => _ProofScreen(
-    hasPassword: hasPassword,
+    hasPassword: false,
+    identity: false,
+    allowRecovery: false,
     glyph: SecurityGlyph.key,
     title: 'Get new recovery codes',
-    body: 'Confirm your identity to replace your current recovery codes.',
+    body:
+        'Enter the current code from your authenticator app to replace your recovery codes.',
     warning:
         'All previous recovery codes will stop working. Save your new set.',
     actionLabel: 'Generate new codes',
     actionKind: SecurityButtonKind.primary,
-    submit: (password, code) async {
-      final codes = await api.regenerateRecoveryCodes(
-        currentPassword: password,
-        code: code,
-      );
+    submit: (_, code) async {
+      final codes = await api.regenerateRecoveryCodes(code: code);
       if (!context.mounted) return;
       await Navigator.of(context).pushReplacement(
         MaterialPageRoute<void>(
@@ -78,6 +102,8 @@ typedef _Submit = Future<void> Function(String? password, String code);
 class _ProofScreen extends StatefulWidget {
   const _ProofScreen({
     required this.hasPassword,
+    this.identity = true,
+    this.allowRecovery = true,
     required this.glyph,
     required this.title,
     required this.body,
@@ -88,6 +114,14 @@ class _ProofScreen extends StatefulWidget {
   });
 
   final bool hasPassword;
+
+  /// Whether the action also proves the person's identity (the password, or
+  /// the web-only SSO re-authentication). False for new recovery codes (R.2).
+  final bool identity;
+
+  /// Whether "Use a recovery code instead" is offered. False for new recovery
+  /// codes (R.2).
+  final bool allowRecovery;
   final SecurityGlyph glyph;
   final String title;
   final String body;
@@ -119,9 +153,11 @@ class _ProofScreenState extends State<_ProofScreen> {
   String get _proofCode =>
       _useRecovery ? _recovery.text.trim().toUpperCase() : _code.text;
 
+  bool get _askPassword => widget.identity && widget.hasPassword;
+
   bool get _ready =>
       !_busy &&
-      (!widget.hasPassword || _password.text.isNotEmpty) &&
+      (!_askPassword || _password.text.isNotEmpty) &&
       (_useRecovery
           ? _recovery.text.trim().length >= OtpCodeField.length
           : _code.text.length == OtpCodeField.length);
@@ -133,15 +169,13 @@ class _ProofScreenState extends State<_ProofScreen> {
       _failure = null;
     });
     try {
-      await widget.submit(
-        widget.hasPassword ? _password.text : null,
-        _proofCode,
-      );
+      await widget.submit(_askPassword ? _password.text : null, _proofCode);
     } catch (error) {
       if (!mounted) return;
       final failure = TwoFactorFailure.from(
         error,
         hasPassword: widget.hasPassword,
+        identity: widget.identity,
       );
       setState(() {
         _busy = false;
@@ -169,7 +203,7 @@ class _ProofScreenState extends State<_ProofScreen> {
       body: [
         SecurityEmblem(widget.glyph),
         SecurityHeading(title: widget.title, body: widget.body),
-        if (widget.hasPassword)
+        if (_askPassword)
           SecurityTextField(
             fieldKey: const ValueKey('current-password'),
             label: 'Current password',
@@ -209,21 +243,23 @@ class _ProofScreenState extends State<_ProofScreen> {
                   () => _clearFieldError(TwoFactorFailureField.code),
                 ),
               ),
-            const SizedBox(height: 4),
-            Align(
-              alignment: Alignment.centerLeft,
-              child: SecurityLink(
-                label: _useRecovery
-                    ? 'Use an authenticator code instead'
-                    : 'Use a recovery code instead',
-                onPressed: _busy
-                    ? null
-                    : () => setState(() {
-                        _useRecovery = !_useRecovery;
-                        _clearFieldError(TwoFactorFailureField.code);
-                      }),
+            if (widget.allowRecovery) ...[
+              const SizedBox(height: 4),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: SecurityLink(
+                  label: _useRecovery
+                      ? 'Use an authenticator code instead'
+                      : 'Use a recovery code instead',
+                  onPressed: _busy
+                      ? null
+                      : () => setState(() {
+                          _useRecovery = !_useRecovery;
+                          _clearFieldError(TwoFactorFailureField.code);
+                        }),
+                ),
               ),
-            ),
+            ],
           ],
         ),
         if (failure != null)

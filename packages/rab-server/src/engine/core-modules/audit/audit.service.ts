@@ -75,6 +75,10 @@ export const AuditAction = {
   ADMIN_INSPECT_STARTED: 'admin.inspect_started',
   ADMIN_INSPECT_ENDED: 'admin.inspect_ended',
   ADMIN_INSPECT_MUTATION_REFUSED: 'admin.inspect_mutation_refused',
+  /** PR 7 (#509 review L5): the platform-admin identity proxy refused a request. `metadata.reason` only (a refusal code); never a token, email or header value. At most one row per admin and reason per minute per API process. */
+  ADMIN_IDENTITY_ASSERTION_REFUSED: 'admin.identity_assertion_refused',
+  /** #573 review L-3: a refused Admin Inspect start (no right, or two-factor off); metadata `{ reason, targetUserId }`. */
+  ADMIN_INSPECT_REFUSED: 'admin.inspect_refused',
   /** Platform Admin Panel operations (`platform-admin/admin-panel-audit-actions.ts`); values are filtered on by `core.admin_list_audit_events`. */
   ADMIN_SESSIONS_REVOKED: 'admin.sessions_revoked',
   ADMIN_QUEUE_JOBS_RETRIED: 'admin.queue_jobs_retried',
@@ -89,6 +93,8 @@ export const AuditAction = {
   PASSWORD_SIGN_IN_PROVIDER_DISABLED: 'auth.password_sign_in_provider_disabled',
   EMAIL_CHANGE_REQUESTED: 'user.email_change_requested',
   EMAIL_CHANGE_CONFIRMED: 'user.email_change_confirmed',
+  /** #557 security review L3: a refused own-email change or resend (409 in use, 429 limited, 403 not allowed); never the address. */
+  EMAIL_CHANGE_REFUSED: 'user.email_change_refused',
   STAFF_CLOCKED_IN: 'attendance.clocked_in',
   STAFF_CLOCKED_OUT: 'attendance.clocked_out',
   ATTENDANCE_POST_SHIFT_COMPLETED: 'attendance.post_shift_completed',
@@ -236,10 +242,14 @@ export const AuditAction = {
   /** Server-path provisioning: the attempt rolled back and FAILED was recorded. `metadata.safeError` is a fixed label or SQLSTATE only. */
   MANAGER_WORKSPACE_PROVISIONING_FAILED: 'manager_workspace.provisioning_failed',
   REFRESH_TOKEN_REUSE_DETECTED: 'auth.refresh_reuse_detected',
+  /** Owner H69 (1b): a renew came from a different IP address or user agent than the session's sign-in. */
+  SESSION_RENEWED_FROM_NEW_CLIENT: 'auth.session_renewed_from_new_client',
   /** P0.2: an authenticated caller presented a refresh token belonging to a DIFFERENT user at logout. The call is rejected (never revokes), this event records the attempt. See refresh-token.service.ts's revokeByToken doc comment. */
   LOGOUT_TOKEN_OWNERSHIP_MISMATCH: 'auth.logout_token_ownership_mismatch',
   PLATFORM_ADMIN_GRANTED: 'platform_admin.granted',
   PLATFORM_ADMIN_REVOKED: 'platform_admin.revoked',
+  /** AS-12 (owner H86 / H100, SQL-REVIEW §121 TW-4 rev 3): a platform admin's Admin Inspect right turned on or off (before → after). */
+  PLATFORM_ADMIN_ACCESS_CHANGED: 'platform.admin.access_changed',
   PLATFORM_ADMIN_BOOTSTRAPPED: 'platform_admin.bootstrapped',
   /** P2.8 — reversible, platform-admin-controlled. `metadata.reason` carries the suspension reason text. */
   ORGANISATION_SUSPENDED: 'organisation.suspended',
