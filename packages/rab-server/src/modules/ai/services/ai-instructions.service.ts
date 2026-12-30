@@ -2,7 +2,6 @@ import { createHash } from 'node:crypto';
 
 import {
   AI_INSTRUCTIONS_LIMITS,
-  AI_INSTRUCTIONS_STEP_UP_ACTION,
   AiWorkspaceInstructionsDeleteRequest,
   AiWorkspaceInstructionsUpdateRequest,
   AiWorkspaceInstructionsView,
@@ -11,7 +10,6 @@ import { HttpException, Injectable } from '@nestjs/common';
 import { EntityManager } from 'typeorm';
 
 import { AuditAction, AuditService } from '../../../engine/core-modules/audit/audit.service';
-import { StepUpReauthService } from '../../../engine/core-modules/auth/services/step-up-reauth.service';
 import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.interface';
 import { TenantContextService } from '../../../engine/core-modules/tenant/tenant-context.service';
 import { AiInstructionsContentRefusedException, AiNotAvailableException, AiRecordNotFoundException } from '../exceptions/ai.exceptions';
@@ -46,7 +44,6 @@ interface InstructionRow {
 export class AiInstructionsService {
   constructor(
     private readonly authority: AiSettingsAuthority,
-    private readonly stepUp: StepUpReauthService,
     private readonly audit: AuditService,
     private readonly tenantContext: TenantContextService,
   ) {}
@@ -98,10 +95,12 @@ export class AiInstructionsService {
     });
   }
 
-  /** Authorisation first (a stranger learns nothing and is not asked to step up), then the step-up, then the reason. */
+  /**
+   * Authorisation first (a stranger learns nothing), then the reason. Owner H87: no step-up, like Twenty
+   * (`workspace.resolver.ts` `updateWorkspace` sets `aiAdditionalInstructions` behind its access policy only).
+   */
   private async authorizeWrite(ctx: AuthContext, reason: unknown): Promise<void> {
     await this.tenantContext.runInTenantContext(this.bound(ctx), (m) => this.authority.assertSettingsWriterTx(m, ctx));
-    await this.stepUp.assertRecentStepUp(ctx, AI_INSTRUCTIONS_STEP_UP_ACTION);
     if (typeof reason !== 'string' || reason.trim().length < AI_INSTRUCTIONS_LIMITS.reasonMinChars || reason.length > AI_INSTRUCTIONS_LIMITS.reasonMaxChars) {
       throw new AiSkillReasonRequiredException();
     }
