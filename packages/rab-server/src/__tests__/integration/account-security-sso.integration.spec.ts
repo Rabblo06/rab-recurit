@@ -9,6 +9,7 @@ import { createAdminDataSource } from './helpers/admin-datasource';
 import { codeAt, earlyInStep, secretFromOtpauth } from './helpers/mfa-test-kit';
 import { MockAccount, MockOidcProvider } from './helpers/mock-oidc-provider';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
+import type { StepUpReauthService } from '../../engine/core-modules/auth/services/step-up-reauth.service';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 
@@ -43,6 +44,7 @@ describeIfDb('account security step 1 — provider sign-in is verified; SSO re-a
   let appUrl: string;
   let redisGet: (key: string) => Promise<string | null>;
   let redisDel: (key: string) => Promise<unknown>;
+  let stepUp: StepUpReauthService;
 
   const http = () => request(app.getHttpServer());
   const cookieValue = (res: request.Response, name: string): string | undefined => {
@@ -147,6 +149,8 @@ describeIfDb('account security step 1 — provider sign-in is verified; SSO re-a
     factory = new TestIdentityFactory({ app, dataSource: moduleRef.get(DataSource), adminDataSource: owner, tenantContext: moduleRef.get(TenantContextService), passwordHashing: moduleRef.get(PasswordHashingService) });
     appUrl = moduleRef.get(EnvironmentService).get('APP_URL');
     const redis = moduleRef.get(AuthCacheRedisClientProvider);
+    const { StepUpReauthService: StepUpReauth } = await import('../../engine/core-modules/auth/services/step-up-reauth.service');
+    stepUp = moduleRef.get(StepUpReauth);
     redisGet = (key) => redis.client.get(key);
     redisDel = (key) => redis.client.del(key);
     const [{ present }] = await owner.query(`SELECT to_regclass('core.oauth_transaction_state') IS NOT NULL AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'core' AND table_name = 'oauth_transaction_state' AND column_name = 'reauth_session_hash') AS present`);
@@ -255,24 +259,22 @@ describeIfDb('account security step 1 — provider sign-in is verified; SSO re-a
     const secret = secretFromOtpauth(enrol.body.otpauthUri);
     await earlyInStep(6);
     expect((await withSession(http().post('/rest/v1/auth/mfa/enrolment/confirm'), session).send({ code: codeAt(secret, -1) })).status).toBe(200);
-    const roleBody = () => ({ name: `SSO ${randomUUID().slice(0, 6)}`, assignableToMembers: true, readAllObjects: false, objects: [] });
+    // Owner H87: roles (the probe this used) no longer ask for a step-up, so the session's grant is checked directly.
+    const gated = async () => stepUp.assertRecentStepUp({ organisationId: who.organisationId, workspaceId: who.workspaceId, userId: who.userId, sessionId: await sessionIdOf(session) });
 
     await expireGrant(session);
     // No re-auth yet: a code alone is no step-up.
     expect((await withSession(http().post('/rest/v1/auth/step-up'), session).send({ code: codeAt(secret, 0) })).status).toBe(403);
     const started = await startReauth('microsoft', session);
     await finishReauth(started, { ...account, extra: { ...account.extra, auth_time: nowSeconds() } }, session);
-    const refused = await withSession(http().post('/rest/v1/roles'), session).send(roleBody());
-    expect(refused.status).toBe(403);
-    expect(refused.body).toMatchObject({ code: 'STEP_UP_REQUIRED', mfa: true });
+    await expect(gated()).rejects.toMatchObject({ response: { code: 'STEP_UP_REQUIRED', mfa: true } });
     const before = (await grantOf(session))!;
     const stepped = await withSession(http().post('/rest/v1/auth/step-up'), session).send({ code: codeAt(secret, 0) });
     expect(stepped.status).toBe(200);
     expect(stepped.body.mfa).toBe(true);
     const after = (await grantOf(session))!;
     expect(after).toMatchObject({ mfa: true, via: 'sso_reauth', at: before.at }); // upgraded, never extended
-    expect((await withSession(http().post('/rest/v1/roles'), session).send(roleBody())).status).toBe(201);
-    void who;
+    await expect(gated()).resolves.toBeUndefined();
   });
 
   // ---------------------------------------------------------------- P6 denials

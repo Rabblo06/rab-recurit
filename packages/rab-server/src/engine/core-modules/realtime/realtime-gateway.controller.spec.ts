@@ -111,6 +111,22 @@ describe('RealtimeGatewayController.stream', () => {
     expect(() => controller.stream(requestFor())).not.toThrow();
   });
 
+  it('PR 7 (#509 review L4): a platform admin’s stream ends at the next heartbeat after the identity assertion’s exp, even when the access token lives longer', async () => {
+    jest.useFakeTimers({ now: 0 });
+    const accessTokens = { verify: jest.fn(() => ({ exp: 3_600 })) }; // the access token is valid for an hour
+    const { controller } = controllerWith({ ...ENABLED, REALTIME_HEARTBEAT_INTERVAL_MS: 1_000 }, new RealtimeConnectionRegistryService(), accessTokens);
+    const base = requestFor('u-admin');
+    const admin = { ...base, headers: { authorization: 'Bearer test-token' }, authContext: { ...base.authContext, adminIdentityAssertion: 'verified', adminIdentityAssertionExpiresAtMs: 2_500 } };
+    let completedAt: number | undefined;
+    const sub = controller.stream(admin as any).subscribe({ complete: () => (completedAt = Date.now()) });
+    await flush();
+    await jest.advanceTimersByTimeAsync(2_000); // heartbeats at 1 s and 2 s: the assertion is still valid
+    expect(completedAt).toBeUndefined();
+    await jest.advanceTimersByTimeAsync(1_000); // the heartbeat at 3 s sees the assertion has expired
+    expect(completedAt).toBe(3_000);
+    sub.unsubscribe();
+  });
+
   describe('C1b — per-user cap is a 429 + Retry-After BEFORE the stream opens', () => {
     it('refuses the (cap+1)th connection synchronously with 429 and Retry-After — not a 200 stream that completes at once', () => {
       const { controller, registry } = controllerWith(ENABLED);
