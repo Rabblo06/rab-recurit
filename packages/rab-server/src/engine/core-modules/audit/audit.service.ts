@@ -75,6 +75,8 @@ export const AuditAction = {
   ADMIN_INSPECT_STARTED: 'admin.inspect_started',
   ADMIN_INSPECT_ENDED: 'admin.inspect_ended',
   ADMIN_INSPECT_MUTATION_REFUSED: 'admin.inspect_mutation_refused',
+  /** PR 7 (#509 review L5): the platform-admin identity proxy refused a request. `metadata.reason` only (a refusal code); never a token, email or header value. At most one row per admin and reason per minute per API process. */
+  ADMIN_IDENTITY_ASSERTION_REFUSED: 'admin.identity_assertion_refused',
   /** Platform Admin Panel operations (`platform-admin/admin-panel-audit-actions.ts`); values are filtered on by `core.admin_list_audit_events`. */
   ADMIN_SESSIONS_REVOKED: 'admin.sessions_revoked',
   ADMIN_QUEUE_JOBS_RETRIED: 'admin.queue_jobs_retried',
@@ -236,6 +238,8 @@ export const AuditAction = {
   /** Server-path provisioning: the attempt rolled back and FAILED was recorded. `metadata.safeError` is a fixed label or SQLSTATE only. */
   MANAGER_WORKSPACE_PROVISIONING_FAILED: 'manager_workspace.provisioning_failed',
   REFRESH_TOKEN_REUSE_DETECTED: 'auth.refresh_reuse_detected',
+  /** Owner H69 (1b): a renew came from a different IP address or user agent than the session's sign-in. */
+  SESSION_RENEWED_FROM_NEW_CLIENT: 'auth.session_renewed_from_new_client',
   /** P0.2: an authenticated caller presented a refresh token belonging to a DIFFERENT user at logout. The call is rejected (never revokes), this event records the attempt. See refresh-token.service.ts's revokeByToken doc comment. */
   LOGOUT_TOKEN_OWNERSHIP_MISMATCH: 'auth.logout_token_ownership_mismatch',
   PLATFORM_ADMIN_GRANTED: 'platform_admin.granted',
