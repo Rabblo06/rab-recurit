@@ -297,31 +297,42 @@ const FORBIDDEN_PATTERNS = Object.freeze([
   [/^CREWFLOW_MIGRATION_TEST_/, 'a migration test seam (test harnesses only; never in a compose or env file)'],
   [/^(CREWFLOW_OPS_|PG_OPS_)/, 'a retired separated-mode operations variable (rab-ops was removed; never valid)'],
   [/^CREWFLOW_.*BOOTSTRAP_PASSWORD$/, 'a role password (role passwords never belong in app config)'],
-  // First platform administrator at boot (2026-11-19): the five RAB_API_BOOTSTRAP_ADMIN_KEYS are allowed on rab-api only
-  // (bootstrapAdminPlacementProblem); a bootstrap password, or any other BOOTSTRAP_ADMIN_* name, is refused everywhere.
-  [/^BOOTSTRAP_ADMIN_PASSWORD$/, 'a bootstrap password (the first platform administrator is created without one and activates through an emailed, expiring link; nothing reads it)'],
-  [/^BOOTSTRAP_ADMIN_(?!(EMAIL|FIRST_NAME|LAST_NAME|ORG_SLUG|ORG_NAME)$)/, `an unknown bootstrap-admin input (rab-api reads only BOOTSTRAP_ADMIN_EMAIL, _FIRST_NAME, _LAST_NAME, _ORG_SLUG and _ORG_NAME)`],
+  // First platform administrator (owner decision H66/H90 (a)): the first sign-up on an empty install becomes the platform
+  // admin, so nothing reads a BOOTSTRAP_ADMIN_* variable any more. The five RETIRED_BOOTSTRAP_ADMIN_KEYS are tolerated in an
+  // operator's env file with a warning (owner H43: a retired key warns, never refuses) and refused in a committed compose
+  // file (bootstrapAdminPlacementProblem); a bootstrap password, or any other BOOTSTRAP_ADMIN_* name, is refused everywhere.
+  [/^BOOTSTRAP_ADMIN_PASSWORD$/, 'a bootstrap password (the first platform administrator is the first sign-up and sets their own password; nothing reads it)'],
+  [/^BOOTSTRAP_ADMIN_(?!(EMAIL|FIRST_NAME|LAST_NAME|ORG_SLUG|ORG_NAME)$)/, `an unknown bootstrap-admin input (nothing reads any BOOTSTRAP_ADMIN_* variable: the first platform admin is the first sign-up at /first-run, or the one-off bootstrap-admin --email command)`],
   [/^AUTH_.*_ISSUER_URL$/, 'a test-only issuer override'],
 ]);
 /**
- * First platform administrator at boot (owner request 2026-11-19): rab-api creates the first platform admin at start from
- * these (PlatformAdminBootstrapOnBoot, the bootstrap-admin command's own code path). They belong to rab-api ONLY: never on
- * another service, and never in database.env / runtime.env (both reach rab-worker too). compose.env, the interpolation
- * file, may carry them for rab-api's committed `${BOOTSTRAP_ADMIN_*:-}` expressions; a platform (OpenShip) sets them as
- * rab-api variables. No password variable exists (FORBIDDEN_PATTERNS refuses BOOTSTRAP_ADMIN_PASSWORD).
+ * RETIRED (owner decision H66/H90 (a), 2026-12-26): the five former boot-time bootstrap inputs. The API no longer creates a
+ * platform admin at start; the first sign-up on an empty install becomes the platform admin (/first-run), and the operator
+ * alternative is the one-off `bootstrap-admin --email ...` command, which takes flags, not variables. Nothing reads these.
+ * Owner H43: a retired key warns, never refuses, so an operator's env file that still carries one is accepted with a warning
+ * (retiredBootstrapAdminWarning); the committed compose files must not pass any of them to a service (refused).
  */
-const RAB_API_BOOTSTRAP_ADMIN_KEYS = Object.freeze([
+const RETIRED_BOOTSTRAP_ADMIN_KEYS = Object.freeze([
   'BOOTSTRAP_ADMIN_EMAIL', 'BOOTSTRAP_ADMIN_FIRST_NAME', 'BOOTSTRAP_ADMIN_LAST_NAME', 'BOOTSTRAP_ADMIN_ORG_SLUG', 'BOOTSTRAP_ADMIN_ORG_NAME',
 ]);
+const RETIRED_BOOTSTRAP_ADMIN_REASON =
+  'retired: nothing reads it; the first platform admin is the first sign-up at /first-run, or the one-off bootstrap-admin --email command';
 /**
- * Where a RAB_API_BOOTSTRAP_ADMIN_KEYS name may appear: a compose service (`service`: its name) or an env file (`envKind`).
- * Returns the problem text, or null when the placement is allowed (rab-api; compose.env) or the key is not one of them.
+ * Where a RETIRED_BOOTSTRAP_ADMIN_KEYS name may appear: never on a compose service (`service`: its name; the committed files
+ * pass none of them); in an env file (`envKind`) it is tolerated (null) and reported by retiredBootstrapAdminWarning instead.
+ * Returns the problem text, or null when the key is not one of them or the placement is tolerated.
  */
-function bootstrapAdminPlacementProblem(key, { service, envKind } = {}) {
-  if (!RAB_API_BOOTSTRAP_ADMIN_KEYS.includes(key)) return null;
-  if (service !== undefined) return service === 'rab-api' ? null : `rab-api only (the first-platform-admin bootstrap runs in the API; ${service} never reads it)`;
-  if (envKind === 'compose') return null;
-  return 'rab-api only: set it in compose.env (interpolated into rab-api\'s committed expression) or as the platform\'s rab-api variable; database.env and runtime.env also reach rab-worker';
+function bootstrapAdminPlacementProblem(key, { service } = {}) {
+  if (!RETIRED_BOOTSTRAP_ADMIN_KEYS.includes(key)) return null;
+  if (service !== undefined) return RETIRED_BOOTSTRAP_ADMIN_REASON;
+  return null;
+}
+
+/** Owner H43: ONE warning line naming the retired BOOTSTRAP_ADMIN_* keys an env file still carries (names only), or null. */
+function retiredBootstrapAdminWarning(text) {
+  const names = [...new Set(parseEnvText(text).map((e) => e.key).filter((k) => RETIRED_BOOTSTRAP_ADMIN_KEYS.includes(k)))].sort();
+  if (names.length === 0) return null;
+  return `${names.join(', ')}: ${RETIRED_BOOTSTRAP_ADMIN_REASON}. Remove when convenient (value not shown).`;
 }
 const URL_KEY = 'PG_DATABASE_URL';
 /** Keys the compose files commit; an env file must not re-enter them. */
@@ -549,30 +560,13 @@ const AI_ENABLED_EXPR = '${AI_ENABLED:-false}';
 /** The value AI_ENABLED renders when compose.env does not set it: off. */
 const AI_ENABLED_DEFAULT = 'false';
 /**
- * Owner decision 2 (2026-11-21): platform administrators MUST use MFA in production. In compose text the switch is only
- * ever committed as PLATFORM_ADMIN_MFA_EXPR (default on; docker-compose.production.yml must carry it) or a literal true;
- * `false`, another default, `:?` or a bare `${...}` are refused. In an env file it may only be exactly `true` (an empty
- * value would fall back to the code default, false). The other AUTH_MFA_ENFORCE_* switches are the owner's staged rollout
- * and are not pinned here.
+ * Owner rules R.1 (2026-12-26) retired owner decision 2 (2026-11-21, "platform administrators MUST use MFA in
+ * production"): two-factor is optional for everyone, platform admins included, and the server no longer reads
+ * AUTH_MFA_ENFORCE_* or AUTH_MFA_PLATFORM_ADMIN_OVERRIDE_UNSAFE. This gate therefore no longer pins them (PR 7b, H102).
  */
-const PLATFORM_ADMIN_MFA_KEY = 'AUTH_MFA_ENFORCE_PLATFORM_ADMIN';
-const PLATFORM_ADMIN_MFA_EXPR = '${AUTH_MFA_ENFORCE_PLATFORM_ADMIN:-true}';
-const PLATFORM_ADMIN_MFA_TEXT_VALUES = Object.freeze([PLATFORM_ADMIN_MFA_EXPR, 'true', '"true"', "'true'"]);
-const PLATFORM_ADMIN_MFA_MESSAGE = 'owner decision 2 (2026-11-21): platform administrators must use MFA in production; it can never be committed or set to false';
 /**
- * The break-glass override (review of #327): rab-api and rab-worker refuse to boot in production with platform-admin MFA
- * off unless runtime.env carries this variable with a reason of at least PLATFORM_ADMIN_MFA_OVERRIDE_MIN_REASON characters;
- * the API then logs and audits it at every start. The same rule here: runtime.env must set the switch to exactly true, or
- * carry the override with a reason (names only, never the reason or the value).
- */
-const PLATFORM_ADMIN_MFA_OVERRIDE_KEY = 'AUTH_MFA_PLATFORM_ADMIN_OVERRIDE_UNSAFE';
-const PLATFORM_ADMIN_MFA_OVERRIDE_MIN_REASON = 20;
-/** True when the parsed env file carries the override with a long-enough reason. Pure. */
-function platformAdminMfaOverrideReasonOk(entries) {
-  return entries.some((e) => e.key === PLATFORM_ADMIN_MFA_OVERRIDE_KEY && String(e.value ?? '').trim().length >= PLATFORM_ADMIN_MFA_OVERRIDE_MIN_REASON);
-}
-/**
- * BC-07: the external security audit sink, required in production by security-audit-sink.ts (securityAuditSinkConfig).
+ * BC-07: the external security audit sink, required in production by security-audit-sink.ts (securityAuditSinkConfig; an
+ * unset value takes the stdout default there, owner A12, but this gate still requires the line).
  * The values are the code's own: CREWFLOW_AUDIT_SINK none | stdout | file, of which production accepts only stdout;
  * CREWFLOW_AUDIT_SINK_FAILURE refuse | log, of which production accepts only refuse (unset = refuse);
  * CREWFLOW_AUDIT_SINK_FILE only with file (development). compose-owner-login.test.cjs re-reads the TypeScript source and
@@ -1525,8 +1519,7 @@ function lintEnvText(kind, text, { template = false } = {}) {
     seen.add(key);
     const why = kind === 'compose' && (key === DB_PASSWORD_KEY || key === APP_PASSWORD_KEY) ? null : forbiddenReason(key);
     if (why) problems.push(`${key}: ${why}`);
-    const bootstrapPlacement = bootstrapAdminPlacementProblem(key, { envKind: kind });
-    if (bootstrapPlacement) problems.push(`${key}: ${bootstrapPlacement}`);
+    // Owner H43: a retired BOOTSTRAP_ADMIN_* input is tolerated in an env file (the CLI prints one WARNING line naming it).
     if (kind !== 'compose' && key === HARDEN_TIMEOUT_KEY) problems.push(`${key}: set it in compose.env (the interpolation file): db-harden's committed ${HARDEN_TIMEOUT_EXPR} would silently override a value here`);
     if (kind !== 'compose' && key === ROTATE_KEY) problems.push(`${key}: set it in compose.env (the interpolation file), for one deploy: it belongs to db-setup only`);
     if (kind === 'compose' && key === ROTATE_KEY && !ROTATE_VALUES.includes(value)) problems.push(`${key}: must be exactly 1 (for one deploy) or empty (value not shown)`);
@@ -1537,7 +1530,7 @@ function lintEnvText(kind, text, { template = false } = {}) {
     if (kind !== 'compose' && key === WAIT_SECONDS_KEY) problems.push(`${key}: set it in compose.env (the interpolation file): db-setup's committed \${${WAIT_SECONDS_KEY}:-170} would silently override a value here`);
     if (kind === 'compose' && key === WAIT_SECONDS_KEY && waitSecondsProblem(value)) problems.push(waitSecondsProblem(value));
     if (kind !== 'compose' && key === URL_KEY) problems.push(`${key}: set it in compose.env (the interpolation file): db-setup, rab-api and rab-worker receive it from the committed \${PG_DATABASE_URL:-...} expression, which would override a value here`);
-    if (kind === 'database' && !why && key !== URL_KEY && !DATABASE_ALLOWED.includes(key)) problems.push(`${key}: does not belong in the shared database file (only ${DATABASE_ALLOWED.join(', ')})`);
+    if (kind === 'database' && !why && key !== URL_KEY && !DATABASE_ALLOWED.includes(key) && !RETIRED_BOOTSTRAP_ADMIN_KEYS.includes(key)) problems.push(`${key}: does not belong in the shared database file (only ${DATABASE_ALLOWED.join(', ')})`);
     if (kind === 'runtime' && DATABASE_ENV_ONLY.includes(key)) problems.push(`${key}: belongs in database.env only (so rab-api and rab-worker see the same value)`);
     // Review J2-1 (fail closed): a feature switch is exactly true or false once read the way Compose reads it.
     if (Object.hasOwn(FEATURE_SWEEPS, key) && !SWITCH_VALUES.includes(value)) problems.push(`${key}: must be exactly true or false (quotes and an inline # comment are read as Compose reads them)`);
@@ -1561,25 +1554,16 @@ function lintEnvText(kind, text, { template = false } = {}) {
     if (key === APPROVAL_MODE_KEY && kind === 'compose' && !APPROVAL_MODES.includes(value)) problems.push(`${key}: must be exactly none or token`);
     // Owner decision 2026-11-20: the AI switch is compose.env's (exactly true or false: the STRICT_SWITCHES check above).
     if (key === AI_ENABLED_KEY && kind !== 'compose') problems.push(`${key}: set it in compose.env (the interpolation file): the committed ${AI_ENABLED_EXPR} on rab-api and rab-worker would silently override a value here`);
-    // Owner decision 2: an env file may only turn platform-admin MFA ON (empty would mean the code default, false), unless
-    // runtime.env carries the audited break-glass override with a reason.
-    if (key === PLATFORM_ADMIN_MFA_KEY && value !== 'true' && !(kind === 'runtime' && platformAdminMfaOverrideReasonOk(entries))) {
-      problems.push(`${key}: must be exactly true (${PLATFORM_ADMIN_MFA_MESSAGE}; value not shown)`);
-    }
-    if (key === PLATFORM_ADMIN_MFA_OVERRIDE_KEY && kind !== 'runtime') problems.push(`${key}: belongs in runtime.env only (rab-api and rab-worker read it at boot)`);
-    if (key === PLATFORM_ADMIN_MFA_OVERRIDE_KEY && kind === 'runtime' && value.trim().length < PLATFORM_ADMIN_MFA_OVERRIDE_MIN_REASON) {
-      problems.push(`${key}: must be a reason of at least ${PLATFORM_ADMIN_MFA_OVERRIDE_MIN_REASON} characters (break-glass only; logged and audited at every start; value not shown)`);
-    }
     if (kind === 'compose') {
       // DB-SETUP (T-1 / T-2): the two database values are the only secrets compose.env holds; everything else stays
       // CREWFLOW_* and secret-free.
       const dbKey = COMPOSE_DATABASE_KEYS.includes(key);
-      // First platform administrator at boot: rab-api's BOOTSTRAP_ADMIN_* inputs are interpolation values too (no secret).
-      const bootstrapKey = RAB_API_BOOTSTRAP_ADMIN_KEYS.includes(key);
+      // Owner H43: a retired BOOTSTRAP_ADMIN_* input left in compose.env is tolerated (warned by the CLI), not refused.
+      const bootstrapKey = RETIRED_BOOTSTRAP_ADMIN_KEYS.includes(key);
       // The platform AI switch (owner decision 2026-11-20): an interpolation value of rab-api's and rab-worker's committed
       // ${AI_ENABLED:-false} (no secret).
       const aiKey = key === AI_ENABLED_KEY;
-      if (!key.startsWith('CREWFLOW_') && !dbKey && !bootstrapKey && !aiKey) problems.push(`${key}: compose.env holds only CREWFLOW_* interpolation values (and ${COMPOSE_DATABASE_KEYS.join(', ')}, rab-api's ${RAB_API_BOOTSTRAP_ADMIN_KEYS.join(', ')}, and ${AI_ENABLED_KEY})`);
+      if (!key.startsWith('CREWFLOW_') && !dbKey && !bootstrapKey && !aiKey) problems.push(`${key}: compose.env holds only CREWFLOW_* interpolation values (and ${COMPOSE_DATABASE_KEYS.join(', ')}, and ${AI_ENABLED_KEY})`);
       // CREWFLOW_SECRETS_DIR names a directory, not a secret.
       // CREWFLOW_ROTATE_APP_PASSWORD is a switch (1 or empty, checked above), not a password.
       if (key !== 'CREWFLOW_SECRETS_DIR' && key !== ROTATE_KEY && !dbKey && /PASSWORD|SECRET|TOKEN|APPROVED|_URL$|_KEY$/.test(key)) problems.push(`${key}: a secret-like name in the interpolation file`);
@@ -1619,13 +1603,8 @@ function lintEnvText(kind, text, { template = false } = {}) {
     const problem = pgCaPemProblem(caInline.value, 'PG_SSL_CA_CERT');
     if (problem) problems.push(`${problem} (in an env file: the PEM text on one line with \\n escapes; value not shown)`);
   }
-  // Owner decision 2 + review of #327 (fail closed): the image deployment has no compose default for the switch, so a
-  // runtime.env without it would boot with the code default (false), which rab-api / rab-worker refuse in production.
-  if (kind === 'runtime' && !entries.some((e) => e.key === PLATFORM_ADMIN_MFA_KEY) && !platformAdminMfaOverrideReasonOk(entries)) {
-    problems.push(`${PLATFORM_ADMIN_MFA_KEY}: missing (set ${PLATFORM_ADMIN_MFA_KEY}=true; ${PLATFORM_ADMIN_MFA_MESSAGE})`);
-  }
   if (kind === 'runtime' && !entries.some((e) => e.key === AUDIT_SINK_KEY)) {
-    problems.push(`${AUDIT_SINK_KEY}: missing (BC-07: production refuses to start without an external audit sink; set stdout with an off-host append-only log shipper)`);
+    problems.push(`${AUDIT_SINK_KEY}: missing (BC-07: set it explicitly, stdout with an off-host append-only log shipper; unset falls back to stdout with a warning, none and file refuse to start)`);
   }
   // The three modes and every URL rule, compose.env (owner decisions 2026-11-17 and 2026-11-18; dbSettingsProblems, the SAME
   // rule as the --environment preflight). PG_ADMIN_URL is your database's ADMIN URL (T-1 accepts a provider admin login;
@@ -1677,10 +1656,9 @@ function databaseExpressionProblems(rel, text) {
 }
 
 /**
- * First platform administrator at start (security review of #264, I1), on the raw text of a deploy compose file: a
- * BOOTSTRAP_ADMIN_* key may appear only under the rab-api service, only as one of RAB_API_BOOTSTRAP_ADMIN_KEYS, and only as
- * the plain pass-through `KEY: ${KEY:-}` (no committed value: the email is the operator's, set once and removed). Comments
- * are ignored. Absent keys are fine (a platform may also set them as rab-api variables).
+ * First platform administrator (security review of #264, I1; retired by owner decision H66/H90 (a)), on the raw text of a
+ * deploy compose file: NO uncommented BOOTSTRAP_ADMIN_* key on any service (the first platform admin is the first sign-up;
+ * nothing reads these variables). Comments are ignored.
  */
 function bootstrapAdminComposeTextProblems(rel, text) {
   const problems = [];
@@ -1702,17 +1680,7 @@ function bootstrapAdminComposeTextProblems(rel, text) {
     if (!m) continue;
     const key = m[1];
     const where = service ? `service ${service}` : 'outside any service';
-    if (!RAB_API_BOOTSTRAP_ADMIN_KEYS.includes(key)) {
-      problems.push(`${rel}: ${where} sets ${key} (${forbiddenReason(key) ?? 'not a bootstrap input'})`);
-      continue;
-    }
-    if (service !== 'rab-api') {
-      problems.push(`${rel}: ${where} sets ${key} (rab-api only)`);
-      continue;
-    }
-    const value = m[2].replace(/^(['"])(.*)\1$/, '$2');
-    const passThrough = '${' + key + ':-}';
-    if (value !== passThrough) problems.push(`${rel}: rab-api must pass ${key} through as ${key}: ${passThrough} (no committed value)`);
+    problems.push(`${rel}: ${where} sets ${key} (${forbiddenReason(key) ?? RETIRED_BOOTSTRAP_ADMIN_REASON})`);
   }
   return problems;
 }
@@ -1733,27 +1701,6 @@ function aiEnabledExpressionProblems(rel, text, { required = false } = {}) {
     if (m[1] || m[2] || !/^\s*AI_ENABLED:/.test(line) || m[3] !== AI_ENABLED_EXPR) problems.push(`${rel}: ${AI_ENABLED_KEY} must be committed as exactly ${AI_ENABLED_KEY}: ${AI_ENABLED_EXPR} (owner decision 2026-11-20: operator-set in compose.env, default off; never a literal)`);
   }
   if (required && found === 0) problems.push(`${rel}: ${AI_ENABLED_KEY} is missing (commit ${AI_ENABLED_KEY}: ${AI_ENABLED_EXPR}, so it renders false unless the operator sets it)`);
-  return problems;
-}
-
-/**
- * Owner decision 2 (2026-11-21), platform-admin MFA in raw compose text: every uncommented AUTH_MFA_ENFORCE_PLATFORM_ADMIN
- * line is PLATFORM_ADMIN_MFA_EXPR or a literal true (a list form, false, another default, `:?` or a bare `${...}` are
- * refused). `required`: the file must carry it as exactly PLATFORM_ADMIN_MFA_EXPR (docker-compose.production.yml).
- */
-function platformAdminMfaProblems(rel, text, { required = false } = {}) {
-  const problems = [];
-  let exact = 0;
-  for (const line of String(text).split(/\r?\n/)) {
-    if (/^\s*#/.test(line)) continue;
-    const m = /^\s*(-\s*)?(["']?)AUTH_MFA_ENFORCE_PLATFORM_ADMIN\2\s*[:=]\s*(.*?)\s*$/.exec(line);
-    if (!m) continue;
-    if (m[3] === PLATFORM_ADMIN_MFA_EXPR) exact += 1;
-    if (m[1] || m[2] || !/^\s*AUTH_MFA_ENFORCE_PLATFORM_ADMIN:/.test(line) || !PLATFORM_ADMIN_MFA_TEXT_VALUES.includes(m[3])) {
-      problems.push(`${rel}: ${PLATFORM_ADMIN_MFA_KEY} must be committed as exactly ${PLATFORM_ADMIN_MFA_KEY}: ${PLATFORM_ADMIN_MFA_EXPR} (or a literal true) (${PLATFORM_ADMIN_MFA_MESSAGE})`);
-    }
-  }
-  if (required && exact === 0) problems.push(`${rel}: ${PLATFORM_ADMIN_MFA_KEY} is missing (commit ${PLATFORM_ADMIN_MFA_KEY}: ${PLATFORM_ADMIN_MFA_EXPR}; ${PLATFORM_ADMIN_MFA_MESSAGE})`);
   return problems;
 }
 
@@ -1794,7 +1741,6 @@ function lintComposeText(rel, text) {
     if (m[1] !== APPROVAL_MODE_EXPR) problems.push(`${rel}: ${APPROVAL_MODE_KEY} must be exactly ${APPROVAL_MODE_EXPR} (an opt-in of compose.env)`);
   }
   problems.push(...aiEnabledExpressionProblems(rel, text));
-  problems.push(...platformAdminMfaProblems(rel, text));
   if (/^\s*privileged\s*:\s*true/m.test(text)) problems.push(`${rel}: privileged: true`);
   return problems;
 }
@@ -1896,14 +1842,13 @@ function staticProblems() {
   if (fs.existsSync(PRODUCTION_FILE)) problems.push(...databaseExpressionProblems('docker-compose.production.yml', fs.readFileSync(PRODUCTION_FILE, 'utf8')));
   if (fs.existsSync(PRODUCTION_FILE)) problems.push(...bootstrapAdminComposeTextProblems('docker-compose.production.yml', fs.readFileSync(PRODUCTION_FILE, 'utf8')));
   if (fs.existsSync(PRODUCTION_FILE)) problems.push(...aiEnabledExpressionProblems('docker-compose.production.yml', fs.readFileSync(PRODUCTION_FILE, 'utf8'), { required: true }));
-  if (fs.existsSync(PRODUCTION_FILE)) problems.push(...platformAdminMfaProblems('docker-compose.production.yml', fs.readFileSync(PRODUCTION_FILE, 'utf8'), { required: true }));
   // The standalone external-db file (3.3) is a production file: the same production-only text rules, required.
   if (!fs.existsSync(EXTERNAL_DB_PATH)) problems.push('docker-compose.external-db.yml: missing (owner decision 3.3)');
   else {
     const ext = fs.readFileSync(EXTERNAL_DB_PATH, 'utf8');
     const rel = path.relative(DOCKER_DIR, EXTERNAL_DB_PATH).split(path.sep).join('/');
     problems.push(...databaseExpressionProblems(rel, ext), ...bootstrapAdminComposeTextProblems(rel, ext));
-    problems.push(...aiEnabledExpressionProblems(rel, ext, { required: true }), ...platformAdminMfaProblems(rel, ext, { required: true }));
+    problems.push(...aiEnabledExpressionProblems(rel, ext, { required: true }));
   }
   // Compose split 3.1: `include:` names only the local docker-compose.bundled-db.yml, only from image.yml and production.yml
   // (every compose file of the repository is read); 3.3 / 3.4: the external-db file is production's minus the bundled db.
@@ -1946,6 +1891,8 @@ function main(argv) {
       }
     }
     for (const msg of problems) console.log(`[owner-login] FAIL ${kind} env file: ${msg}`);
+    const retiredWarning = retiredBootstrapAdminWarning(text);
+    if (retiredWarning) console.log(`[owner-login] WARNING ${kind} env file: ${retiredWarning}`);
     console.log(`[owner-login] ${problems.length === 0 ? 'PASS' : 'FAIL'} ${kind} env file (${parseEnvText(text).length} entries; names only, no value printed)`);
     return problems.length === 0 ? 0 : 1;
   }
@@ -1982,10 +1929,9 @@ module.exports = {
   adminUrlPlacementProblems, composeFilesInRepo, ADMIN_URL_SCAN_ROOTS,
   ROTATE_KEY, ROTATE_EXPR, ROTATE_VALUES,
   AI_ENABLED_KEY, AI_ENABLED_EXPR, AI_ENABLED_DEFAULT, aiEnabledExpressionProblems, aiDefaultOffProblems,
-  PLATFORM_ADMIN_MFA_KEY, PLATFORM_ADMIN_MFA_EXPR, PLATFORM_ADMIN_MFA_OVERRIDE_KEY, PLATFORM_ADMIN_MFA_OVERRIDE_MIN_REASON, platformAdminMfaProblems,
   DB_HARDEN_SERVICE, ADMIN_SERVICES, HARDEN_TIMEOUT_KEY, HARDEN_TIMEOUT_EXPR, HARDEN_ENTRYPOINT, dbHardenProblems, hardenTimeoutOk,
   FILES, TEMPLATES, COMBOS, STATIC_COMBO, DB_SERVICE, DB_SETUP_SERVICE, DB_TARGET_VOLUME, DB_TARGET_DIR, SENTINEL_ADMIN_PW, SENTINEL_ADMIN_URL, dbSetupProblems, appCredentialProblems, credentialMountProblems, topLevelVolumeProblems, bundledDbEnvironmentProblems, DB_INITDB_ARGS, DB_ENV_KEYS, DB_PASSWORD_KEY, BUNDLED_DB_KEY, bundledDbProblems, SENTINEL_DB_PW, BUNDLED_URL, NOT_THE_APP_LOGIN, NOTIFICATION_DELIVERY, PHASE_D_SWITCHES, PHASE_D_UNCHANGED, STATEMENT_DISPATCH, FEATURE_SWEEPS, SWITCH_VALUES, STRICT_SWITCHES, X31_SWITCHES, scanStrictSwitches, ENVIRONMENT_VARIABLES_TS, strictSwitchProblems, featureSweepProblems, composeEnvValue, AUDIT_SINK_MODES, AUDIT_SINK_PRODUCTION_MODES, AUDIT_SINK_FAILURES,
   AUDIT_SINK_PRODUCTION_FAILURES, SENTINEL_URL, SENTINEL_OWNER_PW, SENTINEL_APP_SECRET,
-  SENTINEL_REDIS_PW, SENTINEL_LEGACY_PW, forbiddenReason, RAB_API_BOOTSTRAP_ADMIN_KEYS, bootstrapAdminPlacementProblem, bootstrapAdminComposeTextProblems, durationSeconds, checkModel, checkStaticModel, parseEnvText,
+  SENTINEL_REDIS_PW, SENTINEL_LEGACY_PW, forbiddenReason, RETIRED_BOOTSTRAP_ADMIN_KEYS, RETIRED_BOOTSTRAP_ADMIN_REASON, retiredBootstrapAdminWarning, bootstrapAdminPlacementProblem, bootstrapAdminComposeTextProblems, durationSeconds, checkModel, checkStaticModel, parseEnvText,
   lintEnvText, lintComposeText, databaseExpressionProblems, PRODUCTION_FILE, renderModels, staticProblems, main,
 };

@@ -6,8 +6,9 @@ import { motion, useReducedMotion } from 'framer-motion';
 import { api } from '../shared/api';
 import { capabilitiesQuery } from '../shared/queries/navQueries';
 import { PageSlotsProvider } from '../shared/page-slots';
+import { PreloadIntentProvider } from '../shared/lib/query/preload-intent';
 import { DashboardPageSkeleton, DelayedFallback, PageSkeleton } from '../shared/components/RouteFallback';
-import { preloadMainPages, preloadNavTarget, whenIdle } from './consolePages';
+import { preloadIntentFor, preloadMainPages, preloadNavTarget, whenIdle } from './consolePages';
 import { spring, usePrefersReducedMotion } from '../shared/motion';
 import NavigationIndicator, { NavigationIndicatorScope } from '../shared/components/NavigationIndicator';
 import WelcomeOverlay from '../features/onboarding/WelcomeOverlay';
@@ -317,12 +318,15 @@ function LayoutContent() {
   const [titleSlot, setTitleSlot] = useState<HTMLElement | null>(null);
   const [actionsSlot, setActionsSlot] = useState<HTMLElement | null>(null);
   const [breadcrumbSuffixSlot, setBreadcrumbSuffixSlot] = useState<HTMLElement | null>(null);
+  // §2: what a feature's own link does on hover/focus (features never import the shell, so it is handed down).
+  const preloadIntent = useMemo(() => preloadIntentFor(queryClient), [queryClient]);
   const pageSlots = useMemo(
     () => ({ tabs: tabsSlot, title: titleSlot, actions: actionsSlot, breadcrumbSuffix: breadcrumbSuffixSlot }),
     [tabsSlot, titleSlot, actionsSlot, breadcrumbSuffixSlot],
   );
 
   return (
+    <PreloadIntentProvider value={preloadIntent}>
     <PageSlotsProvider value={pageSlots}>
     <div className={`app-layout mode-${mode}${collapsed && !mobile ? ' sidebar-collapsed' : ''}${mobileNav ? ' mobile-nav-open' : ''}`}>
       {welcomeRole && !welcomeDismissed && (
@@ -460,5 +464,6 @@ function LayoutContent() {
       <OrganisationDetailHost/>
     </div>
     </PageSlotsProvider>
+    </PreloadIntentProvider>
   );
 }

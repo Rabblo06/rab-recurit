@@ -17,6 +17,7 @@ import { PasswordHashingService } from '../../engine/core-modules/auth/services/
 import { Organisation, Role } from '../../modules/identity/entities';
 import { RoleService } from '../../modules/identity/services/role.service';
 import { createAdminDataSource } from './helpers/admin-datasource';
+import { FreshTotpCodes } from './helpers/fresh-totp';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { generateFixturePassword } from './helpers/fixture-password';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
@@ -196,7 +197,7 @@ describeIfDb('P1D security versions (integration)', () => {
       const ctx = { organisationId: organisation.id, workspaceId: null, userId: userA!.userId, role: '' };
       // System roles are read-only through RoleService since 2026-10-14 (organisation-wide effect); this exercises the same
       // primitive RoleService.setPermissions uses for every role change it still makes (custom workspace roles).
-      await tenantContext.runInTenantContext(ctx, (m) => securityVersion.bumpRole(m, roleId));
+      await tenantContext.runInTenantContext(ctx, (m) => securityVersion.bumpRole(m, roleId, organisation.id));
 
       const after = await Promise.all([readVectorFor(userA!), readVectorFor(userB!)]);
       expect(after[0].rolePermissionVersion).toBeGreaterThan(before[0].rolePermissionVersion);
@@ -252,7 +253,7 @@ describeIfDb('P1D security versions (integration)', () => {
 
       // Edit the LOWER-versioned (primary) role's own permissions — the exact real write path.
       const ctx = { organisationId: organisation.id, workspaceId: null, userId: user.userId, role: '' };
-      await tenantContext.runInTenantContext(ctx, (m) => securityVersion.bumpRole(m, primaryRoleId));
+      await tenantContext.runInTenantContext(ctx, (m) => securityVersion.bumpRole(m, primaryRoleId, organisation.id));
 
       const after = await readVectorFor(user);
       expect(after.rolePermissionVersion).toBeGreaterThan(before.rolePermissionVersion);
@@ -281,17 +282,18 @@ describeIfDb('P1D security versions (integration)', () => {
     it('grant then revoke each bump the TARGET\'s platformAdminVersion, and a never-granted user reads 0', async () => {
       const { managers } = await factory.createOrganisationWithManagers(2, { permissions: 'production', firstIsPlatformAdmin: true });
       const [admin, target] = managers;
-      // Admin panel follow-up (B3): grant/revoke need a reason and a fresh step-up of the actor's REAL session.
-      const actorCtx = await factory.signedInContext(admin!);
+      // Owner rules R.4 (H100 (a)): grant/revoke need a reason and the actor's own fresh authenticator code.
+      const totp = new FreshTotpCodes(app, factory);
+      const { ctx: actorCtx } = await totp.enrol(admin!);
 
       const neverGranted = await readVectorFor(target!);
       expect(neverGranted.platformAdminVersion).toBe(0);
 
-      await platformAdminService.grant(actorCtx, target!.userId, { reason: 'p1d grant test' });
+      await platformAdminService.grant(actorCtx, target!.userId, { reason: 'p1d grant test', code: await totp.code(admin!) });
       const afterGrant = await readVectorFor(target!);
       expect(afterGrant.platformAdminVersion).toBeGreaterThan(neverGranted.platformAdminVersion);
 
-      await platformAdminService.revoke(actorCtx, target!.userId, { reason: 'p1d revoke test' });
+      await platformAdminService.revoke(actorCtx, target!.userId, { reason: 'p1d revoke test', code: await totp.code(admin!) });
       const afterRevoke = await readVectorFor(target!);
       expect(afterRevoke.platformAdminVersion).toBeGreaterThan(afterGrant.platformAdminVersion);
     });
