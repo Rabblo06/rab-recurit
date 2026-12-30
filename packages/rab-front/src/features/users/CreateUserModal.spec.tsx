@@ -33,6 +33,11 @@ jest.mock('./PhoneInput', () => ({
 
 const mockApi = api as unknown as { get: jest.Mock; post: jest.Mock; patch: jest.Mock; delete: jest.Mock };
 
+// A ceiling, not a wait: the full-flow test types about 100 characters through
+// userEvent, and on React 19 each keystroke's act() costs about twice what it
+// did on 18 (6.9 s against 3.0 s locally), over the 5 s default.
+jest.setTimeout(30_000);
+
 // jsdom has no real `URL.createObjectURL`/`revokeObjectURL` implementation
 // (confirmed: `typeof URL.createObjectURL` is `undefined` here) — the
 // avatar preview's own `useEffect` would throw the moment a file is picked
@@ -41,6 +46,9 @@ const mockApi = api as unknown as { get: jest.Mock; post: jest.Mock; patch: jest
 beforeAll(() => {
   (URL as any).createObjectURL = jest.fn(() => 'blob:mock-preview-url');
   (URL as any).revokeObjectURL = jest.fn();
+  // jsdom has no layout, so no `scrollIntoView` either. The wizard scrolls the first invalid field into view 50 ms after
+  // a blocked Next/Create; on React 19 these tests run long enough for that timer to fire.
+  Element.prototype.scrollIntoView = jest.fn();
 });
 
 function mount() {

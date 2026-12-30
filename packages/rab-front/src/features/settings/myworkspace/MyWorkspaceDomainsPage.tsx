@@ -36,7 +36,7 @@ export default function MyWorkspaceDomainsPage() {
   // The live availability check failed (network/5xx): said so, instead of leaving Save disabled with no reason.
   const [checkFailed, setCheckFailed] = useState(false);
   const [copied, setCopied] = useState(false);
-  const debounceRef = useRef<ReturnType<typeof setTimeout>>();
+  const debounceRef = useRef<ReturnType<typeof setTimeout>>(undefined);
 
   useEffect(() => {
     let cancelled = false;
