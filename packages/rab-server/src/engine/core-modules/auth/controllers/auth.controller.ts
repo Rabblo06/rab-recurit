@@ -30,6 +30,7 @@ import { ForgotPasswordDto } from '../dto/forgot-password.dto';
 import { LoginDto } from '../dto/login.dto';
 import { RefreshDto } from '../dto/refresh.dto';
 import { LogoutDto } from '../dto/logout.dto';
+import { AllowWithoutAdminIdentityAssertion } from '../guards/allow-without-admin-identity-assertion.decorator';
 import { ResetPasswordDto } from '../dto/reset-password.dto';
 import { SetPasswordDto } from '../dto/set-password.dto';
 import { AuthenticatedRequest, JwtAuthGuard } from '../guards/jwt-auth.guard';
@@ -39,6 +40,7 @@ import { MobileApplication } from '../guards/mobile-application.decorator';
 import { MfaChallengeCodeDto, MfaChallengeDto } from '../dto/mfa.dto';
 import { MfaLoginService } from '../services/mfa-login.service';
 import { RateLimitRequired } from '../../throttler/rab-throttler.guard';
+import { originMayActOnRequestHost } from '../../workspace-host/origin-host-policy';
 import type { WorkspaceHostRequest } from '../../workspace-host/workspace-host.types';
 
 function requestMeta(request: AuthenticatedRequest, trustedProxyCidrs: readonly string[]) {
@@ -268,7 +270,9 @@ export class AuthController {
    */
   private assertTrustedOriginForCookieAuth(request: AuthenticatedRequest, fromCookie: boolean): void {
     if (!fromCookie) return; // A body-supplied token was never CSRF-forgeable in the first place.
-    if (!this.env.isTrustedOrigin(request.headers.origin)) {
+    const origin = request.headers.origin;
+    // BUG-002: and the trusted Origin must be allowed to act on this request's host (a sibling workspace's origin may not).
+    if (!this.env.isTrustedOrigin(origin) || origin === undefined || !originMayActOnRequestHost(origin, request, this.env)) {
       throw new ForbiddenException('Untrusted origin.');
     }
   }
@@ -403,6 +407,8 @@ export class AuthController {
 
   @Post('logout')
   @HttpCode(HttpStatus.NO_CONTENT)
+  // #509 review M1: an admin refused by the identity proxy can still sign out. The only route allowed this.
+  @AllowWithoutAdminIdentityAssertion()
   @UseGuards(JwtAuthGuard)
   async logout(
     @Body() dto: LogoutDto,
@@ -462,8 +468,9 @@ export class AuthController {
   @HttpCode(HttpStatus.OK)
   @Throttle(AUTH_THROTTLE)
   @RateLimitRequired()
-  async resetPassword(@Body() dto: ResetPasswordDto) {
-    return this.authService.resetPassword(dto);
+  async resetPassword(@Body() dto: ResetPasswordDto, @Req() request: AuthenticatedRequest) {
+    // The client address only picks which (email, IP) sign-in bucket the committed reset refills (Twenty parity).
+    return this.authService.resetPassword(dto, { ip: resolveClientIp(request, this.env.trustedProxyCidrs) });
   }
 
   @Post('activate-account')
