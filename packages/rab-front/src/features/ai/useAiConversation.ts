@@ -36,6 +36,8 @@ export interface ComposerProblem {
   code: string | null;
   /** Usage limits: sending stays disabled until this time (ms epoch). */
   until?: number;
+  /** When the limit answer arrived (ms epoch): the countdown never starts from a clock older than this. */
+  at?: number;
   /** "Try again" with the same input and the same idempotency key (connection lost, timeout, 5xx). */
   retry?: () => void;
   /** The conversation is full: offer "Start a new conversation". */
@@ -257,7 +259,8 @@ export function useAiConversation({ available, maxInputChars }: { available: boo
       }
       if (code && LIMIT_CODES.has(code)) {
         const seconds = retryAfterOf(error);
-        return { message: AI_ERROR_TEXT[code]!, code, until: seconds ? Date.now() + seconds * 1000 : undefined };
+        const at = Date.now();
+        return { message: AI_ERROR_TEXT[code]!, code, until: seconds ? at + seconds * 1000 : undefined, at };
       }
       if (code === 'AI_CONVERSATION_FULL' || code === 'AI_CONTEXT_FULL') return { message: AI_ERROR_TEXT[code]!, code, startNew: true };
       if (code === 'AI_SKILL_NOT_AVAILABLE') {
@@ -414,6 +417,7 @@ export function useAiConversation({ available, maxInputChars }: { available: boo
     reconnect,
     problem,
     clearProblem: () => setProblem(null),
-    limitSecondsLeft: problem?.until ? Math.max(0, Math.ceil((problem.until - now) / 1000)) : 0,
+    // The clock ticks in an effect; until its first tick after the answer, count from when the answer arrived.
+    limitSecondsLeft: problem?.until ? Math.max(0, Math.ceil((problem.until - Math.max(now, problem.at ?? now)) / 1000)) : 0,
   };
 }

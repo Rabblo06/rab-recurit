@@ -13,8 +13,9 @@ type LinkElement = ReactElement<{ item: { to: string; label: string; Icon?: type
 function links(node: ReactNode): LinkElement[] {
   return Children.toArray(node).flatMap(child => {
     if (!isValidElement(child)) return [];
-    if (child.type === Fragment) return links(child.props.children);
-    return child.props.item?.to !== undefined ? [child as LinkElement] : [];
+    const props = child.props as { children?: ReactNode; item?: { to?: string } };
+    if (child.type === Fragment) return links(props.children);
+    return props.item?.to !== undefined ? [child as LinkElement] : [];
   });
 }
 function readBaseLayout(key: string | null, defaults: BaseLayout): BaseLayout {
@@ -69,7 +70,7 @@ function NavigationEditor(props: Props) {
   const [persistent, setPersistent] = useState(true);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
-  const timer = useRef<ReturnType<typeof setTimeout>>();
+  const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
   const ready = workspace.ready && operations.ready;
   const shownRoutes = [...(baseDraft ?? base).workspace, ...(baseDraft ?? base).operations].map(item => item.id).concat(links(props.guide).map(link => link.props.item.to));
