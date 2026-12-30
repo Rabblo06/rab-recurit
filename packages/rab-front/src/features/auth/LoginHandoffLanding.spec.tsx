@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 
-import { api, resolveIdentityViaCookie } from '../../shared/api';
+import { api, resolveIdentityViaCookie, withAuthLock } from '../../shared/api';
 import LoginHandoffLanding from './LoginHandoffLanding';
 
 jest.mock('../../shared/api', () => ({
@@ -65,6 +65,8 @@ it('strips the token BEFORE anything is sent, peeks, shows "Continue as <masked>
   expect(await screen.findByText('Dashboard')).toBeInTheDocument();
   expect(calls('/auth/login-handoff/exchange')).toEqual([['/auth/login-handoff/exchange', { token }]]);
   expect(resolveIdentity).toHaveBeenCalled();
+  // BUG-040: the exchange is this tab's own sign-in step.
+  expect(withAuthLock).toHaveBeenCalledWith(expect.any(Function), { ownSignIn: true });
 });
 
 it('ABUSE (attacker-sent link): "Not you?" sends nothing — no exchange, no session — and goes to sign-in', async () => {
