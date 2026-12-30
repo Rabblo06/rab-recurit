@@ -4,7 +4,6 @@ import { Client } from 'pg';
 import { WorkspacePayrollRunTransitionGuard1786723510000 } from '../../database/typeorm/core/migrations/1786723510000-WorkspacePayrollRunTransitionGuard';
 import { integrationTestDatabase, integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 import { MIGRATION_LOCK_KEY } from '../../database/typeorm/scripts/migrate/migration-lock';
-import { LEVEL_27_WORKSPACES_SQL } from '../../database/typeorm/workspace-schema/structure-level-27';
 import { selectWorkspaceFingerprintsForServer, workspaceFingerprintMajor } from '../../database/typeorm/workspace-schema/v1/expected-fingerprints';
 import { WORKSPACE_CORE_FK_REMOVAL } from '../../engine/core-modules/upgrade/upgrade-commands/0-6/workspace-core-fk-removal';
 import { ATTENDANCE_CORRECTION_INSERT_ONLY } from '../../engine/core-modules/upgrade/upgrade-commands/0-7/attendance-correction-insert-only';
@@ -20,7 +19,6 @@ import { WORKSPACE_UPGRADE_COMMANDS } from '../../engine/core-modules/upgrade/up
 import { upgradeSessionOf, UpgradeSession } from '../../engine/core-modules/upgrade/upgrade-migration.service';
 import { WorkspaceCommandRunner, WorkspaceRunOptions } from '../../engine/core-modules/upgrade/workspace-command-runner';
 import { codeWorkspaceStructureLevel, declaredFingerprint } from '../../engine/core-modules/upgrade/workspace-structure-level';
-import { takeAttendanceLevelsDownTo } from './helpers/attendance-levels-down';
 import { dropWorkspaceSchema, provisionServerPath, provisionTypeScript, registryOf, SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
 
 /**
@@ -312,20 +310,7 @@ describeIfDb('review C-1: the payroll_run transition guard in workspace schemas,
     });
   });
 
-  it('up() refuses a provision body that is not the level-26 predecessor, and a core guard that is not in place; down() refuses while a level-27 workspace exists', async () => {
-    await admin.query('BEGIN');
-    try {
-      await expect(new WorkspacePayrollRunTransitionGuard1786723510000().up(runnerOf(admin))).rejects.toThrow(/is not the expected predecessor body/);
-    } finally {
-      await admin.query('ROLLBACK');
-    }
-    await admin.query('BEGIN');
-    try {
-      await admin.query('ALTER TABLE core.payroll_run DISABLE TRIGGER payroll_run_transition_guard');
-      await expect(new WorkspacePayrollRunTransitionGuard1786723510000().up(runnerOf(admin))).rejects.toThrow(/the core guard is not PayrollRunTransitionGuard1786723500000's state/);
-    } finally {
-      await admin.query('ROLLBACK');
-    }
+  it('down() refuses while a level-27 workspace exists (up() cannot re-run: §84 C5 dropped the core table it checks)', async () => {
     await make('down', 'level27');
     await admin.query('BEGIN');
     try {
@@ -333,22 +318,5 @@ describeIfDb('review C-1: the payroll_run transition guard in workspace schemas,
     } finally {
       await admin.query('ROLLBACK');
     }
-  });
-
-  it('down() with no level-27 workspace left (rolled back) restores the level-26 provision body; up() restores level 27', async () => {
-    const prosrc = async () => (await admin.query(`SELECT prosrc FROM pg_proc WHERE oid = 'core.provision_workspace(uuid)'::regprocedure`)).rows[0].prosrc as string;
-    const before = await prosrc();
-    await admin.query('BEGIN');
-    try {
-      await takeAttendanceLevelsDownTo(admin, 26);
-      expect((await admin.query(LEVEL_27_WORKSPACES_SQL)).rows[0].n).toBe(0);
-      expect((await prosrc()).includes(ATTENDANCE_CORRECTION_INSERT_ONLY.structure!.provisionFunctionLiteral!)).toBe(true);
-      expect(await prosrc()).not.toContain('payroll_run_transition_guard');
-      await new WorkspacePayrollRunTransitionGuard1786723510000().up(runnerOf(admin));
-      expect((await prosrc()).includes(PAYROLL_RUN_TRANSITION_GUARD.structure!.provisionFunctionLiteral!)).toBe(true);
-    } finally {
-      await admin.query('ROLLBACK');
-    }
-    expect(await prosrc()).toBe(before);
   });
 });
