@@ -459,6 +459,22 @@ export class EnvironmentVariables {
   USER_SESSION_CACHE_TTL_SECONDS: number = 60;
 
   /**
+   * Recruit prompt §7 / SESSIONS-LIKE-TWENTY (owner H47, Y1–Y11): the session-snapshot cache ("v2": the whole sign-in check's
+   * input per session, so a warm signed-in request reads nothing from PostgreSQL for sign-in) and the safety it needs: every
+   * after-commit session-cache delete is awaited (≤ 500 ms) before the response, and a failed delete stops this process
+   * serving hits for 60 s (engine/core-modules/session-snapshot-cache/).
+   *
+   * Default false: off is byte-for-byte today's path. Requires USER_SESSION_CACHE_ENABLED=true (it uses the C1 index sets
+   * every revoke path already deletes): true without it refuses to boot. Deliberately a separate flag, so switching C1 on
+   * does not switch this on.
+   */
+  @IsOptional()
+  @Type(() => String)
+  @Transform(({ value }) => strictBoolean(value))
+  @IsBoolean({ message: STRICT_BOOLEAN_MESSAGE })
+  USER_SESSION_SNAPSHOT_CACHE_ENABLED: boolean = false;
+
+  /**
    * Redis checkpoint — Core Entity Cache (`CoreEntityCacheService`). A read-through, Redis-backed
    * cache for a handful of frequently re-fetched, low-sensitivity DISPLAY projections (user
    * name/email/avatar, organisation name/slug/logo, manager profile summary, manager workspace
