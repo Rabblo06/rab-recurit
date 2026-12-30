@@ -35,7 +35,7 @@ SELECT blocked.pid AS blocked_pid, left(blocked.query, 120) AS blocked_query,
 
 \echo '== 4. Locks held or awaited on the tables the concurrent-index migrations touch'
 -- venue_manager_staff composite-FK migrations: manager_profile (core.staff_profile and core.venue_manager_staff were dropped
--- by §84 C5, DropCoreWorkspaceCopies1786724500000; a ::regclass cast of a dropped name would abort the script).
+-- by §84 C5, DropCoreWorkspaceCopies1786724835000; a ::regclass cast of a dropped name would abort the script).
 -- Index fix (OutboxClaimIndexes1786721440000, RefreshTokenReplacedByIndex1786721450000): email_outbox, push_delivery,
 -- refresh_token, login_history; RefreshTokenLiveFamilyIndex1786724340000: refresh_token; NotificationUnreadUserIndex1786724350000:
 -- notification. A long transaction holding ANY lock on one of these makes the concurrent
