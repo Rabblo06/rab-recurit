@@ -20,7 +20,7 @@ describe('wave 4 lane MFA — environment', () => {
     expect(env.AUTH_STEP_UP_WINDOW_SECONDS).toBe(300);
     expect(env.AUTH_STEP_UP_MFA_FOR_LEGACY_ACTIONS).toBe(false);
     expect(env.AUTH_LOGIN_HANDOFF_ENABLED).toBe(false);
-    expect(env.AUTH_LOGIN_HANDOFF_TTL_SECONDS).toBe(30);
+    expect(env.AUTH_LOGIN_HANDOFF_TTL_SECONDS).toBe(900); // H65: 15 minutes, like Twenty
   });
 
   it('security switches are strict booleans: a typo refuses to boot', () => {
@@ -33,7 +33,7 @@ describe('wave 4 lane MFA — environment', () => {
   it('bounds: challenge TTL 60..600 s, handoff TTL 10..60 s, step-up window 60..900 s', () => {
     expect(() => validate({ ...validEnv, AUTH_MFA_CHALLENGE_TTL_SECONDS: '30' })).toThrow();
     expect(() => validate({ ...validEnv, AUTH_MFA_CHALLENGE_TTL_SECONDS: '601' })).toThrow();
-    expect(() => validate({ ...validEnv, AUTH_LOGIN_HANDOFF_TTL_SECONDS: '61' })).toThrow();
+    expect(() => validate({ ...validEnv, AUTH_LOGIN_HANDOFF_TTL_SECONDS: '901' })).toThrow();
     expect(() => validate({ ...validEnv, AUTH_STEP_UP_WINDOW_SECONDS: '901' })).toThrow();
     expect(validate({ ...validEnv, AUTH_LOGIN_HANDOFF_TTL_SECONDS: '30' }).AUTH_LOGIN_HANDOFF_TTL_SECONDS).toBe(30);
   });
