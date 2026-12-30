@@ -238,6 +238,8 @@ class _VenueManagerShellState extends State<VenueManagerShell>
   /// shows the permission-denied state. Screens opened over a tab (a shift,
   /// a report, a PDF, a QR, a review) hold their own copy of what they read,
   /// so they are closed too: nothing read before the refusal stays on screen.
+  /// BUG-027: the same when a refresh answers 200 but a capability held
+  /// before is gone (the provider counts that in [permissionLosses] too).
   void _closeScreensOnPermissionLoss() {
     if (_provider.permissionLosses == _permissionLosses) return;
     _permissionLosses = _provider.permissionLosses;
