@@ -44,7 +44,7 @@ from `main` and approved) first; none of them is part of this runbook's PR:
 | PR | Why it is needed |
 |---|---|
 | this PR (#332) | the DigitalOcean override, env templates, edge template and the `verify-digitalocean.cjs` gate |
-| #211 | refuses the old database setting names (decision step 2); merge only after 0.6.0 is deployed and you approve |
+| #211 | refuses the old database setting names (decision step 2); merge only after 0.6.0 is deployed and you approve. **Not needed for the 2 January release** (owner decision 2026-12-30, with H208): the first release ships without it (§4.11) |
 | #312 | the two load-test indexes (§7) |
 | the refresh pool-deadlock fix | HIGH, from the load test (§7) |
 | #313 | the restore drill and load-test evidence this runbook cites (`docs/hardening/RESTORE-DRILL.md`, `LOAD-TEST.md`); until it merges those two files are only on its branch |
