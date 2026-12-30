@@ -16360,6 +16360,114 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
     alongside ci-e2e-cross-browser. That costs CI time only.
 - **SQL:** none.
 
+## 2026-12-28 — CI speed Step 2: ci-server and ci-worker in shards, built once, pushes to main run every suite; live e2e in shards, ci-security PR-only skips, path filters on non-required workflows (owner CI speed, 28 Dec 00:30; branches ci/speed-step2 + ci/speed-step2-e2e, PR #594; workflows, CI tooling and one Jest config only, no SQL, no app code)
+- **Surface:** `.github/workflows/changed-files.yaml` (every non-pull-request event runs every suite; a failed filter runs
+  every suite; new `rls`, `image_paths`, `code` outputs for ci-security), `ci-server.yaml`, `ci-worker.yaml`, the new composite
+  actions `.github/actions/build-artifact` and `.github/actions/test-cache`, `tools/ci-jest-shard-plan.cjs` + `.test.cjs`,
+  and `packages/rab-worker/jest.config.ts` (the repo's duration sequencer for `--shard`).
+- **Change.** ci-server's suites run in 4 shards (affected PR runs 1-4) and so does its main-only search_path-trap variant;
+  ci-worker's `test` and its trap variant run in 3. `prepare` builds the libraries (and, for the Worker, rab-server) once
+  and the shards unpack that build instead of building again. Jest's cache and Node's compile cache are restored in the
+  shards. ci-worker drafts run light, as ci-server's already do (#589). The required checks keep their exact names
+  ("ci-server gate", "ci-worker gate"); branch protection is unchanged.
+- **Threat 1, skipped-gate logic: a skip turns a failure into a pass.**
+  - Each gate stays `if: always()` (not `always() && !cancelled()`): on a cancelled run the gate still runs and fails on the
+    cancelled jobs, where a skipped gate would count as passing. No step of a gate has an `if:` or `continue-on-error`.
+  - A skipped job passes the gate only when `changed` succeeded, its filter output for this workflow is exactly `'false'`
+    and the event is a pull request. Any other skip fails, and a light run with something to run fails ("LIGHT RUN").
+  - `changed-files.yaml` answers `'true'` for every output on every event except `pull_request` (push to main, schedule,
+    manual run, any later event such as `merge_group`), and each gate now fails a non-pull-request run whose filter said
+    nothing to run. Before this, a push to main was compared with the previous commit and could skip suites.
+  - On a pull request a failed checkout or paths-filter step (`continue-on-error` on those two steps only) makes the
+    `fallback` step answer `'true'` for every output: a broken filter runs everything, it never skips.
+- **Threat 2, sharding drops a test file silently.**
+  - `prepare` runs `tools/ci-jest-shard-plan.cjs plan`: Jest itself (`--listTests`, the same config and selection as the
+    shards) gives the unsharded file set and each shard's set (`--shard=i/N`). `prepare` fails unless the shards are
+    non-empty, pairwise disjoint and their union (plus worker-scan-adapters, which shard 1 runs alone first) is exactly the
+    unsharded set; in affected mode Jest's set must also equal the selection tool's own related-test list.
+  - Every shard then runs `verify` on its Jest `--json` results: exactly its planned files ran (none missing, none extra,
+    none twice), no file failed or failed to run, no test failed, at least one passed; a missing result file fails. The
+    gate needs the whole matrix: `needs.test.result` is `failure` or `cancelled` when any one shard is.
+  - The worker matrix, every `--shard=i/N` and `verify --shard-count` all come from the plan's own count (prepare's
+    outputs), and `verify` refuses a matrix size that differs from the plan's, so a planned shard can never lack a leg
+    (review L-1; a test in `ci-jest-shard-plan.test.cjs` fails on a literal matrix or `/N` in any job that runs `verify`).
+  - A pull request with 3,000 or more changed files (the limit of GitHub's PR-files API, review L-2) runs every suite.
+  - Worker shards now pass `--skip-nx-cache` (Nx does not hash the `--shard` argument, so a cached shard could otherwise
+    be replayed as another, or as main's earlier result).
+- **Threat 3, build and cache reuse: a shard tests a stale, foreign or poisoned build.**
+  - Built code a test imports goes ONLY through `build-artifact`: a tar uploaded by `prepare` in the same run, its SHA-256
+    passed through `prepare`'s job output, checked before unpacking (no expected hash, or a different one, refuses), never
+    unpacked over an existing build output, absolute and `..` paths refused. `download-artifact` without a run id reads
+    the current run only. The shards run Nx with `--excludeTaskDependencies` so Nx cannot substitute another build.
+    `prepare`'s own Nx build may replay an Nx cache entry (content-hashed by Nx, written only by pushes to main): the
+    same trust as before this change, and the one cache read on the path of built code. This change puts no built code
+    in the Actions cache.
+  - `test-cache` holds only Jest's transform/haste-map cache and Node's compile cache, which Jest and Node key by content
+    (file content, config, transformer and V8 version) themselves. It is written only by the nightly schedule on
+    `refs/heads/main`; a pull request never writes an entry main restores (GitHub's cache scope also keeps a PR's entries
+    to that PR). Its key holds the OS, architecture, runner image, exact Node version and the git blob hashes of the lock
+    file, the shared configs and every tracked file of the projects; the fallback restore is main's newest entry for the
+    same OS/Node/name, where anything whose content changed only misses. Jest's per-file duration records are deleted on
+    restore so the in-band run order (one shared database per shard) stays what it was without a cache.
+  - The Nx cache is unchanged: written only by pushes to main, read by everyone else.
+- **Threat 4, concurrency cancel turns into a pass.** Unchanged groups: pull-request runs cancel the older run of the same
+  PR; main pushes are grouped by commit and never cancelled. A cancelled needed job fails the gate (it is not
+  `success`, and not a filter-approved `skipped`); with `fail-fast: false` one failing shard does not cancel the others,
+  so every shard still reports.
+- **Residual, stated plainly.**
+  - Pull requests run their own workflow files (review #589 I3): a PR could change these checks; review and the owner's
+    OK on gate changes cover that.
+  - Jest `--listTests` and the shards resolve the same config on different runners. If they ever disagreed, `verify`
+    fails the shard (fail closed); it never passes.
+  - Pushes to main now run every suite, so main uses more runner time per merge.
+- **CI-B's part (ci/speed-step2-e2e: ci-e2e, e2e-web-live, ci-security, ci-pdf-equality, the non-required workflows and
+  `tools/check-ci-full-run-gates.cjs`).** The changed-files output for the image gate is named `image_paths`, not
+  `image`: `tools/check-image-pins.cjs` reads every `image` key as a container image reference.
+  - **The gates always start.** ci-e2e, ci-pdf-equality and ci-security keep no `paths`/`paths-ignore` on `pull_request`. A
+    required check that never starts blocks the merge. `tools/check-ci-full-run-gates.cjs` now refuses a paths filter on
+    any of the five gate workflows.
+  - **The gate condition is exactly `if: always()`.** This deliberately deviates from the owner's "always() && !cancelled()".
+    In a cancelled run, such a gate would report "skipped", and branch protection counts a skipped required check as
+    passing. With `always()`, the gate runs and fails on the cancelled needs. The checker refuses `!cancelled()` on all five
+    gates.
+  - **Cancel-in-progress only on pull_request.** The concurrency group carries the event, and a push is grouped by its own
+    commit SHA (ci-server.yaml's pattern), so a second push to main never cancels the first commit's run. The checker
+    enforces this on the five gate workflows. The same pattern is applied to every non-required PR workflow.
+  - **ci-security skips its three heavy jobs only on a pull_request.** CodeQL, rls-coverage and image-gate are skipped only
+    when changed-files succeeded and the job's own output (`code`, `rls`, `image_paths`) is exactly `'false'`.
+    - On push, schedule or dispatch, after a change-detection failure (`!cancelled()` plus `needs.changes.result !=
+      'success'`), or with a missing or malformed output, the job runs.
+    - The gate accepts the skip under exactly that rule. Any other skipped, failed or cancelled job fails it, and so does a
+      failed `changes` job.
+    - The checker pins each `if:` verbatim and runs the gate's Python against 14 scenarios (push, schedule and dispatch
+      skips; failed filter; missing, malformed or true outputs; a light job skipped; a heavy job failed or cancelled).
+    - Every light text-scan job still runs on every PR.
+    - SECURITY TRADE-OFF: a PR touching only docs or images gets no CodeQL analysis. A front-only PR gets no image rebuild
+      and no RLS fresh install, because none of their inputs changed. main runs all three on every push.
+  - **Live e2e runs in 3 shards on PRs (Chromium).** Playwright itself (`--list --shard=N/3`) assigns each (project, spec
+    file) to a shard.
+    - Each shard's plan fails closed: the unsharded `--list` set must equal live/live-specs.json, and an empty shard fails.
+    - The `web-live-shards` job (a `needs` of the gate) proves the union of the shards equals the unsharded set with no pair
+      in two shards, and that every planned pair ran exactly once and passed. It re-checks against live-specs.json.
+    - The three-browser run on main, nightly, release and labelled PRs is one unsharded job whose name publish-image.yaml
+      matches. live-shard.mjs refuses to shard it.
+    - Each shard has its own disposable PostgreSQL, Redis service, seed and random passwords, so no credential or
+      database is shared between runners.
+    - The shard artifact carries spec and project names only.
+  - **Non-required workflows get pull_request path filters** that mirror their changed-files output, the workflow file,
+    @rab/shared and @rab/ui, root manifests and the composite actions. This covers ci-front, ci-ui, ci-shared, ci-mobile,
+    and wider filters on ci-twenty-tests, ci-perf-smoke, perf-web-lighthouse, ci-migration-security and
+    ci-deployment-owner-login. Push to main is unfiltered and runs them every time.
+    - Review L-1: ci-deployment-owner-login and ci-iphone no longer path-filter their push trigger. ci-iphone's push now runs
+      on main only, where before it ran on any branch push that touched its paths. The checker refuses a push paths filter
+      on any workflow, and checks every pull_request workflow's concurrency (cancel only on pull_request, pushes grouped by
+      commit).
+    - Known limit, from a community report and not GitHub's docs: a PR with more than 300 changed files may not start a
+      path-filtered workflow. This never affects a required gate.
+  - **No new cross-run cache.** Nothing in CI-B's part writes a cache. Reuse inside a run goes through run-scoped
+    artifacts, uploaded with `overwrite: true` so that "Re-run failed jobs" works.
+- **SQL:** none.
+
 ## 2026-12-27 — BUG-042: manager status, Venue Manager photo and staff archive / restore refuse a platform-admin target; staff edit and photo too (#582 review I2, #583 review L-1 / I-3; branch fix/manager-status-platform-admin-target; no SQL)
 
 **Security finding (§5.8).** Found in the security review of #582 (finding I2), confirmed on main.
