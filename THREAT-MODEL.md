@@ -15420,6 +15420,8 @@ before: hashed static files are cached long-term, and index.html is no-cache."
   permissions, status, revocation or idle state. Bearer requests never touch the cache. Behind
   `USER_SESSION_CACHE_ENABLED`, which stays `false` in the env defaults and in both compose files (switching it on is a
   later PR, owner H14).
+- **Default (owner H204, 30 Dec 2026):** off. #542 keeps `USER_SESSION_CACHE_ENABLED` `false` in the env defaults and in
+  both production compose files for the 2 Jan release and the demo; it stays switchable (`=true`) and can be turned on after.
 - **Liveness is never cached.** A hit skips only the lookup statement and its pool checkout (`RESET ROLE`): 2 statements
   per cookie request. `AuthSecuritySnapshotService.build` (the `WITH user_row ... live ... credential_mismatch` statement,
   then `assertLivenessFlags`/`assertActive`) still runs in PostgreSQL on every request, hit or miss, and binds
