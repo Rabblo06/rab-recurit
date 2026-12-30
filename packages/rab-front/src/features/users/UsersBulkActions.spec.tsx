@@ -2,6 +2,7 @@ jest.mock('../../shared/components/arc/hold-to-confirm/hold-to-confirm', () => (
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { useState } from 'react';
+import type { JSX } from 'react';
 
 import { api } from '../../shared/api';
 import UsersBulkActions, { eligibility, type SelectedRecord, type SelectionKind } from './UsersBulkActions';

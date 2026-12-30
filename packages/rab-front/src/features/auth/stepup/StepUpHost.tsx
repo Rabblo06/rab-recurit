@@ -154,8 +154,15 @@ export default function StepUpHost() {
       setCode('');
       inFlight.current = false;
       setBusy(false);
-      // Focus the field the error is about, once it is enabled and rendered again.
-      window.setTimeout(() => document.getElementById(field === 'code' ? 'step-up-code' : 'step-up-password')?.focus(), 0);
+      // Focus the field the error is about, once it is enabled and rendered again (React 19 may commit the re-enable after
+      // the next tick, so retry for a few frames while it is still disabled).
+      const fieldId = field === 'code' ? 'step-up-code' : 'step-up-password';
+      const focusWhenEnabled = (left: number) => {
+        const el = document.getElementById(fieldId) as HTMLInputElement | null;
+        if (el && !el.disabled) el.focus();
+        else if (left > 0) window.setTimeout(() => focusWhenEnabled(left - 1), 16);
+      };
+      window.setTimeout(() => focusWhenEnabled(10), 0);
     }
   }
 
