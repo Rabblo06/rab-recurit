@@ -17382,6 +17382,222 @@ Reversal:   drop the `known` check in admit() so the account bucket is always ch
   - `MfaChallengeStep.spec.tsx`, `LoginHandoffLanding.spec.tsx` and `OAuthCallbackComplete.spec.tsx` pin the `ownSignIn` mark on the verify, enrolment confirm and exchange calls.
   - The e2e "multi-tab race 4" is unchanged.
 
+## 2026-12-27 — Recruit §7 PR A: session-cache deletes the revoking request waits for, a delete-failure breaker, and role-permission edits delete the organisation's entries (owner H47 Y3/Y4; branch cache7/a-awaited-cache-deletes; flag `USER_SESSION_SNAPSHOT_CACHE_ENABLED`, default off; no SQL)
+
+- **Why:** the session-snapshot cache (§7 PR B) will serve a signed-in request's whole sign-in input from Redis for up to 60 s with no PostgreSQL read. That is only safe if every change that should end or narrow a session removes its entry *before* the next request can use it, and if a delete that fails is never silent. PR A puts that machinery in first; nothing reads the cache from it yet.
+- **Awaited deletes (Y3):** every session-cache delete scheduled after a commit (`UserSessionCacheService.afterCommit`) is tracked against the HTTP request it ran in (`session-snapshot-cache/pending-cache-deletes.ts`, AsyncLocalStorage request context). With the flag on, `AwaitCacheDeletesInterceptor` holds the response, value or error, until those deletes land, bounded at 500 ms. Before its Redis client closes (CLI commands such as containment and grant-platform-admin, or a shutting-down API), `AuthCacheRedisClientProvider` waits up to 2 s for every delete still in flight.
+- **Breaker (Y3):** a delete that fails (index read or MULTI), is skipped (in-flight bound), is discarded by a savepoint rollback, cannot be scheduled, or is still pending when its wait budget ends opens a per-process breaker for 60 s (`session-snapshot-cache/cache-delete-breaker.ts`). PR B will serve no cache hit while it is open, so every entry from before the failure has expired (entries live ≤ 60 s) before this process trusts the cache again. The breaker keeps a code label only; no key, id or Redis message is stored or logged.
+- **Role-permission edits (Y4, reverses H19's "bumpRole stays unhooked"):** `SecurityVersionService.bumpRole(manager, roleId, organisationId)` now deletes the organisation's session-cache entries after commit. The organisation comes from the caller's own server-side context (`RoleService.setPermissions`'s organisation, `AiAgentRoleService`'s `scope.organisationId`), never from the client. The UPDATE it runs is unchanged.
+- **Write-path census (new, stricter than Twenty, which relies on each writer remembering):** `__tests__/static/session-cache-write-paths.spec.ts` finds every non-test file that writes `core."user"`, `user_role`, `role_permission`, `user_permission_override`, `platform_admin`, `organisation`, `platform_config`, `workspace_membership`, `user_session` or `refresh_token`, and fails unless the file reaches an invalidation primitive or is on a reviewed list with its reason (seeds, display-field writes, invite expiry of never-signed-in accounts, the idle bump, grant-only INSERTs).
+- **Flag off (default):** the interceptor passes every request straight through. The breaker may open, but nothing reads it. The bumpRole delete runs either way, like every other C1 delete (#464: deletes run whatever the flag says), and only removes entries.
+- **Unchanged:** the five enforcement layers, RLS/FORCE, the C1 v1 cache's behaviour (identity only, liveness in PostgreSQL every request), every revoke path, every SQL statement.
+- **Residual risk:** a delete that lands only after its 500 ms budget leaves the revoking response going out first. The breaker then stops this process serving hits. Another API replica could still serve such an entry for ≤ 60 s, the multi-replica residual the owner accepted in Y3 (production runs one `rab-api` today).
+- **Tests:** `session-snapshot-cache/{cache-delete-breaker,pending-cache-deletes,await-cache-deletes.interceptor}.spec.ts`; `user-session-cache.service.spec.ts` (tracked delete, breaker on every failure kind); `security-version.session-cache.spec.ts` (bumpRole → organisation index); `env.validation.session-snapshot-cache.spec.ts` (default off; true without C1 refuses boot); the static census.
+
+## 2026-12-27 — Recruit §7 PR B: the session-snapshot cache ("v2"), S6-1/S6-2, the F-1 generation fence (owner H47; flag off)
+
+- **What:** with `USER_SESSION_SNAPSHOT_CACHE_ENABLED=true` (default false; boot refuses it without `USER_SESSION_CACHE_ENABLED`), `JwtAuthGuard` reads one Redis entry per session holding the whole sign-in input: identity, deadlines, and the security snapshot PostgreSQL built (status, must-reset, roles, platform admin, maintenance, organisation suspended, effective permissions). A hit runs no PostgreSQL statement for sign-in, like Twenty's cached user/workspace/membership. Every guard check (CSRF, the expected-session fence, application target, CF-08, Admin Inspect, active account, organisation suspended, must-reset, maintenance) still runs on the cached input.
+- **Assets:** another person's access (a removed role, a suspension, a revoke must not be served from the cache); tenant isolation (an entry must never answer for another session or organisation).
+- **Threat 1: a stale entry after a change.** Every invalidation path already reaches `UserSessionCacheService.invalidate` (#464 and PR A's census). The v2 entries are in the same `sid`/`user`/`org` index sets, so the same deletes remove them, and PR A makes the response wait for those deletes (≤ 500 ms, breaker on failure).
+- **Threat 2: a fill racing a change (F-1, found in planning).** A request reads PostgreSQL just before a change commits, and its store lands after the change's delete. **Control:** generation counters per session, user and organisation. Each invalidation INCRs its counter before deleting. The fill reads the three counters before its PostgreSQL snapshot and stores through one Lua script only if they're unchanged. Redis runs commands one at a time, so either the store came first (the following delete removes it) or the INCR came first (the script refuses). Lead OK 27 Dec as a tightening of Y6. Redis only, no SQL.
+- **Threat 3: a revoke racing a fill on liveness (S6-2).** After a store, liveness is re-read in a new tenant-bound transaction (`assertActiveReadOnly`, unchanged text). Refused → entry deleted, 401. Error → deleted, 503. Never an allow. `rab.workspace_id` is bound '' (workspaceId null: exactly the 5 approved statements), as the owner chose (H106 option (a), 27 Dec 22:40). A test shows the answer is the same as with the real workspace id.
+- **Threat 4: a forged, moved or planted entry.** Key names are HMACs (H12 key) of kind + value; Bearer entries use their own kind (`bsid`). Each value is MACed with the auth-cache key over `label + key name + data`. An edited, moved or unsealed value is a miss, and a cookie entry is never read for Bearer. A Bearer hit also needs the token's own `sub`, `org` and application target to match.
+- **Threat 5: serving past a deadline.** TTL = min(60 s, config, idle − now(), absolute − now()), all from PostgreSQL's clock (S6-1, the approved text; a test checks the rendered SQL byte-for-byte). A missing deadline is not cached. A read past either deadline on the app clock is a miss too. `absolute_expires_at` = the refresh family's `family_expires_at` at creation (refresh-token.service.ts), so family expiry is bounded as well. A hit never bumps `last_seen_at` (Y8), so idle time keeps running.
+- **Redis down:** any error, timeout or malformed value is a miss → the full PostgreSQL path. A store that errors is dropped and re-checked. A generation INCR that fails opens the breaker (no hits for 60 s), and the delete still runs. A `drop` that fails (after a refused re-check or a refused hit) opens the breaker too, the same rule as v1's `invalidateEntry` (review-552 L-2).
+- **Unchanged:** layer 2 (`assertPermissionTx` reads PostgreSQL in the business transaction), the business transaction's tenant binding, RLS/FORCE and the staff/venue predicates. `organisationId` still only comes from the session, and 404-not-403 is unchanged. Flag off is today's path: no v2 command, `build()` as before. No migration, no new SQL text (S6-1 and S6-2 as approved).
+- **Never cached:** a token, cookie, cookie hash, password, MFA secret, email, name, IP, user agent, business data.
+- **Residual risk:** a write with no service writer (operator SQL on `user_permission_override`, role-wide categories in migrations) is not invalidated, as accepted in Y5 (≤ 60 s; `cache:flush usersession` covers v2). With several API replicas, a delete one replica can't make while others still read Redis is the Y3 residual (≤ 60 s). Production runs one `rab-api`.
+- **Tests:** `session-snapshot-cache.service.spec.ts` (integrity, credential binding, TTL from database time, F-1 fence per target, breaker, Redis errors, logs without keys); `auth-security-snapshot.approved-sql.spec.ts` (S6-1/S6-2 byte-for-byte); `__tests__/integration/session-snapshot-cache.integration.spec.ts` (hit with 0 sign-in statements, logout → next 401, status change → 401, bumpRole → organisation entries gone, F-1 real Lua fence, Bearer keying, forged/moved values, breaker, re-check 401/503, H106 equivalence).
+
+## 2026-12-27 — Recruit §7 PR B addendum: a hit checks the generations, so another process's failed delete cannot keep an entry alive (review-541 L1(c); branch cache7/b-session-snapshot-cache; flag `USER_SESSION_SNAPSHOT_CACHE_ENABLED`, default off; no SQL)
+
+- **Gap (review-541 L1):** the delete breaker lives in the memory of the process whose delete failed. Suppose a CLI command (containment, grant-platform-admin) or the worker commits a revoke and then its delete fails. The API's breaker is still closed, so it could serve the pre-change entry for up to 60 s.
+- **Fix:** every entry now carries the three F-1 generations (session, user, organisation) it was stored under. These are inside the MACed value, so they can't be edited. A hit MGETs the current generations and is a miss when any of them differs or cannot be read. Every invalidation INCRs its generation *before* it deletes, in whichever process runs it. A delete that fails after its INCR therefore still retires the entry everywhere. The breaker remains the signal only when the INCR itself fails. That breaker is per process: a CLI command does NOT exit 1 today (review-552 L-1), so see the residual below.
+- **Cost:** a hit now makes one more Redis round trip (MGET of three keys) and still runs no PostgreSQL statement. It fails closed on access: a Redis error on that read is a miss.
+- **Y3:** unchanged. This is stricter: deletes are still awaited, the breaker is unchanged, and the multi-replica residual is narrowed to an INCR that also failed.
+- **Residual risk (review-552 L-1): a CLI command or the worker whose INCR and DEL both fail.** A revoke committed by `containment suspend-test-accounts`, `grant-platform-admin` or a worker job while that process's Redis client is broken (wrong URL or ACL in its env, a timeout) trips only that process's breaker. The command logs a warning and exits 0, and `rab-api`, whose Redis is fine, can serve the pre-change snapshot until the entry's TTL ends (at most 60 s). Bounded the same way as the multi-replica residual. Operator step: run `cache:flush usersession` after any such warning. Not fixed here; making a command exit 1 when its breaker is open is listed for a later PR.
+- **Tests:** `session-snapshot-cache.service.spec.ts` covers a moved session, user or organisation generation (miss with the entry still present), a failed MGET (miss), and an entry with no generations (miss). `session-snapshot-cache.integration.spec.ts`, against real PostgreSQL and Redis, covers a suspension committed with only the INCR (the delete never ran): the entry is still in Redis, and the next request is refused (401) from PostgreSQL.
+
+## 2026-12-28 — Owner H153: the three cached-session rules confirmed, a failed sign-out cache delete is shown, and Redis reconnects clear the session cache first (branch cache7/b-session-snapshot-cache, #552; flag `USER_SESSION_SNAPSHOT_CACHE_ENABLED`, default off; Redis only, no SQL)
+- **Owner rule (28 Dec 09:00):** keep the 60-second limit on cached sessions, like Twenty, and confirm three things. One extra step on top of Twenty: when Redis reconnects, clear only the session-cache keys before using the cache again, and read from PostgreSQL until that finishes.
+- **(1) Sign-out revokes in the database first, then deletes the cache key, and a failed delete is shown.** `AuthService.logout` (auth.service.ts) revokes the session family and `core.user_session` inside its transaction (`RefreshTokenService.revokeFamily`, refresh-token.service.ts:308). The cache delete is scheduled only after that commit (`invalidateUserSessionCacheAfterCommit` → `UserSessionCacheService.afterCommit` → `invalidate`: generation INCR, then SMEMBERS / DEL / SREM). **Gap found and fixed:** a failed delete was logged and tripped the breaker, but sign-out still answered 204. Now every delete is tracked with its outcome against its request (`pending-cache-deletes.ts` `trackPendingCacheDelete(promise, isFailure)` and `requestCacheDeletesOutcome`). A rejected delete, an `ok: false` delete, a failed generation INCR, a delete skipped by the in-flight bound, or one that could not be scheduled all mark the request. After the commit, `logout` waits for its deletes (bounded at 500 ms) whenever a session cache is on (layer 2, `sign-out-cache-check.ts`). If any delete failed or did not finish, logout answers **503 `SIGN_OUT_CACHE_NOT_CLEARED`**: "You are signed out, but the server could not clear your session from its cache. Sign out again to make sure." The error is logged with that code only. The controller still clears every sign-in cookie and sends Clear-Site-Data before rethrowing. The session is already dead in PostgreSQL either way. Twenty reference (behaviour only): `user-session.service.ts` `revokeSessionEntity` awaits its cache delete with no catch.
+- **(2) After a session is cached, the database is checked again, and the key is deleted if the session was revoked meanwhile.** For v2, `JwtAuthGuard.fillSessionSnapshot` (jwt-auth.guard.ts:242-262; re-check and drop at :256-259) stores, then runs `recheckAfterFill` (S6-2) in a new transaction. A refusal drops the entry and answers 401; an error drops it and answers 503. For v1, the guard writes the entry before its liveness statement, and a refusal deletes it (`dropRefusedSessionCacheEntry`, :270-278; `UserSessionCacheService.invalidateEntry`). Already in place; unchanged.
+- **(3) While Redis is down, a stale cache is never used.** Any Redis error is a miss (v1 `get`, user-session-cache.service.ts:256-259; v2 `get`, any error is null). A failed delete opens the 60 s per-process breaker, and while it is open v2 reads and stores nothing (`isActive`, session-snapshot-cache.service.ts:207). v2 hits also check the three generations (L1(c)). Already in place, and now also gated as below.
+- **The extra step: reconnect clear** (`session-snapshot-cache/session-cache-reconnect-clear.ts`, attached by `UserSessionCacheService.onModuleInit` only while `USER_SESSION_CACHE_ENABLED`). A process-wide gate closes on the auth-cache client's `close` / `reconnecting` / `end`. While it is closed, v1 `get`/`set` and v2 `isActive`/`get`/`readGenerations`/`fill` do nothing, so the request reads PostgreSQL. On the first connection (the gate starts closed at process start, review fix L-1) and on every `ready` after a lost one, the gate runs `deleteCacheNamespace('usersession')`, the same scoped function as `cache:flush usersession`: SCAN MATCH `crewflow:<NODE_ENV>:usersession:*` COUNT 500, then UNLINK in batches. It skips every protected key family (BullMQ prefixes, locks, leases, rate limits, throttler, MFA and step-up state; `isFlushableKey`) and refuses a BULLMQ_PREFIX that overlaps the namespace. It never runs FLUSHDB, FLUSHALL, KEYS or a wider pattern. The gate opens only when the clear finished on the connection it started on.
+  - **Fail closed.** A failed clear (or one overtaken by a newer disconnect) keeps the cache off. It is retried every 5 s while connected, and the next `ready` starts a fresh one.
+  - **The epoch.** It changes on every close. A v2 fill whose ticket was read before a disconnect stores nothing, and a v2 hit whose read straddles one is a miss.
+  - **The F-1 generation counters (`v2:sgen|ugen|ogen`) are kept.** They hold no session data, and deleting one would let it go backwards (an ABA on the fence). Every entry (`v1:*`, `v2:tok`, `v2:bsid`) is removed. Logs carry counts and a code label only.
+- **Residual risks:**
+  - (a) The gate is per process, like the breaker. A replica whose Redis link is fine keeps serving until the entry's TTL (at most 60 s) or a generation mismatch retires it. The person is told (503) only when they started the revoke themselves: `POST /rest/v1/auth/logout`, `DELETE /rest/v1/profile/sessions/:familyId`, `DELETE /rest/v1/profile/sessions` and `POST /rest/v1/profile/sessions/logout-all`. For a revoke they did not start (a password reset by email, an admin suspension, a role or membership change, an organisation suspension, a CLI or worker revoke) nobody is told; the bound is the TTL (at most 60 s) or a generation mismatch.
+  - (d) A half-open TCP partition (packets dropped, no FIN/RST) emits no `close`, so the gate stays open and no clear runs. v2 is covered by the breaker: every delete that fails or times out (150 ms command timeout) trips it for 60 s, at least the TTL of any earlier entry. v1 holds identity only; liveness is always read from PostgreSQL.
+  - (e) A process restart: covered since the review fix below (the gate starts closed and the first connection is cleared).
+  - (f) `cache:flush usersession` and the generation counters: covered since the review fix below (every usersession delete keeps them).
+  - (b) Any reconnect, including one another tool causes (for example a test's CLIENT KILL), triggers a scoped clear. That costs a cache refill, never a wrong answer.
+  - (c) Clients must not keep the person signed in on a 503. rab-mobile's `AuthProvider.logout` already clears its local tokens whatever the answer (auth_provider.dart, best-effort revoke, then `clearTokens`); it does not show the message. The web console's handling is agent 2's.
+- **Tests:**
+  - `session-cache-reconnect-clear.spec.ts`: open, then lost (closed and the epoch moves), then clearing, then open; a failed clear stays closed, logs no key or Redis message, and retries only while connected; an overtaken clear never opens; attaching while disconnected starts closed; detach; the default clear's exact SCAN pattern, with the generation counters kept.
+  - `session-cache-reconnect-clear.integration.spec.ts`: real Redis, in ci-worker's restricted-redis-acl job as the restricted `crewflow` user. A forced reconnect removes the session-cache entries, while queue, lock, lease, rate-limit, throttler, step-up and MFA keys, other namespaces and the other environment survive with their TTLs. A clear that cannot run keeps the cache off and deletes nothing.
+  - `pending-cache-deletes.spec.ts`: outcome per request (ok, failed, timeout, outside a request).
+  - `user-session-cache.service.spec.ts`: a failed or unschedulable after-commit delete marks the request; no v1 read or write after a lost connection until cleared; flag off attaches nothing.
+  - `session-snapshot-cache.service.spec.ts`: gate closed means no read and no generations; a pre-disconnect ticket stores nothing; a straddling hit is a miss.
+  - `sign-out-cache-check.spec.ts` and `logout-cache-not-cleared.spec.ts`, the abuse case: revoke, then commit, then cache delete in that order; a failed delete answers 503, not 204; the controller still clears the cookies; other errors are unchanged.
+- **Review-552-H153 fixes (29 Dec; no SQL):**
+  - **M-1, every self-service sign-out shows a failed delete.** `ProfileService.revokeSession` (`DELETE /rest/v1/profile/sessions/:familyId`), `revokeAllOtherSessions` (`DELETE /rest/v1/profile/sessions`) and `revokeAllSessions` (`POST /rest/v1/profile/sessions/logout-all`) call `assertSignOutCacheCleared` after their transaction commits (profile.service.ts:79, :309, :331, :352; layer 2). A failed, timed-out, skipped or unscheduled delete is the same 503 `SIGN_OUT_CACHE_NOT_CLEARED`, never a 200/204. The sessions are revoked in PostgreSQL either way.
+  - **L-1, the gate starts closed.** At process start (and on any attach) the gate is closed whatever the client's state, and the first connection runs the same scoped clear: at once when the client is already ready, otherwise on its first `ready`. A restart within 60 s of a failed delete (the previous instance's breaker is lost), or a failed delete in the worker or a CLI command, can no longer leave an entry this process serves. Cost: one namespace SCAN per process start; every replica of a rolling deploy clears the shared namespace (a refill, never a wrong answer).
+  - **L-2, no evidence is not success.** A sign-out that revoked a session requires at least one session-cache delete tracked for its request (`requestCacheDeletesOutcome(..., { expectAtLeast: 1 })`); none, or no request context, is a failure (503). A future path that starts its delete outside the request's async context can no longer read as success.
+  - **L-3, `cache:flush usersession` keeps the counters too.** `isSessionGenerationKey` moved into entity-cache-flush.ts and `deleteCacheNamespace` applies it to every `usersession` delete, so the reconnect clear and the operator command both keep `v2:sgen|ugen|ogen`.
+  - **I-2.** `__tests__/integration/session-snapshot-cache.integration.spec.ts` (the Lua fill fence) now also runs as the restricted `crewflow` user (ci-worker.yaml, add-only).
+  - **Tests:** `profile-sign-out-cache-not-cleared.spec.ts` (all three routes: failed, rejected, unscheduled, no tracked delete, timeout → 503; completed → passes; cache off → passes); `logout-cache-not-cleared.spec.ts` (+ no tracked delete → 503; nothing revoked → no expectation); `pending-cache-deletes.spec.ts` and `sign-out-cache-check.spec.ts` (`expectAtLeast`); `session-cache-reconnect-clear.spec.ts` (closed from start, first `ready` clears, already-ready attach clears at once); `cache-namespace-flush.spec.ts` (counters kept, unit and real Redis through `runCacheFlush('usersession')`); `session-cache-reconnect-clear.integration.spec.ts` (a fresh client clears what a previous instance left); `user-session-redis-cache.integration.spec.ts` (the real chain with a failing Redis: `POST /rest/v1/auth/logout` 503 with both cookie clears and Clear-Site-Data, healthy 204; `DELETE /rest/v1/profile/sessions` and `POST /rest/v1/profile/sessions/logout-all` 503).
+
+### Admin sign-in like Twenty, PR 7: the optional platform-admin identity proxy (2026-12-26, lane tw-be)
+
+- **What changed.** There are four new optional settings, `SERVER_ADMIN_IDENTITY_ASSERTION_{HEADER,JWKS_URL,ISSUER,AUDIENCE}`,
+  named and modelled exactly like Twenty's settings (owner prompt, row 12). They are off by default: with none set, nothing changes and
+  no I/O is added.
+- **When all four are set,** every authenticated request whose actor is a platform admin must carry, in the configured
+  header, a JWT from the identity proxy (for example Cloudflare Access, header `Cf-Access-Jwt-Assertion`) that meets all
+  of these:
+  - it is signed by a key published at the JWKS URL;
+  - each key allows one algorithm: RS256 for an RSA key of 2048 bits or more, ES256 for a P-256 key. Never a
+    shared-secret algorithm, so the public key can never be used to sign;
+  - the issuer is exactly the configured one, and the audience includes the configured one;
+  - `exp` is present and in the future, and any `nbf` is not in the future;
+  - its `email` is the admin's own email, read from `core."user"`, never from the client. The comparison folds A–Z only:
+    no trim and no Unicode folding, so U+212A KELVIN SIGN never matches `k` (#509 review L3);
+  - an `email_verified` claim, when present, is `true` (#509 review L3);
+  - its header names no `crit` extension (the JWT library would ignore one, so it is refused; #509 review item 8).
+  The check runs in `JwtAuthGuard` for the real actor, before Admin Inspect rebuilds the context. It therefore covers
+  the Admin Panel, ordinary routes, the realtime stream, and starting or using an inspect session.
+  `PlatformAdminGuard` requires the same verdict again on every Admin Panel route.
+- **Answers.**
+  - Every refusal gets one 403 body, `ADMIN_IDENTITY_ASSERTION_REQUIRED`, so the answer never says which check failed.
+  - "Could not check" gets 503 `AUTH_UNAVAILABLE`: keys that cannot be fetched, keys older than 1 h whose refetch failed,
+    or a database error. It is never a pass, and clients keep the session on 503.
+  - The log line carries the reason and the user id only, never the assertion, an email or a key.
+  - Every refusal is also audited (#509 review L5): `admin.identity_assertion_refused`, with `metadata.reason` (the refusal
+    code) and the admin as actor, in the admin's own organisation. It never holds a token, an email or a header value. At
+    most one row per admin and reason per minute per API process, concurrent refusals included: the slot is claimed before
+    the write (an in-process dedupe like `admin.health_viewed`; no Redis). The write is bounded at 2 s, and a failed or slow
+    write still refuses with the same 403. A failed write gives the slot back, so the next refusal is recorded; a timed-out
+    one keeps it until the write settles (given back if it then fails) or the minute ends. The row is shipped
+    off-host like every platform-admin action.
+  - **Logout is the one exemption (#509 review M1).** `POST /auth/logout` carries `@AllowWithoutAdminIdentityAssertion()`,
+    so an admin refused by the proxy can still end their own session: the session and its refresh family are revoked and
+    the cookies cleared. Every other check on that route stays, including the Origin check for cookies, and nothing is
+    marked verified there. A spec fails if the decorator, its metadata key or an alias is referenced anywhere else.
+    Scope of that exemption: without an assertion the caller can end only their OWN sessions: the one making the request,
+    another of their own sessions if they present that session's refresh token, and their own push device
+    (`pushDeviceId`). Never another user's (a foreign refresh token is refused, as before), and there is no "sign out
+    everywhere" on this route.
+  - **The realtime stream ends when the assertion does (#509 review L4).** `JwtAuthGuard` records the verified
+    assertion's `exp` on the request's AuthContext, and the stream's heartbeat closes the stream at the first beat after
+    it, the same way it closes one at an access token's expiry.
+- **Keys.**
+  - Fetched with a 5 s timeout and no redirects, by one shared fetch. The body is read as a stream and counted in bytes:
+    past 256 KB the stream is cancelled and the fetch fails, and a declared Content-Length over 256 KB fails before any
+    read (#509 review L2; corrected from "at most 256 KB", which measured UTF-16 units after buffering the whole body).
+  - A key set with two entries for the same `kid` is unusable, so the fetch fails (503; #509 review item 8).
+  - An unknown key id while the latest fetch attempt failed is 503 ("could not check"), not 403: the key may be a rotated
+    one that could not be loaded (#509 review item 7). After a successful fetch an unknown key id is 403.
+  - An unknown key id triggers a refetch (key rotation). At most one fetch attempt per 10 s, so garbage key ids cannot
+    cause a fetch storm.
+  - Keys are used for at most 1 h after a successful fetch.
+  - Private keys, symmetric keys, other curves, short RSA keys, `use` other than `sig`, and a mismatched `alg` are skipped.
+- **Boot.** All four settings or none, in every environment; a partial set refuses to start. The header must be a plain
+  name the API does not already use (not `Authorization`, `Cookie`, `Accept`, `Content-Type`, `If-None-Match`,
+  `Last-Event-ID`, `X-Forwarded-*`, `CF-Connecting-IP`, `X-Real-IP`, the edge Worker's `X-Crewflow-Proxy-Secret`,
+  `X-Client-*`, `X-Inspect-Session-Id`, and so on). The key URL must be https with no credentials in it. In any production
+  signal it must also not be a loopback host: `localhost` and `*.localhost` (with or without a trailing dot), all of
+  127.0.0.0/8, `0.0.0.0`, `::1`, `::` and their IPv4-mapped forms. Outside production a localhost http mock is allowed.
+  The clock tolerance stays 0: `exp` and `nbf` are checked exactly. Error messages name variables only.
+- **Twenty (read, not copied).**
+  - `auth/identity-assertion/services/server-admin-identity-assertion.service.ts:41-171`: the check and its refusal reasons.
+  - Same file, `:173-279`: the key cache.
+  - `auth/identity-assertion/constants/`: RS256/ES256, 5 s, 1 h, 10 s.
+  - `auth/token/services/access-token.service.ts:195-203`: the call on every authenticated request.
+  - `twenty-config/utils/get-missing-server-admin-identity-assertion-variables.util.ts:17-33` and
+    `config-variables.ts:2907-2917`: all or nothing at boot.
+  - None of these files carries an Enterprise marker.
+  - Differences from Twenty:
+    - Crewflow gates on "the actor is a platform admin", where Twenty gates on "the request is in the server-admin
+      workspace";
+    - a key set that cannot be fetched gives 503 rather than a refusal;
+    - each key is pinned to one algorithm;
+    - a missing `exp` is refused explicitly.
+  - Cloudflare's own guidance for the same check is at
+    developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/
+    (iss, aud, exp, nbf, RS256).
+- **SQL:** none. One existing-pattern read, `SELECT email::text FROM core."user" WHERE id = $1 AND deleted_at IS NULL`,
+  runs under the admin's own tenant context (`crewflow_app`, RLS applies).
+- **Tests:**
+  - `platform-admin/identity-assertion/admin-identity-assertion.service.spec.ts` uses real keys and signatures. Accepted:
+    the right RS256 and ES256 assertions. Refused with 403: missing, empty, wrong email, look-alike email, no email,
+    expired, no `exp`, future `nbf`, wrong audience, wrong issuer, bad signature, tampered payload, `alg: none`, HS256
+    signed with the public key, an RS256 token under the EC key id, no `kid`, a repeated header, a comma-joined header,
+    an oversized header, and the assertion sent in `Authorization` instead. It also covers: fetch failures give 503,
+    rotation and the refetch floor, stale keys give 503, one shared fetch, a database failure gives 503, a deleted
+    account gives 403, a partial configuration refuses (never "off"), and the log content.
+  - `admin-identity-assertion.config.spec.ts` and `environment/env.validation.admin-identity-assertion.spec.ts`: the
+    boot rules.
+  - `guards/platform-admin.guard.spec.ts`: the second layer.
+  - `__tests__/integration/admin-identity-assertion.integration.spec.ts`, over real HTTP with a local JWKS server:
+    - off changes nothing;
+    - the right assertion passes on an Admin Panel route and an ordinary route;
+    - a missing assertion, the wrong email, an expired token, the wrong audience and a bad signature each get 403 on both;
+    - a non-admin is never asked, and an assertion never makes them an admin;
+    - keys that cannot be fetched give 503;
+    - #509 review: logout works without an assertion, by bearer and refresh and by cookie, and the same credentials then get
+      401 while `/auth/me` stays 403; starting and using Admin Inspect are refused without one; connecting to the realtime
+      stream is refused without one; a refusal writes a real `admin.identity_assertion_refused` row (reason and id only).
+  - #509 review unit tests: the KELVIN SIGN, padded and `email_verified` cases; `crit`; a duplicate `kid` → 503; an unknown
+    `kid` while the refetch fails → 503; the byte cap (multi-byte body, an endless stream cancelled, Content-Length); the
+    5 s timeout signal → 503; the refusal audit row, its dedupe, and a failed or hanging write still giving 403; the
+    loopback spellings and reserved headers; `allow-without-admin-identity-assertion.decorator.spec.ts` (logout only);
+    `realtime-gateway.controller.spec.ts` (the stream closes at the assertion's `exp`).
+
+```
+SECURITY TRADE-OFF (PR7-1): the identity proxy is checked on HTTP requests only
+Decision:   the assertion is required on every authenticated HTTP request by a platform admin (JwtAuthGuard, then
+            PlatformAdminGuard on Admin Panel routes). The service-layer platform-admin checks (assertActivePlatformAdmin
+            and the like) do not require it, because jobs and CLIs have no request and no proxy in front of them. The
+            sign-in route and refresh are not gated either, as in Twenty: a session obtained outside the proxy can be
+            refreshed, but can do nothing else, because every other use of it goes through JwtAuthGuard. The one route
+            that skips the check is logout (an admin refused by the proxy must still be able to end their session). The
+            realtime stream is checked when it connects and closes when the assertion expires.
+Reason:     the assertion is a property of the HTTP request; Twenty checks it at the same point
+            (access-token.service.ts:195-203).
+Risk:       (1) someone with shell access to run a CLI as an admin bypasses the proxy. That is server access, outside
+            this control's scope. (2) A realtime stream opened with a valid assertion stays open until that assertion's
+            `exp`, even if the proxy session ends sooner. It carries read-only events, and the next connection is checked
+            again. (3) A stolen admin password still mints a session outside the proxy, and that session can be
+            refreshed, but it cannot be used for anything but logout. (4) Existing behaviour, listed here as a risk:
+            where admin two-factor is required and the admin has not yet enrolled, a stolen password lets the thief
+            complete enrolment through the public sign-in challenge routes (`/auth/mfa/challenge/enrolment` and
+            `/confirm`), which are pre-auth and outside the proxy. The resulting session is still refused by the proxy,
+            but the thief now holds the second factor too.
+Mitigation: every authenticated route and the realtime connect go through JwtAuthGuard. PlatformAdminGuard re-checks
+            the verdict, which only JwtAuthGuard sets and which is never read from a token, header value, body or
+            Redis. Sign-in limits and audit are unchanged.
+Reversal:   unset the four variables (the option is off by default).
+```
+
+```
+SECURITY TRADE-OFF (PR7-2): the proxy is trusted for the admin's email
+Decision:   an assertion is accepted for whoever its `email` claim names, if that equals the admin's stored email. Crewflow
+            does not check how the proxy authenticated that person.
+Reason:     that is what an identity-aware proxy is for (Twenty and Cloudflare's guidance do the same); the operator
+            chooses the proxy's identity provider and policy.
+Risk:       (1) a weak proxy policy (for example an identity provider that lets anyone claim any email) weakens this second
+            check to the strength of that policy. It never weakens Crewflow's own sign-in, which still applies. (2) The
+            assertion is not bound to the Crewflow session: a captured assertion can be replayed straight to the origin,
+            with a stolen session, until its `exp`, unless the origin accepts traffic from the proxy only.
+Mitigation: issuer and audience are pinned to one proxy application. Keys come only from the configured https URL.
+            The option is an extra layer on top of the session, password and optional two-factor, never a replacement.
+            Deploy guide: put the origin behind the proxy only (Cloudflare Tunnel, or a firewall that admits only the
+            proxy's addresses), so a replayed assertion cannot reach it directly.
+Reversal:   unset the four variables.
+```
+
 ## 2026-12-27 — H87: AI settings writes and high-impact AI approvals no longer ask for a step-up (lane h87, PR h87-2; owner decision H87, 26 Dec 22:38; no SQL)
 
 - **Surface:** `packages/rab-server/src/modules/ai/`. These no longer call `StepUpReauthService.assertRecentStepUp`:

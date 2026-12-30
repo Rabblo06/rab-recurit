@@ -12,6 +12,7 @@ import { ConnectionBudgetError, readDeploymentShape } from '../../../database/ru
 import { parseTimerTriggerKinds } from '../../worker-shared/timer-trigger.contract';
 import { runtimeDbConfigProblems } from '../../../database/owner-login/runtime-db-config';
 import { isProductionRuntime, rateLimitBypassProductionProblem } from '../throttler/rate-limit-bypass';
+import { adminIdentityAssertionConfigProblems } from '../platform-admin/identity-assertion/admin-identity-assertion.config';
 import { platformAdminMfaProductionProblem } from './platform-admin-mfa-production';
 import { assertPdfNativeMemoryFits, parsePdfNativeMemoryBudgetMb, PDF_NATIVE_CONCURRENCY_DEFAULT } from '../../worker-shared/pdf-native-memory.contract';
 import { parseWorkerShutdownTimeoutMs } from '../../worker-shared/worker-shutdown-timeout.contract';
@@ -119,6 +120,12 @@ export function validate(config: Record<string, unknown>): EnvironmentVariables 
     throw new Error(
       'Invalid environment configuration:\nDISABLE_CRON_JOBS_REGISTRATION=true requires WORKER_SCHEDULER=bullmq (it consumes the BullMQ job schedulers the API registers; with interval timers nothing would be scheduled).',
     );
+  }
+
+  // Recruit prompt §7 (owner H47): the session-snapshot cache relies on the C1 index sets (user/organisation/session) that every
+  // revoke path deletes. Without C1 those deletes would still run, but the flag combination is a misconfiguration: refused.
+  if (validated.USER_SESSION_SNAPSHOT_CACHE_ENABLED === true && validated.USER_SESSION_CACHE_ENABLED !== true) {
+    throw new Error('Invalid environment configuration:\nUSER_SESSION_SNAPSHOT_CACHE_ENABLED=true requires USER_SESSION_CACHE_ENABLED=true.');
   }
 
   // Cross-field rule: an S3 deployment missing any of these must fail at boot, not on the first upload at 2am.
@@ -250,6 +257,14 @@ ${(error as Error).message}`);
   const aiProblems = aiBootProblems(validated, legacyAiEnvFacts((name) => normalised[name]));
   if (aiProblems.length > 0) {
     throw new Error(`Invalid environment configuration:\n${aiProblems.join('\n')}`);
+  }
+
+  // Admin sign-in like Twenty, PR 7: the platform-admin identity proxy is all or nothing (as Twenty's
+  // config-variables.ts:2907-2917). A partial or unusable configuration must never leave platform admins unchecked, so it
+  // refuses to boot in every environment. Names only, never values.
+  const assertionProblems = adminIdentityAssertionConfigProblems(validated, isProductionRuntime(config as Record<string, string | undefined>));
+  if (assertionProblems.length > 0) {
+    throw new Error(`Invalid environment configuration:\n${assertionProblems.join('\n')}`);
   }
 
   // Issuer overrides exist only for local mock identity providers in tests — never in production.

@@ -30,6 +30,7 @@ import { ForgotPasswordDto } from '../dto/forgot-password.dto';
 import { LoginDto } from '../dto/login.dto';
 import { RefreshDto } from '../dto/refresh.dto';
 import { LogoutDto } from '../dto/logout.dto';
+import { AllowWithoutAdminIdentityAssertion } from '../guards/allow-without-admin-identity-assertion.decorator';
 import { ResetPasswordDto } from '../dto/reset-password.dto';
 import { SetPasswordDto } from '../dto/set-password.dto';
 import { AuthenticatedRequest, JwtAuthGuard } from '../guards/jwt-auth.guard';
@@ -40,6 +41,7 @@ import { MfaChallengeCodeDto, MfaChallengeDto } from '../dto/mfa.dto';
 import { MfaLoginService } from '../services/mfa-login.service';
 import { RateLimitRequired } from '../../throttler/rab-throttler.guard';
 import type { WorkspaceHostRequest } from '../../workspace-host/workspace-host.types';
+import { SignOutCacheNotClearedException } from '../services/sign-out-cache-check';
 
 function requestMeta(request: AuthenticatedRequest, trustedProxyCidrs: readonly string[]) {
   // SEC-03 / PHASE 11 EDGE-01: login_history's ip column is a security/
@@ -403,6 +405,8 @@ export class AuthController {
 
   @Post('logout')
   @HttpCode(HttpStatus.NO_CONTENT)
+  // #509 review M1: an admin refused by the identity proxy can still sign out. The only route allowed this.
+  @AllowWithoutAdminIdentityAssertion()
   @UseGuards(JwtAuthGuard)
   async logout(
     @Body() dto: LogoutDto,
@@ -414,7 +418,18 @@ export class AuthController {
     // Revokes the authenticated session (ctx.sessionId) and, if presented, the refresh-token family — each revokes the
     // refresh family AND the same-row `core.user_session` (whose web-cookie hash lives on that row).
     // C1b (D5): `pushDeviceId` (optional) deactivates the caller's own push installation inside the logout transaction.
-    await this.authService.logout(ctx, presentedToken, dto.pushDeviceId);
+    try {
+      await this.authService.logout(ctx, presentedToken, dto.pushDeviceId);
+    } catch (error) {
+      // Owner H153: the session IS revoked in PostgreSQL; only its cache delete failed. Clear the cookies anyway, then show it.
+      if (error instanceof SignOutCacheNotClearedException) this.clearSignInCookies(response);
+      throw error;
+    }
+    this.clearSignInCookies(response);
+  }
+
+  /** Logout's cookie and browser-cache clearing (also used when the logout's cache delete failed, owner H153). */
+  private clearSignInCookies(response: Response): void {
     const mode = this.cookieMode;
     response.clearCookie(authCookieName('refresh', mode), authCookieClearOptions('refresh', mode));
     // P1C.1C: cookie deletion alone is never logout (the brief's own explicit requirement) — this
