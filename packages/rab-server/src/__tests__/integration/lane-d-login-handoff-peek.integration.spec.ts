@@ -153,7 +153,7 @@ describeIfDb('lane D — login handoff "Continue as …?" peek (integration, rea
     expect((await onHost('peek', labelA, { token: tokenA })).status).toBe(200);
 
     const expired = await mint(a);
-    await owner.query(`UPDATE core.login_handoff SET created_at = created_at - interval '5 minutes', expires_at = expires_at - interval '5 minutes' WHERE token_hash = $1`, [sha256(expired)]);
+    await owner.query(`UPDATE core.login_handoff SET created_at = created_at - interval '20 minutes', expires_at = expires_at - interval '20 minutes' WHERE token_hash = $1`, [sha256(expired)]);
     uniform(await onHost('peek', labelA, { token: expired }));
 
     const consumed = await mint(a);
