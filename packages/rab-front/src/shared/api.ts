@@ -166,6 +166,14 @@ if (typeof BroadcastChannel !== 'undefined') {
       return;
     }
     if (message.type === 'identity' && message.userId && message.sessionId) {
+      // BUG-040: this tab's own sign-in is in flight (waiting on the Web Lock, posting, or reading /auth/me). Another
+      // tab's identity is not adopted now, and does not reload this tab either: the sign-in resolves its own identity
+      // through `/auth/me` from the cookie the browser holds when it finishes, which is the truth either way.
+      // The newest one is kept and checked once when the sign-in ends (`reconcileAfterOwnSignIn`).
+      if (ownSignInsInFlight > 0) {
+        droppedDuringOwnSignIn = { userId: message.userId, sessionId: message.sessionId };
+        return;
+      }
       if (!shouldAdoptBroadcastIdentity(message.userId, getUserId())) {
         // A DIFFERENT user authenticated in another tab. Never silently adopt their identity into
         // this tab's own — a full reload rebuilds every piece of state (this module's own store,
@@ -180,12 +188,95 @@ if (typeof BroadcastChannel !== 'undefined') {
   };
 }
 
+/**
+ * BUG-040: how many of this tab's own sign-in steps are in flight. Before, a tab still on /login whose own sign-in was
+ * waiting on the Web Lock adopted another tab's broadcast identity (it had none yet), then, when the cookie moved on
+ * to its own sign-in, saw a "different" identity and reloaded while still on /login. Only the broadcast handler above
+ * reads this; the identity-mismatch reload is unchanged whenever no own sign-in is in flight. A logout broadcast is
+ * handled before this check and is never held.
+ */
+let ownSignInsInFlight = 0;
+
+/** The newest identity broadcast dropped while a sign-in step was in flight (#574 review L1). */
+let droppedDuringOwnSignIn: { userId: string; sessionId: string } | null = null;
+
+/**
+ * The longest one sign-in step may hold broadcasts off (#574 review L1). No auth request in this client has a timeout,
+ * so this bounds only the hold, never the request: after it, broadcasts are handled again while the request carries
+ * on. It equals the longest request timeout the web client sets (120 s, the uploads and payslip documents).
+ */
+export const OWN_SIGN_IN_HOLD_MAX_MS = 120_000;
+
+/** Counts one of this tab's own sign-in steps in flight for as long as `run` takes, at most `OWN_SIGN_IN_HOLD_MAX_MS`. */
+async function asOwnSignIn<T>(run: () => Promise<T>): Promise<T> {
+  ownSignInsInFlight += 1;
+  let held = true;
+  const release = (): void => {
+    if (!held) return;
+    held = false;
+    clearTimeout(limit);
+    ownSignInsInFlight -= 1;
+    // One task later: a sign-in's next step (the read-back after the POST) starts in microtasks and is a hold of its
+    // own, so the check runs once, after the whole sign-in, not between its steps.
+    if (ownSignInsInFlight === 0)
+      setTimeout(() => {
+        if (ownSignInsInFlight === 0) reconcileAfterOwnSignIn();
+      }, 0);
+  };
+  const limit = setTimeout(release, OWN_SIGN_IN_HOLD_MAX_MS);
+  try {
+    return await run();
+  } finally {
+    release();
+  }
+}
+
+/**
+ * #574 review L1: a broadcast dropped during the hold is not simply forgotten. When the last hold ends, and the dropped
+ * one names another session than the one this tab now has, `/auth/me` is read once (an automatic request) and its
+ * answer is handled exactly as that broadcast would have been: adopted when this tab has no identity or the same user,
+ * a full reload when the identity really moved on. A failed read changes nothing here; the 401 path handles an ended
+ * session as before. Reading `/auth/me` instead of trusting the dropped message keeps the BUG-040 race closed: a stale
+ * broadcast that the cookie has already overtaken causes no reload.
+ */
+function reconcileAfterOwnSignIn(): void {
+  const dropped = droppedDuringOwnSignIn;
+  droppedDuringOwnSignIn = null;
+  if (!dropped || dropped.sessionId === getSessionId()) return;
+  void axios
+    .get<{ id?: string; sessionId?: string; sessionExpiresAt?: string }>(`${api.defaults.baseURL}/auth/me`, {
+      withCredentials: true,
+      headers: { 'X-Application-Target': 'manager_web', ...backgroundHeaders(true) },
+    })
+    .then(({ data }) => {
+      if (!data?.id || !data.sessionId) return;
+      if (ownSignInsInFlight > 0) {
+        // A new sign-in started meanwhile: it decides, and this answer is checked when it ends.
+        droppedDuringOwnSignIn = { userId: data.id, sessionId: data.sessionId };
+        return;
+      }
+      if (data.id === getUserId() && data.sessionId === getSessionId()) return;
+      if (!shouldAdoptBroadcastIdentity(data.id, getUserId())) {
+        window.location.reload();
+        return;
+      }
+      applyIdentityFromServer({ userId: data.id, sessionId: data.sessionId }, data.sessionExpiresAt);
+    })
+    .catch(() => undefined);
+}
+
 function broadcastIdentity(userId: string, sessionId: string, sessionExpiresAt?: string): void {
   refreshBroadcast?.postMessage({ type: 'identity', userId, sessionId, sessionExpiresAt } satisfies AuthBroadcastMessage);
 }
 
-/** Exported so Login/LogoutDialog can serialize a cookie-changing call across tabs the same way refresh already does — see this file's own doc comment above. */
-export function withAuthLock<T>(run: () => Promise<T>): Promise<T> {
+/**
+ * Exported so Login/LogoutDialog can serialize a cookie-changing call across tabs the same way refresh already does — see this file's own doc comment above.
+ * BUG-040: `ownSignIn` marks the call as this tab's own sign-in step (the password or second-factor POST), from the
+ * moment it starts waiting for the lock until its answer lands. `resolveIdentityViaCookie()` marks the read-back that
+ * finishes it, and the two run back to back with only microtasks between them.
+ */
+export function withAuthLock<T>(run: () => Promise<T>, opts: { ownSignIn?: boolean } = {}): Promise<T> {
+  if (opts.ownSignIn === true) return asOwnSignIn(() => withAuthLock(run));
   if (typeof navigator !== 'undefined' && 'locks' in navigator) {
     // lib.dom.d.ts types LockGrantedCallback as `(lock) => T`, not `T | PromiseLike<T>`, even
     // though the real Web Locks API is designed for async callbacks (MDN: "the callback usually
@@ -227,7 +318,7 @@ export function broadcastLogin(userId: string, sessionId: string, sessionExpires
  * concurrent rotations reuse-detecting each other), re-resolving identity from `/auth/me` is
  * idempotent and safe to run from several tabs/call-sites at once with no lock at all.
  */
-type CookieIdentityResult = 'ok' | 'no-cookie' | 'rejected' | 'unavailable';
+type CookieIdentityResult = 'ok' | 'no-cookie' | 'rejected' | 'unavailable' | 'admin-proxy-required';
 
 /**
  * Audit F5 — only a 401 (or 403) from the server means "this session is over". A network failure, a 5xx/503 (the
@@ -239,10 +330,27 @@ export function isTransientAuthFailure(error: unknown): boolean {
   return status === undefined || status >= 500 || status === 429;
 }
 
-/** Why the most recent identity resolution failed: `rejected` (session over) or `unavailable` (try again). */
-let lastIdentityFailure: 'rejected' | 'unavailable' | null = null;
+/**
+ * Admin sign-in like Twenty, PR 7 (contract §7.7): with the operator's identity proxy on, a platform admin's request
+ * without a valid proxy assertion is refused with 403 `ADMIN_IDENTITY_ASSERTION_REQUIRED`. The session is NOT over
+ * (refresh is not gated): never refresh, retry or sign out for it. features/auth/AdminProxyGate shows the one message.
+ */
+export const ADMIN_IDENTITY_ASSERTION_REQUIRED = 'ADMIN_IDENTITY_ASSERTION_REQUIRED';
 
-export function getLastIdentityFailure(): 'rejected' | 'unavailable' | null {
+export function isAdminProxyRequired(error: unknown): boolean {
+  if (!axios.isAxiosError(error)) return false;
+  const data = error.response?.data as { code?: unknown } | undefined;
+  return error.response?.status === 403 && data?.code === ADMIN_IDENTITY_ASSERTION_REQUIRED;
+}
+
+/**
+ * Why the most recent identity resolution failed: `rejected` (session over), `unavailable` (try again) or
+ * `admin-proxy-required` (the session stands; the admin must come through the identity proxy).
+ */
+export type IdentityFailure = 'rejected' | 'unavailable' | 'admin-proxy-required';
+let lastIdentityFailure: IdentityFailure | null = null;
+
+export function getLastIdentityFailure(): IdentityFailure | null {
   return lastIdentityFailure;
 }
 
@@ -315,15 +423,17 @@ async function resolveCookieIdentity(background = false): Promise<CookieIdentity
   } catch (error) {
     for (const observer of identityErrorObservers) observer(error);
     if (isTransientAuthFailure(error)) return 'unavailable';
+    if (isAdminProxyRequired(error)) return 'admin-proxy-required';
     const message = axios.isAxiosError(error) ? (error.response?.data as { message?: string } | undefined)?.message : undefined;
     return shouldFallBackToLegacyAuth(message) ? 'no-cookie' : 'rejected';
   }
 }
 
 export async function resolveIdentityViaCookie(): Promise<boolean> {
-  // Login / OAuth completion: the person's own sign-in, never background.
-  const result = await resolveCookieIdentity();
-  lastIdentityFailure = result === 'ok' ? null : result === 'unavailable' ? 'unavailable' : 'rejected';
+  // Login / OAuth completion: the person's own sign-in, never background. BUG-040: while it reads `/auth/me`, another
+  // tab's identity broadcast is not adopted; this read decides the tab's identity.
+  const result = await asOwnSignIn(() => resolveCookieIdentity());
+  lastIdentityFailure = result === 'ok' ? null : result === 'unavailable' || result === 'admin-proxy-required' ? result : 'rejected';
   return result === 'ok';
 }
 
@@ -380,8 +490,8 @@ async function establishIdentity(background = false): Promise<boolean> {
   lastIdentityFailure = null;
   if (cookieResult === 'ok') return true;
   // Could not reach / could not check: nothing is known about the session — never treat it as ended.
-  if (cookieResult === 'unavailable') {
-    lastIdentityFailure = 'unavailable';
+  if (cookieResult === 'unavailable' || cookieResult === 'admin-proxy-required') {
+    lastIdentityFailure = cookieResult;
     return false;
   }
   // A PRESENT cookie that was explicitly rejected ends this attempt here — never silently try a
@@ -435,6 +545,11 @@ api.interceptors.response.use(
   },
   async (error) => {
     const original = error.config;
+    // BUG-030 (security review of #510): a logout answered 401 is never re-checked or replayed. Callers send it inside
+    // withAuthLock, so the identity re-check below would request the same Web Lock again from inside it
+    // (refreshAccessToken) and hang every login, logout and refresh in this origin, for a cookie tab and a legacy
+    // bearer tab alike (that replay never completed).
+    if (error.response?.status === 401 && original?.url === '/auth/logout') return Promise.reject(error);
     if (error.response?.status === 401 && original && !original._retried && !isUnauthenticatedAuthRoute(original.url)) {
       original._retried = true;
       const capturedUserId: string | null = original.__identity?.userId ?? null;
@@ -462,8 +577,9 @@ api.interceptors.response.use(
         // request simply must not be replayed under it.
         return Promise.reject(error);
       }
-      // The session could not be checked (API unreachable/503): fail THIS request, keep the session.
-      if (lastIdentityFailure === 'unavailable') return Promise.reject(error);
+      // The session could not be checked (API unreachable/503), or it stands but needs the admin identity proxy (§7.7):
+      // fail THIS request, keep the session.
+      if (lastIdentityFailure === 'unavailable' || lastIdentityFailure === 'admin-proxy-required') return Promise.reject(error);
       clearSessionAndRedirect();
     } else if (error.response?.status === 401 && !isUnauthenticatedAuthRoute(original?.url)) {
       clearSessionAndRedirect();
