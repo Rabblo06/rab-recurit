@@ -80,19 +80,30 @@ describeIfDb('member invitation delivery (worker revalidation)', () => {
     await redis.quit();
     org = await factory.createOrganisation('inv-deliv');
     owner = await factory.createInternalManager(org, { permissions: 'production' });
-    // `RoleService.create` is step-up gated (lane D, 'role.create'). A real sign-in records that session's step-up grant,
-    // so the owner acts on a freshly signed-in session — the requirement is satisfied, never bypassed.
+    // A real signed-in session (RoleService.create no longer needs a step-up since owner decision H87).
     ctx = { ...(await factory.signedInContext(owner)), workspaceId: owner.workspaceId!, role: '' };
     roleId = (await roles.create(ctx, staffViewerRole('Delivery member'))).id;
   });
 
-  it('W0 (abuse): creating the invitation role WITHOUT a recent step-up is refused 403 STEP_UP_REQUIRED and creates nothing', async () => {
+  it('W0 (abuse): since owner decision H87 the role needs no step-up, but without role.manage it is refused 403 and nothing is created', async () => {
     const noSession: AuthContext = { organisationId: org.id, workspaceId: owner.workspaceId!, userId: owner.userId, role: '' };
-    const name = `No step-up ${randomUUID().slice(0, 6)}`;
-    await expect(roles.create(noSession, staffViewerRole(name))).rejects.toMatchObject({ status: 403, response: { code: 'STEP_UP_REQUIRED' } });
-    // A session id with no grant behind it (a stale session) is refused the same way.
-    await expect(roles.create({ ...noSession, sessionId: randomUUID() }, staffViewerRole(name))).rejects.toMatchObject({ status: 403, response: { code: 'STEP_UP_REQUIRED' } });
-    const [{ n }] = await admin.query(`SELECT count(*)::int AS n FROM core.role WHERE organisation_id = $1 AND name = $2`, [org.id, name]);
+    const allowed = `No step-up ${randomUUID().slice(0, 6)}`;
+    // Owner H87, like Twenty: no session and no recent step-up are needed any more; role.manage is.
+    await expect(roles.create(noSession, staffViewerRole(allowed))).resolves.toMatchObject({ name: allowed });
+    const refused = `No flag ${randomUUID().slice(0, 6)}`;
+    await admin.query(
+      `INSERT INTO core.user_permission_override (user_id, permission_id, organisation_id, effect)
+       SELECT $1, id, $2, 'revoke' FROM core.permission WHERE key = 'role.manage'`,
+      [owner.userId, org.id],
+    );
+    await admin.query(`UPDATE core."user" SET security_version = security_version + 1 WHERE id = $1`, [owner.userId]);
+    try {
+      await expect(roles.create(noSession, staffViewerRole(refused))).rejects.toMatchObject({ status: 403 });
+    } finally {
+      await admin.query(`DELETE FROM core.user_permission_override WHERE user_id = $1 AND permission_id = (SELECT id FROM core.permission WHERE key = 'role.manage')`, [owner.userId]);
+      await admin.query(`UPDATE core."user" SET security_version = security_version + 1 WHERE id = $1`, [owner.userId]);
+    }
+    const [{ n }] = await admin.query(`SELECT count(*)::int AS n FROM core.role WHERE organisation_id = $1 AND name = $2`, [org.id, refused]);
     expect(n).toBe(0);
   });
 
