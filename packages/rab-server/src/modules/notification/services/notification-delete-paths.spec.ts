@@ -15,6 +15,7 @@ import { WORKSPACE_TABLES } from '../../../database/typeorm/workspace-schema/wor
  * Runtime sources: rab-server/src (API, CLI commands, migrations and the database functions they create), rab-worker/src,
  * tools/ and rab-docker/ (init SQL, scripts). Tests are excluded. A new delete path must add a revision bump (a DELETE
  * trigger, with its own SQL review) before it may be allow-listed here.
+ * Allow-listed since #555: the N1/N2 retention purge, whose A2 CTE is the revision bump this rule requires.
  */
 const REPO = resolve(__dirname, '../../../../../..');
 const ROOTS = ['packages/rab-server/src', 'packages/rab-worker/src', 'tools', 'packages/rab-docker'];
@@ -22,8 +23,12 @@ const SKIP_DIRS = new Set(['node_modules', '__tests__', 'dist', 'dist-cjs', 'dis
 const EXTENSIONS = ['.ts', '.js', '.cjs', '.mjs', '.sql', '.sh'];
 const isTestFile = (name: string) => /\.(spec|test)\.[cm]?[jt]s$/.test(name);
 
-/** `file` sites allowed to delete notifications directly. Empty on purpose: today the user-delete cascade is the only path. */
-const ALLOWED_SITES = new Set<string>();
+/**
+ * `file` sites allowed to delete notifications directly. Each one is allowed only because it bumps
+ * core.notification_inbox_revision in the same statement as its delete (checked in the next test). One entry: the
+ * Phase D-1 N1/N2 purge (SQL-REVIEW §93.1 + §102 A2, owner H49).
+ */
+const ALLOWED_SITES = new Set<string>(['packages/rab-server/src/database/typeorm/core/retention-purge-sql.ts']);
 
 function runtimeSources(dir: string, out: string[] = []): string[] {
   for (const name of readdirSync(dir)) {
@@ -103,6 +108,16 @@ describe('notification inbox revision: notifications are only deleted by the use
       .map((file, i) => ({ file: scanned[i]!, reasons: notificationDeleteReasons(readFileSync(file, 'utf8')) }))
       .filter((hit) => hit.reasons.length > 0 && !ALLOWED_SITES.has(hit.file));
     expect(offenders).toEqual([]);
+  });
+
+  it('every allow-listed site bumps the inbox revision in the same statement as its delete (A2)', () => {
+    expect([...ALLOWED_SITES]).toEqual(['packages/rab-server/src/database/typeorm/core/retention-purge-sql.ts']);
+    for (const file of ALLOWED_SITES) {
+      const source = stripComments(readFileSync(join(REPO, file), 'utf8'));
+      expect(source).toMatch(
+        /WITH d AS \(\s*DELETE FROM core\.notification o[\s\S]*?RETURNING o\.organisation_id, o\.user_id\s*\), bump AS \(\s*INSERT INTO core\.notification_inbox_revision AS r[\s\S]*?DO UPDATE SET revision = r\.revision \+ 1/,
+      );
+    }
   });
 
   it('interpolated deletes (`DELETE FROM ${t.x}`) only reach workspace business tables, and notification is not one', () => {

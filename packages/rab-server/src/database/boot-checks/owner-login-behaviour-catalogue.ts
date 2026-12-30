@@ -215,9 +215,9 @@ export const OWNER_LOGIN_BEHAVIOUR_CATALOGUE: readonly CatalogueEntry[] = Object
     before:
       'crewflow_app held no DELETE (and on login_handoff, organisation_invitation, released_host_label, user_auth_identity, user_session no or only column-level INSERT / UPDATE) on these rab_secure_owner tables: a direct write was refused with 42501; definers were the write path.',
     after:
-      'The owner login inherits rab_secure_owner, so a direct INSERT / UPDATE / DELETE on login_handoff, organisation_invitation, released_host_label, user_auth_identity, user_session, member_invitation and email_change_request succeeds within the bound tenant (RLS still limits it to that tenant; no context = 0 rows). Owner decision 2026-11-04: "Accepted, like Twenty." No database guard.',
+      'The owner login inherits rab_secure_owner, so a direct INSERT / UPDATE / DELETE on login_handoff, organisation_invitation, released_host_label, user_auth_identity, user_session, member_invitation and email_change_request succeeds within the bound tenant (RLS still limits it to that tenant; no context = 0 rows). Owner decision 2026-11-04: "Accepted, like Twenty." No database guard, except user_session: since R-8 (SecureTableRuntimeWriteGuard1786724800000, SQL-REVIEW-DB-PRS §137, owner H141 2026-12-28) a DELETE or TRUNCATE on core.user_session by the owner login is refused with 42501 by the rab_secure_owner statement guard; its INSERT and UPDATE stay accepted as above.',
     controls:
-      'App-level only, like Twenty: every write to the 7 tables must stay in the reviewed owning code (tools/check-protected-table-writes.cjs, CI job protected-table-writes); M-T1 FORCE keeps it to one tenant on normal paths.',
+      'App-level only, like Twenty: every write to the 7 tables must stay in the reviewed owning code (tools/check-protected-table-writes.cjs, CI job protected-table-writes); M-T1 FORCE keeps it to one tenant on normal paths. user_session DELETE / TRUNCATE also refused at the database by the R-8 guard (proving tests: secure-table-runtime-write-guard.integration.spec.ts; catalogue test BC-18 probes DELETE FROM core.user_session WHERE false → 42501).',
   },
   // ── Found by Agent 5's differential runs (PR #74, twa/tests @ 7140692d); entries supplied by Agent 5, reviewed here. ──
   {

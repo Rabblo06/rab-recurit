@@ -256,6 +256,8 @@ execute|begin_workspace_schema_attempt(uuid)|crewflow|true
 execute|bootstrap_first_platform_admin(citext,text,text,citext,text)|PUBLIC|false
 execute|bootstrap_first_platform_admin(citext,text,text,citext,text)|crewflow_app|false
 execute|bootstrap_first_platform_admin(citext,text,text,citext,text)|crewflow|true
+execute|count_expired_notifications(interval,interval)|crewflow_app|true
+execute|count_expired_notifications(interval,interval)|crewflow|true
 execute|count_user_session_backfill_status()|PUBLIC|false
 execute|count_user_session_backfill_status()|crewflow_app|true
 execute|count_user_session_backfill_status()|crewflow|true
@@ -489,6 +491,8 @@ execute|provision_workspace(uuid)|crewflow|true
 execute|provision_workspace_schema(uuid)|PUBLIC|false
 execute|provision_workspace_schema(uuid)|crewflow_app|false
 execute|provision_workspace_schema(uuid)|crewflow|true
+execute|purge_expired_notifications(interval,interval,integer,boolean)|crewflow_app|true
+execute|purge_expired_notifications(interval,interval,integer,boolean)|crewflow|true
 execute|purge_terminal_email_outbox(interval,integer)|PUBLIC|false
 execute|purge_terminal_email_outbox(interval,integer)|crewflow_app|true
 execute|purge_terminal_email_outbox(interval,integer)|crewflow|true
@@ -546,6 +550,8 @@ execute|resolve_workspace_by_host_label(text)|crewflow_app|true
 execute|resolve_workspace_by_host_label(text)|crewflow|false
 execute|role_wide_categories_guard()|crewflow_app|false
 execute|role_wide_categories_guard()|crewflow|true
+execute|secure_table_runtime_write_guard()|crewflow_app|false
+execute|secure_table_runtime_write_guard()|crewflow|false
 execute|staff_document_guard()|crewflow_app|false
 execute|staff_document_guard()|crewflow|true
 execute|staff_document_offer_block(uuid,text[],date)|PUBLIC|false
@@ -592,12 +598,24 @@ execute|worker_claim_statement_dispatch(integer)|crewflow|false
 execute|worker_cleanup_auth_tokens(integer)|PUBLIC|false
 execute|worker_cleanup_auth_tokens(integer)|crewflow_app|true
 execute|worker_cleanup_auth_tokens(integer)|crewflow|true
+execute|worker_cleanup_login_history(interval,integer,boolean)|PUBLIC|false
+execute|worker_cleanup_login_history(interval,integer,boolean)|crewflow_app|true
+execute|worker_cleanup_login_history(interval,integer,boolean)|crewflow|false
 execute|worker_cleanup_oauth_transaction_state(integer)|PUBLIC|false
 execute|worker_cleanup_oauth_transaction_state(integer)|crewflow_app|true
 execute|worker_cleanup_oauth_transaction_state(integer)|crewflow|true
+execute|worker_cleanup_user_sessions(interval,integer,boolean)|PUBLIC|false
+execute|worker_cleanup_user_sessions(interval,integer,boolean)|crewflow_app|true
+execute|worker_cleanup_user_sessions(interval,integer,boolean)|crewflow|false
 execute|worker_complete_due_work(uuid,uuid)|PUBLIC|false
 execute|worker_complete_due_work(uuid,uuid)|crewflow_app|true
 execute|worker_complete_due_work(uuid,uuid)|crewflow|true
+execute|worker_count_login_history_retention(interval)|PUBLIC|false
+execute|worker_count_login_history_retention(interval)|crewflow_app|true
+execute|worker_count_login_history_retention(interval)|crewflow|false
+execute|worker_count_user_session_retention(interval)|PUBLIC|false
+execute|worker_count_user_session_retention(interval)|crewflow_app|true
+execute|worker_count_user_session_retention(interval)|crewflow|false
 execute|worker_delete_expired_invited_user(uuid)|PUBLIC|false
 execute|worker_delete_expired_invited_user(uuid)|crewflow_app|false
 execute|worker_delete_expired_invited_user(uuid)|crewflow|false
@@ -713,6 +731,7 @@ owner|function|auth_find_users_by_email(citext)|rab_secure_owner|definer=true|se
 owner|function|auth_list_organisation_providers()|rab_secure_owner|definer=true|search_path=pg_catalog, core, pg_temp
 owner|function|begin_workspace_schema_attempt(uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|bootstrap_first_platform_admin(citext,text,text,citext,text)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
+owner|function|count_expired_notifications(interval,interval)|crewflow|definer=false
 owner|function|count_user_session_backfill_status()|rab_secure_owner|definer=true|search_path=pg_catalog, core, pg_temp
 owner|function|create_organisation(text,citext)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|current_org()|rab_secure_owner|definer=false
@@ -803,6 +822,7 @@ owner|function|payroll_run_event_insert_guard()|crewflow|definer=false
 owner|function|payroll_run_transition_guard()|crewflow|definer=false
 owner|function|provision_workspace(uuid)|crewflow|definer=true|search_path=pg_catalog, pg_temp
 owner|function|provision_workspace_schema(uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
+owner|function|purge_expired_notifications(interval,interval,integer,boolean)|crewflow|definer=false
 owner|function|purge_terminal_email_outbox(interval,integer)|crewflow|definer=true|search_path=pg_catalog, pg_temp
 owner|function|purge_terminal_push_delivery(interval,integer)|crewflow|definer=true|search_path=pg_catalog, pg_temp
 owner|function|purge_terminal_realtime_event(interval,integer)|crewflow|definer=true|search_path=pg_catalog, pg_temp
@@ -824,6 +844,7 @@ owner|function|resolve_membership_for_user(uuid)|rab_secure_owner|definer=true|s
 owner|function|resolve_released_host_label(text)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|resolve_workspace_by_host_label(text)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|role_wide_categories_guard()|crewflow|definer=false
+owner|function|secure_table_runtime_write_guard()|rab_secure_owner|definer=false
 owner|function|staff_document_guard()|crewflow|definer=false
 owner|function|staff_document_offer_block(uuid,text[],date)|crewflow|definer=true|search_path=pg_catalog, pg_temp
 owner|function|staff_document_record_scan(uuid,text)|crewflow|definer=true|search_path=pg_catalog, pg_temp
@@ -841,8 +862,12 @@ owner|function|worker_claim_push_dispatch(integer)|rab_secure_owner|definer=true
 owner|function|worker_claim_realtime_publish(integer)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|worker_claim_statement_dispatch(integer)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|worker_cleanup_auth_tokens(integer)|rab_secure_owner|definer=true|search_path=pg_catalog, core, pg_temp
+owner|function|worker_cleanup_login_history(interval,integer,boolean)|rab_secure_owner|definer=true|search_path=pg_catalog, core, pg_temp
 owner|function|worker_cleanup_oauth_transaction_state(integer)|crewflow|definer=true|search_path=pg_catalog, core, pg_temp
+owner|function|worker_cleanup_user_sessions(interval,integer,boolean)|rab_secure_owner|definer=true|search_path=pg_catalog, core, pg_temp
 owner|function|worker_complete_due_work(uuid,uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, core, pg_temp
+owner|function|worker_count_login_history_retention(interval)|rab_secure_owner|definer=true|search_path=pg_catalog, core, pg_temp
+owner|function|worker_count_user_session_retention(interval)|rab_secure_owner|definer=true|search_path=pg_catalog, core, pg_temp
 owner|function|worker_delete_expired_invited_user(uuid)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|worker_dispatch_claim_impl(text,integer,integer,integer)|rab_secure_owner|definer=false
 owner|function|worker_dispatch_pointer_email_trg()|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
@@ -1177,8 +1202,8 @@ table|job_role|crewflow_app|S,I,U,D
 table|job_role|crewflow|S,I,U,D,T,R,G
 table|login_handoff|crewflow_app|
 table|login_handoff|crewflow|
-table|login_history|crewflow_app|S,I,U,D
-table|login_history|crewflow|S,I,U,D
+table|login_history|crewflow_app|S,I
+table|login_history|crewflow|S,I
 table|manager_profile|crewflow_app|S,I,U,D
 table|manager_profile|crewflow|S,I,U,D,T,R,G
 table|manager_venue|crewflow_app|S,I,U,D
