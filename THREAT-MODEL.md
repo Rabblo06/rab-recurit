@@ -17226,6 +17226,7 @@ the `org-` prefix (including the bare stems `API`/`WWW`/`Crewflow` on the first 
   - Updated: `role-service-org-pin.spec.ts` (constructor), `lane-d-step-up-adoption` (three role rows leave the stale-session matrix; the MFA-enrolled test checks the grant directly instead of probing a role create), `account-security-sso` (P6 enrolled SSO test checks the grant directly).
 
 
+
 ## 2026-12-28 — Recruit §8 S8-1: extension objects named with their schema in four CLI lookups, plus a new ci-security rule `unqualified-extension` (owner H109 yes, 27 Dec 22:40; SQL-REVIEW §122 S8-1 as written; the rule counts as a GATE change, owner ruling)
 
 - **Surface:** `cache-flush`, `outbox-replay` and `shift-complete-settled` (`$1::citext` → `$1::public.citext`); `grant-platform-admin` (candidate lookup `u.email OPERATOR(public.=) $1::public.citext`, and `o.slug` likewise); `tools/check-workspace-table-qualified.cjs` rule `unqualified-extension`.
@@ -17431,6 +17432,7 @@ Reversal:   drop the `known` check in admit() so the account bucket is always ch
     - never during the page's own sign-in.
   - `MfaChallengeStep.spec.tsx`, `LoginHandoffLanding.spec.tsx` and `OAuthCallbackComplete.spec.tsx` pin the `ownSignIn` mark on the verify, enrolment confirm and exchange calls.
   - The e2e "multi-tab race 4" is unchanged.
+
 
 
 ## 2026-12-27 — H87: Team member actions (change role, suspend, reinstate) no longer ask for a step-up (lane h87, PR h87-3; owner decision H87, 26 Dec 22:38; no SQL)
@@ -17724,7 +17726,6 @@ Reversal:   unset the four variables.
   - `lane-d-step-up-adoption`: the eight rows leave the stale-session matrix, and `H87_NO_STEP_UP` lists exactly their eight actions (SMTP update and test, maintenance mode, queue retry and delete, organisation suspend and reactivate, email replay). `user.sessions.revoke` keeps its step-up and its row. A new check fails if a listed action still has a matrix row.
   - `lane-d-step-up-adoption`, mechanism tests: the "another session has no grant" probe now calls `assertRecentStepUp` directly, and the service-direct maintenance probe is a non-admin 403.
 
-
 ## 2026-12-27 — The platform-admin reset of another user's two-factor is removed (owner decision 27 Dec 2026 ~18:00 UTC, "remove the admin reset like Twenty"; branch feat/remove-admin-mfa-reset; no SQL, no migration)
 
 - **Surface removed:** `POST /rest/v1/admin/users/:userId/mfa/reset` (the handler in `MfaAdminController`, which stays
@@ -17767,6 +17768,7 @@ Reversal:   unset the four variables.
   place, each marked "corrected 2026-12-29, #569": the CEO-strips-a-platform-admin refusal ("mirroring the former admin
   reset") and the revoke-on-disable test gap. The removed `adminReset` also called `issuedCodes.revokeAllForUser`.
   Nothing else in main depended on that, and the break-glass reset (#580) must do the same revoke itself.
+
 
 
 ## 2026-12-27 — Admin Inspect needs the right AND two-factor, like Twenty (admin sign-in AS-12, owner H86 = (a) and H100; SQL-REVIEW §121 TW-4 rev 3, owner-approved H105 after its security review)
