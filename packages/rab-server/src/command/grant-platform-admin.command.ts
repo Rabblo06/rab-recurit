@@ -73,17 +73,19 @@ export class GrantPlatformAdminCommand extends CommandRunner {
     let orgFilter = '';
     if (options.org) {
       params.push(options.org);
-      orgFilter = `AND o.slug = $${params.length}`;
+      orgFilter = `AND o.slug OPERATOR(public.=) $${params.length}::public.citext`;
     }
 
     // Pre-auth lookup: no tenant context can exist yet, so it reads as the table owner, READ ONLY (O-2).
+    // Recruit §8 (S8-1): citext's case-insensitive `=` lives in `public`; it is named, so the match never depends on the
+    // session search_path (without `public` a bare `=` falls back to pg_catalog's case-sensitive text = text).
     const candidates = await inSecureOwnerTransaction(this.dataSource, { readOnly: true }, (manager) =>
       manager.query<Array<{ id: string; organisation_id: string; org_slug: string; email: string }>>(
         // sql-injection-reviewed: dynamic WHERE assembled only from literal fragments and $n / :named placeholders (values pushed to params); identifiers come from allow-lists. Reviewed 2026-11-04.
         `SELECT u.id, u.organisation_id, o.slug AS org_slug, u.email
            FROM core."user" u
            JOIN core.organisation o ON o.id = u.organisation_id
-          WHERE u.email = $1 AND u.deleted_at IS NULL ${orgFilter}`,
+          WHERE u.email OPERATOR(public.=) $1::public.citext AND u.deleted_at IS NULL ${orgFilter}`,
         params,
       ),
     );
@@ -122,7 +124,7 @@ export class GrantPlatformAdminCommand extends CommandRunner {
              VALUES ($1, NULL)
              ON CONFLICT (user_id) DO UPDATE
                SET granted_at = now(), granted_by = NULL, revoked_at = NULL, revoked_by = NULL,
-                   security_version = core.platform_admin.security_version + 1`,
+                   security_version = core.platform_admin.security_version + 1, can_impersonate = false`,
             [target.id],
           ),
         );
