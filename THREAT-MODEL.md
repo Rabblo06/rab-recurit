@@ -18057,3 +18057,82 @@ Reversal:   unset the four variables.
 - **Deploy guide:** the operator steps (save the CA as `${CREWFLOW_SECRETS_DIR}/do-pg-ca.crt`, delete the three old lines)
   are in `packages/rab-docker/docs/deploy/DIGITALOCEAN.md` §4.7b (with the upgrade commands for a server set up before), the
   §4.7 table, the names table, the restore drill and the checklist; no deploy is made by this change.
+
+## 2026-12-26 — H52: the bundled production Redis builds its `crewflow` ACL user from `REDIS_URL`; `CREWFLOW_REDIS_PASSWORD` and `_SHA256` are retired there (owner answer H52 / Q-ENV-C, 2026-12-26 07:40; branch feat/s5-env-h52-redis-acl-from-url; deploy configuration and gates only, no SQL)
+
+- **Surface:** `docker-compose.production.yml` and `docker-compose.external-db.yml` (`rab-redis`, `rab-api`, `rab-worker`), the
+  gate `scripts/compose-one-image.cjs` (`productionRedisAclProblems`), the CI runner `scripts/ci-restricted-redis.cjs` and
+  `ci-worker.yaml`. The image compose (ACL file) and the DigitalOcean shape are unchanged. The local-build, QA and
+  development files keep `CREWFLOW_REDIS_PASSWORD` as `requirepass` (not part of this change; see "Left out").
+- **Change:** rab-api, rab-worker and rab-redis receive the same required `${REDIS_URL:?...}`. The rab-redis entrypoint
+  accepts only `redis://crewflow:<password>@rab-redis:6379` with a password of 32+ lower-case hex characters, hashes it
+  (SHA-256, `printf | sha256sum`, a shell builtin feeding a pipe: never on a command line), fills the `crewflow` placeholder
+  with the hash, unsets `REDIS_URL` and the password before `exec`, and refuses (exit 64) anything else, with a message
+  that names the shape and never the value. The `default` user's per-start random hash and the PING-only `healthcheck`
+  user are unchanged. Measured on the pinned image (redis 7.4-alpine): bad user, short password and another host exit 64
+  with no value in the log; with the right URL `crewflow` authenticates, a wrong password is refused, `CONFIG` is
+  refused (NOPERM), `REDIS_URL` is absent from redis-server's (PID 1) environment and the password is in neither its
+  command line nor the container log.
+- **Gate:** rab-redis's environment is exactly `REDIS_URL` (the `:?` form) and `REDISCLI_AUTH=healthcheck`; rab-api and
+  rab-worker must carry the byte-identical expression; the entrypoint must keep the parse, the hex and 32+ rule, the
+  `unset REDIS_URL`, the hash line, the empty-digest refusals and `exit 64`; `CREWFLOW_REDIS_PASSWORD(_SHA256)` is refused
+  on every service of these two files. CI's restricted-Redis job now starts the production entrypoint with `-e REDIS_URL`
+  (value in the environment only), so the in-container hashing is what the 47 restricted suites log in through.
+- **Threats considered:**
+  - *An operator mistypes the hash (before) / the URL (now):* before, a hash not matching the password failed closed (the
+    app could not log in); now there is one value, so they cannot drift apart. A malformed URL refuses to start.
+  - *A percent-encoded password read differently by the shell and ioredis:* refused: hex only.
+  - *Pointing the app at another Redis through REDIS_URL* (security review of #506, L1; closed, not accepted): rab-redis
+    refuses it, and so do the API and the Worker on boot, without relying on `depends_on` (which OpenShip drops). Both
+    files pin the non-secret marker `CREWFLOW_BUNDLED_REDIS: "true"` on rab-api and rab-worker. With it set,
+    `bundledRedisUrlProblem` (`redis-connection-profiles.ts`, called from `redisUrlProductionProblem` in production env
+    validation) refuses any `REDIS_URL`, and any set `REDIS_QUEUE_URL`, that is not exactly the rab-redis entrypoint's
+    shape: user `crewflow`, host `rab-redis`, port 6379, 32+ lower-case hex, nothing else. A marker value other than
+    `true` is refused too, never read as "off". The message names the rule, never the value. `compose-one-image.cjs`
+    requires the literal `"true"` on both apps: missing, interpolated or any other value fails the gate. So the static pin
+    the review asked to keep is restored on the app side, and the gate is not loosened. With the marker unset (another
+    deploy shape with its own Redis), the general production rules apply unchanged.
+  - *REDIS_URL spreading to another service* (security review of #506, L2): `compose-credential-isolation.cjs` plants a
+    synthetic production `REDIS_URL`. It requires that the password appear only as `REDIS_URL` of rab-redis, rab-api and
+    rab-worker, that each of the three actually receives it, and that it appear nowhere outside a service's environment
+    (health check, command, entrypoint, labels), in both files. This is the same pattern as the database password checks.
+  - *A later edit logs or weakens the entrypoint while the gate stays green* (security review of #506, M1): the gate now
+    compares the whole script exactly; `set -x`, an echo of the URL or password, a forced `pw_ok`, a fixed password, a
+    re-export, a shadowed `exit`, a write to a file and a command appended to a required line are all refused (tests).
+  - *CI logs:* `ci-restricted-redis.cjs` redacts every 64-hex run in the Redis log it prints on a failed start (the app
+    hash is no longer computed or masked by the workflow).
+
+```
+SECURITY TRADE-OFF (H52): the Redis app password now enters the Redis container
+Decision:   rab-redis reads the plain password from REDIS_URL and hashes it inside the container at start, replacing
+            the owner-computed CREWFLOW_REDIS_PASSWORD_SHA256 (R2 (a): "the plain password never enters the Redis container").
+Reason:     owner answer H52 (2026-12-26): two fewer deploy keys, and the hash can no longer disagree with the password;
+            accepted on the condition that it is derived inside the container at start, never logged, never in the repo.
+Risk:       whoever can read rab-redis's container configuration (`docker inspect`, the platform's env view) now sees the
+            password; before, they saw only its hash. The same people could already read it on rab-api and rab-worker.
+Mitigation: REDIS_URL is unset before redis-server starts (not in PID 1's environment or arguments); the refusal message
+            never includes the value; the hash still exists only in memory; the gate compares the WHOLE entrypoint script
+            line for line (no line added, removed or reordered), and CI runs it.
+            Not covered: the container's own configured environment still holds REDIS_URL, so the health check process
+            and any `docker exec` into rab-redis inherit it (unset affects only what exec passes on).
+Reversal:   restore the CREWFLOW_REDIS_PASSWORD_SHA256 environment line and the previous entrypoint block (git history).
+```
+
+- **Left out (flagged):** the local-build, QA and development compose files still interpolate `CREWFLOW_REDIS_PASSWORD`
+  (`requirepass`). Changing them changes the owner's local `packages/rab-docker/.env`; it waits for a lead/owner call.
+- **Tests:** `compose-one-image.test.cjs`: the rendered entrypoint of BOTH files, run under `sh`, refuses 15 bad URLs
+  (missing, empty, no user, `default`, another host, another port, a path, `rediss`, an empty, short, upper-case,
+  percent-encoded, `@`-containing or space-containing password) with exit 64 and no value printed, and with a good URL
+  fills `crewflow` with the SHA-256 of the password, a fresh random `default` hash, and no `REDIS_URL` left; the gate
+  refuses a non-required or missing `REDIS_URL`, an extra rab-redis variable, a retired key on rab-redis or rab-worker, an
+  app URL that is not the same expression, and a dropped length rule or `unset`. `compose-credential-isolation`,
+  `staging/verify-image-compose`, `compose-owner-login` and the Redis ACL tool tests pass with the new sentinel.
+  L1: `redis-connection-profiles.spec.ts` covers, with the marker set, 14 refused shapes (wrong user, no user, wrong
+  host, another private host, wrong port, no port, `rediss`, a path, a trailing slash, a query, upper-case, short,
+  non-hex or no password), a refused `REDIS_QUEUE_URL` to another host, refused marker values (`''`, `false`, `0`,
+  `TRUE`, padded, `yes`), the marker unset leaving the general rules unchanged, and no value in any message.
+  `env.validation.redis.spec.ts` covers the same refusal through `validate`. `compose-one-image.test.cjs` covers the
+  marker deleted from rab-api or rab-worker, interpolated, `false` or empty. L2: `compose-credential-isolation.test.cjs`
+  covers `REDIS_URL` added to db-setup, the password in another key of db-harden, rab-api's `REDIS_QUEUE_URL` or
+  rab-redis's `REDISCLI_AUTH`, the password in a health check or a label, and a holder that no longer receives it. No
+  label prints the value.
