@@ -1,5 +1,6 @@
 import { releaseEarlyBootSignalGuard } from './engine/utils/early-boot-signal-guard'; // MUST stay the first import
 import 'dotenv/config';
+import './database/owner-login/one-url-env'; // One-URL plan §2: before anything reads PG_DATABASE_URL
 import './instrument';
 
 import { Logger } from '@nestjs/common';
@@ -11,6 +12,7 @@ import { DataSource } from 'typeorm';
 import { AppModule } from './app.module';
 import { EnvironmentService } from './engine/core-modules/environment/environment.service';
 import { assertRuntimeDbRole } from './engine/utils/assert-runtime-db-role';
+import { assertRuntimeSearchPathPinned } from './database/postgres/runtime-search-path';
 import { applyGlobalValidationPipe } from './engine/utils/global-validation-pipe';
 import { buildTrustProxyPredicate } from './engine/utils/trusted-proxy.util';
 import { buildCorsOptionsDelegate, WorkspaceOriginTrustService } from './engine/core-modules/workspace-host/workspace-origin-trust.service';
@@ -20,7 +22,7 @@ import { assertRuntimeDatabaseIdentity, RuntimeDbError } from './database/typeor
 import { runDatabaseBootGates } from './database/boot-checks/database-boot-gates';
 import { installSessionRoleResetOnDataSource } from './database/postgres/session-role-reset';
 import { startSecurityPostureMonitoring } from './engine/core-modules/health/security-readiness';
-import { reportPlatformAdminMfaOverride } from './engine/core-modules/environment/platform-admin-mfa-production';
+import { retiredSecondFactorSettingsWarning } from './engine/worker-shared/retired-second-factor-settings';
 import { isProductionRuntime } from './engine/core-modules/throttler/rate-limit-bypass';
 import { redisProductionWarnings } from './engine/core-modules/environment/env.validation';
 import { installHttpFirstShutdown } from './engine/utils/http-first-shutdown';
@@ -86,6 +88,8 @@ async function bootstrap(): Promise<void> {
   const app = await NestFactory.create(AppModule);
   opened.app = app;
   await assertRuntimeDbRole(app.get(DataSource), 'API server');
+  // H144 (a): the runtime pool's sessions must really start with the search_path pin (a pooler may drop startup options).
+  await assertRuntimeSearchPathPinned('API runtime pool', (sql) => app.get(DataSource).query(sql));
   // Owner-login architecture (Agent 3's controls): RESET ROLE on every checkout of the request pool (idempotent; the
   // tenant context installs it too), then the external security audit sink and the semantic posture monitor, whose drift
   // turns /readyz and /healthz 503 (security-readiness.ts; memory only). An invalid audit-sink configuration refuses to start.
@@ -118,19 +122,10 @@ async function bootstrap(): Promise<void> {
   // Step 6, owner decision 5d: a production Redis without a password (private network only) or with a password shorter than
   // 32 characters is a WARNING, never a refusal (env validation already refused a public Redis without password + TLS).
   for (const warning of redisProductionWarnings(process.env)) new Logger('Redis').warn(warning);
-  // Owner decision 2 + review of #327: env validation already refused a production start with platform-admin MFA off and
-  // no override; an active break-glass override is logged and audited here, every start (an unwritable event refuses).
-  await reportPlatformAdminMfaOverride({
-    env: {
-      AUTH_MFA_ENFORCE_PLATFORM_ADMIN: environmentService.get('AUTH_MFA_ENFORCE_PLATFORM_ADMIN'),
-      AUTH_MFA_PLATFORM_ADMIN_OVERRIDE_UNSAFE: environmentService.get('AUTH_MFA_PLATFORM_ADMIN_OVERRIDE_UNSAFE'),
-    },
-    // The same any-signal production predicate as env validation (NODE_ENV, RAB_RUNTIME_ENV or DB_TARGET).
-    production: environmentService.get('NODE_ENV') === 'production' || isProductionRuntime(process.env),
-    sink: securityMonitoring.sink,
-    processLabel: 'api process',
-    log: (line) => console.error(line), // eslint-disable-line no-console
-  }).catch(refuseStartup);
+  // Owner rules R.1 (26 Dec): the server-wide second-factor switches are retired; one that is still set is a warning, never
+  // a refusal (names only, never values).
+  const retiredSecondFactorWarning = retiredSecondFactorSettingsWarning(process.env);
+  if (retiredSecondFactorWarning) new Logger('TwoFactor').warn(retiredSecondFactorWarning);
   // HWS runtime cutover (Part 26; Part C4: on every start, HWS is the only mode): a hole in the registry, the entity/schema
   // classification, or the migrations-table qualification is refused here, before any request or job.
   await assertHwsStartupInvariants(app.get(DataSource)).catch(refuseStartup);
