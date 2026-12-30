@@ -9,8 +9,8 @@ import { PermissionGuard } from '../../../engine/guards/permission.guard';
 import { OrgAdminScopeGuard } from '../../../engine/guards/org-admin-scope.guard';
 import { AddNoteDto } from '../../identity/dto/add-note.dto';
 import { BulkEmailDto } from '../../staff/dto/bulk-email.dto';
+import { DestructiveActionBodyDto } from '../../staff/dto/destructive-action-body.dto';
 import { AssignVenueDto } from '../dto/assign-venue.dto';
-import { StepUpReauthDto } from '../../../engine/core-modules/auth/dto/step-up-reauth.dto';
 import { CreateManagerDto } from '../dto/create-manager.dto';
 import { InviteInitialManagerDto } from '../dto/invite-initial-manager.dto';
 import { ListManagersDto } from '../dto/list-managers.dto';
@@ -148,23 +148,23 @@ export class ManagerController {
     return this.managerService.unassignVenue(ctx, id, venueId);
   }
 
-  /** P2.8 — step-up reauth: `currentPassword` is required and verified before anything else runs. */
+  /** Owner decision H87: no password re-entry, like Twenty. An old client's `currentPassword` is accepted and ignored. */
   @Delete(':id')
   @UseGuards(OrgAdminScopeGuard) // decision 101: a workspace-less caller needs an explicit manager.manage grant (404)
   @HttpCode(HttpStatus.NO_CONTENT)
-  deleteUser(@AuthUser() ctx: AuthContext, @Param('id') id: string, @Body() dto: StepUpReauthDto) {
-    return this.managerService.deleteUser(ctx, id, dto.currentPassword);
+  deleteUser(@AuthUser() ctx: AuthContext, @Param('id') id: string, @Body() _body: DestructiveActionBodyDto) {
+    return this.managerService.deleteUser(ctx, id);
   }
 
   /**
-   * Owner 0g: GDPR erasure of an already deleted Manager account (anonymises the account row, keeps it for history). Step-up
-   * reauth: `currentPassword` is required; the service re-checks MANAGER_MANAGE and the CEO carve-out.
+   * Owner 0g: GDPR erasure of an already deleted Manager account (anonymises the account row, keeps it for history). The
+   * service re-checks MANAGER_MANAGE and the CEO carve-out. Owner decision H87: no password re-entry, like Twenty. An old client's `currentPassword` is accepted and ignored.
    */
   @Post(':id/erase-personal-data')
   @UseGuards(OrgAdminScopeGuard) // decision 101: a workspace-less caller needs an explicit manager.manage grant (404)
   @HttpCode(HttpStatus.NO_CONTENT)
-  erasePersonalData(@AuthUser() ctx: AuthContext, @Param('id', ParseUUIDPipe) id: string, @Body() dto: StepUpReauthDto) {
-    return this.managerService.erasePersonalData(ctx, id, dto.currentPassword);
+  erasePersonalData(@AuthUser() ctx: AuthContext, @Param('id', ParseUUIDPipe) id: string, @Body() _body: DestructiveActionBodyDto) {
+    return this.managerService.erasePersonalData(ctx, id);
   }
 
   /**
