@@ -1,5 +1,6 @@
 import { releaseEarlyBootSignalGuard } from '@rab/server/engine/utils/early-boot-signal-guard'; // MUST stay the first import
 import 'dotenv/config';
+import '@rab/server/engine/worker-shared/one-url-env'; // One-URL plan §2: derive only; the Worker never bootstraps
 import '@rab/server/instrument';
 
 import { Logger as NestLogger } from '@nestjs/common';
@@ -30,7 +31,7 @@ import { isProductionProcess, runDatabaseBootGates } from '@rab/server/database/
 import { coreDataSourceOptions } from '@rab/server/database/typeorm/core/core.datasource';
 import { installSessionRoleResetOnDataSource } from '@rab/server/database/postgres/session-role-reset';
 import { securityReady, startSecurityPostureMonitoring } from '@rab/server/engine/core-modules/health/security-readiness';
-import { createPgClient, createPgDataSource, pgClientConfig, probePgSessionAffinity, resolvePgEnvironmentCached, setPgProcessRole } from '@rab/server/database/postgres/index';
+import { assertRuntimeSearchPathPinned, createPgClient, createPgDataSource, pgClientConfig, probePgSessionAffinity, resolvePgEnvironmentCached, runtimeSearchPathPinned, setPgProcessRole } from '@rab/server/database/postgres/index';
 import { AttendanceQrService } from '@rab/server/modules/attendance/services/attendance-qr.service';
 import { QrImageService } from '@rab/server/modules/attendance/services/qr-image.service';
 import { NotificationService } from '@rab/server/modules/notification/services/notification.service';
@@ -195,6 +196,8 @@ function refuseStartup(error: unknown): never {
   const prefix =
     error instanceof Error && error.name === 'RuntimeDbError'
       ? '[runtime-db-guard] refused: '
+      : error instanceof Error && error.name === 'RuntimeSearchPathPinError'
+        ? '[search-path-pin] refused: '
       : error instanceof Error && error.name === 'HwsStartupError'
         ? '[hws-startup-guard] refused: '
         : error instanceof Error && (error.name === 'PgConfigError' || error.name === 'PgSessionProbeError')
@@ -428,6 +431,8 @@ async function bootstrap(): Promise<void> {
   //                       needs connection affinity (the five lock-holding scans).
   const runtimeDataSource = appContext.get(DataSource);
   await bootStep('runtime role check', () => assertRuntimeDbRole(runtimeDataSource, 'worker'));
+  // H144 (a): the runtime pool's sessions must really start with the search_path pin (a pooler may drop startup options).
+  await bootStep('runtime search_path pin', () => assertRuntimeSearchPathPinned('Worker runtime pool', (sql) => runtimeDataSource.query(sql)));
   // Owner-login architecture (Agent 3's pool safety): this pool comes from TypeOrmModule.forRoot, not the connection
   // factory, so RESET ROLE on checkout is installed here explicitly (idempotent).
   installSessionRoleResetOnDataSource(runtimeDataSource);
@@ -454,7 +459,8 @@ async function bootstrap(): Promise<void> {
   // explicit TLS object, application_name `crewflow-worker-lock`, idle-in-transaction timeout and an explicit max.
   const directDataSource = createPgDataSource(
     pg,
-    { endpoint: 'lock', purpose: 'lock', max: WORKER_DIRECT_POOL_MAX },
+    // Recruit §8 (S8-2): the same session search_path as the runtime pool (runtime-search-path.ts).
+    { endpoint: 'lock', purpose: 'lock', max: WORKER_DIRECT_POOL_MAX, pinnedSearchPath: runtimeSearchPathPinned() },
     { schema: 'core', entities: [], synchronize: false },
   );
   await bootStep('session-lock pool', () => directDataSource.initialize());
@@ -462,6 +468,8 @@ async function bootstrap(): Promise<void> {
   // Phase B (B5): pool metrics for the session-lock pool (internal metrics only; no credential, no tenant data).
   registerDataSourcePoolMetrics('worker-direct', directDataSource);
   await bootStep('session-lock role check', () => assertRuntimeDbRole(directDataSource, 'worker-direct'));
+  // H144 (a): the same boot check on the direct session-lock pool.
+  await bootStep('session-lock search_path pin', () => assertRuntimeSearchPathPinned('Worker session-lock pool', (sql) => directDataSource.query(sql)));
 
   const environmentService = appContext.get(EnvironmentService);
   const schedulerMode = environmentService.get('WORKER_SCHEDULER');
@@ -512,6 +520,8 @@ async function bootstrap(): Promise<void> {
     // Phase D-Q4b: trigger outcome counters on the fail-fast client (a Redis outage rejects at once, never queues).
     timerTriggerOutcomes: redisTimerTriggerOutcomeRecorder(scanTicksRedis),
     timerTriggers: appContext.get(TimerTriggerQueueService),
+    // #502 review L2: the audit-event consumer reuses this process's boot-time sink (one sink, one A12 warning).
+    securityAuditSink: securityMonitoring.sink,
   });
 
   // Processor discovery (BullMQ migration M2): every scan and consumer handler is a `@Process` method on a `@Processor`
@@ -883,6 +893,10 @@ async function bootstrap(): Promise<void> {
     runtime: provisioningRuntime,
     logger,
     actAsCrewflow: true,
+    // H144 option (ii): the orphan-check sessions are pinned like the runtime pools, and the gate checks it once.
+    ...(runtimeSearchPathPinned()
+      ? { orphanSearchPathPin: { assertPinned: (label: string, query: (sql: string) => Promise<unknown>) => assertRuntimeSearchPathPinned(label, query, true) } }
+      : {}),
     // XR-12: the daily drift and orphan checks run once per interval for the whole cluster (not at every start, not per replica).
     dailyLease: redisClusterIntervalLease(redis, `${hostname()}:${process.pid}`),
   }));
