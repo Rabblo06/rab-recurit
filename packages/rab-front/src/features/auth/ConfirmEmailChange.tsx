@@ -1,5 +1,5 @@
 import AuthLayout from './AuthLayout';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useSearchParams, Link } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import { api } from '../../shared/api';
@@ -7,13 +7,25 @@ import { s, ease, stepVariants } from './authStyles';
 import { getApiErrorMessage } from '../../shared/lib/apiError';
 
 /**
- * CF-04: the page behind the link mailed to a NEW sign-in address. Confirming proves control of that address; only then
+ * CF-04 / owner H103: the page behind the link mailed to a NEW sign-in address, after a person asked to change their
+ * own email (Settings → Profile; no one changes anyone else's). Confirming proves control of that address; only then
  * does the account's email change (and every existing session ends). Nothing happens until the person presses the
  * button, so a mail scanner that merely opens the link cannot confirm the change.
  */
+/** The server's text for the H123 refusal (#557); the same line as EmailChangeSection's `COPY.enrolFirst`. */
+export const ENROL_FIRST =
+  'Your organisation requires two-factor authentication. Set it up in Settings → Security, then request the email change again.';
+
 export default function ConfirmEmailChange() {
   const [params] = useSearchParams();
-  const token = params.get('token') ?? '';
+  // The token is read once and kept here; the address bar and this history entry lose it at once (as
+  // LoginHandoffLanding does), so it isn't left in history, a shared screenshot or a later Referer.
+  const tokenRef = useRef<string | null>(null);
+  if (tokenRef.current === null) tokenRef.current = params.get('token') ?? '';
+  const token = tokenRef.current;
+  useEffect(() => {
+    window.history.replaceState(null, '', window.location.pathname);
+  }, []);
   const [loading, setLoading] = useState(false);
   const [done, setDone] = useState(false);
   const [error, setError] = useState('');
@@ -25,8 +37,16 @@ export default function ConfirmEmailChange() {
       await api.post('/email-change/confirm', { token });
       setDone(true);
     } catch (err: any) {
+      // Owner H123: a 403 STEP_UP_MFA_ENROLMENT_REQUIRED (the organisation requires two-factor and the person hasn't set
+      // it up) gets the server's own text for it (#557), so it reads the same even if the message were filtered.
       const fallback = 'This confirmation link is invalid or has expired.';
-      setError(getApiErrorMessage(err, { fallback, messages: { unauthorized: fallback, not_found: fallback } }));
+      setError(
+        getApiErrorMessage(err, {
+          fallback,
+          messages: { unauthorized: fallback, not_found: fallback },
+          codes: { STEP_UP_MFA_ENROLMENT_REQUIRED: ENROL_FIRST },
+        }),
+      );
     } finally {
       setLoading(false);
     }
@@ -37,7 +57,7 @@ export default function ConfirmEmailChange() {
       {!token ? (
         <div>
           <h1 style={s.title}>This link is incomplete</h1>
-          <p role="alert" style={{ ...s.subtitle, ...s.errorText }}>Open the confirmation link from your email again, or ask your administrator to send a new one.</p>
+          <p role="alert" style={{ ...s.subtitle, ...s.errorText }}>Open the confirmation link from your email again, or send a new one from Settings → Profile.</p>
           <Link to="/login" style={s.backBtn}>← Back to sign in</Link>
         </div>
       ) : (
@@ -53,7 +73,7 @@ export default function ConfirmEmailChange() {
           ) : (
             <motion.div key="confirm" variants={stepVariants} initial="initial" animate="animate" exit="exit">
               <h1 style={s.title}>Confirm your new sign-in email</h1>
-              <p style={s.subtitle}>Your administrator asked to make this address the sign-in email for your account. Confirm it to finish the change.</p>
+              <p style={s.subtitle}>You asked to make this address the sign-in email for your account. Confirm it to finish the change.</p>
               {error && (
                 <motion.p role="alert" style={s.error} initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={ease}>
                   {error}
