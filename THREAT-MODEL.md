@@ -17155,6 +17155,37 @@ move to a free one. Unit `organisation-onboarding-slug.spec.ts`: exactly 50 quer
 the `org-` prefix (including the bare stems `API`/`WWW`/`Crewflow` on the first query); the exact-label `-2`; the
 `organisation` fallback.
 
+## 2026-12-27 — First sign-up becomes the platform admin: the public first-run route (owner decisions H66/H90 (a); SQL TW-11 approved as SQL-REVIEW-DB-PRS.md §117; branch tw-be/pr5-first-run-admin; ADMIN-SIGNIN-LIKE-TWENTY Row 1, PR 5)
+
+- **Surface:** `GET /rest/v1/auth/first-run` → `{ open }` and `POST /rest/v1/auth/first-run` → 201 `{ managerLoginUrl }` or 404 (`modules/identity/first-run/**`); the web page `/first-run` (`rab-front/src/features/auth/first-run/**`); migration `FirstRunPlatformAdmin1786724830000` with two new SECURITY DEFINER functions, `core.first_run_is_open()` and `core.first_run_create_platform_admin(...)`. **Removed:** the API's boot-time bootstrap (`PlatformAdminBootstrapOnBoot`) and the `BOOTSTRAP_ADMIN_EMAIL` / `_FIRST_NAME` / `_LAST_NAME` / `_ORG_SLUG` / `_ORG_NAME` keys (compose files, env examples, docs, e2e). The `bootstrap-admin` command stays for operators and now reads `--email` / `--first-name` / `--last-name` / `--org-slug` / `--org-name` flags (§117 Q2, option 1); `core.bootstrap_first_platform_admin` is unchanged.
+- **Twenty reference (fresh copy, behaviour only):** `twenty-server/src/engine/core-modules/auth/services/sign-in-up.service.ts:562` `hasServerAdmin()` (a `count` of users with `canAccessFullAdminPanel`), `:760` `shouldGrantServerAdmin = !(await this.hasServerAdmin())`, and the new user saved with `canImpersonate` / `canAccessFullAdminPanel` from it. Re-implemented, nothing copied. **Stricter than Twenty, on purpose:** the check and the inserts are one call under `pg_advisory_xact_lock(hashtext('rab_bootstrap_platform_admin'))` (Twenty's count-then-insert lets two racing sign-ups both become admins); only the platform-admin row is granted, not an impersonation right (H86); the route never reopens once any `platform_admin` row has existed (revoked included), and it is closed as soon as any organisation or user exists (§117 Q1, option 1).
+- **Actor → action → consequence considered:**
+  - *A stranger reaches the address before the owner signs up:* they become the platform admin. That is the trade-off below; the deploy-guide step "Sign up first, before sharing the address" is the mitigation, and the owner checks Admin panel → Admins afterwards.
+  - *Two sign-ups at the same moment (two replicas, a double click, an attacker racing the owner):* the second blocks on the advisory lock, then reads the committed rows and gets `CLOSED` → 404. The service runs the transaction at READ COMMITTED explicitly, so a raised database default isolation cannot leave the waiter on a pre-lock snapshot. Exactly one organisation, one user and one admin. The CLI bootstrap takes the same lock key, so the two paths cannot both create an admin either.
+  - *A sign-up after the first admin exists, or on an install with any organisation or user (an upgrade, a CEO-only seed):* `CLOSED` → 404 with exactly the body Nest gives an unknown route; nothing written, no audit row. `GET` answers `{ open: false }` and nothing else (no count, no email). The route's existence is public anyway (GET, and the guard, validation and rate-limit answers 403 / 400 / 415 / 429 / 503 come before the closed check); the 404 only keeps a closed POST from looking different from any other dead address. The closed check runs before the password is hashed, so a closed install spends no argon2 time on a stranger.
+  - *A database that is empty again later* (a restore that runs migrations before loading the data, a reset, a fresh staging or preview copy, a deploy nobody signed up on): the route is open again, because emptiness is the only gate. Covered by the same rule as the first start: keep the site private until the first account exists or the data is loaded. A switch or setup token to keep it shut would be a new owner decision.
+  - *An install whose only admin was revoked:* stays closed for good. Restoring an admin is the deliberate `grant-platform-admin` action, never a public sign-up.
+  - *Mass assignment:* the DTO has exactly five fields; with `forbidNonWhitelisted` a body carrying `organisationId`, `role`, `isPlatformAdmin`, `status` or anything else is a 400 before the service runs. `organisationId` never comes from the client: the function creates the organisation.
+  - *Forged cross-site POST:* `CredentialRequestProvenanceGuard` (JSON body, trusted Origin) runs before validation, as on the password sign-in.
+  - *Brute force or flooding:* the route throttle (5 per minute per IP for POST, 30 for GET, `@RateLimitRequired`, Redis down → 503) plus the Redis per-IP bucket shared with invitation redemption (`MEMBER_INVITE_RATE_REDEEM_PER_IP_PER_HOUR`), checked first in the service.
+  - *Weak password, bad input:* `checkPasswordStrength` (400) and argon2id (m=19456, t=2, p=1) in the service; the function re-checks every field and refuses anything malformed (22023, nothing written), including any hash that is not `$argon2id$`. The password never reaches the database or the audit row.
+  - *An organisation name that is a reserved, taken or released host label ("API", "WWW", "Crewflow", "Demo", a reserved prefix) — §161 A, owner 2026-12-30:* it never becomes the slug, and it never causes a 500. In `signUp()`, after validation and the hash and BEFORE the READ COMMITTED transaction, the §91 statement `SELECT core.organisation_slug_taken($1, $2) AS organisation_slug_taken` (byte-identical to onboarding's; candidate + the nil UUID) picks the first free candidate with the loop shared with onboarding (`engine/utils/organisation-slug.util.ts` `resolveUniqueOrganisationSlug`): a reserved prefix becomes `org-<base>`, then `<base>`, `<base>-2` … `<base>-50`, each cut to the function's 63 characters; after 50 refused candidates a 409 with the fixed onboarding text, and nothing is written. The check runs only on an open, therefore empty, install (a closed install returns before it), so there is no other tenant's slug to disclose; a slug the function's own shape check refuses (22023) is the generic 400 "Check the details and try again." with no SQL text. The §117 function call is unchanged; only the bound slug value changed. Tests: `first-run.service.spec.ts` (§161 A block: reserved labels → `org-*`, `demo` → `demo-2`, the `organisation` fallback, 409 after 50 with no transaction, the 63-character cuts, the check before the transaction, none on a closed install), `organisation-slug.util.spec.ts`, main's `organisation-onboarding-slug.spec.ts` unchanged, and `first-run-platform-admin.integration.spec.ts` ("API" is stored as `org-api`, and the §91 statement with that slug and the organisation's own id answers false).
+  - *A failure half-way (permission catalogue incomplete, audit refused):* one transaction holds the function's writes, the CEO role / membership / manager profile (the shared `ensureOperationalIdentity`, one copy for the CLI and the route) and both audit rows, so everything rolls back together and the route stays open.
+  - *Tenant isolation:* everything after the function runs under ordinary FORCE RLS with the new organisation and user bound (`bindCoreIdentityGucs`). With no context bound the runtime login reads zero rows of the new organisation (tested).
+  - *A session for the new admin:* none is issued. The person signs in on the normal sign-in page, where the limiter, two-factor and every other sign-in control apply.
+  - *Leftover `BOOTSTRAP_ADMIN_*` values:* never read. The API logs one warning naming them, never a value (H43: a warning, not a refusal); operator env files linted by `compose-owner-login.cjs --lint-env-file` accept them with a warning; committed compose files may not carry them. `BOOTSTRAP_ADMIN_PASSWORD` is still refused in every runtime process.
+- **Database privileges:** both functions are owned by `rab_secure_owner`, `SECURITY DEFINER`, `search_path = pg_catalog, pg_temp`, every name schema-qualified. EXECUTE: revoked from PUBLIC, granted to `crewflow_app` only (the runtime login reaches it through its membership); `crewflow` gets nothing. No table, column, policy, RLS or FORCE change; no role gains a table privilege, membership, BYPASSRLS or ownership; `crewflow_app` still cannot insert into `core.platform_admin` itself (tested). The functions write the three pre-auth tables through their existing owner-only definer policies, like `bootstrap_first_platform_admin` and `create_organisation`. `down()` drops both functions and deletes no data.
+- **SECURITY TRADE-OFF (owner decision H66/H90 (a); open to veto):**
+  - **Decision:** a public, unauthenticated route creates the platform admin while the install is empty.
+  - **Reason:** owner decision, "same as Twenty": the first person to sign up on an empty install becomes the admin; no `BOOTSTRAP_ADMIN_*` settings to configure, no operator command needed on a normal deploy.
+  - **Risk:** until the first sign-up, anyone who can reach the address can take the platform-admin place. A stranger who wins it holds platform-wide authority over every organisation created later.
+  - **Mitigation:** the deploy-guide step "Sign up first, before sharing the address" (sign up straight after the first start; keep the site private or behind a firewall until it is done; then check Admin panel → Admins shows only you, and wipe and start again if not). The route is inert on every install that has a platform admin, an organisation or a user, so the window is the minutes between the first start and the owner's sign-up. Concurrency cannot create two admins; the route never reopens; the account still needs the normal sign-in.
+  - **Reversal:** revert this PR's route and module (the functions can stay unused or be dropped by a new migration, which is SQL for the owner); the `bootstrap-admin --email …` command already covers an operator-only first admin.
+- **Changed provenance:** the `bootstrap-admin` command's audit row now says `via: 'cli_bootstrap'` (was `'env_bootstrap'`, no longer true); older rows keep the old value.
+- **Accepted residuals:** the new admin's email address is not proven (`email_verified_at` NULL, §117 Q4 option 1, like Twenty with email verification off); the person typed it and chose the password. Two-factor is not required to create the account (§117 Q3 option 1; every `AUTH_MFA_ENFORCE_*` flag stays off); the page tells the admin to turn it on.
+- **SQL:** TW-11 exactly as approved in §117. The migration's text is byte-identical to the approved UP and DOWN blocks, committed as `database/typeorm/core/first-run-platform-admin.approved-{up,down}.sql` and pinned by `first-run-platform-admin-sql.spec.ts`.
+- **Tests:** `first-run-platform-admin.integration.spec.ts` (disposable, fully migrated databases): grants and ownership; CREATED then CLOSED; 22023 refusals with nothing written; two concurrent calls with the second shown waiting on the advisory lock; revoked admin and organisation-only installs closed; service-level CREATED (ACTIVE user, argon2id, admin row, CEO identity, both audit rows), a second sign-up → null, rollback after a failure leaves the route open, concurrent sign-ups → one admin, no tenant leak. `first-run-route-closed.integration.spec.ts` (HTTP, AppModule): `{ open: false }`, 404 identical to an unknown route, 400 for extra fields, untrusted Origin refused. Unit: `first-run.service.spec.ts`, `first-run.controller.spec.ts` (DTO, 404 body, retired-key warning), `platform-admin-bootstrap.service.spec.ts` (flags); `bootstrap-admin*.integration.spec.ts` now use flags and prove the environment is never read; `compose-owner-login.test.cjs` (retired keys); web `FirstRun.spec.tsx`. Route inventory: both routes listed in `auth-route-inventory.integration.spec.ts` (that entry is the owner's H66/H90 (a) approval of a public route). Not covered by an HTTP test: the throttle and the Redis-down 503 on this route (the decorators match the password sign-in; the limiter is unit-tested). A separate security review found no critical or high issue; its medium point (empty-again databases) and low points (isolation, closed-route wording, the Origin test) are folded in above.
+
 ## 2026-12-28 — Recruit §8 S8-1: extension objects named with their schema in four CLI lookups, plus a new ci-security rule `unqualified-extension` (owner H109 yes, 27 Dec 22:40; SQL-REVIEW §122 S8-1 as written; the rule counts as a GATE change, owner ruling)
 
 - **Surface:** `cache-flush`, `outbox-replay` and `shift-complete-settled` (`$1::citext` → `$1::public.citext`); `grant-platform-admin` (candidate lookup `u.email OPERATOR(public.=) $1::public.citext`, and `o.slug` likewise); `tools/check-workspace-table-qualified.cjs` rule `unqualified-extension`.
@@ -19107,33 +19138,114 @@ Reversal:   unset the four variables.
 - **Fail closed:** every rule is the server's (`PlatformAdminService.setAccess`: never yourself, active admin target, reason, the actor's own two-factor and a fresh code, audited, ends open inspect sessions on turn-off). The client only hides what the server would refuse.
 - **Tests:** `features/settings/admin-panel/AdminInspectAccess.spec.tsx`: no column without the field; On/Off per row and no switch for yourself; turn on sends exactly `{ canImpersonate: true, reason, code }` with `_stepUpRetried`; turn off says sessions end; an admin without two-factor can send nothing; 409 self-change shows its line and changes nothing; 403 `STEP_UP_MFA_ENROLMENT_REQUIRED` switches the dialog to set-up-first; a wrong code; the `INSPECT_NOT_ALLOWED` line.
 
-## 2026-12-27 — First sign-up becomes the platform admin: the public first-run route (owner decisions H66/H90 (a); SQL TW-11 approved as SQL-REVIEW-DB-PRS.md §117; branch tw-be/pr5-first-run-admin; ADMIN-SIGNIN-LIKE-TWENTY Row 1, PR 5)
+## 2026-12-26 — Admin sign-in like Twenty, PR 7: two-factor is optional for everyone, platform admins included; admin rights take a fresh code (owner rules R.1 and R.4, 26 Dec 21:00; H100 built as (a), pending the owner; branch tw-be/pr7-two-factor-optional, stacked on #512; server only, no SQL)
 
-- **Surface:** `GET /rest/v1/auth/first-run` → `{ open }` and `POST /rest/v1/auth/first-run` → 201 `{ managerLoginUrl }` or 404 (`modules/identity/first-run/**`); the web page `/first-run` (`rab-front/src/features/auth/first-run/**`); migration `FirstRunPlatformAdmin1786724830000` with two new SECURITY DEFINER functions, `core.first_run_is_open()` and `core.first_run_create_platform_admin(...)`. **Removed:** the API's boot-time bootstrap (`PlatformAdminBootstrapOnBoot`) and the `BOOTSTRAP_ADMIN_EMAIL` / `_FIRST_NAME` / `_LAST_NAME` / `_ORG_SLUG` / `_ORG_NAME` keys (compose files, env examples, docs, e2e). The `bootstrap-admin` command stays for operators and now reads `--email` / `--first-name` / `--last-name` / `--org-slug` / `--org-name` flags (§117 Q2, option 1); `core.bootstrap_first_platform_admin` is unchanged.
-- **Twenty reference (fresh copy, behaviour only):** `twenty-server/src/engine/core-modules/auth/services/sign-in-up.service.ts:562` `hasServerAdmin()` (a `count` of users with `canAccessFullAdminPanel`), `:760` `shouldGrantServerAdmin = !(await this.hasServerAdmin())`, and the new user saved with `canImpersonate` / `canAccessFullAdminPanel` from it. Re-implemented, nothing copied. **Stricter than Twenty, on purpose:** the check and the inserts are one call under `pg_advisory_xact_lock(hashtext('rab_bootstrap_platform_admin'))` (Twenty's count-then-insert lets two racing sign-ups both become admins); only the platform-admin row is granted, not an impersonation right (H86); the route never reopens once any `platform_admin` row has existed (revoked included), and it is closed as soon as any organisation or user exists (§117 Q1, option 1).
-- **Actor → action → consequence considered:**
-  - *A stranger reaches the address before the owner signs up:* they become the platform admin. That is the trade-off below; the deploy-guide step "Sign up first, before sharing the address" is the mitigation, and the owner checks Admin panel → Admins afterwards.
-  - *Two sign-ups at the same moment (two replicas, a double click, an attacker racing the owner):* the second blocks on the advisory lock, then reads the committed rows and gets `CLOSED` → 404. The service runs the transaction at READ COMMITTED explicitly, so a raised database default isolation cannot leave the waiter on a pre-lock snapshot. Exactly one organisation, one user and one admin. The CLI bootstrap takes the same lock key, so the two paths cannot both create an admin either.
-  - *A sign-up after the first admin exists, or on an install with any organisation or user (an upgrade, a CEO-only seed):* `CLOSED` → 404 with exactly the body Nest gives an unknown route; nothing written, no audit row. `GET` answers `{ open: false }` and nothing else (no count, no email). The route's existence is public anyway (GET, and the guard, validation and rate-limit answers 403 / 400 / 415 / 429 / 503 come before the closed check); the 404 only keeps a closed POST from looking different from any other dead address. The closed check runs before the password is hashed, so a closed install spends no argon2 time on a stranger.
-  - *A database that is empty again later* (a restore that runs migrations before loading the data, a reset, a fresh staging or preview copy, a deploy nobody signed up on): the route is open again, because emptiness is the only gate. Covered by the same rule as the first start: keep the site private until the first account exists or the data is loaded. A switch or setup token to keep it shut would be a new owner decision.
-  - *An install whose only admin was revoked:* stays closed for good. Restoring an admin is the deliberate `grant-platform-admin` action, never a public sign-up.
-  - *Mass assignment:* the DTO has exactly five fields; with `forbidNonWhitelisted` a body carrying `organisationId`, `role`, `isPlatformAdmin`, `status` or anything else is a 400 before the service runs. `organisationId` never comes from the client: the function creates the organisation.
-  - *Forged cross-site POST:* `CredentialRequestProvenanceGuard` (JSON body, trusted Origin) runs before validation, as on the password sign-in.
-  - *Brute force or flooding:* the route throttle (5 per minute per IP for POST, 30 for GET, `@RateLimitRequired`, Redis down → 503) plus the Redis per-IP bucket shared with invitation redemption (`MEMBER_INVITE_RATE_REDEEM_PER_IP_PER_HOUR`), checked first in the service.
-  - *Weak password, bad input:* `checkPasswordStrength` (400) and argon2id (m=19456, t=2, p=1) in the service; the function re-checks every field and refuses anything malformed (22023, nothing written), including any hash that is not `$argon2id$`. The password never reaches the database or the audit row.
-  - *A failure half-way (permission catalogue incomplete, audit refused):* one transaction holds the function's writes, the CEO role / membership / manager profile (the shared `ensureOperationalIdentity`, one copy for the CLI and the route) and both audit rows, so everything rolls back together and the route stays open.
-  - *Tenant isolation:* everything after the function runs under ordinary FORCE RLS with the new organisation and user bound (`bindCoreIdentityGucs`). With no context bound the runtime login reads zero rows of the new organisation (tested).
-  - *A session for the new admin:* none is issued. The person signs in on the normal sign-in page, where the limiter, two-factor and every other sign-in control apply.
-  - *Leftover `BOOTSTRAP_ADMIN_*` values:* never read. The API logs one warning naming them, never a value (H43: a warning, not a refusal); operator env files linted by `compose-owner-login.cjs --lint-env-file` accept them with a warning; committed compose files may not carry them. `BOOTSTRAP_ADMIN_PASSWORD` is still refused in every runtime process.
-- **Database privileges:** both functions are owned by `rab_secure_owner`, `SECURITY DEFINER`, `search_path = pg_catalog, pg_temp`, every name schema-qualified. EXECUTE: revoked from PUBLIC, granted to `crewflow_app` only (the runtime login reaches it through its membership); `crewflow` gets nothing. No table, column, policy, RLS or FORCE change; no role gains a table privilege, membership, BYPASSRLS or ownership; `crewflow_app` still cannot insert into `core.platform_admin` itself (tested). The functions write the three pre-auth tables through their existing owner-only definer policies, like `bootstrap_first_platform_admin` and `create_organisation`. `down()` drops both functions and deletes no data.
-- **SECURITY TRADE-OFF (owner decision H66/H90 (a); open to veto):**
-  - **Decision:** a public, unauthenticated route creates the platform admin while the install is empty.
-  - **Reason:** owner decision, "same as Twenty": the first person to sign up on an empty install becomes the admin; no `BOOTSTRAP_ADMIN_*` settings to configure, no operator command needed on a normal deploy.
-  - **Risk:** until the first sign-up, anyone who can reach the address can take the platform-admin place. A stranger who wins it holds platform-wide authority over every organisation created later.
-  - **Mitigation:** the deploy-guide step "Sign up first, before sharing the address" (sign up straight after the first start; keep the site private or behind a firewall until it is done; then check Admin panel → Admins shows only you, and wipe and start again if not). The route is inert on every install that has a platform admin, an organisation or a user, so the window is the minutes between the first start and the owner's sign-up. Concurrency cannot create two admins; the route never reopens; the account still needs the normal sign-in.
-  - **Reversal:** revert this PR's route and module (the functions can stay unused or be dropped by a new migration, which is SQL for the owner); the `bootstrap-admin --email …` command already covers an operator-only first admin.
-- **Changed provenance:** the `bootstrap-admin` command's audit row now says `via: 'cli_bootstrap'` (was `'env_bootstrap'`, no longer true); older rows keep the old value.
-- **Accepted residuals:** the new admin's email address is not proven (`email_verified_at` NULL, §117 Q4 option 1, like Twenty with email verification off); the person typed it and chose the password. Two-factor is not required to create the account (§117 Q3 option 1; every `AUTH_MFA_ENFORCE_*` flag stays off); the page tells the admin to turn it on.
-- **SQL:** TW-11 exactly as approved in §117. The migration's text is byte-identical to the approved UP and DOWN blocks, committed as `database/typeorm/core/first-run-platform-admin.approved-{up,down}.sql` and pinned by `first-run-platform-admin-sql.spec.ts`.
-- **Tests:** `first-run-platform-admin.integration.spec.ts` (disposable, fully migrated databases): grants and ownership; CREATED then CLOSED; 22023 refusals with nothing written; two concurrent calls with the second shown waiting on the advisory lock; revoked admin and organisation-only installs closed; service-level CREATED (ACTIVE user, argon2id, admin row, CEO identity, both audit rows), a second sign-up → null, rollback after a failure leaves the route open, concurrent sign-ups → one admin, no tenant leak. `first-run-route-closed.integration.spec.ts` (HTTP, AppModule): `{ open: false }`, 404 identical to an unknown route, 400 for extra fields, untrusted Origin refused. Unit: `first-run.service.spec.ts`, `first-run.controller.spec.ts` (DTO, 404 body, retired-key warning), `platform-admin-bootstrap.service.spec.ts` (flags); `bootstrap-admin*.integration.spec.ts` now use flags and prove the environment is never read; `compose-owner-login.test.cjs` (retired keys); web `FirstRun.spec.tsx`. Route inventory: both routes listed in `auth-route-inventory.integration.spec.ts` (that entry is the owner's H66/H90 (a) approval of a public route). Not covered by an HTTP test: the throttle and the Redis-down 503 on this route (the decorators match the password sign-in; the limiter is unit-tested). A separate security review found no critical or high issue; its medium point (empty-again databases) and low points (isolation, closed-route wording, the Origin test) are folded in above.
+- **R.1, what changed.** The server-wide second-factor requirement is gone. `AUTH_MFA_ENFORCE_PLATFORM_ADMIN`,
+  `_ORGANISATION_OWNER`, `_INITIAL_MANAGER`, `_OTHER_WEB_USERS`, `AUTH_MFA_PLATFORM_ADMIN_OVERRIDE_UNSAFE` and
+  `AUTH_MFA_MOBILE_POLICY` are no longer schema properties. The production boot refusal that required
+  `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true` (and its break-glass override) is deleted. A leftover value only logs one
+  start-up warning in the API and the Worker, naming the variables and never their values
+  (`worker-shared/retired-second-factor-settings.ts`). `LoginSecondFactorPolicyService.requirementFor`: an enrolled
+  account is always challenged; otherwise set-up is forced only while the organisation's own "Require two-factor"
+  switch is on; otherwise nothing. Mobile sign-ins follow the same rule (the "exempt" policy is gone). The admin
+  bootstrap no longer refuses to create the first administrator when the enforcement flag is off. The admin panel no
+  longer lists the retired switches. Twenty: two-factor is optional per user, and a workspace can enforce it
+  (`isTwoFactorAuthenticationEnforced`); it has no server-wide switch either.
+- **Compose and gate (not in this PR).** The production and external-db compose files still pass the five variables,
+  and the owner-login compose gate still requires `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true`. The server ignores them
+  (one warning per start). PR 7b (tw-be/pr7b-retire-mfa-enforce-env, draft, owner question H102) removes them and the
+  gate rule.
+- **R.4, platform-admin rights.** `POST`/`DELETE /admin/platform-admins/:userId` now take `{ reason, code }`.
+  `PlatformAdminService.grant`/`revoke` (layer 2, so a direct call is held to it too) call
+  `StepUpReauthService.assertFreshCurrentCode`:
+  - an actor without two-factor → 403 `STEP_UP_MFA_ENROLMENT_REQUIRED` ("Set up two-factor authentication on your own
+    account to manage platform admins.");
+  - no code → 403 `STEP_UP_MFA_REQUIRED` ("Enter your two-factor authentication code to manage platform admins.");
+  - a wrong or already-used step → 403 `STEP_UP_MFA_INVALID`;
+  - only a TOTP code counts (no backup or recovery code), burned in its own transaction under the per-user factor
+    bucket; every refusal is ONE `auth.step_up_failed` row with its reason AND the action name
+    (`platform.admin.grant` / `platform.admin.revoke`, #529 review LOW-1), so it is never confused with a refused
+    backup-code or recovery step-up. The names are a separate audit type, not `STEP_UP_ACTIONS`, so no window grant
+    can ever satisfy them;
+  - a JSON `null` code is a missing code (403 `STEP_UP_MFA_REQUIRED`, no attempt spent), never a wrong one (#529
+    review INFO-3). The DTO does not pin the shape to six digits: that would turn the 403 `STEP_UP_MFA_INVALID` of a
+    malformed code into a 400.
+  The 300 s re-authentication window ('platform.admin.grant' / 'platform.admin.revoke') no longer counts, and the two
+  names left `STEP_UP_ACTIONS`. The order is: Admin Inspect refused, the actor is an active admin, a reason, never
+  yourself (revoke), then the code, then the locked transaction, so the cheaper refusals spend no code. Twenty:
+  `admin-panel-server-admin.service.ts:74-86` (`updateServerAdminAccess` → `assertFreshStepUpAuthenticationOrThrow`),
+  with the same two messages. Deliberate difference: Twenty skips the check when NODE_ENV is development; Crewflow never
+  does. Crewflow has no separate impersonation right (Admin Inspect is part of being a platform admin), so this one
+  check covers both "admin or impersonation rights" of R.4.
+- **Actor → action → consequence closed:** a hijacked platform-admin session (cookie or token theft) used to be able
+  to grant platform admin to an attacker-controlled account within 300 s of any re-authentication. It now also needs
+  the admin's authenticator, and an admin without one cannot grant or remove admins at all.
+
+```
+SECURITY TRADE-OFF
+Decision:   Two-factor is optional for platform administrators (owner rules R.1, 26 Dec 21:00, "like Twenty"). The
+            production boot refusal that forced AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true is removed.
+Reason:     The owner's rule: two-factor is optional for everyone, platform admins included; the only requirement is
+            an organisation's own switch. Twenty works the same way.
+Risk:       A platform administrator can sign in to the admin panel with a password (or SSO) alone. A phished or
+            reused password then opens every admin-panel read and the window-step-up actions (organisation suspension,
+            SMTP and maintenance settings, queue actions, Admin Inspect of any user) without a second factor. Before,
+            production refused to boot unless platform admins were forced to enrol.
+Mitigation: Granting or removing platform admin needs the actor's own fresh code and two-factor (R.4, H100 (a)), so
+            a password-only admin cannot create more admins; the window step-ups still need a password, SSO
+            re-authentication or a fresh sign-in, plus the code when the admin is enrolled; Twenty's sign-in limits;
+            argon2id; every admin action is audited with a reason; Admin Inspect is read-only and time-boxed; a platform
+            admin's session class is 24 h; an organisation can still require two-factor for its own members, and an
+            enrolled admin is always challenged.
+Reversal:   restore the requirement in LoginSecondFactorPolicyService.requirementFor for platform administrators (a
+            code change; the retired variables stay unread), or ask platform admins to turn on their organisation's
+            "Require two-factor" switch.
+```
+
+- **SQL:** none. No migration, no RLS or grant change.
+- **Tests:**
+  - unit: `login-second-factor-policy.service.spec.ts` (enrolled → verify; switch on → enroll; otherwise none; no env);
+    `retired-second-factor-settings.spec.ts` and `mfa-env.validation.spec.ts` (a retired name never refuses, production
+    included; the warning names variables, never values); `admin-config-mfa-tone.spec.ts`; the bootstrap spec (no
+    two-factor precondition); `platform-admin-fresh-code.spec.ts` (the fresh-code proof with Twenty's wording, no
+    window, nothing written on refusal, the cheaper refusals spend no code);
+  - integration: `admin-panel-followup` (grant and revoke with a fresh code; no code, the old window, a wrong code and a
+    replayed code are refused; an admin without two-factor is refused even after an SSO re-authentication; the service
+    refuses a direct call without a code; the two-admin race with codes), `lane-d-step-up-adoption` (a full step-up of
+    the session is no substitute for the code), `settings-abuse-cases`, `platform-admin-force-rls`,
+    `platform-admin-promotion-sessions`, `p1d-security-versions`, `admin-inspect-read-only`,
+    `audit-log-cross-organisation-identity` (all through the shared `helpers/fresh-totp.ts`); `lane-d-mobile-mfa` and
+    `mfa-totp-wave4` (the organisation switch is the only requirement, on mobile too); the bootstrap-at-boot specs (the
+    first administrator is created with two-factor off and signs in with a password).
+
+
+## PR 7b: the deploy files and the owner-login gate drop the retired two-factor settings (owner rules R.1, H102)
+
+Stacked on PR 7 (#529). PR 7 stopped the server reading `AUTH_MFA_ENFORCE_*`, `AUTH_MFA_PLATFORM_ADMIN_OVERRIDE_UNSAFE`
+and `AUTH_MFA_MOBILE_POLICY`; this PR removes them from the deploy files, the templates, the owner-login gate and the
+runbooks, so nothing tells an operator to set a value that does nothing.
+
+- **What changes:**
+  - `docker-compose.production.yml` and `docker-compose.external-db.yml` no longer pass the five retired names to
+    rab-api / rab-worker (`docker-compose.yml`'s comment is corrected); the env templates (`env/runtime.env.example`,
+    `digitalocean/env/runtime.env.digitalocean.example`, `digitalocean/env/compose.env.example`) no longer set
+    `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true`.
+  - `scripts/compose-owner-login.cjs` drops the decision-2 rule: the committed `${AUTH_MFA_ENFORCE_PLATFORM_ADMIN:-true}`
+    pin, the env-file "exactly true" check, the runtime.env "missing" check and the break-glass override check
+    (`platformAdminMfaProblems`, `PLATFORM_ADMIN_MFA_*`). No other gate rule changes; `AUTH_MFA_ENROLMENT_ENABLED` stays
+    a strict switch.
+  - Docs: `OWNER-LOGIN-DEPLOYMENT.md`, `DIGITALOCEAN.md`, `STAGING-ENVIRONMENT-RUNBOOK.md`, `ASVS-L2.md`,
+    `PENTEST-SCOPE.md`, `README.md`, `SECURITY.md`, `authentication-flow.mdx` describe R.1 instead of decision 2.
+- **Threat:** a deploy gate that no longer pins platform-admin two-factor could let production run without it. Not a
+  new risk: since PR 7 the server reads none of these names, so the pin protected nothing; the owner's accepted
+  trade-off is the PR 7 SECURITY TRADE-OFF block above. The gate now pins the new state instead: no deploy file passes a
+  retired name, and no template sets one (`compose-owner-login.test.cjs`, "R.1: no deploy file passes a retired
+  second-factor setting, and runtime.env needs none").
+- **Residual:** an operator's existing runtime.env may still carry a retired line. It is unread; the API and Worker log
+  a start-up warning naming it (names only, never values, `retired-second-factor-settings.ts`).
+- **SQL:** none. No migration, no RLS or grant change.
+- **Tests:** `compose-owner-login.test.cjs` 77/77, `compose-owner-login.full.test.cjs` 42/42, `node compose-owner-login.cjs`
+  PASS, `verify-digitalocean.test.cjs` 66/66 and `verify-digitalocean.cjs` PASS, the other compose tests pass;
+  `staging/verify-image-compose.test.cjs` 184/185 locally (the one failure, "R1: /dev (other than the /dev/null
+  default) is refused", also fails on PR 7's head locally and is unrelated to these files).
 

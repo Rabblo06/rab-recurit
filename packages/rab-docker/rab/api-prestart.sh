@@ -274,7 +274,7 @@ done
 # refused on the API start AND on the one-off CLI form (nothing reads it).
 for name in BOOTSTRAP_ADMIN_PASSWORD; do
   eval "value=\${$name:-}"
-  if [ -n "$value" ]; then refuse "$name must never be set on the api service: the first platform administrator is created without a password and activates through an emailed, expiring link. Remove it. Value not shown."; fi
+  if [ -n "$value" ]; then refuse "$name must never be set on the api service: no bootstrap password is ever read (the first platform administrator chooses their own password on the first-run sign-up page, or the bootstrap-admin command sends an emailed, expiring link). Remove it. Value not shown."; fi
 done
 # Security review of PR #230, L-1: an admin URL under ANY other name. No variable of the API but its own PG_DATABASE_URL may
 # hold a PostgreSQL URL: every other name whose value starts with postgres:// or postgresql:// (any case) is refused. Names

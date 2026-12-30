@@ -6,7 +6,7 @@ import {
   PLATFORM_ADMIN_CAN_IMPERSONATE_WRITE_SQL,
 } from '../../../database/typeorm/core/platform-admin-can-impersonate-sql';
 import { AuditAction, AuditService } from '../audit/audit.service';
-import { StepUpReauthService } from '../auth/services/step-up-reauth.service';
+import { FreshCodeAuditAction, StepUpReauthService } from '../auth/services/step-up-reauth.service';
 import { invalidateUserSessionCacheAfterCommit } from '../auth/services/user-session-cache-invalidation';
 import { AuthContext } from '../tenant/auth-context.interface';
 import { TenantContextService } from '../tenant/tenant-context.service';
@@ -81,10 +81,14 @@ export class PlatformAdminService {
    * Admin panel follow-up (B3, owner-approved 2026-10-25), in this order, each step throwing (fail closed):
    *   1. Admin Inspect refused; 2. the actor is an ACTIVE platform admin (layer 2); 3. a reason (trimmed, 3–500) → 400;
    *   4. revoke only: never yourself → 409 `PLATFORM_ADMIN_SELF_REMOVAL`;
-   *   5. a recent step-up of THIS session (`assertRecentStepUp`, 'platform.admin.grant' / 'platform.admin.revoke'):
-   *      a password step-up, an SSO re-authentication (so an admin WITHOUT a password can act) or a fresh sign-in, plus
-   *      the actor's own code ONLY when the actor is enrolled — there is no "actor must have MFA" rule. This replaces the
-   *      inline-password path (`assertCurrentPassword`), which an SSO-only admin could never satisfy;
+   *   5. owner rules R.4 (26 Dec) with H100 built as (a), like Twenty (`admin-panel-server-admin.service.ts:74-86`
+   *      `updateServerAdminAccess` → `assertFreshStepUpAuthenticationOrThrow`): the actor's own FRESH current
+   *      authenticator code in this request (`code`; `assertFreshCurrentCode`: a TOTP step strictly after the last one
+   *      used, never a backup or recovery code). An actor without two-factor is refused 403
+   *      `STEP_UP_MFA_ENROLMENT_REQUIRED` (set it up first); no code → 403 `STEP_UP_MFA_REQUIRED`. This replaces the
+   *      300 s re-authentication window ('platform.admin.grant' / 'platform.admin.revoke'). Deliberate difference: Twenty
+   *      skips the check when NODE_ENV is development; this never does. Crewflow has no separate impersonation right
+   *      (Admin Inspect is part of being a platform admin), so this covers both of R.4's "admin or impersonation rights";
    *   6. one transaction holding `PLATFORM_ADMIN_MEMBERSHIP_LOCK` (`pg_advisory_xact_lock`): every grant/revoke is
    *      serialised, the actor's status is re-read UNDER the lock, and a revoke that would leave no active platform admin
    *      is refused → 409 `LAST_PLATFORM_ADMIN`. Two admins revoking each other at the same moment therefore cannot both
@@ -96,12 +100,12 @@ export class PlatformAdminService {
    * `revokeSessionsForPrivilegedGrant`); revoke ends the demoted admin's inspect sessions (CF-02). Both audit rows carry
    * the reason.
    */
-  async grant(actorCtx: PlatformAdminActor, rawTargetUserId: string, input: { reason?: unknown }): Promise<{ granted: boolean; revokedSessions: number }> {
+  async grant(actorCtx: PlatformAdminActor, rawTargetUserId: string, input: PlatformAdminChangeInput): Promise<{ granted: boolean; revokedSessions: number }> {
     const reason = await this.preflight(actorCtx, input);
     if (!isUuid(rawTargetUserId)) throw new NotFoundException('User not found.');
     // #573 review M-1: one canonical (lower-case) id from here on; PostgreSQL's uuid compares case-insensitively.
     const targetUserId = rawTargetUserId.toLowerCase();
-    await this.stepUpReauth.assertRecentStepUp(stepUpCtxOf(actorCtx), 'platform.admin.grant');
+    await this.assertFreshCode(actorCtx, input?.code, 'platform.admin.grant');
     // Bound to the ACTOR's own organisation: `platform_admin`'s own policies never reference `current_org()`, but the audit
     // row must satisfy `audit_log`'s FORCEd `organisation_id = current_org()` policy in the same transaction.
     return this.tenantContext.runInTenantContext(
@@ -135,7 +139,7 @@ export class PlatformAdminService {
   }
 
   /** See `grant()`: same order, plus never yourself and never the last active platform admin (race-safe). */
-  async revoke(actorCtx: PlatformAdminActor, rawTargetUserId: string, input: { reason?: unknown }): Promise<{ revoked: boolean }> {
+  async revoke(actorCtx: PlatformAdminActor, rawTargetUserId: string, input: PlatformAdminChangeInput): Promise<{ revoked: boolean }> {
     const reason = await this.preflight(actorCtx, input);
     if (!isUuid(rawTargetUserId)) throw new NotFoundException('User not found.');
     // #573 review M-1: compare and use only the canonical id, so an upper-case own id is still "yourself".
@@ -143,7 +147,7 @@ export class PlatformAdminService {
     if (targetUserId === actorCtx.userId.toLowerCase()) {
       throw new ConflictException({ code: 'PLATFORM_ADMIN_SELF_REMOVAL', message: 'You can’t remove yourself as a platform admin. Ask another platform admin to do it.' });
     }
-    await this.stepUpReauth.assertRecentStepUp(stepUpCtxOf(actorCtx), 'platform.admin.revoke');
+    await this.assertFreshCode(actorCtx, input?.code, 'platform.admin.revoke');
     return this.tenantContext.runInTenantContext(
       { organisationId: actorCtx.organisationId, workspaceId: null, userId: actorCtx.userId, role: '' },
       async (manager) => {
@@ -177,6 +181,16 @@ export class PlatformAdminService {
         return { revoked: true };
       },
     );
+  }
+
+  /** Step 5 of grant/revoke (R.4, H100 (a)): the actor's own fresh authenticator code; two-factor required. */
+  private async assertFreshCode(actorCtx: PlatformAdminActor, code: string | null | undefined, action: FreshCodeAuditAction): Promise<void> {
+    // Every refusal's `auth.step_up_failed` row names the action (#529 review LOW-1).
+    await this.stepUpReauth.assertFreshCurrentCode(stepUpCtxOf(actorCtx), code, {
+      requiredMessage: ADMIN_CODE_REQUIRED_MESSAGE,
+      notEnabled: new ForbiddenException(ADMIN_NOT_ENROLLED),
+      action,
+    });
   }
 
   /**
@@ -255,6 +269,15 @@ export class PlatformAdminService {
     return requireReason(input?.reason);
   }
 }
+
+export type PlatformAdminChangeInput = { reason?: unknown; code?: string | null };
+
+/** Twenty's wording (`admin-panel-server-admin.service.ts:82-83`), with Crewflow's names. */
+const ADMIN_CODE_REQUIRED_MESSAGE = 'Enter your two-factor authentication code to manage platform admins.';
+const ADMIN_NOT_ENROLLED = {
+  code: 'STEP_UP_MFA_ENROLMENT_REQUIRED',
+  message: 'Set up two-factor authentication on your own account to manage platform admins.',
+} as const;
 
 export type PlatformAdminActor = Pick<AuthContext, 'userId' | 'organisationId'> & Partial<Pick<AuthContext, 'workspaceId' | 'sessionId' | 'inspectedBy'>>;
 

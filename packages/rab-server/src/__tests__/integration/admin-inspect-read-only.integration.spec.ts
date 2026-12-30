@@ -11,6 +11,7 @@ import { PasswordHashingService } from '../../engine/core-modules/auth/services/
 import { PlatformAdminService } from '../../engine/core-modules/platform-admin/platform-admin.service';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
 import { createAdminDataSource } from './helpers/admin-datasource';
+import { FreshTotpCodes } from './helpers/fresh-totp';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
@@ -186,14 +187,12 @@ describeIfDb('CF-02 Admin Inspect read-only, current authority and expiry (integ
     const sessionId = await startInspect(secondToken, target.userId);
     expect((await profileAs(secondToken, sessionId)).body.id).toBe(target.userId);
 
-    // Admin panel follow-up (B3): revoke takes a reason and a fresh step-up of the actor's session (no inline password).
-    // The admin is enrolled (AS-12), so a password sign-in would be challenged: act from its fresh two-factor session.
-    const adminSid = (JSON.parse(Buffer.from(adminToken.split('.')[1]!, 'base64url').toString('utf8')) as { sid: string }).sid;
-    await platformAdmin.revoke(
-      { organisationId: admin.organisationId, workspaceId: admin.workspaceId, userId: admin.userId, sessionId: adminSid },
-      second.userId,
-      { reason: 'cf02 demotion test' },
-    );
+    // Owner rules R.4 (H100 (a)): revoke takes a reason and the actor's own fresh authenticator code, so the actor is a
+    // third admin with two-factor (enrolling `admin` would turn every later password sign-in of it into a challenge).
+    const actor = await factory.createInternalManager(org, { platformAdmin: true, label: 'cf02c', permissions: [PermissionFlag.STAFF_CREATE, PermissionFlag.STAFF_VIEW] }); // same set as `second`: one canonical role, one permission set
+    const totp = new FreshTotpCodes(app, factory);
+    const { ctx } = await totp.enrol(actor);
+    await platformAdmin.revoke(ctx, second.userId, { reason: 'cf02 demotion test', code: await totp.code(actor) });
 
     const after = await profileAs(secondToken, sessionId);
     expect(after.status).toBe(200);

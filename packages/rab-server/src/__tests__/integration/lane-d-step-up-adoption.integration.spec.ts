@@ -161,9 +161,9 @@ describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
       { token: adminToken, actor: admin, method: 'patch', path: `/rest/v1/admin/organisations/${org.id}/settings/security`, body: { passwordAuthEnabled: true }, action: 'organisation.auth_providers.update' },
       // SMTP-TLS-01 follow-up (#373 review F1): the SMTP test can use the stored password, so it needs a fresh step-up too.
       { token: capable2fa.token, actor: capable, method: 'post', path: `/rest/v1/admin/inspect/${capableTarget.userId}`, action: 'platform.admin_inspect.start', mfa: true },
-      // Admin panel follow-up (B3 / P7): platform-admin membership, suspension, sign-out-everywhere, queue actions, replay.
-      { token: adminToken, actor: admin, method: 'post', path: `/rest/v1/admin/platform-admins/${someone}`, body: { reason: 'stale probe' }, action: 'platform.admin.grant' },
-      { token: adminToken, actor: admin, method: 'delete', path: `/rest/v1/admin/platform-admins/${someone}`, body: { reason: 'stale probe' }, action: 'platform.admin.revoke' },
+      // Admin panel follow-up (B3 / P7): suspension, sign-out-everywhere, queue actions, replay. Platform-admin grant/revoke
+      // are no longer window step-ups (owner rules R.4, H100 (a): the actor's own fresh code in the request), so they
+      // are tested in admin-panel-followup and below, not in this matrix.
       { token: adminToken, actor: admin, method: 'post', path: `/rest/v1/admin/users/${staff.userId}/sessions/revoke`, body: { reason: 'stale probe' }, action: 'user.sessions.revoke' },
       // AI Phase 1 (AI-F2): the per-organisation AI switch.
       { token: adminToken, actor: admin, method: 'put', path: `/rest/v1/admin/ai/organisations/${org.id}/setting`, body: { enabled: true, reason: 'stale probe' }, action: 'organisation.ai.update' },
@@ -338,10 +338,9 @@ describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
     await expect(stepUp.assertRecentStepUp({ ...base, sessionId: adminFresh.sessionId })).rejects.toMatchObject({ response: { code: 'STEP_UP_REQUIRED' } });
   });
 
-  it('platform-admin grant (formerly a legacy password site, now step-up): an enrolled platform admin needs THIS session\'s step-up WITH the code; an inline password is refused', async () => {
-    // Admin panel follow-up (B3): the route no longer takes `currentPassword` (400 under forbidNonWhitelisted); it requires
-    // a recent step-up of this session that included the actor's code because the actor is enrolled.
-    overrides.AUTH_STEP_UP_MFA_FOR_LEGACY_ACTIONS = true;
+  it('platform-admin grant (formerly a legacy password site, then a window step-up): the actor\'s own fresh code in the request; a step-up of the session is no substitute; an inline password is refused', async () => {
+    // Owner rules R.4 (H100 (a), like Twenty's updateServerAdminAccess): the route takes `code` (the actor's current
+    // authenticator code, a step not used before); `currentPassword` is a 400 under forbidNonWhitelisted.
     const { managers } = await factory.createOrganisationWithManagers(1, { permissions: 'production', workspace: true, label: 'ldsulg', firstIsPlatformAdmin: true });
     const pa = managers[0]!;
     const target = (await factory.createOrganisationWithManagers(1, { permissions: 'production', label: 'ldsulgt' })).managers[0]!;
@@ -353,9 +352,12 @@ describeIfDb('lane D — step-up on sensitive operations (integration)', () => {
     expect(inline.status).toBe(400);
     const missing = await http().post(`/rest/v1/admin/platform-admins/${target.userId}`).set(bearer(setup)).send({ reason: 'needs the code' });
     expect(missing.status).toBe(403);
-    expect(missing.body).toMatchObject({ code: 'STEP_UP_REQUIRED', mfa: true });
+    expect(missing.body).toMatchObject({ code: 'STEP_UP_MFA_REQUIRED' });
+    // A full step-up of this session WITH the code (the old proof) does not stand in for the code in the request.
     expect((await stepUpWith(setup, { currentPassword: pa.password, code: codeAt(secret, 0) })).status).toBe(200);
-    const granted = await http().post(`/rest/v1/admin/platform-admins/${target.userId}`).set(bearer(setup)).send({ reason: 'stepped up with code' });
+    expect((await http().post(`/rest/v1/admin/platform-admins/${target.userId}`).set(bearer(setup)).send({ reason: 'window only' })).body.code).toBe('STEP_UP_MFA_REQUIRED');
+    // The step-up spent the current step, so the next fresh one is the following step (inside the ±1 window).
+    const granted = await http().post(`/rest/v1/admin/platform-admins/${target.userId}`).set(bearer(setup)).send({ reason: 'fresh code', code: codeAt(secret, 1) });
     expect([200, 201]).toContain(granted.status);
     await owner.query(`DELETE FROM core.platform_admin WHERE user_id = $1`, [target.userId]);
   });

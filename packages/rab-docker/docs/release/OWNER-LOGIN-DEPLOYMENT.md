@@ -174,7 +174,7 @@ Helm chart, with the Crewflow controls kept where Twenty has none:
    Then render the files you will start, e.g. `$P config -q`.
 5. **Start:** `$P up -d --wait --wait-timeout 1200`. `db` becomes healthy first (its first start creates the CA and the server certificate). `db-setup` runs the bootstrap child (`[owner-bootstrap] crewflow_owner is ready (created).`, then `db-setup: done`) and exits 0; `$P logs db-setup` shows it. The API then builds the `crewflow_owner` URL, runs the check-first migration child under the lock (bootstrap, the whole chain, then the post-checks), registers the job schedulers, and serves only after it succeeds; a first-install failure never serves. The fresh chain took ~40 s on local PG16, NOT TESTED on any managed provider. The API has a 900 s `start_period`. The Worker follows a healthy API and Redis.
 6. **First platform admin: sign up first, before sharing the address** (owner decision H66/H90 (a)).
-   - **The first sign-up (no setting, no command).** Straight after the first start, open the site yourself and create the first account at `/first-run` (your name, your email, a strong password, your organisation's name). The first account on an EMPTY install (no platform admin, organisation or user yet) becomes the platform admin; once it exists the page closes for good (`GET /rest/v1/auth/first-run` answers `{ "open": false }` and the POST answers 404). Until you do it, anyone who can reach the address could take that place, so do it before you give the address to anyone or point a public domain at it, or keep the site behind your firewall or a private network until it is done. Two sign-ups at the same moment create one admin (an advisory lock in the database). Then sign in on the normal sign-in page, enrol your authenticator, and check Admin panel → Admins shows only you; if anyone else is listed, stop, wipe the database and start again. There is no first-admin variable: the former `BOOTSTRAP_ADMIN_EMAIL` / `_FIRST_NAME` / `_LAST_NAME` / `_ORG_SLUG` / `_ORG_NAME` are retired (nothing reads them; the API logs one warning naming any that is still set, and the env-file lint warns too). `BOOTSTRAP_ADMIN_PASSWORD` still refuses the start (exit 64).
+   - **The first sign-up (no setting, no command).** Straight after the first start, open the site yourself and create the first account at `/first-run` (your name, your email, a strong password, your organisation's name). The first account on an EMPTY install (no platform admin, organisation or user yet) becomes the platform admin; once it exists the page closes for good (`GET /rest/v1/auth/first-run` answers `{ "open": false }` and the POST answers 404). Until you do it, anyone who can reach the address could take that place, so do it before you give the address to anyone or point a public domain at it, or keep the site behind your firewall or a private network until it is done. Two sign-ups at the same moment create one admin (an advisory lock in the database). Then sign in on the normal sign-in page and check Admin panel → Admins shows only you; if anyone else is listed, stop, wipe the database and start again. There is no first-admin variable: the former `BOOTSTRAP_ADMIN_EMAIL` / `_FIRST_NAME` / `_LAST_NAME` / `_ORG_SLUG` / `_ORG_NAME` are retired (nothing reads them; the API logs one warning naming any that is still set, and the env-file lint warns too). `BOOTSTRAP_ADMIN_PASSWORD` still refuses the start (exit 64). Two-factor is optional for the new administrator (owner rules R.1, 2026-12-26: see "Two-step sign-in (MFA)" in section 7); setting it up is recommended, and adding a second platform admin later needs it.
    - **Or with the command (operator alternative).** Once the API is healthy, run the existing `bootstrap-admin` command **once**, as a one-off container of the API service: the same image, the same owner login (rab-api's entrypoint builds the `crewflow_owner` URL from db-setup's files; it never sees `PG_ADMIN_URL`; `database.env` still supplies the optional `CREWFLOW_DEPLOYMENT_ENVIRONMENT` / `CREWFLOW_DEPLOYMENT_ID`) and the same runtime config (`runtime.env`). The command creates the admin from an email address and sends an **activation link**; it takes no password.
    - Inputs, as command flags (not variables): `--email` (required); optional `--first-name`, `--last-name`, `--org-slug`, `--org-name`.
    - The CLI requires **per-invocation command authority**: `DB_TARGET=production` and `ALLOW_PRODUCTION_DB_COMMANDS=true`, given on this one-off run ONLY, never in any service environment or env file.
@@ -1012,66 +1012,35 @@ Use plain Docker Compose (`OWNER-LOGIN-ORACLE-VM-PLAN.md`).
   - Worker: 1.5 GB, with the native PDF budget rule from #61 (`PDF_NATIVE_MEMORY_BUDGET_MB`).
   - Redis: 640 MB.
 
-### Two-step sign-in (MFA) rollout (owner decision 2, 2026-11-21)
+### Two-step sign-in (MFA) (owner rules R.1, 2026-12-26; replaces owner decision 2 of 2026-11-21)
 
-Enforcement means: a covered user who has no authenticator app is asked to set one up during that sign-in (nobody is
-locked out). A user who lost their phone signs in with one of their own recovery codes (and, once #511/#512 ship, with a
-one-time recovery code a platform admin issues). There is no reset of another account's two-factor: it was removed on 27
-Dec 2026 (owner decision, like Twenty).
-Someone who enrolled voluntarily is always asked for the code on web sign-in, whatever the switches say. The switches are
-strict `true`/`false` on rab-api (anything else refuses the boot). The code default of all four is `false`; only step 1 is
-a committed production default. **Steps 2 and 3 are the owner's changes on the server, made on the dates below; agents
-never change them, and the compose defaults for them stay `false`.**
+Two-step sign-in is **optional for everyone, platform administrators included**, like Twenty. There is no server-wide
+switch: `AUTH_MFA_ENFORCE_PLATFORM_ADMIN`, `AUTH_MFA_ENFORCE_ORGANISATION_OWNER`, `AUTH_MFA_ENFORCE_INITIAL_MANAGER`,
+`AUTH_MFA_ENFORCE_OTHER_WEB_USERS`, `AUTH_MFA_PLATFORM_ADMIN_OVERRIDE_UNSAFE` and `AUTH_MFA_MOBILE_POLICY` are retired.
+rab-api and rab-worker no longer read them and no longer refuse to boot over them; a value still set logs one
+`[two-factor] WARNING` line at start (names only). **On an existing server, remove those lines from `runtime.env` (and
+the platform's rab-api / rab-worker variables), lint the file, then `docker compose up -d`.** The gate no longer requires
+any of them.
 
-- [x] **Step 1, now: platform administrators.** `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true` on rab-api.
-  `docker-compose.production.yml` defaults it to `true`; for `docker-compose.image.yml` it is the active line in
-  `env/runtime.env.example`, so copy it into `${CREWFLOW_SECRETS_DIR}/runtime.env` (an existing `runtime.env` written
-  before this change does NOT have it: add the line, lint the file, then `docker compose up -d`). The first platform admin
-  (the first sign-up at `/first-run`, or `bootstrap-admin`) is asked to enrol an authenticator at its first sign-in. **Fail closed (review of #327):** rab-api and
-  rab-worker refuse to boot in production with it off or missing (env validation), and the gate refuses it too:
-  `compose-owner-login.cjs` fails on a committed value that is not `true`, and `--lint-env-file runtime` fails on a
-  `runtime.env` that does not set it to exactly `true`. The only exception is the audited break-glass override below.
-  Check: Admin panel, Configuration, MFA shows enforcement on for platform admins; a platform admin without an
-  authenticator is asked to enrol at the next sign-in. **Keep at least two platform admins, both enrolled, from this step
-  on** (`grant-platform-admin` on a second active, email-verified manager account), so the platform is never left with no
-  admin who can sign in (owner H119, 27 Dec 2026). One admin can NOT reset the other's two-factor; see the break-glass
-  recovery below.
+- **The only requirement:** an organisation's own "Require two-factor" switch (its CEO or a platform admin turns it on;
+  stored in the database, audited). While it is on, every member without an authenticator is asked to set one up at
+  their next sign-in (nobody is locked out), and nobody in it can turn two-factor off.
+- **Someone who set it up** is always asked for the code at sign-in, whatever the switch says. Turning your own
+  two-factor off signs you out on every device.
+- **Granting or removing platform admin** needs the acting admin's own fresh authenticator code, so an admin who wants to
+  add a second admin sets up two-factor first. **Keep at least two platform admins, both with two-factor**, so one can
+  always issue a recovery code for the other. One admin can NOT reset the other's two-factor: that reset was removed on
+  27 Dec 2026 (owner decision, like Twenty).
   Admin Inspect also needs that second admin (owner H128 (b)): every admin starts without the Inspect right and no admin
   can give it to themselves, so one admin gives it to the other (Admin panel, Platform admins, a fresh authenticator code).
-- [ ] **Step 2, at the DigitalOcean move, before any real data: organisation owners and the Initial Manager.** On rab-api
-  set `AUTH_MFA_ENFORCE_ORGANISATION_OWNER=true` (role `ceo`) and `AUTH_MFA_ENFORCE_INITIAL_MANAGER=true` in the new
-  server's `runtime.env` (or the platform's rab-api variables), lint, deploy. Before the switch: tell those users they will
-  be asked to set up an authenticator app at their next sign-in and to keep their recovery codes, and make sure at least
-  two platform admins are enrolled (step 1) and know the lost-phone path (the user's own recovery codes; once #511/#512
-  ship, a one-time recovery code a platform admin issues). After: sign in as one owner and one Initial Manager in a test organisation and
-  confirm the enrol prompt, then a code prompt on the next sign-in.
-- [ ] **Step 3, about 4 weeks after step 2: every other web-console user** (managers, custom roles, organisation admins).
-  `AUTH_MFA_ENFORCE_OTHER_WEB_USERS=true` on rab-api. Only once the lost-phone recovery path has been used for real at
-  least once (step 2's support load). Decision 5 (payroll approval needs a 2FA check) depends on this step: a payroll approver must
-  have MFA set up.
-- [ ] **Step 4: mobile staff and Venue Managers are not forced.** `AUTH_MFA_MOBILE_POLICY` stays `exempt`: the mobile app
-  has no enrol-at-sign-in screen yet. Revisit only after mobile enrolment is built (optional follow-up of decision 2).
+- **Payroll approval** still needs a fresh two-factor code (decision 5); an approver must have set it up.
 
-Rollback of steps 2 and 3: set that switch back to `false` and redeploy. Nobody's enrolment is removed; enrolled users
-keep being asked for the code. Step 1 has no plain rollback in production: see the override below.
-
-**Break-glass recovery: the only platform admin lost the authenticator AND the recovery codes.** Setting
-`AUTH_MFA_ENFORCE_PLATFORM_ADMIN=false` does **not** help: that account is enrolled, and an enrolled user is always asked for
-the code whatever the switches say. The path is a second account:
-1. `grant-platform-admin` (owner CLI one-off on rab-api, section 7 "Operations commands") on a second ACTIVE,
-   email-verified account that has a manager profile.
-2. That account signs in and enrols an authenticator (forced by step 1).
-3. **Correction (27 Dec 2026):** the second account can NOT reset the locked-out admin's two-factor. There is no reset of
-   another account's two-factor in Crewflow any more (owner decision 27 Dec 2026, like Twenty: `POST
-   /rest/v1/admin/users/:userId/mfa/reset` was removed and answers 404). Even before that, a reset of another ACTIVE platform
-   administrator was always refused (409 `MFA_RESET_REQUIRES_SECOND_ADMIN`), so this step never worked for this case.
-4. What is true today: the locked-out admin gets back in only with one of their own recovery codes.
-5. If none is left: the owner decided (H119 (a), 27 Dec 2026, like Twenty's server commands) on an audited command run only
-   from the server's shell, never over HTTP. It resets two-factor for one named, active platform admin only, and is written
-   to the audit log and the external audit sink. It is built in its own PR; until that PR merges and this runbook names the
-   command, there is no tested procedure. Do not improvise one with database changes. The second account (steps 1-2) still
-   lets you operate the platform meanwhile. **Always keep a second enrolled platform admin**, so this command is never the
-   only way back in; revoke a temporary grant later.
+**Lost phone:** the person uses one of their own backup codes, or their CEO or a platform admin issues them a one-time
+recovery code (Admin panel or Members; the issuer needs their own two-factor and a fresh code; audited). Using it turns
+the person's two-factor off so they set it up again. **The only platform admin lost the authenticator AND the backup
+codes:** `grant-platform-admin` (owner CLI one-off on rab-api, section 7 "Operations commands") on a second ACTIVE,
+email-verified manager account; that account signs in, sets up two-factor, issues a recovery code for the
+locked-out admin; then revoke the temporary grant if you want.
 
 **Break-glass from the server shell: `mfa:break-glass-reset` (owner decision H119, 27 Dec).** When there is no second
 enrolled platform admin, an operator with shell access to the server resets the locked-out admin's two-factor with an
@@ -1090,14 +1059,6 @@ prints ids and counts only, never a code or a secret. The admin then signs in wi
 
 **Keep a second platform admin.** Always keep at least two platform admins with two-factor on, so that a lost phone is
 recovered with a recovery code or by the other admin, and the server-shell break-glass above stays a last resort.
-
-**The override (last resort, audited):** `AUTH_MFA_PLATFORM_ADMIN_OVERRIDE_UNSAFE=<a written reason, at least 20
-characters, e.g. the incident number>` in `runtime.env`, together with `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=false`, lets rab-api
-and rab-worker start with platform-admin MFA off (an unenrolled platform admin is then not forced to enrol; an enrolled one
-is still asked). While it is set, rab-api logs a `[platform-admin-mfa] WARNING` line and sends a critical
-`security.mfa.platform_admin_enforcement_overridden` event, with the reason, to the external audit sink at every start; if
-that event cannot be written the API refuses to start. The lint accepts the switch off only with a valid override. Remove
-both lines and redeploy as soon as the incident is over.
 
 
 ### Operations commands (containment, session backfill, two-factor break-glass) under the owner login

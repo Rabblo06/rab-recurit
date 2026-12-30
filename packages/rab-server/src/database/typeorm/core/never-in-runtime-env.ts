@@ -85,7 +85,7 @@ export const NEVER_IN_RUNTIME_ENV: readonly NeverInRuntimeEnvEntry[] = Object.fr
   // password stays refused in every runtime process, so one can never sit in a long-lived environment.
   {
     name: 'BOOTSTRAP_ADMIN_PASSWORD',
-    why: 'The first platform administrator is created without a password and activates through an emailed, expiring link; no bootstrap password is ever read. Remove it.',
+    why: 'No bootstrap password is ever read: the first platform administrator chooses their own password on the first-run sign-up page, or is created by the bootstrap-admin command without a password and activates through an emailed, expiring link. Remove it.',
   },
   { name: 'CREWFLOW_OPS_RUN', why: RETIRED_OPS },
   { name: 'PG_OPS_APP_DATABASE_URL', why: RETIRED_OPS },

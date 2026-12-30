@@ -20,13 +20,15 @@ import {
  * A leftover BOOTSTRAP_ADMIN_* variable is never read (the API warns about it once, RetiredBootstrapAdminEnvWarning).
  */
 /**
- * 2026-11-19 (first platform admin at API boot): the bootstrap body moved, unchanged, into
- * `PlatformAdminBootstrapService` (modules/identity/platform-admin-bootstrap), so the API's boot-time bootstrap
- * (`PlatformAdminBootstrapOnBoot`) runs EXACTLY this code path. This command keeps its constructor, its inputs, its output
- * lines, its self-heal of an existing admin, its audit metadata and its fail-loud CLOSED; it only wires the shared service.
+ * 2026-11-19: the bootstrap body lives in `PlatformAdminBootstrapService` (modules/identity/platform-admin-bootstrap); this
+ * command only wires that service and keeps its constructor, its output lines, its self-heal of an existing admin, its audit
+ * metadata and its fail-loud CLOSED. Since 2026-12-27 the API's boot-time bootstrap (`PlatformAdminBootstrapOnBoot`) is gone
+ * (H66/H90 (a)): this command is the service's only caller. The CEO-shaped identity steps are shared with the first-run route
+ * through `ensureOperationalIdentity` (one copy), but the first-run route has its own function
+ * (`core.first_run_create_platform_admin`, §117) and does not run this path.
  * Note on the P2 text below: under the owner-login architecture the runtime login `crewflow_owner` is an INHERIT member of
  * `crewflow` and therefore holds EXECUTE on the function (BC-11, accepted 2026-11-05); the schema role `crewflow_app` still
- * does not. The API boot path relies on exactly that, and on the function's own one-time guarantee.
+ * does not. This command relies on exactly that, and on the function's own one-time guarantee.
  */
 /**
  * Foundation fix P2 (2026-10-22) — how this command is authorised and why it no longer needs a superuser.

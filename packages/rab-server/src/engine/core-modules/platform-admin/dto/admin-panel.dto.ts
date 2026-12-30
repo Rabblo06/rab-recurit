@@ -26,6 +26,17 @@ export class AdminReasonDto {
 }
 
 /**
+ * Owner rules R.4 (H100 (a)): granting or removing platform admin needs a reason AND the actor's own fresh
+ * authenticator code. `code` is optional here so a missing one gets the step-up's own 403, not a generic 400.
+ */
+export class PlatformAdminChangeDto extends AdminReasonDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(32)
+  code?: string;
+}
+
+/**
  * AS-12 (owner H86 + H100): `PATCH /admin/platform-admins/:userId/access`. `code` is the actor's own CURRENT authenticator
  * code (6 digits); it is optional here only so a missing code reaches the service and gets its audited 403
  * `STEP_UP_MFA_REQUIRED` (the service is the check, not this DTO).
