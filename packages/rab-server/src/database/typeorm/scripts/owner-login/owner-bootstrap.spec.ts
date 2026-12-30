@@ -367,6 +367,8 @@ function fakeIo(
     legacyLogin?: string[];
     /** CREWFLOW_ROTATE_APP_PASSWORD=1 (owner decision 2026-11-20). */
     rotate?: boolean;
+    /** One-URL mode, owner decision H42: reset a password that does not log in, on every start. */
+    reset?: boolean;
     /**
      * The plain-text fallback's inputs (owner decision 2026-11-20): 'verified' = the client config is verify-full and the
      * server reports TLS for the backend (T1); 'client-only' = the config is verified but T1 says no TLS (TLS ends at a
@@ -437,6 +439,7 @@ function fakeIo(
   };
   if ('schemaComplete' in opts) io.schemaComplete = async () => opts.schemaComplete as boolean;
   if (opts.rotate) io.rotateAppPassword = true;
+  if (opts.reset) io.resetPasswordOnMismatch = true;
   if (opts.tls) {
     io.plainPassword = () => OWNER_PW;
     io.adminTlsVerified = () => opts.tls !== 'none';
@@ -475,6 +478,70 @@ describe('owner bootstrap: the admin session', () => {
     expect(sent.find((s) => s.text === OWNER_BOOTSTRAP_Q4B_SET_INPUTS)?.values?.[1]).toBe('true');
     expect(lines).toContain(OWNER_BOOTSTRAP_MESSAGES.passwordSet);
     expect(lines).toContain(OWNER_BOOTSTRAP_MESSAGES.rotateDone);
+  });
+
+  // Owner decision H42 (2026-12-26, "yes, with the limits"), one-URL mode: the derived password is reset when it does not log
+  // in, through the SAME statements as the reviewed one-deploy opt-in (no new SQL), with one AUDIT line, never otherwise.
+  describe('H42: one-URL resets a crewflow_owner password that does not log in', () => {
+    const mismatch = (): [OwnerFacts[], Probe[]] => [[existing, existing, existing], [{ ok: false, code: '28P01' }, { ok: false, code: '28P01' }, { ok: true }]];
+
+    it('resets it with exactly the statements of the reviewed CREWFLOW_ROTATE_APP_PASSWORD path, and logs one AUDIT line (no value)', async () => {
+      const h42 = fakeIo(...mismatch(), { reset: true });
+      const result = await bootstrapOwnerWithIo(h42.io);
+      expect(result).toMatchObject({ outcome: 'updated', exitCode: 0, created: false, passwordSet: true, grantAdded: false });
+      expect(h42.lines.filter((l) => l === OWNER_BOOTSTRAP_MESSAGES.h42PasswordReset)).toHaveLength(1);
+      expect(h42.lines).not.toContain(OWNER_BOOTSTRAP_MESSAGES.rotateDone);
+      const rotate = fakeIo(...mismatch(), { rotate: true });
+      await bootstrapOwnerWithIo(rotate.io);
+      expect(h42.texts()).toEqual(rotate.texts());
+      expect(h42.sent.map((x) => x.values)).toEqual(rotate.sent.map((x) => x.values));
+      expect(h42.texts()).toContain(OWNER_BOOTSTRAP_Q2B_OTHER_DATABASES);
+      for (const line of h42.lines) expect(line).not.toContain(OWNER_PW);
+      expect(OWNER_BOOTSTRAP_MESSAGES.h42PasswordReset).toMatch(/^AUDIT crewflow_owner password reset \(owner decision H42\)/);
+      expect(OWNER_BOOTSTRAP_MESSAGES.h42PasswordReset).toContain('Value not shown.');
+    });
+
+    it('a password that logs in is never touched, and nothing to reset is not a refusal (it runs on every start)', async () => {
+      const { io, texts, lines } = fakeIo([existing], [{ ok: true }], { reset: true });
+      expect(await bootstrapOwnerWithIo(io)).toMatchObject({ outcome: 'unchanged', exitCode: 0, passwordSet: false });
+      expect(texts()).not.toContain(OWNER_BOOTSTRAP_BEGIN);
+      expect(texts()).not.toContain(OWNER_BOOTSTRAP_Q2B_OTHER_DATABASES);
+      expect(lines).not.toContain(OWNER_BOOTSTRAP_MESSAGES.h42PasswordReset);
+    });
+
+    it('a new role is created, not reset: no AUDIT reset line', async () => {
+      const { io, lines } = fakeIo([base, base, existing], [{ ok: true }], { reset: true });
+      expect(await bootstrapOwnerWithIo(io)).toMatchObject({ outcome: 'created', created: true, passwordSet: true });
+      expect(lines).not.toContain(OWNER_BOOTSTRAP_MESSAGES.h42PasswordReset);
+    });
+
+    it.each([
+      [{ oSuper: true }, ['SUPERUSER']],
+      [{ oBypassRls: true }, ['BYPASSRLS']],
+    ] as Array<[Partial<OwnerFacts>, string[]]>)('ABUSE: a privileged crewflow_owner (%p) is never reset: refused before any probe or write', async (attrs, names) => {
+      const { io, texts, lines } = fakeIo([{ ...existing, ...attrs }], [{ ok: false, code: '28P01' }], { reset: true });
+      await expect(bootstrapOwnerWithIo(io)).rejects.toThrow(OWNER_BOOTSTRAP_MESSAGES.privilegedAttributes(names));
+      expect(texts()).not.toContain(OWNER_BOOTSTRAP_BEGIN);
+      expect(texts()).not.toContain(OWNER_BOOTSTRAP_Q4C_DO);
+      expect(lines).not.toContain(OWNER_BOOTSTRAP_MESSAGES.h42PasswordReset);
+    });
+
+    it('ABUSE: never while another database of the cluster uses the role (L4 still applies)', async () => {
+      const { io, texts } = fakeIo([existing, existing], [{ ok: false, code: '28P01' }], { otherDatabase: true, reset: true });
+      await expect(bootstrapOwnerWithIo(io)).rejects.toThrow(OWNER_BOOTSTRAP_MESSAGES.ownerInOtherDatabase);
+      expect(texts()).not.toContain(OWNER_BOOTSTRAP_BEGIN);
+    });
+
+    it('ABUSE: an admin without ADMIN OPTION on crewflow_owner cannot reset it (refused, no write)', async () => {
+      const { io, texts } = fakeIo([{ ...existing, adminHasAdminOption: false }], [{ ok: false, code: '28P01' }], { reset: true });
+      await expect(bootstrapOwnerWithIo(io)).rejects.toThrow(OWNER_BOOTSTRAP_MESSAGES.adminNoAdminOption);
+      expect(texts()).not.toContain(OWNER_BOOTSTRAP_BEGIN);
+    });
+
+    it('without the one-URL flag (db-setup), a mismatch is still refused: the 2026-11-20 rule is unchanged there', async () => {
+      const { io } = fakeIo([existing], [{ ok: false, code: '28P01' }]);
+      await expect(bootstrapOwnerWithIo(io)).rejects.toThrow(OWNER_BOOTSTRAP_MESSAGES.passwordMismatch);
+    });
   });
 
   it('DENIAL L4: setting the password while crewflow_owner is used by another database is refused (64) before any transaction (the opt-in does not lift it)', async () => {
@@ -1908,6 +1975,15 @@ ${doTail}`,
       OWNER_BOOTSTRAP_MESSAGES.awaitingPassword,
     ]);
     neverPlainText(sent);
+  });
+
+  it('DENIAL one-URL plan §2.6: with manualSteps false the passwordless last resort is a refusal (64) before it writes anything; no SQL is printed', async () => {
+    const { io, texts, lines } = fakeIo([base, base, base, base, base, existing], [{ ok: false, code: '28P01' }], { failOn: OWNER_BOOTSTRAP_COMMIT, failCode: 'XX000', failTimes: 2 });
+    io.manualSteps = false;
+    await expect(bootstrapOwnerWithIo(io)).rejects.toThrow(OWNER_BOOTSTRAP_MESSAGES.noManualStep('XX000'));
+    expect(texts()).not.toContain(OWNER_BOOTSTRAP_Q4C_DO_NO_PASSWORD);
+    expect(lines).not.toContain(OWNER_SQL_BEGIN_MARKER);
+    expect(lines).not.toContain(OWNER_BOOTSTRAP_MESSAGES.setPasswordStep);
   });
 
   it('a verifier refused in the role step (28P01, a password hook) takes the same path', async () => {
