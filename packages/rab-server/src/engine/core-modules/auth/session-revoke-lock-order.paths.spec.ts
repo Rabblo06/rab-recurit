@@ -83,6 +83,10 @@ describe('revoke paths write refresh_token before user_session (one lock order w
       { admitAdminMfaReset: jest.fn(async () => undefined) } as never,
       { enqueue: jest.fn(async () => ({ id: 'notice-1', organisationId: 'org-target' })), publish: jest.fn() } as never,
       undefined as never,
+      // issuedCodes and organisationRequirement (constructor params 14 and 15, on main since 7b1601afc / 7ffa2645f).
+      // The issued-code revoke is not part of the refresh_token -> user_session order this test pins.
+      { revokeAllForUser: jest.fn(async () => undefined) } as never,
+      undefined as never,
     );
     await expect(service.adminReset(actor as never, TARGET, { reason: 'lost phone' })).resolves.toEqual({ reset: true, revokedSessions: 1 });
     expect(steps).toEqual(['token-revoke', 'session-revoke']);
