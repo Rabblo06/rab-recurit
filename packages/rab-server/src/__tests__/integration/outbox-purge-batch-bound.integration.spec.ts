@@ -173,12 +173,30 @@ describeIfDb('BUG-046: a purge call deletes at most p_batch rows, under any join
           //    physical order is not insertion order on a shared table (a new row can land on a page the free space map
           //    offers, or reuse a freed line pointer, after other suites' deletes and vacuum): so sequential and bitmap scans
           //    are turned off, and the outer side is checked to be an index scan on <table>_terminal_purge_idx, the
-          //    (organisation_id, <age>) index of exactly the terminal rows, which returns them in age order.
-          // All are set inside the savepoint only: ROLLBACK TO SAVEPOINT below undoes them, so the bounded body's
-          // assertions run under exactly the GUCs above. The plan of the previous DELETE is checked before the count.
+          //    (organisation_id, <age>) index of exactly the terminal rows, which returns them in age order;
+          //  - another index that also serves the outer filter (realtime_event_org_idx / worker_event_org_idx on
+          //    organisation_id, worker_event_status_idx on status) walks the rows in its own key order, then physical
+          //    order, and the planner picks it over <table>_terminal_purge_idx when the shared table's statistics make it
+          //    look cheaper (ci-server, #499's batch: realtime_event_org_idx): so every index of the table that backs no
+          //    constraint, other than <table>_terminal_purge_idx, is dropped. Only the primary key and unique constraints
+          //    stay; neither has a usable condition for the outer filter, so only a full scan of one could compete.
+          // All of this happens inside the savepoint only: ROLLBACK TO SAVEPOINT below undoes the settings and restores
+          // every dropped index (DDL is transactional), so the bounded body's assertions run under exactly the GUCs above
+          // and on the table as migrated. The plan of the previous DELETE is checked before the count.
           await c.query('SET LOCAL enable_material = off');
           await c.query('SET LOCAL enable_seqscan = off');
           await c.query('SET LOCAL enable_bitmapscan = off');
+          const competing = (
+            await c.query(
+              `SELECT i.relname AS name FROM pg_catalog.pg_index x JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid
+                WHERE x.indrelid = $1::regclass AND i.relname <> $2
+                  AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k WHERE k.conindid = x.indexrelid)
+                ORDER BY i.relname`,
+              [`core.${table}`, `${table}_terminal_purge_idx`],
+            )
+          ).rows.map((r: { name: string }) => r.name);
+          // sql-injection-reviewed: index names read from pg_catalog for a table named in OUTBOX_PURGE_SPECS, quoted as identifiers
+          for (const name of competing) await c.query(`DROP INDEX core."${name.replace(/"/g, '""')}"`);
           const previousDelete = /DELETE FROM[\s\S]*?(?=;)/
             .exec(previousPurgeBody(s))![0]
             .replace(/\bv_org\b/g, `'${ORG}'::uuid`)
