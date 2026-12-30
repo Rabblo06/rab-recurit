@@ -30,7 +30,7 @@ import { integrationTestDatabaseReady } from '../../database/typeorm/core/integr
  *  - B3: platform-admin grant/revoke need a reason, a recent step-up of THIS session (an SSO re-authentication grant
  *    works: an admin without a password can act), never yourself (409), never the last active admin (409) — and two
  *    admins revoking each other at the same moment leave one admin (advisory lock, deterministic race below);
- *  - suspension moved to the same step-up pattern (no inline password);
+ *  - suspension and maintenance mode: no step-up since owner H87 (and no inline password);
  *  - the Health chart's metrics endpoint: bounds, "no data" honesty, real BullMQ metrics from a real Worker, no job data.
  */
 const RUN = integrationTestDatabaseReady() && Boolean(process.env.REDIS_URL);
@@ -149,21 +149,12 @@ describeIfDb('admin panel follow-up: required reasons, platform-admin hardening,
     });
   });
 
-  // ------------------------------------------------------------------------------------------------ suspension step-up
-  describe('organisation suspend / reactivate: the step-up pattern (no inline password)', () => {
-    it('a STALE session is refused (403 STEP_UP_REQUIRED, nothing written); an SSO re-authentication grant of the same session is enough', async () => {
+  // ------------------------------------------------------------------------------------------------ suspension, maintenance
+  describe('owner H87: organisation suspend / reactivate and maintenance mode need no step-up (and never a password)', () => {
+    it('a STALE session suspends, reactivates and switches maintenance mode with a reason; no step-up refusal is written', async () => {
       const target = await factory.createOrganisation('apfu-susp');
       const [{ slug }] = await owner.query(`SELECT slug FROM core.organisation WHERE id = $1`, [target.id]);
       const token = await staleToken(admin);
-      const refused = await http().post(`/rest/v1/admin/organisations/${target.id}/suspend`).set(bearer(token)).send({ reason: 'Unpaid invoices', confirmSlug: slug });
-      expect(refused.status).toBe(403);
-      expect(refused.body.code).toBe('STEP_UP_REQUIRED');
-      expect((await owner.query(`SELECT suspended_at FROM core.organisation WHERE id = $1`, [target.id]))[0].suspended_at).toBeNull();
-      const refusals = await owner.query(`SELECT count(*)::int AS n FROM core.audit_log WHERE actor_user_id = $1 AND action = 'auth.step_up_failed' AND metadata->>'action' = 'organisation.suspend'`, [admin.userId]);
-      expect(refusals[0].n).toBeGreaterThanOrEqual(1);
-
-      // What OidcReauthService records after a validated provider re-authentication (no password involved).
-      await stepUp.recordSsoReauthGrant(sha256(sidOf(token)), admin.userId);
       const suspended = await http().post(`/rest/v1/admin/organisations/${target.id}/suspend`).set(bearer(token)).send({ reason: 'Unpaid invoices', confirmSlug: slug });
       expect(suspended.status).toBe(201);
       expect(suspended.body.suspended).toBe(true);
@@ -171,6 +162,30 @@ describeIfDb('admin panel follow-up: required reasons, platform-admin hardening,
       expect(reactivated.status).toBe(200);
       const [row] = await owner.query(`SELECT metadata->>'reason' AS reason FROM core.audit_log WHERE action = 'organisation.reactivated' AND entity_id = $1`, [target.id]);
       expect(row.reason).toBe('Invoices paid');
+      expect((await http().patch('/rest/v1/admin/config/maintenance-mode').set(bearer(token)).send({ enabled: true, reason: 'H87 stale session' })).status).toBe(200);
+      expect((await http().patch('/rest/v1/admin/config/maintenance-mode').set(bearer(token)).send({ enabled: false, reason: 'H87 stale session' })).status).toBe(200);
+      const refusals = await owner.query(`SELECT count(*)::int AS n FROM core.audit_log WHERE actor_user_id = $1 AND action = 'auth.step_up_failed' AND metadata->>'action' IN ('organisation.suspend', 'organisation.reactivate', 'platform.maintenance_mode.update')`, [admin.userId]);
+      expect(refusals[0].n).toBe(0);
+    });
+
+    it('ABUSE: a non-admin is refused 403 (guard), and the services refuse a non-admin or Admin Inspect direct call (layer 2); nothing changes', async () => {
+      const target = await factory.createOrganisation('apfu-susp-abuse');
+      const [{ slug }] = await owner.query(`SELECT slug FROM core.organisation WHERE id = $1`, [target.id]);
+      const token = await staleToken(nonAdmin);
+      expect((await http().post(`/rest/v1/admin/organisations/${target.id}/suspend`).set(bearer(token)).send({ reason: 'Not an admin', confirmSlug: slug })).status).toBe(403);
+      expect((await http().patch('/rest/v1/admin/config/maintenance-mode').set(bearer(token)).send({ enabled: true, reason: 'Not an admin' })).status).toBe(403);
+      const panel = app.get(AdminPanelService);
+      const suspension = app.get(OrganisationSuspensionService);
+      const direct = { organisationId: nonAdmin.organisationId, workspaceId: null, userId: nonAdmin.userId, role: '' };
+      await expect(panel.setMaintenanceMode(direct, { enabled: true, reason: 'direct call' })).rejects.toMatchObject({ status: 403 });
+      await expect(panel.updateSmtpConfig(direct, { host: 'smtp.attacker.example', port: 587, encryption: 'starttls', fromEmail: 'x@example.com' } as never)).rejects.toMatchObject({ status: 403 });
+      await expect(suspension.suspend(direct, target.id, { reason: 'direct call', confirmSlug: slug })).rejects.toMatchObject({ status: 403 });
+      const inspecting = { organisationId: admin.organisationId, workspaceId: null, userId: admin.userId, role: '', inspectedBy: randomUUID() };
+      await expect(panel.setMaintenanceMode(inspecting, { enabled: true, reason: 'inspect' })).rejects.toMatchObject({ status: 403 });
+      await expect(suspension.suspend(inspecting, target.id, { reason: 'inspect', confirmSlug: slug })).rejects.toMatchObject({ status: 403 });
+      expect((await owner.query(`SELECT suspended_at FROM core.organisation WHERE id = $1`, [target.id]))[0].suspended_at).toBeNull();
+      const [cfg] = await owner.query(`SELECT maintenance_mode_enabled FROM core.platform_config WHERE organisation_id = $1`, [nonAdmin.organisationId]);
+      expect(cfg?.maintenance_mode_enabled ?? false).toBe(false);
     });
   });
 
