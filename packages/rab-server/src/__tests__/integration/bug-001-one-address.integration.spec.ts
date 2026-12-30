@@ -202,7 +202,7 @@ describeIfDb('BUG-001 — one address: the API behind the edge Worker (integrati
 
   describe('ABUSE: forged cross-site requests carrying the cookies are refused (Origin, cookie-csrf.util.ts)', () => {
     // Cross-SITE origins only. A sibling workspace origin (`http://<labelB>.rab.test`) is SAME-site and, with
-    // WORKSPACE_SUBDOMAIN_ORIGIN_TRUST_ENABLED=true, globally trusted: see the KNOWN GAP test below (BUG-002 / L1b).
+    // WORKSPACE_SUBDOMAIN_ORIGIN_TRUST_ENABLED=true, trusted, but only for its own address: see the BUG-002 test below.
     const forgedOrigins = (label: string) => ['https://evil.example', 'null', `http://${label}.rab.test.evil.example`];
 
     it('POST /auth/logout and a mutation (PATCH /manager-workspaces/me) from another site: 403, the session survives', async () => {
@@ -215,17 +215,37 @@ describeIfDb('BUG-001 — one address: the API behind the edge Worker (integrati
       expect((await viaEdge(http().get('/rest/v1/manager-workspaces/me'), labelA).set('Cookie', cookie)).status).toBe(200);
     });
 
-    // KNOWN GAP, reported to the owner, not fixed here (changing the trusted-origin rule is the owner's decision; it only
-    // matters once workspace-origin trust is on in production, which BUG-001 keeps off: L1 (b), compose gate unchanged).
-    // With WORKSPACE_SUBDOMAIN_ORIGIN_TRUST_ENABLED=true every READY workspace origin is trusted for EVERY workspace
-    // address, so a page on workspace B can log out / mutate a session on workspace A (the Lax cookie is sent same-site).
-    // `it.failing` runs on every CI run and turns red the day the check binds the Origin to the addressed workspace.
-    it.failing('KNOWN GAP (BUG-002): a sibling workspace origin is refused for a cookie mutation on another workspace address', async () => {
+    // BUG-002 (was the KNOWN GAP `it.failing`): with WORKSPACE_SUBDOMAIN_ORIGIN_TRUST_ENABLED=true every READY workspace
+    // origin is trusted, but only for its OWN address. A page on workspace B is same-site with workspace A, so the
+    // browser sends A's Lax cookie; the Origin check now binds the origin to the addressed workspace
+    // (originMayActOnRequestHost), so B can neither mutate nor log out A's session.
+    it('BUG-002: a sibling workspace origin is refused (403) for a cookie mutation and for logout on another workspace address; the session survives', async () => {
       const { cookie } = await workspaceSession(a, labelA);
-      expect((await viaEdge(http().patch('/rest/v1/manager-workspaces/me'), labelA, `http://${labelB}.rab.test`).set('Cookie', cookie).send({ name: 'forged' })).status).toBe(403);
+      const sibling = `http://${labelB}.rab.test`;
+      expect((await viaEdge(http().patch('/rest/v1/manager-workspaces/me'), labelA, sibling).set('Cookie', cookie).send({ name: 'forged' })).status).toBe(403);
+      expect((await viaEdge(http().post('/rest/v1/auth/logout'), labelA, sibling).set('Cookie', cookie).send({})).status).toBe(403);
+      // The session is still alive, and its own address may still act on it.
+      expect((await viaEdge(http().get('/rest/v1/manager-workspaces/me'), labelA).set('Cookie', cookie)).status).toBe(200);
+      const own = await viaEdge(http().patch('/rest/v1/manager-workspaces/me'), labelA, `http://${labelA}.rab.test`).set('Cookie', cookie).send({});
+      expect(own.status).not.toBe(403);
     });
 
-    it('POST /auth/refresh with the refresh cookie from another site (or no Origin): 403, nothing rotated', async () => {
+    // #584 review L-1: the OAuth handoff routes take a simple (no-preflight) POST with only the handoff cookie, so they
+    // get the same binding. The Origin check runs before the cookie is read, so a placeholder cookie is enough to show
+    // the refusal; a real pending handoff is covered by google-oauth-handoff.integration.spec.ts.
+    it('BUG-002: a sibling workspace origin gets 403 on POST /auth/oauth/complete and /cancel on another workspace address; its own origin is not refused', async () => {
+      const sibling = `http://${labelB}.rab.test`;
+      const handoffCookie = '__Host-crewflow_oauth_handoff=placeholder';
+      for (const path of ['/rest/v1/auth/oauth/complete', '/rest/v1/auth/oauth/cancel']) {
+        const refused = await viaEdge(http().post(path), labelA, sibling).set('Cookie', handoffCookie).send();
+        expect({ path, status: refused.status }).toEqual({ path, status: 403 });
+        expect(setCookieLines(refused).some((c) => c.includes('crewflow_oauth_handoff') || c.includes(SESSION))).toBe(false);
+        const own = await viaEdge(http().post(path), labelA).set('Cookie', handoffCookie).send();
+        expect({ path, refused: own.status === 403 }).toEqual({ path, refused: false });
+      }
+    });
+
+    it('POST /auth/refresh with the refresh cookie from another site (or no Origin): 403, nothing renewed', async () => {
       const login = await signInDefault(a);
       const rt = cookiePair(login, REFRESH)!;
       expect(rt).toBeTruthy();
@@ -235,7 +255,7 @@ describeIfDb('BUG-001 — one address: the API behind the edge Worker (integrati
         expect(cookiePair(res, REFRESH)).toBeUndefined();
       }
       expect((await http().post('/rest/v1/auth/refresh').set('Cookie', rt)).status).toBe(403);
-      // The real one still rotates (it was never consumed by the refused attempts).
+      // The real one still renews (the refused attempts never reached it).
       expect((await http().post('/rest/v1/auth/refresh').set('Origin', DEFAULT_ORIGIN).set('Cookie', rt)).status).toBe(200);
     });
   });
@@ -291,21 +311,21 @@ describeIfDb('BUG-001 — one address: the API behind the edge Worker (integrati
       expect((await meViaEdge(labelA, expired)).status).toBe(401);
     });
 
-    it('a platform admin session issued through the edge carries the strict policy (30 min idle, 24 h absolute) and closes after 30 idle minutes', async () => {
+    it('a platform admin session issued through the edge carries the one policy (30 d idle, 180 d absolute; owner row 7) and closes once its idle deadline passes', async () => {
       const { cookie, sid } = await edgeSession(pa, labelP);
       const [row] = await owner.query(
         `SELECT extract(epoch FROM idle_expires_at - now())::float AS idle_s, extract(epoch FROM absolute_expires_at - created_at)::float AS absolute_s FROM core.user_session WHERE id = $1`,
         [sid],
       );
-      expect(row.idle_s).toBeGreaterThan(25 * 60);
-      expect(row.idle_s).toBeLessThanOrEqual(30 * 60 + 5);
-      expect(Math.abs(row.absolute_s - 24 * 3600)).toBeLessThan(60);
-      // The same row a manager_web manager gets is 30 days idle / 180 days absolute: the policy really differs.
+      expect(row.idle_s).toBeGreaterThan(30 * 24 * 3600 - 300);
+      expect(row.idle_s).toBeLessThanOrEqual(30 * 24 * 3600 + 5);
+      expect(Math.abs(row.absolute_s - 180 * 24 * 3600)).toBeLessThan(60);
+      // The same row a manager_web manager gets: one policy for every session.
       const manager = await edgeSession(b, labelB);
       const [m] = await owner.query(`SELECT extract(epoch FROM absolute_expires_at - created_at)::float AS absolute_s FROM core.user_session WHERE id = $1`, [manager.sid]);
-      expect(m.absolute_s).toBeGreaterThan(179 * 24 * 3600);
-      // 31 minutes without activity: the platform admin session is over.
-      await owner.query(`UPDATE core.user_session SET last_seen_at = now() - interval '31 minutes', idle_expires_at = now() - interval '1 minute' WHERE id = $1`, [sid]);
+      expect(Math.abs(m.absolute_s - row.absolute_s)).toBeLessThan(60);
+      // Its idle deadline passed (fixture): the platform admin session is over.
+      await owner.query(`UPDATE core.user_session SET last_seen_at = now() - interval '31 days', idle_expires_at = now() - interval '1 minute' WHERE id = $1`, [sid]);
       expect((await meViaEdge(labelP, cookie)).status).toBe(401);
     });
   });
