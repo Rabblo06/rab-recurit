@@ -1,5 +1,5 @@
 import { APPLICATION_TARGETS, ApplicationTarget } from '../application-access';
-import { CredentialRequestProvenanceGuard } from '../guards/credential-request-provenance.guard';
+import { CredentialRequestProvenanceGuard, RefreshRequestProvenanceGuard } from '../guards/credential-request-provenance.guard';
 import { Logger, Body, Controller, HttpException, ForbiddenException, Get, HttpCode, HttpStatus, Post, Query, Req, Res, UnauthorizedException, UseGuards } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import { PermissionFlag } from '@rab/shared';
@@ -30,6 +30,7 @@ import { ForgotPasswordDto } from '../dto/forgot-password.dto';
 import { LoginDto } from '../dto/login.dto';
 import { RefreshDto } from '../dto/refresh.dto';
 import { LogoutDto } from '../dto/logout.dto';
+import { AllowWithoutAdminIdentityAssertion } from '../guards/allow-without-admin-identity-assertion.decorator';
 import { ResetPasswordDto } from '../dto/reset-password.dto';
 import { SetPasswordDto } from '../dto/set-password.dto';
 import { AuthenticatedRequest, JwtAuthGuard } from '../guards/jwt-auth.guard';
@@ -39,6 +40,7 @@ import { MobileApplication } from '../guards/mobile-application.decorator';
 import { MfaChallengeCodeDto, MfaChallengeDto } from '../dto/mfa.dto';
 import { MfaLoginService } from '../services/mfa-login.service';
 import { RateLimitRequired } from '../../throttler/rab-throttler.guard';
+import { originMayActOnRequestHost } from '../../workspace-host/origin-host-policy';
 import type { WorkspaceHostRequest } from '../../workspace-host/workspace-host.types';
 
 function requestMeta(request: AuthenticatedRequest, trustedProxyCidrs: readonly string[]) {
@@ -268,7 +270,9 @@ export class AuthController {
    */
   private assertTrustedOriginForCookieAuth(request: AuthenticatedRequest, fromCookie: boolean): void {
     if (!fromCookie) return; // A body-supplied token was never CSRF-forgeable in the first place.
-    if (!this.env.isTrustedOrigin(request.headers.origin)) {
+    const origin = request.headers.origin;
+    // BUG-002: and the trusted Origin must be allowed to act on this request's host (a sibling workspace's origin may not).
+    if (!this.env.isTrustedOrigin(origin) || origin === undefined || !originMayActOnRequestHost(origin, request, this.env)) {
       throw new ForbiddenException('Untrusted origin.');
     }
   }
@@ -371,13 +375,15 @@ export class AuthController {
   @HttpCode(HttpStatus.OK)
   @Throttle(AUTH_THROTTLE)
   @RateLimitRequired()
+  @UseGuards(RefreshRequestProvenanceGuard)
   async refresh(
     @Body() dto: RefreshDto,
     @Req() request: AuthenticatedRequest,
     @Res({ passthrough: true }) response: Response,
   ): Promise<Omit<AuthTokens, 'refreshToken'> | AuthTokens> {
-    // Not the CF-05 JSON rule: the web client refreshes with an empty body (no Content-Type). Refresh is already closed to
-    // CSRF: a cookie refresh requires a trusted Origin below, and a body token cannot be supplied by a cross-site page.
+    // BUG-028: RefreshRequestProvenanceGuard (above) is the CF-05 rule adapted to refresh — any body must be JSON and a present
+    // Origin must be trusted, so a cross-site form can no longer plant its own token (login CSRF); the web client's
+    // body-less cookie refresh is unchanged. A cookie refresh additionally requires a present, trusted Origin (below).
     const { token: presentedToken, fromCookie, duplicateLegacy } = this.resolvePresentedRefreshToken(request, dto);
     this.assertTrustedOriginForCookieAuth(request, fromCookie);
     if (duplicateLegacy) {
@@ -390,7 +396,8 @@ export class AuthController {
     const result = await this.authService.refresh(presentedToken, requestMeta(request, this.env.trustedProxyCidrs), this.requestedApplication(request));
     const body = this.respondWithTokens(request, response, result);
     if (fromCookie && !this.isMobile(request) && this.cookieMode.hostPrefix) {
-      // The sid of the family whose single-use refresh token was just rotated (this process minted the token).
+      // The sid of the session whose refresh token this browser just presented and this process accepted (A10: renewed, not
+      // rotated; the refresh cookie was re-set above with the same value).
       await this.cookieMigration.completeRefreshMigration(request, response, this.accessTokens.verify(result.accessToken).sid, result.sessionExpiresAt);
     }
     return body;
@@ -400,6 +407,8 @@ export class AuthController {
 
   @Post('logout')
   @HttpCode(HttpStatus.NO_CONTENT)
+  // #509 review M1: an admin refused by the identity proxy can still sign out. The only route allowed this.
+  @AllowWithoutAdminIdentityAssertion()
   @UseGuards(JwtAuthGuard)
   async logout(
     @Body() dto: LogoutDto,
@@ -459,8 +468,9 @@ export class AuthController {
   @HttpCode(HttpStatus.OK)
   @Throttle(AUTH_THROTTLE)
   @RateLimitRequired()
-  async resetPassword(@Body() dto: ResetPasswordDto) {
-    return this.authService.resetPassword(dto);
+  async resetPassword(@Body() dto: ResetPasswordDto, @Req() request: AuthenticatedRequest) {
+    // The client address only picks which (email, IP) sign-in bucket the committed reset refills (Twenty parity).
+    return this.authService.resetPassword(dto, { ip: resolveClientIp(request, this.env.trustedProxyCidrs) });
   }
 
   @Post('activate-account')
