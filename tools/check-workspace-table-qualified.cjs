@@ -19,9 +19,14 @@
  *                         primitive form `${t.<table>}` / `${tables.<table>}`;
  *   qb-string-table       a string table argument to a QueryBuilder from / into / update / delete / *join* call;
  *   search-path-switch    set_config('search_path' … / SET [LOCAL] search_path outside the binders in SEARCH_PATH_BINDERS;
+ *                         in FIXED_PIN_BINDERS only the exact SEARCH_PATH_PIN_ITEM text is allowed (S8-4, owner (a));
  *   global-entity-access  getRepository(<workspace entity>), @InjectRepository(<workspace entity>) or
  *                         <dataSource|connection>.manager.<method>(<workspace entity>): a repository / manager that is not the
  *                         transaction's schema-bound manager.
+ *   unqualified-extension a type or function of an extension installed in `public` (citext; unaccent / pg_trgm / pgcrypto
+ *                         functions) written without a schema: `$1::citext`, `CAST(x AS citext)`, `unaccent(x)`. It resolves
+ *                         only through a search_path that contains `public`; write `public.citext`, `public.unaccent(…)`
+ *                         (recruit §8, S8-1). Applies in every scanned file, binders included.
  * Workspace tables come from database/typeorm/workspace-schema/workspace-tables.ts (WORKSPACE_TABLES); workspace entities
  * are the @Entity classes mapped to one of them without a `schema` option.
  *
@@ -37,8 +42,10 @@
  *
  * LIMITS (stated): SQL assembled across functions from variables, a second table in a comma-separated FROM list, a table
  * name read from data and lower-case SQL keywords are not seen; counts are per file and rule, so moving a site inside a file
- * is not a change. The runtime layer covers what this cannot: the search_path trap (CREWFLOW_TEST_SEARCH_PATH_TRAP=true,
- * NODE_ENV=test) makes every binder bind search_path '' so any unqualified table fails with 42P01 in the integration suites.
+ * is not a change. The runtime layer covers what this cannot: since recruit §8 no binder sets a schema as search_path, and the
+ * runtime pools open their sessions pinned to pg_catalog,pg_temp (option P in every environment; under option N only with the
+ * test-only trap CREWFLOW_TEST_SEARCH_PATH_TRAP=true, NODE_ENV=test), so any unqualified table fails with 42P01 in the
+ * integration suites (database/postgres/runtime-search-path.ts).
  */
 'use strict';
 const fs = require('node:fs');
@@ -72,16 +79,32 @@ const BUSINESS_SCHEMA_BINDERS = Object.freeze([
   'packages/rab-server/src/modules/manager/services/organisation-onboarding.service.ts',
 ]);
 /**
- * The binders that set search_path themselves (§2.3) — each also records the schema for businessTables(manager) and honours
- * the trap. Adding a file here is a reviewed change: it must take the schema only from the registry or the constant 'core'.
+ * The files that may run set_config('search_path' … / SET search_path. Recruit §8 (S8-4): no BUSINESS binder is listed any
+ * more — the tenant context, the workspace execution context, user deletion, organisation onboarding, the AI demo seed and
+ * the Worker's invite clean-up name every table with its schema (businessTables(manager), BUSINESS_SCHEMA_BINDERS above)
+ * and never set search_path, like Twenty. Only the pins below remain: each sets a CONSTANT path (pg_catalog first) for its
+ * own session or transaction, or restores a caller's. Adding a file here is a reviewed change.
  */
+/**
+ * Recruit §8 S8-4, owner (a) 30 Dec 09:45: "only the fixed pin allowed". Two business binders end a bind with the FIXED,
+ * transaction-local pin item: H144 (b) (SQL-REVIEW §154) in the tenant context and §158 in the Worker's invite clean-up. In
+ * these files the ONLY search_path text allowed is exactly SEARCH_PATH_PIN_ITEM (byte for byte the server constant of the same
+ * name in tenant-context.service.ts; the self-test pins the two together). Any other value, flag, spacing, quoting, bound
+ * parameter, SET/RESET search_path, or the pin in a file not on this list, is a search-path-switch site. Adding a file here is
+ * a reviewed change (the pin is the only thing it may add).
+ */
+const SEARCH_PATH_PIN_ITEM = "set_config('search_path', 'pg_catalog,pg_temp', true)";
+const FIXED_PIN_BINDERS = Object.freeze([
+  'packages/rab-server/src/engine/core-modules/tenant/tenant-context.service.ts', // H144 (b), §154
+  'packages/rab-worker/src/queues/rab-maintenance/account-invite-cleanup.job.ts', // §158
+]);
+/**
+ * The text with every exact fixed pin item removed (nothing else): what is left must not switch search_path. The item must
+ * stand alone (not preceded by a name, a dot or a quote), so `pg_catalog.set_config(…)` or `"set_config"(…)` is not the item.
+ */
+const FIXED_PIN_ITEM_RE = new RegExp(`(?<![\\w."$])${SEARCH_PATH_PIN_ITEM.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'g');
+const withoutFixedPin = (text) => text.replace(FIXED_PIN_ITEM_RE, ' ');
 const SEARCH_PATH_BINDERS = Object.freeze([
-  'packages/rab-server/src/engine/core-modules/tenant/tenant-context.service.ts',
-  'packages/rab-server/src/engine/core-modules/tenant/workspace-execution-context.ts',
-  'packages/rab-server/src/engine/core-modules/user-deletion/user-deletion.service.ts',
-  'packages/rab-server/src/command/seed-ai-demo.command.ts',
-  'packages/rab-worker/src/queues/rab-maintenance/account-invite-cleanup.job.ts',
-  'packages/rab-server/src/modules/manager/services/organisation-onboarding.service.ts',
   // Not business-table binders: the upgrade command runner pins search_path to pg_catalog for a command and restores it;
   // the operator-run owner bootstrap pins its own session to pg_catalog, pg_temp.
   'packages/rab-server/src/engine/core-modules/upgrade/workspace-command-runner.ts',
@@ -114,7 +137,7 @@ const SEARCH_PATH_BINDERS = Object.freeze([
  * cannot use this: the pattern is anchored to the engine's upgrade tree, which modules/ never contains.
  */
 const OTHER_QUALIFIED_EXEMPT = /^packages\/rab-server\/src\/engine\/core-modules\/upgrade\/upgrade-commands\/\d+-\d+\/[^/]+\.ts$/;
-const RULES = Object.freeze(['unqualified', 'core-qualified', 'other-qualified', 'qb-string-table', 'search-path-switch', 'global-entity-access', 'business-schema-bind']);
+const RULES = Object.freeze(['unqualified', 'core-qualified', 'other-qualified', 'qb-string-table', 'search-path-switch', 'global-entity-access', 'business-schema-bind', 'unqualified-extension']);
 
 function ts() {
   const mod = businessTableRef.loadTypeScript(ROOT);
@@ -155,6 +178,69 @@ const isSearchPathSwitch = (raw) => {
   const text = stripSqlComments(raw);
   return SEARCH_PATH_SET_CONFIG.test(text) || SET_CONFIG_DYNAMIC_NAME.test(text) || (SEARCH_PATH_STATEMENT.test(text) && !DDL_WITH_PATH_ATTRIBUTE.test(text));
 };
+// Recruit §8 (S8-1): extension objects live in `public` (database/boot-checks/database-boot-gate-rules.ts REQUIRED_EXTENSIONS),
+// so an unqualified one resolves only while `public` is on the search_path. A type after `::` or `AS`, or a function call,
+// with no qualifier and no `"`/`.`/word character right before it. `core.immutable_unaccent(` and `::public.citext` pass.
+//
+// Limits (review L-1 of #546, stated in THREAT-MODEL): the rule is lexical and works on a name list. It sees SQL text in any
+// case (lower-case SQL too), QueryBuilder fragments (where / andWhere / orWhere / having / select / addSelect / orderBy /
+// addOrderBy / groupBy / addGroupBy / setParameter-free text arguments) whatever keywords they hold, and string literals with
+// `--` inside them. It does NOT know column types, so an unqualified OPERATOR is flagged only where the text shows a citext
+// value: a bare comparison (=, <>, !=, LIKE, ILIKE, NOT LIKE, NOT ILIKE) right next to an explicit `public.citext` cast. A
+// comparison between two citext COLUMNS with no cast, and pg_trgm's operators (%, <->, <%, %>, <<->, <->>), are not seen:
+// under option P an unresolvable operator fails loudly (42883), and citext `=` / LIKE silently become text comparisons.
+const EXTENSION_TYPE = /(?:::|\bAS\s+)\s*"?citext"?(?![\w$"])/gi;
+// pgcrypto (every function it installs: digest, hmac, crypt, gen_salt, gen_random_bytes, encrypt / decrypt (+ _iv), every
+// pgp_* function, armor / dearmor) and unaccent / pg_trgm. gen_random_uuid is core (pg_catalog) since PostgreSQL 13: not listed.
+const EXTENSION_FUNCTION = /(?<![\w$."])"?(unaccent|similarity|word_similarity|strict_word_similarity|show_trgm|show_limit|set_limit|digest|hmac|crypt|gen_salt|gen_random_bytes|(?:en|de)crypt(?:_iv)?|pgp_[a-z_]+|armor|dearmor)"?\s*\(/gi;
+// A citext value compared with a bare operator: under P the citext operator (in public) is not found and PostgreSQL silently
+// compares as text (case-sensitive). `OPERATOR(public.=)` is the qualified form.
+const CITEXT_CAST = '(?:::\\s*"?public"?\\s*\\.\\s*"?citext"?(?![\\w$"])|\\bAS\\s+"?public"?\\s*\\.\\s*"?citext"?\\s*\\))';
+const BARE_COMPARISON = '(?:=|<>|!=|\\bNOT\\s+I?LIKE\\b|\\bI?LIKE\\b)';
+const OPERAND = '(?:\\$\\d+|:\\w+|\'(?:[^\']|\'\')*\'|\\$\\{[^}]*\\}|[\\w."]+)';
+const CITEXT_BARE_OPERATOR = new RegExp(
+  `(?<![<>!])${BARE_COMPARISON}(?!=)\\s*(?:\\(\\s*)?(?:CAST\\s*\\(\\s*)?${OPERAND}\\s*${CITEXT_CAST}|${CITEXT_CAST}\\s*\\)?\\s*${BARE_COMPARISON}(?!=)`,
+  'gi',
+);
+// `--` and `/* */` start a comment only OUTSIDE a string literal or a quoted identifier (review L-1: `'--'` hid the rest).
+const stripSqlCommentsOutsideLiterals = (text) => {
+  let out = '';
+  for (let i = 0; i < text.length; ) {
+    const c = text[i];
+    if (c === "'" || c === '"') {
+      let j = i + 1;
+      while (j < text.length && !(text[j] === c && text[j + 1] !== c)) j += text[j] === c ? 2 : 1;
+      out += text.slice(i, j + 1);
+      i = j + 1;
+    } else if (c === '-' && text[i + 1] === '-') {
+      while (i < text.length && text[i] !== '\n') i += 1;
+      out += ' ';
+    } else if (c === '/' && text[i + 1] === '*') {
+      const end = text.indexOf('*/', i + 2);
+      i = end < 0 ? text.length : end + 2;
+      out += ' ';
+    } else {
+      out += c;
+      i += 1;
+    }
+  }
+  return out;
+};
+const extensionSites = (raw) => {
+  const text = stripSqlCommentsOutsideLiterals(raw);
+  return [...text.matchAll(EXTENSION_TYPE)]
+    .map((m) => m[0].trim())
+    .concat([...text.matchAll(EXTENSION_FUNCTION)].map((m) => `${m[1]}(`))
+    .concat([...text.matchAll(CITEXT_BARE_OPERATOR)].map(() => 'OPERATOR'));
+};
+const extensionMessage = (e) =>
+  e === 'OPERATOR'
+    ? 'a citext value compared with a bare operator (under P it is a case-sensitive text comparison): write OPERATOR(public.=) / OPERATOR(public.~~) etc.'
+    : `${e} without a schema: write public.${e.replace(/^(?:::|AS)\s*/i, '').replace(/"/g, '')}`;
+// Lower-case SQL counts for this rule (review L-1); the table rules keep the upper-case SQLISH gate.
+const SQLISH_ANY_CASE = /\b(SELECT|INSERT|UPDATE|DELETE|WITH|FROM|JOIN|TRUNCATE|MERGE|WHERE|VALUES|RETURNING)\b/i;
+// QueryBuilder methods whose string argument is an SQL fragment with no keyword of its own (`qb.where('u.email = :e')`).
+const QB_FRAGMENT_METHODS = new Set(['where', 'andWhere', 'orWhere', 'having', 'andHaving', 'orHaving', 'select', 'addSelect', 'orderBy', 'addOrderBy', 'groupBy', 'addGroupBy']);
 const BUSINESS_TABLES_SPECIFIER = /(?:^|\/)business-tables(?:\.[cm]?[jt]s)?$/;
 const QB_METHODS = new Set(['from', 'into', 'update', 'delete', 'leftJoin', 'leftJoinAndSelect', 'innerJoin', 'innerJoinAndSelect',
   'leftJoinAndMapOne', 'leftJoinAndMapMany', 'innerJoinAndMapOne', 'innerJoinAndMapMany']);
@@ -201,6 +287,9 @@ function scanSource(rel, src, tables, entities) {
   const handled = new Set();
   const lineOf = (n) => sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
   const binder = SEARCH_PATH_BINDERS.includes(rel);
+  const fixedPinOnly = FIXED_PIN_BINDERS.includes(rel);
+  // String (or string-concatenation) nodes that are an argument of a QueryBuilder fragment method (review L-1).
+  const qbFragments = new Set();
   const schemaBinder = BUSINESS_SCHEMA_BINDERS.includes(rel);
   const add = (n, rule, detail) => sites.push({ file: rel, line: lineOf(n), rule, detail: detail.replace(/\s+/g, ' ').slice(0, 100) });
 
@@ -245,7 +334,8 @@ function scanSource(rel, src, tables, entities) {
   function recordSql(n, text) {
     const refs = unverified;
     unverified = [];
-    if (!binder && isSearchPathSwitch(text)) add(n, 'search-path-switch', text);
+    if (!binder && isSearchPathSwitch(fixedPinOnly ? withoutFixedPin(text) : text)) add(n, 'search-path-switch', text);
+    if (SQLISH_ANY_CASE.test(text) || qbFragments.has(n)) for (const e of extensionSites(text)) add(n, 'unqualified-extension', extensionMessage(e));
     if (!SQLISH.test(text)) return;
     for (const r of refs) add(n, 'other-qualified', `\${${r}} is not from const … = businessTables(manager), or is quoted`);
     const seen = new Set();
@@ -288,6 +378,7 @@ function scanSource(rel, src, tables, entities) {
     }
     if (t.isCallExpression(n) && t.isPropertyAccessExpression(n.expression)) {
       const method = n.expression.name.text;
+      if (QB_FRAGMENT_METHODS.has(n.expression.name.text)) for (const arg of n.arguments) qbFragments.add(arg);
       const recv = n.expression.expression.getText(sf).replace(/\s+/g, '');
       const [a0] = n.arguments;
       if (a0 && QB_METHODS.has(method) && (t.isStringLiteral(a0) || t.isNoSubstitutionTemplateLiteral(a0)) && P.qbTable.test(a0.text)) {
@@ -522,4 +613,4 @@ function main(argv) {
 
 if (require.main === module) process.exit(main(process.argv.slice(2)));
 
-module.exports = { assertEmptyBaseline, scan, scanSource, secondPrimitiveModules, loadTables, workspaceEntities, countsOf, compare, compareToBase, baselineDocument, readBaseline, readBaselineAt, isExcluded, RULES, SEARCH_PATH_BINDERS, BUSINESS_SCHEMA_BINDERS };
+module.exports = { assertEmptyBaseline, scan, scanSource, secondPrimitiveModules, loadTables, workspaceEntities, countsOf, compare, compareToBase, baselineDocument, readBaseline, readBaselineAt, isExcluded, RULES, SEARCH_PATH_BINDERS, FIXED_PIN_BINDERS, SEARCH_PATH_PIN_ITEM, BUSINESS_SCHEMA_BINDERS };

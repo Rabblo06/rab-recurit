@@ -68,10 +68,11 @@ export interface PgConnectionRequest {
   readOnly?: boolean;
   /**
    * Security review L-3 (PR #257): `-c search_path=pg_catalog,pg_temp` as a STARTUP option (it takes precedence over a planted
-   * `ALTER ROLE ... SET search_path` / `ALTER DATABASE ... SET search_path`). NOT used by the boot gates or the posture monitor
-   * yet: their semantic-posture rendering (format_type / regprocedure) is search_path-dependent, so a pinned session renders
-   * `public.citext` where the golden says `citext` and the gate refuses. Follow-up (THREAT-MODEL, L-3): a search_path-
-   * independent posture rendering, then pin those sessions.
+   * `ALTER ROLE ... SET search_path` / `ALTER DATABASE ... SET search_path`). Recruit §8 S8-2 (option P): set for the
+   * runtime pool, the read replica and the Worker's direct pool (`runtimeSearchPathPinned()`), so a name without a schema
+   * fails closed. The posture monitor shares the runtime pool, but `readSemanticPosture` sets its own transaction-local
+   * search_path before rendering (format_type / regprocedure are search_path-dependent), so its output is unchanged. NOT
+   * used by the boot gates (their own DataSource, same rendering reason) or the migration connection.
    */
   pinnedSearchPath?: boolean;
 }
