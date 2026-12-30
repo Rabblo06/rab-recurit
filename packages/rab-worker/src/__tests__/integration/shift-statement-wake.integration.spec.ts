@@ -31,7 +31,7 @@ import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { approvalGrant, enrolTotp } from './helpers/step-up-kit';
 import { AuthCacheRedisClientProvider } from '@rab/server/engine/core-modules/auth/services/auth-cache-redis-client.provider';
 import { integrationTestDatabase, integrationTestDatabaseReady } from '@rab/server/database/typeorm/core/integration-test-database-gate';
-import { businessTableOf, siblingTable } from './helpers/hws-fixtures';
+import { businessTable, businessTableOf, siblingTable } from './helpers/hws-fixtures';
 import { outboxDispatchWakeDedupId } from '@rab/server/engine/worker-shared/dispatch-wake/outbox-dispatch-wake';
 
 /**
@@ -117,7 +117,7 @@ describeIf('J1b pay-statement dispatcher wake (integration)', () => {
     [a] = seeded.managers as [TestIdentity];
     staff = [];
     for (let i = 0; i < 3; i++) staff.push(await factory.createStaff(seeded.organisation, { owner: a, label: `stmtwake-s${i}` }));
-    await adminDataSource.query(`UPDATE core.staff_profile SET employment_status = 'active' WHERE id = ANY($1::uuid[])`, [staff.map((s) => s.profileId)]);
+    await adminDataSource.query(`UPDATE ${businessTable(a.workspaceId!, 'staff_profile')} SET employment_status = 'active' WHERE id = ANY($1::uuid[])`, [staff.map((s) => s.profileId)]);
     const tokenA = await factory.login(a);
     const venue = await http().post('/rest/v1/venues').set(auth(tokenA)).send({ name: `Wake Venue ${randomUUID().slice(0, 6)}`, type: 'hotel' });
     venueId = venue.body.id;
