@@ -93,6 +93,8 @@ interface ClaimedTurn {
   sessionId: string;
   reservedTokens: number;
   createdAt: Date;
+  /** BUG-011: the UTC day (YYYY-MM-DD) the turn's reservation was taken against; every refund / adjustment goes there. */
+  budgetDay: string;
   leaseToken: string;
   /** C1 / CD-1: the level named on submit (the queued row's `level`); undefined = the organisation's chat level. */
   requestedLevel?: AiModelLevel;
@@ -115,7 +117,16 @@ interface TurnRow {
   continuation_input_ref: string | null;
   lease_expires_at: Date | null;
   created_at: Date;
+  /** BUG-011: `budget_day` as text, or the created_at day for a row from before BUG-011. */
+  budget_day: string;
   waited_ms?: string | number | null;
+}
+
+/** What the Worker already holds about a running turn (finalise): BUG-011 adds the reservation's UTC day. */
+interface KnownTurn {
+  createdAt: Date;
+  reservedTokens: number;
+  budgetDay: string;
 }
 
 type ClaimOutcome =
@@ -124,7 +135,7 @@ type ClaimOutcome =
   /** This turn's own Worker died (expired lease): ended AI_WORKER_INTERRUPTED, its last checkpoint kept. */
   | { kind: 'interrupted'; content: string; successorId: string | null }
   | { kind: 'deferred'; waitedMs: number }
-  | { kind: 'wait_cap_exceeded'; reservedTokens: number; createdAt: Date };
+  | { kind: 'wait_cap_exceeded'; reservedTokens: number; createdAt: Date; budgetDay: string };
 
 /** Re-exported for existing importers; the pure function lives in prompt/local-today.ts (p8 merge, R5). */
 export { localToday };
@@ -386,7 +397,7 @@ export class AiTurnRunnerService implements Omit<AiTurnStatePrimitives, 'pause'>
       case 'deferred':
         return this.defer(ctx, ids, claimed.waitedMs);
       case 'wait_cap_exceeded':
-        await this.quota.adjustBudget(ids.organisationId, utcDay(claimed.createdAt), -claimed.reservedTokens);
+        await this.quota.adjustBudget(ids.organisationId, claimed.budgetDay, -claimed.reservedTokens);
         await this.streams.publishQuietly(ids.conversationId, ids.turnId, { type: 'done', turnId: ids.turnId, status: 'failed', errorCode: AiErrorCode.SERVICE_UNAVAILABLE, content: '' });
         return 'failed';
       case 'claimed':
@@ -444,9 +455,9 @@ export class AiTurnRunnerService implements Omit<AiTurnStatePrimitives, 'pause'>
    * Contract primitive: the terminal compare-and-set (status + lease token) with content, tool metadata, tokens, usage
    * and audit in ONE transaction; then the reservation is reconciled, the slot handed on or released, `done` published.
    * False when the CAS was lost (someone else finished it). `known` = what the Worker already holds about the turn (its
-   * creation time and reservation), needed when the conversation was deleted meanwhile.
+   * creation time, reservation and BUG-011 reservation day), needed when the conversation was deleted meanwhile.
    */
-  async finalise(ids: AiTurnIds, leaseToken: string, result: AiTurnFinalisation, known?: { createdAt: Date; reservedTokens: number }): Promise<boolean> {
+  async finalise(ids: AiTurnIds, leaseToken: string, result: AiTurnFinalisation, known?: KnownTurn): Promise<boolean> {
     return (await this.finaliseInternal(ids, leaseToken, result, known, null)) !== null;
   }
 
@@ -461,7 +472,7 @@ export class AiTurnRunnerService implements Omit<AiTurnStatePrimitives, 'pause'>
     ids: AiTurnIds,
     leaseToken: string,
     result: AiTurnFinalisation,
-    known: { createdAt: Date; reservedTokens: number } | undefined,
+    known: KnownTurn | undefined,
     pause: AiTurnPause | null,
   ): Promise<AiTurnOutcome | null> {
     const writeStatus = pause ? AiTurnStatus.WAITING_FOR_INPUT : result.status;
@@ -470,11 +481,11 @@ export class AiTurnRunnerService implements Omit<AiTurnStatePrimitives, 'pause'>
     const summaries = result.toolCalls.slice(0, MAX_TOOL_CALL_SUMMARIES);
     const ctx = this.ctxOf(ids);
     const outcome = await this.tenantContext.runInTenantContext(ctx, async (m) => {
-      const [updated] = await returningRows<{ id: string; created_at?: Date; reserved_tokens?: number }>(
+      const [updated] = await returningRows<{ id: string; created_at?: Date; reserved_tokens?: number; budget_day?: string }>(
         m,
         `UPDATE core.ai_message SET status = $3, error_code = $4, content = $5, tool_calls = $6::jsonb, input_tokens = $7, output_tokens = $8,
                 completed_at = CASE WHEN $3 = 'waiting_for_input' THEN NULL ELSE now() END, lease_token = NULL, lease_expires_at = NULL, updated_at = now(), reasoning_ms = $9
-          WHERE id = $1 AND status = 'running' AND lease_token = $2 RETURNING id, created_at, reserved_tokens`,
+          WHERE id = $1 AND status = 'running' AND lease_token = $2 RETURNING id, created_at, reserved_tokens, to_char(COALESCE(budget_day, (created_at AT TIME ZONE 'UTC')::date), 'YYYY-MM-DD') AS budget_day`,
         [
           ids.turnId,
           leaseToken,
@@ -541,13 +552,22 @@ export class AiTurnRunnerService implements Omit<AiTurnStatePrimitives, 'pause'>
         await m.query(`UPDATE core.ai_message SET status = 'completed', completed_at = now(), updated_at = now() WHERE id = $1 AND status = 'waiting_for_input'`, [ids.turnId]);
         waiting = false;
       }
-      return { kind: 'finalised' as const, createdAt, reservedTokens: known?.reservedTokens ?? Number(updated.reserved_tokens ?? 0), successorId, waiting };
+      return {
+        kind: 'finalised' as const,
+        createdAt,
+        reservedTokens: known?.reservedTokens ?? Number(updated.reserved_tokens ?? 0),
+        budgetDay: known?.budgetDay ?? updated.budget_day ?? null,
+        successorId,
+        waiting,
+      };
     });
     if (outcome.kind === 'lost') return null; // another actor (lease expiry) already finalised and released it
     // Exactly once (tied to the terminal transition above, or the turn was deleted with its conversation).
-    const createdAt = outcome.kind === 'finalised' ? outcome.createdAt : (known?.createdAt ?? new Date());
+    // BUG-011: the reservation's own day, never a day worked out again (and never "now": with the row gone and nothing known,
+    // the adjustment is skipped rather than applied to a guessed day — fail closed).
+    const budgetDay = outcome.kind === 'finalised' ? outcome.budgetDay : (known?.budgetDay ?? null);
     const reserved = outcome.kind === 'finalised' ? outcome.reservedTokens : (known?.reservedTokens ?? 0);
-    await this.quota.adjustBudget(ids.organisationId, utcDay(createdAt), result.usage.inputTokens + result.usage.outputTokens - reserved);
+    if (budgetDay) await this.quota.adjustBudget(ids.organisationId, budgetDay, result.usage.inputTokens + result.usage.outputTokens - reserved);
     await this.afterTerminal(ids, outcome.kind === 'finalised' ? outcome.successorId : null);
     await this.streams.clearCancel(ids.conversationId, ids.turnId);
     if (pause && outcome.kind === 'finalised' && outcome.waiting) {
@@ -579,7 +599,7 @@ export class AiTurnRunnerService implements Omit<AiTurnStatePrimitives, 'pause'>
     return this.tenantContext.runInTenantContext(ctx, async (m): Promise<ClaimOutcome> => {
       const [row] = await m.query<TurnRow[]>(
         `SELECT id, status, session_id, reserved_tokens, request_message_id, level, continues_turn_id, continuation_ref, continuation_input_ref, lease_expires_at, created_at,
-                floor(extract(epoch FROM (now() - created_at)) * 1000)::bigint AS waited_ms
+                floor(extract(epoch FROM (now() - created_at)) * 1000)::bigint AS waited_ms, to_char(COALESCE(budget_day, (created_at AT TIME ZONE 'UTC')::date), 'YYYY-MM-DD') AS budget_day
            FROM core.ai_message WHERE id = $1 AND conversation_id = $2 AND role = 'assistant' FOR UPDATE`,
         [ids.turnId, ids.conversationId],
       );
@@ -616,7 +636,7 @@ export class AiTurnRunnerService implements Omit<AiTurnStatePrimitives, 'pause'>
           );
           if (!failed) return { kind: 'skipped', reason: 'not_queued' };
           await this.recordTerminal(m, ctx, ids, new Date(row.created_at), 'failed', AiErrorCode.SERVICE_UNAVAILABLE, { ...NO_USAGE, calls: [], model: null, stage: 'queued_wait' });
-          return { kind: 'wait_cap_exceeded', reservedTokens: Number(row.reserved_tokens), createdAt: new Date(row.created_at) };
+          return { kind: 'wait_cap_exceeded', reservedTokens: Number(row.reserved_tokens), createdAt: new Date(row.created_at), budgetDay: row.budget_day };
         }
       }
 
@@ -637,6 +657,7 @@ export class AiTurnRunnerService implements Omit<AiTurnStatePrimitives, 'pause'>
           sessionId: row.session_id,
           reservedTokens: Number(row.reserved_tokens),
           createdAt: new Date(row.created_at),
+          budgetDay: row.budget_day,
           leaseToken,
           ...(isAiModelLevel(row.level) ? { requestedLevel: row.level } : {}),
           ...(row.continues_turn_id && row.continuation_ref ? { continuesTurnId: row.continues_turn_id, continuationRef: row.continuation_ref } : {}),
@@ -676,21 +697,21 @@ export class AiTurnRunnerService implements Omit<AiTurnStatePrimitives, 'pause'>
     assertTransition(AI_TURN_TRANSITIONS, AiTurnStatus.QUEUED, AiTurnStatus.FAILED);
     const ctx = this.ctxOf(ids);
     const outcome = await this.tenantContext.runInTenantContext(ctx, async (m) => {
-      const [row] = await returningRows<{ created_at: Date; reserved_tokens: number; content: string | null }>(
+      const [row] = await returningRows<{ created_at: Date; reserved_tokens: number; content: string | null; budget_day: string }>(
         m,
         `UPDATE core.ai_message SET status = 'failed', error_code = $3, completed_at = now(), updated_at = now()
           WHERE id = $1 AND conversation_id = $2 AND role = 'assistant' AND status = 'queued'
             AND created_at < now() - ($4 || ' milliseconds')::interval
-          RETURNING created_at, reserved_tokens, content`,
+          RETURNING created_at, reserved_tokens, content, to_char(COALESCE(budget_day, (created_at AT TIME ZONE 'UTC')::date), 'YYYY-MM-DD') AS budget_day`,
         [ids.turnId, ids.conversationId, AiErrorCode.WORKER_INTERRUPTED, String(staleAfterMs)],
       );
       if (!row) return null;
       await this.recordTerminal(m, ctx, ids, new Date(row.created_at), 'failed', AiErrorCode.WORKER_INTERRUPTED, { ...NO_USAGE, calls: [], model: null, stage: 'stale_queued' });
       const [active] = await m.query(`SELECT 1 FROM core.ai_message WHERE conversation_id = $1 AND role = 'assistant' AND status IN ('queued', 'running') LIMIT 1`, [ids.conversationId]);
-      return { createdAt: new Date(row.created_at), reserved: Number(row.reserved_tokens), content: row.content ?? '', idle: !active };
+      return { budgetDay: row.budget_day, reserved: Number(row.reserved_tokens), content: row.content ?? '', idle: !active };
     });
     if (!outcome) return false;
-    await this.quota.adjustBudget(ids.organisationId, utcDay(outcome.createdAt), -outcome.reserved);
+    await this.quota.adjustBudget(ids.organisationId, outcome.budgetDay, -outcome.reserved);
     if (outcome.idle) await this.quota.releaseSlot(ids.organisationId, ids.conversationId);
     await this.streams.publishQuietly(ids.conversationId, ids.turnId, { type: 'done', turnId: ids.turnId, status: 'failed', errorCode: AiErrorCode.WORKER_INTERRUPTED, content: outcome.content });
     return true;
@@ -746,9 +767,9 @@ export class AiTurnRunnerService implements Omit<AiTurnStatePrimitives, 'pause'>
     } catch {
       const failed = await this.tenantContext
         .runInTenantContext(ctx, async (m) => {
-          const [row] = await returningRows<{ created_at: Date; reserved_tokens: number }>(
+          const [row] = await returningRows<{ created_at: Date; reserved_tokens: number; budget_day: string }>(
             m,
-            `UPDATE core.ai_message SET status = 'failed', error_code = $2, completed_at = now(), updated_at = now() WHERE id = $1 AND status = 'queued' RETURNING created_at, reserved_tokens`,
+            `UPDATE core.ai_message SET status = 'failed', error_code = $2, completed_at = now(), updated_at = now() WHERE id = $1 AND status = 'queued' RETURNING created_at, reserved_tokens, to_char(COALESCE(budget_day, (created_at AT TIME ZONE 'UTC')::date), 'YYYY-MM-DD') AS budget_day`,
             [ids.turnId, AiErrorCode.SERVICE_UNAVAILABLE],
           );
           if (!row) return null;
@@ -757,7 +778,7 @@ export class AiTurnRunnerService implements Omit<AiTurnStatePrimitives, 'pause'>
         })
         .catch(() => null);
       if (!failed) return 'skipped';
-      await this.quota.adjustBudget(ids.organisationId, utcDay(new Date(failed.created_at)), -Number(failed.reserved_tokens));
+      await this.quota.adjustBudget(ids.organisationId, failed.budget_day, -Number(failed.reserved_tokens));
       await this.streams.publishQuietly(ids.conversationId, ids.turnId, { type: 'done', turnId: ids.turnId, status: 'failed', errorCode: AiErrorCode.SERVICE_UNAVAILABLE, content: '' });
       return 'failed';
     }
@@ -1119,7 +1140,7 @@ export class AiTurnRunnerService implements Omit<AiTurnStatePrimitives, 'pause'>
           ids,
           turn.leaseToken,
           { status: 'completed', errorCode: null, content: st.content, toolCalls: st.toolCalls, usage: { ...NO_USAGE, inputTokens, outputTokens, costUsdMicros: ledger.settledMicros }, reasoningMs },
-          { createdAt: turn.createdAt, reservedTokens: turn.reservedTokens },
+          { createdAt: turn.createdAt, reservedTokens: turn.reservedTokens, budgetDay: turn.budgetDay },
           { partId: asked.requestId, partKind: asked.inputKind },
         );
         return outcome ?? 'skipped';
@@ -1157,7 +1178,7 @@ export class AiTurnRunnerService implements Omit<AiTurnStatePrimitives, 'pause'>
       turn.leaseToken,
       // `reasoningMs` travels in the finalisation for Agent 9's CD-7 column (AiTurnLevelReasoning); no column is added here.
       { status, errorCode, content, toolCalls: calls, usage: { ...NO_USAGE, inputTokens, outputTokens, costUsdMicros: ledger.settledMicros }, reasoningMs },
-      { createdAt: turn.createdAt, reservedTokens: turn.reservedTokens },
+      { createdAt: turn.createdAt, reservedTokens: turn.reservedTokens, budgetDay: turn.budgetDay },
     );
     return finalised ? status : 'skipped';
   }
