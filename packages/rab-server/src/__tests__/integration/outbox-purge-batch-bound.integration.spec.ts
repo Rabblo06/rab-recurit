@@ -22,9 +22,10 @@ import { OUTBOX_PURGE_SPECS } from '../../database/typeorm/core/outbox-retention
  *    enable_hashagg / enable_sort = off`): purge(30 days, 2) returns 2, 2, 2, 1, 0, and the rows that must survive are all still there;
  *  - the forced plan really is the one that broke the old body: the PREVIOUS body, created as a temporary function in the
  *    same rolled-back transaction, deletes more than 2 rows in one call under it (so a planner change that stops forcing the
- *    nested loop fails this test instead of silently proving nothing). For that step only (inside a savepoint) materialization
- *    is also off, the rows' physical order is checked to be their age order, and the plan is checked to be a Nested Loop Semi
- *    Join with no Materialize;
+ *    nested loop fails this test instead of silently proving nothing). For that step only (inside a savepoint) materialization,
+ *    sequential and bitmap scans are also off, the table's other indexes (and the constraints they back) are dropped, and
+ *    the plan is checked to be a Nested Loop Semi Join with no Materialize whose outer side is an index scan on
+ *    <table>_terminal_purge_idx (so the outer rows come in age order);
  *  - the deployed functions are exactly the migration's bodies (definer, owner crewflow, pinned search_path);
  *  - worker_event keeps BUG-014 (WorkerEventNoShowRetention1786724510000): a terminal `no_show` row older than the window
  *    (the provisional no-show flag, an attendance record kept 6 years) survives the bounded purge, under the forced plan.
@@ -43,10 +44,7 @@ const EXPECTED = [2, 2, 2, 1, 0];
 
 type Spec = (typeof OUTBOX_PURGE_SPECS)[number];
 
-/**
- * One synthetic row of `table` per g (superuser, replica mode: the synthetic parents are not checked). Rows are inserted
- * oldest first (g counts down; row g is g seconds older), so their physical order is their age order: see the control step.
- */
+/** One synthetic row of `table` per g (superuser, replica mode: the synthetic parents are not checked); row g is g seconds older. */
 function insertSql(s: Spec): string {
   switch (s.table) {
     case 'email_outbox':
@@ -172,21 +170,44 @@ describeIfDb('BUG-046: a purge call deletes at most p_batch rows, under any join
           // age order (each one is then among the p_batch oldest left). The planner can lose either, depending on the
           // table's statistics (as in a ci-server shard where other suites have used the table; reproduced on PostgreSQL 16):
           //  - a Materialize node over the subquery runs it once: so materialization is turned off here;
-          //  - an outer Seq Scan, Bitmap Heap Scan or plain organisation_id index scan walks the rows in physical order:
-          //    so the rows are inserted oldest first (insertSql), and their physical order is checked to be age order.
-          // Both are set inside the savepoint only: ROLLBACK TO SAVEPOINT below undoes them, so the bounded body's
-          // assertions run under exactly the GUCs above. The plan of the previous DELETE is checked before the count.
+          //  - an outer Seq Scan, Bitmap Heap Scan or plain organisation_id index scan walks the rows in physical order, and
+          //    physical order is not insertion order on a shared table (a new row can land on a page the free space map
+          //    offers, or reuse a freed line pointer, after other suites' deletes and vacuum): so sequential and bitmap scans
+          //    are turned off, and the outer side is checked to be an index scan on <table>_terminal_purge_idx, the
+          //    (organisation_id, <age>) index of exactly the terminal rows, which returns them in age order;
+          //  - another index that also serves the outer filter (realtime_event_org_idx / worker_event_org_idx on
+          //    organisation_id, worker_event_status_idx on status) walks the rows in its own key order, then physical
+          //    order, and the planner picks it over <table>_terminal_purge_idx when the shared table's statistics make it
+          //    look cheaper (ci-server, #499's batch: realtime_event_org_idx), and a full scan of the primary key (id
+          //    order, which the join on id makes look useful) can win on a small table (reproduced on PostgreSQL 16:
+          //    email_outbox_pkey): so every other index of the table is dropped, a constraint's index by dropping the
+          //    constraint (no foreign key references these four tables), and the test checks that
+          //    <table>_terminal_purge_idx is then the table's only index. With sequential, bitmap and other index scans
+          //    gone, it is the one outer path left that is not disabled, whatever the statistics.
+          // All of this happens inside the savepoint only: ROLLBACK TO SAVEPOINT below undoes the settings and restores
+          // every dropped index and constraint (DDL is transactional; the subtransaction's locks are released with it), so
+          // the bounded body's assertions run under exactly the GUCs above and on the table as migrated. The plan of the
+          // previous DELETE is checked before the count.
           await c.query('SET LOCAL enable_material = off');
-          // sql-injection-reviewed: table name, terminal statuses and age expression come from OUTBOX_PURGE_SPECS (code constants)
-          const age = s.age.replace(/\b(sent_at|failed_at|cancelled_at|accepted_at|processed_at|last_error_at|updated_at)\b/g, 'x.$1');
-          const physical = (
-            await c.query(
-              `SELECT array_agg(x.id ORDER BY x.ctid) = array_agg(x.id ORDER BY ${age}) AS age_order FROM core.${table} x
-                WHERE x.organisation_id = $1 AND x.status IN (${s.terminal.map((t) => `'${t}'`).join(', ')}) AND ${age} < now() - interval '30 days'`,
-              [ORG],
-            )
-          ).rows[0].age_order;
-          expect(physical).toBe(true);
+          await c.query('SET LOCAL enable_seqscan = off');
+          await c.query('SET LOCAL enable_bitmapscan = off');
+          const otherIndexes = async () =>
+            (
+              await c.query(
+                `SELECT i.relname AS index_name, k.conname AS constraint_name
+                   FROM pg_catalog.pg_index x JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid
+                   LEFT JOIN pg_catalog.pg_constraint k ON k.conindid = x.indexrelid AND k.conrelid = x.indrelid
+                  WHERE x.indrelid = $1::regclass AND i.relname <> $2
+                  ORDER BY i.relname`,
+                [`core.${table}`, `${table}_terminal_purge_idx`],
+              )
+            ).rows as { index_name: string; constraint_name: string | null }[];
+          const ident = (name: string) => `"${name.replace(/"/g, '""')}"`;
+          for (const { index_name, constraint_name } of await otherIndexes()) {
+            // sql-injection-reviewed: table name from OUTBOX_PURGE_SPECS; index and constraint names read from pg_catalog, quoted as identifiers
+            await c.query(constraint_name ? `ALTER TABLE core.${table} DROP CONSTRAINT ${ident(constraint_name)}` : `DROP INDEX core.${ident(index_name)}`);
+          }
+          expect(await otherIndexes()).toEqual([]);
           const previousDelete = /DELETE FROM[\s\S]*?(?=;)/
             .exec(previousPurgeBody(s))![0]
             .replace(/\bv_org\b/g, `'${ORG}'::uuid`)
@@ -196,6 +217,7 @@ describeIfDb('BUG-046: a purge call deletes at most p_batch rows, under any join
           const shape = (await c.query(`EXPLAIN (COSTS OFF) ${previousDelete}`)).rows.map((r: Record<string, string>) => r['QUERY PLAN']).join('\n');
           expect(shape).toMatch(/Nested Loop Semi Join/);
           expect(shape).not.toMatch(/Materialize/);
+          expect(shape).toMatch(new RegExp(`Index Scan using ${table}_terminal_purge_idx on ${table} o\\b`));
           await c.query(`CREATE FUNCTION pg_temp.bug046_previous(p_retention interval, p_batch integer) RETURNS integer LANGUAGE plpgsql AS $f$${previousPurgeBody(s).replace(/core\.current_org\(\)/, `'${ORG}'::uuid`)}$f$`);
           const once = Number((await c.query(`SELECT pg_temp.bug046_previous(interval '30 days', ${BATCH}) AS n`)).rows[0].n);
           expect(once).toBeGreaterThan(BATCH);

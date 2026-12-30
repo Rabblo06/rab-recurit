@@ -505,16 +505,15 @@ jobs:
           echo "::add-mask::${app}"
           echo "::add-mask::${audit}"
           echo "::add-mask::${testadmin}"
-          # The Redis ACL hashes are computed HERE (sha256sum), never by JavaScript; masked like the passwords.
-          app_sha="$(printf %s "$app" | sha256sum | cut -d' ' -f1)"
+          # The CI-only users' ACL hashes are computed HERE (sha256sum), never by JavaScript; masked like the passwords. The app
+          # user's hash is made by the production rab-redis entrypoint itself, from REDIS_URL (owner answer H52).
           audit_sha="$(printf %s "$audit" | sha256sum | cut -d' ' -f1)"
           testadmin_sha="$(printf %s "$testadmin" | sha256sum | cut -d' ' -f1)"
-          echo "::add-mask::${app_sha}"
           echo "::add-mask::${audit_sha}"
           echo "::add-mask::${testadmin_sha}"
           { echo "REDIS_CI_APP_PASSWORD=${app}"; echo "REDIS_CI_AUDIT_PASSWORD=${audit}"; echo "REDIS_CI_TEST_ADMIN_PASSWORD=${testadmin}"; } >> "$GITHUB_ENV"
           REDIS_CI_APP_PASSWORD="$app" REDIS_CI_AUDIT_PASSWORD="$audit" REDIS_CI_TEST_ADMIN_PASSWORD="$testadmin" \
-            REDIS_CI_APP_PASSWORD_SHA256="$app_sha" REDIS_CI_AUDIT_PASSWORD_SHA256="$audit_sha" REDIS_CI_TEST_ADMIN_PASSWORD_SHA256="$testadmin_sha" \
+            REDIS_CI_AUDIT_PASSWORD_SHA256="$audit_sha" REDIS_CI_TEST_ADMIN_PASSWORD_SHA256="$testadmin_sha" \
             node packages/rab-docker/scripts/ci-restricted-redis.cjs start
       - name: Queue, QueueEvents, rate-limiter, scheduler and cache:flush suites as the restricted crewflow user
         run: |
@@ -556,6 +555,11 @@ jobs:
           # Every selected file ran and passed something (a suite that skipped itself would prove nothing).
           node -e 'const fs=require("fs");let bad=0;for(const f of process.argv.slice(1)){if(!fs.existsSync(f)){console.log(`::error::no jest result: ${f}`);bad=1;continue}const r=JSON.parse(fs.readFileSync(f,"utf8"));for(const t of r.testResults){const n=s=>t.assertionResults.filter(a=>a.status===s).length;const name=t.name.split(/[\\/]/).slice(-2).join("/");const ok=t.status==="passed"&&n("failed")===0&&n("passed")>0;console.log(`${ok?"OK":"FAILED-FILE"} ${name} passed=${n("passed")} failed=${n("failed")} skipped=${n("pending")}`);if(!ok)bad=1}console.log(`jest ${f.split(/[\\/]/).pop()}: suites=${r.numTotalTestSuites} tests=${r.numTotalTests} failed=${r.numFailedTests}`);if(!r.numTotalTestSuites)bad=1}process.exit(bad)' "${RUNNER_TEMP}"/jest-results/restricted-worker.json "${RUNNER_TEMP}"/jest-results/restricted-server.json || status=1
           exit $status
+      # Owner H192: diagnostic output only, after a failed suite. It prints Redis's persistence state, every error counter,
+      # the /data mount and the container log, and always exits 0: it changes no pass/fail decision.
+      - name: Redis diagnostics after a failure (output only)
+        if: failure() && steps.redis.outcome == 'success'
+        run: node packages/rab-docker/scripts/ci-restricted-redis.cjs diagnose
       - name: No ACL denial was recorded while the suites ran as crewflow
         if: always() && steps.redis.outcome == 'success'
         run: node packages/rab-docker/scripts/ci-restricted-redis.cjs check
