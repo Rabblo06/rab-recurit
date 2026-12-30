@@ -9,7 +9,6 @@ import { TenantContextService } from '../../tenant/tenant-context.service';
 import { RECOVERY_CODE_COUNT } from '../mfa/recovery-codes';
 import { RefreshTokenService } from '../token/services/refresh-token.service';
 import { IssuedRecoveryCodeStore, OrganisationTwoFactorRequirementStore } from '../two-factor/two-factor-stores';
-import { LoginAttemptLimiterService } from './login-attempt-limiter.service';
 import { LoginSecondFactorPolicyService } from './login-second-factor-policy.service';
 import { MfaFactorService } from './mfa-factor.service';
 import { EnrolmentMaterial, MfaLoginService } from './mfa-login.service';
@@ -17,6 +16,8 @@ import { MfaSecurityNoticeService } from './mfa-security-notice.service';
 import { OidcReauthService, SsoReauthProvider } from './oidc-reauth.service';
 import { SecurityVersionService } from './security-version.service';
 import { OptionalPasswordProof, StepUpReauthService } from './step-up-reauth.service';
+import { cancelOpenEmailChangesTx } from './email-change-security-reset';
+import { retryOnceOnDeadlock } from '../../../utils/retry-once-on-deadlock';
 
 export interface MfaStatus {
   enabled: boolean;
@@ -39,17 +40,13 @@ export interface MfaStatus {
   ssoReauthProviders: SsoReauthProvider[];
 }
 
-export interface AdminMfaResetInput extends OptionalPasswordProof {
-  reason: string;
-}
-
-const REASON_MIN = 3;
-const REASON_MAX = 500;
+/** Thrown inside the enrolment transaction on a refused code, so the H148 cancel that ran first rolls back with it. */
+class EnrolmentRefused extends Error {}
 
 /**
- * Wave 4 lane MFA — the signed-in user's own second factor (status, enrol, confirm, regenerate recovery codes, disable)
- * and the platform administrator's reset of ANOTHER user's factor. Business rules live here (CLAUDE.md layer 2), so the
- * controller is a transport adapter only and any future caller (CLI, job) gets the same checks.
+ * Wave 4 lane MFA — the signed-in user's own second factor (status, enrol, confirm, regenerate recovery codes, disable).
+ * Business rules live here (CLAUDE.md layer 2), so the controller is a transport adapter only and any future caller
+ * (CLI, job) gets the same checks.
  *
  * Account security step 1 (owner policy 2026-10-24): 2FA is optional for every role on every app; once enrolled it is
  * verified at every sign-in. The self-service routes are reachable from manager_web AND both mobile apps.
@@ -66,13 +63,8 @@ const REASON_MAX = 500;
  *    in the same request: one compromised session can never silently remove or re-key the factor. Disable is refused
  *    while an enforcement flag applies, ends every other session, bumps the security version, leaves no secret, no
  *    replay counter and no recovery code behind (core.mfa_disable), and emails the account.
- *  - Admin reset (P4): platform admin only (guard + this service), never on themselves, a required reason, a per-admin
- *    rate limit, `assertRecentStepUp(ctx, 'user.mfa.reset')` semantics (fresh password or SSO re-auth, + the admin's own
- *    code ONLY if the admin is enrolled — an admin is never forced to enrol). The target must currently have a factor
- *    (409 MFA_NOT_ENABLED otherwise). A target who is an ACTIVE PLATFORM ADMINISTRATOR is refused (409
- *    MFA_RESET_REQUIRES_SECOND_ADMIN, audited): independent authorisation for that case is not designed yet, so it fails
- *    closed. A reset clears the factor and every recovery code, ends ALL the target's sessions and refresh tokens, bumps
- *    their security version, is audited in both organisations with the reason, and emails the target.
+ *  - There is no reset of ANOTHER user's factor (owner decision 27 Dec 2026, like Twenty): the former platform-admin
+ *    `adminReset` was removed. A user who lost their phone signs in with a recovery code.
  */
 /** R.1 (26 Dec): the one refusal of turning your own factor off. */
 const REQUIRED_BY_ORGANISATION = {
@@ -93,7 +85,6 @@ export class MfaManagementService {
     private readonly securityVersion: SecurityVersionService,
     private readonly platformAdmin: PlatformAdminService,
     private readonly env: EnvironmentService,
-    private readonly limiter: LoginAttemptLimiterService,
     private readonly notices: MfaSecurityNoticeService,
     private readonly reauth: OidcReauthService,
     private readonly issuedCodes: IssuedRecoveryCodeStore,
@@ -141,15 +132,28 @@ export class MfaManagementService {
   async confirmEnrolment(ctx: AuthContext, code: string): Promise<{ recoveryCodes: string[] }> {
     this.refuseInspection(ctx);
     await this.factors.admitAttempt(ctx.userId);
-    const outcome = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
-      const enrolled = await this.factors.confirmEnrolment(manager, ctx.userId, code);
-      if (!enrolled) return null;
-      // #512 review L1: a code issued while the factor was off (or before a reset) never outlives a new enrolment.
-      await this.issuedCodes.revokeAllForUser(manager, ctx.userId);
-      await this.audit.record(manager, ctx, AuditAction.MFA_ENABLED, { targetUserId: ctx.userId, metadata: { during: 'settings', recoveryCodes: enrolled.length, applicationTarget: ctx.applicationTarget ?? null } });
-      await this.endOtherSessions(manager, ctx, 'mfa_enabled');
-      const notice = await this.notices.enqueue(manager, ctx.organisationId!, ctx.userId, 'enabled');
-      return { enrolled, notice };
+    // #557 delta review L2: a deadlock with a concurrent own-email request() (user row → request row) is retried once.
+    const outcome = await retryOnceOnDeadlock(() =>
+      this.tenantContext.runInTenantContext(ctx, async (manager) => {
+        // Owner H148 (a), 28 Dec 09:00 (#557 delta review L1): the approved §127 cancel, FIRST (the request row before the
+        // user row mfa_enable_totp writes, the order confirm() uses). A refused code throws, so the cancel rolls back:
+        // only a successful enrolment cancels the open email change.
+        const emailChangeCancelled = await cancelOpenEmailChangesTx(manager, ctx.userId);
+        const enrolled = await this.factors.confirmEnrolment(manager, ctx.userId, code);
+        if (!enrolled) throw new EnrolmentRefused();
+        // #512 review L1: a code issued while the factor was off (or before a reset) never outlives a new enrolment.
+        await this.issuedCodes.revokeAllForUser(manager, ctx.userId);
+        await this.audit.record(manager, ctx, AuditAction.MFA_ENABLED, {
+          targetUserId: ctx.userId,
+          metadata: { during: 'settings', recoveryCodes: enrolled.length, applicationTarget: ctx.applicationTarget ?? null, emailChangeCancelled },
+        });
+        await this.endOtherSessions(manager, ctx, 'mfa_enabled');
+        const notice = await this.notices.enqueue(manager, ctx.organisationId!, ctx.userId, 'enabled');
+        return { enrolled, notice };
+      }),
+    ).catch((error: unknown) => {
+      if (error instanceof EnrolmentRefused) return null;
+      throw error;
     });
     if (!outcome) {
       await this.recordFailure(ctx, 'enrolment_code');
@@ -163,11 +167,20 @@ export class MfaManagementService {
 
   async regenerateRecoveryCodes(ctx: AuthContext, proof: OptionalPasswordProof): Promise<{ recoveryCodes: string[] }> {
     this.refuseInspection(ctx);
-    const { method } = await this.stepUp.assertIdentityProof(ctx, proof, { requireFactor: true, allowRecoveryCode: true });
-    if (method === null) throw new ConflictException({ code: 'MFA_NOT_ENABLED', message: 'Two-factor authentication is off.' });
+    // Owner rules 26 Dec 21:00, R.2 (like Twenty, two-factor-authentication.resolver.ts:325-350): new backup codes need a
+    // fresh CURRENT authenticator code, and nothing else: no password, no backup or recovery code, no session grant (so
+    // "grant → new codes → disable with one of them" cannot remove the factor). Two-factor must be on (409 otherwise).
+    await this.stepUp.assertFreshCurrentCode(ctx, proof.code, {
+      requiredMessage: 'Enter your two-factor authentication code to generate new backup codes.',
+      notEnabled: new ConflictException({ code: 'MFA_NOT_ENABLED', message: 'Set up two-factor authentication before generating backup codes.' }),
+    });
     const { codes, notice } = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
+      // Re-read in the writing transaction: an account without an enabled factor gets no codes (fail closed).
+      if ((await this.factors.state(manager, ctx.userId))?.totpEnabled !== true) {
+        throw new ConflictException({ code: 'MFA_NOT_ENABLED', message: 'Two-factor authentication is off.' });
+      }
       const fresh = await this.factors.regenerateRecoveryCodes(manager, ctx.userId);
-      await this.audit.record(manager, ctx, AuditAction.MFA_RECOVERY_CODES_REGENERATED, { targetUserId: ctx.userId, metadata: { count: fresh.length, provedWith: method } });
+      await this.audit.record(manager, ctx, AuditAction.MFA_RECOVERY_CODES_REGENERATED, { targetUserId: ctx.userId, metadata: { count: fresh.length, provedWith: 'totp' } });
       return { codes: fresh, notice: await this.notices.enqueue(manager, ctx.organisationId!, ctx.userId, 'recovery_codes_regenerated') };
     });
     this.notices.publish(notice);
@@ -204,91 +217,26 @@ export class MfaManagementService {
     }
     const { method } = await this.stepUp.assertIdentityProof(ctx, proof, { requireFactor: true, allowRecoveryCode: true });
     if (method === null) throw new ConflictException({ code: 'MFA_NOT_ENABLED', message: 'Two-factor authentication is already off.' });
-    const notice = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
+    // #557 delta review L2: a deadlock with a concurrent own-email request() (user row → request row) is retried once.
+    // The proof above is not re-asked: it was checked once, for this one action.
+    const notice = await retryOnceOnDeadlock(() => this.tenantContext.runInTenantContext(ctx, async (manager) => {
+      // Owner H148 (a), 28 Dec 09:00 (#557 delta review L1): the approved §127 cancel, FIRST (the request row before the
+      // organisation row read FOR SHARE and the user row mfa_disable writes; confirm() also takes the request row before
+      // the user row). The switch refusal and "already off" both throw below and roll it back.
+      const emailChangeCancelled = await cancelOpenEmailChangesTx(manager, ctx.userId);
       if (await this.organisationRequirement.readForShare(manager, organisationId)) throw new ForbiddenException(REQUIRED_BY_ORGANISATION);
       if (!(await this.factors.disable(manager, ctx.userId))) throw new ConflictException({ code: 'MFA_NOT_ENABLED', message: 'Two-factor authentication is already off.' });
       // PR 4 (TW-5 §5.4): a one-time code issued for this account dies with the factor it was meant to replace.
       await this.issuedCodes.revokeAllForUser(manager, ctx.userId);
-      await this.audit.record(manager, ctx, AuditAction.MFA_DISABLED, { targetUserId: ctx.userId, metadata: { provedWith: method, signedOutEverywhere: true } });
+      await this.audit.record(manager, ctx, AuditAction.MFA_DISABLED, { targetUserId: ctx.userId, metadata: { provedWith: method, signedOutEverywhere: true, emailChangeCancelled } });
       // R.1: every session, the current one included; each revoke deletes its session-cache key after commit.
       await this.refreshTokens.revokeAllForUser(manager, ctx.userId, 'mfa_disabled');
       await this.securityVersion.bumpUser(manager, ctx.userId);
       return this.notices.enqueue(manager, organisationId, ctx.userId, 'disabled');
-    });
+    }));
     this.notices.publish(notice);
     await this.stepUp.clearGrant(ctx.sessionId);
     return { signedOut: true };
-  }
-
-  async adminReset(actorCtx: AuthContext, targetUserId: string, input: AdminMfaResetInput): Promise<{ reset: true; revokedSessions: number }> {
-    this.refuseInspection(actorCtx);
-    // Layer 2: never rely on the route guard alone.
-    if (!(await this.platformAdmin.isPlatformAdmin(actorCtx))) throw new ForbiddenException('You do not have access to this. Ask an administrator if you need it.');
-    if (targetUserId === actorCtx.userId) throw new BadRequestException({ code: 'MFA_RESET_SELF', message: 'Use your own security settings to change your two-factor authentication.' });
-    // Layer 2 for the reason too (the DTO already trims and bounds it; a CLI/job caller has no DTO).
-    const reason = typeof input.reason === 'string' ? input.reason.trim() : '';
-    if (reason.length < REASON_MIN || reason.length > REASON_MAX) {
-      throw new BadRequestException({ code: 'MFA_RESET_REASON_REQUIRED', message: `Give a reason for the reset (${REASON_MIN}–${REASON_MAX} characters).` });
-    }
-    // Per-admin limit BEFORE the proof: a wrong password or code still costs the attempt.
-    await this.limiter.admitAdminMfaReset(actorCtx.userId);
-    // Fresh password or SSO re-auth (inline or a step-up grant of this session), + own code ONLY when the admin is enrolled.
-    await this.stepUp.assertProofOrRecentStepUp(actorCtx, 'user.mfa.reset', { currentPassword: input.currentPassword, code: input.code });
-
-    const outcome = await this.tenantContext.runInTenantContext(actorCtx, async (manager) => {
-      const [membership] = await manager.query<Array<{ organisation_id: string }>>('SELECT organisation_id FROM core.resolve_membership_for_user($1)', [targetUserId]);
-      // resolve_membership_for_user rebinds the GUCs itself; restore the actor's binding before the next step either way.
-      await this.bind(manager, actorCtx);
-      if (!membership) return { kind: 'not_found' as const };
-      const targetOrg = membership.organisation_id;
-
-      // Fail closed: resetting ANOTHER PLATFORM ADMINISTRATOR's factor needs independent authorisation (a second admin or
-      // a verified recovery procedure) that does not exist yet. Refused and audited; nothing changes.
-      if (await this.platformAdmin.isPlatformAdminTx(manager, { userId: targetUserId })) {
-        await this.audit.record(manager, actorCtx, AuditAction.MFA_RESET_REFUSED, { targetUserId, metadata: { refusal: 'target_is_platform_admin', reason, targetOrganisationId: targetOrg } });
-        return { kind: 'target_is_platform_admin' as const };
-      }
-
-      let revokedSessions = 0;
-      let notice: { id: string; organisationId: string } | null = null;
-      await this.bind(manager, { organisationId: targetOrg, userId: actorCtx.userId });
-      try {
-        const state = await this.factors.state(manager, targetUserId);
-        if (!state) return { kind: 'not_found' as const };
-        if (!state.totpEnabled) return { kind: 'not_enabled' as const };
-        if (!(await this.factors.disable(manager, targetUserId))) return { kind: 'not_enabled' as const };
-        await this.issuedCodes.revokeAllForUser(manager, targetUserId);
-        const [, count] = await manager.query<[unknown[], number]>(
-          `UPDATE core.user_session SET revoked_at = now(), revoked_reason = 'mfa_reset_by_admin', security_version = security_version + 1 WHERE user_id = $1 AND revoked_at IS NULL`,
-          [targetUserId],
-        );
-        revokedSessions = count ?? 0;
-        await manager.query('UPDATE core.refresh_token SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL', [targetUserId]);
-        await this.securityVersion.bumpUser(manager, targetUserId);
-        // The target organisation's own audit trail shows who reset it and why (platform-admin actor: allowed cross-org).
-        await this.audit.record(manager, { organisationId: targetOrg, userId: actorCtx.userId }, AuditAction.MFA_RESET_BY_ADMIN, { targetUserId, metadata: { revokedSessions, reason } });
-        notice = await this.notices.enqueue(manager, targetOrg, targetUserId, 'reset_by_admin');
-      } finally {
-        await this.bind(manager, actorCtx);
-      }
-      await this.audit.record(manager, actorCtx, AuditAction.MFA_RESET_BY_ADMIN, { targetUserId, metadata: { revokedSessions, targetOrganisationId: targetOrg, reason } });
-      return { kind: 'reset' as const, revokedSessions, notice };
-    });
-
-    switch (outcome.kind) {
-      case 'not_found':
-        throw new NotFoundException();
-      case 'target_is_platform_admin':
-        throw new ConflictException({
-          code: 'MFA_RESET_REQUIRES_SECOND_ADMIN',
-          message: 'Resetting another platform administrator’s two-factor authentication needs a second administrator’s approval, which isn’t available yet. Nothing was changed.',
-        });
-      case 'not_enabled':
-        throw new ConflictException({ code: 'MFA_NOT_ENABLED', message: 'This account doesn’t have two-factor authentication turned on. Nothing was changed.' });
-      case 'reset':
-        this.notices.publish(outcome.notice);
-        return { reset: true, revokedSessions: outcome.revokedSessions };
-    }
   }
 
   // ------------------------------------------------------------------ internals
@@ -308,10 +256,6 @@ export class MfaManagementService {
     if (ctx.sessionId) await this.refreshTokens.revokeAllForUserExcept(manager, ctx.userId, ctx.sessionId, reason);
     else await this.refreshTokens.revokeAllForUser(manager, ctx.userId, reason);
     await this.securityVersion.bumpUser(manager, ctx.userId);
-  }
-
-  private async bind(manager: EntityManager, ctx: { organisationId: string | null; userId: string }): Promise<void> {
-    await manager.query(`SELECT set_config('rab.organisation_id', $1, true), set_config('rab.user_id', $2, true)`, [ctx.organisationId ?? '', ctx.userId]);
   }
 
   private async recordFailure(ctx: AuthContext, reason: string): Promise<void> {

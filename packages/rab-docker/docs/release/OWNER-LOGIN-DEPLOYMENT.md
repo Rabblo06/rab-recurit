@@ -329,9 +329,10 @@ this drifts.
 > ([`OWNER-LOGIN-RECOVERY.md`](OWNER-LOGIN-RECOVERY.md)). That is why the backup (3.3) is **MANDATORY, before every
 > upgrade**. The declared deployment id (optional, BC-11) still refuses a database bound to another deployment.
 
-**Security audit sink (BC-07): REQUIRED configuration.** In production, rab-api and rab-worker refuse to start without an
-external security audit sink (`security-audit-sink.ts`): `core.audit_log` alone is not tamper-evident under the owner
-login. Set it explicitly in `runtime.env`; it is never committed in a compose file, and the gate refuses it there.
+**Security audit sink (BC-07): REQUIRED configuration.** In production, rab-api and rab-worker need an external security
+audit sink (`security-audit-sink.ts`): `core.audit_log` alone is not tamper-evident under the owner login. An explicit
+`none` or `file` refuses to start; an UNSET value falls back to `stdout` with a boot warning (owner A12, 2026-12-26), which
+is compliant only with the shipper below. Set it explicitly in `runtime.env` (the gate requires the line); it is never committed in a compose file, and the gate refuses it there.
 - `CREWFLOW_AUDIT_SINK=stdout` is the only value production accepts (`none` and `file` are refused). The gate requires it.
 - **`stdout` is compliant ONLY with an off-host, append-only log shipper** that collects rab-api's and rab-worker's
   stdout (for example the Docker log driver or a host agent shipping to a write-once store), or with a reviewed adapter.
@@ -1014,7 +1015,9 @@ Use plain Docker Compose (`OWNER-LOGIN-ORACLE-VM-PLAN.md`).
 ### Two-step sign-in (MFA) rollout (owner decision 2, 2026-11-21)
 
 Enforcement means: a covered user who has no authenticator app is asked to set one up during that sign-in (nobody is
-locked out); recovery codes and a platform-admin reset (audited, with a reason, revokes the target's sessions) exist.
+locked out). A user who lost their phone signs in with one of their own recovery codes (and, once #511/#512 ship, with a
+one-time recovery code a platform admin issues). There is no reset of another account's two-factor: it was removed on 27
+Dec 2026 (owner decision, like Twenty).
 Someone who enrolled voluntarily is always asked for the code on web sign-in, whatever the switches say. The switches are
 strict `true`/`false` on rab-api (anything else refuses the boot). The code default of all four is `false`; only step 1 is
 a committed production default. **Steps 2 and 3 are the owner's changes on the server, made on the dates below; agents
@@ -1030,16 +1033,21 @@ never change them, and the compose defaults for them stay `false`.**
   `runtime.env` that does not set it to exactly `true`. The only exception is the audited break-glass override below.
   Check: Admin panel, Configuration, MFA shows enforcement on for platform admins; a platform admin without an
   authenticator is asked to enrol at the next sign-in. **Keep at least two platform admins, both enrolled, from this step
-  on** (`grant-platform-admin` on a second active, email-verified manager account), so one can always reset the other.
+  on** (`grant-platform-admin` on a second active, email-verified manager account), so the platform is never left with no
+  admin who can sign in (owner H119, 27 Dec 2026). One admin can NOT reset the other's two-factor; see the break-glass
+  recovery below.
+  Admin Inspect also needs that second admin (owner H128 (b)): every admin starts without the Inspect right and no admin
+  can give it to themselves, so one admin gives it to the other (Admin panel, Platform admins, a fresh authenticator code).
 - [ ] **Step 2, at the DigitalOcean move, before any real data: organisation owners and the Initial Manager.** On rab-api
   set `AUTH_MFA_ENFORCE_ORGANISATION_OWNER=true` (role `ceo`) and `AUTH_MFA_ENFORCE_INITIAL_MANAGER=true` in the new
   server's `runtime.env` (or the platform's rab-api variables), lint, deploy. Before the switch: tell those users they will
-  be asked to set up an authenticator app at their next sign-in, and make sure at least one platform admin (already
-  enrolled, step 1) can do an MFA reset. After: sign in as one owner and one Initial Manager in a test organisation and
+  be asked to set up an authenticator app at their next sign-in and to keep their recovery codes, and make sure at least
+  two platform admins are enrolled (step 1) and know the lost-phone path (the user's own recovery codes; once #511/#512
+  ship, a one-time recovery code a platform admin issues). After: sign in as one owner and one Initial Manager in a test organisation and
   confirm the enrol prompt, then a code prompt on the next sign-in.
 - [ ] **Step 3, about 4 weeks after step 2: every other web-console user** (managers, custom roles, organisation admins).
-  `AUTH_MFA_ENFORCE_OTHER_WEB_USERS=true` on rab-api. Only once the reset process has been used for real at least once
-  (step 2's support load). Decision 5 (payroll approval needs a 2FA check) depends on this step: a payroll approver must
+  `AUTH_MFA_ENFORCE_OTHER_WEB_USERS=true` on rab-api. Only once the lost-phone recovery path has been used for real at
+  least once (step 2's support load). Decision 5 (payroll approval needs a 2FA check) depends on this step: a payroll approver must
   have MFA set up.
 - [ ] **Step 4: mobile staff and Venue Managers are not forced.** `AUTH_MFA_MOBILE_POLICY` stays `exempt`: the mobile app
   has no enrol-at-sign-in screen yet. Revisit only after mobile enrolment is built (optional follow-up of decision 2).
@@ -1053,10 +1061,35 @@ the code whatever the switches say. The path is a second account:
 1. `grant-platform-admin` (owner CLI one-off on rab-api, section 7 "Operations commands") on a second ACTIVE,
    email-verified account that has a manager profile.
 2. That account signs in and enrols an authenticator (forced by step 1).
-3. It runs the audited MFA reset on the locked-out admin (the Admin panel user search, or `POST
-   /rest/v1/admin/users/:userId/mfa/reset` with a written reason, its own password and its current code). The reset revokes the
-   target's sessions and is in the audit log and the external audit sink.
-4. The locked-out admin signs in and enrols again. Revoke the second account's platform-admin grant if it was temporary.
+3. **Correction (27 Dec 2026):** the second account can NOT reset the locked-out admin's two-factor. There is no reset of
+   another account's two-factor in Crewflow any more (owner decision 27 Dec 2026, like Twenty: `POST
+   /rest/v1/admin/users/:userId/mfa/reset` was removed and answers 404). Even before that, a reset of another ACTIVE platform
+   administrator was always refused (409 `MFA_RESET_REQUIRES_SECOND_ADMIN`), so this step never worked for this case.
+4. What is true today: the locked-out admin gets back in only with one of their own recovery codes.
+5. If none is left: the owner decided (H119 (a), 27 Dec 2026, like Twenty's server commands) on an audited command run only
+   from the server's shell, never over HTTP. It resets two-factor for one named, active platform admin only, and is written
+   to the audit log and the external audit sink. It is built in its own PR; until that PR merges and this runbook names the
+   command, there is no tested procedure. Do not improvise one with database changes. The second account (steps 1-2) still
+   lets you operate the platform meanwhile. **Always keep a second enrolled platform admin**, so this command is never the
+   only way back in; revoke a temporary grant later.
+
+**Break-glass from the server shell: `mfa:break-glass-reset` (owner decision H119, 27 Dec).** When there is no second
+enrolled platform admin, an operator with shell access to the server resets the locked-out admin's two-factor with an
+operations command (section 7 "Operations commands": a one-off of rab-api under the owner login, the operator label
+required). No HTTP or GraphQL route can reach it. It resets ONE named, ACTIVE platform admin only; anyone else is refused.
+```
+docker compose run --rm --no-deps -e DB_TARGET=production -e ALLOW_PRODUCTION_DB_COMMANDS=true rab-api \
+  node packages/rab-server/dist/command/main.js mfa:break-glass-reset \
+  --email admin@example.com --operator "<your name>" --change-ref <incident or change reference>
+```
+Without `--execute` it is a dry run: it checks the account and writes nothing. Re-run with `--execute` to reset. In one
+transaction it turns two-factor off and deletes every recovery code, ends every session and refresh token of the account,
+moves its security version and ends its open Admin Inspect sessions. It writes one audit row (`user.mfa_reset_by_admin`,
+no actor: `server_cli`, with the operator label), which also goes to the external audit sink, and emails the account. It
+prints ids and counts only, never a code or a secret. The admin then signs in with the password and enrols again.
+
+**Keep a second platform admin.** Always keep at least two platform admins with two-factor on, so that a lost phone is
+recovered with a recovery code or by the other admin, and the server-shell break-glass above stays a last resort.
 
 **The override (last resort, audited):** `AUTH_MFA_PLATFORM_ADMIN_OVERRIDE_UNSAFE=<a written reason, at least 20
 characters, e.g. the incident number>` in `runtime.env`, together with `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=false`, lets rab-api
@@ -1067,9 +1100,9 @@ that event cannot be written the API refuses to start. The lint accepts the swit
 both lines and redeploy as soon as the incident is over.
 
 
-### Operations commands (containment, session backfill, HWS backfill) under the owner login
+### Operations commands (containment, session backfill, two-factor break-glass) under the owner login
 
-The three operations commands run like `bootstrap-admin`: as a **one-off container of the API service**, from the same
+The operations commands run like `bootstrap-admin`: as a **one-off container of the API service**, from the same
 image, under the same owner login (`database.env`) and the same runtime configuration. This is the Twenty way: one image,
 one login. Nothing new is deployed. There is no separate operations container any more (PR 2 #124 removed it from
 every compose file). Of its old variables, the five retired names are refused in every process, and the compose lint
@@ -1079,6 +1112,7 @@ refuses the whole `CREWFLOW_OPS_*` / `PG_OPS_*` prefix.
 |---|---|---|
 | `containment:suspend-test-accounts` | Incident containment: deactivates the frozen set of fixture accounts. | dry-run (default), `--execute` |
 | `user-session:backfill` | Creates `core.user_session` rows for refresh-token families created before sessions existed. Run it before `USER_SESSION_ENFORCEMENT_CUTOVER`. | `--verify`, `--dry-run` (default), `--apply` |
+| `mfa:break-glass-reset` | Break-glass (H119): resets two-factor for ONE named, active platform admin (`--email`, `--org` only when the email exists in more than one organisation). See "Break-glass from the server shell" above. | dry-run (default), `--execute` |
 
 **Required on every run.**
 - **The operator label** (every run is refused without `--operator` and `--change-ref`):

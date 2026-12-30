@@ -27,7 +27,7 @@ export function AiSkillTagButton({
   onToggle: (name: string) => void;
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  anchorRef: RefObject<HTMLButtonElement>;
+  anchorRef: RefObject<HTMLButtonElement | null>;
   disabled?: boolean;
 }) {
   const listRef = useRef<HTMLDivElement | null>(null);

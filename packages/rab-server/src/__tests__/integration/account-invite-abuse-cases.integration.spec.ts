@@ -773,7 +773,7 @@ describeIfDb('account invitation abuse cases (integration)', () => {
       expect(active[0]!.cleanupAt).not.toBeNull(); // only the 3rd (final) attempt gets a cleanup deadline
     });
 
-    it('cross-workspace: Manager B cannot resend/change-email/cancel Manager A\'s pending Staff invite (404, not 403)', async () => {
+    it('cross-workspace: Manager B cannot resend/cancel Manager A\'s pending Staff invite (404, not 403)', async () => {
       const ownerA = await seedOrgWithOwner();
       const ownerAToken = await loginOwner(ownerA.ownerEmail);
       const ownerB = await seedOrgWithOwner();
@@ -789,65 +789,11 @@ describeIfDb('account invitation abuse cases (integration)', () => {
       expect(resend.status).toBe(404);
       const cancel = await request(app.getHttpServer()).post(`/rest/v1/staff/${profileId}/cancel-invite`).set('Authorization', `Bearer ${ownerBToken}`);
       expect(cancel.status).toBe(404);
-      const changeEmail = await request(app.getHttpServer())
-        .patch(`/rest/v1/staff/${profileId}/pending-email`)
-        .set('Authorization', `Bearer ${ownerBToken}`)
-        .send({ email: `other-${randomUUID()}@example.test` });
-      expect(changeEmail.status).toBe(404);
     });
   });
 
-  describe('change pending email', () => {
-    it('revokes the old token (old email can never activate again), issues a fresh one to the new email, keeps the attempt count cumulative', async () => {
-      const { organisation, ownerEmail } = await seedOrgWithOwner();
-      const ownerToken = await loginOwner(ownerEmail);
-      const oldEmail = `staff-${randomUUID()}@example.test`;
-      const create = await request(app.getHttpServer())
-        .post('/rest/v1/staff')
-        .set('Authorization', `Bearer ${ownerToken}`)
-        .send({ email: oldEmail, firstName: 'A', lastName: 'B' });
-      const profileId = create.body.id as string;
-      const userRow = await adminDataSource.manager.findOneByOrFail(User, { email: oldEmail });
-      // Confirm attempt 1 (the create() above) SENT before issuing attempt
-      // 2 directly — otherwise issueForTest's own prepare() would also
-      // compute sendNumber=1 (see markLatestOutboxSent's own doc comment).
-      await markLatestOutboxSent(organisation.id, userRow.id);
-      const { token: oldToken } = await tenantContext.runInTenantContext(
-        { organisationId: organisation.id, workspaceId: null, userId: userRow.id, role: '' },
-        (manager) => issueForTest(manager, organisation.id, userRow.id),
-      );
-
-      const newEmail = `corrected-${randomUUID()}@example.test`;
-      const change = await request(app.getHttpServer())
-        .patch(`/rest/v1/staff/${profileId}/pending-email`)
-        .set('Authorization', `Bearer ${ownerToken}`)
-        .send({ email: newEmail });
-      expect(change.status).toBe(200);
-      expect(change.body.sendNumber).toBe(3); // cumulative: 1 (create) + 1 (the direct issue() above) + 1 (this change)
-
-      const staleActivate = await request(app.getHttpServer()).post('/rest/v1/auth/activate-account').send({ token: oldToken, newPassword: 'whatever12345!!' });
-      expect(staleActivate.status).toBe(400);
-
-      const updatedUser = await adminDataSource.manager.findOneByOrFail(User, { id: userRow.id });
-      expect(updatedUser.email).toBe(newEmail);
-    });
-
-    it('rejects changing to an email already in use within the org', async () => {
-      const { ownerEmail } = await seedOrgWithOwner();
-      const ownerToken = await loginOwner(ownerEmail);
-      const create = await request(app.getHttpServer())
-        .post('/rest/v1/staff')
-        .set('Authorization', `Bearer ${ownerToken}`)
-        .send({ email: `staff-${randomUUID()}@example.test`, firstName: 'A', lastName: 'B' });
-      const profileId = create.body.id as string;
-
-      const change = await request(app.getHttpServer())
-        .patch(`/rest/v1/staff/${profileId}/pending-email`)
-        .set('Authorization', `Bearer ${ownerToken}`)
-        .send({ email: ownerEmail });
-      expect(change.status).toBe(409);
-    });
-  });
+  // H103 (owner, 27 Dec 04:15, like Twenty): PATCH /staff/:id/pending-email is gone. A mistyped invitation is fixed by
+  // deleting the never-activated invite and inviting again (h103-no-email-change-for-others.integration.spec.ts).
 
   describe('cancel invitation', () => {
     it('revokes the active token WITHOUT touching User.status (never SUSPENDED/DEACTIVATED — a cancelled invite is not an account state)', async () => {
@@ -1162,14 +1108,16 @@ describeIfDb('account invitation abuse cases (integration)', () => {
       expect(detail.body).toMatchObject({ accountStatus: 'active', invitationStatus: null });
     });
 
-    it('DELETE requires the actor\'s current password: none → 400, wrong → 403, and the account is untouched', async () => {
+    it('DELETE needs no password since owner decision H87: an unknown body field is 400 and untouched; an ignored wrong password still deletes', async () => {
       const s = await acceptedVenueManager();
       const auth = { Authorization: `Bearer ${s.ownerToken}` };
-      const noBody = await request(app.getHttpServer()).delete(`/rest/v1/managers/${s.profileId}`).set(auth);
-      expect(noBody.status).toBe(400);
-      const wrong = await request(app.getHttpServer()).delete(`/rest/v1/managers/${s.profileId}`).set(auth).send({ currentPassword: 'not-the-owner-password' });
-      expect(wrong.status).toBe(403);
+      const extra = await request(app.getHttpServer()).delete(`/rest/v1/managers/${s.profileId}`).set(auth).send({ organisationId: s.organisation.id });
+      expect(extra.status).toBe(400);
       expect(await adminDataSource.manager.findOneBy(User, { email: s.email })).not.toBeNull();
+      const ignored = await request(app.getHttpServer()).delete(`/rest/v1/managers/${s.profileId}`).set(auth).send({ currentPassword: 'not-the-owner-password' });
+      expect(ignored.status).toBe(204);
+      const again = await request(app.getHttpServer()).delete(`/rest/v1/managers/${s.profileId}`).set(auth);
+      expect(again.status).toBe(404);
     });
   });
 
