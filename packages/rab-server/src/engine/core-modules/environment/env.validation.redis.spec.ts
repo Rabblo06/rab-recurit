@@ -130,6 +130,21 @@ describe('Step 6: production Redis URL rules (env.validation.ts)', () => {
       expect(messageOf({ ...productionEnv, REDIS_URL: `redis://crewflow:${PASSWORD}@rab-redis:6379`, REDIS_QUEUE_URL: `redis://crewflow:${PASSWORD}@rab-redis-queue:6379` })).toBe('');
     });
 
+    it('#506 L1: with CREWFLOW_BUNDLED_REDIS=true, boot refuses a REDIS_URL the bundled rab-redis would refuse (value never shown)', () => {
+      const hex = '5e'.repeat(32);
+      const bundled = { ...productionEnv, CREWFLOW_BUNDLED_REDIS: 'true' };
+      expect(messageOf({ ...bundled, REDIS_URL: `redis://crewflow:${hex}@rab-redis:6379` })).toBe('');
+      for (const url of [`redis://default:${hex}@rab-redis:6379`, `rediss://crewflow:${hex}@${PUBLIC_HOST}:6380`, `redis://crewflow:${PASSWORD}@rab-redis:6379`]) {
+        const message = messageOf({ ...bundled, REDIS_URL: url });
+        expect(message).toMatch(/REDIS_URL does not name the bundled Redis while CREWFLOW_BUNDLED_REDIS=true/);
+        expect(message).not.toContain(hex);
+        expectNoSecretOrHost(message);
+      }
+      expect(messageOf({ ...productionEnv, CREWFLOW_BUNDLED_REDIS: 'false', REDIS_URL: `redis://crewflow:${hex}@rab-redis:6379` })).toMatch(/CREWFLOW_BUNDLED_REDIS must be exactly "true"/);
+      // Without the marker, the same public rediss:// URL keeps the general rules (accepted).
+      expect(messageOf({ ...productionEnv, REDIS_URL: `rediss://crewflow:${hex}@${PUBLIC_HOST}:6380` })).toBe('');
+    });
+
     it('development and test are not subject to the production rule', () => {
       expect(messageOf({ REDIS_URL: `redis://${PUBLIC_HOST}:6379`, APP_SECRET: 'a'.repeat(32), DATABASE_URL: 'postgres://rab:rab@localhost:5432/rab', NODE_ENV: 'development' })).toBe('');
       expect(messageOf({ REDIS_URL: 'redis://rab-redis:6379', APP_SECRET: 'a'.repeat(32), DATABASE_URL: 'postgres://rab:rab@localhost:5432/rab', NODE_ENV: 'development' })).toBe('');
