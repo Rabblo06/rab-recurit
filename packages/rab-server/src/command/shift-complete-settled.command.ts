@@ -125,7 +125,7 @@ export class ShiftCompleteSettledCommand extends CommandRunner {
   /** Pre-auth email lookup (the same SECURITY DEFINER path login uses), then the platform-admin check — as `outbox:replay`. */
   private async resolveActor(email: string): Promise<string | null> {
     const rows: Array<{ id: string; status: string }> = await this.dataSource
-      .query(`SELECT u.id, u.status FROM core.auth_find_users_by_email($1::citext) u`, [email])
+      .query(`SELECT u.id, u.status FROM core.auth_find_users_by_email($1::public.citext) u`, [email])
       .catch(() => []);
     for (const row of rows) {
       if (row.status !== 'active') continue;
