@@ -17750,3 +17750,31 @@ Reversal:   unset the four variables.
     - a wrong code, and both organisation refusal codes, never sign out and show the text.
   - `test/biometric_logout_test.dart`: no request at all, tokens gone, remembered account kept.
   - The four `disable` goldens are regenerated (the warning gained its second sentence; nothing else changed).
+
+## 2026-12-27 — Android: new recovery codes need a current authenticator code only (owner rules R.2, 26 Dec 21:00, like Twenty; branch tw-fe/android-backup-codes-code-only, on top of tw-fe/h67-turn-off-android; client only, no SQL)
+
+- **Surface (`packages/rab-mobile`):**
+  - `TwoFactorApi.regenerateRecoveryCodes(code:)` sends `{code}` and nothing else.
+  - `RegenerateCodesScreen` no longer takes `hasPassword`. Its `_ProofScreen` runs with `identity: false` (no password field) and `allowRecovery: false` (no "Use a recovery code instead"). A Google or Microsoft account can now get new codes on the phone, because no web-only re-authentication is involved.
+  - `TwoFactorFailure.from(…, identity: false)` maps the refusals.
+- **Twenty reference (main 1cfdd015):** backup codes are created by the user with their current TOTP code (step-up on the code only).
+- **Actor → action → consequence considered:**
+  - *Someone with an unlocked phone replaces the codes:* they need a current authenticator code, which the server checks and spends. The old set stops working and the new set is shown once, under FLAG_SECURE (unchanged).
+  - *A backup code used to mint new backup codes:* not offered, and refused by the server.
+  - *Refusals:*
+    - `STEP_UP_MFA_INVALID` → "That code didn't work…" under the code;
+    - `STEP_UP_MFA_REQUIRED` → "Enter the 6-digit code…";
+    - an older server's `STEP_UP_REQUIRED` or plain 403 → "For your security, sign out and sign back in, then try again."
+    - 429 `MFA_RATE_LIMITED` → the client's own wait message; 409 `MFA_NOT_ENABLED` → the server's message;
+    - None of them points at a password, and none opens a codes screen.
+  - *The reply is lost after the server may have replaced the codes (B1 review L-1, pre-existing):* no response (lost connection, TLS, this client's timeout), a gateway 502/504, or a 2xx whose list is empty once non-strings are dropped (review I-3) now throws `RecoveryCodesOutcomeUnknown`, and the screen says "We couldn't confirm this. Your previous recovery codes may no longer work. Get new codes again now." Nothing is re-sent automatically; closing re-reads the real status.
+- **Tests:**
+  - `test/account_security_test.dart`:
+    - a password account and an SSO account: no password field, no recovery option, no web-only message, only `{code}` sent;
+    - a wrong code under the code, then Cancel changes nothing;
+    - an older server's `STEP_UP_REQUIRED` and plain 403 say to sign in again, never "wrong password";
+    - `STEP_UP_MFA_REQUIRED` asks for the code;
+    - every refusal asserts that no codes screen opens; 429 `MFA_RATE_LIMITED` and 409 `MFA_NOT_ENABLED` are covered;
+    - a dropped connection, a gateway 504 and a 2xx with no string codes show the "may no longer work" text, open no codes screen and send exactly one request;
+    - the new-codes flow sends `{code}` only.
+  - The four `regenerate` goldens are regenerated: no password field, no recovery link, new body copy.

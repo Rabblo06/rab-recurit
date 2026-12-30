@@ -1206,46 +1206,191 @@ void main() {
       },
     );
 
-    testWidgets(
-      'wrong password (plain 403) marks the password; Cancel returns without a change',
-      (tester) async {
-        tallPhone(tester);
-        final client = MockClient((request) async {
-          if (request.url.path.endsWith('/auth/mfa') &&
-              request.method == 'GET') {
-            return jsonResponse(
-              mfaStatusJson(enabled: true, remaining: 8, total: 10),
-              200,
+    group(
+      'new recovery codes need a current authenticator code only (owner rules R.2)',
+      () {
+        Future<List<http.Request>> openRegenerate(
+          WidgetTester tester,
+          http.Response Function(Map<String, dynamic> body) answer, {
+          bool hasPassword = true,
+        }) async {
+          tallPhone(tester);
+          final log = <http.Request>[];
+          final client = MockClient((request) async {
+            if (request.url.path.endsWith('/auth/mfa') &&
+                request.method == 'GET') {
+              return jsonResponse(
+                mfaStatusJson(
+                  enabled: true,
+                  remaining: 8,
+                  total: 10,
+                  hasPassword: hasPassword,
+                ),
+                200,
+              );
+            }
+            if (request.url.path.endsWith('/auth/mfa/recovery-codes')) {
+              log.add(request);
+              return answer(jsonDecode(request.body) as Map<String, dynamic>);
+            }
+            return http.Response('not found', 404);
+          });
+          final auth = await signedInAuth(tester, client);
+          await tester.pumpWidget(
+            securityHarness(auth, const SecurityScreen()),
+          );
+          await settleFrames(tester);
+          await tester.tap(text('Get new recovery codes'));
+          await settleFrames(tester);
+          return log;
+        }
+
+        Future<void> generate(WidgetTester tester, String code) async {
+          await tester.enterText(find.byKey(const ValueKey('otp-input')), code);
+          await tester.pump();
+          await tester.tap(text('Generate new codes'));
+          await settleFrames(tester);
+        }
+
+        for (final hasPassword in [true, false]) {
+          testWidgets(
+            '${hasPassword ? 'a password account' : 'a Google or Microsoft account'}: no password field and no recovery-code option; only { code } is sent',
+            (tester) async {
+              final log = await openRegenerate(
+                tester,
+                (_) => jsonResponse({'recoveryCodes': testRecoveryCodes}, 200),
+                hasPassword: hasPassword,
+              );
+              expect(
+                find.byKey(const ValueKey('current-password')),
+                findsNothing,
+              );
+              expect(text('Use a recovery code instead'), findsNothing);
+              expect(text(TwoFactorFailure.webOnlyProof), findsNothing);
+              await generate(tester, '482913');
+              expect(log, hasLength(1));
+              expect(jsonDecode(log.single.body), {'code': '482913'});
+              expect(text('Save your new recovery codes'), findsOneWidget);
+            },
+          );
+        }
+
+        testWidgets(
+          'a wrong code is shown under the code; Cancel returns without a change',
+          (tester) async {
+            await openRegenerate(
+              tester,
+              (_) => jsonResponse({
+                'code': 'STEP_UP_MFA_INVALID',
+                'message': 'x',
+              }, 403),
             );
-          }
-          if (request.url.path.endsWith('/auth/mfa/recovery-codes')) {
-            return jsonResponse({
-              'statusCode': 403,
-              'message': 'Re-enter your current password to continue.',
-            }, 403);
-          }
-          return http.Response('not found', 404);
+            await generate(tester, '111111');
+            expect(text(TwoFactorFailure.wrongCode), findsOneWidget);
+            expect(text(TwoFactorFailure.wrongPassword), findsNothing);
+            expect(text('Save your new recovery codes'), findsNothing);
+            await tester.tap(text('Cancel'));
+            await settleFrames(tester);
+            expect(text('8 of 10 left'), findsOneWidget);
+          },
+        );
+
+        for (final refusal in [
+          {'code': 'STEP_UP_REQUIRED', 'message': 'x'},
+          {
+            'statusCode': 403,
+            'message': 'Re-enter your current password to continue.',
+          },
+        ]) {
+          testWidgets(
+            'an older server asking for a sign-in window (${refusal['code'] ?? 'plain 403'}) says to sign in again, never "wrong password"',
+            (tester) async {
+              await openRegenerate(tester, (_) => jsonResponse(refusal, 403));
+              await generate(tester, '482913');
+              expect(text(TwoFactorFailure.signInAgain), findsOneWidget);
+              expect(text(TwoFactorFailure.wrongPassword), findsNothing);
+              expect(text('Save your new recovery codes'), findsNothing);
+            },
+          );
+        }
+
+        testWidgets('STEP_UP_MFA_REQUIRED asks for the code', (tester) async {
+          await openRegenerate(
+            tester,
+            (_) => jsonResponse({
+              'code': 'STEP_UP_MFA_REQUIRED',
+              'message': 'x',
+            }, 403),
+          );
+          await generate(tester, '482913');
+          expect(text(TwoFactorFailure.codeNeeded), findsOneWidget);
+          expect(text('Save your new recovery codes'), findsNothing);
         });
-        final auth = await signedInAuth(tester, client);
-        await tester.pumpWidget(securityHarness(auth, const SecurityScreen()));
-        await settleFrames(tester);
-        await tester.tap(text('Get new recovery codes'));
-        await settleFrames(tester);
-        await tester.enterText(
-          find.byKey(const ValueKey('current-password')),
-          'nope',
+
+        testWidgets(
+          '429 MFA_RATE_LIMITED: the wait is shown and no codes screen opens',
+          (tester) async {
+            final log = await openRegenerate(
+              tester,
+              (_) => jsonResponse({
+                'code': 'MFA_RATE_LIMITED',
+                'message': 'x',
+              }, 429),
+            );
+            await generate(tester, '482913');
+            expect(log, hasLength(1));
+            expect(
+              text('Too many requests. Please try again in 1 minute.'),
+              findsOneWidget,
+            );
+            expect(text('Save your new recovery codes'), findsNothing);
+          },
         );
-        await tester.enterText(
-          find.byKey(const ValueKey('otp-input')),
-          '482913',
+
+        testWidgets(
+          '409 MFA_NOT_ENABLED: the server says why and no codes screen opens',
+          (tester) async {
+            await openRegenerate(
+              tester,
+              (_) => jsonResponse({
+                'code': 'MFA_NOT_ENABLED',
+                'message': 'Two-factor authentication is not turned on.',
+              }, 409),
+            );
+            await generate(tester, '482913');
+            expect(
+              text('Two-factor authentication is not turned on.'),
+              findsOneWidget,
+            );
+            expect(text('Save your new recovery codes'), findsNothing);
+          },
         );
-        await tester.pump();
-        await tester.tap(text('Generate new codes'));
-        await settleFrames(tester);
-        expect(text(TwoFactorFailure.wrongPassword), findsOneWidget);
-        await tester.tap(text('Cancel'));
-        await settleFrames(tester);
-        expect(text('8 of 10 left'), findsOneWidget);
+
+        for (final lost
+            in <String, http.Response Function(Map<String, dynamic>)>{
+              'the connection drops': (_) =>
+                  throw http.ClientException('connection closed'),
+              'a gateway 504': (_) => http.Response('gateway timeout', 504),
+              'a 2xx whose list is empty once non-strings are dropped': (_) =>
+                  jsonResponse({
+                    'recoveryCodes': [1, null, false],
+                  }, 200),
+            }.entries) {
+          testWidgets(
+            'no usable answer (${lost.key}): says the old codes may no longer work, opens no codes screen, sends once (review L-1)',
+            (tester) async {
+              final log = await openRegenerate(tester, lost.value);
+              await generate(tester, '482913');
+              expect(
+                text(TwoFactorFailure.recoveryCodesUncertain),
+                findsOneWidget,
+              );
+              expect(text('Save your new recovery codes'), findsNothing);
+              await tester.pump(const Duration(seconds: 5));
+              expect(log, hasLength(1), reason: 'never re-sent automatically');
+            },
+          );
+        }
       },
     );
 
@@ -1264,10 +1409,7 @@ void main() {
             );
           }
           if (request.url.path.endsWith('/auth/mfa/recovery-codes')) {
-            expect(jsonDecode(request.body), {
-              'currentPassword': 'pw',
-              'code': '482913',
-            });
+            expect(jsonDecode(request.body), {'code': '482913'});
             remaining = 10;
             return jsonResponse({'recoveryCodes': testRecoveryCodes}, 200);
           }
@@ -1288,10 +1430,6 @@ void main() {
           fake.secureCalls,
           isEmpty,
           reason: 'the proof form shows no secret',
-        );
-        await tester.enterText(
-          find.byKey(const ValueKey('current-password')),
-          'pw',
         );
         await tester.enterText(
           find.byKey(const ValueKey('otp-input')),
