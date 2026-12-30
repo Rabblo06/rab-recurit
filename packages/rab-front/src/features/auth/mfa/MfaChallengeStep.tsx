@@ -160,11 +160,13 @@ export default function MfaChallengeStep({
     let data: SignedInBody;
     setChecking(true);
     try {
-      ({ data } = await withAuthLock(() =>
-        api.post<SignedInBody>('/auth/mfa/challenge/verify', {
-          challengeToken,
-          code: trimmed,
-        }),
+      ({ data } = await withAuthLock(
+        () =>
+          api.post<SignedInBody>('/auth/mfa/challenge/verify', {
+            challengeToken,
+            code: trimmed,
+          }),
+        { ownSignIn: true },
       ));
     } catch (err) {
       setChecking(false);
@@ -226,11 +228,13 @@ export default function MfaChallengeStep({
     setBusyBoth(true);
     setError(null);
     try {
-      const { data } = await withAuthLock(() =>
-        api.post<SignedInBody & { recoveryCodes: string[] }>(
-          '/auth/mfa/challenge/enrolment/confirm',
-          { challengeToken, code },
-        ),
+      const { data } = await withAuthLock(
+        () =>
+          api.post<SignedInBody & { recoveryCodes: string[] }>(
+            '/auth/mfa/challenge/enrolment/confirm',
+            { challengeToken, code },
+          ),
+        { ownSignIn: true },
       );
       const { recoveryCodes, ...body } = data;
       setCode('');
