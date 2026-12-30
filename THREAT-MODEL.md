@@ -16320,6 +16320,28 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **SQL:** the binding SELECT loses its `set_config('search_path', $6, true)` item; the folded registry read and `SEARCH_PATH_SQL` are removed; the pool startup option is added. Exact before/after text in SQL-REVIEW §122 S8-2, approved by the owner (H109, 27 Dec 22:40).
 - **Tests:** `tenant-context.service.spec.ts`, `tenant-context.replica.spec.ts`, `schema-resolver.service.spec.ts`, `business-tables.spec.ts`, `jit-off.spec.ts` (no search_path item, five parameters, the trap changes nothing in the binder); `tenant-context-framing.integration.spec.ts` asserts search_path equals the session's value inside every framing and adds the option P test: on a pool pinned to `pg_catalog,pg_temp` an unqualified `user_session` fails 42P01 under both a tenant and a workspace binding, `core.user_session` works, `'A'::citext` fails 42704 and `'A'::public.citext` works. H144: the same file proves (b) on a pool opened WITHOUT the pin (every tenant framing runs with `pg_catalog,pg_temp`, the session value is back after COMMIT / ROLLBACK, an unqualified name fails 42P01) and (a) (that pool is refused, a pinned one passes); `runtime-search-path.spec.ts` (the rule, fail closed), `replica-validation.spec.ts` (`search-path` refusal), `boot-supervisor.spec.ts` (final, not retried), and the exact-text pins (`tenant-context.service.spec.ts`, maintenance text unchanged).
 
+## 2026-12-30 — Recruit §8 S8-4: the ratchet allows only the fixed search_path pin; business-tables loses businessSearchPath (owner S8-4 (a), 30 Dec 09:45; branch s8names/s8-4-cleanup, stacked on #587; no SQL)
+
+- **What changes:**
+  - `tools/check-workspace-table-qualified.cjs` drops the six business binders (tenant context, workspace execution context, user deletion, organisation onboarding, the AI demo seed, the Worker's invite clean-up) from `SEARCH_PATH_BINDERS`.
+  - A new list, `FIXED_PIN_BINDERS`, has two files: `tenant-context.service.ts` (H144 (b), §154) and `account-invite-cleanup.job.ts` (§158). In those two files the only search_path text allowed is exactly `set_config('search_path', 'pg_catalog,pg_temp', true)` (`SEARCH_PATH_PIN_ITEM`, standing alone).
+  - Everything else is a `search-path-switch` site and fails ci-security: any other value, spacing, flag, quoting or qualification, a bound value or setting name, `SET`/`RESET search_path`, a second switch next to the pin, or the pin in any file not on the list.
+  - The self-test pins the ratchet's literal to the server constant `SEARCH_PATH_PIN_ITEM` in `tenant-context.service.ts`, so the two cannot drift apart.
+  - `businessSearchPath()` is removed (no binder binds a schema as search_path any more). The trap variable `CREWFLOW_TEST_SEARCH_PATH_TRAP`, `SearchPathTrapRefused` and `searchPathTrapEnabled()` move to `database/postgres/runtime-search-path.ts`; `business-tables.ts` re-exports them unchanged. `runtimeSearchPathPinned()` validates the trap in both modes.
+- **Actor → action → consequence considered:**
+  - *A later change re-adds a bound search_path to a business binder:* `set_config('search_path', $n, true)`, a schema name, or `'pg_catalog,pg_temp,public'` → ci-security fails (`search-path-switch`).
+  - *A change copies the pin into a new file:* fails until that file is added to `FIXED_PIN_BINDERS` in a reviewed change.
+  - *A mis-set trap* (any value but exactly `true`, or `true` without `NODE_ENV=test`) throws wherever a runtime pool is built: the API DataSource, the replica and the Worker's lock pool. It is still refused at start-up (`TEST_SEAM_VARS`, `api-prestart.sh`, `worker-start.sh`).
+- **Not changed:** the other `SEARCH_PATH_BINDERS` entries. They are not business binders: the upgrade runners, the owner bootstrap, posture, the fingerprint generator and the 0.7 cutover. Each keeps its own reviewed constant pin or restore. The CI trap job (`test-search-path-trap`) is unchanged; changing it would be a gate change.
+- **Lost:** nothing. This only tightens a check, and the tree has 0 sites. **Kept:** everything in the S8-2 entry above.
+- **SQL:** none (no runtime statement changes).
+- **Tests:** in `check-workspace-table-qualified.test.cjs`:
+  - "no business binder may set search_path any more";
+  - "the two fixed-pin binders may carry exactly the pin and nothing else", which includes the literal-equals-server-constant check;
+  - "abuse cases: any other search_path value, form or file is refused": 11 refused items × 2 files, plus a pin with a second switch, SET/RESET, a parameter name, and the pin in the other 4 business binders and in a module file.
+
+  Also `business-tables.spec.ts` (the trap validates) and `runtime-search-path.spec.ts` (a mis-set trap throws in both modes).
+
 ## 2026-12-27 — Phase B M3: a Venue Manager's default lists are 90 days back plus all future work (owner H40 A, SQL-REVIEW-DB-PRS.md §98 A exactly as written; branch mb/m3-vm-90-day-window; runtime predicate only, no DDL)
 
 - **What changes:** `GET /shifts`, `GET /offers` and `GET /shifts/sent` called by a Venue Manager (`scope.kind === 'venue'`) with no date filter of their own now return only work whose shift starts (for `/offers`: the seat's own start, `COALESCE(lower(sa.period), s.starts_at)`, the same basis as `shiftDateFrom`) at or after `now() - make_interval(days => 90)`, database time. The 90 is a code constant (`modules/scheduling/constants/venue-manager-list-window.ts`), not an environment setting and not a request parameter. `/shifts/sent`'s predicate sits in the `rows` CTE, so the page, `view_total` and every tab count see the same window. Managers (owner or delegated scope) are unchanged.

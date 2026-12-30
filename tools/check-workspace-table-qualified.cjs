@@ -19,6 +19,7 @@
  *                         primitive form `${t.<table>}` / `${tables.<table>}`;
  *   qb-string-table       a string table argument to a QueryBuilder from / into / update / delete / *join* call;
  *   search-path-switch    set_config('search_path' … / SET [LOCAL] search_path outside the binders in SEARCH_PATH_BINDERS;
+ *                         in FIXED_PIN_BINDERS only the exact SEARCH_PATH_PIN_ITEM text is allowed (S8-4, owner (a));
  *   global-entity-access  getRepository(<workspace entity>), @InjectRepository(<workspace entity>) or
  *                         <dataSource|connection>.manager.<method>(<workspace entity>): a repository / manager that is not the
  *                         transaction's schema-bound manager.
@@ -82,6 +83,25 @@ const BUSINESS_SCHEMA_BINDERS = Object.freeze([
  * and never set search_path, like Twenty. Only the pins below remain: each sets a CONSTANT path (pg_catalog first) for its
  * own session or transaction, or restores a caller's. Adding a file here is a reviewed change.
  */
+/**
+ * Recruit §8 S8-4, owner (a) 30 Dec 09:45: "only the fixed pin allowed". Two business binders end a bind with the FIXED,
+ * transaction-local pin item: H144 (b) (SQL-REVIEW §154) in the tenant context and §158 in the Worker's invite clean-up. In
+ * these files the ONLY search_path text allowed is exactly SEARCH_PATH_PIN_ITEM (byte for byte the server constant of the same
+ * name in tenant-context.service.ts; the self-test pins the two together). Any other value, flag, spacing, quoting, bound
+ * parameter, SET/RESET search_path, or the pin in a file not on this list, is a search-path-switch site. Adding a file here is
+ * a reviewed change (the pin is the only thing it may add).
+ */
+const SEARCH_PATH_PIN_ITEM = "set_config('search_path', 'pg_catalog,pg_temp', true)";
+const FIXED_PIN_BINDERS = Object.freeze([
+  'packages/rab-server/src/engine/core-modules/tenant/tenant-context.service.ts', // H144 (b), §154
+  'packages/rab-worker/src/queues/rab-maintenance/account-invite-cleanup.job.ts', // §158
+]);
+/**
+ * The text with every exact fixed pin item removed (nothing else): what is left must not switch search_path. The item must
+ * stand alone (not preceded by a name, a dot or a quote), so `pg_catalog.set_config(…)` or `"set_config"(…)` is not the item.
+ */
+const FIXED_PIN_ITEM_RE = new RegExp(`(?<![\\w."$])${SEARCH_PATH_PIN_ITEM.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'g');
+const withoutFixedPin = (text) => text.replace(FIXED_PIN_ITEM_RE, ' ');
 const SEARCH_PATH_BINDERS = Object.freeze([
   // Not business-table binders: the upgrade command runner pins search_path to pg_catalog for a command and restores it;
   // the operator-run owner bootstrap pins its own session to pg_catalog, pg_temp.
@@ -265,6 +285,7 @@ function scanSource(rel, src, tables, entities) {
   const handled = new Set();
   const lineOf = (n) => sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
   const binder = SEARCH_PATH_BINDERS.includes(rel);
+  const fixedPinOnly = FIXED_PIN_BINDERS.includes(rel);
   // String (or string-concatenation) nodes that are an argument of a QueryBuilder fragment method (review L-1).
   const qbFragments = new Set();
   const schemaBinder = BUSINESS_SCHEMA_BINDERS.includes(rel);
@@ -311,7 +332,7 @@ function scanSource(rel, src, tables, entities) {
   function recordSql(n, text) {
     const refs = unverified;
     unverified = [];
-    if (!binder && isSearchPathSwitch(text)) add(n, 'search-path-switch', text);
+    if (!binder && isSearchPathSwitch(fixedPinOnly ? withoutFixedPin(text) : text)) add(n, 'search-path-switch', text);
     if (SQLISH_ANY_CASE.test(text) || qbFragments.has(n)) for (const e of extensionSites(text)) add(n, 'unqualified-extension', extensionMessage(e));
     if (!SQLISH.test(text)) return;
     for (const r of refs) add(n, 'other-qualified', `\${${r}} is not from const … = businessTables(manager), or is quoted`);
@@ -590,4 +611,4 @@ function main(argv) {
 
 if (require.main === module) process.exit(main(process.argv.slice(2)));
 
-module.exports = { assertEmptyBaseline, scan, scanSource, secondPrimitiveModules, loadTables, workspaceEntities, countsOf, compare, compareToBase, baselineDocument, readBaseline, readBaselineAt, isExcluded, RULES, SEARCH_PATH_BINDERS, BUSINESS_SCHEMA_BINDERS };
+module.exports = { assertEmptyBaseline, scan, scanSource, secondPrimitiveModules, loadTables, workspaceEntities, countsOf, compare, compareToBase, baselineDocument, readBaseline, readBaselineAt, isExcluded, RULES, SEARCH_PATH_BINDERS, FIXED_PIN_BINDERS, SEARCH_PATH_PIN_ITEM, BUSINESS_SCHEMA_BINDERS };
