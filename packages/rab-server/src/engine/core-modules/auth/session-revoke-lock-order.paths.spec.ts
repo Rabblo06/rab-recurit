@@ -2,7 +2,6 @@ import { EntityManager } from 'typeorm';
 
 import { RefreshToken } from '../identity/entities';
 import { AdminUsersService } from '../platform-admin/admin-users.service';
-import { MfaManagementService } from './services/mfa-management.service';
 import { PasswordSessionRevocationService } from './services/password-session-revocation.service';
 import { RefreshTokenService } from './token/services/refresh-token.service';
 
@@ -15,7 +14,8 @@ import { RefreshTokenService } from './token/services/refresh-token.service';
  *
  * This is the runtime check, and it covers only the paths listed here: EVERY NEW REVOKE PATH (any code that revokes a
  * refresh_token or a user_session row, raw SQL or TypeORM, in a service, job, CLI command or migration function) MUST
- * get a case in this file. The arch spec only catches statement shapes it can see in source text.
+ * get a case in this file. The arch spec only catches statement shapes it can see in source text. (The admin MFA reset
+ * path was removed by #569, owner 27 Dec, like Twenty, and its case with it.)
  */
 type Step = 'token-revoke' | 'session-revoke' | 'session-lock' | 'other';
 
@@ -64,27 +64,6 @@ describe('revoke paths write refresh_token before user_session (one lock order w
       { get: () => undefined } as never,
     );
     await expect(service.revokeSessions(actor, TARGET, 'lost laptop')).resolves.toEqual({ revokedSessions: 1, revokedRefreshTokens: 1 });
-    expect(steps).toEqual(['token-revoke', 'session-revoke']);
-  });
-
-  it('admin MFA reset (MfaManagementService.adminReset)', async () => {
-    const { manager, steps } = recordingManager((sql) => (sql.includes('resolve_membership_for_user') ? [{ organisation_id: 'org-target' }] : []));
-    const service = new MfaManagementService(
-      { runInTenantContext: (_ctx: unknown, fn: (m: EntityManager) => Promise<unknown>) => fn(manager) } as never,
-      { state: jest.fn(async () => ({ totpEnabled: true })), disable: jest.fn(async () => true) } as never,
-      { assertProofOrRecentStepUp: jest.fn(async () => undefined) } as never,
-      undefined as never,
-      undefined as never,
-      { record: jest.fn(async () => undefined) } as never,
-      undefined as never,
-      { bumpUser: jest.fn(async () => undefined) } as never,
-      platformAdminFake as never,
-      { get: () => undefined } as never,
-      { admitAdminMfaReset: jest.fn(async () => undefined) } as never,
-      { enqueue: jest.fn(async () => ({ id: 'notice-1', organisationId: 'org-target' })), publish: jest.fn() } as never,
-      undefined as never,
-    );
-    await expect(service.adminReset(actor as never, TARGET, { reason: 'lost phone' })).resolves.toEqual({ reset: true, revokedSessions: 1 });
     expect(steps).toEqual(['token-revoke', 'session-revoke']);
   });
 

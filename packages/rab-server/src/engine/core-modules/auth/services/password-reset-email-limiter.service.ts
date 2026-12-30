@@ -11,7 +11,7 @@ import { maskRedisSecrets } from '../../../worker-shared/redis-connection-profil
 /**
  * Phase X Part 2, X1.4 (XA-04). Owner decision, matching Twenty (`auth.resolver.ts` emailPasswordResetLink:
  * `password-reset-email:<email>`, 3 tokens per 15 minutes): one token bucket per ADDRESS, whether or not an account
- * exists. Code constants, not env vars, like `ADMIN_MFA_RESET_LIMIT`.
+ * exists. Code constants, not env vars, like the other auth limits.
  */
 export const PASSWORD_RESET_EMAIL_LIMIT = { capacity: 3, windowMs: 15 * 60 * 1000 } as const;
 

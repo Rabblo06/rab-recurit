@@ -4,10 +4,10 @@ import { join, relative, sep } from 'node:path';
 import { cancelOpenEmailChangesTx } from './email-change-security-reset';
 
 /**
- * Owner H124 A1 (SQL-REVIEW §127), H148 (a) and H169: the statement is built EXACTLY as approved, and each of the ten
+ * Owner H124 A1 (SQL-REVIEW §127), H148 (a) and H169: the statement is built EXACTLY as approved, and each of the nine
  * approved call sites (four for H124 A1: setPassword, resetPassword, adminResetPassword, revokeAllSessions; four for
- * H148 (a): revokeAllOtherSessions, the two confirmEnrolment methods, disable; two for H169: the issued-recovery-code
- * redeem and the platform admin's MFA reset) runs it in its own transaction (the same
+ * H148 (a): revokeAllOtherSessions, the two confirmEnrolment methods, disable; one for H169: the issued-recovery-code
+ * redeem; the platform admin's MFA reset was removed by #569, owner 27 Dec) runs it in its own transaction (the same
  * `manager`) and records the count on its existing audit. Behaviour (the link is then 400, the email unchanged) is
  * proven against real PostgreSQL in own-email-change.integration.spec.ts.
  */
@@ -111,21 +111,6 @@ describe('H124 A1: cancel the open own-email change on a password / session rese
     expect(cancel).toBeLessThan(method.indexOf('issuedCodes.consume(manager'));
     const disabled = method.indexOf('AuditAction.MFA_DISABLED');
     expect(method.slice(disabled, method.indexOf('});', disabled))).toContain('emailChangeCancelled');
-  });
-
-  it('H169: the platform admin\'s MFA reset cancels INSIDE the target-organisation binding, after the factor is off, and both audit rows carry the count', () => {
-    const method = body(src('./mfa-management.service.ts'), 'async adminReset(');
-    const bindTarget = method.indexOf('await this.bind(manager, { organisationId: targetOrg, userId: actorCtx.userId })');
-    const disable = method.indexOf('factors.disable(manager, targetUserId)');
-    const cancel = method.indexOf('cancelOpenEmailChangesTx(manager, targetUserId)');
-    const restore = method.indexOf('await this.bind(manager, actorCtx);', bindTarget);
-    expect(bindTarget).toBeGreaterThan(-1);
-    expect(cancel).toBeGreaterThan(disable);
-    expect(disable).toBeGreaterThan(bindTarget);
-    expect(restore).toBeGreaterThan(cancel);
-    expect(method.indexOf('cancelOpenEmailChangesTx(manager', cancel + 1)).toBe(-1);
-    expect(method.match(/AuditAction\.MFA_RESET_BY_ADMIN, \{ targetUserId, metadata: \{[^}]*emailChangeCancelled[^}]*\} \}/g)).toHaveLength(2);
-    expect(method).toMatch(/retryOnceOnDeadlock\(\(\) => this\.tenantContext\.runInTenantContext\(actorCtx,/);
   });
 
   // #557 delta review L4: adminResetPassword runs inside its callers' transactions (user row locked first), so the retry
