@@ -272,7 +272,7 @@ describeIfDb('pending approvals pagination (PERF-01, integration)', () => {
     for (const id of idsA) expect(idsSeenByB).not.toContain(id);
   });
 
-  it('9 (verified, NOT the code\'s old documented claim): same organisation, different workspace does NOT see the other manager\'s pending queue — core.shift RLS scopes by workspace regardless of this endpoint\'s org-wide-looking WHERE clause', async () => {
+  it('9 (verified, NOT the code\'s old documented claim): same organisation, different workspace does NOT see the other manager\'s pending queue — the shift RLS scopes by workspace regardless of this endpoint\'s org-wide-looking WHERE clause', async () => {
     const { organisation, managers } = await factory.createOrganisationWithManagers(2, { permissions: APPROVER_PERMS });
     const [managerA, managerB] = managers;
     const a = await seedVenueAndRole(organisation.id, managerA!);

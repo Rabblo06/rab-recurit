@@ -44,7 +44,7 @@ from `main` and approved) first; none of them is part of this runbook's PR:
 | PR | Why it is needed |
 |---|---|
 | this PR (#332) | the DigitalOcean override, env templates, edge template and the `verify-digitalocean.cjs` gate |
-| #211 | refuses the old database setting names (decision step 2); merge only after 0.6.0 is deployed and you approve |
+| #211 | refuses the old database setting names (decision step 2); merge only after 0.6.0 is deployed and you approve. **Not needed for the 2 January release** (owner decision 2026-12-30, with H208): the first release ships without it (§4.11) |
 | #312 | the two load-test indexes (§7) |
 | the refresh pool-deadlock fix | HIGH, from the load test (§7) |
 | #313 | the restore drill and load-test evidence this runbook cites (`docs/hardening/RESTORE-DRILL.md`, `LOAD-TEST.md`); until it merges those two files are only on its branch |
@@ -420,6 +420,34 @@ values you type, not the `EMAIL_SMTP_*` settings the Worker sends with; to test 
   certificate. A deeper name (`x.y.<your-domain>`) would not be covered.
 - Before the cutover (§4.13) the `api` record still points where it points today; you switch it last.
 
+### 4.8b Workspace addresses for the hand-over (BUG-002, owner plan H17): text only, do it only when the owner says so
+
+The owner's plan (H17). Nothing here is done by an agent; the owner checks the dashboard and confirms each step.
+- **Zone:** `rabworkspaceteams.co.uk`, Full setup (Cloudflare nameservers), active.
+- **Workspace hosts:** `<workspace>.rabworkspaceteams.co.uk`, one first-level label per workspace (the workspace
+  subdomain). Reserved labels (`api`, `www`, `platform`, `crewflow-…`, `xn--…`, the `core.reserved_host_label` list) are
+  never workspaces (BUG-016).
+- **Dashboard steps** (Cloudflare dashboard → the `rabworkspaceteams.co.uk` zone):
+  1. DNS → Records → Add record: type as your front-end host needs (CNAME to the front end's hostname, or A/AAAA),
+     **Name `*`**, **Proxy status Proxied** (orange cloud). Save. An explicit record (for example `api`) always wins over `*`.
+  2. SSL/TLS → Overview: mode **Full (strict)** (same as §4.9). SSL/TLS → Edge Certificates: check that the Universal
+     certificate lists `rabworkspaceteams.co.uk, *.rabworkspaceteams.co.uk` and is Active.
+  3. Workers Routes (Workers & Pages → your Worker → Settings → Domains & Routes, or the zone's Workers Routes page):
+     add route **`*.rabworkspaceteams.co.uk/rest/v1/*`** to the Worker that forwards API calls to the API origin
+     (`api.<your-domain>`), so each workspace host's `/rest/v1/*` is same-origin for its host-only cookies. Keep the
+     front end's own route for the rest of the path space. Check in the route list that `/rest/v1/*` is the more
+     specific pattern.
+  4. Check from a browser: `https://<an existing workspace>.rabworkspaceteams.co.uk/` serves the web console with a
+     valid certificate, and `https://<that host>/rest/v1/public/workspace-host` answers JSON from the API.
+- **Certificate cost: $0.** Universal SSL (Free plan) covers the apex and first-level subdomains, so it covers
+  `*.rabworkspaceteams.co.uk` (Cloudflare docs: SSL/TLS → Universal SSL → Limitations, "Hostname coverage"). Only a
+  deeper name (`a.b.rabworkspaceteams.co.uk`) would need Advanced Certificate Manager (paid) or Total TLS; Crewflow never
+  creates one. A certificate is served only for **Proxied** records.
+- **The three switches stay off** until the owner approves the L1b gate change drafted in the BUG-002 PR:
+  `WORKSPACE_HOST_ROUTING_ENABLED`, `WORKSPACE_SUBDOMAIN_ORIGIN_TRUST_ENABLED` (still refused by the env-file lint, §4.7)
+  and `AUTH_LOGIN_HANDOFF_ENABLED`. The DNS and certificate steps above can be done earlier: with the switches off, a
+  workspace host serves the console but signs nobody in through a hand-over.
+
 ### 4.8a Web front end (`rab-front`): build and hosting
 
 The web console is a static Vite build; it holds no secret and talks to the API over HTTPS with cookies
@@ -614,10 +642,19 @@ only as often as database alerting needs.
 
 ### 4.11 First production deploy
 
-Requires (decision steps 2 and 6): #211 merged (old database setting names refused), 0.7.0 shipped (item 16), the image
-digest approved, and the load-test fixes in the image (§7). Then the same commands as §4.10 steps 1-3 on the
-production values. Keep the previous digest in a comment in compose.env with its date and `enforce=yes`. Every later
-deploy follows "Before every deploy after the first" (§4.10a) and adds its PITR marker to that comment.
+Requires: the image digest approved, and the load-test fixes in the image (§7). Then the same commands as §4.10
+steps 1-3 on the production values. Keep the previous digest in a comment in compose.env with its date and
+`enforce=yes`. Every later deploy follows "Before every deploy after the first" (§4.10a) and adds its PITR marker to
+that comment.
+
+Two earlier preconditions do **not** apply to the first release (owner decision H208, 2026-12-30):
+- "#211 merged" (old database setting names refused): not needed for this release.
+- "0.7.0 shipped (item 16)": no 0.7.0 was ever published, and none is needed. A fresh DigitalOcean database has no
+  earlier version to upgrade from, and 0.8.0 accepts an upgrade from 0.6.0 (owner H37).
+
+There is no earlier production release to roll back to. If the first release goes wrong, the way back is to fix
+forward with a new image, or to restore the database from backup (point-in-time restore into a new cluster, §4.14 and
+§5.1).
 
 ### 4.12 First platform admin
 

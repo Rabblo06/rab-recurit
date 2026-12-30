@@ -114,8 +114,9 @@ export class AiContinuationService {
         if (!conversation || Number(conversation.message_count) + 1 > AI_MAX_MESSAGES_PER_CONVERSATION) throw new ContinuationLimited();
         await m.query(
           // 5b: continuation_ref = the decided proposal; 5c: continuation_input_ref = the answered request (exactly one).
-          `INSERT INTO core.ai_message (id, organisation_id, workspace_id, user_id, conversation_id, seq, role, status, continues_turn_id, continuation_ref, continuation_input_ref, reserved_tokens, session_id, model)
-           VALUES ($1, $2, $3, $4, $5, $6, 'assistant', 'queued', $7, $8, $9, $10, $11, $12)`,
+          // BUG-011: budget_day = `day`, the UTC day the reservation above was taken against (written once, never updated).
+          `INSERT INTO core.ai_message (id, organisation_id, workspace_id, user_id, conversation_id, seq, role, status, continues_turn_id, continuation_ref, continuation_input_ref, reserved_tokens, session_id, model, budget_day)
+           VALUES ($1, $2, $3, $4, $5, $6, 'assistant', 'queued', $7, $8, $9, $10, $11, $12, $13::date)`,
           [
             turnId,
             orgId,
@@ -129,6 +130,7 @@ export class AiContinuationService {
             reservation,
             ctx.sessionId,
             model.id,
+            day,
           ],
         );
         await m.query(`UPDATE core.ai_conversation SET message_count = message_count + 1, last_message_at = now(), updated_at = now() WHERE id = $1`, [ref.conversationId]);
