@@ -52,7 +52,9 @@ const admin = raw('/proc/self/environ').includes('ADMINSENTINEL') ? 'present' : 
 const admin1 = raw('/proc/1/environ').includes('ADMINSENTINEL') ? 'present' : 'absent';
 const url = require('crypto').createHash('sha256').update(process.env.PG_DATABASE_URL || '').digest('hex').slice(0, 12);
 const aurl = require('crypto').createHash('sha256').update(process.env.PG_ADMIN_URL || '').digest('hex').slice(0, 12);
-console.log('STUB ${name} tf=' + (process.env.CREWFLOW_DB_TARGET_FILE ? 'set' : '-') + ' pid=' + process.pid + ' ppid=' + process.ppid + ' t=' + process.hrtime.bigint() + ' upgrade=' + (process.env.CREWFLOW_UPGRADE_INCOMPLETE || '-') + ' ca=' + (process.env.PG_SSL_CA_CERT_PATH || '-') + ' admin=' + admin + ' admin1=' + admin1 + ' url=' + url + ' aurl=' + aurl + ' argv=' + (process.argv.slice(2).join('|') || '-') + ' self=' + keys('/proc/self/environ').join(',') + ' pid1=' + keys('/proc/1/environ').join(','));
+// The login of PG_DATABASE_URL (the user name only, never the password), so a case can prove which login a process holds.
+const login = (() => { try { return decodeURIComponent(new URL(process.env.PG_DATABASE_URL || '').username) || '-'; } catch { return '-'; } })();
+console.log('STUB ${name} tf=' + (process.env.CREWFLOW_DB_TARGET_FILE ? 'set' : '-') + ' pid=' + process.pid + ' ppid=' + process.ppid + ' t=' + process.hrtime.bigint() + ' upgrade=' + (process.env.CREWFLOW_UPGRADE_INCOMPLETE || '-') + ' ca=' + (process.env.PG_SSL_CA_CERT_PATH || '-') + ' admin=' + admin + ' admin1=' + admin1 + ' url=' + url + ' aurl=' + aurl + ' login=' + login + ' argv=' + (process.argv.slice(2).join('|') || '-') + ' self=' + keys('/proc/self/environ').join(',') + ' pid1=' + keys('/proc/1/environ').join(','));
 process.exit(code);
 `;
 const STUBS = {
@@ -101,10 +103,34 @@ const n = Number(read('/tmp/migrate-attempts', '0')) + 1;
 try { fs.writeFileSync('/tmp/migrate-attempts', String(n)); } catch {}
 const seq = read('/ctl/migrate-seq', '0').split(',');
 const code = Number(seq[Math.min(n, seq.length) - 1]);
-console.log('STUB twentymigrate attempt=' + n + ' approval=' + (process.env.CREWFLOW_MIGRATION_APPROVED || '') + ' self=' + keys('/proc/self/environ').join(','));
+const url = require('crypto').createHash('sha256').update(process.env.PG_DATABASE_URL || '').digest('hex').slice(0, 12);
+console.log('STUB twentymigrate attempt=' + n + ' approval=' + (process.env.CREWFLOW_MIGRATION_APPROVED || '') + ' url=' + url + ' self=' + keys('/proc/self/environ').join(','));
 const result = read('/ctl/migrate-result', '');
 if (result) console.log('TWENTY_MIGRATE_RESULT ' + result);
 process.exit(code);
+`);
+
+// Security review of #493, L1: the start scripts' one-URL swap helper. Like the real one (one-url-owner-url.ts) it reads the
+// environment only and prints exactly `<sha256 of the admin URL>:<the crewflow_owner URL>` on stdout; here the password is
+// a fixed stand-in (the real one is derived from APP_SECRET). /ctl/oneurlowner forces a refusal exit code; /ctl/oneurlowner-shape
+// = bad prints a malformed digest. It reports on stderr whether the ADMIN sentinel is in its environment (it must be: it is
+// the one short-lived process that reads the admin URL after the migrate child).
+const ONE_URL_HELPER = `${SCRIPTS_DIR}/owner-login/one-url-owner-url.js`;
+const ONE_URL_STUB_PW = 'DERIVEDstub0123456789abcdefABCDEF0123456789x';
+const oneUrlOwner = (adminUrl) => { const u = new URL(adminUrl.trim()); u.username = 'crewflow_owner'; u.password = ONE_URL_STUB_PW; return u.toString(); };
+fs.writeFileSync(path.join(stubs, 'oneurlowner.js'), `
+const fs = require('fs');
+const read = (f, d) => { try { return fs.readFileSync(f, 'utf8').trim(); } catch { return d; } };
+const code = Number(read('/ctl/oneurlowner', '0'));
+const admin = fs.readFileSync('/proc/self/environ', 'utf8').includes('ADMINSENTINEL') ? 'present' : 'absent';
+console.error('STUB oneurlowner admin=' + admin + ' argv=' + (process.argv.slice(2).join('|') || '-'));
+if (code !== 0) { console.error('[one-url] REFUSED - stub refusal'); process.exit(code); }
+const raw = (process.env.PG_DATABASE_URL || '').trim();
+const u = new URL(raw);
+u.username = 'crewflow_owner';
+u.password = ${JSON.stringify(ONE_URL_STUB_PW)};
+const digest = require('crypto').createHash('sha256').update(raw).digest('hex');
+process.stdout.write((read('/ctl/oneurlowner-shape', '') === 'bad' ? 'zz' : digest) + ':' + u.toString() + '\\n');
 `);
 
 // Owner decision 2026-11-18: no setup volume is mounted anywhere (there is none any more); `cmd` runs a shell line instead
@@ -130,6 +156,7 @@ function run(name, env, { ctl = {}, entry = 'api-prestart.sh', withPrestart = tr
   if (withPrestart) args.push('-v', `${PRESTART}:/app/api-prestart.sh:ro`);
   for (const [stubName, target] of Object.entries(STUBS)) args.push('-v', `${path.join(stubs, `${stubName}.js`)}:${target}:ro`);
   args.push('-v', `${path.join(stubs, 'twentymigrate.js')}:${MIGRATE_CHILD}:ro`);
+  args.push('-v', `${path.join(stubs, 'oneurlowner.js')}:${ONE_URL_HELPER}:ro`);
   args.push('-v', `${path.join(stubs, 'tini.sh')}:${TINI}:ro`);
   args.push('-v', `${ctlDir}:/ctl:ro`);
   for (const [k, v] of Object.entries(env)) args.push('-e', `${k}=${v}`);
@@ -701,24 +728,111 @@ for (const [label, env, want] of [
   check(`14h db-setup.sh CA: ${label} (the bootstrap child gets it)`, r.code === 0 && field(boot(r.out), 'ca') === want, r.out);
 }
 
-// 16. Security review of PR #246, L2: rab-api, the owner CLI one-off and rab-worker refuse a PG_DATABASE_URL whose login is
-// not crewflow_owner (a pure shell userinfo parse; an old compose.env with the admin URL there) with exit 64 BEFORE any node
-// process runs. The percent-encoded underscore form of crewflow_owner is the same login and is accepted.
+// 16. Security review of PR #246, L2, as changed by the one-URL plan §2 (Stream 2 PR 3, SECURITY TRADE-OFF): rab-api, the
+// owner CLI one-off and rab-worker accept a PG_DATABASE_URL whose login is not crewflow_owner ONLY as one-URL mode's admin
+// login (a plain, non-empty login with a password that is not a Crewflow schema role in any letter case, plus an APP_SECRET of
+// 32+ characters). Every other non-crewflow_owner login is still refused (64) BEFORE any node process runs. The node side
+// (one-url.ts) refuses the rest (the pooler shape, H41) before connecting. The percent-encoded underscore form of
+// crewflow_owner is the same login and is accepted.
 {
   const L2_ADMIN = 'postgresql://doadmin:ADMINSENTINEL9@db-direct.example:25060/d?sslmode=verify-full';
   const NODE_STUBS = ['check', 'main', 'register', 'command', 'workermain', 'bootstrap', 'twentymigrate'];
   const noNode = (out) => NODE_STUBS.every((n) => !line(out, n)) && !/STUB tini/.test(out);
-  for (const [label, entry, env] of [
-    ['rab-api', 'api-prestart.sh', { ...BASE, PG_DATABASE_URL: L2_ADMIN }],
-    ['rab-api (the bundled superuser URL)', 'api-prestart.sh', { ...BASE, PG_DATABASE_URL: ADMIN_URL }],
-    ['the owner CLI one-off', 'api-prestart.sh node /app/packages/rab-server/dist/command/main.js bootstrap-admin', { ...BASE, PG_DATABASE_URL: L2_ADMIN }],
-    ['rab-worker', 'worker-start.sh', { ...W, PG_DATABASE_URL: L2_ADMIN }],
-    ['rab-worker (no userinfo)', 'worker-start.sh', { ...W, PG_DATABASE_URL: 'postgresql://db-direct.example:25060/d?sslmode=verify-full' }],
+  const NOT_ADMIN = /PG_DATABASE_URL does not log in as crewflow_owner, and its login cannot be your database admin login \(one-URL mode\)/;
+  const NO_SECRET = /PG_DATABASE_URL is your database admin login \(one-URL mode\), and the crewflow_owner password is derived from APP_SECRET/;
+  const ONEOFF_CLI = 'api-prestart.sh node /app/packages/rab-server/dist/command/main.js bootstrap-admin';
+  const withoutSecret = (env) => Object.fromEntries(Object.entries(env).filter(([k]) => k !== 'APP_SECRET'));
+  for (const [label, entry, env, pattern] of [
+    ['rab-api: a schema-role login (crewflow_app)', 'api-prestart.sh', { ...BASE, PG_DATABASE_URL: L2_ADMIN.replace('doadmin:', 'crewflow_app:') }, NOT_ADMIN],
+    ['rab-api: a schema-role login in another letter case (Rab_Secure_Owner)', 'api-prestart.sh', { ...BASE, PG_DATABASE_URL: L2_ADMIN.replace('doadmin:', 'Rab_Secure_Owner:') }, NOT_ADMIN],
+    ['rab-api: a percent-escaped login (crewflow%5Fapp)', 'api-prestart.sh', { ...BASE, PG_DATABASE_URL: L2_ADMIN.replace('doadmin:', 'crewflow%5Fapp:') }, NOT_ADMIN],
+    ['rab-api: a look-alike of crewflow_owner (crewflow_owner2)', 'api-prestart.sh', { ...MIGRATE_ON, PG_DATABASE_URL: RUNTIME_URL.replace('crewflow_owner:', 'crewflow_owner2:').replace(OWNER_PW, 'ADMINSENTINEL3') }, null],
+    ['rab-api: an admin login with an empty password', 'api-prestart.sh', { ...BASE, PG_DATABASE_URL: 'postgresql://doadmin:@db-direct.example:25060/d?sslmode=verify-full' }, NOT_ADMIN],
+    ['rab-api: an admin login without APP_SECRET', 'api-prestart.sh', withoutSecret({ ...BASE, PG_DATABASE_URL: L2_ADMIN }), NO_SECRET],
+    ['rab-api: an admin login with a short APP_SECRET', 'api-prestart.sh', { ...BASE, APP_SECRET: 'x'.repeat(31), PG_DATABASE_URL: L2_ADMIN }, NO_SECRET],
+    ['the owner CLI one-off: a schema-role login', ONEOFF_CLI, { ...BASE, PG_DATABASE_URL: L2_ADMIN.replace('doadmin:', 'crewflow_worker:') }, NOT_ADMIN],
+    ['the owner CLI one-off: an admin login without APP_SECRET', ONEOFF_CLI, withoutSecret({ ...BASE, PG_DATABASE_URL: L2_ADMIN }), NO_SECRET],
+    ['rab-worker: a schema-role login', 'worker-start.sh', { ...W, PG_DATABASE_URL: L2_ADMIN.replace('doadmin:', 'crewflow:') }, NOT_ADMIN],
+    ['rab-worker (no userinfo)', 'worker-start.sh', { ...W, PG_DATABASE_URL: 'postgresql://db-direct.example:25060/d?sslmode=verify-full' }, NOT_ADMIN],
+    ['rab-worker: an admin login without APP_SECRET', 'worker-start.sh', withoutSecret({ ...W, PG_DATABASE_URL: L2_ADMIN }), NO_SECRET],
   ]) {
-    r = run(`l2-${label.replace(/[^a-z]+/gi, '-')}`, env, { entry });
-    check(`16a DENIAL L2: an admin login in PG_DATABASE_URL on ${label} -> refused (64) before any node process ran; the value is never printed`,
-      r.code === 64 && /PG_DATABASE_URL does not log in as crewflow_owner: it is always the crewflow_owner URL/.test(r.out) && noNode(r.out) && !r.out.includes('ADMINSENTINEL'), r.out);
+    r = run(`l2-${label.replace(/[^a-z0-9]+/gi, '-')}`, env, { entry, ctl: { 'migrate-seq': '0' } });
+    // crewflow_owner2 is a plain non-schema login: one-URL mode accepts it in the shell (the node side decides); listed to
+    // prove a look-alike is never taken as crewflow_owner itself (no owner-only path, no bypass of the node checks).
+    if (pattern === null) {
+      check(`16a2 ${label}: not crewflow_owner, so it is one-URL mode (never the crewflow_owner pass-through); the value is never printed`,
+        r.code === 0 && /one-URL mode: PG_DATABASE_URL is your database admin login/.test(r.out) && !r.out.includes('ADMINSENTINEL'), r.out);
+      continue;
+    }
+    check(`16a DENIAL L2 / one-URL: ${label} -> refused (64) before any node process ran; the value is never printed`,
+      r.code === 64 && pattern.test(r.out) && noNode(r.out) && !r.out.includes('ADMINSENTINEL'), r.out);
   }
+  // One-URL mode accepted (security review of #493, L1): only the migrate child gets the admin URL. The start script then
+  // derives the crewflow_owner URL (the helper's stdout goes into a command substitution, never argv) and exports it before
+  // the final exec, so the registration, tini and main.js (and the Worker, and the owner CLI one-off) start with
+  // crewflow_owner in their kernel environment and the admin URL nowhere in it (admin= / admin1= read /proc/<pid>/environ).
+  const OWNER_FROM_ADMIN = oneUrlOwner(L2_ADMIN);
+  // admin1 (PID 1's environment) is checked for processes that run under tini: before the final exec PID 1 is still the
+  // script itself, started with the deploy's environment (the registration runs then; its OWN environment is checked).
+  const ownerOnly = (l, { underTini = true } = {}) => field(l, 'login') === 'crewflow_owner' && field(l, 'url') === hash(OWNER_FROM_ADMIN) && field(l, 'admin') === 'absent' &&
+    (!underTini || field(l, 'admin1') === 'absent') && keysOf(l, 'self').includes('CREWFLOW_ONE_URL_SOURCE_DIGEST');
+  r = run('one-url-api', { ...MIGRATE_ON, PG_DATABASE_URL: L2_ADMIN }, { ctl: { 'migrate-seq': '0' } });
+  check('16c one-URL mode on rab-api: the migrate child holds the admin URL; the registration, tini and main.js start with crewflow_owner only; one value-free line', r.code === 0 &&
+    field(migrated(r.out), 'url') === hash(L2_ADMIN) && ownerOnly(line(r.out, 'main')) && ownerOnly(line(r.out, 'register'), { underTini: false }) && /STUB tini pid=1 admin=absent /.test(r.out) &&
+    /STUB oneurlowner admin=present argv=-/.test(r.out) &&
+    /api-prestart: one-URL mode: PG_DATABASE_URL is your database admin login; the migrate child sets up crewflow_owner/.test(r.out) && !r.out.includes('ADMINSENTINEL9@') && !r.out.includes(ONE_URL_STUB_PW), r.out);
+  r = run('one-url-worker', { ...W, PG_DATABASE_URL: L2_ADMIN }, { entry: 'worker-start.sh' });
+  check('16c2 one-URL mode on rab-worker: tini and the Worker start with crewflow_owner only (it never sets up the database)', r.code === 0 &&
+    ownerOnly(line(r.out, 'workermain')) && /STUB tini pid=1 admin=absent /.test(r.out) && /worker-start: one-URL mode: .*the Worker never sets up the database/.test(r.out) &&
+    !line(r.out, 'bootstrap') && !line(r.out, 'twentymigrate') && !r.out.includes(ONE_URL_STUB_PW), r.out);
+  r = run('one-url-oneoff-cli', { ...BASE, PG_DATABASE_URL: L2_ADMIN }, { entry: ONEOFF_CLI });
+  check('16c3 one-URL mode: the owner CLI one-off starts with crewflow_owner only (tini too)', r.code === 0 && ownerOnly(line(r.out, 'command')) && /STUB tini pid=1 admin=absent /.test(r.out), r.out);
+  // L1 DENIALS: the helper refuses, or prints an unexpected shape -> refused (64); nothing after it starts, no value printed.
+  for (const [label, entry, env, ctl, started] of [
+    ['rab-api, the helper refuses', 'api-prestart.sh', { ...MIGRATE_ON, PG_DATABASE_URL: L2_ADMIN }, { 'migrate-seq': '0', oneurlowner: '64' }, ['register', 'main']],
+    ['rab-api, a malformed digest', 'api-prestart.sh', { ...MIGRATE_ON, PG_DATABASE_URL: L2_ADMIN }, { 'migrate-seq': '0', 'oneurlowner-shape': 'bad' }, ['register', 'main']],
+    ['rab-worker, the helper refuses', 'worker-start.sh', { ...W, PG_DATABASE_URL: L2_ADMIN }, { oneurlowner: '64' }, ['workermain']],
+    ['the owner CLI one-off, the helper refuses', ONEOFF_CLI, { ...BASE, PG_DATABASE_URL: L2_ADMIN }, { oneurlowner: '64' }, ['command']],
+  ]) {
+    r = run(`one-url-swap-deny-${label.replace(/[^a-z0-9]+/gi, '-')}`, env, { entry, ctl });
+    check(`16f DENIAL L1: ${label} -> refused (64); nothing after it starts (no tini); no value printed`, r.code === 64 &&
+      /one-URL mode: the (crewflow_owner URL could not be derived|derived crewflow_owner URL has an unexpected shape)/.test(r.out) && started.every((n) => !line(r.out, n)) &&
+      !/STUB tini/.test(r.out) && !r.out.includes('ADMINSENTINEL9@') && !r.out.includes(ONE_URL_STUB_PW), r.out);
+  }
+  // With a crewflow_owner URL the helper never runs (no one-URL mode).
+  r = run('owner-url-no-swap', MIGRATE_ON, { ctl: { 'migrate-seq': '0' } });
+  check('16f2 a crewflow_owner URL: the swap helper never runs and main.js gets the URL unchanged', r.code === 0 && !/STUB oneurlowner/.test(r.out) && field(line(r.out, 'main'), 'url') === hash(RUNTIME_URL), r.out);
+  // Security review of #493, I2: APP_SECRET with leading or trailing whitespace is refused (never trimmed) in one-URL mode.
+  for (const [label, entry, env] of [
+    ['rab-api, a trailing CR', 'api-prestart.sh', { ...MIGRATE_ON, APP_SECRET: `${'x'.repeat(40)}\r`, PG_DATABASE_URL: L2_ADMIN }],
+    ['rab-api, a leading space', 'api-prestart.sh', { ...MIGRATE_ON, APP_SECRET: ` ${'x'.repeat(40)}`, PG_DATABASE_URL: L2_ADMIN }],
+    ['rab-worker, a trailing tab', 'worker-start.sh', { ...W, APP_SECRET: `${'x'.repeat(40)}\t`, PG_DATABASE_URL: L2_ADMIN }],
+  ]) {
+    r = run(`one-url-secret-ws-${label.replace(/[^a-z0-9]+/gi, '-')}`, env, { entry, ctl: { 'migrate-seq': '0' } });
+    check(`16g DENIAL I2: ${label} on APP_SECRET -> refused (64) before any node process ran; no value printed`, r.code === 64 &&
+      /APP_SECRET starts or ends with whitespace/.test(r.out) && noNode(r.out) && !/STUB oneurlowner/.test(r.out) && !r.out.includes('ADMINSENTINEL'), r.out);
+  }
+  for (const entry of ['api-prestart.sh node /app/x.js', 'api-prestart.sh sh -c true', 'api-prestart.sh node /app/packages/rab-server/dist/main.js']) {
+    r = run(`one-url-oneoff-other-${hash(entry)}`, { ...BASE, PG_DATABASE_URL: L2_ADMIN }, { entry });
+    check(`16c4 DENIAL one-URL mode: any other one-off (${entry.split(' ').slice(1).join(' ')}) would hold the admin login -> refused (64), nothing ran`,
+      r.code === 64 && /one-URL mode: the only one-off command is the owner CLI/.test(r.out) && noNode(r.out), r.out);
+  }
+  r = run('one-off-other-owner-url', BASE, { entry: 'api-prestart.sh node /app/x.js' });
+  check('16c5 with a crewflow_owner URL any one-off still runs as before (the restriction is one-URL mode only)', r.code !== 64 || !/the only one-off command is the owner CLI/.test(r.out), r.out);
+  // Security review F2 of #493: one-URL mode never starts the API without the migrate child (bootstrap + harden).
+  for (const [label, env] of [['CREWFLOW_MIGRATE_ON_START=false', { ...BASE, PG_DATABASE_URL: L2_ADMIN }], ['DISABLE_DB_MIGRATIONS=true', { ...BASE, DISABLE_DB_MIGRATIONS: 'true', PG_DATABASE_URL: L2_ADMIN }]]) {
+    r = run(`one-url-no-migrate-${label.replace(/[^a-z0-9]+/gi, '-')}`, env);
+    check(`16e DENIAL one-URL mode with ${label} -> refused (64): no schema check, no registration, no API`, r.code === 64 &&
+      /one-URL mode \(PG_DATABASE_URL is your database admin login\) needs CREWFLOW_MIGRATE_ON_START=true/.test(r.out) && !line(r.out, 'check') && !line(r.out, 'register') && !line(r.out, 'main') && !r.out.includes('ADMINSENTINEL'), r.out);
+  }
+  r = run('owner-url-no-migrate', BASE);
+  check('16e2 a crewflow_owner URL with CREWFLOW_MIGRATE_ON_START=false still starts as before (the read-only check path)', r.code === 0 && Boolean(line(r.out, 'check')) && Boolean(line(r.out, 'main')), r.out);
+  const oneUrlBlock = (file) => { const t = fs.readFileSync(file, 'utf8'); const a = t.indexOf('# BEGIN crewflow one-URL login check'); const b = t.indexOf('# END crewflow one-URL login check'); return a >= 0 && b > a ? t.slice(a, b) : null; };
+  check('16d the one-URL login check block is identical in api-prestart.sh and worker-start.sh', oneUrlBlock(PRESTART) !== null && oneUrlBlock(PRESTART) === oneUrlBlock(WORKER_START), 'the BEGIN/END crewflow one-URL login check blocks differ');
+  const swapBlock = (file) => { const t = fs.readFileSync(file, 'utf8'); const a = t.indexOf('# BEGIN crewflow one-URL swap'); const b = t.indexOf('# END crewflow one-URL swap'); return a >= 0 && b > a ? t.slice(a, b) : null; };
+  check('16d2 the one-URL swap block (security review of #493, L1) is identical in api-prestart.sh and worker-start.sh, and its helper output only feeds a command substitution',
+    swapBlock(PRESTART) !== null && swapBlock(PRESTART) === swapBlock(WORKER_START) && /ou_line=\$\(node packages\/rab-server\/dist\/database\/typeorm\/scripts\/owner-login\/one-url-owner-url\.js\)/.test(swapBlock(PRESTART)) &&
+    !/echo[^\n]*\$ou_(line|url|digest)/.test(swapBlock(PRESTART)), 'the BEGIN/END crewflow one-URL swap blocks differ, or the helper output is echoed');
   const ENCODED = RUNTIME_URL.replace('crewflow_owner:', 'crewflow%5Fowner:');
   r = run('l2-encoded-api', { ...BASE, PG_DATABASE_URL: ENCODED });
   check('16b the percent-encoded crewflow%5Fowner login is crewflow_owner: rab-api starts with it unchanged', r.code === 0 && field(line(r.out, 'main'), 'url') === hash(ENCODED), r.out);

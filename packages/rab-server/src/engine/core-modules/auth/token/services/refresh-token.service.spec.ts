@@ -3,13 +3,13 @@ import { EntityManager, IsNull } from 'typeorm';
 
 import { RefreshToken } from '../../../identity/entities';
 import { absoluteSessionTtlMsFor } from '../../session-policy';
-import { RefreshTokenReuseError } from './refresh-token-reuse.error';
-import { REFRESH_TOKEN_TTL_MS, RefreshTokenService } from './refresh-token.service';
+import { RefreshTokenService } from './refresh-token.service';
 import { registerUserSessionCacheInvalidator, unregisterUserSessionCacheInvalidator } from '../../services/user-session-cache-invalidation';
 
 const MANAGER_WEB_TTL_MS = absoluteSessionTtlMsFor(['manager'], 'manager_web');
+const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 
-/** Chainable `createQueryBuilder().update().set().where().execute()` mock — the shape `rotate()`'s CAS claim now uses instead of a plain `manager.update()`. */
+/** Chainable `createQueryBuilder().update().set().where().execute()` mock (used by the revoke paths). `renew()` must never call it. */
 function buildQueryBuilder(executeResult: { affected: number } = { affected: 1 }) {
   const qb = {
     update: jest.fn().mockReturnThis(),
@@ -36,14 +36,14 @@ function buildManager(overrides: Partial<EntityManager> = {}, qbExecuteResult?: 
 }
 
 /**
- * P2.8 — `rotate()`'s organisation-suspension check asks whether the token's user is a platform admin. Load-test §4.3: it
- * must ask on the rotation's OWN transaction (`isPlatformAdminTx(manager, ...)`); `isPlatformAdmin()` opens a second
+ * P2.8 — `renew()`'s organisation-suspension check asks whether the token's user is a platform admin. Load-test §4.3: it
+ * must ask on the renewal's OWN transaction (`isPlatformAdminTx(manager, ...)`); `isPlatformAdmin()` opens a second
  * transaction on a second pool connection and deadlocked the pool under concurrent refreshes, so this fake throws if it is
  * ever called.
  */
 const platformAdminMocks = {
   isPlatformAdmin: jest.fn(async () => {
-    throw new Error('rotate() must not open a second transaction (isPlatformAdmin); use isPlatformAdminTx(manager, ...)');
+    throw new Error('renew() must not open a second transaction (isPlatformAdmin); use isPlatformAdminTx(manager, ...)');
   }),
   isPlatformAdminTx: jest.fn(async (_manager: EntityManager, _ctx: { userId: string }) => false),
 };
@@ -91,7 +91,7 @@ describe('RefreshTokenService', () => {
       ).rejects.toThrow(UnauthorizedException);
     });
 
-    it('PHASE 10: starts the manager_web (24h) absolute-session clock for that target', async () => {
+    it('starts the 180-day absolute-session clock for manager_web', async () => {
       const manager = buildManager();
       const before = Date.now();
       const result = await service.issue(manager, { organisationId: 'org-1', userId: 'user-1', applicationTarget: 'manager_web', roles: ['manager'] });
@@ -101,37 +101,35 @@ describe('RefreshTokenService', () => {
       expect(result.familyExpiresAt.getTime()).toBeLessThanOrEqual(after + MANAGER_WEB_TTL_MS);
     });
 
-    it('PHASE 10: starts the staff_app (90d) absolute-session clock for a genuine staff role — a DIFFERENT duration from manager_web', async () => {
+    it('owner 2026-12-26: phones and platform admins get the same 180 days / 30 days idle as manager web (were 90 d / 7 d and 24 h / 30 min)', async () => {
+      const cases = [
+        { applicationTarget: 'staff_app' as const, roles: ['staff'], isPlatformAdmin: false },
+        { applicationTarget: 'venue_manager_app' as const, roles: ['venue_manager'], isPlatformAdmin: false },
+        { applicationTarget: 'manager_web' as const, roles: ['manager'], isPlatformAdmin: true },
+        { applicationTarget: 'staff_app' as const, roles: ['manager'], isPlatformAdmin: true },
+      ];
+      for (const c of cases) {
+        const query = jest.fn().mockResolvedValue([]);
+        const manager = buildManager({ query } as never);
+        const before = Date.now();
+        const result = await service.issue(manager, { organisationId: 'org-1', userId: 'user-1', ...c });
+        const after = Date.now();
+        expect(result.familyExpiresAt.getTime()).toBeGreaterThanOrEqual(before + 180 * ONE_DAY_MS);
+        expect(result.familyExpiresAt.getTime()).toBeLessThanOrEqual(after + 180 * ONE_DAY_MS);
+        // The new session row's idle deadline: 30 days, admin or not (bound parameter $10 of the user_session INSERT).
+        const sessionInsert = query.mock.calls.find(([sql]) => String(sql).includes('INSERT INTO core.user_session'))!;
+        const idleExpiresAt = (sessionInsert[1] as unknown[])[9] as Date;
+        expect(idleExpiresAt.getTime()).toBeGreaterThanOrEqual(before + 30 * ONE_DAY_MS);
+        expect(idleExpiresAt.getTime()).toBeLessThanOrEqual(after + 30 * ONE_DAY_MS);
+      }
+    });
+
+    it('A10: the one refresh-token row lives exactly as long as its session (expiresAt = familyExpiresAt, no 30-day per-token TTL)', async () => {
       const manager = buildManager();
-      const before = Date.now();
       const result = await service.issue(manager, { organisationId: 'org-1', userId: 'user-1', applicationTarget: 'staff_app', roles: ['staff'] });
-      const after = Date.now();
-      const staffTtl = absoluteSessionTtlMsFor(['staff'], 'staff_app');
-
-      expect(staffTtl).not.toBe(MANAGER_WEB_TTL_MS); // sanity: a genuinely different duration from manager_web
-      expect(result.familyExpiresAt.getTime()).toBeGreaterThanOrEqual(before + staffTtl);
-      expect(result.familyExpiresAt.getTime()).toBeLessThanOrEqual(after + staffTtl);
-    });
-
-    it('PHASE 10: venue_manager_app also gets the 90d policy for a genuine venue_manager role', async () => {
-      const manager = buildManager();
-      const result = await service.issue(manager, { organisationId: 'org-1', userId: 'user-1', applicationTarget: 'venue_manager_app', roles: ['venue_manager'] });
-      expect(result.familyExpiresAt.getTime() - Date.now()).toBeGreaterThan(89 * 24 * 60 * 60 * 1000);
-    });
-
-    it('PHASE 10: a manager using an ALLOWED mobile target still only gets the 24h policy, never the 90d one — application ACCESS and SESSION SECURITY CLASS are separate axes (see application-access.ts)', async () => {
-      const manager = buildManager();
-      let before = Date.now();
-      const viaStaffApp = await service.issue(manager, { organisationId: 'org-1', userId: 'user-1', applicationTarget: 'staff_app', roles: ['manager'] });
-      let after = Date.now();
-      expect(viaStaffApp.familyExpiresAt.getTime()).toBeGreaterThanOrEqual(before + MANAGER_WEB_TTL_MS);
-      expect(viaStaffApp.familyExpiresAt.getTime()).toBeLessThanOrEqual(after + MANAGER_WEB_TTL_MS);
-
-      before = Date.now();
-      const viaVenueManagerApp = await service.issue(manager, { organisationId: 'org-1', userId: 'user-1', applicationTarget: 'venue_manager_app', roles: ['manager'] });
-      after = Date.now();
-      expect(viaVenueManagerApp.familyExpiresAt.getTime()).toBeGreaterThanOrEqual(before + MANAGER_WEB_TTL_MS);
-      expect(viaVenueManagerApp.familyExpiresAt.getTime()).toBeLessThanOrEqual(after + MANAGER_WEB_TTL_MS);
+      expect(result.expiresAt.getTime()).toBe(result.familyExpiresAt.getTime());
+      const insertedArg = (manager.insert as jest.Mock).mock.calls[0][1];
+      expect(insertedArg.expiresAt.getTime()).toBe(insertedArg.familyExpiresAt.getTime());
     });
 
     it('reuses the SAME familyExpiresAt when one is passed, never recomputing it — the fix for the unbounded-session bug', async () => {
@@ -146,224 +144,139 @@ describe('RefreshTokenService', () => {
       expect(result.familyExpiresAt.getTime()).toBe(originalFamilyExpiresAt.getTime());
     });
 
-    it('clamps the individual token expiresAt to familyExpiresAt when the family deadline is sooner than the 30-day per-token TTL', async () => {
+    it('expiresAt equals a passed familyExpiresAt', async () => {
       const manager = buildManager();
-      const nearFamilyDeadline = new Date(Date.now() + 60_000); // 1 minute away — far short of REFRESH_TOKEN_TTL_MS
-      const result = await service.issue(manager, {
-        organisationId: 'org-1',
-        userId: 'user-1',
-        familyExpiresAt: nearFamilyDeadline,
-      });
-
+      const nearFamilyDeadline = new Date(Date.now() + 60_000);
+      const result = await service.issue(manager, { organisationId: 'org-1', userId: 'user-1', familyExpiresAt: nearFamilyDeadline });
       expect(result.expiresAt.getTime()).toBe(nearFamilyDeadline.getTime());
-      expect(result.expiresAt.getTime()).toBeLessThan(Date.now() + REFRESH_TOKEN_TTL_MS);
     });
   });
 
-  describe('rotate', () => {
-    it('throws Unauthorized for an unknown token', async () => {
-      const manager = buildManager({ findOne: jest.fn().mockResolvedValue(null) });
-      await expect(service.rotate(manager, 'nonexistent', {})).rejects.toThrow(UnauthorizedException);
+  describe('renew (A10: no rotation, Twenty parity)', () => {
+    const liveRow = (over: Record<string, unknown> = {}) => ({
+      id: 'rt-1', family_id: 'fam-1', user_id: 'user-1', organisation_id: 'org-1', application_target: 'staff_app',
+      revoked_at: null, replaced_by: null, expires_at: new Date(Date.now() + 3_600_000), family_expires_at: new Date(Date.now() + 3_600_000),
+      expired: false,
+      ...over,
     });
-
-    it('locks the row with pessimistic_write — the actual AUTH-01 fix — rather than a plain unlocked read', async () => {
-      const findOne = jest.fn().mockResolvedValue({
-        id: 'rt-1', familyId: 'fam-1', userId: 'user-1', organisationId: 'org-1',
-        revokedAt: null, replacedBy: null, expiresAt: new Date(Date.now() + 3_600_000), familyExpiresAt: new Date(Date.now() + 3_600_000),
+    const liveSession = { revoked_at: null, idle_expired: false, absolute_expired: false };
+    /** Routes renew()'s statements: the token row, then its session row, then (non-admins) the organisation. */
+    const renewQuery = (row: Record<string, unknown> | null, session: Record<string, unknown> | null = liveSession, org: Record<string, unknown> = { suspended_at: null }) =>
+      jest.fn(async (sql: string, _params?: unknown[]) => {
+        if (sql.includes('FROM core.refresh_token')) return row ? [row] : [];
+        if (sql.includes('FROM core.user_session')) return session ? [session] : [];
+        if (sql.includes('FROM core.organisation')) return [org];
+        return [];
       });
-      const manager = buildManager({ findOne });
-      await service.rotate(manager, 'valid-token', {});
-      expect(findOne).toHaveBeenCalledWith(RefreshToken, expect.objectContaining({ lock: { mode: 'pessimistic_write' } }));
-    });
-
-    it('throws Unauthorized for an expired token', async () => {
-      const manager = buildManager({
-        findOne: jest.fn().mockResolvedValue({
-          id: 'rt-1',
-          familyId: 'fam-1',
-          userId: 'user-1',
-          organisationId: 'org-1',
-          revokedAt: null,
-          replacedBy: null,
-          expiresAt: new Date(Date.now() - 1000),
-        }),
-      });
-      await expect(service.rotate(manager, 'expired-token', {})).rejects.toThrow(UnauthorizedException);
-    });
-
-    it('throws RefreshTokenReuseError (carrying the familyId) when a replaced token is replayed, without revoking anything itself', async () => {
-      // rotate() deliberately does NOT revoke here — it runs inside
-      // AuthService.refresh()'s transaction, which rolls back entirely on
-      // any thrown error, so a revocation attempted here would never
-      // persist. The caller revokes the family afterward, in a fresh
-      // transaction — see RefreshTokenReuseError's doc comment.
-      const manager = buildManager({
-        findOne: jest.fn().mockResolvedValue({
-          id: 'rt-1',
-          familyId: 'fam-1',
-          userId: 'user-1',
-          organisationId: 'org-1',
-          revokedAt: null,
-          replacedBy: 'rt-2', // already rotated away
-          expiresAt: new Date(Date.now() + 1000 * 60 * 60),
-        }),
-      });
-
-      await expect(service.rotate(manager, 'stolen-token', {})).rejects.toMatchObject({
-        name: 'RefreshTokenReuseError',
-        familyId: 'fam-1',
-      });
-      expect((manager as unknown as { createQueryBuilder: () => { execute: jest.Mock } }).createQueryBuilder().execute).not.toHaveBeenCalled();
-    });
-
-    it('throws RefreshTokenReuseError (carrying the familyId) when an explicitly-revoked token is replayed, without revoking anything itself', async () => {
-      const manager = buildManager({
-        findOne: jest.fn().mockResolvedValue({
-          id: 'rt-1',
-          familyId: 'fam-1',
-          userId: 'user-1',
-          organisationId: 'org-1',
-          revokedAt: new Date(),
-          replacedBy: null,
-          expiresAt: new Date(Date.now() + 1000 * 60 * 60),
-        }),
-      });
-
-      await expect(service.rotate(manager, 'revoked-token', {})).rejects.toMatchObject({
-        name: 'RefreshTokenReuseError',
-        familyId: 'fam-1',
-      });
-    });
-
-    it('on a valid token, issues a replacement and CAS-claims the old one as revoked/replaced', async () => {
-      const insert = jest.fn().mockResolvedValue({ identifiers: [{ id: 'rt-2' }] });
-      const familyExpiresAt = new Date(Date.now() + 1000 * 60 * 60 * 12);
-      const manager = buildManager({
-        insert,
-        findOne: jest.fn().mockResolvedValue({
-          id: 'rt-1',
-          familyId: 'fam-1',
-          userId: 'user-1',
-          organisationId: 'org-1',
-          revokedAt: null,
-          replacedBy: null,
-          expiresAt: new Date(Date.now() + 1000 * 60 * 60),
-          familyExpiresAt,
-        }),
-      });
-
-      const result = await service.rotate(manager, 'valid-token', {});
-
-      expect(result.userId).toBe('user-1');
-      expect(result.organisationId).toBe('org-1');
-      expect(result.issued.familyId).toBe('fam-1'); // rotation stays within the same family
-      const qb = (manager as unknown as { createQueryBuilder: () => { update: jest.Mock; set: jest.Mock; where: jest.Mock; execute: jest.Mock } }).createQueryBuilder();
-      expect(qb.update).toHaveBeenCalledWith(RefreshToken);
-      expect(qb.set).toHaveBeenCalledWith(expect.objectContaining({ replacedBy: 'rt-2' }));
-      expect(qb.where).toHaveBeenCalledWith(expect.stringContaining('revoked_at IS NULL'), { id: 'rt-1' });
-    });
-
-    it('PHASE 10 / AUTH-01 safety net: if the CAS claim somehow affects zero rows (should be unreachable under the row lock), fails safe as reuse-detected rather than returning a silently-unclaimed successor', async () => {
-      const familyExpiresAt = new Date(Date.now() + 1000 * 60 * 60 * 12);
-      const manager = buildManager(
-        {
-          findOne: jest.fn().mockResolvedValue({
-            id: 'rt-1', familyId: 'fam-1', userId: 'user-1', organisationId: 'org-1',
-            revokedAt: null, replacedBy: null, expiresAt: new Date(Date.now() + 1000 * 60 * 60), familyExpiresAt,
-          }),
-        },
-        { affected: 0 }, // simulates the CAS losing — should never happen given the row lock, but must fail safe
-      );
-
-      await expect(service.rotate(manager, 'valid-token', {})).rejects.toMatchObject({ name: 'RefreshTokenReuseError', familyId: 'fam-1' });
-    });
-
-    it('inherits the existing row\'s familyExpiresAt unchanged on rotation — the absolute ceiling never slides back out', async () => {
-      const insert = jest.fn().mockResolvedValue({ identifiers: [{ id: 'rt-2' }] });
-      const originalFamilyExpiresAt = new Date(Date.now() + 1000 * 60 * 60 * 12); // 12h into a 24h family
-      const manager = buildManager({
-        insert,
-        findOne: jest.fn().mockResolvedValue({
-          id: 'rt-1',
-          familyId: 'fam-1',
-          userId: 'user-1',
-          organisationId: 'org-1',
-          revokedAt: null,
-          replacedBy: null,
-          expiresAt: new Date(Date.now() + 1000 * 60 * 60), // this row's own TTL still has an hour left
-          familyExpiresAt: originalFamilyExpiresAt,
-        }),
-      });
-
-      const result = await service.rotate(manager, 'valid-token', {});
-
-      expect(result.issued.familyExpiresAt.getTime()).toBe(originalFamilyExpiresAt.getTime());
-      // Regression guard for the actual bug: a naive re-issue would have
-      // recomputed a fresh absolute deadline from now(), which would always
-      // be LATER than the original (since it started partway through).
-      expect(result.issued.familyExpiresAt.getTime()).not.toBe(Date.now() + MANAGER_WEB_TTL_MS);
-    });
-
-    it('rejects a rotation once the token has reached its (family-clamped) expiry, even though a 30-day-only TTL would still have allowed it — this is the actual absolute-session enforcement', async () => {
-      // Simulates the state a session reaches exactly at its absolute
-      // deadline: expiresAt was clamped to familyExpiresAt at issue time
-      // (see the "clamps" test above), so both are identical and both are
-      // already in the past.
-      const pastDeadline = new Date(Date.now() - 1000);
-      const manager = buildManager({
-        findOne: jest.fn().mockResolvedValue({
-          id: 'rt-1',
-          familyId: 'fam-1',
-          userId: 'user-1',
-          organisationId: 'org-1',
-          revokedAt: null,
-          replacedBy: null,
-          expiresAt: pastDeadline,
-          familyExpiresAt: pastDeadline,
-        }),
-      });
-
-      await expect(service.rotate(manager, 'session-too-old', {})).rejects.toThrow(UnauthorizedException);
-    });
-  });
-
-  describe('rotate: no second pooled connection (load-test §4.3 pool deadlock)', () => {
-    const liveRow = () => ({
-      id: 'rt-1', familyId: 'fam-1', userId: 'user-1', organisationId: 'org-1',
-      revokedAt: null, replacedBy: null, expiresAt: new Date(Date.now() + 3_600_000), familyExpiresAt: new Date(Date.now() + 3_600_000),
-    });
-    const suspendedOrgQuery = () =>
-      jest.fn(async (sql: string) => (sql.includes('core.organisation') ? [{ suspended_at: new Date().toISOString() }] : []));
 
     beforeEach(() => {
       platformAdminMocks.isPlatformAdmin.mockClear();
       platformAdminMocks.isPlatformAdminTx.mockReset().mockResolvedValue(false);
     });
 
-    it('asks the platform-admin question on the rotation transaction itself (same manager, the token owner), never through isPlatformAdmin()', async () => {
-      const manager = buildManager({ findOne: jest.fn().mockResolvedValue(liveRow()) });
-      await service.rotate(manager, 'valid-token', {});
+    it('throws Unauthorized for an unknown token', async () => {
+      const manager = buildManager({ query: renewQuery(null) } as never);
+      await expect(service.renew(manager, 'nonexistent')).rejects.toThrow(UnauthorizedException);
+    });
+
+    it('locks the token row FOR SHARE (TW-1a), then the session row FOR SHARE (TW-1b) — the order every revoke path writes in', async () => {
+      const query = renewQuery(liveRow());
+      const manager = buildManager({ query } as never);
+      await service.renew(manager, 'valid-token');
+      const sqls = query.mock.calls.map(([sql]) => sql);
+      const tokenIndex = sqls.findIndex((sql) => sql.includes('FROM core.refresh_token'));
+      const sessionIndex = sqls.findIndex((sql) => sql.includes('FROM core.user_session'));
+      expect(tokenIndex).toBe(0);
+      expect(sessionIndex).toBe(1);
+      expect(sqls[0]).toMatch(/WHERE token_hash = \$1 FOR SHARE$/);
+      expect(sqls[1]).toMatch(/FOR SHARE\s*$/);
+      expect(query.mock.calls[1]![1]).toEqual(['fam-1']);
+      expect(manager.findOne).not.toHaveBeenCalled();
+    });
+
+    it('L1: expiry is decided by the database clock (now() in the token SELECT), never Date.now()', async () => {
+      const query = renewQuery(liveRow());
+      await service.renew(buildManager({ query } as never), 'valid-token');
+      expect(query.mock.calls[0]![0]).toContain('(expires_at <= now() OR family_expires_at <= now()) AS expired');
+      // A row whose timestamps look live to the API clock is still refused when the database says it has expired…
+      await expect(service.renew(buildManager({ query: renewQuery(liveRow({ expired: true })) } as never), 't')).rejects.toThrow('Refresh token expired');
+      // …and one that looks expired to a skewed API clock still renews when the database says it is live.
+      const skewed = liveRow({ expires_at: new Date(Date.now() - 60_000), family_expires_at: new Date(Date.now() - 60_000), expired: false });
+      await expect(service.renew(buildManager({ query: renewQuery(skewed) } as never), 't')).resolves.toMatchObject({ familyId: 'fam-1' });
+    });
+
+    it('L1: a missing session row is refused by default and with requireSessionRow, accepted only with requireSessionRow: false', async () => {
+      await expect(service.renew(buildManager({ query: renewQuery(liveRow(), null) } as never), 't')).rejects.toThrow('Please sign in again.');
+      await expect(service.renew(buildManager({ query: renewQuery(liveRow(), null) } as never), 't', { requireSessionRow: true })).rejects.toThrow('Please sign in again.');
+      await expect(service.renew(buildManager({ query: renewQuery(liveRow(), null) } as never), 't', { requireSessionRow: false })).resolves.toMatchObject({ familyId: 'fam-1' });
+    });
+
+    it('writes nothing: no successor row, no replaced_by claim, no update of any kind', async () => {
+      const manager = buildManager({ query: renewQuery(liveRow()) } as never);
+      const result = await service.renew(manager, 'valid-token');
+      expect(manager.insert).not.toHaveBeenCalled();
+      expect(manager.update).not.toHaveBeenCalled();
+      expect(manager.createQueryBuilder).not.toHaveBeenCalled();
+      const sqls = (manager.query as jest.Mock).mock.calls.map(([sql]) => String(sql));
+      expect(sqls.some((sql) => /\b(INSERT|UPDATE|DELETE)\b/i.test(sql.replace(/FOR SHARE/g, '')))).toBe(false);
+      expect(result).toMatchObject({ userId: 'user-1', organisationId: 'org-1', familyId: 'fam-1', applicationTarget: 'staff_app' });
+    });
+
+    it('the same token renews twice in a row (presenting it again is normal, not reuse)', async () => {
+      const manager = buildManager({ query: renewQuery(liveRow()) } as never);
+      await expect(service.renew(manager, 'valid-token')).resolves.toMatchObject({ familyId: 'fam-1' });
+      await expect(service.renew(manager, 'valid-token')).resolves.toMatchObject({ familyId: 'fam-1' });
+    });
+
+    it('returns the row expiry and the unchanged absolute deadline (never recomputed, never sliding)', async () => {
+      const familyExpiresAt = new Date(Date.now() + 12 * 3_600_000);
+      const manager = buildManager({ query: renewQuery(liveRow({ expires_at: familyExpiresAt, family_expires_at: familyExpiresAt })) } as never);
+      const result = await service.renew(manager, 'valid-token');
+      expect(result.familyExpiresAt.getTime()).toBe(familyExpiresAt.getTime());
+      expect(result.expiresAt.getTime()).toBe(familyExpiresAt.getTime());
+      expect(result.familyExpiresAt.getTime()).not.toBe(Date.now() + MANAGER_WEB_TTL_MS);
+    });
+
+    it.each([
+      ['revoked token', liveRow({ revoked_at: new Date() }), liveSession],
+      ['pre-A10 token that was rotated away', liveRow({ revoked_at: new Date(), replaced_by: 'rt-2' }), liveSession],
+      ['replaced_by set without revoked_at (fail closed)', liveRow({ replaced_by: 'rt-2' }), liveSession],
+      ['token past its own expiry (database clock)', liveRow({ expired: true }), liveSession],
+      ['session revoked', liveRow(), { ...liveSession, revoked_at: new Date().toISOString() }],
+      ['session idle past 30 days', liveRow(), { ...liveSession, idle_expired: true }],
+      ['session past its absolute deadline (database clock)', liveRow(), { ...liveSession, absolute_expired: true }],
+      ['session row missing (cutover rule, default)', liveRow(), null],
+    ])('refuses with 401 and revokes nothing: %s', async (_label, row, session) => {
+      const manager = buildManager({ query: renewQuery(row, session) } as never);
+      await expect(service.renew(manager, 'token')).rejects.toThrow(UnauthorizedException);
+      expect(manager.update).not.toHaveBeenCalled();
+      expect(manager.createQueryBuilder).not.toHaveBeenCalled();
+      const sqls = (manager.query as jest.Mock).mock.calls.map(([sql]) => String(sql));
+      expect(sqls.some((sql) => /\bUPDATE\b/i.test(sql))).toBe(false);
+    });
+
+    it('asks the platform-admin question on the renewal transaction itself, never through isPlatformAdmin() (load-test §4.3)', async () => {
+      const manager = buildManager({ query: renewQuery(liveRow()) } as never);
+      await service.renew(manager, 'valid-token');
       expect(platformAdminMocks.isPlatformAdminTx).toHaveBeenCalledTimes(1);
       expect(platformAdminMocks.isPlatformAdminTx.mock.calls[0]![0]).toBe(manager);
       expect(platformAdminMocks.isPlatformAdminTx.mock.calls[0]![1]).toEqual({ userId: 'user-1' });
       expect(platformAdminMocks.isPlatformAdmin).not.toHaveBeenCalled();
     });
 
-    it('denial unchanged: a non-admin in a suspended organisation is refused, and the suspension read runs on the same manager', async () => {
-      const query = suspendedOrgQuery();
-      const manager = buildManager({ findOne: jest.fn().mockResolvedValue(liveRow()), query } as never);
-      await expect(service.rotate(manager, 'valid-token', {})).rejects.toThrow('This organisation has been suspended');
+    it('a non-admin in a suspended organisation is refused; the suspension read runs on the same manager', async () => {
+      const query = renewQuery(liveRow(), liveSession, { suspended_at: new Date().toISOString() });
+      const manager = buildManager({ query } as never);
+      await expect(service.renew(manager, 'valid-token')).rejects.toThrow('This organisation has been suspended');
       expect(query).toHaveBeenCalledWith(expect.stringContaining('core.organisation'), ['org-1']);
-      expect(platformAdminMocks.isPlatformAdmin).not.toHaveBeenCalled();
     });
 
-    it('exemption unchanged: a platform admin in a suspended organisation still rotates (the organisation row is not even read)', async () => {
+    it('a platform admin in a suspended organisation still renews (the organisation row is not even read)', async () => {
       platformAdminMocks.isPlatformAdminTx.mockResolvedValue(true);
-      const query = suspendedOrgQuery();
-      const manager = buildManager({ findOne: jest.fn().mockResolvedValue(liveRow()), query } as never);
-      await expect(service.rotate(manager, 'valid-token', {})).resolves.toMatchObject({ userId: 'user-1' });
+      const query = renewQuery(liveRow(), liveSession, { suspended_at: new Date().toISOString() });
+      const manager = buildManager({ query } as never);
+      await expect(service.renew(manager, 'valid-token')).resolves.toMatchObject({ userId: 'user-1' });
       expect(query).not.toHaveBeenCalledWith(expect.stringContaining('core.organisation'), expect.anything());
-      expect(platformAdminMocks.isPlatformAdmin).not.toHaveBeenCalled();
     });
   });
 
