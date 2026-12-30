@@ -17,7 +17,7 @@ import { refusalOf } from './helpers/workspace-fixtures';
  *  - per table, with the privilege walls that block every organisation delete today lifted (inside a rolled-back
  *    transaction, as #452's spec): an organisation with one row in that table cannot be deleted (23503; 23001 on PG 18),
  *    the refusal names that table's constraint, and the row stays; under down()'s CASCADE the same delete erases them all;
- *  - §84 C5 (DropCoreWorkspaceCopies1786724900000) runs after this migration and drops nine of the 16 tables with their
+ *  - §84 C5 (DropCoreWorkspaceCopies1786724585000) runs after this migration and drops nine of the 16 tables with their
  *    keys, so the deployed state has the seven that remain. The indirect path shift → seat → attendance → payroll record
  *    was made of C5 copies only and is gone with them (pinned below; the tables' absence is proved by
  *    c5-core-copies-dropped.integration.spec.ts);
