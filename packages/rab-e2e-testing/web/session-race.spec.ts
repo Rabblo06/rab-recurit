@@ -74,9 +74,23 @@ async function pacedGoto(page: Page, url: string): Promise<void> {
   await page.goto(url);
 }
 
-async function login(page: Page, email: string, password: string): Promise<void> {
+/**
+ * BUG-040 (b), like Twenty: a sign-in page loaded while this browser already has a valid session goes to "/" and
+ * shows no form. So a second tab that is to sign in as someone else opens its form first, while signed out, and
+ * completes the sign-in later (`completeLogin`). Setup only: every race step and assertion is unchanged.
+ */
+async function openLoginForm(page: Page): Promise<void> {
   await pacedGoto(page, `${BASE_URL}/login`);
   await page.getByRole('button', { name: 'Continue with email' }).click();
+}
+
+async function login(page: Page, email: string, password: string): Promise<void> {
+  await openLoginForm(page);
+  await completeLogin(page, email, password);
+}
+
+/** The rest of `login`, on a form `openLoginForm` opened. */
+async function completeLogin(page: Page, email: string, password: string): Promise<void> {
   await page.getByLabel('Email').fill(email);
   await page.getByRole('button', { name: 'Continue', exact: true }).click();
   await page.getByLabel('Password', { exact: true }).fill(password);
@@ -237,6 +251,8 @@ test('multi-tab race 3: BroadcastChannel never silently adopts a different ident
   const tabA = await context.newPage();
   const tabB = await context.newPage();
 
+  // Tab B's sign-in form is open (signed out) before Tab A signs in: see `openLoginForm`.
+  await openLoginForm(tabB);
   await login(tabA, MANAGER_A_EMAIL, PASSWORD);
   await openSettingsProfileInApp(tabA);
   await expect(tabA.locator('input[disabled]').first()).toHaveValue(MANAGER_A_EMAIL, { timeout: 10_000 });
@@ -245,7 +261,7 @@ test('multi-tab race 3: BroadcastChannel never silently adopts a different ident
   // "another login elsewhere changed the shared refresh cookie" scenario the BroadcastChannel
   // handler's own doc comment names. A's family is never revoked here; only the ambient cookie
   // moves to C — the cleanest possible proof that Tab A reacts to the BROADCAST, not to a 401.
-  await login(tabB, MANAGER_C_EMAIL, PASSWORD);
+  await completeLogin(tabB, MANAGER_C_EMAIL, PASSWORD);
 
   // Tab A must never keep rendering/affirming As identity once a different identity exists in
   // this browser — it either reloads (observable as a 'load' event) or re-identifies silently;
