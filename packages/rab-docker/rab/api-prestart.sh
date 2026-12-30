@@ -265,10 +265,11 @@ for name in PG_ADMIN_URL PG_ADMIN_DIRECT_URL PG_DATABASE_ADMIN_URL CREWFLOW_BUND
   eval "value=\${$name:-}"
   if [ -n "$value" ]; then refuse "$name must never be set on the api service: it is the database admin URL, read only by the one-shot db-setup service (which creates crewflow_owner). The API connects only as crewflow_owner. Value not shown."; fi
 done
-# First platform administrator at boot (2026-11-19): the API reads BOOTSTRAP_ADMIN_EMAIL and the optional
-# BOOTSTRAP_ADMIN_FIRST_NAME / _LAST_NAME / _ORG_SLUG / _ORG_NAME (allowed here). There is NO bootstrap password: the
-# administrator is created without one and activates through an emailed, expiring link. A password variable is refused on
-# the API start AND on the one-off CLI form (the bootstrap-admin command never reads it either).
+# First platform administrator (owner decision H66/H90 (a)): the first sign-up on an empty install becomes the platform
+# admin (/first-run). The former inputs BOOTSTRAP_ADMIN_EMAIL / _FIRST_NAME / _LAST_NAME / _ORG_SLUG / _ORG_NAME are
+# retired: not refused here (owner H43: a retired key warns, never refuses; the API logs the warning), and read by nothing
+# (the one-off bootstrap-admin command takes --email / --first-name / ... flags). A bootstrap PASSWORD variable is still
+# refused on the API start AND on the one-off CLI form (nothing reads it).
 for name in BOOTSTRAP_ADMIN_PASSWORD; do
   eval "value=\${$name:-}"
   if [ -n "$value" ]; then refuse "$name must never be set on the api service: the first platform administrator is created without a password and activates through an emailed, expiring link. Remove it. Value not shown."; fi

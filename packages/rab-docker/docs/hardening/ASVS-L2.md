@@ -124,7 +124,7 @@ Counts were computed from the chapter tables below; every one of the 259 L1/L2 I
 | V2.5.1 | Initial or recovery secret not sent in clear text | met | Staff temporary password hashed, never sent (`packages/rab-server/src/modules/staff/services/staff.service.ts:685`); activation is a one-time link | none |
 | V2.5.2 | No password hints or secret questions | met | None found in `packages/rab-server/src/engine/core-modules/auth` | none |
 | V2.5.3 | Recovery does not reveal the current password | met | Reset sets a new hash (`auth.service.ts:1087`) | none |
-| V2.5.4 | No shared or default accounts | met | `packages/rab-server/src/__tests__/integration/bootstrap-admin.integration.spec.ts` "a leftover BOOTSTRAP_ADMIN_PASSWORD is ignored (never applied, never fatal) ..." | none |
+| V2.5.4 | No shared or default accounts | met | No seeded account: the first platform admin is the first sign-up on an empty install (`/first-run`, closed once any user exists) and sets its own password; `BOOTSTRAP_ADMIN_PASSWORD` is refused (`never-in-runtime-env.ts`, `api-prestart.sh`) | none |
 | V2.5.5 | User notified when a factor changes | met | `mfa-security-notice.service.ts:10`; `auth.service.ts:151` | none |
 | V2.5.6 | Secure recovery mechanism | met | Hashed single-use token `password-reset-token.service.ts:28`; sessions revoked on reset `auth.service.ts:1122`; timing floor `auth.service.ts:981` | none |
 | V2.5.7 | Lost OTP recovery uses proofing like enrolment | met | `packages/rab-server/src/__tests__/integration/mfa-totp-wave4.integration.spec.ts` "ABUSE: admin reset is platform-admin only, needs a reason + the admin's fresh proof ..." | none |

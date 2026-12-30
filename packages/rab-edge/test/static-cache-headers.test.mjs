@@ -41,6 +41,7 @@ const NO_STORE_PREFIXES = [
   '/set-password', // first password
   '/activate-account', // first password from an activation link
   '/accept-invitation', // first password from an invitation
+  '/first-run', // the first account on an empty install (its password)
   '/confirm-email-change', // account settings: email change
   '/settings', // account, security (MFA), admin and every other settings page
   '/payroll', // payroll

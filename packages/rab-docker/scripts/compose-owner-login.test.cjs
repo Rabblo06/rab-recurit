@@ -609,22 +609,33 @@ test('command authority and a bootstrap password are refused in every env file a
   }
 });
 
-test('first platform admin at boot (2026-11-19): the five BOOTSTRAP_ADMIN_* inputs are allowed for rab-api only', () => {
-  assert.deepEqual([...gate.RAB_API_BOOTSTRAP_ADMIN_KEYS], [
+test('first platform admin (owner H66/H90 (a)): the five former BOOTSTRAP_ADMIN_* inputs are retired: tolerated with one warning in an env file (H43), refused on any compose service', () => {
+  assert.deepEqual([...gate.RETIRED_BOOTSTRAP_ADMIN_KEYS], [
     'BOOTSTRAP_ADMIN_EMAIL', 'BOOTSTRAP_ADMIN_FIRST_NAME', 'BOOTSTRAP_ADMIN_LAST_NAME', 'BOOTSTRAP_ADMIN_ORG_SLUG', 'BOOTSTRAP_ADMIN_ORG_NAME',
   ]);
-  for (const name of gate.RAB_API_BOOTSTRAP_ADMIN_KEYS) {
+  for (const name of gate.RETIRED_BOOTSTRAP_ADMIN_KEYS) {
     assert.equal(forbiddenReason(name), null, name);
-    // On rab-api: allowed. On any other service: refused.
-    assert.equal(gate.bootstrapAdminPlacementProblem(name, { service: 'rab-api' }), null);
-    for (const service of ['rab-worker', 'db-setup', 'db-harden', 'rab-redis']) {
-      assert.match(gate.bootstrapAdminPlacementProblem(name, { service }), /rab-api only/, `${name} on ${service}`);
+    // On every compose service, rab-api included: refused (nothing reads it; the first admin is the first sign-up).
+    for (const service of ['rab-api', 'rab-worker', 'db-setup', 'db-harden', 'rab-redis']) {
+      assert.match(gate.bootstrapAdminPlacementProblem(name, { service }), /retired: nothing reads it; the first platform admin is the first sign-up/, `${name} on ${service}`);
     }
-    // compose.env (the interpolation file) may carry it for rab-api's committed expression; database.env and runtime.env
-    // reach rab-worker as well, so they may not.
+    // In any operator env file: accepted (owner H43, a retired key warns and never refuses), with ONE warning naming it.
     assert.deepEqual(lintEnvText('compose', `${COMPOSE_OK}
 ${name}=admin@example.test`), []);
-    for (const kind of ['database', 'runtime']) assertRefused(lintEnvText(kind, `${name}=x`), new RegExp(`${name}: rab-api only`));
+    for (const kind of ['database', 'runtime']) {
+      assert.deepEqual(lintEnvText(kind, `${name}=x`).filter((msg) => msg.includes(name)), [], `${name} in ${kind}.env`);
+    }
+    assert.match(gate.retiredBootstrapAdminWarning(`${name}=admin@example.test`), new RegExp(`^${name}: retired: nothing reads it`));
+    assert.doesNotMatch(gate.retiredBootstrapAdminWarning(`${name}=admin@example.test`), /admin@example\.test/); // names only
+  }
+  assert.equal(gate.retiredBootstrapAdminWarning('APP_SECRET=x'), null);
+  assert.equal(
+    gate.retiredBootstrapAdminWarning('BOOTSTRAP_ADMIN_ORG_SLUG=a\nBOOTSTRAP_ADMIN_EMAIL=b'),
+    `BOOTSTRAP_ADMIN_EMAIL, BOOTSTRAP_ADMIN_ORG_SLUG: ${gate.RETIRED_BOOTSTRAP_ADMIN_REASON}. Remove when convenient (value not shown).`,
+  );
+  // BOOTSTRAP_ADMIN_PASSWORD (and any other BOOTSTRAP_ADMIN_* name) is still refused in every env file.
+  for (const kind of ['database', 'runtime', 'compose']) {
+    assertRefused(lintEnvText(kind, 'BOOTSTRAP_ADMIN_PASSWORD=x'), /BOOTSTRAP_ADMIN_PASSWORD: a bootstrap password/);
   }
   // Not one of the five: never placement-checked (forbiddenReason decides).
   assert.equal(gate.bootstrapAdminPlacementProblem('APP_SECRET', { service: 'rab-worker' }), null);
@@ -1415,16 +1426,18 @@ test('owner rule 2026-11-19: one sslmode rule for every database URL (PG_DATABAS
   assert.deepEqual(lintEnvText('compose', `CREWFLOW_BUNDLED_DB=0\nPG_ADMIN_URL=${requireAdmin}\nPG_DATABASE_APP_PASSWORD=${'a1'.repeat(20)}\nPG_DATABASE_HOST=db.internal.example\nPG_DATABASE_PORT=5432\nPG_DATABASE_NAME=crewflow`).filter((p) => /sslmode|PG_ADMIN_URL/.test(p)), []);
 });
 
-test('first platform admin at boot (#264 I1): deploy compose files pass BOOTSTRAP_ADMIN_* through on rab-api only, never a value', () => {
+test('first platform admin (#264 I1, retired by owner H66/H90 (a)): deploy compose files carry NO BOOTSTRAP_ADMIN_* key on any service', () => {
   const lint = gate.bootstrapAdminComposeTextProblems;
   const pass = (key) => `      ${key}: \${${key}:-}`;
   const doc = (apiLines, workerLines = []) =>
     ['services:', '  rab-api:', '    environment:', ...apiLines, '  rab-worker:', '    environment:', '      APP_SECRET: x', ...workerLines, 'volumes: {}'].join('\n');
-  assert.deepEqual(lint('t', doc(gate.RAB_API_BOOTSTRAP_ADMIN_KEYS.map(pass))), []);
-  assert.deepEqual(lint('t', doc([])), []); // absent is fine: a platform may set them as rab-api variables
-  assert.deepEqual(lint('t', doc(['      # BOOTSTRAP_ADMIN_PASSWORD: never'])), []); // comments are ignored
-  assertRefused(lint('t', doc([], [pass('BOOTSTRAP_ADMIN_EMAIL')])), /service rab-worker sets BOOTSTRAP_ADMIN_EMAIL \(rab-api only\)/);
-  assertRefused(lint('t', doc(['      BOOTSTRAP_ADMIN_EMAIL: admin@example.test'])), /must pass BOOTSTRAP_ADMIN_EMAIL through/);
+  assert.deepEqual(lint('t', doc([])), []);
+  assert.deepEqual(lint('t', doc(['      # BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-}'])), []); // comments are ignored
+  for (const key of gate.RETIRED_BOOTSTRAP_ADMIN_KEYS) {
+    assertRefused(lint('t', doc([pass(key)])), new RegExp(`service rab-api sets ${key} \\(retired: nothing reads it`));
+    assertRefused(lint('t', doc([], [pass(key)])), new RegExp(`service rab-worker sets ${key} \\(retired`));
+  }
+  assertRefused(lint('t', doc(['      BOOTSTRAP_ADMIN_EMAIL: admin@example.test'])), /sets BOOTSTRAP_ADMIN_EMAIL \(retired/);
   assertRefused(lint('t', doc([pass('BOOTSTRAP_ADMIN_PASSWORD')])), /sets BOOTSTRAP_ADMIN_PASSWORD \(a bootstrap password/);
   assertRefused(lint('t', doc(['      - BOOTSTRAP_ADMIN_ROLE=x'])), /sets BOOTSTRAP_ADMIN_ROLE \(an unknown bootstrap-admin input/);
   // The committed deploy files themselves.

@@ -97,7 +97,7 @@ describe('never-in-runtime-env (security review L-4): one list, two enforcers', 
     expect(prestartNames()).not.toContain('WORKSPACE_PROVISIONER_INTERVAL_SECONDS');
   });
 
-  it('first platform admin at boot (2026-11-19): BOOTSTRAP_ADMIN_PASSWORD is refused in every runtime process by both enforcers; the five inputs rab-api reads are not', () => {
+  it('first platform admin (2026-11-19; H66/H90 2026-12-27): BOOTSTRAP_ADMIN_PASSWORD is refused in every runtime process by both enforcers; the five retired inputs are not refused (H43: the API only warns)', () => {
     for (const processName of ['api', 'worker'] as const) {
       expect(forbiddenRuntimeEnvNames(processName)).toContain('BOOTSTRAP_ADMIN_PASSWORD');
       const refusal = runtimeEnvRefusal({ NODE_ENV: 'production', RAB_RUNTIME_ENV: 'production', BOOTSTRAP_ADMIN_PASSWORD: 'S3cret-PW-do-not-print' }, processName);

@@ -327,7 +327,7 @@ settings must be right in runtime.env or the Worker sends nothing (activation, i
 
 | File | Read by | Names |
 |---|---|---|
-| compose.env (interpolation) | db-setup, db-harden (admin URL); compose builds the `crewflow_owner` URL for rab-api / rab-worker from the others | `CREWFLOW_BUNDLED_DB` (=0), `PG_ADMIN_URL`, `PG_DATABASE_APP_PASSWORD`, `PG_DATABASE_HOST`, `PG_DATABASE_PORT`, `PG_DATABASE_NAME`, `CREWFLOW_PG_CA_FILE`, `CREWFLOW_IMAGE_TAG`, `CREWFLOW_REDIS_IMAGE`, `CREWFLOW_SECRETS_DIR`, `CREWFLOW_API_BIND`, `CREWFLOW_API_HOST_PORT`, the `CREWFLOW_*_MEM_LIMIT` / `_CPUS` / `CREWFLOW_REDIS_MAXMEMORY` limits; once only: `BOOTSTRAP_ADMIN_EMAIL` (rab-api); one deploy only: `CREWFLOW_ROTATE_APP_PASSWORD` |
+| compose.env (interpolation) | db-setup, db-harden (admin URL); compose builds the `crewflow_owner` URL for rab-api / rab-worker from the others | `CREWFLOW_BUNDLED_DB` (=0), `PG_ADMIN_URL`, `PG_DATABASE_APP_PASSWORD`, `PG_DATABASE_HOST`, `PG_DATABASE_PORT`, `PG_DATABASE_NAME`, `CREWFLOW_PG_CA_FILE`, `CREWFLOW_IMAGE_TAG`, `CREWFLOW_REDIS_IMAGE`, `CREWFLOW_SECRETS_DIR`, `CREWFLOW_API_BIND`, `CREWFLOW_API_HOST_PORT`, the `CREWFLOW_*_MEM_LIMIT` / `_CPUS` / `CREWFLOW_REDIS_MAXMEMORY` limits; one deploy only: `CREWFLOW_ROTATE_APP_PASSWORD` |
 | database.env | db-setup, db-harden, rab-api, rab-worker | `PG_SSL_CA_CERT_PATH`, `PG_EXPECTED_DATABASE_NAME`, optional `CREWFLOW_DEPLOYMENT_ENVIRONMENT`, `CREWFLOW_DEPLOYMENT_ID` |
 | runtime.env: secrets and URLs | rab-api, rab-worker | `APP_SECRET` (optional keyrings: `APP_ENCRYPTION_KEYRING`, `APP_ENCRYPTION_ACTIVE_KID`, `APP_JWT_SIGNING_KEYRING`, `APP_JWT_ACTIVE_KID`), `APP_URL`, `ACCOUNTS_URL`, `CORS_ORIGINS`, `TRUSTED_PROXY_CIDRS` |
 | runtime.env: database budget | rab-api, rab-worker | `PG_POOL_MAX_CONNECTIONS`, `PG_EXPECTED_API_POOL_MAX`, `PG_EXPECTED_API_INSTANCES`, `PG_EXPECTED_WORKER_INSTANCES`, `PG_EXPECTED_WORKER_POOL_MAX` |
@@ -588,13 +588,16 @@ deploy follows "Before every deploy after the first" (§4.10a) and adds its PITR
 
 ### 4.12 First platform admin, with MFA
 
-1. runtime.env already has `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true` (without it the API refuses to create the admin).
-2. Put `BOOTSTRAP_ADMIN_EMAIL=<your email>` in compose.env (rab-api only), `$C up -d`.
-3. Log line `First platform administrator created from BOOTSTRAP_ADMIN_EMAIL, pending activation.`; rab-worker sends the
-   activation email (valid 24 hours).
-4. Activate, set a password, **enrol your authenticator** (required at that sign-in), store the recovery codes offline.
-5. Remove `BOOTSTRAP_ADMIN_EMAIL` from compose.env, `$C up -d`. Later starts log "A platform administrator already
-   exists".
+1. **Sign up first, before sharing the address.** Straight after the first start, open the site yourself (keep it behind
+   your firewall or a private network until this is done, before you point a public domain at it) and create the first
+   account at `/first-run` (your name, your email, a strong password, your organisation's name). The first account on an
+   empty install becomes the platform admin; the page then closes for good.
+2. Sign in on the normal sign-in page.
+3. **Enrol your authenticator** (runtime.env has `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true`, so it is asked at that sign-in),
+   store the recovery codes offline.
+4. Check Admin panel → Admins shows only you. If anyone else is listed, stop: wipe the database and start again.
+5. Nothing to remove afterwards: there is no first-admin variable (`BOOTSTRAP_ADMIN_*` is retired; the API only warns if
+   one is set). Operator alternative to step 1: the one-off `bootstrap-admin --email <you>` command (OWNER-LOGIN-DEPLOYMENT.md §2 step 6).
 6. Decision 2, step 2 (your decision, §3.5; decided target: before any real data): when you decide, set
    `AUTH_MFA_ENFORCE_ORGANISATION_OWNER=true` and `AUTH_MFA_ENFORCE_INITIAL_MANAGER=true` in runtime.env, then `$C up -d`.
 
@@ -950,7 +953,7 @@ Tick every line; any "no" is a stop. Nothing here is done by an agent.
 - [ ] The trusted-proxy peer is `172.16.30.1` (§4.10 step 5).
 - [ ] An email arrives (§4.10 step 9).
 - [ ] First restore drill done, RTO and RPO recorded (§5.2).
-- [ ] First platform admin activated with MFA enrolled; `BOOTSTRAP_ADMIN_EMAIL` removed again.
+- [ ] First platform admin signed up at `/first-run` (before the address was shared) with MFA enrolled; Admins lists only you.
 - [ ] Decision 2 step 2 (your decision, §3.5): `AUTH_MFA_ENFORCE_ORGANISATION_OWNER=true` and
       `AUTH_MFA_ENFORCE_INITIAL_MANAGER=true` set before any real data, or your decision to defer them recorded.
 

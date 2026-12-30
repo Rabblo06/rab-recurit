@@ -1,4 +1,4 @@
-import { Command, CommandRunner } from 'nest-commander';
+import { Command, CommandRunner, Option } from 'nest-commander';
 import { DataSource } from 'typeorm';
 
 import { AuditService } from '../engine/core-modules/audit/audit.service';
@@ -6,10 +6,19 @@ import { AccountLifecycleService } from '../engine/core-modules/auth/services/ac
 import { TenantContextService } from '../engine/core-modules/tenant/tenant-context.service';
 import {
   PlatformAdminBootstrapEvent,
+  PlatformAdminBootstrapFlags,
   PlatformAdminBootstrapService,
-  readPlatformAdminBootstrapInput,
+  platformAdminBootstrapInputFromFlags,
 } from '../modules/identity/platform-admin-bootstrap/services/platform-admin-bootstrap.service';
 
+/**
+ * 2026-12-27 (owner decision H66/H90 (a), §117 Q2 option 1): the BOOTSTRAP_ADMIN_* environment keys and the API's boot-time
+ * bootstrap are retired. On an ordinary install the first platform admin is the first sign-up (the public first-run route,
+ * FirstRunService). This command stays as the operator's alternative and now reads FLAGS only:
+ *   bootstrap-admin --email <email> [--first-name <name>] [--last-name <name>] [--org-slug <slug>] [--org-name <name>]
+ * Same defaults, same function, same lock, same output lines; `--email` is required (no email → a usage error, nothing done).
+ * A leftover BOOTSTRAP_ADMIN_* variable is never read (the API warns about it once, RetiredBootstrapAdminEnvWarning).
+ */
 /**
  * 2026-11-19 (first platform admin at API boot): the bootstrap body moved, unchanged, into
  * `PlatformAdminBootstrapService` (modules/identity/platform-admin-bootstrap), so the API's boot-time bootstrap
@@ -84,7 +93,7 @@ import {
  */
 @Command({
   name: 'bootstrap-admin',
-  description: 'One-time, env-driven bootstrap of the first Platform Admin on a fresh deploy (idempotent, safe to run every boot)',
+  description: 'One-time bootstrap of the first Platform Admin from --email (idempotent; the first sign-up on an empty install is the usual way)',
 })
 export class BootstrapAdminCommand extends CommandRunner {
   private readonly bootstrap: PlatformAdminBootstrapService;
@@ -96,15 +105,36 @@ export class BootstrapAdminCommand extends CommandRunner {
     this.bootstrap = new PlatformAdminBootstrapService(dataSource, auditService, accountLifecycle, tenantContext);
   }
 
-  async run(): Promise<void> {
-    const input = readPlatformAdminBootstrapInput(process.env);
-    if (!input) return; // not configured — ordinary boot, nothing to do
+  @Option({ flags: '--email <email>', description: 'Email of the first Platform Admin (required)' })
+  parseEmail(value: string): string {
+    return value;
+  }
 
-    // Deprecated, deliberately ignored rather than treated as fatal — an operator who hasn't yet
-    // removed it from an old deploy config shouldn't have their boot fail over it, but it must
-    // never be read or applied (owner's rule).
-    if (process.env.BOOTSTRAP_ADMIN_PASSWORD) {
-      console.warn('BOOTSTRAP_ADMIN_PASSWORD is set but no longer used — Super Admin bootstrap is email-only now (an activation link is emailed instead). Remove this variable.');
+  @Option({ flags: '--first-name <name>', description: 'First name of a newly created admin (default "Admin")' })
+  parseFirstName(value: string): string {
+    return value;
+  }
+
+  @Option({ flags: '--last-name <name>', description: 'Last name of a newly created admin (default empty)' })
+  parseLastName(value: string): string {
+    return value;
+  }
+
+  @Option({ flags: '--org-slug <slug>', description: 'Organisation slug (found or created); needed only when several organisations exist' })
+  parseOrgSlug(value: string): string {
+    return value;
+  }
+
+  @Option({ flags: '--org-name <name>', description: 'Name of a newly created organisation' })
+  parseOrgName(value: string): string {
+    return value;
+  }
+
+  async run(_passedParams: string[] = [], flags: PlatformAdminBootstrapFlags = {}): Promise<void> {
+    const input = platformAdminBootstrapInputFromFlags(flags);
+    if (!input) {
+      // Fail loudly: with the environment keys retired, a run without --email is a usage error, never a silent no-op.
+      throw new Error('bootstrap-admin needs --email <email> (and optionally --first-name, --last-name, --org-slug, --org-name). Nothing was changed.');
     }
 
     const normalizedEmail = input.email;
@@ -114,7 +144,7 @@ export class BootstrapAdminCommand extends CommandRunner {
       else console.log(`Platform Admin bootstrap: granted operational CEO-shaped role to user ${event.userId} (org ${event.organisationId}).`);
     };
 
-    const result = await this.bootstrap.run(input, { trigger: 'command', selfHealExistingAdmin: true, onEvent });
+    const result = await this.bootstrap.run(input, { selfHealExistingAdmin: true, onEvent });
 
     switch (result.outcome) {
       case 'ALREADY_BOOTSTRAPPED':
@@ -136,7 +166,7 @@ export class BootstrapAdminCommand extends CommandRunner {
       case 'REFUSED_AMBIGUOUS_ORGANISATION':
         console.error(
           `Platform Admin bootstrap: several organisations exist and none has a user matching "${normalizedEmail}" — refusing to guess which one. ` +
-            `Set BOOTSTRAP_ADMIN_ORG_SLUG explicitly, or run "grant-platform-admin --email <existing-user-email> --org <slug>" manually instead.`,
+            `Pass --org-slug explicitly, or run "grant-platform-admin --email <existing-user-email> --org <slug>" manually instead.`,
         );
         return;
       case 'CREATED_INVITED':
