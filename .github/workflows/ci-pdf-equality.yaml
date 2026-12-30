@@ -19,9 +19,11 @@ on:
   push:
     branches: [main]
 
+# CI speed Step 2.5 (owner 2026-12-28; ci-server.yaml's pattern): a newer push to a PR cancels that PR's older run; a push to
+# main is grouped by its own commit and never cancelled, so every main commit is fully checked.
 concurrency:
-  group: ci-pdf-equality-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-pdf-equality-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -109,6 +111,8 @@ jobs:
   ci-pdf-equality-gate:
     name: ci-pdf-equality gate
     needs: [changed, pdf-equality]
+    # always(), deliberately NOT always() && !cancelled() (CI speed Step 2, lead 2026-12-28): a gate skipped in a cancelled
+    # run reports "skipped", which branch protection counts as passing. This gate runs and fails on the cancelled needs.
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
