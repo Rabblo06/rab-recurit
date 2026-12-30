@@ -40,6 +40,14 @@ export class MfaFactorService {
   }
 
   /**
+   * PR 4: the recovery-code bucket (5 per 15 min per user, 429 MFA_RECOVERY_RATE_LIMITED), on top of `admitAttempt`.
+   * Call once per presented input shaped like a recovery code (backup or issued), BEFORE checking it.
+   */
+  admitRecoveryAttempt(userId: string): Promise<void> {
+    return this.limiter.admitRecoveryCodeAttempt(userId);
+  }
+
+  /**
    * Checks a presented TOTP code (±1 step, replay-protected through DB5's atomic `mfa_accept_totp_step`: the same step,
    * or any older one, is refused) or — when `allowRecoveryCode` — a one-time recovery code (atomic single use). Returns
    * null for anything else, including an account with no enabled factor. Never logs the code or the secret.

@@ -425,7 +425,7 @@ test('DENIAL AI switch: committed only as exactly ${AI_ENABLED:-false}; operator
 });
 
 test('BC-07: CREWFLOW_AUDIT_SINK is required in runtime.env, with a production-accepted value only', () => {
-  const ok = 'CREWFLOW_AUDIT_SINK=stdout\nAUTH_MFA_ENFORCE_PLATFORM_ADMIN=true'; // decision 2: the platform-admin MFA line is required too
+  const ok = 'CREWFLOW_AUDIT_SINK=stdout';
   assert.deepEqual(lintEnvText('runtime', ok), []);
   // missing
   assertRefused(lintEnvText('runtime', 'APP_URL=https://crewflow.example'), /CREWFLOW_AUDIT_SINK: missing \(BC-07/);
@@ -530,7 +530,6 @@ WORKER_SHIFT_MONITOR_INTERVAL_SECONDS=${value}`), /WORKER_SHIFT_MONITOR_INTERVAL
   }
   // The code defaults themselves are accepted (they change nothing).
   assert.deepEqual(lintEnvText('runtime', `CREWFLOW_AUDIT_SINK=stdout
-AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true
 WORKER_SHIFT_SCAN_MODE=separate
 WORKER_SHIFT_MONITOR_INTERVAL_SECONDS=300`), []);
 });
@@ -609,22 +608,33 @@ test('command authority and a bootstrap password are refused in every env file a
   }
 });
 
-test('first platform admin at boot (2026-11-19): the five BOOTSTRAP_ADMIN_* inputs are allowed for rab-api only', () => {
-  assert.deepEqual([...gate.RAB_API_BOOTSTRAP_ADMIN_KEYS], [
+test('first platform admin (owner H66/H90 (a)): the five former BOOTSTRAP_ADMIN_* inputs are retired: tolerated with one warning in an env file (H43), refused on any compose service', () => {
+  assert.deepEqual([...gate.RETIRED_BOOTSTRAP_ADMIN_KEYS], [
     'BOOTSTRAP_ADMIN_EMAIL', 'BOOTSTRAP_ADMIN_FIRST_NAME', 'BOOTSTRAP_ADMIN_LAST_NAME', 'BOOTSTRAP_ADMIN_ORG_SLUG', 'BOOTSTRAP_ADMIN_ORG_NAME',
   ]);
-  for (const name of gate.RAB_API_BOOTSTRAP_ADMIN_KEYS) {
+  for (const name of gate.RETIRED_BOOTSTRAP_ADMIN_KEYS) {
     assert.equal(forbiddenReason(name), null, name);
-    // On rab-api: allowed. On any other service: refused.
-    assert.equal(gate.bootstrapAdminPlacementProblem(name, { service: 'rab-api' }), null);
-    for (const service of ['rab-worker', 'db-setup', 'db-harden', 'rab-redis']) {
-      assert.match(gate.bootstrapAdminPlacementProblem(name, { service }), /rab-api only/, `${name} on ${service}`);
+    // On every compose service, rab-api included: refused (nothing reads it; the first admin is the first sign-up).
+    for (const service of ['rab-api', 'rab-worker', 'db-setup', 'db-harden', 'rab-redis']) {
+      assert.match(gate.bootstrapAdminPlacementProblem(name, { service }), /retired: nothing reads it; the first platform admin is the first sign-up/, `${name} on ${service}`);
     }
-    // compose.env (the interpolation file) may carry it for rab-api's committed expression; database.env and runtime.env
-    // reach rab-worker as well, so they may not.
+    // In any operator env file: accepted (owner H43, a retired key warns and never refuses), with ONE warning naming it.
     assert.deepEqual(lintEnvText('compose', `${COMPOSE_OK}
 ${name}=admin@example.test`), []);
-    for (const kind of ['database', 'runtime']) assertRefused(lintEnvText(kind, `${name}=x`), new RegExp(`${name}: rab-api only`));
+    for (const kind of ['database', 'runtime']) {
+      assert.deepEqual(lintEnvText(kind, `${name}=x`).filter((msg) => msg.includes(name)), [], `${name} in ${kind}.env`);
+    }
+    assert.match(gate.retiredBootstrapAdminWarning(`${name}=admin@example.test`), new RegExp(`^${name}: retired: nothing reads it`));
+    assert.doesNotMatch(gate.retiredBootstrapAdminWarning(`${name}=admin@example.test`), /admin@example\.test/); // names only
+  }
+  assert.equal(gate.retiredBootstrapAdminWarning('APP_SECRET=x'), null);
+  assert.equal(
+    gate.retiredBootstrapAdminWarning('BOOTSTRAP_ADMIN_ORG_SLUG=a\nBOOTSTRAP_ADMIN_EMAIL=b'),
+    `BOOTSTRAP_ADMIN_EMAIL, BOOTSTRAP_ADMIN_ORG_SLUG: ${gate.RETIRED_BOOTSTRAP_ADMIN_REASON}. Remove when convenient (value not shown).`,
+  );
+  // BOOTSTRAP_ADMIN_PASSWORD (and any other BOOTSTRAP_ADMIN_* name) is still refused in every env file.
+  for (const kind of ['database', 'runtime', 'compose']) {
+    assertRefused(lintEnvText(kind, 'BOOTSTRAP_ADMIN_PASSWORD=x'), /BOOTSTRAP_ADMIN_PASSWORD: a bootstrap password/);
   }
   // Not one of the five: never placement-checked (forbiddenReason decides).
   assert.equal(gate.bootstrapAdminPlacementProblem('APP_SECRET', { service: 'rab-worker' }), null);
@@ -891,7 +901,7 @@ test('J2: the push and realtime sweep intervals are never accepted from an env f
     }
   }
   // The switches themselves stay runtime.env values (off by default; turning one on is the owner's decision).
-  assert.deepEqual(lintEnvText('runtime', 'CREWFLOW_AUDIT_SINK=stdout\nAUTH_MFA_ENFORCE_PLATFORM_ADMIN=true\nPUSH_ENABLED=false\nREALTIME_ENABLED=false'), []);
+  assert.deepEqual(lintEnvText('runtime', 'CREWFLOW_AUDIT_SINK=stdout\nPUSH_ENABLED=false\nREALTIME_ENABLED=false'), []);
 });
 
 // Review of #97, finding J2-1: switch values are read the way Docker Compose reads them, and anything but true/false fails closed.
@@ -916,7 +926,7 @@ test('J2-1: lintEnvText refuses a switch that is not exactly true or false once 
     assertRefused(lintEnvText('runtime', `CREWFLOW_AUDIT_SINK=stdout\n${line}`), /(PUSH|REALTIME)_ENABLED: must be exactly true or false/);
   }
   for (const line of ['PUSH_ENABLED=false # off for now', 'PUSH_ENABLED="false"', "REALTIME_ENABLED='false'", 'export PUSH_ENABLED=false']) {
-    assert.deepEqual(lintEnvText('runtime', `CREWFLOW_AUDIT_SINK=stdout\nAUTH_MFA_ENFORCE_PLATFORM_ADMIN=true\n${line}`), [], line);
+    assert.deepEqual(lintEnvText('runtime', `CREWFLOW_AUDIT_SINK=stdout\n${line}`), [], line);
   }
   // parseEnvText now gives every rule the value Compose gives the app.
   const [entry] = gate.parseEnvText('PUSH_ENABLED=true # on');
@@ -955,7 +965,7 @@ test('X3.1: strictSwitchProblems checks what each service receives (names only, 
   // PUSH_ENABLED / REALTIME_ENABLED are featureSweepProblems' job (one message, not two).
   assert.deepEqual(gate.strictSwitchProblems('rab-api', { PUSH_ENABLED: 'yes' }), []);
   // An already-strict switch from before X3.1 is checked too (the list is read from environment-variables.ts).
-  assertRefused(gate.strictSwitchProblems('rab-api', { AUTH_MFA_ENFORCE_PLATFORM_ADMIN: 'True' }), /rab-api: AUTH_MFA_ENFORCE_PLATFORM_ADMIN must be exactly true or false/);
+  assertRefused(gate.strictSwitchProblems('rab-api', { AUTH_MFA_ENROLMENT_ENABLED: 'True' }), /rab-api: AUTH_MFA_ENROLMENT_ENABLED must be exactly true or false/);
 });
 
 // Review of #169: the switch list is read from environment-variables.ts, never retyped.
@@ -967,8 +977,7 @@ test('X3.1: STRICT_SWITCHES equals an independent scan of environment-variables.
   const independent = [...source.matchAll(re)].map((m) => m[1]).sort();
   assert.deepEqual([...gate.STRICT_SWITCHES], independent);
   // The switches that were strict before X3.1 are linted now as well.
-  for (const key of ['APP_JWT_LEGACY_VERIFY_ENABLED', 'AUTH_MFA_ENROLMENT_ENABLED', 'AUTH_MFA_ENFORCE_PLATFORM_ADMIN', 'AUTH_MFA_ENFORCE_ORGANISATION_OWNER',
-    'AUTH_MFA_ENFORCE_INITIAL_MANAGER', 'AUTH_MFA_ENFORCE_OTHER_WEB_USERS', 'WORKSPACE_HOST_ROUTING_ENABLED', 'S3_FORCE_PATH_STYLE']) {
+  for (const key of ['APP_JWT_LEGACY_VERIFY_ENABLED', 'AUTH_MFA_ENROLMENT_ENABLED', 'WORKSPACE_HOST_ROUTING_ENABLED', 'S3_FORCE_PATH_STYLE']) {
     assert.ok(gate.STRICT_SWITCHES.includes(key), key);
   }
   // AI_AGENTS_ENABLED stays loose on purpose (any value but true is off, never a boot refusal): never linted.
@@ -1415,16 +1424,18 @@ test('owner rule 2026-11-19: one sslmode rule for every database URL (PG_DATABAS
   assert.deepEqual(lintEnvText('compose', `CREWFLOW_BUNDLED_DB=0\nPG_ADMIN_URL=${requireAdmin}\nPG_DATABASE_APP_PASSWORD=${'a1'.repeat(20)}\nPG_DATABASE_HOST=db.internal.example\nPG_DATABASE_PORT=5432\nPG_DATABASE_NAME=crewflow`).filter((p) => /sslmode|PG_ADMIN_URL/.test(p)), []);
 });
 
-test('first platform admin at boot (#264 I1): deploy compose files pass BOOTSTRAP_ADMIN_* through on rab-api only, never a value', () => {
+test('first platform admin (#264 I1, retired by owner H66/H90 (a)): deploy compose files carry NO BOOTSTRAP_ADMIN_* key on any service', () => {
   const lint = gate.bootstrapAdminComposeTextProblems;
   const pass = (key) => `      ${key}: \${${key}:-}`;
   const doc = (apiLines, workerLines = []) =>
     ['services:', '  rab-api:', '    environment:', ...apiLines, '  rab-worker:', '    environment:', '      APP_SECRET: x', ...workerLines, 'volumes: {}'].join('\n');
-  assert.deepEqual(lint('t', doc(gate.RAB_API_BOOTSTRAP_ADMIN_KEYS.map(pass))), []);
-  assert.deepEqual(lint('t', doc([])), []); // absent is fine: a platform may set them as rab-api variables
-  assert.deepEqual(lint('t', doc(['      # BOOTSTRAP_ADMIN_PASSWORD: never'])), []); // comments are ignored
-  assertRefused(lint('t', doc([], [pass('BOOTSTRAP_ADMIN_EMAIL')])), /service rab-worker sets BOOTSTRAP_ADMIN_EMAIL \(rab-api only\)/);
-  assertRefused(lint('t', doc(['      BOOTSTRAP_ADMIN_EMAIL: admin@example.test'])), /must pass BOOTSTRAP_ADMIN_EMAIL through/);
+  assert.deepEqual(lint('t', doc([])), []);
+  assert.deepEqual(lint('t', doc(['      # BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-}'])), []); // comments are ignored
+  for (const key of gate.RETIRED_BOOTSTRAP_ADMIN_KEYS) {
+    assertRefused(lint('t', doc([pass(key)])), new RegExp(`service rab-api sets ${key} \\(retired: nothing reads it`));
+    assertRefused(lint('t', doc([], [pass(key)])), new RegExp(`service rab-worker sets ${key} \\(retired`));
+  }
+  assertRefused(lint('t', doc(['      BOOTSTRAP_ADMIN_EMAIL: admin@example.test'])), /sets BOOTSTRAP_ADMIN_EMAIL \(retired/);
   assertRefused(lint('t', doc([pass('BOOTSTRAP_ADMIN_PASSWORD')])), /sets BOOTSTRAP_ADMIN_PASSWORD \(a bootstrap password/);
   assertRefused(lint('t', doc(['      - BOOTSTRAP_ADMIN_ROLE=x'])), /sets BOOTSTRAP_ADMIN_ROLE \(an unknown bootstrap-admin input/);
   // The committed deploy files themselves.
@@ -1460,94 +1471,23 @@ test('owner decision 2026-11-20: CREWFLOW_ROTATE_APP_PASSWORD is a db-setup-only
   }
 });
 
-// Owner decision 2 (2026-11-21, MFA rollout step 1): platform administrators must use MFA now, so the production templates
-// turn AUTH_MFA_ENFORCE_PLATFORM_ADMIN on. Steps 2-3 (organisation owners, the Initial Manager, other web users) are the
-// owner's scheduled server changes, NOT template defaults: this pins all of them so a later edit is a deliberate one.
-test('decision 2: production enforces MFA for platform admins only; the other enforcement defaults stay off', () => {
-  const prod = fs.readFileSync(path.join(__dirname, '..', 'docker-compose.production.yml'), 'utf8');
-  const expected = {
-    AUTH_MFA_ENFORCE_PLATFORM_ADMIN: 'true',
-    AUTH_MFA_ENFORCE_ORGANISATION_OWNER: 'false',
-    AUTH_MFA_ENFORCE_INITIAL_MANAGER: 'false',
-    AUTH_MFA_ENFORCE_OTHER_WEB_USERS: 'false',
-    AUTH_MFA_MOBILE_POLICY: 'exempt',
-  };
-  for (const [key, value] of Object.entries(expected)) {
-    const lines = prod.match(new RegExp(`^\\s*${key}: \\$\\{${key}:-([^}]*)\\}$`, 'gm')) ?? [];
-    assert.equal(lines.length, 1, `${key}: exactly one line in docker-compose.production.yml`);
-    assert.equal(/:-([^}]*)\}$/.exec(lines[0].trim())[1], value, `${key}: production default`);
+// Owner rules R.1 (2026-12-26) retired owner decision 2: two-factor is optional for everyone, platform admins included, and
+// the server no longer reads AUTH_MFA_ENFORCE_*, AUTH_MFA_PLATFORM_ADMIN_OVERRIDE_UNSAFE or AUTH_MFA_MOBILE_POLICY (PR 7).
+// The gate's decision-2 rule is gone with it (PR 7b, owner H102). This pins the committed state: no deploy file passes a
+// retired name, the runtime template sets none, and a runtime.env without them is not refused.
+const RETIRED_MFA_SETTINGS = ['AUTH_MFA_ENFORCE_PLATFORM_ADMIN', 'AUTH_MFA_ENFORCE_ORGANISATION_OWNER', 'AUTH_MFA_ENFORCE_INITIAL_MANAGER',
+  'AUTH_MFA_ENFORCE_OTHER_WEB_USERS', 'AUTH_MFA_PLATFORM_ADMIN_OVERRIDE_UNSAFE', 'AUTH_MFA_MOBILE_POLICY'];
+test('R.1: no deploy file passes a retired second-factor setting, and runtime.env needs none', () => {
+  for (const rel of ['docker-compose.production.yml', 'docker-compose.external-db.yml', 'docker-compose.image.yml']) {
+    const text = fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
+    for (const key of RETIRED_MFA_SETTINGS) assert.ok(!new RegExp(`^\\s*-?\\s*["']?${key}\\b`, 'm').test(text), `${rel}: ${key}`);
   }
-  // The image deployment reads runtime.env: its template sets the platform-admin switch, and only that one.
-  const runtime = fs.readFileSync(gate.TEMPLATES.runtime, 'utf8');
-  const assigned = [...runtime.matchAll(/^(AUTH_MFA_[A-Z_]+)=(.*)$/gm)].map((m) => `${m[1]}=${m[2]}`);
-  assert.deepEqual(assigned, ['AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true']);
-  assert.deepEqual(lintEnvText('runtime', runtime).filter((msg) => /AUTH_MFA/.test(msg)), []);
-});
-
-test('decision 2 gate: the compose text can never commit AUTH_MFA_ENFORCE_PLATFORM_ADMIN off; the production file must carry the on default', () => {
-  const key = gate.PLATFORM_ADMIN_MFA_KEY;
-  assert.equal(gate.PLATFORM_ADMIN_MFA_EXPR, '${AUTH_MFA_ENFORCE_PLATFORM_ADMIN:-true}');
-  const refusedMsg = /AUTH_MFA_ENFORCE_PLATFORM_ADMIN must be committed as exactly AUTH_MFA_ENFORCE_PLATFORM_ADMIN: \$\{AUTH_MFA_ENFORCE_PLATFORM_ADMIN:-true\}/;
-  for (const value of ['false', '"false"', "'false'", '${AUTH_MFA_ENFORCE_PLATFORM_ADMIN:-false}', '${AUTH_MFA_ENFORCE_PLATFORM_ADMIN:-}', '${AUTH_MFA_ENFORCE_PLATFORM_ADMIN}',
-    '${AUTH_MFA_ENFORCE_PLATFORM_ADMIN:?set it}', '${AUTH_MFA_ENFORCE_PLATFORM_ADMIN-true}', '', 'True', '1']) {
-    const text = `x-env: &env\n  ${key}: ${value}\n`;
-    assertRefused(gate.platformAdminMfaProblems('docker-compose.production.yml', text), refusedMsg);
-    assertRefused(lintComposeText('docker-compose.image.yml', text), refusedMsg);
+  for (const kind of Object.keys(gate.TEMPLATES)) {
+    const text = fs.readFileSync(gate.TEMPLATES[kind], 'utf8');
+    for (const key of RETIRED_MFA_SETTINGS) assert.ok(!new RegExp(`^${key}=`, 'm').test(text), `${kind} template: ${key}`);
   }
-  // The list form and a quoted key are refused even with an on value.
-  assertRefused(gate.platformAdminMfaProblems('x.yml', `    environment:\n      - ${key}=true\n`), refusedMsg);
-  assertRefused(gate.platformAdminMfaProblems('x.yml', `  "${key}": true\n`), refusedMsg);
-  // Accepted: the committed default-on expression, or a literal true; a commented line is ignored.
-  for (const value of ['${AUTH_MFA_ENFORCE_PLATFORM_ADMIN:-true}', 'true', '"true"', "'true'"]) {
-    assert.deepEqual(gate.platformAdminMfaProblems('x.yml', `  ${key}: ${value}\n`), [], value);
-  }
-  assert.deepEqual(gate.platformAdminMfaProblems('x.yml', `  # ${key}: false\n`), []);
-  // The production file must carry the exact expression (a literal true alone does not count).
-  assertRefused(gate.platformAdminMfaProblems('docker-compose.production.yml', 'services: {}\n', { required: true }), /AUTH_MFA_ENFORCE_PLATFORM_ADMIN is missing/);
-  assertRefused(gate.platformAdminMfaProblems('docker-compose.production.yml', `  ${key}: true\n`, { required: true }), /AUTH_MFA_ENFORCE_PLATFORM_ADMIN is missing/);
-  const prod = fs.readFileSync(gate.PRODUCTION_FILE, 'utf8');
-  assert.deepEqual(gate.platformAdminMfaProblems('docker-compose.production.yml', prod, { required: true }), []);
-  // The committed production file turned off is caught by the static checks.
-  const turnedOff = prod.replace('${AUTH_MFA_ENFORCE_PLATFORM_ADMIN:-true}', '${AUTH_MFA_ENFORCE_PLATFORM_ADMIN:-false}');
-  assert.notEqual(turnedOff, prod);
-  assertRefused(gate.platformAdminMfaProblems('docker-compose.production.yml', turnedOff, { required: true }), refusedMsg);
-});
-
-test('decision 2 gate: an env file may only set AUTH_MFA_ENFORCE_PLATFORM_ADMIN to exactly true (names only, never the value)', () => {
-  for (const kind of ['runtime', 'database']) {
-    for (const value of ['false', '"false"', '', 'no']) {
-      const problems = lintEnvText(kind, `CREWFLOW_AUDIT_SINK=stdout\nAUTH_MFA_ENFORCE_PLATFORM_ADMIN=${value}`);
-      assertRefused(problems, /AUTH_MFA_ENFORCE_PLATFORM_ADMIN: must be exactly true \(owner decision 2/);
-      for (const msg of problems) assert.ok(!/=false|"false"|\bno\b/.test(msg), msg);
-    }
-    // (database.env refuses the key whatever its value: it is not a database setting; only the decision-2 rule is under test.)
-    assert.deepEqual(lintEnvText(kind, 'CREWFLOW_AUDIT_SINK=stdout\nAUTH_MFA_ENFORCE_PLATFORM_ADMIN=true').filter((m) => /must be exactly true \(owner decision 2/.test(m)), []);
-  }
-  assert.deepEqual(lintEnvText('runtime', 'CREWFLOW_AUDIT_SINK=stdout\nAUTH_MFA_ENFORCE_PLATFORM_ADMIN=true').filter((m) => /AUTH_MFA_ENFORCE_PLATFORM_ADMIN/.test(m)), []);
-  // The other enforcement switches stay the owner's staged rollout: false is accepted there.
-  for (const key of ['AUTH_MFA_ENFORCE_ORGANISATION_OWNER', 'AUTH_MFA_ENFORCE_INITIAL_MANAGER', 'AUTH_MFA_ENFORCE_OTHER_WEB_USERS']) {
-    assert.deepEqual(lintEnvText('runtime', `CREWFLOW_AUDIT_SINK=stdout\n${key}=false`).filter((m) => m.includes(key)), [], key);
-  }
-});
-
-test('decision 2 gate (review of #327, fail closed): runtime.env must set platform-admin MFA, or carry the audited override with a reason', () => {
-  const REASON = 'INC-42: only platform admin lost the authenticator';
-  // Missing: refused (the image deployment has no compose default; the app would otherwise boot on the code default).
-  assertRefused(lintEnvText('runtime', 'CREWFLOW_AUDIT_SINK=stdout'), /AUTH_MFA_ENFORCE_PLATFORM_ADMIN: missing \(set AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true; owner decision 2/);
-  // The committed template sets it: no problem.
+  assert.deepEqual(lintEnvText('runtime', 'CREWFLOW_AUDIT_SINK=stdout').filter((m) => /AUTH_MFA/.test(m)), []);
   assert.deepEqual(lintEnvText('runtime', fs.readFileSync(gate.TEMPLATES.runtime, 'utf8'), { template: true }).filter((m) => /AUTH_MFA/.test(m)), []);
-  // Off (or missing) WITH the override and a reason: accepted, the break-glass path.
-  assert.deepEqual(lintEnvText('runtime', `CREWFLOW_AUDIT_SINK=stdout\nAUTH_MFA_ENFORCE_PLATFORM_ADMIN=false\n${gate.PLATFORM_ADMIN_MFA_OVERRIDE_KEY}=${REASON}`).filter((m) => /AUTH_MFA/.test(m)), []);
-  assert.deepEqual(lintEnvText('runtime', `CREWFLOW_AUDIT_SINK=stdout\n${gate.PLATFORM_ADMIN_MFA_OVERRIDE_KEY}=${REASON}`).filter((m) => /AUTH_MFA/.test(m)), []);
-  // The override with no reason, or one shorter than the minimum: refused, and the switch off is refused too.
-  for (const reason of ['', 'because', 'x'.repeat(gate.PLATFORM_ADMIN_MFA_OVERRIDE_MIN_REASON - 1)]) {
-    const problems = lintEnvText('runtime', `CREWFLOW_AUDIT_SINK=stdout\nAUTH_MFA_ENFORCE_PLATFORM_ADMIN=false\n${gate.PLATFORM_ADMIN_MFA_OVERRIDE_KEY}=${reason}`);
-    assertRefused(problems, /AUTH_MFA_PLATFORM_ADMIN_OVERRIDE_UNSAFE: must be a reason of at least 20 characters/);
-    assertRefused(problems, /AUTH_MFA_ENFORCE_PLATFORM_ADMIN: must be exactly true/);
-    for (const msg of problems) assert.ok(!msg.includes('because'), msg); // never the reason
-  }
-  // The override is a runtime.env setting only.
-  assertRefused(lintEnvText('database', `${gate.PLATFORM_ADMIN_MFA_OVERRIDE_KEY}=${REASON}`), /AUTH_MFA_PLATFORM_ADMIN_OVERRIDE_UNSAFE: belongs in runtime\.env only/);
-  // A valid reason never appears in any message.
-  for (const msg of lintEnvText('runtime', `CREWFLOW_AUDIT_SINK=stdout\nAUTH_MFA_ENFORCE_PLATFORM_ADMIN=nope\n${gate.PLATFORM_ADMIN_MFA_OVERRIDE_KEY}=${REASON}`)) assert.ok(!msg.includes('INC-42'), msg);
+  // The enrolment switch stays a strict switch (X3.1).
+  assertRefused(lintEnvText('runtime', 'CREWFLOW_AUDIT_SINK=stdout\nAUTH_MFA_ENROLMENT_ENABLED=yes'), /AUTH_MFA_ENROLMENT_ENABLED: must be exactly true or false/);
 });

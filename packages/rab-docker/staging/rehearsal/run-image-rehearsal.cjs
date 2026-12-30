@@ -434,7 +434,7 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
         ...Object.keys(all).flatMap((k) => ['-e', k]), '--entrypoint', 'node', process.env.S_SEED_IMAGE, 'packages/rab-server/dist/command/main.js', ...args], { timeout: 300_000, env: all });
     };
     const admin = 'platform-admin@staging-rehearsal.invalid';
-    const boot = cli('bootstrap', `postgres://crewflow:${SECRETS.S_CREWFLOW_PASSWORD}@pg:5432/rab`, { BOOTSTRAP_ADMIN_EMAIL: admin, BOOTSTRAP_ADMIN_ORG_SLUG: 's-platform' }, ['bootstrap-admin']);
+    const boot = cli('bootstrap', `postgres://crewflow:${SECRETS.S_CREWFLOW_PASSWORD}@pg:5432/rab`, {}, ['bootstrap-admin', '--email', admin, '--org-slug', 's-platform']);
     assert(boot.code === 0 && /Platform Admin bootstrapped/.test(boot.out), 'bootstrap-admin failed');
     const seed = cli('seed', `postgres://crewflow_app:${SECRETS.S_APP_PASSWORD}@pg:5432/rab`, { SEED_QA_PASSWORD: SECRETS.S_FIXTURE_PASSWORD }, ['seed-qa', '--admin-email', admin]);
     assert(/Seeded QA fixture/.test(seed.out), 'seed-qa fixture failed');
