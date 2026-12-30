@@ -1375,6 +1375,9 @@ export class EnvironmentVariables {
    * invitation limits). Every bucket refills continuously over its window, so a limit SLOWS attempts
    * down; it never hard-locks an account. Redis unavailable ⇒ sign-in fails closed with 503.
    *
+   * Defaults are Twenty's (owner decision 2026-12-26, ADMIN-SIGNIN-LIKE-TWENTY.md row 6): email + IP 10, IP 50,
+   * email 100, each per 15 minutes. The 30-per-day email + IP tier (AUTH_LOGIN_EMAIL_IP_DAILY_LIMIT) was removed.
+   *
    * Per (normalised email, client IP) — the attacker's own address is slowed, the real user elsewhere
    * is not: a burst of AUTH_LOGIN_EMAIL_IP_BURST attempts, then one more per (window / burst).
    */
@@ -1382,7 +1385,9 @@ export class EnvironmentVariables {
   @Type(() => Number)
   @IsInt()
   @Min(1)
-  AUTH_LOGIN_EMAIL_IP_BURST: number = 5;
+  // #503 review I6b: never looser than Twenty's value, in any environment.
+  @Max(10)
+  AUTH_LOGIN_EMAIL_IP_BURST: number = 10;
 
   @IsOptional()
   @Type(() => Number)
@@ -1390,12 +1395,24 @@ export class EnvironmentVariables {
   @Min(1)
   AUTH_LOGIN_EMAIL_IP_WINDOW_SECONDS: number = 900;
 
-  /** Second, slower per-(email, IP) tier: at most this many attempts per 24 hours (progressive slow-down after the burst tier). */
+  /**
+   * Per client IP across ALL emails (one address spraying many accounts): a burst of AUTH_LOGIN_IP_BURST, refilling over
+   * AUTH_LOGIN_IP_WINDOW_SECONDS. IPv6 counts by /64. A successful sign-in refunds its token, so an office NAT with many
+   * people signing in successfully is not slowed by them.
+   */
   @IsOptional()
   @Type(() => Number)
   @IsInt()
   @Min(1)
-  AUTH_LOGIN_EMAIL_IP_DAILY_LIMIT: number = 30;
+  // #503 review I6b: never looser than Twenty's value, in any environment.
+  @Max(50)
+  AUTH_LOGIN_IP_BURST: number = 50;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  AUTH_LOGIN_IP_WINDOW_SECONDS: number = 900;
 
   /**
    * Account-wide ceiling across ALL client IPs (distributed guessing). Applies only to addresses that
@@ -1407,7 +1424,9 @@ export class EnvironmentVariables {
   @Type(() => Number)
   @IsInt()
   @Min(1)
-  AUTH_LOGIN_ACCOUNT_BURST: number = 50;
+  // #503 review I6b: never looser than Twenty's value, in any environment.
+  @Max(100)
+  AUTH_LOGIN_ACCOUNT_BURST: number = 100;
 
   @IsOptional()
   @Type(() => Number)
@@ -1420,7 +1439,8 @@ export class EnvironmentVariables {
   @Type(() => Number)
   @IsInt()
   @Min(1)
-  @Max(90)
+  // #503 re-review I3(2): never longer than the default; a longer exemption is looser.
+  @Max(30)
   AUTH_LOGIN_KNOWN_IP_TTL_DAYS: number = 30;
 
   // ── Wave 4 lane MFA: TOTP second factor, step-up, cross-host login handoff ──────────────────────────────────────────
@@ -1573,6 +1593,9 @@ export class EnvironmentVariables {
    * Cross-host login handoff (wave 3 joint step): a web sign-in completed on a host that is not the user's own
    * canonical workspace host issues NO session there; instead a single-use, short-lived handoff bound to that workspace
    * host is returned and exchanged on the workspace host for a host-only session. Requires WORKSPACE_HOST_ROUTING_ENABLED.
+   * Its lifetime (AUTH_LOGIN_HANDOFF_TTL_SECONDS below): 15 minutes by default, one use, like Twenty's login token
+   * (`LOGIN_TOKEN_EXPIRES_IN = '15m'`, twenty-config/config-variables.ts:440; one use: login-token.service.ts:92-110). Owner
+   * decision H65; the database ceiling is 900 s (LoginHandoffFifteenMinutes1786724590000).
    */
   @IsOptional()
   @Type(() => String)
@@ -1584,8 +1607,8 @@ export class EnvironmentVariables {
   @Type(() => Number)
   @IsInt()
   @Min(10)
-  @Max(60)
-  AUTH_LOGIN_HANDOFF_TTL_SECONDS: number = 30;
+  @Max(900)
+  AUTH_LOGIN_HANDOFF_TTL_SECONDS: number = 900;
 
   @IsOptional()
   @Type(() => String)
