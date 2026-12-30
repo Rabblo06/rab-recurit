@@ -42,8 +42,10 @@
  *
  * LIMITS (stated): SQL assembled across functions from variables, a second table in a comma-separated FROM list, a table
  * name read from data and lower-case SQL keywords are not seen; counts are per file and rule, so moving a site inside a file
- * is not a change. The runtime layer covers what this cannot: the search_path trap (CREWFLOW_TEST_SEARCH_PATH_TRAP=true,
- * NODE_ENV=test) makes every binder bind search_path '' so any unqualified table fails with 42P01 in the integration suites.
+ * is not a change. The runtime layer covers what this cannot: since recruit §8 no binder sets a schema as search_path, and the
+ * runtime pools open their sessions pinned to pg_catalog,pg_temp (option P in every environment; under option N only with the
+ * test-only trap CREWFLOW_TEST_SEARCH_PATH_TRAP=true, NODE_ENV=test), so any unqualified table fails with 42P01 in the
+ * integration suites (database/postgres/runtime-search-path.ts).
  */
 'use strict';
 const fs = require('node:fs');
