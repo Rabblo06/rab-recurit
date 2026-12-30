@@ -3982,6 +3982,7 @@ __metadata:
     "@rab/ui": "workspace:*"
     "@tabler/icons-react": "npm:^3.44.0"
     "@tanstack/react-query": "npm:^5.101.0"
+    "@tanstack/react-query-persist-client": "npm:5.101.4"
     "@tanstack/react-virtual": "npm:^3.15.4"
     "@testing-library/dom": "npm:^10.4.0"
     "@testing-library/jest-dom": "npm:^6.6.3"
@@ -5101,6 +5102,27 @@ __metadata:
   version: 5.101.4
   resolution: "@tanstack/query-core@npm:5.101.4"
   checksum: 10c0/a407960303431e6498c6518cf6f8cc7283d3e4a95dbdc5e9fa42c217b9dd7afaffb82a4f2d36b38f578f745e8cf69ff8551abb947f5abcc0a290f3e3e75dc654
+  languageName: node
+  linkType: hard
+
+"@tanstack/query-persist-client-core@npm:5.101.4":
+  version: 5.101.4
+  resolution: "@tanstack/query-persist-client-core@npm:5.101.4"
+  dependencies:
+    "@tanstack/query-core": "npm:5.101.4"
+  checksum: 10c0/095ee23577e9ebc3024cb07755ecc39e88444e36f1b6ad303dbb6f413fcbf8461ad94bc51bbad457f238690a12330b7c5057b3e09062dff4dfb8d837ff42a5a3
+  languageName: node
+  linkType: hard
+
+"@tanstack/react-query-persist-client@npm:5.101.4":
+  version: 5.101.4
+  resolution: "@tanstack/react-query-persist-client@npm:5.101.4"
+  dependencies:
+    "@tanstack/query-persist-client-core": "npm:5.101.4"
+  peerDependencies:
+    "@tanstack/react-query": ^5.101.4
+    react: ^18 || ^19
+  checksum: 10c0/f6a2d6b5f537c3a32c742aa1be6b73d6441448f25bc18a59d892c9010c269bd4006021f88d89294217530a256a94b33da80925e91d86b8ce678d8ac23ab07408
   languageName: node
   linkType: hard
 
@@ -14528,10 +14550,10 @@ __metadata:
   languageName: node
   linkType: hard
 
-"tar@npm:8.1.4":
-  version: 8.1.4
-  resolution: "tar@npm:8.1.4"
-  checksum: 10c0/742611a44fe46338d9f13e82b260db0171fc262ffbac794b62ae3d0d61ece925687e7c93a7bafbb2680f28d3537d5ca2ca8981879e61161568496942bde948f7
+"tar@npm:8.1.5":
+  version: 8.1.5
+  resolution: "tar@npm:8.1.5"
+  checksum: 10c0/82bb85f64fbf0669313030750f86dc94a59810e8a2c29509e57662d20157aaa3b8bcda23d051ec6584ac6f2f1ee63c5ab90f9f7637c50cfaab2109a906197116
   languageName: node
   linkType: hard
 
