@@ -8,6 +8,9 @@ import { DataSource, EntityManager } from 'typeorm';
 import { AppModule } from '../../app.module';
 import { PasswordHashingService } from '../../engine/core-modules/auth/services/password-hashing.service';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
+import { SchemaResolverService } from '../../engine/core-modules/tenant/schema-resolver.service';
+import { PG_PINNED_SEARCH_PATH } from '../../database/postgres/create-pg-pool';
+import { RUNTIME_SEARCH_PATH_READ_SQL } from '../../database/postgres/runtime-search-path';
 import { Organisation } from '../../modules/identity/entities';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { TestIdentityFactory } from './helpers/test-identities';
@@ -79,6 +82,40 @@ describeIfDb('AuthSecuritySnapshotService — consolidated security snapshot cor
     const payload = JSON.parse(Buffer.from(token.split('.')[1]!.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8'));
     return payload.sid as string;
   }
+
+  // ======================================================================================= H144 (b), review I-1
+  describe('H144 (b): the membership bind pins search_path for its transaction, on a session opened WITHOUT the startup pin', () => {
+    it('resolveMembershipAndBindCoreIdentity: inside, search_path is pg_catalog,pg_temp; after COMMIT the session value is back', async () => {
+      const org = await factory.createOrganisation('h144-membership-pin');
+      const manager = await factory.createInternalManager(org, { permissions: [PermissionFlag.STAFF_VIEW], label: 'h144-membership-pin' });
+      const sid = decodeSid(await factory.login(manager));
+      // A pool that opens WITHOUT `-c search_path=...` (a pooler that dropped the startup option), same login as the app.
+      const unpinned = new DataSource({ type: 'postgres', url: process.env.TEST_DATABASE_URL, entities: [], synchronize: false, logging: false, extra: { max: 1 } });
+      await unpinned.initialize();
+      try {
+        const service = new TenantContextService(unpinned, {} as SchemaResolverService); // the membership bind reads no registry
+        const pathOf = async (q: { query: (sql: string) => Promise<unknown> }) =>
+          String(((await q.query(RUNTIME_SEARCH_PATH_READ_SQL)) as Array<{ search_path: string }>)[0]!.search_path).replace(/\s/g, '');
+        const outside = await pathOf(unpinned);
+        expect(outside).not.toBe(PG_PINNED_SEARCH_PATH);
+        const inside = await unpinned.transaction(async (m) => {
+          const bound = await service.resolveMembershipAndBindCoreIdentity(m, sid, { userId: manager.userId, organisationId: org.id });
+          return { bound, path: await pathOf(m) };
+        });
+        expect(inside.bound).toMatchObject({ userId: manager.userId, organisationId: org.id });
+        expect(inside.path).toBe(PG_PINNED_SEARCH_PATH);
+        expect(await pathOf(unpinned)).toBe(outside); // transaction-local: the session value is back after COMMIT
+        // No membership row: nothing is bound (the caller answers 401), so no item runs and the session path is unchanged.
+        const none = await unpinned.transaction(async (m) => ({
+          bound: await service.resolveMembershipAndBindCoreIdentity(m, sid, { userId: manager.userId, organisationId: '00000000-0000-4000-8000-0000000000ff' }),
+          path: await pathOf(m),
+        }));
+        expect(none).toEqual({ bound: null, path: outside });
+      } finally {
+        await unpinned.destroy();
+      }
+    });
+  });
 
   // ================================================================================================ ROLES
   describe('roles', () => {

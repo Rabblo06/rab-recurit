@@ -1,7 +1,10 @@
 import { EventEmitter } from 'node:events';
 
+// Spec only (specs are outside the census): the operator's usersession flush, to pin the reconnect clear to it key for key.
+import { CacheFlushError, deleteCacheNamespace } from '../../../database/typeorm/scripts/migrate/entity-cache-flush';
 import {
   attachSessionCacheReconnectClear,
+  clearSessionCacheKeys,
   isSessionGenerationKey,
   resetSessionCacheGateForTests,
   sessionCacheClearRefused,
@@ -226,6 +229,48 @@ describe('session-cache reconnect clear (owner H153)', () => {
     expect(sessionCacheClearRefused('test', undefined)).toBe(false);
     expect(sessionCacheClearRefused('test', 'crewflow:test')).toBe(true);
     expect(sessionCacheClearRefused('Bad Env!', undefined)).toBe(true);
+  });
+  it('V1f-46 D: clearSessionCacheKeys deletes exactly what the operator usersession flush deletes, and refuses the same overlaps', async () => {
+    const keys = [
+      'crewflow:test:usersession:v1:tok:aaa',
+      'crewflow:test:usersession:v1:sid:bbb',
+      'crewflow:test:usersession:v2:tok:ccc',
+      'crewflow:test:usersession:v2:bsid:ddd',
+      'crewflow:test:usersession:v2:sgen:eee',
+      'crewflow:test:usersession:v2:ugen:fff',
+      'crewflow:test:usersession:v2:ogen:ggg',
+      'crewflow:test:usersession:lock:hhh',
+      'crewflow:test:usersession:login-rate:iii',
+      'crewflow:test:usersession:x-limiter:jjj',
+      'crewflow:test:usersessionx:v1:tok:kkk',
+      'crewflow:test:authctx:v1:lll',
+      'crewflow:prod:usersession:v1:tok:mmm',
+      'bull:crewflow:test:usersession:nnn',
+      'rab:usersession:ooo',
+    ];
+    const fake = () => ({
+      scan: jest.fn(async () => ['0', keys] as [string, string[]]),
+      unlink: jest.fn(async (...doomed: string[]) => doomed.length),
+    });
+    for (const options of [{}, { bullmqPrefix: 'bull' }, { bullmqPrefix: 'crewflow:test:bull' }, { batchSize: 2, scanCount: 50 }]) {
+      const ours = fake();
+      const operator = fake();
+      const a = await clearSessionCacheKeys(ours, 'test', options);
+      const b = await deleteCacheNamespace(operator as never, 'usersession', 'test', options);
+      expect(a).toEqual(b);
+      expect(ours.scan.mock.calls).toEqual(operator.scan.mock.calls);
+      expect(ours.unlink.mock.calls).toEqual(operator.unlink.mock.calls);
+    }
+    expect((await clearSessionCacheKeys(fake(), 'test')).deletedKeys).toBe(4); // v1 tok/sid, v2 tok/bsid only
+    for (const bullmqPrefix of ['crewflow:test:usersession', 'crewflow:test', 'crewflow:test:usersession:v1']) {
+      const ours = fake();
+      await expect(clearSessionCacheKeys(ours, 'test', { bullmqPrefix })).rejects.toBeInstanceOf(CacheFlushError);
+      await expect(deleteCacheNamespace(fake() as never, 'usersession', 'test', { bullmqPrefix })).rejects.toBeInstanceOf(CacheFlushError);
+      expect(ours.scan).not.toHaveBeenCalled();
+      expect(ours.unlink).not.toHaveBeenCalled();
+    }
+    await expect(clearSessionCacheKeys(fake(), 'Bad Env!')).rejects.toBeInstanceOf(CacheFlushError);
+    await expect(clearSessionCacheKeys(fake(), '*')).rejects.toBeInstanceOf(CacheFlushError);
   });
 });
 
