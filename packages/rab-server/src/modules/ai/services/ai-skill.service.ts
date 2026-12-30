@@ -13,7 +13,6 @@ import { HttpException, Injectable } from '@nestjs/common';
 import { EntityManager } from 'typeorm';
 
 import { AuditAction, AuditActionType, AuditService } from '../../../engine/core-modules/audit/audit.service';
-import { StepUpReauthService } from '../../../engine/core-modules/auth/services/step-up-reauth.service';
 import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.interface';
 import { TenantContextService } from '../../../engine/core-modules/tenant/tenant-context.service';
 import { AiLoadedSkill, AiLoadSkillsResult, AiSkillCatalogueLine, AiSkillReader } from '../contracts/skills';
@@ -32,8 +31,6 @@ import { guardSkillContent, guardSkillLine } from '../tools/ai-skill-guard';
 import { AiAccessService, AiActor, aiTenantContext } from './ai-access.service';
 import { AiSettingsAuthority } from './ai-settings-authority.service';
 
-/** The one step-up action of every skill write, toggles included (P4-D4). */
-export const AI_SKILL_STEP_UP_ACTION = 'organisation.ai.skill.update' as const;
 /** The trigger `core.ai_skill_limit_guard()` raises this constraint name at the 51st custom skill. */
 export const AI_SKILL_LIMIT_CONSTRAINT = 'ai_skill_custom_limit';
 
@@ -81,7 +78,6 @@ export class AiSkillService implements AiSkillReader {
   constructor(
     private readonly authority: AiSettingsAuthority,
     private readonly access: AiAccessService,
-    private readonly stepUp: StepUpReauthService,
     private readonly audit: AuditService,
     private readonly tenantContext: TenantContextService,
   ) {}
@@ -252,12 +248,12 @@ export class AiSkillService implements AiSkillReader {
   }
 
   /**
-   * Authorisation first (a stranger learns nothing and is not asked to step up), then the step-up, then the reason.
+   * Authorisation first (a stranger learns nothing), then the reason. Owner H87: no step-up, like Twenty
+   * (`metadata-modules/skill/skill.resolver.ts` create/update/delete/activate/deactivate: access policy only).
    * Content rules come after this, in the public method.
    */
   private async authorizeWrite(ctx: AuthContext, reason: unknown): Promise<void> {
     await this.tenantContext.runInTenantContext(this.bound(ctx), (m) => this.authority.assertSettingsWriterTx(m, ctx));
-    await this.stepUp.assertRecentStepUp(ctx, AI_SKILL_STEP_UP_ACTION);
     if (typeof reason !== 'string' || reason.trim().length < AI_SKILL_LIMITS.reasonMinChars || reason.length > AI_SKILL_LIMITS.reasonMaxChars) {
       throw new AiSkillReasonRequiredException();
     }
