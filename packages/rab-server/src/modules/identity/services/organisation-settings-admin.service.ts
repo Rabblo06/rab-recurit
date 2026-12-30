@@ -1,8 +1,9 @@
-import { ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { ConflictException, ForbiddenException, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { EntityManager } from 'typeorm';
 
 import { AuditAction, AuditService } from '../../../engine/core-modules/audit/audit.service';
 import { OrganisationAuthProvidersService } from '../../../engine/core-modules/auth/services/organisation-auth-providers.service';
+import { OrganisationTwoFactorRequirementService } from '../../../engine/core-modules/auth/two-factor/organisation-two-factor-requirement.service';
 import { CoreEntityCacheService } from '../../../engine/core-modules/entity-cache/core-entity-cache.service';
 import { PlatformAdminService } from '../../../engine/core-modules/platform-admin/platform-admin.service';
 import { FileKind } from '../../../engine/core-modules/storage/file-kinds';
@@ -22,6 +23,8 @@ export type PlatformAdminActor = Pick<AuthContext, 'userId' | 'inspectedBy' | 'o
 export interface OrganisationSettingsView {
   organisation: WorkspaceResponse;
   authProviders: AuthProvidersView;
+  /** PR 4 (API contract C5): the organisation's "Require two-factor" switch. Returned by `get` (and so by the security PATCH). */
+  twoFactorRequired?: boolean;
 }
 
 /**
@@ -45,6 +48,10 @@ export interface OrganisationSettingsView {
  */
 @Injectable()
 export class OrganisationSettingsAdminService {
+  /** PR 4: the "Require two-factor" switch. Property-injected so the constructor (and its callers) are unchanged. */
+  @Inject(OrganisationTwoFactorRequirementService)
+  private readonly twoFactorRequirement!: OrganisationTwoFactorRequirementService;
+
   constructor(
     private readonly tenantContext: TenantContextService,
     private readonly auditService: AuditService,
@@ -59,6 +66,7 @@ export class OrganisationSettingsAdminService {
     return this.inTarget(actor, organisationId, false, async (manager, org) => ({
       organisation: WorkspaceService.toResponse(org),
       authProviders: this.workspaceService.authProvidersView(org),
+      twoFactorRequired: await this.twoFactorRequirement.readTx(manager, organisationId),
     }));
   }
 
@@ -145,7 +153,19 @@ export class OrganisationSettingsAdminService {
     if (dto.passwordAuthEnabled !== undefined) patch.passwordAuthEnabled = dto.passwordAuthEnabled;
     if (dto.googleAuthEnabled !== undefined) patch.googleAuthEnabled = dto.googleAuthEnabled;
     if (dto.microsoftAuthEnabled !== undefined) patch.microsoftAuthEnabled = dto.microsoftAuthEnabled;
-    await this.organisationAuthProviders.update(actor, organisationId, patch);
+    const twoFactorRequired = dto.twoFactorRequired;
+    if (twoFactorRequired !== undefined && Object.keys(patch).length === 0) {
+      // PR 4: only the "Require two-factor" switch — its own transaction (admin re-check, 404, audit, version bump).
+      await this.twoFactorRequirement.setAsPlatformAdmin(actor, organisationId, twoFactorRequired);
+    } else {
+      // Sign-in methods, and the switch with them when both are sent: ONE transaction, so both change or neither does.
+      await this.organisationAuthProviders.update(
+        actor,
+        organisationId,
+        patch,
+        twoFactorRequired === undefined ? undefined : (manager) => this.twoFactorRequirement.applyAsPlatformAdminTx(manager, actor, organisationId, twoFactorRequired),
+      );
+    }
     return this.get(actor, organisationId);
   }
 
