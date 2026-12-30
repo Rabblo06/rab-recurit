@@ -3,13 +3,16 @@ name: ci-security
 on:
   # `edited` is listed so that changing a PR's base branch reruns the gate: the --base ratchets (import boundaries,
   # workspace-table-qualified) compare against the base, and a result computed against the old base must not stand.
+  # An `edited` event that did not change the base (title or body text) runs nothing (owner H175, 29 Dec): every job is
+  # skipped, the run has its own concurrency group so it never cancels the real run, and its skipped status job has
+  # another name, so it can never stand in for the required `ci-security gate` check of the real run.
   pull_request:
     types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
 
 concurrency:
-  group: ci-security-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  group: ci-security-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.event.action == 'edited' && !github.event.changes.base && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -17,6 +20,7 @@ permissions:
 
 jobs:
   audit:
+    if: ${{ github.event.action != 'edited' || github.event.changes.base }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -46,6 +50,7 @@ jobs:
         run: node tools/check-npm-audit.cjs
 
   constraints-and-licenses:
+    if: ${{ github.event.action != 'edited' || github.event.changes.base }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -59,6 +64,7 @@ jobs:
         run: node tools/check-licences.mjs
 
   gitleaks:
+    if: ${{ github.event.action != 'edited' || github.event.changes.base }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -69,6 +75,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   codeql:
+    if: ${{ github.event.action != 'edited' || github.event.changes.base }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -81,6 +88,7 @@ jobs:
       - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
 
   rls-coverage:
+    if: ${{ github.event.action != 'edited' || github.event.changes.base }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -165,6 +173,7 @@ jobs:
   # adversarial tests and code review remain required. Part C2: the `${t.<table>}` businessTables exemption is decided on the
   # TypeScript AST (tools/lib/business-table-ref.cjs), so the repo's `typescript` is installed; without it nothing is exempt.
   sql-injection-lint:
+    if: ${{ github.event.action != 'edited' || github.event.changes.base }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -187,6 +196,7 @@ jobs:
   # baseline (tools/workspace-table-qualified.baseline.json) must match the tree exactly and may only shrink against the
   # PR's base branch. Not in ci-security-gate's needs yet (making it required is a lead decision).
   workspace-table-qualified:
+    if: ${{ github.event.action != 'edited' || github.event.changes.base }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -211,6 +221,7 @@ jobs:
   # tools/import-boundaries.approved.json AS IT IS ON THE BASE BRANCH: --base reads it from the base ref, so an approval
   # must merge in its own PR first, and --base fails a PR that changes that file together with any tools/*.baseline.json.
   import-boundaries:
+    if: ${{ github.event.action != 'edited' || github.event.changes.base }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -232,6 +243,7 @@ jobs:
   # Fails on any INSERT / UPDATE / DELETE / TRUNCATE / MERGE / COPY or TypeORM write to those tables outside the allow-list
   # in tools/check-protected-table-writes.cjs. Node built-ins only.
   protected-table-writes:
+    if: ${{ github.event.action != 'edited' || github.event.changes.base }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -271,6 +283,7 @@ jobs:
   # otherwise would first run on a real tag. Every file is also read by the real YAML parser (the root devDependency
   # `yaml`), and both readings must find the same `uses:` values.
   action-pins:
+    if: ${{ github.event.action != 'edited' || github.event.changes.base }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -299,6 +312,7 @@ jobs:
   # run Part A's bundled db + db-setup, their db is checked against production's, and every bundled db takes the
   # one-server-per-volume lock).
   deployment-config:
+    if: ${{ github.event.action != 'edited' || github.event.changes.base }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -368,11 +382,12 @@ jobs:
   # development packages, the unpinned Dockerfile frontend) are reported as HOLD (NEEDS OWNER APPROVAL) and block a
   # release. arm64 (native runner) is added when the Docker inputs change; every release gates both architectures.
   changes:
+    if: ${{ github.event.action != 'edited' || github.event.changes.base }}
     uses: ./.github/workflows/changed-files.yaml
 
   image-gate:
     needs: changes
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event.action != 'edited' || github.event.changes.base) }}
     uses: ./.github/workflows/image-security-gate.yaml
     permissions:
       contents: read
@@ -384,10 +399,10 @@ jobs:
 
   # One required status for the whole workflow: fails if any job above failed, was cancelled or was skipped.
   ci-security-gate:
-    name: ci-security gate
+    name: ${{ github.event.action == 'edited' && !github.event.changes.base && 'ci-security text edit (not run)' || 'ci-security gate' }}
     # `changes` too: if change detection fails, the image gate falls back to amd64 only, which must not read as passed.
     needs: [audit, constraints-and-licenses, gitleaks, codeql, rls-coverage, sql-injection-lint, import-boundaries, protected-table-writes, action-pins, deployment-config, changes, image-gate]
-    if: always()
+    if: ${{ always() && (github.event.action != 'edited' || github.event.changes.base) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
