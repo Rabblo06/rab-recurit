@@ -401,7 +401,8 @@ describeIfDb('H103: change your own email, like Twenty (integration)', () => {
   it('ABUSE: while impersonating (Admin Inspect) it is refused at the route AND in the service (layer 2); nothing is written', async () => {
     const { managers } = await seededOrg('own8', 2, { firstIsPlatformAdmin: true });
     const [admin, target] = managers as [TestIdentity, TestIdentity];
-    const adminToken = await factory.login(admin);
+    // #573 (AS-12, H86 (a)): starting Admin Inspect needs the can_impersonate right and the admin's own two-factor sign-in.
+    const { token: adminToken } = await factory.loginInspectReady(admin);
     const started = await http().post(`/rest/v1/admin/inspect/${target.userId}`).set(bearer(adminToken));
     expect(started.status).toBe(201);
     const sessionId = started.body.sessionId as string;
