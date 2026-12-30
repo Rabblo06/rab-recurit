@@ -3,7 +3,6 @@ import { Job, Metrics, Queue } from 'bullmq';
 import Redis from 'ioredis';
 
 import { AuditService } from '../audit/audit.service';
-import { StepUpReauthService } from '../auth/services/step-up-reauth.service';
 import { EnvironmentService } from '../environment/environment.service';
 import { AuthContext } from '../tenant/auth-context.interface';
 import { TenantContextService } from '../tenant/tenant-context.service';
@@ -142,7 +141,8 @@ export function classifyFailure(reason: unknown): string | null {
  * D7 (owner, 2026-10-24): retry FAILED jobs on rab-email / rab-push (the processors re-check the outbox row, so a
  * retried job can never send twice) and on the crewflow-scan-* queues; delete COMPLETED/FAILED jobs on the scan queues
  * only; NOTHING on rab-shift-statements (payroll); never an active job, never a job scheduler / repeatable definition.
- * Retry and delete need a reason and a recent step-up of this session, refuse Admin Inspect, re-fetch every job and
+ * Retry and delete need a reason (no step-up since owner H87, like Twenty's `retryJobs` / `deleteJobs`), refuse Admin
+ * Inspect, re-check the platform admin, re-fetch every job and
  * re-check its state (a retry of a job that is no longer failed is a no-op), and are audited in the admin's organisation.
  *
  * Job DATA is never returned: ids, timestamps, attempt counters, an error CLASS (`classifyFailure`), and from `data` only
@@ -163,7 +163,6 @@ export class AdminQueuesService implements OnModuleDestroy {
     private readonly tenantContext: TenantContextService,
     private readonly platformAdmin: PlatformAdminService,
     private readonly audit: AuditService,
-    private readonly stepUp: StepUpReauthService,
     private readonly env: EnvironmentService,
     private readonly redis: ThrottlerRedisClientProvider,
   ) {}
@@ -377,8 +376,6 @@ export class AdminQueuesService implements OnModuleDestroy {
         message: def.lockedReason ?? (action === 'delete' ? 'Jobs on this queue cannot be deleted. Failed outbox messages can still be replayed.' : 'Jobs on this queue cannot be retried.'),
       });
     }
-    await this.stepUp.assertRecentStepUp(actor, action === 'retry' ? 'platform.queue_jobs.retry' : 'platform.queue_jobs.delete');
-
     const queue = this.queue(def);
     const done: string[] = [];
     const skipped: AdminJobActionResult['skipped'] = [];

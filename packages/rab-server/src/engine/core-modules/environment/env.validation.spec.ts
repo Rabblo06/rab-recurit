@@ -204,10 +204,13 @@ describe('validate — wave 1 lane A security settings', () => {
     const env = validate(validEnv);
     expect(env.APP_JWT_LEGACY_VERIFY_ENABLED).toBe(true);
     expect(env.WORKSPACE_SUBDOMAIN_ORIGIN_TRUST_ENABLED).toBe(false);
-    expect(env.AUTH_LOGIN_EMAIL_IP_BURST).toBe(5);
+    // Twenty's defaults (owner 2026-12-26): email + IP 10, IP 50, email 100, each per 15 minutes; no daily tier.
+    expect(env.AUTH_LOGIN_EMAIL_IP_BURST).toBe(10);
     expect(env.AUTH_LOGIN_EMAIL_IP_WINDOW_SECONDS).toBe(900);
-    expect(env.AUTH_LOGIN_EMAIL_IP_DAILY_LIMIT).toBe(30);
-    expect(env.AUTH_LOGIN_ACCOUNT_BURST).toBe(50);
+    expect(env.AUTH_LOGIN_IP_BURST).toBe(50);
+    expect(env.AUTH_LOGIN_IP_WINDOW_SECONDS).toBe(900);
+    expect((env as unknown as Record<string, unknown>).AUTH_LOGIN_EMAIL_IP_DAILY_LIMIT).toBeUndefined();
+    expect(env.AUTH_LOGIN_ACCOUNT_BURST).toBe(100);
     expect(env.AUTH_LOGIN_ACCOUNT_WINDOW_SECONDS).toBe(900);
     expect(env.AUTH_LOGIN_KNOWN_IP_TTL_DAYS).toBe(30);
   });
@@ -257,6 +260,34 @@ describe('validate — wave 1 lane A security settings', () => {
   it('login limits must be positive integers', () => {
     expect(() => validate({ ...validEnv, AUTH_LOGIN_EMAIL_IP_BURST: '0' })).toThrow(/Invalid environment configuration/);
     expect(() => validate({ ...validEnv, AUTH_LOGIN_ACCOUNT_BURST: 'many' })).toThrow(/Invalid environment configuration/);
+    expect(() => validate({ ...validEnv, AUTH_LOGIN_IP_BURST: '0' })).toThrow(/Invalid environment configuration/);
+    expect(() => validate({ ...validEnv, AUTH_LOGIN_IP_WINDOW_SECONDS: 'soon' })).toThrow(/Invalid environment configuration/);
+  });
+
+  // #503 review I6b: never looser than Twenty (10 / 50 / 100 per 15 minutes).
+  it('login bursts can never be looser than Twenty\'s, in any environment; stricter values are accepted', () => {
+    expect(() => validate({ ...validEnv, AUTH_LOGIN_EMAIL_IP_BURST: '11' })).toThrow(/Invalid environment configuration/);
+    expect(() => validate({ ...validEnv, AUTH_LOGIN_IP_BURST: '51' })).toThrow(/Invalid environment configuration/);
+    expect(() => validate({ ...validEnv, AUTH_LOGIN_ACCOUNT_BURST: '101' })).toThrow(/Invalid environment configuration/);
+    const strict = validate({ ...validEnv, AUTH_LOGIN_EMAIL_IP_BURST: '10', AUTH_LOGIN_IP_BURST: '8', AUTH_LOGIN_ACCOUNT_BURST: '6' });
+    expect([strict.AUTH_LOGIN_EMAIL_IP_BURST, strict.AUTH_LOGIN_IP_BURST, strict.AUTH_LOGIN_ACCOUNT_BURST]).toEqual([10, 8, 6]);
+  });
+
+  it('production refuses a login window shorter than Twenty\'s 900 s; longer is accepted, and other environments may shorten it', () => {
+    for (const key of ['AUTH_LOGIN_EMAIL_IP_WINDOW_SECONDS', 'AUTH_LOGIN_IP_WINDOW_SECONDS', 'AUTH_LOGIN_ACCOUNT_WINDOW_SECONDS']) {
+      expect(() => validate({ ...validEnv, ...productionEnv, NODE_ENV: 'production', [key]: '899' })).toThrow(new RegExp(`for production:[\\s\\S]*${key}=899 is shorter than 900 seconds`));
+      expect(() => validate({ ...validEnv, ...productionEnv, NODE_ENV: 'production', [key]: '3600' })).not.toThrow();
+      expect(validate({ ...validEnv, [key]: '3' })[key as 'AUTH_LOGIN_IP_WINDOW_SECONDS']).toBe(3);
+      // #503 re-review I3(2): the any-signal production predicate, not NODE_ENV alone.
+      for (const signal of [{ RAB_RUNTIME_ENV: 'production' }, { DB_TARGET: 'production' }]) {
+        expect(() => validate({ ...validEnv, ...signal, [key]: '899' })).toThrow(new RegExp(`for production:[\\s\\S]*${key}=899 is shorter than 900 seconds`));
+      }
+    }
+  });
+
+  it('the known-address exemption can never last longer than 30 days (#503 re-review I3(2))', () => {
+    expect(() => validate({ ...validEnv, AUTH_LOGIN_KNOWN_IP_TTL_DAYS: '31' })).toThrow(/Invalid environment configuration/);
+    expect(validate({ ...validEnv, AUTH_LOGIN_KNOWN_IP_TTL_DAYS: '7' }).AUTH_LOGIN_KNOWN_IP_TTL_DAYS).toBe(7);
   });
 });
 
