@@ -21,6 +21,7 @@ import { StorageReconcileCommand } from '@rab/server/command/storage-reconcile.c
 import { ShiftStatementJobData } from '@rab/server/modules/payroll/constants/shift-statement';
 import type { TimerTriggerKind, TimerTriggerOutcome } from '@rab/server/engine/worker-shared/timer-trigger.contract';
 import type { TimerTriggerArmProducer } from '../../queues/rab-timer-triggers/timer-trigger-arming';
+import type { SecurityAuditSink } from '@rab/server/engine/worker-shared/audit-ship';
 
 /**
  * Everything the job adapters pass to the existing `run*Cycle` functions — the same objects main.ts always passed
@@ -60,6 +61,13 @@ export interface WorkerJobDependencies {
   timerTriggerOutcomes?: (kind: TimerTriggerKind, outcome: TimerTriggerOutcome) => void;
   /** Phase D-Q4b: the trigger producer, for no-show / late clock-in arming in both shift-monitor paths. Absent ⇒ never arms. */
   timerTriggers?: TimerTriggerArmProducer;
+  /**
+   * The process's one external security audit sink, built at boot by startSecurityPostureMonitoring (main.ts). The
+   * audit-event consumer ships through it instead of building a second sink, so the A12 "unset in production: stdout
+   * default" warning is logged once per process (#502 review L2). Optional: absent (unit fixtures) ⇒ the consumer builds
+   * its own from the same validated configuration, as before.
+   */
+  securityAuditSink?: SecurityAuditSink;
 }
 
 /**

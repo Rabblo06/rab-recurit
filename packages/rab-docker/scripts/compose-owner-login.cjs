@@ -572,7 +572,8 @@ function platformAdminMfaOverrideReasonOk(entries) {
   return entries.some((e) => e.key === PLATFORM_ADMIN_MFA_OVERRIDE_KEY && String(e.value ?? '').trim().length >= PLATFORM_ADMIN_MFA_OVERRIDE_MIN_REASON);
 }
 /**
- * BC-07: the external security audit sink, required in production by security-audit-sink.ts (securityAuditSinkConfig).
+ * BC-07: the external security audit sink, required in production by security-audit-sink.ts (securityAuditSinkConfig; an
+ * unset value takes the stdout default there, owner A12, but this gate still requires the line).
  * The values are the code's own: CREWFLOW_AUDIT_SINK none | stdout | file, of which production accepts only stdout;
  * CREWFLOW_AUDIT_SINK_FAILURE refuse | log, of which production accepts only refuse (unset = refuse);
  * CREWFLOW_AUDIT_SINK_FILE only with file (development). compose-owner-login.test.cjs re-reads the TypeScript source and
@@ -1625,7 +1626,7 @@ function lintEnvText(kind, text, { template = false } = {}) {
     problems.push(`${PLATFORM_ADMIN_MFA_KEY}: missing (set ${PLATFORM_ADMIN_MFA_KEY}=true; ${PLATFORM_ADMIN_MFA_MESSAGE})`);
   }
   if (kind === 'runtime' && !entries.some((e) => e.key === AUDIT_SINK_KEY)) {
-    problems.push(`${AUDIT_SINK_KEY}: missing (BC-07: production refuses to start without an external audit sink; set stdout with an off-host append-only log shipper)`);
+    problems.push(`${AUDIT_SINK_KEY}: missing (BC-07: set it explicitly, stdout with an off-host append-only log shipper; unset falls back to stdout with a warning, none and file refuse to start)`);
   }
   // The three modes and every URL rule, compose.env (owner decisions 2026-11-17 and 2026-11-18; dbSettingsProblems, the SAME
   // rule as the --environment preflight). PG_ADMIN_URL is your database's ADMIN URL (T-1 accepts a provider admin login;
