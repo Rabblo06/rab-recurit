@@ -383,7 +383,7 @@ export class EnvironmentVariables {
    * Staff/Manager account invite at creation
    * (AccountLifecycleService.isEmailDeliveryEnabled()); `false` creates the
    * account with no invite (a Manager can send one later). It is NOT a global
-   * email kill switch: Resend invite, change-pending-email, password reset,
+   * email kill switch: Resend invite, email-change links, password reset,
    * welcome, MFA notices, member/organisation invitations and notify() emails
    * do not read it (the Admin Panel only displays it). Since the owner's
    * "always queue" decision (Phase D-Q §12.1 #3) the Worker's Redis heartbeat
@@ -457,6 +457,22 @@ export class EnvironmentVariables {
   @Min(1, { message: 'USER_SESSION_CACHE_TTL_SECONDS must be at least 1' })
   @Max(60, { message: 'USER_SESSION_CACHE_TTL_SECONDS must be at most 60 (owner H19: the session cache lasts at most 60 s; no override)' })
   USER_SESSION_CACHE_TTL_SECONDS: number = 60;
+
+  /**
+   * Recruit prompt §7 / SESSIONS-LIKE-TWENTY (owner H47, Y1–Y11): the session-snapshot cache ("v2": the whole sign-in check's
+   * input per session, so a warm signed-in request reads nothing from PostgreSQL for sign-in) and the safety it needs: every
+   * after-commit session-cache delete is awaited (≤ 500 ms) before the response, and a failed delete stops this process
+   * serving hits for 60 s (engine/core-modules/session-snapshot-cache/).
+   *
+   * Default false: off is byte-for-byte today's path. Requires USER_SESSION_CACHE_ENABLED=true (it uses the C1 index sets
+   * every revoke path already deletes): true without it refuses to boot. Deliberately a separate flag, so switching C1 on
+   * does not switch this on.
+   */
+  @IsOptional()
+  @Type(() => String)
+  @Transform(({ value }) => strictBoolean(value))
+  @IsBoolean({ message: STRICT_BOOLEAN_MESSAGE })
+  USER_SESSION_SNAPSHOT_CACHE_ENABLED: boolean = false;
 
   /**
    * Redis checkpoint — Core Entity Cache (`CoreEntityCacheService`). A read-through, Redis-backed
@@ -1375,6 +1391,9 @@ export class EnvironmentVariables {
    * invitation limits). Every bucket refills continuously over its window, so a limit SLOWS attempts
    * down; it never hard-locks an account. Redis unavailable ⇒ sign-in fails closed with 503.
    *
+   * Defaults are Twenty's (owner decision 2026-12-26, ADMIN-SIGNIN-LIKE-TWENTY.md row 6): email + IP 10, IP 50,
+   * email 100, each per 15 minutes. The 30-per-day email + IP tier (AUTH_LOGIN_EMAIL_IP_DAILY_LIMIT) was removed.
+   *
    * Per (normalised email, client IP) — the attacker's own address is slowed, the real user elsewhere
    * is not: a burst of AUTH_LOGIN_EMAIL_IP_BURST attempts, then one more per (window / burst).
    */
@@ -1382,7 +1401,9 @@ export class EnvironmentVariables {
   @Type(() => Number)
   @IsInt()
   @Min(1)
-  AUTH_LOGIN_EMAIL_IP_BURST: number = 5;
+  // #503 review I6b: never looser than Twenty's value, in any environment.
+  @Max(10)
+  AUTH_LOGIN_EMAIL_IP_BURST: number = 10;
 
   @IsOptional()
   @Type(() => Number)
@@ -1390,12 +1411,24 @@ export class EnvironmentVariables {
   @Min(1)
   AUTH_LOGIN_EMAIL_IP_WINDOW_SECONDS: number = 900;
 
-  /** Second, slower per-(email, IP) tier: at most this many attempts per 24 hours (progressive slow-down after the burst tier). */
+  /**
+   * Per client IP across ALL emails (one address spraying many accounts): a burst of AUTH_LOGIN_IP_BURST, refilling over
+   * AUTH_LOGIN_IP_WINDOW_SECONDS. IPv6 counts by /64. A successful sign-in refunds its token, so an office NAT with many
+   * people signing in successfully is not slowed by them.
+   */
   @IsOptional()
   @Type(() => Number)
   @IsInt()
   @Min(1)
-  AUTH_LOGIN_EMAIL_IP_DAILY_LIMIT: number = 30;
+  // #503 review I6b: never looser than Twenty's value, in any environment.
+  @Max(50)
+  AUTH_LOGIN_IP_BURST: number = 50;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  AUTH_LOGIN_IP_WINDOW_SECONDS: number = 900;
 
   /**
    * Account-wide ceiling across ALL client IPs (distributed guessing). Applies only to addresses that
@@ -1407,7 +1440,9 @@ export class EnvironmentVariables {
   @Type(() => Number)
   @IsInt()
   @Min(1)
-  AUTH_LOGIN_ACCOUNT_BURST: number = 50;
+  // #503 review I6b: never looser than Twenty's value, in any environment.
+  @Max(100)
+  AUTH_LOGIN_ACCOUNT_BURST: number = 100;
 
   @IsOptional()
   @Type(() => Number)
@@ -1420,7 +1455,8 @@ export class EnvironmentVariables {
   @Type(() => Number)
   @IsInt()
   @Min(1)
-  @Max(90)
+  // #503 re-review I3(2): never longer than the default; a longer exemption is looser.
+  @Max(30)
   AUTH_LOGIN_KNOWN_IP_TTL_DAYS: number = 30;
 
   // ── Wave 4 lane MFA: TOTP second factor, step-up, cross-host login handoff ──────────────────────────────────────────
@@ -1472,6 +1508,38 @@ export class EnvironmentVariables {
   @IsString()
   @MaxLength(500)
   AUTH_MFA_PLATFORM_ADMIN_OVERRIDE_UNSAFE?: string;
+
+  /**
+   * Admin sign-in like Twenty, PR 7 (doc row 12): the optional platform-admin identity proxy, modelled on Twenty's
+   * SERVER_ADMIN_IDENTITY_ASSERTION_* (twenty-config/config-variables.ts:620-663). Off by default: leave all four unset.
+   * When all four are set, EVERY authenticated request by a platform admin must carry, in this header, a JWT signed by a
+   * key from the JWKS URL, with exactly this issuer and audience, unexpired, issued to the admin's own email. For
+   * Cloudflare Access: header `Cf-Access-Jwt-Assertion`, JWKS `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`,
+   * issuer `https://<team>.cloudflareaccess.com`, audience the application's AUD tag. All or nothing: setting some but
+   * not all refuses to boot (env.validation.ts, admin-identity-assertion.config.ts). An empty value counts as unset.
+   */
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  SERVER_ADMIN_IDENTITY_ASSERTION_HEADER?: string;
+
+  /** See SERVER_ADMIN_IDENTITY_ASSERTION_HEADER. https:// (production: not localhost); no credentials in the URL. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(2048)
+  SERVER_ADMIN_IDENTITY_ASSERTION_JWKS_URL?: string;
+
+  /** See SERVER_ADMIN_IDENTITY_ASSERTION_HEADER. Compared exactly with the assertion's `iss`. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(2048)
+  SERVER_ADMIN_IDENTITY_ASSERTION_ISSUER?: string;
+
+  /** See SERVER_ADMIN_IDENTITY_ASSERTION_HEADER. Must appear in the assertion's `aud`. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(2048)
+  SERVER_ADMIN_IDENTITY_ASSERTION_AUDIENCE?: string;
 
   /**
    * `exempt` (default): sign-ins to the mobile apps (staff_app / venue_manager_app) are never challenged — the mobile
@@ -1541,6 +1609,9 @@ export class EnvironmentVariables {
    * Cross-host login handoff (wave 3 joint step): a web sign-in completed on a host that is not the user's own
    * canonical workspace host issues NO session there; instead a single-use, short-lived handoff bound to that workspace
    * host is returned and exchanged on the workspace host for a host-only session. Requires WORKSPACE_HOST_ROUTING_ENABLED.
+   * Its lifetime (AUTH_LOGIN_HANDOFF_TTL_SECONDS below): 15 minutes by default, one use, like Twenty's login token
+   * (`LOGIN_TOKEN_EXPIRES_IN = '15m'`, twenty-config/config-variables.ts:440; one use: login-token.service.ts:92-110). Owner
+   * decision H65; the database ceiling is 900 s (LoginHandoffFifteenMinutes1786724590000).
    */
   @IsOptional()
   @Type(() => String)
@@ -1552,8 +1623,8 @@ export class EnvironmentVariables {
   @Type(() => Number)
   @IsInt()
   @Min(10)
-  @Max(60)
-  AUTH_LOGIN_HANDOFF_TTL_SECONDS: number = 30;
+  @Max(900)
+  AUTH_LOGIN_HANDOFF_TTL_SECONDS: number = 900;
 
   @IsOptional()
   @Type(() => String)

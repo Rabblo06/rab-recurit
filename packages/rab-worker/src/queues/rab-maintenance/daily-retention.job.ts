@@ -171,7 +171,8 @@ export const AUDIT_SHIP_PURGE_MAX_BATCHES = 20;
 
 /**
  * #432 §85.9a item 4: whether step 5 (audit-ship-unshipped) may run: only when the security audit sink configuration is
- * exactly `none` AND would validate. Unset and empty mean `none` (the sink's own rule, security-audit-sink.ts). Every other
+ * exactly `none` AND would validate. Unset and empty mean `none` outside production (the sink's own rule,
+ * security-audit-sink.ts; in production they mean `stdout`, owner A12, and production never runs this step). Every other
  * value (`stdout`, `file`, a typo, a different case), and every `none` the sink rules refuse (production, a stray
  * CREWFLOW_AUDIT_SINK_FILE, an invalid CREWFLOW_AUDIT_SINK_FAILURE), skips the step: a destructive step fails closed. Read
  * from the raw environment so this file (and the processor) add no rab-server import (import-boundary ratchet); the Worker
