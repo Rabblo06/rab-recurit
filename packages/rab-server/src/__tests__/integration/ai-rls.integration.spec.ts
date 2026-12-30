@@ -149,8 +149,9 @@ describeIfDb('AI tables RLS and grants (integration)', () => {
 
   // P-class (owner-login architecture): every statement stays refused to the schema role crewflow_app (42501). For the
   // runtime login: the two tenant-column UPDATEs are real changes and the UPDATE grant-parity guards refuse them (42501);
-  // the DELETEs change no row (RLS / the DELETE parity guards); TRUNCATE is held through the owner (catalogue AI-1, NEEDS
-  // OWNER APPROVAL), asserted from the catalog and never executed.
+  // the DELETEs change no row (RLS / the DELETE parity guards); the TRUNCATE privilege is held through the owner (catalogue
+  // AI-1), asserted from the catalog and never executed here; since BUG-023 (1786724420000) the statement-level grant-parity
+  // guard refuses it (42501, owner-login-guards.integration.spec.ts).
   it('least privilege: no DELETE on messages/usage, no TRUNCATE, no tenant-column UPDATE (schema role); the runtime login changes nothing', async () => {
     const ctxA = { organisationId: a.orgId, workspaceId: a.ceo.workspaceId, userId: a.ceo.userId };
     const updates = [
@@ -325,7 +326,8 @@ describeIfDb('AI tables RLS and grants (integration)', () => {
   it('T5-D1 no DELETE, no TRUNCATE for crewflow_app; FORCE RLS and exactly three per-command policies', async () => {
     // P-class (owner-login architecture): the schema role crewflow_app is refused DELETE and TRUNCATE (42501). The runtime
     // login's DELETE leaves the proposal in place (no DELETE policy: RLS filters it; the DELETE parity guard would refuse a
-    // visible row); TRUNCATE is held through the owner (catalogue AI-1, ACCEPTED (owner, 2026-11-05)), never executed here.
+    // visible row); the TRUNCATE privilege is held through the owner (catalogue AI-1), never executed here; since BUG-023
+    // (1786724420000) the grant-parity guard refuses it (42501, owner-login-guards.integration.spec.ts).
     for (const sql of [`DELETE FROM core.ai_action_proposal WHERE id = '${proposal.id}'`, `TRUNCATE core.ai_action_proposal`]) {
       expect({ sql, code: await sqlStateAsSchemaRole(kit.owner, 'crewflow_app', ctxOfA(), [{ sql }]) }).toEqual({ sql, code: '42501' });
     }
