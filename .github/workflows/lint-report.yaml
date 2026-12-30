@@ -9,6 +9,17 @@ name: lint-report
 
 on:
   pull_request:
+    paths:
+      - '**.ts'
+      - '**.tsx'
+      - '**.js'
+      - '**.cjs'
+      - '**.mjs'
+      - '**.jsx'
+      - '.oxlintrc.json'
+      - 'package.json'
+      - 'yarn.lock'
+      - '.github/workflows/lint-report.yaml'
   push:
     branches: [main]
   workflow_dispatch:
