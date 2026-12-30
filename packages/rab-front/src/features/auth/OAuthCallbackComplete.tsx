@@ -86,8 +86,10 @@ export default function OAuthCallbackComplete() {
     const failTo = intent === 'accept_invitation' ? '/accept-invitation?oauthError=1' : '/login?oauthError=1';
     try {
       // Serialised with password login/logout across tabs, like every other credential change.
-      const { data } = await withAuthLock(() =>
-        axios.post<{ mustResetPassword: boolean; returnTo: string }>(`${base}/auth/oauth/complete`, {}, { withCredentials: true }),
+      // BUG-040: this tab's own sign-in step; another tab's identity broadcast is not adopted while it runs.
+      const { data } = await withAuthLock(
+        () => axios.post<{ mustResetPassword: boolean; returnTo: string }>(`${base}/auth/oauth/complete`, {}, { withCredentials: true }),
+        { ownSignIn: true },
       );
       // "Try again" re-reads the identity as often as needed (a second outage must not leave a dead button).
       const retryIdentity = (): Promise<void> => finishWithIdentity(data, retryIdentity);
