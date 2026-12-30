@@ -509,6 +509,28 @@ describe('tw-be contract follow-ups (Twenty parity, 2026-12-26)', () => {
     expect(verifyButton()).toBeEnabled();
   });
 
+  it('R.3: a 20-character code an administrator issued (groups of 5) is accepted too; 19 and 21 are not', async () => {
+    mount();
+    useRecovery();
+    typeRecovery('ABCDE-FGHJK-MNPQR-STVW'); // 19
+    expect(verifyButton()).toBeDisabled();
+    typeRecovery('ABCDE-FGHJK-MNPQR-STVWXY'); // 21
+    expect(verifyButton()).toBeDisabled();
+    fireEvent.submit(verifyButton().closest('form') as HTMLFormElement);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(post).not.toHaveBeenCalled();
+    typeRecovery('abcde fghjk-mnpqr stvwx');
+    expect(verifyButton()).toBeEnabled();
+    post.mockResolvedValueOnce({ data: { mustResetPassword: false } });
+    fireEvent.click(verifyButton());
+    await waitFor(() =>
+      expect(post).toHaveBeenCalledWith('/auth/mfa/challenge/verify', {
+        challengeToken: token,
+        code: 'ABCDEFGHJKMNPQRSTVWX',
+      }),
+    );
+  });
+
   it('7.4b: a 200 with twoFactorTurnedOff says so before the sign-in finishes; Continue finishes once', async () => {
     const onSignedIn = jest.fn();
     mount({ onSignedIn });

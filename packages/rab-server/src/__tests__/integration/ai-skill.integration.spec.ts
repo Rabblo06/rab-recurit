@@ -21,7 +21,7 @@ import { integrationTestDatabaseReady } from '../../database/typeorm/core/integr
 /**
  * AI Phase 4 — organisation skills on the real AppModule, PostgreSQL (crewflow_app, FORCE RLS) and Redis
  * (docs/ai/PHASE4_TWENTY_PLAN.md §2 / §4). Five layers: PermissionGuard(ai.settings) → AiSkillService (flag re-read,
- * Inspect refusal, CEO, both switches, step-up + reason, content rules, limit, audit) → org-scoped queries → RLS
+ * Inspect refusal, CEO, both switches, reason (no step-up since owner H87), content rules, limit, audit) → org-scoped queries → RLS
  * (organisation + `ai_actor_eligible()` to read) → RLS writer predicate `ai_settings_writer()` + `updated_by` + no
  * DELETE of a built-in row, plus column grants and the 50-skill trigger.
  *
@@ -29,7 +29,7 @@ import { integrationTestDatabaseReady } from '../../database/typeorm/core/integr
  *   manager read 0 rows · T4-R4 the Initial Manager reads but cannot write · T4-R5 CEO refusals (forged author, the 51st
  *   skill incl. two concurrent transactions, 20,001 characters, system row with text, custom row with a built-in name,
  *   deleting a system row, no UPDATE grant on name / is_system / organisation_id, no TRUNCATE)
- *   T4-A1 no ai.settings 404 (S10, uniform); non-CEO custom role 404; Inspect refused · T4-A2 no step-up STEP_UP_REQUIRED; no reason 400;
+ *   T4-A1 no ai.settings 404 (S10, uniform); non-CEO custom role 404; Inspect refused · T4-A2 a stale session works (H87), no ai.settings 404; no reason 400;
  *   mass assignment 400 · T4-A3 audit hash + length, never content · T4-L1…L4 the load_skills handler (not registered
  *   until 4w) · reader (catalogue, tag check, counts) · skills grant nothing (permissions and offered names unchanged).
  */
@@ -265,24 +265,39 @@ describeIfDb('AI skills (integration)', () => {
     expect(await rows(org.orgId)).toEqual([]);
   });
 
-  it('T4-A2 a STALE session ⇒ 403 STEP_UP_REQUIRED on every write (nothing written, refusal audited); after POST /auth/step-up it works', async () => {
-    const org = await aiOrganisation(kit, 'ai-skill-stepup');
-    const id = await create(org.token, 'stepup-target');
+  it('T4-A2 (owner H87) a STALE session (no step-up grant) creates, edits, switches and deletes, never asked to step up; ABUSE: without ai.settings a stale session still gets the uniform 404 and nothing changes', async () => {
+    // Owner H87 (2026-12-26): no step-up here, like Twenty (`metadata-modules/skill/skill.resolver.ts`, access policy only).
+    const org = await aiOrganisation(kit, 'ai-skill-h87');
     const stale = await staleToken(org.ceo);
+    const created = await post(stale, '', body('h87-target'));
+    expect(created.status).toBe(201);
+    const id = (created.body.skills as Array<{ id: string; name: string }>).find((s) => s.name === 'h87-target')!.id;
+    expect((await patch(stale, id, { label: 'No step-up', reason: 'stale session edit' })).status).toBe(200);
+    expect((await post(stale, `/${id}/deactivate`, { reason: 'stale session pause' })).status).toBe(200);
+    expect((await post(stale, '/builtin/crewflow-help/deactivate', { reason: 'stale session toggle' })).status).toBe(200);
+    expect(await rows(org.orgId)).toEqual([
+      expect.objectContaining({ name: 'crewflow-help', is_system: true, is_active: false }),
+      expect.objectContaining({ name: 'h87-target', is_active: false, label: 'No step-up', updated_by: org.ceo.userId }),
+    ]);
+    const [{ n }] = await kit.owner.query(`SELECT count(*)::int AS n FROM core.audit_log WHERE actor_user_id = $1 AND action = 'auth.step_up_failed'`, [org.ceo.userId]);
+    expect(n).toBe(0);
+
+    const im = await manager(kit, org.orgId, { initial: true });
+    const staleIm = await staleToken(im.id);
+    const before = await rows(org.orgId);
     for (const res of [
-      await post(stale, '', body('stale-create')),
-      await patch(stale, id, { label: 'stale', reason: 'stale probe' }),
-      await del(stale, id, { reason: 'stale probe' }),
-      await post(stale, `/${id}/deactivate`, { reason: 'stale probe' }),
-      await post(stale, '/builtin/crewflow-help/deactivate', { reason: 'stale probe' }),
+      await post(staleIm, '', body('im-create')),
+      await patch(staleIm, id, { label: 'not mine', reason: 'not mine' }),
+      await del(staleIm, id, { reason: 'not mine' }),
+      await post(staleIm, `/${id}/activate`, { reason: 'not mine' }),
+      await post(staleIm, '/builtin/crewflow-help/activate', { reason: 'not mine' }),
     ]) {
-      expect({ status: res.status, code: res.body.code }).toEqual({ status: 403, code: 'STEP_UP_REQUIRED' });
+      expect(res.status).toBe(404);
     }
-    expect(await rows(org.orgId)).toEqual([expect.objectContaining({ name: 'stepup-target', label: 'Label stepup-target', is_active: true })]);
-    const [{ n }] = await kit.owner.query(`SELECT count(*)::int AS n FROM core.audit_log WHERE actor_user_id = $1 AND action = 'auth.step_up_failed' AND metadata->>'action' = 'organisation.ai.skill.update'`, [org.ceo.userId]);
-    expect(n).toBe(5);
-    expect((await kit.http().post('/rest/v1/auth/step-up').set(bearer(stale)).set('Origin', ORIGIN).send({ currentPassword: org.ceo.password })).status).toBe(200);
-    expect((await post(stale, `/${id}/deactivate`, { reason: 'after step-up' })).status).toBe(200);
+    expect(await rows(org.orgId)).toEqual(before);
+
+    expect((await del(stale, id, { reason: 'stale session delete' })).status).toBe(200);
+    expect((await rows(org.orgId)).map((r: { name: string }) => r.name)).toEqual(['crewflow-help']);
   });
 
   it('T4-A2 no / short / long reason ⇒ 400; mass assignment (organisationId, isSystem, isActive, status, createdBy; name on PATCH) ⇒ 400, never applied', async () => {
