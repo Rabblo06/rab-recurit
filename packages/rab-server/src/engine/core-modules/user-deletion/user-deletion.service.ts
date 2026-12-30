@@ -9,10 +9,11 @@ import { AuthContext } from '../tenant/auth-context.interface';
 import { RefreshTokenService } from '../auth/token/services/refresh-token.service';
 import { AccountInviteService } from '../auth/services/account-invite.service';
 import { SecurityVersionService } from '../auth/services/security-version.service';
+import { IssuedRecoveryCodeStore } from '../auth/two-factor/two-factor-stores';
 import { FileService } from '../storage/file.service';
 import { StoredFile } from '../storage/entities/stored-file.entity';
 import { WorkspaceMembershipService } from '../tenant/workspace-membership.service';
-import { bindBusinessSchema, boundBusinessSchema, businessSearchPath, businessTables, CORE_BUSINESS_SCHEMA, restoreBusinessSchema, snapshotBusinessSchema } from '../tenant/business-tables';
+import { bindBusinessSchema, boundBusinessSchema, businessTables, CORE_BUSINESS_SCHEMA, restoreBusinessSchema, snapshotBusinessSchema } from '../tenant/business-tables';
 import { SchemaResolverService, WorkspaceRoutingError, workspaceSchemaName } from '../tenant/schema-resolver.service';
 import { clearWorkspaceUserReferences, workspaceRestrictReference } from '../core-references/workspace-user-references';
 import { isForeignKeyRefusal } from '../../../database/postgres/sqlstate';
@@ -103,6 +104,7 @@ export class UserDeletionService {
     private readonly workspaceMembership: WorkspaceMembershipService,
     private readonly accountInvite: AccountInviteService,
     private readonly fileService: FileService,
+    private readonly issuedCodes: IssuedRecoveryCodeStore,
   ) {}
 
   /**
@@ -195,7 +197,7 @@ export class UserDeletionService {
 
   /**
    * Soft delete (Twenty user.service.ts:275). In this transaction the account loses every way in and every membership:
-   * TOTP + recovery codes cleared (core.mfa_disable), security version bumped (every cached auth snapshot is stale at once),
+   * TOTP + recovery codes cleared (core.mfa_disable), live issued recovery codes revoked, security version bumped (every cached auth snapshot is stale at once),
    * workspace memberships suspended, roles and permission overrides removed, organisation membership revoked, every refresh
    * token / web session / push device revoked, open invites and password-reset links made unusable, OIDC identity links
    * removed, open e-mail cancelled, then status → deactivated (terminal; invite_expired keeps its own terminal status) and
@@ -206,6 +208,10 @@ export class UserDeletionService {
     const orgId = ctx.organisationId!;
     const nextStatus = this.softDeletedStatus(target.status);
     await manager.query(`SELECT core.mfa_disable($1::uuid)`, [target.id]);
+    // Admin sign-in like Twenty, PR 4 (TW-5 §5.4 revision 4): a live code a CEO or platform admin issued for this account
+    // is revoked here, never deleted (the table refuses DELETE; the row is the record of who issued it). The approved
+    // ISSUED_RECOVERY_CODE_REVOKE_LIVE_SQL, bound to this organisation.
+    await this.issuedCodes.revokeAllForUser(manager, target.id);
     await this.securityVersion.bumpUser(manager, target.id);
     await this.workspaceMembership.suspendForUser(manager, target.id);
     await manager.query(`DELETE FROM core.user_role WHERE user_id = $1 AND organisation_id = $2`, [target.id, orgId]);
@@ -332,8 +338,9 @@ export class UserDeletionService {
    * Part C1 (HWS-AUDIT.md §0.1, BROKEN 4.6), hard-delete path only: runs `visit` in EVERY scope the target can have rows
    * in (the bound scope, then for every candidate workspace W, with rab.workspace_id bound to W, its `core` copies and its
    * own READY schema) and returns the first non-null result. A schema of the organisation that exists but is not READY
-   * cannot be checked → UnverifiableWorkspace (soft delete instead). rab.workspace_id / search_path are restored on the
-   * success path; a throw rolls the savepoint back, GUCs included.
+   * cannot be checked → UnverifiableWorkspace (soft delete instead). rab.workspace_id is restored on the success path; a
+   * throw rolls the savepoint back, GUCs included. Recruit §8: search_path is never set here; each scope is named through
+   * the businessTables(manager) binding, which is switched and restored instead.
    */
   private async inEveryScope<T>(
     manager: EntityManager,
@@ -345,23 +352,17 @@ export class UserDeletionService {
     if (here !== null) return here;
     if (!ctx.organisationId || workspaceIds.size === 0) return null;
 
-    const [entry] = await manager.query<Array<{ ws: string | null; sp: string }>>(
-      `SELECT current_setting('rab.workspace_id', true) AS ws, current_setting('search_path') AS sp`,
-    );
-    // C2-0: the businessTables(manager) binding follows every search_path switch below and is restored with it.
+    const [entry] = await manager.query<Array<{ ws: string | null }>>(`SELECT current_setting('rab.workspace_id', true) AS ws`);
+    // C2-0: the businessTables(manager) binding follows every scope switch below and is restored with it.
     const entryBinding = snapshotBusinessSchema(manager);
 
-    // Restored from the binding when there was one (the same value the binder set; under the test-only trap the entry
-    // search_path is '' and cannot be re-set from its quoted text form), else from the entry setting, as before.
-    const restorePath = entryBinding.schema !== undefined ? businessSearchPath(entryBinding.schema) : entry?.sp ?? 'core';
-    const restoreSession = () =>
-      manager.query(`SELECT set_config('rab.workspace_id', $1, true), set_config('search_path', $2, true)`, [entry?.ws ?? '', restorePath]);
+    const restoreSession = () => manager.query(`SELECT set_config('rab.workspace_id', $1, true)`, [entry?.ws ?? '']);
     let restored = false;
     let found: T | null = null;
     try {
       for (const workspaceId of workspaceIds) {
         bindBusinessSchema(manager, CORE_BUSINESS_SCHEMA, workspaceId); // validated and recorded before set_config
-        await manager.query(`SELECT set_config('rab.workspace_id', $1, true), set_config('search_path', $2, true)`, [workspaceId, businessSearchPath(CORE_BUSINESS_SCHEMA)]);
+        await manager.query(`SELECT set_config('rab.workspace_id', $1, true)`, [workspaceId]);
         found = await visit({ label: `core:${workspaceId}` });
         if (found !== null) break;
         const schema = await this.checkableWorkspaceSchema(manager, workspaceId);
@@ -370,8 +371,7 @@ export class UserDeletionService {
           throw new UnverifiableWorkspace();
         }
         if (schema) {
-          bindBusinessSchema(manager, schema, workspaceId);
-          await manager.query(`SELECT set_config('search_path', $1, true)`, [businessSearchPath(schema)]);
+          bindBusinessSchema(manager, schema, workspaceId); // names only: rab.workspace_id is already this workspace
           found = await visit({ label: schema });
           if (found !== null) break;
         }
@@ -381,8 +381,8 @@ export class UserDeletionService {
     } finally {
       // C2-0 review #4: the businessTables binding is put back however the loop ends (a throw included).
       restoreBusinessSchema(manager, entryBinding);
-      // A JS-level throw (UnverifiableWorkspace / HardDeleteNotSafe) leaves the transaction usable, so search_path and
-      // rab.workspace_id are put back too (the hard-delete savepoint rollback would restore them anyway). Best effort: after
+      // A JS-level throw (UnverifiableWorkspace / HardDeleteNotSafe) leaves the transaction usable, so
+      // rab.workspace_id is put back too (the hard-delete savepoint rollback would restore them anyway). Best effort: after
       // a database error the transaction is aborted, this statement fails as well, and the ORIGINAL error propagates.
       if (!restored) await restoreSession().catch(() => undefined);
     }
