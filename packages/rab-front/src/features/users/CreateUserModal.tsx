@@ -97,7 +97,7 @@ function FormField({
   const generatedId = useId();
   const canAutoClone = !inputId && isValidElement(children) && !(children.props as Record<string, unknown>).id;
   const id = inputId ?? (canAutoClone ? generatedId : undefined);
-  const content = canAutoClone ? cloneElement(children as React.ReactElement, { id }) : children;
+  const content = canAutoClone ? cloneElement(children as React.ReactElement<{ id?: string }>, { id }) : children;
   return (
     <div className="field" ref={fieldRef as React.Ref<HTMLDivElement>}>
       <label htmlFor={id}>{label}{required ? ' *' : ''}</label>
