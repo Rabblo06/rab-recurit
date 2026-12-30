@@ -491,6 +491,42 @@ void main() {
       );
     });
 
+    testWidgets(
+      'a 403 on an old request\'s dated offers read clears every list (BUG-022)',
+      (tester) async {
+        final f = rosterFixture()
+          ..offersOutsideWindow = true
+          ..datedOffersForbidden = true;
+        final p = await mount(tester, f);
+        // The shell's own reads filled the lists before the detail opens.
+        expect(p.sentShifts, isNotEmpty);
+        expect(p.events, isNotEmpty);
+        expect(p.permissionLosses, 0);
+        Navigator.of(tester.element(find.byType(VenueManagerHome))).push(
+          MaterialPageRoute<void>(
+            builder: (_) => const VenueSentShiftDetail(shiftId: 'shift-0'),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          f.offerQueries.where((q) => q.containsKey('shiftDateFrom')),
+          hasLength(1),
+        );
+        expect(p.permissionLosses, 1);
+        expect(p.error, isNotNull, reason: 'the permission-denied state shows');
+        expect(p.events, isEmpty);
+        expect(p.offers, isEmpty);
+        expect(p.sentShifts, isEmpty);
+        expect(p.sentCounts, isEmpty);
+        expect(p.venues, isEmpty);
+        expect(p.jobRoles, isEmpty);
+        expect(p.capabilities, isEmpty);
+        // No stale response is left under the old request.
+        expect(find.text('Alice Example'), findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
     testWidgets('a request that is gone shows a clear message', (tester) async {
       final f = rosterFixture();
       await mount(

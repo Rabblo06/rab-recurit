@@ -171,6 +171,8 @@ class VenueFixture {
   /// from an unfiltered `/offers` (a request older than the window); an
   /// explicit seat-date filter replaces the window. Query of each `/offers`.
   bool offersOutsideWindow = false;
+  /// A dated `/offers` read (any explicit date filter) answers 403.
+  bool datedOffersForbidden = false;
   final offerQueries = <Map<String, String>>[];
   List<Map<String, dynamic>> get sent =>
       sentOverride ??
@@ -343,6 +345,9 @@ class VenueFixture {
           'sentAtFrom',
           'sentAtTo',
         ].any(params.containsKey);
+        if (dated && datedOffersForbidden) {
+          return http.Response('{"message":"Forbidden"}', 403);
+        }
         body = offersOutsideWindow && !dated
             ? {'data': <Map<String, dynamic>>[], 'total': 0}
             : {'data': offers, 'total': 3};
