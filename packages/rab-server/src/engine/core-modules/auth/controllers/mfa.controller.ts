@@ -8,7 +8,7 @@ import { EnvironmentService } from '../../environment/environment.service';
 import { AuthContext } from '../../tenant/auth-context.interface';
 import { authCookieModeFromEnv, clearAuthCookies } from '../constants/auth-cookie-policy';
 import { RateLimitRequired } from '../../throttler/rab-throttler.guard';
-import { AdminMfaResetDto, MfaCodeDto, MfaEnrolmentStartDto, MfaStepUpDto, MfaStepUpNowDto } from '../dto/mfa.dto';
+import { MfaCodeDto, MfaEnrolmentStartDto, MfaStepUpDto, MfaStepUpNowDto } from '../dto/mfa.dto';
 import { IssueRecoveryCodeDto } from '../dto/two-factor.dto';
 import { JwtAuthGuard } from '../guards/jwt-auth.guard';
 import { ManagerApplication } from '../guards/manager-application.decorator';
@@ -107,31 +107,17 @@ export class MfaController {
 }
 
 /**
- * Platform administrators only (PlatformAdminGuard here, and again inside `MfaManagementService.adminReset`), manager web
- * only. Account security step 1 (P4): a required `reason`; proof = the admin's password inline (+ own code only if the
- * admin is enrolled) or a fresh step-up grant of this session; a per-admin rate limit (ADMIN_MFA_RESET_LIMIT).
+ * Platform administrators only (PlatformAdminGuard), manager web only: routes about ANOTHER user's second factor.
+ * Owner decision 27 Dec 2026 ("remove the admin reset like Twenty"): there is no direct reset of another user's factor
+ * (the former `POST :userId/mfa/reset` is gone, so it answers 404). A user who lost their phone signs in with a recovery
+ * code: one of their own backup codes, or a one-time code a platform administrator issues below
+ * (`POST :userId/two-factor/recovery-code`). Twenty has no admin reset either.
  */
 @ManagerApplication()
 @Controller('rest/v1/admin/users')
 @UseGuards(JwtAuthGuard, PlatformAdminGuard)
 export class MfaAdminController {
-  constructor(
-    private readonly mfa: MfaManagementService,
-    private readonly issuedRecoveryCodes: IssuedRecoveryCodeService,
-  ) {}
-
-  @Post(':userId/mfa/reset')
-  @HttpCode(HttpStatus.OK)
-  @Throttle(MFA_THROTTLE)
-  @RateLimitRequired()
-  async reset(@AuthUser() ctx: AuthContext, @Param('userId', ParseUUIDPipe) userId: string, @Body() dto: AdminMfaResetDto, @Res({ passthrough: true }) response: Response) {
-    try {
-      return await this.mfa.adminReset(ctx, userId, { reason: dto.reason, currentPassword: dto.currentPassword, code: dto.code });
-    } catch (error) {
-      setRetryAfter(error, response);
-      throw error;
-    }
-  }
+  constructor(private readonly issuedRecoveryCodes: IssuedRecoveryCodeService) {}
 
   /**
    * Admin sign-in like Twenty, PR 4 (API contract 7.4b): a platform administrator issues a member a one-time recovery

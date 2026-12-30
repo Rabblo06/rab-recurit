@@ -1,7 +1,10 @@
 import { Module } from '@nestjs/common';
+import { APP_INTERCEPTOR } from '@nestjs/core';
 import { JwtModule } from '@nestjs/jwt';
 
 import { ThrottlerRedisClientModule } from '../throttler/throttler-redis-client.module';
+import { AwaitCacheDeletesInterceptor } from '../session-snapshot-cache/await-cache-deletes.interceptor';
+import { SessionSnapshotCacheService } from '../session-snapshot-cache/session-snapshot-cache.service';
 import { AuthController } from './controllers/auth.controller';
 import { GoogleAuthController } from './controllers/google-auth.controller';
 import { MicrosoftAuthController } from './controllers/microsoft-auth.controller';
@@ -70,6 +73,10 @@ import { IssuedRecoveryCodeStore, OrganisationTwoFactorRequirementStore, SqlIssu
     AuthCacheRedisClientProvider,
     AuthContextCacheService,
     UserSessionCacheService,
+    // Recruit §7 (H47 Y3): a request answers only after its session-cache deletes land (USER_SESSION_SNAPSHOT_CACHE_ENABLED only).
+    { provide: APP_INTERCEPTOR, useClass: AwaitCacheDeletesInterceptor },
+    // Recruit §7 PR B: the session-snapshot cache (USER_SESSION_SNAPSHOT_CACHE_ENABLED, default false).
+    SessionSnapshotCacheService,
     OrganisationAuthProvidersService,
     UserAuthIdentityService,
     OAuthTransactionStateService,
@@ -123,9 +130,12 @@ import { IssuedRecoveryCodeStore, OrganisationTwoFactorRequirementStore, SqlIssu
     SecurityVersionService,
     AuthContextCacheService,
     UserSessionCacheService,
+    SessionSnapshotCacheService,
     OrganisationAuthProvidersService,
     UserAuthIdentityService,
     StepUpReauthService,
+    // Owner H123: the own-email change asks the same policy whether an enrolment is required and missing.
+    LoginSecondFactorPolicyService,
     OAuthInvitationHandlerRegistry,
     // Redis checkpoint — Core/Workspace Metadata Cache: exported so EntityCacheModule can reuse
     // this exact fail-fast client (same REDIS_URL, same bounded-timeout config already tuned for
@@ -137,6 +147,8 @@ import { IssuedRecoveryCodeStore, OrganisationTwoFactorRequirementStore, SqlIssu
     IssuedRecoveryCodeService,
     // UserDeletionService revokes a deleted account's live issued codes in the soft-delete transaction (TW-5 §5.4 rev 4).
     IssuedRecoveryCodeStore,
+    // #557 delta review I1: EmailChangeService.confirm reads the switch again inside its transaction (FOR SHARE).
+    OrganisationTwoFactorRequirementStore,
   ],
 })
 export class AuthModule {}
