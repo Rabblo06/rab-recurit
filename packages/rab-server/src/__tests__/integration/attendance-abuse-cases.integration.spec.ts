@@ -26,7 +26,7 @@ import { clearThrottleState } from './helpers/throttle-state';
 import { generateFixturePassword } from './helpers/fixture-password';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
-import { businessSchema, businessTable, businessTableOf, siblingTable } from './helpers/hws-fixtures';
+import { businessSchema, businessTable, businessTableOf, readyBusinessTables, siblingTable } from './helpers/hws-fixtures';
 import { businessTables } from '../../engine/core-modules/tenant/business-tables';
 
 const FIXTURE_PASSWORD = generateFixturePassword();
@@ -1160,8 +1160,9 @@ describeIfDb('attendance abuse cases (integration)', () => {
   });
 
   it('a query with no tenant context bound returns zero rows', async () => {
-    const rows = await dataSource.manager.query(`SELECT * FROM core.attendance`);
-    expect(rows).toEqual([]);
+    for (const table of await readyBusinessTables(adminDataSource, 'attendance')) {
+      expect(await dataSource.manager.query(`SELECT * FROM ${table}`)).toEqual([]);
+    }
   });
 
   it('clock-in and clock-out both write an audit entry attributing the real actor', async () => {
