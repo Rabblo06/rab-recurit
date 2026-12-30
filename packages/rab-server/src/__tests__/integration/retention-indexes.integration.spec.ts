@@ -2,11 +2,11 @@ import 'reflect-metadata';
 import { Client } from 'pg';
 
 import { integrationTestDatabase, integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
-import { RetentionIndexes1786724550000 } from '../../database/typeorm/core/migrations/1786724550000-RetentionIndexes';
+import { RetentionIndexes1786724850000 } from '../../database/typeorm/core/migrations/1786724850000-RetentionIndexes';
 import { RETENTION_INDEX_PROBE_SQL, RETENTION_INDEXES, retentionIndexMismatches } from '../../database/typeorm/core/retention-indexes-sql';
 
 /**
- * Phase D-1 retention (SQL-REVIEW §93.0, RetentionIndexes1786724550000), on the CI database built from migrations
+ * Phase D-1 retention (SQL-REVIEW §93.0, RetentionIndexes1786724850000), on the CI database built from migrations
  * (PostgreSQL 16/17/18):
  *  - both indexes exist, valid and ready, with exactly the approved definition, owned by their table's owner;
  *  - the migration is re-runnable outside a transaction (no CREATE or DROP on the built state);
@@ -49,7 +49,7 @@ describeIfDb('Phase D-1 retention indexes (§93.0)', () => {
         return (await admin.query(sql, params)).rows;
       },
     };
-    await new RetentionIndexes1786724550000().up(runner as never);
+    await new RetentionIndexes1786724850000().up(runner as never);
     expect(sent.filter((s) => /^(CREATE|DROP) INDEX/.test(s))).toEqual([]);
   });
 

@@ -16217,7 +16217,7 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **SQL:** none. **Server:** no change.
 - **Tests:** `cache-policy.spec.tsx` (also: unclassified keys fail closed; key-factory keys swept; widened sensitive-segment sweep), `normalized-cache.spec.tsx`, `focus-marking.spec.tsx`, `features/venues/CreateVenueDrawer.spec.tsx` (edit updates every cached list without a refetch), `RoleEditor.spec.tsx` (a cached definition with a since-removed permission is never shown, editable or saved), `PayrollRunsView.spec.tsx` (a cached payroll.approve never shows Finalise), `AiAgentsU6.spec.tsx` (the agent role saves from the fresh flags), `ShiftApprovalDrawer.spec.tsx` (a cached pay rate never shows beside Approve).
 
-## 2026-12-27 — Phase D-1 retention indexes (SQL-REVIEW §93.0, owner H49 "as listed", 26 Dec; branch retention/d1-indexes; migration RetentionIndexes1786724550000; indexes only, no purge)
+## 2026-12-27 — Phase D-1 retention indexes (SQL-REVIEW §93.0, owner H49 "as listed", 26 Dec; branch retention/d1-indexes; migration RetentionIndexes1786724850000; indexes only, no purge)
 
 - **What:** two read paths for the future notification (N1/N2) and login-history (N4) purges: `notification_org_created_idx ON core.notification (organisation_id, created_at)` and `login_history_created_at_idx ON core.login_history (created_at)`. Nothing is deleted, and nothing is purged by this change. The purges are a separate PR, and every mode ships off.
 - **Threats considered:**

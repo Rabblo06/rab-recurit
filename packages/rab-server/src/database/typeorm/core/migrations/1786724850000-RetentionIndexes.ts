@@ -28,8 +28,8 @@ import { RETENTION_INDEX_PROBE_SQL, RETENTION_INDEXES, RetentionIndex, Retention
  *    plain DROP, bounded by SET LOCAL lock_timeout = '5s' so it never queues sign-ins behind a long transaction.
  * Listed in NON_TRANSACTIONAL_MIGRATIONS.
  */
-export class RetentionIndexes1786724550000 implements MigrationInterface {
-  name = 'RetentionIndexes1786724550000';
+export class RetentionIndexes1786724850000 implements MigrationInterface {
+  name = 'RetentionIndexes1786724850000';
   transaction = false;
 
   public async up(queryRunner: QueryRunner): Promise<void> {

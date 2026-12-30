@@ -1,10 +1,10 @@
 import { QueryRunner } from 'typeorm';
 
-import { RetentionIndexes1786724550000 } from './migrations/1786724550000-RetentionIndexes';
+import { RetentionIndexes1786724850000 } from './migrations/1786724850000-RetentionIndexes';
 import { RETENTION_INDEXES, retentionIndexMismatches } from './retention-indexes-sql';
 
 /**
- * RetentionIndexes1786724550000 (SQL-REVIEW §93.0): CONCURRENTLY only, the INVALID-retry handling, a same-named index
+ * RetentionIndexes1786724850000 (SQL-REVIEW §93.0): CONCURRENTLY only, the INVALID-retry handling, a same-named index
  * recognised by its definition (never by name only), the owner post-check and per-table authority. Unit test with a
  * recording QueryRunner (no database); the real build is pinned by retention-indexes.integration.spec.ts.
  */
@@ -43,8 +43,8 @@ function runner(isTransactionActive: boolean, existing: Record<string, Row> = {}
   return { qr: { isTransactionActive, query } as unknown as QueryRunner, sql };
 }
 
-describe('RetentionIndexes1786724550000', () => {
-  const migration = new RetentionIndexes1786724550000();
+describe('RetentionIndexes1786724850000', () => {
+  const migration = new RetentionIndexes1786724850000();
 
   it('is a transaction = false migration with exactly the two §93.0 indexes', () => {
     expect(migration.transaction).toBe(false);

@@ -1,6 +1,6 @@
 // sql-injection-reviewed-file: SQL definition module (database layer). No interpolation: fixed index definitions and one parameterised catalog probe.
 /**
- * FROZEN with migration RetentionIndexes1786724550000 (never edited after merge; a change is a new file + migration).
+ * FROZEN with migration RetentionIndexes1786724850000 (never edited after merge; a change is a new file + migration).
  * Phase D-1 retention (SQL-REVIEW §93.0, owner H49): the two indexes the notification and login-history purges scan, and
  * the catalog probe that recognises them by definition (owner decision A1, 2026-12-19), not by name only.
  */

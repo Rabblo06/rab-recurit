@@ -32,7 +32,7 @@
  *      list is owner-login/non-transactional-migrations.ts NON_TRANSACTIONAL_MIGRATIONS, sixteen today, checked against the
  *      migration sources by its spec: 1786676100000, 1786719810000, 1786719920000, 1786719950000, 1786720110000,
  *      1786721090000, 1786721320000, 1786721430000, 1786721440000, 1786721450000,
- *      1786724310000, 1786724340000, 1786724350000, 1786724410000, 1786724520000, 1786724550000.)
+ *      1786724310000, 1786724340000, 1786724350000, 1786724410000, 1786724520000, 1786724850000.)
  *
  * Owner-login architecture (owner decision 2026-11-04, PR 3): the path is chosen by the SESSION LOGIN, never by an
  * environment switch.
