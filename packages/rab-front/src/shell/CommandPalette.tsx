@@ -2,6 +2,7 @@ import { SearchField } from '../shared/components/arc/search-field/search-field'
 import { OPERATIONAL_OBJECTS } from './operational-objects';
 import { useState, useEffect, useMemo, useRef } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
+import { usePreloadIntent } from '../shared/lib/query/preload-intent';
 import {
   IconSearch, IconClock, IconChartPie, IconUsers, IconBuildingSkyscraper, IconChecklist,
   IconCalendarMonth, IconCash, IconMapPin, IconHistory, IconSettings,
@@ -18,6 +19,8 @@ type Command = {
   section: string;
   Icon: any;
   hint?: string;
+  /** The page this command opens, if any: highlighting the command (hover or arrow keys) preloads its code (§2). */
+  to?: string;
   run: () => void;
 };
 
@@ -40,6 +43,7 @@ export default function CommandPalette({ open, onClose, onOpenSearch, onOpenTime
   }, [open]);
 
   const go = (to: string) => { onClose(); nav(to); };
+  const link = (to: string) => ({ to, run: () => go(to) });
   // Navigate to the page, then open its create modal once the route has rendered.
   const create = (to: string, event: string, detail?: any) => {
     onClose();
@@ -51,17 +55,17 @@ export default function CommandPalette({ open, onClose, onOpenSearch, onOpenTime
     // Ask AI (U2): only when the server confirmed AI eligibility (the shell passes onAskAi then).
     ...(onAskAi ? [{ id: 'ask-ai', label: 'Ask AI', section: 'Navigation', Icon: IconSparkles, hint: askAiShortcutLabel(), run: () => { onClose(); onAskAi(); } }] : []),
     // Navigation
-    { id: 'nav-up-next', label: 'Go to Up next', section: 'Navigation', Icon: IconClock, run: () => go('/up-next') },
-    ...Object.entries(OPERATIONAL_OBJECTS).map(([id, object]) => ({ id: 'nav-' + id, label: 'Go to ' + object.label, section: 'Operational views', Icon: IconChecklist, run: () => go(object.to) })),
-    { id: 'nav-dashboard',  label: 'Go to Dashboard',  section: 'Navigation', Icon: IconChartPie,            run: () => go('/') },
-    { id: 'nav-users',      label: 'Go to Users',       section: 'Navigation', Icon: IconUsers,               run: () => go('/users') },
-    { id: 'nav-shifts',     label: 'Go to Shifts',      section: 'Navigation', Icon: IconBuildingSkyscraper,  run: () => go('/shifts') },
-    { id: 'nav-offers',     label: 'Go to Offers',      section: 'Navigation', Icon: IconChecklist,           run: () => go('/offers') },
-    { id: 'nav-calendar',   label: 'Go to Calendar',    section: 'Navigation', Icon: IconCalendarMonth,       run: () => go('/calendar') },
-    { id: 'nav-payroll',    label: 'Go to Payroll',     section: 'Navigation', Icon: IconCash,                run: () => go('/payroll') },
-    { id: 'nav-venues',     label: 'Go to Venues',      section: 'Navigation', Icon: IconMapPin,              run: () => go('/venues') },
-    { id: 'nav-audit',      label: 'Go to Audit Log',   section: 'Navigation', Icon: IconHistory,             run: () => go('/audit') },
-    { id: 'nav-settings',   label: 'Go to Settings',    section: 'Navigation', Icon: IconSettings,            run: () => go('/settings') },
+    { id: 'nav-up-next', label: 'Go to Up next', section: 'Navigation', Icon: IconClock, ...link('/up-next') },
+    ...Object.entries(OPERATIONAL_OBJECTS).map(([id, object]) => ({ id: 'nav-' + id, label: 'Go to ' + object.label, section: 'Operational views', Icon: IconChecklist, ...link(object.to) })),
+    { id: 'nav-dashboard',  label: 'Go to Dashboard',  section: 'Navigation', Icon: IconChartPie,            ...link('/') },
+    { id: 'nav-users',      label: 'Go to Users',       section: 'Navigation', Icon: IconUsers,               ...link('/users') },
+    { id: 'nav-shifts',     label: 'Go to Shifts',      section: 'Navigation', Icon: IconBuildingSkyscraper,  ...link('/shifts') },
+    { id: 'nav-offers',     label: 'Go to Offers',      section: 'Navigation', Icon: IconChecklist,           ...link('/offers') },
+    { id: 'nav-calendar',   label: 'Go to Calendar',    section: 'Navigation', Icon: IconCalendarMonth,       ...link('/calendar') },
+    { id: 'nav-payroll',    label: 'Go to Payroll',     section: 'Navigation', Icon: IconCash,                ...link('/payroll') },
+    { id: 'nav-venues',     label: 'Go to Venues',      section: 'Navigation', Icon: IconMapPin,              ...link('/venues') },
+    { id: 'nav-audit',      label: 'Go to Audit Log',   section: 'Navigation', Icon: IconHistory,             ...link('/audit') },
+    { id: 'nav-settings',   label: 'Go to Settings',    section: 'Navigation', Icon: IconSettings,            ...link('/settings') },
     // Create
     { id: 'new-manager',       label: 'New Manager',        section: 'Create', Icon: IconUserStar,
       run: () => { onClose(); document.dispatchEvent(new CustomEvent('open-create-user', { detail: { role: 'manager', title: 'Create manager' } })); } },
@@ -70,14 +74,14 @@ export default function CommandPalette({ open, onClose, onOpenSearch, onOpenTime
     { id: 'new-user',          label: 'New User',           section: 'Create', Icon: IconUserPlus,
       run: () => { onClose(); document.dispatchEvent(new CustomEvent('open-create-user', { detail: { role: 'staff', title: 'Create user' } })); } },
     { id: 'new-shift',         label: 'New Shift',          section: 'Create', Icon: IconPlus,
-      run: () => create('/shifts', 'open-create-placement') },
+      to: '/shifts', run: () => create('/shifts', 'open-create-placement') },
     { id: 'new-venue',         label: 'New Venue',          section: 'Create', Icon: IconMapPin,
-      run: () => create('/venues', 'open-create-venue') },
+      to: '/venues', run: () => create('/venues', 'open-create-venue') },
     // Payroll records are computed from completed shifts; calendar events come from shifts.
     { id: 'new-payroll',       label: 'New Payroll Record', section: 'Create', Icon: IconCash,
-      run: () => go('/payroll') },
+      ...link('/payroll') },
     { id: 'new-calendar',      label: 'New Calendar Event', section: 'Create', Icon: IconCalendarMonth,
-      run: () => create('/shifts', 'open-create-placement') },
+      to: '/shifts', run: () => create('/shifts', 'open-create-placement') },
     // Search
     { id: 'search-users',      label: 'Search Users',      section: 'Search', Icon: IconSearch, hint: '/', run: () => { onClose(); onOpenSearch(); } },
     { id: 'search-shifts',     label: 'Search Shifts',     section: 'Search', Icon: IconSearch, hint: '/', run: () => { onClose(); onOpenSearch(); } },
@@ -85,17 +89,17 @@ export default function CommandPalette({ open, onClose, onOpenSearch, onOpenTime
     { id: 'search-venues',     label: 'Search Venues',     section: 'Search', Icon: IconSearch, hint: '/', run: () => { onClose(); onOpenSearch(); } },
     // Admin / system
     { id: 'view-timeline', label: 'View Timeline Activities', section: 'Admin', Icon: IconTimelineEvent, run: () => { onClose(); onOpenTimeline(); } },
-    { id: 'view-audit',    label: 'View Audit Log',           section: 'Admin', Icon: IconHistory,        run: () => go('/audit') },
+    { id: 'view-audit',    label: 'View Audit Log',           section: 'Admin', Icon: IconHistory,        ...link('/audit') },
     // TODO: implement real import/export and a deleted-records view when backend support lands.
-    { id: 'import',        label: 'Import Data',              section: 'Admin', Icon: IconFileImport,     run: () => go('/settings') },
-    { id: 'export',        label: 'Export View',              section: 'Admin', Icon: IconFileExport,     run: () => go('/settings') },
-    { id: 'deleted',       label: 'See Deleted Records',      section: 'Admin', Icon: IconTrash,          run: () => go('/users') },
+    { id: 'import',        label: 'Import Data',              section: 'Admin', Icon: IconFileImport,     ...link('/settings') },
+    { id: 'export',        label: 'Export View',              section: 'Admin', Icon: IconFileExport,     ...link('/settings') },
+    { id: 'deleted',       label: 'See Deleted Records',      section: 'Admin', Icon: IconTrash,          ...link('/users') },
     // Real settings routes (App.tsx). A `/settings#…` fragment is ignored by the router and lands on Profile.
     // "General" is the page Settings → Workspace → General opens (SettingsSidebar), not the read-only org page; roles live
     // on Settings → Workspace → Members → Roles (the sidebar links nothing to the standalone roles route).
-    { id: 'set-account',   label: 'Go to Account Settings',   section: 'Admin', Icon: IconUser,           run: () => go('/settings/account') },
-    { id: 'set-general',   label: 'Go to General Settings',   section: 'Admin', Icon: IconSettings,       run: () => go('/settings/my-workspace') },
-    { id: 'set-roles',     label: 'Go to Role/Permission Settings', section: 'Admin', Icon: IconShieldLock, run: () => go('/settings/workspace/members?tab=roles') },
+    { id: 'set-account',   label: 'Go to Account Settings',   section: 'Admin', Icon: IconUser,           ...link('/settings/account') },
+    { id: 'set-general',   label: 'Go to General Settings',   section: 'Admin', Icon: IconSettings,       ...link('/settings/my-workspace') },
+    { id: 'set-roles',     label: 'Go to Role/Permission Settings', section: 'Admin', Icon: IconShieldLock, ...link('/settings/workspace/members?tab=roles') },
   // eslint-disable-next-line react-hooks/exhaustive-deps
   ], [onClose, onOpenSearch, onOpenTimeline, onAskAi]);
 
@@ -136,6 +140,16 @@ export default function CommandPalette({ open, onClose, onOpenSearch, onOpenTime
     return out;
   }, [filtered]);
 
+  // Highlighting a command that opens a page (hover or arrow keys, not the default first row) = intent, like a hovered
+  // sidebar link: download that page's code (once) before Enter. Code only, never data: the palette lists every command
+  // whatever the user's permissions, so a data prefetch could ask the server for something it will refuse.
+  const preload = usePreloadIntent();
+  const highlight = (index: number) => {
+    setActive(index);
+    const to = filtered[index]?.to;
+    if (to) preload(to, { codeOnly: true });
+  };
+
   useEffect(() => {
     const el = listRef.current?.querySelector('.command-item.active');
     el?.scrollIntoView({ block: 'nearest' });
@@ -146,8 +160,8 @@ export default function CommandPalette({ open, onClose, onOpenSearch, onOpenTime
       <div
         style={{ display: 'flex', flexDirection: 'column', height: '100%' }}
         onKeyDown={e => {
-          if (e.key === 'ArrowDown') { e.preventDefault(); setActive(a => Math.min(a + 1, filtered.length - 1)); }
-          if (e.key === 'ArrowUp') { e.preventDefault(); setActive(a => Math.max(a - 1, 0)); }
+          if (e.key === 'ArrowDown') { e.preventDefault(); highlight(Math.max(Math.min(active + 1, filtered.length - 1), 0)); }
+          if (e.key === 'ArrowUp') { e.preventDefault(); highlight(Math.max(active - 1, 0)); }
           if (e.key === 'Enter' && filtered[active]) filtered[active].run();
         }}
       >
@@ -173,7 +187,7 @@ export default function CommandPalette({ open, onClose, onOpenSearch, onOpenTime
                     key={cmd.id}
                     className={`command-item${index === active ? ' active' : ''}`}
                     onClick={cmd.run}
-                    onMouseEnter={() => setActive(index)}
+                    onMouseEnter={() => highlight(index)}
                   >
                     <cmd.Icon size={15} stroke={1.8}/>
                     {cmd.label}
