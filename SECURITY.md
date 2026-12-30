@@ -81,10 +81,14 @@ promotion tightens it at once. The absolute lifetime is fixed when the session i
 **Sign-in limits** (`auth/services/login-attempt-limiter.service.ts`, Redis token bucket, keys hashed; test
 `login-attempt-limiter.integration.spec.ts`). The limits are checked before any account lookup, so unknown and real
 addresses behave the same:
-- **Per (email, IP):** a burst of `AUTH_LOGIN_EMAIL_IP_BURST`=5 refilling over `AUTH_LOGIN_EMAIL_IP_WINDOW_SECONDS`=900,
-  and `AUTH_LOGIN_EMAIL_IP_DAILY_LIMIT`=30 per 24 h.
-- **Account-wide:** a burst of `AUTH_LOGIN_ACCOUNT_BURST`=50 per `AUTH_LOGIN_ACCOUNT_WINDOW_SECONDS`=900. This applies
-  only to addresses that have not signed in to the account in the last `AUTH_LOGIN_KNOWN_IP_TTL_DAYS`=30.
+- **Per (email, IP):** a burst of `AUTH_LOGIN_EMAIL_IP_BURST`=10 refilling over `AUTH_LOGIN_EMAIL_IP_WINDOW_SECONDS`=900.
+- **Per IP, across all emails:** a burst of `AUTH_LOGIN_IP_BURST`=50 per `AUTH_LOGIN_IP_WINDOW_SECONDS`=900. IPv6
+  addresses count by their /64.
+- **Account-wide:** a burst of `AUTH_LOGIN_ACCOUNT_BURST`=100 per `AUTH_LOGIN_ACCOUNT_WINDOW_SECONDS`=900. This applies
+  only to addresses that have not signed in to the account in the last `AUTH_LOGIN_KNOWN_IP_TTL_DAYS`=30 (a deliberate
+  difference from Twenty, which has no such exemption).
+- These are Twenty's limits (owner decision 2026-12-26). A successful sign-in refunds the token it spent, and a
+  completed password reset refills the account-wide bucket. The old 30-per-day (email, IP) tier was removed.
 - **Refusal:** 429 `LOGIN_RATE_LIMITED` with Retry-After. Nothing is locked indefinitely: the old per-email "10 in
   15 min" hard lockout was removed (D-A1).
 - **Fail closed:** if Redis is unavailable, sign-in is refused with 503 `RATE_LIMIT_UNAVAILABLE`.
@@ -100,18 +104,20 @@ addresses behave the same:
 - **Challenge limits:** a challenge lasts `AUTH_MFA_CHALLENGE_TTL_SECONDS`=300, is single use, and allows
   `AUTH_MFA_CHALLENGE_MAX_ATTEMPTS`=5 attempts. Each user also has a burst of `AUTH_MFA_USER_ATTEMPTS_BURST`=10 per
   900 s across all challenges and step-ups. Codes cannot be replayed.
-- **Enforcement:** every flag defaults to **off** in code: `AUTH_MFA_ENFORCE_PLATFORM_ADMIN`, `_ORGANISATION_OWNER`,
-  `_INITIAL_MANAGER` and `_OTHER_WEB_USERS`. Production turns `AUTH_MFA_ENFORCE_PLATFORM_ADMIN` **on** (owner decision
-  2, 21 Nov 2026: `docker-compose.production.yml` defaults it to true and `env/runtime.env.example` sets it), and the
-  first-admin bootstrap refuses to run without it. A production API or Worker refuses to boot with it off, unless the
-  audited break-glass override `AUTH_MFA_PLATFORM_ADMIN_OVERRIDE_UNSAFE` (a written reason) is set. The other three stay off until the owner's scheduled rollout
-  (`packages/rab-docker/docs/release/OWNER-LOGIN-DEPLOYMENT.md`, "Two-step sign-in (MFA) rollout").
-- **Mobile:** mobile sign-ins are **not** challenged (`AUTH_MFA_MOBILE_POLICY`=exempt).
+- **Requirement (owner rules R.1, 26 Dec 2026; THREAT-MODEL.md, "Admin sign-in like Twenty, PR 7" entry):** two-factor is optional for
+  everyone, platform admins included, like Twenty. There is no server-wide switch: the old `AUTH_MFA_ENFORCE_*` and
+  `AUTH_MFA_PLATFORM_ADMIN_OVERRIDE_UNSAFE` settings and the production boot refusal are gone, and a server that still
+  sets them only logs a warning naming them. The only requirement is an organisation's "Require two-factor" switch:
+  while it is on, that organisation's members must enrol and cannot turn two-factor off.
+- **Fresh code for admin rights:** granting or revoking platform-admin rights needs the acting admin's own two-factor
+  and a fresh code (R.4).
+- **Mobile:** an enrolled account is challenged on every app, mobile included, and the organisation switch covers
+  every app. The old mobile exemption (`AUTH_MFA_MOBILE_POLICY`) is retired with the other switches.
 - **Managing MFA:** turning it off or regenerating codes always needs the password and a current code.
 - **Step-up:** a grant lasts `AUTH_STEP_UP_WINDOW_SECONDS`=300. The older password-only step-up actions still accept
   the password alone unless `AUTH_STEP_UP_MFA_FOR_LEGACY_ACTIONS`=true.
-- **Admin reset:** a platform administrator can reset another user's MFA. The reset is audited and revokes the target's
-  sessions.
+- **No admin reset:** nobody can reset another user's MFA (owner decision 27 Dec 2026, like Twenty; the former
+  `POST /rest/v1/admin/users/:userId/mfa/reset` answers 404). A user who lost their phone signs in with a recovery code.
 
 **Key separation** (wave 2, `secret-encryption/keyring.util.ts`; see the secrets table above):
 - Each key role is derived from `APP_SECRET` by HKDF under its own purpose label, unless a dedicated key is configured.
@@ -154,7 +160,7 @@ default **off**, on in dev):
 - **Reserved labels:** served as the default host, and never trusted.
 - **Cross-host login handoff** (`AUTH_LOGIN_HANDOFF_ENABLED`, default off; on in dev):
   - A sign-in on a host other than the user's canonical workspace host issues no session there. It returns a
-    single-use 256-bit handoff, stored as SHA-256 and valid for `AUTH_LOGIN_HANDOFF_TTL_SECONDS`=30.
+    single-use 256-bit handoff, stored as SHA-256 and valid for `AUTH_LOGIN_HANDOFF_TTL_SECONDS`=900 (15 minutes, one use, like Twenty; H65).
   - The handoff is bound to that workspace host and is exchanged there, with a trusted Origin. The exchange revokes
     the source session.
   - A handoff presented on the default host or an unknown host is refused before lookup and is not consumed.
@@ -191,8 +197,9 @@ default **off**, on in dev):
 
 ## Known gaps / not enabled by default
 
-- **MFA:** the enforcement flags are off, and mobile sign-ins are not challenged (`AUTH_MFA_MOBILE_POLICY=exempt`). The
-  owner decisions are open in `WAVES_4_5_VALIDATION_REPORT.md` §7.
+- **MFA:** optional by design (owner rules R.1, 26 Dec 2026; THREAT-MODEL.md, "Admin sign-in like Twenty, PR 7" entry): an account without two-factor,
+  platform admins included, is protected by its password and the sign-in limits only, unless its organisation's
+  "Require two-factor" switch is on.
 - **Key and cookie hardening:** `__Host-` cookies, mandatory key separation and `APP_JWT_LEGACY_VERIFY_ENABLED=false`
   are off by default. Each is an owner decision per environment.
 - **Host routing and the login handoff:** on in dev only. The production compose keeps them off until the production
