@@ -17721,3 +17721,32 @@ Reversal:   unset the four variables.
   - offline: the error shows at once, and coming back online sends no later POST.
 
   `features/auth/mfa/MfaChallengeStep.spec.tsx`: a 20-character issued code (any case, spaces or dashes) is sent normalized; 19 and 21 characters keep the button disabled and a forced submit sends nothing. The 16-character tests are unchanged.
+
+## 2026-12-26 (reworked 2026-12-27) — Android: turning off your own two-factor signs you out on all devices; never while the organisation requires it (owner rules R.1, 26 Dec 21:00, which replace H67 (2a); branch tw-fe/h67-turn-off-android; client only, no SQL)
+
+- **Surface (`packages/rab-mobile`):**
+  - `lib/features/security/two_factor/two_factor_api.dart`: `disable` returns `true` only for 200 `{signedOut: true}`. `MFA_REQUIRED_BY_ORGANISATION`, and an older server's `MFA_REQUIRED_BY_POLICY`, both read "Your organisation requires two-factor authentication for your account, so it can't be turned off."
+  - `change_two_factor_screens.dart`: the warning "Your authenticator and recovery codes will stop working. You'll be signed out on all devices." is shown before every turn-off is confirmed, and there is a new `TurnOffOutcome`.
+  - `lib/features/profile/security_screen.dart`: while enforced, there is no "Turn off 2FA" and the card says why. On `signedOut` it calls `AuthProvider.endSessionEndedByServer()` and skips the status re-read.
+  - `lib/core/auth/auth_provider.dart`: `endSessionEndedByServer()`.
+  - The server side is tw-be's. Same contract and reasoning as the web (#518) and iPhone (#520) entries.
+- **Twenty reference (main 1cfdd015):** `DeleteTwoFactorAuthenticationMethod.tsx:76-77` and `:103-110` (warning copy). Crewflow is stricter by owner rule: the switch blocks turn-off, and turning off ends every session.
+- **Actor → action → consequence considered:**
+  - *A member turns two-factor off to dodge the organisation's rule:* the card offers no way, and a stale screen's request is refused by the server (403). It is shown on the screen and never signs out.
+  - *A thief with an unlocked phone turns two-factor off:* it needs the password and a current code, and every session, the thief's included, ends at once.
+  - *A stale cached status, or a malformed body:* only a literal `true` signs out. An older server's 204 keeps the session and re-reads the status. A revoked session the app failed to notice still ends on its next 401.
+  - *Signing out after the server already revoked:* `endSessionEndedByServer()` sends nothing (no `/auth/logout`).
+    - It moves the session generation on.
+    - It clears the pending challenge, the user, the stored tokens and the session user id.
+    - It keeps the remembered account (as `logout()` does) and shows no "session expired" notice.
+  - *A wrong code or a wrong password:* shown on the screen, never a sign-out.
+- **Tests:**
+  - `test/account_security_test.dart`:
+    - the enforced card has no "Turn off" and says why;
+    - the warning is shown before any request;
+    - `{signedOut: true}` signs out at once, with no status re-read and no "is off" snack;
+    - an older server's 204 keeps the session;
+    - only a literal `true` signs out;
+    - a wrong code, and both organisation refusal codes, never sign out and show the text.
+  - `test/biometric_logout_test.dart`: no request at all, tokens gone, remembered account kept.
+  - The four `disable` goldens are regenerated (the warning gained its second sentence; nothing else changed).
