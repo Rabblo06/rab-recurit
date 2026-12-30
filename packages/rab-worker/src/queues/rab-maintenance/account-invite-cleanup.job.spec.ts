@@ -115,15 +115,21 @@ describe('account invite cleanup — F-1 definer path (WORKER_INVITE_AUTO_DELETE
     expect(h.statements.some((s) => /core\.platform_admin|core\.refresh_token|FROM core\.manager_workspace/.test(s.sql))).toBe(false);
     // Workspace history checks ran bound to the candidate's own organisation and workspace (only ORG's workspace).
     // Recruit §8 (S8-3b) + §158: the scope binds carry the two rab.* GUCs as parameters plus the FIXED transaction-local
-    // pin; the only statements that touch search_path are the four §158 texts, byte for byte (never a bound path).
-    const binds = h.statements
-      .filter((s) => s.sql.startsWith(`SELECT set_config('rab.organisation_id',$1,true), set_config('rab.workspace_id',$2,true)`))
-      .map((s) => s.params);
-    expect(binds.length).toBeGreaterThan(0);
+    // pin. Review L-1 (#586): EVERY rab.* scope bind, in either spacing form, must be exactly one of the §158 After texts (a
+    // bind that loses its pin, S2/S4 restores included, fails here), and both forms are seen: U(11) is deleted, so
+    // findBlockingDependency (S1 per scope, S2 restore) and clearLevel22WorkspaceReferences (S3 for WS, S4 restore) both ran.
+    const scopeBinds = h.statements.filter(
+      (s) => s.sql.startsWith(`SELECT set_config('rab.organisation_id',`) && s.sql.includes(`set_config('rab.workspace_id',`),
+    );
+    for (const s of scopeBinds) expect(SECTION_158_STATEMENTS).toContain(s.sql);
+    const [S1_S2, S3_S4] = SECTION_158_STATEMENTS;
+    expect(scopeBinds.filter((s) => s.sql === S1_S2).length).toBeGreaterThanOrEqual(2); // S1 + S2
+    expect(scopeBinds.filter((s) => s.sql === S3_S4).length).toBeGreaterThanOrEqual(2); // S3 + S4
+    const binds = scopeBinds.map((s) => s.params);
     expect(binds.every((params) => params.length === 2)).toBe(true);
+    // The only statements that touch search_path are those binds (never a bound path, never another value).
     const searchPathStatements = h.statements.filter((s) => s.sql.includes(`search_path`)).map((s) => s.sql);
-    expect(searchPathStatements.length).toBeGreaterThan(0);
-    for (const sql of searchPathStatements) expect(SECTION_158_STATEMENTS).toContain(sql);
+    expect(searchPathStatements).toEqual(scopeBinds.map((s) => s.sql));
     expect(binds.map((params) => params.slice(0, 2))).toContainEqual([ORG, WS]);
     expect(binds.map((params) => params.slice(0, 2))).not.toContainEqual([OTHER_ORG, OTHER_WS]);
     // Deletes only through the definer, never for a blocked candidate.

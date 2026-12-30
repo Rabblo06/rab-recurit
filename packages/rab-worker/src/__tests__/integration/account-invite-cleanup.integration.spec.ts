@@ -455,7 +455,7 @@ describeIfDb('account invite cleanup job (integration)', () => {
     expect(orphans.findings).toEqual([]);
   });
 
-  it('§158 (#587 review L-2): every scope bind in the cleanup transaction pins search_path to pg_catalog, pg_temp, even on a client whose own path is not pinned', async () => {
+  it('§158 (#587 review L-2): all four scope binds (S1/S2 restore and S3/S4 restore) pin search_path to pg_catalog, pg_temp, even on a client whose own path is not pinned', async () => {
     await expiredStaffInvite();
     // The read statement is #587 (a)'s RUNTIME_SEARCH_PATH_READ_SQL, byte for byte (no new SQL text).
     const READ = `SELECT pg_catalog.current_setting('search_path') AS search_path`;
@@ -483,12 +483,20 @@ describeIfDb('account invite cleanup job (integration)', () => {
           ),
         ),
     };
-    await runAccountInviteCleanupCycle(observed as unknown as DataSource, AUTO_DELETE_ON);
-    expect(seen.length).toBeGreaterThan(0);
+    const result = await runAccountInviteCleanupCycle(observed as unknown as DataSource, AUTO_DELETE_ON);
+    // The invitee is deleted, so both functions ran: findBlockingDependency (S1 per scope, S2 in its finally) and, after the
+    // delete, clearLevel22WorkspaceReferences (S3 per workspace, S4 at the end).
+    expect(result.deleted).toBeGreaterThanOrEqual(1);
+    // Review L-1 (#586): EVERY rab.* scope bind is one of the §158 After texts byte for byte (a bind that lost its pin, or
+    // changed its spacing, fails here), and the path read right after EACH of them, restores included, is the pin.
+    const S1_S2 = `SELECT set_config('rab.organisation_id',$1,true), set_config('rab.workspace_id',$2,true), set_config('search_path', 'pg_catalog,pg_temp', true)`;
+    const S3_S4 = `SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true), set_config('search_path', 'pg_catalog,pg_temp', true)`;
     for (const s of seen) {
-      expect(s.bind.endsWith(`, set_config('search_path', 'pg_catalog,pg_temp', true)`)).toBe(true);
-      expect(s.searchPath).toMatch(/^pg_catalog,\s*pg_temp$/);
+      expect([S1_S2, S3_S4]).toContain(s.bind);
+      expect([s.bind, s.searchPath]).toEqual([s.bind, expect.stringMatching(/^pg_catalog,\s*pg_temp$/)]);
     }
+    expect(seen.filter((s) => s.bind === S1_S2).length).toBeGreaterThanOrEqual(2); // S1 (each scope) + S2 (restore)
+    expect(seen.filter((s) => s.bind === S3_S4).length).toBeGreaterThanOrEqual(2); // S3 (each workspace) + S4 (restore)
     // Transaction-local: the client's own path is back once the cleanup transaction ends.
     const [{ search_path: after }] = await adminDataSource.manager.query<Array<{ search_path: string }>>(READ);
     expect(after).toBe(before);
