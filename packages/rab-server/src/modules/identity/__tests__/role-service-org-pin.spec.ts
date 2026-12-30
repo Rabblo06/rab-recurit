@@ -45,8 +45,7 @@ describe('RoleService organisation pin (BUG-032, H78)', () => {
     const tenantContext = { runInTenantContext: jest.fn(async (_ctx: AuthContext, fn: (m: EntityManager) => Promise<unknown>) => fn(manager)) };
     const permissions = { userHasPermissionTx: jest.fn(async () => true) };
     const memberRolePolicy = { permissionKeysTx: jest.fn(async () => []) };
-    const stepUp = { assertRecentStepUp: jest.fn(async () => undefined) };
-    const service = new RoleService(tenantContext as never, {} as never, {} as never, permissions as never, memberRolePolicy as never, stepUp as never);
+    const service = new RoleService(tenantContext as never, {} as never, {} as never, permissions as never, memberRolePolicy as never);
     return { service, queries, finds, findOnes };
   }
 

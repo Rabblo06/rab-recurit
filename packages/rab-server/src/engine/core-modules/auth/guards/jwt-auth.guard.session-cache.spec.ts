@@ -79,6 +79,8 @@ function make(opts: { cached?: boolean; enabled?: boolean; snapshot?: () => Prom
     dataSource as never,
     env as never,
     (opts.realCache ?? userSessionCache) as never,
+    // #509 (PR 7): the platform-admin identity proxy is off here; this is the verdict the real service returns then.
+    { check: jest.fn(async () => ({ verdict: 'not_required' as const })) } as never,
   );
   const request = { cookies: { crewflow_session: TOKEN }, headers: {} as Record<string, string>, method: 'GET', path: '/rest/v1/auth/me' };
   const context = { switchToHttp: () => ({ getRequest: () => request }), getHandler: () => function handler() {}, getClass: () => class Controller {} };
