@@ -6,7 +6,7 @@ import {
   EnrolmentMaterial,
   minutesLabel,
   normalizeRecoveryCode,
-  RECOVERY_CODE_LENGTH,
+  isRecoveryCodeLength,
   RECOVERY_CODE_MAX_INPUT,
   SecondFactorChallenge,
   secondFactorChallengeOf,
@@ -72,8 +72,9 @@ const SUPPORT_CAPTION = (
  * `MFA_RATE_LIMITED` → too many attempts with the server's retry time. The session cookies are set by the server only
  * when this step succeeds.
  *
- * `enroll` (an enforced role with no factor yet — dormant while every AUTH_MFA_ENFORCE_* flag is off): set it up right
- * here — QR + manual key, confirm with the first code, save the recovery codes — and the sign-in finishes.
+ * `enroll` (the organisation's "Require two-factor" switch is on and the member has no factor yet, owner rules R.1; also
+ * after an issued recovery code reset it there): set it up right here — QR + manual key, confirm with the first code,
+ * save the recovery codes — and the sign-in finishes.
  */
 export default function MfaChallengeStep({
   challenge,
@@ -152,9 +153,9 @@ export default function MfaChallengeStep({
     const trimmed =
       view.kind === 'recovery' ? normalizeRecoveryCode(value) : value.trim();
     if (busyRef.current || !trimmed) return;
-    // A recovery code is exactly 16 characters once spaces and dashes are gone; anything else is never sent.
-    if (view.kind === 'recovery' && trimmed.length !== RECOVERY_CODE_LENGTH)
-      return;
+    // A recovery code is 16 characters (your own) or 20 (issued by an administrator) once spaces and dashes are gone;
+    // anything else is never sent.
+    if (view.kind === 'recovery' && !isRecoveryCodeLength(trimmed)) return;
     setBusyBoth(true);
     setError(null);
     let data: SignedInBody;
@@ -556,7 +557,7 @@ export default function MfaChallengeStep({
             disabled={
               busy ||
               (recovery
-                ? normalizeRecoveryCode(code).length !== RECOVERY_CODE_LENGTH
+                ? !isRecoveryCodeLength(normalizeRecoveryCode(code))
                 : code.length < OTP_LENGTH)
             }
             aria-busy={busy || undefined}

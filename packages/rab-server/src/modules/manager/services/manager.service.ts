@@ -27,7 +27,6 @@ import { toIlikePattern } from '../../../engine/utils/ilike-pattern.util';
 import { Venue } from '../../venue/entities/venue.entity';
 import { BulkEmailDto } from '../../staff/dto/bulk-email.dto';
 import { AddNoteDto, NOTE_BODY_MAX_LENGTH } from '../../identity/dto/add-note.dto';
-import { ChangePendingEmailDto } from '../../identity/dto/change-pending-email.dto';
 import { UserNoteItem, UserNoteService } from '../../identity/services/user-note.service';
 import { AuditLogListItem } from '../../../engine/core-modules/audit/audit.service';
 import { CreateManagerDto } from '../dto/create-manager.dto';
@@ -36,9 +35,8 @@ import { ListVenueManagersDto } from '../dto/list-venue-managers.dto';
 import { UpdateManagerDto } from '../dto/update-manager.dto';
 import { ManagerProfile } from '../entities/manager-profile.entity';
 import { ManagerVenue } from '../entities';
-import { EmailChangeRequestResult, EmailChangeService } from '../../identity/services/email-change.service';
-import { ChangeEmailDto } from '../../identity/dto/change-email.dto';
 import { assertPlatformAdminTargetAllowed } from '../../../engine/core-modules/platform-admin/platform-admin-target-guard';
+import { refuseInspection } from '../../../engine/core-modules/platform-admin/admin-actor';
 
 /** Same allowlist-via-lookup-map pattern as `StaffService`'s `STAFF_SORT_COLUMNS` — see that file's comment. */
 const MANAGER_SORT_COLUMNS: Record<string, string> = {
@@ -244,7 +242,6 @@ export class ManagerService {
     private readonly emailQueue: EmailQueueService,
     private readonly userNote: UserNoteService,
     private readonly stepUpReauth: StepUpReauthService,
-    private readonly emailChange: EmailChangeService,
   ) {}
 
   private async ensureRole(manager: EntityManager, organisationId: string, type: string): Promise<Role> {
@@ -366,7 +363,7 @@ export class ManagerService {
    * and `/venue-managers` (`venue_manager.create`, passed by VenueManagerService after its own-workspace gate). The flag
    * of the caller's route is re-checked first, inside the action's own transaction (403 for any id, before a row is
    * read). Anything but those two flags (e.g. through an `as never` cast) fails closed. `alsoRequires` adds a route's
-   * extra method guard (`user.reset_password` on reset / pending-email).
+   * extra method guard (`user.reset_password` on reset; H103 removed pending-email).
    */
   /**
    * Owner decision 101 (F3, 2026-12-09): on the `/managers` routes (flag `manager.manage`) a workspace-less caller needs an
@@ -812,7 +809,10 @@ export class ManagerService {
    * same message/shape as `resetPassword`'s pre-existing identical guard.
    */
   async setActive(ctx: AuthContext, id: string, active: boolean, requiredPermission: ManagerRouteFlag = PermissionFlag.MANAGER_MANAGE): Promise<ManagerSummary> {
-    await this.stepUpReauth.assertRecentStepUp(ctx, active ? 'user.reactivate' : 'user.deactivate');
+    // Owner decision H87: no step-up, like Twenty. The route flag, scope, venue-target and CEO checks below still run.
+    // Admin Inspect is read-only, refused here (layer 2) for direct service callers too: the removed H87 step-up used to
+    // carry this refusal, and without it the READ ONLY transaction would answer with a database error instead.
+    refuseInspection(ctx);
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
       await this.assertRouteFlagTx(manager, ctx, requiredPermission);
       await this.assertManagerRouteScopeTx(manager, ctx, requiredPermission); // decision 101 (F3)
@@ -913,7 +913,8 @@ export class ManagerService {
 
   /** Admin-triggered reset — see `StaffService.resetPassword` / `AccountLifecycleService.adminResetPassword`. */
   async resetPassword(ctx: AuthContext, id: string, requiredPermission: ManagerRouteFlag = PermissionFlag.MANAGER_MANAGE): Promise<void> {
-    await this.stepUpReauth.assertRecentStepUp(ctx, 'user.password_reset');
+    // Owner decision H87: no step-up, like Twenty. USER_RESET_PASSWORD and the scope checks below still run.
+    refuseInspection(ctx);
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
       // SF-2 layer 2: the route's class flag AND its method guard user.reset_password.
       await this.assertRouteFlagTx(manager, ctx, requiredPermission, PermissionFlag.USER_RESET_PASSWORD);
@@ -983,12 +984,12 @@ export class ManagerService {
    * only. `VenueManagerService` checks that before delegating; this repeats it in the action's own transaction so a direct
    * caller passing that flag cannot reach an Internal Manager or CEO (or another workspace's Venue Manager): 404 otherwise.
    * No-op for the `/managers` flag. (SF-2 review L-1: every method here that accepts the Venue Manager flag calls it after
-   * the route-flag check and before any row read: `update`, `setActive`, `resetPassword`, `changePendingEmail`,
-   * `changeEmail`, `getTimeline`, `listNotes`, `addNote`, `listEmails`.)
+   * the route-flag check and before any row read: `update`, `setActive`, `resetPassword`, `getTimeline`,
+   * `listNotes`, `addNote`, `listEmails`.)
    *
    * Relies on two invariants of `manager_profile`: `type` never changes after creation, and `workspace_id` only ever goes
    * from NULL to a value. A future feature that moves a Venue Manager between workspaces (or changes a profile's type) must
-   * revisit this pin and `EmailChangeService`'s `venue_manager` scope.
+   * revisit this pin.
    */
   private async assertVenueRouteTargetTx(manager: EntityManager, ctx: AuthContext, id: string, requiredPermission: ManagerRouteFlag): Promise<void> {
     if (requiredPermission !== PermissionFlag.VENUE_MANAGER_CREATE) return;
@@ -997,55 +998,6 @@ export class ManagerService {
       where: { id, organisationId: ctx.organisationId, workspaceId: ctx.workspaceId, type: ManagerType.VENUE },
     });
     if (!ownVenueManager) throw new NotFoundException('Venue Manager not found.');
-  }
-
-  /**
-   * Corrects a wrong pending email before activation. SECURITY TRADE-OFF /
-   * explicit decision: the 3-attempt count is NOT reset by this action — it
-   * stays cumulative across the correction. Resetting it on every edit would
-   * let an admin bypass the attempt cap by repeatedly "correcting" the
-   * email; nothing else in this codebase resets an abuse-prevention counter
-   * on an unrelated edit (e.g. login lockout isn't cleared by an admin
-   * action either). The old email can never activate the account again —
-   * every currently-active token is revoked before the email changes.
-   */
-  async changePendingEmail(ctx: AuthContext, id: string, dto: ChangePendingEmailDto, requiredPermission: ManagerRouteFlag = PermissionFlag.MANAGER_MANAGE): Promise<{ sendNumber: number; expiresAt: Date; queued: boolean }> {
-    await this.stepUpReauth.assertRecentStepUp(ctx, 'user.pending_email.change');
-    const newEmail = normalizeEmail(dto.email);
-    let emailChangedFor: string | null = null;
-    const invite = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
-      await this.assertRouteFlagTx(manager, ctx, requiredPermission, PermissionFlag.USER_RESET_PASSWORD);
-      await this.assertManagerRouteScopeTx(manager, ctx, requiredPermission); // decision 101 (F3)
-      await this.assertVenueRouteTargetTx(manager, ctx, id, requiredPermission);
-      const profile = await this.findPendingProfileOrFail(manager, ctx, id);
-      if (newEmail === profile.user!.email) {
-        throw new BadRequestException('This is already the pending email for this account.');
-      }
-      const existingEmail = await manager.findOne(User, { where: { organisationId: ctx.organisationId!, email: newEmail } });
-      if (existingEmail) throw new ConflictException('A user with this email already exists.');
-
-      await this.accountInvite.revokeActive(manager, profile.userId);
-      // Same reasoning as cancelInvite()'s password-null step: if this
-      // account already activated (password set) against the OLD email
-      // before the correction, that password must not silently keep
-      // working post-change — null it so the fresh invite below is the
-      // only way in again.
-      // No "AND password_hash IS NOT NULL" guard — rab_app has zero SELECT
-      // privilege on this column (RevokeUserPasswordHashSelectFromApp), so a
-      // WHERE clause that reads it would itself be denied. Unconditional
-      // NULL is idempotent regardless of the column's current value.
-      await manager.query('UPDATE core."user" SET password_hash = NULL WHERE id = $1', [profile.userId]);
-      await manager.update(User, profile.userId, { email: newEmail });
-      emailChangedFor = profile.userId;
-      await this.auditService.record(manager, ctx, AuditAction.INVITE_PENDING_EMAIL_CHANGED, {
-        targetUserId: profile.userId,
-        metadata: { from: profile.user!.email, to: newEmail },
-      });
-
-      return this.accountLifecycle.sendAccountInvite(manager, ctx, { userId: profile.userId, email: newEmail, createdBy: ctx.userId });
-    });
-    await this.invalidateUserDisplay(emailChangedFor);
-    return invite;
   }
 
   /**
@@ -1254,58 +1206,6 @@ export class ManagerService {
     return row?.org_wide === true;
   }
 
-  /** General "change email" — active or pending, one mutation either way. See `StaffService.changeEmail`'s identical doc comment. */
-  /** Unified "change email" — see `StaffService.changeEmail`'s own doc comment for why this never touches the invitation token/send, even for a pending account, and the security trade-off that follows from it. */
-  async changeEmail(
-    ctx: AuthContext,
-    id: string,
-    dto: ChangeEmailDto,
-    requiredPermission: ManagerRouteFlag = PermissionFlag.MANAGER_MANAGE,
-  ): Promise<{ email: string } | EmailChangeRequestResult> {
-    await this.stepUpReauth.assertRecentStepUp(ctx, 'user.email.change');
-    const outcome = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
-      // SF-2 layer 2: also for the direct (INVITED) correction; the verified path re-checks it in EmailChangeService.
-      await this.assertRouteFlagTx(manager, ctx, requiredPermission);
-      await this.assertManagerRouteScopeTx(manager, ctx, requiredPermission); // decision 101 (F3)
-      await this.assertVenueRouteTargetTx(manager, ctx, id, requiredPermission);
-      const profile = await manager.findOne(ManagerProfile, { where: { id, organisationId: ctx.organisationId! }, relations: { user: true } });
-      if (!profile?.user) throw new NotFoundException('Manager not found.');
-      await lockLiveUser(manager, profile.userId, 'Manager not found.');
-      await assertPlatformAdminTargetAllowed(manager, ctx.userId, profile.userId, 'Manager not found.'); // #264 F2
-      await this.assertCeoMutationAllowed(manager, ctx, profile);
-
-      const newEmail = normalizeEmail(dto.email);
-      if (newEmail === profile.user!.email) {
-        throw new BadRequestException('This is already this account\'s email.');
-      }
-      // CF-04: only a never-activated (INVITED) account keeps the direct correction path — it holds no credential and no
-      // data. Any account that can sign in goes through the verified change (EmailChangeService), and a suspended or
-      // deactivated one is refused there, so a takeover cannot be staged ahead of a reactivation.
-      if (profile.user!.status !== UserStatus.INVITED) return { verify: true as const, userId: profile.userId };
-
-      const existingEmail = await manager.findOne(User, { where: { organisationId: ctx.organisationId!, email: newEmail } });
-      if (existingEmail) throw new ConflictException('A user with this email already exists.');
-
-      await manager.update(User, profile.userId, { email: newEmail });
-      await this.auditService.record(manager, ctx, AuditAction.PROFILE_UPDATED, {
-        targetUserId: profile.userId,
-        metadata: { field: 'email', from: profile.user!.email, to: newEmail },
-      });
-      return { verify: false as const, email: newEmail, userId: profile.userId };
-    });
-    if (outcome.verify) {
-      // The verified path changes nothing yet; EmailChangeService.confirm() clears the entry when it does.
-      return this.emailChange.request(ctx, {
-        targetUserId: outcome.userId,
-        newEmail: dto.email,
-        currentPassword: dto.currentPassword,
-        targetScope: requiredPermission === PermissionFlag.VENUE_MANAGER_CREATE ? 'venue_manager' : 'manager',
-      });
-    }
-    await this.invalidateUserDisplay(outcome.userId);
-    return { email: outcome.email };
-  }
-
   /** Backs the detail panel's Timeline tab. */
   async getTimeline(ctx: AuthContext, id: string, requiredPermission: ManagerRouteFlag = PermissionFlag.MANAGER_MANAGE): Promise<AuditLogListItem[]> {
     const profile = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
@@ -1409,11 +1309,10 @@ export class ManagerService {
    * workspace owner = last admin) and decides soft vs hard: an account with any history is SOFT deleted (row kept,
    * `deleted_at` set, every session and membership revoked); only a never-activated invite with no history is removed.
    *
-   * P2.8 — step-up reauth checked FIRST, before even loading the target: a hijacked-but-live session alone can never
-   * delete a user.
+   * Owner decision H87: no password re-entry, like Twenty (the MANAGER_MANAGE, org-admin scope and CEO checks still run).
    */
-  async deleteUser(ctx: AuthContext, id: string, currentPassword: string): Promise<void> {
-    await this.stepUpReauth.assertCurrentPassword(ctx, currentPassword);
+  async deleteUser(ctx: AuthContext, id: string): Promise<void> {
+    refuseInspection(ctx);
     const deletedUserId = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       // Layer 2 (security review M1): the /managers route's class guard MANAGER_MANAGE, re-checked in the service.
       await this.assertCanManageManagersTx(manager, ctx);
@@ -1425,10 +1324,10 @@ export class ManagerService {
   /**
    * The Venue Manager route's delete: VenueManagerService has already run its own layer-2 check (VENUE_MANAGER_CREATE +
    * the target is a Venue Manager of the caller's own workspace) — a workspace owner may lack MANAGER_MANAGE, so this
-   * variant does not require it. Step-up reauth first, like `deleteUser`.
+   * variant does not require it. No password re-entry (owner decision H87), like `deleteUser`.
    */
-  async deleteVenueManagerUser(ctx: AuthContext, id: string, currentPassword: string): Promise<void> {
-    await this.stepUpReauth.assertCurrentPassword(ctx, currentPassword);
+  async deleteVenueManagerUser(ctx: AuthContext, id: string): Promise<void> {
+    refuseInspection(ctx);
     // The own-workspace Venue Manager scope AND the route's venue_manager.create (SF-2 layer 2: no implicit call-order
     // rule on the caller's earlier, separate check) are re-checked inside this transaction.
     const deletedUserId = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
@@ -1461,12 +1360,12 @@ export class ManagerService {
   /**
    * GDPR erasure of an already deleted Manager / Venue Manager account (owner 0g; who may run it is FLAGGED for the owner
    * in USER-DELETION.md: today the same people who may delete it — org-wide MANAGER_MANAGE, a CEO target only by the
-   * platform administrator — with step-up reauth). `UserDeletionService.erasePersonalData` refuses (409 USER_NOT_DELETED)
+   * platform administrator; no password re-entry since owner decision H87). `UserDeletionService.erasePersonalData` refuses (409 USER_NOT_DELETED)
    * an account that was not deleted first. Found by the manager PROFILE id, deleted account included (the profile row
    * stays after a soft delete).
    */
-  async erasePersonalData(ctx: AuthContext, id: string, currentPassword: string): Promise<void> {
-    await this.stepUpReauth.assertCurrentPassword(ctx, currentPassword);
+  async erasePersonalData(ctx: AuthContext, id: string): Promise<void> {
+    refuseInspection(ctx);
     let erasedUserId: string | null = null;
     await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       await this.assertCanManageManagersTx(manager, ctx);
