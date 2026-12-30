@@ -46,6 +46,7 @@ describe('route fallbacks (fast first navigation)', () => {
     // Login is the first screen; the rest are gates/guards and host plumbing, not pages.
     expect(staticFeatureImports.sort()).toEqual([
       'auth/Login',
+      'auth/admin-proxy/AdminProxyGate',
       'auth/stepup/StepUpHost',
       'settings/CeoRoute',
       'settings/PlatformAdminRoute',

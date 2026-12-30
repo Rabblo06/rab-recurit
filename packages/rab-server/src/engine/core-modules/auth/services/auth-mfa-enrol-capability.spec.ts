@@ -41,6 +41,8 @@ async function harness(requirement: SecondFactorRequirement, roles: string[] = [
   const manager = {
     query: jest.fn(async (sql: string) => {
       if (sql.includes('security_version FROM core."user"')) return [{ security_version: 1 }];
+      // Owner H71 (a, #499): completeLogin re-reads the "password sign-in" switch FOR SHARE in the session transaction.
+      if (sql.includes('SELECT password_auth_enabled FROM core.organisation WHERE id = $1 FOR SHARE')) return [{ password_auth_enabled: true }];
       if (/INSERT INTO core\.login_history/.test(sql) && /true/.test(sql)) writes.push('login_history_success');
       return [];
     }),

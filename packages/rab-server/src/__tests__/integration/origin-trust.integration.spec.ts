@@ -160,4 +160,43 @@ describeIfDb('wave 1 lane A — credentialed origin trust: CORS, cookie CSRF, lo
     expect(refreshed.status).toBe(200);
     expect((await http().get('/rest/v1/auth/me').set('Authorization', `Bearer ${refreshed.body.accessToken}`)).status).toBe(200);
   });
+
+  /**
+   * BUG-028 (pre-existing; more serious once refresh stopped rotating, A10): a cross-site HTML form could POST
+   * `refreshToken=<the attacker's token>` urlencoded. Nest's default urlencoded body parser read it, the body path skipped
+   * the Origin check, and the web response SET the attacker's refresh cookie in the victim's browser (login CSRF).
+   * Now RefreshRequestProvenanceGuard refuses any non-JSON body (415) and any untrusted Origin (403) before renewal.
+   */
+  it('BUG-028: a cross-site form posting an attacker\'s refresh token is refused, renews nothing and sets no cookie', async () => {
+    const login = await http().post('/rest/v1/auth/login').set('x-client-platform', 'mobile').send({ email: manager.email, password: manager.password, applicationTarget: 'manager_web' });
+    expect(login.status).toBe(200);
+    const attackerToken = login.body.refreshToken as string;
+
+    const forgedForm = await http().post('/rest/v1/auth/refresh').set('Origin', 'https://evil.example').type('form').send({ refreshToken: attackerToken });
+    expect(forgedForm.status).toBe(415);
+    expect(forgedForm.headers['set-cookie']).toBeUndefined();
+    // Same form from a sandboxed frame (Origin: null), or a client that sends no Origin: still not JSON → 415.
+    for (const origin of ['null', undefined]) {
+      const req = http().post('/rest/v1/auth/refresh').type('form');
+      if (origin) req.set('Origin', origin);
+      const res = await req.send({ refreshToken: attackerToken });
+      expect(res.status).toBe(415);
+      expect(res.headers['set-cookie']).toBeUndefined();
+    }
+    const plain = await http().post('/rest/v1/auth/refresh').set('Origin', 'https://evil.example').set('Content-Type', 'text/plain').send(`refreshToken=${attackerToken}`);
+    expect(plain.status).toBe(415);
+    // JSON from an untrusted page (it would need a CORS preflight a browser never gets past) → 403.
+    const forgedJson = await http().post('/rest/v1/auth/refresh').set('Origin', 'https://evil.example').send({ refreshToken: attackerToken });
+    expect(forgedJson.status).toBe(403);
+    expect(forgedJson.headers['set-cookie']).toBeUndefined();
+
+    // Unchanged: the phone's JSON body refresh with no Origin, and the web's body-less cookie refresh from the trusted origin.
+    expect((await http().post('/rest/v1/auth/refresh').set('x-client-platform', 'mobile').send({ refreshToken: attackerToken })).status).toBe(200);
+    const web = await http().post('/rest/v1/auth/login').set('Origin', TRUSTED).send({ email: manager.email, password: manager.password, applicationTarget: 'manager_web' });
+    expect(web.status).toBe(200);
+    const rt = (web.headers['set-cookie'] as unknown as string[]).filter((c) => /^(__Host-)?rab_rt=/.test(c)).map((c) => c.split(';')[0]).join('; ');
+    expect(rt).not.toBe('');
+    const renewed = await http().post('/rest/v1/auth/refresh').set('Origin', TRUSTED).set('Cookie', rt);
+    expect(renewed.status).toBe(200);
+  });
 });
