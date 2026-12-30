@@ -17,6 +17,7 @@ const me = user({ id: ME.id, firstName: 'Issac', lastName: 'Admin', email: 'issa
 
 function routes(searchSpy?: jest.Mock) {
   routeGet(get, {
+    '/auth/mfa': { enabled: true },
     '/admin/general': { version: 'v0.3.0', latestVersion: null, commit: null },
     '/admin/overview': { organisations: { total: 7, active: 6, suspended: 1 }, users: { total: 1284, signedInLast7Days: 412 }, sessions: { active: 538, platformAdminSessionsToday: 31 }, platformAdmins: { active: 2 }, workspaces: { ready: 11, creating: 1, failed: 1, other: 0 } },
     '/admin/migrations': { applied: 211, latest: 'AdminPanelReadFunctions1786720100000', pending: 0 },
@@ -157,6 +158,8 @@ describe('feedback follow-up (FEEDBACK_REPORT §6, Admin panel item 5)', () => {
     fireEvent.click(within(card).getByRole('button', { name: 'Make platform admin' }));
     const dialog = screen.getByRole('dialog');
     fireEvent.change(within(dialog).getByLabelText('Reason (saved to the audit log)'), { target: { value: 'New on-call engineer' } });
+    fireEvent.change(await within(dialog).findByLabelText('Your authenticator code'), { target: { value: '123456' } });
+    await waitFor(() => expect(within(dialog).getByRole('button', { name: 'Add platform admin' }).hasAttribute('disabled')).toBe(false));
     get.mockImplementation(() => new Promise(() => undefined));
     fireEvent.click(within(dialog).getByRole('button', { name: 'Add platform admin' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());

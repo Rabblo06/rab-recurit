@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 
-import { api } from '../../../shared/api';
+import { api, withAuthLock } from '../../../shared/api';
 import { toast } from '../../../shared/lib/toast';
 import MfaChallengeStep from './MfaChallengeStep';
 
@@ -13,6 +13,23 @@ jest.mock('../../../shared/lib/toast', () => ({
 }));
 
 const post = api.post as jest.Mock;
+const lock = withAuthLock as jest.Mock;
+/** BUG-040: the paths posted inside a `withAuthLock(..., { ownSignIn: true })` call (this tab's own sign-in step). */
+let ownSignInPaths: string[] = [];
+lock.mockImplementation(
+  (run: () => unknown, opts?: { ownSignIn?: boolean }) => {
+    const before = post.mock.calls.length;
+    const result = run();
+    if (opts?.ownSignIn === true)
+      ownSignInPaths.push(
+        ...post.mock.calls.slice(before).map(([url]) => String(url)),
+      );
+    return result;
+  },
+);
+function expectOwnSignInStep(path: string): void {
+  expect(ownSignInPaths).toContain(path);
+}
 const toastError = toast.error as jest.Mock;
 const httpError = (status: number, data: unknown = {}) =>
   Object.assign(new Error(`HTTP ${status}`), {
@@ -48,6 +65,7 @@ function mount(
 }
 
 beforeEach(() => {
+  ownSignInPaths = [];
   post.mockReset();
   toastError.mockReset();
 });
@@ -80,6 +98,7 @@ it('paste of a whole code submits it once; success finishes only after the serve
     challengeToken: token,
     code: '654321',
   });
+  expectOwnSignInStep('/auth/mfa/challenge/verify');
 });
 
 it('invalid: shows the server’s real attemptsRemaining ("3 tries left"), keeps and marks the code, ONE announcement (the inline alert, no toast), no sign-in', async () => {
@@ -302,6 +321,9 @@ it('enrol-required: QR + manual key from the server, confirm, recovery codes sho
     challengeToken: token,
     code: '123456',
   });
+  expectOwnSignInStep('/auth/mfa/challenge/enrolment/confirm');
+  // Starting the enrolment issues nothing: not a sign-in step.
+  expect(ownSignInPaths).not.toContain('/auth/mfa/challenge/enrolment');
 });
 
 describe('feedback follow-up (FEEDBACK_REPORT §6, Auth + MFA items 5-8)', () => {
@@ -485,6 +507,28 @@ describe('tw-be contract follow-ups (Twenty parity, 2026-12-26)', () => {
     expect(post).not.toHaveBeenCalled();
     typeRecovery('ABCD-EFGH-JKMN-PQRS'); // exactly 16
     expect(verifyButton()).toBeEnabled();
+  });
+
+  it('R.3: a 20-character code an administrator issued (groups of 5) is accepted too; 19 and 21 are not', async () => {
+    mount();
+    useRecovery();
+    typeRecovery('ABCDE-FGHJK-MNPQR-STVW'); // 19
+    expect(verifyButton()).toBeDisabled();
+    typeRecovery('ABCDE-FGHJK-MNPQR-STVWXY'); // 21
+    expect(verifyButton()).toBeDisabled();
+    fireEvent.submit(verifyButton().closest('form') as HTMLFormElement);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(post).not.toHaveBeenCalled();
+    typeRecovery('abcde fghjk-mnpqr stvwx');
+    expect(verifyButton()).toBeEnabled();
+    post.mockResolvedValueOnce({ data: { mustResetPassword: false } });
+    fireEvent.click(verifyButton());
+    await waitFor(() =>
+      expect(post).toHaveBeenCalledWith('/auth/mfa/challenge/verify', {
+        challengeToken: token,
+        code: 'ABCDEFGHJKMNPQRSTVWX',
+      }),
+    );
   });
 
   it('7.4b: a 200 with twoFactorTurnedOff says so before the sign-in finishes; Continue finishes once', async () => {

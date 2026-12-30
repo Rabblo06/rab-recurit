@@ -124,13 +124,14 @@ describeIfDb('wave 2 lane A2 — purpose-separated JWT keys and __Host- auth coo
       }
     });
 
-    it('refresh rotates rab_rt only; logout clears exactly the two legacy cookies', async () => {
+    it('refresh re-sets rab_rt only, with the same value (A10: renew, no rotation); logout clears exactly the two legacy cookies', async () => {
       const login = await webLogin(await manager('off-refresh'));
       const session = byName(login, 'crewflow_session')[0].value;
       const rt = byName(login, 'rab_rt')[0].value;
       const refresh = await http().post('/rest/v1/auth/refresh').set('Origin', TRUSTED).set('Cookie', `rab_rt=${rt}`);
       expect(refresh.status).toBe(200);
       expect(setCookies(refresh).map((c) => c.name)).toEqual(['rab_rt']);
+      expect(byName(refresh, 'rab_rt')[0].value).toBe(rt);
 
       const logout = await http().post('/rest/v1/auth/logout').set('Origin', TRUSTED).set('Cookie', `crewflow_session=${session}`).send({});
       expect(logout.status).toBe(204);
@@ -184,7 +185,7 @@ describeIfDb('wave 2 lane A2 — purpose-separated JWT keys and __Host- auth coo
       expect((await me(cookie)).status).toBe(200); // the session is untouched by the refused requests
     });
 
-    it('migration: legacy cookies from before the switch are accepted ONCE at /auth/refresh and rotated into __Host- names', async () => {
+    it('migration: legacy cookies from before the switch are accepted at /auth/refresh and renamed into __Host- names (same values)', async () => {
       const login = await webLogin(await manager('migrate')); // flag off: legacy cookies
       const legacySession = byName(login, 'crewflow_session')[0].value;
       const legacyRt = byName(login, 'rab_rt')[0].value;
@@ -198,7 +199,7 @@ describeIfDb('wave 2 lane A2 — purpose-separated JWT keys and __Host- auth coo
       const newRt = byName(refresh, '__Host-rab_rt')[0];
       const promoted = byName(refresh, '__Host-crewflow_session')[0];
       expect(newRt.value).toBeTruthy();
-      expect(newRt.value).not.toBe(legacyRt); // rotated, never copied
+      expect(newRt.value).toBe(legacyRt); // A10: renamed, not rotated — the same refresh token, now under the __Host- name
       expect(newRt.attrs).toMatchObject({ path: '/', secure: true, httponly: true });
       expect(promoted.value).toBe(legacySession); // same credential, same session row — renamed, nothing new minted
       expect(promoted.attrs).toMatchObject({ path: '/', secure: true, httponly: true });
@@ -212,11 +213,17 @@ describeIfDb('wave 2 lane A2 — purpose-separated JWT keys and __Host- auth coo
       expect(after.status).toBe(200);
       expect(after.body.sessionId).toBe(sessionId);
 
-      // The new refresh cookie works; the legacy refresh value was single-use: replaying it is reuse (whole family revoked).
+      // The renamed refresh cookie works. A10: the value is the same token, so while AUTH_COOKIE_LEGACY_MIGRATION_ENABLED the
+      // legacy name still renews this same session (no rotation, so no reuse detection; `__Host-` wins whenever both are sent).
       const second = await http().post('/rest/v1/auth/refresh').set('Origin', TRUSTED).set('Cookie', `__Host-rab_rt=${newRt.value}`);
       expect(second.status).toBe(200);
-      const replay = await http().post('/rest/v1/auth/refresh').set('Origin', TRUSTED).set('Cookie', `rab_rt=${legacyRt}`);
-      expect(replay.status).toBe(401);
+      const legacyAgain = await http().post('/rest/v1/auth/refresh').set('Origin', TRUSTED).set('Cookie', `rab_rt=${legacyRt}`);
+      expect(legacyAgain.status).toBe(200);
+      expect((await me(`__Host-crewflow_session=${promoted.value}`)).body.sessionId).toBe(sessionId);
+      // Signing out ends it under both names.
+      expect((await http().post('/rest/v1/auth/logout').set('Origin', TRUSTED).set('Cookie', `__Host-crewflow_session=${promoted.value}`).send({})).status).toBe(204);
+      expect((await http().post('/rest/v1/auth/refresh').set('Origin', TRUSTED).set('Cookie', `__Host-rab_rt=${newRt.value}`)).status).toBe(401);
+      expect((await http().post('/rest/v1/auth/refresh').set('Origin', TRUSTED).set('Cookie', `rab_rt=${legacyRt}`)).status).toBe(401);
       expect((await me(`__Host-crewflow_session=${promoted.value}`)).status).toBe(401);
     });
 
@@ -240,7 +247,7 @@ describeIfDb('wave 2 lane A2 — purpose-separated JWT keys and __Host- auth coo
       const bogusLegacy = `crewflow_rt_${randomBytes(16).toString('hex')}`;
       const refresh = await http().post('/rest/v1/auth/refresh').set('Origin', TRUSTED).set('Cookie', `rab_rt=${bogusLegacy}; __Host-rab_rt=${hostRt}`);
       expect(refresh.status).toBe(200);
-      expect(byName(refresh, '__Host-rab_rt')[0].value).not.toBe(hostRt);
+      expect(byName(refresh, '__Host-rab_rt')[0].value).toBe(hostRt); // A10: the same token re-set, the legacy copy never used
       expect(byName(refresh, 'rab_rt').every(isClear)).toBe(true);
     });
 

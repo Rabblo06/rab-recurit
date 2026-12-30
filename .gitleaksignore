@@ -67,3 +67,7 @@ fe4aee8ef6939d900cc80c68a520cb2b2cdfd1b5:packages/rab-server/src/database/typeor
 # :145 = a made-up "alternate app secret" (const ALTERNATE_APP) used by one assertion in this spec only, first added in 5f290eb52; never in any config, env, compose file or doc.
 5f290eb5245d33b4853c4c0b24cd6ce6bdd5247e:packages/rab-server/src/engine/core-modules/auth/services/user-session-cache.service.spec.ts:generic-api-key:144
 5f290eb5245d33b4853c4c0b24cd6ce6bdd5247e:packages/rab-server/src/engine/core-modules/auth/services/user-session-cache.service.spec.ts:generic-api-key:145
+# #509 (owner H91, 27 Dec 22:40: a narrow exception for this one finding only). The commit that introduced this spec used
+# the shared made-up test fixture value (the same literal other server specs on main already use); the next commit,
+# 1504751d9, builds it at runtime instead, so the file at head has no such literal. Not a credential. Reviewed 2026-12-27.
+e8d627edd39afc3901dbe09527eb56694a36b69b:packages/rab-server/src/engine/core-modules/environment/env.validation.admin-identity-assertion.spec.ts:generic-api-key:22
