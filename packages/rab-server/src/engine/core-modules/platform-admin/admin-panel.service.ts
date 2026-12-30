@@ -5,7 +5,6 @@ import nodemailer from 'nodemailer';
 
 import { AuditAction, AuditService } from '../audit/audit.service';
 import { SecurityVersionService } from '../auth/services/security-version.service';
-import { StepUpReauthService } from '../auth/services/step-up-reauth.service';
 import { EnvironmentService } from '../environment/environment.service';
 import { smtpTlsOptions } from '../email/smtp-tls-options';
 import { isProductionRuntime } from '../throttler/rate-limit-bypass';
@@ -19,7 +18,8 @@ import { MaintenanceModeDto } from './dto/maintenance-mode.dto';
 import { TestSmtpDto } from './dto/test-smtp.dto';
 import { UpdateSmtpConfigDto } from './dto/update-smtp-config.dto';
 import { assertPublicHost } from './utils/assert-public-host.util';
-import { requireReason } from './admin-actor';
+import { assertActivePlatformAdmin, refuseInspection, requireReason } from './admin-actor';
+import { PlatformAdminService } from './platform-admin.service';
 
 /** The admin SMTP test's connection, greeting and inactivity bound. */
 const SMTP_TEST_TIMEOUT_MS = 10_000;
@@ -83,8 +83,18 @@ export class AdminPanelService {
     private readonly redisClient: ThrottlerRedisClientProvider,
     private readonly fileService: FileService,
     private readonly securityVersion: SecurityVersionService,
-    private readonly stepUp: StepUpReauthService,
+    private readonly platformAdmin: PlatformAdminService,
   ) {}
+
+  /**
+   * Layer 2 for the panel's writes (CLAUDE.md §5.2): the controller's PlatformAdminGuard is not reached by a direct service
+   * caller, so every write re-checks here. Owner H87 removed the step-up these writes had, which had also refused an
+   * Inspect or session-less context.
+   */
+  private async assertAdminActor(ctx: AuthContext): Promise<void> {
+    refuseInspection(ctx);
+    await assertActivePlatformAdmin(this.platformAdmin, ctx);
+  }
 
   getGeneral(): GeneralInfo {
     return {
@@ -149,8 +159,12 @@ export class AdminPanelService {
   }
 
   async updateSmtpConfig(ctx: AuthContext, dto: UpdateSmtpConfigDto): Promise<ConfigResponse> {
-    // Lane D (M10-2): who receives every outgoing email (incl. password-reset links) — a recent step-up is required.
-    await this.stepUp.assertRecentStepUp(ctx, 'platform.smtp_config.update');
+    // Informational only: real sends (password resets, invitations, every outbox email) use the EMAIL_SMTP_* environment
+    // (email-driver.factory.ts), and no sender in the server or the Worker reads these stored fields. So a stolen admin
+    // session that edits them changes only what the Admin Panel shows (audited); it cannot redirect any email or read a
+    // password (none is stored). Owner H87 (2026-12-26): no step-up, like Twenty (`admin-panel.resolver.ts`
+    // `updateDatabaseConfigVariable`: guards only). Layer 2 is the platform-admin check.
+    await this.assertAdminActor(ctx);
     // Decision 105 (owner, 2026-12-09): no SMTP password is stored any more (the column is dropped by
     // DropSmtpPasswordEncrypted1786724300000). Real sends use EMAIL_SMTP_*; the admin test takes the password per request.
     await this.tenantContext.runInTenantContext(ctx, async (manager) => {
@@ -194,10 +208,10 @@ export class AdminPanelService {
   }
 
   async setMaintenanceMode(ctx: AuthContext, dto: MaintenanceModeDto): Promise<ConfigResponse> {
-    // Admin panel follow-up (T1, owner: required): the reason is re-validated here (layer 2; a direct caller has no DTO)
-    // BEFORE the step-up, so a missing reason is a 400 and never costs the admin a re-authentication.
+    // Owner H87 (2026-12-26): no step-up, like Twenty (`admin-panel.resolver.ts` `setMaintenanceMode`: guards only).
+    // Layer 2: Inspect refused and the platform-admin check, then the reason (T1, owner: required; a direct caller has no DTO).
+    await this.assertAdminActor(ctx);
     const reason = requireReason(dto?.reason);
-    await this.stepUp.assertRecentStepUp(ctx, 'platform.maintenance_mode.update');
     await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       const existing = await manager.findOne(PlatformConfig, { where: { organisationId: ctx.organisationId! } });
       const values = {
@@ -230,8 +244,8 @@ export class AdminPanelService {
    * stored SMTP password, so it can only send what the admin typed in this request. In this order:
    *   1. a production runtime (`isProductionRuntime`) refuses `encryption: 'none'` together with credentials (400,
    *      before anything else);
-   *   2. a recent step-up is required (`platform.smtp_config.test`, as for updating the settings), so a hijacked
-   *      session alone cannot run it;
+   *   2. layer 2: Admin Inspect is refused and the actor must be an active platform admin (owner H87: no step-up any
+   *      more, like Twenty's config-variable mutations);
    *   3. `password` is required: without it, 400, audited (`platform_config.smtp_stored_password_refused`, route 'test')
    *      in its own transaction, before any DNS lookup or socket;
    *   4. the test is audited (host, port, encryption, whether a test email was asked for; never a secret or address)
@@ -243,7 +257,7 @@ export class AdminPanelService {
     if (dto.encryption === 'none' && hasCredentials && isProductionRuntime(process.env)) {
       throw new BadRequestException('An SMTP test with a username or password needs encryption (STARTTLS or TLS) in production.');
     }
-    await this.stepUp.assertRecentStepUp(ctx, 'platform.smtp_config.test');
+    await this.assertAdminActor(ctx);
 
     const password = dto.password;
     if (!password) {

@@ -23,7 +23,6 @@ import { AiCatalogueModel } from '../../../engine/core-modules/ai/models/catalog
 import { worstCaseStepUsdMicros } from '../../../engine/core-modules/ai/models/cost';
 import { AI_LEVEL_DEFINITIONS, verifiedEfforts } from '../../../engine/core-modules/ai/models/model-levels';
 import { AuditAction, AuditService } from '../../../engine/core-modules/audit/audit.service';
-import { StepUpReauthService } from '../../../engine/core-modules/auth/services/step-up-reauth.service';
 import { PermissionsService } from '../../../engine/core-modules/permissions/permissions.service';
 import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.interface';
 import { TenantContextService } from '../../../engine/core-modules/tenant/tenant-context.service';
@@ -100,7 +99,6 @@ export class AiModelSettingsService {
   constructor(
     private readonly config: AiConfigService,
     private readonly permissions: PermissionsService,
-    private readonly stepUp: StepUpReauthService,
     private readonly audit: AuditService,
     private readonly tenantContext: TenantContextService,
   ) {}
@@ -124,11 +122,10 @@ export class AiModelSettingsService {
 
   /**
    * `PUT /ai/settings/model-policy`: chat level, agent level (shown disabled until EX-3), allowed levels, data residency.
-   * Same layers and step-up as a pin; reason required; audited `ai.model_policy_changed` with old/new enum values only.
+   * Same layers as a pin (no step-up, owner H87); reason required; audited `ai.model_policy_changed` with old/new enum values only.
    */
   async updatePolicy(ctx: AuthContext, dto: AiModelPolicyUpdateRequest): Promise<AiModelSettingsViewV2> {
     await this.tenantContext.runInTenantContext(this.bound(ctx), (m) => this.authorizeTx(m, ctx));
-    await this.stepUp.assertRecentStepUp(ctx, 'organisation.ai.model.update');
     return this.tenantContext.runInTenantContext(this.bound(ctx), async (m) => {
       await this.authorizeTx(m, ctx);
       const before = await this.readPolicy(m, ctx.organisationId!);
@@ -180,9 +177,9 @@ export class AiModelSettingsService {
   private async write(ctx: AuthContext, key: string, reason: string, modelId: string | null): Promise<AiModelSettingsViewV2> {
     // The path key is a LEVEL key (the five levels; existing `fast` / `smart` pins are level keys). Unknown = uniform 404.
     if (!isAiModelLevel(key)) throw new AiNotAvailableException();
-    // Authorisation first (a stranger learns nothing and is not asked to step up), then the step-up, then the input.
+    // Authorisation first (a stranger learns nothing), then the input. Owner H87: no step-up, like Twenty
+    // (`workspace.resolver.ts` `updateWorkspace` sets `aiModelIdByTier` behind its access policy only).
     await this.tenantContext.runInTenantContext(this.bound(ctx), (m) => this.authorizeTx(m, ctx));
-    await this.stepUp.assertRecentStepUp(ctx, 'organisation.ai.model.update');
     if (modelId !== null) {
       const entry = this.config.entry(modelId);
       const def = AI_LEVEL_DEFINITIONS[key];
