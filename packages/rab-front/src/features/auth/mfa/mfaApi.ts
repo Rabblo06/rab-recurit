@@ -60,12 +60,23 @@ export function onlyProviders(list: unknown): SsoProvider[] {
 }
 
 /**
- * Recovery codes (tw-be contract §7 C3): 16 Crockford base-32 characters shown as `XXXX-XXXX-XXXX-XXXX`, the user's
- * own saved codes and a one-time code an administrator issued alike. The server ignores spaces, dashes and case (and
- * reads O as 0, I and L as 1); the client only strips spaces and dashes and upper-cases, so the length check and the
- * request match what the person meant. It never "corrects" letters itself.
+ * Recovery codes typed at sign-in (tw-be contract §7 C3): the user's own saved codes are 16 Crockford base-32
+ * characters shown as `XXXX-XXXX-XXXX-XXXX`; a one-time code an administrator issued is 20, shown as
+ * `XXXXX-XXXXX-XXXXX-XXXXX` (owner rules 26 Dec 21:00, R.3). Both go in the same field. The server ignores spaces,
+ * dashes and case (and reads O as 0, I and L as 1); the client only strips spaces and dashes and upper-cases, so the
+ * length check and the request match what the person meant. It never "corrects" letters itself.
  */
 export const RECOVERY_CODE_LENGTH = 16;
+/** A one-time recovery code an administrator issued (R.3). */
+export const ISSUED_RECOVERY_CODE_LENGTH = 20;
+
+/** Whether a normalized code has one of the two lengths the server issues; anything else is never sent. */
+export function isRecoveryCodeLength(normalized: string): boolean {
+  return (
+    normalized.length === RECOVERY_CODE_LENGTH ||
+    normalized.length === ISSUED_RECOVERY_CODE_LENGTH
+  );
+}
 /** The server's own ceiling for a presented code. */
 export const RECOVERY_CODE_MAX_INPUT = 64;
 

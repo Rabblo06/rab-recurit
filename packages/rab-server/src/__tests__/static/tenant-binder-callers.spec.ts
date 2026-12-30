@@ -52,6 +52,8 @@ const PINNED: Record<string, Record<string, string>> = {
   bindMaintenanceSessionGucs: MAINTENANCE_CALLERS,
   // (owner-approved 2026-12-18) layer 1 M2: run only through the method below, never by name elsewhere.
   MEMBERSHIP_BIND_SQL: {},
+  // H144 (b): the generator of MEMBERSHIP_BIND_SQL (exported for the exact-text tests only): no caller outside its file.
+  membershipBindSql: {},
   // (owner-approved 2026-12-18) layer 1 M2: the auth security snapshot only.
   resolveMembershipAndBindCoreIdentity: {
     'rab-server/engine/core-modules/auth/services/auth-security-snapshot.service.ts':
@@ -99,6 +101,7 @@ describe('the tenant binder exports have exactly the reviewed callers (static)',
     expect(text).toMatch(/export async function bindMaintenanceSessionGucs\(/);
     expect(text).toMatch(/export function bindGucsSql\(/);
     expect(text).toMatch(/export const MEMBERSHIP_BIND_SQL =/);
+    expect(text).toMatch(/export function membershipBindSql\(/);
     expect(text).toMatch(/async resolveMembershipAndBindCoreIdentity\(/);
     expect(sources(SERVER_SRC).length).toBeGreaterThan(200);
     expect(sources(WORKER_SRC).length).toBeGreaterThan(50);

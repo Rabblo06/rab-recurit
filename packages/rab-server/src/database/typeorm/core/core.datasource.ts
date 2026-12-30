@@ -9,6 +9,7 @@ import { DataSource, DataSourceOptions } from 'typeorm';
 import { PostgresConnectionOptions } from 'typeorm/driver/postgres/PostgresConnectionOptions';
 
 import { PgConfigError, pgTypeOrmConnectionOptions, resolvePgEnvironmentCached, selectMigrationEndpoint } from '../../postgres';
+import { runtimeSearchPathPinned } from '../../postgres/runtime-search-path';
 import { readRuntimeDotenvValues } from './runtime-database-guard';
 import { assertDbTarget, assertDeferredDeploymentIdentity, DbTarget } from './database-target';
 import { assertMigrationIdentity, MIGRATION_IDENTITY_FACTS_QUERY, MigrationIdentityError, ROLE_SPLIT_MIGRATION } from './migration-identity';
@@ -67,9 +68,12 @@ function defineConnectionGetters<T extends object>(options: T, build: () => PgCo
   return options;
 }
 
-/** Runtime pool: PG_DATABASE_URL (legacy DATABASE_URL outside production) as this process's role, with the runtime timeouts. */
+/**
+ * Runtime pool: PG_DATABASE_URL (legacy DATABASE_URL outside production) as this process's role, with the runtime timeouts.
+ * Recruit §8 (S8-2): its sessions start with the runtime search_path (runtime-search-path.ts; option P pins pg_catalog,pg_temp).
+ */
 function runtimeConnection(): PgConnectionFields {
-  return pgTypeOrmConnectionOptions(resolvePgEnvironmentCached(process.env), { endpoint: 'primary', purpose: 'runtime' });
+  return pgTypeOrmConnectionOptions(resolvePgEnvironmentCached(process.env), { endpoint: 'primary', purpose: 'runtime', pinnedSearchPath: runtimeSearchPathPinned() });
 }
 
 /**
@@ -99,11 +103,12 @@ export const coreDataSourceOptions: DataSourceOptions = defineConnectionGetters(
   {
     type: 'postgres',
     // No DataSource-level default schema (HWS runtime cutover, Part 2). Core entities each declare `schema: 'core'`
-    // explicitly; the 14 workspace entities declare none and resolve through whatever search_path TenantContextService
-    // bound for the current transaction — 'core' when the caller has no workspace, or the caller's resolved physical
-    // workspace schema when ctx.workspaceId is set (Part C4: there is no runtime switch any more). Raw SQL is
-    // never affected either way: every occurrence in this codebase already schema-qualifies explicitly, and the postgres
-    // driver never issues its own SET search_path (verified: no match for it anywhere in node_modules/typeorm's driver).
+    // explicitly; the 14 workspace entities declare none and are named through the schema-bound entity manager (C2-1)
+    // the binders hand out — 'core' when the caller has no workspace, or the caller's resolved physical workspace schema
+    // when ctx.workspaceId is set. Recruit §8 (S8-2): no binder sets search_path any more, and under option P the runtime
+    // session pins it to pg_catalog,pg_temp, so an unbound use fails 42P01. Raw SQL is never affected either way: every
+    // occurrence in this codebase already schema-qualifies explicitly, and the postgres driver never issues its own SET
+    // search_path (verified: no match for it anywhere in node_modules/typeorm's driver).
     synchronize: false,
     // Custom logger, not the `logging: [...]` string-array option — TypeORM's
     // own built-in loggers print bound `parameters` on `logQueryError`
