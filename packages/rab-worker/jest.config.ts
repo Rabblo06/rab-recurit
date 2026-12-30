@@ -39,5 +39,9 @@ export default {
   // Opt-in load tests (RAB_LOAD_TEST=1, see src/__tests__/load) never run in the default suite — same convention as rab-server's own jest.config.ts.
   // The PDF renderer-migration harness (src/__tests__/pdf-equality) has its own database-free config: `test-pdf-equality`.
   testPathIgnorePatterns: ['/node_modules/', '/__tests__/load/', '/__tests__/pdf-equality/'],
+  // CI speed Step 2 (owner 2026-12-28): `--shard=i/n` (ci-worker, 3 shards) splits with the same deterministic sequencer as
+  // rab-server (saved per-file durations in jest-shard-timings.json when present, else path order). Without --shard this
+  // changes nothing; the run order inside a shard stays Jest's default.
+  testSequencer: '<rootDir>/../../tools/jest-duration-sequencer.cjs',
   coverageDirectory: '../../coverage/packages/rab-worker',
 };
