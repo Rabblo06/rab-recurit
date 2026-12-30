@@ -6,7 +6,7 @@
   "types": "./dist/src/index.d.ts",
   "dependencies": {
     "@react-email/components": "^0.0.36",
-    "react": "18.3.1"
+    "react": "19.2.9"
   },
   "devDependencies": {
     "react-email": "^5.2.11"

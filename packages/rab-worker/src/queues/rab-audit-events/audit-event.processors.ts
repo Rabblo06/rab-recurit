@@ -12,7 +12,8 @@ import { AuditEventShipOutcome, readAuditRowForShipping, shipAuditEventJob, ship
 /**
  * Phase X Part 2, X1.1: the `crewflow-audit-events` consumer (legacy `bull` prefix, concurrency 2). main.ts creates its
  * BullMQ Worker only when this process has a sink (CREWFLOW_AUDIT_SINK is not `none`); the handler is always registered
- * (handler-registry coverage). The sink is this process's configured one (`securityAuditSinkConfig`, validated at boot).
+ * (handler-registry coverage). The sink is this process's configured one (`securityAuditSinkConfig`, validated at boot):
+ * the boot-time sink main.ts provides (`WorkerJobDependencies.securityAuditSink`), never a second one.
  */
 @Processor(CONSUMER_QUEUES.auditEvents.name)
 export class AuditEventConsumer {
@@ -22,8 +23,10 @@ export class AuditEventConsumer {
 
   @Process(CONSUMER_QUEUES.auditEvents.jobName)
   async ship(job: Job<unknown>): Promise<{ outcome: AuditEventShipOutcome }> {
-    const { tenantContext, logger, runtimeDataSource } = this.deps.get();
-    this.sink ??= createSecurityAuditSink(securityAuditSinkConfig(process.env), { log: (line) => logger.warn(line) });
+    const { tenantContext, logger, runtimeDataSource, securityAuditSink } = this.deps.get();
+    // #502 review L2: main.ts hands over the process's boot-time sink (same validated configuration), so no second sink
+    // repeats the A12 stdout-default warning. Without one (unit fixtures) the consumer builds its own, as before.
+    this.sink ??= securityAuditSink ?? createSecurityAuditSink(securityAuditSinkConfig(process.env), { log: (line) => logger.warn(line) });
     // #432 O2 (a): after an ACCEPTED emit, delete the pending outbox row of the same id (one autocommit statement on the
     // runtime pool; the definer is reached through rab_secure_owner membership, no grant).
     const ack = (stream: 'audit_row' | 'login_failed', rowId: string) => ackPending(runtimeDataSource, stream, [rowId]);
