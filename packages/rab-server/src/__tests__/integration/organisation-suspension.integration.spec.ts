@@ -47,8 +47,8 @@ describeIfDb('organisation suspension (integration)', () => {
     return { organisation, email: user.email, userId: user.userId };
   }
 
-  // Admin panel follow-up (step-1 report point 4): suspension needs a fresh step-up of the admin's session instead of an
-  // inline password (the fresh sign-in each test performs counts); a body carrying `currentPassword` is a 400.
+  // Owner H87 (2026-12-26): suspension needs no step-up and no password, like Twenty; a body carrying `currentPassword` is
+  // still a 400 (forbidNonWhitelisted).
   function suspendBody(organisation: Organisation, overrides: Partial<{ reason: string; confirmSlug: string }> = {}) {
     return {
       reason: 'Billing dispute under review',
@@ -98,28 +98,29 @@ describeIfDb('organisation suspension (integration)', () => {
       expect(row.suspended_at).toBeNull();
     });
 
-    it('a platform admin on a STALE session (no recent step-up) or after a WRONG-password step-up is rejected with 403 and the target stays active; an inline password body is a 400', async () => {
+    it('owner H87: a platform admin on a STALE session (no step-up grant) suspends with the correct confirmSlug, never asked to step up; an inline password body is still a 400', async () => {
       const admin = await seedPlatformAdmin();
       const target = await seedTargetOrg();
       const adminToken = await factory.loginByEmail(admin.email);
       await makeStale(adminToken);
 
-      const res = await http()
-        .post(`/rest/v1/admin/organisations/${target.organisation.id}/suspend`)
-        .set('Authorization', `Bearer ${adminToken}`)
-        .send(suspendBody(target.organisation));
-      expect(res.status).toBe(403);
-      expect(res.body.code).toBe('STEP_UP_REQUIRED');
-      const wrong = await http().post('/rest/v1/auth/step-up').set('Authorization', `Bearer ${adminToken}`).set('Origin', 'http://localhost:5173').send({ currentPassword: 'definitely-the-wrong-password' });
-      expect(wrong.status).toBe(403);
-      expect((await http().post(`/rest/v1/admin/organisations/${target.organisation.id}/suspend`).set('Authorization', `Bearer ${adminToken}`).send(suspendBody(target.organisation))).status).toBe(403);
       const legacy = await http()
         .post(`/rest/v1/admin/organisations/${target.organisation.id}/suspend`)
         .set('Authorization', `Bearer ${adminToken}`)
         .send({ ...suspendBody(target.organisation), currentPassword: factory.testPassword });
       expect(legacy.status).toBe(400);
+      const [untouched] = await adminDataSource.manager.query(`SELECT suspended_at FROM core.organisation WHERE id = $1`, [target.organisation.id]);
+      expect(untouched.suspended_at).toBeNull();
+
+      const res = await http()
+        .post(`/rest/v1/admin/organisations/${target.organisation.id}/suspend`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send(suspendBody(target.organisation));
+      expect(res.status).toBe(201);
       const [row] = await adminDataSource.manager.query(`SELECT suspended_at FROM core.organisation WHERE id = $1`, [target.organisation.id]);
-      expect(row.suspended_at).toBeNull();
+      expect(row.suspended_at).not.toBeNull();
+      const [{ n }] = await adminDataSource.manager.query(`SELECT count(*)::int AS n FROM core.audit_log WHERE actor_user_id = $1 AND action = 'auth.step_up_failed'`, [admin.userId]);
+      expect(n).toBe(0);
     });
 
     it('a platform admin whose confirmSlug does not match the target organisation is rejected with 403', async () => {
@@ -137,7 +138,7 @@ describeIfDb('organisation suspension (integration)', () => {
       expect(row.suspended_at).toBeNull();
     });
 
-    it('a platform admin with a fresh step-up and the correct confirmSlug can suspend', async () => {
+    it('a platform admin with the correct confirmSlug can suspend', async () => {
       const admin = await seedPlatformAdmin();
       const target = await seedTargetOrg();
       const adminToken = await factory.loginByEmail(admin.email);

@@ -185,7 +185,9 @@ jobs:
 
   # Part C2 (HWS-AUDIT-C2-SIZING.md §7 layer 1): no NEW unqualified workspace business-table reference; the per-file
   # baseline (tools/workspace-table-qualified.baseline.json) must match the tree exactly and may only shrink against the
-  # PR's base branch. Not in ci-security-gate's needs yet (making it required is a lead decision).
+  # PR's base branch. Recruit §8 S8-1: it also runs the unqualified-extension rule, which the owner ruled counts as a gate
+  # (H109, 27 Dec 22:40), so this job is in ci-security-gate's needs (review M-1 of #546): a failed, cancelled or skipped run
+  # fails the required "ci-security gate" check (tools/check-workspace-table-qualified.test.cjs pins it).
   workspace-table-qualified:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -386,7 +388,7 @@ jobs:
   ci-security-gate:
     name: ci-security gate
     # `changes` too: if change detection fails, the image gate falls back to amd64 only, which must not read as passed.
-    needs: [audit, constraints-and-licenses, gitleaks, codeql, rls-coverage, sql-injection-lint, import-boundaries, protected-table-writes, action-pins, deployment-config, changes, image-gate]
+    needs: [audit, constraints-and-licenses, gitleaks, codeql, rls-coverage, sql-injection-lint, import-boundaries, protected-table-writes, action-pins, deployment-config, workspace-table-qualified, changes, image-gate]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

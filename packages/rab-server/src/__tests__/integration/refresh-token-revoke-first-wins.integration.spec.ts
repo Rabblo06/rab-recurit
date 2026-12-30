@@ -23,7 +23,10 @@ import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
  *     who keeps replaying an old token (each replay → reuse detection → revokeFamily) could keep dead rows alive forever.
  *
  * Abuse case: revoke, then revoke again later → `revoked_at` unchanged, for both methods, through the real service on the
- * runtime login (RLS bound by TenantContextService) and through the real reuse-detection HTTP path.
+ * runtime login (RLS bound by TenantContextService) and through the real refresh HTTP path.
+ *
+ * A10 (owner 2026-12-26, Twenty parity): refresh no longer rotates, so no row is revoked by a refresh and there is no
+ * reuse detection; a revoked token presented again is refused and writes nothing (tests 1 and 4 below).
  */
 const RUN = integrationTestDatabaseReady();
 const describeIfDb = RUN ? describe : describe.skip;
@@ -89,24 +92,21 @@ describeIfDb('refresh token revocation: first revocation wins (XP-09 Q6)', () =>
   const revokeFamily = (familyId: string, reason: string) => tenantContext.runInTenantContext(ctx(), (m) => refreshTokens.revokeFamily(m, familyId, reason));
   const revokeAllForUser = (reason: string) => tenantContext.runInTenantContext(ctx(), (m) => refreshTokens.revokeAllForUser(m, staff.userId, reason));
 
-  it('revokeFamily: revoke, then revoke again later → every revoked_at is unchanged; a rotated predecessor keeps its rotation time', async () => {
-    const { refreshToken: original } = await factory.loginTokens(staff);
-    const successor = (await refreshWith(original).expect(200)).body.refreshToken as string;
-    // The rotation happened "long ago": the predecessor's revocation time is evidence, not something a later revoke may move.
-    const rotatedAt = await setRevokedAt(original, `now() - interval '100 days'`);
-    const familyId = (await rowOf(original)).family_id;
-    expect((await rowOf(successor)).revoked_at).toBeNull();
+  it('revokeFamily: revoke, then revoke again later → revoked_at is unchanged; a refresh before the revoke wrote nothing', async () => {
+    const { refreshToken: token } = await factory.loginTokens(staff);
+    expect((await refreshWith(token).expect(200)).body.refreshToken).toBe(token);
+    const familyId = (await rowOf(token)).family_id;
+    expect((await rowOf(token)).revoked_at).toBeNull();
+    const [{ n }] = await adminDataSource.query(`SELECT count(*)::int AS n FROM core.refresh_token WHERE family_id = $1`, [familyId]);
+    expect(n).toBe(1);
 
     await revokeFamily(familyId, 'logout');
-    const firstRevocation = (await rowOf(successor)).revoked_at;
-    expect(firstRevocation).not.toBeNull();
-    expect((await rowOf(original)).revoked_at).toEqual(rotatedAt);
+    expect((await rowOf(token)).revoked_at).not.toBeNull();
 
     // "Later": make the first revocation visibly old, then revoke the same family again.
-    const backdated = await setRevokedAt(successor, `now() - interval '3 days'`);
+    const backdated = await setRevokedAt(token, `now() - interval '3 days'`);
     await revokeFamily(familyId, 'superseded');
-    expect((await rowOf(successor)).revoked_at).toEqual(backdated);
-    expect((await rowOf(original)).revoked_at).toEqual(rotatedAt);
+    expect((await rowOf(token)).revoked_at).toEqual(backdated);
   });
 
   it('revokeAllForUser: a second call (another password change) never rewrites an existing revocation; it still revokes rows that were live', async () => {
@@ -150,19 +150,16 @@ describeIfDb('refresh token revocation: first revocation wins (XP-09 Q6)', () =>
     expect((await rowOf(kept)).revoked_at).toBeNull();
   });
 
-  it('abuse case: replaying an old rotated token (reuse detection → revokeFamily) cannot move its revocation time and so cannot extend its retention', async () => {
-    const { refreshToken: original } = await factory.loginTokens(staff);
-    const successor = (await refreshWith(original).expect(200)).body.refreshToken as string;
-    const rotatedAt = await setRevokedAt(original, `now() - interval '170 days'`);
+  it('abuse case: replaying a revoked token is refused and cannot move its revocation time, so cannot extend its retention', async () => {
+    const { refreshToken: token } = await factory.loginTokens(staff);
+    const familyId = (await rowOf(token)).family_id;
+    await revokeFamily(familyId, 'logout');
+    const revokedAt = await setRevokedAt(token, `now() - interval '170 days'`);
 
     for (let replay = 0; replay < 2; replay += 1) {
-      const res = await refreshWith(original);
+      const res = await refreshWith(token);
       expect(res.status).toBe(401);
-      expect(res.body.message).toMatch(/reuse/i);
-      expect((await rowOf(original)).revoked_at).toEqual(rotatedAt);
+      expect((await rowOf(token)).revoked_at).toEqual(revokedAt);
     }
-    // The family is still revoked by the reuse detection (the successor is dead), only the old row's time is preserved.
-    expect((await rowOf(successor)).revoked_at).not.toBeNull();
-    expect((await refreshWith(successor)).status).toBe(401);
   });
 });

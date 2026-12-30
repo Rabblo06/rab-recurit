@@ -12,7 +12,7 @@ import { integrationTestDatabaseReady } from '../../database/typeorm/core/integr
 /**
  * C1 / CD-4 workspace instructions API (p4 merge) on the real AppModule, PostgreSQL (crewflow_app, FORCE RLS) and Redis.
  * Abuse cases first: no ai.settings 404, the Initial Manager (no ai.settings) 404, a non-CEO 404, Inspect refused, AI off
- * 404, a stale session 403 STEP_UP_REQUIRED with nothing written, no reason / mass assignment 400, every content
+ * 404, a stale session works with no step-up (owner H87), no reason / mass assignment 400, every content
  * category refused with codes only and nothing written, the audit never holds the text. Then the behaviour: set, replace,
  * clear; the text reaches the turn's system prompt after the fixed rules, under the fixed header; the tool set and the
  * permissions are unchanged by it.
@@ -80,15 +80,22 @@ describeIfDb('AI workspace instructions (C1 / CD-4, integration)', () => {
     expect(await stored(org.orgId)).toBeNull();
   });
 
-  it('a stale session ⇒ 403 STEP_UP_REQUIRED on PUT and DELETE, nothing written; after step-up it works', async () => {
-    const org = await aiOrganisation(kit, 'instr-stepup');
+  it('owner H87: a stale session (no step-up grant) sets and clears, never asked to step up; ABUSE: the Initial Manager on a stale session still gets the uniform 404', async () => {
+    // Owner H87 (2026-12-26): no step-up here, like Twenty (`workspace.resolver.ts` `updateWorkspace` sets
+    // `aiAdditionalInstructions` behind its access policy only).
+    const org = await aiOrganisation(kit, 'instr-h87');
     await authRedis.client.del(`crewflow:test:step-up:${sha256(sidOf(org.token))}`);
-    for (const res of [await put(org.token, { content: TEXT, reason: 'stale' }), await clear(org.token, { reason: 'stale' })]) {
-      expect({ status: res.status, code: res.body.code }).toEqual({ status: 403, code: 'STEP_UP_REQUIRED' });
-    }
-    expect(await stored(org.orgId)).toBeNull();
-    expect((await kit.http().post('/rest/v1/auth/step-up').set(bearer(org.token)).set('Origin', ORIGIN).send({ currentPassword: org.ceo.password })).status).toBe(200);
-    expect((await put(org.token, { content: TEXT, reason: 'after step-up' })).status).toBe(200);
+    expect((await put(org.token, { content: TEXT, reason: 'stale session set' })).status).toBe(200);
+    expect(await stored(org.orgId)).toMatchObject({ content: TEXT, updated_by: org.ceo.userId, reason: 'stale session set' });
+    const im = await manager(kit, org.orgId, { initial: true });
+    await authRedis.client.del(`crewflow:test:step-up:${sha256(sidOf(im.token))}`);
+    expect((await put(im.token, { content: 'Mine now.', reason: 'takeover' })).status).toBe(404);
+    expect((await clear(im.token, { reason: 'takeover' })).status).toBe(404);
+    expect((await stored(org.orgId)).content).toBe(TEXT);
+    expect((await clear(org.token, { reason: 'stale session clear' })).status).toBe(200);
+    expect(await audits(org.orgId)).toHaveLength(2);
+    const [{ n }] = await kit.owner.query(`SELECT count(*)::int AS n FROM core.audit_log WHERE actor_user_id = $1 AND action = 'auth.step_up_failed'`, [org.ceo.userId]);
+    expect(n).toBe(0);
   });
 
   it('mass assignment and a missing or short reason are a 400; nothing is written', async () => {

@@ -21,7 +21,10 @@ void main() {
   setUp(() => secureStore = {});
   tearDown(clearSecureStorageChannel);
 
-  MockClient buildClient() => MockClient((request) async {
+  MockClient buildClient([List<http.Request>? log]) => MockClient((
+    request,
+  ) async {
+    log?.add(request);
     final path = request.url.path;
     if (path.endsWith('/auth/login')) {
       return http.Response(
@@ -68,6 +71,35 @@ void main() {
       await waitUntilPhaseNot(restarted, AuthPhase.loading);
 
       expect(restarted.phase, AuthPhase.unauthenticated);
+    },
+  );
+
+  test(
+    'R.1: a session the server already ended is dropped locally, with no /auth/logout',
+    () async {
+      stubSecureStorageChannel(secureStore);
+      final log = <http.Request>[];
+      final auth = AuthProvider(
+        apiClient: ApiClient(httpClient: buildClient(log)),
+        biometricAuthenticator: FakeBiometricAuthenticator(),
+      );
+      await waitUntilPhaseNot(auth, AuthPhase.loading);
+
+      await auth.login('alice@example.test', 'password123');
+      await auth.completeBiometricSetup(enable: true);
+      expect(secureStore.containsKey('rab.refreshToken'), isTrue);
+      final before = log.length;
+
+      await auth.endSessionEndedByServer();
+
+      expect(log.length, before, reason: 'nothing is sent');
+      expect(log.where((r) => r.url.path.endsWith('/auth/logout')), isEmpty);
+      expect(secureStore.containsKey('rab.accessToken'), isFalse);
+      expect(secureStore.containsKey('rab.refreshToken'), isFalse);
+      expect(secureStore.containsKey('rab.sessionUserId'), isFalse);
+      expect(auth.user, isNull);
+      expect(auth.phase, AuthPhase.unauthenticated);
+      expect(auth.rememberedEmail, 'alice@example.test');
     },
   );
 }

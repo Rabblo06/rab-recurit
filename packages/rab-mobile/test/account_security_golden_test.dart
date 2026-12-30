@@ -287,12 +287,9 @@ void main() {
         tester,
         size,
         auth,
-        RegenerateCodesScreen(api: TwoFactorApi(auth.api), hasPassword: true),
+        RegenerateCodesScreen(api: TwoFactorApi(auth.api)),
       );
-      await tester.enterText(
-        find.byKey(const ValueKey('current-password')),
-        'sample-password',
-      );
+      // Owner rules R.2: a code only, no password field.
       await tester.enterText(find.byKey(const ValueKey('otp-input')), '482913');
     },
   };

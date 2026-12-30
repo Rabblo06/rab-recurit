@@ -221,7 +221,7 @@ export default function AiApprovalCard({ proposal, receivedAt, assistantName }: 
         {open && (
           <p className="ai-dcard-note">
             Runs as you, with your permissions. You can only change the fields shown.
-            {proposal.requiresStepUp ? ` It affects ${proposal.affectedCount.toLocaleString('en-GB')} people, so approving needs a reason and you’ll be asked to confirm it’s you.` : ''}
+            {proposal.requiresReason ? ` It affects ${proposal.affectedCount.toLocaleString('en-GB')} people, so approving needs a reason.` : ''}
           </p>
         )}
         {open && proposal.requiresReason && (
