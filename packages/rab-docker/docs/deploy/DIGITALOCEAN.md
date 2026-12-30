@@ -311,6 +311,10 @@ sudo node /opt/crewflow/release/packages/rab-docker/digitalocean/verify-digitalo
   `WORKSPACE_HOST_ROUTING_ENABLED=true` are accepted runtime.env values. `WORKSPACE_SUBDOMAIN_ORIGIN_TRUST_ENABLED`, the
   third part of option B as set on OpenShip on 2026-11-20, is **refused by the env-file lint** (it is on the "separate
   owner approval" list in `compose-owner-login.cjs`). This runbook does not relax that; see open question Q1 (§10).
+- **Which origins may act on a workspace address (BUG-002).** On `https://<label>.<your-domain>` a cookie-authenticated
+  change (and a cookie refresh, logout or OAuth handoff) is accepted only from that workspace's own origin or from an
+  origin listed in `CORS_ORIGINS`. `ACCOUNTS_URL` on its own is not enough: if the accounts page ever has to act on a
+  workspace address, list its origin in `CORS_ORIGINS` too. Without that it is refused (403), which fails safe.
 
 Lint every file (names and reasons only, never a value):
 

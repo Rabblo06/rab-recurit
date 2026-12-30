@@ -90,6 +90,24 @@ class _SecurityScreenState extends State<SecurityScreen> {
     if (mounted) await _load(announceChange: true);
   }
 
+  /// Turn off (M12). On [TurnOffOutcome.signedOut] the server has already ended
+  /// every session of the account (owner rules R.1): no status re-read (it
+  /// would only 401), and the app signs out at once.
+  Future<void> _turnOff(TwoFactorStatus status) async {
+    final auth = context.read<AuthProvider>();
+    final outcome = await Navigator.of(context).push<TurnOffOutcome>(
+      MaterialPageRoute<TurnOffOutcome>(
+        builder: (_) =>
+            TurnOffTwoFactorScreen(api: _api, hasPassword: status.hasPassword),
+      ),
+    );
+    if (outcome == TurnOffOutcome.signedOut) {
+      await auth.endSessionEndedByServer();
+      return;
+    }
+    if (mounted) await _load(announceChange: true);
+  }
+
   Future<void> _toggleBiometric(bool value) async {
     setState(() => _biometricBusy = true);
     final auth = context.read<AuthProvider>();
@@ -147,20 +165,8 @@ class _SecurityScreenState extends State<SecurityScreen> {
                 ),
           onRegenerate: status == null
               ? null
-              : () => _open(
-                  RegenerateCodesScreen(
-                    api: _api,
-                    hasPassword: status.hasPassword,
-                  ),
-                ),
-          onTurnOff: status == null
-              ? null
-              : () => _open(
-                  TurnOffTwoFactorScreen(
-                    api: _api,
-                    hasPassword: status.hasPassword,
-                  ),
-                ),
+              : () => _open(RegenerateCodesScreen(api: _api)),
+          onTurnOff: status == null ? null : () => _turnOff(status),
         ),
         FutureBuilder<BiometricCapability>(
           future: _capabilityFuture,
@@ -365,15 +371,15 @@ class _TwoFactorCard extends StatelessWidget {
                 ? '${status.recoveryCodesRemaining} of ${status.recoveryCodesTotal} left'
                 : '${status.recoveryCodesRemaining} left',
           ),
+          // Owner rules R.1: while the organisation requires two-factor, a
+          // member can't turn it off, so there is no "Turn off" here.
           if (status.enforced) ...[
             SecurityButton(
               label: 'Get new recovery codes',
               kind: SecurityButtonKind.secondary,
               onPressed: onRegenerate,
             ),
-            const SecurityNotice(
-              'Two-factor authentication is required for your account, so it can’t be turned off.',
-            ),
+            const SecurityNotice(TwoFactorFailure.requiredByOrganisation),
           ] else
             // One section: the link's 48px hit area already holds the gap.
             Column(

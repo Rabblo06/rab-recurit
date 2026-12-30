@@ -1,5 +1,6 @@
 import { releaseEarlyBootSignalGuard } from '@rab/server/engine/utils/early-boot-signal-guard'; // MUST stay the first import
 import 'dotenv/config';
+import '@rab/server/engine/worker-shared/one-url-env'; // One-URL plan §2: derive only; the Worker never bootstraps
 import '@rab/server/instrument';
 
 import { Logger as NestLogger } from '@nestjs/common';
@@ -508,6 +509,8 @@ async function bootstrap(): Promise<void> {
     // Phase D-Q4b: trigger outcome counters on the fail-fast client (a Redis outage rejects at once, never queues).
     timerTriggerOutcomes: redisTimerTriggerOutcomeRecorder(scanTicksRedis),
     timerTriggers: appContext.get(TimerTriggerQueueService),
+    // #502 review L2: the audit-event consumer reuses this process's boot-time sink (one sink, one A12 warning).
+    securityAuditSink: securityMonitoring.sink,
   });
 
   // Processor discovery (BullMQ migration M2): every scan and consumer handler is a `@Process` method on a `@Processor`

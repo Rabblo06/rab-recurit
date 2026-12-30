@@ -4,10 +4,11 @@ import { invalidateUserSessionCacheAfterCommit } from '../auth/services/user-ses
 
 /**
  * CF-07 (October 15 audit): a promotion to platform admin must not turn the user's existing, long-lived, lower-privilege
- * sessions into platform-admin sessions. Session lifetimes are fixed at issue (`session-policy.ts`): a dormant 180-day
- * manager web session promoted in place would keep its 180-day absolute deadline, contradicting the 24 h / 30 min
- * platform-admin policy. So every grant path ends every session the target holds, in the grant's own transaction, and
- * bumps their security version; the next sign-in issues a session of the platform-admin class.
+ * sessions into platform-admin sessions. So every grant path ends every session the target holds, in the grant's own
+ * transaction, and bumps their security version; the new privilege starts with a fresh sign-in. Since 2026-12-26 platform
+ * administrators have the same 180 d / 30 d session lifetime as everyone (`session-policy.ts`, sessions like Twenty), so the
+ * original "different session class" reason no longer applies; the reset is kept anyway (stricter than Twenty, which does
+ * not end sessions on a grant), because a session that existed before the grant was never meant to carry admin power.
  *
  * Platform admin is platform-wide, so the target may belong to a different organisation than the actor. Identity rows
  * are organisation-scoped by RLS, so this binds the TARGET's organisation (resolved through the existing SECURITY DEFINER

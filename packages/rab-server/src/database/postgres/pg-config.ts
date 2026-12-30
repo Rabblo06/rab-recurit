@@ -31,6 +31,7 @@
  */
 import { buildPgSsl, PgSsl, PgTlsSettings, resolvePgCaCertificate } from './pg-tls';
 import { parsePgUrl, PgConfigError, PgTarget, sameTarget } from './pg-url-policy';
+import { oneUrlNotSwappedProblem } from '../owner-login/one-url';
 
 export { PgConfigError } from './pg-url-policy';
 
@@ -274,6 +275,14 @@ export function readReplicaDatabaseUrl(env: Env = process.env): { name: 'PG_DATA
 export function resolvePgEnvironment(env: Env = process.env, options: ResolvePgOptions = {}): ResolvedPgEnvironment {
   const production = isPgProductionEnvironment(env);
   const processRole = options.processRole ?? currentPgProcessRole();
+  // Security review of #493, L2 (fail closed at the factory, not only per entrypoint): THIS process's own settings with
+  // PG_DATABASE_URL still an admin login (one-URL mode) and no swap in this process is refused before anything connects.
+  // Only `process.env` is checked: the reviewed admin paths (owner bootstrap, db-setup, harden) resolve a COPY that names
+  // the admin URL on purpose.
+  if (env === process.env) {
+    const unswapped = oneUrlNotSwappedProblem(env, production);
+    if (unswapped !== null) throw new PgConfigError(unswapped);
+  }
   assertNoRetiredOpsEnv(env, processRole);
   const enforceProcessPolicy = options.enforceProcessPolicy !== false;
   const warnings: string[] = [];
