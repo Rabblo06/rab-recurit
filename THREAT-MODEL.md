@@ -16906,3 +16906,28 @@ the `org-` prefix (including the bare stems `API`/`WWW`/`Crewflow` on the first 
   - `ai-proposal` T5-A5: high impact still needs a reason; a stale session approves; ABUSE: without `ai.use` the same approval is 404 and nothing changes.
   - `ai-proposal` T5-A8: the raised-impact edit still needs a reason.
   - `lane-d-step-up-adoption`: the eight AI settings and proposal rows leave the stale-session matrix, and `H87_NO_STEP_UP` lists exactly their five actions (`organisation.ai.model.update`, `.skill.update`, `.instructions.update`, `.agent.update`, `ai.proposal.approve_high_impact`). `organisation.ai.update` (the AI switch) keeps its step-up and its row. A new check fails if a listed action still has a matrix row.
+
+## 2026-12-30 — H182: changing the AI data residency needs the permission, not a fresh second factor (#540; owner decision H182 (a), 30 Dec 09:45; no code change; no SQL)
+
+- **What:** after #540, changing the AI data residency (`'eu'` ↔ `'global'`) through the model policy (`PUT /rest/v1/ai/settings/model-policy`, `packages/rab-server/src/modules/ai/services/ai-model-settings.service.ts:127-150`, `updatePolicy`) needs the AI settings permission and the CEO / writer check, but no fresh step-up or second factor. A stolen live CEO session could switch it: `'global'` lets `'global'`-region models, not only EU ones, process the organisation's AI requests. `'us'` models stay refused either way, and once real data is permitted a non-synthetic organisation resolves EU models only, whatever the setting (`residencyAllows`, `engine/core-modules/ai/ai-levels.ts`).
+- **Owner decision:** H182 (a), 30 Dec 2026 09:45: like Twenty (its only step-up sites are your own email, your own backup codes, issuing a recovery code and server-admin rights). Changing the data region needs the permission but no step-up.
+- **What still protects it:**
+  - the permission guard: `JwtAuthGuard` + `AiSettingsGuard` on the route (the uniform 404 for anyone without `ai.settings`, a non-CEO, or AI switched off);
+  - the service check: `authorizeTx` re-checks the `ai.settings` flag and `core.ai_settings_writer()` inside the write transaction, refuses an Admin Inspect context, and requires a reason; RLS writer predicates are unchanged;
+  - the audit row: `ai.model_policy_changed` with the old and new residency and the reason;
+  - session revocation: the CEO can end their own other sessions (Profile → sessions: `DELETE /profile/sessions/:familyId`, `DELETE /profile/sessions`, `POST /profile/sessions/logout-all`), a platform admin can end all of a user's sessions (admin "sign out everywhere", `user.sessions.revoke`, which keeps its step-up), and sessions keep their idle and absolute limits.
+- **SECURITY TRADE-OFF**
+  ```
+  SECURITY TRADE-OFF
+  Decision:   Changing the AI data residency in the model policy runs on any live session of an authorised CEO, with no
+              fresh step-up or second factor.
+  Reason:     Owner decision H182 (a), 30 Dec 2026 09:45, like Twenty (extends H87 to the data region explicitly).
+  Risk:       Someone holding a stolen live CEO session can switch residency from 'eu' to 'global', so 'global'-region
+              models may process the organisation's AI requests, without the password or a code.
+  Mitigation: Permission guard, service-level flag + writer check, Inspect refusal, required reason, audit row with
+              old/new values, session revocation and session limits. 'us' models are never allowed; real data on a
+              non-synthetic organisation stays EU-only.
+  Reversal:   Restore assertRecentStepUp(ctx, 'organisation.ai.model.update') in updatePolicy.
+  ```
+- **Tests:** no test asserts a step-up on residency any more (checked). `ai-twenty-c1.integration.spec.ts` "PUT model-policy: step-up + reason, …" still says "step-up" in its title only; its body asserts the reason, mass-assignment 400s, residency effect and audit row, with no step-up assertion. Title left as is (no code change in this entry).
+- **SQL:** none.
