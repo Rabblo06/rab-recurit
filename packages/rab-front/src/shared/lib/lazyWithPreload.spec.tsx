@@ -1,6 +1,6 @@
 import { Suspense } from 'react';
-import { render, screen } from '@testing-library/react';
-import { importWithRetry, isChunkLoadError, lazyWithPreload, reloadOnceForNewBuild } from './lazyWithPreload';
+import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { importWithRetry, installChunkPreloadErrorReload, isChunkLoadError, lazyWithPreload, reloadOnceForNewBuild } from './lazyWithPreload';
 
 const chunkError = () => new TypeError('Failed to fetch dynamically imported module: https://app.example/assets/Users-abc123.js');
 const Page = () => <p>page loaded</p>;
@@ -93,5 +93,122 @@ describe('lazyWithPreload (fast first navigation)', () => {
     render(<Suspense fallback={<p>loading</p>}><Lazy /></Suspense>);
     expect(await screen.findByText('page loaded')).toBeTruthy();
     expect(factory).toHaveBeenCalledTimes(3);
+  });
+});
+
+/**
+ * #533 review (Low): Vite reports a failed page import as a `vite:preloadError` event, and the app's listener reloads on
+ * it. A hover or palette-highlight preload that fails must not reload the page (that could throw away a half-filled
+ * form); a route the user actually opened still reloads, so nobody is left on a broken page.
+ */
+describe('vite:preloadError: only a rendered route reloads', () => {
+  const reload = jest.fn();
+  const events: Event[] = [];
+  /** Imports left pending because the page "is reloading"; settled after each test so none leaks into the next. */
+  const reloading: Array<() => void> = [];
+
+  /**
+   * Like Vite's import helper (vite/dist/node/chunks/node.js, `handlePreloadError`): report the failure as the event's
+   * `payload`; if the app took it (preventDefault) the page is reloading, otherwise throw that SAME error object.
+   */
+  const failingImport = () => jest.fn(async () => {
+    const error = chunkError();
+    const event = Object.assign(new Event('vite:preloadError', { cancelable: true }), { payload: error });
+    events.push(event);
+    window.dispatchEvent(event);
+    if (event.defaultPrevented) return new Promise<{ default: typeof Page }>((resolve) => reloading.push(() => resolve({ default: Page })));
+    throw error;
+  });
+  /** Lets the listener's deferred attribution (setTimeout 0) run. */
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+  beforeAll(() => installChunkPreloadErrorReload());
+
+  afterEach(async () => {
+    cleanup();
+    reloading.splice(0).forEach((settle) => settle());
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+
+  beforeEach(() => {
+    window.sessionStorage.clear();
+    reload.mockReset();
+    events.length = 0;
+    Object.defineProperty(window, 'location', { configurable: true, value: { ...window.location, reload } });
+  });
+
+  it('(a) a failed hover preload does not reload, and its error stays quiet for the caller to swallow', async () => {
+    const factory = failingImport();
+    const Lazy = lazyWithPreload(factory);
+    await expect(Lazy.preload()).rejects.toThrow(/dynamically imported module/);
+    expect(factory).toHaveBeenCalledTimes(2); // retried once, as before
+    await settle(); // the deferred attribution has run: both failures were the preload's own
+    expect(reload).not.toHaveBeenCalled();
+    expect(events.every((event) => !event.defaultPrevented)).toBe(true);
+    expect(window.sessionStorage.getItem('crewflow.chunk-reload-at')).toBeNull();
+  });
+
+  it('(b) a failed import of a route being rendered still reloads once', async () => {
+    const Lazy = lazyWithPreload(failingImport());
+    render(<Suspense fallback={<p>loading</p>}><Lazy /></Suspense>);
+    await waitFor(() => expect(reload).toHaveBeenCalledTimes(1));
+    expect(events[0].defaultPrevented).toBe(true);
+    expect(screen.getByText('loading')).toBeTruthy(); // suspended while the page reloads, no error flash
+  });
+
+  it('(c) after a failed preload, opening the page still recovers through the reload', async () => {
+    const factory = failingImport();
+    const Lazy = lazyWithPreload(factory);
+    await expect(Lazy.preload()).rejects.toThrow();
+    expect(reload).not.toHaveBeenCalled();
+    render(<Suspense fallback={<p>loading</p>}><Lazy /></Suspense>);
+    await waitFor(() => expect(reload).toHaveBeenCalledTimes(1));
+    expect(factory).toHaveBeenCalledTimes(3);
+  });
+
+  it('a route that opens while its preload is still loading reloads if that import fails', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const fail = failingImport();
+    const Lazy = lazyWithPreload(jest.fn(async () => { await gate; return fail(); }));
+    void Lazy.preload().catch(() => undefined);
+    render(<Suspense fallback={<p>loading</p>}><Lazy /></Suspense>); // joins the in-flight preload
+    release();
+    await waitFor(() => expect(reload).toHaveBeenCalledTimes(1));
+  });
+
+  it('#533 L1: a plain (non-preload) import failing while a background preload is loading still reloads once', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const background = lazyWithPreload(jest.fn(async () => { await gate; return { default: Page }; }));
+    const preloading = background.preload(); // in flight, not rendering: the case the listener used to skip
+    const plain = failingImport(); // e.g. HealthTab's lazy(() => import('./QueueMetricsChart')) or AddressInput's import
+    await expect(plain()).rejects.toThrow(/dynamically imported module/);
+    await settle();
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(window.sessionStorage.getItem('crewflow.chunk-reload-at')).not.toBeNull(); // the guarded reload, not a blind one
+    release();
+    await expect(preloading).resolves.toEqual({ default: Page }); // the background preload itself is unaffected
+  });
+
+  it('#533 L1: a background preload failing while another background preload is loading still never reloads', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const other = lazyWithPreload(jest.fn(async () => { await gate; return { default: Page }; }));
+    const otherPreloading = other.preload();
+    const failing = lazyWithPreload(failingImport());
+    await expect(failing.preload()).rejects.toThrow(/dynamically imported module/);
+    await settle();
+    expect(reload).not.toHaveBeenCalled();
+    release();
+    await otherPreloading;
+  });
+
+  it('a preload failing while another route is rendering still lets that route reload', async () => {
+    const rendering = lazyWithPreload(failingImport());
+    const background = lazyWithPreload(failingImport());
+    render(<Suspense fallback={<p>loading</p>}>{(() => { const Rendering = rendering; return <Rendering />; })()}</Suspense>);
+    void background.preload().catch(() => undefined);
+    await waitFor(() => expect(reload).toHaveBeenCalledTimes(1));
   });
 });

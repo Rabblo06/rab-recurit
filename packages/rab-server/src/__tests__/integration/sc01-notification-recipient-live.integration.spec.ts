@@ -5,8 +5,8 @@ process.env.CORE_ENTITY_CACHE_ENABLED = 'true';
 import 'reflect-metadata';
 import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
-import { NotificationType, UserStatus } from '@rab/shared';
-import { randomUUID } from 'node:crypto';
+import { NotificationType } from '@rab/shared';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import request from 'supertest';
 import { DataSource, EntityManager } from 'typeorm';
 
@@ -70,16 +70,8 @@ describeIfDb('SC-01 notification recipient is live; user display writers clear t
     expect(row).toBeDefined();
     return (row as { recipient_email: string }).recipient_email;
   };
-  const tokenSentTo = async (email: string): Promise<string> => {
-    const [row] = await owner.query(
-      `SELECT rendered_text FROM core.email_outbox WHERE recipient_email = $1 AND rendered_text LIKE '%confirm-email-change?token=%' ORDER BY created_at DESC LIMIT 1`,
-      [email],
-    );
-    return /token=([0-9a-f]{64})/.exec((row as { rendered_text: string }).rendered_text)![1]!;
-  };
   const newStaff = (label: string, status?: string) => factory.createStaff({ id: organisationId }, { owner: manager, label, status });
   const newVenueManager = (label: string) => factory.createVenueManager({ id: organisationId }, { owner: manager, label });
-  const makeInvited = (userId: string) => owner.query(`UPDATE core."user" SET status = $2 WHERE id = $1`, [userId, UserStatus.INVITED]);
 
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
@@ -122,10 +114,15 @@ describeIfDb('SC-01 notification recipient is live; user display writers clear t
     expect(await notifyAndReadRecipient(staff.userId)).toBe(oldEmail);
 
     const target = freshEmail('sc01-new');
-    const pending = await http().patch(`/rest/v1/staff/${staff.profileId}/email`).set(as(managerToken)).send({ email: target, currentPassword: manager.password });
-    expect(pending.status).toBe(200);
+    // H103: the other-person change routes are gone; a pending request (as the own-email change writes it) is seeded.
+    const token = randomBytes(32).toString('hex');
+    await owner.query(
+      `INSERT INTO core.email_change_request (organisation_id, user_id, new_email, token_hash, requested_by, expires_at)
+       VALUES ($1, $2, $3, $4, $2, now() + interval '1 hour')`,
+      [organisationId, staff.userId, target, createHash('sha256').update(token).digest('hex')],
+    );
     const epochBefore = await epochOf(staff.userId);
-    expect((await http().post('/rest/v1/email-change/confirm').send({ token: await tokenSentTo(target) })).status).toBe(200);
+    expect((await http().post('/rest/v1/email-change/confirm').send({ token })).status).toBe(200);
     expect(await liveEmail(staff.userId)).toBe(target);
 
     expect(await notifyAndReadRecipient(staff.userId)).toBe(target);
@@ -168,40 +165,6 @@ describeIfDb('SC-01 notification recipient is live; user display writers clear t
       expect(await epochOf(staff.userId)).toBe(before + 1);
     });
 
-    it('StaffService.changeEmail, direct path for a never-activated account', async () => {
-      const staff = await newStaff('sc01-direct');
-      await makeInvited(staff.userId);
-      await cachedDisplay(staff.userId);
-      const before = await epochOf(staff.userId);
-      const target = freshEmail('sc01-direct-new');
-      const res = await http().patch(`/rest/v1/staff/${staff.profileId}/email`).set(as(managerToken)).send({ email: target, currentPassword: manager.password });
-      expect(res.status).toBe(200);
-      expect(res.body).toEqual({ email: target });
-      expect(await epochOf(staff.userId)).toBe(before + 1);
-      expect((await cachedDisplay(staff.userId))?.email).toBe(target);
-      expect(await notifyAndReadRecipient(staff.userId)).toBe(target);
-    });
-
-    it('StaffService.changeEmail that fails (address taken, 409) clears nothing', async () => {
-      const staff = await newStaff('sc01-conflict');
-      await makeInvited(staff.userId);
-      const taken = await newStaff('sc01-taken');
-      const before = await epochOf(staff.userId);
-      const res = await http().patch(`/rest/v1/staff/${staff.profileId}/email`).set(as(managerToken)).send({ email: taken.email, currentPassword: manager.password });
-      expect(res.status).toBe(409);
-      expect(await epochOf(staff.userId)).toBe(before);
-    });
-
-    it('StaffService.changePendingEmail', async () => {
-      const staff = await newStaff('sc01-pending');
-      await makeInvited(staff.userId);
-      const before = await epochOf(staff.userId);
-      const target = freshEmail('sc01-pending-new');
-      expect((await http().patch(`/rest/v1/staff/${staff.profileId}/pending-email`).set(as(managerToken)).send({ email: target })).status).toBe(200);
-      expect(await epochOf(staff.userId)).toBe(before + 1);
-      expect((await cachedDisplay(staff.userId))?.email).toBe(target);
-    });
-
     it('StaffService.deleteUser', async () => {
       const staff = await newStaff('sc01-delete');
       await cachedDisplay(staff.userId);
@@ -218,26 +181,6 @@ describeIfDb('SC-01 notification recipient is live; user display writers clear t
       expect((await http().patch(`/rest/v1/venue-managers/${vm.profileId}`).set(as(managerToken)).send({ lastName: 'Renamed' })).status).toBe(200);
       expect(await epochOf(vm.userId)).toBe(before + 1);
       expect((await cachedDisplay(vm.userId))?.lastName).toBe('Renamed');
-    });
-
-    it('ManagerService.changeEmail, direct path for a never-activated account', async () => {
-      const vm = await newVenueManager('sc01-vm-direct');
-      await makeInvited(vm.userId);
-      const before = await epochOf(vm.userId);
-      const target = freshEmail('sc01-vm-direct-new');
-      const res = await http().patch(`/rest/v1/venue-managers/${vm.profileId}/email`).set(as(managerToken)).send({ email: target, currentPassword: manager.password });
-      expect(res.status).toBe(200);
-      expect(await epochOf(vm.userId)).toBe(before + 1);
-      expect((await cachedDisplay(vm.userId))?.email).toBe(target);
-    });
-
-    it('ManagerService.changePendingEmail', async () => {
-      const vm = await newVenueManager('sc01-vm-pending');
-      await makeInvited(vm.userId);
-      const before = await epochOf(vm.userId);
-      const target = freshEmail('sc01-vm-pending-new');
-      expect((await http().patch(`/rest/v1/venue-managers/${vm.profileId}/pending-email`).set(as(managerToken)).send({ email: target })).status).toBe(200);
-      expect(await epochOf(vm.userId)).toBe(before + 1);
     });
 
     it('VenueManagerService.removeAvatar', async () => {

@@ -163,11 +163,20 @@ export class MfaManagementService {
 
   async regenerateRecoveryCodes(ctx: AuthContext, proof: OptionalPasswordProof): Promise<{ recoveryCodes: string[] }> {
     this.refuseInspection(ctx);
-    const { method } = await this.stepUp.assertIdentityProof(ctx, proof, { requireFactor: true, allowRecoveryCode: true });
-    if (method === null) throw new ConflictException({ code: 'MFA_NOT_ENABLED', message: 'Two-factor authentication is off.' });
+    // Owner rules 26 Dec 21:00, R.2 (like Twenty, two-factor-authentication.resolver.ts:325-350): new backup codes need a
+    // fresh CURRENT authenticator code, and nothing else: no password, no backup or recovery code, no session grant (so
+    // "grant → new codes → disable with one of them" cannot remove the factor). Two-factor must be on (409 otherwise).
+    await this.stepUp.assertFreshCurrentCode(ctx, proof.code, {
+      requiredMessage: 'Enter your two-factor authentication code to generate new backup codes.',
+      notEnabled: new ConflictException({ code: 'MFA_NOT_ENABLED', message: 'Set up two-factor authentication before generating backup codes.' }),
+    });
     const { codes, notice } = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
+      // Re-read in the writing transaction: an account without an enabled factor gets no codes (fail closed).
+      if ((await this.factors.state(manager, ctx.userId))?.totpEnabled !== true) {
+        throw new ConflictException({ code: 'MFA_NOT_ENABLED', message: 'Two-factor authentication is off.' });
+      }
       const fresh = await this.factors.regenerateRecoveryCodes(manager, ctx.userId);
-      await this.audit.record(manager, ctx, AuditAction.MFA_RECOVERY_CODES_REGENERATED, { targetUserId: ctx.userId, metadata: { count: fresh.length, provedWith: method } });
+      await this.audit.record(manager, ctx, AuditAction.MFA_RECOVERY_CODES_REGENERATED, { targetUserId: ctx.userId, metadata: { count: fresh.length, provedWith: 'totp' } });
       return { codes: fresh, notice: await this.notices.enqueue(manager, ctx.organisationId!, ctx.userId, 'recovery_codes_regenerated') };
     });
     this.notices.publish(notice);
@@ -258,12 +267,14 @@ export class MfaManagementService {
         if (!state.totpEnabled) return { kind: 'not_enabled' as const };
         if (!(await this.factors.disable(manager, targetUserId))) return { kind: 'not_enabled' as const };
         await this.issuedCodes.revokeAllForUser(manager, targetUserId);
+        // Lock order (TW-1b rev 2): refresh_token first, then user_session — the order RefreshTokenService.renew() locks them
+        // in. The other order deadlocked against a concurrent refresh (40P01), aborting this reset or the refresh.
+        await manager.query('UPDATE core.refresh_token SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL', [targetUserId]);
         const [, count] = await manager.query<[unknown[], number]>(
           `UPDATE core.user_session SET revoked_at = now(), revoked_reason = 'mfa_reset_by_admin', security_version = security_version + 1 WHERE user_id = $1 AND revoked_at IS NULL`,
           [targetUserId],
         );
         revokedSessions = count ?? 0;
-        await manager.query('UPDATE core.refresh_token SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL', [targetUserId]);
         await this.securityVersion.bumpUser(manager, targetUserId);
         // The target organisation's own audit trail shows who reset it and why (platform-admin actor: allowed cross-org).
         await this.audit.record(manager, { organisationId: targetOrg, userId: actorCtx.userId }, AuditAction.MFA_RESET_BY_ADMIN, { targetUserId, metadata: { revokedSessions, reason } });
