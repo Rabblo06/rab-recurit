@@ -37,6 +37,7 @@ import {
   readReplicaDatabaseUrl,
   resolvePgEnvironmentCached,
 } from '../../postgres';
+import { runtimeSearchPathPinned } from '../../postgres/runtime-search-path';
 import { isDatabaseUnreachable } from '../../boot-checks/database-boot-gate-rules';
 import { readDeploymentShape, readServerCapacity, usableCapacity } from '../connection-budget';
 import { DatabaseMetrics, databaseMetrics, isPoolAcquisitionTimeout, ReplicaFallbackReason, ReplicaStateName, registerDataSourcePoolMetrics } from '../database-metrics';
@@ -259,7 +260,9 @@ export class PgReplicaService implements OnModuleInit, OnApplicationShutdown {
 
   private async validate(): Promise<void> {
     const production = this.options.production ?? isPgProductionEnvironment(this.options.env ?? process.env);
-    const result = await validateReplica({ primary: this.primaryQuery, replica: this.replicaQuery, production });
+    const env = this.options.env ?? process.env;
+    // H144 (a): the same pin flag the pool was built with (buildDataSource).
+    const result = await validateReplica({ primary: this.primaryQuery, replica: this.replicaQuery, production, pinnedSearchPath: runtimeSearchPathPinned(env) });
     for (const warning of result.warnings) this.logger.warn(`read replica: ${warning}`);
     if (result.ok) {
       if (this.state !== 'validated') this.logger.log('read replica validated (standby, crewflow_app, same cluster, FORCE RLS, identity, ledger head).');
@@ -366,6 +369,8 @@ export class PgReplicaService implements OnModuleInit, OnApplicationShutdown {
       urlLabel: 'PG_DATABASE_REPLICA_URL',
       role: 'replica',
       purpose: 'runtime',
+      // Recruit §8 (S8-2): the same session search_path as the primary runtime pool (runtime-search-path.ts).
+      pinnedSearchPath: runtimeSearchPathPinned(env),
       queryTimeoutMs: timeoutMs,
       max: this.replicaPoolMax(env),
       connectTimeoutMs: REPLICA_CONNECT_TIMEOUT_MS,

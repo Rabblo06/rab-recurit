@@ -1,9 +1,15 @@
 import { asLiveTransactionManager } from '../../__tests__/helpers/business-tables-fakes';
-import { businessSearchPath, peekBusinessSchema } from '@rab/server/engine/core-modules/tenant/business-tables';
+import { peekBusinessSchema } from '@rab/server/engine/core-modules/tenant/business-tables';
 import { workspaceSchemaName } from '@rab/server/engine/core-modules/tenant/schema-resolver.service';
 
 import { InviteAutoDeleteConfigError, resolveInviteAutoDeleteEnabled, runAccountInviteCleanupCycle } from './account-invite-cleanup.job';
 import { MaintenanceScanProcessor } from './maintenance.processors';
+
+/** SQL-REVIEW §158 (owner yes, 30 Dec 09:45): the four scope binds, byte for byte. S1/S2 findBlockingDependency, S3/S4 clearLevel22WorkspaceReferences. */
+const SECTION_158_STATEMENTS = [
+  `SELECT set_config('rab.organisation_id',$1,true), set_config('rab.workspace_id',$2,true), set_config('search_path', 'pg_catalog,pg_temp', true)`,
+  `SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true), set_config('search_path', 'pg_catalog,pg_temp', true)`,
+];
 
 /**
  * Phase D F-1 (owner condition D8; docs/plans/PHASE-D-SQL-GATE.md §1786721340000): as the runtime login the cycle sees no `core."user"` /
@@ -108,11 +114,22 @@ describe('account invite cleanup — F-1 definer path (WORKER_INVITE_AUTO_DELETE
     // The definer reported the global blocks: the Worker no longer reads core.platform_admin / manager_workspace / refresh_token.
     expect(h.statements.some((s) => /core\.platform_admin|core\.refresh_token|FROM core\.manager_workspace/.test(s.sql))).toBe(false);
     // Workspace history checks ran bound to the candidate's own organisation and workspace (only ORG's workspace).
-    // C2-0: the search_path is now the bound $3 ('core'; '' only under the test-only trap), not a literal in the SQL text.
-    const binds = h.statements
-      .filter((s) => s.sql.startsWith(`SELECT set_config('rab.organisation_id',$1,true), set_config('rab.workspace_id',$2,true)`))
-      .map((s) => s.params);
-    expect(binds.every((params) => params[2] === businessSearchPath('core'))).toBe(true); // C2-7: the binders' own value in either mode
+    // Recruit §8 (S8-3b) + §158: the scope binds carry the two rab.* GUCs as parameters plus the FIXED transaction-local
+    // pin. Review L-1 (#586): EVERY rab.* scope bind, in either spacing form, must be exactly one of the §158 After texts (a
+    // bind that loses its pin, S2/S4 restores included, fails here), and both forms are seen: U(11) is deleted, so
+    // findBlockingDependency (S1 per scope, S2 restore) and clearLevel22WorkspaceReferences (S3 for WS, S4 restore) both ran.
+    const scopeBinds = h.statements.filter(
+      (s) => s.sql.startsWith(`SELECT set_config('rab.organisation_id',`) && s.sql.includes(`set_config('rab.workspace_id',`),
+    );
+    for (const s of scopeBinds) expect(SECTION_158_STATEMENTS).toContain(s.sql);
+    const [S1_S2, S3_S4] = SECTION_158_STATEMENTS;
+    expect(scopeBinds.filter((s) => s.sql === S1_S2).length).toBeGreaterThanOrEqual(2); // S1 + S2
+    expect(scopeBinds.filter((s) => s.sql === S3_S4).length).toBeGreaterThanOrEqual(2); // S3 + S4
+    const binds = scopeBinds.map((s) => s.params);
+    expect(binds.every((params) => params.length === 2)).toBe(true);
+    // The only statements that touch search_path are those binds (never a bound path, never another value).
+    const searchPathStatements = h.statements.filter((s) => s.sql.includes(`search_path`)).map((s) => s.sql);
+    expect(searchPathStatements).toEqual(scopeBinds.map((s) => s.sql));
     expect(binds.map((params) => params.slice(0, 2))).toContainEqual([ORG, WS]);
     expect(binds.map((params) => params.slice(0, 2))).not.toContainEqual([OTHER_ORG, OTHER_WS]);
     // Deletes only through the definer, never for a blocked candidate.
