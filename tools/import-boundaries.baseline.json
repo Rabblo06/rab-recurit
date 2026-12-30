@@ -81,6 +81,7 @@
       "packages/rab-front/src/features/settings/ai/AiUsageTab.tsx": 3,
       "packages/rab-front/src/features/settings/ai/agents/AiAgentPage.tsx": 4,
       "packages/rab-front/src/features/settings/ai/agents/AiAgentsTab.tsx": 4,
+      "packages/rab-front/src/features/settings/members/IssueRecoveryCodeDialog.tsx": 3,
       "packages/rab-front/src/features/settings/security/CurrentSessionCard.tsx": 2,
       "packages/rab-front/src/features/settings/security/HowItWorksAside.tsx": 2,
       "packages/rab-front/src/features/settings/security/SecurityPage.tsx": 3,
