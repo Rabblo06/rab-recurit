@@ -75,6 +75,10 @@ export const AuditAction = {
   ADMIN_INSPECT_STARTED: 'admin.inspect_started',
   ADMIN_INSPECT_ENDED: 'admin.inspect_ended',
   ADMIN_INSPECT_MUTATION_REFUSED: 'admin.inspect_mutation_refused',
+  /** PR 7 (#509 review L5): the platform-admin identity proxy refused a request. `metadata.reason` only (a refusal code); never a token, email or header value. At most one row per admin and reason per minute per API process. */
+  ADMIN_IDENTITY_ASSERTION_REFUSED: 'admin.identity_assertion_refused',
+  /** #573 review L-3: a refused Admin Inspect start (no right, or two-factor off); metadata `{ reason, targetUserId }`. */
+  ADMIN_INSPECT_REFUSED: 'admin.inspect_refused',
   /** Platform Admin Panel operations (`platform-admin/admin-panel-audit-actions.ts`); values are filtered on by `core.admin_list_audit_events`. */
   ADMIN_SESSIONS_REVOKED: 'admin.sessions_revoked',
   ADMIN_QUEUE_JOBS_RETRIED: 'admin.queue_jobs_retried',
@@ -89,6 +93,8 @@ export const AuditAction = {
   PASSWORD_SIGN_IN_PROVIDER_DISABLED: 'auth.password_sign_in_provider_disabled',
   EMAIL_CHANGE_REQUESTED: 'user.email_change_requested',
   EMAIL_CHANGE_CONFIRMED: 'user.email_change_confirmed',
+  /** #557 security review L3: a refused own-email change or resend (409 in use, 429 limited, 403 not allowed); never the address. */
+  EMAIL_CHANGE_REFUSED: 'user.email_change_refused',
   STAFF_CLOCKED_IN: 'attendance.clocked_in',
   STAFF_CLOCKED_OUT: 'attendance.clocked_out',
   ATTENDANCE_POST_SHIFT_COMPLETED: 'attendance.post_shift_completed',
@@ -236,10 +242,14 @@ export const AuditAction = {
   /** Server-path provisioning: the attempt rolled back and FAILED was recorded. `metadata.safeError` is a fixed label or SQLSTATE only. */
   MANAGER_WORKSPACE_PROVISIONING_FAILED: 'manager_workspace.provisioning_failed',
   REFRESH_TOKEN_REUSE_DETECTED: 'auth.refresh_reuse_detected',
+  /** Owner H69 (1b): a renew came from a different IP address or user agent than the session's sign-in. */
+  SESSION_RENEWED_FROM_NEW_CLIENT: 'auth.session_renewed_from_new_client',
   /** P0.2: an authenticated caller presented a refresh token belonging to a DIFFERENT user at logout. The call is rejected (never revokes), this event records the attempt. See refresh-token.service.ts's revokeByToken doc comment. */
   LOGOUT_TOKEN_OWNERSHIP_MISMATCH: 'auth.logout_token_ownership_mismatch',
   PLATFORM_ADMIN_GRANTED: 'platform_admin.granted',
   PLATFORM_ADMIN_REVOKED: 'platform_admin.revoked',
+  /** AS-12 (owner H86 / H100, SQL-REVIEW §121 TW-4 rev 3): a platform admin's Admin Inspect right turned on or off (before → after). */
+  PLATFORM_ADMIN_ACCESS_CHANGED: 'platform.admin.access_changed',
   PLATFORM_ADMIN_BOOTSTRAPPED: 'platform_admin.bootstrapped',
   /** P2.8 — reversible, platform-admin-controlled. `metadata.reason` carries the suspension reason text. */
   ORGANISATION_SUSPENDED: 'organisation.suspended',
@@ -336,6 +346,15 @@ export const AuditAction = {
   MFA_CLIENT_UPDATE_REQUIRED: 'user.mfa_client_update_required',
   /** Step 1 (P4): an admin reset of another account's factor was refused (metadata.reason; e.g. the target is a platform admin). */
   MFA_RESET_REFUSED: 'user.mfa_reset_refused',
+  // Admin sign-in like Twenty, PR 4. Metadata never carries a code, a code hash or an email.
+  /** The organisation's "Require two-factor" switch was written (metadata: previous, next, changed, via 'ceo' | 'platform_admin'). Audited even when unchanged. */
+  ORGANISATION_TWO_FACTOR_REQUIREMENT_CHANGED: 'organisation.two_factor_requirement_changed',
+  /** A CEO or platform administrator issued a member a one-time recovery code (metadata: via, expiresAt). */
+  MFA_ISSUED_RECOVERY_CODE_ISSUED: 'mfa.issued_recovery_code_issued',
+  /** A member signed in with an issued recovery code; their factor was turned off (metadata: issuerId, organisationRequiresTwoFactor). */
+  MFA_ISSUED_RECOVERY_CODE_REDEEMED: 'mfa.issued_recovery_code_redeemed',
+  /** Issuing a recovery code was refused after the target was found (metadata.refusal, e.g. target_is_platform_admin). */
+  MFA_ISSUED_RECOVERY_CODE_REFUSED: 'mfa.issued_recovery_code_refused',
   /** Step 1 (P6): a provider re-authentication (step-up for SSO accounts) was refused (metadata.reason, provider). */
   SSO_REAUTH_FAILED: 'auth.sso_reauth_failed',
   STEP_UP_SUCCEEDED: 'auth.step_up_succeeded',

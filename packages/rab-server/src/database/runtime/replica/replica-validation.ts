@@ -37,12 +37,13 @@ import {
   RUNTIME_ROLE,
 } from '../../boot-checks/database-boot-gate-rules';
 import { DeploymentIdentityError, DeploymentMarker, readDeploymentMarker } from '../../deployment-identity/deployment-identity';
+import { assertRuntimeSearchPathPinned, RuntimeSearchPathPinError } from '../../postgres/runtime-search-path';
 
 export type ReplicaQuery = (sql: string, params?: unknown[]) => Promise<Array<Record<string, unknown>>>;
 
 export class ReplicaConfigurationError extends Error {
   constructor(
-    readonly check: 'recovery' | 'role' | 'tls' | 'cluster' | 'force-rls' | 'identity' | 'budget',
+    readonly check: 'recovery' | 'role' | 'tls' | 'cluster' | 'force-rls' | 'identity' | 'budget' | 'search-path',
     message: string,
   ) {
     super(`PG_DATABASE_REPLICA_URL refused (${check}): ${message}`);
@@ -97,6 +98,11 @@ export interface ValidateReplicaInput {
   primary: ReplicaQuery;
   replica: ReplicaQuery;
   production: boolean;
+  /**
+   * H144 (a): the replica pool was built with the search_path pin (pg-replica.service.ts passes runtimeSearchPathPinned()),
+   * so its sessions must really start with it. Absent / false: not checked (a pool that is not pinned).
+   */
+  pinnedSearchPath?: boolean;
 }
 
 export async function validateReplica(input: ValidateReplicaInput): Promise<ReplicaValidationResult> {
@@ -120,6 +126,15 @@ export async function validateReplica(input: ValidateReplicaInput): Promise<Repl
     assertServerTlsGate(facts, production);
   } catch (error) {
     if (error instanceof DatabaseBootGateError) throw new ReplicaConfigurationError(error.message.includes('TLS') ? 'tls' : 'role', error.message);
+    throw error;
+  }
+
+  // 2b. H144 (a): the replica pool's sessions start with the search_path pin (a pooler may drop startup options). A
+  // mismatch is a configuration error: at start-up it refuses the API, later it refuses the replica (reads stay on the primary).
+  try {
+    await assertRuntimeSearchPathPinned('replica pool', (sql) => replica(sql), input.pinnedSearchPath === true);
+  } catch (error) {
+    if (error instanceof RuntimeSearchPathPinError) throw new ReplicaConfigurationError('search-path', error.message);
     throw error;
   }
 

@@ -510,11 +510,6 @@ services:
       # accept exactly this empty literal here and refuse any other value. The admin URL reaches db-setup only.
       PG_ADMIN_URL: ""
       PG_ADMIN_DIRECT_URL: ""
-      BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-}
-      BOOTSTRAP_ADMIN_FIRST_NAME: ${BOOTSTRAP_ADMIN_FIRST_NAME:-}
-      BOOTSTRAP_ADMIN_LAST_NAME: ${BOOTSTRAP_ADMIN_LAST_NAME:-}
-      BOOTSTRAP_ADMIN_ORG_SLUG: ${BOOTSTRAP_ADMIN_ORG_SLUG:-}
-      BOOTSTRAP_ADMIN_ORG_NAME: ${BOOTSTRAP_ADMIN_ORG_NAME:-}
       # BUG-001, rab-api only (compose.env, never runtime.env, which also reaches rab-worker): the edge Worker's shared
       # secret (packages/rab-edge, Worker secret PROXY_SECRET). Production rab-api refuses to start without it.
       CREWFLOW_EDGE_PROXY_SECRET: ${CREWFLOW_EDGE_PROXY_SECRET:-}
