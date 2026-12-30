@@ -6,8 +6,8 @@ on:
     branches: [main]
 
 concurrency:
-  group: ci-shared-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-shared-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
