@@ -108,7 +108,8 @@ test('compose.env: the bundled db, a bundled password, defaultdb and a missing C
   assertRefused(v.lintComposeEnv(withKey(composeTemplate(), 'CREWFLOW_BUNDLED_DB', null)), /CREWFLOW_BUNDLED_DB: must be 0/);
   assertRefused(v.lintComposeEnv(withKey(composeTemplate(), 'PG_DATABASE_PASSWORD', 'x'.repeat(64))), /PG_DATABASE_PASSWORD: must not be set/);
   assertRefused(v.lintComposeEnv(composeTemplate().replace('25060/crewflow?', '25060/defaultdb?')), /PG_ADMIN_URL: names defaultdb/);
-  assertRefused(v.lintComposeEnv(withKey(composeTemplate(), 'CREWFLOW_PG_CA_FILE', null)), /CREWFLOW_PG_CA_FILE/);
+  // A13: the CA path is committed by the override; the old operator key is refused, not silently ignored.
+  assertRefused(v.lintComposeEnv(withKey(composeTemplate(), 'CREWFLOW_PG_CA_FILE', '/etc/crewflow/do-pg-ca.crt')), /CREWFLOW_PG_CA_FILE: not used on DigitalOcean/);
   assertRefused(v.lintComposeEnv(withKey(composeTemplate(), 'PG_ADMIN_URL', null)), /PG_ADMIN_URL: missing/);
 });
 
@@ -151,17 +152,24 @@ test('the CLI prints names and reasons, never a value', () => {
 
 // ------------------------------------------------------------------------------------------------ database / runtime
 
-test('database.env: the mounted cluster CA is required; inline PEM, self-signed and defaultdb are refused', () => {
+test('database.env: the CA path is committed (A13); another path, inline PEM, self-signed and defaultdb are refused', () => {
   assert.deepEqual(v.lintDatabaseEnv(databaseTemplate()), []);
-  assertRefused(v.lintDatabaseEnv(withKey(databaseTemplate(), 'PG_SSL_CA_CERT_PATH', null)), /PG_SSL_CA_CERT_PATH: must be \/run\/crewflow\/pg-ca\.crt/);
+  assert.ok(!/^PG_SSL_CA_CERT_PATH=/m.test(databaseTemplate()), 'the template must not set the committed CA path');
+  assert.deepEqual(v.lintDatabaseEnv(withKey(databaseTemplate(), 'PG_SSL_CA_CERT_PATH', '/run/secrets/do-pg-ca.crt')), []);
+  for (const stale of ['/run/crewflow/pg-ca.crt', '/etc/ssl/certs/ca-certificates.crt', '']) {
+    assertRefused(v.lintDatabaseEnv(withKey(databaseTemplate(), 'PG_SSL_CA_CERT_PATH', stale)), /PG_SSL_CA_CERT_PATH: the DigitalOcean override commits \/run\/secrets\/do-pg-ca\.crt/);
+  }
   assertRefused(v.lintDatabaseEnv(withKey(databaseTemplate(), 'PG_SSL_CA_CERT', '-----BEGIN CERTIFICATE-----')), /PG_SSL_CA_CERT: use the mounted file/);
   assertRefused(v.lintDatabaseEnv(withKey(databaseTemplate(), 'PG_SSL_ALLOW_SELF_SIGNED', 'true')), /never in production/);
   assertRefused(v.lintDatabaseEnv(withKey(databaseTemplate(), 'PG_EXPECTED_DATABASE_NAME', 'defaultdb')), /defaultdb/);
 });
 
-test('runtime.env: TRUSTED_PROXY_CIDRS must be exactly the fixed gateway', () => {
+test('runtime.env: TRUSTED_PROXY_CIDRS is committed (H45): absent or exactly the fixed gateway', () => {
   const r = v.digitalOceanRuntimeText();
   assert.deepEqual(v.lintRuntimeEnv(r), []);
+  assert.ok(!/^TRUSTED_PROXY_CIDRS=/m.test(r), 'the DigitalOcean runtime text must drop the generic TRUSTED_PROXY_CIDRS line');
+  assert.deepEqual(v.lintRuntimeEnv(withKey(r, 'TRUSTED_PROXY_CIDRS', '172.16.30.1/32')), []);
+  assertRefused(v.lintRuntimeEnv(withKey(r, 'TRUSTED_PROXY_CIDRS', '<edge-proxy-cidr>')), /TRUSTED_PROXY_CIDRS: must be exactly 172\.16\.30\.1\/32/);
   for (const bad of ['127.0.0.1/32', '172.16.30.0/24', '0.0.0.0/0', '172.16.30.1/32,10.0.0.1/32']) {
     assertRefused(v.lintRuntimeEnv(withKey(r, 'TRUSTED_PROXY_CIDRS', bad)), /TRUSTED_PROXY_CIDRS: must be exactly 172\.16\.30\.1\/32/);
   }
@@ -283,7 +291,16 @@ const WEAKENINGS = [
   ['edge subnet changed', (m) => { m.networks.default.ipam.config[0].gateway = '172.16.30.254'; }, /network default: must have exactly subnet/],
   ['db network not internal', (m) => { m.networks['crewflow-db'].internal = false; }, /network crewflow-db is not internal/],
   ['admin URL on rab-api', (m) => { m.services['rab-api'].environment.PG_ADMIN_URL = 'postgresql://doadmin:x@h:25060/crewflow'; }, /rab-api: receives the database admin URL/],
-  ['cluster CA not mounted', (m) => { m.services['rab-worker'].volumes.find((x) => x.target === '/run/crewflow/pg-ca.crt').source = '/dev/null'; }, /rab-worker: the cluster CA/],
+  ['cluster CA not mounted', (m) => { m.services['rab-worker'].volumes.find((x) => x.target === '/run/secrets/do-pg-ca.crt').source = '/dev/null'; }, /rab-worker: the cluster CA is not mounted/],
+  ['cluster CA mount removed', (m) => { m.services['db-setup'].volumes = m.services['db-setup'].volumes.filter((x) => x.target !== '/run/secrets/do-pg-ca.crt'); }, /db-setup: the cluster CA is not mounted/],
+  ['cluster CA writable', (m) => { m.services['rab-api'].volumes.find((x) => x.target === '/run/secrets/do-pg-ca.crt').read_only = false; }, /rab-api: the cluster CA is not mounted read-only/],
+  ['cluster CA from outside the secret directory', (m) => { m.services['db-harden'].volumes.find((x) => x.target === '/run/secrets/do-pg-ca.crt').source = '/tmp/do-pg-ca.crt'; }, /db-harden: the cluster CA is not mounted/],
+  ['CA path not the committed one', (m) => { m.services['rab-worker'].environment.PG_SSL_CA_CERT_PATH = '/run/crewflow/pg-ca.crt'; }, /rab-worker: PG_SSL_CA_CERT_PATH must be the committed/],
+  ['CA path dropped', (m) => { delete m.services['db-setup'].environment.PG_SSL_CA_CERT_PATH; }, /db-setup: PG_SSL_CA_CERT_PATH must be the committed/],
+  ['inline CA beside the file', (m) => { m.services['rab-api'].environment.PG_SSL_CA_CERT = '-----BEGIN CERTIFICATE-----'; }, /rab-api: PG_SSL_CA_CERT \(inline PEM\) must not be set/],
+  ['a second CA at the generic path', (m) => { m.services['rab-api'].volumes.find((x) => x.target === '/run/crewflow/pg-ca.crt').source = '/etc/crewflow/other-ca.crt'; }, /rab-api: a second CA is mounted/],
+  ['proxy trust widened on rab-api', (m) => { m.services['rab-api'].environment.TRUSTED_PROXY_CIDRS = '172.16.30.0/24'; }, /rab-api: TRUSTED_PROXY_CIDRS must be the committed 172\.16\.30\.1\/32/],
+  ['proxy trust dropped on rab-worker', (m) => { delete m.services['rab-worker'].environment.TRUSTED_PROXY_CIDRS; }, /rab-worker: TRUSTED_PROXY_CIDRS must be the committed/],
   ['owner URL on the pool port', (m) => { for (const s of ['rab-api', 'rab-worker', 'db-setup', 'db-harden']) m.services[s].environment.PG_DATABASE_URL = m.services[s].environment.PG_DATABASE_URL.replace(':25060/', ':25061/'); }, /port 25061 is the connection POOL/],
   ['owner URL differs between services', (m) => { m.services['rab-worker'].environment.PG_DATABASE_URL += '&x=1'; }, /PG_DATABASE_URL differs/],
   ['AI on', (m) => { m.services['rab-api'].environment.AI_ENABLED = 'true'; }, /rab-api: AI_ENABLED must stay false/],
@@ -424,6 +441,10 @@ test('Caddyfile trust pool: our CA passes; a Cloudflare-issued CA or a non-CA ce
   }
 });
 
+// Public test fixtures only (self-signed, keys discarded at generation, trusted nowhere): a CA and a leaf certificate.
+const SENTINEL_CA = "-----BEGIN CERTIFICATE-----\nMIIB0jCCAXegAwIBAgIUAiIv1/1SPPuszdIeW4TYcXHzXA4wCgYIKoZIzj0EAwIw\nPTE7MDkGA1UEAwwyQ3Jld2Zsb3cgdGVzdCBmaXh0dXJlIERPIENBIChub3QgdHJ1\nc3RlZCBhbnl3aGVyZSkwIBcNMjYxMjI2MDkyMTExWhgPMjEyNjEyMDIwOTIxMTFa\nMD0xOzA5BgNVBAMMMkNyZXdmbG93IHRlc3QgZml4dHVyZSBETyBDQSAobm90IHRy\ndXN0ZWQgYW55d2hlcmUpMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEQgvKvJZj\n9fImyxJ/UDakYA038CJXXeKFG7xolF6kPRmnBsa1AZLpNx2cNertXBVqXfhaIoDE\nQrSbcIzJ3R7D3KNTMFEwHQYDVR0OBBYEFDF3nYCRPeoynjr780ZJIYxVhuJ1MB8G\nA1UdIwQYMBaAFDF3nYCRPeoynjr780ZJIYxVhuJ1MA8GA1UdEwEB/wQFMAMBAf8w\nCgYIKoZIzj0EAwIDSQAwRgIhALodAW8spTY0Vm8njCao65OiIJq4X8LXhN8UUO/5\nNysvAiEA1haHJIYHNAfvY6UdXcM7TLXisRcXimlk8JJWIMXnGMQ=\n-----END CERTIFICATE-----\n";
+const LEAF_CERT = "-----BEGIN CERTIFICATE-----\nMIIBnjCCAUSgAwIBAgIUXfc5b+iObOwxQHsP5sMX7AoKNTMwCgYIKoZIzj0EAwIw\nJTEjMCEGA1UEAwwaQ3Jld2Zsb3cgdGVzdCBmaXh0dXJlIGxlYWYwIBcNMjYxMjI2\nMDkyMTExWhgPMjEyNjEyMDIwOTIxMTFaMCUxIzAhBgNVBAMMGkNyZXdmbG93IHRl\nc3QgZml4dHVyZSBsZWFmMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEMyosSQAw\nDkyjxRRFiDEbZn55uokWWLTZVzeRMFMjjBw0WPQITt/MtX5CgDgqbIWwTA/ba7Uv\nWMCT9Yyq7M1EQKNQME4wHQYDVR0OBBYEFBPuNSnCMfuIrfLZJJjwVKKwScUSMB8G\nA1UdIwQYMBaAFBPuNSnCMfuIrfLZJJjwVKKwScUSMAwGA1UdEwEB/wQCMAAwCgYI\nKoZIzj0EAwIDSAAwRQIhALtOiXNPp91QKOO5eqDgX4QqhJb7OHAdJM5uC1OWlfnn\nAiBask98jeWE36hc9PQBlW42T9usYgOawwm5ux6shYwF9A==\n-----END CERTIFICATE-----\n";
+
 /** A server-shaped /etc/crewflow in a temp dir: compose.env + secrets, from the templates; `runtimeEdit` changes runtime.env. */
 function serverDir(runtimeEdit = (r) => r) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'do-env-'));
@@ -432,6 +453,7 @@ function serverDir(runtimeEdit = (r) => r) {
   fs.writeFileSync(path.join(secrets, 'database.env'), databaseTemplate());
   fs.writeFileSync(path.join(secrets, 'runtime.env'), runtimeEdit(v.digitalOceanRuntimeText()));
   fs.writeFileSync(path.join(secrets, 'redis-users.acl'), aclTemplate());
+  fs.writeFileSync(path.join(secrets, 'do-pg-ca.crt'), SENTINEL_CA);
   const compose = withKey(composeTemplate(), 'CREWFLOW_SECRETS_DIR', secrets.split(path.sep).join('/'));
   fs.writeFileSync(path.join(dir, 'compose.env'), compose);
   return { dir, compose, composeFile: path.join(dir, 'compose.env') };
@@ -472,5 +494,40 @@ test('--environment fails (exit 1) on a bad TRUSTED_PROXY_CIDRS and passes on th
   } finally {
     fs.rmSync(good.dir, { recursive: true, force: true });
     fs.rmSync(bad.dir, { recursive: true, force: true });
+  }
+});
+
+// ------------------------------------------------------------------------------- A13 / H45 (owner answers 2026-12-26)
+
+test('A13: the committed overlay mounts the cluster CA read-only at /run/secrets/do-pg-ca.crt on the four services', { skip }, () => {
+  const m = fresh();
+  for (const name of ['db-setup', 'db-harden', 'rab-api', 'rab-worker']) {
+    const s = m.services[name];
+    assert.equal(s.environment.PG_SSL_CA_CERT_PATH, v.PG_CA_TARGET, name);
+    const ca = s.volumes.find((x) => x.target === v.PG_CA_TARGET);
+    assert.ok(ca && ca.read_only === true && /\/do-pg-ca\.crt$/.test(String(ca.source).replace(/\\/g, '/')), name);
+  }
+});
+
+test('H45: the committed overlay trusts only the Docker gateway on rab-api and rab-worker, whatever runtime.env says', { skip }, () => {
+  const m = fresh();
+  for (const name of ['rab-api', 'rab-worker']) assert.equal(m.services[name].environment.TRUSTED_PROXY_CIDRS, v.TRUSTED_PROXY, name);
+});
+
+test('A13: --environment requires the CA file in the secret directory, a certificate and never a key', () => {
+  assert.deepEqual(v.caFileProblems(SENTINEL_CA), []);
+  assertRefused(v.caFileProblems(null), /do-pg-ca\.crt: cannot read it/);
+  assertRefused(v.caFileProblems('not a cert'), /do-pg-ca\.crt: not a PEM certificate/);
+  assertRefused(v.caFileProblems('-----BEGIN CERTIFICATE-----\nU0VOVElORUw=\n-----END CERTIFICATE-----\n'), /a certificate does not parse/);
+  assertRefused(v.caFileProblems(LEAF_CERT), /is not a CA certificate/);
+  assertRefused(v.caFileProblems(`${SENTINEL_CA}${LEAF_CERT}`), /is not a CA certificate/);
+  assertRefused(v.caFileProblems(`${SENTINEL_CA}-----BEGIN PRIVATE KEY-----\nx\n-----END PRIVATE KEY-----\n`), /holds a private key/);
+  const d = serverDir();
+  try {
+    for (const [, problems] of v.environmentFileProblems(d.compose)) assert.deepEqual(problems, []);
+    fs.rmSync(path.join(d.dir, 'secrets', 'do-pg-ca.crt'));
+    assertRefused(v.environmentFileProblems(d.compose).flatMap(([, p]) => p), /do-pg-ca\.crt: cannot read it/);
+  } finally {
+    fs.rmSync(d.dir, { recursive: true, force: true });
   }
 });
