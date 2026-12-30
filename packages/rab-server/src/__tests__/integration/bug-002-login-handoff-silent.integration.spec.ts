@@ -141,7 +141,7 @@ describeIfDb('BUG-002 — silent login hand-over, no peek (integration, real fun
     uniform(await onHost('exchange', labelA, { token: used }));
     // Expired.
     const expired = await mint(a);
-    await owner.query(`UPDATE core.login_handoff SET created_at = created_at - interval '5 minutes', expires_at = expires_at - interval '5 minutes' WHERE token_hash = $1`, [sha256(expired)]);
+    await owner.query(`UPDATE core.login_handoff SET created_at = created_at - interval '20 minutes', expires_at = expires_at - interval '20 minutes' WHERE token_hash = $1`, [sha256(expired)]);
     uniform(await onHost('exchange', labelA, { token: expired }));
     // Garbage and well-formed-but-unknown.
     uniform(await onHost('exchange', labelA, { token: 'garbage' }));

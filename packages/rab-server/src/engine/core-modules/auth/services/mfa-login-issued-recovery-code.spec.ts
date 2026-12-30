@@ -41,6 +41,8 @@ interface Db {
   securityVersion: number;
   notices: string[];
   audit: Array<{ action: string; opts: Record<string, unknown> }>;
+  /** Owner H169: how many of the member's own-email changes are still open (the §127 cancel closes them all). */
+  openEmailChanges?: number;
 }
 
 const clone = (db: Db): Db => JSON.parse(JSON.stringify(db)) as Db;
@@ -73,7 +75,7 @@ class InMemoryIssuedCodes extends IssuedRecoveryCodeStore {
   }
 }
 
-function harness(opts: { orgRequires?: boolean; envFlag?: boolean; mobile?: boolean; requestedApplicationTarget?: PendingLogin['requestedApplicationTarget']; store?: IssuedRecoveryCodeStore; challengeLost?: boolean; challengeConsumeThrows?: boolean; recoveryLimited?: boolean; issuerAdmin?: boolean; issuerCeo?: boolean; ceoUserId?: string; ceoCheckThrows?: boolean; bindThrowsOn?: 1 | 2; targetAdmin?: boolean; status?: string; completeThrows?: HttpException } = {}) {
+function harness(opts: { orgRequires?: boolean; mobile?: boolean; requestedApplicationTarget?: PendingLogin['requestedApplicationTarget']; store?: IssuedRecoveryCodeStore; challengeLost?: boolean; challengeConsumeThrows?: boolean; recoveryLimited?: boolean; issuerAdmin?: boolean; issuerCeo?: boolean; ceoUserId?: string; ceoCheckThrows?: boolean; bindThrowsOn?: 1 | 2; targetAdmin?: boolean; status?: string; completeThrows?: HttpException } = {}) {
   let db: Db = { codes: [], backupHashes: [], factorOn: true, sessionsRevoked: 0, securityVersion: 7, notices: [], audit: [] };
   // Who the transaction is bound as: the CEO check only sees the issuer's rows when bound as the issuer (as under RLS).
   let boundUser: string | null = null;
@@ -97,6 +99,12 @@ function harness(opts: { orgRequires?: boolean; envFlag?: boolean; mobile?: bool
             note('ceo-check');
             if (opts.ceoCheckThrows) throw new Error('ceo check failed');
             return [{ is_ceo: opts.issuerCeo === true && boundUser === (opts.ceoUserId ?? ISSUER) }];
+          }
+          if (sql.includes('UPDATE core.email_change_request')) {
+            note('emailChange.cancel');
+            const n = manager.db.openEmailChanges ?? 0;
+            manager.db.openEmailChanges = 0;
+            return [[], n];
           }
           if (sql.includes('FOR NO KEY UPDATE')) return [{ security_version: String(manager.db.securityVersion), status: opts.status ?? 'active' }];
           if (sql.includes('security_version FROM core."user"')) return [{ security_version: manager.db.securityVersion }];
@@ -163,8 +171,8 @@ function harness(opts: { orgRequires?: boolean; envFlag?: boolean; mobile?: bool
     }),
     publish: jest.fn(),
   };
-  const env = { get: (key: string) => (key === 'AUTH_MFA_ENFORCE_OTHER_WEB_USERS' ? opts.envFlag === true : false) } as unknown as EnvironmentService;
-  const policy = new LoginSecondFactorPolicyService(env, tenantContext, { read: jest.fn(async () => opts.orgRequires === true), readForShare: jest.fn(async () => opts.orgRequires === true), write: jest.fn() });
+  const env = { get: () => false } as unknown as EnvironmentService;
+  const policy = new LoginSecondFactorPolicyService(tenantContext, { read: jest.fn(async () => opts.orgRequires === true), readForShare: jest.fn(async () => opts.orgRequires === true), write: jest.fn() });
   const authService = {
     completeChallengedLogin: jest.fn(async () => {
       if (opts.completeThrows) throw opts.completeThrows;
@@ -205,7 +213,7 @@ function harness(opts: { orgRequires?: boolean; envFlag?: boolean; mobile?: bool
       throw error;
     }
   };
-  return { db: () => db, tenantContext, log, bumpVersion: () => void (db.securityVersion += 1), issue, verify, factors, challenges, authService, notices, setBackup: (code: string) => void db.backupHashes.push(hashRecoveryCode(normaliseRecoveryCode(code)!)) };
+  return { db: () => db, openEmailChange: () => void (db.openEmailChanges = 1), tenantContext, log, bumpVersion: () => void (db.securityVersion += 1), issue, verify, factors, challenges, authService, notices, setBackup: (code: string) => void db.backupHashes.push(hashRecoveryCode(normaliseRecoveryCode(code)!)) };
 }
 
 /** R.3 (26 Dec): an issued code is 20 characters in groups of 5; a backup code stays 16 in groups of 4. */
@@ -246,11 +254,11 @@ describe('MfaLoginService — redeeming an issued recovery code (PR 4)', () => {
       expect(h.db().codes[0]!.usedAt).toBeNull();
     });
 
-    it('an AUTH_MFA_ENFORCE_* flag alone also arms the gate (superset: enrolment could follow)', async () => {
-      const h = harness({ envFlag: true, mobile: true });
+    it('R.1: with the switch off nothing could follow, so an old phone build redeems (two-factor is then simply off)', async () => {
+      const h = harness({ mobile: true });
       await h.issue(CODE);
-      expect((await h.verify(CODE)).body).toMatchObject({ code: 'CLIENT_UPDATE_REQUIRED' });
-      expect(h.db().factorOn).toBe(true);
+      expect((await h.verify(CODE, ['mfa-verify'])).status).toBe(200);
+      expect(h.db().factorOn).toBe(false);
     });
   });
 
@@ -504,3 +512,60 @@ describe('MfaLoginService — redeeming an issued recovery code (PR 4)', () => {
     });
   });
 });
+
+// Owner H169 (29 Dec 13:30): signing in with an administrator-issued recovery code turns two-factor off, so it cancels the
+// member's open own-email change too (the approved §127 statement), after every check and before the first write; no
+// refusal cancels anything. The real-database version is in own-email-change.integration.spec.ts.
+describe('MfaLoginService — an issued recovery code cancels the open own-email change (owner H169)', () => {
+  it('a redeemed code cancels it before the first write (after the issuer-bound read), bound as the member, and records emailChangeCancelled on MFA_DISABLED', async () => {
+    const h = harness({ issuerAdmin: false, issuerCeo: true });
+    await h.issue(CODE);
+    h.openEmailChange();
+    h.log.length = 0;
+    expect((await h.verify(CODE)).status).toBe(200);
+    expect(h.db().openEmailChanges).toBe(0);
+    expect(h.log.map((e) => e.op).slice(0, 3)).toEqual(['ceo-check', 'emailChange.cancel', 'code.consume']);
+    expect(h.log.find((e) => e.op === 'emailChange.cancel')!.boundAs).toBe(USER);
+    const disabled = h.db().audit.find((a) => a.action === AuditAction.MFA_DISABLED)!;
+    expect(disabled.opts).toMatchObject({ metadata: { via: 'issued_recovery_code', emailChangeCancelled: 1 } });
+  });
+
+  it('ABUSE: not an issued code → the same MFA_CODE_INVALID, and the open change stays open (the cancel rolled back)', async () => {
+    const h = harness();
+    await h.issue(CODE);
+    h.openEmailChange();
+    const res = await h.verify(OTHER);
+    expect(res.status).toBe(401);
+    expect(res.body).toMatchObject({ code: 'MFA_CODE_INVALID' });
+    expect(h.db().openEmailChanges).toBe(1);
+    expect(h.db().factorOn).toBe(true);
+  });
+
+  it('ABUSE: the capability gate refuses (409 CLIENT_UPDATE_REQUIRED) → the open change stays open', async () => {
+    const h = harness({ orgRequires: true, mobile: true });
+    await h.issue(CODE);
+    h.openEmailChange();
+    expect((await h.verify(CODE)).body).toMatchObject({ code: 'CLIENT_UPDATE_REQUIRED' });
+    expect(h.db().openEmailChanges).toBe(1);
+  });
+
+  it('ABUSE: the issuer may no longer issue (not CEO, not a platform admin) → refused, the open change stays open, nothing cancelled', async () => {
+    const h = harness({ issuerAdmin: false, issuerCeo: false });
+    await h.issue(CODE);
+    h.openEmailChange();
+    h.log.length = 0;
+    expect((await h.verify(CODE)).status).toBe(401);
+    expect(h.db().openEmailChanges).toBe(1);
+    expect(h.log.map((e) => e.op)).not.toContain('emailChange.cancel');
+  });
+
+  it('ABUSE: a stale challenge (security version moved) → the open change stays open', async () => {
+    const h = harness();
+    await h.issue(CODE);
+    h.openEmailChange();
+    h.bumpVersion();
+    expect((await h.verify(CODE)).status).toBe(401);
+    expect(h.db().openEmailChanges).toBe(1);
+  });
+});
+

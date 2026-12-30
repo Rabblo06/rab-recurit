@@ -3,6 +3,7 @@ import Redis from 'ioredis';
 
 import { EnvironmentService } from '../../environment/environment.service';
 import { REQUEST_PATH_CACHE_REDIS_OPTIONS } from '../../../worker-shared/redis-connection-profiles';
+import { awaitAllPendingCacheDeletes } from '../../session-snapshot-cache/pending-cache-deletes';
 
 /**
  * P1E — a SEPARATE `ioredis` client from `ThrottlerRedisClientProvider`/`EmailQueueService`'s own
@@ -34,6 +35,9 @@ export class AuthCacheRedisClientProvider implements OnModuleDestroy {
    * never closed keeps its reconnect timer running, so the process cannot exit. Graceful first, then a hard disconnect.
    */
   async onModuleDestroy(): Promise<void> {
+    // §7 (H47 Y3): a CLI revoke (containment, grant-platform-admin) or a shutting-down API must not close this client while a
+    // session-cache delete is still in flight. Bounded (2 s); a delete still pending then trips the breaker. Never throws.
+    await awaitAllPendingCacheDeletes().catch(() => undefined);
     await this.client.quit().catch(() => this.client.disconnect());
   }
 }

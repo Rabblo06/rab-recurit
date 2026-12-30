@@ -44,7 +44,6 @@ from `main` and approved) first; none of them is part of this runbook's PR:
 | PR | Why it is needed |
 |---|---|
 | this PR (#332) | the DigitalOcean override, env templates, edge template and the `verify-digitalocean.cjs` gate |
-| #327 | makes `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true` the production rule (decision 2, step 1). Set it in runtime.env either way (§4.7) |
 | #211 | refuses the old database setting names (decision step 2); merge only after 0.6.0 is deployed and you approve |
 | #312 | the two load-test indexes (§7) |
 | the refresh pool-deadlock fix | HIGH, from the load test (§7) |
@@ -116,11 +115,11 @@ Agents never create accounts, hold credentials, or change DNS. These steps are y
    the SMTP/Resend key, the bucket key, the Cloudflare Origin CA private key.
 4. **DNS and TLS:** the Cloudflare records, SSL mode, Origin CA certificate, and per-hostname Authenticated Origin Pulls
    with a client certificate you generate (its CA key kept offline) (§4.8-4.9).
-5. **MFA flags:** `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true` is in the template (decision 2, step 1; the first-admin
-   bootstrap needs it). Decision 2, step 2 (`AUTH_MFA_ENFORCE_ORGANISATION_OWNER=true` and
-   `AUTH_MFA_ENFORCE_INITIAL_MANAGER=true`) is yours to set, on the server, when you decide; its decided target is before
-   any real data enters production (§4.12 step 6, §11). Agents never change these flags.
-6. **First admin:** receive the activation email, activate, enrol your authenticator (§4.12).
+5. **Two-factor:** there is no server-wide two-factor setting (owner rules R.1, 26 Dec 2026). Two-factor is optional for
+   everyone, platform admins included; an organisation's "Require two-factor" switch (set in the app by its CEO or a
+   platform admin) is the only requirement. Do not put any `AUTH_MFA_ENFORCE_*` or `PLATFORM_ADMIN_MFA_*` line in an env
+   file: nothing reads them, and the API only logs a warning naming them.
+6. **First admin:** receive the activation email, activate, enrol your authenticator (recommended, §4.12).
 7. **Cutover:** decide fresh install (default) or carrying the test data (§4.13a, with its warning); switch the `api`
    record and the front end, then turn OpenShip / Vercel off and, once happy, delete the Neon project (§4.13).
 8. **Weekly:** run (or watch) the restore drill and keep its record (§5.2).
@@ -149,7 +148,8 @@ Agents never create accounts, hold credentials, or change DNS. These steps are y
    Note it for compose.env, change `sslmode=require` to `sslmode=verify-full`. The port must be **25060** (direct).
    Never use the pool port **25061** or a "Connection pool" (db-setup refuses a pooler; the DigitalOcean lint refuses the
    port by number; #258 stays parked, decision 14).
-4. **Download CA certificate** (Standard Edition provides it) → later `/etc/crewflow/do-pg-ca.crt` on the droplet.
+4. **Download CA certificate** (Standard Edition provides it) → later `/etc/crewflow/secrets/do-pg-ca.crt` on the droplet
+   (§4.7b "The database CA certificate").
 5. **Settings → Trusted sources:** after the droplet exists, add **only the droplet** (by name). Remove any "all IPv4"
    entry. This is decision 25.4's "database reachable from the server only".
 6. **Settings → Maintenance window:** a quiet hour (e.g. Sunday 03:00 UTC).
@@ -290,7 +290,7 @@ sudo node /opt/crewflow/release/packages/rab-docker/digitalocean/verify-digitalo
 | File | From | Mode |
 |---|---|---|
 | `/etc/crewflow/compose.env` | `digitalocean/env/compose.env.example` | root:root 0600 |
-| `/etc/crewflow/do-pg-ca.crt` | the cluster's "Download CA certificate" | root:root 0644 |
+| `/etc/crewflow/secrets/do-pg-ca.crt` | the cluster's "Download CA certificate" (§4.7b) | root:root 0644 |
 | `/etc/crewflow/secrets/database.env` | `digitalocean/env/database.env.example` | root:root 0600 |
 | `/etc/crewflow/secrets/runtime.env` | created in §4.6 from `env/runtime.env.example` (with `REDIS_URL` already written); then **replace** each generic line with its line from `digitalocean/env/runtime.env.digitalocean.example` (and add the DigitalOcean-only ones), except `REDIS_URL`. Never leave both: the lint refuses a key set more than once | root:root 0600 |
 | `/etc/crewflow/secrets/redis-users.acl` | §4.6 | root:root 0644 |
@@ -299,14 +299,21 @@ sudo node /opt/crewflow/release/packages/rab-docker/digitalocean/verify-digitalo
   (`openssl rand -hex 32`), the same host/port/database in `PG_DATABASE_HOST` / `_PORT` / `_NAME`,
   `CREWFLOW_BUNDLED_DB=0`, the image digest, the Redis image digest.
 - database.env: a deployment id (`uuidgen`). The app treats it as optional (BC-11); this runbook sets it, because the
-  restore drill (§5.2) relies on it so that a restored copy can never pass as production.
+  restore drill (§5.2) relies on it so that a restored copy can never pass as production. database.env does **not** name
+  the CA: the override commits it (§4.7b).
 - runtime.env: `APP_SECRET` (`openssl rand -hex 48`), `REDIS_URL` (already written in §4.6; do not retype it),
-  `TRUSTED_PROXY_CIDRS=172.16.30.1/32`, the https URLs, email, the bucket (a key scoped to that one bucket),
-  `CREWFLOW_AUDIT_SINK=stdout`, `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true` (decision 2, step 1).
+  the https URLs, email, the bucket (a key scoped to that one bucket),
+  `CREWFLOW_AUDIT_SINK=stdout`. No two-factor setting (owner rules R.1). **Delete** the generic
+  `TRUSTED_PROXY_CIDRS=<edge-proxy-cidr>` line: the DigitalOcean override commits `TRUSTED_PROXY_CIDRS=172.16.30.1/32` on
+  rab-api and rab-worker (owner H45, 2026-12-26), and the lint refuses any other value.
 - **Workspace host routing (option B).** `WORKSPACE_BASE_DOMAIN=<your-domain>` and
   `WORKSPACE_HOST_ROUTING_ENABLED=true` are accepted runtime.env values. `WORKSPACE_SUBDOMAIN_ORIGIN_TRUST_ENABLED`, the
   third part of option B as set on OpenShip on 2026-11-20, is **refused by the env-file lint** (it is on the "separate
   owner approval" list in `compose-owner-login.cjs`). This runbook does not relax that; see open question Q1 (§10).
+- **Which origins may act on a workspace address (BUG-002).** On `https://<label>.<your-domain>` a cookie-authenticated
+  change (and a cookie refresh, logout or OAuth handoff) is accepted only from that workspace's own origin or from an
+  origin listed in `CORS_ORIGINS`. `ACCOUNTS_URL` on its own is not enough: if the accounts page ever has to act on a
+  workspace address, list its origin in `CORS_ORIGINS` too. Without that it is refused (403), which fails safe.
 
 Lint every file (names and reasons only, never a value):
 
@@ -319,6 +326,31 @@ for k in compose database runtime; do
 done
 ```
 
+### 4.7b The database CA certificate (owner A13, 2026-12-26)
+
+The DigitalOcean override commits `PG_SSL_CA_CERT_PATH=/run/secrets/do-pg-ca.crt` on db-setup, db-harden, rab-api and
+rab-worker and mounts `${CREWFLOW_SECRETS_DIR}/do-pg-ca.crt` there read-only; `sslmode=verify-full` checks the
+cluster's certificate against it. You only place the file:
+
+```sh
+sudo install -o root -g root -m 0644 ~/ca-certificate.crt /etc/crewflow/secrets/do-pg-ca.crt   # the downloaded file
+```
+
+- Do **not** set `CREWFLOW_PG_CA_FILE` (compose.env), `PG_SSL_CA_CERT_PATH` or `PG_SSL_CA_CERT` (database.env): the lints
+  refuse them. `--environment` checks the file is readable, holds only CA certificates and no private key.
+- A missing file fails closed: Docker creates an empty directory at that path, the CA read fails and db-setup refuses.
+- **Upgrading a server set up before 2026-12-26** (the CA was `/etc/crewflow/do-pg-ca.crt`, named by
+  `CREWFLOW_PG_CA_FILE`):
+
+  ```sh
+  sudo install -o root -g root -m 0644 /etc/crewflow/do-pg-ca.crt /etc/crewflow/secrets/do-pg-ca.crt
+  sudo sed -i '/^CREWFLOW_PG_CA_FILE=/d' /etc/crewflow/compose.env
+  sudo sed -i '/^PG_SSL_CA_CERT_PATH=/d' /etc/crewflow/secrets/database.env
+  sudo sed -i '/^TRUSTED_PROXY_CIDRS=/d' /etc/crewflow/secrets/runtime.env
+  ```
+
+  then run `sudo node /opt/crewflow/release/packages/rab-docker/digitalocean/verify-digitalocean.cjs --environment --env-file /etc/crewflow/compose.env --caddyfile /etc/caddy/Caddyfile` (§4.10) before the next deploy.
+
 ### 4.7a Environment variable NAMES, per service (values only ever on the server)
 
 rab-api and rab-worker read the **same** `database.env` and `runtime.env` (compose `env_file`), so every runtime.env
@@ -327,18 +359,19 @@ settings must be right in runtime.env or the Worker sends nothing (activation, i
 
 | File | Read by | Names |
 |---|---|---|
-| compose.env (interpolation) | db-setup, db-harden (admin URL); compose builds the `crewflow_owner` URL for rab-api / rab-worker from the others | `CREWFLOW_BUNDLED_DB` (=0), `PG_ADMIN_URL`, `PG_DATABASE_APP_PASSWORD`, `PG_DATABASE_HOST`, `PG_DATABASE_PORT`, `PG_DATABASE_NAME`, `CREWFLOW_PG_CA_FILE`, `CREWFLOW_IMAGE_TAG`, `CREWFLOW_REDIS_IMAGE`, `CREWFLOW_SECRETS_DIR`, `CREWFLOW_API_BIND`, `CREWFLOW_API_HOST_PORT`, the `CREWFLOW_*_MEM_LIMIT` / `_CPUS` / `CREWFLOW_REDIS_MAXMEMORY` limits; once only: `BOOTSTRAP_ADMIN_EMAIL` (rab-api); one deploy only: `CREWFLOW_ROTATE_APP_PASSWORD` |
-| database.env | db-setup, db-harden, rab-api, rab-worker | `PG_SSL_CA_CERT_PATH`, `PG_EXPECTED_DATABASE_NAME`, optional `CREWFLOW_DEPLOYMENT_ENVIRONMENT`, `CREWFLOW_DEPLOYMENT_ID` |
-| runtime.env: secrets and URLs | rab-api, rab-worker | `APP_SECRET` (optional keyrings: `APP_ENCRYPTION_KEYRING`, `APP_ENCRYPTION_ACTIVE_KID`, `APP_JWT_SIGNING_KEYRING`, `APP_JWT_ACTIVE_KID`), `APP_URL`, `ACCOUNTS_URL`, `CORS_ORIGINS`, `TRUSTED_PROXY_CIDRS` |
+| compose.env (interpolation) | db-setup, db-harden (admin URL); compose builds the `crewflow_owner` URL for rab-api / rab-worker from the others | `CREWFLOW_BUNDLED_DB` (=0), `PG_ADMIN_URL`, `PG_DATABASE_APP_PASSWORD`, `PG_DATABASE_HOST`, `PG_DATABASE_PORT`, `PG_DATABASE_NAME`, `CREWFLOW_IMAGE_TAG`, `CREWFLOW_REDIS_IMAGE`, `CREWFLOW_SECRETS_DIR`, `CREWFLOW_API_BIND`, `CREWFLOW_API_HOST_PORT`, the `CREWFLOW_*_MEM_LIMIT` / `_CPUS` / `CREWFLOW_REDIS_MAXMEMORY` limits; one deploy only: `CREWFLOW_ROTATE_APP_PASSWORD` |
+| database.env | db-setup, db-harden, rab-api, rab-worker | `PG_EXPECTED_DATABASE_NAME`, optional `CREWFLOW_DEPLOYMENT_ENVIRONMENT`, `CREWFLOW_DEPLOYMENT_ID` |
+| runtime.env: secrets and URLs | rab-api, rab-worker | `APP_SECRET` (optional keyrings: `APP_ENCRYPTION_KEYRING`, `APP_ENCRYPTION_ACTIVE_KID`, `APP_JWT_SIGNING_KEYRING`, `APP_JWT_ACTIVE_KID`), `APP_URL`, `ACCOUNTS_URL`, `CORS_ORIGINS` |
 | runtime.env: database budget | rab-api, rab-worker | `PG_POOL_MAX_CONNECTIONS`, `PG_EXPECTED_API_POOL_MAX`, `PG_EXPECTED_API_INSTANCES`, `PG_EXPECTED_WORKER_INSTANCES`, `PG_EXPECTED_WORKER_POOL_MAX` |
 | runtime.env: Redis | rab-api, rab-worker | `REDIS_URL` |
 | runtime.env: email (**the Worker sends**) | rab-api, rab-worker | `EMAIL_DRIVER=SMTP`, `EMAIL_SMTP_HOST`, `EMAIL_SMTP_PORT`, `EMAIL_SMTP_USER`, `EMAIL_SMTP_PASSWORD`, `EMAIL_FROM_ADDRESS`; optional `EMAIL_REPLY_TO`. Leave `EMAIL_SMTP_NO_TLS` unset (false). (Alternative: `EMAIL_DRIVER=RESEND` with `RESEND_API_KEY`.) |
 | runtime.env: object storage (Cloudflare R2) | rab-api, rab-worker | `S3_BUCKET`, `S3_REGION` (`auto` for R2), `S3_ENDPOINT` (the account's R2 S3 endpoint), `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` (an R2 API token scoped to that one bucket). `STORAGE_DRIVER=S3` is committed in compose, not set here |
-| runtime.env: MFA | rab-api, rab-worker | `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true` (decision 2 step 1; required for the first-admin bootstrap and the production rule once #327 merges); later, you: `AUTH_MFA_ENFORCE_ORGANISATION_OWNER`, `AUTH_MFA_ENFORCE_INITIAL_MANAGER` |
+| runtime.env: two-factor | rab-api, rab-worker | none. Owner rules R.1 retired the server-wide switches; the per-organisation "Require two-factor" switch lives in the app |
 | runtime.env: audit and workspace hosts | rab-api, rab-worker | `CREWFLOW_AUDIT_SINK=stdout`; option B: `WORKSPACE_BASE_DOMAIN`, `WORKSPACE_HOST_ROUTING_ENABLED` |
 | runtime.env: optional | as named | `SENTRY_DSN`, `CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS` (rab-api), `CREWFLOW_WORKER_WATCHDOG_STALE_SECONDS` (rab-worker) |
 
-Committed in the compose file, never set by you (the lints refuse them in env files): `PG_DATABASE_URL` and
+Committed in the compose file, never set by you (the lints refuse them in env files): `PG_SSL_CA_CERT_PATH` (all four
+services, §4.7b), `TRUSTED_PROXY_CIDRS=172.16.30.1/32` (rab-api / rab-worker), `PG_DATABASE_URL` and
 `PG_ADMIN_URL` on rab-api / rab-worker (pinned), `NODE_ENV=production`, `STORAGE_DRIVER=S3`,
 `CREWFLOW_RUNTIME_ISOLATION=enforce`, `AI_ENABLED` (compose.env only, keep it unset = off), the notification and Phase D
 worker switches. The production refusals (`env.validation.ts`, `security-audit-sink.ts`): the API and the Worker refuse to boot unless
@@ -614,17 +647,21 @@ digest approved, and the load-test fixes in the image (§7). Then the same comma
 production values. Keep the previous digest in a comment in compose.env with its date and `enforce=yes`. Every later
 deploy follows "Before every deploy after the first" (§4.10a) and adds its PITR marker to that comment.
 
-### 4.12 First platform admin, with MFA
+### 4.12 First platform admin
 
-1. runtime.env already has `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true` (without it the API refuses to create the admin).
-2. Put `BOOTSTRAP_ADMIN_EMAIL=<your email>` in compose.env (rab-api only), `$C up -d`.
-3. Log line `First platform administrator created from BOOTSTRAP_ADMIN_EMAIL, pending activation.`; rab-worker sends the
-   activation email (valid 24 hours).
-4. Activate, set a password, **enrol your authenticator** (required at that sign-in), store the recovery codes offline.
-5. Remove `BOOTSTRAP_ADMIN_EMAIL` from compose.env, `$C up -d`. Later starts log "A platform administrator already
-   exists".
-6. Decision 2, step 2 (your decision, §3.5; decided target: before any real data): when you decide, set
-   `AUTH_MFA_ENFORCE_ORGANISATION_OWNER=true` and `AUTH_MFA_ENFORCE_INITIAL_MANAGER=true` in runtime.env, then `$C up -d`.
+1. **Sign up first, before sharing the address.** Straight after the first start, open the site yourself (keep it behind
+   your firewall or a private network until this is done, before you point a public domain at it) and create the first
+   account at `/first-run` (your name, your email, a strong password, your organisation's name). The first account on an
+   empty install becomes the platform admin; the page then closes for good. No two-factor setting is needed in
+   runtime.env (owner rules R.1).
+2. Sign in on the normal sign-in page.
+3. Two-factor is optional (R.1); enrolling your authenticator is recommended, and you need it before you can manage
+   platform admins or issue recovery codes. Store your backup codes offline.
+4. Check Admin panel → Admins shows only you. If anyone else is listed, stop: wipe the database and start again.
+5. Nothing to remove afterwards: there is no first-admin variable (`BOOTSTRAP_ADMIN_*` is retired; the API only warns if
+   one is set). Operator alternative to step 1: the one-off `bootstrap-admin --email <you>` command (OWNER-LOGIN-DEPLOYMENT.md §2 step 6).
+6. Requiring two-factor for an organisation is the in-app "Require two-factor" switch (its CEO or a platform admin), not
+   an env setting.
 
 ### 4.13 Cutover from the temporary test deploy (decision step 7: by default a fresh install)
 
@@ -717,8 +754,8 @@ Every week (suggest Monday morning), about 30 minutes, about $0.05 of cluster ti
      password: reset it in the drill cluster's Users page first and use that one, never production's; a NEW
      `PG_DATABASE_APP_PASSWORD` plus
      `CREWFLOW_ROTATE_APP_PASSWORD=1` so the copy never reuses the source credential (`RESTORE-DRILL.md` §2 step 2),
-     `CREWFLOW_API_HOST_PORT=3900`, `CREWFLOW_SECRETS_DIR=/etc/crewflow-drill/secrets`, `CREWFLOW_PG_CA_FILE` = the
-     drill cluster's downloaded CA);
+     `CREWFLOW_API_HOST_PORT=3900`, `CREWFLOW_SECRETS_DIR=/etc/crewflow-drill/secrets`, and the drill cluster's downloaded
+     CA saved as `/etc/crewflow-drill/secrets/do-pg-ca.crt`, root:root 0644; no `CREWFLOW_PG_CA_FILE`, §4.7b);
    - **no production secret in the drill's secret files** (`/etc/crewflow-drill/secrets`, root 0700). Never copy
      production's runtime.env or ACL. Build the drill runtime.env from the same names with drill values: a NEW
      `APP_SECRET` (`openssl rand -hex 48`); a NEW Redis password pair and ACL for the drill's own rab-redis (the §4.6
@@ -758,7 +795,8 @@ stored order is preserved and it should not trip; **to confirm** in the first dr
   if it forgets, db-setup waits for a db that never starts and exits 70, so rab-api never starts (fail closed).
 - `networks.default` → subnet `172.16.30.0/24`, gateway `172.16.30.1`. Caddy on the host connects to `127.0.0.1:3000`;
   Docker forwards that connection from the bridge gateway, so rab-api sees `172.16.30.1`. Fixing the subnet makes
-  `TRUSTED_PROXY_CIDRS=172.16.30.1/32` known before the first start. Only that peer's `CF-Connecting-IP` is believed.
+  `TRUSTED_PROXY_CIDRS=172.16.30.1/32` known before the first start; the override commits that value (H45). Only that
+  peer's `CF-Connecting-IP` is believed.
   172.16.30.0/24 is outside Docker's default address pools (172.17.0.0/16-172.31.0.0/16, 192.168.0.0/16), so Docker
   never gives it to another network, and outside DigitalOcean's VPC ranges (10.x).
   **Caution:** every process on the host (and any container with `network_mode: host`, such as a monitoring agent) that
@@ -818,7 +856,7 @@ PostgreSQL on a miss. So the bundled `rab-redis` runs with:
 | `maxmemory` | `CREWFLOW_REDIS_MAXMEMORY`, default `512mb` (owner decision 5c) | measured, see below. **At the limit Redis refuses writes** (an `OOM` error), it never evicts |
 | container memory | `mem_limit` at least `768m` in every compose file (image compose: `1600m`) | 1.5x `maxmemory`: the AOF rewrite fork and RSS above `used_memory` |
 | network | the compose network only, no published port, `protected-mode yes` | the production, qa and image compose files publish no Redis port (`tools/compose-one-image.cjs` refuses one) |
-| authentication | a 32+ character password (owner decision 5a; `openssl rand -hex 32`) in every compose file. The image compose uses the ACL file of §4.6. The OpenShip production compose (`docker-compose.production.yml`) defines the same ACL users on the `redis-server` command line (decisions 25.3, R1, R2): `default` ON with a random hash generated at each start and never kept, the app user `crewflow` by its SHA-256 only (`CREWFLOW_REDIS_PASSWORD_SHA256`, which you compute: the plain password never enters the Redis container), and a PING-only `healthcheck` user. Both use `REDIS_URL=redis://crewflow:<pw>@rab-redis:6379`. The local-build, qa and development files still use `requirepass` from `CREWFLOW_REDIS_PASSWORD` | the password exists only inside `REDIS_URL` / `REDIS_QUEUE_URL` for the applications (API, Worker, CLI); the health check logs in as the PING-only user through `REDISCLI_AUTH`, never with a password on its command line; no log line prints a Redis URL (errors are masked). ioredis sends no `CLIENT SETINFO` (owner decision R7), so the restricted user needs nothing beyond the reviewed set |
+| authentication | a 32+ character password (owner decision 5a; `openssl rand -hex 32`) in every compose file. The image compose uses the ACL file of §4.6. The OpenShip production compose (`docker-compose.production.yml`) defines the same ACL users on the `redis-server` command line (decisions 25.3, R1, R2): `default` ON with a random hash generated at each start and never kept, the app user `crewflow` by a SHA-256 the Redis entrypoint makes at each start from the password in the same `REDIS_URL=redis://crewflow:<pw>@rab-redis:6379` the API and Worker receive (owner answer H52, 2026-12-26; `REDIS_URL` is removed before Redis starts, never logged), and a PING-only `healthcheck` user. The local-build, qa and development files still use `requirepass` from `CREWFLOW_REDIS_PASSWORD` | the password exists only inside `REDIS_URL` / `REDIS_QUEUE_URL` for the applications (API, Worker, CLI); the health check logs in as the PING-only user through `REDISCLI_AUTH`, never with a password on its command line; no log line prints a Redis URL (errors are masked). ioredis sends no `CLIENT SETINFO` (owner decision R7), so the restricted user needs nothing beyond the reviewed set |
 
 **maxmemory basis (measured 2026-12-17, redis:7-alpine, AOF everysec, noeviction).** All 13 queues filled to their
 retention caps (1000 completed + 1000 failed jobs each), the scan job schedulers, and the caches of 900 active users
@@ -932,8 +970,8 @@ alerts at 90 % of `maxmemory`.
 - **A2:** port 80 open to Cloudflare as decision 25.4 says; closing it is allowed and stricter.
 - **A3:** the web front end is a static build on Cloudflare (§4.8a). Its exact Worker / Pages configuration is not in
   this repository yet (Q6); this runbook gives the build, the one build-time setting, the headers and the DNS facts.
-- **A4:** `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true` in the template implements decision 2 step 1 and is required by the
-  first-admin bootstrap; the other MFA flags stay as they are until you set them.
+- **A4:** owner rules R.1 (26 Dec 2026) retired the server-wide two-factor switches; the templates carry none and the
+  first-admin bootstrap no longer needs one.
 - **A5:** the database role model is the owner-login architecture of `main` (§4.3a), not the older separated logins.
 
 ## 11. Go-live checklist
@@ -958,7 +996,9 @@ Tick every line; any "no" is a stop. Nothing here is done by an agent.
       password manager; none in chat, tickets, PRs or commits.
 - [ ] Every env file and the ACL pass both lints; `--environment --caddyfile` passes.
 - [ ] runtime.env has `EMAIL_DRIVER=SMTP` (or RESEND) with a non-blocked port, the R2 `S3_*` names, the https URLs,
-      `TRUSTED_PROXY_CIDRS=172.16.30.1/32`, `CREWFLOW_AUDIT_SINK=stdout`, `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true`.
+      `CREWFLOW_AUDIT_SINK=stdout`, no `AUTH_MFA_ENFORCE_*` line, and no `TRUSTED_PROXY_CIDRS` line (committed).
+- [ ] `/etc/crewflow/secrets/do-pg-ca.crt` is the cluster's CA (root:root 0644); compose.env has no `CREWFLOW_PG_CA_FILE`,
+      database.env no `PG_SSL_CA_CERT_PATH` (§4.7b).
 - [ ] An off-host, append-only log shipper collects rab-api and rab-worker stdout (Q2).
 
 **Cloudflare**
@@ -978,9 +1018,7 @@ Tick every line; any "no" is a stop. Nothing here is done by an agent.
 - [ ] The trusted-proxy peer is `172.16.30.1` (§4.10 step 5).
 - [ ] An email arrives (§4.10 step 9).
 - [ ] First restore drill done, RTO and RPO recorded (§5.2).
-- [ ] First platform admin activated with MFA enrolled; `BOOTSTRAP_ADMIN_EMAIL` removed again.
-- [ ] Decision 2 step 2 (your decision, §3.5): `AUTH_MFA_ENFORCE_ORGANISATION_OWNER=true` and
-      `AUTH_MFA_ENFORCE_INITIAL_MANAGER=true` set before any real data, or your decision to defer them recorded.
+- [ ] First platform admin signed up at `/first-run` (before the address was shared), authenticator enrolled (recommended); Admins lists only you.
 
 **Cutover (§4.13)**
 - [ ] Fresh install chosen, or §4.13a completed on a throwaway copy first and every approval it needs given.
