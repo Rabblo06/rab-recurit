@@ -2380,8 +2380,8 @@ old session, and how a cross-host sign-in is accepted.
   Twenty) removes that screen and the peek route: the landing page swaps the token silently on arrival; on failure a
   toast, then the sign-in page. The function itself is dropped separately (owner L9, SQL drafted for the owner, not in
   the BUG-002 PR; until then it exists but nothing calls it).
-- **What still protects, honestly stated.** The token's 10–60 s life (default 30), single use and "created only by an authenticated
-  POST" do **not** stop this attack: a scripted attacker mints a fresh link the moment it is needed. The controls that
+- **What still protects, honestly stated.** The token's life of up to 15 minutes (900 s, owner H65; default 900), single use and
+  "created only by an authenticated POST" do **not** stop this attack: a scripted attacker mints a fresh link the moment it is needed. The controls that
   matter are:
   - **host binding:** the token's audience is the attacker's own workspace host (registry-resolved from the request,
     never the body). On any other **workspace** host it is the uniform 401 and the token is burned; on the default
@@ -2411,9 +2411,9 @@ old session, and how a cross-host sign-in is accepted.
               the victim's session, never signs the victim into anyone else's account, and cannot act as the victim.
   Mitigation: audience binding to the attacker's own host (on another workspace host: the uniform 401, token
               burned; on the default or an unknown host: the same 401 before consume); host-only session cookies
-              (the victim's sessions on other hosts untouched); single use and a 10-60 s life (default 30); trusted-Origin, JSON-only exchange; per-IP fail-closed limiter; the hand-over dies with its source
+              (the victim's sessions on other hosts untouched); single use and a life of up to 15 minutes (900 s, owner H65; default 900); trusted-Origin, JSON-only exchange; per-IP fail-closed limiter; the hand-over dies with its source
               session; a persistent "Signed in as <full address>" notice after every hand-over (owner L5) and Log out
-              in the account menu.
+              in the account menu. The owner accepted the silent hand-over at that 15-minute life under H215 (a).
   Reversal:   restore the confirmation step: re-create core.login_handoff_peek (the L9 migration's down() carries the
               exact text from the frozen mfa-handoff-followups-sql.ts) and put the "Continue as ...?" screen back in
               LoginHandoffLanding before the exchange.
@@ -2438,7 +2438,7 @@ old session, and how a cross-host sign-in is accepted.
               now (refused: their own source session is not ended and no session appears; accepted: it is ended and a
               new one appears). Nothing in the victim's account is read and nothing can be done as the victim.
   Mitigation: the persistent "Signed in as <full address>" notice (owner L5) and Log out in the account menu; host-only
-              cookies (other hosts untouched); audience binding, single use, 10-60 s life, trusted Origin, per-IP
+              cookies (other hosts untouched); audience binding, single use, a life of up to 15 minutes (900 s, owner H65; default 900), trusted Origin, per-IP
               fail-closed limiter (all unchanged). A hand-over for the SAME user still ends the older session (no
               fixation of the same account). A session that is not live (revoked, idle- or absolutely expired, dead
               family) never blocks; "live" here is the session/family check only, narrower than the guard (account
@@ -19721,7 +19721,7 @@ runbooks, so nothing tells an operator to set a value that does nothing.
   H142 (b), owner 2026-12-28 09:00 UTC).
 - **Threat and accepted risk:** see LD-3 (rewritten as an accepted risk, owner L5; the §5.8 SECURITY TRADE-OFF block there was accepted by the owner, H122, 2026-12-27 22:40 UTC). H142 (b) closes the same-organisation swap while the victim is signed in; its own SECURITY TRADE-OFF (a planted session on the host is kept) is the second block in LD-3.
 - **Not changed:** the exchange's controls (audience = registry-resolved host, single use and burned even on a failed
-  check once presented on a workspace host, ≤ 60 s,
+  check once presented on a workspace host, ≤ 15 minutes (900 s),
   trusted Origin + JSON, per-IP fail-closed limiter, uniform 401, new session with no fixation, source session revoked),
   every production gate (the three switches stay forbidden or off in production; the L1b gate change is drafted for the
   owner in the PR, not built), and the database (`core.login_handoff_peek` still exists until the separate L9 migration).

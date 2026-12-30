@@ -48,7 +48,7 @@ interface ConsumedHandoff {
  *   POST /auth/login-handoff  (session S, trusted Origin)
  *     • target = S's OWN workspace (no workspace parameter, no picker)
  *     • canonical origin from the registry-confirmed DB label + env (lane H resolver), never from the request
- *     • 256-bit token, only its SHA-256 stored (core.login_handoff_create, TTL ≤ 60 s, ≤ 5 live per user)
+ *     • 256-bit token, only its SHA-256 stored (core.login_handoff_create, TTL ≤ 15 minutes (900 s), ≤ 5 live per user)
  *   ← { redirectUrl: <canonical origin>/auth/handoff#t=<token> }    (token in the FRAGMENT: never sent to a server,
  *                                                                   never in a Referer, never in an access log)
  *                                                            landing page strips the fragment at once (replaceState)

@@ -2,7 +2,7 @@ import 'reflect-metadata';
 
 // BUG-002 (login-parity L2; owner L5 / L9, 2026-12-19): the cross-host login hand-over is a SILENT one-time token swap on
 // arrival, like Twenty. The lane D "Continue as …?" confirmation and its pre-auth peek route are gone; the token's own
-// controls stay (single use, ≤ 60 s, audience-bound to the workspace host, created only by an authenticated POST from a
+// controls stay (single use, ≤ 15 minutes (900 s), audience-bound to the workspace host, created only by an authenticated POST from a
 // trusted Origin, dead with its source session). Same switches as login-handoff-wave4. THREAT-MODEL LD-3 (accepted risk).
 const ORIGINAL = Object.fromEntries(
   ['WORKSPACE_BASE_DOMAIN', 'CORS_ORIGINS', 'WORKSPACE_HOST_ROUTING_ENABLED', 'WORKSPACE_SUBDOMAIN_ORIGIN_TRUST_ENABLED', 'AUTH_LOGIN_HANDOFF_ENABLED'].map((k) => [k, process.env[k]]),
