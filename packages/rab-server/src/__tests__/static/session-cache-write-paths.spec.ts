@@ -57,6 +57,8 @@ const REVIEWED_WITHOUT_DELETE: Readonly<Record<string, string>> = {
   'command/storage-migrate-local.command.ts': 'avatar_file_id / logo_file_id links only (display fields, never in the cached input)',
   'database/typeorm/core/mfa-schema-sql.ts':
     'SQL text of the MFA SECURITY DEFINER functions; MFA state is not in the cached input, and the TypeScript callers (mfa-management, mfa-login) revoke sessions and bumpUser',
+  'database/typeorm/core/mfa-issued-recovery-code-sql.ts':
+    "SQL text from #512: the require_two_factor DDL and ORGANISATION_REQUIRE_TWO_FACTOR_WRITE_SQL. The column is not in the cached input, and its one runtime writer (OrganisationTwoFactorRequirementService) calls securityVersion.bumpOrganisation on a change",
   'database/typeorm/core/worker-dispatch-pointer-sql.ts': "invite expiry: status 'invited' → 'invite_expired' only; an invited account has never signed in, so it has no session",
   'database/typeorm/scripts/generate-workspace-fingerprints.ts': 'offline script against a scratch database',
   'database/typeorm/scripts/migrate/owner-login/owner-login-lifecycle-check.ts': 'migration-time owner-login check (runs before the process serves traffic)',
