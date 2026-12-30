@@ -22,8 +22,8 @@ import { dropWorkspaceSchema, provisionServerPath, SeededWorkspace, seedWorkspac
  *    seat not yet reviewed before the report is finalised, and offline_recorded never goes back to false;
  *  - a break start / end moves an open row between clocked_in and on_break and changes nothing else;
  *  - 'manager' is never a staff member's own time source.
- * Runs on core (HWS off) or, once the cutover is active, in the workspace's own schema (the level-28 trigger), so a refusal is
- * the guard's and never the core fence's. Every refusal is matched on its code AND its own message.
+ * Runs in the workspace's own schema (the level-28 trigger; §84 C5 dropped the core copy). Every refusal is matched on its
+ * code AND its own message.
  */
 jest.setTimeout(300_000);
 
@@ -46,9 +46,8 @@ describeIfDb('Decision 106: staff punch guard, offline provenance (integration, 
   let admin: Client;
   let app: Client;
   let w: SeededWorkspace;
-  /** Where this workspace's business rows live: core, or its own schema once the cutover is active (set in beforeAll). */
-  let S = 'core';
-  let activated = false;
+  /** This workspace's own schema, where its business rows live (set in beforeAll). */
+  let S = '';
   let venue = '';
   const u = { manager: '', a: '', b: '', c: '', d: '', e: '' };
   const p = { a: '', b: '', c: '', d: '', e: '' };
@@ -64,11 +63,8 @@ describeIfDb('Decision 106: staff punch guard, offline provenance (integration, 
     await admin.connect();
     await app.connect();
     w = await seedWorkspace(admin, `offpunch-${SFX}`);
-    activated = (await admin.query(`SELECT EXISTS (SELECT 1 FROM core.hws_cutover_state WHERE workspace_id = $1) AS v`, [w.id])).rows[0].v === true;
-    if (activated) {
-      expect(await provisionServerPath(resolved.appUrl, w)).toBe('READY');
-      S = w.schema;
-    }
+    expect(await provisionServerPath(resolved.appUrl, w)).toBe('READY');
+    S = w.schema;
     const one = async (sql: string, params: unknown[]) => (await admin.query(sql, params)).rows[0].id as string;
     for (const k of Object.keys(u) as Array<keyof typeof u>) {
       u[k] = await one(`INSERT INTO core."user"(organisation_id, email, first_name, last_name, status) VALUES ($1, $2, 'OffPunch', $3, 'active') RETURNING id`, [
@@ -132,11 +128,13 @@ describeIfDb('Decision 106: staff punch guard, offline provenance (integration, 
   });
 
   afterAll(async () => {
-    for (const table of ['attendance', 'shift_report', 'shift_assignment', 'shift', 'job_role', 'venue', 'staff_profile']) {
-      await admin?.query(`DELETE FROM ${S}.${table} WHERE organisation_id = $1`, [w?.org]).catch(() => undefined);
+    if (S) {
+      for (const table of ['attendance', 'shift_report', 'shift_assignment', 'shift', 'job_role', 'venue', 'staff_profile']) {
+        await admin?.query(`DELETE FROM ${S}.${table} WHERE organisation_id = $1`, [w?.org]).catch(() => undefined);
+      }
     }
     await admin?.query(`DELETE FROM core.manager_profile WHERE organisation_id = $1`, [w?.org]).catch(() => undefined);
-    if (activated && w) {
+    if (w) {
       await dropWorkspaceSchema(admin, w.schema).catch(() => undefined);
       await admin.query(`UPDATE core.workspace_schema_registry SET status = 'FAILED', module_version = LEAST(module_version, 20) WHERE workspace_id = $1`, [w.id]).catch(() => undefined);
     }
@@ -239,7 +237,8 @@ describeIfDb('Decision 106: staff punch guard, offline provenance (integration, 
     const { rows } = await app.query(`SELECT current_user = $1 AS is_runtime, r.rolsuper AS su, r.rolbypassrls AS bypass FROM pg_roles r WHERE r.rolname = current_user`, [resolved.app.login]);
     expect(rows[0]).toMatchObject({ is_runtime: true, su: false, bypass: false });
     const fns = (await admin.query(CORE_STAFF_PUNCH_GUARD_FUNCTION_SQL)).rows;
-    const triggers = (await admin.query(CORE_STAFF_PUNCH_GUARD_TRIGGER_SQL)).rows;
+    // The guard's trigger as the workspace attendance carries it (§84 C5: no core copy to read it from).
+    const triggers = (await admin.query(CORE_STAFF_PUNCH_GUARD_TRIGGER_SQL.replace("'core.attendance'::pg_catalog.regclass", '$1::pg_catalog.regclass'), [`"${S}".attendance`])).rows;
     expect(coreStaffPunchGuardProblems(fns, triggers, ATTENDANCE_STAFF_PUNCH_GUARD_OFFLINE_BODY_MD5)).toEqual([]);
     const { rows: t } = await admin.query(
       `SELECT t.tgfoid::regprocedure::text AS fn, t.tgtype::int AS tgtype FROM pg_trigger t WHERE t.tgrelid = ($1 || '.attendance')::regclass AND t.tgname = 'attendance_staff_punch_guard'`,

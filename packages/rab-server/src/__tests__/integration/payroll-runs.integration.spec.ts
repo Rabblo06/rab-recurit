@@ -484,9 +484,16 @@ describeIfDb('payroll calendar, runs and payslips (integration)', () => {
   });
 
   it('new tables return zero rows with no tenant context; lines and documents are insert-only', async () => {
-    for (const t of ['payroll_calendar', 'payroll_calendar_period', 'payroll_run', 'payroll_run_line', 'payslip', 'payslip_document']) {
+    for (const t of ['payroll_calendar', 'payroll_calendar_period']) {
       expect(await dataSource.manager.query(`SELECT * FROM core.${t}`)).toEqual([]);
     }
+    // §84 C5: runs, lines and payslips live only in the workspace schema (no core copy, asserted absent), where this suite's
+    // run exists: with no tenant context bound, the runtime login reads zero of its rows there.
+    for (const t of ['payroll_run', 'payroll_run_line', 'payslip', 'payslip_document']) {
+      expect(await adminDataSource.query(`SELECT to_regclass(format('core.%I', $1::text)) IS NULL AS absent`, [t])).toEqual([{ absent: true }]);
+      expect(await dataSource.manager.query(`SELECT * FROM ${businessTable(a.workspaceId!, t)}`)).toEqual([]);
+    }
+    expect((await adminDataSource.query(`SELECT count(*)::int AS n FROM ${businessTable(a.workspaceId!, 'payroll_run')} WHERE id = $1`, [runId]))[0].n).toBe(1);
     await expect(tenantContext.runInWorkspaceContext(ctxOf(a), (m) => m.query(`DELETE FROM ${businessTables(m).payroll_run_line} WHERE run_id = $1`, [runId]))).rejects.toMatchObject({ code: '42501' });
     await expect(tenantContext.runInWorkspaceContext(ctxOf(a), (m) => m.query(`UPDATE ${businessTables(m).payroll_run_line} SET amount_pence = 1 WHERE run_id = $1`, [runId]))).rejects.toMatchObject({ code: '42501' });
     await expect(tenantContext.runInWorkspaceContext(ctxOf(a), (m) => m.query(`UPDATE ${businessTables(m).payslip_document} SET version = 9`))).rejects.toMatchObject({ code: '42501' });
