@@ -2,7 +2,7 @@ import { EmailOutboxJobType, PasswordResetTokenPurpose, UserStatus } from '@rab/
 
 import { EmailOutboxService } from '../../email/email-outbox.service';
 import { AccountLifecycleService } from './account-lifecycle.service';
-import { AuthService } from './auth.service';
+import { AuthService, FORGOT_PASSWORD_TTL_MS } from './auth.service';
 
 /**
  * Soak review defect (a): seven account/auth emails fast-published their outbox row from INSIDE the transaction that wrote
@@ -278,6 +278,14 @@ describe('forgot-password stays uniform (abuse case: account discovery)', () => 
     expect(present.ms).toBeGreaterThanOrEqual(FLOOR_MS - 2);
     expect(absent.ms).toBeLessThan(FLOOR_MS + 400);
     expect(present.ms).toBeLessThan(FLOOR_MS + 400);
+  });
+
+  it('row 10 (owner 2026-12-26, Twenty PASSWORD_RESET_TOKEN_EXPIRES_IN): a self-requested reset link lasts 5 minutes (was 1 hour)', async () => {
+    const h = harness();
+    h.dataSource.query.mockResolvedValue([{ ...h.user, passwordHash: 'x', status: UserStatus.ACTIVE }]);
+    await h.auth.forgotPassword({ email: 'person@example.test' });
+    expect(FORGOT_PASSWORD_TTL_MS).toBe(5 * 60 * 1000);
+    expect(h.resetTokens.issue).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ purpose: PasswordResetTokenPurpose.FORGOT_PASSWORD, ttlMs: 5 * 60 * 1000 }));
   });
 
   it('an existing account whose publish hangs forever (Redis stalled) still answers at the floor: the publish is detached', async () => {

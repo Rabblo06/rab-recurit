@@ -1,5 +1,5 @@
 import { APPLICATION_TARGETS, ApplicationTarget } from '../application-access';
-import { CredentialRequestProvenanceGuard } from '../guards/credential-request-provenance.guard';
+import { CredentialRequestProvenanceGuard, RefreshRequestProvenanceGuard } from '../guards/credential-request-provenance.guard';
 import { Logger, Body, Controller, HttpException, ForbiddenException, Get, HttpCode, HttpStatus, Post, Query, Req, Res, UnauthorizedException, UseGuards } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import { PermissionFlag } from '@rab/shared';
@@ -371,13 +371,15 @@ export class AuthController {
   @HttpCode(HttpStatus.OK)
   @Throttle(AUTH_THROTTLE)
   @RateLimitRequired()
+  @UseGuards(RefreshRequestProvenanceGuard)
   async refresh(
     @Body() dto: RefreshDto,
     @Req() request: AuthenticatedRequest,
     @Res({ passthrough: true }) response: Response,
   ): Promise<Omit<AuthTokens, 'refreshToken'> | AuthTokens> {
-    // Not the CF-05 JSON rule: the web client refreshes with an empty body (no Content-Type). Refresh is already closed to
-    // CSRF: a cookie refresh requires a trusted Origin below, and a body token cannot be supplied by a cross-site page.
+    // BUG-028: RefreshRequestProvenanceGuard (above) is the CF-05 rule adapted to refresh — any body must be JSON and a present
+    // Origin must be trusted, so a cross-site form can no longer plant its own token (login CSRF); the web client's
+    // body-less cookie refresh is unchanged. A cookie refresh additionally requires a present, trusted Origin (below).
     const { token: presentedToken, fromCookie, duplicateLegacy } = this.resolvePresentedRefreshToken(request, dto);
     this.assertTrustedOriginForCookieAuth(request, fromCookie);
     if (duplicateLegacy) {
@@ -390,7 +392,8 @@ export class AuthController {
     const result = await this.authService.refresh(presentedToken, requestMeta(request, this.env.trustedProxyCidrs), this.requestedApplication(request));
     const body = this.respondWithTokens(request, response, result);
     if (fromCookie && !this.isMobile(request) && this.cookieMode.hostPrefix) {
-      // The sid of the family whose single-use refresh token was just rotated (this process minted the token).
+      // The sid of the session whose refresh token this browser just presented and this process accepted (A10: renewed, not
+      // rotated; the refresh cookie was re-set above with the same value).
       await this.cookieMigration.completeRefreshMigration(request, response, this.accessTokens.verify(result.accessToken).sid, result.sessionExpiresAt);
     }
     return body;
