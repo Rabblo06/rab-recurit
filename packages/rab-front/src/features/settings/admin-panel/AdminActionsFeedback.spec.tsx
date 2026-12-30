@@ -95,10 +95,10 @@ describe('AdminActionDialog feedback', () => {
   });
 });
 
-describe('B3 platform-admin grant / remove', () => {
-  it('Remove: reason required; the typed password earns the step-up first, then DELETE { reason }; success only after the 200', async () => {
+describe('platform-admin grant / remove (R.4: the acting admin\'s own code inline)', () => {
+  it('Remove: reason and code required; DELETE { reason, code } with the shared prompt opted out, no /auth/step-up; success only after the 200', async () => {
     del.mockResolvedValue({ data: { revoked: true } });
-    post.mockResolvedValue({ data: { validUntil: 'x', mfa: false } });
+    routeGet(get, { '/auth/mfa': { enabled: true } });
     const admins = [
       { userId: 'me', firstName: 'Me', lastName: 'Admin', email: 'me@x.test', organisationName: 'A', twoFactorEnabled: true, grantedAt: '2026-10-01T00:00:00Z', grantedBy: null, isYou: true },
       { userId: 'u2', firstName: 'Sam', lastName: 'Lee', email: 'sam@x.test', organisationName: 'B', twoFactorEnabled: false, grantedAt: '2026-10-02T00:00:00Z', grantedBy: null, isYou: false },
@@ -106,19 +106,26 @@ describe('B3 platform-admin grant / remove', () => {
     renderWithQuery(<PlatformAdminsTable admins={admins} loading={false} error={false} onAdd={jest.fn()} />);
     fireEvent.click(screen.getByRole('button', { name: 'Remove' }));
     const dialog = screen.getByRole('dialog');
-    fireEvent.change(within(dialog).getByLabelText('Your password'), { target: { value: 'pw' } });
+    expect(within(dialog).queryByLabelText('Your password')).toBeNull();
+    const codeField = await within(dialog).findByLabelText('Your authenticator code');
+    await waitFor(() => expect(within(dialog).getByRole('button', { name: 'Remove' }).hasAttribute('disabled')).toBe(false));
     fireEvent.click(within(dialog).getByRole('button', { name: 'Remove' }));
     expect(within(dialog).getByRole('alert').textContent).toMatch(/Give a reason/);
     expect(del).not.toHaveBeenCalled();
     fireEvent.change(within(dialog).getByLabelText('Reason (saved to the audit log)'), { target: { value: 'Left the company' } });
     fireEvent.click(within(dialog).getByRole('button', { name: 'Remove' }));
-    await waitFor(() => expect(del).toHaveBeenCalledWith('/admin/platform-admins/u2', { data: { reason: 'Left the company' } }));
-    expect(post).toHaveBeenCalledWith('/auth/step-up', { currentPassword: 'pw' });
+    expect(within(dialog).getByRole('alert').textContent).toBe('Enter the 6-digit code from your authenticator app.');
+    expect(del).not.toHaveBeenCalled();
+    fireEvent.change(codeField, { target: { value: '123456' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Remove' }));
+    await waitFor(() => expect(del).toHaveBeenCalledWith('/admin/platform-admins/u2', { _stepUpRetried: true, data: { reason: 'Left the company', code: '123456' } }));
+    expect(post).not.toHaveBeenCalled(); // no POST /auth/step-up: a session window no longer counts
     await waitFor(() => expect(toasts).toEqual([expect.objectContaining({ variant: 'success', message: 'Platform admin removed' })]));
   });
 
-  it('Remove refused by the server (LAST_PLATFORM_ADMIN): plain text, red toast, never a success toast, dialog keeps the reason', async () => {
+  it('Remove refused by the server (LAST_PLATFORM_ADMIN): plain text, never a success toast, dialog keeps the reason, the spent code is cleared', async () => {
     del.mockRejectedValue(axiosError(409, { code: 'LAST_PLATFORM_ADMIN', message: 'x' }));
+    routeGet(get, { '/auth/mfa': { enabled: true } });
     const admins = [
       { userId: 'me', firstName: 'Me', lastName: 'A', email: 'me@x.test', organisationName: 'A', twoFactorEnabled: true, grantedAt: '2026-10-01T00:00:00Z', grantedBy: null, isYou: true },
       { userId: 'u2', firstName: 'Sam', lastName: 'Lee', email: 'sam@x.test', organisationName: 'B', twoFactorEnabled: false, grantedAt: '2026-10-02T00:00:00Z', grantedBy: null, isYou: false },
@@ -127,23 +134,28 @@ describe('B3 platform-admin grant / remove', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Remove' }));
     const dialog = screen.getByRole('dialog');
     fireEvent.change(within(dialog).getByLabelText('Reason (saved to the audit log)'), { target: { value: 'Left the company' } });
+    fireEvent.change(await within(dialog).findByLabelText('Your authenticator code'), { target: { value: '123456' } });
+    await waitFor(() => expect(within(dialog).getByRole('button', { name: 'Remove' }).hasAttribute('disabled')).toBe(false));
     fireEvent.click(within(dialog).getByRole('button', { name: 'Remove' }));
     expect((await within(dialog).findByRole('alert')).textContent).toBe('This is the last platform admin. Add another platform admin first.');
+    expect((within(dialog).getByLabelText('Your authenticator code') as HTMLInputElement).value).toBe(''); // the server spent it
     expect(toasts).toEqual([]); // the dialog's alert is the one announcement: no toast, and never a success toast
     expect(within(dialog).queryByRole('button', { name: 'Try again' })).toBeNull(); // a refusal is not retryable
     expect((within(dialog).getByLabelText('Reason (saved to the audit log)') as HTMLTextAreaElement).value).toBe('Left the company');
   });
 
-  it('Make platform admin: POST { reason } (no password in the body); the toast reports the server’s real session count', async () => {
-    routeGet(get, { [`/admin/users/${user().id}/summary`]: { ...user(), sessions: { total: 1, managerWeb: 1, venueManagerApp: 0, staffApp: 0 }, lastSignInProvider: 'password', failedSignIns24h: 0 } });
+  it('Make platform admin: POST { reason, code } (no password) with the shared prompt opted out; the toast reports the server’s real session count', async () => {
+    routeGet(get, { '/auth/mfa': { enabled: true }, [`/admin/users/${user().id}/summary`]: { ...user(), sessions: { total: 1, managerWeb: 1, venueManagerApp: 0, staffApp: 0 }, lastSignInProvider: 'password', failedSignIns24h: 0 } });
     post.mockResolvedValue({ data: { granted: true, revokedSessions: 2 } });
     renderWithQuery(<UserResultCard user={user() as never} meId="me" onReset={jest.fn()} />);
     fireEvent.click(screen.getByRole('button', { name: 'Make platform admin' }));
     const dialog = screen.getByRole('dialog');
     fireEvent.change(within(dialog).getByLabelText('Reason (saved to the audit log)'), { target: { value: 'New on-call engineer' } });
+    fireEvent.change(await within(dialog).findByLabelText('Your authenticator code'), { target: { value: '654321' } });
+    await waitFor(() => expect(within(dialog).getByRole('button', { name: 'Add platform admin' }).hasAttribute('disabled')).toBe(false));
     fireEvent.click(within(dialog).getByRole('button', { name: 'Add platform admin' }));
-    await waitFor(() => expect(post).toHaveBeenCalledWith(`/admin/platform-admins/${user().id}`, { reason: 'New on-call engineer' }));
-    expect(post).toHaveBeenCalledTimes(1); // no password typed → no step-up call (the shared StepUpHost asks if needed)
+    await waitFor(() => expect(post).toHaveBeenCalledWith(`/admin/platform-admins/${user().id}`, { reason: 'New on-call engineer', code: '654321' }, { _stepUpRetried: true }));
+    expect(post).toHaveBeenCalledTimes(1); // no POST /auth/step-up first
     await waitFor(() => expect(toasts).toEqual([expect.objectContaining({ variant: 'success', message: 'Alex Morgan is now a platform admin. 2 sessions were ended.' })]));
   });
 });
