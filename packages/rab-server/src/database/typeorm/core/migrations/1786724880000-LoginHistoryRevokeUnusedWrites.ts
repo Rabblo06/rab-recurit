@@ -32,8 +32,8 @@ import {
  *
  * Not production-approved (N1, production-migration-approval.ts).
  */
-export class LoginHistoryRevokeUnusedWrites1786724750000 implements MigrationInterface {
-  name = 'LoginHistoryRevokeUnusedWrites1786724750000';
+export class LoginHistoryRevokeUnusedWrites1786724880000 implements MigrationInterface {
+  name = 'LoginHistoryRevokeUnusedWrites1786724880000';
 
   public async up(queryRunner: QueryRunner): Promise<void> {
     for (const sql of LOGIN_HISTORY_REVOKE_SQL) await queryRunner.query(sql);
