@@ -16886,3 +16886,44 @@ the `org-` prefix (including the bare stems `API`/`WWW`/`Crewflow` on the first 
 - **Accepted residuals:** the new admin's email address is not proven (`email_verified_at` NULL, §117 Q4 option 1, like Twenty with email verification off); the person typed it and chose the password. Two-factor is not required to create the account (§117 Q3 option 1; every `AUTH_MFA_ENFORCE_*` flag stays off); the page tells the admin to turn it on.
 - **SQL:** TW-11 exactly as approved in §117. The migration's text is byte-identical to the approved UP and DOWN blocks, committed as `database/typeorm/core/first-run-platform-admin.approved-{up,down}.sql` and pinned by `first-run-platform-admin-sql.spec.ts`.
 - **Tests:** `first-run-platform-admin.integration.spec.ts` (disposable, fully migrated databases): grants and ownership; CREATED then CLOSED; 22023 refusals with nothing written; two concurrent calls with the second shown waiting on the advisory lock; revoked admin and organisation-only installs closed; service-level CREATED (ACTIVE user, argon2id, admin row, CEO identity, both audit rows), a second sign-up → null, rollback after a failure leaves the route open, concurrent sign-ups → one admin, no tenant leak. `first-run-route-closed.integration.spec.ts` (HTTP, AppModule): `{ open: false }`, 404 identical to an unknown route, 400 for extra fields, untrusted Origin refused. Unit: `first-run.service.spec.ts`, `first-run.controller.spec.ts` (DTO, 404 body, retired-key warning), `platform-admin-bootstrap.service.spec.ts` (flags); `bootstrap-admin*.integration.spec.ts` now use flags and prove the environment is never read; `compose-owner-login.test.cjs` (retired keys); web `FirstRun.spec.tsx`. Route inventory: both routes listed in `auth-route-inventory.integration.spec.ts` (that entry is the owner's H66/H90 (a) approval of a public route). Not covered by an HTTP test: the throttle and the Redis-down 503 on this route (the decorators match the password sign-in; the limiter is unit-tested). A separate security review found no critical or high issue; its medium point (empty-again databases) and low points (isolation, closed-route wording, the Origin test) are folded in above.
+
+## 2026-12-26 — DigitalOcean A13 + H45: the cluster CA at one committed path, and proxy trust committed to Caddy's address (owner answers 2026-12-26 §6d; branch feat/s5-env-do-overlay-ca-proxy; deploy configuration and gates only, no SQL, no app code)
+
+- **What changed:** `digitalocean/docker-compose.digitalocean.yml` now commits, on db-setup, db-harden, rab-api and
+  rab-worker, `PG_SSL_CA_CERT_PATH=/run/secrets/do-pg-ca.crt` and mounts `${CREWFLOW_SECRETS_DIR}/do-pg-ca.crt` there
+  read-only (A13), and commits `TRUSTED_PROXY_CIDRS=172.16.30.1/32` (the fixed bridge gateway Caddy's loopback connection
+  arrives from) on rab-api and rab-worker (H45). Compose `environment:` wins over `env_file`, so an operator ENV file cannot
+  move either value. A further `-f` override file on the server could; the gate renders only `image.yml` + the DigitalOcean
+  file (as the runbook's deploy command does) and cannot see one (pre-existing limit, unchanged).
+- **Threats addressed:**
+  - *Actor: an operator or a stale env file → points verify-full at the wrong CA file, or none → the database connection
+    trusts the wrong anchor or the boot fails in a confusing way.* There is now one path and one mount; the old
+    `CREWFLOW_PG_CA_FILE` (compose.env) and any other `PG_SSL_CA_CERT_PATH` (database.env) are refused by
+    `verify-digitalocean.cjs`, inline `PG_SSL_CA_CERT` is refused in database.env and in the rendered model, and a second CA
+    at the generic `/run/crewflow/pg-ca.crt` mount is refused.
+  - *Actor: an operator copying the generic runtime.env → `TRUSTED_PROXY_CIDRS` left as a placeholder or widened (a /24,
+    0.0.0.0/0) → any container or host process can spoof `CF-Connecting-IP`, defeating per-client sign-in limits and audit
+    IPs.* The value is committed; runtime.env may omit it or repeat exactly `172.16.30.1/32`, anything else is refused; the
+    rendered model must carry exactly that value on both services.
+  - *A CA file that is a key, or missing.* `--environment` checks `${CREWFLOW_SECRETS_DIR}/do-pg-ca.crt` is readable, is a
+    PEM file whose every certificate parses and is a CA (basicConstraints CA:TRUE), with no `PRIVATE KEY` block (names and
+    reasons only). A missing file at deploy time fails closed:
+    Docker binds an empty directory, the TLS CA read fails and db-setup / rab-api refuse to start.
+- **Gate fix found on the way:** `scripts/db-setup-wait.cjs` read db-setup's `environment` only as a map; Compose renders a
+  merged environment as a `KEY=value` list under `config --no-interpolate` once an override adds keys to db-setup, so the
+  one-image gate reported `CREWFLOW_DB_WAIT_SECONDS is missing`. It now reads both forms with the same exact-value rule, and a
+  bare key (no value) is refused in every mode, including the deployed-model preflight (`renderedWait: null`), where the
+  map form used to accept a null value. Not a loosening: missing and wrong values are still refused, now in both forms.
+- **Not changed:** the CA content is still the operator's download (the cluster page); verify-full itself is unchanged
+  (`ownerUrlProblems` / `doUrlProblems` still require `sslmode=verify-full`). Every host process that connects to
+  `127.0.0.1:${CREWFLOW_API_HOST_PORT}` still arrives as 172.16.30.1 and is trusted the same way (runbook §9, unchanged).
+- **Tests:** `verify-digitalocean.test.cjs` (78): the committed overlay carries the CA path, a read-only mount from the
+  secret directory and the proxy value on the right services; refusals for the CA mount removed, writable, from another
+  directory or `/dev/null`, the path changed or dropped, inline PEM, a second CA at the generic path, the proxy widened on
+  rab-api or dropped on rab-worker; compose.env `CREWFLOW_PG_CA_FILE`, database.env stale paths, runtime.env placeholder and
+  wider values refused; the CA file check (missing, not a certificate, does not parse, a leaf certificate, a private key). `compose-one-image.test.cjs`: the
+  list-form environment passes with the committed value and is refused missing, changed or bare; the preflight mode refuses a
+  bare key in both forms.
+- **Deploy guide:** the operator steps (save the CA as `${CREWFLOW_SECRETS_DIR}/do-pg-ca.crt`, delete the three old lines)
+  are in `packages/rab-docker/docs/deploy/DIGITALOCEAN.md` §4.7b (with the upgrade commands for a server set up before), the
+  §4.7 table, the names table, the restore drill and the checklist; no deploy is made by this change.
