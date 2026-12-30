@@ -307,7 +307,18 @@ describeIfDb('C1b realtime event catalogue — outbox rows, recipients, privacy 
     const payrollRows = await rows(record.id, 'payroll.record_changed');
     // Only payroll readers of THIS workspace: the owner. Never a venue manager, the staff member or another workspace's manager.
     expect(payrollRows.map((r) => r.target_user_id).sort()).toEqual(ids(owner));
-    expect(JSON.stringify(payrollRows)).not.toMatch(/3000|1500|disputed/);
+    // BUG-037: the exact row, not a regex over the serialized rows (a random UUID containing "3000" or "1500" failed that
+    // about 1 run in 2,000). Ids only: the payload is empty, and every other column is an id or the id-built event key, so
+    // no minutes, rate, amount or the free-text reason can be anywhere in it.
+    expect(payrollRows).toEqual([
+      { target_user_id: owner.userId, workspace_id: owner.workspaceId, payload: {}, organisation_id: org.id, event_key: `payroll.record_changed:${record.id}:rejected:${owner.userId}` },
+    ]);
+    // The same denial, value by value: no column or payload value is the record's minutes, rate or amount, or the reason.
+    const leaked = (v: unknown) => [120, 1500, 3000].some((n) => v === n || v === String(n)) || (typeof v === 'string' && /disputed/i.test(v));
+    for (const r of payrollRows) {
+      expect(Object.values(r).filter(leaked)).toEqual([]);
+      expect(Object.values(r.payload ?? {}).filter(leaked)).toEqual([]);
+    }
   });
 
   // ----------------------------------------------------------------------------------- notifications

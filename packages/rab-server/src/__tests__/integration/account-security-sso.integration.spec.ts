@@ -240,7 +240,9 @@ describeIfDb('account security step 1 — provider sign-in is verified; SSO re-a
     expect((await withSession(http().post('/rest/v1/auth/mfa/disable'), session).send({})).body.code).toBe('STEP_UP_MFA_INVALID');
     expect((await owner.query(`SELECT totp_enabled FROM core."user" WHERE id = $1`, [who.userId]))[0].totp_enabled).toBe(true);
     const off = await withSession(http().post('/rest/v1/auth/mfa/disable'), session).send({ code: codeAt(secret, 0) });
-    expect(off.status).toBe(204);
+    // Owner rules R.1 (26 Dec): signed out on every device, this one included.
+    expect(off.status).toBe(200);
+    expect(off.body).toEqual({ signedOut: true });
     const [row] = await owner.query(`SELECT totp_enabled, totp_secret_encrypted, totp_last_used_step FROM core."user" WHERE id = $1`, [who.userId]);
     expect(row).toEqual({ totp_enabled: false, totp_secret_encrypted: null, totp_last_used_step: null });
     expect((await owner.query(`SELECT count(*)::int AS n FROM core.user_mfa_recovery_code WHERE user_id = $1`, [who.userId]))[0].n).toBe(0);

@@ -194,16 +194,16 @@ describeIfDb('XP-05 /shifts/sent: one statement for rows + tab counts, row-set e
       const viewSql = q.id ? 'TRUE' : SENT_SHIFT_VIEW_SQL[q.view ?? 'all'];
       // The two statements XP-05 replaced, verbatim.
       const legacyRows: Row[] = await m.query(
-        `${sentShiftRowsSql(m)} SELECT * FROM (SELECT *, count(*) OVER () AS view_total FROM classified WHERE ${viewSql}) v ${bound}
+        `${sentShiftRowsSql(m, !q.id)} SELECT * FROM (SELECT *, count(*) OVER () AS view_total FROM classified WHERE ${viewSql}) v ${bound}
           ORDER BY "submittedAt" DESC, id DESC LIMIT $5 OFFSET $6`,
         pageParams,
       );
       const [legacyTabs] = await m.query(
-        `${sentShiftRowsSql(m)} SELECT ${Object.entries(SENT_SHIFT_VIEW_SQL).map(([k, w]) => `count(*) FILTER (WHERE ${w})::int AS "${k}"`).join(', ')},
+        `${sentShiftRowsSql(m, !q.id)} SELECT ${Object.entries(SENT_SHIFT_VIEW_SQL).map(([k, w]) => `count(*) FILTER (WHERE ${w})::int AS "${k}"`).join(', ')},
           count(*)::int AS submitted FROM classified`,
         params,
       );
-      const result: Row[] = await m.query(sentShiftsPageAndCountsSql(m, viewSql, bound), pageParams);
+      const result: Row[] = await m.query(sentShiftsPageAndCountsSql(m, viewSql, bound, !q.id), pageParams);
       return { legacyRows, legacyTabs: legacyTabs as Row, result };
     });
   }
