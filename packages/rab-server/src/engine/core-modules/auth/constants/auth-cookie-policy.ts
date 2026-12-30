@@ -187,3 +187,16 @@ export function presentedWebSessionTokens(request: RequestWithCookies, mode: Aut
   if (mode.hostPrefix) values.push(request.cookies?.[LEGACY_NAMES.session]);
   return [...new Set(values.filter((v): v is string => typeof v === 'string'))];
 }
+
+/**
+ * Removes the browser's copy of every auth cookie (both names in host mode), as POST /auth/logout does. Never logout on
+ * its own: the caller has already revoked the rows the cookies point to (H67 2a: two-factor turned off while required).
+ */
+export function clearAuthCookies(response: { clearCookie(name: string, options?: CookieOptions): unknown }, mode: AuthCookieMode): void {
+  response.clearCookie(authCookieName('refresh', mode), authCookieClearOptions('refresh', mode));
+  response.clearCookie(authCookieName('session', mode), authCookieClearOptions('session', mode));
+  if (mode.hostPrefix) {
+    response.clearCookie(legacyAuthCookieName('refresh'), legacyAuthCookieClearOptions('refresh', mode));
+    response.clearCookie(legacyAuthCookieName('session'), legacyAuthCookieClearOptions('session', mode));
+  }
+}

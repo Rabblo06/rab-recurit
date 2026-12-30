@@ -147,7 +147,12 @@ export function mfaErrorMessage(
       return 'Two-factor authentication is already on for your account.';
     case 'MFA_NOT_ENABLED':
       return 'Two-factor authentication is already off for your account.';
+    // tw-be's contract (owner rules R.1): MFA_REQUIRED_BY_ORGANISATION replaces MFA_REQUIRED_BY_POLICY, which goes with
+    // the AUTH_MFA_ENFORCE_* removal. Both are mapped until both server PRs have landed.
+    case 'MFA_REQUIRED_BY_ORGANISATION':
     case 'MFA_REQUIRED_BY_POLICY':
+      // While the organisation's "Require two-factor" switch is on (owner rules R.1): the card hides "Turn off", so this
+      // reaches only a page whose status was stale.
       return 'Your organisation requires two-factor authentication for your account, so it can’t be turned off.';
     default:
       // A 5xx carries nothing safe to show, so "what failed" (the caller's fallback) says more than the generic text:
@@ -312,8 +317,25 @@ export async function regenerateRecoveryCodes(
   ).data.recoveryCodes;
 }
 
-export async function disableTwoFactor(proof: OptionalProof): Promise<void> {
-  await api.post('/auth/mfa/disable', proofBody(proof), OWN_PROOF);
+/**
+ * `POST /auth/mfa/disable` (owner rules 26 Dec 21:00, R.1):
+ * - 200 `{ signedOut: true }`: two-factor is off and the server ended EVERY session of the account, this one included.
+ *   The caller must leave the signed-in app at once.
+ * - 204: an older server; two-factor is off, this session stays and the account's other sessions ended.
+ * - 403 `MFA_REQUIRED_BY_ORGANISATION` (an older server: `MFA_REQUIRED_BY_POLICY`): the organisation's "Require
+ *   two-factor" switch is on, so it can't be turned off.
+ * Only a literal `true` counts as signed out; anything else is the 204 case (the server's next 401 still ends a session
+ * it revoked, so a malformed body can never keep a revoked session usable).
+ */
+export async function disableTwoFactor(
+  proof: OptionalProof,
+): Promise<{ signedOut: boolean }> {
+  const response = await api.post<{ signedOut?: unknown } | undefined>(
+    '/auth/mfa/disable',
+    proofBody(proof),
+    OWN_PROOF,
+  );
+  return { signedOut: response?.data?.signedOut === true };
 }
 
 /** Issuer and account name from the server's `otpauth://totp/<issuer>:<account>?…` URI (display only). */
