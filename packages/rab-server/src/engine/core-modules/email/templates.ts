@@ -124,7 +124,7 @@ export function renderEmailChangeVerificationEmail(params: { confirmUrl: string;
     'Confirm your new Crewflow sign-in email',
     [
       'Your Crewflow administrator asked to make this address the sign-in email for your account.',
-      `Confirm it within ${params.expiresInHours} hours. Until you do, the account keeps its current email.`,
+      `Confirm it within ${params.expiresInHours} ${params.expiresInHours === 1 ? 'hour' : 'hours'}. Until you do, the account keeps its current email.`,
       'If you did not expect this, ignore this email. Nothing will change.',
     ],
     { label: 'Confirm this email', url: params.confirmUrl },
@@ -148,7 +148,7 @@ export function renderEmailChangeNoticeEmail(params: { firstName: string; stage:
 }
 
 /** Account security step 1 (P7): which second-factor change a security notice reports. */
-export type MfaSecurityNoticeKind = 'enabled' | 'disabled' | 'recovery_codes_regenerated' | 'reset_by_admin';
+export type MfaSecurityNoticeKind = 'enabled' | 'disabled' | 'recovery_codes_regenerated' | 'reset_by_admin' | 'issued_recovery_code_used';
 
 /**
  * Account security step 1 (P7): "a security setting on your account changed" — sent to the account's own address for
@@ -186,6 +186,15 @@ export function renderMfaSecurityNoticeEmail(params: { firstName: string; kind: 
         'A Crewflow administrator reset two-factor authentication on your account. Your authenticator app and recovery codes no longer work, and you were signed out on every device.',
         'You can sign in with your password and turn two-factor authentication on again under Settings, Security.',
         'If you did not ask for this, contact your workspace administrator straight away.',
+      ]);
+    case 'issued_recovery_code_used':
+      // Admin sign-in like Twenty, PR 4: sent whether or not the organisation requires two-factor. Never names the
+      // administrator who issued the code and never contains the code.
+      return plainEmail('A one-time recovery code was used to sign in to your Crewflow account', [
+        greeting,
+        'A one-time recovery code from your administrator was used to sign in. Two-factor authentication was turned off and your other devices were signed out.',
+        'Set it up again in Settings → Security.',
+        "If this wasn't you, contact your administrator.",
       ]);
   }
 }

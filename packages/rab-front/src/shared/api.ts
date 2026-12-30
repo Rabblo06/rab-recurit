@@ -166,6 +166,14 @@ if (typeof BroadcastChannel !== 'undefined') {
       return;
     }
     if (message.type === 'identity' && message.userId && message.sessionId) {
+      // BUG-040: this tab's own sign-in is in flight (waiting on the Web Lock, posting, or reading /auth/me). Another
+      // tab's identity is not adopted now, and does not reload this tab either: the sign-in resolves its own identity
+      // through `/auth/me` from the cookie the browser holds when it finishes, which is the truth either way.
+      // The newest one is kept and checked once when the sign-in ends (`reconcileAfterOwnSignIn`).
+      if (ownSignInsInFlight > 0) {
+        droppedDuringOwnSignIn = { userId: message.userId, sessionId: message.sessionId };
+        return;
+      }
       if (!shouldAdoptBroadcastIdentity(message.userId, getUserId())) {
         // A DIFFERENT user authenticated in another tab. Never silently adopt their identity into
         // this tab's own — a full reload rebuilds every piece of state (this module's own store,
@@ -180,12 +188,95 @@ if (typeof BroadcastChannel !== 'undefined') {
   };
 }
 
+/**
+ * BUG-040: how many of this tab's own sign-in steps are in flight. Before, a tab still on /login whose own sign-in was
+ * waiting on the Web Lock adopted another tab's broadcast identity (it had none yet), then, when the cookie moved on
+ * to its own sign-in, saw a "different" identity and reloaded while still on /login. Only the broadcast handler above
+ * reads this; the identity-mismatch reload is unchanged whenever no own sign-in is in flight. A logout broadcast is
+ * handled before this check and is never held.
+ */
+let ownSignInsInFlight = 0;
+
+/** The newest identity broadcast dropped while a sign-in step was in flight (#574 review L1). */
+let droppedDuringOwnSignIn: { userId: string; sessionId: string } | null = null;
+
+/**
+ * The longest one sign-in step may hold broadcasts off (#574 review L1). No auth request in this client has a timeout,
+ * so this bounds only the hold, never the request: after it, broadcasts are handled again while the request carries
+ * on. It equals the longest request timeout the web client sets (120 s, the uploads and payslip documents).
+ */
+export const OWN_SIGN_IN_HOLD_MAX_MS = 120_000;
+
+/** Counts one of this tab's own sign-in steps in flight for as long as `run` takes, at most `OWN_SIGN_IN_HOLD_MAX_MS`. */
+async function asOwnSignIn<T>(run: () => Promise<T>): Promise<T> {
+  ownSignInsInFlight += 1;
+  let held = true;
+  const release = (): void => {
+    if (!held) return;
+    held = false;
+    clearTimeout(limit);
+    ownSignInsInFlight -= 1;
+    // One task later: a sign-in's next step (the read-back after the POST) starts in microtasks and is a hold of its
+    // own, so the check runs once, after the whole sign-in, not between its steps.
+    if (ownSignInsInFlight === 0)
+      setTimeout(() => {
+        if (ownSignInsInFlight === 0) reconcileAfterOwnSignIn();
+      }, 0);
+  };
+  const limit = setTimeout(release, OWN_SIGN_IN_HOLD_MAX_MS);
+  try {
+    return await run();
+  } finally {
+    release();
+  }
+}
+
+/**
+ * #574 review L1: a broadcast dropped during the hold is not simply forgotten. When the last hold ends, and the dropped
+ * one names another session than the one this tab now has, `/auth/me` is read once (an automatic request) and its
+ * answer is handled exactly as that broadcast would have been: adopted when this tab has no identity or the same user,
+ * a full reload when the identity really moved on. A failed read changes nothing here; the 401 path handles an ended
+ * session as before. Reading `/auth/me` instead of trusting the dropped message keeps the BUG-040 race closed: a stale
+ * broadcast that the cookie has already overtaken causes no reload.
+ */
+function reconcileAfterOwnSignIn(): void {
+  const dropped = droppedDuringOwnSignIn;
+  droppedDuringOwnSignIn = null;
+  if (!dropped || dropped.sessionId === getSessionId()) return;
+  void axios
+    .get<{ id?: string; sessionId?: string; sessionExpiresAt?: string }>(`${api.defaults.baseURL}/auth/me`, {
+      withCredentials: true,
+      headers: { 'X-Application-Target': 'manager_web', ...backgroundHeaders(true) },
+    })
+    .then(({ data }) => {
+      if (!data?.id || !data.sessionId) return;
+      if (ownSignInsInFlight > 0) {
+        // A new sign-in started meanwhile: it decides, and this answer is checked when it ends.
+        droppedDuringOwnSignIn = { userId: data.id, sessionId: data.sessionId };
+        return;
+      }
+      if (data.id === getUserId() && data.sessionId === getSessionId()) return;
+      if (!shouldAdoptBroadcastIdentity(data.id, getUserId())) {
+        window.location.reload();
+        return;
+      }
+      applyIdentityFromServer({ userId: data.id, sessionId: data.sessionId }, data.sessionExpiresAt);
+    })
+    .catch(() => undefined);
+}
+
 function broadcastIdentity(userId: string, sessionId: string, sessionExpiresAt?: string): void {
   refreshBroadcast?.postMessage({ type: 'identity', userId, sessionId, sessionExpiresAt } satisfies AuthBroadcastMessage);
 }
 
-/** Exported so Login/LogoutDialog can serialize a cookie-changing call across tabs the same way refresh already does — see this file's own doc comment above. */
-export function withAuthLock<T>(run: () => Promise<T>): Promise<T> {
+/**
+ * Exported so Login/LogoutDialog can serialize a cookie-changing call across tabs the same way refresh already does — see this file's own doc comment above.
+ * BUG-040: `ownSignIn` marks the call as this tab's own sign-in step (the password or second-factor POST), from the
+ * moment it starts waiting for the lock until its answer lands. `resolveIdentityViaCookie()` marks the read-back that
+ * finishes it, and the two run back to back with only microtasks between them.
+ */
+export function withAuthLock<T>(run: () => Promise<T>, opts: { ownSignIn?: boolean } = {}): Promise<T> {
+  if (opts.ownSignIn === true) return asOwnSignIn(() => withAuthLock(run));
   if (typeof navigator !== 'undefined' && 'locks' in navigator) {
     // lib.dom.d.ts types LockGrantedCallback as `(lock) => T`, not `T | PromiseLike<T>`, even
     // though the real Web Locks API is designed for async callbacks (MDN: "the callback usually
@@ -321,8 +412,9 @@ async function resolveCookieIdentity(background = false): Promise<CookieIdentity
 }
 
 export async function resolveIdentityViaCookie(): Promise<boolean> {
-  // Login / OAuth completion: the person's own sign-in, never background.
-  const result = await resolveCookieIdentity();
+  // Login / OAuth completion: the person's own sign-in, never background. BUG-040: while it reads `/auth/me`, another
+  // tab's identity broadcast is not adopted; this read decides the tab's identity.
+  const result = await asOwnSignIn(() => resolveCookieIdentity());
   lastIdentityFailure = result === 'ok' ? null : result === 'unavailable' ? 'unavailable' : 'rejected';
   return result === 'ok';
 }

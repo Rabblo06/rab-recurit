@@ -250,8 +250,12 @@ describeIfDb('host-label namespace, reserved labels and quarantine (C1/C2/C4/C5)
     const NIL = '00000000-0000-0000-0000-000000000000';
     expect((await app.query('SELECT core.organisation_slug_taken($1, $2) AS t', [a.label, NIL])).rows[0].t).toBe(true);
     expect((await app.query('SELECT core.organisation_slug_taken($1, $2) AS t', [a.label, a.org])).rows[0].t).toBe(false);
-    // Reserved labels stay allowed as (non-routable) organisation slugs: the bootstrap slug must keep working.
+    // `platform-<sfx>` is NOT reserved (only the exact label `platform` is, and no prefix rule matches), so it is free.
     expect((await app.query('SELECT core.organisation_slug_taken($1, $2) AS t', ['platform-' + sfx, NIL])).rows[0].t).toBe(false);
+    // BUG-016 (OrganisationSlugReserved1786724530000): a reserved label is never available as an organisation slug, even to
+    // the organisation itself (organisation-slug-reserved.integration.spec.ts holds the full list).
+    expect((await app.query('SELECT core.organisation_slug_taken($1, $2) AS t', ['platform', NIL])).rows[0].t).toBe(true);
+    expect((await app.query('SELECT core.organisation_slug_taken($1, $2) AS t', ['platform', a.org])).rows[0].t).toBe(true);
   });
 
   // P-class (owner-login architecture). The schema role crewflow_app still has no privilege on the namespace tables (42501),
