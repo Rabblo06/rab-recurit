@@ -10,6 +10,7 @@ import { PasswordHashingService } from '../../engine/core-modules/auth/services/
 import { PlatformAdminService } from '../../engine/core-modules/platform-admin/platform-admin.service';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
 import { createAdminDataSource } from './helpers/admin-datasource';
+import { EnrolledContext, FreshTotpCodes } from './helpers/fresh-totp';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
@@ -45,6 +46,11 @@ describeIfDb('M-T1 platform_admin under FORCE: no policy recursion, admin flows 
   let adminA: TestIdentity;
   let target: TestIdentity;
   let normal: TestIdentity;
+  // Owner rules R.4 (H100 (a)): grant/revoke need the actor's own fresh authenticator code. adminA stays without
+  // two-factor (its plain password sign-in is tested below), so the promotions are made by a second, enrolled admin.
+  let actor: TestIdentity;
+  let actorCtx: EnrolledContext;
+  let totp: FreshTotpCodes;
 
   const rows = async () =>
     (await admin.query(`SELECT user_id::text AS u, revoked_at IS NULL AS active, security_version::text AS v FROM core.platform_admin ORDER BY user_id`)) as Array<{
@@ -139,15 +145,18 @@ describeIfDb('M-T1 platform_admin under FORCE: no policy recursion, admin flows 
   );
 
   it('setup: an active admin (fixture grant), a promotion target and a normal user in one organisation', async () => {
-    const { managers } = await factory.createOrganisationWithManagers(3, { permissions: 'production', firstIsPlatformAdmin: true, workspace: true, label: 'pafr' });
-    [adminA, target, normal] = managers as [TestIdentity, TestIdentity, TestIdentity];
+    const { managers } = await factory.createOrganisationWithManagers(4, { permissions: 'production', firstIsPlatformAdmin: true, workspace: true, label: 'pafr' });
+    [adminA, target, normal, actor] = managers as [TestIdentity, TestIdentity, TestIdentity, TestIdentity];
     expect(await isActive(adminA.userId)).toBe(true);
+    await factory.grantPlatformAdmin(actor.userId);
+    totp = new FreshTotpCodes(app, factory);
+    actorCtx = (await totp.enrol(actor)).ctx;
   });
 
   it(
     'promote: allowed for an active admin (now two admin rows that are not each other’s)',
     async () => {
-      const { granted } = await platformAdmin.grant(await factory.signedInContext(adminA), target.userId, { reason: 'M-T1 recursion regression' });
+      const { granted } = await platformAdmin.grant(actorCtx, target.userId, { reason: 'M-T1 recursion regression', code: await totp.code(actor) });
       expect(granted).toBe(true);
       const active = (await rows()).filter((r) => r.active).map((r) => r.u);
       expect(active).toEqual(expect.arrayContaining([adminA.userId, target.userId]));
@@ -218,7 +227,7 @@ describeIfDb('M-T1 platform_admin under FORCE: no policy recursion, admin flows 
   it(
     'demote: allowed for an active admin',
     async () => {
-      const { revoked } = await platformAdmin.revoke(await factory.signedInContext(adminA), target.userId, { reason: 'M-T1 recursion regression' });
+      const { revoked } = await platformAdmin.revoke(actorCtx, target.userId, { reason: 'M-T1 recursion regression', code: await totp.code(actor) });
       expect(revoked).toBe(true);
       expect(await isActive(target.userId)).toBe(false);
       expect((await rows()).find((r) => r.u === target.userId)?.active).toBe(false);
