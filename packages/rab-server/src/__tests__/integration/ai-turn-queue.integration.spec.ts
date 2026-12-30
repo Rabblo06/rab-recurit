@@ -85,7 +85,7 @@ describeIfDb('AI Phase 2: queued turns, checkpoints, cancel channel (integration
   };
   /**
    * Sets a queued turn's created_at to `createdAtSql` (an SQL expression; it may use the row's own created_at). BUG-011
-   * (AiMessageBudgetDay1786724540000): the turn stores the UTC day its reservation was taken against (`budget_day`) and
+   * (AiMessageBudgetDay1786724840000): the turn stores the UTC day its reservation was taken against (`budget_day`) and
    * every refund goes there, so backdating created_at — even across UTC midnight — leaves the reservation and its refund
    * on the same counter, untouched. (Before BUG-011 refunds used utcDay(created_at), and this helper had to move the
    * reservation with the row: the 00:01 UTC failure, Expected 44000, Received 88000.)

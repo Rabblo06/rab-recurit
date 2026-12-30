@@ -3,7 +3,7 @@ import './helpers/ai-env';
 import { randomUUID } from 'node:crypto';
 
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
-import { AiMessageBudgetDay1786724540000, AI_MESSAGE_BUDGET_DAY_DOWN_SQL, AI_MESSAGE_BUDGET_DAY_UP_SQL } from '../../database/typeorm/core/migrations/1786724540000-AiMessageBudgetDay';
+import { AiMessageBudgetDay1786724840000, AI_MESSAGE_BUDGET_DAY_DOWN_SQL, AI_MESSAGE_BUDGET_DAY_UP_SQL } from '../../database/typeorm/core/migrations/1786724840000-AiMessageBudgetDay';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 import { AiQuotaService, utcDay } from '../../modules/ai/services/ai-quota.service';
 import { AiTurnQueueService } from '../../modules/ai/services/ai-turn-queue.service';
@@ -11,7 +11,7 @@ import { countingDeterministicModel } from './helpers/ai-models';
 import { AiKit, aiOrganisation, ask, bearer, bootAiKit, jobFor, newConversation, turnRow } from './helpers/ai-test-kit';
 
 /**
- * BUG-011 (AiMessageBudgetDay1786724540000, docs SQL-REVIEW §97 D): an assistant turn stores the UTC day its token
+ * BUG-011 (AiMessageBudgetDay1786724840000, docs SQL-REVIEW §97 D): an assistant turn stores the UTC day its token
  * reservation was taken against (`core.ai_message.budget_day`), and EVERY refund / reconciliation of that reservation goes to
  * that day — never to a day worked out again from `created_at` or from "now". Before BUG-011 a turn reserved at 23:59:59
  * UTC and refunded after midnight (or one whose created_at differs from its reservation day) adjusted the wrong Redis
@@ -146,7 +146,7 @@ describeIfDb('BUG-011: an AI turn refunds its reservation on the day it was rese
       await qr.connect();
       await qr.startTransaction();
       try {
-        const migration = new AiMessageBudgetDay1786724540000();
+        const migration = new AiMessageBudgetDay1786724840000();
         await migration.up(qr); // already applied: a no-op
         const present = async () => (await qr.query(`SELECT count(*)::int AS n FROM pg_attribute WHERE attrelid = 'core.ai_message'::regclass AND attname = 'budget_day' AND NOT attisdropped`))[0].n;
         expect(await present()).toBe(1);

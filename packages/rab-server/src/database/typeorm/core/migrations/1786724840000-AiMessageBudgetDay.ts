@@ -28,8 +28,8 @@ export const AI_MESSAGE_BUDGET_DAY_UP_SQL: readonly string[] = [
 
 export const AI_MESSAGE_BUDGET_DAY_DOWN_SQL: readonly string[] = [`ALTER TABLE core.ai_message DROP COLUMN IF EXISTS budget_day`];
 
-export class AiMessageBudgetDay1786724540000 implements MigrationInterface {
-  name = 'AiMessageBudgetDay1786724540000';
+export class AiMessageBudgetDay1786724840000 implements MigrationInterface {
+  name = 'AiMessageBudgetDay1786724840000';
 
   public async up(queryRunner: QueryRunner): Promise<void> {
     for (const sql of AI_MESSAGE_BUDGET_DAY_UP_SQL) await queryRunner.query(sql);

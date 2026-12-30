@@ -16857,7 +16857,7 @@ the `org-` prefix (including the bare stems `API`/`WWW`/`Crewflow` on the first 
   - `MfaChallengeStep.spec.tsx`, `LoginHandoffLanding.spec.tsx` and `OAuthCallbackComplete.spec.tsx` pin the `ownSignIn` mark on the verify, enrolment confirm and exchange calls.
   - The e2e "multi-tab race 4" is unchanged.
 
-## 2026-12-27 — BUG-011: an AI turn's token refund goes to the UTC day its reservation was taken on (owner H39 D: D1 (a) the column, D2 no extra CHECK, no backfill, D3 follow-up; P3; branch fix/bug-011-h39; core migration AiMessageBudgetDay1786724540000; SQL as SQL-REVIEW §97 D, PENDING the separate security review)
+## 2026-12-27 — BUG-011: an AI turn's token refund goes to the UTC day its reservation was taken on (owner H39 D: D1 (a) the column, D2 no extra CHECK, no backfill, D3 follow-up; P3; branch fix/bug-011-h39; core migration AiMessageBudgetDay1786724840000; SQL as SQL-REVIEW §97 D, PENDING the separate security review)
 
 ### Before
 A turn reserved tokens on the Node-computed day `utcDay()` before its database transaction, and every later refund or
