@@ -60,8 +60,9 @@ export class AuthCookieMigrationService {
    *   - clears any legacy `crewflow_session` the browser sent;
    *   - promotes the legacy session cookie to `__Host-crewflow_session` (same value, same session row, Max-Age = the
    *     family's absolute deadline) only when: no `__Host-` session cookie was sent, migration is enabled, the legacy name
-   *     appears exactly once, it is well formed, and it resolves to `refreshedSessionId` — the session whose single-use
-   *     refresh token was just rotated. A value for any other session (a planted cookie) is cleared, never promoted.
+   *     appears exactly once, it is well formed, and it resolves to `refreshedSessionId` — the session whose refresh
+   *     token this browser just presented and the server accepted (renewed, A10). A value for any other session (a planted
+   *     cookie) is cleared, never promoted.
    * No new secret is minted and no session identity changes, so this cannot fix a session onto the browser; it only
    * renames a credential this browser already held for this very session. Never throws (a refresh that succeeded is
    * not failed by cookie hygiene).
