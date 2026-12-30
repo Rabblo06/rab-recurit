@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: lint-report-${{ github.ref }}
+  group: lint-report-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
