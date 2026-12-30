@@ -6,7 +6,6 @@ import { DataSource } from 'typeorm';
 
 import { shipAuditRowAfterCommit } from '../audit-events/audit-event-shipping';
 import { AuditService } from '../audit/audit.service';
-import { StepUpReauthService } from '../auth/services/step-up-reauth.service';
 import { EMAIL_QUEUE_NAME } from '../email/email-queue.constants';
 import { EmailQueueService } from '../email/email-queue.service';
 import { EnvironmentService } from '../environment/environment.service';
@@ -137,7 +136,6 @@ export class OutboxOperationsService implements OnModuleDestroy {
     private readonly env: EnvironmentService,
     private readonly redis: ThrottlerRedisClientProvider,
     private readonly emailQueue: EmailQueueService,
-    private readonly stepUp: StepUpReauthService,
     private readonly audit: AuditService,
   ) {}
 
@@ -242,8 +240,8 @@ export class OutboxOperationsService implements OnModuleDestroy {
   }
 
   /**
-   * Admin Panel HTTP path: refuses Admin Inspect, requires a reason and a recent step-up of THIS session (the panel's dialog runs
-   * `POST /auth/step-up` first; the shared StepUpHost answers STEP_UP_REQUIRED otherwise). The `outbox:replay` CLI keeps
+   * Admin Panel HTTP path: refuses Admin Inspect, re-checks the platform admin and requires a reason (no step-up since owner
+   * H87, like Twenty: its only step-up sites are own email, own backup codes, recovery codes and server-admin rights). The `outbox:replay` CLI keeps
    * `replayFailedEmailRaw` (operator-run, `--actor-email` must be an active platform admin; no browser session exists).
    */
   async replayFailedEmailAsAdmin(
@@ -254,10 +252,9 @@ export class OutboxOperationsService implements OnModuleDestroy {
   ): Promise<{ result: 'REPLAYED' }> {
     refuseInspection(actor);
     await this.assertPlatformAdmin(actor);
-    // Admin panel follow-up (T1, owner: required): the HTTP path needs a reason (400 before any step-up prompt). The
+    // Admin panel follow-up (T1, owner: required): the HTTP path needs a reason (400). The
     // `outbox:replay` CLI keeps `replayFailedEmailRaw`, whose reason stays optional until the CLI gains `--reason`.
     const reason = requireReason(options.reason);
-    await this.stepUp.assertRecentStepUp(actor, 'platform.email.replay');
     return this.replayFailedEmail(actor, organisationId, emailId, { ...options, reason });
   }
 
