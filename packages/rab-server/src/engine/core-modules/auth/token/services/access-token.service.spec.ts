@@ -97,14 +97,14 @@ describe('AccessTokenService', () => {
 
   // ---------------------------------------------------------------------------------------------- Phase 10 access-token clamping
   describe('session-deadline clamping', () => {
-    it('issues the full 15-minute TTL when no clamp is given', () => {
+    it('issues the full 30-minute TTL when no clamp is given (Twenty ACCESS_TOKEN_EXPIRES_IN, owner 2026-12-26; was 15)', () => {
       const service = buildService();
       const token = service.sign({ sub: 'u', org: 'o', roles: [], sid: 's' });
       const decoded = jwt.decode(token) as { iat: number; exp: number };
-      expect(decoded.exp - decoded.iat).toBe(15 * 60);
+      expect(decoded.exp - decoded.iat).toBe(30 * 60);
     });
 
-    it('clamps to the remaining family time when that is shorter than 15 minutes', () => {
+    it('clamps to the remaining family time when that is shorter than 30 minutes', () => {
       const service = buildService();
       const threeMinutesMs = 3 * 60 * 1000;
       const token = service.sign({ sub: 'u', org: 'o', roles: [], sid: 's' }, threeMinutesMs);
@@ -112,11 +112,11 @@ describe('AccessTokenService', () => {
       expect(decoded.exp - decoded.iat).toBe(3 * 60);
     });
 
-    it('never issues MORE than the configured 15-minute ceiling even if given a larger clamp', () => {
+    it('never issues MORE than the configured 30-minute ceiling even if given a larger clamp', () => {
       const service = buildService();
       const token = service.sign({ sub: 'u', org: 'o', roles: [], sid: 's' }, 999 * 24 * 60 * 60 * 1000);
       const decoded = jwt.decode(token) as { iat: number; exp: number };
-      expect(decoded.exp - decoded.iat).toBe(15 * 60);
+      expect(decoded.exp - decoded.iat).toBe(30 * 60);
     });
 
     it('a clamp of zero or negative (deadline already passed) issues an already-expired token', () => {

@@ -5,7 +5,6 @@ import { Organisation } from '../identity/entities';
 import { WorkspaceMetadataCacheService } from '../entity-cache/workspace-metadata-cache.service';
 import { AuditAction, AuditService } from '../audit/audit.service';
 import { SecurityVersionService } from '../auth/services/security-version.service';
-import { StepUpReauthService } from '../auth/services/step-up-reauth.service';
 import { RefreshTokenService } from '../auth/token/services/refresh-token.service';
 import { AuthContext } from '../tenant/auth-context.interface';
 import { TenantContextService } from '../tenant/tenant-context.service';
@@ -55,7 +54,6 @@ export class OrganisationSuspensionService {
   constructor(
     private readonly tenantContext: TenantContextService,
     private readonly auditService: AuditService,
-    private readonly stepUpReauth: StepUpReauthService,
     private readonly securityVersion: SecurityVersionService,
     private readonly platformAdmin: PlatformAdminService,
     private readonly refreshToken: RefreshTokenService,
@@ -77,10 +75,9 @@ export class OrganisationSuspensionService {
   /**
    * Idempotent — suspending an already-suspended organisation returns its current status, no second audit entry.
    *
-   * Admin panel follow-up (step-1 report point 4): the inline password (`assertCurrentPassword`) is replaced by the same
-   * step-up pattern as every other sensitive action — a recent step-up grant of THIS session ('organisation.suspend'),
-   * earned by a password step-up, an SSO re-authentication (admins without a password) or a fresh sign-in, with the
-   * actor's code only when enrolled. Order: inspect refused → platform admin (layer 2) → reason (3–500, 400) → step-up.
+   * Owner H87 (2026-12-26): no step-up and no password, like Twenty (whose only step-up sites are own email, own backup
+   * codes, issuing a recovery code and server-admin rights). Order: inspect refused → platform admin (layer 2) → reason
+   * (3–500, 400) → the explicit slug confirmation.
    */
   async suspend(
     actorCtx: Pick<AuthContext, 'userId' | 'organisationId'> & Partial<Pick<AuthContext, 'workspaceId' | 'sessionId' | 'inspectedBy'>>,
@@ -90,7 +87,6 @@ export class OrganisationSuspensionService {
     refuseInspection(actorCtx);
     await this.assertActorIsPlatformAdmin(actorCtx);
     const reason = requireReason(input?.reason);
-    await this.stepUpReauth.assertRecentStepUp(stepUpCtxOf(actorCtx), 'organisation.suspend');
 
     const status = await this.tenantContext.runInTenantContext(
       { organisationId: targetOrganisationId, workspaceId: null, userId: actorCtx.userId, role: '' },
@@ -147,7 +143,7 @@ export class OrganisationSuspensionService {
   /**
    * Idempotent — reactivating an already-active organisation returns its current status, no second audit entry. Does NOT
    * restore any session revoked while suspended (owner's requirement 8) — only lifts the login/API/refresh block.
-   * Admin panel follow-up: a REQUIRED reason (T1) and the same step-up pattern as `suspend` ('organisation.reactivate').
+   * Admin panel follow-up: a REQUIRED reason (T1); no step-up since owner H87, like `suspend`.
    */
   async reactivate(
     actorCtx: Pick<AuthContext, 'userId' | 'organisationId'> & Partial<Pick<AuthContext, 'workspaceId' | 'sessionId' | 'inspectedBy'>>,
@@ -157,7 +153,6 @@ export class OrganisationSuspensionService {
     refuseInspection(actorCtx);
     await this.assertActorIsPlatformAdmin(actorCtx);
     const reason = requireReason(input?.reason);
-    await this.stepUpReauth.assertRecentStepUp(stepUpCtxOf(actorCtx), 'organisation.reactivate');
 
     const status = await this.tenantContext.runInTenantContext(
       { organisationId: targetOrganisationId, workspaceId: null, userId: actorCtx.userId, role: '' },
@@ -209,8 +204,4 @@ export class OrganisationSuspensionService {
       throw new ForbiddenException('Only a platform administrator can manage organisation suspension.');
     }
   }
-}
-
-function stepUpCtxOf(actorCtx: Pick<AuthContext, 'userId' | 'organisationId'> & Partial<Pick<AuthContext, 'workspaceId' | 'sessionId' | 'inspectedBy'>>) {
-  return { organisationId: actorCtx.organisationId, workspaceId: actorCtx.workspaceId ?? null, userId: actorCtx.userId, sessionId: actorCtx.sessionId, inspectedBy: actorCtx.inspectedBy };
 }
