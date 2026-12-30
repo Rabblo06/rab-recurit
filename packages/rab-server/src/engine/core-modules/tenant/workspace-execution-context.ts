@@ -3,7 +3,7 @@ import { DataSource, EntityManager } from 'typeorm';
 
 import { JIT_OFF_SET_CONFIG } from '../../worker-shared/jit-off.constants';
 import { AuthContext } from './auth-context.interface';
-import { businessSearchPath, withBusinessSchema } from './business-tables';
+import { withBusinessSchema } from './business-tables';
 import { SchemaResolverService, WorkspaceRoutingError } from './schema-resolver.service';
 import { bindEntityManagerToSchema } from './schema-bound-entity-manager';
 
@@ -13,7 +13,8 @@ import { bindEntityManagerToSchema } from './schema-bound-entity-manager';
  * Inside ONE transaction, on ONE connection:
  *   1. bind rab.organisation_id, rab.workspace_id, rab.user_id, rab.role (transaction-local);
  *   2. resolve the trusted physical schema from the authoritative registry (SchemaResolverService);
- *   3. set search_path to EXACTLY that schema (transaction-local). Never 'workspace, core', never 'workspace, public'.
+ *   3. bind businessTables(manager) and the entity metadata to EXACTLY that schema. search_path is not set (recruit §8,
+ *      like Twenty): every business table is named with its schema, so the session's own search_path is never used.
  *   4. run the callback with the transactional EntityManager (the only handle business code may use here).
  *
  * Everything is transaction-local, so nothing survives COMMIT, ROLLBACK or an error on a pooled connection.
@@ -41,10 +42,8 @@ export class WorkspaceExecutionContext {
       );
       // Organisation context is bound above, so the registry's FORCE RLS can show the row to this organisation only.
       const schema = await this.schemaResolver.resolve(manager, ctx.workspaceId);
-      // Exactly one schema. No core, no public, no pg_catalog listed here: catalog objects are always searched by Postgres.
-      // C2-0: recorded for businessTables(manager) (validated) BEFORE set_config; '' instead under the test-only trap.
+      // C2-0: recorded for businessTables(manager) (validated). Recruit §8: no search_path statement; names carry the schema.
       return withBusinessSchema(manager, schema, ctx.workspaceId, async () => {
-        await manager.query(`SELECT set_config('search_path', $1, true)`, [businessSearchPath(schema)]);
         // C2-1: entity metadata bound to the same (real) schema; businessTables() is recorded on that manager as well.
         const bound = await bindEntityManagerToSchema(manager, schema);
         return withBusinessSchema(bound, schema, ctx.workspaceId, () => fn(bound, schema));

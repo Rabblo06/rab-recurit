@@ -164,7 +164,7 @@ export class CacheFlushCommand extends CommandRunner {
   private async resolveActor(email: string): Promise<string | null> {
     // Only id/status columns are selected (the function also returns the password hash — never read here).
     const rows: Array<{ id: string; status: string }> = await this.dataSource
-      .query(`SELECT u.id, u.status FROM core.auth_find_users_by_email($1::citext) u`, [email])
+      .query(`SELECT u.id, u.status FROM core.auth_find_users_by_email($1::public.citext) u`, [email])
       .catch(() => []);
     for (const row of rows) {
       if (row.status !== 'active') continue;

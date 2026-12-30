@@ -38,14 +38,19 @@ export class PasswordSessionRevocationService {
 
   /** Revokes the organisation's live password sessions (except exempt ones) and audits it. Returns the revoked count. */
   async revokeForPasswordSignInDisabled(manager: EntityManager, ctx: AuthContext, organisationId: string): Promise<number> {
+    // Read WITHOUT a row lock (TW-1b rev 2). Locking every session row first and then each family's tokens was the reverse
+    // of RefreshTokenService.renew()'s order (token, then session) and could deadlock with a concurrent refresh (40P01).
+    // Each revoke below goes through revokeFamily (token first, then session, compare-and-set on revoked_at IS NULL), so a
+    // session revoked concurrently is simply not counted, and a refresh racing this waits or is refused.
     const sessions = await manager.query<Array<{ id: string; user_id: string; application_target: ApplicationTarget }>>(
       `SELECT id, user_id, application_target FROM core.user_session
         WHERE organisation_id = $1 AND auth_provider = 'password' AND revoked_at IS NULL
-        FOR UPDATE`,
+        ORDER BY id`,
       [organisationId],
     );
     const exemptByUserAndTarget = new Map<string, boolean>();
     let revoked = 0;
+    let exemptCount = 0;
     for (const session of sessions) {
       const cacheKey = `${session.user_id}:${session.application_target}`;
       let exempt = exemptByUserAndTarget.get(cacheKey);
@@ -60,16 +65,18 @@ export class PasswordSessionRevocationService {
         exempt = passwordExemptForMobileWorkforce(roles, admin, session.application_target);
         exemptByUserAndTarget.set(cacheKey, exempt);
       }
-      if (exempt) continue;
-      await this.refreshTokens.revokeFamily(manager, session.id, PASSWORD_SIGN_IN_DISABLED_REVOCATION_REASON);
-      revoked++;
+      if (exempt) {
+        exemptCount++;
+        continue;
+      }
+      if (await this.refreshTokens.revokeFamily(manager, session.id, PASSWORD_SIGN_IN_DISABLED_REVOCATION_REASON)) revoked++;
     }
     await this.auditService.record(manager, ctx, AuditAction.ORGANISATION_PASSWORD_SESSIONS_REVOKED, {
       entityType: 'organisation',
       entityId: organisationId,
-      metadata: { revoked, exempt: sessions.length - revoked, reason: PASSWORD_SIGN_IN_DISABLED_REVOCATION_REASON },
+      metadata: { revoked, exempt: exemptCount, reason: PASSWORD_SIGN_IN_DISABLED_REVOCATION_REASON },
     });
-    this.logger.log(`password sign-in disabled: ${revoked} password session(s) revoked, ${sessions.length - revoked} exempt`);
+    this.logger.log(`password sign-in disabled: ${revoked} password session(s) revoked, ${exemptCount} exempt`);
     return revoked;
   }
 }
