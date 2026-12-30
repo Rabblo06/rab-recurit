@@ -3,6 +3,7 @@ import { Throttle } from '@nestjs/throttler';
 import { Request, Response } from 'express';
 
 import { EnvironmentService } from '../../environment/environment.service';
+import { originMayActOnRequestHost } from '../../workspace-host/origin-host-policy';
 import { OAuthSignInFlowService } from '../services/oauth-sign-in-flow.service';
 import { RateLimitRequired } from '../../throttler/rab-throttler.guard';
 
@@ -11,8 +12,8 @@ const HANDOFF_THROTTLE = { default: { limit: 20, ttl: 60_000 } };
 /**
  * One-time Google/Microsoft login handoff (AUTH_OAUTH_HANDOFF_ENABLED). Public routes: the only credential is the
  * HttpOnly `crewflow_oauth_handoff` cookie set by the provider callback in THIS browser. Unsafe methods require a
- * trusted `Origin` (a missing Origin is refused), so another site cannot complete or cancel a sign-in on the
- * user's behalf. The session is issued only by `complete`, as HttpOnly cookies — never in the response body.
+ * trusted `Origin` (a missing Origin is refused) that may act on this request's address (`originMayActOnRequestHost`), so
+ * another site, or another workspace's page, cannot complete or cancel a sign-in on the user's behalf. The session is issued only by `complete`, as HttpOnly cookies — never in the response body.
  */
 @Controller('rest/v1/auth/oauth')
 export class OAuthHandoffController {
@@ -47,6 +48,9 @@ export class OAuthHandoffController {
   }
 
   private assertTrustedOrigin(req: Request): void {
-    if (!this.env.isTrustedOrigin(req.headers.origin)) throw new ForbiddenException('Untrusted origin.');
+    const origin = req.headers.origin;
+    // BUG-002 / #584 review L-1: a sibling workspace's page is same-site, so the browser sends this address's handoff
+    // cookie with a simple (no-preflight) POST; its origin is trusted for its OWN address only.
+    if (!origin || !this.env.isTrustedOrigin(origin) || !originMayActOnRequestHost(origin, req, this.env)) throw new ForbiddenException('Untrusted origin.');
   }
 }
