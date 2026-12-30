@@ -9,11 +9,13 @@ import { DataSource } from 'typeorm';
 
 import { AppModule } from '@rab/server/app.module';
 import { PasswordHashingService } from '@rab/server/engine/core-modules/auth/services/password-hashing.service';
+import { businessTables } from '@rab/server/engine/core-modules/tenant/business-tables';
 import { TenantContextService } from '@rab/server/engine/core-modules/tenant/tenant-context.service';
 import { AttendanceQrService } from '@rab/server/modules/attendance/services/attendance-qr.service';
 import { Shift } from '@rab/server/modules/scheduling/entities/shift.entity';
 import { beginRlsDiscovery, isLockUnavailable } from '../helpers/legacy-discovery-lock';
 import { createAdminDataSource } from '../integration/helpers/admin-datasource';
+import { businessSchema } from '../integration/helpers/hws-fixtures';
 import { TestIdentity, TestIdentityFactory } from '../integration/helpers/test-identities';
 
 /**
@@ -230,7 +232,7 @@ describeIf('clock-in load test', () => {
     const lat = samples.map((s) => s.ms).sort((a, b) => a - b);
     const byStatus: Record<string, number> = {};
     for (const s of samples) byStatus[s.status] = (byStatus[s.status] ?? 0) + 1;
-    const rows = await tenantContext.runInTenantContext(ctx(), (m) => m.query(`SELECT count(*)::int AS n, count(DISTINCT staff_profile_id)::int AS distinct_staff FROM core.attendance WHERE shift_id = $1`, [shiftId]));
+    const rows = await tenantContext.runInTenantContext(ctx(), (m) => m.query(`SELECT count(*)::int AS n, count(DISTINCT staff_profile_id)::int AS distinct_staff FROM ${businessTables(m).attendance} WHERE shift_id = $1`, [shiftId]));
     const ok = byStatus['201'] ?? 0;
     const summary = {
       label,
@@ -269,18 +271,20 @@ describeIf('clock-in load test', () => {
     let yielded = 0;
     let slowestCycleMs = 0;
     // The worker's two-phase discovery brackets its cross-tenant scan in DISABLE/ENABLE RLS (ACCESS EXCLUSIVE on the
-    // table until commit). The real cadence is one scan per job per 5 minutes; this is ~1000x more aggressive.
+    // table until commit). The real cadence is one scan per job per 5 minutes; this is ~1000x more aggressive. §84 C5: the
+    // tables the clock-ins touch are the workspace's own (the core copies are gone).
+    const ws = `"${businessSchema(im.workspaceId!)}"`;
     const hammer = (async () => {
       while (!stop) {
         const t0 = performance.now();
         try {
           await adminDataSource.transaction(async (m) => {
             await beginRlsDiscovery(m); // the production policy: bounded wait, then yield to API traffic
-            await m.query(`ALTER TABLE core.shift DISABLE ROW LEVEL SECURITY`);
-            await m.query(`ALTER TABLE core.shift_assignment DISABLE ROW LEVEL SECURITY`);
-            await m.query(`SELECT id FROM core.shift WHERE starts_at > now() AND starts_at < now() + interval '4 hours' LIMIT 500`);
-            await m.query(`ALTER TABLE core.shift ENABLE ROW LEVEL SECURITY`);
-            await m.query(`ALTER TABLE core.shift_assignment ENABLE ROW LEVEL SECURITY`);
+            await m.query(`ALTER TABLE ${ws}.shift DISABLE ROW LEVEL SECURITY`);
+            await m.query(`ALTER TABLE ${ws}.shift_assignment DISABLE ROW LEVEL SECURITY`);
+            await m.query(`SELECT id FROM ${ws}.shift WHERE starts_at > now() AND starts_at < now() + interval '4 hours' LIMIT 500`);
+            await m.query(`ALTER TABLE ${ws}.shift ENABLE ROW LEVEL SECURITY`);
+            await m.query(`ALTER TABLE ${ws}.shift_assignment ENABLE ROW LEVEL SECURITY`);
           });
         } catch (error) {
           if (!isLockUnavailable(error)) throw error;
@@ -300,7 +304,8 @@ describeIf('clock-in load test', () => {
     expect(s.serverErrors5xx).toBe(0);
     expect(s.db.deadlocksDelta).toBe(0);
     // RLS must be back ON for every table the hammer touched.
-    const rls = await adminDataSource.query(`SELECT relname, relrowsecurity, relforcerowsecurity FROM pg_class WHERE relnamespace = 'core'::regnamespace AND relname IN ('shift','shift_assignment')`);
+    const rls = await adminDataSource.query(`SELECT relname, relrowsecurity, relforcerowsecurity FROM pg_class WHERE relnamespace = $1::regnamespace AND relname IN ('shift','shift_assignment')`, [ws]);
+    expect(rls).toHaveLength(2);
     expect(rls.every((r: { relrowsecurity: boolean; relforcerowsecurity: boolean }) => r.relrowsecurity && r.relforcerowsecurity)).toBe(true);
   });
 
@@ -317,7 +322,7 @@ describeIf('clock-in load test', () => {
     );
     const byStatus: Record<string, number> = {};
     for (const s of samples) byStatus[s.status] = (byStatus[s.status] ?? 0) + 1;
-    const rows = await tenantContext.runInTenantContext(ctx(), (m) => m.query(`SELECT count(*)::int AS n FROM core.attendance WHERE shift_id = $1 AND staff_profile_id = $2`, [shiftId, one.profileId]));
+    const rows = await tenantContext.runInTenantContext(ctx(), (m) => m.query(`SELECT count(*)::int AS n FROM ${businessTables(m).attendance} WHERE shift_id = $1 AND staff_profile_id = $2`, [shiftId, one.profileId]));
     results['duplicate-single-staff'] = { attempts: 10, statusCodes: byStatus, attendanceRows: rows[0].n, serverErrors5xx: samples.filter((s) => s.status >= 500).length };
     // eslint-disable-next-line no-console
     console.log(JSON.stringify(results['duplicate-single-staff']));

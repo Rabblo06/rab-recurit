@@ -91,7 +91,7 @@ describeIfDb('account deactivation abuse cases (integration)', () => {
       // staff_profile_insert's WITH CHECK requires a manager_profile row for current_uid() whose
       // own workspace_id matches the workspace being written into — this manager has a
       // ManagerWorkspace and a membership row, but no manager_profile, which is what seedStaff()
-      // below actually needs (it writes core.staff_profile directly, under this manager's
+      // below actually needs (it writes the workspace's staff_profile directly, under this manager's
       // identity, exactly as the real StaffService.create() would).
       await manager.query(`INSERT INTO core.manager_profile (organisation_id, user_id, type, workspace_id) VALUES ($1, $2, 'internal', $3)`, [
         organisation.id,
