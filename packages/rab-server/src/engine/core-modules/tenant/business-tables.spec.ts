@@ -329,7 +329,8 @@ describe('the test-only search_path trap', () => {
 
     const exec = new WorkspaceExecutionContext(dataSourceOf(managers), resolverFor(SCHEMA));
     await exec.run(CTX, async () => undefined);
-    expect(managers[2]!.query).toHaveBeenCalledWith(`SELECT set_config('search_path', $1, true)`, ['']);
+    // Recruit §8 (S8-3a): the workspace execution context names tables only and sets no search_path, trap or not.
+    expect((managers[2]!.query as jest.Mock).mock.calls.some(([sql]) => String(sql).includes(`set_config('search_path'`))).toBe(false);
   });
 
   it('refuses (throws) outside NODE_ENV=test or with any value but exactly "true" — never silently ignored', () => {
