@@ -1,5 +1,6 @@
 import { releaseEarlyBootSignalGuard } from './engine/utils/early-boot-signal-guard'; // MUST stay the first import
 import 'dotenv/config';
+import './database/owner-login/one-url-env'; // One-URL plan §2: before anything reads PG_DATABASE_URL
 import './instrument';
 
 import { Logger } from '@nestjs/common';
