@@ -1,6 +1,6 @@
 /**
  * BUG-043 (owner H136, SQL-REVIEW-DB-PRS §134 exactly): the statements, post-condition and its check for
- * LoginHistoryRevokeUnusedWrites1786724750000. Kept outside the migrations folder on purpose: TypeORM loads every export of
+ * LoginHistoryRevokeUnusedWrites1786724880000. Kept outside the migrations folder on purpose: TypeORM loads every export of
  * a migration file as a migration, so a migration file exports only its class (the shape of every *-sql.ts here).
  */
 export const LOGIN_HISTORY_REVOKE_SQL: readonly string[] = Object.freeze([

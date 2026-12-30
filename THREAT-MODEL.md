@@ -16622,7 +16622,7 @@ no reuse detection.
 
   Also `business-tables.spec.ts` (the trap validates) and `runtime-search-path.spec.ts` (a mis-set trap throws in both modes).
 
-## 2026-12-27 — Phase D-1 personal-data retention N1-N4 (RetentionPurgeFunctions1786724570000; owner H15 / H49; SQL-REVIEW §93.1-§93.3 + §102 A1/A2, Q-D3 guard; SQL deviation pending the owner: §120 / H104 A)
+## 2026-12-27 — Phase D-1 personal-data retention N1-N4 (RetentionPurgeFunctions1786724930000; owner H15 / H49; SQL-REVIEW §93.1-§93.3 + §102 A1/A2, Q-D3 guard; SQL deviation pending the owner: §120 / H104 A)
 - **What:** six functions and three new steps of the daily retention job. They remove other people's personal data (notifications, sessions, sign-in history) once it is older than the owner's periods:
   - **N1/N2 `core.purge_expired_notifications`:** read notifications after 90 d, unread after 180 d, both counted from created_at. SECURITY INVOKER, owner crewflow, per organisation with the organisation bound. `push_delivery` rows go by cascade.
   - **N3 `core.worker_cleanup_user_sessions`:** sessions that ended more than 30 d ago (revoked, idle-expired or absolutely expired) and whose refresh family is dead. SECURITY DEFINER, owner rab_secure_owner, system-wide. `login_handoff` rows go by cascade.
@@ -16662,7 +16662,7 @@ no reuse detection.
   with the BUG-046 plan forced (test-only, rolled back: planner switches off, an index on the ORDER BY key, a pg_temp copy of
   the previous body that must delete more than p_batch in one call), every call returns min(p_batch, left) and the survivors stay.
 
-## 2026-12-27 — BUG-043: the schema roles lose the unused UPDATE / DELETE on core.login_history (LoginHistoryRevokeUnusedWrites1786724750000; owner H136, SQL-REVIEW-DB-PRS §134 exactly; branch fix/bug-043-login-history-revoke)
+## 2026-12-27 — BUG-043: the schema roles lose the unused UPDATE / DELETE on core.login_history (LoginHistoryRevokeUnusedWrites1786724880000; owner H136, SQL-REVIEW-DB-PRS §134 exactly; branch fix/bug-043-login-history-revoke)
 
 - **Finding (Low, defence in depth).** `crewflow` held table-level DELETE / INSERT / SELECT / UPDATE on `core.login_history`
   (1786682000000:238, copied 1:1 from the rab_app-era ACL), and 1786687000000's copy loop gave all four to `crewflow_app`.
@@ -16695,7 +16695,7 @@ no reuse detection.
   The migration chain on PostgreSQL 16 / 17 / 18 runs in ci-migration-security (fresh, lifecycle, transition), with the
   post-condition inside it.
 
-## 2026-12-28 — R-8: a secure-owner statement guard refuses the runtime login's UPDATE / DELETE / TRUNCATE on core.login_history and DELETE / TRUNCATE on core.user_session (SecureTableRuntimeWriteGuard1786724800000; SQL-REVIEW-DB-PRS §137, approved by the owner 2026-12-28 09:00 (H141); branch fix/r8-secure-table-write-guard)
+## 2026-12-28 — R-8: a secure-owner statement guard refuses the runtime login's UPDATE / DELETE / TRUNCATE on core.login_history and DELETE / TRUNCATE on core.user_session (SecureTableRuntimeWriteGuard1786724940000; SQL-REVIEW-DB-PRS §137, approved by the owner 2026-12-28 09:00 (H141); branch fix/r8-secure-table-write-guard)
 
 - **Finding (Medium, a single-layer control).** The one runtime login `crewflow_owner` is a member of `rab_secure_owner`,
   the owner of both tables, WITH INHERIT TRUE (owner-login bootstrap). BUG-043 (#588) removed the schema roles' grants

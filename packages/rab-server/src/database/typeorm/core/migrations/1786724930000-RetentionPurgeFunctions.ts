@@ -27,8 +27,8 @@ import { BOOTSTRAP_IDENTITY_SQL, BootstrapIdentityFacts, bootstrapIdentityProble
  * audit_ship_pending; login_handoff by cascade), so the R4 frozen list does not grow. PUBLIC has no EXECUTE on any of them;
  * crewflow_app (the Worker inherits it) does. Post-conditions: the facts in RETENTION_FUNCTIONS and the secure-owner invariants.
  */
-export class RetentionPurgeFunctions1786724570000 implements MigrationInterface {
-  name = 'RetentionPurgeFunctions1786724570000';
+export class RetentionPurgeFunctions1786724930000 implements MigrationInterface {
+  name = 'RetentionPurgeFunctions1786724930000';
 
   public async up(queryRunner: QueryRunner): Promise<void> {
     await pinSearchPath(queryRunner);

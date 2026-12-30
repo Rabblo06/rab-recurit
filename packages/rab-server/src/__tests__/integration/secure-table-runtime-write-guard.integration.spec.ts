@@ -5,7 +5,7 @@ import { Client } from 'pg';
 import { QueryRunner } from 'typeorm';
 
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
-import { SecureTableRuntimeWriteGuard1786724800000 } from '../../database/typeorm/core/migrations/1786724800000-SecureTableRuntimeWriteGuard';
+import { SecureTableRuntimeWriteGuard1786724940000 } from '../../database/typeorm/core/migrations/1786724940000-SecureTableRuntimeWriteGuard';
 import {
   SECURE_TABLE_WRITE_GUARD_CHECK_SQL,
   SECURE_TABLE_WRITE_GUARD_EXPECTED,
@@ -17,7 +17,7 @@ import { resolveIntegrationTestDatabase } from '../../database/typeorm/core/test
 import { SeededWorkspace, seedWorkspace, sqlstateOf } from './helpers/workspace-fixtures';
 
 /**
- * R-8 — SecureTableRuntimeWriteGuard1786724800000 (SQL-REVIEW-DB-PRS §137, owner H141; approved by the owner 2026-12-28 09:00). Disposable database
+ * R-8 — SecureTableRuntimeWriteGuard1786724940000 (SQL-REVIEW-DB-PRS §137, owner H141; approved by the owner 2026-12-28 09:00). Disposable database
  * only: the application login (TEST_DATABASE_URL, crewflow_owner, the one runtime login, connected as itself) and the
  * bootstrap superuser for fixtures (TEST_DATABASE_ADMIN_URL).
  *
@@ -39,7 +39,7 @@ const md5 = (s: string) => createHash('md5').update(s).digest('hex');
 const GUARD_MESSAGE = /^refused: (UPDATE|DELETE|TRUNCATE) on core\.(login_history|user_session) is only for the secure owner \(grant parity\)$/;
 jest.setTimeout(120_000);
 
-describeIfDb('R-8: the runtime login cannot UPDATE / DELETE / TRUNCATE the secure session tables (1786724800000)', () => {
+describeIfDb('R-8: the runtime login cannot UPDATE / DELETE / TRUNCATE the secure session tables (1786724940000)', () => {
   const { adminUrl, appUrl } = RUN ? resolveIntegrationTestDatabase(process.env) : ({} as never);
   let admin: Client; // bootstrap superuser: fixtures only (a superuser is exempt from the guard, as in PAY-1b)
   let runtime: Client; // the one runtime login, as itself
@@ -317,7 +317,7 @@ describeIfDb('R-8: the runtime login cannot UPDATE / DELETE / TRUNCATE the secur
 
   it('the migration: down() removes the function and both triggers, up() restores the reviewed facts, up() twice refuses (rolled back)', async () => {
     const q = { query: async (sql: string, params?: unknown[]) => (await admin.query(sql, params as unknown[])).rows } as unknown as QueryRunner;
-    const migration = new SecureTableRuntimeWriteGuard1786724800000();
+    const migration = new SecureTableRuntimeWriteGuard1786724940000();
     await admin.query('BEGIN');
     try {
       await migration.down(q);

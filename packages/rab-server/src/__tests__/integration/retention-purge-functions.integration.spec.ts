@@ -7,7 +7,7 @@ import { DataSource, EntityManager, QueryRunner } from 'typeorm';
 
 import { AppModule } from '../../app.module';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
-import { RetentionPurgeFunctions1786724570000 } from '../../database/typeorm/core/migrations/1786724570000-RetentionPurgeFunctions';
+import { RetentionPurgeFunctions1786724930000 } from '../../database/typeorm/core/migrations/1786724930000-RetentionPurgeFunctions';
 import {
   COUNT_EXPIRED_NOTIFICATIONS_SQL,
   PURGE_EXPIRED_NOTIFICATIONS_SQL,
@@ -27,7 +27,7 @@ import { createAdminDataSource } from './helpers/admin-datasource';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 
 /**
- * Phase D-1 retention N1-N4 (RetentionPurgeFunctions1786724570000, SQL-REVIEW §93.1-§93.3 + §102 A1/A2; the LEAST change is
+ * Phase D-1 retention N1-N4 (RetentionPurgeFunctions1786724930000, SQL-REVIEW §93.1-§93.3 + §102 A1/A2; the LEAST change is
  * SQL-REVIEW §120 / H104 A, pending the owner) on real PostgreSQL, the runtime login (crewflow_app) under RLS:
  *  - catalog: owner, definer, volatility, search_path, no PUBLIC EXECUTE, crewflow_app EXECUTE; the deployed bodies are the
  *    module's text byte for byte;
@@ -680,7 +680,7 @@ describeIfDb('Phase D-1 retention purge functions N1-N4 (integration, runtime lo
     await q.connect();
     await q.startTransaction();
     try {
-      const migration = new RetentionPurgeFunctions1786724570000();
+      const migration = new RetentionPurgeFunctions1786724930000();
       await migration.down(q);
       expect(await q.query(RETENTION_FUNCTION_FACTS_SQL)).toEqual([]);
       await migration.up(q);

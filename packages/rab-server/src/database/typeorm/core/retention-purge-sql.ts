@@ -1,6 +1,6 @@
 // sql-injection-reviewed-file: SQL definition module (database layer). No interpolation at all: every statement is a fixed literal.
 /**
- * FROZEN with migration RetentionPurgeFunctions1786724570000 (never edited after merge; a change is a new file + migration).
+ * FROZEN with migration RetentionPurgeFunctions1786724930000 (never edited after merge; a change is a new file + migration).
  *
  * Phase D-1 retention (owner H15 periods; H49 "as listed", 2026-12-26: SQL-REVIEW §93.1-§93.3 + §102 A1 + A2, every mode
  * off; not A3): the purge and count functions the daily retention job (rab-worker daily-retention.job.ts) calls for

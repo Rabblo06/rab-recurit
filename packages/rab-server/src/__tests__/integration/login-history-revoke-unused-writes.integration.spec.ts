@@ -12,7 +12,7 @@ import {
 import { SeededWorkspace, seedWorkspace, sqlstateOf } from './helpers/workspace-fixtures';
 
 /**
- * BUG-043 — LoginHistoryRevokeUnusedWrites1786724750000 (owner H136, SQL-REVIEW-DB-PRS §134). Disposable database only
+ * BUG-043 — LoginHistoryRevokeUnusedWrites1786724880000 (owner H136, SQL-REVIEW-DB-PRS §134). Disposable database only
  * (bootstrap superuser as TEST_DATABASE_URL_UNPOOLED).
  *
  * Grant-parity catalogue: the schema roles crewflow_app and crewflow hold exactly INSERT and SELECT on core.login_history
@@ -28,7 +28,7 @@ const SFX = Math.random().toString(36).replace(/[^a-z]/g, '').slice(0, 6) || 'x'
 const describeIfDb = RUN ? describe : describe.skip;
 jest.setTimeout(120_000);
 
-describeIfDb('BUG-043: no schema role can UPDATE or DELETE core.login_history (1786724750000)', () => {
+describeIfDb('BUG-043: no schema role can UPDATE or DELETE core.login_history (1786724880000)', () => {
   const { adminUrl } = RUN ? resolveIntegrationTestDatabase(process.env) : ({} as never);
   let admin: Client;
   let app: Client; // the schema role crewflow_app (fixture superuser + SET ROLE), as in crewflow-app-copied-write-grants

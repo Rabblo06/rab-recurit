@@ -30,8 +30,8 @@ import { BOOTSTRAP_IDENTITY_SQL, BootstrapIdentityFacts, bootstrapIdentityProble
  *
  * Not production-approved (N1, production-migration-approval.ts).
  */
-export class SecureTableRuntimeWriteGuard1786724800000 implements MigrationInterface {
-  name = 'SecureTableRuntimeWriteGuard1786724800000';
+export class SecureTableRuntimeWriteGuard1786724940000 implements MigrationInterface {
+  name = 'SecureTableRuntimeWriteGuard1786724940000';
 
   public async up(queryRunner: QueryRunner): Promise<void> {
     await pinSearchPath(queryRunner);

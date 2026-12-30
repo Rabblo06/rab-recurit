@@ -6,7 +6,7 @@ import { withAdvisoryLock } from '../../core/locking/advisory-lock';
 
 /**
  * Phase D-1 retention N1-N4 (owner H15 periods; H49 2026-12-26: SQL-REVIEW §93.1-§93.3 + §102 A1/A2, Q-D3 guard; not A3):
- * three steps of the daily retention job, each through the reviewed functions of RetentionPurgeFunctions1786724570000
+ * three steps of the daily retention job, each through the reviewed functions of RetentionPurgeFunctions1786724930000
  * (core/retention-purge-sql.ts) and nothing else. This file holds no DELETE statement of its own.
  *
  *   notifications   core.notification (+ core.push_delivery by cascade), per organisation, bound as the tenant context (the
