@@ -61,7 +61,7 @@ export interface LoginAttemptCharge {
  *     2026-12-26): it lets no attacker through, because an attacker's own IP is never a known IP for someone else's
  *     address — see THREAT-MODEL.md.
  *
- * Keys: the email is trimmed and then folded by the database, `lower($1::citext)::text` (owner H75, TW-6), exactly as the
+ * Keys: the email is trimmed and then folded by the database, `lower($1::public.citext)::text` (owner H75, TW-6), exactly as the
  * account lookup's citext column folds it, so two addresses share buckets exactly when they reach the same account (see
  * `LIMITER_EMAIL_KEY_SQL`). DELIBERATE DIFFERENCE FROM TWENTY, which also strips diacritics (#503 review M1): `ädmin@corp.test` is a
  * different account from `admin@corp.test`, and folding them let a reset on an attacker's own look-alike account refill
@@ -106,7 +106,7 @@ export class LoginAttemptLimiterService {
 
   /**
    * Owner decision H75 (a), SQL draft TW-6 (SQL-REVIEW §108): the email part of every limiter key is folded by the
-   * DATABASE, `lower($1::citext)::text`, after the JS trim, so it equals the account lookup's citext fold by construction
+   * DATABASE, `lower($1::public.citext)::text`, after the JS trim, so it equals the account lookup's citext fold by construction
    * (`a::citext = b::citext` ⇔ equal keys). Pre-auth, on the unbound runtime connection: no table, no tenant context,
    * the same cost for every address. Fails closed with the limiter's own 503: it never falls back to the JS fold.
    */
@@ -403,7 +403,7 @@ function knownIdentifier(pair: string, generation: string): string {
  * `lower()` changes nothing more on an already JS-lowered string. Checked on PostgreSQL 16, 17 and 18
  * (tw-be-SQL-DRAFT.md TW-6 results).
  */
-export const LIMITER_EMAIL_KEY_SQL = 'SELECT lower($1::citext)::text AS email_key';
+export const LIMITER_EMAIL_KEY_SQL = 'SELECT lower($1::public.citext)::text AS email_key';
 
 /**
  * The JS step before the database fold: `normalizeEmail` (trim, then `toLowerCase`). NOT Twenty's diacritic folding

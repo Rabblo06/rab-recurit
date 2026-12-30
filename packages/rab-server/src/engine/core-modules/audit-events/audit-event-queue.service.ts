@@ -270,8 +270,8 @@ const withTimeout = <T>(pending: Promise<T>, ms: number): Promise<T> => {
 
 /**
  * The Nest owner of the producer: global through AuditModule, so the API, the Worker and the CLI each build exactly one.
- * CREWFLOW_AUDIT_SINK unset / `none` (development, tests) → disabled: no Redis connection, no Queue, nothing registered,
- * every audit write behaves exactly as before. Otherwise (production: `stdout`, validated by `securityAuditSinkConfig`,
+ * CREWFLOW_AUDIT_SINK unset / `none` outside production (development, tests) → disabled: no Redis connection, no Queue, nothing registered,
+ * every audit write behaves exactly as before. Otherwise (production: `stdout`, also when unset there, owner A12; validated by `securityAuditSinkConfig`,
  * fail closed on an invalid value) it opens one fail-fast producer connection and registers itself as the process's
  * audit-event shipper (audit-event-shipping.ts).
  */
