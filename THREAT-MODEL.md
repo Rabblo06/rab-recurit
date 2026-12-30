@@ -16296,6 +16296,109 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
   - `lane-d-mobile-mfa.integration.spec.ts`: an enforced manager's mobile enrol challenge now needs the token, and a
     build without it gets `CLIENT_UPDATE_REQUIRED` and no session.
 
+## 2026-12-27 — BUG-015 follow-ups (H110): pay-rate, shift-record and worker_event rows → organisation are ON DELETE RESTRICT (owner H110 = the recommendation, 22:40 UTC; branch fix/bug-015-h110; core migrations PayRateOrganisationRestrict1786724760000 (F1), ShiftRecordOrganisationRestrict1786724770000 (F2), WorkerEventOrganisationRestrict1786724780000 (F3); SQL as SQL-REVIEW §123 F.1, verbatim, these lists only)
+
+### Before
+Eleven more `core` tables referenced `core.organisation(id)` with `ON DELETE CASCADE`:
+- F1, the 6-year pay records: `staff_role_rate`, `venue_role_rate`, `shift_resolved_rate`;
+- F2, what the 6-year records depend on: `shift`, `shift_assignment`, `shift_report`, `staff_profile`, `stored_file`,
+  `shift_staff_review`, `report_export`;
+- F3: `worker_event` (no-show flags are attendance records: owner 27 Dec, kept 6 years, never auto-deleted).
+
+An organisation delete only failed by accident (the `audit_log` and `report_export_file` privilege walls). A later grant
+or owner change would have erased them silently. This is BUG-015's R2, which #549 left as a follow-up.
+
+### Actor → action → consequence closed
+Anyone able to delete a `core.organisation` row (a future offboarding job, a maintenance script, an operator as
+superuser) deletes an organisation that has a row in any of these tables. A row `DELETE` is now refused by that table's
+foreign key itself (23503; PostgreSQL 18 reports `restrict_violation` 23001), and every row stays, whatever the grants.
+That holds for the indirect paths too (organisation → `manager_workspace` / `venue` / `job_role` → a rate row): the
+second-level cascade is queued behind the RESTRICT check, which still sees the row. `TRUNCATE` and replica-mode deletes
+are not row deletes and are not covered (R4).
+
+### Mechanism
+- Three new migrations (one per section, owner F-Q4), no existing one edited. Each has the #452 / #549 shape:
+  - per table, in its own short transaction with `SET LOCAL lock_timeout = '10s'`, the same-named constraint is dropped
+    and re-added `ON DELETE RESTRICT NOT VALID` in one ALTER, then `VALIDATE CONSTRAINT` runs separately;
+  - `transaction = false`, listed in `NON_TRANSACTIONAL_MIGRATIONS` (release-floor spec: seventeen);
+  - re-runnable, skips an absent table, post-checks action, validation and shape, refuses without crewflow authority
+    before any DDL;
+  - down() restores `ON DELETE CASCADE` the same way.
+- The module constants are (table, constraint) pairs, because `report_export_organisation_fkey` does not follow the
+  `<table>_organisation_id_fkey` pattern.
+- **`report_export_file` is NOT changed** (§123 F.3, owner: the recommendation). It stays CASCADE, so its grant wall
+  still refuses every organisation delete (42501), rows or not. It holds a 24-hour CSV, not a 6-year record, and its
+  parent `report_export` is RESTRICT now.
+- `staff_document`, `staff_document_requirement` and `staff_time_off` are not included (§123 F.5, owner: not now).
+- No table, column, RLS, FORCE, policy, grant, owner, function or trigger change. The posture goldens hold no core
+  foreign key and are unchanged: a PG16 build of this branch matches the golden.
+
+### Residual risks (flagged, not decided here)
+- **R1:** as before, no organisation can be hard-deleted at all with today's grants (42501 first). After F3, any
+  `worker_event` row also blocks the delete, so a future offboarding procedure must clear the outbox first. That needs an
+  owner decision on retention.
+- **R2 (§123 F.4):** RESTRICT covers an **organisation** hard delete only. The other CASCADE paths into these rows stay
+  unchanged:
+  - `manager_workspace` → `staff_role_rate` / `shift_resolved_rate`;
+  - `job_role` / `venue` → `venue_role_rate`;
+  - `shift` → `shift_assignment` / `shift_report` / `shift_staff_review`;
+  - `staff_profile` → `shift_assignment`;
+  - `user` → `staff_profile`;
+  - `report_export` → `report_export_file`.
+
+  `crewflow_app` has DELETE (RLS-bound) on several of those parents. Whether the app ever hard-deletes them is a separate
+  question, not answered or changed here.
+- **R3:** each swap takes ACCESS EXCLUSIVE on `core.organisation` and on the child table for milliseconds. `worker_event`
+  is the Worker's hot table, so run F3 in a quiet window. A swap that cannot get its lock in 10 s fails the migration,
+  which can then be re-run.
+- **R4 (security review L1):** a foreign-key action guards a row `DELETE` only.
+  - `TRUNCATE core.organisation CASCADE` ignores `ON DELETE` actions, and a delete under
+    `session_replication_role = replica` switches the RI triggers off. Either erases or orphans the rows of all 11 tables.
+  - Checked on a PG16 build of this branch. Only the cluster superuser (the provider admin) can do either.
+    - `crewflow` and `crewflow_app` hold no TRUNCATE on `core.organisation`.
+    - The owner login `crewflow_owner` **does** hold it, inherited through its `rab_secure_owner` membership. A plain
+      TRUNCATE is still refused (the table is referenced by foreign keys, 0A000), and `TRUNCATE … CASCADE` is refused at
+      `core.audit_log` (42501: no one holds TRUNCATE there).
+    - `crewflow_owner` cannot set `session_replication_role` (42501).
+    - The test pins all three refusals for the runtime login.
+  - So the audit_log TRUNCATE wall, not a missing privilege, is what stops the owner login. A future TRUNCATE grant on
+    `core.audit_log` (or on every table the cascade reaches) would reopen this path for `crewflow_owner`.
+  - The superuser path is covered only by operational controls: no superuser sessions against production, and backups
+    kept for the 6-year retention.
+  - The repo's own superuser test teardowns use `TRUNCATE core.organisation CASCADE` on disposable clusters only.
+- **Workspace copies:** not touched (they have no organisation foreign key at all).
+
+### Tests
+`rab-server/src/__tests__/integration/bug-015-h110-organisation-restrict.integration.spec.ts`:
+- the 11 deployed keys are the validated RESTRICT keys (3 + 7 + 1) with the same names, column and key;
+- report_export_file is still the validated CASCADE key, and its wall still refuses an empty organisation delete (42501,
+  and the message names `report_export_file`);
+- per table, with the walls lifted inside a rolled-back transaction, the delete fails on that table's own constraint and
+  the row stays;
+- under down()'s CASCADE the same delete erases a row of every table (the regression);
+- with the deployed privileges unchanged, the delete is still refused and every row remains;
+- an organisation with no such rows still deletes (control);
+- the indirect paths, with real parents (as #549):
+  - organisation → `manager_workspace` → `staff_role_rate` / `shift_resolved_rate`;
+  - organisation → `venue` / `job_role` → `venue_role_rate`.
+
+  The delete is still refused by the rate table's own RESTRICT key, and the rate row and its parents stay. As a control,
+  deleting the parent alone does remove the rate row. Checked by mutation: with F1 reverted to CASCADE, all three fail.
+- the runtime login (`crewflow_owner` in CI) is refused `TRUNCATE core.organisation` (0A000 or 42501),
+  `TRUNCATE … CASCADE` (42501) and `SET session_replication_role` (42501) (R4);
+- the runtime login with no tenant context reads zero rows of all 11 (RLS unchanged);
+- per migration:
+  - up() on the deployed state sends no ALTER;
+  - down()/up() send exactly the §123 F.1 statements, in order;
+  - an interrupted run resumes with VALIDATE only;
+  - an absent table is skipped;
+  - it refuses without authority, through a fake runner and on the real catalogue: as the request role `crewflow_app`,
+    `pg_has_role` is false, and up() and down() throw after the one authority read, before any DDL;
+- the runtime login, connected as itself, has that authority only if it is `crewflow_owner` (the owner-login migration
+  identity, owner decision 2026-11-04).
+
+`release-floor.spec.ts` counts seventeen non-transactional migrations.
+
 ## 2026-12-27 — Phase B M3: a Venue Manager's default lists are 90 days back plus all future work (owner H40 A, SQL-REVIEW-DB-PRS.md §98 A exactly as written; branch mb/m3-vm-90-day-window; runtime predicate only, no DDL)
 
 - **What changes:** `GET /shifts`, `GET /offers` and `GET /shifts/sent` called by a Venue Manager (`scope.kind === 'venue'`) with no date filter of their own now return only work whose shift starts (for `/offers`: the seat's own start, `COALESCE(lower(sa.period), s.starts_at)`, the same basis as `shiftDateFrom`) at or after `now() - make_interval(days => 90)`, database time. The 90 is a code constant (`modules/scheduling/constants/venue-manager-list-window.ts`), not an environment setting and not a request parameter. `/shifts/sent`'s predicate sits in the `rows` CTE, so the page, `view_total` and every tab count see the same window. Managers (owner or delegated scope) are unchanged.
