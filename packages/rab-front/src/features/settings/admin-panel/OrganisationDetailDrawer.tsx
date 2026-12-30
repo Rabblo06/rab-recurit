@@ -185,7 +185,8 @@ export default function OrganisationDetailDrawer({
               <div className="detail-info-row"><span className="detail-info-label">Created</span><span className="detail-info-value">{new Date(org.createdAt).toLocaleDateString()}</span></div>
             </div>
 
-            <OrganisationSettingsSection organisationId={org.id} />
+            {/* Keyed by organisation: no state, mutation or pending "Try again" survives a switch to another one. */}
+            <OrganisationSettingsSection key={org.id} organisationId={org.id} />
 
             <CeoInviteSection manager={org.ceo} actions={ceoActions} />
 
