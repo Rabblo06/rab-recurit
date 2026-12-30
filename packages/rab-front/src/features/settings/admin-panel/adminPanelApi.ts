@@ -359,6 +359,9 @@ export function patchCachedAdminUser(
   });
 }
 
+/** The dialog collected the proof itself: never the shared "Confirm it's you" prompt on top of it (R.4). */
+const OWN_CODE_ONLY = { _stepUpRetried: true } as unknown as Parameters<typeof api.post>[2];
+
 export const adminApi = {
   general: async () => (await api.get<AdminGeneral>('/admin/general')).data,
   overview: async () => (await api.get<AdminOverview>('/admin/overview')).data,
@@ -407,13 +410,15 @@ export const adminApi = {
   sendTestEmail: async () => (await api.post<{ sent: boolean; to: string; driver: string }>('/admin/config/email/test', {})).data,
   setMaintenance: async (enabled: boolean, reason: string) => (await api.patch<AdminConfig>('/admin/config/maintenance-mode', { enabled, reason })).data,
   /**
-   * B3 (admin panel follow-up): `{ reason }` only. The server requires a recent step-up of this session ('platform.admin.
-   * grant' / 'platform.admin.revoke') — the dialog's password/code go to `POST /auth/step-up` first (`stepUpIfGiven`), an
-   * SSO-only admin re-authenticates through the shared StepUpHost. Never yourself, never the last admin (409).
+   * Owner rule R.4 (tw-be #529, H100 (a), like Twenty's `updateServerAdminAccess`): `{ reason, code }`, where `code` is the
+   * acting admin's own current authenticator code, checked in the same request. A session window from `POST /auth/step-up`
+   * no longer counts, so the request opts out of the shared "Confirm it's you" prompt (`_stepUpRetried`): the dialog
+   * collects the code itself. Never yourself, never the last admin (409).
    */
-  grantPlatformAdmin: async (userId: string, reason: string) =>
-    (await api.post<{ granted: boolean; revokedSessions: number }>(`/admin/platform-admins/${encodeURIComponent(userId)}`, { reason })).data,
-  revokePlatformAdmin: async (userId: string, reason: string) => (await api.delete<{ revoked: boolean }>(`/admin/platform-admins/${encodeURIComponent(userId)}`, { data: { reason } })).data,
+  grantPlatformAdmin: async (userId: string, reason: string, code: string) =>
+    (await api.post<{ granted: boolean; revokedSessions: number }>(`/admin/platform-admins/${encodeURIComponent(userId)}`, { reason, code }, OWN_CODE_ONLY)).data,
+  revokePlatformAdmin: async (userId: string, reason: string, code: string) =>
+    (await api.delete<{ revoked: boolean }>(`/admin/platform-admins/${encodeURIComponent(userId)}`, { ...OWN_CODE_ONLY, data: { reason, code } } as Parameters<typeof api.delete>[1])).data,
   /** Step-up pattern too ('organisation.suspend' / 'organisation.reactivate'): no inline password; reason required. */
   suspendOrganisation: async (id: string, body: { reason: string; confirmSlug: string }) =>
     (await api.post<OrganisationSuspensionStatus>(`/admin/organisations/${encodeURIComponent(id)}/suspend`, body)).data,

@@ -455,6 +455,60 @@ describeIfDb('account invite cleanup job (integration)', () => {
     expect(orphans.findings).toEqual([]);
   });
 
+  it('§158 (#587 review L-2): all four scope binds (S1/S2 restore and S3/S4 restore) pin search_path to pg_catalog, pg_temp, even on a client whose own path is not pinned', async () => {
+    await expiredStaffInvite();
+    // The read statement is #587 (a)'s RUNTIME_SEARCH_PATH_READ_SQL, byte for byte (no new SQL text).
+    const READ = `SELECT pg_catalog.current_setting('search_path') AS search_path`;
+    const [{ search_path: before }] = await adminDataSource.manager.query<Array<{ search_path: string }>>(READ);
+    expect(before).not.toMatch(/^pg_catalog,\s*pg_temp$/); // this fixture client opens with search_path=core: unpinned
+    const seen: Array<{ bind: string; searchPath: string }> = [];
+    const observed = {
+      transaction: <T>(work: (manager: EntityManager) => Promise<T>) =>
+        adminDataSource.transaction((manager) =>
+          work(
+            new Proxy(manager, {
+              get(target, prop) {
+                const value = Reflect.get(target, prop, target) as unknown;
+                if (prop !== 'query') return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value;
+                return async (sql: string, params?: unknown[]) => {
+                  const result = await target.query(sql, params);
+                  if (sql.startsWith(`SELECT set_config('rab.organisation_id',`) && sql.includes(`set_config('rab.workspace_id',`)) {
+                    const [{ search_path }] = await target.query<Array<{ search_path: string }>>(READ);
+                    seen.push({ bind: sql, searchPath: search_path });
+                  }
+                  return result;
+                };
+              },
+            }),
+          ),
+        ),
+    };
+    const result = await runAccountInviteCleanupCycle(observed as unknown as DataSource, AUTO_DELETE_ON);
+    // The invitee is deleted, so both functions ran: findBlockingDependency (S1 per scope, S2 in its finally) and, after the
+    // delete, clearLevel22WorkspaceReferences (S3 per workspace, S4 at the end).
+    expect(result.deleted).toBeGreaterThanOrEqual(1);
+    // Review L-1 (#586): EVERY rab.* scope bind is one of the §158 After texts byte for byte (a bind that lost its pin, or
+    // changed its spacing, fails here), and the path read right after EACH of them, restores included, is the pin.
+    const S1_S2 = `SELECT set_config('rab.organisation_id',$1,true), set_config('rab.workspace_id',$2,true), set_config('search_path', 'pg_catalog,pg_temp', true)`;
+    const S3_S4 = `SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true), set_config('search_path', 'pg_catalog,pg_temp', true)`;
+    // The one other rab.* bind on this transaction: in a level-22 workspace, withLevel22Visibility (job.ts) sets the worker
+    // marker and then restores it through the trusted maintenance binder (tenant-context.service.ts bindMaintenanceSessionGucs).
+    // It is not a §158 statement. §154 left it out of (b), and its text, byte for byte, is the approved §85 binder with neither
+    // optional item (§122: it "never carried search_path"). It sets no path, so it must only ever run after a §158 bind (the
+    // first bind is S1) with the pin still in force when it runs: the path read after it is checked below like the others.
+    const MAINTENANCE_BIND = `SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true), set_config('rab.user_id', $3, true), set_config('rab.role', $4, true), set_config('rab.actor_type', $5, true), set_config('rab.team_shift_id', '', true), set_config('rab.team_staff_id', '', true), set_config('rab.admin_scope', '', true), set_config('rab.upgrade_scope', '', true), set_config('jit', 'off', true), current_user::text AS cu, session_user::text AS su`;
+    expect(seen[0]?.bind).toBe(S1_S2);
+    for (const s of seen) {
+      expect([S1_S2, S3_S4, MAINTENANCE_BIND]).toContain(s.bind);
+      expect([s.bind, s.searchPath]).toEqual([s.bind, expect.stringMatching(/^pg_catalog,\s*pg_temp$/)]);
+    }
+    expect(seen.filter((s) => s.bind === S1_S2).length).toBeGreaterThanOrEqual(2); // S1 (each scope) + S2 (restore)
+    expect(seen.filter((s) => s.bind === S3_S4).length).toBeGreaterThanOrEqual(2); // S3 (each workspace) + S4 (restore)
+    // Transaction-local: the client's own path is back once the cleanup transaction ends.
+    const [{ search_path: after }] = await adminDataSource.manager.query<Array<{ search_path: string }>>(READ);
+    expect(after).toBe(before);
+  });
+
   it('Part D 0a (F1-T): the owner-id binding touches only the invitee\'s own references; another user\'s profile, notes and SET NULL columns stay', async () => {
     const fx = await expiredStaffInvite();
     const q = `"${businessSchema(fx.workspaceId)}"`;
