@@ -345,6 +345,9 @@ describe('UserDetailPanel — Phase C1 invitation polling (bounded backoff)', ()
 });
 
 describe('UserDetailPanel — organisation Managers list follows the effective manager.manage (decision 101, F5)', () => {
+  // The read-only "Email" contact field (owner H103) carries the same text as the Email tab, so the tab is the
+  // "Email" text outside a field label.
+  const emailTabs = () => screen.queryAllByText('Email').filter((el) => !el.closest('.detail-info-label'));
   const withCapabilities = (manage: boolean) => {
     mockApi.get.mockImplementation((url: string) => {
       if (url === '/job-roles') return Promise.resolve({ data: [] });
@@ -361,7 +364,7 @@ describe('UserDetailPanel — organisation Managers list follows the effective m
     await waitForLoaded('Bob Manager');
     await waitFor(() => expect(mockApi.get).toHaveBeenCalledWith('/auth/capabilities'));
     await waitFor(() => expect(screen.queryByText('Timeline')).toBeNull());
-    expect(screen.queryByText('Email')).toBeNull();
+    expect(emailTabs()).toHaveLength(0);
     expect(screen.queryByText('Notes')).toBeNull();
     expect(screen.queryByText('Assigned staff')).toBeNull();
   });
@@ -372,6 +375,36 @@ describe('UserDetailPanel — organisation Managers list follows the effective m
     openManagerDetail();
     await waitForLoaded('Bob Manager');
     expect(await screen.findByText('Timeline')).toBeInTheDocument();
-    expect(screen.getByText('Email')).toBeInTheDocument();
+    expect(emailTabs()).toHaveLength(1);
+  });
+});
+
+describe("no one changes another user's email (owner H103, 27 Dec 04:15, like Twenty)", () => {
+  it.each([
+    ['an active account', {}],
+    ['an invited account', { accountStatus: 'invited', invitationStatus: 'pending' }],
+  ])('%s: the email is shown read-only, with no edit control, and no email request is ever sent', async (_name, over) => {
+    mockApi.get.mockImplementation((url: string) =>
+      Promise.resolve({ data: url === '/staff/staff-1' ? staffRecord(over) : [] }),
+    );
+    mount(); openStaffDetail(); await waitForLoaded('Jordan QA');
+    expect(screen.getByText(staffRecord().email as string)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Edit Email value' })).toBeNull();
+    expect(screen.queryByRole('textbox', { name: 'Email' })).toBeNull();
+    for (const call of mockApi.patch.mock.calls) expect(String(call[0])).not.toMatch(/\/(pending-)?email$/);
+    expect(mockApi.get.mock.calls.map(([url]) => url)).not.toContain('/auth/mfa');
+  });
+
+  it('an invited account explains how to fix a mistyped email; an active one does not', async () => {
+    const hint = 'To fix a mistyped email, delete this invitation and send a new one.';
+    mockApi.get.mockImplementation((url: string) =>
+      Promise.resolve({ data: url === '/staff/staff-1' ? staffRecord({ accountStatus: 'invited', invitationStatus: 'pending' }) : [] }),
+    );
+    const view = mount(); openStaffDetail(); await waitForLoaded('Jordan QA');
+    expect(screen.getByText(hint)).toBeInTheDocument();
+    view.unmount();
+    mockApi.get.mockImplementation((url: string) => Promise.resolve({ data: url === '/staff/staff-1' ? staffRecord() : [] }));
+    mount(); openStaffDetail(); await waitForLoaded('Jordan QA');
+    expect(screen.queryByText(hint)).toBeNull();
   });
 });
