@@ -29,7 +29,7 @@
   },
   "emailChangeVerification": {
     "subject": "Confirm your new Crewflow sign-in email",
-    "text": "Your Crewflow administrator asked to make this address the sign-in email for your account.\n\nConfirm it within 1 hours. Until you do, the account keeps its current email.\n\nIf you did not expect this, ignore this email. Nothing will change.\n\nConfirm this email: https://app.example.test/confirm?t=9"
+    "text": "Your Crewflow administrator asked to make this address the sign-in email for your account.\n\nConfirm it within 1 hour. Until you do, the account keeps its current email.\n\nIf you did not expect this, ignore this email. Nothing will change.\n\nConfirm this email: https://app.example.test/confirm?t=9"
   },
   "initialManagerInvitation": {
     "subject": "You've been invited to manage your organisation on Crewflow",
