@@ -2,6 +2,7 @@ import { NavLink } from 'react-router-dom';
 import type { Icon as TablerIcon } from '@tabler/icons-react';
 import NavigationIndicator, { NavigationIndicatorScope } from '../../../shared/components/NavigationIndicator';
 import { useLeadershipCapabilities } from '../members/leadershipCapabilities';
+import { usePreloadIntent } from '../../../shared/lib/query/preload-intent';
 import {
   IconUserCircle, IconAdjustmentsHorizontal, IconKey,
   IconBuilding, IconUsersGroup, IconShieldLock, IconMail, IconCalendar, IconLogout, IconSparkles,
@@ -27,8 +28,9 @@ const workspaceNav = [
 function SettingsLink({ to, label, Icon, end }: { to: string; label: string; Icon: TablerIcon; end?: boolean }) {
   // Framer's MotionConfig does not stop shared-layout moves (and paints one frame at the old row), so reduced motion
   // renders a plain, non-shared highlight instead.
+  const preload = usePreloadIntent();
   return (
-    <NavLink to={to} title={label} aria-label={label} end={end} className={({ isActive }) => (isActive ? 'nav-item active' : 'nav-item')}>
+    <NavLink to={to} title={label} aria-label={label} end={end} onMouseEnter={() => preload(to)} onFocus={() => preload(to)} className={({ isActive }) => (isActive ? 'nav-item active' : 'nav-item')}>
       {({ isActive }) => <>
         <NavigationIndicator active={isActive} priority={to.length} />
         <Icon size={16} stroke={1.8} />
