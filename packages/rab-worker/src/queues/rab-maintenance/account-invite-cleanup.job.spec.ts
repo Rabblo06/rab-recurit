@@ -5,6 +5,12 @@ import { workspaceSchemaName } from '@rab/server/engine/core-modules/tenant/sche
 import { InviteAutoDeleteConfigError, resolveInviteAutoDeleteEnabled, runAccountInviteCleanupCycle } from './account-invite-cleanup.job';
 import { MaintenanceScanProcessor } from './maintenance.processors';
 
+/** SQL-REVIEW §158 (owner yes, 30 Dec 09:45): the four scope binds, byte for byte. S1/S2 findBlockingDependency, S3/S4 clearLevel22WorkspaceReferences. */
+const SECTION_158_STATEMENTS = [
+  `SELECT set_config('rab.organisation_id',$1,true), set_config('rab.workspace_id',$2,true), set_config('search_path', 'pg_catalog,pg_temp', true)`,
+  `SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true), set_config('search_path', 'pg_catalog,pg_temp', true)`,
+];
+
 /**
  * Phase D F-1 (owner condition D8; docs/plans/PHASE-D-SQL-GATE.md §1786721340000): as the runtime login the cycle sees no `core."user"` /
  * `core.account_invite` rows (RLS, no tenant context), so it has been a silent no-op. Migration 1786721340000 (NOT
@@ -108,12 +114,16 @@ describe('account invite cleanup — F-1 definer path (WORKER_INVITE_AUTO_DELETE
     // The definer reported the global blocks: the Worker no longer reads core.platform_admin / manager_workspace / refresh_token.
     expect(h.statements.some((s) => /core\.platform_admin|core\.refresh_token|FROM core\.manager_workspace/.test(s.sql))).toBe(false);
     // Workspace history checks ran bound to the candidate's own organisation and workspace (only ORG's workspace).
-    // Recruit §8 (S8-3b): the scope binds carry the two rab.* GUCs only; no statement sets search_path.
+    // Recruit §8 (S8-3b) + §158: the scope binds carry the two rab.* GUCs as parameters plus the FIXED transaction-local
+    // pin; the only statements that touch search_path are the four §158 texts, byte for byte (never a bound path).
     const binds = h.statements
       .filter((s) => s.sql.startsWith(`SELECT set_config('rab.organisation_id',$1,true), set_config('rab.workspace_id',$2,true)`))
       .map((s) => s.params);
+    expect(binds.length).toBeGreaterThan(0);
     expect(binds.every((params) => params.length === 2)).toBe(true);
-    expect(h.statements.some((s) => s.sql.includes(`set_config('search_path'`))).toBe(false);
+    const searchPathStatements = h.statements.filter((s) => s.sql.includes(`search_path`)).map((s) => s.sql);
+    expect(searchPathStatements.length).toBeGreaterThan(0);
+    for (const sql of searchPathStatements) expect(SECTION_158_STATEMENTS).toContain(sql);
     expect(binds.map((params) => params.slice(0, 2))).toContainEqual([ORG, WS]);
     expect(binds.map((params) => params.slice(0, 2))).not.toContainEqual([OTHER_ORG, OTHER_WS]);
     // Deletes only through the definer, never for a blocked candidate.

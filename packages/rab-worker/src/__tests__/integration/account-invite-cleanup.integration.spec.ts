@@ -455,6 +455,45 @@ describeIfDb('account invite cleanup job (integration)', () => {
     expect(orphans.findings).toEqual([]);
   });
 
+  it('§158 (#587 review L-2): every scope bind in the cleanup transaction pins search_path to pg_catalog, pg_temp, even on a client whose own path is not pinned', async () => {
+    await expiredStaffInvite();
+    // The read statement is #587 (a)'s RUNTIME_SEARCH_PATH_READ_SQL, byte for byte (no new SQL text).
+    const READ = `SELECT pg_catalog.current_setting('search_path') AS search_path`;
+    const [{ search_path: before }] = await adminDataSource.manager.query<Array<{ search_path: string }>>(READ);
+    expect(before).not.toMatch(/^pg_catalog,\s*pg_temp$/); // this fixture client opens with search_path=core: unpinned
+    const seen: Array<{ bind: string; searchPath: string }> = [];
+    const observed = {
+      transaction: <T>(work: (manager: EntityManager) => Promise<T>) =>
+        adminDataSource.transaction((manager) =>
+          work(
+            new Proxy(manager, {
+              get(target, prop) {
+                const value = Reflect.get(target, prop, target) as unknown;
+                if (prop !== 'query') return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value;
+                return async (sql: string, params?: unknown[]) => {
+                  const result = await target.query(sql, params);
+                  if (sql.startsWith(`SELECT set_config('rab.organisation_id',`) && sql.includes(`set_config('rab.workspace_id',`)) {
+                    const [{ search_path }] = await target.query<Array<{ search_path: string }>>(READ);
+                    seen.push({ bind: sql, searchPath: search_path });
+                  }
+                  return result;
+                };
+              },
+            }),
+          ),
+        ),
+    };
+    await runAccountInviteCleanupCycle(observed as unknown as DataSource, AUTO_DELETE_ON);
+    expect(seen.length).toBeGreaterThan(0);
+    for (const s of seen) {
+      expect(s.bind.endsWith(`, set_config('search_path', 'pg_catalog,pg_temp', true)`)).toBe(true);
+      expect(s.searchPath).toMatch(/^pg_catalog,\s*pg_temp$/);
+    }
+    // Transaction-local: the client's own path is back once the cleanup transaction ends.
+    const [{ search_path: after }] = await adminDataSource.manager.query<Array<{ search_path: string }>>(READ);
+    expect(after).toBe(before);
+  });
+
   it('Part D 0a (F1-T): the owner-id binding touches only the invitee\'s own references; another user\'s profile, notes and SET NULL columns stay', async () => {
     const fx = await expiredStaffInvite();
     const q = `"${businessSchema(fx.workspaceId)}"`;
