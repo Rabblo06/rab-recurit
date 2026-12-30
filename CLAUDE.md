@@ -264,8 +264,9 @@ structural changes.
     injected SQL: the owner can re-grant itself (BC-07, owner-accepted).
     Security-relevant events are therefore also emitted to the external
     append-only audit sink (`engine/core-modules/audit-sink`).
-  - Production refuses to start without that sink (`CREWFLOW_AUDIT_SINK`)
-    and fails closed when a write to it fails.
+  - In production an unset sink (`CREWFLOW_AUDIT_SINK`) falls back to the
+    stdout sink with a boot warning, `none` and `file` are refused, and the
+    process fails closed when a write to the sink fails.
 - **Rate resolution is snapshotted at confirmation** (`assignment → staff role
   rate → venue role rate → org default`), never recalculated later. A rate
   change must not reprice historical work.
