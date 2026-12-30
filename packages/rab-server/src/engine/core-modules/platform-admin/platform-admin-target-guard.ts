@@ -3,9 +3,9 @@ import { EntityManager } from 'typeorm';
 
 /**
  * Defence in depth for the platform administrator account (security review of #264, F2). A tenant-side actor must never be
- * able to act on an account that holds the platform-admin claim: re-point its pending email, resend or cancel its
- * invitation, or delete it. Re-pointing the email of a pending platform admin would hand the activation link — and with it
- * platform-wide authority — to an address the tenant chooses.
+ * able to act on an account that holds the platform-admin claim: resend or cancel its invitation, or delete it. (It first
+ * also covered re-pointing a pending email, which would have handed the activation link, and with it platform-wide
+ * authority, to an address the tenant chose. Since H103 nobody can change another person's email at all.)
  *
  * Refused with 404 (CLAUDE.md: a 403 would confirm the account exists and is special) unless the ACTOR is itself an active
  * platform admin. Both answers come from the SECURITY DEFINER `core.is_active_platform_admin(uuid)` (platform_admin's own

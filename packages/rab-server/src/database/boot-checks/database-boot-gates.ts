@@ -100,6 +100,12 @@ export interface RunBootGatesOptions {
   endpoint?: 'primary' | 'elevated';
   retry?: RetryOptions;
   log?: (line: string) => void;
+  /**
+   * One-URL plan §2.7 (db:doctor): runs on the gate's own session after every gate passed, before it is released (so a
+   * caller's read-only checks need no second connection). An error it throws fails the run; a "database unreachable"
+   * error retries the WHOLE run (every gate again), like any other step of the run.
+   */
+  afterGates?: (query: (sql: string, params?: unknown[]) => Promise<Array<Record<string, unknown>>>) => Promise<void>;
 }
 
 let gateDataSourceSeq = 0;
@@ -198,6 +204,7 @@ export async function runDatabaseBootGates(processName: BootProcess, options: Ru
           if (error instanceof SemanticPostureError) throw new DatabaseBootGateError('semantic-posture', error.message);
           throw error;
         }
+        if (options.afterGates) await options.afterGates(query);
         return { ...gateReport, warnings: [...gateReport.warnings, ...semantic.warnings], expectedMigrations, semanticBaseline: semantic.posture };
       } finally {
         await session.release().catch(() => undefined);
