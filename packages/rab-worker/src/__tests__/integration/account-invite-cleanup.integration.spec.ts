@@ -491,8 +491,15 @@ describeIfDb('account invite cleanup job (integration)', () => {
     // changed its spacing, fails here), and the path read right after EACH of them, restores included, is the pin.
     const S1_S2 = `SELECT set_config('rab.organisation_id',$1,true), set_config('rab.workspace_id',$2,true), set_config('search_path', 'pg_catalog,pg_temp', true)`;
     const S3_S4 = `SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true), set_config('search_path', 'pg_catalog,pg_temp', true)`;
+    // The one other rab.* bind on this transaction: in a level-22 workspace, withLevel22Visibility (job.ts) sets the worker
+    // marker and then restores it through the trusted maintenance binder (tenant-context.service.ts bindMaintenanceSessionGucs).
+    // It is not a §158 statement. §154 left it out of (b), and its text, byte for byte, is the approved §85 binder with neither
+    // optional item (§122: it "never carried search_path"). It sets no path, so it must only ever run after a §158 bind (the
+    // first bind is S1) with the pin still in force when it runs: the path read after it is checked below like the others.
+    const MAINTENANCE_BIND = `SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true), set_config('rab.user_id', $3, true), set_config('rab.role', $4, true), set_config('rab.actor_type', $5, true), set_config('rab.team_shift_id', '', true), set_config('rab.team_staff_id', '', true), set_config('rab.admin_scope', '', true), set_config('rab.upgrade_scope', '', true), set_config('jit', 'off', true), current_user::text AS cu, session_user::text AS su`;
+    expect(seen[0]?.bind).toBe(S1_S2);
     for (const s of seen) {
-      expect([S1_S2, S3_S4]).toContain(s.bind);
+      expect([S1_S2, S3_S4, MAINTENANCE_BIND]).toContain(s.bind);
       expect([s.bind, s.searchPath]).toEqual([s.bind, expect.stringMatching(/^pg_catalog,\s*pg_temp$/)]);
     }
     expect(seen.filter((s) => s.bind === S1_S2).length).toBeGreaterThanOrEqual(2); // S1 (each scope) + S2 (restore)
