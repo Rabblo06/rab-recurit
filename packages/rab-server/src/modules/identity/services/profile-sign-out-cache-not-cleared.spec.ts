@@ -52,7 +52,7 @@ function harness(opts: { cacheOn: boolean; delete: Delete }) {
   };
   const auditService = { record: jest.fn(async () => undefined) };
   const env = { get: (k: string) => (k === 'USER_SESSION_CACHE_ENABLED' ? opts.cacheOn : undefined) };
-  const service = new ProfileService(tenantContext as never, refreshTokenService as never, auditService as never, {} as never, {} as never, {} as never, env as never);
+  const service = new ProfileService(tenantContext as never, refreshTokenService as never, auditService as never, {} as never, {} as never, {} as never, env as never, {} as never);
   return { service, order, revoke, auditService, release: () => hung?.() };
 }
 
