@@ -31,7 +31,7 @@ export function workspaceSchemaName(workspaceId: unknown): string {
 }
 
 /**
- * The per-workspace cutover lock: HwsCutover's enter() and the backfill's cutover-copy route (review A-1) both take it, with
+ * The per-workspace cutover lock: HwsCutover's enter() takes it (the backfill's cutover-copy route that shared it went in C4), with
  * `$1 = workspaceSchemaName(workspaceId)`, so they serialise on one transaction-scoped advisory lock per workspace.
  */
 export const HWS_CUTOVER_WORKSPACE_LOCK_SQL = 'SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext($1))';
