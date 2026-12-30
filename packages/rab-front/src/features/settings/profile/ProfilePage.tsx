@@ -10,6 +10,7 @@ import { applyConfirmedProfile } from './profile-cache';
 import { clearProfileDraft, getProfileDraft, setProfileDraft } from './profile-draft';
 import AvatarUpload from './AvatarUpload';
 import DevicesList from './DevicesList';
+import EmailChangeSection from './EmailChangeSection';
 import { FormSkeleton } from '../../../shared/components/LoadingState';
 
 export default function ProfilePage() {
@@ -141,7 +142,7 @@ export default function ProfilePage() {
 
             </form>
           </section>
-          <section className="settings-section"><h3>Email address</h3><p>The email associated with your account.</p><div className="field"><input aria-label="Email address" id="profile-email" value={profile?.email ?? ''} disabled /></div></section>
+          <EmailChangeSection profile={profile} />
         </div>
         <div>
           <SecurityPage embedded /><section className="settings-section password-access-card"><h3>Set password</h3><p>Receive an email with a secure link to set your account password.</p><button type="button" className="btn btn-outline" onClick={() => { if (profile) setPassword.submit(profile.email); }} disabled={!profile || setPassword.busy} aria-busy={setPassword.busy || undefined}>{setPassword.busy ? 'Sending…' : 'Set password'}</button></section>

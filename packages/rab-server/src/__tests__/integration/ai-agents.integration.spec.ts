@@ -21,7 +21,7 @@ import { integrationTestDatabaseReady } from '../../database/typeorm/core/integr
  * AI Phase 6a — agent DEFINITIONS AND STORAGE on the real AppModule, PostgreSQL (crewflow_app, FORCE RLS) and Redis
  * (docs/ai/PHASE6_TWENTY_PLAN.md §3–§4, T6-P4 / T6-R1 / T6-T1 subsets that exist in 6a). EX-3 is NOT approved: nothing
  * runs, no trigger can be enabled. Five layers: AiAgentsSwitchGuard + PermissionGuard(ai.agents.manage) → the services
- * (AiAgentAuthority: Inspect, switches, flag re-read, CEO, org switches; step-up + reason; content rules; limits; audit)
+ * (AiAgentAuthority: Inspect, switches, flag re-read, CEO, org switches; reason (no step-up since owner H87); content rules; limits; audit)
  * → organisation + workspace scoped queries → RLS (organisation + workspace + eligible reader) → CEO writer, `kind =
  * 'custom'`, `updated_by`, column grants, CHECK `ai_agent_trigger_ex3_gate`, the agent-role FKs and the unchanged
  * member-role backstop.
@@ -286,7 +286,7 @@ describeIfDb('AI agents — Phase 6a storage, execution off (integration)', () =
     expect(await agentRows(org.orgId)).toEqual([]);
   });
 
-  // ── Mass assignment, step-up, reason ─────────────────────────────────────────────────────────────────────────────────
+  // ── Mass assignment, reason (owner H87: no step-up) ─────────────────────────────────────────────────────────────────────────────────
   it('mass assignment (organisationId, workspaceId, runAsUserId, enabled, status, configVersion, kind, isActive, …) ⇒ 400, never applied', async () => {
     const org = await agentsOrg('ai-agent-mass');
     const id = await create(org.token, 'mass-target');
@@ -317,31 +317,40 @@ describeIfDb('AI agents — Phase 6a storage, execution off (integration)', () =
     expect(await triggerRows(org.orgId)).toEqual([expect.objectContaining({ id: t, enabled: false, run_as_user_id: null, schedule: { every: 'week', at: '09:00', dow: 4 } })]);
   });
 
-  it('every write needs this session’s step-up (403 STEP_UP_REQUIRED, nothing written, refusal audited) and a 3..500 reason', async () => {
-    const org = await agentsOrg('ai-agent-stepup');
-    const id = await create(org.token, 'stepup-target');
-    const t = await addTrigger(org.token, id, scheduleTrigger());
+  it('owner H87: a stale session (no step-up grant) writes agents and triggers, never asked to step up; ABUSE: without ai.agents.manage a stale session still gets the uniform 404; a 3..500 reason is still required', async () => {
+    // Owner H87 (2026-12-26): no step-up here, like Twenty (`metadata-modules/ai/ai-agent/agent.resolver.ts`, access
+    // policy only).
+    const org = await agentsOrg('ai-agent-h87');
     const stale = await staleToken(org.ceo);
+    const created = await post(stale, '', agentBody('h87-target'));
+    expect(created.status).toBe(201);
+    const id = created.body.id as string;
+    const trigger = await post(stale, `/${id}/triggers`, scheduleTrigger());
+    expect(trigger.status).toBe(201);
+    const t = (trigger.body.triggers as Array<{ id: string }>).at(-1)!.id;
     for (const res of [
-      await post(stale, '', agentBody('stale-create')),
-      await patch(stale, `/${id}`, { label: 'stale', reason: 'stale probe' }),
-      await del(stale, `/${id}`, { reason: 'stale probe' }),
-      await put(stale, `/${id}/role`, { flags: ['schedule.view'], reason: 'stale probe' }),
-      await post(stale, `/${id}/triggers`, scheduleTrigger()),
-      await patch(stale, `/${id}/triggers/${t}`, { schedule: { every: 'day', at: '01:00' }, reason: 'stale probe' }),
-      await del(stale, `/${id}/triggers/${t}`, { reason: 'stale probe' }),
-      await post(stale, `/${id}/triggers/${t}/disable`, { reason: 'stale probe' }),
+      await patch(stale, `/${id}`, { label: 'No step-up', reason: 'stale session edit' }),
+      await put(stale, `/${id}/role`, { flags: ['schedule.view'], reason: 'stale session role' }),
+      await patch(stale, `/${id}/triggers/${t}`, { schedule: { every: 'day', at: '01:00' }, reason: 'stale session trigger' }),
     ]) {
-      expect({ status: res.status, code: res.body.code }).toEqual({ status: 403, code: 'STEP_UP_REQUIRED' });
+      expect({ status: res.status, code: res.body.code }).toEqual({ status: 200, code: undefined });
     }
-    // Reads need no step-up; enable is refused 409 without asking for one (nothing can happen).
-    expect((await get(stale, `/${id}`)).status).toBe(200);
-    expect((await post(stale, `/${id}/triggers/${t}/enable`, { reason: 'stale probe' })).status).toBe(409);
-    const [{ n }] = await kit.owner.query(`SELECT count(*)::int AS n FROM core.audit_log WHERE actor_user_id = $1 AND action = 'auth.step_up_failed' AND metadata->>'action' = 'organisation.ai.agent.update'`, [org.ceo.userId]);
-    expect(n).toBe(8);
-    expect((await agentRows(org.orgId)).map((r: { label: string }) => r.label)).toEqual(['Agent stepup-target']);
-    expect((await kit.http().post('/rest/v1/auth/step-up').set(bearer(stale)).set('Origin', ORIGIN).send({ currentPassword: org.ceo.password })).status).toBe(200);
-    expect((await patch(stale, `/${id}`, { label: 'After step-up', reason: 'stepped up' })).status).toBe(200);
+    expect((await del(stale, `/${id}/triggers/${t}`, { reason: 'stale session trigger delete' })).status).toBe(200);
+    expect((await agentRows(org.orgId)).map((r: { label: string }) => r.label)).toEqual(['No step-up']);
+    const [{ n }] = await kit.owner.query(`SELECT count(*)::int AS n FROM core.audit_log WHERE actor_user_id = $1 AND action = 'auth.step_up_failed'`, [org.ceo.userId]);
+    expect(n).toBe(0);
+
+    const im = await manager(kit, org.orgId, { initial: true });
+    const staleIm = await staleToken(im.id);
+    for (const res of [
+      await post(staleIm, '', agentBody('im-agent')),
+      await patch(staleIm, `/${id}`, { label: 'not mine', reason: 'not mine' }),
+      await del(staleIm, `/${id}`, { reason: 'not mine' }),
+      await post(staleIm, `/${id}/triggers`, scheduleTrigger()),
+    ]) {
+      expect({ status: res.status, code: res.body.code }).toEqual({ status: 404, code: 'AI_NOT_AVAILABLE' });
+    }
+    expect((await agentRows(org.orgId)).map((r: { label: string; deleted_at: unknown }) => [r.label, r.deleted_at])).toEqual([['No step-up', null]]);
     for (const reason of [undefined, 'x', 'r'.repeat(501)]) {
       expect((await patch(org.token, `/${id}`, { label: 'No reason', ...(reason === undefined ? {} : { reason }) })).status).toBe(400);
       expect((await del(org.token, `/${id}`, reason === undefined ? {} : { reason })).status).toBe(400);
