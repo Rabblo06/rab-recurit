@@ -21,7 +21,7 @@ import { StorageReconcileCommand } from '@rab/server/command/storage-reconcile.c
 import { ShiftStatementJobData } from '@rab/server/modules/payroll/constants/shift-statement';
 import type { TimerTriggerKind, TimerTriggerOutcome } from '@rab/server/engine/worker-shared/timer-trigger.contract';
 import type { TimerTriggerArmProducer } from '../../queues/rab-timer-triggers/timer-trigger-arming';
-import type { SecurityAuditSink } from '@rab/server/engine/core-modules/audit-sink/security-audit-sink';
+import type { SecurityAuditSink } from '@rab/server/engine/worker-shared/audit-ship';
 
 /**
  * Everything the job adapters pass to the existing `run*Cycle` functions — the same objects main.ts always passed
