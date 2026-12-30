@@ -1,6 +1,7 @@
 import { ManagerType } from '@rab/shared';
 import { EntityManager } from 'typeorm';
 
+import { invalidateUserSessionCacheAfterCommit } from '../../../../engine/core-modules/auth/services/user-session-cache-invalidation';
 import { ManagerProfile } from '../../../manager/entities/manager-profile.entity';
 import { ROLE_DEFS } from '../../../manager/services/manager.service';
 import { OrganisationMember, Role, RolePermission, UserRole } from '../../entities';
@@ -21,6 +22,10 @@ import { loadSystemRoleDefaultPermissions } from '../../services/system-role-per
  * Runs on the caller's transaction, under ordinary FORCE RLS, with the organisation and user already bound
  * (`TenantContextService.bindCoreIdentityGucs`). Idempotent: a no-op (returns false) once the user has any `ManagerProfile`.
  * Fails closed: an incomplete permission catalogue throws, which rolls the caller's whole transaction back.
+ * Session cache (§7 write-path census): it only ADDS a role, its permissions and memberships, never removes one, so a cached
+ * sign-in snapshot can only be missing the new access, never keep a removed right. It still deletes the user's cached
+ * entries after the commit, so the `bootstrap-admin` self-heal of an admin who is already signed in takes effect at once
+ * instead of after the cache TTL. A brand-new user (first-run, a new invited admin) has no entries; the call is then a no-op.
  */
 export async function ensureOperationalIdentity(manager: EntityManager, organisationId: string, userId: string): Promise<boolean> {
   const existingProfile = await manager.findOne(ManagerProfile, { where: { userId } });
@@ -41,5 +46,6 @@ export async function ensureOperationalIdentity(manager: EntityManager, organisa
   await manager.insert(UserRole, { userId, roleId: role.id, organisationId });
   await manager.insert(OrganisationMember, { organisationId, userId });
   await manager.insert(ManagerProfile, { organisationId, userId, type: ManagerType.CEO });
+  invalidateUserSessionCacheAfterCommit(manager, { kind: 'user', userId }, 'operational_identity_granted');
   return true;
 }
