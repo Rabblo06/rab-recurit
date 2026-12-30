@@ -14034,6 +14034,66 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   `w5-timeline-field-permissions`.
 ## 2026-12-09 — Decision 102: per-person request roles fail closed at submission, and a cross-day replacement rate is refused when unsure (branch feat/d102-request-role-fail-closed; no SQL)
 
+## 2026-12-12 — Part C5 (§84): the 23 old core copies of the workspace tables are deleted (branch feat/c5-drop-core-copies; owner-approved 2026-12-12 "delete, don't archive", refusal rule (b); final SQL and the three security-check changes owner-approved 2026-12-15; new migration DropCoreWorkspaceCopies1786724835000, SQL §84a plus rule (b)'s three read-only checks; no merged migration edited)
+- **Problem:** after C4 nothing served workspace business data from `core`, but the 23 `core` copies of the workspace
+  tables, `core.hws_backfill_checkpoint` and nine cutover functions that read or fenced them were still in every database.
+  A dormant copy of payroll, attendance and staff data is a second place for a bug, a stale grant or a misdirected
+  `search_path` to read or write tenant rows, and every code path that still visited it (hard user delete, invite
+  cleanup, test helpers, cost scripts) kept that second path alive.
+- **Change (migration):** `DropCoreWorkspaceCopies1786724835000` (SQL in `drop-core-workspace-copies-sql.ts`) locks all 23,
+  turns FORCE off so the owner's count sees every row, and **refuses, dropping nothing, while any of the 23 holds a row a
+  verified 0.7.0 cutover did not cover** (owner's rule (b)): any row without the 0.7.0 activation, a row of a workspace
+  whose cutover state is not `verified` (`user_note`: of an organisation with any workspace not verified), and any row of
+  `attendance_break` / `attendance_sync_receipt` (created after the cutover). Message: "this database still holds
+  pre-HWS data; upgrading from 0.6.0 or 0.7.0 is not supported: start from a fresh install" (owner's exact text, H171,
+  2026-12-29; fresh install only, H140). An empty database, and one whose every workspace was
+  cut over and verified, drops (the copied rows go with the tables). It also refuses while
+  `core.worker_dispatch_pointer` holds a statement pointer whose source is `core` (counted as `rab_secure_owner`). Then
+  it drops the 23 `RESTRICT` (an unexpected dependant fails the migration instead of cascading), the seven `crewflow`
+  and two secure-owner cutover functions, and the checkpoint table, and self-checks the end state and the secure-owner
+  invariants. `down()` refuses: there is nothing to restore.
+- **Change (code):** the 0.7.0 `HwsCutover` step keeps its name (a fresh install replays it) and only checks that the
+  copies no longer exist (`to_regclass`; it reads none of them); `CORE_COPIES_PRESENT` refuses, fail closed, before any
+  activation write. Its backup marker, copy-table list, FK graph and note mapping are deleted, and so are the compose
+  backup bind (`CREWFLOW_HWS_CUTOVER_BACKUP_DIR` / `_MARKER`) and its verifier rules. The hard user delete
+  (`user-deletion.service.ts`) and the Worker's invite cleanup (`account-invite-cleanup.job.ts`) no longer visit `core`
+  for workspace tables: each workspace's rows are checked only in its own READY schema, and a schema that is not READY
+  still makes the delete unverifiable (soft delete instead). Global search (`search.service.ts`) and the dashboard counters
+  (`dashboard.service.ts`) run in a context bound to `core` for a caller with no workspace (Decision 101); they now skip
+  the workspace tables there (search: no staff, shift, offer or venue results; dashboard: those counters 0), which is
+  exactly what the RLS on the dropped copies returned, instead of failing with 42P01 (500). Owner decision 2026-12-12: the
+  empty result and zero counters stay, and each logs a warning with the user id and the route only (no name, no email). `PAYROLL_GUARD_PREDEPLOY_COUNT_SQL` and
+  `audit-null-workspace-staff.sql` (core-only operator queries) are deleted.
+- **Threats considered:** (1) data loss by dropping copies that still hold the only copy of a workspace's rows: the
+  migration counts after NO FORCE as the owner and refuses on a single row that no verified workspace cutover covers
+  (the cutover compared every copied row in both directions before it marked a workspace verified, and fenced the copies
+  read-only after it); the drop is RESTRICT. (2) A pending statement
+  job pointing at a dropped core row: refused (R4) until the pointer is gone. (3) An image with these changes started on a
+  database that never ran the 0.7.0 cutover: the migration refuses with the exact message, exit 66, the database is
+  unchanged. (4) The 0.7.0 cutover replayed after C5: it reads nothing and refuses while any copy exists. (5) Weakened
+  checks: the boot gate's FORCE spot list and the RLS gate now name tables that still exist (core spot tables and the
+  workspace grants compared with the reviewed template); no RLS policy is relaxed. (6) Hard delete missing history now
+  that `core` is skipped: `core` holds no workspace table, so there is nothing there to miss; the per-workspace READY
+  checks are unchanged.
+- **Residual / open:** `businessTables()` still falls back to `core` for a context with no workspace, which now names a
+  missing table (42P01: fails closed, never a disclosure). The workspace routes already refuse such a caller earlier
+  (`runInWorkspaceContext`, Decision 101's HTTP sweep sees no 5xx); search and the dashboard are handled above; any other
+  caller that reaches a workspace table without a workspace gets a 500, and a follow-up should refuse it earlier. The
+  published 0.7.0 image and its compose files are unchanged: a database that still needs the cutover takes 0.7.0 first
+  (release notes and runbook §4.7 updated). The nightly container suite `run-upgrade-with-data-tests.cjs` was already
+  failing on main (pre-HWS expectations) and is not fixed here.
+- **Tests:** NEW `c5-core-copies-dropped.integration.spec.ts` (§5.4: the 23 copies, the checkpoint table and the nine
+  functions are gone; the runtime login gets 42P01 reading or writing any of the 23 names and holds no privilege on them;
+  no function body or policy still names a dropped table); `upgrade-ledger` LU-17 (a seeded pre-HWS database: `deploy:prepare` and
+  `upgrade --force` both refuse with the exact message, nothing dropped, facts unchanged), LU-19 (rule (b): rows still in the
+  copies after a finished, verified cutover are dropped with them; one workspace not verified refuses), LU-18 (a core statement pointer
+  refuses, removing it lets C5 apply), FR-1 (fresh install applies C5); LU-2a/LU-16 follow the reduced cutover;
+  `hws-cutover.spec.ts`, `hws-c3-cutover`, the boot-gate and RLS-gate specs; `ceo-no-workspace-abuse-cases` (search and
+  dashboard for a CEO with no workspace: no 5xx, nothing leaked; the two warnings carry the user id and route only, and a
+  caller with a workspace logs none) and `sf6-search-scope`; about 85 integration and worker specs moved
+  from the core copies to the workspace schemas (no assertion loosened); core-only cases with no workspace equivalent are
+  deleted (`staff-write-guard`, `manager-venue-workspace-binding`, `attendance-levels-down` helper).
+
 - **Owner decision 102 (2026-12-09, "accept whichever option fails closed"):** 1 = b, 2 = c.
 - **102.1, submission (b):** `SchedulingService.submitRequest` now prices every per-person role (core.shift_staff_role) at
   submission with the same rule as approval and confirmation (`resolveRequestRolePayRate`: the venue rate in force on
@@ -16435,6 +16495,21 @@ no reuse detection.
 - **The cache is never an access control.** The server authorises every request (guard → service → org-scoped query → RLS) and stays the source of truth.
 - **SQL:** none. **Server:** no change.
 - **Tests:** `cache-policy.spec.tsx` (also: unclassified keys fail closed; key-factory keys swept; widened sensitive-segment sweep), `normalized-cache.spec.tsx`, `focus-marking.spec.tsx`, `features/venues/CreateVenueDrawer.spec.tsx` (edit updates every cached list without a refetch), `RoleEditor.spec.tsx` (a cached definition with a since-removed permission is never shown, editable or saved), `PayrollRunsView.spec.tsx` (a cached payroll.approve never shows Finalise), `AiAgentsU6.spec.tsx` (the agent role saves from the fresh flags), `ShiftApprovalDrawer.spec.tsx` (a cached pay rate never shows beside Approve).
+
+## 2026-12-27 — Phase D-1 retention indexes (SQL-REVIEW §93.0, owner H49 "as listed", 26 Dec; branch retention/d1-indexes; migration RetentionIndexes1786724850000; indexes only, no purge)
+
+- **What:** two read paths for the future notification (N1/N2) and login-history (N4) purges: `notification_org_created_idx ON core.notification (organisation_id, created_at)` and `login_history_created_at_idx ON core.login_history (created_at)`. Nothing is deleted, and nothing is purged by this change. The purges are a separate PR, and every mode ships off.
+- **Threats considered:**
+  - *A write outage during the build:* CONCURRENTLY only, and up() refuses inside a transaction (a plain build would block every notification insert and every sign-in's login_history row). `lock_timeout` is 60 s for the build. A forced-transaction revert uses the plain DROP, bounded by `SET LOCAL lock_timeout = '5s'`.
+  - *A half-built index recorded as done:* an INVALID approved index is dropped and rebuilt. The migration's post-check requires valid AND ready.
+  - *A look-alike index blessed by name:* a same-named index is recognised by its catalog definition (table, columns, btree, not unique, not partial, no expression) and refused before any drop or build if it differs (owner decision A1, 2026-12-19).
+  - *Ownership drift:* the index owner must equal the table owner (crewflow for notification, rab_secure_owner for login_history). Authority is checked per table owner.
+- **Not changed:** no policy, function, trigger, grant, RLS/FORCE flag or row. Nothing goes to PUBLIC. The NOT-FORCE status of login_history is unchanged.
+- **SQL:** the two CREATE INDEX CONCURRENTLY statements as §93.0 has them. Their down() DROPs. One read-only catalog probe (`retention-indexes-sql.ts` `RETENTION_INDEX_PROBE_SQL`, sent to the lead verbatim).
+- **Tests:**
+  - unit (`retention-indexes-migration.spec.ts`): refuses inside a transaction; CONCURRENTLY only; per-owner authority before any DDL; re-run is a no-op; INVALID retry; six look-alike definitions refused, valid or INVALID; owner mismatch refused; both down() forms;
+  - integration (`retention-indexes.integration.spec.ts`, PG 16/17/18 in CI): approved definition, valid, owners; re-run sends no DDL; both purge predicates can reach their index.
+  - `release-floor.spec.ts`: the non-transactional list (now sixteen, with BUG-015's 1786724520000).
 
 ## 2026-12-26 — Web: turning off your own two-factor signs you out on all devices; never while the organisation requires it (owner rules 26 Dec 21:00, R.1; branch tw-fe/h67-turn-off-web; client only, no SQL)
 
@@ -19674,3 +19749,49 @@ runbooks, so nothing tells an operator to set a value that does nothing.
   `staging/verify-image-compose.test.cjs` 184/185 locally (the one failure, "R1: /dev (other than the /dev/null
   default) is refused", also fails on PR 7's head locally and is unrelated to these files).
 
+## 2026-12-27 — BUG-011: an AI turn's token refund goes to the UTC day its reservation was taken on (owner H39 D: D1 (a) the column, D2 no extra CHECK, no backfill, D3 follow-up; P3; branch fix/bug-011-h39; core migration AiMessageBudgetDay1786724840000; SQL as SQL-REVIEW §97 D, PENDING the separate security review)
+
+### Before
+A turn reserved tokens on the Node-computed day `utcDay()` before its database transaction, and every later refund or
+reconciliation worked the day out again from the row's `created_at` (or, in finalise with the row gone and nothing known,
+from "now"). Around 00:00 UTC, or whenever the two days differ, the refund went to the wrong Redis budget key: dropped by
+`AI_BUDGET_ADJUST_SCRIPT` on a missing key (the organisation's day stays charged for tokens it never used) or lowering
+the next day's use (the organisation gets more than its daily budget). Token budget only: no money, payroll, attendance or
+tenant-isolation effect.
+
+### Actor → action → consequence closed
+A member of an AI-enabled organisation → submits a question just before UTC midnight that is cancelled, deleted, deferred
+past the wait cap, swept as stale, fails to defer, or completes after midnight → the reservation is now given back to, or
+reconciled on, exactly the day it was taken on; no other day's counter moves.
+
+### Mechanism
+- New migration, no existing one edited: `ALTER TABLE core.ai_message ADD COLUMN IF NOT EXISTS budget_day date` (nullable,
+  no default, catalogue-only, `lock_timeout` 10 s) and its §97 comment. No GRANT (the table-level INSERT covers it), no
+  policy, RLS, FORCE, trigger or posture-golden change; no CHECK (D2); no backfill (D4).
+- Written once by the two queued-turn INSERTs (`ai-conversation.service.ts` submit, `ai-continuation.service.ts`) with the
+  same day string passed to `reserveBudget`. Never updated: crewflow_app has no UPDATE on the column (its column-list
+  grant does not include it) and the owner-login grant-parity UPDATE guard's allow-list does not gain it (42501).
+- Every refund path reads `to_char(COALESCE(budget_day, (created_at AT TIME ZONE 'UTC')::date), 'YYYY-MM-DD')`: conversation
+  delete, cancel queued, cancel successor, wait cap, stale-queued sweep, defer failure, finalise (row present, or the day
+  the Worker holds when the row is gone). A row from before BUG-011 (NULL) keeps exactly today's behaviour.
+- Finalise with the row gone and no known day now adjusts nothing instead of guessing "now" (fail closed: the budget key
+  expires with its day).
+- `usageDate`, `recordTurn` and the cost ledger stay on `created_at` (D3, follow-up).
+
+### Residual risks (flagged, not decided here)
+- **R1 (D3):** daily usage rows and the cost ledger can still land on the created_at day, one day off from the token
+  reservation around midnight. Follow-up per the owner.
+- **R2:** a Worker-held finalise with no known day (row deleted and the Worker restarted) leaves the reservation on its
+  day's key until that key expires; at most one turn's reservation, never another organisation's.
+
+### Tests
+`ai-message-budget-day.integration.spec.ts`: the column's type, nullability, no default and comment; crewflow_app can
+read and insert it but not update it, RLS and FORCE on; the runtime login in its own tenant context gets 42501 updating it
+and the day is unchanged; the runtime login with no tenant context reads zero rows; the migration SQL is §97 D and
+up()/down() are idempotent (rolled back); a new turn stores the day passed to `reserveBudget`; with `budget_day` and the
+reservation moved to another day, each refund path (delete, cancel queued, NULL day from before BUG-011, cancel successor,
+wait cap, defer failure, stale sweep, completed run) adjusts only that day and the original day's counter is unchanged;
+finalise of a gone row uses the held day, and with nothing known adjusts nothing; another organisation's cancel is 404
+and moves nothing. `ai-turn-queue.integration.spec.ts`: the midnight test now asserts the refund goes to `budget_day`
+and the previous day's counter stays 0. `ai-approvals-wiring.integration.spec.ts`: a continuation stores the day its
+reservation was taken on.
