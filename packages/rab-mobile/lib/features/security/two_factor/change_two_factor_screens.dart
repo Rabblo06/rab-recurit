@@ -6,10 +6,27 @@ import '../widgets/security_kit.dart';
 import 'enrolment_screens.dart';
 import 'two_factor_api.dart';
 
+/// What turning 2FA off ended in, popped to the caller once the server agreed.
+enum TurnOffOutcome {
+  /// 204 (an older server): off, and this session stays. The caller re-reads
+  /// the status.
+  off,
+
+  /// 200 `{signedOut: true}` (owner rules R.1): every session of the account
+  /// ended, this one included. The caller signs out at once.
+  signedOut,
+}
+
 /// Design state `disable` (M12): turn 2FA off. Proof per the API: the current
 /// password (when the account has one) AND a current code — a TOTP or, via
 /// "Use a recovery code instead", one recovery code. Success only on the
-/// server's 204; the caller re-reads the status.
+/// server's answer, popped as a [TurnOffOutcome].
+///
+/// Owner rules R.1 (26 Dec 21:00): turning off your own two-factor signs you
+/// out on all devices, so the screen says so before the person confirms
+/// (Twenty's warning copy: `DeleteTwoFactorAuthenticationMethod.tsx:76-77`).
+/// While the organisation requires two-factor the card offers no way here, and
+/// the server refuses anyway. The outcome follows the server's answer.
 class TurnOffTwoFactorScreen extends StatelessWidget {
   const TurnOffTwoFactorScreen({
     super.key,
@@ -27,12 +44,20 @@ class TurnOffTwoFactorScreen extends StatelessWidget {
     body: hasPassword
         ? 'Your password will be the only step needed to sign in.'
         : 'Google or Microsoft will be the only step needed to sign in.',
-    warning: 'Your authenticator and recovery codes will stop working.',
+    warning:
+        'Your authenticator and recovery codes will stop working. You’ll be signed out on all devices.',
     actionLabel: 'Turn off 2FA',
     actionKind: SecurityButtonKind.danger,
     submit: (password, code) async {
-      await api.disable(currentPassword: password, code: code);
-      if (context.mounted) Navigator.of(context).pop(true);
+      final signedOut = await api.disable(
+        currentPassword: password,
+        code: code,
+      );
+      if (context.mounted) {
+        Navigator.of(
+          context,
+        ).pop(signedOut ? TurnOffOutcome.signedOut : TurnOffOutcome.off);
+      }
     },
   );
 }
