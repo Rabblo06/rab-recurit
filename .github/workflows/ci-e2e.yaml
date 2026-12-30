@@ -2,12 +2,15 @@ name: ci-e2e
 
 on:
   pull_request:
+    # CI capacity (owner 2026-12-27 22:40): ready_for_review and labeled (the ci-full label) start the full run of a PR
+    # that was a light draft. Any other label also re-runs this workflow (in full when the PR is ready): never a skipped gate.
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
   push:
     branches: [main]
 
 concurrency:
-  group: ci-e2e-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-e2e-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -56,7 +59,7 @@ jobs:
 
   web-mocked:
     needs: changed
-    if: needs.changed.outputs.front == 'true' || needs.changed.outputs.server == 'true' || needs.changed.outputs.e2e == 'true'
+    if: needs.changed.outputs.full == 'true' && (needs.changed.outputs.front == 'true' || needs.changed.outputs.server == 'true' || needs.changed.outputs.e2e == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -81,7 +84,7 @@ jobs:
 
   web-isolated:
     needs: changed
-    if: needs.changed.outputs.front == 'true' || needs.changed.outputs.server == 'true' || needs.changed.outputs.e2e == 'true'
+    if: needs.changed.outputs.full == 'true' && (needs.changed.outputs.front == 'true' || needs.changed.outputs.server == 'true' || needs.changed.outputs.e2e == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -105,7 +108,7 @@ jobs:
 
   web-ai-visual:
     needs: changed
-    if: needs.changed.outputs.front == 'true' || needs.changed.outputs.server == 'true' || needs.changed.outputs.e2e == 'true'
+    if: needs.changed.outputs.full == 'true' && (needs.changed.outputs.front == 'true' || needs.changed.outputs.server == 'true' || needs.changed.outputs.e2e == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     # The AI visual baselines (web/ai/__screenshots__/*/linux) were captured in this exact image: same fonts, same Chromium
@@ -131,11 +134,12 @@ jobs:
 
   web-live:
     needs: changed
-    if: needs.changed.outputs.front == 'true' || needs.changed.outputs.server == 'true' || needs.changed.outputs.e2e == 'true'
+    if: needs.changed.outputs.full == 'true' && (needs.changed.outputs.front == 'true' || needs.changed.outputs.server == 'true' || needs.changed.outputs.e2e == 'true')
     # The job itself lives in e2e-web-live.yaml (also called by the nightly ci-e2e-cross-browser.yaml).
     # Owner decision 2026-12-24 (plan §6g; SECURITY TRADE-OFF in THREAT-MODEL.md and CLAUDE.md "Required checks"):
-    # a PR runs it in Chromium only, unless it carries the `e2e-all-browsers` label (read when the PR is opened,
-    # reopened or pushed; adding the label also starts ci-e2e-cross-browser.yaml at once). A push to main runs all three.
+    # a PR runs it in Chromium only, unless it carries the `e2e-all-browsers` label (read on every run of this workflow:
+    # opened, synchronize, reopened, ready_for_review and labeled; so adding the label to a ready PR restarts this workflow
+    # with all three browsers, and also starts ci-e2e-cross-browser.yaml at once). A push to main runs all three.
     uses: ./.github/workflows/e2e-web-live.yaml
     with:
       browsers: ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'e2e-all-browsers')) && 'chromium' || 'all' }}
@@ -172,6 +176,16 @@ jobs:
           print(f"change filter outputs: {flags}")
           if not flags or any(v not in ('true', 'false') for v in flags.values()):
               print(f"::error::change filter outputs are missing or not 'true'/'false': {flags}")
+              sys.exit(1)
+          # CI capacity (owner 2026-12-27 22:40, "drafts run light tests, and the full suite runs before a PR goes ready"):
+          # changed-files.yaml says full=false ONLY for a draft pull request without the ci-full label. Then the heavy suites
+          # do not run, and this gate must not pass: it fails whenever the change filter says there is something to run.
+          full = outputs.get('full')
+          if full not in ('true', 'false'):
+              print(f"::error::the full-run output is missing or not 'true'/'false': {full!r}")
+              sys.exit(1)
+          if 'true' in flags.values() and full != 'true':
+              print("::error::LIGHT RUN: a draft pull request without the ci-full label runs no heavy suite, so this gate cannot pass. Mark the PR ready for review, or add the ci-full label: the full suite then runs and this gate reports on it.")
               sys.exit(1)
           should_run = 'true' in flags.values()
           allowed = ('success',) if should_run else ('success', 'skipped')
