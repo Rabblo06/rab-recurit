@@ -84,6 +84,8 @@ function make(opts: {
     dataSource as never,
     env as never,
     userSessionCache as never,
+    // #509 (PR 7): the platform-admin identity proxy is off here; this is the verdict the real service returns then.
+    { check: jest.fn(async () => ({ verdict: 'not_required' as const })) } as never,
     snapshotCache as never,
   );
   const request = { cookies: { crewflow_session: TOKEN }, headers: {} as Record<string, string>, method: 'GET', path: '/rest/v1/auth/me' } as Record<string, unknown>;
