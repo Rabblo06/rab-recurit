@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import '@rab/server/engine/worker-shared/one-url-env'; // One-URL plan §2: before env validation reads PG_DATABASE_URL
 
 import Redis from 'ioredis';
 
