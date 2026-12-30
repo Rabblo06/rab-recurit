@@ -126,10 +126,10 @@ describeIfDb('wave 4 lane MFA — cross-host login handoff (integration, real fu
     expect(url.search).toBe(''); // never in the query string (logs, Referer)
     const token = tokenOf(created.body.redirectUrl);
     expect(token).toMatch(/^lho_[A-Za-z0-9_-]{43}$/);
-    // Stored hashed only; TTL ≤ 60 s.
+    // Stored hashed only; TTL ≤ 15 minutes (H65, TW-9).
     const [row] = await owner.query(`SELECT token_hash, extract(epoch FROM expires_at - created_at) AS ttl FROM core.login_handoff WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1`, [a.userId]);
     expect(row.token_hash).toBe(createHash('sha256').update(token).digest('hex'));
-    expect(Number(row.ttl)).toBeLessThanOrEqual(60);
+    expect(Number(row.ttl)).toBeLessThanOrEqual(900);
     expect(JSON.stringify(await owner.query(`SELECT metadata FROM core.audit_log WHERE actor_user_id = $1`, [a.userId]))).not.toContain(token);
 
     const done = await exchange(labelA, token);
@@ -160,7 +160,7 @@ describeIfDb('wave 4 lane MFA — cross-host login handoff (integration, real fu
   it('ABUSE: expiry — an expired handoff is refused', async () => {
     const token = tokenOf((await createHandoff(await signInDefault(a))).body.redirectUrl);
     await owner.query(
-      `UPDATE core.login_handoff SET created_at = created_at - interval '5 minutes', expires_at = expires_at - interval '5 minutes' WHERE token_hash = $1`,
+      `UPDATE core.login_handoff SET created_at = created_at - interval '20 minutes', expires_at = expires_at - interval '20 minutes' WHERE token_hash = $1`,
       [createHash('sha256').update(token).digest('hex')],
     );
     expect((await exchange(labelA, token)).status).toBe(401);

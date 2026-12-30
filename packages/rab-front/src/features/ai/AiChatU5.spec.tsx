@@ -261,6 +261,23 @@ describe('approval cards', () => {
     expect(within(c).getByText('Needs your approval')).toBeInTheDocument();
   });
 
+  it('high impact without a step-up (H87): the card still says a reason is needed, and never asks to confirm it’s you', async () => {
+    proposals = [proposal({ impact: 'high', affectedCount: 14, requiresStepUp: false, requiresReason: true })];
+    await askAndEnd();
+    const c = await card('Update a draft shift');
+    expect(within(c).getByText(/It affects 14 people, so approving needs a reason\./)).toBeInTheDocument();
+    expect(within(c).queryByText(/confirm it’s you/)).not.toBeInTheDocument();
+    expect(within(c).getByLabelText('Reason (saved to the audit log)')).toBeInTheDocument();
+  });
+
+  it('a normal proposal shows no reason hint', async () => {
+    proposals = [proposal()];
+    await askAndEnd();
+    const c = await card('Update a draft shift');
+    expect(within(c).queryByText(/needs a reason/)).not.toBeInTheDocument();
+    expect(within(c).queryByLabelText('Reason (saved to the audit log)')).not.toBeInTheDocument();
+  });
+
   it('a stale proposal shows the server’s AI_PROPOSAL_STALE text and the cards are re-read', async () => {
     proposals = [proposal()];
     decision = () => httpError(409, { statusCode: 409, code: 'AI_PROPOSAL_STALE', message: 'ignored' });

@@ -100,9 +100,10 @@ describe('Workspace registry, SchemaResolver and WorkspaceExecutionContext (inte
   let app: DataSource;
   let execCtx: WorkspaceExecutionContext;
 
-  // C2-7: this suite proves the search_path ROUTING itself (an unqualified `probe` table that is not a workspace business table,
-  // so businessTables() cannot name it), so it runs with the test-only search_path trap OFF; the trap case below turns it on
-  // explicitly. `--runInBand` suites share one process.env: the value found is put back after every test, never dropped.
+  // Recruit §8 (S8-3a): this suite proves the ROUTING itself through the schema name the context hands to the callback (a
+  // `probe` table that is not a workspace business table, so businessTables() cannot name it; every read names it as
+  // `${schema}.probe`). The context never sets search_path, with or without the test-only trap; the trap case below turns it
+  // on explicitly. `--runInBand` suites share one process.env: the value found is put back after every test, never dropped.
   const trapFound = process.env[SEARCH_PATH_TRAP_VAR];
   beforeEach(() => {
     delete process.env[SEARCH_PATH_TRAP_VAR];
@@ -227,30 +228,34 @@ describe('Workspace registry, SchemaResolver and WorkspaceExecutionContext (inte
   });
 
   it('A context routes to its own schema and sees only its own probe row', async () => {
-    const rows = await execCtx.run(ctxOf(ORG_A, WS_A, USER_A), (m) => m.query('SELECT label FROM probe'));
+    const [schema, rows] = await execCtx.run(ctxOf(ORG_A, WS_A, USER_A), async (m, s) => [s, await m.query(`SELECT label FROM ${s}.probe`)] as const);
+    expect(schema).toBe(SCHEMA_A);
     expect(rows).toEqual([{ label: 'A-row' }]);
   });
 
   it('B context routes to its own schema and sees only B', async () => {
-    const rows = await execCtx.run(ctxOf(ORG_B, WS_B, USER_B), (m) => m.query('SELECT label FROM probe'));
+    const [schema, rows] = await execCtx.run(ctxOf(ORG_B, WS_B, USER_B), async (m, s) => [s, await m.query(`SELECT label FROM ${s}.probe`)] as const);
+    expect(schema).toBe(SCHEMA_B);
     expect(rows).toEqual([{ label: 'B-row' }]);
   });
 
-  it('search_path is EXACTLY the trusted workspace schema (no core, no public)', async () => {
+  it('recruit §8: the context sets no search_path; the session keeps its own value (never the workspace schema)', async () => {
+    const [{ search_path: session }] = await app.query(`SHOW search_path`);
     const [{ search_path }] = await execCtx.run(ctxOf(ORG_A, WS_A, USER_A), (m) => m.query(`SHOW search_path`));
-    expect(search_path).toBe(SCHEMA_A);
+    expect(search_path).toBe(session);
+    expect(search_path).not.toContain('workspace_');
   });
 
-  it('C2-0 trap (test-only): search_path is empty, so the unqualified probe fails 42P01 while the explicitly qualified one answers', async () => {
-    process.env[SEARCH_PATH_TRAP_VAR] = 'true';
-    const [{ schemas }] = await execCtx.run(ctxOf(ORG_A, WS_A, USER_A), (m) => m.query(`SELECT current_schemas(false)::text AS schemas`));
-    expect(schemas).toBe('{}');
-    const unqualified = await execCtx.run(ctxOf(ORG_A, WS_A, USER_A), (m) => m.query('SELECT label FROM probe')).then(
-      () => 'ACCEPTED',
-      (e: { driverError?: { code?: string }; code?: string }) => e.driverError?.code ?? e.code,
-    );
-    expect(unqualified).toBe('42P01');
-    expect(await execCtx.run(ctxOf(ORG_A, WS_A, USER_A), (m) => m.query(`SELECT label FROM ${SCHEMA_A}.probe`))).toEqual([{ label: 'A-row' }]);
+  it('recruit §8: an unqualified probe fails 42P01 with the trap off and on, while the explicitly qualified one answers', async () => {
+    for (const trap of [false, true]) {
+      if (trap) process.env[SEARCH_PATH_TRAP_VAR] = 'true';
+      const unqualified = await execCtx.run(ctxOf(ORG_A, WS_A, USER_A), (m) => m.query('SELECT label FROM probe')).then(
+        () => 'ACCEPTED',
+        (e: { driverError?: { code?: string }; code?: string }) => e.driverError?.code ?? e.code,
+      );
+      expect(unqualified).toBe('42P01');
+      expect(await execCtx.run(ctxOf(ORG_A, WS_A, USER_A), (m) => m.query(`SELECT label FROM ${SCHEMA_A}.probe`))).toEqual([{ label: 'A-row' }]);
+    }
   });
 
   it('an explicit cross-schema query under A context returns no B rows (RLS holds with the schema bypassed)', async () => {
@@ -307,7 +312,7 @@ describe('Workspace registry, SchemaResolver and WorkspaceExecutionContext (inte
     } finally {
       await setVersion(1);
     }
-    const rows = await execCtx.run(ctxOf(ORG_A, WS_A, USER_A), (m) => m.query('SELECT count(*)::int AS n FROM probe'));
+    const rows = await execCtx.run(ctxOf(ORG_A, WS_A, USER_A), (m, s) => m.query(`SELECT count(*)::int AS n FROM ${s}.probe`));
     expect(rows[0].n).toBe(1);
   });
 
@@ -339,15 +344,16 @@ describe('Workspace registry, SchemaResolver and WorkspaceExecutionContext (inte
       type Tag = 'A' | 'B';
       const jobs: Array<{ tag: Tag; c: AuthContext }> = Array.from({ length: 20 }, (_, i) =>
         (i % 2 === 0 ? { tag: 'A' as Tag, c: ctxOf(ORG_A, WS_A, USER_A) } : { tag: 'B' as Tag, c: ctxOf(ORG_B, WS_B, USER_B) }));
-      const results = await Promise.all(jobs.map(({ tag, c }) => ctx.run(c, async (m) => {
-        const [v] = await m.query(`SELECT label, current_setting('rab.workspace_id') AS w, current_setting('rab.user_id') AS u, current_setting('search_path') AS sp FROM probe`);
-        return { tag, label: v.label as string, w: v.w as string, u: v.u as string, sp: v.sp as string };
+      const results = await Promise.all(jobs.map(({ tag, c }) => ctx.run(c, async (m, schema) => {
+        const [v] = await m.query(`SELECT label, current_setting('rab.workspace_id') AS w, current_setting('rab.user_id') AS u, current_setting('search_path') AS sp FROM ${schema}.probe`);
+        return { tag, schema, label: v.label as string, w: v.w as string, u: v.u as string, sp: v.sp as string };
       })));
       for (const r of results) {
+        expect(r.schema).toBe(r.tag === 'A' ? SCHEMA_A : SCHEMA_B);
         expect(r.label).toBe(`${r.tag}-row`);
         expect(r.w).toBe(r.tag === 'A' ? WS_A : WS_B);
         expect(r.u).toBe(r.tag === 'A' ? USER_A : USER_B);
-        expect(r.sp).toBe(r.tag === 'A' ? SCHEMA_A : SCHEMA_B);
+        expect(r.sp).not.toContain('workspace_'); // recruit §8: never set by the context
       }
       expect(clean(await routingState())).toBe(true);
     });

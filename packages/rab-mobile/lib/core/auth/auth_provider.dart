@@ -956,6 +956,32 @@ class AuthProvider extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
   }
 
+  /// Owner rules R.1: the server already ended every session of the account
+  /// (turning off your own two-factor answers `{signedOut: true}`). Drops the stored session locally and sends nothing:
+  /// the refresh token family is already revoked, so a `/auth/logout` would
+  /// only be refused. Like [logout], it keeps the remembered account, and it is
+  /// not shown as an expired session.
+  Future<void> endSessionEndedByServer() async {
+    if (_logoutPending) return;
+    _logoutPending = true;
+    ++_sessionGeneration;
+    _pendingChallengeToken = null;
+    user = null;
+    biometricEnabledForCurrentUser = false;
+    _setPhase(AuthPhase.unauthenticated);
+    notifyListeners();
+    try {
+      await api.clearTokens();
+      await api.clearLegacyApplicationPreference();
+    } finally {
+      _logoutPending = false;
+    }
+    user = null;
+    biometricEnabledForCurrentUser = false;
+    _setPhase(AuthPhase.unauthenticated);
+    notifyListeners();
+  }
+
   void _handleSessionExpired() {
     user = null;
     biometricEnabledForCurrentUser = false;

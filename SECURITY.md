@@ -81,10 +81,14 @@ promotion tightens it at once. The absolute lifetime is fixed when the session i
 **Sign-in limits** (`auth/services/login-attempt-limiter.service.ts`, Redis token bucket, keys hashed; test
 `login-attempt-limiter.integration.spec.ts`). The limits are checked before any account lookup, so unknown and real
 addresses behave the same:
-- **Per (email, IP):** a burst of `AUTH_LOGIN_EMAIL_IP_BURST`=5 refilling over `AUTH_LOGIN_EMAIL_IP_WINDOW_SECONDS`=900,
-  and `AUTH_LOGIN_EMAIL_IP_DAILY_LIMIT`=30 per 24 h.
-- **Account-wide:** a burst of `AUTH_LOGIN_ACCOUNT_BURST`=50 per `AUTH_LOGIN_ACCOUNT_WINDOW_SECONDS`=900. This applies
-  only to addresses that have not signed in to the account in the last `AUTH_LOGIN_KNOWN_IP_TTL_DAYS`=30.
+- **Per (email, IP):** a burst of `AUTH_LOGIN_EMAIL_IP_BURST`=10 refilling over `AUTH_LOGIN_EMAIL_IP_WINDOW_SECONDS`=900.
+- **Per IP, across all emails:** a burst of `AUTH_LOGIN_IP_BURST`=50 per `AUTH_LOGIN_IP_WINDOW_SECONDS`=900. IPv6
+  addresses count by their /64.
+- **Account-wide:** a burst of `AUTH_LOGIN_ACCOUNT_BURST`=100 per `AUTH_LOGIN_ACCOUNT_WINDOW_SECONDS`=900. This applies
+  only to addresses that have not signed in to the account in the last `AUTH_LOGIN_KNOWN_IP_TTL_DAYS`=30 (a deliberate
+  difference from Twenty, which has no such exemption).
+- These are Twenty's limits (owner decision 2026-12-26). A successful sign-in refunds the token it spent, and a
+  completed password reset refills the account-wide bucket. The old 30-per-day (email, IP) tier was removed.
 - **Refusal:** 429 `LOGIN_RATE_LIMITED` with Retry-After. Nothing is locked indefinitely: the old per-email "10 in
   15 min" hard lockout was removed (D-A1).
 - **Fail closed:** if Redis is unavailable, sign-in is refused with 503 `RATE_LIMIT_UNAVAILABLE`.
@@ -154,7 +158,7 @@ default **off**, on in dev):
 - **Reserved labels:** served as the default host, and never trusted.
 - **Cross-host login handoff** (`AUTH_LOGIN_HANDOFF_ENABLED`, default off; on in dev):
   - A sign-in on a host other than the user's canonical workspace host issues no session there. It returns a
-    single-use 256-bit handoff, stored as SHA-256 and valid for `AUTH_LOGIN_HANDOFF_TTL_SECONDS`=30.
+    single-use 256-bit handoff, stored as SHA-256 and valid for `AUTH_LOGIN_HANDOFF_TTL_SECONDS`=900 (15 minutes, one use, like Twenty; H65).
   - The handoff is bound to that workspace host and is exchanged there, with a trusted Origin. The exchange revokes
     the source session.
   - A handoff presented on the default host or an unknown host is refused before lookup and is not consumed.
