@@ -75,6 +75,8 @@ export const AuditAction = {
   ADMIN_INSPECT_STARTED: 'admin.inspect_started',
   ADMIN_INSPECT_ENDED: 'admin.inspect_ended',
   ADMIN_INSPECT_MUTATION_REFUSED: 'admin.inspect_mutation_refused',
+  /** PR 7 (#509 review L5): the platform-admin identity proxy refused a request. `metadata.reason` only (a refusal code); never a token, email or header value. At most one row per admin and reason per minute per API process. */
+  ADMIN_IDENTITY_ASSERTION_REFUSED: 'admin.identity_assertion_refused',
   /** Platform Admin Panel operations (`platform-admin/admin-panel-audit-actions.ts`); values are filtered on by `core.admin_list_audit_events`. */
   ADMIN_SESSIONS_REVOKED: 'admin.sessions_revoked',
   ADMIN_QUEUE_JOBS_RETRIED: 'admin.queue_jobs_retried',
