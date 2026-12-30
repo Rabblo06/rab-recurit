@@ -43,7 +43,7 @@ const MANIFEST: Record<string, Partial<Record<Pattern, [count: number, how: How]
   'features/ai/useAiConversation.ts': { setInterval: [1, 'no-request'] }, // usage-limit countdown
   'features/auth/Login.tsx': { setInterval: [1, 'no-request'] }, // lockout countdown
   'features/auth/OAuthCallbackComplete.tsx': { rawTransport: [1, 'person'] }, // the Cancel button
-  'features/auth/stepup/StepUpHost.tsx': { timer: [1, 'no-request'] }, // focus
+  'features/auth/stepup/StepUpHost.tsx': { timer: [2, 'no-request'] }, // focus, retried until the field is enabled
   'features/dashboard/Dashboard.tsx': { timer: [2, 'no-request'] }, // entry animation phases
   'features/notifications/NotificationBell.tsx': { pollingOptions: [1, 'query-interval'] },
   'features/offers/Offers.tsx': { pollingOptions: [1, 'query-interval'] },
@@ -60,10 +60,10 @@ const MANIFEST: Record<string, Partial<Record<Pattern, [count: number, how: How]
   'features/settings/admin-panel/AdminPanelPage.tsx': { pollingOptions: [1, 'query-interval'] },
   'features/settings/admin-panel/AiAdminSections.tsx': { pollingOptions: [2, 'query-interval'] },
   'features/settings/admin-panel/HealthTab.tsx': { pollingOptions: [5, 'query-interval'], setInterval: [1, 'no-request'] }, // "checked N s ago"
-  'features/settings/admin-panel/OrganisationSettingsSection.tsx': { timer: [1, 'no-request'] },
   'features/settings/domains/WorkspaceDomainsPage.tsx': { timer: [1, 'no-request'] }, // "Copied"
   'features/settings/members/InviteMembersPanel.tsx': { pollingOptions: [1, 'query-interval'] },
   'features/settings/members/TeamMembersPanel.tsx': { timer: [1, 'person'] }, // search debounce
+  'features/settings/profile/EmailChangeSection.tsx': { setInterval: [1, 'no-request'] }, // resend countdown
   'features/settings/myworkspace/MyWorkspaceDomainsPage.tsx': { timer: [2, 'person'] }, // address check while typing; "Copied"
   'features/up-next/UpNext.tsx': { refetchInterval: [3, 'query-interval'], setInterval: [1, 'marked-at-call-site'] }, // clock: runAutomatic
   'features/users/CreateUserModal.tsx': { timer: [3, 'no-request'] },
@@ -78,6 +78,7 @@ const MANIFEST: Record<string, Partial<Record<Pattern, [count: number, how: How]
   'shared/hooks/useMyWorkspace.ts': { pollingOptions: [1, 'query-interval'] },
   'shared/lib/automatic-queries.ts': { setInterval: [1, 'marking-machinery'], pageListener: [2, 'marking-machinery'] },
   'shared/lib/polling.ts': { refetchInterval: [1, 'marking-machinery'], timer: [1, 'person'] }, // refreshQuery after an action
+  'shared/lib/query/persist/persisted-query-cache.ts': { timer: [2, 'no-request'] }, // IndexedDB write throttle and restore timeout; neither sends a request
   'shared/lib/realtime-client.ts': { pageListener: [1, 'marked-at-call-site'], rawTransport: [1, 'marked-at-call-site'], timer: [4, 'marked-at-call-site'] }, // every connect marked
   'shared/lib/RealtimeProvider.tsx': { timer: [2, 'marked-at-call-site'] }, // event and reconcile refreshes: runAutomatic
   'shared/lib/SessionProvider.tsx': { pageListener: [1, 'marked-at-call-site'], timer: [2, 'marked-at-call-site'] }, // visibility re-check, boot retry
