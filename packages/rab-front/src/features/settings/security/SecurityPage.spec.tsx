@@ -235,7 +235,9 @@ describe('turn on (confirm password → connect authenticator → save codes)', 
       within(await card()).getByRole('button', { name: 'Turn on 2FA' }),
     );
     expect(dialog()).toHaveAccessibleName('Confirm it’s you');
-    expect(within(dialog()).queryByRole('list', { name: 'Setup progress' })).toBeNull();
+    expect(
+      within(dialog()).queryByRole('list', { name: 'Setup progress' }),
+    ).toBeNull();
     const continueBtn = within(dialog()).getByRole('button', {
       name: 'Continue',
     });
@@ -285,7 +287,9 @@ describe('turn on (confirm password → connect authenticator → save codes)', 
       'src',
       MATERIAL.qrDataUrl,
     );
-    fireEvent.click(within(dialog()).getByText('Can’t scan? Show the setup key'));
+    fireEvent.click(
+      within(dialog()).getByText('Can’t scan? Show the setup key'),
+    );
     expect(
       within(dialog()).getByRole('group', { name: 'Setup key' }),
     ).toHaveTextContent(MATERIAL.manualKey);
@@ -490,7 +494,7 @@ describe('accounts without a password (SSO-only confirm)', () => {
 });
 
 describe('get new recovery codes', () => {
-  it('needs password AND a code; the new set replaces the old one (shown once, gated) and the count is re-read from the server', async () => {
+  it('needs a current authenticator code only (owner rules R.2, like Twenty): no password, no recovery-code option; the new set replaces the old one (shown once, gated) and the count is re-read', async () => {
     status = { ...ON, recoveryCodesRemaining: 2 };
     mount();
     const c = await card();
@@ -499,11 +503,19 @@ describe('get new recovery codes', () => {
       within(c).getByRole('button', { name: 'Get new recovery codes' }),
     );
     expect(dialog()).toHaveAccessibleName('Get new recovery codes');
+    expect(dialog()).toHaveAccessibleDescription(
+      'Enter a code from your authenticator app to replace your current recovery codes.',
+    );
+    expect(
+      within(dialog()).queryByLabelText('Current password'),
+    ).not.toBeInTheDocument();
+    expect(
+      within(dialog()).queryByRole('button', {
+        name: /recovery code instead/i,
+      }),
+    ).not.toBeInTheDocument();
     const generate = within(dialog()).getByRole('button', {
       name: 'Generate new codes',
-    });
-    fireEvent.change(within(dialog()).getByLabelText('Current password'), {
-      target: { value: 'pw' },
     });
     expect(generate).toBeDisabled(); // no code yet
 
@@ -516,8 +528,10 @@ describe('get new recovery codes', () => {
     expect(await within(dialog()).findByRole('alert')).toHaveTextContent(
       'That code didn’t work.',
     );
-    expect(within(dialog()).getByLabelText('Current password')).toHaveValue(
-      'pw',
+    expect(post).toHaveBeenLastCalledWith(
+      '/auth/mfa/recovery-codes',
+      { code: '999999' },
+      { _stepUpRetried: true },
     );
 
     status = { ...ON, recoveryCodesRemaining: 10 };
@@ -534,7 +548,7 @@ describe('get new recovery codes', () => {
     );
     expect(post).toHaveBeenLastCalledWith(
       '/auth/mfa/recovery-codes',
-      { currentPassword: 'pw', code: '123456' },
+      { code: '123456' },
       { _stepUpRetried: true },
     );
     expect(toastSuccess).toHaveBeenCalledWith(
@@ -549,6 +563,34 @@ describe('get new recovery codes', () => {
     await waitFor(() =>
       expect(within(c).getByText('10 of 10')).toBeInTheDocument(),
     );
+  });
+
+  it('a password-less (SSO) account needs the same code only, and an older server’s re-auth refusal is the dialog alert, never a hidden state', async () => {
+    status = { ...ON, hasPassword: false, linkedProviders: ['microsoft'] };
+    mount();
+    fireEvent.click(
+      within(await card()).getByRole('button', {
+        name: 'Get new recovery codes',
+      }),
+    );
+    post.mockRejectedValueOnce(httpError(403, { code: 'STEP_UP_REQUIRED' }));
+    fireEvent.change(
+      within(dialog()).getByLabelText('6-digit authentication code'),
+      { target: { value: '123456' } },
+    );
+    fireEvent.click(
+      within(dialog()).getByRole('button', { name: 'Generate new codes' }),
+    );
+    expect(await within(dialog()).findByRole('alert')).toHaveTextContent(
+      'For your security, sign out and sign back in, then try again.',
+    );
+    expect(post).toHaveBeenLastCalledWith(
+      '/auth/mfa/recovery-codes',
+      { code: '123456' },
+      { _stepUpRetried: true },
+    );
+    expect(dialog()).toHaveAccessibleName('Get new recovery codes');
+    expect(toastSuccess).not.toHaveBeenCalled();
   });
 });
 
