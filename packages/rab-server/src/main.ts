@@ -11,6 +11,7 @@ import { DataSource } from 'typeorm';
 import { AppModule } from './app.module';
 import { EnvironmentService } from './engine/core-modules/environment/environment.service';
 import { assertRuntimeDbRole } from './engine/utils/assert-runtime-db-role';
+import { assertRuntimeSearchPathPinned } from './database/postgres/runtime-search-path';
 import { applyGlobalValidationPipe } from './engine/utils/global-validation-pipe';
 import { buildTrustProxyPredicate } from './engine/utils/trusted-proxy.util';
 import { buildCorsOptionsDelegate, WorkspaceOriginTrustService } from './engine/core-modules/workspace-host/workspace-origin-trust.service';
@@ -86,6 +87,8 @@ async function bootstrap(): Promise<void> {
   const app = await NestFactory.create(AppModule);
   opened.app = app;
   await assertRuntimeDbRole(app.get(DataSource), 'API server');
+  // H144 (a): the runtime pool's sessions must really start with the search_path pin (a pooler may drop startup options).
+  await assertRuntimeSearchPathPinned('API runtime pool', (sql) => app.get(DataSource).query(sql));
   // Owner-login architecture (Agent 3's controls): RESET ROLE on every checkout of the request pool (idempotent; the
   // tenant context installs it too), then the external security audit sink and the semantic posture monitor, whose drift
   // turns /readyz and /healthz 503 (security-readiness.ts; memory only). An invalid audit-sink configuration refuses to start.

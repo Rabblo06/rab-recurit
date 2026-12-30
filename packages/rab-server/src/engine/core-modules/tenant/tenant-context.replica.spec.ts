@@ -4,7 +4,10 @@ import { databaseMetrics } from '../../../database/runtime/database-metrics';
 import { PgReplicaService, ReplicaRoute } from '../../../database/runtime/replica/pg-replica.service';
 import { SEARCH_PATH_TRAP_VAR } from './business-tables';
 import { SchemaResolverService } from './schema-resolver.service';
-import { TenantContextService } from './tenant-context.service';
+import { SEARCH_PATH_PIN_ITEM, TenantContextService } from './tenant-context.service';
+
+/** H144 (b): a statement with the one fixed search_path pin item taken out. */
+const withoutPin = (sql: string) => sql.split(SEARCH_PATH_PIN_ITEM).join('');
 
 // C2-1: these fakes have no QueryRunner, so the schema binding is replaced by a recorder that returns a tagged wrapper; the
 // real binding is covered by schema-bound-entity-manager.spec.ts and the C2-1 integration suite.
@@ -94,8 +97,9 @@ describe('TenantContextService useReplica (B4)', () => {
     expect(rep.calls[0]).toMatch(/set_config\('rab.organisation_id', \$1, true\).*set_config\('rab.admin_scope', '', true\)/);
     // M7: READ ONLY (ST-02) is in this transaction's first statement, before any read; no separate SET TRANSACTION READ
     // ONLY. Recruit §8 (S8-2): the known schema ('core') is recorded only, never bound as search_path (no $6).
-    expect(rep.calls[0]).not.toContain('search_path');
-    expect(rep.calls[0]).toContain(READ_ONLY_ITEM);
+    // H144 (b): its only search_path is the fixed transaction-local pin, the bind's last item.
+    expect(withoutPin(rep.calls[0]!)).not.toContain('search_path');
+    expect(rep.calls[0]).toContain(`${READ_ONLY_ITEM}, ${SEARCH_PATH_PIN_ITEM} OFFSET 0) AS bind`);
     expect((rep.manager.query as jest.Mock).mock.calls[0][1]).toHaveLength(5);
     expect(rep.calls).toHaveLength(1);
     expect(rep.calls).not.toContain('SET TRANSACTION READ ONLY');
@@ -116,10 +120,11 @@ describe('TenantContextService useReplica (B4)', () => {
     expect(primary.calls).not.toContain('SET TRANSACTION READ ONLY');
     // Neither side sets search_path (recruit §8, S8-2). The replica's one binding SELECT is the read-only bind; the
     // already-validated schema is recorded for its callback.
-    expect(primary.calls.join()).not.toContain('search_path');
-    expect(rep.calls.join()).not.toContain('search_path');
+    // H144 (b): apart from the bind's fixed pin item, nothing names search_path on either side.
+    expect(withoutPin(primary.calls.join())).not.toContain('search_path');
+    expect(withoutPin(rep.calls.join())).not.toContain('search_path');
     expect(rep.calls[0]).toMatch(FOLDED_BIND);
-    expect(rep.calls[0]).toMatch(/set_config\('transaction_read_only', 'on', true\) OFFSET 0\) AS bind$/);
+    expect(rep.calls[0]).toMatch(/set_config\('transaction_read_only', 'on', true\), set_config\('search_path', 'pg_catalog,pg_temp', true\) OFFSET 0\) AS bind$/);
     expect((rep.manager.query as jest.Mock).mock.calls[0][1]).toEqual(['org-1', WS_ID, 'user-1', 'MANAGER', '']);
   });
 

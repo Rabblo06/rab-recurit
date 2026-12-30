@@ -30,8 +30,7 @@ import { isProductionProcess, runDatabaseBootGates } from '@rab/server/database/
 import { coreDataSourceOptions } from '@rab/server/database/typeorm/core/core.datasource';
 import { installSessionRoleResetOnDataSource } from '@rab/server/database/postgres/session-role-reset';
 import { securityReady, startSecurityPostureMonitoring } from '@rab/server/engine/core-modules/health/security-readiness';
-import { createPgClient, createPgDataSource, pgClientConfig, probePgSessionAffinity, resolvePgEnvironmentCached, setPgProcessRole } from '@rab/server/database/postgres/index';
-import { runtimeSearchPathPinned } from '@rab/server/database/postgres/runtime-search-path';
+import { assertRuntimeSearchPathPinned, createPgClient, createPgDataSource, pgClientConfig, probePgSessionAffinity, resolvePgEnvironmentCached, runtimeSearchPathPinned, setPgProcessRole } from '@rab/server/database/postgres/index';
 import { AttendanceQrService } from '@rab/server/modules/attendance/services/attendance-qr.service';
 import { QrImageService } from '@rab/server/modules/attendance/services/qr-image.service';
 import { NotificationService } from '@rab/server/modules/notification/services/notification.service';
@@ -195,6 +194,8 @@ function refuseStartup(error: unknown): never {
   const prefix =
     error instanceof Error && error.name === 'RuntimeDbError'
       ? '[runtime-db-guard] refused: '
+      : error instanceof Error && error.name === 'RuntimeSearchPathPinError'
+        ? '[search-path-pin] refused: '
       : error instanceof Error && error.name === 'HwsStartupError'
         ? '[hws-startup-guard] refused: '
         : error instanceof Error && (error.name === 'PgConfigError' || error.name === 'PgSessionProbeError')
@@ -425,6 +426,8 @@ async function bootstrap(): Promise<void> {
   //                       needs connection affinity (the five lock-holding scans).
   const runtimeDataSource = appContext.get(DataSource);
   await bootStep('runtime role check', () => assertRuntimeDbRole(runtimeDataSource, 'worker'));
+  // H144 (a): the runtime pool's sessions must really start with the search_path pin (a pooler may drop startup options).
+  await bootStep('runtime search_path pin', () => assertRuntimeSearchPathPinned('Worker runtime pool', (sql) => runtimeDataSource.query(sql)));
   // Owner-login architecture (Agent 3's pool safety): this pool comes from TypeOrmModule.forRoot, not the connection
   // factory, so RESET ROLE on checkout is installed here explicitly (idempotent).
   installSessionRoleResetOnDataSource(runtimeDataSource);
@@ -460,6 +463,8 @@ async function bootstrap(): Promise<void> {
   // Phase B (B5): pool metrics for the session-lock pool (internal metrics only; no credential, no tenant data).
   registerDataSourcePoolMetrics('worker-direct', directDataSource);
   await bootStep('session-lock role check', () => assertRuntimeDbRole(directDataSource, 'worker-direct'));
+  // H144 (a): the same boot check on the direct session-lock pool.
+  await bootStep('session-lock search_path pin', () => assertRuntimeSearchPathPinned('Worker session-lock pool', (sql) => directDataSource.query(sql)));
 
   const environmentService = appContext.get(EnvironmentService);
   const schedulerMode = environmentService.get('WORKER_SCHEDULER');

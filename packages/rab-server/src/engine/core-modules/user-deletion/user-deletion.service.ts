@@ -9,6 +9,7 @@ import { AuthContext } from '../tenant/auth-context.interface';
 import { RefreshTokenService } from '../auth/token/services/refresh-token.service';
 import { AccountInviteService } from '../auth/services/account-invite.service';
 import { SecurityVersionService } from '../auth/services/security-version.service';
+import { IssuedRecoveryCodeStore } from '../auth/two-factor/two-factor-stores';
 import { FileService } from '../storage/file.service';
 import { StoredFile } from '../storage/entities/stored-file.entity';
 import { WorkspaceMembershipService } from '../tenant/workspace-membership.service';
@@ -103,6 +104,7 @@ export class UserDeletionService {
     private readonly workspaceMembership: WorkspaceMembershipService,
     private readonly accountInvite: AccountInviteService,
     private readonly fileService: FileService,
+    private readonly issuedCodes: IssuedRecoveryCodeStore,
   ) {}
 
   /**
@@ -195,7 +197,7 @@ export class UserDeletionService {
 
   /**
    * Soft delete (Twenty user.service.ts:275). In this transaction the account loses every way in and every membership:
-   * TOTP + recovery codes cleared (core.mfa_disable), security version bumped (every cached auth snapshot is stale at once),
+   * TOTP + recovery codes cleared (core.mfa_disable), live issued recovery codes revoked, security version bumped (every cached auth snapshot is stale at once),
    * workspace memberships suspended, roles and permission overrides removed, organisation membership revoked, every refresh
    * token / web session / push device revoked, open invites and password-reset links made unusable, OIDC identity links
    * removed, open e-mail cancelled, then status → deactivated (terminal; invite_expired keeps its own terminal status) and
@@ -206,6 +208,10 @@ export class UserDeletionService {
     const orgId = ctx.organisationId!;
     const nextStatus = this.softDeletedStatus(target.status);
     await manager.query(`SELECT core.mfa_disable($1::uuid)`, [target.id]);
+    // Admin sign-in like Twenty, PR 4 (TW-5 §5.4 revision 4): a live code a CEO or platform admin issued for this account
+    // is revoked here, never deleted (the table refuses DELETE; the row is the record of who issued it). The approved
+    // ISSUED_RECOVERY_CODE_REVOKE_LIVE_SQL, bound to this organisation.
+    await this.issuedCodes.revokeAllForUser(manager, target.id);
     await this.securityVersion.bumpUser(manager, target.id);
     await this.workspaceMembership.suspendForUser(manager, target.id);
     await manager.query(`DELETE FROM core.user_role WHERE user_id = $1 AND organisation_id = $2`, [target.id, orgId]);

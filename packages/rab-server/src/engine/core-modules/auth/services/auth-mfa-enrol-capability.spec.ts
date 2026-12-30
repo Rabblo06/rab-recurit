@@ -10,7 +10,7 @@ import { RefreshTokenService } from '../token/services/refresh-token.service';
 import { AuthService, RequestMeta } from './auth.service';
 import { LoginAttemptLimiterService } from './login-attempt-limiter.service';
 import { LoginSecondFactorPolicyService, SecondFactorRequirement } from './login-second-factor-policy.service';
-import { MfaChallengeService } from './mfa-challenge.service';
+import { MfaChallengeService, PendingLogin } from './mfa-challenge.service';
 import { OrganisationAuthProvidersService } from './organisation-auth-providers.service';
 import { PasswordHashingService } from './password-hashing.service';
 import { UserAuthIdentityService } from './user-auth-identity.service';
@@ -104,7 +104,7 @@ async function harness(requirement: SecondFactorRequirement, roles: string[] = [
     outcome(() => auth.login({ email: 'enrol@example.test', password: PASSWORD, ...(applicationTarget ? { applicationTarget } : {}) }, meta(caps), mobile));
   const google = (caps: string[] | undefined) => outcome(() => auth.signInWithProvider('google', { subject: 'g-sub', email: 'enrol@example.test', emailVerified: true }, meta(caps)));
   const audited = (action: string) => audit.record.mock.calls.filter((call) => (call as unknown[])[2] === action).map((call) => (call as unknown[])[3]);
-  return { password, google, challenges, writes, audited, recordSuccess: limiter.recordSuccess };
+  return { password, google, challenges, writes, audited, recordSuccess: limiter.recordSuccess, auth, outcome, meta, policy: moduleRef.get(LoginSecondFactorPolicyService) };
 }
 
 const ENROL_REFUSAL = {
@@ -206,5 +206,57 @@ describe('the mfa-enrol capability gate at sign-in (PR 4a, contract §7 C7)', ()
       expect(h.audited(AuditAction.MFA_CHALLENGE_ISSUED)[0]).toMatchObject({ metadata: { requirement: 'enroll', authProvider: 'google', applicationTarget: 'manager_web' } });
       expect(h.writes).toEqual([]);
     });
+  });
+});
+
+/**
+ * PR 4 (API contract 7.4b): after an issued recovery code turned the factor off, `completeChallengedLogin` re-runs the
+ * second-factor gate (`afterFactorRemoved`) instead of skipping it, and every answer carries `twoFactorTurnedOff: true`.
+ */
+describe('completeChallengedLogin after an issued recovery code removed the factor (PR 4)', () => {
+  const pending = (mobile: boolean, requestedApplicationTarget: PendingLogin['requestedApplicationTarget'] = null): PendingLogin => ({
+    v: 1,
+    requirement: 'verify',
+    userId: USER,
+    organisationId: ORG,
+    email: 'enrol@example.test',
+    firstName: 'En',
+    status: 'active',
+    mustResetPassword: false,
+    authProvider: 'password',
+    mobile,
+    requestedApplicationTarget,
+    providerLink: null,
+    securityVersion: 1,
+    createdAt: Date.now(),
+  });
+
+  it("the organisation requires two-factor: 409 SECOND_FACTOR_REQUIRED 'enroll' with a fresh challenge and twoFactorTurnedOff", async () => {
+    const h = await harness('enroll');
+    const res = await h.outcome(() => h.auth.completeChallengedLogin(pending(false), h.meta(), { afterFactorRemoved: true }));
+    expect(res).toMatchObject({ status: 409, body: { code: 'SECOND_FACTOR_REQUIRED', requirement: 'enroll', challengeToken: 'mfc_test', twoFactorTurnedOff: true } });
+    expect(h.policy.requirementFor).toHaveBeenCalledTimes(1);
+    expect(h.writes).toEqual([]);
+  });
+
+  it('a mobile client without mfa-enrol (a race after the pre-check): CLIENT_UPDATE_REQUIRED still says two-factor was turned off', async () => {
+    const h = await harness('enroll');
+    const res = await h.outcome(() => h.auth.completeChallengedLogin(pending(true), h.meta(['mfa-verify']), { afterFactorRemoved: true }));
+    expect(res).toMatchObject({ status: 409, body: { code: 'CLIENT_UPDATE_REQUIRED', twoFactorTurnedOff: true } });
+    expect(h.challenges.create).not.toHaveBeenCalled();
+  });
+
+  it("not required any more: the gate re-runs, answers 'none', and the sign-in goes on to the session", async () => {
+    const h = await harness('none');
+    const res = await h.outcome(() => h.auth.completeChallengedLogin(pending(false), h.meta(), { afterFactorRemoved: true }));
+    expect(res.status).toBe(-1); // reached the (faked) session issue
+    expect(h.policy.requirementFor).toHaveBeenCalledTimes(1);
+  });
+
+  it('the ordinary verified path still skips the gate and never adds twoFactorTurnedOff', async () => {
+    const h = await harness('enroll');
+    const res = await h.outcome(() => h.auth.completeChallengedLogin(pending(false), h.meta()));
+    expect(res.status).toBe(-1);
+    expect(h.policy.requirementFor).not.toHaveBeenCalled();
   });
 });

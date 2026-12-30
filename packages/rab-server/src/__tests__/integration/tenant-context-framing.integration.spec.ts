@@ -6,12 +6,15 @@ import { SchemaResolverService, workspaceSchemaName } from '../../engine/core-mo
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
 import { integrationTestDatabase } from '../../database/typeorm/core/integration-test-database-gate';
 import { PG_PINNED_SEARCH_PATH } from '../../database/postgres/create-pg-pool';
+import { assertRuntimeSearchPathPinned, RuntimeSearchPathPinError } from '../../database/postgres/runtime-search-path';
 
 /**
  * T-1 (ST-01 / ST-02) on REAL PostgreSQL (disposable PG16 / PG18 built the owner-login way), as crewflow_owner, through
  * one pooled connection (pool max 1, so every transaction below provably reuses the same backend):
- *   - recruit §8 (S8-2): the binding SELECT leaves search_path exactly as the session opened it (no binder sets it any
- *     more); with `readOnly` it sets transaction_read_only = on inside the transaction, and nothing of it survives COMMIT or
+ *   - recruit §8 (S8-2) + H144 (b): the binding SELECT sets search_path to the FIXED pin pg_catalog,pg_temp, transaction-
+ *     locally (never a bound value), even on a session that opened without the startup pin (a pooler that dropped it), and
+ *     the session's own value is back after COMMIT / ROLLBACK; H144 (a): the boot check refuses such a pool and passes a
+ *     pinned one; with `readOnly` it sets transaction_read_only = on inside the transaction, and nothing of it survives COMMIT or
  *     ROLLBACK on that connection (Part C4: a context with a workspace always resolves its own schema; `WS_CTX` covers that
  *     path for ST-02);
  *   - option P (database/postgres/runtime-search-path.ts): on a pool pinned to pg_catalog,pg_temp a name without a schema
@@ -24,7 +27,7 @@ import { PG_PINNED_SEARCH_PATH } from '../../database/postgres/create-pg-pool';
  *     here for every binder shape, together with what transaction-local means (the session role is back after COMMIT and
  *     ROLLBACK, which is what the checkout reset is for). CI runs this file on PG 16 (ci-server) and on PG 16, 17 and 18
  *     (ci-twenty-tests, "TO-1 role reset" step);
- *   - injection payloads sent as role / organisationId / userId are bound values: search_path stays the session's, nothing
+ *   - injection payloads sent as role / organisationId / userId are bound values: search_path is the fixed pin, nothing
  *     session-scoped changes, the session stays the login.
  * Skipped (NOT a pass) unless TEST_DATABASE_URL is the owner login.
  */
@@ -44,7 +47,13 @@ const WS_CTX = { ...CTX, workspaceId: WS };
 type Snapshot = { pid: number; search_path: string; read_only: string; org: string | null; role_guc: string | null; cu: string; su: string };
 const SNAPSHOT_SQL = `SELECT pg_backend_pid() AS pid, current_setting('search_path') AS search_path, current_setting('transaction_read_only') AS read_only,
   current_setting('rab.organisation_id', true) AS org, current_setting('rab.role', true) AS role_guc, current_user::text AS cu, session_user::text AS su`;
-const snapshot = async (q: { query: (sql: string) => Promise<unknown> }): Promise<Snapshot> => ((await q.query(SNAPSHOT_SQL)) as Snapshot[])[0]!;
+/** search_path is compared without whitespace (PostgreSQL reports a list value as it was given: 'a,b' or 'a, b'). */
+const snapshot = async (q: { query: (sql: string) => Promise<unknown> }): Promise<Snapshot> => {
+  const row = ((await q.query(SNAPSHOT_SQL)) as Snapshot[])[0]!;
+  return { ...row, search_path: row.search_path.replace(/\s/g, '') };
+};
+/** H144 (b): the value every tenant transaction runs with, whatever the session opened with. */
+const PIN = PG_PINNED_SEARCH_PATH;
 const codeOf = async (p: Promise<unknown>): Promise<string> =>
   p.then(
     () => 'ok',
@@ -87,14 +96,20 @@ suite('T-1 tenant-context framing (real PostgreSQL, as crewflow_owner, pool max 
     expect(baseline.cu).toBe('crewflow_owner');
     expect(baseline.read_only).toBe('off');
     expect(baseline.search_path).not.toBe('core'); // the session default, not the former binder value
+    // This pool opens WITHOUT the startup pin (a pooler that drops startup options, review L-2): the session default.
+    expect(baseline.search_path).not.toBe(PIN);
   });
   afterAll(async () => {
     await dataSource?.destroy();
   });
 
-  it('S8-2: the binding SELECT leaves search_path as the session has it; the GUCs are transaction-local and revert after COMMIT', async () => {
+  it('H144 (b): on a session opened without the pin, the binding SELECT pins search_path for the transaction only; the GUCs revert after COMMIT', async () => {
     const inside = await tenant.runInTenantContext(CTX, (m) => snapshot(m));
-    expect(inside).toMatchObject({ pid: baseline.pid, search_path: baseline.search_path, read_only: 'off', org: ORG, cu: 'crewflow_owner', su: 'crewflow_owner' });
+    expect(inside).toMatchObject({ pid: baseline.pid, search_path: PIN, read_only: 'off', org: ORG, cu: 'crewflow_owner', su: 'crewflow_owner' });
+    expect(await tenant.runInWorkspaceContext(WS_CTX, async (m) => (await snapshot(m)).search_path)).toBe(PIN);
+    expect(await tenant.runInTenantContext(CTX, async (m) => (await snapshot(m)).search_path, { readOnly: true })).toBe(PIN);
+    // bindCoreIdentityGucs is the same tenant binder.
+    expect(await dataSource.transaction(async (m) => (await tenant.bindCoreIdentityGucs(m, CTX), (await snapshot(m)).search_path))).toBe(PIN);
     const after = await snapshot(dataSource);
     expect(after.pid).toBe(baseline.pid);
     expect(after.search_path).toBe(baseline.search_path);
@@ -102,12 +117,38 @@ suite('T-1 tenant-context framing (real PostgreSQL, as crewflow_owner, pool max 
     expect(after.read_only).toBe('off');
   });
 
-  it('S8-2: inside, the effective schemas are the session\'s own, with or without a workspace (the binder adds none)', async () => {
+  it('S8-2 + H144 (b): inside, the effective schemas are the pin\'s only, with or without a workspace (no workspace or core schema)', async () => {
     const schemasOf = async (m: EntityManager) => ((await m.query(`SELECT current_schemas(false)::text AS s`)) as Array<{ s: string }>)[0]!.s;
     const outside = ((await dataSource.query(`SELECT current_schemas(false)::text AS s`)) as Array<{ s: string }>)[0]!.s;
-    expect(await tenant.runInTenantContext(CTX, schemasOf)).toBe(outside);
-    expect(await tenant.runInWorkspaceContext(WS_CTX, schemasOf)).toBe(outside);
+    expect(await tenant.runInTenantContext(CTX, schemasOf)).toBe('{pg_catalog}');
+    expect(await tenant.runInWorkspaceContext(WS_CTX, schemasOf)).toBe('{pg_catalog}');
+    expect(outside).not.toBe('{pg_catalog}'); // the session's own schemas are back outside the transaction
     expect(outside).not.toContain(workspaceSchemaName(WS));
+  });
+
+  it('H144 (b): an unqualified name fails with 42P01 inside a tenant transaction even on a session opened WITHOUT the startup pin', async () => {
+    expect(await codeOf(tenant.runInTenantContext(CTX, (m) => m.query(`SELECT count(*) FROM user_session`)))).toBe('42P01');
+    expect(await codeOf(tenant.runInTenantContext(CTX, (m) => m.query(`SELECT count(*) FROM core.user_session`)))).toBe('ok');
+  });
+
+  it('H144 (a): the boot check refuses a pool whose sessions did not get the pin, and passes a pinned pool', async () => {
+    const refused = await assertRuntimeSearchPathPinned('framing test pool', (sql) => dataSource.query(sql), true).catch((e: unknown) => e);
+    expect(refused).toBeInstanceOf(RuntimeSearchPathPinError);
+    expect((refused as Error).message).toContain(`framing test pool: the session search_path is "`);
+    const pinned = new DataSource({
+      type: 'postgres',
+      url: process.env.TEST_DATABASE_URL,
+      entities: [],
+      synchronize: false,
+      logging: false,
+      extra: { max: 1, options: `-c search_path=${PG_PINNED_SEARCH_PATH}` },
+    });
+    await pinned.initialize();
+    try {
+      await expect(assertRuntimeSearchPathPinned('pinned test pool', (sql) => pinned.query(sql), true)).resolves.toBe('checked');
+    } finally {
+      await pinned.destroy();
+    }
   });
 
   it('option P: on a pool pinned to pg_catalog,pg_temp an unqualified name fails with 42P01 in a tenant transaction; the qualified one works', async () => {
@@ -137,7 +178,7 @@ suite('T-1 tenant-context framing (real PostgreSQL, as crewflow_owner, pool max 
 
   it('ST-02: readOnly puts transaction_read_only = on in the same SELECT; everything reverts after COMMIT and after ROLLBACK', async () => {
     const inside = await tenant.runInTenantContext(CTX, (m) => snapshot(m), { readOnly: true });
-    expect(inside).toMatchObject({ pid: baseline.pid, search_path: baseline.search_path, read_only: 'on', org: ORG, cu: 'crewflow_owner' });
+    expect(inside).toMatchObject({ pid: baseline.pid, search_path: PIN, read_only: 'on', org: ORG, cu: 'crewflow_owner' });
     const afterCommit = await snapshot(dataSource);
     expect(afterCommit).toMatchObject({ pid: baseline.pid, search_path: baseline.search_path, read_only: 'off', cu: 'crewflow_owner' });
     expect(unset(afterCommit.org)).toBe(true);
@@ -148,6 +189,7 @@ suite('T-1 tenant-context framing (real PostgreSQL, as crewflow_owner, pool max 
         CTX,
         async (m) => {
           expect((await snapshot(m)).read_only).toBe('on');
+          expect((await snapshot(m)).search_path).toBe(PIN);
           throw boom;
         },
         { readOnly: true },
@@ -232,7 +274,7 @@ suite('T-1 tenant-context framing (real PostgreSQL, as crewflow_owner, pool max 
       // Control: without any reset the poisoned role survives COMMIT and the checkout.
       expect((await snapshot(bare)).cu).toBe('rab_secure_owner');
       const inside = await layer2Only.runInTenantContext(CTX, (m) => snapshot(m), { readOnly: true });
-      expect(inside).toMatchObject({ cu: 'crewflow_owner', su: 'crewflow_owner', search_path: baseline.search_path, read_only: 'on' });
+      expect(inside).toMatchObject({ cu: 'crewflow_owner', su: 'crewflow_owner', search_path: PIN, read_only: 'on' });
     } finally {
       await bare.query('RESET ROLE').catch(() => undefined);
       await bare.destroy();
@@ -342,14 +384,14 @@ suite('T-1 tenant-context framing (real PostgreSQL, as crewflow_owner, pool max 
   });
 
   it.each(["'; DROP SCHEMA core CASCADE; --", "x'); SET ROLE rab_secure_owner; --", "' OR '1'='1", 'core, public', 'workspace_x, core'])(
-    'injection payload %p as role / organisationId / userId: bound verbatim, search_path stays the session\'s, session unchanged',
+    'injection payload %p as role / organisationId / userId: bound verbatim, search_path is the fixed pin, session unchanged',
     async (payload) => {
       const inside = await tenant.runInTenantContext(
         { organisationId: payload, workspaceId: null, userId: payload, role: payload, actorType: 'worker' },
         async (m) => ({ ...(await snapshot(m)), schemas: ((await m.query(`SELECT current_schemas(false)::text AS s`)) as Array<{ s: string }>)[0]!.s }),
         { readOnly: true },
       );
-      expect(inside).toMatchObject({ search_path: baseline.search_path, org: payload, role_guc: payload, cu: 'crewflow_owner', read_only: 'on' });
+      expect(inside).toMatchObject({ search_path: PIN, org: payload, role_guc: payload, cu: 'crewflow_owner', read_only: 'on' });
       expect(inside.schemas).not.toContain('core');
       const after = await snapshot(dataSource);
       expect(after).toMatchObject({ pid: baseline.pid, search_path: baseline.search_path, cu: 'crewflow_owner', read_only: 'off' });

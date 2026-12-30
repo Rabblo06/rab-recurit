@@ -557,9 +557,9 @@ async function findBlockingDependency(
     // Include the original org context for org-wide references, even with no workspace (definer path: the scopes above
     // already start with the candidate's organisation-wide scope).
     for (const scope of definerScopes ? scopes : [{ id: previous.workspace ?? '', organisation_id: previous.org ?? '' }, ...scopes]) {
-      // C2-0: the binding is recorded (validated) at each scope switch in this loop. Recruit §8: names only, no search_path.
+      // C2-0: the binding is recorded (validated) at each scope switch in this loop. Recruit §8: names only; §158: the bind ends with the fixed transaction-local pin (pg_catalog,pg_temp), never a bound path.
       bindBusinessSchema(manager, CORE_BUSINESS_SCHEMA, null);
-      await manager.query(`SELECT set_config('rab.organisation_id',$1,true), set_config('rab.workspace_id',$2,true)`,
+      await manager.query(`SELECT set_config('rab.organisation_id',$1,true), set_config('rab.workspace_id',$2,true), set_config('search_path', 'pg_catalog,pg_temp', true)`,
         [scope.organisation_id, scope.id]);
       for (const [reason, sql] of workspaceTableDependencyChecks(manager)) {
         if ((await manager.query(sql, [userId])).length > 0) return reason;
@@ -601,7 +601,7 @@ async function findBlockingDependency(
     // if this statement fails (an aborted transaction), the caller's ROLLBACK TO SAVEPOINT reverts the GUCs and restores its
     // own snapshot.
     restoreBusinessSchema(manager, entryBinding);
-    await manager.query(`SELECT set_config('rab.organisation_id',$1,true), set_config('rab.workspace_id',$2,true)`,
+    await manager.query(`SELECT set_config('rab.organisation_id',$1,true), set_config('rab.workspace_id',$2,true), set_config('search_path', 'pg_catalog,pg_temp', true)`,
       [previous.org ?? '', previous.workspace ?? '']);
   }
 }
@@ -692,7 +692,7 @@ async function clearLevel22WorkspaceReferences(manager: EntityManager, userId: s
     // The registry rows are read under the workspace's own tenant binding (the production login sees nothing otherwise and
     // would resolve no schema at all: N1 below would then retain every candidate).
     bindBusinessSchema(manager, CORE_BUSINESS_SCHEMA, null);
-    await manager.query(`SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true)`, [organisationId, workspaceId]);
+    await manager.query(`SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true), set_config('search_path', 'pg_catalog,pg_temp', true)`, [organisationId, workspaceId]);
     const physicalSchema = await resolveReadyPhysicalSchema(manager, workspaceId);
     if (physicalSchema === WORKSPACE_UPGRADING) throw new Level22Retain('workspace_upgrading');
     if (!physicalSchema) {
@@ -712,7 +712,7 @@ async function clearLevel22WorkspaceReferences(manager: EntityManager, userId: s
     });
   }
   restoreBusinessSchema(manager, entryBinding);
-  await manager.query(`SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true)`, [previous?.org ?? '', previous?.workspace ?? '']);
+  await manager.query(`SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true), set_config('search_path', 'pg_catalog,pg_temp', true)`, [previous?.org ?? '', previous?.workspace ?? '']);
 }
 
 /**
