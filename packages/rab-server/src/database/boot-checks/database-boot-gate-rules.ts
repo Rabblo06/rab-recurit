@@ -688,6 +688,12 @@ export interface BootGateReport {
   dispatchNotify: 'on' | 'absent';
   /** Set by runDatabaseBootGates: the semantic posture snapshot taken at boot (the posture monitor's baseline). */
   semanticBaseline?: import('../posture-drift/semantic-posture').SemanticPosture;
+  /**
+   * One-URL plan §2.7 (db:doctor): the login's own attributes as gate 1 read them (BOOT_FACTS_SQL), so a caller can state
+   * them, and refuse on them, without a second query. Gate 1 already refused SUPERUSER / BYPASSRLS; CREATEROLE is only a
+   * warning there while an admin's mark is valid, and db:doctor fails on it.
+   */
+  loginAttributes?: { superuser: boolean; bypassRls: boolean; createRole: boolean; createRoleMarked: boolean };
 }
 
 /** All gates over one connection. Pure apart from the injected query / pending-migration functions. */
@@ -766,6 +772,13 @@ export async function evaluateBootGates(input: EvaluateBootGatesInput): Promise<
     identity: identity.summary,
     tls: facts.ssl,
     forceRlsTables: FORCE_RLS_SPOT_CHECK_TABLES.length,
+    // Fail closed for db:doctor (security review LOW-3): anything but an explicit false from the query reads as held.
+    loginAttributes: {
+      superuser: factsRow?.super !== false,
+      bypassRls: factsRow?.bypassrls !== false,
+      createRole: factsRow?.login_createrole !== false,
+      createRoleMarked: factsRow?.login_createrole_pending === true,
+    },
     warnings: [...createRoleWarnings, ...tlsWarnings, ...identity.warnings, ...compatibilityWarnings, ...grantWarnings],
   };
 }
