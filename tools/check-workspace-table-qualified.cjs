@@ -22,6 +22,10 @@
  *   global-entity-access  getRepository(<workspace entity>), @InjectRepository(<workspace entity>) or
  *                         <dataSource|connection>.manager.<method>(<workspace entity>): a repository / manager that is not the
  *                         transaction's schema-bound manager.
+ *   unqualified-extension a type or function of an extension installed in `public` (citext; unaccent / pg_trgm / pgcrypto
+ *                         functions) written without a schema: `$1::citext`, `CAST(x AS citext)`, `unaccent(x)`. It resolves
+ *                         only through a search_path that contains `public`; write `public.citext`, `public.unaccent(…)`
+ *                         (recruit §8, S8-1). Applies in every scanned file, binders included.
  * Workspace tables come from database/typeorm/workspace-schema/workspace-tables.ts (WORKSPACE_TABLES); workspace entities
  * are the @Entity classes mapped to one of them without a `schema` option.
  *
@@ -114,7 +118,7 @@ const SEARCH_PATH_BINDERS = Object.freeze([
  * cannot use this: the pattern is anchored to the engine's upgrade tree, which modules/ never contains.
  */
 const OTHER_QUALIFIED_EXEMPT = /^packages\/rab-server\/src\/engine\/core-modules\/upgrade\/upgrade-commands\/\d+-\d+\/[^/]+\.ts$/;
-const RULES = Object.freeze(['unqualified', 'core-qualified', 'other-qualified', 'qb-string-table', 'search-path-switch', 'global-entity-access', 'business-schema-bind']);
+const RULES = Object.freeze(['unqualified', 'core-qualified', 'other-qualified', 'qb-string-table', 'search-path-switch', 'global-entity-access', 'business-schema-bind', 'unqualified-extension']);
 
 function ts() {
   const mod = businessTableRef.loadTypeScript(ROOT);
@@ -155,6 +159,69 @@ const isSearchPathSwitch = (raw) => {
   const text = stripSqlComments(raw);
   return SEARCH_PATH_SET_CONFIG.test(text) || SET_CONFIG_DYNAMIC_NAME.test(text) || (SEARCH_PATH_STATEMENT.test(text) && !DDL_WITH_PATH_ATTRIBUTE.test(text));
 };
+// Recruit §8 (S8-1): extension objects live in `public` (database/boot-checks/database-boot-gate-rules.ts REQUIRED_EXTENSIONS),
+// so an unqualified one resolves only while `public` is on the search_path. A type after `::` or `AS`, or a function call,
+// with no qualifier and no `"`/`.`/word character right before it. `core.immutable_unaccent(` and `::public.citext` pass.
+//
+// Limits (review L-1 of #546, stated in THREAT-MODEL): the rule is lexical and works on a name list. It sees SQL text in any
+// case (lower-case SQL too), QueryBuilder fragments (where / andWhere / orWhere / having / select / addSelect / orderBy /
+// addOrderBy / groupBy / addGroupBy / setParameter-free text arguments) whatever keywords they hold, and string literals with
+// `--` inside them. It does NOT know column types, so an unqualified OPERATOR is flagged only where the text shows a citext
+// value: a bare comparison (=, <>, !=, LIKE, ILIKE, NOT LIKE, NOT ILIKE) right next to an explicit `public.citext` cast. A
+// comparison between two citext COLUMNS with no cast, and pg_trgm's operators (%, <->, <%, %>, <<->, <->>), are not seen:
+// under option P an unresolvable operator fails loudly (42883), and citext `=` / LIKE silently become text comparisons.
+const EXTENSION_TYPE = /(?:::|\bAS\s+)\s*"?citext"?(?![\w$"])/gi;
+// pgcrypto (every function it installs: digest, hmac, crypt, gen_salt, gen_random_bytes, encrypt / decrypt (+ _iv), every
+// pgp_* function, armor / dearmor) and unaccent / pg_trgm. gen_random_uuid is core (pg_catalog) since PostgreSQL 13: not listed.
+const EXTENSION_FUNCTION = /(?<![\w$."])"?(unaccent|similarity|word_similarity|strict_word_similarity|show_trgm|show_limit|set_limit|digest|hmac|crypt|gen_salt|gen_random_bytes|(?:en|de)crypt(?:_iv)?|pgp_[a-z_]+|armor|dearmor)"?\s*\(/gi;
+// A citext value compared with a bare operator: under P the citext operator (in public) is not found and PostgreSQL silently
+// compares as text (case-sensitive). `OPERATOR(public.=)` is the qualified form.
+const CITEXT_CAST = '(?:::\\s*"?public"?\\s*\\.\\s*"?citext"?(?![\\w$"])|\\bAS\\s+"?public"?\\s*\\.\\s*"?citext"?\\s*\\))';
+const BARE_COMPARISON = '(?:=|<>|!=|\\bNOT\\s+I?LIKE\\b|\\bI?LIKE\\b)';
+const OPERAND = '(?:\\$\\d+|:\\w+|\'(?:[^\']|\'\')*\'|\\$\\{[^}]*\\}|[\\w."]+)';
+const CITEXT_BARE_OPERATOR = new RegExp(
+  `(?<![<>!])${BARE_COMPARISON}(?!=)\\s*(?:\\(\\s*)?(?:CAST\\s*\\(\\s*)?${OPERAND}\\s*${CITEXT_CAST}|${CITEXT_CAST}\\s*\\)?\\s*${BARE_COMPARISON}(?!=)`,
+  'gi',
+);
+// `--` and `/* */` start a comment only OUTSIDE a string literal or a quoted identifier (review L-1: `'--'` hid the rest).
+const stripSqlCommentsOutsideLiterals = (text) => {
+  let out = '';
+  for (let i = 0; i < text.length; ) {
+    const c = text[i];
+    if (c === "'" || c === '"') {
+      let j = i + 1;
+      while (j < text.length && !(text[j] === c && text[j + 1] !== c)) j += text[j] === c ? 2 : 1;
+      out += text.slice(i, j + 1);
+      i = j + 1;
+    } else if (c === '-' && text[i + 1] === '-') {
+      while (i < text.length && text[i] !== '\n') i += 1;
+      out += ' ';
+    } else if (c === '/' && text[i + 1] === '*') {
+      const end = text.indexOf('*/', i + 2);
+      i = end < 0 ? text.length : end + 2;
+      out += ' ';
+    } else {
+      out += c;
+      i += 1;
+    }
+  }
+  return out;
+};
+const extensionSites = (raw) => {
+  const text = stripSqlCommentsOutsideLiterals(raw);
+  return [...text.matchAll(EXTENSION_TYPE)]
+    .map((m) => m[0].trim())
+    .concat([...text.matchAll(EXTENSION_FUNCTION)].map((m) => `${m[1]}(`))
+    .concat([...text.matchAll(CITEXT_BARE_OPERATOR)].map(() => 'OPERATOR'));
+};
+const extensionMessage = (e) =>
+  e === 'OPERATOR'
+    ? 'a citext value compared with a bare operator (under P it is a case-sensitive text comparison): write OPERATOR(public.=) / OPERATOR(public.~~) etc.'
+    : `${e} without a schema: write public.${e.replace(/^(?:::|AS)\s*/i, '').replace(/"/g, '')}`;
+// Lower-case SQL counts for this rule (review L-1); the table rules keep the upper-case SQLISH gate.
+const SQLISH_ANY_CASE = /\b(SELECT|INSERT|UPDATE|DELETE|WITH|FROM|JOIN|TRUNCATE|MERGE|WHERE|VALUES|RETURNING)\b/i;
+// QueryBuilder methods whose string argument is an SQL fragment with no keyword of its own (`qb.where('u.email = :e')`).
+const QB_FRAGMENT_METHODS = new Set(['where', 'andWhere', 'orWhere', 'having', 'andHaving', 'orHaving', 'select', 'addSelect', 'orderBy', 'addOrderBy', 'groupBy', 'addGroupBy']);
 const BUSINESS_TABLES_SPECIFIER = /(?:^|\/)business-tables(?:\.[cm]?[jt]s)?$/;
 const QB_METHODS = new Set(['from', 'into', 'update', 'delete', 'leftJoin', 'leftJoinAndSelect', 'innerJoin', 'innerJoinAndSelect',
   'leftJoinAndMapOne', 'leftJoinAndMapMany', 'innerJoinAndMapOne', 'innerJoinAndMapMany']);
@@ -201,6 +268,8 @@ function scanSource(rel, src, tables, entities) {
   const handled = new Set();
   const lineOf = (n) => sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
   const binder = SEARCH_PATH_BINDERS.includes(rel);
+  // String (or string-concatenation) nodes that are an argument of a QueryBuilder fragment method (review L-1).
+  const qbFragments = new Set();
   const schemaBinder = BUSINESS_SCHEMA_BINDERS.includes(rel);
   const add = (n, rule, detail) => sites.push({ file: rel, line: lineOf(n), rule, detail: detail.replace(/\s+/g, ' ').slice(0, 100) });
 
@@ -246,6 +315,7 @@ function scanSource(rel, src, tables, entities) {
     const refs = unverified;
     unverified = [];
     if (!binder && isSearchPathSwitch(text)) add(n, 'search-path-switch', text);
+    if (SQLISH_ANY_CASE.test(text) || qbFragments.has(n)) for (const e of extensionSites(text)) add(n, 'unqualified-extension', extensionMessage(e));
     if (!SQLISH.test(text)) return;
     for (const r of refs) add(n, 'other-qualified', `\${${r}} is not from const … = businessTables(manager), or is quoted`);
     const seen = new Set();
@@ -288,6 +358,7 @@ function scanSource(rel, src, tables, entities) {
     }
     if (t.isCallExpression(n) && t.isPropertyAccessExpression(n.expression)) {
       const method = n.expression.name.text;
+      if (QB_FRAGMENT_METHODS.has(n.expression.name.text)) for (const arg of n.arguments) qbFragments.add(arg);
       const recv = n.expression.expression.getText(sf).replace(/\s+/g, '');
       const [a0] = n.arguments;
       if (a0 && QB_METHODS.has(method) && (t.isStringLiteral(a0) || t.isNoSubstitutionTemplateLiteral(a0)) && P.qbTable.test(a0.text)) {

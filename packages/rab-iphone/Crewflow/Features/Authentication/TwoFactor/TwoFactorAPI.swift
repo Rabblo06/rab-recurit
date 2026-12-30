@@ -175,13 +175,48 @@ struct TwoFactorAPI {
         try await api.post("/auth/mfa/enrolment/confirm", body: CodeBody(code: code), as: RecoveryCodesResponse.self).recoveryCodes
     }
 
-    func regenerateRecoveryCodes(currentPassword: String?, code: String) async throws -> [String] {
-        try await api.post("/auth/mfa/recovery-codes", body: ProofBody(currentPassword: currentPassword, code: code), as: RecoveryCodesResponse.self).recoveryCodes
+    /// Owner rules R.2: a current authenticator code, and nothing else. 403
+    /// `STEP_UP_MFA_REQUIRED` / `STEP_UP_MFA_INVALID`, 409 `MFA_NOT_ENABLED`,
+    /// 429 `MFA_RATE_LIMITED` (tw-be's contract).
+    func regenerateRecoveryCodes(code: String) async throws -> [String] {
+        try await api.post("/auth/mfa/recovery-codes", body: CodeBody(code: code), as: RecoveryCodesResponse.self).recoveryCodes
     }
 
-    /// 204.
-    func disable(currentPassword: String?, code: String) async throws {
-        try await api.post("/auth/mfa/disable", body: ProofBody(currentPassword: currentPassword, code: code))
+    /// Owner rules R.1 (26 Dec 21:00): turning off your own two-factor signs you
+    /// out on all devices.
+    /// - 200 `{"signedOut": true}` → true: the server ended EVERY session of the
+    ///   account, this one included. The caller signs out now.
+    /// - 204 (an older server) → false: off, and this session stays.
+    /// Only a literal `true` counts; any other body is the 204 case (a revoked
+    /// session the app failed to notice still ends on its next 401). While the
+    /// organisation requires two-factor the server refuses (403
+    /// `MFA_REQUIRED_BY_ORGANISATION`).
+    func disable(currentPassword: String?, code: String) async throws -> Bool {
+        let answer = try await api.requestOptional(
+            .post,
+            "/auth/mfa/disable",
+            body: ProofBody(currentPassword: currentPassword, code: code),
+            as: TwoFactorDisableAnswer.self
+        )
+        return answer?.signedOut == true
+    }
+}
+
+/// The body of `POST /auth/mfa/disable` when there is one. Lenient on purpose:
+/// a missing, non-boolean or malformed `signedOut` reads as false, so a server
+/// that already turned two-factor off is never reported as a failure.
+struct TwoFactorDisableAnswer: Decodable {
+    let signedOut: Bool
+
+    private enum CodingKeys: String, CodingKey { case signedOut }
+
+    init(from decoder: Decoder) throws {
+        guard let container = try? decoder.container(keyedBy: CodingKeys.self),
+              let value = try? container.decode(Bool.self, forKey: .signedOut) else {
+            signedOut = false
+            return
+        }
+        signedOut = value
     }
 }
 
@@ -192,6 +227,9 @@ enum TwoFactorErrorText {
     static let wrongCode = "That code didn’t work. Check your authenticator app and try again."
     static let wrongProofCode = "That code didn’t work. Enter the current code from your authenticator app, or a recovery code."
     static let uncertain = "We couldn’t confirm this with Crewflow. Check your connection and try again."
+    /// Owner rules R.1: while the organisation's "Require two-factor" switch is
+    /// on, a member can't turn two-factor off.
+    static let requiredByOrganisation = "Your organisation requires two-factor authentication for your account, so it can’t be turned off."
     static let ssoOnly = "Your account signs in with Google or Microsoft. Confirming it’s you that way is only available in Crewflow on the web, so manage two-factor authentication there."
 
     static func message(for error: Error) -> String {
@@ -207,6 +245,9 @@ enum TwoFactorErrorText {
             return wrongProofCode
         case "STEP_UP_REQUIRED":
             return "Enter your current password to continue."
+        case "MFA_REQUIRED_BY_ORGANISATION", "MFA_REQUIRED_BY_POLICY":
+            // The second is an older server's name for the same refusal.
+            return requiredByOrganisation
         default:
             break
         }
@@ -216,5 +257,37 @@ enum TwoFactorErrorText {
             return wrongPassword
         }
         return apiError.userMessage
+    }
+
+    /// An older server still asking a code-only action (R.2) for a sign-in
+    /// window: signing in again opens one.
+    static let signInAgain = "For your security, sign out and sign back in, then try again."
+    static let codeNeeded = "Enter the 6-digit code from your authenticator app."
+    /// New recovery codes only (#579 review L-1): the server replaces the set
+    /// and then answers, so with no usable answer the old codes may be gone.
+    static let recoveryCodesUncertain = "We couldn’t confirm this. Your previous recovery codes may no longer work. Get new codes again now."
+
+    /// New recovery codes (R.2) take a code only, so no refusal points at a
+    /// password or offers a recovery code. No usable answer (no response, a
+    /// 5xx, or a 2xx that can't be read) may mean the set was already
+    /// replaced, so it says so (#579 review L-1).
+    static func codeOnlyMessage(for error: Error) -> String {
+        guard let apiError = error as? APIError else { return recoveryCodesUncertain }
+        if apiError.isUncertainOutcome { return recoveryCodesUncertain }
+        if case .decoding = apiError { return recoveryCodesUncertain }
+        switch apiError.code {
+        case "STEP_UP_MFA_INVALID", "MFA_CODE_INVALID":
+            return wrongCode
+        case "STEP_UP_MFA_REQUIRED":
+            return codeNeeded
+        case "STEP_UP_REQUIRED":
+            return signInAgain
+        default:
+            break
+        }
+        if case .forbidden(let payload) = apiError, payload.code == nil {
+            return signInAgain
+        }
+        return message(for: error)
     }
 }
