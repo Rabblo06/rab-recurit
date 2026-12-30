@@ -18,7 +18,15 @@ interface ProviderState {
 export interface OrganisationSettingsView {
   organisation: { id: string; name: string; slug: string; logoKey: string | null; timezone: string };
   authProviders: Record<ProviderKey, ProviderState>;
+  /** "Require two-factor" (owner 2026-12-26, like Twenty). Absent on a server without it: the row is not shown. */
+  twoFactorRequired?: boolean;
 }
+
+/** One answer for 403 and 404: a refusal never says whether the organisation exists. */
+const NOT_ALLOWED = 'You can’t change this setting.';
+
+/** A save answer that does not carry the switch as a boolean is not a confirmation. */
+class UnconfirmedSaveError extends Error {}
 
 const PROVIDERS: Array<{ key: ProviderKey; field: string; label: string }> = [
   { key: 'password', field: 'passwordAuthEnabled', label: 'Password' },
@@ -65,6 +73,7 @@ export default function OrganisationSettingsSection({ organisationId }: { organi
   const [generalErrors, setGeneralErrors] = useState<Partial<Record<GeneralField, string>>>({});
   const [slugError, setSlugError] = useState<string>();
   const [confirmPasswordOff, setConfirmPasswordOff] = useState(false);
+  const [confirmTwoFactorOn, setConfirmTwoFactorOn] = useState(false);
   const [confirmRemoveLogo, setConfirmRemoveLogo] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
   const progress = useUploadProgress('logo');
@@ -134,6 +143,31 @@ export default function OrganisationSettingsSection({ organisationId }: { organi
     onSuccess: (view) => applied(view),
     onSettled: () => setConfirmPasswordOff(false),
   });
+  /**
+   * Same route as the sign-in methods; the server re-checks the platform admin and audits the change. No optimistic
+   * flip. No "Try again" either: a retry must never be replayed against an organisation the admin has since switched
+   * to (the drawer also remounts this section per organisation).
+   */
+  const saveTwoFactor = useFeedbackMutation<OrganisationSettingsView, boolean>({
+    mutationFn: async (next) => {
+      const view = (await api.patch<OrganisationSettingsView>(`${base}/security`, { twoFactorRequired: next })).data;
+      if (typeof view?.twoFactorRequired !== 'boolean') throw new UnconfirmedSaveError('unconfirmed');
+      return view;
+    },
+    offerRetry: false,
+    successMessage: (view) =>
+      view.twoFactorRequired ? 'Two-factor authentication is now required.' : 'Two-factor authentication is no longer required.',
+    errorFeedback: {
+      fallback: 'Could not change the two-factor requirement. Please try again.',
+      messages: { forbidden: NOT_ALLOWED, not_found: NOT_ALLOWED },
+    },
+    onSuccess: (view) => applied(view),
+    // Success or not, show what the server holds now.
+    onSettled: () => {
+      setConfirmTwoFactorOn(false);
+      void qc.invalidateQueries({ queryKey: key, exact: true });
+    },
+  });
   const removeLogo = useFeedbackMutation<OrganisationSettingsView, void>({
     mutationFn: async () => (await api.delete<OrganisationSettingsView>(`${base}/logo`)).data,
     successMessage: 'Logo removed.',
@@ -166,7 +200,7 @@ export default function OrganisationSettingsSection({ organisationId }: { organi
 
   const org = data.organisation;
   const generalDirty = name.trim() !== org.name || timezone.trim() !== org.timezone;
-  const providersBusy = saveProviders.busy;
+  const providersBusy = saveProviders.busy || saveTwoFactor.busy;
   const logoBusy = uploadLogo.busy || removeLogo.busy;
 
   function submitGeneral(e: React.FormEvent) {
@@ -320,6 +354,22 @@ export default function OrganisationSettingsSection({ organisationId }: { organi
             </label>
           );
         })}
+        {typeof data.twoFactorRequired === 'boolean' && (
+          <label className="detail-info-row" style={{ cursor: 'pointer' }}>
+            <span className="detail-info-label">Require two-factor authentication</span>
+            <input
+              type="checkbox"
+              aria-label="Require two-factor authentication"
+              checked={data.twoFactorRequired}
+              disabled={providersBusy}
+              aria-busy={providersBusy || undefined}
+              onChange={(e) => {
+                if (e.target.checked) setConfirmTwoFactorOn(true);
+                else saveTwoFactor.submit(false);
+              }}
+            />
+          </label>
+        )}
       </div>
 
       <ConfirmDialog
@@ -331,6 +381,15 @@ export default function OrganisationSettingsSection({ organisationId }: { organi
         loading={providersBusy}
         onConfirm={() => saveProviders.submit({ passwordAuthEnabled: false })}
         onCancel={() => setConfirmPasswordOff(false)}
+      />
+      <ConfirmDialog
+        open={confirmTwoFactorOn}
+        title={`Require two-factor authentication for ${org.name}?`}
+        description="Everyone in this organisation who hasn’t set up two-factor authentication must do it at their next sign-in. No one is signed out now."
+        confirmLabel="Require two-factor"
+        loading={providersBusy}
+        onConfirm={() => saveTwoFactor.submit(true)}
+        onCancel={() => setConfirmTwoFactorOn(false)}
       />
       <ConfirmDialog
         open={confirmRemoveLogo}

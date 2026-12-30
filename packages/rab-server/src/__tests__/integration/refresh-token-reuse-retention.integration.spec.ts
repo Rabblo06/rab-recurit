@@ -30,6 +30,11 @@ import { integrationTestDatabaseReady } from '../../database/typeorm/core/integr
  * for `expires_at`/`family_expires_at`), then the REAL cleanup function and the REAL
  * `RefreshTokenService.rotate()` reuse-detection path (exercised end-to-end through the actual
  * `/rest/v1/auth/refresh` HTTP endpoint, not a unit mock) run against that backdated state.
+ *
+ * A10 (owner 2026-12-26, Twenty parity): refresh no longer rotates, so there is no reuse detection. What this file still
+ * proves is the retention half: a REVOKED row (signed out, admin revoke, password change, or a pre-A10 rotated row) is kept
+ * as evidence for 181 days, stays refused for the whole time, and is deleted only after that; a live session beside it is
+ * never touched. The "rotate once" steps became "revoke one session, keep another live".
  */
 const RUN = integrationTestDatabaseReady();
 const describeIfDb = RUN ? describe : describe.skip;
@@ -90,60 +95,48 @@ describeIfDb('refresh token reuse-detection evidence retention (P0 finalization 
     return rows.length > 0;
   }
 
-  it('a revoked token in a still-live 90-day family survives cleanup past 30 days, and replaying it still reuse-detects and revokes the family', async () => {
-    // staff defaults to the staff_app target → a 90-day family (session-policy.ts).
-    const { refreshToken: original } = await factory.loginTokens(staff);
+  const revokeRow = (token: string, ago: string) =>
+    adminDataSource.query(`UPDATE core.refresh_token SET revoked_at = now() - $2::interval, created_at = now() - $2::interval WHERE token_hash = $1`, [hashOf(token), ago]);
 
-    // Rotate once: `original` becomes revoked/replaced, a new successor is live. This is the
-    // "earlier token in the family was rotated" step.
-    const rotated = await refreshWith(original).expect(200);
-    const successor = rotated.body.refreshToken as string;
-    expect(await tokenRowExists(original)).toBe(true);
+  it('a revoked token survives cleanup past 30 days (the evidence still exists), stays refused, and a live session beside it is untouched', async () => {
+    const { refreshToken: revoked } = await factory.loginTokens(staff);
+    const { refreshToken: live } = await factory.loginTokens(staff);
 
-    // "More than 30 days pass" — backdate `original`'s revoked_at/created_at past the OLD 30-day
-    // window but comfortably inside the new 91-day one, and inside the family's real 90-day ceiling.
-    await adminDataSource.query(`UPDATE core.refresh_token SET revoked_at = now() - interval '40 days', created_at = now() - interval '40 days' WHERE token_hash = $1`, [
-      hashOf(original),
-    ]);
+    // "More than 30 days pass" since the revocation — past the OLD 30-day window, well inside the 181-day one.
+    await revokeRow(revoked, '40 days');
 
-    // "Cleanup runs."
     const result = await runCleanup();
 
-    // "The security evidence still exists."
-    expect(await tokenRowExists(original)).toBe(true);
-    // The successor (still live, never revoked) must never be touched by cleanup either.
-    expect(await tokenRowExists(successor)).toBe(true);
+    expect(await tokenRowExists(revoked)).toBe(true);
+    expect(await tokenRowExists(live)).toBe(true);
     // Nothing in this org should have been eligible for deletion yet — 40 days is well inside 181.
     expect(result.refresh_tokens_deleted).toBe(0);
 
-    // "Replay of that old token still triggers reuse detection and family revocation."
-    const replay = await refreshWith(original);
-    expect(replay.status).toBe(401);
-    expect(replay.body.message).toMatch(/reuse/i);
-
-    // Family revocation side effect: the legitimately-issued successor must now be dead too.
-    const successorAfterReuse = await refreshWith(successor);
-    expect(successorAfterReuse.status).toBe(401);
+    // Replaying the revoked token is refused and does not move its revocation time (so it cannot extend retention).
+    const [{ revoked_at: before }] = await adminDataSource.query(`SELECT revoked_at FROM core.refresh_token WHERE token_hash = $1`, [hashOf(revoked)]);
+    expect((await refreshWith(revoked)).status).toBe(401);
+    const [{ revoked_at: after }] = await adminDataSource.query(`SELECT revoked_at FROM core.refresh_token WHERE token_hash = $1`, [hashOf(revoked)]);
+    expect(after).toEqual(before);
+    // No family-wide side effect any more: the other session still renews, with its own token.
+    const renewed = await refreshWith(live);
+    expect(renewed.status).toBe(200);
+    expect(renewed.body.refreshToken).toBe(live);
   });
 
   it('cleanup DOES eventually delete a revoked token once it passes the 181-day retention boundary (WebSessionRetention1786717100000) — retention is not forever', async () => {
-    const { refreshToken: original } = await factory.loginTokens(staff);
-    const rotated = await refreshWith(original).expect(200);
-    const successor = rotated.body.refreshToken as string;
+    const { refreshToken: revoked } = await factory.loginTokens(staff);
+    const { refreshToken: live } = await factory.loginTokens(staff);
 
     // Past the 181-day boundary.
-    await adminDataSource.query(`UPDATE core.refresh_token SET revoked_at = now() - interval '182 days', created_at = now() - interval '182 days' WHERE token_hash = $1`, [
-      hashOf(original),
-    ]);
+    await revokeRow(revoked, '182 days');
 
     const result = await runCleanup();
 
-    expect(await tokenRowExists(original)).toBe(false);
+    expect(await tokenRowExists(revoked)).toBe(false);
     expect(result.refresh_tokens_deleted).toBeGreaterThanOrEqual(1);
-    // The still-live successor must survive even though its sibling row was just deleted.
-    expect(await tokenRowExists(successor)).toBe(true);
-    const successorStillWorks = await refreshWith(successor);
-    expect(successorStillWorks.status).toBe(200);
+    // The still-live session must survive even though another row of the same user was just deleted.
+    expect(await tokenRowExists(live)).toBe(true);
+    expect((await refreshWith(live)).status).toBe(200);
   });
 
   it('an EXPIRED (never revoked) token is retained past 30 days and deleted only once its own 181-day boundary passes', async () => {
