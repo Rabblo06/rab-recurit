@@ -87,6 +87,7 @@ export const SHIPPED_AUDIT_ACTIONS: Readonly<Record<string, SecurityAuditClassif
   // ── grants and revokes (accounts, membership, access) ───────────────────────────────────────────────────────────
   'platform_admin.granted': c('access_grant', 'critical'),
   'platform_admin.revoked': c('access_grant', 'critical'),
+  'platform.admin.access_changed': c('access_grant', 'critical'),
   'platform_admin.bootstrapped': c('access_grant', 'critical'),
   'user.created': c('access_grant'),
   'manager.ceo_created': c('access_grant', 'warning'),
@@ -119,6 +120,7 @@ export const SHIPPED_AUDIT_ACTIONS: Readonly<Record<string, SecurityAuditClassif
   'admin.inspect_ended': c('platform_admin'),
   'admin.inspect_mutation_refused': c('platform_admin', 'warning'),
   'admin.identity_assertion_refused': c('platform_admin', 'warning'),
+  'admin.inspect_refused': c('platform_admin', 'warning'),
   'admin.sessions_revoked': c('platform_admin', 'warning'),
   'admin.queue_jobs_retried': c('platform_admin', 'warning'),
   'admin.queue_jobs_deleted': c('platform_admin', 'warning'),

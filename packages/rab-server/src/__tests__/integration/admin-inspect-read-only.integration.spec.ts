@@ -72,7 +72,7 @@ describeIfDb('CF-02 Admin Inspect read-only, current authority and expiry (integ
       label: 'cf02',
     });
     [admin, target] = seeded.managers as [TestIdentity, TestIdentity];
-    adminToken = await factory.login(admin);
+    adminToken = (await factory.loginInspectReady(admin)).token; // AS-12: can_impersonate + own two-factor
   });
 
   afterAll(async () => {
@@ -183,7 +183,7 @@ describeIfDb('CF-02 Admin Inspect read-only, current authority and expiry (integ
   it('a demoted platform admin cannot inspect any more, and revocation ends the open inspect rows in the same transaction', async () => {
     const org = { id: admin.organisationId } as never;
     const second = await factory.createInternalManager(org, { platformAdmin: true, label: 'cf02b', permissions: [PermissionFlag.STAFF_CREATE, PermissionFlag.STAFF_VIEW] });
-    const secondToken = await factory.login(second);
+    const { token: secondToken } = await factory.loginInspectReady(second);
     const sessionId = await startInspect(secondToken, target.userId);
     expect((await profileAs(secondToken, sessionId)).body.id).toBe(target.userId);
 

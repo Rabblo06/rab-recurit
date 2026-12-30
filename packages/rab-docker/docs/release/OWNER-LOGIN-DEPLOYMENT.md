@@ -1032,6 +1032,8 @@ any of them.
 - **Granting or removing platform admin** needs the acting admin's own fresh authenticator code, so an admin who wants to
   add a second admin sets up two-factor first. **Keep at least two platform admins, both with two-factor**, so one can
   always issue a recovery code for, or reset, the other.
+  Admin Inspect also needs that second admin (owner H128 (b)): every admin starts without the Inspect right and no admin
+  can give it to themselves, so one admin gives it to the other (Admin panel, Platform admins, a fresh authenticator code).
 - **Payroll approval** still needs a fresh two-factor code (decision 5); an approver must have set it up.
 
 **Lost phone:** the person uses one of their own backup codes, or their CEO or a platform admin issues them a one-time
