@@ -368,7 +368,7 @@ export function FilterMenu({ fields, onSelect, active = [], label = "Add filter"
       </motion.span>
     </button>
     <motion.div className={styles.surface} style={{ left, width, height }}>
-      <motion.div ref={panel} id={panelId} className={styles.panel} role="dialog" aria-labelledby={titleId} tabIndex={-1} {...{inert: !open ? "" : undefined}} aria-hidden={!open || undefined} style={{ x: panelX }} onKeyDown={onPanelKeyDown}>
+      <motion.div ref={panel} id={panelId} className={styles.panel} role="dialog" aria-labelledby={titleId} tabIndex={-1} inert={!open} aria-hidden={!open || undefined} style={{ x: panelX }} onKeyDown={onPanelKeyDown}>
         <motion.div style={contentStyle}>
           <div className={styles.head}>
             <AnimatePresence initial={false}>
