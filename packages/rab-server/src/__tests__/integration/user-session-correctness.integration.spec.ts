@@ -156,7 +156,7 @@ describeIfDb('core.user_session correctness (P1B)', () => {
       expect(new Date(session!.absolute_expires_at as string).getTime()).toBe(new Date(token!.family_expires_at as string).getTime());
     });
 
-    it('4: manager_web session absolute deadline is 180d (Twenty-parity web sessions, owner decision 2026-10-14); eligible staff_app session is <=90d', async () => {
+    it('4: manager_web AND staff_app sessions both get the 180-day absolute deadline (owner 2026-12-26; phones were 90 d)', async () => {
       const mgr = await loginRaw(managerA.email, managerA.password, 'manager_web').expect(200);
       const stf = await loginRaw(staffA.email, staffA.password, 'staff_app').expect(200);
       const mgrSession = await userSessionRow(managerA.userId, decodeSid(mgr.body.accessToken));
@@ -165,38 +165,43 @@ describeIfDb('core.user_session correctness (P1B)', () => {
       const stfDays = (new Date(stfSession!.absolute_expires_at as string).getTime() - new Date(stfSession!.created_at as string).getTime()) / (24 * 60 * 60 * 1000);
       expect(mgrHours).toBeGreaterThan(180 * 24 - 0.01);
       expect(mgrHours).toBeLessThanOrEqual(180 * 24 + 0.01);
-      expect(stfDays).toBeLessThanOrEqual(90.01);
+      expect(stfDays).toBeGreaterThan(180 - 0.01);
+      expect(stfDays).toBeLessThanOrEqual(180.01);
     });
   });
 
-  // ================================================================================================ ROTATION
-  describe('refresh rotation', () => {
-    it('5: three successive refreshes keep the SAME user_session id — no new row is ever created', async () => {
+  // ================================================================================================ RENEWAL (A10)
+  describe('refresh renewal (no rotation, owner 2026-12-26)', () => {
+    it('5: three successive refreshes keep the SAME user_session id and the SAME refresh token — no new row of either kind', async () => {
       const login = await loginRaw(staffA.email, staffA.password, 'staff_app').expect(200);
       const sid = decodeSid(login.body.accessToken);
-      let refreshToken = login.body.refreshToken as string;
+      const refreshToken = login.body.refreshToken as string;
       for (let i = 0; i < 3; i++) {
         const res = await refreshWith(refreshToken).expect(200);
         expect(decodeSid(res.body.accessToken)).toBe(sid);
-        refreshToken = res.body.refreshToken;
+        expect(res.body.refreshToken).toBe(refreshToken);
       }
-      // id is the PRIMARY KEY — a second row for the same session is structurally impossible;
-      // this confirms the ORIGINAL row still exists (and so was never replaced) after 3 rotations.
       const session = await userSessionRow(staffA.userId, sid);
       expect(session).toBeDefined();
       expect(session!.id).toBe(sid);
+      const [{ n }] = await adminDataSource.query(`SELECT count(*)::int AS n FROM core.refresh_token WHERE family_id = $1`, [sid]);
+      expect(n).toBe(1);
     });
 
-    it('6: refresh-token reuse revokes the stable user_session (not merely the one rotated token)', async () => {
+    it('6: presenting the token again never revokes the session (no reuse detection); a revoked session never renews', async () => {
       const login = await loginRaw(staffA.email, staffA.password, 'staff_app').expect(200);
       const sid = decodeSid(login.body.accessToken);
-      const first = login.body.refreshToken as string;
-      await refreshWith(first).expect(200); // legitimate rotation
-      await refreshWith(first); // reuse — revokes the whole family/session
+      const token = login.body.refreshToken as string;
+      await refreshWith(token).expect(200);
+      await refreshWith(token).expect(200);
+      expect((await userSessionRow(staffA.userId, sid))!.revoked_at).toBeNull();
 
+      await authed(login.body.accessToken).expect(200);
+      await http().post('/rest/v1/auth/logout').set('x-client-platform', 'mobile').set('Authorization', `Bearer ${login.body.accessToken}`).send({ refreshToken: token }).expect(204);
+      expect((await refreshWith(token)).status).toBe(401);
       const session = await userSessionRow(staffA.userId, sid);
       expect(session!.revoked_at).not.toBeNull();
-      expect(session!.revoked_reason).toBe('reuse_detected');
+      expect(session!.revoked_reason).not.toBe('reuse_detected');
     });
   });
 
@@ -443,7 +448,7 @@ describeIfDb('core.user_session correctness (P1B)', () => {
       expect(new Date(after.idle_expires_at as string).getTime()).toBeLessThanOrEqual(new Date(after.absolute_expires_at as string).getTime());
     });
 
-    it('an idle-expired session cannot bypass denial by calling /auth/refresh — confirmed real bug, fixed in RefreshTokenService.rotate()', async () => {
+    it('an idle-expired session cannot bypass denial by calling /auth/refresh — confirmed real bug, fixed in RefreshTokenService.rotate() (now renew())', async () => {
       const login = await factory.loginTokens(staffA);
       const sid = decodeSid(login.accessToken);
       await withUserContext(staffA.userId, (manager) =>
@@ -457,28 +462,20 @@ describeIfDb('core.user_session correctness (P1B)', () => {
     });
 
     // ---------------------------------------------------------------------------------------- owner correction (overnight P2/P3 mandate)
-    it('a platform admin logging in through a MOBILE target still gets the strict manager_web idle policy, not the 7-day mobile one', async () => {
+    it('owner 2026-12-26: a platform admin logging in through a MOBILE target gets the same 30-day idle policy as everyone (was 30 minutes)', async () => {
       const platformAdminStaff = await factory.createStaff(org, { owner: managerA, label: 'idle-pa' });
       await factory.grantPlatformAdmin(platformAdminStaff.userId!);
       const login = await loginRaw(platformAdminStaff.email, platformAdminStaff.password, 'staff_app').expect(200);
       const sid = decodeSid(login.body.accessToken);
       const row = (await userSessionRow(platformAdminStaff.userId!, sid))!;
       const idleMs = new Date(row.idle_expires_at as string).getTime() - Date.now();
-      // Comfortably inside 30 minutes, nowhere near the 7-day mobile allowance — proves the
-      // privileged override won, not the row's own application_target='staff_app'.
-      expect(idleMs).toBeLessThan(31 * 60 * 1000);
-      expect(idleMs).toBeGreaterThan(0);
+      expect(idleMs).toBeGreaterThan(29 * 24 * 60 * 60 * 1000);
+      expect(idleMs).toBeLessThanOrEqual(30 * 24 * 60 * 60 * 1000);
     });
 
-    it('a role granted mid-session (promotion to platform admin) tightens the idle policy on the very next bump — nothing is retained from session creation', async () => {
+    it('owner 2026-12-26: a mid-session promotion to platform admin no longer shortens the idle window (there is no stricter admin class)', async () => {
       const login = await loginRaw(staffA.email, staffA.password, 'staff_app').expect(200);
       const sid = decodeSid(login.body.accessToken);
-      const atCreation = (await userSessionRow(staffA.userId, sid))!;
-      // Confirm the loose mobile policy applied at creation, before any promotion.
-      expect(new Date(atCreation.idle_expires_at as string).getTime() - Date.now()).toBeGreaterThan(60 * 60 * 1000);
-
-      // Force the bump throttle to actually fire (same >5-minute staleness every other bump test
-      // in this file uses), then promote, mid-session, to platform admin.
       await withUserContext(staffA.userId, (manager) =>
         manager.query(`UPDATE core.user_session SET last_seen_at = now() - interval '10 minutes' WHERE id = $1`, [sid]),
       );
@@ -487,7 +484,7 @@ describeIfDb('core.user_session correctness (P1B)', () => {
         await authed(login.body.accessToken).expect(200);
         const afterPromotion = (await userSessionRow(staffA.userId, sid))!;
         const idleMsAfterPromotion = new Date(afterPromotion.idle_expires_at as string).getTime() - Date.now();
-        expect(idleMsAfterPromotion).toBeLessThan(31 * 60 * 1000);
+        expect(idleMsAfterPromotion).toBeGreaterThan(29 * 24 * 60 * 60 * 1000);
       } finally {
         // This file's other tests share staffA — never leave a real identity permanently promoted.
         await adminDataSource.query(`DELETE FROM core.platform_admin WHERE user_id = $1`, [staffA.userId]);

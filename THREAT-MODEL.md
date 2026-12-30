@@ -16101,6 +16101,218 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
 - **SQL:** none.
 - **Tests:** `UpNext.paging.spec.tsx` (101 rows: the gap and the urgent offer at row 101 show; exactly 100: one request, row 100 used; 201 rows read with page 2 and exactly 200 stops at page 1; a pending request at row 101 is listed; empty queues show their empty states with one request each; the payroll month is read on open and again on a reopen inside 30 s; five minutes open re-reads shifts but not the payroll month; denial: no `payroll.view`, never requested; a 500 or 429 on page 2, a `{}`/`null`/HTML body from `/offers`, and page 2 repeating page 1's last row each show the Retry button, never an all-clear; a list past the page cap is walked once, not retried); `pagination.spec.ts` (non-list bodies on page 1 and page 2 reject; a repeated id rejects; a short page under `total` is accepted; rows without an id are kept).
 
+## 2026-12-26 — Sessions and refresh like Twenty: 180 days / 30 days idle for everyone, a 30-minute access token, refresh renews without rotating (ADMIN-SIGNIN-LIKE-TWENTY.md rows 7, 8, 10; owner decision 2026-12-26 and A10; lane tw-be PR 2, stacked on #464)
+
+- **Before:**
+  - Session lifetimes were per class. Manager web had 180 d absolute / 30 d idle. Staff and venue-manager phones had
+    **90 d / 7 d**. Platform administrators had **24 h / 30 min** on every target (`session-policy.ts`).
+  - The access JWT lasted 15 min.
+  - Every refresh rotated the refresh token under `FOR UPDATE`. It minted a successor, and set `replaced_by` and
+    `revoked_at` on the old row. A presented token that had already been rotated revoked the whole family and audited
+    `auth.refresh_reuse_detected`. Each row lived for at most 30 d (`REFRESH_TOKEN_TTL_MS`).
+  - A self-requested password reset link lasted 1 h. An email-change confirmation lasted 24 h.
+- **After:**
+  - One policy for every target and every caller: **180 d absolute / 30 d idle** (Twenty `SESSION_ABSOLUTE_LIFETIME` /
+    `SESSION_IDLE_TIMEOUT`, twenty-config/config-variables.ts:392, :402). The access JWT lasts **30 min**
+    (`ACCESS_TOKEN_EXPIRES_IN`, :373), still clamped to the session's absolute deadline.
+  - `POST /auth/refresh` **renews**. It share-locks the token row and then the session row (`FOR SHARE`). Since the
+    #499 security review (M1, below) every revoke path writes in that same order. It refuses a revoked, expired,
+    idle-expired or absolute-expired session, a missing session row once `USER_SESSION_ENFORCEMENT_CUTOVER` is on, or a
+    suspended organisation (platform admin exempt, as at sign-in); every expiry is decided by the database clock. It
+    returns a new access token and the **same** refresh token. Nothing is written. Twenty: renew-token.service.ts:30-107
+    (its per-user advisory lock at :68-85) and refresh-token.service.ts `verifyRefreshToken` at :30-90.
+  - A newly issued refresh-token row expires with its session (`expires_at = family_expires_at`).
+  - The self-requested reset link lasts 5 min (Twenty :158). The email-change link lasts 1 h (Twenty :149). The 48 h
+    invitation and admin-issued reset links are unchanged.
+- **Unchanged, and still the controls that carry the risk below:**
+  - Every request re-checks the session (`JwtAuthGuard` → `SessionValidityService`), so a revoke, sign-out, password
+    change, suspension or security-version bump takes effect on the very next request. The #464 cache is invalidated
+    after commit, its TTL is capped at 60 s, and a Redis outage falls back to PostgreSQL, never letting the request
+    through.
+  - The absolute deadline is fixed at sign-in and never slides. A refresh never extends idle time either; only real
+    activity does, and background polls and refreshes don't count (`platform-admin-idle-30min.integration.spec.ts`).
+  - The web refresh token sits in an HttpOnly cookie (`__Host-` in host mode) with Origin-checked refresh. Phones keep
+    it in Keychain or secure storage.
+  - A privilege grant still ends every session of the target (`privileged-grant-session-reset.ts`). This is stricter
+    than Twenty.
+  - Devices, "sign out of other devices" and "sign out everywhere" are unchanged.
+
+SECURITY TRADE-OFF (§4 item 3, "Long sessions"): sessions last up to 180 days, and end after 30 idle days, for everyone.
+- **Who it affects:**
+  - phone users, staff and venue managers: was 90 d / 7 d;
+  - platform administrators: was 24 h / 30 min, on every target;
+  - manager web is unchanged.
+- **Risk:** a stolen, shared or left-open device stays signed in for months. For a platform administrator that means
+  cross-organisation admin power from an unattended tab or a lost phone for up to 30 idle days. Before, it was 30
+  minutes.
+- **Mitigations:**
+  - revoke on the very next request (above);
+  - "sign out everywhere" and admin session revoke;
+  - the audit log;
+  - the per-organisation "Require two-factor" switch (PR 4);
+  - the admin-proxy option (PR 7);
+  - step-up re-authentication, which stays in place for its sensitive actions until H64 is decided.
+- **Owner decision 2026-12-26.** It reverses the 21 Nov platform-admin 24 h / 30 min limits, which are recorded in
+  docs/OWNER-QUEUE.md.
+
+SECURITY TRADE-OFF (§4 item 5, "No refresh rotation"): a refresh token stays the same for the whole session, and there is
+no reuse detection.
+- **Risk:** a stolen refresh token keeps working until its session is revoked, idles out or reaches its absolute
+  deadline (up to 180 days). Before, presenting a rotated-away token revoked the whole family, so a thief and the real
+  client racing each other would sign both out.
+- **Mitigations:**
+  - the token is a 256-bit random value, stored only as a SHA-256 hash;
+  - the web cookie is HttpOnly (`__Host-` in host mode). Note: in host mode the refresh cookie is `Path=/`
+    (`auth-cookie-policy.ts:148`, the `__Host-` contract), so the browser sends it with every request to the API host,
+    not only to `/auth/refresh`;
+  - refresh is Origin-checked, but that check covers only a cookie-presented token. A body-presented token is not a
+    browser credential; since BUG-028 (below) a body must be JSON and any present Origin must be trusted, so a cross-site
+    page can neither use nor plant one;
+  - phones keep the token in Keychain or secure storage;
+  - revoke is instant and "sign out everywhere" exists;
+  - the device list shows every live session.
+- **Detection is weaker (L3, #499 review):** renew writes nothing, so it records no IP address or user-agent, and the
+  `auth.refresh_reuse_detected` alert is gone. A thief renewing a stolen token looks exactly like the victim's own
+  session: the device list and login history show only the original sign-in. Recording the last renewal's IP and
+  user-agent on `user_session` is with the owner as an option (needs SQL); not built.
+- **A side effect that is a gain:** a client that lost a refresh response and retries is no longer signed out (the
+  "lost-response" case, `session-auth-correctness` test 11).
+- **The legacy-cookie migration window:**
+  - While `AUTH_COOKIE_LEGACY_MIGRATION_ENABLED` is on, the legacy `rab_rt` name now renews the same session repeatedly
+    instead of once, because the value is the same token.
+  - `__Host-` wins whenever both are sent, a duplicated legacy cookie is still refused, and sign-out ends both names.
+  - Anyone able to plant a legacy cookie could already have planted it once before this change.
+- **Kept as data, not dropped:**
+  - Nothing writes `refresh_token.replaced_by` or the `auth.refresh_reuse_detected` audit action any more. Both are kept,
+    and flagged in tw-be-SQL-DRAFT.md TW-1.
+  - Rows rotated before this change keep their history and are refused if presented.
+  - A live row issued before this change keeps its own `expires_at` (at most 30 d after its last rotation). There is no
+    backfill, so such a session signs in again once that row expires.
+- **Owner decision A10, 2026-12-26** ("replaced, same as Twenty"). The 12-19 grace-window idea is withdrawn.
+
+- **Five layers:** a refresh is pre-auth, then bound:
+  - the `core.auth_find_refresh_token_org` SECURITY DEFINER lookup;
+  - `runInTenantContext` for the token's own organisation;
+  - the service checks (deleted user, application target, role access, member without a workspace, suspension);
+  - RLS on `refresh_token` and `user_session`, with the runtime role unchanged.
+  No new table, column, grant or policy is added.
+- **SQL:** runtime statements only (tw-be-SQL-DRAFT.md TW-1a–1d, approved by the lead and waiting for the owner). No
+  migration.
+- **Tests:**
+  - **Unit:**
+    - `session-policy.spec.ts`: one policy, fail-closed on an unknown target, no admin override, 30-minute access token.
+    - `refresh-token.service.spec.ts`: `FOR SHARE` lock order; nothing written; the same token renews twice; each refusal
+      (revoked, rotated pre-A10, `replaced_by` only, row expired, family expired, session revoked, idle, absolute by
+      database clock) revokes nothing; suspension; the single-connection rule.
+    - `auth.service.single-connection.spec.ts`: the same refresh token comes back, with no insert.
+  - **Integration:**
+    - `auth-abuse-cases`: same token back; three concurrent renewals with one row; a signed-out session is refused, and
+      another session of the same user is untouched with no reuse audit; the 180-day refresh cookie.
+    - `session-auth-correctness` AUTH-01 and AUTH-02: five concurrent renewals; logout racing refresh ends signed out;
+      a revoke stops both access tokens.
+    - `user-session-correctness`: phones and admins get 180 d / 30 d; a promotion no longer shortens idle.
+    - `platform-admin-idle-30min`: a 30-day window, and background activity never extends it.
+    - `refresh-pool-deadlock`: every presentation 200 on a 3-connection pool.
+    - `wave2-auth-cookies-keys`: same-value cookie, legacy rename, sign-out ends both names.
+    - `refresh-token-revoke-first-wins` and `refresh-token-reuse-retention`: a refused replay never moves `revoked_at`;
+      181-day retention.
+    - `lane-d-session-policy-evidence` test 3.
+
+- **#499 security review fixes (2026-12-26; tw-be-SQL-DRAFT.md TW-1 revision 2):**
+  - **M1, deadlock (Medium):** admin "sign out everywhere" (`admin-users.service.ts`), admin MFA reset
+    (`mfa-management.service.ts`) and password-sign-in-disabled (`password-session-revocation.service.ts`, which also
+    row-locked every session first) wrote `user_session` before `refresh_token`, the reverse of renew's lock order. A
+    concurrent refresh and one of these deadlocked (40P01), often aborting the security action. Fix: one order
+    everywhere, `refresh_token` then `user_session`; the password path reads its session list without a row lock and
+    counts only sessions it actually ended. Chosen over Twenty's per-user advisory lock: no extra lock per renewal, and
+    no one-lock-per-user on organisation-wide revokes (which could exhaust the lock table for a large organisation);
+    `session-revoke-lock-order.arch.spec.ts` keeps any new path from reversing the order.
+  - **L1:** renew decides token expiry in SQL (`expires_at <= now() OR family_expires_at <= now()`) and refuses a
+    missing session row when the cutover is on (the rule `SessionValidityService` already applies); `renew()` fails
+    closed when not told otherwise.
+  - **L2:** password-reset links are issued with `now() + make_interval(secs => n)` and consumed with one
+    `UPDATE … SET used_at = now() WHERE … AND used_at IS NULL AND expires_at > now()`, so the API clock can neither
+    shorten nor stretch the 5-minute link. Admin-issued links stay 48 h (owner question pending).
+  - **BUG-028 (pre-existing, more serious without rotation):** `POST /auth/refresh` had no provenance guard, although
+    `cookie-csrf.util.ts` said the rule covered it. A cross-site HTML form posting `refreshToken=<attacker's token>`
+    (urlencoded; Nest's default body parser reads it; the body path skipped the Origin check) was renewed and the
+    response SET the attacker's refresh cookie in the victim's browser: login CSRF into the attacker's session.
+    Confirmed by reading the code path (`resolvePresentedRefreshToken` → `respondWithTokens` sets the cookie for any
+    non-mobile caller); the regression test below fails on c70b8b6fb. Fix: `RefreshRequestProvenanceGuard` — any body
+    must be `application/json` (415), a present Origin must be trusted (403); the web client's body-less cookie refresh
+    and the phones' JSON body refresh are unchanged.
+  - **Tests:** `refresh-renew-lock-order.integration.spec.ts` (each of the three paths raced against a real renewal on
+    two connections, the revoke observed waiting on the renewal: no 40P01, the revoke commits, the next refresh is 401;
+    token expiry by the database clock; missing session row with and without the cutover; reset link −1 s refused,
+    +60 s accepted, single use); `session-revoke-lock-order.paths.spec.ts` (statement order per path and per
+    `RefreshTokenService` revoke method); `session-revoke-lock-order.arch.spec.ts`; `refresh-token.service.spec.ts`
+    (database-clock expiry, missing-row rule); `cookie-csrf.util.spec.ts` and `origin-trust.integration.spec.ts`
+    (BUG-028: form, text/plain and untrusted-Origin JSON refused with no cookie; web and phone refresh still work).
+  - **Known pre-existing race (H71, #499 re-review L-B; history, closed below by H71 (a)):** a password
+    sign-in that runs while a CEO or platform admin turns "password sign-in" off for the organisation can still issue a
+    new password session. `completeLogin` reads `password_auth_enabled` without a lock, so a sign-in that read `true`
+    commits its session after the change, and `PasswordSessionRevocationService` (which ran inside the change's
+    transaction) does not see that later session. The window is one sign-in's duration; the session stays live until it
+    is revoked or expires. Proposed fix (SQL, owner review first): read the setting with
+    `SELECT password_auth_enabled FROM core.organisation WHERE id = $1 FOR SHARE` inside the login transaction, so the
+    change waits for in-flight sign-ins and its revocation sees them.
+
+## 2026-12-26 — Admin sign-in like Twenty, PR 2 (#499) follow-ups: H71 race closed, H69 (1b) renew audit, H65 login hand-over 15 minutes one use (TW-9)
+
+- **H71 (a), owner 2026-12-26 — the race above is closed.** `AuthService.completeLogin` now re-reads the switch in the
+  transaction that creates the session: `SELECT password_auth_enabled FROM core.organisation WHERE id = $1 FOR SHARE`
+  (the exact owner-approved text). The switch-off (`OrganisationAuthProvidersService.update`) UPDATEs the organisation row
+  first and then revokes the organisation's password sessions in the same transaction, so the two are ordered:
+  - the switch-off holds the row: the sign-in waits on the share lock, then reads `false` and is refused with the same
+    401 as a wrong password; the session transaction rolls back (no session, no success row); the refusal row in
+    `login_history` and the `auth.password_sign_in_provider_disabled` audit are written afterwards on their own;
+  - the sign-in holds the row: the switch-off's UPDATE waits for it, then its revocation scan (a later statement) sees
+    the committed session and revokes it.
+  - Same predicate as the pre-check (deployment switch, organisation switch, mobile-workforce exemption), so the two can't
+    disagree. Lock order: the login takes no lock that the switch-off holds before its UPDATE, so there is no cycle.
+  - **Abuse cases / tests:** `password-sign-in-switch-race-h71.integration.spec.ts` (two connections, both orders, the
+    waiting backend seen in `pg_stat_activity`; uniform 401; no live session left; audited; ordinary sign-in unchanged).
+- **H69 (1b), owner 2026-12-26 — a renew from a new client is audited** (SQL draft TW-10, approved by the owner as
+  part of H88, 27 Dec 18:30).
+  - Threat: without rotation, a stolen refresh token renewed elsewhere looked like the victim's own session.
+  - Control: the renew's last transaction reads `SELECT host(ip_address) AS ip, user_agent FROM core.user_session
+    WHERE id = $1` (tenant-bound, RLS) and, when the request's IP or user agent differs from the sign-in values, writes
+    one `auth.session_renewed_from_new_client` audit row (shipped off-host, `login`, `warning`) with
+    `{ sessionId, ipChanged, userAgentChanged, ip, userAgent }` (user agent cut to 512). Detection only; the renew
+    succeeds.
+  - Limits: compared with the sign-in client, not the last renew (no column), so a roaming phone writes one row per renew
+    from the other network; a thief copying the user agent from the same NAT address is not seen; NULL sign-in values
+    (older rows) are not compared.
+  - **Abuse cases / tests:** `session-renew-new-client-audit-h69.integration.spec.ts` (same client: nothing; another
+    user agent: one row in the right organisation; another IP: `ipChanged`; a refused renew: nothing);
+    `renew-client-change.spec.ts`.
+- **H65 / H85, owner 2026-12-26 — the cross-host login hand-over lives 15 minutes, one use, like Twenty** (TW-9,
+  SQL-REVIEW §115, migration `LoginHandoffFifteenMinutes1786724590000`). Twenty: `LOGIN_TOKEN_EXPIRES_IN = '15m'`
+  (`twenty-config/config-variables.ts:440`), one use (`auth/token/services/login-token.service.ts:92-110`, called at
+  `auth/auth.resolver.ts:509, 560, 980, 993`). Only the ceiling changes (table CHECK and the `login_handoff_create`
+  clamp, 60 s → 900 s; `AUTH_LOGIN_HANDOFF_TTL_SECONDS` default 30 → 900, max 900). Burn-first single use, audience,
+  workspace, suspension, security-version and live-source-session checks, the cap of 5 live hand-overs per user, RLS
+  (ENABLE + FORCE), policies and grants are unchanged. The four migration statements that §115 did not hold verbatim (the
+  `down()` count `SELECT count(*)::int AS n ...`, the `SET LOCAL ROLE rab_secure_owner` / `RESET ROLE` switch, the
+  `pg_has_role` pre-check and the catalogue post-condition) were approved as built by the owner, H121, 27 Dec 22:40
+  (SQL-REVIEW §126); no SQL text changed.
+
+  **SECURITY TRADE-OFF (H65, owner-chosen to match Twenty).**
+  - *Convenience chosen:* a hand-over link stays usable for up to 15 minutes instead of 30 seconds (60 s ceiling).
+  - *What it costs:* a link that leaks (browser history on a shared machine, a proxy or access log, a screenshot, an
+    extension reading the URL fragment) can be redeemed by someone else for up to 15 minutes, if the real user has not
+    redeemed it first.
+  - *What still bounds it:* one use (the first redeemer wins, any other attempt is 401 and the row is burned); only on the
+    one workspace host it was minted for; dead the moment the user signs out of the source session, changes password or
+    two-factor (security version), is suspended, or the workspace is renamed; the secret is 256-bit and stored only as
+    SHA-256; at most 5 unused live hand-overs per user (a 6th is 429).
+  - *Side effect:* with 15 minutes, a user who starts the hand-over 5 times without finishing gets 429 until one expires.
+  - *Veto option:* keep 30 seconds (H65 a), or lower `AUTH_LOGIN_HANDOFF_TTL_SECONDS` (10–900) per deployment.
+  - **Tests:** `login-handoff-fifteen-minutes-sql.spec.ts` (the function is the frozen one but for the clamp; no RLS,
+    policy, grant, owner or data statement; the post-condition refuses each drift); `w45-db5-schema.integration.spec.ts`
+    (clamped to 15 minutes; 901 s refused by the CHECK); `login-handoff-wave4.integration.spec.ts` and
+    `lane-d-login-handoff-peek.integration.spec.ts` (expiry and replay still refused).
+
 ## 2026-12-26 — BUG-032 / H78: Settings → Members → Roles names the organisation in its role and holder queries (layer 3), not only RLS (branch fix/role-queries-org-predicate; SQL pending owner review H78)
 
 - **Gap (found by #494's separate security review, Info):** `RoleService.list()` read `core.role` with no `WHERE` at all, and the holder-count statement (`memberCountsTx`) joined `core.user_role` to `core.workspace_membership` with no organisation predicate. Tenant isolation for these reads rested on RLS alone (`role_tenant`, `user_role_select`, the membership policies): one of the five layers. Not a live disclosure, since RLS on the runtime login (`crewflow_app`, no BYPASSRLS) already hides another organisation's rows, but a single-layer control is not implemented by CLAUDE.md's rule.
@@ -16295,6 +16507,52 @@ Reversal:   set CREWFLOW_WORKER_EMPTY_DB_WAIT_SECONDS=0 (the previous behaviour)
     success row or cookie, and one audit row.
   - `lane-d-mobile-mfa.integration.spec.ts`: an enforced manager's mobile enrol challenge now needs the token, and a
     build without it gets `CLIENT_UPDATE_REQUIRED` and no session.
+
+## 2026-12-27 — BUG-002 prerequisite: a trusted Origin may act with the cookie only on its own workspace address (stacked on #499; branch tw-be/pr2b-cookie-origin-own-workspace; no SQL)
+
+**Security finding (§5.8).** The KNOWN GAP pinned by `bug-001-one-address.integration.spec.ts` (`it.failing`, BUG-002 / L1b).
+
+- **Severity:** MEDIUM once `WORKSPACE_SUBDOMAIN_ORIGIN_TRUST_ENABLED=true` (off in production today, so not reachable
+  there yet); needs the victim to open a page on another workspace's address.
+- **Actor → action → consequence:** a page on workspace B's address (`https://b.<base>`) → a cookie-authenticated unsafe
+  request to workspace A's address (`https://a.<base>/rest/v1/...`). The two addresses are SAME-site, so the browser
+  sends A's Lax session cookie, and B's origin is trusted (it is a READY workspace origin) → before this change the
+  guard accepted the Origin. `/auth/logout` (exempt from the host-consistency interceptor) signed the victim out of A, and
+  other mutations were refused only later, by the interceptor's 404.
+- **Where:** `auth/guards/jwt-auth.guard.ts` (the cookie CSRF check), `auth/controllers/auth.controller.ts`
+  `assertTrustedOriginForCookieAuth` (`/auth/refresh` with the refresh cookie), `auth/guards/credential-request-provenance.guard.ts`
+  `RefreshRequestProvenanceGuard`, and `auth/controllers/oauth-handoff.controller.ts` (`/auth/oauth/complete` and
+  `/cancel`: a simple, no-preflight POST carrying only the handoff cookie, so a sibling page could finish or throw away
+  the victim's own pending Google / Microsoft sign-in on A's address; #584 review L-1).
+- **Root cause:** "is this Origin trusted?" was answered globally. The rule that binds an origin to the address it may
+  read from already existed for CORS (`WorkspaceHostResolverService.originMayReadRequestHost`, W6-E2E-03), but the cookie
+  checks did not use it.
+- **Fix:** one pure rule, `workspace-host/origin-host-policy.ts` `originMayActOnRequestHost(origin, req, env)`. On a
+  workspace address, only that workspace's own origin and the configured platform origins (CORS_ORIGINS) may act; the
+  default, app or API host and host-routing-off are unchanged. A request the edge Worker proxied without a forwarded
+  host, or with an ambiguous or malformed host, is refused rather than read as the default host (#584 review I-1). The
+  CORS check now delegates to it, and the four cookie checks above require
+  `isTrustedOrigin(origin) && originMayActOnRequestHost(...)` (a missing Origin is refused on the OAuth handoff, as before). Answer: 403 "Untrusted origin.", the
+  same as any other untrusted Origin, before any work.
+- **Not changed:** `CredentialRequestProvenanceGuard` (login and the login handoff, which is BUG-002's own PR's lease): a
+  JSON login from a sibling page needs a CORS preflight, which the same rule already refuses on a workspace address. The
+  login handoff code is untouched (BUG-002's #571). `ACCOUNTS_URL` alone is not a mutation origin on a workspace
+  address; it must also be in `CORS_ORIGINS` (fails safe; deploy guide `DIGITALOCEAN.md`, #584 review I-3).
+- **Five layers:** a pre-session transport control; guard and controller only, no tenant data read. Nothing loosened: a
+  request that passed before passes now only if it also passes the new binding.
+- **SQL:** none.
+- **Regression tests:**
+  - `bug-001-one-address.integration.spec.ts`: the `it.failing` KNOWN GAP is now a passing test: a sibling workspace
+    origin gets 403 on a cookie PATCH and on `/auth/logout` on another workspace address, the session survives, and its
+    own address may still act;
+  - the same spec: a sibling origin gets 403 on `POST /auth/oauth/complete` and `/cancel` on another workspace address,
+    with no cookie set; its own origin is not refused;
+  - `workspace-host/origin-host-policy.spec.ts`: own origin, sibling (refused), look-alike and `null` (refused),
+    configured platform origin, default host and routing off (unchanged); host inputs (#584 review I-2): edge-proxied
+    with a forwarded host, edge-proxied with none or an ambiguous one (refused), edge-configured direct request, a
+    malformed or repeated Host (refused), `X-Forwarded-Host` from an untrusted peer (ignored) and from a trusted proxy;
+  - `auth/guards/credential-request-provenance.guard.spec.ts`: refresh from a sibling origin is 403; own origin, platform
+    origin, no Origin and the default host still pass.
 
 ## 2026-12-27 — Phase B M3: a Venue Manager's default lists are 90 days back plus all future work (owner H40 A, SQL-REVIEW-DB-PRS.md §98 A exactly as written; branch mb/m3-vm-90-day-window; runtime predicate only, no DDL)
 
@@ -16828,6 +17086,34 @@ is unchanged; an organisation holding a reserved slug re-saves it (200), cannot 
 move to a free one. Unit `organisation-onboarding-slug.spec.ts`: exactly 50 queries then the 409; the 50th candidate;
 the `org-` prefix (including the bare stems `API`/`WWW`/`Crewflow` on the first query); the exact-label `-2`; the
 `organisation` fallback.
+
+## 2026-12-27 — Web: two tabs signing in at once (BUG-040; cross-tab identity; client only, no SQL, no server change)
+
+- **Surface:** `packages/rab-front/src/shared/api.ts` (the BroadcastChannel identity handler, `withAuthLock`, `resolveIdentityViaCookie`), `src/features/auth/Login.tsx`, `src/features/auth/mfa/MfaChallengeStep.tsx`, and the exchange POSTs in `src/features/auth/LoginHandoffLanding.tsx` and `OAuthCallbackComplete.tsx`. No new stored data, no new route, no new message type.
+- **What went wrong (main run 52080282808, `session-race.spec.ts` "multi-tab race 4"):** tab B signed in first and broadcast its identity; tab A, still on /login with its own sign-in waiting on the cross-tab Web Lock, had no identity yet and adopted B's. A's own sign-in then moved the cookie on; B re-resolved and broadcast A's identity; tab A, whose store still held B's, did the identity-mismatch reload while its URL was still /login, and /login never sent a signed-in visitor on. No identity mixing (the server's session fencing held), but the tab was stuck on the sign-in page with a valid session.
+- **Fix (a), the hold:** while one of this tab's own sign-in steps is in flight (the password POST, the second-factor verify or enrolment confirm, the handoff and OAuth exchanges, from the moment each waits for the lock; and the `/auth/me` read-back that finishes a sign-in), an identity broadcast from another tab is neither adopted nor turned into a reload. The tab's identity is decided by its own `/auth/me` read-back, from the cookie the browser holds at that moment. A logout broadcast is handled before the hold check and is never held. Lock calls that are not a sign-in (logout, refresh, devices) hold nothing off. Outside a hold nothing changed: a tab with no identity adopts a broadcast, a tab with a different identity reloads.
+- **The hold is checked when it ends and is bounded (#574 review L1):** the newest dropped broadcast is kept. When the last hold ends (one task later, so the steps of one sign-in count as one) and it names another session than the tab now has, `/auth/me` is read once, as an automatic request, and that answer is handled exactly as the broadcast would have been: adopted when the tab has no identity or the same user, a full reload when the identity really moved on. A failed read changes nothing; the 401 path handles an ended session as before. Reading `/auth/me` instead of trusting the dropped message keeps the BUG-040 race closed. A hold lasts at most 120 s (`OWN_SIGN_IN_HOLD_MAX_MS`, the longest request timeout the web client sets; no auth request has one). The limit ends only the hold, never the request.
+- **Fix (b), like Twenty** (`twenty-front/src/modules/app/hooks/usePageChangeEffectNavigateLocation.ts:192-209`, behaviour only): /login acts once, on the first settled session status. That is usually SessionBootstrap's cookie `/auth/me`, but it can be another tab's identity broadcast that this tab, with no identity yet, adopted first. Authenticated goes to "/" (or "/set-password" when `/auth/me` says the password must be reset); signed out or unreachable stays. The targets are fixed; `returnTo` is not read. This is navigation only: the route guards and the server still decide what the session may see (must-reset is the server's `MustResetPasswordGuard`). Never during the page's own sign-in or second-factor step, which navigates itself.
+- **Actor → action → consequence considered:**
+  - Another tab (or a script in another same-origin tab) broadcasts an identity while this tab signs in → not adopted; this tab's `/auth/me` decides, and the end-of-hold check catches a real move. A broadcast cannot make this tab show or act as someone else.
+  - Another tab signs out during a hold → this tab signs out at once, as before.
+  - A sign-in step that never answers → broadcasts are handled again after 120 s.
+  - Between this tab's `/auth/me` answer and the end-of-hold check, the tab believes the identity it just read. Every request still carries `X-Crewflow-Expected-Session-Id`; the server refuses a request whose cookie session differs, and responses captured under the old identity are rejected (`shouldAcceptResponse`). Fail closed.
+  - A signed-in visitor opens /login (any `returnTo`) → sent to "/" or "/set-password" only; no open redirect, no account switch.
+- **Tests:**
+  - `src/shared/lib/cross-tab-sign-in.spec.ts` runs the real `api.ts` against a fake BroadcastChannel and a recording adapter (16 cases):
+    - the hold: during the pending POST and the read-back; ended by a failed sign-in, a wrong second-factor code, a refused enrolment confirm, and a read-back answered 401 or 503; a non-sign-in lock call holds nothing off;
+    - a logout broadcast during a hold still signs the tab out;
+    - after the sign-in, a different identity still reloads; with no sign-in, a no-identity tab adopts as before;
+    - the end-of-hold check: Z dropped and the re-read shows Z → one reload; it shows A → none; a dropped broadcast for the tab's own session → no re-read; a failed re-read → no change;
+    - the 120 s bound, with the request still pending.
+  - `src/features/auth/LoginSignedInRedirect.spec.tsx`:
+    - valid session → "/" (after mount or on arrival), and `?returnTo=//evil.example` still → "/";
+    - must reset → "/set-password";
+    - signed out stays, and a later status change is not a second decision; unavailable stays;
+    - never during the page's own sign-in.
+  - `MfaChallengeStep.spec.tsx`, `LoginHandoffLanding.spec.tsx` and `OAuthCallbackComplete.spec.tsx` pin the `ownSignIn` mark on the verify, enrolment confirm and exchange calls.
+  - The e2e "multi-tab race 4" is unchanged.
 
 ## 2026-12-26 — Sign-in limits like Twenty: (email, IP) 10, IP 50, email 100 per 15 minutes; refund on success; refill on reset (ADMIN-SIGNIN-LIKE-TWENTY.md row 6; owner decision 2026-12-26; lane tw-be PR 3; SQL: only the TW-6 email fold, see the H75 entry below)
 
