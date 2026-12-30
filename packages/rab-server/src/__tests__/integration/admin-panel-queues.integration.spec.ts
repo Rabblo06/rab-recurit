@@ -21,7 +21,7 @@ import { integrationTestDatabaseReady } from '../../database/typeorm/core/integr
  * Crewflow Platform Admin Panel — queue jobs against REAL Redis/BullMQ (D7, plan §6):
  *  - job lists carry ids, timestamps, attempts and a safe error CLASS only — never `data`, the failure message or tokens;
  *  - retry: failed jobs on rab-email/rab-push and the scan queues; a job that is not failed is a no-op; scheduler
- *    (repeat) ids are refused; step-up + reason required; audited;
+ *    (repeat) ids are refused; a reason required (no step-up since owner H87); audited;
  *  - delete: completed/failed on scan queues only; rab-email/rab-push delete refused; nothing at all on
  *    rab-shift-statements (payroll); an unknown queue is 404.
  * The queues run under an ISOLATED per-run prefix (the service's real D7 definitions, only the prefix swapped) so this
@@ -163,13 +163,15 @@ describeIfDb('admin panel queues (integration, real BullMQ)', () => {
     expect((await http().get('/rest/v1/admin/queues/no-such-queue/jobs?state=failed').set(bearer(adminToken))).status).toBe(404);
   });
 
-  it('ABUSE retry: a stale session is refused 403 STEP_UP_REQUIRED and the job stays failed', async () => {
-    const stale = await factory.login(admin, { applicationTarget: 'manager_web' });
-    const sid = (JSON.parse(Buffer.from(stale.split('.')[1]!, 'base64url').toString('utf8')) as { sid: string }).sid;
-    await app.get(AuthCacheRedisClientProvider).client.del(`crewflow:test:step-up:${sha256(sid)}`);
-    const res = await http().post('/rest/v1/admin/queues/rab-email/jobs/retry').set(bearer(stale)).send({ jobIds: [failedEmailJob.id], reason: 'stale' });
-    expect(res.status).toBe(403);
-    expect(res.body.code).toBe('STEP_UP_REQUIRED');
+  it('ABUSE retry / delete (owner H87: no step-up any more): a non-admin is refused 403 at the guard AND at the service (a direct call); the job stays failed', async () => {
+    const nonAdmin = await factory.createInternalManager(await factory.createOrganisation('apqnon'), { permissions: 'all', label: 'apqnon' });
+    const token = await factory.login(nonAdmin, { applicationTarget: 'manager_web' });
+    expect((await http().post('/rest/v1/admin/queues/rab-email/jobs/retry').set(bearer(token)).send({ jobIds: [failedEmailJob.id], reason: 'not an admin' })).status).toBe(403);
+    expect((await http().post('/rest/v1/admin/queues/crewflow-scan-email/jobs/delete').set(bearer(token)).send({ jobIds: [failedEmailJob.id], reason: 'not an admin' })).status).toBe(403);
+    const service = app.get(AdminQueuesService);
+    const direct = { userId: nonAdmin.userId, organisationId: nonAdmin.organisationId, workspaceId: null };
+    await expect(service.retryJobs(direct as never, 'rab-email', [failedEmailJob.id], 'direct call')).rejects.toMatchObject({ status: 403 });
+    await expect(service.retryJobs({ ...direct, userId: admin.userId, organisationId: admin.organisationId, inspectedBy: randomUUID() } as never, 'rab-email', [failedEmailJob.id], 'inspect')).rejects.toMatchObject({ status: 403 });
     expect(await failedEmailJob.getState()).toBe('failed');
   });
 
@@ -196,9 +198,13 @@ describeIfDb('admin panel queues (integration, real BullMQ)', () => {
   });
 
   it('retry: the failed job is re-queued once; a not-failed job is a no-op; scheduler ids refused; audited with queue + reason', async () => {
+    // Owner H87: no step-up. The admin's session is older than the step-up window (its grant removed) and still retries.
+    const stale = await factory.login(admin, { applicationTarget: 'manager_web' });
+    const sid = (JSON.parse(Buffer.from(stale.split('.')[1]!, 'base64url').toString('utf8')) as { sid: string }).sid;
+    await app.get(AuthCacheRedisClientProvider).client.del(`crewflow:test:step-up:${sha256(sid)}`);
     const res = await http()
       .post('/rest/v1/admin/queues/rab-email/jobs/retry')
-      .set(bearer(adminToken))
+      .set(bearer(stale))
       .send({ jobIds: [failedEmailJob.id, waitingEmailJob.id, 'repeat:crewflow-scan:1', 'missing-job'], reason: 'Provider rate limit cleared' });
     expect(res.status).toBe(200);
     expect(res.body.done).toEqual([failedEmailJob.id]);

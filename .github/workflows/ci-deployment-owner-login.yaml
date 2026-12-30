@@ -44,39 +44,30 @@ on:
       - packages/rab-docker/rab/worker-start.sh
       - packages/rab-docker/staging/verify-image-compose*.cjs
       - .github/workflows/ci-deployment-owner-login.yaml
+      # CI speed Step 2.1: the root manifests, Node version and composite actions every job here runs through.
+      - 'package.json'
+      - 'yarn.lock'
+      - '.github/actions/**'
+      - '.yarnrc.yml'
+      - '.yarn/**'
+      - 'nx.json'
+      - 'tsconfig.base.json'
       - .nvmrc
       - packages/rab-docker/rab/db-setup.sh
       - packages/rab-server/src/database/typeorm/scripts/owner-login/**
+  # CI speed Step 2 (owner: nothing skipped on main; review L-1): every push to these branches runs it, unfiltered.
   push:
     branches: [main, deploy/twenty-mode-a]
-    paths:
-      - packages/rab-docker/docker-compose*.yml
-      - packages/rab-docker/staging/docker-compose.staging.yml
-      - packages/rab-docker/staging/rehearsal/docker-compose.image-rehearsal.yml
-      - packages/rab-docker/digitalocean/**
-      - packages/rab-docker/env/**
-      - packages/rab-docker/local-db/**
-      - packages/rab-docker/postgres-init/owner-login/**
-      - packages/rab-docker/scripts/compose-owner-login*.cjs
-      - packages/rab-docker/scripts/compose-one-image*.cjs
-      - packages/rab-docker/scripts/compose-include*.cjs
-      - packages/rab-docker/scripts/compose-external-db*.cjs
-      - packages/rab-docker/rab/worker-bundle/worker-bundle-health.cjs
-      - packages/rab-docker/rab/api-prestart.sh
-      - packages/rab-docker/rab/worker-start.sh
-      - packages/rab-docker/staging/verify-image-compose*.cjs
-      - .github/workflows/ci-deployment-owner-login.yaml
-      - .nvmrc
-      - packages/rab-docker/rab/db-setup.sh
-      - packages/rab-server/src/database/typeorm/scripts/owner-login/**
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# CI speed Step 2.5 (owner 2026-12-28; ci-server.yaml's pattern): a newer push to a PR cancels that PR's older run; a push
+# (main) is grouped by its own commit and never cancelled.
 concurrency:
-  group: ci-deployment-owner-login-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-deployment-owner-login-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   deployment-config:
