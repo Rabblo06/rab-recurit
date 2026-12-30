@@ -1,8 +1,7 @@
-import { AI_AGENT_REASON_LIMITS, AI_AGENT_STEP_UP_ACTION, PermissionFlag } from '@rab/shared';
+import { AI_AGENT_REASON_LIMITS, PermissionFlag } from '@rab/shared';
 import { Injectable } from '@nestjs/common';
 import { EntityManager } from 'typeorm';
 
-import { StepUpReauthService } from '../../../engine/core-modules/auth/services/step-up-reauth.service';
 import { EnvironmentService } from '../../../engine/core-modules/environment/environment.service';
 import { PermissionsService } from '../../../engine/core-modules/permissions/permissions.service';
 import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.interface';
@@ -31,7 +30,6 @@ export class AiAgentAuthority {
     private readonly permissions: PermissionsService,
     private readonly config: AiConfigService,
     private readonly env: EnvironmentService,
-    private readonly stepUp: StepUpReauthService,
     private readonly tenantContext: TenantContextService,
   ) {}
 
@@ -69,12 +67,12 @@ export class AiAgentAuthority {
   }
 
   /**
-   * Before any write: authorisation first (a stranger learns nothing and is never asked to step up), then the step-up of
-   * this session, then the reason. The write transaction re-runs `assertManagerTx` (the facts may change in between).
+   * Before any write: authorisation first (a stranger learns nothing), then the reason. Owner H87: no step-up, like
+   * Twenty (`metadata-modules/ai/ai-agent/agent.resolver.ts` create/update/delete: access policy only). The write
+   * transaction re-runs `assertManagerTx` (the facts may change in between).
    */
   async authorizeWrite(ctx: AuthContext, reason: unknown): Promise<string> {
     await this.tenantContext.runInTenantContext(this.bound(ctx), (m) => this.assertManagerTx(m, ctx));
-    await this.stepUp.assertRecentStepUp(ctx, AI_AGENT_STEP_UP_ACTION);
     if (typeof reason !== 'string' || reason.trim().length < AI_AGENT_REASON_LIMITS.minChars || reason.length > AI_AGENT_REASON_LIMITS.maxChars) {
       throw new AiAgentReasonRequiredException();
     }
