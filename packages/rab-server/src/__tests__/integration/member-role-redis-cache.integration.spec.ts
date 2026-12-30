@@ -185,12 +185,26 @@ describeIfDb('Member roles with Redis auth caches enabled (two API instances, re
   it('J5: with instance B’s Redis connection DOWN, B still serves from PostgreSQL and still enforces revocations', async () => {
     const r = await role([{ object: 'staff', read: 'grant' }]);
     const member = await onboardMember(r.id);
+    // Both API instances run in this one Node process, and the session-cache invalidator is process-wide: the last instance
+    // to start (B) registered it. In production each instance is its own process with its own invalidator, so A's logout
+    // deletes through A's own Redis connection. A's logout below runs with A's invalidator, as in its own process, and B's is
+    // put back straight after. Without this, A's delete went through B's downed connection, which since owner H153 is
+    // (correctly) a 503 SIGN_OUT_CACHE_NOT_CLEARED.
+    const { registerUserSessionCacheInvalidator } = await import('../../engine/core-modules/auth/services/user-session-cache-invalidation');
+    const { UserSessionCacheService } = await import('../../engine/core-modules/auth/services/user-session-cache.service');
+    const invalidatorA = appA.get(UserSessionCacheService);
+    const invalidatorB = appB.get(UserSessionCacheService);
     clientB.disconnect();
     try {
       expect((await b().get('/rest/v1/staff').set(cookie(member.session))).status).toBe(200);
       expect((await a().put(`/rest/v1/roles/${r.id}`).set(bearer(tokenA)).send(definition(r.name, [{ object: 'staff', read: 'deny' }, { object: 'venue', read: 'grant' }]))).status).toBe(200);
       expect((await b().get('/rest/v1/staff').set(cookie(member.session))).status).toBe(403);
-      expect((await a().post('/rest/v1/auth/logout').set(cookie(member.session)).send({})).status).toBe(204);
+      registerUserSessionCacheInvalidator(invalidatorA);
+      try {
+        expect((await a().post('/rest/v1/auth/logout').set(cookie(member.session)).send({})).status).toBe(204);
+      } finally {
+        registerUserSessionCacheInvalidator(invalidatorB);
+      }
       expect((await b().get('/rest/v1/venues').set(cookie(member.session))).status).toBe(401);
     } finally {
       await clientB.connect().catch(() => undefined);
