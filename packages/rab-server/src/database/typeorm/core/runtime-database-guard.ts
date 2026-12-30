@@ -68,6 +68,7 @@ import {
 import { unmarkedProductionRefusal } from '../../deployment-identity/unmarked-production-endpoints';
 import { retiredRuntimeEnvWarning, RuntimeProcessName, runtimeEnvRefusal } from './never-in-runtime-env';
 import { checkRuntimeLogin, RuntimeDbConfigError, runtimeDbConfigProblems } from '../../owner-login/runtime-db-config';
+import { isOneUrlSourceValue } from '../../owner-login/one-url';
 
 export const RUNTIME_ENV_VAR = 'RAB_RUNTIME_ENV';
 
@@ -247,7 +248,9 @@ function resolveRuntimeDatabaseUnchecked(input: RuntimeDbInput): ResolvedRuntime
       dotenvValues[EXPECTED_DATABASE_NAME_VAR] !== undefined ||
       (primaryValue !== undefined &&
         [dotenvValues.PG_DATABASE_URL, dotenvValues.DATABASE_URL, dotenvValues.DATABASE_DIRECT_URL, dotenvValues.DATABASE_URL_UNPOOLED].some(
-          (value) => value !== undefined && value.trim() === primaryValue,
+          // One-URL plan §2: in one-URL mode PG_DATABASE_URL was replaced by the derived crewflow_owner URL, so the admin URL
+          // the process was started with is compared too (by digest; one-url.ts keeps no URL).
+          (value) => value !== undefined && (value.trim() === primaryValue || isOneUrlSourceValue(value)),
         ))
     ) {
       throw new RuntimeDbError(
