@@ -1,4 +1,10 @@
-import { deleteCacheNamespace, queuePrefixOverlapsNamespace } from '../../../database/typeorm/scripts/migrate/entity-cache-flush';
+import {
+  assertCacheEnvName,
+  bullmqKeyPrefixes,
+  CacheFlushError,
+  isFlushableKey,
+  isSessionGenerationKey,
+} from '../../../database/typeorm/scripts/migrate/cache-key-families';
 
 /**
  * Owner H153 (28 Dec 09:00), one step on top of Twenty: "when Redis reconnects, clear only the session-cache keys (a scoped
@@ -17,11 +23,13 @@ import { deleteCacheNamespace, queuePrefixOverlapsNamespace } from '../../../dat
  *     command, none of which leaves state in this process. So the FIRST connection is cleared too: at once when attached
  *     to a client that is already ready, otherwise on its first 'ready';
  *   - CLOSES on the client's 'close', 'reconnecting' or 'end' event (a lost connection, or a start while Redis is down);
- *   - on every 'ready' that finds it closed (a new connection, or the first one) runs `deleteCacheNamespace('usersession')`: SCAN MATCH
+ *   - on every 'ready' that finds it closed (a new connection, or the first one) runs `clearSessionCacheKeys`: SCAN MATCH
  *     `crewflow:<NODE_ENV>:usersession:*` and UNLINK, skipping every protected key family (queues, locks, leases, rate
- *     limits, MFA / step-up state; entity-cache-flush.ts `isFlushableKey`) and refusing a BULLMQ_PREFIX that overlaps the
- *     namespace. The same function `cache:flush usersession` uses; for this namespace it always keeps the F-1 generation
- *     counters (entity-cache-flush.ts `isSessionGenerationKey`). Never FLUSHDB / FLUSHALL, never a broader pattern;
+ *     limits, MFA / step-up state; `isFlushableKey`) and refusing a BULLMQ_PREFIX that overlaps the namespace. It always
+ *     keeps the F-1 generation counters (`isSessionGenerationKey`). Fixed to the usersession prefix: it takes no namespace,
+ *     so it can never clear another one. The key rules are the same pure code the operator's cache flush uses
+ *     (cache-key-families.ts); the flush code itself stays CLI-only (owner decision 6, census cache-flush-cli-only.spec.ts).
+ *     Never FLUSHDB / FLUSHALL, never a broader pattern;
  *   - OPENS only when that clear completed on the connection it started on. A clear that fails, or that a newer disconnect
  *     overtook, leaves the gate closed (fail closed: requests read PostgreSQL); a failed clear is retried every
  *     `RECONNECT_CLEAR_RETRY_MS` while the connection is up, and the next 'ready' starts a fresh one.
@@ -34,15 +42,67 @@ import { deleteCacheNamespace, queuePrefixOverlapsNamespace } from '../../../dat
  */
 export const RECONNECT_CLEAR_RETRY_MS = 5_000;
 
-export { isSessionGenerationKey } from '../../../database/typeorm/scripts/migrate/entity-cache-flush';
+export { isSessionGenerationKey };
+
+/** `crewflow:<NODE_ENV>:usersession:`: the only prefix the reconnect clear ever scans (NODE_ENV validated, never a glob). */
+export function sessionCacheKeyPrefix(envName: string): string {
+  return `crewflow:${assertCacheEnvName(envName)}:usersession:`;
+}
+
+/** True when a BullMQ key prefix and the session-cache prefix overlap (either starts with the other): the clear refuses. */
+function queuePrefixOverlapsSessionCache(envName: string, bullmqPrefix: string | undefined): boolean {
+  const prefix = sessionCacheKeyPrefix(envName);
+  return bullmqKeyPrefixes(envName, bullmqPrefix).some((q) => q.startsWith(prefix) || prefix.startsWith(q));
+}
 
 /** True when the scoped clear can never run for this configuration (an invalid env name counts: it refuses too). */
 export function sessionCacheClearRefused(envName: string, bullmqPrefix: string | undefined): boolean {
   try {
-    return queuePrefixOverlapsNamespace('usersession', envName, bullmqPrefix);
+    return queuePrefixOverlapsSessionCache(envName, bullmqPrefix);
   } catch {
     return true;
   }
+}
+
+export interface SessionCacheClearResult {
+  scannedKeys: number;
+  deletedKeys: number;
+  skippedKeys: number;
+}
+
+/**
+ * The scoped clear (owner H153): SCAN MATCH `crewflow:<NODE_ENV>:usersession:*` and UNLINK in batches, only keys that pass
+ * `isFlushableKey` (the exact prefix, no protected family, no BullMQ prefix) and are not F-1 generation counters. Refuses a
+ * BULLMQ_PREFIX that overlaps the prefix. Never reads a value, never prints a key. Pinned key for key to the operator's
+ * `usersession` flush by session-cache-reconnect-clear.spec.ts.
+ */
+export async function clearSessionCacheKeys(
+  redis: Pick<ReconnectClearClient, 'scan' | 'unlink'>,
+  envName: string,
+  options: { bullmqPrefix?: string; scanCount?: number; batchSize?: number } = {},
+): Promise<SessionCacheClearResult> {
+  const prefix = sessionCacheKeyPrefix(envName);
+  const queuePrefixes = bullmqKeyPrefixes(envName, options.bullmqPrefix);
+  if (queuePrefixOverlapsSessionCache(envName, options.bullmqPrefix)) {
+    throw new CacheFlushError('BULLMQ_PREFIX overlaps the usersession cache namespace; refusing to flush (queue keys could match).');
+  }
+  const scanCount = options.scanCount ?? 500;
+  const batchSize = options.batchSize ?? 500;
+  let scannedKeys = 0;
+  let deletedKeys = 0;
+  let skippedKeys = 0;
+  let cursor = '0';
+  do {
+    const [next, keys] = await redis.scan(cursor, 'MATCH', `${prefix}*`, 'COUNT', scanCount);
+    cursor = next;
+    scannedKeys += keys.length;
+    const doomed = keys.filter((k) => isFlushableKey(k, prefix, queuePrefixes) && !isSessionGenerationKey(k));
+    skippedKeys += keys.length - doomed.length;
+    for (let i = 0; i < doomed.length; i += batchSize) {
+      deletedKeys += Number(await redis.unlink(...doomed.slice(i, i + batchSize)));
+    }
+  } while (cursor !== '0');
+  return { scannedKeys, deletedKeys, skippedKeys };
 }
 
 /** The ioredis surface the gate uses (events + the two commands of the scoped clear). */
@@ -60,8 +120,8 @@ export interface ReconnectClearOptions {
   bullmqPrefix?: string;
   logger: { log(message: string): void; warn(message: string): void };
   retryMs?: number;
-  /** Test seam: replaces the scoped clear (the real one is `deleteCacheNamespace('usersession')`). */
-  clear?: (client: ReconnectClearClient) => Promise<{ scannedKeys: number; deletedKeys: number; skippedKeys: number }>;
+  /** Test seam: replaces the scoped clear (the real one is `clearSessionCacheKeys`). */
+  clear?: (client: ReconnectClearClient) => Promise<SessionCacheClearResult>;
 }
 
 type GateState = 'open' | 'closed' | 'clearing';
@@ -103,7 +163,7 @@ export function attachSessionCacheReconnectClear(client: ReconnectClearClient, o
   }
   const retryMs = options.retryMs ?? RECONNECT_CLEAR_RETRY_MS;
   const clear =
-    options.clear ?? ((c: ReconnectClearClient) => deleteCacheNamespace(c as never, 'usersession', options.envName, { bullmqPrefix: options.bullmqPrefix }));
+    options.clear ?? ((c: ReconnectClearClient) => clearSessionCacheKeys(c, options.envName, { bullmqPrefix: options.bullmqPrefix }));
   let retryTimer: NodeJS.Timeout | null = null;
 
   const cancelRetry = (): void => {
