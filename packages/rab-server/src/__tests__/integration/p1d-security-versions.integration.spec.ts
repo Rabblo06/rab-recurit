@@ -196,7 +196,7 @@ describeIfDb('P1D security versions (integration)', () => {
       const ctx = { organisationId: organisation.id, workspaceId: null, userId: userA!.userId, role: '' };
       // System roles are read-only through RoleService since 2026-10-14 (organisation-wide effect); this exercises the same
       // primitive RoleService.setPermissions uses for every role change it still makes (custom workspace roles).
-      await tenantContext.runInTenantContext(ctx, (m) => securityVersion.bumpRole(m, roleId));
+      await tenantContext.runInTenantContext(ctx, (m) => securityVersion.bumpRole(m, roleId, organisation.id));
 
       const after = await Promise.all([readVectorFor(userA!), readVectorFor(userB!)]);
       expect(after[0].rolePermissionVersion).toBeGreaterThan(before[0].rolePermissionVersion);
@@ -252,7 +252,7 @@ describeIfDb('P1D security versions (integration)', () => {
 
       // Edit the LOWER-versioned (primary) role's own permissions — the exact real write path.
       const ctx = { organisationId: organisation.id, workspaceId: null, userId: user.userId, role: '' };
-      await tenantContext.runInTenantContext(ctx, (m) => securityVersion.bumpRole(m, primaryRoleId));
+      await tenantContext.runInTenantContext(ctx, (m) => securityVersion.bumpRole(m, primaryRoleId, organisation.id));
 
       const after = await readVectorFor(user);
       expect(after.rolePermissionVersion).toBeGreaterThan(before.rolePermissionVersion);
