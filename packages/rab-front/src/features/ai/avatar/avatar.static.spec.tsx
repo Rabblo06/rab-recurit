@@ -2,6 +2,7 @@ import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 import { render } from '@testing-library/react';
+import type { JSX } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { AI_ASSISTANT_COLOURS, AI_ASSISTANT_FACES, AI_ASSISTANT_PRESETS, AI_ASSISTANT_SHAPES } from '@rab/shared';
 
