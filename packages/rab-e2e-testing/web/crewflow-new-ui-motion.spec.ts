@@ -141,6 +141,9 @@ test('reduced motion: tab indicator and bulk bar change state without movement',
   await useVirtualTime(page);
   await fixtures(page);
   await page.goto('/shifts');
+  // The page must have rendered before time is frozen, as in the tab-indicator test above: since the persisted query
+  // cache, the app renders only after its restore, and a frozen clock holds whatever has not run yet.
+  await expect(page.locator('.topbar-tabs .tab-link.active')).toHaveText(/All shifts/);
   await settle(page, 400);
   await freezeTime(page);
   await sample(page, '.tab-strip-indicator', 'new DOMMatrix(getComputedStyle(el).transform).m41', 400);
