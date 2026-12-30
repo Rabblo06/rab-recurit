@@ -1,12 +1,12 @@
 import { CUSTOM_ROLE_KEY_PREFIX, isCustomRoleKey, MEMBER_ROLE_ALLOWED_PERMISSIONS, PermissionFlag, PermissionFlagType } from '@rab/shared';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException, Optional } from '@nestjs/common';
-import { EntityManager, QueryFailedError } from 'typeorm';
+import { EntityManager, FindOptionsWhere, IsNull, QueryFailedError } from 'typeorm';
 
 import { AuditAction, AuditService } from '../../../engine/core-modules/audit/audit.service';
 import { SecurityVersionService } from '../../../engine/core-modules/auth/services/security-version.service';
-import { StepUpReauthService } from '../../../engine/core-modules/auth/services/step-up-reauth.service';
 import { PermissionCatalogueCacheService } from '../../../engine/core-modules/entity-cache/permission-catalogue-cache.service';
 import { PermissionsService } from '../../../engine/core-modules/permissions/permissions.service';
+import { refuseInspection } from '../../../engine/core-modules/platform-admin/admin-actor';
 import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.interface';
 import { businessTables } from '../../../engine/core-modules/tenant/business-tables';
 import { TenantContextService } from '../../../engine/core-modules/tenant/tenant-context.service';
@@ -106,7 +106,6 @@ export class RoleService {
     private readonly securityVersion: SecurityVersionService,
     private readonly permissions: PermissionsService,
     private readonly memberRolePolicy: MemberRolePolicyService,
-    private readonly stepUp: StepUpReauthService,
     // Wave 5 lane OPS: the static flag catalogue through the Redis/L1 metadata cache. Optional: absent = direct read.
     @Optional() private readonly permissionCatalogue?: PermissionCatalogueCacheService,
   ) {}
@@ -123,12 +122,13 @@ export class RoleService {
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
       await this.assertPermissionTx(manager, ctx, PermissionFlag.ROLE_VIEW);
       // BUG-032 (layer 3): the statement names the caller's verified organisation itself, not only role RLS (layer 4).
+      // H78: and the workspace (`roleScope`): organisation-wide roles plus the caller's own workspace's, never another's.
       // No organisation (a platform-level actor): [] before any role, user_role or membership statement runs (in practice
       // such an actor is refused earlier by the ROLE_VIEW check). TypeORM drops a null/undefined `where` value, so one is
       // never passed down.
       const organisationId = ctx.organisationId;
       if (!organisationId) return [];
-      const roles = await manager.find(Role, { where: { organisationId }, order: { isSystem: 'DESC', name: 'ASC' } });
+      const roles = await manager.find(Role, { where: roleScope({}, organisationId, ctx.workspaceId), order: { isSystem: 'DESC', name: 'ASC' } });
       const counts = await this.memberCountsTx(manager, ctx);
       return roles.map((role) => this.toSummary(role, ctx, counts.get(role.id) ?? 0));
     });
@@ -184,9 +184,11 @@ export class RoleService {
   // ── write ──────────────────────────────────────────────────────────────────────────────────────────────
 
   async create(ctx: AuthContext, dto: RoleDefinitionDto): Promise<RoleDefinition> {
-    // Lane D (M10-2): defining / changing / deleting a role's permissions is privilege management — a recent step-up of
-    // THIS session is required (PermissionGuard(ROLE_MANAGE) at the route and the re-check below still apply).
-    await this.stepUp.assertRecentStepUp(ctx, 'role.create');
+    // Owner decision H87: defining / changing / deleting a role no longer asks for a step-up, like Twenty (its role
+    // resolver checks the access policy only). PermissionGuard(ROLE_MANAGE) at the route and the re-check below still apply.
+    // Admin Inspect is read-only, refused here (layer 2) for direct service callers too: the removed H87 step-up used to
+    // carry this refusal, and without it the READ ONLY transaction would answer with a database error instead.
+    refuseInspection(ctx);
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
       await this.assertPermissionTx(manager, ctx, PermissionFlag.ROLE_MANAGE);
       if (!ctx.workspaceId) throw new ForbiddenException('Complete your Workspace setup before creating roles — your account has no Workspace yet.');
@@ -216,7 +218,7 @@ export class RoleService {
   }
 
   async update(ctx: AuthContext, id: string, dto: RoleDefinitionDto): Promise<RoleDefinition> {
-    await this.stepUp.assertRecentStepUp(ctx, 'role.update');
+    refuseInspection(ctx);
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
       await this.assertPermissionTx(manager, ctx, PermissionFlag.ROLE_MANAGE);
       const role = await this.loadRoleTx(manager, ctx, id, true);
@@ -251,7 +253,7 @@ export class RoleService {
 
   /** Custom roles only; refused while any member holds it or any invitation (live or historical) references it. */
   async delete(ctx: AuthContext, id: string): Promise<void> {
-    await this.stepUp.assertRecentStepUp(ctx, 'role.delete');
+    refuseInspection(ctx);
     return this.tenantContext.runInTenantContext(ctx, async (manager) => {
       await this.assertPermissionTx(manager, ctx, PermissionFlag.ROLE_MANAGE);
       const role = await this.loadRoleTx(manager, ctx, id, true);
@@ -409,13 +411,14 @@ export class RoleService {
   }
 
   /**
-   * BUG-032 (layer 3): by id AND the caller's verified organisation; another organisation's role is a 404. No organisation:
+   * BUG-032 (layer 3): by id AND the caller's verified organisation; another organisation's role is a 404. H78: and by
+   * workspace (`roleScope`), so another workspace's custom role in the same organisation is a 404 too. No organisation:
    * a 404 before any role statement runs (in practice such an actor is refused earlier by the ROLE_VIEW / ROLE_MANAGE check).
    */
   private async loadRoleTx(manager: EntityManager, ctx: AuthContext, id: string, lock = false): Promise<Role> {
     const organisationId = ctx.organisationId;
     if (!UUID.test(id) || !organisationId) throw new NotFoundException('Role not found.');
-    const role = await manager.findOne(Role, { where: { id, organisationId }, ...(lock ? { lock: { mode: 'pessimistic_write' as const } } : {}) });
+    const role = await manager.findOne(Role, { where: roleScope({ id }, organisationId, ctx.workspaceId), ...(lock ? { lock: { mode: 'pessimistic_write' as const } } : {}) });
     if (!role) throw new NotFoundException('Role not found.');
     return role;
   }
@@ -516,6 +519,26 @@ export class RoleService {
     }
     // P1D: one bump per role definition change — invalidates every cached snapshot of every holder (the version
     // vector sums role.permission_version), in the same transaction as the change itself.
-    await this.securityVersion.bumpRole(manager, roleId);
+    await this.securityVersion.bumpRole(manager, roleId, organisationId);
   }
+}
+
+/**
+ * H78 workspace follow-up (SQL-REVIEW §114): the `role_tenant` policy's workspace rule, stated in the query itself (layer 3)
+ * from the verified session. RLS (layer 4) is `organisation_id = current_org() AND (workspace_id IS NULL OR workspace_id =
+ * current_workspace())`; this returns the same rows. With a workspace: the organisation-wide roles OR that workspace's own.
+ * With none: the organisation-wide roles only (current_workspace() is NULL, so RLS shows nothing else either). `base`
+ * carries the id, for a lookup. Fail closed in the helper itself: TypeORM drops an undefined `where` value, so an absent
+ * organisation could silently drop the organisation predicate; a missing or empty one is a 404 here, before any find
+ * option or statement is built (the callers also check first). The key order (`base`, organisationId, workspaceId) is what fixes the §114 SQL text;
+ * `role-scope-sql-pin.spec.ts` pins it.
+ */
+export function roleScope(
+  base: Omit<FindOptionsWhere<Role>, 'organisationId' | 'workspaceId'>,
+  organisationId: string | null | undefined,
+  workspaceId: string | null | undefined,
+): FindOptionsWhere<Role> | FindOptionsWhere<Role>[] {
+  if (!organisationId) throw new NotFoundException('Role not found.');
+  const scoped = { ...base, organisationId } as FindOptionsWhere<Role>;
+  return workspaceId ? [{ ...scoped, workspaceId: IsNull() }, { ...scoped, workspaceId }] : { ...scoped, workspaceId: IsNull() };
 }

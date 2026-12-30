@@ -1,5 +1,5 @@
 import { Transform, Type } from 'class-transformer';
-import { ArrayMaxSize, ArrayMinSize, IsArray, IsIn, IsInt, IsOptional, IsString, IsUUID, Matches, Max, MaxLength, Min, MinLength } from 'class-validator';
+import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsIn, IsInt, IsOptional, IsString, IsUUID, Matches, Max, MaxLength, Min, MinLength } from 'class-validator';
 
 import { ADMIN_TIMELINE_ACTIONS } from '../admin-panel-audit-actions';
 
@@ -23,6 +23,32 @@ export class AdminReasonDto {
   @MinLength(3)
   @MaxLength(500)
   reason!: string;
+}
+
+/**
+ * Owner rules R.4 (H100 (a)): granting or removing platform admin needs a reason AND the actor's own fresh
+ * authenticator code. `code` is optional here so a missing one gets the step-up's own 403, not a generic 400.
+ */
+export class PlatformAdminChangeDto extends AdminReasonDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(32)
+  code?: string;
+}
+
+/**
+ * AS-12 (owner H86 + H100): `PATCH /admin/platform-admins/:userId/access`. `code` is the actor's own CURRENT authenticator
+ * code (6 digits); it is optional here only so a missing code reaches the service and gets its audited 403
+ * `STEP_UP_MFA_REQUIRED` (the service is the check, not this DTO).
+ */
+export class PlatformAdminAccessDto extends AdminReasonDto {
+  @IsBoolean()
+  canImpersonate!: boolean;
+
+  @IsOptional()
+  @IsString()
+  @Matches(/^\d{6}$/, { message: 'Enter the 6-digit code from your authenticator app.' })
+  code?: string;
 }
 
 export const ADMIN_USER_ROLE_FILTERS = ['ceo', 'org_admin', 'manager', 'venue_manager', 'staff', 'platform_admin'] as const;
