@@ -19,12 +19,12 @@ import { integrationTestDatabaseReady } from '../../database/typeorm/core/integr
  * PHASE 10 — session & authentication correctness. Real Postgres, real RLS,
  * real HTTP requests through the actual AuthController — no mocks. Proves:
  *
- *   AUTH-01: one presented refresh token can mint AT MOST one successor,
- *   even under genuine concurrency (`Promise.all`, not a deterministic
- *   barrier) — the row-lock fix in `RefreshTokenService.rotate()`.
+ *   AUTH-01 (since A10, owner 2026-12-26, Twenty parity): a refresh RENEWS — the same token comes back, no successor
+ *   row is minted, concurrent presentations all succeed under shared locks, and a revoked or expired token never renews,
+ *   even under genuine concurrency (`Promise.all`, not a deterministic barrier) — `RefreshTokenService.renew()`.
  *
  *   AUTH-02: an already-issued access JWT stops authorizing requests
- *   IMMEDIATELY on logout / reuse-detection / absolute-deadline / password
+ *   IMMEDIATELY on logout / session revoke / absolute-deadline / password
  *   reset — the `SessionValidityService` check `JwtAuthGuard` now runs on
  *   every request, not just at the token's own (up to 15-minute) expiry.
  */
@@ -85,61 +85,54 @@ describeIfDb('session & authentication correctness (Phase 10)', () => {
 
   // ================================================================================================ AUTH-01 (Part 61)
   describe('AUTH-01 — refresh token concurrency', () => {
-    it('1: a normal, sequential refresh succeeds and returns a genuinely new token pair', async () => {
+    const familyRowCount = async (refreshToken: string) => {
+      const hash = createHash('sha256').update(refreshToken).digest('hex');
+      const [row] = await adminDataSource.query(
+        `SELECT count(*)::int AS n, bool_or(revoked_at IS NOT NULL) AS revoked, bool_or(replaced_by IS NOT NULL) AS replaced
+           FROM core.refresh_token WHERE family_id = (SELECT family_id FROM core.refresh_token WHERE token_hash = $1)`,
+        [hash],
+      );
+      return row as { n: number; revoked: boolean; replaced: boolean };
+    };
+
+    it('1: a normal, sequential refresh succeeds: a new access token, the SAME refresh token, no successor row', async () => {
       const { refreshToken } = await factory.loginTokens(staffA);
       const res = await refreshWith(refreshToken).expect(200);
       expect(res.body.accessToken).toBeTruthy();
-      expect(res.body.refreshToken).toBeTruthy();
-      expect(res.body.refreshToken).not.toBe(refreshToken);
+      expect(res.body.refreshToken).toBe(refreshToken);
+      expect(await familyRowCount(refreshToken)).toEqual({ n: 1, revoked: false, replaced: false });
     });
 
-    it('2: a second use of an already-consumed token is reuse-detected, not silently accepted', async () => {
+    it('2: presenting the same token again renews again (no rotation, so no reuse detection)', async () => {
       const { refreshToken } = await factory.loginTokens(staffA);
       await refreshWith(refreshToken).expect(200);
       const second = await refreshWith(refreshToken);
-      expect(second.status).toBe(401);
-      expect(second.body.message).toMatch(/reuse/i);
+      expect(second.status).toBe(200);
+      expect(second.body.refreshToken).toBe(refreshToken);
     });
 
-    it('3: 2 simultaneous refreshes of the SAME token — exactly one succeeds', async () => {
+    it('3: 2 simultaneous refreshes of the SAME token — both succeed with the same token', async () => {
       const { refreshToken } = await factory.loginTokens(staffA);
       const [a, b] = await Promise.all([refreshWith(refreshToken), refreshWith(refreshToken)]);
-      const statuses = [a.status, b.status].sort();
-      expect(statuses).toEqual([200, 401]); // exactly one winner, one reuse-detected loser
-      const winner = a.status === 200 ? a : b;
-      expect(winner.body.refreshToken).toBeTruthy();
+      expect([a.status, b.status]).toEqual([200, 200]);
+      expect([a.body.refreshToken, b.body.refreshToken]).toEqual([refreshToken, refreshToken]);
     });
 
-    it('4: 5 simultaneous refreshes of the SAME token — exactly one winner, real Postgres, no test instrumentation', async () => {
+    it('4: 5 simultaneous refreshes of the SAME token — all succeed, still exactly one row, nothing revoked (real Postgres)', async () => {
       const { refreshToken } = await factory.loginTokens(staffA);
       const results = await Promise.all(Array.from({ length: 5 }, () => refreshWith(refreshToken)));
-      const succeeded = results.filter((r) => r.status === 200);
-      const failed = results.filter((r) => r.status === 401);
-      expect(succeeded).toHaveLength(1);
-      expect(failed).toHaveLength(4);
-      // Every successor issued must be genuinely distinct — no accidental sharing.
-      expect(new Set(succeeded.map((r) => r.body.refreshToken)).size).toBe(1);
+      expect(results.map((r) => r.status)).toEqual([200, 200, 200, 200, 200]);
+      expect(new Set(results.map((r) => r.body.refreshToken))).toEqual(new Set([refreshToken]));
+      expect(await familyRowCount(refreshToken)).toEqual({ n: 1, revoked: false, replaced: false });
     });
 
-    it('11 (lost-response scenario): after a winner commits, retrying the ORIGINAL old token is indistinguishable from reuse, is denied, and revokes the whole family — including the winner\'s own successor', async () => {
+    it('11 (lost-response scenario): a client that never saw a response retries the same token and is NOT signed out', async () => {
       const { refreshToken } = await factory.loginTokens(staffA);
-      const first = await refreshWith(refreshToken).expect(200);
-      // Simulates a client that never saw `first`'s response (network drop) and retries the OLD token it still has.
+      await refreshWith(refreshToken).expect(200);
+      // Before A10 this retry was indistinguishable from theft and revoked the family. Without rotation it is normal.
       const retried = await refreshWith(refreshToken);
-      expect(retried.status).toBe(401);
-      expect(retried.body.message).toMatch(/reuse/i);
-      // The server cannot distinguish "the same honest client retried after a
-      // dropped response" from "an attacker replayed a captured token" — both
-      // present the same already-rotated token. The standard, deliberate
-      // response to ANY detected reuse (RFC 6819 / the OAuth reuse-detection
-      // pattern this codebase follows) is to revoke the ENTIRE family, not
-      // just deny the one offending request — so even the legitimately-issued
-      // winner's own successor stops working, forcing a fresh login. A
-      // well-behaved client (this repo's own single-flight + Web Locks/
-      // BroadcastChannel coordination on web) should never actually trigger
-      // this in practice; it exists to make real token theft costly.
-      const afterReuse = await refreshWith(first.body.refreshToken);
-      expect(afterReuse.status).toBe(401);
+      expect(retried.status).toBe(200);
+      await authed(retried.body.accessToken).expect(200);
     });
 
     it('6: a revoked (logged-out) token cannot be refreshed', async () => {
@@ -182,21 +175,20 @@ describeIfDb('session & authentication correctness (Phase 10)', () => {
       expect(meA.body.id).not.toBe(meB.body.id);
     });
 
-    it('12: logout racing refresh for the same token settles on ONE coherent outcome, never a live token AND a dead session simultaneously', async () => {
+    it('12: logout racing refresh for the same token always ends signed out: the token never renews afterwards', async () => {
       const { accessToken, refreshToken } = await factory.loginTokens(staffA);
       const [logoutRes, refreshRes] = await Promise.allSettled([logoutWith(accessToken, refreshToken), refreshWith(refreshToken)]);
-      // Whichever raced first, the family must now be coherently EITHER fully revoked OR advanced to a new token —
-      // never both a "still usable old token" and a "revoked family" at once.
-      const refreshSucceeded = refreshRes.status === 'fulfilled' && refreshRes.value.status === 200;
-      if (refreshSucceeded) {
-        const newToken = (refreshRes as PromiseFulfilledResult<request.Response>).value.body.refreshToken;
-        // The new token from a genuine refresh-win must still work even if logout also fired — logout only ever
-        // revokes the family via the ONE presented token; if refresh won the race first, logout's own presented
-        // (now-superseded) token correctly no-ops rather than corrupting the winner's fresh state.
-        const stillWorks = await refreshWith(newToken);
-        expect([200, 401]).toContain(stillWorks.status); // must be a clean, deterministic outcome, not a crash/500
-      }
       expect(logoutRes.status).toBe('fulfilled');
+      // Whichever ran first, the refresh either renewed before the revoke (200) or saw the committed revoke (401) — never 5xx.
+      expect(refreshRes.status).toBe('fulfilled');
+      expect([200, 401]).toContain((refreshRes as PromiseFulfilledResult<request.Response>).value.status);
+      // The revoke takes row locks the renewal shares, so once both have settled the session is revoked and stays revoked.
+      expect((await refreshWith(refreshToken)).status).toBe(401);
+      expect(await familyRowCount(refreshToken)).toMatchObject({ n: 1, revoked: true });
+      if (refreshRes.status === 'fulfilled' && refreshRes.value.status === 200) {
+        // An access token renewed just before the revoke is refused on its next request (revoke is immediate).
+        expect((await authed(refreshRes.value.body.accessToken)).status).toBe(401);
+      }
     });
   });
 
@@ -210,19 +202,24 @@ describeIfDb('session & authentication correctness (Phase 10)', () => {
       expect(res.status).toBe(401);
     });
 
-    it('15: reuse-detected family revocation invalidates the OLD access JWT immediately', async () => {
+    it('15: a session revoked after a renewal: both the original and the renewed access JWT stop at once, and the token never renews again', async () => {
       const { accessToken, refreshToken } = await factory.loginTokens(staffA);
-      await refreshWith(refreshToken).expect(200); // legitimate rotation
-      await refreshWith(refreshToken); // reuse — revokes the whole family
-      const res = await authed(accessToken); // the ORIGINAL access token, minted before any of this
-      expect(res.status).toBe(401);
+      const renewed = await refreshWith(refreshToken).expect(200);
+      const hash = createHash('sha256').update(refreshToken).digest('hex');
+      const [{ family_id: familyId }] = await adminDataSource.query(`SELECT family_id FROM core.refresh_token WHERE token_hash = $1`, [hash]);
+      await tenantContext.runInTenantContext({ organisationId: org.id, workspaceId: null, userId: staffA.userId, role: '' }, (manager) =>
+        app.get(RefreshTokenService).revokeFamily(manager, familyId, 'revoked_by_user'),
+      );
+      expect((await authed(accessToken)).status).toBe(401);
+      expect((await authed(renewed.body.accessToken)).status).toBe(401);
+      expect((await refreshWith(refreshToken)).status).toBe(401);
     });
 
-    it('16: once the family absolute deadline has passed, the old access JWT is denied even though its OWN 15-minute expiry has not arrived', async () => {
+    it('16: once the family absolute deadline has passed, the old access JWT is denied even though its OWN 30-minute expiry has not arrived', async () => {
       const { accessToken, refreshToken } = await factory.loginTokens(staffA);
       const hash = createHash('sha256').update(refreshToken).digest('hex');
       await adminDataSource.query(`UPDATE core.refresh_token SET family_expires_at = now() - interval '1 second' WHERE token_hash = $1`, [hash]);
-      const res = await authed(accessToken); // still well inside its own 15m JWT expiry
+      const res = await authed(accessToken); // still well inside its own 30m JWT expiry
       expect(res.status).toBe(401);
     });
 
