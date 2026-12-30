@@ -297,6 +297,12 @@ execute|enforce_user_session_mutation_invariants()|crewflow_app|true
 execute|enforce_user_session_mutation_invariants()|crewflow|true
 execute|enforce_workspace_membership_security_version_monotonic()|crewflow_app|true
 execute|enforce_workspace_membership_security_version_monotonic()|crewflow|true
+execute|first_run_create_platform_admin(citext,text,text,text,citext,text)|PUBLIC|false
+execute|first_run_create_platform_admin(citext,text,text,text,citext,text)|crewflow_app|true
+execute|first_run_create_platform_admin(citext,text,text,text,citext,text)|crewflow|false
+execute|first_run_is_open()|PUBLIC|false
+execute|first_run_is_open()|crewflow_app|true
+execute|first_run_is_open()|crewflow|false
 execute|guard_manager_profile_workspace_binding()|crewflow_app|true
 execute|guard_manager_profile_workspace_binding()|crewflow|true
 execute|guard_role_agent_kind()|crewflow_app|false
@@ -725,6 +731,8 @@ owner|function|enforce_role_permission_version_monotonic()|crewflow|definer=fals
 owner|function|enforce_user_security_version_monotonic()|rab_secure_owner|definer=false
 owner|function|enforce_user_session_mutation_invariants()|rab_secure_owner|definer=false
 owner|function|enforce_workspace_membership_security_version_monotonic()|crewflow|definer=false
+owner|function|first_run_create_platform_admin(citext,text,text,text,citext,text)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
+owner|function|first_run_is_open()|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|guard_manager_profile_workspace_binding()|crewflow|definer=false
 owner|function|guard_role_agent_kind()|crewflow|definer=false
 owner|function|guard_role_identity()|crewflow|definer=false

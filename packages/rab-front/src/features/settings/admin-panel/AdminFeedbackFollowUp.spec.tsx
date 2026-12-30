@@ -73,7 +73,7 @@ describe('slow success (item 3)', () => {
     const summary = { ...user(), sessions: { total: 2, managerWeb: 2, venueManagerApp: 0, staffApp: 0 }, lastSignInProvider: 'password', failedSignIns24h: 0 };
     routeGet(get, { [`/admin/users/${user().id}/summary`]: summary });
     post.mockResolvedValue({ data: { revokedSessions: 2 } });
-    renderWithQuery(<UserResultCard user={user() as never} meId="me" onReset={jest.fn()} />);
+    renderWithQuery(<UserResultCard user={user() as never} meId="me" />);
     await screen.findByText(/2 web · 2 sessions/);
     get.mockImplementation(() => new Promise(() => undefined)); // the refetch never answers
     fireEvent.click(screen.getByRole('button', { name: 'Sign out everywhere' }));
