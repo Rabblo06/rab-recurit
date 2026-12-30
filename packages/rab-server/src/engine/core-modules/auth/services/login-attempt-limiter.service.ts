@@ -1,5 +1,9 @@
 import { HttpException, HttpStatus, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
-import { createHash } from 'node:crypto';
+import { normalizeEmail } from '@rab/shared';
+import ipaddr from 'ipaddr.js';
+import { createHash, randomUUID } from 'node:crypto';
+import { isIP } from 'node:net';
+import { DataSource } from 'typeorm';
 
 import { EnvironmentService } from '../../environment/environment.service';
 import { TOKEN_BUCKET_SCRIPT, TokenBucketDecision, TokenBucketSpec } from '../../rate-limit/token-bucket';
@@ -26,6 +30,23 @@ export const RECOVERY_CODE_REDEMPTION_LIMIT = { capacity: 5, windowMs: 15 * 60 *
 export const ISSUED_RECOVERY_CODE_ISSUE_LIMIT = { capacity: 10, windowMs: 60 * 60 * 1000 } as const;
 
 /**
+ * What one `admit()` charged, so the refund on success gives back exactly that (#503 review L2): the same email and IP
+ * identifiers, the account bucket only when it was charged, and the known-address generation read at admit time. It is
+ * carried through a second-factor challenge (`PendingLogin.limiterCharge`), so a sign-in finished from another address
+ * refunds the address that paid, never the one that verified the code. Identifiers only: no secret, nothing a client sets.
+ */
+export interface LoginAttemptCharge {
+  /** The submitted address folded by the database (`LIMITER_EMAIL_KEY_SQL`, owner H75). */
+  email: string;
+  /** `limiterIpIdentifier` of the client address that was charged. */
+  ip: string;
+  /** Whether the account-wide bucket was charged (only for an address not known for this email). */
+  accountCharged: boolean;
+  /** The email's known-address generation when charged (a password reset starts a new one). */
+  generation: string;
+}
+
+/**
  * Wave 1 lane A — finding D-A1 (targeted login lockout). Owner decision: "per email + IP, slowing down".
  *
  * BEFORE: `AuthService.login` counted failures per EMAIL (`core.auth_count_recent_login_failures`) and refused every
@@ -33,23 +54,40 @@ export const ISSUED_RECOVERY_CODE_ISSUE_LIMIT = { capacity: 10, windowMs: 60 * 6
  * locked out indefinitely.
  *
  * NOW: password sign-in attempts are metered by the existing atomic Redis token bucket (`rate-limit/token-bucket.ts`,
- * the same script the invitation limits use — not a second limiter) on the bounded auth-cache client:
+ * the same script the invitation limits use — not a second limiter) on the bounded auth-cache client. Owner decision
+ * 2026-12-26 (ADMIN-SIGNIN-LIKE-TWENTY.md row 6): the limits are Twenty's three buckets, each per 15 minutes
+ * (`auth/services/password-sign-in-throttler.service.ts`, `constants/password-sign-in-throttle.constant.ts`):
  *
- *  1. (normalised email, client IP), burst tier — AUTH_LOGIN_EMAIL_IP_BURST attempts, then one more per
- *     (AUTH_LOGIN_EMAIL_IP_WINDOW_SECONDS / burst). An attacker only slows down THEIR OWN address.
- *  2. (normalised email, client IP), daily tier — AUTH_LOGIN_EMAIL_IP_DAILY_LIMIT per 24 h: the progressive second step
- *     for a persistent single-address guesser.
- *  3. normalised email, ACCOUNT-WIDE across all IPs — AUTH_LOGIN_ACCOUNT_BURST, refilling over
- *     AUTH_LOGIN_ACCOUNT_WINDOW_SECONDS: distributed guessing (many IPs, one account) slows down. It is applied only to
- *     an address that has NOT signed in to this account successfully in the last AUTH_LOGIN_KNOWN_IP_TTL_DAYS, so a
- *     distributed attack cannot keep the owner out of the device/network they already use.
+ *  1. (email, client IP) — AUTH_LOGIN_EMAIL_IP_BURST (10), refilling over AUTH_LOGIN_EMAIL_IP_WINDOW_SECONDS (900). An
+ *     attacker only slows down THEIR OWN address. (The 30-per-day second tier was removed with Twenty parity.)
+ *  2. client IP, across ALL emails — AUTH_LOGIN_IP_BURST (50) over AUTH_LOGIN_IP_WINDOW_SECONDS (900): one address
+ *     spraying many accounts slows down.
+ *  3. email, ACCOUNT-WIDE across all IPs — AUTH_LOGIN_ACCOUNT_BURST (100) over AUTH_LOGIN_ACCOUNT_WINDOW_SECONDS (900):
+ *     distributed guessing (many IPs, one account) slows down. Applied only to an (email, IP) pair that has NOT signed
+ *     in successfully in the last AUTH_LOGIN_KNOWN_IP_TTL_DAYS, so a distributed attack cannot keep the owner out of the
+ *     device/network they already use. DELIBERATE DIFFERENCE FROM TWENTY (which has no such exemption; lead decision
+ *     2026-12-26): it lets no attacker through, because an attacker's own IP is never a known IP for someone else's
+ *     address — see THREAT-MODEL.md.
+ *
+ * Keys: the email is trimmed and then folded by the database, `lower($1::citext)::text` (owner H75, TW-6), exactly as the
+ * account lookup's citext column folds it, so two addresses share buckets exactly when they reach the same account (see
+ * `LIMITER_EMAIL_KEY_SQL`). DELIBERATE DIFFERENCE FROM TWENTY, which also strips diacritics (#503 review M1): `ädmin@corp.test` is a
+ * different account from `admin@corp.test`, and folding them let a reset on an attacker's own look-alike account refill
+ * the victim's buckets. The client address is parsed with ipaddr.js `process()` (every IPv4-mapped IPv6 spelling becomes
+ * its IPv4 address, every IPv4 spelling its dotted form); any other IPv6 address counts by its /64 (one host usually owns
+ * a whole /64).
+ *
+ * Known addresses are per generation (#503 review L3): a completed password reset starts a new generation for the email,
+ * so every address that was known before the reset is charged by the account-wide bucket again until it signs in anew.
  *
  * Every bucket refills continuously, so nothing is ever an indefinite hard lock. All buckets are checked and debited in
  * ONE atomic EVAL (deny-all: a refused attempt writes nothing, so hammering a throttled address never extends its wait).
  * Each attempt costs one token whether or not the password turns out to be right; a FULLY successful sign-in (session
- * issued) then clears that (email, IP)'s own buckets and marks the address as known. Refusals after a correct password
- * (password sign-in disabled, second factor required, application denied) deliberately clear nothing — clearing there
- * would let an attacker learn that a guessed password was correct from the next attempt's 429 behaviour.
+ * issued) then clears that (email, IP)'s own bucket, refunds the one token it spent from the IP bucket and (when it was
+ * charged) the account bucket — Twenty's refund on success — and marks the address as known. A successful password
+ * reset refills the email's account-wide bucket (Twenty refills on reset). Refusals after a correct password (password
+ * sign-in disabled, second factor required, application denied) deliberately clear and refund nothing — doing so would
+ * let an attacker learn that a guessed password was correct from the next attempt's 429 behaviour.
  *
  * Uniformity: `admit()` runs for every attempt BEFORE any account lookup, keyed only on the submitted address, so an
  * unknown email and a real one are throttled identically (no enumeration through 429 timing or count).
@@ -71,15 +109,41 @@ export class LoginAttemptLimiterService {
   constructor(
     private readonly redis: AuthCacheRedisClientProvider,
     private readonly env: EnvironmentService,
+    private readonly dataSource: DataSource,
   ) {}
 
-  /** Throws 429 (slowed down) or 503 (limiter unavailable). Call BEFORE any account lookup or password verification. */
-  async admit(email: string, clientIp: string | undefined): Promise<void> {
-    if (this.skipped()) return;
-    const pair = this.pairIdentifier(email, clientIp);
-    let known: boolean;
+  /**
+   * Owner decision H75 (a), SQL draft TW-6 (SQL-REVIEW §108): the email part of every limiter key is folded by the
+   * DATABASE, `lower($1::citext)::text`, after the JS trim, so it equals the account lookup's citext fold by construction
+   * (`a::citext = b::citext` ⇔ equal keys). Pre-auth, on the unbound runtime connection: no table, no tenant context,
+   * the same cost for every address. Fails closed with the limiter's own 503: it never falls back to the JS fold.
+   */
+  private async emailKey(email: string): Promise<string> {
+    let rows: Array<{ email_key: string }>;
     try {
-      known = (await this.redis.client.exists(this.keyFor('known-ip', pair))) === 1;
+      rows = await this.dataSource.query<Array<{ email_key: string }>>(LIMITER_EMAIL_KEY_SQL, [limiterEmailIdentifier(email)]);
+    } catch (error) {
+      throw this.unavailable(error, 'database');
+    }
+    const key = rows?.[0]?.email_key;
+    if (typeof key !== 'string') throw this.unavailable(new Error('no email key returned'), 'database');
+    return key;
+  }
+
+  /**
+   * Throws 429 (slowed down) or 503 (limiter unavailable). Call BEFORE any account lookup or password verification.
+   * Returns what it charged; pass that to `recordSuccess` once a session is issued.
+   */
+  async admit(email: string, clientIp: string | undefined): Promise<LoginAttemptCharge> {
+    const ip = limiterIpIdentifier(clientIp);
+    if (this.skipped()) return { email: limiterEmailIdentifier(email), ip, accountCharged: false, generation: '0' };
+    const account = await this.emailKey(email);
+    const pair = pairIdentifier(account, ip);
+    let known: boolean;
+    let generation: string;
+    try {
+      generation = (await this.redis.client.get(this.keyFor('known-generation', account))) ?? '0';
+      known = (await this.redis.client.exists(this.keyFor('known-ip', knownIdentifier(pair, generation)))) === 1;
     } catch (error) {
       throw this.unavailable(error);
     }
@@ -91,12 +155,12 @@ export class LoginAttemptLimiterService {
         windowMs: this.env.get('AUTH_LOGIN_EMAIL_IP_WINDOW_SECONDS') * 1000,
         cost: 1,
       },
-      { scope: 'email-ip-daily', identifier: pair, capacity: this.env.get('AUTH_LOGIN_EMAIL_IP_DAILY_LIMIT'), windowMs: DAY_MS, cost: 1 },
+      { scope: 'ip', identifier: ip, capacity: this.env.get('AUTH_LOGIN_IP_BURST'), windowMs: this.env.get('AUTH_LOGIN_IP_WINDOW_SECONDS') * 1000, cost: 1 },
     ];
     if (!known) {
       buckets.push({
         scope: 'account',
-        identifier: email,
+        identifier: account,
         capacity: this.env.get('AUTH_LOGIN_ACCOUNT_BURST'),
         windowMs: this.env.get('AUTH_LOGIN_ACCOUNT_WINDOW_SECONDS') * 1000,
         cost: 1,
@@ -117,6 +181,7 @@ export class LoginAttemptLimiterService {
         HttpStatus.TOO_MANY_REQUESTS,
       );
     }
+    return { email: account, ip, accountCharged: !known, generation };
   }
 
   /**
@@ -222,22 +287,90 @@ export class LoginAttemptLimiterService {
   }
 
   /**
-   * After a session has actually been issued: clear this (email, IP)'s own buckets and remember the address as one that
-   * has signed in successfully (exempt from the account-wide ceiling). Best effort — the sign-in has already succeeded;
-   * a Redis failure here only means the address keeps its current counters.
+   * After a session has actually been issued: give back exactly what `admit()` charged (`charge`), clear that
+   * (email, IP)'s own bucket and remember the address as known for the generation it was charged under (exempt from the
+   * account-wide ceiling). Best effort — the sign-in has already succeeded; a Redis failure here only means the address
+   * keeps its current counters. A stale generation (a reset in between) is harmless: that key is never read.
    */
-  async recordSuccess(email: string, clientIp: string | undefined): Promise<void> {
+  async recordSuccess(charge: LoginAttemptCharge): Promise<void> {
     if (this.skipped()) return;
-    const pair = this.pairIdentifier(email, clientIp);
+    const pair = pairIdentifier(charge.email, charge.ip);
     try {
-      await this.redis.client
+      // Twenty's refund on success: give back the one token this sign-in spent (capped at full, token-bucket.ts).
+      const refunds: TokenBucketSpec[] = [
+        { scope: 'ip', identifier: charge.ip, capacity: this.env.get('AUTH_LOGIN_IP_BURST'), windowMs: this.env.get('AUTH_LOGIN_IP_WINDOW_SECONDS') * 1000, cost: -1 },
+      ];
+      if (charge.accountCharged) {
+        refunds.push({ scope: 'account', identifier: charge.email, capacity: this.env.get('AUTH_LOGIN_ACCOUNT_BURST'), windowMs: this.env.get('AUTH_LOGIN_ACCOUNT_WINDOW_SECONDS') * 1000, cost: -1 });
+      }
+      await this.consume(refunds);
+      const results = await this.redis.client
         .multi()
+        // 'email-ip-daily' is the retired 24 h tier: deleted here so no old counter outlives the change.
         .del(this.keyFor('email-ip', pair), this.keyFor('email-ip-daily', pair))
-        .set(this.keyFor('known-ip', pair), '1', 'PX', this.env.get('AUTH_LOGIN_KNOWN_IP_TTL_DAYS') * DAY_MS)
+        .set(this.keyFor('known-ip', knownIdentifier(pair, charge.generation)), '1', 'PX', this.knownTtlMs())
         .exec();
+      // ioredis resolves a MULTI whose commands failed (OOM, WRONGTYPE…) with per-command errors: never a silent success.
+      this.warnOnFailedCommands('record a successful sign-in', ['DEL email-ip', 'SET known-ip'], results);
     } catch (error) {
       this.logger.warn(`login limiter: could not record a successful sign-in (${maskRedisSecrets((error as Error).message)})`);
     }
+  }
+
+  /**
+   * After a password reset has COMMITTED: refill this email's buckets, as Twenty does on reset (`auth.resolver.ts:1395`
+   * → `refillEmailBuckets`): the account-wide bucket, and the (email, IP) bucket of the address that completed the reset.
+   * The owner who just proved control of the mailbox is then not still slowed by a distributed attack's spent tokens.
+   * Other addresses' (email, IP) buckets and every per-IP bucket are left alone (they slow only those addresses).
+   *
+   * It also starts a new known-address generation (#503 review L3): no address that was known before the reset stays
+   * exempt from the account-wide ceiling. The generation is a fresh random value (never a counter), so an expired
+   * generation key can never bring an old one back. Keyed with `normalizeEmail`, so a look-alike account's buckets
+   * move (#503 review M1). Best effort, like `recordSuccess`.
+   */
+  async refillAfterPasswordReset(email: string, clientIp: string | undefined): Promise<void> {
+    if (this.skipped()) return;
+    // H75: the same database fold as admit(). Never throws (the reset has committed): one retry, then a warning.
+    let account: string | undefined;
+    for (let attempt = 1; attempt <= 2 && account === undefined; attempt += 1) {
+      try {
+        account = await this.emailKey(email);
+      } catch {
+        this.logger.warn(`login limiter: could not fold the email key after a password reset (attempt ${attempt} of 2)`);
+      }
+    }
+    if (account === undefined) return;
+    // #503 re-review L2: the generation first, in its own command, retried once — so a failed DEL can never hide a failed
+    // SET, and the security half of this (ending every known-address exemption) gets a second chance. Never throws: the
+    // reset has already committed.
+    const generationKey = this.keyFor('known-generation', account);
+    let generationWritten = false;
+    for (let attempt = 1; attempt <= 2 && !generationWritten; attempt += 1) {
+      try {
+        generationWritten = (await this.redis.client.set(generationKey, randomUUID(), 'PX', this.knownTtlMs())) === 'OK';
+        if (!generationWritten) this.logger.warn(`login limiter: SET known-generation after a password reset was not acknowledged (attempt ${attempt} of 2)`);
+      } catch (error) {
+        this.logger.warn(`login limiter: SET known-generation after a password reset failed (attempt ${attempt} of 2): ${maskRedisSecrets((error as Error).message)}`);
+      }
+    }
+    const keys = [this.keyFor('account', account)];
+    if (clientIp) keys.push(this.keyFor('email-ip', pairIdentifier(account, limiterIpIdentifier(clientIp))));
+    try {
+      const results = await this.redis.client.multi().del(...keys).exec();
+      this.warnOnFailedCommands('refill after a password reset', ['DEL account,email-ip'], results);
+    } catch (error) {
+      this.logger.warn(`login limiter: could not refill after a password reset (${maskRedisSecrets((error as Error).message)})`);
+    }
+  }
+
+  /** Logs (names only: no email, IP or key) every command of a MULTI that failed. A null result = the MULTI was discarded. */
+  private warnOnFailedCommands(what: string, names: readonly string[], results: Array<[Error | null, unknown]> | null): void {
+    if (results === null) {
+      this.logger.warn(`login limiter: could not ${what} (transaction discarded)`);
+      return;
+    }
+    const failed = results.flatMap(([error], i) => (error ? [`${names[i] ?? `command ${i + 1}`}: ${maskRedisSecrets(error.message)}`] : []));
+    if (failed.length > 0) this.logger.warn(`login limiter: could not ${what} (${failed.join('; ')})`);
   }
 
   /** Exposed for tests: the exact Redis key a scope/identifier uses. */
@@ -246,9 +379,8 @@ export class LoginAttemptLimiterService {
     return `crewflow:${this.env.get('NODE_ENV')}:login-rate:${scope}:${digest}`;
   }
 
-  private pairIdentifier(email: string, clientIp: string | undefined): string {
-    // `email` is already normalised by the caller; the IP comes from `resolveClientIp` (TRUSTED_PROXY_CIDRS-aware).
-    return `${email}\n${clientIp || 'unknown'}`;
+  private knownTtlMs(): number {
+    return this.env.get('AUTH_LOGIN_KNOWN_IP_TTL_DAYS') * DAY_MS;
   }
 
   private skipped(): boolean {
@@ -270,8 +402,10 @@ export class LoginAttemptLimiterService {
     return { admitted: false, scope: buckets[shortIndex - 1]?.scope ?? 'unknown', retryAfterMs: Math.max(1000, retryAfterMs) };
   }
 
-  private unavailable(error: unknown): ServiceUnavailableException {
-    this.logger.warn(`login limiter unavailable (Redis): ${maskRedisSecrets((error as Error)?.message ?? 'unknown error')}; sign-in refused with 503`);
+  private unavailable(error: unknown, store: 'Redis' | 'database' = 'Redis'): ServiceUnavailableException {
+    // Database errors are not echoed (they could carry the submitted address); Redis messages are masked as before.
+    const detail = store === 'Redis' ? maskRedisSecrets((error as Error)?.message ?? 'unknown error') : ((error as { code?: string })?.code ?? 'error');
+    this.logger.warn(`login limiter unavailable (${store}): ${detail}; sign-in refused with 503`);
     return new ServiceUnavailableException({
       statusCode: HttpStatus.SERVICE_UNAVAILABLE,
       code: 'RATE_LIMIT_UNAVAILABLE',
@@ -279,4 +413,68 @@ export class LoginAttemptLimiterService {
       retryAfter: UNAVAILABLE_RETRY_AFTER_SECONDS,
     });
   }
+}
+
+/** The (email, IP) pair key. The IP comes from `resolveClientIp` (TRUSTED_PROXY_CIDRS-aware). */
+function pairIdentifier(emailIdentifier: string, ipIdentifier: string): string {
+  return `${emailIdentifier}\n${ipIdentifier}`;
+}
+
+/** The known-address key for a pair under one generation ('0' = before any reset). */
+function knownIdentifier(pair: string, generation: string): string {
+  return generation === '0' ? pair : `${pair}\n${generation}`;
+}
+
+/**
+ * Owner H75 (a), TW-6 (SQL-REVIEW §108), wired: the statement that folds the email part of every limiter key. Its input
+ * is `limiterEmailIdentifier` (= `normalizeEmail`), the SAME string `AuthService.login` passes to the citext account
+ * lookup, so for any two submitted addresses the keys are equal exactly when the lookup treats them as one address,
+ * on any major version and collation. Before, the key was the JS fold alone, which is right only where PostgreSQL's
+ * `lower()` changes nothing more on an already JS-lowered string. Checked on PostgreSQL 16, 17 and 18
+ * (tw-be-SQL-DRAFT.md TW-6 results).
+ */
+export const LIMITER_EMAIL_KEY_SQL = 'SELECT lower($1::citext)::text AS email_key';
+
+/**
+ * The JS step before the database fold: `normalizeEmail` (trim, then `toLowerCase`). NOT Twenty's diacritic folding
+ * (#503 review M1): `josé@` and `jose@` are different accounts, and must never share, refill or clear each other's
+ * buckets (citext does not fold diacritics either). Used alone only where nothing is keyed (the bypass path).
+ */
+
+export function limiterEmailIdentifier(email: string): string {
+  return normalizeEmail(email);
+}
+
+/**
+ * The client address as the limiter keys it, parsed with ipaddr.js `process()` (#503 review I6a): IPv4 in its dotted
+ * form; an IPv4-mapped IPv6 address, however it is spelled (`::ffff:1.2.3.4`, `::ffff:102:304`, expanded zeros), as its
+ * IPv4 address; any other IPv6 address by its /64 network (Twenty groups IPv6 the same way — one host usually controls a
+ * whole /64, so per-address buckets would be trivially sidestepped). A zone index is dropped. Anything unparsable is its
+ * own lower-cased literal key ('unknown' when absent).
+ */
+export function limiterIpIdentifier(clientIp: string | undefined): string {
+  if (!clientIp) return 'unknown';
+  const raw = clientIp.trim().toLowerCase().replace(/%.*$/, '');
+  if (!raw) return 'unknown';
+  let parsed: ipaddr.IPv4 | ipaddr.IPv6;
+  // #503 re-review I3(1): only something Node itself calls an IP address is parsed; anything else ('1', '3232235777',
+  // '010.0.0.1' — forms ipaddr.js would read as an address) is its own literal key.
+  try {
+    // ipaddr.js 1.x reads an embedded dotted IPv4 tail only in the `::ffff:` form; rewrite any IPv6 dotted tail as its
+    // two hex groups first, so `2001:db8:4:7::203.0.113.9` is masked like every other address in its /64.
+    const candidate = raw.includes(':') ? raw.replace(/(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/, (_m, a, b, c, d) => dottedTailAsHex([a, b, c, d])) : raw;
+    if (isIP(candidate) === 0 || !ipaddr.isValid(candidate)) return raw;
+    parsed = ipaddr.process(candidate);
+  } catch {
+    return raw;
+  }
+  if (parsed.kind() === 'ipv4') return parsed.toString();
+  return `${(parsed as ipaddr.IPv6).parts.slice(0, 4).map((part) => part.toString(16)).join(':')}::/64`;
+}
+
+/** `a.b.c.d` (each 0-255) as the two 16-bit hex groups an IPv6 address carries it in; anything else is left as is. */
+function dottedTailAsHex(octets: string[]): string {
+  const [a, b, c, d] = octets.map(Number) as [number, number, number, number];
+  if ([a, b, c, d].some((n) => n > 255)) return octets.join('.');
+  return `${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
 }
