@@ -91,7 +91,7 @@ export default function MembersPage() {
 
     {tab === 'roles' ? <WorkspaceRolesPage embedded /> : tab === 'team' ? (
       <>
-        <TeamMembersPanel key={`${me.id}:${me.workspaceId ?? ""}`} identity={`${me.id}:${me.workspaceId ?? ""}`} platformAdmin={me.isPlatformAdmin} action={null} onDetailChange={setMemberOpen} />
+        <TeamMembersPanel key={`${me.id}:${me.workspaceId ?? ""}`} identity={`${me.id}:${me.workspaceId ?? ""}`} platformAdmin={me.isPlatformAdmin} ceo={me.roles.includes('ceo')} action={null} onDetailChange={setMemberOpen} />
         {/* Kept from main (owner correction 2026-10-23): the organisations a platform administrator manages (settings, CEO
             invitation, two-factor reset). The new UI's cross-organisation directory replaces it only once that SQL lands. */}
         {me.isPlatformAdmin && <OrganisationsPanel />}
