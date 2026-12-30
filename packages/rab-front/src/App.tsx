@@ -3,11 +3,12 @@ import { MotionConfig } from 'framer-motion';
 import { Suspense, useEffect, useRef, useState } from 'react';
 import { lazyWithPreload } from './shared/lib/lazyWithPreload';
 import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
-import { MutationCache, QueryClientProvider, useQuery, useQueryClient, type Mutation } from '@tanstack/react-query';
+import { MutationCache, useQuery, useQueryClient, type Mutation } from '@tanstack/react-query';
 import { createAppQueryClient } from './shared/lib/query/create-app-query-client';
 import { api } from './shared/api';
 import { signOut } from './shared/lib/sign-out';
 import { bindQueryCacheToSession } from './shared/lib/query-cache-scope';
+import { AppQueryClientProvider, setUpPersistedQueryCache } from './shared/lib/query/persist/AppQueryClientProvider';
 import { installAutomaticQueryMarking } from './shared/lib/automatic-queries';
 import { useMyWorkspace } from './shared/hooks/useMyWorkspace';
 import { SessionBootstrap, useSessionStatus } from './shared/lib/SessionProvider';
@@ -166,6 +167,9 @@ const qc = createAppQueryClient({
 bindQueryCacheToSession(qc);
 // Owner I1: every fetch the query layer starts on its own (interval, tab visible, back online) is marked background.
 installAutomaticQueryMarking(qc);
+// Owner prompt 2026-12-26 §1: allow-listed layout data kept across a reload in IndexedDB (memory only without it);
+// emptied on sign-out, on another person or organisation, and on a new app version (shared/lib/query/persist).
+const persistedQueryCache = setUpPersistedQueryCache(qc);
 
 /**
  * Gates on the shared session store (`auth-session.ts`/`SessionBootstrap`),
@@ -375,7 +379,7 @@ export default function App() {
   // browser is idle, so the page after sign-in does not wait for it. Skipped with data saver (whenIdle).
   useEffect(() => whenIdle(() => preloadNavTarget('/')), []);
   return (
-    <QueryClientProvider client={qc}>
+    <AppQueryClientProvider client={qc} persisted={persistedQueryCache}>
       {/* App-wide motion policy: with OS "reduce motion", Framer Motion drops transforms everywhere (opacity only). */}
       <MotionConfig reducedMotion="user">
       <AppErrorBoundary>
@@ -474,6 +478,6 @@ export default function App() {
         </WorkspaceHostGate>
       </AppErrorBoundary>
       </MotionConfig>
-    </QueryClientProvider>
+    </AppQueryClientProvider>
   );
 }
