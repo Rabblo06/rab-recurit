@@ -166,8 +166,8 @@ $C config --quiet                                     # renders the stack
    `OWNER-LOGIN-DEPLOYMENT.md` §2 (golden posture, RLS coverage, the migration ledger equals the release chain).
 4. **First admin**: sign up first, before sharing the address: right after the first start, create the first account at
    `/first-run` with the synthetic admin address (the first account on an empty install becomes the platform admin; the
-   page then closes for good), with `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true` in `runtime.env` (the template's line; owner
-   decision 2), sign in and enrol MFA (`OWNER-LOGIN-DEPLOYMENT.md` §2 step 6). Then run the smoke tests on synthetic accounts only:
+   page then closes for good; no two-factor setting in `runtime.env`: owner rules R.1), sign in and enrol MFA
+   (recommended; `OWNER-LOGIN-DEPLOYMENT.md` §2 step 6). Then run the smoke tests on synthetic accounts only:
    - sign-in (with MFA enrolment for the platform admin);
    - a shift publish and offer;
    - an email to the sandbox;

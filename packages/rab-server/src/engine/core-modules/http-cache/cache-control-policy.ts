@@ -58,7 +58,7 @@ export const NO_STORE_ROUTES: readonly { prefix: string; why: string }[] = [
 
 /**
  * Path segments that are no-store under ANY prefix: pay rates (`/venues/:id/role-rates`, `/staff/:id/role-rates`),
- * password reset of another account (`/managers/:id/reset-password`, ...) and MFA (`/admin/users/:id/mfa/reset`).
+ * password reset of another account (`/managers/:id/reset-password`, ...) and any `.../mfa/...` path.
  */
 export const NO_STORE_SEGMENTS: readonly string[] = ['role-rates', 'reset-password', 'mfa'];
 

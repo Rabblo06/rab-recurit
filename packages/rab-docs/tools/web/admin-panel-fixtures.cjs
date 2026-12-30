@@ -30,18 +30,12 @@ function adminRoutes(state) {
       let list = users.filter((u) => !qq || `${u.firstName} ${u.lastName} ${u.email}`.toLowerCase().includes(qq));
       if (role === 'platform_admin') list = list.filter((u) => u.isPlatformAdmin);
       else if (role) list = list.filter((u) => u.roleKeys.includes(role));
-      if (state.resetDone) list = list.map((u) => (u.id === users[0].id ? { ...u, twoFactor: { enabled: false, enabledAt: null, recoveryCodesRemaining: null, recoveryCodesTotal: null } } : u));
       return json(200, list.slice(0, Number(q.get('limit') || 25)));
     }
     const summary = p.match(/^\/admin\/users\/([^/]+)\/summary$/);
     if (method === 'GET' && summary) {
       const u = users.find((x) => x.id === summary[1]);
       return u ? json(200, { ...u, sessions: { total: 2, managerWeb: 0, venueManagerApp: 2, staffApp: 0 }, lastSignInProvider: 'google', failedSignIns24h: 0 }) : json(404, { message: 'Not found' });
-    }
-    const reset = p.match(/^\/admin\/users\/([^/]+)\/mfa\/reset$/);
-    if (method === 'POST' && reset) {
-      state.resetDone = true;
-      return json(200, { reset: true, revokedSessions: 3 });
     }
     if (method === 'GET' && p === '/admin/platform-admins')
       return json(200, [
@@ -113,8 +107,6 @@ function adminRoutes(state) {
       return json(200, {
         switches: [
           { label: 'Users may turn on 2FA', variable: 'AUTH_MFA_ENROLMENT_ENABLED', state: 'On', recommended: 'On', tone: 'ok' },
-          { label: 'Force 2FA for any role (4 settings)', variable: 'AUTH_MFA_ENFORCE_*', state: 'On (1)', recommended: 'Platform admins on (owner decision); other roles in stages', tone: 'ok' },
-          { label: 'Ask for the code on mobile once turned on', variable: 'AUTH_MFA_MOBILE_POLICY', state: 'require', recommended: 'require (after mobile 2FA screens ship)', tone: 'ok' },
           { label: 'Host routing for workspace addresses', variable: 'WORKSPACE_HOST_ROUTING_ENABLED', state: 'Off', recommended: 'When DNS is ready', tone: 'neutral' },
           { label: '__Host- cookie names', variable: 'AUTH_COOKIE_HOST_PREFIX_ENABLED', state: 'Off', recommended: 'On', tone: 'warn' },
           { label: 'Refuse reused secrets across key roles', variable: 'APP_KEY_SEPARATION_REQUIRED', state: 'Off', recommended: 'On', tone: 'warn' },
@@ -154,7 +146,7 @@ function adminRoutes(state) {
 
 /** Registers the admin routes AFTER fixtures.install (Playwright: the most recently added matching route wins). */
 async function installAdmin(page, opts = {}) {
-  const state = { resetDone: false, maintenance: Boolean(opts.maintenance) };
+  const state = { maintenance: Boolean(opts.maintenance) };
   const handle = adminRoutes(state);
   await page.route('**/rest/v1/admin/**', async (r) => {
     const req = r.request();
