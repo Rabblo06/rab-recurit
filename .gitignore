@@ -112,3 +112,6 @@ packages/rab-e2e-testing/web/.qa-shots/
 .env.ops
 **/.env.ops
 /activation_email.html
+
+# CI test caches (.github/actions/test-cache: Jest --cacheDirectory and NODE_COMPILE_CACHE)
+/.cache/
