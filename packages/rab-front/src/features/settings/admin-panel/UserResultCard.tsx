@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 
 import { toast } from '../../../shared/lib/toast';
 import AdminActionDialog from './AdminActionDialog';
+import AdminRightsDialog from './AdminRightsDialog';
 import { ADMIN_ERROR_TEXT, adminApi, formatDateTime, fullName, initials, patchCachedAdminUser, roleLabel, shortId, type AdminUser } from './adminPanelApi';
 import ResetTwoFactorDialog from './ResetTwoFactorDialog';
 
@@ -113,16 +114,15 @@ export default function UserResultCard({ user, meId, onReset }: { user: AdminUse
         <ResetTwoFactorDialog userId={user.id} userLabel={name} onClose={() => setDialog(null)} onDone={(r) => onReset({ name, revokedSessions: r.revokedSessions })} />
       )}
       {dialog === 'grant' && (
-        <AdminActionDialog
+        <AdminRightsDialog
           title="Add a platform admin"
-          body={`Platform admins can see every organisation, suspend organisations and reset 2FA. ${name} will be signed out everywhere and must sign in again. Confirm with your password (and your code if you use 2FA), or leave it empty to be asked.`}
+          body={`Platform admins can see every organisation, suspend organisations and reset 2FA. ${name} will be signed out everywhere and must sign in again. Confirm with the current code from your authenticator app.`}
           confirmLabel="Add platform admin"
           errorText={ADMIN_ERROR_TEXT}
           failureText={`Could not make ${name} a platform admin. Please try again.`}
-          onConfirm={async ({ reason, currentPassword, code }) => {
-            // B3: `{ reason }` only; the proof is a recent step-up of this session (POST /auth/step-up when typed here).
-            await adminApi.stepUpIfGiven({ currentPassword, code });
-            const result = await adminApi.grantPlatformAdmin(user.id, reason);
+          onConfirm={async ({ reason, code }) => {
+            // R.4: `{ reason, code }` with the acting admin's own current authenticator code; no session window.
+            const result = await adminApi.grantPlatformAdmin(user.id, reason, code);
             if (result.granted) toast.success(`${name} is now a platform admin. ${result.revokedSessions} session${result.revokedSessions === 1 ? ' was' : 's were'} ended.`);
             else toast.info(`${name} is already a platform admin.`);
             setDialog(null);
