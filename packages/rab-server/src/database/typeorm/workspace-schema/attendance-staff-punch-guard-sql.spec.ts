@@ -104,9 +104,8 @@ describe('ATT-GUARD: core.attendance_staff_punch_guard()', () => {
         `function|attendance_staff_punch_guard()|owner=crewflow|definer=false|lang=plpgsql|vol=v|strict=false|leakproof=false|config=search_path=pg_catalog, pg_temp|body=${semantic}`,
       ]);
       // def= md5(tgtype 31 = ROW BEFORE INSERT/DELETE/UPDATE | no columns | no WHEN | not deferrable | args | transition tables).
-      expect(g.filter((l) => l.startsWith('trigger|attendance|attendance_staff_punch_guard|'))).toEqual([
-        `trigger|attendance|attendance_staff_punch_guard|enabled=O|core.attendance_staff_punch_guard()|def=${createHash('md5').update('31|-|-|false|false||-|-').digest('hex')}`,
-      ]);
+      // §84 C5: core.attendance and its trigger are gone; the workspace copies carry the trigger.
+      expect(g.filter((l) => l.startsWith('trigger|attendance|'))).toEqual([]);
     }
   });
 
