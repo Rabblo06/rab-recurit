@@ -8,10 +8,10 @@ import { JwtAuthGuard } from '../../../engine/core-modules/auth/guards/jwt-auth.
 import { RequireWorkspaceGuard } from '../../../engine/core-modules/tenant/guards/require-workspace.guard';
 import { PermissionGuard } from '../../../engine/guards/permission.guard';
 import { AVATAR_MAX_BYTES, singleImageUploadOptions } from '../../../engine/core-modules/storage/upload-limits';
-import { StepUpReauthDto } from '../../../engine/core-modules/auth/dto/step-up-reauth.dto';
 import { AddNoteDto } from '../../identity/dto/add-note.dto';
 import { BulkEmailDto } from '../dto/bulk-email.dto';
 import { CreateStaffDto } from '../dto/create-staff.dto';
+import { DestructiveActionBodyDto } from '../dto/destructive-action-body.dto';
 import { ListStaffDto } from '../dto/list-staff.dto';
 import { ListVenueStaffDto } from '../dto/list-venue-staff.dto';
 import { VenueStaffTagsDto } from '../dto/venue-staff-tags.dto';
@@ -170,22 +170,22 @@ export class StaffController {
     return this.staffService.cancelInvite(ctx, id);
   }
 
-  /** P2.8 — step-up reauth: `currentPassword` is required and verified before anything else runs. */
+  /** Owner decision H87: no password re-entry, like Twenty. An old client's `currentPassword` is accepted and ignored. */
   @Delete(':id')
   @HttpCode(HttpStatus.NO_CONTENT)
   @UseGuards(PermissionGuard(PermissionFlag.STAFF_DEACTIVATE))
-  deleteUser(@AuthUser() ctx: AuthContext, @Param('id') id: string, @Body() dto: StepUpReauthDto) {
-    return this.staffService.deleteUser(ctx, id, dto.currentPassword);
+  deleteUser(@AuthUser() ctx: AuthContext, @Param('id') id: string, @Body() _body: DestructiveActionBodyDto) {
+    return this.staffService.deleteUser(ctx, id);
   }
 
   /**
-   * Owner 0g: GDPR erasure of an already deleted Staff account (anonymises the account row, keeps it for history). Step-up
-   * reauth: `currentPassword` is required and verified before anything else runs; the service re-checks STAFF_DEACTIVATE.
+   * Owner 0g: GDPR erasure of an already deleted Staff account (anonymises the account row, keeps it for history). The
+   * service re-checks STAFF_DEACTIVATE. Owner decision H87: no password re-entry, like Twenty. An old client's `currentPassword` is accepted and ignored.
    */
   @Post(':id/erase-personal-data')
   @HttpCode(HttpStatus.NO_CONTENT)
   @UseGuards(PermissionGuard(PermissionFlag.STAFF_DEACTIVATE))
-  erasePersonalData(@AuthUser() ctx: AuthContext, @Param('id', ParseUUIDPipe) id: string, @Body() dto: StepUpReauthDto) {
-    return this.staffService.erasePersonalData(ctx, id, dto.currentPassword);
+  erasePersonalData(@AuthUser() ctx: AuthContext, @Param('id', ParseUUIDPipe) id: string, @Body() _body: DestructiveActionBodyDto) {
+    return this.staffService.erasePersonalData(ctx, id);
   }
 }
