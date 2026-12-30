@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import '../database/owner-login/one-url-env'; // One-URL plan §2: before anything reads PG_DATABASE_URL
 import '../instrument';
 // Declares the `cli` process role BEFORE the command module graph is imported, so the import-time environment validation
 // resolves the database configuration as the CLI (not the default `api`). Keep it above command.module.

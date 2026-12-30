@@ -31,6 +31,14 @@ export interface AdminActionDialogProps {
   /** One extra typed confirmation (e.g. the organisation slug before a suspension). */
   extraField?: { label: string; placeholder?: string; mustEqual?: string };
   labels?: { password?: string; code?: string; codeHint?: string; reason?: string; reasonPlaceholder?: string };
+  /**
+   * Owner rule R.4: the route takes the acting admin's own current authenticator code inline and nothing else (no
+   * password, no session window). Replaces the password + optional code pair with ONE required "Your authenticator code"
+   * field. `'not-enrolled'` (from the admin's own `GET /auth/mfa`, or the server's `STEP_UP_MFA_ENROLMENT_REQUIRED`)
+   * shows the set-up-first message instead and nothing can be sent; `'loading'` waits for that read. Off by default:
+   * every other caller is unchanged.
+   */
+  ownCode?: 'loading' | 'enrolled' | 'not-enrolled';
   /** Server code → user text, for codes the shared normaliser does not phrase well. */
   errorText?: Record<string, string>;
   /** What failed, in the user's words, when the server gives nothing safer (e.g. "Could not sign Sam out."). */
@@ -47,6 +55,17 @@ const CODE_FORMAT_TEXT = 'Enter the six-digit code from your authenticator app, 
 const CODE_INVALID_TEXT = 'That code didn’t work. Enter the current code from your authenticator app.';
 /** Server codes that belong under one field (the field shows the text; no toast — it is not a failure to retry). */
 const FIELD_CODES: Record<string, Field> = { ADMIN_REASON_REQUIRED: 'reason', STEP_UP_MFA_INVALID: 'code' };
+/** `ownCode` routes (R.4, tw-be #529): the one place these codes live. All 403. */
+export const OWN_CODE_STEP_UP = {
+  /** The acting admin has no two-factor of their own: a code can't help. */
+  enrolmentRequired: 'STEP_UP_MFA_ENROLMENT_REQUIRED',
+  /** No code in the request. */
+  codeMissing: 'STEP_UP_MFA_REQUIRED',
+  /** A wrong or already used code (each works once). */
+  codeInvalid: 'STEP_UP_MFA_INVALID',
+} as const;
+const OWN_CODE_REQUIRED_TEXT = 'Enter the 6-digit code from your authenticator app.';
+export const OWN_CODE_SET_UP_FIRST = 'Set up two-factor on your own account first. You need it to change platform-admin rights.';
 
 /**
  * The ONE reason + step-up dialog of the Admin panel (mockup v2 `#modalBack`), built on the shared `ModalFrame`.
@@ -82,6 +101,7 @@ export default function AdminActionDialog({
   reason: needsReason = true,
   stepUp = true,
   passwordRequired = false,
+  ownCode,
   extraField,
   labels = {},
   errorText = {},
@@ -100,6 +120,9 @@ export default function AdminActionDialog({
   const [fieldErrors, setFieldErrors] = useState<Partial<Record<Field, string>>>({});
   const [retryable, setRetryable] = useState(false);
   const [busy, setBusy] = useState(false);
+  // R.4: the server said the acting admin has no two-factor (a stale or unreadable status).
+  const [serverSaysNotEnrolled, setServerSaysNotEnrolled] = useState(false);
+  const ownCodeBlocked = ownCode === 'not-enrolled' || (ownCode !== undefined && serverSaysNotEnrolled);
   const formRef = useRef<HTMLFormElement>(null);
   const submitRef = useRef<HTMLButtonElement>(null);
   const busyRef = useRef(false);
@@ -146,7 +169,9 @@ export default function AdminActionDialog({
     const out: Partial<Record<Field, string>> = {};
     if (needsReason && (trimmedReason.length < 3 || trimmedReason.length > 500)) out.reason = REASON_TEXT;
     if (passwordRequired && currentPassword.length === 0) out.password = 'Enter your password to continue.';
-    if (cleanCode !== '' && !/^\d{6}$/.test(cleanCode)) out.code = CODE_FORMAT_TEXT;
+    if (ownCode !== undefined) {
+      if (!/^\d{6}$/.test(cleanCode)) out.code = OWN_CODE_REQUIRED_TEXT;
+    } else if (cleanCode !== '' && !/^\d{6}$/.test(cleanCode)) out.code = CODE_FORMAT_TEXT;
     if (extraField && (extraField.mustEqual !== undefined ? extra.trim() !== extraField.mustEqual : extra.trim().length === 0)) {
       out.extra = `Type ${extraField.mustEqual ?? 'the confirmation'} exactly to continue.`;
     }
@@ -168,11 +193,22 @@ export default function AdminActionDialog({
     try {
       await onConfirm(input);
     } catch (err) {
+      // R.4: the server spends the code on every attempt (right or wrong, and before its target checks): a new one is needed.
+      if (ownCode !== undefined) setCode('');
       if (isSilentError(err)) return;
       const serverCode = getApiErrorCode(err) ?? '';
-      const field = FIELD_CODES[serverCode] ?? (needsReason && getApiFieldErrors(err, { reason: REASON_TEXT }).reason ? 'reason' : undefined);
-      if (field && (field !== 'code' || stepUp)) {
-        setFieldErrors({ [field]: errorText[serverCode] ?? (field === 'reason' ? REASON_TEXT : CODE_INVALID_TEXT) });
+      if (ownCode !== undefined && serverCode === OWN_CODE_STEP_UP.enrolmentRequired) {
+        setServerSaysNotEnrolled(true);
+        focusLater(() => submitRef.current);
+        return;
+      }
+      const field =
+        ownCode !== undefined && serverCode === OWN_CODE_STEP_UP.codeMissing
+          ? 'code'
+          : FIELD_CODES[serverCode] ?? (needsReason && getApiFieldErrors(err, { reason: REASON_TEXT }).reason ? 'reason' : undefined);
+      if (field && (field !== 'code' || stepUp || ownCode !== undefined)) {
+        const codeText = ownCode !== undefined && serverCode === OWN_CODE_STEP_UP.codeMissing ? OWN_CODE_REQUIRED_TEXT : CODE_INVALID_TEXT;
+        setFieldErrors({ [field]: errorText[serverCode] ?? (field === 'reason' ? REASON_TEXT : codeText) });
         if (field === 'code') setCode(''); // a rejected one-time code is burned; everything else the admin typed stays
         focusLater(() => document.getElementById(fieldIds[field]));
       } else if (getApiErrorStatus(err) === 401) {
@@ -192,7 +228,7 @@ export default function AdminActionDialog({
 
   async function submit(e: React.FormEvent): Promise<void> {
     e.preventDefault();
-    if (busyRef.current) return;
+    if (busyRef.current || ownCodeBlocked || ownCode === 'loading') return;
     const problems = validate();
     if (Object.keys(problems).length > 0) {
       setError('');
@@ -237,7 +273,29 @@ export default function AdminActionDialog({
           </p>
         )}
         {notice && <p className="ap-notice ap-warn" role="note">{notice}</p>}
-        {stepUp && (
+        {ownCode !== undefined &&
+          (ownCodeBlocked ? (
+            <p className="ap-notice ap-warn" role={serverSaysNotEnrolled ? 'alert' : 'note'}>
+              {OWN_CODE_SET_UP_FIRST}
+            </p>
+          ) : (
+            <div className="ap-field">
+              <label htmlFor={fieldIds.code}>Your authenticator code</label>
+              <input
+                className="ap-input ap-mono"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                maxLength={7}
+                placeholder="123456"
+                value={code}
+                onChange={(e) => setCode(e.target.value.replace(/[^0-9 ]/g, '').slice(0, 7))}
+                disabled={busy}
+                {...fieldProps('code')}
+              />
+              {fieldError('code')}
+            </div>
+          ))}
+        {stepUp && ownCode === undefined && (
           <div className="ap-stepup" style={stacked ? { gridTemplateColumns: '1fr' } : undefined}>
             <div className="ap-field">
               <label htmlFor={fieldIds.password}>{labels.password ?? 'Your password'}</label>
@@ -269,7 +327,7 @@ export default function AdminActionDialog({
             </div>
           </div>
         )}
-        {stepUp && labels.codeHint && <p className="ap-hint">{labels.codeHint}</p>}
+        {stepUp && ownCode === undefined && labels.codeHint && <p className="ap-hint">{labels.codeHint}</p>}
         {extraField && (
           <div className="ap-field">
             <label htmlFor={fieldIds.extra}>{extraField.label}</label>
@@ -312,7 +370,7 @@ export default function AdminActionDialog({
           <button type="button" className="ap-btn" onClick={onClose} disabled={busy}>
             Cancel
           </button>
-          <button ref={submitRef} type="submit" className={`ap-btn ${tone === 'danger' ? (dangerOutline ? 'ap-danger-outline' : 'ap-danger-solid') : 'ap-primary'}`} disabled={busy} aria-disabled={busy}>
+          <button ref={submitRef} type="submit" className={`ap-btn ${tone === 'danger' ? (dangerOutline ? 'ap-danger-outline' : 'ap-danger-solid') : 'ap-primary'}`} disabled={busy || (ownCode !== undefined && (ownCodeBlocked || ownCode === 'loading'))} aria-disabled={busy}>
             {busy ? 'Please wait…' : confirmLabel}
           </button>
         </div>
