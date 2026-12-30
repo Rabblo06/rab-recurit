@@ -16,6 +16,7 @@ import { AuthSecuritySnapshotService } from '../services/auth-security-snapshot.
 import { isWellFormedWebSessionToken } from '../constants/web-session-cookie.constants';
 import { authCookieModeFromEnv, authCookieName, countCookieOccurrences } from '../constants/auth-cookie-policy';
 import { assertTrustedOriginForCookieRequest, isUnsafeMethod } from './cookie-csrf.util';
+import { originMayActOnRequestHost } from '../../workspace-host/origin-host-policy';
 import { ActiveAccountGuard } from './active-account.guard';
 import { MaintenanceModeGuard } from './maintenance-mode.guard';
 import { MustResetPasswordGuard } from './must-reset-password.guard';
@@ -281,8 +282,14 @@ export class JwtAuthGuard implements CanActivate {
       // every ordinary route. Safe (GET/HEAD/OPTIONS) requests need no Origin check; a forged
       // cross-site GET can still only ever read data as the victim, never mutate it, and every
       // genuinely sensitive GET already has its own response-level protections unrelated to CSRF.
+      // BUG-002: a trusted Origin must also be allowed to act on THIS request's host. On a workspace address only that
+      // workspace's own origin (and the configured platform origins) may; a sibling workspace's origin is same-site, so
+      // the browser sends the Lax cookie, and it is trusted for its OWN address only (originMayActOnRequestHost).
       if (isUnsafeMethod(request.method)) {
-        assertTrustedOriginForCookieRequest(request, (origin) => this.env.isTrustedOrigin(origin));
+        assertTrustedOriginForCookieRequest(
+          request,
+          (origin) => this.env.isTrustedOrigin(origin) && origin !== undefined && originMayActOnRequestHost(origin, request, this.env),
+        );
       }
 
       // Fencing (P1C.1C brief §7) — a non-secret, client-asserted consistency check only, never
