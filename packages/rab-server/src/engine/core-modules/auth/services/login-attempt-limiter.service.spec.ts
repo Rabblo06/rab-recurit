@@ -332,7 +332,7 @@ describe('LoginAttemptLimiterService — Twenty sign-in buckets', () => {
       const { limiter, client, dataSource } = make();
       await limiter.admit('  Person@Example.TEST ', '203.0.113.9');
       expect(dataSource.query).toHaveBeenCalledWith(LIMITER_EMAIL_KEY_SQL, ['person@example.test']);
-      expect(LIMITER_EMAIL_KEY_SQL).toBe('SELECT lower($1::citext)::text AS email_key');
+      expect(LIMITER_EMAIL_KEY_SQL).toBe('SELECT lower($1::public.citext)::text AS email_key');
       expect(dataSource.query.mock.invocationCallOrder[0]!).toBeLessThan(client.get.mock.invocationCallOrder[0]!);
     });
 
