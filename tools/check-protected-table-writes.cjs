@@ -57,15 +57,21 @@ const ALLOWED = Object.freeze({
   'packages/rab-server/src/engine/core-modules/auth/token/services/refresh-token.service.ts': ['user_session'],
   'packages/rab-server/src/engine/core-modules/auth/services/session-validity.service.ts': ['user_session'],
   'packages/rab-server/src/engine/core-modules/auth/token/backfill/user-session-backfill.service.ts': ['user_session'],
-  // Finding PTW-1 (LOW, audit 2026-11-04): three security revocations write user_session directly (revoked_at /
+  // Finding PTW-1 (LOW, audit 2026-11-04): two security revocations write user_session directly (revoked_at /
   // revoked_reason / security_version only, user-scoped, tenant-bound) instead of calling the session owner
   // (RefreshTokenService). Allow-listed so they stay visible; consolidation recommended.
-  'packages/rab-server/src/engine/core-modules/auth/services/mfa-management.service.ts': ['user_session'],
   'packages/rab-server/src/engine/core-modules/platform-admin/admin-users.service.ts': ['user_session'],
   'packages/rab-server/src/engine/core-modules/platform-admin/privileged-grant-session-reset.ts': ['user_session'],
   // Single owning services.
   'packages/rab-server/src/engine/core-modules/auth/services/user-auth-identity.service.ts': ['user_auth_identity'],
   'packages/rab-server/src/modules/identity/services/email-change.service.ts': ['email_change_request'],
+  // Owner H124 A1 (SQL-REVIEW §127), H148 (a) and H169: the one cancel, run in the same transaction as a password change /
+  // reset / admin reset / sign out everywhere (H124 A1), sign out other devices / two-factor on (Settings, sign-in) /
+  // two-factor off (H148 (a)), and an issued-recovery-code sign-in / the platform admin's MFA reset (H169). Only that
+  // statement; the call sites are pinned in email-change-security-reset.spec.ts.
+  // In engine/ because AuthService, AccountLifecycleService and the MFA services (engine) call it; engine never imports
+  // modules.
+  'packages/rab-server/src/engine/core-modules/auth/services/email-change-security-reset.ts': ['email_change_request'],
   'packages/rab-server/src/modules/membership/services/member-invitation.service.ts': ['member_invitation'],
 });
 

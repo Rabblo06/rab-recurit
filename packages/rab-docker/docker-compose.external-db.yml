@@ -187,7 +187,9 @@ x-crewflow-optional-env: &optional-env
   WORKSPACE_HOST_ROUTING_ENABLED: ${WORKSPACE_HOST_ROUTING_ENABLED:-false}
   # -- Redis-backed caches (rollout flags) --
   AUTH_CONTEXT_CACHE_ENABLED: ${AUTH_CONTEXT_CACHE_ENABLED:-false}
-  USER_SESSION_CACHE_ENABLED: ${USER_SESSION_CACHE_ENABLED:-false}
+  # C1 on by default (owner H14/H50, after the measured saving: -2 statements per web cookie request on a hit; liveness
+  # is still checked in PostgreSQL every request). Rollback: USER_SESSION_CACHE_ENABLED=false.
+  USER_SESSION_CACHE_ENABLED: ${USER_SESSION_CACHE_ENABLED:-true}
   CORE_ENTITY_CACHE_ENABLED: ${CORE_ENTITY_CACHE_ENABLED:-false}
   WORKSPACE_METADATA_CACHE_ENABLED: ${WORKSPACE_METADATA_CACHE_ENABLED:-false}
   METADATA_L1_CACHE_ENABLED: ${METADATA_L1_CACHE_ENABLED:-false}
@@ -765,11 +767,6 @@ services:
       # accept exactly this empty literal here and refuse any other value. The admin URL reaches db-setup only.
       PG_ADMIN_URL: ""
       PG_ADMIN_DIRECT_URL: ""
-      BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-}
-      BOOTSTRAP_ADMIN_FIRST_NAME: ${BOOTSTRAP_ADMIN_FIRST_NAME:-}
-      BOOTSTRAP_ADMIN_LAST_NAME: ${BOOTSTRAP_ADMIN_LAST_NAME:-}
-      BOOTSTRAP_ADMIN_ORG_SLUG: ${BOOTSTRAP_ADMIN_ORG_SLUG:-}
-      BOOTSTRAP_ADMIN_ORG_NAME: ${BOOTSTRAP_ADMIN_ORG_NAME:-}
       # BUG-001, rab-api only (the Worker never serves web traffic): the edge Worker's shared secret (packages/rab-edge,
       # Worker secret PROXY_SECRET). Production rab-api refuses to start without it (one-address.ts).
       CREWFLOW_EDGE_PROXY_SECRET: ${CREWFLOW_EDGE_PROXY_SECRET:-}

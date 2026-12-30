@@ -133,12 +133,15 @@ function plainEmail(subject: string, paragraphs: string[], action?: { label: str
   return { subject, html, text };
 }
 
-/** CF-04: sent to the NEW address only. Proves control of it; the account's email does not change until this is used. */
+/**
+ * CF-04: sent to the NEW address only. Proves control of it; the account's email does not change until this is used.
+ * Owner H103 (27 Dec 2026): only the account's own user can ask for this now, so the copy says "You asked".
+ */
 export function renderEmailChangeVerificationEmail(params: { confirmUrl: string; expiresInHours: number }): RenderedEmail {
   return plainEmail(
     'Confirm your new Crewflow sign-in email',
     [
-      'Your Crewflow administrator asked to make this address the sign-in email for your account.',
+      'You asked to make this address the sign-in email for your Crewflow account.',
       `Confirm it within ${params.expiresInHours} ${params.expiresInHours === 1 ? 'hour' : 'hours'}. Until you do, the account keeps its current email.`,
       'If you did not expect this, ignore this email. Nothing will change.',
     ],
@@ -146,14 +149,19 @@ export function renderEmailChangeVerificationEmail(params: { confirmUrl: string;
   );
 }
 
-/** CF-04: sent to the OLD address, when a change is requested and again when it completes. Never contains the new address. */
+/**
+ * CF-04: sent to the OLD address, when a change is requested and again when it completes. Never contains the new address.
+ * #557 security review L1: the "requested" copy (owner-approved, H107) points to the administrator, who can suspend the
+ * account (EmailChangeService.confirm then cancels the request). Since owner H124 A1 a password change, a password reset,
+ * an administrator password reset and "sign out everywhere" also cancel the open request; the copy is unchanged.
+ */
 export function renderEmailChangeNoticeEmail(params: { firstName: string; stage: 'requested' | 'completed' }): RenderedEmail {
   const greeting = `Hello ${params.firstName},`;
   return params.stage === 'requested'
     ? plainEmail('A change to your Crewflow sign-in email was requested', [
         greeting,
-        'Your administrator asked to change the sign-in email for your Crewflow account. It only changes once the new address is confirmed.',
-        'If you did not expect this, contact your administrator straight away.',
+        'Someone signed in to your Crewflow account asked to change its sign-in email. It only changes once the new address is confirmed.',
+        'If this was not you, contact your administrator straight away. They can suspend the account, which stops the change.',
       ])
     : plainEmail('Your Crewflow sign-in email was changed', [
         greeting,
@@ -163,7 +171,12 @@ export function renderEmailChangeNoticeEmail(params: { firstName: string; stage:
 }
 
 /** Account security step 1 (P7): which second-factor change a security notice reports. */
-export type MfaSecurityNoticeKind = 'enabled' | 'disabled' | 'recovery_codes_regenerated' | 'reset_by_admin' | 'issued_recovery_code_used';
+/**
+ * `reset_by_server` (H119, owner 27 Dec): the break-glass reset of a platform administrator's factor by the server-shell
+ * command `mfa:break-glass-reset` (command/mfa-break-glass-reset.command.ts). `reset_by_admin` is the in-app platform-admin
+ * reset's notice; it stays even after that reset is removed (#569, planned), so rows already queued still render.
+ */
+export type MfaSecurityNoticeKind = 'enabled' | 'disabled' | 'recovery_codes_regenerated' | 'reset_by_admin' | 'issued_recovery_code_used' | 'reset_by_server';
 
 /**
  * Account security step 1 (P7): "a security setting on your account changed" — sent to the account's own address for
@@ -210,6 +223,13 @@ export function renderMfaSecurityNoticeEmail(params: { firstName: string; kind: 
         'A one-time recovery code from your administrator was used to sign in. Two-factor authentication was turned off and your other devices were signed out.',
         'Set it up again in Settings → Security.',
         "If this wasn't you, contact your administrator.",
+      ]);
+    case 'reset_by_server':
+      return plainEmail('Two-factor authentication was reset on your Crewflow account', [
+        greeting,
+        'Two-factor authentication on your Crewflow platform administrator account was reset from the Crewflow server, as an account recovery. Your authenticator app and recovery codes no longer work, and you were signed out on every device.',
+        'You can sign in with your password and turn two-factor authentication on again under Settings, Security.',
+        'If you did not ask for this, tell your other platform administrator or your security contact straight away.',
       ]);
   }
 }

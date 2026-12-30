@@ -383,7 +383,7 @@ export class EnvironmentVariables {
    * Staff/Manager account invite at creation
    * (AccountLifecycleService.isEmailDeliveryEnabled()); `false` creates the
    * account with no invite (a Manager can send one later). It is NOT a global
-   * email kill switch: Resend invite, change-pending-email, password reset,
+   * email kill switch: Resend invite, email-change links, password reset,
    * welcome, MFA notices, member/organisation invitations and notify() emails
    * do not read it (the Admin Panel only displays it). Since the owner's
    * "always queue" decision (Phase D-Q §12.1 #3) the Worker's Redis heartbeat
@@ -457,6 +457,22 @@ export class EnvironmentVariables {
   @Min(1, { message: 'USER_SESSION_CACHE_TTL_SECONDS must be at least 1' })
   @Max(60, { message: 'USER_SESSION_CACHE_TTL_SECONDS must be at most 60 (owner H19: the session cache lasts at most 60 s; no override)' })
   USER_SESSION_CACHE_TTL_SECONDS: number = 60;
+
+  /**
+   * Recruit prompt §7 / SESSIONS-LIKE-TWENTY (owner H47, Y1–Y11): the session-snapshot cache ("v2": the whole sign-in check's
+   * input per session, so a warm signed-in request reads nothing from PostgreSQL for sign-in) and the safety it needs: every
+   * after-commit session-cache delete is awaited (≤ 500 ms) before the response, and a failed delete stops this process
+   * serving hits for 60 s (engine/core-modules/session-snapshot-cache/).
+   *
+   * Default false: off is byte-for-byte today's path. Requires USER_SESSION_CACHE_ENABLED=true (it uses the C1 index sets
+   * every revoke path already deletes): true without it refuses to boot. Deliberately a separate flag, so switching C1 on
+   * does not switch this on.
+   */
+  @IsOptional()
+  @Type(() => String)
+  @Transform(({ value }) => strictBoolean(value))
+  @IsBoolean({ message: STRICT_BOOLEAN_MESSAGE })
+  USER_SESSION_SNAPSHOT_CACHE_ENABLED: boolean = false;
 
   /**
    * Redis checkpoint — Core Entity Cache (`CoreEntityCacheService`). A read-through, Redis-backed

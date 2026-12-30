@@ -173,18 +173,16 @@ Helm chart, with the Crewflow controls kept where Twenty has none:
    ```
    Then render the files you will start, e.g. `$P config -q`.
 5. **Start:** `$P up -d --wait --wait-timeout 1200`. `db` becomes healthy first (its first start creates the CA and the server certificate). `db-setup` runs the bootstrap child (`[owner-bootstrap] crewflow_owner is ready (created).`, then `db-setup: done`) and exits 0; `$P logs db-setup` shows it. The API then builds the `crewflow_owner` URL, runs the check-first migration child under the lock (bootstrap, the whole chain, then the post-checks), registers the job schedulers, and serves only after it succeeds; a first-install failure never serves. The fresh chain took ~40 s on local PG16, NOT TESTED on any managed provider. The API has a 900 s `start_period`. The Worker follows a healthy API and Redis.
-6. **First platform admin (email only, activation link).**
-   - **At API start (2026-11-19, no command).** Set `BOOTSTRAP_ADMIN_EMAIL` on rab-api (optional `BOOTSTRAP_ADMIN_FIRST_NAME`, `_LAST_NAME`, `_ORG_SLUG`, `_ORG_NAME`) in `compose.env` or as the platform's rab-api variables, never in `database.env` / `runtime.env` (they reach rab-worker too; the lint refuses them there). This needs rab-api's compose service to pass the variables through, and `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=true` on rab-api (otherwise the API logs a refusal and creates nothing; since owner decision 2 of 2026-11-21 `env/runtime.env.example` sets it and `docker-compose.production.yml` defaults it to true: see "Two-step sign-in (MFA) rollout" in section 7). An existing account is granted only when it is active, email-verified and has a manager profile; otherwise use `grant-platform-admin`. If no platform admin exists, the API creates it on start through the `bootstrap-admin` code path and queues ONE activation email to that address (the link expires after 24 hours). Two replicas starting together create one admin and send one email. Log lines (context `PlatformAdminBootstrap`): `First platform administrator created from BOOTSTRAP_ADMIN_EMAIL, pending activation. ...` on success; `A platform administrator already exists: nothing was done and no email was sent. BOOTSTRAP_ADMIN_EMAIL can be removed from rab-api.` on every later start; `The first platform administrator was not created at boot (reason: <label>). ...` on failure. A failure never stops the API. Remove the variable once the admin has signed in. `BOOTSTRAP_ADMIN_PASSWORD` refuses the start (exit 64).
-   - **Or with the command.** Once the API is healthy, run the existing `bootstrap-admin` command **once**, as a one-off container of the API service: the same image, the same owner login (rab-api's entrypoint builds the `crewflow_owner` URL from db-setup's files; it never sees `PG_ADMIN_URL`; `database.env` still supplies the optional `CREWFLOW_DEPLOYMENT_ENVIRONMENT` / `CREWFLOW_DEPLOYMENT_ID`) and the same runtime config (`runtime.env`). The command creates the admin from an email address and sends an **activation link**; it takes no password (`BOOTSTRAP_ADMIN_PASSWORD` is refused by the entrypoint, so never set it).
-   - Inputs: `BOOTSTRAP_ADMIN_EMAIL` (required); optional `BOOTSTRAP_ADMIN_FIRST_NAME`, `BOOTSTRAP_ADMIN_LAST_NAME`, `BOOTSTRAP_ADMIN_ORG_SLUG`, `BOOTSTRAP_ADMIN_ORG_NAME`.
+6. **First platform admin: sign up first, before sharing the address** (owner decision H66/H90 (a)).
+   - **The first sign-up (no setting, no command).** Straight after the first start, open the site yourself and create the first account at `/first-run` (your name, your email, a strong password, your organisation's name). The first account on an EMPTY install (no platform admin, organisation or user yet) becomes the platform admin; once it exists the page closes for good (`GET /rest/v1/auth/first-run` answers `{ "open": false }` and the POST answers 404). Until you do it, anyone who can reach the address could take that place, so do it before you give the address to anyone or point a public domain at it, or keep the site behind your firewall or a private network until it is done. Two sign-ups at the same moment create one admin (an advisory lock in the database). Then sign in on the normal sign-in page, enrol your authenticator, and check Admin panel → Admins shows only you; if anyone else is listed, stop, wipe the database and start again. There is no first-admin variable: the former `BOOTSTRAP_ADMIN_EMAIL` / `_FIRST_NAME` / `_LAST_NAME` / `_ORG_SLUG` / `_ORG_NAME` are retired (nothing reads them; the API logs one warning naming any that is still set, and the env-file lint warns too). `BOOTSTRAP_ADMIN_PASSWORD` still refuses the start (exit 64).
+   - **Or with the command (operator alternative).** Once the API is healthy, run the existing `bootstrap-admin` command **once**, as a one-off container of the API service: the same image, the same owner login (rab-api's entrypoint builds the `crewflow_owner` URL from db-setup's files; it never sees `PG_ADMIN_URL`; `database.env` still supplies the optional `CREWFLOW_DEPLOYMENT_ENVIRONMENT` / `CREWFLOW_DEPLOYMENT_ID`) and the same runtime config (`runtime.env`). The command creates the admin from an email address and sends an **activation link**; it takes no password.
+   - Inputs, as command flags (not variables): `--email` (required); optional `--first-name`, `--last-name`, `--org-slug`, `--org-name`.
    - The CLI requires **per-invocation command authority**: `DB_TARGET=production` and `ALLOW_PRODUCTION_DB_COMMANDS=true`, given on this one-off run ONLY, never in any service environment or env file.
    ```bash
-   export BOOTSTRAP_ADMIN_EMAIL=admin@example.com     # optional: BOOTSTRAP_ADMIN_FIRST_NAME / _LAST_NAME / _ORG_SLUG / _ORG_NAME
-   $P run --rm --no-deps -e DB_TARGET=production -e ALLOW_PRODUCTION_DB_COMMANDS=true -e BOOTSTRAP_ADMIN_EMAIL \
-     rab-api node packages/rab-server/dist/command/main.js bootstrap-admin
-   unset BOOTSTRAP_ADMIN_EMAIL
+   $P run --rm --no-deps -e DB_TARGET=production -e ALLOW_PRODUCTION_DB_COMMANDS=true \
+     rab-api node packages/rab-server/dist/command/main.js bootstrap-admin --email admin@example.com
    ```
-   (Add `-e BOOTSTRAP_ADMIN_FIRST_NAME` and the others the same way when you set them.) `run` publishes no port and `--no-deps` leaves the running stack alone. The command is handed to `api-prestart.sh`, rab-api's entrypoint, which in this one-off form runs its refusals, replaces the admin URL with the derived `crewflow_owner` URL, hands `DB_TARGET` / `ALLOW_PRODUCTION_DB_COMMANDS` to this one command only, and runs nothing else (no bootstrap child, no migration, no scheduler registration, no API); a normal API start still refuses both variables, so the authority never reaches a long-running process. The env-file lint refuses `DB_TARGET`, `ALLOW_PRODUCTION_DB_COMMANDS` and `BOOTSTRAP_ADMIN_PASSWORD` in every file, and the five `BOOTSTRAP_ADMIN_*` inputs everywhere except `compose.env` and the rab-api service.
+   (Add `--first-name`, `--last-name`, `--org-slug`, `--org-name` when you want them.) `run` publishes no port and `--no-deps` leaves the running stack alone. The command is handed to `api-prestart.sh`, rab-api's entrypoint, which in this one-off form runs its refusals, replaces the admin URL with the derived `crewflow_owner` URL, hands `DB_TARGET` / `ALLOW_PRODUCTION_DB_COMMANDS` to this one command only, and runs nothing else (no bootstrap child, no migration, no scheduler registration, no API); a normal API start still refuses both variables, so the authority never reaches a long-running process. The env-file lint refuses `DB_TARGET`, `ALLOW_PRODUCTION_DB_COMMANDS` and `BOOTSTRAP_ADMIN_PASSWORD` in every file; the compose files pass no `BOOTSTRAP_ADMIN_*` to any service.
 
 **Optional startup and watchdog knobs** (code defaults; set in `runtime.env` only to change them):
 
@@ -1017,7 +1015,9 @@ Use plain Docker Compose (`OWNER-LOGIN-ORACLE-VM-PLAN.md`).
 ### Two-step sign-in (MFA) rollout (owner decision 2, 2026-11-21)
 
 Enforcement means: a covered user who has no authenticator app is asked to set one up during that sign-in (nobody is
-locked out); recovery codes and a platform-admin reset (audited, with a reason, revokes the target's sessions) exist.
+locked out). A user who lost their phone signs in with one of their own recovery codes (and, once #511/#512 ship, with a
+one-time recovery code a platform admin issues). There is no reset of another account's two-factor: it was removed on 27
+Dec 2026 (owner decision, like Twenty).
 Someone who enrolled voluntarily is always asked for the code on web sign-in, whatever the switches say. The switches are
 strict `true`/`false` on rab-api (anything else refuses the boot). The code default of all four is `false`; only step 1 is
 a committed production default. **Steps 2 and 3 are the owner's changes on the server, made on the dates below; agents
@@ -1027,22 +1027,27 @@ never change them, and the compose defaults for them stay `false`.**
   `docker-compose.production.yml` defaults it to `true`; for `docker-compose.image.yml` it is the active line in
   `env/runtime.env.example`, so copy it into `${CREWFLOW_SECRETS_DIR}/runtime.env` (an existing `runtime.env` written
   before this change does NOT have it: add the line, lint the file, then `docker compose up -d`). The first platform admin
-  (`BOOTSTRAP_ADMIN_EMAIL` or `bootstrap-admin`) is refused without it. **Fail closed (review of #327):** rab-api and
+  (the first sign-up at `/first-run`, or `bootstrap-admin`) is asked to enrol an authenticator at its first sign-in. **Fail closed (review of #327):** rab-api and
   rab-worker refuse to boot in production with it off or missing (env validation), and the gate refuses it too:
   `compose-owner-login.cjs` fails on a committed value that is not `true`, and `--lint-env-file runtime` fails on a
   `runtime.env` that does not set it to exactly `true`. The only exception is the audited break-glass override below.
   Check: Admin panel, Configuration, MFA shows enforcement on for platform admins; a platform admin without an
   authenticator is asked to enrol at the next sign-in. **Keep at least two platform admins, both enrolled, from this step
-  on** (`grant-platform-admin` on a second active, email-verified manager account), so one can always reset the other.
+  on** (`grant-platform-admin` on a second active, email-verified manager account), so the platform is never left with no
+  admin who can sign in (owner H119, 27 Dec 2026). One admin can NOT reset the other's two-factor; see the break-glass
+  recovery below.
+  Admin Inspect also needs that second admin (owner H128 (b)): every admin starts without the Inspect right and no admin
+  can give it to themselves, so one admin gives it to the other (Admin panel, Platform admins, a fresh authenticator code).
 - [ ] **Step 2, at the DigitalOcean move, before any real data: organisation owners and the Initial Manager.** On rab-api
   set `AUTH_MFA_ENFORCE_ORGANISATION_OWNER=true` (role `ceo`) and `AUTH_MFA_ENFORCE_INITIAL_MANAGER=true` in the new
   server's `runtime.env` (or the platform's rab-api variables), lint, deploy. Before the switch: tell those users they will
-  be asked to set up an authenticator app at their next sign-in, and make sure at least one platform admin (already
-  enrolled, step 1) can do an MFA reset. After: sign in as one owner and one Initial Manager in a test organisation and
+  be asked to set up an authenticator app at their next sign-in and to keep their recovery codes, and make sure at least
+  two platform admins are enrolled (step 1) and know the lost-phone path (the user's own recovery codes; once #511/#512
+  ship, a one-time recovery code a platform admin issues). After: sign in as one owner and one Initial Manager in a test organisation and
   confirm the enrol prompt, then a code prompt on the next sign-in.
 - [ ] **Step 3, about 4 weeks after step 2: every other web-console user** (managers, custom roles, organisation admins).
-  `AUTH_MFA_ENFORCE_OTHER_WEB_USERS=true` on rab-api. Only once the reset process has been used for real at least once
-  (step 2's support load). Decision 5 (payroll approval needs a 2FA check) depends on this step: a payroll approver must
+  `AUTH_MFA_ENFORCE_OTHER_WEB_USERS=true` on rab-api. Only once the lost-phone recovery path has been used for real at
+  least once (step 2's support load). Decision 5 (payroll approval needs a 2FA check) depends on this step: a payroll approver must
   have MFA set up.
 - [ ] **Step 4: mobile staff and Venue Managers are not forced.** `AUTH_MFA_MOBILE_POLICY` stays `exempt`: the mobile app
   has no enrol-at-sign-in screen yet. Revisit only after mobile enrolment is built (optional follow-up of decision 2).
@@ -1056,10 +1061,35 @@ the code whatever the switches say. The path is a second account:
 1. `grant-platform-admin` (owner CLI one-off on rab-api, section 7 "Operations commands") on a second ACTIVE,
    email-verified account that has a manager profile.
 2. That account signs in and enrols an authenticator (forced by step 1).
-3. It runs the audited MFA reset on the locked-out admin (the Admin panel user search, or `POST
-   /rest/v1/admin/users/:userId/mfa/reset` with a written reason, its own password and its current code). The reset revokes the
-   target's sessions and is in the audit log and the external audit sink.
-4. The locked-out admin signs in and enrols again. Revoke the second account's platform-admin grant if it was temporary.
+3. **Correction (27 Dec 2026):** the second account can NOT reset the locked-out admin's two-factor. There is no reset of
+   another account's two-factor in Crewflow any more (owner decision 27 Dec 2026, like Twenty: `POST
+   /rest/v1/admin/users/:userId/mfa/reset` was removed and answers 404). Even before that, a reset of another ACTIVE platform
+   administrator was always refused (409 `MFA_RESET_REQUIRES_SECOND_ADMIN`), so this step never worked for this case.
+4. What is true today: the locked-out admin gets back in only with one of their own recovery codes.
+5. If none is left: the owner decided (H119 (a), 27 Dec 2026, like Twenty's server commands) on an audited command run only
+   from the server's shell, never over HTTP. It resets two-factor for one named, active platform admin only, and is written
+   to the audit log and the external audit sink. It is built in its own PR; until that PR merges and this runbook names the
+   command, there is no tested procedure. Do not improvise one with database changes. The second account (steps 1-2) still
+   lets you operate the platform meanwhile. **Always keep a second enrolled platform admin**, so this command is never the
+   only way back in; revoke a temporary grant later.
+
+**Break-glass from the server shell: `mfa:break-glass-reset` (owner decision H119, 27 Dec).** When there is no second
+enrolled platform admin, an operator with shell access to the server resets the locked-out admin's two-factor with an
+operations command (section 7 "Operations commands": a one-off of rab-api under the owner login, the operator label
+required). No HTTP or GraphQL route can reach it. It resets ONE named, ACTIVE platform admin only; anyone else is refused.
+```
+docker compose run --rm --no-deps -e DB_TARGET=production -e ALLOW_PRODUCTION_DB_COMMANDS=true rab-api \
+  node packages/rab-server/dist/command/main.js mfa:break-glass-reset \
+  --email admin@example.com --operator "<your name>" --change-ref <incident or change reference>
+```
+Without `--execute` it is a dry run: it checks the account and writes nothing. Re-run with `--execute` to reset. In one
+transaction it turns two-factor off and deletes every recovery code, ends every session and refresh token of the account,
+moves its security version and ends its open Admin Inspect sessions. It writes one audit row (`user.mfa_reset_by_admin`,
+no actor: `server_cli`, with the operator label), which also goes to the external audit sink, and emails the account. It
+prints ids and counts only, never a code or a secret. The admin then signs in with the password and enrols again.
+
+**Keep a second platform admin.** Always keep at least two platform admins with two-factor on, so that a lost phone is
+recovered with a recovery code or by the other admin, and the server-shell break-glass above stays a last resort.
 
 **The override (last resort, audited):** `AUTH_MFA_PLATFORM_ADMIN_OVERRIDE_UNSAFE=<a written reason, at least 20
 characters, e.g. the incident number>` in `runtime.env`, together with `AUTH_MFA_ENFORCE_PLATFORM_ADMIN=false`, lets rab-api
@@ -1070,9 +1100,9 @@ that event cannot be written the API refuses to start. The lint accepts the swit
 both lines and redeploy as soon as the incident is over.
 
 
-### Operations commands (containment, session backfill, HWS backfill) under the owner login
+### Operations commands (containment, session backfill, two-factor break-glass) under the owner login
 
-The three operations commands run like `bootstrap-admin`: as a **one-off container of the API service**, from the same
+The operations commands run like `bootstrap-admin`: as a **one-off container of the API service**, from the same
 image, under the same owner login (`database.env`) and the same runtime configuration. This is the Twenty way: one image,
 one login. Nothing new is deployed. There is no separate operations container any more (PR 2 #124 removed it from
 every compose file). Of its old variables, the five retired names are refused in every process, and the compose lint
@@ -1082,6 +1112,7 @@ refuses the whole `CREWFLOW_OPS_*` / `PG_OPS_*` prefix.
 |---|---|---|
 | `containment:suspend-test-accounts` | Incident containment: deactivates the frozen set of fixture accounts. | dry-run (default), `--execute` |
 | `user-session:backfill` | Creates `core.user_session` rows for refresh-token families created before sessions existed. Run it before `USER_SESSION_ENFORCEMENT_CUTOVER`. | `--verify`, `--dry-run` (default), `--apply` |
+| `mfa:break-glass-reset` | Break-glass (H119): resets two-factor for ONE named, active platform admin (`--email`, `--org` only when the email exists in more than one organisation). See "Break-glass from the server shell" above. | dry-run (default), `--execute` |
 
 **Required on every run.**
 - **The operator label** (every run is refused without `--operator` and `--change-ref`):

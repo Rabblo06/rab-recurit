@@ -16,14 +16,6 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 /** Retry hint for a 503 (Redis unavailable) — the same value `RabThrottlerGuard` sends for its own fail-closed 503. */
 const UNAVAILABLE_RETRY_AFTER_SECONDS = 5;
 
-/**
- * Account security step 1 (P4): per platform ADMINISTRATOR, how many second-factor resets of other accounts may be
- * attempted. Conservative on purpose (a code constant, no env var): 5 per rolling hour, continuously refilling. A real
- * support desk resets a handful of factors a day; a phished admin session that tries to strip factors in bulk is slowed
- * to one every 12 minutes after the first five, while each reset still emails its target and is audited in both orgs.
- * The route also keeps its per-IP @Throttle (10/min).
- */
-export const ADMIN_MFA_RESET_LIMIT = { capacity: 5, windowMs: 60 * 60 * 1000 } as const;
 /** Admin sign-in like Twenty, PR 4 (Twenty two-factor-authentication-recovery-code.constant.ts): recovery-code redemptions per member. */
 export const RECOVERY_CODE_REDEMPTION_LIMIT = { capacity: 5, windowMs: 15 * 60 * 1000 } as const;
 /** Admin sign-in like Twenty, PR 4: one-time recovery codes issued per issuer (CEO or platform administrator). */
@@ -69,7 +61,7 @@ export interface LoginAttemptCharge {
  *     2026-12-26): it lets no attacker through, because an attacker's own IP is never a known IP for someone else's
  *     address — see THREAT-MODEL.md.
  *
- * Keys: the email is trimmed and then folded by the database, `lower($1::citext)::text` (owner H75, TW-6), exactly as the
+ * Keys: the email is trimmed and then folded by the database, `lower($1::public.citext)::text` (owner H75, TW-6), exactly as the
  * account lookup's citext column folds it, so two addresses share buckets exactly when they reach the same account (see
  * `LIMITER_EMAIL_KEY_SQL`). DELIBERATE DIFFERENCE FROM TWENTY, which also strips diacritics (#503 review M1): `ädmin@corp.test` is a
  * different account from `admin@corp.test`, and folding them let a reset on an attacker's own look-alike account refill
@@ -114,7 +106,7 @@ export class LoginAttemptLimiterService {
 
   /**
    * Owner decision H75 (a), SQL draft TW-6 (SQL-REVIEW §108): the email part of every limiter key is folded by the
-   * DATABASE, `lower($1::citext)::text`, after the JS trim, so it equals the account lookup's citext fold by construction
+   * DATABASE, `lower($1::public.citext)::text`, after the JS trim, so it equals the account lookup's citext fold by construction
    * (`a::citext = b::citext` ⇔ equal keys). Pre-auth, on the unbound runtime connection: no table, no tenant context,
    * the same cost for every address. Fails closed with the limiter's own 503: it never falls back to the JS fold.
    */
@@ -257,28 +249,6 @@ export class LoginAttemptLimiterService {
           statusCode: HttpStatus.TOO_MANY_REQUESTS,
           code: 'MFA_RECOVERY_ISSUE_RATE_LIMITED',
           message: 'You have issued several recovery codes recently. Try again later.',
-          retryAfter,
-        },
-        HttpStatus.TOO_MANY_REQUESTS,
-      );
-    }
-  }
-
-  /**
-   * Account security step 1 (P4): one admin reset attempt by `actorUserId` (ADMIN_MFA_RESET_LIMIT). Debited BEFORE the
-   * proof is checked, so a bad password or code still costs the attempt. 429 MFA_RESET_RATE_LIMITED (Retry-After) or the
-   * shared fail-closed 503. Skipped by the one bypass switch exactly like every other bucket here.
-   */
-  async admitAdminMfaReset(actorUserId: string): Promise<void> {
-    if (this.skipped()) return;
-    const decision = await this.consume([{ scope: 'admin-mfa-reset', identifier: actorUserId, capacity: ADMIN_MFA_RESET_LIMIT.capacity, windowMs: ADMIN_MFA_RESET_LIMIT.windowMs, cost: 1 }]);
-    if (!decision.admitted) {
-      const retryAfter = Math.max(1, Math.ceil(decision.retryAfterMs / 1000));
-      throw new HttpException(
-        {
-          statusCode: HttpStatus.TOO_MANY_REQUESTS,
-          code: 'MFA_RESET_RATE_LIMITED',
-          message: 'You have reset several accounts’ two-factor authentication recently. Try again later.',
           retryAfter,
         },
         HttpStatus.TOO_MANY_REQUESTS,
@@ -433,7 +403,7 @@ function knownIdentifier(pair: string, generation: string): string {
  * `lower()` changes nothing more on an already JS-lowered string. Checked on PostgreSQL 16, 17 and 18
  * (tw-be-SQL-DRAFT.md TW-6 results).
  */
-export const LIMITER_EMAIL_KEY_SQL = 'SELECT lower($1::citext)::text AS email_key';
+export const LIMITER_EMAIL_KEY_SQL = 'SELECT lower($1::public.citext)::text AS email_key';
 
 /**
  * The JS step before the database fold: `normalizeEmail` (trim, then `toLowerCase`). NOT Twenty's diacritic folding

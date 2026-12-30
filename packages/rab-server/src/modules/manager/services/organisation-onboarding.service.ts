@@ -25,8 +25,8 @@ import { ManagerProfile } from '../entities/manager-profile.entity';
 import { InviteInitialManagerDto } from '../dto/invite-initial-manager.dto';
 import { ReplaceInitialManagerDto } from '../dto/replace-initial-manager.dto';
 import { ManagerService, ManagerSummary } from './manager.service';
+import { MAX_SLUG_ATTEMPTS, resolveUniqueOrganisationSlug } from '../../../engine/utils/organisation-slug.util';
 import { slugify } from '../../../engine/utils/slug.util';
-import { HOST_LABEL_RESERVED_PREFIX_PATTERN } from '../../../database/typeorm/core/host-label-reserved-list';
 import { JIT_OFF_SET_CONFIG } from '../../../engine/worker-shared/jit-off.constants';
 
 /** Mirrors `AccountInviteService`'s own `MAX_SEND_ATTEMPTS` (not exported there) — replacement is only ever offered once resend is no longer possible at all. */
@@ -103,10 +103,8 @@ export interface AcceptOrganisationInvitationInput {
   newPassword: string;
 }
 
-/** BUG-016: the most slugs `resolveUniqueSlug` tries before it fails with a 409 (owner H39 B1: 50). */
-export const MAX_SLUG_ATTEMPTS = 50;
-/** The reserved-prefix rule of core.host_label_is_reserved, as one regular expression (host-label-reserved-list.ts). */
-const RESERVED_SLUG_PREFIX = new RegExp(HOST_LABEL_RESERVED_PREFIX_PATTERN);
+/** BUG-016: the most slugs `resolveUniqueSlug` tries before it fails with a 409 (owner H39 B1: 50); shared since §161 A. */
+export { MAX_SLUG_ATTEMPTS };
 
 /** The nil UUID — never a real organisation id, used only to make `organisation_slug_taken`'s `id <> $2` exclusion a no-op when there is no organisation to exclude yet (passing a literal `NULL` there would make `<>` evaluate to `NULL` for every row, so `EXISTS(...)` would always read `false`). */
 const NIL_UUID = '00000000-0000-0000-0000-000000000000';
@@ -838,19 +836,16 @@ export class OrganisationOnboardingService {
    */
   private async resolveUniqueSlug(name: string): Promise<string> {
     // Linear-time slug (engine/utils/slug.util.ts; byte-identical to the previous regex trim, CodeQL js/polynomial-redos).
-    const slug = slugify(name, '-', 'organisation');
-    const base = RESERVED_SLUG_PREFIX.test(slug) || RESERVED_SLUG_PREFIX.test(`${slug}-`) ? `org-${slug}` : slug;
-    for (let attempt = 1; attempt <= MAX_SLUG_ATTEMPTS; attempt += 1) {
-      const candidate = attempt === 1 ? base : `${base}-${attempt}`;
+    // The candidate loop is shared with the first-run sign-up (§161 A; engine/utils/organisation-slug.util.ts), unchanged.
+    return resolveUniqueOrganisationSlug(slugify(name, '-', 'organisation'), async (candidate) => {
       // `p_exclude_org_id` can never be a real organisation's id here — NIL_UUID makes the
       // function's own `id <> $2` exclusion correctly a no-op (see that constant's own comment).
       const rows = await this.dataSource.query<Array<{ organisation_slug_taken: boolean }>>(
         'SELECT core.organisation_slug_taken($1, $2) AS organisation_slug_taken',
         [candidate, NIL_UUID],
       );
-      if (!rows[0]!.organisation_slug_taken) return candidate;
-    }
-    throw new ConflictException('No free subdomain could be found for this organisation name. Choose a different name.');
+      return rows[0]!.organisation_slug_taken;
+    });
   }
 
   private toOrganisationSummary(
