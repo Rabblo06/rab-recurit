@@ -226,6 +226,22 @@ export class StepUpReauthService {
   }
 
   /**
+   * Owner H103 / §R.4 (changing your own email), like Twenty's `assertStepUpAuthenticationIfEnabledOrThrow`
+   * (user.resolver.ts:799-806): when the account has two-factor on, a fresh CURRENT authenticator code in this request
+   * (TOTP only, replay-protected, no grant stands in); when it is off, nothing (no code and no password). Admin Inspect is
+   * always refused. Missing → 403 STEP_UP_MFA_REQUIRED, wrong or replayed → 403 STEP_UP_MFA_INVALID; both audited.
+   */
+  async assertCurrentCodeIfEnabled(ctx: StepUpCtx, code: string | undefined, opts: { requiredMessage: string }): Promise<void> {
+    this.refuseInspection(ctx);
+    if (!(await this.hasMfa(ctx))) return;
+    if (code === undefined || code === '') {
+      await this.recordFailure(ctx, 'mfa_code_missing');
+      throw new ForbiddenException({ code: 'STEP_UP_MFA_REQUIRED', message: opts.requiredMessage });
+    }
+    await this.verifySecondFactor(ctx, code, false);
+  }
+
+  /**
    * Password AND — when the account has an enabled factor — a current code, both in this request. Returns which factor
    * was used (null when the account has none). `allowRecoveryCode` lets a user who lost their device still disable or
    * regenerate with a recovery code (single use).

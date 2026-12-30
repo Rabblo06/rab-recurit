@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { focusWhenEnabled } from './focusWhenEnabled';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../../../shared/api';
 import ConfirmDialog from '../../../shared/components/ConfirmDialog';
@@ -81,7 +82,7 @@ export default function OrganisationSettingsSection({ organisationId }: { organi
     seeded.current = next;
   }, [data]);
 
-  const focusField = (id: string) => window.setTimeout(() => document.getElementById(id)?.focus(), 0);
+  const focusField = (id: string) => focusWhenEnabled(() => document.getElementById(id));
 
   /** Writes the server's confirmed view; the organisation list refreshes in the background. */
   const applied = (view: OrganisationSettingsView) => {

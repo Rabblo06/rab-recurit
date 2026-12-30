@@ -89,6 +89,8 @@ export const AuditAction = {
   PASSWORD_SIGN_IN_PROVIDER_DISABLED: 'auth.password_sign_in_provider_disabled',
   EMAIL_CHANGE_REQUESTED: 'user.email_change_requested',
   EMAIL_CHANGE_CONFIRMED: 'user.email_change_confirmed',
+  /** #557 security review L3: a refused own-email change or resend (409 in use, 429 limited, 403 not allowed); never the address. */
+  EMAIL_CHANGE_REFUSED: 'user.email_change_refused',
   STAFF_CLOCKED_IN: 'attendance.clocked_in',
   STAFF_CLOCKED_OUT: 'attendance.clocked_out',
   ATTENDANCE_POST_SHIFT_COMPLETED: 'attendance.post_shift_completed',

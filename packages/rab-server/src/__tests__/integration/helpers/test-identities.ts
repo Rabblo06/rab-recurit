@@ -58,12 +58,18 @@ import { trackFixtureOrganisation, trackFixtureWorkspace } from './fixture-works
  * USER → WORKSPACE membership for a test identity (Hyper Workspace Phase 3). Same row the production write paths
  * write; the workspace is bound for this one INSERT so the RLS insert predicate is satisfied the same way.
  */
-export async function insertMembership(m: EntityManager, organisationId: string, userId: string, workspaceId: string): Promise<void> {
+export async function insertMembership(
+  m: EntityManager,
+  organisationId: string,
+  userId: string,
+  workspaceId: string,
+  status: 'active' | 'suspended' = 'active',
+): Promise<void> {
   await m.query(`SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true)`, [organisationId, workspaceId]);
   await m.query(
     `INSERT INTO core.workspace_membership (organisation_id, user_id, workspace_id, status, source)
-     VALUES ($1, $2, $3, 'active', 'write_path') `,
-    [organisationId, userId, workspaceId],
+     VALUES ($1, $2, $3, $4, 'write_path') `,
+    [organisationId, userId, workspaceId, status],
   );
 }
 
