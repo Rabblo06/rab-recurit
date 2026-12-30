@@ -379,7 +379,7 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
       '-e', 'EMAIL_DRIVER=LOGGER', '-e', 'STORAGE_DRIVER=LOCAL', '-e', 'PUSH_ENABLED=false', ...Object.entries(env).flatMap(([k, v]) => ['-e', `${k}=${v}`]),
       '--entrypoint', 'node', SEED_IMAGE, 'packages/rab-server/dist/command/main.js', ...args], { timeout: 300_000 });
     const admin = 'platform-admin@h6-runtime.invalid';
-    const boot = cli('bootstrap', `postgres://crewflow:${SECRETS.H6_CREWFLOW_PASSWORD}@pg:5432/rab`, { BOOTSTRAP_ADMIN_EMAIL: admin, BOOTSTRAP_ADMIN_ORG_SLUG: 'h6-platform' }, ['bootstrap-admin']);
+    const boot = cli('bootstrap', `postgres://crewflow:${SECRETS.H6_CREWFLOW_PASSWORD}@pg:5432/rab`, {}, ['bootstrap-admin', '--email', admin, '--org-slug', 'h6-platform']);
     assert(boot.code === 0 && /Platform Admin bootstrapped/.test(boot.out), 'bootstrap-admin failed');
     const seed = cli('seed', `postgres://crewflow_app:${SECRETS.H6_APP_PASSWORD}@pg:5432/rab`, { SEED_QA_PASSWORD: SECRETS.H6_FIXTURE_PASSWORD }, ['seed-qa', '--admin-email', admin]);
     assert(/Seeded QA fixture/.test(seed.out), 'seed-qa fixture failed');

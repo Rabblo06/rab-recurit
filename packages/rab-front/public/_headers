@@ -105,6 +105,14 @@
   ! Cache-Control
   Cache-Control: no-store
 
+/first-run
+  ! Cache-Control
+  Cache-Control: no-store
+
+/first-run/*
+  ! Cache-Control
+  Cache-Control: no-store
+
 /confirm-email-change
   ! Cache-Control
   Cache-Control: no-store

@@ -297,6 +297,12 @@ execute|enforce_user_session_mutation_invariants()|crewflow_app|true
 execute|enforce_user_session_mutation_invariants()|crewflow|true
 execute|enforce_workspace_membership_security_version_monotonic()|crewflow_app|true
 execute|enforce_workspace_membership_security_version_monotonic()|crewflow|true
+execute|first_run_create_platform_admin(citext,text,text,text,citext,text)|PUBLIC|false
+execute|first_run_create_platform_admin(citext,text,text,text,citext,text)|crewflow_app|true
+execute|first_run_create_platform_admin(citext,text,text,text,citext,text)|crewflow|false
+execute|first_run_is_open()|PUBLIC|false
+execute|first_run_is_open()|crewflow_app|true
+execute|first_run_is_open()|crewflow|false
 execute|guard_manager_profile_workspace_binding()|crewflow_app|true
 execute|guard_manager_profile_workspace_binding()|crewflow|true
 execute|guard_role_agent_kind()|crewflow_app|false
@@ -725,6 +731,8 @@ owner|function|enforce_role_permission_version_monotonic()|crewflow|definer=fals
 owner|function|enforce_user_security_version_monotonic()|rab_secure_owner|definer=false
 owner|function|enforce_user_session_mutation_invariants()|rab_secure_owner|definer=false
 owner|function|enforce_workspace_membership_security_version_monotonic()|crewflow|definer=false
+owner|function|first_run_create_platform_admin(citext,text,text,text,citext,text)|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
+owner|function|first_run_is_open()|rab_secure_owner|definer=true|search_path=pg_catalog, pg_temp
 owner|function|guard_manager_profile_workspace_binding()|crewflow|definer=false
 owner|function|guard_role_agent_kind()|crewflow|definer=false
 owner|function|guard_role_identity()|crewflow|definer=false
@@ -899,6 +907,7 @@ owner|table|manager_profile|crewflow
 owner|table|manager_venue|crewflow
 owner|table|manager_workspace|rab_secure_owner
 owner|table|member_invitation|rab_secure_owner
+owner|table|mfa_issued_recovery_code|crewflow
 owner|table|migrations_id_seq|crewflow
 owner|table|migrations|crewflow
 owner|table|navigation_layout|crewflow
@@ -1016,6 +1025,7 @@ rls|manager_profile|enable=true|force=true
 rls|manager_venue|enable=true|force=true
 rls|manager_workspace|enable=true|force=true
 rls|member_invitation|enable=true|force=true
+rls|mfa_issued_recovery_code|enable=true|force=true
 rls|migrations|enable=false|force=false
 rls|navigation_layout|enable=true|force=true
 rls|notification_inbox_revision|enable=true|force=true
@@ -1177,6 +1187,8 @@ table|manager_workspace|crewflow_app|S,I,U,D
 table|manager_workspace|crewflow|S,I,U,D,R
 table|member_invitation|crewflow_app|S,I,U
 table|member_invitation|crewflow|S,I,U
+table|mfa_issued_recovery_code|crewflow_app|S
+table|mfa_issued_recovery_code|crewflow|S,I,U,D,T,R,G
 table|migrations_id_seq|crewflow_app|
 table|migrations_id_seq|crewflow|S,U
 table|migrations|crewflow_app|S

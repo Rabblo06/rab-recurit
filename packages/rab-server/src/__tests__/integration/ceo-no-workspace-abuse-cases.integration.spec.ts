@@ -296,8 +296,6 @@ describeIfDb('Decision 101: a CEO with no workspace sees no workspace data (inte
         ['archive', () => http().post(`/rest/v1/managers/${id}/archive`)],
         ['restore', () => http().post(`/rest/v1/managers/${id}/restore`)],
         ['reset-password', () => http().post(`/rest/v1/managers/${id}/reset-password`)],
-        ['pending-email', () => http().patch(`/rest/v1/managers/${id}/pending-email`).send({ email: 'taken-over@example.test' })],
-        ['email', () => http().patch(`/rest/v1/managers/${id}/email`).send({ email: 'taken-over@example.test' })],
         ['notes', () => http().get(`/rest/v1/managers/${id}/notes`)],
         ['add note', () => http().post(`/rest/v1/managers/${id}/notes`).send({ body: 'x' })],
         ['emails', () => http().get(`/rest/v1/managers/${id}/emails`)],

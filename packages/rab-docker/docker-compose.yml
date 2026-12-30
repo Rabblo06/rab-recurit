@@ -38,9 +38,10 @@ name: rab
 # database volume ONCE (it is external, see VOLUMES), then start:
 #   docker volume create crewflow_dev_db_data
 #   docker compose -f packages/rab-docker/docker-compose.yml up -d --build
-# First platform admin, once the server is healthy (a one-off of the server image, on the same PG_DATABASE_URL):
+# First platform admin, once the server is healthy: sign up at /first-run (the first account on an empty install becomes
+# the platform admin; the page then closes). Or a one-off of the server image, on the same PG_DATABASE_URL:
 #   docker compose -f packages/rab-docker/docker-compose.yml run --rm --no-deps -e DB_TARGET=local \
-#     -e BOOTSTRAP_ADMIN_EMAIL=you@example.test server node packages/rab-server/dist/command/main.js bootstrap-admin
+#     server node packages/rab-server/dist/command/main.js bootstrap-admin --email you@example.test
 # psql (inside the db container; every login needs the password, PGPASSWORD = CREWFLOW_DEV_DB_PASSWORD):
 #   docker compose -f packages/rab-docker/docker-compose.yml exec -e PGPASSWORD db psql -U postgres -d crewflow
 # `down -v` KEEPS the database (owner decision 2026-11-14): it removes the project-scoped volumes only. To really start
@@ -407,8 +408,8 @@ services:
       # Cross-host login handoff — DEVELOPMENT ONLY (waves 4+5 integration, owner-approved dev rollout 2026-10-23;
       # WAVE4_LANE_MFA_REPORT.md §8-9). Sign-in on the default host (127.0.0.1:5173) moves the session to the user's
       # workspace host through a <=30 s single-use token. Boot is refused unless host routing + origin trust are on (above).
-      # Every other wave 4+5 flag stays at its safe default here: MFA enrolment available but enforced for nobody
-      # (AUTH_MFA_ENFORCE_* false), mobile exempt, legacy step-up password-only, outbox retention OFF (report mode when
+      # Every other wave 4+5 flag stays at its safe default here: MFA enrolment available and optional (owner rules R.1:
+      # only an organisation's own "Require two-factor" switch requires it), legacy step-up password-only, outbox retention OFF (report mode when
       # enabled), L1 metadata cache OFF, login-handoff cleanup ON. Production and QA keep the handoff OFF.
       # Rollback: set 'false' here (server AND worker) and recreate both containers.
       AUTH_LOGIN_HANDOFF_ENABLED: 'true'

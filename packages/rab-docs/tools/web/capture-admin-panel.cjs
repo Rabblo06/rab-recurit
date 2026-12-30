@@ -51,14 +51,6 @@ async function accountSecurityStates(browser, problems) {
   await table.scrollIntoViewIfNeeded();
   await settle(page, 400);
   await page.screenshot({ path: out(`real-user-security-table-${size.name}`) });
-  await page.getByRole('button', { name: 'Reset 2FA for Alex Morgan' }).click();
-  await settle(page, 600);
-  await page.getByLabel('Reason for reset').fill('User lost access to their authenticator and recovery codes');
-  await page.screenshot({ path: out(`real-reset-2fa-dialog-${size.name}`) });
-  await page.getByRole('button', { name: 'Reset two-factor authentication' }).click();
-  await settle(page, 900);
-  await page.locator('p.ap-callout.ap-success').scrollIntoViewIfNeeded();
-  await page.screenshot({ path: out(`real-reset-2fa-completed-${size.name}`) });
   // Look up → User: a search showing the user card (mockup #userResult).
   await page.getByLabel('Search', { exact: true }).fill('sam.patel@example-agency.test');
   await page.getByRole('button', { name: 'Search', exact: true }).click();

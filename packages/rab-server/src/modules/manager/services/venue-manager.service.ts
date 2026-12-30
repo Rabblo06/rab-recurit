@@ -4,6 +4,7 @@ import { ForbiddenException, Inject, Injectable, NotFoundException } from '@nest
 import { DataSource, In } from 'typeorm';
 
 import { AuditAction, AuditService } from '../../../engine/core-modules/audit/audit.service';
+import { assertPlatformAdminTargetAllowed } from '../../../engine/core-modules/platform-admin/platform-admin-target-guard';
 import { PermissionsService } from '../../../engine/core-modules/permissions/permissions.service';
 import { CoreEntityCacheService } from '../../../engine/core-modules/entity-cache/core-entity-cache.service';
 import { ResourceScopeService } from '../../../engine/core-modules/resource-scope/resource-scope.service';
@@ -15,8 +16,6 @@ import { CreateVenueManagerDto } from '../dto/create-venue-manager.dto';
 import { ListVenueManagersDto } from '../dto/list-venue-managers.dto';
 import { UpdateManagerDto } from '../dto/update-manager.dto';
 import { AddNoteDto } from '../../identity/dto/add-note.dto';
-import { ChangeEmailDto } from '../../identity/dto/change-email.dto';
-import { ChangePendingEmailDto } from '../../identity/dto/change-pending-email.dto';
 import { BulkEmailDto } from '../../staff/dto/bulk-email.dto';
 import { AssignVenueTeamStaffDto } from '../dto/assign-venue-team-staff.dto';
 import { ListVenueTeamCandidatesDto } from '../dto/list-venue-team-candidates.dto';
@@ -132,20 +131,10 @@ export class VenueManagerService {
     return this.managerService.resendInvite(ctx, id);
   }
 
-  async changePendingEmail(ctx: AuthContext, id: string, dto: ChangePendingEmailDto) {
-    await this.assertOwnWorkspaceVenueManager(ctx, id);
-    return this.managerService.changePendingEmail(ctx, id, dto, PermissionFlag.VENUE_MANAGER_CREATE);
-  }
-
   async cancelInvite(ctx: AuthContext, id: string) {
     // Same as resendInvite: ManagerService.cancelInvite has no flag re-check yet (owner decision pending).
     await this.assertOwnWorkspaceVenueManager(ctx, id, PermissionFlag.USER_RESET_PASSWORD);
     return this.managerService.cancelInvite(ctx, id);
-  }
-
-  async changeEmail(ctx: AuthContext, id: string, dto: ChangeEmailDto) {
-    await this.assertOwnWorkspaceVenueManager(ctx, id);
-    return this.managerService.changeEmail(ctx, id, dto, PermissionFlag.VENUE_MANAGER_CREATE);
   }
 
   async getTimeline(ctx: AuthContext, id: string) {
@@ -169,10 +158,10 @@ export class VenueManagerService {
     return this.managerService.listEmails(ctx, id, PermissionFlag.VENUE_MANAGER_CREATE);
   }
 
-  async deleteUser(ctx: AuthContext, id: string, currentPassword: string) {
+  async deleteUser(ctx: AuthContext, id: string) {
     await this.assertOwnWorkspaceVenueManager(ctx, id);
     // Not ManagerService.deleteUser: that one requires MANAGER_MANAGE, which a workspace owner may lack (security review M1).
-    return this.managerService.deleteVenueManagerUser(ctx, id, currentPassword);
+    return this.managerService.deleteVenueManagerUser(ctx, id);
   }
 
   // ------------------------------------------------------------------ Venue Manager teams (Assigned Staff)
@@ -407,6 +396,8 @@ export class VenueManagerService {
       const profile = await manager.findOne(ManagerProfile, { where: { id, workspaceId: ctx.workspaceId!, type: ManagerType.VENUE }, relations: { user: true } });
       if (!profile?.user) throw new NotFoundException('Venue Manager not found.');
       await lockLiveUser(manager, profile.userId, 'Venue Manager not found.');
+      // BUG-042 (#582 review I2): like ManagerService.update, a tenant-side actor never edits a platform admin's account.
+      await assertPlatformAdminTargetAllowed(manager, ctx.userId, profile.userId, 'Venue Manager not found.');
       const before = profile.user!.avatarFileId;
       const file = await this.fileService.store(manager, {
         kind: FileKind.PROFILE_IMAGE,
@@ -435,6 +426,8 @@ export class VenueManagerService {
       const profile = await manager.findOne(ManagerProfile, { where: { id, workspaceId: ctx.workspaceId!, type: ManagerType.VENUE }, relations: { user: true } });
       if (!profile?.user) throw new NotFoundException('Venue Manager not found.');
       await lockLiveUser(manager, profile.userId, 'Venue Manager not found.');
+      // BUG-042 (#582 review I2): like ManagerService.update, a tenant-side actor never edits a platform admin's account.
+      await assertPlatformAdminTargetAllowed(manager, ctx.userId, profile.userId, 'Venue Manager not found.');
       const before = profile.user!.avatarFileId;
       await manager.update(User, profile.userId, { avatarFileId: null });
       avatarChangedFor = profile.userId;
