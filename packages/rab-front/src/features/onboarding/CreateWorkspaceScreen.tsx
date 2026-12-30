@@ -64,7 +64,7 @@ export default function CreateWorkspaceScreen() {
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
   const [submitting, setSubmitting] = useState(false);
   const submitInFlight = useRef(false);
-  const debounceRef = useRef<ReturnType<typeof setTimeout>>();
+  const debounceRef = useRef<ReturnType<typeof setTimeout>>(undefined);
   // Guards against a slow, now-stale availability response overwriting a newer one — see
   // `runAvailabilityCheck`'s own doc comment.
   const checkSeqRef = useRef(0);
