@@ -1031,7 +1031,8 @@ any of them.
   two-factor off signs you out on every device.
 - **Granting or removing platform admin** needs the acting admin's own fresh authenticator code, so an admin who wants to
   add a second admin sets up two-factor first. **Keep at least two platform admins, both with two-factor**, so one can
-  always issue a recovery code for, or reset, the other.
+  always issue a recovery code for the other. One admin can NOT reset the other's two-factor: that reset was removed on
+  27 Dec 2026 (owner decision, like Twenty).
   Admin Inspect also needs that second admin (owner H128 (b)): every admin starts without the Inspect right and no admin
   can give it to themselves, so one admin gives it to the other (Admin panel, Platform admins, a fresh authenticator code).
 - **Payroll approval** still needs a fresh two-factor code (decision 5); an approver must have set it up.
@@ -1040,7 +1041,7 @@ any of them.
 recovery code (Admin panel or Members; the issuer needs their own two-factor and a fresh code; audited). Using it turns
 the person's two-factor off so they set it up again. **The only platform admin lost the authenticator AND the backup
 codes:** `grant-platform-admin` (owner CLI one-off on rab-api, section 7 "Operations commands") on a second ACTIVE,
-email-verified manager account; that account signs in, sets up two-factor, issues a recovery code for (or resets) the
+email-verified manager account; that account signs in, sets up two-factor, issues a recovery code for the
 locked-out admin; then revoke the temporary grant if you want.
 
 **Break-glass from the server shell: `mfa:break-glass-reset` (owner decision H119, 27 Dec).** When there is no second

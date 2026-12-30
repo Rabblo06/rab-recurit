@@ -6,7 +6,7 @@ import { join, relative, sep } from 'node:path';
  *
  * `RefreshTokenService.renew()` locks the refresh_token row, then the user_session row (both FOR SHARE). A revoke that
  * writes user_session FIRST and refresh_token second forms a cycle with a concurrent renewal and deadlocks (40P01) —
- * admin "sign out everywhere", admin MFA reset and password-sign-in-disabled all did. This pins the order across the whole
+ * admin "sign out everywhere", the admin MFA reset (since removed, #569) and password-sign-in-disabled all did. This pins the order across the whole
  * server, so a new revoke path cannot reintroduce it:
  *   1. In every source file, each user_session revoke is directly preceded (no other session write in between) by a
  *      refresh_token revoke.
@@ -117,7 +117,7 @@ describe('session tables: one lock order (refresh_token, then user_session) ever
       expect.arrayContaining([
         'engine/core-modules/auth/token/services/refresh-token.service.ts',
         'engine/core-modules/platform-admin/admin-users.service.ts',
-        'engine/core-modules/auth/services/mfa-management.service.ts',
+        // (engine/core-modules/auth/services/mfa-management.service.ts left the list with the admin MFA reset, #569.)
         'engine/core-modules/platform-admin/privileged-grant-session-reset.ts',
       ]),
     );

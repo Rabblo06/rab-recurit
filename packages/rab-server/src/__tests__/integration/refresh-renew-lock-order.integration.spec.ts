@@ -8,7 +8,6 @@ import { DataSource, EntityManager } from 'typeorm';
 
 import { AppModule } from '../../app.module';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
-import { MfaManagementService } from '../../engine/core-modules/auth/services/mfa-management.service';
 import { PasswordHashingService } from '../../engine/core-modules/auth/services/password-hashing.service';
 import { PasswordSessionRevocationService } from '../../engine/core-modules/auth/services/password-session-revocation.service';
 import { PasswordResetTokenService } from '../../engine/core-modules/auth/token/services/password-reset-token.service';
@@ -25,7 +24,8 @@ import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
  * M1 — lock order. `RefreshTokenService.renew()` locks the refresh_token row, then the user_session row (both FOR SHARE).
  * Three revoke paths used to write user_session FIRST and refresh_token second (admin "sign out everywhere", admin MFA
  * reset, password sign-in disabled): a renewal holding the token row and a revoke holding the session row each waited
- * for the other → 40P01, often aborting the security action. Every path now writes refresh_token first.
+ * for the other → 40P01, often aborting the security action. Every path now writes refresh_token first. (The admin MFA
+ * reset path no longer exists: removed by #569, owner 27 Dec, like Twenty; its race case went with it.)
  *
  * Each interleaving test reproduces the exact race deterministically on two connections:
  *   A (a real renew(), on its own transaction) takes the token row FOR SHARE and is paused just before the session lock;
@@ -47,7 +47,6 @@ describeIfDb('refresh renew: one lock order with every revoke path; database clo
   let tenantContext: TenantContextService;
   let refreshTokens: RefreshTokenService;
   let adminUsers: AdminUsersService;
-  let mfa: MfaManagementService;
   let passwordRevocation: PasswordSessionRevocationService;
   let resetTokens: PasswordResetTokenService;
   let factory: TestIdentityFactory;
@@ -71,7 +70,6 @@ describeIfDb('refresh renew: one lock order with every revoke path; database clo
     tenantContext = moduleRef.get(TenantContextService);
     refreshTokens = moduleRef.get(RefreshTokenService);
     adminUsers = moduleRef.get(AdminUsersService);
-    mfa = moduleRef.get(MfaManagementService);
     passwordRevocation = moduleRef.get(PasswordSessionRevocationService);
     resetTokens = moduleRef.get(PasswordResetTokenService);
     factory = new TestIdentityFactory({ app, dataSource: moduleRef.get(DataSource), adminDataSource: owner, tenantContext, passwordHashing: moduleRef.get(PasswordHashingService) });
@@ -148,20 +146,6 @@ describeIfDb('refresh renew: one lock order with every revoke path; database clo
     const { target, token, familyId } = await freshTarget('signout');
     const actor = await factory.signedInContext(admin); // sign-in records this session's step-up grant
     const { waiting, renewOutcome, revokeOutcome } = await interleave(target, token, () => adminUsers.revokeSessions(actor, target.userId, 'lock-order race test'));
-    expect(waiting).toBeGreaterThan(0);
-    expectNoDeadlock(renewOutcome);
-    expectNoDeadlock(revokeOutcome);
-    expect(await sessionRevokedAt(familyId)).not.toBeNull();
-    expect((await refreshWith(token)).status).toBe(401);
-  });
-
-  it('admin MFA reset racing a refresh: no 40P01, the reset commits, the next refresh is 401', async () => {
-    const { target, token, familyId } = await freshTarget('mfareset');
-    // An enrolled factor (fixture: the state the reset checks; the secret itself is never read by the reset). The value is a
-    // shape-only RAB2 envelope (magic, a one-byte kid, zero IV/tag) so user_totp_secret_envelope_check accepts it.
-    await owner.query(`UPDATE core."user" SET totp_enabled = true, totp_secret_encrypted = decode('52414232016b' || repeat('00', 28), 'hex'), mfa_enabled_at = now() WHERE id = $1`, [target.userId]);
-    const actor = await factory.signedInContext(admin);
-    const { waiting, renewOutcome, revokeOutcome } = await interleave(target, token, () => mfa.adminReset(actor, target.userId, { reason: 'lock-order race test' }));
     expect(waiting).toBeGreaterThan(0);
     expectNoDeadlock(renewOutcome);
     expectNoDeadlock(revokeOutcome);

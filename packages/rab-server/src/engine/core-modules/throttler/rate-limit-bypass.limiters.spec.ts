@@ -45,7 +45,7 @@ function applyEnv(env: Record<string, string | undefined>): void {
   }
 }
 
-describe('LoginAttemptLimiterService (login, MFA code, admin MFA reset)', () => {
+describe('LoginAttemptLimiterService (login, MFA code)', () => {
   const build = () => {
     const outage = jest.fn().mockRejectedValue(new Error('store reached'));
     const redis = { client: { exists: outage, eval: outage, get: outage } } as unknown as AuthCacheRedisClientProvider;
@@ -61,7 +61,6 @@ describe('LoginAttemptLimiterService (login, MFA code, admin MFA reset)', () => 
     const calls: Array<[string, () => Promise<unknown>]> = [
       ['admit', () => limiter.admit('person@example.test', '203.0.113.9')],
       ['admitSecondFactor', () => limiter.admitSecondFactor('00000000-0000-4000-8000-000000000001')],
-      ['admitAdminMfaReset', () => limiter.admitAdminMfaReset('00000000-0000-4000-8000-000000000002')],
     ];
     for (const [name, call] of calls) {
       // admit() returns what it charged since #503: in the skipped mode, nothing (no account charge, generation '0').
