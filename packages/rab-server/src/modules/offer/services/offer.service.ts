@@ -38,6 +38,7 @@ import { ShiftRequestStaff } from '../../scheduling/entities/shift-request-staff
 import { toTstzRange } from '../../scheduling/utils/tstzrange';
 import { effectiveRoleSql, staffRoleJoinSql } from '../../scheduling/utils/staff-role';
 import { assertShiftActionWindowOpen } from '../../scheduling/utils/shift-action-window';
+import { VENUE_MANAGER_LIST_DAYS_BACK } from '../../scheduling/constants/venue-manager-list-window';
 import { AuditAction, AuditService } from '../../../engine/core-modules/audit/audit.service';
 import { RealtimeEventService, RealtimeEventType } from '../../../engine/core-modules/realtime/realtime-event.service';
 import { approverAudience, offerAudience, shiftAudience } from '../../../engine/core-modules/realtime/realtime-recipients';
@@ -453,6 +454,10 @@ export class OfferService {
         const exclusive = new Date(dto.sentAtTo);
         exclusive.setUTCDate(exclusive.getUTCDate() + 1);
         conditions.push(`o.sent_at < ${nextParam(exclusive)}`);
+      }
+      if (scope.kind === 'venue' && !dto.shiftDateFrom && !dto.shiftDateTo && !dto.sentAtFrom && !dto.sentAtTo) {
+        // M3: the seat's own start, the same basis as `shiftDateFrom`.
+        conditions.push(`${assignmentTimeSql().start} >= now() - make_interval(days => ${nextParam(VENUE_MANAGER_LIST_DAYS_BACK)})`);
       }
 
       // sql-injection-reviewed: dynamic WHERE assembled only from literal fragments and $n / :named placeholders (values pushed to params); identifiers come from allow-lists. Reviewed 2026-11-04.
