@@ -8,7 +8,7 @@ import { describeDatabaseUrl } from '../database/typeorm/core/test-database-guar
 import { AuditAction, AuditService } from '../engine/core-modules/audit/audit.service';
 import { AccountLifecycleService } from '../engine/core-modules/auth/services/account-lifecycle.service';
 import { AuthContext } from '../engine/core-modules/tenant/auth-context.interface';
-import { bindBusinessSchema, businessSearchPath, businessTables } from '../engine/core-modules/tenant/business-tables';
+import { bindBusinessSchema, businessTables } from '../engine/core-modules/tenant/business-tables';
 import { TenantContextService } from '../engine/core-modules/tenant/tenant-context.service';
 import { markNewWorkspaceInitial } from '../engine/core-modules/upgrade/upgrade-migration.service';
 import { syncStandardObjectsForNewWorkspace } from '../engine/metadata/standard-objects/standard-objects-new-workspace';
@@ -385,10 +385,9 @@ export class SeedAiDemoCommand extends CommandRunner {
 
   private async bind(m: EntityManager, ctx: AuthContext, schema: string): Promise<void> {
     await this.tenantContext.bindCoreIdentityGucs(m, ctx);
-    // C2-0: '' under the test-only search_path trap; businessTables(m) follows the schema (refused unless it is 'core' or
-    // exactly the bound workspace's registry name).
+    // C2-0: businessTables(m) follows the schema (refused unless it is 'core' or exactly the bound workspace's registry
+    // name). Recruit §8: names only, no search_path statement.
     bindBusinessSchema(m, schema, ctx.workspaceId);
-    await m.query(`SELECT set_config('search_path', $1, true)`, [businessSearchPath(schema)]);
   }
 
   private async workspaceSchema(m: EntityManager, workspaceId: string): Promise<string> {
