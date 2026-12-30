@@ -33,7 +33,7 @@ ReportSummary summary(
       'clockedOut': 2,
       'noShows': 0,
       'reportStatus': 'pending',
-      if (allReviewed != null) 'allStaffReviewed': allReviewed,
+      'allStaffReviewed': ?allReviewed,
       if (allReviewed != null) 'reviewsRemaining': allReviewed ? 0 : 1,
       'lifecycle': {
         'displayStatus': review ? 'needs_review' : 'waiting_clock_in',
