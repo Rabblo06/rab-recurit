@@ -4,6 +4,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { EnvironmentService } from '../../environment/environment.service';
 import { ApplicationTarget } from '../application-access';
 import { AuthCacheRedisClientProvider } from './auth-cache-redis-client.provider';
+import type { LoginAttemptCharge } from './login-attempt-limiter.service';
 import { maskRedisSecrets } from '../../../worker-shared/redis-connection-profiles';
 
 /** A first-time provider link (Google/Microsoft) that must be written only when the session is finally issued (audit F10). */
@@ -30,6 +31,11 @@ export interface PendingLogin {
   /** What the client asked for at sign-in (completeLogin re-derives the real target from roles again). */
   requestedApplicationTarget: ApplicationTarget | null;
   providerLink: PendingProviderLink | null;
+  /**
+   * Password sign-in only: what the login limiter charged at the password step (identifiers and a flag, no secret), so
+   * the refund on success goes to the address that paid (#503 review L2). Absent on challenges issued before the change.
+   */
+  limiterCharge?: LoginAttemptCharge | null;
   /** `core.user.security_version` when the challenge was issued: any password reset, MFA change or revocation since kills it. */
   securityVersion: number;
   createdAt: number;
