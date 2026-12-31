@@ -17,8 +17,8 @@ import { AddNoteDto } from '../../identity/dto/add-note.dto';
 import { ChangeEmailDto } from '../../identity/dto/change-email.dto';
 import { ChangePendingEmailDto } from '../../identity/dto/change-pending-email.dto';
 import { BulkEmailDto } from '../../staff/dto/bulk-email.dto';
+import { DestructiveActionBodyDto } from '../../staff/dto/destructive-action-body.dto';
 import { AssignVenueTeamStaffDto } from '../dto/assign-venue-team-staff.dto';
-import { StepUpReauthDto } from '../../../engine/core-modules/auth/dto/step-up-reauth.dto';
 import { VenueManagerService } from '../services/venue-manager.service';
 
 /** Normal Manager flow: a Venue Manager inside the caller's own workspace. See VenueManagerService. */
@@ -111,10 +111,10 @@ export class VenueManagerController {
     return this.venueManagers.listEmails(ctx, id);
   }
 
-  /** Step-up reauth: `currentPassword` is verified (in ManagerService.deleteUser) before anything else runs. */
+  /** Owner decision H87: no password re-entry, like Twenty. An old client's `currentPassword` is accepted and ignored. */
   @Delete(':id')
-  deleteUser(@AuthUser() ctx: AuthContext, @Param('id', ParseUUIDPipe) id: string, @Body() dto: StepUpReauthDto) {
-    return this.venueManagers.deleteUser(ctx, id, dto.currentPassword);
+  deleteUser(@AuthUser() ctx: AuthContext, @Param('id', ParseUUIDPipe) id: string, @Body() _body: DestructiveActionBodyDto) {
+    return this.venueManagers.deleteUser(ctx, id);
   }
 
   /** Profile photo, same limits as the Staff avatar (size and image type checked again by the storage layer). */
