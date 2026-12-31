@@ -199,17 +199,18 @@ describeIfApproved('Phase D F-1: account-invite cleanup definers (integration; n
       }
     });
 
-    it('FK restrictions are preserved: a business row referencing the account (venue.created_by, NO ACTION) retains it as "referenced"; nothing cascades', async () => {
+    it('FK restrictions are preserved: a row referencing the account (payroll_calendar.created_by, NO ACTION) retains it as "referenced"; nothing cascades', async () => {
       const s = await seedExhaustedInvite({ expiredDaysAgo: 9, status: 'invite_expired', cleanupDaysAgo: 2 });
-      const { rows: v } = await admin.query(`INSERT INTO core.venue (organisation_id, name, created_by) VALUES ($1, 'pd-f1-venue', $2) RETURNING id`, [
-        s.organisation_id,
-        s.user_id,
-      ]);
+      // §84 C5: core.venue (the referencing row this used) is gone; a core table with the same NO ACTION key to the account.
+      const { rows: v } = await admin.query(
+        `INSERT INTO core.payroll_calendar (organisation_id, year, version, source, created_by) VALUES ($1, 2031, 1, 'pd-f1-calendar', $2) RETURNING id`,
+        [s.organisation_id, s.user_id],
+      );
       expect((await worker.query('SELECT core.worker_delete_expired_invited_user($1) AS r', [s.user_id])).rows[0].r).toBe('referenced');
       expect(await statusOf(s.user_id)).toBe('invite_expired');
       // The CASCADE children rolled back with the refused delete (sub-transaction): the invite row is still there.
       expect((await admin.query('SELECT count(*)::int AS n FROM core.account_invite WHERE user_id = $1', [s.user_id])).rows[0].n).toBe(1);
-      expect((await admin.query('SELECT created_by FROM core.venue WHERE id = $1', [v[0].id])).rows[0].created_by).toBe(s.user_id);
+      expect((await admin.query('SELECT created_by FROM core.payroll_calendar WHERE id = $1', [v[0].id])).rows[0].created_by).toBe(s.user_id);
     });
 
     it('expired-but-not-final, revoked or accepted invites are never candidates (status / send_number / cleanup_at gate)', async () => {
