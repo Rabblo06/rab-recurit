@@ -68,7 +68,7 @@ describe('#205: staff_profile_shift_team_select tests staff role membership (str
     expect(STAFF_PROFILE_SHIFT_TEAM_MULTI_ROLE.run).toBeUndefined();
   });
 
-  it('the core policy hashes are those of the semantic-golden formula; the goldens (16/17/18) pin the membership predicate', () => {
+  it('the core policy hashes are those of the semantic-golden formula; §84 C5: the goldens (16/17/18) hold no core staff_profile policy any more', () => {
     // The deparsed 1786718100000 expression, as the PG16 security-posture golden's workspace template records it.
     const golden = readFileSync(join(__dirname, '..', 'core', 'security-posture.golden.txt'), 'utf8');
     const ws = golden.split('\n').find((l) => l.startsWith('ws|policy|staff_profile|staff_profile_shift_team_select|'))!;
@@ -90,9 +90,7 @@ describe('#205: staff_profile_shift_team_select tests staff role membership (str
     ).toBe(WORKSPACE_SHIFT_TEAM_USING_HASH_EQUALITY);
     expect(LEVEL_24_WORKSPACES_SQL).toContain(`IS DISTINCT FROM '${WORKSPACE_SHIFT_TEAM_USING_HASH_EQUALITY}'`);
     for (const g of [SEMANTIC_GOLDEN_PG16, SEMANTIC_GOLDEN_PG17, SEMANTIC_GOLDEN_PG18]) {
-      expect(g.filter((l) => l.startsWith('policy|staff_profile|staff_profile_shift_team_select|'))).toEqual([
-        `policy|staff_profile|staff_profile_shift_team_select|PERMISSIVE|public|r|using=${CORE_SHIFT_TEAM_USING_HASH_MEMBERSHIP}|check=-`,
-      ]);
+      expect(g.filter((l) => l.startsWith('policy|staff_profile|'))).toEqual([]);
     }
   });
 

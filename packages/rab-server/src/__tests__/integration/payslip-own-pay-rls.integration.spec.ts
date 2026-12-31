@@ -3,23 +3,20 @@ import { randomUUID } from 'node:crypto';
 import { Client } from 'pg';
 
 import { integrationTestDatabase, integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
-import { corePolicyStateSql, PAYSLIP_OWN_PAY_HASHES } from '../../database/typeorm/workspace-schema/payslip-own-pay-rls-sql';
 import { dropWorkspaceSchema, provisionServerPath, SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
 
 /**
  * Owner decision 51 (DRAFT SQL, throwaway database only): PayslipOwnPayRls1786723000000, the database layer under
- * PayrollRunService's own-pay refusals on the core copies (HWS off, production today). As the RUNTIME login, with one finalised
+ * PayrollRunService's own-pay refusals. As the RUNTIME login, with one finalised
  * run holding two payslips — the own payslip of Manager M (who is also a staff member of the workspace) and Staff S's:
  *  - M cannot update their own payslip (net set / net clear / version bump / paid) and cannot add a document to it (42501);
  *  - M can still update S's payslip, and M's document INSERT for S's payslip passes RLS (it then fails only on the fake file FK);
  *  - another manager of the workspace can update M's payslip;
  *  - no tenant context reads no payslip.
  *
- * Release 0.7.0 (release gate): on a database whose HWS cutover is active (the in-band CI database of an HWS-on job), a
- * workspace created now is verified at insertion, so its core copies are read-only (the core fence) and its payroll rows live
- * in its own schema. The same cases then run against that schema (`S`), whose policies carry the same own-pay WITH CHECK
- * from structure level 27 (upgrade-commands/0-7/payroll-run-transition-guard.ts); the refusals must hold there too. The fence
- * is never lifted for this spec. With the cutover inactive (HWS off) `S` is core.
+ * §84 C5 dropped the core copies: the cases run against the workspace's own schema (`S`), whose policies carry the same
+ * own-pay WITH CHECK from structure level 27 (upgrade-commands/0-7/payroll-run-transition-guard.ts; pinned by the workspace
+ * security-posture golden). The core policies' hash check went with the core copies.
  */
 jest.setTimeout(300_000);
 
@@ -34,9 +31,8 @@ describeIfDb('decision 51: payslip own-pay RLS (integration, throwaway database)
   let w: SeededWorkspace;
   const users = { m: '', s: '', m2: '' };
   const slips = { m: '', s: '' };
-  /** Where this workspace's payroll rows live: core, or its own schema once the cutover is active (set in beforeAll). */
-  let S = 'core';
-  let activated = false;
+  /** This workspace's own schema, where its payroll rows live (§84 C5: no core copy; set in beforeAll). */
+  let S = '';
 
   beforeAll(async () => {
     admin = new Client({ connectionString: resolved.adminUrl });
@@ -44,11 +40,8 @@ describeIfDb('decision 51: payslip own-pay RLS (integration, throwaway database)
     await admin.connect();
     await app.connect();
     w = await seedWorkspace(admin, `ownpay-${SFX}`);
-    activated = (await admin.query(`SELECT EXISTS (SELECT 1 FROM core.hws_cutover_state WHERE workspace_id = $1) AS v`, [w.id])).rows[0].v === true;
-    if (activated) {
-      expect(await provisionServerPath(resolved.appUrl, w)).toBe('READY');
-      S = w.schema;
-    }
+    expect(await provisionServerPath(resolved.appUrl, w)).toBe('READY');
+    S = w.schema;
     const one = async (sql: string, params: unknown[]) => (await admin.query(sql, params)).rows[0].id as string;
     for (const k of Object.keys(users) as Array<keyof typeof users>) {
       users[k] = await one(`INSERT INTO core."user"(organisation_id, email, first_name, last_name, status) VALUES ($1, $2, 'OwnPay', $3, 'active') RETURNING id`, [
@@ -95,7 +88,7 @@ describeIfDb('decision 51: payslip own-pay RLS (integration, throwaway database)
     }
     await admin?.query(`DELETE FROM ${S}.staff_profile WHERE organisation_id = $1`, [w?.org]).catch(() => undefined);
     await admin?.query(`DELETE FROM core.manager_profile WHERE organisation_id = $1`, [w?.org]).catch(() => undefined);
-    if (activated && w) {
+    if (w) {
       await dropWorkspaceSchema(admin, w.schema).catch(() => undefined);
       await admin.query(`UPDATE core.workspace_schema_registry SET status = 'FAILED', module_version = LEAST(module_version, 20) WHERE workspace_id = $1`, [w.id]).catch(() => undefined);
     }
@@ -129,30 +122,6 @@ describeIfDb('decision 51: payslip own-pay RLS (integration, throwaway database)
       resolved.app.login,
     ]);
     expect(rows[0]).toMatchObject({ is_runtime: true, su: false, bypass: false });
-  });
-
-  it('the migration left exactly the reviewed expressions on both core policies', async () => {
-    const [u] = (await admin.query(corePolicyStateSql('payslip', 'payslip_update'))).rows;
-    expect(u).toMatchObject({ using_hash: PAYSLIP_OWN_PAY_HASHES.updateUsing, check_hash: PAYSLIP_OWN_PAY_HASHES.updateCheckAfter, permissive: true, cmd: 'w', to_public: true });
-    const [d] = (await admin.query(corePolicyStateSql('payslip_document', 'payslip_document_insert'))).rows;
-    expect(d).toMatchObject({ using_hash: null, check_hash: PAYSLIP_OWN_PAY_HASHES.documentInsertCheckAfter, permissive: true, cmd: 'a', to_public: true });
-  });
-
-  it('cutover active: the core copy is read-only for the runtime login (core fence, 42501); cutover inactive: the rows are in core', async () => {
-    if (!activated) {
-      expect(S).toBe('core');
-      return;
-    }
-    // This workspace's payslips are in its own schema; a runtime write to the core copy is refused by the fence.
-    const inserted = await as(users.m2, () =>
-      app
-        .query(`INSERT INTO core.payslip (organisation_id, workspace_id, run_id, staff_profile_id) VALUES ($1, $2, gen_random_uuid(), gen_random_uuid())`, [w.org, w.id])
-        .then(
-          () => ({ code: 'ok', message: '' }),
-          (e: { code?: string; message?: string }) => ({ code: e.code ?? 'error', message: e.message ?? '' }),
-        ),
-    );
-    expect(inserted).toEqual({ code: '42501', message: expect.stringContaining('its core copy is read-only') });
   });
 
   it('a manager cannot set or clear net pay, bump the version or mark paid on their OWN payslip (42501)', async () => {
