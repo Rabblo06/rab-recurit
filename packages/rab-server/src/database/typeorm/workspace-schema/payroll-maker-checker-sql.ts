@@ -103,21 +103,3 @@ export const PAYROLL_MAKER_CHECKER_HASHES = Object.freeze({
 /** The guard's history lookup shape (same predicates), for the index-usage test. $1 org, $2 entity_type, $3 entity_id, $4 action, $5 actor. */
 export const PAYROLL_GUARD_HISTORY_LOOKUP_SQL = `SELECT 1 FROM core.audit_log al WHERE al.organisation_id = $1 AND al.entity_type = $2
   AND al.entity_id = $3 AND al.action = $4 AND al.actor_user_id = $5`;
-
-/**
- * Read-only pre-deploy count (owner, before rollout): pending payroll records the new guard would refuse for want of
- * preparation evidence — no finalised report, no reviewer, or no matching finalisation / review history. Run as the
- * database owner (RLS-exempt) against `core` (HWS off); substitute a workspace schema for `core.` on the business tables
- * when HWS is on. Changes nothing.
- */
-export const PAYROLL_GUARD_PREDEPLOY_COUNT_SQL = `SELECT count(*) AS blocked_pending_records
-  FROM core.payroll_record pr
-  LEFT JOIN core.shift_report sr ON sr.shift_id = pr.shift_id AND sr.status = 'finalised'
-  LEFT JOIN core.attendance a ON a.id = pr.attendance_id
-  LEFT JOIN core.shift_assignment sa ON sa.id = a.shift_assignment_id
- WHERE pr.status = 'pending_approval'
-   AND (sr.id IS NULL OR sr.finalised_by IS NULL OR sa.id IS NULL OR sa.attendance_reviewed_by IS NULL
-     OR NOT EXISTS (SELECT 1 FROM core.audit_log al WHERE al.organisation_id = pr.organisation_id AND al.entity_type = 'shift_report'
-                      AND al.entity_id = sr.id AND al.action = 'attendance.report_finalised' AND al.actor_user_id = sr.finalised_by)
-     OR NOT EXISTS (SELECT 1 FROM core.audit_log al WHERE al.organisation_id = pr.organisation_id AND al.entity_type = 'shift_assignment'
-                      AND al.entity_id = sa.id AND al.action = 'attendance.reviewed' AND al.actor_user_id = sa.attendance_reviewed_by))`;
