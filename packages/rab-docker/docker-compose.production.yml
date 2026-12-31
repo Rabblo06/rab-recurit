@@ -290,6 +290,9 @@ x-crewflow-optional-env: &optional-env
   WORKSPACE_HOST_ROUTING_ENABLED: ${WORKSPACE_HOST_ROUTING_ENABLED:-false}
   # -- Redis-backed caches (rollout flags) --
   AUTH_CONTEXT_CACHE_ENABLED: ${AUTH_CONTEXT_CACHE_ENABLED:-false}
+  # C1 session cache: OFF by default (owner H204, 30 Dec 2026: off for the 2 Jan release and the demo; it can be turned on
+  # after). The switch stays: USER_SESSION_CACHE_ENABLED=true turns it on (measured saving H14/H50: -2 statements per web
+  # cookie request on a hit; liveness is still checked in PostgreSQL every request).
   USER_SESSION_CACHE_ENABLED: ${USER_SESSION_CACHE_ENABLED:-false}
   CORE_ENTITY_CACHE_ENABLED: ${CORE_ENTITY_CACHE_ENABLED:-false}
   WORKSPACE_METADATA_CACHE_ENABLED: ${WORKSPACE_METADATA_CACHE_ENABLED:-false}
