@@ -9,26 +9,31 @@
 const fs = require('fs');
 const path = require('path');
 const { APPLICATION_ROLES_SQL } = require('./sql-families');
-const { OUT, psql, cgroupUsec, writeJson, sleep } = require('./lib');
+const { OUT, psql, workspaceSchemas, allWorkspaces, cgroupUsec, writeJson, sleep } = require('./lib');
 
 const mode = process.argv[2];
 (async () => {
   if (mode === 'prepare') {
     const K = Number(process.argv[3] || 20);
+    // §84 C5: shifts, assignments, offers and venue managers are in each workspace's own schema.
+    const schemas = workspaceSchemas();
+    const [shift, assignment, managerVenue] = ['shift', 'shift_assignment', 'manager_venue'].map((t) => allWorkspaces(t, schemas));
     const ids = psql(`
       select string_agg(id::text, ',') from (
-        select distinct on (s.organisation_id) s.id from core.shift s
+        select distinct on (s.organisation_id) s.id from ${shift} s
          where s.starts_at > now() and s.status in ('fully_filled','partially_filled','offered','open')
-           and exists (select 1 from core.shift_assignment a where a.shift_id = s.id and a.status = 'confirmed')
-           and exists (select 1 from core.manager_venue mv where mv.venue_id = s.venue_id)
+           and exists (select 1 from ${assignment} a where a.shift_id = s.id and a.status = 'confirmed')
+           and exists (select 1 from ${managerVenue} mv where mv.venue_id = s.venue_id)
          order by s.organisation_id, s.starts_at, s.id) x`).split(',').filter(Boolean).slice(0, K);
     const list = `'${ids.join("','")}'`;
+    // The same three updates in every workspace schema (a shift id is in exactly one of them).
     psql(`begin;
-      update core.shift set starts_at = now() + interval '90 minutes', ends_at = now() + interval '330 minutes', updated_at = now() where id in (${list});
-      update core.shift_assignment a set period = tstzrange(s.starts_at, s.ends_at) from core.shift s where s.id = a.shift_id and s.id in (${list});
-      update core.job_offer o set expires_at = least(o.expires_at, now() + interval '60 minutes') from core.shift_assignment a where a.id = o.shift_assignment_id and a.shift_id in (${list}) and o.status = 'pending';
+      ${schemas.map((w) => `
+      update "${w}".shift set starts_at = now() + interval '90 minutes', ends_at = now() + interval '330 minutes', updated_at = now() where id in (${list});
+      update "${w}".shift_assignment a set period = tstzrange(s.starts_at, s.ends_at) from "${w}".shift s where s.id = a.shift_id and s.id in (${list});
+      update "${w}".job_offer o set expires_at = least(o.expires_at, now() + interval '60 minutes') from "${w}".shift_assignment a where a.id = o.shift_assignment_id and a.shift_id in (${list}) and o.status = 'pending';`).join('')}
       commit;`);
-    const facts = psql(`select count(*)||'|'||sum((select count(*) from core.shift_assignment a where a.shift_id=s.id and a.status='confirmed'))||'|'||sum((select count(distinct mp.user_id) from core.manager_venue mv join core.manager_profile mp on mp.id=mv.manager_profile_id where mv.venue_id=s.venue_id)) from core.shift s where s.id in (${list})`).split('|').map(Number);
+    const facts = psql(`select count(*)||'|'||sum((select count(*) from ${assignment} a where a.shift_id=s.id and a.status='confirmed'))||'|'||sum((select count(distinct mp.user_id) from ${managerVenue} mv join core.manager_profile mp on mp.id=mv.manager_profile_id where mv.venue_id=s.venue_id)) from ${shift} s where s.id in (${list})`).split('|').map(Number);
     const snap = {
       at: new Date().toISOString(), shiftIds: ids, shifts: facts[0], confirmedStaff: facts[1], venueManagerRecipients: facts[2],
       emailOutboxBefore: Number(psql('select count(*) from core.email_outbox')), storedFilesBefore: Number(psql('select count(*) from core.stored_file')),
@@ -43,9 +48,10 @@ const mode = process.argv[2];
     const snap = JSON.parse(fs.readFileSync(path.join(OUT, 'shift-cycle.prepare.json'), 'utf8'));
     const list = `'${snap.shiftIds.join("','")}'`;
     let rendered = 0;
+    const report = allWorkspaces('shift_report');
     const deadline = Date.now() + 15 * 60_000; // the roster scheduler runs every 5 min
     while (Date.now() < deadline) {
-      rendered = Number(psql(`select count(*) from core.shift_report where shift_id in (${list}) and pre_shift_pdf_generated_at is not null`));
+      rendered = Number(psql(`select count(*) from ${report} r where shift_id in (${list}) and pre_shift_pdf_generated_at is not null`));
       if (rendered >= snap.shifts) break;
       await sleep(10_000);
     }
