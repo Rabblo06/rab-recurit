@@ -45,8 +45,9 @@ const FAMILIES = [
   // Offer expiry, manager confirmation, replacement requests and the assignment-level shift-monitor queries.
   ['offer-and-assignment-scans', /\bjob_offer\b|\breplacement_request\b|\bshift_assignment\b/i],
   ['attendance-scans', /\battendance\b/i],
-  // Shift monitor, report scheduler and final timesheet: bare or schema-qualified `shift` (and TypeORM's "Shift" alias).
-  ['shift-scans', /\bshift_report\b|\bfrom (core\.)?shift\b|"shift"/i],
+  // Shift monitor, report scheduler and final timesheet: bare or workspace-schema-qualified `shift` (and TypeORM's "Shift"
+  // alias). §84 C5: there is no core.shift any more; the runtime reads "workspace_<32 hex>".shift.
+  ['shift-scans', /\bshift_report\b|\bfrom ("?workspace_[0-9a-f]{32}"?\.)?shift\b|"shift"/i],
   ['storage', /\bstored_file\b|\bfile_object\b|\bfile\b.*\bstorage_key\b/i],
 ];
 

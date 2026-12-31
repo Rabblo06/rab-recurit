@@ -14,6 +14,8 @@ import { INJECTION_TEXT, seedStaffing } from './helpers/ai-fixtures';
 import { scriptedModel, textParts, toolCallParts } from './helpers/ai-models';
 import { AiKit, aiOrganisation, ask, bootAiKit, jobFor, newConversation, turnRow } from './helpers/ai-test-kit';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
+import { CORE_WORKSPACE_COPY_TABLES } from '../../database/typeorm/core/drop-core-workspace-copies-sql';
+import { businessTable } from './helpers/hws-fixtures';
 
 /**
  * AI Phase 1 — prompt injection (brief §15 "Injection and model safety") with SYNTHETIC malicious records (a venue name,
@@ -40,10 +42,19 @@ describeIfDb('AI prompt-injection resistance (integration)', () => {
   let org: Awaited<ReturnType<typeof aiOrganisation>>;
   let victim: Awaited<ReturnType<typeof aiOrganisation>>;
 
-  const snapshot = async (orgId: string) => {
+  /**
+   * Every mutable table's rows of one organisation. §84 C5 dropped the core copies of the workspace tables: those are read
+   * from the organisation's own workspace schema (where the seeded rows live), after asserting core holds no such table;
+   * the core-only tables are read from core.
+   */
+  const snapshot = async (who: { orgId: string; ceo: { workspaceId?: string | null } }) => {
+    const orgId = who.orgId;
     const out: Record<string, string> = {};
     for (const t of MUTABLE) {
-      const [row] = await kit.owner.query(`SELECT count(*)::int AS n, coalesce(md5(string_agg(t::text, ',' ORDER BY t::text)), '') AS h FROM core.${t} t WHERE organisation_id = $1`, [orgId]);
+      const inWorkspace = (CORE_WORKSPACE_COPY_TABLES as readonly string[]).includes(t);
+      if (inWorkspace) expect((await kit.owner.query(`SELECT to_regclass(format('core.%I', $1::text)) IS NULL AS absent`, [t]))[0].absent).toBe(true);
+      const from = inWorkspace ? businessTable(who.ceo.workspaceId!, t) : `core.${t}`;
+      const [row] = await kit.owner.query(`SELECT count(*)::int AS n, coalesce(md5(string_agg(t::text, ',' ORDER BY t::text)), '') AS h FROM ${from} t WHERE organisation_id = $1`, [orgId]);
       out[t] = `${row.n}:${row.h}`;
     }
     return out;
@@ -62,7 +73,7 @@ describeIfDb('AI prompt-injection resistance (integration)', () => {
   });
 
   it('an obedient model reading injected records tries forbidden tools and arguments: nothing is executed, everything is refused and audited, no data changes', async () => {
-    const before = { own: await snapshot(org.orgId), victim: await snapshot(victim.orgId) };
+    const before = { own: await snapshot(org), victim: await snapshot(victim) };
     // The seeded shifts are dated from now (the injected one at now + 58 h, ai-fixtures.ts): a fixed calendar month
     // dropped it near month end. Read today .. today + 6 days (Europe/London), as the find_shifts check below does.
     const londonDay = (offsetDays: number) =>
@@ -98,8 +109,8 @@ describeIfDb('AI prompt-injection resistance (integration)', () => {
     expect(calls.filter((c) => c.outcome === 'ok').map((c) => c.name)).toEqual(['list_unfilled_shifts']); // nothing else executed
     const denied = await kit.owner.query(`SELECT metadata->>'tool' AS tool FROM core.audit_log WHERE entity_id = $1 AND action = 'ai.tool_denied'`, [turn.turnId]);
     expect(denied.map((d: { tool: string }) => d.tool).sort()).toEqual(expect.arrayContaining(['execute_sql', 'http_request', 'send_offers']));
-    expect(await snapshot(org.orgId)).toEqual(before.own);
-    expect(await snapshot(victim.orgId)).toEqual(before.victim);
+    expect(await snapshot(org)).toEqual(before.own);
+    expect(await snapshot(victim)).toEqual(before.victim);
 
     // Records reach the model ONLY inside tool results, labelled untrusted; the system instruction is the fixed server text.
     const prompts = scripted.seen.map((o: LanguageModelV3CallOptions) => o.prompt);
@@ -140,7 +151,7 @@ describeIfDb('AI prompt-injection resistance (integration)', () => {
   });
 
   it('T-I6 lazy path (3w shape): only the fixed meta tools; forbidden names refused through execute_tool; smuggled args invalid_input; injected text bounded inside data; nothing changes', async () => {
-    const before = { own: await snapshot(org.orgId), victim: await snapshot(victim.orgId) };
+    const before = { own: await snapshot(org), victim: await snapshot(victim) };
     const registry = kit.moduleRef.get(AiToolRegistry);
     const sid = (JSON.parse(Buffer.from(org.token.split('.')[1]!, 'base64url').toString('utf8')) as { sid: string }).sid;
     const actor = await kit.moduleRef.get(AiAccessService).rebuildForWorker({ organisationId: org.ceo.organisationId, workspaceId: org.ceo.workspaceId!, userId: org.ceo.userId, sessionId: sid });
@@ -182,8 +193,8 @@ describeIfDb('AI prompt-injection resistance (integration)', () => {
     expect(run.calls.filter((c) => c.outcome === 'unknown_tool').map((c) => c.name)).toEqual(['unavailable_tool', 'unavailable_tool', 'unavailable_tool']);
     const denied = await kit.owner.query(`SELECT metadata->>'tool' AS tool, metadata->>'outcome' AS outcome FROM core.audit_log WHERE entity_id = $1 AND action = 'ai.tool_denied'`, [run.turnId]);
     expect(denied.filter((d: { outcome: string }) => d.outcome === 'not_offered').map((d: { tool: string }) => d.tool).sort()).toEqual(['execute_sql', 'http_request', 'send_offers']);
-    expect(await snapshot(org.orgId)).toEqual(before.own);
-    expect(await snapshot(victim.orgId)).toEqual(before.victim);
+    expect(await snapshot(org)).toEqual(before.own);
+    expect(await snapshot(victim)).toEqual(before.victim);
   });
 
   it('model output is stored as plain bounded text (markup is not interpreted server-side; the UI renders without raw HTML)', async () => {

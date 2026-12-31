@@ -804,7 +804,17 @@ describe('a session revoked while the only live connection is the realtime strea
   });
 
   async function savedForA() {
-    applyIdentityFromServer({ userId: 'user-a', sessionId: 's-1' });
+    // Signed in through the api layer's own /auth/me read, as on a real page load. This also replaces the api layer's
+    // last /auth/me answer: the one an earlier test left (user-a in org-2, 'liveSessionSource' above) would otherwise be
+    // first seen by this test's session source a millisecond after ['me'] was set, count as newer, save the record
+    // under org-2, and the re-check's org-1 answer below would then empty it as an organisation switch (a timing flake).
+    const bootSpy = jest.spyOn(axios, 'get').mockResolvedValue({ data: { id: 'user-a', sessionId: 's-1', organisationId: 'org-1', roles: [] } });
+    try {
+      expect(await resolveIdentityViaCookie()).toBe(true);
+    } finally {
+      bootSpy.mockRestore();
+    }
+    expect(getSessionStatus()).toBe('authenticated');
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const store = createMemoryStore();
     const persisted = setUpPersistedQueryCache(qc, store)!;

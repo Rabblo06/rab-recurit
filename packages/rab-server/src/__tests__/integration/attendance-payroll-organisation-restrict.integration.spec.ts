@@ -6,6 +6,7 @@ import {
   AttendancePayrollOrganisationRestrict1786724520000,
   ORGANISATION_RESTRICT_TABLES,
 } from '../../database/typeorm/core/migrations/1786724520000-AttendancePayrollOrganisationRestrict';
+import { CORE_WORKSPACE_COPY_TABLES } from '../../database/typeorm/core/drop-core-workspace-copies-sql';
 import { refusalOf } from './helpers/workspace-fixtures';
 
 /**
@@ -16,12 +17,14 @@ import { refusalOf } from './helpers/workspace-fixtures';
  *  - per table, with the privilege walls that block every organisation delete today lifted (inside a rolled-back
  *    transaction, as #452's spec): an organisation with one row in that table cannot be deleted (23503; 23001 on PG 18),
  *    the refusal names that table's constraint, and the row stays; under down()'s CASCADE the same delete erases them all;
- *  - the indirect path: an organisation with a shift, a confirmed seat and an attendance row (with and without a payroll
- *    record) is still refused although shift → seat → attendance also cascades, and every row survives;
+ *  - §84 C5 (DropCoreWorkspaceCopies1786724835000) runs after this migration and drops nine of the 16 tables with their
+ *    keys, so the deployed state has the seven that remain. The indirect path shift → seat → attendance → payroll record
+ *    was made of C5 copies only and is gone with them (pinned below; the tables' absence is proved by
+ *    c5-core-copies-dropped.integration.spec.ts);
  *  - with the deployed grants unchanged the delete is refused too; an organisation with no such row still deletes;
  *  - the migration is re-runnable, resumes an interrupted run, round-trips, skips absent tables (C5) and refuses without
  *    crewflow authority;
- *  - the runtime login with no tenant context bound reads zero rows of every one of the 16 tables (FORCE RLS unchanged).
+ *  - the runtime login with no tenant context bound reads zero rows of every one of the seven tables (FORCE RLS unchanged).
  * Fixtures as the disposable cluster's superuser. A row that only needs to exist is inserted with triggers off
  * (`SET LOCAL session_replication_role = replica`: its other references are left dangling, so the organisation has
  * nothing else that could refuse or cascade first); referential checks are back on (`origin`) before every DELETE.
@@ -56,7 +59,7 @@ const CHILD_ROW: Record<Table, string> = {
   payroll_record_holiday_pay: `INSERT INTO core.payroll_record_holiday_pay (organisation_id, workspace_id, payroll_record_id, staff_profile_id, staff_user_id, mode, base_pence, holiday_pay_pence, created_by) VALUES ($1, ${G}, ${G}, ${G}, ${G}, 'provider', 100, 0, ${G})`,
 };
 
-/** DropCoreWorkspaceCopies (C5, on hold) drops these nine; the other seven stay. */
+/** DropCoreWorkspaceCopies (C5, after this migration) drops these nine; the other seven stay. */
 const C5_DROPPED: readonly Table[] = [
   'attendance',
   'attendance_correction',
@@ -68,6 +71,12 @@ const C5_DROPPED: readonly Table[] = [
   'payslip',
   'payslip_document',
 ];
+
+/** The seven tables of the deployed state (C5 has run): every case below that needs the table runs on these. */
+const PRESENT: readonly Table[] = ORGANISATION_RESTRICT_TABLES.filter((t) => !C5_DROPPED.includes(t));
+
+/** The tables of the old indirect path (venue, role, staff, shift, seat, attendance, payroll record): all C5 copies. */
+const INDIRECT_PATH_TABLES = ['venue', 'job_role', 'staff_profile', 'shift', 'shift_assignment', 'attendance', 'payroll_record'] as const;
 
 const STATE_SQL = `SELECT c.conrelid::regclass::text AS table, c.conname, c.confdeltype AS action, c.convalidated AS validated, pg_get_constraintdef(c.oid) AS definition
                      FROM pg_catalog.pg_constraint c
@@ -118,47 +127,6 @@ describeIfDb('BUG-015: attendance and payroll rows block an organisation hard de
     `ALTER TABLE core.${t} DROP CONSTRAINT IF EXISTS ${t}_organisation_id_fkey, ADD CONSTRAINT ${t}_organisation_id_fkey FOREIGN KEY (organisation_id) REFERENCES core.organisation(id) ON DELETE ${action} NOT VALID`;
   const validate = (t: string) => `ALTER TABLE core.${t} VALIDATE CONSTRAINT ${t}_organisation_id_fkey`;
 
-  /**
-   * A real chain in organisation `org`: venue, job role, staff profile, a past shift, a confirmed seat and its attendance row,
-   * optionally an approved payroll record. Triggers off for the inserts only (users and the workspace are dangling ids, so
-   * the organisation has no user); the foreign keys between these rows are real, so the cascade shift → seat → attendance
-   * runs on the delete.
-   */
-  const seedChain = async (org: string, paid: boolean) => {
-    const one = async (sql: string, params: unknown[]) => (await admin.query(sql, params)).rows[0].id as string;
-    const ws = (await admin.query('SELECT gen_random_uuid() AS id')).rows[0].id as string;
-    const out: Record<string, string> = {};
-    await withTriggersOff(async () => {
-      const venue = await one(`INSERT INTO core.venue (organisation_id, workspace_id, name) VALUES ($1, $2, 'B015 venue') RETURNING id`, [org, ws]);
-      const role = await one(`INSERT INTO core.job_role (organisation_id, workspace_id, name) VALUES ($1, $2, 'B015 role') RETURNING id`, [org, ws]);
-      const sp = await one(`INSERT INTO core.staff_profile (organisation_id, workspace_id, user_id, staff_ref) VALUES ($1, $2, gen_random_uuid(), $3) RETURNING id`, [org, ws, `B015-${SFX}-${seq}`]);
-      const shift = await one(
-        `INSERT INTO core.shift (organisation_id, workspace_id, venue_id, job_role_id, starts_at, ends_at, required_count, pay_rate_pence, created_by)
-         VALUES ($1, $2, $3, $4, now() - interval '5 hours', now() - interval '1 hour', 1, 1200, gen_random_uuid()) RETURNING id`,
-        [org, ws, venue, role],
-      );
-      const sa = await one(
-        `INSERT INTO core.shift_assignment (organisation_id, workspace_id, shift_id, staff_profile_id, status, pay_rate_snapshot_pence, confirmed_at, period)
-         VALUES ($1, $2, $3, $4, 'confirmed', 1200, now() - interval '1 day', tstzrange(now() - interval '5 hours', now() - interval '1 hour')) RETURNING id`,
-        [org, ws, shift, sp],
-      );
-      const att = await one(
-        `INSERT INTO core.attendance (organisation_id, workspace_id, shift_assignment_id, shift_id, staff_profile_id, clock_in_at, clock_out_at, status)
-         VALUES ($1, $2, $3, $4, $5, now() - interval '5 hours', now() - interval '1 hour', 'approved') RETURNING id`,
-        [org, ws, sa, shift, sp],
-      );
-      Object.assign(out, { shift, sa, att });
-      if (paid) {
-        out.pr = await one(
-          `INSERT INTO core.payroll_record (organisation_id, workspace_id, attendance_id, shift_id, staff_profile_id, worked_minutes, pay_rate_pence, amount_pence, status, approved_at, approved_by)
-           VALUES ($1, $2, $3, $4, $5, 240, 1200, 4800, 'approved', now(), gen_random_uuid()) RETURNING id`,
-          [org, ws, att, shift, sp],
-        );
-      }
-    });
-    return out;
-  };
-
   beforeAll(async () => {
     admin = new Client({ connectionString: integrationTestDatabase().adminUrl });
     await admin.connect();
@@ -171,17 +139,18 @@ describeIfDb('BUG-015: attendance and payroll rows block an organisation hard de
     await admin?.end().catch(() => undefined);
   });
 
-  it('the 16 deployed constraints are the validated ON DELETE RESTRICT foreign keys, same names, column and key', async () => {
+  it('the 7 deployed constraints are the validated ON DELETE RESTRICT foreign keys, same names, column and key (C5 dropped the other nine)', async () => {
     expect(ORGANISATION_RESTRICT_TABLES).toHaveLength(16);
+    expect(PRESENT).toHaveLength(7);
     const rows = await state();
-    expect(rows).toHaveLength(16);
+    expect(rows).toHaveLength(7);
     for (const r of rows) {
       expect(r).toEqual({ table: r.table, conname: `${r.table.replace(/^core\./, '')}_organisation_id_fkey`, action: 'r', validated: true, definition: definition('RESTRICT') });
     }
-    expect(rows.map((r) => r.table.replace(/^core\./, '')).sort()).toEqual([...ORGANISATION_RESTRICT_TABLES].sort());
+    expect(rows.map((r) => r.table.replace(/^core\./, '')).sort()).toEqual([...PRESENT].sort());
   });
 
-  it.each(ORGANISATION_RESTRICT_TABLES.map((t) => [t]))(
+  it.each(PRESENT.map((t) => [t]))(
     'core.%s: deleting an organisation with one row there is refused by its RESTRICT key (23503; 23001 on PG 18) with every privilege wall lifted, and the row stays',
     async (table) => {
       await admin.query('BEGIN');
@@ -204,74 +173,44 @@ describeIfDb('BUG-015: attendance and payroll rows block an organisation hard de
     },
   );
 
-  it('regression: under down() (ON DELETE CASCADE) with the walls lifted, the same delete erases a row of every one of the 16 tables', async () => {
+  it('regression: under down() (ON DELETE CASCADE) with the walls lifted, the same delete erases a row of every one of the 7 tables', async () => {
     await admin.query('BEGIN');
     try {
       await new AttendancePayrollOrganisationRestrict1786724520000().down(runner([], true) as never);
       const org = await newOrganisation('cascade');
       await withTriggersOff(async () => {
-        for (const table of ORGANISATION_RESTRICT_TABLES) await admin.query(CHILD_ROW[table], [org]);
+        for (const table of PRESENT) await admin.query(CHILD_ROW[table], [org]);
       });
-      for (const table of ORGANISATION_RESTRICT_TABLES) expect(await count(table, org)).toBe(1);
+      for (const table of PRESENT) expect(await count(table, org)).toBe(1);
       await removePrivilegeWalls();
       await admin.query(`DELETE FROM core.organisation WHERE id = $1`, [org]);
-      for (const table of ORGANISATION_RESTRICT_TABLES) expect(await count(table, org)).toBe(0);
+      for (const table of PRESENT) expect(await count(table, org)).toBe(0);
     } finally {
       await admin.query('ROLLBACK');
     }
     expect((await state()).every((r) => r.action === 'r' && r.validated)).toBe(true);
   });
 
-  it('the indirect path: shift → seat → attendance also cascades, yet the attendance RESTRICT check still refuses the delete and every row survives', async () => {
-    await admin.query('BEGIN');
-    try {
-      const org = await newOrganisation('indirect');
-      const chain = await seedChain(org, false);
-      await removePrivilegeWalls();
-      await admin.query('SAVEPOINT b015');
-      await expect(refusalOf(admin.query(`DELETE FROM core.organisation WHERE id = $1`, [org]))).resolves.toEqual({
-        code: restrictRefused,
-        constraint: 'attendance_organisation_id_fkey',
-      });
-      await admin.query('ROLLBACK TO SAVEPOINT b015');
-      for (const [table, id] of [['shift', chain.shift], ['shift_assignment', chain.sa], ['attendance', chain.att]] as const) {
-        expect((await admin.query(`SELECT count(*)::int AS n FROM core.${table} WHERE id = $1`, [id])).rows[0].n).toBe(1);
-      }
-    } finally {
-      await admin.query('ROLLBACK');
-    }
+  it('C5: the indirect path shift → seat → attendance → payroll record is gone with the core copies; none of its keys remains', async () => {
+    for (const t of INDIRECT_PATH_TABLES) expect(CORE_WORKSPACE_COPY_TABLES).toContain(t);
+    const deployed = (await state()).map((r) => r.conname);
+    expect(deployed).not.toContain('attendance_organisation_id_fkey');
+    expect(deployed).not.toContain('payroll_record_organisation_id_fkey');
   });
 
-  it('the indirect path with an approved payroll record: the delete is refused and the attendance and payroll rows survive', async () => {
-    await admin.query('BEGIN');
-    try {
-      const org = await newOrganisation('indirect-paid');
-      const chain = await seedChain(org, true);
-      await removePrivilegeWalls();
-      await admin.query('SAVEPOINT b015');
-      const refusal = await refusalOf(admin.query(`DELETE FROM core.organisation WHERE id = $1`, [org]));
-      expect(refusal.code).toBe(restrictRefused);
-      expect(['attendance_organisation_id_fkey', 'payroll_record_organisation_id_fkey']).toContain(refusal.constraint);
-      await admin.query('ROLLBACK TO SAVEPOINT b015');
-      expect((await admin.query(`SELECT count(*)::int AS n FROM core.attendance WHERE id = $1`, [chain.att])).rows[0].n).toBe(1);
-      expect((await admin.query(`SELECT count(*)::int AS n FROM core.payroll_record WHERE id = $1`, [chain.pr])).rows[0].n).toBe(1);
-    } finally {
-      await admin.query('ROLLBACK');
-    }
-  });
-
-  it('with the deployed privileges unchanged an organisation with attendance and payroll rows is still refused, and the rows remain', async () => {
+  it('with the deployed privileges unchanged an organisation with a row in each of the 7 tables is still refused, and the rows remain', async () => {
     await admin.query('BEGIN');
     try {
       const org = await newOrganisation('asis');
-      const chain = await seedChain(org, true);
+      await withTriggersOff(async () => {
+        for (const table of PRESENT) await admin.query(CHILD_ROW[table], [org]);
+      });
       await admin.query('SAVEPOINT b015');
       const refusal = await refusalOf(admin.query(`DELETE FROM core.organisation WHERE id = $1`, [org]));
       // Refused by a RESTRICT key or, first, by a cascade into an owner without DELETE / a check without UPDATE (42501).
       expect(['23503', '23001', '42501']).toContain(refusal.code);
       await admin.query('ROLLBACK TO SAVEPOINT b015');
-      expect((await admin.query(`SELECT count(*)::int AS n FROM core.attendance WHERE id = $1`, [chain.att])).rows[0].n).toBe(1);
-      expect((await admin.query(`SELECT count(*)::int AS n FROM core.payroll_record WHERE id = $1`, [chain.pr])).rows[0].n).toBe(1);
+      for (const table of PRESENT) expect([table, await count(table, org)]).toEqual([table, 1]);
     } finally {
       await admin.query('ROLLBACK');
     }
@@ -289,17 +228,17 @@ describeIfDb('BUG-015: attendance and payroll rows block an organisation hard de
     }
   });
 
-  it('RLS unchanged: the runtime login with no tenant context bound reads zero rows of each of the 16 tables while rows exist (rolled back)', async () => {
+  it('RLS unchanged: the runtime login with no tenant context bound reads zero rows of each of the 7 tables while rows exist (rolled back)', async () => {
     await admin.query('BEGIN');
     try {
       const org = await newOrganisation('rls');
       await withTriggersOff(async () => {
-        for (const table of ORGANISATION_RESTRICT_TABLES) await admin.query(CHILD_ROW[table], [org]);
+        for (const table of PRESENT) await admin.query(CHILD_ROW[table], [org]);
       });
       // sql-injection-reviewed: the runtime login name comes from the validated test configuration, quoted as an identifier.
       await admin.query(`SET LOCAL ROLE ${admin.escapeIdentifier(integrationTestDatabase().app.login)}`);
       await admin.query(`SELECT set_config('rab.organisation_id', '', true), set_config('rab.workspace_id', '', true), set_config('rab.user_id', '', true)`);
-      for (const table of ORGANISATION_RESTRICT_TABLES) {
+      for (const table of PRESENT) {
         expect([table, (await admin.query(`SELECT count(*)::int AS n FROM core.${table}`)).rows[0].n]).toEqual([table, 0]);
       }
     } finally {
@@ -311,26 +250,27 @@ describeIfDb('BUG-015: attendance and payroll rows block an organisation hard de
     const sent: string[] = [];
     await new AttendancePayrollOrganisationRestrict1786724520000().up(runner(sent, false) as never);
     expect(alters(sent)).toEqual([]);
-    expect(sent.filter((q) => q === 'BEGIN')).toHaveLength(16);
-    expect(sent.filter((q) => q === 'COMMIT')).toHaveLength(16);
-    expect(sent.filter((q) => q === `SET LOCAL lock_timeout = '10s'`)).toHaveLength(16);
+    // One short transaction per present table; the nine C5 dropped are skipped before any of them.
+    expect(sent.filter((q) => q === 'BEGIN')).toHaveLength(7);
+    expect(sent.filter((q) => q === 'COMMIT')).toHaveLength(7);
+    expect(sent.filter((q) => q === `SET LOCAL lock_timeout = '10s'`)).toHaveLength(7);
     expect((await state()).every((r) => r.action === 'r' && r.validated)).toBe(true);
   });
 
-  it('down() restores ON DELETE CASCADE on all 16 and up() then restores the validated RESTRICT, in the listed order (rolled back)', async () => {
+  it('down() restores ON DELETE CASCADE on all 7 and up() then restores the validated RESTRICT, in the listed order (rolled back)', async () => {
     const sent: string[] = [];
     const migration = new AttendancePayrollOrganisationRestrict1786724520000();
     await admin.query('BEGIN');
     try {
       await migration.down(runner(sent, true) as never);
-      expect((await state()).map((r) => [r.action, r.validated, r.definition])).toEqual(Array(16).fill(['c', true, definition('CASCADE')]));
+      expect((await state()).map((r) => [r.action, r.validated, r.definition])).toEqual(Array(7).fill(['c', true, definition('CASCADE')]));
       await migration.up(runner(sent, true) as never);
-      expect((await state()).map((r) => [r.action, r.validated, r.definition])).toEqual(Array(16).fill(['r', true, definition('RESTRICT')]));
+      expect((await state()).map((r) => [r.action, r.validated, r.definition])).toEqual(Array(7).fill(['r', true, definition('RESTRICT')]));
       // Inside a caller's transaction the migration never opens or ends one of its own.
       expect(sent.filter((q) => q === 'BEGIN' || q === 'COMMIT' || q === 'ROLLBACK')).toEqual([]);
       expect(alters(sent)).toEqual([
-        ...ORGANISATION_RESTRICT_TABLES.flatMap((t) => [swap(t, 'CASCADE'), validate(t)]),
-        ...ORGANISATION_RESTRICT_TABLES.flatMap((t) => [swap(t, 'RESTRICT'), validate(t)]),
+        ...PRESENT.flatMap((t) => [swap(t, 'CASCADE'), validate(t)]),
+        ...PRESENT.flatMap((t) => [swap(t, 'RESTRICT'), validate(t)]),
       ]);
     } finally {
       await admin.query('ROLLBACK');
@@ -342,11 +282,12 @@ describeIfDb('BUG-015: attendance and payroll rows block an organisation hard de
     const sent: string[] = [];
     await admin.query('BEGIN');
     try {
-      await admin.query(swap('payroll_run', 'CASCADE'));
-      await admin.query(swap('payroll_run', 'RESTRICT'));
-      expect((await state()).find((r) => r.table === 'core.payroll_run')).toEqual(expect.objectContaining({ action: 'r', validated: false }));
+      // core.payroll_adjustment, one of the seven C5 keeps (core.payroll_run went with C5).
+      await admin.query(swap('payroll_adjustment', 'CASCADE'));
+      await admin.query(swap('payroll_adjustment', 'RESTRICT'));
+      expect((await state()).find((r) => r.table === 'core.payroll_adjustment')).toEqual(expect.objectContaining({ action: 'r', validated: false }));
       await new AttendancePayrollOrganisationRestrict1786724520000().up(runner(sent, true) as never);
-      expect(alters(sent)).toEqual([validate('payroll_run')]);
+      expect(alters(sent)).toEqual([validate('payroll_adjustment')]);
       expect((await state()).every((r) => r.action === 'r' && r.validated)).toBe(true);
     } finally {
       await admin.query('ROLLBACK');
@@ -361,7 +302,7 @@ describeIfDb('BUG-015: attendance and payroll rows block an organisation hard de
       for (const t of C5_DROPPED) await admin.query(`DROP TABLE IF EXISTS core.${t} CASCADE`);
       await migration.down(runner([], true) as never);
       await migration.up(runner(sent, true) as never);
-      const kept = ORGANISATION_RESTRICT_TABLES.filter((t) => !C5_DROPPED.includes(t));
+      const kept = PRESENT;
       expect(kept).toHaveLength(7);
       expect(alters(sent)).toEqual(kept.flatMap((t) => [swap(t, 'RESTRICT'), validate(t)]));
       const rows = await state();
@@ -370,7 +311,7 @@ describeIfDb('BUG-015: attendance and payroll rows block an organisation hard de
     } finally {
       await admin.query('ROLLBACK');
     }
-    expect(await state()).toHaveLength(16);
+    expect(await state()).toHaveLength(7);
   });
 
   it('refuses to run without authority over the tables (the runtime login is not crewflow), before any DDL', async () => {

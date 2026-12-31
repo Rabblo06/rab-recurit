@@ -3,6 +3,7 @@ import './helpers/ai-env';
 import type { LanguageModelV3CallOptions } from '@ai-sdk/provider';
 
 import { AiProposalExecutorService } from '../../modules/ai/actions/ai-proposal-executor.service';
+import { AiQuotaService } from '../../modules/ai/services/ai-quota.service';
 import { ctxOf, proposalRow, shiftCount, venueAndRole, windowFromNow } from './helpers/ai-proposal-fixtures';
 import { scriptedModel, textParts, toolCallParts } from './helpers/ai-models';
 import { AiKit, aiOrganisation, ask, bearer, bootAiKit, jobFor, newConversation, turnRow } from './helpers/ai-test-kit';
@@ -128,14 +129,21 @@ describeIfDb('AI 5b: approvals in the live turn (integration)', () => {
   it('approve → the shift is created once; a continuation turn sees ONLY the server-written result and answers', async () => {
     const { conversationId, turnId, proposalId } = await pausedTurn();
     const before = await shiftCount(kit, venueId);
+    const reserve = jest.spyOn(kit.moduleRef.get(AiQuotaService), 'reserveBudget');
     const res = await kit.http().post(`/rest/v1/ai/proposals/${proposalId}/approve`).set(bearer(await kit.factory.login(org.ceo))).send({});
     expect(res.status).toBe(200);
     expect(res.body.proposal).toMatchObject({ id: proposalId, status: 'EXECUTED' });
     expect(await shiftCount(kit, venueId)).toBe(before + 1);
     const continuationTurnId = res.body.continuationTurnId as string;
     expect(continuationTurnId).toEqual(expect.any(String));
-    const [cont] = await kit.owner.query(`SELECT status, request_message_id, continues_turn_id, continuation_ref FROM core.ai_message WHERE id = $1`, [continuationTurnId]);
-    expect(cont).toEqual({ status: 'queued', request_message_id: null, continues_turn_id: turnId, continuation_ref: proposalId });
+    const [cont] = await kit.owner.query(
+      `SELECT status, request_message_id, continues_turn_id, continuation_ref, budget_day::text AS budget_day FROM core.ai_message WHERE id = $1`,
+      [continuationTurnId],
+    );
+    // BUG-011: the continuation stores the UTC day its reservation was taken against (the day passed to reserveBudget).
+    expect(reserve).toHaveBeenCalled();
+    expect(cont).toEqual({ status: 'queued', request_message_id: null, continues_turn_id: turnId, continuation_ref: proposalId, budget_day: reserve.mock.calls[reserve.mock.calls.length - 1]![1] });
+    reserve.mockRestore();
 
     const scripted = scriptedModel([textParts('The draft shift is ready for you to review.')]);
     kit.setModel(scripted.model);
