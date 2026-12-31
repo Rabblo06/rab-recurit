@@ -166,6 +166,14 @@ class VenueFixture {
     },
   );
   List<Map<String, dynamic>>? sentOverride;
+
+  /// M3: the server's 90-day Venue Manager window hides every fixture offer
+  /// from an unfiltered `/offers` (a request older than the window); an
+  /// explicit seat-date filter replaces the window. Query of each `/offers`.
+  bool offersOutsideWindow = false;
+  /// A dated `/offers` read (any explicit date filter) answers 403.
+  bool datedOffersForbidden = false;
+  final offerQueries = <Map<String, String>>[];
   List<Map<String, dynamic>> get sent =>
       sentOverride ??
       [
@@ -329,7 +337,20 @@ class VenueFixture {
           ...createdRoles,
         ];
       } else if (path == '/offers') {
-        body = {'data': offers, 'total': 3};
+        final params = r.url.queryParameters;
+        offerQueries.add(params);
+        final dated = const [
+          'shiftDateFrom',
+          'shiftDateTo',
+          'sentAtFrom',
+          'sentAtTo',
+        ].any(params.containsKey);
+        if (dated && datedOffersForbidden) {
+          return http.Response('{"message":"Forbidden"}', 403);
+        }
+        body = offersOutsideWindow && !dated
+            ? {'data': <Map<String, dynamic>>[], 'total': 0}
+            : {'data': offers, 'total': 3};
       } else if (path == '/staff/venue-directory') {
         final params = r.url.queryParameters;
         directoryQueries.add(params);

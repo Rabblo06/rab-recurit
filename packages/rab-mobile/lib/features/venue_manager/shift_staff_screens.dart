@@ -301,6 +301,10 @@ class _VenueSentShiftDetailState extends State<VenueSentShiftDetail> {
   Object? error;
   ShiftRoster? roster;
   Object? rosterError;
+
+  /// This request's own offers ([VenueManagerProvider.offersForSentShift]);
+  /// null until read (or if that read failed), then the provider's list.
+  List<OfferSummary>? requestOffers;
   bool loading = true;
   int _generation = 0;
 
@@ -328,7 +332,26 @@ class _VenueSentShiftDetailState extends State<VenueSentShiftDetail> {
       shift = nextShift;
       error = shiftError;
     });
-    final (nextRoster, failure) = await rosterFuture;
+    // M3: a request older than the server's 90-day list window has no offers
+    // in the provider's list; read them for this request explicitly.
+    List<OfferSummary>? nextOffers;
+    if (nextShift != null) {
+      final (fetched, offersError) = await settle(
+        p.offersForSentShift(nextShift),
+      );
+      if (offersError != null && p.permissionLost(offersError)) return;
+      if (!mounted || stamp != _generation) return;
+      nextOffers = fetched;
+      setState(() => requestOffers = fetched);
+    }
+    var (nextRoster, failure) = await rosterFuture;
+    // Without report.view the roster is built from offers: use this
+    // request's own when they were read.
+    if (nextOffers != null && !p.allows('report.view')) {
+      (nextRoster, failure) = await settle(
+        p.loadRoster(widget.shiftId, shiftOffers: nextOffers),
+      );
+    }
     if (failure != null && p.permissionLost(failure)) return;
     if (!mounted || stamp != _generation) return;
     setState(() {
@@ -406,11 +429,7 @@ class _VenueSentShiftDetailState extends State<VenueSentShiftDetail> {
                     .trim(),
             role: person['roleName'] as String? ?? s.role,
             trailing: Text(
-              '${DateFormat('h:mm a').format(
-                    DateTime.parse(person['startsAt'] as String).toLocal(),
-                  )} - ${DateFormat('h:mm a').format(
-                    DateTime.parse(person['endsAt'] as String).toLocal(),
-                  )}',
+              '${DateFormat('h:mm a').format(DateTime.parse(person['startsAt'] as String).toLocal())} - ${DateFormat('h:mm a').format(DateTime.parse(person['endsAt'] as String).toLocal())}',
               style: const TextStyle(fontSize: 11),
             ),
           ),
@@ -497,7 +516,9 @@ class _VenueSentShiftDetailState extends State<VenueSentShiftDetail> {
   List<(String, String)> _responses(VenueManagerProvider p, ShiftRoster r) {
     final seated = {for (final m in r.members) m.staffProfileId};
     final latest = <String, OfferSummary>{};
-    for (final o in p.offers.where((o) => o.shiftId == widget.shiftId)) {
+    for (final o in (requestOffers ?? p.offers).where(
+      (o) => o.shiftId == widget.shiftId,
+    )) {
       final prev = latest[o.staffProfileId];
       if (prev == null || o.sentAt.isAfter(prev.sentAt)) {
         latest[o.staffProfileId] = o;
