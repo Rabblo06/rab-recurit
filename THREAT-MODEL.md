@@ -18526,3 +18526,26 @@ Reversal:   restore the CREWFLOW_REDIS_PASSWORD_SHA256 environment line and the 
 - **SQL:** none. **Server:** no change.
 - **Tests:** `shell/preloadIntent.spec.tsx` (every sidebar, settings and palette link has a target; query strings ignored; unknown and prototype paths do nothing; no money, attendance, session or network-only prefetch; hover, focus and arrow-key highlight preload; the default first palette row does not; the palette prefetches no data); `rab-e2e-testing/web/preload-hover.spec.ts` (real Chromium: two hovers download the page once, the click downloads nothing more: sidebar, settings, palette).
 
+
+## 2026-12-26 — Web: no one changes another user's email; new backup codes need a fresh authenticator code only (owner H103, 27 Dec 04:15, and rules 26 Dec 21:00 R.2/R.4, "like Twenty"; branch tw-fe/h64-step-up-scope; client only, no SQL)
+
+- **Surface:**
+  - `features/users/UserDetailPanel.tsx`: the Email field on staff, manager and venue-manager detail panels is read-only. The `changeEmail` mutation, the "Confirmation link sent" line and `EmailChangeStepUpDialog` (file and spec) are deleted. Nothing in the web app calls `PATCH /:id/email` or `/:id/pending-email` any more, and the admin panel never had an email change.
+  - `features/settings/security/two-factor/{RegenerateCodesDialog.tsx,useFactorChangeProof.ts,CodeProofField.tsx}`: "Get new recovery codes" asks for a current authenticator code only, with no password field and no recovery-code option.
+  - The server side is tw-be's: #525 removes the other-user email routes and keeps `MfaManagementService.regenerateRecoveryCodes`.
+  - A person's own email change (Settings → Account) is a separate PR on tw-be's own-email contract.
+- **Twenty reference (fresh copy 1cfdd015):**
+  - `twenty-server/src/engine/core-modules/user/user.resolver.ts:799-806`: `updateUserEmail` acts on the signed-in user only and takes their authenticator code. There is no route that changes someone else's email.
+  - Backup codes: `generateTwoFactorAuthenticationBackupCodes`.
+  - Behaviour re-implemented, nothing copied.
+- **Actor → action → consequence considered:**
+  - *Someone at an administrator's unlocked browser changes a staff member's or manager's sign-in email to take the account over:* there is no longer any screen for it. The field has no edit control, and no email request is sent from the panel (tested for an active and an invited account). The routes themselves are removed on the server (#525); the client is presentation only.
+  - *An invited account whose address was typed wrong:* the panel can no longer correct it. As in Twenty, the invitation is cancelled and sent again to the right address. This is the owner's H103 rule; the trade-off is a few more clicks for an admin.
+  - *Someone at an unlocked browser replaces the backup codes:* this needs a fresh current authenticator code (owner R.2, like Twenty). A password, a session grant or a backup code does not count; a replayed or backup code is 403 `STEP_UP_MFA_INVALID`, shown under the field. No password is asked for, so a password-less (SSO) account uses the same code. Every previous code stops working, the change is audited, and the server emails the owner. An older server's re-auth refusal (`STEP_UP_REQUIRED`) shows as the dialog's alert ("sign out and sign back in"), never a hidden state. 429 `MFA_RATE_LIMITED` says when to retry.
+- **Tests:**
+  - `UserDetailPanel.spec.tsx`: for an active and an invited account, the email is shown read-only, with no "Edit Email value" control and no textbox. No email PATCH is sent and no `/auth/mfa` read happens.
+  - `SecurityPage.spec.tsx`:
+    - the dialog takes a code only: no password field and no recovery-code option;
+    - a wrong code shows under the field;
+    - an SSO account needs the same code;
+    - an older server's re-auth refusal shows as the alert.
