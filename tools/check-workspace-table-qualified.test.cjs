@@ -258,8 +258,11 @@ test('review M-1 of #546: workspace-table-qualified is a required part of the "c
   const body = script[1].replace(/^ {10}/gm, '');
   const python = ['python3', 'python'].find((bin) => spawnSync(bin, ['-c', 'import sys; sys.exit(0 if sys.version_info[0] == 3 else 1)']).status === 0);
   assert.ok(python, 'python 3 is on PATH (ubuntu-latest has python3)');
+  // The gate reads SKIPPABLE (CI speed Step 2, #594) and refuses to run without it; take it from the workflow itself.
+  const skippable = /^ {10}SKIPPABLE: (.+)$/m.exec(gate);
+  assert.ok(skippable, 'the gate step sets SKIPPABLE');
   const results = (wtq) => JSON.stringify(Object.fromEntries(needs[1].split(',').map((x) => x.trim()).map((k) => [k, { result: k === 'workspace-table-qualified' ? wtq : 'success' }])));
-  const runGate = (wtq) => spawnSync(python, ['-c', body], { env: { ...process.env, RESULTS: results(wtq) }, encoding: 'utf8' });
+  const runGate = (wtq) => spawnSync(python, ['-c', body], { env: { ...process.env, RESULTS: results(wtq), SKIPPABLE: skippable[1], EVENT: 'push' }, encoding: 'utf8' });
   assert.equal(runGate('success').status, 0, runGate('success').stdout + runGate('success').stderr);
   for (const bad of ['failure', 'skipped', 'cancelled']) {
     const r = runGate(bad);
@@ -268,11 +271,86 @@ test('review M-1 of #546: workspace-table-qualified is a required part of the "c
   }
 });
 
-test('the binders may switch search_path; DDL that pins a function\'s own search_path is not a switch', () => {
-  const binder = 'packages/rab-server/src/engine/core-modules/tenant/tenant-context.service.ts';
+test('the listed pins may switch search_path; DDL that pins a function\'s own search_path is not a switch', () => {
+  const binder = 'packages/rab-server/src/engine/core-modules/upgrade/workspace-command-runner.ts';
   assert.ok(check.SEARCH_PATH_BINDERS.includes(binder));
   assert.deepEqual(rules("m.query(`SELECT set_config('search_path', $1, true)`, [s]);", binder), []);
   assert.deepEqual(rules("const ddl = `CREATE FUNCTION core.f() RETURNS int LANGUAGE sql\n  SET search_path = pg_catalog, pg_temp\n  AS 'SELECT 1'`;"), []);
+});
+
+test('recruit §8 S8-4: no business binder may set search_path any more', () => {
+  for (const rel of [
+    'packages/rab-server/src/engine/core-modules/tenant/tenant-context.service.ts',
+    'packages/rab-server/src/engine/core-modules/tenant/workspace-execution-context.ts',
+    'packages/rab-server/src/engine/core-modules/user-deletion/user-deletion.service.ts',
+    'packages/rab-server/src/command/seed-ai-demo.command.ts',
+    'packages/rab-worker/src/queues/rab-maintenance/account-invite-cleanup.job.ts',
+    'packages/rab-server/src/modules/manager/services/organisation-onboarding.service.ts',
+  ]) {
+    assert.ok(!check.SEARCH_PATH_BINDERS.includes(rel), rel);
+    assert.ok(check.BUSINESS_SCHEMA_BINDERS.includes(rel), rel); // still a businessTables binder
+    assert.deepEqual(rules("m.query(`SELECT set_config('search_path', $1, true)`, [s]);", rel), ['search-path-switch']);
+  }
+});
+
+test('recruit §8 S8-4, owner (a): the two fixed-pin binders may carry exactly the pin and nothing else', () => {
+  const PIN = "set_config('search_path', 'pg_catalog,pg_temp', true)";
+  assert.equal(check.SEARCH_PATH_PIN_ITEM, PIN);
+  assert.deepEqual([...check.FIXED_PIN_BINDERS], [
+    'packages/rab-server/src/engine/core-modules/tenant/tenant-context.service.ts',
+    'packages/rab-worker/src/queues/rab-maintenance/account-invite-cleanup.job.ts',
+  ]);
+  // The ratchet's literal is byte for byte the server constant (#587 H144 (b), §154) that the tenant binder appends.
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const server = fs.readFileSync(path.join(__dirname, '..', check.FIXED_PIN_BINDERS[0]), 'utf8');
+  assert.ok(server.includes('export const SEARCH_PATH_PIN_ITEM = `' + PIN + '`;'), 'tenant-context.service.ts SEARCH_PATH_PIN_ITEM drifted');
+  for (const rel of check.FIXED_PIN_BINDERS) {
+    assert.ok(!check.SEARCH_PATH_BINDERS.includes(rel), rel); // not a general binder: only the pin is waived
+    // Allowed: the pin as a constant, and appended to a bind (both spacing forms of the rab.* items, as §158 writes them).
+    assert.deepEqual(rules('export const SEARCH_PATH_PIN_ITEM = `' + PIN + '`;', rel), []);
+    assert.deepEqual(rules("m.query(`SELECT set_config('rab.organisation_id',$1,true), set_config('rab.workspace_id',$2,true), " + PIN + '`, [o, w]);', rel), []);
+    assert.deepEqual(rules("m.query(`SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true), " + PIN + '`, [o, w]);', rel), []);
+  }
+});
+
+test('recruit §8 S8-4, owner (a), abuse cases: any other search_path value, form or file is refused', () => {
+  const PIN = "set_config('search_path', 'pg_catalog,pg_temp', true)";
+  const refused = [
+    "set_config('search_path', 'pg_catalog,pg_temp,public', true)", // a schema added after the pin
+    "set_config('search_path', 'public,pg_catalog,pg_temp', true)", // a schema before it
+    "set_config('search_path', 'public', true)",
+    "set_config('search_path', '', true)",
+    "set_config('search_path', 'pg_catalog, pg_temp', true)", // the spacing of the other pins, not this one
+    "set_config('search_path', 'pg_catalog,pg_temp', false)", // session-wide instead of transaction-local
+    "set_config('search_path', $3, true)", // a bound value
+    "set_config('search_path', 'pg_catalog,pg_temp' || $3, true)",
+    "set_config('\"search_path\"', 'pg_catalog,pg_temp', true)", // a quoted setting name
+    "pg_catalog.set_config('search_path', 'pg_catalog,pg_temp', true)", // even the qualified spelling is not the item
+    "set_config($3, 'pg_catalog,pg_temp', true)", // a dynamic setting name
+  ];
+  for (const rel of check.FIXED_PIN_BINDERS) {
+    for (const item of refused) {
+      const src = "m.query(`SELECT set_config('rab.workspace_id', $1, true), " + item + '`, [w]);';
+      assert.deepEqual([item, rules(src, rel)], [item, ['search-path-switch']]);
+    }
+    // The pin does not launder a second switch in the same statement or a SET/RESET statement.
+    assert.deepEqual(rules('m.query(`SELECT ' + PIN + ", set_config('search_path', $1, true)`, [s]);", rel), ['search-path-switch']);
+    assert.deepEqual(rules("m.query('SET LOCAL search_path = pg_catalog, pg_temp');", rel), ['search-path-switch']);
+    assert.deepEqual(rules("m.query('RESET search_path');", rel), ['search-path-switch']);
+    // 'search_path' as a bound parameter name is still refused here.
+    assert.deepEqual(rules("m.query(`SELECT set_config($1, $2, true)`, ['search_path', s]);", rel), ['search-path-switch', 'search-path-switch']);
+  }
+  // The exact pin in any file NOT on the list (the other four business binders, a module service) is a switch.
+  for (const rel of [
+    'packages/rab-server/src/engine/core-modules/tenant/workspace-execution-context.ts',
+    'packages/rab-server/src/engine/core-modules/user-deletion/user-deletion.service.ts',
+    'packages/rab-server/src/command/seed-ai-demo.command.ts',
+    'packages/rab-server/src/modules/manager/services/organisation-onboarding.service.ts',
+    FILE,
+  ]) {
+    assert.deepEqual([rel, rules('m.query(`SELECT ' + PIN + '`);', rel)], [rel, ['search-path-switch']]);
+  }
 });
 
 test('flags global entity access on a workspace entity, not on a core entity or a bound manager call', () => {
