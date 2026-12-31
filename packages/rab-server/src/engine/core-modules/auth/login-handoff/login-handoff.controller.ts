@@ -13,6 +13,7 @@ import {
   authCookieModeFromEnv,
   authCookieName,
   authCookieSetOptions,
+  clearAuthCookies,
   clearLegacyAuthCookieIfPresent,
   countCookieOccurrences,
   legacyAuthCookieName,
@@ -21,8 +22,8 @@ import {
 import { CredentialRequestProvenanceGuard } from '../guards/credential-request-provenance.guard';
 import { AuthenticatedRequest, JwtAuthGuard } from '../guards/jwt-auth.guard';
 import { ManagerApplication } from '../guards/manager-application.decorator';
-import { AuthService } from '../services/auth.service';
-import { LoginHandoffService, PresentedWebSessions } from './login-handoff.service';
+import { AuthService, LoginResult } from '../services/auth.service';
+import { LoginHandoffRefusedSignedOutException, LoginHandoffService, PresentedWebSessions } from './login-handoff.service';
 
 export class LoginHandoffExchangeDto {
   @IsString()
@@ -77,10 +78,18 @@ export class LoginHandoffController {
       tokens: presentedWebSessionTokens(req, mode),
       duplicated: sessionCookieNames.some((name) => countCookieOccurrences(req.headers.cookie, name) > 1),
     };
-    // H142 (b): the service refuses (uniform 401) when one of these is a live session of a different user.
-    const result = await this.handoffs.exchange(dto.token, req.workspaceHost, { ip: resolveClientIp(req, this.env.trustedProxyCidrs), userAgent: req.headers['user-agent'] }, presented);
+    // H142 (b2): the service refuses (uniform 401) when one of these is a live session of a different user, and has then
+    // ended every presented session; this side only removes the browser's copy of the auth cookies (the names /auth/logout clears),
+    // so the browser is signed out. The response body and status are the uniform refusal's.
+    let result: LoginResult;
+    try {
+      result = await this.handoffs.exchange(dto.token, req.workspaceHost, { ip: resolveClientIp(req, this.env.trustedProxyCidrs), userAgent: req.headers['user-agent'] }, presented);
+    } catch (error) {
+      if (error instanceof LoginHandoffRefusedSignedOutException) clearAuthCookies(res, mode);
+      throw error;
+    }
     // Session fixation: whatever session cookie THIS host already presented is ended; the browser only keeps the new one.
-    // After (b), only the same user's session (or a dead one) can reach this point.
+    // After (b2), only the same user's session (or a dead one) can reach this point.
     for (const presentedToken of presented.tokens) {
       try {
         await this.authService.revokeSupersededWebSession(presentedToken);
