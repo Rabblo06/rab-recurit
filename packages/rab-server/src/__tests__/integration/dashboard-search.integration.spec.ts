@@ -14,12 +14,9 @@ import { createAdminDataSource } from './helpers/admin-datasource';
 import { TestIdentityFactory } from './helpers/test-identities';
 import { ManagerProfile } from '../../modules/manager/entities/manager-profile.entity';
 import { ManagerWorkspace } from '../../modules/manager-workspace/entities/manager-workspace.entity';
-import { generateFixturePassword } from './helpers/fixture-password';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 import { businessTables } from '../../engine/core-modules/tenant/business-tables';
-
-const FIXTURE_PASSWORD = generateFixturePassword();
 
 /**
  * `GET /dashboard/summary` and `GET /search` must both compute results with
@@ -31,11 +28,8 @@ const FIXTURE_PASSWORD = generateFixturePassword();
 const RUN = integrationTestDatabaseReady();
 const describeIfDb = RUN ? describe : describe.skip;
 
-// LEGACY-ONLY FIXTURE. The 'pre-onboarding' case below plants a staff_profile with workspace_id NULL. Product code cannot
-// create such a row (StaffProfile creation asserts a workspace first), and the staff_profile_workspace_required constraint
-// refuses it for new rows. The plant exists only to prove that a workspace-less legacy row stays hidden from dashboard and
-// search. It is removed by afterAll below, so the suite leaves no residue.
-const legacyPlantedUserIds: string[] = [];
+// §84 C5: the legacy NULL-workspace staff_profile plant (and its case) went with core.staff_profile: a workspace's own
+// staff_profile requires its workspace id, so no workspace-less row can exist.
 
 describeIfDb('dashboard summary + global search (integration)', () => {
   let app: INestApplication;
@@ -45,7 +39,6 @@ describeIfDb('dashboard summary + global search (integration)', () => {
   let passwordHashing: PasswordHashingService;
   let tenantContext: TenantContextService;
 
-  const password = FIXTURE_PASSWORD;
 
   const MANAGER_PERMS = [
     PermissionFlag.STAFF_CREATE,
@@ -112,17 +105,6 @@ describeIfDb('dashboard summary + global search (integration)', () => {
   });
 
   afterAll(async () => {
-    // Remove ONLY the legacy NULL-workspace plants this suite created. RLS is disabled for this one owner transaction
-    // because a NULL-workspace row is invisible to every bound scope (FORCE), and it is restored before commit.
-    if (legacyPlantedUserIds.length > 0) {
-      await adminDataSource.transaction(async (m) => {
-        await m.query(`ALTER TABLE core.staff_profile DISABLE ROW LEVEL SECURITY`);
-        await m.query(`DELETE FROM core.staff_profile WHERE user_id = ANY($1::uuid[]) AND workspace_id IS NULL`, [legacyPlantedUserIds]);
-        await m.query(`ALTER TABLE core.staff_profile ENABLE ROW LEVEL SECURITY`);
-        await m.query(`ALTER TABLE core.staff_profile FORCE ROW LEVEL SECURITY`);
-        await m.query(`DELETE FROM core."user" WHERE id = ANY($1::uuid[])`, [legacyPlantedUserIds]);
-      });
-    }
     await app.close();
     await adminDataSource.destroy();
   });
@@ -391,102 +373,6 @@ describeIfDb('dashboard summary + global search (integration)', () => {
       expect(searchA.status).toBe(200);
       expect(searchA.body.some((r: { name: string }) => r.name === impostorName)).toBe(false);
       expect(searchB.body.some((r: { name: string }) => r.name === impostorName)).toBe(false);
-    });
-
-    it("a NULL-workspace Staff row (a legacy backfill gap — confirmed live that no code path can create one going forward) is invisible to EVERYONE on Dashboard/Search, including the platform admin outside Admin Inspect and its own created_by — Stage 2A Phase 2's full replacement means there is no longer an unconditional 'admin sees it' escape hatch, and no valid Inspect target exists for an ownerless row", async () => {
-      // Index 0 holds platform_admin status — index 1 is the real peer
-      // this test needs.
-      const { organisation, managers } = await seedOrgWithManagers(2);
-      const admin = managers[0]!;
-      const manager = managers[1]!;
-
-      // Simulates a LEGACY row: `workspace_id IS NULL` with a real
-      // `created_by` — the state `WorkspaceBackfill`'s own migration leaves
-      // a row in when it couldn't resolve an owning workspace for it.
-      // Deliberately seeded via `adminDataSource` (rab_owner, bypassing
-      // RLS), not through the app's own RLS-bound path: confirmed live that
-      // a genuinely NULL-vs-NULL `workspace_id = current_workspace()` WITH
-      // CHECK is REJECTED, not satisfied, by Postgres RLS — so this state
-      // can no longer arise from live creation at all (not even for a
-      // not-yet-onboarded Manager, despite `StaffService.create()`'s own
-      // doc comment describing that as supported — a real, confirmed,
-      // separately-flagged finding). What CAN still exist is legacy
-      // pre-migration data the backfill couldn't resolve. Under Stage 2A
-      // Phase 2's full replacement, the RLS-layer "platform admin sees it
-      // regardless" branch that `OperationalWorkspaceRlsTransition` relied
-      // on for this state is retired — a row with no workspace_id can never
-      // satisfy `workspace_id = current_workspace()` (NULL = NULL is never
-      // true) for ANY caller, admin included, and there is no valid Admin
-      // Inspect target for an ownerless orphaned row either. This test
-      // proves the row is genuinely unreachable through ordinary API
-      // scoping now, not "admin-only" — the honest, fail-closed consequence
-      // of retiring the bypass, matching this mission's own "unresolved
-      // historical rows remain historical" principle.
-      const preOnboardingEmail = `preonboard-${randomUUID()}@example.test`;
-      const passwordHash = await passwordHashing.hash(password);
-      const userResult = await adminDataSource.manager.query(
-        `INSERT INTO core."user" (organisation_id, email, password_hash, first_name, last_name, status) VALUES ($1, $2, $3, 'Pre', 'Onboard', 'active') RETURNING id`,
-        [organisation.id, preOnboardingEmail, passwordHash],
-      );
-      const userId = userResult[0].id as string;
-      legacyPlantedUserIds.push(userId);
-
-      // `role`/`user_role` are FORCE'd (unlike `user`/`staff_profile`
-      // above and below, both pre-auth-exempt) — need a real bound tenant
-      // context, org-scoped only (neither table has a workspace dimension).
-      const roleId = await tenantContext.runInTenantContext(
-        { organisationId: organisation.id, workspaceId: null, userId: randomUUID(), role: '' },
-        async (m) => {
-          const existing = await m.query(`SELECT id FROM core.role WHERE organisation_id = $1 AND key = 'staff'`, [organisation.id]);
-          if (existing.length > 0) return existing[0].id as string;
-          const created = await m.query(
-            `INSERT INTO core.role (organisation_id, key, name, is_system) VALUES ($1, 'staff', 'Staff', true) RETURNING id`,
-            [organisation.id],
-          );
-          return created[0].id as string;
-        },
-      );
-      await tenantContext.runInTenantContext(
-        { organisationId: organisation.id, workspaceId: null, userId: randomUUID(), role: '' },
-        (m) => m.query(`INSERT INTO core.user_role (user_id, role_id, organisation_id) VALUES ($1, $2, $3)`, [userId, roleId, organisation.id]),
-      );
-      // A NULL-workspace staff profile cannot be created by product code (staff creation requires a workspace), and under
-      // FORCE RLS the owner cannot insert one either. It stands for LEGACY data, so it is planted inside one transaction
-      // that disables RLS and restores it before commit.
-      await adminDataSource.transaction(async (m) => {
-        // staff_profile_workspace_required (NOT VALID) refuses NULL for every new row, so the legacy plant also drops it
-        // for this one transaction, then restores it NOT VALID before commit.
-        await m.query(`ALTER TABLE core.staff_profile DISABLE ROW LEVEL SECURITY`);
-        await m.query(`ALTER TABLE core.staff_profile DROP CONSTRAINT staff_profile_workspace_required`);
-        await m.query(
-          `INSERT INTO core.staff_profile (organisation_id, user_id, staff_ref, created_by, workspace_id) VALUES ($1, $2, $3, $4, NULL)`,
-          [organisation.id, userId, `STF-PRE-${randomUUID().slice(0, 8)}`, manager.userId],
-        );
-        await m.query(`ALTER TABLE core.staff_profile ADD CONSTRAINT staff_profile_workspace_required CHECK (workspace_id IS NOT NULL) NOT VALID`);
-        await m.query(`ALTER TABLE core.staff_profile ENABLE ROW LEVEL SECURITY`);
-        await m.query(`ALTER TABLE core.staff_profile FORCE ROW LEVEL SECURITY`);
-      });
-
-      const [token, adminToken] = await Promise.all([login(manager.email), login(admin.email)]);
-
-      const dash = await request(app.getHttpServer()).get('/rest/v1/dashboard/summary').set('Authorization', `Bearer ${token}`);
-      expect(dash.body.staffCount).toBe(0);
-
-      const search = await request(app.getHttpServer())
-        .get('/rest/v1/search')
-        .query({ q: 'STF-PRE-' })
-        .set('Authorization', `Bearer ${token}`);
-      expect(search.body.some((r: { name: string }) => r.name.includes('Pre Onboard'))).toBe(false);
-
-      // The platform admin, outside Admin Inspect, ALSO sees nothing — the
-      // row is genuinely orphaned, not "admin-only".
-      const adminDash = await request(app.getHttpServer()).get('/rest/v1/dashboard/summary').set('Authorization', `Bearer ${adminToken}`);
-      expect(adminDash.body.staffCount).toBe(0);
-      const adminSearch = await request(app.getHttpServer())
-        .get('/rest/v1/search')
-        .query({ q: 'STF-PRE-' })
-        .set('Authorization', `Bearer ${adminToken}`);
-      expect(adminSearch.body.some((r: { name: string }) => r.name.includes('Pre Onboard'))).toBe(false);
     });
   });
 });
