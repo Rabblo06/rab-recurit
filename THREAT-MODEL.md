@@ -16638,6 +16638,12 @@ no reuse detection.
 - **SQL:** none (option B1). No migration, statement, policy or grant change.
 - **Tests:** `shift-report-list-equivalence.integration.spec.ts` (real runtime login, tenant context and RLS): `true` only with at least one seat and every seat reviewed, `false` with no seats and with one provisional no-show unreviewed; a cleared review (the correction path's UPDATE) turns it back to `false` in the list and the detail; for every row of both buckets and both scopes the list's `allStaffReviewed` / `reviewsRemaining` equal the single report's; a Venue Manager of venue A never gets venue B's rows (service and HTTP), another organisation gets none; without `report.view` → 403 at the route guard and at the service; the summary key set carries no staff identity; zero rows with no tenant context.
 
+## 2026-12-29 — Phase B M6 (Android): History "Approved" comes from the report row's `allStaffReviewed` (client for #538; branch mb/m6-flutter-all-reviewed; client only, no SQL, no server change)
+
+- **What changes:** the Venue Manager History tab used to read the full report of every changed shift in the visible period (four at a time) to decide "Approved" (every seat's attendance reviewed). It now uses `allStaffReviewed` from the `GET /attendance/report/shifts` row (#538). A row without the field (a server without #538) falls back to the old report read, unchanged.
+- **Threats:** *wrong "Approved" shown (integrity of a display):* the server computes the flag from the same seats as the report detail. Per §98 B it can only be `false` where the old phone computation might have said `true`, never the other way round. It is display only, and every review action stays server-decided. *Data exposure:* less than before. The list carries counts only, no staff identity, and the phone no longer downloads every report's staff rows to colour the list. *Tenancy:* unchanged. The same `report.view`-guarded, venue-scoped list is read.
+- **Tests:** `venue_history_test.dart`: with the flag on each row, the Need review / Approved counts and lists are right, also after a review, and no report detail is read. A row without the flag parses as null. The existing tests (no flag: the fallback reads) are unchanged.
+
 ## 2026-12-26 — Web: turning off your own two-factor signs you out on all devices; never while the organisation requires it (owner rules 26 Dec 21:00, R.1; branch tw-fe/h67-turn-off-web; client only, no SQL)
 
 - **Surface:** `packages/rab-front/src/features/auth/mfa/mfaApi.ts` (`disableTwoFactor` returns the server's
