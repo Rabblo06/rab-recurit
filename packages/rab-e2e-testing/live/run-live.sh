@@ -35,6 +35,9 @@
 # in the browser), and each stack's throttle counters live in its own Redis logical database. A local re-run against a
 # Redis that a run used less than a minute ago should set E2E_LIVE_FIRST_COOLDOWN_SECONDS=65.
 #
+# E2E_LIVE_RAN_FILE (optional): appends `project<TAB>spec<TAB>pass|fail` per spec run (CI: e2e-web-live.yaml, so the
+# web-live-shards job can prove the shards together ran the whole unsharded set once; live/live-shard.mjs).
+#
 # Exits non-zero when any spec fails or any piece of the stack does not start. Prints no secret.
 set -uo pipefail
 # The whole script is one function, parsed before it runs: editing this file during a run cannot change that run.
@@ -232,7 +235,9 @@ for stack in console qa single; do
   for spec in "${specs[@]}"; do
     for project in "${projects[@]}"; do
       ran=$((ran + 1))
-      run_spec "$spec" "$wait_s" "$project" || failed+=("$spec${project:+ ($project)}")
+      if run_spec "$spec" "$wait_s" "$project"; then result=pass; else result=fail; failed+=("$spec${project:+ ($project)}"); fi
+      # CI speed Step 2.3 (live/live-shard.mjs check): one line per spec run, the project being the stack for console/qa.
+      if [ -n "${E2E_LIVE_RAN_FILE:-}" ]; then printf '%s\t%s\t%s\n' "${project:-$stack}" "$spec" "$result" >> "$E2E_LIVE_RAN_FILE"; fi
       wait_s="$COOLDOWN"
     done
   done

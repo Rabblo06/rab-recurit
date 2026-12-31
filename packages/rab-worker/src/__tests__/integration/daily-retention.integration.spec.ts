@@ -166,6 +166,18 @@ describe('daily retention job (idle-quiet E)', () => {
     const sleep = jest.fn(async (_ms: number) => undefined);
     const first = await run(config({ batchPauseMs: 25 }, { batchSize: 2, maxBatchesPerScope: 2 }), sleep);
     const outbox = first.steps.find((s) => s.step === 'outbox')!;
+    if (outbox.capped !== true) {
+      // Diagnostic only (run 52223485341 saw capped=false once; cause unknown): read-only, superuser, nothing asserted.
+      // Rows gone → the sweep (or something else) deleted more than the bound; rows still SENT and past the window → the
+      // sweep could not see or lock them. Only the test's own rows are read (owner H167: no other session's SQL in CI logs).
+      const own = await adminDataSource.query(
+        `SELECT id, status, organisation_id = $2 AS own_org, round(extract(epoch FROM now() - sent_at) / 86400) AS sent_days_ago
+           FROM core.email_outbox WHERE id = ANY ($1::uuid[]) ORDER BY id`,
+        [ids, org.id],
+      );
+      // eslint-disable-next-line no-console
+      console.error('daily-retention batches diagnostic', JSON.stringify({ step: outbox, fixtureRowsLeft: own.length, own }, null, 1));
+    }
     expect(outbox.capped).toBe(true);
     const left = async () => (await Promise.all(ids.map((id) => exists('email_outbox', id)))).filter(Boolean).length;
     expect(await left()).toBe(1); // 2 batches × 2 rows in this organisation's scope
