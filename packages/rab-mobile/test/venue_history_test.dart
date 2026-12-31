@@ -76,10 +76,17 @@ class HistoryFixture extends VenueManagerProvider {
       throw StateError('failed page');
     }
     if (bucket == 'current') {
+      // A #538 server sends the flag on every row of BOTH buckets (one
+      // toSummary for the whole list), so the current bucket's copy of
+      // 'overlap' carries it too; it replaces the history copy in the union.
       return (
         rows: [
-          summary('overlap', day),
-          summary('future', DateTime(day.year, day.month + 1, 5)),
+          summary('overlap', day, allReviewed: _flag(false)),
+          summary(
+            'future',
+            DateTime(day.year, day.month + 1, 5),
+            allReviewed: _flag(false),
+          ),
         ],
         total: 2,
       );
