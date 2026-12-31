@@ -258,8 +258,11 @@ test('review M-1 of #546: workspace-table-qualified is a required part of the "c
   const body = script[1].replace(/^ {10}/gm, '');
   const python = ['python3', 'python'].find((bin) => spawnSync(bin, ['-c', 'import sys; sys.exit(0 if sys.version_info[0] == 3 else 1)']).status === 0);
   assert.ok(python, 'python 3 is on PATH (ubuntu-latest has python3)');
+  // The gate reads SKIPPABLE (CI speed Step 2, #594) and refuses to run without it; take it from the workflow itself.
+  const skippable = /^ {10}SKIPPABLE: (.+)$/m.exec(gate);
+  assert.ok(skippable, 'the gate step sets SKIPPABLE');
   const results = (wtq) => JSON.stringify(Object.fromEntries(needs[1].split(',').map((x) => x.trim()).map((k) => [k, { result: k === 'workspace-table-qualified' ? wtq : 'success' }])));
-  const runGate = (wtq) => spawnSync(python, ['-c', body], { env: { ...process.env, RESULTS: results(wtq) }, encoding: 'utf8' });
+  const runGate = (wtq) => spawnSync(python, ['-c', body], { env: { ...process.env, RESULTS: results(wtq), SKIPPABLE: skippable[1], EVENT: 'push' }, encoding: 'utf8' });
   assert.equal(runGate('success').status, 0, runGate('success').stdout + runGate('success').stderr);
   for (const bad of ['failure', 'skipped', 'cancelled']) {
     const r = runGate(bad);

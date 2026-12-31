@@ -120,6 +120,21 @@ describe('H144 (a): the runtime search_path boot check is wired on every pinned 
     );
   });
 
+  it('H144 option (ii): the Worker passes the boot check to the daily checks once, gated on the runtime pin', () => {
+    const wiring = once(WORKER_MAIN, 'orphanSearchPathPin: {');
+    const gate = once(
+      WORKER_MAIN,
+      "bootStep('workspace daily checks', () => startWorkspaceDailyCheckLoops({",
+    );
+    expect(gate).toBeLessThan(wiring);
+    expect(WORKER_MAIN.slice(gate, wiring)).toContain(
+      '...(runtimeSearchPathPinned()',
+    );
+    expect(WORKER_MAIN.slice(wiring, wiring + 300)).toContain(
+      'assertRuntimeSearchPathPinned(label, query, true)',
+    );
+  });
+
   it('no other production file calls the boot check (a new call site is reviewed here first)', () => {
     const callers: string[] = [];
     for (const [pkg, root] of [

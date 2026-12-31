@@ -19,6 +19,7 @@ import {
   FLUSHABLE_CACHE_NAMESPACES,
   isFlushableKey,
   isProtectedRedisKey,
+  isSessionGenerationKey,
 } from './entity-cache-flush';
 
 describe('cache:flush namespace allow-list (pure)', () => {
@@ -77,6 +78,19 @@ describe('cache:flush namespace allow-list (pure)', () => {
     }
     expect(redis.scan).not.toHaveBeenCalled();
     expect(redis.unlink).not.toHaveBeenCalled();
+  });
+
+  it('review-552-H153 L-3: every usersession delete keeps the F-1 generation counters (no ABA on the fill fence)', async () => {
+    const keys = ['tok:a', 'v1:tok:b', 'v1:idx:user:c', 'v2:tok:d', 'v2:bsid:e', 'v2:sgen:f', 'v2:ugen:g', 'v2:ogen:h'].map((k) => `crewflow:test:usersession:${k}`);
+    const redis = { scan: jest.fn(async () => ['0', keys] as [string, string[]]), unlink: jest.fn(async (...k: string[]) => k.length) };
+    const result = await deleteCacheNamespace(redis as never, 'usersession', 'test');
+    expect(redis.unlink).toHaveBeenCalledWith(...keys.slice(0, 5));
+    expect(result).toEqual({ scannedKeys: 8, deletedKeys: 5, skippedKeys: 3 });
+    expect(keys.filter(isSessionGenerationKey)).toHaveLength(3);
+    // Only the usersession namespace has counters; a key shaped like one elsewhere is an ordinary cache key.
+    const other = { scan: jest.fn(async () => ['0', ['crewflow:test:authctx:v2:sgen:x']] as [string, string[]]), unlink: jest.fn(async () => 1) };
+    await deleteCacheNamespace(other as never, 'authctx', 'test');
+    expect(other.unlink).toHaveBeenCalledWith('crewflow:test:authctx:v2:sgen:x');
   });
 
   it('runCacheFlush refuses a crafted namespace or an overlapping BULLMQ_PREFIX before connecting to Redis', async () => {
@@ -345,5 +359,22 @@ describeIfRedis('cache:flush namespace delete (real Redis)', () => {
     for (const k of [...bullKeys, p('bull:crewflow-scan-offers:1'), p('bull:crewflow-scan-offers:repeat'), p('usersession:abc', otherEnv)]) {
       expect(await redis.exists(k)).toBe(1);
     }
+  });
+
+  it('review-552-H153 L-3: cache:flush usersession keeps the generation counters with their values and TTLs', async () => {
+    const counters = { [p('usersession:v2:sgen:aa')]: '3', [p('usersession:v2:ugen:bb')]: '7', [p('usersession:v2:ogen:cc')]: '1' };
+    const entries = [p('usersession:v1:tok:dd'), p('usersession:v2:tok:ee'), p('usersession:v2:bsid:ff')];
+    for (const [k, v] of Object.entries(counters)) await redis.set(k, v, 'EX', 600);
+    for (const k of entries) await redis.set(k, 'entry', 'EX', 600);
+    const lines: string[] = [];
+
+    await runCacheFlush('usersession', { NODE_ENV: env, REDIS_URL: REDIS_URL as string }, (l) => lines.push(l));
+
+    expect(await redis.exists(...entries)).toBe(0);
+    for (const [k, v] of Object.entries(counters)) {
+      expect(await redis.get(k)).toBe(v);
+      expect(await redis.ttl(k)).toBeGreaterThan(0);
+    }
+    expect(lines[0]).toMatch(/3 key\(s\) deleted from 6 scanned \(3 left alone\)/);
   });
 });
