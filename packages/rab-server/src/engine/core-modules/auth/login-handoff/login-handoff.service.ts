@@ -207,7 +207,7 @@ export class LoginHandoffService {
           try {
             await this.authService.revokeSupersededWebSession(end);
           } catch (error) {
-            this.logger.warn(`login_handoff_refusal_revoke_failed reason=${(error as Error).name}`);
+            this.logger.warn(`login_handoff_refusal_revoke_failed reason=${String((error as { name?: unknown } | null)?.name)}`);
           }
         }
         throw new LoginHandoffRefusedSignedOutException();

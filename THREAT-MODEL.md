@@ -2376,7 +2376,9 @@ old session, and how a cross-host sign-in is accepted.
     never continues as anyone. Before (b), the exchange succeeded, ended the victim's session there and the victim
     continued as the colleague; under (b) the presented session was kept, which also kept a planted session of another
     user. The victim is still exposed if they are NOT signed in on that host when they open the link (then it is the
-    plain login-CSRF case above, on their own organisation's host).
+    plain login-CSRF case above, on their own organisation's host), and (b2) lets the insider create that state: a
+    second fresh link opened after the forced sign-out (a popup, or a second click) is that plain case, so the victim
+    is signed in as the insider, with the identity notice (accepted, LD-3 / H122; review of (b2) L-1).
 - **History:** lane D (M10-3) answered this with a "Continue as j***@…?" confirmation fed by the pre-auth peek
   (`POST /rest/v1/auth/login-handoff/peek`, STABLE DEFINER `core.login_handoff_peek`). BUG-002 (login-parity L2, like
   Twenty) removes that screen and the peek route: the landing page swaps the token silently on arrival; on failure a
@@ -2442,7 +2444,13 @@ old session, and how a cross-host sign-in is accepted.
               user's other sessions are untouched). One-bit insider signal (review I-2, unchanged): the colleague can
               tell whether the user was signed in there (refused: the colleague's own source session is not ended and
               no session appears); the user now also notices, by being signed out. Nothing in the user's account is
-              read and nothing can be done as the user. If ending one presented session fails (a DB error), the refusal
+              read and nothing can be done as the user. Chain (review L-1): a second fresh link of the member's opened
+              right after the forced sign-out (a popup or a second click) finds no presented session and succeeds, so
+              the user is signed in as the member: the accepted login-CSRF case above (identity notice; nothing done
+              as the user). Options after 2 January, no SQL: Cross-Origin-Opener-Policy on workspace hosts, or a
+              short-lived host-only marker accepting only the signed-out user's hand-over for a few minutes. The
+              forced sign-out is revoked with reason 'superseded', so it cannot be told from an accepted hand-over's
+              supersede in user_session (part of the I-3 audit follow-up). If ending one presented session fails (a DB error), the refusal
               and the cookie clear still happen and nothing is issued; that server-side session may stay live, with the
               browser's copy of its cookie removed (logged as login_handoff_refusal_revoke_failed).
   Mitigation: audience binding (a link of another organisation or another workspace host is refused first, at consume,

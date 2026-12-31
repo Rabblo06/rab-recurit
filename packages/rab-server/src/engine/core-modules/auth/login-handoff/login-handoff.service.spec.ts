@@ -174,6 +174,20 @@ describe('LoginHandoffService.exchange — H142 (b2), #571 review L-1 / L-2', ()
       expect(res.clearCookie).toHaveBeenCalledTimes(4);
     });
 
+    it('a revoke that rejects with a non-Error value still ends the rest, refuses uniformly and clears the cookies', async () => {
+      const h = harness({ hostPrefix: true });
+      const own = sessionToken();
+      const other = sessionToken();
+      h.live(own, USER_B);
+      h.live(other, USER_B);
+      h.revokeSupersededWebSession.mockRejectedValueOnce(undefined);
+      const { res, done } = h.exchangeWithCookies(`__Host-crewflow_session=${own}; crewflow_session=${other}`);
+      await refusedUniformly(done);
+      expect(h.revokeSupersededWebSession).toHaveBeenCalledTimes(2);
+      expect(h.issueHandedOffSession).not.toHaveBeenCalled();
+      expect(res.clearCookie).toHaveBeenCalledTimes(4);
+    });
+
     it('the service ends the presented sessions on its own (layer 2: not only through the controller)', async () => {
       const h = harness();
       const other = sessionToken();

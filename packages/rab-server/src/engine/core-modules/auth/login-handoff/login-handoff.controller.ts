@@ -79,7 +79,7 @@ export class LoginHandoffController {
       duplicated: sessionCookieNames.some((name) => countCookieOccurrences(req.headers.cookie, name) > 1),
     };
     // H142 (b2): the service refuses (uniform 401) when one of these is a live session of a different user, and has then
-    // ended every presented session; this side only removes the browser's copy of the auth cookies (as /auth/logout does),
+    // ended every presented session; this side only removes the browser's copy of the auth cookies (the names /auth/logout clears),
     // so the browser is signed out. The response body and status are the uniform refusal's.
     let result: LoginResult;
     try {
