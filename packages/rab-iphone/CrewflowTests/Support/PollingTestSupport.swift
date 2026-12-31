@@ -286,6 +286,11 @@ final class FakeEventStream: @unchecked Sendable {
     func finish() {
         continuation.finish()
     }
+
+    /// The transport fails after the stream opened (a connection reset, R2 item 6).
+    func reset() {
+        continuation.finish(throwing: URLError(.networkConnectionLost))
+    }
 }
 
 enum RealtimeFixtures {

@@ -287,6 +287,66 @@ final class RealtimeClientTests: XCTestCase {
         XCTAssertEqual(client.lastDelay, 0.75)
     }
 
+    // MARK: R2 item 6: a reset of an open stream gets the 0–10 s first retry
+
+    func testAResetOfAnOpenStreamIsFullJitterOverTenSeconds() async {
+        for (random, expected) in [(0.0, 0.0), (0.3, 3.0), (0.999, 9.99)] {
+            let stream = FakeEventStream()
+            let transport = FakeRealtimeTransport([.stream(stream)])
+            let client = makeRealtime(transport, random: random)
+            await start(client)
+            await waitUntil { client.status == .connected }
+            stream.reset() // the transport fails mid-stream
+            await waitUntil { client.status == .waiting }
+            XCTAssertEqual(client.lastDelay ?? -1, expected, accuracy: 1e-9, "a fleet event: 0–10 s, not 0.5–1 s")
+            XCTAssertLessThan(client.lastDelay ?? 99, 10, "the window is [0, 10 s)")
+            client.stop()
+        }
+    }
+
+    func testAResetAfterASustainedConnectionIsSpreadToo() async {
+        let stream = FakeEventStream()
+        let transport = FakeRealtimeTransport([.status(502), .stream(stream)])
+        let client = makeRealtime(transport, random: 0.5)
+        await start(client)
+        await waitUntil { client.status == .waiting && transport.opens == 1 && self.clock.pending == 1 }
+        clock.advance(client.lastDelay ?? 0) // 502: 0.5 × 10 s
+        await waitUntil { client.status == .connected && transport.opens == 2 }
+        XCTAssertEqual(client.attempt, 1)
+        await advanceKeepingAlive(stream, 65) // held ≥ 60 s: the backoff starts over
+        stream.reset()
+        await waitUntil { client.status == .waiting && transport.opens == 2 }
+        XCTAssertEqual(client.attempt, 1)
+        XCTAssertEqual(client.lastDelay ?? -1, 5, accuracy: 1e-9, "0.5 × 10 s, not the 1–2 s second step")
+    }
+
+    func testOnlyTheFirstRetryAfterAResetIsSpread() async {
+        let stream = FakeEventStream()
+        let transport = FakeRealtimeTransport([.stream(stream), .failure(.offline)])
+        let client = makeRealtime(transport, random: 0.5)
+        await start(client)
+        await waitUntil { client.status == .connected }
+        stream.reset()
+        await waitUntil { client.status == .waiting && self.clock.pending == 1 }
+        XCTAssertEqual(client.lastDelay ?? -1, 5, accuracy: 1e-9)
+        clock.advance(5)
+        await waitUntil { client.status == .waiting && transport.opens == 2 && self.clock.pending == 1 }
+        XCTAssertEqual(client.lastDelay ?? -1, 2 * 0.75, accuracy: 1e-9, "the reconnect failed: the backoff continues")
+    }
+
+    func testTheWatchdogDropIsNotAReset() async {
+        let stream = FakeEventStream()
+        let transport = FakeRealtimeTransport([.stream(stream)])
+        let client = makeRealtime(transport, random: 0.999)
+        await start(client)
+        await waitUntil { client.status == .connected && self.clock.pending == 1 }
+        clock.advance(50) // 2 × keepalive of silence
+        await waitUntil { client.status == .waiting && self.clock.pending == 1 }
+        XCTAssertTrue(stream.isTerminated, "the silent stream was dropped")
+        XCTAssertGreaterThanOrEqual(client.lastDelay ?? -1, 0.5)
+        XCTAssertLessThanOrEqual(client.lastDelay ?? 99, 1, "this client's own link: 0.5–1 s, even at random → 1")
+    }
+
     func testA503HonoursRetryAfterPlusUpToTwentyPercent() async {
         let stream = FakeEventStream()
         let transport = FakeRealtimeTransport([.status(503, retryAfter: "5"), .stream(stream)])
