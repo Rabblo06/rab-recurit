@@ -3,13 +3,14 @@ import { createHash, randomBytes } from 'node:crypto';
 
 import { WEB_SESSION_TOKEN_PREFIX } from '../constants/web-session-cookie.constants';
 import { LoginHandoffController } from './login-handoff.controller';
-import { LoginHandoffService } from './login-handoff.service';
+import { LoginHandoffRefusedSignedOutException, LoginHandoffService } from './login-handoff.service';
 
 /**
- * H142 (b) on the hand-over exchange, without a database (#571 review L-1, L-2): the duplicate session cookie refusal
- * (CF-14) comes before consume; a lookup that fails is fail closed (nothing issued, the source session is not ended); a
- * session that is not live never blocks; and in `__Host-` mode the legacy-named cookie is checked as well. The real
- * functions are covered by login-handoff-wave4 and bug-002-login-handoff-silent (integration).
+ * H142 (b2) on the hand-over exchange, without a database (#571 review L-1, L-2): the duplicate session cookie refusal
+ * (CF-14) comes before consume; a lookup that fails is fail closed (nothing issued, nothing ended); a session that is not
+ * live never blocks; in `__Host-` mode the legacy-named cookie is checked as well; and the different-user refusal ends
+ * every presented session and clears the auth cookies (owner H142 (b2), 2026-12-31). The real functions are covered by
+ * login-handoff-wave4 and bug-002-login-handoff-silent (integration).
  */
 const sessionToken = () => `${WEB_SESSION_TOKEN_PREFIX}${randomBytes(32).toString('base64url')}`;
 const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
@@ -49,7 +50,7 @@ function harness(opts: { hostPrefix?: boolean } = {}) {
     { query } as never,
     { runInTenantContext: async (_ctx: unknown, fn: (manager: unknown) => unknown) => fn({}) } as never,
     { isRoutingEnabled: () => true } as never,
-    { issueHandedOffSession } as never,
+    { issueHandedOffSession, revokeSupersededWebSession } as never,
     { revokeFamily } as never,
     {} as never,
     { assertActiveReadOnly } as never,
@@ -78,10 +79,14 @@ const refusedUniformly = async (done: Promise<unknown>) => {
     (e: unknown) => e,
   );
   expect(error).toBeInstanceOf(UnauthorizedException);
+  expect((error as UnauthorizedException).getStatus()).toBe(401);
   expect((error as UnauthorizedException).getResponse()).toEqual(INVALID);
+  return error;
 };
+/** The names `clearCookie` was called with (what POST /auth/logout clears: both auth cookies, both names in `__Host-` mode). */
+const clearedNames = (res: { clearCookie: jest.Mock }) => res.clearCookie.mock.calls.map(([name]) => name as string).sort();
 
-describe('LoginHandoffService.exchange — H142 (b), #571 review L-1 / L-2', () => {
+describe('LoginHandoffService.exchange — H142 (b2), #571 review L-1 / L-2', () => {
   describe('L-1: a duplicated session cookie name (CF-14 cookie tossing) is refused BEFORE consume (the token is not burned)', () => {
     it('legacy mode: crewflow_session twice → uniform 401, no lookup, no consume, nothing issued, no cookie set', async () => {
       const h = harness();
@@ -93,6 +98,7 @@ describe('LoginHandoffService.exchange — H142 (b), #571 review L-1 / L-2', () 
       expect(h.issueHandedOffSession).not.toHaveBeenCalled();
       expect(h.revokeSupersededWebSession).not.toHaveBeenCalled();
       expect(res.cookie).not.toHaveBeenCalled();
+      expect(res.clearCookie).not.toHaveBeenCalled();
     });
 
     it('__Host- mode: the __Host- name twice, or the legacy name twice, is refused the same way', async () => {
@@ -102,7 +108,9 @@ describe('LoginHandoffService.exchange — H142 (b), #571 review L-1 / L-2', () 
         await refusedUniformly(done);
         expect(h.consumeCalls()).toBe(0);
         expect(h.issueHandedOffSession).not.toHaveBeenCalled();
+        expect(h.revokeSupersededWebSession).not.toHaveBeenCalled();
         expect(res.cookie).not.toHaveBeenCalled();
+        expect(res.clearCookie).not.toHaveBeenCalled();
       }
     });
 
@@ -120,8 +128,22 @@ describe('LoginHandoffService.exchange — H142 (b), #571 review L-1 / L-2', () 
     });
   });
 
-  describe('L-2: __Host- mode checks the legacy-named cookie too', () => {
-    it('ABUSE: only the LEGACY cookie belongs to a live other user → uniform 401 after consume, nothing issued, nothing revoked', async () => {
+  describe('H142 (b2): a live session of another user refuses, ends every presented session and clears the cookies', () => {
+    it('ABUSE, legacy mode: another user\'s live session → uniform 401 after consume, nothing issued, that session ended, both auth cookies cleared', async () => {
+      const h = harness();
+      const other = sessionToken();
+      h.live(other, USER_B);
+      const { res, done } = h.exchangeWithCookies(`crewflow_session=${other}`);
+      await refusedUniformly(done);
+      expect(h.consumeCalls()).toBe(1); // burned
+      expect(h.issueHandedOffSession).not.toHaveBeenCalled();
+      expect(h.revokeFamily).not.toHaveBeenCalled(); // the token owner's source session is not ended (unchanged from b)
+      expect(h.revokeSupersededWebSession.mock.calls.map(([t]) => t)).toEqual([other]);
+      expect(res.cookie).not.toHaveBeenCalled(); // no cookie for the hand-over's user
+      expect(clearedNames(res)).toEqual(['crewflow_session', 'rab_rt']);
+    });
+
+    it('ABUSE, __Host- mode: only the LEGACY cookie belongs to a live other user → refused; BOTH presented sessions are ended; all four cookie names cleared', async () => {
       const h = harness({ hostPrefix: true });
       const own = sessionToken();
       const other = sessionToken();
@@ -131,9 +153,45 @@ describe('LoginHandoffService.exchange — H142 (b), #571 review L-1 / L-2', () 
       await refusedUniformly(done);
       expect(h.consumeCalls()).toBe(1); // burned
       expect(h.issueHandedOffSession).not.toHaveBeenCalled();
-      expect(h.revokeFamily).not.toHaveBeenCalled(); // the token owner's source session is not ended either
-      expect(h.revokeSupersededWebSession).not.toHaveBeenCalled(); // the kept session (H142 b)
+      expect(h.revokeFamily).not.toHaveBeenCalled();
+      expect(h.revokeSupersededWebSession.mock.calls.map(([t]) => t).sort()).toEqual([own, other].sort());
       expect(res.cookie).not.toHaveBeenCalled();
+      expect(clearedNames(res)).toEqual(['__Host-crewflow_session', '__Host-rab_rt', 'crewflow_session', 'rab_rt'].sort());
+    });
+
+    it('a failing revoke does not turn the refusal into a success: the other presented session is still ended, the cookies are still cleared, nothing is issued', async () => {
+      const h = harness({ hostPrefix: true });
+      const own = sessionToken();
+      const other = sessionToken();
+      h.live(own, USER_B);
+      h.live(other, USER_B);
+      h.revokeSupersededWebSession.mockRejectedValueOnce(new Error('connection terminated'));
+      const { res, done } = h.exchangeWithCookies(`__Host-crewflow_session=${own}; crewflow_session=${other}`);
+      await refusedUniformly(done);
+      expect(h.revokeSupersededWebSession).toHaveBeenCalledTimes(2);
+      expect(h.issueHandedOffSession).not.toHaveBeenCalled();
+      expect(res.cookie).not.toHaveBeenCalled();
+      expect(res.clearCookie).toHaveBeenCalledTimes(4);
+    });
+
+    it('the service ends the presented sessions on its own (layer 2: not only through the controller)', async () => {
+      const h = harness();
+      const other = sessionToken();
+      h.live(other, USER_B);
+      await refusedUniformly(h.service.exchange(HANDOFF_TOKEN, HOST, { ip: '127.0.0.1', userAgent: undefined }, { tokens: [other], duplicated: false }));
+      expect(h.revokeSupersededWebSession.mock.calls.map(([t]) => t)).toEqual([other]);
+      expect(h.issueHandedOffSession).not.toHaveBeenCalled();
+    });
+
+    it('every other refusal is a plain uniform 401: the cookies are NOT cleared (only this refusal signs the browser out)', async () => {
+      const h = harness();
+      h.query.mockImplementation(async () => []); // consume finds nothing (unknown, used, expired, wrong host)
+      const own = sessionToken();
+      const { res, done } = h.exchangeWithCookies(`crewflow_session=${own}`);
+      const error = await refusedUniformly(done);
+      expect(error).not.toBeInstanceOf(LoginHandoffRefusedSignedOutException);
+      expect(h.revokeSupersededWebSession).not.toHaveBeenCalled();
+      expect(res.clearCookie).not.toHaveBeenCalled();
     });
   });
 
@@ -151,6 +209,7 @@ describe('LoginHandoffService.exchange — H142 (b), #571 review L-1 / L-2', () 
       expect(h.revokeFamily).not.toHaveBeenCalled();
       expect(h.revokeSupersededWebSession).not.toHaveBeenCalled();
       expect(res.cookie).not.toHaveBeenCalled();
+      expect(res.clearCookie).not.toHaveBeenCalled();
     });
 
     it('the liveness check fails with anything but a 401 → the exchange fails; nothing issued', async () => {

@@ -29,6 +29,17 @@ export interface PresentedWebSessions {
 
 const NONE_PRESENTED: PresentedWebSessions = { tokens: [], duplicated: false };
 
+/**
+ * H142 (b2): the refusal after which every session the browser presented on this host has been ended. The HTTP answer is
+ * byte-for-byte the uniform refusal (same status, same body); the type only tells the controller to also clear the auth
+ * cookies, so the browser lands on the sign-in page signed out.
+ */
+export class LoginHandoffRefusedSignedOutException extends UnauthorizedException {
+  constructor() {
+    super(HANDOFF_INVALID);
+  }
+}
+
 interface ConsumedHandoff {
   organisation_id: string;
   user_id: string;
@@ -164,12 +175,14 @@ export class LoginHandoffService {
    * `presented`: the web-session cookies this browser presented on this (host-only) workspace host. A duplicated session
    * cookie name is refused first, with the uniform 401 and BEFORE consume (the token is not burned), the same way the
    * guard refuses it (CF-14, jwt-auth.guard.ts): otherwise a tossed copy could blind the H142 check below.
-   * H142, owner decision (b) 2026-12-28 09:00 UTC: "Refuse the link and keep the existing session signed in." When one of
-   * them is a LIVE session of a DIFFERENT user, the hand-over is refused with the uniform 401 (the token is already burned),
-   * nothing is issued, and the presented sessions are left exactly as they are. That closes the same-organisation LD-3
-   * residual (a colleague's link can no longer swap the victim into the colleague's account). SECURITY TRADE-OFF (LD-3 in
-   * THREAT-MODEL): the server cannot tell a colleague's link from a planted session, so a session of another user already
-   * planted on this host is kept too, and the person stays signed in as that account (the identity notice names it).
+   * H142, owner decision (b2) 2026-12-31 04:45 UTC: "refuse, issue nothing, and end the sessions the browser presented".
+   * When one of them is a LIVE session of a DIFFERENT user, the hand-over is refused with the uniform 401 (the token is
+   * already burned), nothing is issued, and EVERY presented session is ended (the same supersede path the accepted
+   * hand-over uses); the controller then clears the auth cookies, so the browser lands on sign-in, signed out, never
+   * continuing as anyone. That closes both readings the server cannot tell apart: the same-organisation LD-3 residual (a
+   * colleague's link swapping the victim into the colleague's account) and a planted session of another user surviving
+   * the victim's own hand-over. SECURITY TRADE-OFF (LD-3 in THREAT-MODEL): a member of that workspace can sign a user out
+   * of that host by sending them a fresh link of their own (forced logout, no impersonation).
    */
   async exchange(token: unknown, requestHost: WorkspaceHostContext | undefined, meta: RequestMeta, presented: PresentedWebSessions = NONE_PRESENTED): Promise<LoginResult> {
     if (!this.enabled) throw new UnauthorizedException(HANDOFF_INVALID);
@@ -187,9 +200,17 @@ export class LoginHandoffService {
     for (const presentedToken of presented.tokens) {
       const holder = await this.liveSessionUserId(presentedToken);
       if (holder !== null && holder !== row.user_id) {
-        // H142 (b): refused; the presented sessions are NOT ended (the existing session stays signed in).
+        // H142 (b2): refused, and every presented session is ended (best effort per session, like the supersede after an
+        // accepted hand-over; the refusal and the cookie clear happen either way, and nothing is ever issued).
         this.logger.warn('login_handoff_exchange_refused reason=another_user_signed_in_on_host');
-        throw new UnauthorizedException(HANDOFF_INVALID);
+        for (const end of presented.tokens) {
+          try {
+            await this.authService.revokeSupersededWebSession(end);
+          } catch (error) {
+            this.logger.warn(`login_handoff_refusal_revoke_failed reason=${(error as Error).name}`);
+          }
+        }
+        throw new LoginHandoffRefusedSignedOutException();
       }
     }
     const result = await this.authService.issueHandedOffSession(

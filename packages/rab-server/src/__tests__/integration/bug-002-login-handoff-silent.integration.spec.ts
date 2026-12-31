@@ -53,6 +53,15 @@ describeIfDb('BUG-002 — silent login hand-over, no peek (integration, real fun
 
   const setCookies = (res: request.Response): string[] => ([] as string[]).concat(res.headers['set-cookie'] ?? []);
   const sessionCookie = (res: request.Response): string | undefined => setCookies(res).find((c) => c.startsWith('crewflow_session='))?.split(';')[0];
+  /** H142 (b2): the response only CLEARS the auth cookies (both names, empty value, expired); none carries a credential. */
+  const expectOnlyClearedAuthCookies = (res: request.Response) => {
+    const all = setCookies(res);
+    expect(all.map((c) => c.split('=')[0]).sort()).toEqual(['crewflow_session', 'rab_rt']);
+    for (const c of all) {
+      expect(c.split(';')[0]).toMatch(/^[^=]+=$/);
+      expect(c).toMatch(/Max-Age=0|Expires=Thu, 01 Jan 1970/);
+    }
+  };
 
   async function signInDefault(who: TestIdentity): Promise<string> {
     const res = await http().post('/rest/v1/auth/login').set('Origin', DEFAULT_ORIGIN).send({ email: who.email, password: who.password });
@@ -157,6 +166,26 @@ describeIfDb('BUG-002 — silent login hand-over, no peek (integration, real fun
     expect(await victimSessions()).toBe(sessionsBefore);
   });
 
+  it('ABUSE (H142 b2 ordering): another organisation\'s token presented WITH the victim\'s live session cookie is refused first, by the audience binding: the plain uniform 401, no cookie at all (not even a clear), the victim stays signed in', async () => {
+    const victimCookie = sessionCookie(await onHost('exchange', labelA, { token: await mint(a) }))!;
+    const meOnA = (cookie: string) => http().get('/rest/v1/auth/me').set('Host', `${labelA}.rab.test`).set('Cookie', cookie);
+    expect((await meOnA(victimCookie)).status).toBe(200);
+    const foreign = await mint(b);
+    const res = await http()
+      .post('/rest/v1/auth/login-handoff/exchange')
+      .set('Host', `${labelA}.rab.test`)
+      .set('Origin', `http://${labelA}.rab.test`)
+      .set('Cookie', victimCookie)
+      .send({ token: foreign });
+    expect(res.status).toBe(401);
+    expect(res.body).toEqual({ code: 'LOGIN_HANDOFF_INVALID', message: 'This sign-in link has expired. Please sign in again.' });
+    expect(setCookies(res)).toEqual([]);
+    expect((await handoffRow(foreign)).consumed_at).not.toBeNull();
+    const still = await meOnA(victimCookie);
+    expect(still.status).toBe(200);
+    expect(JSON.stringify(still.body)).toContain(a.userId);
+  });
+
   it('ABUSE (LD-3 accepted risk): an attacker-minted link signs the visitor into the ATTACKER\'s own workspace only, never into anyone else\'s, and only on the attacker\'s host', async () => {
     const victimSessions = async () => (await owner.query(`SELECT count(*)::int AS n FROM core.user_session WHERE user_id = $1 AND revoked_at IS NULL`, [a.userId]))[0].n as number;
     const before = await victimSessions();
@@ -174,7 +203,7 @@ describeIfDb('BUG-002 — silent login hand-over, no peek (integration, real fun
     expect(await victimSessions()).toBe(before);
   });
 
-  it('ABUSE (H142 b), SAME organisation: a colleague\'s link on the SHARED workspace host is refused while the victim is signed in there; nothing is issued and the victim stays signed in as themselves (never swapped into the colleague)', async () => {
+  it('ABUSE (H142 b2), SAME organisation: a colleague\'s link on the SHARED workspace host is refused while the victim is signed in there; nothing is issued, the victim\'s session is ended and the cookies cleared (signed out, never swapped into the colleague)', async () => {
     const [{ id: workspaceId }] = (await owner.query(`SELECT id FROM core.manager_workspace WHERE subdomain::text = $1`, [labelA])) as Array<{ id: string }>;
     const colleague = await factory.createWorkspaceCoManager({ id: a.organisationId }, { workspaceId }, { permissions: 'production', label: 'ldpa2' });
     const latestSessionOf = async (userId: string) =>
@@ -198,21 +227,20 @@ describeIfDb('BUG-002 — silent login hand-over, no peek (integration, real fun
       .set('Origin', `http://${labelA}.rab.test`)
       .set('Cookie', victimCookie)
       .send({ token: colleagueToken });
-    // The uniform 401, no cookie: the browser is never signed in as the colleague.
+    // The uniform 401 (the same body as every other refusal) ...
     expect(swap.status).toBe(401);
-    expect(swap.body.code).toBe('LOGIN_HANDOFF_INVALID');
-    expect(swap.body.message).toBe('This sign-in link has expired. Please sign in again.');
-    expect(setCookies(swap)).toEqual([]);
+    expect(swap.body).toEqual({ code: 'LOGIN_HANDOFF_INVALID', message: 'This sign-in link has expired. Please sign in again.' });
+    // ... and no cookie for the colleague: the only Set-Cookie headers clear the auth cookies (H142 b2).
+    expect(sessionCookie(swap)).toBe('crewflow_session=');
+    expectOnlyClearedAuthCookies(swap);
     // The colleague's token is burned, and no session of the colleague was issued on that host.
     expect((await handoffRow(colleagueToken)).consumed_at).not.toBeNull();
-    // H142 (b): the victim's own session there is kept, and the browser is still the victim.
-    const [{ revoked_at: revokedAt }] = await owner.query(`SELECT revoked_at FROM core.user_session WHERE id = $1`, [victimSessionId]);
-    expect(revokedAt).toBeNull();
-    const still = await meOnA(victimCookie);
-    expect(still.status).toBe(200);
-    expect(JSON.stringify(still.body)).toContain(a.userId);
-    expect(JSON.stringify(still.body)).not.toContain(colleague.userId);
     expect(await sessionsOf(colleague.userId)).toBe(colleagueSessions);
+    // H142 (b2): the victim's session there is ended too, so the landing page's sign-in redirect is a real sign-in, never
+    // a silent continuation as anyone.
+    const [{ revoked_at: revokedAt }] = await owner.query(`SELECT revoked_at FROM core.user_session WHERE id = $1`, [victimSessionId]);
+    expect(revokedAt).not.toBeNull();
+    expect((await meOnA(victimCookie)).status).toBe(401);
   });
 
   it('ABUSE: login CSRF / transport on the exchange — untrusted or missing Origin → 403, a form body is refused, a body cannot pick the audience; none of it consumes', async () => {

@@ -2369,12 +2369,14 @@ old session, and how a cross-host sign-in is accepted.
   swaps the token on load, so the victim works inside the attacker's workspace (login CSRF; anything the victim enters
   there is disclosed to the attacker).
   - **Same-organisation (insider) variant:** a colleague in the victim's own organisation mints a handoff for their own
-    account. Its audience is the workspace host they share with the victim. **Closed by H142 (b), owner 2026-12-28 09:00
-    UTC:** while the browser presents a LIVE session of a different user on that host, the exchange is refused with the
-    uniform 401 (the token is burned, nothing is issued) and the presented session is kept, so the victim stays signed in
-    as themselves. Before (b), the exchange succeeded, ended the victim's session there and the victim continued as the
-    colleague. The victim is still exposed if they are NOT signed in on that host when they open the link (then it is
-    the plain login-CSRF case above, on their own organisation's host).
+    account. Its audience is the workspace host they share with the victim. **Closed by H142 (b2), owner 2026-12-31 04:45
+    UTC** (replacing (b) of 2026-12-28): while the browser presents a LIVE session of a different user on that host, the
+    exchange is refused with the uniform 401 (the token is burned, nothing is issued), every session the browser
+    presented there is ended and the auth cookies are cleared, so the victim lands on the sign-in page signed out and
+    never continues as anyone. Before (b), the exchange succeeded, ended the victim's session there and the victim
+    continued as the colleague; under (b) the presented session was kept, which also kept a planted session of another
+    user. The victim is still exposed if they are NOT signed in on that host when they open the link (then it is the
+    plain login-CSRF case above, on their own organisation's host).
 - **History:** lane D (M10-3) answered this with a "Continue as j***@…?" confirmation fed by the pre-auth peek
   (`POST /rest/v1/auth/login-handoff/peek`, STABLE DEFINER `core.login_handoff_peek`). BUG-002 (login-parity L2, like
   Twenty) removes that screen and the peek route: the landing page swaps the token silently on arrival; on failure a
@@ -2406,8 +2408,8 @@ old session, and how a cross-host sign-in is accepted.
               and the swap runs on load. A victim who does not read the identity notice works as the attacker for
               that session, and anything they enter there is visible to the attacker. Same organisation: a
               colleague's link works on the shared workspace host; it ends the victim's own session there, and the
-              victim continued as the colleague; since H142 (b) that is refused while the victim is signed in on that host
-              (see the H142 block below). The attacker never gets
+              victim continued as the colleague; since H142 (b2) that is refused while the victim is signed in on that
+              host, and the victim is signed out there (see the H142 block below). The attacker never gets
               the victim's session, never signs the victim into anyone else's account, and cannot act as the victim.
   Mitigation: audience binding to the attacker's own host (on another workspace host: the uniform 401, token
               burned; on the default or an unknown host: the same 401 before consume); host-only session cookies
@@ -2419,53 +2421,67 @@ old session, and how a cross-host sign-in is accepted.
               LoginHandoffLanding before the exchange.
   ```
 
-- **SECURITY TRADE-OFF (§5.8 format; H142, owner chose (b) 2026-12-28 09:00 UTC; shown to the owner for veto):**
+- **SECURITY TRADE-OFF (§5.8 format; H142, owner chose (b2) 2026-12-31 04:45 UTC, replacing (b) of 2026-12-28 09:00 UTC; shown to the owner for veto):**
 
   ```
-  SECURITY TRADE-OFF (BUG-002 / LD-3 / H142 b): a refused hand-over keeps the session already on the host, a planted one too
+  SECURITY TRADE-OFF (BUG-002 / LD-3 / H142 b2): a refused hand-over also signs the browser out of that host
   Decision:   when the browser presents a LIVE web session of a DIFFERENT user on the target workspace host, the
-              hand-over is refused with the uniform 401 (token burned, nothing issued) and the presented session is
-              kept: "Refuse the link and keep the existing session signed in" (owner, H142 b).
-  Reason:     it stops a colleague's link from swapping the victim into the colleague's account on their shared host,
-              and the person who is signed in stays signed in (no forced sign-out).
-  Risk:       the server cannot tell a colleague's link from a planted session. If an attacker has already planted
-              their own session on that host (for example through the login-CSRF case above, a same-organisation
-              colleague's link opened while the victim was signed out there), the victim's own hand-over to that host
-              is refused and the planted session is kept: the victim stays signed in as the attacker's account on that
-              host, and anything they enter there is visible to the attacker. The attacker still never gets the
-              victim's session and cannot act as the victim. One-bit insider signal (review I-2): a colleague who sends
-              the victim's browser to their own link can tell whether the victim is signed in on the shared host right
-              now (refused: their own source session is not ended and no session appears; accepted: it is ended and a
-              new one appears). Nothing in the victim's account is read and nothing can be done as the victim.
-  Mitigation: the persistent "Signed in as <full address>" notice (owner L5) and Log out in the account menu; host-only
-              cookies (other hosts untouched); audience binding, single use, a life of up to 15 minutes (900 s, owner H65; default 900), trusted Origin, per-IP
-              fail-closed limiter (all unchanged). A hand-over for the SAME user still ends the older session (no
-              fixation of the same account). A session that is not live (revoked, idle- or absolutely expired, dead
-              family) never blocks; "live" here is the session/family check only, narrower than the guard (account
-              status, organisation suspension and roles are not consulted), so such a session can only cause a refused
-              hand-over, never an accepted one (review I-1). A duplicated session cookie name (a tossed copy, CF-14)
-              refuses the exchange before consume, the same way the guard does, so a planted copy cannot hide the real
-              session from this check (review L-1). No audit row is written for this refusal (like every exchange
-              refusal; review I-3, an audit event is an owner follow-up after 2 January).
-  Reversal:   (b2), prepared on local branch prep/h142-b2 (e97754481): on the same refusal also end every presented
-              session, so the browser lands on sign-in signed out. Its own residual: any page can sign a user out of
-              that workspace host by sending them a fresh link of another account (forced logout, no impersonation).
+              hand-over is refused with the uniform 401 (token burned, nothing issued, no cookie for the hand-over's
+              user), EVERY session the browser presented on that host is ended (the same supersede path an accepted
+              hand-over uses, AuthService.revokeSupersededWebSession, in the service) and the auth cookies are cleared
+              (the names POST /auth/logout clears): "refuse, issue nothing, and end the sessions the browser
+              presented" (owner, H142 b2, as B2 recommended on 27 Dec).
+  Reason:     the server cannot tell a colleague's link (the victim must not be swapped into the colleague's account)
+              from a planted session of another user (it must not survive the victim's own hand-over). Ending both
+              closes both readings: the person lands on the sign-in page, signed out, never continuing as anyone.
+              (b) kept the presented session, which also kept a planted one.
+  Risk:       forced logout, no impersonation. A member of that same workspace (only they can mint a link whose
+              audience is that host) can sign a user out of that workspace host by getting their browser to a fresh
+              link of the member's own account while the user is signed in there; the user then signs in again. Only
+              that host's sessions the browser presented are ended (host-only cookies: other hosts, devices and the
+              user's other sessions are untouched). One-bit insider signal (review I-2, unchanged): the colleague can
+              tell whether the user was signed in there (refused: the colleague's own source session is not ended and
+              no session appears); the user now also notices, by being signed out. Nothing in the user's account is
+              read and nothing can be done as the user. If ending one presented session fails (a DB error), the refusal
+              and the cookie clear still happen and nothing is issued; that server-side session may stay live, with the
+              browser's copy of its cookie removed (logged as login_handoff_refusal_revoke_failed).
+  Mitigation: audience binding (a link of another organisation or another workspace host is refused first, at consume,
+              with the plain uniform 401: no session is ended and no cookie is cleared, so outsiders cannot force a
+              logout); single use, a life of up to 15 minutes (900 s, owner H65; default 900), trusted Origin and JSON
+              only, per-IP fail-closed limiter (all unchanged). A hand-over for the SAME user still ends the older
+              session and issues a fresh one (no fixation). A session that is not live (revoked, idle- or absolutely
+              expired, dead family) never blocks and is never revived; "live" here is the session/family check only,
+              narrower than the guard (account status, organisation suspension and roles are not consulted), so such a
+              session can only cause a refusal, never an accepted hand-over (review I-1). A duplicated session cookie
+              name (a tossed copy, CF-14) refuses the exchange before consume, the same way the guard does, and ends
+              nothing (review L-1). A lookup error fails closed: the exchange fails, nothing is issued and nothing is
+              ended. No audit row is written for this refusal (like every exchange refusal; review I-3, an audit event
+              is an owner follow-up after 2 January).
+  Reversal:   (b): drop the revoke loop in LoginHandoffService.exchange and the cookie clear in the controller (the
+              refusal itself stays), so the presented session is kept again; residual of (b): a planted session of
+              another user on the host is kept. No SQL either way.
   ```
 
 - **Tests:** `bug-002-login-handoff-silent.integration.spec.ts` (peek route 404 and reads nothing; used / expired /
   garbage / unknown / another organisation's token = the same 401 with no cookie, the foreign token burned; the
   attacker-minted link signs in only the attacker's own account on the attacker's host and writes nothing for the
-  victim; the same-organisation variant pinned as today's accepted behaviour: a colleague's link on the shared host
+  victim; another organisation's token presented with the victim's live cookie is refused first with the plain 401,
+  no cookie at all and the victim still signed in; the same-organisation variant pinned as today's accepted behaviour: a colleague's link on the shared host
   is refused with the uniform 401 while the victim is signed in there, the colleague's token is burned, no colleague
-  session is issued and the victim's session is kept (`/auth/me` is still the victim; H142 b); untrusted / missing Origin and form bodies refused without consuming; the exchange is throttled and
+  session is issued, the only Set-Cookie headers clear the auth cookies and the victim's session is ended (`/auth/me`
+  401; H142 b2); untrusted / missing Origin and form bodies refused without consuming; the exchange is throttled and
   rate-limit-required; the step-up grant carry-over), `login-handoff-wave4.integration.spec.ts` (a live session of
-  another user on the target host refuses the hand-over and is kept, pinning the H142 trade-off below; an older session
+  another user on the target host refuses the hand-over, no session for the hand-over's user is created, the cookies
+  are only cleared and that session is ended (`/auth/me` 401, `revoked_at` set), pinning the H142 (b2) trade-off above; an older session
   of the SAME user is ended and replaced (fixation); a dead session of another user does not block: signed out,
   idle-expired (its idle clock never moved), absolutely expired, revoked by an admin password reset, each still 401
-  afterwards (not revived); a duplicated session cookie name refuses before consume and keeps the victim signed in),
-  `login-handoff.service.spec.ts` (no database: the duplicate refusal in legacy and `__Host-` mode for both names, the
-  legacy-named cookie of a live other user in `__Host-` mode refuses, a lookup or liveness check that throws issues
-  nothing and ends nothing, a session that is not live never blocks),
+  afterwards (not revived); a duplicated session cookie name refuses before consume, sets no cookie and keeps the victim
+  signed in; the same link with one copy then gets the (b2) refusal and ends that session),
+  `login-handoff.service.spec.ts` (no database: the duplicate refusal in legacy and `__Host-` mode for both names ends
+  and clears nothing; a live other user's session refuses, ends every presented session (in `__Host-` mode both names,
+  when only the legacy-named one belongs to the other user) and clears every auth cookie name; a failing revoke still
+  refuses, ends the rest and clears; the service ends them without the controller; every other refusal clears nothing;
+  a lookup or liveness check that throws issues nothing and ends nothing; a session that is not live never blocks),
   front `LoginHandoffLanding.spec.tsx` (silent single swap, no peek, the identity notice, toast + sign-in on every
   failure, never retried).
 
@@ -19717,16 +19733,19 @@ runbooks, so nothing tells an operator to set a value that does nothing.
   exchange; a persistent "Signed in as <address>" notice after it; on failure a toast and the sign-in page);
   `packages/rab-server/src/engine/core-modules/auth/login-handoff/` (the pre-auth `POST /auth/login-handoff/peek` route
   and `LoginHandoffService.peek` are removed; `create` is unchanged; `exchange` additionally refuses (uniform 401,
-  nothing issued, presented session kept) when the browser presents a live session of a different user on that host,
-  H142 (b), owner 2026-12-28 09:00 UTC).
-- **Threat and accepted risk:** see LD-3 (rewritten as an accepted risk, owner L5; the §5.8 SECURITY TRADE-OFF block there was accepted by the owner, H122, 2026-12-27 22:40 UTC). H142 (b) closes the same-organisation swap while the victim is signed in; its own SECURITY TRADE-OFF (a planted session on the host is kept) is the second block in LD-3.
+  nothing issued) when the browser presents a live session of a different user on that host, and then ends every
+  session the browser presented there and clears the auth cookies, H142 (b2), owner 2026-12-31 04:45 UTC, replacing (b)
+  of 2026-12-28 09:00 UTC, which kept the presented session).
+- **Threat and accepted risk:** see LD-3 (rewritten as an accepted risk, owner L5; the §5.8 SECURITY TRADE-OFF block there was accepted by the owner, H122, 2026-12-27 22:40 UTC). H142 (b2) closes the same-organisation swap while the victim is signed in, and a planted session of another user no longer survives a refused hand-over; its own SECURITY TRADE-OFF (forced logout of that host by a member of the same workspace, no impersonation) is the second block in LD-3.
 - **Not changed:** the exchange's controls (audience = registry-resolved host, single use and burned even on a failed
   check once presented on a workspace host, ≤ 15 minutes (900 s),
   trusted Origin + JSON, per-IP fail-closed limiter, uniform 401, new session with no fixation, source session revoked),
   every production gate (the three switches stay forbidden or off in production; the L1b gate change is drafted for the
   owner in the PR, not built), and the database (`core.login_handoff_peek` still exists until the separate L9 migration).
-- **SQL:** no new SQL. One runtime statement removed (`SELECT * FROM core.login_handoff_peek($1::text, $2::text)`). H142 (b)
+- **SQL:** no new SQL. One runtime statement removed (`SELECT * FROM core.login_handoff_peek($1::text, $2::text)`). H142 (b2)
   reuses the existing cookie-session lookup `SELECT * FROM core.auth_find_session_by_web_token_hash($1)` (the statement
   every cookie-authenticated request runs, read-only) and SessionValidityService's read-only liveness check, at a new call
-  site (the exchange).
+  site (the exchange), and ends the presented sessions through the existing `AuthService.revokeSupersededWebSession` (the
+  same lookup plus `RefreshTokenService.revokeFamily(..., 'superseded')`, the path an accepted hand-over already runs);
+  the cookie clear is `clearAuthCookies` (what POST /auth/logout and MFA disable already use).
 - **Tests:** listed in LD-3.

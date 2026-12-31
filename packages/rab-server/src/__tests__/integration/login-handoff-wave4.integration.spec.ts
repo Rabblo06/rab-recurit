@@ -53,6 +53,15 @@ describeIfDb('wave 4 lane MFA — cross-host login handoff (integration, real fu
       .find((c) => c.startsWith('crewflow_session='))
       ?.split(';')[0];
   const rawSetCookie = (res: request.Response, name: string): string | undefined => ([] as string[]).concat(res.headers['set-cookie'] ?? []).find((c) => c.startsWith(`${name}=`));
+  /** H142 (b2): the response only CLEARS the auth cookies (both names, empty value, expired); none carries a credential. */
+  const expectOnlyClearedAuthCookies = (res: request.Response) => {
+    const all = ([] as string[]).concat(res.headers['set-cookie'] ?? []);
+    expect(all.map((c) => c.split('=')[0]).sort()).toEqual(['crewflow_session', 'rab_rt']);
+    for (const c of all) {
+      expect(c.split(';')[0]).toMatch(/^[^=]+=$/);
+      expect(c).toMatch(/Max-Age=0|Expires=Thu, 01 Jan 1970/);
+    }
+  };
 
   async function signInDefault(who: TestIdentity): Promise<string> {
     const res = await http().post('/rest/v1/auth/login').set('Origin', DEFAULT_ORIGIN).send({ email: who.email, password: who.password });
@@ -212,18 +221,28 @@ describeIfDb('wave 4 lane MFA — cross-host login handoff (integration, real fu
     expect((await exchange(labelA, token)).status).toBe(200);
   });
 
-  it('session fixation, another user (H142 b, SECURITY TRADE-OFF pinned): a live session of a DIFFERENT user on the target host refuses the hand-over (no session issued) and that session is kept', async () => {
+  it('ABUSE: session fixation, another user (H142 b2, SECURITY TRADE-OFF pinned): a live session of a DIFFERENT user on the target host refuses the hand-over, nothing is issued, and that session is ENDED and its cookies cleared (back to sign-in, signed out)', async () => {
     const planted = await signInDefault(b); // an attacker's own session value, or simply another account signed in there
+    const plantedMe = await http().get('/rest/v1/auth/me').set('Cookie', planted);
+    expect(plantedMe.status).toBe(200);
+    const plantedSid = plantedMe.body.sessionId as string;
+    const aSessions = async () => (await owner.query(`SELECT count(*)::int AS n FROM core.user_session WHERE user_id = $1`, [a.userId]))[0].n as number;
     const token = tokenOf((await createHandoff(await signInDefault(a))).body.redirectUrl);
+    const aBefore = await aSessions();
     const done = await exchange(labelA, token, { cookie: planted });
     expect(done.status).toBe(401);
-    expect(done.body.code).toBe('LOGIN_HANDOFF_INVALID');
-    expect(sessionCookie(done)).toBeUndefined();
-    // Owner H142 (b): "keep the existing session signed in". The server cannot tell a planted session from a colleague's,
-    // so this one stays too (LD-3 SECURITY TRADE-OFF); a change here must come back to the owner.
-    const kept = await http().get('/rest/v1/auth/me').set('Cookie', planted);
-    expect(kept.status).toBe(200);
-    expect(kept.body.id).toBe(b.userId);
+    expect(done.body).toEqual({ code: 'LOGIN_HANDOFF_INVALID', message: 'This sign-in link has expired. Please sign in again.' });
+    // No cookie for A: the only Set-Cookie headers clear the auth cookies.
+    expect(sessionCookie(done)).toBe('crewflow_session=');
+    expectOnlyClearedAuthCookies(done);
+    // Owner H142 (b2): "refuse, issue nothing, and end the sessions the browser presented". The server cannot tell a
+    // planted session from a colleague's, so it ends it either way (LD-3 SECURITY TRADE-OFF); a change here must come back
+    // to the owner.
+    expect((await http().get('/rest/v1/auth/me').set('Cookie', planted)).status).toBe(401);
+    const [{ revoked_at: revokedAt }] = await owner.query(`SELECT revoked_at FROM core.user_session WHERE id = $1`, [plantedSid]);
+    expect(revokedAt).not.toBeNull();
+    // No session for the hand-over's user was created, and the token is burned.
+    expect(await aSessions()).toBe(aBefore);
     const [{ consumed }] = await owner.query(`SELECT consumed_at IS NOT NULL AS consumed FROM core.login_handoff WHERE token_hash = encode(sha256(convert_to($1, 'UTF8')), 'hex')`, [token]);
     expect(consumed).toBe(true);
   });
@@ -268,9 +287,11 @@ describeIfDb('wave 4 lane MFA — cross-host login handoff (integration, real fu
     expect(kept.body.id).toBe(b.userId);
     const [{ consumed }] = await owner.query(`SELECT consumed_at IS NOT NULL AS consumed FROM core.login_handoff WHERE token_hash = encode(sha256(convert_to($1, 'UTF8')), 'hex')`, [token]);
     expect(consumed).toBe(false);
-    // With a single, live other-user cookie the H142 (b) refusal then applies (and burns it), as pinned above.
-    expect((await exchange(labelA, token, { cookie: victim })).status).toBe(401);
-    expect((await http().get('/rest/v1/auth/me').set('Cookie', victim)).status).toBe(200);
+    // With a single, live other-user cookie the H142 (b2) refusal then applies (burns it and ends that session), as pinned above.
+    const second = await exchange(labelA, token, { cookie: victim });
+    expect(second.status).toBe(401);
+    expectOnlyClearedAuthCookies(second);
+    expect((await http().get('/rest/v1/auth/me').set('Cookie', victim)).status).toBe(401);
   });
 
   // #571 review L-2: every kind of "not live" other-user session is superseded, never blocks, and is never revived.
