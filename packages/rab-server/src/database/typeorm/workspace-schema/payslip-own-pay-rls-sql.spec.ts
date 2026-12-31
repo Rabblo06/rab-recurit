@@ -46,10 +46,9 @@ describe('payslip own-pay RLS SQL (decision 51)', () => {
     expect(CORE_PAYSLIP_DOCUMENT_INSERT_CHECK_AFTER_DEPARSED).toContain('(ps.id = payslip_document.payslip_id) AND (sp.user_id = core.current_uid())');
   });
 
-  it('the semantic goldens (PG 16 / 17 / 18) pin the new WITH CHECK hashes and the unchanged USING', () => {
+  it('§84 C5: the semantic goldens (PG 16 / 17 / 18) hold no core payslip or payslip_document policy any more (the core copies are dropped)', () => {
     for (const golden of [SEMANTIC_GOLDEN_PG16, SEMANTIC_GOLDEN_PG17, SEMANTIC_GOLDEN_PG18]) {
-      expect(golden).toContain(`policy|payslip|payslip_update|PERMISSIVE|public|w|using=${PAYSLIP_OWN_PAY_HASHES.updateUsing}|check=${PAYSLIP_OWN_PAY_HASHES.updateCheckAfter}`);
-      expect(golden).toContain(`policy|payslip_document|payslip_document_insert|PERMISSIVE|public|a|using=-|check=${PAYSLIP_OWN_PAY_HASHES.documentInsertCheckAfter}`);
+      expect(golden.filter((l) => /^policy\|payslip(_document)?\|/.test(l))).toEqual([]);
     }
   });
 
