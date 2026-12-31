@@ -19991,3 +19991,14 @@ reservation was taken on.
   - *Auth / tenancy:* unchanged. The reconnect is the same cookie-authenticated request, re-authorised by the server every time.
 - **SQL:** none. **Server:** no change.
 - **Tests:** `realtime-client.spec.ts`, describe "R2 item 6": the reset window bounds at random 0 / 0.5 / 0.999, a reset is not the old 0.5–1 s retry, a reset after a held connection is spread, only the first retry is spread, a request that never connected stays 0.5–1 s, the watchdog abort stays 0.5–1 s. Turning the change off fails 6 of them; dropping the watchdog exception fails the watchdog test.
+## 2026-12-27 — R2 item 6 (iPhone): a reset of an open real-time stream gets the 0–10 s first-retry spread (owner R2 yes 2026-12-25; branch fix/realtime-iphone-midstream-reset-jitter; client only, no SQL, no server change)
+
+- **What changed:** `packages/rab-iphone/Crewflow/Core/Realtime/RealtimeClient.swift`. A stream that opened and whose transport then throws (an instance crash, an ingress reload, the shutdown drain's fallback) is now a `reset`, and its FIRST retry is uniform over 0–10 s, like a clean end of stream or a 5xx (R3). Before, it kept the 0.5–1 s first retry, so every iPhone on a crashed instance came back within one second.
+- **Unchanged on purpose:** a request that fails before the stream opens (offline, DNS) and a stream this client dropped itself (the watchdog, a handover) keep the 0.5–1 s first retry: one phone losing its own link is not a fleet event. `abandoned` is checked before `failed`, because the watchdog's cancel also makes the read throw. Retries after the first keep the exponential backoff (cap 30 s). 429 / 503 Retry-After, the planned `: reconnect` close, 401/403 stop, the R2 make-before-break handover and background close are unchanged.
+- **Threats:**
+  - *Reconnect storm against a recovering API (availability):* reduced. A fleet-wide reset now spreads its reconnects over 10 s instead of 0.5 s.
+  - *Slower recovery for one user (availability, accepted):* after a reset a phone may wait up to 10 s before reconnecting. It misses nothing: the reconnect runs the jittered reconcile.
+  - *A hostile network forcing slow reconnects:* no new capability. Anyone who can reset the connection can already block it.
+  - *Auth / tenancy:* unchanged. The reconnect is the same Bearer request through `APIClient`, re-authorised by the server every time.
+- **SQL:** none. **Server:** no change.
+- **Tests:** `CrewflowTests/Realtime/RealtimeClientTests.swift` (R2 item 6 section): the reset window at random 0 / 0.3 / 0.999, a reset after a sustained connection is spread, only the first retry is spread, the watchdog drop stays 0.5–1 s. `FakeEventStream.reset()` (test support) fails the stream with `URLError(.networkConnectionLost)`. Written on Windows: compiled and run only by the macOS CI job.
