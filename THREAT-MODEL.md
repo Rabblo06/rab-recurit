@@ -16627,6 +16627,17 @@ no reuse detection.
   - integration (`retention-indexes.integration.spec.ts`, PG 16/17/18 in CI): approved definition, valid, owners; re-run sends no DDL; both purge predicates can reach their index.
   - `release-floor.spec.ts`: the non-transactional list (now sixteen, with BUG-015's 1786724520000).
 
+## 2026-12-27 — Phase B M6: report list rows say whether all attendance is reviewed (`allStaffReviewed`, `reviewsRemaining`) (owner H40 B, SQL-REVIEW-DB-PRS.md §98 B1 with the recommended answers; branch mb/m6-all-staff-reviewed; no SQL change)
+
+- **What changes:** each row of `GET /attendance/report/shifts` (Reports and History) gains `allStaffReviewed` (at least one confirmed / completed / no-show seat, and every one of them has its attendance review; `false` for a report with no seats) and `reviewsRemaining` (how many seats still await review). Both come from `staff_count` and `unreviewed`, which `REPORT_PAGE_SQL` already computed for the lifecycle; the statement is byte-identical. The single report (`GET /attendance/report/shift/:id`) gains the same `allStaffReviewed` (`staff.length > 0 && reviewsRemaining === 0`). This lets the phones drop the per-report reads they make today to colour History rows (an N+1).
+- **Actor → action → consequence considered:**
+  - *A Venue Manager of venue A reads venue B's review progress* → no: the list scope is unchanged (route `PermissionGuard(report.view)`, service `assertPermissionTx(report.view)`, `s.organisation_id = $1`, Venue Manager `s.venue_id = ANY($2)` / Manager `s.created_by = $2`, then workspace RLS). Rows outside the scope are not returned, so their counts are not either.
+  - *The new fields leak who is unreviewed* → no: two numbers per row, no staff id or name (the summary's key set is pinned in a test).
+  - *The flag says "approved" when it should not* → the list counts every seat in those statuses, even one whose staff identity row the caller cannot read (the detail INNER JOINs identity), so a disagreement can only make the list say `false` where the detail might say `true`, never the reverse. Display only: finalising still runs the server's own `isReportFinalisable` check, unchanged.
+- **Fail closed:** a caller without `report.view` is refused at the guard and at the service called directly (403, before any row is read); another organisation gets zero rows; no tenant context → zero rows.
+- **SQL:** none (option B1). No migration, statement, policy or grant change.
+- **Tests:** `shift-report-list-equivalence.integration.spec.ts` (real runtime login, tenant context and RLS): `true` only with at least one seat and every seat reviewed, `false` with no seats and with one provisional no-show unreviewed; a cleared review (the correction path's UPDATE) turns it back to `false` in the list and the detail; for every row of both buckets and both scopes the list's `allStaffReviewed` / `reviewsRemaining` equal the single report's; a Venue Manager of venue A never gets venue B's rows (service and HTTP), another organisation gets none; without `report.view` → 403 at the route guard and at the service; the summary key set carries no staff identity; zero rows with no tenant context.
+
 ## 2026-12-26 — Web: turning off your own two-factor signs you out on all devices; never while the organisation requires it (owner rules 26 Dec 21:00, R.1; branch tw-fe/h67-turn-off-web; client only, no SQL)
 
 - **Surface:** `packages/rab-front/src/features/auth/mfa/mfaApi.ts` (`disableTwoFactor` returns the server's
