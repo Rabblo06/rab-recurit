@@ -16459,6 +16459,19 @@ no reuse detection.
   status re-read, no success toast; a 204 keeps the session; a stale page's policy refusal is shown in the dialog and
   never signs out; a wrong code never signs out).
 
+## 2026-12-27 — §3 React 19 everywhere (web, server, worker, emails), like Twenty; email plain text kept byte-identical (owner (B) 27 Dec 04:30; option (1); H108 27 Dec 18:30: accepted only if markup-only, proven by text/link/image and screenshot comparison; branch web/react-19; no SQL, no API change)
+
+- **Surface:** `react`/`react-dom` 19.2.9 and `@types/react` ~19.2.18 / `@types/react-dom` ~19.2.7 in `rab-front`, `rab-server`, `rab-worker`, `rab-emails` and `yarn.lock`. There is one React copy, and `yarn.config.cjs` is unchanged (no exception). No other library was upgraded: every React library already accepts 19 at its installed version. `@react-pdf/renderer` stays 4.9.0, and `@react-email/render` stays 1.4.0. Server: `email/templates.ts` builds plain text through `toEmailText()`.
+- **Twenty reference:** `twenty-front/package.json` and `twenty-server/package.json` use React ^19.2.0 (C:\twenty-main-fresh at 1cfdd015).
+- **Actor → action → consequence considered:**
+  - *A recipient's mail client shows the plain-text part:* React 19 moves `<Preview>`'s hidden div inside `<body>`. Without a fix, every plain-text email would start with the preview sentence and several hundred invisible filler characters. `toEmailText()` skips `div[style*="display:none"]` and keeps `@react-email/render`'s own selectors. All 19 plain texts and subjects are byte-identical to React 18.3.1. The HTML differs only in where `<body>` opens.
+  - *A PDF (payslip, report, pre-shift sheet) changes with the React version:* the ci-pdf-equality harness compared the native output on 18 and 19. Nothing changed because of React. The only differences are the pre-shift QR's signed, timestamped token, which also differs between two React 18 runs.
+  - *Two React copies in one bundle (hooks run against the wrong dispatcher):* one version everywhere, `yarn constraints` passes, and there is a single `react@npm:19.2.9` in the lockfile.
+  - *Focus moved to a still-disabled field after a refused admin or step-up action (React 19 can commit the re-enable after `setTimeout(0)`):* `focusWhenEnabled` retries every 16 ms, up to 10 times. The field is never enabled early.
+  - *The AI limit countdown read a stale clock in its first render:* it now counts from when the limit answer arrived. The server's wait is shown, never shortened.
+- **SQL:** none.
+- **Tests:** `templates.spec.ts` (all 19 renders against `templates.plain-text.baseline.json`, captured on React 18.3.1; the preview stays in the HTML but not in the text; removing the skip fails 15 tests); front suite 178 suites, 1646 tests; `automatic-requests.sweep.spec.ts` manifest updated for the moved focus timers.
+
 ### Admin sign-in like Twenty, PR 4a: the `mfa-enrol` capability gate at sign-in (2026-12-26, lane tw-be)
 
 - **What changed.** A sign-in on a mobile transport (`X-Client-Platform: mobile`, or any application target other than

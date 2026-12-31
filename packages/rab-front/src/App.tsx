@@ -1,6 +1,7 @@
 import CookieNotice from './shell/CookieNotice';
 import { MotionConfig } from 'framer-motion';
 import { Suspense, useEffect, useRef, useState } from 'react';
+import type { JSX } from 'react';
 import { lazyWithPreload } from './shared/lib/lazyWithPreload';
 import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { MutationCache, useQuery, useQueryClient, type Mutation } from '@tanstack/react-query';
