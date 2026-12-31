@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 
 import { ForbiddenException, HttpException, HttpStatus, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
+import { EntityManager } from 'typeorm';
 
 import { AuditAction, AuditService } from '../../audit/audit.service';
 import { EnvironmentService } from '../../environment/environment.service';
@@ -83,13 +84,10 @@ export const STEP_UP_ACTIONS = [
   'user.password_reset',
   // 'user.email.change' and 'user.pending_email.change' are gone (H103, owner 27 Dec 04:15, like Twenty): no one changes
   // another person's email, so the routes that needed them were removed.
-  // Account security step 1 (P4): a platform administrator resetting ANOTHER user's second factor.
-  'user.mfa.reset',
-  // Admin panel follow-up (B3 / P7): platform-admin membership, organisation suspension, "Sign out everywhere", queue
-  // job retry/delete and email replay now name themselves on the refusal audit row (and need a fresh step-up grant,
-  // which an SSO-only admin earns by re-authenticating — no inline password field).
-  'platform.admin.grant',
-  'platform.admin.revoke',
+  // Admin panel follow-up (B3 / P7): organisation suspension, "Sign out everywhere", queue job retry/delete and email
+  // replay name themselves on the refusal audit row (and need a fresh step-up grant, which an SSO-only admin earns by
+  // re-authenticating — no inline password field). Platform-admin grant/revoke left this list with owner rules R.4
+  // (H100 (a)): they take the actor's own fresh authenticator code in the request (`assertFreshCurrentCode`).
   'organisation.suspend',
   'organisation.reactivate',
   'user.sessions.revoke',
@@ -128,6 +126,12 @@ export type StepUpAction = (typeof STEP_UP_ACTIONS)[number];
  */
 export const ACTION_BOUND_STEP_UP_ACTIONS = ['payroll.record.approve', 'payroll.run.finalise', 'payroll.adjustment.approve', 'payroll.holiday_pay.update'] as const satisfies readonly StepUpAction[];
 export type ActionBoundStepUpAction = (typeof ACTION_BOUND_STEP_UP_ACTIONS)[number];
+
+/**
+ * #529 review LOW-1: the audit name of an action proved by `assertFreshCurrentCode` (the actor's own fresh code in the
+ * request). Deliberately NOT part of STEP_UP_ACTIONS, so `assertRecentStepUp` can never accept a window grant for them.
+ */
+export type FreshCodeAuditAction = 'platform.admin.grant' | 'platform.admin.revoke';
 
 type FailureReason = 'password' | 'password_rate_limited' | 'mfa_code' | 'mfa_code_missing' | 'step_up_required' | 'sso_reauth_required' | 'mfa_enrolment_required';
 
@@ -214,12 +218,33 @@ export class StepUpReauthService {
    * burned in its own committed transaction (replay protection holds even if the caller's action then fails), and every
    * attempt costs the per-user factor bucket; all audited.
    */
-  async assertFreshCurrentCode(ctx: StepUpCtx, code: string | undefined, opts: { requiredMessage: string; notEnabled: HttpException }): Promise<void> {
+  async assertFreshCurrentCode(
+    ctx: StepUpCtx,
+    code: string | null | undefined,
+    opts: { requiredMessage: string; notEnabled: HttpException; action?: FreshCodeAuditAction },
+  ): Promise<void> {
     this.refuseInspection(ctx);
     if (!(await this.hasMfa(ctx))) {
-      await this.recordFailure(ctx, 'mfa_enrolment_required');
+      await this.recordFailure(ctx, 'mfa_enrolment_required', opts.action);
       throw opts.notEnabled;
     }
+    // #529 review INFO-3: a JSON null is a missing code (no attempt spent), never a wrong one.
+    if (code === undefined || code === null || code === '') {
+      await this.recordFailure(ctx, 'mfa_code_missing', opts.action);
+      throw new ForbiddenException({ code: 'STEP_UP_MFA_REQUIRED', message: opts.requiredMessage });
+    }
+    await this.verifySecondFactor(ctx, code, false, opts.action);
+  }
+
+  /**
+   * Owner H103 / §R.4 (changing your own email), like Twenty's `assertStepUpAuthenticationIfEnabledOrThrow`
+   * (user.resolver.ts:799-806): when the account has two-factor on, a fresh CURRENT authenticator code in this request
+   * (TOTP only, replay-protected, no grant stands in); when it is off, nothing (no code and no password). Admin Inspect is
+   * always refused. Missing → 403 STEP_UP_MFA_REQUIRED, wrong or replayed → 403 STEP_UP_MFA_INVALID; both audited.
+   */
+  async assertCurrentCodeIfEnabled(ctx: StepUpCtx, code: string | undefined, opts: { requiredMessage: string }): Promise<void> {
+    this.refuseInspection(ctx);
+    if (!(await this.hasMfa(ctx))) return;
     if (code === undefined || code === '') {
       await this.recordFailure(ctx, 'mfa_code_missing');
       throw new ForbiddenException({ code: 'STEP_UP_MFA_REQUIRED', message: opts.requiredMessage });
@@ -549,12 +574,21 @@ export class StepUpReauthService {
     return `crewflow:${this.env.get('NODE_ENV')}:login-rate:step-up-password:${createHash('sha256').update(userId).digest('hex')}`;
   }
 
+  /**
+   * AS-12 (owner H86, like Twenty impersonation-authorization.service.ts): whether `userId` has two-factor ON, read inside
+   * the caller's own transaction (Admin Inspect start and the inspect guard). The same read as `hasMfa`, no new SQL.
+   * Fail closed: anything but an enabled TOTP factor is false.
+   */
+  async hasTwoFactorTx(manager: EntityManager, userId: string): Promise<boolean> {
+    return (await this.factors.state(manager, userId))?.totpEnabled === true;
+  }
+
   private async hasMfa(ctx: StepUpCtx): Promise<boolean> {
     return this.tenantContext.runInTenantContext({ ...ctx, role: '' } as AuthContext, async (manager) => (await this.factors.state(manager, ctx.userId))?.totpEnabled === true);
   }
 
   /** Burns the code in its OWN committed transaction (replay protection survives whatever the caller does next). */
-  private async verifySecondFactor(ctx: StepUpCtx, code: string | undefined, allowRecoveryCode: boolean): Promise<'totp' | 'recovery_code'> {
+  private async verifySecondFactor(ctx: StepUpCtx, code: string | undefined, allowRecoveryCode: boolean, action?: FreshCodeAuditAction): Promise<'totp' | 'recovery_code'> {
     await this.factors.admitAttempt(ctx.userId);
     const verified = await this.tenantContext.runInTenantContext({ ...ctx, role: '' } as AuthContext, async (manager) => {
       const result = await this.factors.verify(manager, ctx.userId, code, { allowRecoveryCode });
@@ -564,7 +598,7 @@ export class StepUpReauthService {
       return result;
     });
     if (!verified) {
-      await this.recordFailure(ctx, 'mfa_code');
+      await this.recordFailure(ctx, 'mfa_code', action);
       throw new ForbiddenException({ code: 'STEP_UP_MFA_INVALID', message: 'That code didn’t work. Enter the current code from your authenticator app.' });
     }
     return verified.method;
@@ -606,7 +640,7 @@ export class StepUpReauthService {
   }
 
   /** Audits a refused step-up in its own transaction (it must survive the request's failure). Never throws. */
-  private async recordFailure(ctx: StepUpCtx, reason: FailureReason, action?: StepUpAction): Promise<void> {
+  private async recordFailure(ctx: StepUpCtx, reason: FailureReason, action?: StepUpAction | FreshCodeAuditAction): Promise<void> {
     try {
       await this.tenantContext.runInTenantContext({ ...ctx, role: '' } as AuthContext, (manager) =>
         this.audit.record(manager, ctx, AuditAction.STEP_UP_FAILED, { targetUserId: ctx.userId, metadata: action ? { reason, action } : { reason } }),

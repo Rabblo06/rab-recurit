@@ -14,6 +14,8 @@ import { AuthContext } from '../../tenant/auth-context.interface';
 import { TenantContextService } from '../../tenant/tenant-context.service';
 import { WorkspaceResolverService } from '../../tenant/workspace-resolver.service';
 import { PlatformAdminService } from '../../platform-admin/platform-admin.service';
+import { cancelOpenEmailChangesTx } from './email-change-security-reset';
+import { retryOnceOnDeadlock } from '../../../utils/retry-once-on-deadlock';
 import { AccountInviteService } from './account-invite.service';
 import { OrganisationAuthProvidersService } from './organisation-auth-providers.service';
 import { SecurityVersionService } from './security-version.service';
@@ -1026,7 +1028,12 @@ export class AuthService {
    * isn't part of this feature and would need its own endpoint.
    */
   async setPassword(ctx: AuthContext, newPassword: string): Promise<void> {
-    await this.tenantContext.runInTenantContext(ctx, async (manager) => {
+    // #557 delta review L2: a deadlock with a concurrent own-email request() (user row → request row) is retried once,
+    // as a fresh transaction (every check below runs again).
+    await retryOnceOnDeadlock(() => this.tenantContext.runInTenantContext(ctx, async (manager) => {
+      // Owner H124 A1, FIRST (#557 delta review I2): the request row is locked before the user row, the order confirm()
+      // uses. Any refusal below rolls this back with the rest.
+      const emailChangeCancelled = await cancelOpenEmailChangesTx(manager, ctx.userId);
       const user = await manager.findOneOrFail(User, { where: { id: ctx.userId } });
       if (!user.mustResetPassword) {
         throw new ConflictException('Your password does not need to be reset.');
@@ -1041,9 +1048,9 @@ export class AuthService {
       await manager.update(User, user.id, { passwordHash, mustResetPassword: false });
       await this.securityVersion.bumpUser(manager, user.id);
       await this.refreshTokenService.revokeAllForUser(manager, user.id, 'password_changed');
-      await this.auditService.record(manager, ctx, AuditAction.PASSWORD_CHANGED, { targetUserId: user.id });
+      await this.auditService.record(manager, ctx, AuditAction.PASSWORD_CHANGED, { targetUserId: user.id, metadata: { emailChangeCancelled } });
       await this.sendPasswordUpdatedEmail(manager, ctx.organisationId!, user.id, user.email, user.firstName);
-    });
+    }));
   }
 
   /**
@@ -1217,7 +1224,14 @@ export class AuthService {
     const workspaceId = await this.workspaceResolver.resolveForUser(org.userId);
     const ctx: AuthContext = { organisationId: org.organisationId, workspaceId, userId: org.userId, role: '' };
     let resetEmail: string | undefined;
-    const result = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
+    // #557 delta review L2/L4: a deadlock with a concurrent own-email request() (user row → request row) is retried once,
+    // as a fresh transaction. The consumed token rolled back with the deadlocked attempt, so the retry consumes it again;
+    // an invalid token or any other refusal is never retried.
+    const result = await retryOnceOnDeadlock(() => this.tenantContext.runInTenantContext(ctx, async (manager) => {
+      // Owner H124 A1, FIRST (#557 delta review I2), inside the transaction bound to the token's organisation: the request
+      // row is locked before the reset token and the user, the order confirm() uses. An invalid token or any refusal below
+      // rolls this back with the rest.
+      const emailChangeCancelled = await cancelOpenEmailChangesTx(manager, org.userId);
       const consumed = await this.passwordResetTokenService.consume(manager, dto.token);
       if (!consumed) {
         throw new BadRequestException('This reset link is invalid or has expired.');
@@ -1245,7 +1259,7 @@ export class AuthService {
       resetEmail = user.email;
       await this.securityVersion.bumpUser(manager, user.id);
       await this.refreshTokenService.revokeAllForUser(manager, user.id, 'password_reset');
-      await this.auditService.record(manager, ctx, AuditAction.PASSWORD_RESET_COMPLETED, { targetUserId: user.id });
+      await this.auditService.record(manager, ctx, AuditAction.PASSWORD_RESET_COMPLETED, { targetUserId: user.id, metadata: { emailChangeCancelled } });
 
       // INITIAL_SETUP is the very first password this account has ever
       // had — nothing has "changed" from the owner's point of view, so this
@@ -1269,7 +1283,7 @@ export class AuthService {
       const roles = await manager.query('SELECT r.key FROM core.user_role ur JOIN core.role r ON r.id = ur.role_id WHERE ur.user_id = $1', [user.id]);
       const applicationTarget = consumed.applicationTarget ?? (await this.platformAdmin.isPlatformAdminTx(manager, ctx) ? 'manager_web' : defaultApplication(roles.map((r: {key: string}) => r.key)));
       return { applicationTarget, managerLoginUrl: this.managerLoginUrl() };
-    });
+    }));
     // Twenty parity (ADMIN-SIGNIN-LIKE-TWENTY.md row 6; Twenty refills the email's sign-in throttle on reset,
     // auth.resolver.ts:1395). Only AFTER the reset committed: a rolled-back reset refills nothing. Best effort.
     if (resetEmail) await this.loginLimiter.refillAfterPasswordReset(normalizeEmail(resetEmail), meta.ip);

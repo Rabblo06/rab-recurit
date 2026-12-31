@@ -69,11 +69,15 @@ This starts the API (port 3000) and the web console (Vite, port 5173), then the 
 
 ### Create the first administrator
 
+Sign up first: on an empty database, open **http://127.0.0.1:5173/first-run** and create the first account. The first account on an empty install becomes the platform administrator, and the page then closes for good.
+
+Or, as an operator one-off:
+
 ```bash
-BOOTSTRAP_ADMIN_EMAIL=you@example.test npx nx run rab-server:command -- bootstrap-admin
+npx nx run rab-server:command -- bootstrap-admin --email you@example.test
 ```
 
-The command creates the platform administrator as **invited** and sends an activation email. It never accepts a password from the environment. With `EMAIL_DRIVER=LOGGER`, the email (and its link) is written to the API log.
+The command creates the platform administrator as **invited** and sends an activation email. It never accepts a password. With `EMAIL_DRIVER=LOGGER`, the email (and its link) is written to the API log.
 
 ## 6. Run the mobile app
 

@@ -249,14 +249,11 @@ export class AdminConfigService {
   async security(actor: Actor): Promise<{ switches: SecuritySwitch[]; signingKeys: SigningKeyRow[]; encryptionKeys: { activeKid: string; kids: string[] } }> {
     await assertActivePlatformAdmin(this.platformAdmin, actor);
     const on = (k: keyof EnvironmentVariables) => this.env.get(k) === true;
-    const anyEnforced = (['AUTH_MFA_ENFORCE_PLATFORM_ADMIN', 'AUTH_MFA_ENFORCE_ORGANISATION_OWNER', 'AUTH_MFA_ENFORCE_INITIAL_MANAGER', 'AUTH_MFA_ENFORCE_OTHER_WEB_USERS'] as const).filter((k) => on(k));
     const sw = (label: string, variable: string, state: string, recommended: string, tone: SecuritySwitch['tone']): SecuritySwitch => ({ label, variable, state, recommended, tone });
     const switches: SecuritySwitch[] = [
       sw('Users may turn on 2FA', 'AUTH_MFA_ENROLMENT_ENABLED', on('AUTH_MFA_ENROLMENT_ENABLED') ? 'On' : 'Off', 'On', on('AUTH_MFA_ENROLMENT_ENABLED') ? 'ok' : 'warn'),
-      // Owner decision 2 (2026-11-21): platform admins are forced now; owners, Initial Managers and other web users follow
-      // a staged rollout (OWNER-LOGIN-DEPLOYMENT.md). Platform admins not forced is the one state to warn about.
-      sw('Force 2FA for any role (4 settings)', 'AUTH_MFA_ENFORCE_*', anyEnforced.length ? `On (${anyEnforced.length})` : 'Off', 'Platform admins on (owner decision); other roles in stages', on('AUTH_MFA_ENFORCE_PLATFORM_ADMIN') ? 'ok' : 'warn'),
-      sw('Ask for the code on mobile once turned on', 'AUTH_MFA_MOBILE_POLICY', String(this.env.get('AUTH_MFA_MOBILE_POLICY')), 'require (after mobile 2FA screens ship)', this.env.get('AUTH_MFA_MOBILE_POLICY') === 'require' ? 'ok' : 'neutral'),
+      // Owner rules R.1 (26 Dec): no server-wide "force 2FA" switch any more (AUTH_MFA_ENFORCE_* and AUTH_MFA_MOBILE_POLICY
+      // are retired); each organisation requires it with its own setting, shown on the organisation page.
       sw('Code also required for older confirmed actions', 'AUTH_STEP_UP_MFA_FOR_LEGACY_ACTIONS', on('AUTH_STEP_UP_MFA_FOR_LEGACY_ACTIONS') ? 'On' : 'Off', 'On', on('AUTH_STEP_UP_MFA_FOR_LEGACY_ACTIONS') ? 'ok' : 'warn'),
       sw('Host routing for workspace addresses', 'WORKSPACE_HOST_ROUTING_ENABLED', on('WORKSPACE_HOST_ROUTING_ENABLED') ? 'On' : 'Off', 'When DNS is ready', 'neutral'),
       sw('__Host- cookie names', 'AUTH_COOKIE_HOST_PREFIX_ENABLED', on('AUTH_COOKIE_HOST_PREFIX_ENABLED') ? 'On' : 'Off', 'On', on('AUTH_COOKIE_HOST_PREFIX_ENABLED') ? 'ok' : 'warn'),

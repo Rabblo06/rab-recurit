@@ -147,7 +147,7 @@ describe('platform-admin grant / remove (R.4: the acting admin\'s own code inlin
   it('Make platform admin: POST { reason, code } (no password) with the shared prompt opted out; the toast reports the server’s real session count', async () => {
     routeGet(get, { '/auth/mfa': { enabled: true }, [`/admin/users/${user().id}/summary`]: { ...user(), sessions: { total: 1, managerWeb: 1, venueManagerApp: 0, staffApp: 0 }, lastSignInProvider: 'password', failedSignIns24h: 0 } });
     post.mockResolvedValue({ data: { granted: true, revokedSessions: 2 } });
-    renderWithQuery(<UserResultCard user={user() as never} meId="me" onReset={jest.fn()} />);
+    renderWithQuery(<UserResultCard user={user() as never} meId="me" />);
     fireEvent.click(screen.getByRole('button', { name: 'Make platform admin' }));
     const dialog = screen.getByRole('dialog');
     fireEvent.change(within(dialog).getByLabelText('Reason (saved to the audit log)'), { target: { value: 'New on-call engineer' } });

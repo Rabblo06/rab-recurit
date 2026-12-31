@@ -27,6 +27,12 @@ function harness(opts: { cacheOn: boolean; delete: Delete }) {
   const manager = {
     findOne: jest.fn(async () => ({ id: 's-other', userId: 'u-1' })),
     createQueryBuilder: () => qb,
+    // #557 (owner H148 (a) / H124 A1): both bulk sign-outs first run the approved §127 cancel of an open own-email change.
+    // Only that statement is accepted here; any other SQL fails the test.
+    query: jest.fn(async (sql: string) => {
+      if (!sql.includes('UPDATE core.email_change_request')) throw new Error(`unexpected SQL: ${sql}`);
+      return [[], 0];
+    }),
   };
   const revoke = jest.fn(async () => {
     order.push('db_revoke');
@@ -46,7 +52,7 @@ function harness(opts: { cacheOn: boolean; delete: Delete }) {
   };
   const auditService = { record: jest.fn(async () => undefined) };
   const env = { get: (k: string) => (k === 'USER_SESSION_CACHE_ENABLED' ? opts.cacheOn : undefined) };
-  const service = new ProfileService(tenantContext as never, refreshTokenService as never, auditService as never, {} as never, {} as never, {} as never, env as never);
+  const service = new ProfileService(tenantContext as never, refreshTokenService as never, auditService as never, {} as never, {} as never, {} as never, env as never, {} as never);
   return { service, order, revoke, auditService, release: () => hung?.() };
 }
 
