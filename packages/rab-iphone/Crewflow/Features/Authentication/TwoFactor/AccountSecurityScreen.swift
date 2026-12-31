@@ -135,7 +135,7 @@ private struct AccountSecurityContent: View {
                 }
             ) { self.flow = nil }
         case .regenerate:
-            RegenerateCodesView(api: model.api, email: email, hasPassword: hasPassword) { self.flow = nil }
+            RegenerateCodesView(api: model.api, email: email) { self.flow = nil }
         }
     }
 

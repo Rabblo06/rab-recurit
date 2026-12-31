@@ -1,8 +1,11 @@
 import SwiftUI
 
-/// M12 (turn off) and M13 (new recovery codes): both need the current
-/// password AND a current code (TOTP or one recovery code) in the same
-/// request (`StepUpReauthService.assertIdentityProof`, requireFactor).
+/// M12 (turn off): the current password AND a current code (TOTP or one
+/// recovery code) in the same request (`StepUpReauthService.assertIdentityProof`,
+/// requireFactor).
+/// M13 (new recovery codes), owner rules R.2 (26 Dec 21:00, like Twenty): a
+/// current authenticator code only. No password, and no recovery code (a backup
+/// code can't create backup codes).
 @MainActor
 final class TwoFactorProofModel: ObservableObject {
     enum Action: Equatable {
@@ -40,8 +43,14 @@ final class TwoFactorProofModel: ObservableObject {
 
     private var trimmedRecovery: String { recoveryCode.trimmingCharacters(in: .whitespacesAndNewlines) }
 
+    /// Turn-off proves the person's identity too; new recovery codes take a
+    /// code only (R.2).
+    var asksPassword: Bool { action == .turnOff }
+    /// "Use a recovery code instead" exists for turn-off only (R.2).
+    var allowsRecoveryCode: Bool { action == .turnOff }
+
     private var factor: String? {
-        if useRecoveryCode {
+        if useRecoveryCode && allowsRecoveryCode {
             let value = trimmedRecovery
             return value.count >= 6 && value.count <= 64 ? value : nil
         }
@@ -49,11 +58,11 @@ final class TwoFactorProofModel: ObservableObject {
     }
 
     var canSubmit: Bool {
-        hasPassword && !password.isEmpty && factor != nil && !busy && outcome == nil
+        (!asksPassword || (hasPassword && !password.isEmpty)) && factor != nil && !busy && outcome == nil
     }
 
     func toggleRecoveryCode() {
-        guard !busy else { return }
+        guard !busy, allowsRecoveryCode else { return }
         useRecoveryCode.toggle()
         error = nil
     }
@@ -69,13 +78,20 @@ final class TwoFactorProofModel: ObservableObject {
                 let signedOut = try await api.disable(currentPassword: password, code: factor)
                 finish(signedOut ? .signedOut : .turnedOff)
             case .regenerate:
-                let codes = try await api.regenerateRecoveryCodes(currentPassword: password, code: factor)
+                let codes = try await api.regenerateRecoveryCodes(code: factor)
+                guard !codes.isEmpty else {
+                    // A 2xx with no codes: the old set may already be gone
+                    // (#579 review L-1). Nothing is resent.
+                    self.error = TwoFactorErrorText.recoveryCodesUncertain
+                    code = ""
+                    return
+                }
                 acknowledged = false
                 finish(.newCodes(codes))
             }
         } catch {
             guard let apiError = error as? APIError else {
-                self.error = TwoFactorErrorText.uncertain
+                self.error = action == .regenerate ? TwoFactorErrorText.recoveryCodesUncertain : TwoFactorErrorText.uncertain
                 return
             }
             if apiError.isCancellation { return }
@@ -86,7 +102,9 @@ final class TwoFactorProofModel: ObservableObject {
             }
             // Includes the uncertain outcomes: nothing is resent. Closing
             // reloads the real status.
-            self.error = TwoFactorErrorText.message(for: error)
+            self.error = action == .regenerate
+                ? TwoFactorErrorText.codeOnlyMessage(for: error)
+                : TwoFactorErrorText.message(for: error)
             code = ""
         }
     }
@@ -138,18 +156,17 @@ struct TurnOffTwoFactorView: View {
 struct RegenerateCodesView: View {
     private let api: TwoFactorAPI
     private let email: String
-    private let hasPassword: Bool
     private let onClose: () -> Void
 
-    init(api: TwoFactorAPI, email: String, hasPassword: Bool, onClose: @escaping () -> Void) {
+    init(api: TwoFactorAPI, email: String, onClose: @escaping () -> Void) {
         self.api = api
         self.email = email
-        self.hasPassword = hasPassword
         self.onClose = onClose
     }
 
     var body: some View {
-        TwoFactorProofScreen(action: .regenerate, api: api, email: email, hasPassword: hasPassword, onClose: onClose)
+        // R.2: no password is asked, so whether the account has one doesn't matter here.
+        TwoFactorProofScreen(action: .regenerate, api: api, email: email, hasPassword: false, onClose: onClose)
     }
 }
 
@@ -209,20 +226,22 @@ private struct TwoFactorProofScreen: View {
                 turnOff ? "Turn off two-factor authentication?" : "Get new recovery codes",
                 message: turnOff
                     ? "Your password will be the only step needed to sign in."
-                    : "Confirm your identity to replace your current recovery codes."
+                    : "Enter the current code from your authenticator app to replace your recovery codes."
             )
-            if model.hasPassword {
-                SecurityField("Current password", isError: model.error != nil) {
-                    PasswordField(
-                        placeholder: "Current password",
-                        text: $model.password,
-                        identifier: "proof.password",
-                        submitLabel: model.useRecoveryCode ? .done : .next,
-                        onSubmit: { if !model.useRecoveryCode { focusCode = true } }
-                    )
+            if model.asksPassword {
+                if model.hasPassword {
+                    SecurityField("Current password", isError: model.error != nil) {
+                        PasswordField(
+                            placeholder: "Current password",
+                            text: $model.password,
+                            identifier: "proof.password",
+                            submitLabel: model.useRecoveryCode ? .done : .next,
+                            onSubmit: { if !model.useRecoveryCode { focusCode = true } }
+                        )
+                    }
+                } else {
+                    SecurityNotice(TwoFactorErrorText.ssoOnly)
                 }
-            } else {
-                SecurityNotice(TwoFactorErrorText.ssoOnly)
             }
             factorInput
             SecurityNotice(
@@ -265,9 +284,11 @@ private struct TwoFactorProofScreen: View {
         } else {
             OTPCodeField(code: $model.code, isError: model.error != nil, identifier: "proof.code", requestFocus: $focusCode)
         }
-        SecurityLinkButton(model.useRecoveryCode ? "Use an authenticator code instead" : "Use a recovery code instead") {
-            model.toggleRecoveryCode()
+        if model.allowsRecoveryCode {
+            SecurityLinkButton(model.useRecoveryCode ? "Use an authenticator code instead" : "Use a recovery code instead") {
+                model.toggleRecoveryCode()
+            }
+            .accessibilityIdentifier("proof.toggleRecovery")
         }
-        .accessibilityIdentifier("proof.toggleRecovery")
     }
 }
