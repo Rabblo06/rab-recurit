@@ -51,7 +51,7 @@ for (const theme of ['light', 'dark'] as const) {
       await expect(card).toHaveScreenshot(s.name, s.opts);
     });
 
-    test('4 Approval · high impact: reason + "Confirm it’s you" note', async ({ page }) => {
+    test('4 Approval · high impact: the reason hint, and Approve waits for a reason', async ({ page }) => {
       await open(page, theme, 'u5approval', 'highImpact');
       const card = page.getByRole('region', { name: 'Update a draft shift' });
       await expect(card.getByText(/affects 14 people/)).toBeVisible();

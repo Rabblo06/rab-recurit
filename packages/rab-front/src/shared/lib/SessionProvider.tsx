@@ -40,6 +40,8 @@ export function SessionBootstrap({ children }: { children: ReactNode }) {
             else markUnavailable();
             return;
           }
+          // §7.7: the session stands; features/auth/AdminProxyGate already replaced the app with its message.
+          if (getLastIdentityFailure() === 'admin-proxy-required') return;
           markUnauthenticated();
           return;
         }
@@ -75,7 +77,8 @@ export function SessionBootstrap({ children }: { children: ReactNode }) {
       // I1: becoming visible is not the person acting; this re-check never extends the idle window.
       bootstrapSession({ background: true }).then((ok) => {
         // Only a confirmed rejection ends the session; an unreachable API leaves this tab as it is.
-        if (!ok && getLastIdentityFailure() !== 'unavailable') clearSessionAndRedirect();
+        const failure = getLastIdentityFailure();
+        if (!ok && failure !== 'unavailable' && failure !== 'admin-proxy-required') clearSessionAndRedirect();
       });
     }
     document.addEventListener('visibilitychange', handleVisibilityChange);
