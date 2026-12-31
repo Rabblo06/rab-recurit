@@ -41,9 +41,17 @@ function uuidFrom(name) {
   const pdf = await renderReportPdf({ kind: 'final-timesheet', data: { ...info, staff, unsigned: true, finalisedByName: 'Morgan Manager011', finalisedAt: '2026-10-20T17:00:00.000Z' } });
   const sha = crypto.createHash('sha256').update(pdf).digest('hex');
 
-  const shifts = (await c.query(`
-    SELECT s.id, s.organisation_id, s.workspace_id, sr.id AS report_id FROM core.shift s LEFT JOIN core.shift_report sr ON sr.shift_id = s.id
-     WHERE s.status = 'completed' AND s.ends_at < now() AND sr.original_file_id IS NULL ORDER BY s.ends_at, s.id`)).rows;
+  // §84 C5: shifts, reports and attendance are in each workspace's own schema (the old core copies are dropped).
+  const schemas = (await c.query(`SELECT schema_name AS s FROM core.workspace_schema_registry WHERE status = 'READY' ORDER BY 1`)).rows.map((r) => r.s);
+  for (const w of schemas) if (!/^workspace_[0-9a-f]{32}$/.test(w)) throw new Error(`unexpected workspace schema name ${w}`);
+  if (!schemas.length) throw new Error('no READY workspace schema (run the seed first)');
+  const shifts = [];
+  for (const w of schemas) {
+    shifts.push(...(await c.query(`
+      SELECT s.id, s.organisation_id, s.workspace_id, s.ends_at, sr.id AS report_id, $1::text AS schema FROM "${w}".shift s LEFT JOIN "${w}".shift_report sr ON sr.shift_id = s.id
+       WHERE s.status = 'completed' AND s.ends_at < now() AND sr.original_file_id IS NULL`, [w])).rows);
+  }
+  shifts.sort((a, b) => a.ends_at - b.ends_at || String(a.id).localeCompare(String(b.id)));
   const work = shifts.map((s) => ({ ...s, newReportId: uuidFrom(`report:${s.id}`), fileId: uuidFrom(`file:${s.id}`), tail: uuidFrom(`key:${s.id}`) }));
   let done = 0;
   await Promise.all(Array.from({ length: 8 }, async () => {
@@ -52,23 +60,27 @@ function uuidFrom(name) {
     while (work.length) {
       const s = work.shift();
       await db.query('BEGIN');
-      const reportId = s.report_id || (await db.query(`INSERT INTO core.shift_report (id, organisation_id, workspace_id, shift_id, status) VALUES ($1,$2,$3,$4,'ready') RETURNING id`, [s.newReportId, s.organisation_id, s.workspace_id, s.id])).rows[0].id;
+      const reportId = s.report_id || (await db.query(`INSERT INTO "${s.schema}".shift_report (id, organisation_id, workspace_id, shift_id, status) VALUES ($1,$2,$3,$4,'ready') RETURNING id`, [s.newReportId, s.organisation_id, s.workspace_id, s.id])).rows[0].id;
       const key = `${prefix}organisations/${s.organisation_id}/workspaces/${s.workspace_id}/reports/${reportId}/${s.tail}.pdf`;
       await s3.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: pdf, ContentType: 'application/pdf', ServerSideEncryption: 'AES256' }));
       await db.query(
         `INSERT INTO core.stored_file (id, organisation_id, workspace_id, kind, resource_type, resource_id, storage_driver, bucket, object_key, original_filename, mime_type, size_bytes, sha256, status)
          VALUES ($1,$2,$3,'FINAL_TIMESHEET_PDF','shift_report',$4,'S3',$5,$6,'original-timesheet.pdf','application/pdf',$7,$8,'AVAILABLE')`,
         [s.fileId, s.organisation_id, s.workspace_id, reportId, bucket, key, pdf.length, sha]);
-      await db.query(`UPDATE core.shift_report SET original_file_id = $1, updated_at = now() WHERE id = $2`, [s.fileId, reportId]);
+      await db.query(`UPDATE "${s.schema}".shift_report SET original_file_id = $1, updated_at = now() WHERE id = $2`, [s.fileId, reportId]);
       await db.query('COMMIT');
       done++;
     }
     await db.end();
   }));
-  const a1 = await c.query(`UPDATE core.attendance SET post_shift_completed_at = clock_out_at + interval '1 hour', post_shift_expired_at = clock_out_at + interval '2 hours', updated_at = now()
-                             WHERE clock_out_at IS NOT NULL AND clock_out_at <= now() - interval '2 hours' AND post_shift_expired_at IS NULL`);
-  const a2 = await c.query(`UPDATE core.attendance SET post_shift_completed_at = clock_out_at + interval '1 hour', updated_at = now()
-                             WHERE clock_out_at IS NOT NULL AND clock_out_at <= now() - interval '1 hour' AND post_shift_completed_at IS NULL`);
-  console.log(JSON.stringify({ templatePdfBytes: pdf.length, shiftsBackfilled: done, attendanceStampedBoth: a1.rowCount, attendanceStampedCompletedOnly: a2.rowCount }));
+  let both = 0;
+  let completedOnly = 0;
+  for (const w of schemas) {
+    both += (await c.query(`UPDATE "${w}".attendance SET post_shift_completed_at = clock_out_at + interval '1 hour', post_shift_expired_at = clock_out_at + interval '2 hours', updated_at = now()
+                             WHERE clock_out_at IS NOT NULL AND clock_out_at <= now() - interval '2 hours' AND post_shift_expired_at IS NULL`)).rowCount;
+    completedOnly += (await c.query(`UPDATE "${w}".attendance SET post_shift_completed_at = clock_out_at + interval '1 hour', updated_at = now()
+                             WHERE clock_out_at IS NOT NULL AND clock_out_at <= now() - interval '1 hour' AND post_shift_completed_at IS NULL`)).rowCount;
+  }
+  console.log(JSON.stringify({ templatePdfBytes: pdf.length, shiftsBackfilled: done, attendanceStampedBoth: both, attendanceStampedCompletedOnly: completedOnly }));
   await c.end();
 })().catch((e) => { console.error('BACKFILL FAILED', e); process.exit(1); });
