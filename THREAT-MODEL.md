@@ -19980,3 +19980,14 @@ reservation was taken on.
   - *Fail closed during the outage:* unchanged. Commands still fail fast (150 ms command timeout, no offline queue, one retry), and every cache falls back to PostgreSQL (`request-path-redis-down.spec.ts`). The realtime gateway still answers 503 + `Retry-After` while the link is down (R1, #462). The jitter only shifts when the connection is re-tried, by at most 199 ms.
   - *Another person's data, auth, money:* not affected. No key, value, ACL or command changes.
 - **Tests:** `redis-connection-profiles.spec.ts`: the jitter bounds (random 0, 0.5 and just under 1), the cap, bad random or attempt inputs never widening the bounds, and a spread check over 1,000 draws.
+## 2026-12-27 — R2 item 6 (web): a mid-stream reset of the real-time stream gets the 0–10 s first-retry spread (owner R2 yes 2026-12-25; branch fix/realtime-web-midstream-reset-jitter; client only, no SQL, no server change)
+
+- **What changed:** `packages/rab-front/src/shared/lib/realtime-client.ts`. A read that fails after the stream connected (an instance crash, an ingress reload, the shutdown drain's `closeAllConnections()` fallback) is now a `reset`, and its FIRST retry is uniform over 0–10 s, like a clean end of stream or a 5xx (R3). Before, it kept the 0.5–1 s first retry, so every tab on a crashed instance came back within one second.
+- **Unchanged on purpose:** a request that never connected (offline, DNS) and the watchdog's own abort of a silent stream keep the 0.5–1 s first retry: one client losing its own link is not a fleet event. Retries after the first keep the exponential backoff (cap 30 s). 429 / 503 Retry-After, the planned `: reconnect` close, and 401/403 (stop, no retry) are unchanged.
+- **Threats:**
+  - *Reconnect storm against a recovering API (availability):* reduced. A fleet-wide reset now spreads its reconnects over 10 s instead of 0.5 s.
+  - *Slower recovery for one user (availability, accepted):* after a reset a tab may wait up to 10 s before reconnecting. It misses no event: the stream only signals a refetch, and the next stream's connect refetches.
+  - *A hostile network forcing slow reconnects:* no new capability. Anyone who can reset the connection can already block it.
+  - *Auth / tenancy:* unchanged. The reconnect is the same cookie-authenticated request, re-authorised by the server every time.
+- **SQL:** none. **Server:** no change.
+- **Tests:** `realtime-client.spec.ts`, describe "R2 item 6": the reset window bounds at random 0 / 0.5 / 0.999, a reset is not the old 0.5–1 s retry, a reset after a held connection is spread, only the first retry is spread, a request that never connected stays 0.5–1 s, the watchdog abort stays 0.5–1 s. Turning the change off fails 6 of them; dropping the watchdog exception fails the watchdog test.
