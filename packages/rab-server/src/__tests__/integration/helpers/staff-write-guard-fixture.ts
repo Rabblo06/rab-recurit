@@ -4,7 +4,8 @@ import { SeededWorkspace } from './workspace-fixtures';
 
 /**
  * Test-only fixture and abuse cases for the ATT-REF-01 staff write guard (core.staff_write_guard on shift_assignment, shift,
- * venue and shift_report), in `core` or the workspace schema of `w`. Seeded as the superuser (the guard lets it through).
+ * venue and shift_report), in the workspace schema of `w` (§84 C5 dropped the core copies). Seeded as the superuser (the guard
+ * lets it through).
  *
  * Venue X (geofence enforced) and venue Y; one job role. Shifts:
  *  - run     (X, in_progress, -2 h .. +6 h): Staff A's confirmed seat, not checked in, with an OPEN attendance; and the
@@ -32,7 +33,7 @@ export interface GuardFixture {
 }
 
 export async function seedStaffWriteGuardFixture(admin: Client, w: SeededWorkspace, schema: string, tag: string): Promise<GuardFixture> {
-  if (schema !== 'core' && schema !== w.schema) throw new Error('fixture schema must be core or the workspace schema');
+  if (schema !== w.schema) throw new Error('fixture schema must be the workspace schema');
   const q = `"${schema}"`;
   const one = async (sql: string, params: unknown[]) => (await admin.query(sql, params)).rows[0].id as string;
   const users = { staffA: '', staffB: '', manager: '', vmX: '', vmY: '', member: '', vmStaff: '' } as Record<GuardFixtureUser, string>;
