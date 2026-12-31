@@ -130,7 +130,9 @@ final class TwoFactorModelTests: XCTestCase {
         XCTAssertEqual(TwoFactorErrorText.message(for: APIError.from(status: 403, payload: payload(stepUpCodeInvalidJSON))), TwoFactorErrorText.wrongProofCode)
         XCTAssertEqual(TwoFactorErrorText.message(for: APIError.offline), TwoFactorErrorText.uncertain)
         XCTAssertEqual(TwoFactorErrorText.message(for: APIError.from(status: 403, payload: payload(#"{"code":"MFA_REQUIRED_BY_POLICY","message":"Two-factor authentication is required for your account and can’t be turned off."}"#))),
-                       "Two-factor authentication is required for your account and can’t be turned off.")
+                       TwoFactorErrorText.requiredByOrganisation)
+        XCTAssertEqual(TwoFactorErrorText.message(for: APIError.from(status: 403, payload: payload(#"{"code":"MFA_REQUIRED_BY_ORGANISATION","message":"x"}"#))),
+                       TwoFactorErrorText.requiredByOrganisation)
     }
 }
 
