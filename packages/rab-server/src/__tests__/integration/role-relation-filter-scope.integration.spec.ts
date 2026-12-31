@@ -12,7 +12,6 @@ import { TenantContextService } from '../../engine/core-modules/tenant/tenant-co
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
-import { withCutoverInactive } from './helpers/hws-fixtures';
 
 /**
  * Security review F4 (0b branch): RoleService.assertRelationsInScopeTx validates the venue / job-role ids of a member role's
@@ -20,15 +19,14 @@ import { withCutoverInactive } from './helpers/hws-fixtures';
  * only mode), never an explicit `core.` table:
  *  (a) an id of the caller's own workspace → the role is created (201);
  *  (b) an id of ANOTHER workspace (same organisation) → refused (400 INVALID_ROLE_DEFINITION), no probing;
- *  (c) an id that exists only in the legacy core copy (with the caller's workspace id) → refused: the routed workspace table
- *      does not have it.
+ *  (c) an id that exists in no workspace → refused: the routed workspace table does not have it (§84 C5 dropped the legacy
+ *      core copy that could once hold such an id).
  */
 const RUN = integrationTestDatabaseReady();
 const describeIfDb = RUN ? describe : describe.skip;
 jest.setTimeout(240_000);
 
 describeIfDb('member role record filters: relation ids are checked in the routed workspace table (F4)', () => {
-  let restoreCutover: (() => Promise<void>) | undefined;
   let app: INestApplication;
   let owner: DataSource;
   let factory: TestIdentityFactory;
@@ -70,10 +68,6 @@ describeIfDb('member role record filters: relation ids are checked in the routed
     await app.init();
     owner = createAdminDataSource();
     await owner.initialize();
-    // Release 0.7.0, why pre-cutover: case (c) plants a legacy row in the core copy, which an activated database fences
-    // read-only.
-    // Removed for this suite only, before its workspaces exist; restored after.
-    restoreCutover = await withCutoverInactive(owner);
     factory = new TestIdentityFactory({
       app,
       dataSource: moduleRef.get(DataSource),
@@ -88,12 +82,11 @@ describeIfDb('member role record filters: relation ids are checked in the routed
   });
 
   afterAll(async () => {
-    await restoreCutover?.();
     await app?.close();
     await owner?.destroy();
   });
 
-  it("own-workspace ids accepted; another workspace's refused; a legacy core-only id refused", async () => {
+  it("own-workspace ids accepted; another workspace's refused; an id in no workspace refused", async () => {
       // The fixtures built each workspace READY on the server path at creation (Part C1); requests route to it.
       const statusOf = async (id: string) => ((await owner.query(`SELECT status FROM core.workspace_schema_registry WHERE workspace_id = $1`, [id])) as Array<{ status: string }>)[0]?.status;
       for (const m of [managerA, managerB]) expect(await statusOf(m.workspaceId!)).toBe('READY');
@@ -106,20 +99,11 @@ describeIfDb('member role record filters: relation ids are checked in the routed
         expect(res.status).toBe(400);
         expect(res.body.code).toBe('INVALID_ROLE_DEFINITION');
       }
+      // (c) an id that exists in no workspace (§84 C5: the legacy core copy that could hold one is gone): the same refusal.
       {
-        // (c) a row only in the legacy core copy, carrying the caller's own workspace id: the routed table does not have it.
-        const legacy = randomUUID();
-        await owner.query(`INSERT INTO core.venue (id, organisation_id, workspace_id, name, type, created_by) VALUES ($1, $2, $3, $4, 'hotel', $5)`, [
-          legacy,
-          managerA.organisationId,
-          managerA.workspaceId,
-          uniq('F4 legacy-only'),
-          managerA.userId,
-        ]);
-        const res = await role(tokenA, [legacy], []);
+        const res = await role(tokenA, [randomUUID()], []);
         expect(res.status).toBe(400);
         expect(res.body.code).toBe('INVALID_ROLE_DEFINITION');
-        await owner.query(`DELETE FROM core.venue WHERE id = $1`, [legacy]);
       }
   });
 });
