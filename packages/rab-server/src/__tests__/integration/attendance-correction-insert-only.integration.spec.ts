@@ -1,9 +1,7 @@
 import 'reflect-metadata';
 import { Client } from 'pg';
 
-import { AttendanceCorrectionInsertOnly1786722110000 } from '../../database/typeorm/core/migrations/1786722110000-AttendanceCorrectionInsertOnly';
 import { integrationTestDatabase, integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
-import { CORE_CORRECTION_GUARD_STATE_SQL } from '../../database/typeorm/workspace-schema/attendance-correction-insert-only-sql';
 import { dropWorkspaceSchema, provisionServerPath, SeededWorkspace, seedWorkspace } from './helpers/workspace-fixtures';
 
 /**
@@ -14,10 +12,8 @@ import { dropWorkspaceSchema, provisionServerPath, SeededWorkspace, seedWorkspac
  * as the table owner) still pass; since AttendanceCorrectionEvidenceRestrict1786722115000 (owner decision 46) deleting the
  * parent attendance is refused instead of cascading the corrections away. Enforced by the database, not by the service.
  *
- * Release 0.7.0: on a database whose HWS cutover is active (the in-band CI database of an HWS-on job), a workspace created now is
- * verified at insertion, so its core copy is read-only (the core fence) and its rows are written to its own schema. The same
- * cases then run against that schema (`S`; its guard is structure level 26) and the core copy is proven read-only for the
- * runtime login. The fence is never lifted for this spec. With the cutover inactive (HWS off) `S` is core.
+ * §84 C5: core.attendance_correction is gone; the rows live only in the workspace's own schema (`S`; its guard is structure
+ * level 26), so every case runs there. The migration's core-copy down()/up() round trip went with the table.
  */
 jest.setTimeout(300_000);
 
@@ -25,7 +21,7 @@ const RUN = integrationTestDatabaseReady();
 const describeIfDb = RUN ? describe : describe.skip;
 const SFX = Math.random().toString(36).replace(/[^a-z]/g, '').slice(0, 6) || 'x';
 
-describeIfDb('S11: core.attendance_correction is insert-only in the database (integration, throwaway database)', () => {
+describeIfDb('S11: attendance_correction is insert-only in the database (integration, throwaway database)', () => {
   const { adminUrl, appUrl } = RUN ? integrationTestDatabase() : ({} as never);
   let admin: Client;
   let app: Client;
@@ -33,10 +29,8 @@ describeIfDb('S11: core.attendance_correction is insert-only in the database (in
   let manager = '';
   let attendanceId = '';
   let correctionId = '';
-  /** Where this workspace's business rows live: core, or its own schema once the cutover is active (set in beforeAll). */
-  let S = 'core';
-  let activated = false;
-  const runnerOf = (c: Client) => ({ isTransactionActive: true, query: async (sql: string, params?: unknown[]) => (await c.query(sql, params as unknown[])).rows }) as never;
+  /** This workspace's own schema, where its business rows live (set in beforeAll). */
+  let S = '';
 
   beforeAll(async () => {
     admin = new Client({ connectionString: adminUrl });
@@ -44,11 +38,8 @@ describeIfDb('S11: core.attendance_correction is insert-only in the database (in
     await admin.connect();
     await app.connect();
     w = await seedWorkspace(admin, `corrins-${SFX}`);
-    activated = (await admin.query(`SELECT EXISTS (SELECT 1 FROM core.hws_cutover_state WHERE workspace_id = $1) AS v`, [w.id])).rows[0].v === true;
-    if (activated) {
-      expect(await provisionServerPath(appUrl, w)).toBe('READY');
-      S = w.schema;
-    }
+    expect(await provisionServerPath(appUrl, w)).toBe('READY');
+    S = w.schema;
     const one = async (sql: string, params: unknown[]) => (await admin.query(sql, params)).rows[0].id as string;
     const user = (label: string) =>
       one(`INSERT INTO core."user"(organisation_id, email, first_name, last_name, status) VALUES ($1, $2, 'CorrIns', $3, 'active') RETURNING id`, [
@@ -90,12 +81,14 @@ describeIfDb('S11: core.attendance_correction is insert-only in the database (in
   });
 
   afterAll(async () => {
-    // The fixtures' core business rows (corrections as the superuser, which the guard lets through), children first.
-    for (const table of ['attendance_correction', 'attendance', 'shift_assignment', 'shift', 'venue', 'job_role', 'staff_profile']) {
-      await admin?.query(`DELETE FROM ${S}.${table} WHERE organisation_id = $1`, [w?.org]).catch(() => undefined);
+    // The fixtures' business rows (corrections as the superuser, which the guard lets through), children first.
+    if (S) {
+      for (const table of ['attendance_correction', 'attendance', 'shift_assignment', 'shift', 'venue', 'job_role', 'staff_profile']) {
+        await admin?.query(`DELETE FROM ${S}.${table} WHERE organisation_id = $1`, [w?.org]).catch(() => undefined);
+      }
     }
     await admin?.query(`DELETE FROM core.manager_profile WHERE organisation_id = $1`, [w?.org]).catch(() => undefined);
-    if (activated && w) {
+    if (w) {
       await dropWorkspaceSchema(admin, w.schema).catch(() => undefined);
       await admin.query(`UPDATE core.workspace_schema_registry SET status = 'FAILED', module_version = LEAST(module_version, 20) WHERE workspace_id = $1`, [w.id]).catch(() => undefined);
     }
@@ -128,26 +121,6 @@ describeIfDb('S11: core.attendance_correction is insert-only in the database (in
          FROM pg_roles r WHERE r.rolname = current_user`,
     );
     expect(rows[0]).toMatchObject({ who: 'crewflow_owner', owner_member: true, su: false, bypass: false });
-  });
-
-  it('cutover active: the core copy is read-only for the runtime login (core fence, 42501); cutover inactive: the rows are in core', async () => {
-    if (!activated) {
-      expect(S).toBe('core');
-      return;
-    }
-    const refused = await asManager(() =>
-      app
-        .query(
-          `INSERT INTO core.attendance_correction (organisation_id, workspace_id, attendance_id, field, old_value, new_value, reason, corrected_by)
-           VALUES ($1, $2, gen_random_uuid(), 'breakMinutes', '30', '45', 'a write to the read-only core copy', $3)`,
-          [w.org, w.id, manager],
-        )
-        .then(
-          () => ({ code: 'ok', message: '' }),
-          (e: { code?: string; message?: string }) => ({ code: e.code ?? 'error', message: e.message ?? '' }),
-        ),
-    );
-    expect(refused).toEqual({ code: '42501', message: expect.stringContaining('its core copy is read-only') });
   });
 
   it('the Manager can read the correction (the guard does not hide rows)', async () => {
@@ -238,30 +211,8 @@ describeIfDb('S11: core.attendance_correction is insert-only in the database (in
     expect((await admin.query(`SELECT count(*)::int AS n FROM ${S}.attendance WHERE id = $1`, [attendanceId])).rows[0].n).toBe(1);
   });
 
-  it('zero rows from the correction table (core, or the workspace schema once activated) with no tenant context bound (runtime login)', async () => {
+  it('zero rows from the workspace correction table with no tenant context bound (runtime login)', async () => {
     const { rows } = await app.query(`SELECT count(*)::int AS n FROM ${S}.attendance_correction`);
     expect(Number(rows[0].n)).toBe(0);
-  });
-
-  it('down() drops the three triggers and up() restores them (rolled back); a re-run of up() is a no-op', async () => {
-    const migration = new AttendanceCorrectionInsertOnly1786722110000();
-    const names = async () => (await admin.query(CORE_CORRECTION_GUARD_STATE_SQL)).rows.map((r) => `${r.name}:${r.tgtype}:${r.fn}`);
-    const before = await names();
-    expect(before).toEqual([
-      'attendance_correction_insert_only_delete:10:core.owner_login_grant_parity_guard()',
-      'attendance_correction_insert_only_truncate:34:core.owner_login_grant_parity_guard()',
-      'attendance_correction_insert_only_update:18:core.owner_login_grant_parity_guard()',
-    ]);
-    await admin.query('BEGIN');
-    try {
-      await migration.down(runnerOf(admin));
-      expect(await names()).toEqual([]);
-      await migration.up(runnerOf(admin));
-      await migration.up(runnerOf(admin));
-      expect(await names()).toEqual(before);
-    } finally {
-      await admin.query('ROLLBACK');
-    }
-    expect(await names()).toEqual(before);
   });
 });
