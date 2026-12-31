@@ -17421,6 +17421,60 @@ move to a free one. Unit `organisation-onboarding-slug.spec.ts`: exactly 50 quer
 the `org-` prefix (including the bare stems `API`/`WWW`/`Crewflow` on the first query); the exact-label `-2`; the
 `organisation` fallback.
 
+## 2026-12-28 — Q4: the staff clock-in holds the shift row FOR KEY SHARE; shift cancel takes it FOR UPDATE before its claim (SQL-REVIEW §138, owner H154; branch feat/q4-clockin-key-share; no migration)
+
+- **Why:** when a roster clocks in at shift start, every clock-in queued on the shift row's FOR UPDATE. B3's single-shift test (#590) measured p95 7.8 s for 200 staff on one shift, against 4.0 s spread over 100 shifts, with 8 `tuple` lock waiters for the whole burst. The owner's Q4 rule: if it shows queuing, do the FOR KEY SHARE change.
+- **What changes (two statements, exactly as §138):**
+  - `AttendanceService.clockIn`: the shift row lock is `SELECT 1 FROM <shift> WHERE id = $1 FOR KEY SHARE` (`keyShareShiftRow`). It was the TypeORM `pessimistic_write` (FOR UPDATE).
+  - `SchedulingService.cancel`: the existing `lockShiftRow` text (`SELECT status FROM <shift> WHERE id = $1 AND organisation_id = $2 FOR UPDATE`) runs after the ownership check and before the claim. The claim uses the status read under that lock. The claim's own text is unchanged.
+- **Asset:** attendance (paid hours) on a cancelled, completed or re-QR'd shift; the shift state machine.
+- **Threat: a clock-in interleaving with a shift change it must see.** FOR KEY SHARE conflicts only with FOR UPDATE, and with an UPDATE that changes a key column (`id`, `(id, workspace_id)`), which no writer does. So any writer that only runs a plain UPDATE would no longer wait for an in-flight clock-in. Shift cancel was exactly that: a plain read, then a non-key compare-and-set. On a running shift, a clock-in could have committed an attendance after the cancel had committed, on a shift it never saw cancelled. Today's FOR UPDATE prevents that. **Control:** cancel now takes the row FOR UPDATE first. Every other writer a clock-in must not interleave with already did: completion (`completeShiftIfSettled`), QR rotation, offer send/confirm/headcount/booking cancel, and the report seat actions. The source pins in `clock-in-shift-lock.spec.ts` keep them that way. The draft-only writers (publish, draft edit, archive, restore) are excluded on purpose, because a draft has no confirmed seat.
+- **Why not FOR SHARE:** first-wave clock-ins would deadlock. Each would hold SHARE, and each then flips the shift to `in_progress` with a non-key UPDATE, which conflicts with the other's SHARE (40P01).
+- **Unchanged:**
+  - The seat stays FOR UPDATE.
+  - The unique keys still stop a double clock-in.
+  - The manager clock-in and record-attendance paths keep FOR UPDATE (stricter).
+  - The parent-first lock order (shift, then seat) is unchanged, so no new deadlock cycle is introduced.
+  - RLS: a row lock checks the UPDATE policy's USING, the same as FOR UPDATE. Outside the tenant it locks 0 rows, and the clock-in still answers 404.
+  - `organisationId` comes from the session only; 404-not-403 holds; no migration, grant or policy change; worked minutes (`@rab/shared` duration.ts) are untouched; A1–A12 are untouched.
+- **Residual (the writer waits for a gap in the rush; corrected 2026-12-29 after the H154 review, M-2):**
+  - **Later clock-ins do NOT queue behind a waiting writer.** A FOR UPDATE writer that arrives mid-burst (a cancel, a QR rotation, or a completion from a clock-out) waits for the clock-ins in flight. While it waits, every new clock-in's FOR KEY SHARE is still granted at once: PostgreSQL grants a non-conflicting row lock without sleeping, so the new clock-in passes the waiting writer. Test 2a shows exactly this. So the cancel or rotation waits until there is a gap in the rush, with no clock-in in flight. It does not wait for one clock-in transaction.
+  - **Every clock-in admitted meanwhile is recorded before the cancel.** It commits first and is a valid attendance on a shift that is cancelled a moment later. `cancelled_at = now()` is the cancel transaction's start time, from before its lock wait, so `clock_in_at > cancelled_at` is possible. It was already possible by milliseconds under the old FOR UPDATE queue; the window is now as long as the rush. No clock-in commits after the cancel: the owner's points 2 and 3 hold. Test 2a asserts that the clock-ins admitted during the wait have `clockInAt` later than `cancelledAt`. Test 2d asserts the invariant that does hold: every recorded `clock_in_at` is earlier than the moment the cancel answered.
+  - **A rush with no gap for 30 s: 409 SHIFT_BUSY (option A0, owner 2026-12-29 13:30).**
+    - What happens: the runtime `statement_timeout` (30 s, `PG_RUNTIME_STATEMENT_TIMEOUT_MS`) cancels the waiting lock statement with 57014. node-postgres's client `query_timeout` has the same 30 s default and can fire a moment earlier with "Query read timeout" and no SQLSTATE.
+    - The answer: `lockOrShiftBusy` (scheduling/utils/shift-busy.ts) turns either error, raised only by the cancel's `lockShiftRow` or the rotation's lock statement, into 409 `SHIFT_BUSY` with the text "Staff are clocking in on this shift right now. Try again in a few seconds." It is no longer a 500.
+    - Nothing is written: the transaction rolls back. The manager retries after the rush.
+    - Every other error is rethrown unchanged. This includes a deadlock, which stays a 500 and is never disguised as busy.
+    - There is no SQL change.
+    - Real bursts last seconds: 200 staff on one shift finished in 5.5 s in the #590 run.
+  - **The same applies to a QR rotation (review L-1).** The old QR keeps working until the rotation gets its gap. A clock-out that completes the shift also waits in `completeShiftIfSettled`, holding its own seat and attendance rows.
+  - **Owner decision (H172, 2026-12-29 13:30):**
+    - take A0 now;
+    - B1, the advisory shift gate in SQL-REVIEW §157, follows on its own branch after review, before 2 January, so that nobody can clock in after a cancel;
+    - the options are in C:/rab-ai-wt/plan-docs/h154-cancel-options.md.
+- **Tests:**
+  - `clock-in-shift-lock.spec.ts`: both statement texts, byte for byte; clockIn takes FOR KEY SHARE before the seat's FOR UPDATE and no shift FOR UPDATE; the manager paths stay FOR UPDATE; cancel locks after the ownership check and before the claim, with the claim text unchanged; every other non-draft shift writer locks first.
+  - `attendance-abuse-cases.integration.spec.ts` "Q4 shift-row lock", on real PostgreSQL with a second connection holding the other side's lock:
+    - a clock-in does not wait for another in-flight clock-in;
+    - two first clock-ins at once both succeed, with no deadlock;
+    - a cancel waits for an in-flight clock-in;
+    - a clock-in waits for an in-flight cancel, then gets 409 with no attendance;
+    - completion's lock waits for an in-flight clock-in;
+    - owner H154 roster proofs, with 12 staff on one shift:
+      - 1: every clock-in finishes while another clock-in holds the row;
+      - 2a: a cancel waits, clock-ins admitted during its wait succeed (recorded before it), later ones get 409;
+      - 2b: an in-flight cancel makes every clock-in a clean 409;
+      - 2c: an unscripted rush with a cancel, before and after the first clock-in;
+      - 2d: randomised rounds, where every recorded `clock_in_at` is earlier than the cancel's answer;
+      - 3: nobody clocks in after the cancel;
+      - 4: two clock-ins per member at once, exactly one each, no deadlock;
+    - a clock-in into a shift that has just completed gets 409;
+    - a QR rotation waits for an in-flight clock-in: a clock-in admitted during the wait still uses the old QR, and after the rotation commits the old QR is refused (`revoked`) and the new one accepted.
+    - A0: a cancel, and separately a QR rotation, that waits out the statement timeout behind a held clock-in gets 409 `SHIFT_BUSY`. The shift and its `qr_version` are unchanged, and a retry after the gap succeeds. Unit: `shift-busy.spec.ts` covers 57014 and the client timeout, raw and wrapped by TypeORM, and checks that every other error (40P01, 55P03, 23505, 40001, 08006) is rethrown unchanged. A source pin checks that the cancel and rotation locks run through `lockOrShiftBusy`.
+  - ci-twenty-tests runs the "Q4 shift-row lock" describe on PostgreSQL 16, 17 and 18.
+  - Unchanged and still required: the existing double clock-in, simultaneous clock-in, cancelled-shift and QR-rotation tests in the same file.
+  - The queuing numbers for the owner come from B3's #590 harness, re-run on this branch at 50 and 200 staff on one shift. Runs 52263221839 (before) and 52263225621 (after) measured lock waiter-seconds at 200 on one shift falling from 61.3 to 1.3, and the single-shift / control p95 ratio falling from 1.95 to 0.89.
+
 ## 2026-12-27 — First sign-up becomes the platform admin: the public first-run route (owner decisions H66/H90 (a); SQL TW-11 approved as SQL-REVIEW-DB-PRS.md §117; branch tw-be/pr5-first-run-admin; ADMIN-SIGNIN-LIKE-TWENTY Row 1, PR 5)
 
 - **Surface:** `GET /rest/v1/auth/first-run` → `{ open }` and `POST /rest/v1/auth/first-run` → 201 `{ managerLoginUrl }` or 404 (`modules/identity/first-run/**`); the web page `/first-run` (`rab-front/src/features/auth/first-run/**`); migration `FirstRunPlatformAdmin1786724830000` with two new SECURITY DEFINER functions, `core.first_run_is_open()` and `core.first_run_create_platform_admin(...)`. **Removed:** the API's boot-time bootstrap (`PlatformAdminBootstrapOnBoot`) and the `BOOTSTRAP_ADMIN_EMAIL` / `_FIRST_NAME` / `_LAST_NAME` / `_ORG_SLUG` / `_ORG_NAME` keys (compose files, env examples, docs, e2e). The `bootstrap-admin` command stays for operators and now reads `--email` / `--first-name` / `--last-name` / `--org-slug` / `--org-name` flags (§117 Q2, option 1); `core.bootstrap_first_platform_admin` is unchanged.

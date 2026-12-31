@@ -3,7 +3,7 @@ import { effectiveAssignmentBreakMinutes } from '../../scheduling/utils/assignme
 import { beginAssistantRead } from '../../../engine/utils/assistant-read.util';
 import { effectiveAssignmentTime, assignmentTimeSql, ScheduledWindow } from '../../scheduling/utils/assignment-time';
 import { lateArrivalMetadata, noShowFlagKeySql, provisionalNoShowSql } from './no-show-policy';
-import { completeShiftIfSettled } from '../../scheduling/utils/complete-shift-if-settled';
+import { completeShiftIfSettled, keyShareShiftRow } from '../../scheduling/utils/complete-shift-if-settled';
 import { effectiveRoleSql, staffRoleJoinSql } from '../../scheduling/utils/staff-role';
 import {
   assertSafePence,
@@ -576,7 +576,10 @@ export class AttendanceService {
       const staffProfile = await this.ownStaffProfile(manager, ctx);
 
       // Same parent-first lock order as offer confirmation/cancellation. Re-read assignment after the lock.
-      await manager.findOne(Shift, { where: { id: dto.shiftId }, lock: { mode: 'pessimistic_write' } });
+      // Q4 (SQL-REVIEW §138, owner H154): the shift row is held FOR KEY SHARE, not FOR UPDATE, so a roster clocking in
+      // together no longer queues on one row. Every shift writer this must not interleave with (cancel, completion, QR
+      // rotation, the offer paths) takes FOR UPDATE first, which still conflicts with this. The seat stays FOR UPDATE.
+      await keyShareShiftRow(manager, dto.shiftId);
       const assignment = await manager.findOne(ShiftAssignment, {
         where: { shiftId: dto.shiftId, staffProfileId: staffProfile.id },
         lock: { mode: 'pessimistic_write' },
