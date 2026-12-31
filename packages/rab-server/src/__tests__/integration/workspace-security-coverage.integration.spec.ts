@@ -122,13 +122,14 @@ describeIfDb('F4: workspace schemas are covered by check-rls-coverage and the po
     {
       label: 'an extra grant to the runtime role (DELETE on payroll rows)',
       breakIt: (s) => `GRANT DELETE ON ${s}.payroll_record TO crewflow_app`,
-      rls: /\.payroll_record: extra grant crewflow_app:DELETE:false/,
+      // §84 C5: grants are compared with the reviewed workspace template (security-posture golden), one line per grantee.
+      rls: /\.payroll_record: extra grant ws\|acl\|payroll_record\|crewflow_app\|DELETE,INSERT,SELECT \(not in the reviewed workspace template\)$/,
       posture: /^\+ ws\|acl\|payroll_record\|crewflow_app\|DELETE,INSERT,SELECT$/,
     },
     {
       label: 'a grant to PUBLIC',
       breakIt: (s) => `GRANT SELECT ON ${s}.staff_profile TO PUBLIC`,
-      rls: /\.staff_profile: extra grant PUBLIC:SELECT:false/,
+      rls: /\.staff_profile: extra grant ws\|acl\|staff_profile\|PUBLIC\|SELECT \(not in the reviewed workspace template\)$/,
       posture: /^\+ ws\|acl\|staff_profile\|PUBLIC\|SELECT$/,
     },
     {
