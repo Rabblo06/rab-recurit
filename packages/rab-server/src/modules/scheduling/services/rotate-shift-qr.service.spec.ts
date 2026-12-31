@@ -1,6 +1,7 @@
 import { ConflictException } from '@nestjs/common';
 
 import { bindBusinessSchema, unbindBusinessSchema } from '../../../engine/core-modules/tenant/business-tables';
+import { shiftGateExclusiveSql } from '../utils/complete-shift-if-settled';
 import { SchedulingService } from './scheduling.service';
 import { rotateShiftQrStatements } from './rotate-shift-qr.sql';
 
@@ -23,6 +24,9 @@ describe('SchedulingService.rotateShiftQr — M2 fails closed', () => {
 
   function serviceWithLockResult(lockRows: unknown[]) {
     const queries: string[] = [];
+    // #604 H154 B1: the shift gate (exclusive) is closed before the row lock. Its text is the one the code builds for this
+    // same bound manager (shiftGateExclusiveSql, pinned verbatim by clock-in-shift-lock.spec.ts); no SQL is written here.
+    let gateSql: string | undefined;
     const manager = {
       // A live (fake) transaction, bound to core as a binder would bind it (C2 businessTables(manager)).
       queryRunner: { isReleased: false, isTransactionActive: true },
@@ -30,6 +34,9 @@ describe('SchedulingService.rotateShiftQr — M2 fails closed', () => {
       findOneByOrFail: jest.fn(async () => ({ ...shift })),
       query: jest.fn(async (sql: string) => {
         queries.push(sql);
+        // What the gate statement returns: one row per visible shift (pg_advisory_xact_lock is void, read as ''), none
+        // when no row is visible, as for the missing locked row.
+        if (sql === gateSql) return lockRows.length > 0 ? [{ pg_advisory_xact_lock: '' }] : [];
         if (sql === LOCK_SQL) return lockRows;
         if (sql === UPDATE_SQL) return [[{ qr_version: 2 }], 1];
         throw new Error(`unexpected query: ${sql}`);
@@ -37,6 +44,7 @@ describe('SchedulingService.rotateShiftQr — M2 fails closed', () => {
     };
     bindBusinessSchema(manager as never, 'core', null);
     bound.push(manager);
+    gateSql = shiftGateExclusiveSql(manager as never);
     const audit = { record: jest.fn() };
     const service = Object.create(SchedulingService.prototype) as SchedulingService;
     Object.assign(service, {
@@ -45,7 +53,7 @@ describe('SchedulingService.rotateShiftQr — M2 fails closed', () => {
       tenantContext: { runInWorkspaceContext: jest.fn(async (_ctx: unknown, fn: (m: unknown) => unknown) => fn(manager)) },
       auditService: audit,
     });
-    return { service, queries, audit };
+    return { service, queries, audit, gateSql, query: manager.query };
   }
 
   it.each([
@@ -53,18 +61,20 @@ describe('SchedulingService.rotateShiftQr — M2 fails closed', () => {
     ['an unreadable end ([{ not_ended: null }])', [{ id: 'shift-1', not_ended: null }]],
     ['an ended shift ([{ not_ended: false }])', [{ id: 'shift-1', not_ended: false }]],
   ])('%s → 409 SHIFT_ENDED, no compare-and-set, no audit', async (_label, lockRows) => {
-    const { service, queries, audit } = serviceWithLockResult(lockRows);
+    const { service, queries, audit, gateSql, query } = serviceWithLockResult(lockRows);
     const refusal = service.rotateShiftQr(ctx, shift.id);
     await expect(refusal).rejects.toBeInstanceOf(ConflictException);
     await expect(refusal).rejects.toMatchObject({ response: { code: 'SHIFT_ENDED' } });
-    expect(queries).toEqual([LOCK_SQL]);
+    expect(queries).toEqual([gateSql, LOCK_SQL]);
+    expect(query).toHaveBeenNthCalledWith(1, gateSql, [shift.id, ctx.organisationId]);
     expect(audit.record).not.toHaveBeenCalled();
   });
 
   it('control: not_ended === true proceeds to the compare-and-set and the audit', async () => {
-    const { service, queries, audit } = serviceWithLockResult([{ id: 'shift-1', not_ended: true }]);
+    const { service, queries, audit, gateSql, query } = serviceWithLockResult([{ id: 'shift-1', not_ended: true }]);
     await service.rotateShiftQr(ctx, shift.id);
-    expect(queries).toEqual([LOCK_SQL, UPDATE_SQL]);
+    expect(queries).toEqual([gateSql, LOCK_SQL, UPDATE_SQL]);
+    expect(query).toHaveBeenNthCalledWith(1, gateSql, [shift.id, ctx.organisationId]);
     expect(audit.record).toHaveBeenCalledTimes(1);
   });
 });
