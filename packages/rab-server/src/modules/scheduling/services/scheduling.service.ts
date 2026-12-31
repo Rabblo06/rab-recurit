@@ -6,7 +6,7 @@ import { ListSentShiftsDto, SentShiftView } from '../dto/list-sent-shifts.dto';
 import { isJobRoleInScope } from '../utils/job-role-scope';
 import { assertPayRateSet, PayRateRequiredException } from '../utils/pay-rate-rules';
 import { utcDayRange } from '../utils/utc-day-range';
-import { lockShiftRow } from '../utils/complete-shift-if-settled';
+import { closeShiftGate, lockShiftRow } from '../utils/complete-shift-if-settled';
 import { lockOrShiftBusy } from '../utils/shift-busy';
 import { markShiftRateResolved } from '../../staff/services/staff-role-rate-resolution';
 import { validateAssignmentTime, effectiveAssignmentBreakMinutes, assignmentEnvelope, defaultAssignmentTime } from '../utils/assignment-time';
@@ -542,7 +542,10 @@ export class SchedulingService {
       // Row lock first, then the compare-and-set on the values read above (rotate-shift-qr.sql.ts): a concurrent rotation
       // or status change is a clean 409, and a rotation that waited on the pre-shift report's lock writes its updated_at
       // after that report's generation stamp, so the report is regenerated with the new QR (QR review M1).
+      // H154 B1 (SQL-REVIEW §157): close the shift gate first, so no clock-in that starts from now on is admitted with the
+      // QR this rotation revokes; it waits only for the clock-ins already in flight.
       // H154 A0: a rotation that waits out the statement timeout behind a clock-in rush is a clean 409 SHIFT_BUSY, not a 500.
+      await lockOrShiftBusy(() => closeShiftGate(manager, ctx.organisationId!, id));
       const [locked] = (await lockOrShiftBusy(() => manager.query(rotateShiftQrLockSql(manager), [id]))) as Array<{ id: string; not_ended: boolean | null }>;
       // Owner decision M2 (2026-11-15): never after the shift's end (database clock). The pre-shift report is only
       // regenerated while the shift has not ended, so a rotation then would revoke the printed QR with no replacement
@@ -1096,7 +1099,10 @@ export class SchedulingService {
       // commit after a cancel it never waited for. FOR UPDATE conflicts with FOR KEY SHARE: the cancel waits for every
       // in-flight clock-in, and a clock-in arriving now waits for the cancel and then reads `cancelled` (409). The claim
       // below uses the status read under this lock.
+      // H154 B1 (SQL-REVIEW §157): close the shift gate first. From now on no clock-in is admitted: those already in flight
+      // finish, every later one waits behind this cancel and then reads `cancelled` (409).
       // H154 A0: waiting out the statement timeout (a rush with no gap) is a clean 409 SHIFT_BUSY, not a 500; nothing is written.
+      await lockOrShiftBusy(() => closeShiftGate(manager, ctx.organisationId!, id));
       const lockedStatus = await lockOrShiftBusy(() => lockShiftRow(manager, ctx.organisationId!, id));
       if (lockedStatus === null) throw new NotFoundException('Shift not found.');
       shift.status = lockedStatus as Shift['status'];

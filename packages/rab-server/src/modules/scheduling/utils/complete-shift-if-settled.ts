@@ -53,6 +53,45 @@ export async function keyShareShiftRow(manager: EntityManager, shiftId: string):
 }
 
 /**
+ * H154 B1 (SQL-REVIEW §157, §159): the shift gate, a transaction-level advisory lock keyed `shift-gate:<shift id>`. Every
+ * clock-in takes it SHARED (`shiftGateSharedSql`): the staff clock-in before its FOR KEY SHARE on the shift row, and the two
+ * manager paths that create a clock-in (clock-in on behalf, record attendance; owner 2026-12-29 15:15) before their report
+ * lock and shift-row FOR UPDATE. The shift cancel and the QR
+ * rotation take it EXCLUSIVE (`shiftGateExclusiveSql`) before their FOR UPDATE. Shared requests never conflict, so a roster
+ * still clocks in without queuing. PostgreSQL's lock manager queues a new request behind a WAITING conflicting one (no
+ * overtaking, unlike row locks), so once a cancel or rotation waits for the gate, every clock-in that starts after it waits
+ * behind it and then reads the new state (cancelled: 409; rotated: the old QR is `revoked`). The writer waits only for the
+ * clock-ins already in flight. Lock order everywhere: gate, then shift row, then seat. The function runs only for a row
+ * the caller can see (RLS on `shift`) in the caller's own organisation (`organisation_id = $2`, from the session; owner
+ * 2026-12-29 15:15), so a shift id of another organisation takes no gate. Exact texts, pinned by
+ * clock-in-shift-lock.spec.ts; the table name is `businessTables(manager)` (a code constant).
+ */
+export function shiftGateSharedSql(manager: EntityManager): string {
+  const t = businessTables(manager);
+  return `SELECT pg_advisory_xact_lock_shared(hashtextextended('shift-gate:' || id::text, 0)) FROM ${t.shift} WHERE id = $1 AND organisation_id = $2`;
+}
+
+/** The writers' side of the gate (see `shiftGateSharedSql`): `$1` the shift id, `$2` the organisation id. */
+export function shiftGateExclusiveSql(manager: EntityManager): string {
+  const t = businessTables(manager);
+  return `SELECT pg_advisory_xact_lock(hashtextextended('shift-gate:' || id::text, 0)) FROM ${t.shift} WHERE id = $1 AND organisation_id = $2`;
+}
+
+/**
+ * A clock-in passes the gate (shared): `organisationId` from the verified session, never from the client. Before every
+ * other lock of the path (the staff clock-in's `keyShareShiftRow`, the manager paths' report lock and shift FOR UPDATE),
+ * never after one (the reverse order would deadlock against a cancel).
+ */
+export async function passShiftGate(manager: EntityManager, organisationId: string, shiftId: string): Promise<void> {
+  await manager.query(shiftGateSharedSql(manager), [shiftId, organisationId]);
+}
+
+/** A cancel or QR rotation closes the gate (exclusive). Before its shift-row FOR UPDATE. */
+export async function closeShiftGate(manager: EntityManager, organisationId: string, shiftId: string): Promise<void> {
+  await manager.query(shiftGateExclusiveSql(manager), [shiftId, organisationId]);
+}
+
+/**
  * The open-seat predicate on `shift_assignment sa` (the one definition; `countOpenSeats` and the one-off repair command
  * `shift:complete-settled` use it). `manager` is the caller's bound transaction manager: the job_offer sub-selects are
  * schema-qualified through its `businessTables(manager)`. `statusesParam` is the 1-based index of the bound `OPEN_SEAT_STATUSES` parameter (a
