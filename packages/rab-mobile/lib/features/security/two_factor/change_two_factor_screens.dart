@@ -64,30 +64,29 @@ class TurnOffTwoFactorScreen extends StatelessWidget {
 
 /// Design state `regenerate` (M13 input): replace the recovery codes. Same
 /// proof as turning off; the new set opens on [RecoveryCodesScreen].
+/// Owner rules R.2 (26 Dec 21:00, like Twenty): new recovery codes need only a
+/// current code from the authenticator app. No password, and no recovery code
+/// (a backup code can't create backup codes), so an account that signs in with
+/// Google or Microsoft can do this on the phone too.
 class RegenerateCodesScreen extends StatelessWidget {
-  const RegenerateCodesScreen({
-    super.key,
-    required this.api,
-    required this.hasPassword,
-  });
+  const RegenerateCodesScreen({super.key, required this.api});
   final TwoFactorApi api;
-  final bool hasPassword;
 
   @override
   Widget build(BuildContext context) => _ProofScreen(
-    hasPassword: hasPassword,
+    hasPassword: false,
+    identity: false,
+    allowRecovery: false,
     glyph: SecurityGlyph.key,
     title: 'Get new recovery codes',
-    body: 'Confirm your identity to replace your current recovery codes.',
+    body:
+        'Enter the current code from your authenticator app to replace your recovery codes.',
     warning:
         'All previous recovery codes will stop working. Save your new set.',
     actionLabel: 'Generate new codes',
     actionKind: SecurityButtonKind.primary,
-    submit: (password, code) async {
-      final codes = await api.regenerateRecoveryCodes(
-        currentPassword: password,
-        code: code,
-      );
+    submit: (_, code) async {
+      final codes = await api.regenerateRecoveryCodes(code: code);
       if (!context.mounted) return;
       await Navigator.of(context).pushReplacement(
         MaterialPageRoute<void>(
@@ -103,6 +102,8 @@ typedef _Submit = Future<void> Function(String? password, String code);
 class _ProofScreen extends StatefulWidget {
   const _ProofScreen({
     required this.hasPassword,
+    this.identity = true,
+    this.allowRecovery = true,
     required this.glyph,
     required this.title,
     required this.body,
@@ -113,6 +114,14 @@ class _ProofScreen extends StatefulWidget {
   });
 
   final bool hasPassword;
+
+  /// Whether the action also proves the person's identity (the password, or
+  /// the web-only SSO re-authentication). False for new recovery codes (R.2).
+  final bool identity;
+
+  /// Whether "Use a recovery code instead" is offered. False for new recovery
+  /// codes (R.2).
+  final bool allowRecovery;
   final SecurityGlyph glyph;
   final String title;
   final String body;
@@ -144,9 +153,11 @@ class _ProofScreenState extends State<_ProofScreen> {
   String get _proofCode =>
       _useRecovery ? _recovery.text.trim().toUpperCase() : _code.text;
 
+  bool get _askPassword => widget.identity && widget.hasPassword;
+
   bool get _ready =>
       !_busy &&
-      (!widget.hasPassword || _password.text.isNotEmpty) &&
+      (!_askPassword || _password.text.isNotEmpty) &&
       (_useRecovery
           ? _recovery.text.trim().length >= OtpCodeField.length
           : _code.text.length == OtpCodeField.length);
@@ -158,15 +169,13 @@ class _ProofScreenState extends State<_ProofScreen> {
       _failure = null;
     });
     try {
-      await widget.submit(
-        widget.hasPassword ? _password.text : null,
-        _proofCode,
-      );
+      await widget.submit(_askPassword ? _password.text : null, _proofCode);
     } catch (error) {
       if (!mounted) return;
       final failure = TwoFactorFailure.from(
         error,
         hasPassword: widget.hasPassword,
+        identity: widget.identity,
       );
       setState(() {
         _busy = false;
@@ -194,7 +203,7 @@ class _ProofScreenState extends State<_ProofScreen> {
       body: [
         SecurityEmblem(widget.glyph),
         SecurityHeading(title: widget.title, body: widget.body),
-        if (widget.hasPassword)
+        if (_askPassword)
           SecurityTextField(
             fieldKey: const ValueKey('current-password'),
             label: 'Current password',
@@ -234,21 +243,23 @@ class _ProofScreenState extends State<_ProofScreen> {
                   () => _clearFieldError(TwoFactorFailureField.code),
                 ),
               ),
-            const SizedBox(height: 4),
-            Align(
-              alignment: Alignment.centerLeft,
-              child: SecurityLink(
-                label: _useRecovery
-                    ? 'Use an authenticator code instead'
-                    : 'Use a recovery code instead',
-                onPressed: _busy
-                    ? null
-                    : () => setState(() {
-                        _useRecovery = !_useRecovery;
-                        _clearFieldError(TwoFactorFailureField.code);
-                      }),
+            if (widget.allowRecovery) ...[
+              const SizedBox(height: 4),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: SecurityLink(
+                  label: _useRecovery
+                      ? 'Use an authenticator code instead'
+                      : 'Use a recovery code instead',
+                  onPressed: _busy
+                      ? null
+                      : () => setState(() {
+                          _useRecovery = !_useRecovery;
+                          _clearFieldError(TwoFactorFailureField.code);
+                        }),
+                ),
               ),
-            ),
+            ],
           ],
         ),
         if (failure != null)
