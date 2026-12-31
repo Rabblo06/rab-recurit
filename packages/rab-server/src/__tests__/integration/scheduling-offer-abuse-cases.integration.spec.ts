@@ -34,7 +34,7 @@ import { TestIdentityFactory } from './helpers/test-identities';
 import { generateFixturePassword } from './helpers/fixture-password';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
-import { businessSchema, businessTable, businessTableOf, siblingTable } from './helpers/hws-fixtures';
+import { businessSchema, businessTable, businessTableOf, readyBusinessTables, siblingTable } from './helpers/hws-fixtures';
 
 /**
  * Scheduling + offer abuse-case suite (rab-workforce-architecture.md §1.2,
@@ -974,24 +974,29 @@ describeIfDb('scheduling + offer abuse cases (integration)', () => {
 
   describe('row-level security — the fail-closed guarantee', () => {
     it('a query with no tenant context bound returns zero rows for every new scheduling table', async () => {
-      // search_path must still be bound to 'core' for these schema-less entities to resolve AT
+      // search_path must still be bound (to a workspace schema, §84 C5) for these schema-less entities to resolve AT
       // ALL (HWS Part 2 removed coreDataSourceOptions' static default) — deliberately NOT binding
       // any rab.* GUC alongside it, so this isolates exactly what the test's name says: RLS itself
       // fails closed with no tenant context, as opposed to the table simply not resolving. Found
       // live: the unqualified entity query threw "relation does not exist" without this, a
       // different failure mode than the "zero rows" this test exists to prove.
-      await dataSource.transaction(async (manager) => {
-        await manager.query(`SELECT set_config('search_path', 'core', true)`);
-        await expect(manager.find(Shift)).resolves.toEqual([]);
-        await expect(manager.find(ShiftAssignment)).resolves.toEqual([]);
-        await expect(manager.find(JobOffer)).resolves.toEqual([]);
-        await expect(manager.find(JobRole)).resolves.toEqual([]);
-      });
+      // §84 C5: these tables exist only in the workspace schemas, so search_path is bound to each READY one in turn.
+      const schemas = (await readyBusinessTables(adminDataSource, 'shift')).map((t) => t.split('.')[0]!.replace(/"/g, ''));
+      for (const schema of schemas) {
+        await dataSource.transaction(async (manager) => {
+          await manager.query(`SELECT set_config('search_path', $1, true)`, [schema]);
+          await expect(manager.find(Shift)).resolves.toEqual([]);
+          await expect(manager.find(ShiftAssignment)).resolves.toEqual([]);
+          await expect(manager.find(JobOffer)).resolves.toEqual([]);
+          await expect(manager.find(JobRole)).resolves.toEqual([]);
+        });
+      }
     });
 
     it('a query with no tenant context bound returns zero rows even when filtering on shift.address (new column, same table, no new policy needed)', async () => {
-      const rows = await dataSource.manager.query(`SELECT id FROM core.shift WHERE address IS NOT NULL`);
-      expect(rows).toHaveLength(0);
+      for (const table of await readyBusinessTables(adminDataSource, 'shift')) {
+        expect(await dataSource.manager.query(`SELECT id FROM ${table} WHERE address IS NOT NULL`)).toHaveLength(0);
+      }
     });
   });
 
@@ -1325,10 +1330,14 @@ describeIfDb('scheduling + offer abuse cases (integration)', () => {
       await request(app.getHttpServer()).post(`/rest/v1/offers/${earlierOffer.body.id}/accept`).set('Authorization', `Bearer ${staffToken}`);
       await request(app.getHttpServer()).post(`/rest/v1/offers/${earlierOffer.body.id}/confirm`).set('Authorization', `Bearer ${adminToken}`);
 
-      const before = await tenantContext.runInTenantContext(
-        { organisationId: organisation.id, workspaceId: null, userId: randomUUID(), role: '' },
-        (manager) => manager.count(Shift, {}),
-      );
+      // §84 C5: the organisation's shifts live only in its workspace schema (the core copy is gone), so they are counted there.
+      const countShifts = async (): Promise<number> =>
+        (await adminDataSource.manager.query<[{ n: number }]>(
+          `SELECT count(*)::int AS n FROM ${businessTable(venue.workspaceId!, 'shift')} WHERE organisation_id = $1`,
+          [organisation.id],
+        ))[0].n;
+      const before = await countShifts();
+      expect(before).toBeGreaterThan(0);
 
       const created = await request(app.getHttpServer())
         .post('/rest/v1/shifts/with-offers')
@@ -1336,11 +1345,7 @@ describeIfDb('scheduling + offer abuse cases (integration)', () => {
         .send(shiftAndSendBody(venue, jobRole, [staff.staffProfileId]));
       expect(created.status).toBe(409);
 
-      const after = await tenantContext.runInTenantContext(
-        { organisationId: organisation.id, workspaceId: null, userId: randomUUID(), role: '' },
-        (manager) => manager.count(Shift, {}),
-      );
-      expect(after).toBe(before);
+      expect(await countShifts()).toBe(before);
     });
 
     // SF-3: create-and-send inserts the shift through the same SchedulingService path as POST /shifts — job-role scope
