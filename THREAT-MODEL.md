@@ -16496,6 +16496,21 @@ no reuse detection.
 - **SQL:** none. **Server:** no change.
 - **Tests:** `cache-policy.spec.tsx` (also: unclassified keys fail closed; key-factory keys swept; widened sensitive-segment sweep), `normalized-cache.spec.tsx`, `focus-marking.spec.tsx`, `features/venues/CreateVenueDrawer.spec.tsx` (edit updates every cached list without a refetch), `RoleEditor.spec.tsx` (a cached definition with a since-removed permission is never shown, editable or saved), `PayrollRunsView.spec.tsx` (a cached payroll.approve never shows Finalise), `AiAgentsU6.spec.tsx` (the agent role saves from the fresh flags), `ShiftApprovalDrawer.spec.tsx` (a cached pay rate never shows beside Approve).
 
+## 2026-12-27 — Phase D-1 retention indexes (SQL-REVIEW §93.0, owner H49 "as listed", 26 Dec; branch retention/d1-indexes; migration RetentionIndexes1786724850000; indexes only, no purge)
+
+- **What:** two read paths for the future notification (N1/N2) and login-history (N4) purges: `notification_org_created_idx ON core.notification (organisation_id, created_at)` and `login_history_created_at_idx ON core.login_history (created_at)`. Nothing is deleted, and nothing is purged by this change. The purges are a separate PR, and every mode ships off.
+- **Threats considered:**
+  - *A write outage during the build:* CONCURRENTLY only, and up() refuses inside a transaction (a plain build would block every notification insert and every sign-in's login_history row). `lock_timeout` is 60 s for the build. A forced-transaction revert uses the plain DROP, bounded by `SET LOCAL lock_timeout = '5s'`.
+  - *A half-built index recorded as done:* an INVALID approved index is dropped and rebuilt. The migration's post-check requires valid AND ready.
+  - *A look-alike index blessed by name:* a same-named index is recognised by its catalog definition (table, columns, btree, not unique, not partial, no expression) and refused before any drop or build if it differs (owner decision A1, 2026-12-19).
+  - *Ownership drift:* the index owner must equal the table owner (crewflow for notification, rab_secure_owner for login_history). Authority is checked per table owner.
+- **Not changed:** no policy, function, trigger, grant, RLS/FORCE flag or row. Nothing goes to PUBLIC. The NOT-FORCE status of login_history is unchanged.
+- **SQL:** the two CREATE INDEX CONCURRENTLY statements as §93.0 has them. Their down() DROPs. One read-only catalog probe (`retention-indexes-sql.ts` `RETENTION_INDEX_PROBE_SQL`, sent to the lead verbatim).
+- **Tests:**
+  - unit (`retention-indexes-migration.spec.ts`): refuses inside a transaction; CONCURRENTLY only; per-owner authority before any DDL; re-run is a no-op; INVALID retry; six look-alike definitions refused, valid or INVALID; owner mismatch refused; both down() forms;
+  - integration (`retention-indexes.integration.spec.ts`, PG 16/17/18 in CI): approved definition, valid, owners; re-run sends no DDL; both purge predicates can reach their index.
+  - `release-floor.spec.ts`: the non-transactional list (now sixteen, with BUG-015's 1786724520000).
+
 ## 2026-12-26 — Web: turning off your own two-factor signs you out on all devices; never while the organisation requires it (owner rules 26 Dec 21:00, R.1; branch tw-fe/h67-turn-off-web; client only, no SQL)
 
 - **Surface:** `packages/rab-front/src/features/auth/mfa/mfaApi.ts` (`disableTwoFactor` returns the server's
