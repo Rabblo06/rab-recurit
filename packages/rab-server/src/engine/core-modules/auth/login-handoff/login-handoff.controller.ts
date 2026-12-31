@@ -9,12 +9,20 @@ import { EnvironmentService } from '../../environment/environment.service';
 import { AuthContext } from '../../tenant/auth-context.interface';
 import { RateLimitRequired } from '../../throttler/rab-throttler.guard';
 import { WorkspaceHostRequest } from '../../workspace-host/workspace-host.types';
-import { authCookieModeFromEnv, authCookieName, authCookieSetOptions, clearLegacyAuthCookieIfPresent, presentedWebSessionTokens } from '../constants/auth-cookie-policy';
+import {
+  authCookieModeFromEnv,
+  authCookieName,
+  authCookieSetOptions,
+  clearLegacyAuthCookieIfPresent,
+  countCookieOccurrences,
+  legacyAuthCookieName,
+  presentedWebSessionTokens,
+} from '../constants/auth-cookie-policy';
 import { CredentialRequestProvenanceGuard } from '../guards/credential-request-provenance.guard';
 import { AuthenticatedRequest, JwtAuthGuard } from '../guards/jwt-auth.guard';
 import { ManagerApplication } from '../guards/manager-application.decorator';
 import { AuthService } from '../services/auth.service';
-import { LoginHandoffService } from './login-handoff.service';
+import { LoginHandoffService, PresentedWebSessions } from './login-handoff.service';
 
 export class LoginHandoffExchangeDto {
   @IsString()
@@ -51,20 +59,8 @@ export class LoginHandoffController {
     return this.handoffs.create(ctx, req.workspaceHost);
   }
 
-  /**
-   * Lane D (M10-3): "Continue as j***@example.com?" — pre-auth, read-only (never consumes or extends the token), JSON
-   * only with a trusted Origin (CredentialRequestProvenanceGuard + the check below), per-IP throttled, one uniform 401
-   * for every failure. The token is in the POST body (never a URL / log line), exactly as for the exchange.
-   */
-  @Post('peek')
-  @HttpCode(HttpStatus.OK)
-  @Throttle(HANDOFF_THROTTLE)
-  @RateLimitRequired()
-  @UseGuards(CredentialRequestProvenanceGuard)
-  peek(@Body() dto: LoginHandoffExchangeDto, @Req() req: AuthenticatedRequest & WorkspaceHostRequest) {
-    this.assertTrustedOrigin(req);
-    return this.handoffs.peek(dto.token, req.workspaceHost);
-  }
+  // BUG-002 (login-parity L2, owner L9): the "Continue as …?" peek route is gone; the landing page exchanges the token
+  // silently on arrival, like Twenty. There is no other pre-auth read of a hand-over token.
 
   @Post('exchange')
   @HttpCode(HttpStatus.OK)
@@ -73,16 +69,25 @@ export class LoginHandoffController {
   @UseGuards(CredentialRequestProvenanceGuard)
   async exchange(@Body() dto: LoginHandoffExchangeDto, @Req() req: AuthenticatedRequest & WorkspaceHostRequest, @Res({ passthrough: true }) res: Response) {
     this.assertTrustedOrigin(req);
-    const result = await this.handoffs.exchange(dto.token, req.workspaceHost, { ip: resolveClientIp(req, this.env.trustedProxyCidrs), userAgent: req.headers['user-agent'] });
+    const mode = authCookieModeFromEnv(this.env);
+    // Every session cookie name a credential can arrive under here: this mode's, plus the legacy one in host mode (it is
+    // read for supersede). Either name sent twice is a tossed copy (CF-14); the service refuses it before consume.
+    const sessionCookieNames = mode.hostPrefix ? [authCookieName('session', mode), legacyAuthCookieName('session')] : [authCookieName('session', mode)];
+    const presented: PresentedWebSessions = {
+      tokens: presentedWebSessionTokens(req, mode),
+      duplicated: sessionCookieNames.some((name) => countCookieOccurrences(req.headers.cookie, name) > 1),
+    };
+    // H142 (b): the service refuses (uniform 401) when one of these is a live session of a different user.
+    const result = await this.handoffs.exchange(dto.token, req.workspaceHost, { ip: resolveClientIp(req, this.env.trustedProxyCidrs), userAgent: req.headers['user-agent'] }, presented);
     // Session fixation: whatever session cookie THIS host already presented is ended; the browser only keeps the new one.
-    for (const presented of presentedWebSessionTokens(req, authCookieModeFromEnv(this.env))) {
+    // After (b), only the same user's session (or a dead one) can reach this point.
+    for (const presentedToken of presented.tokens) {
       try {
-        await this.authService.revokeSupersededWebSession(presented);
+        await this.authService.revokeSupersededWebSession(presentedToken);
       } catch (error) {
         this.logger.warn(`supersede_previous_session_failed reason=${(error as Error).name}`);
       }
     }
-    const mode = authCookieModeFromEnv(this.env);
     res.cookie(authCookieName('refresh', mode), result.refreshToken, authCookieSetOptions('refresh', mode, Math.max(0, result.refreshExpiresAt.getTime() - Date.now())));
     clearLegacyAuthCookieIfPresent(req, res, 'refresh', mode);
     if (result.webSessionToken) {
