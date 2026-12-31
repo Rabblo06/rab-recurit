@@ -88,19 +88,14 @@ export async function uiLogin(page: Page, origin: string, email: string, passwor
 }
 
 /**
- * The workspace-host landing of the login handoff (lane D, M10-3, 2026-10-24): it peeks the token and asks
- * "Continue as j***@…?"; only an explicit Continue exchanges it. Asserts the masked address the user is shown, presses
- * Continue and waits until the page has left /auth/handoff.
+ * The workspace-host landing of the login handoff. BUG-002 (login-parity L2, like Twenty): the token is swapped silently on
+ * arrival, with no "Continue as …?" step. The swap can finish before a URL check sees /auth/handoff, so this waits until
+ * the page is on neither /auth/handoff nor /login, then asserts the identity notice (owner L5), which only the hand-over
+ * shows: it names the full address of the account now signed in.
  */
 export async function confirmHandoff(page: Page, email: string): Promise<void> {
-  await page.waitForURL((u) => u.pathname.startsWith('/auth/handoff'), { timeout: 60_000 });
-  const masked = page.getByTestId('handoff-masked-email');
-  await expect(masked).toBeVisible({ timeout: 30_000 });
-  // Exactly the server's mask (core.login_handoff peek: first character + '***@' + domain), compared as a plain string.
-  const [local, domain] = email.split('@');
-  await expect(masked).toHaveText(`${local[0]}***@${domain}`);
-  await page.getByRole('button', { name: /^Continue as / }).click();
-  await page.waitForURL((u) => !u.pathname.startsWith('/auth/handoff'), { timeout: 60_000 });
+  await page.waitForURL((u) => !u.pathname.startsWith('/auth/handoff') && !u.pathname.startsWith('/login'), { timeout: 60_000 });
+  await expect(page.getByText(`Signed in as ${email}.`, { exact: false })).toBeVisible({ timeout: 30_000 });
 }
 
 /** Lets client-side redirects (OnboardingGate, handoff) finish before the caller inspects the URL. */
