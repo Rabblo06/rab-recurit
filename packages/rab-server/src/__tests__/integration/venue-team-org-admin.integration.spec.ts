@@ -15,7 +15,7 @@ import { createAdminDataSource } from './helpers/admin-datasource';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
-import { businessTable, businessTableOf } from './helpers/hws-fixtures';
+import { businessTable, businessTableOf, readyBusinessTables } from './helpers/hws-fixtures';
 import { businessTables } from '../../engine/core-modules/tenant/business-tables';
 
 /**
@@ -404,8 +404,10 @@ describeIfDb('Assigned Staff for organisation administrators (CEO / platform adm
   it('no tenant context bound: the new policies return zero rows', async () => {
     await appDataSource.transaction(async (m) => {
       await m.query(`SELECT set_config('rab.admin_scope', 'venue_team', true)`);
-      expect((await m.query(`SELECT count(*)::int AS n FROM core.venue_manager_staff`))[0].n).toBe(0);
-      expect((await m.query(`SELECT count(*)::int AS n FROM core.staff_profile`))[0].n).toBe(0);
+      // §84 C5: the rows live only in the workspace schemas (no core copy).
+      for (const table of [...(await readyBusinessTables(owner, 'venue_manager_staff')), ...(await readyBusinessTables(owner, 'staff_profile'))]) {
+        expect((await m.query(`SELECT count(*)::int AS n FROM ${table}`))[0].n).toBe(0);
+      }
     });
   });
 });
