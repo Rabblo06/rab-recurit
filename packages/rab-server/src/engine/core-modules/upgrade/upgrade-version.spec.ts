@@ -11,14 +11,14 @@ describe('upgrade-version (OWNER-DB-ULTIMATE Part B3)', () => {
   it('records R254 = 0.4.0, R256 = 0.5.0, the adoption release 0.6.0 and 0.7.0 (C3) as the previous versions (0.8.0, #353 DRAFT)', () => {
     expect(CREWFLOW_PREVIOUS_VERSIONS).toEqual(['0.4.0', '0.5.0', '0.6.0', '0.7.0']);
     expect(readAppVersion({})).toBe('0.8.0');
-    // Strict: 0.8.0 only from a database that completed 0.7.0 (so the HWS cutover is done before level 28).
-    expect(upgradeFromVersions(readAppVersion({}))).toEqual(['0.7.0']);
+    // H140 (owner 2026-12-27 22:55): 0.8.0 is the fresh-install floor: it upgrades from nothing (was ['0.7.0'], #353).
+    expect(upgradeFromVersions(readAppVersion({}))).toEqual([]);
     expect(ADOPTION_VERSION_BY_RELEASE).toEqual({ R254: '0.4.0', R256: '0.5.0' });
   });
 
   it('0.6.0 (adoption) upgrades from 0.4.0 or 0.5.0; a later minor release only from the versions on its reviewed list', () => {
     expect(upgradeFromVersions('0.6.0')).toEqual(['0.4.0', '0.5.0']);
-    expect(CREWFLOW_UPGRADE_FROM_VERSIONS).toEqual({ '0.6.0': ['0.4.0', '0.5.0'], '0.7.0': ['0.6.0'], '0.8.0': ['0.7.0'] });
+    expect(CREWFLOW_UPGRADE_FROM_VERSIONS).toEqual({ '0.6.0': ['0.4.0', '0.5.0'], '0.7.0': ['0.6.0'], '0.8.0': [] });
     expect(upgradeFromVersions('0.7.0', ['0.4.0', '0.5.0', '0.6.0'], { '0.7.0': ['0.6.0'] })).toEqual(['0.6.0']);
     // No reviewed list for the release: refused (config, 64), never a guessed default.
     expect(() => upgradeFromVersions('0.7.0', ['0.4.0', '0.5.0', '0.6.0'], { '0.6.0': ['0.4.0', '0.5.0'] })).toThrow(/CREWFLOW_UPGRADE_FROM_VERSIONS\['0\.7\.0'\] is missing/);
@@ -30,8 +30,8 @@ describe('upgrade-version (OWNER-DB-ULTIMATE Part B3)', () => {
     expect(upgradeFromVersions('0.7.0', ['0.4.0', '0.5.0', '0.6.0'])).toEqual(['0.6.0']);
     expect(upgradeFromVersions('0.7.0', ['0.4.0', '0.5.0', '0.6.0'])).not.toContain('0.5.0');
     expect(upgradeFromVersions('0.7.0', ['0.4.0', '0.5.0', '0.6.0'])).not.toContain('0.4.0');
-    // release 0.8.0 (#353): the shipped defaults accept only 0.7.0
-    expect(upgradeFromVersions('0.8.0')).toEqual(['0.7.0']);
+    // release 0.8.0: the fresh-install floor (H140); the shipped defaults accept nothing (was only 0.7.0, #353)
+    expect(upgradeFromVersions('0.8.0')).toEqual([]);
   });
 
   it('a patch release (0.6.1) upgrades from the earlier published versions of its own minor line only; its .0 must be published', () => {

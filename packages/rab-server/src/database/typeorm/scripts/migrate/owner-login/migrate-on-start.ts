@@ -190,7 +190,7 @@ export function outcomeOf(error: unknown): StartupOutcome {
     return 'identity';
   }
   if (name === 'MigrationSessionDatabaseError') return 'identity';
-  if (['UnapprovedProductionMigrationError', 'MigrationApprovalError', 'UnsupportedUpgradeStartError', 'UpgradeVersionTooOldError', 'FreshInstallReplayRefusedError'].includes(name)) return 'behind';
+  if (['UnapprovedProductionMigrationError', 'MigrationApprovalError', 'UnsupportedUpgradeStartError', 'UpgradeVersionTooOldError', 'FreshInstallRequiredError', 'FreshInstallReplayRefusedError'].includes(name)) return 'behind';
   if (error instanceof Error && /needs the per-release approval|not a proven fresh install|APPROVAL_MODE=token needs/.test(error.message)) return 'behind';
   if (['PostCheckFailure', 'MigrationsStillPendingError', 'WorkspaceBlockCacheError', 'FreshInstallReplayPostCheckError'].includes(name)) return 'postCheck';
   return 'migrationFailed';
@@ -477,6 +477,8 @@ export async function runMigrateOnStart(config: MigrateOnStartConfig, deps: Migr
     const locked = await runner({
       label: 'migrate-on-start',
       env: first.guardEnv,
+      // H140: the fresh-install floor, with the lock held, before the release floor and before anything is applied.
+      freshInstallFloor: { codeVersion },
       log,
       mode: 'apply',
       approvalMode: config.migrationApprovalMode,
@@ -642,6 +644,7 @@ export async function runUpgradeDryRun(deps: Pick<MigrateOnStartDeps, 'env' | 'l
     await runner({
       label: 'upgrade-dry-run',
       env: guardEnv,
+      freshInstallFloor: { codeVersion },
       log,
       mode: 'check',
       requireOwnerLogin: true,

@@ -19,6 +19,10 @@ const ALLOWED_PREFIXES = [
   'engine/core-modules/platform-admin/admin-health.service.ts',
   'command/upgrade.command.ts',
   'database/typeorm/scripts/migrate/owner-login/migrate-on-start.ts',
+  // H140 (owner decision 2026-12-27 22:55, fresh install only): the locked runner reads the instance rows' versions
+  // (upgradeLedgerExists + instanceVersions in a 'status' scope, read only) for the fresh-install floor, so the release step
+  // (deploy-prepare) refuses a pre-floor database too, not only the start. No write helper is used there.
+  'database/typeorm/scripts/migrate/locked-migration-runner.ts',
   'database/typeorm/core/upgrade-migration-ledger-sql.spec.ts',
   'modules/manager-workspace/services/manager-workspace.service.ts',
   // Owner decision 2026-12-12: the dev/QA seed writes its new workspace's is_initial logbook row (refused in production).
@@ -78,6 +82,16 @@ describe('upgrade logbook import allowlist (security review L2a)', () => {
       }
     }
     expect(offenders).toEqual([]);
+  });
+
+  it('review-591 I-1: the locked runner imports exactly the four read helpers of the logbook module, nothing else from it', () => {
+    const runner = readFileSync(join(SRC, 'database/typeorm/scripts/migrate/locked-migration-runner.ts'), 'utf8');
+    const imports = [...runner.matchAll(/import\s+(type\s+)?\{([^}]*)\}\s*from\s*['"]([^'"]+)['"]/g)]
+      .filter((m) => PROTECTED.includes(m[3]!.split('/').pop()!.replace(/\.(ts|js)$/, '')))
+      .map((m) => ({ module: m[3]!.split('/').pop(), names: m[2]!.split(',').map((n) => n.trim()).filter(Boolean).sort() }));
+    expect(imports).toEqual([{ module: 'upgrade-migration.service', names: ['instanceVersions', 'upgradeLedgerExists', 'upgradeSessionOf', 'withUpgradeScope'] }]);
+    // No other import form (namespace, default, dynamic, require) of a protected module.
+    expect(protectedImportsOf(runner)).toEqual(['upgrade-migration.service']);
   });
 
   it('the allowlist names files that exist (no stale entry silently widening it)', () => {

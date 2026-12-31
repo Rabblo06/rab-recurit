@@ -43,6 +43,7 @@ import { compareWithGolden, readSecurityPostureGoldens } from '../../../core/sec
 import { secureOwnerInvariantViolations } from '../../../core/secure-owner-invariants';
 import { deployPostCheckProblems } from '../deploy-post-checks';
 import { runLockedMigrations } from '../locked-migration-runner';
+import { FRESH_INSTALL_REQUIRED_MESSAGE } from '../../../../../engine/core-modules/upgrade/upgrade-version';
 import { TEST_DATABASE_ADMIN_URL_NAMES } from '../../../core/test-database-guard';
 import { MIGRATION_LOCK_KEY } from '../migration-lock';
 import { installSigtermSelfCancel, MigrateOnStartResult, RESULT_LINE_PREFIX, runMigrateOnStart, StartupOutcome } from './migrate-on-start';
@@ -660,8 +661,9 @@ async function upgradeFailureScenario(): Promise<void> {
   const lines: string[] = [];
   const refused = await inProcess(up, {}, seam, lines);
   check(
-    refused.outcome === 'behind' && !refused.serve && refused.applied.length === 0 && lines.some((l) => l.includes('upgrade fresh-install decision: refused-populated')) && (await ledgerCount(up)) === ledgerBefore,
-    'Part B3: a 0.8.0 start on the populated pre-logbook database is refused before the injected failure (65, refused-populated, nothing applied)',
+    refused.outcome === 'behind' && !refused.serve && refused.applied.length === 0 && lines.some((l) => l.includes(`FreshInstallRequiredError: ${FRESH_INSTALL_REQUIRED_MESSAGE}`)) && (await ledgerCount(up)) === ledgerBefore,
+    // Review-591 L-1 (3): the fresh-install floor now refuses this start first, on local too (it was the replay rule's refused-populated).
+    'Part B3: a 0.8.0 start on the populated pre-logbook database is refused before the injected failure (65, the fresh-install floor message, nothing applied)',
     [JSON.stringify({ outcome: refused.outcome, serve: refused.serve, applied: refused.applied.length, reason: refused.reason })],
   );
   for (const removed of [{ CREWFLOW_UPGRADE_FAILURE: 'continue' }, { CREWFLOW_UPGRADE_FAILURE_POLICY: 'continue-if-compatible' }]) {
@@ -773,8 +775,9 @@ async function transitionScenario(): Promise<void> {
   const after = await rows(db, 'SELECT name FROM core.migrations ORDER BY id');
   check(
     r.outcome === 'behind' && STARTUP_EXIT_CODES.behind === 65 && !r.serve && r.applied.length === 0 && JSON.stringify(after) === JSON.stringify(before) &&
-      lines.some((l) => l.includes('upgrade fresh-install decision: refused-populated')),
-    `transition: a 0.8.0 start on the populated pre-logbook database is refused (65, refused-populated, nothing applied; ${pendingNames.length} pending)`,
+      // Review-591 L-1 (3): the fresh-install floor now refuses this start first, on local too (it was the replay rule's refused-populated).
+      lines.some((l) => l.includes(`FreshInstallRequiredError: ${FRESH_INSTALL_REQUIRED_MESSAGE}`)),
+    `transition: a 0.8.0 start on the populated pre-logbook database is refused (65, the fresh-install floor message, nothing applied; ${pendingNames.length} pending)`,
     [JSON.stringify({ state: r.state, outcome: r.outcome, serve: r.serve, applied: r.applied.length, reason: r.reason })],
   );
   check(!r.applied.some((n) => SHIMMED_MIGRATIONS.includes(n)) && !r.applied.includes(PRIVILEGED_COPY_MIGRATION), 'transition: no ROW_COPY migration ran');

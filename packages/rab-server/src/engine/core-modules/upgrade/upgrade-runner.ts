@@ -96,12 +96,13 @@ import {
   unprovenOwedReplay,
   UpgradeRowCounts,
 } from './fresh-install-replay';
-import { decideUpgradeStart, UpgradeStartDecision, UpgradeVersionTooOldError, versionsToCheck } from './upgrade-version-check';
+import { decideUpgradeStart, FreshInstallRequiredError, UpgradeStartDecision, UpgradeVersionTooOldError, versionsToCheck } from './upgrade-version-check';
 import {
   ADOPTION_RELEASE_VERSION,
   compareVersions,
   CREWFLOW_PREVIOUS_VERSIONS,
   CREWFLOW_UPGRADE_FROM_VERSIONS,
+  FRESH_INSTALL_FLOOR_VERSION,
   isPatchRelease,
   isVersion as isVersionOf,
   minorReleaseOf,
@@ -181,6 +182,11 @@ export interface UpgradeRunOptions {
   previousVersions?: readonly string[];
   /** The reviewed upgrade-from list per minor release (default CREWFLOW_UPGRADE_FROM_VERSIONS). */
   upgradeFrom?: UpgradeFromVersions;
+  /**
+   * H140: the fresh-install floor (default FRESH_INSTALL_FLOOR_VERSION). null = no floor: ONLY specs that model the pre-floor
+   * upgrade mechanics with injected lists; migrate-on-start never sets it.
+   */
+  freshInstallFloor?: string | null;
   /** Test seam (NODE_ENV=test + disposable database only; validated by the caller): this command name fails. */
   testFailCommand?: string | null;
   /** Part C3: the host facts lent to instance commands (default: the real process, upgrade-command-host.ts). */
@@ -225,6 +231,10 @@ export class UpgradeRun {
 
   private get upgradeFrom(): UpgradeFromVersions {
     return this.options.upgradeFrom ?? CREWFLOW_UPGRADE_FROM_VERSIONS;
+  }
+
+  private get freshInstallFloor(): string | null {
+    return this.options.freshInstallFloor === undefined ? FRESH_INSTALL_FLOOR_VERSION : this.options.freshInstallFloor;
   }
 
   private get versions(): string[] {
@@ -284,22 +294,24 @@ export class UpgradeRun {
     // M-1: versionsToCheck also lists the minor release of an accepted previous patch; its workspace half is read below and
     // decideUpgradeStart folds it into the patch's entry (effectiveComplete).
     const ledgerExists = await upgradeLedgerExists(session.query);
-    const toCheck = versionsToCheck(codeVersion, this.previousVersions, this.upgradeFrom);
+    const toCheck = versionsToCheck(codeVersion, this.previousVersions, this.upgradeFrom, this.freshInstallFloor);
     const minor = isPatchRelease(codeVersion) ? minorReleaseOf(codeVersion) : null;
     const facts = ledgerExists
       ? await withUpgradeScope(session, 'status', async (q) => {
           const instance = await hasInstanceRows(q);
           const complete: Record<string, boolean> = {};
           for (const v of toCheck) complete[v] = await isLastAttemptCompleted(q, { name: lastInstanceStepOfVersion(v, this.registry), workspaceId: null });
-          const newer = (await instanceVersions(q)).filter((v) => compareVersions(v, codeVersion) > 0);
+          // H140: every version on an instance row (the floor refuses one older than it); the newer ones are a rollback.
+          const versions = await instanceVersions(q);
+          const newer = versions.filter((v) => isVersionOf(v) && compareVersions(v, codeVersion) > 0);
           const started = await versionStartedUnforced(q, codeVersion);
           // Review O3 of #240: the .0 counts as started when an unforced, non-initial instance row was executed by the .0 OR by
           // an earlier patch of its line (a fresh 0.7.1 whose 0.7.0 retry failed wrote rows as 0.7.1 only).
           const minorStarted =
             minor !== null && (await unforcedInstanceVersions(q)).some((v) => isVersionOf(v) && minorReleaseOf(v) === minor && compareVersions(v, codeVersion) < 0);
-          return { instance, complete, newer, started, minorStarted };
+          return { instance, complete, newer, versions, started, minorStarted };
         })
-      : { instance: false, complete: {} as Record<string, boolean>, newer: [] as string[], started: false, minorStarted: false };
+      : { instance: false, complete: {} as Record<string, boolean>, newer: [] as string[], versions: [] as string[], started: false, minorStarted: false };
     let minorReleaseResumable = false;
     if (ledgerExists) {
       const ws = await this.workspacesComplete(session, this.previousOnly(toCheck));
@@ -327,21 +339,30 @@ export class UpgradeRun {
         log(`upgrade ${codeVersion}: every migration was applied by a migrations-only step (state CURRENT, no logbook row, the fresh-install proof holds): a fresh install`);
       }
     }
-    const decision = decideUpgradeStart({
-      previousVersions: this.previousVersions,
-      upgradeFrom: this.upgradeFrom,
-      minorReleaseResumable,
-      codeVersion,
-      fresh,
-      force,
-      ledgerExists,
-      hasInstanceRows: facts.instance,
-      codeVersionStarted: facts.started,
-      complete: facts.complete,
-      newerVersions: facts.newer,
-      attribution: input.attribution,
-      unrestrictedTarget: input.unrestrictedTarget,
-    });
+    let decision: UpgradeStartDecision;
+    try {
+      decision = decideUpgradeStart({
+        freshInstallFloor: this.freshInstallFloor,
+        instanceVersions: facts.versions,
+        previousVersions: this.previousVersions,
+        upgradeFrom: this.upgradeFrom,
+        minorReleaseResumable,
+        codeVersion,
+        fresh,
+        force,
+        ledgerExists,
+        hasInstanceRows: facts.instance,
+        codeVersionStarted: facts.started,
+        complete: facts.complete,
+        newerVersions: facts.newer,
+        attribution: input.attribution,
+        unrestrictedTarget: input.unrestrictedTarget,
+      });
+    } catch (error) {
+      // H140: the owner's exact message is the error; the reason (version strings only) goes to the log once.
+      if (error instanceof FreshInstallRequiredError) log(`upgrade check (${codeVersion}${force ? ', --force' : ''}): refused: ${error.detail}`);
+      throw error;
+    }
     this.decision = decision;
     this.report.decision = decision.kind;
     if (decision.kind === 'adopt') this.report.adoptedFrom = decision.initialVersion;

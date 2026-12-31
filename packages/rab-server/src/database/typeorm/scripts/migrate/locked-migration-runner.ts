@@ -78,7 +78,10 @@ import {
   ROLE_SPLIT_MIGRATION,
 } from '../../core/migration-identity';
 import { assertProductionMigrationApproval } from '../../core/production-migration-approval';
+import { readDeploymentMarker } from '../../../deployment-identity/deployment-identity';
 import { assertSupportedUpgradeStart } from './owner-login/release-floor';
+import { instanceVersions, upgradeLedgerExists, upgradeSessionOf, withUpgradeScope } from '../../../../engine/core-modules/upgrade/upgrade-migration.service';
+import { assertFreshInstallFloor, FreshInstallRequiredError, readAppVersion } from '../../../../engine/core-modules/upgrade/upgrade-version';
 import { OWNER_LOGIN } from './owner-login/bootstrap';
 import {
   assertFingerprintsComplete,
@@ -177,6 +180,17 @@ export interface LockedMigrationOptions {
     /** The guarded target of this run (target, database, host). */
     guarded?: GuardedTarget;
   }) => Promise<void>;
+  /**
+   * H140 (owner decision 2026-12-27 22:55, fresh install only): the code version the fresh-install floor is checked for, on
+   * the owner-login path, with the lock held, after the classifier and the identity rule and before the release floor and
+   * anything else (a check run too: it never reports a pre-floor database as merely "pending"). DEFAULT ON (review-591 M-1):
+   * omitted, it is `{ codeVersion: readAppVersion(env) }`, so a caller that passes nothing (setup-db, `migration:run`, the
+   * owner-login lifecycle check) gets the floor too. migrate-on-start (start and `upgrade --dry-run`) and deploy-prepare pass
+   * their own code version (fresh-install-floor.spec.ts pins every caller). `null` = no floor, and only under NODE_ENV=test
+   * (specs modelling pre-floor mechanics); anywhere else `null` refuses the run before it connects. `floor` null inside the
+   * object = no floor as well, under the same NODE_ENV=test rule. Refusal: FreshInstallRequiredError (exit 65), nothing applied.
+   */
+  freshInstallFloor?: { codeVersion: string; floor?: string | null } | null;
   /**
    * OWNER-DB-ULTIMATE Part B (owner login, apply mode): the upgrade logbook's previous-version check. Runs with the lock held
    * after every other gate and before anything is applied (bootstrap included); a throw refuses the run with nothing
@@ -351,12 +365,39 @@ const defaultAssertTarget = async (
 /** Both target-guard calls defer an unreadable marker to after CF-41 (see GuardedTarget.identityDeferred). */
 const DEFER_UNREADABLE_MARKER: AssertDbTargetOptions = { deferUnreadableMarker: true };
 
+/**
+ * Review-591 M-1: the fresh-install floor is on unless a spec turns it off. Omitted → this code's release version
+ * (`readAppVersion`, which refuses an unverifiable version). `null`, or a null `floor` inside the object, is accepted only under NODE_ENV=test;
+ * anything else refuses (fail closed) before the run connects, so no env value or production caller can turn the floor off.
+ * Re-review I-1: on the locked session the opt-out additionally needs the disposable-test-database marker and a
+ * non-production target (checked in runLockedMigrations, owner-login branch, before the floor would run).
+ */
+export function resolveFreshInstallFloor(
+  option: LockedMigrationOptions['freshInstallFloor'],
+  env: NodeJS.ProcessEnv,
+): { codeVersion: string; floor?: string | null } | null {
+  const optOut = option === null || (option !== undefined && option.floor === null);
+  if (optOut && env.NODE_ENV !== 'test') {
+    throw new FreshInstallFloorOptOutError('the fresh-install floor can be turned off only by a spec (NODE_ENV=test). Refusing.');
+  }
+  if (option === null) return null;
+  return option ?? { codeVersion: readAppVersion(env) };
+}
+
+export class FreshInstallFloorOptOutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'FreshInstallFloorOptOutError';
+  }
+}
+
 export async function runLockedMigrations(options: LockedMigrationOptions): Promise<LockedMigrationResult> {
   const env = options.env ?? process.env;
   const log = options.log ?? ((message: string) => console.log(`[${options.label}] ${message}`)); // eslint-disable-line no-console
   const dotenvValues = options.dotenvValues ?? readDotenvValues();
   const assertTarget = options.assertTarget ?? defaultAssertTarget;
   const mode = options.mode ?? 'apply';
+  const freshInstallFloor = resolveFreshInstallFloor(options.freshInstallFloor, env);
 
   // 1. Before any migration session exists.
   const connection = resolveMigrationConnection(env, dotenvValues);
@@ -424,11 +465,41 @@ export async function runLockedMigrations(options: LockedMigrationOptions): Prom
     if (db !== guarded.app.database) throw new MigrationSessionDatabaseError(db, guarded.app.database);
     const pendingBefore = await pendingMigrationNames(query, dataSource);
     let ownerState: { classification: Classification; proof: FreshInstallProof } | null = null;
+    const expected = dataSource.migrations.map((m) => m.name || m.constructor.name);
+    /**
+     * H140, the fresh-install floor, on BOTH login branches (review-591 M-1: it ran on the owner-login branch only, so a legacy
+     * CF-41 deploy-prepare or setup-db on a pre-floor database skipped it). The same rule, inputs and existing read-only
+     * statements on either branch; any read error propagates (fail closed). Runs before anything is applied.
+     */
+    const enforceFreshInstallFloor = async (classification: Classification, proof: FreshInstallProof): Promise<void> => {
+      if (freshInstallFloor === null || freshInstallFloor.floor === null) {
+        // Re-review I-1: a spec's opt-out also needs the server-side disposable-test-database marker and a non-production
+        // target, as the testUpgrade seam does (existing statement: readDeploymentMarker's MARKER_PRESENT_SQL / MARKER_READ_SQL).
+        const { disposableTestDatabase } = await readDeploymentMarker(query as never);
+        if (!disposableTestDatabase || guarded.target === 'production') {
+          throw new FreshInstallFloorOptOutError('the fresh-install floor can be turned off only by a spec on a disposable test database, never production. Refusing.');
+        }
+        return;
+      }
+      // H140: read-only, existing logbook statements (upgradeLedgerExists, instanceVersions in a 'status' scope transaction).
+      const versions = (await upgradeLedgerExists(query)) ? await withUpgradeScope(upgradeSessionOf(session), 'status', (q) => instanceVersions(q)) : [];
+      try {
+        assertFreshInstallFloor({
+          codeVersion: freshInstallFloor.codeVersion,
+          floor: freshInstallFloor.floor,
+          instanceVersions: versions,
+          fresh: classification.state === 'EMPTY' || classification.state === 'BOOTSTRAP-PARTIAL' || proof.fresh,
+          pending: pendingBefore.length,
+        });
+      } catch (error) {
+        if (error instanceof FreshInstallRequiredError) log(`fresh-install floor: refused: ${error.detail}`);
+        throw error;
+      }
+    };
     if (ownerLogin) {
       // Classify first (FOREIGN refuses before any other decision), then the exact identity rule, then the upgrade floor
       // unless this is a proven fresh install (owner rule: on EMPTY the full chain is allowed under the shim). Phase X U-1
       // (owner decision 2026-11-11): the floor replaces N1 on this path only; the legacy branch below keeps N1.
-      const expected = dataSource.migrations.map((m) => m.name || m.constructor.name);
       const classification = await classifyDatabaseState(query, expected);
       const proof = await readFreshInstallProof(query, classification.state);
       options.onClassified?.(classification, proof);
@@ -440,6 +511,7 @@ export async function runLockedMigrations(options: LockedMigrationOptions): Prom
         classification.state === 'BOOTSTRAP-PARTIAL' ||
         pendingBefore.some((n) => (timestampOrNull(n) ?? 0) <= LAST_ROLE_MIGRATION_TIMESTAMP);
       assertOwnerLoginMigrationIdentity(identity, { needCreateRole: roleWork && mode === 'apply' });
+      await enforceFreshInstallFloor(classification, proof);
       if (!proof.fresh) {
         const floor = assertSupportedUpgradeStart({
           target: guarded.target,
@@ -452,6 +524,13 @@ export async function runLockedMigrations(options: LockedMigrationOptions): Prom
       }
       ownerState = { classification, proof };
     } else {
+      // Review-591 M-1, fix (a): the legacy login gets the same fresh-install floor, before N1 and before anything is applied.
+      // Classification and proof are read only for the floor here (no FOREIGN refusal and no release floor on this branch:
+      // unchanged legacy behaviour apart from the floor).
+      const classification = await classifyDatabaseState(query, expected);
+      const proof = await readFreshInstallProof(query, classification.state);
+      log(`database state ${classification.state} (${classification.reason}); fresh install ${proof.fresh ? 'PROVEN' : `not proven: ${proof.reasons.join('; ')}`}`);
+      await enforceFreshInstallFloor(classification, proof);
       assertProductionMigrationApproval({ target: guarded.target, pendingMigrationNames: pendingBefore });
     }
     const facts = await readMigrationIdentityFacts(query, dataSource);
