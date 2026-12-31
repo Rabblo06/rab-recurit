@@ -13,6 +13,8 @@ import {
   type UserSessionCacheInvalidator,
   type UserSessionCacheTarget,
 } from './user-session-cache-invalidation';
+import { tripCacheDeleteBreaker } from '../../session-snapshot-cache/cache-delete-breaker';
+import { trackPendingCacheDelete } from '../../session-snapshot-cache/pending-cache-deletes';
 
 /**
  * C1 session cache ("Cache 1", `USER_SESSION_CACHE_ENABLED`, default false), deliberately SEPARATE from
@@ -136,8 +138,15 @@ export class UserSessionCacheService implements UserSessionCacheInvalidator, OnM
       maxPerTransaction: 64,
       maxInFlight: 256,
       logger: this.logger,
-      onSkipped: (tasks) => this.logger.warn(`user session cache delete skipped (${tasks}; too many deletes in flight); ${STALE_WINDOW}`),
-      onDiscardedBySavepointRollback: (tasks) => this.logger.warn(`user session cache delete discarded by a savepoint rollback (${tasks}); ${STALE_WINDOW}`),
+      // §7 (H47 Y3): a delete that does not run trips the breaker (no session-snapshot hits from this process for 60 s).
+      onSkipped: (tasks) => {
+        tripCacheDeleteBreaker('delete_skipped');
+        this.logger.warn(`user session cache delete skipped (${tasks}; too many deletes in flight); ${STALE_WINDOW}`);
+      },
+      onDiscardedBySavepointRollback: (tasks) => {
+        tripCacheDeleteBreaker('delete_discarded_by_savepoint');
+        this.logger.warn(`user session cache delete discarded by a savepoint rollback (${tasks}); ${STALE_WINDOW}`);
+      },
     });
   }
 
@@ -284,6 +293,7 @@ export class UserSessionCacheService implements UserSessionCacheInvalidator, OnM
       if (!results || results.some(([error]) => error)) throw new Error('MULTI/EXEC did not complete');
       return true;
     } catch (error) {
+      tripCacheDeleteBreaker('delete_failed'); // §7 (H47 Y3)
       this.logger.warn(`user session cache delete of a refused session's entry failed; ${STALE_WINDOW}: ${safeReason(error)}`);
       return false;
     }
@@ -320,6 +330,7 @@ export class UserSessionCacheService implements UserSessionCacheInvalidator, OnM
       }
       return { ok: true, deleted };
     } catch (error) {
+      tripCacheDeleteBreaker('delete_failed'); // §7 (H47 Y3)
       this.logger.warn(`user session cache delete failed (${target.kind}, after ${safeLabel(reason)}); ${STALE_WINDOW}: ${safeReason(error)}`);
       return { ok: false, deleted };
     }
@@ -332,14 +343,16 @@ export class UserSessionCacheService implements UserSessionCacheInvalidator, OnM
    */
   afterCommit(manager: EntityManager, target: UserSessionCacheTarget, reason: string): void {
     const runner = manager.queryRunner;
+    // §7 (H47 Y3): every delete is tracked, so the request that caused it (and a CLI command before it exits) waits for it.
     if (!runner || runner.isReleased || !runner.isTransactionActive) {
-      void this.invalidate(target, reason);
+      void trackPendingCacheDelete(this.invalidate(target, reason));
       return;
     }
     const registered = this.afterCommitDeletes.defer(manager, async () => {
-      await this.invalidate(target, reason);
+      await trackPendingCacheDelete(this.invalidate(target, reason));
     });
     if (!registered) {
+      tripCacheDeleteBreaker('delete_not_scheduled');
       this.logger.warn(`user session cache delete could not be scheduled after commit (${target.kind}, after ${safeLabel(reason)}); ${STALE_WINDOW}`);
     }
   }

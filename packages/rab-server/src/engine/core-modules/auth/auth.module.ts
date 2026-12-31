@@ -1,7 +1,9 @@
 import { Module } from '@nestjs/common';
+import { APP_INTERCEPTOR } from '@nestjs/core';
 import { JwtModule } from '@nestjs/jwt';
 
 import { ThrottlerRedisClientModule } from '../throttler/throttler-redis-client.module';
+import { AwaitCacheDeletesInterceptor } from '../session-snapshot-cache/await-cache-deletes.interceptor';
 import { AuthController } from './controllers/auth.controller';
 import { GoogleAuthController } from './controllers/google-auth.controller';
 import { MicrosoftAuthController } from './controllers/microsoft-auth.controller';
@@ -70,6 +72,8 @@ import { IssuedRecoveryCodeStore, OrganisationTwoFactorRequirementStore, SqlIssu
     AuthCacheRedisClientProvider,
     AuthContextCacheService,
     UserSessionCacheService,
+    // Recruit §7 (H47 Y3): a request answers only after its session-cache deletes land (USER_SESSION_SNAPSHOT_CACHE_ENABLED only).
+    { provide: APP_INTERCEPTOR, useClass: AwaitCacheDeletesInterceptor },
     OrganisationAuthProvidersService,
     UserAuthIdentityService,
     OAuthTransactionStateService,

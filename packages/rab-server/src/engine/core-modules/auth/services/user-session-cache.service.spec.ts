@@ -16,6 +16,9 @@ import {
   USER_SESSION_CACHE_MAX_TTL_SECONDS,
   UserSessionCacheService,
 } from './user-session-cache.service';
+import { runWithRequestContext, type RequestContextValue } from '../../../observability/request-context';
+import { cacheDeleteBreakerOpen, resetCacheDeleteBreakerForTests } from '../../session-snapshot-cache/cache-delete-breaker';
+import { awaitAllPendingCacheDeletes, awaitRequestCacheDeletes, pendingCacheDeleteCount } from '../../session-snapshot-cache/pending-cache-deletes';
 
 /**
  * C1 session cache, unit level (no Redis, no database): an in-memory stand-in for the ioredis subset the service uses
@@ -511,6 +514,63 @@ describe('UserSessionCacheService — deletes run right AFTER the commit (never 
       expect(warn.mock.calls.map((c) => String(c[0])).join('\n')).toMatch(/could not be scheduled after commit \(user, after logout\)/);
       registerUserSessionCacheInvalidator({ afterCommit: () => { throw new Error('boom'); } });
       expect(() => invalidateUserSessionCacheAfterCommit(tx.manager, { kind: 'user', userId: USER_A }, 'logout')).not.toThrow();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});
+
+describe('UserSessionCacheService — §7 (H47 Y3): deletes are tracked for the request, and a delete that fails opens the breaker', () => {
+  beforeEach(() => resetCacheDeleteBreakerForTests());
+  afterEach(async () => {
+    const current = currentUserSessionCacheInvalidatorForTests();
+    if (current) unregisterUserSessionCacheInvalidator(current);
+    await awaitAllPendingCacheDeletes(200);
+    resetCacheDeleteBreakerForTests();
+  });
+
+  it('the after-commit delete is tracked against the request it ran in, so that request can wait for it', async () => {
+    const { service, redis } = make();
+    service.onModuleInit();
+    await service.set(hashOf('w'), projection({ sessionId: 's-w' }));
+    const value: RequestContextValue = { requestId: 'r', method: 'POST', routeTemplate: '/t', startedAt: 0, metrics: { sqlCount: 0, transactionCount: 0, stages: {} } };
+    await runWithRequestContext(value, async () => {
+      const tx = fakeTransaction();
+      invalidateUserSessionCacheAfterCommit(tx.manager, { kind: 'session', sessionId: 's-w' }, 'logout');
+      tx.commit();
+      expect(pendingCacheDeleteCount()).toBe(1);
+      await expect(awaitRequestCacheDeletes(1_000)).resolves.toBe(true);
+    });
+    expect(redis.strings.has(service.tokenEntryKey(hashOf('w')))).toBe(false);
+    expect(cacheDeleteBreakerOpen()).toBe(false);
+  });
+
+  it('a failed delete (index read or MULTI) opens the breaker', async () => {
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    try {
+      const { service, redis } = make();
+      redis.failNext = 'smembers';
+      await service.invalidate({ kind: 'user', userId: USER_A }, 'password_reset');
+      expect(cacheDeleteBreakerOpen()).toBe(true);
+      resetCacheDeleteBreakerForTests();
+      redis.failNext = 'exec';
+      await service.invalidateEntry(hashOf('x'), { sessionId: 's-x', userId: USER_A, organisationId: ORG_A });
+      expect(cacheDeleteBreakerOpen()).toBe(true);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('a delete that cannot be scheduled opens the breaker; a successful delete does not', async () => {
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    try {
+      const { service } = make();
+      registerUserSessionCacheInvalidator(service);
+      await service.invalidate({ kind: 'user', userId: USER_A }, 'logout');
+      expect(cacheDeleteBreakerOpen()).toBe(false);
+      const tx = fakeTransaction();
+      for (let i = 0; i < 65; i++) invalidateUserSessionCacheAfterCommit(tx.manager, { kind: 'user', userId: USER_A }, 'logout');
+      expect(cacheDeleteBreakerOpen()).toBe(true);
     } finally {
       warn.mockRestore();
     }

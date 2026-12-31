@@ -1,0 +1,89 @@
+import { getRequestContext, type RequestContextValue } from '../../observability/request-context';
+import { tripCacheDeleteBreaker } from './cache-delete-breaker';
+
+/**
+ * Recruit prompt §7 / SESSIONS-LIKE-TWENTY Y3 (owner H47): "the revoking request waits for its delete".
+ *
+ * Every session-cache delete that runs after a commit registers its promise here. It is tracked twice:
+ *   - against the HTTP request it runs in (the AsyncLocalStorage request context, so the after-commit task started inside
+ *     the request's own commit is found by `AwaitCacheDeletesInterceptor` before the response is written);
+ *   - process-wide, so a CLI command or a shutting-down process can wait for every delete still in flight before its Redis
+ *     client closes (`awaitAllPendingCacheDeletes`, called by AuthCacheRedisClientProvider.onModuleDestroy).
+ *
+ * Waiting is bounded. A delete still pending at the end of its budget is not cancelled (it may still land), but it trips the
+ * breaker: this process then serves no session-snapshot hits until every entry from before the delete has expired.
+ * Never throws; a rejected delete promise is swallowed here (the cache service logs its own failures).
+ */
+export const REQUEST_DELETE_BUDGET_MS = 500;
+export const SHUTDOWN_DELETE_BUDGET_MS = 2_000;
+
+const byRequest = new WeakMap<RequestContextValue, Set<Promise<unknown>>>();
+const inFlight = new Set<Promise<unknown>>();
+
+/** Registers a delete that has already started. Returns the same promise. */
+export function trackPendingCacheDelete<T>(promise: Promise<T>): Promise<T> {
+  const settled = promise.then(
+    () => undefined,
+    () => undefined,
+  );
+  inFlight.add(settled);
+  void settled.then(() => inFlight.delete(settled));
+  const context = getRequestContext();
+  if (context) {
+    let set = byRequest.get(context);
+    if (!set) {
+      set = new Set();
+      byRequest.set(context, set);
+    }
+    const own = set;
+    own.add(settled);
+    void settled.then(() => own.delete(settled));
+  }
+  return promise;
+}
+
+async function waitFor(promises: readonly Promise<unknown>[], budgetMs: number): Promise<boolean> {
+  if (promises.length === 0) return true;
+  let timer: NodeJS.Timeout | undefined;
+  const timedOut = new Promise<false>((resolve) => {
+    timer = setTimeout(() => resolve(false), budgetMs);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([Promise.all(promises).then(() => true as const), timedOut]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Waits (≤ `budgetMs`) for every delete registered in the CURRENT request context, including ones registered while
+ * waiting. False (and the breaker tripped) when the budget ran out. With no request context: nothing to wait for.
+ */
+export async function awaitRequestCacheDeletes(budgetMs: number = REQUEST_DELETE_BUDGET_MS): Promise<boolean> {
+  const context = getRequestContext();
+  const set = context ? byRequest.get(context) : undefined;
+  if (!set || set.size === 0) return true;
+  const deadline = Date.now() + budgetMs;
+  while (set.size > 0) {
+    const left = deadline - Date.now();
+    if (left <= 0 || !(await waitFor([...set], left))) {
+      tripCacheDeleteBreaker('delete_wait_timeout');
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Waits (≤ `budgetMs`) for every delete in flight in this process. False (and the breaker tripped) on timeout. */
+export async function awaitAllPendingCacheDeletes(budgetMs: number = SHUTDOWN_DELETE_BUDGET_MS): Promise<boolean> {
+  if (inFlight.size === 0) return true;
+  const done = await waitFor([...inFlight], budgetMs);
+  if (!done) tripCacheDeleteBreaker('delete_wait_timeout_shutdown');
+  return done;
+}
+
+/** Diagnostics / tests. */
+export function pendingCacheDeleteCount(): number {
+  return inFlight.size;
+}
