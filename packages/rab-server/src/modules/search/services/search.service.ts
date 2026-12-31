@@ -1,12 +1,12 @@
 import { PermissionFlag, ShiftStatus, UserStatus, VenueStatus } from '@rab/shared';
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
 import { EntityManager } from 'typeorm';
 
 import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.interface';
 import { PermissionsService } from '../../../engine/core-modules/permissions/permissions.service';
 import { ResourceScopeService, ResourceScope } from '../../../engine/core-modules/resource-scope/resource-scope.service';
 import { MemberAccessPolicyService, ObjectAccessPolicy } from '../../identity/member-access/member-access-policy.service';
-import { businessTables } from '../../../engine/core-modules/tenant/business-tables';
+import { boundBusinessSchema, businessTables, CORE_BUSINESS_SCHEMA } from '../../../engine/core-modules/tenant/business-tables';
 import { TenantContextService } from '../../../engine/core-modules/tenant/tenant-context.service';
 import { JIT_OFF_SET_CONFIG } from '../../../engine/worker-shared/jit-off.constants';
 import { SearchDto } from '../dto/search.dto';
@@ -81,6 +81,9 @@ class Params {
   }
 }
 
+/** The route the no-workspace warning names (SearchController is this service's only caller). */
+export const SEARCH_ROUTE = 'GET /rest/v1/search';
+
 /**
  * Wave 5 — ranked full-text search (tsvector + GIN, prefix terms, accent-insensitive via `core.immutable_unaccent`) with
  * a pg_trgm infix fallback for partial names and short identifiers (staff refs), replacing ILIKE-only matching.
@@ -101,6 +104,7 @@ class Params {
  */
 @Injectable()
 export class SearchService {
+  private readonly logger = new Logger(SearchService.name);
   @Inject(MemberAccessPolicyService)
   private readonly memberAccess!: MemberAccessPolicyService;
 
@@ -135,18 +139,24 @@ export class SearchService {
       const venuePolicy = await this.memberAccess.resolveTx(manager, ctx, 'venue');
       const shiftPolicy = await this.memberAccess.resolveTx(manager, ctx, 'shift');
       const delegated = scope.kind === 'owner' && scope.delegated;
+      // §84 C5 / Decision 101: a caller with no workspace is bound to `core`, which holds no workspace table any more, and
+      // sees no workspace data: the staff, shift, offer and venue searches are skipped (the same empty result the RLS on
+      // the dropped core copies gave), never a 42P01.
+      const inWorkspace = boundBusinessSchema(manager) !== CORE_BUSINESS_SCHEMA;
+      // Owner decision 2026-12-12: the empty result stays, with a warning (user id and route only, never a name or email).
+      if (!inWorkspace) this.logger.warn(`no workspace bound: workspace results skipped (route ${SEARCH_ROUTE}, user ${ctx.userId})`);
 
       // M9 load test §4.4: ONLY the search statements below map a genuine statement timeout to 422 SEARCH_TOO_BROAD. A
       // timeout in the permission / scope lookups above, an administrator's pg_cancel_backend (also 57014) or any other
       // failure stays what it is (5xx), so a real fault is never disguised as "type more of the name".
       try {
         // Sequential on one connection (a transaction's queries are serialised anyway).
-        const staff = canViewStaff && staffPolicy.canRead ? await this.searchStaff(manager, ctx, scope, query, limit, staffPolicy) : [];
+        const staff = inWorkspace && canViewStaff && staffPolicy.canRead ? await this.searchStaff(manager, ctx, scope, query, limit, staffPolicy) : [];
         const managers = canViewManagers ? await this.searchManagers(manager, ctx, query, limit) : [];
-        const shifts = canViewSchedule && shiftPolicy.canRead ? await this.searchShifts(manager, ctx, scope, query, limit, shiftPolicy, venuePolicy) : [];
+        const shifts = inWorkspace && canViewSchedule && shiftPolicy.canRead ? await this.searchShifts(manager, ctx, scope, query, limit, shiftPolicy, venuePolicy) : [];
         // Offers are not a workspace-member object (members' offer lists are empty too) — never searched for them.
-        const offers = canViewSchedule && !delegated ? await this.searchOffers(manager, ctx, scope, query, limit) : [];
-        const venues = canViewVenues && venuePolicy.canRead ? await this.searchVenues(manager, ctx, scope, query, limit, venuePolicy) : [];
+        const offers = inWorkspace && canViewSchedule && !delegated ? await this.searchOffers(manager, ctx, scope, query, limit) : [];
+        const venues = inWorkspace && canViewVenues && venuePolicy.canRead ? await this.searchVenues(manager, ctx, scope, query, limit, venuePolicy) : [];
 
         return [...staff, ...managers, ...shifts, ...offers, ...venues];
       } catch (error) {
