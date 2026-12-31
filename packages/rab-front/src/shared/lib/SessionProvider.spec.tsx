@@ -54,6 +54,31 @@ describe('SessionBootstrap', () => {
     expect(getSessionStatus()).toBe('authenticated');
   });
 
+  it('§7.7: a visibility revalidation answered by the admin identity proxy 403 keeps the session (no logout)', async () => {
+    renderBootstrap(<SessionBootstrap><div /></SessionBootstrap>);
+    await waitFor(() => expect(mockBootstrapSession).toHaveBeenCalledTimes(1));
+    markAuthenticated('token');
+    mockBootstrapSession.mockResolvedValue(false);
+    mockGetLastIdentityFailure.mockReturnValue('admin-proxy-required');
+    setVisibility('visible');
+    await waitFor(() => expect(mockBootstrapSession).toHaveBeenCalledTimes(2));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(mockClearSessionAndRedirect).not.toHaveBeenCalled();
+    expect(getSessionStatus()).toBe('authenticated');
+  });
+
+  it('§7.7: a boot answered by the admin identity proxy 403 neither signs out nor retries (the gate shows the message)', async () => {
+    markAuthenticated('token');
+    mockBootstrapSession.mockResolvedValue(false);
+    mockGetLastIdentityFailure.mockReturnValue('admin-proxy-required');
+    renderBootstrap(<SessionBootstrap><div /></SessionBootstrap>);
+    await waitFor(() => expect(mockBootstrapSession).toHaveBeenCalledTimes(1));
+    await new Promise((r) => setTimeout(r, 1_200));
+    expect(mockBootstrapSession).toHaveBeenCalledTimes(1);
+    expect(mockClearSessionAndRedirect).not.toHaveBeenCalled();
+    expect(getSessionStatus()).toBe('authenticated');
+  });
+
   it('runs bootstrapSession exactly once on mount', async () => {
     renderBootstrap(<SessionBootstrap>content</SessionBootstrap>);
     await waitFor(() => expect(mockBootstrapSession).toHaveBeenCalledTimes(1));
