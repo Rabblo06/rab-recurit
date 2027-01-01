@@ -27,6 +27,7 @@
 import { CREWFLOW_STANDARD_OBJECT_DEFINITIONS } from '../../../database/typeorm/workspace-schema/standard-objects/standard-object-definitions';
 import { StandardObjectSyncError } from './standard-object-plan';
 import { MetadataQuery, StandardSyncReport, syncStandardObjects } from './standard-object-sync';
+import { newStandardMetadataRowId } from './standard-metadata-row-id';
 
 const STATE_SQL = `SELECT pg_catalog.current_setting('role') AS role, (current_user = session_user) AS plain,
   COALESCE(pg_catalog.current_setting('rab.workspace_id', true), '') AS ws,
@@ -57,7 +58,11 @@ export async function syncStandardObjectsForNewWorkspace(query: MetadataQuery, w
   try {
     await query(`SELECT pg_catalog.set_config('rab.workspace_id', $1, true)`, [workspace.id]);
     if (elevate) await query(`SELECT pg_catalog.set_config('role', 'crewflow', true)`);
-    report = await syncStandardObjects(query, CREWFLOW_STANDARD_OBJECT_DEFINITIONS, { workspaceId: workspace.id, organisationId: workspace.organisationId });
+    report = await syncStandardObjects(query, CREWFLOW_STANDARD_OBJECT_DEFINITIONS, {
+      workspaceId: workspace.id,
+      organisationId: workspace.organisationId,
+      newId: newStandardMetadataRowId, // D-5: new metadata rows get UUID v7 ids
+    });
     // Narrow privileged section: back to the caller's role and binding before leaving the savepoint, and proven.
     if (elevate) await query(`SELECT pg_catalog.set_config('role', $1, true)`, [prior.role]);
     await query(`SELECT pg_catalog.set_config('rab.workspace_id', $1, true)`, [prior.ws]);

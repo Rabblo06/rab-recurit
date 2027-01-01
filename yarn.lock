@@ -4138,6 +4138,7 @@ __metadata:
     recharts: "npm:^2.15.0"
     rollup-plugin-visualizer: "npm:7.3.0"
     sileo: "patch:sileo@npm%3A0.1.6#~/.yarn/patches/sileo-npm-0.1.6-4a517477db.patch"
+    uuid: "npm:11.1.1"
     vite: "npm:8.4.5"
   languageName: unknown
   linkType: soft
@@ -4202,6 +4203,7 @@ __metadata:
     ts-node: "npm:^10.9.2"
     ts-node-dev: "npm:^2.0.0"
     typeorm: "npm:^0.3.20"
+    uuid: "npm:11.1.1"
     zod: "npm:4.6.7"
   languageName: unknown
   linkType: soft
@@ -15505,7 +15507,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"uuid@npm:^11.1.1":
+"uuid@npm:11.1.1, uuid@npm:^11.1.1":
   version: 11.1.1
   resolution: "uuid@npm:11.1.1"
   bin:
