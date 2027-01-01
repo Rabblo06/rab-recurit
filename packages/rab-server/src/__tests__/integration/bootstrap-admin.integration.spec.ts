@@ -2,6 +2,7 @@ import { DataSource } from 'typeorm';
 
 import { CommandModule } from '../../command/command.module';
 import { BootstrapAdminCommand } from '../../command/bootstrap-admin.command';
+import { PlatformAdminBootstrapFlags } from '../../modules/identity/platform-admin-bootstrap/services/platform-admin-bootstrap.service';
 import { AccountInviteService } from '../../engine/core-modules/auth/services/account-invite.service';
 import { AccountLifecycleService } from '../../engine/core-modules/auth/services/account-lifecycle.service';
 import { PasswordHashingService } from '../../engine/core-modules/auth/services/password-hashing.service';
@@ -75,28 +76,24 @@ describeIfDb('bootstrap-admin command (integration)', () => {
     // condition of this dev database.
   }
 
-  function withEnv(vars: Record<string, string | undefined>, fn: () => Promise<void>): Promise<void> {
-    const prev: Record<string, string | undefined> = {};
-    for (const key of Object.keys(vars)) prev[key] = process.env[key];
-    for (const [key, value] of Object.entries(vars)) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
+  /** The command's flags for the duration of `fn` (the BOOTSTRAP_ADMIN_* environment keys are retired, owner H66/H90). */
+  let currentFlags: PlatformAdminBootstrapFlags = {};
+  function withFlags(flags: PlatformAdminBootstrapFlags, fn: () => Promise<void>): Promise<void> {
+    const previous = currentFlags;
+    currentFlags = flags;
     return fn().finally(() => {
-      for (const [key, value] of Object.entries(prev)) {
-        if (value === undefined) delete process.env[key];
-        else process.env[key] = value;
-      }
+      currentFlags = previous;
     });
   }
+
 
   it('fresh DB + valid email creates exactly one INVITED user, one active Platform Admin, and a queued activation invite — no password set', async () => {
     await clearPlatformAdmins();
     const slug = `bootstrap-fresh-${Date.now()}`;
-    await withEnv(
-      { BOOTSTRAP_ADMIN_EMAIL: `admin-${slug}@example.test`, BOOTSTRAP_ADMIN_ORG_SLUG: slug, BOOTSTRAP_ADMIN_ORG_NAME: 'Bootstrap Test Org' },
+    await withFlags(
+      { email: `admin-${slug}@example.test`, orgSlug: slug, orgName: 'Bootstrap Test Org' },
       async () => {
-        await command.run();
+        await command.run([], currentFlags);
 
         const [org] = await dataSource.query(`SELECT id FROM core.organisation WHERE slug = $1`, [slug]);
         expect(org).toBeDefined();
@@ -127,10 +124,10 @@ describeIfDb('bootstrap-admin command (integration)', () => {
     await clearPlatformAdmins();
     const slug = `bootstrap-restart-${Date.now()}`;
     const email = `admin-${slug}@example.test`;
-    await withEnv({ BOOTSTRAP_ADMIN_EMAIL: email, BOOTSTRAP_ADMIN_ORG_SLUG: slug }, async () => {
-      await command.run();
-      await command.run();
-      await command.run();
+    await withFlags({ email: email, orgSlug: slug }, async () => {
+      await command.run([], currentFlags);
+      await command.run([], currentFlags);
+      await command.run([], currentFlags);
 
       const orgs = await dataSource.query(`SELECT id FROM core.organisation WHERE slug = $1`, [slug]);
       expect(orgs).toHaveLength(1);
@@ -149,10 +146,10 @@ describeIfDb('bootstrap-admin command (integration)', () => {
     const existingSlug = `bootstrap-existing-admin-${Date.now()}`;
     const blockedSlug = `bootstrap-blocked-${Date.now()}`;
 
-    await withEnv({ BOOTSTRAP_ADMIN_EMAIL: `first-${existingSlug}@example.test`, BOOTSTRAP_ADMIN_ORG_SLUG: existingSlug }, () => command.run());
+    await withFlags({ email: `first-${existingSlug}@example.test`, orgSlug: existingSlug }, () => command.run([], currentFlags));
 
     const logSpy = jest.spyOn(console, 'log').mockImplementation(() => undefined);
-    await withEnv({ BOOTSTRAP_ADMIN_EMAIL: `second-${blockedSlug}@example.test`, BOOTSTRAP_ADMIN_ORG_SLUG: blockedSlug }, () => command.run());
+    await withFlags({ email: `second-${blockedSlug}@example.test`, orgSlug: blockedSlug }, () => command.run([], currentFlags));
     expect(logSpy.mock.calls.some((c) => String(c[0]).includes('already exists'))).toBe(true);
     logSpy.mockRestore();
 
@@ -165,27 +162,41 @@ describeIfDb('bootstrap-admin command (integration)', () => {
     await cleanupOrg(blockedSlug);
   });
 
-  it('BOOTSTRAP_ADMIN_EMAIL unset — ordinary no-op, nothing touched', async () => {
+  it('no --email: a usage error, nothing touched (the retired BOOTSTRAP_ADMIN_EMAIL is never a fallback)', async () => {
     await clearPlatformAdmins();
-    await withEnv({ BOOTSTRAP_ADMIN_EMAIL: undefined }, () => command.run());
+    const before = process.env.BOOTSTRAP_ADMIN_EMAIL;
+    process.env.BOOTSTRAP_ADMIN_EMAIL = `env-${Date.now()}@example.test`;
+    try {
+      await expect(withFlags({}, () => command.run([], currentFlags))).rejects.toThrow(/bootstrap-admin needs --email/);
+    } finally {
+      if (before === undefined) delete process.env.BOOTSTRAP_ADMIN_EMAIL;
+      else process.env.BOOTSTRAP_ADMIN_EMAIL = before;
+    }
     const admins = await dataSource.query(`SELECT user_id FROM core.platform_admin`);
     expect(admins).toHaveLength(0);
   });
 
-  it('a leftover BOOTSTRAP_ADMIN_PASSWORD is ignored (never applied, never fatal) — a warning is logged and the created account still has no password', async () => {
+  it('retired environment keys are never read: the flags decide, and a leftover BOOTSTRAP_ADMIN_PASSWORD never sets a password', async () => {
     await clearPlatformAdmins();
-    const slug = `bootstrap-ignored-pw-${Date.now()}`;
-    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const slug = `bootstrap-ignored-env-${Date.now()}`;
+    const keys = ['BOOTSTRAP_ADMIN_EMAIL', 'BOOTSTRAP_ADMIN_ORG_SLUG', 'BOOTSTRAP_ADMIN_PASSWORD'] as const;
+    const before = keys.map((k) => process.env[k]);
+    process.env.BOOTSTRAP_ADMIN_EMAIL = `env-${slug}@example.test`;
+    process.env.BOOTSTRAP_ADMIN_ORG_SLUG = `env-${slug}`;
+    process.env.BOOTSTRAP_ADMIN_PASSWORD = 'Correct-Horse-Battery-42!';
+    try {
+      await withFlags({ email: `admin-${slug}@example.test`, orgSlug: slug }, () => command.run([], currentFlags));
+    } finally {
+      keys.forEach((k, i) => {
+        if (before[i] === undefined) delete process.env[k];
+        else process.env[k] = before[i];
+      });
+    }
 
-    await withEnv(
-      { BOOTSTRAP_ADMIN_EMAIL: `admin-${slug}@example.test`, BOOTSTRAP_ADMIN_ORG_SLUG: slug, BOOTSTRAP_ADMIN_PASSWORD: 'Correct-Horse-Battery-42!' },
-      () => command.run(),
-    );
-    expect(warnSpy.mock.calls.some((c) => String(c[0]).includes('BOOTSTRAP_ADMIN_PASSWORD'))).toBe(true);
-    warnSpy.mockRestore();
-
+    expect(await dataSource.query(`SELECT id FROM core.organisation WHERE slug = $1`, [`env-${slug}`])).toHaveLength(0);
     const org = await dataSource.query(`SELECT id FROM core.organisation WHERE slug = $1`, [slug]);
-    const [user] = await dataSource.query(`SELECT password_hash FROM core."user" WHERE organisation_id = $1`, [org[0].id]);
+    const [user] = await dataSource.query(`SELECT email, password_hash FROM core."user" WHERE organisation_id = $1`, [org[0].id]);
+    expect(user.email).toBe(`admin-${slug}@example.test`);
     expect(user.password_hash).toBeNull();
 
     await cleanupOrg(slug);
@@ -195,7 +206,7 @@ describeIfDb('bootstrap-admin command (integration)', () => {
     await clearPlatformAdmins();
     const slug = `bootstrap-activate-${Date.now()}`;
     const email = `admin-${slug}@example.test`;
-    await withEnv({ BOOTSTRAP_ADMIN_EMAIL: email, BOOTSTRAP_ADMIN_ORG_SLUG: slug }, () => command.run());
+    await withFlags({ email: email, orgSlug: slug }, () => command.run([], currentFlags));
 
     const org = await dataSource.query(`SELECT id FROM core.organisation WHERE slug = $1`, [slug]);
     const [user] = await dataSource.query(`SELECT id, password_hash FROM core."user" WHERE organisation_id = $1`, [org[0].id]);
@@ -235,7 +246,7 @@ describeIfDb('bootstrap-admin command (integration)', () => {
       [org.id, email, hash],
     );
 
-    await withEnv({ BOOTSTRAP_ADMIN_EMAIL: email }, () => command.run());
+    await withFlags({ email: email }, () => command.run([], currentFlags));
 
     const users = await dataSource.query(`SELECT id, password_hash FROM core."user" WHERE organisation_id = $1`, [org.id]);
     expect(users).toHaveLength(1); // no duplicate created
@@ -251,8 +262,8 @@ describeIfDb('bootstrap-admin command (integration)', () => {
   it('concurrent bootstrap attempts (simulated overlapping boots) result in exactly one Platform Admin and one invite', async () => {
     await clearPlatformAdmins();
     const slug = `bootstrap-race-${Date.now()}`;
-    await withEnv({ BOOTSTRAP_ADMIN_EMAIL: `admin-${slug}@example.test`, BOOTSTRAP_ADMIN_ORG_SLUG: slug }, async () => {
-      await Promise.all([command.run(), command.run(), command.run()]);
+    await withFlags({ email: `admin-${slug}@example.test`, orgSlug: slug }, async () => {
+      await Promise.all([command.run([], currentFlags), command.run([], currentFlags), command.run([], currentFlags)]);
 
       const orgs = await dataSource.query(`SELECT id FROM core.organisation WHERE slug = $1`, [slug]);
       expect(orgs).toHaveLength(1);
@@ -270,7 +281,7 @@ describeIfDb('bootstrap-admin command (integration)', () => {
     await clearPlatformAdmins();
     const slug = `bootstrap-case-${Date.now()}`;
     const mixedCaseEmail = `  Admin-${slug}@Example.TEST  `;
-    await withEnv({ BOOTSTRAP_ADMIN_EMAIL: mixedCaseEmail, BOOTSTRAP_ADMIN_ORG_SLUG: slug }, () => command.run());
+    await withFlags({ email: mixedCaseEmail, orgSlug: slug }, () => command.run([], currentFlags));
 
     const org = await dataSource.query(`SELECT id FROM core.organisation WHERE slug = $1`, [slug]);
     const [user] = await dataSource.query(`SELECT id, email FROM core."user" WHERE organisation_id = $1`, [org[0].id]);

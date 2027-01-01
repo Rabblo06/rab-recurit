@@ -15,6 +15,7 @@ import {
   type VisibilitySource,
 } from './realtime-client';
 import { getIdentitySnapshot, getSessionId } from './auth-session';
+import { bootstrapSession, clearSessionAndRedirect, getLastIdentityFailure } from '../api';
 
 jest.mock('./auth-session', () => ({
   getIdentitySnapshot: jest.fn(),
@@ -22,10 +23,16 @@ jest.mock('./auth-session', () => ({
 }));
 jest.mock('../api', () => ({
   api: { defaults: { baseURL: 'http://localhost:3000/rest/v1' } },
+  bootstrapSession: jest.fn(),
+  getLastIdentityFailure: jest.fn(),
+  clearSessionAndRedirect: jest.fn(),
 }));
 
 const mockGetIdentitySnapshot = getIdentitySnapshot as jest.Mock;
 const mockGetSessionId = getSessionId as jest.Mock;
+const mockBootstrapSession = bootstrapSession as jest.Mock;
+const mockGetLastIdentityFailure = getLastIdentityFailure as jest.Mock;
+const mockClearSessionAndRedirect = clearSessionAndRedirect as jest.Mock;
 
 /**
  * A controllable fake of `response.body.getReader()` — `realtime-client.ts` only ever calls
@@ -117,6 +124,9 @@ describe('startRealtimeClient', () => {
     jest.useFakeTimers();
     mockGetIdentitySnapshot.mockReset().mockReturnValue({ userId: 'user-1', sessionId: 'sess-1', generation: 1 });
     mockGetSessionId.mockReset().mockReturnValue('sess-1');
+    mockBootstrapSession.mockReset().mockResolvedValue(true);
+    mockGetLastIdentityFailure.mockReset().mockReturnValue(null);
+    mockClearSessionAndRedirect.mockReset();
     fetchMock = jest.fn();
     global.fetch = fetchMock as unknown as typeof fetch;
   });
@@ -293,6 +303,84 @@ describe('startRealtimeClient', () => {
     });
   });
 
+  describe('§1 follow-up — a refused stream asks /auth/me once; only that answer signs out', () => {
+    it.each([401, 403])('a %i, then /auth/me rejects the session → the ordinary sign-out (which empties the saved cache) runs', async (status) => {
+      fetchMock.mockResolvedValue(statusResponse(status));
+      mockBootstrapSession.mockResolvedValue(false);
+      mockGetLastIdentityFailure.mockReturnValue('rejected');
+      const handle = startRealtimeClient({ onEvent: jest.fn(), onStatusChange: jest.fn(), visibility: null });
+      await jest.advanceTimersByTimeAsync(0);
+
+      expect(mockBootstrapSession).toHaveBeenCalledTimes(1);
+      expect(mockBootstrapSession).toHaveBeenCalledWith({ background: true });
+      expect(mockClearSessionAndRedirect).toHaveBeenCalledTimes(1);
+      handle.stop();
+    });
+
+    it('a 401, then /auth/me confirms the session → nothing is cleared, nobody is signed out', async () => {
+      fetchMock.mockResolvedValue(statusResponse(401));
+      mockBootstrapSession.mockResolvedValue(true);
+      const handle = startRealtimeClient({ onEvent: jest.fn(), onStatusChange: jest.fn(), visibility: null });
+      await jest.advanceTimersByTimeAsync(10 * 60_000);
+
+      expect(mockBootstrapSession).toHaveBeenCalledTimes(1);
+      expect(mockClearSessionAndRedirect).not.toHaveBeenCalled();
+      handle.stop();
+    });
+
+    it('a 401, then /auth/me cannot be reached → nothing is cleared (an outage is not a sign-out)', async () => {
+      fetchMock.mockResolvedValue(statusResponse(401));
+      mockBootstrapSession.mockResolvedValue(false);
+      mockGetLastIdentityFailure.mockReturnValue('unavailable');
+      const handle = startRealtimeClient({ onEvent: jest.fn(), onStatusChange: jest.fn(), visibility: null });
+      await jest.advanceTimersByTimeAsync(0);
+
+      expect(mockClearSessionAndRedirect).not.toHaveBeenCalled();
+      handle.stop();
+    });
+
+    it('one re-check per refusal: no storm while the stream stays refused', async () => {
+      fetchMock.mockResolvedValue(statusResponse(401));
+      let answer: (ok: boolean) => void = () => undefined;
+      mockBootstrapSession.mockImplementation(() => new Promise<boolean>((resolve) => { answer = resolve; }));
+      const handle = startRealtimeClient({ onEvent: jest.fn(), onStatusChange: jest.fn(), visibility: null });
+      await jest.advanceTimersByTimeAsync(10 * 60_000);
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(mockBootstrapSession).toHaveBeenCalledTimes(1);
+      answer(true);
+      await jest.advanceTimersByTimeAsync(10 * 60_000);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(mockBootstrapSession).toHaveBeenCalledTimes(1);
+      handle.stop();
+    });
+
+    it('an answer about an identity that has since changed (signed out, another account) is ignored', async () => {
+      fetchMock.mockResolvedValue(statusResponse(401));
+      let answer: (ok: boolean) => void = () => undefined;
+      mockBootstrapSession.mockImplementation(() => new Promise<boolean>((resolve) => { answer = resolve; }));
+      mockGetLastIdentityFailure.mockReturnValue('rejected');
+      const handle = startRealtimeClient({ onEvent: jest.fn(), onStatusChange: jest.fn(), visibility: null });
+      await jest.advanceTimersByTimeAsync(0);
+      mockGetIdentitySnapshot.mockReturnValue({ userId: 'user-2', sessionId: 'sess-2', generation: 2 });
+      answer(false);
+      await jest.advanceTimersByTimeAsync(0);
+
+      expect(mockClearSessionAndRedirect).not.toHaveBeenCalled();
+      handle.stop();
+    });
+
+    it('other stream failures (5xx, a dropped stream) never ask /auth/me', async () => {
+      fetchMock.mockResolvedValueOnce(statusResponse(500));
+      streamingFetch(fetchMock);
+      const handle = startRealtimeClient({ onEvent: jest.fn(), onStatusChange: jest.fn(), visibility: null, random: () => 0 });
+      await jest.advanceTimersByTimeAsync(5_000);
+
+      expect(mockBootstrapSession).not.toHaveBeenCalled();
+      handle.stop();
+    });
+  });
+
   describe('R3 client follow-up — spread the first retry after a server-side end', () => {
     /** Delay until the 2nd fetch, measured in 100 ms steps (fake clock). */
     async function delayUntilRetry(maxMs = 40_000): Promise<number> {
@@ -371,6 +459,102 @@ describe('startRealtimeClient', () => {
       expect(fetchMock).toHaveBeenCalledTimes(3);
       await jest.advanceTimersByTimeAsync(20);
       expect(fetchMock).toHaveBeenCalledTimes(4);
+      handle.stop();
+    });
+  });
+
+  describe('R2 item 6 — a mid-stream reset gets the same 0–10 s first-retry spread', () => {
+    /** The connection is reset mid-stream: the read after the next chunk rejects, as a real fetch body does. */
+    function resetStream(fake: FakeReader): void {
+      jest.spyOn(fake.reader, 'read').mockRejectedValueOnce(new TypeError('network error'));
+      fake.push(': keepalive\n\n'); // wakes the pending read; the following read rejects
+    }
+
+    /** Delay until the next fetch, measured in 100 ms steps (fake clock). */
+    async function delayUntilCall(n: number, maxMs = 40_000): Promise<number> {
+      let waited = 0;
+      while (fetchMock.mock.calls.length < n && waited < maxMs) {
+        await jest.advanceTimersByTimeAsync(100);
+        waited += 100;
+      }
+      return waited;
+    }
+
+    it.each([0, 0.5, 0.999])('a reset after the stream connected: the first retry is full jitter over 0–10 s (random %p)', async (r) => {
+      const readers = streamingFetch(fetchMock);
+      const handle = startRealtimeClient({ onEvent: jest.fn(), onStatusChange: jest.fn(), visibility: null, random: () => r });
+      await jest.advanceTimersByTimeAsync(0);
+      resetStream(readers[0]);
+      const waited = await delayUntilCall(2);
+      expect(waited).toBeGreaterThanOrEqual(Math.floor((r * FIRST_RETRY_SPREAD_MS) / 100) * 100);
+      expect(waited).toBeLessThanOrEqual(Math.ceil((r * FIRST_RETRY_SPREAD_MS) / 100) * 100 + 100);
+      expect(waited).toBeLessThanOrEqual(FIRST_RETRY_SPREAD_MS);
+      handle.stop();
+    });
+
+    it('a reset is not the old 0.5–1 s retry: random 0.7 waits ~7 s', async () => {
+      const readers = streamingFetch(fetchMock);
+      const handle = startRealtimeClient({ onEvent: jest.fn(), onStatusChange: jest.fn(), visibility: null, random: () => 0.7 });
+      await jest.advanceTimersByTimeAsync(0);
+      resetStream(readers[0]);
+      await jest.advanceTimersByTimeAsync(6_900);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await jest.advanceTimersByTimeAsync(200);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      handle.stop();
+    });
+
+    it('a reset of a connection that held (backoff already reset) is spread too', async () => {
+      const readers = streamingFetch(fetchMock);
+      const handle = startRealtimeClient({ onEvent: jest.fn(), onStatusChange: jest.fn(), visibility: null, random: () => 0.5 });
+      await jest.advanceTimersByTimeAsync(0);
+      for (let t = 0; t < STABLE_CONNECTION_MS + 1_000; t += 20_000) {
+        readers[0].push(': keepalive\n\n'); // stays inside the watchdog window
+        await jest.advanceTimersByTimeAsync(Math.min(20_000, STABLE_CONNECTION_MS + 1_000 - t));
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      resetStream(readers[0]);
+      await jest.advanceTimersByTimeAsync(4_900);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await jest.advanceTimersByTimeAsync(200);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      handle.stop();
+    });
+
+    it('only the first retry is spread: if the reconnect then fails, the backoff continues (2nd retry 1–2 s)', async () => {
+      const readers = streamingFetch(fetchMock);
+      const handle = startRealtimeClient({ onEvent: jest.fn(), onStatusChange: jest.fn(), visibility: null, random: () => 0.5 });
+      await jest.advanceTimersByTimeAsync(0);
+      fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+      resetStream(readers[0]);
+      await jest.advanceTimersByTimeAsync(5_100); // first: 0.5 × 10 s = 5 s, and that fetch fails
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      await jest.advanceTimersByTimeAsync(1_300); // second: 2 s × 0.75 = 1.5 s
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      await jest.advanceTimersByTimeAsync(300);
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      handle.stop();
+    });
+
+    it('a request that never connected keeps the 0.5–1 s first retry (random → 1)', async () => {
+      fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+      streamingFetch(fetchMock);
+      const handle = startRealtimeClient({ onEvent: jest.fn(), onStatusChange: jest.fn(), visibility: null, random: () => 0.999 });
+      const waited = await delayUntilCall(2);
+      expect(waited).toBeGreaterThanOrEqual(500);
+      expect(waited).toBeLessThanOrEqual(1_000);
+      handle.stop();
+    });
+
+    it("the watchdog's own abort of a silent stream is not a reset: it keeps the 0.5–1 s first retry", async () => {
+      const readers = streamingFetch(fetchMock);
+      const handle = startRealtimeClient({ onEvent: jest.fn(), onStatusChange: jest.fn(), visibility: null, random: () => 0.999 });
+      await jest.advanceTimersByTimeAsync(0);
+      await jest.advanceTimersByTimeAsync(WATCHDOG_MS);
+      expect(readers[0].aborted).toBe(true);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await jest.advanceTimersByTimeAsync(1_100); // a 0–10 s spread at random 0.999 would wait ~10 s
+      expect(fetchMock).toHaveBeenCalledTimes(2);
       handle.stop();
     });
   });

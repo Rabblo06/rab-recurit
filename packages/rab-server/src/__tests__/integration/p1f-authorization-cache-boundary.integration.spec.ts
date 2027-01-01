@@ -16,6 +16,7 @@ import { PasswordHashingService } from '../../engine/core-modules/auth/services/
 import { RefreshTokenService } from '../../engine/core-modules/auth/token/services/refresh-token.service';
 import { ManagerService } from '../../modules/manager/services/manager.service';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
+import { runWithRequestContext } from '../../engine/observability/request-context';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { generateFixturePassword } from './helpers/fixture-password';
@@ -109,7 +110,13 @@ describeIfDb('P1F authorization cache boundary (integration)', () => {
       const cachedKeys = await redisProvider.client.keys(`crewflow:*:authctx:${identity.organisationId}:*`);
       expect(cachedKeys.length).toBeGreaterThan(0);
 
-      await authService.logout({ organisationId: identity.organisationId, workspaceId: identity.workspaceId, userId: identity.userId, role: '' }, rawToken);
+      // Inside a request context, exactly as POST /auth/logout runs (RequestContextMiddleware): with the session cache on (the
+      // default since 1 Jan 2027), H153's sign-out check needs the request's own record of its cache deletes, and refuses
+      // (503) without one.
+      await runWithRequestContext(
+        { requestId: 'p1f-logout', method: 'POST', routeTemplate: '/rest/v1/auth/logout', startedAt: Date.now(), metrics: { sqlCount: 0, transactionCount: 0, stages: {} } },
+        () => authService.logout({ organisationId: identity.organisationId, workspaceId: identity.workspaceId, userId: identity.userId, role: '' }, rawToken),
+      );
 
       // The session is now revoked. `resolve_membership_for_session` no longer resolves it at
       // all (the same fail-closed "unknown session -> null" path JwtAuthGuard already treats as

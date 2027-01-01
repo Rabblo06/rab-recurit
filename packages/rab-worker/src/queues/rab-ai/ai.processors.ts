@@ -26,6 +26,7 @@ import {
   warnRetiredRetentionEnvVars,
 } from '../rab-maintenance/daily-retention.job';
 import { readWorkerStat } from '../rab-maintenance/maintenance.processors';
+import { parseRetentionOverride, resolvePersonalDataRetentionConfig } from '../rab-maintenance/personal-data-retention.job';
 
 /** The kind a job's data claims: a Phase 1 v1 payload is a `turn`; null = unknown / malformed. */
 export function aiJobKind(data: unknown): AiJobKind | null {
@@ -127,7 +128,16 @@ export class AiMaintenanceProcessor implements OnModuleInit {
   async dailyRetention(ctx: CycleContext): Promise<void> {
     const { runtimeDataSource, directDataSource, tenantContext, environmentService: env, logger } = this.deps.get();
     // #432 O5 (a): the audit-ship outbox purge step runs only when the security audit sink is `none` (no destination).
-    const config = { ...resolveDailyRetentionConfig({ get: (key: string) => env.get(key as never) }), auditShipPurge: auditShipPurgeEnabled(process.env) };
+    // Phase D-1 N1-N4: the three *_RETENTION_MODE steps (default off) and the owner's one-day 10 % guard override, read raw
+    // from the process environment (a malformed override is ignored with a warning, never a boot failure).
+    const retentionOverride = parseRetentionOverride(process.env);
+    if (retentionOverride.warning) logger.warn(`daily retention: ${retentionOverride.warning}`);
+    const config = {
+      ...resolveDailyRetentionConfig({ get: (key: string) => env.get(key as never) }),
+      auditShipPurge: auditShipPurgeEnabled(process.env),
+      personalData: resolvePersonalDataRetentionConfig({ get: (key: string) => env.get(key as never) }),
+      retentionOverride,
+    };
     const result = await runDailyRetentionCycle({ runtimeDataSource, lockDataSource: directDataSource, tenantContext, aiRetention: this.retention }, config);
     // A step that stops at its cap run after run is not draining its backlog: count consecutive capped runs per step in the
     // cluster-wide stats hash and warn from DAILY_RETENTION_CAPPED_WARN_RUNS on. Best effort: an unreadable stat restarts at 0.

@@ -166,13 +166,19 @@ export class CoreEntityCacheService {
     return `crewflow:${this.env.get('NODE_ENV')}:entitycache:${kind}:${id}:v${epoch}`;
   }
 
-  private async readEpoch(kind: EntityCacheKind, id: string): Promise<string> {
+  /**
+   * The current epoch ('0' when the key is unset), or null when Redis could not be read. D-3 review LOW-1: an unreadable
+   * epoch used to read as '0', so a partial Redis failure (the epoch GET fails, the data GET succeeds) could serve a `v0`
+   * value an invalidation had already made stale. null makes every caller skip the cached read AND the write-back and go to
+   * PostgreSQL (fail closed).
+   */
+  private async readEpoch(kind: EntityCacheKind, id: string): Promise<string | null> {
     try {
       const raw = await this.redis.client.get(this.epochKey(kind, id));
       return raw ?? '0';
     } catch (error) {
-      this.logger.debug(`entity cache epoch read failed for ${kind}:${id}, treating as epoch 0: ${(error as Error).message}`);
-      return '0';
+      this.logger.debug(`entity cache epoch read failed for ${kind}:${id}, bypassing the cache: ${(error as Error).message}`);
+      return null;
     }
   }
 
@@ -228,6 +234,8 @@ export class CoreEntityCacheService {
     // Ticket BEFORE the slow reads: an invalidation that lands while we read L2/Postgres fences this fill out of L1.
     const ticket = l1 && isL1CacheableKind(kind) ? l1.ticket(kind, id) : null;
     const epoch = await this.readEpoch(kind, id);
+    // LOW-1: no readable epoch, no cache: neither the cached read nor the write-back (PostgreSQL decides).
+    if (epoch === null) return fetch();
     const cached = await this.readData<T>(kind, id, epoch);
     if (cached !== undefined) {
       l1?.set(ticket, cached, ttlSeconds ? ttlSeconds(cached) * 1000 : undefined);
@@ -243,6 +251,15 @@ export class CoreEntityCacheService {
 
   /** The current epoch of `kind:id` ('0' when unset, disabled or Redis is unreachable). Used to fold a global epoch into another kind's key. */
   async currentEpoch(kind: EntityCacheKind, id: string, enabled: boolean = this.isEnabled()): Promise<string> {
+    return (await this.currentEpochOrNull(kind, id, enabled)) ?? '0';
+  }
+
+  /**
+   * D-3 review LOW-1: as currentEpoch, but null when Redis could not be read (never '0' then), so the caller can refuse to
+   * trust any cached value stamped with this epoch. '0' when the flag is off or the key is unset. An unreadable epoch is never
+   * kept in L1.
+   */
+  async currentEpochOrNull(kind: EntityCacheKind, id: string, enabled: boolean = this.isEnabled()): Promise<string | null> {
     if (!enabled) return '0';
     const l1 = this.l1For(kind);
     if (!l1 || !isL1CacheableKind(kind)) return this.readEpoch(kind, id);
@@ -251,7 +268,7 @@ export class CoreEntityCacheService {
     if (local !== undefined) return local;
     const ticket = l1.ticket(kind, epochId);
     const epoch = await this.readEpoch(kind, id);
-    l1.set(ticket, epoch);
+    if (epoch !== null) l1.set(ticket, epoch);
     return epoch;
   }
 
