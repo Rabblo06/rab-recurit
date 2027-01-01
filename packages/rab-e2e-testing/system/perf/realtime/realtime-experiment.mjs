@@ -50,7 +50,7 @@ const WAKE_S = num('RT_WAKE_SECONDS', 120);
 const SWEEP_S = num('RT_SWEEP_SECONDS', 60);
 const SETTLE_S = num('RT_SETTLE_SECONDS', 70);
 const STORM_WINDOW_S = num('RT_STORM_WINDOW_SECONDS', 150);
-const STORMS = (env.RT_STORMS ?? 'full-outage,rolling,redis-blip').split(',').map((s) => s.trim()).filter(Boolean);
+const STORMS = (env.RT_STORMS ?? 'full-outage,rolling,redis-blip').split(',').map((s) => s.trim()).filter((s) => s && s !== 'none');
 const PASSWORD = env.RT_PASSWORD ?? '';
 const ADMIN_EMAIL = env.RT_ADMIN_EMAIL ?? 'admin@acme.test';
 const STAFF_EMAIL = (n) => `perf${n}@perf-lanef.test`;
@@ -68,7 +68,19 @@ const NODE_HEAP = num('RT_NODE_HEAP_MB', 1024);
 if (!WORK || !PASSWORD || !ADMIN_DB_URL || !APP_DB_URL || !env.RT_APP_SECRET) throw new Error('RT_WORK, RT_PASSWORD, RT_ADMIN_DB_URL, RT_APP_DB_URL and RT_APP_SECRET are required');
 if (INTERVALS.length === 0) throw new Error('RT_INTERVALS holds no interval between 1 and 3600 s');
 for (const u of [ADMIN_DB_URL, APP_DB_URL]) {
-  if (!['127.0.0.1', 'localhost'].includes(new URL(u).hostname)) throw new Error('refusing: a database URL is not a loopback address');
+  const x = new URL(u);
+  // pg honours ?host= / ?hostaddr= over the URL's host, so those are refused too.
+  if (!['127.0.0.1', 'localhost'].includes(x.hostname) || x.searchParams.has('host') || x.searchParams.has('hostaddr')) {
+    throw new Error('refusing: a database URL is not a loopback address');
+  }
+}
+{
+  // The API and Worker must run on the database whose catalog marker is checked below (the admin one).
+  const a = new URL(ADMIN_DB_URL);
+  const b = new URL(APP_DB_URL);
+  if (a.hostname !== b.hostname || (a.port || '5432') !== (b.port || '5432') || a.pathname !== b.pathname) {
+    throw new Error('refusing: RT_APP_DB_URL is not the same database as RT_ADMIN_DB_URL');
+  }
 }
 for (const s of STORMS) if (!['full-outage', 'rolling', 'redis-blip'].includes(s)) throw new Error(`unknown storm ${s}`);
 
@@ -970,6 +982,11 @@ async function main() {
       const ub = await startApi(1);
       marks.readyAt = ub.readyAt;
     } else if (storm === 'redis-blip') {
+      if (env.GITHUB_ACTIONS !== 'true' && env.RT_ALLOW_REDIS_RESTART !== 'true') {
+        result.notes.push('redis-blip skipped: restarts a Redis container only on a CI runner (or with RT_ALLOW_REDIS_RESTART=true)');
+        stopPublishers();
+        continue;
+      }
       const id = execFileSync('docker', ['ps', '-q', '--filter', `publish=${REDIS_PORT}`], { encoding: 'utf8' }).trim().split('\n')[0];
       if (!id) {
         result.notes.push('redis-blip skipped: no container publishes the Redis port');

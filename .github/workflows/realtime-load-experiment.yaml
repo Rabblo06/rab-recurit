@@ -33,7 +33,7 @@ on:
         description: 'Seconds of the wake-path (API write) phase per interval'
         default: '120'
       storms:
-        description: 'Storms after the intervals: full-outage,rolling,redis-blip (empty for none)'
+        description: 'Storms after the intervals: full-outage,rolling,redis-blip, or none'
         default: 'full-outage,rolling,redis-blip'
   pull_request:
     paths:
@@ -80,7 +80,7 @@ jobs:
           [[ "$IN_INTERVALS" =~ ^[0-9]{1,4}(,[0-9]{1,4}){0,5}$ ]] || { echo "::error::intervals: comma-separated whole seconds"; exit 1; }
           for v in "$IN_WEB" "$IN_ANDROID" "$IN_IPHONE" "$IN_WAKE"; do [[ "$v" =~ ^[0-9]{1,4}$ ]] || { echo "::error::client counts and seconds are whole numbers"; exit 1; }; done
           [[ "$IN_RATE" =~ ^[0-9]{1,3}(\.[0-9]{1,2})?$ ]] || { echo "::error::event_rate is a number"; exit 1; }
-          [[ "$IN_STORMS" =~ ^((full-outage|rolling|redis-blip)(,(full-outage|rolling|redis-blip)){0,2})?$ ]] || { echo "::error::storms: full-outage, rolling, redis-blip"; exit 1; }
+          [[ "$IN_STORMS" =~ ^(none|(full-outage|rolling|redis-blip)(,(full-outage|rolling|redis-blip)){0,2})$ ]] || { echo "::error::storms: none, or full-outage, rolling, redis-blip"; exit 1; }
           (( IN_ANDROID + IN_IPHONE <= 2000 )) || { echo "::error::at most 2,000 staff streams"; exit 1; }
       - name: Client policy self-tests (the constants are read from the three clients' source)
         run: node --test packages/rab-e2e-testing/system/perf/realtime/client-policies.test.mjs
@@ -109,7 +109,7 @@ jobs:
           mkdir -p "$WORK/storage"
           NODE_ENV=test REDIS_URL=redis://127.0.0.1:6379/3 E2E_LIVE_OUT="$WORK" PG_DATABASE_URL='' DATABASE_URL='' DATABASE_URL_UNPOOLED='' \
             node node_modules/ts-node/dist/bin.js --transpile-only -P packages/rab-server/tsconfig.spec.json packages/rab-e2e-testing/live/seed-live-e2e.ts > "$WORK/seed-live.log" 2>&1 \
-            || { tail -40 "$WORK/seed-live.log"; exit 1; }
+            || { grep -i -E 'error|fatal|refus|exception' "$WORK/seed-live.log" | grep -v -i -E 'password|secret|token|cookie|https?://' | tail -40 || true; exit 1; }
           # shellcheck disable=SC1091
           source "$WORK/live.env"
           echo "::add-mask::${E2E_SEED_PASSWORD}"
