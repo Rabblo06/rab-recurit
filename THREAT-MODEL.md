@@ -17513,7 +17513,7 @@ entry above.
   ordinary failure (same backoff, same failure count), but the next run is never earlier than the server's value;
   above the backoff it is jittered only later (as a 429's wait). The backoff is unchanged: doubling factors 2/4/8/16 ×
   the poll interval (30 s → 60/120/240/300 s), ±20 % jitter, cap 5 min, Retry-After floor. Any other status, or a 503
-  without a readable header, keeps the current backoff exactly. 429 handling is unchanged. A 503 still never signs
+  without a readable header, keeps the current backoff exactly. 429 timer handling is unchanged. A 503 still never signs
   anyone out (`endsSession` false; a 503 refresh keeps the tokens).
 - **Renewal path (the #576 P1-C question):** a 503 on `/auth/refresh` is mapped by the same `APIError.from`, and
   `SessionGate.refresh` passes the error through unchanged, so a poll whose request needed a refresh gets the same
@@ -17527,8 +17527,19 @@ entry above.
   (`setForeground(true)` with `refreshOnResume`) used to run at once, ignoring both a 429's and a 503's wait (review
   I-2, pre-existing for 429). While the server's wait is still running (`serverWaitEnds`, a monotonic clock that can
   only over-count), the scheduler now re-arms its timer for what is left of it instead of running; once it has passed,
-  it runs at once as before. Pull-to-refresh (`refreshNow`) and the stores' own `refreshOnResume` (after a real
-  background return, `ResumeGate`) are unchanged: the first is the person's explicit action, the second is out of scope.
+  it runs at once as before. The re-armed run gets up to +20 % of the wait's length as jitter, only ever later, so
+  phones do not all return the moment the window ends (Opt-1). A failure inside a running wait never shortens it: one
+  without a wait (e.g. a pull-to-refresh that gets a 500) or with a shorter one keeps the running wait, and the
+  timer does not fire before it ends either (Opt-2). Pull-to-refresh (`refreshNow`) itself is unchanged: it is the
+  person's explicit action.
+- **Known limit, G2 does not cover the screens' own resume refreshes:** all four app schedulers are built with
+  `refreshOnResume: false` (`StaffClockScreen` `teamPoll`, `StaffRootView` `reconcilePoll`, `VMSentShiftsScreen` `poll`,
+  `VMTeamsView` `poll`), so on a real background return (`ResumeGate`) their owners refresh by other means
+  (`StaffStore.refreshOnResume`, `StaffClockScreen`'s resume refresh, `VMTeamsView.load`,
+  `VenueManagerStore.refreshOnResume`) and those calls do not consult the scheduler's wait. G2 reaches them only
+  through `setVisible`, which `StaffClockScreen`, `VMSentShiftsScreen` and `VMTeamsView` call; for `StaffRootView`'s
+  `reconcilePoll` only the timer rules (the floor and Opt-2) apply. A resume refresh still happens at most once per real return to
+  the app.
 - **Known limit, G3 (not in this PR; owner question, it touches attendance sync timing):** `OfflineSyncEngine`
   (`Features/Staff/OfflineSync/OfflineSyncEngine.swift`, the `default:` branch after a failed batch) treats a 503 as an
   ordinary failure, so it backs off 1/2/4/8… s and ignores a 503's `Retry-After`; a 429's is honoured (capped at
@@ -17555,12 +17566,14 @@ entry above.
   `testA503RetryAfterEdgeCases` (whitespace trimmed; overflow, malformed date, `-`, `5s`, `1e3` → none; a date 2 days
   ahead carried), `testRefresh503WithRetryAfterKeepsTheSession` and `testA503WithRetryAfterIsNeverReSentAutomatically`
   (G1: sent once for `.backgroundPoll` and a plain GET; a header-less 503 and a 502 with the header still sent twice);
-  14 `PollSchedulerTests` cases (90 s honoured then
+  16 `PollSchedulerTests` cases (90 s honoured then
   cleared by success; jitter only later; 5 s never speeds polling; the jittered backoff never lands under 55 s; 3 days
   capped at 300 s; no header and a 500 keep the backoff; a later failure drops the old wait and a 429 uses its own; an
   HTTP date honoured and capped; a short header keeps the 60/120/240/300/300 steps; at the ceiling the jitter never
   lands under the capped wait; G2: becoming visible inside a 429 wait and resuming inside a 503 wait re-arm for the
-  rest instead of running; once the wait has passed both run at once; pull-to-refresh is not held back).
+  rest instead of running; once the wait has passed both run at once; pull-to-refresh is not held back; Opt-1: the
+  re-arm is never under the time left and at most +20 % of the wait later; Opt-2: a 500 and a shorter 503 inside a
+  429 wait keep it, for the timer and for a visible run).
 
 ## 2026-12-26 — BUG-023: the owner login could TRUNCATE 29 core tables, and a DELETE on report_export "succeeded" on 0 rows (DB defence in depth; branch fix/bug023-parity-truncate; SQL-REVIEW §106 Parts A + B + C, owner answer A6 / H60)
 

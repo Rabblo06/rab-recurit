@@ -354,18 +354,23 @@ final class PollSchedulerTests: XCTestCase {
 
     // MARK: #598 G2: no visible / resume run inside the server's wait
 
-    /// The first timer run (at t = 30 s, random 0.5 = no jitter) fails with
-    /// `failure`; returns once the scheduler re-armed.
+    /// The first timer run (at t = 30 s: the first delay is exactly 30 s at
+    /// random 0.5, and the helper advances that far) fails with `failure`;
+    /// returns once the scheduler re-armed. `random` applies from then on.
     private func failFirstTimerRun(
         _ failure: Error,
+        random: Double = 0.5,
         refreshOnResume: Bool = true
     ) async -> (poll: PollScheduler, probe: PollProbe, clock: VirtualClock) {
         let clock = VirtualClock()
         let probe = PollProbe()
         probe.failure = failure
-        let poll = makeScheduler(clock: clock, refreshOnResume: refreshOnResume)
+        let randomBox = RandomBox(0.5)
+        let poll = PollScheduler(interval: 30, refreshOnResume: refreshOnResume, random: { randomBox.value },
+                                 sleeper: clock.sleeper, now: { clock.now })
         await poll.start(foreground: true, visible: true) { try await probe.run($0) }
         await waitUntil { clock.pending == 1 }
+        randomBox.value = random
         clock.advance(30)
         await waitUntil { probe.triggers.count == 1 }
         await waitUntil { (poll.failures == 1 || poll.retryAfter != nil) && clock.pending == 1 }
@@ -383,9 +388,9 @@ final class PollSchedulerTests: XCTestCase {
         await waitUntil { clock.pending == 1 }
         await settle()
         XCTAssertEqual(probe.triggers, [.timer], "nothing is sent inside the server's wait")
-        XCTAssertEqual(poll.lastDelay ?? 0, 80, accuracy: 0.001, "re-armed for the 80 s left of it")
+        XCTAssertEqual(poll.lastDelay ?? 0, 92, accuracy: 0.001, "re-armed for the 80 s left of it, + 10 % of the 120 s wait as jitter")
 
-        clock.advance(79.9)
+        clock.advance(91.9)
         await settle()
         XCTAssertEqual(probe.triggers.count, 1, "not before the wait ends")
         clock.advance(0.2)
@@ -404,10 +409,10 @@ final class PollSchedulerTests: XCTestCase {
         await waitUntil { clock.pending == 1 }
         await settle()
         XCTAssertEqual(probe.triggers, [.timer], "no resume run inside the server's wait")
-        XCTAssertEqual(poll.lastDelay ?? 0, 40, accuracy: 0.001, "re-armed for the 40 s left of it")
+        XCTAssertEqual(poll.lastDelay ?? 0, 49, accuracy: 0.001, "re-armed for the 40 s left of it, + 10 % of the 90 s wait as jitter")
 
         probe.failure = nil
-        clock.advance(40)
+        clock.advance(49)
         await waitUntil { probe.triggers.count == 2 }
         await waitUntil { poll.failures == 0 && clock.pending == 1 }
         XCTAssertNil(poll.serverWaitEnds, "a success clears it")
@@ -431,6 +436,60 @@ final class PollSchedulerTests: XCTestCase {
         poll.setForeground(true)
         await waitUntil { probe.triggers.count == 3 }
         XCTAssertEqual(probe.triggers.last, .resume)
+    }
+
+    /// Opt-1: the re-armed poll after the window is jittered, but never
+    /// earlier than the server asked (random 0: exactly the rest; random ~1:
+    /// at most +20 % of the wait later).
+    func testTheReArmIsJitteredButNeverEarlierThanTheServerAsked() async {
+        let (early, _, earlyClock) = await failFirstTimerRun(APIError.rateLimited(retryAfterSeconds: 100, message: "x"), random: 0)
+        early.setVisible(false)
+        await waitUntil { earlyClock.pending == 0 }
+        earlyClock.advance(60) // t = 90 s, 40 s left
+        early.setVisible(true)
+        await waitUntil { earlyClock.pending == 1 }
+        XCTAssertEqual(early.lastDelay ?? 0, 40, accuracy: 0.001, "never under the 40 s left")
+
+        let (late, _, lateClock) = await failFirstTimerRun(APIError.server(status: 503, retryAfterSeconds: 100), random: 0.999_999)
+        late.setForeground(false)
+        await waitUntil { lateClock.pending == 0 }
+        lateClock.advance(60) // t = 90 s, 40 s left
+        late.setForeground(true)
+        await waitUntil { lateClock.pending == 1 }
+        XCTAssertGreaterThanOrEqual(late.lastDelay ?? 0, 40)
+        XCTAssertLessThanOrEqual(late.lastDelay ?? 0, 40 + 100 * 0.2 + 0.001, "at most +20 % of the server's wait")
+    }
+
+    /// Opt-2: a failure without a wait (here a pull-to-refresh that gets a
+    /// 500), or with a shorter one, inside a running wait never shortens it:
+    /// neither the timer nor a visible run comes sooner.
+    func testAFailureWithoutAWaitInsideTheWaitKeepsIt() async {
+        let (poll, probe, clock) = await failFirstTimerRun(APIError.rateLimited(retryAfterSeconds: 120, message: "x"))
+        XCTAssertEqual(poll.serverWaitEnds ?? 0, 150, accuracy: 0.001)
+
+        clock.advance(10) // t = 40 s
+        probe.failure = APIError.server(status: 500)
+        await poll.refreshNow()
+        XCTAssertEqual(probe.triggers, [.timer, .manual])
+        XCTAssertEqual(poll.serverWaitEnds ?? 0, 150, accuracy: 0.001, "the 429's wait is kept")
+        XCTAssertNil(poll.retryAfter)
+        await waitUntil { clock.pending == 1 }
+        XCTAssertEqual(poll.lastDelay ?? 0, 122, accuracy: 0.001,
+                       "not the 60 s backoff: the 110 s left, + 10 % of the 120 s wait as jitter")
+
+        clock.advance(10) // t = 50 s
+        probe.failure = APIError.server(status: 503, retryAfterSeconds: 5)
+        await poll.refreshNow()
+        XCTAssertEqual(poll.serverWaitEnds ?? 0, 150, accuracy: 0.001, "a shorter 503 wait never replaces the longer one")
+
+        poll.setVisible(false)
+        await waitUntil { clock.pending == 0 }
+        clock.advance(10) // t = 60 s
+        poll.setVisible(true)
+        await waitUntil { clock.pending == 1 }
+        await settle()
+        XCTAssertEqual(probe.triggers.count, 3, "no visible run inside the kept wait")
+        XCTAssertEqual(poll.lastDelay ?? 0, 102, accuracy: 0.001, "the 90 s left, + 10 % of the 120 s wait")
     }
 
     func testPullToRefreshIsNotHeldBackByTheServerWait() async {
@@ -599,4 +658,11 @@ final class PollSchedulerTests: XCTestCase {
         XCTAssertFalse(PollTrigger.manual.isBackground)
         XCTAssertTrue(PollTrigger.timer.isBackground)
     }
+}
+
+/// The scheduler's jitter factor, changeable mid-test (read and written on
+/// the main actor only, like the scheduler itself).
+private final class RandomBox {
+    var value: Double
+    init(_ value: Double) { self.value = value }
 }

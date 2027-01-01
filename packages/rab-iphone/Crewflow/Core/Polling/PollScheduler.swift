@@ -217,8 +217,13 @@ final class PollScheduler: ObservableObject {
     private(set) var unavailableFloor: TimeInterval?
     /// When the server's last 429 / 503 wait ends (on `now`'s clock): a
     /// visible or resume run before then re-arms for the rest instead of
-    /// running. Cleared by a success or a failure without a wait.
+    /// running, and no timer fires before it. Cleared by a success; a
+    /// failure without a wait clears it only once it has passed, and a
+    /// shorter wait never replaces a longer one still running.
     private(set) var serverWaitEnds: TimeInterval?
+    /// That wait's length: the span of the extra jitter after it (as a
+    /// 429's), so phones do not all come back the moment it ends.
+    private var serverWaitLength: TimeInterval = 0
     /// The delay the last armed timer used (tests and diagnostics).
     private(set) var lastDelay: TimeInterval?
     private(set) var isStarted = false
@@ -370,6 +375,7 @@ final class PollScheduler: ObservableObject {
                 self.retryAfter = nil
                 self.unavailableFloor = nil
                 self.serverWaitEnds = nil
+                self.serverWaitLength = 0
                 self.onSuccess?()
             } catch {
                 guard !self.isStopped else { return }
@@ -393,12 +399,12 @@ final class PollScheduler: ObservableObject {
         if let wait = PollFailure.retryAfter(error) {
             retryAfter = wait
             unavailableFloor = nil
-            serverWaitEnds = now() + wait
+            holdForServerWait(wait)
         } else {
             retryAfter = nil
             failures += 1
             unavailableFloor = PollFailure.unavailableFloor(error).map { min($0, maxBackoff) }
-            serverWaitEnds = unavailableFloor.map { now() + $0 }
+            holdForServerWait(unavailableFloor)
         }
         onError?(error)
     }
@@ -427,21 +433,46 @@ final class PollScheduler: ObservableObject {
         return delay
     }
 
-    /// Inside the server's last 429 / 503 wait: re-arms the timer for what
-    /// is left of it and returns true, so nothing is sent before the server
-    /// asked (#598 G2, the same rule as web #597). False once it has passed.
-    private func deferForServerWait() -> Bool {
-        guard let ends = serverWaitEnds else { return false }
+    /// Starts the server's wait (`wait`, nil = the failure named none). A
+    /// wait still running is never shortened: not by a failure without one,
+    /// nor by a shorter one (#598 Opt-2).
+    private func holdForServerWait(_ wait: TimeInterval?) {
+        let current = now()
+        let running = serverWaitEnds.map { $0 > current } ?? false
+        guard let wait else {
+            if !running { serverWaitEnds = nil }
+            return
+        }
+        if running, let ends = serverWaitEnds, ends >= current + wait { return }
+        serverWaitEnds = current + wait
+        serverWaitLength = wait
+    }
+
+    /// What is left of the server's wait plus up to +`jitter` of its length,
+    /// never less than the server asked (#598 Opt-1); nil once it has passed.
+    private func remainingServerWait() -> TimeInterval? {
+        guard let ends = serverWaitEnds else { return nil }
         let remaining = ends - now()
-        guard remaining > 0 else { return false }
-        arm(after: remaining)
+        guard remaining > 0 else { return nil }
+        return remaining + serverWaitLength * random() * jitter
+    }
+
+    /// Inside the server's last 429 / 503 wait: re-arms the timer for the
+    /// rest of it (jittered only later) and returns true, so nothing is sent
+    /// before the server asked (#598 G2, the same rule as web #597). False
+    /// once it has passed.
+    private func deferForServerWait() -> Bool {
+        guard let delay = remainingServerWait() else { return false }
+        arm(after: delay)
         return true
     }
 
+    /// The timer never fires inside the server's wait either: a failure
+    /// without one (e.g. a pull-to-refresh) keeps it (#598 Opt-2).
     private func schedule() {
         timer.set(nil)
         guard isActive else { return }
-        arm(after: nextDelay())
+        arm(after: max(nextDelay(), remainingServerWait() ?? 0))
     }
 
     private func arm(after delay: TimeInterval) {
