@@ -16736,6 +16736,83 @@ no reuse detection.
   - `lane-d-mobile-mfa.integration.spec.ts`: an enforced manager's mobile enrol challenge now needs the token, and a
     build without it gets `CLIENT_UPDATE_REQUIRED` and no session.
 
+## 2026-12-27 — Venue Wi-Fi: the global throttle counts a verified phone token per address + user (B1, Phase B; owner Q1 approved 2026-12-27 22:40)
+
+- **Surface:** `packages/rab-server/src/engine/core-modules/throttler/throttle-tracker.ts` (new), `throttler-options.factory.ts`
+  (`getTracker`), `throttler.module.ts` (imports `AuthModule` for `AccessTokenService.verify`, read-only). The limit itself is
+  unchanged: 120 per 60 s per counter per route (`throttler-options.factory.ts`). Only which counter a request lands in changes.
+- **Why:** every phone on one venue Wi-Fi shares one public address. Today they share one 120/min per route, so about 60
+  phones polling `/offers/mine` every 30 s get 429s (docs/plans/PHASE-C1-EXECUTION-PLAN.md:11; Track R, docs/conversation.md).
+- **Rule:** a request whose `Authorization: Bearer` access token verifies in memory (HS256 signature against the keyring,
+  algorithm, issuer, audience, expiry; no database read) counts as `<address>|u:<sub>`. Everything else counts as `<address>`,
+  exactly as before: no header, a non-Bearer scheme, a forged/expired/unsigned/over-long (> 4096 chars) token, a token whose
+  `sub` is not an id, a web session value sent as Bearer, and any request carrying a web session cookie (either name).
+  **Credential routes and public probes are excluded by the tracker itself:** on any route marked `@RateLimitRequired` (handler
+  or class) or `@ThrottlePerAddress` (the public workspace-host lookup, which keeps its non-503 Redis-outage behaviour) no
+  verifier is passed, so a token is never read there (`routeCountsPerAddressOnly`, fails closed to per address when the
+  route context is missing or unreadable).
+- **Actor → action → consequence considered:**
+  - *An attacker with no valid token floods one route from one address:* unchanged, 120/min per address, because every
+    made-up token collapses to the address counter (it cannot buy a fresh counter per request). Integration test: 119 forged
+    tokens with random `sub` plus one bare request fill the address's 120; the next forged and bare requests get 429.
+  - *One signed-in user floods from one address:* unchanged, 120/min (the address and the user are both in the key).
+  - *One stolen token used from many addresses:* unchanged, one counter per address, as before.
+  - *Several real accounts behind one address:* K accounts that one actor controls give K × 120/min per route from one
+    address on signed-in routes, for as long as their sessions live: one sign-in per account is enough, because refresh
+    keeps minting access tokens for the same `sub` for the session lifetime (180 / 30 days under H88), and an organisation
+    admin with `STAFF_CREATE` can create staff accounts in their own organisation. That is about the same as the actor
+    having K addresses. This is the loosening the owner decides (Q1).
+  - *A revoked session's, or a suspended / deactivated / deleted user's, still-unexpired token:* the tracker checks the
+    signature only (no database read on every request), so such a token keeps choosing its own counter for at most the
+    access-token lifetime (30 min, `ACCESS_TOKEN_TTL_MS`, session-policy.ts:64). JwtAuthGuard still refuses it (401/403)
+    exactly as before, so it gains no access, only a separate counter for refused requests; the address counter is never
+    cleared or reused by it. Accepted as time-bounded (#572 review L-1).
+  - *An attacker attaches their OWN valid tokens to sign-in or other credential requests (#572 review M-1):* credential
+    routes (login, refresh, MFA challenge, forgot / reset / set password, activate, OAuth and handoff, invitation redemption,
+    email-change confirm) and the public workspace-host lookup always count per address, token or not, because the tracker
+    refuses a per-user key on them (see Rule). The client chooses whether to send a header, so the exclusion is by route,
+    never by "these requests carry no token". Their tighter per-route numbers and the Redis-outage rule (CF-17) are unchanged.
+- **SECURITY TRADE-OFF (owner decision Q1: (a) approved 2026-12-27 22:40, OWNER-DECISION-2026-12-27-2240.md):** convenience = phones on a shared Wi-Fi stop sharing one
+  budget; cost = K real signed-in accounts behind one address (accounts one actor can hold through admin-created staff
+  accounts, each alive for its session lifetime) get K × 120/min per route on signed-in routes instead of 120 together;
+  credential routes are unaffected. Not
+  chosen: keying by an unverified token (lets a client mint counters) and dropping the address from the key (lets one user
+  spread one budget over many addresses unchanged, but loses the per-address bound for a single user). Alternative offered:
+  an additional per-address ceiling for signed-in traffic (Q1 b: for example a second named throttler keyed by address only
+  at 2,000/min per route, so one address can never exceed that whatever accounts it holds).
+- **Tests:** `throttle-tracker.spec.ts` (real AccessTokenService: verified → per user; other key, random strings, `alg: none`,
+  expired, over-long, web-session-as-Bearer, odd `sub` → per address; session cookie → per address; unrelated cookie keeps
+  the per-user counter; limit still 120/60 s; a `@RateLimitRequired` handler or class, a `@ThrottlePerAddress` route, and a
+  missing or throwing route context all count per address with a valid token); `throttle-per-address-routes.spec.ts` (the
+  real AuthController / Google / workspace-host handlers are per address only, an ordinary signed-in route is not; a scan of
+  every controller fails if an unauthenticated `@Throttle` route lacks `@RateLimitRequired` or `@ThrottlePerAddress`);
+  `rate-limiting.integration.spec.ts` (two users behind one address, forged tokens fill the address counter; login,
+  forgot-password and MFA challenge: after the limit with one account's token, a second account's token and a bare request
+  both get 429); `throttler-redis-outage.integration.spec.ts` (2027-01-01: with Redis down, login and forgot-password with
+  the caller's own valid Bearer attached still get 503 `RATE_LIMIT_UNAVAILABLE`, Retry-After 5, no cookie).
+- **Reference check (re-checked 2027-01-01, owner decision 16:00; behaviour only, no code copied):**
+  - *GitLab* (Rack::Attack, "User and IP rate limits" admin docs): authenticated API/web requests are throttled per user,
+    unauthenticated ones per IP. The user comes from `Gitlab::Auth::RequestAuthenticator`, whose `find_sessionless_user`
+    rescues `AuthenticationError` and returns nil, so an invalid or expired token falls under the per-IP throttle. Same
+    split here: only a token that verifies gets the per-user key; anything else stays on the address counter.
+  - *Mastodon* (`config/initializers/rack_attack.rb`): `throttle_authenticated_api` keyed by `authenticated_user_id` and
+    `throttle_per_token_api` by token id, both from a Doorkeeper token lookup; `throttle_unauthenticated_api` keyed by IP when
+    no token resolves to a user; sign-in, sign-up, password-reset and confirmation throttles stay per IP (plus per email).
+    Same split here; credential routes stay per address whatever token is sent (`@RateLimitRequired`).
+  - *Where Crewflow is stricter than both:* the address stays in the authenticated key (`<address>|u:<sub>`), so one user
+    still gets one budget per address (GitLab and Mastodon drop the IP for authenticated traffic). *Where it differs:*
+    Mastodon masks IPv6 to /64 for its per-IP throttles; `resolveClientIp` uses the full address. That is pre-existing and
+    unchanged by this entry (not a loosening here); noted for a later hardening item.
+- **Not loosened (re-checked on main e1d0c283d):** anonymous and unverified traffic is still limited per address (the
+  tracker returns the address for no, forged, expired or invalid tokens); a Redis outage still refuses every
+  `@RateLimitRequired` route with 503 (RabThrottlerGuard and CF-17 unchanged; the tracker passes no verifier there); the
+  attendance clock limit (10/min per user, `AttendancePerUserThrottleGuard`, its own Redis key) is untouched by this change.
+- **2027-01-01 review (Low, fixed in this PR):** two public routes had no throttle marker, so a caller attaching their own
+  valid token could use the per-user counter there: `GET /rest/v1/auth/config` (a slug lookup with `?org=`) and `GET /readyz`.
+  Both are now `@ThrottlePerAddress()`. `throttle-per-address-routes.spec.ts` now also scans every unauthenticated handler,
+  not only `@Throttle` ones, and fails unless it is `@RateLimitRequired`, `@ThrottlePerAddress` or `@SkipThrottle`. The
+  `alg: none` case now carries the real issuer, audience and kid, so only the pinned algorithm can reject it.
+
 ## 2026-12-27 — BUG-002 prerequisite: a trusted Origin may act with the cookie only on its own workspace address (stacked on #499; branch tw-be/pr2b-cookie-origin-own-workspace; no SQL)
 
 **Security finding (§5.8).** The KNOWN GAP pinned by `bug-001-one-address.integration.spec.ts` (`it.failing`, BUG-002 / L1b).

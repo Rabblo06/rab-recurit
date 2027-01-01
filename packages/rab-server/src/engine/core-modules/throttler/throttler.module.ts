@@ -2,6 +2,8 @@ import { Module } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
 import { ThrottlerModule } from '@nestjs/throttler';
 
+import { AuthModule } from '../auth/auth.module';
+import { AccessTokenService } from '../auth/token/services/access-token.service';
 import { EnvironmentService } from '../environment/environment.service';
 import { rabThrottlerOptions } from './throttler-options.factory';
 import { ThrottlerRedisClientModule } from './throttler-redis-client.module';
@@ -21,6 +23,10 @@ import { RabThrottlerGuard } from './rab-throttler.guard';
  * had to satisfy both limits at once — a per-route override of the same
  * name is the correct tool here, not two tiers).
  *
+ * B1 (venue Wi-Fi, owner hard stop, draft): the counter is per client IP, except that a request whose Bearer access
+ * token verifies in memory counts per IP AND user, so phones sharing one venue Wi-Fi no longer share one budget
+ * (throttle-tracker.ts). Unauthenticated, forged-token and web-cookie requests stay per IP.
+ *
  * This is IP-scoped and catches exactly what the per-(email, IP)/account
  * limiter in `AuthService.login` (LoginAttemptLimiterService) can't: credential stuffing spread across
  * many different accounts, and forgot-password/reset-password abuse
@@ -35,8 +41,9 @@ import { RabThrottlerGuard } from './rab-throttler.guard';
   imports: [
     ThrottlerRedisClientModule,
     ThrottlerModule.forRootAsync({
-      imports: [ThrottlerRedisClientModule],
-      inject: [ThrottlerRedisClientProvider, EnvironmentService],
+      // B1: AuthModule exports AccessTokenService, whose in-memory verify() picks the per-user counter (throttle-tracker.ts).
+      imports: [ThrottlerRedisClientModule, AuthModule],
+      inject: [ThrottlerRedisClientProvider, EnvironmentService, AccessTokenService],
       // X1.2: the options live in throttler-options.factory.ts so the skip predicate has a behavioural unit test.
       useFactory: rabThrottlerOptions,
     }),
