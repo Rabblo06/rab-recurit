@@ -414,6 +414,13 @@ export const REVIEWED_MIGRATION_DRIFT: Readonly<Record<string, readonly string[]
     '+ policy|mfa_issued_recovery_code|mfa_issued_recovery_code_issuer_is_caller|a|permissive=false|roles=public|using=|check=(issued_by = core.current_uid())',
     '+ policy|mfa_issued_recovery_code|mfa_issued_recovery_code_tenant|*|permissive=true|roles=public|using=(organisation_id = core.current_org())|check=(organisation_id = core.current_org())',
   ],
+  // H222 (owner-approved 2027-01-01 03:05 UTC, exactly as written; THREAT-MODEL "H222"): the one new DELETE policy on
+  // core.notification for the Worker marker (the N1/N2 retention purge keeps working once SF-5 drops notification_tenant),
+  // added only. ENABLE / FORCE RLS and every grant are unchanged (pinned by the golden posture snapshots); no runtime login
+  // gains a privilege.
+  '1786724990000-NotificationDeleteWorker': [
+    "+ policy|notification|notification_delete_worker|d|permissive=true|roles=public|using=((organisation_id = core.current_org()) AND (current_setting('rab.actor_type'::text, true) = 'worker'::text))|check=",
+  ],
 };
 
 /**

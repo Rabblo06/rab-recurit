@@ -652,7 +652,9 @@ export class EnvironmentVariables {
    * Phase D-1 retention N1/N2 (owner H15 / H49, SQL-REVIEW §93.1 + §102 A1/A2): notifications, per organisation, through
    * core.purge_expired_notifications. `off` (default): nothing runs. `report`: counts only. `purge`: deletes, behind the
    * 10 % guard (daily-retention.job.ts). The floors equal the owner's periods, so configuration can only keep rows LONGER;
-   * the database refuses less too. Not in the compose files or .env.example on purpose (code defaults only).
+   * the database refuses less too. Production (owner 2027-01-01 03:05 UTC, "purges ON from the first deploy"): the
+   * production compose files set all three modes to `purge` (docker-compose.image.yml commits it on rab-worker); the code
+   * default stays `off`, so any other process or environment stays fail-safe.
    */
   @IsOptional()
   @IsIn(['off', 'report', 'purge'])

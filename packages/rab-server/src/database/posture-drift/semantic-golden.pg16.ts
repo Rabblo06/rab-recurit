@@ -387,6 +387,7 @@ export const SEMANTIC_GOLDEN_PG16: readonly string[] = Object.freeze([
   "policy|navigation_layout|navigation_layout_own|PERMISSIVE|public|*|using=0f8c5ea9b271a97deaae080e9d59f7f0|check=0f8c5ea9b271a97deaae080e9d59f7f0",
   "policy|notification_inbox_revision|notification_inbox_revision_tenant|PERMISSIVE|public|*|using=f7960d545fd4f89857d0966ce0fcdbaa|check=f7960d545fd4f89857d0966ce0fcdbaa",
   "policy|notification_preference|notification_preference_tenant|PERMISSIVE|public|*|using=f7960d545fd4f89857d0966ce0fcdbaa|check=f7960d545fd4f89857d0966ce0fcdbaa",
+  "policy|notification|notification_delete_worker|PERMISSIVE|public|d|using=fc51e9b5d6e27be9c13319c25cdec2d4|check=-",
   "policy|notification|notification_tenant|PERMISSIVE|public|*|using=f7960d545fd4f89857d0966ce0fcdbaa|check=f7960d545fd4f89857d0966ce0fcdbaa",
   "policy|object_metadata|object_metadata_tenant|PERMISSIVE|public|*|using=1548d58f4dea2a4e9fa16034d67e1638|check=1548d58f4dea2a4e9fa16034d67e1638",
   "policy|organisation_ai_assistant|organisation_ai_assistant_ceo_delete|PERMISSIVE|public|d|using=66a36527e5210af193f8174715abe372|check=-",
