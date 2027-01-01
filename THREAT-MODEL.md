@@ -20501,13 +20501,21 @@ payslip was registered. That time is already shown as the document date and vers
 
 ## 2026-12-28 — Web console polls honour a 503's Retry-After as a floor under the backoff (B1, Phase B; parity with #576; owner H164 yes 28 Dec, owner decision 1 Jan 16:00: merge second of the four venue-rush fixes)
 
-- **Surface:** `packages/rab-front/src/shared/lib/polling.ts` only (`unavailableRetryAfterMs`, `plannedDelay`,
-  `nextPollDelay`, `insideRetryAfter`). No server, API client, session or limit change.
+- **Surface:** `packages/rab-front/src/shared/lib/polling.ts` (`unavailableRetryAfterMs`, `plannedDelay`,
+  `nextPollDelay`, `insideRetryAfter`, and `pollingOptions`' back-online refresh), and the app's query `retry` predicate,
+  moved unchanged except for one rule from `App.tsx` into `shared/lib/query/query-retry.ts` (`appQueryRetry`) so specs
+  run the real one. No server, API client, session or limit change.
 - **Rule (the same as the staff app's #576):** a poll that fails with 503 and a readable `Retry-After` (seconds or an
-  HTTP date) is still an ordinary failure (same ×2 backoff, same failure count), but the next poll is never earlier than
-  the server's value; above the backoff it is jittered only later (as a 429's wait). The visible-tab catch-up refresh
-  also waits out that window. Any other status, or a 503 without a readable header, keeps the current backoff exactly
-  (no default wait, unlike 429's 30 s). 429 handling is unchanged. A 503 still never signs anyone out (audit F5,
+  HTTP date) is still an ordinary failure (same ×2 backoff, same failure count), but no request for that query is sent
+  before the server's value: no quick retry, no poll, no visible-tab catch-up and no back-online refresh. Above the
+  backoff the wait is jittered only later (as a 429's). Any other status, or a 503 without a readable header, keeps
+  the current behaviour exactly: the single quick retry about 1 s later, then the ordinary backoff (no default wait,
+  unlike 429's 30 s). 429 handling is unchanged, except that a back-online refresh now also waits out a 429's window.
+- **Gap found in review after the 1 Jan main merge (fixed here):** the app-wide `retry` predicate (`App.tsx`) gave
+  every non-4xx failure, a 503 with `Retry-After: 90` included, one TanStack retry after 1 s, so the floor only applied
+  after a second request. `appQueryRetry` now returns no retry for a 503 with a readable `Retry-After`. The back-online
+  refresh (`refetchOnReconnect`, TanStack's default) was not gated by the Retry-After window either, for 429 or 503;
+  `pollingOptions` now gates it with the same `insideRetryAfter` check as the visible-tab catch-up. A 503 still never signs anyone out (audit F5,
   `shared/api.ts`).
 - **The header is untrusted input:** 0, negative or a past date → 1 s; anything else unreadable (`soon`, `1.5`, empty) →
   ignored; at most `POLL_MAX_BACKOFF_MS` (5 min, today's backoff ceiling), so the wait is at most 5 min plus up to 20 % jitter.
@@ -20520,7 +20528,11 @@ payslip was registered. That time is already shown as the document date and vers
   a 500 with one keep the ordinary backoff; a later failure without the header drops the old wait; a 429 after a 503 uses
   its own; an HTTP date honoured from when the 503 arrived; 0, negative, a past date and garbage give exactly the ordinary
   jittered backoff) and a fake-timer QueryClient case (no poll and no visible catch-up before 90 s). A mutation without
-  the floor fails 5 of them.
+  the floor fails 5 of them. Added with the retry fix: the real `appQueryRetry` predicate (no quick retry for a 4xx,
+  the page cap or a 503 with a readable header; one otherwise), fake-timer QueryClient cases with the real predicate
+  (a 503 with `Retry-After: 90` gets no request before 90 s; a 503 without the header keeps exactly one retry about
+  1 s later), and the back-online refresh (no refetch of stale data inside a 503 window; the option is false inside a
+  429 or 503 window and true otherwise).
 - **Backoff (unchanged by this entry):** doubling factors 2/4/8/16 × the poll interval (15 s poll → 30/60/120/240 s), then
   capped at 5 min, ±20 % jitter; the 503 Retry-After is a floor under that ladder. Not literal 2/4/8/16 s, which would
   poll faster than the normal interval during an outage (lead, 1 Jan; the owner is asked).

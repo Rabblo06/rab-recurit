@@ -18,6 +18,7 @@ import { hashKey, type Query, type QueryClient, type QueryKey } from '@tanstack/
  *   (owner Q3). Without the header a 503 keeps the ordinary backoff;
  * - one catch-up refresh when the tab becomes visible again (the app keeps `refetchOnWindowFocus: false` globally;
  *   only polled queries opt in, and only while their poll is active and not inside a Retry-After window);
+ * - back online: the ordinary stale-data refresh, but not inside a Retry-After window either;
  * - `refreshQuery`: a refresh after the user's own action that waits for an in-flight poll and then runs once
  *   (queued, never dropped), coalescing duplicate requests raised by the same action.
  *
@@ -192,6 +193,9 @@ export function pollingOptions<TQuery extends Query<any, any, any, any>>(base: P
     // Catch-up: one refresh when the tab becomes visible again, while the poll is active and not told to wait.
     refetchOnWindowFocus: (query: TQuery): boolean | 'always' =>
       baseOf(query) !== false && !insideRetryAfter(query, Date.now()) ? 'always' : false,
+    // Back online: TanStack's usual stale-data refresh, except inside a 429's or 503's Retry-After window, which a
+    // reconnect must not cut short either.
+    refetchOnReconnect: (query: TQuery): boolean => !insideRetryAfter(query, Date.now()),
   } as const;
 }
 
