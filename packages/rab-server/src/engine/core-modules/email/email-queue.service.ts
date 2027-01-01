@@ -1,14 +1,15 @@
-import { Injectable, OnModuleDestroy } from '@nestjs/common';
+import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import { Queue } from 'bullmq';
 import Redis from 'ioredis';
 
+import { FairPriorityAllocator, RedisFairPriorityAllocator } from '../../worker-shared/fair-queue';
 import { enqueueRegisteredJob, registeredJob } from '../../worker-shared/queue-enqueue';
 import { boundedPublish, closeQueueProducer, createQueueProducerConnection, ProducerRedisConnection } from '../../worker-shared/queue-producer-connection';
 import { bullmqJobOptionsOf, OutboxJobOptions } from '../../worker-shared/queue-registry';
 
 import { EnvironmentService } from '../environment/environment.service';
 import { EMAIL_QUEUE_JOB_NAME, EMAIL_QUEUE_NAME, EmailQueueJobData } from './email-queue.constants';
-import { queueRedisUrlOf } from '../../worker-shared/redis-connection-profiles';
+import { maskRedisSecrets, queueRedisUrlOf } from '../../worker-shared/redis-connection-profiles';
 
 /**
  * D5: the same 5 attempts and 5 s exponential base, now with JITTER — each retry waits a random 50–100 % of its
@@ -45,12 +46,18 @@ export const EMAIL_QUEUE_JOB_OPTIONS = Object.freeze(bullmqJobOptionsOf(EMAIL_QU
 export class EmailQueueService implements OnModuleDestroy {
   private readonly connection: Redis;
   private readonly queue: Queue<EmailQueueJobData>;
+  /** Recruit §9: this queue's fair tickets per organisation, on the same connection (fair-queue.ts). */
+  private readonly fairness: FairPriorityAllocator;
 
   constructor(env: EnvironmentService) {
     // D5: fail fast (no offline queue, bounded commands) — a lost publish is safe, the outbox row is durable.
     this.connection = createQueueProducerConnection(queueRedisUrlOf(env));
     this.queue = new Queue<EmailQueueJobData>(EMAIL_QUEUE_NAME, { connection: this.connection }, ProducerRedisConnection);
     this.queue.on('error', () => undefined);
+    const logger = new Logger(EmailQueueService.name);
+    this.fairness = new RedisFairPriorityAllocator(this.connection, (queue, reason) =>
+      logger.warn(`fair ticket unavailable on ${queue}, published without a priority (FIFO): ${maskRedisSecrets(reason)}`),
+    );
   }
 
   /**
@@ -97,7 +104,7 @@ export class EmailQueueService implements OnModuleDestroy {
     const job = registeredJob(EMAIL_QUEUE_NAME, EMAIL_QUEUE_JOB_NAME, { kind: 'organisation', organisationId }, data, {
       jobId: `email-outbox.${emailOutboxId}.attempt.${generation}`,
     });
-    await boundedPublish(this.connection, 'email-outbox publish', () => enqueueRegisteredJob(this.queue, job));
+    await boundedPublish(this.connection, 'email-outbox publish', () => enqueueRegisteredJob(this.queue, job, this.fairness));
   }
 
   /**

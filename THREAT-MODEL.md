@@ -20632,3 +20632,38 @@ payslip was registered. That time is already shown as the document date and vers
   - *Window-close jitter:* the deferred catch-up run waits the server's value (capped at 5 min) plus 0 to +20 %, never
     less, so the phones of one venue that were all deferred do not catch up in the same second. The 5 min cap and the
     2^failures ladder are unchanged. Test: random 0 / .5 / .999999 run at 90 / 99 / 108 s for a 90 s `Retry-After`.
+
+## 2027-01-02 — Fair job queue per organisation (recruit §9, owner directive 1 Jan 22:00 item 8; branch feat/fair-job-queue; no SQL)
+
+- **Threat addressed (availability across tenants):** one organisation's burst (thousands of notification emails, pushes
+  or shift statements) filled the FIFO `rab-email` / `rab-push` / `rab-shift-statements` queues, so every other
+  organisation's job (a password reset, a shift-change push) waited behind all of it. A tenant could therefore degrade
+  another tenant's delivery just by being busy.
+- **Control:** `engine/worker-shared/fair-queue.ts`. Each job on those three queues gets its organisation's fair ticket as
+  its BullMQ `priority` (start-time fair queueing: `ticket = max(vtime, clock[org])`, FIFO inside one organisation); the
+  Worker moves `vtime` as jobs start. Twenty's `message-queue/drivers/fairness` behaviour, re-implemented (AGPL, nothing
+  copied, no Enterprise file opened).
+- **Isolation unchanged:** the ticket is ORDER only. The organisation used is the job's declared tenant scope, which
+  `registeredJob` already requires to equal the payload's `organisationId` (taken from the committed outbox row, never a
+  client value); every consumer still binds that organisation with SET LOCAL and re-reads its row under FORCE RLS with its
+  compare-and-set before any side effect. jobIds, dedupe, attempts, backoff, the outbox recovery and deadlines checked at
+  action time are unchanged. The three new Redis keys per queue (`bull:<queue>:fair:vtime|clock|last`, 24 h TTL) hold
+  numbers keyed by organisation id (an identifier the job payloads already carry), never content; only the producers and
+  the Worker write them, on the queue Redis.
+- **Fail open, deliberately (SECURITY TRADE-OFF, availability over ordering):** if the ticket cannot be allocated the job
+  is published WITHOUT a priority (today's FIFO) and a throttled, secret-masked warning is logged. Refusing the publish
+  would delay or drop mail to enforce an ordering preference; this is not a permission check, so CLAUDE.md's fail-closed
+  rule is not weakened. A Redis outage still refuses the publish exactly as before (`boundedPublish`; the outbox row is
+  durable).
+- **Known limits:** a job added without a priority (an old-version producer during a rolling deploy, or the fallback)
+  is served before prioritized jobs; a duplicate jobId still advances its organisation's clock by one; a sustained
+  backlog beyond 2^21 − 1 rounds clamps to FIFO among the clamped jobs until the queue is idle for 10 s. Not covered
+  here: priority classes (urgent security emails, bulk), the per-organisation pacer, `core.worker_claim_due_work`'s
+  global batch (needs SQL), the timer-trigger and audit queues.
+- **Tests:** `fair-queue.spec.ts` (PRIORITY_LIMIT pinned to bullmq, mapping, keys, fallback, recorder, enqueue wiring,
+  the sync wrong-queue refusal kept, both queue services), `queue-registry-worker.spec.ts` (the recorder runs before the
+  handler, never fails a job, nothing recorded for a refused job name), `health-indicators.spec.ts` (Health "oldest
+  waiting" reads the prioritized head, read-only), `fair-queue.integration.spec.ts` (real Redis + BullMQ: 10,000 jobs of
+  one organisation, another organisation's job among the first two, a third organisation's job added mid-backlog within
+  three, every job exactly once, FIFO within the organisation, retries keep their priority, dedupe, idle reset; FIFO
+  baseline for comparison).

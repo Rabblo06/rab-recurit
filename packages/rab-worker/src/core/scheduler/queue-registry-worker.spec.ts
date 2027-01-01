@@ -60,6 +60,32 @@ describe('consumer unknown job name (D-Q1)', () => {
   });
 });
 
+describe('consumer fair dispatch record (recruit §9)', () => {
+  it.each(Object.values(CONSUMER_QUEUES).map((d) => [d.name, d] as const))('%s: an accepted job reports its queue and priority before the handler runs', async (_name, def) => {
+    const order: string[] = [];
+    const record = jest.fn(() => void order.push('record'));
+    const handler = jest.fn(async () => void order.push('handler'));
+    const process = createConsumerJobProcessor(def, handler, { warn: jest.fn() }, record);
+    await process({ id: 'j', name: QUEUE_SETTINGS[def.name].jobNames[0]!, priority: 17 });
+    expect(record).toHaveBeenCalledWith(def.name, 17);
+    expect(order).toEqual(['record', 'handler']);
+  });
+
+  it('a refused job name records nothing; a throwing recorder never fails or skips the job', async () => {
+    const def = CONSUMER_QUEUES.email;
+    const record = jest.fn(() => {
+      throw new Error('redis gone');
+    });
+    const handler = jest.fn(async () => 'sent');
+    const process = createConsumerJobProcessor(def, handler, { warn: jest.fn() }, record);
+    await expect(process({ id: 'x', name: 'foo', priority: 5 })).rejects.toBeInstanceOf(UnrecoverableError);
+    expect(record).not.toHaveBeenCalled();
+    await expect(process({ id: 'j', name: 'send-email', priority: 5 })).resolves.toBe('sent');
+    expect(record).toHaveBeenCalledTimes(1);
+    expect(handler).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('scan queue settings (D-Q1)', () => {
   it('registry concurrency / lockDuration / job names equal what bullmq mode derived before (scanJobsOn, lockDurationMsFor)', () => {
     for (const q of SCAN_QUEUE_NAMES) {

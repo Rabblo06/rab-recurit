@@ -1,3 +1,4 @@
+import { FairPriorityAllocator, isFairQueue } from './fair-queue';
 import { bullmqJobOptionsOf, BullmqJobOptions, JobNameOf, QueueName, QueueSettingsOf, queueSettingsOf, ScanQueueName } from './queue-registry';
 
 /**
@@ -136,14 +137,31 @@ function assertRegisteredPayload(queue: QueueName, name: string, scope: unknown,
 /** The structural part of a BullMQ `Queue` a producer needs (no runtime import of bullmq here). */
 export interface QueueProducerLike<D> {
   readonly name: string;
-  add(name: string, data: D, opts: RegisteredJob['opts']): Promise<unknown>;
+  add(name: string, data: D, opts: RegisteredJob['opts'] & { priority?: number }): Promise<unknown>;
+  /** Recruit §9: the producer's fair-ticket allocator (BoundedProducerQueue carries one); used when none is passed. */
+  readonly fairness?: FairPriorityAllocator;
 }
 
 /**
  * Adds a registered job to its queue. Refuses (synchronously, before Redis) a queue object whose name is not the job's
  * queue. Returns the add promise, so callers can wrap it in `boundedPublish` unchanged.
+ *
+ * Recruit §9: on a fair queue (fair-queue.ts FAIR_QUEUES) with an allocator (the argument, else `queue.fairness`), an
+ * organisation-scoped job without a delay gets its organisation's fair ticket as its BullMQ `priority`; everything else
+ * about the job (name, payload, jobId, attempts, backoff, retention) is unchanged. An allocator that cannot answer returns
+ * `undefined` and the job is added with no priority, exactly as before (fail open: never a lost or refused job).
  */
-export function enqueueRegisteredJob<N extends QueueName, D extends object>(queue: QueueProducerLike<D>, job: RegisteredJob<N, D>): Promise<unknown> {
+export function enqueueRegisteredJob<N extends QueueName, D extends object>(
+  queue: QueueProducerLike<D>,
+  job: RegisteredJob<N, D>,
+  fairness: FairPriorityAllocator | undefined = queue.fairness,
+): Promise<unknown> {
   if (queue.name !== job.queue) throw new QueueEnqueueRefusedError(job.queue, `the producer queue is ${JSON.stringify(queue.name).slice(0, 80)}`);
-  return queue.add(job.name, job.data, job.opts);
+  const organisationId = (job.data as { organisationId?: unknown }).organisationId;
+  if (!fairness || !isFairQueue(job.queue) || typeof organisationId !== 'string' || job.opts.delay) return queue.add(job.name, job.data, job.opts);
+  return fairness.priorityFor(job.queue, organisationId).then(
+    (priority) => queue.add(job.name, job.data, priority === undefined ? job.opts : { ...job.opts, priority }),
+    // priorityFor never rejects; a broken allocator is still never a lost job.
+    () => queue.add(job.name, job.data, job.opts),
+  );
 }

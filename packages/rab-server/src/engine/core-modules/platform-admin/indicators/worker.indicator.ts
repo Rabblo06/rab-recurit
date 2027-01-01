@@ -32,14 +32,25 @@ export interface QueueCounts {
  * timestamp). BullMQ pushes a new job on the LEFT of `wait` (LPUSH, FIFO) and its Workers take from the RIGHT, so the oldest
  * waiting job id is `LINDEX wait -1` (or `paused -1` when the queue is paused); its `timestamp` field is the enqueue time in
  * ms. Two read-only commands per queue; a job that is taken between the two reads is simply not reported (null).
+ *
+ * Recruit §9: on a fair queue (email, push, statements) every job waits in the `prioritized` set instead of `wait`, so the
+ * job BullMQ will start next (`ZRANGE prioritized 0 0`, read-only) is read too, and the older of the two is reported.
+ * Queues with no prioritized job read exactly as before plus one empty ZRANGE.
  */
 export async function oldestWaitingAgeSeconds(client: HealthRedisReader, queue: HealthQueueRef, nowMs: number): Promise<number | null> {
   const key = (suffix: string) => `${queue.prefix}:${queue.name}:${suffix}`;
-  const id = (await client.lindex(key('wait'), -1)) ?? (await client.lindex(key('paused'), -1));
-  if (!id) return null;
-  const timestamp = Number(await client.hget(key(id), 'timestamp'));
-  if (!Number.isFinite(timestamp) || timestamp <= 0) return null;
-  return Math.max(0, Math.round((nowMs - timestamp) / 1000));
+  const ageOf = async (id: string | null | undefined): Promise<number | null> => {
+    if (!id) return null;
+    const timestamp = Number(await client.hget(key(id), 'timestamp'));
+    if (!Number.isFinite(timestamp) || timestamp <= 0) return null;
+    return Math.max(0, Math.round((nowMs - timestamp) / 1000));
+  };
+  const waiting = await ageOf((await client.lindex(key('wait'), -1)) ?? (await client.lindex(key('paused'), -1)));
+  const [nextPrioritized] = await client.zrange(key('prioritized'), 0, 0);
+  const prioritized = await ageOf(nextPrioritized);
+  if (waiting === null) return prioritized;
+  if (prioritized === null) return waiting;
+  return Math.max(waiting, prioritized);
 }
 
 /** Seconds as a short operator-facing duration. */

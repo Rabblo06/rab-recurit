@@ -20,6 +20,8 @@ function fakeRedis(data: {
   /** The last element (index -1) of a list: the oldest waiting BullMQ job id. */
   listTails?: Record<string, string>;
   zsets?: Record<string, number>;
+  /** Recruit §9: the first member (index 0, the next job BullMQ starts) of a `prioritized` set. */
+  zsetHeads?: Record<string, string>;
   hashes?: Record<string, Record<string, string>>;
   info?: Record<string, string>;
 }) {
@@ -52,6 +54,11 @@ function fakeRedis(data: {
     zcard: async (key: string) => {
       calls.push(`zcard ${key}`);
       return data.zsets?.[key] ?? 0;
+    },
+    zrange: async (key: string, start: number, stop: number) => {
+      calls.push(`zrange ${key} ${start} ${stop}`);
+      const head = data.zsetHeads?.[key];
+      return start === 0 && head ? [head] : [];
     },
   };
   const client = new Proxy(reader, {
@@ -240,8 +247,8 @@ describe('worker indicator (Twenty worker.health.ts)', () => {
       { label: 'rab-email', value: '7 failed · 4 waiting · 1 prioritized · 2 active · 4 delayed' },
       { label: 'crewflow-scan-offers', value: '2 failed · 1 waiting · 0 prioritized · 0 active · 0 delayed' },
     ]);
-    // No job hash is read when no list tail exists (the fake returns null for every LINDEX here).
-    expect(new Set(calls.map((c) => c.split(' ')[0]))).toEqual(new Set(['get', 'llen', 'lindex', 'zcard']));
+    // No job hash is read when no list tail or prioritized head exists (the fake returns null / [] for every read here).
+    expect(new Set(calls.map((c) => c.split(' ')[0]))).toEqual(new Set(['get', 'llen', 'lindex', 'zcard', 'zrange']));
   });
   it('stale heartbeat = degraded, missing heartbeat = unavailable (existing rule); counts never change the status', async () => {
     const stale = await workerIndicator(fakeRedis(data).client, { heartbeatKey: 'rab:worker:heartbeat', heartbeatTtlSeconds: 3, queues, nowMs: () => 1_000_000 });
@@ -262,8 +269,31 @@ describe('worker indicator (Twenty worker.health.ts)', () => {
     expect(card.detail).toBe('Heartbeat 4 s ago · 9 failed · 5 waiting across 2 queues · oldest waiting 10 min');
     expect(card.facts).toContainEqual({ label: 'Oldest waiting job', value: '10 min' });
     expect(card.facts).toContainEqual({ label: 'rab-email', value: '7 failed · 4 waiting · 1 prioritized · 2 active · 4 delayed · oldest waiting 90 s' });
-    expect(new Set(calls.map((c) => c.split(' ')[0]))).toEqual(new Set(['get', 'llen', 'lindex', 'hget', 'zcard']));
+    expect(new Set(calls.map((c) => c.split(' ')[0]))).toEqual(new Set(['get', 'llen', 'lindex', 'hget', 'zcard', 'zrange']));
     expect(calls).toContain('hget bull:rab-email:41 timestamp');
+  });
+  it('Recruit §9: a fair queue (jobs wait in `prioritized`, `wait` empty) reports the age of the next prioritized job, read-only', async () => {
+    const { client, calls } = fakeRedis({
+      zsetHeads: { 'bull:rab-email:prioritized': 'email-outbox.a.attempt.0' },
+      hashes: { 'bull:rab-email:email-outbox.a.attempt.0': { timestamp: String(1_000_000 - 120_000) } },
+    });
+    expect(await oldestWaitingAgeSeconds(client, queues[0]!, 1_000_000)).toBe(120);
+    expect(calls).toEqual([
+      'lindex bull:rab-email:wait -1',
+      'lindex bull:rab-email:paused -1',
+      'zrange bull:rab-email:prioritized 0 0',
+      'hget bull:rab-email:email-outbox.a.attempt.0 timestamp',
+    ]);
+  });
+  it('Recruit §9: with jobs in both `wait` and `prioritized`, the older of the two is reported', async () => {
+    const both = {
+      listTails: { 'bull:rab-email:wait': '1' },
+      zsetHeads: { 'bull:rab-email:prioritized': '2' },
+      hashes: { 'bull:rab-email:1': { timestamp: String(1_000_000 - 30_000) }, 'bull:rab-email:2': { timestamp: String(1_000_000 - 300_000) } },
+    };
+    expect(await oldestWaitingAgeSeconds(fakeRedis(both).client, queues[0]!, 1_000_000)).toBe(300);
+    const waitOlder = { ...both, hashes: { 'bull:rab-email:1': { timestamp: String(1_000_000 - 400_000) }, 'bull:rab-email:2': { timestamp: String(1_000_000 - 300_000) } } };
+    expect(await oldestWaitingAgeSeconds(fakeRedis(waitOlder).client, queues[0]!, 1_000_000)).toBe(400);
   });
   it('Step 6: a job with no usable timestamp (or taken between the two reads) is not reported', async () => {
     const { client } = fakeRedis({ listTails: { 'bull:rab-email:wait': '9' }, hashes: { 'bull:rab-email:9': { timestamp: 'x' } } });
