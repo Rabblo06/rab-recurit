@@ -5,7 +5,7 @@ import {
   IsUUID,
 } from 'class-validator';
 export class FilePreviewsDto {
-  @IsUUID('4', { each: true })
+  @IsUUID('all', { each: true })
   @ArrayMinSize(1)
   @ArrayMaxSize(32)
   @ArrayUnique()

@@ -4202,6 +4202,7 @@ __metadata:
     ts-node: "npm:^10.9.2"
     ts-node-dev: "npm:^2.0.0"
     typeorm: "npm:^0.3.20"
+    uuid: "npm:11.1.1"
     zod: "npm:4.6.7"
   languageName: unknown
   linkType: soft
@@ -15505,7 +15506,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"uuid@npm:^11.1.1":
+"uuid@npm:11.1.1, uuid@npm:^11.1.1":
   version: 11.1.1
   resolution: "uuid@npm:11.1.1"
   bin:

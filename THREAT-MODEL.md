@@ -20056,3 +20056,76 @@ Reversal:   add the Cloudflare IP rule or Cloudflare Access back.
 - **Code facts the mitigation relies on (unchanged, on main):** `first-run.service.ts` — `core.first_run_create_platform_admin` takes the bootstrap advisory lock and re-checks that the install is empty in ONE transaction, so two concurrent sign-ups cannot both win; once one platform admin exists `GET` answers `{"open":false}` and `POST` answers 404 like an unknown route, for good; per-IP rate limit on the route (Redis down → 503, fail closed).
 - **Procedure:** runbook `DEPLOY-RUNBOOK-0102.md` (owner docs) order §7 → §6 immediately → check Admin panel → Admins lists only the owner → continue. A second admin listed = stop, wipe the database, redeploy. The audit log keeps the two first-run entries (`via: first_run`, `via: first_run_signup`) as the record of who signed up and when.
 - **Residual risk:** the window is minutes long on a new hostname that has not been shared; a takeover is detectable at once (Admins list, audit entries) and recoverable because the install holds no data yet.
+
+## 2027-01-01 — D-4: UUID v7 row ids on the 11 busy core tables (owner H51, order 1 Jan 03:10; SQL-REVIEW §103 + §176 parse fix, PENDING owner approval of §176 and the separate security review; branch feat/d4-uuid-v7-busy-tables; core migration UuidV7RowIdDefaults1786725000000)
+
+### What changes
+- New rows in `core.audit_log`, `login_history`, `refresh_token`, `notification`, `push_delivery`, `email_outbox`,
+  `realtime_event`, `worker_event`, `stored_file`, `ai_message` and `ai_usage` get an RFC 9562 version-7 `id` from the
+  column default `core.uuid_v7()` (the native `pg_catalog.uuidv7()` on PostgreSQL 18, a portable SQL body on 16/17).
+  Existing rows keep their ids. Column types, PKs, FKs, indexes, RLS, FORCE and grants are unchanged.
+- The app makes the same kind of id (`newRowId()`, the MIT `uuid` package, exact pin 11.1.1) in the five places where it
+  chooses the id of one of those rows itself: the three pre-auth failure rows of `login_history`
+  (auth.service.ts ×2, oauth-sign-in-flow.service.ts) and the two assistant turn rows of `ai_message`
+  (ai-conversation.service.ts, ai-continuation.service.ts). Each id is bound as a parameter; no statement text changed.
+- `core.uuid_v7()`: LANGUAGE sql, NOT SECURITY DEFINER, `search_path = pg_catalog, pg_temp`, no dynamic SQL, no table
+  access, owned by `rab_secure_owner` (NOLOGIN), EXECUTE revoked from PUBLIC and granted to `crewflow_app` and `crewflow`
+  only. The runtime login cannot redefine it (42501, tested).
+- The ten `@IsUUID('4')` validators are now `@IsUUID()` / `@IsUUID('all', { each: true })`. This keeps the shape check,
+  which is the real control (a non-UUID is still a 400). The version nibble never protected anything. A static spec
+  (uuid-version-neutral.spec.ts) rejects any version-pinned UUID check in non-test server, Worker or @rab/shared code.
+
+### SECURITY TRADE-OFF (owner-approved H51): a v7 id shows roughly when its row was created
+- Anyone who sees a v7 id can read the millisecond its row was created from its first 48 bits. Random bits fall from
+  122 to 62 (PG18 native: 12 bits carry sub-millisecond time) or 74 (the app helper).
+- Why this is acceptable: no id of these 11 tables is a secret, a token or a capability. Every read still goes guard →
+  service → org-scoped query → RLS, and a wrong or guessed id gives 404. Guessing a v7 id is still infeasible (62+
+  random bits per millisecond), and knowing one grants nothing. Every row listed already returns its `created_at` to
+  whoever may see it.
+- Kept v4 (random), on purpose, because there the time WOULD matter or the id IS a secret:
+  - `user_session.id` = `refresh_token.family_id` = the JWT `sid` in every access token. A v7 sid would show when the
+    session started to anyone holding a token. It has no default and stays `randomUUID()` (asserted).
+  - The refresh token itself (`randomBytes(32)`, stored hashed), web session cookie, login handoff, invite, reset,
+    email-change, MFA and recovery codes, claim/lease/processing tokens, and the audit pre-auth job-id fallback (a BullMQ
+    job id, not a row id). None of them is a column default of the 11 tables; all unchanged.
+  - `universal_identifier` (metadata v4/v8 CHECK), `worker_due_work.id`, and every small table (user, organisation,
+    venue, roles, ...). The migration's self-check refuses itself if any `universal_identifier` default were touched.
+- Nothing reads time or order out of an id. `created_at` stays the only source of both. The static spec also rejects
+  `uuid_extract_timestamp` in non-test code. Every keyset cursor orders by a timestamp first and uses `id` only as a
+  tie-breaker. `offer-expiry.job.ts` `ORDER BY o.id` is on `job_offer` (a workspace table, not changed here).
+
+### Where a v7 id reaches someone outside the database, and why the creation time is not sensitive there
+| Id | Who sees it | Creation time already visible to them? |
+|---|---|---|
+| `notification.id` | the recipient (list, mark-read by id), realtime payloads | yes: `created_at` is in the same response; the notification is delivered at that time |
+| `stored_file.id` | users allowed to see the file: `/files/:id` download and preview URLs, API bodies (payslips, photos, documents, attendance evidence) | yes: the upload or issue time is shown next to it (`created_at` / version). The URL is not a capability: every request is authenticated and tenant-scoped, and a foreign id gives 404 |
+| `audit_log.id` | platform and organisation admins (audit views, the keyset cursor, exports), the external audit sink | yes: every audit row carries `created_at`; the cursor already encodes the timestamp |
+| `login_history.id` | the external audit sink and collector (dedup key), admin views | yes: the event time is in the same record |
+| `realtime_event.id` | the recipient's client as `eventId` | yes: the event is pushed within seconds of creation |
+| `email_outbox.id` | the email provider as the idempotency key `email-outbox:<id>` | yes: the provider receives the send at that time |
+| `ai_message.id` | the conversation's own user (turn ids) | yes: messages are shown with their time |
+| `refresh_token.id`, `push_delivery.id`, `worker_event.id`, `ai_usage.id` | nobody outside the database and the Worker (internal row ids; the refresh token string is random bytes, not its id) | n/a |
+Doubtful case flagged for the reviewer: none found. A staff member could learn the exact millisecond a file such as a
+payslip was registered. That time is already shown as the document date and version, so this is not a new disclosure.
+
+### Follow-up (not in this change)
+- §103 §A's one-URL bootstrap hook (swap the body in place after a `pg_upgrade` 17→18) was left open for lane s2 with no
+  approved SQL. Until it lands, a database upgraded from 17 to 18 keeps the portable body, which still returns valid v7
+  ids (same layout and the same millisecond sort order as the native one).
+- §103 §C (the four workspace-schema tables: attendance, attendance_correction, job_offer, replacement_request) needs a
+  structure level and regenerated workspace fingerprints, and gets its own SQL draft.
+
+### Tests
+- uuid-v7-sql.spec.ts: the migration emits exactly the approved text (SHA-256 of every block pinned to SQL-REVIEW §103 /
+  §176), changes exactly the 11 defaults, never user_session / worker_due_work / universal_identifier, no definer / PUBLIC.
+- uuid-v7-majors-check.ts (ci-migration-security, PostgreSQL 16, 17 and 18): the same SQL on every major. New rows are
+  v7 (variant 10, embedded ms = insert time, sort by insert order). The 100 existing v4 rows per table keep their ids.
+  8 connections × 2,000 inserts give no duplicates. The body is native on 18 and portable on 16/17; not definer, pinned
+  search_path, no PUBLIC EXECUTE. down() restores gen_random_uuid() and keeps v7 rows.
+- uuid-v7-row-ids.integration.spec.ts (the real chain): the 11 defaults and nothing else; user_session.id /
+  family_id / worker_due_work / universal_identifier / small tables unchanged; a new row in each of the 11 tables gets a
+  v7 id; the runtime login can EXECUTE but not redefine the function; abuse case: no tenant context bound, zero rows from
+  each of the 11 tables.
+- new-row-id.spec.ts: v7 ids, unique, ordered; the ten former v4-only validators accept v4 and v7 and still reject
+  junk. uuid-version-neutral.spec.ts: no version-pinned UUID check, no time read from an id, `newRowId()` only at the
+  five reviewed call sites, and the sid / refresh-token generators unchanged.

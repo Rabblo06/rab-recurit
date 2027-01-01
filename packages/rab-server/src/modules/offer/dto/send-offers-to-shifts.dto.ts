@@ -15,7 +15,7 @@ export class ShiftRecipientsDto {
   @ArrayMinSize(1)
   @ArrayMaxSize(100)
   @ArrayUnique()
-  @IsUUID('4', { each: true })
+  @IsUUID('all', { each: true })
   staffProfileIds!: string[];
 }
 
