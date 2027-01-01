@@ -16788,7 +16788,25 @@ no reuse detection.
   every controller fails if an unauthenticated `@Throttle` route lacks `@RateLimitRequired` or `@ThrottlePerAddress`);
   `rate-limiting.integration.spec.ts` (two users behind one address, forged tokens fill the address counter; login,
   forgot-password and MFA challenge: after the limit with one account's token, a second account's token and a bare request
-  both get 429).
+  both get 429); `throttler-redis-outage.integration.spec.ts` (2027-01-01: with Redis down, login and forgot-password with
+  the caller's own valid Bearer attached still get 503 `RATE_LIMIT_UNAVAILABLE`, Retry-After 5, no cookie).
+- **Reference check (re-checked 2027-01-01, owner decision 16:00; behaviour only, no code copied):**
+  - *GitLab* (Rack::Attack, "User and IP rate limits" admin docs): authenticated API/web requests are throttled per user,
+    unauthenticated ones per IP. The user comes from `Gitlab::Auth::RequestAuthenticator`, whose `find_sessionless_user`
+    rescues `AuthenticationError` and returns nil, so an invalid or expired token falls under the per-IP throttle. Same
+    split here: only a token that verifies gets the per-user key; anything else stays on the address counter.
+  - *Mastodon* (`config/initializers/rack_attack.rb`): `throttle_authenticated_api` keyed by `authenticated_user_id` and
+    `throttle_per_token_api` by token id, both from a Doorkeeper token lookup; `throttle_unauthenticated_api` keyed by IP when
+    no token resolves to a user; sign-in, sign-up, password-reset and confirmation throttles stay per IP (plus per email).
+    Same split here; credential routes stay per address whatever token is sent (`@RateLimitRequired`).
+  - *Where Crewflow is stricter than both:* the address stays in the authenticated key (`<address>|u:<sub>`), so one user
+    still gets one budget per address (GitLab and Mastodon drop the IP for authenticated traffic). *Where it differs:*
+    Mastodon masks IPv6 to /64 for its per-IP throttles; `resolveClientIp` uses the full address. That is pre-existing and
+    unchanged by this entry (not a loosening here); noted for a later hardening item.
+- **Not loosened (re-checked on main e1d0c283d):** anonymous and unverified traffic is still limited per address (the
+  tracker returns the address for no, forged, expired or invalid tokens); a Redis outage still refuses every
+  `@RateLimitRequired` route with 503 (RabThrottlerGuard and CF-17 unchanged; the tracker passes no verifier there); the
+  attendance clock limit (10/min per user, `AttendancePerUserThrottleGuard`, its own Redis key) is untouched by this change.
 
 ## 2026-12-27 — BUG-002 prerequisite: a trusted Origin may act with the cookie only on its own workspace address (stacked on #499; branch tw-be/pr2b-cookie-origin-own-workspace; no SQL)
 
