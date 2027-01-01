@@ -40,7 +40,7 @@ const num = (k, d) => (env[k] === undefined || env[k] === '' ? d : Number(env[k]
 const WORK = env.RT_WORK ?? '';
 const ROOT = env.RT_ROOT ?? process.cwd();
 const INTERVALS = (env.RT_INTERVALS ?? '2').split(',').map((s) => Number(s.trim())).filter((n) => Number.isInteger(n) && n >= 1 && n <= 3600);
-const CLIENTS = { web: num('RT_CLIENTS_WEB', 100), android: num('RT_CLIENTS_ANDROID', 200), iphone: num('RT_CLIENTS_IPHONE', 200) };
+const CLIENTS = { web: num('RT_CLIENTS_WEB', 18), android: num('RT_CLIENTS_ANDROID', 200), iphone: num('RT_CLIENTS_IPHONE', 200) };
 const WEB_SESSIONS = num('RT_WEB_SESSIONS', 4);
 const EVENT_RATE = num('RT_EVENT_RATE', 4);
 const ADMIN_EVENT_RATE = num('RT_ADMIN_EVENT_RATE', 0.5);
@@ -67,6 +67,7 @@ const PROXY_MAIN = path.join(ROOT, 'packages/rab-e2e-testing/system/perf/realtim
 const NODE_HEAP = num('RT_NODE_HEAP_MB', 1024);
 if (!WORK || !PASSWORD || !ADMIN_DB_URL || !APP_DB_URL || !env.RT_APP_SECRET) throw new Error('RT_WORK, RT_PASSWORD, RT_ADMIN_DB_URL, RT_APP_DB_URL and RT_APP_SECRET are required');
 if (INTERVALS.length === 0) throw new Error('RT_INTERVALS holds no interval between 1 and 3600 s');
+if (CLIENTS.web > 18) throw new Error('RT_CLIENTS_WEB: at most 18 (the web streams are tabs of one console user; the per-user cap is at most 20)');
 for (const u of [ADMIN_DB_URL, APP_DB_URL]) {
   const x = new URL(u);
   // pg honours ?host= / ?hostaddr= over the URL's host, so those are refused too.
@@ -177,7 +178,8 @@ function stackEnv(intervalS) {
     // tabs of a few console sessions of ONE user, so the per-organisation and per-user caps are raised above the load.
     REALTIME_MAX_CONNECTIONS_PER_INSTANCE: String(Math.max(1000, TOTAL_CLIENTS + 100)),
     REALTIME_MAX_CONNECTIONS_PER_ORGANISATION: String(Math.max(1000, TOTAL_CLIENTS + 100)),
-    REALTIME_MAX_CONNECTIONS_PER_USER: String(Math.max(3, CLIENTS.web + 10)),
+    // env.validation allows at most 20 streams per user: the web streams (tabs of the one console user) stay below it.
+    REALTIME_MAX_CONNECTIONS_PER_USER: String(Math.min(20, Math.max(3, CLIENTS.web + 2))),
   };
 }
 let currentInterval = INTERVALS[0];
@@ -189,9 +191,10 @@ function spawnProc(name, args, extraEnv) {
   procs[name] = child;
   return child;
 }
-async function waitHealthy(port, limitMs = 180_000) {
+async function waitHealthy(port, limitMs = 180_000, child = null) {
   const until = Date.now() + limitMs;
   while (Date.now() < until) {
+    if (child && (child.exitCode !== null || child.signalCode !== null)) throw new Error(`API on ${port} exited before it became healthy`);
     const r = await request('GET', '/healthz', { port, timeout: 2_000 });
     if (r.status === 200) return Date.now();
     await sleep(250);
@@ -201,8 +204,8 @@ async function waitHealthy(port, limitMs = 180_000) {
 async function startApi(i) {
   const name = `api-${'ab'[i]}`;
   const startedAt = Date.now();
-  spawnProc(name, [API_MAIN], { ...stackEnv(currentInterval), PORT: String(API_PORTS[i]) });
-  const readyAt = await waitHealthy(API_PORTS[i]);
+  const child = spawnProc(name, [API_MAIN], { ...stackEnv(currentInterval), PORT: String(API_PORTS[i]) });
+  const readyAt = await waitHealthy(API_PORTS[i], 180_000, child);
   return { startedAt, readyAt, bootMs: readyAt - startedAt };
 }
 async function stopProc(name, limitMs = 45_000) {

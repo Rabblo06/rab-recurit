@@ -18,8 +18,8 @@ on:
         description: 'Publish intervals to measure, seconds, comma-separated (the first one also runs the storms)'
         default: '2,1,5'
       clients_web:
-        description: 'Simulated web (console) streams'
-        default: '100'
+        description: 'Simulated web (console) streams: tabs of the one console user, at most 18 (per-user cap is at most 20)'
+        default: '18'
       clients_android:
         description: 'Simulated Android (Flutter) streams'
         default: '200'
@@ -64,7 +64,7 @@ jobs:
       REDIS_URL: redis://127.0.0.1:6379
       # Inputs reach the shell only through the environment, and are validated there (numbers and the storm names only).
       IN_INTERVALS: ${{ inputs.intervals || '2,1,5' }}
-      IN_WEB: ${{ inputs.clients_web || '100' }}
+      IN_WEB: ${{ inputs.clients_web || '18' }}
       IN_ANDROID: ${{ inputs.clients_android || '200' }}
       IN_IPHONE: ${{ inputs.clients_iphone || '200' }}
       IN_RATE: ${{ inputs.event_rate || '4' }}
@@ -81,7 +81,8 @@ jobs:
           for v in "$IN_WEB" "$IN_ANDROID" "$IN_IPHONE" "$IN_WAKE"; do [[ "$v" =~ ^[0-9]{1,4}$ ]] || { echo "::error::client counts and seconds are whole numbers"; exit 1; }; done
           [[ "$IN_RATE" =~ ^[0-9]{1,3}(\.[0-9]{1,2})?$ ]] || { echo "::error::event_rate is a number"; exit 1; }
           [[ "$IN_STORMS" =~ ^(none|(full-outage|rolling|redis-blip)(,(full-outage|rolling|redis-blip)){0,2})$ ]] || { echo "::error::storms: none, or full-outage, rolling, redis-blip"; exit 1; }
-          (( IN_ANDROID + IN_IPHONE <= 2000 )) || { echo "::error::at most 2,000 staff streams"; exit 1; }
+          (( 10#$IN_WEB <= 18 )) || { echo "::error::clients_web: at most 18"; exit 1; }
+          (( 10#$IN_ANDROID + 10#$IN_IPHONE <= 2000 )) || { echo "::error::at most 2,000 staff streams"; exit 1; }
       - name: Client policy self-tests (the constants are read from the three clients' source)
         run: node --test packages/rab-e2e-testing/system/perf/realtime/client-policies.test.mjs
       - uses: ./.github/actions/yarn-install
@@ -121,7 +122,7 @@ jobs:
             RT_CLIENTS_WEB="$IN_WEB" RT_CLIENTS_ANDROID="$IN_ANDROID" RT_CLIENTS_IPHONE="$IN_IPHONE" RT_EVENT_RATE="$IN_RATE" \
             RT_WAKE_SECONDS="$IN_WAKE" RT_STORMS="$IN_STORMS" \
             node --max-old-space-size=1024 packages/rab-e2e-testing/system/perf/realtime/realtime-experiment.mjs test-results/realtime-experiment/results.json \
-            || { status=$?; for f in api-a api-b worker proxy; do echo "--- $f (last 40 error lines)"; grep -i -E 'error|fatal|refus|exception' "$WORK/$f.log" 2> /dev/null | grep -v -i -E 'password|secret|token|cookie|https?://' | tail -40 || true; done; exit $status; }
+            || { status=$?; for f in api-a api-b worker proxy; do echo "--- $f (last 40 error lines)"; grep -i -E -A8 'error|fatal|refus|exception|invalid environment' "$WORK/$f.log" 2> /dev/null | grep -v -i -E 'password|secret|token|cookie|https?://' | tail -40 || true; done; exit $status; }
       # results.json and the Markdown only: the API, Worker and seed logs are not uploaded (EMAIL_DRIVER=LOGGER writes whole
       # e-mail bodies with their links), and neither are the seeded identities.
       - name: Report
