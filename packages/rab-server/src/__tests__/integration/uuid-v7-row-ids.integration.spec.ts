@@ -18,8 +18,8 @@ import { UUID_V7_DEFAULT_TABLES } from '../../database/typeorm/core/uuid-v7-sql'
  *    login can EXECUTE it but cannot redefine it;
  *  - a new row in EACH of the 11 tables gets a version-7 id (inserted by the disposable cluster's superuser with FK
  *    triggers and CHECK constraints out of the way inside the rolled-back transaction: the test is about the default);
- *  - abuse case (CLAUDE.md testing floor): the runtime login with no tenant context bound reads zero rows from each of the
- *    11 tables (their RLS is unchanged).
+ *  - abuse case (CLAUDE.md testing floor): with a row inserted in each of the 11 tables first (so the zero is not an empty
+ *    table), the runtime login with no tenant context bound reads zero rows from each (their RLS is unchanged).
  */
 const RUN = integrationTestDatabaseReady();
 const describeIfDb = RUN ? describe : describe.skip;
@@ -66,6 +66,32 @@ describeIfDb('D-4 UUID v7 row-id defaults (SQL-REVIEW §103)', () => {
     return rows[0].expr;
   };
 
+  /**
+   * Inserts one row into each of the 11 tables, as the disposable cluster's superuser, inside the CALLER's open transaction
+   * (which the caller always rolls back): FK triggers off (session_replication_role = replica) and CHECK constraints dropped
+   * for the transaction, placeholder values for NOT NULL columns without a default. Returns the new id per table.
+   */
+  const insertOneRowEach = async (): Promise<Record<string, string>> => {
+    const got: Record<string, string> = {};
+    await admin.query(`SET LOCAL session_replication_role = replica`);
+    for (const t of UUID_V7_DEFAULT_TABLES) {
+      const checks = await admin.query(`SELECT conname FROM pg_catalog.pg_constraint WHERE conrelid = pg_catalog.to_regclass($1) AND contype = 'c'`, [`core.${t}`]);
+      for (const { conname } of checks.rows) await admin.query(`ALTER TABLE core.${t} DROP CONSTRAINT ${JSON.stringify(conname)}`);
+      const cols = await admin.query(
+        `SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod) AS type FROM pg_catalog.pg_attribute a
+           LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+          WHERE a.attrelid = pg_catalog.to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped AND a.attnotnull AND d.oid IS NULL AND a.attgenerated = ''
+          ORDER BY a.attnum`,
+        [`core.${t}`],
+      );
+      const names = cols.rows.map((c) => JSON.stringify(c.attname));
+      const values = cols.rows.map((c) => placeholder(c.type));
+      const sql = names.length ? `INSERT INTO core.${t} (${names.join(', ')}) VALUES (${values.join(', ')}) RETURNING id::text` : `INSERT INTO core.${t} DEFAULT VALUES RETURNING id::text`;
+      got[t] = (await admin.query(sql)).rows[0].id;
+    }
+    return got;
+  };
+
   it('the 11 busy tables, and only they, default their id to core.uuid_v7()', async () => {
     for (const t of UUID_V7_DEFAULT_TABLES) expect([t, await defaultOf(t, 'id')]).toEqual([t, 'core.uuid_v7()']);
     const { rows } = await admin.query(
@@ -108,25 +134,10 @@ describeIfDb('D-4 UUID v7 row-id defaults (SQL-REVIEW §103)', () => {
   });
 
   it('a new row in each of the 11 tables gets a version-7 id (rolled back)', async () => {
-    const got: Record<string, string> = {};
+    let got: Record<string, string> = {};
     await admin.query('BEGIN');
     try {
-      await admin.query(`SET LOCAL session_replication_role = replica`);
-      for (const t of UUID_V7_DEFAULT_TABLES) {
-        const checks = await admin.query(`SELECT conname FROM pg_catalog.pg_constraint WHERE conrelid = pg_catalog.to_regclass($1) AND contype = 'c'`, [`core.${t}`]);
-        for (const { conname } of checks.rows) await admin.query(`ALTER TABLE core.${t} DROP CONSTRAINT ${JSON.stringify(conname)}`);
-        const cols = await admin.query(
-          `SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod) AS type FROM pg_catalog.pg_attribute a
-             LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
-            WHERE a.attrelid = pg_catalog.to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped AND a.attnotnull AND d.oid IS NULL AND a.attgenerated = ''
-            ORDER BY a.attnum`,
-          [`core.${t}`],
-        );
-        const names = cols.rows.map((c) => JSON.stringify(c.attname));
-        const values = cols.rows.map((c) => placeholder(c.type));
-        const sql = names.length ? `INSERT INTO core.${t} (${names.join(', ')}) VALUES (${values.join(', ')}) RETURNING id::text` : `INSERT INTO core.${t} DEFAULT VALUES RETURNING id::text`;
-        got[t] = (await admin.query(sql)).rows[0].id;
-      }
+      got = await insertOneRowEach();
     } finally {
       await admin.query('ROLLBACK');
     }
@@ -149,26 +160,38 @@ describeIfDb('D-4 UUID v7 row-id defaults (SQL-REVIEW §103)', () => {
     }
   });
 
-  it('abuse case: with no tenant context bound, the runtime login reads zero rows from each of the 11 tables', async () => {
-    const app = client(appUrl);
-    await app.connect();
+  it('abuse case: with a row in each of the 11 tables, the runtime login with no tenant context bound reads zero (rolled back)', async () => {
+    // Security review L-4: insert first, so the zero cannot come from an empty table. One superuser transaction: insert a row
+    // per table, prove it is visible without RLS, then SET LOCAL ROLE to the runtime login (crewflow_owner in CI) with no
+    // tenant bound, and count again. ROLLBACK leaves the shared test database as it was.
+    const login = resolveIntegrationTestDatabase(process.env).app.login;
+    const asAdmin: Record<string, number> = {};
+    const asRuntime: Record<string, number | string> = {};
+    let org: unknown = 'not read';
+    await admin.query('BEGIN');
     try {
-      await app.query('BEGIN READ ONLY');
+      await insertOneRowEach();
+      for (const t of UUID_V7_DEFAULT_TABLES) asAdmin[t] = (await admin.query(`SELECT count(*)::integer AS n FROM core.${t}`)).rows[0].n;
+      await admin.query(`SET LOCAL ROLE ${admin.escapeIdentifier(login)}`);
+      org = (await admin.query(`SELECT core.current_org()::text AS org`)).rows[0].org;
       for (const t of UUID_V7_DEFAULT_TABLES) {
-        const n = await app.query(`SELECT count(*)::integer AS n FROM core.${t}`).then(
+        await admin.query('SAVEPOINT uuid_v7_rls');
+        asRuntime[t] = await admin.query(`SELECT count(*)::integer AS n FROM core.${t}`).then(
           (r) => r.rows[0].n as number,
           (e: { code?: string }) => `error ${e.code}`,
         );
         // 42501 (no SELECT grant at all) is as closed as zero rows.
-        expect([t, n === 'error 42501' ? 0 : n]).toEqual([t, 0]);
-        if (n === 'error 42501') {
-          await app.query('ROLLBACK');
-          await app.query('BEGIN READ ONLY');
-        }
+        await admin.query(asRuntime[t] === 'error 42501' ? 'ROLLBACK TO SAVEPOINT uuid_v7_rls' : 'RELEASE SAVEPOINT uuid_v7_rls');
       }
     } finally {
-      await app.query('ROLLBACK').catch(() => undefined);
-      await app.end();
+      await admin.query('ROLLBACK');
+    }
+    expect(login).not.toBe('');
+    expect(org).toBeNull();
+    for (const t of UUID_V7_DEFAULT_TABLES) {
+      expect([t, asAdmin[t]]).toEqual([t, expect.any(Number)]);
+      expect([t, asAdmin[t] >= 1]).toEqual([t, true]);
+      expect([t, asRuntime[t] === 'error 42501' ? 0 : asRuntime[t]]).toEqual([t, 0]);
     }
   });
 });

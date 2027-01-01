@@ -20108,13 +20108,25 @@ Reversal:   add the Cloudflare IP rule or Cloudflare Access back.
 - The ten `@IsUUID('4')` validators are now `@IsUUID()` / `@IsUUID('all', { each: true })`. This keeps the shape check,
   which is the real control (a non-UUID is still a 400). The version nibble never protected anything. A static spec
   (uuid-version-neutral.spec.ts) rejects any version-pinned UUID check in non-test server, Worker or @rab/shared code.
+  What the code really accepts (security review L-1): `@IsUUID()` and `'all'` (validator 13.15.35) accept every RFC
+  version 1–8 plus the nil (`00000000-…`) and max (`ffffffff-…`) UUIDs, not only v4 and v7. The owner asked for
+  `@IsUUID()`, and that is what ships. It is safe because every one of these fields is only a tenant-scoped lookup key:
+  a nil, max or other-version value matches no row and takes the normal not-found / zero-match path. No lookup treats a
+  client value as a sentinel. The server's own nil constants (`resource-scope.service.ts` `NO_OWNER`, first-run /
+  onboarding `NIL_UUID`) are never compared with these DTO fields, and `clientRequestId` is unique per conversation, so
+  a nil key can only replay the caller's own turn.
 
 ### SECURITY TRADE-OFF (owner-approved H51): a v7 id shows roughly when its row was created
 - Anyone who sees a v7 id can read the millisecond its row was created from its first 48 bits. Random bits fall from
-  122 to 62 (PG18 native: 12 bits carry sub-millisecond time) or 74 (the app helper).
+  122 to 62 for ids the database makes: both bodies (PG18 native and the PG16/17 portable one) use 12 bits for
+  sub-millisecond time. The app helper (`uuid` 11.1.1 `v7()`) has at most 73 unpredictable bits for the first id in a
+  millisecond (a counter seeded randomly each millisecond, plus 42 fresh random bits). A later id in the same millisecond
+  from the same process has only 42 bits that are unknown to someone holding the previous id, because the counter goes up
+  by one (security review L-2).
 - Why this is acceptable: no id of these 11 tables is a secret, a token or a capability. Every read still goes guard →
-  service → org-scoped query → RLS, and a wrong or guessed id gives 404. Guessing a v7 id is still infeasible (62+
-  random bits per millisecond), and knowing one grants nothing. Every row listed already returns its `created_at` to
+  service → org-scoped query → RLS, and a wrong or guessed id gives 404. Guessing a v7 id is still infeasible (62 or
+  more random bits per millisecond; 42 for a next-in-millisecond app id), and knowing one grants nothing. None of these
+  ids authorises anything, so their randomness is not a control. Every row listed already returns its `created_at` to
   whoever may see it.
 - Kept v4 (random), on purpose, because there the time WOULD matter or the id IS a secret:
   - `user_session.id` = `refresh_token.family_id` = the JWT `sid` in every access token. A v7 sid would show when the
@@ -20158,8 +20170,8 @@ payslip was registered. That time is already shown as the document date and vers
   search_path, no PUBLIC EXECUTE. down() restores gen_random_uuid() and keeps v7 rows.
 - uuid-v7-row-ids.integration.spec.ts (the real chain): the 11 defaults and nothing else; user_session.id /
   family_id / worker_due_work / universal_identifier / small tables unchanged; a new row in each of the 11 tables gets a
-  v7 id; the runtime login can EXECUTE but not redefine the function; abuse case: no tenant context bound, zero rows from
-  each of the 11 tables.
+  v7 id; the runtime login can EXECUTE but not redefine the function; abuse case: a row is inserted in each of the 11
+  tables first (visible without RLS), then the runtime login with no tenant context bound reads zero rows from each.
 - new-row-id.spec.ts: v7 ids, unique, ordered; the ten former v4-only validators accept v4 and v7 and still reject
   junk. uuid-version-neutral.spec.ts: no version-pinned UUID check, no time read from an id, `newRowId()` only at the
   five reviewed call sites, and the sid / refresh-token generators unchanged.

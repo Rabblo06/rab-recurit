@@ -19,8 +19,11 @@ import { MigrationInterface, QueryRunner } from 'typeorm';
  * login_history and refresh_token are owned by rab_secure_owner: the migrating login alters them through its membership, as
  * every migration after Phase 0b does (RefreshTokenLiveFamilyIndex1786724340000, RetentionIndexes1786724850000).
  *
- * down(): the 11 defaults back to gen_random_uuid() (what every one of them was created with). The function stays (§103:
- * the bootstrap owns it; leaving it is harmless). Rows created with v7 ids keep them.
+ * down(): the 11 defaults back to gen_random_uuid() (what every one of them was created with). Rows created with v7 ids keep
+ * them. The function stays, as §103 §B down says. Correction (security review I-2): no bootstrap creates or owns
+ * core.uuid_v7(); this migration does. The "-- down" comment line inside the approved SQL below still says "the bootstrap
+ * owns it"; it is approved text, so it stays byte-identical. Leaving the function is harmless: invoker rights, no table
+ * access, owned by rab_secure_owner (NOLOGIN), no PUBLIC EXECUTE.
  *
  * Each direction is ONE multi-statement query with no parameters (simple-query protocol: the statements run in order inside
  * the migration's transaction, so SET LOCAL applies to them). uuid-v7-sql.spec.ts compares both with the approved copies
@@ -101,7 +104,7 @@ BEGIN
 END
 $chk$;`;
 
-/** §103 §B down, verbatim. */
+/** §103 §B down, verbatim (its first comment line is inaccurate: see the note above; approved text, not edited). */
 export const UUID_V7_ROW_ID_DEFAULTS_DOWN_SQL = `-- down: defaults only. The function stays, because the bootstrap owns it and leaving it is harmless.
 ALTER TABLE core.audit_log       ALTER COLUMN id SET DEFAULT gen_random_uuid();
 ALTER TABLE core.login_history   ALTER COLUMN id SET DEFAULT gen_random_uuid();
