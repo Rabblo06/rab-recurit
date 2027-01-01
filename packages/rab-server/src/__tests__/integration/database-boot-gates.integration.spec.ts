@@ -3,11 +3,13 @@ import { Client } from 'pg';
 import { DataSourceOptions, MigrationInterface } from 'typeorm';
 
 import { BootGateReport, DatabaseBootGateError, runDatabaseBootGates, RunBootGatesOptions } from '../../database/boot-checks/database-boot-gates';
+import { FORCE_RLS_SPOT_CHECK_TABLES } from '../../database/boot-checks/database-boot-gate-rules';
 import { AUDIT_LOG_TRIGGER_SQL } from '../../database/typeorm/core/audit-ship-outbox-sql';
 import { coreDataSourceOptions } from '../../database/typeorm/core/core.datasource';
 import { assertDbTarget, DbTargetError } from '../../database/typeorm/core/database-target';
 import { assertRuntimeDatabaseIdentity, RuntimeDbError } from '../../database/typeorm/core/runtime-database-guard';
 import { resolveIntegrationTestDatabase } from '../../database/typeorm/core/test-database-guard';
+import { runDbDoctor } from '../../database/boot-checks/db-doctor';
 
 /**
  * Phase B boot gates against the real (disposable, migrations-only) test database, connected exactly as the API would be:
@@ -88,11 +90,47 @@ describe('database boot gates (integration, migrations-only test database)', () 
   it('the API runtime login passes every gate: crewflow_owner, PostgreSQL 16+, extensions, FORCE RLS, no pending migration', () => {
     expect(report.role).toBe('crewflow_owner');
     expect(report.serverVersionNum).toBeGreaterThanOrEqual(160000);
-    expect(report.forceRlsTables).toBeGreaterThanOrEqual(10);
+    // §84 C5: the spot list is the 9 core tenant tables that remain (owner-approved 2026-12-15), every one checked.
+    expect(report.forceRlsTables).toBe(FORCE_RLS_SPOT_CHECK_TABLES.length);
+    expect(report.forceRlsTables).toBeGreaterThanOrEqual(9);
     // The marker migration is applied on the harness-built database but never left bound: unbound (absent on an older build).
     expect(['absent', 'unbound']).toContain(report.identity);
     expect(report.warnings.filter((w) => w.startsWith('BC-08 (DBA-01'))).toHaveLength(1);
     expect(report.warnings.filter((w) => !OWNER_LOGIN_DOCUMENTED_WARNING(w))).toHaveLength(1);
+  });
+
+  // One-URL plan §2.7 (db:doctor): the login attributes come with the report, and afterGates runs on the gate's own session.
+  it('the report carries the login attributes; afterGates runs on the same crewflow_owner session after every gate', async () => {
+    expect(report.loginAttributes).toMatchObject({ superuser: false, bypassRls: false });
+    expect(typeof report.loginAttributes?.createRole).toBe('boolean');
+    let seen: Array<Record<string, unknown>> = [];
+    await runDatabaseBootGates('api', options(appUrl, { afterGates: async (query) => void (seen = await query('SELECT current_user::text AS who')) }));
+    expect(seen).toEqual([{ who: 'crewflow_owner' }]);
+    await expect(runDatabaseBootGates('api', options(appUrl, { afterGates: async () => Promise.reject(new DatabaseBootGateError('doctor', 'after-gates refusal')) }))).rejects.toThrow(/after-gates refusal/);
+  });
+
+  it('db:doctor on the migrations-only database: OK or WARN (no TLS, no declared instance counts); a CREATEROLE the harness left fails it', async () => {
+    const lines: string[] = [];
+    const result = await runDbDoctor({ processName: 'api', env: NON_PROD, connectionEnv: { NODE_ENV: 'test', PG_DATABASE_URL: appUrl }, retry: { attempts: 1 }, log: (l) => lines.push(l) });
+    // The harness decides whether crewflow_owner kept CREATEROLE; the doctor must report exactly that, and fail on it.
+    const createRole = report.loginAttributes?.createRole === true;
+    expect(result.ok).toBe(!createRole);
+    expect(result.checks.map((c) => [c.name, c.status])).toEqual([
+      ['roles', 'ok'],
+      ['no-bypass', 'ok'],
+      ['createrole', createRole ? 'fail' : 'ok'],
+      ['force-rls', 'ok'],
+      ['tls', expect.stringMatching(/^(ok|warn)$/)],
+      ['connection-budget', 'warn'],
+    ]);
+    expect(lines.join('\n')).not.toMatch(/postgres(ql)?:\/\//i);
+  });
+
+  it('db:doctor DENIAL: a superuser login fails the roles check and skips the rest (never healthy)', async () => {
+    const result = await runDbDoctor({ processName: 'api', env: NON_PROD, connectionEnv: { NODE_ENV: 'test', PG_DATABASE_URL: adminUrl }, retry: { attempts: 1 }, log: quiet });
+    expect(result.ok).toBe(false);
+    expect(result.checks[0]).toMatchObject({ name: 'roles', status: 'fail' });
+    expect(result.checks.slice(1).every((c) => c.status === 'skip')).toBe(true);
   });
 
   it('the CLI gate accepts the runtime login (crewflow_owner, BC-02) for runtime commands and for the operator commands', async () => {

@@ -125,25 +125,22 @@ describeIfDb('workspace required for operational create (integration)', () => {
       .send({ name: 'Should Not Exist', defaultRatePence: 1000 });
     expect(jobRoleRes.status).toBe(403);
 
-    const rows = await adminDataSource.manager.query(
-      `SELECT
-         (SELECT COUNT(*) FROM core.staff_profile WHERE organisation_id = $1) AS staff_count,
-         (SELECT COUNT(*) FROM core.venue WHERE organisation_id = $1) AS venue_count,
-         (SELECT COUNT(*) FROM core.job_role WHERE organisation_id = $1) AS job_role_count`,
-      [organisation.id],
-    );
-    expect(rows[0]).toEqual({ staff_count: '0', venue_count: '0', job_role_count: '0' });
+    // §84 C5: business rows live only in a workspace schema; with no workspace the organisation has none to write into.
+    const rows = await adminDataSource.manager.query(`SELECT COUNT(*)::int AS n FROM core.manager_workspace WHERE organisation_id = $1`, [organisation.id]);
+    expect(rows[0]).toEqual({ n: 0 });
   });
 
   // 3 — Direct DB insertion with no Workspace context remains denied by RLS (the DB-level backstop, untouched by this fix).
-  it('a direct DB insert with no workspace context bound is still rejected by RLS (WITH CHECK, NULL = NULL is never true)', async () => {
+  // §84 C5: with no workspace bound the session resolves names in core, which holds no business table any more: the insert
+  // fails with undefined_table (42P01) before any policy is consulted.
+  it('a direct DB insert with no workspace context bound is rejected (no business table is reachable)', async () => {
     const { organisation, managers } = await seedOrgWithManagers(1);
 
     await expect(
       tenantContext.runInTenantContext({ organisationId: organisation.id, workspaceId: null, userId: managers[0]!.userId, role: '' }, (manager) =>
-        manager.query(`INSERT INTO core.venue (organisation_id, name, workspace_id) VALUES ($1, $2, NULL)`, [organisation.id, 'Direct Insert']),
+        manager.query(`INSERT INTO venue (organisation_id, name, workspace_id) VALUES ($1, $2, NULL)`, [organisation.id, 'Direct Insert']),
       ),
-    ).rejects.toThrow();
+    ).rejects.toMatchObject({ code: '42P01' });
   });
 
   // 4 — Manager with Workspace -> normal creation still works.

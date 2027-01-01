@@ -120,21 +120,18 @@ describe('ATT-REF-01: core.staff_write_guard()', () => {
     expect(sql).not.toMatch(/clock_timestamp|statement_timestamp|current_timestamp/i);
   });
 
-  it('the stored body (prosrc) is the text between the $guard$ markers; the semantic goldens pin it and the four triggers', () => {
+  it('the stored body (prosrc) is the text between the $guard$ markers; the semantic goldens pin it (§84 C5: no core trigger left)', () => {
     const body = staffWriteGuardBody();
     expect(body.startsWith('\nDECLARE\n')).toBe(true);
     expect(body.endsWith('\nEND\n')).toBe(true);
     expect(STAFF_WRITE_GUARD_BODY_MD5).toBe(createHash('md5').update(body).digest('hex'));
     const semantic = createHash('md5').update(`${body}|`).digest('hex'); // semantic-posture.ts: md5(prosrc || '|' || sqlbody)
-    // def = md5(tgtype 31 = ROW BEFORE INSERT/DELETE/UPDATE | no columns | no WHEN | not deferrable | no args | no transition tables).
-    const def = createHash('md5').update('31|-|-|false|false||-|-').digest('hex');
     for (const g of [SEMANTIC_GOLDEN_PG16, SEMANTIC_GOLDEN_PG17, SEMANTIC_GOLDEN_PG18]) {
       expect(g.filter((l) => l.startsWith('function|staff_write_guard('))).toEqual([
         `function|staff_write_guard()|owner=crewflow|definer=false|lang=plpgsql|vol=v|strict=false|leakproof=false|config=search_path=pg_catalog, pg_temp|body=${semantic}`,
       ]);
-      expect(g.filter((l) => l.includes('|staff_write_guard|'))).toEqual(
-        ['shift_assignment', 'shift_report', 'shift', 'venue'].map((t) => `trigger|${t}|staff_write_guard|enabled=O|core.staff_write_guard()|def=${def}`),
-      );
+      // The four core triggers went with their tables (§84 C5); the workspace copies carry them.
+      expect(g.filter((l) => l.includes('|staff_write_guard|'))).toEqual([]);
     }
   });
 

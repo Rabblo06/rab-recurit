@@ -13,7 +13,7 @@ import { IssuedRecoveryCodeStore } from '../auth/two-factor/two-factor-stores';
 import { FileService } from '../storage/file.service';
 import { StoredFile } from '../storage/entities/stored-file.entity';
 import { WorkspaceMembershipService } from '../tenant/workspace-membership.service';
-import { bindBusinessSchema, boundBusinessSchema, businessSearchPath, businessTables, CORE_BUSINESS_SCHEMA, restoreBusinessSchema, snapshotBusinessSchema } from '../tenant/business-tables';
+import { bindBusinessSchema, boundBusinessSchema, businessTables, CORE_BUSINESS_SCHEMA, restoreBusinessSchema, snapshotBusinessSchema } from '../tenant/business-tables';
 import { SchemaResolverService, WorkspaceRoutingError, workspaceSchemaName } from '../tenant/schema-resolver.service';
 import { clearWorkspaceUserReferences, workspaceRestrictReference } from '../core-references/workspace-user-references';
 import { isForeignKeyRefusal } from '../../../database/postgres/sqlstate';
@@ -60,7 +60,7 @@ interface TargetRow {
   readonly never_activated: boolean;
 }
 
-/** One place the hard-delete history checks can see rows: the transaction's bound scope, or a workspace W's `core` copy / own schema. */
+/** One place the hard-delete history checks can see rows: the transaction's bound workspace schema, or a workspace W's own schema. */
 interface CheckScope {
   readonly label: string;
 }
@@ -259,7 +259,7 @@ export class UserDeletionService {
    * Hard delete of a never-activated invite, inside its own savepoint. The pre-0g history checks are kept for this path
    * only, because a hard delete cascades (`staff_profile.user_id` ON DELETE CASCADE and everything hanging off it) and an
    * invited staff member can already have been offered or assigned a shift. Any sign that the delete is not safe — history
-   * in any scope (the bound one, every workspace's core copy and READY schema), a workspace schema that cannot be checked,
+   * in any scope (the bound one and every workspace's READY schema), a workspace schema that cannot be checked,
    * operational history that disappeared with an invisible staff profile (C1b L1), a no-ON-DELETE foreign key the checks
    * could not see (23503), or the lock table / lock timeout giving out on the referencing tables (53200 / 55P03,
    * C1-STATUS §5) — rolls the savepoint back (rows, GUCs and the attempt's locks with it) and returns false: the caller
@@ -312,7 +312,7 @@ export class UserDeletionService {
       await manager.delete(User, { id: target.id });
       // Part D 0a (Q2): what the dropped workspace foreign keys did ON DELETE (CASCADE the target's own staff profile and the
       // notes about them, SET NULL the attribution columns), in every scope, inside this savepoint, BEFORE the historyLost
-      // re-check (which then sees what the in-schema cascades removed). In `core` the real foreign keys already did it (no-op).
+      // re-check (which then sees what the in-schema cascades removed).
       // A row that still needs the profile raises 23503: the savepoint rolls back and the account is soft-deleted instead.
       await this.inEveryScope(manager, ctx, workspaces, async () => {
         await clearWorkspaceUserReferences(manager, target.id);
@@ -336,10 +336,12 @@ export class UserDeletionService {
 
   /**
    * Part C1 (HWS-AUDIT.md §0.1, BROKEN 4.6), hard-delete path only: runs `visit` in EVERY scope the target can have rows
-   * in (the bound scope, then for every candidate workspace W, with rab.workspace_id bound to W, its `core` copies and its
-   * own READY schema) and returns the first non-null result. A schema of the organisation that exists but is not READY
-   * cannot be checked → UnverifiableWorkspace (soft delete instead). rab.workspace_id / search_path are restored on the
-   * success path; a throw rolls the savepoint back, GUCs included.
+   * in (the bound scope, then for every candidate workspace W, with rab.workspace_id bound to W, its own READY schema) and
+   * returns the first non-null result. §84 C5: the `core` copies are gone, so `core` is never visited: a scope bound to it
+   * (a workspace-less caller) holds no business table, and each workspace's rows are only in its own schema. A schema of the organisation that exists but is not READY
+   * cannot be checked → UnverifiableWorkspace (soft delete instead). rab.workspace_id is restored on the success path; a
+   * throw rolls the savepoint back, GUCs included. Recruit §8: search_path is never set here; each scope is named through
+   * the businessTables(manager) binding, which is switched and restored instead.
    */
   private async inEveryScope<T>(
     manager: EntityManager,
@@ -347,37 +349,28 @@ export class UserDeletionService {
     workspaceIds: ReadonlySet<string>,
     visit: (scope: CheckScope) => Promise<T | null>,
   ): Promise<T | null> {
-    const here = await visit({ label: 'bound' });
+    const here = boundBusinessSchema(manager) === CORE_BUSINESS_SCHEMA ? null : await visit({ label: 'bound' });
     if (here !== null) return here;
     if (!ctx.organisationId || workspaceIds.size === 0) return null;
 
-    const [entry] = await manager.query<Array<{ ws: string | null; sp: string }>>(
-      `SELECT current_setting('rab.workspace_id', true) AS ws, current_setting('search_path') AS sp`,
-    );
-    // C2-0: the businessTables(manager) binding follows every search_path switch below and is restored with it.
+    const [entry] = await manager.query<Array<{ ws: string | null }>>(`SELECT current_setting('rab.workspace_id', true) AS ws`);
+    // C2-0: the businessTables(manager) binding follows every scope switch below and is restored with it.
     const entryBinding = snapshotBusinessSchema(manager);
 
-    // Restored from the binding when there was one (the same value the binder set; under the test-only trap the entry
-    // search_path is '' and cannot be re-set from its quoted text form), else from the entry setting, as before.
-    const restorePath = entryBinding.schema !== undefined ? businessSearchPath(entryBinding.schema) : entry?.sp ?? 'core';
-    const restoreSession = () =>
-      manager.query(`SELECT set_config('rab.workspace_id', $1, true), set_config('search_path', $2, true)`, [entry?.ws ?? '', restorePath]);
+    const restoreSession = () => manager.query(`SELECT set_config('rab.workspace_id', $1, true)`, [entry?.ws ?? '']);
     let restored = false;
     let found: T | null = null;
     try {
       for (const workspaceId of workspaceIds) {
-        bindBusinessSchema(manager, CORE_BUSINESS_SCHEMA, workspaceId); // validated and recorded before set_config
-        await manager.query(`SELECT set_config('rab.workspace_id', $1, true), set_config('search_path', $2, true)`, [workspaceId, businessSearchPath(CORE_BUSINESS_SCHEMA)]);
-        found = await visit({ label: `core:${workspaceId}` });
-        if (found !== null) break;
-        const schema = await this.checkableWorkspaceSchema(manager, workspaceId);
+        // rab.workspace_id first (the registry read below is bound by it); the schema binding follows only for a READY schema.
+        await manager.query(`SELECT set_config('rab.workspace_id', $1, true)`, [workspaceId]);
+        const schema = await this.checkableWorkspaceSchema(manager, workspaceId, ctx.organisationId);
         if (schema === 'unverifiable') {
           this.logger.warn(`user hard delete: workspace ${workspaceId} has a schema that is not READY, so its rows cannot be checked`);
           throw new UnverifiableWorkspace();
         }
         if (schema) {
-          bindBusinessSchema(manager, schema, workspaceId);
-          await manager.query(`SELECT set_config('search_path', $1, true)`, [businessSearchPath(schema)]);
+          bindBusinessSchema(manager, schema, workspaceId); // names only: rab.workspace_id is already this workspace
           found = await visit({ label: schema });
           if (found !== null) break;
         }
@@ -387,8 +380,8 @@ export class UserDeletionService {
     } finally {
       // C2-0 review #4: the businessTables binding is put back however the loop ends (a throw included).
       restoreBusinessSchema(manager, entryBinding);
-      // A JS-level throw (UnverifiableWorkspace / HardDeleteNotSafe) leaves the transaction usable, so search_path and
-      // rab.workspace_id are put back too (the hard-delete savepoint rollback would restore them anyway). Best effort: after
+      // A JS-level throw (UnverifiableWorkspace / HardDeleteNotSafe) leaves the transaction usable, so
+      // rab.workspace_id is put back too (the hard-delete savepoint rollback would restore them anyway). Best effort: after
       // a database error the transaction is aborted, this statement fails as well, and the ORIGINAL error propagates.
       if (!restored) await restoreSession().catch(() => undefined);
     }
@@ -411,9 +404,9 @@ export class UserDeletionService {
   }
 
   /** W's READY schema name (validated by SchemaResolverService), null when W has no schema, 'unverifiable' otherwise. */
-  private async checkableWorkspaceSchema(manager: EntityManager, workspaceId: string): Promise<string | null | 'unverifiable'> {
+  private async checkableWorkspaceSchema(manager: EntityManager, workspaceId: string, organisationId: string | null | undefined): Promise<string | null | 'unverifiable'> {
     try {
-      return await this.schemaResolver.resolve(manager, workspaceId);
+      return await this.schemaResolver.resolve(manager, workspaceId, organisationId);
     } catch (error) {
       if (!(error instanceof WorkspaceRoutingError)) throw error;
       const [{ present }] = await manager.query<Array<{ present: boolean }>>(

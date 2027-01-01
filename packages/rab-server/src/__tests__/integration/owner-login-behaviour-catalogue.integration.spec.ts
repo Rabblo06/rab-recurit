@@ -84,7 +84,7 @@ suite('owner-login behaviour-change catalogue (real PostgreSQL, as crewflow_owne
     );
     expect(m).toEqual({ secure: true, crewflow: true });
     await rolledBack(owner, async () => {
-      await owner.query(`ALTER TABLE core.shift NO FORCE ROW LEVEL SECURITY`);
+      await owner.query(`ALTER TABLE core.staff_role_rate NO FORCE ROW LEVEL SECURITY`);
       await owner.query(`ALTER POLICY user_select ON core."user" USING (true)`);
     });
   });
@@ -222,7 +222,7 @@ suite('owner-login behaviour-change catalogue (real PostgreSQL, as crewflow_owne
   it('BC-12: ACCEPTED (owner, 2026-11-05) — no logical backup — row_security = off (what pg_dump sets) is refused for the NOBYPASSRLS owner', async () => {
     await rolledBack(owner, async () => {
       await owner.query('SET LOCAL row_security = off');
-      await expect(owner.query('SELECT count(*) FROM core.shift')).rejects.toThrow(/row-level security/);
+      await expect(owner.query('SELECT count(*) FROM core.staff_role_rate')).rejects.toThrow(/row-level security/);
     });
   });
 
@@ -308,6 +308,9 @@ suite('owner-login behaviour-change catalogue (real PostgreSQL, as crewflow_owne
     // The X2 statement: refused (42501) for crewflow_app, accepted for the owner login; without tenant context RLS leaves 0 rows.
     const result = await rolledBack(owner, () => owner.query(`DELETE FROM core.member_invitation`));
     expect(result.rowCount).toBe(0);
+    // Except user_session since R-8 (SecureTableRuntimeWriteGuard1786724940000, §137): the privilege is still held (above),
+    // but the rab_secure_owner statement guard refuses the owner login's DELETE, even one that matches no row.
+    await rolledBack(owner, () => expect(owner.query(`DELETE FROM core.user_session WHERE false`)).rejects.toMatchObject({ code: '42501' }));
   });
 
   // ── Agent 5's differential findings (PR #74). Each reproduces the difference; none is a passing control. ──

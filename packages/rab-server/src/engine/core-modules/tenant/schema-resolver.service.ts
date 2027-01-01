@@ -61,25 +61,14 @@ export interface RoutingRow {
   migration_error: string | null;
   cutover_state: string | null;
   cutover_active: boolean;
+  /** D-3 review LOW-2: the owning organisation, stored with a cached resolution and compared on every cache hit. */
+  organisation_id?: string;
 }
 
-/**
- * The registry read's select list (the RoutingRow columns). Exported so the binder's own registry read (M5, in
- * tenant-context.service.ts, a reviewed search_path binder) returns exactly the row this service validates.
- */
+/** The registry read's select list (the RoutingRow columns). */
 // sql-injection-reviewed: CUTOVER_ROUTING_COLUMNS_SQL is a code constant (hws-cutover-routing.ts).
 export const ROUTING_COLUMNS_SQL = `r.schema_name, r.status, r.schema_version, r.module_version, r.migration_error,
               ${CUTOVER_ROUTING_COLUMNS_SQL}`;
-
-/**
- * M5: a binder's registry read that ALSO sets search_path (tenant-context.service.ts). `read` must return the
- * ROUTING_COLUMNS_SQL row of `core.workspace_schema_registry` for that workspace id; resolve() sets `used` once it has
- * run, and validates the row exactly as its own read (any refusal throws; the caller's transaction then rolls back).
- */
-export interface RegistryReadWithSearchPath {
-  read: (manager: EntityManager, workspaceId: string) => Promise<RoutingRow[]>;
-  used: boolean;
-}
 
 @Injectable()
 export class SchemaResolverService {
@@ -90,23 +79,16 @@ export class SchemaResolverService {
   constructor(private readonly workspaceMetadataCache: WorkspaceMetadataCacheService) {}
 
   /**
-   * The registry row with its cutover columns, checked for presence, derived name, READY and schema version (both paths).
-   * M5: with `folded` (a binder's read that also sets search_path), that read is used instead of this service's own; its
-   * row is checked exactly the same way below.
+   * The registry row with its cutover columns, checked for presence, derived name, READY and schema version. Recruit §8
+   * (S8-2): the only registry read (the binder's folded read that also set search_path, M5, is gone).
    */
-  private async readRoutingRow(manager: EntityManager, workspaceId: string, expected: string, folded?: RegistryReadWithSearchPath): Promise<RoutingRow> {
-    let rows: RoutingRow[];
-    if (folded) {
-      rows = await folded.read(manager, workspaceId);
-      folded.used = true;
-    } else {
-      rows = await manager.query(
-        // sql-injection-reviewed: ROUTING_COLUMNS_SQL is a code constant (above); the only value is $1
-        `SELECT ${ROUTING_COLUMNS_SQL}
+  private async readRoutingRow(manager: EntityManager, workspaceId: string, expected: string): Promise<RoutingRow> {
+    const rows: RoutingRow[] = await manager.query(
+      // sql-injection-reviewed: ROUTING_COLUMNS_SQL is a code constant (above); the only value is $1
+      `SELECT ${ROUTING_COLUMNS_SQL}, r.organisation_id
          FROM core.workspace_schema_registry r WHERE r.workspace_id = $1`,
-        [workspaceId],
-      );
-    }
+      [workspaceId],
+    );
     if (rows.length !== 1) throw new WorkspaceRoutingError('registry-missing');
     const row = rows[0]!;
     if (row.schema_name !== expected) throw new WorkspaceRoutingError('name-mismatch');
@@ -134,16 +116,21 @@ export class SchemaResolverService {
    * this can never route to an unready/mismatched/inaccessible workspace" argument.
    *
    * ST-07 (T-1): that argument holds only for values THIS code wrote. Redis is not the authority, and the returned name
-   * becomes `search_path` (now folded into a bound SELECT parameter, which stops SQL injection but not a comma-separated
-   * list). So a cached name is still compared with the name derived from the server-side workspace id, in memory (no
+   * becomes the schema every businessTables() reference and schema-bound entity names. So a cached name is still compared with the name derived from the server-side workspace id, in memory (no
    * round trip): anything else is dropped from the cache and decided from Postgres again, which throws on any mismatch.
+   *
+   * D-3 review LOW-2: the cache key is the workspace id alone, so a hit would otherwise route a context bound to organisation
+   * B into organisation A's workspace schema (the FORCE-RLS registry read that refuses B is skipped on a hit), where an
+   * INSERT with organisation_id = B passes WITH CHECK: a cross-schema write. `organisationId` is the organisation the caller
+   * bound in this transaction (every product caller passes its context's). A cached value whose organisation is not exactly
+   * that one is refused 'registry-missing' (404, what the registry read answers) and dropped; one without an organisation
+   * (written by an older image) is dropped and decided from Postgres. A caller that passes no organisation never gets a
+   * cached value (Postgres only, fail closed).
    */
   async resolve(
     manager: EntityManager,
     workspaceId: string | null | undefined,
-    // M5: the binder's registry read that also sets search_path (TenantContextService only). Used whenever the registry is
-    // read; on a routing-cache hit it is not called and `used` stays false.
-    folded?: RegistryReadWithSearchPath,
+    organisationId?: string | null,
   ): Promise<string> {
     if (!workspaceId) throw new WorkspaceRoutingError('missing-context');
     const expected = workspaceSchemaName(workspaceId);
@@ -152,7 +139,7 @@ export class SchemaResolverService {
       // Part C3 (review H-1b, fail closed): a workspace whose cutover copy has STARTED but not verified is refused like a
       // blocked one, even if its block marker were lost; once the cutover is active (the one-way DB sentinel), so is one with
       // NO verified state (hws-cutover-routing.ts). An unreadable state makes this query fail: refused.
-      const row = await this.readRoutingRow(manager, workspaceId, expected, folded);
+      const row = await this.readRoutingRow(manager, workspaceId, expected);
       // Part D, owner decisions D2/D3: an upgrade step failed with a structure that does not match this code: the workspace is
       // blocked until the step succeeds (503 "being upgraded"; never cached). Raised only after the caller's organisation is
       // bound and the row is visible to it, so another tenant still gets 'registry-missing' (404).
@@ -162,16 +149,23 @@ export class SchemaResolverService {
       assertCompatibleModuleVersion(moduleVersion);
       // Review C-1a: HWS on and below this code's structure level: refused here, so it is never cached either.
       assertHwsServingLevel(moduleVersion, row.cutover_active);
-      return { schemaName: row.schema_name, schemaVersion: Number(row.schema_version), moduleVersion };
+      return { schemaName: row.schema_name, schemaVersion: Number(row.schema_version), moduleVersion, organisationId: row.organisation_id };
     };
 
-    let resolved = await this.workspaceMetadataCache.resolveSchema(workspaceId, fetch);
+    // LOW-2: without the caller's organisation a cached value cannot be checked, so it is never used.
+    let resolved = organisationId ? await this.workspaceMetadataCache.resolveSchema(workspaceId, fetch) : await fetch();
+    if (organisationId && typeof resolved.organisationId === 'string' && resolved.organisationId.toLowerCase() !== organisationId.toLowerCase()) {
+      // Another organisation's workspace: refused exactly as the registry read refuses it (404), and the entry is dropped.
+      await this.workspaceMetadataCache.invalidate(workspaceId);
+      throw new WorkspaceRoutingError('registry-missing');
+    }
     // A cached value written by another image (no module version, or one below THIS code's floor) is never trusted:
     // drop it and decide from Postgres. A value this code wrote already passed the floor in `fetch`.
     // ST-07: nor is a cached schema name that is not exactly the derived one (planted or corrupted in Redis).
     // Review C-1a: nor one below this code's structure level: it may have been written before the cutover was activated (or
     // by an older image), and the cache does not carry the activation, so Postgres decides (fetch refuses it once active).
     if (
+      (organisationId && typeof resolved.organisationId !== 'string') ||
       resolved.schemaName !== expected ||
       typeof resolved.moduleVersion !== 'number' ||
       resolved.moduleVersion < MIN_COMPATIBLE_WORKSPACE_MODULE_VERSION ||

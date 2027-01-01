@@ -4,6 +4,7 @@ import { ownerLoginObjectPostureProblems, ownerLoginRolePostureProblems } from '
 import { installSessionRoleResetOnAcquire } from '../../database/postgres/session-role-reset';
 import { readSemanticPosture, semanticDriftFromSnapshot } from '../../database/posture-drift/semantic-posture';
 import { GRANT_PARITY_ORDER_SQL, GRANT_PARITY_TARGETS } from '../../database/typeorm/core/grant-parity-guard-sql';
+import { BUG023_PARITY_TRIGGERS_ADDED, BUG023_TRUNCATE_TABLES } from '../../database/typeorm/core/grant-parity-truncate-sql';
 import { PAYROLL_ADJUSTMENT_PARITY_TRIGGERS } from '../../database/typeorm/core/payroll-adjustment-sql';
 import { MFA_ISSUED_RECOVERY_CODE_PARITY_TRIGGERS } from '../../database/typeorm/core/mfa-issued-recovery-code-sql';
 import { HOLIDAY_PAY_PARITY_TRIGGERS } from '../../database/typeorm/core/payroll-holiday-pay-sql';
@@ -11,7 +12,17 @@ import { PREAUTH_FORCE_TABLES } from '../../database/typeorm/core/preauth-force-
 import { STAFF_TIME_OFF_PARITY_TRIGGERS } from '../../database/typeorm/core/staff-time-off-sql';
 import { STAFF_ROLE_RATE_PARITY_TRIGGERS } from '../../database/typeorm/core/staff-role-rate-sql';
 import { SHIFT_RESOLVED_RATE_PARITY_TRIGGERS } from '../../database/typeorm/core/shift-resolved-rate-sql';
+import { CORE_WORKSPACE_COPY_TABLES, DROPPED_OTHER_TABLES, GRANT_PARITY_TRIGGERS_DROPPED_WITH_COPIES } from '../../database/typeorm/core/drop-core-workspace-copies-sql';
 import { integrationTestDatabase } from '../../database/typeorm/core/integration-test-database-gate';
+
+/**
+ * §84 C5 (DropCoreWorkspaceCopies) runs after BUG-023 (1786724420000) and drops two of its 29 tables, so their TRUNCATE
+ * guards go with them. The BUG-023 cases below run on the 27 that remain; the two dropped ones are pinned by name here and
+ * checked in the case 'no row-level grant-parity DELETE guard remains ...'.
+ */
+const C5_DROPPED_TABLES: ReadonlySet<string> = new Set<string>([...CORE_WORKSPACE_COPY_TABLES, ...DROPPED_OTHER_TABLES]);
+const BUG023_TABLES_DROPPED_BY_C5: readonly string[] = BUG023_TRUNCATE_TABLES.filter((t) => C5_DROPPED_TABLES.has(t));
+const BUG023_TABLES_KEPT: readonly string[] = BUG023_TRUNCATE_TABLES.filter((t) => !C5_DROPPED_TABLES.has(t));
 
 /** core.report_export's parity triggers (ReportExport1786723410000, which exports no trigger-name list of its own). */
 const REPORT_EXPORT_PARITY_TRIGGERS = ['_report_export_grant_parity_delete', '_report_export_grant_parity_update'] as const;
@@ -176,32 +187,34 @@ suite('owner-login guards (real PostgreSQL, as crewflow_owner)', () => {
   });
 
   describe('M-T2 and grant parity (PAY-1)', () => {
-    it.each(['payroll_run_line', 'payslip_document', 'payroll_calendar_period', 'payroll_record'])('%s: TRUNCATE by the owner login itself is refused with 42501', async (table) => {
+    // §84 C5: the payroll copies in core (payroll_record, payroll_run_line, payslip, payslip_document) are dropped; the core
+    // payroll tables that remain carry the same guards.
+    it.each(['payroll_adjustment', 'payroll_calendar', 'payroll_calendar_period', 'payroll_record_holiday_pay', 'payroll_run_event'])('%s: TRUNCATE by the owner login itself is refused with 42501', async (table) => {
       // Statement-level TRUNCATE fires even on an empty table (CASCADE so a referencing table is not the first error).
       expect(await tx(owner, () => code(owner.query(`TRUNCATE core.${table} CASCADE`)))).toBe('42501');
     });
 
-    it.each(['payroll_run_line', 'payslip_document'])('%s: the same TRUNCATE passes after SET LOCAL ROLE crewflow (the migrator / provisioner path)', async (table) => {
+    it.each(['payroll_record_holiday_pay', 'payroll_run_event'])('%s: the same TRUNCATE passes after SET LOCAL ROLE crewflow (the migrator / provisioner path)', async (table) => {
       expect(await tx(owner, async () => {
         await owner.query('SET LOCAL ROLE crewflow');
         return code(owner.query(`TRUNCATE core.${table}`));
       })).toBe('ok');
     });
 
-    it('row-level UPDATE / DELETE guards: a planted payroll_run_line row cannot be changed or deleted by the owner login (PAY-1)', async () => {
+    it('row-level UPDATE / DELETE guards: a planted payroll_record_holiday_pay row cannot be changed or deleted by the owner login (PAY-1)', async () => {
       // Plant through the superuser (bypasses RLS and triggers' role check), then act as the owner login with the row's tenant bound.
-      const [row] = await q(admin)(`SELECT id, organisation_id FROM core.payroll_run_line LIMIT 1`);
+      const [row] = await q(admin)(`SELECT id, organisation_id FROM core.payroll_record_holiday_pay LIMIT 1`);
       if (!row) {
         // No payroll fixtures on a migrations-only database: prove the trigger wiring instead (UPDATE / DELETE on every row).
         const [t] = await q(owner)(
-          `SELECT count(*)::int AS n FROM pg_trigger WHERE tgrelid = 'core.payroll_run_line'::regclass AND tgname IN ('_payroll_run_line_grant_parity_update', '_payroll_run_line_grant_parity_delete')`,
+          `SELECT count(*)::int AS n FROM pg_trigger WHERE tgrelid = 'core.payroll_record_holiday_pay'::regclass AND tgname IN ('_payroll_record_holiday_pay_grant_parity_update', '_payroll_record_holiday_pay_grant_parity_delete')`,
         );
         expect(t!.n).toBe(2);
         return;
       }
       const result = await tx(owner, async () => {
         await owner.query(`SELECT set_config('rab.organisation_id', $1, true)`, [row.organisation_id]);
-        return code(owner.query(`UPDATE core.payroll_run_line SET amount_pence = 1 WHERE id = $1`, [row.id]));
+        return code(owner.query(`UPDATE core.payroll_record_holiday_pay SET created_at = created_at WHERE id = $1`, [row.id]));
       });
       expect(result).toBe('42501');
     });
@@ -218,27 +231,97 @@ suite('owner-login guards (real PostgreSQL, as crewflow_owner)', () => {
       // + the parity triggers later migrations add with the same reviewed function: core.staff_role_rate 1786722210000,
       // core.shift_resolved_rate 1786722220000, core.payroll_adjustment 1786723100000, core.organisation_payroll_setting and
       // core.payroll_record_holiday_pay 1786723110000, core.staff_time_off 1786723230000, core.report_export 1786723410000,
-      // core.mfa_issued_recovery_code 1786724412000.
-      expect(rows[0]!.n).toBe(Object.values(GRANT_PARITY_TARGETS).reduce((n, ops) => n + ops.length, 0) + PAYROLL_ADJUSTMENT_PARITY_TRIGGERS.length + HOLIDAY_PAY_PARITY_TRIGGERS.length + STAFF_ROLE_RATE_PARITY_TRIGGERS.length + SHIFT_RESOLVED_RATE_PARITY_TRIGGERS.length + STAFF_TIME_OFF_PARITY_TRIGGERS.length + REPORT_EXPORT_PARITY_TRIGGERS.length + MFA_ISSUED_RECOVERY_CODE_PARITY_TRIGGERS.length);
+      // core.mfa_issued_recovery_code 1786724412000, and
+      // BUG-023's 29 TRUNCATE guards 1786724420000 (its report_export DELETE guard replaces the row-level one under the same name),
+      // less the parity triggers that §84 C5 drops with its tables (the 17 older ones, and BUG-023's guards on the two
+      // BUG-023 tables C5 drops).
+      expect(rows[0]!.n).toBe(Object.values(GRANT_PARITY_TARGETS).reduce((n, ops) => n + ops.length, 0) + PAYROLL_ADJUSTMENT_PARITY_TRIGGERS.length + HOLIDAY_PAY_PARITY_TRIGGERS.length + STAFF_ROLE_RATE_PARITY_TRIGGERS.length + SHIFT_RESOLVED_RATE_PARITY_TRIGGERS.length + STAFF_TIME_OFF_PARITY_TRIGGERS.length + REPORT_EXPORT_PARITY_TRIGGERS.length + MFA_ISSUED_RECOVERY_CODE_PARITY_TRIGGERS.length + BUG023_PARITY_TRIGGERS_ADDED.length - GRANT_PARITY_TRIGGERS_DROPPED_WITH_COPIES - BUG023_TABLES_DROPPED_BY_C5.length);
     });
 
     it('PAY-1b: an operation crewflow_app lacked entirely is refused per statement, even when RLS leaves no row', async () => {
       const zeroRow = [
-        `DELETE FROM core.payroll_run_line WHERE false`,
-        `UPDATE core.payroll_run_line SET amount_pence = 1 WHERE false`,
-        `UPDATE core.payslip_document SET version = 9 WHERE false`,
+        `DELETE FROM core.payroll_record_holiday_pay WHERE false`,
+        `UPDATE core.payroll_record_holiday_pay SET created_at = created_at WHERE false`,
+        `UPDATE core.payroll_run_event SET created_at = created_at WHERE false`,
         `DELETE FROM core.payroll_calendar_period WHERE false`,
-        `DELETE FROM core.payroll_record WHERE false`,
-        `DELETE FROM core.payslip WHERE false`,
+        `DELETE FROM core.payroll_adjustment WHERE false`,
+        `DELETE FROM core.payroll_run_event WHERE false`,
       ];
       for (const sql of zeroRow) expect({ sql, code: await tx(owner, () => code(owner.query(sql))) }).toEqual({ sql, code: '42501' });
       // The allow-list UPDATE guard stays per row: an allowed column on no row is not an error (crewflow_app parity).
-      expect(await tx(owner, () => code(owner.query(`UPDATE core.payroll_record SET status = status WHERE false`)))).toBe('ok');
+      expect(await tx(owner, () => code(owner.query(`UPDATE core.payroll_adjustment SET status = status WHERE false`)))).toBe('ok');
       // The migrator / provisioner path (SET LOCAL ROLE crewflow) and FK actions (run as the owner crewflow) pass.
       expect(await tx(owner, async () => {
         await owner.query('SET LOCAL ROLE crewflow');
-        return code(owner.query(`DELETE FROM core.payroll_run_line WHERE false`));
+        return code(owner.query(`DELETE FROM core.payroll_record_holiday_pay WHERE false`));
       })).toBe('ok');
+    });
+
+    // BUG-023 (SQL-REVIEW §106, owner A6 / H60 2026-12-26): RLS never filters TRUNCATE, so the owner login refuses it on every
+    // parity table. TRUNCATE checks FKs (RESTRICT, 0A000) and the privileges of every cascaded table (42501) before it fires
+    // the BEFORE TRUNCATE triggers, so CASCADE is used. The refusal must be the guard's own, by name, except on the tables in
+    // BUG023_CASCADE_PRIVILEGE_FIRST, where a cascaded table outside the parity list (owned by rab_secure_owner, or audit_log
+    // with TRUNCATE revoked) refuses first, for every role; the catalog test below proves the guard is in place on those too.
+    // Rolled back, short lock_timeout: TRUNCATE takes ACCESS EXCLUSIVE before the trigger fires (same as the payroll cases).
+    const BUG023_CASCADE_PRIVILEGE_FIRST: ReadonlySet<string> = new Set(['report_export', 'stored_file']);
+    const CASCADED_PRIVILEGE_REFUSAL = /^permission denied for table (report_export_file|audit_log|organisation)$/;
+    const truncateOutcome = (role: 'owner' | 'crewflow', table: string) =>
+      tx(owner, async () => {
+        await owner.query(`SET LOCAL lock_timeout = '5s'`);
+        if (role === 'crewflow') await owner.query('SET LOCAL ROLE crewflow');
+        return owner.query(`TRUNCATE core."${table}" CASCADE`).then(
+          () => ({ code: 'ok', message: '' }),
+          (e: { code?: string; message?: string }) => ({ code: e.code ?? 'error', message: e.message ?? '' }),
+        );
+      });
+
+    it.each(BUG023_TABLES_KEPT)('%s: TRUNCATE by the owner login itself is refused with 42501 (BUG-023)', async (table) => {
+      const { code: sqlstate, message } = await truncateOutcome('owner', table);
+      const byGuard = message === `permission denied: TRUNCATE on core.${table} is not permitted for the runtime login (grant parity)`;
+      const byCascadedPrivilege = BUG023_CASCADE_PRIVILEGE_FIRST.has(table) && CASCADED_PRIVILEGE_REFUSAL.test(message);
+      expect({ table, sqlstate, refusedAsExpected: BUG023_CASCADE_PRIVILEGE_FIRST.has(table) ? byCascadedPrivilege : byGuard, message })
+        .toEqual({ table, sqlstate: '42501', refusedAsExpected: true, message });
+    });
+
+    it('report_export: DELETE ... WHERE false by the owner login is refused per statement with 42501; crewflow passes (BUG-023 / PAY-1b)', async () => {
+      expect(await tx(owner, () => code(owner.query(`DELETE FROM core.report_export WHERE false`)))).toBe('42501');
+      expect(await tx(owner, async () => {
+        await owner.query('SET LOCAL ROLE crewflow');
+        return code(owner.query(`DELETE FROM core.report_export WHERE false`));
+      })).toBe('ok');
+    });
+
+    it('no row-level grant-parity DELETE guard remains in core; every BUG-023 table has the statement TRUNCATE guard', async () => {
+      const rowDelete = await q(owner)(
+        `SELECT c.relname::text AS tbl, t.tgname::text AS trg FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
+          WHERE c.relnamespace = 'core'::regnamespace AND NOT t.tgisinternal
+            AND t.tgfoid = 'core.owner_login_grant_parity_guard()'::regprocedure
+            AND (t.tgtype::int & 8) = 8 AND (t.tgtype::int & 1) = 1`, // DELETE event, ROW level
+      );
+      expect(rowDelete).toEqual([]);
+      const truncs = await q(owner)(
+        `SELECT c.relname::text AS tbl FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
+          WHERE c.relnamespace = 'core'::regnamespace AND t.tgname = '_' || c.relname || '_grant_parity_truncate'
+            AND t.tgtype::int = 34 AND t.tgenabled = 'O' AND t.tgfoid = 'core.owner_login_grant_parity_guard()'::regprocedure`,
+      );
+      expect(truncs.map((r) => r.tbl).sort()).toEqual(expect.arrayContaining([...BUG023_TABLES_KEPT]));
+      // §84 C5 drops exactly two BUG-023 tables, and their TRUNCATE guards go with them (the tables' absence is proved by
+      // c5-core-copies-dropped.integration.spec.ts).
+      expect([...BUG023_TABLES_DROPPED_BY_C5].sort()).toEqual(['hws_backfill_checkpoint', 'shift_staff_review']);
+      expect(BUG023_TABLES_KEPT.length + BUG023_TABLES_DROPPED_BY_C5.length).toBe(BUG023_TRUNCATE_TABLES.length);
+      for (const dropped of BUG023_TABLES_DROPPED_BY_C5) expect(truncs.map((r) => r.tbl)).not.toContain(dropped);
+    });
+
+    // The migrator / provisioner path (SET LOCAL ROLE crewflow) TRUNCATEs every parity table; on the
+    // BUG023_CASCADE_PRIVILEGE_FIRST tables a cascaded table outside the list refuses crewflow too, never the guard.
+    it.each(BUG023_TABLES_KEPT)('%s: after SET LOCAL ROLE crewflow the grant-parity guard does not refuse TRUNCATE (BUG-023)', async (table) => {
+      const { code: sqlstate, message } = await truncateOutcome('crewflow', table);
+      if (BUG023_CASCADE_PRIVILEGE_FIRST.has(table)) {
+        expect({ table, sqlstate, cascadedPrivilege: CASCADED_PRIVILEGE_REFUSAL.test(message), message })
+          .toEqual({ table, sqlstate: '42501', cascadedPrivilege: true, message });
+      } else {
+        expect({ table, sqlstate, message }).toEqual({ table, sqlstate: 'ok', message: '' });
+      }
     });
 
     it('the row-level allow-list guard fires before every other BEFORE UPDATE row trigger (ai_agent_config_version regression)', async () => {
@@ -311,7 +394,7 @@ suite('owner-login guards (real PostgreSQL, as crewflow_owner)', () => {
       ],
       ['an extra LOGIN member', `CREATE ROLE g_monitor_agent LOGIN; GRANT rab_secure_owner TO g_monitor_agent`, /\[roles\] \+ member\|rab_secure_owner\|g_monitor_agent/],
       ['a disabled MFA trigger', `ALTER TABLE core."user" DISABLE TRIGGER user_mfa_columns_guard`, /trigger\|user\|user_mfa_columns_guard\|enabled=D/],
-      ['NO FORCE on a tenant table', `ALTER TABLE core.shift NO FORCE ROW LEVEL SECURITY`, /rls\|shift\|enable=true\|force=false/],
+      ['NO FORCE on a tenant table', `ALTER TABLE core.staff_role_rate NO FORCE ROW LEVEL SECURITY`, /rls\|staff_role_rate\|enable=true\|force=false/],
       ['an audit_log re-grant', `GRANT UPDATE, DELETE ON core.audit_log TO crewflow`, /acl\|audit_log\|crewflow:(UPDATE|DELETE)/],
     ])('%s', async (_label, plant, pattern) => {
       const baseline = await readSemanticPosture(q(owner));

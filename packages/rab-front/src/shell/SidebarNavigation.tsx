@@ -3,6 +3,7 @@ import { Children, cloneElement, Fragment, isValidElement, useEffect, useRef, us
 import { IconChevronDown, IconTool, IconCheck, IconPlus, IconPaint } from '@tabler/icons-react';
 import { AddMenuItem, ShortcutList, ShortcutMenu, useNavShortcuts } from './NavShortcuts';
 import SidebarIconPicker, { SIDEBAR_ICONS } from './SidebarIconPicker';
+import { newNavItemId } from './nav-item-id';
 import { MAX_SHORTCUTS, OBJECTS, storageKey, type ShortcutIcon, type Shortcut } from './nav-shortcuts';
 import { getUserId, subscribeToSession } from '../shared/lib/auth-session';
 import './sidebar-layout-editor.css';
@@ -13,8 +14,9 @@ type LinkElement = ReactElement<{ item: { to: string; label: string; Icon?: type
 function links(node: ReactNode): LinkElement[] {
   return Children.toArray(node).flatMap(child => {
     if (!isValidElement(child)) return [];
-    if (child.type === Fragment) return links(child.props.children);
-    return child.props.item?.to !== undefined ? [child as LinkElement] : [];
+    const props = child.props as { children?: ReactNode; item?: { to?: string } };
+    if (child.type === Fragment) return links(props.children);
+    return props.item?.to !== undefined ? [child as LinkElement] : [];
   });
 }
 function readBaseLayout(key: string | null, defaults: BaseLayout): BaseLayout {
@@ -69,7 +71,7 @@ function NavigationEditor(props: Props) {
   const [persistent, setPersistent] = useState(true);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
-  const timer = useRef<ReturnType<typeof setTimeout>>();
+  const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
   const ready = workspace.ready && operations.ready;
   const shownRoutes = [...(baseDraft ?? base).workspace, ...(baseDraft ?? base).operations].map(item => item.id).concat(links(props.guide).map(link => link.props.item.to));
@@ -121,13 +123,13 @@ function NavigationEditor(props: Props) {
     const insert = (key: string, direction: number, item: Omit<Shortcut, 'id'>) => rearrange(previous => {
       const index = previous.findIndex(current => current.id === key);
       const next = [...previous];
-      next.splice(index + (direction > 0 ? 1 : 0), 0, { ...item, parentId: item.kind === 'folder' ? null : previous[index]?.parentId, id: 's' + crypto.randomUUID() });
+      next.splice(index + (direction > 0 ? 1 : 0), 0, { ...item, parentId: item.kind === 'folder' ? null : previous[index]?.parentId, id: newNavItemId() });
       return next;
     });
     const closed = props.collapsed.includes(id === 'workspace' ? 'primary-workspace' : id);
     const pickerOpen = id === 'workspace' ? workspacePicker : operationsPicker;
     const setPicker = id === 'workspace' ? setWorkspacePicker : setOperationsPicker;
-    const add = (inline = false, initiallyOpen = false) => <AddMenuItem existingObjectTargets={existingObjectTargets} initiallyOpen={initiallyOpen} inline={inline} onOpenChange={initiallyOpen ? setPicker : undefined} sectionLabel={label} shortcuts={items} canSeeAudit={props.canSeeAudit} onAdd={item => change(id, previous => [...previous, { ...item, id: `s${crypto.randomUUID()}` }])} />;
+    const add = (inline = false, initiallyOpen = false) => <AddMenuItem existingObjectTargets={existingObjectTargets} initiallyOpen={initiallyOpen} inline={inline} onOpenChange={initiallyOpen ? setPicker : undefined} sectionLabel={label} shortcuts={items} canSeeAudit={props.canSeeAudit} onAdd={item => change(id, previous => [...previous, { ...item, id: newNavItemId() }])} />;
     return <div className={`sidebar-section sidebar-group sidebar-editable-section${closed ? ' is-collapsed' : ''}`}>
       <div className="sidebar-group-head">
         <button type="button" className="sidebar-group-label" aria-expanded={!closed} onClick={() => props.onToggle(id === 'workspace' ? 'primary-workspace' : id)}>{label}<IconChevronDown size={12} className="sidebar-group-caret" aria-hidden="true" /></button>
@@ -154,7 +156,7 @@ function NavigationEditor(props: Props) {
               })} />}
           </div>;
         }) : children}
-        <ShortcutList onMoveToFolder={combined.length <= MAX_SHORTCUTS ? moveToFolder : undefined} onInsert={combined.length < MAX_SHORTCUTS ? insert : undefined} existingObjectTargets={existingObjectTargets} onAppearance={(key,icon,color)=>change(id,previous=>previous.map(item=>item.id===key?{...item,icon,color}:item))} onAdd={item => change(id, previous => [...previous, { ...item, id: `s${crypto.randomUUID()}` }])} items={items} canSeeAudit={props.canSeeAudit} isOrgAdmin={props.isOrgAdmin} editable={!!draft && !saving}
+        <ShortcutList onMoveToFolder={combined.length <= MAX_SHORTCUTS ? moveToFolder : undefined} onInsert={combined.length < MAX_SHORTCUTS ? insert : undefined} existingObjectTargets={existingObjectTargets} onAppearance={(key,icon,color)=>change(id,previous=>previous.map(item=>item.id===key?{...item,icon,color}:item))} onAdd={item => change(id, previous => [...previous, { ...item, id: newNavItemId() }])} items={items} canSeeAudit={props.canSeeAudit} isOrgAdmin={props.isOrgAdmin} editable={!!draft && !saving}
           onRename={(key, name) => change(id, previous => previous.map(item => item.id === key ? { ...item, label: name } : item))}
           onRemove={key => change(id, previous => previous.filter(item => item.id !== key && item.parentId !== key))}
           onMove={(key, direction) => change(id, previous => {
