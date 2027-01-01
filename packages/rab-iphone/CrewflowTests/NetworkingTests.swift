@@ -80,6 +80,27 @@ final class APIErrorMappingTests: XCTestCase {
                        .rateLimited(retryAfterSeconds: 90, message: "Too many requests. Please try again in 2 minutes."))
     }
 
+    /// Owner 1 Jan 16:00 (Element/Matrix re-check): the edge cases of a 503's
+    /// header. Surrounding whitespace is trimmed. A number too big for `Int`,
+    /// a malformed date, a unit suffix or an exponent is unreadable: ignored,
+    /// so the poll keeps its ordinary backoff. A date days ahead is carried
+    /// as is here; `PollScheduler` caps it at 5 minutes.
+    func testA503RetryAfterEdgeCases() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertEqual(APIError.from(status: 503, payload: payload("x"), retryAfter: " 7 ", now: now),
+                       .server(status: 503, retryAfterSeconds: 7))
+        for header in ["99999999999999999999", "Mon, 32 Foo 2027 25:61:61 GMT", "-", "5s", "1e3"] {
+            XCTAssertEqual(APIError.from(status: 503, payload: payload("x"), retryAfter: header, now: now),
+                           .server(status: 503), "unreadable: \(header)")
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "GMT")
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        XCTAssertEqual(APIError.from(status: 503, payload: payload("x"), retryAfter: formatter.string(from: now.addingTimeInterval(2 * 24 * 3600)), now: now),
+                       .server(status: 503, retryAfterSeconds: 2 * 24 * 3600))
+    }
+
     func testServerErrorsNeverShowServerText() {
         let error = APIError.from(status: 500, payload: payload("relation \"core.user\" does not exist"))
         XCTAssertEqual(error, .server(status: 500))
@@ -339,6 +360,47 @@ final class APIClientTests: XCTestCase {
             XCTAssertEqual((error as? APIError)?.userMessage, APIMessages.offline)
         }
         XCTAssertEqual(server.requests(to: "/offers/mine").count, 2, "repeat-safe GET: one automatic retry")
+    }
+
+    /// #598 G1 (the same gap as web #597): a 503 that says when to come back
+    /// is sent exactly once, never re-sent 0.5 s later inside the server's
+    /// wait; the poll's floor owns the next try. A 503 without the header,
+    /// and a 502 even with one, keep today's single automatic retry.
+    func testA503WithRetryAfterIsNeverReSentAutomatically() async throws {
+        let (client, tokens) = makeClient()
+        try tokens.store(accessToken: "A", refreshToken: "R")
+        for options in [RequestOptions.backgroundPoll, RequestOptions.default(for: .get)] {
+            server.reset()
+            server.setHandler { _ in .json(503, #"{"code":"RATE_LIMIT_UNAVAILABLE","message":"x"}"#, headers: ["Retry-After": "5"]) }
+            do {
+                _ = try await client.get("/offers/mine", options: options, as: Probe.self)
+                XCTFail("expected 503")
+            } catch {
+                XCTAssertEqual(error as? APIError, .server(status: 503, retryAfterSeconds: 5))
+            }
+            XCTAssertEqual(server.requests(to: "/offers/mine").count, 1, "sent once: the server asked for 5 s")
+        }
+
+        server.reset()
+        server.setHandler { _ in .json(503, #"{"code":"AUTH_UNAVAILABLE","message":"x"}"#) }
+        do {
+            _ = try await client.get("/offers/mine", options: .backgroundPoll, as: Probe.self)
+            XCTFail("expected 503")
+        } catch {
+            XCTAssertEqual(error as? APIError, .server(status: 503))
+        }
+        XCTAssertEqual(server.requests(to: "/offers/mine").count, 2, "no header: the single automatic retry stays")
+
+        server.reset()
+        server.setHandler { _ in .json(502, #"{"message":"x"}"#, headers: ["Retry-After": "5"]) }
+        do {
+            _ = try await client.get("/offers/mine", options: .backgroundPoll, as: Probe.self)
+            XCTFail("expected 502")
+        } catch {
+            XCTAssertEqual(error as? APIError, .server(status: 502))
+        }
+        XCTAssertEqual(server.requests(to: "/offers/mine").count, 2, "a 502's header is not read: the retry stays")
+        XCTAssertEqual(tokens.accessToken(), "A", "no 503 ever signs anyone out")
     }
 
     func testBackgroundPollHeader() async throws {
