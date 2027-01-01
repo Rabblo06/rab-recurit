@@ -107,7 +107,7 @@ function routeHandlerBlocks(body: string): string[] {
       block.push(line);
       continue;
     }
-    if (block.length > 0 && block.some((l) => /^\s*@(Get|Post|Put|Patch|Delete|All|Head|Options)\(/.test(l))) blocks.push(`${block.join('\n')}\n${line}`);
+    if (block.length > 0 && block.some((l) => /^\s*@(Get|Post|Put|Patch|Delete|All|Head|Options|Sse)\(/.test(l))) blocks.push(`${block.join('\n')}\n${line}`);
     block = [];
   }
   return blocks;

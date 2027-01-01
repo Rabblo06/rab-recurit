@@ -16764,7 +16764,7 @@ no reuse detection.
     having K addresses. This is the loosening the owner decides (Q1).
   - *A revoked session's, or a suspended / deactivated / deleted user's, still-unexpired token:* the tracker checks the
     signature only (no database read on every request), so such a token keeps choosing its own counter for at most the
-    access-token lifetime (15 min, `ACCESS_TOKEN_TTL_MS`, session-policy.ts). JwtAuthGuard still refuses it (401/403)
+    access-token lifetime (30 min, `ACCESS_TOKEN_TTL_MS`, session-policy.ts:64). JwtAuthGuard still refuses it (401/403)
     exactly as before, so it gains no access, only a separate counter for refused requests; the address counter is never
     cleared or reused by it. Accepted as time-bounded (#572 review L-1).
   - *An attacker attaches their OWN valid tokens to sign-in or other credential requests (#572 review M-1):* credential
