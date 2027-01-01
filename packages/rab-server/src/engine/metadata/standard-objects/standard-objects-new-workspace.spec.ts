@@ -66,6 +66,17 @@ describe('#166 F1: the createFor standard-object sync runs its privileged sectio
     expect(c.s.log).toContain(`RELEASE SAVEPOINT ${STANDARD_SYNC_SAVEPOINT}`);
   });
 
+  it('D-5: the sync is handed the workspace ids and a UUID v7 factory for the rows it inserts', async () => {
+    const c = fakeConnection();
+    mockSync.mockResolvedValue(REPORT);
+    await syncStandardObjectsForNewWorkspace(c.query, WS);
+    const options = mockSync.mock.calls[0]![2] as { workspaceId: string; organisationId: string; newId: () => string };
+    expect(options).toMatchObject({ workspaceId: WS.id, organisationId: WS.organisationId });
+    const made = [options.newId(), options.newId()];
+    for (const id of made) expect(id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    expect(made[0]).not.toBe(made[1]);
+  });
+
   it('a JS error in the sync: rolled back to the savepoint (role and binding back) and the error propagates', async () => {
     const c = fakeConnection();
     const boom = new Error('boom');

@@ -3,7 +3,6 @@ import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { api } from '../../../shared/api';
 import GeneralTab from './GeneralTab';
 import { ME, renderWithQuery, routeGet, user } from './adminPanelTestKit';
-import { RESET_TOOLTIP } from './UserResultCard';
 
 jest.mock('../../../shared/api', () => ({ api: { get: jest.fn(), post: jest.fn(), patch: jest.fn(), delete: jest.fn() } }));
 jest.mock('./OrganisationDetailHost', () => ({ openOrganisationDetailDrawer: jest.fn() }));
@@ -17,6 +16,7 @@ const me = user({ id: ME.id, firstName: 'Issac', lastName: 'Admin', email: 'issa
 
 function routes(searchSpy?: jest.Mock) {
   routeGet(get, {
+    '/auth/mfa': { enabled: true },
     '/admin/general': { version: 'v0.3.0', latestVersion: null, commit: null },
     '/admin/overview': { organisations: { total: 7, active: 6, suspended: 1 }, users: { total: 1284, signedInLast7Days: 412 }, sessions: { active: 538, platformAdminSessionsToday: 31 }, platformAdmins: { active: 2 }, workspaces: { ready: 11, creating: 1, failed: 1, other: 0 } },
     '/admin/migrations': { applied: 211, latest: 'AdminPanelReadFunctions1786720100000', pending: 0 },
@@ -57,46 +57,30 @@ it('User security table: On/Off badge, enabled date, "8 of 10" recovery codes, o
   expect(within(row).getByText('8 of 10')).toBeTruthy();
   expect(within(row).getByText('Example Agency Ltd')).toBeTruthy();
   expect(within(row).getByText('CEO')).toBeTruthy();
-  expect(within(table).getByText('A reset signs the user out on all devices.')).toBeTruthy();
-  expect(screen.getByText(/Use a reset only when a user can’t access their authenticator or recovery codes./)).toBeTruthy();
+  expect(screen.getByText('A user who lost their phone signs in with a recovery code.')).toBeTruthy();
   for (const copy of ['Available to every role', 'Verified on every platform', 'Secure account recovery']) expect(screen.getByText(copy)).toBeTruthy();
 });
 
-it('Reset 2FA is disabled with the right tooltip for no-2FA, yourself and another platform admin', async () => {
+it('owner 27 Dec 2026 (like Twenty): no "Reset 2FA" anywhere: not on a row, not on the user card, no Actions column, and nothing is posted', async () => {
   renderWithQuery(<GeneralTab meId={ME.id} />);
-  await screen.findByRole('button', { name: 'Reset 2FA for Alex Morgan' });
-  expect((screen.getByRole('button', { name: 'Reset 2FA for Alex Morgan' }) as HTMLButtonElement).disabled).toBe(false);
-  const sam = screen.getByRole('button', { name: 'Reset 2FA for Sam Patel' }) as HTMLButtonElement;
-  expect(sam.disabled).toBe(true);
-  expect(sam.title).toBe(RESET_TOOLTIP.off);
-  const jordan = screen.getByRole('button', { name: 'Reset 2FA for Jordan Lee' }) as HTMLButtonElement;
-  expect(jordan.disabled).toBe(true);
-  expect(jordan.title).toBe(RESET_TOOLTIP.admin);
-  const self = screen.getByRole('button', { name: 'Reset 2FA for Issac Admin' }) as HTMLButtonElement;
-  expect(self.disabled).toBe(true);
-  expect(self.title).toBe(RESET_TOOLTIP.self);
+  const table = await screen.findByRole('region', { name: 'User security' });
+  await waitFor(() => expect(within(table).getByText('Alex Morgan')).toBeTruthy());
+  expect(within(table).queryByRole('columnheader', { name: 'Actions' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Show Alex Morgan' }));
+  const card = await screen.findByLabelText('User Alex Morgan');
+  expect(within(card).getByRole('button', { name: 'Sign out everywhere' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: /reset 2fa|reset two-factor/i })).toBeNull();
+  expect(screen.queryByText(/reset 2fa/i)).toBeNull();
+  expect(post).not.toHaveBeenCalled();
 });
 
 it('role filter (in place of the design’s tabs) re-queries the server with that role', async () => {
   const spy = jest.fn();
   routes(spy);
   renderWithQuery(<GeneralTab meId={ME.id} />);
-  await screen.findByRole('button', { name: 'Reset 2FA for Alex Morgan' });
+  await screen.findByRole('button', { name: 'Show Alex Morgan' });
   fireEvent.change(screen.getByLabelText('Filter by role'), { target: { value: 'venue_manager' } });
   await waitFor(() => expect(spy).toHaveBeenCalledWith(expect.objectContaining({ role: 'venue_manager', limit: 25 })));
-});
-
-it('reset completed: the success notice appears only after the 200, with the server’s real revokedSessions count', async () => {
-  post.mockResolvedValueOnce({ data: { reset: true, revokedSessions: 3 } });
-  renderWithQuery(<GeneralTab meId={ME.id} />);
-  fireEvent.click(await screen.findByRole('button', { name: 'Reset 2FA for Alex Morgan' }));
-  expect(screen.queryByText(/sessions were ended/)).toBeNull();
-  const dialog = screen.getByRole('dialog');
-  expect(within(dialog).getByText('Reset 2FA for Alex Morgan?')).toBeTruthy();
-  fireEvent.change(within(dialog).getByLabelText('Reason for reset'), { target: { value: 'Lost phone, identity checked by call' } });
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Reset two-factor authentication' }));
-  await waitFor(() => expect(screen.getByText(/Two-factor authentication was reset for Alex Morgan. 3 sessions were ended./)).toBeTruthy());
-  expect(post).toHaveBeenCalledWith(`/admin/users/${enrolled.id}/mfa/reset`, { reason: 'Lost phone, identity checked by call' });
 });
 
 it('searching shows the user card with server-backed sessions, last sign-in provider and failed sign-ins; Inspect stays off', async () => {
@@ -124,31 +108,6 @@ it('platform admins: "(you)" without Remove; bootstrap shown when there is no gr
 });
 
 describe('feedback follow-up (FEEDBACK_REPORT §6, Admin panel item 5)', () => {
-  it('after a confirmed reset the rows and the card show 2FA off at once (Reset 2FA disabled, even before any refetch); the notice is not a second announcement and is cleared by a new search', async () => {
-    post.mockResolvedValueOnce({ data: { reset: true, revokedSessions: 3 } });
-    renderWithQuery(<GeneralTab meId={ME.id} />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Show Alex Morgan' }));
-    const card = await screen.findByLabelText('User Alex Morgan');
-    expect((within(card).getByRole('button', { name: 'Reset 2FA' }) as HTMLButtonElement).disabled).toBe(false);
-    fireEvent.click(screen.getByRole('button', { name: 'Reset 2FA for Alex Morgan' }));
-    const dialog = screen.getByRole('dialog');
-    fireEvent.change(within(dialog).getByLabelText('Reason for reset'), { target: { value: 'Lost phone, identity checked by call' } });
-    const fast = get.getMockImplementation()!;
-    get.mockImplementation(() => new Promise(() => undefined)); // every refetch hangs from here
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Reset two-factor authentication' }));
-    const notice = await screen.findByText(/Two-factor authentication was reset for Alex Morgan. 3 sessions were ended./);
-    expect(notice.closest('[role="status"], [role="alert"]')).toBeNull(); // the success toast is the announcement
-    const rowButton = screen.getByRole('button', { name: 'Reset 2FA for Alex Morgan' }) as HTMLButtonElement;
-    expect(rowButton.disabled).toBe(true);
-    expect(rowButton.title).toBe(RESET_TOOLTIP.off);
-    const cardButton = within(screen.getByLabelText('User Alex Morgan')).getByRole('button', { name: 'Reset 2FA' }) as HTMLButtonElement;
-    expect(cardButton.disabled).toBe(true); // the card reads the fresh row, not a frozen snapshot
-    get.mockImplementation(fast);
-    fireEvent.change(screen.getByLabelText('Search'), { target: { value: 'sam@example.test' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Search' }));
-    await waitFor(() => expect(screen.queryByText(/was reset for Alex Morgan/)).toBeNull());
-  });
-
   it('after "Make platform admin" the card no longer offers it (the cached rows are updated from the server answer)', async () => {
     post.mockResolvedValueOnce({ data: { granted: true, revokedSessions: 1 } });
     renderWithQuery(<GeneralTab meId={ME.id} />);
@@ -157,6 +116,8 @@ describe('feedback follow-up (FEEDBACK_REPORT §6, Admin panel item 5)', () => {
     fireEvent.click(within(card).getByRole('button', { name: 'Make platform admin' }));
     const dialog = screen.getByRole('dialog');
     fireEvent.change(within(dialog).getByLabelText('Reason (saved to the audit log)'), { target: { value: 'New on-call engineer' } });
+    fireEvent.change(await within(dialog).findByLabelText('Your authenticator code'), { target: { value: '123456' } });
+    await waitFor(() => expect(within(dialog).getByRole('button', { name: 'Add platform admin' }).hasAttribute('disabled')).toBe(false));
     get.mockImplementation(() => new Promise(() => undefined));
     fireEvent.click(within(dialog).getByRole('button', { name: 'Add platform admin' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());

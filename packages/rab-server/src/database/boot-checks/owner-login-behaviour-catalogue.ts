@@ -215,9 +215,9 @@ export const OWNER_LOGIN_BEHAVIOUR_CATALOGUE: readonly CatalogueEntry[] = Object
     before:
       'crewflow_app held no DELETE (and on login_handoff, organisation_invitation, released_host_label, user_auth_identity, user_session no or only column-level INSERT / UPDATE) on these rab_secure_owner tables: a direct write was refused with 42501; definers were the write path.',
     after:
-      'The owner login inherits rab_secure_owner, so a direct INSERT / UPDATE / DELETE on login_handoff, organisation_invitation, released_host_label, user_auth_identity, user_session, member_invitation and email_change_request succeeds within the bound tenant (RLS still limits it to that tenant; no context = 0 rows). Owner decision 2026-11-04: "Accepted, like Twenty." No database guard.',
+      'The owner login inherits rab_secure_owner, so a direct INSERT / UPDATE / DELETE on login_handoff, organisation_invitation, released_host_label, user_auth_identity, user_session, member_invitation and email_change_request succeeds within the bound tenant (RLS still limits it to that tenant; no context = 0 rows). Owner decision 2026-11-04: "Accepted, like Twenty." No database guard, except user_session: since R-8 (SecureTableRuntimeWriteGuard1786724940000, SQL-REVIEW-DB-PRS §137, owner H141 2026-12-28) a DELETE or TRUNCATE on core.user_session by the owner login is refused with 42501 by the rab_secure_owner statement guard; its INSERT and UPDATE stay accepted as above.',
     controls:
-      'App-level only, like Twenty: every write to the 7 tables must stay in the reviewed owning code (tools/check-protected-table-writes.cjs, CI job protected-table-writes); M-T1 FORCE keeps it to one tenant on normal paths.',
+      'App-level only, like Twenty: every write to the 7 tables must stay in the reviewed owning code (tools/check-protected-table-writes.cjs, CI job protected-table-writes); M-T1 FORCE keeps it to one tenant on normal paths. user_session DELETE / TRUNCATE also refused at the database by the R-8 guard (proving tests: secure-table-runtime-write-guard.integration.spec.ts; catalogue test BC-18 probes a DELETE on core.user_session, WHERE false, and expects 42501).',
   },
   // ── Found by Agent 5's differential runs (PR #74, twa/tests @ 7140692d); entries supplied by Agent 5, reviewed here. ──
   {
@@ -264,9 +264,9 @@ export const OWNER_LOGIN_BEHAVIOUR_CATALOGUE: readonly CatalogueEntry[] = Object
     before:
       'Grants refused the runtime: ai_agent_trigger enable / run_as, standard / system agent edits, ai_skill name / is_system / organisation_id, TRUNCATE on AI tables, organisation_ai_setting.synthetic_data INSERT, EXECUTE on core.ai_dev_mark_organisation_synthetic.',
     after:
-      'The runtime login holds TRUNCATE on ai_skill / ai_usage / ai_conversation / ai_action_proposal / organisation_ai_model_preference (ignores RLS), may INSERT synthetic_data, and can EXECUTE core.ai_dev_mark_organisation_synthetic (its body still refuses on a non-disposable database check, 55000).',
+      'The runtime login holds the TRUNCATE privilege on the AI tables through the owner (TRUNCATE ignores RLS), but since BUG-023 (GrantParityTruncateAndStatementDelete1786724420000, owner 2026-12-26) a statement-level grant-parity guard refuses TRUNCATE on all 15 AI tables (42501). It may INSERT synthetic_data, and can EXECUTE core.ai_dev_mark_organisation_synthetic (its body still refuses on a non-disposable database check, 55000).',
     controls:
-      'UPDATE / DELETE parity guards on the AI tables (42501 for real changes; the guard fires first since 4caaef2a); ai_action_proposal_guard keeps content immutable for every role (23514); the EX-3 CHECK refuses enabling a trigger without approval (23514). Not covered: TRUNCATE, INSERT-time columns. Accepted by the owner 2026-11-05, like Twenty.',
+      'UPDATE / DELETE parity guards on the AI tables (42501 for real changes; the guard fires first since 4caaef2a); ai_action_proposal_guard keeps content immutable for every role (23514); the EX-3 CHECK refuses enabling a trigger without approval (23514); TRUNCATE parity guards on the 15 AI tables (42501, BUG-023 Part C: the owner reversed the TRUNCATE part of this acceptance on 2026-12-26). Not covered: INSERT-time columns. Accepted by the owner 2026-11-05, like Twenty.',
   },
   {
     id: 'MFA-SESS-1',

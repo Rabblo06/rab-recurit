@@ -124,8 +124,10 @@ test('DENIAL 3.4: the bundled superuser URL and its password never appear in the
   refused(ext.externalTextProblems(`${EXT}x-pw: \${PG_DATABASE_PASSWORD:-}\n`), /interpolates PG_DATABASE_PASSWORD/);
 });
 
-test('DENIAL R6: the unread-count cache must stay off by default in the external file', () => {
-  refused(ext.externalTextProblems(swap(EXT, ext.R6_LINE, '  NOTIFICATION_UNREAD_CACHE_ENABLED: ${NOTIFICATION_UNREAD_CACHE_ENABLED:-true}')), /NOTIFICATION_UNREAD_CACHE_ENABLED off by default \(R6/);
+test('DENIAL unread-count cache (owner 1 Jan 2027, replacing R6): on by default in the external file, never off or pinned', () => {
+  refused(ext.externalTextProblems(swap(EXT, ext.R6_LINE, '  NOTIFICATION_UNREAD_CACHE_ENABLED: ${NOTIFICATION_UNREAD_CACHE_ENABLED:-false}')), /NOTIFICATION_UNREAD_CACHE_ENABLED on by default/);
+  // A literal value would take away the environment's emergency off.
+  refused(ext.externalTextProblems(swap(EXT, ext.R6_LINE, "  NOTIFICATION_UNREAD_CACHE_ENABLED: 'true'")), /NOTIFICATION_UNREAD_CACHE_ENABLED on by default/);
   refused(ext.externalTextProblems(swap(EXT, `${ext.R6_LINE}\n`, '')), /R6/);
 });
 
@@ -190,8 +192,8 @@ test('DENIAL (rendered model): a db, another network, a bundled-db volume or mou
   }
   for (const svc of ['rab-api', 'rab-worker']) {
     m = clone();
-    m.services[svc].environment.NOTIFICATION_UNREAD_CACHE_ENABLED = 'true';
-    refused(ext.externalModelProblems(m), new RegExp(`${svc} renders NOTIFICATION_UNREAD_CACHE_ENABLED other than false`));
+    m.services[svc].environment.NOTIFICATION_UNREAD_CACHE_ENABLED = 'false';
+    refused(ext.externalModelProblems(m), new RegExp(`${svc} renders NOTIFICATION_UNREAD_CACHE_ENABLED other than true`));
   }
   m = clone();
   delete m.services['rab-redis'];

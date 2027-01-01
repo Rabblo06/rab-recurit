@@ -162,11 +162,222 @@ test('flags core.<table>, any other qualifier, a QueryBuilder string table and a
   assert.deepEqual(rules("q('SELECT 1 FROM core.shift');", posture), ['core-qualified']); // only the search_path pin is waived
 });
 
-test('the binders may switch search_path; DDL that pins a function\'s own search_path is not a switch', () => {
+test('§84 C5: REVIEWED_CORE_QUALIFIED admits exactly its (file, core.<table>, count) entries, for core-qualified only', () => {
+  const drop = 'packages/rab-server/src/database/typeorm/core/drop-core-workspace-copies-sql.ts';
+  const disp = 'packages/rab-server/src/database/typeorm/core/worker-dispatch-pointer-sql.ts';
+  // Exactly the four owner-approved entries (2026-12-17), each with a written reason; a fifth is a reviewed change.
+  assert.deepEqual(
+    check.REVIEWED_CORE_QUALIFIED.map((e) => `${e.file}|${e.ref}|${e.count}`).sort(),
+    [`${drop}|core.attendance_break|1`, `${drop}|core.attendance_sync_receipt|1`, `${drop}|core.user_note|1`, `${disp}|core.payroll_record|1`].sort(),
+  );
+  for (const e of check.REVIEWED_CORE_QUALIFIED) assert.ok(typeof e.reason === 'string' && e.reason.length >= 40, `${e.ref}: a written reason`);
+  assert.ok(Object.isFrozen(check.REVIEWED_CORE_QUALIFIED) && check.REVIEWED_CORE_QUALIFIED.every((e) => Object.isFrozen(e)));
+  assert.deepEqual(rules("q('SELECT count(*) FROM core.user_note UNION ALL SELECT count(*) FROM core.attendance_break UNION ALL SELECT count(*) FROM core.attendance_sync_receipt');", drop), []);
+  // One more occurrence, another table, the quoted form or another file is still a new site.
+  assert.deepEqual(rules("q('SELECT 1 FROM core.user_note'); q('SELECT 1 FROM core.user_note');", drop), ['core-qualified']);
+  assert.deepEqual(rules("q('SELECT 1 FROM core.shift');", drop), ['core-qualified']);
+  assert.deepEqual(rules('q(`SELECT 1 FROM "core".user_note`);', drop), ['core-qualified']);
+  assert.deepEqual(rules("q(`SELECT to_regclass('core.payroll_record') IS NOT NULL AS present`);", disp), []);
+  assert.deepEqual(rules("q('SELECT 1 FROM core.payroll_record'); q('SELECT 1 FROM core.payroll_record');", disp), ['core-qualified']);
+  assert.deepEqual(rules("q('SELECT 1 FROM core.user_note');", disp), ['core-qualified']);
+  assert.deepEqual(rules("q('SELECT 1 FROM core.user_note');"), ['core-qualified']);
+  // Every other rule still applies in the reviewed files.
+  assert.deepEqual(rules('q(`SELECT 1 FROM ${schema}.shift`);', drop), ['other-qualified']);
+  assert.deepEqual(rules("q('SELECT 1 FROM shift');", drop), ['unqualified']);
+  assert.deepEqual(rules("q('SELECT 1 FROM core.payroll_record');", drop), ['core-qualified']); // the dispatch entry is not the drop file's
+  assert.deepEqual(rules("q('SELECT 1 FROM core.venue');", disp), ['core-qualified']);
+  assert.deepEqual(rules("q('SELECT 1 FROM core.user_note');", 'packages/rab-server/src/database/typeorm/core/other-sql.ts'), ['core-qualified']);
+});
+
+test('recruit §8 S8-1: flags an extension type or function written without a schema, in every file, binders included', () => {
+  assert.deepEqual(rules('m.query(`SELECT u.id FROM core.auth_find_users_by_email($1::citext) u`, [e]);'), ['unqualified-extension']);
+  assert.deepEqual(rules('m.query(`SELECT 1 FROM core.f($1 :: "citext")`, [e]);'), ['unqualified-extension']);
+  assert.deepEqual(rules("m.query('SELECT CAST($1 AS citext) AS e');"), ['unqualified-extension']);
+  assert.deepEqual(rules("m.query('SELECT $1::citext[] AS e');"), ['unqualified-extension']);
+  assert.deepEqual(rules("m.query('SELECT unaccent($1) AS n');"), ['unqualified-extension']);
+  assert.deepEqual(rules("m.query('SELECT similarity(a, b) FROM core.organisation');"), ['unqualified-extension']);
+  assert.deepEqual(rules("m.query('SELECT encode(digest($1, \\'sha256\\'), \\'hex\\')');"), ['unqualified-extension']);
   const binder = 'packages/rab-server/src/engine/core-modules/tenant/tenant-context.service.ts';
+  assert.deepEqual(rules('m.query(`SELECT $1::citext`, [e]);', binder), ['unqualified-extension']);
+  // Qualified forms, look-alike names, comments and non-SQL strings pass.
+  assert.deepEqual(rules('m.query(`SELECT u.id FROM core.auth_find_users_by_email($1::public.citext) u`, [e]);'), []);
+  assert.deepEqual(rules("m.query('SELECT CAST($1 AS public.citext), public.unaccent($2), public.similarity(a, b)');"), []);
+  assert.deepEqual(rules("m.query('SELECT core.immutable_unaccent(lower($1)) AS n, x.citext_col FROM core.organisation x');"), []);
+  assert.deepEqual(rules("m.query(`SELECT 1 -- $1::citext, unaccent(x)\n`);"), []);
+  assert.deepEqual(rules("const msg = 'run unaccent(x) on the ::citext value';"), []); // not SQL (no upper-case keyword)
+  assert.deepEqual(rules("const h = createHash('sha256').update(hmac(salted, 'Client Key')).digest();"), []); // TypeScript, not SQL text
+});
+
+test('recruit §8 S8-1, review L-1 of #546: citext values compared with a bare operator (the only silent case)', () => {
+  const flagged = [
+    "m.query('SELECT u.id FROM core.\"user\" u WHERE u.email = $1::public.citext');",
+    "m.query('SELECT u.id FROM core.\"user\" u WHERE u.email LIKE $1::public.citext');",
+    "m.query('SELECT u.id FROM core.\"user\" u WHERE u.email NOT ILIKE $1::public.citext');",
+    "m.query('SELECT u.id FROM core.\"user\" u WHERE u.email <> $1::public.citext');",
+    "m.query('SELECT u.id FROM core.\"user\" u WHERE $1::public.citext = u.email');",
+    "m.query('SELECT u.id FROM core.\"user\" u WHERE u.email = CAST($1 AS public.citext)');",
+    "m.query(`SELECT o.id FROM core.organisation o WHERE o.slug = 'acme'::public.citext`);",
+    "m.query(`SELECT o.id FROM core.organisation o WHERE o.slug = ${slug}::public.citext`);",
+  ];
+  for (const src of flagged) assert.deepEqual([src, rules(src)], [src, ['unqualified-extension']]);
+  // The qualified operator, a cast used as a function argument, and comparisons that are not next to a citext cast pass.
+  assert.deepEqual(rules("m.query('SELECT u.id FROM core.\"user\" u WHERE u.email OPERATOR(public.=) $1::public.citext')"), []);
+  assert.deepEqual(rules("m.query('SELECT u.id FROM core.\"user\" u WHERE u.email OPERATOR(public.~~) $1::public.citext')"), []);
+  assert.deepEqual(rules('m.query(`SELECT u.id, u.status FROM core.auth_find_users_by_email($1::public.citext) u`, [e]);'), []);
+  assert.deepEqual(rules("m.query('SELECT u.id FROM core.\"user\" u WHERE u.id = $1::uuid AND u.n >= 2')"), []);
+});
+
+test('recruit §8 S8-1, review L-1 of #546: the whole pgcrypto family, lower-case SQL, `--` in a literal, QueryBuilder fragments', () => {
+  for (const fn of ['encrypt', 'decrypt', 'encrypt_iv', 'decrypt_iv', 'pgp_sym_encrypt_bytea', 'pgp_sym_decrypt_bytea', 'pgp_pub_encrypt_bytea', 'pgp_pub_decrypt_bytea', 'pgp_key_id', 'pgp_armor_headers']) {
+    const src = `m.query('SELECT ${fn}($1, $2) AS x');`;
+    assert.deepEqual([fn, rules(src)], [fn, ['unqualified-extension']]);
+    assert.deepEqual([fn, rules(`m.query('SELECT public.${fn}($1, $2) AS x');`)], [fn, []]);
+  }
+  // gen_random_uuid is core since PostgreSQL 13 (pg_catalog); pgp_sym_encrypt is not double-counted as encrypt.
+  assert.deepEqual(rules("m.query('SELECT gen_random_uuid() AS id');"), []);
+  assert.deepEqual(check.scanSource(FILE, "m.query('SELECT pgp_sym_encrypt($1, $2) AS x');", TABLES, ENTITIES).map((x) => x.detail), [
+    'pgp_sym_encrypt( without a schema: write public.pgp_sym_encrypt(',
+  ]);
+  // Lower-case SQL.
+  assert.deepEqual(rules("m.query('select $1::citext as e');"), ['unqualified-extension']);
+  assert.deepEqual(rules("m.query('select u.id from core.organisation u where unaccent(u.name) = $1');"), ['unqualified-extension']);
+  // `--` inside a string literal or a quoted identifier is not a comment; a real comment still is.
+  assert.deepEqual(rules("m.query(\"SELECT '--', $1::citext\");"), ['unqualified-extension']);
+  assert.deepEqual(rules("m.query(`SELECT 'it''s -- not a comment', unaccent($1)`);"), ['unqualified-extension']);
+  assert.deepEqual(rules("m.query('SELECT \"a--b\".x, $1::citext FROM core.organisation \"a--b\"');"), ['unqualified-extension']);
+  assert.deepEqual(rules("m.query(`SELECT 1 -- $1::citext, unaccent(x)\n`);"), []);
+  // QueryBuilder fragments with no SQL keyword of their own.
+  assert.deepEqual(rules("qb.where('u.email = :e::citext', { e });"), ['unqualified-extension']);
+  assert.deepEqual(rules("qb.andWhere('x = CAST(:e AS citext)', { e });"), ['unqualified-extension']);
+  assert.deepEqual(rules("qb.orWhere('unaccent(u.name) = :n', { n });"), ['unqualified-extension']);
+  assert.deepEqual(rules("qb.where('u.email = :e::public.citext', { e });"), ['unqualified-extension']); // bare = next to a citext cast
+  assert.deepEqual(rules("qb.where('u.email OPERATOR(public.=) :e::public.citext', { e });"), []);
+  assert.deepEqual(rules("qb.addSelect('public.unaccent(u.name)', 'n');"), []);
+  // Prose and non-fragment strings stay out.
+  assert.deepEqual(rules("const msg = 'run unaccent(x) on the ::citext value';"), []);
+  assert.deepEqual(rules("logger.warn('decrypt(x) failed');"), []);
+});
+
+test('review M-1 of #546: workspace-table-qualified is a required part of the "ci-security gate" check', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const { spawnSync } = require('node:child_process');
+  const yaml = fs.readFileSync(path.join(__dirname, '..', '.github', 'workflows', 'ci-security.yaml'), 'utf8');
+  const job = (name) => {
+    const m = new RegExp(`^ {2}${name}:\\n([\\s\\S]*?)(?=^ {2}\\S|(?![\\s\\S]))`, 'm').exec(yaml);
+    assert.ok(m, `job ${name}`);
+    return m[1];
+  };
+  const gate = job('ci-security-gate');
+  assert.match(gate, /^ {4}name: ci-security gate$/m);
+  assert.match(gate, /^ {4}if: always\(\)$/m);
+  const needs = /^ {4}needs: \[([^\]]*)\]$/m.exec(gate);
+  assert.ok(needs, 'a one-line needs list');
+  assert.ok(needs[1].split(',').map((x) => x.trim()).includes('workspace-table-qualified'));
+  // The job can only be skipped by a failed dependency or a job-level condition: it has neither.
+  const own = job('workspace-table-qualified');
+  assert.doesNotMatch(own, /^ {4}(?:if|needs):/m);
+  assert.match(own, /run: node --test tools\/check-workspace-table-qualified\.test\.cjs/);
+  assert.match(own, /run: node tools\/check-workspace-table-qualified\.cjs\n/);
+  // The gate's own script: every result other than success (failure, cancelled, skipped) fails it.
+  const script = /python3 - <<'EOF'\n([\s\S]*?)\n\s*EOF\n/.exec(gate);
+  assert.ok(script, 'the gate script');
+  const body = script[1].replace(/^ {10}/gm, '');
+  const python = ['python3', 'python'].find((bin) => spawnSync(bin, ['-c', 'import sys; sys.exit(0 if sys.version_info[0] == 3 else 1)']).status === 0);
+  assert.ok(python, 'python 3 is on PATH (ubuntu-latest has python3)');
+  // The gate reads SKIPPABLE (CI speed Step 2, #594) and refuses to run without it; take it from the workflow itself.
+  const skippable = /^ {10}SKIPPABLE: (.+)$/m.exec(gate);
+  assert.ok(skippable, 'the gate step sets SKIPPABLE');
+  const results = (wtq) => JSON.stringify(Object.fromEntries(needs[1].split(',').map((x) => x.trim()).map((k) => [k, { result: k === 'workspace-table-qualified' ? wtq : 'success' }])));
+  const runGate = (wtq) => spawnSync(python, ['-c', body], { env: { ...process.env, RESULTS: results(wtq), SKIPPABLE: skippable[1], EVENT: 'push' }, encoding: 'utf8' });
+  assert.equal(runGate('success').status, 0, runGate('success').stdout + runGate('success').stderr);
+  for (const bad of ['failure', 'skipped', 'cancelled']) {
+    const r = runGate(bad);
+    assert.equal(r.status, 1, `${bad}: ${r.stdout}${r.stderr}`);
+    assert.match(r.stdout, /required jobs did not succeed: \{'workspace-table-qualified': '/);
+  }
+});
+
+test('the listed pins may switch search_path; DDL that pins a function\'s own search_path is not a switch', () => {
+  const binder = 'packages/rab-server/src/engine/core-modules/upgrade/workspace-command-runner.ts';
   assert.ok(check.SEARCH_PATH_BINDERS.includes(binder));
   assert.deepEqual(rules("m.query(`SELECT set_config('search_path', $1, true)`, [s]);", binder), []);
   assert.deepEqual(rules("const ddl = `CREATE FUNCTION core.f() RETURNS int LANGUAGE sql\n  SET search_path = pg_catalog, pg_temp\n  AS 'SELECT 1'`;"), []);
+});
+
+test('recruit §8 S8-4: no business binder may set search_path any more', () => {
+  for (const rel of [
+    'packages/rab-server/src/engine/core-modules/tenant/tenant-context.service.ts',
+    'packages/rab-server/src/engine/core-modules/tenant/workspace-execution-context.ts',
+    'packages/rab-server/src/engine/core-modules/user-deletion/user-deletion.service.ts',
+    'packages/rab-server/src/command/seed-ai-demo.command.ts',
+    'packages/rab-worker/src/queues/rab-maintenance/account-invite-cleanup.job.ts',
+    'packages/rab-server/src/modules/manager/services/organisation-onboarding.service.ts',
+  ]) {
+    assert.ok(!check.SEARCH_PATH_BINDERS.includes(rel), rel);
+    assert.ok(check.BUSINESS_SCHEMA_BINDERS.includes(rel), rel); // still a businessTables binder
+    assert.deepEqual(rules("m.query(`SELECT set_config('search_path', $1, true)`, [s]);", rel), ['search-path-switch']);
+  }
+});
+
+test('recruit §8 S8-4, owner (a): the two fixed-pin binders may carry exactly the pin and nothing else', () => {
+  const PIN = "set_config('search_path', 'pg_catalog,pg_temp', true)";
+  assert.equal(check.SEARCH_PATH_PIN_ITEM, PIN);
+  assert.deepEqual([...check.FIXED_PIN_BINDERS], [
+    'packages/rab-server/src/engine/core-modules/tenant/tenant-context.service.ts',
+    'packages/rab-worker/src/queues/rab-maintenance/account-invite-cleanup.job.ts',
+  ]);
+  // The ratchet's literal is byte for byte the server constant (#587 H144 (b), §154) that the tenant binder appends.
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const server = fs.readFileSync(path.join(__dirname, '..', check.FIXED_PIN_BINDERS[0]), 'utf8');
+  assert.ok(server.includes('export const SEARCH_PATH_PIN_ITEM = `' + PIN + '`;'), 'tenant-context.service.ts SEARCH_PATH_PIN_ITEM drifted');
+  for (const rel of check.FIXED_PIN_BINDERS) {
+    assert.ok(!check.SEARCH_PATH_BINDERS.includes(rel), rel); // not a general binder: only the pin is waived
+    // Allowed: the pin as a constant, and appended to a bind (both spacing forms of the rab.* items, as §158 writes them).
+    assert.deepEqual(rules('export const SEARCH_PATH_PIN_ITEM = `' + PIN + '`;', rel), []);
+    assert.deepEqual(rules("m.query(`SELECT set_config('rab.organisation_id',$1,true), set_config('rab.workspace_id',$2,true), " + PIN + '`, [o, w]);', rel), []);
+    assert.deepEqual(rules("m.query(`SELECT set_config('rab.organisation_id', $1, true), set_config('rab.workspace_id', $2, true), " + PIN + '`, [o, w]);', rel), []);
+  }
+});
+
+test('recruit §8 S8-4, owner (a), abuse cases: any other search_path value, form or file is refused', () => {
+  const PIN = "set_config('search_path', 'pg_catalog,pg_temp', true)";
+  const refused = [
+    "set_config('search_path', 'pg_catalog,pg_temp,public', true)", // a schema added after the pin
+    "set_config('search_path', 'public,pg_catalog,pg_temp', true)", // a schema before it
+    "set_config('search_path', 'public', true)",
+    "set_config('search_path', '', true)",
+    "set_config('search_path', 'pg_catalog, pg_temp', true)", // the spacing of the other pins, not this one
+    "set_config('search_path', 'pg_catalog,pg_temp', false)", // session-wide instead of transaction-local
+    "set_config('search_path', $3, true)", // a bound value
+    "set_config('search_path', 'pg_catalog,pg_temp' || $3, true)",
+    "set_config('\"search_path\"', 'pg_catalog,pg_temp', true)", // a quoted setting name
+    "pg_catalog.set_config('search_path', 'pg_catalog,pg_temp', true)", // even the qualified spelling is not the item
+    "set_config($3, 'pg_catalog,pg_temp', true)", // a dynamic setting name
+  ];
+  for (const rel of check.FIXED_PIN_BINDERS) {
+    for (const item of refused) {
+      const src = "m.query(`SELECT set_config('rab.workspace_id', $1, true), " + item + '`, [w]);';
+      assert.deepEqual([item, rules(src, rel)], [item, ['search-path-switch']]);
+    }
+    // The pin does not launder a second switch in the same statement or a SET/RESET statement.
+    assert.deepEqual(rules('m.query(`SELECT ' + PIN + ", set_config('search_path', $1, true)`, [s]);", rel), ['search-path-switch']);
+    assert.deepEqual(rules("m.query('SET LOCAL search_path = pg_catalog, pg_temp');", rel), ['search-path-switch']);
+    assert.deepEqual(rules("m.query('RESET search_path');", rel), ['search-path-switch']);
+    // 'search_path' as a bound parameter name is still refused here.
+    assert.deepEqual(rules("m.query(`SELECT set_config($1, $2, true)`, ['search_path', s]);", rel), ['search-path-switch', 'search-path-switch']);
+  }
+  // The exact pin in any file NOT on the list (the other four business binders, a module service) is a switch.
+  for (const rel of [
+    'packages/rab-server/src/engine/core-modules/tenant/workspace-execution-context.ts',
+    'packages/rab-server/src/engine/core-modules/user-deletion/user-deletion.service.ts',
+    'packages/rab-server/src/command/seed-ai-demo.command.ts',
+    'packages/rab-server/src/modules/manager/services/organisation-onboarding.service.ts',
+    FILE,
+  ]) {
+    assert.deepEqual([rel, rules('m.query(`SELECT ' + PIN + '`);', rel)], [rel, ['search-path-switch']]);
+  }
 });
 
 test('flags global entity access on a workspace entity, not on a core entity or a bound manager call', () => {

@@ -8,6 +8,7 @@ import { RoleController } from './controllers/role.controller';
 import { WorkspaceController } from './controllers/workspace.controller';
 import { EmailChangeController } from './controllers/email-change.controller';
 import { EmailChangeService } from './services/email-change.service';
+import { OwnEmailChangeService } from './services/own-email-change.service';
 import { MemberRolePolicyService } from './services/member-role-policy.service';
 import { OrganisationSettingsAdminService } from './services/organisation-settings-admin.service';
 import { ProfileService } from './services/profile.service';
@@ -18,7 +19,7 @@ import { WorkspaceService } from './services/workspace.service';
 @Module({
   imports: [AuthModule, EntityCacheModule],
   controllers: [ProfileController, WorkspaceController, RoleController, EmailChangeController, AdminOrganisationSettingsController],
-  providers: [ProfileService, WorkspaceService, RoleService, UserNoteService, MemberRolePolicyService, EmailChangeService, OrganisationSettingsAdminService],
+  providers: [ProfileService, WorkspaceService, RoleService, UserNoteService, MemberRolePolicyService, EmailChangeService, OwnEmailChangeService, OrganisationSettingsAdminService],
   exports: [UserNoteService, MemberRolePolicyService, EmailChangeService],
 })
 export class IdentityModule {}

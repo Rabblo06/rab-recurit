@@ -383,7 +383,7 @@ export class EnvironmentVariables {
    * Staff/Manager account invite at creation
    * (AccountLifecycleService.isEmailDeliveryEnabled()); `false` creates the
    * account with no invite (a Manager can send one later). It is NOT a global
-   * email kill switch: Resend invite, change-pending-email, password reset,
+   * email kill switch: Resend invite, email-change links, password reset,
    * welcome, MFA notices, member/organisation invitations and notify() emails
    * do not read it (the Admin Panel only displays it). Since the owner's
    * "always queue" decision (Phase D-Q §12.1 #3) the Worker's Redis heartbeat
@@ -399,8 +399,8 @@ export class EnvironmentVariables {
 
   /**
    * P1E (FULL-ARCHITECTURE-UPGRADE-PLAN.md P1 program) — the Redis session/AuthContext cache
-   * rollout flag. Defaults to false: every request takes the proven, unmodified PostgreSQL-only
-   * path (`AuthSecuritySnapshotService.build()` exactly as P1C left it). When true, the SAME
+   * rollout flag. When false, every request takes the proven, unmodified PostgreSQL-only
+   * path (`AuthSecuritySnapshotService.build()` exactly as P1C left it; the default). When true, the SAME
    * service additionally consults/populates a version-keyed Redis cache — see
    * `AuthContextCacheService`'s own doc comment for why a cache HIT can never be stale: the
    * version vector is part of the cache KEY itself, not a value compared after the fact, so a
@@ -410,14 +410,17 @@ export class EnvironmentVariables {
    * expire on their own TTL and are never read once they are version-mismatched regardless of the
    * flag's state.
    *
-   * Code-level default stays `false` deliberately, even though the Redis checkpoint's exit gate
-   * has passed (p1e/p1f 8/8, full auth unit sweep 113/113, zero regressions) and `.env.example`'s
-   * own default is now `true` for local/deployment use — flipping THIS class default would
-   * silently turn caching on for every other existing integration test in this codebase that
-   * never explicitly sets this var (most of them, unaudited against cache-on), not just for real
-   * deployments. The owner-approved default-on applies to configured environments (local/.env,
-   * deployment manifests), set explicitly there; it is not safe to apply retroactively to every
-   * environment that happens to omit this var, including the test suite.
+   * Code-level default stays `false` (review M-1 of #636, 1 Jan 2027; the owner's answer, H238, is pending), for three
+   * reasons: (1) known gap A-1, the role term of the version vector is SUM(permission_version), so an equal-version role
+   * swap without bumpUser keeps the warm key (sc08-permission-cache-equivalence.integration.spec.ts "BLOCKER A-1"); (2) a
+   * status change that does not bump the user's security version is served from a warm entry (TTL 900 s) instead of being
+   * denied on the very next request (the owner's auth-layer1-next-request-denials specs; every status writer today does
+   * bump); (3) a hit reports no session deadlines, so the session-snapshot cache never fills and its S6-2 re-check never
+   * runs (session-snapshot-cache.integration.spec.ts). The other four caches default on. When on, this
+   * flag is the EMERGENCY OFF: `AUTH_CONTEXT_CACHE_ENABLED=false` in the environment (runtime.env on DigitalOcean),
+   * then RECREATE rab-api and rab-worker (`up -d --force-recreate --no-deps rab-api rab-worker`; `docker compose restart`
+   * keeps the old environment), and every request takes the PostgreSQL-only path again. The test suites run with
+   * this default (off); the P1E/P1F/sc specs that cover the cached path set the flag to true explicitly.
    */
   @IsOptional()
   @Type(() => String)
@@ -431,19 +434,20 @@ export class EnvironmentVariables {
    * different data for different purposes (session identity vs. permissions snapshot) and must be
    * independently toggleable; neither implies the other.
    *
-   * Code-level default stays `false` for the same reason `AUTH_CONTEXT_CACHE_ENABLED` above does
-   * — see that field's comment. Its own exit gate passed: 8/8 dedicated cache tests (cold MISS,
-   * warm HIT, revoked-despite-HIT, forged-stale-entry rejection, cross-session isolation, Redis
-   * outage fallback, concurrent cold fill, mobile-path non-interference), 38/38 across the full
-   * cookie-auth + P1E/P1F regression sweep, 113/113 auth unit tests, zero regressions, plus a
-   * measured OFF-vs-ON benchmark (p50 15ms→10ms, p95 18ms→12ms, 100% steady-state hit rate, zero
-   * errors). `.env.example`'s default is `true` for local/deployment use.
+   * Code-level default is `true` (owner decision 1 Jan 2027 12:30; replaces H204 "session cache off for 2 Jan"); the
+   * flag stays as the emergency off (`false`, then recreate rab-api and rab-worker, never `docker compose restart`; with
+   * USER_SESSION_SNAPSHOT_CACHE_ENABLED=true set that false too, or boot refuses). Its own exit gate passed: 8/8 dedicated
+   * cache tests (cold MISS, warm HIT, revoked-despite-HIT, forged-stale-entry rejection, cross-session isolation, Redis
+   * outage fallback, concurrent cold fill, mobile-path non-interference), the cookie-auth + P1E/P1F regression sweep, the
+   * auth unit tests, plus a measured OFF-vs-ON benchmark (p50 15ms→10ms, p95 18ms→12ms). H153 still holds with it on:
+   * sign-out answers 503 SIGN_OUT_CACHE_NOT_CLEARED when the delete fails, and the cache stays off at boot until the scoped
+   * clear has run.
    */
   @IsOptional()
   @Type(() => String)
   @Transform(({ value }) => strictBoolean(value))
   @IsBoolean({ message: STRICT_BOOLEAN_MESSAGE })
-  USER_SESSION_CACHE_ENABLED: boolean = false;
+  USER_SESSION_CACHE_ENABLED: boolean = true;
 
   /**
    * C1 (owner decision H19, 2026-12-23: "the Redis cache lasts at most 60 s"): the session-cache entry TTL, whole seconds,
@@ -459,6 +463,22 @@ export class EnvironmentVariables {
   USER_SESSION_CACHE_TTL_SECONDS: number = 60;
 
   /**
+   * Recruit prompt §7 / SESSIONS-LIKE-TWENTY (owner H47, Y1–Y11): the session-snapshot cache ("v2": the whole sign-in check's
+   * input per session, so a warm signed-in request reads nothing from PostgreSQL for sign-in) and the safety it needs: every
+   * after-commit session-cache delete is awaited (≤ 500 ms) before the response, and a failed delete stops this process
+   * serving hits for 60 s (engine/core-modules/session-snapshot-cache/).
+   *
+   * Default false: off is byte-for-byte today's path. Requires USER_SESSION_CACHE_ENABLED=true (it uses the C1 index sets
+   * every revoke path already deletes): true without it refuses to boot. Deliberately a separate flag, so switching C1 on
+   * does not switch this on.
+   */
+  @IsOptional()
+  @Type(() => String)
+  @Transform(({ value }) => strictBoolean(value))
+  @IsBoolean({ message: STRICT_BOOLEAN_MESSAGE })
+  USER_SESSION_SNAPSHOT_CACHE_ENABLED: boolean = false;
+
+  /**
    * Redis checkpoint — Core Entity Cache (`CoreEntityCacheService`). A read-through, Redis-backed
    * cache for a handful of frequently re-fetched, low-sensitivity DISPLAY projections (user
    * name/email/avatar, organisation name/slug/logo, manager profile summary, manager workspace
@@ -468,28 +488,27 @@ export class EnvironmentVariables {
    * previous cache entry unreachable rather than relying on an explicit delete racing the write.
    *
    * Independently toggleable from every other cache flag in this file — none of the others gate
-   * this one, and this one never gates any of them. Code-level default stays `false` for the same
-   * reason `AUTH_CONTEXT_CACHE_ENABLED` above does: flipping it retroactively turns on caching for
-   * every existing integration test that doesn't explicitly set this var.
+   * this one, and this one never gates any of them. Code-level default `true` (owner decision 1 Jan 2027
+   * 12:30); `false` is the emergency off (then recreate rab-api and rab-worker, never `docker compose restart`).
    */
   @IsOptional()
   @Type(() => String)
   @Transform(({ value }) => strictBoolean(value))
   @IsBoolean({ message: STRICT_BOOLEAN_MESSAGE })
-  CORE_ENTITY_CACHE_ENABLED: boolean = false;
+  CORE_ENTITY_CACHE_ENABLED: boolean = true;
 
   /**
    * Step 9 — the Redis unread-badge cache (`NotificationUnreadCacheService`): `GET /notifications/unread-count` answers from
    * `crewflow:{env}:notifunread:{org}:{workspace}:{user}:r{revision}`, the revision being `core.notification_inbox_revision`
    * (bumped in the same transaction as every notification insert / read-state change). Display data only, never an access
-   * decision; a miss, a Redis error or this flag off reads PostgreSQL exactly as before. Code-level default `false` for
-   * the same reason `AUTH_CONTEXT_CACHE_ENABLED` above is: turning it on is a deployment decision, not a retroactive one.
+   * decision; a miss, a Redis error or this flag off reads PostgreSQL exactly as before. Code-level default `true` (owner
+   * decision 1 Jan 2027 12:30, replacing the 2026-12-22 "stays false" rule); `false` is the emergency off.
    */
   @IsOptional()
   @Type(() => String)
   @Transform(({ value }) => strictBoolean(value))
   @IsBoolean({ message: STRICT_BOOLEAN_MESSAGE })
-  NOTIFICATION_UNREAD_CACHE_ENABLED: boolean = false;
+  NOTIFICATION_UNREAD_CACHE_ENABLED: boolean = true;
 
   /**
    * Redis checkpoint — Workspace Metadata Cache (`WorkspaceMetadataCacheService`). Caches only
@@ -499,20 +518,25 @@ export class EnvironmentVariables {
    * cache miss here always falls through to the exact same `core.workspace_schema_registry` read
    * the uncached path already performs, with identical fail-closed behaviour on every error case.
    *
-   * Same false-by-default rationale as every other cache flag above.
+   * Code-level default `true` (D-3 / owner H50, then the owner decision of 1 Jan 2027 12:30); `false` is the emergency off.
+   * Before turning it back on after time off, run `cache:flush entitycache` (see THREAT-MODEL.md, D-3).
    */
   @IsOptional()
   @Type(() => String)
   @Transform(({ value }) => strictBoolean(value))
   @IsBoolean({ message: STRICT_BOOLEAN_MESSAGE })
-  WORKSPACE_METADATA_CACHE_ENABLED: boolean = false;
+  WORKSPACE_METADATA_CACHE_ENABLED: boolean = true;
 
   /**
    * Wave 5 lane OPS — in-process L1 (`MetadataL1CacheService`) in front of the Redis caches above, for NON-AUTHORISATION
    * metadata only: workspace -> schema resolution, host label -> workspace, and the static permission catalogue. Never
    * sessions, auth contexts, security versions or per-user permissions. Only active for a kind whose own Redis cache
    * flag is on (CORE_ENTITY_CACHE_ENABLED / WORKSPACE_METADATA_CACHE_ENABLED), and only while this process holds its
-   * Redis invalidation subscription. Strict boolean; default false (enable per environment after the load test).
+   * Redis invalidation subscription. Strict boolean; default false. The only cache left OFF by the owner decision of 1 Jan
+   * 2027 12:30 (every other cache here defaults on), for a known risk: the entity-cache epoch flush (the upgrade/block/cutover epoch
+   * bump and the operator `cache:flush entitycache`) bumps the Redis epochs but never publishes an L1 invalidation, so a
+   * process that keeps running could serve a cached READY route past an upgrade block or HWS cutover for up to
+   * METADATA_L1_CACHE_TTL_MS (THREAT-MODEL.md, "caches on by default").
    */
   @IsOptional()
   @Type(() => String) // before Transform: stops enableImplicitConversion turning 'false' into true
@@ -631,6 +655,63 @@ export class EnvironmentVariables {
   @Min(0)
   @Max(10000)
   RETENTION_BATCH_PAUSE_MS: number = 200;
+
+  /**
+   * Phase D-1 retention N1/N2 (owner H15 / H49, SQL-REVIEW §93.1 + §102 A1/A2): notifications, per organisation, through
+   * core.purge_expired_notifications. `off` (default): nothing runs. `report`: counts only. `purge`: deletes, behind the
+   * 10 % guard (daily-retention.job.ts). The floors equal the owner's periods, so configuration can only keep rows LONGER;
+   * the database refuses less too. Production (owner 2027-01-01 03:05 UTC, "purges ON from the first deploy"): the
+   * production compose files set all three modes to `purge` (docker-compose.image.yml commits it on rab-worker); the code
+   * default stays `off`, so any other process or environment stays fail-safe.
+   */
+  @IsOptional()
+  @IsIn(['off', 'report', 'purge'])
+  NOTIFICATION_RETENTION_MODE: 'off' | 'report' | 'purge' = 'off';
+
+  /** Read notifications: days from created_at. Owner H15: 90 d (floor). */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(90)
+  @Max(3650)
+  NOTIFICATION_RETENTION_READ_DAYS: number = 90;
+
+  /** Unread notifications: days from created_at. Owner H15: 180 d (floor), and never shorter than the read period. */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(180)
+  @Max(3650)
+  NOTIFICATION_RETENTION_UNREAD_DAYS: number = 180;
+
+  /**
+   * N3: ended / expired user sessions, system-wide, through core.worker_cleanup_user_sessions (a session is deleted only
+   * once its refresh family is dead: see the function). Same modes and default as NOTIFICATION_RETENTION_MODE.
+   */
+  @IsOptional()
+  @IsIn(['off', 'report', 'purge'])
+  SESSION_RETENTION_MODE: 'off' | 'report' | 'purge' = 'off';
+
+  /** Days after revocation / idle / absolute expiry. Owner H15: 30 d (floor). */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(30)
+  @Max(3650)
+  SESSION_RETENTION_DAYS: number = 30;
+
+  /** N4: login history, system-wide, through core.worker_cleanup_login_history. Same modes and default as above. */
+  @IsOptional()
+  @IsIn(['off', 'report', 'purge'])
+  LOGIN_HISTORY_RETENTION_MODE: 'off' | 'report' | 'purge' = 'off';
+
+  /** Days from created_at. Owner H15 / Q-D4: one year = 365 d (floor). */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(365)
+  @Max(3650)
+  LOGIN_HISTORY_RETENTION_DAYS: number = 365;
 
   /**
    * Wave 4/5 (MFA-lane request) — purge of cross-host login handoffs (rab-worker `login-handoff-cleanup.job.ts`, DB5's
@@ -1375,6 +1456,9 @@ export class EnvironmentVariables {
    * invitation limits). Every bucket refills continuously over its window, so a limit SLOWS attempts
    * down; it never hard-locks an account. Redis unavailable ⇒ sign-in fails closed with 503.
    *
+   * Defaults are Twenty's (owner decision 2026-12-26, ADMIN-SIGNIN-LIKE-TWENTY.md row 6): email + IP 10, IP 50,
+   * email 100, each per 15 minutes. The 30-per-day email + IP tier (AUTH_LOGIN_EMAIL_IP_DAILY_LIMIT) was removed.
+   *
    * Per (normalised email, client IP) — the attacker's own address is slowed, the real user elsewhere
    * is not: a burst of AUTH_LOGIN_EMAIL_IP_BURST attempts, then one more per (window / burst).
    */
@@ -1382,7 +1466,9 @@ export class EnvironmentVariables {
   @Type(() => Number)
   @IsInt()
   @Min(1)
-  AUTH_LOGIN_EMAIL_IP_BURST: number = 5;
+  // #503 review I6b: never looser than Twenty's value, in any environment.
+  @Max(10)
+  AUTH_LOGIN_EMAIL_IP_BURST: number = 10;
 
   @IsOptional()
   @Type(() => Number)
@@ -1390,12 +1476,24 @@ export class EnvironmentVariables {
   @Min(1)
   AUTH_LOGIN_EMAIL_IP_WINDOW_SECONDS: number = 900;
 
-  /** Second, slower per-(email, IP) tier: at most this many attempts per 24 hours (progressive slow-down after the burst tier). */
+  /**
+   * Per client IP across ALL emails (one address spraying many accounts): a burst of AUTH_LOGIN_IP_BURST, refilling over
+   * AUTH_LOGIN_IP_WINDOW_SECONDS. IPv6 counts by /64. A successful sign-in refunds its token, so an office NAT with many
+   * people signing in successfully is not slowed by them.
+   */
   @IsOptional()
   @Type(() => Number)
   @IsInt()
   @Min(1)
-  AUTH_LOGIN_EMAIL_IP_DAILY_LIMIT: number = 30;
+  // #503 review I6b: never looser than Twenty's value, in any environment.
+  @Max(50)
+  AUTH_LOGIN_IP_BURST: number = 50;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  AUTH_LOGIN_IP_WINDOW_SECONDS: number = 900;
 
   /**
    * Account-wide ceiling across ALL client IPs (distributed guessing). Applies only to addresses that
@@ -1407,7 +1505,9 @@ export class EnvironmentVariables {
   @Type(() => Number)
   @IsInt()
   @Min(1)
-  AUTH_LOGIN_ACCOUNT_BURST: number = 50;
+  // #503 review I6b: never looser than Twenty's value, in any environment.
+  @Max(100)
+  AUTH_LOGIN_ACCOUNT_BURST: number = 100;
 
   @IsOptional()
   @Type(() => Number)
@@ -1420,12 +1520,12 @@ export class EnvironmentVariables {
   @Type(() => Number)
   @IsInt()
   @Min(1)
-  @Max(90)
+  // #503 re-review I3(2): never longer than the default; a longer exemption is looser.
+  @Max(30)
   AUTH_LOGIN_KNOWN_IP_TTL_DAYS: number = 30;
 
   // ── Wave 4 lane MFA: TOTP second factor, step-up, cross-host login handoff ──────────────────────────────────────────
-  // Every enforcement switch defaults OFF (owner decision: nobody already signed in may be locked out by a deploy).
-  // Enrolment is available to every web user regardless; a user who HAS enrolled is always challenged on web sign-in
+  // Two-factor is optional for everyone (owner rules R.1); only an organisation's own switch requires it. Enrolment is available to every web user regardless; a user who HAS enrolled is always challenged on web sign-in
   // (no flag can downgrade an enrolled account to password-only on web).
 
   /** Whether NEW enrolments may start (`/auth/mfa/enrolment/*`). Never affects users who already enrolled: they are still challenged. */
@@ -1435,52 +1535,42 @@ export class EnvironmentVariables {
   @IsBoolean()
   AUTH_MFA_ENROLMENT_ENABLED: boolean = true;
 
-  /** Require a second factor (enrolment at next sign-in if missing) for platform administrators. */
-  @IsOptional()
-  @Type(() => String)
-  @Transform(({ value }) => strictBoolean(value))
-  @IsBoolean()
-  AUTH_MFA_ENFORCE_PLATFORM_ADMIN: boolean = false;
-
-  /** Require a second factor for the organisation owner (role `ceo`). */
-  @IsOptional()
-  @Type(() => String)
-  @Transform(({ value }) => strictBoolean(value))
-  @IsBoolean()
-  AUTH_MFA_ENFORCE_ORGANISATION_OWNER: boolean = false;
-
-  /** Require a second factor for the organisation's current Initial Manager (manager_profile.is_initial_manager). */
-  @IsOptional()
-  @Type(() => String)
-  @Transform(({ value }) => strictBoolean(value))
-  @IsBoolean()
-  AUTH_MFA_ENFORCE_INITIAL_MANAGER: boolean = false;
-
-  /** Require a second factor for every other web-console user (managers, custom workspace roles, org admins). */
-  @IsOptional()
-  @Type(() => String)
-  @Transform(({ value }) => strictBoolean(value))
-  @IsBoolean()
-  AUTH_MFA_ENFORCE_OTHER_WEB_USERS: boolean = false;
+  // Owner rules R.1 (26 Dec): AUTH_MFA_ENFORCE_PLATFORM_ADMIN, _ORGANISATION_OWNER, _INITIAL_MANAGER, _OTHER_WEB_USERS,
+  // AUTH_MFA_PLATFORM_ADMIN_OVERRIDE_UNSAFE and AUTH_MFA_MOBILE_POLICY are retired (two-factor is optional for everyone;
+  // an organisation requires it with its own switch). A value still set only logs a start-up warning
+  // (retired-second-factor-settings.ts).
 
   /**
-   * Break-glass only (owner decision 2 + review of #327): production refuses to boot with AUTH_MFA_ENFORCE_PLATFORM_ADMIN
-   * off unless this holds a written reason (at least 20 characters; platform-admin-mfa-production.ts). The API logs it and
-   * sends a critical audit event at every start while it is active. It does not turn enforcement off by itself.
+   * Admin sign-in like Twenty, PR 7 (doc row 12): the optional platform-admin identity proxy, modelled on Twenty's
+   * SERVER_ADMIN_IDENTITY_ASSERTION_* (twenty-config/config-variables.ts:620-663). Off by default: leave all four unset.
+   * When all four are set, EVERY authenticated request by a platform admin must carry, in this header, a JWT signed by a
+   * key from the JWKS URL, with exactly this issuer and audience, unexpired, issued to the admin's own email. For
+   * Cloudflare Access: header `Cf-Access-Jwt-Assertion`, JWKS `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`,
+   * issuer `https://<team>.cloudflareaccess.com`, audience the application's AUD tag. All or nothing: setting some but
+   * not all refuses to boot (env.validation.ts, admin-identity-assertion.config.ts). An empty value counts as unset.
    */
   @IsOptional()
   @IsString()
-  @MaxLength(500)
-  AUTH_MFA_PLATFORM_ADMIN_OVERRIDE_UNSAFE?: string;
+  @MaxLength(64)
+  SERVER_ADMIN_IDENTITY_ASSERTION_HEADER?: string;
 
-  /**
-   * `exempt` (default): sign-ins to the mobile apps (staff_app / venue_manager_app) are never challenged — the mobile
-   * apps have no second-factor screen yet. `require`: an ENROLLED user (or an enforced role) is challenged on mobile too,
-   * which a mobile client without MFA support cannot complete. See WAVE4_LANE_MFA_REPORT.md (security trade-off).
-   */
+  /** See SERVER_ADMIN_IDENTITY_ASSERTION_HEADER. https:// (production: not localhost); no credentials in the URL. */
   @IsOptional()
-  @IsIn(['exempt', 'require'])
-  AUTH_MFA_MOBILE_POLICY: 'exempt' | 'require' = 'exempt';
+  @IsString()
+  @MaxLength(2048)
+  SERVER_ADMIN_IDENTITY_ASSERTION_JWKS_URL?: string;
+
+  /** See SERVER_ADMIN_IDENTITY_ASSERTION_HEADER. Compared exactly with the assertion's `iss`. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(2048)
+  SERVER_ADMIN_IDENTITY_ASSERTION_ISSUER?: string;
+
+  /** See SERVER_ADMIN_IDENTITY_ASSERTION_HEADER. Must appear in the assertion's `aud`. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(2048)
+  SERVER_ADMIN_IDENTITY_ASSERTION_AUDIENCE?: string;
 
   /** Lifetime of a pending sign-in second-factor challenge (single use). */
   @IsOptional()
@@ -1526,8 +1616,8 @@ export class EnvironmentVariables {
   AUTH_STEP_UP_WINDOW_SECONDS: number = 300;
 
   /**
-   * `false` (default): the pre-existing password-only step-up actions (platform-admin grant/revoke, organisation
-   * suspend/reactivate, user deletion, email change) keep accepting the password alone, because their dialogs have no
+   * `false` (default): the pre-existing password-only step-up actions (organisation suspend/reactivate, user deletion,
+   * email change; platform-admin grant/revoke left this group with owner rules R.4 and always need a fresh code) keep accepting the password alone, because their dialogs have no
    * code field yet. `true`: an actor who has enrolled must also present a code (inline `mfaCode`, or a recent
    * `/auth/step-up`). MFA management itself ALWAYS requires password + code, independent of this flag.
    */
@@ -1541,6 +1631,9 @@ export class EnvironmentVariables {
    * Cross-host login handoff (wave 3 joint step): a web sign-in completed on a host that is not the user's own
    * canonical workspace host issues NO session there; instead a single-use, short-lived handoff bound to that workspace
    * host is returned and exchanged on the workspace host for a host-only session. Requires WORKSPACE_HOST_ROUTING_ENABLED.
+   * Its lifetime (AUTH_LOGIN_HANDOFF_TTL_SECONDS below): 15 minutes by default, one use, like Twenty's login token
+   * (`LOGIN_TOKEN_EXPIRES_IN = '15m'`, twenty-config/config-variables.ts:440; one use: login-token.service.ts:92-110). Owner
+   * decision H65; the database ceiling is 900 s (LoginHandoffFifteenMinutes1786724590000).
    */
   @IsOptional()
   @Type(() => String)
@@ -1552,8 +1645,8 @@ export class EnvironmentVariables {
   @Type(() => Number)
   @IsInt()
   @Min(10)
-  @Max(60)
-  AUTH_LOGIN_HANDOFF_TTL_SECONDS: number = 30;
+  @Max(900)
+  AUTH_LOGIN_HANDOFF_TTL_SECONDS: number = 900;
 
   @IsOptional()
   @Type(() => String)

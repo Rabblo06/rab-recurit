@@ -1,7 +1,10 @@
 import { Module } from '@nestjs/common';
+import { APP_INTERCEPTOR } from '@nestjs/core';
 import { JwtModule } from '@nestjs/jwt';
 
 import { ThrottlerRedisClientModule } from '../throttler/throttler-redis-client.module';
+import { AwaitCacheDeletesInterceptor } from '../session-snapshot-cache/await-cache-deletes.interceptor';
+import { SessionSnapshotCacheService } from '../session-snapshot-cache/session-snapshot-cache.service';
 import { AuthController } from './controllers/auth.controller';
 import { GoogleAuthController } from './controllers/google-auth.controller';
 import { MicrosoftAuthController } from './controllers/microsoft-auth.controller';
@@ -46,6 +49,10 @@ import { MaintenanceModeGuard } from './guards/maintenance-mode.guard';
 import { MustResetPasswordGuard } from './guards/must-reset-password.guard';
 import { OrganisationSuspendedGuard } from './guards/organisation-suspended.guard';
 
+import { IssuedRecoveryCodeService } from './two-factor/issued-recovery-code.service';
+import { OrganisationTwoFactorRequirementService } from './two-factor/organisation-two-factor-requirement.service';
+import { IssuedRecoveryCodeStore, OrganisationTwoFactorRequirementStore, SqlIssuedRecoveryCodeStore, SqlOrganisationTwoFactorRequirementStore } from './two-factor/two-factor-stores';
+
 @Module({
   // No default secret/options here — AccessTokenService passes its purpose key
   // (keyring kid, or the HKDF-derived default) explicitly on every sign()/verify()
@@ -66,6 +73,10 @@ import { OrganisationSuspendedGuard } from './guards/organisation-suspended.guar
     AuthCacheRedisClientProvider,
     AuthContextCacheService,
     UserSessionCacheService,
+    // Recruit §7 (H47 Y3): a request answers only after its session-cache deletes land (USER_SESSION_SNAPSHOT_CACHE_ENABLED only).
+    { provide: APP_INTERCEPTOR, useClass: AwaitCacheDeletesInterceptor },
+    // Recruit §7 PR B: the session-snapshot cache (USER_SESSION_SNAPSHOT_CACHE_ENABLED, default false).
+    SessionSnapshotCacheService,
     OrganisationAuthProvidersService,
     UserAuthIdentityService,
     OAuthTransactionStateService,
@@ -93,6 +104,12 @@ import { OrganisationSuspendedGuard } from './guards/organisation-suspended.guar
     // Account security step 1
     MfaSecurityNoticeService,
     OidcReauthService,
+    // Admin sign-in like Twenty, PR 4 (owner H68): the SQL stores over the TW-2 column and the TW-5 table
+    // (OrganisationRequireTwoFactor1786724411000, MfaIssuedRecoveryCode1786724412000).
+    { provide: OrganisationTwoFactorRequirementStore, useClass: SqlOrganisationTwoFactorRequirementStore },
+    { provide: IssuedRecoveryCodeStore, useClass: SqlIssuedRecoveryCodeStore },
+    OrganisationTwoFactorRequirementService,
+    IssuedRecoveryCodeService,
   ],
   exports: [
     // Wave 4 lane MFA: LoginHandoffModule issues the workspace-host session through the same AuthService.
@@ -113,15 +130,25 @@ import { OrganisationSuspendedGuard } from './guards/organisation-suspended.guar
     SecurityVersionService,
     AuthContextCacheService,
     UserSessionCacheService,
+    SessionSnapshotCacheService,
     OrganisationAuthProvidersService,
     UserAuthIdentityService,
     StepUpReauthService,
+    // Owner H123: the own-email change asks the same policy whether an enrolment is required and missing.
+    LoginSecondFactorPolicyService,
     OAuthInvitationHandlerRegistry,
     // Redis checkpoint — Core/Workspace Metadata Cache: exported so EntityCacheModule can reuse
     // this exact fail-fast client (same REDIS_URL, same bounded-timeout config already tuned for
     // a request's hot path) instead of opening a second connection. See that provider's own doc
     // comment for why its timeout/retry shape differs from BullMQ's/the throttler's own client.
     AuthCacheRedisClientProvider,
+    // PR 4: the identity module's workspace / admin settings and the membership module's CEO route use these.
+    OrganisationTwoFactorRequirementService,
+    IssuedRecoveryCodeService,
+    // UserDeletionService revokes a deleted account's live issued codes in the soft-delete transaction (TW-5 §5.4 rev 4).
+    IssuedRecoveryCodeStore,
+    // #557 delta review I1: EmailChangeService.confirm reads the switch again inside its transaction (FOR SHARE).
+    OrganisationTwoFactorRequirementStore,
   ],
 })
 export class AuthModule {}

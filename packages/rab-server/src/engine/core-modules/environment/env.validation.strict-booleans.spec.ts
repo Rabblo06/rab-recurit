@@ -29,10 +29,10 @@ type Flag = keyof EnvironmentVariables;
 const FLAGS: Array<{ flag: Flag; defaultValue: boolean; whenTrue?: Record<string, string>; whenFalse?: Record<string, string> }> = [
   { flag: 'EMAIL_DELIVERY_ENABLED', defaultValue: true },
   { flag: 'AUTH_CONTEXT_CACHE_ENABLED', defaultValue: false },
-  { flag: 'USER_SESSION_CACHE_ENABLED', defaultValue: false },
-  { flag: 'CORE_ENTITY_CACHE_ENABLED', defaultValue: false },
-  { flag: 'NOTIFICATION_UNREAD_CACHE_ENABLED', defaultValue: false },
-  { flag: 'WORKSPACE_METADATA_CACHE_ENABLED', defaultValue: false },
+  { flag: 'USER_SESSION_CACHE_ENABLED', defaultValue: true },
+  { flag: 'CORE_ENTITY_CACHE_ENABLED', defaultValue: true },
+  { flag: 'NOTIFICATION_UNREAD_CACHE_ENABLED', defaultValue: true },
+  { flag: 'WORKSPACE_METADATA_CACHE_ENABLED', defaultValue: true },
   { flag: 'WORKER_FAST_PUBLISH_NOTIFY', defaultValue: false },
   { flag: 'USER_SESSION_ENFORCEMENT_CUTOVER', defaultValue: false },
   // false alone would leave no sign-in method (a separate refusal), so Google is switched on for that case.

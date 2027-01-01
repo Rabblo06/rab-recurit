@@ -28,11 +28,19 @@ const STEP_SOURCES = [
   'packages/rab-worker/src/queues/rab-maintenance/daily-retention.job.ts',
   'packages/rab-worker/src/queues/rab-maintenance/token-cleanup.job.ts',
   'packages/rab-worker/src/queues/rab-maintenance/outbox-retention.job.ts',
+  'packages/rab-worker/src/queues/rab-maintenance/personal-data-retention.job.ts',
   'packages/rab-server/src/modules/ai/services/ai-retention.service.ts',
 ];
 
 /** Core functions the step code calls that write nothing (they read the bound tenant context). */
-const STEP_READ_ONLY_FUNCTIONS = new Set(['core.current_workspace']);
+const STEP_READ_ONLY_FUNCTIONS = new Set([
+  'core.current_workspace',
+  // Phase D-1 §102 A1: the STABLE count functions of the 10 % guard (candidates and total; no write). The first one's name
+  // contains "expire", so the destructive-verb check below accepts this list too.
+  'core.count_expired_notifications',
+  'core.worker_count_user_session_retention',
+  'core.worker_count_login_history_retention',
+]);
 
 /** A core function whose name says it removes data. */
 const DESTRUCTIVE_VERB = /purge|cleanup|delete|remove|prune|erase|truncate|drop|expire|sweep/;
@@ -64,26 +72,22 @@ function walk(dir: string): string[] {
   return fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(path.join(dir, e.name)) : [path.join(dir, e.name)]));
 }
 
-/** Protected tables that exist in the schema today — the patterns must cover each of them. */
+/**
+ * Protected tables that exist in the schema today — the patterns must cover each of them. §84 C5 dropped the core copies of
+ * the workspace tables: those are named in a workspace schema.
+ */
+const WS = 'workspace_0123456789abcdef0123456789abcdef';
 const PROTECTED_TODAY = [
   'core.audit_log',
-  'core.attendance',
-  'core.attendance_correction',
   'core.payroll_calendar',
   'core.payroll_calendar_period',
-  'core.payroll_record',
-  'core.payroll_run',
-  'core.shift',
-  'core.shift_assignment',
-  'core.shift_report',
-  'core.staff_profile',
-  'core.venue_role_rate',
   'core.user',
   'core."user"',
   'core.organisation',
   'core.stored_file',
-  'workspace_0123456789abcdef0123456789abcdef.attendance',
-  'workspace_0123456789abcdef0123456789abcdef.payroll_record',
+  ...['attendance', 'attendance_correction', 'payroll_record', 'payroll_run', 'shift', 'shift_assignment', 'shift_report', 'staff_profile', 'venue_role_rate'].map(
+    (t) => `${WS}.${t}`,
+  ),
 ];
 
 describe('daily retention never deletes audit, attendance or payroll data (static allow-list)', () => {
@@ -103,11 +107,16 @@ describe('daily retention never deletes audit, attendance or payroll data (stati
         'core.ai_usage',
         'core.audit_ship_pending', // #432 O5 (a): unshipped outbox rows > 24 h, only while CREWFLOW_AUDIT_SINK=none
         'core.email_outbox',
+        'core.login_handoff', // N3: cascade from core.user_session
+        'core.login_history', // N4
+        'core.notification', // N1/N2
         'core.oauth_transaction_state',
         'core.password_reset_token',
         'core.push_delivery',
+        'core.push_delivery', // N1/N2: cascade from core.notification (also an outbox target)
         'core.realtime_event',
         'core.refresh_token',
+        'core.user_session', // N3
         'core.worker_event',
       ].sort(),
     );
@@ -152,7 +161,9 @@ describe('daily retention never deletes audit, attendance or payroll data (stati
       for (const m of code.matchAll(/\bcore\.([a-z_][a-z0-9_]*)\s*\(/g)) {
         const fn = `core.${m[1]}`;
         if (allowed.has(fn)) expect([rel, fn, stepFiles.has(file)]).toEqual([rel, fn, true]);
-        if (DESTRUCTIVE_VERB.test(m[1]!)) expect([rel, fn, allowed.has(fn) || OTHER_REVIEWED_DESTRUCTIVE_FUNCTIONS.has(fn)]).toEqual([rel, fn, true]);
+        if (DESTRUCTIVE_VERB.test(m[1]!)) {
+          expect([rel, fn, allowed.has(fn) || OTHER_REVIEWED_DESTRUCTIVE_FUNCTIONS.has(fn) || STEP_READ_ONLY_FUNCTIONS.has(fn)]).toEqual([rel, fn, true]);
+        }
       }
       for (const m of code.matchAll(/\b(?:DELETE\s+FROM|TRUNCATE(?:\s+TABLE)?)\s+(?:ONLY\s+)?([A-Za-z_."]+)/gi)) {
         const table = m[1]!.replace(/"/g, '');
