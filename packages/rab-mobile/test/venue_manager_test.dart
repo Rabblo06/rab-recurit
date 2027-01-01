@@ -17,6 +17,7 @@ import 'package:rab_staff/core/api/api_client.dart';
 import 'package:rab_staff/core/auth/auth_provider.dart';
 import 'package:rab_staff/core/models/current_user.dart';
 import 'package:rab_staff/core/theme/tokens.dart';
+import 'package:rab_staff/core/widgets/history_period.dart';
 import 'package:rab_staff/features/notifications/notifications_provider.dart';
 import 'package:rab_staff/features/profile/profile_screen.dart';
 import 'package:rab_staff/features/venue_manager/venue_manager_provider.dart';
@@ -41,6 +42,28 @@ class VenueFixture {
   String notes = 'Please use the staff entrance. Bring your staff ID.';
   String? firstShiftStatus;
   bool historical = false;
+
+  /// The date the historical shifts are placed from (null = today). A test
+  /// sets it to prove the fixture holds on a month boundary.
+  DateTime? today;
+
+  /// Historical shift `i` starts on the (15 - i)th of the month before
+  /// [today], 10:00-17:00: four past days inside ONE calendar month. They
+  /// used to start `now - (i + 2)` days, which on the 1st and 2nd of a month
+  /// fell in the previous month while History opens on the current one, so
+  /// History was empty (ci-mobile red on 2027-01-01).
+  static DateTime historicalStart(int i, [DateTime? today]) {
+    final t = today ?? DateTime.now();
+    return DateTime(t.year, t.month - 1, 15 - i, 10);
+  }
+
+  /// The "today" History is pinned to ([venueHistoryClock], set by `mount`)
+  /// for a historical fixture: after every historical shift, in their month.
+  static DateTime historyToday([DateTime? today]) {
+    final t = today ?? DateTime.now();
+    return DateTime(t.year, t.month - 1, 20, 12);
+  }
+
   final paths = <String>[];
 
   /// `limit` of each `/attendance/report/shifts` read, in order.
@@ -128,12 +151,16 @@ class VenueFixture {
       'createdBy': sendAllowed ? 'user-1' : 'manager',
       'venueId': 'venue-1',
       'jobRoleId': 'role-1',
-      'startsAt': DateTime.now()
-          .add(Duration(days: historical ? -i - 2 : i, hours: 1))
-          .toIso8601String(),
-      'endsAt': DateTime.now()
-          .add(Duration(days: historical ? -i - 2 : i, hours: 8))
-          .toIso8601String(),
+      'startsAt':
+          (historical
+                  ? historicalStart(i, today)
+                  : DateTime.now().add(Duration(days: i, hours: 1)))
+              .toIso8601String(),
+      'endsAt':
+          (historical
+                  ? historicalStart(i, today).add(const Duration(hours: 7))
+                  : DateTime.now().add(Duration(days: i, hours: 8)))
+              .toIso8601String(),
       'requiredCount': 20,
       'filledCount': i + 3,
       'status': i == 0 && firstShiftStatus != null
@@ -171,6 +198,7 @@ class VenueFixture {
   /// from an unfiltered `/offers` (a request older than the window); an
   /// explicit seat-date filter replaces the window. Query of each `/offers`.
   bool offersOutsideWindow = false;
+
   /// A dated `/offers` read (any explicit date filter) answers 403.
   bool datedOffersForbidden = false;
   final offerQueries = <Map<String, String>>[];
@@ -524,6 +552,12 @@ void main() {
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
+    if (f.historical) {
+      // History opens on the month of the historical shifts, whatever today is.
+      final pinned = VenueFixture.historyToday(f.today);
+      venueHistoryClock = () => pinned;
+      addTearDown(() => venueHistoryClock = DateTime.now);
+    }
     final auth = AuthProvider(
       apiClient: f.api,
       biometricAuthenticator: FakeBiometricAuthenticator(),
@@ -614,6 +648,50 @@ void main() {
       ]);
     },
   );
+
+  // ci-mobile went red on 2027-01-01: the historical rows sat in December
+  // while History opened on January. The fixture no longer depends on the day.
+  test('historical fixture: four past shifts inside the month History is '
+      'pinned to, on any date (month boundaries included)', () {
+    for (final today in [
+      DateTime(2027, 1, 1, 0, 1),
+      DateTime(2027, 1, 2, 23, 59),
+      DateTime(2027, 3, 1, 0, 0, 30),
+      DateTime(2027, 3, 31, 23, 59),
+      DateTime(2026, 12, 31, 12),
+      DateTime(2028, 2, 29, 8),
+    ]) {
+      final pinned = VenueFixture.historyToday(today);
+      final period = HistoryPeriod.month(pinned);
+      expect(pinned.isBefore(today), isTrue, reason: '$today');
+      for (var i = 0; i < 4; i++) {
+        final start = VenueFixture.historicalStart(i, today);
+        expect(period.contains(start), isTrue, reason: '$today shift-$i');
+        expect(
+          start.add(const Duration(hours: 7)).isBefore(pinned),
+          isTrue,
+          reason: '$today shift-$i',
+        );
+      }
+    }
+  });
+
+  testWidgets('History lists the historical rows when today is the first '
+      'minute of a month', (tester) async {
+    final f = VenueFixture()
+      ..historical = true
+      ..today = DateTime(2027, 1, 1, 0, 1);
+    await mount(tester, f);
+    await tester.tap(find.byTooltip('History'));
+    await tester.pumpAndSettle();
+    expect(find.text('December 2026'), findsWidgets);
+    for (var i = 0; i < 4; i++) {
+      expect(
+        find.byKey(ValueKey('report-event-card-shift-$i'), skipOffstage: false),
+        findsOneWidget,
+      );
+    }
+  });
 
   // Audit F1 (owner M1): hidden tabs are built only when first opened.
   group('F1 lazy tabs', () {
