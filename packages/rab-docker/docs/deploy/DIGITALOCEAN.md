@@ -44,7 +44,7 @@ from `main` and approved) first; none of them is part of this runbook's PR:
 | PR | Why it is needed |
 |---|---|
 | this PR (#332) | the DigitalOcean override, env templates, edge template and the `verify-digitalocean.cjs` gate |
-| #211 | refuses the old database setting names (decision step 2); merge only after 0.6.0 is deployed and you approve |
+| #211 | refuses the old database setting names (decision step 2); merge only after 0.6.0 is deployed and you approve. **Not needed for the 2 January release** (owner decision 2026-12-30, with H208): the first release ships without it (§4.11) |
 | #312 | the two load-test indexes (§7) |
 | the refresh pool-deadlock fix | HIGH, from the load test (§7) |
 | #313 | the restore drill and load-test evidence this runbook cites (`docs/hardening/RESTORE-DRILL.md`, `LOAD-TEST.md`); until it merges those two files are only on its branch |
@@ -642,10 +642,19 @@ only as often as database alerting needs.
 
 ### 4.11 First production deploy
 
-Requires (decision steps 2 and 6): #211 merged (old database setting names refused), 0.7.0 shipped (item 16), the image
-digest approved, and the load-test fixes in the image (§7). Then the same commands as §4.10 steps 1-3 on the
-production values. Keep the previous digest in a comment in compose.env with its date and `enforce=yes`. Every later
-deploy follows "Before every deploy after the first" (§4.10a) and adds its PITR marker to that comment.
+Requires: the image digest approved, and the load-test fixes in the image (§7). Then the same commands as §4.10
+steps 1-3 on the production values. Keep the previous digest in a comment in compose.env with its date and
+`enforce=yes`. Every later deploy follows "Before every deploy after the first" (§4.10a) and adds its PITR marker to
+that comment.
+
+Two earlier preconditions do **not** apply to the first release (owner decision H208, 2026-12-30):
+- "#211 merged" (old database setting names refused): not needed for this release.
+- "0.7.0 shipped (item 16)": no 0.7.0 was ever published, and none is needed. A fresh DigitalOcean database has no
+  earlier version to upgrade from, and 0.8.0 accepts an upgrade from 0.6.0 (owner H37).
+
+There is no earlier production release to roll back to. If the first release goes wrong, the way back is to fix
+forward with a new image, or to restore the database from backup (point-in-time restore into a new cluster, §4.14 and
+§5.1).
 
 ### 4.12 First platform admin
 
