@@ -24,6 +24,7 @@ import { integrationTestDatabaseReady } from '../../database/typeorm/core/integr
  *   - behaviour: deleting a user the way the user-delete path does (`manager.delete(User, { id })`, UserDeletionService's
  *     hard delete, in the caller's tenant transaction) removes that user's notifications AND their revision row; no other
  *     inbox moves.
+ * Allow-listed since #555: the N1/N2 retention purge, whose A2 CTE is the revision bump this rule requires.
  */
 const RUN = integrationTestDatabaseReady();
 const describeIfDb = RUN ? describe : describe.skip;
@@ -73,7 +74,7 @@ describeIfDb('notification inbox revision: notifications are only deleted by the
       who.userId,
     ])) as Array<{ revision: number }>)[0]?.revision ?? 0);
 
-  it('catalogue: both tables cascade from the same two parents, and no function or rule deletes or truncates core.notification', async () => {
+  it('catalogue: both tables cascade from the same two parents, and the only function that deletes from core.notification is the A2 purge, which bumps the revision; no rule deletes or truncates it', async () => {
     const foreignKeys = async (table: string) =>
       (await adminDataSource.query(
         `SELECT a.attname AS column, (SELECT pn.nspname || '.' || pc.relname FROM pg_class pc JOIN pg_namespace pn ON pn.oid = pc.relnamespace WHERE pc.oid = c.confrelid) AS parent, c.confdeltype AS on_delete
@@ -99,7 +100,13 @@ describeIfDb('notification inbox revision: notifications are only deleted by the
         ORDER BY 1`,
       [PG_DELETE, PG_TRUNCATE],
     );
-    expect(functions).toEqual([]);
+    expect(functions).toEqual([{ fn: 'core.purge_expired_notifications' }]);
+    // The one allowed deleter: an invoker (bound by FORCE RLS) whose body bumps the revision in the same statement (A2).
+    const [purge] = await adminDataSource.query(
+      `SELECT p.prosecdef AS definer, p.prosrc ~ 'bump AS \\(\\s*INSERT INTO core\\.notification_inbox_revision' AS bumps
+         FROM pg_proc p WHERE p.oid = 'core.purge_expired_notifications(interval, interval, integer, boolean)'::regprocedure`,
+    );
+    expect(purge).toEqual({ definer: false, bumps: true });
     // The patterns do match a real delete (not vacuous) and do not match the sibling tables.
     const [probe] = await adminDataSource.query(
       `SELECT 'DELETE FROM core.notification WHERE id = $1' ~* $1 AS d1, 'delete from "core"."notification" n' ~* $1 AS d2,

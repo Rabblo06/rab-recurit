@@ -251,6 +251,13 @@ x-crewflow-optional-env: &optional-env
   OUTBOX_RETENTION_WORKER_EVENT_DAYS: ${OUTBOX_RETENTION_WORKER_EVENT_DAYS:-30}
   OUTBOX_RETENTION_BATCH_SIZE: ${OUTBOX_RETENTION_BATCH_SIZE:-1000}
   OUTBOX_RETENTION_MAX_BATCHES_PER_SCOPE: ${OUTBOX_RETENTION_MAX_BATCHES_PER_SCOPE:-20}
+  # Phase D-1 N1-N4 personal-data retention (owner 2027-01-01 03:05 UTC: purge mode in production from the first deploy;
+  # read notifications 90 d, unread 180 d, ended sessions 30 d, login history 1 year = the code-default periods, which are
+  # also the floors, so a setting can only keep rows longer). Every purge runs behind the 10 % guard (per organisation /
+  # per run, fail closed) with the one-day override (RETENTION_PURGE_OVERRIDE_DATE + _STEPS, unset). off | report | purge.
+  NOTIFICATION_RETENTION_MODE: ${NOTIFICATION_RETENTION_MODE:-purge}
+  SESSION_RETENTION_MODE: ${SESSION_RETENTION_MODE:-purge}
+  LOGIN_HISTORY_RETENTION_MODE: ${LOGIN_HISTORY_RETENTION_MODE:-purge}
   LOGIN_HANDOFF_CLEANUP_ENABLED: ${LOGIN_HANDOFF_CLEANUP_ENABLED:-true}
   LOGIN_HANDOFF_CLEANUP_INTERVAL_MINUTES: ${LOGIN_HANDOFF_CLEANUP_INTERVAL_MINUTES:-15}
   # -- PDF rendering (Worker). Concurrency x 384 MB must fit the memory budget (unset = 768 MB); set them together. --

@@ -649,6 +649,63 @@ export class EnvironmentVariables {
   RETENTION_BATCH_PAUSE_MS: number = 200;
 
   /**
+   * Phase D-1 retention N1/N2 (owner H15 / H49, SQL-REVIEW §93.1 + §102 A1/A2): notifications, per organisation, through
+   * core.purge_expired_notifications. `off` (default): nothing runs. `report`: counts only. `purge`: deletes, behind the
+   * 10 % guard (daily-retention.job.ts). The floors equal the owner's periods, so configuration can only keep rows LONGER;
+   * the database refuses less too. Production (owner 2027-01-01 03:05 UTC, "purges ON from the first deploy"): the
+   * production compose files set all three modes to `purge` (docker-compose.image.yml commits it on rab-worker); the code
+   * default stays `off`, so any other process or environment stays fail-safe.
+   */
+  @IsOptional()
+  @IsIn(['off', 'report', 'purge'])
+  NOTIFICATION_RETENTION_MODE: 'off' | 'report' | 'purge' = 'off';
+
+  /** Read notifications: days from created_at. Owner H15: 90 d (floor). */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(90)
+  @Max(3650)
+  NOTIFICATION_RETENTION_READ_DAYS: number = 90;
+
+  /** Unread notifications: days from created_at. Owner H15: 180 d (floor), and never shorter than the read period. */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(180)
+  @Max(3650)
+  NOTIFICATION_RETENTION_UNREAD_DAYS: number = 180;
+
+  /**
+   * N3: ended / expired user sessions, system-wide, through core.worker_cleanup_user_sessions (a session is deleted only
+   * once its refresh family is dead: see the function). Same modes and default as NOTIFICATION_RETENTION_MODE.
+   */
+  @IsOptional()
+  @IsIn(['off', 'report', 'purge'])
+  SESSION_RETENTION_MODE: 'off' | 'report' | 'purge' = 'off';
+
+  /** Days after revocation / idle / absolute expiry. Owner H15: 30 d (floor). */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(30)
+  @Max(3650)
+  SESSION_RETENTION_DAYS: number = 30;
+
+  /** N4: login history, system-wide, through core.worker_cleanup_login_history. Same modes and default as above. */
+  @IsOptional()
+  @IsIn(['off', 'report', 'purge'])
+  LOGIN_HISTORY_RETENTION_MODE: 'off' | 'report' | 'purge' = 'off';
+
+  /** Days from created_at. Owner H15 / Q-D4: one year = 365 d (floor). */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(365)
+  @Max(3650)
+  LOGIN_HISTORY_RETENTION_DAYS: number = 365;
+
+  /**
    * Wave 4/5 (MFA-lane request) — purge of cross-host login handoffs (rab-worker `login-handoff-cleanup.job.ts`, DB5's
    * `core.login_handoff_cleanup`: rows expired or consumed more than 1 h ago). ON by default: short-lived security tokens,
    * not business records. Strict boolean.
