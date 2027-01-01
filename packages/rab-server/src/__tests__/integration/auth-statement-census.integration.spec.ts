@@ -25,6 +25,12 @@ import { businessTable } from './helpers/hws-fixtures';
  *
  *   RUN_AUTH_CENSUS=true AUTH_CENSUS_OUT=<file.json> npx jest auth-statement-census.integration.spec.ts --runInBand
  *   AUTH_CENSUS_CACHES=on additionally turns on the four existing caches (production keeps them off).
+ *
+ * D-3 (owner 2027-01-01, the routing cache off versus on): each request also records the Redis commands it sent (ioredis
+ * Redis.prototype.sendCommand, command names only, never keys or values; a pipeline's commands share one round trip) and
+ * its wall time, and the output names the cache switches this process ran with. A single switch can be turned on from the
+ * environment (e.g. WORKSPACE_METADATA_CACHE_ENABLED=true) without AUTH_CENSUS_CACHES; .github/workflows/
+ * ci-routing-cache-census.yaml runs it both ways and compares them.
  */
 const RUN = integrationTestDatabaseReady() && process.env.RUN_AUTH_CENSUS === 'true';
 const describeIfEnabled = RUN ? describe : describe.skip;
@@ -44,11 +50,33 @@ interface Stmt {
 const wire = { bytesIn: 0, bytesOut: 0, statements: 0 };
 const byRequest = new Map<string, Stmt[]>();
 const background: string[] = [];
+// D-3: Redis commands per request (names only) and the ones sent outside any request (BullMQ, epoch bumps, ...).
+const redisByRequest = new Map<string, string[]>();
+let redisBackground = 0;
+const CACHE_SWITCHES = ['AUTH_CONTEXT_CACHE_ENABLED', 'USER_SESSION_CACHE_ENABLED', 'CORE_ENTITY_CACHE_ENABLED', 'WORKSPACE_METADATA_CACHE_ENABLED', 'METADATA_L1_CACHE_ENABLED'] as const;
 
 /* eslint-disable @typescript-eslint/no-var-requires */
 const pg = require('pg');
 const PgConnection = require('pg/lib/connection');
+const IoRedis = require('ioredis');
 /* eslint-enable @typescript-eslint/no-var-requires */
+
+if (RUN && !IoRedis.prototype.__censusPatched) {
+  IoRedis.prototype.__censusPatched = true;
+  const origSend = IoRedis.prototype.sendCommand;
+  IoRedis.prototype.sendCommand = function patchedSendCommand(this: unknown, command: { name?: string }, ...rest: unknown[]) {
+    const ctx = getRequestContext();
+    const name = String(command?.name ?? '?').toUpperCase();
+    if (ctx) {
+      const list = redisByRequest.get(ctx.requestId) ?? [];
+      list.push(name);
+      redisByRequest.set(ctx.requestId, list);
+    } else {
+      redisBackground += 1;
+    }
+    return origSend.call(this, command, ...rest);
+  };
+}
 
 const collapse = (s: string) => s.replace(/\s+/g, ' ').trim();
 
@@ -224,11 +252,16 @@ describeIfEnabled('auth-cache phase 1: statement census per polled request', () 
       const out0 = wire.bytesOut;
       const bg0 = background.length;
       const req = request(app.getHttpServer()).get(path).set('x-crewflow-background', '1');
+      const t0 = process.hrtime.bigint();
       const res = cred.kind === 'bearer' ? await req.set('Authorization', `Bearer ${cred.token}`) : await req.set('Cookie', [cred.cookie]);
+      const wallMs = Number(process.hrtime.bigint() - t0) / 1e6;
       unsubscribe();
       await new Promise((r) => setTimeout(r, 30)); // late socket data of the last statement
       const stmts = captured ? byRequest.get(captured.requestId) ?? [] : [];
+      const redisCommands = captured ? redisByRequest.get(captured.requestId) ?? [] : [];
       return {
+        wallMs,
+        redisCommands,
         status: res.status,
         responseBytes: Buffer.byteLength(res.text ?? ''),
         sqlCount: captured?.sqlCount ?? -1,
@@ -263,6 +296,9 @@ describeIfEnabled('auth-cache phase 1: statement census per polled request', () 
         apiToDbBytes: median(samples.map((x) => x.bytesOut)),
         responseBytes: median(samples.map((x) => x.responseBytes)),
         backgroundStatementsDuring: samples.reduce((a, x) => a + x.backgroundDuring, 0),
+        redisCommands: median(samples.map((x) => x.redisCommands.length)),
+        redisCommandNames: last.redisCommands,
+        wallMsMedian: Math.round(median(samples.map((x) => x.wallMs)) * 100) / 100,
         byClass,
         statements,
       });
@@ -272,7 +308,8 @@ describeIfEnabled('auth-cache phase 1: statement census per polled request', () 
     await sql("SELECT 'census-marker-end'");
     const out = process.env.AUTH_CENSUS_OUT ?? `${process.cwd()}/../../.audit/auth-census/census-${CACHES_ON ? 'on' : 'off'}.json`;
     mkdirSync(out.replace(/[\\/][^\\/]+$/, ''), { recursive: true });
-    writeFileSync(out, JSON.stringify({ cachesOn: CACHES_ON, samples: SAMPLES, capturedInWindow, backgroundTotal: background.length, results }, null, 2));
+    const switches = Object.fromEntries(CACHE_SWITCHES.map((k) => [k, process.env[k] === 'true']));
+    writeFileSync(out, JSON.stringify({ cachesOn: CACHES_ON, switches, samples: SAMPLES, capturedInWindow, backgroundTotal: background.length, redisBackground, results }, null, 2));
     for (const r of results) expect(r.status).toBe(200);
   });
 });

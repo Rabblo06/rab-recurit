@@ -185,7 +185,7 @@ describeIfDb('Workspace Metadata Cache (integration)', () => {
 
     const first = await adminDataSource.transaction(async (manager) => {
       await manager.query(`SELECT set_config('rab.organisation_id', $1, true)`, [fx.organisationId]);
-      return schemaResolver.resolve(manager, fx.workspaceId);
+      return schemaResolver.resolve(manager, fx.workspaceId, fx.organisationId);
     });
     expect(first).toBe(expected);
 
@@ -196,7 +196,7 @@ describeIfDb('Workspace Metadata Cache (integration)', () => {
     await adminDataSource.query(`UPDATE core.workspace_schema_registry SET status = 'FAILED' WHERE workspace_id = $1`, [fx.workspaceId]);
     const second = await adminDataSource.transaction(async (manager) => {
       await manager.query(`SELECT set_config('rab.organisation_id', $1, true)`, [fx.organisationId]);
-      return schemaResolver.resolve(manager, fx.workspaceId);
+      return schemaResolver.resolve(manager, fx.workspaceId, fx.organisationId);
     });
     expect(second).toBe(expected); // served from cache — the Postgres row being FAILED now never mattered
   });
@@ -214,7 +214,7 @@ describeIfDb('Workspace Metadata Cache (integration)', () => {
     await expect(
       adminDataSource.transaction(async (manager) => {
         await manager.query(`SELECT set_config('rab.organisation_id', $1, true)`, [fx.organisationId]);
-        return schemaResolver.resolve(manager, neverRegistered);
+        return schemaResolver.resolve(manager, neverRegistered, fx.organisationId);
       }),
     ).rejects.toThrow(WorkspaceRoutingError);
     expect(await isCached(neverRegistered)).toBe(false); // never cached
@@ -253,7 +253,7 @@ describeIfDb('Workspace Metadata Cache (integration)', () => {
     await expect(
       adminDataSource.transaction(async (manager) => {
         await manager.query(`SELECT set_config('rab.organisation_id', $1, true)`, [organisationId]);
-        return schemaResolver.resolve(manager, notReadyWorkspaceId);
+        return schemaResolver.resolve(manager, notReadyWorkspaceId, organisationId);
       }),
     ).rejects.toThrow(WorkspaceRoutingError);
     expect(await isCached(notReadyWorkspaceId)).toBe(false); // never cached — only the READY success path is ever cached
@@ -265,11 +265,36 @@ describeIfDb('Workspace Metadata Cache (integration)', () => {
 
     await adminDataSource.transaction(async (manager) => {
       await manager.query(`SELECT set_config('rab.organisation_id', $1, true)`, [fxA.organisationId]);
-      return schemaResolver.resolve(manager, fxA.workspaceId);
+      return schemaResolver.resolve(manager, fxA.workspaceId, fxA.organisationId);
     });
 
     expect(await isCached(fxA.workspaceId)).toBe(true);
     expect(await isCached(fxB.workspaceId)).toBe(false); // B was never resolved, never cached
+  });
+
+  it('D-3 review LOW-2: a cached route is refused (registry-missing) to another organisation, dropped, and never written through', async () => {
+    const fxA = await seedReadyWorkspace('wsmeta-low2-a');
+    const fxB = await seedReadyWorkspace('wsmeta-low2-b');
+    const asOrg = (organisationId: string, workspaceId: string) =>
+      adminDataSource.transaction(async (manager) => {
+        await manager.query(`SELECT set_config('rab.organisation_id', $1, true)`, [organisationId]);
+        return schemaResolver.resolve(manager, workspaceId, organisationId);
+      });
+    await expect(asOrg(fxA.organisationId, fxA.workspaceId)).resolves.toBe(workspaceSchemaName(fxA.workspaceId));
+    expect(await isCached(fxA.workspaceId)).toBe(true); // A's route is cached, with A's organisation
+    // Organisation B bound, workspace A: the cache HIT is refused exactly as the FORCE-RLS registry read refuses it.
+    await expect(asOrg(fxB.organisationId, fxA.workspaceId)).rejects.toMatchObject({ name: WorkspaceRoutingError.name, code: 'registry-missing' });
+    expect(await isCached(fxA.workspaceId)).toBe(false); // the entry was dropped
+    // A still routes (decided from Postgres, cached again).
+    await expect(asOrg(fxA.organisationId, fxA.workspaceId)).resolves.toBe(workspaceSchemaName(fxA.workspaceId));
+    // A caller that names no organisation never gets the cached value: Postgres decides (a corrupted row now refuses).
+    await adminDataSource.query(`UPDATE core.workspace_schema_registry SET status = 'FAILED' WHERE workspace_id = $1`, [fxA.workspaceId]);
+    await expect(
+      adminDataSource.transaction(async (manager) => {
+        await manager.query(`SELECT set_config('rab.organisation_id', $1, true)`, [fxA.organisationId]);
+        return schemaResolver.resolve(manager, fxA.workspaceId);
+      }),
+    ).rejects.toMatchObject({ name: WorkspaceRoutingError.name, code: 'not-ready' });
   });
 
   it('PROOF (Phase 0B): the DEL-vs-concurrent-fill race is closed — a concurrent resolveSchema() that read the pre-invalidate epoch can never resurface a stale schema after invalidate() runs', async () => {

@@ -13,10 +13,12 @@ class FakeRedis {
   readonly calls: string[] = [];
   failIncr = false;
   failAll = false;
+  /** D-3 review LOW-1: a partial failure, only the GETs of keys this matches reject (the rest of Redis answers). */
+  failGet: (key: string) => boolean = () => false;
 
   async get(key: string): Promise<string | null> {
     this.calls.push(`get ${key}`);
-    if (this.failAll) throw new Error('ECONNREFUSED');
+    if (this.failAll || this.failGet(key)) throw new Error('ECONNREFUSED');
     return this.store.get(key) ?? null;
   }
 
@@ -172,6 +174,44 @@ describe('WorkspaceMetadataCacheService (C2 invalidation)', () => {
     await expect(cache.invalidateAll()).resolves.toBeUndefined();
     expect(warn).toHaveBeenCalledWith(expect.stringMatching(/INVALIDATE failed for workspace_schema_resolution:/));
     expect(warn).toHaveBeenCalledWith(expect.stringMatching(/INVALIDATE failed for workspace_schema_map:all/));
+  });
+
+  // D-3 review LOW-1: an unreadable epoch used to read as '0', so a partial failure served a v0 value an invalidation had made
+  // stale. Now the cache is bypassed entirely: fetch is called and nothing is written back.
+  it.each([
+    ['the kind epoch (workspace_schema_resolution)', (k: string) => k.endsWith(`:workspace_schema_resolution:${WS_A}:epoch`)],
+    ['the routing epoch (workspace_schema_map:all)', (k: string) => k === routingEpochKey],
+  ])('LOW-1: the GET of %s rejects while a v0 value is readable: Postgres decides, and nothing is written', async (_label, failing) => {
+    const redis = new FakeRedis();
+    const cache = replica(redis);
+    // A v0 value stamped with routing epoch '0' (what a fill before an invalidation left behind), plus a bumped kind epoch.
+    const stale = { schemaName: 'workspace_stale', schemaVersion: 1, moduleVersion: 30, routingEpoch: '0' };
+    redis.store.set(dataKey(WS_A, '0'), JSON.stringify(stale));
+    redis.store.set(`crewflow:test:entitycache:workspace_schema_resolution:${WS_A}:epoch`, '1');
+    redis.failGet = failing;
+    const f = counter(resolution(WS_A));
+    expect(await cache.resolveSchema(WS_A, f.fetch)).toEqual(resolution(WS_A));
+    expect(f.calls()).toBe(1);
+    expect(redis.calls.filter((c) => c.startsWith('set '))).toEqual([]);
+    expect(redis.calls).not.toContain(`get ${dataKey(WS_A, '0')}`);
+  });
+
+  it('LOW-1: CoreEntityCacheService.getOrFetch with an unreadable epoch skips the cached read and the write-back', async () => {
+    const redis = new FakeRedis();
+    const env = { get: (key: string) => ({ NODE_ENV: 'test', CORE_ENTITY_CACHE_ENABLED: true })[key as 'NODE_ENV'] };
+    const core = new CoreEntityCacheService(env as never, { client: redis } as never);
+    redis.store.set('crewflow:test:entitycache:user:u1:v0', JSON.stringify({ id: 'u1', stale: true }));
+    redis.failGet = (k) => k.endsWith(':epoch');
+    let calls = 0;
+    const value = await core.getOrFetch('user', 'u1', async () => {
+      calls += 1;
+      return { id: 'u1', stale: false };
+    }, true);
+    expect(value).toEqual({ id: 'u1', stale: false });
+    expect(calls).toBe(1);
+    expect(redis.calls.filter((c) => !c.endsWith(':epoch'))).toEqual([]);
+    expect(await core.currentEpoch('user', 'u1', true)).toBe('0'); // the public helper keeps its '0' contract
+    expect(await core.currentEpochOrNull('user', 'u1', true)).toBeNull();
   });
 
   it('a throwing shared mechanism is caught and logged (the state change that called it never fails)', async () => {

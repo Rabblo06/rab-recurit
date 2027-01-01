@@ -58,7 +58,8 @@ import { CoreEntityCacheService } from './core-entity-cache.service';
  * `workspace_host_map`, but stamped INTO the cached value rather than folded into the key: a value whose stamp is not the
  * current routing epoch is dropped and decided from Postgres again. The per-workspace key (and so `invalidate()`, the
  * deploy-time flush and every existing probe) is unchanged, and an unreadable routing epoch only ever causes a re-read,
- * never a stale hit (fail closed). It costs one more Redis GET per lookup while the flag is ON; with the flag OFF nothing
+ * never a stale hit (fail closed): since the D-3 review (LOW-1) an unreadable routing epoch or kind epoch bypasses the cache
+ * entirely (no cached read, no write-back; CoreEntityCacheService.readEpoch returns null instead of '0'). It costs one more Redis GET per lookup while the flag is ON; with the flag OFF nothing
  * here touches Redis.
  */
 export interface CachedResolvedSchema {
@@ -69,6 +70,13 @@ export interface CachedResolvedSchema {
    * image lacks it; SchemaResolverService refetches from Postgres when it is missing or below its floor.
    */
   moduleVersion?: number;
+  /**
+   * D-3 review LOW-2: the registry row's `organisation_id` at fetch time. The cache key is the workspace id alone, so
+   * SchemaResolverService compares this with the caller's bound organisation on every hit and refuses a mismatch
+   * ('registry-missing', 404) exactly as the FORCE-RLS registry read would. Optional in the type because a value written by
+   * an older image lacks it; such a value is dropped and decided from Postgres.
+   */
+  organisationId?: string;
 }
 
 /** What is stored in Redis: the resolution plus the routing epoch current when it was read from Postgres. Never returned. */
@@ -107,7 +115,9 @@ export class WorkspaceMetadataCacheService {
     const enabled = this.isEnabled();
     // Flag off: Postgres only, no Redis call at all (byte-for-byte the uncached path).
     if (!enabled) return this.unstamped(await this.coreEntityCache.getOrFetch('workspace_schema_resolution', workspaceId, fetch, false));
-    const routingEpoch = await this.coreEntityCache.currentEpoch(WORKSPACE_ROUTING_EPOCH_KIND, WORKSPACE_ROUTING_EPOCH_ID, enabled);
+    const routingEpoch = await this.coreEntityCache.currentEpochOrNull(WORKSPACE_ROUTING_EPOCH_KIND, WORKSPACE_ROUTING_EPOCH_ID, enabled);
+    // D-3 review LOW-1: an unreadable routing epoch means no cached value can be trusted: Postgres only, nothing written.
+    if (routingEpoch === null) return fetch();
     const stamped = async (): Promise<StampedResolvedSchema> => ({ ...(await fetch()), routingEpoch });
     let result = await this.coreEntityCache.getOrFetch<StampedResolvedSchema>('workspace_schema_resolution', workspaceId, stamped, enabled);
     if (result !== null && result.routingEpoch !== routingEpoch) {

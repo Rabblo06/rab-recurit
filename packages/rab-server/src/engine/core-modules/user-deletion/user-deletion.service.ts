@@ -364,7 +364,7 @@ export class UserDeletionService {
       for (const workspaceId of workspaceIds) {
         // rab.workspace_id first (the registry read below is bound by it); the schema binding follows only for a READY schema.
         await manager.query(`SELECT set_config('rab.workspace_id', $1, true)`, [workspaceId]);
-        const schema = await this.checkableWorkspaceSchema(manager, workspaceId);
+        const schema = await this.checkableWorkspaceSchema(manager, workspaceId, ctx.organisationId);
         if (schema === 'unverifiable') {
           this.logger.warn(`user hard delete: workspace ${workspaceId} has a schema that is not READY, so its rows cannot be checked`);
           throw new UnverifiableWorkspace();
@@ -404,9 +404,9 @@ export class UserDeletionService {
   }
 
   /** W's READY schema name (validated by SchemaResolverService), null when W has no schema, 'unverifiable' otherwise. */
-  private async checkableWorkspaceSchema(manager: EntityManager, workspaceId: string): Promise<string | null | 'unverifiable'> {
+  private async checkableWorkspaceSchema(manager: EntityManager, workspaceId: string, organisationId: string | null | undefined): Promise<string | null | 'unverifiable'> {
     try {
-      return await this.schemaResolver.resolve(manager, workspaceId);
+      return await this.schemaResolver.resolve(manager, workspaceId, organisationId);
     } catch (error) {
       if (!(error instanceof WorkspaceRoutingError)) throw error;
       const [{ present }] = await manager.query<Array<{ present: boolean }>>(

@@ -20343,3 +20343,64 @@ payslip was registered. That time is already shown as the document date and vers
 - **Not done here (needs SQL, owner first):** roles, role permissions, navigation-layout rows, AI conversations and AI action proposals get their ids from the column DEFAULT through hand-written INSERTs; making those app-made v7 would change SQL text, so they stay v4 until the owner approves the drafted statements (plan-docs d5 note).
 - **Guards unchanged:** the upgrade-command purity scan (`workspace-command-runner.spec.ts`) is byte-identical to main; no approved pure module imports `uuid`.
 - **Tests:** `standard-objects.spec.ts` (v7 + RFC variant for every inserted metadata id, references intact, stored v4 ids kept, v8 universal identifiers, creation wiring), `standard-objects-new-workspace.spec.ts` (workspace creation hands the sync a v7 factory), `standard-objects-new-workspace.integration.spec.ts` (a new workspace's metadata rows are all v7 in Postgres), `navigation-layout.validation.spec.ts` (v4 layout saved before still validates unchanged, v4/v7 mix, v7 record references, over-long ids still refused), `rab-front` `nav-item-id.spec.ts` (format, rule, v4 layout still loads, no inline randomUUID), `app-made-id-v7.spec.ts` (secrets stay random; `@IsUUID()` accepts v7 and v4, refuses a non-UUID).
+
+## 2027-01-01 — D-3: the workspace routing cache is ON by default in production (owner H50 / Q-D5, order 1 Jan 03:05; PR #631; one changed query, SQL-REVIEW §178 approved by the owner 1 Jan 08:10 (H233); `METADATA_L1_CACHE_ENABLED` stays OFF)
+
+- **What changed:** the production defaults only. `WORKSPACE_METADATA_CACHE_ENABLED` is `${WORKSPACE_METADATA_CACHE_ENABLED:-true}` in
+  `docker-compose.production.yml` and `docker-compose.external-db.yml` (the shared optional list, rab-api and rab-worker), and the
+  `runtime.env` template (`env/runtime.env.example`) carries `WORKSPACE_METADATA_CACHE_ENABLED=true` for the DigitalOcean stack
+  (`docker-compose.image.yml` does not commit the switch, so runtime.env decides there). The code default stays `false`
+  (`environment-variables.ts`, `env.validation.strict-booleans.spec.ts`), so tests, development and any stack that does not set it
+  keep the uncached path. Rollback: `WORKSPACE_METADATA_CACHE_ENABLED=false` (compose environment, or runtime.env on DigitalOcean),
+  then restart rab-api and rab-worker. When turning it back ON after time off, first run `cache:flush entitycache --environment production --actor-email <admin> --organisation <uuid>` (while the flag is off no
+  invalidation is written, so an entry cached before the switch-off could otherwise be served for up to 300 s; review N2).
+  Code changed with the review fixes below (LOW-1, LOW-2); one query changed (LOW-2, SQL-REVIEW §178, approved by the owner 1 Jan 08:10, H233; the owner also confirmed the 03:05 order covers H50's "after §6d" condition).
+- **Measured (ci-routing-cache-census.yaml, the statement census, 13 polled requests, median of 5 warm samples):** every cache off
+  169 DB statements, routing cache on 158 (−11, −6.5 %): −1 on each of the 11 requests that bind a workspace (the FORCE-RLS
+  `core.workspace_schema_registry` read), 0 on the two `/auth/capabilities` requests. DB→API bytes −8.1 % (about 350 B per request).
+  Transactions unchanged (24). Redis: +3 GETs per workspace request (routing epoch, kind epoch, the value). Wall time: no measurable
+  change on CI, where PostgreSQL and Redis are both local (247 ms vs 249 ms summed over the 13 medians).
+- **SECURITY TRADE-OFF (D-3, accepted by the owner as H50):**
+  - *Decision:* on a cache hit the registry read is skipped, so the registry's FORCE-RLS refusal (another organisation's GUCs
+    cannot read this workspace's registry row: `registry-missing`) is not a separate layer on that request.
+  - *What still stops wrong-tenant access:* (1) the workspace id comes only from the verified session, and live membership
+    (`resolve_membership_for_session` / `_for_user`) is resolved in PostgreSQL on every request, before the cache; (2) the schema
+    name is derived from the workspace id and compared with the cached name (ST-07), and the module floors are checked on the
+    cached value; (3) FORCE row RLS on every business table; (4) the service's `core.current_org()` predicate. The worker abuse
+    spec proves (3) and (4) with the flag on: the row's own schema bound with another organisation's GUCs advances 0 rows
+    (`worker-operations-abuse-cases.integration.spec.ts`, legs (a), (a') and (b)).
+  - *Staleness:* only READY outcomes are cached, every failure re-reads PostgreSQL, and every product state change that can make
+    a route wrong invalidates after its commit on every replica (C2: provisioning READY/FAILED, organisation suspension via the
+    global routing epoch, upgrade block/unblock and the cutover via the environment-wide epoch bump, ST-07/floor mismatches).
+    No product code deletes a registry row or drops a workspace schema.
+  - *Review fixes (separate security review of #631, PASS-WITH-NITS):*
+    - *LOW-1 (partial Redis failure → stale hit):* `CoreEntityCacheService.readEpoch` read an unreadable epoch as `'0'`, so a failed
+      epoch GET plus a working data GET could serve a `v0` value an invalidation had already made stale (within the 300 s TTL).
+      Now it returns null and `getOrFetch` / `resolveSchema` skip both the cached read and the write-back (PostgreSQL decides).
+      Regression: `workspace-metadata-cache.service.spec.ts` (the kind epoch and the routing epoch GET reject while a v0 value
+      is readable: fetch is called, nothing written).
+    - *LOW-2 (cross-schema write on a hit):* the cache key is the workspace id alone, so a context bound to organisation B with
+      workspace W of organisation A bound W's schema on a hit, and an INSERT with `organisation_id = B` passed `WITH CHECK`.
+      Now the routing read also selects `r.organisation_id`, the cached value stores it, and `SchemaResolverService.resolve`
+      takes the bound organisation (every product caller passes its context's): a hit for another organisation is refused
+      `registry-missing` (404, what the FORCE-RLS read answers) and dropped; a value without an organisation (older image) is
+      re-read from PostgreSQL; a caller that names no organisation never gets a cached value. Tests: the worker abuse spec's
+      write leg (org B's context, org A's cached workspace: refused, 0 rows written; the wrong-org read leg is now
+      `registry-missing` in BOTH modes), `workspace-metadata-cache.integration.spec.ts` (LOW-2 case), and the resolver unit spec
+      (mismatch, case, prefix, older value, no organisation, every product caller passes it).
+  - *Residual risk:* a manual database change to `core.workspace_schema_registry` or a workspace schema made outside the
+    application (operator SQL) is not seen until the entry expires (300 s TTL) or the cache is flushed with `cache:flush entitycache --environment production --actor-email <admin> --organisation <uuid>`. That command
+    bumps every `entitycache` epoch (scoped to that namespace only, it deletes nothing; the only cost is one extra database read
+    per cached kind on the next request); it is CLI only and audited.
+    The failure is closed, not a leak: the derived schema is the same workspace's, so a stale route can only fail (42P01) or hit
+    that workspace's own rows under row RLS. The first CI run showed exactly this with the test harness's raw-SQL cleanup
+    (a Worker discovery cycle failed with 42P01 on a dropped fixture schema). Runbook rule: after any manual registry or schema
+    change, run `cache:flush entitycache --environment production --actor-email <admin> --organisation <uuid>`. `REDIS_URL` stays shared with the migrate-on-start child, so its upgrade-time epoch bumps reach the
+    same cache (review N3, unchanged).
+  - *Reversal:* `WORKSPACE_METADATA_CACHE_ENABLED=false`; before turning it on again, run `cache:flush entitycache --environment production --actor-email <admin> --organisation <uuid>`.
+- **Tests (flag on, ci-routing-cache-census.yaml):** the worker abuse spec alone on an empty Redis database (H50's gate), the
+  server suites workspace-metadata-cache, workspace-routing-every-replica, core-entity-cache, metadata-l1-revocation,
+  organisation-isolation, workspace-membership-abuse-cases, manager-workspace-abuse-cases, connection-pool-context-isolation,
+  workspace-execution-context, workspace-command-runner, workspace-provisioning-owner-flow and storage-cleanup-correctness, and the
+  worker suites workspace-not-ready-skip and report-email-cancellation-audit. This workflow is not a required gate; the required
+  gates keep running the code default (off).
