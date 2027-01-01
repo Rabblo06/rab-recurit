@@ -88,7 +88,8 @@ services:
       AI_ENABLED: ${AI_ENABLED:-false}
       REDIS_URL: redis://:${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD (32+ characters, hex only, openssl rand -hex 32)}@rab-redis:6379
       # Notification unread-count cache: ON by default (owner 1 Jan 2027 12:30, replacing R6 "stays off"). Emergency off:
-      # NOTIFICATION_UNREAD_CACHE_ENABLED=false, then restart rab-api and rab-worker.
+      # NOTIFICATION_UNREAD_CACHE_ENABLED=false in the interpolation environment, then recreate the API and worker containers
+      # (`up -d --force-recreate`; `docker compose restart` keeps the old environment).
       NOTIFICATION_UNREAD_CACHE_ENABLED: ${NOTIFICATION_UNREAD_CACHE_ENABLED:-true}
       STORAGE_DRIVER: S3
       STORAGE_KEY_PREFIX: production
@@ -168,7 +169,8 @@ services:
       AI_ENABLED: ${AI_ENABLED:-false}
       REDIS_URL: redis://:${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD (32+ characters, hex only, openssl rand -hex 32)}@rab-redis:6379
       # Notification unread-count cache: ON by default (owner 1 Jan 2027 12:30, replacing R6 "stays off"). Emergency off:
-      # NOTIFICATION_UNREAD_CACHE_ENABLED=false, then restart rab-api and rab-worker.
+      # NOTIFICATION_UNREAD_CACHE_ENABLED=false in the interpolation environment, then recreate the API and worker containers
+      # (`up -d --force-recreate`; `docker compose restart` keeps the old environment).
       NOTIFICATION_UNREAD_CACHE_ENABLED: ${NOTIFICATION_UNREAD_CACHE_ENABLED:-true}
       STORAGE_DRIVER: S3
       STORAGE_KEY_PREFIX: production

@@ -20322,17 +20322,23 @@ Reversal:   add the Cloudflare IP rule or Cloudflare Access back.
 - **What changed:** the DEFAULT of five switches, nowhere their logic. `AUTH_CONTEXT_CACHE_ENABLED`, `USER_SESSION_CACHE_ENABLED`,
   `CORE_ENTITY_CACHE_ENABLED`, `WORKSPACE_METADATA_CACHE_ENABLED` and `NOTIFICATION_UNREAD_CACHE_ENABLED` are `true` in the code
   (`environment-variables.ts`), `${KEY:-true}` in `docker-compose.production.yml` and `docker-compose.external-db.yml` (the shared
-  optional list, rab-api and rab-worker), `NOTIFICATION_UNREAD_CACHE_ENABLED: ${...:-true}` in the development, qa and local-build
-  compose files, and `KEY=true` in the `runtime.env` template of the DigitalOcean stack. `docker-compose.image.yml` now commits none
-  of the six: its committed `NOTIFICATION_UNREAD_CACHE_ENABLED` line was removed, because a compose `environment:` entry overrides
-  `runtime.env` and would have made that cache's emergency off there a compose.env edit instead. D-3's "the code default stays
+  optional list, rab-api and rab-worker), `NOTIFICATION_UNREAD_CACHE_ENABLED: ${...:-true}` in the qa and local-build compose
+  files, and `KEY=true` in the `runtime.env` template of the DigitalOcean stack. `docker-compose.image.yml` (DigitalOcean) and the
+  development `docker-compose.yml` now commit none of the six: their committed `NOTIFICATION_UNREAD_CACHE_ENABLED` lines were
+  removed, because a compose `environment:` entry overrides the `env_file` (`runtime.env`, `rab-server/.env`) and would have
+  silently defeated that cache's emergency off there. D-3's "the code default stays
   false" and H204's "session cache off for 2 Jan" are superseded. The integration suites run the code default, so every required
   gate now exercises the cached paths (before, only the specs that set a switch did). Pinned by
   `env.validation.cache-defaults.spec.ts` (defaults, each switch off alone, the compose and runtime.env lines),
   `env.validation.strict-booleans.spec.ts`, `notification-unread-cache-default.spec.ts` and the external-db lint.
-- **Emergency off (runbook):** set that cache's key to `false` in `runtime.env` (DigitalOcean; the compose environment elsewhere),
-  then restart rab-api and rab-worker. One key, one cache; PostgreSQL is the authority either way and no data migration is
-  needed. Turning `WORKSPACE_METADATA_CACHE_ENABLED` on again after time off: first `cache:flush entitycache --environment
+- **Emergency off (runbook):** set that cache's key to `false` in `/etc/crewflow/secrets/runtime.env` (DigitalOcean; the
+  interpolation environment for production.yml / external-db.yml), then RECREATE both services:
+  `docker compose --env-file /etc/crewflow/compose.env -f docker-compose.image.yml -f digitalocean/docker-compose.digitalocean.yml up -d --force-recreate --no-deps rab-api rab-worker`.
+  Never `docker compose restart`: it keeps the old environment, so the cache would silently stay on (security review of #636).
+  One key, one cache, with one exception: while `USER_SESSION_SNAPSHOT_CACHE_ENABLED=true`, switching `USER_SESSION_CACHE_ENABLED`
+  off alone refuses to boot (env.validation.ts:134-135), so set both to `false` (the template leaves the snapshot cache unset,
+  i.e. off, and the pin spec checks that). PostgreSQL is the authority either way and no data migration is needed. Also in
+  DIGITALOCEAN.md §8. Turning `WORKSPACE_METADATA_CACHE_ENABLED` on again after time off: first `cache:flush entitycache --environment
   production --actor-email <admin> --organisation <uuid>` (D-3, review N2).
 - **H153 with the caches on (unchanged code; now on the default path):**
   - *Revoke, then delete, with the error surfaced:* `assertSignOutCacheCleared` (sign-out-cache-check.ts:35-39) waits for this
@@ -20356,9 +20362,9 @@ Reversal:   add the Cloudflare IP rule or Cloudflare Access back.
   metadata-l1-cache.service.ts:41), so a revoked permission or role is never served from it. But `flushEntityCache`
   (entity-cache-flush.ts:109-134) only INCRs the Redis epochs and never publishes the L1 invalidation message; only
   `CoreEntityCacheService.invalidate` does (core-entity-cache.service.ts:304). `flushEntityCache` is the migrate-on-start
-  upgrade bump and the workspace upgrade-block / HWS-cutover `flushBlockCache` (migrate-on-start.ts:470-471, 549) and the
-  operator's `cache:flush entitycache`. A process that keeps running while another one does that (rab-worker while rab-api restarts
-  and migrates, a second replica, the API while a CLI sets a block) keeps serving its L1 copy of a READY
+  workspace upgrade-block / HWS-cutover `flushBlockCache` (migrate-on-start.ts:470-471), the after-apply bump
+  (migrate-on-start.ts:549) and the operator's `cache:flush entitycache`. A process that keeps running while another one does
+  that (rab-worker while rab-api restarts and migrates, or a second replica) keeps serving its L1 copy of a READY
   `workspace_schema_resolution` (core-entity-cache.service.ts:230-232) for up to `METADATA_L1_CACHE_TTL_MS` (2 s, at most 5 s).
   The upgrade-block and cutover refusal (`isUpgradeBlocked` / `cutoverStateRefused`, schema-resolver.service.ts:146) runs only on
   a fetch, so for that window such a process can still route to a blocked or mid-cutover workspace. The repository treats exactly
@@ -20370,10 +20376,19 @@ Reversal:   add the Cloudflare IP rule or Cloudflare Access back.
 - **Residual risk (the five on):** the trade-offs already accepted per cache are now the default: the D-3 routing trade-off (H50;
   wrong-tenant protection rests on live membership, row RLS and `core.current_org()`, and a manual registry change needs
   `cache:flush entitycache`), C1's at-most-60 s entry with liveness still read from PostgreSQL every request (H19), and the
-  display-only core-entity and unread-badge caches (at most their epoch TTL after a missed invalidation). A deploy that wants the
+  display-only core-entity and unread-badge caches (at most their epoch TTL after a missed invalidation). One such display gap
+  is now live by default: the isolated workspace provisioner writes `schema_status = 'READY'` with no Redis access, so an
+  ordinary cached `getMine()` can show a workspace as still being prepared for up to the entity-cache TTL (300 s); the
+  preparation screen's poll reads fresh (`GET /manager-workspaces/me?fresh=1`, `skipCache`), so sign-up is not blocked
+  (manager-workspace-fresh-poll.integration.spec.ts covers both paths). Display only, never an access decision. Every worker
+  restart and CLI run also runs the session cache's scoped reconnect clear (user-session-cache.service.ts:165), which only
+  deletes: a cost, not a risk. A deploy that wants the
   old behaviour must now set a switch to `false` explicitly; an environment that omits it gets the cache. `USER_SESSION_SNAPSHOT_CACHE_ENABLED`
   (owner H47) is not part of this decision and stays off; with C1 on by default, setting it true alone is now accepted at boot.
 - **Tests:** every required gate runs the suites with the five caches on (the code default); isolation and abuse suites
   (organisation-isolation, workspace-membership-abuse-cases, manager-workspace-abuse-cases, connection-pool-context-isolation, the
-  session suites, and the worker's worker-operations-abuse-cases, H50's gate) run unchanged with them on. The one spec that relied
-  on unset meaning off (user-session-cache-performance's OFF leg) now sets `false` explicitly. No assertion was weakened or removed.
+  session suites, and the worker's worker-operations-abuse-cases, H50's gate) run unchanged with them on. Two specs relied on
+  unset meaning off: user-session-cache-performance's OFF leg now sets `false` explicitly, and manager-workspace-fresh-poll now
+  runs its skipCache legs on the default (cached) path and its uncached leg in its own app with `CORE_ENTITY_CACHE_ENABLED=false`.
+  The routing-cache census workflow's off leg now also pins `NOTIFICATION_UNREAD_CACHE_ENABLED=false`. No assertion was weakened
+  or removed.

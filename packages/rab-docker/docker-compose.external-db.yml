@@ -181,8 +181,11 @@ x-crewflow-optional-env: &optional-env
   # Needs WORKSPACE_BASE_DOMAIN.
   WORKSPACE_HOST_ROUTING_ENABLED: ${WORKSPACE_HOST_ROUTING_ENABLED:-false}
   # -- Redis-backed caches: ON by default (owner 1 Jan 2027 12:30, "caches on by default, like Twenty"; replaces H204
-  # "session cache off for 2 Jan"). Each switch stays as the EMERGENCY OFF: set that key to false (runtime.env on
-  # DigitalOcean), then restart rab-api and rab-worker. METADATA_L1_CACHE_ENABLED is the one exception (stays off, below). --
+  # "session cache off for 2 Jan"). Each switch stays as the EMERGENCY OFF: set that key to false in the interpolation
+  # environment, then RECREATE rab-api and rab-worker (`up -d --force-recreate --no-deps rab-api rab-worker`; never
+  # `docker compose restart`, which keeps the old environment). Turning USER_SESSION_CACHE_ENABLED off while
+  # USER_SESSION_SNAPSHOT_CACHE_ENABLED=true refuses to boot: turn that off too. METADATA_L1_CACHE_ENABLED is the one
+  # exception (stays off, below). --
   AUTH_CONTEXT_CACHE_ENABLED: ${AUTH_CONTEXT_CACHE_ENABLED:-true}
   # C1 session cache (measured saving H14/H50: -2 statements per web cookie request on a hit; liveness is still checked in
   # PostgreSQL every request; a failed sign-out delete answers 503 SIGN_OUT_CACHE_NOT_CLEARED, H153).
@@ -200,8 +203,7 @@ x-crewflow-optional-env: &optional-env
   METADATA_L1_CACHE_TTL_MS: ${METADATA_L1_CACHE_TTL_MS:-2000}
   METADATA_L1_CACHE_MAX_ENTRIES: ${METADATA_L1_CACHE_MAX_ENTRIES:-5000}
   METADATA_L1_CACHE_MAX_BYTES: ${METADATA_L1_CACHE_MAX_BYTES:-8388608}
-  # Notification unread-count cache: ON by default (owner 1 Jan 2027 12:30, replacing R6 "stays off"). Emergency off:
-  # NOTIFICATION_UNREAD_CACHE_ENABLED=false, then restart rab-api and rab-worker.
+  # Notification unread-count cache: ON by default (owner 1 Jan 2027 12:30, replacing R6 "stays off"); emergency off as above.
   NOTIFICATION_UNREAD_CACHE_ENABLED: ${NOTIFICATION_UNREAD_CACHE_ENABLED:-true}
   # -- Realtime (OFF; enabling it is a separate owner decision). The interval must be the same on both services (J2). It is
   # the publisher's SAFETY SWEEP (idle-quiet B1): a committed event wakes the publisher through BullMQ within about 1 s. --

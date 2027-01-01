@@ -24,7 +24,8 @@ import { businessTable } from './helpers/hws-fixtures';
  * database sent to the API on the wire (pg protocol bytes, after TLS), sequentially, one request at a time.
  *
  *   RUN_AUTH_CENSUS=true AUTH_CENSUS_OUT=<file.json> npx jest auth-statement-census.integration.spec.ts --runInBand
- *   AUTH_CENSUS_CACHES=on additionally turns on the four existing caches (production keeps them off).
+ *   AUTH_CENSUS_CACHES=on additionally turns on the four existing caches (their code default is on since 1 Jan 2027, so a
+ *   run that wants them off sets each to false, as ci-routing-cache-census.yaml does).
  *
  * D-3 (owner 2027-01-01, the routing cache off versus on): each request also records the Redis commands it sent (ioredis
  * Redis.prototype.sendCommand, command names only, never keys or values; a pipeline's commands share one round trip) and
@@ -53,7 +54,17 @@ const background: string[] = [];
 // D-3: Redis commands per request (names only) and the ones sent outside any request (BullMQ, epoch bumps, ...).
 const redisByRequest = new Map<string, string[]>();
 let redisBackground = 0;
-const CACHE_SWITCHES = ['AUTH_CONTEXT_CACHE_ENABLED', 'USER_SESSION_CACHE_ENABLED', 'CORE_ENTITY_CACHE_ENABLED', 'WORKSPACE_METADATA_CACHE_ENABLED', 'METADATA_L1_CACHE_ENABLED'] as const;
+const CACHE_SWITCHES = [
+  'AUTH_CONTEXT_CACHE_ENABLED',
+  'USER_SESSION_CACHE_ENABLED',
+  'CORE_ENTITY_CACHE_ENABLED',
+  'WORKSPACE_METADATA_CACHE_ENABLED',
+  'NOTIFICATION_UNREAD_CACHE_ENABLED',
+  'METADATA_L1_CACHE_ENABLED',
+] as const;
+/** Owner 1 Jan 2027 12:30: every switch above defaults ON except METADATA_L1 (strict booleans: unset or empty = default). */
+const switchOn = (k: (typeof CACHE_SWITCHES)[number]): boolean =>
+  k === 'METADATA_L1_CACHE_ENABLED' ? process.env[k] === 'true' : process.env[k] !== 'false';
 
 /* eslint-disable @typescript-eslint/no-var-requires */
 const pg = require('pg');
@@ -308,7 +319,7 @@ describeIfEnabled('auth-cache phase 1: statement census per polled request', () 
     await sql("SELECT 'census-marker-end'");
     const out = process.env.AUTH_CENSUS_OUT ?? `${process.cwd()}/../../.audit/auth-census/census-${CACHES_ON ? 'on' : 'off'}.json`;
     mkdirSync(out.replace(/[\\/][^\\/]+$/, ''), { recursive: true });
-    const switches = Object.fromEntries(CACHE_SWITCHES.map((k) => [k, process.env[k] === 'true']));
+    const switches = Object.fromEntries(CACHE_SWITCHES.map((k) => [k, switchOn(k)]));
     writeFileSync(out, JSON.stringify({ cachesOn: CACHES_ON, switches, samples: SAMPLES, capturedInWindow, backgroundTotal: background.length, redisBackground, results }, null, 2));
     for (const r of results) expect(r.status).toBe(200);
   });

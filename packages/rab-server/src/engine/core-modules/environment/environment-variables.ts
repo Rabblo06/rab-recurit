@@ -412,7 +412,8 @@ export class EnvironmentVariables {
    *
    * Code-level default is `true` (owner decision 1 Jan 2027 12:30, "caches on by default, like Twenty"; replaces H204).
    * This flag is now the EMERGENCY OFF: `AUTH_CONTEXT_CACHE_ENABLED=false` in the environment (runtime.env on DigitalOcean),
-   * then restart rab-api and rab-worker, and every request takes the PostgreSQL-only path again. The test suites run with
+   * then RECREATE rab-api and rab-worker (`up -d --force-recreate --no-deps rab-api rab-worker`; `docker compose restart`
+   * keeps the old environment), and every request takes the PostgreSQL-only path again. The test suites run with
    * this default, so CI exercises the cached path; a spec that needs the uncached path sets the flag explicitly.
    */
   @IsOptional()
@@ -428,7 +429,8 @@ export class EnvironmentVariables {
    * independently toggleable; neither implies the other.
    *
    * Code-level default is `true` (owner decision 1 Jan 2027 12:30; replaces H204 "session cache off for 2 Jan"); the
-   * flag stays as the emergency off (`false`, then restart rab-api and rab-worker). Its own exit gate passed: 8/8 dedicated
+   * flag stays as the emergency off (`false`, then recreate rab-api and rab-worker, never `docker compose restart`; with
+   * USER_SESSION_SNAPSHOT_CACHE_ENABLED=true set that false too, or boot refuses). Its own exit gate passed: 8/8 dedicated
    * cache tests (cold MISS, warm HIT, revoked-despite-HIT, forged-stale-entry rejection, cross-session isolation, Redis
    * outage fallback, concurrent cold fill, mobile-path non-interference), the cookie-auth + P1E/P1F regression sweep, the
    * auth unit tests, plus a measured OFF-vs-ON benchmark (p50 15ms→10ms, p95 18ms→12ms). H153 still holds with it on:
@@ -481,7 +483,7 @@ export class EnvironmentVariables {
    *
    * Independently toggleable from every other cache flag in this file — none of the others gate
    * this one, and this one never gates any of them. Code-level default `true` (owner decision 1 Jan 2027
-   * 12:30); `false` is the emergency off (then restart rab-api and rab-worker).
+   * 12:30); `false` is the emergency off (then recreate rab-api and rab-worker, never `docker compose restart`).
    */
   @IsOptional()
   @Type(() => String)

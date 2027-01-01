@@ -51,14 +51,29 @@ describe('caches on by default (owner 1 Jan 2027 12:30), each switch an emergenc
     expect(lines.filter((l) => l.startsWith(`${L1}:`))).toEqual([`${L1}: \${${L1}:-false}`]);
   });
 
-  it('docker-compose.image.yml (DigitalOcean) commits none of the six, so runtime.env decides and its emergency off works', () => {
-    const lines = activeLines('docker-compose.image.yml');
-    for (const key of [...ON_BY_DEFAULT, L1]) expect(lines.filter((l) => l.startsWith(`${key}:`))).toEqual([]);
-  });
+  // A committed `environment:` line overrides the env_file (runtime.env / rab-server/.env), which would silently defeat the
+  // emergency off there (security review of #636).
+  it.each(['docker-compose.image.yml', 'digitalocean/docker-compose.digitalocean.yml', 'docker-compose.yml'])(
+    '%s commits none of the six, so the env file decides and its emergency off works',
+    (file) => {
+      const lines = activeLines(file);
+      for (const key of [...ON_BY_DEFAULT, L1]) expect({ file, key, lines: lines.filter((l) => l.startsWith(`${key}:`)) }).toEqual({ file, key, lines: [] });
+    },
+  );
 
-  it('the runtime.env template sets the five to true and leaves L1 unset', () => {
+  it('the runtime.env template sets the five to true, leaves L1 unset, and keeps the snapshot cache off', () => {
     const lines = activeLines('env/runtime.env.example');
     for (const key of ON_BY_DEFAULT) expect(lines.filter((l) => l.startsWith(`${key}=`))).toEqual([`${key}=true`]);
     expect(lines.filter((l) => l.startsWith(`${L1}=`))).toEqual([]);
+    // USER_SESSION_SNAPSHOT_CACHE_ENABLED=true would make USER_SESSION_CACHE_ENABLED=false (the emergency off) refuse to boot.
+    const snapshot = lines.filter((l) => l.startsWith('USER_SESSION_SNAPSHOT_CACHE_ENABLED='));
+    expect(snapshot.every((l) => l === 'USER_SESSION_SNAPSHOT_CACHE_ENABLED=false')).toBe(true);
+  });
+
+  it('the session cache emergency off boots when the snapshot cache is off, and the pairing rule is still enforced', () => {
+    expect(validate({ ...base, USER_SESSION_CACHE_ENABLED: 'false' }).USER_SESSION_CACHE_ENABLED).toBe(false);
+    expect(() => validate({ ...base, USER_SESSION_CACHE_ENABLED: 'false', USER_SESSION_SNAPSHOT_CACHE_ENABLED: 'true' })).toThrow(
+      /USER_SESSION_SNAPSHOT_CACHE_ENABLED=true requires USER_SESSION_CACHE_ENABLED=true/,
+    );
   });
 });

@@ -517,10 +517,11 @@ services:
       # Turned on, AI also needs ANTHROPIC_API_KEY and the budgets in runtime.env, a platform admin switching the
       # organisation on in Settings -> AI (every organisation starts OFF), and a model the build approves for production.
       AI_ENABLED: ${AI_ENABLED:-false}
-      # Caches (owner 1 Jan 2027 12:30, "caches on by default, like Twenty"): not committed here, so runtime.env decides for
-      # all of them (the code default is on). Emergency off: that key =false in runtime.env, then restart rab-api and
-      # rab-worker. NOTIFICATION_UNREAD_CACHE_ENABLED left this list for the same reason (a committed line would override
-      # runtime.env).
+      # Caches (owner 1 Jan 2027 12:30, "caches on by default, like Twenty"): none is committed here, so runtime.env decides
+      # for all of them (the code default is on); a committed line would override runtime.env, which is why
+      # NOTIFICATION_UNREAD_CACHE_ENABLED left this list. Emergency off: that key =false in runtime.env, then RECREATE both
+      # (`$C up -d --force-recreate --no-deps rab-api rab-worker`, $C as in digitalocean/docker-compose.digitalocean.yml;
+      # never `docker compose restart`, which keeps the old environment).
       STORAGE_DRIVER: S3
       STORAGE_KEY_PREFIX: production
       S3_FORCE_PATH_STYLE: "true"
@@ -658,10 +659,11 @@ services:
       RAB_RUNTIME_ENV: production
       # AI: compose.env's AI_ENABLED, default false, the same expression as rab-api (see there).
       AI_ENABLED: ${AI_ENABLED:-false}
-      # Caches (owner 1 Jan 2027 12:30, "caches on by default, like Twenty"): not committed here, so runtime.env decides for
-      # all of them (the code default is on). Emergency off: that key =false in runtime.env, then restart rab-api and
-      # rab-worker. NOTIFICATION_UNREAD_CACHE_ENABLED left this list for the same reason (a committed line would override
-      # runtime.env).
+      # Caches (owner 1 Jan 2027 12:30, "caches on by default, like Twenty"): none is committed here, so runtime.env decides
+      # for all of them (the code default is on); a committed line would override runtime.env, which is why
+      # NOTIFICATION_UNREAD_CACHE_ENABLED left this list. Emergency off: that key =false in runtime.env, then RECREATE both
+      # (`$C up -d --force-recreate --no-deps rab-api rab-worker`, $C as in digitalocean/docker-compose.digitalocean.yml;
+      # never `docker compose restart`, which keeps the old environment).
       STORAGE_DRIVER: S3
       STORAGE_KEY_PREFIX: production
       S3_FORCE_PATH_STYLE: "true"

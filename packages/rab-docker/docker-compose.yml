@@ -394,9 +394,10 @@ services:
       # The env validator refuses event without global, so the API takes the same pair (its claim mode is otherwise unused).
       WORKER_CLAIM_MODE: ${WORKER_CLAIM_MODE:-per_scope}
       REDIS_URL: redis://:${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD in packages/rab-docker/.env (32+ characters, hex only, openssl rand -hex 32)}@redis:6379
-      # Notification unread-count cache: ON by default (owner 1 Jan 2027 12:30, replacing R6 "stays off"). Emergency off:
-      # NOTIFICATION_UNREAD_CACHE_ENABLED=false, then restart rab-api and rab-worker.
-      NOTIFICATION_UNREAD_CACHE_ENABLED: ${NOTIFICATION_UNREAD_CACHE_ENABLED:-true}
+      # Caches (owner 1 Jan 2027 12:30, "caches on by default, like Twenty"): none is committed here, so ../rab-server/.env
+      # (env_file) decides and the code default is on. A committed line would override .env, so NOTIFICATION_UNREAD_CACHE_ENABLED
+      # left this list. To switch one off: KEY=false in ../rab-server/.env, then recreate the containers
+      # (`docker compose up -d --force-recreate server worker`; `docker compose restart` keeps the old environment).
       # Workspace host routing + registry-backed origin trust — DEVELOPMENT ONLY (waves 2+3 integration, owner-approved dev
       # rollout 2026-10-23; WAVE3_LANE_H_REPORT.md §6). Open http://<label>.localhost:5173 (Chrome/Edge resolve *.localhost
       # to loopback); the front proxies /rest same-origin (VITE_API_PROXY_TARGET below), so the API sees that Host. Origin
@@ -516,9 +517,10 @@ services:
       WORKER_SCHEDULER: bullmq
       BULLMQ_PREFIX: ${BULLMQ_PREFIX:-}
       REDIS_URL: redis://:${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD in packages/rab-docker/.env (32+ characters, hex only, openssl rand -hex 32)}@redis:6379
-      # Notification unread-count cache: ON by default (owner 1 Jan 2027 12:30, replacing R6 "stays off"). Emergency off:
-      # NOTIFICATION_UNREAD_CACHE_ENABLED=false, then restart rab-api and rab-worker.
-      NOTIFICATION_UNREAD_CACHE_ENABLED: ${NOTIFICATION_UNREAD_CACHE_ENABLED:-true}
+      # Caches (owner 1 Jan 2027 12:30, "caches on by default, like Twenty"): none is committed here, so ../rab-server/.env
+      # (env_file) decides and the code default is on. A committed line would override .env, so NOTIFICATION_UNREAD_CACHE_ENABLED
+      # left this list. To switch one off: KEY=false in ../rab-server/.env, then recreate the containers
+      # (`docker compose up -d --force-recreate server worker`; `docker compose restart` keeps the old environment).
       # Same workspace-host pair as the server (DEVELOPMENT ONLY): the shared validator refuses origin trust without host
       # routing, and the worker builds workspace-aware invitation links from the base domain.
       WORKSPACE_BASE_DOMAIN: localhost:5173
