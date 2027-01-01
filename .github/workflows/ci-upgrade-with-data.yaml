@@ -8,7 +8,8 @@ name: ci-upgrade-with-data
 #                            the first production deploy, then one leg per listed commit).
 #   TO (new version)         this commit.
 #
-# One job per FROM, on one disposable PostgreSQL (random, masked credentials; loopback only):
+# One job per FROM and PostgreSQL major (16, 17, 18), each on its own disposable PostgreSQL (random, masked credentials;
+# loopback only):
 #   1. FROM builds the database the owner-login way (its own provider SQL + migrate child + head-state checks: ci-db).
 #   2. FROM seeds it through its own application code (live/seed-live-e2e.ts: several organisations, workspaces, staff,
 #      shifts, offers, attendance, payroll, audit).
@@ -111,13 +112,17 @@ jobs:
 
   upgrade:
     needs: plan
-    name: upgrade with data (from ${{ matrix.leg.why }} ${{ matrix.leg.from }})
+    name: upgrade with data (from ${{ matrix.leg.why }} ${{ matrix.leg.from }}, PostgreSQL ${{ matrix.pg }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         leg: ${{ fromJSON(needs.plan.outputs.legs) }}
+        # Owner rule: tests run on PostgreSQL 16, 17 and 18. Every FROM leg on each major (the pinned
+        # .github/ci-images/postgres-<major> images, through the disposable-postgres action); fail-fast off so one major
+        # failing still reports the others.
+        pg: ['16', '17', '18']
     services:
       redis:
         # redis:7-alpine index digest, read 2026-11-18 (7.4.12); equal to .github/ci-images/redis (Dependabot renews both)
@@ -143,6 +148,8 @@ jobs:
           git worktree add --detach "$UWD/from" "$FROM_SHA"
           echo "FROM $(git -C "$UWD/from" log -1 --format='%h %s') | TO $(git log -1 --format='%h %s')"
       - uses: ./.github/actions/disposable-postgres
+        with:
+          postgres-major: ${{ matrix.pg }}
       # ---- FROM: build, seed, record ----
       - name: FROM / install and build the libraries its migrate child and seed import
         working-directory: ${{ runner.temp }}/uwd/from
@@ -226,9 +233,10 @@ jobs:
         if: always()
         env:
           WHY: ${{ matrix.leg.why }}
+          PG_MAJOR: ${{ matrix.pg }}
         run: |
           {
-            echo "### Upgrade with data: FROM \`${FROM_SHA:0:12}\` (${WHY}) TO \`$(git rev-parse --short=12 HEAD)\`"
+            echo "### Upgrade with data: FROM \`${FROM_SHA:0:12}\` (${WHY}) TO \`$(git rev-parse --short=12 HEAD)\` on PostgreSQL ${PG_MAJOR}"
             echo '```'
             cat "$UWD/compare.txt" 2> /dev/null || echo 'compare-facts did not run'
             grep -h 'upgrade-with-data' "$UWD/assert-rls.txt" 2> /dev/null || echo 'assert-rls.sql did not run'
@@ -238,7 +246,7 @@ jobs:
         if: always()
         with:
           # Facts only (table names, organisation slugs, counts, md5 of ids): never the seed or upgrade logs.
-          name: upgrade-with-data-facts-${{ matrix.leg.why }}-${{ matrix.leg.from }}
+          name: upgrade-with-data-facts-${{ matrix.leg.why }}-${{ matrix.leg.from }}-pg${{ matrix.pg }}
           path: |
             ${{ runner.temp }}/uwd/facts-before.txt
             ${{ runner.temp }}/uwd/facts-after.txt
