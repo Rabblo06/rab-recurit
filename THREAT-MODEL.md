@@ -17579,6 +17579,82 @@ entry above.
     - integration: the refusal under the switch with the code not spent, the switch-on race on a real row lock, sign
       out everywhere (the calling token, a web cookie session and a mobile refresh token all 401), issuer step-up on both routes, admin → admin end to end, soft delete removing all codes.
 
+## 2026-12-28 — iPhone app polls honour a 503's Retry-After as a floor under the backoff (B1, Phase B; parity with #576; owner H164 yes; owner 1 Jan 2027 16:00: fourth of the four venue-rush PRs)
+
+- **Surface:** `packages/rab-iphone/Crewflow/Core/Networking/APIError.swift` (`.server(status:retryAfterSeconds:)`, the
+  new field defaulting to nil; `APIError.from` fills it for a 503 only, through `RetryAfter.unavailableSeconds`),
+  `Core/Networking/APIClient.swift` (`retriesOnce(after:)`, G1) and `Core/Polling/PollScheduler.swift`
+  (`PollFailure.unavailableFloor`, `unavailableFloor`, `nextDelay`; `serverWaitEnds`, `deferForServerWait`, G2). No
+  server, limit, timeout or session change.
+- **Rule (the same as the staff app's #576):** a poll that fails with 503 and a readable `Retry-After` is still an
+  ordinary failure (same backoff, same failure count), but the next run is never earlier than the server's value;
+  above the backoff it is jittered only later (as a 429's wait). The backoff is unchanged: doubling factors 2/4/8/16 ×
+  the poll interval (30 s → 60/120/240/300 s), ±20 % jitter, cap 5 min, Retry-After floor. Any other status, or a 503
+  without a readable header, keeps the current backoff exactly (outside a running wait, see Opt-2). The 429 timer is
+  never earlier than before and stays within the same upper bound (R to 1.2 R); drawing random twice (the backoff and
+  the rest of the wait, `schedule`) can make it slightly later on average, and can raise a 503 whose floor sits just
+  under the backoff a little (e.g. 60 s to about 64 s). A 503 still never signs
+  anyone out (`endsSession` false; a 503 refresh keeps the tokens).
+- **Renewal path (the #576 P1-C question):** a 503 on `/auth/refresh` is mapped by the same `APIError.from`, and
+  `SessionGate.refresh` passes the error through unchanged, so a poll whose request needed a refresh gets the same
+  floor (`testRefresh503WithRetryAfterKeepsTheSession`). The realtime refresh-ahead makes one attempt per half token
+  lifetime and never loops; the stream's own reconnect already honours a 503 `Retry-After`. No change needed there.
+- **G1, no automatic re-send inside the wait (the gap web #597 found):** `APIClient.send` re-sends a repeat-safe call
+  (every GET, every `.backgroundPoll`) once, 0.5 s after a transient failure, and a 503 is transient. A 503 carrying a
+  readable `Retry-After` is now never re-sent there: the failure goes straight to the poll's floor. Offline, timeout,
+  408, 502, 504 and a 503 without the header keep the single retry exactly as before.
+- **G2, no visible / resume run inside the wait:** becoming visible (`setVisible(true)`) or returning to the foreground
+  (`setForeground(true)` with `refreshOnResume`) used to run at once, ignoring both a 429's and a 503's wait (review
+  I-2, pre-existing for 429). While the server's wait is still running (`serverWaitEnds`, a monotonic clock that can
+  only over-count), the scheduler now re-arms its timer for what is left of it instead of running; once it has passed,
+  it runs at once as before. The re-armed run gets up to +20 % of the wait's length as jitter, only ever later, so
+  phones do not all return the moment the window ends (Opt-1). A failure inside a running wait never shortens it: one
+  without a wait (e.g. a pull-to-refresh that gets a 500) or with a shorter one keeps the running wait, and the
+  timer does not fire before it ends either (Opt-2). Pull-to-refresh (`refreshNow`) itself is unchanged: it is the
+  person's explicit action.
+- **Known limit, G2 does not cover the screens' own resume refreshes:** all four app schedulers are built with
+  `refreshOnResume: false` (`StaffClockScreen` `teamPoll`, `StaffRootView` `reconcilePoll`, `VMSentShiftsScreen` `poll`,
+  `VMTeamsView` `poll`), so on a real background return (`ResumeGate`) their owners refresh by other means
+  (`StaffStore.refreshOnResume`, `StaffClockScreen`'s resume refresh, `VMTeamsView.load`,
+  `VenueManagerStore.refreshOnResume`) and those calls do not consult the scheduler's wait. G2 reaches them only
+  through `setVisible`, which `StaffClockScreen`, `VMSentShiftsScreen` and `VMTeamsView` call; for `StaffRootView`'s
+  `reconcilePoll` only the timer rules (the floor and Opt-2) apply. A resume refresh still happens at most once per real return to
+  the app.
+- **Known limit, G3 (not in this PR; owner question, it touches attendance sync timing):** `OfflineSyncEngine`
+  (`Features/Staff/OfflineSync/OfflineSyncEngine.swift`, the `default:` branch after a failed batch) treats a 503 as an
+  ordinary failure, so it backs off 1/2/4/8… s and ignores a 503's `Retry-After`; a 429's is honoured (capped at
+  900 s). Punches are never changed or lost by this, only re-sent sooner than the server asked.
+- **The header is untrusted input:** 0, negative or a past date → 1 s; unreadable (`soon`, `1.5`, `5s`, `1e3`, a
+  number too big for `Int`, a malformed date, empty) → ignored; capped at the scheduler's existing `maxBackoff` (5 min;
+  the wait is then at most 5 min plus up to 20 % jitter).
+- **Actor → action → consequence considered:** *`Retry-After: 999999999` or a date days ahead on a 503* → at most
+  5 min plus up to 20 % jitter, then a poll; *a short value* → the ordinary backoff (never faster polling); *garbage*
+  → ignored.
+- **Reference check (owner 1 Jan 16:00: Element/Matrix; behaviour only, no code copied):** the Matrix Client-Server
+  spec (v1.10+) deprecates the body's `retry_after_ms` in favour of the `Retry-After` header. matrix-ios-sdk
+  (`MatrixSDK/Utils/MXHTTPClient.m`) waits exactly the server's `retry_after_ms` on `M_LIMIT_EXCEEDED`, but rejects
+  values of 20 s or more and never reads the header or a date; its no-response retries back off about 2/4/8 s plus
+  jitter. matrix-rust-sdk, used by Element X iOS (`crates/matrix-sdk/src/http_client/native.rs`,
+  `crates/matrix-sdk/src/error.rs`), treats 429 and 503 (among others) as transient, uses the server's wait in place
+  of its backoff (500 ms to 60 s, no jitter), falls back to the backoff for a missing or past value, and sets no cap.
+  Crewflow keeps the stricter combination: the server's value is a floor (never sooner, unlike matrix-rust-sdk), both
+  header forms are read, garbage is ignored, and the value is capped at the existing 5 minutes so a bad header cannot
+  park polling.
+- **Tests (NOT run locally: no macOS here; ci-iphone is the test):**
+  `NetworkingTests.testA503CarriesItsRetryAfterAndNothingElseDoes` (5 → 5; −3/0/past → 1; nil/empty/`soon`/`1.5` → none;
+  HTTP date → 90; 500/502 → none; still transient, never a sign-out, generic message; 429 unchanged),
+  `testA503RetryAfterEdgeCases` (whitespace trimmed; overflow, malformed date, `-`, `5s`, `1e3` → none; a date 2 days
+  ahead carried), `testRefresh503WithRetryAfterKeepsTheSession` and `testA503WithRetryAfterIsNeverReSentAutomatically`
+  (G1: sent once for `.backgroundPoll` and a plain GET; a header-less 503 and a 502 with the header still sent twice);
+  16 `PollSchedulerTests` cases (90 s honoured then
+  cleared by success; jitter only later; 5 s never speeds polling; the jittered backoff never lands under 55 s; 3 days
+  capped at 300 s; no header and a 500 keep the backoff; a later failure drops the old wait and a 429 uses its own; an
+  HTTP date honoured and capped; a short header keeps the 60/120/240/300/300 steps; at the ceiling the jitter never
+  lands under the capped wait; G2: becoming visible inside a 429 wait and resuming inside a 503 wait re-arm for the
+  rest instead of running; once the wait has passed both run at once; pull-to-refresh is not held back; Opt-1: the
+  re-arm is never under the time left and at most +20 % of the wait later; Opt-2: a 500 and a shorter 503 inside a
+  429 wait keep it, for the timer and for a visible run).
+
 ## 2026-12-26 — BUG-023: the owner login could TRUNCATE 29 core tables, and a DELETE on report_export "succeeded" on 0 rows (DB defence in depth; branch fix/bug023-parity-truncate; SQL-REVIEW §106 Parts A + B + C, owner answer A6 / H60)
 
 - **Surface:** one new core migration, `GrantParityTruncateAndStatementDelete1786724420000`, whose SQL is built in `core/grant-parity-truncate-sql.ts`. No application code, route, grant, RLS policy or function changes. Every new trigger calls the existing, unchanged `core.owner_login_grant_parity_guard()`.
