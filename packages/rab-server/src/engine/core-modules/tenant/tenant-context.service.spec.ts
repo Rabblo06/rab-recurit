@@ -172,7 +172,7 @@ describe('TenantContextService', () => {
         { organisationId: 'org-1', workspaceId: WS_ID, userId: 'user-1', role: 'MANAGER' },
         async () => undefined,
       );
-      expect(schemaResolver.resolve).toHaveBeenCalledWith(manager, WS_ID);
+      expect(schemaResolver.resolve).toHaveBeenCalledWith(manager, WS_ID, 'org-1');
       expect((manager.query as jest.Mock).mock.calls.some(([, params]) => Array.isArray(params) && params.includes('core'))).toBe(false);
     });
 
@@ -199,7 +199,7 @@ describe('TenantContextService', () => {
 
       await service.runInTenantContext({ organisationId: 'org-1', workspaceId: WS_ID, userId: 'user-1', role: 'MANAGER' }, async () => undefined);
 
-      expect(schemaResolver.resolve).toHaveBeenCalledWith(manager, WS_ID);
+      expect(schemaResolver.resolve).toHaveBeenCalledWith(manager, WS_ID, 'org-1');
       // The registry is FORCE RLS: the GUCs are bound first; the resolver's own read follows (mocked here). Nothing else: no
       // search_path statement on a routing-cache hit or a miss (M5's folded read and SEARCH_PATH_SQL are gone).
       expect(manager.query).toHaveBeenNthCalledWith(1, BIND_GUCS_SQL, ['org-1', WS_ID, 'user-1', 'MANAGER', '']);
@@ -314,7 +314,7 @@ describe('TenantContextService', () => {
         async (_manager, schema) => schema,
       );
 
-      expect(schemaResolver.resolve).toHaveBeenCalledWith(manager, WS_ID);
+      expect(schemaResolver.resolve).toHaveBeenCalledWith(manager, WS_ID, 'org-1');
       expect(manager.query).toHaveBeenNthCalledWith(1, BIND_GUCS_SQL, ['org-1', WS_ID, 'user-1', 'MANAGER', '']);
       expect(manager.query).toHaveBeenCalledTimes(1);
       expect(result).toBe('workspace_deadbeefdeadbeefdeadbeefdeadbeef');
@@ -368,7 +368,7 @@ describe('TenantContextService', () => {
       const service = new TenantContextService(buildDataSource(manager), schemaResolver);
       await service.runInTenantContext(CTX, async () => undefined);
       expect(order).toEqual([BIND_GUCS_SQL, REGISTRY_READ]);
-      expect(schemaResolver.resolve).toHaveBeenCalledWith(manager, WS_ID);
+      expect(schemaResolver.resolve).toHaveBeenCalledWith(manager, WS_ID, 'org-1');
     });
 
     it('readOnly (no workspace): transaction_read_only is in the SAME SELECT as the identity GUCs', async () => {
@@ -386,7 +386,7 @@ describe('TenantContextService', () => {
         if (run === 'tenant') await service.runInTenantContext(CTX, async () => undefined, { readOnly: true });
         else await service.runInWorkspaceContext(CTX, async () => undefined, { readOnly: true });
         expect(calls(manager)).toEqual([[BIND_READ_ONLY_SQL, ['org-1', WS_ID, 'user-1', 'MANAGER', '']]]);
-        expect(resolver.resolve).toHaveBeenCalledWith(manager, WS_ID);
+        expect(resolver.resolve).toHaveBeenCalledWith(manager, WS_ID, 'org-1');
       }
     });
 
@@ -577,7 +577,7 @@ describe('TenantContextService', () => {
       // Recruit §8 (S8-2): the schema reaches the entities and businessTables() only; no statement sets search_path.
       noSearchPath(manager);
       if (expected === 'core') expect(resolver.resolve).not.toHaveBeenCalled();
-      else expect(resolver.resolve).toHaveBeenCalledWith(manager, WS_ID);
+      else expect(resolver.resolve).toHaveBeenCalledWith(manager, WS_ID, 'org-1');
     });
 
     it('a failed schema binding fails the transaction closed: the callback never runs', async () => {

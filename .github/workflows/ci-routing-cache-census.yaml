@@ -131,6 +131,19 @@ jobs:
           const redisOn = [...new Set(on.results.flatMap((r) => r.redisCommandNames))].sort();
           console.log(`\nRedis commands seen with the routing cache on: ${redisOn.join(', ') || 'none'} (names only).`);
           NODE
+      # The routing-cache unit specs (the #631 review fixes LOW-1 and LOW-2 live here: the epoch fail-closed path and the
+      # organisation check on a hit). They run in ci-server's full suite too; here they also run on a light draft.
+      - name: Routing-cache unit specs
+        if: success() || failure()
+        env:
+          REDIS_URL: redis://127.0.0.1:6379/5
+        run: |
+          set -euo pipefail
+          set -a; source "${RUNNER_TEMP}/test-database.env"; set +a
+          eval "$(node packages/rab-server/src/database/typeorm/scripts/twenty-test-env.cjs "$OWNER_DB" --source bootstrap)"
+          unset TWENTY_MODE_TESTS CREWFLOW_OWNER_BOOTSTRAP_PASSWORD CREWFLOW_WORKER_BOOTSTRAP_PASSWORD CREWFLOW_APP_BOOTSTRAP_PASSWORD CREWFLOW_BOOTSTRAP_PASSWORD
+          npx nx run-many -t test -p rab-server --excludeTaskDependencies --skip-nx-cache --runInBand --output-style=stream \
+            '--testFile=engine/core-modules/(tenant/(schema-resolver\.service|tenant-context\.service|tenant-context\.replica|business-tables|workspace-execution-context)|entity-cache/(workspace-metadata-cache\.service|metadata-l1-cache\.service|request-path-redis-down)|platform-admin/organisation-suspension\.routing-cache|user-deletion/[^/]*)\.spec\.ts$'
       # Each flag-ON step gets its own, empty Redis database. The test harness drops a finished file's workspace schemas and
       # deletes their registry rows with raw superuser SQL (fixture-schema-cleanup-environment.ts), behind the application's
       # back, so the routing cache is never told: a READY resolution cached by an earlier file would route a later file's
