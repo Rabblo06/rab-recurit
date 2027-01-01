@@ -527,7 +527,7 @@ export class EnvironmentVariables {
    * sessions, auth contexts, security versions or per-user permissions. Only active for a kind whose own Redis cache
    * flag is on (CORE_ENTITY_CACHE_ENABLED / WORKSPACE_METADATA_CACHE_ENABLED), and only while this process holds its
    * Redis invalidation subscription. Strict boolean; default false. The only cache left OFF by the owner decision of 1 Jan
-   * 2027 12:30 (every other cache here defaults on), for a known risk: `flushEntityCache` (the upgrade/block/cutover epoch
+   * 2027 12:30 (every other cache here defaults on), for a known risk: the entity-cache epoch flush (the upgrade/block/cutover epoch
    * bump and the operator `cache:flush entitycache`) bumps the Redis epochs but never publishes an L1 invalidation, so a
    * process that keeps running could serve a cached READY route past an upgrade block or HWS cutover for up to
    * METADATA_L1_CACHE_TTL_MS (THREAT-MODEL.md, "caches on by default").

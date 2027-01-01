@@ -20479,7 +20479,7 @@ payslip was registered. That time is already shown as the document date and vers
   unset meaning off: user-session-cache-performance's OFF leg now sets `false` explicitly, and manager-workspace-fresh-poll now
   runs its skipCache legs on the default (cached) path, and its uncached leg moved to manager-workspace-fresh-poll-cache-off
   (its own file, because the environment is frozen per file) with `CORE_ENTITY_CACHE_ENABLED=false`. Integration fixture teardown
-  now also bumps the routing-cache epochs for the workspaces it drops (test-routing-cache-bump.ts), so a later file sharing the
+  now also bumps the routing-cache epochs for the workspaces it drops (routing-cache-bump.ts in each package's integration helpers), so a later file sharing the
   same Redis never reuses a READY route to a dropped schema (the 42P01 failures the cache-on default exposed in ci-worker).
   The routing-cache census workflow's off leg now also pins `NOTIFICATION_UNREAD_CACHE_ENABLED=false`. No assertion was weakened
   or removed.

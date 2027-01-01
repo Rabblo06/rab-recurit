@@ -1,7 +1,8 @@
 import Redis from 'ioredis';
 
 /**
- * Test-side only (the integration suites' Jest environments, never product code). Owner decision 1 Jan 2027 12:30: the
+ * Test-side only (the integration suites' Jest environments, never product code; it lives under __tests__ in both rab-server
+ * and rab-worker, the same function twice, because the worker reads @rab/server from its build, which has no __tests__). Owner decision 1 Jan 2027 12:30: the
  * workspace routing cache (WORKSPACE_METADATA_CACHE_ENABLED) is ON by default, so the test suites run with it on. Their
  * fixture cleanup drops workspace schemas and registry rows with raw SQL behind the application's back, which is exactly
  * the "manual registry or schema change" the D-3 runbook answers with `cache:flush entitycache` (THREAT-MODEL.md, D-3):
@@ -19,7 +20,7 @@ export async function bumpFixtureRoutingCache(workspaceIds: readonly string[], e
   if (!url || workspaceIds.length === 0) return;
   const nodeEnv = env.NODE_ENV || 'test';
   const prefix = `crewflow:${nodeEnv}:entitycache:`;
-  const redis = new Redis(url, { lazyConnect: true, maxRetriesPerRequest: 1, enableOfflineQueue: false, connectTimeout: 5_000, commandTimeout: 5_000 });
+  const redis = new Redis(url, { lazyConnect: true, maxRetriesPerRequest: 1, enableOfflineQueue: false, connectTimeout: 5_000, commandTimeout: 5_000, disableClientInfo: true });
   redis.on('error', () => undefined);
   try {
     await redis.connect();

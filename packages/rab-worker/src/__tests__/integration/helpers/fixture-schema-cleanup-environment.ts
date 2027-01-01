@@ -2,7 +2,7 @@ import NodeEnvironment from 'jest-environment-node';
 import { Client } from 'pg';
 
 import { DISPOSABLE_TEST_DATABASE_SETTING, resolveIntegrationTestDatabase } from '@rab/server/database/typeorm/core/test-database-guard';
-import { bumpFixtureRoutingCache } from '@rab/server/database/typeorm/core/test-routing-cache-bump';
+import { bumpFixtureRoutingCache } from './routing-cache-bump';
 
 /**
  * Part C1 (C1b, CI scale; C1-STATUS.md §7 and the C1b section): the Jest test environment of the integration suites. After a
@@ -56,7 +56,7 @@ async function settleCatalogue(client: Client): Promise<void> {
   }
 }
 
-/** After the drops: make every cached route to the dropped workspaces unreachable (test-routing-cache-bump.ts). Reported, never thrown. */
+/** After the drops: make every cached route to the dropped workspaces unreachable (routing-cache-bump.ts). Reported, never thrown. */
 async function bumpRoutingCacheAfterDrops(ids: readonly string[]): Promise<void> {
   try {
     await bumpFixtureRoutingCache(ids);
