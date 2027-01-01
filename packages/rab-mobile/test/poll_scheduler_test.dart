@@ -436,6 +436,36 @@ void main() {
     );
 
     testWidgets(
+      'the deferred catch-up run gets 0 to +20 % jitter when the window closes, never less than the Retry-After',
+      (tester) async {
+        for (final (random, expected) in [
+          (0.0, const Duration(seconds: 90)),
+          (.5, const Duration(seconds: 99)),
+          (.999999, const Duration(seconds: 108)),
+        ]) {
+          runs.clear();
+          failWith = null;
+          final poll = scheduler(random: random)..start();
+          failWith = unavailable(const Duration(seconds: 90));
+          await tester.pump(poll.lastDelay!);
+          expect(runs, hasLength(1));
+          failWith = null;
+          poll.setVisible(false);
+          poll.setVisible(true);
+          await tester.pump(expected - const Duration(milliseconds: 2));
+          expect(
+            runs,
+            hasLength(1),
+            reason: 'random $random: not before ${expected.inSeconds} s (never below the 90 s Retry-After)',
+          );
+          await tester.pump(const Duration(milliseconds: 4));
+          expect(runs, [PollTrigger.timer, PollTrigger.visible]);
+          poll.dispose();
+        }
+      },
+    );
+
+    testWidgets(
       'returning to the foreground inside a 429 Retry-After window waits for the window, then runs once',
       (tester) async {
         final poll = scheduler(random: 0)..start();

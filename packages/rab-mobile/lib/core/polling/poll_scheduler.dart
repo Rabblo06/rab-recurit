@@ -38,9 +38,9 @@ extension PollTriggerX on PollTrigger {
 /// - HTTP 503 with a readable `Retry-After` (rate-limit store down, realtime shutting down, auth unavailable): the same
 ///   backoff, but never earlier than the server asked (owner Q3). The server's value is capped at [maxBackoff], so a
 ///   bad or hostile header cannot park polling, and a short one never makes polling faster than the backoff;
-/// - inside a 429/503 `Retry-After` window (capped at [maxBackoff]), becoming visible or returning to the foreground
-///   does not run at once: the catch-up run waits for the window to close. [refreshNow] (the person's own pull to
-///   refresh) still runs now;
+/// - inside a 429/503 `Retry-After` window (capped at [maxBackoff], plus 0 to +[jitter]), becoming visible or
+///   returning to the foreground does not run at once: the catch-up run waits for the window to close. [refreshNow]
+///   (the person's own pull to refresh) still runs now;
 /// - [identity] (e.g. `ApiClient.sessionGeneration`): when it changes (logout / account switch) the scheduler stops
 ///   for good and never runs the task again under the new identity.
 ///
@@ -188,7 +188,10 @@ class PollScheduler with WidgetsBindingObserver {
   void _openWindow(Duration? wait) {
     _closeWindow();
     if (wait == null) return;
-    _window = Timer(wait > maxBackoff ? maxBackoff : wait, () {
+    final capped = wait > maxBackoff ? maxBackoff : wait;
+    // 0 to +[jitter] on top (never less than the server asked), so the phones of one venue that were all deferred do
+    // not catch up in the same second when the window closes, exactly like the timer path's Retry-After jitter.
+    _window = Timer(capped + _scale(capped, _random.nextDouble() * jitter), () {
       _window = null;
       final trigger = _deferred;
       _deferred = null;

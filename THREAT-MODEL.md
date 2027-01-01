@@ -20548,4 +20548,10 @@ payslip was registered. That time is already shown as the document date and vers
     deploy with the owner. (2) Pull to refresh (`refreshNow` and the screens' `onRefresh`) is the person's own action and
     still sends inside a window. (3) Realtime-event refreshes (`realtimeRefreshesFor`) call the providers' reads whatever
     a poll's window says. (4) Offline sync waits out a 429 `Retry-After` but not a 503's (the same as the iPhone G3; sent
-    to the owner as H240). `ApiClient` itself has no 5xx retry layer: its only replay is one refresh-and-retry on a 401.
+    to the owner as H240). (5) `VenueManagerShell` (`venue_manager_screens.dart:263-270`) runs its own full
+    `VenueManagerProvider.refresh` on resume through a `ResumeGate`, outside any poll's window. (6) `ShiftStatusControl`
+    (`shift_status_control.dart:35`, audit F3) reloads `/offers/mine` on resume through its own `ResumeGate`, outside any
+    window. `ApiClient` itself has no 5xx retry layer: its only replay is one refresh-and-retry on a 401.
+  - *Window-close jitter:* the deferred catch-up run waits the server's value (capped at 5 min) plus 0 to +20 %, never
+    less, so the phones of one venue that were all deferred do not catch up in the same second. The 5 min cap and the
+    2^failures ladder are unchanged. Test: random 0 / .5 / .999999 run at 90 / 99 / 108 s for a 90 s `Retry-After`.
