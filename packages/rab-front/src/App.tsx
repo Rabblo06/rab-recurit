@@ -86,6 +86,9 @@ const LoginHandoffLanding = lazyWithPreload(() => import('./features/auth/LoginH
 const CreateWorkspaceScreen = lazyWithPreload(() => import('./features/onboarding/CreateWorkspaceScreen'));
 const CreateProfileScreen = lazyWithPreload(() => import('./features/onboarding/CreateProfileScreen'));
 const WorkspacePreparationScreen = lazyWithPreload(() => import('./features/onboarding/WorkspacePreparationScreen'));
+// Owner item 15: the public Terms and Privacy pages (static, signed out, no API call; text from features/legal/content).
+const TermsPage = lazyWithPreload(() => import('./features/legal/TermsPage'));
+const PrivacyPage = lazyWithPreload(() => import('./features/legal/PrivacyPage'));
 // W2 (web speed): the 404 page is lazy too (every page is); only Login and the shell stay in the first download.
 const NotFound = lazyWithPreload(() => import('./features/errors/NotFound'));
 
@@ -406,6 +409,8 @@ export default function App() {
           <Route path="/activate-account" element={<ActivateAccount />} />
           <Route path="/accept-invitation" element={<AcceptInvitation />} />
           <Route path="/first-run" element={<FirstRun />} />
+          <Route path="/terms" element={<TermsPage />} />
+          <Route path="/privacy" element={<PrivacyPage />} />
           <Route path="/set-password" element={<RequireAuth><SetPassword /></RequireAuth>} />
           <Route path="/onboarding/workspace" element={<RequireAuth><OnboardingRouteGuard><CreateWorkspaceScreen /></OnboardingRouteGuard></RequireAuth>} />
           <Route path="/onboarding/profile" element={<RequireAuth><OnboardingRouteGuard><CreateProfileScreen /></OnboardingRouteGuard></RequireAuth>} />

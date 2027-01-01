@@ -79,6 +79,8 @@ const NO_CACHE_ROUTES = [
   '/onboarding/profile',
   '/onboarding/preparing',
   '/onboarding/welcome',
+  '/terms', // public legal pages (owner item 15): static text, no personal data, no API call
+  '/privacy',
 ];
 
 const underNoStorePrefix = (route) => NO_STORE_PREFIXES.some((prefix) => route === prefix || route.startsWith(`${prefix}/`));
