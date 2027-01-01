@@ -26,6 +26,8 @@ name: ci-upgrade-with-data
 
 on:
   pull_request:
+    # The default three plus ready_for_review: a draft is skipped (the plan job's `if:`), so marking it ready starts the run.
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'packages/rab-server/src/database/**'
       - 'packages/rab-server/src/engine/**'
@@ -55,7 +57,7 @@ permissions:
 
 concurrency:
   group: ci-upgrade-with-data-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
   run:
@@ -63,6 +65,8 @@ defaults:
 
 jobs:
   plan:
+    # Drafts are skipped (the upgrade job needs this one, so it skips too); a manual workflow_dispatch run always runs.
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -81,10 +85,10 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           FROM_REF: ${{ inputs.from_ref }}
         run: |
-          resolve() { # ref -> full sha, or fail
-            case "$1" in ''|-*) echo "::error::refusing ref '$1'"; exit 1 ;; esac
-            [[ "$1" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "::error::refusing ref '$1' (only A-Z a-z 0-9 . _ / -)"; exit 1; }
-            git rev-parse --verify --quiet "$1^{commit}" || git rev-parse --verify --quiet "origin/$1^{commit}" || { echo "::error::unknown ref '$1'"; exit 1; }
+          resolve() { # ref -> full sha on stdout, or fail; called inside $(...), so the ::error:: lines go to stderr (the log)
+            case "$1" in ''|-*) echo "::error::refusing ref '$1'" >&2; exit 1 ;; esac
+            [[ "$1" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "::error::refusing ref '$1' (only A-Z a-z 0-9 . _ / -)" >&2; exit 1; }
+            git rev-parse --verify --quiet "$1^{commit}" || git rev-parse --verify --quiet "origin/$1^{commit}" || { echo "::error::unknown ref '$1'" >&2; exit 1; }
           }
           head="$(git rev-parse HEAD)"
           if [ "$EVENT" = pull_request ]; then

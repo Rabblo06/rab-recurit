@@ -138,7 +138,7 @@ BEGIN
     IF leaked IS NOT NULL THEN
       RAISE EXCEPTION 'upgrade-with-data E: as % with NO tenant context bound, tenant rows are visible: %', r, leaked;
     END IF;
-    IF readable + denied > 0 THEN
+    IF readable > 0 THEN
       checked_any := true;
     END IF;
     RAISE NOTICE 'upgrade-with-data E: as % with no tenant context: 0 rows from % readable tenant table(s); % refused with an error', r, readable, denied;

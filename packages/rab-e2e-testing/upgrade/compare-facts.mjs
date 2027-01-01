@@ -14,8 +14,9 @@
 //   schemas|workspace      equal before and after, and > 0.
 // A deliberate change (a migration that drops a table or rewrites its ids) is listed in the allow file, one
 // `kind|key` per line followed by `  # reason`; an allowed fact is reported, never silently skipped. An allow line that
-// matches nothing is reported as stale (a warning, not a failure: once its PR merges, later PRs' bases already hold the
-// change). Exit 0 = all rules hold, 1 = a rule failed, 2 = bad input.
+// matches nothing is stale and FAILS the run (exit 1): once its PR merges, later PRs' bases already hold the change, and a
+// line left behind would silently allow the same loss again. Remove it in the next PR.
+// Exit 0 = all rules hold, 1 = a rule failed, 2 = bad input.
 import { readFileSync } from 'node:fs';
 
 const args = process.argv.slice(2);
@@ -106,7 +107,7 @@ for (const [id, now] of after) {
 }
 if ((after.get('schemas|workspace') ?? '0') === '0') failures.push('schemas|workspace: no workspace schema after the upgrade');
 for (const [id, used] of allowed) {
-  if (!used) notes.push(`STALE allow line ${id}: matches no change (remove it once its PR has merged)`);
+  if (!used) failures.push(`STALE allow line ${id}: matches no change (remove it once its PR has merged)`);
 }
 
 const count = (m, k) => [...m.keys()].filter((id) => kindOf(id) === k).length;

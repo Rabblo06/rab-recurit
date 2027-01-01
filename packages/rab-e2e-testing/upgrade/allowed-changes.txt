@@ -1,5 +1,5 @@
 # ci-upgrade-with-data: deliberate data changes an upgrade may make (compare-facts.mjs --allow). One `kind|key` per line,
 # then `  # reason and PR`. kind is rows, count, fk or schemas; key is the fact's key as data-facts.sql prints it, e.g.
 #   rows|shift_note|acme   # PR #NNN drops shift_note (owner-approved)
-# An allowed fact is still reported; a line that matches no change is reported as stale: remove it once its PR has merged.
+# An allowed fact is still reported; a line that matches no change is stale and FAILS the run: remove it once its PR has merged.
 # Empty: no upgrade may lose, add or re-key a tenant row.

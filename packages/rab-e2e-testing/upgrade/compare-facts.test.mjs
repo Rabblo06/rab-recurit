@@ -50,13 +50,20 @@ test('a seed with no tenant row fails (vacuous comparison)', () => {
   assert.equal(run(empty, empty).code, 1);
 });
 
-test('an allowed change passes and is reported; a stale allow line warns only', () => {
+test('an allowed change passes and is reported; a stale allow line fails', () => {
   const after = BEFORE.filter((l) => !l.startsWith('rows|shift|beta'));
   assert.equal(run(BEFORE, after, ['nonsense line']).code, 2, 'an allow line that is not kind|key is bad input');
-  const ok = run(BEFORE, after, ['rows|shift|beta   # PR #1 drops beta rows (test)', 'fk|old.fk_old']);
+  const ok = run(BEFORE, after, ['rows|shift|beta   # PR #1 drops beta rows (test)']);
   assert.equal(ok.code, 0, ok.out);
   assert.match(ok.out, /ALLOWED rows\|shift\|beta/);
-  assert.match(ok.out, /STALE allow line fk\|old\.fk_old/);
+  assert.doesNotMatch(ok.out, /STALE/);
+  const stale = run(BEFORE, after, ['rows|shift|beta   # PR #1 drops beta rows (test)', 'fk|old.fk_old']);
+  assert.equal(stale.code, 1, stale.out);
+  assert.match(stale.out, /ALLOWED rows\|shift\|beta/);
+  assert.match(stale.out, /FAIL STALE allow line fk\|old\.fk_old/);
+  const onlyStale = run(BEFORE, BEFORE, ['rows|shift|acme   # merged long ago']);
+  assert.equal(onlyStale.code, 1, onlyStale.out);
+  assert.match(onlyStale.out, /FAIL STALE allow line rows\|shift\|acme/);
 });
 
 test('malformed input is refused (exit 2)', () => {
