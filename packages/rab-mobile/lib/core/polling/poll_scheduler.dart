@@ -90,8 +90,9 @@ class PollScheduler with WidgetsBindingObserver {
   /// The server's `Retry-After` from the last 503 (capped at [maxBackoff]): a floor under the ordinary backoff.
   Duration? _serverWait;
 
-  /// Open while the last failure's `Retry-After` (429, or 503 with a readable header; capped at [maxBackoff]) has not
-  /// run out, measured from that failure. A visible/resume trigger inside it waits for it to close instead of running.
+  /// Open from the last failure for its `Retry-After` (429, or 503 with a readable header), capped at [maxBackoff],
+  /// plus 0 to +[jitter] of that (never shorter than the server asked). A visible/resume trigger inside it waits for it
+  /// to close instead of running.
   Timer? _window;
 
   /// The visible/resume trigger that arrived inside [_window]: it runs when the window closes (if still active).
