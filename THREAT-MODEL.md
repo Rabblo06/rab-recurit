@@ -20721,9 +20721,11 @@ payslip was registered. That time is already shown as the document date and vers
 - **Rule now (numbers owner-approved with (b), code constants):** two buckets, debited together in one atomic
   `TOKEN_BUCKET_SCRIPT` step, so a check refused by either bucket burns neither:
   - `STEP_UP_PASSWORD_LIMIT`, per user **and** session: **10 per 15 min** (one more every 90 s), today's per-user numbers.
-    Key `crewflow:{env}:login-rate:step-up-password:{sha256(userId)}:session:{sha256(sessionId)}`.
+    Key `crewflow:<env>:login-rate:step-up-password:{<sha256(userId)>}:session:<sha256(sessionId)>`.
   - `STEP_UP_PASSWORD_USER_CEILING`, per user across all sessions: **30 per 15 min** (3 x, one more every 30 s). Key
-    `crewflow:{env}:login-rate:step-up-password:{sha256(userId)}` (the old bucket's key).
+    `crewflow:<env>:login-rate:step-up-password:{<sha256(userId)>}`. The braces are literal: the hashed user id is a
+    Redis Cluster hash tag shared by both keys, so the two-key EVAL lands on one slot and cannot fail with CROSSSLOT
+    (#646 review). The old unbraced per-user key is no longer read; what it held expires within 15 min.
   - A correct password empties this session's bucket and the ceiling (as the single bucket was emptied before), never
     another session's. A check with no session id shares one "no session" bucket at the per-session numbers (requests
     always carry one: the access token's `sid` is required, and `stepUp` refuses without it).
@@ -20734,9 +20736,15 @@ payslip was registered. That time is already shown as the document date and vers
   - *one stolen session guessing:* 10 guesses, then one per 90 s, on that session only; the real user's other
     sessions keep their own 10 and step up normally. One session refills at a third of the ceiling's rate, so it can
     never empty the ceiling by itself.
-  - *the same attacker with several sessions (several stolen cookies; the workspace hand-over ends its source session,
-    so it does not turn one stolen session into two):* bounded by the ceiling, 30 guesses then one per 30 s for the whole account. With three or more sessions
-    draining it, the real user can again be refused (the pre-(b) lockout, now needing several live sessions).
+  - *the same attacker with several sessions:* bounded by the ceiling, 30 guesses then one per 30 s for the whole
+    account. With three or more sessions draining it, the real user can again be refused (the pre-(b) lockout, now needing
+    several live sessions). **One stolen session can become several:** the workspace hand-over checks that its source
+    session is live when the token is consumed (`login_handoff_consume`, login-handoff-sql.ts) but ends that source
+    session only afterwards (login-handoff.service.ts, `revokeFamily` after `issueHandedOffSession`). So up to 5 hand-over
+    tokens (the per-user live limit) minted from one stolen session and exchanged in parallel can yield up to 5 live
+    sessions, enough to drain the ceiling. The ceiling still bounds guessing (30 per 15 min per account). The real fix
+    (ending the source session inside the consume, atomically) needs SQL and owner approval and is tracked separately;
+    this PR does not change the hand-over SQL.
   - *the victim's correct password:* never unlocks the attacker's session bucket.
 - **SECURITY TRADE-OFF (owner decision, (b)):** the per-account guessing rate through step-up rises from 10 to at most
   30 per 15 min (960 → 2 880 a day), in exchange for one stolen session no longer locking the account out. For

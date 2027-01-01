@@ -50,7 +50,7 @@ describeIfDb('Step-up scope: new backup codes take a fresh current code; the ste
 
   /** This user's step-up password buckets: the ceiling and every per-session bucket under it. */
   async function clearStepUpBuckets(userId: string): Promise<void> {
-    const ceiling = `crewflow:test:login-rate:step-up-password:${sha256(userId)}`;
+    const ceiling = `crewflow:test:login-rate:step-up-password:{${sha256(userId)}}`;
     const keys = [ceiling, ...(await redis.client.keys(`${ceiling}:session:*`))];
     await redis.client.del(...keys);
   }
@@ -141,7 +141,7 @@ describeIfDb('Step-up scope: new backup codes take a fresh current code; the ste
   it('ABUSE (owner H114 b): with the per-user ceiling empty, a fresh session of that user is refused 429 before the password is checked, and its own count is not spent', async () => {
     const { who } = await seededManager('h114ceil');
     const fresh = await plainToken(who);
-    const ceiling = `crewflow:test:login-rate:step-up-password:${sha256(who.userId)}`;
+    const ceiling = `crewflow:test:login-rate:step-up-password:{${sha256(who.userId)}}`;
     try {
       // The ceiling as many sessions' wrong guesses leave it: empty, as of Redis' own clock (the script's clock).
       const [seconds, micros] = (await redis.client.time()) as [string | number, string | number];

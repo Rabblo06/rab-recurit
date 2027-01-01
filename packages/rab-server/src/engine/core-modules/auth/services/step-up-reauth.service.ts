@@ -68,9 +68,10 @@ const PASSWORD_MESSAGE = 'Re-enter your current password to continue.';
  * A correct password empties this session's count and the account's ceiling (as the single bucket was emptied), never
  * another session's. A check with no session id (none reaches here from a request today) shares one "no session" bucket
  * at the per-session numbers. Fail closed: Redis unavailable or a malformed reply -> 503, never "allow".
- * Keys (the same atomic token bucket the sign-in limiter uses; only hashes, never an id in clear):
- * `crewflow:{NODE_ENV}:login-rate:step-up-password:{sha256(userId)}` (ceiling) and
- * `crewflow:{NODE_ENV}:login-rate:step-up-password:{sha256(userId)}:session:{sha256(sessionId)}` (per session).
+ * Keys (the same atomic token bucket the sign-in limiter uses; only hashes, never an id in clear; the braces around the
+ * user hash are literal, a Redis Cluster hash tag, so both keys of the one EVAL share a slot):
+ * `crewflow:<NODE_ENV>:login-rate:step-up-password:{<sha256(userId)>}` (ceiling) and
+ * `crewflow:<NODE_ENV>:login-rate:step-up-password:{<sha256(userId)>}:session:<sha256(sessionId)>` (per session).
  */
 export const STEP_UP_PASSWORD_LIMIT = { capacity: 10, windowMs: 15 * 60 * 1000 } as const;
 export const STEP_UP_PASSWORD_USER_CEILING = { capacity: 30, windowMs: 15 * 60 * 1000 } as const;
@@ -596,9 +597,12 @@ export class StepUpReauthService {
     }
   }
 
-  /** The per-user ceiling (STEP_UP_PASSWORD_USER_CEILING); the key the single per-user bucket used before H114 (b). */
+  /**
+   * The per-user ceiling (STEP_UP_PASSWORD_USER_CEILING). The hashed user id is a Redis Cluster hash tag (`{...}`), shared
+   * with the per-session key below, so the two-key EVAL always lands on one slot and can never fail with CROSSSLOT.
+   */
   private passwordBucketKey(userId: string): string {
-    return `crewflow:${this.env.get('NODE_ENV')}:login-rate:step-up-password:${createHash('sha256').update(userId).digest('hex')}`;
+    return `crewflow:${this.env.get('NODE_ENV')}:login-rate:step-up-password:{${createHash('sha256').update(userId).digest('hex')}}`;
   }
 
   /** The per-user-and-session bucket (STEP_UP_PASSWORD_LIMIT). No session id: one shared "no session" bucket. */

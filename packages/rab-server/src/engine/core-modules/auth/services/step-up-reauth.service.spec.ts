@@ -50,8 +50,12 @@ describe('StepUpReauthService — the step-up password bucket (#525 review)', ()
     await h.service.assertCurrentPassword(ctx, 'right');
     const [, numKeys, sessionKey, userKey, specs] = h.redis.client.eval.mock.calls[0] as unknown as [string, number, string, string, string];
     expect(numKeys).toBe(2);
-    expect(userKey).toMatch(/^crewflow:test:login-rate:step-up-password:[0-9a-f]{64}$/);
-    expect(sessionKey).toMatch(/^crewflow:test:login-rate:step-up-password:[0-9a-f]{64}:session:[0-9a-f]{64}$/);
+    expect(userKey).toMatch(/^crewflow:test:login-rate:step-up-password:\{[0-9a-f]{64}\}$/);
+    expect(sessionKey).toMatch(/^crewflow:test:login-rate:step-up-password:\{[0-9a-f]{64}\}:session:[0-9a-f]{64}$/);
+    // #646 review: one Redis Cluster hash tag for both keys of the EVAL (the first {...} of each key), so never CROSSSLOT.
+    const hashTag = (key: string) => /\{([^}]+)\}/.exec(key)?.[1];
+    expect(hashTag(sessionKey)).toBe(hashTag(userKey));
+    expect(hashTag(userKey)).toMatch(/^[0-9a-f]{64}$/);
     expect(sessionKey.startsWith(`${userKey}:session:`)).toBe(true);
     for (const key of [sessionKey, userKey]) {
       expect(key).not.toContain(USER);
