@@ -15,7 +15,8 @@ import { UUID_V7_DEFAULT_TABLES } from '../../database/typeorm/core/uuid-v7-sql'
  *    none; worker_due_work.id, every universal_identifier (the metadata v4/v8 CHECK) and the small tables keep
  *    gen_random_uuid();
  *  - the function: not SECURITY DEFINER, search_path pinned, owner rab_secure_owner, PUBLIC has no EXECUTE, the runtime
- *    login can EXECUTE it but cannot redefine it;
+ *    login can EXECUTE it; crewflow_app and crewflow cannot redefine it (crewflow_owner inherits rab_secure_owner and
+ *    could, the owner-accepted §2 persistence risk that the semantic posture body hash catches);
  *  - a new row in EACH of the 11 tables gets a version-7 id (inserted by the disposable cluster's superuser with FK
  *    triggers and CHECK constraints out of the way inside the rolled-back transaction: the test is about the default);
  *  - abuse case (CLAUDE.md testing floor): with a row inserted in each of the 11 tables first (so the zero is not an empty
@@ -144,20 +145,39 @@ describeIfDb('D-4 UUID v7 row-id defaults (SQL-REVIEW §103)', () => {
     for (const t of UUID_V7_DEFAULT_TABLES) expect([t, got[t]]).toEqual([t, expect.stringMatching(V7)]);
   });
 
-  it('the runtime login can EXECUTE core.uuid_v7() but cannot redefine it (it owns nothing)', async () => {
+  it('the runtime login can EXECUTE core.uuid_v7(); crewflow_app and crewflow cannot redefine it (rolled back)', async () => {
+    // The test's runtime login (crewflow_owner in CI) EXECUTEs the function. Whether it may also redefine it depends only on
+    // its membership: crewflow_owner inherits rab_secure_owner (owner-login bootstrap, INHERIT TRUE), so, like every
+    // rab_secure_owner function, it could replace the body. That is the OWNER-ACCEPTED §2 risk "persistence through roles or
+    // definers" (twenty-kit.ts ACCEPTED.persistence, G-04b), caught by the semantic posture body hash of core.uuid_v7().
+    // crewflow_app (the restricted runtime role) and crewflow (the migrator) own nothing here and are refused (42501).
     const app = client(appUrl);
     await app.connect();
+    let inheritsOwner = false;
+    let loginResult: string | null = 'not run';
     try {
       expect((await app.query(`SELECT core.uuid_v7()::text AS id`)).rows[0].id).toMatch(V7);
+      inheritsOwner = (await app.query(`SELECT pg_catalog.pg_has_role(current_user, 'rab_secure_owner', 'USAGE') AS o`)).rows[0].o;
       await app.query('BEGIN');
-      const err = await app
-        .query(`CREATE OR REPLACE FUNCTION core.uuid_v7() RETURNS uuid LANGUAGE sql AS $$ SELECT '00000000-0000-0000-0000-000000000000'::uuid $$`)
-        .then(() => null, (e: { code?: string }) => e.code);
-      expect(err).toBe('42501');
+      loginResult = await app.query(`CREATE OR REPLACE FUNCTION core.uuid_v7() RETURNS uuid LANGUAGE sql AS $$ SELECT '00000000-0000-0000-0000-000000000000'::uuid $$`).then(() => null, (e: { code?: string }) => e.code ?? 'error');
     } finally {
       await app.query('ROLLBACK').catch(() => undefined);
       await app.end();
     }
+    expect(loginResult).toBe(inheritsOwner ? null : '42501');
+    const refused: Record<string, string | null> = {};
+    await admin.query('BEGIN');
+    try {
+      for (const role of ['crewflow_app', 'crewflow']) {
+        await admin.query(`SET LOCAL ROLE ${admin.escapeIdentifier(role)}`);
+        await admin.query('SAVEPOINT uuid_v7_redefine');
+        refused[role] = await admin.query(`CREATE OR REPLACE FUNCTION core.uuid_v7() RETURNS uuid LANGUAGE sql AS $$ SELECT '00000000-0000-0000-0000-000000000000'::uuid $$`).then(() => null, (e: { code?: string }) => e.code ?? 'error');
+        await admin.query('ROLLBACK TO SAVEPOINT uuid_v7_redefine');
+      }
+    } finally {
+      await admin.query('ROLLBACK');
+    }
+    expect(refused).toEqual({ crewflow_app: '42501', crewflow: '42501' });
   });
 
   it('abuse case: with a row in each of the 11 tables, the runtime login with no tenant context bound reads zero (rolled back)', async () => {

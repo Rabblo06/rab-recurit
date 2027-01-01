@@ -18,8 +18,9 @@
  */
 import { randomBytes } from 'node:crypto';
 
-import { Client } from 'pg';
+import type { Client } from 'pg';
 
+import { createPgClientForUrl } from '../../postgres';
 import { UUID_V7_ROW_ID_DEFAULTS_DOWN_SQL, UUID_V7_ROW_ID_DEFAULTS_UP_SQL } from '../core/migrations/1786725000000-UuidV7RowIdDefaults';
 import { UUID_V7_DEFAULT_TABLES } from '../core/uuid-v7-sql';
 
@@ -41,7 +42,9 @@ function adminUrl(db: string): string {
 }
 
 async function withClient<T>(url: string, fn: (c: Client) => Promise<T>): Promise<T> {
-  const c = new Client({ connectionString: url, connectionTimeoutMillis: 15_000 });
+  // Through the connection factory (no-unapproved-db-access.spec.ts): the URL is validated by the same policy as every other
+  // connection; the credentials are never printed.
+  const c = createPgClientForUrl(url, 'UUID_V7_CHECK_ADMIN_URL', { purpose: 'uuid-v7-check', statementTimeoutMs: 120_000, connectTimeoutMs: 15_000 });
   await c.connect();
   try {
     return await fn(c);
