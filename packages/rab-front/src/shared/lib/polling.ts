@@ -13,8 +13,9 @@ import { hashKey, type Query, type QueryClient, type QueryKey } from '@tanstack/
  *   screen would never poll at all);
  * - backoff: HTTP 429 waits `Retry-After` (seconds or HTTP date, 30 s when absent, never earlier); any other failure
  *   doubles the interval per consecutive failure, capped at 5 minutes, and resets after the next success;
- * - one catch-up refresh when the tab becomes visible again (the app keeps `refetchOnWindowFocus: false` globally;
- *   only polled queries opt in, and only while their poll is active and not inside a Retry-After window);
+ * - one catch-up refresh when the tab becomes visible again (a polled query sets its own `refetchOnWindowFocus`, which
+ *   the per-class cache policy in query/cache-policy.ts leaves alone: only while its poll is active and not inside a
+ *   Retry-After window);
  * - `refreshQuery`: a refresh after the user's own action that waits for an in-flight poll and then runs once
  *   (queued, never dropped), coalescing duplicate requests raised by the same action.
  *

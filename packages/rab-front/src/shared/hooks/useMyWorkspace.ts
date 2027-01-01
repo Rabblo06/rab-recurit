@@ -91,8 +91,9 @@ export function useMyWorkspace(opts: { pollWhileCreating?: boolean; pollInterval
     refetchOnMount: opts.pollWhileCreating ? 'always' : undefined,
     // Phase C1 (shared/lib/polling.ts): while CREATING, poll only while the tab is visible and re-read once, at once, the
     // moment it becomes visible again. History: polling used to stall silently once the tab had been hidden (the app's
-    // QueryClient disables refetchOnWindowFocus, so returning to the tab did not resume it — the live "stuck on
-    // Preparing until I click Check again" report), first fixed by polling while hidden (`refetchIntervalInBackground`);
+    // QueryClient then disabled refetchOnWindowFocus globally — since #523 shared/lib/query/cache-policy.ts sets it per
+    // class — so returning to the tab did not resume it: the live "stuck on Preparing until I click Check again"
+    // report), first fixed by polling while hidden (`refetchIntervalInBackground`);
     // the visible catch-up fixes the same symptom without background traffic. A long CREATING backs off (2.5 s for the
     // first minute, then 5 s, 10 s, and 30 s after five minutes) and never stops on its own; "Check again" stays.
     ...(opts.pollWhileCreating
