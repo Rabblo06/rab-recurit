@@ -1,7 +1,9 @@
 import { PRIORITY_LIMIT } from 'bullmq';
 import type Redis from 'ioredis';
 
-import { EmailQueueService } from '../core-modules/email/email-queue.service';
+import { EmailOutboxJobType } from '@rab/shared';
+
+import { EmailQueueService, isUrgentEmailKind, URGENT_EMAIL_KINDS, URGENT_EMAIL_NOTICE } from '../core-modules/email/email-queue.service';
 import { EnvironmentService } from '../core-modules/environment/environment.service';
 import { PushQueueService } from '../core-modules/push/push-queue.service';
 import {
@@ -12,6 +14,7 @@ import {
   FAIR_IDLE_RESET_GRACE_MS,
   FAIR_KEY_TTL_MS,
   FAIR_QUEUES,
+  FAIR_TICKET_CAP,
   FAIR_TICKET_OFFSET,
   FAIR_TICKET_SCRIPT,
   FairPriorityAllocator,
@@ -19,6 +22,7 @@ import {
   fairQueueKeys,
   isFairQueue,
   RedisFairPriorityAllocator,
+  URGENT_PRIORITY,
 } from './fair-queue';
 import { enqueueRegisteredJob, QueueEnqueueRefusedError, registeredJob } from './queue-enqueue';
 import { QUEUE_SETTINGS } from './queue-registry';
@@ -38,7 +42,7 @@ function fakeQueue(name: string) {
 
 function fixedAllocator(priority: number | undefined): FairPriorityAllocator & { calls: string[][] } {
   const calls: string[][] = [];
-  return { calls, priorityFor: jest.fn(async (queue: string, org: string) => (calls.push([queue, org]), priority)) };
+  return { calls, priorityFor: jest.fn(async (queue: string, org: string, jobId?: string) => (calls.push(jobId === undefined ? [queue, org] : [queue, org, jobId]), priority)) };
 }
 
 describe('fair-queue: constants and mapping', () => {
@@ -77,32 +81,35 @@ describe('fair-queue: constants and mapping', () => {
       delayed: 'bull:rab-email:delayed',
       active: 'bull:rab-email:active',
       lastTicketAt: 'bull:rab-email:fair:last',
+      top: 'bull:rab-email:fair:top',
+      enqueued: 'bull:rab-email:fair:enq',
     });
+  });
+
+  it('the urgent lane is strictly ahead of every fair ticket; the cap is the last unclamped ticket', () => {
+    expect(URGENT_PRIORITY).toBe(1);
+    expect(URGENT_PRIORITY).toBeLessThan(fairPriorityOf(0));
+    expect(URGENT_PRIORITY).toBeGreaterThan(0); // 0 = no priority = BullMQ `wait`, never used for a lane
+    expect(fairPriorityOf(FAIR_TICKET_CAP)).toBe(BULLMQ_MAX_PRIORITY);
+    expect(fairPriorityOf(FAIR_TICKET_CAP - 1)).toBe(BULLMQ_MAX_PRIORITY - 1);
+  });
+
+  it('the ticket script reads the clock from Redis (TIME), never a producer value, and keeps the max of `last`', () => {
+    expect(FAIR_TICKET_SCRIPT).toContain("redis.call('TIME')");
+    expect(FAIR_TICKET_SCRIPT).toContain('if now > last then last = now end');
   });
 });
 
 describe('RedisFairPriorityAllocator', () => {
-  it('runs the ticket script with the 8 keys, the organisation id, TTL, clock and grace, and maps the reply', async () => {
+  it('runs the ticket script with the 10 keys, the organisation id, TTL, grace and job id, and maps the reply', async () => {
     const evalFn = jest.fn(async () => 5);
-    const allocator = new RedisFairPriorityAllocator({ eval: evalFn } as unknown as Redis, undefined, () => 123_456.7);
+    const allocator = new RedisFairPriorityAllocator({ eval: evalFn } as unknown as Redis);
+    expect(await allocator.priorityFor('rab-email', ORG_A, 'email-outbox.x.attempt.0')).toBe(7);
     expect(await allocator.priorityFor('rab-email', ORG_A)).toBe(7);
     const k = fairQueueKeys('rab-email');
-    expect(evalFn).toHaveBeenCalledWith(
-      FAIR_TICKET_SCRIPT,
-      8,
-      k.vtime,
-      k.clocks,
-      k.wait,
-      k.paused,
-      k.prioritized,
-      k.delayed,
-      k.active,
-      k.lastTicketAt,
-      ORG_A,
-      FAIR_KEY_TTL_MS,
-      123_456,
-      FAIR_IDLE_RESET_GRACE_MS,
-    );
+    const keys = [k.vtime, k.clocks, k.wait, k.paused, k.prioritized, k.delayed, k.active, k.lastTicketAt, k.top, k.enqueued];
+    expect(evalFn).toHaveBeenNthCalledWith(1, FAIR_TICKET_SCRIPT, 10, ...keys, ORG_A, FAIR_KEY_TTL_MS, FAIR_IDLE_RESET_GRACE_MS, 'email-outbox.x.attempt.0');
+    expect(evalFn).toHaveBeenNthCalledWith(2, FAIR_TICKET_SCRIPT, 10, ...keys, ORG_A, FAIR_KEY_TTL_MS, FAIR_IDLE_RESET_GRACE_MS, '');
   });
 
   it('a non-fair queue or a non-UUID organisation gets no priority and never touches Redis', async () => {
@@ -148,7 +155,9 @@ describe('createFairDispatchRecorder (Worker side)', () => {
     const evalFn = jest.fn(async () => 0);
     const record = createFairDispatchRecorder({ eval: evalFn, status: 'ready' } as unknown as Redis);
     record('rab-email', 44);
-    expect(evalFn).toHaveBeenCalledWith(FAIR_DISPATCH_SCRIPT, 1, 'bull:rab-email:fair:vtime', 42, FAIR_KEY_TTL_MS);
+    expect(evalFn).toHaveBeenCalledWith(FAIR_DISPATCH_SCRIPT, 2, 'bull:rab-email:fair:vtime', 'bull:rab-email:fair:enq', 42, FAIR_KEY_TTL_MS, '');
+    record('rab-email', 44, 'email-outbox.a.attempt.0');
+    expect(evalFn).toHaveBeenLastCalledWith(FAIR_DISPATCH_SCRIPT, 2, 'bull:rab-email:fair:vtime', 'bull:rab-email:fair:enq', 42, FAIR_KEY_TTL_MS, 'email-outbox.a.attempt.0');
   });
 
   it('records nothing for a non-fair queue, no priority, an urgent/legacy priority below the offset, or a non-integer', () => {
@@ -185,7 +194,7 @@ describe('enqueueRegisteredJob with fairness', () => {
     const job = emailJob();
     const allocator = fixedAllocator(9);
     await enqueueRegisteredJob(queue, job, allocator);
-    expect(allocator.calls).toEqual([['rab-email', ORG_A]]);
+    expect(allocator.calls).toEqual([['rab-email', ORG_A, `email-outbox.${ID}.attempt.0`]]);
     expect(queue.added).toEqual([['send-email', job.data, { ...job.opts, priority: 9 }]]);
   });
 
@@ -205,7 +214,7 @@ describe('enqueueRegisteredJob with fairness', () => {
     }
   });
 
-  it('a non-fair queue and a delayed job never ask the allocator', async () => {
+  it('a non-fair queue never asks the allocator; a delayed job on a fair queue gets a ticket too (kept when BullMQ promotes it)', async () => {
     const allocator = fixedAllocator(9);
     const ai = registeredJob(
       'rab-ai',
@@ -220,8 +229,33 @@ describe('enqueueRegisteredJob with fairness', () => {
     const delayed = registeredJob('rab-email', 'send-email', { kind: 'organisation', organisationId: ORG_A }, { emailOutboxId: ID, organisationId: ORG_A }, { jobId: 'email-outbox.x.attempt.0', delayMs: 500 });
     const emailQueue = fakeQueue('rab-email');
     await enqueueRegisteredJob(emailQueue, delayed, allocator);
-    expect(emailQueue.added[0]![2]).toEqual(delayed.opts);
+    expect(emailQueue.added[0]![2]).toEqual({ ...delayed.opts, delay: 500, priority: 9 });
+    expect(allocator.calls).toEqual([['rab-email', ORG_A, 'email-outbox.x.attempt.0']]);
+  });
+
+  it('the urgent lane: URGENT_PRIORITY, no ticket asked; ignored on a queue that is not fair', async () => {
+    const allocator = fixedAllocator(9);
+    const queue = fakeQueue('rab-email');
+    const job = emailJob();
+    await enqueueRegisteredJob(queue, job, allocator, 'urgent');
+    expect(queue.added).toEqual([['send-email', job.data, { ...job.opts, priority: URGENT_PRIORITY }]]);
     expect(allocator.calls).toEqual([]);
+    const ai = registeredJob(
+      'rab-ai',
+      'ai-turn',
+      { kind: 'organisation', organisationId: ORG_B },
+      { v: 1, kind: 'turn', turnId: ID, conversationId: ID, organisationId: ORG_B, workspaceId: ID, userId: ID },
+      { jobId: `ai-turn.${ID}` },
+    );
+    const aiQueue = fakeQueue('rab-ai');
+    await enqueueRegisteredJob(aiQueue, ai, allocator, 'urgent');
+    expect(aiQueue.added[0]![2]).toEqual(ai.opts);
+  });
+
+  it('pinned fallback: with no ticket the job is added with NO priority (BullMQ `wait`, served ahead of the prioritized backlog)', async () => {
+    const queue = fakeQueue('rab-email');
+    await enqueueRegisteredJob(queue, emailJob(), fixedAllocator(undefined));
+    expect(queue.added[0]![2]).not.toHaveProperty('priority');
   });
 
   it('the wrong producer queue is still refused synchronously, before the allocator or Redis', () => {
@@ -250,11 +284,50 @@ describe('EmailQueueService / PushQueueService use their fair allocator', () => 
     s.fairness = allocator;
     await service.publish(ID, ORG_A);
     await service.republish(ID, ORG_B, 2);
-    expect(allocator.calls).toEqual([
+    expect(allocator.calls.map((c) => c.slice(0, 2))).toEqual([
       [name, ORG_A],
       [name, ORG_B],
     ]);
     expect(queue.added.map((a) => (a[2] as { priority?: number; jobId: string }).priority)).toEqual([30, 30]);
     expect(queue.added.map((a) => (a[2] as { jobId: string }).jobId)).toEqual([expect.stringMatching(/\.attempt\.0$/), expect.stringMatching(/\.attempt\.2$/)]);
+  });
+});
+
+describe('urgent security emails (security review of #642, M1)', () => {
+  const env = { get: (key: string) => (key === 'REDIS_URL' ? 'redis://127.0.0.1:1' : undefined) } as unknown as EnvironmentService;
+
+  it('the allow-list is fixed: password reset/updated, the three invitations, MFA and email-change notices; nothing else', () => {
+    expect([...URGENT_EMAIL_KINDS].sort()).toEqual(
+      [
+        EmailOutboxJobType.ACCOUNT_INVITATION,
+        EmailOutboxJobType.MEMBER_INVITATION,
+        EmailOutboxJobType.ORGANISATION_INVITATION,
+        EmailOutboxJobType.PASSWORD_RESET,
+        EmailOutboxJobType.PASSWORD_UPDATED,
+        URGENT_EMAIL_NOTICE.EMAIL_CHANGE_SECURITY,
+        URGENT_EMAIL_NOTICE.MFA_SECURITY_NOTICE,
+      ].sort(),
+    );
+    for (const kind of [EmailOutboxJobType.NOTIFICATION, EmailOutboxJobType.WELCOME, EmailOutboxJobType.ACCOUNT_SUSPENDED, undefined, '', 'password_reset']) {
+      expect(isUrgentEmailKind(kind)).toBe(false);
+    }
+  });
+
+  it('publish with an urgent kind: priority 1 and no ticket; any other kind and every republish stay fair', async () => {
+    const service = new EmailQueueService(env);
+    const s = service as unknown as { connection: Redis; queue: unknown; fairness: FairPriorityAllocator };
+    s.connection.disconnect();
+    const queue = fakeQueue('rab-email');
+    s.queue = queue;
+    s.connection = { status: 'ready' } as unknown as Redis;
+    const allocator = fixedAllocator(40);
+    s.fairness = allocator;
+    await service.publish(ID, ORG_A, EmailOutboxJobType.PASSWORD_RESET);
+    await service.publish(ID, ORG_A, URGENT_EMAIL_NOTICE.MFA_SECURITY_NOTICE);
+    await service.publish(ID, ORG_A, EmailOutboxJobType.NOTIFICATION);
+    await service.publish(ID, ORG_A);
+    await service.republish(ID, ORG_A, 3);
+    expect(queue.added.map((a) => (a[2] as { priority?: number }).priority)).toEqual([URGENT_PRIORITY, URGENT_PRIORITY, 40, 40, 40]);
+    expect(allocator.calls).toHaveLength(3);
   });
 });

@@ -11,8 +11,15 @@ export const EMAIL_FAST_PUBLISH_MAX_PER_TRANSACTION = 200;
 /** Process-wide bound on deferred fast publishes in flight (each is also bounded by the producer's `boundedPublish`, 3 s). */
 export const EMAIL_FAST_PUBLISH_MAX_IN_FLIGHT = 500;
 
-/** The publish a caller hands in (`EmailQueueService.publish`): the row's own committed ids, never client input. */
-export type EmailFastPublish = (emailOutboxId: string, organisationId: string) => Promise<void>;
+/**
+ * The publish a caller hands in (`EmailQueueService.publish`): the row's own committed ids, never client input. Recruit §9:
+ * the third argument is the row's own `jobType` (when the row object carries it), which `EmailQueueService` checks against
+ * its fixed URGENT_EMAIL_KINDS allow-list.
+ */
+export type EmailFastPublish = (emailOutboxId: string, organisationId: string, jobType?: string) => Promise<void>;
+
+/** The row fields a fast publish uses: ids, plus the job type when the caller's row object has it. */
+type FastPublishRow = Pick<EmailOutbox, 'id' | 'organisationId'> & { jobType?: string };
 
 /**
  * F1 (Wave 1 lane S, migration EmailOutboxSecretBodyScrub1786719710000): job types whose rendered body ALWAYS carries a
@@ -137,9 +144,10 @@ export class EmailOutboxService {
    *
    * A caller still INSIDE the transaction that wrote the row uses `publishAfterCommit` instead.
    */
-  async tryFastPublish(publish: EmailFastPublish, row: Pick<EmailOutbox, 'id' | 'organisationId'>): Promise<void> {
+  async tryFastPublish(publish: EmailFastPublish, row: FastPublishRow): Promise<void> {
     try {
-      await publish(row.id, row.organisationId);
+      // The job type only when the row carries one (callers that hand in bare ids are called exactly as before).
+      await (row.jobType === undefined ? publish(row.id, row.organisationId) : publish(row.id, row.organisationId, row.jobType));
     } catch (error) {
       this.logger.warn(`Fast-path publish failed for outbox row ${row.id} — the dispatcher's poll loop will pick it up.`, error as Error);
     }
@@ -161,9 +169,9 @@ export class EmailOutboxService {
    * not depend on it (the commit broadcast does not wait for the publish either). The job is the same
    * `email-outbox.<id>.attempt.0` the dispatcher adds, and the processor's "not visible yet" retry stays as the safety net.
    */
-  publishAfterCommit(manager: EntityManager, publish: EmailFastPublish, row: Pick<EmailOutbox, 'id' | 'organisationId'>): void {
+  publishAfterCommit(manager: EntityManager, publish: EmailFastPublish, row: FastPublishRow): void {
     // Copied now: the task must publish the ids of the row this transaction wrote, whatever later happens to `row`.
-    const target = { id: row.id, organisationId: row.organisationId };
+    const target: FastPublishRow = { id: row.id, organisationId: row.organisationId, ...(row.jobType ? { jobType: row.jobType } : {}) };
     const runner = manager.queryRunner;
     if (!runner || runner.isReleased || !runner.isTransactionActive) {
       void this.tryFastPublish(publish, target);

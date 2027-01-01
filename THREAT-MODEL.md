@@ -20723,23 +20723,52 @@ payslip was registered. That time is already shown as the document date and vers
   `registeredJob` already requires to equal the payload's `organisationId` (taken from the committed outbox row, never a
   client value); every consumer still binds that organisation with SET LOCAL and re-reads its row under FORCE RLS with its
   compare-and-set before any side effect. jobIds, dedupe, attempts, backoff, the outbox recovery and deadlines checked at
-  action time are unchanged. The three new Redis keys per queue (`bull:<queue>:fair:vtime|clock|last`, 24 h TTL) hold
-  numbers keyed by organisation id (an identifier the job payloads already carry), never content; only the producers and
-  the Worker write them, on the queue Redis.
+  action time are unchanged. The five new Redis keys per queue (`bull:<queue>:fair:vtime|clock|last|top|enq`, 24 h TTL)
+  hold numbers keyed by organisation id and (`enq`) BullMQ job ids, which are identifiers the job payloads and BullMQ's
+  own keys already carry, never content. Only the producers and the Worker write them, on the queue Redis.
 - **Fail open, deliberately (SECURITY TRADE-OFF, availability over ordering):** if the ticket cannot be allocated the job
   is published WITHOUT a priority (today's FIFO) and a throttled, secret-masked warning is logged. Refusing the publish
   would delay or drop mail to enforce an ordering preference; this is not a permission check, so CLAUDE.md's fail-closed
   rule is not weakened. A Redis outage still refuses the publish exactly as before (`boundedPublish`; the outbox row is
   durable).
-- **Known limits:** a job added without a priority (an old-version producer during a rolling deploy, or the fallback)
-  is served before prioritized jobs; a duplicate jobId still advances its organisation's clock by one; a sustained
-  backlog beyond 2^21 − 1 rounds clamps to FIFO among the clamped jobs until the queue is idle for 10 s. Not covered
-  here: priority classes (urgent security emails, bulk), the per-organisation pacer, `core.worker_claim_due_work`'s
-  global batch (needs SQL), the timer-trigger and audit queues.
-- **Tests:** `fair-queue.spec.ts` (PRIORITY_LIMIT pinned to bullmq, mapping, keys, fallback, recorder, enqueue wiring,
-  the sync wrong-queue refusal kept, both queue services), `queue-registry-worker.spec.ts` (the recorder runs before the
-  handler, never fails a job, nothing recorded for a refused job name), `health-indicators.spec.ts` (Health "oldest
-  waiting" reads the prioritized head, read-only), `fair-queue.integration.spec.ts` (real Redis + BullMQ: 10,000 jobs of
-  one organisation, another organisation's job among the first two, a third organisation's job added mid-backlog within
-  three, every job exactly once, FIFO within the organisation, retries keep their priority, dedupe, idle reset; FIFO
-  baseline for comparison).
+- **Urgent lane (security review of #642, M1):** password reset, password-changed notice, account / member /
+  organisation invitations, the MFA security notice and the email-change verification and notices are published with
+  BullMQ priority 1, strictly ahead of every fair ticket, with no ticket (`URGENT_EMAIL_KINDS` in
+  `email-queue.service.ts`: a fixed list in code, checked against the outbox row's own `jobType` or a kind named by the
+  server-side caller; never a client value). So a busy organisation's own reset email no longer waits behind its own
+  backlog. **Residual delay, stated honestly:** (1) only the fast path is urgent. A row the Worker's dispatcher publishes
+  later (the fast publish failed, or a recovery republish) is fair, because the claim SQL does not return `job_type` and
+  changing it needs SQL (not in this PR). It then waits behind its organisation's backlog (about 10 to 30 min per
+  10,000 emails at 5 to 16 sends/s), and a reset link valid for less than that can expire first. (2) Urgent jobs are
+  FIFO among themselves, so one organisation flooding resets would delay another's. The auth rate limits bound that
+  (per account and per IP). (3) Jobs with no priority (below) are still served first.
+- **Known limits:** a job added WITHOUT a priority (the fail-open fallback, or an old-version producer during a rolling
+  deploy) goes to BullMQ's `wait` list and is served ahead of the whole prioritized backlog, urgent jobs included.
+  This is pinned by `fair-queue.integration.spec.ts` ("fallback first, then urgent, then fair") so any change to it is
+  deliberate. Delayed jobs now get a ticket too (review L3), so a delayed publish no longer skips the backlog.
+  A duplicate jobId still advances its organisation's clock by one.
+- **Idle reset (review L2):** measured on the Redis server's clock (`TIME` inside the script, `last` only moves forward),
+  so a producer with a wrong clock cannot reset the tickets early. The reset also waits 10 s after the last ticket, so
+  a ticket still on its way to `Queue.add` is never reset under. An Admin "retry failed" gives the job a fresh ticket of
+  its own organisation (`changePriority`) instead of its stale one.
+- **Ticket cap (review L5):** a backlog that never drains for 2^21 − 3 tickets clamps, and the clamped jobs run FIFO. The
+  Admin Health Worker card now shows `<queue> fair tickets: N of 2,097,149 used`, and says "cap reached" in the fact and
+  the card detail. The card status does not change, because counts never change it (unchanged rule).
+- **Health (review L4):** the headline count includes prioritized jobs, so a fair backlog no longer reads "0 waiting".
+  "Oldest waiting" is now the job that really waited longest: the producers index ticketed job ids by enqueue time
+  (`fair:enq`, ids only), and the Health read takes the first one still prioritized. It is read-only and bounded.
+  One residual: a job retried by BullMQ after a failure left the index when it first started, so its age is not counted
+  until it is next to run.
+- **Tests:**
+  - `fair-queue.spec.ts`: PRIORITY_LIMIT pinned to bullmq, mapping, keys, TIME, fallback, recorder, enqueue wiring,
+    urgent allow-list and lane, delayed tickets, the sync wrong-queue refusal kept, both queue services.
+  - `queue-registry-worker.spec.ts`: the recorder runs before the handler and never fails a job.
+  - `health-indicators.spec.ts`: the really-oldest job, prioritized jobs in the headline, the cap fact.
+  - `fair-queue.integration.spec.ts` (real Redis + BullMQ):
+    - 10,000 jobs of one organisation: an urgent email added after them starts first, another organisation's job is
+      among the first three, and a third organisation's job added mid-backlog starts within three;
+    - every job runs exactly once, FIFO within the organisation, retries keep their priority, and dedupe holds;
+    - the idle reset uses the Redis clock and does not fire under an in-flight ticket;
+    - the order is fallback, then urgent, then fair, and a delayed job keeps its ticket;
+    - the Health "oldest" age is correct against a real queue;
+    - a FIFO baseline, for comparison.

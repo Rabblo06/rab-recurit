@@ -20,9 +20,16 @@ import { SHIFT_STATEMENT_QUEUE_NAME } from './shift-statement-queue.constants';
  *     its job runs next; a busy organisation's jobs keep their own order (FIFO within an organisation).
  *   - Job start (Worker, FAIR_DISPATCH_SCRIPT): `vtime = max(vtime, priority − FAIR_TICKET_OFFSET)`.
  *   - Idle reset: when the queue's wait / paused / prioritized / delayed / active are ALL empty and no ticket was handed out
- *     for FAIR_IDLE_RESET_GRACE_MS, no ticket is outstanding, so the enqueue script deletes `vtime` and the clocks first. Tickets therefore do not grow without bound in normal
- *     use, without rewriting BullMQ's internal sets (Twenty's rebase). A sustained backlog past the limit clamps: the
- *     clamped jobs run FIFO among themselves, nothing is lost. Both keys expire after FAIR_KEY_TTL_MS without an enqueue.
+ *     for FAIR_IDLE_RESET_GRACE_MS (measured on the Redis server's own clock, `TIME`, so producers' clocks never matter),
+ *     no ticket is outstanding, so the enqueue script deletes `vtime` and the clocks first. Tickets therefore do not grow
+ *     without bound in normal use, without rewriting BullMQ's internal sets (Twenty's rebase). A sustained backlog past the
+ *     limit clamps: the clamped jobs run FIFO among themselves, nothing is lost; `fair:top` (the highest ticket handed out)
+ *     lets the Admin Health card show it. Every fairness key expires after FAIR_KEY_TTL_MS without an enqueue.
+ *   - Urgent lane (security emails, email-queue.service.ts URGENT_EMAIL_KINDS): priority URGENT_PRIORITY (1), strictly
+ *     ahead of every fair ticket, no ticket allocated. Only jobs added with no priority at all (BullMQ's `wait` list: the
+ *     fallback below, an old-version producer) are served before it.
+ *   - `fair:enq` indexes each ticketed job id by its enqueue time, so the Health card can show the job that has REALLY
+ *     waited longest (the `prioritized` head is the next job to run, not the oldest). Removed when the job starts; pruned.
  *
  * What it changes: only the ORDER in which already-queued jobs of DIFFERENT organisations start. What it keeps: jobIds and
  * their dedupe, attempts / backoff (a retried job keeps its priority), the outbox and its recovery, every consumer's re-read
@@ -46,8 +53,14 @@ export const isFairQueue = (queue: string): boolean => FAIR_QUEUES.has(queue as 
 /** BullMQ's highest priority value (bullmq `PRIORITY_LIMIT`, 2^21 − 1); a larger value is refused by `Queue.add`. */
 export const BULLMQ_MAX_PRIORITY = 2 ** 21 - 1;
 
-/** Fair tickets start at priority 2 (1 stays free for a future "urgent" class, §9.2; 0 = no priority = served first). */
+/** Fair tickets start at priority 2 (1 = the urgent lane; 0 = no priority = BullMQ's `wait` list, served first). */
 export const FAIR_TICKET_OFFSET = 2;
+
+/** The urgent lane's priority: strictly ahead of every fair ticket (>= FAIR_TICKET_OFFSET), FIFO among urgent jobs. */
+export const URGENT_PRIORITY = 1;
+
+/** The highest fair ticket before the clamp (priority = offset + ticket <= BULLMQ_MAX_PRIORITY). */
+export const FAIR_TICKET_CAP = BULLMQ_MAX_PRIORITY - FAIR_TICKET_OFFSET;
 
 /** The fairness keys expire one day after the last enqueue on the queue (an idle queue leaves nothing behind). */
 export const FAIR_KEY_TTL_MS = 24 * 60 * 60 * 1000;
@@ -73,6 +86,8 @@ export function fairQueueKeys(queue: string, prefix: string = LEGACY_BULL_PREFIX
     delayed: key('delayed'),
     active: key('active'),
     lastTicketAt: key('fair:last'),
+    top: key('fair:top'),
+    enqueued: key('fair:enq'),
   };
 }
 
@@ -84,18 +99,35 @@ export function fairQueueKeys(queue: string, prefix: string = LEGACY_BULL_PREFIX
 export const FAIR_IDLE_RESET_GRACE_MS = 10_000;
 
 /**
- * KEYS: vtime, clocks, wait, paused, prioritized, delayed, active, lastTicketAt. ARGV: organisationId, ttlMs, nowMs, graceMs.
- * Returns the ticket. Idle reset first (nothing outstanding and no ticket for graceMs → start from 0), then the ticket and
- * the organisation's next clock. nowMs is the producer's clock (skew only moves when a reset may happen).
+ * KEYS: vtime, clocks, wait, paused, prioritized, delayed, active, lastTicketAt, top, enqueued.
+ * ARGV: organisationId, ttlMs, graceMs, jobId ('' = none). Returns the ticket.
+ *
+ *  1. `now` is the Redis server's clock (TIME), never a producer's; `lastTicketAt` only moves forward (max).
+ *  2. Idle reset: nothing outstanding and no ticket for graceMs → delete vtime, clocks, top and the index.
+ *  3. Prune up to 3 index entries older than graceMs whose job is no longer prioritized or delayed (started, removed, or
+ *     never added); younger entries may still be on their way to `Queue.add`.
+ *  4. The ticket, the organisation's next clock, `top`, and the job's index entry (NX: a duplicate jobId keeps the first).
+ *
+ * `paused` is only ever one more "not empty" signal: bullmq 6 keeps a paused queue's jobs in `wait`, still correct.
  */
 export const FAIR_TICKET_SCRIPT = `
-local now = tonumber(ARGV[3]) or 0
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 local last = tonumber(redis.call('GET', KEYS[8]) or '0') or 0
-if now - last > tonumber(ARGV[4]) and redis.call('LLEN', KEYS[3]) == 0 and redis.call('LLEN', KEYS[4]) == 0
+local grace = tonumber(ARGV[3]) or 0
+if now - last > grace and redis.call('LLEN', KEYS[3]) == 0 and redis.call('LLEN', KEYS[4]) == 0
   and redis.call('ZCARD', KEYS[5]) == 0 and redis.call('ZCARD', KEYS[6]) == 0 and redis.call('LLEN', KEYS[7]) == 0 then
-  redis.call('DEL', KEYS[1], KEYS[2])
+  redis.call('DEL', KEYS[1], KEYS[2], KEYS[9], KEYS[10])
 end
-redis.call('SET', KEYS[8], string.format('%d', now), 'PX', ARGV[2])
+if now > last then last = now end
+-- '%.0f', not '%d': a millisecond time does not fit a 32-bit C long (Lua 5.1 '%d' on some builds).
+redis.call('SET', KEYS[8], string.format('%.0f', last), 'PX', ARGV[2])
+local stale = redis.call('ZRANGEBYSCORE', KEYS[10], '-inf', now - grace, 'LIMIT', 0, 3)
+for _, id in ipairs(stale) do
+  if not redis.call('ZSCORE', KEYS[5], id) and not redis.call('ZSCORE', KEYS[6], id) then
+    redis.call('ZREM', KEYS[10], id)
+  end
+end
 local vtime = tonumber(redis.call('GET', KEYS[1]) or '0') or 0
 local clock = tonumber(redis.call('HGET', KEYS[2], ARGV[1]) or '0') or 0
 local ticket = vtime
@@ -103,16 +135,24 @@ if clock > ticket then ticket = clock end
 redis.call('HSET', KEYS[2], ARGV[1], string.format('%d', ticket + 1))
 redis.call('PEXPIRE', KEYS[2], ARGV[2])
 redis.call('SET', KEYS[1], string.format('%d', vtime), 'PX', ARGV[2])
+local top = tonumber(redis.call('GET', KEYS[9]) or '-1') or -1
+if ticket > top then top = ticket end
+redis.call('SET', KEYS[9], string.format('%d', top), 'PX', ARGV[2])
+if ARGV[4] ~= '' then
+  redis.call('ZADD', KEYS[10], 'NX', now, ARGV[4])
+  redis.call('PEXPIRE', KEYS[10], ARGV[2])
+end
 return ticket
 `;
 
-/** KEYS: vtime. ARGV: the started job's ticket, ttlMs. Moves the virtual time forward only (never back). */
+/** KEYS: vtime, enqueued. ARGV: the started job's ticket, ttlMs, jobId ('' = none). Moves the virtual time forward only. */
 export const FAIR_DISPATCH_SCRIPT = `
 local vtime = tonumber(redis.call('GET', KEYS[1]) or '0') or 0
 local ticket = tonumber(ARGV[1]) or 0
 if ticket > vtime then
   redis.call('SET', KEYS[1], string.format('%d', ticket), 'PX', ARGV[2])
 end
+if ARGV[3] ~= '' then redis.call('ZREM', KEYS[2], ARGV[3]) end
 return 0
 `;
 
@@ -122,8 +162,11 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export type FairRedis = Pick<Redis, 'eval'> & Partial<Pick<Redis, 'status'>>;
 
 export interface FairPriorityAllocator {
-  /** The BullMQ priority for the next job of `organisationId` on `queue`; `undefined` = add it without a priority. Never rejects. */
-  priorityFor(queue: string, organisationId: string): Promise<number | undefined>;
+  /**
+   * The BullMQ priority for the next job of `organisationId` on `queue` (`jobId`, when given, is indexed for the Health
+   * card's oldest-waiting age); `undefined` = add it without a priority. Never rejects.
+   */
+  priorityFor(queue: string, organisationId: string, jobId?: string): Promise<number | undefined>;
 }
 
 /** Allocates fair tickets on the producer's own connection (the Redis that holds the queue). */
@@ -136,15 +179,17 @@ export class RedisFairPriorityAllocator implements FairPriorityAllocator {
     private readonly now: () => number = Date.now,
     /** The queue's BullMQ prefix: always `bull` (the fair queues are legacy-prefix consumers); a spec passes its own. */
     private readonly prefix: string = LEGACY_BULL_PREFIX,
+    /** The idle-reset grace (FAIR_IDLE_RESET_GRACE_MS); a spec passes a short one. */
+    private readonly idleResetGraceMs: number = FAIR_IDLE_RESET_GRACE_MS,
   ) {}
 
-  async priorityFor(queue: string, organisationId: string): Promise<number | undefined> {
+  async priorityFor(queue: string, organisationId: string, jobId?: string): Promise<number | undefined> {
     if (!isFairQueue(queue) || !UUID.test(organisationId)) return undefined;
     const k = fairQueueKeys(queue, this.prefix);
     try {
       const raw = await this.client.eval(
         FAIR_TICKET_SCRIPT,
-        8,
+        10,
         k.vtime,
         k.clocks,
         k.wait,
@@ -153,10 +198,12 @@ export class RedisFairPriorityAllocator implements FairPriorityAllocator {
         k.delayed,
         k.active,
         k.lastTicketAt,
+        k.top,
+        k.enqueued,
         organisationId,
         FAIR_KEY_TTL_MS,
-        Math.trunc(this.now()),
-        FAIR_IDLE_RESET_GRACE_MS,
+        this.idleResetGraceMs,
+        typeof jobId === 'string' ? jobId : '',
       );
       const ticket = Number(raw);
       if (!Number.isInteger(ticket) || ticket < 0) throw new Error('unexpected ticket reply');
@@ -182,12 +229,16 @@ export class RedisFairPriorityAllocator implements FairPriorityAllocator {
  * command offline during an outage), and a failure is swallowed — a lagging `vtime` only gives newcomers slightly earlier
  * tickets. Jobs with no fair priority (0, or below the offset) record nothing.
  */
-export function createFairDispatchRecorder(client: FairRedis, prefix: string = LEGACY_BULL_PREFIX): (queue: string, priority: number | undefined) => void {
-  return (queue, priority) => {
+export function createFairDispatchRecorder(
+  client: FairRedis,
+  prefix: string = LEGACY_BULL_PREFIX,
+): (queue: string, priority: number | undefined, jobId?: string) => void {
+  return (queue, priority, jobId) => {
     if (!isFairQueue(queue) || typeof priority !== 'number' || !Number.isInteger(priority) || priority < FAIR_TICKET_OFFSET) return;
     if (client.status !== undefined && client.status !== 'ready') return;
     try {
-      client.eval(FAIR_DISPATCH_SCRIPT, 1, fairQueueKeys(queue, prefix).vtime, priority - FAIR_TICKET_OFFSET, FAIR_KEY_TTL_MS).catch(() => undefined);
+      const k = fairQueueKeys(queue, prefix);
+      client.eval(FAIR_DISPATCH_SCRIPT, 2, k.vtime, k.enqueued, priority - FAIR_TICKET_OFFSET, FAIR_KEY_TTL_MS, typeof jobId === 'string' ? jobId : '').catch(() => undefined);
     } catch {
       // A synchronous throw from the client (closed connection) is ignored the same way.
     }

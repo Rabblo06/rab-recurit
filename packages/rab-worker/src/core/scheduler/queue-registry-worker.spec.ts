@@ -67,7 +67,7 @@ describe('consumer fair dispatch record (recruit §9)', () => {
     const handler = jest.fn(async () => void order.push('handler'));
     const process = createConsumerJobProcessor(def, handler, { warn: jest.fn() }, record);
     await process({ id: 'j', name: QUEUE_SETTINGS[def.name].jobNames[0]!, priority: 17 });
-    expect(record).toHaveBeenCalledWith(def.name, 17);
+    expect(record).toHaveBeenCalledWith(def.name, 17, 'j');
     expect(order).toEqual(['record', 'handler']);
   });
 

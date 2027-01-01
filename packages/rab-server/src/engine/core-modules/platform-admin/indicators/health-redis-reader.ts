@@ -8,6 +8,7 @@ import type Redis from 'ioredis';
  */
 /**
  * Step 6: `lindex` + `hget` (both read-only) read the oldest waiting job's enqueue time for the Worker card. Recruit §9:
- * `zrange` (read-only) reads the head of a fair queue's `prioritized` set, where its waiting jobs now are.
+ * `zrange` and `zscore` (both read-only) read a fair queue's `prioritized` head and its `fair:enq` enqueue-time index, where its
+ * waiting jobs now are; `get` also reads its `fair:top` ticket.
  */
-export type HealthRedisReader = Pick<Redis, 'info' | 'get' | 'hgetall' | 'hget' | 'llen' | 'lindex' | 'zcard' | 'zrange'>;
+export type HealthRedisReader = Pick<Redis, 'info' | 'get' | 'hgetall' | 'hget' | 'llen' | 'lindex' | 'zcard' | 'zrange' | 'zscore'>;

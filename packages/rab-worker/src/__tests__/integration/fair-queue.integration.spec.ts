@@ -3,7 +3,8 @@ import { Job, Queue, Worker } from 'bullmq';
 import Redis from 'ioredis';
 import { randomBytes, randomUUID } from 'node:crypto';
 
-import { createFairDispatchRecorder, FAIR_IDLE_RESET_GRACE_MS, FairPriorityAllocator, fairQueueKeys, RedisFairPriorityAllocator } from '@rab/server/engine/worker-shared/fair-queue';
+import { createFairDispatchRecorder, FairPriorityAllocator, fairQueueKeys, RedisFairPriorityAllocator, URGENT_PRIORITY } from '@rab/server/engine/worker-shared/fair-queue';
+import { oldestWaitingAgeSeconds } from '@rab/server/engine/core-modules/platform-admin/indicators/worker.indicator';
 import { enqueueRegisteredJob, registeredJob } from '@rab/server/engine/worker-shared/queue-enqueue';
 import { EMAIL_QUEUE_JOB_NAME, EMAIL_QUEUE_NAME } from '@rab/server/engine/core-modules/email/email-queue.constants';
 import { createConsumerJobProcessor } from '../../core/scheduler/bullmq-scheduler';
@@ -32,11 +33,14 @@ const quietLogger = { warn: () => undefined };
 
 type Started = { id: string; org: string; priority: number; attempt: number; waitMs: number };
 
-function emailJob(org: string, id: string) {
+function emailJob(org: string, id: string, delayMs?: number) {
   return registeredJob(EMAIL_QUEUE_NAME, EMAIL_QUEUE_JOB_NAME, { kind: 'organisation', organisationId: org }, { emailOutboxId: id, organisationId: org }, {
     jobId: `email-outbox.${id}.attempt.0`,
+    ...(delayMs ? { delayMs } : {}),
   });
 }
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function percentile(values: number[], p: number): number {
   if (values.length === 0) return 0;
@@ -70,8 +74,11 @@ describeIf('fair job queue per organisation (integration, real Redis + BullMQ)',
     await redis.quit();
   });
 
-  /** Adds BURST jobs of ORG_A then one of ORG_B (no consumer yet), then drains with ONE consumer and records start order. */
-  async function runBurst(prefix: string, fairness: FairPriorityAllocator | undefined) {
+  /**
+   * Adds BURST jobs of ORG_A, one of ORG_B and (with `urgent`) one URGENT job of ORG_A itself (no consumer yet), then drains
+   * with ONE consumer and records start order.
+   */
+  async function runBurst(prefix: string, fairness: FairPriorityAllocator | undefined, urgent = false) {
     const queue = new Queue(EMAIL_QUEUE_NAME, { connection: redis, prefix });
     const addedAt = new Map<string, number>();
     const add = async (org: string) => {
@@ -83,6 +90,14 @@ describeIf('fair job queue per organisation (integration, real Redis + BullMQ)',
     };
     for (let i = 0; i < BURST; i += 100) await Promise.all(Array.from({ length: 100 }, () => add(ORG_A)));
     const bJob = await add(ORG_B);
+    let uJob: string | null = null;
+    if (urgent) {
+      const job = emailJob(ORG_A, randomUUID());
+      addedAt.set(job.opts.jobId, Date.now());
+      await enqueueRegisteredJob(queue, job, fairness, 'urgent');
+      uJob = job.opts.jobId;
+    }
+    const expected = BURST + 2 + (urgent ? 1 : 0);
 
     const started: Started[] = [];
     let cJob: string | null = null;
@@ -101,13 +116,13 @@ describeIf('fair job queue per organisation (integration, real Redis + BullMQ)',
       prefix,
       concurrency: 1,
     });
-    const total = BURST + 2;
+    const total = expected;
     const deadline = Date.now() + 200_000;
     while (started.length < total && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100));
     await worker.close();
     await queue.close();
     await connection.quit();
-    return { started, bJob, cJob: cJob as string | null, cAddedAfter };
+    return { started, bJob, uJob, cJob: cJob as string | null, cAddedAfter };
   }
 
   function report(label: string, started: Started[]) {
@@ -118,21 +133,23 @@ describeIf('fair job queue per organisation (integration, real Redis + BullMQ)',
     console.log(`[fair-queue §9.6] ${label}: ${line.join(' | ')}`);
   }
 
-  it('§9.5: A queues 10,000 jobs; B’s job is among the first 2 started, C (added mid-backlog) within 3; each job runs exactly once; A keeps its order', async () => {
+  it('§9.5: A queues 10,000 jobs; an urgent email added after them starts first, B’s job among the first 3, C (added mid-backlog) within 3; each job runs exactly once; A keeps its order', async () => {
     const prefix = newPrefix();
     const fairness = new RedisFairPriorityAllocator(redis, undefined, undefined, prefix);
-    const { started, bJob, cJob, cAddedAfter } = await runBurst(prefix, fairness);
+    const { started, bJob, uJob, cJob, cAddedAfter } = await runBurst(prefix, fairness, true);
 
-    expect(started).toHaveLength(BURST + 2);
-    expect(new Set(started.map((s) => s.id)).size).toBe(BURST + 2); // no loss, no double run
+    expect(started).toHaveLength(BURST + 3);
+    expect(new Set(started.map((s) => s.id)).size).toBe(BURST + 3); // no loss, no double run
     expect(started.every((s) => s.attempt === 0)).toBe(true);
-    expect(started.findIndex((s) => s.id === bJob)).toBeLessThanOrEqual(1);
+    // Review M1: the urgent lane (priority 1) is ahead of the whole 10,000-job backlog, even of its own organisation's.
+    expect(started[0]).toMatchObject({ id: uJob, priority: URGENT_PRIORITY });
+    expect(started.findIndex((s) => s.id === bJob)).toBeLessThanOrEqual(2);
     expect(cJob).not.toBeNull();
     const cIndex = started.findIndex((s) => s.id === cJob);
     expect(cIndex).toBeGreaterThanOrEqual(cAddedAfter);
     expect(cIndex - cAddedAfter).toBeLessThanOrEqual(3);
     // A's jobs start in ticket order (FIFO within the organisation): the priorities never go down.
-    const aPriorities = started.filter((s) => s.org === ORG_A).map((s) => s.priority);
+    const aPriorities = started.filter((s) => s.org === ORG_A && s.id !== uJob).map((s) => s.priority);
     expect(aPriorities.every((p, i) => i === 0 || p >= aPriorities[i - 1]!)).toBe(true);
     expect(aPriorities[0]).toBe(2);
     expect(new Set(aPriorities).size).toBe(BURST);
@@ -150,8 +167,7 @@ describeIf('fair job queue per organisation (integration, real Redis + BullMQ)',
 
   it('retries keep the job’s fair priority (registry attempts/backoff) and the job completes once; a duplicate jobId is still one job', async () => {
     const prefix = newPrefix();
-    let clockSkewMs = 0;
-    const fairness = new RedisFairPriorityAllocator(redis, undefined, () => Date.now() + clockSkewMs, prefix);
+    const fairness = new RedisFairPriorityAllocator(redis, undefined, undefined, prefix);
     const queue = new Queue(EMAIL_QUEUE_NAME, { connection: redis, prefix });
     const ids = Array.from({ length: 3 }, () => randomUUID());
     for (const id of ids) await enqueueRegisteredJob(queue, emailJob(ORG_A, id), fairness);
@@ -186,17 +202,95 @@ describeIf('fair job queue per organisation (integration, real Redis + BullMQ)',
     expect(flakyRuns.every((r) => r.priority === firstPriority)).toBe(true);
     expect(runs).toHaveLength(5);
 
-    // Idle reset: drained, but a ticket was handed out within the grace → no reset yet (A continues after its clock).
-    // The allocator's clock is moved back so "within the grace" does not depend on how long the retry took on this runner.
-    clockSkewMs = -60_000;
-    const k = fairQueueKeys(EMAIL_QUEUE_NAME, prefix);
-    expect(Number(await redis.hget(k.clocks, ORG_A))).toBe(3);
-    expect(await fairness.priorityFor(EMAIL_QUEUE_NAME, ORG_A)).toBe(2 + 3);
-    // Past the grace with the queue still empty: the next ticket starts from 0 again (priority 2).
-    clockSkewMs = FAIR_IDLE_RESET_GRACE_MS + 1_000;
-    expect(await fairness.priorityFor(EMAIL_QUEUE_NAME, ORG_A)).toBe(2);
-    expect(await redis.hget(k.clocks, ORG_B)).toBeNull();
+    expect(Number(await redis.hget(fairQueueKeys(EMAIL_QUEUE_NAME, prefix).clocks, ORG_A))).toBe(3);
     await queue.close();
     await connection.quit();
+  });
+
+  it('review L2: the idle reset uses the Redis clock and never fires under a ticket still in flight (grace), only after it', async () => {
+    const prefix = newPrefix();
+    const GRACE = 1_500;
+    // The producer's own clock is deliberately wrong (an hour ahead): the script must not use it.
+    const fairness = new RedisFairPriorityAllocator(redis, undefined, () => Date.now() + 3_600_000, prefix, GRACE);
+    const k = fairQueueKeys(EMAIL_QUEUE_NAME, prefix);
+    // Queue empty, nothing handed out yet: ticket 0.
+    expect(await fairness.priorityFor(EMAIL_QUEUE_NAME, ORG_A, 'in-flight-1')).toBe(2);
+    // The queue still LOOKS idle (that ticket's add has not landed), but within the grace: no reset, A continues.
+    expect(await fairness.priorityFor(EMAIL_QUEUE_NAME, ORG_A, 'in-flight-2')).toBe(3);
+    expect(await fairness.priorityFor(EMAIL_QUEUE_NAME, ORG_B, 'in-flight-3')).toBe(2);
+    const last = Number(await redis.get(k.lastTicketAt));
+    const [sec] = (await redis.time()) as [number | string, number | string];
+    expect(Math.abs(last - Number(sec) * 1000)).toBeLessThan(5_000); // the server's clock, not the producer's +1 h
+    // An older `last` never moves it back (max).
+    await redis.set(k.lastTicketAt, String(last + 60_000), 'PX', 60_000);
+    await fairness.priorityFor(EMAIL_QUEUE_NAME, ORG_A);
+    expect(Number(await redis.get(k.lastTicketAt))).toBe(last + 60_000);
+    await redis.set(k.lastTicketAt, String(last), 'PX', 60_000);
+    // Past the grace with the queue still empty: the next ticket starts from 0 again; the index and `top` are cleared.
+    await sleep(GRACE + 500);
+    expect(await fairness.priorityFor(EMAIL_QUEUE_NAME, ORG_A)).toBe(2);
+    expect(await redis.hget(k.clocks, ORG_B)).toBeNull();
+    expect(await redis.zcard(k.enqueued)).toBe(0);
+    expect(await redis.get(k.top)).toBe('0');
+  });
+
+  it('review L3/M1: order on one queue = unprioritized fallback (BullMQ `wait`) first, then urgent, then fair; a delayed job keeps its ticket', async () => {
+    const prefix = newPrefix();
+    const fairness = new RedisFairPriorityAllocator(redis, undefined, undefined, prefix);
+    const queue = new Queue(EMAIL_QUEUE_NAME, { connection: redis, prefix });
+    const fair = Array.from({ length: 5 }, () => emailJob(ORG_A, randomUUID()));
+    for (const job of fair) await enqueueRegisteredJob(queue, job, fairness);
+    const fallback = emailJob(ORG_B, randomUUID());
+    await enqueueRegisteredJob(queue, fallback, undefined); // what a failed allocation (or an old producer) adds
+    const urgent = emailJob(ORG_B, randomUUID());
+    await enqueueRegisteredJob(queue, urgent, fairness, 'urgent');
+    const delayed = emailJob(ORG_C, randomUUID(), 300);
+    await enqueueRegisteredJob(queue, delayed, fairness);
+    expect((await queue.getJob(delayed.opts.jobId))!.priority).toBeGreaterThanOrEqual(2);
+    expect(await queue.getJobState(delayed.opts.jobId)).toBe('delayed');
+    await sleep(800); // due; promoted by the Worker below
+
+    const order: string[] = [];
+    const connection = new Redis(REDIS_URL!, { maxRetriesPerRequest: null });
+    const worker = new Worker(
+      EMAIL_QUEUE_NAME,
+      createConsumerJobProcessor(CONSUMER_QUEUES.email, (async (job: Job) => void order.push(String(job.id))) as never, quietLogger, createFairDispatchRecorder(connection, prefix)),
+      { connection, prefix, concurrency: 1 },
+    );
+    const deadline = Date.now() + 30_000;
+    while (order.length < 8 && Date.now() < deadline) await sleep(50);
+    await worker.close();
+    expect(order).toHaveLength(8);
+    // Pinned (THREAT-MODEL known limit): the job with NO priority skips the whole prioritized backlog.
+    expect(order[0]).toBe(fallback.opts.jobId);
+    expect(order[1]).toBe(urgent.opts.jobId);
+    // The delayed job of a quiet organisation got ticket 0, so once due it is next among the fair jobs.
+    expect(order.indexOf(delayed.opts.jobId)).toBeLessThanOrEqual(3);
+    expect(order.filter((id) => fair.some((j) => j.opts.jobId === id))).toEqual(fair.map((j) => j.opts.jobId));
+    // Every started job left the enqueue-time index.
+    expect(await redis.zcard(fairQueueKeys(EMAIL_QUEUE_NAME, prefix).enqueued)).toBe(0);
+    await queue.close();
+    await connection.quit();
+  });
+
+  it('review L4: the Health "oldest waiting" age is the job that REALLY waited longest, not the next one to run', async () => {
+    const prefix = newPrefix();
+    const fairness = new RedisFairPriorityAllocator(redis, undefined, undefined, prefix);
+    const queue = new Queue(EMAIL_QUEUE_NAME, { connection: redis, prefix });
+    const a1 = emailJob(ORG_A, randomUUID());
+    const a2 = emailJob(ORG_A, randomUUID());
+    await enqueueRegisteredJob(queue, a1, fairness); // ticket 0
+    await enqueueRegisteredJob(queue, a2, fairness); // ticket 1
+    await sleep(2_300);
+    // A1 starts (vtime stays 0) and finishes; then B arrives with ticket 0, ahead of the OLDER A2 (ticket 1).
+    createFairDispatchRecorder(redis, prefix)(EMAIL_QUEUE_NAME, (await queue.getJob(a1.opts.jobId))!.priority, a1.opts.jobId);
+    await (await queue.getJob(a1.opts.jobId))!.remove();
+    const b = emailJob(ORG_B, randomUUID());
+    await enqueueRegisteredJob(queue, b, fairness);
+    const [head] = await redis.zrange(`${prefix}:${EMAIL_QUEUE_NAME}:prioritized`, 0, 0);
+    expect(head).toBe(b.opts.jobId); // B runs next
+    const age = await oldestWaitingAgeSeconds(redis, { name: EMAIL_QUEUE_NAME, prefix }, Date.now());
+    expect(age).toBeGreaterThanOrEqual(2); // A2's age, not B's (0 s)
+    await queue.close();
   });
 });

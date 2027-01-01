@@ -336,7 +336,7 @@ export function createConsumerJobProcessor(
    * Recruit §9: records a started job's fair ticket (fair-queue.ts `createFairDispatchRecorder`, which ignores non-fair
    * queues and jobs without a fair priority). Best effort: never awaited, never able to fail or delay the job. Absent = none.
    */
-  recordFairDispatch?: (queue: string, priority: number | undefined) => void,
+  recordFairDispatch?: (queue: string, priority: number | undefined, jobId?: string) => void,
 ): (job: Pick<Job, 'id' | 'name'> & Partial<Pick<Job, 'priority'>>, token?: string) => Promise<unknown> {
   // D-Q4b: the BullMQ lock token is passed through (the timer-trigger handler needs it to re-delay an early job); the
   // other consumers' handlers take one argument and ignore it.
@@ -347,7 +347,7 @@ export function createConsumerJobProcessor(
     }
     if (recordFairDispatch) {
       try {
-        recordFairDispatch(def.name, job.priority);
+        recordFairDispatch(def.name, job.priority, job.id === undefined ? undefined : String(job.id));
       } catch {
         // Fairness bookkeeping never fails a job.
       }

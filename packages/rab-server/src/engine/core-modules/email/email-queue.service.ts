@@ -1,3 +1,4 @@
+import { EmailOutboxJobType } from '@rab/shared';
 import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import { Queue } from 'bullmq';
 import Redis from 'ioredis';
@@ -21,6 +22,29 @@ import { maskRedisSecrets, queueRedisUrlOf } from '../../worker-shared/redis-con
 const LIVE_JOB_STATES: ReadonlySet<string> = new Set(['waiting', 'delayed', 'active', 'prioritized', 'waiting-children']);
 
 export const EMAIL_QUEUE_JOB_OPTIONS = Object.freeze(bullmqJobOptionsOf(EMAIL_QUEUE_NAME) as OutboxJobOptions);
+
+/**
+ * Recruit §9 urgent lane (security review of #642, M1): the security-critical emails that bypass the per-organisation fair
+ * tickets and go out ahead of every backlog (fair-queue.ts URGENT_PRIORITY). A FIXED allow-list in code, never a value
+ * from a client or a row the client wrote: outbox job types whose email carries a short-lived link or tells the owner of
+ * an account that its credentials changed, plus two named security notifications that share the NOTIFICATION job type
+ * (their callers name them; `mfa-security-notice.service.ts`, `email-change.service.ts`, `own-email-change.service.ts`).
+ * Anything else (NOTIFICATION, WELCOME, ACCOUNT_SUSPENDED, report emails) stays fair.
+ */
+export const URGENT_EMAIL_KINDS: ReadonlySet<string> = new Set<string>([
+  EmailOutboxJobType.PASSWORD_RESET,
+  EmailOutboxJobType.PASSWORD_UPDATED,
+  EmailOutboxJobType.ACCOUNT_INVITATION,
+  EmailOutboxJobType.MEMBER_INVITATION,
+  EmailOutboxJobType.ORGANISATION_INVITATION,
+  'MFA_SECURITY_NOTICE',
+  'EMAIL_CHANGE_SECURITY',
+]);
+
+/** The two named security notifications (NOTIFICATION rows) their callers pass as the publish kind. */
+export const URGENT_EMAIL_NOTICE = Object.freeze({ MFA_SECURITY_NOTICE: 'MFA_SECURITY_NOTICE', EMAIL_CHANGE_SECURITY: 'EMAIL_CHANGE_SECURITY' } as const);
+
+export const isUrgentEmailKind = (kind: string | undefined): boolean => typeof kind === 'string' && URGENT_EMAIL_KINDS.has(kind);
 
 /**
  * API-process side of the queue — publish only, never consumes. Bounded,
@@ -77,8 +101,8 @@ export class EmailQueueService implements OnModuleDestroy {
    * idempotency key (`deliveryKeyFor`, `email-outbox:<id>`) is a completely
    * separate string with no such constraint and is unaffected.
    */
-  async publish(emailOutboxId: string, organisationId: string): Promise<void> {
-    await this.add(emailOutboxId, organisationId, 0);
+  async publish(emailOutboxId: string, organisationId: string, kind?: string): Promise<void> {
+    await this.add(emailOutboxId, organisationId, 0, isUrgentEmailKind(kind));
   }
 
   /**
@@ -91,7 +115,8 @@ export class EmailQueueService implements OnModuleDestroy {
    * "new" generation for the same row.
    */
   async republish(emailOutboxId: string, organisationId: string, generation: number): Promise<void> {
-    await this.add(emailOutboxId, organisationId, generation);
+    // Recovery publishes (dispatcher, Admin outbox replay) carry no job type (the claim SQL does not return it): fair lane.
+    await this.add(emailOutboxId, organisationId, generation, false);
   }
 
   /**
@@ -99,12 +124,12 @@ export class EmailQueueService implements OnModuleDestroy {
    * row; never a client value). The job (name, ids-only payload, registry options, jobId format) is validated BEFORE the
    * bounded publish, so a refusal is never mistaken for a Redis outage.
    */
-  private async add(emailOutboxId: string, organisationId: string, generation: number): Promise<void> {
+  private async add(emailOutboxId: string, organisationId: string, generation: number, urgent: boolean): Promise<void> {
     const data: EmailQueueJobData = { emailOutboxId, organisationId };
     const job = registeredJob(EMAIL_QUEUE_NAME, EMAIL_QUEUE_JOB_NAME, { kind: 'organisation', organisationId }, data, {
       jobId: `email-outbox.${emailOutboxId}.attempt.${generation}`,
     });
-    await boundedPublish(this.connection, 'email-outbox publish', () => enqueueRegisteredJob(this.queue, job, this.fairness));
+    await boundedPublish(this.connection, 'email-outbox publish', () => enqueueRegisteredJob(this.queue, job, this.fairness, urgent ? 'urgent' : 'fair'));
   }
 
   /**
