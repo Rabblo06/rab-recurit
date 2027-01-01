@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { newRowId } from '../../../engine/utils/new-row-id';
 
 import { AiErrorCode, AiTurnContinuationCause } from '@rab/shared';
 import { Injectable, Logger } from '@nestjs/common';
@@ -92,7 +92,7 @@ export class AiContinuationService {
       return null;
     }
 
-    const turnId = randomUUID();
+    const turnId = newRowId();
     const day = utcDay();
     const reservation = this.config.turnTokenReservationFor(this.config.levelOutputTokens(resolved.model, resolved.level.maxOutputTokens));
     let slotAcquired = false;

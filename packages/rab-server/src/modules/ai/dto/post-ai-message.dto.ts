@@ -15,7 +15,7 @@ export class PostAiMessageDto {
 
   /** Same value on a retried POST ⇒ the same turn is returned (`replayed: true`), never a second question. */
   @IsOptional()
-  @IsUUID('4')
+  @IsUUID()
   clientRequestId?: string;
 
   /**

@@ -5,12 +5,12 @@ export class SetRequestedStaffDto {
   @IsArray()
   @ArrayMaxSize(500)
   @ArrayUnique()
-  @IsUUID('4', { each: true })
+  @IsUUID('all', { each: true })
   staffProfileIds!: string[];
 
   @IsArray()
   @ArrayMaxSize(500)
   @ArrayUnique()
-  @IsUUID('4', { each: true })
+  @IsUUID('all', { each: true })
   expectedStaffProfileIds!: string[];
 }

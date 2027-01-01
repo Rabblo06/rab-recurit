@@ -16,6 +16,7 @@ import { WorkspaceResolverService } from '../../tenant/workspace-resolver.servic
 import { PlatformAdminService } from '../../platform-admin/platform-admin.service';
 import { cancelOpenEmailChangesTx } from './email-change-security-reset';
 import { retryOnceOnDeadlock } from '../../../utils/retry-once-on-deadlock';
+import { newRowId } from '../../../utils/new-row-id';
 import { AccountInviteService } from './account-invite.service';
 import { OrganisationAuthProvidersService } from './organisation-auth-providers.service';
 import { SecurityVersionService } from './security-version.service';
@@ -294,7 +295,7 @@ export class AuthService {
     if (ambiguous) {
       // Owner decision 3a: the id is chosen here so the live audit copy carries the SAME loginHistoryId as the durable
       // sweep's re-ship of this row (the collector dedupes by it). Still no RETURNING (see the comment below).
-      const loginHistoryId = randomUUID();
+      const loginHistoryId = newRowId();
       await this.dataSource.query(
         `INSERT INTO core.login_history (id, organisation_id, user_id, email, ip, user_agent, success)
          VALUES ($1, $2, $3, $4, $5, $6, $7)`,
@@ -317,7 +318,7 @@ export class AuthService {
     // true`, this insert only succeeds under `rab_app` with no context
     // bound when RETURNING is omitted entirely.
     // Owner decision 3a: the id is chosen here (same reason as above).
-    const failedLoginHistoryId = randomUUID();
+    const failedLoginHistoryId = newRowId();
     if (!matched) await this.dataSource.query(
       `INSERT INTO core.login_history (id, organisation_id, user_id, email, ip, user_agent, success)
        VALUES ($1, $2, $3, $4, $5, $6, $7)`,
