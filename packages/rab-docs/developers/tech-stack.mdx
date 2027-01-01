@@ -14,7 +14,7 @@ icon: "layer-group"
 | **Cache and queues** | Redis 7 |
 | **File storage** | Local disk or S3-compatible storage (Cloudflare R2 in production) |
 | **Email** | React Email templates; drivers for logging, SMTP and Resend |
-| **Tooling** | Nx 22, Yarn 4 (Corepack), Node.js 24 |
+| **Tooling** | Nx 22, Yarn 4 (committed release; Corepack installed separately on Node 26), Node.js 26 |
 | **Testing** | Jest (unit and integration), Playwright (web end-to-end), `flutter_test` (goldens and widget tests) |
 | **Security tooling** | Gitleaks, CodeQL, Trivy, `yarn npm audit`, an RLS-coverage gate |
 | **Delivery** | One Docker image for API and Worker, published by digest to a private Docker Hub repository after the image security gate; deployed with Docker Compose (`docker compose pull && docker compose up -d`) |

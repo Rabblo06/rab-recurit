@@ -7,15 +7,17 @@
 # through a build-time bind mount (nothing is copied into an image); a version below a floor FAILS the build, there is no
 # warn-only mode. A build argument of the same name can only RAISE a floor, never lower it.
 #
-# node:24.24.0-alpine3.24 = Node 24.24.0 on Alpine 3.24, pinned by its multi-arch OCI INDEX digest (linux/amd64 +
-# linux/arm64/v8 + linux/s390x, every platform on base alpine:3.24). Verified 2026-12-17 with
-# `docker buildx imagetools inspect node:24.24.0-alpine3.24`. The alpine3.24 variant on purpose: the plain 24-alpine and
-# 24.24.0-alpine tags moved to Alpine 3.25, and security-floors.env holds apk to ALPINE_BRANCH=v3.24. Node 24.24.0 fixes
-# CVE-2026-143941, -143942, -143943 and -143948 (High; the image gate's grype finding on 24.22.3, 2026-12-17).
-# (Was node:24-alpine = 24.22.3-alpine3.24, digest 116b800c..., 2026-11-19.) The base layer still carries libssl3/libcrypto3 3.5.9-r0; the final stage's `apk upgrade` takes
-# 3.5.9-r1 from v3.24/main (CVE-2026-88822, -88823, -95691, -95692, -107496). All three FROM lines (base, worker-modules,
-# rab) use the SAME digest: keep them in step.
-FROM node:24.24.0-alpine3.24@sha256:0a86784c21bbebb1d901d01fcfb06659da580c0d7e81a712d93e4fa2fb3a89f0 AS base
+# node:26.15.1-alpine3.24 = Node 26.15.1 (LTS "Lithium", bundled OpenSSL 3.5.10) on Alpine 3.24, pinned by its multi-arch
+# OCI INDEX digest (linux/amd64 + linux/arm64/v8, both from alpine-minirootfs 3.24.4, plus their attestation manifests).
+# Verified 2027-01-01 against docker-library/repo-info repos/node/remote/26-alpine3.24.md (index digest dd6f241b...,
+# NODE_VERSION 26.15.1, built 2026-12-17); the same digest Dependabot proposed in #459. The alpine3.24 variant on purpose:
+# security-floors.env holds apk to ALPINE_BRANCH=v3.24. The Alpine packages (libssl3/libcrypto3, busybox, ...) come from
+# v3.24/main through the final stage's `apk upgrade` and do not depend on the Node major.
+# Node 25+ images ship neither Corepack nor Yarn 1: the build stages run the repository's committed Yarn release (the
+# .yarnrc.yml yarnPath, hash-pinned by package.json packageManager) directly with node; nothing is downloaded for it.
+# (Was node:24.24.0-alpine3.24, digest 0a86784c..., 2026-12-17; before that node:24-alpine = 24.22.3-alpine3.24.)
+# All three FROM lines (base, worker-modules, rab) use the SAME digest: keep them in step.
+FROM node:26.15.1-alpine3.24@sha256:dd6f241b9c59c6b93629e3b597f4581a834bce342b9834a68cd6cb264abe113f AS base
 ARG MIN_NODE_VERSION
 # The Node that compiles the native modules (argon2) in `deps` is held to the same floor as the runtime.
 RUN --mount=type=bind,source=packages/rab-docker/rab/security-floors.sh,target=/tmp/security-floors.sh \
@@ -23,8 +25,16 @@ RUN --mount=type=bind,source=packages/rab-docker/rab/security-floors.sh,target=/
     sh /tmp/security-floors.sh /tmp/security-floors.env node alpine
 # python3/make/g++: fallback native build toolchain for deps that ship no
 # prebuilt musl binary (e.g. bcrypt, landing in M1).
+# yarn: a launcher for the committed Yarn release (no Corepack on Node 25+). It reads yarnPath from /app/.yarnrc.yml when
+# it runs (the deps stage copies .yarnrc.yml and .yarn first) and refuses if that release is missing. Build stages only:
+# the final stage starts from a fresh FROM and still removes and forbids every package manager.
 RUN apk add --no-cache python3 make g++ \
-  && corepack enable
+  && rm -f /usr/local/bin/yarn /usr/local/bin/yarnpkg \
+  && printf '%s\n' '#!/bin/sh' 'set -eu' \
+       'r="$(sed -n "s/^yarnPath: *//p" /app/.yarnrc.yml)"' \
+       '[ -n "$r" ] && [ -f "/app/$r" ] || { echo "yarn: no committed Yarn release (yarnPath) in /app/.yarnrc.yml" >&2; exit 1; }' \
+       'exec node "/app/$r" "$@"' > /usr/local/bin/yarn \
+  && chmod 0755 /usr/local/bin/yarn
 WORKDIR /app
 
 FROM base AS deps
@@ -155,7 +165,7 @@ RUN --mount=type=bind,source=packages/rab-docker/rab/runtime-deps.cjs,target=/tm
 # packages) reaches the final stage, on top of the API tree above. The Worker tree is pruned exactly like the API tree first
 # (node-gyp also reaches it through bullmq > msgpackr > msgpackr-extract), or the delta would carry node-gyp's tree back;
 # its roots are both processes this tree serves: @rab/worker and @rab/server.
-FROM node:24.24.0-alpine3.24@sha256:0a86784c21bbebb1d901d01fcfb06659da580c0d7e81a712d93e4fa2fb3a89f0 AS worker-modules
+FROM node:26.15.1-alpine3.24@sha256:dd6f241b9c59c6b93629e3b597f4581a834bce342b9834a68cd6cb264abe113f AS worker-modules
 WORKDIR /app
 COPY package.json yarn.lock .yarnrc.yml ./
 COPY .yarn ./.yarn
@@ -171,8 +181,8 @@ RUN --mount=type=bind,from=runtime-modules,source=/app/node_modules,target=/api/
     --mount=type=bind,source=packages/rab-docker/rab/runtime-deps.cjs,target=/tmp/runtime-deps.cjs \
     set -eu; \
     lock="$(sha256sum yarn.lock)"; \
-    corepack enable; \
-    YARN_ENABLE_SCRIPTS=false yarn workspaces focus @rab/worker --production; \
+    yarn="/app/$(sed -n 's/^yarnPath: *//p' .yarnrc.yml)"; test -f "$yarn"; \
+    YARN_ENABLE_SCRIPTS=false node "$yarn" workspaces focus @rab/worker --production; \
     test "$(sha256sum yarn.lock)" = "$lock"; \
     nested="$(find packages -mindepth 2 -maxdepth 2 -name node_modules -print)"; \
     if [ -n "$nested" ]; then echo "FATAL: the production install put packages under a workspace:"; echo "$nested"; exit 1; fi; \
@@ -201,7 +211,7 @@ RUN --mount=type=bind,from=runtime-modules,source=/app/node_modules,target=/api/
 # Chromium's dependency tree (ffmpeg, libxml2, cups, pulse, …) or its unfixable advisories; it re-checks
 # apk-absent:chromium, a build-time guard refuses every OS package of the former browser stack by name, and the image gate
 # fails on any browser-stack package (policy.json forbidden_apk/_npm).
-FROM node:24.24.0-alpine3.24@sha256:0a86784c21bbebb1d901d01fcfb06659da580c0d7e81a712d93e4fa2fb3a89f0 AS rab
+FROM node:26.15.1-alpine3.24@sha256:dd6f241b9c59c6b93629e3b597f4581a834bce342b9834a68cd6cb264abe113f AS rab
 ARG MIN_NODE_VERSION
 ARG MIN_LIBEXPAT_VERSION
 WORKDIR /app

@@ -73,7 +73,7 @@ check_node() {
   min="$(floor MIN_NODE_VERSION node_cmp)" || exit 1
   have="$(node -p 'process.versions.node')" || die "node is not runnable"
   r="$(node_cmp "$have" "$min")" || die "cannot compare node '$have' with floor '$min'"
-  [ "$r" != '<' ] || die "node $have is below the security floor $min (MIN_NODE_VERSION): bump the node:24-alpine digest"
+  [ "$r" != '<' ] || die "node $have is below the security floor $min (MIN_NODE_VERSION): bump the node base image digest (all three FROM lines)"
   echo "security-floor: OK node $have >= $min"
 }
 

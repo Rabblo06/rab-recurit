@@ -1,6 +1,6 @@
 name: Yarn install
 description: >-
-  Sets up Node + Corepack and installs the workspace dependencies. CI audit 2026-12-09 (E): node_modules and
+  Sets up Node + the committed Yarn release and installs the workspace dependencies. CI audit 2026-12-09 (E): node_modules and
   .yarn/install-state.gz are cached under a key of the OS, the exact Node version, yarn.lock and every input that can
   change what `yarn install` links (the Yarn release, patches, .yarnrc.yml, the root and workspace manifests). On an EXACT
   hit the install is skipped: the restored tree (the root node_modules and every workspace's own node_modules, where the
@@ -27,9 +27,21 @@ runs:
       with:
         node-version-file: .nvmrc
 
-    - name: Enable Corepack
+    # Node 25+ no longer bundles Corepack, so `yarn` is a launcher for the repository's committed Yarn release (the
+    # .yarnrc.yml yarnPath, hash-pinned by package.json packageManager), put first on PATH. Nothing is downloaded; the
+    # runner's own Yarn 1 is never used. Fails closed if the release named by yarnPath is missing.
+    - name: Yarn launcher (committed release)
       shell: bash
-      run: corepack enable
+      run: |
+        set -euo pipefail
+        rel="$(sed -n 's/^yarnPath: *//p' "$GITHUB_WORKSPACE/.yarnrc.yml")"
+        [ -n "$rel" ] && [ -f "$GITHUB_WORKSPACE/$rel" ] || { echo "no committed Yarn release (yarnPath) in .yarnrc.yml" >&2; exit 1; }
+        bin="$RUNNER_TEMP/yarn-launcher"
+        mkdir -p "$bin"
+        printf '#!/bin/sh\nexec node "%s" "$@"\n' "$GITHUB_WORKSPACE/$rel" > "$bin/yarn"
+        chmod 0755 "$bin/yarn"
+        echo "$bin" >> "$GITHUB_PATH"
+        PATH="$bin:$PATH" yarn --version
 
     - name: node_modules cache key
       id: key
