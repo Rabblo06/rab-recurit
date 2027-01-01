@@ -16,7 +16,7 @@
  *  - Each metadata row is written at most once per run and nothing is ever deleted (the runner's write check relies on it).
  *  - Every statement is a constant; values are bound parameters (one jsonb array per statement).
  */
-import { randomUUID } from 'node:crypto';
+import { v7 as uuidv7 } from 'uuid';
 
 import type { StandardObjectDefinition } from './standard-object-definition';
 import {
@@ -45,6 +45,7 @@ export interface StandardSyncOptions {
   readonly organisationId: string;
   /** The derived `workspace_<32 hex>` schema to verify against; omitted only when the schema does not exist yet (createFor). */
   readonly schemaName?: string;
+  /** Tests only; production uses newStandardMetadataRowId. */
   readonly newId?: () => string;
 }
 
@@ -193,6 +194,15 @@ export const STANDARD_SYNC_SQL = Object.freeze({
   UPDATE_OPTIONS_SQL,
 });
 
+/**
+ * D-5 (owner, 2027-01-01): the id of each NEW object_metadata / field_metadata / field_metadata_option row is a UUID v7 from
+ * the uuid package (time-ordered, as Twenty makes its metadata ids in the app). Rows already stored keep their ids: the
+ * planner reuses a stored row's id and calls this only for a row it inserts. These ids are plain row keys, never a secret or
+ * a capability (every read is workspace-scoped under FORCE RLS), so the creation time a v7 id carries discloses nothing the
+ * row's created_at does not (THREAT-MODEL.md, UUID v7 app-made ids). Not used for universal_identifier (v8 by design).
+ */
+export const newStandardMetadataRowId = (): string => uuidv7();
+
 /** Reads what the workspace holds, plans, verifies, writes. Returns the counts written (all zero on a re-run). */
 export async function syncStandardObjects(query: MetadataQuery, definitions: StandardObjectDefinitions, options: StandardSyncOptions): Promise<StandardSyncReport> {
   const { workspaceId, organisationId, schemaName } = options;
@@ -219,7 +229,7 @@ export async function syncStandardObjects(query: MetadataQuery, definitions: Sta
     fields: (await query(STORED_FIELDS_SQL, [workspaceId])) as StoredField[],
     options: (await query(STORED_OPTIONS_SQL, [workspaceId])) as StoredOption[],
   };
-  const plan = planStandardObjectSync(desiredStandardMetadata(definitions.standard, definitions.coreReferences), stored, options.newId ?? randomUUID);
+  const plan = planStandardObjectSync(desiredStandardMetadata(definitions.standard, definitions.coreReferences), stored, options.newId ?? newStandardMetadataRowId);
   await applyPlan(query, plan, workspaceId, organisationId);
   return {
     objectsInserted: plan.insertObjects.length,
