@@ -464,7 +464,9 @@ corepack enable && yarn install --immutable && npx nx build rab-front
   (`packages/rab-edge`) forwards those calls to the API host, so the session cookies stay first-party (BUG-001). The build
   refuses any other value (`packages/rab-front/production-api-url.ts`, run by `vite.config.ts`). An absolute
   `https://<api-host>/rest/v1` is accepted only for the owner-approved cross-site rollback, and only together with
-  `CREWFLOW_CROSS_SITE_API_ROLLBACK_UNSAFE=<written reason>` in the build environment. It is not a secret.
+  `CREWFLOW_CROSS_SITE_API_ROLLBACK_UNSAFE=<written reason>` in the build environment. The reason must be at least 20
+  characters after trimming spaces (`ROLLBACK_REASON_MIN_LENGTH` in `production-api-url.ts`); a shorter one fails the build
+  as if it were unset. It is not a secret.
 - **Where it is hosted: Cloudflare**, in the same zone. Today (temporary test deploy) it is on Vercel
   (`packages/rab-front/vercel.json`). Two Cloudflare options:
   - **Workers static assets (recommended if you use workspace host names, option B):** a Worker serving
@@ -649,9 +651,10 @@ only as often as database alerting needs.
 ### 4.11 First production deploy
 
 Requires: the image digest approved, and the load-test fixes in the image (§7). Then the same commands as §4.10
-steps 1-3 on the production values. Keep the previous digest in a comment in compose.env with its date and
-`enforce=yes`. Every later deploy follows "Before every deploy after the first" (§4.10a) and adds its PITR marker to
-that comment.
+steps 1-3 on the production values. On this first deploy there is no previous digest: record the new digest in a
+comment in compose.env with its date and `enforce=yes`. From the second deploy on, keep the previous digest in that
+comment too: every later deploy follows "Before every deploy after the first" (§4.10a) and adds the new and previous
+digest and its PITR marker.
 
 Two earlier preconditions do **not** apply to the first release (owner decision H208, 2026-12-30):
 - "#211 merged" (old database setting names refused): not needed for this release.
