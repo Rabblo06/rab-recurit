@@ -683,6 +683,15 @@ services:
       WORKER_LATE_CLOCK_IN_INTERVAL_SECONDS: "300"
       # Pay-statement dispatch sweep (owner decision 2026-11-11, J1a): identical to rab-api (see its comment there).
       WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS: "300"
+      # Phase D-1 N1-N4 personal-data retention (owner 2027-01-01 03:05 UTC: purge mode in production from the first deploy).
+      # COMMITTED on the Worker only (the one process that runs the daily retention job), so no env file can switch it by
+      # accident: read notifications 90 d, unread 180 d, ended sessions 30 d, login history 1 year are the code defaults and
+      # the floors (runtime.env may only lengthen them). Every purge runs behind the 10 % guard (per organisation / per run,
+      # fail closed); the one-day override (RETENTION_PURGE_OVERRIDE_DATE + _STEPS) stays unset. The outbox purge is
+      # unchanged (OUTBOX_RETENTION_*: report mode, owner rule).
+      NOTIFICATION_RETENTION_MODE: purge
+      SESSION_RETENTION_MODE: purge
+      LOGIN_HISTORY_RETENTION_MODE: purge
       # What the retired launcher gave the jobs child (H1-M1): HOME a path the process can neither write nor create (Node
       # searches $HOME/.node_modules), temp and XDG caches in its own 0700 tmpfs, and the per-instance heartbeat file.
       HOME: /nonexistent
