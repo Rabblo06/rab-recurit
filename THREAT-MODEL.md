@@ -20632,3 +20632,38 @@ payslip was registered. That time is already shown as the document date and vers
   - *Window-close jitter:* the deferred catch-up run waits the server's value (capped at 5 min) plus 0 to +20 %, never
     less, so the phones of one venue that were all deferred do not catch up in the same second. The 5 min cap and the
     2^failures ladder are unchanged. Test: random 0 / .5 / .999999 run at 90 / 99 / 108 s for a 90 s `Retry-After`.
+
+## 2027-01-01 — H237: a stream reconnect during a Redis blip gets 503 + Retry-After, never a bare 400 (owner directive 1 Jan 22:00; branch fix/redis-blip-503; no SQL)
+
+- **Finding (D-2 realtime experiment, 1 Jan, Low):** during a Redis restart about 200 `GET /rest/v1/realtime/stream`
+  reconnects were answered with `400`, with no body and no `Retry-After`. Only those on a fresh connection got the
+  documented `503 REALTIME_UNAVAILABLE` + `Retry-After: 5`. The clients read the 400 as their own link failure.
+- **Root cause (transport, not the Redis error path):** Nest's `SseStream` always writes `Connection: keep-alive`, even
+  for a request that sent `Connection: close`. Node then keeps the socket open after the stream ends, but its parser
+  has already closed the connection for that request, so the next request on the socket fails with
+  `HPE_CLOSED_CONNECTION`. Node then answers it itself with a bare `400 Bad Request`, before any middleware, guard or
+  filter. R1 ends every stream on an instance at once when its Redis link drops, and the experiment's edge stand-in
+  forwarded the client's `Connection: close` on pooled upstream sockets, so the reconnect wave reused those sockets.
+  The guard, the throttler and the exception filter were never reached and are unchanged.
+- **Fix:** `realtime-connection-close.ts`, called first in `RealtimeGatewayController.stream`. For a request that asked
+  `Connection: close` (RFC 9112 §9.6), the stream's `writeHead` says `Connection: close`, so Node ends the socket after
+  the stream and no later request can reach the closed parser. Any other request is untouched: browsers, HTTP/2 through
+  Cloudflare, and Caddy's pooled upstream requests do not send `close`. The refusal itself is unchanged: 503,
+  `REALTIME_UNAVAILABLE`, `Retry-After: 5` (`REALTIME_LINK_DOWN_RETRY_AFTER_SECONDS`, the value every client already
+  honours).
+- **Actor → action → consequence considered:**
+  - *A client or proxy that sends `Connection: close` and then reuses the socket:* it now gets a closed connection and
+    reconnects on a new one, where it gets the 503 while the link is down.
+  - *Fail closed:* the 400 also refused the stream, and so does the 503. No request that was refused is now let through
+    (the tests assert that no stream is registered).
+  - *Header injection:* only the value of an existing `Connection` entry changes, to the fixed string `close`. Nothing
+    from the request is echoed.
+- **Tests:** `realtime-gateway.redis-outage-status.spec.ts`, run through Nest's real SSE pipeline and
+  `AllExceptionsFilter`, with and without a global interceptor. Cases:
+  - pooled `Connection: close` streams end with their socket, and all 10 reconnects during the outage get the exact
+    503 body and `Retry-After: 5`; without the fix, every reused socket got the bare 400;
+  - a keep-alive stream keeps `keep-alive`, and refusals on its reused socket are the same 503;
+  - a fresh connection while the link is down gets the 503;
+  - `requestAsksToClose` token parsing.
+- **Not in this change:** the AI conversation stream (`ai-conversation.controller.ts`, `@Sse`) goes through the same Nest `SseStream`, so the same fix may be needed there (raised with the lead). The
+  experiment's `rt-proxy.mjs` forwards hop-by-hop headers, which a real edge does not.
