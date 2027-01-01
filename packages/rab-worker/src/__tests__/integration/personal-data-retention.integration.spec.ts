@@ -46,7 +46,9 @@ integrationTestDatabaseReady();
 const DAY = 24 * 60 * 60 * 1000;
 const ago = (days: number) => new Date(Date.now() - days * DAY);
 const codeOf = (e: unknown) => (e as { driverError?: { code?: string }; code?: string })?.driverError?.code ?? (e as { code?: string })?.code;
-const todayUtc = () => new Date().toISOString().slice(0, 10);
+/** TypeORM's PostgreSQL driver returns [rows, affected] for a DELETE / UPDATE: the RETURNING rows only. */
+const returned = (result: unknown): Array<{ id: string }> =>
+  (Array.isArray(result) && result.length === 2 && Array.isArray(result[0]) ? result[0] : result) as Array<{ id: string }>;
 
 /** The owner's production setting (compose): every N1-N4 step in purge mode, the floors as the periods. */
 const ON: PersonalDataRetentionConfig = {
@@ -251,7 +253,7 @@ describe('Phase D-1 retention switched on: the owner acceptance tests (integrati
       expect((await q.query(`SELECT current_user AS u`))[0].u).toBe('crewflow_owner');
       await q.startTransaction();
       expect(Number((await q.query(`SELECT count(*)::int AS n FROM core.notification`))[0].n)).toBe(0);
-      expect((await q.query(`DELETE FROM core.notification WHERE id = $1 RETURNING id`, [id])).length).toBe(0);
+      expect(returned(await q.query(`DELETE FROM core.notification WHERE id = $1 RETURNING id`, [id])).length).toBe(0);
       expect(Number((await q.query(`SELECT core.purge_expired_notifications(interval '90 days', interval '180 days', 1000, false) AS n`))[0].n)).toBe(0);
       const [counted] = await q.query(`SELECT candidates::int AS c, total::int AS t FROM core.count_expired_notifications(interval '90 days', interval '180 days')`);
       expect([Number(counted.c), Number(counted.t)]).toEqual([0, 0]);
@@ -278,11 +280,23 @@ describe('Phase D-1 retention switched on: the owner acceptance tests (integrati
   // ------------------------------------------------------------------------------------------- H222
 
   it('H222: notification_delete_worker is exactly the approved policy; RLS and FORCE unchanged; nothing granted to PUBLIC', async () => {
-    const [p] = (await admin.query(
-      `SELECT p.polcmd::text AS cmd, p.polpermissive AS permissive, p.polroles::oid[] AS roles,
-              pg_get_expr(p.polqual, p.polrelid) AS using, pg_get_expr(p.polwithcheck, p.polrelid) AS check
-         FROM pg_policy p WHERE p.polrelid = 'core.notification'::regclass AND p.polname = 'notification_delete_worker'`,
-    )) as Array<{ cmd: string; permissive: boolean; roles: number[] | string; using: string; check: string | null }>;
+    // pg_catalog-only search_path, so pg_get_expr prints every function schema-qualified (core.current_org()).
+    const catalogue = admin.createQueryRunner();
+    await catalogue.connect();
+    await catalogue.startTransaction();
+    let rows: unknown;
+    try {
+      await catalogue.query(`SET LOCAL search_path = pg_catalog`);
+      rows = await catalogue.query(
+        `SELECT p.polcmd::text AS cmd, p.polpermissive AS permissive, p.polroles::oid[] AS roles,
+                pg_get_expr(p.polqual, p.polrelid) AS using, pg_get_expr(p.polwithcheck, p.polrelid) AS check
+           FROM pg_policy p WHERE p.polrelid = 'core.notification'::regclass AND p.polname = 'notification_delete_worker'`,
+      );
+    } finally {
+      await catalogue.rollbackTransaction();
+      await catalogue.release();
+    }
+    const [p] = rows as Array<{ cmd: string; permissive: boolean; roles: number[] | string; using: string; check: string | null }>;
     expect(p).toMatchObject({
       cmd: 'd',
       permissive: true,
@@ -318,11 +332,11 @@ describe('Phase D-1 retention switched on: the owner acceptance tests (integrati
           [managerX.organisationId, userId, actorType],
         );
       await bind(managerX.userId, ''); // a human request context: another member of the same organisation
-      expect((await q.query(`DELETE FROM core.notification WHERE id = $1 RETURNING id`, [victim])).length).toBe(0);
+      expect(returned(await q.query(`DELETE FROM core.notification WHERE id = $1 RETURNING id`, [victim])).length).toBe(0);
       await bind(staffX.userId, ''); // the recipient, as a human context: no DELETE path either
-      expect((await q.query(`DELETE FROM core.notification WHERE id = $1 RETURNING id`, [victim])).length).toBe(0);
+      expect(returned(await q.query(`DELETE FROM core.notification WHERE id = $1 RETURNING id`, [victim])).length).toBe(0);
       await bind('', 'worker');
-      expect((await q.query(`DELETE FROM core.notification WHERE id = $1 RETURNING id`, [victim])).map((r: { id: string }) => r.id)).toEqual([victim]);
+      expect(returned(await q.query(`DELETE FROM core.notification WHERE id = $1 RETURNING id`, [victim])).map((r) => r.id)).toEqual([victim]);
     } finally {
       await q.rollbackTransaction();
       await q.release();
