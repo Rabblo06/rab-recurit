@@ -115,7 +115,8 @@ describe('notification inbox revision: notifications are only deleted by the use
     for (const file of ALLOWED_SITES) {
       const source = stripComments(readFileSync(join(REPO, file), 'utf8'));
       expect(source).toMatch(
-        /WITH d AS \(\s*DELETE FROM core\.notification o[\s\S]*?RETURNING o\.organisation_id, o\.user_id\s*\), bump AS \(\s*INSERT INTO core\.notification_inbox_revision AS r[\s\S]*?DO UPDATE SET revision = r\.revision \+ 1/,
+        // R-10 (§147): the delete takes its batch from the MATERIALIZED CTE; the A2 bump still follows it in the same statement.
+        /WITH batch AS MATERIALIZED \([\s\S]*?\), d AS \(\s*DELETE FROM core\.notification o\s+USING batch b[\s\S]*?RETURNING o\.organisation_id, o\.user_id\s*\), bump AS \(\s*INSERT INTO core\.notification_inbox_revision AS r[\s\S]*?DO UPDATE SET revision = r\.revision \+ 1/,
       );
     }
   });
