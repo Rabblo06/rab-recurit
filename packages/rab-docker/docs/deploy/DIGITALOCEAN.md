@@ -459,20 +459,26 @@ corepack enable && yarn install --immutable && npx nx build rab-front
 # output: dist/packages/rab-front  (vite.config.ts outDir)
 ```
 
-- **Build-time setting (the only one):** `VITE_API_URL=https://<api-host>/rest/v1`. It is baked into the bundle at build
-  time; without it the bundle falls back to `http://localhost:3000/rest/v1` and every API call fails. It is not a
-  secret.
+- **Build-time setting (the only one):** leave `VITE_API_URL` unset, or set `VITE_API_URL=/rest/v1`. A production
+  build then calls the API on the console's own address (`/rest/v1`, `src/shared/lib/api-base-url.ts`). The edge Worker
+  (`packages/rab-edge`) forwards those calls to the API host, so the session cookies stay first-party (BUG-001). The build
+  refuses any other value (`packages/rab-front/production-api-url.ts`, run by `vite.config.ts`). An absolute
+  `https://<api-host>/rest/v1` is accepted only for the owner-approved cross-site rollback, and only together with
+  `CREWFLOW_CROSS_SITE_API_ROLLBACK_UNSAFE=<written reason>` in the build environment. It is not a secret.
 - **Where it is hosted: Cloudflare**, in the same zone. Today (temporary test deploy) it is on Vercel
   (`packages/rab-front/vercel.json`). Two Cloudflare options:
   - **Workers static assets (recommended if you use workspace host names, option B):** a Worker serving
     `dist/packages/rab-front` with SPA fallback (`assets.not_found_handling = "single-page-application"`), on a custom
     domain for `<console-host>` and a wildcard route `*.<your-domain>/*` for workspace hosts, plus the
-    `api.<your-domain>/*` exclusion of §4.8. No Worker / wrangler config is committed in this repository: creating it is
-    a separate, reviewed PR (or the Cloudflare dashboard). The "Workers Builds" check already connected to this
+    `api.<your-domain>/*` exclusion of §4.8. The committed Worker is `packages/rab-edge` (`wrangler.jsonc`). It serves
+    the build and forwards `/rest/v1/*` to `API_ORIGIN` (a var, `https://<api-host>`). Its `PROXY_SECRET` secret holds
+    the same value as rab-api's `CREWFLOW_EDGE_PROXY_SECRET`. Today it covers the app host only; workspace hosts come
+    with BUG-002. The "Workers Builds" check already connected to this
     repository fails on every PR today; fix or disconnect it before relying on it.
   - **Cloudflare Pages (simpler; no wildcard):** Direct Upload of `dist/packages/rab-front`, or a Git-connected build
     with build command `corepack enable && yarn install --immutable && npx nx build rab-front`, output directory
-    `dist/packages/rab-front`, environment variable `VITE_API_URL`. Pages falls back to `index.html` for unknown paths
+    `dist/packages/rab-front`, `VITE_API_URL` unset (or `/rest/v1`). Pages serves static files only, so `/rest/v1`
+    on the console host still needs the edge Worker's forwarding, or every API call fails. Pages falls back to `index.html` for unknown paths
     when there is no top-level `404.html` (SPA routing works). Pages **cannot** take a wildcard custom domain, so
     workspace host names (`<label>.<your-domain>`) do not work there.
 - **Security headers:** `vercel.json` sets a Content-Security-Policy (`connect-src 'self' https://<api-host>`),
@@ -679,7 +685,8 @@ recommended path, is a **fresh install: nothing is copied** (plan "P-fresh", `MI
 If you decide to carry the data over, read §4.13a first; it replaces step 1 below.
 
 1. DigitalOcean is up, healthy, rehearsed, first admin active (§4.10-4.12).
-2. The web console build for production is ready on Cloudflare (§4.8a), built with `VITE_API_URL` = the API host.
+2. The web console build for production is ready on Cloudflare (§4.8a), built with `VITE_API_URL` unset (or `/rest/v1`) and
+   served by the edge Worker (`packages/rab-edge`, `API_ORIGIN=https://<api-host>`).
 3. Cloudflare: change the `api` record to the droplet IP (proxied), and point `<console-host>` (and the wildcard, if
    used) at the Cloudflare front end. Proxied records switch within seconds; clients keep the same hostname, so the phone
    apps need no new build (their API URL is unchanged).
@@ -1024,7 +1031,7 @@ Tick every line; any "no" is a stop. Nothing here is done by an agent.
 - [ ] SSL/TLS: Full (strict), Always Use HTTPS, minimum TLS 1.2; Origin CA certificate on Caddy.
 - [ ] Per-hostname Authenticated Origin Pulls with OUR client certificate on the api host only; zone-level AOP off; the
       AOP CA key offline.
-- [ ] Web console deployed from the approved commit with `VITE_API_URL=https://<api-host>/rest/v1`; SPA deep links
+- [ ] Web console deployed from the approved commit with `VITE_API_URL` unset (or `/rest/v1`); SPA deep links
       work; security headers present.
 - [ ] R2: the bucket exists, the API token is scoped to that one bucket.
 
