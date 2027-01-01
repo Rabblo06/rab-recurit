@@ -54,6 +54,30 @@ class _Server {
   final reads = <_Read>[];
   StreamController<List<int>>? live;
 
+  /// F9: every 200 stream opened, in order, and which of them the client
+  /// cancelled (closed).
+  final lives = <StreamController<List<int>>>[];
+  final cancelledStreams = <int>{};
+  bool isCancelled(int index) => cancelledStreams.contains(index);
+  void pushTo(int index, String frame) => lives[index].add(utf8.encode(frame));
+
+  /// F9: the access token sign-in returns, and what `/auth/refresh` does.
+  String loginAccessToken = 'tok-a';
+  String Function()? nextAccessToken;
+  int refreshStatus = 200;
+  bool refreshFailsOffline = false;
+  int refreshCalls = 0;
+  String? lastIssuedToken;
+
+  /// F9 review I-1: holds `/auth/refresh` open until completed.
+  Completer<void>? refreshGate;
+
+  /// F9 review I-1: each path answers 401 once (an expired access token).
+  final unauthorizedOnce = <String>{};
+
+  /// The next N stream requests fail before any response (offline, DNS).
+  int failNextStreams = 0;
+
   /// `/auth/me` answers 403 from this call on (1 = the sign-in's own read).
   int? refuseAuthMeFrom;
   int authMeCalls = 0;
@@ -73,6 +97,10 @@ class _Server {
     if (path == RealtimeConnectionService.streamPath) {
       streamHeaders.add(request.headers);
       streamUrls.add(request.url);
+      if (failNextStreams > 0) {
+        failNextStreams--;
+        throw http.ClientException('Failed host lookup');
+      }
       final status = statuses.isEmpty ? 200 : statuses.removeAt(0);
       if (status != 200) {
         return http.StreamedResponse(
@@ -84,6 +112,9 @@ class _Server {
         );
       }
       final controller = live = StreamController<List<int>>();
+      final index = lives.length;
+      lives.add(controller);
+      controller.onCancel = () => cancelledStreams.add(index);
       return http.StreamedResponse(
         controller.stream,
         200,
@@ -91,8 +122,18 @@ class _Server {
       );
     }
     reads.add(_Read(path, request.headers[kBackgroundRequestHeader]));
+    if (path == '/auth/refresh') {
+      refreshCalls++;
+      final gate = refreshGate;
+      if (gate != null) await gate.future;
+      if (refreshFailsOffline) throw http.ClientException('Network is unreachable');
+      if (refreshStatus != 200) return _json({'message': 'no'}, refreshStatus);
+      final token = lastIssuedToken = (nextAccessToken ?? () => 'tok-r$refreshCalls')();
+      return _json({'accessToken': token, 'refreshToken': 'ref-r$refreshCalls'});
+    }
+    if (unauthorizedOnce.remove(path)) return _json({'message': 'expired'}, 401);
     return switch (path) {
-      '/auth/login' => _json({'accessToken': 'tok-a', 'refreshToken': 'ref-a'}),
+      '/auth/login' => _json({'accessToken': loginAccessToken, 'refreshToken': 'ref-a'}),
       '/auth/me' =>
         ++authMeCalls >= (refuseAuthMeFrom ?? 1 << 30)
             ? _json({'message': 'no'}, 403)
@@ -199,6 +240,7 @@ void main() {
     WidgetTester tester,
     _Server server, {
     double random = 0,
+    DateTime Function()? wallNow,
   }) async {
     final auth = await signIn(tester, server);
     final offers = OffersProvider(auth.api);
@@ -213,6 +255,7 @@ void main() {
       attendance: attendance,
       notifications: notifications,
       random: _Random(random),
+      wallNow: wallNow,
     );
     await tester.pump();
     _disposers.addAll([
@@ -537,6 +580,88 @@ void main() {
     expect(server.readsOf('/notifications/unread-count'), greaterThan(before));
   });
 
+  group('R2 item 6: a reset of an open stream gets the 0–10 s first retry', () {
+    for (final r in [0.0, 0.5, 0.999]) {
+      _rt('a reset after the stream opened: full jitter over 0–10 s '
+          '(random $r)', (tester) async {
+        final server = _Server();
+        final s = await start(tester, server, random: r);
+        server.live!.addError(Exception('connection reset'));
+        await tester.pump();
+        final expected = Duration(microseconds: (10e6 * r).round());
+        expect(s.service.lastDelay, expected);
+        expect(s.service.lastDelay!, lessThan(const Duration(seconds: 10)));
+        if (expected > Duration.zero) {
+          await tester.pump(expected - const Duration(milliseconds: 1));
+          expect(server.streams, 1);
+        }
+        await tester.pump(const Duration(milliseconds: 2));
+        expect(server.streams, 2);
+      });
+    }
+
+    _rt('a reset is not the old 0.5–1 s retry (random .5 waits 5 s, not '
+        '750 ms)', (tester) async {
+      final server = _Server();
+      final s = await start(tester, server, random: .5);
+      server.live!.addError(Exception('connection reset'));
+      await tester.pump();
+      expect(s.service.lastDelay, const Duration(seconds: 5));
+      await tester.pump(const Duration(seconds: 1));
+      expect(server.streams, 1);
+    });
+
+    _rt('a reset of a connection that held (backoff reset) is spread too', (
+      tester,
+    ) async {
+      final server = _Server()..statuses.add(502);
+      final s = await start(tester, server, random: .5);
+      await tester.pump(const Duration(seconds: 5)); // live, attempt 1
+      expect(s.service.attempt, 1);
+      for (var i = 0; i < 3; i++) {
+        await tester.pump(const Duration(seconds: 20));
+        server.push(': keepalive\n\n'); // inside the 50 s watchdog
+      }
+      await tester.pump(const Duration(seconds: 5)); // up 65 s ≥ 60 s
+      server.live!.addError(Exception('connection reset'));
+      await tester.pump();
+      expect(s.service.attempt, 1);
+      expect(s.service.lastDelay, const Duration(seconds: 5));
+    });
+
+    _rt('only the first retry is spread: a failed reconnect continues the '
+        'backoff (2nd retry 1–2 s)', (tester) async {
+      final server = _Server();
+      final s = await start(tester, server, random: .5);
+      server.failNextStreams = 1;
+      server.live!.addError(Exception('connection reset'));
+      await tester.pump();
+      expect(s.service.lastDelay, const Duration(seconds: 5));
+      await tester.pump(const Duration(seconds: 5));
+      expect(server.streams, 2);
+      // 2 s × (0.5 + 0.25) = 1.5 s
+      expect(s.service.lastDelay, const Duration(milliseconds: 1500));
+      await tester.pump(const Duration(milliseconds: 1501));
+      expect(server.streams, 3);
+      expect(s.service.status, RealtimeConnectionStatus.connected);
+    });
+
+    _rt('the watchdog drop of a silent stream is not a reset: 0.5–1 s even '
+        'at random → 1', (tester) async {
+      final server = _Server();
+      final s = await start(tester, server, random: .999);
+      await tester.pump(const Duration(seconds: 51));
+      expect(
+        s.service.lastDelay!,
+        greaterThanOrEqualTo(const Duration(milliseconds: 500)),
+      );
+      expect(
+        s.service.lastDelay!,
+        lessThanOrEqualTo(const Duration(seconds: 1)),
+      );
+    });
+  });
+
   group('R3 client follow-up', () {
     for (final r in [0.0, 0.5, 0.999]) {
       _rt('a clean end of stream: the first retry is full jitter over 0–10 s '
@@ -547,10 +672,7 @@ void main() {
         await tester.pump();
         final expected = Duration(microseconds: (10e6 * r).round());
         expect(s.service.lastDelay, expected);
-        expect(
-          s.service.lastDelay!,
-          lessThan(const Duration(seconds: 10)),
-        );
+        expect(s.service.lastDelay!, lessThan(const Duration(seconds: 10)));
         if (expected > Duration.zero) {
           await tester.pump(expected - const Duration(milliseconds: 1));
           expect(server.streams, 1);
@@ -573,12 +695,15 @@ void main() {
       });
     }
 
-    _rt('a network error keeps the 0.5–1 s first retry', (tester) async {
-      final server = _Server();
+    _rt('a request that fails before the stream opens keeps the 0.5–1 s '
+        'first retry', (tester) async {
+      final server = _Server()..failNextStreams = 1;
       final s = await start(tester, server, random: .5);
-      server.live!.addError(Exception('connection reset'));
-      await tester.pump();
+      expect(server.streams, 1);
       expect(s.service.lastDelay, const Duration(milliseconds: 750));
+      await tester.pump(const Duration(milliseconds: 751));
+      expect(server.streams, 2);
+      expect(s.service.status, RealtimeConnectionStatus.connected);
     });
 
     _rt('503 + Retry-After: 5 waits 5 s plus up to 20 %, then connects', (
@@ -712,7 +837,11 @@ void main() {
       await tester.pump(const Duration(milliseconds: 500)); // inside 1.5 s
       await server.drop();
       await tester.pump(const Duration(seconds: 2));
-      expect(server.readsOf('/offers/mine'), 0, reason: 'dropped before it ran');
+      expect(
+        server.readsOf('/offers/mine'),
+        0,
+        reason: 'dropped before it ran',
+      );
       await tester.pump(const Duration(seconds: 8)); // reconnected (2nd retry)
       await tester.pump(const Duration(seconds: 2));
       expect(server.readsOf('/offers/mine'), 1);
@@ -772,7 +901,11 @@ void main() {
       await tester.pump();
       expect(server.streams, 2);
       await tester.pump(const Duration(milliseconds: 1400)); // 0.75 × 2 s
-      expect(server.readsOf('/offers/mine'), 0, reason: 'not before the jitter');
+      expect(
+        server.readsOf('/offers/mine'),
+        0,
+        reason: 'not before the jitter',
+      );
       await tester.pump(const Duration(milliseconds: 200));
       expect(server.readsOf('/offers/mine'), 1);
     });
@@ -909,5 +1042,310 @@ void main() {
     await tester.pump(const Duration(seconds: 28));
     expect(timed(), 1, reason: 'reverted to 30 s ±20 %');
     await tester.pumpWidget(const SizedBox());
+  });
+
+  group('F9 (R2) make-before-break: refresh ahead, new stream before the old closes', () {
+    DateTime clock(WidgetTester tester) => tester.binding.clock.now();
+    String b64(Map<String, Object> m) =>
+        base64Url.encode(utf8.encode(jsonEncode(m))).replaceAll('=', '');
+    // Unsigned: the client only reads `exp`/`iat` as a scheduling hint.
+    String jwt(DateTime iat, Duration life) {
+      final seconds = iat.millisecondsSinceEpoch ~/ 1000;
+      return '${b64({'alg': 'HS256', 'typ': 'JWT'})}.'
+          '${b64({'sub': _userId, 'iat': seconds, 'exp': seconds + life.inSeconds})}.c2ln';
+    }
+
+    const life = Duration(minutes: 15);
+
+    /// Fake time passes with a keepalive every 20 s on the given streams only.
+    Future<void> hold(
+      WidgetTester tester,
+      _Server server,
+      Duration total, {
+      List<int> to = const [0],
+    }) async {
+      var left = total;
+      const step = Duration(seconds: 20);
+      while (left > Duration.zero) {
+        final d = left < step ? left : step;
+        await tester.pump(d);
+        left -= d;
+        for (final i in to) {
+          if (!server.isCancelled(i)) server.pushTo(i, ': keepalive\n\n');
+        }
+      }
+      await tester.pump();
+    }
+
+    Future<_Started> startWithToken(
+      WidgetTester tester,
+      _Server server, {
+      Duration tokenLife = life,
+    }) async {
+      server
+        ..loginAccessToken = jwt(clock(tester), tokenLife)
+        ..nextAccessToken ??= () => jwt(clock(tester), life);
+      final s = await start(tester, server, wallNow: () => clock(tester));
+      expect(server.streams, 1);
+      server.pushTo(0, ': connected\n\n');
+      await tester.pump();
+      return s;
+    }
+
+    _rt('60 s before exp: one refresh, a second stream, and the first closes only after the second\'s first line', (
+      tester,
+    ) async {
+      final server = _Server();
+      final s = await startWithToken(tester, server);
+      // random 0 → lead 60 s: the handover is due 840 s in (exp is whole seconds: 839–840 s).
+      await hold(tester, server, const Duration(seconds: 838));
+      expect(server.refreshCalls, 0);
+      expect(server.streams, 1);
+      await hold(tester, server, const Duration(seconds: 3));
+      expect(server.refreshCalls, 1);
+      expect(server.streams, 2);
+      expect(
+        server.streamHeaders[1]['authorization'],
+        'Bearer ${server.lastIssuedToken}',
+        reason: 'the second stream uses the refreshed token',
+      );
+      expect(server.streamHeaders[1][kBackgroundRequestHeader], '1');
+      // Make before break: both open until the new one proves it is live.
+      expect(server.isCancelled(0), isFalse);
+      expect(s.service.handovers, 0);
+      server.reads.clear();
+      server.pushTo(1, ': connected\n\n');
+      await tester.pump();
+      expect(server.isCancelled(0), isTrue);
+      expect(server.isCancelled(1), isFalse);
+      expect(s.service.handovers, 1);
+      expect(s.service.status, RealtimeConnectionStatus.connected);
+      expect(s.service.lastDelay, isNull, reason: 'a handover is not a reconnect');
+      await tester.pump(const Duration(seconds: 3));
+      expect(
+        server.readsOf('/attendance/me/active'),
+        0,
+        reason: 'the old stream was not silent: nothing to reconcile',
+      );
+      // Events now come from the new stream.
+      server.pushTo(1, server.event('offer.sent'));
+      await tester.pump(const Duration(seconds: 1));
+      expect(server.readsOf('/offers/mine'), 1);
+      // The next handover is planned from the NEW token (exp 840 + 900 s), no
+      // sooner than half a lifetime after the first attempt: due at 1679–1680 s.
+      await hold(tester, server, const Duration(seconds: 832), to: [1]);
+      expect(server.refreshCalls, 1);
+      await hold(tester, server, const Duration(seconds: 5), to: [1]);
+      expect(server.refreshCalls, 2);
+      expect(server.streams, 3);
+      server.pushTo(2, ': connected\n\n');
+      await tester.pump();
+      expect(server.isCancelled(1), isTrue);
+      expect(s.service.handovers, 2);
+      expect(
+        server.lives.length - server.cancelledStreams.length,
+        1,
+        reason: 'never more than one stream left open after a handover',
+      );
+    });
+
+    _rt('at most one refresh-ahead per half token lifetime, whatever the new token claims', (
+      tester,
+    ) async {
+      // The refreshed token lives only 200 s: without the cooldown its handover
+      // would be due 140 s after the first one. The cooldown (450 s, half the
+      // first token's life) holds it until ~1290 s, when 200 s − 450 s leaves
+      // nothing to schedule: the server's close at exp takes over.
+      final server = _Server();
+      server.nextAccessToken = () => jwt(clock(tester), const Duration(seconds: 200));
+      final s = await startWithToken(tester, server);
+      await hold(tester, server, const Duration(seconds: 841));
+      server.pushTo(1, ': connected\n\n');
+      await tester.pump();
+      expect(s.service.handovers, 1);
+      expect(server.refreshCalls, 1);
+      await hold(tester, server, const Duration(seconds: 500), to: [1]);
+      expect(server.refreshCalls, 1);
+      expect(server.streams, 2);
+    });
+
+    _rt('the old stream had gone quiet: the handover reconciles what may have been missed', (
+      tester,
+    ) async {
+      final server = _Server();
+      final s = await startWithToken(tester, server);
+      await hold(tester, server, const Duration(seconds: 800));
+      // No byte for 41 s (> one keepalive, < the 50 s watchdog).
+      await tester.pump(const Duration(seconds: 41));
+      expect(server.streams, 2);
+      server.reads.clear();
+      server.pushTo(1, ': connected\n\n');
+      await tester.pump(const Duration(seconds: 3));
+      expect(s.service.handovers, 1);
+      expect(server.readsOf('/attendance/me/active'), 1);
+      expect(server.readsOf('/offers/mine'), 1);
+    });
+
+    _rt('no first line from the second stream within one keepalive: it is given up, the first stays', (
+      tester,
+    ) async {
+      final server = _Server();
+      final s = await startWithToken(tester, server);
+      await hold(tester, server, const Duration(seconds: 841));
+      expect(server.streams, 2);
+      await hold(tester, server, const Duration(seconds: 26));
+      expect(server.isCancelled(1), isTrue);
+      expect(server.isCancelled(0), isFalse);
+      expect(s.service.handovers, 0);
+      expect(s.service.status, RealtimeConnectionStatus.connected);
+      expect(s.service.lastDelay, isNull);
+    });
+
+    _rt('a refused second stream (429, the per-user cap) keeps the first; the server\'s close at exp then reconnects as usual', (
+      tester,
+    ) async {
+      final server = _Server()..statuses.addAll([200, 429]);
+      final s = await startWithToken(tester, server);
+      await hold(tester, server, const Duration(seconds: 841));
+      expect(server.streams, 2);
+      expect(server.lives.length, 1, reason: 'the 429 opened no stream');
+      expect(server.isCancelled(0), isFalse);
+      expect(s.service.status, RealtimeConnectionStatus.connected);
+      expect(s.service.lastDelay, isNull);
+      await server.lives[0].close();
+      await tester.pump();
+      expect(s.service.status, RealtimeConnectionStatus.reconnecting);
+      // R3: a server-side end gets the 0–10 s first retry (random 0 → at once).
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(server.streams, 3);
+    });
+
+    _rt('a refused refresh ends the session: the client stops and never reconnects', (
+      tester,
+    ) async {
+      final server = _Server()..refreshStatus = 401;
+      final s = await startWithToken(tester, server);
+      await hold(tester, server, const Duration(seconds: 841));
+      expect(server.refreshCalls, 1);
+      expect(s.service.status, RealtimeConnectionStatus.stopped);
+      expect(server.streams, 1);
+      expect(server.isCancelled(0), isTrue);
+      expect(s.auth.user, isNull, reason: 'the usual session-expiry path ran');
+      await tester.pump(const Duration(minutes: 30));
+      expect(server.streams, 1);
+    });
+
+    _rt('a refresh that fails on the network keeps the stream, and is not retried within half a lifetime', (
+      tester,
+    ) async {
+      final server = _Server()..refreshFailsOffline = true;
+      final s = await startWithToken(tester, server);
+      await hold(tester, server, const Duration(seconds: 841));
+      expect(server.refreshCalls, 1);
+      expect(server.streams, 1);
+      expect(s.service.status, RealtimeConnectionStatus.connected);
+      expect(s.auth.user?.id, _userId, reason: 'a network failure never ends the session');
+      await hold(tester, server, const Duration(seconds: 50));
+      expect(server.refreshCalls, 1);
+      // The server closes the stream at exp: the ordinary reconnect follows.
+      await server.lives[0].close();
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(server.streams, 2);
+    });
+
+    _rt('review I-1: F9\'s refresh racing a 401 refresh is one refresh (single-flight); both continue on the new token', (
+      tester,
+    ) async {
+      final server = _Server()..refreshGate = Completer<void>();
+      final s = await startWithToken(tester, server);
+      await hold(tester, server, const Duration(seconds: 841));
+      expect(server.refreshCalls, 1, reason: "F9's refresh is in flight (held open)");
+      expect(server.streams, 1);
+      server
+        ..unauthorizedOnce.add('/offers/mine')
+        ..reads.clear();
+      unawaited(s.offers.load(silent: true));
+      await tester.pump();
+      expect(server.readsOf('/offers/mine'), 1, reason: 'answered 401; now waits for the shared refresh');
+      server.refreshGate!.complete();
+      await tester.pump();
+      await tester.pump();
+      expect(server.refreshCalls, 1, reason: 'the 401 joined the refresh already in flight');
+      expect(server.readsOf('/offers/mine'), 2, reason: 'the 401 caller retried after it');
+      expect(server.streams, 2);
+      expect(server.streamHeaders[1]['authorization'], 'Bearer ${server.lastIssuedToken}');
+      expect(s.auth.user?.id, _userId);
+    });
+
+    _rt('review I-2: a 5xx on the refresh keeps the stream and the session', (tester) async {
+      final server = _Server()..refreshStatus = 500;
+      final s = await startWithToken(tester, server);
+      await hold(tester, server, const Duration(seconds: 841));
+      expect(server.refreshCalls, 1);
+      expect(server.streams, 1);
+      expect(server.isCancelled(0), isFalse);
+      expect(s.service.status, RealtimeConnectionStatus.connected);
+      expect(s.service.lastDelay, isNull);
+      expect(s.auth.user?.id, _userId);
+    });
+
+    _rt('review I-2: a 503 on the second stream keeps the first', (tester) async {
+      final server = _Server()..statuses.addAll([200, 503]);
+      final s = await startWithToken(tester, server);
+      await hold(tester, server, const Duration(seconds: 841));
+      expect(server.refreshCalls, 1);
+      expect(server.streams, 2);
+      expect(server.lives.length, 1, reason: 'the 503 opened no stream');
+      expect(server.isCancelled(0), isFalse);
+      expect(s.service.status, RealtimeConnectionStatus.connected);
+      expect(s.service.lastDelay, isNull);
+      expect(s.auth.user?.id, _userId);
+    });
+
+    _rt('the stored token was already rotated: no second refresh, the new stream uses it', (
+      tester,
+    ) async {
+      final server = _Server();
+      final s = await startWithToken(tester, server);
+      await hold(tester, server, const Duration(seconds: 600));
+      final newer = jwt(clock(tester), life);
+      await s.auth.api.storeTokens(newer, 'ref-b');
+      await hold(tester, server, const Duration(seconds: 241));
+      expect(server.refreshCalls, 0);
+      expect(server.streams, 2);
+      expect(server.streamHeaders[1]['authorization'], 'Bearer $newer');
+    });
+
+    _rt('a token too close to exp, or one with no readable exp, arms no handover', (
+      tester,
+    ) async {
+      final server = _Server();
+      // 80 s left − 60 s lead = 20 s < the 30 s minimum.
+      final s = await startWithToken(tester, server, tokenLife: const Duration(seconds: 80));
+      await hold(tester, server, const Duration(seconds: 75));
+      expect(server.refreshCalls, 0);
+      expect(server.streams, 1);
+      expect(s.service.handovers, 0);
+    });
+
+    _rt('an opaque token (no exp) never schedules a refresh-ahead', (tester) async {
+      final server = _Server();
+      await start(tester, server, wallNow: () => clock(tester));
+      server.pushTo(0, ': connected\n\n');
+      await hold(tester, server, const Duration(minutes: 20));
+      expect(server.refreshCalls, 0);
+      expect(server.streams, 1);
+    });
+
+    _rt('going to the background cancels a pending handover', (tester) async {
+      final server = _Server();
+      final s = await startWithToken(tester, server);
+      await hold(tester, server, const Duration(seconds: 500));
+      lifecycle(tester, toBackground);
+      await tester.pump(const Duration(seconds: 600));
+      expect(server.refreshCalls, 0);
+      expect(server.streams, 1);
+      expect(s.service.status, RealtimeConnectionStatus.offline);
+    });
   });
 }

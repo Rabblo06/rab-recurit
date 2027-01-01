@@ -9,12 +9,14 @@
  * 1786724410000 AuditLogOrganisationRestrict (swaps the audit_log → organisation foreign key NOT VALID, commits, then
  * VALIDATEs in a second step so the full-table check never holds the short ACCESS EXCLUSIVE lock; re-runnable). + BUG-015
  * (2026-12-27): 1786724520000 AttendancePayrollOrganisationRestrict (the same swap-then-VALIDATE for the 16 attendance and
- * payroll → organisation foreign keys, one table at a time; re-runnable). The spec (release-floor.spec.ts)
+ * payroll → organisation foreign keys, one table at a time; re-runnable). + Phase D-1
+ * retention (2026-12-27, SQL-REVIEW §93.0): 1786724850000 RetentionIndexes (CREATE INDEX CONCURRENTLY, the same INVALID-retry
+ * handling). The spec (release-floor.spec.ts)
  * derives this list from the migration
  * sources and compares. Moved here from the retired upgrade-failure-policy.ts (OWNER-DB-ULTIMATE Part B3: a failed migration
  * always refuses, so no serve decision depends on it any more; it documents which failures can leave partial DDL).
  */
 export const NON_TRANSACTIONAL_MIGRATIONS: readonly number[] = [
   1786676100000, 1786719810000, 1786719920000, 1786719950000, 1786720110000, 1786721090000, 1786721320000, 1786721430000, 1786721440000,
-  1786721450000, 1786724310000, 1786724340000, 1786724350000, 1786724410000, 1786724520000,
+  1786721450000, 1786724310000, 1786724340000, 1786724350000, 1786724410000, 1786724520000, 1786724850000,
 ];
