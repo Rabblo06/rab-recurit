@@ -27,8 +27,13 @@
 //       [--pending-offers 2000] [--live-start <ISO>] [--live-minutes 30] [--out <summary.json>]
 //     [--batch live]   only another batch of live + offered work for the staff and venues a full run created (a second
 //                      load-test run after fixes needs fresh bookings and pending offers; past/future history is reused).
+//     [--live-seats-per-shift 2]   confirmed seats on each live shift (default 2, as before). The single-shift clock-in
+//                      test (single-shift-clockin.mjs, owner Q4) puts every live booking of a batch on ONE shift with
+//                      --live-bookings N --live-seats-per-shift N.
 import { readFileSync, writeFileSync } from 'node:fs';
 import pg from 'pg';
+
+import { loopbackPgConfig } from './perf-db-url.mjs';
 
 const args = Object.fromEntries(
   process.argv
@@ -46,17 +51,17 @@ const CONSOLE_ADMIN_EMAIL = process.env.E2E_SEED_EMAIL ?? 'admin@acme.test';
 
 const LIVE_ONLY = args.batch === 'live';
 const BATCH = LIVE_ONLY ? `b${Date.now().toString(36)}` : 'b0';
-const LIVE_SHIFTS = Math.ceil(LIVE_BOOKINGS / 2);
+const LIVE_SEATS = Number(args['live-seats-per-shift'] ?? 2);
+if (!Number.isInteger(LIVE_SEATS) || LIVE_SEATS < 1 || LIVE_SEATS > 1000) throw new Error('refusing: --live-seats-per-shift must be a whole number 1-1000');
+const LIVE_SHIFTS = Math.ceil(LIVE_BOOKINGS / LIVE_SEATS);
 const OFFERED_SHIFTS = PENDING_OFFERS;
 const FUTURE_SHIFTS = LIVE_ONLY ? 0 : Math.round((SHIFTS - LIVE_SHIFTS - OFFERED_SHIFTS) * 0.05);
 const PAST_SHIFTS = LIVE_ONLY ? 0 : SHIFTS - LIVE_SHIFTS - OFFERED_SHIFTS - FUTURE_SHIFTS;
 if ((!LIVE_ONLY && PAST_SHIFTS <= 0) || LIVE_BOOKINGS + PENDING_OFFERS > STAFF) throw new Error('refusing: inconsistent volume arguments');
 
-const url = new URL(process.env.PERF_ADMIN_URL ?? '');
-if (!['127.0.0.1', 'localhost', '::1', '[::1]'].includes(url.hostname)) throw new Error('refusing: PERF_ADMIN_URL is not a loopback host');
-const ssl = process.env.PERF_PG_CA ? { ca: readFileSync(process.env.PERF_PG_CA, 'utf8'), rejectUnauthorized: true } : undefined;
-url.searchParams.delete('sslmode');
-const c = new pg.Client({ connectionString: url.toString(), ssl });
+// Loopback only, explicit fields: no query parameter but sslmode, so `?host=` cannot redirect the client (#590 review L1).
+const pgConfig = loopbackPgConfig(process.env.PERF_ADMIN_URL, { ca: process.env.PERF_PG_CA ? readFileSync(process.env.PERF_PG_CA, 'utf8') : undefined });
+const c = new pg.Client(pgConfig);
 await c.connect();
 const q = async (text, params = []) => (await c.query(text, params)).rows;
 
@@ -118,7 +123,7 @@ const STAFF_OFFSET = LIVE_ONLY
   ? (Number((await one(`select count(distinct split_part(notes, ' ', 4)) n from "${S}".shift where workspace_id = $1 and notes like 'perf volume live %'`, [WS])).n) *
       (LIVE_BOOKINGS + PENDING_OFFERS)) % STAFF
   : 0;
-const summary = { batch: BATCH, org: ORG, workspace: WS, schema: S, liveStart: LIVE_START.toISOString(), liveMinutes: LIVE_MINUTES, volumes: { STAFF, PAST_SHIFTS, FUTURE_SHIFTS, OFFERED_SHIFTS, LIVE_SHIFTS }, steps: [] };
+const summary = { batch: BATCH, org: ORG, workspace: WS, schema: S, liveStart: LIVE_START.toISOString(), liveMinutes: LIVE_MINUTES, volumes: { STAFF, PAST_SHIFTS, FUTURE_SHIFTS, OFFERED_SHIFTS, LIVE_SHIFTS, LIVE_SEATS }, steps: [] };
 const step = async (name, fn) => {
   const t0 = Date.now();
   const rows = await fn();
@@ -200,7 +205,7 @@ try {
     'v_staff s', [t.staff.profile]));
   }
 
-  // Shifts. kind: past | future | offered | live. Seats: past/future/live 2, offered 1.
+  // Shifts. kind: past | future | offered | live. Seats: past/future 2, live LIVE_SEATS (default 2), offered 1.
   // Staff use: live bookings -> a block of LIVE_BOOKINGS staff; pending offers -> the next PENDING_OFFERS; past and future
   // cycle over all staff with no self-overlap (a staff member's consecutive bookings are thousands of shifts apart).
   await c.query(
@@ -214,16 +219,16 @@ try {
   await c.query(
     `create temp table v_seat on commit drop as
      select h.kind, h.k, j, h.sid, h.starts, h.len, ss.pid, gen_random_uuid() aid, gen_random_uuid() oid, gen_random_uuid() attid, gen_random_uuid() prid
-     from v_shift h cross join generate_series(0, 1) j
+     from v_shift h cross join generate_series(0, greatest($4::int, 2) - 1) j
      join v_staff ss on ss.n = case h.kind
-       when 'live' then ((h.k * 2 + j + $3) % $2) + 1
+       when 'live' then ((h.k * $4::int + j + $3) % $2) + 1
        when 'offered' then (($1 + h.k + $3) % $2) + 1
        when 'past' then ((h.k * 2 + j) % $2) + 1
        else ((h.k * 2 + j + 7) % $2) + 1 end
-     where h.kind <> 'offered' or j = 0`,
-    [LIVE_BOOKINGS, STAFF, STAFF_OFFSET],
+     where case h.kind when 'offered' then j = 0 when 'live' then j < $4::int else j < 2 end`,
+    [LIVE_BOOKINGS, STAFF, STAFF_OFFSET, LIVE_SEATS],
   );
-  await c.query(`delete from v_seat where kind = 'live' and (k * 2 + j) >= $1`, [LIVE_BOOKINGS]);
+  await c.query(`delete from v_seat where kind = 'live' and (k * $2::int + j) >= $1`, [LIVE_BOOKINGS, LIVE_SEATS]);
   // A later batch never double-books anyone (shift_assignment_no_double_booking): drop the seats whose staff member already
   // holds an overlapping booking, then the live / offered shifts left without a seat.
   await c.query(`delete from v_seat z where z.kind in ('live', 'offered') and exists (select 1 from "${S}".shift_assignment a where a.staff_profile_id = z.pid and a.period && tstzrange(z.starts, z.starts + z.len))`);
@@ -231,7 +236,7 @@ try {
   await c.query('analyze v_shift; analyze v_seat; analyze v_staff');
   await step('shift', () => cloneInsert(S, 'shift', `select to_jsonb(x) from "${S}".shift x where x.id = $1`,
     `jsonb_build_object('id', h.sid, 'venue_id', (select id from v_venue where i = h.k % ${VENUES}), 'job_role_id', $2::uuid, 'starts_at', h.starts, 'ends_at', h.starts + h.len,
-      'default_starts_at', null, 'default_ends_at', null, 'required_count', case h.kind when 'offered' then 1 else 2 end, 'filled_count', case h.kind when 'offered' then 0 else 2 end,
+      'default_starts_at', null, 'default_ends_at', null, 'required_count', case h.kind when 'offered' then 1 when 'live' then ${LIVE_SEATS} else 2 end, 'filled_count', case h.kind when 'offered' then 0 when 'live' then ${LIVE_SEATS} else 2 end,
       'break_minutes', 0, 'status', case h.kind when 'past' then 'completed' when 'offered' then 'offered' else 'confirmed' end, 'created_by', $3::uuid,
       'requested_by', null, 'approved_by', null, 'approved_at', null, 'declined_by', null, 'declined_at', null, 'declined_reason', null, 'cancelled_by', null, 'cancelled_at', null, 'cancelled_reason', null,
       'archived_at', null, 'archived_by', null, 'recurrence_group_id', null, 'notes', format('perf volume %s %s %s', h.kind, $4::text, h.k), 'qr_version', 0, 'created_at', least(h.starts - interval '7 days', now()), 'updated_at', least(h.starts, now()))`,
