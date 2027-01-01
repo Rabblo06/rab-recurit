@@ -92,6 +92,22 @@ describeIfDb('CF-17 throttler Redis outage policy (integration)', () => {
     }
   });
 
+  it('#572 venue Wi-Fi: a credential route still fails closed when the caller attaches their own valid Bearer token', async () => {
+    // The per address + user counter never applies to a @RateLimitRequired route (throttle-tracker.ts,
+    // routeCountsPerAddressOnly), so a verified token attached to sign-in or password recovery changes nothing here.
+    const cases: Array<[string, () => Promise<request.Response>]> = [
+      ['login', () => http().post('/rest/v1/auth/login').set('Authorization', `Bearer ${staffToken}`).send({ email: manager.email, password: manager.password })],
+      ['forgot', () => http().post('/rest/v1/auth/forgot-password').set('Authorization', `Bearer ${managerToken}`).send({ email: manager.email })],
+    ];
+    for (const [name, call] of cases) {
+      const { res, ms } = await timed(call);
+      expect({ name, status: res.status, code: res.body?.code }).toEqual({ name, status: 503, code: 'RATE_LIMIT_UNAVAILABLE' });
+      expect(ms).toBeLessThan(BOUND_MS);
+      expect(res.headers['set-cookie']).toBeUndefined();
+      expect(res.headers['retry-after']).toBe('5');
+    }
+  });
+
   it('a refused refresh does not consume or revoke the mobile refresh token (no session is cleared by the outage)', async () => {
     const [row] = await owner.query(
       `SELECT count(*)::int AS live FROM core.refresh_token WHERE user_id = $1 AND revoked_at IS NULL AND replaced_by IS NULL`,
