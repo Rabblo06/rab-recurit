@@ -45,6 +45,10 @@ export interface StandardSyncOptions {
   readonly organisationId: string;
   /** The derived `workspace_<32 hex>` schema to verify against; omitted only when the schema does not exist yet (createFor). */
   readonly schemaName?: string;
+  /**
+   * Makes the id of each row the sync inserts. This module stays pure (node:crypto only), so the default is a v4 randomUUID;
+   * workspace creation passes the UUID v7 factory (D-5, standard-metadata-row-id.ts via standard-objects-new-workspace.ts).
+   */
   readonly newId?: () => string;
 }
 

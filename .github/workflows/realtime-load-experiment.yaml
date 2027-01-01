@@ -1,0 +1,145 @@
+name: realtime-load-experiment
+
+# Phase D-2 realtime experiment (owner Q34: a NON-GATING manual load-test job, add-only, never a required check; Q36: the
+# experiment's publish interval is 2 s). On a disposable stack (the built API twice behind an edge stand-in, the built
+# Worker, PostgreSQL built the owner-login way, Redis), N simulated stream clients follow the web, Android (Flutter) and
+# iPhone reconnect policies as their source states them, and the job measures delivery delay per
+# WORKER_REALTIME_OUTBOX_PUBLISH_INTERVAL_SECONDS value, the idle and heartbeat cost, and the reconnect storms after a full
+# outage, a rolling restart and a Redis blip. Method and limits: packages/rab-e2e-testing/system/perf/realtime/.
+#
+# Not a gate: no other workflow needs it, branch protection never lists it, and it changes no production setting. The
+# pull_request trigger is filtered to this file and the harness folder only, so it runs on the PR that changes the
+# experiment itself and on no other PR.
+
+on:
+  workflow_dispatch:
+    inputs:
+      intervals:
+        description: 'Publish intervals to measure, seconds, comma-separated (the first one also runs the storms)'
+        default: '2,1,5'
+      clients_web:
+        description: 'Simulated web (console) streams: tabs of the one console user, at most 18 (per-user cap is at most 20)'
+        default: '18'
+      clients_android:
+        description: 'Simulated Android (Flutter) streams'
+        default: '200'
+      clients_iphone:
+        description: 'Simulated iPhone streams'
+        default: '200'
+      event_rate:
+        description: 'Staff events per second (each a real API write)'
+        default: '4'
+      wake_seconds:
+        description: 'Seconds of the wake-path (API write) phase per interval'
+        default: '120'
+      storms:
+        description: 'Storms after the intervals: full-outage,rolling,redis-blip, or none'
+        default: 'full-outage,rolling,redis-blip'
+  pull_request:
+    paths:
+      - '.github/workflows/realtime-load-experiment.yaml'
+      - 'packages/rab-e2e-testing/system/perf/realtime/**'
+
+# ci-perf-smoke's pattern: a newer push to a PR cancels that PR's older run; anything else is grouped by its own ref.
+concurrency:
+  group: realtime-load-experiment-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  experiment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    services:
+      redis:
+        # redis:7-alpine index digest, equal to .github/ci-images/redis and ci-perf-smoke.yaml (Dependabot renews them)
+        image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+        ports: ['127.0.0.1:6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DB_TARGET: local
+      REDIS_URL: redis://127.0.0.1:6379
+      # Inputs reach the shell only through the environment, and are validated there (numbers and the storm names only).
+      IN_INTERVALS: ${{ inputs.intervals || '2,1,5' }}
+      IN_WEB: ${{ inputs.clients_web || '18' }}
+      IN_ANDROID: ${{ inputs.clients_android || '200' }}
+      IN_IPHONE: ${{ inputs.clients_iphone || '200' }}
+      IN_RATE: ${{ inputs.event_rate || '4' }}
+      IN_WAKE: ${{ inputs.wake_seconds || '120' }}
+      IN_STORMS: ${{ github.event_name == 'workflow_dispatch' && inputs.storms || 'full-outage,rolling,redis-blip' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate the inputs
+        run: |
+          set -euo pipefail
+          [[ "$IN_INTERVALS" =~ ^[0-9]{1,4}(,[0-9]{1,4}){0,5}$ ]] || { echo "::error::intervals: comma-separated whole seconds"; exit 1; }
+          for v in "$IN_WEB" "$IN_ANDROID" "$IN_IPHONE" "$IN_WAKE"; do [[ "$v" =~ ^[0-9]{1,4}$ ]] || { echo "::error::client counts and seconds are whole numbers"; exit 1; }; done
+          [[ "$IN_RATE" =~ ^[0-9]{1,3}(\.[0-9]{1,2})?$ ]] || { echo "::error::event_rate is a number"; exit 1; }
+          [[ "$IN_STORMS" =~ ^(none|(full-outage|rolling|redis-blip)(,(full-outage|rolling|redis-blip)){0,2})$ ]] || { echo "::error::storms: none, or full-outage, rolling, redis-blip"; exit 1; }
+          (( 10#$IN_WEB <= 18 )) || { echo "::error::clients_web: at most 18"; exit 1; }
+          (( 10#$IN_ANDROID + 10#$IN_IPHONE <= 2000 )) || { echo "::error::at most 2,000 staff streams"; exit 1; }
+      - name: Client policy self-tests (the constants are read from the three clients' source)
+        run: node --test packages/rab-e2e-testing/system/perf/realtime/client-policies.test.mjs
+      - uses: ./.github/actions/yarn-install
+      - uses: ./.github/actions/restore-cache
+      - name: Build the workspace libraries, the API and the Worker (the experiment runs both dist/main.js, as deployed)
+        run: |
+          npx nx run-many -t build -p rab-shared,rab-emails,rab-ui
+          npx nx run-many -t build -p rab-server,rab-worker
+      - uses: ./.github/actions/disposable-postgres
+      - name: Build the database the owner-login way (provider SQL, migrate child, head-state checks)
+        run: |
+          npx ts-node --transpile-only -P packages/rab-server/tsconfig.app.json packages/rab-server/src/database/typeorm/scripts/twenty-mode-check.ts ci-db
+        env:
+          NODE_ENV: test
+          TWENTY_PG_CONTAINER: disposable-postgres
+          TWENTY_CI_DB_FILE: ${{ runner.temp }}/rt-experiment-database.env
+      - name: Seed (live fixture + staff), run the experiment
+        env:
+          WORK: ${{ runner.temp }}/rt-experiment
+        run: |
+          set -euo pipefail
+          set -a; source "${RUNNER_TEMP}/rt-experiment-database.env"; set +a
+          eval "$(node packages/rab-server/src/database/typeorm/scripts/twenty-test-env.cjs "$OWNER_DB" --source bootstrap)"
+          unset TWENTY_MODE_TESTS CREWFLOW_OWNER_BOOTSTRAP_PASSWORD CREWFLOW_WORKER_BOOTSTRAP_PASSWORD CREWFLOW_APP_BOOTSTRAP_PASSWORD CREWFLOW_BOOTSTRAP_PASSWORD
+          mkdir -p "$WORK/storage"
+          NODE_ENV=test REDIS_URL=redis://127.0.0.1:6379/3 E2E_LIVE_OUT="$WORK" PG_DATABASE_URL='' DATABASE_URL='' DATABASE_URL_UNPOOLED='' \
+            node node_modules/ts-node/dist/bin.js --transpile-only -P packages/rab-server/tsconfig.spec.json packages/rab-e2e-testing/live/seed-live-e2e.ts > "$WORK/seed-live.log" 2>&1 \
+            || { grep -i -E 'error|fatal|refus|exception' "$WORK/seed-live.log" | grep -v -i -E 'password|secret|token|cookie|https?://' | tail -40 || true; exit 1; }
+          # shellcheck disable=SC1091
+          source "$WORK/live.env"
+          echo "::add-mask::${E2E_SEED_PASSWORD}"
+          STAFF=$(( IN_ANDROID + IN_IPHONE + 20 ))
+          PERF_ADMIN_URL="$TEST_DATABASE_ADMIN_URL" node packages/rab-e2e-testing/system/perf/seed-volume.mjs --staff "$STAFF" --shifts 400 --live-bookings 0 --pending-offers 0 --out "$WORK/volume.json"
+          mkdir -p test-results/realtime-experiment
+          RT_WORK="$WORK" RT_ROOT="$GITHUB_WORKSPACE" RT_VOLUME="$WORK/volume.json" RT_PASSWORD="$E2E_SEED_PASSWORD" RT_APP_SECRET="$APP_SECRET" \
+            RT_ADMIN_DB_URL="$TEST_DATABASE_ADMIN_URL" RT_APP_DB_URL="$TEST_DATABASE_URL" RT_INTERVALS="$IN_INTERVALS" \
+            RT_CLIENTS_WEB="$IN_WEB" RT_CLIENTS_ANDROID="$IN_ANDROID" RT_CLIENTS_IPHONE="$IN_IPHONE" RT_EVENT_RATE="$IN_RATE" \
+            RT_WAKE_SECONDS="$IN_WAKE" RT_STORMS="$IN_STORMS" \
+            node --max-old-space-size=1024 packages/rab-e2e-testing/system/perf/realtime/realtime-experiment.mjs test-results/realtime-experiment/results.json \
+            || { status=$?; for f in api-a api-b worker proxy; do echo "--- $f (last 40 error lines)"; grep -i -E -A8 'error|fatal|refus|exception|invalid environment' "$WORK/$f.log" 2> /dev/null | grep -v -i -E 'password|secret|token|cookie|https?://' | tail -40 || true; done; exit $status; }
+      # results.json and the Markdown only: the API, Worker and seed logs are not uploaded (EMAIL_DRIVER=LOGGER writes whole
+      # e-mail bodies with their links), and neither are the seeded identities.
+      - name: Report
+        if: always()
+        run: |
+          if [ -f test-results/realtime-experiment/results.json ]; then
+            node packages/rab-e2e-testing/system/perf/realtime/realtime-report.mjs test-results/realtime-experiment/results.json test-results/realtime-experiment/report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: realtime-experiment
+          path: test-results/realtime-experiment/
+          retention-days: 30
+          if-no-files-found: ignore
+      - uses: ./.github/actions/save-cache
+        if: always()
+      - name: Stop PostgreSQL
+        if: always()
+        run: docker rm -f disposable-postgres > /dev/null 2>&1 || true

@@ -19899,6 +19899,40 @@ runbooks, so nothing tells an operator to set a value that does nothing.
   `staging/verify-image-compose.test.cjs` 184/185 locally (the one failure, "R1: /dev (other than the /dev/null
   default) is refused", also fails on PR 7's head locally and is unrelated to these files).
 
+
+## 2026-12-27 — BUG-043: the schema roles lose the unused UPDATE / DELETE on core.login_history (LoginHistoryRevokeUnusedWrites1786724880000; owner H136, SQL-REVIEW-DB-PRS §134 exactly; branch fix/bug-043-login-history-revoke)
+
+- **Finding (Low, defence in depth).** `crewflow` held table-level DELETE / INSERT / SELECT / UPDATE on `core.login_history`
+  (1786682000000:238, copied 1:1 from the rab_app-era ACL), and 1786687000000's copy loop gave all four to `crewflow_app`.
+  No code path updates or deletes login history: every runtime write is an INSERT (auth.service.ts, oauth-sign-in-flow
+  .service.ts), and the only DELETE is the N4 retention definer, which runs as `rab_secure_owner`. Only RLS stopped those
+  two privileges, because the table has no UPDATE / DELETE policy for these roles. Actor → action → consequence: any code path
+  running as `crewflow_worker` (the Worker's login, a member of crewflow_app WITH INHERIT TRUE) or as the schema roles →
+  UPDATE / DELETE of failed-login evidence → today 0 rows, but a single later policy change (an `ALL` or `DELETE` policy)
+  would have let it erase brute-force evidence and the lockout count.
+- **Fix.** As `rab_secure_owner`: `REVOKE UPDATE, DELETE ON core.login_history FROM crewflow_app` and `… FROM crewflow`.
+  A post-condition reads the table's ACL with `aclexplode`, so a silent no-op REVOKE or a role membership cannot hide a
+  remaining grant. Both roles must end with exactly {INSERT, SELECT}, and crewflow_app must have no DELETE / UPDATE. down()
+  is a no-op, because re-granting would restore the defect. No RLS, FORCE or policy change. Nothing is granted to PUBLIC, and
+  no data is touched.
+- **What this does NOT fix (stated so it is not over-read).** The owner login `crewflow_owner` is a member of
+  `rab_secure_owner`, the table's owner, WITH INHERIT TRUE (owner-login bootstrap), so it keeps the owner's privileges.
+  Its UPDATE / DELETE still meet only FORCE RLS and the owner-only policy: 0 rows, not a 42501. The same holds on
+  `core.user_session`. Neither secure table has a per-statement guard like the PAY-1b grant-parity guards on the
+  crewflow-owned tables. So #555's assertion (retention-purge-functions spec :356, a direct DELETE by the runtime login
+  must raise 42501) stays red after this PR. Refusing the owner login per statement is a separate, owner-pending SQL item
+  (plan-docs/retention-SQL-DRAFT.md R-8).
+- **Five layers.** It removes a grant-layer privilege that no layer above uses. The guard → service → org-scope → RLS
+  layers are unchanged.
+- **Tests:** `login-history-revoke-unused-writes.integration.spec.ts` covers:
+  - the ACL catalogue (both roles hold exactly {INSERT, SELECT});
+  - the post-condition's refusal of drift (not vacuous);
+  - crewflow_worker's effective privileges (no UPDATE / DELETE);
+  - the abuse case: crewflow_app's UPDATE and DELETE get 42501 with and without a tenant context;
+  - the still-working sign-in INSERT.
+  The migration chain on PostgreSQL 16 / 17 / 18 runs in ci-migration-security (fresh, lifecycle, transition), with the
+  post-condition inside it.
+
 ## 2026-12-27 — BUG-011: an AI turn's token refund goes to the UTC day its reservation was taken on (owner H39 D: D1 (a) the column, D2 no extra CHECK, no backfill, D3 follow-up; P3; branch fix/bug-011-h39; core migration AiMessageBudgetDay1786724840000; SQL as SQL-REVIEW §97 D, PENDING the separate security review)
 
 ### Before
@@ -20057,18 +20091,18 @@ Reversal:   add the Cloudflare IP rule or Cloudflare Access back.
 - **Procedure:** runbook `DEPLOY-RUNBOOK-0102.md` (owner docs) order §7 → §6 immediately → check Admin panel → Admins lists only the owner → continue. A second admin listed = stop, wipe the database, redeploy. The audit log keeps the two first-run entries (`via: first_run`, `via: first_run_signup`) as the record of who signed up and when.
 - **Residual risk:** the window is minutes long on a new hostname that has not been shared; a takeover is detectable at once (Admins list, audit entries) and recoverable because the install holds no data yet.
 
-## 2027-01-01 — D-4: UUID v7 row ids on the 11 busy core tables (owner H51, order 1 Jan 03:10; SQL-REVIEW §103 + §176 parse fix, PENDING owner approval of §176 and the separate security review; branch feat/d4-uuid-v7-busy-tables; core migration UuidV7RowIdDefaults1786725000000)
+## 2027-01-01 — D-4: UUID v7 row ids on the 11 busy core tables (owner H51, order 1 Jan 03:10; SQL-REVIEW §103 + §176 parse fix + §176 addendum B (both bodies LANGUAGE plpgsql), owner-approved H231 1 Jan 08:10, subject to the separate security review; branch feat/d4-uuid-v7-busy-tables; core migration UuidV7RowIdDefaults1786725000000)
 
 ### What changes
 - New rows in `core.audit_log`, `login_history`, `refresh_token`, `notification`, `push_delivery`, `email_outbox`,
   `realtime_event`, `worker_event`, `stored_file`, `ai_message` and `ai_usage` get an RFC 9562 version-7 `id` from the
-  column default `core.uuid_v7()` (the native `pg_catalog.uuidv7()` on PostgreSQL 18, a portable SQL body on 16/17).
+  column default `core.uuid_v7()` (the native `pg_catalog.uuidv7()` on PostgreSQL 18, a portable body on 16/17, both as LANGUAGE plpgsql).
   Existing rows keep their ids. Column types, PKs, FKs, indexes, RLS, FORCE and grants are unchanged.
 - The app makes the same kind of id (`newRowId()`, the MIT `uuid` package, exact pin 11.1.1) in the five places where it
   chooses the id of one of those rows itself: the three pre-auth failure rows of `login_history`
   (auth.service.ts ×2, oauth-sign-in-flow.service.ts) and the two assistant turn rows of `ai_message`
   (ai-conversation.service.ts, ai-continuation.service.ts). Each id is bound as a parameter; no statement text changed.
-- `core.uuid_v7()`: LANGUAGE sql, NOT SECURITY DEFINER, `search_path = pg_catalog, pg_temp`, no dynamic SQL, no table
+- `core.uuid_v7()`: LANGUAGE plpgsql (plan cached per session; a SET clause makes a LANGUAGE sql body re-plan on every call on 16/17), NOT SECURITY DEFINER, `search_path = pg_catalog, pg_temp`, no dynamic SQL, no table
   access, owned by `rab_secure_owner` (NOLOGIN), EXECUTE revoked from PUBLIC and granted to `crewflow_app` and `crewflow`
   only. The runtime login cannot redefine it (42501, tested).
 - The ten `@IsUUID('4')` validators are now `@IsUUID()` / `@IsUUID('all', { each: true })`. This keeps the shape check,
@@ -20129,3 +20163,15 @@ payslip was registered. That time is already shown as the document date and vers
 - new-row-id.spec.ts: v7 ids, unique, ordered; the ten former v4-only validators accept v4 and v7 and still reject
   junk. uuid-version-neutral.spec.ts: no version-pinned UUID check, no time read from an id, `newRowId()` only at the
   five reviewed call sites, and the sid / refresh-token generators unchanged.
+
+## 2027-01-01 — D-5: UUID v7 for app-made ids, like Twenty (owner order 1 Jan 03:10, Part 1; branch feat/d5-uuid-v7-app-ids; app code only, no SQL, no migration)
+
+- **What changes:** two kinds of id that Crewflow already makes in application code now come from `v7()` of the `uuid` package (MIT, 11.1.1, exact pin; already in the lockfile through TypeORM): (1) the `id` of each NEW `core.object_metadata` / `field_metadata` / `field_metadata_option` row written when a workspace is created (`standard-objects-new-workspace.ts` passes `newStandardMetadataRowId` from `standard-metadata-row-id.ts` as the pure sync's `newId` factory; Twenty's object, field and option metadata). The pure sync module and the upgrade-command path keep the node:crypto v4 default, so the reviewed purity rule for command modules is unchanged; a release that later adds a built-in field to an existing workspace writes that row with a v4 id (mixed versions are harmless: nothing reads an id's version or time), and (2) the id of each NEW web sidebar item (`rab-front` `shell/nav-item-id.ts`, `s` + v7, inside the server's `/^[A-Za-z0-9_-]{1,40}$/` item-id rule; Twenty's navigation-menu items). Existing rows and saved items keep their ids (the planner reuses a stored id; saved layouts are read unchanged). `universal_identifier` stays the version-8 derivation.
+- **Creation-time leak review (a v7 id shows roughly when it was made), per changed id:**
+  - *Metadata row ids:* read only through `MetadataReadService` and the metadata cache load (both organisation- and workspace-scoped under FORCE RLS; Redis keys are built from organisation, workspace and version, never row ids; no HTTP route returns these ids today). Built-in rows are written in the workspace-creation transaction or an upgrade step, so the time an id carries is the workspace's creation or upgrade time, which the workspace's own members can already see; another tenant never sees the id (RLS, 404). Not a secret, not a capability, not a token.
+  - *Sidebar item ids:* stored in the caller's own layout (browser storage namespaced by user and workspace; the own-layout endpoint takes no owner or tenant from the body) and shown back to that user (the server own-layout `get` also lets an authorised Admin Inspect read a server-saved layout; the web console does not call that endpoint today). The time is when that user added a shortcut, which tells nothing about anyone else.
+  - Nothing reads time or order out of either id (the metadata read sorts by name/position; `id` is only the last tie-break for a stable order).
+- **What stays random (checked, not changed):** session ids / JWT `sid` (`auth.service.ts`), refresh-token family ids and tokens, web-session tokens, password-reset, account-invite, member-invitation and email-change tokens, MFA recovery codes, TOTP secrets, MFA-challenge and login-handoff tokens, OIDC state/nonce/PKCE verifiers, AI lease tokens, storage object-key suffixes, Worker claim/processing tokens, request and idempotency ids, offer batch ids/references, report-export and organisation-onboarding tokens. `app-made-id-v7.spec.ts` pins 20 of these server generators to their exact random-source expression, checks that each of those files takes randomUUID/randomBytes/randomInt from node:crypto, never imports uuid under a crypto name and assigns no token-like value from a v7 call (with fixtures for the bypasses). Checked by reading only, not pinned: the Worker claim/processing tokens (rab-worker, and SQL gen_random_uuid() claim tokens), OIDC `state` (the row id, DB default), the email idempotency key, and the rab-shared temporary-password generator. Row ids of the busy tables (login_history, ai_message, ...) are D-4's, not this change.
+- **Not done here (needs SQL, owner first):** roles, role permissions, navigation-layout rows, AI conversations and AI action proposals get their ids from the column DEFAULT through hand-written INSERTs; making those app-made v7 would change SQL text, so they stay v4 until the owner approves the drafted statements (plan-docs d5 note).
+- **Guards unchanged:** the upgrade-command purity scan (`workspace-command-runner.spec.ts`) is byte-identical to main; no approved pure module imports `uuid`.
+- **Tests:** `standard-objects.spec.ts` (v7 + RFC variant for every inserted metadata id, references intact, stored v4 ids kept, v8 universal identifiers, creation wiring), `standard-objects-new-workspace.spec.ts` (workspace creation hands the sync a v7 factory), `standard-objects-new-workspace.integration.spec.ts` (a new workspace's metadata rows are all v7 in Postgres), `navigation-layout.validation.spec.ts` (v4 layout saved before still validates unchanged, v4/v7 mix, v7 record references, over-long ids still refused), `rab-front` `nav-item-id.spec.ts` (format, rule, v4 layout still loads, no inline randomUUID), `app-made-id-v7.spec.ts` (secrets stay random; `@IsUUID()` accepts v7 and v4, refuses a non-UUID).

@@ -1085,8 +1085,8 @@ table|index_metadata|crewflow_app|S,I,U,D
 table|index_metadata|crewflow|S,I,U,D,T,R,G
 table|login_handoff|crewflow_app|
 table|login_handoff|crewflow|
-table|login_history|crewflow_app|S,I,U,D
-table|login_history|crewflow|S,I,U,D
+table|login_history|crewflow_app|S,I
+table|login_history|crewflow|S,I
 table|manager_profile|crewflow_app|S,I,U,D
 table|manager_profile|crewflow|S,I,U,D,T,R,G
 table|manager_workspace|crewflow_app|S,I,U,D
