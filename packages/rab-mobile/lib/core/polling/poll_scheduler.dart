@@ -35,6 +35,12 @@ extension PollTriggerX on PollTrigger {
 /// - HTTP 429: waits the server's `Retry-After` (default [defaultRetryAfter]) plus up to +[jitter], never less;
 /// - any other failure: exponential backoff (×2 per consecutive failure, capped at [maxBackoff]), jittered, reset
 ///   by the first success;
+/// - HTTP 503 with a readable `Retry-After` (rate-limit store down, realtime shutting down, auth unavailable): the same
+///   backoff, but never earlier than the server asked (owner Q3). The server's value is capped at [maxBackoff], so a
+///   bad or hostile header cannot park polling, and a short one never makes polling faster than the backoff;
+/// - inside a 429/503 `Retry-After` window (capped at [maxBackoff], plus 0 to +[jitter]), becoming visible or
+///   returning to the foreground does not run at once: the catch-up run waits for the window to close. [refreshNow]
+///   (the person's own pull to refresh) still runs now;
 /// - [identity] (e.g. `ApiClient.sessionGeneration`): when it changes (logout / account switch) the scheduler stops
 ///   for good and never runs the task again under the new identity.
 ///
@@ -81,6 +87,17 @@ class PollScheduler with WidgetsBindingObserver {
   int _failures = 0;
   Duration? _retryAfter;
 
+  /// The server's `Retry-After` from the last 503 (capped at [maxBackoff]): a floor under the ordinary backoff.
+  Duration? _serverWait;
+
+  /// Open from the last failure for its `Retry-After` (429, or 503 with a readable header), capped at [maxBackoff],
+  /// plus 0 to +[jitter] of that (never shorter than the server asked). A visible/resume trigger inside it waits for it
+  /// to close instead of running.
+  Timer? _window;
+
+  /// The visible/resume trigger that arrived inside [_window]: it runs when the window closes (if still active).
+  PollTrigger? _deferred;
+
   /// Consecutive failures since the last success (0 = healthy).
   int get failures => _failures;
   bool get isScheduled => _timer?.isActive ?? false;
@@ -108,7 +125,7 @@ class PollScheduler with WidgetsBindingObserver {
     if (!visible) {
       _cancel();
     } else if (_foreground) {
-      unawaited(_run(PollTrigger.visible));
+      _runOrDefer(PollTrigger.visible);
     }
   }
 
@@ -138,7 +155,7 @@ class PollScheduler with WidgetsBindingObserver {
       _cancel();
     } else if (_visible) {
       if (refreshOnResume) {
-        unawaited(_run(PollTrigger.resume));
+        _runOrDefer(PollTrigger.resume);
       } else {
         _schedule();
       }
@@ -158,8 +175,42 @@ class PollScheduler with WidgetsBindingObserver {
     return true;
   }
 
+  /// The catch-up run on becoming visible / returning to the foreground, except inside a 429/503 `Retry-After` window:
+  /// then it runs when the window closes, never earlier than the server asked.
+  void _runOrDefer(PollTrigger trigger) {
+    if (_window?.isActive ?? false) {
+      _cancel();
+      _deferred = trigger;
+      return;
+    }
+    unawaited(_run(trigger));
+  }
+
+  void _openWindow(Duration? wait) {
+    _closeWindow();
+    if (wait == null) return;
+    final capped = wait > maxBackoff ? maxBackoff : wait;
+    // 0 to +[jitter] on top (never less than the server asked), so the phones of one venue that were all deferred do
+    // not catch up in the same second when the window closes, exactly like the timer path's Retry-After jitter.
+    _window = Timer(capped + _scale(capped, _random.nextDouble() * jitter), () {
+      _window = null;
+      final trigger = _deferred;
+      _deferred = null;
+      if (trigger != null && _active && !_flight.isRunning && !isScheduled) {
+        unawaited(_run(trigger));
+      }
+    });
+  }
+
+  void _closeWindow() {
+    _window?.cancel();
+    _window = null;
+    _deferred = null;
+  }
+
   Future<void> _run(PollTrigger trigger, {bool queue = false}) {
     _cancel();
+    _deferred = null;
     if (_stopped || _identityChanged()) return Future.value();
     Future<void> body() async {
       if (_stopped || _identityChanged()) return;
@@ -168,6 +219,8 @@ class PollScheduler with WidgetsBindingObserver {
         if (_stopped || _identityChanged()) return;
         _failures = 0;
         _retryAfter = null;
+        _serverWait = null;
+        _closeWindow();
         onSuccess?.call();
       } catch (error) {
         if (_stopped || _identityChanged()) return;
@@ -175,10 +228,24 @@ class PollScheduler with WidgetsBindingObserver {
           final wait = error.retryAfter ?? defaultRetryAfter;
           // Never an immediate retry, whatever the header said.
           _retryAfter = wait < minRetryAfter ? minRetryAfter : wait;
+          _serverWait = null;
+          _openWindow(_retryAfter);
         } else {
           // An ordinary failure: back off from here; an older Retry-After no longer applies.
           _retryAfter = null;
           _failures++;
+          // Q3: a 503 that says when to come back is still a failure (same backoff), with the server's wait as a floor.
+          final serverWait = error is ApiException && error.statusCode == 503
+              ? error.retryAfter
+              : null;
+          _serverWait = serverWait == null
+              ? null
+              : serverWait > maxBackoff
+              ? maxBackoff
+              : serverWait < minRetryAfter
+              ? minRetryAfter
+              : serverWait;
+          _openWindow(_serverWait);
         }
         onError?.call(error);
       }
@@ -217,7 +284,13 @@ class PollScheduler with WidgetsBindingObserver {
       base = backedOff > maxBackoff ? maxBackoff : backedOff;
       if (base < interval) base = interval;
     }
-    return base + _scale(base, (_random.nextDouble() * 2 - 1) * jitter);
+    final delay = base + _scale(base, (_random.nextDouble() * 2 - 1) * jitter);
+    final serverWait = _serverWait;
+    if (serverWait != null && delay < serverWait) {
+      // Never earlier than the 503's Retry-After; the extra jitter spreads the recovery, as for a 429.
+      return serverWait + _scale(serverWait, _random.nextDouble() * jitter);
+    }
+    return delay;
   }
 
   static Duration _scale(Duration d, double factor) =>
@@ -233,6 +306,7 @@ class PollScheduler with WidgetsBindingObserver {
     if (_stopped) return;
     _stopped = true;
     _cancel();
+    _closeWindow();
     if (_started) WidgetsBinding.instance.removeObserver(this);
   }
 }
