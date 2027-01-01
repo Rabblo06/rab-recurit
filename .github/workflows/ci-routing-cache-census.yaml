@@ -1,0 +1,179 @@
+name: ci-routing-cache-census
+
+# Phase D-3 (owner 2027-01-01 03:05, H50 / Q-D5): the routing cache (WORKSPACE_METADATA_CACHE_ENABLED) measured OFF versus
+# ON, and the isolation suites run with it ON. NOT a required gate, and it must never be made one without the owner: it is
+# the measurement and the "abuse spec as the gate" evidence the owner asked for before the production default changes.
+#
+#   1. The statement census (auth-statement-census.integration.spec.ts, opt-in RUN_AUTH_CENSUS) twice on one disposable
+#      database built the owner-login way: every cache switch off (production's defaults before D-3), then ONLY
+#      WORKSPACE_METADATA_CACHE_ENABLED=true (METADATA_L1_CACHE_ENABLED stays off, owner rule). The compare step writes the
+#      per-request table (DB statements, transactions, DB->API bytes, Redis commands, wall ms) to the job summary and the
+#      artifact. Statement texts only, never parameters; Redis command names only, never keys or values.
+#   2. With the flag ON: the worker abuse spec (worker-operations-abuse-cases, H50's gate: a cached route binds the schema and
+#      row RLS plus core.current_org() must still hide another organisation's row), and the server routing and isolation
+#      suites (cache invalidation on every state change, every replica, L1 revocation, organisation / workspace isolation,
+#      the registry-missing refusals). Any failed or empty suite fails this job.
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/ci-routing-cache-census.yaml'
+      - 'packages/rab-server/src/__tests__/integration/auth-statement-census.integration.spec.ts'
+      - 'packages/rab-server/src/engine/core-modules/entity-cache/**'
+      - 'packages/rab-server/src/engine/core-modules/tenant/**'
+      - 'packages/rab-worker/src/__tests__/integration/worker-operations-abuse-cases.integration.spec.ts'
+  workflow_dispatch:
+
+# ci-perf-smoke.yaml's pattern: a newer push to a PR cancels that PR's older run; anything else is grouped by its commit.
+concurrency:
+  group: ci-routing-cache-census-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  census:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    services:
+      redis:
+        # redis:7-alpine index digest, equal to .github/ci-images/redis and ci-perf-smoke.yaml (Dependabot renews them)
+        image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+        ports: ['127.0.0.1:6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      NODE_ENV: test
+      DB_TARGET: local
+      REDIS_URL: redis://127.0.0.1:6379
+      EMAIL_DRIVER: LOGGER
+      # ci-worker.yaml: the production scheduler mode (env validation reads it; no suite boots main.ts).
+      WORKER_SCHEDULER: bullmq
+      # Every cache switch explicitly off unless a step turns one on; METADATA_L1 stays off in every step (owner rule).
+      AUTH_CONTEXT_CACHE_ENABLED: 'false'
+      USER_SESSION_CACHE_ENABLED: 'false'
+      CORE_ENTITY_CACHE_ENABLED: 'false'
+      WORKSPACE_METADATA_CACHE_ENABLED: 'false'
+      METADATA_L1_CACHE_ENABLED: 'false'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/yarn-install
+      - uses: ./.github/actions/restore-cache
+      # rab-server too: the Worker suites import @rab/server through its built dist (rab-worker jest.config.ts).
+      - name: Build the workspace libraries and rab-server
+        run: npx nx run-many -t build -p rab-shared,rab-emails,rab-server
+      - uses: ./.github/actions/disposable-postgres
+      - name: Build the test database the owner-login way (provider SQL, migrate child, head-state checks)
+        run: npx ts-node --transpile-only -P packages/rab-server/tsconfig.app.json packages/rab-server/src/database/typeorm/scripts/twenty-mode-check.ts ci-db
+        env:
+          TWENTY_PG_CONTAINER: disposable-postgres
+          TWENTY_CI_DB_FILE: ${{ runner.temp }}/test-database.env
+      - name: Census, routing cache OFF (every cache switch off)
+        env:
+          RUN_AUTH_CENSUS: 'true'
+          AUTH_CENSUS_OUT: ${{ runner.temp }}/census/census-routing-off.json
+        run: |
+          set -euo pipefail
+          set -a; source "${RUNNER_TEMP}/test-database.env"; set +a
+          eval "$(node packages/rab-server/src/database/typeorm/scripts/twenty-test-env.cjs "$OWNER_DB" --source bootstrap)"
+          unset TWENTY_MODE_TESTS CREWFLOW_OWNER_BOOTSTRAP_PASSWORD CREWFLOW_WORKER_BOOTSTRAP_PASSWORD CREWFLOW_APP_BOOTSTRAP_PASSWORD CREWFLOW_BOOTSTRAP_PASSWORD
+          npx nx run-many -t test -p rab-server --excludeTaskDependencies --skip-nx-cache --runInBand --testTimeout=600000 --output-style=stream \
+            '--testFile=auth-statement-census\.integration'
+          test -s "$AUTH_CENSUS_OUT" || { echo "the census did not run (no output file)" >&2; exit 1; }
+      - name: Census, routing cache ON (WORKSPACE_METADATA_CACHE_ENABLED=true only)
+        env:
+          RUN_AUTH_CENSUS: 'true'
+          WORKSPACE_METADATA_CACHE_ENABLED: 'true'
+          AUTH_CENSUS_OUT: ${{ runner.temp }}/census/census-routing-on.json
+        run: |
+          set -euo pipefail
+          set -a; source "${RUNNER_TEMP}/test-database.env"; set +a
+          eval "$(node packages/rab-server/src/database/typeorm/scripts/twenty-test-env.cjs "$OWNER_DB" --source bootstrap)"
+          unset TWENTY_MODE_TESTS CREWFLOW_OWNER_BOOTSTRAP_PASSWORD CREWFLOW_WORKER_BOOTSTRAP_PASSWORD CREWFLOW_APP_BOOTSTRAP_PASSWORD CREWFLOW_BOOTSTRAP_PASSWORD
+          npx nx run-many -t test -p rab-server --excludeTaskDependencies --skip-nx-cache --runInBand --testTimeout=600000 --output-style=stream \
+            '--testFile=auth-statement-census\.integration'
+          test -s "$AUTH_CENSUS_OUT" || { echo "the census did not run (no output file)" >&2; exit 1; }
+      - name: Compare OFF and ON
+        env:
+          CENSUS_DIR: ${{ runner.temp }}/census
+        run: |
+          set -euo pipefail
+          node - <<'NODE' | tee "${CENSUS_DIR}/compare.md" >> "$GITHUB_STEP_SUMMARY"
+          const fs = require('fs');
+          const dir = process.env.CENSUS_DIR;
+          const off = JSON.parse(fs.readFileSync(`${dir}/census-routing-off.json`, 'utf8'));
+          const on = JSON.parse(fs.readFileSync(`${dir}/census-routing-on.json`, 'utf8'));
+          if (off.switches.WORKSPACE_METADATA_CACHE_ENABLED !== false || on.switches.WORKSPACE_METADATA_CACHE_ENABLED !== true) throw new Error('the two runs did not use the intended routing-cache switch');
+          for (const r of [off, on]) for (const [k, v] of Object.entries(r.switches)) if (k !== 'WORKSPACE_METADATA_CACHE_ENABLED' && v) throw new Error(`${k} was on in a census run`);
+          const rows = [];
+          const sum = { off: { s: 0, t: 0, b: 0, r: 0, ms: 0 }, on: { s: 0, t: 0, b: 0, r: 0, ms: 0 } };
+          console.log('## Routing cache census: OFF vs ON (median of 5 warm samples per request)\n');
+          console.log('| Request | DB statements off | on | saved | Transactions off / on | DB->API bytes off | on | Redis commands off | on | Wall ms off | on |');
+          console.log('|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|');
+          for (const a of off.results) {
+            const b = on.results.find((x) => x.name === a.name);
+            if (!b) throw new Error(`missing in the ON run: ${a.name}`);
+            for (const [k, r] of [['off', a], ['on', b]]) { sum[k].s += r.wireStatements; sum[k].t += r.transactionCount; sum[k].b += r.dbToApiBytes; sum[k].r += r.redisCommands; sum[k].ms += r.wallMsMedian; }
+            console.log(`| ${a.name} | ${a.wireStatements} | ${b.wireStatements} | ${a.wireStatements - b.wireStatements} | ${a.transactionCount} / ${b.transactionCount} | ${a.dbToApiBytes} | ${b.dbToApiBytes} | ${a.redisCommands} | ${b.redisCommands} | ${a.wallMsMedian} | ${b.wallMsMedian} |`);
+            rows.push({ name: a.name, off: a, on: b });
+          }
+          const pct = (x, y) => (x ? ((100 * (x - y)) / x).toFixed(1) : '0.0');
+          console.log(`| **Total (${off.results.length} requests)** | **${sum.off.s}** | **${sum.on.s}** | **${sum.off.s - sum.on.s} (${pct(sum.off.s, sum.on.s)} %)** | ${sum.off.t} / ${sum.on.t} | ${sum.off.b} | ${sum.on.b} (${pct(sum.off.b, sum.on.b)} %) | ${sum.off.r} | ${sum.on.r} | ${sum.off.ms.toFixed(1)} | ${sum.on.ms.toFixed(1)} |`);
+          console.log('\nStatement classes that changed (last sample):\n');
+          for (const { name, off: a, on: b } of rows) {
+            const keys = [...new Set([...Object.keys(a.byClass), ...Object.keys(b.byClass)])].sort();
+            const diff = keys.filter((k) => (a.byClass[k] ?? 0) !== (b.byClass[k] ?? 0)).map((k) => `${k} ${a.byClass[k] ?? 0} -> ${b.byClass[k] ?? 0}`);
+            if (diff.length) console.log(`- ${name}: ${diff.join('; ')}`);
+          }
+          const redisOn = [...new Set(on.results.flatMap((r) => r.redisCommandNames))].sort();
+          console.log(`\nRedis commands seen with the routing cache on: ${redisOn.join(', ') || 'none'} (names only).`);
+          NODE
+      - name: Isolation suites with the routing cache ON (server)
+        if: success() || failure()
+        env:
+          WORKSPACE_METADATA_CACHE_ENABLED: 'true'
+        run: |
+          set -euo pipefail
+          set -a; source "${RUNNER_TEMP}/test-database.env"; set +a
+          eval "$(node packages/rab-server/src/database/typeorm/scripts/twenty-test-env.cjs "$OWNER_DB" --source bootstrap)"
+          unset TWENTY_MODE_TESTS CREWFLOW_OWNER_BOOTSTRAP_PASSWORD CREWFLOW_WORKER_BOOTSTRAP_PASSWORD CREWFLOW_APP_BOOTSTRAP_PASSWORD CREWFLOW_BOOTSTRAP_PASSWORD
+          mkdir -p "${RUNNER_TEMP}/suites"
+          status=0
+          npx nx run-many -t test -p rab-server --excludeTaskDependencies --skip-nx-cache --runInBand --testTimeout=180000 --output-style=stream \
+            '--testFile=(workspace-metadata-cache|workspace-routing-every-replica|core-entity-cache|metadata-l1-revocation|organisation-isolation|workspace-membership-abuse-cases|manager-workspace-abuse-cases|connection-pool-context-isolation|workspace-execution-context|workspace-command-runner|workspace-provisioning-owner-flow|storage-cleanup-correctness)\.integration' \
+            --json "--outputFile=${RUNNER_TEMP}/suites/isolation-server.json" || status=$?
+          node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));let bad=0;for(const t of r.testResults){const n=s=>t.assertionResults.filter(a=>a.status===s).length;const name=t.name.split(/[\\/]/).pop();console.log(`${t.status==="passed"&&n("passed")>0&&!n("failed")?"OK  ":"FAIL"} ${name} passed=${n("passed")} failed=${n("failed")} skipped=${n("pending")}`);if(t.status!=="passed"||!n("passed")||n("failed"))bad++}console.log(`suites=${r.numTotalTestSuites} failedSuites=${r.numFailedTestSuites} tests=${r.numTotalTests} failed=${r.numFailedTests}`);if(bad||r.numTotalTestSuites!==12)process.exit(1)' "${RUNNER_TEMP}/suites/isolation-server.json" || status=1
+          exit $status
+      - name: Worker abuse spec and routing refusals with the routing cache ON (H50's gate)
+        if: success() || failure()
+        env:
+          WORKSPACE_METADATA_CACHE_ENABLED: 'true'
+        run: |
+          set -euo pipefail
+          set -a; source "${RUNNER_TEMP}/test-database.env"; set +a
+          eval "$(node packages/rab-server/src/database/typeorm/scripts/twenty-test-env.cjs "$OWNER_DB" --source bootstrap)"
+          unset TWENTY_MODE_TESTS CREWFLOW_OWNER_BOOTSTRAP_PASSWORD CREWFLOW_WORKER_BOOTSTRAP_PASSWORD CREWFLOW_APP_BOOTSTRAP_PASSWORD CREWFLOW_BOOTSTRAP_PASSWORD
+          mkdir -p "${RUNNER_TEMP}/suites"
+          status=0
+          npx nx run-many -t test -p rab-worker --excludeTaskDependencies --skip-nx-cache --runInBand --testTimeout=180000 --output-style=stream \
+            '--testFile=(worker-operations-abuse-cases|workspace-not-ready-skip|report-email-cancellation-audit)\.integration' \
+            --json "--outputFile=${RUNNER_TEMP}/suites/isolation-worker.json" || status=$?
+          node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));let bad=0;for(const t of r.testResults){const n=s=>t.assertionResults.filter(a=>a.status===s).length;const name=t.name.split(/[\\/]/).pop();console.log(`${t.status==="passed"&&n("passed")>0&&!n("failed")?"OK  ":"FAIL"} ${name} passed=${n("passed")} failed=${n("failed")} skipped=${n("pending")}`);if(t.status!=="passed"||!n("passed")||n("failed"))bad++}console.log(`suites=${r.numTotalTestSuites} failedSuites=${r.numFailedTestSuites} tests=${r.numTotalTests} failed=${r.numFailedTests}`);if(bad||r.numTotalTestSuites!==3)process.exit(1)' "${RUNNER_TEMP}/suites/isolation-worker.json" || status=1
+          exit $status
+      # The census JSON (statement texts, no parameters; Redis command names, no keys) and the comparison only (the suite
+      # results stay on the runner: a failure message can quote fixture data). No API log, no seeded identity.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: routing-cache-census
+          path: ${{ runner.temp }}/census/
+          retention-days: 14
+          if-no-files-found: ignore
+      - uses: ./.github/actions/save-cache
+        if: always()
+      - name: Stop PostgreSQL
+        if: always()
+        run: docker rm -f disposable-postgres > /dev/null 2>&1 || true
