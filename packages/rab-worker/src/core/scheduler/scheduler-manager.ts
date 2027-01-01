@@ -282,7 +282,7 @@ function toNumber(value: unknown): number | undefined {
  */
 async function removePendingJobsOf(queue: Queue, schedulerId: string): Promise<void> {
   const prefix = `repeat:${schedulerId}:`;
-  for (const job of await queue.getJobs(['wait', 'paused', 'prioritized', 'delayed'])) {
+  for (const job of await queue.getJobs(['wait', 'prioritized', 'delayed'])) {
     if (job && (job.repeatJobKey === schedulerId || String(job.id).startsWith(prefix))) await job.remove().catch(() => undefined);
   }
 }

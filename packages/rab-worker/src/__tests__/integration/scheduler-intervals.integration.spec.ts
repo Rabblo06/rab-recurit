@@ -77,7 +77,7 @@ async function pending(redis: Redis, prefix: string) {
   const jobs: Array<{ queue: string; id: string; scheduler: string | undefined; state: string; dueAt: number }> = [];
   for (const name of SCAN_QUEUE_NAMES) {
     const q = new Queue(name, { connection: redis, prefix });
-    for (const state of ['delayed', 'wait', 'prioritized', 'paused'] as const) {
+    for (const state of ['delayed', 'wait', 'prioritized'] as const) {
       for (const job of await q.getJobs([state])) {
         if (job) jobs.push({ queue: name, id: String(job.id), scheduler: job.repeatJobKey, state, dueAt: job.timestamp + (job.delay ?? 0) });
       }

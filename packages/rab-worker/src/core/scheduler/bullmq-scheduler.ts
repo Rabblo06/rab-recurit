@@ -1,6 +1,6 @@
 import type { ClientConfig } from 'pg';
 import { Logger } from '@nestjs/common';
-import { DelayedError, Job, MetricsTime, UnrecoverableError, Worker } from 'bullmq';
+import { DelayedError, Job, JobSchedulerJobOptions, MetricsTime, UnrecoverableError, Worker } from 'bullmq';
 import * as os from 'node:os';
 import type Redis from 'ioredis';
 
@@ -199,7 +199,7 @@ export function createScanJobProcessor(deps: ScanJobProcessorDeps): (job: ScanJo
       const tickAt = typeof job.opts?.prevMillis === 'number' ? job.opts.prevMillis : Date.now();
       // The scheduler's REAL repeat interval when the job carries it (a scheduler not yet reconciled to a changed setting
       // still ticks at its old `every`); the backoff's skipped-tick counter keeps the sweep running whatever the cadence.
-      const every = job.opts?.repeat?.every;
+      const every = (job.opts as JobSchedulerJobOptions | undefined)?.repeat?.every;
       const everyMs = typeof every === 'number' && every > 0 ? every : intervalMs;
       if (!(await outbox.backoff.isDue(def, everyMs, tickAt))) {
         deps.runtime.noteTrigger?.(options);

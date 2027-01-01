@@ -1,4 +1,4 @@
-import { RedisConnection } from 'bullmq';
+import { BackendFactory, createRedisBackendFactory, RedisConnection, RedisQueueBackend } from 'bullmq';
 import Redis, { RedisOptions } from 'ioredis';
 
 /**
@@ -46,8 +46,7 @@ export function createQueueProducerConnection(url: string): Redis {
 }
 
 /**
- * The BullMQ connection wrapper for every producer Queue built on `createQueueProducerConnection` — pass it as the Queue's
- * third constructor argument (`new Queue(name, { connection }, ProducerRedisConnection)`, BullMQ's public extension point).
+ * The BullMQ connection wrapper for every producer Queue built on `createQueueProducerConnection`.
  *
  * Why (CI crash 2026-11-13, timer-trigger-queue.service.spec.ts "Redis down", and the same leak failing a sibling test):
  * BullMQ wraps the client in a RedisConnection whose readiness wait (`init()`) is still pending while Redis is down, and
@@ -58,16 +57,26 @@ export function createQueueProducerConnection(url: string): Redis {
  * whichever test is running at that moment fails with `connect ECONNREFUSED`). Timing-dependent: a disconnect between
  * attempts ('reconnecting') never emits 'end' and nothing happens, which is why it was flaky.
  *
- * An 'error' with nobody left to hear it is dropped here; while the Queue is open its own forwarder is attached and
- * errors still reach the Queue's listener. Nothing is lost: a producer's publish failures are reported by
- * `boundedPublish` to its caller, and the client's own 'error' events were already absorbed (createQueueProducerConnection).
+ * bullmq 6 guards that particular re-emit itself (it emits only when a listener is attached); this wrapper is kept so
+ * that ANY 'error' with nobody left to hear it is dropped, whichever code path emits it. While the Queue is open its own
+ * forwarder (through the Redis backend) is attached and errors still reach the Queue's listener. Nothing is lost: a
+ * producer's publish failures are reported by `boundedPublish` to its caller, and the client's own 'error' events were
+ * already absorbed (createQueueProducerConnection).
  */
-export class ProducerRedisConnection extends RedisConnection {
+export class ProducerRedisConnectionClass extends RedisConnection {
   override emit(event: string | symbol, ...args: unknown[]): boolean {
     if (event === 'error' && this.listenerCount('error') === 0) return false;
     return super.emit(event, ...args);
   }
 }
+
+/**
+ * The BackendFactory for every producer Queue: pass it as the Queue's third constructor argument
+ * (`new Queue(name, { connection }, ProducerRedisConnection)`). bullmq 6 replaced v5's third argument (a RedisConnection
+ * class) with a BackendFactory; `createRedisBackendFactory({ Connection })` is its public way to keep a custom connection
+ * class. The export keeps its v5 name so every call site, and the source scan that requires it, is unchanged.
+ */
+export const ProducerRedisConnection: BackendFactory<RedisQueueBackend> = createRedisBackendFactory({ Connection: ProducerRedisConnectionClass });
 
 /** ioredis states in which a command can only fail (a first connection in progress is waited for, bounded). */
 const DOWN_STATES = new Set(['reconnecting', 'close', 'end']);

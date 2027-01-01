@@ -1,12 +1,12 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 
-import { Queue, RedisConnection } from 'bullmq';
+import { createRedisBackendFactory, Queue, RedisConnection, RedisQueueBackend } from 'bullmq';
 import Redis from 'ioredis';
 import * as ts from 'typescript';
 
 import { AiTurnQueueService } from '../../modules/ai/services/ai-turn-queue.service';
-import { closeQueueProducer, createQueueProducerConnection, ProducerRedisConnection } from './queue-producer-connection';
+import { closeQueueProducer, createQueueProducerConnection, ProducerRedisConnection, ProducerRedisConnectionClass } from './queue-producer-connection';
 
 /**
  * CI crash 2026-11-13 (timer-trigger-queue.service.spec.ts "Redis down"; then a sibling test failing with a bare
@@ -21,15 +21,27 @@ import { closeQueueProducer, createQueueProducerConnection, ProducerRedisConnect
 const UNREACHABLE = 'redis://127.0.0.1:1';
 jest.setTimeout(30_000);
 
-type Wrapper = typeof RedisConnection;
+type Backend = typeof ProducerRedisConnection;
+
+/** bullmq 6: the RedisConnection wrapper lives in the Queue's Redis backend. */
+const wrapperOf = (queue: Queue): RedisConnection => (queue.getBackend() as RedisQueueBackend).connection;
 
 /**
- * BullMQ's plain wrapper, instrumented for the control only: records an 'error' emitted when nobody listens (which the plain
- * wrapper would throw as an uncaught exception — under Jest that fails whichever test is running, exactly the CI symptom)
- * and drops it so the control itself can report it.
+ * BullMQ's plain wrapper, instrumented for the control only. It records two things:
+ *  - `unheard`: an 'error' emitted when nobody listens. bullmq 5 emitted exactly one here (the ECONNREFUSED of the readiness
+ *    wait), which Node throws as an uncaught exception: the CI symptom. bullmq 6 guards that re-emit itself;
+ *  - `waitRejections`: the rejection of the wrapper's readiness wait, i.e. the failure that bullmq 5 re-emitted. Seeing it
+ *    proves the forced race really reaches the failure point, whichever bullmq version handles it.
+ * An unheard 'error' is dropped so the control itself can report it.
  */
 const unheard: unknown[] = [];
+const waitRejections: unknown[] = [];
 class RecordingPlainConnection extends RedisConnection {
+  constructor(...args: ConstructorParameters<typeof RedisConnection>) {
+    super(...args);
+    (this as unknown as { initializing: Promise<unknown> }).initializing.catch((error: unknown) => waitRejections.push(error));
+  }
+
   override emit(event: string | symbol, ...args: unknown[]): boolean {
     if (event === 'error' && this.listenerCount('error') === 0) {
       unheard.push(args[0]);
@@ -43,9 +55,9 @@ class RecordingPlainConnection extends RedisConnection {
  * The forced race. With ProducerRedisConnection an escaped error would be an uncaught exception, which Jest reports as a
  * failure of the running test — so a passing test is the proof that nothing escaped.
  */
-async function forcedShutdownRace(Connection: Wrapper): Promise<void> {
+async function forcedShutdownRace(backend: Backend): Promise<void> {
   const connection = createQueueProducerConnection(UNREACHABLE);
-  const queue = new Queue('producer-connection-race', { connection }, Connection);
+  const queue = new Queue('producer-connection-race', { connection }, backend);
   queue.on('error', () => undefined); // what every producer service does
   await raceShutdown(connection, () => queue.close());
 }
@@ -115,11 +127,15 @@ function productionSources(packagesRoot: string): string[] {
 
 describe('ProducerRedisConnection (producer queues never leak an unhandled Redis error)', () => {
 
-  it('control: with BullMQ\'s wrapper the forced shutdown race emits the ECONNREFUSED with no listener (the CI crash)', async () => {
+  it('control: with BullMQ\'s wrapper the forced shutdown race reaches the failure (the readiness wait rejects with ECONNREFUSED after close)', async () => {
     unheard.length = 0;
-    await forcedShutdownRace(RecordingPlainConnection);
-    expect(unheard).toHaveLength(1);
-    expect((unheard[0] as NodeJS.ErrnoException).code).toBe('ECONNREFUSED');
+    waitRejections.length = 0;
+    await forcedShutdownRace(createRedisBackendFactory({ Connection: RecordingPlainConnection }));
+    // The race is really reached: the readiness wait failed with the ECONNREFUSED that bullmq 5 re-emitted (the CI crash).
+    expect(waitRejections).toHaveLength(1);
+    expect((waitRejections[0] as NodeJS.ErrnoException).code).toBe('ECONNREFUSED');
+    // bullmq 6 no longer re-emits it with nobody listening. If a future bullmq regresses, ProducerRedisConnection still drops it.
+    expect(unheard).toEqual([]);
   });
 
   it('with ProducerRedisConnection the same race leaks nothing (repeated; an escape would fail this test)', async () => {
@@ -132,7 +148,7 @@ describe('ProducerRedisConnection (producer queues never leak an unhandled Redis
     const queue = new Queue('producer-connection-forward', { connection }, ProducerRedisConnection);
     const seen: Error[] = [];
     queue.on('error', (error) => seen.push(error));
-    const wrapper = (queue as unknown as { connection: RedisConnection }).connection;
+    const wrapper = wrapperOf(queue);
     wrapper.emit('error', new Error('forwarded'));
     expect(seen.map((e) => e.message)).toContain('forwarded');
     await closeQueueProducer(queue, connection);
@@ -143,7 +159,7 @@ describe('ProducerRedisConnection (producer queues never leak an unhandled Redis
     for (let i = 0; i < 3; i++) {
       const service = new AiTurnQueueService({ get: (key: string) => (key === 'REDIS_URL' ? UNREACHABLE : undefined) } as never);
       const internals = service as unknown as { connection: Redis; queue: Queue };
-      expect((internals.queue as unknown as { connection: unknown }).connection).toBeInstanceOf(ProducerRedisConnection);
+      expect(wrapperOf(internals.queue)).toBeInstanceOf(ProducerRedisConnectionClass);
       await raceShutdown(internals.connection, () => internals.queue.close());
     }
   });

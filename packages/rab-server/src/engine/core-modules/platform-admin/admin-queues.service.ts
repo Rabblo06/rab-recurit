@@ -44,7 +44,7 @@ interface QueueDefinition {
 export interface AdminQueueSummary {
   name: string;
   kind: QueueKind;
-  counts: Partial<Record<'failed' | 'active' | 'waiting' | 'delayed' | 'completed' | 'paused' | 'prioritized', number>> | null;
+  counts: Partial<Record<'failed' | 'active' | 'waiting' | 'delayed' | 'completed' | 'prioritized', number>> | null;
   actions: { retry: readonly AdminJobState[]; delete: readonly AdminJobState[]; lockedReason: string | null };
 }
 
@@ -118,7 +118,8 @@ export interface AdminJobActionResult {
 }
 
 const STATES: readonly AdminJobState[] = ['failed', 'active', 'waiting', 'delayed', 'completed'];
-const COUNT_STATES = ['failed', 'active', 'waiting', 'delayed', 'completed', 'paused', 'prioritized'] as const;
+// bullmq 6 has no 'paused' job state: a paused queue's jobs stay in 'waiting' and are counted there.
+const COUNT_STATES = ['failed', 'active', 'waiting', 'delayed', 'completed', 'prioritized'] as const;
 const LOOP_KEY = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const STAT_LAST_KEY = /^last[A-Z][A-Za-z0-9]{0,62}At$/;
 
