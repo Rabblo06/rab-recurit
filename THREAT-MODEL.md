@@ -20708,3 +20708,46 @@ payslip was registered. That time is already shown as the document date and vers
   - *Window-close jitter:* the deferred catch-up run waits the server's value (capped at 5 min) plus 0 to +20 %, never
     less, so the phones of one venue that were all deferred do not catch up in the same second. The 5 min cap and the
     2^failures ladder are unchanged. Test: random 0 / .5 / .999999 run at 90 / 99 / 108 s for a 90 s `Retry-After`.
+
+## 2027-01-01 — Sign-out also clears the site's storage: `Clear-Site-Data: "cache", "storage"` (owner H113 (b), directive 1 Jan 22:00; #527 review Low-1; branch fix/h113-clear-site-data-storage; server only, no SQL)
+
+- **Surface:** `POST /rest/v1/auth/logout` (`auth.controller.ts` `clearSignInCookies`, used by the healthy sign-out and by
+  the 503 `SIGN_OUT_CACHE_NOT_CLEARED` answer). The header was `"cache"` only; it is now `"cache", "storage"`.
+- **Why:** since #527 the web app keeps an allow-listed copy of a few answers in IndexedDB (user id, roles,
+  `isPlatformAdmin`, capability flags, workspace name) for up to 24 h. `"cache"` never touches IndexedDB or
+  localStorage, so the wipe on sign-out rested on the page's own `discard()` and its localStorage note. On a browser
+  where the page unloads before that clear finishes and the note cannot be written, the record stayed on disk after an
+  explicit sign-out (data at rest; the next load still evicted it before anything was drawn).
+- **Rule:** the browser now applies the wipe itself when the logout answer arrives, before the page's reload:
+  localStorage, sessionStorage, IndexedDB, Cache Storage and service-worker registrations for this origin. The API is
+  same-origin in production (`api-base-url.ts`: `/rest/v1` on the page's own host), so the header reaches the web app's
+  storage. Cookies are still cleared by name (unchanged); `"cookies"` and `"*"` are deliberately not sent, because they
+  reach the whole registrable domain and would also sign the browser out of every other workspace host. The client
+  wipe (`discard()`, the note, `sessionStorage.clear()`) stays as it is: the header is a second, independent path.
+  The staff and venue phone apps ignore the header.
+- **User-visible change (accepted with (b)):** these device-only preferences are also gone after a sign-out on that
+  browser: `theme` (the sign-in page shows the system theme; the saved preference comes back from the server after
+  sign-in), `interfaceScale` (compact / comfortable text size: localStorage only, so it goes back to default until set
+  again), `crewflow:last-sign-in-method:v1` (the sign-in page no longer opens straight on the email step) and
+  `cf-admin-tab` (the admin panel opens on its first tab). No email address, token or other secret was ever kept there.
+  rab-front registers no service worker today.
+- **Actor → action → consequence considered:** *a later user of a shared device, after the owner signed out:* the saved
+  record is gone by the time the sign-in page loads, even if the page's own clear was cut off; *a sign-out whose
+  session-cache delete failed (503):* same header, the session is already revoked in PostgreSQL; *a logout refused
+  before anything is revoked (an invalid refresh token):* no cookie clear and no header, the person is still signed in.
+- **Sign-out paths that do NOT send the header (unchanged, listed for the owner):** `POST /auth/mfa/disable` (ends every
+  session and clears the cookies; the web client then runs `clearSessionAndRedirect`, so the client wipe runs);
+  the login hand-over refusal (`POST /auth/login-handoff/exchange`, H142 b2, clears the cookies); `POST
+  /profile/sessions/logout-all` (not called by the web app; no cookie clear); a session ended by the server (password
+  reset, an admin ending sessions, expiry): the browser learns of it from a 401 and only the client wipe runs.
+- **Twenty reference (behaviour only, no code copied):** Twenty's sign-out (`useAuth.ts` `clearSession`) clears
+  sessionStorage and a fixed list of session localStorage keys plus its metadata store in the page, and its server
+  sends no `Clear-Site-Data`. Crewflow keeps the same client-side wipe and adds the server directive, which also covers
+  the case where the page's JavaScript never finishes; unlike Twenty it also drops device-only preferences (above).
+- **Residual:** browsers without Clear-Site-Data support (older Safari) rely on the client wipe alone, as before. The
+  header applies to the origin that received the logout answer only: signing out on one workspace host leaves another
+  workspace host's storage to that host's own sign-out or probation.
+- **Tests:** `sign-out-clear-site-data.spec.ts` (the real controller: a sign-out sends exactly `"cache", "storage"`
+  once, never `"cookies"` or `"*"`; a logout refused before any revoke sends no header and clears no cookie);
+  `logout-cache-not-cleared.spec.ts` and `user-session-redis-cache.integration.spec.ts` (the 503 path sends both);
+  `cache-control-headers.integration.spec.ts` (the real HTTP answer: 204, `no-store`, `"cache", "storage"`).

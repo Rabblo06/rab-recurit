@@ -449,7 +449,9 @@ export class AuthController {
       response.clearCookie(legacyAuthCookieName('session'), legacyAuthCookieClearOptions('session', mode));
     }
     // WB3/H24: the browser drops what it cached for this site (the `private, no-cache` API answers, the static files).
-    response.setHeader('Clear-Site-Data', '"cache"');
+    // Owner H113 (b): and its storage (localStorage, sessionStorage, IndexedDB with the saved query cache, service
+    // workers), so the sign-out wipe no longer rests on the page's own JavaScript alone. Cookies are cleared above.
+    response.setHeader('Clear-Site-Data', '"cache", "storage"');
   }
 
   @MobileApplication()

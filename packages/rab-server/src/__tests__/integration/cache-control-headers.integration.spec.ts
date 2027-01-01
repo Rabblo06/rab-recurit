@@ -19,7 +19,7 @@ import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
  * Owner H24 (corrected 23 Dec 2026 11:05) on the real app: `no-store` on sign-in / sign-out / refresh / MFA / password
  * reset, account, security and admin settings, payroll, timesheets, attendance, staff personal details, every response
  * that sets a cookie and every error; `private, no-cache` plus an ETag on everything else, so an unchanged polled answer
- * is a 304 (#439). Sign-out still sends `Clear-Site-Data: "cache"`.
+ * is a 304 (#439). Sign-out sends `Clear-Site-Data: "cache", "storage"` (owner H113 b).
  */
 const RUN = integrationTestDatabaseReady();
 const describeIfDb = RUN ? describe : describe.skip;
@@ -135,7 +135,7 @@ describeIfDb('H24: Cache-Control of every API response', () => {
     expect([head.headers['cache-control'], options.headers['cache-control']]).toEqual([PRIVATE_NO_CACHE, NO_STORE]);
   });
 
-  it('sign-in (sets cookies), refresh and sign-out are no-store; sign-out sends Clear-Site-Data: "cache"', async () => {
+  it('sign-in (sets cookies), refresh and sign-out are no-store; sign-out sends Clear-Site-Data: "cache", "storage" (H113 b)', async () => {
     const login = await factory.loginRaw(manager, { applicationTarget: 'manager_web' });
     expect({ status: login.status, cookies: (login.headers['set-cookie']?.length ?? 0) > 0, cacheControl: login.headers['cache-control'] }).toEqual({
       status: 200,
@@ -149,7 +149,7 @@ describeIfDb('H24: Cache-Control of every API response', () => {
     const logout = await http().post('/rest/v1/auth/logout').set('Authorization', `Bearer ${own}`).send({});
     expect({ status: logout.status, clearSiteData: logout.headers['clear-site-data'], cacheControl: logout.headers['cache-control'] }).toEqual({
       status: 204,
-      clearSiteData: '"cache"',
+      clearSiteData: '"cache", "storage"',
       cacheControl: NO_STORE,
     });
   });

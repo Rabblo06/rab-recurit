@@ -98,7 +98,7 @@ describe('sign-out when the session-cache delete fails (owner H153)', () => {
     expect(error).toBeInstanceOf(SignOutCacheNotClearedException);
     expect((error as SignOutCacheNotClearedException).getResponse()).toMatchObject({ code: SIGN_OUT_CACHE_NOT_CLEARED });
     expect(response.clearCookie).toHaveBeenCalledTimes(2);
-    expect(response.setHeader).toHaveBeenCalledWith('Clear-Site-Data', '"cache"');
+    expect(response.setHeader).toHaveBeenCalledWith('Clear-Site-Data', '"cache", "storage"');
   });
 
   it('any other logout error clears nothing (unchanged behaviour)', async () => {

@@ -525,7 +525,7 @@ describeIfDb('Redis checkpoint — UserSession cache (integration)', () => {
         expect(res.body).toMatchObject({ code: 'SIGN_OUT_CACHE_NOT_CLEARED' });
         const cleared = ((res.headers['set-cookie'] as unknown as string[] | undefined) ?? []).map((c) => c.split(';')[0]);
         expect(cleared).toEqual(expect.arrayContaining([`${WEB_SESSION_COOKIE_NAME}=`, 'rab_rt=']));
-        expect(res.headers['clear-site-data']).toBe('"cache"');
+        expect(res.headers['clear-site-data']).toBe('"cache", "storage"');
         expect((await meWith(session.cookie)).status).toBe(401); // revoked in PostgreSQL either way
       });
 
