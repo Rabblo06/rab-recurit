@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { newRowId } from '../../../engine/utils/new-row-id';
 
 import {
   AI_RESIDENCY_STATE_MESSAGE,
@@ -430,7 +430,7 @@ export class AiConversationService {
     });
     if (replay) return replay;
 
-    const turnId = randomUUID();
+    const turnId = newRowId();
     const day = utcDay();
     // The level's per-step output cap bounds every step, so it bounds the turn's reservation too.
     // 4w (D9, PROVISIONAL — owner decision flagged): the skill allowance is reserved when the question TAGS skills (their
