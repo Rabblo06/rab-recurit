@@ -164,5 +164,24 @@ for (const theme of ['light', 'dark'] as const) {
       await expect(page.getByText('Cost 80 %')).toBeVisible();
       await expect(table).toHaveScreenshot(`u7-admin-usage-${theme}.png`, { animations: 'disabled', maxDiffPixelRatio: 0.01 });
     });
+
+    test('BUG-025 Models at 390 px: the page never scrolls sideways; the tables and tabs scroll in their own box', async ({ page }) => {
+      await page.setViewportSize({ width: 390, height: 810 });
+      await open(page, theme);
+      await page.goto(`${WEB}/settings/ai?tab=models`);
+      await settle(page);
+      await expect(page.getByRole('heading', { name: 'Model catalogue' })).toBeVisible();
+      const widths = await page.evaluate(() => ({
+        page: document.documentElement.scrollWidth,
+        view: document.documentElement.clientWidth,
+        tables: Array.from(document.querySelectorAll('.ai-models-table')).map((el) => ({ box: el.clientWidth, content: el.scrollWidth, scrolls: getComputedStyle(el).overflowX })),
+      }));
+      expect(widths.page).toBeLessThanOrEqual(widths.view);
+      expect(widths.tables.length).toBeGreaterThanOrEqual(2);
+      for (const t of widths.tables) {
+        expect(t.box).toBeLessThanOrEqual(widths.view);
+        expect(t.scrolls).toBe('auto');
+      }
+    });
   });
 }
