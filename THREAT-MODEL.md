@@ -20575,3 +20575,60 @@ payslip was registered. That time is already shown as the document date and vers
   auth-context hit reports no session deadlines, so the session-snapshot cache (`USER_SESSION_SNAPSHOT_CACHE_ENABLED`, off) never
   fills and its S6-2 re-check never runs (session-snapshot-cache Bearer and S6-2). These specs are unchanged and pass with the
   default off; (1) alone would not fix (2) or (3).
+
+## 2026-12-27 — Staff app polls honour a 503's Retry-After as a floor under the backoff (B1, Phase B, owner Q3 approved 2026-12-27 22:40)
+
+- **Surface:** `packages/rab-mobile/lib/core/api/api_client.dart` (a 503 response, or a 503 refresh, now carries its
+  parsed `Retry-After` on `ApiException.retryAfter`; nothing else changes), `lib/core/polling/poll_scheduler.dart`.
+- **Rule:** a poll that fails with 503 and a readable `Retry-After` (RATE_LIMIT_UNAVAILABLE sends 5 s; realtime shutting
+  down; auth unavailable) is still an ordinary failure (same ×2 backoff, same failure count), but the next poll is never
+  earlier than the server's value. The value is untrusted input: floored at 1 s (`parseRetryAfter`) and capped at the
+  scheduler's existing `maxBackoff` (5 min), so a bad or hostile header can neither park polling nor make it faster than
+  the backoff. Any other status, or a 503 without a readable header, keeps the current backoff exactly. 429 handling is
+  unchanged. No limit, retry count or timeout changes; no session is touched (a 503 never signs anyone out, CF-19).
+- **Actor → action → consequence considered:** *a proxy or attacker in the path sends `Retry-After: 999999999` on a 503:*
+  the phone waits at most 5 min (the same as today's backoff ceiling) and then polls; *a short `Retry-After: 1`:* the
+  ordinary backoff applies (never a retry storm); *garbage:* ignored, ordinary backoff.
+- **Tests:** `poll_scheduler_test.dart` (longer wait honoured then cleared by success; shorter one never speeds polling;
+  huge one capped at 5 min; no header, and a 500 with one, keep the ordinary backoff; a later failure drops the old wait;
+  a 429 after a 503 uses its own Retry-After); `api_client_resilience_test.dart` (503 `5` → 5 s; garbage or empty → none;
+  `-3`/`0` → 1 s floor; 500/502 → none; a refresh 503 carries it and keeps the tokens; 429 unchanged).
+- **2027-01-01 update (owner decision 1 Jan 16:00; main merged in):**
+  - *Backoff, unchanged:* doubling factors 2/4/8/16 × the poll interval (30 s → 60/120/240 s, then the 5 min cap),
+    ±20 % jitter, reset by a success; the 503 `Retry-After` is only a floor under that step, capped at the same 5 min.
+  - *P1-C, the renewal path:* a poll whose access token expired refreshes through `ApiClient`'s single-flight
+    `/auth/refresh`. A 503 there throws `ApiException(503, retryAfter)` out of the poll (the same floor applies to the next
+    poll); it never clears a token and never calls `onSessionExpired` (only 401/403 on the refresh ends a session), and
+    the poll request is not replayed, so one poll sends at most one refresh. The realtime make-before-break refresh
+    (`refreshAccessTokenAhead`) keeps its current stream on a 5xx and tries again at most once per half token lifetime.
+    The realtime 401 path (`_refreshOnceThenRetry`) stops realtime for that session on any refresh failure, including a
+    503; that is unchanged here and polling carries on (noted to the lead, not in this PR).
+  - *Reference re-check (behaviour only, no code copied):* matrix-js-sdk `calculateRetryBackoff` backs off
+    `1000 × 2^attempt` (2/4/8/16 s, then gives up) and, for a rate-limit error, waits the server's `Retry-After`
+    (header first, seconds or HTTP-date; an unreadable value falls back to the computed backoff). element-android
+    `executeRequest` waits the server's retry delay on a limit error and gives up if it exceeds its own maximum. Crewflow
+    keeps polling (it never gives up), so it waits max(backoff step, server value), with the server value capped at the
+    existing 5 min maximum, and never retries earlier than the server asked. Matrix applies this only to 429 /
+    `M_LIMIT_EXCEEDED`; Crewflow also applies it to a 503, because RFC 9110 §10.2.3 defines `Retry-After` on 503.
+  - *New tests:* `api_client_resilience_test.dart` (a 503 HTTP-date → the time until it, a past date → 1 s, `1.5`
+    → none; a refresh 503 with seconds or an HTTP-date carries the wait, one refresh only, no sign-out, tokens kept);
+    `poll_scheduler_test.dart` (six 503s with a 5 s `Retry-After` → 60/120/240/300/300/300 s; a 100 s value lifts only
+    step 1; exactly 5 min honoured, longer capped at 5 min).
+  - *Catch-up runs inside the window (same class as the web gap found on #597; lead decision 1 Jan):* becoming visible
+    again (`setVisible(true)`) or returning to the foreground (`refreshOnResume`) used to run the poll at once, even
+    inside a 429 or 503 `Retry-After` window. Now a window opens at the failure for the server's value (capped at 5 min)
+    and such a trigger is deferred to the moment it closes (once, and only if the screen is still visible and in the
+    foreground). A success, or a failure without a readable value, closes it. Tests: visible inside a 503 window, resume
+    inside a 429 window, hidden again before it closes, no window without a header, pull to refresh still runs now.
+  - *Known limits, not in this PR:* (1) `schedule_clock_screen.dart` does its own resume refresh (offers, attendance,
+    history, team; `refreshOnResume: false`) with no view of any window: an attendance screen, so it goes after the
+    deploy with the owner. (2) Pull to refresh (`refreshNow` and the screens' `onRefresh`) is the person's own action and
+    still sends inside a window. (3) Realtime-event refreshes (`realtimeRefreshesFor`) call the providers' reads whatever
+    a poll's window says. (4) Offline sync waits out a 429 `Retry-After` but not a 503's (the same as the iPhone G3; sent
+    to the owner as H240). (5) `VenueManagerShell` (`venue_manager_screens.dart:263-270`) runs its own full
+    `VenueManagerProvider.refresh` on resume through a `ResumeGate`, outside any poll's window. (6) `ShiftStatusControl`
+    (`shift_status_control.dart:35`, audit F3) reloads `/offers/mine` on resume through its own `ResumeGate`, outside any
+    window. `ApiClient` itself has no 5xx retry layer: its only replay is one refresh-and-retry on a 401.
+  - *Window-close jitter:* the deferred catch-up run waits the server's value (capped at 5 min) plus 0 to +20 %, never
+    less, so the phones of one venue that were all deferred do not catch up in the same second. The 5 min cap and the
+    2^failures ladder are unchanged. Test: random 0 / .5 / .999999 run at 90 / 99 / 108 s for a 90 s `Retry-After`.
