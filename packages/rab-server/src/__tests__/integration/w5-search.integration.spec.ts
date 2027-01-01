@@ -178,7 +178,8 @@ describeIfDb('wave 5: ranked search (integration)', () => {
     expect(role.status).toBe(201);
     const address = `member-${randomUUID().slice(0, 8)}@example.test`;
     const sent = await http().post('/rest/v1/member-invitations').set(auth(tokenA)).send({ emails: [address], roleId: role.body.id });
-    expect(sent.status).toBe(200);
+    // BUG-044: on failure, print the body too (a 503's code names the fail-closed path; Nest's TestingLogger drops warnings).
+    expect({ status: sent.status, body: sent.body }).toMatchObject({ status: 200 });
     const [inv] = await admin.query(`SELECT id FROM core.member_invitation WHERE email = $1 ORDER BY created_at DESC LIMIT 1`, [address]);
     const [mail] = await admin.query(`SELECT rendered_html FROM core.email_outbox WHERE member_invitation_id = $1 ORDER BY created_at DESC LIMIT 1`, [inv.id]);
     const raw = decodeURIComponent(/accept-invitation\?token=([A-Za-z0-9_\-%]+)/.exec(mail.rendered_html as string)![1]!);
