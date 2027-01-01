@@ -337,6 +337,19 @@ function summarize(findings, { accepted = false, baseOps = 0, headOps = 0 } = {}
   return lines.join('\n') + '\n';
 }
 
+// GitHub workflow commands: the data after `::` must escape `%`, CR and LF (`%25`, `%0D`, `%0A`), or a path, field name or
+// message the pull request author chose could end the line and start a command of its own (`::add-mask::`, a forged
+// `::error::`, ...). `%` first, so the escapes themselves are not escaped again.
+const escapeWorkflowData = (s) => String(s).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
+
+/** The annotation lines for the first `max` breaking findings: one line each, every author-controlled part escaped. */
+function annotations(findings, { accepted = false, max = 10 } = {}) {
+  return findings
+    .filter((f) => f.level === 'breaking')
+    .slice(0, max)
+    .map((f) => `::${accepted ? 'warning' : 'error'} title=API breaking change::${escapeWorkflowData(`${f.operation}: ${f.message}`)}\n`);
+}
+
 function main() {
   let args;
   let base;
@@ -355,10 +368,10 @@ function main() {
   if (args.summary) fs.writeFileSync(args.summary, summary);
   process.stdout.write(summary);
   const breaking = findings.filter((f) => f.level === 'breaking');
-  for (const f of breaking.slice(0, 10)) process.stdout.write(`::${args.acceptBreaking ? 'warning' : 'error'} title=API breaking change::${f.operation}: ${f.message}\n`);
+  for (const line of annotations(findings, { accepted: args.acceptBreaking })) process.stdout.write(line);
   process.exit(breaking.length && !args.acceptBreaking ? 1 : 0);
 }
 
 if (require.main === module) main();
 
-module.exports = { compare, summarize, operations };
+module.exports = { compare, summarize, operations, annotations, escapeWorkflowData };

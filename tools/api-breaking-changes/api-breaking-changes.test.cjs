@@ -14,7 +14,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
-const { compare, summarize } = require('./compare-openapi.cjs');
+const { compare, summarize, annotations, escapeWorkflowData } = require('./compare-openapi.cjs');
 
 const REPO = path.resolve(__dirname, '../..');
 const MODULES_ROOT = process.env.API_BC_MODULES_ROOT ? path.resolve(process.env.API_BC_MODULES_ROOT) : REPO;
@@ -31,6 +31,25 @@ const op = ({ body, response, status = '200', params, mobile, security = true, m
   responses: { [status]: { description: 'Success', ...(response ? { content: { 'application/json': { schema: response } } } : {}) } },
 });
 const codes = (findings, level) => findings.filter((f) => !level || f.level === level).map((f) => f.code).sort();
+
+test('annotations escape %, CR and LF in author-controlled text, so a finding cannot start a workflow command of its own', () => {
+  assert.equal(escapeWorkflowData('a%b\rc\nd'), 'a%25b%0Dc%0Ad');
+  assert.equal(escapeWorkflowData('%0A'), '%250A', 'an already-escaped sequence is escaped again, not decoded');
+  const evil = [
+    { level: 'breaking', operation: 'GET /a\n::add-mask::x', apps: ['web'], message: 'field `x\r\n::error::forged` removed (100%)' },
+    { level: 'breaking', operation: 'GET /b%0A::warning::y', apps: ['web'], message: 'plain' },
+    { level: 'warning', operation: 'GET /c\n::error::z', apps: ['web'], message: 'not breaking: no annotation' },
+  ];
+  const lines = annotations(evil);
+  assert.deepEqual(lines, [
+    '::error title=API breaking change::GET /a%0A::add-mask::x: field `x%0D%0A::error::forged` removed (100%25)\n',
+    '::error title=API breaking change::GET /b%250A::warning::y: plain\n',
+  ]);
+  for (const line of lines) assert.equal(line.split(/\r|\n/).filter(Boolean).length, 1, 'exactly one line per annotation');
+  assert.match(annotations(evil, { accepted: true })[0], /^::warning title=API breaking change::GET \/a%0A/);
+  const many = Array.from({ length: 12 }, (_, i) => ({ level: 'breaking', operation: `GET /${i}`, apps: ['web'], message: 'm' }));
+  assert.equal(annotations(many).length, 10);
+});
 
 test('identical documents: no finding', () => {
   const d = doc({ '/a/{id}': { get: op({ response: obj({ id: { type: 'string' } }, ['id']), mobile: ['staff_app'] }) } });
