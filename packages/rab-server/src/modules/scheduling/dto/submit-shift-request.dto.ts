@@ -3,7 +3,7 @@ import { Transform, Type } from 'class-transformer';
 import { Matches, IsArray, ValidateNested, ArrayMaxSize, ArrayMinSize, ArrayUnique, IsDateString, IsInt, IsOptional, IsString, IsUUID, Max, MaxLength, Min } from 'class-validator';
 
 export class RequestedStaffTimeDto {
-  @IsUUID('4') staffProfileId!: string;
+  @IsUUID() staffProfileId!: string;
   @IsOptional()
   @IsInt()
   @Min(0)
@@ -63,7 +63,7 @@ export class SubmitShiftRequestDto extends WithAvailabilityAcknowledgementsDto {
   @Max(500)
   staffRequired!: number;
 
-  @IsUUID('4', { each: true })
+  @IsUUID('all', { each: true })
   @ArrayUnique()
   @ArrayMinSize(1)
   @ArrayMaxSize(500)

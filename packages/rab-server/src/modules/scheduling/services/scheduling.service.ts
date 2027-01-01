@@ -6,6 +6,8 @@ import { ListSentShiftsDto, SentShiftView } from '../dto/list-sent-shifts.dto';
 import { isJobRoleInScope } from '../utils/job-role-scope';
 import { assertPayRateSet, PayRateRequiredException } from '../utils/pay-rate-rules';
 import { utcDayRange } from '../utils/utc-day-range';
+import { closeShiftGate, lockShiftRow } from '../utils/complete-shift-if-settled';
+import { lockOrShiftBusy } from '../utils/shift-busy';
 import { markShiftRateResolved } from '../../staff/services/staff-role-rate-resolution';
 import { validateAssignmentTime, effectiveAssignmentBreakMinutes, assignmentEnvelope, defaultAssignmentTime } from '../utils/assignment-time';
 import { resolveVenueOfferStatus } from '../../offer/services/venue-offer-presentation';
@@ -56,6 +58,7 @@ import { ShiftParty } from '../entities/shift-party.entity';
 import { ShiftStaffRole } from '../entities/shift-staff-role.entity';
 import { resolvePayRate, resolveRequestRolePayRate } from '../utils/resolve-pay-rate';
 import { REQUEST_ROLE_UNPRICED } from '../utils/staff-role';
+import { VENUE_MANAGER_LIST_DAYS_BACK } from '../constants/venue-manager-list-window';
 import { SHIFT_PARTY_NAME_MAX } from '../../../database/typeorm/core/shift-party-staff-role-sql';
 import { VenueService } from '../../venue/services/venue.service';
 import { AvailabilityService } from './availability.service';
@@ -539,7 +542,11 @@ export class SchedulingService {
       // Row lock first, then the compare-and-set on the values read above (rotate-shift-qr.sql.ts): a concurrent rotation
       // or status change is a clean 409, and a rotation that waited on the pre-shift report's lock writes its updated_at
       // after that report's generation stamp, so the report is regenerated with the new QR (QR review M1).
-      const [locked] = (await manager.query(rotateShiftQrLockSql(manager), [id])) as Array<{ id: string; not_ended: boolean | null }>;
+      // H154 B1 (SQL-REVIEW §157): close the shift gate first, so no clock-in that starts from now on is admitted with the
+      // QR this rotation revokes; it waits only for the clock-ins already in flight.
+      // H154 A0: a rotation that waits out the statement timeout behind a clock-in rush is a clean 409 SHIFT_BUSY, not a 500.
+      await lockOrShiftBusy(() => closeShiftGate(manager, ctx.organisationId!, id));
+      const [locked] = (await lockOrShiftBusy(() => manager.query(rotateShiftQrLockSql(manager), [id]))) as Array<{ id: string; not_ended: boolean | null }>;
       // Owner decision M2 (2026-11-15): never after the shift's end (database clock). The pre-shift report is only
       // regenerated while the shift has not ended, so a rotation then would revoke the printed QR with no replacement
       // for staff still inside their clock-out grace. Fail closed: a missing row or unreadable end refuses.
@@ -606,6 +613,9 @@ export class SchedulingService {
 
       if (dto.from && dto.to) {
         qb.andWhere('shift.startsAt BETWEEN :from AND :to', { from: new Date(dto.from), to: new Date(dto.to) });
+      } else if (scope.kind === 'venue') {
+        // M3: a Venue Manager's default list is 90 days back plus all future work (owner, 2026-12-19). Explicit from+to still wins.
+        qb.andWhere('shift.startsAt >= now() - make_interval(days => :vmListDaysBack)', { vmListDaysBack: VENUE_MANAGER_LIST_DAYS_BACK });
       }
       if (dto.q) {
         qb.andWhere('(v.name ILIKE :q OR jr.name ILIKE :q)', { q: toIlikePattern(dto.q) });
@@ -791,7 +801,8 @@ export class SchedulingService {
       // XP-05: one statement for the page rows and the tab counts (sent-shifts-sql.ts).
       const result: Array<Record<string, unknown>> = await manager.query(
         // sql-injection-reviewed: dynamic WHERE assembled only from literal fragments and $n / :named placeholders (values pushed to params); identifiers come from allow-lists. Reviewed 2026-11-04.
-        sentShiftsPageAndCountsSql(manager, id ? 'TRUE' : SENT_SHIFT_VIEW_SQL[view], bound),
+        // M3 (§98 A1): the list is windowed (90 days back + all future, database time); one request by id is not.
+        sentShiftsPageAndCountsSql(manager, id ? 'TRUE' : SENT_SHIFT_VIEW_SQL[view], bound, !id),
         pageParams,
       );
       // Tab counts + the distinct number of submitted requests (one request = one, however many recipients).
@@ -1083,6 +1094,18 @@ export class SchedulingService {
       const shift = await manager.findOne(Shift, { where: { id } });
       if (!shift) throw new NotFoundException('Shift not found.');
       await this.assertShiftOwned(manager, ctx, shift);
+      // Q4 (SQL-REVIEW §138, owner H154): the shift row FOR UPDATE before the claim. A staff clock-in holds only FOR KEY
+      // SHARE on the shift, which a plain (non-key) UPDATE does not conflict with, so without this lock a clock-in could
+      // commit after a cancel it never waited for. FOR UPDATE conflicts with FOR KEY SHARE: the cancel waits for every
+      // in-flight clock-in, and a clock-in arriving now waits for the cancel and then reads `cancelled` (409). The claim
+      // below uses the status read under this lock.
+      // H154 B1 (SQL-REVIEW §157): close the shift gate first. From now on no clock-in is admitted: those already in flight
+      // finish, every later one waits behind this cancel and then reads `cancelled` (409).
+      // H154 A0: waiting out the statement timeout (a rush with no gap) is a clean 409 SHIFT_BUSY, not a 500; nothing is written.
+      await lockOrShiftBusy(() => closeShiftGate(manager, ctx.organisationId!, id));
+      const lockedStatus = await lockOrShiftBusy(() => lockShiftRow(manager, ctx.organisationId!, id));
+      if (lockedStatus === null) throw new NotFoundException('Shift not found.');
+      shift.status = lockedStatus as Shift['status'];
       // Fails fast with the existing clean InvalidTransitionError for an
       // inherently-invalid request (e.g. an already-COMPLETED shift) before
       // ever attempting the claim below — the claim's own zero-rows path

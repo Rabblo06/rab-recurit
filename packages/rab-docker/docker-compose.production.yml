@@ -102,7 +102,7 @@
 #             WORKER_SHIFT_MONITOR_INTERVAL_SECONDS and WORKER_SHIFT_SCAN_MODE (owner decision 2026-11-06: leave unset), the
 #             inert OPENAI/GOOGLE/MISTRAL/XAI_API_KEY, and CREWFLOW_APP_VERSION (an internal provisioning label).
 # rab-api and rab-worker take the SAME values (one login, one connection budget, the API registers the job schedulers with
-# its own intervals and the consume-only Worker never compares them). REDIS_URL is pinned to the bundled rab-redis.
+# its own intervals and the consume-only Worker never compares them). REDIS_URL is redis://crewflow:<password>@rab-redis:6379 (H52).
 # PG_ADMIN_URL is db-setup's interpolation value only; PG_DATABASE_URL (or, for the bundled db, PG_DATABASE_APP_PASSWORD)
 # reaches db-setup, rab-api and rab-worker as the same crewflow_owner URL (see DATABASE SETTINGS above); the retired
 # PG_DATABASE_ADMIN_URL is refused (renamed to PG_ADMIN_URL).
@@ -110,15 +110,16 @@
 # CREWFLOW_PROVISIONER_DATABASE_URL, CREWFLOW_MIGRATION_DATABASE_URL, PG_DATABASE_REPLICA_*, PG_OPS_APP_DATABASE_URL,
 # CREWFLOW_*_BOOTSTRAP_PASSWORD, CREWFLOW_MIGRATOR_PASSWORD, CREWFLOW_MIGRATION_PHASE, CREWFLOW_DEPLOYMENT_IDENTITY_BOOTSTRAP,
 # ALLOW_PRODUCTION_DB_COMMANDS, DB_TARGET, CREWFLOW_DB_MODE, CREWFLOW_PROVISIONER_ENABLED, libpq PG* variables, NODE_OPTIONS,
-# BOOTSTRAP_ADMIN_PASSWORD (always refused) and any other BOOTSTRAP_ADMIN_* name than the five below, TEST_*,
+# BOOTSTRAP_ADMIN_* (BOOTSTRAP_ADMIN_PASSWORD always refused; the five retired inputs are no longer read), TEST_*,
 # ALLOW_REMOTE_TEST_DATABASE, AUTH_*_ISSUER_URL, WORKER_CLAIM_MODE, WORKER_DISPATCH_MODE,
 # WORKER_INVITE_AUTO_DELETE_ENABLED, WORKSPACE_SUBDOMAIN_ORIGIN_TRUST_ENABLED, CREWFLOW_MIGRATION_APPROVED,
 # CREWFLOW_UPGRADE_INCOMPLETE (retired), WORKER_SCHEDULER=interval; and any override of the keys
 # committed below.
-# FIRST PLATFORM ADMIN AT BOOT (#264): only BOOTSTRAP_ADMIN_EMAIL and the four optional BOOTSTRAP_ADMIN_FIRST_NAME,
-# BOOTSTRAP_ADMIN_LAST_NAME, BOOTSTRAP_ADMIN_ORG_SLUG and BOOTSTRAP_ADMIN_ORG_NAME may be set, on rab-api ONLY (passed
-# through below as `${KEY:-}`, no committed value). There is no bootstrap password: BOOTSTRAP_ADMIN_PASSWORD is always
-# refused; the admin activates through an emailed, expiring link.
+# FIRST PLATFORM ADMIN (owner decision H66/H90 (a)): the first sign-up on an EMPTY install becomes the platform admin
+# (the /first-run page, open only while no platform admin, organisation or user exists; it then closes for good). Sign up
+# first, before sharing the address. No compose key: the retired BOOTSTRAP_ADMIN_EMAIL / _FIRST_NAME / _LAST_NAME /
+# _ORG_SLUG / _ORG_NAME are no longer passed to rab-api (the API only warns if one is set). Operator alternative: the
+# one-off `bootstrap-admin --email ...` command. BOOTSTRAP_ADMIN_PASSWORD is always refused.
 #
 # SECURITY POSTURE: PT-01 (runbook section 1, THREAT-MODEL.md). There is no operations service: the owner CLI commands run
 # as one-off commands of the rab-api image under crewflow_owner (X2.2). O1: the Worker bundle launcher and its separate
@@ -252,23 +253,24 @@ x-crewflow-optional-env: &optional-env
   AUTH_OAUTH_HANDOFF_ENABLED: ${AUTH_OAUTH_HANDOFF_ENABLED:-false}
   USER_SESSION_ENFORCEMENT_CUTOVER: ${USER_SESSION_ENFORCEMENT_CUTOVER:-false}
   # -- Sign-in rate limits --
-  AUTH_LOGIN_EMAIL_IP_BURST: ${AUTH_LOGIN_EMAIL_IP_BURST:-5}
+  AUTH_LOGIN_EMAIL_IP_BURST: ${AUTH_LOGIN_EMAIL_IP_BURST:-10}
   AUTH_LOGIN_EMAIL_IP_WINDOW_SECONDS: ${AUTH_LOGIN_EMAIL_IP_WINDOW_SECONDS:-900}
-  AUTH_LOGIN_EMAIL_IP_DAILY_LIMIT: ${AUTH_LOGIN_EMAIL_IP_DAILY_LIMIT:-30}
-  AUTH_LOGIN_ACCOUNT_BURST: ${AUTH_LOGIN_ACCOUNT_BURST:-50}
+  AUTH_LOGIN_IP_BURST: ${AUTH_LOGIN_IP_BURST:-50}
+  AUTH_LOGIN_IP_WINDOW_SECONDS: ${AUTH_LOGIN_IP_WINDOW_SECONDS:-900}
+  AUTH_LOGIN_ACCOUNT_BURST: ${AUTH_LOGIN_ACCOUNT_BURST:-100}
   AUTH_LOGIN_ACCOUNT_WINDOW_SECONDS: ${AUTH_LOGIN_ACCOUNT_WINDOW_SECONDS:-900}
   AUTH_LOGIN_KNOWN_IP_TTL_DAYS: ${AUTH_LOGIN_KNOWN_IP_TTL_DAYS:-30}
   # -- Two-factor authentication and step-up --
-  # Owner decision 2 (2026-11-21): platform administrators must use MFA, so production defaults it ON (the code default
-  # stays false for development and tests; the first-admin bootstrap refuses to run without it). The three other
-  # enforcement switches keep false here: turning them on is the owner's scheduled step on the server
-  # (docs/release/OWNER-LOGIN-DEPLOYMENT.md, "Two-step sign-in (MFA) rollout"), not a change to these defaults.
+  # Owner rules R.1 (2026-12-26): two-factor is optional for everyone, platform administrators included (like Twenty).
+  # The only requirement is an organisation's own "Require two-factor" switch, stored in the database. The server-wide
+  # AUTH_MFA_ENFORCE_* switches, AUTH_MFA_PLATFORM_ADMIN_OVERRIDE_UNSAFE and AUTH_MFA_MOBILE_POLICY are retired: the API
+  # and the Worker ignore them and log a warning at start when one is still set, so they are not passed here.
   AUTH_MFA_ENROLMENT_ENABLED: ${AUTH_MFA_ENROLMENT_ENABLED:-true}
-  AUTH_MFA_ENFORCE_PLATFORM_ADMIN: ${AUTH_MFA_ENFORCE_PLATFORM_ADMIN:-true}
-  AUTH_MFA_ENFORCE_ORGANISATION_OWNER: ${AUTH_MFA_ENFORCE_ORGANISATION_OWNER:-false}
-  AUTH_MFA_ENFORCE_INITIAL_MANAGER: ${AUTH_MFA_ENFORCE_INITIAL_MANAGER:-false}
-  AUTH_MFA_ENFORCE_OTHER_WEB_USERS: ${AUTH_MFA_ENFORCE_OTHER_WEB_USERS:-false}
-  AUTH_MFA_MOBILE_POLICY: ${AUTH_MFA_MOBILE_POLICY:-exempt}
+  # Optional platform-admin identity proxy (PR 7): empty = off; all four or none (a partial set refuses to boot).
+  SERVER_ADMIN_IDENTITY_ASSERTION_HEADER: ${SERVER_ADMIN_IDENTITY_ASSERTION_HEADER:-}
+  SERVER_ADMIN_IDENTITY_ASSERTION_JWKS_URL: ${SERVER_ADMIN_IDENTITY_ASSERTION_JWKS_URL:-}
+  SERVER_ADMIN_IDENTITY_ASSERTION_ISSUER: ${SERVER_ADMIN_IDENTITY_ASSERTION_ISSUER:-}
+  SERVER_ADMIN_IDENTITY_ASSERTION_AUDIENCE: ${SERVER_ADMIN_IDENTITY_ASSERTION_AUDIENCE:-}
   AUTH_MFA_CHALLENGE_TTL_SECONDS: ${AUTH_MFA_CHALLENGE_TTL_SECONDS:-300}
   AUTH_MFA_CHALLENGE_MAX_ATTEMPTS: ${AUTH_MFA_CHALLENGE_MAX_ATTEMPTS:-5}
   AUTH_MFA_USER_ATTEMPTS_BURST: ${AUTH_MFA_USER_ATTEMPTS_BURST:-10}
@@ -282,18 +284,34 @@ x-crewflow-optional-env: &optional-env
   WORKSPACE_BASE_DOMAIN:
   # Needs WORKSPACE_BASE_DOMAIN.
   WORKSPACE_HOST_ROUTING_ENABLED: ${WORKSPACE_HOST_ROUTING_ENABLED:-false}
-  # -- Redis-backed caches (rollout flags) --
+  # -- Redis-backed caches: ON by default (owner 1 Jan 2027 12:30, "caches on by default, like Twenty"; replaces H204
+  # "session cache off for 2 Jan"). Each switch stays as the EMERGENCY OFF: set that key to false in the interpolation
+  # environment, then RECREATE rab-api and rab-worker (`up -d --force-recreate --no-deps rab-api rab-worker`; never
+  # `docker compose restart`, which keeps the old environment). Turning USER_SESSION_CACHE_ENABLED off while
+  # USER_SESSION_SNAPSHOT_CACHE_ENABLED=true refuses to boot: turn that off too. METADATA_L1_CACHE_ENABLED is the one
+  # exception (stays off, below). --
+  # AUTH_CONTEXT stays OFF (review M-1 of #636; THREAT-MODEL.md): known gap A-1 (an equal-version role swap without
+  # bumpUser keeps the warm key); a status change without a security-version bump is not denied on the next request;
+  # a hit skips the session-snapshot fill and its re-check.
   AUTH_CONTEXT_CACHE_ENABLED: ${AUTH_CONTEXT_CACHE_ENABLED:-false}
-  USER_SESSION_CACHE_ENABLED: ${USER_SESSION_CACHE_ENABLED:-false}
-  CORE_ENTITY_CACHE_ENABLED: ${CORE_ENTITY_CACHE_ENABLED:-false}
-  WORKSPACE_METADATA_CACHE_ENABLED: ${WORKSPACE_METADATA_CACHE_ENABLED:-false}
+  # C1 session cache (measured saving H14/H50: -2 statements per web cookie request on a hit; liveness is still checked in
+  # PostgreSQL every request; a failed sign-out delete answers 503 SIGN_OUT_CACHE_NOT_CLEARED, H153).
+  USER_SESSION_CACHE_ENABLED: ${USER_SESSION_CACHE_ENABLED:-true}
+  CORE_ENTITY_CACHE_ENABLED: ${CORE_ENTITY_CACHE_ENABLED:-true}
+  # D-3 routing cache: ON by default (owner H50 / Q-D5, 1 Jan 2027: on once the census shows a saving and the abuse spec
+  # passes; numbers in PR #631). A hit skips the FORCE-RLS registry read; membership is still resolved live in PostgreSQL
+  # on every request, a hit is tied to its organisation, and row RLS plus core.current_org() still hide another tenant's
+  # rows. Rollback: WORKSPACE_METADATA_CACHE_ENABLED=false. Before turning it on again, and after any manual SQL change to
+  # core.workspace_schema_registry, run `cache:flush entitycache --environment production --actor-email <admin> --organisation <uuid>`.
+  # METADATA_L1_CACHE_ENABLED stays OFF (owner 1 Jan 2027 12:30: "if L1 has a known risk, leave only L1 off"): the upgrade /
+  # block / cutover epoch bump and `cache:flush entitycache` never reach a running process's L1 (THREAT-MODEL.md).
+  WORKSPACE_METADATA_CACHE_ENABLED: ${WORKSPACE_METADATA_CACHE_ENABLED:-true}
   METADATA_L1_CACHE_ENABLED: ${METADATA_L1_CACHE_ENABLED:-false}
   METADATA_L1_CACHE_TTL_MS: ${METADATA_L1_CACHE_TTL_MS:-2000}
   METADATA_L1_CACHE_MAX_ENTRIES: ${METADATA_L1_CACHE_MAX_ENTRIES:-5000}
   METADATA_L1_CACHE_MAX_BYTES: ${METADATA_L1_CACHE_MAX_BYTES:-8388608}
-  # Owner answers 2026-12-19 R6: the notification unread-count cache stays OFF in every compose file (the switch arrives
-  # with PR #439; an unknown key is ignored until then).
-  NOTIFICATION_UNREAD_CACHE_ENABLED: ${NOTIFICATION_UNREAD_CACHE_ENABLED:-false}
+  # Notification unread-count cache: ON by default (owner 1 Jan 2027 12:30, replacing R6 "stays off"); emergency off as above.
+  NOTIFICATION_UNREAD_CACHE_ENABLED: ${NOTIFICATION_UNREAD_CACHE_ENABLED:-true}
   # -- Realtime (OFF; enabling it is a separate owner decision). The interval must be the same on both services (J2). It is
   # the publisher's SAFETY SWEEP (idle-quiet B1): a committed event wakes the publisher through BullMQ within about 1 s. --
   REALTIME_ENABLED: ${REALTIME_ENABLED:-false}
@@ -345,6 +363,13 @@ x-crewflow-optional-env: &optional-env
   OUTBOX_RETENTION_WORKER_EVENT_DAYS: ${OUTBOX_RETENTION_WORKER_EVENT_DAYS:-30}
   OUTBOX_RETENTION_BATCH_SIZE: ${OUTBOX_RETENTION_BATCH_SIZE:-1000}
   OUTBOX_RETENTION_MAX_BATCHES_PER_SCOPE: ${OUTBOX_RETENTION_MAX_BATCHES_PER_SCOPE:-20}
+  # Phase D-1 N1-N4 personal-data retention (owner 2027-01-01 03:05 UTC: purge mode in production from the first deploy;
+  # read notifications 90 d, unread 180 d, ended sessions 30 d, login history 1 year = the code-default periods, which are
+  # also the floors, so a setting can only keep rows longer). Every purge runs behind the 10 % guard (per organisation /
+  # per run, fail closed) with the one-day override (RETENTION_PURGE_OVERRIDE_DATE + _STEPS, unset). off | report | purge.
+  NOTIFICATION_RETENTION_MODE: ${NOTIFICATION_RETENTION_MODE:-purge}
+  SESSION_RETENTION_MODE: ${SESSION_RETENTION_MODE:-purge}
+  LOGIN_HISTORY_RETENTION_MODE: ${LOGIN_HISTORY_RETENTION_MODE:-purge}
   LOGIN_HANDOFF_CLEANUP_ENABLED: ${LOGIN_HANDOFF_CLEANUP_ENABLED:-true}
   LOGIN_HANDOFF_CLEANUP_INTERVAL_MINUTES: ${LOGIN_HANDOFF_CLEANUP_INTERVAL_MINUTES:-15}
   # -- PDF rendering (Worker). Concurrency x 384 MB must fit the memory budget (unset = 768 MB); set them together. --
@@ -417,32 +442,50 @@ services:
     # platform without a host secret directory cannot mount an ACL file, so the users are config directives here:
     #   default      ON, with the SHA-256 of 32 random bytes made at every start and never kept (nobody can log in as it;
     #                25.3: a disabled default user loses AOF data on Redis 7.4). Same command set as crewflow.
-    #   crewflow     the application user of REDIS_URL, by CREWFLOW_REDIS_PASSWORD_SHA256 ONLY: the plain password
-    #                (CREWFLOW_REDIS_PASSWORD) never enters this container. +@all minus @admin and @dangerous (CONFIG, DEBUG,
+    #   crewflow     the application user of REDIS_URL (owner answer H52, 2026-12-26): the entrypoint reads the password
+    #                from the SAME REDIS_URL rab-api and rab-worker receive, hashes it (SHA-256) inside this container at every
+    #                start, and removes REDIS_URL before Redis starts; it is never logged, never written to disk or the repo.
+    #                +@all minus @admin and @dangerous (CONFIG, DEBUG,
     #                SHUTDOWN, ACL, ...), FLUSHALL, FLUSHDB, KEYS and SWAPDB; plus INFO and the five CLIENT subcommands BullMQ
     #                uses, and never CLIENT SETINFO (owner decision 2026-12-19, option a: `-client|setinfo`; +@all would
     #                otherwise grant it, it is in @connection/@slow). The app switches ioredis CLIENT SETINFO off (R7).
     #   healthcheck  PING only, no password (its REDISCLI_AUTH below is not a secret).
     # The entrypoint fills the two '#@...@' placeholders, then execs the image's own entrypoint. It REFUSES to start (exit 64)
-    # unless CREWFLOW_REDIS_PASSWORD_SHA256 is 64 lower-case hex characters and not the SHA-256 of an empty value (which would
-    # let anyone log in with an empty password), refuses the same empty digest for the default user's hash (a failed random
-    # read), and removes the variable from the environment
-    # Redis runs with. The hash stays visible to whoever can run `docker inspect` on this host (a hash, never the password).
+    # unless REDIS_URL is exactly redis://crewflow:<password>@rab-redis:6379 with a password of 32+ lower-case hex characters
+    # (openssl rand -hex 32; hex only, so no URL encoding can make the shell and ioredis read different passwords), refuses
+    # the SHA-256 of an empty value for either hash (a failed hash or random read), and removes REDIS_URL from the
+    # environment Redis runs with. REDIS_URL (the password) stays visible to whoever can run `docker inspect` on this host,
+    # exactly as on rab-api and rab-worker.
     entrypoint:
       - /bin/sh
       - -c
       - |
         set -eu
         # BEGIN crewflow-redis acl
-        app_hash="$${CREWFLOW_REDIS_PASSWORD_SHA256:-}"
-        unset CREWFLOW_REDIS_PASSWORD_SHA256
+        app_url="$${REDIS_URL:-}"
+        unset REDIS_URL
+        case "$$app_url" in
+          redis://crewflow:*@rab-redis:6379) app_pw="$${app_url#redis://crewflow:}"; app_pw="$${app_pw%@rab-redis:6379}" ;;
+          *) app_pw='' ;;
+        esac
+        unset app_url
+        case "$$app_pw" in
+          ''|*[!0-9a-f]*) pw_ok=0 ;;
+          *) pw_ok=1 ;;
+        esac
+        if [ "$$pw_ok" != 1 ] || [ "$${#app_pw}" -lt 32 ]; then
+          echo 'rab-redis: REFUSED - REDIS_URL must be exactly redis://crewflow:<password>@rab-redis:6379 with a password of 32+ lower-case hex characters (openssl rand -hex 32). Value not shown. Nothing was started.' >&2
+          exit 64
+        fi
+        app_hash="$$(printf '%s' "$$app_pw" | sha256sum | cut -c1-64)"
+        unset app_pw pw_ok
         case "$$app_hash" in
           ''|*[!0-9a-f]*|e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855) app_ok=0 ;;
           *) app_ok=1 ;;
         esac
         if [ "$$app_ok" != 1 ] || [ "$${#app_hash}" -ne 64 ]; then
-          echo 'rab-redis: REFUSED - CREWFLOW_REDIS_PASSWORD_SHA256 must be the SHA-256 of CREWFLOW_REDIS_PASSWORD, 64 lower-case hex characters, and never the SHA-256 of an empty value (docs/deploy/DIGITALOCEAN.md, Redis). Nothing was started.' >&2
-          exit 64
+          echo 'rab-redis: REFUSED - could not hash the REDIS_URL password. Nothing was started.' >&2
+          exit 70
         fi
         default_hash="$$(head -c 32 /dev/urandom | sha256sum | cut -c1-64)"
         case "$$default_hash" in
@@ -532,8 +575,9 @@ services:
       - '-@all'
       - '+ping'
     environment:
-      # The SHA-256 (hex) of CREWFLOW_REDIS_PASSWORD, computed by the owner on their own machine (never the password itself).
-      CREWFLOW_REDIS_PASSWORD_SHA256: ${CREWFLOW_REDIS_PASSWORD_SHA256:?set CREWFLOW_REDIS_PASSWORD_SHA256 (the SHA-256 of CREWFLOW_REDIS_PASSWORD, 64 lower-case hex characters)}
+      # The SAME REDIS_URL rab-api and rab-worker receive (owner answer H52): the entrypoint takes the crewflow password from
+      # it, hashes it here, and removes it before Redis starts.
+      REDIS_URL: ${REDIS_URL:?set REDIS_URL=redis://crewflow:<openssl rand -hex 32>@rab-redis:6379 (the bundled Redis builds its crewflow ACL user from it)}
       # The health check's PING-only ACL user authenticates through REDISCLI_AUTH, never a command-line password (owner
       # decision 5a). Not a secret: that user may run PING and nothing else.
       REDISCLI_AUTH: healthcheck
@@ -843,11 +887,6 @@ services:
     volumes:
       # The bundled db's own CA (read-only; api-prestart.sh sets PG_SSL_CA_CERT_PATH=/run/crewflow/db-ca/ca.crt for host db).
       - crewflow-db-ca:/run/crewflow/db-ca:ro
-      # Release 0.7.0, HWS cutover backup (owner rule: no cutover without a verified backup of THIS database, <= 24 h old,
-      # dump re-hashed in full): the operator's backup directory (pre-cutover.dump + marker.json, runbook
-      # docs/release/MIGRATION-AND-ROLLBACK-PLAN.md §4.7), read-only. Unset = an empty file: no marker can be read there, so a
-      # start with anything to copy refuses (NO_BACKUP, nothing copied, those workspaces answer 503) — fail closed.
-      - ${CREWFLOW_HWS_CUTOVER_BACKUP_DIR:-/dev/null}:/run/crewflow/hws-cutover-backup:ro
     environment:
       # REQUIRED and OPTIONAL: the shared lists above (identical on rab-worker).
       <<: [*required-env, *optional-env]
@@ -856,26 +895,23 @@ services:
       # accept exactly this empty literal here and refuse any other value. The admin URL reaches db-setup only.
       PG_ADMIN_URL: ""
       PG_ADMIN_DIRECT_URL: ""
-      BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-}
-      BOOTSTRAP_ADMIN_FIRST_NAME: ${BOOTSTRAP_ADMIN_FIRST_NAME:-}
-      BOOTSTRAP_ADMIN_LAST_NAME: ${BOOTSTRAP_ADMIN_LAST_NAME:-}
-      BOOTSTRAP_ADMIN_ORG_SLUG: ${BOOTSTRAP_ADMIN_ORG_SLUG:-}
-      BOOTSTRAP_ADMIN_ORG_NAME: ${BOOTSTRAP_ADMIN_ORG_NAME:-}
       # BUG-001, rab-api only (the Worker never serves web traffic): the edge Worker's shared secret (packages/rab-edge,
       # Worker secret PROXY_SECRET). Production rab-api refuses to start without it (one-address.ts).
       CREWFLOW_EDGE_PROXY_SECRET: ${CREWFLOW_EDGE_PROXY_SECRET:-}
       # OPTIONAL, rab-api only. Pool ceiling (code default 10; the Worker's 12 is pinned on rab-worker).
       PG_POOL_MAX_CONNECTIONS: ${PG_POOL_MAX_CONNECTIONS:-}
-      # Release 0.7.0: where the HWS cutover reads the backup marker (the read-only mount above). Committed, rab-api only (the
-      # migrate child runs there); the marker itself is checked by the cutover (fields, this database + cluster, age by the
-      # database clock, dump size + sha256).
-      CREWFLOW_HWS_CUTOVER_BACKUP_MARKER: /run/crewflow/hws-cutover-backup/marker.json
       # Seconds api-prestart.sh waits before exiting after a start-up failure (0-300).
       CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS: ${CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS:-15}
       # PINNED (owner decisions; shown, not to be changed):
       NODE_ENV: production
       RAB_RUNTIME_ENV: production
-      REDIS_URL: redis://crewflow:${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD (32+ characters, hex only, openssl rand -hex 32)}@rab-redis:6379
+      # Owner answer H52 (2026-12-26): a deploy key, redis://crewflow:<openssl rand -hex 32>@rab-redis:6379, the SAME value
+      # rab-redis builds its crewflow ACL user from (it refuses to start on any other user, host, port or password shape).
+      REDIS_URL: ${REDIS_URL:?set REDIS_URL=redis://crewflow:<openssl rand -hex 32>@rab-redis:6379 (the bundled Redis builds its crewflow ACL user from it)}
+      # PINNED (#506 security review L1): these apps use the bundled rab-redis, so on boot they refuse any REDIS_URL that
+      # rab-redis would refuse (user crewflow, host rab-redis, port 6379, 32+ lower-case hex). They do not rely on depends_on,
+      # which OpenShip drops. Not a secret. compose-one-image.cjs requires exactly "true".
+      CREWFLOW_BUNDLED_REDIS: "true"
       STORAGE_DRIVER: S3
       STORAGE_KEY_PREFIX: production
       S3_FORCE_PATH_STYLE: "true"
@@ -974,7 +1010,13 @@ services:
       # PINNED (owner decisions; shown, not to be changed):
       NODE_ENV: production
       RAB_RUNTIME_ENV: production
-      REDIS_URL: redis://crewflow:${CREWFLOW_REDIS_PASSWORD:?set CREWFLOW_REDIS_PASSWORD (32+ characters, hex only, openssl rand -hex 32)}@rab-redis:6379
+      # Owner answer H52 (2026-12-26): a deploy key, redis://crewflow:<openssl rand -hex 32>@rab-redis:6379, the SAME value
+      # rab-redis builds its crewflow ACL user from (it refuses to start on any other user, host, port or password shape).
+      REDIS_URL: ${REDIS_URL:?set REDIS_URL=redis://crewflow:<openssl rand -hex 32>@rab-redis:6379 (the bundled Redis builds its crewflow ACL user from it)}
+      # PINNED (#506 security review L1): these apps use the bundled rab-redis, so on boot they refuse any REDIS_URL that
+      # rab-redis would refuse (user crewflow, host rab-redis, port 6379, 32+ lower-case hex). They do not rely on depends_on,
+      # which OpenShip drops. Not a secret. compose-one-image.cjs requires exactly "true".
+      CREWFLOW_BUNDLED_REDIS: "true"
       STORAGE_DRIVER: S3
       STORAGE_KEY_PREFIX: production
       S3_FORCE_PATH_STYLE: "true"

@@ -199,43 +199,16 @@ function assertLiveTransaction(manager: EntityManager): void {
 }
 
 /**
- * Test-only runtime trap (HWS-AUDIT-C2-SIZING.md §7, layer 2). With CREWFLOW_TEST_SEARCH_PATH_TRAP=true AND NODE_ENV=test,
- * every binder sets search_path to '' instead of the schema (the WeakMap above still records the real schema), so any
- * unqualified table reference fails with 42P01 instead of silently resolving through routing. Postgres still searches
- * pg_catalog implicitly, so built-ins keep working.
+ * Test-only runtime trap (HWS-AUDIT-C2-SIZING.md §7, layer 2). Recruit §8: no binder sets search_path any more (every name
+ * carries its schema; the WeakMap above records it for businessTables()). With CREWFLOW_TEST_SEARCH_PATH_TRAP=true AND
+ * NODE_ENV=test the runtime pools open their sessions pinned to pg_catalog,pg_temp (database/postgres/runtime-search-path.ts),
+ * so any unqualified table reference fails with 42P01. Under option P the pools are pinned in every environment and the trap
+ * adds nothing; under option N it is what makes the trap suites fail closed.
  *
- * Read at call time (a suite can switch it per test). Set to anything but exactly 'true', or set without NODE_ENV=test, it
- * REFUSES (throws) instead of being ignored: a mis-set trap must never silently change routing in a real deployment.
+ * Defined in runtime-search-path.ts (loaded by the DataSource options, before the tenant engine) and re-exported here.
+ * Set to anything but exactly 'true', or set without NODE_ENV=test, it REFUSES (throws) wherever a runtime pool is built,
+ * instead of being ignored: a mis-set trap must never silently change a real deployment.
  * Also refused at start-up outside NODE_ENV=test: TEST_SEAM_VARS (database/owner-login/runtime-db-config.ts: env validation and
  * the runtime guard), api-prestart.sh and worker-start.sh.
  */
-export const SEARCH_PATH_TRAP_VAR = 'CREWFLOW_TEST_SEARCH_PATH_TRAP';
-
-export class SearchPathTrapRefused extends Error {
-  constructor(reason: 'not-test' | 'bad-value') {
-    super(
-      reason === 'not-test'
-        ? `${SEARCH_PATH_TRAP_VAR} is a test seam: it is allowed only with NODE_ENV=test. Remove it.`
-        : `${SEARCH_PATH_TRAP_VAR} must be exactly "true" when set.`,
-    );
-    this.name = 'SearchPathTrapRefused';
-  }
-}
-
-/** True when the trap is on (and allowed). Throws SearchPathTrapRefused when it is set but not allowed. */
-export function searchPathTrapEnabled(env: Record<string, string | undefined> = process.env): boolean {
-  const value = env[SEARCH_PATH_TRAP_VAR];
-  if (value === undefined || value === '') return false;
-  if (value !== 'true') throw new SearchPathTrapRefused('bad-value');
-  if (env.NODE_ENV !== 'test') throw new SearchPathTrapRefused('not-test');
-  return true;
-}
-
-/**
- * The value a binder passes to set_config('search_path', $n, true) for `schema`: the schema itself, or '' under the trap.
- * The schema is validated the same way as bindBusinessSchema (format only here: the binder binds it with its workspace id).
- */
-export function businessSearchPath(schema: string, env: Record<string, string | undefined> = process.env): string {
-  if (schema !== CORE_BUSINESS_SCHEMA && !SCHEMA_NAME.test(schema)) throw new BusinessTablesError('invalid-schema');
-  return searchPathTrapEnabled(env) ? '' : schema;
-}
+export { SEARCH_PATH_TRAP_VAR, SearchPathTrapRefused, searchPathTrapEnabled } from '../../../database/postgres/runtime-search-path';

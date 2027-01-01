@@ -2,6 +2,8 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 
 import {
+  BUNDLED_REDIS_MARKER,
+  bundledRedisUrlProblem,
   isLoopbackRedisHost,
   isPrivateRedisHost,
   isQueueRedisSplit,
@@ -10,6 +12,8 @@ import {
   queueRedisUrl,
   queueRedisUrlOf,
   REQUEST_PATH_CACHE_REDIS_OPTIONS,
+  REQUEST_PATH_RETRY_JITTER_MS,
+  requestPathRetryDelayMs,
   redisUrlProductionProblem,
   redisUrlProductionWarning,
   redisUrlShapeProblem,
@@ -21,9 +25,38 @@ describe('redis-connection-profiles', () => {
   it('request-path profile fails fast: no offline queue, one retry, short timeouts, bounded backoff', () => {
     expect(REQUEST_PATH_CACHE_REDIS_OPTIONS).toMatchObject({ enableOfflineQueue: false, maxRetriesPerRequest: 1, connectTimeout: 500, commandTimeout: 150, disableClientInfo: true });
     const retry = REQUEST_PATH_CACHE_REDIS_OPTIONS.retryStrategy!;
-    expect(retry(1)).toBe(200);
-    expect(retry(1_000)).toBe(2_000);
+    // R2 item 5: linear 200 ms -> 2 s plus 0-199 ms jitter.
+    for (let i = 0; i < 200; i++) {
+      const first = retry(1) as number;
+      expect(first).toBeGreaterThanOrEqual(200);
+      expect(first).toBeLessThan(400);
+      const capped = retry(1_000) as number;
+      expect(capped).toBeGreaterThanOrEqual(2_000);
+      expect(capped).toBeLessThan(2_200);
+    }
     expect(Object.isFrozen(REQUEST_PATH_CACHE_REDIS_OPTIONS)).toBe(true);
+  });
+
+  it('R2 item 5: the request-path reconnect delay is linear 200 ms -> 2 s plus [0, 200) ms jitter, never null', () => {
+    expect(REQUEST_PATH_RETRY_JITTER_MS).toBe(200);
+    // the jitter bounds (random 0, 0.5 and just under 1)
+    expect(requestPathRetryDelayMs(1, () => 0)).toBe(200);
+    expect(requestPathRetryDelayMs(1, () => 0.5)).toBe(300);
+    expect(requestPathRetryDelayMs(1, () => 0.999999)).toBe(399);
+    expect(requestPathRetryDelayMs(5, () => 0)).toBe(1_000);
+    expect(requestPathRetryDelayMs(10, () => 0)).toBe(2_000);
+    expect(requestPathRetryDelayMs(10, () => 0.999999)).toBe(2_199);
+    expect(requestPathRetryDelayMs(1_000_000, () => 0.999999)).toBe(2_199);
+    // A bad random source or a bad attempt count never widens the bounds.
+    for (const r of [NaN, -1, 1, 2, Infinity]) expect(requestPathRetryDelayMs(1, () => r)).toBe(200);
+    for (const t of [0, -3, NaN, Infinity]) expect(requestPathRetryDelayMs(t, () => 0)).toBe(200);
+    // Spread: 1,000 draws for the same attempt are not all equal (two instances dropped together don't retry together).
+    const draws = new Set(Array.from({ length: 1_000 }, () => requestPathRetryDelayMs(3)));
+    expect(draws.size).toBeGreaterThan(50);
+    for (const d of draws) {
+      expect(d).toBeGreaterThanOrEqual(600);
+      expect(d).toBeLessThan(800);
+    }
   });
 
   it('queue / subscriber profile waits: maxRetriesPerRequest null (BullMQ Workers), ready check, offline queue on', () => {
@@ -249,5 +282,77 @@ describe('production Redis URL scope (owner decisions 5c / R3)', () => {
         });
     });
     expect(offenders).toEqual([]);
+  });
+});
+
+/**
+ * #506 security review L1: with CREWFLOW_BUNDLED_REDIS=true (pinned on rab-api and rab-worker by the production and
+ * external-db compose files), the app refuses on boot any REDIS_URL the bundled rab-redis would refuse. It does not rely
+ * on depends_on, which OpenShip drops. Synthetic values only; the messages never carry them.
+ */
+describe('bundled Redis marker (CREWFLOW_BUNDLED_REDIS, #506 L1)', () => {
+  const HEX = '5e'.repeat(32);
+  const ON = { [BUNDLED_REDIS_MARKER]: 'true' };
+  const GOOD = `redis://crewflow:${HEX}@rab-redis:6379`;
+  const refusedBundled = /does not name the bundled Redis while CREWFLOW_BUNDLED_REDIS=true/;
+  const noLeak = (message: string | null) => {
+    expect(message).not.toBeNull();
+    expect(message).not.toContain(HEX);
+    expect(message).not.toMatch(/rediss?:\/\/[A-Za-z0-9[]/);
+    expect(message).not.toContain('example.com');
+  };
+
+  it('the bundled shape is accepted: user crewflow, host rab-redis, port 6379, 32+ lower-case hex', () => {
+    expect(redisUrlProductionProblem('REDIS_URL', GOOD, ON)).toBeNull();
+    expect(redisUrlProductionProblem('REDIS_URL', `redis://crewflow:${'0'.repeat(32)}@rab-redis:6379`, ON)).toBeNull();
+    expect(bundledRedisUrlProblem('REDIS_URL', GOOD, ON)).toBeNull();
+  });
+
+  it.each([
+    ['the wrong user', `redis://default:${HEX}@rab-redis:6379`],
+    ['no user', `redis://:${HEX}@rab-redis:6379`],
+    ['the wrong host', `redis://crewflow:${HEX}@redis.example.com:6379`],
+    ['a private host that is not rab-redis', `redis://crewflow:${HEX}@10.0.0.5:6379`],
+    ['the wrong port', `redis://crewflow:${HEX}@rab-redis:6380`],
+    ['no port', `redis://crewflow:${HEX}@rab-redis`],
+    ['TLS (rediss)', `rediss://crewflow:${HEX}@rab-redis:6379`],
+    ['a database path', `redis://crewflow:${HEX}@rab-redis:6379/1`],
+    ['a trailing slash', `redis://crewflow:${HEX}@rab-redis:6379/`],
+    ['a query', `redis://crewflow:${HEX}@rab-redis:6379?family=4`],
+    ['upper-case hex', `redis://crewflow:${HEX.toUpperCase()}@rab-redis:6379`],
+    ['a short password', `redis://crewflow:${'5e'.repeat(15)}@rab-redis:6379`],
+    ['a non-hex password', `redis://crewflow:${'z'.repeat(40)}@rab-redis:6379`],
+    ['no password', 'redis://crewflow@rab-redis:6379'],
+  ])('ABUSE: %s is refused while the marker is set, without showing the value', (_label, url) => {
+    const message = redisUrlProductionProblem('REDIS_URL', url, ON);
+    expect(message).toMatch(refusedBundled);
+    noLeak(message);
+  });
+
+  it('ABUSE: a REDIS_QUEUE_URL naming another Redis is refused too; an unset one means "use REDIS_URL"', () => {
+    const message = redisUrlProductionProblem('REDIS_QUEUE_URL', `redis://crewflow:${HEX}@rab-redis-queue:6379`, ON);
+    expect(message).toMatch(/REDIS_QUEUE_URL does not name the bundled Redis/);
+    noLeak(message);
+    expect(redisUrlProductionProblem('REDIS_QUEUE_URL', undefined, ON)).toBeNull();
+    expect(redisUrlProductionProblem('REDIS_QUEUE_URL', '  ', ON)).toBeNull();
+    expect(redisUrlProductionProblem('REDIS_QUEUE_URL', GOOD, ON)).toBeNull();
+  });
+
+  it('ABUSE: the marker with any value other than "true" is refused (never read as "off")', () => {
+    for (const value of ['', 'false', '0', 'TRUE', ' true', 'true ', 'yes']) {
+      const message = redisUrlProductionProblem('REDIS_URL', GOOD, { [BUNDLED_REDIS_MARKER]: value });
+      expect({ value, message }).toEqual({ value, message: expect.stringMatching(/CREWFLOW_BUNDLED_REDIS must be exactly "true"/) });
+    }
+  });
+
+  it('the marker unset leaves the general production rules unchanged (a deploy with its own Redis)', () => {
+    expect(bundledRedisUrlProblem('REDIS_URL', `redis://crewflow:${HEX}@10.0.0.5:6379`, {})).toBeNull();
+    expect(redisUrlProductionProblem('REDIS_URL', `redis://crewflow:${HEX}@10.0.0.5:6379`, {})).toBeNull();
+    expect(redisUrlProductionProblem('REDIS_URL', `rediss://u:${HEX}@redis.example.com:6380`)).toBeNull();
+  });
+
+  it('the general rules still apply with the marker set: the shape rule runs first', () => {
+    expect(redisUrlProductionProblem('REDIS_URL', ` ${GOOD}`, ON)).not.toMatch(refusedBundled);
+    expect(redisUrlProductionProblem('REDIS_URL', ` ${GOOD}`, ON)).not.toBeNull();
   });
 });

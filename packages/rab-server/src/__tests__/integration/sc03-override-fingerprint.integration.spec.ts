@@ -1,5 +1,5 @@
-// SC-03 runs with the auth-context cache ON, set before any NestJS module compiles (code default off; every other suite
-// keeps it off). Same convention as p1e-auth-context-cache.integration.spec.ts.
+// SC-03 runs with the auth-context cache ON, set before any NestJS module compiles (code default on since 1 Jan 2027;
+// set here explicitly). Same convention as p1e-auth-context-cache.integration.spec.ts.
 process.env.AUTH_CONTEXT_CACHE_ENABLED = 'true';
 
 import 'reflect-metadata';

@@ -28,13 +28,33 @@ import { isProductionRuntime } from '../core-modules/throttler/rate-limit-bypass
  * connect. The restricted ACL user (`crewflow`) does not allow it; ioredis would swallow the NOPERM but fill ACL LOG. It
  * is switched off here instead of widening the user (redis-client-info.spec.ts checks every client construction).
  */
+/** The request-path reconnect backoff's linear step and cap (ms). */
+export const REQUEST_PATH_RETRY_STEP_MS = 200;
+export const REQUEST_PATH_RETRY_CAP_MS = 2_000;
+/** R2 item 5 (owner, accepted 2026-12-25 15:05): the jitter added to every reconnect delay is uniform over [0, this) ms. */
+export const REQUEST_PATH_RETRY_JITTER_MS = 200;
+
+/**
+ * R2 item 5: the request-path reconnect delay. Linear 200 ms -> 2 s as before, plus 0-199 ms of jitter (the ioredis default
+ * style, README "retryStrategy"), so API and Worker instances that lose the same Redis together do not all reconnect in the
+ * same millisecond. Bounded: [200, 2199] ms for every attempt >= 1. `random` is injectable for the bounds tests only.
+ * Never returns null: the request path keeps reconnecting (fail closed is per command, through the command timeout and
+ * the disabled offline queue, not by giving up the connection).
+ */
+export function requestPathRetryDelayMs(times: number, random: () => number = Math.random): number {
+  const attempt = Number.isFinite(times) && times >= 1 ? Math.floor(times) : 1;
+  const r = random();
+  const unit = Number.isFinite(r) && r >= 0 && r < 1 ? r : 0;
+  return Math.min(attempt * REQUEST_PATH_RETRY_STEP_MS, REQUEST_PATH_RETRY_CAP_MS) + Math.floor(unit * REQUEST_PATH_RETRY_JITTER_MS);
+}
+
 export const REQUEST_PATH_CACHE_REDIS_OPTIONS: Readonly<RedisOptions> = Object.freeze({
   enableOfflineQueue: false,
   maxRetriesPerRequest: 1,
   connectTimeout: 500,
   commandTimeout: 150,
   lazyConnect: false,
-  retryStrategy: (times: number) => Math.min(times * 200, 2_000),
+  retryStrategy: (times: number) => requestPathRetryDelayMs(times),
   disableClientInfo: true,
 });
 
@@ -161,6 +181,8 @@ type RedisUrlName = 'REDIS_URL' | 'REDIS_QUEUE_URL';
 export function redisUrlProductionProblem(name: RedisUrlName, value: string | undefined, env: Env = {}): string | null {
   const shape = redisUrlShapeProblem(name, value);
   if (shape) return shape;
+  const bundled = bundledRedisUrlProblem(name, value, env);
+  if (bundled) return bundled;
   // Unset / blank: REDIS_URL's own "required" rule refuses it; an unset REDIS_QUEUE_URL means "use REDIS_URL".
   if (value === undefined || value.trim() === '') return null;
   const url = new URL(value);
@@ -171,7 +193,7 @@ export function redisUrlProductionProblem(name: RedisUrlName, value: string | un
   if (isLoopbackRedisHost(url.hostname)) return null; // loopback: a missing or short password only warns (R3)
   const passwordLength = redisUrlPasswordLength(url);
   if (passwordLength === 0) {
-    return `${name} carries no password and its host is not loopback. Production refuses it (owner decision R3): every Redis reached over a network, the Compose service rab-redis included, needs a password of ${REDIS_PASSWORD_MIN_LENGTH}+ random characters (CREWFLOW_REDIS_PASSWORD in the compose files).`;
+    return `${name} carries no password and its host is not loopback. Production refuses it (owner decision R3): every Redis reached over a network, the Compose service rab-redis included, needs a password of ${REDIS_PASSWORD_MIN_LENGTH}+ random characters (the password in REDIS_URL; with the bundled rab-redis, the user crewflow, host rab-redis, port 6379 and a password from openssl rand -hex 32).`;
   }
   if (passwordLength < REDIS_PASSWORD_MIN_LENGTH) {
     return `${name} carries a password shorter than ${REDIS_PASSWORD_MIN_LENGTH} characters and its host is not loopback. Production refuses it (owner decision R3): use ${REDIS_PASSWORD_MIN_LENGTH}+ random characters (openssl rand -hex 32).`;
@@ -182,6 +204,40 @@ export function redisUrlProductionProblem(name: RedisUrlName, value: string | un
   }
   if (env.NODE_TLS_REJECT_UNAUTHORIZED?.trim() === '0') {
     return `${name} points at a public Redis host while NODE_TLS_REJECT_UNAUTHORIZED=0 switches off certificate checking for every TLS connection of this process. Production refuses it: remove NODE_TLS_REJECT_UNAUTHORIZED.`;
+  }
+  return null;
+}
+
+/**
+ * The non-secret marker the production and external-db compose files pin on rab-api and rab-worker (#506 security review
+ * L1): "these apps use the bundled rab-redis". compose-one-image.cjs requires it, as the literal "true", on both services.
+ */
+export const BUNDLED_REDIS_MARKER = 'CREWFLOW_BUNDLED_REDIS';
+
+/**
+ * The only REDIS_URL shape the bundled rab-redis accepts. It is the same rule as that container's entrypoint (owner answer
+ * H52): user crewflow, host rab-redis, port 6379, a password of 32+ lower-case hex characters, and nothing else (no path,
+ * query or fragment).
+ */
+const BUNDLED_REDIS_URL = /^redis:\/\/crewflow:[0-9a-f]{32,}@rab-redis:6379$/;
+
+/**
+ * #506 security review L1. With the marker set, the app enforces the rab-redis entrypoint's rule itself, on boot, so the
+ * apps fail closed whether or not the platform honours depends_on (OpenShip drops its conditions). Without this check, a
+ * REDIS_URL naming another Redis would crash-loop rab-redis while rab-api and rab-worker ran against that other Redis.
+ * Marker unset: no change (a deploy with its own Redis keeps the general rules). Marker set to anything other than "true":
+ * refused (an unknown value is never read as "off"). An unset REDIS_QUEUE_URL means "use REDIS_URL", so it is not
+ * checked again here. The messages name the variable and the rule, never the value.
+ */
+export function bundledRedisUrlProblem(name: RedisUrlName, value: string | undefined, env: Env = {}): string | null {
+  const marker = env[BUNDLED_REDIS_MARKER];
+  if (marker === undefined) return null;
+  if (marker !== 'true') {
+    return `${BUNDLED_REDIS_MARKER} must be exactly "true" (the compose files pin it on rab-api and rab-worker) or unset. Production refuses any other value.`;
+  }
+  if (name === 'REDIS_QUEUE_URL' && (value === undefined || value.trim() === '')) return null;
+  if (value === undefined || !BUNDLED_REDIS_URL.test(value)) {
+    return `${name} does not name the bundled Redis while ${BUNDLED_REDIS_MARKER}=true. Production refuses it: it must be a redis URL with exactly the user crewflow, host rab-redis, port 6379 and a password of 32+ lower-case hex characters (openssl rand -hex 32), and nothing else, the same rule rab-redis starts with. Value not shown.`;
   }
   return null;
 }
@@ -208,7 +264,7 @@ export function redisUrlProductionWarning(name: RedisUrlName, value: string | un
   const url = new URL(value);
   if (!isLoopbackRedisHost(url.hostname)) return null; // refused, not warned, by redisUrlProductionProblem
   if (url.password.length === 0) {
-    return `${name} carries no password: this loopback Redis is protected only by the machine it runs on (owner decision R3: allowed on loopback only). Set a 32+ character password (CREWFLOW_REDIS_PASSWORD in the compose files).`;
+    return `${name} carries no password: this loopback Redis is protected only by the machine it runs on (owner decision R3: allowed on loopback only). Set a 32+ character password (the password in REDIS_URL; with the bundled rab-redis, the user crewflow, host rab-redis, port 6379 and a password from openssl rand -hex 32).`;
   }
   if (redisUrlPasswordLength(url) < REDIS_PASSWORD_MIN_LENGTH) {
     return `${name} carries a password shorter than ${REDIS_PASSWORD_MIN_LENGTH} characters. Use 32+ random characters (openssl rand -hex 32).`;
