@@ -40,6 +40,7 @@ import { MobileApplication } from '../guards/mobile-application.decorator';
 import { MfaChallengeCodeDto, MfaChallengeDto } from '../dto/mfa.dto';
 import { MfaLoginService } from '../services/mfa-login.service';
 import { RateLimitRequired } from '../../throttler/rab-throttler.guard';
+import { ThrottlePerAddress } from '../../throttler/throttle-tracker';
 import { originMayActOnRequestHost } from '../../workspace-host/origin-host-policy';
 import type { WorkspaceHostRequest } from '../../workspace-host/workspace-host.types';
 import { SignOutCacheNotClearedException } from '../services/sign-out-cache-check';
@@ -117,6 +118,8 @@ export class AuthController {
    * `APP_URL`, which is frequently a bare IP locally).
    */
   @Get('config')
+  // Public, pre-sign-in (a slug lookup with ?org=): per address whatever token is sent (#572 review L1).
+  @ThrottlePerAddress()
   async config(@Query('org') org?: string): Promise<{
     authProviders: { password: boolean; google: boolean; microsoft: boolean };
     /** Providers that can accept a member invitation (only with the one-time OAuth handoff enabled). */

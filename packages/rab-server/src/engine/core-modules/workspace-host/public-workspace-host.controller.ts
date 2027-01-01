@@ -1,6 +1,7 @@
 import { Controller, Get, Req, ServiceUnavailableException } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 
+import { ThrottlePerAddress } from '../throttler/throttle-tracker';
 import { WorkspaceHostResolverService } from './workspace-host-resolver.service';
 import { PublicWorkspaceHostResponse, WorkspaceHostRequest } from './workspace-host.types';
 
@@ -21,6 +22,8 @@ export class PublicWorkspaceHostController {
 
   @Get()
   @Throttle(PUBLIC_HOST_THROTTLE)
+  // Per address whatever token is sent (an abuse probe; not @RateLimitRequired, so a Redis outage still lets it answer).
+  @ThrottlePerAddress()
   resolve(@Req() req: WorkspaceHostRequest): PublicWorkspaceHostResponse {
     const defaultUrl = this.resolver.defaultAppUrl();
     const baseDomain = this.resolver.baseDomain();
