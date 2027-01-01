@@ -257,7 +257,8 @@ export default function Login() {
           <button type="button" style={s.backBtn} onClick={() => {setStep('email');setError('');setPassword('');}}>← Back to sign in</button>
         </motion.div>}
       </AnimatePresence>
-      <p className="auth-legal">By using Crewflow, you agree to the <a href="https://www.adolphusgroup.com/terms" target="_blank" rel="noopener noreferrer">Terms of Service</a> and <a href="https://www.adolphusgroup.com/privacy" target="_blank" rel="noopener noreferrer">Privacy Policy</a>.</p>
+      {/* Owner item 15: the in-app public pages (features/legal), on this same host; they were external adolphusgroup.com links. */}
+      <p className="auth-legal">By using Crewflow, you agree to the <Link to="/terms">Terms of Service</Link> and <Link to="/privacy">Privacy Policy</Link>.</p>
     </AuthLayout>
   );
 }

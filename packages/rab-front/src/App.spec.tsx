@@ -107,6 +107,27 @@ describe('App', () => {
     expect(await screen.findByText('Welcome to your workspace')).toBeInTheDocument();
   });
 
+  it.each([
+    ['/terms', 'Terms of Service'],
+    ['/privacy', 'Privacy Policy'],
+  ])('owner item 15: %s is public: a signed-out visitor sees it (no redirect to sign-in), and the page calls no API', async (path, title) => {
+    window.history.pushState({}, '', path);
+    render(<App />);
+    expect(await screen.findByRole('heading', { level: 1, name: title })).toBeInTheDocument();
+    expect(window.location.pathname).toBe(path);
+    expect(screen.queryByText('Welcome to your workspace')).not.toBeInTheDocument();
+    // Only the app shell's own host lookup (WorkspaceHostGate) runs, exactly as on /login; nothing from the page.
+    expect(mockApi.get.mock.calls.map(([url]) => url).filter((url) => url !== '/public/workspace-host')).toEqual([]);
+    expect(mockApi.post).not.toHaveBeenCalled();
+  });
+
+  it('owner item 15: the sign-in footer links to the in-app /terms and /privacy pages, not an external site', async () => {
+    render(<App />);
+    expect(await screen.findByText('Welcome to your workspace')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Terms of Service' })).toHaveAttribute('href', '/terms');
+    expect(screen.getByRole('link', { name: 'Privacy Policy' })).toHaveAttribute('href', '/privacy');
+  });
+
   it('shows the API error message on failed login', async () => {
     mockApi.post.mockRejectedValue({ response: { status: 401, data: { message: 'Invalid email or password.' } } });
     const user = userEvent.setup();

@@ -1,0 +1,69 @@
+/* Public legal pages (/terms, /privacy): one readable column, theme tokens only. */
+.legal-page {
+  min-height: 100dvh;
+  background: var(--bg-primary);
+  color: var(--font-primary);
+  padding: 40px 24px 64px;
+}
+.legal-page__inner {
+  max-width: 680px;
+  margin: 0 auto;
+}
+.legal-page__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 48px;
+}
+.legal-page__header .auth-mark {
+  width: 32px;
+  height: 32px;
+  margin: 0;
+}
+.legal-page__back {
+  font-size: 13px;
+  color: var(--font-secondary);
+  text-decoration: none;
+}
+.legal-page__back:hover {
+  text-decoration: underline;
+}
+.legal-page__title {
+  font-size: 28px;
+  line-height: 1.25;
+  font-weight: 600;
+  letter-spacing: -0.3px;
+  margin: 0 0 8px;
+}
+.legal-page__updated {
+  font-size: 13px;
+  color: var(--font-tertiary);
+  margin: 0 0 32px;
+}
+.legal-page__pending {
+  font-size: 15px;
+  color: var(--font-secondary);
+  margin: 16px 0 0;
+}
+.legal-page__section {
+  margin-top: 28px;
+}
+.legal-page__section h2 {
+  font-size: 17px;
+  font-weight: 600;
+  margin: 0 0 10px;
+}
+.legal-page__section p,
+.legal-page__section li {
+  font-size: 14px;
+  line-height: 1.65;
+  color: var(--font-secondary);
+}
+.legal-page__section p {
+  margin: 0 0 12px;
+}
+.legal-page__section ul {
+  margin: 0 0 12px;
+  padding-left: 20px;
+}
