@@ -8,7 +8,7 @@ import { DataSource } from 'typeorm';
 import { AppModule } from '../../app.module';
 import { AuthCacheRedisClientProvider } from '../../engine/core-modules/auth/services/auth-cache-redis-client.provider';
 import { PasswordHashingService } from '../../engine/core-modules/auth/services/password-hashing.service';
-import { STEP_UP_PASSWORD_LIMIT } from '../../engine/core-modules/auth/services/step-up-reauth.service';
+import { STEP_UP_PASSWORD_LIMIT, STEP_UP_PASSWORD_USER_CEILING } from '../../engine/core-modules/auth/services/step-up-reauth.service';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { codeAt, earlyInStep, secretFromOtpauth } from './helpers/mfa-test-kit';
@@ -20,7 +20,9 @@ import { integrationTestDatabaseReady } from '../../database/typeorm/core/integr
  * Owner rules §R.4 (admin sign-in like Twenty): which actions need the per-action two-factor code. This file covers:
  *  - Generating new backup codes needs a fresh CURRENT authenticator code and nothing else (owner rules 26 Dec 21:00, R.2,
  *    like Twenty's generateTwoFactorAuthenticationBackupCodes): no password, no backup code, no session grant.
- *  - Step-up password attempts are limited per user (STEP_UP_PASSWORD_LIMIT): the next wrong guess gets 429.
+ *  - Step-up password attempts are limited per user AND session (STEP_UP_PASSWORD_LIMIT): the next wrong guess on that
+ *    session gets 429, and another session of the same user is not locked (owner H114 b); across all sessions a per-user
+ *    ceiling (STEP_UP_PASSWORD_USER_CEILING) still bounds guessing.
  * Changing another person's email is gone (H103, see h103-no-email-change-for-others.integration.spec.ts); changing your
  * own email arrives in its own PR with its own tests.
  * Real PostgreSQL with RLS, real Redis, real HTTP.
@@ -45,6 +47,13 @@ describeIfDb('Step-up scope: new backup codes take a fresh current code; the ste
   const stepUpFailures = async (userId: string, reason: string) =>
     (await owner.query(`SELECT count(*)::int AS n FROM core.audit_log WHERE action = 'auth.step_up_failed' AND target_user_id = $1 AND metadata->>'reason' = $2`, [userId, reason]))[0]
       .n as number;
+
+  /** This user's step-up password buckets: the ceiling and every per-session bucket under it. */
+  async function clearStepUpBuckets(userId: string): Promise<void> {
+    const ceiling = `crewflow:test:login-rate:step-up-password:${sha256(userId)}`;
+    const keys = [ceiling, ...(await redis.client.keys(`${ceiling}:session:*`))];
+    await redis.client.del(...keys);
+  }
 
   async function seededManager(label: string): Promise<{ who: TestIdentity; organisationId: string }> {
     const seeded = await factory.createOrganisationWithManagers(1, { permissions: 'production', workspace: true, label });
@@ -97,7 +106,6 @@ describeIfDb('Step-up scope: new backup codes take a fresh current code; the ste
   it(`ABUSE (#525 review): after ${STEP_UP_PASSWORD_LIMIT.capacity} wrong step-up passwords the next attempt is 429, even with the right password`, async () => {
     const { who } = await seededManager('h64lim');
     const token = await plainToken(who);
-    const bucket = `crewflow:test:login-rate:step-up-password:${sha256(who.userId)}`;
     try {
       for (let i = 0; i < STEP_UP_PASSWORD_LIMIT.capacity; i++) {
         const res = await http().post('/rest/v1/auth/step-up').set(bearer(token)).set('Origin', ORIGIN).send({ currentPassword: `wrong-${i}` });
@@ -108,7 +116,44 @@ describeIfDb('Step-up scope: new backup codes take a fresh current code; the ste
       expect(limited.body).toMatchObject({ code: 'STEP_UP_RATE_LIMITED', retryAfter: expect.any(Number) });
       expect(await stepUpFailures(who.userId, 'password_rate_limited')).toBe(1);
     } finally {
-      await redis.client.del(bucket);
+      await clearStepUpBuckets(who.userId);
+    }
+  });
+
+  it('ABUSE (owner H114 b): a session that spent its step-up passwords locks only itself; the same user\'s other session steps up, and its success never unlocks the first', async () => {
+    const { who } = await seededManager('h114ses');
+    const stolen = await plainToken(who);
+    const victim = await plainToken(who);
+    const stepUp = (token: string, currentPassword: string) => http().post('/rest/v1/auth/step-up').set(bearer(token)).set('Origin', ORIGIN).send({ currentPassword });
+    try {
+      for (let i = 0; i < STEP_UP_PASSWORD_LIMIT.capacity; i++) expect((await stepUp(stolen, `wrong-${i}`)).status).toBe(403);
+      expect((await stepUp(stolen, who.password)).status).toBe(429);
+      const own = await stepUp(victim, who.password);
+      expect(own.status).toBe(200);
+      const again = await stepUp(stolen, who.password);
+      expect(again.status).toBe(429);
+      expect(again.body).toMatchObject({ code: 'STEP_UP_RATE_LIMITED' });
+    } finally {
+      await clearStepUpBuckets(who.userId);
+    }
+  });
+
+  it('ABUSE (owner H114 b): with the per-user ceiling empty, a fresh session of that user is refused 429 before the password is checked, and its own count is not spent', async () => {
+    const { who } = await seededManager('h114ceil');
+    const fresh = await plainToken(who);
+    const ceiling = `crewflow:test:login-rate:step-up-password:${sha256(who.userId)}`;
+    try {
+      // The ceiling as many sessions' wrong guesses leave it: empty, as of Redis' own clock (the script's clock).
+      const [seconds, micros] = (await redis.client.time()) as [string | number, string | number];
+      const nowMs = Number(seconds) * 1000 + Math.floor(Number(micros) / 1000);
+      await redis.client.hset(ceiling, 'level', '0', 'at', String(nowMs));
+      await redis.client.pexpire(ceiling, STEP_UP_PASSWORD_USER_CEILING.windowMs);
+      const res = await http().post('/rest/v1/auth/step-up').set(bearer(fresh)).set('Origin', ORIGIN).send({ currentPassword: who.password });
+      expect(res.status).toBe(429);
+      expect(res.body).toMatchObject({ code: 'STEP_UP_RATE_LIMITED', retryAfter: expect.any(Number) });
+      expect(await redis.client.keys(`${ceiling}:session:*`)).toEqual([]);
+    } finally {
+      await clearStepUpBuckets(who.userId);
     }
   });
 

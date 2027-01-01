@@ -6,7 +6,7 @@ import { TenantContextService } from '../../tenant/tenant-context.service';
 import { AuthCacheRedisClientProvider } from './auth-cache-redis-client.provider';
 import { MfaFactorService } from './mfa-factor.service';
 import { PasswordHashingService } from './password-hashing.service';
-import { STEP_UP_PASSWORD_LIMIT, StepUpReauthService } from './step-up-reauth.service';
+import { STEP_UP_PASSWORD_LIMIT, STEP_UP_PASSWORD_USER_CEILING, StepUpReauthService } from './step-up-reauth.service';
 
 /**
  * #525 review (LOW): the per-user step-up password bucket. Database-free: the token bucket itself is the shared Lua script
@@ -16,10 +16,15 @@ import { STEP_UP_PASSWORD_LIMIT, StepUpReauthService } from './step-up-reauth.se
 const USER = '00000000-0000-4000-8000-0000000a0001';
 const ctx = { organisationId: '00000000-0000-4000-8000-0000000b0001', workspaceId: null, userId: USER, sessionId: 'sess-1' };
 
-function harness(evalImpl: () => Promise<unknown>, opts: { passwordHash?: string | null; grant?: Record<string, unknown>; mfa?: boolean } = {}) {
+type EvalImpl = (...args: unknown[]) => Promise<unknown>;
+
+function harness(
+  evalImpl: EvalImpl,
+  opts: { passwordHash?: string | null; grant?: Record<string, unknown>; mfa?: boolean; delImpl?: (...keys: string[]) => Promise<number> } = {},
+) {
   const verify = jest.fn(async (_hash: string, password: string) => password === 'right');
   const audit = { record: jest.fn(async () => undefined) };
-  const redis = { client: { eval: jest.fn(evalImpl), del: jest.fn(async () => 1), get: jest.fn(async () => (opts.grant ? JSON.stringify({ u: USER, mfa: false, at: Date.now(), ...opts.grant }) : null)), set: jest.fn(async () => 'OK') } };
+  const redis = { client: { eval: jest.fn(evalImpl), del: jest.fn(opts.delImpl ?? (async (..._keys: string[]) => 1)), get: jest.fn(async () => (opts.grant ? JSON.stringify({ u: USER, mfa: false, at: Date.now(), ...opts.grant }) : null)), set: jest.fn(async () => 'OK') } };
   const tenantContext = {
     runInTenantContext: jest.fn(async (_ctx: unknown, fn: (m: unknown) => unknown) => fn({ query: jest.fn(async () => [{ passwordHash: opts.passwordHash === undefined ? 'stored-hash' : opts.passwordHash }]) })),
   };
@@ -40,22 +45,48 @@ function harness(evalImpl: () => Promise<unknown>, opts: { passwordHash?: string
 const statusOf = (p: Promise<unknown>) => p.then(() => 200, (e: unknown) => (e instanceof HttpException ? e.getStatus() : 'error'));
 
 describe('StepUpReauthService — the step-up password bucket (#525 review)', () => {
-  it('debits one attempt per password check, keyed by the hashed user id (no id in clear), with the code-constant limit', async () => {
+  it('debits one attempt per password check from two buckets at once: this user + session, and the per-user ceiling (hashed ids only)', async () => {
     const h = harness(async () => [1, 0, 0]);
     await h.service.assertCurrentPassword(ctx, 'right');
-    const [, numKeys, key, specs] = h.redis.client.eval.mock.calls[0] as unknown as [string, number, string, string];
-    expect(numKeys).toBe(1);
-    expect(key).toMatch(/^crewflow:test:login-rate:step-up-password:[0-9a-f]{64}$/);
-    expect(key).not.toContain(USER);
-    expect(JSON.parse(specs)).toEqual([{ capacity: STEP_UP_PASSWORD_LIMIT.capacity, windowMs: STEP_UP_PASSWORD_LIMIT.windowMs, cost: 1 }]);
+    const [, numKeys, sessionKey, userKey, specs] = h.redis.client.eval.mock.calls[0] as unknown as [string, number, string, string, string];
+    expect(numKeys).toBe(2);
+    expect(userKey).toMatch(/^crewflow:test:login-rate:step-up-password:[0-9a-f]{64}$/);
+    expect(sessionKey).toMatch(/^crewflow:test:login-rate:step-up-password:[0-9a-f]{64}:session:[0-9a-f]{64}$/);
+    expect(sessionKey.startsWith(`${userKey}:session:`)).toBe(true);
+    for (const key of [sessionKey, userKey]) {
+      expect(key).not.toContain(USER);
+      expect(key).not.toContain(ctx.sessionId);
+    }
+    expect(JSON.parse(specs)).toEqual([
+      { capacity: STEP_UP_PASSWORD_LIMIT.capacity, windowMs: STEP_UP_PASSWORD_LIMIT.windowMs, cost: 1 },
+      { capacity: STEP_UP_PASSWORD_USER_CEILING.capacity, windowMs: STEP_UP_PASSWORD_USER_CEILING.windowMs, cost: 1 },
+    ]);
   });
 
-  it('a correct password empties the count; a wrong one leaves it', async () => {
+  it('owner H114 (b) numbers: 10 per user + session and a per-user ceiling of 30, both over 15 minutes', () => {
+    expect(STEP_UP_PASSWORD_LIMIT).toEqual({ capacity: 10, windowMs: 15 * 60 * 1000 });
+    expect(STEP_UP_PASSWORD_USER_CEILING).toEqual({ capacity: 30, windowMs: 15 * 60 * 1000 });
+    // One session alone refills slower than the ceiling, so it can never empty the ceiling by itself.
+    expect(STEP_UP_PASSWORD_LIMIT.capacity / STEP_UP_PASSWORD_LIMIT.windowMs).toBeLessThan(STEP_UP_PASSWORD_USER_CEILING.capacity / STEP_UP_PASSWORD_USER_CEILING.windowMs);
+  });
+
+  it('two sessions of one user never share a session bucket; both share the same ceiling', async () => {
+    const h = harness(async () => [1, 0, 0]);
+    await h.service.assertCurrentPassword(ctx, 'right');
+    await h.service.assertCurrentPassword({ ...ctx, sessionId: 'sess-2' }, 'right');
+    const calls = h.redis.client.eval.mock.calls as unknown as Array<[string, number, string, string, string]>;
+    expect(calls[0]![2]).not.toBe(calls[1]![2]);
+    expect(calls[0]![3]).toBe(calls[1]![3]);
+  });
+
+  it('a correct password empties this session\'s count and the ceiling; a wrong one leaves both', async () => {
     const h = harness(async () => [1, 0, 0]);
     expect(await statusOf(h.service.assertCurrentPassword(ctx, 'wrong'))).toBe(403);
     expect(h.redis.client.del).not.toHaveBeenCalled();
     await h.service.assertCurrentPassword(ctx, 'right');
-    expect(h.redis.client.del).toHaveBeenCalledWith(expect.stringMatching(/:login-rate:step-up-password:/));
+    const [, , sessionKey, userKey] = h.redis.client.eval.mock.calls[0] as unknown as [string, number, string, string];
+    expect(h.redis.client.del).toHaveBeenCalledTimes(1);
+    expect(h.redis.client.del).toHaveBeenCalledWith(sessionKey, userKey);
   });
 
   it('ABUSE: an empty bucket refuses with 429 STEP_UP_RATE_LIMITED BEFORE the password is checked (even a right one), audited', async () => {
@@ -82,6 +113,100 @@ describe('StepUpReauthService — the step-up password bucket (#525 review)', ()
     expect(await statusOf(h.service.stepUp(ctx, { currentPassword: 'right' }))).toBe(429);
     expect(await statusOf(h.service.assertIdentityProof(ctx, { currentPassword: 'right' }, { requireFactor: false, allowRecoveryCode: false }))).toBe(429);
     expect(h.verify).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * The same deny-all multi-bucket contract as TOKEN_BUCKET_SCRIPT (every bucket pays, or nothing is written), with the clock
+ * stopped: no refill, so the arithmetic is exact. The script itself runs on real Redis in step-up-scope-h64.integration.spec.ts.
+ */
+function frozenBuckets() {
+  const levels = new Map<string, number>();
+  const evalImpl = async (...args: unknown[]): Promise<unknown> => {
+    const numKeys = args[1] as number;
+    const keys = args.slice(2, 2 + numKeys) as string[];
+    const specs = JSON.parse(args[2 + numKeys] as string) as Array<{ capacity: number; cost: number }>;
+    const current = keys.map((key, i) => levels.get(key) ?? specs[i]!.capacity);
+    const short = current.findIndex((level, i) => level < specs[i]!.cost);
+    if (short >= 0) return [0, short + 1, 90_000];
+    keys.forEach((key, i) => levels.set(key, current[i]! - specs[i]!.cost));
+    return [1, 0, 0];
+  };
+  const delImpl = async (...keys: string[]): Promise<number> => keys.filter((key) => levels.delete(key)).length;
+  return { evalImpl, delImpl, levels };
+}
+
+describe('StepUpReauthService — per-session bucket and per-user ceiling (owner H114 b)', () => {
+  const session = (id: string) => ({ ...ctx, sessionId: id });
+
+  it(`ABUSE: a stolen session that spends its ${STEP_UP_PASSWORD_LIMIT.capacity} guesses locks only itself; the real user's other session still steps up`, async () => {
+    const b = frozenBuckets();
+    const h = harness(b.evalImpl, { delImpl: b.delImpl });
+    for (let i = 0; i < STEP_UP_PASSWORD_LIMIT.capacity; i++) expect(await statusOf(h.service.assertCurrentPassword(session('stolen'), `wrong-${i}`))).toBe(403);
+    expect(await statusOf(h.service.assertCurrentPassword(session('stolen'), 'right'))).toBe(429);
+    h.verify.mockClear();
+    expect(await statusOf(h.service.assertCurrentPassword(session('victim'), 'right'))).toBe(200);
+    expect(h.verify).toHaveBeenCalledTimes(1);
+  });
+
+  it('ABUSE: the victim\'s correct password never resets the stolen session\'s count', async () => {
+    const b = frozenBuckets();
+    const h = harness(b.evalImpl, { delImpl: b.delImpl });
+    for (let i = 0; i < STEP_UP_PASSWORD_LIMIT.capacity; i++) await statusOf(h.service.assertCurrentPassword(session('stolen'), `wrong-${i}`));
+    expect(await statusOf(h.service.assertCurrentPassword(session('victim'), 'right'))).toBe(200);
+    expect(await statusOf(h.service.assertCurrentPassword(session('stolen'), 'right'))).toBe(429);
+  });
+
+  it(`ABUSE: guesses spread over many sessions still stop at the per-user ceiling (${STEP_UP_PASSWORD_USER_CEILING.capacity}); a fresh session is then refused before any check`, async () => {
+    const b = frozenBuckets();
+    const h = harness(b.evalImpl, { delImpl: b.delImpl });
+    const sessions = Math.ceil(STEP_UP_PASSWORD_USER_CEILING.capacity / STEP_UP_PASSWORD_LIMIT.capacity);
+    let wrong = 0;
+    for (let s = 0; s < sessions; s++) {
+      for (let i = 0; i < STEP_UP_PASSWORD_LIMIT.capacity && wrong < STEP_UP_PASSWORD_USER_CEILING.capacity; i++, wrong++) {
+        expect(await statusOf(h.service.assertCurrentPassword(session(`guesser-${s}`), `wrong-${wrong}`))).toBe(403);
+      }
+    }
+    expect(wrong).toBe(STEP_UP_PASSWORD_USER_CEILING.capacity);
+    h.verify.mockClear();
+    const error = await h.service.assertCurrentPassword(session('fresh'), 'right').catch((e: HttpException) => e);
+    expect((error as HttpException).getStatus()).toBe(429);
+    expect((error as HttpException).getResponse()).toMatchObject({ code: 'STEP_UP_RATE_LIMITED', retryAfter: 90 });
+    expect(h.verify).not.toHaveBeenCalled();
+    expect(h.reasons()).toContain('password_rate_limited');
+  });
+
+  it('a check refused by the ceiling debits nothing from that session (deny-all): it gets its full count once the ceiling refills', async () => {
+    const b = frozenBuckets();
+    const h = harness(b.evalImpl, { delImpl: b.delImpl });
+    for (let s = 0; s < 3; s++) for (let i = 0; i < STEP_UP_PASSWORD_LIMIT.capacity; i++) await statusOf(h.service.assertCurrentPassword(session(`g-${s}`), `w-${s}-${i}`));
+    expect(await statusOf(h.service.assertCurrentPassword(session('fresh'), 'wrong'))).toBe(429);
+    const sessionKeyOfFresh = (h.redis.client.eval.mock.calls.at(-1) as unknown as [string, number, string])[2];
+    expect(b.levels.has(sessionKeyOfFresh)).toBe(false);
+  });
+
+  it('no session id: one shared "no session" bucket at the per-session numbers, plus the ceiling (never unlimited)', async () => {
+    const b = frozenBuckets();
+    const h = harness(b.evalImpl, { delImpl: b.delImpl });
+    const noSession = { ...ctx, sessionId: undefined };
+    for (let i = 0; i < STEP_UP_PASSWORD_LIMIT.capacity; i++) expect(await statusOf(h.service.assertCurrentPassword(noSession, `wrong-${i}`))).toBe(403);
+    expect(await statusOf(h.service.assertCurrentPassword(noSession, 'right'))).toBe(429);
+    const key = (h.redis.client.eval.mock.calls[0] as unknown as [string, number, string])[2];
+    expect(key).toMatch(/:session:no-session$/);
+  });
+
+  it('ABUSE: Redis failing refuses with 503 on every session, never allows the check', async () => {
+    for (const evalImpl of [async () => Promise.reject(new Error('ECONNREFUSED')), async () => 'nonsense', async () => [1, 0]]) {
+      const h = harness(evalImpl);
+      expect(await statusOf(h.service.assertCurrentPassword(session('a'), 'right'))).toBe(503);
+      expect(await statusOf(h.service.assertCurrentPassword(session('b'), 'right'))).toBe(503);
+      expect(h.verify).not.toHaveBeenCalled();
+    }
+  });
+
+  it('a correct password whose count clear fails (Redis) is still accepted: the counts only refill on their own', async () => {
+    const h = harness(async () => [1, 0, 0], { delImpl: async () => Promise.reject(new Error('ECONNRESET')) });
+    expect(await statusOf(h.service.assertCurrentPassword(session('a'), 'right'))).toBe(200);
   });
 });
 

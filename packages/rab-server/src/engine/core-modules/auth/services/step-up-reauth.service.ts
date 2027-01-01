@@ -53,14 +53,27 @@ interface StepUpGrant {
 const PASSWORD_MESSAGE = 'Re-enter your current password to continue.';
 
 /**
- * #525 review (LOW): per USER, how many step-up password checks may be attempted (every entry point here that checks a
- * password: POST /auth/step-up, the inline proofs, the legacy password-only sites). A code constant like
- * ADMIN_MFA_RESET_LIMIT: 10, refilling over 15 minutes (one more every 90 s). A correct password empties the account's
- * count, so normal use never reaches it; someone holding a live session but not the password is slowed to ten guesses,
- * then one per 90 s, across every route and session. Fail closed: Redis unavailable → 503, never "allow".
- * The same atomic token bucket the sign-in limiter uses; key `crewflow:{NODE_ENV}:login-rate:step-up-password:{sha256(userId)}`.
+ * How many step-up password checks may be attempted (every entry point here that checks a password: POST /auth/step-up,
+ * the inline proofs, the legacy password-only sites). Code constants like ADMIN_MFA_RESET_LIMIT, in two buckets debited
+ * together in one atomic token-bucket step (a check refused by either bucket burns neither):
+ *
+ * - STEP_UP_PASSWORD_LIMIT, per user AND session (owner H114 (b), 1 Jan 2027; #525 review Low-2): 10, refilling over
+ *   15 minutes (one more every 90 s), the number the single per-user bucket had. Someone holding a stolen live session
+ *   but not the password is slowed to ten guesses, then one per 90 s, on THAT session only: the real user's other
+ *   sessions keep their own ten, so one session can no longer lock the account out of every step-up.
+ * - STEP_UP_PASSWORD_USER_CEILING, per user across every session: 30 over the same 15 minutes (3 x), so guessing stays
+ *   bounded however many sessions it is spread over. One session alone refills at a third of the ceiling's rate, so it
+ *   can never empty the ceiling by itself.
+ *
+ * A correct password empties this session's count and the account's ceiling (as the single bucket was emptied), never
+ * another session's. A check with no session id (none reaches here from a request today) shares one "no session" bucket
+ * at the per-session numbers. Fail closed: Redis unavailable or a malformed reply -> 503, never "allow".
+ * Keys (the same atomic token bucket the sign-in limiter uses; only hashes, never an id in clear):
+ * `crewflow:{NODE_ENV}:login-rate:step-up-password:{sha256(userId)}` (ceiling) and
+ * `crewflow:{NODE_ENV}:login-rate:step-up-password:{sha256(userId)}:session:{sha256(sessionId)}` (per session).
  */
 export const STEP_UP_PASSWORD_LIMIT = { capacity: 10, windowMs: 15 * 60 * 1000 } as const;
+export const STEP_UP_PASSWORD_USER_CEILING = { capacity: 30, windowMs: 15 * 60 * 1000 } as const;
 
 /**
  * Lane D (M10-2): the sensitive operations gated by `assertRecentStepUp` (recorded on the refusal audit row). Adding an
@@ -534,14 +547,24 @@ export class StepUpReauthService {
       await this.recordFailure(ctx, 'password');
       throw new ForbiddenException(PASSWORD_MESSAGE);
     }
-    await this.clearPasswordAttempts(ctx.userId);
+    await this.clearPasswordAttempts(ctx);
   }
 
-  /** STEP_UP_PASSWORD_LIMIT: 429 STEP_UP_RATE_LIMITED (Retry-After seconds in `retryAfter`), or 503 when Redis fails. */
+  /** STEP_UP_PASSWORD_LIMIT (this session) and STEP_UP_PASSWORD_USER_CEILING (this user): 429 STEP_UP_RATE_LIMITED (Retry-After seconds in `retryAfter`), or 503 when Redis fails. */
   private async admitPasswordAttempt(ctx: StepUpCtx): Promise<void> {
     let reply: unknown;
     try {
-      reply = await this.redis.client.eval(TOKEN_BUCKET_SCRIPT, 1, this.passwordBucketKey(ctx.userId), JSON.stringify([{ capacity: STEP_UP_PASSWORD_LIMIT.capacity, windowMs: STEP_UP_PASSWORD_LIMIT.windowMs, cost: 1 }]));
+      // Session bucket first, then the user ceiling: both must pay, or neither is debited (TOKEN_BUCKET_SCRIPT).
+      reply = await this.redis.client.eval(
+        TOKEN_BUCKET_SCRIPT,
+        2,
+        this.sessionPasswordBucketKey(ctx),
+        this.passwordBucketKey(ctx.userId),
+        JSON.stringify([
+          { capacity: STEP_UP_PASSWORD_LIMIT.capacity, windowMs: STEP_UP_PASSWORD_LIMIT.windowMs, cost: 1 },
+          { capacity: STEP_UP_PASSWORD_USER_CEILING.capacity, windowMs: STEP_UP_PASSWORD_USER_CEILING.windowMs, cost: 1 },
+        ]),
+      );
     } catch (error) {
       throw this.unavailable(error);
     }
@@ -561,17 +584,27 @@ export class StepUpReauthService {
     );
   }
 
-  /** After a correct password. Best effort: a Redis failure only leaves the count to refill on its own. */
-  private async clearPasswordAttempts(userId: string): Promise<void> {
+  /**
+   * After a correct password: this session's count and the account's ceiling, never another session's (owner H114 b).
+   * Best effort: a Redis failure only leaves the counts to refill on their own.
+   */
+  private async clearPasswordAttempts(ctx: StepUpCtx): Promise<void> {
     try {
-      await this.redis.client.del(this.passwordBucketKey(userId));
+      await this.redis.client.del(this.sessionPasswordBucketKey(ctx), this.passwordBucketKey(ctx.userId));
     } catch (error) {
       this.logger.warn(`step-up password count not cleared: ${maskRedisSecrets((error as Error).message)}`);
     }
   }
 
+  /** The per-user ceiling (STEP_UP_PASSWORD_USER_CEILING); the key the single per-user bucket used before H114 (b). */
   private passwordBucketKey(userId: string): string {
     return `crewflow:${this.env.get('NODE_ENV')}:login-rate:step-up-password:${createHash('sha256').update(userId).digest('hex')}`;
+  }
+
+  /** The per-user-and-session bucket (STEP_UP_PASSWORD_LIMIT). No session id: one shared "no session" bucket. */
+  private sessionPasswordBucketKey(ctx: StepUpCtx): string {
+    const session = ctx.sessionId ? createHash('sha256').update(ctx.sessionId).digest('hex') : 'no-session';
+    return `${this.passwordBucketKey(ctx.userId)}:session:${session}`;
   }
 
   /**
