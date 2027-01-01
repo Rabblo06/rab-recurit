@@ -17513,7 +17513,10 @@ entry above.
   ordinary failure (same backoff, same failure count), but the next run is never earlier than the server's value;
   above the backoff it is jittered only later (as a 429's wait). The backoff is unchanged: doubling factors 2/4/8/16 ×
   the poll interval (30 s → 60/120/240/300 s), ±20 % jitter, cap 5 min, Retry-After floor. Any other status, or a 503
-  without a readable header, keeps the current backoff exactly. 429 timer handling is unchanged. A 503 still never signs
+  without a readable header, keeps the current backoff exactly (outside a running wait, see Opt-2). The 429 timer is
+  never earlier than before and stays within the same upper bound (R to 1.2 R); drawing random twice (the backoff and
+  the rest of the wait, `schedule`) can make it slightly later on average, and can raise a 503 whose floor sits just
+  under the backoff a little (e.g. 60 s to about 64 s). A 503 still never signs
   anyone out (`endsSession` false; a 503 refresh keeps the tokens).
 - **Renewal path (the #576 P1-C question):** a 503 on `/auth/refresh` is mapped by the same `APIError.from`, and
   `SessionGate.refresh` passes the error through unchanged, so a poll whose request needed a refresh gets the same
