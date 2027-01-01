@@ -28,6 +28,8 @@ const file = (name: string) => readFileSync(join(__dirname, `uuid-v7.approved-${
 const block = (name: string) => file(name).replace(/\n$/, '');
 const sha256 = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex');
 const collapse = (sql: string) => sql.replace(/\s+/g, ' ').trim();
+/** Escapes every RegExp metacharacter, the backslash included, so a literal matches only itself. */
+const escapeRegExp = (literal: string) => literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /** SHA-256 of each review block, exactly as it stands in SQL-REVIEW-DB-PRS.md (the fenced text plus its final newline). */
 const REVIEW_SHA256 = {
@@ -108,7 +110,7 @@ describe('UuidV7RowIdDefaults1786725000000 emits exactly the approved §103 / §
 
   it('changes exactly the 11 approved id defaults, and never user_session, worker_due_work or a universal_identifier', () => {
     expect([...UUID_V7_DEFAULT_TABLES]).toEqual(['audit_log', 'login_history', 'refresh_token', 'notification', 'push_delivery', 'email_outbox', 'realtime_event', 'worker_event', 'stored_file', 'ai_message', 'ai_usage']);
-    const alters = (sql: string, to: string) => [...sql.matchAll(new RegExp(`ALTER TABLE core\\.([a-z_]+) +ALTER COLUMN id SET DEFAULT ${to.replace(/[.()]/g, '\\$&')};`, 'g'))].map((m) => m[1]);
+    const alters = (sql: string, to: string) => [...sql.matchAll(new RegExp(`ALTER TABLE core\\.([a-z_]+) +ALTER COLUMN id SET DEFAULT ${escapeRegExp(to)};`, 'g'))].map((m) => m[1]);
     expect(alters(UUID_V7_ROW_ID_DEFAULTS_UP_SQL, 'core.uuid_v7()')).toEqual([...UUID_V7_DEFAULT_TABLES]);
     expect(alters(UUID_V7_ROW_ID_DEFAULTS_DOWN_SQL, 'gen_random_uuid()')).toEqual([...UUID_V7_DEFAULT_TABLES]);
     expect(UUID_V7_ROW_ID_DEFAULTS_UP_SQL.match(/ALTER TABLE/g)).toHaveLength(11);
