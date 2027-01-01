@@ -20708,3 +20708,59 @@ payslip was registered. That time is already shown as the document date and vers
   - *Window-close jitter:* the deferred catch-up run waits the server's value (capped at 5 min) plus 0 to +20 %, never
     less, so the phones of one venue that were all deferred do not catch up in the same second. The 5 min cap and the
     2^failures ladder are unchanged. Test: random 0 / .5 / .999999 run at 90 / 99 / 108 s for a 90 s `Retry-After`.
+
+## 2027-01-01 — Step-up password limit per user + session, with a per-user ceiling (owner H114 (b), directive 1 Jan 22:00; #525 review Low-2; branch fix/h114-step-up-limit-per-session; service layer only, no SQL)
+
+- **Surface:** every step-up password check in `StepUpReauthService` (`verifyPassword` → `admitPasswordAttempt`):
+  `POST /auth/step-up`, the inline password proofs (payroll approval step-up, user and invite deletion, MFA enrolment and
+  turn-off, the legacy password-only sites). Controllers and other services are unchanged; the limit stays in the service
+  (layer 2), so a job or another service calling it directly is limited the same way.
+- **Before:** one bucket per user, 10 attempts refilling over 15 min, debited before the hash is checked. Someone holding
+  a stolen live session (the cookie, not the password) could keep it empty with one wrong password every 90 s, and the
+  real user's correct password was then refused with 429 on every session and device (availability only).
+- **Rule now (numbers owner-approved with (b), code constants):** two buckets, debited together in one atomic
+  `TOKEN_BUCKET_SCRIPT` step, so a check refused by either bucket burns neither:
+  - `STEP_UP_PASSWORD_LIMIT`, per user **and** session: **10 per 15 min** (one more every 90 s), today's per-user numbers.
+    Key `crewflow:<env>:login-rate:step-up-password:{<sha256(userId)>}:session:<sha256(sessionId)>`.
+  - `STEP_UP_PASSWORD_USER_CEILING`, per user across all sessions: **30 per 15 min** (3 x, one more every 30 s). Key
+    `crewflow:<env>:login-rate:step-up-password:{<sha256(userId)>}`. The braces are literal: the hashed user id is a
+    Redis Cluster hash tag shared by both keys, so the two-key EVAL lands on one slot and cannot fail with CROSSSLOT
+    (#646 review). The old unbraced per-user key is no longer read; what it held expires within 15 min.
+  - A correct password empties this session's bucket and the ceiling (as the single bucket was emptied before), never
+    another session's. A check with no session id shares one "no session" bucket at the per-session numbers (requests
+    always carry one: the access token's `sid` is required, and `stepUp` refuses without it).
+  - Fail closed, unchanged: a Redis error or a malformed reply is 503 `STEP_UP_UNAVAILABLE`, the password is never checked.
+    The 429 body (`STEP_UP_RATE_LIMITED`, `retryAfter`) and the `auth.step_up_failed` / `password_rate_limited` audit row
+    are unchanged.
+- **Actor → action → consequence considered:**
+  - *one stolen session guessing:* 10 guesses, then one per 90 s, on that session only; the real user's other
+    sessions keep their own 10 and step up normally. One session refills at a third of the ceiling's rate, so it can
+    never empty the ceiling by itself.
+  - *the same attacker with several sessions:* bounded by the ceiling, 30 guesses then one per 30 s for the whole
+    account. With three or more sessions draining it, the real user can again be refused (the pre-(b) lockout, now needing
+    several live sessions). **One stolen session can become several:** the workspace hand-over checks that its source
+    session is live when the token is consumed (`login_handoff_consume`, login-handoff-sql.ts) but ends that source
+    session only afterwards (login-handoff.service.ts, `revokeFamily` after `issueHandedOffSession`). So up to 5 hand-over
+    tokens (the per-user live limit) minted from one stolen session and exchanged in parallel can yield up to 5 live
+    sessions, enough to drain the ceiling. The ceiling still bounds guessing (30 per 15 min per account). The real fix
+    (ending the source session inside the consume, atomically) needs SQL and owner approval and is tracked separately;
+    this PR does not change the hand-over SQL.
+  - *the victim's correct password:* never unlocks the attacker's session bucket.
+- **SECURITY TRADE-OFF (owner decision, (b)):** the per-account guessing rate through step-up rises from 10 to at most
+  30 per 15 min (960 → 2 880 a day), in exchange for one stolen session no longer locking the account out. For
+  comparison, password sign-in allows 100 per account per 15 min (`AUTH_LOGIN_ACCOUNT_BURST`), so step-up stays the
+  stricter path, and every guess still needs a live session of that account.
+- **Twenty reference (behaviour only, no code copied):** Twenty has no password step-up (its fresh step-up is a TOTP
+  code). Its password sign-in limiter uses the same layered shape: a narrow bucket (email + client network, 10 per
+  15 min) inside a wider per-email ceiling (100 per 15 min) plus a per-IP bucket, consumed deny-all
+  (`build-password-sign-in-rate-limit-buckets.util.ts`, `PASSWORD_SIGN_IN_RATE_LIMIT`).
+- **Not in this change:** ending a session whose own bucket empties (the #525 review's optional idea) is left for the
+  owner.
+- **Tests:** `step-up-reauth.service.spec.ts` (two keys, hashed only, in one call with both specs; the numbers 10/30 per
+  15 min; two sessions never share a session bucket but share the ceiling; a correct password clears exactly this
+  session and the ceiling; ABUSE with a deny-all bucket fake: a stolen session locks only itself, the victim's success
+  never unlocks it, guesses spread over three sessions stop at 30 and a fresh session is then refused before any check,
+  a ceiling refusal spends nothing from the session, no session id is still limited, Redis failing or a malformed reply
+  is 503 on every session, a failed count clear does not refuse a correct password). `step-up-scope-h64.integration.spec.ts`
+  (real Redis and HTTP: 10 wrong → 429 on that session; a second session of the same user steps up (200) while the
+  first stays 429; an empty ceiling refuses a fresh session 429 before the password check and writes no session bucket).
