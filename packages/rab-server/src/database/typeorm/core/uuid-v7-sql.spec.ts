@@ -18,7 +18,7 @@ import {
 } from './uuid-v7-sql';
 
 /**
- * Phase D-4 (owner H51; SQL-REVIEW-DB-PRS.md §103, with the §176 parse fix to §A.2): what UuidV7RowIdDefaults1786725000000
+ * Phase D-4 (owner H51; SQL-REVIEW-DB-PRS.md §103, with the §176 parse fix to §A.2 and §176 addendum B, H231: both bodies plpgsql): what UuidV7RowIdDefaults1786725000000
  * emits must be EXACTLY the approved text. The approved blocks are committed verbatim in uuid-v7.approved-*.sql, copied
  * from §103 (A.1, A.3, the §B up template with its three placeholders, the §B down block) and §176 (A.2 AFTER), not from
  * the migration. Their SHA-256 below pins them to the review text: a changed byte in a committed copy fails here too.
@@ -31,8 +31,8 @@ const collapse = (sql: string) => sql.replace(/\s+/g, ' ').trim();
 
 /** SHA-256 of each review block, exactly as it stands in SQL-REVIEW-DB-PRS.md (the fenced text plus its final newline). */
 const REVIEW_SHA256 = {
-  'a1-native': '04b5f7a5b1293e269debda05f8b12884325ef48b1ffbe9ebafe719131bfd466b', // §103 §A.1
-  'a2-portable': '90c101d80c1b9b8692a2a201870e9d8ae630606ef39c15d406711e980f7d3e60', // §176 AFTER (§103 §A.2 did not parse)
+  'a1-native': '88dcbbf4a181f097d63cb848bbcd62b2b5cf58e5ce814483efb33788fe90d820', // §176 addendum B (H231) A.1: §103 §A.1 as LANGUAGE plpgsql
+  'a2-portable': 'e890ca427acb234b4e81208a7c79c7a7cb27cd971ce0a5cc74345174daa81b4c', // §176 addendum B (H231) A.2: the §176 AFTER expression as LANGUAGE plpgsql
   'a3-grants': '5c994c8c542e1191c86c178273138c8a406e4f0001821652cba3c6bac89ab259', // §103 §A.3
   'b-up-template': 'ead581a1675749472e82339c65ee39e74cac7fc9f850b1cd598edc91bcb1198d', // §103 §B up
   'b-down': '8bd0092403fdb29f59efcc8f978fe750ff3ff83b24debec79532f6e74d24988b', // §103 §B down
@@ -89,12 +89,12 @@ describe('UuidV7RowIdDefaults1786725000000 emits exactly the approved §103 / §
     const up = collapse(UUID_V7_ROW_ID_DEFAULTS_UP_SQL);
     const fns = [UUID_V7_NATIVE_FUNCTION_SQL, UUID_V7_PORTABLE_FUNCTION_SQL].map(collapse);
     for (const fn of fns) {
-      expect(fn).toMatch(/^CREATE OR REPLACE FUNCTION core\.uuid_v7\(\) RETURNS uuid LANGUAGE sql VOLATILE PARALLEL SAFE SET search_path = pg_catalog, pg_temp AS \$fn\$/);
+      expect(fn).toMatch(/^CREATE OR REPLACE FUNCTION core\.uuid_v7\(\) RETURNS uuid LANGUAGE plpgsql VOLATILE PARALLEL SAFE SET search_path = pg_catalog, pg_temp AS \$fn\$/);
       // No definer, no dynamic SQL, no table access: the only core name is the function's own.
       expect(fn).not.toMatch(/SECURITY DEFINER|\bEXECUTE\b|\bINSERT\b|\bUPDATE\b|\bDELETE\b|FROM core\./);
       expect(fn.match(/core\./g)).toHaveLength(1);
     }
-    expect(collapse(UUID_V7_NATIVE_FUNCTION_SQL)).toContain('SELECT pg_catalog.uuidv7()');
+    expect(collapse(UUID_V7_NATIVE_FUNCTION_SQL)).toContain('AS $fn$ BEGIN RETURN pg_catalog.uuidv7(); END $fn$;');
     expect(collapse(UUID_V7_PORTABLE_FUNCTION_SQL)).toContain('pg_catalog.overlay( pg_catalog.uuid_send(pg_catalog.gen_random_uuid()), pg_catalog.substring(pg_catalog.int8send(t.us / 1000), 3, 6), 1, 6)');
     expect(up).toContain("IF pg_catalog.current_setting('server_version_num')::integer >= 180000 THEN");
     expect(collapse(UUID_V7_GRANTS_SQL)).toBe(

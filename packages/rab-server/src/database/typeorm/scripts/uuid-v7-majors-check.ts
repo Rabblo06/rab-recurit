@@ -104,7 +104,7 @@ export async function runUuidV7MajorsCheck(log: (line: string) => void = console
       check(major >= 18 ? native : !native && /pg_catalog\.gen_random_uuid\(\)/.test(fn.prosrc), `body is the ${major >= 18 ? 'native (PG18+)' : 'portable (PG16/17)'} one`);
       check(fn.prosecdef === false, 'core.uuid_v7() is not SECURITY DEFINER');
       check(JSON.stringify(fn.proconfig) === JSON.stringify(['search_path=pg_catalog, pg_temp']), 'search_path pinned to pg_catalog, pg_temp');
-      check(fn.owner === 'rab_secure_owner' && fn.lanname === 'sql' && fn.provolatile === 'v', 'owner rab_secure_owner, LANGUAGE sql, VOLATILE');
+      check(fn.owner === 'rab_secure_owner' && fn.lanname === 'plpgsql' && fn.provolatile === 'v', 'owner rab_secure_owner, LANGUAGE plpgsql, VOLATILE');
       check(fn.public_exec === false && fn.app_exec === true && fn.migrator_exec === true, 'PUBLIC has no EXECUTE; crewflow_app and crewflow have EXECUTE');
 
       const defaults = (await c.query(`SELECT c.relname, pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS expr FROM pg_catalog.pg_attrdef d

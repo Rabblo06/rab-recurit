@@ -10,10 +10,11 @@
  * does); uuid-v7-sql.spec.ts asserts the two are still byte-identical, and both equal the committed approved copies
  * (uuid-v7.approved-*.sql).
  *
- *   - PG18 and later: a thin SQL wrapper over `pg_catalog.uuidv7()` (native).
- *   - PG16 / PG17: a portable SQL body with the same layout (48-bit Unix ms, version 0111, 12-bit sub-millisecond
+ *   - PG18 and later: a thin plpgsql wrapper over `pg_catalog.uuidv7()` (native).
+ *   - PG16 / PG17: a portable plpgsql body with the same layout (48-bit Unix ms, version 0111, 12-bit sub-millisecond
  *     fraction, variant 10, 62 random bits from gen_random_uuid()).
- *   - Both: LANGUAGE sql, VOLATILE, PARALLEL SAFE, `SET search_path = pg_catalog, pg_temp`, NOT SECURITY DEFINER, no
+ *   - Both: LANGUAGE plpgsql (§176 addendum B, owner H231 2027-01-01 08:10: a LANGUAGE sql function with a SET clause
+ *     is re-planned on every call on PG16/17, about 2x the insert cost; plpgsql caches its plan per session), VOLATILE, PARALLEL SAFE, `SET search_path = pg_catalog, pg_temp`, NOT SECURITY DEFINER, no
  *     dynamic SQL, no table access. Owner rab_secure_owner (NOLOGIN), PUBLIC revoked, EXECUTE to crewflow_app (runtime
  *     inserts) and crewflow (migration inserts).
  *
@@ -42,19 +43,23 @@ export const UUID_V7_DEFAULT_TABLES = Object.freeze([
   'ai_usage',
 ] as const);
 
-/** §103 §A.1 (PostgreSQL 18 and later), verbatim. */
+/** §103 §A.1 (PostgreSQL 18 and later) as §176 addendum B (H231) gives it: LANGUAGE plpgsql. */
 export const UUID_V7_NATIVE_FUNCTION_SQL = `CREATE OR REPLACE FUNCTION core.uuid_v7() RETURNS uuid
-  LANGUAGE sql VOLATILE PARALLEL SAFE
+  LANGUAGE plpgsql VOLATILE PARALLEL SAFE
   SET search_path = pg_catalog, pg_temp
 AS $fn$
-  SELECT pg_catalog.uuidv7()
+BEGIN
+  RETURN pg_catalog.uuidv7();
+END
 $fn$;`;
 
-/** §103 §A.2 (PostgreSQL 16 and 17), with the §176 parse fix (qualified comma forms of overlay / substring). */
+/** §103 §A.2 (PostgreSQL 16 and 17), with the §176 parse fix (qualified comma forms of overlay / substring) and §176 addendum B (H231): LANGUAGE plpgsql. */
 export const UUID_V7_PORTABLE_FUNCTION_SQL = `CREATE OR REPLACE FUNCTION core.uuid_v7() RETURNS uuid
-  LANGUAGE sql VOLATILE PARALLEL SAFE
+  LANGUAGE plpgsql VOLATILE PARALLEL SAFE
   SET search_path = pg_catalog, pg_temp
 AS $fn$
+BEGIN
+  RETURN (
   SELECT pg_catalog.encode(
            pg_catalog.set_byte(
              pg_catalog.set_byte(
@@ -66,6 +71,8 @@ AS $fn$
              7, (((t.us % 1000) * 4096 / 1000) & 255)::integer),
            'hex')::uuid
     FROM (SELECT (extract(epoch FROM pg_catalog.clock_timestamp()) * 1000000)::bigint AS us) AS t
+  );
+END
 $fn$;`;
 
 /** §103 §A.3, verbatim. */

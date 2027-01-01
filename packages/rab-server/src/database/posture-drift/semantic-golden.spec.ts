@@ -32,7 +32,7 @@ describe('semantic posture goldens per PostgreSQL major', () => {
       const isProvision = (l: string) => l.startsWith('function|provision_workspace(p_workspace_id uuid)|');
       // D-4 (SQL-REVIEW §103): core.uuid_v7() is the native pg_catalog.uuidv7() wrapper on 18 and the portable body on 16/17;
       // everything else on its line (owner, invoker, language, volatility, pinned search_path) is the same on every major.
-      const isUuidV7 = (l: string) => l.startsWith('function|uuid_v7()|owner=rab_secure_owner|definer=false|lang=sql|vol=v|strict=false|leakproof=false|config=search_path=pg_catalog, pg_temp|body=');
+      const isUuidV7 = (l: string) => l.startsWith('function|uuid_v7()|owner=rab_secure_owner|definer=false|lang=plpgsql|vol=v|strict=false|leakproof=false|config=search_path=pg_catalog, pg_temp|body=');
       const bodyDiffers = major >= 18 ? 1 : 0;
       expect(added.filter((l) => !isProvision(l) && !isUuidV7(l))).toEqual(['acl|audit_log|crewflow:MAINTAIN:false']);
       expect(added.filter(isProvision)).toHaveLength(1);

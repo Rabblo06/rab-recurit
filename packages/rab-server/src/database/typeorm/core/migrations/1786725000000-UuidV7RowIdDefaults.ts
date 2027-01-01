@@ -2,11 +2,11 @@ import { MigrationInterface, QueryRunner } from 'typeorm';
 
 /**
  * Phase D-4 (owner H51, approved 2026-12-25 "(1) wrapper; (2) yes; (3) yes, out"; build order 2027-01-01 03:10):
- * SQL-REVIEW-DB-PRS.md §103 §B, with §A.1–§A.3 substituted where §B names them, and the §176 parse fix to §A.2.
+ * SQL-REVIEW-DB-PRS.md §103 §B, with §A.1–§A.3 substituted where §B names them, the §176 parse fix to §A.2, and §176 addendum B (owner H231, 2027-01-01 08:10: both bodies LANGUAGE plpgsql).
  *
  * What it does, and nothing else:
  *   1. creates core.uuid_v7(): the native wrapper over pg_catalog.uuidv7() on PostgreSQL 18+, the portable RFC 9562 body on
- *      16/17 (chosen in SQL from server_version_num, inside the DO block); LANGUAGE sql, pinned search_path, NOT SECURITY
+ *      16/17 (chosen in SQL from server_version_num, inside the DO block); LANGUAGE plpgsql (§176 addendum B, H231), pinned search_path, NOT SECURITY
  *      DEFINER, owned by rab_secure_owner, PUBLIC revoked, EXECUTE to crewflow_app and crewflow only;
  *   2. changes ONLY the `id` column DEFAULT of the 11 high-insert core tables (audit_log, login_history, refresh_token,
  *      notification, push_delivery, email_outbox, realtime_event, worker_event, stored_file, ai_message, ai_usage) from
@@ -33,16 +33,20 @@ DO $do$
 BEGIN
   IF pg_catalog.current_setting('server_version_num')::integer >= 180000 THEN
     EXECUTE $q$ CREATE OR REPLACE FUNCTION core.uuid_v7() RETURNS uuid
-  LANGUAGE sql VOLATILE PARALLEL SAFE
+  LANGUAGE plpgsql VOLATILE PARALLEL SAFE
   SET search_path = pg_catalog, pg_temp
 AS $fn$
-  SELECT pg_catalog.uuidv7()
+BEGIN
+  RETURN pg_catalog.uuidv7();
+END
 $fn$; $q$;
   ELSE
     EXECUTE $q$ CREATE OR REPLACE FUNCTION core.uuid_v7() RETURNS uuid
-  LANGUAGE sql VOLATILE PARALLEL SAFE
+  LANGUAGE plpgsql VOLATILE PARALLEL SAFE
   SET search_path = pg_catalog, pg_temp
 AS $fn$
+BEGIN
+  RETURN (
   SELECT pg_catalog.encode(
            pg_catalog.set_byte(
              pg_catalog.set_byte(
@@ -54,6 +58,8 @@ AS $fn$
              7, (((t.us % 1000) * 4096 / 1000) & 255)::integer),
            'hex')::uuid
     FROM (SELECT (extract(epoch FROM pg_catalog.clock_timestamp()) * 1000000)::bigint AS us) AS t
+  );
+END
 $fn$; $q$;
   END IF;
 END
