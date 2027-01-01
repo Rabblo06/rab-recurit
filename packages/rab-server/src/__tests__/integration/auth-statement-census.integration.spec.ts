@@ -62,9 +62,10 @@ const CACHE_SWITCHES = [
   'NOTIFICATION_UNREAD_CACHE_ENABLED',
   'METADATA_L1_CACHE_ENABLED',
 ] as const;
-/** Owner 1 Jan 2027 12:30: every switch above defaults ON except METADATA_L1 (strict booleans: unset or empty = default). */
-const switchOn = (k: (typeof CACHE_SWITCHES)[number]): boolean =>
-  k === 'METADATA_L1_CACHE_ENABLED' ? process.env[k] === 'true' : process.env[k] !== 'false';
+/** Owner 1 Jan 2027 12:30 (+ review M-1): every switch above defaults ON except AUTH_CONTEXT and METADATA_L1 (strict booleans:
+ * unset or empty = default). */
+const DEFAULT_OFF = new Set<string>(['AUTH_CONTEXT_CACHE_ENABLED', 'METADATA_L1_CACHE_ENABLED']);
+const switchOn = (k: (typeof CACHE_SWITCHES)[number]): boolean => (DEFAULT_OFF.has(k) ? process.env[k] === 'true' : process.env[k] !== 'false');
 
 /* eslint-disable @typescript-eslint/no-var-requires */
 const pg = require('pg');

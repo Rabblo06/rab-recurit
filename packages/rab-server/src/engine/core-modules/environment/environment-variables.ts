@@ -410,13 +410,17 @@ export class EnvironmentVariables {
    * expire on their own TTL and are never read once they are version-mismatched regardless of the
    * flag's state.
    *
-   * Code-level default stays `false` (owner decision on review M-1 of #636, 1 Jan 2027: known gap A-1, the role term of the
-   * version vector is SUM(permission_version), so an equal-version role swap without bumpUser keeps the warm key; see
-   * sc08-permission-cache-equivalence.integration.spec.ts "BLOCKER A-1"). The other four caches default on. When on, this
+   * Code-level default stays `false` (review M-1 of #636, 1 Jan 2027; the owner's answer, H238, is pending), for three
+   * reasons: (1) known gap A-1, the role term of the version vector is SUM(permission_version), so an equal-version role
+   * swap without bumpUser keeps the warm key (sc08-permission-cache-equivalence.integration.spec.ts "BLOCKER A-1"); (2) a
+   * status change that does not bump the user's security version is served from a warm entry (TTL 900 s) instead of being
+   * denied on the very next request (the owner's auth-layer1-next-request-denials specs; every status writer today does
+   * bump); (3) a hit reports no session deadlines, so the session-snapshot cache never fills and its S6-2 re-check never
+   * runs (session-snapshot-cache.integration.spec.ts). The other four caches default on. When on, this
    * flag is the EMERGENCY OFF: `AUTH_CONTEXT_CACHE_ENABLED=false` in the environment (runtime.env on DigitalOcean),
    * then RECREATE rab-api and rab-worker (`up -d --force-recreate --no-deps rab-api rab-worker`; `docker compose restart`
    * keeps the old environment), and every request takes the PostgreSQL-only path again. The test suites run with
-   * this default, so CI exercises the cached path; a spec that needs the uncached path sets the flag explicitly.
+   * this default (off); the P1E/P1F/sc specs that cover the cached path set the flag to true explicitly.
    */
   @IsOptional()
   @Type(() => String)

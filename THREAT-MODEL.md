@@ -20405,9 +20405,9 @@ payslip was registered. That time is already shown as the document date and vers
   worker suites workspace-not-ready-skip and report-email-cancellation-audit. This workflow is not a required gate; the required
   gates keep running the code default (off).
 
-## 2027-01-01 — Caches on by default, like Twenty: five Redis caches default ON, each switch an emergency off; `METADATA_L1_CACHE_ENABLED` stays OFF (owner decision 1 Jan 12:30; replaces H204; branch feat/cache-defaults-on, on top of #631; no SQL)
+## 2027-01-01 — Caches on by default, like Twenty: four Redis caches default ON, each switch an emergency off; `AUTH_CONTEXT_CACHE_ENABLED` and `METADATA_L1_CACHE_ENABLED` stay OFF (owner decision 1 Jan 12:30; replaces H204; branch feat/cache-defaults-on, on top of #631; no SQL)
 
-- **What changed:** the DEFAULT of five switches, nowhere their logic. `AUTH_CONTEXT_CACHE_ENABLED`, `USER_SESSION_CACHE_ENABLED`,
+- **What changed:** the DEFAULT of four switches, nowhere their logic (AUTH_CONTEXT: see the M-1 point below). `USER_SESSION_CACHE_ENABLED`,
   `CORE_ENTITY_CACHE_ENABLED`, `WORKSPACE_METADATA_CACHE_ENABLED` and `NOTIFICATION_UNREAD_CACHE_ENABLED` are `true` in the code
   (`environment-variables.ts`), `${KEY:-true}` in `docker-compose.production.yml` and `docker-compose.external-db.yml` (the shared
   optional list, rab-api and rab-worker), `NOTIFICATION_UNREAD_CACHE_ENABLED: ${...:-true}` in the qa and local-build compose
@@ -20461,7 +20461,7 @@ payslip was registered. That time is already shown as the document date and vers
   probe (RealtimeSubscriber got PING probes in R1), so a silently dead subscription stays "live"; staleness is still bounded by the
   TTL. L1 saves Redis GETs only, no database statement. Fix before it can be turned on (follow-up, code only): publish an L1
   clear-all from `flushEntityCache`, plus a test with L1 on across an upgrade block.
-- **Residual risk (the five on):** the trade-offs already accepted per cache are now the default: the D-3 routing trade-off (H50;
+- **Residual risk (the four on):** the trade-offs already accepted per cache are now the default: the D-3 routing trade-off (H50;
   wrong-tenant protection rests on live membership, row RLS and `core.current_org()`, and a manual registry change needs
   `cache:flush entitycache`), C1's at-most-60 s entry with liveness still read from PostgreSQL every request (H19), and the
   display-only core-entity and unread-badge caches (at most their epoch TTL after a missed invalidation). One such display gap
@@ -20473,7 +20473,7 @@ payslip was registered. That time is already shown as the document date and vers
   deletes: a cost, not a risk. A deploy that wants the
   old behaviour must now set a switch to `false` explicitly; an environment that omits it gets the cache. `USER_SESSION_SNAPSHOT_CACHE_ENABLED`
   (owner H47) is not part of this decision and stays off; with C1 on by default, setting it true alone is now accepted at boot.
-- **Tests:** every required gate runs the suites with the five caches on (the code default); isolation and abuse suites
+- **Tests:** every required gate runs the suites with the four caches on (the code default); isolation and abuse suites
   (organisation-isolation, workspace-membership-abuse-cases, manager-workspace-abuse-cases, connection-pool-context-isolation, the
   session suites, and the worker's worker-operations-abuse-cases, H50's gate) run unchanged with them on. Two specs relied on
   unset meaning off: user-session-cache-performance's OFF leg now sets `false` explicitly, and manager-workspace-fresh-poll now
@@ -20483,10 +20483,18 @@ payslip was registered. That time is already shown as the document date and vers
   same Redis never reuses a READY route to a dropped schema (the 42P01 failures the cache-on default exposed in ci-worker).
   The routing-cache census workflow's off leg now also pins `NOTIFICATION_UNREAD_CACHE_ENABLED=false`. No assertion was weakened
   or removed.
-- **Owner decision on review M-1 of #636: `AUTH_CONTEXT_CACHE_ENABLED` stays OFF by default (the other four caches on).** Known gap
-  A-1: the version vector's role term is `SUM(r.permission_version)` (security-version.service.ts:124) and nothing on
+- **Review M-1 of #636: `AUTH_CONTEXT_CACHE_ENABLED` stays OFF by default (the other four caches on; the owner's answer, H238,
+  is pending).** Three reasons. (1) Known gap A-1: the version vector's role term is `SUM(r.permission_version)` (security-version.service.ts:124) and nothing on
   `core.user_role` forces a bump, so swapping one held role for another of the same version without `bumpUser` (operator SQL)
   keeps the cache key and a warm entry keeps the old role's permissions (sc08-permission-cache-equivalence.integration.spec.ts,
   `test.failing` "BLOCKER A-1"). Code default `false`; `${AUTH_CONTEXT_CACHE_ENABLED:-false}` in production.yml and
   external-db.yml; unset in the runtime.env template; pinned by env.validation.cache-defaults.spec.ts. It can be turned on once the
-  role term is fingerprinted per role (SQL change, owner approval first).
+  role term is fingerprinted per role (SQL change, owner approval first). (2) Status without a bump: a user status change that
+  does not bump `core.user.security_version` keeps the cache key, so a warm entry (TTL 900 s) answers 200 where the owner's
+  required denial specs expect 401 on the very next request (auth-layer1-next-request-denials.integration.spec.ts, "a suspended
+  user (status only; sessions untouched)", 6 cases; session-snapshot-cache L1(c)). Every status writer today bumps in the same
+  transaction (manager.service.ts:836, staff.service.ts:986/993, user-deletion.service.ts, containment suspend-test-accounts.ts:203),
+  so with the cache on the guarantee would rest on that convention alone, not on the per-request read. (3) Snapshot interaction: an
+  auth-context hit reports no session deadlines, so the session-snapshot cache (`USER_SESSION_SNAPSHOT_CACHE_ENABLED`, off) never
+  fills and its S6-2 re-check never runs (session-snapshot-cache Bearer and S6-2). These specs are unchanged and pass with the
+  default off; (1) alone would not fix (2) or (3).
