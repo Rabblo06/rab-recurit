@@ -180,6 +180,7 @@ describeIfDb('BUG-002 — silent login hand-over, no peek (integration, real fun
     expect(res.status).toBe(401);
     expect(res.body).toEqual({ code: 'LOGIN_HANDOFF_INVALID', message: 'This sign-in link has expired. Please sign in again.' });
     expect(setCookies(res)).toEqual([]);
+    expect(res.headers['clear-site-data']).toBeUndefined(); // a plain refusal signs nobody out (owner H113 b)
     expect((await handoffRow(foreign)).consumed_at).not.toBeNull();
     const still = await meOnA(victimCookie);
     expect(still.status).toBe(200);

@@ -14,13 +14,11 @@ import { CLIENT_PLATFORM_HEADER, MOBILE_PLATFORM_VALUE } from '../constants/refr
 import { CLIENT_CAPABILITIES_HEADER, parseClientCapabilities } from '../constants/client-capabilities';
 import {
   AuthCookieMode,
-  authCookieClearOptions,
   authCookieModeFromEnv,
   authCookieName,
   authCookieSetOptions,
+  clearAuthCookies,
   clearLegacyAuthCookieIfPresent,
-  legacyAuthCookieClearOptions,
-  legacyAuthCookieName,
   presentedWebSessionTokens,
 } from '../constants/auth-cookie-policy';
 import { AuthCookieMigrationService } from '../services/auth-cookie-migration.service';
@@ -434,24 +432,14 @@ export class AuthController {
     this.clearSignInCookies(response);
   }
 
-  /** Logout's cookie and browser-cache clearing (also used when the logout's cache delete failed, owner H153). */
+  /**
+   * Logout's cookie and browser-data clearing (also used when the logout's cache delete failed, owner H153): the shared
+   * `clearAuthCookies`. P1C.1C: cookie deletion alone is never logout; the row the cookies pointed to is already revoked
+   * above, so a replayed old cookie fails `SessionValidityService.assertActive` on its next use. Owner H113 (b): the answer
+   * also carries `Clear-Site-Data: "cache", "storage"` (SIGN_OUT_CLEAR_SITE_DATA).
+   */
   private clearSignInCookies(response: Response): void {
-    const mode = this.cookieMode;
-    response.clearCookie(authCookieName('refresh', mode), authCookieClearOptions('refresh', mode));
-    // P1C.1C: cookie deletion alone is never logout (the brief's own explicit requirement) — this
-    // only removes the browser's copy; the row it pointed to is already revoked above, so a
-    // replayed old cookie value fails `SessionValidityService.assertActive` on its very next use
-    // regardless of whether this clear ever reaches the browser.
-    response.clearCookie(authCookieName('session', mode), authCookieClearOptions('session', mode));
-    if (mode.hostPrefix) {
-      // Wave 2 lane A2: host mode clears BOTH names, so no legacy copy outlives a logout.
-      response.clearCookie(legacyAuthCookieName('refresh'), legacyAuthCookieClearOptions('refresh', mode));
-      response.clearCookie(legacyAuthCookieName('session'), legacyAuthCookieClearOptions('session', mode));
-    }
-    // WB3/H24: the browser drops what it cached for this site (the `private, no-cache` API answers, the static files).
-    // Owner H113 (b): and its storage (localStorage, sessionStorage, IndexedDB with the saved query cache, service
-    // workers), so the sign-out wipe no longer rests on the page's own JavaScript alone. Cookies are cleared above.
-    response.setHeader('Clear-Site-Data', '"cache", "storage"');
+    clearAuthCookies(response, this.cookieMode);
   }
 
   @MobileApplication()

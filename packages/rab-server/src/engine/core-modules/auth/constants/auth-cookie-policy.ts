@@ -189,14 +189,28 @@ export function presentedWebSessionTokens(request: RequestWithCookies, mode: Aut
 }
 
 /**
- * Removes the browser's copy of every auth cookie (both names in host mode), as POST /auth/logout does. Never logout on
- * its own: the caller has already revoked the rows the cookies point to (H67 2a: two-factor turned off while required).
+ * WB3/H24 + owner H113 (b): what a sign-out answer tells the browser to drop for this origin: its HTTP cache and its
+ * storage (localStorage, sessionStorage, IndexedDB with the saved query cache, service workers), so the wipe never rests on
+ * the page's own JavaScript alone. Never `"cookies"` or `"*"`: those reach the whole registrable domain and would sign the
+ * browser out of every other workspace host; the auth cookies are cleared by name instead.
  */
-export function clearAuthCookies(response: { clearCookie(name: string, options?: CookieOptions): unknown }, mode: AuthCookieMode): void {
+export const SIGN_OUT_CLEAR_SITE_DATA = '"cache", "storage"';
+
+/**
+ * Signs this browser out on its side: removes its copy of every auth cookie (both names in host mode) and sends
+ * `Clear-Site-Data: SIGN_OUT_CLEAR_SITE_DATA`. Used by POST /auth/logout, POST /auth/mfa/disable and the login hand-over
+ * refusal (H142 b2). Never logout on its own: the caller has already revoked the rows the cookies point to (H67 2a:
+ * two-factor turned off while required). Never called for a plain 401 or an expired token.
+ */
+export function clearAuthCookies(
+  response: { clearCookie(name: string, options?: CookieOptions): unknown; setHeader(name: string, value: string): unknown },
+  mode: AuthCookieMode,
+): void {
   response.clearCookie(authCookieName('refresh', mode), authCookieClearOptions('refresh', mode));
   response.clearCookie(authCookieName('session', mode), authCookieClearOptions('session', mode));
   if (mode.hostPrefix) {
     response.clearCookie(legacyAuthCookieName('refresh'), legacyAuthCookieClearOptions('refresh', mode));
     response.clearCookie(legacyAuthCookieName('session'), legacyAuthCookieClearOptions('session', mode));
   }
+  response.setHeader('Clear-Site-Data', SIGN_OUT_CLEAR_SITE_DATA);
 }

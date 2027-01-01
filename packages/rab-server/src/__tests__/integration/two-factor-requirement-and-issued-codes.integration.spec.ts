@@ -559,6 +559,7 @@ describeIfDb('PR 4: two-factor switch and issued recovery codes (integration)', 
       const res = await disable(token, member, await freshCode(member));
       expect(res.status).toBe(200);
       expect(res.body).toEqual({ signedOut: true });
+      expect(res.headers['clear-site-data']).toBe('"cache", "storage"'); // owner H113 (b): a full sign-out
       expect((await factorRow(member)).totp_enabled).toBe(false);
       expect((await http().get('/rest/v1/auth/mfa').set(bearer(token))).status).toBe(401);
       expect((await withCookie(http().get('/rest/v1/auth/mfa'))).status).toBe(401);

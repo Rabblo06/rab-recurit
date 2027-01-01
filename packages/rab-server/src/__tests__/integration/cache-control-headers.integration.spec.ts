@@ -154,6 +154,18 @@ describeIfDb('H24: Cache-Control of every API response', () => {
     });
   });
 
+  it('owner H113 (b): a plain 401 (no token, an unreadable token, a session already ended) never carries Clear-Site-Data', async () => {
+    const noToken = await http().get('/rest/v1/auth/me');
+    const badBearer = await http().get('/rest/v1/auth/me').set('Authorization', 'Bearer not-a-token');
+    const login = await factory.loginRaw(manager, { applicationTarget: 'manager_web' });
+    const ended = login.body.accessToken as string;
+    expect((await http().post('/rest/v1/auth/logout').set('Authorization', `Bearer ${ended}`).send({})).status).toBe(204);
+    const endedSession = await http().get('/rest/v1/auth/me').set('Authorization', `Bearer ${ended}`);
+    for (const res of [noToken, badBearer, endedSession]) {
+      expect({ status: res.status, clearSiteData: res.headers['clear-site-data'] }).toEqual({ status: 401, clearSiteData: undefined });
+    }
+  });
+
   // The route sweep runs last. Unauthenticated, every method (no token, an empty body: a guard refuses it or validation
   // rejects it, no state changes), then authenticated GETs. A route a future change adds is swept too.
   it('every registered route: no-store where H24 says so, private, no-cache otherwise, and never private, no-cache with a cookie', async () => {
