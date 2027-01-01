@@ -61,7 +61,9 @@ import {
  *
  * L2 (owner 1 Jan 15:50, "the Twenty way"; Twenty's core-entity-cache.service.ts `invalidate` after every write in
  * user.service.ts / user-workspace.service.ts, re-implemented): the version key is no longer the only guard. Every entry is
- * also listed in three index sets (its user, its organisation, its session) written in the SAME MULTI as the entry, and
+ * also listed in three index sets (its user, its organisation, its session; sorted sets scored by fill time, pruned of
+ * members older than AUTH_CONTEXT_CACHE_INDEX_TTL_SECONDS on every add, so an organisation's set stays bounded by the fills
+ * of the last 120 s however long the organisation stays busy) written in the SAME MULTI as the entry, and
  * `invalidate(target)` deletes a target's entries (then re-reads the index, up to MAX_DELETE_PASSES, for a concurrent fill).
  * Every user status, membership and role writer awaits that delete after its commit
  * (`assertAuthContextCacheInvalidated`, auth-context-cache-invalidation.ts) and answers 503 AUTH_CONTEXT_CACHE_NOT_CLEARED
@@ -90,7 +92,11 @@ export interface CachedSnapshotData {
  * by the same 60 s as CACHE_DELETE_BREAKER_MS. Correctness still never depends on it (the version key and the deletes).
  */
 export const AUTH_CONTEXT_CACHE_TTL_SECONDS = 60;
-/** Index-set TTL: refreshed on every fill, always longer than any entry it lists (like USER_SESSION_CACHE_INDEX_TTL_SECONDS). */
+/**
+ * Index-set TTL: refreshed on every fill, always longer than any entry it lists (like USER_SESSION_CACHE_INDEX_TTL_SECONDS).
+ * Security review of #643 (L): also the prune horizon. Each add removes members filled more than this long ago (their entry
+ * expired after 60 s); twice the entry TTL, so up to 60 s of clock skew between replicas never drops a live entry's member.
+ */
 export const AUTH_CONTEXT_CACHE_INDEX_TTL_SECONDS = 120;
 /** Delete, then re-read the index and delete what a concurrent fill added meanwhile, at most this many passes (H19). */
 const MAX_DELETE_PASSES = 3;
@@ -225,7 +231,11 @@ export class AuthContextCacheService implements AuthContextCacheInvalidator, OnM
     try {
       const payload = JSON.stringify(data);
       let tx = this.redis.client.multi().set(key, JSON.stringify({ d: payload, m: this.mac(key, payload), k: this.macKeyId }), 'EX', AUTH_CONTEXT_CACHE_TTL_SECONDS);
-      for (const index of this.indexesOf(owners)) tx = tx.sadd(index, key).expire(index, AUTH_CONTEXT_CACHE_INDEX_TTL_SECONDS);
+      const now = Date.now();
+      const horizon = now - AUTH_CONTEXT_CACHE_INDEX_TTL_SECONDS * 1000;
+      for (const index of this.indexesOf(owners)) {
+        tx = tx.zadd(index, now, key).zremrangebyscore(index, '-inf', `(${horizon}`).expire(index, AUTH_CONTEXT_CACHE_INDEX_TTL_SECONDS);
+      }
       const results = await tx.exec();
       if (!results || results.some(([error]) => error)) throw new Error('MULTI/EXEC did not complete');
     } catch (error) {
@@ -247,14 +257,14 @@ export class AuthContextCacheService implements AuthContextCacheInvalidator, OnM
     let deleted = 0;
     try {
       for (let pass = 0; pass < MAX_DELETE_PASSES; pass++) {
-        const members = await this.redis.client.smembers(index);
+        const members = await this.redis.client.zrange(index, 0, -1);
         if (members.length === 0) break;
         for (let i = 0; i < members.length; i += DELETE_BATCH) {
           const batch = members.slice(i, i + DELETE_BATCH);
           const results = await this.redis.client
             .multi()
             .del(...batch)
-            .srem(index, ...batch)
+            .zrem(index, ...batch)
             .exec();
           if (!results || results.some(([error]) => error)) throw new Error('MULTI/EXEC did not complete');
           deleted += Number(results[0]?.[1] ?? 0);

@@ -1,3 +1,5 @@
+import { Logger } from '@nestjs/common';
+
 import type { EnvironmentService } from '../../environment/environment.service';
 import { cacheDeleteBreakerOpen, resetCacheDeleteBreakerForTests } from '../../session-snapshot-cache/cache-delete-breaker';
 import { awaitAllPendingCacheDeletes } from '../../session-snapshot-cache/pending-cache-deletes';
@@ -7,16 +9,18 @@ import {
   AuthContextCacheNotClearedException,
   assertAuthContextCacheInvalidated,
   currentAuthContextCacheInvalidatorForTests,
+  describeAuthContextCacheTarget,
   invalidateAuthContextCache,
   registerAuthContextCacheInvalidator,
   unregisterAuthContextCacheInvalidator,
 } from './auth-context-cache-invalidation';
 import { AUTH_CONTEXT_CACHE_TTL_SECONDS, AuthContextCacheService, type CachedSnapshotData } from './auth-context-cache.service';
 
-/** A small in-memory Redis: strings and sets, MULTI applied in order, optional failure injection. */
+/** A small in-memory Redis: strings and sorted sets, MULTI applied in order, optional failure injection. */
 class FakeRedis {
   readonly strings = new Map<string, { value: string; ttl: number }>();
-  readonly sets = new Map<string, Set<string>>();
+  /** Sorted sets: member -> score. */
+  readonly sets = new Map<string, Map<string, number>>();
   failNext: 'smembers' | 'exec' | null = null;
   /** Called between passes, to add a concurrent fill. */
   onSmembers: (() => void) | null = null;
@@ -29,12 +33,12 @@ class FakeRedis {
     for (const k of keys) if (this.strings.delete(k)) n++;
     return n;
   }
-  async smembers(key: string): Promise<string[]> {
+  async zrange(key: string, _start: number, _stop: number): Promise<string[]> {
     if (this.failNext === 'smembers') {
       this.failNext = null;
       throw new Error('Command timed out crewflow:test:authctx:idx:user:secret');
     }
-    const members = [...(this.sets.get(key) ?? [])];
+    const members = [...(this.sets.get(key)?.keys() ?? [])];
     const hook = this.onSmembers;
     this.onSmembers = null;
     hook?.();
@@ -44,10 +48,19 @@ class FakeRedis {
     const ops: Array<() => unknown> = [];
     const tx = {
       set: (k: string, v: string, _ex: string, ttl: number) => (ops.push(() => (this.strings.set(k, { value: v, ttl }), 'OK')), tx),
-      sadd: (k: string, m: string) => (ops.push(() => (this.sets.set(k, new Set([...(this.sets.get(k) ?? []), m])), 1)), tx),
+      zadd: (k: string, score: number, m: string) => (ops.push(() => (this.sets.set(k, new Map([...(this.sets.get(k) ?? []), [m, score]])), 1)), tx),
+      zremrangebyscore: (k: string, _min: string, max: string) =>
+        (ops.push(() => {
+          const bound = Number(max.replace('(', ''));
+          const set = this.sets.get(k);
+          let n = 0;
+          for (const [m, score] of set ?? []) if (score < bound && set!.delete(m)) n++;
+          return n;
+        }),
+        tx),
       expire: () => (ops.push(() => 1), tx),
       del: (...keys: string[]) => (ops.push(() => keys.filter((k) => this.strings.delete(k)).length), tx),
-      srem: (k: string, ...members: string[]) => (ops.push(() => members.filter((m) => this.sets.get(k)?.delete(m)).length), tx),
+      zrem: (k: string, ...members: string[]) => (ops.push(() => members.filter((m) => this.sets.get(k)?.delete(m)).length), tx),
       exec: async () => {
         if (this.failNext === 'exec') {
           this.failNext = null;
@@ -144,6 +157,25 @@ describe('AuthContextCacheService index sets and invalidate (L2)', () => {
     expect(warn.mock.calls.flat().join(' ')).not.toMatch(/secret|crewflow:/);
   });
 
+  it('the organisation index stays bounded: members filled more than 120 s ago are pruned on each add (review L)', async () => {
+    const { service, redis } = build();
+    const now = jest.spyOn(Date, 'now');
+    try {
+      now.mockReturnValue(1_000_000);
+      for (let i = 0; i < 50; i++) await service.set(`old-${i}`, DATA, { userId: `u-${i}`, organisationId: 'org-1', sessionId: `s-${i}` });
+      expect(redis.sets.get(service.indexKey({ kind: 'organisation', organisationId: 'org-1' }))?.size).toBe(50);
+      now.mockReturnValue(1_000_000 + 121_000);
+      await service.set('fresh', DATA, A);
+      expect([...redis.sets.get(service.indexKey({ kind: 'organisation', organisationId: 'org-1' }))!.keys()]).toEqual(['fresh']);
+      // A member inside the 120 s horizon (a live entry, or clock skew up to 60 s) is never pruned.
+      now.mockReturnValue(1_000_000 + 121_000 + 119_000);
+      await service.set('fresh-2', DATA, A2);
+      expect(redis.sets.get(service.indexKey({ kind: 'organisation', organisationId: 'org-1' }))?.size).toBe(2);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
   it('a MULTI that did not complete writes no entry (never an entry without its indexes)', async () => {
     const { service, redis } = build();
     redis.failNext = 'exec';
@@ -187,8 +219,21 @@ describe('assertAuthContextCacheInvalidated (L2, surfaced like H153)', () => {
     expect(error).toBeInstanceOf(AuthContextCacheNotClearedException);
     expect((error as AuthContextCacheNotClearedException).getStatus()).toBe(503);
     expect((error as AuthContextCacheNotClearedException).getResponse()).toEqual(
-      expect.objectContaining({ code: AUTH_CONTEXT_CACHE_NOT_CLEARED, message: expect.stringMatching(/change is saved/) }),
+      expect.objectContaining({ code: AUTH_CONTEXT_CACHE_NOT_CLEARED, message: expect.stringMatching(/already in effect.*No action is needed/) }),
     );
+  });
+
+  it('a failed delete is logged at warn with the target kind and a hashed id, never the id in clear', async () => {
+    const { service, redis } = build();
+    service.onModuleInit();
+    jest.spyOn((service as unknown as { logger: { warn: (m: string) => void } }).logger, 'warn').mockImplementation(() => undefined);
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    redis.failNext = 'smembers';
+    await assertAuthContextCacheInvalidated([{ kind: 'user', userId: 'user-secret-id' }], 'account_suspended').catch(() => undefined);
+    const lines = warn.mock.calls.map((c) => String(c[0]));
+    expect(lines.some((l) => l.includes(describeAuthContextCacheTarget({ kind: 'user', userId: 'user-secret-id' })) && l.includes('account_suspended'))).toBe(true);
+    expect(lines.join(' ')).not.toContain('user-secret-id');
+    warn.mockRestore();
   });
 
   it('an invalidator that throws is a failed delete, never a silent success', async () => {

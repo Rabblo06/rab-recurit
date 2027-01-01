@@ -925,7 +925,8 @@ export class ManagerService {
     // #557 delta review L4: this transaction locks the user row and then (adminResetPassword's H124 A1 cancel) the request
     // row, the reverse of confirm() and the two-factor reactions; a deadlock is retried once, as a fresh transaction (every
     // check below runs again; the inspection refusal above is a pure check and runs once).
-    return retryOnceOnDeadlock(() => this.tenantContext.runInTenantContext(ctx, async (manager) => {
+    let resetUserId: string | null = null;
+    await retryOnceOnDeadlock(() => this.tenantContext.runInTenantContext(ctx, async (manager) => {
       // SF-2 layer 2: the route's class flag AND its method guard user.reset_password.
       await this.assertRouteFlagTx(manager, ctx, requiredPermission, PermissionFlag.USER_RESET_PASSWORD);
       await this.assertManagerRouteScopeTx(manager, ctx, requiredPermission); // decision 101 (F3)
@@ -946,7 +947,10 @@ export class ManagerService {
         targetFirstName: profile.user!.firstName,
         organisationName: organisation.name,
       });
+      resetUserId = profile.userId;
     }));
+    // L2 (review of #643, L): must_reset_password is in the cache key; the entry goes after the commit too, awaited.
+    if (resetUserId) await assertAuthContextCacheInvalidated([{ kind: 'user', userId: resetUserId }], 'admin_password_reset');
   }
 
   private async findPendingProfileOrFail(manager: EntityManager, ctx: AuthContext, id: string): Promise<ManagerProfile> {

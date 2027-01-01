@@ -26,7 +26,8 @@ function build(dedicated?: string) {
     const ops: Array<() => void> = [];
     const tx = {
       set: (k: string, v: string) => (ops.push(() => void store.set(k, v)), tx),
-      sadd: () => (ops.push(() => undefined), tx),
+      zadd: () => (ops.push(() => undefined), tx),
+      zremrangebyscore: () => (ops.push(() => undefined), tx),
       expire: () => (ops.push(() => undefined), tx),
       exec: async () => ops.map((op) => (op(), [null, 'OK'] as const)),
     };

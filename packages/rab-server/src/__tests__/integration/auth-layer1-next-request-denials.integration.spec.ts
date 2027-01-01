@@ -24,7 +24,8 @@ import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
  *   - 'bump due' (last seen 10 minutes ago, not background): the merged statement decides, then assertActive re-checks and bumps;
  *   - 'background' (x-crewflow-background: 1, last seen 10 minutes ago): never bumps (CF-20), so only the merged flags decide;
  * and for both credential kinds (Bearer, the mobile / API token; the web session cookie, whose hash is also checked, F-06).
- * Caches stay off (production settings), so nothing here can be served from a cache.
+ * Caches are ON (the production defaults since 1 Jan 2027, AUTH_CONTEXT included since L2): a status-only change is a new
+ * AUTH_CONTEXT key (readVector's userState), so a warm entry can never answer for the changed account.
  */
 const RUN = integrationTestDatabaseReady();
 const describeIfReady = RUN ? describe : describe.skip;

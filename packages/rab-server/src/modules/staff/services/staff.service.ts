@@ -1109,7 +1109,8 @@ export class StaffService {
     // #557 delta review L4: this transaction locks the user row and then (adminResetPassword's H124 A1 cancel) the request
     // row, the reverse of confirm() and the two-factor reactions; a deadlock is retried once, as a fresh transaction (every
     // check below runs again; the inspection refusal above is a pure check and runs once).
-    return retryOnceOnDeadlock(() => this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
+    let resetUserId: string | null = null;
+    await retryOnceOnDeadlock(() => this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
       await this.directoryPermissions.assertPermissionTx(manager, ctx, PermissionFlag.USER_RESET_PASSWORD, 'Resetting passwords is not permitted.');
       const profile = await manager.findOne(StaffProfile, { where: { id }, relations: { user: true } });
       if (!profile?.user) throw new NotFoundException('Staff member not found.');
@@ -1127,7 +1128,10 @@ export class StaffService {
         targetFirstName: profile.user!.firstName,
         organisationName: organisation.name,
       });
+      resetUserId = profile.userId;
     }));
+    // L2 (review of #643, L): must_reset_password is in the cache key; the entry goes after the commit too, awaited.
+    if (resetUserId) await assertAuthContextCacheInvalidated([{ kind: 'user', userId: resetUserId }], 'admin_password_reset');
   }
 
   /**

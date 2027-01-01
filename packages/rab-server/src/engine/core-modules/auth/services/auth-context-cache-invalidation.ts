@@ -1,4 +1,6 @@
-import { ServiceUnavailableException } from '@nestjs/common';
+import { createHash } from 'node:crypto';
+
+import { Logger, ServiceUnavailableException } from '@nestjs/common';
 
 import { trackPendingCacheDelete } from '../../session-snapshot-cache/pending-cache-deletes';
 
@@ -11,8 +13,10 @@ import { trackPendingCacheDelete } from '../../session-snapshot-cache/pending-ca
  * Two ways in, both after the commit (never before: a rollback must leave the cache as it was):
  *   - `assertAuthContextCacheInvalidated(targets, reason)`: AWAITED by every status / membership / role writer right after
  *     its transaction returns (the writer census, auth-context-cache-writers.spec.ts, fails if one is missing). A delete
- *     that failed throws `AuthContextCacheNotClearedException` (503 AUTH_CONTEXT_CACHE_NOT_CLEARED): the change IS saved,
- *     the caller is told the old access may linger and to repeat the change. Nothing is hidden or retried silently.
+ *     that failed throws `AuthContextCacheNotClearedException` (503 AUTH_CONTEXT_CACHE_NOT_CLEARED): the change IS saved
+ *     and already in effect (the user's status / roles / membership version are in the cache key, read from PostgreSQL in
+ *     the request's own snapshot, so the old entry is unreachable); only an old copy is left, gone within 60 s. Logged at
+ *     warn with the target kind and a hashed id. Nothing is hidden or retried silently.
  *   - `invalidateAuthContextCache(target, reason)`: never throws; called by `UserSessionCacheService.invalidate`, which every
  *     security-version bump and revoke already reaches after commit, so those paths delete their AUTH_CONTEXT entries too.
  *
@@ -49,9 +53,24 @@ export function currentAuthContextCacheInvalidatorForTests(): AuthContextCacheIn
 
 export const AUTH_CONTEXT_CACHE_NOT_CLEARED = 'AUTH_CONTEXT_CACHE_NOT_CLEARED';
 
-/** Owner question 2 (built as recommended; changeable before merge): the same shape as the H153 sign-out message. */
+/**
+ * Security review of #643 (L): repeating the change is a no-op or a 409 and never re-runs the delete, so the text says what
+ * is true. The 503 status itself stays until the owner decides it (question 2).
+ */
 export const AUTH_CONTEXT_CACHE_NOT_CLEARED_MESSAGE =
-  'The change is saved, but the server could not clear the old access from its cache. Repeat the change to make sure it applies at once.';
+  'The change is saved and already in effect. The server could not clear an old cached copy; it expires within 60 seconds. No action is needed.';
+
+const logger = new Logger('AuthContextCacheInvalidation');
+
+/** The target for a log line: its kind and a short hash of its id, never the id in clear. */
+export function describeAuthContextCacheTarget(target: AuthContextCacheTarget): string {
+  const id = target.kind === 'user' ? target.userId : target.kind === 'organisation' ? target.organisationId : target.sessionId;
+  return `${target.kind}:${createHash('sha256').update(id).digest('hex').slice(0, 12)}`;
+}
+
+function safeReason(reason: string): string {
+  return /^[a-z0-9_:-]{1,64}$/i.test(reason) ? reason : 'a security change';
+}
 
 export class AuthContextCacheNotClearedException extends ServiceUnavailableException {
   constructor() {
@@ -83,5 +102,10 @@ export async function invalidateAuthContextCache(target: AuthContextCacheTarget,
  */
 export async function assertAuthContextCacheInvalidated(targets: readonly AuthContextCacheTarget[], reason: string): Promise<void> {
   const results = await Promise.all(targets.map((target) => invalidateAuthContextCache(target, reason)));
-  if (results.some((result) => !result.ok)) throw new AuthContextCacheNotClearedException();
+  const failed = targets.filter((_, i) => !results[i]!.ok);
+  if (failed.length === 0) return;
+  logger.warn(
+    `auth context cache not cleared after ${safeReason(reason)} (${failed.map(describeAuthContextCacheTarget).join(', ')}); the change is in effect, the old copy is unreachable by key and expires within 60 s`,
+  );
+  throw new AuthContextCacheNotClearedException();
 }
