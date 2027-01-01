@@ -20711,8 +20711,12 @@ payslip was registered. That time is already shown as the document date and vers
 
 ## 2027-01-01 — Sign-out also clears the site's storage: `Clear-Site-Data: "cache", "storage"` (owner H113 (b), directive 1 Jan 22:00; #527 review Low-1; branch fix/h113-clear-site-data-storage; server only, no SQL)
 
-- **Surface:** `POST /rest/v1/auth/logout` (`auth.controller.ts` `clearSignInCookies`, used by the healthy sign-out and by
-  the 503 `SIGN_OUT_CACHE_NOT_CLEARED` answer). The header was `"cache"` only; it is now `"cache", "storage"`.
+- **Surface:** the one sign-out helper `clearAuthCookies` (`auth-cookie-policy.ts`, `SIGN_OUT_CLEAR_SITE_DATA`), which
+  now clears the auth cookies AND sends the header. Its callers: `POST /rest/v1/auth/logout` (the healthy sign-out and
+  the 503 `SIGN_OUT_CACHE_NOT_CLEARED` answer; it used its own copy before and sent `"cache"` only), `POST
+  /auth/mfa/disable` (every session ended, R.1) and the login hand-over refusal (`POST /auth/login-handoff/exchange`,
+  H142 b2), which before sent no header. The refusal is the case where ANOTHER user's saved data sits in that host's
+  storage: the browser is signed out of that user, and now their saved query cache goes too (#645 review).
 - **Why:** since #527 the web app keeps an allow-listed copy of a few answers in IndexedDB (user id, roles,
   `isPlatformAdmin`, capability flags, workspace name) for up to 24 h. `"cache"` never touches IndexedDB or
   localStorage, so the wipe on sign-out rested on the page's own `discard()` and its localStorage note. On a browser
@@ -20735,11 +20739,11 @@ payslip was registered. That time is already shown as the document date and vers
   record is gone by the time the sign-in page loads, even if the page's own clear was cut off; *a sign-out whose
   session-cache delete failed (503):* same header, the session is already revoked in PostgreSQL; *a logout refused
   before anything is revoked (an invalid refresh token):* no cookie clear and no header, the person is still signed in.
-- **Sign-out paths that do NOT send the header (unchanged, listed for the owner):** `POST /auth/mfa/disable` (ends every
-  session and clears the cookies; the web client then runs `clearSessionAndRedirect`, so the client wipe runs);
-  the login hand-over refusal (`POST /auth/login-handoff/exchange`, H142 b2, clears the cookies); `POST
-  /profile/sessions/logout-all` (not called by the web app; no cookie clear); a session ended by the server (password
-  reset, an admin ending sessions, expiry): the browser learns of it from a 401 and only the client wipe runs.
+- **Paths that do NOT send the header (deliberately):** a plain 401 (no token, an unreadable or expired token, a session
+  already ended by the server: password reset, an admin ending sessions, expiry) and a plain hand-over refusal (an
+  invalid, expired or other-organisation link): nobody is signed out by that answer, so the browser learns of an ended
+  session from the 401 and only the client wipe runs. `POST /profile/sessions/logout-all` is not called by the web app
+  and clears no cookies.
 - **Twenty reference (behaviour only, no code copied):** Twenty's sign-out (`useAuth.ts` `clearSession`) clears
   sessionStorage and a fixed list of session localStorage keys plus its metadata store in the page, and its server
   sends no `Clear-Site-Data`. Crewflow keeps the same client-side wipe and adds the server directive, which also covers
@@ -20747,7 +20751,13 @@ payslip was registered. That time is already shown as the document date and vers
 - **Residual:** browsers without Clear-Site-Data support (older Safari) rely on the client wipe alone, as before. The
   header applies to the origin that received the logout answer only: signing out on one workspace host leaves another
   workspace host's storage to that host's own sign-out or probation.
-- **Tests:** `sign-out-clear-site-data.spec.ts` (the real controller: a sign-out sends exactly `"cache", "storage"`
-  once, never `"cookies"` or `"*"`; a logout refused before any revoke sends no header and clears no cookie);
+- **Tests:** `sign-out-clear-site-data.spec.ts` (the real controllers: a sign-out sends exactly `"cache", "storage"`
+  once, never `"cookies"` or `"*"`; a logout refused before any revoke sends no header and clears no cookie; the helper
+  itself; `mfa/disable` sends it, a refused disable does not; the hand-over refusal sends it, a plain 401 refusal does
+  not); `login-handoff.service.spec.ts` (both H142 b2 refusal modes send it, a duplicate-cookie refusal does not);
+  `login-handoff-wave4.integration.spec.ts` (the real b2 refusal carries it), `bug-002-login-handoff-silent.integration.spec.ts`
+  (a plain other-organisation refusal does not), `two-factor-requirement-and-issued-codes.integration.spec.ts` (the real
+  `mfa/disable` 200 carries it), `cache-control-headers.integration.spec.ts` (no token, a bad token and an ended session:
+  401 with no header);
   `logout-cache-not-cleared.spec.ts` and `user-session-redis-cache.integration.spec.ts` (the 503 path sends both);
   `cache-control-headers.integration.spec.ts` (the real HTTP answer: 204, `no-store`, `"cache", "storage"`).
