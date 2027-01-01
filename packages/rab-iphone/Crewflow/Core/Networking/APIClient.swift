@@ -447,6 +447,16 @@ public final class APIClient: @unchecked Sendable {
 
     // MARK: - Core
 
+    /// Whether `send` may re-send a repeat-safe call once after `error`:
+    /// transient (offline, timeout, 502/503/504, 408), except a 503 carrying
+    /// the server's `Retry-After`. Re-sending that one 0.5 s later would
+    /// ignore the wait the server asked for (the same gap as web #597).
+    static func retriesOnce(after error: APIError) -> Bool {
+        guard error.isTransient else { return false }
+        if case .server(status: 503, retryAfterSeconds: .some(_)) = error { return false }
+        return true
+    }
+
     static func refreshEligible(_ path: String) -> Bool {
         let bare = path.split(separator: "?", maxSplits: 1).first.map(String.init) ?? path
         if !bare.hasPrefix("/auth/") || bare == "/auth/me" || bare == "/auth/logout" { return true }
@@ -486,13 +496,15 @@ public final class APIClient: @unchecked Sendable {
     /// `.safeToRepeat` calls are ever re-sent after a transient failure, and
     /// at most once. Everything else surfaces the failure; callers treat
     /// `APIError.isUncertainOutcome` as "reload the state, then decide".
+    /// A 503 that says when to come back (a readable `Retry-After`) is never
+    /// re-sent here: the caller's poll waits at least that long (#598 G1).
     private func send(_ method: HTTPMethod, _ path: String, body: (any Encodable)?, options: RequestOptions?) async throws -> Data {
         let resolved = options ?? RequestOptions.default(for: method)
         let encoded = try encode(body)
         let generation = await gate.generation
         do {
             return try await execute(method, path, body: encoded, options: resolved, dispatchGeneration: generation)
-        } catch let error as APIError where resolved.retry == .safeToRepeat && error.isTransient {
+        } catch let error as APIError where resolved.retry == .safeToRepeat && Self.retriesOnce(after: error) {
             try? await Task.sleep(nanoseconds: 500_000_000)
             guard await gate.isCurrent(generation) else { throw APIError.sessionChanged }
             Log.network.info("Retrying a repeat-safe request once after a transient failure")
