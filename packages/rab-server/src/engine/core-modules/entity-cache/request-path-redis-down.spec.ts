@@ -84,6 +84,6 @@ describe('request-path caches with Redis down (Step 6)', () => {
     const read = await timed(() => cache.get('crewflow:test:authctx:org:sid:none:1'));
     expect(read.value).toBeNull();
     expect(read.ms).toBeLessThan(BOUND_MS);
-    await expect(cache.set('crewflow:test:authctx:org:sid:none:1', {} as never)).resolves.toBeUndefined();
+    await expect(cache.set('crewflow:test:authctx:org:sid:none:1', {} as never, { userId: 'u', organisationId: 'org', sessionId: 'sid' })).resolves.toBeUndefined();
   });
 });

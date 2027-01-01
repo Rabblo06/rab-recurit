@@ -114,6 +114,8 @@ export class SecurityVersionService {
         organisation_version: string | null;
         permission_override_fingerprint: string | null;
         role_wide_catalogue_fingerprint: string | null;
+        user_state: string | null;
+        role_assignment_fingerprint: string | null;
       }>
     >(
       // sql-injection-reviewed: the only interpolation is ROLE_WIDE_CATALOGUE_FINGERPRINT_SQL, a module constant; every request value is a bound $n parameter.
@@ -129,7 +131,10 @@ export class SecurityVersionService {
          (SELECT security_version FROM core.organisation WHERE id = $3) AS organisation_version,
          (SELECT count(*)::text || '-' || coalesce(md5(string_agg(o.permission_id::text || o.effect, ',' ORDER BY o.permission_id)), '0')
             FROM core.user_permission_override o WHERE o.user_id = $2) AS permission_override_fingerprint,
-         ${ROLE_WIDE_CATALOGUE_FINGERPRINT_SQL} AS role_wide_catalogue_fingerprint`,
+         ${ROLE_WIDE_CATALOGUE_FINGERPRINT_SQL} AS role_wide_catalogue_fingerprint,
+         (SELECT status::text || '-' || must_reset_password::text || '-' || (deleted_at IS NULL)::text FROM core."user" WHERE id = $2) AS user_state,
+         (SELECT count(*)::text || '-' || coalesce(md5(string_agg(ur.role_id::text || ':' || r.permission_version::text, ',' ORDER BY ur.role_id)), '0')
+            FROM core.user_role ur JOIN core.role r ON r.id = ur.role_id WHERE ur.user_id = $2) AS role_assignment_fingerprint`,
       [params.sessionId, params.userId, params.organisationId, params.workspaceId],
     );
     return {
@@ -149,6 +154,9 @@ export class SecurityVersionService {
       permissionOverrideFingerprint: row?.permission_override_fingerprint ?? 'x',
       // §76a: same reasoning; 'x' never matches a readable catalogue.
       roleWideCatalogueFingerprint: row?.role_wide_catalogue_fingerprint ?? 'x',
+      // L2 (owner 1 Jan 15:50, H238 (a)): AUTH_CONTEXT cache-key terms only; 'x' (never produced by the SQL) = unreadable.
+      userState: row?.user_state ?? 'x',
+      roleAssignmentFingerprint: row?.role_assignment_fingerprint ?? 'x',
     };
   }
 }
@@ -173,4 +181,17 @@ export interface SecurityVersionVector {
    * permissions without moving any version counter, so this content term makes every such change a new cache key.
    */
   roleWideCatalogueFingerprint: string;
+  /**
+   * L2 (AUTH_CONTEXT cache key only; the realtime comparison does not read it): `<status>-<must_reset_password>-<not deleted>`
+   * of the user row, read in the same statement. A status change that bumps no version (operator SQL) is still a new cache
+   * key, so a warm entry can never answer for a suspended, reset-required or deleted user. 'x' = no row. Optional so callers
+   * that build a vector by hand (tests, realtime fixtures) need not set it; `readVector` always does.
+   */
+  userState?: string;
+  /**
+   * L2, closes known gap A-1 (H238 (a)): `<count>-<md5 of (role_id ':' permission_version) ordered by role_id | 0>` over the
+   * roles the user holds. `rolePermissionVersion` is a SUM, so swapping one held role for another at the same version kept
+   * the sum; this term names the roles themselves. 'x' = unreadable. Optional for the same reason as `userState`.
+   */
+  roleAssignmentFingerprint?: string;
 }

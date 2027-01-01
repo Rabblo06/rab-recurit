@@ -38,6 +38,7 @@ import { ManagerProfile } from '../entities/manager-profile.entity';
 import { ManagerVenue } from '../entities';
 import { assertPlatformAdminTargetAllowed } from '../../../engine/core-modules/platform-admin/platform-admin-target-guard';
 import { refuseInspection } from '../../../engine/core-modules/platform-admin/admin-actor';
+import { assertAuthContextCacheInvalidated } from '../../../engine/core-modules/auth/services/auth-context-cache-invalidation';
 
 /** Same allowlist-via-lookup-map pattern as `StaffService`'s `STAFF_SORT_COLUMNS` — see that file's comment. */
 const MANAGER_SORT_COLUMNS: Record<string, string> = {
@@ -814,7 +815,8 @@ export class ManagerService {
     // Admin Inspect is read-only, refused here (layer 2) for direct service callers too: the removed H87 step-up used to
     // carry this refusal, and without it the READ ONLY transaction would answer with a database error instead.
     refuseInspection(ctx);
-    return this.tenantContext.runInTenantContext(ctx, async (manager) => {
+    let targetUserId: string | null = null;
+    const summary = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       await this.assertRouteFlagTx(manager, ctx, requiredPermission);
       await this.assertManagerRouteScopeTx(manager, ctx, requiredPermission); // decision 101 (F3)
       await this.assertVenueRouteTargetTx(manager, ctx, id, requiredPermission);
@@ -835,6 +837,7 @@ export class ManagerService {
       }
       await manager.update(User, profile.userId, { status: nextStatus });
       await this.securityVersion.bumpUser(manager, profile.userId);
+      targetUserId = profile.userId;
       profile.user!.status = nextStatus;
       if (active) await this.workspaceMembership.reinstateForUser(manager, profile.userId);
       else await this.workspaceMembership.suspendForUser(manager, profile.userId);
@@ -846,6 +849,9 @@ export class ManagerService {
       });
       return this.toSummaryWithInvite(manager, profile);
     });
+    // L2: after the commit, awaited; a failed delete answers 503 AUTH_CONTEXT_CACHE_NOT_CLEARED (the change is saved).
+    if (targetUserId) await assertAuthContextCacheInvalidated([{ kind: 'user', userId: targetUserId }], active ? 'account_reactivated' : 'account_suspended');
+    return summary;
   }
 
   /**
@@ -1323,6 +1329,7 @@ export class ManagerService {
       return this.deleteUserWithin(manager, ctx, id);
     });
     await this.invalidateUserDisplay(deletedUserId);
+    await assertAuthContextCacheInvalidated([{ kind: 'user', userId: deletedUserId }], 'account_deleted'); // L2
   }
 
   /**
@@ -1339,6 +1346,7 @@ export class ManagerService {
       return this.deleteUserWithin(manager, ctx, id, { workspaceId: ctx.workspaceId ?? null, type: ManagerType.VENUE });
     });
     await this.invalidateUserDisplay(deletedUserId);
+    await assertAuthContextCacheInvalidated([{ kind: 'user', userId: deletedUserId }], 'account_deleted'); // L2
   }
 
   /** Shared body; never reachable without one of the two permission checks above. */
@@ -1380,5 +1388,6 @@ export class ManagerService {
       erasedUserId = profile.userId;
     });
     await this.invalidateUserDisplay(erasedUserId);
+    if (erasedUserId) await assertAuthContextCacheInvalidated([{ kind: 'user', userId: erasedUserId }], 'account_erased'); // L2
   }
 }

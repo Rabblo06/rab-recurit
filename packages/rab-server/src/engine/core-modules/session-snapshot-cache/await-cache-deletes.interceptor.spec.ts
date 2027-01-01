@@ -60,6 +60,18 @@ describe('AwaitCacheDeletesInterceptor (§7, H47 Y3)', () => {
     expect(log).toEqual(['response ok']);
   });
 
+  it('L2: AUTH_CONTEXT_CACHE_ENABLED alone also makes the response wait for the delete it caused', async () => {
+    const log: string[] = [];
+    const authContextOnly = { get: (key: string) => (key === 'AUTH_CONTEXT_CACHE_ENABLED' ? true : key === 'USER_SESSION_SNAPSHOT_CACHE_ENABLED' ? false : undefined) } as never;
+    const interceptor = new AwaitCacheDeletesInterceptor(authContextOnly);
+    await runWithRequestContext(context(), async () => {
+      const handler = { handle: () => new Observable((sub) => (void trackPendingCacheDelete(slowDelete(20, log)), sub.next('ok'), sub.complete())) };
+      const value = await lastValueFrom(interceptor.intercept(http, handler));
+      log.push(`response ${String(value)}`);
+    });
+    expect(log).toEqual(['delete landed', 'response ok']);
+  });
+
   it('non-HTTP contexts pass straight through', async () => {
     const interceptor = new AwaitCacheDeletesInterceptor(env(true));
     await expect(lastValueFrom(interceptor.intercept({ getType: () => 'rpc' } as never, { handle: () => of(1) }))).resolves.toBe(1);

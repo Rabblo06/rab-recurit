@@ -845,7 +845,7 @@ the OpenShip import guard) comes from `docker-compose.image.yml`. The gates that
   `CORE_ENTITY_CACHE_ENABLED`, `WORKSPACE_METADATA_CACHE_ENABLED` or `NOTIFICATION_UNREAD_CACHE_ENABLED`) to `false`
   there and recreate as above. If `USER_SESSION_SNAPSHOT_CACHE_ENABLED=true`, set it to `false` too when switching the
   session cache off (otherwise both services refuse to boot). Before turning `WORKSPACE_METADATA_CACHE_ENABLED` back on,
-  run `cache:flush entitycache` (§8.1). `AUTH_CONTEXT_CACHE_ENABLED` and `METADATA_L1_CACHE_ENABLED` stay unset (off; THREAT-MODEL.md, "caches on by default").
+  run `cache:flush entitycache` (§8.1). `METADATA_L1_CACHE_ENABLED` stays unset (off; THREAT-MODEL.md, "caches on by default"); `AUTH_CONTEXT_CACHE_ENABLED=true` since L2 (THREAT-MODEL.md, L2 entry).
 - **Rotate:** crewflow_owner (`OWNER-LOGIN-DEPLOYMENT.md` "Rotate the crewflow_owner password"), Redis (new hash in the
   ACL, new `REDIS_URL`, `$C up -d --force-recreate rab-redis rab-api rab-worker`), `doadmin` (reset it in the cluster's
   Users page, update `PG_ADMIN_URL`; only db-setup / db-harden use it).

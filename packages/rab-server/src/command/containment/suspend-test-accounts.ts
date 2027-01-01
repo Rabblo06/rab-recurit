@@ -29,6 +29,10 @@ import { DataSource, EntityManager } from 'typeorm';
 import { AuditAction, AuditService } from '../../engine/core-modules/audit/audit.service';
 import { RefreshTokenService } from '../../engine/core-modules/auth/token/services/refresh-token.service';
 import { SecurityVersionService } from '../../engine/core-modules/auth/services/security-version.service';
+import {
+  assertAuthContextCacheInvalidated,
+  AuthContextCacheNotClearedException,
+} from '../../engine/core-modules/auth/services/auth-context-cache-invalidation';
 import { AuthContext } from '../../engine/core-modules/tenant/auth-context.interface';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
 import { WorkspaceMembershipService } from '../../engine/core-modules/tenant/workspace-membership.service';
@@ -209,6 +213,16 @@ export async function suspendContainmentTargets(
           metadata: { ...(options.auditMetadata ?? {}), reason: CONTAINMENT_REASON },
         });
       });
+      // L2 (owner question 4, built as recommended: stop now): after the commit, awaited. A failed AUTH_CONTEXT delete
+      // stops the run and says the suspension itself is saved, so the operator re-runs once Redis is back.
+      try {
+        await assertAuthContextCacheInvalidated([{ kind: 'user', userId: v.userId }], 'containment_suspend');
+      } catch (error) {
+        if (error instanceof AuthContextCacheNotClearedException) {
+          throw new ContainmentRefusal(`user ${v.userId} is suspended, but the auth-context cache delete failed; re-run once Redis is reachable`);
+        }
+        throw error;
+      }
       options.onOutcome({ userId: v.userId, organisationId: v.organisationId, result: 'suspended' });
     } catch (error) {
       const reason = error instanceof ContainmentRefusal ? error.message : `unexpected ${(error as Error).name}`;

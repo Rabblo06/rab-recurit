@@ -28,7 +28,7 @@ type Flag = keyof EnvironmentVariables;
 /** Each flag, its documented default, and what else a valid `true`/`false` needs so that only the flag is under test. */
 const FLAGS: Array<{ flag: Flag; defaultValue: boolean; whenTrue?: Record<string, string>; whenFalse?: Record<string, string> }> = [
   { flag: 'EMAIL_DELIVERY_ENABLED', defaultValue: true },
-  { flag: 'AUTH_CONTEXT_CACHE_ENABLED', defaultValue: false },
+  { flag: 'AUTH_CONTEXT_CACHE_ENABLED', defaultValue: true },
   { flag: 'USER_SESSION_CACHE_ENABLED', defaultValue: true },
   { flag: 'CORE_ENTITY_CACHE_ENABLED', defaultValue: true },
   { flag: 'NOTIFICATION_UNREAD_CACHE_ENABLED', defaultValue: true },

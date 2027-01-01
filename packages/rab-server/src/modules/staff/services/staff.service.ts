@@ -18,6 +18,7 @@ import { isEmailUnavailableViolation } from '../../../engine/filters/email-unava
 import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { PermissionsService } from '../../../engine/core-modules/permissions/permissions.service';
 import { refuseInspection } from '../../../engine/core-modules/platform-admin/admin-actor';
+import { assertAuthContextCacheInvalidated } from '../../../engine/core-modules/auth/services/auth-context-cache-invalidation';
 import { EntityManager, In, QueryFailedError } from 'typeorm';
 
 import { AccountInvite, EmailOutbox, Organisation, OrganisationMember, Permission, Role, RolePermission, User, UserRole } from '../../identity/entities';
@@ -957,7 +958,8 @@ export class StaffService {
     status: (typeof EmploymentStatus)[keyof typeof EmploymentStatus],
     onTransitioned?: (manager: EntityManager, profile: StaffProfile) => Promise<void>,
   ): Promise<StaffSummary> {
-    return this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
+    let statusChangedFor: string | null = null;
+    const summary = await this.tenantContext.runInWorkspaceContext(ctx, async (manager) => {
       // SF-2 layer 2: deactivate and reactivate share the route flag staff.deactivate.
       await this.directoryPermissions.assertPermissionTx(manager, ctx, PermissionFlag.STAFF_DEACTIVATE, 'Changing a staff member\'s status is not permitted.');
       const profile = await manager.findOne(StaffProfile, { where: { id }, relations: { user: true } });
@@ -985,6 +987,7 @@ export class StaffService {
       if (status === EmploymentStatus.INACTIVE) {
         await manager.update(User, profile.userId, { status: UserStatus.SUSPENDED });
         await this.securityVersion.bumpUser(manager, profile.userId);
+        statusChangedFor = profile.userId;
         profile.user!.status = UserStatus.SUSPENDED;
         await this.workspaceMembership.suspendForUser(manager, profile.userId);
         await this.refreshTokenService.revokeAllForUser(manager, profile.userId, 'account_suspended');
@@ -992,6 +995,7 @@ export class StaffService {
       } else if (status === EmploymentStatus.ACTIVE && profile.user!.status === UserStatus.SUSPENDED) {
         await manager.update(User, profile.userId, { status: UserStatus.ACTIVE });
         await this.securityVersion.bumpUser(manager, profile.userId);
+        statusChangedFor = profile.userId;
         profile.user!.status = UserStatus.ACTIVE;
         await this.workspaceMembership.reinstateForUser(manager, profile.userId);
         await this.auditService.record(manager, ctx, AuditAction.ACCOUNT_REACTIVATED, { targetUserId: profile.userId });
@@ -1000,6 +1004,9 @@ export class StaffService {
       if (onTransitioned) await onTransitioned(manager, profile);
       return this.toSummaryWithInvite(manager, profile);
     });
+    // L2: after the commit, awaited; a failed delete answers 503 AUTH_CONTEXT_CACHE_NOT_CLEARED (the change is saved).
+    if (statusChangedFor) await assertAuthContextCacheInvalidated([{ kind: 'user', userId: statusChangedFor }], 'account_status_changed');
+    return summary;
   }
 
   // Owner decision H87: deactivate, reactivate and password reset no longer ask for a step-up, like Twenty. The
@@ -1319,6 +1326,7 @@ export class StaffService {
       deletedUserId = profile.userId;
     });
     await this.invalidateUserDisplay(deletedUserId);
+    if (deletedUserId) await assertAuthContextCacheInvalidated([{ kind: 'user', userId: deletedUserId }], 'account_deleted'); // L2
   }
 
   /**
@@ -1342,6 +1350,7 @@ export class StaffService {
       erasedUserId = profile.userId;
     });
     await this.invalidateUserDisplay(erasedUserId);
+    if (erasedUserId) await assertAuthContextCacheInvalidated([{ kind: 'user', userId: erasedUserId }], 'account_erased'); // L2
   }
 
   /** Tombstones the replaced avatar (row kept as `DELETED`); its object is purged later by `storage:reconcile` — mirrors `ProfileService`'s own identical private helper for the self-service case. */

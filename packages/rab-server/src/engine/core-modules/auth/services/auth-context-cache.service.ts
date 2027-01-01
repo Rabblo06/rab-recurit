@@ -1,19 +1,26 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 
 import type { AuthSecuritySnapshot } from '../../tenant/auth-context.interface';
 import { EnvironmentService } from '../../environment/environment.service';
 import type { SecurityVersionVector } from './security-version.service';
 import { AuthCacheRedisClientProvider } from './auth-cache-redis-client.provider';
 import { resolveAuthCacheMacKey } from '../../secret-encryption/keyring.util';
+import { cacheDeleteBreakerOpen, tripCacheDeleteBreaker } from '../../session-snapshot-cache/cache-delete-breaker';
+import {
+  registerAuthContextCacheInvalidator,
+  unregisterAuthContextCacheInvalidator,
+  type AuthContextCacheInvalidator,
+  type AuthContextCacheTarget,
+} from './auth-context-cache-invalidation';
 
 /**
  * P1E — the version-keyed Redis cache for `AuthSecuritySnapshotService.build()`'s own result.
  * PostgreSQL remains the sole authority; this is a read-through accelerator, gated behind
- * `AUTH_CONTEXT_CACHE_ENABLED` (default false: the one Redis cache kept off by the 1 Jan 2027 decision, review M-1 of #636 —
- * A-1, status-without-bump, snapshot fill; THREAT-MODEL.md "caches on by default" — every call here is a no-op miss when
- * the flag is off, see `isEnabled()`).
+ * `AUTH_CONTEXT_CACHE_ENABLED` (default true since L2, owner 1 Jan 2027 15:50; review M-1 of #636 kept it off for A-1,
+ * status-without-bump and the snapshot fill, all three closed below; `false` is the emergency off, and every call here is
+ * then a no-op miss, see `isEnabled()`).
  *
  * THE CENTRAL DESIGN DECISION — the version vector is part of the cache KEY, never a field
  * compared after a GET:
@@ -52,6 +59,18 @@ import { resolveAuthCacheMacKey } from '../../secret-encryption/keyring.util';
  * a JWT or encryption key. Each entry records the key id (`k`). An entry under another key id (a rotation, or an entry from
  * before this change) is a quiet miss, so rotating the key costs one rebuild per session and nothing else.
  *
+ * L2 (owner 1 Jan 15:50, "the Twenty way"; Twenty's core-entity-cache.service.ts `invalidate` after every write in
+ * user.service.ts / user-workspace.service.ts, re-implemented): the version key is no longer the only guard. Every entry is
+ * also listed in three index sets (its user, its organisation, its session) written in the SAME MULTI as the entry, and
+ * `invalidate(target)` deletes a target's entries (then re-reads the index, up to MAX_DELETE_PASSES, for a concurrent fill).
+ * Every user status, membership and role writer awaits that delete after its commit
+ * (`assertAuthContextCacheInvalidated`, auth-context-cache-invalidation.ts) and answers 503 AUTH_CONTEXT_CACHE_NOT_CLEARED
+ * if it failed (like H153). Every security-version bump and revoke also reaches it after commit through
+ * `UserSessionCacheService.invalidate`. The key also carries the user's status and the exact roles held
+ * (`readVector`'s `userState` / `roleAssignmentFingerprint`), so a raw SQL write that bumps nothing is still a new key.
+ * No hit is served while this process's cache-delete breaker is open (a delete failed or timed out in the last 60 s), and
+ * an entry lives at most TTL_SECONDS (60 s, the same bound as the breaker), so a failed delete is bounded by both.
+ *
  * Caches only the minimum needed to reconstruct `AuthSecuritySnapshot` — never a raw cookie,
  * refresh token, password hash, provider token, MFA secret or any payroll/identity field outside
  * this snapshot's own already-narrow shape.
@@ -66,10 +85,36 @@ export interface CachedSnapshotData {
   effectivePermissions: string[];
 }
 
-const TTL_SECONDS = 900; // bounded hygiene backstop only — see this file's own doc comment; correctness never depends on it.
+/**
+ * L2 (owner question 3, built as recommended; changeable before merge): 900 s -> 60 s, so a delete that failed is bounded
+ * by the same 60 s as CACHE_DELETE_BREAKER_MS. Correctness still never depends on it (the version key and the deletes).
+ */
+export const AUTH_CONTEXT_CACHE_TTL_SECONDS = 60;
+/** Index-set TTL: refreshed on every fill, always longer than any entry it lists (like USER_SESSION_CACHE_INDEX_TTL_SECONDS). */
+export const AUTH_CONTEXT_CACHE_INDEX_TTL_SECONDS = 120;
+/** Delete, then re-read the index and delete what a concurrent fill added meanwhile, at most this many passes (H19). */
+const MAX_DELETE_PASSES = 3;
+const DELETE_BATCH = 500;
+
+/** Who an entry belongs to: the index sets it is listed in. All server-side values from the verified session. */
+export interface AuthContextCacheOwners {
+  userId: string;
+  organisationId: string;
+  sessionId: string;
+}
+
+/** Removes anything key-like from a Redis error message before it is logged. */
+function safeReason(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.replace(/crewflow:[^\s'"]*/g, '<key>').slice(0, 200);
+}
+
+function safeLabel(reason: string): string {
+  return /^[a-z0-9_:-]{1,64}$/i.test(reason) ? reason : 'a security change';
+}
 
 @Injectable()
-export class AuthContextCacheService {
+export class AuthContextCacheService implements AuthContextCacheInvalidator, OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(AuthContextCacheService.name);
 
   private readonly macKey: Buffer;
@@ -82,6 +127,14 @@ export class AuthContextCacheService {
     const resolved = resolveAuthCacheMacKey(String(this.env.get('APP_SECRET')), this.env.get('APP_AUTH_CACHE_HMAC_KEY'));
     this.macKey = resolved.key;
     this.macKeyId = resolved.keyId;
+  }
+
+  onModuleInit(): void {
+    registerAuthContextCacheInvalidator(this);
+  }
+
+  onModuleDestroy(): void {
+    unregisterAuthContextCacheInvalidator(this);
   }
 
   private mac(key: string, payload: string): string {
@@ -107,13 +160,41 @@ export class AuthContextCacheService {
       v.permissionOverrideFingerprint,
       // §76a: which catalogue keys are role-wide has no version either; its content fingerprint makes any change a new key.
       v.roleWideCatalogueFingerprint,
+      // L2: the user row's status / must-reset / deleted state, and the exact roles held (A-1). 'x' = not read.
+      v.userState ?? 'x',
+      v.roleAssignmentFingerprint ?? 'x',
     ].join('.');
     return `crewflow:${env}:authctx:${params.organisationId}:${sidHash}:${params.workspaceId ?? 'none'}:${versionPart}`;
   }
 
-  /** Never throws — any Redis failure (timeout, disconnect, malformed payload) is treated as a plain miss. */
+  /** Redis key of a user's / organisation's / session's index set (the session id is hashed, as in the entry key). */
+  indexKey(target: AuthContextCacheTarget): string {
+    const base = `crewflow:${this.env.get('NODE_ENV')}:authctx:idx`;
+    switch (target.kind) {
+      case 'user':
+        return `${base}:user:${target.userId}`;
+      case 'organisation':
+        return `${base}:org:${target.organisationId}`;
+      case 'session':
+        return `${base}:sid:${createHash('sha256').update(target.sessionId).digest('hex')}`;
+    }
+  }
+
+  private indexesOf(owners: AuthContextCacheOwners): string[] {
+    return [
+      this.indexKey({ kind: 'user', userId: owners.userId }),
+      this.indexKey({ kind: 'organisation', organisationId: owners.organisationId }),
+      this.indexKey({ kind: 'session', sessionId: owners.sessionId }),
+    ];
+  }
+
+  /**
+   * Never throws — any Redis failure (timeout, disconnect, malformed payload) is treated as a plain miss. Also a miss while
+   * this process's cache-delete breaker is open (L2: a delete failed or timed out in the last 60 s, so an entry that should
+   * be gone may still be in Redis; every request reads PostgreSQL until every such entry has expired).
+   */
   async get(key: string): Promise<CachedSnapshotData | null> {
-    if (!this.isEnabled()) return null;
+    if (!this.isEnabled() || cacheDeleteBreakerOpen()) return null;
     try {
       const raw = await this.redis.client.get(key);
       if (!raw) return null;
@@ -134,14 +215,58 @@ export class AuthContextCacheService {
     }
   }
 
-  /** Best-effort — never throws, never delays the response the data is already being returned for. */
-  async set(key: string, data: CachedSnapshotData): Promise<void> {
-    if (!this.isEnabled()) return;
+  /**
+   * Best-effort — never throws, never delays the response the data is already being returned for. L2: the entry and its
+   * three index memberships are written in ONE MULTI/EXEC, so an entry is never in Redis without the indexes a delete reads;
+   * if the MULTI did not complete the entry is taken out again (best effort; bounded by the 60 s TTL and the version key).
+   */
+  async set(key: string, data: CachedSnapshotData, owners: AuthContextCacheOwners): Promise<void> {
+    if (!this.isEnabled() || cacheDeleteBreakerOpen()) return;
     try {
       const payload = JSON.stringify(data);
-      await this.redis.client.set(key, JSON.stringify({ d: payload, m: this.mac(key, payload), k: this.macKeyId }), 'EX', TTL_SECONDS);
+      let tx = this.redis.client.multi().set(key, JSON.stringify({ d: payload, m: this.mac(key, payload), k: this.macKeyId }), 'EX', AUTH_CONTEXT_CACHE_TTL_SECONDS);
+      for (const index of this.indexesOf(owners)) tx = tx.sadd(index, key).expire(index, AUTH_CONTEXT_CACHE_INDEX_TTL_SECONDS);
+      const results = await tx.exec();
+      if (!results || results.some(([error]) => error)) throw new Error('MULTI/EXEC did not complete');
     } catch (error) {
-      this.logger.debug(`auth context cache SET failed, continuing without caching: ${(error as Error).message}`);
+      await Promise.resolve(this.redis.client.del(key)).catch(() => undefined);
+      this.logger.debug(`auth context cache SET failed, continuing without caching: ${safeReason(error)}`);
+    }
+  }
+
+  /**
+   * L2: deletes every entry listed in the target's index set (a user's, an organisation's or a session's), in batches,
+   * removing exactly the deleted members from the set, then reads the index again for a fill that landed meanwhile (at most
+   * MAX_DELETE_PASSES). Nothing to do while the cache is off (no entry is ever served then, and an entry from before the
+   * switch is gone within the 60 s TTL). Never throws: a failure trips the breaker (no hit from this process for 60 s), is
+   * logged with the target kind and reason only, and comes back as `ok: false` for the caller to surface (H153).
+   */
+  async invalidate(target: AuthContextCacheTarget, reason: string): Promise<{ ok: boolean; deleted: number }> {
+    if (!this.isEnabled()) return { ok: true, deleted: 0 };
+    const index = this.indexKey(target);
+    let deleted = 0;
+    try {
+      for (let pass = 0; pass < MAX_DELETE_PASSES; pass++) {
+        const members = await this.redis.client.smembers(index);
+        if (members.length === 0) break;
+        for (let i = 0; i < members.length; i += DELETE_BATCH) {
+          const batch = members.slice(i, i + DELETE_BATCH);
+          const results = await this.redis.client
+            .multi()
+            .del(...batch)
+            .srem(index, ...batch)
+            .exec();
+          if (!results || results.some(([error]) => error)) throw new Error('MULTI/EXEC did not complete');
+          deleted += Number(results[0]?.[1] ?? 0);
+        }
+      }
+      return { ok: true, deleted };
+    } catch (error) {
+      tripCacheDeleteBreaker('authctx_delete_failed');
+      this.logger.warn(
+        `auth context cache delete failed (${target.kind}, after ${safeLabel(reason)}); no cache hit from this process for 60 s and every entry expires within ${AUTH_CONTEXT_CACHE_TTL_SECONDS} s: ${safeReason(error)}`,
+      );
+      return { ok: false, deleted };
     }
   }
 }

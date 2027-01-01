@@ -14,6 +14,7 @@ import {
   type UserSessionCacheTarget,
 } from './user-session-cache-invalidation';
 import { tripCacheDeleteBreaker } from '../../session-snapshot-cache/cache-delete-breaker';
+import { invalidateAuthContextCache } from './auth-context-cache-invalidation';
 import { markRequestCacheDeleteFailed, trackPendingCacheDelete } from '../../session-snapshot-cache/pending-cache-deletes';
 import { bumpSessionSnapshotGenerations } from '../../session-snapshot-cache/session-snapshot-generations';
 import {
@@ -330,10 +331,20 @@ export class UserSessionCacheService implements UserSessionCacheInvalidator, OnM
    * the entry. Runs whatever the flag says (an entry written by another replica, or before the flag was switched off, is
    * still deleted). Never throws: a failure is logged (warn) with the target kind and the reason only, and reported as
    * `ok: false`.
+   *
+   * L2: the same target's AUTH_CONTEXT entries are deleted here too (`invalidateAuthContextCache`, a no-op while that cache
+   * is off), so every security-version bump and revoke that reaches this method also clears the auth-context cache after
+   * its commit. Its failure makes this delete `ok: false` as well (H153: a sign-out whose delete failed says so).
    */
   async invalidate(target: UserSessionCacheTarget, reason: string): Promise<{ ok: boolean; deleted: number }> {
     // §7 PR B, F-1: the target's generation counter first, then the delete (no-op unless the session-snapshot cache is on).
     await bumpSessionSnapshotGenerations(target);
+    const sessionResult = await this.invalidateSessionEntries(target, reason);
+    const authContext = await invalidateAuthContextCache(target, reason);
+    return { ok: sessionResult.ok && authContext.ok, deleted: sessionResult.deleted };
+  }
+
+  private async invalidateSessionEntries(target: UserSessionCacheTarget, reason: string): Promise<{ ok: boolean; deleted: number }> {
     const index = this.indexKey(target);
     let deleted = 0;
     try {

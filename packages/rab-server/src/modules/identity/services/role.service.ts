@@ -16,6 +16,7 @@ import { MEMBER_OBJECT_KEYS, MEMBER_OBJECTS, MemberObjectKey, publicObjectMetada
 import { RecordFilterError, validateRecordFilter } from '../member-access/record-filter';
 import { MemberRolePolicyService } from './member-role-policy.service';
 import { slugify } from '../../../engine/utils/slug.util';
+import { assertAuthContextCacheInvalidated } from '../../../engine/core-modules/auth/services/auth-context-cache-invalidation';
 
 export interface RoleSummary {
   id: string;
@@ -219,7 +220,7 @@ export class RoleService {
 
   async update(ctx: AuthContext, id: string, dto: RoleDefinitionDto): Promise<RoleDefinition> {
     refuseInspection(ctx);
-    return this.tenantContext.runInTenantContext(ctx, async (manager) => {
+    const definition = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       await this.assertPermissionTx(manager, ctx, PermissionFlag.ROLE_MANAGE);
       const role = await this.loadRoleTx(manager, ctx, id, true);
       if (role.assignableToAgents) throw agentRoleManagedElsewhere();
@@ -249,6 +250,10 @@ export class RoleService {
       });
       return this.definitionTx(manager, ctx, role.id);
     });
+    // L2: a role belongs to one organisation (bumpRole's own target); every holder's AUTH_CONTEXT entry goes after the
+    // commit, awaited; a failed delete answers 503 AUTH_CONTEXT_CACHE_NOT_CLEARED (the change is saved).
+    await assertAuthContextCacheInvalidated([{ kind: 'organisation', organisationId: ctx.organisationId! }], 'role_permission_changed');
+    return definition;
   }
 
   /** Custom roles only; refused while any member holds it or any invitation (live or historical) references it. */
