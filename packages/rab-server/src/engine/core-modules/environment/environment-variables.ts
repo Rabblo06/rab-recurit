@@ -400,7 +400,7 @@ export class EnvironmentVariables {
   /**
    * P1E (FULL-ARCHITECTURE-UPGRADE-PLAN.md P1 program) — the Redis session/AuthContext cache
    * rollout flag. When false, every request takes the proven, unmodified PostgreSQL-only
-   * path (`AuthSecuritySnapshotService.build()` exactly as P1C left it). When true (the default), the SAME
+   * path (`AuthSecuritySnapshotService.build()` exactly as P1C left it; the default). When true, the SAME
    * service additionally consults/populates a version-keyed Redis cache — see
    * `AuthContextCacheService`'s own doc comment for why a cache HIT can never be stale: the
    * version vector is part of the cache KEY itself, not a value compared after the fact, so a
@@ -410,8 +410,10 @@ export class EnvironmentVariables {
    * expire on their own TTL and are never read once they are version-mismatched regardless of the
    * flag's state.
    *
-   * Code-level default is `true` (owner decision 1 Jan 2027 12:30, "caches on by default, like Twenty"; replaces H204).
-   * This flag is now the EMERGENCY OFF: `AUTH_CONTEXT_CACHE_ENABLED=false` in the environment (runtime.env on DigitalOcean),
+   * Code-level default stays `false` (owner decision on review M-1 of #636, 1 Jan 2027: known gap A-1, the role term of the
+   * version vector is SUM(permission_version), so an equal-version role swap without bumpUser keeps the warm key; see
+   * sc08-permission-cache-equivalence.integration.spec.ts "BLOCKER A-1"). The other four caches default on. When on, this
+   * flag is the EMERGENCY OFF: `AUTH_CONTEXT_CACHE_ENABLED=false` in the environment (runtime.env on DigitalOcean),
    * then RECREATE rab-api and rab-worker (`up -d --force-recreate --no-deps rab-api rab-worker`; `docker compose restart`
    * keeps the old environment), and every request takes the PostgreSQL-only path again. The test suites run with
    * this default, so CI exercises the cached path; a spec that needs the uncached path sets the flag explicitly.
@@ -420,7 +422,7 @@ export class EnvironmentVariables {
   @Type(() => String)
   @Transform(({ value }) => strictBoolean(value))
   @IsBoolean({ message: STRICT_BOOLEAN_MESSAGE })
-  AUTH_CONTEXT_CACHE_ENABLED: boolean = true;
+  AUTH_CONTEXT_CACHE_ENABLED: boolean = false;
 
   /**
    * Redis checkpoint — the Twenty-style Redis-first UserSession cache (`UserSessionCacheService`).

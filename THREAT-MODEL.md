@@ -20483,3 +20483,10 @@ payslip was registered. That time is already shown as the document date and vers
   same Redis never reuses a READY route to a dropped schema (the 42P01 failures the cache-on default exposed in ci-worker).
   The routing-cache census workflow's off leg now also pins `NOTIFICATION_UNREAD_CACHE_ENABLED=false`. No assertion was weakened
   or removed.
+- **Owner decision on review M-1 of #636: `AUTH_CONTEXT_CACHE_ENABLED` stays OFF by default (the other four caches on).** Known gap
+  A-1: the version vector's role term is `SUM(r.permission_version)` (security-version.service.ts:124) and nothing on
+  `core.user_role` forces a bump, so swapping one held role for another of the same version without `bumpUser` (operator SQL)
+  keeps the cache key and a warm entry keeps the old role's permissions (sc08-permission-cache-equivalence.integration.spec.ts,
+  `test.failing` "BLOCKER A-1"). Code default `false`; `${AUTH_CONTEXT_CACHE_ENABLED:-false}` in production.yml and
+  external-db.yml; unset in the runtime.env template; pinned by env.validation.cache-defaults.spec.ts. It can be turned on once the
+  role term is fingerprinted per role (SQL change, owner approval first).

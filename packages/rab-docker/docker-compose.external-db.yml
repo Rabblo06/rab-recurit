@@ -186,7 +186,8 @@ x-crewflow-optional-env: &optional-env
   # `docker compose restart`, which keeps the old environment). Turning USER_SESSION_CACHE_ENABLED off while
   # USER_SESSION_SNAPSHOT_CACHE_ENABLED=true refuses to boot: turn that off too. METADATA_L1_CACHE_ENABLED is the one
   # exception (stays off, below). --
-  AUTH_CONTEXT_CACHE_ENABLED: ${AUTH_CONTEXT_CACHE_ENABLED:-true}
+  # AUTH_CONTEXT stays OFF (known gap A-1: an equal-version role swap without bumpUser keeps the warm key; THREAT-MODEL.md).
+  AUTH_CONTEXT_CACHE_ENABLED: ${AUTH_CONTEXT_CACHE_ENABLED:-false}
   # C1 session cache (measured saving H14/H50: -2 statements per web cookie request on a hit; liveness is still checked in
   # PostgreSQL every request; a failed sign-out delete answers 503 SIGN_OUT_CACHE_NOT_CLEARED, H153).
   USER_SESSION_CACHE_ENABLED: ${USER_SESSION_CACHE_ENABLED:-true}
