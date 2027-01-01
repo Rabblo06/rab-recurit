@@ -291,7 +291,11 @@ x-crewflow-optional-env: &optional-env
   # cookie request on a hit; liveness is still checked in PostgreSQL every request).
   USER_SESSION_CACHE_ENABLED: ${USER_SESSION_CACHE_ENABLED:-false}
   CORE_ENTITY_CACHE_ENABLED: ${CORE_ENTITY_CACHE_ENABLED:-false}
-  WORKSPACE_METADATA_CACHE_ENABLED: ${WORKSPACE_METADATA_CACHE_ENABLED:-false}
+  # D-3 routing cache: ON by default (owner H50 / Q-D5, 1 Jan 2027: on once the census shows a saving and the abuse spec
+  # passes; numbers in PR #631). A hit skips the FORCE-RLS registry read; membership is still resolved live in PostgreSQL
+  # on every request, and row RLS plus core.current_org() still hide another tenant's rows. Rollback:
+  # WORKSPACE_METADATA_CACHE_ENABLED=false. METADATA_L1_CACHE_ENABLED stays off (owner rule).
+  WORKSPACE_METADATA_CACHE_ENABLED: ${WORKSPACE_METADATA_CACHE_ENABLED:-true}
   METADATA_L1_CACHE_ENABLED: ${METADATA_L1_CACHE_ENABLED:-false}
   METADATA_L1_CACHE_TTL_MS: ${METADATA_L1_CACHE_TTL_MS:-2000}
   METADATA_L1_CACHE_MAX_ENTRIES: ${METADATA_L1_CACHE_MAX_ENTRIES:-5000}

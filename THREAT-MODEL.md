@@ -20036,3 +20036,44 @@ reservation was taken on.
   - `test/realtime_connection_service_test.dart`, group "F9 (R2) make-before-break" (14 tests): due time from `exp`; the second stream uses the refreshed token; make-before-break order; the chain plans from the new token; a quiet old stream reconciles; the given-up second stream; 429 keeps the first; a refused refresh stops; a network failure keeps the stream; a rotated stored token is not refreshed again; too-short and opaque tokens arm nothing; background cancels; the half-lifetime cooldown, which fails with the cooldown removed; F9's refresh racing a 401 refresh stays one refresh (single-flight); a 5xx on the refresh and a 503 on the second stream keep the first stream (review I-1, I-2).
   - `test/access_token_expiry_test.dart` (4 tests): the reader, including malformed and over-long tokens.
   - `test/api_client_refresh_ahead_test.dart` (3 tests): one shared refresh; an account signed out and replaced before the refresh is never refreshed or cleared (review L-1); no token means a 401 and no refresh.
+
+## 2027-01-01 — D-3: the workspace routing cache is ON by default in production (owner H50 / Q-D5, order 1 Jan 03:05; PR #631; no SQL; `METADATA_L1_CACHE_ENABLED` stays OFF)
+
+- **What changed:** the production defaults only. `WORKSPACE_METADATA_CACHE_ENABLED` is `${WORKSPACE_METADATA_CACHE_ENABLED:-true}` in
+  `docker-compose.production.yml` and `docker-compose.external-db.yml` (the shared optional list, rab-api and rab-worker), and the
+  `runtime.env` template (`env/runtime.env.example`) carries `WORKSPACE_METADATA_CACHE_ENABLED=true` for the DigitalOcean stack
+  (`docker-compose.image.yml` does not commit the switch, so runtime.env decides there). The code default stays `false`
+  (`environment-variables.ts`, `env.validation.strict-booleans.spec.ts`), so tests, development and any stack that does not set it
+  keep the uncached path. Rollback: `WORKSPACE_METADATA_CACHE_ENABLED=false` (compose environment, or runtime.env on DigitalOcean),
+  then restart rab-api and rab-worker. No code, query or policy changed.
+- **Measured (ci-routing-cache-census.yaml, the statement census, 13 polled requests, median of 5 warm samples):** every cache off
+  169 DB statements, routing cache on 158 (−11, −6.5 %): −1 on each of the 11 requests that bind a workspace (the FORCE-RLS
+  `core.workspace_schema_registry` read), 0 on the two `/auth/capabilities` requests. DB→API bytes −8.1 % (about 350 B per request).
+  Transactions unchanged (24). Redis: +3 GETs per workspace request (routing epoch, kind epoch, the value). Wall time: no measurable
+  change on CI, where PostgreSQL and Redis are both local (247 ms vs 249 ms summed over the 13 medians).
+- **SECURITY TRADE-OFF (D-3, accepted by the owner as H50):**
+  - *Decision:* on a cache hit the registry read is skipped, so the registry's FORCE-RLS refusal (another organisation's GUCs
+    cannot read this workspace's registry row: `registry-missing`) is not a separate layer on that request.
+  - *What still stops wrong-tenant access:* (1) the workspace id comes only from the verified session, and live membership
+    (`resolve_membership_for_session` / `_for_user`) is resolved in PostgreSQL on every request, before the cache; (2) the schema
+    name is derived from the workspace id and compared with the cached name (ST-07), and the module floors are checked on the
+    cached value; (3) FORCE row RLS on every business table; (4) the service's `core.current_org()` predicate. The worker abuse
+    spec proves (3) and (4) with the flag on: the row's own schema bound with another organisation's GUCs advances 0 rows
+    (`worker-operations-abuse-cases.integration.spec.ts`, legs (a) and (b)).
+  - *Staleness:* only READY outcomes are cached, every failure re-reads PostgreSQL, and every product state change that can make
+    a route wrong invalidates after its commit on every replica (C2: provisioning READY/FAILED, organisation suspension via the
+    global routing epoch, upgrade block/unblock and the cutover via the environment-wide epoch bump, ST-07/floor mismatches).
+    No product code deletes a registry row or drops a workspace schema.
+  - *Residual risk:* a manual database change to `core.workspace_schema_registry` or a workspace schema made outside the
+    application (operator SQL) is not seen until the entry expires (300 s TTL) or the cache is flushed (`cache:flush`, CLI only).
+    The failure is closed, not a leak: the derived schema is the same workspace's, so a stale route can only fail (42P01) or hit
+    that workspace's own rows under row RLS. The first CI run showed exactly this with the test harness's raw-SQL cleanup
+    (a Worker discovery cycle failed with 42P01 on a dropped fixture schema). Runbook rule: after any manual registry or schema
+    change, run `cache:flush` or set the flag to false and restart.
+  - *Reversal:* `WORKSPACE_METADATA_CACHE_ENABLED=false`.
+- **Tests (flag on, ci-routing-cache-census.yaml):** the worker abuse spec alone on an empty Redis database (H50's gate), the
+  server suites workspace-metadata-cache, workspace-routing-every-replica, core-entity-cache, metadata-l1-revocation,
+  organisation-isolation, workspace-membership-abuse-cases, manager-workspace-abuse-cases, connection-pool-context-isolation,
+  workspace-execution-context, workspace-command-runner, workspace-provisioning-owner-flow and storage-cleanup-correctness, and the
+  worker suites workspace-not-ready-skip and report-email-cancellation-audit. This workflow is not a required gate; the required
+  gates keep running the code default (off).
