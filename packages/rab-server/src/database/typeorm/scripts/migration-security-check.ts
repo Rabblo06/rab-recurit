@@ -58,6 +58,7 @@ import { coreMigrationDataSourceOptions, GuardedMigrationDataSource } from '../c
 import { MigrationIdentityError } from '../core/migration-identity';
 import { METADATA_TABLES } from '../core/metadata-tables-sql';
 import { CORE_PAYSLIP_OWN_PAY_REVIEWED_DRIFT } from '../workspace-schema/payslip-own-pay-rls-sql';
+import { CORE_WORKSPACE_COPY_TABLES, DROPPED_OTHER_TABLES } from '../core/drop-core-workspace-copies-sql';
 import { PAYROLL_ADJUSTMENT_WORKER_READ_REVIEWED_DRIFT } from '../core/payroll-adjustment-worker-read-sql';
 import { postMigrationPrivilegeProblems, privilegeDrift, privilegeDriftSnapshot } from '../core/migration-privilege-drift';
 import {
@@ -413,7 +414,39 @@ export const REVIEWED_MIGRATION_DRIFT: Readonly<Record<string, readonly string[]
     '+ policy|mfa_issued_recovery_code|mfa_issued_recovery_code_issuer_is_caller|a|permissive=false|roles=public|using=|check=(issued_by = core.current_uid())',
     '+ policy|mfa_issued_recovery_code|mfa_issued_recovery_code_tenant|*|permissive=true|roles=public|using=(organisation_id = core.current_org())|check=(organisation_id = core.current_org())',
   ],
+  // H222 (owner-approved 2027-01-01 03:05 UTC, exactly as written; THREAT-MODEL "H222"): the one new DELETE policy on
+  // core.notification for the Worker marker (the N1/N2 retention purge keeps working once SF-5 drops notification_tenant),
+  // added only. ENABLE / FORCE RLS and every grant are unchanged (pinned by the golden posture snapshots); no runtime login
+  // gains a privilege.
+  '1786724990000-NotificationDeleteWorker': [
+    "+ policy|notification|notification_delete_worker|d|permissive=true|roles=public|using=((organisation_id = core.current_org()) AND (current_setting('rab.actor_type'::text, true) = 'worker'::text))|check=",
+  ],
 };
+
+/**
+ * Reviewed migrations that DROP whole core tables, by migration file name: their only allowed drift is the removal of the
+ * RLS policies of exactly these tables (each table must lose at least one, so the list cannot go stale), and afterwards none
+ * of them may exist. Any other drift, an added line or a policy of any other table fails. Listing the dropped policies'
+ * full text would only restate what the tables' own migrations already pinned.
+ *   1786724835000-DropCoreWorkspaceCopies (§84 C5, owner-approved 2026-12-12, SQL §84a): the 23 old core copies of the
+ *   workspace-scoped staffing tables and core.hws_backfill_checkpoint.
+ */
+export const REVIEWED_MIGRATION_TABLE_DROPS: Readonly<Record<string, readonly string[]>> = {
+  '1786724835000-DropCoreWorkspaceCopies': [...CORE_WORKSPACE_COPY_TABLES, ...DROPPED_OTHER_TABLES],
+};
+
+/** Problems of a reviewed table-drop migration (REVIEWED_MIGRATION_TABLE_DROPS): unexpected drift lines and dropped tables never seen. */
+export function tableDropDriftProblems(problems: readonly string[], tables: readonly string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const p of problems) {
+    const m = /^privilege-drift - policy\|([^|]+)\|/.exec(p);
+    if (m && tables.includes(m[1]!)) seen.add(m[1]!);
+    else out.push(p);
+  }
+  for (const t of tables) if (!seen.has(t)) out.push(`core.${t}: no policy removed (not dropped, or the reviewed list is stale)`);
+  return out;
+}
 
 type Identity = 'phaseA' | 'bootstrap' | 'restricted' | 'crewflow' | 'crewflow_app' | 'crewflow_worker';
 
@@ -736,7 +769,14 @@ async function laterMigrationsWithDriftCheck(
     const ran = await migrate(db, identity, m.ts);
     const problems = await postMigrationPrivilegeProblems(rowsOf(db), before);
     const reviewed = REVIEWED_MIGRATION_DRIFT[m.name];
-    if (reviewed) {
+    const dropped = REVIEWED_MIGRATION_TABLE_DROPS[m.name];
+    if (dropped) {
+      const left = (await rowsOf(db)(
+        `SELECT c.relname::text AS t FROM pg_catalog.pg_class c WHERE c.relnamespace = 'core'::regnamespace AND c.relname = ANY (ARRAY[${dropped.map((t) => `'${t}'`).join(', ')}]::text[])`,
+      )).map((r) => `core.${String(r.t)} still exists`);
+      const unexpected = [...tableDropDriftProblems(problems, dropped), ...left];
+      check(unexpected.length === 0, `${db}: ${m.name} (${ran.length} applied as ${identity}) drops exactly its ${dropped.length} reviewed table(s) with their policies and changes nothing else`, unexpected);
+    } else if (reviewed) {
       const collapse = (lines: readonly string[]) => lines.map((l) => l.replace(/\s+/g, ' ').trim()).sort();
       const exact = JSON.stringify(collapse(problems)) === JSON.stringify(collapse(reviewed.map((l) => `privilege-drift ${l}`)));
       check(exact, `${db}: ${m.name} (${ran.length} applied as ${identity}) changes exactly its ${reviewed.length} reviewed privilege line(s) and nothing else`, problems);

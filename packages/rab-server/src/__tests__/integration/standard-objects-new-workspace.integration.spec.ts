@@ -81,6 +81,22 @@ describeIfDb('M1 / E2: a new workspace gets its standard objects (integration)',
       [id, ['attendance', 'attendance_correction', 'payroll_record', 'payroll_run', 'payroll_run_line', 'payslip', 'payslip_document']],
     )).rows[0];
     expect(counts).toEqual({ objects: 27, fields: 393, system_locked: 7 });
+    // D-5: every metadata row the creation wrote has an app-made UUID v7 id (version 7, RFC variant); the universal
+    // identifiers keep their version-8 derivation. Test-only version patterns: production code never checks an id's version.
+    const rowIds = (await admin.query(
+      `SELECT id::text AS id FROM core.object_metadata WHERE workspace_id = $1
+       UNION ALL SELECT id::text FROM core.field_metadata WHERE workspace_id = $1
+       UNION ALL SELECT id::text FROM core.field_metadata_option WHERE workspace_id = $1`,
+      [id],
+    )).rows.map((r: { id: string }) => r.id);
+    expect(rowIds.length).toBeGreaterThanOrEqual(27 + 393);
+    expect(rowIds.filter((r: string) => !/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(r))).toEqual([]);
+    const universal = (await admin.query(
+      `SELECT universal_identifier::text AS u FROM core.object_metadata WHERE workspace_id = $1
+       UNION ALL SELECT universal_identifier::text FROM core.field_metadata WHERE workspace_id = $1`,
+      [id],
+    )).rows.map((r: { u: string }) => r.u);
+    expect(universal.filter((u: string) => !/^[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(u))).toEqual([]);
     expect(await metadataCatalogDifferences(admin, { id, org: ws.org, schema: `workspace_${id.replace(/-/g, '')}` }, WORKSPACE_TABLES)).toEqual([]);
 
     const initial = (await admin.query(`SELECT name, status FROM core.upgrade_migration WHERE workspace_id = $1 AND is_initial`, [id])).rows;

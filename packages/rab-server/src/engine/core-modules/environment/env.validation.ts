@@ -81,6 +81,14 @@ export function validate(config: Record<string, unknown>): EnvironmentVariables 
     );
   }
 
+  // Phase D-1 N1/N2 (SQL-REVIEW §93): unread notifications are never kept for less time than read ones (the purge function
+  // refuses it too, so the step would only fail every run). Refused in every environment.
+  if (validated.NOTIFICATION_RETENTION_UNREAD_DAYS < validated.NOTIFICATION_RETENTION_READ_DAYS) {
+    throw new Error(
+      'Invalid environment configuration:\nNOTIFICATION_RETENTION_UNREAD_DAYS must be at least NOTIFICATION_RETENTION_READ_DAYS (unread notifications are never kept for less time than read ones).',
+    );
+  }
+
   // Owner decision 2026-11-15 (PR #163): the manager-entered clock-in floor must lie strictly before the normal clock-in
   // allowance, otherwise the confirmation band is empty and the floor would refuse clock-ins every punch path accepts.
   // Refused in every environment.

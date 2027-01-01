@@ -26,9 +26,10 @@ class ApiException implements Exception {
   final String message;
   final int? retryAfterSeconds;
 
-  /// The server's own `Retry-After` on a 429 (seconds or HTTP date), or null when it sent none. Unlike
-  /// [retryAfterSeconds] (which falls back to 60 s for the message text) this is never a guess: pollers use their own
-  /// default when it is absent.
+  /// The server's own `Retry-After` on a 429 or a 503 (seconds or HTTP date), or null when it sent none or it was
+  /// unreadable. Unlike [retryAfterSeconds] (which falls back to 60 s for the message text) this is never a guess:
+  /// pollers use their own default when it is absent. On a 503 it is only a floor under the poller's own backoff
+  /// (owner Q3, [PollScheduler]).
   final Duration? retryAfter;
 
   /// The decoded JSON error body, when the response was structured JSON
@@ -607,6 +608,10 @@ class ApiClient {
       throw ApiException(
         res.statusCode,
         _extractMessage(res.body),
+        // Q3: a 503 (rate-limit store down, realtime shutting down, auth unavailable) may say when to come back.
+        retryAfter: res.statusCode == 503
+            ? parseRetryAfter(res.headers['retry-after'])
+            : null,
         body: _tryDecodeBody(res.body),
       );
     }
@@ -639,6 +644,36 @@ class ApiClient {
     return false;
   }
 
+  /// F9 (R2 make-before-break): refreshes the access token AHEAD of its expiry through the same single-flight refresh a
+  /// 401 uses, unless the stored token already expires after [streamTokenExpiresAt] (it was rotated meanwhile: nothing to
+  /// do). Only the realtime client calls it, at most once per half token lifetime. Throws [ApiException] 401 when there
+  /// is no token, the identity changed before or while refreshing (CF-36: nothing is refreshed or cleared then), or the
+  /// refresh was refused, in
+  /// which case the session ends exactly as a refused 401-refresh ends it (tokens cleared, [onSessionExpired]). A
+  /// network failure or a 5xx passes through unchanged and touches no stored token.
+  Future<void> refreshAccessTokenAhead({required DateTime streamTokenExpiresAt}) async {
+    final generation = _tokenGeneration;
+    final token = await getAccessToken();
+    if (token == null) {
+      throw ApiException(401, 'Your session has expired. Please sign in again.');
+    }
+    final stored = AccessTokenExpiry.read(token);
+    if (stored != null && stored.expiresAt.isAfter(streamTokenExpiresAt)) return;
+    // CF-36 (#F9 review L-1), as `_request` and `downloadFile` do: an identity signed out across the read above must
+    // never refresh (and so rotate) the account that is signed in now.
+    if (generation != _tokenGeneration) {
+      throw ApiException(401, 'Your session changed while this was loading. Please try again.');
+    }
+    final refreshed = await _refreshAccessToken();
+    if (generation != _tokenGeneration) {
+      throw ApiException(401, 'Your session changed while this was loading. Please try again.');
+    }
+    if (refreshed) return;
+    await clearTokens();
+    onSessionExpired?.call();
+    throw ApiException(401, 'Your session has expired. Please sign in again.');
+  }
+
   Future<bool> _refreshAccessToken() {
     return _refreshInFlight ??= _doRefresh().whenComplete(
       () => _refreshInFlight = null,
@@ -668,7 +703,14 @@ class ApiClient {
     }
     if (res.statusCode == 401 || res.statusCode == 403) return false;
     if (res.statusCode >= 400) {
-      throw ApiException(res.statusCode, _extractMessage(res.body));
+      throw ApiException(
+        res.statusCode,
+        _extractMessage(res.body),
+        // Q3: a refresh refused with 503 (auth or rate-limit store unavailable) may say when to come back.
+        retryAfter: res.statusCode == 503
+            ? parseRetryAfter(res.headers['retry-after'])
+            : null,
+      );
     }
     final data = jsonDecode(res.body) as Map<String, dynamic>;
     if (generation != _tokenGeneration) {
@@ -726,4 +768,35 @@ class DownloadedFile {
   /// `%PDF-` magic: never show or save something that is not actually a PDF.
   bool get isPdf =>
       bytes.length > 4 && bytes[0] == 0x25 && bytes[1] == 0x50 && bytes[2] == 0x44 && bytes[3] == 0x46 && bytes[4] == 0x2D;
+}
+
+/// F9 (R2 make-before-break): the expiry an access token claims, read from its payload WITHOUT verifying it. Only ever a
+/// scheduling hint for the realtime client (when to refresh ahead); the server alone decides whether a token is valid.
+/// Null for anything that is not a three-part token with a numeric `exp`. [lifetime] is `exp − iat`, or zero when the
+/// token carries no usable `iat`. Mirrors iOS `AccessTokenExpiry`.
+class AccessTokenExpiry {
+  const AccessTokenExpiry({required this.expiresAt, required this.lifetime});
+
+  final DateTime expiresAt;
+  final Duration lifetime;
+
+  static AccessTokenExpiry? read(String? token) {
+    if (token == null || token.length > 8192) return null;
+    final parts = token.split('.');
+    if (parts.length != 3) return null;
+    try {
+      final payload = jsonDecode(utf8.decode(base64Url.decode(base64Url.normalize(parts[1]))));
+      if (payload is! Map) return null;
+      final exp = payload['exp'];
+      if (exp is! num || !exp.isFinite) return null;
+      final iat = payload['iat'];
+      final lifetimeSeconds = iat is num && iat.isFinite ? exp - iat : 0;
+      return AccessTokenExpiry(
+        expiresAt: DateTime.fromMillisecondsSinceEpoch((exp * 1000).round(), isUtc: true),
+        lifetime: lifetimeSeconds > 0 ? Duration(milliseconds: (lifetimeSeconds * 1000).round()) : Duration.zero,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
 }

@@ -15,7 +15,7 @@ export class BulkEmailDto {
   @ArrayMinSize(1)
   @ArrayMaxSize(50)
   @ArrayUnique()
-  @IsUUID('4', { each: true })
+  @IsUUID('all', { each: true })
   userIds!: string[];
 
   @IsString()

@@ -19,6 +19,9 @@ import {
   workspaceSchemaName,
 } from './schema-resolver.service';
 
+// D-3 review LOW-2: the organisation the caller bound; the registry row and every cached value carry it.
+const ORG = '66666666-6666-4666-8666-666666666666';
+
 describe('workspaceSchemaName (Phase 1 SchemaResolver)', () => {
   const WS_A = '11111111-1111-4111-8111-111111111111';
   // Derived inside PostgreSQL by core.provision_workspace_schema(uuid) on the migrated disposable DB.
@@ -88,7 +91,7 @@ describe('SchemaResolverService: workspace module version (Phase B schema compat
     const manager = {
       query: async (sql: string) => {
         queries.push(sql);
-        return [{ schema_name: SCHEMA, status: 'READY', schema_version: 1, module_version: moduleVersion, cutover_active: cutoverActive }];
+        return [{ schema_name: SCHEMA, organisation_id: ORG, status: 'READY', schema_version: 1, module_version: moduleVersion, cutover_active: cutoverActive }];
       },
     } as unknown as EntityManager;
     const invalidated: string[] = [];
@@ -128,7 +131,7 @@ describe('SchemaResolverService: workspace module version (Phase B schema compat
 
   it('reads module_version with the registry row and routes a workspace at the floor', async () => {
     const { service, manager, queries } = setup(MIN_COMPATIBLE_WORKSPACE_MODULE_VERSION);
-    await expect(service.resolve(manager, WS)).resolves.toBe(SCHEMA);
+    await expect(service.resolve(manager, WS, ORG)).resolves.toBe(SCHEMA);
     expect(queries[0]).toMatch(/module_version/);
   });
 
@@ -138,7 +141,7 @@ describe('SchemaResolverService: workspace module version (Phase B schema compat
 
   it('Part D (owner D2/D3): a workspace carrying the upgrade block is refused with upgrading (503), never cached; another marker text is not a block', async () => {
     const blockedManager = {
-      query: async () => [{ schema_name: SCHEMA, status: 'READY', schema_version: 1, module_version: 20, migration_error: 'upgrade-blocked: 0.7.0_X_1786800000000 (FINGERPRINT_MISMATCH)', cutover_active: false }],
+      query: async () => [{ schema_name: SCHEMA, organisation_id: ORG, status: 'READY', schema_version: 1, module_version: 20, migration_error: 'upgrade-blocked: 0.7.0_X_1786800000000 (FINGERPRINT_MISMATCH)', cutover_active: false }],
     } as unknown as EntityManager;
     const cached: string[] = [];
     const service = new SchemaResolverService({
@@ -149,10 +152,10 @@ describe('SchemaResolverService: workspace module version (Phase B schema compat
       },
       invalidate: async () => undefined,
     } as never);
-    expect(await codeOf(service.resolve(blockedManager, WS))).toBe('upgrading');
+    expect(await codeOf(service.resolve(blockedManager, WS, ORG))).toBe('upgrading');
     expect(cached).toEqual([]);
-    const oldMessage = { query: async () => [{ schema_name: SCHEMA, status: 'READY', schema_version: 1, module_version: 20, migration_error: 'module v1.020 failed (SQLSTATE_55P03)', cutover_active: false }] } as unknown as EntityManager;
-    expect(await codeOf(service.resolve(oldMessage, WS))).toBe('resolved');
+    const oldMessage = { query: async () => [{ schema_name: SCHEMA, organisation_id: ORG, status: 'READY', schema_version: 1, module_version: 20, migration_error: 'module v1.020 failed (SQLSTATE_55P03)', cutover_active: false }] } as unknown as EntityManager;
+    expect(await codeOf(service.resolve(oldMessage, WS, ORG))).toBe('resolved');
   });
 
   it('a workspace ahead of the code (image rollback) routes, with ONE warning per workspace', async () => {
@@ -160,8 +163,8 @@ describe('SchemaResolverService: workspace module version (Phase B schema compat
     try {
       // Part D: ahead of the code's STRUCTURE level (21 since StaffProfileMemberSelect), not of the frozen module list.
       const { service, manager } = setup(codeWorkspaceStructureLevel() + 1);
-      await expect(service.resolve(manager, WS)).resolves.toBe(SCHEMA);
-      await expect(service.resolve(manager, WS)).resolves.toBe(SCHEMA);
+      await expect(service.resolve(manager, WS, ORG)).resolves.toBe(SCHEMA);
+      await expect(service.resolve(manager, WS, ORG)).resolves.toBe(SCHEMA);
       expect(warn).toHaveBeenCalledTimes(1);
       expect(String(warn.mock.calls[0]![0])).toMatch(/above this code's module/);
     } finally {
@@ -170,20 +173,20 @@ describe('SchemaResolverService: workspace module version (Phase B schema compat
   });
 
   it('a cached value without a module version (written by an older image) is dropped and decided from Postgres', async () => {
-    const stale = setup(MIN_COMPATIBLE_WORKSPACE_MODULE_VERSION - 1, { schemaName: SCHEMA, schemaVersion: 1 });
-    expect(await codeOf(stale.service.resolve(stale.manager, WS))).toBe('incompatible-module');
+    const stale = setup(MIN_COMPATIBLE_WORKSPACE_MODULE_VERSION - 1, { schemaName: SCHEMA, organisationId: ORG, schemaVersion: 1 });
+    expect(await codeOf(stale.service.resolve(stale.manager, WS, ORG))).toBe('incompatible-module');
     expect(stale.invalidated).toEqual([WS]);
     expect(stale.queries).toHaveLength(1);
 
-    const fine = setup(LATEST_WORKSPACE_MODULE_VERSION, { schemaName: SCHEMA, schemaVersion: 1, moduleVersion: MIN_COMPATIBLE_WORKSPACE_MODULE_VERSION - 1 });
-    await expect(fine.service.resolve(fine.manager, WS)).resolves.toBe(SCHEMA);
+    const fine = setup(LATEST_WORKSPACE_MODULE_VERSION, { schemaName: SCHEMA, organisationId: ORG, schemaVersion: 1, moduleVersion: MIN_COMPATIBLE_WORKSPACE_MODULE_VERSION - 1 });
+    await expect(fine.service.resolve(fine.manager, WS, ORG)).resolves.toBe(SCHEMA);
     expect(fine.invalidated).toEqual([WS]);
   });
 
   it('a cached value at or above the code structure level is served without touching Postgres', async () => {
     // Review C-1a: the cache-hit bar is the structure level (hwsMinServingLevel), not only the module floor.
-    const hit = setup(0, { schemaName: SCHEMA, schemaVersion: 1, moduleVersion: codeWorkspaceStructureLevel() });
-    await expect(hit.service.resolve(hit.manager, WS)).resolves.toBe(SCHEMA);
+    const hit = setup(0, { schemaName: SCHEMA, organisationId: ORG, schemaVersion: 1, moduleVersion: codeWorkspaceStructureLevel() });
+    await expect(hit.service.resolve(hit.manager, WS, ORG)).resolves.toBe(SCHEMA);
     expect(hit.queries).toHaveLength(0);
     expect(hit.invalidated).toEqual([]);
   });
@@ -198,7 +201,7 @@ describe('SchemaResolverService: workspace module version (Phase B schema compat
       const manager = {
         query: async (sql: string) => {
           queries.push(sql);
-          return [{ schema_name: SCHEMA, status: 'READY', schema_version: 1, module_version: moduleVersion, migration_error: null, cutover_state: 'verified', cutover_active: cutoverActive }];
+          return [{ schema_name: SCHEMA, organisation_id: ORG, status: 'READY', schema_version: 1, module_version: moduleVersion, migration_error: null, cutover_state: 'verified', cutover_active: cutoverActive }];
         },
       } as unknown as EntityManager;
       const service = new SchemaResolverService({
@@ -240,18 +243,18 @@ describe('SchemaResolverService: workspace module version (Phase B schema compat
 
     it.each([22, 26])('active, verified, READY at level %i: upgrading, and nothing is cached', async (v) => {
       const s = recordingSetup(v, true);
-      expect(await codeOf(s.service.resolve(s.manager, WS))).toBe('upgrading');
+      expect(await codeOf(s.service.resolve(s.manager, WS, ORG))).toBe('upgrading');
       expect(s.stored).toEqual([]);
       // and again: still decided from Postgres every time (no cached success appeared)
-      expect(await codeOf(s.service.resolve(s.manager, WS))).toBe('upgrading');
+      expect(await codeOf(s.service.resolve(s.manager, WS, ORG))).toBe('upgrading');
       expect(s.queries).toHaveLength(2);
       expect(s.stored).toEqual([]);
     });
 
     it('active, at the code level: routed and cached', async () => {
       const s = recordingSetup(level, true);
-      await expect(s.service.resolve(s.manager, WS)).resolves.toBe(SCHEMA);
-      expect(s.stored).toEqual([{ schemaName: SCHEMA, schemaVersion: 1, moduleVersion: level }]);
+      await expect(s.service.resolve(s.manager, WS, ORG)).resolves.toBe(SCHEMA);
+      expect(s.stored).toEqual([{ schemaName: SCHEMA, organisationId: ORG, schemaVersion: 1, moduleVersion: level }]);
     });
 
     it('a cutover_active that is null or missing counts as active (fail closed)', async () => {
@@ -261,21 +264,21 @@ describe('SchemaResolverService: workspace module version (Phase B schema compat
 
     it('HWS not active: a READY workspace above the module floor but below the level is still routed (behaviour before C-1a)', async () => {
       const s = recordingSetup(level - 1, false);
-      await expect(s.service.resolve(s.manager, WS)).resolves.toBe(SCHEMA);
+      await expect(s.service.resolve(s.manager, WS, ORG)).resolves.toBe(SCHEMA);
     });
 
     it('HWS not active (cutover inactive, HWS off): a value cached below the level is re-read from Postgres and still routed', async () => {
       for (const v of [MIN_COMPATIBLE_WORKSPACE_MODULE_VERSION, level - 1]) {
-        const s = recordingSetup(v, false, { schemaName: SCHEMA, schemaVersion: 1, moduleVersion: v });
-        await expect(s.service.resolve(s.manager, WS)).resolves.toBe(SCHEMA);
+        const s = recordingSetup(v, false, { schemaName: SCHEMA, organisationId: ORG, schemaVersion: 1, moduleVersion: v });
+        await expect(s.service.resolve(s.manager, WS, ORG)).resolves.toBe(SCHEMA);
         expect(s.invalidated).toEqual([WS]);
         expect(s.queries).toHaveLength(1);
       }
     });
 
     it('a value cached below the level (before activation, or by an older image) is dropped and refused from Postgres once active', async () => {
-      const s = recordingSetup(level - 1, true, { schemaName: SCHEMA, schemaVersion: 1, moduleVersion: level - 1 });
-      expect(await codeOf(s.service.resolve(s.manager, WS))).toBe('upgrading');
+      const s = recordingSetup(level - 1, true, { schemaName: SCHEMA, organisationId: ORG, schemaVersion: 1, moduleVersion: level - 1 });
+      expect(await codeOf(s.service.resolve(s.manager, WS, ORG))).toBe('upgrading');
       expect(s.invalidated).toEqual([WS]);
       expect(s.queries).toHaveLength(1);
     });
@@ -292,8 +295,8 @@ describe('SchemaResolverService: workspace module version (Phase B schema compat
       ['upper-case variant', SCHEMA.toUpperCase()],
       ['empty', ''],
     ])('refuses a cached %s: dropped from the cache and decided from Postgres (the registry name)', async (_label, planted) => {
-      const s = setup(LATEST_WORKSPACE_MODULE_VERSION, { schemaName: planted, schemaVersion: 1, moduleVersion: LATEST_WORKSPACE_MODULE_VERSION });
-      await expect(s.service.resolve(s.manager, WS)).resolves.toBe(SCHEMA);
+      const s = setup(LATEST_WORKSPACE_MODULE_VERSION, { schemaName: planted, organisationId: ORG, schemaVersion: 1, moduleVersion: LATEST_WORKSPACE_MODULE_VERSION });
+      await expect(s.service.resolve(s.manager, WS, ORG)).resolves.toBe(SCHEMA);
       expect(s.invalidated).toEqual([WS]);
       expect(s.queries).toHaveLength(1);
     });
@@ -303,15 +306,15 @@ describe('SchemaResolverService: workspace module version (Phase B schema compat
       const manager = {
         query: async (sql: string) => {
           queries.push(sql);
-          return [{ schema_name: OTHER, status: 'READY', schema_version: 1, module_version: LATEST_WORKSPACE_MODULE_VERSION, cutover_active: false }];
+          return [{ schema_name: OTHER, organisation_id: ORG, status: 'READY', schema_version: 1, module_version: LATEST_WORKSPACE_MODULE_VERSION, cutover_active: false }];
         },
       } as unknown as EntityManager;
       const invalidated: string[] = [];
       const cache = {
-        resolveSchema: async () => ({ schemaName: OTHER, schemaVersion: 1, moduleVersion: LATEST_WORKSPACE_MODULE_VERSION }),
+        resolveSchema: async () => ({ schemaName: OTHER, organisationId: ORG, schemaVersion: 1, moduleVersion: LATEST_WORKSPACE_MODULE_VERSION }),
         invalidate: async (id: string) => void invalidated.push(id),
       };
-      expect(await codeOf(new SchemaResolverService(cache as never).resolve(manager, WS))).toBe('name-mismatch');
+      expect(await codeOf(new SchemaResolverService(cache as never).resolve(manager, WS, ORG))).toBe('name-mismatch');
       expect(invalidated).toEqual([WS]);
       expect(queries).toHaveLength(1);
     });
@@ -326,7 +329,7 @@ describe('#356: serving routing refuses a started cutover (C4: the owner-login c
 
   function setup(row: Record<string, unknown>) {
     const manager = {
-      query: async () => [{ schema_name: SCHEMA, status: 'READY', schema_version: 1, module_version: MIN_COMPATIBLE_WORKSPACE_MODULE_VERSION, migration_error: null, ...row }],
+      query: async () => [{ schema_name: SCHEMA, organisation_id: ORG, status: 'READY', schema_version: 1, module_version: MIN_COMPATIBLE_WORKSPACE_MODULE_VERSION, migration_error: null, ...row }],
     } as unknown as EntityManager;
     const cacheCalls: string[] = [];
     const cache = {
@@ -351,7 +354,7 @@ describe('#356: serving routing refuses a started cutover (C4: the owner-login c
     ['started, the cutover\'s own block marker', { cutover_state: 'started', cutover_active: true, migration_error: OWN_MARKER }],
   ])('%s: serving resolve() refuses (upgrading)', async (_label, row) => {
     const serving = setup(row);
-    expect(await codeOf(serving.service.resolve(serving.manager, WS))).toBe('upgrading');
+    expect(await codeOf(serving.service.resolve(serving.manager, WS, ORG))).toBe('upgrading');
   });
 
   it.each([
@@ -365,7 +368,7 @@ describe('#356: serving routing refuses a started cutover (C4: the owner-login c
     // Review C-1a: serving also needs the code structure level once the cutover is active, so it is checked at that level.
     // (Part C4 removed the owner-login cutover-copy route, resolveForCutoverCopy, with the hws:backfill command it served.)
     const serving = setup({ ...row, module_version: codeWorkspaceStructureLevel() });
-    const got = await codeOf(serving.service.resolve(serving.manager, WS));
+    const got = await codeOf(serving.service.resolve(serving.manager, WS, ORG));
     expect(servingCode === 'resolved' ? got.startsWith('resolved:') : got === servingCode).toBe(true);
   });
 
@@ -383,10 +386,11 @@ describe('S8-2: resolve() reads the registry with its own plain read (no search_
   const OTHER = workspaceSchemaName('55555555-5555-4555-8555-555555555555');
   // A module version every check accepts (at or above the floor and the HWS serving level), so a cached value is served.
   const SERVING = Math.max(LATEST_WORKSPACE_MODULE_VERSION, hwsMinServingLevel());
-  // The exact text the owner approves (plan-docs/s8names-SQL-DRAFT.md, S8-2 statement 2).
+  // The exact text the owner approves (plan-docs/s8names-SQL-DRAFT.md, S8-2 statement 2), plus r.organisation_id (D-3 review
+  // LOW-2, SQL-REVIEW §178: the owning organisation is stored with a cached route and compared on every hit).
   const PLAIN_READ = `SELECT r.schema_name, r.status, r.schema_version, r.module_version, r.migration_error,
               (SELECT s.state FROM core.hws_cutover_state s WHERE s.workspace_id = r.workspace_id) AS cutover_state,
-       EXISTS (SELECT 1 FROM core.hws_cutover_activation) AS cutover_active
+       EXISTS (SELECT 1 FROM core.hws_cutover_activation) AS cutover_active, r.organisation_id
          FROM core.workspace_schema_registry r WHERE r.workspace_id = $1`;
 
   function setup(rows: Array<Record<string, unknown>>, cached?: Record<string, unknown>) {
@@ -405,6 +409,7 @@ describe('S8-2: resolve() reads the registry with its own plain read (no search_
   }
   const ready = (over: Record<string, unknown> = {}) => ({
     schema_name: SCHEMA,
+    organisation_id: ORG,
     status: 'READY',
     schema_version: 1,
     module_version: SERVING,
@@ -416,25 +421,84 @@ describe('S8-2: resolve() reads the registry with its own plain read (no search_
 
   it('cache off or miss: ONE statement, the plain registry read, with the workspace id as its only parameter', async () => {
     const s = setup([ready()]);
-    await expect(s.service.resolve(s.manager, WS)).resolves.toBe(SCHEMA);
+    await expect(s.service.resolve(s.manager, WS, ORG)).resolves.toBe(SCHEMA);
     expect(s.calls).toEqual([[PLAIN_READ, [WS]]]);
     expect(s.calls[0]![0]).not.toContain('set_config');
     expect(s.calls[0]![0]).not.toContain('search_path');
   });
 
-  it('resolve() takes no binder read any more (two parameters)', () => {
-    expect(SchemaResolverService.prototype.resolve.length).toBe(2);
+  it('resolve() takes no binder read any more (manager, workspace id and, since D-3 LOW-2, the bound organisation)', () => {
+    expect(SchemaResolverService.prototype.resolve.length).toBe(3);
+  });
+
+  // D-3 review LOW-2: the cache key is the workspace id alone, so the cached organisation is compared with the bound one.
+  describe('D-3 review LOW-2: a cached route is tied to its organisation', () => {
+    function counting(rows: Array<Record<string, unknown>>, cached?: Record<string, unknown>) {
+      const calls: string[] = [];
+      const invalidated: string[] = [];
+      let cacheReads = 0;
+      const manager = { query: async (sql: string) => (calls.push(sql), rows) } as unknown as EntityManager;
+      const cache = {
+        resolveSchema: async (_id: string, fetch: () => Promise<unknown>) => (cacheReads++, cached ?? fetch()),
+        invalidate: async (id: string) => void invalidated.push(id),
+      };
+      return { service: new SchemaResolverService(cache as never), manager, calls, invalidated, reads: () => cacheReads };
+    }
+    const B = '77777777-7777-4777-8777-777777777777';
+
+    it('a hit cached for another organisation is refused registry-missing (404), dropped, and sends no statement', async () => {
+      const s = counting([ready()], { schemaName: SCHEMA, organisationId: ORG, schemaVersion: 1, moduleVersion: SERVING });
+      await expect(s.service.resolve(s.manager, WS, B)).rejects.toMatchObject({ name: 'WorkspaceRoutingError', code: 'registry-missing' });
+      expect(s.invalidated).toEqual([WS]);
+      expect(s.calls).toHaveLength(0);
+    });
+
+    it('the comparison is exact up to letter case (uuid text), never a prefix', async () => {
+      const upper = counting([], { schemaName: SCHEMA, organisationId: ORG.toUpperCase(), schemaVersion: 1, moduleVersion: SERVING });
+      await expect(upper.service.resolve(upper.manager, WS, ORG)).resolves.toBe(SCHEMA);
+      const prefix = counting([ready()], { schemaName: SCHEMA, organisationId: ORG.slice(0, 8), schemaVersion: 1, moduleVersion: SERVING });
+      await expect(prefix.service.resolve(prefix.manager, WS, ORG)).rejects.toMatchObject({ code: 'registry-missing' });
+    });
+
+    it('a cached value without an organisation (an older image) is dropped and the registry read decides', async () => {
+      const s = counting([ready()], { schemaName: SCHEMA, schemaVersion: 1, moduleVersion: SERVING });
+      await expect(s.service.resolve(s.manager, WS, ORG)).resolves.toBe(SCHEMA);
+      expect(s.invalidated).toEqual([WS]);
+      expect(s.calls).toEqual([PLAIN_READ]);
+    });
+
+    it('a caller that names no organisation never reads the cache (Postgres only, fail closed)', async () => {
+      const s = counting([ready()], { schemaName: SCHEMA, organisationId: ORG, schemaVersion: 1, moduleVersion: SERVING });
+      await expect(s.service.resolve(s.manager, WS)).resolves.toBe(SCHEMA);
+      await expect(s.service.resolve(s.manager, WS, null)).resolves.toBe(SCHEMA);
+      expect(s.reads()).toBe(0);
+      expect(s.calls).toEqual([PLAIN_READ, PLAIN_READ]);
+    });
+
+    it('every product caller passes its bound organisation (tenant binder, execution context, user deletion)', () => {
+      const read = (rel: string) => readFileSync(join(__dirname, rel), 'utf8');
+      const sources = {
+        'tenant-context.service.ts': read('tenant-context.service.ts'),
+        'workspace-execution-context.ts': read('workspace-execution-context.ts'),
+        'user-deletion.service.ts': read('../user-deletion/user-deletion.service.ts'),
+      };
+      for (const [file, src] of Object.entries(sources)) {
+        const calls = [...src.matchAll(/schemaResolver\.resolve\(([^)]*)\)/g)].map((m) => m[1]!);
+        expect({ file, calls: calls.length > 0 }).toEqual({ file, calls: true });
+        for (const args of calls) expect({ file, args, three: args.split(',').length === 3 }).toEqual({ file, args, three: true });
+      }
+    });
   });
 
   it('cache hit: no statement at all', async () => {
-    const s = setup([], { schemaName: SCHEMA, schemaVersion: 1, moduleVersion: SERVING });
-    await expect(s.service.resolve(s.manager, WS)).resolves.toBe(SCHEMA);
+    const s = setup([], { schemaName: SCHEMA, organisationId: ORG, schemaVersion: 1, moduleVersion: SERVING });
+    await expect(s.service.resolve(s.manager, WS, ORG)).resolves.toBe(SCHEMA);
     expect(s.calls).toHaveLength(0);
   });
 
   it('a planted cached name is dropped and the plain registry read decides (ST-07)', async () => {
     const s = setup([ready()], { schemaName: `${SCHEMA}, core`, schemaVersion: 1, moduleVersion: SERVING });
-    await expect(s.service.resolve(s.manager, WS)).resolves.toBe(SCHEMA);
+    await expect(s.service.resolve(s.manager, WS, ORG)).resolves.toBe(SCHEMA);
     expect(s.calls).toEqual([[PLAIN_READ, [WS]]]);
   });
 
@@ -451,7 +515,7 @@ describe('S8-2: resolve() reads the registry with its own plain read (no search_
   ] as const)('refuses %s', async (_label, rows, code) => {
     const s = setup(rows as never);
     const codeOf = async (p: Promise<unknown>) => p.then(() => 'resolved', (e) => (e instanceof WorkspaceRoutingError ? e.code : `other: ${(e as Error).message}`));
-    expect(await codeOf(s.service.resolve(s.manager, WS))).toBe(code);
+    expect(await codeOf(s.service.resolve(s.manager, WS, ORG))).toBe(code);
   });
 
   it('missing context refuses before any statement', async () => {

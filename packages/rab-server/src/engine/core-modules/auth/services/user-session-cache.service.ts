@@ -23,7 +23,7 @@ import {
 } from '../../session-snapshot-cache/session-cache-reconnect-clear';
 
 /**
- * C1 session cache ("Cache 1", `USER_SESSION_CACHE_ENABLED`, default false), deliberately SEPARATE from
+ * C1 session cache ("Cache 1", `USER_SESSION_CACHE_ENABLED`, default true since 1 Jan 2027; false is the emergency off), deliberately SEPARATE from
  * `AuthContextCacheService` ("Cache 2") — different namespace, flag and key prefix. Reuses `AuthCacheRedisClientProvider`'s
  * fail-fast client (same Redis, same `REDIS_URL`); no new client.
  *

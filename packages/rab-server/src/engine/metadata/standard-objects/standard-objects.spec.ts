@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 import { CORE_REFERENCE_OBJECTS, CREWFLOW_STANDARD_OBJECT_DEFINITIONS, CREWFLOW_STANDARD_OBJECTS } from '../../../database/typeorm/workspace-schema/standard-objects/standard-object-definitions';
 import { WORKSPACE_TABLES } from '../../../database/typeorm/workspace-schema/workspace-tables';
@@ -18,6 +20,7 @@ import {
   StoredOption,
   validateStandardDefinitions,
 } from './standard-object-plan';
+import { newStandardMetadataRowId } from './standard-metadata-row-id';
 import { catalogProblems, CatalogColumn } from './standard-object-sync';
 import { standardUniversalIdentifier } from './standard-universal-identifier';
 
@@ -236,5 +239,61 @@ describe('M1 / E2: catalog comparison (metadata matches the 23 tables exactly)',
     const c = [...catalog(), { t: 'c_abc', c: 'id', ty: 'uuid', nn: true }, { t: 'venue', c: 'cf_x1', ty: 'text', nn: false }];
     expect(catalogProblems(D, c)).toEqual([]);
     expect(catalogProblems(D, [...catalog(), { t: 'payroll_record', c: 'cf_x1', ty: 'text', nn: false }])).toEqual(['payroll_record.cf_x1 has no standard field']);
+  });
+});
+
+describe('D-5: new metadata rows get UUID v7 ids made in the app; stored rows keep theirs', () => {
+  // Version nibble 7 and the RFC 9562 variant (10xx). Test-only pattern: production code never checks an id's version.
+  const V7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+  const V8 = /^[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+  it('the default id factory makes distinct version-7, RFC-variant UUIDs', () => {
+    const made = Array.from({ length: 5_000 }, () => newStandardMetadataRowId());
+    for (const id of made) expect(id).toMatch(V7);
+    expect(new Set(made).size).toBe(made.length);
+  });
+
+  it('an empty workspace: every inserted object, field and option id is v7; universal identifiers stay the v8 derivation', () => {
+    const plan = planStandardObjectSync(desired, empty, newStandardMetadataRowId);
+    const rowIds = [...plan.insertObjects.map((o) => o.id), ...plan.insertFields.map((f) => f.id), ...plan.insertOptions.map((o) => o.id)];
+    expect(rowIds.length).toBeGreaterThan(400);
+    for (const id of rowIds) expect(id).toMatch(V7);
+    for (const uid of [...plan.insertObjects, ...plan.insertFields].map((r) => r.universal_identifier)) expect(uid).toMatch(V8);
+    // References inside the plan point at the new ids (label identifier, field → object, option → field).
+    const objectIds = new Set(plan.insertObjects.map((o) => o.id));
+    const fieldIds = new Set(plan.insertFields.map((f) => f.id));
+    for (const f of plan.insertFields) expect(objectIds.has(f.object_metadata_id)).toBe(true);
+    for (const o of plan.insertOptions) expect(fieldIds.has(o.field_metadata_id)).toBe(true);
+    const labelIds = plan.insertObjects.map((o) => o.label_identifier_field_id).filter((v): v is string => v !== null);
+    expect(labelIds.filter((v) => !fieldIds.has(v))).toEqual([]);
+  });
+
+  it('existing rows keep their (v4) ids: only a row the sync inserts gets a v7 id', () => {
+    const stored = storedAfter(planStandardObjectSync(desired, empty, ids)); // v4-shaped ids, as rows made before D-5
+    // A plain field nothing else points at (not a label identifier, not a relation end, no options): as if an upgrade added it.
+    const referenced = new Set([
+      ...stored.objects.map((o) => o.label_identifier_field_id),
+      ...stored.fields.map((f) => f.relation_target_field_metadata_id),
+      ...stored.options.map((o) => o.field_metadata_id),
+    ]);
+    const missing = stored.fields.find((f) => !referenced.has(f.id) && f.relation_target_field_metadata_id === null && f.relation_target_object_metadata_id === null)!;
+    expect(missing).toBeDefined();
+    stored.fields = stored.fields.filter((f) => f !== missing);
+    const before = new Set([...stored.objects.map((o) => o.id), ...stored.fields.map((f) => f.id), ...stored.options.map((o) => o.id)]);
+    const plan = planStandardObjectSync(desired, stored, newStandardMetadataRowId);
+    expect(plan.insertObjects).toHaveLength(0);
+    expect(plan.insertFields).toHaveLength(1);
+    expect(plan.insertFields[0]!.universal_identifier).toBe(missing.universal_identifier);
+    expect(plan.insertFields[0]!.id).toMatch(V7);
+    expect(before.has(plan.insertFields[0]!.id)).toBe(false);
+    for (const u of [...plan.updateObjects, ...plan.updateFields, ...plan.updateOptions]) expect(before.has(u.id)).toBe(true);
+  });
+
+  it('workspace creation hands the v7 factory to the sync; the pure sync module itself stays on node:crypto', () => {
+    const creation = readFileSync(join(__dirname, 'standard-objects-new-workspace.ts'), 'utf8');
+    expect(creation).toMatch(/newId: newStandardMetadataRowId,/);
+    const sync = readFileSync(join(__dirname, 'standard-object-sync.ts'), 'utf8');
+    expect(sync).not.toMatch(/from ['"]uuid['"]/);
+    expect(sync).toMatch(/import \{ randomUUID \} from 'node:crypto';/);
   });
 });
