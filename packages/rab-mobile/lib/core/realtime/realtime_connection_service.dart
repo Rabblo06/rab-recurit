@@ -58,6 +58,10 @@ class RealtimeTimings {
     this.firstRetrySpread = const Duration(seconds: 10),
     this.reconcileSpread = const Duration(seconds: 2),
     this.maxRetryAfter = const Duration(minutes: 5),
+    this.handoverLeadMin = const Duration(seconds: 60),
+    this.handoverLeadMax = const Duration(seconds: 120),
+    this.minimumHandoverDelay = const Duration(seconds: 30),
+    this.defaultTokenLifetime = const Duration(minutes: 15),
   });
 
   final Duration keepalive;
@@ -75,6 +79,19 @@ class RealtimeTimings {
 
   /// Every Retry-After is clamped to [minRetryAfter] … this.
   final Duration maxRetryAfter;
+
+  /// F9 (R2): the make-before-break handover starts a uniform
+  /// [handoverLeadMin]–[handoverLeadMax] before the stream token's `exp`.
+  final Duration handoverLeadMin;
+  final Duration handoverLeadMax;
+
+  /// F9: no handover sooner than this after a stream opened (a token already
+  /// this close to `exp`, or a skewed device clock): the server's close at
+  /// `exp` and the ordinary reconnect take over.
+  final Duration minimumHandoverDelay;
+
+  /// F9: the token lifetime assumed when the token carries no `iat`.
+  final Duration defaultTokenLifetime;
 
   /// A `: reconnect` resets the backoff only on a stream up this long (one
   /// keepalive): a server writing it on every short stream cannot hold the
@@ -148,6 +165,22 @@ Set<RealtimeRefresh> realtimeRefreshesFor(
 ///   or goes silent instead of ending cleanly. The reconnect reconcile waits
 ///   0–2 s of jitter.
 /// - Watchdog: no byte for 2 × keepalive (50 s) → dropped and reconnected.
+/// - F9 (R2 make-before-break, as iOS): the server closes a Bearer stream at
+///   the access token's `exp` (unchanged). At a jittered 60–120 s before that
+///   `exp` (read from the token, never a constant, so today's and longer
+///   lifetimes both work) the client refreshes the token through `ApiClient`'s
+///   single-flight refresh ([ApiClient.refreshAccessTokenAhead]), opens a
+///   second stream, and closes the first only once the second has sent its
+///   first line (`: connected`: its subscription is live). At most two
+///   streams of this service are open at once (the per-user cap is 3), and
+///   the second is given up if no line arrives within one keepalive. At most
+///   one refresh-ahead per half token lifetime. A refused second stream (429
+///   cap, 5xx, not an event stream) or a refresh that failed on the network
+///   keeps the first as it is (the server still closes it at `exp`). A
+///   refused refresh ended the session (signed out); the service stops. A
+///   handover reconciles only when the old stream had been silent for at
+///   least one keepalive. The refresh is the existing one: it never slides
+///   the session's idle window (the server only checks it on refresh).
 /// - Foreground only (closed on paused/detached, reopened on resume; the
 ///   shells run their own resume reconcile). After a reconnect that followed a
 ///   failure or a drop, [reconcile] refetches what may have been missed.
@@ -171,7 +204,9 @@ class RealtimeConnectionService extends ChangeNotifier
     NotificationsProvider? notifications,
     RealtimeTimings timings = const RealtimeTimings(),
     Random? random,
+    DateTime Function()? wallNow,
   }) : _api = api,
+       _wallNow = wallNow ?? DateTime.now,
        _auth = auth,
        _offers = offers,
        _attendance = attendance,
@@ -196,6 +231,10 @@ class RealtimeConnectionService extends ChangeNotifier
   final RealtimeTimings _timings;
   final Random _random;
   final int _generation;
+
+  /// F9: the device's wall clock, only to compare with a token's `exp`
+  /// (tests: the binding's fake clock). Every wait is a Timer.
+  final DateTime Function() _wallNow;
 
   RealtimeConnectionStatus _status = RealtimeConnectionStatus.offline;
   RealtimeConnectionStatus get status => _status;
@@ -231,6 +270,31 @@ class RealtimeConnectionService extends ChangeNotifier
   bool _connecting = false;
   final Set<String> _pendingTypes = {};
 
+  /// F9: completed make-before-break handovers (tests and diagnostics).
+  int get handovers => _handovers;
+  int _handovers = 0;
+
+  /// F9: the claimed expiry of the token the current stream was opened with
+  /// (null: unreadable, so no handover is armed).
+  AccessTokenExpiry? _streamExpiry;
+  Timer? _handoverTimer;
+
+  /// F9: running for half a token lifetime after each refresh-ahead attempt;
+  /// a handover due meanwhile waits for it ([_handoverDeferred]).
+  Timer? _handoverCooldown;
+  bool _handoverDeferred = false;
+  bool _handingOver = false;
+
+  /// F9: the second stream of a handover until its first line, and the bound
+  /// on waiting for that line.
+  StreamSubscription<String>? _incoming;
+  Timer? _incomingDeadline;
+
+  /// F9: no byte on the current stream for one keepalive (a handover then
+  /// reconciles: events may have been missed).
+  Timer? _silenceTimer;
+  bool _silent = false;
+
   final Queue<String> _seenEventIds = Queue<String>();
   final Set<String> _seenEventIdSet = <String>{};
 
@@ -259,13 +323,17 @@ class RealtimeConnectionService extends ChangeNotifier
     _connecting = true;
     _setStatus(RealtimeConnectionStatus.connecting);
     final http.StreamedResponse response;
+    final AccessTokenExpiry? expiry;
     try {
-      if (await _api.getAccessToken() == null) {
+      final token = await _api.getAccessToken();
+      if (token == null) {
         // No credential at all: AuthProvider owns re-authentication.
         _connecting = false;
         _end(RealtimeConnectionStatus.stopped);
         return;
       }
+      // F9: only a scheduling hint for the handover (see [_scheduleHandover]).
+      expiry = AccessTokenExpiry.read(token);
       response = await _api.openStream(streamPath);
     } catch (_) {
       _connecting = false;
@@ -284,7 +352,7 @@ class RealtimeConnectionService extends ChangeNotifier
             'text/event-stream',
           ):
         _authRetried = false;
-        _consume(response);
+        _consume(response, expiry);
       case 200 || 204 || 404:
         // Disabled (or not an event stream at all): never hammer it.
         _drain(response);
@@ -334,13 +402,34 @@ class RealtimeConnectionService extends ChangeNotifier
     if (_canConnect && !_identityChanged()) unawaited(_connect());
   }
 
-  void _consume(http.StreamedResponse response) {
+  void _consume(http.StreamedResponse response, AccessTokenExpiry? expiry) {
     _sustained = false;
     _sustainedTimer?.cancel();
     _sustainedTimer = Timer(
       _timings.sustainedConnection,
       () => _sustained = true,
     );
+    _armPlannedClose();
+    _setStatus(RealtimeConnectionStatus.connected);
+    if (_needsReconcile) _scheduleReconcile();
+    _armWatchdog();
+    final parser = _parser(isCurrent: () => true);
+    _subscription = response.stream
+        .transform(utf8.decoder)
+        .listen(
+          (chunk) => _onChunk(parser, chunk),
+          // A reset right after `: reconnect` is still the planned close; any
+          // other reset of an open stream is a fleet event (R2 item 6).
+          onError: (Object _) => _onStreamError(),
+          onDone: _onStreamDone,
+          cancelOnError: true,
+        );
+    _streamExpiry = expiry;
+    _scheduleHandover();
+  }
+
+  /// A new current stream: its own planned-close window (R3).
+  void _armPlannedClose() {
     _plannedClose = false;
     _plannedCloseEligible = false;
     _plannedCloseArmed?.cancel();
@@ -348,36 +437,36 @@ class RealtimeConnectionService extends ChangeNotifier
       _timings.plannedCloseMinimumUptime,
       () => _plannedCloseEligible = true,
     );
-    _setStatus(RealtimeConnectionStatus.connected);
-    if (_needsReconcile) _scheduleReconcile();
-    _armWatchdog();
-    final parser = SseStreamParser(
-      onComment: (comment) {
-        if (comment == 'reconnect' && _plannedCloseEligible) {
-          _plannedClose = true;
-        }
-      },
-    );
-    _subscription = response.stream
-        .transform(utf8.decoder)
-        .listen(
-          (chunk) {
-            _armWatchdog();
-            for (final frame in parser.addChunk(chunk)) {
-              _handleFrame(frame);
-            }
-          },
-          // A reset right after `: reconnect` is still the planned close; any
-          // other reset of an open stream is a fleet event (R2 item 6).
-          onError: (Object _) =>
-              _dropped(_plannedClose ? _DropCause.planned : _DropCause.reset),
-          onDone: () =>
-              _dropped(_plannedClose ? _DropCause.planned : _DropCause.server),
-          cancelOnError: true,
-        );
   }
 
+  /// [isCurrent]: false while a handover's second stream is not yet the
+  /// current one (its `: reconnect` must not mark the current stream).
+  SseStreamParser _parser({required bool Function() isCurrent}) =>
+      SseStreamParser(
+        onComment: (comment) {
+          if (comment == 'reconnect' && _plannedCloseEligible && isCurrent()) {
+            _plannedClose = true;
+          }
+        },
+      );
+
+  void _onChunk(SseStreamParser parser, String chunk) {
+    _armWatchdog();
+    for (final frame in parser.addChunk(chunk)) {
+      _handleFrame(frame);
+    }
+  }
+
+  void _onStreamError() =>
+      _dropped(_plannedClose ? _DropCause.planned : _DropCause.reset);
+
+  void _onStreamDone() =>
+      _dropped(_plannedClose ? _DropCause.planned : _DropCause.server);
+
   void _armWatchdog() {
+    _silent = false;
+    _silenceTimer?.cancel();
+    _silenceTimer = Timer(_timings.keepalive, () => _silent = true);
     _watchdog?.cancel();
     _watchdog = Timer(_timings.watchdog, () {
       unawaited(_subscription?.cancel());
@@ -407,9 +496,12 @@ class RealtimeConnectionService extends ChangeNotifier
     if (_subscription == null) return;
     _subscription = null;
     _watchdog?.cancel();
+    _silenceTimer?.cancel();
     _sustainedTimer?.cancel();
     _plannedCloseArmed?.cancel();
     _reconcileTimer?.cancel();
+    // F9: a handover never lands on a stream that already ended.
+    _cancelHandover();
     if (!_canConnect) return;
     if (_sustained) _attempt = 0;
     if (_identityChanged()) return;
@@ -419,6 +511,206 @@ class RealtimeConnectionService extends ChangeNotifier
           : _afterServerEnd(planned: cause == _DropCause.planned),
     );
   }
+
+  // F9 (R2 make-before-break) -----------------------------------------------
+
+  static const _maxTokenLifetime = Duration(hours: 24);
+
+  /// Arms the refresh-ahead for the current stream at a jittered 60–120 s
+  /// before its token's `exp`; nothing when the expiry is unreadable or the
+  /// moment is sooner than [RealtimeTimings.minimumHandoverDelay].
+  void _scheduleHandover() {
+    _handoverTimer?.cancel();
+    _handoverTimer = null;
+    final expiry = _streamExpiry;
+    if (expiry == null || _subscription == null || !_canConnect) return;
+    if (_handoverCooldown != null) {
+      // At most one refresh-ahead per half token lifetime, whatever the
+      // device clock says: planned again when the cooldown ends.
+      _handoverDeferred = true;
+      return;
+    }
+    final lifetime = _lifetimeOf(expiry);
+    final spread = _timings.handoverLeadMax - _timings.handoverLeadMin;
+    final lead =
+        _timings.handoverLeadMin + _scale(spread, _random.nextDouble());
+    var remaining = expiry.expiresAt.difference(_wallNow());
+    if (remaining > lifetime) remaining = lifetime;
+    final delay = remaining - lead;
+    if (delay < _timings.minimumHandoverDelay) return;
+    _handoverTimer = Timer(delay, () {
+      _handoverTimer = null;
+      unawaited(_handOver());
+    });
+  }
+
+  /// `exp − iat`, the default when the token has no `iat`, and never more
+  /// than a day whatever the token claims (a later close is always safe).
+  Duration _lifetimeOf(AccessTokenExpiry expiry) {
+    final claimed = expiry.lifetime > Duration.zero
+        ? expiry.lifetime
+        : _timings.defaultTokenLifetime;
+    return claimed > _maxTokenLifetime ? _maxTokenLifetime : claimed;
+  }
+
+  void _startHandoverCooldown(Duration length) {
+    _handoverCooldown?.cancel();
+    _handoverDeferred = false;
+    _handoverCooldown = Timer(length, () {
+      _handoverCooldown = null;
+      if (!_handoverDeferred) return;
+      _handoverDeferred = false;
+      _scheduleHandover();
+    });
+  }
+
+  bool _stillCurrent(StreamSubscription<String> current) =>
+      identical(_subscription, current) && _canConnect && !_identityChanged();
+
+  Future<void> _handOver() async {
+    final current = _subscription;
+    final expiry = _streamExpiry;
+    if (current == null || expiry == null || _handingOver) return;
+    if (!_stillCurrent(current)) return;
+    _handingOver = true;
+    try {
+      await _handOverFrom(current, expiry);
+    } finally {
+      _handingOver = false;
+    }
+  }
+
+  Future<void> _handOverFrom(
+    StreamSubscription<String> current,
+    AccessTokenExpiry expiry,
+  ) async {
+    _startHandoverCooldown(_lifetimeOf(expiry) ~/ 2);
+    try {
+      await _api.refreshAccessTokenAhead(
+        streamTokenExpiresAt: expiry.expiresAt,
+      );
+    } on ApiException catch (e) {
+      if (e.statusCode == 401 || e.statusCode == 403) {
+        // The refresh was refused (the session already ended through the
+        // usual expiry path) or the identity changed: signed out stays out.
+        _end(RealtimeConnectionStatus.stopped);
+      }
+      // Anything else (5xx, 429, a timeout): keep this stream; the server's
+      // close at `exp` and the ordinary reconnect take over.
+      return;
+    } catch (_) {
+      return; // offline: the same
+    }
+    if (!_stillCurrent(current)) return;
+    final http.StreamedResponse next;
+    final AccessTokenExpiry? nextExpiry;
+    try {
+      nextExpiry = AccessTokenExpiry.read(await _api.getAccessToken());
+      next = await _api.openStream(streamPath);
+    } catch (_) {
+      return; // the current stream stays
+    }
+    if (!_stillCurrent(current)) {
+      _discard(next);
+      return;
+    }
+    final eventStream =
+        next.statusCode == 200 &&
+        (next.headers['content-type'] ?? '').contains('text/event-stream');
+    if (!eventStream) {
+      _discard(next);
+      if (next.statusCode == 401 || next.statusCode == 403) {
+        // Refused right after a good refresh: this session may not stream.
+        _end(RealtimeConnectionStatus.stopped);
+      }
+      // 429 (the per-user cap), 204, 404, 5xx: keep the current stream.
+      return;
+    }
+    _listenIncoming(current, next, nextExpiry);
+  }
+
+  /// The second stream: it becomes the current one on its first line, and
+  /// only then is the old one closed.
+  void _listenIncoming(
+    StreamSubscription<String> current,
+    http.StreamedResponse next,
+    AccessTokenExpiry? nextExpiry,
+  ) {
+    var promoted = false;
+    final parser = _parser(isCurrent: () => promoted);
+    late final StreamSubscription<String> incoming;
+    incoming = next.stream
+        .transform(utf8.decoder)
+        .listen(
+          (chunk) {
+            if (!promoted) {
+              if (!identical(_incoming, incoming) || !_stillCurrent(current)) {
+                _abandonIncoming(incoming);
+                return;
+              }
+              promoted = true;
+              _promote(current, incoming, nextExpiry);
+            }
+            _onChunk(parser, chunk);
+          },
+          onError: (Object _) =>
+              promoted ? _onStreamError() : _abandonIncoming(incoming),
+          onDone: () => promoted ? _onStreamDone() : _abandonIncoming(incoming),
+          cancelOnError: true,
+        );
+    _incoming = incoming;
+    _incomingDeadline?.cancel();
+    // Bounded: no first line within one keepalive → the new stream is given up.
+    _incomingDeadline = Timer(_timings.keepalive, () {
+      _incomingDeadline = null;
+      _abandonIncoming(incoming);
+    });
+  }
+
+  void _promote(
+    StreamSubscription<String> current,
+    StreamSubscription<String> incoming,
+    AccessTokenExpiry? nextExpiry,
+  ) {
+    _incoming = null;
+    _incomingDeadline?.cancel();
+    _incomingDeadline = null;
+    // The old stream had gone quiet: events may have been missed meanwhile.
+    if (_silent) _needsReconcile = true;
+    _subscription = incoming;
+    // A cancelled subscription never reports done: no reconnect follows.
+    unawaited(current.cancel());
+    _handovers++;
+    // One connection to the backoff: the sustained timer carries on.
+    _armPlannedClose();
+    _armWatchdog();
+    if (_needsReconcile) _scheduleReconcile();
+    _streamExpiry = nextExpiry;
+    _scheduleHandover();
+  }
+
+  void _abandonIncoming(StreamSubscription<String> incoming) {
+    if (!identical(_incoming, incoming)) return;
+    _incoming = null;
+    _incomingDeadline?.cancel();
+    _incomingDeadline = null;
+    unawaited(incoming.cancel());
+  }
+
+  void _cancelHandover() {
+    _handoverTimer?.cancel();
+    _handoverTimer = null;
+    _handoverDeferred = false;
+    _streamExpiry = null;
+    final incoming = _incoming;
+    if (incoming != null) _abandonIncoming(incoming);
+  }
+
+  /// Closes a response nobody will read (an open event stream is never
+  /// drained: it would stay open).
+  void _discard(http.StreamedResponse response) => unawaited(
+    response.stream.listen(null, cancelOnError: true).cancel(),
+  );
 
   /// R3: the server ended things (R2 item 6: or an open stream was reset).
   /// A planned close is not a failure (the backoff starts over); the first
@@ -470,12 +762,14 @@ class RealtimeConnectionService extends ChangeNotifier
   void _close() {
     _reconnectTimer?.cancel();
     _watchdog?.cancel();
+    _silenceTimer?.cancel();
     _sustainedTimer?.cancel();
     _plannedCloseArmed?.cancel();
     _reconcileTimer?.cancel();
     _dispatchTimer?.cancel();
     _dispatchTimer = null;
     _pendingTypes.clear();
+    _cancelHandover();
     final subscription = _subscription;
     _subscription = null;
     unawaited(subscription?.cancel());
@@ -618,6 +912,8 @@ class RealtimeConnectionService extends ChangeNotifier
     _disposed = true;
     WidgetsBinding.instance.removeObserver(this);
     _close();
+    _handoverCooldown?.cancel();
+    _handoverCooldown = null;
     super.dispose();
   }
 }
