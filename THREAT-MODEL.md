@@ -20103,7 +20103,7 @@ Reversal:   add the Cloudflare IP rule or Cloudflare Access back.
 - **Guards unchanged:** the upgrade-command purity scan (`workspace-command-runner.spec.ts`) is byte-identical to main; no approved pure module imports `uuid`.
 - **Tests:** `standard-objects.spec.ts` (v7 + RFC variant for every inserted metadata id, references intact, stored v4 ids kept, v8 universal identifiers, creation wiring), `standard-objects-new-workspace.spec.ts` (workspace creation hands the sync a v7 factory), `standard-objects-new-workspace.integration.spec.ts` (a new workspace's metadata rows are all v7 in Postgres), `navigation-layout.validation.spec.ts` (v4 layout saved before still validates unchanged, v4/v7 mix, v7 record references, over-long ids still refused), `rab-front` `nav-item-id.spec.ts` (format, rule, v4 layout still loads, no inline randomUUID), `app-made-id-v7.spec.ts` (secrets stay random; `@IsUUID()` accepts v7 and v4, refuses a non-UUID).
 
-## 2027-01-01 — D-3: the workspace routing cache is ON by default in production (owner H50 / Q-D5, order 1 Jan 03:05; PR #631; one changed query, SQL-REVIEW §178 pending; `METADATA_L1_CACHE_ENABLED` stays OFF)
+## 2027-01-01 — D-3: the workspace routing cache is ON by default in production (owner H50 / Q-D5, order 1 Jan 03:05; PR #631; one changed query, SQL-REVIEW §178 approved by the owner 1 Jan 08:10 (H233); `METADATA_L1_CACHE_ENABLED` stays OFF)
 
 - **What changed:** the production defaults only. `WORKSPACE_METADATA_CACHE_ENABLED` is `${WORKSPACE_METADATA_CACHE_ENABLED:-true}` in
   `docker-compose.production.yml` and `docker-compose.external-db.yml` (the shared optional list, rab-api and rab-worker), and the
@@ -20113,7 +20113,7 @@ Reversal:   add the Cloudflare IP rule or Cloudflare Access back.
   keep the uncached path. Rollback: `WORKSPACE_METADATA_CACHE_ENABLED=false` (compose environment, or runtime.env on DigitalOcean),
   then restart rab-api and rab-worker. When turning it back ON after time off, first run `cache:flush entitycache --environment production --actor-email <admin> --organisation <uuid>` (while the flag is off no
   invalidation is written, so an entry cached before the switch-off could otherwise be served for up to 300 s; review N2).
-  Code changed with the review fixes below (LOW-1, LOW-2); one query changed (LOW-2, SQL-REVIEW §178, owner approval pending).
+  Code changed with the review fixes below (LOW-1, LOW-2); one query changed (LOW-2, SQL-REVIEW §178, approved by the owner 1 Jan 08:10, H233; the owner also confirmed the 03:05 order covers H50's "after §6d" condition).
 - **Measured (ci-routing-cache-census.yaml, the statement census, 13 polled requests, median of 5 warm samples):** every cache off
   169 DB statements, routing cache on 158 (−11, −6.5 %): −1 on each of the 11 requests that bind a workspace (the FORCE-RLS
   `core.workspace_schema_registry` read), 0 on the two `/auth/capabilities` requests. DB→API bytes −8.1 % (about 350 B per request).
