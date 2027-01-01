@@ -24,9 +24,15 @@ export function requestAsksToClose(connection: IncomingHttpHeaders['connection']
  * Only the `Connection` entry handed to `writeHead` changes, and only for a request that asked to close; a request
  * without `close` (every browser, HTTP/2 through the edge, Caddy's pooled upstream requests) is untouched. Nothing is
  * let through: the refusals themselves (503 while the link is down, 429 at a cap) are unchanged.
+ *
+ * "Asked to close" is decided two ways, and either one is enough: `response.shouldKeepAlive === false`, which Node's own
+ * HTTP parser sets before the handler runs (it also covers HTTP/1.0 without `Connection: keep-alive`, which is
+ * non-persistent with no `Connection` header at all, RFC 9112 §9.3), and the request's `Connection` header carrying
+ * `close`. Read before `writeHead`, because a `Connection: keep-alive` header passed to it sets `shouldKeepAlive` back to true.
  */
 export function honourRequestConnectionClose(requestHeaders: IncomingHttpHeaders, response: ServerResponse | undefined): void {
-  if (!response || !requestAsksToClose(requestHeaders.connection)) return;
+  if (!response) return;
+  if (response.shouldKeepAlive !== false && !requestAsksToClose(requestHeaders.connection)) return;
   const writeHead = response.writeHead;
   response.writeHead = function writeHeadHonouringClose(this: ServerResponse, ...args: unknown[]) {
     const headers = args[args.length - 1];

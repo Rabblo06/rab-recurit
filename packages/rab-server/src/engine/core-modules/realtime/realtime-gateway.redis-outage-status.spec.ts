@@ -3,6 +3,7 @@ import { CallHandler, ExecutionContext, INestApplication, Injectable, NestInterc
 import { APP_FILTER, APP_INTERCEPTOR } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
 import * as http from 'node:http';
+import * as net from 'node:net';
 import type { AddressInfo } from 'node:net';
 import { Observable } from 'rxjs';
 
@@ -217,6 +218,33 @@ describe.each([
     }
   });
 
+  it('an HTTP/1.0 stream with no keep-alive says `Connection: close` and ends with its socket (Node\'s own parser decides, no header)', async () => {
+    // HTTP/1.0 without `Connection: keep-alive` is non-persistent by default (RFC 9112 §9.3): no `Connection` header at
+    // all, so a header parse alone misses it. The decision comes from `res.shouldKeepAlive`, which Node's parser sets.
+    const socket = net.connect(port, '127.0.0.1');
+    let received = '';
+    let socketClosed = false;
+    socket.setEncoding('utf8');
+    socket.on('data', (chunk: string) => (received += chunk));
+    socket.on('close', () => (socketClosed = true));
+    socket.on('error', () => (socketClosed = true));
+    try {
+      await new Promise<void>((resolve) => socket.once('connect', () => resolve()));
+      socket.write('GET /rest/v1/realtime/stream HTTP/1.0\r\nHost: 127.0.0.1\r\nx-test-user: user-http10\r\nAccept: text/event-stream\r\n\r\n');
+      await waitFor(() => registry.size === 1 && received.includes('\r\n\r\n'), 5000, 'the HTTP/1.0 stream to open');
+      const head = received.slice(0, received.indexOf('\r\n\r\n')).split('\r\n');
+      expect(head[0]).toMatch(/^HTTP\/1\.[01] 200 /);
+      const connection = head.filter((line) => /^connection:/i.test(line)).map((line) => line.slice(line.indexOf(':') + 1).trim().toLowerCase());
+      expect(connection).toEqual(['close']);
+
+      loseLink();
+      await waitFor(() => socketClosed, 5000, 'the server to close the HTTP/1.0 socket after the stream ends');
+      expect(registry.size).toBe(0);
+    } finally {
+      socket.destroy();
+    }
+  });
+
   it('while the link is down, a fresh connection is refused with 503 + Retry-After before any stream opens', async () => {
     subscriber.linkUp = false;
     expectLinkDownRefusal(await get(port, false));
@@ -230,6 +258,7 @@ describe('requestAsksToClose', () => {
     ['close', true],
     ['Close', true],
     ['keep-alive, close', true],
+    ['close, upgrade', true],
     [' TE , close ', true],
     ['keep-alive', false],
     ['closed', false],

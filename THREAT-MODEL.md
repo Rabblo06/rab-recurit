@@ -20724,7 +20724,9 @@ payslip was registered. That time is already shown as the document date and vers
 - **Fix:** `realtime-connection-close.ts`, called first in `RealtimeGatewayController.stream`. For a request that asked
   `Connection: close` (RFC 9112 §9.6), the stream's `writeHead` says `Connection: close`, so Node ends the socket after
   the stream and no later request can reach the closed parser. Any other request is untouched: browsers, HTTP/2 through
-  Cloudflare, and Caddy's pooled upstream requests do not send `close`. The refusal itself is unchanged: 503,
+  Cloudflare, and Caddy's pooled upstream requests do not send `close`. "Asked to close" is either Node's own
+  `res.shouldKeepAlive === false` (set by its parser, so HTTP/1.0 without keep-alive counts, though it sends no
+  `Connection` header) or a `close` token in the request's `Connection` header. The refusal itself is unchanged: 503,
   `REALTIME_UNAVAILABLE`, `Retry-After: 5` (`REALTIME_LINK_DOWN_RETRY_AFTER_SECONDS`, the value every client already
   honours).
 - **Actor → action → consequence considered:**
@@ -20740,6 +20742,8 @@ payslip was registered. That time is already shown as the document date and vers
     503 body and `Retry-After: 5`; without the fix, every reused socket got the bare 400;
   - a keep-alive stream keeps `keep-alive`, and refusals on its reused socket are the same 503;
   - a fresh connection while the link is down gets the 503;
-  - `requestAsksToClose` token parsing.
+  - an HTTP/1.0 stream with no keep-alive (raw socket) says `Connection: close` and its socket closes when the stream
+    ends; without the `shouldKeepAlive` check it said `keep-alive`;
+  - `requestAsksToClose` token parsing (including `close, upgrade`).
 - **Not in this change:** the AI conversation stream (`ai-conversation.controller.ts`, `@Sse`) goes through the same Nest `SseStream`, so the same fix may be needed there (raised with the lead). The
   experiment's `rt-proxy.mjs` forwards hop-by-hop headers, which a real edge does not.
