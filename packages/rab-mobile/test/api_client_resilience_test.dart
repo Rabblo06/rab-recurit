@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -116,6 +117,39 @@ void main() {
         throwsA(isA<ApiException>().having((e) => e.statusCode, 'status', 503).having((e) => e.retryAfter, 'retryAfter', const Duration(seconds: 5))),
       );
       expect(await api.getRefreshToken(), 'refresh-1');
+    });
+
+    test('503 with an HTTP-date Retry-After → the time until that date; a past date → the 1 s floor', () async {
+      final soon = HttpDate.format(DateTime.now().toUtc().add(const Duration(seconds: 120)));
+      final e = await failure(503, {'retry-after': soon});
+      // HTTP-date has 1 s resolution and the clock moves during the test: 119–121 s.
+      expect(e.retryAfter!.inSeconds, inInclusiveRange(119, 121));
+      expect((await failure(503, {'retry-after': 'Wed, 21 Oct 2015 07:28:00 GMT'})).retryAfter, const Duration(seconds: 1));
+      expect((await failure(503, {'retry-after': '1.5'})).retryAfter, isNull, reason: 'not delta-seconds, not a date');
+    });
+
+    test('P1-C renewal: a refresh answered 503 (seconds or HTTP date) carries the wait, signs nobody out and is sent once', () async {
+      for (final header in ['90', HttpDate.format(DateTime.now().toUtc().add(const Duration(seconds: 90)))]) {
+        var refreshes = 0;
+        final client = MockClient((request) async {
+          if (request.url.path.endsWith('/auth/refresh')) {
+            refreshes++;
+            return http.Response(jsonEncode({'code': 'AUTH_UNAVAILABLE'}), 503, headers: {'retry-after': header});
+          }
+          return http.Response('{}', 401);
+        });
+        final api = ApiClient(httpClient: client);
+        var expired = 0;
+        api.onSessionExpired = () => expired++;
+        await api.storeTokens('access-1', 'refresh-1');
+        final e = await api.get('/offers/mine').then<ApiException?>((_) => null, onError: (Object e) => e as ApiException);
+        expect(e!.statusCode, 503, reason: 'a 503 refresh is "come back later", never a 401 sign-out');
+        expect(e.retryAfter!.inSeconds, inInclusiveRange(89, 90));
+        expect(refreshes, 1, reason: 'one refresh per request: a 503 never loops refreshes');
+        expect(expired, 0);
+        expect(await api.getRefreshToken(), 'refresh-1');
+        expect(await api.getAccessToken(), 'access-1');
+      }
     });
 
     test('429 is unchanged: Retry-After and the minutes message', () async {

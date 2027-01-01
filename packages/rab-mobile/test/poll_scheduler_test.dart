@@ -361,6 +361,59 @@ void main() {
     });
 
     testWidgets(
+      'a long outage of 503s: doubling factors 2/4/8/16 × the poll interval, cap 5 min, the Retry-After only a floor',
+      (tester) async {
+        // random .5 = no jitter. A 5 s Retry-After (RATE_LIMIT_UNAVAILABLE) is below every step, so the steps are unchanged.
+        final poll = scheduler()..start();
+        failWith = unavailable(const Duration(seconds: 5));
+        final delays = <Duration>[];
+        for (var i = 0; i < 6; i++) {
+          await tester.pump(poll.lastDelay!);
+          delays.add(poll.lastDelay!);
+        }
+        expect(delays, [
+          interval * 2,
+          interval * 4,
+          interval * 8,
+          const Duration(minutes: 5), // ×16 = 8 min, capped
+          const Duration(minutes: 5),
+          const Duration(minutes: 5),
+        ]);
+        expect(poll.failures, 6);
+        poll.dispose();
+      },
+    );
+
+    testWidgets(
+      'a Retry-After between two steps lifts only that step; the next failure goes back to the doubling',
+      (tester) async {
+        final poll = scheduler()..start();
+        failWith = unavailable(const Duration(seconds: 100));
+        await tester.pump(poll.lastDelay!);
+        // Step 1 would be 60 s: the server asked for 100 s, so at least 100 s (+ up to 20 % jitter, here +10 %).
+        expect(poll.lastDelay, const Duration(seconds: 110));
+        await tester.pump(poll.lastDelay!);
+        // Step 2 is 120 s, above the 100 s floor: the ordinary step.
+        expect(poll.lastDelay, interval * 4);
+        poll.dispose();
+      },
+    );
+
+    testWidgets(
+      'a Retry-After of exactly 5 min is honoured; anything longer waits 5 min (the existing maxBackoff)',
+      (tester) async {
+        final poll = scheduler(random: 0)..start();
+        failWith = unavailable(const Duration(minutes: 5));
+        await tester.pump(interval * .8);
+        expect(poll.lastDelay, const Duration(minutes: 5));
+        failWith = unavailable(const Duration(minutes: 5, seconds: 1));
+        await tester.pump(poll.lastDelay!);
+        expect(poll.lastDelay, const Duration(minutes: 5));
+        poll.dispose();
+      },
+    );
+
+    testWidgets(
       'a 429 after a 503 uses its own Retry-After (the 429 path is unchanged)',
       (tester) async {
         final poll = scheduler(random: 0)..start();

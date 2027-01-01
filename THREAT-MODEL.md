@@ -20516,3 +20516,24 @@ payslip was registered. That time is already shown as the document date and vers
   huge one capped at 5 min; no header, and a 500 with one, keep the ordinary backoff; a later failure drops the old wait;
   a 429 after a 503 uses its own Retry-After); `api_client_resilience_test.dart` (503 `5` → 5 s; garbage or empty → none;
   `-3`/`0` → 1 s floor; 500/502 → none; a refresh 503 carries it and keeps the tokens; 429 unchanged).
+- **2027-01-01 update (owner decision 1 Jan 16:00; main merged in):**
+  - *Backoff, unchanged:* doubling factors 2/4/8/16 × the poll interval (30 s → 60/120/240 s, then the 5 min cap),
+    ±20 % jitter, reset by a success; the 503 `Retry-After` is only a floor under that step, capped at the same 5 min.
+  - *P1-C, the renewal path:* a poll whose access token expired refreshes through `ApiClient`'s single-flight
+    `/auth/refresh`. A 503 there throws `ApiException(503, retryAfter)` out of the poll (the same floor applies to the next
+    poll); it never clears a token and never calls `onSessionExpired` (only 401/403 on the refresh ends a session), and
+    the poll request is not replayed, so one poll sends at most one refresh. The realtime make-before-break refresh
+    (`refreshAccessTokenAhead`) keeps its current stream on a 5xx and tries again at most once per half token lifetime.
+    The realtime 401 path (`_refreshOnceThenRetry`) stops realtime for that session on any refresh failure, including a
+    503; that is unchanged here and polling carries on (noted to the lead, not in this PR).
+  - *Reference re-check (behaviour only, no code copied):* matrix-js-sdk `calculateRetryBackoff` backs off
+    `1000 × 2^attempt` (2/4/8/16 s, then gives up) and, for a rate-limit error, waits the server's `Retry-After`
+    (header first, seconds or HTTP-date; an unreadable value falls back to the computed backoff). element-android
+    `executeRequest` waits the server's retry delay on a limit error and gives up if it exceeds its own maximum. Crewflow
+    keeps polling (it never gives up), so it waits max(backoff step, server value), with the server value capped at the
+    existing 5 min maximum, and never retries earlier than the server asked. Matrix applies this only to 429 /
+    `M_LIMIT_EXCEEDED`; Crewflow also applies it to a 503, because RFC 9110 §10.2.3 defines `Retry-After` on 503.
+  - *New tests:* `api_client_resilience_test.dart` (a 503 HTTP-date → the time until it, a past date → 1 s, `1.5`
+    → none; a refresh 503 with seconds or an HTTP-date carries the wait, one refresh only, no sign-out, tokens kept);
+    `poll_scheduler_test.dart` (six 503s with a 5 s `Retry-After` → 60/120/240/300/300/300 s; a 100 s value lifts only
+    step 1; exactly 5 min honoured, longer capped at 5 min).
