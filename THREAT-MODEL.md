@@ -20037,6 +20037,26 @@ reservation was taken on.
   - `test/access_token_expiry_test.dart` (4 tests): the reader, including malformed and over-long tokens.
   - `test/api_client_refresh_ahead_test.dart` (3 tests): one shared refresh; an account signed out and replaced before the refresh is never refreshed or cleared (review L-1); no token means a 401 and no refresh.
 
+## 2027-01-01 — Production first-run window on 2 Jan: no IP restriction during the first sign-up, like Twenty (owner decision 1 Jan 02:10; deploy procedure only, no code, no SQL)
+
+- **Surface:** the public first-run route (`GET`/`POST /rest/v1/auth/first-run`, web page `/first-run`, entry of 2026-12-27 above) on the fresh DigitalOcean install, between the moment the Cloudflare Worker route goes live (runbook §7) and the owner's own sign-up (runbook §6). The earlier runbook draft put a temporary Cloudflare "only my IP" rule in front of that window; the owner removed it.
+
+```
+SECURITY TRADE-OFF (first-run window, like Twenty)
+Decision:   no IP restriction during first sign-up; the owner signs up
+            immediately after the route goes live.
+Risk:       someone who reaches /first-run first becomes platform admin.
+Mitigation: fresh install, no data; the owner signs up within minutes and
+            checks that Admins lists only him; first-run closes for good
+            after one admin; Crewflow's advisory lock prevents two at once.
+Recovery:   if anyone else is admin, wipe the database and redeploy.
+Reversal:   add the Cloudflare IP rule or Cloudflare Access back.
+```
+
+- **Code facts the mitigation relies on (unchanged, on main):** `first-run.service.ts` — `core.first_run_create_platform_admin` takes the bootstrap advisory lock and re-checks that the install is empty in ONE transaction, so two concurrent sign-ups cannot both win; once one platform admin exists `GET` answers `{"open":false}` and `POST` answers 404 like an unknown route, for good; per-IP rate limit on the route (Redis down → 503, fail closed).
+- **Procedure:** runbook `DEPLOY-RUNBOOK-0102.md` (owner docs) order §7 → §6 immediately → check Admin panel → Admins lists only the owner → continue. A second admin listed = stop, wipe the database, redeploy. The audit log keeps the two first-run entries (`via: first_run`, `via: first_run_signup`) as the record of who signed up and when.
+- **Residual risk:** the window is minutes long on a new hostname that has not been shared; a takeover is detectable at once (Admins list, audit entries) and recoverable because the install holds no data yet.
+
 ## 2027-01-01 — D-3: the workspace routing cache is ON by default in production (owner H50 / Q-D5, order 1 Jan 03:05; PR #631; no SQL; `METADATA_L1_CACHE_ENABLED` stays OFF)
 
 - **What changed:** the production defaults only. `WORKSPACE_METADATA_CACHE_ENABLED` is `${WORKSPACE_METADATA_CACHE_ENABLED:-true}` in
