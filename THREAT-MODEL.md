@@ -1928,7 +1928,7 @@ lane DB5 `MfaTotpRecoveryCodes1786719900000` + `LoginHandoff1786719910000` (dev/
   security version and the source session; a brand-new session is issued (any session cookie the host presented is
   revoked), host-only cookies per A2's policy, and the source session is ended; no id or token in any response body.
 - **Residual:** login CSRF limited to the attacker's OWN workspace host (an attacker can hand a victim a fresh token for the
-  attacker's account on the attacker's host within the TTL). The read-only peek/confirm step now exists (X5.2 status update): `POST peek` in `login-handoff.controller.ts:59-67`, test `lane-d-login-handoff-peek.integration.spec.ts`.
+  attacker's account on the attacker's host within the TTL). The read-only peek/confirm step existed from X5.2 until BUG-002 (2026-12-27), which removed it again (silent swap, like Twenty); the residual is now an accepted risk, see LD-3.
 
 ## Wave 5 Lane OPS: outbox retention + audited replay, L1 metadata cache, rotation coverage (2026-10-23)
 
@@ -2362,20 +2362,136 @@ old session, and how a cross-host sign-in is accepted.
   success after step-up, MFA code required, code replay refused, service-direct refusal, legacy flag + session grant);
   front `step-up-retry.spec.ts`, `StepUpHost.spec.tsx`.
 
-### LD-3: attacker-minted login handoff accepted without confirmation (owner decision M10-3)
-- **Threat:** an attacker signs in to their own account, mints a handoff for their own workspace host and sends the
-  victim the link. The landing page exchanged it immediately, so the victim worked inside the attacker's workspace
-  (login CSRF; data entered by the victim is then disclosed to the attacker).
-- **Control:** `POST /rest/v1/auth/login-handoff/peek`. It is pre-auth and read-only (STABLE DEFINER
-  `core.login_handoff_peek`: the database refuses writes, so the token is never consumed or extended). The audience is
-  the request's own registry-resolved host. It needs a trusted Origin + JSON, is rate limited per IP with a fail-closed
-  limiter, and returns a masked email + the workspace name only. Every failure is the same 401 as the exchange. The page
-  exchanges only after "Continue as j***@…"; "Not you?" sends nothing.
-- **Residual:** masking (first letter + domain) can look alike for two addresses. The workspace name is the
-  distinguishing cue. A user who clicks Continue on someone else's workspace name is still signed in there (informed
-  consent, not prevented).
-- **Tests:** `lane-d-login-handoff-peek.integration.spec.ts` (6, including the attacker-sent token), front
-  `LoginHandoffLanding.spec.tsx` (6).
+### LD-3: attacker-minted login handoff (M10-3), now an ACCEPTED RISK (BUG-002, owner L5 2026-12-19)
+- **Threat:** an attacker signs in to their own account, mints a handoff for their own workspace host and gets the
+  victim's browser to `<attacker-host>/auth/handoff#t=…`. No click is needed: any page the victim visits can navigate
+  the top level there (framing is blocked by `frame-ancestors 'none'` / `X-Frame-Options: DENY`), and the landing page
+  swaps the token on load, so the victim works inside the attacker's workspace (login CSRF; anything the victim enters
+  there is disclosed to the attacker).
+  - **Same-organisation (insider) variant:** a colleague in the victim's own organisation mints a handoff for their own
+    account. Its audience is the workspace host they share with the victim. **Closed by H142 (b2), owner 2026-12-31 04:45
+    UTC** (replacing (b) of 2026-12-28): while the browser presents a LIVE session of a different user on that host, the
+    exchange is refused with the uniform 401 (the token is burned, nothing is issued), every session the browser
+    presented there is ended and the auth cookies are cleared, so the victim lands on the sign-in page signed out and
+    never continues as anyone. Before (b), the exchange succeeded, ended the victim's session there and the victim
+    continued as the colleague; under (b) the presented session was kept, which also kept a planted session of another
+    user. The victim is still exposed if they are NOT signed in on that host when they open the link (then it is the
+    plain login-CSRF case above, on their own organisation's host), and (b2) lets the insider create that state: a
+    second fresh link opened after the forced sign-out (a popup, or a second click) is that plain case, so the victim
+    is signed in as the insider, with the identity notice (accepted, LD-3 / H122; review of (b2) L-1).
+- **History:** lane D (M10-3) answered this with a "Continue as j***@…?" confirmation fed by the pre-auth peek
+  (`POST /rest/v1/auth/login-handoff/peek`, STABLE DEFINER `core.login_handoff_peek`). BUG-002 (login-parity L2, like
+  Twenty) removes that screen and the peek route: the landing page swaps the token silently on arrival; on failure a
+  toast, then the sign-in page. The function itself is dropped separately (owner L9, SQL drafted for the owner, not in
+  the BUG-002 PR; until then it exists but nothing calls it).
+- **What still protects, honestly stated.** The token's life of up to 15 minutes (900 s, owner H65; default 900), single use and
+  "created only by an authenticated POST" do **not** stop this attack: a scripted attacker mints a fresh link the moment it is needed. The controls that
+  matter are:
+  - **host binding:** the token's audience is the attacker's own workspace host (registry-resolved from the request,
+    never the body). On any other **workspace** host it is the uniform 401 and the token is burned; on the default
+    host or an unknown host it is the same 401 before the token is consumed (it stays usable only on its own host
+    until it expires). So the attacker can only pull the victim into the attacker's own account on the attacker's own
+    workspace host, never sign them into anyone else's account or act as the victim. When attacker and victim share
+    a workspace host (same organisation), that host is the victim's own (see the insider variant above);
+  - **host-only cookies:** the new session is a host-only cookie for that one workspace host; the victim's own sessions
+    on other hosts are untouched (no fixation, no cross-host overwrite);
+  - **visible identity:** after every hand-over a persistent identity notice says "Signed in as <full address>" of the
+    account now signed in (owner L5's banner), and the account menu has Log out.
+- **SECURITY TRADE-OFF (§5.8 format; owner L2 + L5, and H122 "accept" 2026-12-27 22:40 UTC):**
+
+  ```
+  SECURITY TRADE-OFF (BUG-002 / LD-3): the workspace hand-over is a silent token swap, with no confirmation screen
+  Decision:   the landing page exchanges the hand-over token on arrival, like Twenty, with no "Continue as <account>?"
+              step before the session exists; the pre-auth peek route is removed (its function is dropped by L9).
+  Reason:     the owner chose Twenty's one-step hand-over (L2) over an extra click; the confirmation screen also needed
+              a pre-auth read of account data (the peek), which goes with it.
+  Risk:       login CSRF. An attacker mints a hand-over for their own account on their own workspace host and gets the
+              victim's browser to the link. No click is needed: any page can navigate the victim's top level to it,
+              and the swap runs on load. A victim who does not read the identity notice works as the attacker for
+              that session, and anything they enter there is visible to the attacker. Same organisation: a
+              colleague's link works on the shared workspace host; it ends the victim's own session there, and the
+              victim continued as the colleague; since H142 (b2) that is refused while the victim is signed in on that
+              host, and the victim is signed out there (see the H142 block below). The attacker never gets
+              the victim's session, never signs the victim into anyone else's account, and cannot act as the victim.
+  Mitigation: audience binding to the attacker's own host (on another workspace host: the uniform 401, token
+              burned; on the default or an unknown host: the same 401 before consume); host-only session cookies
+              (the victim's sessions on other hosts untouched); single use and a life of up to 15 minutes (900 s, owner H65; default 900); trusted-Origin, JSON-only exchange; per-IP fail-closed limiter; the hand-over dies with its source
+              session; a persistent "Signed in as <full address>" notice after every hand-over (owner L5) and Log out
+              in the account menu. The owner accepted the silent hand-over at that 15-minute life under H215 (a).
+  Reversal:   restore the confirmation step: re-create core.login_handoff_peek (the L9 migration's down() carries the
+              exact text from the frozen mfa-handoff-followups-sql.ts) and put the "Continue as ...?" screen back in
+              LoginHandoffLanding before the exchange.
+  ```
+
+- **SECURITY TRADE-OFF (§5.8 format; H142, owner chose (b2) 2026-12-31 04:45 UTC, replacing (b) of 2026-12-28 09:00 UTC; shown to the owner for veto):**
+
+  ```
+  SECURITY TRADE-OFF (BUG-002 / LD-3 / H142 b2): a refused hand-over also signs the browser out of that host
+  Decision:   when the browser presents a LIVE web session of a DIFFERENT user on the target workspace host, the
+              hand-over is refused with the uniform 401 (token burned, nothing issued, no cookie for the hand-over's
+              user), EVERY session the browser presented on that host is ended (the same supersede path an accepted
+              hand-over uses, AuthService.revokeSupersededWebSession, in the service) and the auth cookies are cleared
+              (the names POST /auth/logout clears): "refuse, issue nothing, and end the sessions the browser
+              presented" (owner, H142 b2, as B2 recommended on 27 Dec).
+  Reason:     the server cannot tell a colleague's link (the victim must not be swapped into the colleague's account)
+              from a planted session of another user (it must not survive the victim's own hand-over). Ending both
+              closes both readings: the person lands on the sign-in page, signed out, never continuing as anyone.
+              (b) kept the presented session, which also kept a planted one.
+  Risk:       forced logout, no impersonation. A member of that same workspace (only they can mint a link whose
+              audience is that host) can sign a user out of that workspace host by getting their browser to a fresh
+              link of the member's own account while the user is signed in there; the user then signs in again. Only
+              that host's sessions the browser presented are ended (host-only cookies: other hosts, devices and the
+              user's other sessions are untouched). One-bit insider signal (review I-2, unchanged): the colleague can
+              tell whether the user was signed in there (refused: the colleague's own source session is not ended and
+              no session appears); the user now also notices, by being signed out. Nothing in the user's account is
+              read and nothing can be done as the user. Chain (review L-1): a second fresh link of the member's opened
+              right after the forced sign-out (a popup or a second click) finds no presented session and succeeds, so
+              the user is signed in as the member: the accepted login-CSRF case above (identity notice; nothing done
+              as the user). Options after 2 January, no SQL: Cross-Origin-Opener-Policy on workspace hosts, or a
+              short-lived host-only marker accepting only the signed-out user's hand-over for a few minutes. The
+              forced sign-out is revoked with reason 'superseded', so it cannot be told from an accepted hand-over's
+              supersede in user_session (part of the I-3 audit follow-up). If ending one presented session fails (a DB error), the refusal
+              and the cookie clear still happen and nothing is issued; that server-side session may stay live, with the
+              browser's copy of its cookie removed (logged as login_handoff_refusal_revoke_failed).
+  Mitigation: audience binding (a link of another organisation or another workspace host is refused first, at consume,
+              with the plain uniform 401: no session is ended and no cookie is cleared, so outsiders cannot force a
+              logout); single use, a life of up to 15 minutes (900 s, owner H65; default 900), trusted Origin and JSON
+              only, per-IP fail-closed limiter (all unchanged). A hand-over for the SAME user still ends the older
+              session and issues a fresh one (no fixation). A session that is not live (revoked, idle- or absolutely
+              expired, dead family) never blocks and is never revived; "live" here is the session/family check only,
+              narrower than the guard (account status, organisation suspension and roles are not consulted), so such a
+              session can only cause a refusal, never an accepted hand-over (review I-1). A duplicated session cookie
+              name (a tossed copy, CF-14) refuses the exchange before consume, the same way the guard does, and ends
+              nothing (review L-1). A lookup error fails closed: the exchange fails, nothing is issued and nothing is
+              ended. No audit row is written for this refusal (like every exchange refusal; review I-3, an audit event
+              is an owner follow-up after 2 January).
+  Reversal:   (b): drop the revoke loop in LoginHandoffService.exchange and the cookie clear in the controller (the
+              refusal itself stays), so the presented session is kept again; residual of (b): a planted session of
+              another user on the host is kept. No SQL either way.
+  ```
+
+- **Tests:** `bug-002-login-handoff-silent.integration.spec.ts` (peek route 404 and reads nothing; used / expired /
+  garbage / unknown / another organisation's token = the same 401 with no cookie, the foreign token burned; the
+  attacker-minted link signs in only the attacker's own account on the attacker's host and writes nothing for the
+  victim; another organisation's token presented with the victim's live cookie is refused first with the plain 401,
+  no cookie at all and the victim still signed in; the same-organisation variant pinned as today's accepted behaviour: a colleague's link on the shared host
+  is refused with the uniform 401 while the victim is signed in there, the colleague's token is burned, no colleague
+  session is issued, the only Set-Cookie headers clear the auth cookies and the victim's session is ended (`/auth/me`
+  401; H142 b2); untrusted / missing Origin and form bodies refused without consuming; the exchange is throttled and
+  rate-limit-required; the step-up grant carry-over), `login-handoff-wave4.integration.spec.ts` (a live session of
+  another user on the target host refuses the hand-over, no session for the hand-over's user is created, the cookies
+  are only cleared and that session is ended (`/auth/me` 401, `revoked_at` set), pinning the H142 (b2) trade-off above; an older session
+  of the SAME user is ended and replaced (fixation); a dead session of another user does not block: signed out,
+  idle-expired (its idle clock never moved), absolutely expired, revoked by an admin password reset, each still 401
+  afterwards (not revived); a duplicated session cookie name refuses before consume, sets no cookie and keeps the victim
+  signed in; the same link with one copy then gets the (b2) refusal and ends that session),
+  `login-handoff.service.spec.ts` (no database: the duplicate refusal in legacy and `__Host-` mode for both names ends
+  and clears nothing; a live other user's session refuses, ends every presented session (in `__Host-` mode both names,
+  when only the legacy-named one belongs to the other user) and clears every auth cookie name; a failing revoke still
+  refuses, ends the rest and clears; the service ends them without the controller; every other refusal clears nothing;
+  a lookup or liveness check that throws issues nothing and ends nothing; a session that is not live never blocks),
+  front `LoginHandoffLanding.spec.tsx` (silent single swap, no peek, the identity notice, toast + sign-in on every
+  failure, never retried).
 
 ### LD-4: session policy verification (no change)
 - Idle and absolute expiry, invalidation on password change/reset/admin reset, role change (per-request re-read +
@@ -14034,6 +14150,66 @@ Reversal:   set WORKSPACE_PROVISIONER_INTERVAL_SECONDS back to "5" (the sweep th
   `w5-timeline-field-permissions`.
 ## 2026-12-09 — Decision 102: per-person request roles fail closed at submission, and a cross-day replacement rate is refused when unsure (branch feat/d102-request-role-fail-closed; no SQL)
 
+## 2026-12-12 — Part C5 (§84): the 23 old core copies of the workspace tables are deleted (branch feat/c5-drop-core-copies; owner-approved 2026-12-12 "delete, don't archive", refusal rule (b); final SQL and the three security-check changes owner-approved 2026-12-15; new migration DropCoreWorkspaceCopies1786724835000, SQL §84a plus rule (b)'s three read-only checks; no merged migration edited)
+- **Problem:** after C4 nothing served workspace business data from `core`, but the 23 `core` copies of the workspace
+  tables, `core.hws_backfill_checkpoint` and nine cutover functions that read or fenced them were still in every database.
+  A dormant copy of payroll, attendance and staff data is a second place for a bug, a stale grant or a misdirected
+  `search_path` to read or write tenant rows, and every code path that still visited it (hard user delete, invite
+  cleanup, test helpers, cost scripts) kept that second path alive.
+- **Change (migration):** `DropCoreWorkspaceCopies1786724835000` (SQL in `drop-core-workspace-copies-sql.ts`) locks all 23,
+  turns FORCE off so the owner's count sees every row, and **refuses, dropping nothing, while any of the 23 holds a row a
+  verified 0.7.0 cutover did not cover** (owner's rule (b)): any row without the 0.7.0 activation, a row of a workspace
+  whose cutover state is not `verified` (`user_note`: of an organisation with any workspace not verified), and any row of
+  `attendance_break` / `attendance_sync_receipt` (created after the cutover). Message: "this database still holds
+  pre-HWS data; upgrading from 0.6.0 or 0.7.0 is not supported: start from a fresh install" (owner's exact text, H171,
+  2026-12-29; fresh install only, H140). An empty database, and one whose every workspace was
+  cut over and verified, drops (the copied rows go with the tables). It also refuses while
+  `core.worker_dispatch_pointer` holds a statement pointer whose source is `core` (counted as `rab_secure_owner`). Then
+  it drops the 23 `RESTRICT` (an unexpected dependant fails the migration instead of cascading), the seven `crewflow`
+  and two secure-owner cutover functions, and the checkpoint table, and self-checks the end state and the secure-owner
+  invariants. `down()` refuses: there is nothing to restore.
+- **Change (code):** the 0.7.0 `HwsCutover` step keeps its name (a fresh install replays it) and only checks that the
+  copies no longer exist (`to_regclass`; it reads none of them); `CORE_COPIES_PRESENT` refuses, fail closed, before any
+  activation write. Its backup marker, copy-table list, FK graph and note mapping are deleted, and so are the compose
+  backup bind (`CREWFLOW_HWS_CUTOVER_BACKUP_DIR` / `_MARKER`) and its verifier rules. The hard user delete
+  (`user-deletion.service.ts`) and the Worker's invite cleanup (`account-invite-cleanup.job.ts`) no longer visit `core`
+  for workspace tables: each workspace's rows are checked only in its own READY schema, and a schema that is not READY
+  still makes the delete unverifiable (soft delete instead). Global search (`search.service.ts`) and the dashboard counters
+  (`dashboard.service.ts`) run in a context bound to `core` for a caller with no workspace (Decision 101); they now skip
+  the workspace tables there (search: no staff, shift, offer or venue results; dashboard: those counters 0), which is
+  exactly what the RLS on the dropped copies returned, instead of failing with 42P01 (500). Owner decision 2026-12-12: the
+  empty result and zero counters stay, and each logs a warning with the user id and the route only (no name, no email). `PAYROLL_GUARD_PREDEPLOY_COUNT_SQL` and
+  `audit-null-workspace-staff.sql` (core-only operator queries) are deleted.
+- **Threats considered:** (1) data loss by dropping copies that still hold the only copy of a workspace's rows: the
+  migration counts after NO FORCE as the owner and refuses on a single row that no verified workspace cutover covers
+  (the cutover compared every copied row in both directions before it marked a workspace verified, and fenced the copies
+  read-only after it); the drop is RESTRICT. (2) A pending statement
+  job pointing at a dropped core row: refused (R4) until the pointer is gone. (3) An image with these changes started on a
+  database that never ran the 0.7.0 cutover: the migration refuses with the exact message, exit 66, the database is
+  unchanged. (4) The 0.7.0 cutover replayed after C5: it reads nothing and refuses while any copy exists. (5) Weakened
+  checks: the boot gate's FORCE spot list and the RLS gate now name tables that still exist (core spot tables and the
+  workspace grants compared with the reviewed template); no RLS policy is relaxed. (6) Hard delete missing history now
+  that `core` is skipped: `core` holds no workspace table, so there is nothing there to miss; the per-workspace READY
+  checks are unchanged.
+- **Residual / open:** `businessTables()` still falls back to `core` for a context with no workspace, which now names a
+  missing table (42P01: fails closed, never a disclosure). The workspace routes already refuse such a caller earlier
+  (`runInWorkspaceContext`, Decision 101's HTTP sweep sees no 5xx); search and the dashboard are handled above; any other
+  caller that reaches a workspace table without a workspace gets a 500, and a follow-up should refuse it earlier. The
+  published 0.7.0 image and its compose files are unchanged: a database that still needs the cutover takes 0.7.0 first
+  (release notes and runbook §4.7 updated). The nightly container suite `run-upgrade-with-data-tests.cjs` was already
+  failing on main (pre-HWS expectations) and is not fixed here.
+- **Tests:** NEW `c5-core-copies-dropped.integration.spec.ts` (§5.4: the 23 copies, the checkpoint table and the nine
+  functions are gone; the runtime login gets 42P01 reading or writing any of the 23 names and holds no privilege on them;
+  no function body or policy still names a dropped table); `upgrade-ledger` LU-17 (a seeded pre-HWS database: `deploy:prepare` and
+  `upgrade --force` both refuse with the exact message, nothing dropped, facts unchanged), LU-19 (rule (b): rows still in the
+  copies after a finished, verified cutover are dropped with them; one workspace not verified refuses), LU-18 (a core statement pointer
+  refuses, removing it lets C5 apply), FR-1 (fresh install applies C5); LU-2a/LU-16 follow the reduced cutover;
+  `hws-cutover.spec.ts`, `hws-c3-cutover`, the boot-gate and RLS-gate specs; `ceo-no-workspace-abuse-cases` (search and
+  dashboard for a CEO with no workspace: no 5xx, nothing leaked; the two warnings carry the user id and route only, and a
+  caller with a workspace logs none) and `sf6-search-scope`; about 85 integration and worker specs moved
+  from the core copies to the workspace schemas (no assertion loosened); core-only cases with no workspace equivalent are
+  deleted (`staff-write-guard`, `manager-venue-workspace-binding`, `attendance-levels-down` helper).
+
 - **Owner decision 102 (2026-12-09, "accept whichever option fails closed"):** 1 = b, 2 = c.
 - **102.1, submission (b):** `SchedulingService.submitRequest` now prices every per-person role (core.shift_staff_role) at
   submission with the same rule as approval and confirmation (`resolveRequestRolePayRate`: the venue rate in force on
@@ -16436,6 +16612,38 @@ no reuse detection.
 - **SQL:** none. **Server:** no change.
 - **Tests:** `cache-policy.spec.tsx` (also: unclassified keys fail closed; key-factory keys swept; widened sensitive-segment sweep), `normalized-cache.spec.tsx`, `focus-marking.spec.tsx`, `features/venues/CreateVenueDrawer.spec.tsx` (edit updates every cached list without a refetch), `RoleEditor.spec.tsx` (a cached definition with a since-removed permission is never shown, editable or saved), `PayrollRunsView.spec.tsx` (a cached payroll.approve never shows Finalise), `AiAgentsU6.spec.tsx` (the agent role saves from the fresh flags), `ShiftApprovalDrawer.spec.tsx` (a cached pay rate never shows beside Approve).
 
+## 2026-12-27 — Phase D-1 retention indexes (SQL-REVIEW §93.0, owner H49 "as listed", 26 Dec; branch retention/d1-indexes; migration RetentionIndexes1786724850000; indexes only, no purge)
+
+- **What:** two read paths for the future notification (N1/N2) and login-history (N4) purges: `notification_org_created_idx ON core.notification (organisation_id, created_at)` and `login_history_created_at_idx ON core.login_history (created_at)`. Nothing is deleted, and nothing is purged by this change. The purges are a separate PR, and every mode ships off.
+- **Threats considered:**
+  - *A write outage during the build:* CONCURRENTLY only, and up() refuses inside a transaction (a plain build would block every notification insert and every sign-in's login_history row). `lock_timeout` is 60 s for the build. A forced-transaction revert uses the plain DROP, bounded by `SET LOCAL lock_timeout = '5s'`.
+  - *A half-built index recorded as done:* an INVALID approved index is dropped and rebuilt. The migration's post-check requires valid AND ready.
+  - *A look-alike index blessed by name:* a same-named index is recognised by its catalog definition (table, columns, btree, not unique, not partial, no expression) and refused before any drop or build if it differs (owner decision A1, 2026-12-19).
+  - *Ownership drift:* the index owner must equal the table owner (crewflow for notification, rab_secure_owner for login_history). Authority is checked per table owner.
+- **Not changed:** no policy, function, trigger, grant, RLS/FORCE flag or row. Nothing goes to PUBLIC. The NOT-FORCE status of login_history is unchanged.
+- **SQL:** the two CREATE INDEX CONCURRENTLY statements as §93.0 has them. Their down() DROPs. One read-only catalog probe (`retention-indexes-sql.ts` `RETENTION_INDEX_PROBE_SQL`, sent to the lead verbatim).
+- **Tests:**
+  - unit (`retention-indexes-migration.spec.ts`): refuses inside a transaction; CONCURRENTLY only; per-owner authority before any DDL; re-run is a no-op; INVALID retry; six look-alike definitions refused, valid or INVALID; owner mismatch refused; both down() forms;
+  - integration (`retention-indexes.integration.spec.ts`, PG 16/17/18 in CI): approved definition, valid, owners; re-run sends no DDL; both purge predicates can reach their index.
+  - `release-floor.spec.ts`: the non-transactional list (now sixteen, with BUG-015's 1786724520000).
+
+## 2026-12-27 — Phase B M6: report list rows say whether all attendance is reviewed (`allStaffReviewed`, `reviewsRemaining`) (owner H40 B, SQL-REVIEW-DB-PRS.md §98 B1 with the recommended answers; branch mb/m6-all-staff-reviewed; no SQL change)
+
+- **What changes:** each row of `GET /attendance/report/shifts` (Reports and History) gains `allStaffReviewed` (at least one confirmed / completed / no-show seat, and every one of them has its attendance review; `false` for a report with no seats) and `reviewsRemaining` (how many seats still await review). Both come from `staff_count` and `unreviewed`, which `REPORT_PAGE_SQL` already computed for the lifecycle; the statement is byte-identical. The single report (`GET /attendance/report/shift/:id`) gains the same `allStaffReviewed` (`staff.length > 0 && reviewsRemaining === 0`). This lets the phones drop the per-report reads they make today to colour History rows (an N+1).
+- **Actor → action → consequence considered:**
+  - *A Venue Manager of venue A reads venue B's review progress* → no: the list scope is unchanged (route `PermissionGuard(report.view)`, service `assertPermissionTx(report.view)`, `s.organisation_id = $1`, Venue Manager `s.venue_id = ANY($2)` / Manager `s.created_by = $2`, then workspace RLS). Rows outside the scope are not returned, so their counts are not either.
+  - *The new fields leak who is unreviewed* → no: two numbers per row, no staff id or name (the summary's key set is pinned in a test).
+  - *The flag says "approved" when it should not* → the list counts every seat in those statuses, even one whose staff identity row the caller cannot read (the detail INNER JOINs identity), so a disagreement can only make the list say `false` where the detail might say `true`, never the reverse. Display only: finalising still runs the server's own `isReportFinalisable` check, unchanged.
+- **Fail closed:** a caller without `report.view` is refused at the guard and at the service called directly (403, before any row is read); another organisation gets zero rows; no tenant context → zero rows.
+- **SQL:** none (option B1). No migration, statement, policy or grant change.
+- **Tests:** `shift-report-list-equivalence.integration.spec.ts` (real runtime login, tenant context and RLS): `true` only with at least one seat and every seat reviewed, `false` with no seats and with one provisional no-show unreviewed; a cleared review (the correction path's UPDATE) turns it back to `false` in the list and the detail; for every row of both buckets and both scopes the list's `allStaffReviewed` / `reviewsRemaining` equal the single report's; a Venue Manager of venue A never gets venue B's rows (service and HTTP), another organisation gets none; without `report.view` → 403 at the route guard and at the service; the summary key set carries no staff identity; zero rows with no tenant context.
+
+## 2026-12-29 — Phase B M6 (Android): History "Approved" comes from the report row's `allStaffReviewed` (client for #538; branch mb/m6-flutter-all-reviewed; client only, no SQL, no server change)
+
+- **What changes:** the Venue Manager History tab used to read the full report of every changed shift in the visible period (four at a time) to decide "Approved" (every seat's attendance reviewed). It now uses `allStaffReviewed` from the `GET /attendance/report/shifts` row (#538). A row without the field (a server without #538) falls back to the old report read, unchanged.
+- **Threats:** *wrong "Approved" shown (integrity of a display):* the server computes the flag from the same seats as the report detail. Per §98 B it can only be `false` where the old phone computation might have said `true`, never the other way round. It is display only, and every review action stays server-decided. *Data exposure:* less than before. The list carries counts only, no staff identity, and the phone no longer downloads every report's staff rows to colour the list. *Tenancy:* unchanged. The same `report.view`-guarded, venue-scoped list is read.
+- **Tests:** `venue_history_test.dart`: with the flag on each row, the Need review / Approved counts and lists are right, also after a review, and no report detail is read. A row without the flag parses as null. The existing tests (no flag: the fallback reads) are unchanged.
+
 ## 2026-12-26 — Web: turning off your own two-factor signs you out on all devices; never while the organisation requires it (owner rules 26 Dec 21:00, R.1; branch tw-fe/h67-turn-off-web; client only, no SQL)
 
 - **Surface:** `packages/rab-front/src/features/auth/mfa/mfaApi.ts` (`disableTwoFactor` returns the server's
@@ -16527,6 +16735,83 @@ no reuse detection.
     success row or cookie, and one audit row.
   - `lane-d-mobile-mfa.integration.spec.ts`: an enforced manager's mobile enrol challenge now needs the token, and a
     build without it gets `CLIENT_UPDATE_REQUIRED` and no session.
+
+## 2026-12-27 — Venue Wi-Fi: the global throttle counts a verified phone token per address + user (B1, Phase B; owner Q1 approved 2026-12-27 22:40)
+
+- **Surface:** `packages/rab-server/src/engine/core-modules/throttler/throttle-tracker.ts` (new), `throttler-options.factory.ts`
+  (`getTracker`), `throttler.module.ts` (imports `AuthModule` for `AccessTokenService.verify`, read-only). The limit itself is
+  unchanged: 120 per 60 s per counter per route (`throttler-options.factory.ts`). Only which counter a request lands in changes.
+- **Why:** every phone on one venue Wi-Fi shares one public address. Today they share one 120/min per route, so about 60
+  phones polling `/offers/mine` every 30 s get 429s (docs/plans/PHASE-C1-EXECUTION-PLAN.md:11; Track R, docs/conversation.md).
+- **Rule:** a request whose `Authorization: Bearer` access token verifies in memory (HS256 signature against the keyring,
+  algorithm, issuer, audience, expiry; no database read) counts as `<address>|u:<sub>`. Everything else counts as `<address>`,
+  exactly as before: no header, a non-Bearer scheme, a forged/expired/unsigned/over-long (> 4096 chars) token, a token whose
+  `sub` is not an id, a web session value sent as Bearer, and any request carrying a web session cookie (either name).
+  **Credential routes and public probes are excluded by the tracker itself:** on any route marked `@RateLimitRequired` (handler
+  or class) or `@ThrottlePerAddress` (the public workspace-host lookup, which keeps its non-503 Redis-outage behaviour) no
+  verifier is passed, so a token is never read there (`routeCountsPerAddressOnly`, fails closed to per address when the
+  route context is missing or unreadable).
+- **Actor → action → consequence considered:**
+  - *An attacker with no valid token floods one route from one address:* unchanged, 120/min per address, because every
+    made-up token collapses to the address counter (it cannot buy a fresh counter per request). Integration test: 119 forged
+    tokens with random `sub` plus one bare request fill the address's 120; the next forged and bare requests get 429.
+  - *One signed-in user floods from one address:* unchanged, 120/min (the address and the user are both in the key).
+  - *One stolen token used from many addresses:* unchanged, one counter per address, as before.
+  - *Several real accounts behind one address:* K accounts that one actor controls give K × 120/min per route from one
+    address on signed-in routes, for as long as their sessions live: one sign-in per account is enough, because refresh
+    keeps minting access tokens for the same `sub` for the session lifetime (180 / 30 days under H88), and an organisation
+    admin with `STAFF_CREATE` can create staff accounts in their own organisation. That is about the same as the actor
+    having K addresses. This is the loosening the owner decides (Q1).
+  - *A revoked session's, or a suspended / deactivated / deleted user's, still-unexpired token:* the tracker checks the
+    signature only (no database read on every request), so such a token keeps choosing its own counter for at most the
+    access-token lifetime (30 min, `ACCESS_TOKEN_TTL_MS`, session-policy.ts:64). JwtAuthGuard still refuses it (401/403)
+    exactly as before, so it gains no access, only a separate counter for refused requests; the address counter is never
+    cleared or reused by it. Accepted as time-bounded (#572 review L-1).
+  - *An attacker attaches their OWN valid tokens to sign-in or other credential requests (#572 review M-1):* credential
+    routes (login, refresh, MFA challenge, forgot / reset / set password, activate, OAuth and handoff, invitation redemption,
+    email-change confirm) and the public workspace-host lookup always count per address, token or not, because the tracker
+    refuses a per-user key on them (see Rule). The client chooses whether to send a header, so the exclusion is by route,
+    never by "these requests carry no token". Their tighter per-route numbers and the Redis-outage rule (CF-17) are unchanged.
+- **SECURITY TRADE-OFF (owner decision Q1: (a) approved 2026-12-27 22:40, OWNER-DECISION-2026-12-27-2240.md):** convenience = phones on a shared Wi-Fi stop sharing one
+  budget; cost = K real signed-in accounts behind one address (accounts one actor can hold through admin-created staff
+  accounts, each alive for its session lifetime) get K × 120/min per route on signed-in routes instead of 120 together;
+  credential routes are unaffected. Not
+  chosen: keying by an unverified token (lets a client mint counters) and dropping the address from the key (lets one user
+  spread one budget over many addresses unchanged, but loses the per-address bound for a single user). Alternative offered:
+  an additional per-address ceiling for signed-in traffic (Q1 b: for example a second named throttler keyed by address only
+  at 2,000/min per route, so one address can never exceed that whatever accounts it holds).
+- **Tests:** `throttle-tracker.spec.ts` (real AccessTokenService: verified → per user; other key, random strings, `alg: none`,
+  expired, over-long, web-session-as-Bearer, odd `sub` → per address; session cookie → per address; unrelated cookie keeps
+  the per-user counter; limit still 120/60 s; a `@RateLimitRequired` handler or class, a `@ThrottlePerAddress` route, and a
+  missing or throwing route context all count per address with a valid token); `throttle-per-address-routes.spec.ts` (the
+  real AuthController / Google / workspace-host handlers are per address only, an ordinary signed-in route is not; a scan of
+  every controller fails if an unauthenticated `@Throttle` route lacks `@RateLimitRequired` or `@ThrottlePerAddress`);
+  `rate-limiting.integration.spec.ts` (two users behind one address, forged tokens fill the address counter; login,
+  forgot-password and MFA challenge: after the limit with one account's token, a second account's token and a bare request
+  both get 429); `throttler-redis-outage.integration.spec.ts` (2027-01-01: with Redis down, login and forgot-password with
+  the caller's own valid Bearer attached still get 503 `RATE_LIMIT_UNAVAILABLE`, Retry-After 5, no cookie).
+- **Reference check (re-checked 2027-01-01, owner decision 16:00; behaviour only, no code copied):**
+  - *GitLab* (Rack::Attack, "User and IP rate limits" admin docs): authenticated API/web requests are throttled per user,
+    unauthenticated ones per IP. The user comes from `Gitlab::Auth::RequestAuthenticator`, whose `find_sessionless_user`
+    rescues `AuthenticationError` and returns nil, so an invalid or expired token falls under the per-IP throttle. Same
+    split here: only a token that verifies gets the per-user key; anything else stays on the address counter.
+  - *Mastodon* (`config/initializers/rack_attack.rb`): `throttle_authenticated_api` keyed by `authenticated_user_id` and
+    `throttle_per_token_api` by token id, both from a Doorkeeper token lookup; `throttle_unauthenticated_api` keyed by IP when
+    no token resolves to a user; sign-in, sign-up, password-reset and confirmation throttles stay per IP (plus per email).
+    Same split here; credential routes stay per address whatever token is sent (`@RateLimitRequired`).
+  - *Where Crewflow is stricter than both:* the address stays in the authenticated key (`<address>|u:<sub>`), so one user
+    still gets one budget per address (GitLab and Mastodon drop the IP for authenticated traffic). *Where it differs:*
+    Mastodon masks IPv6 to /64 for its per-IP throttles; `resolveClientIp` uses the full address. That is pre-existing and
+    unchanged by this entry (not a loosening here); noted for a later hardening item.
+- **Not loosened (re-checked on main e1d0c283d):** anonymous and unverified traffic is still limited per address (the
+  tracker returns the address for no, forged, expired or invalid tokens); a Redis outage still refuses every
+  `@RateLimitRequired` route with 503 (RabThrottlerGuard and CF-17 unchanged; the tracker passes no verifier there); the
+  attendance clock limit (10/min per user, `AttendancePerUserThrottleGuard`, its own Redis key) is untouched by this change.
+- **2027-01-01 review (Low, fixed in this PR):** two public routes had no throttle marker, so a caller attaching their own
+  valid token could use the per-user counter there: `GET /rest/v1/auth/config` (a slug lookup with `?org=`) and `GET /readyz`.
+  Both are now `@ThrottlePerAddress()`. `throttle-per-address-routes.spec.ts` now also scans every unauthenticated handler,
+  not only `@Throttle` ones, and fails unless it is `@RateLimitRequired`, `@ThrottlePerAddress` or `@SkipThrottle`. The
+  `alg: none` case now carries the real issuer, audience and kid, so only the pinned algorithm can reject it.
 
 ## 2026-12-27 — BUG-002 prerequisite: a trusted Origin may act with the cookie only on its own workspace address (stacked on #499; branch tw-be/pr2b-cookie-origin-own-workspace; no SQL)
 
@@ -16621,6 +16906,104 @@ no reuse detection.
   - "abuse cases: any other search_path value, form or file is refused": 11 refused items × 2 files, plus a pin with a second switch, SET/RESET, a parameter name, and the pin in the other 4 business binders and in a module file.
 
   Also `business-tables.spec.ts` (the trap validates) and `runtime-search-path.spec.ts` (a mis-set trap throws in both modes).
+
+## 2026-12-27 — Phase D-1 personal-data retention N1-N4 (RetentionPurgeFunctions1786724930000; owner H15 / H49; SQL-REVIEW §93.1-§93.3 + §102 A1/A2, Q-D3 guard; SQL deviation pending the owner: §120 / H104 A)
+- **What:** six functions and three new steps of the daily retention job. They remove other people's personal data (notifications, sessions, sign-in history) once it is older than the owner's periods:
+  - **N1/N2 `core.purge_expired_notifications`:** read notifications after 90 d, unread after 180 d, both counted from created_at. SECURITY INVOKER, owner crewflow, per organisation with the organisation bound. `push_delivery` rows go by cascade.
+  - **N3 `core.worker_cleanup_user_sessions`:** sessions that ended more than 30 d ago (revoked, idle-expired or absolutely expired) and whose refresh family is dead. SECURITY DEFINER, owner rab_secure_owner, system-wide. `login_handoff` rows go by cascade.
+  - **N4 `core.worker_cleanup_login_history`:** login history after 365 d, never while an audit-ship row is pending. Definer as above.
+  - **Counts:** three STABLE functions return candidates and total in one statement, with the same predicate as the purge. They exist for the 10 % guard.
+  - Refresh-token rows keep their existing 181-day cleanup. The outbox stays in report mode.
+- **Never:** audit_log, attendance, payroll and the other 6-year records. `DAILY_RETENTION_TARGETS` names exactly the five tables above; `NEVER_DELETE_TABLE_PATTERNS` is still checked at module load and in `daily-retention.never-delete.spec.ts`. The integration catalog check finds:
+  - each target function deletes only from its listed tables;
+  - its only other write is A2's `notification_inbox_revision` bump;
+  - the cascade closure stays inside the list.
+- **Off by default:** `NOTIFICATION_RETENTION_MODE`, `SESSION_RETENTION_MODE` and `LOGIN_HISTORY_RETENTION_MODE` all default to `off`. `report` counts only. The floors (90 / 180 / 30 / 365 d, and unread ≥ read) refuse to boot when broken. The functions refuse anything shorter with 22023, so configuration can only keep data longer. ~~None of the keys is in the compose files or `.env.example`.~~ *Superseded by the 2027-01-01 entry "H222 + D-1 switched on": the production compose files set all three modes to `purge`; the code defaults stay `off`.*
+- **Threats and controls:**
+  - *Session resurrection (§93.2, the one that can cause harm):* until USER_SESSION_ENFORCEMENT_CUTOVER, a missing `user_session` row is not a denial. Deleting a revoked or idle-expired session whose refresh family is still live would make that family usable again. Control: the purge keeps every session with a live family (`NOT EXISTS` live refresh token). The regression test proves that such a session older than 30 d is kept and is still not usable afterwards.
+  - *A definer that cannot see its probe table fails open:* the same test proves the definer sees `refresh_token`. The N4 test proves it sees `audit_ship_pending`, because a pending row keeps its login_history row.
+  - *A mass delete from a bad clock, configuration or bug:* the 10 % guard (owner Q-D3). Per organisation for notifications and per run for sessions and login history. The job counts first and refuses when candidates × 10 > total, or when the total is 0, NULL or smaller than the candidates. It never deletes more than `candidates` rows in one run, and batches are at most 1 000, 20 × capScale per scope, inside the 15-minute step budget. A refusal deletes nothing and logs only counts and the period.
+  - *The one-day override:* `RETENTION_PURGE_OVERRIDE_DATE` (valid on that UTC day only) and `RETENTION_PURGE_OVERRIDE_STEPS` (known step names only). Both are required. A malformed, partial or expired override is ignored with a warning (fail closed) and never echoes its value. It lifts only the 10 % refusal, never the floors, the mode or the per-run cap. The keys are read raw, so they can never stop the process booting.
+  - *Cross-tenant reach:* the notification purge is an invoker function under FORCE RLS. With no tenant context it returns 0 and the count returns (0, 0), both tested. Another organisation's rows are untouched (tested). The two system-wide definers read only rab_secure_owner tables, so the R4 frozen list is unchanged. PUBLIC has no EXECUTE; crewflow_app does. crewflow_app still cannot DELETE from user_session or login_history directly (42501, tested).
+  - *A stale cached inbox (A2):* every purge batch raises each affected inbox revision by exactly 1 in the same statement, so a cached list gets 200, not 304 (tested). A user or organisation delete is unaffected: there is no DELETE trigger.
+  - *Two replicas:* each step takes its own session advisory lock, and the definers also serialise each batch.
+- **check-protected-table-writes:** one approved allow-list line, `retention-purge-sql.ts` → `user_session`. It is a ci-security gate change, approved by the owner (H49 "allow-list entry yes, exact module only").
+- **SQL deviation pending the owner (H104 A):** the approved N3 text spells `pg_catalog.least(...)` 4 times. That function does not exist: PL/pgSQL creates the function and then fails every call with 42883 (proved on PG 16/17/18). This PR uses the `LEAST(...)` keyword with identical semantics. ~~It stays a draft until the owner answers.~~ *Superseded: the owner approved the deviation (SQL-REVIEW §120 A / H104 A), see also the 2027-01-01 entry.*
+- **Residual:** the count functions scan whole tables once a day, which is small today. Unread notifications between 90 and 180 d are rescanned on each batch, which is bounded. A3 (keep sessions named by an attendance device key) was not taken: the owner answered Q-D2 "no", and offline clock-in is off.
+- **Tests:**
+  - `retention-purge-functions.integration.spec.ts` covers the catalog and body pins, floors and bounds, dry runs, N1/N2 including the cascade, pointer, revision and 304→200, the N3 resurrection regression including the handoff cascade, N4 including the pending ship row and lockout, abuse 42501, and the migration down/up. It runs on PG 16/17/18 in CI.
+  - `personal-data-retention.job.spec.ts` covers the guard table, the per-run cap, batch and budget caps, report and off modes, override parsing, isolation and log lines.
+  - `env.validation.personal-data-retention.spec.ts` covers the env settings.
+  - The never-delete, daily-retention unit and daily-retention integration specs are extended.
+  - The posture goldens are updated.
+- **R-10 (SQL-REVIEW-DB-PRS §147, owner H162 2026-12-28; the BUG-046 pattern).** Finding: the N1/N2, N3 and N4 DELETEs were
+  `WHERE id IN (SELECT ... LIMIT p_batch FOR UPDATE SKIP LOCKED)`. Under a nested-loop semi join the LIMIT subquery is rescanned
+  per outer row, LockRows skips the rows the same command already deleted, and the LIMIT refills, so one call could delete
+  the whole eligible backlog instead of p_batch (actor: the daily retention job → consequence: the per-call and per-run caps
+  do not hold). Fix: §147's text exactly: each DELETE takes its ids from `WITH batch AS MATERIALIZED (... LIMIT p_batch FOR
+  UPDATE SKIP LOCKED)`, `USING batch`. A CTE Scan rescan re-reads the stored result, so a call deletes at most p_batch under
+  any plan. Eligibility predicates, grants, owners and definers are unchanged; only the three body hashes in the PG16 / 17 /
+  18 goldens change. Test: `retention-purge-functions.integration.spec.ts` "R-10 (§147)": per function, as configured and
+  with the BUG-046 plan forced (test-only, rolled back: planner switches off, an index on the ORDER BY key, a pg_temp copy of
+  the previous body that must delete more than p_batch in one call), every call returns min(p_batch, left) and the survivors stay.
+
+## 2026-12-28 — R-8: a secure-owner statement guard refuses the runtime login's UPDATE / DELETE / TRUNCATE on core.login_history and DELETE / TRUNCATE on core.user_session (SecureTableRuntimeWriteGuard1786724940000; SQL-REVIEW-DB-PRS §137, approved by the owner 2026-12-28 09:00 (H141); branch fix/r8-secure-table-write-guard)
+
+- **Finding (Medium, a single-layer control).** The one runtime login `crewflow_owner` is a member of `rab_secure_owner`,
+  the owner of both tables, WITH INHERIT TRUE (owner-login bootstrap). BUG-043 (#588) removed the schema roles' grants
+  but cannot touch inherited ownership. So on `core.login_history` and `core.user_session` only FORCE RLS and the
+  owner-only policy stopped its direct UPDATE / DELETE, and the result was "0 rows", not a refusal. Actor → action →
+  consequence: any runtime code path (API, Worker, CLI) running a mistaken or injected statement → UPDATE / DELETE /
+  TRUNCATE of failed-login evidence or live sessions. For UPDATE / DELETE that meant 0 rows today, and one later policy
+  change would have let it erase the lockout count's evidence or every session row. TRUNCATE is not subject to RLS:
+  before R-8 one TRUNCATE by the runtime login would empty either table (`TRUNCATE core.user_session CASCADE`, since
+  core.login_handoff references it, also empties login_handoff; the TRUNCATE privilege is inherited from the owner, and
+  no revoke or trigger stood in the way). RLS was the only layer for UPDATE / DELETE and there was no layer for
+  TRUNCATE: `retention-purge-functions.integration.spec.ts:356` was red.
+- **Fix (§137 byte for byte).** `core.secure_table_runtime_write_guard()`: plpgsql, SECURITY INVOKER, search_path pinned,
+  owned by `rab_secure_owner`, no PUBLIC EXECUTE. Two statement-level BEFORE triggers use it:
+  - `core.login_history`: UPDATE, DELETE, TRUNCATE;
+  - `core.user_session`: DELETE, TRUNCATE.
+
+  It raises 42501 unless `current_user` is `rab_secure_owner` or a superuser. The statement-level trigger fires whatever
+  the row count, so the 0-rows case is now a refusal. The trigger function names no crewflow-owned table (R4 rule).
+- **Still allowed, and why.**
+  - The sign-in INSERT into both tables, and the user_session UPDATE paths (revoke, last-seen, idle expiry,
+    security_version), which stay under `user_session_mutation_guard` and MFA-SESS-1.
+  - The N3 / N4 retention definers (owned by rab_secure_owner, so current_user = rab_secure_owner inside them).
+  - The user / organisation delete cascades: PostgreSQL runs referential actions as the referencing table's owner
+    (rab_secure_owner).
+  - Superusers: disposable-cluster fixtures and restores, exactly as PAY-1b's guard allows them; a superuser bypasses
+    privileges anyway.
+
+  `crewflow` is NOT exempted (unlike PAY-1b): after #588 it holds no UPDATE / DELETE here.
+- **Not in scope (stated so it is not over-read).** A user_session UPDATE column allow-list (the PAY-1 row-level pattern)
+  is not proposed. It is more SQL on the hot last-seen path, and `user_session_mutation_guard` already enforces the
+  session invariants. It can be its own item after 2 January.
+- **Bounded.** It protects every normal code path and any single mistaken or injected statement. A session that can
+  run arbitrary SQL as crewflow_owner can still `SET ROLE rab_secure_owner`, or disable, drop or replace the guard
+  through inherited ownership (G-02 / BC-01, owner-accepted; the same residual as the PAY-1b and MFA-SESS-1 guards). A
+  persisted disable or drop changes the posture fingerprints (`enabled=O`, the def / body hashes) and fails the drift
+  checks; a disable inside one transaction does not show there. A refused TRUNCATE still takes ACCESS EXCLUSIVE on the
+  table for the moment before the error (PostgreSQL locks before BEFORE TRUNCATE triggers fire), so sign-ins and session
+  lookups queue briefly; only code that already runs a TRUNCATE can cause that.
+- **Five layers.** It adds a database-layer refusal below RLS for these two tables. Guard → service → org-scope → RLS are
+  unchanged.
+- **Tests:** `secure-table-runtime-write-guard.integration.spec.ts` runs as the runtime login, connected as itself. It
+  covers:
+  - the five refused statements (user_session's TRUNCATE with CASCADE: without it the FK check stops it first, 0A000):
+    42501 with the guard's message, with and without a tenant context, and a DELETE aimed
+    at a real row touching nothing;
+  - what still works: the sign-in INSERTs, last-seen and revoke UPDATEs, the unchanged MFA-SESS-1 refusal, and the N3 / N4
+    definers deleting (rolled back);
+  - a user delete by the runtime login cascading (sessions removed, login_history.user_id NULL);
+  - §137's post-condition, the deployed body md5 equal to the module text, and the post-condition refusing drift;
+  - the migration round-trip (down, up, up twice refuses).
+
+  `retention-purge-functions.integration.spec.ts:356` turns green unchanged. The semantic goldens (PG16 / 17 / 18) and
+  `security-posture.golden.txt` gain the function, the two triggers, and the EXECUTE / owner lines.
+- **Status.** Approved by the owner 2026-12-28 09:00 (H141), after the separate security review (PASS-WITH-LOWS). It merges only when the
+  required ci-server gate is green on its head, with the R-8 behaviour specs among the passing files.
 
 ## 2026-12-27 — Phase B M3: a Venue Manager's default lists are 90 days back plus all future work (owner H40 A, SQL-REVIEW-DB-PRS.md §98 A exactly as written; branch mb/m3-vm-90-day-window; runtime predicate only, no DDL)
 
@@ -17196,6 +17579,82 @@ entry above.
     - integration: the refusal under the switch with the code not spent, the switch-on race on a real row lock, sign
       out everywhere (the calling token, a web cookie session and a mobile refresh token all 401), issuer step-up on both routes, admin → admin end to end, soft delete removing all codes.
 
+## 2026-12-28 — iPhone app polls honour a 503's Retry-After as a floor under the backoff (B1, Phase B; parity with #576; owner H164 yes; owner 1 Jan 2027 16:00: fourth of the four venue-rush PRs)
+
+- **Surface:** `packages/rab-iphone/Crewflow/Core/Networking/APIError.swift` (`.server(status:retryAfterSeconds:)`, the
+  new field defaulting to nil; `APIError.from` fills it for a 503 only, through `RetryAfter.unavailableSeconds`),
+  `Core/Networking/APIClient.swift` (`retriesOnce(after:)`, G1) and `Core/Polling/PollScheduler.swift`
+  (`PollFailure.unavailableFloor`, `unavailableFloor`, `nextDelay`; `serverWaitEnds`, `deferForServerWait`, G2). No
+  server, limit, timeout or session change.
+- **Rule (the same as the staff app's #576):** a poll that fails with 503 and a readable `Retry-After` is still an
+  ordinary failure (same backoff, same failure count), but the next run is never earlier than the server's value;
+  above the backoff it is jittered only later (as a 429's wait). The backoff is unchanged: doubling factors 2/4/8/16 ×
+  the poll interval (30 s → 60/120/240/300 s), ±20 % jitter, cap 5 min, Retry-After floor. Any other status, or a 503
+  without a readable header, keeps the current backoff exactly (outside a running wait, see Opt-2). The 429 timer is
+  never earlier than before and stays within the same upper bound (R to 1.2 R); drawing random twice (the backoff and
+  the rest of the wait, `schedule`) can make it slightly later on average, and can raise a 503 whose floor sits just
+  under the backoff a little (e.g. 60 s to about 64 s). A 503 still never signs
+  anyone out (`endsSession` false; a 503 refresh keeps the tokens).
+- **Renewal path (the #576 P1-C question):** a 503 on `/auth/refresh` is mapped by the same `APIError.from`, and
+  `SessionGate.refresh` passes the error through unchanged, so a poll whose request needed a refresh gets the same
+  floor (`testRefresh503WithRetryAfterKeepsTheSession`). The realtime refresh-ahead makes one attempt per half token
+  lifetime and never loops; the stream's own reconnect already honours a 503 `Retry-After`. No change needed there.
+- **G1, no automatic re-send inside the wait (the gap web #597 found):** `APIClient.send` re-sends a repeat-safe call
+  (every GET, every `.backgroundPoll`) once, 0.5 s after a transient failure, and a 503 is transient. A 503 carrying a
+  readable `Retry-After` is now never re-sent there: the failure goes straight to the poll's floor. Offline, timeout,
+  408, 502, 504 and a 503 without the header keep the single retry exactly as before.
+- **G2, no visible / resume run inside the wait:** becoming visible (`setVisible(true)`) or returning to the foreground
+  (`setForeground(true)` with `refreshOnResume`) used to run at once, ignoring both a 429's and a 503's wait (review
+  I-2, pre-existing for 429). While the server's wait is still running (`serverWaitEnds`, a monotonic clock that can
+  only over-count), the scheduler now re-arms its timer for what is left of it instead of running; once it has passed,
+  it runs at once as before. The re-armed run gets up to +20 % of the wait's length as jitter, only ever later, so
+  phones do not all return the moment the window ends (Opt-1). A failure inside a running wait never shortens it: one
+  without a wait (e.g. a pull-to-refresh that gets a 500) or with a shorter one keeps the running wait, and the
+  timer does not fire before it ends either (Opt-2). Pull-to-refresh (`refreshNow`) itself is unchanged: it is the
+  person's explicit action.
+- **Known limit, G2 does not cover the screens' own resume refreshes:** all four app schedulers are built with
+  `refreshOnResume: false` (`StaffClockScreen` `teamPoll`, `StaffRootView` `reconcilePoll`, `VMSentShiftsScreen` `poll`,
+  `VMTeamsView` `poll`), so on a real background return (`ResumeGate`) their owners refresh by other means
+  (`StaffStore.refreshOnResume`, `StaffClockScreen`'s resume refresh, `VMTeamsView.load`,
+  `VenueManagerStore.refreshOnResume`) and those calls do not consult the scheduler's wait. G2 reaches them only
+  through `setVisible`, which `StaffClockScreen`, `VMSentShiftsScreen` and `VMTeamsView` call; for `StaffRootView`'s
+  `reconcilePoll` only the timer rules (the floor and Opt-2) apply. A resume refresh still happens at most once per real return to
+  the app.
+- **Known limit, G3 (not in this PR; owner question, it touches attendance sync timing):** `OfflineSyncEngine`
+  (`Features/Staff/OfflineSync/OfflineSyncEngine.swift`, the `default:` branch after a failed batch) treats a 503 as an
+  ordinary failure, so it backs off 1/2/4/8… s and ignores a 503's `Retry-After`; a 429's is honoured (capped at
+  900 s). Punches are never changed or lost by this, only re-sent sooner than the server asked.
+- **The header is untrusted input:** 0, negative or a past date → 1 s; unreadable (`soon`, `1.5`, `5s`, `1e3`, a
+  number too big for `Int`, a malformed date, empty) → ignored; capped at the scheduler's existing `maxBackoff` (5 min;
+  the wait is then at most 5 min plus up to 20 % jitter).
+- **Actor → action → consequence considered:** *`Retry-After: 999999999` or a date days ahead on a 503* → at most
+  5 min plus up to 20 % jitter, then a poll; *a short value* → the ordinary backoff (never faster polling); *garbage*
+  → ignored.
+- **Reference check (owner 1 Jan 16:00: Element/Matrix; behaviour only, no code copied):** the Matrix Client-Server
+  spec (v1.10+) deprecates the body's `retry_after_ms` in favour of the `Retry-After` header. matrix-ios-sdk
+  (`MatrixSDK/Utils/MXHTTPClient.m`) waits exactly the server's `retry_after_ms` on `M_LIMIT_EXCEEDED`, but rejects
+  values of 20 s or more and never reads the header or a date; its no-response retries back off about 2/4/8 s plus
+  jitter. matrix-rust-sdk, used by Element X iOS (`crates/matrix-sdk/src/http_client/native.rs`,
+  `crates/matrix-sdk/src/error.rs`), treats 429 and 503 (among others) as transient, uses the server's wait in place
+  of its backoff (500 ms to 60 s, no jitter), falls back to the backoff for a missing or past value, and sets no cap.
+  Crewflow keeps the stricter combination: the server's value is a floor (never sooner, unlike matrix-rust-sdk), both
+  header forms are read, garbage is ignored, and the value is capped at the existing 5 minutes so a bad header cannot
+  park polling.
+- **Tests (NOT run locally: no macOS here; ci-iphone is the test):**
+  `NetworkingTests.testA503CarriesItsRetryAfterAndNothingElseDoes` (5 → 5; −3/0/past → 1; nil/empty/`soon`/`1.5` → none;
+  HTTP date → 90; 500/502 → none; still transient, never a sign-out, generic message; 429 unchanged),
+  `testA503RetryAfterEdgeCases` (whitespace trimmed; overflow, malformed date, `-`, `5s`, `1e3` → none; a date 2 days
+  ahead carried), `testRefresh503WithRetryAfterKeepsTheSession` and `testA503WithRetryAfterIsNeverReSentAutomatically`
+  (G1: sent once for `.backgroundPoll` and a plain GET; a header-less 503 and a 502 with the header still sent twice);
+  16 `PollSchedulerTests` cases (90 s honoured then
+  cleared by success; jitter only later; 5 s never speeds polling; the jittered backoff never lands under 55 s; 3 days
+  capped at 300 s; no header and a 500 keep the backoff; a later failure drops the old wait and a 429 uses its own; an
+  HTTP date honoured and capped; a short header keeps the 60/120/240/300/300 steps; at the ceiling the jitter never
+  lands under the capped wait; G2: becoming visible inside a 429 wait and resuming inside a 503 wait re-arm for the
+  rest instead of running; once the wait has passed both run at once; pull-to-refresh is not held back; Opt-1: the
+  re-arm is never under the time left and at most +20 % of the wait later; Opt-2: a 500 and a shorter 503 inside a
+  429 wait keep it, for the timer and for a visible run).
+
 ## 2026-12-26 — BUG-023: the owner login could TRUNCATE 29 core tables, and a DELETE on report_export "succeeded" on 0 rows (DB defence in depth; branch fix/bug023-parity-truncate; SQL-REVIEW §106 Parts A + B + C, owner answer A6 / H60)
 
 - **Surface:** one new core migration, `GrantParityTruncateAndStatementDelete1786724420000`, whose SQL is built in `core/grant-parity-truncate-sql.ts`. No application code, route, grant, RLS policy or function changes. Every new trigger calls the existing, unchanged `core.owner_login_grant_parity_guard()`.
@@ -17345,6 +17804,77 @@ is unchanged; an organisation holding a reserved slug re-saves it (200), cannot 
 move to a free one. Unit `organisation-onboarding-slug.spec.ts`: exactly 50 queries then the 409; the 50th candidate;
 the `org-` prefix (including the bare stems `API`/`WWW`/`Crewflow` on the first query); the exact-label `-2`; the
 `organisation` fallback.
+
+## 2026-12-28 — Q4: the staff clock-in holds the shift row FOR KEY SHARE; shift cancel takes it FOR UPDATE before its claim (SQL-REVIEW §138, owner H154; branch feat/q4-clockin-key-share; no migration)
+
+- **Why:** when a roster clocks in at shift start, every clock-in queued on the shift row's FOR UPDATE. B3's single-shift test (#590) measured p95 7.8 s for 200 staff on one shift, against 4.0 s spread over 100 shifts, with 8 `tuple` lock waiters for the whole burst. The owner's Q4 rule: if it shows queuing, do the FOR KEY SHARE change.
+- **What changes (two statements, exactly as §138):**
+  - `AttendanceService.clockIn`: the shift row lock is `SELECT 1 FROM <shift> WHERE id = $1 FOR KEY SHARE` (`keyShareShiftRow`). It was the TypeORM `pessimistic_write` (FOR UPDATE).
+  - `SchedulingService.cancel`: the existing `lockShiftRow` text (`SELECT status FROM <shift> WHERE id = $1 AND organisation_id = $2 FOR UPDATE`) runs after the ownership check and before the claim. The claim uses the status read under that lock. The claim's own text is unchanged.
+- **Asset:** attendance (paid hours) on a cancelled, completed or re-QR'd shift; the shift state machine.
+- **Threat: a clock-in interleaving with a shift change it must see.** FOR KEY SHARE conflicts only with FOR UPDATE, and with an UPDATE that changes a key column (`id`, `(id, workspace_id)`), which no writer does. So any writer that only runs a plain UPDATE would no longer wait for an in-flight clock-in. Shift cancel was exactly that: a plain read, then a non-key compare-and-set. On a running shift, a clock-in could have committed an attendance after the cancel had committed, on a shift it never saw cancelled. Today's FOR UPDATE prevents that. **Control:** cancel now takes the row FOR UPDATE first. Every other writer a clock-in must not interleave with already did: completion (`completeShiftIfSettled`), QR rotation, offer send/confirm/headcount/booking cancel, and the report seat actions. The source pins in `clock-in-shift-lock.spec.ts` keep them that way. The draft-only writers (publish, draft edit, archive, restore) are excluded on purpose, because a draft has no confirmed seat.
+- **Why not FOR SHARE:** first-wave clock-ins would deadlock. Each would hold SHARE, and each then flips the shift to `in_progress` with a non-key UPDATE, which conflicts with the other's SHARE (40P01).
+- **Unchanged:**
+  - The seat stays FOR UPDATE.
+  - The unique keys still stop a double clock-in.
+  - The manager clock-in and record-attendance paths keep FOR UPDATE (stricter).
+  - The parent-first lock order (shift, then seat) is unchanged, so no new deadlock cycle is introduced.
+  - RLS: a row lock checks the UPDATE policy's USING, the same as FOR UPDATE. Outside the tenant it locks 0 rows, and the clock-in still answers 404.
+  - `organisationId` comes from the session only; 404-not-403 holds; no migration, grant or policy change; worked minutes (`@rab/shared` duration.ts) are untouched; A1–A12 are untouched.
+- **Residual (the writer waits for a gap in the rush; corrected 2026-12-29 after the H154 review, M-2):**
+  - **Later clock-ins do NOT queue behind a waiting writer.** A FOR UPDATE writer that arrives mid-burst (a cancel, a QR rotation, or a completion from a clock-out) waits for the clock-ins in flight. While it waits, every new clock-in's FOR KEY SHARE is still granted at once: PostgreSQL grants a non-conflicting row lock without sleeping, so the new clock-in passes the waiting writer. Test 2a shows exactly this. So the cancel or rotation waits until there is a gap in the rush, with no clock-in in flight. It does not wait for one clock-in transaction.
+  - **Every clock-in admitted meanwhile is recorded before the cancel.** It commits first and is a valid attendance on a shift that is cancelled a moment later. `cancelled_at = now()` is the cancel transaction's start time, from before its lock wait, so `clock_in_at > cancelled_at` is possible. It was already possible by milliseconds under the old FOR UPDATE queue; the window is now as long as the rush. No clock-in commits after the cancel: the owner's points 2 and 3 hold. Test 2a asserts that the clock-ins admitted during the wait have `clockInAt` later than `cancelledAt`. Test 2d asserts the invariant that does hold: every recorded `clock_in_at` is earlier than the moment the cancel answered.
+  - **A rush with no gap for 30 s: 409 SHIFT_BUSY (option A0, owner 2026-12-29 13:30).**
+    - What happens: the runtime `statement_timeout` (30 s, `PG_RUNTIME_STATEMENT_TIMEOUT_MS`) cancels the waiting lock statement with 57014. node-postgres's client `query_timeout` has the same 30 s default and can fire a moment earlier with "Query read timeout" and no SQLSTATE.
+    - The answer: `lockOrShiftBusy` (scheduling/utils/shift-busy.ts) turns either error, raised only by the cancel's `lockShiftRow` or the rotation's lock statement, into 409 `SHIFT_BUSY` with the text "Staff are clocking in on this shift right now. Try again in a few seconds." It is no longer a 500.
+    - Nothing is written: the transaction rolls back. The manager retries after the rush.
+    - Every other error is rethrown unchanged. This includes a deadlock, which stays a 500 and is never disguised as busy.
+    - There is no SQL change.
+    - Real bursts last seconds: 200 staff on one shift finished in 5.5 s in the #590 run.
+  - **The same applies to a QR rotation (review L-1).** The old QR keeps working until the rotation gets its gap. A clock-out that completes the shift also waits in `completeShiftIfSettled`, holding its own seat and attendance rows.
+  - **B1, the shift gate (SQL-REVIEW §157, approved as §159 by the owner 2026-12-29 15:15 with one change: the clock-in gate also checks `organisation_id = $2`; branch feat/q4-b1-shift-gate, stacked on this one, needs its own review):**
+    - The two statements:
+      - every clock-in takes `SELECT pg_advisory_xact_lock_shared(hashtextextended('shift-gate:' || id::text, 0)) FROM <shift> WHERE id = $1 AND organisation_id = $2` (`$2` from the verified session, never the client): the staff clock-in before its FOR KEY SHARE, and the clock-in on behalf and record attendance before their report lock and shift FOR UPDATE;
+      - the cancel and the QR rotation take `SELECT pg_advisory_xact_lock(hashtextextended('shift-gate:' || id::text, 0)) FROM <shift> WHERE id = $1 AND organisation_id = $2` before their FOR UPDATE.
+    - Why it works: PostgreSQL queues a new advisory request behind a waiting conflicting one, which a row lock does not do.
+    - So once a cancel or rotation has requested the gate:
+      - it waits only for the clock-ins already in flight;
+      - every clock-in that starts after it waits, then reads `cancelled` (409) or the new `qr_version` (the old QR is `revoked`);
+      - nobody clocks in after a cancel was requested, and the old QR stops working when a rotation is requested.
+    - Normal clock-ins take the gate shared and still do not queue.
+    - Lock order is gate → shift row → seat. The gate never comes after the row lock, because the reverse order would deadlock.
+    - Tenancy: the gate function runs only for a row the caller's RLS shows in the caller's own organisation, so a foreign shift id takes no gate; the staff clock-in, the clock-in on behalf and record attendance all still answer 404 (tested while that gate is held exclusive).
+    - The manager paths take the gate after their permission check but before their shift read and visibility check (`canReadShift`), so record attendance's cancelled check reads the status after a waiting cancel. A manager of the same workspace who may not see that shift can therefore hold the shared gate for the few milliseconds before the 404. That delays a cancel by at most that long and reveals nothing: the answer is the same 404, and no row is read or written.
+    - The gate statement of the cancel and the rotation also runs through `lockOrShiftBusy`.
+    - **Residual closed (owner 2026-12-29 15:15, "managers included"):** `clockInOnBehalf` and `recordAttendance` take the same shared gate first, so no clock-in of any kind (staff, on behalf, recorded) is admitted once a cancel has requested the gate. Lock order on both: gate → report lock (`finalise:<shift>` advisory) → shift FOR UPDATE → seat; the cancel never takes the report lock, so no cycle. `clockOutOnBehalf` creates no clock-in and takes no gate.
+  - **Owner decision (H172, 2026-12-29 13:30):**
+    - take A0 now;
+    - B1, the advisory shift gate in SQL-REVIEW §157, follows on its own branch after review, before 2 January, so that nobody can clock in after a cancel;
+    - the options are in C:/rab-ai-wt/plan-docs/h154-cancel-options.md.
+- **Tests:**
+  - `clock-in-shift-lock.spec.ts`: both statement texts, byte for byte; clockIn takes FOR KEY SHARE before the seat's FOR UPDATE and no shift FOR UPDATE; the manager paths stay FOR UPDATE; cancel locks after the ownership check and before the claim, with the claim text unchanged; every other non-draft shift writer locks first.
+  - `attendance-abuse-cases.integration.spec.ts` "Q4 shift-row lock", on real PostgreSQL with a second connection holding the other side's lock:
+    - a clock-in does not wait for another in-flight clock-in;
+    - two first clock-ins at once both succeed, with no deadlock;
+    - a cancel waits for an in-flight clock-in;
+    - a clock-in waits for an in-flight cancel, then gets 409 with no attendance;
+    - completion's lock waits for an in-flight clock-in;
+    - owner H154 roster proofs, with 12 staff on one shift:
+      - 1: every clock-in finishes while another clock-in holds the row;
+      - 2a: a cancel waits, clock-ins admitted during its wait succeed (recorded before it), later ones get 409;
+      - 2b: an in-flight cancel makes every clock-in a clean 409;
+      - 2c: an unscripted rush with a cancel, before and after the first clock-in;
+      - 2d: randomised rounds, where every recorded `clock_in_at` is earlier than the cancel's answer;
+      - 3: nobody clocks in after the cancel;
+      - 4: two clock-ins per member at once, exactly one each, no deadlock;
+    - a clock-in into a shift that has just completed gets 409;
+    - a QR rotation waits for an in-flight clock-in: a clock-in admitted during the wait still uses the old QR, and after the rotation commits the old QR is refused (`revoked`) and the new one accepted.
+    - B1: tests 2a and 6 are rewritten for the gate (an in-flight clock-in holds the gate and its FOR KEY SHARE; clock-ins started after the cancel or rotation was requested wait, then get 409 or `revoked`); a foreign shift id takes no gate; randomised rounds check that every clock-in started after the cancel requested the gate is refused. Residual tests: a clock-in on behalf and a recorded attendance started after the cancel wait behind it, then get 409 (`SHIFT_NOT_OPEN`, "This shift was cancelled…") with nothing written; another organisation's manager gets 404 at once on both paths while the gate is held exclusive; randomised mixed rounds (staff clock-ins, one on behalf, one recorded, a cancel) show no 5xx (no deadlock), at most one attendance per seat, and nothing admitted after the cancel requested the gate. ci-twenty-tests expects 21.
+    - B1 load (the #590 single-shift harness, ci-perf-smoke run 52560533105 on this head): 50 staff on one shift p95 1023 ms, 200 staff on one shift p95 3440 ms, 200 over 100 shifts (control) p95 3907 ms; every clock-in 201, attendance rows as expected, and no advisory (gate) waits in the lock samples (row waits only, peak 8). Single-shift/control p95 0.88 (0.84 before the §159 change, 0.89 with §138 alone, 1.95 before §138).
+    - A0: a cancel, and separately a QR rotation, that waits out the statement timeout behind a held clock-in gets 409 `SHIFT_BUSY`. The shift and its `qr_version` are unchanged, and a retry after the gap succeeds. Unit: `shift-busy.spec.ts` covers 57014 and the client timeout, raw and wrapped by TypeORM, and checks that every other error (40P01, 55P03, 23505, 40001, 08006) is rethrown unchanged. A source pin checks that the cancel and rotation locks run through `lockOrShiftBusy`.
+  - ci-twenty-tests runs the "Q4 shift-row lock" describe on PostgreSQL 16, 17 and 18.
+  - Unchanged and still required: the existing double clock-in, simultaneous clock-in, cancelled-shift and QR-rotation tests in the same file.
+  - The queuing numbers for the owner come from B3's #590 harness, re-run on this branch at 50 and 200 staff on one shift. Runs 52263221839 (before) and 52263225621 (after) measured lock waiter-seconds at 200 on one shift falling from 61.3 to 1.3, and the single-shift / control p95 ratio falling from 1.95 to 0.89.
 
 ## 2026-12-27 — First sign-up becomes the platform admin: the public first-run route (owner decisions H66/H90 (a); SQL TW-11 approved as SQL-REVIEW-DB-PRS.md §117; branch tw-be/pr5-first-run-admin; ADMIN-SIGNIN-LIKE-TWENTY Row 1, PR 5)
 
@@ -19620,3 +20150,561 @@ runbooks, so nothing tells an operator to set a value that does nothing.
   `staging/verify-image-compose.test.cjs` 184/185 locally (the one failure, "R1: /dev (other than the /dev/null
   default) is refused", also fails on PR 7's head locally and is unrelated to these files).
 
+
+## 2026-12-27 — BUG-043: the schema roles lose the unused UPDATE / DELETE on core.login_history (LoginHistoryRevokeUnusedWrites1786724880000; owner H136, SQL-REVIEW-DB-PRS §134 exactly; branch fix/bug-043-login-history-revoke)
+
+- **Finding (Low, defence in depth).** `crewflow` held table-level DELETE / INSERT / SELECT / UPDATE on `core.login_history`
+  (1786682000000:238, copied 1:1 from the rab_app-era ACL), and 1786687000000's copy loop gave all four to `crewflow_app`.
+  No code path updates or deletes login history: every runtime write is an INSERT (auth.service.ts, oauth-sign-in-flow
+  .service.ts), and the only DELETE is the N4 retention definer, which runs as `rab_secure_owner`. Only RLS stopped those
+  two privileges, because the table has no UPDATE / DELETE policy for these roles. Actor → action → consequence: any code path
+  running as `crewflow_worker` (the Worker's login, a member of crewflow_app WITH INHERIT TRUE) or as the schema roles →
+  UPDATE / DELETE of failed-login evidence → today 0 rows, but a single later policy change (an `ALL` or `DELETE` policy)
+  would have let it erase brute-force evidence and the lockout count.
+- **Fix.** As `rab_secure_owner`: `REVOKE UPDATE, DELETE ON core.login_history FROM crewflow_app` and `… FROM crewflow`.
+  A post-condition reads the table's ACL with `aclexplode`, so a silent no-op REVOKE or a role membership cannot hide a
+  remaining grant. Both roles must end with exactly {INSERT, SELECT}, and crewflow_app must have no DELETE / UPDATE. down()
+  is a no-op, because re-granting would restore the defect. No RLS, FORCE or policy change. Nothing is granted to PUBLIC, and
+  no data is touched.
+- **What this does NOT fix (stated so it is not over-read).** The owner login `crewflow_owner` is a member of
+  `rab_secure_owner`, the table's owner, WITH INHERIT TRUE (owner-login bootstrap), so it keeps the owner's privileges.
+  Its UPDATE / DELETE still meet only FORCE RLS and the owner-only policy: 0 rows, not a 42501. The same holds on
+  `core.user_session`. Neither secure table has a per-statement guard like the PAY-1b grant-parity guards on the
+  crewflow-owned tables. So #555's assertion (retention-purge-functions spec :356, a direct DELETE by the runtime login
+  must raise 42501) stays red after this PR. Refusing the owner login per statement is a separate, owner-pending SQL item
+  (plan-docs/retention-SQL-DRAFT.md R-8).
+- **Five layers.** It removes a grant-layer privilege that no layer above uses. The guard → service → org-scope → RLS
+  layers are unchanged.
+- **Tests:** `login-history-revoke-unused-writes.integration.spec.ts` covers:
+  - the ACL catalogue (both roles hold exactly {INSERT, SELECT});
+  - the post-condition's refusal of drift (not vacuous);
+  - crewflow_worker's effective privileges (no UPDATE / DELETE);
+  - the abuse case: crewflow_app's UPDATE and DELETE get 42501 with and without a tenant context;
+  - the still-working sign-in INSERT.
+  The migration chain on PostgreSQL 16 / 17 / 18 runs in ci-migration-security (fresh, lifecycle, transition), with the
+  post-condition inside it.
+
+## 2026-12-27 — BUG-011: an AI turn's token refund goes to the UTC day its reservation was taken on (owner H39 D: D1 (a) the column, D2 no extra CHECK, no backfill, D3 follow-up; P3; branch fix/bug-011-h39; core migration AiMessageBudgetDay1786724840000; SQL as SQL-REVIEW §97 D, PENDING the separate security review)
+
+### Before
+A turn reserved tokens on the Node-computed day `utcDay()` before its database transaction, and every later refund or
+reconciliation worked the day out again from the row's `created_at` (or, in finalise with the row gone and nothing known,
+from "now"). Around 00:00 UTC, or whenever the two days differ, the refund went to the wrong Redis budget key: dropped by
+`AI_BUDGET_ADJUST_SCRIPT` on a missing key (the organisation's day stays charged for tokens it never used) or lowering
+the next day's use (the organisation gets more than its daily budget). Token budget only: no money, payroll, attendance or
+tenant-isolation effect.
+
+### Actor → action → consequence closed
+A member of an AI-enabled organisation → submits a question just before UTC midnight that is cancelled, deleted, deferred
+past the wait cap, swept as stale, fails to defer, or completes after midnight → the reservation is now given back to, or
+reconciled on, exactly the day it was taken on; no other day's counter moves.
+
+### Mechanism
+- New migration, no existing one edited: `ALTER TABLE core.ai_message ADD COLUMN IF NOT EXISTS budget_day date` (nullable,
+  no default, catalogue-only, `lock_timeout` 10 s) and its §97 comment. No GRANT (the table-level INSERT covers it), no
+  policy, RLS, FORCE, trigger or posture-golden change; no CHECK (D2); no backfill (D4).
+- Written once by the two queued-turn INSERTs (`ai-conversation.service.ts` submit, `ai-continuation.service.ts`) with the
+  same day string passed to `reserveBudget`. Never updated: crewflow_app has no UPDATE on the column (its column-list
+  grant does not include it) and the owner-login grant-parity UPDATE guard's allow-list does not gain it (42501).
+- Every refund path reads `to_char(COALESCE(budget_day, (created_at AT TIME ZONE 'UTC')::date), 'YYYY-MM-DD')`: conversation
+  delete, cancel queued, cancel successor, wait cap, stale-queued sweep, defer failure, finalise (row present, or the day
+  the Worker holds when the row is gone). A row from before BUG-011 (NULL) keeps exactly today's behaviour.
+- Finalise with the row gone and no known day now adjusts nothing instead of guessing "now" (fail closed: the budget key
+  expires with its day).
+- `usageDate`, `recordTurn` and the cost ledger stay on `created_at` (D3, follow-up).
+
+### Residual risks (flagged, not decided here)
+- **R1 (D3):** daily usage rows and the cost ledger can still land on the created_at day, one day off from the token
+  reservation around midnight. Follow-up per the owner.
+- **R2:** a Worker-held finalise with no known day (row deleted and the Worker restarted) leaves the reservation on its
+  day's key until that key expires; at most one turn's reservation, never another organisation's.
+
+### Tests
+`ai-message-budget-day.integration.spec.ts`: the column's type, nullability, no default and comment; crewflow_app can
+read and insert it but not update it, RLS and FORCE on; the runtime login in its own tenant context gets 42501 updating it
+and the day is unchanged; the runtime login with no tenant context reads zero rows; the migration SQL is §97 D and
+up()/down() are idempotent (rolled back); a new turn stores the day passed to `reserveBudget`; with `budget_day` and the
+reservation moved to another day, each refund path (delete, cancel queued, NULL day from before BUG-011, cancel successor,
+wait cap, defer failure, stale sweep, completed run) adjusts only that day and the original day's counter is unchanged;
+finalise of a gone row uses the held day, and with nothing known adjusts nothing; another organisation's cancel is 404
+and moves nothing. `ai-turn-queue.integration.spec.ts`: the midnight test now asserts the refund goes to `budget_day`
+and the previous day's counter stays 0. `ai-approvals-wiring.integration.spec.ts`: a continuation stores the day its
+reservation was taken on.
+## 2026-12-27 — BUG-002: the workspace hand-over is a silent token swap, like Twenty (owner L2, L5, L9)
+- **Surface:** `packages/rab-front/src/features/auth/LoginHandoffLanding.tsx` (no "Continue as" screen; one silent
+  exchange; a persistent "Signed in as <address>" notice after it; on failure a toast and the sign-in page);
+  `packages/rab-server/src/engine/core-modules/auth/login-handoff/` (the pre-auth `POST /auth/login-handoff/peek` route
+  and `LoginHandoffService.peek` are removed; `create` is unchanged; `exchange` additionally refuses (uniform 401,
+  nothing issued) when the browser presents a live session of a different user on that host, and then ends every
+  session the browser presented there and clears the auth cookies, H142 (b2), owner 2026-12-31 04:45 UTC, replacing (b)
+  of 2026-12-28 09:00 UTC, which kept the presented session).
+- **Threat and accepted risk:** see LD-3 (rewritten as an accepted risk, owner L5; the §5.8 SECURITY TRADE-OFF block there was accepted by the owner, H122, 2026-12-27 22:40 UTC). H142 (b2) closes the same-organisation swap while the victim is signed in, and a planted session of another user no longer survives a refused hand-over; its own SECURITY TRADE-OFF (forced logout of that host by a member of the same workspace, no impersonation) is the second block in LD-3.
+- **Not changed:** the exchange's controls (audience = registry-resolved host, single use and burned even on a failed
+  check once presented on a workspace host, ≤ 15 minutes (900 s),
+  trusted Origin + JSON, per-IP fail-closed limiter, uniform 401, new session with no fixation, source session revoked),
+  every production gate (the three switches stay forbidden or off in production; the L1b gate change is drafted for the
+  owner in the PR, not built), and the database (`core.login_handoff_peek` still exists until the separate L9 migration).
+- **SQL:** no new SQL. One runtime statement removed (`SELECT * FROM core.login_handoff_peek($1::text, $2::text)`). H142 (b2)
+  reuses the existing cookie-session lookup `SELECT * FROM core.auth_find_session_by_web_token_hash($1)` (the statement
+  every cookie-authenticated request runs, read-only) and SessionValidityService's read-only liveness check, at a new call
+  site (the exchange), and ends the presented sessions through the existing `AuthService.revokeSupersededWebSession` (the
+  same lookup plus `RefreshTokenService.revokeFamily(..., 'superseded')`, the path an accepted hand-over already runs);
+  the cookie clear is `clearAuthCookies` (what POST /auth/logout and MFA disable already use).
+- **Tests:** listed in LD-3.
+
+## 2026-12-27 — Android: an old sent request keeps its other responses under the M3 window (client for #537; branch mb/android-m3-old-request-responses; client only, no SQL, no server change)
+
+- **What changes:** the sent-request detail (`VenueSentShiftDetail`) used to read "Other responses" (and, without `report.view`, the confirmed roster) from the provider's `/offers` list. With #537 that list is windowed by the server for a Venue Manager (seats starting at most 90 days ago), so a request older than that opened from History lost them. When the list holds fewer distinct recipients than the request's `offerCounts.sent`, the detail now calls `GET /offers?shiftDateFrom=…&shiftDateTo=…` (two days either side of the request) and keeps only that shift's offers.
+- **Actor → action → consequence considered:** *a Venue Manager opens another venue's request* → unchanged: `GET /shifts/sent/:id` is still a 404 for it, so no offers read follows; the explicit-date `/offers` read is still scoped by the server to the caller's venues and RLS, and filtered to the one shift on the phone. *The client widens what it can see* → no: an explicit date filter is an existing, approved parameter (§98 Q-A4) and returns only rows the caller could already read in the list before #537. Display only; every action stays server-decided.
+- **Fail closed:** a 403 on the extra read clears every Venue Manager list (BUG-022 path, as for the other reads); any other failure falls back to the list (the old behaviour), never invented rows.
+- **Tests:** `venue_manager_redesign_test.dart`: a request whose offers are outside the window still shows Alice under Other responses after exactly one dated read with the expected bounds; without `report.view` its confirmed staff come from its own offers; a request inside the window makes no extra read.
+## 2026-12-27 — R2 item 5: jitter on the request-path Redis reconnect delay (owner, auto-decided 12-25 14:54, accepted 15:05; branch fix/redis-retry-jitter; server only, no SQL)
+- **What changes:** `REQUEST_PATH_CACHE_REDIS_OPTIONS.retryStrategy` (`redis-connection-profiles.ts`), and so every request-path client and the realtime subscribers duplicated from it, waits linear 200 ms → 2 s **plus 0–199 ms of jitter** before reconnecting, instead of exactly 200 ms × attempt. Bounded to [200, 2199] ms, never null (the client keeps reconnecting).
+- **Threats considered:**
+  - *Reconnect storm against Redis after a shared outage (availability):* reduced. Instances that lose the same Redis no longer reconnect in the same millisecond.
+  - *Fail closed during the outage:* unchanged. Commands still fail fast (150 ms command timeout, no offline queue, one retry), and every cache falls back to PostgreSQL (`request-path-redis-down.spec.ts`). The realtime gateway still answers 503 + `Retry-After` while the link is down (R1, #462). The jitter only shifts when the connection is re-tried, by at most 199 ms.
+  - *Another person's data, auth, money:* not affected. No key, value, ACL or command changes.
+- **Tests:** `redis-connection-profiles.spec.ts`: the jitter bounds (random 0, 0.5 and just under 1), the cap, bad random or attempt inputs never widening the bounds, and a spread check over 1,000 draws.
+## 2026-12-27 — R2 item 6 (web): a mid-stream reset of the real-time stream gets the 0–10 s first-retry spread (owner R2 yes 2026-12-25; branch fix/realtime-web-midstream-reset-jitter; client only, no SQL, no server change)
+
+- **What changed:** `packages/rab-front/src/shared/lib/realtime-client.ts`. A read that fails after the stream connected (an instance crash, an ingress reload, the shutdown drain's `closeAllConnections()` fallback) is now a `reset`, and its FIRST retry is uniform over 0–10 s, like a clean end of stream or a 5xx (R3). Before, it kept the 0.5–1 s first retry, so every tab on a crashed instance came back within one second.
+- **Unchanged on purpose:** a request that never connected (offline, DNS) and the watchdog's own abort of a silent stream keep the 0.5–1 s first retry: one client losing its own link is not a fleet event. Retries after the first keep the exponential backoff (cap 30 s). 429 / 503 Retry-After, the planned `: reconnect` close, and 401/403 (stop, no retry) are unchanged.
+- **Threats:**
+  - *Reconnect storm against a recovering API (availability):* reduced. A fleet-wide reset now spreads its reconnects over 10 s instead of 0.5 s.
+  - *Slower recovery for one user (availability, accepted):* after a reset a tab may wait up to 10 s before reconnecting. It misses no event: the stream only signals a refetch, and the next stream's connect refetches.
+  - *A hostile network forcing slow reconnects:* no new capability. Anyone who can reset the connection can already block it.
+  - *Auth / tenancy:* unchanged. The reconnect is the same cookie-authenticated request, re-authorised by the server every time.
+- **SQL:** none. **Server:** no change.
+- **Tests:** `realtime-client.spec.ts`, describe "R2 item 6": the reset window bounds at random 0 / 0.5 / 0.999, a reset is not the old 0.5–1 s retry, a reset after a held connection is spread, only the first retry is spread, a request that never connected stays 0.5–1 s, the watchdog abort stays 0.5–1 s. Turning the change off fails 6 of them; dropping the watchdog exception fails the watchdog test.
+## 2026-12-27 — R2 item 6 (iPhone): a reset of an open real-time stream gets the 0–10 s first-retry spread (owner R2 yes 2026-12-25; branch fix/realtime-iphone-midstream-reset-jitter; client only, no SQL, no server change)
+
+- **What changed:** `packages/rab-iphone/Crewflow/Core/Realtime/RealtimeClient.swift`. A stream that opened and whose transport then throws (an instance crash, an ingress reload, the shutdown drain's fallback) is now a `reset`, and its FIRST retry is uniform over 0–10 s, like a clean end of stream or a 5xx (R3). Before, it kept the 0.5–1 s first retry, so every iPhone on a crashed instance came back within one second.
+- **Unchanged on purpose:** a request that fails before the stream opens (offline, DNS) and a stream this client dropped itself (the watchdog, a handover) keep the 0.5–1 s first retry: one phone losing its own link is not a fleet event. `abandoned` is checked before `failed`, because the watchdog's cancel also makes the read throw. Retries after the first keep the exponential backoff (cap 30 s). 429 / 503 Retry-After, the planned `: reconnect` close, 401/403 stop, the R2 make-before-break handover and background close are unchanged.
+- **Threats:**
+  - *Reconnect storm against a recovering API (availability):* reduced. A fleet-wide reset now spreads its reconnects over 10 s instead of 0.5 s.
+  - *Slower recovery for one user (availability, accepted):* after a reset a phone may wait up to 10 s before reconnecting. It misses nothing: the reconnect runs the jittered reconcile.
+  - *A hostile network forcing slow reconnects:* no new capability. Anyone who can reset the connection can already block it.
+  - *Auth / tenancy:* unchanged. The reconnect is the same Bearer request through `APIClient`, re-authorised by the server every time.
+- **SQL:** none. **Server:** no change.
+- **Tests:** `CrewflowTests/Realtime/RealtimeClientTests.swift` (R2 item 6 section): the reset window at random 0 / 0.3 / 0.999, a reset after a sustained connection is spread, only the first retry is spread, the watchdog drop stays 0.5–1 s. `FakeEventStream.reset()` (test support) fails the stream with `URLError(.networkConnectionLost)`. Written on Windows: compiled and run only by the macOS CI job.
+## 2026-12-27 — R2 item 6 (Android/Flutter): a reset of an open real-time stream gets the 0–10 s first-retry spread (owner R2 yes 2026-12-25; branch fix/realtime-flutter-midstream-reset-jitter; client only, no SQL, no server change)
+
+- **What changed:** `packages/rab-mobile/lib/core/realtime/realtime_connection_service.dart`. A stream that opened and whose read then fails (an instance crash, an ingress reload, the shutdown drain's fallback) is now a `reset`, and its FIRST retry is uniform over 0–10 s, like a clean end of stream or a 5xx (R3). Before, it kept the 0.5–1 s first retry, so every phone on a crashed instance came back within one second.
+- **Unchanged on purpose:** a stream request that fails before any response (offline, DNS) and the watchdog's drop of a silent stream keep the 0.5–1 s first retry: one phone losing its own link is not a fleet event. Retries after the first keep the exponential backoff (cap 30 s). 429 / 503 Retry-After, the planned `: reconnect` close, the 401/403 single refresh then stop, background close and resume are unchanged.
+- **Threats:**
+  - *Reconnect storm against a recovering API (availability):* reduced. A fleet-wide reset now spreads its reconnects over 10 s instead of 0.5 s.
+  - *Slower recovery for one user (availability, accepted):* after a reset a phone may wait up to 10 s before reconnecting. It misses nothing: the reconnect runs the jittered reconcile, and the shells' own polling still runs.
+  - *A hostile network forcing slow reconnects:* no new capability. Anyone who can reset the connection can already block it.
+  - *Auth / tenancy:* unchanged. The reconnect is the same Bearer request through `ApiClient`, re-authorised by the server every time.
+- **SQL:** none. **Server:** no change.
+- **Tests:** `test/realtime_connection_service_test.dart`, group "R2 item 6": the reset window bounds at random 0 / 0.5 / 0.999, a reset is not the old 0.5–1 s retry, a reset after a held connection is spread, only the first retry is spread, the watchdog drop stays 0.5–1 s. The old "a network error keeps 0.5–1 s" test now fails the request before the stream opens (`failNextStreams`). Turning the change off fails 6 of them.
+
+## 2026-12-28 — F9 (Android/Flutter): the real-time stream refreshes its token ahead and hands over make-before-break (approved R1–R3 plan, L1 in phase-c-REALTIME-LEFT; branch feat/f9-mobile-make-before-break on R2 item 6; client only, no SQL, no server change)
+
+- **What changed:** `packages/rab-mobile/lib/core/realtime/realtime_connection_service.dart` and an additive `ApiClient.refreshAccessTokenAhead` plus `AccessTokenExpiry` in `lib/core/api/api_client.dart`. The server already closes a Bearer stream at its access token's `exp` (`packages/rab-server/src/engine/core-modules/realtime/realtime-gateway.controller.ts:188-199`, `:348`). At a jittered 60–120 s before that `exp` the phone now refreshes the token through `ApiClient`'s existing single-flight refresh, opens a second stream, and closes the first only after the second sent its first line. This is the same behaviour as iPhone #487 (`RealtimeClient.swift`).
+- **Bounds:**
+  - The `exp` is read from the token, never assumed, so today's 15-minute and #499's 30-minute lifetimes both work.
+  - At most one refresh-ahead per half token lifetime.
+  - No handover is armed sooner than 30 s after a stream opened.
+  - At most two streams of this client are open at once; the per-user cap is 3, and a 429 there keeps the current stream.
+  - The second stream is given up after one keepalive without a line.
+  - An unreadable token arms nothing: today's behaviour.
+- **Threats:**
+  - *A token payload read without verification (integrity):* used only to decide WHEN to refresh. The server verifies every request and every stream as before. A forged or odd `exp` can at worst make the phone refresh at most once per half lifetime, or not at all. The parsed value is bounded: 8 KiB of input at most and a lifetime capped at 24 h.
+  - *Idle sessions kept alive by the automatic refresh (session policy):* no change. `/auth/refresh` checks `idle_expires_at` and `revoked_at` but never extends them (`packages/rab-server/src/engine/core-modules/auth/token/services/refresh-token.service.ts:227-233`). The only idle bump, in `SessionValidityService` (`packages/rab-server/src/engine/core-modules/auth/services/session-validity.service.ts:193-196`), skips background requests (CF-20), and the stream is one (`X-Crewflow-Background: 1`). So an unattended phone still reaches its idle timeout; then the refresh is refused and the session ends.
+  - *A refused refresh:* ends the session exactly as a refused 401-refresh does: tokens cleared, `onSessionExpired`, and the service stops. An identity signed out before or during the refresh-ahead refreshes nothing and clears nothing (CF-36; the generation is checked before and after the refresh, as `_request` and `downloadFile` do; review L-1). A network failure or 5xx keeps the stream and touches no token.
+  - *Refresh-token rotation races:* none new. The same single-flight `_refreshAccessToken` is used, and it is skipped when the stored token already outlives the stream's.
+  - *Load on the API (availability):* one refresh and one extra stream request per stream lifetime, spread over 60 s, instead of a reconnect at `exp`. No change to limits.
+  - *Auth / tenancy:* unchanged. Every stream is the same Bearer request, re-authorised by the server, and the identity generation is re-checked before the handover lands.
+- **SQL:** none. **Server:** no change.
+- **Tests:**
+  - `test/realtime_connection_service_test.dart`, group "F9 (R2) make-before-break" (14 tests): due time from `exp`; the second stream uses the refreshed token; make-before-break order; the chain plans from the new token; a quiet old stream reconciles; the given-up second stream; 429 keeps the first; a refused refresh stops; a network failure keeps the stream; a rotated stored token is not refreshed again; too-short and opaque tokens arm nothing; background cancels; the half-lifetime cooldown, which fails with the cooldown removed; F9's refresh racing a 401 refresh stays one refresh (single-flight); a 5xx on the refresh and a 503 on the second stream keep the first stream (review I-1, I-2).
+  - `test/access_token_expiry_test.dart` (4 tests): the reader, including malformed and over-long tokens.
+  - `test/api_client_refresh_ahead_test.dart` (3 tests): one shared refresh; an account signed out and replaced before the refresh is never refreshed or cleared (review L-1); no token means a 401 and no refresh.
+
+## 2027-01-01 — H222 + D-1 switched on: the Worker's notification DELETE policy, and N1-N4 purge mode in production (NotificationDeleteWorker1786724990000; owner 2027-01-01 03:05 UTC, H222 approved exactly as written; branch fix/r8-secure-table-write-guard, #599 carrying #555)
+
+### Before
+- `core.notification` had one policy, `notification_tenant` (FOR ALL, `organisation_id = core.current_org()`). The N1/N2
+  purge (`core.purge_expired_notifications`, SECURITY INVOKER, run by the Worker as the runtime login under FORCE RLS with
+  `rab.actor_type = 'worker'`) deleted through it. SF-5 (#210, not merged) drops that policy and adds no DELETE policy, so
+  after SF-5 the purge would delete 0 rows with no error: retention would silently stop.
+- Every N1-N4 mode defaulted to `off` and no compose file set one, so the approved purges never ran anywhere.
+
+### After
+- **Policy (additive):** `CREATE POLICY notification_delete_worker ON core.notification FOR DELETE USING (organisation_id =
+  core.current_org() AND current_setting('rab.actor_type', true) = 'worker');` — down() `DROP POLICY IF EXISTS
+  notification_delete_worker ON core.notification;`. Nothing else: ENABLE / FORCE RLS unchanged, no grant, nothing to PUBLIC.
+  - *Who can use it:* only a transaction that binds the organisation AND the server-set worker marker. `rab.actor_type` is
+    set only by `TenantContextService` from the server-side context (`runScopedForOrg` sets `worker`; every human request
+    binds `''`); it never comes from a request body, header or token claim. No tenant bound ⇒ `current_org()` is NULL ⇒ no
+    row matches (fail closed).
+  - *Today (SF-5 not merged):* adds no reach — `notification_tenant` already allows the same DELETE in the same
+    organisation. *After SF-5:* the only DELETE path on the table, limited to the Worker marker, so a human context (another
+    member, or the recipient) deletes 0 rows.
+  - *Residual risk:* any Worker job running in an organisation's scope could delete that organisation's notifications. No
+    Worker code other than the retention purge deletes from core.notification (`notification-delete-paths.spec.ts` and the
+    catalogue proof in `notification-inbox-revision-delete-proof.integration.spec.ts` enforce that), and the purge bumps the
+    inbox revision in the same statement (§102 A2).
+  - *Residual risk (BC-01, as for the payroll and holiday-pay worker policies):* `rab.actor_type` is a custom GUC the
+    runtime role can set itself, so injected SQL running as the runtime login inside an organisation-bound transaction
+    could set it to `worker`; once SF-5 lands, that would let it delete that organisation's notifications. No impact today:
+    `notification_tenant` already allows the same DELETE.
+  - *Follow-up for #210:* its post-condition expects exactly five policies on core.notification; with this policy it must
+    list six (a test-text change on #210, not new SQL) before #210 can merge.
+- **Switch on (owner: "purges ON in production from the first deploy"):** `docker-compose.image.yml` (the DigitalOcean
+  stack's base) COMMITS `NOTIFICATION_RETENTION_MODE`, `SESSION_RETENTION_MODE` and `LOGIN_HISTORY_RETENTION_MODE` = `purge`
+  on rab-worker only, so no env file can flip them by accident; `docker-compose.production.yml` and
+  `docker-compose.external-db.yml` default them to `purge` in their shared optional block. The code defaults stay `off`
+  (every other process and environment stays fail-safe). The periods are not committed: the code defaults equal the owner's
+  periods and the floors (90 / 180 / 30 / 365 d), so configuration can only keep rows longer.
+  - Unchanged: the 10 % guard (per organisation for notifications, per run for sessions / login history, fail closed on a
+    bad total), batched deletes (MATERIALIZED + USING, §147), the one-day override (unset), the outbox purge (report mode),
+    refresh tokens (181 d, the existing auth-tokens step), and never audit_log, attendance, payroll or the no-show flags.
+  - Fresh install: nothing is old enough to delete for weeks; the first eligible rows are read notifications on day 91.
+
+### Tests
+- `rab-worker/src/__tests__/integration/personal-data-retention.integration.spec.ts` (new, real PostgreSQL, the real job):
+  N1/N2 deletes only expired rows; the 10 % guard refuses organisation Y (its one expired row is over 10 % of its rows) in the same run while X (under 10 %) purges, and
+  the override lifts it for that step only; N4's per-run guard refuses a bulk backlog (nothing deleted) and the override then
+  deletes only rows > 365 d; N3 keeps live sessions; a full purge-mode run leaves every NEVER_DELETE table (audit_log,
+  attendance*, payroll*, ...) in every schema and the `no_show` worker_event rows byte-for-count unchanged; no tenant bound as
+  crewflow_owner: 0 notifications visible or deletable, the purge deletes 0, login_history / user_session DELETE get 42501;
+  H222's catalogue (cmd, permissive, PUBLIC, exact predicate, RLS + FORCE, no PUBLIC grant); SF-5 simulated in a rolled-back
+  transaction (notification_tenant dropped, #210's two SELECT policies): another member and the recipient delete 0, the
+  worker marker deletes the row; BUG-043's column check (crewflow: no column UPDATE; UPDATE / DELETE get 42501).
+- Posture: the three semantic goldens gain the one policy line; `migration-security-check.ts` pins it as the migration's only
+  reviewed drift. The compose verifiers (verify-image-compose, verify-digitalocean, compose-owner-login, compose-external-db,
+  compose-include, compose-credential-isolation, compose-one-image) pass locally.
+
+## 2027-01-01 — Production first-run window on 2 Jan: no IP restriction during the first sign-up, like Twenty (owner decision 1 Jan 02:10; deploy procedure only, no code, no SQL)
+
+- **Surface:** the public first-run route (`GET`/`POST /rest/v1/auth/first-run`, web page `/first-run`, entry of 2026-12-27 above) on the fresh DigitalOcean install, between the moment the Cloudflare Worker route goes live (runbook §7) and the owner's own sign-up (runbook §6). The earlier runbook draft put a temporary Cloudflare "only my IP" rule in front of that window; the owner removed it.
+
+```
+SECURITY TRADE-OFF (first-run window, like Twenty)
+Decision:   no IP restriction during first sign-up; the owner signs up
+            immediately after the route goes live.
+Risk:       someone who reaches /first-run first becomes platform admin.
+Mitigation: fresh install, no data; the owner signs up within minutes and
+            checks that Admins lists only him; first-run closes for good
+            after one admin; Crewflow's advisory lock prevents two at once.
+Recovery:   if anyone else is admin, wipe the database and redeploy.
+Reversal:   add the Cloudflare IP rule or Cloudflare Access back.
+```
+
+- **Code facts the mitigation relies on (unchanged, on main):** `first-run.service.ts` — `core.first_run_create_platform_admin` takes the bootstrap advisory lock and re-checks that the install is empty in ONE transaction, so two concurrent sign-ups cannot both win; once one platform admin exists `GET` answers `{"open":false}` and `POST` answers 404 like an unknown route, for good; per-IP rate limit on the route (Redis down → 503, fail closed).
+- **Procedure:** runbook `DEPLOY-RUNBOOK-0102.md` (owner docs) order §7 → §6 immediately → check Admin panel → Admins lists only the owner → continue. A second admin listed = stop, wipe the database, redeploy. The audit log keeps the two first-run entries (`via: first_run`, `via: first_run_signup`) as the record of who signed up and when.
+- **Residual risk:** the window is minutes long on a new hostname that has not been shared; a takeover is detectable at once (Admins list, audit entries) and recoverable because the install holds no data yet.
+
+## 2027-01-01 — D-4: UUID v7 row ids on the 11 busy core tables (owner H51, order 1 Jan 03:10; SQL-REVIEW §103 + §176 parse fix + §176 addendum B (both bodies LANGUAGE plpgsql), owner-approved H231 1 Jan 08:10, subject to the separate security review; branch feat/d4-uuid-v7-busy-tables; core migration UuidV7RowIdDefaults1786725000000)
+
+### What changes
+- New rows in `core.audit_log`, `login_history`, `refresh_token`, `notification`, `push_delivery`, `email_outbox`,
+  `realtime_event`, `worker_event`, `stored_file`, `ai_message` and `ai_usage` get an RFC 9562 version-7 `id` from the
+  column default `core.uuid_v7()` (the native `pg_catalog.uuidv7()` on PostgreSQL 18, a portable body on 16/17, both as LANGUAGE plpgsql).
+  Existing rows keep their ids. Column types, PKs, FKs, indexes, RLS, FORCE and grants are unchanged.
+- The app makes the same kind of id (`newRowId()`, the MIT `uuid` package, exact pin 11.1.1) in the five places where it
+  chooses the id of one of those rows itself: the three pre-auth failure rows of `login_history`
+  (auth.service.ts ×2, oauth-sign-in-flow.service.ts) and the two assistant turn rows of `ai_message`
+  (ai-conversation.service.ts, ai-continuation.service.ts). Each id is bound as a parameter; no statement text changed.
+- `core.uuid_v7()`: LANGUAGE plpgsql (plan cached per session; a SET clause makes a LANGUAGE sql body re-plan on every call on 16/17), NOT SECURITY DEFINER, `search_path = pg_catalog, pg_temp`, no dynamic SQL, no table
+  access, owned by `rab_secure_owner` (NOLOGIN), EXECUTE revoked from PUBLIC and granted to `crewflow_app` and `crewflow`
+  only. `crewflow_app` and `crewflow` cannot redefine it (42501, tested). `crewflow_owner`, the one runtime login,
+  inherits `rab_secure_owner` (owner-login bootstrap, INHERIT TRUE) and so could replace its body, as it could for every
+  `rab_secure_owner` function. That is the existing OWNER-ACCEPTED §2 risk "persistence through roles or definers"
+  (twenty-injection-simulation G-04b), not a new one. A changed body fails the semantic posture check (body hash per major).
+- The ten `@IsUUID('4')` validators are now `@IsUUID()` / `@IsUUID('all', { each: true })`. This keeps the shape check,
+  which is the real control (a non-UUID is still a 400). The version nibble never protected anything. A static spec
+  (uuid-version-neutral.spec.ts) rejects any version-pinned UUID check in non-test server, Worker or @rab/shared code.
+  What the code really accepts (security review L-1): `@IsUUID()` and `'all'` (validator 13.15.35) accept every RFC
+  version 1–8 plus the nil (`00000000-…`) and max (`ffffffff-…`) UUIDs, not only v4 and v7. The owner asked for
+  `@IsUUID()`, and that is what ships. It is safe because every one of these fields is only a tenant-scoped lookup key:
+  a nil, max or other-version value matches no row and takes the normal not-found / zero-match path. No lookup treats a
+  client value as a sentinel. The server's own nil constants (`resource-scope.service.ts` `NO_OWNER`, first-run /
+  onboarding `NIL_UUID`) are never compared with these DTO fields, and `clientRequestId` is unique per conversation, so
+  a nil key can only replay the caller's own turn.
+
+### SECURITY TRADE-OFF (owner-approved H51): a v7 id shows roughly when its row was created
+- Anyone who sees a v7 id can read the millisecond its row was created from its first 48 bits. Random bits fall from
+  122 to 62 for ids the database makes: both bodies (PG18 native and the PG16/17 portable one) use 12 bits for
+  sub-millisecond time. The app helper (`uuid` 11.1.1 `v7()`) has at most 73 unpredictable bits for the first id in a
+  millisecond (a counter seeded randomly each millisecond, plus 42 fresh random bits). A later id in the same millisecond
+  from the same process has only 42 bits that are unknown to someone holding the previous id, because the counter goes up
+  by one (security review L-2).
+- Why this is acceptable: no id of these 11 tables is a secret, a token or a capability. Every read still goes guard →
+  service → org-scoped query → RLS, and a wrong or guessed id gives 404. Guessing a v7 id is still infeasible (62 or
+  more random bits per millisecond; 42 for a next-in-millisecond app id), and knowing one grants nothing. None of these
+  ids authorises anything, so their randomness is not a control. Every row listed already returns its `created_at` to
+  whoever may see it.
+- Kept v4 (random), on purpose, because there the time WOULD matter or the id IS a secret:
+  - `user_session.id` = `refresh_token.family_id` = the JWT `sid` in every access token. A v7 sid would show when the
+    session started to anyone holding a token. It has no default and stays `randomUUID()` (asserted).
+  - The refresh token itself (`randomBytes(32)`, stored hashed), web session cookie, login handoff, invite, reset,
+    email-change, MFA and recovery codes, claim/lease/processing tokens, and the audit pre-auth job-id fallback (a BullMQ
+    job id, not a row id). None of them is a column default of the 11 tables; all unchanged.
+  - `universal_identifier` (metadata v4/v8 CHECK), `worker_due_work.id`, and every small table (user, organisation,
+    venue, roles, ...). The migration's self-check refuses itself if any `universal_identifier` default were touched.
+- Nothing reads time or order out of an id. `created_at` stays the only source of both. The static spec also rejects
+  `uuid_extract_timestamp` in non-test code. Every keyset cursor orders by a timestamp first and uses `id` only as a
+  tie-breaker. `offer-expiry.job.ts` `ORDER BY o.id` is on `job_offer` (a workspace table, not changed here).
+
+### Where a v7 id reaches someone outside the database, and why the creation time is not sensitive there
+| Id | Who sees it | Creation time already visible to them? |
+|---|---|---|
+| `notification.id` | the recipient (list, mark-read by id), realtime payloads | yes: `created_at` is in the same response; the notification is delivered at that time |
+| `stored_file.id` | users allowed to see the file: `/files/:id` download and preview URLs, API bodies (payslips, photos, documents, attendance evidence) | yes: the upload or issue time is shown next to it (`created_at` / version). The URL is not a capability: every request is authenticated and tenant-scoped, and a foreign id gives 404 |
+| `audit_log.id` | platform and organisation admins (audit views, the keyset cursor, exports), the external audit sink | yes: every audit row carries `created_at`; the cursor already encodes the timestamp |
+| `login_history.id` | the external audit sink and collector (dedup key), admin views | yes: the event time is in the same record |
+| `realtime_event.id` | the recipient's client as `eventId` | yes: the event is pushed within seconds of creation |
+| `email_outbox.id` | the email provider as the idempotency key `email-outbox:<id>` | yes: the provider receives the send at that time |
+| `ai_message.id` | the conversation's own user (turn ids) | yes: messages are shown with their time |
+| `refresh_token.id`, `push_delivery.id`, `worker_event.id`, `ai_usage.id` | nobody outside the database and the Worker (internal row ids; the refresh token string is random bytes, not its id) | n/a |
+Doubtful case flagged for the reviewer: none found. A staff member could learn the exact millisecond a file such as a
+payslip was registered. That time is already shown as the document date and version, so this is not a new disclosure.
+
+### Follow-up (not in this change)
+- §103 §A's one-URL bootstrap hook (swap the body in place after a `pg_upgrade` 17→18) was left open for lane s2 with no
+  approved SQL. Until it lands, a database upgraded from 17 to 18 keeps the portable body, which still returns valid v7
+  ids (same layout and the same millisecond sort order as the native one).
+- §103 §C (the four workspace-schema tables: attendance, attendance_correction, job_offer, replacement_request) needs a
+  structure level and regenerated workspace fingerprints, and gets its own SQL draft.
+
+### Tests
+- uuid-v7-sql.spec.ts: the migration emits exactly the approved text (SHA-256 of every block pinned to SQL-REVIEW §103 /
+  §176), changes exactly the 11 defaults, never user_session / worker_due_work / universal_identifier, no definer / PUBLIC.
+- uuid-v7-majors-check.ts (ci-migration-security, PostgreSQL 16, 17 and 18): the same SQL on every major. New rows are
+  v7 (variant 10, embedded ms = insert time, sort by insert order). The 100 existing v4 rows per table keep their ids.
+  8 connections × 2,000 inserts give no duplicates. The body is native on 18 and portable on 16/17; not definer, pinned
+  search_path, no PUBLIC EXECUTE. down() restores gen_random_uuid() and keeps v7 rows.
+- uuid-v7-row-ids.integration.spec.ts (the real chain): the 11 defaults and nothing else; user_session.id /
+  family_id / worker_due_work / universal_identifier / small tables unchanged; a new row in each of the 11 tables gets a
+  v7 id; the runtime login can EXECUTE the function, crewflow_app and crewflow cannot redefine it; abuse case: a row is inserted in each of the 11
+  tables first (visible without RLS), then the runtime login with no tenant context bound reads zero rows from each.
+- new-row-id.spec.ts: v7 ids, unique, ordered; the ten former v4-only validators accept v4 and v7 and still reject
+  junk. uuid-version-neutral.spec.ts: no version-pinned UUID check, no time read from an id, `newRowId()` only at the
+  five reviewed call sites, and the sid / refresh-token generators unchanged.
+
+## 2027-01-01 — D-5: UUID v7 for app-made ids, like Twenty (owner order 1 Jan 03:10, Part 1; branch feat/d5-uuid-v7-app-ids; app code only, no SQL, no migration)
+
+- **What changes:** two kinds of id that Crewflow already makes in application code now come from `v7()` of the `uuid` package (MIT, 11.1.1, exact pin; already in the lockfile through TypeORM): (1) the `id` of each NEW `core.object_metadata` / `field_metadata` / `field_metadata_option` row written when a workspace is created (`standard-objects-new-workspace.ts` passes `newStandardMetadataRowId` from `standard-metadata-row-id.ts` as the pure sync's `newId` factory; Twenty's object, field and option metadata). The pure sync module and the upgrade-command path keep the node:crypto v4 default, so the reviewed purity rule for command modules is unchanged; a release that later adds a built-in field to an existing workspace writes that row with a v4 id (mixed versions are harmless: nothing reads an id's version or time), and (2) the id of each NEW web sidebar item (`rab-front` `shell/nav-item-id.ts`, `s` + v7, inside the server's `/^[A-Za-z0-9_-]{1,40}$/` item-id rule; Twenty's navigation-menu items). Existing rows and saved items keep their ids (the planner reuses a stored id; saved layouts are read unchanged). `universal_identifier` stays the version-8 derivation.
+- **Creation-time leak review (a v7 id shows roughly when it was made), per changed id:**
+  - *Metadata row ids:* read only through `MetadataReadService` and the metadata cache load (both organisation- and workspace-scoped under FORCE RLS; Redis keys are built from organisation, workspace and version, never row ids; no HTTP route returns these ids today). Built-in rows are written in the workspace-creation transaction or an upgrade step, so the time an id carries is the workspace's creation or upgrade time, which the workspace's own members can already see; another tenant never sees the id (RLS, 404). Not a secret, not a capability, not a token.
+  - *Sidebar item ids:* stored in the caller's own layout (browser storage namespaced by user and workspace; the own-layout endpoint takes no owner or tenant from the body) and shown back to that user (the server own-layout `get` also lets an authorised Admin Inspect read a server-saved layout; the web console does not call that endpoint today). The time is when that user added a shortcut, which tells nothing about anyone else.
+  - Nothing reads time or order out of either id (the metadata read sorts by name/position; `id` is only the last tie-break for a stable order).
+- **What stays random (checked, not changed):** session ids / JWT `sid` (`auth.service.ts`), refresh-token family ids and tokens, web-session tokens, password-reset, account-invite, member-invitation and email-change tokens, MFA recovery codes, TOTP secrets, MFA-challenge and login-handoff tokens, OIDC state/nonce/PKCE verifiers, AI lease tokens, storage object-key suffixes, Worker claim/processing tokens, request and idempotency ids, offer batch ids/references, report-export and organisation-onboarding tokens. `app-made-id-v7.spec.ts` pins 20 of these server generators to their exact random-source expression, checks that each of those files takes randomUUID/randomBytes/randomInt from node:crypto, never imports uuid under a crypto name and assigns no token-like value from a v7 call (with fixtures for the bypasses). Checked by reading only, not pinned: the Worker claim/processing tokens (rab-worker, and SQL gen_random_uuid() claim tokens), OIDC `state` (the row id, DB default), the email idempotency key, and the rab-shared temporary-password generator. Row ids of the busy tables (login_history, ai_message, ...) are D-4's, not this change.
+- **Not done here (needs SQL, owner first):** roles, role permissions, navigation-layout rows, AI conversations and AI action proposals get their ids from the column DEFAULT through hand-written INSERTs; making those app-made v7 would change SQL text, so they stay v4 until the owner approves the drafted statements (plan-docs d5 note).
+- **Guards unchanged:** the upgrade-command purity scan (`workspace-command-runner.spec.ts`) is byte-identical to main; no approved pure module imports `uuid`.
+- **Tests:** `standard-objects.spec.ts` (v7 + RFC variant for every inserted metadata id, references intact, stored v4 ids kept, v8 universal identifiers, creation wiring), `standard-objects-new-workspace.spec.ts` (workspace creation hands the sync a v7 factory), `standard-objects-new-workspace.integration.spec.ts` (a new workspace's metadata rows are all v7 in Postgres), `navigation-layout.validation.spec.ts` (v4 layout saved before still validates unchanged, v4/v7 mix, v7 record references, over-long ids still refused), `rab-front` `nav-item-id.spec.ts` (format, rule, v4 layout still loads, no inline randomUUID), `app-made-id-v7.spec.ts` (secrets stay random; `@IsUUID()` accepts v7 and v4, refuses a non-UUID).
+
+## 2027-01-01 — D-3: the workspace routing cache is ON by default in production (owner H50 / Q-D5, order 1 Jan 03:05; PR #631; one changed query, SQL-REVIEW §178 approved by the owner 1 Jan 08:10 (H233); `METADATA_L1_CACHE_ENABLED` stays OFF)
+
+- **What changed:** the production defaults only. `WORKSPACE_METADATA_CACHE_ENABLED` is `${WORKSPACE_METADATA_CACHE_ENABLED:-true}` in
+  `docker-compose.production.yml` and `docker-compose.external-db.yml` (the shared optional list, rab-api and rab-worker), and the
+  `runtime.env` template (`env/runtime.env.example`) carries `WORKSPACE_METADATA_CACHE_ENABLED=true` for the DigitalOcean stack
+  (`docker-compose.image.yml` does not commit the switch, so runtime.env decides there). The code default stays `false`
+  (`environment-variables.ts`, `env.validation.strict-booleans.spec.ts`), so tests, development and any stack that does not set it
+  keep the uncached path. Rollback: `WORKSPACE_METADATA_CACHE_ENABLED=false` (compose environment, or runtime.env on DigitalOcean),
+  then restart rab-api and rab-worker. When turning it back ON after time off, first run `cache:flush entitycache --environment production --actor-email <admin> --organisation <uuid>` (while the flag is off no
+  invalidation is written, so an entry cached before the switch-off could otherwise be served for up to 300 s; review N2).
+  Code changed with the review fixes below (LOW-1, LOW-2); one query changed (LOW-2, SQL-REVIEW §178, approved by the owner 1 Jan 08:10, H233; the owner also confirmed the 03:05 order covers H50's "after §6d" condition).
+- **Measured (ci-routing-cache-census.yaml, the statement census, 13 polled requests, median of 5 warm samples):** every cache off
+  169 DB statements, routing cache on 158 (−11, −6.5 %): −1 on each of the 11 requests that bind a workspace (the FORCE-RLS
+  `core.workspace_schema_registry` read), 0 on the two `/auth/capabilities` requests. DB→API bytes −8.1 % (about 350 B per request).
+  Transactions unchanged (24). Redis: +3 GETs per workspace request (routing epoch, kind epoch, the value). Wall time: no measurable
+  change on CI, where PostgreSQL and Redis are both local (247 ms vs 249 ms summed over the 13 medians).
+- **SECURITY TRADE-OFF (D-3, accepted by the owner as H50):**
+  - *Decision:* on a cache hit the registry read is skipped, so the registry's FORCE-RLS refusal (another organisation's GUCs
+    cannot read this workspace's registry row: `registry-missing`) is not a separate layer on that request.
+  - *What still stops wrong-tenant access:* (1) the workspace id comes only from the verified session, and live membership
+    (`resolve_membership_for_session` / `_for_user`) is resolved in PostgreSQL on every request, before the cache; (2) the schema
+    name is derived from the workspace id and compared with the cached name (ST-07), and the module floors are checked on the
+    cached value; (3) FORCE row RLS on every business table; (4) the service's `core.current_org()` predicate. The worker abuse
+    spec proves (3) and (4) with the flag on: the row's own schema bound with another organisation's GUCs advances 0 rows
+    (`worker-operations-abuse-cases.integration.spec.ts`, legs (a), (a') and (b)).
+  - *Staleness:* only READY outcomes are cached, every failure re-reads PostgreSQL, and every product state change that can make
+    a route wrong invalidates after its commit on every replica (C2: provisioning READY/FAILED, organisation suspension via the
+    global routing epoch, upgrade block/unblock and the cutover via the environment-wide epoch bump, ST-07/floor mismatches).
+    No product code deletes a registry row or drops a workspace schema.
+  - *Review fixes (separate security review of #631, PASS-WITH-NITS):*
+    - *LOW-1 (partial Redis failure → stale hit):* `CoreEntityCacheService.readEpoch` read an unreadable epoch as `'0'`, so a failed
+      epoch GET plus a working data GET could serve a `v0` value an invalidation had already made stale (within the 300 s TTL).
+      Now it returns null and `getOrFetch` / `resolveSchema` skip both the cached read and the write-back (PostgreSQL decides).
+      Regression: `workspace-metadata-cache.service.spec.ts` (the kind epoch and the routing epoch GET reject while a v0 value
+      is readable: fetch is called, nothing written).
+    - *LOW-2 (cross-schema write on a hit):* the cache key is the workspace id alone, so a context bound to organisation B with
+      workspace W of organisation A bound W's schema on a hit, and an INSERT with `organisation_id = B` passed `WITH CHECK`.
+      Now the routing read also selects `r.organisation_id`, the cached value stores it, and `SchemaResolverService.resolve`
+      takes the bound organisation (every product caller passes its context's): a hit for another organisation is refused
+      `registry-missing` (404, what the FORCE-RLS read answers) and dropped; a value without an organisation (older image) is
+      re-read from PostgreSQL; a caller that names no organisation never gets a cached value. Tests: the worker abuse spec's
+      write leg (org B's context, org A's cached workspace: refused, 0 rows written; the wrong-org read leg is now
+      `registry-missing` in BOTH modes), `workspace-metadata-cache.integration.spec.ts` (LOW-2 case), and the resolver unit spec
+      (mismatch, case, prefix, older value, no organisation, every product caller passes it).
+  - *Residual risk:* a manual database change to `core.workspace_schema_registry` or a workspace schema made outside the
+    application (operator SQL) is not seen until the entry expires (300 s TTL) or the cache is flushed with `cache:flush entitycache --environment production --actor-email <admin> --organisation <uuid>`. That command
+    bumps every `entitycache` epoch (scoped to that namespace only, it deletes nothing; the only cost is one extra database read
+    per cached kind on the next request); it is CLI only and audited.
+    The failure is closed, not a leak: the derived schema is the same workspace's, so a stale route can only fail (42P01) or hit
+    that workspace's own rows under row RLS. The first CI run showed exactly this with the test harness's raw-SQL cleanup
+    (a Worker discovery cycle failed with 42P01 on a dropped fixture schema). Runbook rule: after any manual registry or schema
+    change, run `cache:flush entitycache --environment production --actor-email <admin> --organisation <uuid>`. `REDIS_URL` stays shared with the migrate-on-start child, so its upgrade-time epoch bumps reach the
+    same cache (review N3, unchanged).
+  - *Reversal:* `WORKSPACE_METADATA_CACHE_ENABLED=false`; before turning it on again, run `cache:flush entitycache --environment production --actor-email <admin> --organisation <uuid>`.
+- **Tests (flag on, ci-routing-cache-census.yaml):** the worker abuse spec alone on an empty Redis database (H50's gate), the
+  server suites workspace-metadata-cache, workspace-routing-every-replica, core-entity-cache, metadata-l1-revocation,
+  organisation-isolation, workspace-membership-abuse-cases, manager-workspace-abuse-cases, connection-pool-context-isolation,
+  workspace-execution-context, workspace-command-runner, workspace-provisioning-owner-flow and storage-cleanup-correctness, and the
+  worker suites workspace-not-ready-skip and report-email-cancellation-audit. This workflow is not a required gate; the required
+  gates keep running the code default (off).
+
+## 2027-01-01 — Caches on by default, like Twenty: four Redis caches default ON, each switch an emergency off; `AUTH_CONTEXT_CACHE_ENABLED` and `METADATA_L1_CACHE_ENABLED` stay OFF (owner decision 1 Jan 12:30; replaces H204; branch feat/cache-defaults-on, on top of #631; no SQL)
+
+- **What changed:** the DEFAULT of four switches, nowhere their logic (AUTH_CONTEXT: see the M-1 point below). `USER_SESSION_CACHE_ENABLED`,
+  `CORE_ENTITY_CACHE_ENABLED`, `WORKSPACE_METADATA_CACHE_ENABLED` and `NOTIFICATION_UNREAD_CACHE_ENABLED` are `true` in the code
+  (`environment-variables.ts`), `${KEY:-true}` in `docker-compose.production.yml` and `docker-compose.external-db.yml` (the shared
+  optional list, rab-api and rab-worker), `NOTIFICATION_UNREAD_CACHE_ENABLED: ${...:-true}` in the qa and local-build compose
+  files, and `KEY=true` in the `runtime.env` template of the DigitalOcean stack. `docker-compose.image.yml` (DigitalOcean) and the
+  development `docker-compose.yml` now commit none of the six: their committed `NOTIFICATION_UNREAD_CACHE_ENABLED` lines were
+  removed, because a compose `environment:` entry overrides the `env_file` (`runtime.env`, `rab-server/.env`) and would have
+  silently defeated that cache's emergency off there. D-3's "the code default stays
+  false" and H204's "session cache off for 2 Jan" are superseded. The integration suites run the code default, so every required
+  gate now exercises the cached paths (before, only the specs that set a switch did). Pinned by
+  `env.validation.cache-defaults.spec.ts` (defaults, each switch off alone, the compose and runtime.env lines),
+  `env.validation.strict-booleans.spec.ts`, `notification-unread-cache-default.spec.ts` and the external-db lint.
+- **Emergency off (runbook):** set that cache's key to `false` in `/etc/crewflow/secrets/runtime.env` (DigitalOcean; the
+  interpolation environment for production.yml / external-db.yml), then RECREATE both services:
+  `docker compose --env-file /etc/crewflow/compose.env -f docker-compose.image.yml -f digitalocean/docker-compose.digitalocean.yml up -d --force-recreate --no-deps rab-api rab-worker`.
+  Never `docker compose restart`: it keeps the old environment, so the cache would silently stay on (security review of #636).
+  One key, one cache, with one exception: while `USER_SESSION_SNAPSHOT_CACHE_ENABLED=true`, switching `USER_SESSION_CACHE_ENABLED`
+  off alone refuses to boot (env.validation.ts:134-135), so set both to `false` (the template leaves the snapshot cache unset,
+  i.e. off, and the pin spec checks that). PostgreSQL is the authority either way and no data migration is needed. Also in
+  DIGITALOCEAN.md §8. Turning `WORKSPACE_METADATA_CACHE_ENABLED` on again after time off: first `cache:flush entitycache --environment
+  production --actor-email <admin> --organisation <uuid>` (D-3, review N2).
+- **H153 with the caches on (unchanged code; now on the default path):**
+  - *Revoke, then delete, with the error surfaced:* `assertSignOutCacheCleared` (sign-out-cache-check.ts:35-39) waits for this
+    request's cache deletes and throws `SignOutCacheNotClearedException` (503 `SIGN_OUT_CACHE_NOT_CLEARED`) when one failed, did
+    not finish or never started. Callers: `AuthService.logout` (auth.service.ts:950, POST /auth/logout) and `ProfileService`
+    (profile.service.ts:86: DELETE /profile/sessions/:familyId, DELETE /profile/sessions, POST /profile/sessions/logout-all).
+    It is a no-op only when `USER_SESSION_CACHE_ENABLED` is false, which is now the emergency-off state, not the default.
+    Specs: logout-cache-not-cleared.spec.ts, profile-sign-out-cache-not-cleared.spec.ts, sign-out-cache-check.spec.ts.
+  - *The re-check after caching:* a miss writes the C1 entry before the liveness check, which runs in PostgreSQL on every request,
+    hit or miss; a refused session deletes the entry again (jwt-auth.guard.ts:330-334, `dropRefusedSessionCacheEntry`). Specs:
+    jwt-auth.guard.session-cache.spec.ts, user-session-redis-cache.integration.spec.ts.
+  - *Redis down means no stale cache:* any Redis error is a miss (user-session-cache.service.ts `get`), and the session-cache gate
+    starts CLOSED at boot (session-cache-reconnect-clear.ts:220-222) and closes on every close/reconnecting/end, so PostgreSQL
+    serves until the scoped clear has finished (`get` checks `sessionCacheGateOpen()`, user-session-cache.service.ts:231-232). The
+    attach runs only while the cache is on (user-session-cache.service.ts:161-172), which is now the default.
+  - *The scoped clear after a reconnect:* SCAN MATCH `crewflow:<NODE_ENV>:usersession:*` and UNLINK in batches, protected key
+    families skipped, never FLUSHDB/FLUSHALL (session-cache-reconnect-clear.ts:74-105). Specs: session-cache-reconnect-clear.spec.ts
+    and session-cache-reconnect-clear.integration.spec.ts.
+- **`METADATA_L1_CACHE_ENABLED` stays OFF (the owner's "if L1 has a known risk, leave only L1 off"). Known risk, found for this
+  decision:** the L1 holds no sessions, auth contexts or per-user or per-role permissions (closed kind list,
+  metadata-l1-cache.service.ts:41), so a revoked permission or role is never served from it. But `flushEntityCache`
+  (entity-cache-flush.ts:109-134) only INCRs the Redis epochs and never publishes the L1 invalidation message; only
+  `CoreEntityCacheService.invalidate` does (core-entity-cache.service.ts:304). `flushEntityCache` is the migrate-on-start
+  workspace upgrade-block / HWS-cutover `flushBlockCache` (migrate-on-start.ts:470-471), the after-apply bump
+  (migrate-on-start.ts:549) and the operator's `cache:flush entitycache`. A process that keeps running while another one does
+  that (rab-worker while rab-api restarts and migrates, or a second replica) keeps serving its L1 copy of a READY
+  `workspace_schema_resolution` (core-entity-cache.service.ts:230-232) for up to `METADATA_L1_CACHE_TTL_MS` (2 s, at most 5 s).
+  The upgrade-block and cutover refusal (`isUpgradeBlocked` / `cutoverStateRefused`, schema-resolver.service.ts:146) runs only on
+  a fetch, so for that window such a process can still route to a blocked or mid-cutover workspace. The repository treats exactly
+  this as fatal on the Redis layer (a failed bump during a block refuses to serve: `WorkspaceBlockCacheError`, exit 68,
+  migrate-on-start.ts:168-179), and no test covers L1 with a block or cutover. Secondary: the L1 subscriber has no half-open-link
+  probe (RealtimeSubscriber got PING probes in R1), so a silently dead subscription stays "live"; staleness is still bounded by the
+  TTL. L1 saves Redis GETs only, no database statement. Fix before it can be turned on (follow-up, code only): publish an L1
+  clear-all from `flushEntityCache`, plus a test with L1 on across an upgrade block.
+- **Residual risk (the four on):** the trade-offs already accepted per cache are now the default: the D-3 routing trade-off (H50;
+  wrong-tenant protection rests on live membership, row RLS and `core.current_org()`, and a manual registry change needs
+  `cache:flush entitycache`), C1's at-most-60 s entry with liveness still read from PostgreSQL every request (H19), and the
+  display-only core-entity and unread-badge caches (at most their epoch TTL after a missed invalidation). One such display gap
+  is now live by default: the isolated workspace provisioner writes `schema_status = 'READY'` with no Redis access, so an
+  ordinary cached `getMine()` can show a workspace as still being prepared for up to the entity-cache TTL (300 s); the
+  preparation screen's poll reads fresh (`GET /manager-workspaces/me?fresh=1`, `skipCache`), so sign-up is not blocked
+  (manager-workspace-fresh-poll.integration.spec.ts and its -cache-off twin cover both paths). Display only, never an access decision. Every worker
+  restart and CLI run also runs the session cache's scoped reconnect clear (user-session-cache.service.ts:165), which only
+  deletes: a cost, not a risk. A deploy that wants the
+  old behaviour must now set a switch to `false` explicitly; an environment that omits it gets the cache. `USER_SESSION_SNAPSHOT_CACHE_ENABLED`
+  (owner H47) is not part of this decision and stays off; with C1 on by default, setting it true alone is now accepted at boot.
+- **Tests:** every required gate runs the suites with the four caches on (the code default); isolation and abuse suites
+  (organisation-isolation, workspace-membership-abuse-cases, manager-workspace-abuse-cases, connection-pool-context-isolation, the
+  session suites, and the worker's worker-operations-abuse-cases, H50's gate) run unchanged with them on. Two specs relied on
+  unset meaning off: user-session-cache-performance's OFF leg now sets `false` explicitly, and manager-workspace-fresh-poll now
+  runs its skipCache legs on the default (cached) path, and its uncached leg moved to manager-workspace-fresh-poll-cache-off
+  (its own file, because the environment is frozen per file) with `CORE_ENTITY_CACHE_ENABLED=false`. Integration fixture teardown
+  now also bumps the routing-cache epochs for the workspaces it drops (routing-cache-bump.ts in each package's integration helpers, in every logical Redis database), so a later file sharing the
+  same Redis never reuses a READY route to a dropped schema (the 42P01 failures the cache-on default exposed in ci-worker).
+  The routing-cache census workflow's off leg now also pins `NOTIFICATION_UNREAD_CACHE_ENABLED=false`. No assertion was weakened
+  or removed.
+- **Review M-1 of #636: `AUTH_CONTEXT_CACHE_ENABLED` stays OFF by default (the other four caches on; the owner's answer, H238,
+  is pending).** Three reasons. (1) Known gap A-1: the version vector's role term is `SUM(r.permission_version)` (security-version.service.ts:124) and nothing on
+  `core.user_role` forces a bump, so swapping one held role for another of the same version without `bumpUser` (operator SQL)
+  keeps the cache key and a warm entry keeps the old role's permissions (sc08-permission-cache-equivalence.integration.spec.ts,
+  `test.failing` "BLOCKER A-1"). Code default `false`; `${AUTH_CONTEXT_CACHE_ENABLED:-false}` in production.yml and
+  external-db.yml; unset in the runtime.env template; pinned by env.validation.cache-defaults.spec.ts. It can be turned on once the
+  role term is fingerprinted per role (SQL change, owner approval first). (2) Status without a bump: a user status change that
+  does not bump `core.user.security_version` keeps the cache key, so a warm entry (TTL 900 s) answers 200 where the owner's
+  required denial specs expect 401 on the very next request (auth-layer1-next-request-denials.integration.spec.ts, "a suspended
+  user (status only; sessions untouched)", 6 cases; session-snapshot-cache L1(c)). Every status writer today bumps in the same
+  transaction (manager.service.ts:836, staff.service.ts:986/993, user-deletion.service.ts, containment suspend-test-accounts.ts:203),
+  so with the cache on the guarantee would rest on that convention alone, not on the per-request read. (3) Snapshot interaction: an
+  auth-context hit reports no session deadlines, so the session-snapshot cache (`USER_SESSION_SNAPSHOT_CACHE_ENABLED`, off) never
+  fills and its S6-2 re-check never runs (session-snapshot-cache Bearer and S6-2). These specs are unchanged and pass with the
+  default off; (1) alone would not fix (2) or (3).
+
+## 2026-12-27 — Staff app polls honour a 503's Retry-After as a floor under the backoff (B1, Phase B, owner Q3 approved 2026-12-27 22:40)
+
+- **Surface:** `packages/rab-mobile/lib/core/api/api_client.dart` (a 503 response, or a 503 refresh, now carries its
+  parsed `Retry-After` on `ApiException.retryAfter`; nothing else changes), `lib/core/polling/poll_scheduler.dart`.
+- **Rule:** a poll that fails with 503 and a readable `Retry-After` (RATE_LIMIT_UNAVAILABLE sends 5 s; realtime shutting
+  down; auth unavailable) is still an ordinary failure (same ×2 backoff, same failure count), but the next poll is never
+  earlier than the server's value. The value is untrusted input: floored at 1 s (`parseRetryAfter`) and capped at the
+  scheduler's existing `maxBackoff` (5 min), so a bad or hostile header can neither park polling nor make it faster than
+  the backoff. Any other status, or a 503 without a readable header, keeps the current backoff exactly. 429 handling is
+  unchanged. No limit, retry count or timeout changes; no session is touched (a 503 never signs anyone out, CF-19).
+- **Actor → action → consequence considered:** *a proxy or attacker in the path sends `Retry-After: 999999999` on a 503:*
+  the phone waits at most 5 min (the same as today's backoff ceiling) and then polls; *a short `Retry-After: 1`:* the
+  ordinary backoff applies (never a retry storm); *garbage:* ignored, ordinary backoff.
+- **Tests:** `poll_scheduler_test.dart` (longer wait honoured then cleared by success; shorter one never speeds polling;
+  huge one capped at 5 min; no header, and a 500 with one, keep the ordinary backoff; a later failure drops the old wait;
+  a 429 after a 503 uses its own Retry-After); `api_client_resilience_test.dart` (503 `5` → 5 s; garbage or empty → none;
+  `-3`/`0` → 1 s floor; 500/502 → none; a refresh 503 carries it and keeps the tokens; 429 unchanged).
+- **2027-01-01 update (owner decision 1 Jan 16:00; main merged in):**
+  - *Backoff, unchanged:* doubling factors 2/4/8/16 × the poll interval (30 s → 60/120/240 s, then the 5 min cap),
+    ±20 % jitter, reset by a success; the 503 `Retry-After` is only a floor under that step, capped at the same 5 min.
+  - *P1-C, the renewal path:* a poll whose access token expired refreshes through `ApiClient`'s single-flight
+    `/auth/refresh`. A 503 there throws `ApiException(503, retryAfter)` out of the poll (the same floor applies to the next
+    poll); it never clears a token and never calls `onSessionExpired` (only 401/403 on the refresh ends a session), and
+    the poll request is not replayed, so one poll sends at most one refresh. The realtime make-before-break refresh
+    (`refreshAccessTokenAhead`) keeps its current stream on a 5xx and tries again at most once per half token lifetime.
+    The realtime 401 path (`_refreshOnceThenRetry`) stops realtime for that session on any refresh failure, including a
+    503; that is unchanged here and polling carries on (noted to the lead, not in this PR).
+  - *Reference re-check (behaviour only, no code copied):* matrix-js-sdk `calculateRetryBackoff` backs off
+    `1000 × 2^attempt` (2/4/8/16 s, then gives up) and, for a rate-limit error, waits the server's `Retry-After`
+    (header first, seconds or HTTP-date; an unreadable value falls back to the computed backoff). element-android
+    `executeRequest` waits the server's retry delay on a limit error and gives up if it exceeds its own maximum. Crewflow
+    keeps polling (it never gives up), so it waits max(backoff step, server value), with the server value capped at the
+    existing 5 min maximum, and never retries earlier than the server asked. Matrix applies this only to 429 /
+    `M_LIMIT_EXCEEDED`; Crewflow also applies it to a 503, because RFC 9110 §10.2.3 defines `Retry-After` on 503.
+  - *New tests:* `api_client_resilience_test.dart` (a 503 HTTP-date → the time until it, a past date → 1 s, `1.5`
+    → none; a refresh 503 with seconds or an HTTP-date carries the wait, one refresh only, no sign-out, tokens kept);
+    `poll_scheduler_test.dart` (six 503s with a 5 s `Retry-After` → 60/120/240/300/300/300 s; a 100 s value lifts only
+    step 1; exactly 5 min honoured, longer capped at 5 min).
+  - *Catch-up runs inside the window (same class as the web gap found on #597; lead decision 1 Jan):* becoming visible
+    again (`setVisible(true)`) or returning to the foreground (`refreshOnResume`) used to run the poll at once, even
+    inside a 429 or 503 `Retry-After` window. Now a window opens at the failure for the server's value (capped at 5 min)
+    and such a trigger is deferred to the moment it closes (once, and only if the screen is still visible and in the
+    foreground). A success, or a failure without a readable value, closes it. Tests: visible inside a 503 window, resume
+    inside a 429 window, hidden again before it closes, no window without a header, pull to refresh still runs now.
+  - *Known limits, not in this PR:* (1) `schedule_clock_screen.dart` does its own resume refresh (offers, attendance,
+    history, team; `refreshOnResume: false`) with no view of any window: an attendance screen, so it goes after the
+    deploy with the owner. (2) Pull to refresh (`refreshNow` and the screens' `onRefresh`) is the person's own action and
+    still sends inside a window. (3) Realtime-event refreshes (`realtimeRefreshesFor`) call the providers' reads whatever
+    a poll's window says. (4) Offline sync waits out a 429 `Retry-After` but not a 503's (the same as the iPhone G3; sent
+    to the owner as H240). (5) `VenueManagerShell` (`venue_manager_screens.dart:263-270`) runs its own full
+    `VenueManagerProvider.refresh` on resume through a `ResumeGate`, outside any poll's window. (6) `ShiftStatusControl`
+    (`shift_status_control.dart:35`, audit F3) reloads `/offers/mine` on resume through its own `ResumeGate`, outside any
+    window. `ApiClient` itself has no 5xx retry layer: its only replay is one refresh-and-retry on a 401.
+  - *Window-close jitter:* the deferred catch-up run waits the server's value (capped at 5 min) plus 0 to +20 %, never
+    less, so the phones of one venue that were all deferred do not catch up in the same second. The 5 min cap and the
+    2^failures ladder are unchanged. Test: random 0 / .5 / .999999 run at 90 / 99 / 108 s for a 90 s `Retry-After`.

@@ -108,6 +108,10 @@ async function main() {
     );
     await q(`SELECT set_config('rab.organisation_id', $1, true), set_config('rab.user_id', $2, true), set_config('rab.workspace_id', $3, true)`, [org, owner, ws]);
     const prov = (await one(`SELECT core.provision_workspace($1) AS outcome`, [ws])).outcome;
+    // §84 C5: the staffing rows (job roles, venues, staff, shifts, assignments, offers, attendance) go to the workspace's own
+    // schema; the old core copies are dropped. Its name is derived from the workspace id (tenant/workspace-schema-name.ts).
+    const W = `workspace_${ws.replace(/-/g, '')}`;
+    if (prov !== 'READY' && prov !== 'ALREADY_READY') throw new Error(`workspace ${ws}: provision_workspace returned ${prov}`);
     const member = (uid) => q(`INSERT INTO core.workspace_membership (organisation_id, user_id, workspace_id, status, source) VALUES ($1, $2, $3, 'active', 'write_path')`, [org, uid, ws]);
     await q(`INSERT INTO core.manager_profile (id, organisation_id, user_id, type, workspace_id) VALUES ($1, $2, $3, 'ceo', $4)`, [uuid(), org, ceo, ws]);
     await member(ceo);
@@ -119,7 +123,7 @@ async function main() {
     const jobRoles = [];
     for (const [name, rate] of [['Bartender', 1250], ['Waiter', 1150], ['Chef', 1500], ['Porter', 1100]]) {
       const id = uuid();
-      await q(`INSERT INTO core.job_role (id, organisation_id, workspace_id, name, default_rate_pence, created_by) VALUES ($1, $2, $3, $4, $5, $6)`, [id, org, ws, name, rate, owner]);
+      await q(`INSERT INTO "${W}".job_role (id, organisation_id, workspace_id, name, default_rate_pence, created_by) VALUES ($1, $2, $3, $4, $5, $6)`, [id, org, ws, name, rate, owner]);
       jobRoles.push({ id, rate });
     }
     const venueCount = 3 + (o % 3);
@@ -127,7 +131,7 @@ async function main() {
     for (let v = 0; v < venueCount; v++) {
       const id = uuid();
       await q(
-        `INSERT INTO core.venue (id, organisation_id, workspace_id, name, type, address, lat, lng, geofence_radius_m, enforce_geofence, status, created_by)
+        `INSERT INTO "${W}".venue (id, organisation_id, workspace_id, name, type, address, lat, lng, geofence_radius_m, enforce_geofence, status, created_by)
          VALUES ($1, $2, $3, $4, 'hotel', $5, $6, $7, 200, false, 'active', $8)`,
         [id, org, ws, `Venue ${pad(o)}-${v + 1}`, JSON.stringify({ line1: `${v + 1} Example Street`, city: 'London', postcode: 'E1 1AA' }), 51.5 + v * 0.01, -0.12 + o * 0.001, owner],
       );
@@ -138,7 +142,7 @@ async function main() {
       const u = await mkUser(`venuemanager${i}@${dom}`, 'Vic', `VenueMgr${pad(o)}${i}`, 'venue_manager');
       const mp = uuid();
       await q(`INSERT INTO core.manager_profile (id, organisation_id, user_id, type, workspace_id) VALUES ($1, $2, $3, 'venue', $4)`, [mp, org, u, ws]);
-      await q(`INSERT INTO core.manager_venue (organisation_id, manager_profile_id, venue_id, workspace_id) VALUES ($1, $2, $3, $4)`, [org, mp, venues[(i - 1) % venues.length], ws]);
+      await q(`INSERT INTO "${W}".manager_venue (organisation_id, manager_profile_id, venue_id, workspace_id) VALUES ($1, $2, $3, $4)`, [org, mp, venues[(i - 1) % venues.length], ws]);
       await member(u);
       vms.push(u);
     }
@@ -149,7 +153,7 @@ async function main() {
       const jr = jobRoles[i % jobRoles.length];
       const sp = uuid();
       await q(
-        `INSERT INTO core.staff_profile (id, organisation_id, user_id, staff_ref, created_by, workspace_id, employment_status, job_role_id, default_pay_rate_pence)
+        `INSERT INTO "${W}".staff_profile (id, organisation_id, user_id, staff_ref, created_by, workspace_id, employment_status, job_role_id, default_pay_rate_pence)
          VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8)`,
         [sp, org, u, `CA${pad(o)}-${pad(i, 3)}`, owner, ws, jr.id, jr.rate],
       );
@@ -158,7 +162,7 @@ async function main() {
 
     // Shifts: PAST_DAYS completed days, today, FUTURE_DAYS upcoming; SHIFTS_PER_DAY per day, 3-5 staff each.
     let nShift = 0, nAssign = 0, nOffer = 0, nAtt = 0;
-    const offerSql = `INSERT INTO core.job_offer (id, organisation_id, shift_assignment_id, staff_profile_id, status, sent_at, expires_at, responded_at, estimated_pay_pence, created_by, workspace_id, staff_accepted_at, manager_confirmed_at, confirmed_by, decline_reason)
+    const offerSql = `INSERT INTO "${W}".job_offer (id, organisation_id, shift_assignment_id, staff_profile_id, status, sent_at, expires_at, responded_at, estimated_pay_pence, created_by, workspace_id, staff_accepted_at, manager_confirmed_at, confirmed_by, decline_reason)
                       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`;
     for (let d = -PAST_DAYS; d <= FUTURE_DAYS; d++) {
       let cursor = ((d + PAST_DAYS) * 7) % STAFF_PER_ORG;
@@ -182,7 +186,7 @@ async function main() {
         const status = past ? 'completed' : draft ? 'draft' : filled >= required ? 'fully_filled' : filled > 0 ? 'partially_filled' : plan.some((p) => p === 'offered') ? 'offered' : 'open';
         const shift = uuid();
         await q(
-          `INSERT INTO core.shift (id, organisation_id, venue_id, job_role_id, starts_at, ends_at, break_minutes, required_count, filled_count, pay_rate_pence, status, created_by, workspace_id, published_at, created_at)
+          `INSERT INTO "${W}".shift (id, organisation_id, venue_id, job_role_id, starts_at, ends_at, break_minutes, required_count, filled_count, pay_rate_pence, status, created_by, workspace_id, published_at, created_at)
            VALUES ($1,$2,$3,$4,$5,$6,30,$7,$8,$9,$10,$11,$12,$13,$14)`,
           [shift, org, venues[j % venues.length], jr.id, at(start), at(end), required, draft ? 0 : filled, jr.rate, status, owner, ws, draft ? null : at(start - 7 * DAY), at(start - 8 * DAY)],
         );
@@ -196,7 +200,7 @@ async function main() {
           const asStatus = p === 'completed' ? 'completed' : p;
           const a = uuid();
           await q(
-            `INSERT INTO core.shift_assignment (id, organisation_id, shift_id, staff_profile_id, status, pay_rate_snapshot_pence, assigned_by, confirmed_at, period, workspace_id)
+            `INSERT INTO "${W}".shift_assignment (id, organisation_id, shift_id, staff_profile_id, status, pay_rate_snapshot_pence, assigned_by, confirmed_at, period, workspace_id)
              VALUES ($1,$2,$3,$4,$5,$6,$7, CASE WHEN $5 IN ('confirmed','completed') THEN $8::timestamptz END, tstzrange($9,$10), $11)`,
             [a, org, shift, s.sp, asStatus, jr.rate, managers[j % 2], at(sent + H), at(start), at(end), ws],
           );
@@ -215,7 +219,7 @@ async function main() {
             const worked = 8 * 60 - 30 - late;
             const attStatus = d < -3 ? 'approved' : 'clocked_out';
             await q(
-              `INSERT INTO core.attendance (id, organisation_id, shift_assignment_id, shift_id, staff_profile_id, workspace_id, clock_in_at, clock_out_at, status, worked_minutes, earned_pence, clock_in_method, clock_out_method, break_minutes, location_verified)
+              `INSERT INTO "${W}".attendance (id, organisation_id, shift_assignment_id, shift_id, staff_profile_id, workspace_id, clock_in_at, clock_out_at, status, worked_minutes, earned_pence, clock_in_method, clock_out_method, break_minutes, location_verified)
                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'staff','manual',30,true)`,
               [uuid(), org, a, shift, s.sp, ws, at(start + late * 60_000), at(end), attStatus, worked, Math.round((jr.rate * worked) / 60)],
             );
@@ -227,15 +231,15 @@ async function main() {
     // Extra expired / withdrawn offers on upcoming shifts (history noise, as a busy roster accumulates).
     const extra = await q(
       `SELECT s.id AS shift_id, s.starts_at, s.ends_at, s.pay_rate_pence, sp.id AS staff_profile_id
-         FROM core.shift s CROSS JOIN LATERAL (
-           SELECT p.id FROM core.staff_profile p WHERE p.organisation_id = s.organisation_id
-              AND NOT EXISTS (SELECT 1 FROM core.shift_assignment x WHERE x.shift_id = s.id AND x.staff_profile_id = p.id)
+         FROM "${W}".shift s CROSS JOIN LATERAL (
+           SELECT p.id FROM "${W}".staff_profile p WHERE p.organisation_id = s.organisation_id
+              AND NOT EXISTS (SELECT 1 FROM "${W}".shift_assignment x WHERE x.shift_id = s.id AND x.staff_profile_id = p.id)
             ORDER BY p.staff_ref DESC LIMIT 1) sp
         WHERE s.organisation_id = $1 AND s.status IN ('open','partially_filled','offered') ORDER BY s.starts_at, s.id LIMIT 30`, [org]);
     for (const [i, r] of extra.entries()) {
       const a = uuid();
       await q(
-        `INSERT INTO core.shift_assignment (id, organisation_id, shift_id, staff_profile_id, status, pay_rate_snapshot_pence, assigned_by, period, workspace_id)
+        `INSERT INTO "${W}".shift_assignment (id, organisation_id, shift_id, staff_profile_id, status, pay_rate_snapshot_pence, assigned_by, period, workspace_id)
          VALUES ($1,$2,$3,$4,$5,$6,$7, tstzrange($8,$9), $10)`,
         [a, org, r.shift_id, r.staff_profile_id, i % 2 ? 'cancelled' : 'withdrawn', r.pay_rate_pence, managers[0], r.starts_at, r.ends_at, ws]);
       nAssign++;

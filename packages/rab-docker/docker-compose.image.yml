@@ -483,11 +483,6 @@ services:
       # EXTERNAL database only: the CA of your provider's server certificate (PG_SSL_CA_CERT_PATH=/run/crewflow/pg-ca.crt in
       # database.env). Unset = an empty file (the bundled db and providers in the system CA store need none).
       - ${CREWFLOW_PG_CA_FILE:-/dev/null}:/run/crewflow/pg-ca.crt:ro
-      # Release 0.7.0, HWS cutover backup (owner rule: no cutover without a verified backup of THIS database, <= 24 h old,
-      # dump re-hashed in full): the operator's backup directory (pre-cutover.dump + marker.json, runbook
-      # docs/release/MIGRATION-AND-ROLLBACK-PLAN.md §4.7), read-only. Unset = an empty file: no marker can be read there, so a
-      # start with anything to copy refuses (NO_BACKUP, nothing copied, those workspaces answer 503) — fail closed.
-      - ${CREWFLOW_HWS_CUTOVER_BACKUP_DIR:-/dev/null}:/run/crewflow/hws-cutover-backup:ro
       # The OpenShip IMPORT GUARD: OpenShip refuses a long-form `type: tmpfs` volume as blocking, so this file can never be
       # imported there (and silently lose the isolation keys). It moved here from the removed operations service (PR 2 of
       # that removal; before that from rab-migrate, O3); staging/verify-image-compose.cjs requires it. image.yml ONLY:
@@ -513,10 +508,6 @@ services:
       # BUG-001, rab-api only (compose.env, never runtime.env, which also reaches rab-worker): the edge Worker's shared
       # secret (packages/rab-edge, Worker secret PROXY_SECRET). Production rab-api refuses to start without it.
       CREWFLOW_EDGE_PROXY_SECRET: ${CREWFLOW_EDGE_PROXY_SECRET:-}
-      # Release 0.7.0: where the HWS cutover reads the backup marker (the read-only mount above). Committed, rab-api only (the
-      # migrate child runs there); the marker itself is checked by the cutover (fields, this database + cluster, age by the
-      # database clock, dump size + sha256).
-      CREWFLOW_HWS_CUTOVER_BACKUP_MARKER: /run/crewflow/hws-cutover-backup/marker.json
       NODE_ENV: production
       RAB_RUNTIME_ENV: production
       # AI (owner decision 2026-11-20: AI wanted in production, Anthropic only; it replaces the former 'false' pin): OFF unless
@@ -526,9 +517,11 @@ services:
       # Turned on, AI also needs ANTHROPIC_API_KEY and the budgets in runtime.env, a platform admin switching the
       # organisation on in Settings -> AI (every organisation starts OFF), and a model the build approves for production.
       AI_ENABLED: ${AI_ENABLED:-false}
-      # Owner answers 2026-12-19 R6: the notification unread-count cache stays OFF in every compose file (the switch arrives
-      # with PR #439; an unknown key is ignored until then).
-      NOTIFICATION_UNREAD_CACHE_ENABLED: ${NOTIFICATION_UNREAD_CACHE_ENABLED:-false}
+      # Caches (owner 1 Jan 2027 12:30, "caches on by default, like Twenty"): none is committed here, so runtime.env decides
+      # for all of them (the code default is on); a committed line would override runtime.env, which is why
+      # NOTIFICATION_UNREAD_CACHE_ENABLED left this list. Emergency off: that key =false in runtime.env, then RECREATE both
+      # (`$C up -d --force-recreate --no-deps rab-api rab-worker`, $C as in digitalocean/docker-compose.digitalocean.yml;
+      # never `docker compose restart`, which keeps the old environment).
       STORAGE_DRIVER: S3
       STORAGE_KEY_PREFIX: production
       S3_FORCE_PATH_STYLE: "true"
@@ -666,9 +659,11 @@ services:
       RAB_RUNTIME_ENV: production
       # AI: compose.env's AI_ENABLED, default false, the same expression as rab-api (see there).
       AI_ENABLED: ${AI_ENABLED:-false}
-      # Owner answers 2026-12-19 R6: the notification unread-count cache stays OFF in every compose file (the switch arrives
-      # with PR #439; an unknown key is ignored until then).
-      NOTIFICATION_UNREAD_CACHE_ENABLED: ${NOTIFICATION_UNREAD_CACHE_ENABLED:-false}
+      # Caches (owner 1 Jan 2027 12:30, "caches on by default, like Twenty"): none is committed here, so runtime.env decides
+      # for all of them (the code default is on); a committed line would override runtime.env, which is why
+      # NOTIFICATION_UNREAD_CACHE_ENABLED left this list. Emergency off: that key =false in runtime.env, then RECREATE both
+      # (`$C up -d --force-recreate --no-deps rab-api rab-worker`, $C as in digitalocean/docker-compose.digitalocean.yml;
+      # never `docker compose restart`, which keeps the old environment).
       STORAGE_DRIVER: S3
       STORAGE_KEY_PREFIX: production
       S3_FORCE_PATH_STYLE: "true"
@@ -692,6 +687,15 @@ services:
       WORKER_LATE_CLOCK_IN_INTERVAL_SECONDS: "300"
       # Pay-statement dispatch sweep (owner decision 2026-11-11, J1a): identical to rab-api (see its comment there).
       WORKER_SHIFT_STATEMENT_DISPATCH_INTERVAL_SECONDS: "300"
+      # Phase D-1 N1-N4 personal-data retention (owner 2027-01-01 03:05 UTC: purge mode in production from the first deploy).
+      # COMMITTED on the Worker only (the one process that runs the daily retention job), so no env file can switch it by
+      # accident: read notifications 90 d, unread 180 d, ended sessions 30 d, login history 1 year are the code defaults and
+      # the floors (runtime.env may only lengthen them). Every purge runs behind the 10 % guard (per organisation / per run,
+      # fail closed); the one-day override (RETENTION_PURGE_OVERRIDE_DATE + _STEPS) stays unset. The outbox purge is
+      # unchanged (OUTBOX_RETENTION_*: report mode, owner rule).
+      NOTIFICATION_RETENTION_MODE: purge
+      SESSION_RETENTION_MODE: purge
+      LOGIN_HISTORY_RETENTION_MODE: purge
       # What the retired launcher gave the jobs child (H1-M1): HOME a path the process can neither write nor create (Node
       # searches $HOME/.node_modules), temp and XDG caches in its own 0700 tmpfs, and the per-instance heartbeat file.
       HOME: /nonexistent

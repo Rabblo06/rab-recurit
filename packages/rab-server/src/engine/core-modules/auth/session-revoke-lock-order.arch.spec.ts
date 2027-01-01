@@ -89,6 +89,8 @@ function sessionLockOffenders(path: string, text: string): string[] {
   for (const statement of literals.flatMap((literal) => literal.slice(1, -1).split(';'))) {
     if (!FROM_SESSION.test(statement) || !SESSION_LOCK.test(statement)) continue;
     if (path === RENEW_FILE && /WHERE id = \$1 FOR SHARE\s*$/.test(statement)) continue;
+    // The Phase D-1 N3 retention batch, exactly this one statement (owner H236 A, 2027-01-01 08:10).
+    if (path === 'database/typeorm/core/retention-purge-sql.ts' && /^WITH batch AS MATERIALIZED \(\s*SELECT s\.id FROM core\.user_session s[\s\S]*LIMIT p_batch FOR UPDATE SKIP LOCKED\s*\)\s*DELETE FROM core\.user_session o\s+USING batch b\s+WHERE o\.id = b\.id$/.test(statement.trim())) continue;
     out.push(`${path}: ${statement.trim().slice(0, 80).replace(/\s+/g, ' ')}`);
   }
   // TypeORM reads with a `lock:` option: find*(UserSession, { … lock … }) or getRepository(UserSession).find*({ … lock … }).

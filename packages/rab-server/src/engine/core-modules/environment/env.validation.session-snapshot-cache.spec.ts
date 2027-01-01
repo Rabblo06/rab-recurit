@@ -11,17 +11,17 @@ describe('USER_SESSION_SNAPSHOT_CACHE_ENABLED', () => {
     expect(validate({ ...base }).USER_SESSION_SNAPSHOT_CACHE_ENABLED).toBe(false);
   });
 
-  it('true requires USER_SESSION_CACHE_ENABLED=true', () => {
-    expect(() => validate({ ...base, USER_SESSION_SNAPSHOT_CACHE_ENABLED: 'true' })).toThrow(
+  it('true requires USER_SESSION_CACHE_ENABLED=true (C1 is on by default since 1 Jan 2027; C1 switched off refuses)', () => {
+    expect(() => validate({ ...base, USER_SESSION_SNAPSHOT_CACHE_ENABLED: 'true', USER_SESSION_CACHE_ENABLED: 'false' })).toThrow(
       /USER_SESSION_SNAPSHOT_CACHE_ENABLED=true requires USER_SESSION_CACHE_ENABLED=true/,
     );
-    expect(() => validate({ ...base, USER_SESSION_SNAPSHOT_CACHE_ENABLED: 'true', USER_SESSION_CACHE_ENABLED: 'false' })).toThrow(
-      /requires USER_SESSION_CACHE_ENABLED=true/,
-    );
+    // C1 unset = its default (on), so the combination is valid.
+    expect(validate({ ...base, USER_SESSION_SNAPSHOT_CACHE_ENABLED: 'true' }).USER_SESSION_SNAPSHOT_CACHE_ENABLED).toBe(true);
     expect(validate({ ...base, USER_SESSION_SNAPSHOT_CACHE_ENABLED: 'true', USER_SESSION_CACHE_ENABLED: 'true' }).USER_SESSION_SNAPSHOT_CACHE_ENABLED).toBe(true);
   });
 
-  it('C1 alone does not turn it on', () => {
+  it('C1 alone does not turn it on (C1 is on by default; the snapshot cache stays off)', () => {
+    expect(validate({ ...base }).USER_SESSION_CACHE_ENABLED).toBe(true);
     expect(validate({ ...base, USER_SESSION_CACHE_ENABLED: 'true' }).USER_SESSION_SNAPSHOT_CACHE_ENABLED).toBe(false);
   });
 

@@ -4,13 +4,14 @@ import { validate } from './env.validation';
  * C1 session cache, owner decision H19 (2026-12-23): "the Redis cache lasts at most 60 s". USER_SESSION_CACHE_TTL_SECONDS
  * may only shorten the entry TTL: whole seconds 1–60, default 60; anything above 60 (or not a whole number >= 1) refuses
  * to boot, with no override. The service also clamps to its hard-coded 60 s (user-session-cache.service.spec.ts).
- * The cache flag itself stays off by default.
+ * The cache flag itself is ON by default since the owner decision of 1 Jan 2027 12:30 (false is the emergency off).
  */
 const base = { DATABASE_URL: 'postgres://rab:rab@localhost:5432/rab', REDIS_URL: 'redis://localhost:6379', APP_SECRET: 'a'.repeat(32) };
 
 describe('USER_SESSION_CACHE_TTL_SECONDS (owner H19: at most 60 s)', () => {
-  it('defaults: 60 s, and the cache flag stays off', () => {
-    expect(validate({ ...base })).toMatchObject({ USER_SESSION_CACHE_TTL_SECONDS: 60, USER_SESSION_CACHE_ENABLED: false });
+  it('defaults: 60 s, and the cache flag is on (owner 1 Jan 2027 12:30); false still turns it off', () => {
+    expect(validate({ ...base })).toMatchObject({ USER_SESSION_CACHE_TTL_SECONDS: 60, USER_SESSION_CACHE_ENABLED: true });
+    expect(validate({ ...base, USER_SESSION_CACHE_ENABLED: 'false' }).USER_SESSION_CACHE_ENABLED).toBe(false);
   });
 
   it('an empty value keeps the default', () => {

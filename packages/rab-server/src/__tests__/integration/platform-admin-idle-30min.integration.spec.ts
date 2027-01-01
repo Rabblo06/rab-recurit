@@ -1,7 +1,7 @@
 /**
  * The real-time gateway must be ON for the SSE half (heartbeat 5 s, the class's own @Min floor). Set BEFORE any import:
  * ConfigModule validates the environment when it is first loaded (same convention as realtime-gateway.integration.spec.ts).
- * NOTIFICATION_UNREAD_CACHE_ENABLED is deliberately left unset here: the default (false) is what production runs.
+ * NOTIFICATION_UNREAD_CACHE_ENABLED is deliberately left unset here: the default (on since 1 Jan 2027) is what production runs.
  */
 process.env.REALTIME_ENABLED = 'true';
 process.env.REALTIME_HEARTBEAT_INTERVAL_MS = '5000';
