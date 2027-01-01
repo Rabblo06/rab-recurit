@@ -15,11 +15,12 @@ import { BOOTSTRAP_IDENTITY_SQL, BootstrapIdentityFacts, bootstrapIdentityProble
 /**
  * Phase D-1 retention N1-N4 (owner H15 periods, H49 "as listed" 2026-12-26: SQL-REVIEW §93.1-§93.3 + §102 A1 + A2; not A3).
  * Creates the six purge / count functions in core/retention-purge-sql.ts (frozen with this migration). Nothing is deleted
- * here: the daily retention job calls them, and every mode is OFF by default (NOTIFICATION_RETENTION_MODE,
- * SESSION_RETENTION_MODE, LOGIN_HISTORY_RETENTION_MODE).
+ * here: the daily retention job calls them. The code default of every mode is OFF (NOTIFICATION_RETENTION_MODE,
+ * SESSION_RETENTION_MODE, LOGIN_HISTORY_RETENTION_MODE); production switches N1-N4 on through compose (owner 2027-01-01
+ * 03:05 UTC: docker-compose.image.yml commits `purge` on rab-worker).
  *
- * SQL DEVIATION PENDING OWNER (SQL-REVIEW §120 / H104 A): `LEAST(` instead of the approved `pg_catalog.least(` in the N3
- * functions (LEAST is SQL syntax, not a function: the approved spelling fails with 42883 on first call). Draft until answered.
+ * SQL DEVIATION, APPROVED (SQL-REVIEW §120 A / H104 A): `LEAST(` instead of the originally approved `pg_catalog.least(` in
+ * the N3 functions (LEAST is SQL syntax, not a function: that spelling fails with 42883 on first call).
  *
  * Ownership: the two notification functions are SECURITY INVOKER and owned by crewflow (the notification table owner), handed
  * over inside withCrewflowCoreCreate (Phase 0b); the four session / login-history functions are SECURITY DEFINER owned by

@@ -16841,7 +16841,7 @@ no reuse detection.
   - each target function deletes only from its listed tables;
   - its only other write is A2's `notification_inbox_revision` bump;
   - the cascade closure stays inside the list.
-- **Off by default:** `NOTIFICATION_RETENTION_MODE`, `SESSION_RETENTION_MODE` and `LOGIN_HISTORY_RETENTION_MODE` all default to `off`. `report` counts only. The floors (90 / 180 / 30 / 365 d, and unread ≥ read) refuse to boot when broken. The functions refuse anything shorter with 22023, so configuration can only keep data longer. None of the keys is in the compose files or `.env.example`.
+- **Off by default:** `NOTIFICATION_RETENTION_MODE`, `SESSION_RETENTION_MODE` and `LOGIN_HISTORY_RETENTION_MODE` all default to `off`. `report` counts only. The floors (90 / 180 / 30 / 365 d, and unread ≥ read) refuse to boot when broken. The functions refuse anything shorter with 22023, so configuration can only keep data longer. ~~None of the keys is in the compose files or `.env.example`.~~ *Superseded by the 2027-01-01 entry "H222 + D-1 switched on": the production compose files set all three modes to `purge`; the code defaults stay `off`.*
 - **Threats and controls:**
   - *Session resurrection (§93.2, the one that can cause harm):* until USER_SESSION_ENFORCEMENT_CUTOVER, a missing `user_session` row is not a denial. Deleting a revoked or idle-expired session whose refresh family is still live would make that family usable again. Control: the purge keeps every session with a live family (`NOT EXISTS` live refresh token). The regression test proves that such a session older than 30 d is kept and is still not usable afterwards.
   - *A definer that cannot see its probe table fails open:* the same test proves the definer sees `refresh_token`. The N4 test proves it sees `audit_ship_pending`, because a pending row keeps its login_history row.
@@ -16851,7 +16851,7 @@ no reuse detection.
   - *A stale cached inbox (A2):* every purge batch raises each affected inbox revision by exactly 1 in the same statement, so a cached list gets 200, not 304 (tested). A user or organisation delete is unaffected: there is no DELETE trigger.
   - *Two replicas:* each step takes its own session advisory lock, and the definers also serialise each batch.
 - **check-protected-table-writes:** one approved allow-list line, `retention-purge-sql.ts` → `user_session`. It is a ci-security gate change, approved by the owner (H49 "allow-list entry yes, exact module only").
-- **SQL deviation pending the owner (H104 A):** the approved N3 text spells `pg_catalog.least(...)` 4 times. That function does not exist: PL/pgSQL creates the function and then fails every call with 42883 (proved on PG 16/17/18). This PR uses the `LEAST(...)` keyword with identical semantics. It stays a draft until the owner answers.
+- **SQL deviation pending the owner (H104 A):** the approved N3 text spells `pg_catalog.least(...)` 4 times. That function does not exist: PL/pgSQL creates the function and then fails every call with 42883 (proved on PG 16/17/18). This PR uses the `LEAST(...)` keyword with identical semantics. ~~It stays a draft until the owner answers.~~ *Superseded: the owner approved the deviation (SQL-REVIEW §120 A / H104 A), see also the 2027-01-01 entry.*
 - **Residual:** the count functions scan whole tables once a day, which is small today. Unread notifications between 90 and 180 d are rescanned on each batch, which is bounded. A3 (keep sessions named by an attendance device key) was not taken: the owner answered Q-D2 "no", and offline clock-in is off.
 - **Tests:**
   - `retention-purge-functions.integration.spec.ts` covers the catalog and body pins, floors and bounds, dry runs, N1/N2 including the cascade, pointer, revision and 304→200, the N3 resurrection regression including the handoff cascade, N4 including the pending ship row and lockout, abuse 42501, and the migration down/up. It runs on PG 16/17/18 in CI.
@@ -20193,6 +20193,10 @@ reservation was taken on.
     Worker code other than the retention purge deletes from core.notification (`notification-delete-paths.spec.ts` and the
     catalogue proof in `notification-inbox-revision-delete-proof.integration.spec.ts` enforce that), and the purge bumps the
     inbox revision in the same statement (§102 A2).
+  - *Residual risk (BC-01, as for the payroll and holiday-pay worker policies):* `rab.actor_type` is a custom GUC the
+    runtime role can set itself, so injected SQL running as the runtime login inside an organisation-bound transaction
+    could set it to `worker`; once SF-5 lands, that would let it delete that organisation's notifications. No impact today:
+    `notification_tenant` already allows the same DELETE.
   - *Follow-up for #210:* its post-condition expects exactly five policies on core.notification; with this policy it must
     list six (a test-text change on #210, not new SQL) before #210 can merge.
 - **Switch on (owner: "purges ON in production from the first deploy"):** `docker-compose.image.yml` (the DigitalOcean
@@ -20208,7 +20212,7 @@ reservation was taken on.
 
 ### Tests
 - `rab-worker/src/__tests__/integration/personal-data-retention.integration.spec.ts` (new, real PostgreSQL, the real job):
-  N1/N2 deletes only expired rows; the 10 % guard refuses organisation Y (33 %) in the same run while X (8 %) purges, and
+  N1/N2 deletes only expired rows; the 10 % guard refuses organisation Y (its one expired row is over 10 % of its rows) in the same run while X (under 10 %) purges, and
   the override lifts it for that step only; N4's per-run guard refuses a bulk backlog (nothing deleted) and the override then
   deletes only rows > 365 d; N3 keeps live sessions; a full purge-mode run leaves every NEVER_DELETE table (audit_log,
   attendance*, payroll*, ...) in every schema and the `no_show` worker_event rows byte-for-count unchanged; no tenant bound as
