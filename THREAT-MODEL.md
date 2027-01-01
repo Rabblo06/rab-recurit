@@ -20380,7 +20380,7 @@ Reversal:   add the Cloudflare IP rule or Cloudflare Access back.
   is now live by default: the isolated workspace provisioner writes `schema_status = 'READY'` with no Redis access, so an
   ordinary cached `getMine()` can show a workspace as still being prepared for up to the entity-cache TTL (300 s); the
   preparation screen's poll reads fresh (`GET /manager-workspaces/me?fresh=1`, `skipCache`), so sign-up is not blocked
-  (manager-workspace-fresh-poll.integration.spec.ts covers both paths). Display only, never an access decision. Every worker
+  (manager-workspace-fresh-poll.integration.spec.ts and its -cache-off twin cover both paths). Display only, never an access decision. Every worker
   restart and CLI run also runs the session cache's scoped reconnect clear (user-session-cache.service.ts:165), which only
   deletes: a cost, not a risk. A deploy that wants the
   old behaviour must now set a switch to `false` explicitly; an environment that omits it gets the cache. `USER_SESSION_SNAPSHOT_CACHE_ENABLED`
@@ -20389,6 +20389,9 @@ Reversal:   add the Cloudflare IP rule or Cloudflare Access back.
   (organisation-isolation, workspace-membership-abuse-cases, manager-workspace-abuse-cases, connection-pool-context-isolation, the
   session suites, and the worker's worker-operations-abuse-cases, H50's gate) run unchanged with them on. Two specs relied on
   unset meaning off: user-session-cache-performance's OFF leg now sets `false` explicitly, and manager-workspace-fresh-poll now
-  runs its skipCache legs on the default (cached) path and its uncached leg in its own app with `CORE_ENTITY_CACHE_ENABLED=false`.
+  runs its skipCache legs on the default (cached) path, and its uncached leg moved to manager-workspace-fresh-poll-cache-off
+  (its own file, because the environment is frozen per file) with `CORE_ENTITY_CACHE_ENABLED=false`. Integration fixture teardown
+  now also bumps the routing-cache epochs for the workspaces it drops (test-routing-cache-bump.ts), so a later file sharing the
+  same Redis never reuses a READY route to a dropped schema (the 42P01 failures the cache-on default exposed in ci-worker).
   The routing-cache census workflow's off leg now also pins `NOTIFICATION_UNREAD_CACHE_ENABLED=false`. No assertion was weakened
   or removed.
