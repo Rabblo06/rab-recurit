@@ -242,10 +242,8 @@ describe('Part D (review M3): the code structure level drives the gates', () => 
 /**
  * Metadata engine M1 / E2: the reviewed, I/O-free modules a command file may value-import besides its siblings (the standard
  * object sync reaches the database only through the `ctx.query` it is handed). Each one is scanned below with the same rules
- * (plus `node:crypto`, used to derive universal identifiers, and the pure `uuid` package, whose v7 makes new metadata row ids:
- * D-5, owner 2027-01-01). Paths relative to rab-server/src.
+ * (plus `node:crypto`, used to derive universal identifiers and row ids). Paths relative to rab-server/src.
  */
-const APPROVED_MODULE_PACKAGES: readonly string[] = ['node:crypto', 'uuid'];
 const SRC_ROOT = join(__dirname, '..', '..', '..');
 const APPROVED_COMMAND_MODULES = [
   'engine/metadata/standard-objects/standard-object-sync.ts',
@@ -326,10 +324,10 @@ describe('Part D (review Info / N4): source guard on upgrade-commands/**', () =>
     expect(commandFileOffences(`import { x } from '../../../../metadata/standard-objects/other';`, cmd)).toEqual(['value import of ../../../../metadata/standard-objects/other']);
   });
 
-  it('M1 / E2: the approved modules are themselves pure (value imports only of each other, node:crypto and uuid; no driver, Nest, fs or connection)', () => {
+  it('M1 / E2: the approved modules are themselves pure (value imports only of each other and node:crypto; no driver, Nest, fs or connection)', () => {
     const offenders = APPROVED_COMMAND_MODULES.flatMap((rel) => {
       const f = join(SRC_ROOT, rel);
-      return commandFileOffences(readFileSync(f, 'utf8'), f, APPROVED_MODULE_PACKAGES, true).map((o) => `${rel}: ${o}`);
+      return commandFileOffences(readFileSync(f, 'utf8'), f, ['node:crypto'], true).map((o) => `${rel}: ${o}`);
     });
     expect(offenders).toEqual([]);
   });

@@ -20,7 +20,8 @@ import {
   StoredOption,
   validateStandardDefinitions,
 } from './standard-object-plan';
-import { catalogProblems, CatalogColumn, newStandardMetadataRowId } from './standard-object-sync';
+import { newStandardMetadataRowId } from './standard-metadata-row-id';
+import { catalogProblems, CatalogColumn } from './standard-object-sync';
 import { standardUniversalIdentifier } from './standard-universal-identifier';
 
 /** Metadata engine M1 / E2: the standard-object definitions and the pure sync planner (no database). */
@@ -288,10 +289,11 @@ describe('D-5: new metadata rows get UUID v7 ids made in the app; stored rows ke
     for (const u of [...plan.updateObjects, ...plan.updateFields, ...plan.updateOptions]) expect(before.has(u.id)).toBe(true);
   });
 
-  it('the sync defaults to the v7 factory and no longer draws metadata row ids from randomUUID', () => {
-    const src = readFileSync(join(__dirname, 'standard-object-sync.ts'), 'utf8');
-    expect(src).toMatch(/options\.newId \?\? newStandardMetadataRowId\)/);
-    expect(src).toMatch(/import \{ v7 as uuidv7 \} from 'uuid';/);
-    expect(src).not.toMatch(/randomUUID/);
+  it('workspace creation hands the v7 factory to the sync; the pure sync module itself stays on node:crypto', () => {
+    const creation = readFileSync(join(__dirname, 'standard-objects-new-workspace.ts'), 'utf8');
+    expect(creation).toMatch(/newId: newStandardMetadataRowId,/);
+    const sync = readFileSync(join(__dirname, 'standard-object-sync.ts'), 'utf8');
+    expect(sync).not.toMatch(/from ['"]uuid['"]/);
+    expect(sync).toMatch(/import \{ randomUUID \} from 'node:crypto';/);
   });
 });
