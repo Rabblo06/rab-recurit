@@ -145,6 +145,22 @@ describe('503 with Retry-After: a floor under the backoff', () => {
     expect(nextPollDelay(failing(unavailable(String(3 * 24 * 3600))), 15_000, () => 0)).toBe(POLL_MAX_BACKOFF_MS);
   });
 
+  it('an HTTP-date Retry-After is honoured from when the 503 arrived, never earlier', () => {
+    const at = Date.parse('2030-01-01T00:00:00Z');
+    const q = fakeQuery({ status: 'error', error: unavailable('Tue, 01 Jan 2030 00:02:00 GMT'), errorUpdateCount: 1, errorUpdatedAt: at });
+    expect(nextPollDelay(q, 15_000, () => 0)).toBe(120_000); // not the 30 s backoff
+  });
+
+  it('a zero, negative, past-date or unreadable header falls back to the ordinary backoff exactly', () => {
+    const at = Date.parse('2030-01-01T00:00:00Z');
+    for (const v of ['0', '-3', 'Mon, 31 Dec 2029 23:59:00 GMT', 'soon', '1.5', '']) {
+      for (const r of [0, 0.5, 0.999]) {
+        const q = fakeQuery({ status: 'error', error: unavailable(v), errorUpdateCount: 1, errorUpdatedAt: at });
+        expect(nextPollDelay(q, 15_000, () => r)).toBe(jittered(30_000, () => r));
+      }
+    }
+  });
+
   it('no header, or a 500 with one, keeps the ordinary backoff', () => {
     expect(nextPollDelay(failing(unavailable()), 15_000, () => 0.5)).toBe(30_000);
     expect(nextPollDelay(failing(unavailable('90', 500)), 15_000, () => 0.5)).toBe(30_000);

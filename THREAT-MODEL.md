@@ -20499,7 +20499,7 @@ payslip was registered. That time is already shown as the document date and vers
   fills and its S6-2 re-check never runs (session-snapshot-cache Bearer and S6-2). These specs are unchanged and pass with the
   default off; (1) alone would not fix (2) or (3).
 
-## 2026-12-28 — Web console polls honour a 503's Retry-After as a floor under the backoff (B1, Phase B; parity with #576, owner question: does Q3 cover web? NOT approved yet, DRAFT)
+## 2026-12-28 — Web console polls honour a 503's Retry-After as a floor under the backoff (B1, Phase B; parity with #576; owner H164 yes 28 Dec, owner decision 1 Jan 16:00: merge second of the four venue-rush fixes)
 
 - **Surface:** `packages/rab-front/src/shared/lib/polling.ts` only (`unavailableRetryAfterMs`, `plannedDelay`,
   `nextPollDelay`, `insideRetryAfter`). No server, API client, session or limit change.
@@ -20518,5 +20518,17 @@ payslip was registered. That time is already shown as the document date and vers
   → 1 s, 3 days → 5 min, garbage → none, 500/502/429 → none, the 429 reader unchanged; a longer wait honoured then cleared
   by success; a short one never speeds polling and the jittered backoff never lands under it; huge capped; no header and
   a 500 with one keep the ordinary backoff; a later failure without the header drops the old wait; a 429 after a 503 uses
-  its own) and a fake-timer QueryClient case (no poll and no visible catch-up before 90 s). A mutation without the floor
-  fails 5 of them.
+  its own; an HTTP date honoured from when the 503 arrived; 0, negative, a past date and garbage give exactly the ordinary
+  jittered backoff) and a fake-timer QueryClient case (no poll and no visible catch-up before 90 s). A mutation without
+  the floor fails 5 of them.
+- **Backoff (unchanged by this entry):** doubling factors 2/4/8/16 × the poll interval (15 s poll → 30/60/120/240 s), then
+  capped at 5 min, ±20 % jitter; the 503 Retry-After is a floor under that ladder. Not literal 2/4/8/16 s, which would
+  poll faster than the normal interval during an outage (lead, 1 Jan; the owner is asked).
+- **Reference check (1 Jan 2027, Element/Matrix, matrix-js-sdk `develop` 2675f824, read only, no code copied):**
+  `calculateRetryBackoff` (src/http-api/utils.ts) retries 5xx and 429 with 1000·2^attempt ms (2/4/8/16 s) and gives up
+  after the 4th attempt; `HTTPError.getRetryAfterMs` (src/http-api/errors.ts) reads Retry-After as whole seconds or an
+  exact HTTP date and throws on anything else, and `safeGetRetryAfterMs` then falls back to the backoff; the server
+  value is used only for a rate-limit error (429 / `M_LIMIT_EXCEEDED`), with no cap and no clamp of a past date. Ours
+  is stricter where it matters: the value is a floor (never shorter than the backoff, never shorter than the server
+  asked), it also applies to 503, garbage falls back to the backoff as in Matrix, and the untrusted value is capped at
+  5 min (Matrix has no cap). Matrix's sync keep-alive also jitters its retries (5–10 s), as our ±20 % does.
