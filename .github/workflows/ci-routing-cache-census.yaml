@@ -131,10 +131,18 @@ jobs:
           const redisOn = [...new Set(on.results.flatMap((r) => r.redisCommandNames))].sort();
           console.log(`\nRedis commands seen with the routing cache on: ${redisOn.join(', ') || 'none'} (names only).`);
           NODE
+      # Each flag-ON step gets its own, empty Redis database. The test harness drops a finished file's workspace schemas and
+      # deletes their registry rows with raw superuser SQL (fixture-schema-cleanup-environment.ts), behind the application's
+      # back, so the routing cache is never told: a READY resolution cached by an earlier file would route a later file's
+      # cross-workspace scan (the Worker's discovery walks every workspace) into a dropped schema (42P01). Production has no
+      # such writer (no product code deletes a registry row or drops a workspace schema; every state change that can make a
+      # cached route wrong invalidates it, C2). The first run of this workflow (53080712789) hit exactly that in the worker
+      # step, from the server step's workspaces sharing one Redis database.
       - name: Isolation suites with the routing cache ON (server)
         if: success() || failure()
         env:
           WORKSPACE_METADATA_CACHE_ENABLED: 'true'
+          REDIS_URL: redis://127.0.0.1:6379/6
         run: |
           set -euo pipefail
           set -a; source "${RUNNER_TEMP}/test-database.env"; set +a
@@ -147,10 +155,11 @@ jobs:
             --json "--outputFile=${RUNNER_TEMP}/suites/isolation-server.json" || status=$?
           node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));let bad=0;for(const t of r.testResults){const n=s=>t.assertionResults.filter(a=>a.status===s).length;const name=t.name.split(/[\\/]/).pop();console.log(`${t.status==="passed"&&n("passed")>0&&!n("failed")?"OK  ":"FAIL"} ${name} passed=${n("passed")} failed=${n("failed")} skipped=${n("pending")}`);if(t.status!=="passed"||!n("passed")||n("failed"))bad++}console.log(`suites=${r.numTotalTestSuites} failedSuites=${r.numFailedTestSuites} tests=${r.numTotalTests} failed=${r.numFailedTests}`);if(bad||r.numTotalTestSuites!==12)process.exit(1)' "${RUNNER_TEMP}/suites/isolation-server.json" || status=1
           exit $status
-      - name: Worker abuse spec and routing refusals with the routing cache ON (H50's gate)
+      - name: Worker abuse spec with the routing cache ON (H50's gate), alone on an empty Redis database
         if: success() || failure()
         env:
           WORKSPACE_METADATA_CACHE_ENABLED: 'true'
+          REDIS_URL: redis://127.0.0.1:6379/7
         run: |
           set -euo pipefail
           set -a; source "${RUNNER_TEMP}/test-database.env"; set +a
@@ -159,9 +168,26 @@ jobs:
           mkdir -p "${RUNNER_TEMP}/suites"
           status=0
           npx nx run-many -t test -p rab-worker --excludeTaskDependencies --skip-nx-cache --runInBand --testTimeout=180000 --output-style=stream \
-            '--testFile=(worker-operations-abuse-cases|workspace-not-ready-skip|report-email-cancellation-audit)\.integration' \
-            --json "--outputFile=${RUNNER_TEMP}/suites/isolation-worker.json" || status=$?
-          node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));let bad=0;for(const t of r.testResults){const n=s=>t.assertionResults.filter(a=>a.status===s).length;const name=t.name.split(/[\\/]/).pop();console.log(`${t.status==="passed"&&n("passed")>0&&!n("failed")?"OK  ":"FAIL"} ${name} passed=${n("passed")} failed=${n("failed")} skipped=${n("pending")}`);if(t.status!=="passed"||!n("passed")||n("failed"))bad++}console.log(`suites=${r.numTotalTestSuites} failedSuites=${r.numFailedTestSuites} tests=${r.numTotalTests} failed=${r.numFailedTests}`);if(bad||r.numTotalTestSuites!==3)process.exit(1)' "${RUNNER_TEMP}/suites/isolation-worker.json" || status=1
+            '--testFile=worker-operations-abuse-cases\.integration' \
+            --json "--outputFile=${RUNNER_TEMP}/suites/isolation-worker-abuse.json" || status=$?
+          node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));let bad=0;for(const t of r.testResults){const n=s=>t.assertionResults.filter(a=>a.status===s).length;const name=t.name.split(/[\\/]/).pop();console.log(`${t.status==="passed"&&n("passed")>0&&!n("failed")?"OK  ":"FAIL"} ${name} passed=${n("passed")} failed=${n("failed")} skipped=${n("pending")}`);if(t.status!=="passed"||!n("passed")||n("failed"))bad++}console.log(`suites=${r.numTotalTestSuites} failedSuites=${r.numFailedTestSuites} tests=${r.numTotalTests} failed=${r.numFailedTests}`);if(bad||r.numTotalTestSuites!==Number(process.argv[2]))process.exit(1)' "${RUNNER_TEMP}/suites/isolation-worker-abuse.json" 1 || status=1
+          exit $status
+      - name: Worker routing refusals with the routing cache ON
+        if: success() || failure()
+        env:
+          WORKSPACE_METADATA_CACHE_ENABLED: 'true'
+          REDIS_URL: redis://127.0.0.1:6379/8
+        run: |
+          set -euo pipefail
+          set -a; source "${RUNNER_TEMP}/test-database.env"; set +a
+          eval "$(node packages/rab-server/src/database/typeorm/scripts/twenty-test-env.cjs "$OWNER_DB" --source bootstrap)"
+          unset TWENTY_MODE_TESTS CREWFLOW_OWNER_BOOTSTRAP_PASSWORD CREWFLOW_WORKER_BOOTSTRAP_PASSWORD CREWFLOW_APP_BOOTSTRAP_PASSWORD CREWFLOW_BOOTSTRAP_PASSWORD
+          mkdir -p "${RUNNER_TEMP}/suites"
+          status=0
+          npx nx run-many -t test -p rab-worker --excludeTaskDependencies --skip-nx-cache --runInBand --testTimeout=180000 --output-style=stream \
+            '--testFile=(workspace-not-ready-skip|report-email-cancellation-audit)\.integration' \
+            --json "--outputFile=${RUNNER_TEMP}/suites/isolation-worker-routing.json" || status=$?
+          node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));let bad=0;for(const t of r.testResults){const n=s=>t.assertionResults.filter(a=>a.status===s).length;const name=t.name.split(/[\\/]/).pop();console.log(`${t.status==="passed"&&n("passed")>0&&!n("failed")?"OK  ":"FAIL"} ${name} passed=${n("passed")} failed=${n("failed")} skipped=${n("pending")}`);if(t.status!=="passed"||!n("passed")||n("failed"))bad++}console.log(`suites=${r.numTotalTestSuites} failedSuites=${r.numFailedTestSuites} tests=${r.numTotalTests} failed=${r.numFailedTests}`);if(bad||r.numTotalTestSuites!==Number(process.argv[2]))process.exit(1)' "${RUNNER_TEMP}/suites/isolation-worker-routing.json" 2 || status=1
           exit $status
       # The census JSON (statement texts, no parameters; Redis command names, no keys) and the comparison only (the suite
       # results stay on the runner: a failure message can quote fixture data). No API log, no seeded identity.
