@@ -58,7 +58,7 @@ export class CreateShiftAndSendDto extends WithAvailabilityAcknowledgementsDto {
   notes?: string;
 
   @ArrayUnique()
-  @IsUUID('4', { each: true })
+  @IsUUID('all', { each: true })
   @ArrayMinSize(1)
   @ArrayMaxSize(100)
   staffProfileIds!: string[];

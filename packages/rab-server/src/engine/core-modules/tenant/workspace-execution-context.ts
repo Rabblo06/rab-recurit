@@ -41,7 +41,7 @@ export class WorkspaceExecutionContext {
         [ctx.organisationId, ctx.workspaceId, ctx.userId, ctx.role],
       );
       // Organisation context is bound above, so the registry's FORCE RLS can show the row to this organisation only.
-      const schema = await this.schemaResolver.resolve(manager, ctx.workspaceId);
+      const schema = await this.schemaResolver.resolve(manager, ctx.workspaceId, ctx.organisationId);
       // C2-0: recorded for businessTables(manager) (validated). Recruit §8: no search_path statement; names carry the schema.
       return withBusinessSchema(manager, schema, ctx.workspaceId, async () => {
         // C2-1: entity metadata bound to the same (real) schema; businessTables() is recorded on that manager as well.

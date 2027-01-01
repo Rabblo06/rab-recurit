@@ -20244,6 +20244,94 @@ Reversal:   add the Cloudflare IP rule or Cloudflare Access back.
 - **Procedure:** runbook `DEPLOY-RUNBOOK-0102.md` (owner docs) order §7 → §6 immediately → check Admin panel → Admins lists only the owner → continue. A second admin listed = stop, wipe the database, redeploy. The audit log keeps the two first-run entries (`via: first_run`, `via: first_run_signup`) as the record of who signed up and when.
 - **Residual risk:** the window is minutes long on a new hostname that has not been shared; a takeover is detectable at once (Admins list, audit entries) and recoverable because the install holds no data yet.
 
+## 2027-01-01 — D-4: UUID v7 row ids on the 11 busy core tables (owner H51, order 1 Jan 03:10; SQL-REVIEW §103 + §176 parse fix + §176 addendum B (both bodies LANGUAGE plpgsql), owner-approved H231 1 Jan 08:10, subject to the separate security review; branch feat/d4-uuid-v7-busy-tables; core migration UuidV7RowIdDefaults1786725000000)
+
+### What changes
+- New rows in `core.audit_log`, `login_history`, `refresh_token`, `notification`, `push_delivery`, `email_outbox`,
+  `realtime_event`, `worker_event`, `stored_file`, `ai_message` and `ai_usage` get an RFC 9562 version-7 `id` from the
+  column default `core.uuid_v7()` (the native `pg_catalog.uuidv7()` on PostgreSQL 18, a portable body on 16/17, both as LANGUAGE plpgsql).
+  Existing rows keep their ids. Column types, PKs, FKs, indexes, RLS, FORCE and grants are unchanged.
+- The app makes the same kind of id (`newRowId()`, the MIT `uuid` package, exact pin 11.1.1) in the five places where it
+  chooses the id of one of those rows itself: the three pre-auth failure rows of `login_history`
+  (auth.service.ts ×2, oauth-sign-in-flow.service.ts) and the two assistant turn rows of `ai_message`
+  (ai-conversation.service.ts, ai-continuation.service.ts). Each id is bound as a parameter; no statement text changed.
+- `core.uuid_v7()`: LANGUAGE plpgsql (plan cached per session; a SET clause makes a LANGUAGE sql body re-plan on every call on 16/17), NOT SECURITY DEFINER, `search_path = pg_catalog, pg_temp`, no dynamic SQL, no table
+  access, owned by `rab_secure_owner` (NOLOGIN), EXECUTE revoked from PUBLIC and granted to `crewflow_app` and `crewflow`
+  only. `crewflow_app` and `crewflow` cannot redefine it (42501, tested). `crewflow_owner`, the one runtime login,
+  inherits `rab_secure_owner` (owner-login bootstrap, INHERIT TRUE) and so could replace its body, as it could for every
+  `rab_secure_owner` function. That is the existing OWNER-ACCEPTED §2 risk "persistence through roles or definers"
+  (twenty-injection-simulation G-04b), not a new one. A changed body fails the semantic posture check (body hash per major).
+- The ten `@IsUUID('4')` validators are now `@IsUUID()` / `@IsUUID('all', { each: true })`. This keeps the shape check,
+  which is the real control (a non-UUID is still a 400). The version nibble never protected anything. A static spec
+  (uuid-version-neutral.spec.ts) rejects any version-pinned UUID check in non-test server, Worker or @rab/shared code.
+  What the code really accepts (security review L-1): `@IsUUID()` and `'all'` (validator 13.15.35) accept every RFC
+  version 1–8 plus the nil (`00000000-…`) and max (`ffffffff-…`) UUIDs, not only v4 and v7. The owner asked for
+  `@IsUUID()`, and that is what ships. It is safe because every one of these fields is only a tenant-scoped lookup key:
+  a nil, max or other-version value matches no row and takes the normal not-found / zero-match path. No lookup treats a
+  client value as a sentinel. The server's own nil constants (`resource-scope.service.ts` `NO_OWNER`, first-run /
+  onboarding `NIL_UUID`) are never compared with these DTO fields, and `clientRequestId` is unique per conversation, so
+  a nil key can only replay the caller's own turn.
+
+### SECURITY TRADE-OFF (owner-approved H51): a v7 id shows roughly when its row was created
+- Anyone who sees a v7 id can read the millisecond its row was created from its first 48 bits. Random bits fall from
+  122 to 62 for ids the database makes: both bodies (PG18 native and the PG16/17 portable one) use 12 bits for
+  sub-millisecond time. The app helper (`uuid` 11.1.1 `v7()`) has at most 73 unpredictable bits for the first id in a
+  millisecond (a counter seeded randomly each millisecond, plus 42 fresh random bits). A later id in the same millisecond
+  from the same process has only 42 bits that are unknown to someone holding the previous id, because the counter goes up
+  by one (security review L-2).
+- Why this is acceptable: no id of these 11 tables is a secret, a token or a capability. Every read still goes guard →
+  service → org-scoped query → RLS, and a wrong or guessed id gives 404. Guessing a v7 id is still infeasible (62 or
+  more random bits per millisecond; 42 for a next-in-millisecond app id), and knowing one grants nothing. None of these
+  ids authorises anything, so their randomness is not a control. Every row listed already returns its `created_at` to
+  whoever may see it.
+- Kept v4 (random), on purpose, because there the time WOULD matter or the id IS a secret:
+  - `user_session.id` = `refresh_token.family_id` = the JWT `sid` in every access token. A v7 sid would show when the
+    session started to anyone holding a token. It has no default and stays `randomUUID()` (asserted).
+  - The refresh token itself (`randomBytes(32)`, stored hashed), web session cookie, login handoff, invite, reset,
+    email-change, MFA and recovery codes, claim/lease/processing tokens, and the audit pre-auth job-id fallback (a BullMQ
+    job id, not a row id). None of them is a column default of the 11 tables; all unchanged.
+  - `universal_identifier` (metadata v4/v8 CHECK), `worker_due_work.id`, and every small table (user, organisation,
+    venue, roles, ...). The migration's self-check refuses itself if any `universal_identifier` default were touched.
+- Nothing reads time or order out of an id. `created_at` stays the only source of both. The static spec also rejects
+  `uuid_extract_timestamp` in non-test code. Every keyset cursor orders by a timestamp first and uses `id` only as a
+  tie-breaker. `offer-expiry.job.ts` `ORDER BY o.id` is on `job_offer` (a workspace table, not changed here).
+
+### Where a v7 id reaches someone outside the database, and why the creation time is not sensitive there
+| Id | Who sees it | Creation time already visible to them? |
+|---|---|---|
+| `notification.id` | the recipient (list, mark-read by id), realtime payloads | yes: `created_at` is in the same response; the notification is delivered at that time |
+| `stored_file.id` | users allowed to see the file: `/files/:id` download and preview URLs, API bodies (payslips, photos, documents, attendance evidence) | yes: the upload or issue time is shown next to it (`created_at` / version). The URL is not a capability: every request is authenticated and tenant-scoped, and a foreign id gives 404 |
+| `audit_log.id` | platform and organisation admins (audit views, the keyset cursor, exports), the external audit sink | yes: every audit row carries `created_at`; the cursor already encodes the timestamp |
+| `login_history.id` | the external audit sink and collector (dedup key), admin views | yes: the event time is in the same record |
+| `realtime_event.id` | the recipient's client as `eventId` | yes: the event is pushed within seconds of creation |
+| `email_outbox.id` | the email provider as the idempotency key `email-outbox:<id>` | yes: the provider receives the send at that time |
+| `ai_message.id` | the conversation's own user (turn ids) | yes: messages are shown with their time |
+| `refresh_token.id`, `push_delivery.id`, `worker_event.id`, `ai_usage.id` | nobody outside the database and the Worker (internal row ids; the refresh token string is random bytes, not its id) | n/a |
+Doubtful case flagged for the reviewer: none found. A staff member could learn the exact millisecond a file such as a
+payslip was registered. That time is already shown as the document date and version, so this is not a new disclosure.
+
+### Follow-up (not in this change)
+- §103 §A's one-URL bootstrap hook (swap the body in place after a `pg_upgrade` 17→18) was left open for lane s2 with no
+  approved SQL. Until it lands, a database upgraded from 17 to 18 keeps the portable body, which still returns valid v7
+  ids (same layout and the same millisecond sort order as the native one).
+- §103 §C (the four workspace-schema tables: attendance, attendance_correction, job_offer, replacement_request) needs a
+  structure level and regenerated workspace fingerprints, and gets its own SQL draft.
+
+### Tests
+- uuid-v7-sql.spec.ts: the migration emits exactly the approved text (SHA-256 of every block pinned to SQL-REVIEW §103 /
+  §176), changes exactly the 11 defaults, never user_session / worker_due_work / universal_identifier, no definer / PUBLIC.
+- uuid-v7-majors-check.ts (ci-migration-security, PostgreSQL 16, 17 and 18): the same SQL on every major. New rows are
+  v7 (variant 10, embedded ms = insert time, sort by insert order). The 100 existing v4 rows per table keep their ids.
+  8 connections × 2,000 inserts give no duplicates. The body is native on 18 and portable on 16/17; not definer, pinned
+  search_path, no PUBLIC EXECUTE. down() restores gen_random_uuid() and keeps v7 rows.
+- uuid-v7-row-ids.integration.spec.ts (the real chain): the 11 defaults and nothing else; user_session.id /
+  family_id / worker_due_work / universal_identifier / small tables unchanged; a new row in each of the 11 tables gets a
+  v7 id; the runtime login can EXECUTE the function, crewflow_app and crewflow cannot redefine it; abuse case: a row is inserted in each of the 11
+  tables first (visible without RLS), then the runtime login with no tenant context bound reads zero rows from each.
+- new-row-id.spec.ts: v7 ids, unique, ordered; the ten former v4-only validators accept v4 and v7 and still reject
+  junk. uuid-version-neutral.spec.ts: no version-pinned UUID check, no time read from an id, `newRowId()` only at the
+  five reviewed call sites, and the sid / refresh-token generators unchanged.
+
 ## 2027-01-01 — D-5: UUID v7 for app-made ids, like Twenty (owner order 1 Jan 03:10, Part 1; branch feat/d5-uuid-v7-app-ids; app code only, no SQL, no migration)
 
 - **What changes:** two kinds of id that Crewflow already makes in application code now come from `v7()` of the `uuid` package (MIT, 11.1.1, exact pin; already in the lockfile through TypeORM): (1) the `id` of each NEW `core.object_metadata` / `field_metadata` / `field_metadata_option` row written when a workspace is created (`standard-objects-new-workspace.ts` passes `newStandardMetadataRowId` from `standard-metadata-row-id.ts` as the pure sync's `newId` factory; Twenty's object, field and option metadata). The pure sync module and the upgrade-command path keep the node:crypto v4 default, so the reviewed purity rule for command modules is unchanged; a release that later adds a built-in field to an existing workspace writes that row with a v4 id (mixed versions are harmless: nothing reads an id's version or time), and (2) the id of each NEW web sidebar item (`rab-front` `shell/nav-item-id.ts`, `s` + v7, inside the server's `/^[A-Za-z0-9_-]{1,40}$/` item-id rule; Twenty's navigation-menu items). Existing rows and saved items keep their ids (the planner reuses a stored id; saved layouts are read unchanged). `universal_identifier` stays the version-8 derivation.
@@ -20255,3 +20343,158 @@ Reversal:   add the Cloudflare IP rule or Cloudflare Access back.
 - **Not done here (needs SQL, owner first):** roles, role permissions, navigation-layout rows, AI conversations and AI action proposals get their ids from the column DEFAULT through hand-written INSERTs; making those app-made v7 would change SQL text, so they stay v4 until the owner approves the drafted statements (plan-docs d5 note).
 - **Guards unchanged:** the upgrade-command purity scan (`workspace-command-runner.spec.ts`) is byte-identical to main; no approved pure module imports `uuid`.
 - **Tests:** `standard-objects.spec.ts` (v7 + RFC variant for every inserted metadata id, references intact, stored v4 ids kept, v8 universal identifiers, creation wiring), `standard-objects-new-workspace.spec.ts` (workspace creation hands the sync a v7 factory), `standard-objects-new-workspace.integration.spec.ts` (a new workspace's metadata rows are all v7 in Postgres), `navigation-layout.validation.spec.ts` (v4 layout saved before still validates unchanged, v4/v7 mix, v7 record references, over-long ids still refused), `rab-front` `nav-item-id.spec.ts` (format, rule, v4 layout still loads, no inline randomUUID), `app-made-id-v7.spec.ts` (secrets stay random; `@IsUUID()` accepts v7 and v4, refuses a non-UUID).
+
+## 2027-01-01 — D-3: the workspace routing cache is ON by default in production (owner H50 / Q-D5, order 1 Jan 03:05; PR #631; one changed query, SQL-REVIEW §178 approved by the owner 1 Jan 08:10 (H233); `METADATA_L1_CACHE_ENABLED` stays OFF)
+
+- **What changed:** the production defaults only. `WORKSPACE_METADATA_CACHE_ENABLED` is `${WORKSPACE_METADATA_CACHE_ENABLED:-true}` in
+  `docker-compose.production.yml` and `docker-compose.external-db.yml` (the shared optional list, rab-api and rab-worker), and the
+  `runtime.env` template (`env/runtime.env.example`) carries `WORKSPACE_METADATA_CACHE_ENABLED=true` for the DigitalOcean stack
+  (`docker-compose.image.yml` does not commit the switch, so runtime.env decides there). The code default stays `false`
+  (`environment-variables.ts`, `env.validation.strict-booleans.spec.ts`), so tests, development and any stack that does not set it
+  keep the uncached path. Rollback: `WORKSPACE_METADATA_CACHE_ENABLED=false` (compose environment, or runtime.env on DigitalOcean),
+  then restart rab-api and rab-worker. When turning it back ON after time off, first run `cache:flush entitycache --environment production --actor-email <admin> --organisation <uuid>` (while the flag is off no
+  invalidation is written, so an entry cached before the switch-off could otherwise be served for up to 300 s; review N2).
+  Code changed with the review fixes below (LOW-1, LOW-2); one query changed (LOW-2, SQL-REVIEW §178, approved by the owner 1 Jan 08:10, H233; the owner also confirmed the 03:05 order covers H50's "after §6d" condition).
+- **Measured (ci-routing-cache-census.yaml, the statement census, 13 polled requests, median of 5 warm samples):** every cache off
+  169 DB statements, routing cache on 158 (−11, −6.5 %): −1 on each of the 11 requests that bind a workspace (the FORCE-RLS
+  `core.workspace_schema_registry` read), 0 on the two `/auth/capabilities` requests. DB→API bytes −8.1 % (about 350 B per request).
+  Transactions unchanged (24). Redis: +3 GETs per workspace request (routing epoch, kind epoch, the value). Wall time: no measurable
+  change on CI, where PostgreSQL and Redis are both local (247 ms vs 249 ms summed over the 13 medians).
+- **SECURITY TRADE-OFF (D-3, accepted by the owner as H50):**
+  - *Decision:* on a cache hit the registry read is skipped, so the registry's FORCE-RLS refusal (another organisation's GUCs
+    cannot read this workspace's registry row: `registry-missing`) is not a separate layer on that request.
+  - *What still stops wrong-tenant access:* (1) the workspace id comes only from the verified session, and live membership
+    (`resolve_membership_for_session` / `_for_user`) is resolved in PostgreSQL on every request, before the cache; (2) the schema
+    name is derived from the workspace id and compared with the cached name (ST-07), and the module floors are checked on the
+    cached value; (3) FORCE row RLS on every business table; (4) the service's `core.current_org()` predicate. The worker abuse
+    spec proves (3) and (4) with the flag on: the row's own schema bound with another organisation's GUCs advances 0 rows
+    (`worker-operations-abuse-cases.integration.spec.ts`, legs (a), (a') and (b)).
+  - *Staleness:* only READY outcomes are cached, every failure re-reads PostgreSQL, and every product state change that can make
+    a route wrong invalidates after its commit on every replica (C2: provisioning READY/FAILED, organisation suspension via the
+    global routing epoch, upgrade block/unblock and the cutover via the environment-wide epoch bump, ST-07/floor mismatches).
+    No product code deletes a registry row or drops a workspace schema.
+  - *Review fixes (separate security review of #631, PASS-WITH-NITS):*
+    - *LOW-1 (partial Redis failure → stale hit):* `CoreEntityCacheService.readEpoch` read an unreadable epoch as `'0'`, so a failed
+      epoch GET plus a working data GET could serve a `v0` value an invalidation had already made stale (within the 300 s TTL).
+      Now it returns null and `getOrFetch` / `resolveSchema` skip both the cached read and the write-back (PostgreSQL decides).
+      Regression: `workspace-metadata-cache.service.spec.ts` (the kind epoch and the routing epoch GET reject while a v0 value
+      is readable: fetch is called, nothing written).
+    - *LOW-2 (cross-schema write on a hit):* the cache key is the workspace id alone, so a context bound to organisation B with
+      workspace W of organisation A bound W's schema on a hit, and an INSERT with `organisation_id = B` passed `WITH CHECK`.
+      Now the routing read also selects `r.organisation_id`, the cached value stores it, and `SchemaResolverService.resolve`
+      takes the bound organisation (every product caller passes its context's): a hit for another organisation is refused
+      `registry-missing` (404, what the FORCE-RLS read answers) and dropped; a value without an organisation (older image) is
+      re-read from PostgreSQL; a caller that names no organisation never gets a cached value. Tests: the worker abuse spec's
+      write leg (org B's context, org A's cached workspace: refused, 0 rows written; the wrong-org read leg is now
+      `registry-missing` in BOTH modes), `workspace-metadata-cache.integration.spec.ts` (LOW-2 case), and the resolver unit spec
+      (mismatch, case, prefix, older value, no organisation, every product caller passes it).
+  - *Residual risk:* a manual database change to `core.workspace_schema_registry` or a workspace schema made outside the
+    application (operator SQL) is not seen until the entry expires (300 s TTL) or the cache is flushed with `cache:flush entitycache --environment production --actor-email <admin> --organisation <uuid>`. That command
+    bumps every `entitycache` epoch (scoped to that namespace only, it deletes nothing; the only cost is one extra database read
+    per cached kind on the next request); it is CLI only and audited.
+    The failure is closed, not a leak: the derived schema is the same workspace's, so a stale route can only fail (42P01) or hit
+    that workspace's own rows under row RLS. The first CI run showed exactly this with the test harness's raw-SQL cleanup
+    (a Worker discovery cycle failed with 42P01 on a dropped fixture schema). Runbook rule: after any manual registry or schema
+    change, run `cache:flush entitycache --environment production --actor-email <admin> --organisation <uuid>`. `REDIS_URL` stays shared with the migrate-on-start child, so its upgrade-time epoch bumps reach the
+    same cache (review N3, unchanged).
+  - *Reversal:* `WORKSPACE_METADATA_CACHE_ENABLED=false`; before turning it on again, run `cache:flush entitycache --environment production --actor-email <admin> --organisation <uuid>`.
+- **Tests (flag on, ci-routing-cache-census.yaml):** the worker abuse spec alone on an empty Redis database (H50's gate), the
+  server suites workspace-metadata-cache, workspace-routing-every-replica, core-entity-cache, metadata-l1-revocation,
+  organisation-isolation, workspace-membership-abuse-cases, manager-workspace-abuse-cases, connection-pool-context-isolation,
+  workspace-execution-context, workspace-command-runner, workspace-provisioning-owner-flow and storage-cleanup-correctness, and the
+  worker suites workspace-not-ready-skip and report-email-cancellation-audit. This workflow is not a required gate; the required
+  gates keep running the code default (off).
+
+## 2027-01-01 — Caches on by default, like Twenty: four Redis caches default ON, each switch an emergency off; `AUTH_CONTEXT_CACHE_ENABLED` and `METADATA_L1_CACHE_ENABLED` stay OFF (owner decision 1 Jan 12:30; replaces H204; branch feat/cache-defaults-on, on top of #631; no SQL)
+
+- **What changed:** the DEFAULT of four switches, nowhere their logic (AUTH_CONTEXT: see the M-1 point below). `USER_SESSION_CACHE_ENABLED`,
+  `CORE_ENTITY_CACHE_ENABLED`, `WORKSPACE_METADATA_CACHE_ENABLED` and `NOTIFICATION_UNREAD_CACHE_ENABLED` are `true` in the code
+  (`environment-variables.ts`), `${KEY:-true}` in `docker-compose.production.yml` and `docker-compose.external-db.yml` (the shared
+  optional list, rab-api and rab-worker), `NOTIFICATION_UNREAD_CACHE_ENABLED: ${...:-true}` in the qa and local-build compose
+  files, and `KEY=true` in the `runtime.env` template of the DigitalOcean stack. `docker-compose.image.yml` (DigitalOcean) and the
+  development `docker-compose.yml` now commit none of the six: their committed `NOTIFICATION_UNREAD_CACHE_ENABLED` lines were
+  removed, because a compose `environment:` entry overrides the `env_file` (`runtime.env`, `rab-server/.env`) and would have
+  silently defeated that cache's emergency off there. D-3's "the code default stays
+  false" and H204's "session cache off for 2 Jan" are superseded. The integration suites run the code default, so every required
+  gate now exercises the cached paths (before, only the specs that set a switch did). Pinned by
+  `env.validation.cache-defaults.spec.ts` (defaults, each switch off alone, the compose and runtime.env lines),
+  `env.validation.strict-booleans.spec.ts`, `notification-unread-cache-default.spec.ts` and the external-db lint.
+- **Emergency off (runbook):** set that cache's key to `false` in `/etc/crewflow/secrets/runtime.env` (DigitalOcean; the
+  interpolation environment for production.yml / external-db.yml), then RECREATE both services:
+  `docker compose --env-file /etc/crewflow/compose.env -f docker-compose.image.yml -f digitalocean/docker-compose.digitalocean.yml up -d --force-recreate --no-deps rab-api rab-worker`.
+  Never `docker compose restart`: it keeps the old environment, so the cache would silently stay on (security review of #636).
+  One key, one cache, with one exception: while `USER_SESSION_SNAPSHOT_CACHE_ENABLED=true`, switching `USER_SESSION_CACHE_ENABLED`
+  off alone refuses to boot (env.validation.ts:134-135), so set both to `false` (the template leaves the snapshot cache unset,
+  i.e. off, and the pin spec checks that). PostgreSQL is the authority either way and no data migration is needed. Also in
+  DIGITALOCEAN.md §8. Turning `WORKSPACE_METADATA_CACHE_ENABLED` on again after time off: first `cache:flush entitycache --environment
+  production --actor-email <admin> --organisation <uuid>` (D-3, review N2).
+- **H153 with the caches on (unchanged code; now on the default path):**
+  - *Revoke, then delete, with the error surfaced:* `assertSignOutCacheCleared` (sign-out-cache-check.ts:35-39) waits for this
+    request's cache deletes and throws `SignOutCacheNotClearedException` (503 `SIGN_OUT_CACHE_NOT_CLEARED`) when one failed, did
+    not finish or never started. Callers: `AuthService.logout` (auth.service.ts:950, POST /auth/logout) and `ProfileService`
+    (profile.service.ts:86: DELETE /profile/sessions/:familyId, DELETE /profile/sessions, POST /profile/sessions/logout-all).
+    It is a no-op only when `USER_SESSION_CACHE_ENABLED` is false, which is now the emergency-off state, not the default.
+    Specs: logout-cache-not-cleared.spec.ts, profile-sign-out-cache-not-cleared.spec.ts, sign-out-cache-check.spec.ts.
+  - *The re-check after caching:* a miss writes the C1 entry before the liveness check, which runs in PostgreSQL on every request,
+    hit or miss; a refused session deletes the entry again (jwt-auth.guard.ts:330-334, `dropRefusedSessionCacheEntry`). Specs:
+    jwt-auth.guard.session-cache.spec.ts, user-session-redis-cache.integration.spec.ts.
+  - *Redis down means no stale cache:* any Redis error is a miss (user-session-cache.service.ts `get`), and the session-cache gate
+    starts CLOSED at boot (session-cache-reconnect-clear.ts:220-222) and closes on every close/reconnecting/end, so PostgreSQL
+    serves until the scoped clear has finished (`get` checks `sessionCacheGateOpen()`, user-session-cache.service.ts:231-232). The
+    attach runs only while the cache is on (user-session-cache.service.ts:161-172), which is now the default.
+  - *The scoped clear after a reconnect:* SCAN MATCH `crewflow:<NODE_ENV>:usersession:*` and UNLINK in batches, protected key
+    families skipped, never FLUSHDB/FLUSHALL (session-cache-reconnect-clear.ts:74-105). Specs: session-cache-reconnect-clear.spec.ts
+    and session-cache-reconnect-clear.integration.spec.ts.
+- **`METADATA_L1_CACHE_ENABLED` stays OFF (the owner's "if L1 has a known risk, leave only L1 off"). Known risk, found for this
+  decision:** the L1 holds no sessions, auth contexts or per-user or per-role permissions (closed kind list,
+  metadata-l1-cache.service.ts:41), so a revoked permission or role is never served from it. But `flushEntityCache`
+  (entity-cache-flush.ts:109-134) only INCRs the Redis epochs and never publishes the L1 invalidation message; only
+  `CoreEntityCacheService.invalidate` does (core-entity-cache.service.ts:304). `flushEntityCache` is the migrate-on-start
+  workspace upgrade-block / HWS-cutover `flushBlockCache` (migrate-on-start.ts:470-471), the after-apply bump
+  (migrate-on-start.ts:549) and the operator's `cache:flush entitycache`. A process that keeps running while another one does
+  that (rab-worker while rab-api restarts and migrates, or a second replica) keeps serving its L1 copy of a READY
+  `workspace_schema_resolution` (core-entity-cache.service.ts:230-232) for up to `METADATA_L1_CACHE_TTL_MS` (2 s, at most 5 s).
+  The upgrade-block and cutover refusal (`isUpgradeBlocked` / `cutoverStateRefused`, schema-resolver.service.ts:146) runs only on
+  a fetch, so for that window such a process can still route to a blocked or mid-cutover workspace. The repository treats exactly
+  this as fatal on the Redis layer (a failed bump during a block refuses to serve: `WorkspaceBlockCacheError`, exit 68,
+  migrate-on-start.ts:168-179), and no test covers L1 with a block or cutover. Secondary: the L1 subscriber has no half-open-link
+  probe (RealtimeSubscriber got PING probes in R1), so a silently dead subscription stays "live"; staleness is still bounded by the
+  TTL. L1 saves Redis GETs only, no database statement. Fix before it can be turned on (follow-up, code only): publish an L1
+  clear-all from `flushEntityCache`, plus a test with L1 on across an upgrade block.
+- **Residual risk (the four on):** the trade-offs already accepted per cache are now the default: the D-3 routing trade-off (H50;
+  wrong-tenant protection rests on live membership, row RLS and `core.current_org()`, and a manual registry change needs
+  `cache:flush entitycache`), C1's at-most-60 s entry with liveness still read from PostgreSQL every request (H19), and the
+  display-only core-entity and unread-badge caches (at most their epoch TTL after a missed invalidation). One such display gap
+  is now live by default: the isolated workspace provisioner writes `schema_status = 'READY'` with no Redis access, so an
+  ordinary cached `getMine()` can show a workspace as still being prepared for up to the entity-cache TTL (300 s); the
+  preparation screen's poll reads fresh (`GET /manager-workspaces/me?fresh=1`, `skipCache`), so sign-up is not blocked
+  (manager-workspace-fresh-poll.integration.spec.ts and its -cache-off twin cover both paths). Display only, never an access decision. Every worker
+  restart and CLI run also runs the session cache's scoped reconnect clear (user-session-cache.service.ts:165), which only
+  deletes: a cost, not a risk. A deploy that wants the
+  old behaviour must now set a switch to `false` explicitly; an environment that omits it gets the cache. `USER_SESSION_SNAPSHOT_CACHE_ENABLED`
+  (owner H47) is not part of this decision and stays off; with C1 on by default, setting it true alone is now accepted at boot.
+- **Tests:** every required gate runs the suites with the four caches on (the code default); isolation and abuse suites
+  (organisation-isolation, workspace-membership-abuse-cases, manager-workspace-abuse-cases, connection-pool-context-isolation, the
+  session suites, and the worker's worker-operations-abuse-cases, H50's gate) run unchanged with them on. Two specs relied on
+  unset meaning off: user-session-cache-performance's OFF leg now sets `false` explicitly, and manager-workspace-fresh-poll now
+  runs its skipCache legs on the default (cached) path, and its uncached leg moved to manager-workspace-fresh-poll-cache-off
+  (its own file, because the environment is frozen per file) with `CORE_ENTITY_CACHE_ENABLED=false`. Integration fixture teardown
+  now also bumps the routing-cache epochs for the workspaces it drops (routing-cache-bump.ts in each package's integration helpers, in every logical Redis database), so a later file sharing the
+  same Redis never reuses a READY route to a dropped schema (the 42P01 failures the cache-on default exposed in ci-worker).
+  The routing-cache census workflow's off leg now also pins `NOTIFICATION_UNREAD_CACHE_ENABLED=false`. No assertion was weakened
+  or removed.
+- **Review M-1 of #636: `AUTH_CONTEXT_CACHE_ENABLED` stays OFF by default (the other four caches on; the owner's answer, H238,
+  is pending).** Three reasons. (1) Known gap A-1: the version vector's role term is `SUM(r.permission_version)` (security-version.service.ts:124) and nothing on
+  `core.user_role` forces a bump, so swapping one held role for another of the same version without `bumpUser` (operator SQL)
+  keeps the cache key and a warm entry keeps the old role's permissions (sc08-permission-cache-equivalence.integration.spec.ts,
+  `test.failing` "BLOCKER A-1"). Code default `false`; `${AUTH_CONTEXT_CACHE_ENABLED:-false}` in production.yml and
+  external-db.yml; unset in the runtime.env template; pinned by env.validation.cache-defaults.spec.ts. It can be turned on once the
+  role term is fingerprinted per role (SQL change, owner approval first). (2) Status without a bump: a user status change that
+  does not bump `core.user.security_version` keeps the cache key, so a warm entry (TTL 900 s) answers 200 where the owner's
+  required denial specs expect 401 on the very next request (auth-layer1-next-request-denials.integration.spec.ts, "a suspended
+  user (status only; sessions untouched)", 6 cases; session-snapshot-cache L1(c)). Every status writer today bumps in the same
+  transaction (manager.service.ts:836, staff.service.ts:986/993, user-deletion.service.ts, containment suspend-test-accounts.ts:203),
+  so with the cache on the guarantee would rest on that convention alone, not on the per-request read. (3) Snapshot interaction: an
+  auth-context hit reports no session deadlines, so the session-snapshot cache (`USER_SESSION_SNAPSHOT_CACHE_ENABLED`, off) never
+  fills and its S6-2 re-check never runs (session-snapshot-cache Bearer and S6-2). These specs are unchanged and pass with the
+  default off; (1) alone would not fix (2) or (3).

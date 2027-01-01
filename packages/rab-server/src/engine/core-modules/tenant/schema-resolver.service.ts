@@ -61,6 +61,8 @@ export interface RoutingRow {
   migration_error: string | null;
   cutover_state: string | null;
   cutover_active: boolean;
+  /** D-3 review LOW-2: the owning organisation, stored with a cached resolution and compared on every cache hit. */
+  organisation_id?: string;
 }
 
 /** The registry read's select list (the RoutingRow columns). */
@@ -83,7 +85,7 @@ export class SchemaResolverService {
   private async readRoutingRow(manager: EntityManager, workspaceId: string, expected: string): Promise<RoutingRow> {
     const rows: RoutingRow[] = await manager.query(
       // sql-injection-reviewed: ROUTING_COLUMNS_SQL is a code constant (above); the only value is $1
-      `SELECT ${ROUTING_COLUMNS_SQL}
+      `SELECT ${ROUTING_COLUMNS_SQL}, r.organisation_id
          FROM core.workspace_schema_registry r WHERE r.workspace_id = $1`,
       [workspaceId],
     );
@@ -116,10 +118,19 @@ export class SchemaResolverService {
    * ST-07 (T-1): that argument holds only for values THIS code wrote. Redis is not the authority, and the returned name
    * becomes the schema every businessTables() reference and schema-bound entity names. So a cached name is still compared with the name derived from the server-side workspace id, in memory (no
    * round trip): anything else is dropped from the cache and decided from Postgres again, which throws on any mismatch.
+   *
+   * D-3 review LOW-2: the cache key is the workspace id alone, so a hit would otherwise route a context bound to organisation
+   * B into organisation A's workspace schema (the FORCE-RLS registry read that refuses B is skipped on a hit), where an
+   * INSERT with organisation_id = B passes WITH CHECK: a cross-schema write. `organisationId` is the organisation the caller
+   * bound in this transaction (every product caller passes its context's). A cached value whose organisation is not exactly
+   * that one is refused 'registry-missing' (404, what the registry read answers) and dropped; one without an organisation
+   * (written by an older image) is dropped and decided from Postgres. A caller that passes no organisation never gets a
+   * cached value (Postgres only, fail closed).
    */
   async resolve(
     manager: EntityManager,
     workspaceId: string | null | undefined,
+    organisationId?: string | null,
   ): Promise<string> {
     if (!workspaceId) throw new WorkspaceRoutingError('missing-context');
     const expected = workspaceSchemaName(workspaceId);
@@ -138,16 +149,23 @@ export class SchemaResolverService {
       assertCompatibleModuleVersion(moduleVersion);
       // Review C-1a: HWS on and below this code's structure level: refused here, so it is never cached either.
       assertHwsServingLevel(moduleVersion, row.cutover_active);
-      return { schemaName: row.schema_name, schemaVersion: Number(row.schema_version), moduleVersion };
+      return { schemaName: row.schema_name, schemaVersion: Number(row.schema_version), moduleVersion, organisationId: row.organisation_id };
     };
 
-    let resolved = await this.workspaceMetadataCache.resolveSchema(workspaceId, fetch);
+    // LOW-2: without the caller's organisation a cached value cannot be checked, so it is never used.
+    let resolved = organisationId ? await this.workspaceMetadataCache.resolveSchema(workspaceId, fetch) : await fetch();
+    if (organisationId && typeof resolved.organisationId === 'string' && resolved.organisationId.toLowerCase() !== organisationId.toLowerCase()) {
+      // Another organisation's workspace: refused exactly as the registry read refuses it (404), and the entry is dropped.
+      await this.workspaceMetadataCache.invalidate(workspaceId);
+      throw new WorkspaceRoutingError('registry-missing');
+    }
     // A cached value written by another image (no module version, or one below THIS code's floor) is never trusted:
     // drop it and decide from Postgres. A value this code wrote already passed the floor in `fetch`.
     // ST-07: nor is a cached schema name that is not exactly the derived one (planted or corrupted in Redis).
     // Review C-1a: nor one below this code's structure level: it may have been written before the cutover was activated (or
     // by an older image), and the cache does not carry the activation, so Postgres decides (fetch refuses it once active).
     if (
+      (organisationId && typeof resolved.organisationId !== 'string') ||
       resolved.schemaName !== expected ||
       typeof resolved.moduleVersion !== 'number' ||
       resolved.moduleVersion < MIN_COMPATIBLE_WORKSPACE_MODULE_VERSION ||

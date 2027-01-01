@@ -293,12 +293,26 @@ describeIfDb('worker operations abuse cases (integration)', () => {
       // again (clock-out reset to 3 h ago), so a non-zero result would be a real cross-tenant write.
       await withContext(ctx,m=>m.query(`UPDATE ${businessTables(m).attendance} SET clock_out_at=now()-interval '3 hours' WHERE id=$1`,[id]));
       // (a) The real binder with the other organisation's context. HWS on: the registry is FORCE RLS, so the other organisation
-      //     cannot resolve the workspace at all ('registry-missing', nothing runs) — unless the resolution is served from the
-      //     workspace metadata cache (WORKSPACE_METADATA_CACHE_ENABLED, off by default), which binds the row's schema and
-      //     leaves the row to RLS: (b) proves that leg deterministically.
+      //     cannot resolve the workspace at all ('registry-missing', nothing runs). With the workspace metadata cache ON
+      //     (WORKSPACE_METADATA_CACHE_ENABLED) the resolution of this workspace is already cached (ctx resolved it above), and
+      //     since the D-3 review (LOW-2) a hit whose cached organisation is not the bound one is refused the same way: both
+      //     modes give 'registry-missing'. (b) still proves the row-RLS leg on its own.
       const wrongOrg = () => withContext({...ctx,organisationId:randomUUID()},m=>new PostShiftLifecycleService(auditService).advance(m,id));
-      if (!app.get(EnvironmentService).get('WORKSPACE_METADATA_CACHE_ENABLED')) await expect(wrongOrg()).rejects.toMatchObject({ name: WorkspaceRoutingError.name, code: 'registry-missing' });
-      else await expect(wrongOrg().catch((e: unknown) => (e instanceof WorkspaceRoutingError && e.code === 'registry-missing' ? 0 : Promise.reject(e)))).resolves.toBe(0);
+      await expect(wrongOrg()).rejects.toMatchObject({ name: WorkspaceRoutingError.name, code: 'registry-missing' });
+      // (a') D-3 review LOW-2, the write leg: a REAL second organisation's context pointed at this workspace (org B's GUCs, org A's
+      //     workspace id, whose route is cached when the flag is on) must not write into A's schema. Before LOW-2 a cache hit bound
+      //     A's schema and an INSERT with organisation_id = B passed WITH CHECK. Refused before any business SQL, and 0 rows.
+      const other = await seedOrgFixture('postshift-other');
+      const intruder = { organisationId: other.organisationId, workspaceId: ctx.workspaceId, userId: other.managerUserId };
+      const intruderName = `lowtwo-${randomUUID()}`;
+      await expect(withContext(intruder, m => m.query(
+        `INSERT INTO ${businessTables(m).job_role} (organisation_id, name, default_rate_pence, created_by, workspace_id) VALUES ($1, $2, 1500, $3, $4)`,
+        [other.organisationId, intruderName, other.managerUserId, ctx.workspaceId],
+      ))).rejects.toMatchObject({ name: WorkspaceRoutingError.name, code: 'registry-missing' });
+      const [written] = await adminDataSource.query(`SELECT count(*)::int AS n FROM ${JSON.stringify(`workspace_${ctx.workspaceId!.replace(/-/g, '')}`)}.job_role WHERE name = $1`, [intruderName]);
+      expect(written.n).toBe(0);
+      // ...and org A's own context still routes (the refused hit dropped the entry; the next resolve reads Postgres).
+      await expect(withContext(ctx, async m => (await m.query(`SELECT count(*)::int AS n FROM ${businessTables(m).job_role}`))[0].n)).resolves.toBeGreaterThanOrEqual(0);
       // (b) The L3 shape exactly, on the real binding: the row's own workspace schema resolved and bound by runInTenantContext,
       //     then only the identity GUC re-pointed at another organisation (right schema, wrong tenant). RLS and the service's
       //     core.current_org() predicate must hide the row: 0 advanced.

@@ -23,17 +23,22 @@ describe('semantic posture goldens per PostgreSQL major', () => {
     }
   });
 
-  it('majors differ only where the server differs: the MAINTAIN privilege (17+) and the baked fingerprint literal', () => {
+  it('majors differ only where the server differs: the MAINTAIN privilege (17+), the baked fingerprint literal and the uuid_v7 body (18+)', () => {
     const pg16 = new Set(SEMANTIC_GOLDEN_BY_MAJOR[16]);
     for (const major of [17, 18]) {
       const other = new Set(SEMANTIC_GOLDEN_BY_MAJOR[major]);
       const added = [...other].filter((l) => !pg16.has(l));
       const removed = [...pg16].filter((l) => !other.has(l));
       const isProvision = (l: string) => l.startsWith('function|provision_workspace(p_workspace_id uuid)|');
-      expect(added.filter((l) => !isProvision(l))).toEqual(['acl|audit_log|crewflow:MAINTAIN:false']);
+      // D-4 (SQL-REVIEW §103): core.uuid_v7() is the native pg_catalog.uuidv7() wrapper on 18 and the portable body on 16/17;
+      // everything else on its line (owner, invoker, language, volatility, pinned search_path) is the same on every major.
+      const isUuidV7 = (l: string) => l.startsWith('function|uuid_v7()|owner=rab_secure_owner|definer=false|lang=plpgsql|vol=v|strict=false|leakproof=false|config=search_path=pg_catalog, pg_temp|body=');
+      const bodyDiffers = major >= 18 ? 1 : 0;
+      expect(added.filter((l) => !isProvision(l) && !isUuidV7(l))).toEqual(['acl|audit_log|crewflow:MAINTAIN:false']);
       expect(added.filter(isProvision)).toHaveLength(1);
-      expect(removed).toHaveLength(1);
-      expect(removed.every(isProvision)).toBe(true);
+      expect(added.filter(isUuidV7)).toHaveLength(bodyDiffers);
+      expect(removed).toHaveLength(1 + bodyDiffers);
+      expect(removed.every((l) => isProvision(l) || isUuidV7(l))).toBe(true);
     }
   });
 });

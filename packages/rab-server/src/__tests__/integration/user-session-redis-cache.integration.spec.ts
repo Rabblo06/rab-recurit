@@ -681,7 +681,7 @@ describeIfDb('Redis checkpoint — UserSession cache (integration)', () => {
       };
       try {
         const hit = await measure();
-        // Flag off (the default): every cookie request reads PostgreSQL for the lookup.
+        // Flag off (the emergency off; the default is on): every cookie request reads PostgreSQL for the lookup.
         const miss = await (async () => {
           const off = jest.spyOn(cacheService, 'isEnabled').mockReturnValue(false);
           try {

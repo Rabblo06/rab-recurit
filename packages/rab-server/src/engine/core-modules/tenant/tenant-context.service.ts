@@ -376,7 +376,7 @@ export class TenantContextService {
   private resolveSchemaOnPrimary(ctx: AuthContext): Promise<string> {
     return this.dataSource.transaction(async (manager) => {
       await this.bindGucs(manager, ctx, { readOnly: true });
-      return this.schemaResolver.resolve(manager, ctx.workspaceId);
+      return this.schemaResolver.resolve(manager, ctx.workspaceId, ctx.organisationId);
     });
   }
 
@@ -485,8 +485,8 @@ export class TenantContextService {
    * the schema ('core' or exactly the canonical name of ctx.workspaceId) before it is recorded. The enclosing
    * withBusinessSchemaScope puts the entry binding back when the callback settles.
    */
-  private async resolveAndBindWorkspaceSchema(manager: EntityManager, ctx: Pick<AuthContext, 'workspaceId'>): Promise<string> {
-    const schema = await this.schemaResolver.resolve(manager, ctx.workspaceId);
+  private async resolveAndBindWorkspaceSchema(manager: EntityManager, ctx: Pick<AuthContext, 'workspaceId' | 'organisationId'>): Promise<string> {
+    const schema = await this.schemaResolver.resolve(manager, ctx.workspaceId, ctx.organisationId);
     bindBusinessSchema(manager, schema, ctx.workspaceId);
     return schema;
   }

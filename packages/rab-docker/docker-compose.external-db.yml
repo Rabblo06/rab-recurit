@@ -5,7 +5,7 @@
 #
 # STANDALONE: this file includes nothing (OpenShip parses compose files itself and ignores `include:`) and needs no other
 # file. It is docker-compose.production.yml word for word (every service, every value, the pinned release digest, #430's
-# Redis set-up, R6's NOTIFICATION_UNREAD_CACHE_ENABLED=false), WITHOUT the bundled database:
+# Redis set-up, NOTIFICATION_UNREAD_CACHE_ENABLED default true since 1 Jan 2027), WITHOUT the bundled database:
 #   - no `db` service and no crewflow-db-data volume (production.yml has them through docker-compose.bundled-db.yml);
 #   - no crewflow-db-ca volume (the bundled db's CA) and no mount of it, and no internal crewflow-db network (3.4: both are
 #     used only when the database host is the bundled `db`);
@@ -180,21 +180,34 @@ x-crewflow-optional-env: &optional-env
   WORKSPACE_BASE_DOMAIN:
   # Needs WORKSPACE_BASE_DOMAIN.
   WORKSPACE_HOST_ROUTING_ENABLED: ${WORKSPACE_HOST_ROUTING_ENABLED:-false}
-  # -- Redis-backed caches (rollout flags) --
+  # -- Redis-backed caches: ON by default (owner 1 Jan 2027 12:30, "caches on by default, like Twenty"; replaces H204
+  # "session cache off for 2 Jan"). Each switch stays as the EMERGENCY OFF: set that key to false in the interpolation
+  # environment, then RECREATE rab-api and rab-worker (`up -d --force-recreate --no-deps rab-api rab-worker`; never
+  # `docker compose restart`, which keeps the old environment). Turning USER_SESSION_CACHE_ENABLED off while
+  # USER_SESSION_SNAPSHOT_CACHE_ENABLED=true refuses to boot: turn that off too. METADATA_L1_CACHE_ENABLED is the one
+  # exception (stays off, below). --
+  # AUTH_CONTEXT stays OFF (review M-1 of #636; THREAT-MODEL.md): known gap A-1 (an equal-version role swap without
+  # bumpUser keeps the warm key); a status change without a security-version bump is not denied on the next request;
+  # a hit skips the session-snapshot fill and its re-check.
   AUTH_CONTEXT_CACHE_ENABLED: ${AUTH_CONTEXT_CACHE_ENABLED:-false}
-  # C1 session cache: OFF by default (owner H204, 30 Dec 2026: off for the 2 Jan release and the demo; it can be turned on
-  # after). The switch stays: USER_SESSION_CACHE_ENABLED=true turns it on (measured saving H14/H50: -2 statements per web
-  # cookie request on a hit; liveness is still checked in PostgreSQL every request).
-  USER_SESSION_CACHE_ENABLED: ${USER_SESSION_CACHE_ENABLED:-false}
-  CORE_ENTITY_CACHE_ENABLED: ${CORE_ENTITY_CACHE_ENABLED:-false}
-  WORKSPACE_METADATA_CACHE_ENABLED: ${WORKSPACE_METADATA_CACHE_ENABLED:-false}
+  # C1 session cache (measured saving H14/H50: -2 statements per web cookie request on a hit; liveness is still checked in
+  # PostgreSQL every request; a failed sign-out delete answers 503 SIGN_OUT_CACHE_NOT_CLEARED, H153).
+  USER_SESSION_CACHE_ENABLED: ${USER_SESSION_CACHE_ENABLED:-true}
+  CORE_ENTITY_CACHE_ENABLED: ${CORE_ENTITY_CACHE_ENABLED:-true}
+  # D-3 routing cache: ON by default (owner H50 / Q-D5, 1 Jan 2027: on once the census shows a saving and the abuse spec
+  # passes; numbers in PR #631). A hit skips the FORCE-RLS registry read; membership is still resolved live in PostgreSQL
+  # on every request, a hit is tied to its organisation, and row RLS plus core.current_org() still hide another tenant's
+  # rows. Rollback: WORKSPACE_METADATA_CACHE_ENABLED=false. Before turning it on again, and after any manual SQL change to
+  # core.workspace_schema_registry, run `cache:flush entitycache --environment production --actor-email <admin> --organisation <uuid>`.
+  # METADATA_L1_CACHE_ENABLED stays OFF (owner 1 Jan 2027 12:30: "if L1 has a known risk, leave only L1 off"): the upgrade /
+  # block / cutover epoch bump and `cache:flush entitycache` never reach a running process's L1 (THREAT-MODEL.md).
+  WORKSPACE_METADATA_CACHE_ENABLED: ${WORKSPACE_METADATA_CACHE_ENABLED:-true}
   METADATA_L1_CACHE_ENABLED: ${METADATA_L1_CACHE_ENABLED:-false}
   METADATA_L1_CACHE_TTL_MS: ${METADATA_L1_CACHE_TTL_MS:-2000}
   METADATA_L1_CACHE_MAX_ENTRIES: ${METADATA_L1_CACHE_MAX_ENTRIES:-5000}
   METADATA_L1_CACHE_MAX_BYTES: ${METADATA_L1_CACHE_MAX_BYTES:-8388608}
-  # Owner answers 2026-12-19 R6: the notification unread-count cache stays OFF in every compose file (the switch arrives
-  # with PR #439; an unknown key is ignored until then).
-  NOTIFICATION_UNREAD_CACHE_ENABLED: ${NOTIFICATION_UNREAD_CACHE_ENABLED:-false}
+  # Notification unread-count cache: ON by default (owner 1 Jan 2027 12:30, replacing R6 "stays off"); emergency off as above.
+  NOTIFICATION_UNREAD_CACHE_ENABLED: ${NOTIFICATION_UNREAD_CACHE_ENABLED:-true}
   # -- Realtime (OFF; enabling it is a separate owner decision). The interval must be the same on both services (J2). It is
   # the publisher's SAFETY SWEEP (idle-quiet B1): a committed event wakes the publisher through BullMQ within about 1 s. --
   REALTIME_ENABLED: ${REALTIME_ENABLED:-false}

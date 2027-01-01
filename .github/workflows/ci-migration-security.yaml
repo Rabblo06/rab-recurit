@@ -183,6 +183,15 @@ jobs:
           FINGERPRINT_MODE: ci
           FINGERPRINT_ADMIN_URL: ${{ env.OWNER_LOGIN_CHECK_ADMIN_URL }}
 
+      # D-4 (SQL-REVIEW §103 / §176): the exact UuidV7RowIdDefaults1786725000000 SQL on this major, in a throwaway database:
+      # new rows get v7 ids, existing rows keep theirs, native body on 18 / portable on 16-17, no definer, no PUBLIC, down().
+      - name: UUID v7 row-id defaults (D-4) on PostgreSQL ${{ matrix.pg }}
+        if: matrix.scenarios == 'fingerprints'
+        run: |
+          npx ts-node --transpile-only -P packages/rab-server/tsconfig.app.json             packages/rab-server/src/database/typeorm/scripts/uuid-v7-majors-check.ts
+        env:
+          UUID_V7_CHECK_ADMIN_URL: ${{ env.OWNER_LOGIN_CHECK_ADMIN_URL }}
+
       - name: Owner-login lifecycle (${{ matrix.scenarios }}) on PostgreSQL ${{ matrix.pg }}
         if: matrix.scenarios != 'fingerprints'
         run: |

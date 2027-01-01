@@ -4,6 +4,7 @@ import NodeEnvironment from 'jest-environment-node';
 import { Client } from 'pg';
 
 import { DISPOSABLE_TEST_DATABASE_SETTING, resolveIntegrationTestDatabase } from '../../../database/typeorm/core/test-database-guard';
+import { bumpFixtureRoutingCache } from './routing-cache-bump';
 
 /**
  * Part C1 (C1b, CI scale; C1-STATUS.md §7 and the C1b section): the Jest test environment of the integration suites. After a
@@ -55,6 +56,16 @@ async function settleCatalogue(client: Client): Promise<void> {
     );
     if (!rows[0] || rows[0].n === 0) return;
     await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+}
+
+/** After the drops: make every cached route to the dropped workspaces unreachable (routing-cache-bump.ts). Reported, never thrown. */
+async function bumpRoutingCacheAfterDrops(ids: readonly string[]): Promise<void> {
+  try {
+    await bumpFixtureRoutingCache(ids);
+  } catch (error) {
+    const code = (error as { code?: string }).code ?? (error instanceof Error ? error.name : 'unknown');
+    process.stderr.write(`[fixture-schema-cleanup] routing cache not bumped: ${code}\n`);
   }
 }
 
@@ -199,6 +210,8 @@ export default class FixtureSchemaCleanupEnvironment extends NodeEnvironment {
         await client.query(`DELETE FROM core.workspace_schema_registry WHERE workspace_id = $1`, [id]);
       }
       if (ids.size > 0) await settleCatalogue(client);
+      // The routing cache is on by default (owner 1 Jan 2027): the drops above are raw SQL, so bump it (D-3 runbook rule).
+      if (ids.size > 0) await bumpRoutingCacheAfterDrops([...ids]);
     });
   }
 }
