@@ -29,6 +29,10 @@ for (const i of r.intervals ?? []) {
   }
 }
 out();
+out('Publish runs seen during the sweep phase (the Worker\'s lastRealtimeOutboxPublishAt stamp, sampled every 250 ms):');
+out();
+for (const i of r.intervals ?? []) if (i.sweep?.publishRuns) out(`- ${i.interval} s: ${i.sweep.publishRuns.runsSeen} runs, gap between runs ms ${q(i.sweep.publishRuns.gapMs)}`);
+out();
 out('Save-to-receive (wake path, from the moment the PUT was sent):');
 out();
 out('| interval | web | Android | iPhone | PUT latency |');

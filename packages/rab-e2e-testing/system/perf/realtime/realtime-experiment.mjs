@@ -264,6 +264,42 @@ function redisInfo() {
     s.on('error', () => resolve({ at: Date.now(), commands: NaN }));
   });
 }
+/** The Worker's own stamp of its last realtime publish run (rab:worker:stats, Redis db 1), or null. */
+function lastPublishRun() {
+  return new Promise((resolve) => {
+    const s = net.connect(REDIS_PORT, '127.0.0.1');
+    let buf = '';
+    s.setTimeout(2000, () => s.destroy());
+    s.on('connect', () => s.write('SELECT 1\r\nHGET rab:worker:stats lastRealtimeOutboxPublishAt\r\n'));
+    s.on('data', (d) => {
+      buf += d.toString('utf8');
+      if (/^\+OK\r\n(\$-1\r\n|\$\d+\r\n[^\r]*\r\n)/.test(buf)) s.end();
+    });
+    s.on('close', () => resolve(/\$\d+\r\n([^\r]*)\r\n/.exec(buf)?.[1] ?? null));
+    s.on('error', () => resolve(null));
+  });
+}
+/** Samples the publish-run stamp every 250 ms until stopped; returns the observed gaps between runs (ms). */
+function watchPublishRuns() {
+  const seen = [];
+  let last = null;
+  let stopped = false;
+  (async () => {
+    while (!stopped) {
+      const v = await lastPublishRun();
+      if (v && v !== last) {
+        last = v;
+        seen.push(Date.now());
+      }
+      await sleep(250);
+    }
+  })();
+  return () => {
+    stopped = true;
+    const gaps = seen.slice(1).map((t, i) => t - seen[i]);
+    return { runsSeen: seen.length, gapMs: quantiles(gaps) };
+  };
+}
 async function snapshot() {
   const [db, redis] = await Promise.all([dbStats().catch(() => null), redisInfo()]);
   return { at: Date.now(), db, redis, proc: { 'api-a': procSample('api-a'), 'api-b': procSample('api-b'), worker: procSample('worker') } };
@@ -967,11 +1003,12 @@ async function main() {
 
     phase = `i${intervalS}:sweep`;
     a = await snapshot();
+    const stopWatch = watchPublishRuns();
     startSweepPublishers();
     await sleep(SWEEP_S * 1000);
     stopPublishers();
     await sleep(Math.max(10_000, intervalS * 3_000));
-    r.sweep = { ...deliveryReport(phase), load: rates(a, await snapshot()), harnessLoopDelayMs: loopStats(), states: stateCounts() };
+    r.sweep = { ...deliveryReport(phase), publishRuns: stopWatch(), load: rates(a, await snapshot()), harnessLoopDelayMs: loopStats(), states: stateCounts() };
     log(`interval ${intervalS}s sweep: p95 ${r.sweep.deliveryDelayAllMs.p95} ms, delivered ${r.sweep.deliveredPct} %`);
     const { rows: outbox } = await admin.query('SELECT status, count(*)::int AS n FROM core.realtime_event GROUP BY status');
     r.outboxByStatus = Object.fromEntries(outbox.map((x) => [x.status, x.n]));
