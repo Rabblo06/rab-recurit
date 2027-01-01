@@ -252,6 +252,311 @@ void main() {
     poll.dispose();
   });
 
+  group('Q3: a 503 with Retry-After', () {
+    ApiException unavailable(Duration? retryAfter) => ApiException(
+      503,
+      'This is temporarily unavailable.',
+      retryAfter: retryAfter,
+      body: const {'code': 'RATE_LIMIT_UNAVAILABLE'},
+    );
+
+    testWidgets(
+      'waits the server\'s time when it is longer than the backoff, then recovers',
+      (tester) async {
+        final poll = scheduler(random: 0)..start();
+        failWith = unavailable(const Duration(seconds: 90));
+        await tester.pump(interval * .8);
+        expect(runs, hasLength(1));
+        // The ordinary first backoff would be 60 s × 0.8 = 48 s; the server asked for 90 s, so 90 s (+0 jitter).
+        expect(poll.lastDelay, const Duration(seconds: 90));
+        expect(poll.failures, 1, reason: 'still counted as a failure');
+        failWith = null;
+        await tester.pump(const Duration(seconds: 89));
+        expect(runs, hasLength(1), reason: 'still inside Retry-After');
+        await tester.pump(const Duration(seconds: 2));
+        expect(runs, hasLength(2));
+        expect(poll.failures, 0);
+        expect(
+          poll.lastDelay,
+          interval * .8,
+          reason: 'healthy again: normal interval, the 503 wait is gone',
+        );
+        poll.dispose();
+      },
+    );
+
+    testWidgets(
+      'a Retry-After shorter than the backoff never makes polling faster',
+      (tester) async {
+        final poll = scheduler(random: 0)..start();
+        failWith = unavailable(
+          const Duration(seconds: 5),
+        ); // what RabThrottlerGuard sends on RATE_LIMIT_UNAVAILABLE
+        await tester.pump(interval * .8);
+        expect(runs, hasLength(1));
+        expect(
+          poll.lastDelay,
+          interval * 2 * .8,
+          reason: 'the ordinary backoff, unchanged',
+        );
+        poll.dispose();
+      },
+    );
+
+    testWidgets(
+      'a huge Retry-After is capped at maxBackoff (5 min), so a bad header cannot park polling',
+      (tester) async {
+        final poll = scheduler(random: 0)..start();
+        failWith = unavailable(const Duration(days: 3));
+        await tester.pump(interval * .8);
+        expect(runs, hasLength(1));
+        expect(poll.lastDelay, const Duration(minutes: 5));
+        poll.dispose();
+      },
+    );
+
+    testWidgets(
+      'without Retry-After: the ordinary backoff, exactly as before',
+      (tester) async {
+        final poll = scheduler(random: 0)..start();
+        failWith = unavailable(null);
+        await tester.pump(interval * .8);
+        expect(runs, hasLength(1));
+        expect(poll.lastDelay, interval * 2 * .8);
+        poll.dispose();
+      },
+    );
+
+    testWidgets(
+      'another status with a Retry-After (500) is ignored: ordinary backoff',
+      (tester) async {
+        final poll = scheduler(random: 0)..start();
+        failWith = ApiException(
+          500,
+          'Server error.',
+          retryAfter: const Duration(seconds: 90),
+        );
+        await tester.pump(interval * .8);
+        expect(poll.lastDelay, interval * 2 * .8);
+        poll.dispose();
+      },
+    );
+
+    testWidgets('a later failure without Retry-After drops the old 503 wait', (
+      tester,
+    ) async {
+      final poll = scheduler(random: 0)..start();
+      failWith = unavailable(const Duration(seconds: 200));
+      await tester.pump(interval * .8);
+      expect(poll.lastDelay, const Duration(seconds: 200));
+      failWith = unavailable(null);
+      await tester.pump(const Duration(seconds: 200));
+      expect(runs, hasLength(2));
+      expect(
+        poll.lastDelay,
+        interval * 4 * .8,
+        reason: 'second failure: ×4 backoff, no 200 s floor',
+      );
+      poll.dispose();
+    });
+
+    testWidgets(
+      'a long outage of 503s: doubling factors 2/4/8/16 × the poll interval, cap 5 min, the Retry-After only a floor',
+      (tester) async {
+        // random .5 = no jitter. A 5 s Retry-After (RATE_LIMIT_UNAVAILABLE) is below every step, so the steps are unchanged.
+        final poll = scheduler()..start();
+        failWith = unavailable(const Duration(seconds: 5));
+        final delays = <Duration>[];
+        for (var i = 0; i < 6; i++) {
+          await tester.pump(poll.lastDelay!);
+          delays.add(poll.lastDelay!);
+        }
+        expect(delays, [
+          interval * 2,
+          interval * 4,
+          interval * 8,
+          const Duration(minutes: 5), // ×16 = 8 min, capped
+          const Duration(minutes: 5),
+          const Duration(minutes: 5),
+        ]);
+        expect(poll.failures, 6);
+        poll.dispose();
+      },
+    );
+
+    testWidgets(
+      'a Retry-After between two steps lifts only that step; the next failure goes back to the doubling',
+      (tester) async {
+        final poll = scheduler()..start();
+        failWith = unavailable(const Duration(seconds: 100));
+        await tester.pump(poll.lastDelay!);
+        // Step 1 would be 60 s: the server asked for 100 s, so at least 100 s (+ up to 20 % jitter, here +10 %).
+        expect(poll.lastDelay, const Duration(seconds: 110));
+        await tester.pump(poll.lastDelay!);
+        // Step 2 is 120 s, above the 100 s floor: the ordinary step.
+        expect(poll.lastDelay, interval * 4);
+        poll.dispose();
+      },
+    );
+
+    testWidgets(
+      'a Retry-After of exactly 5 min is honoured; anything longer waits 5 min (the existing maxBackoff)',
+      (tester) async {
+        final poll = scheduler(random: 0)..start();
+        failWith = unavailable(const Duration(minutes: 5));
+        await tester.pump(interval * .8);
+        expect(poll.lastDelay, const Duration(minutes: 5));
+        failWith = unavailable(const Duration(minutes: 5, seconds: 1));
+        await tester.pump(poll.lastDelay!);
+        expect(poll.lastDelay, const Duration(minutes: 5));
+        poll.dispose();
+      },
+    );
+
+    testWidgets(
+      'becoming visible inside a 503 Retry-After window waits for the window, then runs once',
+      (tester) async {
+        final poll = scheduler(random: 0)..start();
+        failWith = unavailable(const Duration(seconds: 90));
+        await tester.pump(interval * .8);
+        expect(runs, hasLength(1));
+        failWith = null;
+        poll.setVisible(false);
+        await tester.pump(const Duration(seconds: 10));
+        poll.setVisible(true);
+        await tester.pump(const Duration(seconds: 79));
+        expect(runs, hasLength(1), reason: 'no catch-up run inside the server\'s 90 s');
+        await tester.pump(const Duration(seconds: 2));
+        expect(runs, [PollTrigger.timer, PollTrigger.visible]);
+        expect(poll.failures, 0);
+        await tester.pump(const Duration(seconds: 24));
+        expect(runs, hasLength(3), reason: 'then the normal interval (24 s here), no extra run');
+        poll.dispose();
+      },
+    );
+
+    testWidgets(
+      'the deferred catch-up run gets 0 to +20 % jitter when the window closes, never less than the Retry-After',
+      (tester) async {
+        for (final (random, expected) in [
+          (0.0, const Duration(seconds: 90)),
+          (.5, const Duration(seconds: 99)),
+          (.999999, const Duration(seconds: 108)),
+        ]) {
+          runs.clear();
+          failWith = null;
+          final poll = scheduler(random: random)..start();
+          failWith = unavailable(const Duration(seconds: 90));
+          await tester.pump(poll.lastDelay!);
+          expect(runs, hasLength(1));
+          failWith = null;
+          poll.setVisible(false);
+          poll.setVisible(true);
+          await tester.pump(expected - const Duration(milliseconds: 2));
+          expect(
+            runs,
+            hasLength(1),
+            reason: 'random $random: not before ${expected.inSeconds} s (never below the 90 s Retry-After)',
+          );
+          await tester.pump(const Duration(milliseconds: 4));
+          expect(runs, [PollTrigger.timer, PollTrigger.visible]);
+          poll.dispose();
+        }
+      },
+    );
+
+    testWidgets(
+      'returning to the foreground inside a 429 Retry-After window waits for the window, then runs once',
+      (tester) async {
+        final poll = scheduler(random: 0)..start();
+        failWith = ApiException(
+          429,
+          'Too many requests.',
+          retryAfterSeconds: 60,
+          retryAfter: const Duration(seconds: 60),
+        );
+        await tester.pump(interval * .8);
+        expect(runs, hasLength(1));
+        failWith = null;
+        lifecycle(tester, AppLifecycleState.paused);
+        await tester.pump(const Duration(seconds: 10));
+        lifecycle(tester, AppLifecycleState.resumed);
+        await tester.pump(const Duration(seconds: 49));
+        expect(runs, hasLength(1), reason: 'no resume run inside the server\'s 60 s');
+        await tester.pump(const Duration(seconds: 2));
+        expect(runs, [PollTrigger.timer, PollTrigger.resume]);
+        poll.dispose();
+      },
+    );
+
+    testWidgets(
+      'hidden again before the window closes: nothing runs; visible after it closes runs at once',
+      (tester) async {
+        final poll = scheduler(random: 0)..start();
+        failWith = unavailable(const Duration(seconds: 90));
+        await tester.pump(interval * .8);
+        failWith = null;
+        poll.setVisible(false);
+        poll.setVisible(true);
+        poll.setVisible(false);
+        await tester.pump(const Duration(seconds: 100));
+        expect(runs, hasLength(1), reason: 'hidden when the window closed');
+        poll.setVisible(true);
+        await tester.pump();
+        expect(runs, [PollTrigger.timer, PollTrigger.visible]);
+        poll.dispose();
+      },
+    );
+
+    testWidgets(
+      'a 503 without Retry-After opens no window: becoming visible runs at once, as before',
+      (tester) async {
+        final poll = scheduler(random: 0)..start();
+        failWith = unavailable(null);
+        await tester.pump(interval * .8);
+        failWith = null;
+        poll.setVisible(false);
+        await tester.pump(const Duration(seconds: 1));
+        poll.setVisible(true);
+        await tester.pump();
+        expect(runs, [PollTrigger.timer, PollTrigger.visible]);
+        poll.dispose();
+      },
+    );
+
+    testWidgets(
+      'pull to refresh (refreshNow) inside the window still runs now: it is the person\'s own action',
+      (tester) async {
+        final poll = scheduler(random: 0)..start();
+        failWith = unavailable(const Duration(seconds: 90));
+        await tester.pump(interval * .8);
+        failWith = null;
+        await poll.refreshNow();
+        expect(runs, [PollTrigger.timer, PollTrigger.manual]);
+        poll.dispose();
+      },
+    );
+
+    testWidgets(
+      'a 429 after a 503 uses its own Retry-After (the 429 path is unchanged)',
+      (tester) async {
+        final poll = scheduler(random: 0)..start();
+        failWith = unavailable(const Duration(seconds: 200));
+        await tester.pump(interval * .8);
+        failWith = ApiException(
+          429,
+          'Too many requests.',
+          retryAfterSeconds: 7,
+          retryAfter: const Duration(seconds: 7),
+        );
+        await tester.pump(const Duration(seconds: 200));
+        expect(runs, hasLength(2));
+        expect(poll.lastDelay, const Duration(seconds: 7));
+        poll.dispose();
+      },
+    );
+  });
+
   testWidgets('failures back off ×2 up to 5 min, reset by a success', (
     tester,
   ) async {

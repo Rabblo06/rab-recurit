@@ -37,6 +37,17 @@ enum PollFailure {
         return nil
     }
 
+    /// 503 with a readable `Retry-After` (parsed by `APIError.from`): the
+    /// server's value, never shorter than one second. A floor under the
+    /// ordinary backoff, never a reason to poll sooner (parity with Flutter
+    /// #576). Any other status, or a 503 without the header: nil.
+    static func unavailableFloor(_ error: Error) -> TimeInterval? {
+        if case .server(status: 503, retryAfterSeconds: let seconds?) = error as? APIError {
+            return TimeInterval(max(seconds, 1))
+        }
+        return nil
+    }
+
     /// The identity the poll was started under is gone: stop for good.
     static func endsPolling(_ error: Error) -> Bool {
         (error as? APIError) == .sessionChanged
@@ -169,11 +180,16 @@ final class PollTimerHandle: @unchecked Sendable {
 ///   shell tabs stay mounted at opacity 0, so `onDisappear` alone is not
 ///   visibility);
 /// - one immediate run on returning to the foreground (`refreshOnResume`)
-///   or on becoming visible again;
+///   or on becoming visible again, except inside the server's last 429/503
+///   `Retry-After` wait: the timer is then re-armed for what is left of it
+///   (#598 G2; pull-to-refresh, `refreshNow`, is the person's own action and
+///   is not held back);
 /// - HTTP 429: waits the server's `Retry-After` plus up to +`jitter`, never
 ///   less;
 /// - any other failure: exponential backoff (×2 per consecutive failure,
-///   capped at `maxBackoff`), jittered, reset by the first success;
+///   capped at `maxBackoff`), jittered, reset by the first success. A 503
+///   with a readable `Retry-After` is such a failure too, but the next run is
+///   never earlier than the server's value (capped at `maxBackoff`);
 /// - `identity` (the `APIClient` session generation): when it changes
 ///   (logout / account switch / forced expiry) the scheduler stops for good
 ///   and never runs the task under the new identity. An
@@ -196,6 +212,18 @@ final class PollScheduler: ObservableObject {
     private(set) var failures = 0
     /// The server's last 429 wait, until the next success.
     private(set) var retryAfter: TimeInterval?
+    /// The last 503's `Retry-After` (capped at `maxBackoff`): a floor under
+    /// the backoff until the next success or the next failure without it.
+    private(set) var unavailableFloor: TimeInterval?
+    /// When the server's last 429 / 503 wait ends (on `now`'s clock): a
+    /// visible or resume run before then re-arms for the rest instead of
+    /// running, and no timer fires before it. Cleared by a success; a
+    /// failure without a wait clears it only once it has passed, and a
+    /// shorter wait never replaces a longer one still running.
+    private(set) var serverWaitEnds: TimeInterval?
+    /// That wait's length: the span of the extra jitter after it (as a
+    /// 429's), so phones do not all come back the moment it ends.
+    private var serverWaitLength: TimeInterval = 0
     /// The delay the last armed timer used (tests and diagnostics).
     private(set) var lastDelay: TimeInterval?
     private(set) var isStarted = false
@@ -211,6 +239,10 @@ final class PollScheduler: ObservableObject {
     private var task: (@MainActor (PollTrigger) async throws -> Void)?
     private let random: () -> Double
     private let sleeper: PollSleeper
+    /// Monotonic seconds (tests inject the virtual clock). The live uptime
+    /// clock pauses while the device sleeps, so a wait can only come out
+    /// longer than asked, never shorter.
+    private let now: () -> TimeInterval
     private let flight = SingleFlight()
     private let timer = PollTimerHandle()
 
@@ -220,7 +252,8 @@ final class PollScheduler: ObservableObject {
         maxBackoff: TimeInterval = 300,
         refreshOnResume: Bool = true,
         random: @escaping () -> Double = { Double.random(in: 0..<1) },
-        sleeper: @escaping PollSleeper = PollClock.live
+        sleeper: @escaping PollSleeper = PollClock.live,
+        now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) {
         self.interval = interval
         self.jitter = jitter
@@ -228,6 +261,7 @@ final class PollScheduler: ObservableObject {
         self.refreshOnResume = refreshOnResume
         self.random = random
         self.sleeper = sleeper
+        self.now = now
     }
 
     var isScheduled: Bool { timer.isArmed }
@@ -253,7 +287,8 @@ final class PollScheduler: ObservableObject {
     }
 
     /// The owner's visibility (selected shell tab + on screen). Becoming
-    /// visible runs once immediately (not background traffic).
+    /// visible runs once immediately (not background traffic), unless the
+    /// server's 429/503 wait is still running (then: the rest of that wait).
     func setVisible(_ value: Bool) {
         guard visible != value else { return }
         visible = value
@@ -261,6 +296,7 @@ final class PollScheduler: ObservableObject {
         if !value {
             timer.set(nil)
         } else if foreground {
+            if deferForServerWait() { return }
             Task { await self.run(.visible, queue: false) }
         }
     }
@@ -274,6 +310,7 @@ final class PollScheduler: ObservableObject {
             timer.set(nil)
         } else if visible {
             if refreshOnResume {
+                if deferForServerWait() { return }
                 Task { await self.run(.resume, queue: false) }
             } else {
                 schedule()
@@ -336,6 +373,9 @@ final class PollScheduler: ObservableObject {
                 guard !self.isStopped else { return }
                 self.failures = 0
                 self.retryAfter = nil
+                self.unavailableFloor = nil
+                self.serverWaitEnds = nil
+                self.serverWaitLength = 0
                 self.onSuccess?()
             } catch {
                 guard !self.isStopped else { return }
@@ -358,9 +398,13 @@ final class PollScheduler: ObservableObject {
         if PollFailure.isCancellation(error) { return }
         if let wait = PollFailure.retryAfter(error) {
             retryAfter = wait
+            unavailableFloor = nil
+            holdForServerWait(wait)
         } else {
             retryAfter = nil
             failures += 1
+            unavailableFloor = PollFailure.unavailableFloor(error).map { min($0, maxBackoff) }
+            holdForServerWait(unavailableFloor)
         }
         onError?(error)
     }
@@ -378,13 +422,62 @@ final class PollScheduler: ObservableObject {
             let factor = pow(2.0, Double(min(failures, 20)))
             base = max(min(interval * factor, maxBackoff), interval)
         }
-        return base + base * (random() * 2 - 1) * jitter
+        // A 503's Retry-After above the backoff: that wait, jittered only
+        // later (as a 429's). At or below it: the jittered backoff, but never
+        // under the server's value. It never makes polling sooner.
+        if let floor = unavailableFloor, floor > base {
+            return floor + floor * random() * jitter
+        }
+        let delay = base + base * (random() * 2 - 1) * jitter
+        if let floor = unavailableFloor { return max(delay, floor) }
+        return delay
     }
 
+    /// Starts the server's wait (`wait`, nil = the failure named none). A
+    /// wait still running is never shortened: not by a failure without one,
+    /// nor by a shorter one (#598 Opt-2).
+    private func holdForServerWait(_ wait: TimeInterval?) {
+        let current = now()
+        let running = serverWaitEnds.map { $0 > current } ?? false
+        guard let wait else {
+            if !running { serverWaitEnds = nil }
+            return
+        }
+        if running, let ends = serverWaitEnds, ends >= current + wait { return }
+        serverWaitEnds = current + wait
+        serverWaitLength = wait
+    }
+
+    /// What is left of the server's wait plus up to +`jitter` of its length,
+    /// never less than the server asked (#598 Opt-1); nil once it has passed.
+    private func remainingServerWait() -> TimeInterval? {
+        guard let ends = serverWaitEnds else { return nil }
+        let remaining = ends - now()
+        guard remaining > 0 else { return nil }
+        return remaining + serverWaitLength * random() * jitter
+    }
+
+    /// Inside the server's last 429 / 503 wait: re-arms the timer for the
+    /// rest of it (jittered only later) and returns true, so nothing is sent
+    /// before the server asked (#598 G2, the same rule as web #597). False
+    /// once it has passed.
+    private func deferForServerWait() -> Bool {
+        guard let delay = remainingServerWait() else { return false }
+        arm(after: delay)
+        return true
+    }
+
+    /// The timer never fires inside the server's wait either: a failure
+    /// without one (e.g. a pull-to-refresh) keeps it (#598 Opt-2).
     private func schedule() {
         timer.set(nil)
         guard isActive else { return }
-        let delay = nextDelay()
+        arm(after: max(nextDelay(), remainingServerWait() ?? 0))
+    }
+
+    private func arm(after delay: TimeInterval) {
+        timer.set(nil)
+        guard isActive else { return }
         lastDelay = delay
         let sleeper = self.sleeper
         timer.set(Task { [weak self] in
