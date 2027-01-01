@@ -20506,9 +20506,11 @@ payslip was registered. That time is already shown as the document date and vers
   moved unchanged except for one rule from `App.tsx` into `shared/lib/query/query-retry.ts` (`appQueryRetry`) so specs
   run the real one. No server, API client, session or limit change.
 - **Rule (the same as the staff app's #576):** a poll that fails with 503 and a readable `Retry-After` (seconds or an
-  HTTP date) is still an ordinary failure (same ×2 backoff, same failure count), but no request for that query is sent
-  before the server's value: no quick retry, no poll, no visible-tab catch-up and no back-online refresh. Above the
-  backoff the wait is jittered only later (as a 429's). Any other status, or a 503 without a readable header, keeps
+  HTTP date) is still an ordinary failure (same ×2 backoff, same failure count), but no automatic request from the
+  polling machinery (quick retry, poll, visible-tab catch-up, back-online refresh) is sent before the server's value.
+  Outside that window, and none of it changed by this entry: user-action refreshes (`refreshQuery`); remounts on
+  navigation (`refetchOnMount` / `retryOnMount`); realtime event and reconcile invalidations (`RealtimeProvider.tsx`,
+  the event batch and the reconnect reconciliation). Above the backoff the wait is jittered only later (as a 429's). Any other status, or a 503 without a readable header, keeps
   the current behaviour exactly: the single quick retry about 1 s later, then the ordinary backoff (no default wait,
   unlike 429's 30 s). 429 handling is unchanged, except that a back-online refresh now also waits out a 429's window.
 - **Gap found in review after the 1 Jan main merge (fixed here):** the app-wide `retry` predicate (`App.tsx`) gave
