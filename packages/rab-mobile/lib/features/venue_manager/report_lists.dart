@@ -237,6 +237,12 @@ class _ReportBucketListState extends State<ReportBucketList> {
   }
 }
 
+/// The clock History reads "this month" (its opening period) from. Always
+/// [DateTime.now] in the app; tests pin it so their rows do not depend on
+/// today's date.
+@visibleForTesting
+DateTime Function() venueHistoryClock = DateTime.now;
+
 /// Read every authorized page from both server buckets: outstanding attendance
 /// can exist in both. Never publish a partial count when a page fails.
 Future<List<ReportSummary>> loadCompleteHistory(
@@ -280,7 +286,7 @@ class _HistoryContentState extends State<_HistoryContent> {
   // shift's own summary changed (or after it was opened), never for every
   // shift on every refresh.
   final Map<String, ({String signature, bool approved})> _approval = {};
-  HistoryPeriod _period = HistoryPeriod.month(DateTime.now());
+  HistoryPeriod _period = HistoryPeriod.month(venueHistoryClock());
   int _filter = 0, _generation = 0;
   bool _loading = true;
   String? _error;
@@ -329,9 +335,19 @@ class _HistoryContentState extends State<_HistoryContent> {
           background: background,
         ),
       );
+      // Phase B M6 (#538): the row says itself whether every seat is
+      // reviewed, so no report is read for it. Only a row from a server
+      // without that field falls back to reading its report (as before).
+      for (final r in rows) {
+        final all = r.allStaffReviewed;
+        if (all != null) {
+          _approval[r.shiftId] = (signature: _signature(r), approved: all);
+        }
+      }
       final stale = rows
           .where(
             (r) =>
+                r.allStaffReviewed == null &&
                 _period.contains(r.startsAt) &&
                 _approval[r.shiftId]?.signature != _signature(r),
           )

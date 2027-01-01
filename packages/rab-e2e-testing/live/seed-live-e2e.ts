@@ -195,6 +195,12 @@ async function main(): Promise<void> {
 
   // Completed past work with approved attendance and payroll records, inside the current calendar month (Payroll page).
   const monthStart = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 1));
+  // In the first minutes of a month there is no past time inside it for this work: start clamps to monthStart + 1 min,
+  // end to now - 1 min, so end <= start and the insert broke shift_time_order (main, 2027-01-01T00:01:57Z). Wait (at
+  // most 5 min, once a month) until this month holds a few past minutes, rather than move the rows to last month: the
+  // Payroll page opens on this month.
+  const roomFrom = monthStart.getTime() + 5 * 60_000;
+  if (Date.now() < roomFrom) await new Promise((resolve) => setTimeout(resolve, roomFrom - Date.now() + 1_000));
   const pastStart = (hoursAgo: number) => new Date(Math.max(Date.now() - hoursAgo * H, monthStart.getTime() + 60_000));
   for (const [i, [hoursAgo, venueId, amount]] of ([
     [10, riverside, 9000],
