@@ -127,6 +127,9 @@ describe('Phase D-1 retention switched on: the owner acceptance tests (integrati
   // ------------------------------------------------------------------------------------------- N1/N2 + the per-organisation guard
 
   it('N1/N2 purge deletes only expired notifications; the 10 % guard refuses organisation Y in the same run and deletes nothing there', async () => {
+    // Rows the factory itself may have written for Y (recent, never expired): counted into Y's total.
+    const yBase = Number((await admin.query(`SELECT count(*)::int AS n FROM core.notification WHERE organisation_id = $1`, [managerY.organisationId]))[0].n);
+    expect(yBase).toBeLessThan(7); // so Y's one expired row stays over 10 %
     const x = {
       read100: await note(staffX, 100, true), // expired (read > 90 d)
       unread200: await note(staffX, 200, false), // expired (unread > 180 d)
@@ -135,7 +138,7 @@ describe('Phase D-1 retention switched on: the owner acceptance tests (integrati
     };
     const xRecent: string[] = [];
     for (let i = 0; i < 20; i += 1) xRecent.push(await note(staffX, 1, i % 2 === 0)); // 2 of 24 = 8.3 %: allowed
-    const y = { read100: await note(staffY, 100, true), recent1: await note(staffY, 1, true), recent2: await note(staffY, 2, false) }; // 1 of 3 = 33 %
+    const y = { read100: await note(staffY, 100, true), recent1: await note(staffY, 1, true), recent2: await note(staffY, 2, false) }; // 1 of (yBase + 3) > 10 %
 
     const reports = await run(only('notifications'));
     const step = stepOf(reports, 'notifications');
@@ -147,7 +150,7 @@ describe('Phase D-1 retention switched on: the owner acceptance tests (integrati
     expect(await noteExists(x.read89)).toBe(true);
     for (const id of xRecent) expect(await noteExists(id)).toBe(true);
     // Per organisation, fail closed: Y's share is over 10 %, so nothing of Y's is deleted, not even the expired row.
-    expect(step.refusals).toContainEqual({ scope: 'organisation', reason: 'share', candidates: 1, total: 3, period: 'read 90 d / unread 180 d' });
+    expect(step.refusals).toContainEqual({ scope: 'organisation', reason: 'share', candidates: 1, total: yBase + 3, period: 'read 90 d / unread 180 d' });
     for (const id of Object.values(y)) expect(await noteExists(id)).toBe(true);
     expect(stepOf(reports, 'sessions')).toMatchObject({ status: 'skipped', skipped: 'disabled' });
     expect(stepOf(reports, 'login-history')).toMatchObject({ status: 'skipped', skipped: 'disabled' });
