@@ -2,7 +2,7 @@ import type { ExecutionContext, Type } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import jwt from 'jsonwebtoken';
 
-import { AccessTokenService } from '../auth/token/services/access-token.service';
+import { AccessTokenService, DERIVED_JWT_KID } from '../auth/token/services/access-token.service';
 import type { EnvironmentService } from '../environment/environment.service';
 import { rabThrottlerOptions } from './throttler-options.factory';
 import { RateLimitRequired } from './rab-throttler.guard';
@@ -77,7 +77,12 @@ describe('resolveThrottleTracker (venue Wi-Fi: per address + verified user)', ()
     });
 
     it('an unsigned (alg none) token with a chosen sub counts per address', () => {
-      const none = jwt.sign({ sub: USER_A, iss: 'crewflow', aud: 'crewflow-api' }, '', { algorithm: 'none' });
+      // Everything a real access token carries (issuer, audience, the signing kid) except a signature, so only the pinned
+      // algorithm can reject it (#572 review L2: the old token also had the wrong issuer and audience).
+      const none = jwt.sign({ sub: USER_A, org: 'org-1', roles: ['staff'], sid: 'x', iss: 'rab-auth', aud: 'rab-api' }, '', {
+        algorithm: 'none',
+        keyid: DERIVED_JWT_KID,
+      });
       expect(resolveThrottleTracker(req({ authorization: `Bearer ${none}` }), [], verify)).toBe(VENUE_IP);
     });
 

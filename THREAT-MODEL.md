@@ -16807,6 +16807,11 @@ no reuse detection.
   tracker returns the address for no, forged, expired or invalid tokens); a Redis outage still refuses every
   `@RateLimitRequired` route with 503 (RabThrottlerGuard and CF-17 unchanged; the tracker passes no verifier there); the
   attendance clock limit (10/min per user, `AttendancePerUserThrottleGuard`, its own Redis key) is untouched by this change.
+- **2027-01-01 review (Low, fixed in this PR):** two public routes had no throttle marker, so a caller attaching their own
+  valid token could use the per-user counter there: `GET /rest/v1/auth/config` (a slug lookup with `?org=`) and `GET /readyz`.
+  Both are now `@ThrottlePerAddress()`. `throttle-per-address-routes.spec.ts` now also scans every unauthenticated handler,
+  not only `@Throttle` ones, and fails unless it is `@RateLimitRequired`, `@ThrottlePerAddress` or `@SkipThrottle`. The
+  `alg: none` case now carries the real issuer, audience and kid, so only the pinned algorithm can reject it.
 
 ## 2026-12-27 — BUG-002 prerequisite: a trusted Origin may act with the cookie only on its own workspace address (stacked on #499; branch tw-be/pr2b-cookie-origin-own-workspace; no SQL)
 

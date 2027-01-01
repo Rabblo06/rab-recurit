@@ -4,6 +4,7 @@ import { join, relative } from 'path';
 
 import { AuthController } from '../auth/controllers/auth.controller';
 import { GoogleAuthController } from '../auth/controllers/google-auth.controller';
+import { ReadinessController } from '../health/readiness.controller';
 import { FilesController } from '../storage/files.controller';
 import { PublicWorkspaceHostController } from '../workspace-host/public-workspace-host.controller';
 import { routeCountsPerAddressOnly } from './throttle-tracker';
@@ -31,6 +32,9 @@ describe('per-address-only routes on the real controllers', () => {
     [AuthController, 'setPassword'],
     [GoogleAuthController, 'callback'],
     [PublicWorkspaceHostController, 'resolve'],
+    // #572 review L1: public, unauthenticated, no @Throttle of their own (the global 120/min applies).
+    [AuthController, 'config'],
+    [ReadinessController, 'check'],
   ] as const)('%p.%s counts per address only', (cls, handler) => {
     expect(routeCountsPerAddressOnly(contextFor(cls, handler))).toBe(true);
   });
@@ -92,6 +96,23 @@ function throttledHandlerBlocks(body: string): string[] {
   return blocks;
 }
 
+/** The decorator block of every route handler (any HTTP method decorator) in a class body. */
+function routeHandlerBlocks(body: string): string[] {
+  const lines = body.split('\n');
+  const blocks: string[] = [];
+  let block: string[] = [];
+  for (const line of lines) {
+    const comment = /^\s*(\/\/|\/\*|\*)/.test(line);
+    if (/^  @/.test(line) || (block.length > 0 && (/^    /.test(line) || comment))) {
+      block.push(line);
+      continue;
+    }
+    if (block.length > 0 && block.some((l) => /^\s*@(Get|Post|Put|Patch|Delete|All|Head|Options)\(/.test(l))) blocks.push(`${block.join('\n')}\n${line}`);
+    block = [];
+  }
+  return blocks;
+}
+
 describe('every unauthenticated throttled route counts per address only', () => {
   it('has @RateLimitRequired() or @ThrottlePerAddress() unless JwtAuthGuard guards it', () => {
     const missing: string[] = [];
@@ -108,6 +129,31 @@ describe('every unauthenticated throttled route counts per address only', () => 
       }
     }
     expect(missing).toEqual([]);
+  });
+
+  it('#572 review L1: every unauthenticated route, with or without its own @Throttle, is per address or skips the throttle', () => {
+    // The global 120/min applies to routes without @Throttle too, so a public route without a marker would accept the
+    // per address + user counter for a caller who attaches their own valid token.
+    const missing: string[] = [];
+    for (const file of controllerFiles(SRC_ROOT)) {
+      for (const { classDecorators, body } of controllerClasses(readFileSync(file, 'utf8'))) {
+        if (/@UseGuards\([^)]*\bJwtAuthGuard\b/.test(classDecorators)) continue;
+        if (/@RateLimitRequired\(\)|@ThrottlePerAddress\(\)|@SkipThrottle\(/.test(classDecorators)) continue;
+        for (const block of routeHandlerBlocks(body)) {
+          if (/@UseGuards\([^)]*\bJwtAuthGuard\b/.test(block)) continue;
+          if (/@RateLimitRequired\(\)|@ThrottlePerAddress\(\)|@SkipThrottle\(/.test(block)) continue;
+          missing.push(`${relative(SRC_ROOT, file)}: ${block.trim().split('\n').pop()!.trim()}`);
+        }
+      }
+    }
+    expect(missing).toEqual([]);
+  });
+
+  it('the wider scan is not vacuous: it sees the public config and readiness routes', () => {
+    const auth = readFileSync(join(SRC_ROOT, 'engine/core-modules/auth/controllers/auth.controller.ts'), 'utf8');
+    expect(routeHandlerBlocks(controllerClasses(auth)[0]!.body).some((b) => /async config\(/.test(b))).toBe(true);
+    const ready = readFileSync(join(SRC_ROOT, 'engine/core-modules/health/readiness.controller.ts'), 'utf8');
+    expect(routeHandlerBlocks(controllerClasses(ready)[0]!.body)).toHaveLength(1);
   });
 
   it('the scan is not vacuous: it finds the known unauthenticated throttled routes', () => {

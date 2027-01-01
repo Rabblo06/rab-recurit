@@ -1,6 +1,7 @@
 import { Controller, Get } from '@nestjs/common';
 import { HealthCheck, HealthCheckService } from '@nestjs/terminus';
 
+import { ThrottlePerAddress } from '../throttler/throttle-tracker';
 import { ReadinessService } from './readiness.service';
 
 /**
@@ -17,6 +18,8 @@ export class ReadinessController {
 
   @Get()
   @HealthCheck()
+  // Public probe: per address whatever token is sent (#572 review L1), so held accounts never widen its budget.
+  @ThrottlePerAddress()
   async check() {
     const entries = await this.readiness.indicators();
     return this.health.check(entries.map((entry) => () => entry));
