@@ -25,6 +25,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { closeSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
+import { createRequire } from 'node:module';
 import net from 'node:net';
 import path from 'node:path';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
@@ -43,13 +44,14 @@ const INTERVALS = (env.RT_INTERVALS ?? '2').split(',').map((s) => Number(s.trim(
 const CLIENTS = { web: num('RT_CLIENTS_WEB', 18), android: num('RT_CLIENTS_ANDROID', 200), iphone: num('RT_CLIENTS_IPHONE', 200) };
 const WEB_SESSIONS = num('RT_WEB_SESSIONS', 4);
 const EVENT_RATE = num('RT_EVENT_RATE', 4);
-const ADMIN_EVENT_RATE = num('RT_ADMIN_EVENT_RATE', 0.5);
+const ADMIN_EVENT_RATE = num('RT_ADMIN_EVENT_RATE', 0.15);
 const BASELINE_S = num('RT_BASELINE_SECONDS', 30);
 const IDLE_S = num('RT_IDLE_SECONDS', 60);
 const WAKE_S = num('RT_WAKE_SECONDS', 120);
 const SWEEP_S = num('RT_SWEEP_SECONDS', 60);
 const SETTLE_S = num('RT_SETTLE_SECONDS', 70);
 const STORM_WINDOW_S = num('RT_STORM_WINDOW_SECONDS', 150);
+const TOKEN_EXPIRY_MAX_S = num('RT_TOKEN_EXPIRY_MAX_SECONDS', 1200);
 const STORMS = (env.RT_STORMS ?? 'full-outage,rolling,redis-blip').split(',').map((s) => s.trim()).filter((s) => s && s !== 'none');
 const PASSWORD = env.RT_PASSWORD ?? '';
 const ADMIN_EMAIL = env.RT_ADMIN_EMAIL ?? 'admin@acme.test';
@@ -274,7 +276,7 @@ function rates(a, b) {
     out.dbRowsReadPerS = +((b.db.returned + b.db.fetched - a.db.returned - a.db.fetched) / s).toFixed(0);
     out.dbRowsWrittenPerS = +((b.db.written - a.db.written) / s).toFixed(1);
   }
-  if (Number.isFinite(a.redis?.commands) && Number.isFinite(b.redis?.commands)) out.redisCmdPerS = +((b.redis.commands - a.redis.commands) / s).toFixed(1);
+  if (Number.isFinite(a.redis?.commands) && Number.isFinite(b.redis?.commands) && b.redis.commands >= a.redis.commands) out.redisCmdPerS = +((b.redis.commands - a.redis.commands) / s).toFixed(1);
   out.redisPubsubChannels = b.redis?.pubsubChannels;
   out.proc = {};
   for (const name of ['api-a', 'api-b', 'worker']) {
@@ -291,6 +293,7 @@ const timeline = []; // [t, kind, platform, clientId, detail]
 const rec = (kind, c, detail) => timeline.push([Date.now(), kind, c.platform, c.id, detail ?? null]);
 const deliveries = []; // [tRecv, platform, clientId, userId, occurredAtMs, eventId, phase]
 const publications = []; // { kind, phase, userId, tSend, tResp, status, occurredAtMs?, expected: [clientId...] }
+const statusSamples = {};
 const counters = { handovers: 0, handoverRefreshFailed: 0, handoverRefused: 0, reconciles: 0, reconcileErrors: 0, tokenRefreshes: 0, tokenRefreshFailed: 0, unauthorizedStops: 0 };
 const loopDelay = monitorEventLoopDelay({ resolution: 10 });
 loopDelay.enable();
@@ -398,8 +401,14 @@ class SimClient {
       if (this.cur === s) this.onConnected(s);
       return;
     }
-    res.resume();
-    res.on('end', () => this.refused(s, status, res.headers['retry-after']));
+    const body = [];
+    res.on('data', (c) => body.length < 4 && body.push(c));
+    res.on('end', () => {
+      const k = `${this.platform}:${status}`;
+      statusSamples[k] ??= [];
+      if (statusSamples[k].length < 2) statusSamples[k].push({ phase, retryAfter: res.headers['retry-after'] ?? null, body: Buffer.concat(body.map((b) => Buffer.from(b))).toString('utf8').slice(0, 240) });
+      this.refused(s, status, res.headers['retry-after']);
+    });
     res.on('error', () => this.refused(s, status, res.headers['retry-after']));
   }
   armWatchdog(s) {
@@ -643,55 +652,75 @@ async function wakePublish(session, userId, headers) {
 }
 let adminUserId = null;
 let adminSessions = [];
-function staffHeaders(c) {
-  return { Authorization: `Bearer ${c.auth.session.bearer}`, 'X-Client-Platform': 'mobile', 'CF-Connecting-IP': c.ip };
+// The after-commit wake, built by the API's own compiled code (outboxDispatchWakeJob('realtime'): the same queue, job
+// name, 500 ms coalesce delay and deduplication key RealtimeEventService.record() adds after its commit), so a staff
+// event on the wake path takes exactly the production route. Staff cannot save a console navigation layout (403), which
+// is why their outbox row is written here and the wake added the way the API adds it.
+const serverRequire = createRequire(path.join(ROOT, 'packages/rab-server/package.json'));
+let waker = null;
+function realtimeWake() {
+  if (!waker) {
+    const dist = (rel) => serverRequire(path.join(ROOT, 'packages/rab-server/dist', rel));
+    const { Queue } = serverRequire('bullmq');
+    const IORedis = serverRequire('ioredis');
+    const job = dist('engine/worker-shared/dispatch-wake/outbox-dispatch-wake.js').outboxDispatchWakeJob('realtime');
+    const url = dist('engine/worker-shared/redis-connection-profiles.js').queueRedisUrl({ REDIS_URL: `redis://127.0.0.1:${REDIS_PORT}/1` });
+    const prefix = dist('engine/worker-shared/queue-registry.js').resolveScanPrefix('development', undefined);
+    const connection = new (IORedis.default ?? IORedis)(url, { maxRetriesPerRequest: null });
+    connection.on('error', () => undefined);
+    const queue = new Queue(job.queue, { connection, prefix });
+    queue.on('error', () => undefined);
+    waker = { job, queue, connection };
+  }
+  return waker.queue.add(waker.job.name, waker.job.data, waker.job.opts);
 }
-function startWakePublishers() {
+async function insertOutboxRow(kind, userId) {
+  const pub = { kind, phase, userId, tSend: Date.now(), tResp: 0, status: 0, expected: connectedClientsOf(userId).map((c) => c.id) };
+  publications.push(pub);
+  try {
+    // Test-only, on the disposable database: an outbox row exactly as RealtimeEventService.record() writes it for a
+    // navigation-layout save. `sweep`: no wake, so only the publish sweep can deliver it. `wake`: the production wake
+    // follows the (auto-committed) insert.
+    const { rows } = await admin.query(
+      `INSERT INTO core.realtime_event (organisation_id, workspace_id, target_user_id, event_key, event_type, entity_type, entity_id, payload)
+       VALUES ($1, $2, $3, $4, 'navigation_layout.saved', 'navigation_layout', $3, '{}'::jsonb) RETURNING created_at`,
+      [VOLUME.org, VOLUME.workspace, userId, `d2-${kind}:${randomUUID()}`],
+    );
+    pub.occurredAtMs = rows[0].created_at.getTime();
+    pub.status = 201;
+    if (kind === 'wake') {
+      try {
+        await realtimeWake();
+      } catch (e) {
+        pub.status = -2;
+        pub.error = `wake: ${String(e).slice(0, 160)}`;
+      }
+    }
+  } catch (e) {
+    pub.status = -1;
+    pub.error = String(e).slice(0, 200);
+  }
+  pub.tResp = Date.now();
+}
+function startPublishers(kind) {
   const mobile = clients.filter((c) => c.auth.kind === 'bearer');
   if (EVENT_RATE > 0) {
     publishTimers.push(setInterval(() => {
-      const live = mobile.filter((c) => c.state === 'connected' && !inFlight.has(c.userId));
-      if (live.length === 0) return;
-      const c = live[Math.floor(Math.random() * live.length)];
-      void ensureFresh(c.auth.session, 30_000).then(() => wakePublish(c.auth.session, c.userId, staffHeaders(c)));
+      const live = mobile.filter((c) => c.state === 'connected');
+      if (live.length) void insertOutboxRow(kind, live[Math.floor(Math.random() * live.length)].userId);
     }, 1000 / EVENT_RATE));
   }
-  if (ADMIN_EVENT_RATE > 0 && adminSessions.length && adminUserId) {
+  if (ADMIN_EVENT_RATE > 0 && adminUserId) {
     publishTimers.push(setInterval(() => {
+      if (kind === 'sweep') return void insertOutboxRow('sweep', adminUserId);
+      // Console events on the wake path are REAL API writes (PUT /navigation-layout), kept under its per-user limit.
       const s = adminSessions[0];
       void wakePublish(s, adminUserId, { Cookie: s.cookie, Origin: ORIGIN, 'CF-Connecting-IP': s.ip });
     }, 1000 / ADMIN_EVENT_RATE));
   }
 }
-function startSweepPublishers() {
-  const mobile = clients.filter((c) => c.auth.kind === 'bearer');
-  const insert = async (userId) => {
-    const pub = { kind: 'sweep', phase, userId, tSend: Date.now(), tResp: 0, status: 0, expected: connectedClientsOf(userId).map((c) => c.id) };
-    publications.push(pub);
-    try {
-      // Test-only, on the disposable database: an outbox row exactly as RealtimeEventService.record() writes it for a
-      // navigation-layout save, WITHOUT the after-commit wake, so only the publish sweep can deliver it.
-      const { rows } = await admin.query(
-        `INSERT INTO core.realtime_event (organisation_id, workspace_id, target_user_id, event_key, event_type, entity_type, entity_id, payload)
-         VALUES ($1, $2, $3, $4, 'navigation_layout.saved', 'navigation_layout', $3, '{}'::jsonb) RETURNING created_at`,
-        [VOLUME.org, VOLUME.workspace, userId, `d2-sweep:${randomUUID()}`],
-      );
-      pub.occurredAtMs = rows[0].created_at.getTime();
-      pub.status = 201;
-    } catch (e) {
-      pub.status = -1;
-      pub.error = String(e).slice(0, 200);
-    }
-    pub.tResp = Date.now();
-  };
-  if (EVENT_RATE > 0) {
-    publishTimers.push(setInterval(() => {
-      const live = mobile.filter((c) => c.state === 'connected');
-      if (live.length) void insert(live[Math.floor(Math.random() * live.length)].userId);
-    }, 1000 / EVENT_RATE));
-  }
-  if (ADMIN_EVENT_RATE > 0 && adminUserId) publishTimers.push(setInterval(() => void insert(adminUserId), 1000 / ADMIN_EVENT_RATE));
-}
+const startWakePublishers = () => startPublishers('wake');
+const startSweepPublishers = () => startPublishers('sweep');
 function stopPublishers() {
   for (const t of publishTimers) clearInterval(t);
   publishTimers = [];
@@ -704,7 +733,7 @@ function matchDelivery(d, pubs) {
   const list = pubs.get(userId);
   if (!list) return null;
   for (const p of list) {
-    if (p.kind === 'sweep' ? Math.abs(p.occurredAtMs - occurredAtMs) <= 1 : occurredAtMs >= p.tSend - 100 && occurredAtMs <= p.tResp + 100) return p;
+    if (Number.isFinite(p.occurredAtMs) ? Math.abs(p.occurredAtMs - occurredAtMs) <= 1 : occurredAtMs >= p.tSend - 100 && occurredAtMs <= p.tResp + 100) return p;
   }
   return null;
 }
@@ -727,7 +756,7 @@ function deliveryReport(phaseName) {
       continue;
     }
     delays[d[1]].push(d[0] - d[4]);
-    if (p.kind === 'wake') sendToReceive[d[1]].push(d[0] - p.tSend);
+    if (p.kind === 'wake' && !Number.isFinite(p.occurredAtMs)) sendToReceive[d[1]].push(d[0] - p.tSend);
     if (!got.has(p)) got.set(p, new Set());
     got.get(p).add(d[2]);
   }
@@ -839,7 +868,7 @@ function stateCounts() {
 }
 
 // ------------------------------------------------------------------------------------------------ main
-const result = { meta: {}, intervals: [], storms: [], counters, notes: [] };
+const result = { meta: {}, intervals: [], storms: [], counters, statusSamples, notes: [] };
 async function main() {
   result.meta = {
     startedAt: new Date(T_ORIGIN).toISOString(),
@@ -1015,6 +1044,35 @@ async function main() {
     result.storms.push(rep);
     writeFileSync(outFile, JSON.stringify(result, null, 1));
     log(`storm ${storm}: peak ${rep.peakAttemptsPerS} attempts/s, all back at ${rep.marks.allReconnectedAt ?? 'never'} s`);
+  }
+  // ---------------------------------------------------------------------------- R2: the access tokens reach exp
+  // The staff-app streams hand over (make-before-break, 60-120 s before exp) while events keep flowing; the web streams
+  // are cookie streams and are not closed at any token exp. Waits until every staff token issued at login has expired.
+  if (TOKEN_EXPIRY_MAX_S > 0 && clients.some((c) => c.auth.kind === 'bearer')) {
+    if (!STORMS.length) {
+      makeClients();
+      for (const c of clients) c.start();
+      await waitAllConnected(120_000);
+    }
+    phase = 'token-expiry';
+    const lastExp = Math.max(...clients.filter((c) => c.auth.kind === 'bearer').map((c) => jwtExpMs(c.auth.session.bearer)).filter(Number.isFinite));
+    const until = Math.min(lastExp + 60_000, Date.now() + TOKEN_EXPIRY_MAX_S * 1000);
+    const before = { ...counters };
+    const a = await snapshot();
+    const t0 = Date.now();
+    startWakePublishers();
+    log(`token-expiry window: ${Math.round((until - t0) / 1000)} s`);
+    while (Date.now() < until) await sleep(1_000);
+    stopPublishers();
+    await sleep(5_000);
+    const rep = stormReport('token-expiry', t0, Date.now(), { lastExp });
+    rep.counters = Object.fromEntries(Object.keys(counters).map((k) => [k, counters[k] - (before[k] ?? 0)]));
+    rep.delivery = deliveryReport(phase);
+    rep.load = rates(a, await snapshot());
+    rep.statesAtEnd = stateCounts();
+    result.tokenExpiry = rep;
+    writeFileSync(outFile, JSON.stringify(result, null, 1));
+    log(`token-expiry: ${rep.counters.handovers} handovers, ${rep.counters.tokenRefreshes} refreshes`);
   }
   for (const c of clients) c.stop();
   const ps = await request('GET', '/__proxy/stats', { timeout: 3_000 });

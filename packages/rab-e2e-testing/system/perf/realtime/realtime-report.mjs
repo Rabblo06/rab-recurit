@@ -17,7 +17,7 @@ if (r.error) out(`\n**The run FAILED:** ${r.error}`);
 out();
 out('## Delivery delay by publish interval (ms: p50 / p95 / p99 / max)');
 out();
-out('`wake` = a real API write (outbox row + after-commit wake: the production path). `sweep` = an outbox row with no wake (what a lost wake leaves to the interval). Delay = client receive time minus the outbox row\'s created_at.');
+out('`wake` = the production path: an outbox row plus the after-commit wake (console events: a real `PUT /navigation-layout`; staff events: the row plus the wake job built by the API\'s own compiled code). `sweep` = an outbox row with no wake (what a lost wake leaves to the interval). Delay = client receive time minus the outbox row\'s created_at.');
 out();
 out('| interval | path | web | Android | iPhone | delivered | publish status |');
 out('|---|---|---|---|---|---|---|');
@@ -68,8 +68,24 @@ for (const s of r.storms ?? []) {
   if (s.delivery) out(`\nDelivery during the storm window: ${s.delivery.delivered}/${s.delivery.expectedDeliveries} to streams that stayed up; delay ${q(s.delivery.deliveryDelayAllMs)}.`);
   if (s.load) out(`Load: DB ${s.load.dbXactPerS} xact/s, Redis ${s.load.redisCmdPerS} cmd/s, API A ${pc(s.load.proc?.['api-a'])}, API B ${pc(s.load.proc?.['api-b'])}.`);
 }
+if (r.tokenExpiry) {
+  const t = r.tokenExpiry;
+  out();
+  out('## Access-token expiry (R2 / F9 make-before-break on the staff-app streams)');
+  out();
+  out(`Window ${Math.round((t.attemptsPerSecond ?? []).length)} s. Counters in the window: ${JSON.stringify(t.counters)}.`);
+  out();
+  out('| client | dropped | drop causes | attempts | responses |');
+  out('|---|---|---|---|---|');
+  for (const p of P) {
+    const x = t.perPlatform?.[p];
+    if (x) out(`| ${p} | ${x.dropped}/${x.clients} | ${JSON.stringify(x.dropCauses)} | ${x.attempts} | ${JSON.stringify(x.statuses)} |`);
+  }
+  if (t.delivery) out(`\nDelivery in the window: ${t.delivery.delivered}/${t.delivery.expectedDeliveries} (${t.delivery.deliveredPct} %); delay ${q(t.delivery.deliveryDelayAllMs)}.`);
+}
 out();
 out(`Counters: ${JSON.stringify(r.counters)}`);
+out(`Non-200 stream answers (samples): ${JSON.stringify(r.statusSamples ?? {})}`);
 out(`Proxy: ${JSON.stringify(r.proxy)}`);
 if (r.notes?.length) out(`Notes: ${r.notes.join('; ')}`);
 const md = lines.join('\n') + '\n';
