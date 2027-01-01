@@ -414,6 +414,100 @@ void main() {
     );
 
     testWidgets(
+      'becoming visible inside a 503 Retry-After window waits for the window, then runs once',
+      (tester) async {
+        final poll = scheduler(random: 0)..start();
+        failWith = unavailable(const Duration(seconds: 90));
+        await tester.pump(interval * .8);
+        expect(runs, hasLength(1));
+        failWith = null;
+        poll.setVisible(false);
+        await tester.pump(const Duration(seconds: 10));
+        poll.setVisible(true);
+        await tester.pump(const Duration(seconds: 79));
+        expect(runs, hasLength(1), reason: 'no catch-up run inside the server\'s 90 s');
+        await tester.pump(const Duration(seconds: 2));
+        expect(runs, [PollTrigger.timer, PollTrigger.visible]);
+        expect(poll.failures, 0);
+        await tester.pump(const Duration(seconds: 24));
+        expect(runs, hasLength(3), reason: 'then the normal interval (24 s here), no extra run');
+        poll.dispose();
+      },
+    );
+
+    testWidgets(
+      'returning to the foreground inside a 429 Retry-After window waits for the window, then runs once',
+      (tester) async {
+        final poll = scheduler(random: 0)..start();
+        failWith = ApiException(
+          429,
+          'Too many requests.',
+          retryAfterSeconds: 60,
+          retryAfter: const Duration(seconds: 60),
+        );
+        await tester.pump(interval * .8);
+        expect(runs, hasLength(1));
+        failWith = null;
+        lifecycle(tester, AppLifecycleState.paused);
+        await tester.pump(const Duration(seconds: 10));
+        lifecycle(tester, AppLifecycleState.resumed);
+        await tester.pump(const Duration(seconds: 49));
+        expect(runs, hasLength(1), reason: 'no resume run inside the server\'s 60 s');
+        await tester.pump(const Duration(seconds: 2));
+        expect(runs, [PollTrigger.timer, PollTrigger.resume]);
+        poll.dispose();
+      },
+    );
+
+    testWidgets(
+      'hidden again before the window closes: nothing runs; visible after it closes runs at once',
+      (tester) async {
+        final poll = scheduler(random: 0)..start();
+        failWith = unavailable(const Duration(seconds: 90));
+        await tester.pump(interval * .8);
+        failWith = null;
+        poll.setVisible(false);
+        poll.setVisible(true);
+        poll.setVisible(false);
+        await tester.pump(const Duration(seconds: 100));
+        expect(runs, hasLength(1), reason: 'hidden when the window closed');
+        poll.setVisible(true);
+        await tester.pump();
+        expect(runs, [PollTrigger.timer, PollTrigger.visible]);
+        poll.dispose();
+      },
+    );
+
+    testWidgets(
+      'a 503 without Retry-After opens no window: becoming visible runs at once, as before',
+      (tester) async {
+        final poll = scheduler(random: 0)..start();
+        failWith = unavailable(null);
+        await tester.pump(interval * .8);
+        failWith = null;
+        poll.setVisible(false);
+        await tester.pump(const Duration(seconds: 1));
+        poll.setVisible(true);
+        await tester.pump();
+        expect(runs, [PollTrigger.timer, PollTrigger.visible]);
+        poll.dispose();
+      },
+    );
+
+    testWidgets(
+      'pull to refresh (refreshNow) inside the window still runs now: it is the person\'s own action',
+      (tester) async {
+        final poll = scheduler(random: 0)..start();
+        failWith = unavailable(const Duration(seconds: 90));
+        await tester.pump(interval * .8);
+        failWith = null;
+        await poll.refreshNow();
+        expect(runs, [PollTrigger.timer, PollTrigger.manual]);
+        poll.dispose();
+      },
+    );
+
+    testWidgets(
       'a 429 after a 503 uses its own Retry-After (the 429 path is unchanged)',
       (tester) async {
         final poll = scheduler(random: 0)..start();

@@ -20537,3 +20537,15 @@ payslip was registered. That time is already shown as the document date and vers
     → none; a refresh 503 with seconds or an HTTP-date carries the wait, one refresh only, no sign-out, tokens kept);
     `poll_scheduler_test.dart` (six 503s with a 5 s `Retry-After` → 60/120/240/300/300/300 s; a 100 s value lifts only
     step 1; exactly 5 min honoured, longer capped at 5 min).
+  - *Catch-up runs inside the window (same class as the web gap found on #597; lead decision 1 Jan):* becoming visible
+    again (`setVisible(true)`) or returning to the foreground (`refreshOnResume`) used to run the poll at once, even
+    inside a 429 or 503 `Retry-After` window. Now a window opens at the failure for the server's value (capped at 5 min)
+    and such a trigger is deferred to the moment it closes (once, and only if the screen is still visible and in the
+    foreground). A success, or a failure without a readable value, closes it. Tests: visible inside a 503 window, resume
+    inside a 429 window, hidden again before it closes, no window without a header, pull to refresh still runs now.
+  - *Known limits, not in this PR:* (1) `schedule_clock_screen.dart` does its own resume refresh (offers, attendance,
+    history, team; `refreshOnResume: false`) with no view of any window: an attendance screen, so it goes after the
+    deploy with the owner. (2) Pull to refresh (`refreshNow` and the screens' `onRefresh`) is the person's own action and
+    still sends inside a window. (3) Realtime-event refreshes (`realtimeRefreshesFor`) call the providers' reads whatever
+    a poll's window says. (4) Offline sync waits out a 429 `Retry-After` but not a 503's (the same as the iPhone G3; sent
+    to the owner as H240). `ApiClient` itself has no 5xx retry layer: its only replay is one refresh-and-retry on a 401.
