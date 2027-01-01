@@ -22,7 +22,7 @@
 //
 //   node realtime-experiment.mjs <out.json>     (environment: see ENV below; the workflow sets them)
 import { execFileSync, spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { randomInt, randomUUID } from 'node:crypto';
 import { closeSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { createRequire } from 'node:module';
@@ -743,7 +743,7 @@ function startPublishers(kind) {
   if (EVENT_RATE > 0) {
     publishTimers.push(setInterval(() => {
       const live = mobile.filter((c) => c.state === 'connected');
-      if (live.length) void insertOutboxRow(kind, live[Math.floor(Math.random() * live.length)].userId);
+      if (live.length) void insertOutboxRow(kind, live[randomInt(live.length)].userId);
     }, 1000 / EVENT_RATE));
   }
   if (ADMIN_EVENT_RATE > 0 && adminUserId) {
