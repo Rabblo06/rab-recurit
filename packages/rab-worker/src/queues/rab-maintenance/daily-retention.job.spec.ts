@@ -85,6 +85,10 @@ describe('daily retention job (idle-quiet E)', () => {
       ['outbox', 'ran', 'purge'],
       ['ai-conversations', 'ran', 'purge'],
       ['audit-ship-unshipped', 'skipped', undefined],
+      // Phase D-1 N1-N4: no personalData config = every mode off.
+      ['notifications', 'skipped', undefined],
+      ['sessions', 'skipped', undefined],
+      ['login-history', 'skipped', undefined],
     ]);
     // Batches: 1 000 token rows per call; the outbox step keeps OUTBOX_RETENTION_BATCH_SIZE; every step gets the same pause.
     expect(runTokenCleanup).toHaveBeenCalledWith(deps.runtimeDataSource, { batchSize: TOKEN_CLEANUP_BATCH, pauseMs: 200, sleep });
@@ -101,6 +105,9 @@ describe('daily retention job (idle-quiet E)', () => {
       'daily retention: step outbox deleted: email_outbox=10 push_delivery=0 realtime_event=2 worker_event=3',
       'daily retention: step ai-conversations deleted: ai_conversation=4 ai_usage=1',
       'daily retention: step audit-ship-unshipped skipped (disabled)',
+      'daily retention: step notifications skipped (disabled)',
+      'daily retention: step sessions skipped (disabled)',
+      'daily retention: step login-history skipped (disabled)',
     ]);
     expect(log.error).not.toHaveBeenCalled();
   });
@@ -117,6 +124,9 @@ describe('daily retention job (idle-quiet E)', () => {
       ['outbox', 'skipped', 'disabled'],
       ['ai-conversations', 'skipped', 'disabled'],
       ['audit-ship-unshipped', 'skipped', 'disabled'],
+      ['notifications', 'skipped', 'disabled'],
+      ['sessions', 'skipped', 'disabled'],
+      ['login-history', 'skipped', 'disabled'],
     ]);
     const log = logger();
     reportDailyRetentionResult(result, log);
@@ -148,6 +158,9 @@ describe('daily retention job (idle-quiet E)', () => {
       ['outbox', 'failed', 'TypeError'],
       ['ai-conversations', 'ran', undefined],
       ['audit-ship-unshipped', 'skipped', undefined],
+      ['notifications', 'skipped', undefined],
+      ['sessions', 'skipped', undefined],
+      ['login-history', 'skipped', undefined],
     ]);
     const log = logger();
     expect(() => reportDailyRetentionResult(result, log)).toThrow('daily retention: 3 step(s) failed: auth-tokens, oauth-transaction-state, outbox (details in the worker log)');

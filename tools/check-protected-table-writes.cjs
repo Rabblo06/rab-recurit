@@ -53,6 +53,9 @@ const ALLOWED = Object.freeze({
   'packages/rab-server/src/database/typeorm/core/login-handoff-sql.ts': ['login_handoff'],
   // TW-9 (H85): the same login_handoff_create definer, re-created with the 15-minute clamp (SQL-REVIEW §115/§116).
   'packages/rab-server/src/database/typeorm/core/login-handoff-fifteen-minutes-sql.ts': ['login_handoff'],
+  // Phase D-1 N3 (owner H49, SQL-REVIEW §93.2): core.worker_cleanup_user_sessions deletes ended sessions whose refresh
+  // family is dead (login_handoff rows go by ON DELETE CASCADE, not a write site here).
+  'packages/rab-server/src/database/typeorm/core/retention-purge-sql.ts': ['user_session'],
   // Session lifecycle owners.
   'packages/rab-server/src/engine/core-modules/auth/token/services/refresh-token.service.ts': ['user_session'],
   'packages/rab-server/src/engine/core-modules/auth/services/session-validity.service.ts': ['user_session'],
