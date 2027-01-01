@@ -66,7 +66,7 @@ function harness(opts: { hostPrefix?: boolean } = {}) {
       if (name && !(name in cookies)) cookies[name] = value ?? '';
     }
     const req = { headers: { origin: 'https://acme.rab.test', cookie: cookieHeader }, cookies, workspaceHost: HOST, socket: { remoteAddress: '127.0.0.1' } };
-    const res = { cookie: jest.fn(), clearCookie: jest.fn() };
+    const res = { cookie: jest.fn(), clearCookie: jest.fn(), setHeader: jest.fn() };
     return { res, done: controller.exchange({ token: HANDOFF_TOKEN }, req as never, res as never) };
   };
   const consumeCalls = () => query.mock.calls.filter(([sql]) => sql.includes('core.login_handoff_consume(')).length;
@@ -99,6 +99,7 @@ describe('LoginHandoffService.exchange — H142 (b2), #571 review L-1 / L-2', ()
       expect(h.revokeSupersededWebSession).not.toHaveBeenCalled();
       expect(res.cookie).not.toHaveBeenCalled();
       expect(res.clearCookie).not.toHaveBeenCalled();
+      expect(res.setHeader).not.toHaveBeenCalled();
     });
 
     it('__Host- mode: the __Host- name twice, or the legacy name twice, is refused the same way', async () => {
@@ -141,6 +142,7 @@ describe('LoginHandoffService.exchange — H142 (b2), #571 review L-1 / L-2', ()
       expect(h.revokeSupersededWebSession.mock.calls.map(([t]) => t)).toEqual([other]);
       expect(res.cookie).not.toHaveBeenCalled(); // no cookie for the hand-over's user
       expect(clearedNames(res)).toEqual(['crewflow_session', 'rab_rt']);
+      expect(res.setHeader).toHaveBeenCalledWith('Clear-Site-Data', '"cache", "storage"'); // owner H113 (b)
     });
 
     it('ABUSE, __Host- mode: only the LEGACY cookie belongs to a live other user → refused; BOTH presented sessions are ended; all four cookie names cleared', async () => {
@@ -157,6 +159,7 @@ describe('LoginHandoffService.exchange — H142 (b2), #571 review L-1 / L-2', ()
       expect(h.revokeSupersededWebSession.mock.calls.map(([t]) => t).sort()).toEqual([own, other].sort());
       expect(res.cookie).not.toHaveBeenCalled();
       expect(clearedNames(res)).toEqual(['__Host-crewflow_session', '__Host-rab_rt', 'crewflow_session', 'rab_rt'].sort());
+      expect(res.setHeader).toHaveBeenCalledWith('Clear-Site-Data', '"cache", "storage"'); // owner H113 (b)
     });
 
     it('a failing revoke does not turn the refusal into a success: the other presented session is still ended, the cookies are still cleared, nothing is issued', async () => {
@@ -224,6 +227,7 @@ describe('LoginHandoffService.exchange — H142 (b2), #571 review L-1 / L-2', ()
       expect(h.revokeSupersededWebSession).not.toHaveBeenCalled();
       expect(res.cookie).not.toHaveBeenCalled();
       expect(res.clearCookie).not.toHaveBeenCalled();
+      expect(res.setHeader).not.toHaveBeenCalled();
     });
 
     it('the liveness check fails with anything but a 401 → the exchange fails; nothing issued', async () => {
