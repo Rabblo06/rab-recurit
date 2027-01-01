@@ -838,6 +838,14 @@ the OpenShip import guard) comes from `docker-compose.image.yml`. The gates that
   per-hostname Authenticated Origin Pulls client certificate expires after 825 days (Cloudflare warns 30 and 14 days
   before; re-sign with the offline CA and upload, §4.9 step 3); the cluster CA comes with the cluster (a new cluster
   after a restore has its own: download it).
+- **Change a runtime.env value (for example, switch a cache off in an emergency):** edit
+  `/etc/crewflow/secrets/runtime.env`, then `$C up -d --force-recreate --no-deps rab-api rab-worker`. Never
+  `docker compose restart`: it keeps the old environment. Four Redis caches are on by default (owner decision
+  1 Jan 2027 12:30); to switch one off set its key (`USER_SESSION_CACHE_ENABLED`,
+  `CORE_ENTITY_CACHE_ENABLED`, `WORKSPACE_METADATA_CACHE_ENABLED` or `NOTIFICATION_UNREAD_CACHE_ENABLED`) to `false`
+  there and recreate as above. If `USER_SESSION_SNAPSHOT_CACHE_ENABLED=true`, set it to `false` too when switching the
+  session cache off (otherwise both services refuse to boot). Before turning `WORKSPACE_METADATA_CACHE_ENABLED` back on,
+  run `cache:flush entitycache` (§8.1). `AUTH_CONTEXT_CACHE_ENABLED` and `METADATA_L1_CACHE_ENABLED` stay unset (off; THREAT-MODEL.md, "caches on by default").
 - **Rotate:** crewflow_owner (`OWNER-LOGIN-DEPLOYMENT.md` "Rotate the crewflow_owner password"), Redis (new hash in the
   ACL, new `REDIS_URL`, `$C up -d --force-recreate rab-redis rab-api rab-worker`), `doadmin` (reset it in the cluster's
   Users page, update `PG_ADMIN_URL`; only db-setup / db-harden use it).

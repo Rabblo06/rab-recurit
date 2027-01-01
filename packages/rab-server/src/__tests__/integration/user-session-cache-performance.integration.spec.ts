@@ -23,7 +23,7 @@ import { integrationTestDatabaseReady } from '../../database/typeorm/core/integr
  *   RUN_PERF_BASELINE=true npx jest user-session-cache-performance.integration.spec.ts --runInBand
  *
  * Two separate NestJS application instances are built in the SAME process — one with
- * `USER_SESSION_CACHE_ENABLED` unset (off), one with it set to `'true'` (on) — each instance's own
+ * `USER_SESSION_CACHE_ENABLED='false'` (off; unset is on since 1 Jan 2027), one with it set to `'true'` (on) — each instance's own
  * `ConfigService` reads `process.env` at ITS OWN `compile()` call, so mutating the var between the
  * two builds genuinely produces one real cache-off app and one real cache-on app, not a toggle
  * racing a single shared instance.
@@ -67,7 +67,8 @@ describeIfEnabled('Redis checkpoint — UserSession cache OFF vs ON performance'
     if (cacheEnabled) {
       process.env.USER_SESSION_CACHE_ENABLED = 'true';
     } else {
-      delete process.env.USER_SESSION_CACHE_ENABLED;
+      // Owner 1 Jan 2027: the cache is on by default, so the OFF leg must switch it off explicitly (the emergency off).
+      process.env.USER_SESSION_CACHE_ENABLED = 'false';
     }
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
     const app: INestApplication = applyGlobalValidationPipe(moduleRef.createNestApplication());

@@ -55,6 +55,8 @@ jobs:
       USER_SESSION_CACHE_ENABLED: 'false'
       CORE_ENTITY_CACHE_ENABLED: 'false'
       WORKSPACE_METADATA_CACHE_ENABLED: 'false'
+      # Code default on since 1 Jan 2027 (caches on by default): pinned off here so the off leg really is every cache off.
+      NOTIFICATION_UNREAD_CACHE_ENABLED: 'false'
       METADATA_L1_CACHE_ENABLED: 'false'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -180,7 +180,7 @@ export class AuthSecuritySnapshotService {
         // on a cache miss) before being rejected, where it previously failed fast — accepted
         // deliberately, since correctness here matters more than that one rare-path cost.
         //
-        // P1E: entirely skipped when AUTH_CONTEXT_CACHE_ENABLED is false (the default) — the
+        // P1E: entirely skipped when AUTH_CONTEXT_CACHE_ENABLED is false (the emergency off) — the
         // disabled path below is byte-for-byte what P1C already shipped, with zero added queries,
         // never just a no-op cache lookup bolted onto the same cost. `cacheKey` stays null, `get`
         // is never called, and the single `loadSecurityAndLivenessRow` below is unchanged.

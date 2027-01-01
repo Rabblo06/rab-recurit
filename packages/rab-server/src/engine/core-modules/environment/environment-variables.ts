@@ -399,8 +399,8 @@ export class EnvironmentVariables {
 
   /**
    * P1E (FULL-ARCHITECTURE-UPGRADE-PLAN.md P1 program) — the Redis session/AuthContext cache
-   * rollout flag. Defaults to false: every request takes the proven, unmodified PostgreSQL-only
-   * path (`AuthSecuritySnapshotService.build()` exactly as P1C left it). When true, the SAME
+   * rollout flag. When false, every request takes the proven, unmodified PostgreSQL-only
+   * path (`AuthSecuritySnapshotService.build()` exactly as P1C left it; the default). When true, the SAME
    * service additionally consults/populates a version-keyed Redis cache — see
    * `AuthContextCacheService`'s own doc comment for why a cache HIT can never be stale: the
    * version vector is part of the cache KEY itself, not a value compared after the fact, so a
@@ -410,14 +410,17 @@ export class EnvironmentVariables {
    * expire on their own TTL and are never read once they are version-mismatched regardless of the
    * flag's state.
    *
-   * Code-level default stays `false` deliberately, even though the Redis checkpoint's exit gate
-   * has passed (p1e/p1f 8/8, full auth unit sweep 113/113, zero regressions) and `.env.example`'s
-   * own default is now `true` for local/deployment use — flipping THIS class default would
-   * silently turn caching on for every other existing integration test in this codebase that
-   * never explicitly sets this var (most of them, unaudited against cache-on), not just for real
-   * deployments. The owner-approved default-on applies to configured environments (local/.env,
-   * deployment manifests), set explicitly there; it is not safe to apply retroactively to every
-   * environment that happens to omit this var, including the test suite.
+   * Code-level default stays `false` (review M-1 of #636, 1 Jan 2027; the owner's answer, H238, is pending), for three
+   * reasons: (1) known gap A-1, the role term of the version vector is SUM(permission_version), so an equal-version role
+   * swap without bumpUser keeps the warm key (sc08-permission-cache-equivalence.integration.spec.ts "BLOCKER A-1"); (2) a
+   * status change that does not bump the user's security version is served from a warm entry (TTL 900 s) instead of being
+   * denied on the very next request (the owner's auth-layer1-next-request-denials specs; every status writer today does
+   * bump); (3) a hit reports no session deadlines, so the session-snapshot cache never fills and its S6-2 re-check never
+   * runs (session-snapshot-cache.integration.spec.ts). The other four caches default on. When on, this
+   * flag is the EMERGENCY OFF: `AUTH_CONTEXT_CACHE_ENABLED=false` in the environment (runtime.env on DigitalOcean),
+   * then RECREATE rab-api and rab-worker (`up -d --force-recreate --no-deps rab-api rab-worker`; `docker compose restart`
+   * keeps the old environment), and every request takes the PostgreSQL-only path again. The test suites run with
+   * this default (off); the P1E/P1F/sc specs that cover the cached path set the flag to true explicitly.
    */
   @IsOptional()
   @Type(() => String)
@@ -431,19 +434,20 @@ export class EnvironmentVariables {
    * different data for different purposes (session identity vs. permissions snapshot) and must be
    * independently toggleable; neither implies the other.
    *
-   * Code-level default stays `false` for the same reason `AUTH_CONTEXT_CACHE_ENABLED` above does
-   * — see that field's comment. Its own exit gate passed: 8/8 dedicated cache tests (cold MISS,
-   * warm HIT, revoked-despite-HIT, forged-stale-entry rejection, cross-session isolation, Redis
-   * outage fallback, concurrent cold fill, mobile-path non-interference), 38/38 across the full
-   * cookie-auth + P1E/P1F regression sweep, 113/113 auth unit tests, zero regressions, plus a
-   * measured OFF-vs-ON benchmark (p50 15ms→10ms, p95 18ms→12ms, 100% steady-state hit rate, zero
-   * errors). `.env.example`'s default is `true` for local/deployment use.
+   * Code-level default is `true` (owner decision 1 Jan 2027 12:30; replaces H204 "session cache off for 2 Jan"); the
+   * flag stays as the emergency off (`false`, then recreate rab-api and rab-worker, never `docker compose restart`; with
+   * USER_SESSION_SNAPSHOT_CACHE_ENABLED=true set that false too, or boot refuses). Its own exit gate passed: 8/8 dedicated
+   * cache tests (cold MISS, warm HIT, revoked-despite-HIT, forged-stale-entry rejection, cross-session isolation, Redis
+   * outage fallback, concurrent cold fill, mobile-path non-interference), the cookie-auth + P1E/P1F regression sweep, the
+   * auth unit tests, plus a measured OFF-vs-ON benchmark (p50 15ms→10ms, p95 18ms→12ms). H153 still holds with it on:
+   * sign-out answers 503 SIGN_OUT_CACHE_NOT_CLEARED when the delete fails, and the cache stays off at boot until the scoped
+   * clear has run.
    */
   @IsOptional()
   @Type(() => String)
   @Transform(({ value }) => strictBoolean(value))
   @IsBoolean({ message: STRICT_BOOLEAN_MESSAGE })
-  USER_SESSION_CACHE_ENABLED: boolean = false;
+  USER_SESSION_CACHE_ENABLED: boolean = true;
 
   /**
    * C1 (owner decision H19, 2026-12-23: "the Redis cache lasts at most 60 s"): the session-cache entry TTL, whole seconds,
@@ -484,28 +488,27 @@ export class EnvironmentVariables {
    * previous cache entry unreachable rather than relying on an explicit delete racing the write.
    *
    * Independently toggleable from every other cache flag in this file — none of the others gate
-   * this one, and this one never gates any of them. Code-level default stays `false` for the same
-   * reason `AUTH_CONTEXT_CACHE_ENABLED` above does: flipping it retroactively turns on caching for
-   * every existing integration test that doesn't explicitly set this var.
+   * this one, and this one never gates any of them. Code-level default `true` (owner decision 1 Jan 2027
+   * 12:30); `false` is the emergency off (then recreate rab-api and rab-worker, never `docker compose restart`).
    */
   @IsOptional()
   @Type(() => String)
   @Transform(({ value }) => strictBoolean(value))
   @IsBoolean({ message: STRICT_BOOLEAN_MESSAGE })
-  CORE_ENTITY_CACHE_ENABLED: boolean = false;
+  CORE_ENTITY_CACHE_ENABLED: boolean = true;
 
   /**
    * Step 9 — the Redis unread-badge cache (`NotificationUnreadCacheService`): `GET /notifications/unread-count` answers from
    * `crewflow:{env}:notifunread:{org}:{workspace}:{user}:r{revision}`, the revision being `core.notification_inbox_revision`
    * (bumped in the same transaction as every notification insert / read-state change). Display data only, never an access
-   * decision; a miss, a Redis error or this flag off reads PostgreSQL exactly as before. Code-level default `false` for
-   * the same reason `AUTH_CONTEXT_CACHE_ENABLED` above is: turning it on is a deployment decision, not a retroactive one.
+   * decision; a miss, a Redis error or this flag off reads PostgreSQL exactly as before. Code-level default `true` (owner
+   * decision 1 Jan 2027 12:30, replacing the 2026-12-22 "stays false" rule); `false` is the emergency off.
    */
   @IsOptional()
   @Type(() => String)
   @Transform(({ value }) => strictBoolean(value))
   @IsBoolean({ message: STRICT_BOOLEAN_MESSAGE })
-  NOTIFICATION_UNREAD_CACHE_ENABLED: boolean = false;
+  NOTIFICATION_UNREAD_CACHE_ENABLED: boolean = true;
 
   /**
    * Redis checkpoint — Workspace Metadata Cache (`WorkspaceMetadataCacheService`). Caches only
@@ -515,20 +518,25 @@ export class EnvironmentVariables {
    * cache miss here always falls through to the exact same `core.workspace_schema_registry` read
    * the uncached path already performs, with identical fail-closed behaviour on every error case.
    *
-   * Same false-by-default rationale as every other cache flag above.
+   * Code-level default `true` (D-3 / owner H50, then the owner decision of 1 Jan 2027 12:30); `false` is the emergency off.
+   * Before turning it back on after time off, run `cache:flush entitycache` (see THREAT-MODEL.md, D-3).
    */
   @IsOptional()
   @Type(() => String)
   @Transform(({ value }) => strictBoolean(value))
   @IsBoolean({ message: STRICT_BOOLEAN_MESSAGE })
-  WORKSPACE_METADATA_CACHE_ENABLED: boolean = false;
+  WORKSPACE_METADATA_CACHE_ENABLED: boolean = true;
 
   /**
    * Wave 5 lane OPS — in-process L1 (`MetadataL1CacheService`) in front of the Redis caches above, for NON-AUTHORISATION
    * metadata only: workspace -> schema resolution, host label -> workspace, and the static permission catalogue. Never
    * sessions, auth contexts, security versions or per-user permissions. Only active for a kind whose own Redis cache
    * flag is on (CORE_ENTITY_CACHE_ENABLED / WORKSPACE_METADATA_CACHE_ENABLED), and only while this process holds its
-   * Redis invalidation subscription. Strict boolean; default false (enable per environment after the load test).
+   * Redis invalidation subscription. Strict boolean; default false. The only cache left OFF by the owner decision of 1 Jan
+   * 2027 12:30 (every other cache here defaults on), for a known risk: the entity-cache epoch flush (the upgrade/block/cutover epoch
+   * bump and the operator `cache:flush entitycache`) bumps the Redis epochs but never publishes an L1 invalidation, so a
+   * process that keeps running could serve a cached READY route past an upgrade block or HWS cutover for up to
+   * METADATA_L1_CACHE_TTL_MS (THREAT-MODEL.md, "caches on by default").
    */
   @IsOptional()
   @Type(() => String) // before Transform: stops enableImplicitConversion turning 'false' into true

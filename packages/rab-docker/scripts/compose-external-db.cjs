@@ -9,8 +9,8 @@
  *   - CREWFLOW_BUNDLED_DB pinned to '0' on db-setup and db-harden, and no CREWFLOW_BUNDLED_DB_ADMIN_URL (the bundled
  *     superuser URL, the only user of PG_DATABASE_PASSWORD): there is no bundled db to switch on, so "1 or unset" is refused
  *     by construction, and db-setup refuses a PG_DATABASE_URL that still names the host `db` (exit 64).
- * Everything else is docker-compose.production.yml word for word (#430's Redis set-up, R6's
- * NOTIFICATION_UNREAD_CACHE_ENABLED=false, every pinned value). This module derives the expected file from production.yml
+ * Everything else is docker-compose.production.yml word for word (#430's Redis set-up, the unread-count cache's
+ * NOTIFICATION_UNREAD_CACHE_ENABLED default true (owner 1 Jan 2027 12:30, replacing R6), every pinned value). This module derives the expected file from production.yml
  * with exactly those removals and compares:
  *   - externalTextParityProblems: every non-comment, non-blank line, in order (no YAML parser needed; the owner-login gate);
  *   - externalParseParityProblems: the parsed YAML documents (the credential-isolation gate, which has the parser), so a
@@ -38,8 +38,12 @@ const PINNED_BUNDLED_DB = "'0'";
 const ADMIN_SERVICES = Object.freeze(['db-setup', 'db-harden']);
 /** The services of the external file, exactly. */
 const EXTERNAL_SERVICES = Object.freeze(['db-harden', 'db-setup', 'rab-api', 'rab-redis', 'rab-worker']);
-/** R6 (owner answers 2026-12-19): the unread-count cache stays off in every compose file. */
-const R6_LINE = '  NOTIFICATION_UNREAD_CACHE_ENABLED: ${NOTIFICATION_UNREAD_CACHE_ENABLED:-false}';
+/**
+ * The unread-count cache's line (the name R6_LINE is kept for the callers). R6 (owner answers 2026-12-19) kept it off; the
+ * owner decision of 1 Jan 2027 12:30 ("caches on by default, like Twenty") turns it ON by default, still an `${...:-}`
+ * default so the environment keeps its emergency off (false).
+ */
+const R6_LINE = '  NOTIFICATION_UNREAD_CACHE_ENABLED: ${NOTIFICATION_UNREAD_CACHE_ENABLED:-true}';
 
 const isComment = (line) => /^\s*#/.test(line);
 const indentOf = (line) => /^ */.exec(line)[0].length;
@@ -204,7 +208,7 @@ function externalTextProblems(text, name = EXTERNAL_DB_FILE) {
   }
   const elsewhere = services.filter(([s]) => !ADMIN_SERVICES.includes(s));
   if (elsewhere.length) problems.push(`${name}: sets ${BUNDLED_DB_KEY} outside db-setup / db-harden (${[...new Set(elsewhere.map(([s]) => s ?? 'top level'))].join(', ')})`);
-  if (!lines.includes(R6_LINE)) problems.push(`${name}: the shared optional list does not keep NOTIFICATION_UNREAD_CACHE_ENABLED off by default (R6: "${R6_LINE.trim()}")`);
+  if (!lines.includes(R6_LINE)) problems.push(`${name}: the shared optional list does not keep NOTIFICATION_UNREAD_CACHE_ENABLED on by default with an emergency off (owner 1 Jan 2027, replacing R6: "${R6_LINE.trim()}")`);
   return problems;
 }
 
@@ -224,7 +228,7 @@ function externalModelProblems(model, name = EXTERNAL_DB_FILE) {
     const env = def?.environment ?? {};
     if (ADMIN_SERVICES.includes(svc) && String(env[BUNDLED_DB_KEY]) !== '0') problems.push(`${name}: ${svc} renders ${BUNDLED_DB_KEY} other than 0`);
     if (BUNDLED_ADMIN_URL_KEY in env) problems.push(`${name}: ${svc} has ${BUNDLED_ADMIN_URL_KEY}`);
-    if (/^rab-(api|worker)$/.test(svc) && String(env.NOTIFICATION_UNREAD_CACHE_ENABLED) !== 'false') problems.push(`${name}: ${svc} renders NOTIFICATION_UNREAD_CACHE_ENABLED other than false by default (R6)`);
+    if (/^rab-(api|worker)$/.test(svc) && String(env.NOTIFICATION_UNREAD_CACHE_ENABLED) !== 'true') problems.push(`${name}: ${svc} renders NOTIFICATION_UNREAD_CACHE_ENABLED other than true by default (owner 1 Jan 2027, replacing R6)`);
   }
   return problems;
 }
