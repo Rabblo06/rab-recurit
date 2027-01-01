@@ -19899,6 +19899,40 @@ runbooks, so nothing tells an operator to set a value that does nothing.
   `staging/verify-image-compose.test.cjs` 184/185 locally (the one failure, "R1: /dev (other than the /dev/null
   default) is refused", also fails on PR 7's head locally and is unrelated to these files).
 
+
+## 2026-12-27 — BUG-043: the schema roles lose the unused UPDATE / DELETE on core.login_history (LoginHistoryRevokeUnusedWrites1786724880000; owner H136, SQL-REVIEW-DB-PRS §134 exactly; branch fix/bug-043-login-history-revoke)
+
+- **Finding (Low, defence in depth).** `crewflow` held table-level DELETE / INSERT / SELECT / UPDATE on `core.login_history`
+  (1786682000000:238, copied 1:1 from the rab_app-era ACL), and 1786687000000's copy loop gave all four to `crewflow_app`.
+  No code path updates or deletes login history: every runtime write is an INSERT (auth.service.ts, oauth-sign-in-flow
+  .service.ts), and the only DELETE is the N4 retention definer, which runs as `rab_secure_owner`. Only RLS stopped those
+  two privileges, because the table has no UPDATE / DELETE policy for these roles. Actor → action → consequence: any code path
+  running as `crewflow_worker` (the Worker's login, a member of crewflow_app WITH INHERIT TRUE) or as the schema roles →
+  UPDATE / DELETE of failed-login evidence → today 0 rows, but a single later policy change (an `ALL` or `DELETE` policy)
+  would have let it erase brute-force evidence and the lockout count.
+- **Fix.** As `rab_secure_owner`: `REVOKE UPDATE, DELETE ON core.login_history FROM crewflow_app` and `… FROM crewflow`.
+  A post-condition reads the table's ACL with `aclexplode`, so a silent no-op REVOKE or a role membership cannot hide a
+  remaining grant. Both roles must end with exactly {INSERT, SELECT}, and crewflow_app must have no DELETE / UPDATE. down()
+  is a no-op, because re-granting would restore the defect. No RLS, FORCE or policy change. Nothing is granted to PUBLIC, and
+  no data is touched.
+- **What this does NOT fix (stated so it is not over-read).** The owner login `crewflow_owner` is a member of
+  `rab_secure_owner`, the table's owner, WITH INHERIT TRUE (owner-login bootstrap), so it keeps the owner's privileges.
+  Its UPDATE / DELETE still meet only FORCE RLS and the owner-only policy: 0 rows, not a 42501. The same holds on
+  `core.user_session`. Neither secure table has a per-statement guard like the PAY-1b grant-parity guards on the
+  crewflow-owned tables. So #555's assertion (retention-purge-functions spec :356, a direct DELETE by the runtime login
+  must raise 42501) stays red after this PR. Refusing the owner login per statement is a separate, owner-pending SQL item
+  (plan-docs/retention-SQL-DRAFT.md R-8).
+- **Five layers.** It removes a grant-layer privilege that no layer above uses. The guard → service → org-scope → RLS
+  layers are unchanged.
+- **Tests:** `login-history-revoke-unused-writes.integration.spec.ts` covers:
+  - the ACL catalogue (both roles hold exactly {INSERT, SELECT});
+  - the post-condition's refusal of drift (not vacuous);
+  - crewflow_worker's effective privileges (no UPDATE / DELETE);
+  - the abuse case: crewflow_app's UPDATE and DELETE get 42501 with and without a tenant context;
+  - the still-working sign-in INSERT.
+  The migration chain on PostgreSQL 16 / 17 / 18 runs in ci-migration-security (fresh, lifecycle, transition), with the
+  post-condition inside it.
+
 ## 2026-12-27 — BUG-011: an AI turn's token refund goes to the UTC day its reservation was taken on (owner H39 D: D1 (a) the column, D2 no extra CHECK, no backfill, D3 follow-up; P3; branch fix/bug-011-h39; core migration AiMessageBudgetDay1786724840000; SQL as SQL-REVIEW §97 D, PENDING the separate security review)
 
 ### Before
@@ -20036,3 +20070,23 @@ reservation was taken on.
   - `test/realtime_connection_service_test.dart`, group "F9 (R2) make-before-break" (14 tests): due time from `exp`; the second stream uses the refreshed token; make-before-break order; the chain plans from the new token; a quiet old stream reconciles; the given-up second stream; 429 keeps the first; a refused refresh stops; a network failure keeps the stream; a rotated stored token is not refreshed again; too-short and opaque tokens arm nothing; background cancels; the half-lifetime cooldown, which fails with the cooldown removed; F9's refresh racing a 401 refresh stays one refresh (single-flight); a 5xx on the refresh and a 503 on the second stream keep the first stream (review I-1, I-2).
   - `test/access_token_expiry_test.dart` (4 tests): the reader, including malformed and over-long tokens.
   - `test/api_client_refresh_ahead_test.dart` (3 tests): one shared refresh; an account signed out and replaced before the refresh is never refreshed or cleared (review L-1); no token means a 401 and no refresh.
+
+## 2027-01-01 — Production first-run window on 2 Jan: no IP restriction during the first sign-up, like Twenty (owner decision 1 Jan 02:10; deploy procedure only, no code, no SQL)
+
+- **Surface:** the public first-run route (`GET`/`POST /rest/v1/auth/first-run`, web page `/first-run`, entry of 2026-12-27 above) on the fresh DigitalOcean install, between the moment the Cloudflare Worker route goes live (runbook §7) and the owner's own sign-up (runbook §6). The earlier runbook draft put a temporary Cloudflare "only my IP" rule in front of that window; the owner removed it.
+
+```
+SECURITY TRADE-OFF (first-run window, like Twenty)
+Decision:   no IP restriction during first sign-up; the owner signs up
+            immediately after the route goes live.
+Risk:       someone who reaches /first-run first becomes platform admin.
+Mitigation: fresh install, no data; the owner signs up within minutes and
+            checks that Admins lists only him; first-run closes for good
+            after one admin; Crewflow's advisory lock prevents two at once.
+Recovery:   if anyone else is admin, wipe the database and redeploy.
+Reversal:   add the Cloudflare IP rule or Cloudflare Access back.
+```
+
+- **Code facts the mitigation relies on (unchanged, on main):** `first-run.service.ts` — `core.first_run_create_platform_admin` takes the bootstrap advisory lock and re-checks that the install is empty in ONE transaction, so two concurrent sign-ups cannot both win; once one platform admin exists `GET` answers `{"open":false}` and `POST` answers 404 like an unknown route, for good; per-IP rate limit on the route (Redis down → 503, fail closed).
+- **Procedure:** runbook `DEPLOY-RUNBOOK-0102.md` (owner docs) order §7 → §6 immediately → check Admin panel → Admins lists only the owner → continue. A second admin listed = stop, wipe the database, redeploy. The audit log keeps the two first-run entries (`via: first_run`, `via: first_run_signup`) as the record of who signed up and when.
+- **Residual risk:** the window is minutes long on a new hostname that has not been shared; a takeover is detectable at once (Admins list, audit entries) and recoverable because the install holds no data yet.
