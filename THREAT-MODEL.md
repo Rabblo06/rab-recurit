@@ -16830,6 +16830,104 @@ no reuse detection.
 
   Also `business-tables.spec.ts` (the trap validates) and `runtime-search-path.spec.ts` (a mis-set trap throws in both modes).
 
+## 2026-12-27 — Phase D-1 personal-data retention N1-N4 (RetentionPurgeFunctions1786724930000; owner H15 / H49; SQL-REVIEW §93.1-§93.3 + §102 A1/A2, Q-D3 guard; SQL deviation pending the owner: §120 / H104 A)
+- **What:** six functions and three new steps of the daily retention job. They remove other people's personal data (notifications, sessions, sign-in history) once it is older than the owner's periods:
+  - **N1/N2 `core.purge_expired_notifications`:** read notifications after 90 d, unread after 180 d, both counted from created_at. SECURITY INVOKER, owner crewflow, per organisation with the organisation bound. `push_delivery` rows go by cascade.
+  - **N3 `core.worker_cleanup_user_sessions`:** sessions that ended more than 30 d ago (revoked, idle-expired or absolutely expired) and whose refresh family is dead. SECURITY DEFINER, owner rab_secure_owner, system-wide. `login_handoff` rows go by cascade.
+  - **N4 `core.worker_cleanup_login_history`:** login history after 365 d, never while an audit-ship row is pending. Definer as above.
+  - **Counts:** three STABLE functions return candidates and total in one statement, with the same predicate as the purge. They exist for the 10 % guard.
+  - Refresh-token rows keep their existing 181-day cleanup. The outbox stays in report mode.
+- **Never:** audit_log, attendance, payroll and the other 6-year records. `DAILY_RETENTION_TARGETS` names exactly the five tables above; `NEVER_DELETE_TABLE_PATTERNS` is still checked at module load and in `daily-retention.never-delete.spec.ts`. The integration catalog check finds:
+  - each target function deletes only from its listed tables;
+  - its only other write is A2's `notification_inbox_revision` bump;
+  - the cascade closure stays inside the list.
+- **Off by default:** `NOTIFICATION_RETENTION_MODE`, `SESSION_RETENTION_MODE` and `LOGIN_HISTORY_RETENTION_MODE` all default to `off`. `report` counts only. The floors (90 / 180 / 30 / 365 d, and unread ≥ read) refuse to boot when broken. The functions refuse anything shorter with 22023, so configuration can only keep data longer. ~~None of the keys is in the compose files or `.env.example`.~~ *Superseded by the 2027-01-01 entry "H222 + D-1 switched on": the production compose files set all three modes to `purge`; the code defaults stay `off`.*
+- **Threats and controls:**
+  - *Session resurrection (§93.2, the one that can cause harm):* until USER_SESSION_ENFORCEMENT_CUTOVER, a missing `user_session` row is not a denial. Deleting a revoked or idle-expired session whose refresh family is still live would make that family usable again. Control: the purge keeps every session with a live family (`NOT EXISTS` live refresh token). The regression test proves that such a session older than 30 d is kept and is still not usable afterwards.
+  - *A definer that cannot see its probe table fails open:* the same test proves the definer sees `refresh_token`. The N4 test proves it sees `audit_ship_pending`, because a pending row keeps its login_history row.
+  - *A mass delete from a bad clock, configuration or bug:* the 10 % guard (owner Q-D3). Per organisation for notifications and per run for sessions and login history. The job counts first and refuses when candidates × 10 > total, or when the total is 0, NULL or smaller than the candidates. It never deletes more than `candidates` rows in one run, and batches are at most 1 000, 20 × capScale per scope, inside the 15-minute step budget. A refusal deletes nothing and logs only counts and the period.
+  - *The one-day override:* `RETENTION_PURGE_OVERRIDE_DATE` (valid on that UTC day only) and `RETENTION_PURGE_OVERRIDE_STEPS` (known step names only). Both are required. A malformed, partial or expired override is ignored with a warning (fail closed) and never echoes its value. It lifts only the 10 % refusal, never the floors, the mode or the per-run cap. The keys are read raw, so they can never stop the process booting.
+  - *Cross-tenant reach:* the notification purge is an invoker function under FORCE RLS. With no tenant context it returns 0 and the count returns (0, 0), both tested. Another organisation's rows are untouched (tested). The two system-wide definers read only rab_secure_owner tables, so the R4 frozen list is unchanged. PUBLIC has no EXECUTE; crewflow_app does. crewflow_app still cannot DELETE from user_session or login_history directly (42501, tested).
+  - *A stale cached inbox (A2):* every purge batch raises each affected inbox revision by exactly 1 in the same statement, so a cached list gets 200, not 304 (tested). A user or organisation delete is unaffected: there is no DELETE trigger.
+  - *Two replicas:* each step takes its own session advisory lock, and the definers also serialise each batch.
+- **check-protected-table-writes:** one approved allow-list line, `retention-purge-sql.ts` → `user_session`. It is a ci-security gate change, approved by the owner (H49 "allow-list entry yes, exact module only").
+- **SQL deviation pending the owner (H104 A):** the approved N3 text spells `pg_catalog.least(...)` 4 times. That function does not exist: PL/pgSQL creates the function and then fails every call with 42883 (proved on PG 16/17/18). This PR uses the `LEAST(...)` keyword with identical semantics. ~~It stays a draft until the owner answers.~~ *Superseded: the owner approved the deviation (SQL-REVIEW §120 A / H104 A), see also the 2027-01-01 entry.*
+- **Residual:** the count functions scan whole tables once a day, which is small today. Unread notifications between 90 and 180 d are rescanned on each batch, which is bounded. A3 (keep sessions named by an attendance device key) was not taken: the owner answered Q-D2 "no", and offline clock-in is off.
+- **Tests:**
+  - `retention-purge-functions.integration.spec.ts` covers the catalog and body pins, floors and bounds, dry runs, N1/N2 including the cascade, pointer, revision and 304→200, the N3 resurrection regression including the handoff cascade, N4 including the pending ship row and lockout, abuse 42501, and the migration down/up. It runs on PG 16/17/18 in CI.
+  - `personal-data-retention.job.spec.ts` covers the guard table, the per-run cap, batch and budget caps, report and off modes, override parsing, isolation and log lines.
+  - `env.validation.personal-data-retention.spec.ts` covers the env settings.
+  - The never-delete, daily-retention unit and daily-retention integration specs are extended.
+  - The posture goldens are updated.
+- **R-10 (SQL-REVIEW-DB-PRS §147, owner H162 2026-12-28; the BUG-046 pattern).** Finding: the N1/N2, N3 and N4 DELETEs were
+  `WHERE id IN (SELECT ... LIMIT p_batch FOR UPDATE SKIP LOCKED)`. Under a nested-loop semi join the LIMIT subquery is rescanned
+  per outer row, LockRows skips the rows the same command already deleted, and the LIMIT refills, so one call could delete
+  the whole eligible backlog instead of p_batch (actor: the daily retention job → consequence: the per-call and per-run caps
+  do not hold). Fix: §147's text exactly: each DELETE takes its ids from `WITH batch AS MATERIALIZED (... LIMIT p_batch FOR
+  UPDATE SKIP LOCKED)`, `USING batch`. A CTE Scan rescan re-reads the stored result, so a call deletes at most p_batch under
+  any plan. Eligibility predicates, grants, owners and definers are unchanged; only the three body hashes in the PG16 / 17 /
+  18 goldens change. Test: `retention-purge-functions.integration.spec.ts` "R-10 (§147)": per function, as configured and
+  with the BUG-046 plan forced (test-only, rolled back: planner switches off, an index on the ORDER BY key, a pg_temp copy of
+  the previous body that must delete more than p_batch in one call), every call returns min(p_batch, left) and the survivors stay.
+
+## 2026-12-28 — R-8: a secure-owner statement guard refuses the runtime login's UPDATE / DELETE / TRUNCATE on core.login_history and DELETE / TRUNCATE on core.user_session (SecureTableRuntimeWriteGuard1786724940000; SQL-REVIEW-DB-PRS §137, approved by the owner 2026-12-28 09:00 (H141); branch fix/r8-secure-table-write-guard)
+
+- **Finding (Medium, a single-layer control).** The one runtime login `crewflow_owner` is a member of `rab_secure_owner`,
+  the owner of both tables, WITH INHERIT TRUE (owner-login bootstrap). BUG-043 (#588) removed the schema roles' grants
+  but cannot touch inherited ownership. So on `core.login_history` and `core.user_session` only FORCE RLS and the
+  owner-only policy stopped its direct UPDATE / DELETE, and the result was "0 rows", not a refusal. Actor → action →
+  consequence: any runtime code path (API, Worker, CLI) running a mistaken or injected statement → UPDATE / DELETE /
+  TRUNCATE of failed-login evidence or live sessions. For UPDATE / DELETE that meant 0 rows today, and one later policy
+  change would have let it erase the lockout count's evidence or every session row. TRUNCATE is not subject to RLS:
+  before R-8 one TRUNCATE by the runtime login would empty either table (`TRUNCATE core.user_session CASCADE`, since
+  core.login_handoff references it, also empties login_handoff; the TRUNCATE privilege is inherited from the owner, and
+  no revoke or trigger stood in the way). RLS was the only layer for UPDATE / DELETE and there was no layer for
+  TRUNCATE: `retention-purge-functions.integration.spec.ts:356` was red.
+- **Fix (§137 byte for byte).** `core.secure_table_runtime_write_guard()`: plpgsql, SECURITY INVOKER, search_path pinned,
+  owned by `rab_secure_owner`, no PUBLIC EXECUTE. Two statement-level BEFORE triggers use it:
+  - `core.login_history`: UPDATE, DELETE, TRUNCATE;
+  - `core.user_session`: DELETE, TRUNCATE.
+
+  It raises 42501 unless `current_user` is `rab_secure_owner` or a superuser. The statement-level trigger fires whatever
+  the row count, so the 0-rows case is now a refusal. The trigger function names no crewflow-owned table (R4 rule).
+- **Still allowed, and why.**
+  - The sign-in INSERT into both tables, and the user_session UPDATE paths (revoke, last-seen, idle expiry,
+    security_version), which stay under `user_session_mutation_guard` and MFA-SESS-1.
+  - The N3 / N4 retention definers (owned by rab_secure_owner, so current_user = rab_secure_owner inside them).
+  - The user / organisation delete cascades: PostgreSQL runs referential actions as the referencing table's owner
+    (rab_secure_owner).
+  - Superusers: disposable-cluster fixtures and restores, exactly as PAY-1b's guard allows them; a superuser bypasses
+    privileges anyway.
+
+  `crewflow` is NOT exempted (unlike PAY-1b): after #588 it holds no UPDATE / DELETE here.
+- **Not in scope (stated so it is not over-read).** A user_session UPDATE column allow-list (the PAY-1 row-level pattern)
+  is not proposed. It is more SQL on the hot last-seen path, and `user_session_mutation_guard` already enforces the
+  session invariants. It can be its own item after 2 January.
+- **Bounded.** It protects every normal code path and any single mistaken or injected statement. A session that can
+  run arbitrary SQL as crewflow_owner can still `SET ROLE rab_secure_owner`, or disable, drop or replace the guard
+  through inherited ownership (G-02 / BC-01, owner-accepted; the same residual as the PAY-1b and MFA-SESS-1 guards). A
+  persisted disable or drop changes the posture fingerprints (`enabled=O`, the def / body hashes) and fails the drift
+  checks; a disable inside one transaction does not show there. A refused TRUNCATE still takes ACCESS EXCLUSIVE on the
+  table for the moment before the error (PostgreSQL locks before BEFORE TRUNCATE triggers fire), so sign-ins and session
+  lookups queue briefly; only code that already runs a TRUNCATE can cause that.
+- **Five layers.** It adds a database-layer refusal below RLS for these two tables. Guard → service → org-scope → RLS are
+  unchanged.
+- **Tests:** `secure-table-runtime-write-guard.integration.spec.ts` runs as the runtime login, connected as itself. It
+  covers:
+  - the five refused statements (user_session's TRUNCATE with CASCADE: without it the FK check stops it first, 0A000):
+    42501 with the guard's message, with and without a tenant context, and a DELETE aimed
+    at a real row touching nothing;
+  - what still works: the sign-in INSERTs, last-seen and revoke UPDATEs, the unchanged MFA-SESS-1 refusal, and the N3 / N4
+    definers deleting (rolled back);
+  - a user delete by the runtime login cascading (sessions removed, login_history.user_id NULL);
+  - §137's post-condition, the deployed body md5 equal to the module text, and the post-condition refusing drift;
+  - the migration round-trip (down, up, up twice refuses).
+
+  `retention-purge-functions.integration.spec.ts:356` turns green unchanged. The semantic goldens (PG16 / 17 / 18) and
+  `security-posture.golden.txt` gain the function, the two triggers, and the EXECUTE / owner lines.
+- **Status.** Approved by the owner 2026-12-28 09:00 (H141), after the separate security review (PASS-WITH-LOWS). It merges only when the
+  required ci-server gate is green on its head, with the R-8 behaviour specs among the passing files.
+
 ## 2026-12-27 — Phase B M3: a Venue Manager's default lists are 90 days back plus all future work (owner H40 A, SQL-REVIEW-DB-PRS.md §98 A exactly as written; branch mb/m3-vm-90-day-window; runtime predicate only, no DDL)
 
 - **What changes:** `GET /shifts`, `GET /offers` and `GET /shifts/sent` called by a Venue Manager (`scope.kind === 'venue'`) with no date filter of their own now return only work whose shift starts (for `/offers`: the seat's own start, `COALESCE(lower(sa.period), s.starts_at)`, the same basis as `shiftDateFrom`) at or after `now() - make_interval(days => 90)`, database time. The 90 is a code constant (`modules/scheduling/constants/venue-manager-list-window.ts`), not an environment setting and not a request parameter. `/shifts/sent`'s predicate sits in the `rows` CTE, so the page, `view_total` and every tab count see the same window. Managers (owner or delegated scope) are unchanged.
@@ -20070,6 +20168,61 @@ reservation was taken on.
   - `test/realtime_connection_service_test.dart`, group "F9 (R2) make-before-break" (14 tests): due time from `exp`; the second stream uses the refreshed token; make-before-break order; the chain plans from the new token; a quiet old stream reconciles; the given-up second stream; 429 keeps the first; a refused refresh stops; a network failure keeps the stream; a rotated stored token is not refreshed again; too-short and opaque tokens arm nothing; background cancels; the half-lifetime cooldown, which fails with the cooldown removed; F9's refresh racing a 401 refresh stays one refresh (single-flight); a 5xx on the refresh and a 503 on the second stream keep the first stream (review I-1, I-2).
   - `test/access_token_expiry_test.dart` (4 tests): the reader, including malformed and over-long tokens.
   - `test/api_client_refresh_ahead_test.dart` (3 tests): one shared refresh; an account signed out and replaced before the refresh is never refreshed or cleared (review L-1); no token means a 401 and no refresh.
+
+## 2027-01-01 — H222 + D-1 switched on: the Worker's notification DELETE policy, and N1-N4 purge mode in production (NotificationDeleteWorker1786724990000; owner 2027-01-01 03:05 UTC, H222 approved exactly as written; branch fix/r8-secure-table-write-guard, #599 carrying #555)
+
+### Before
+- `core.notification` had one policy, `notification_tenant` (FOR ALL, `organisation_id = core.current_org()`). The N1/N2
+  purge (`core.purge_expired_notifications`, SECURITY INVOKER, run by the Worker as the runtime login under FORCE RLS with
+  `rab.actor_type = 'worker'`) deleted through it. SF-5 (#210, not merged) drops that policy and adds no DELETE policy, so
+  after SF-5 the purge would delete 0 rows with no error: retention would silently stop.
+- Every N1-N4 mode defaulted to `off` and no compose file set one, so the approved purges never ran anywhere.
+
+### After
+- **Policy (additive):** `CREATE POLICY notification_delete_worker ON core.notification FOR DELETE USING (organisation_id =
+  core.current_org() AND current_setting('rab.actor_type', true) = 'worker');` — down() `DROP POLICY IF EXISTS
+  notification_delete_worker ON core.notification;`. Nothing else: ENABLE / FORCE RLS unchanged, no grant, nothing to PUBLIC.
+  - *Who can use it:* only a transaction that binds the organisation AND the server-set worker marker. `rab.actor_type` is
+    set only by `TenantContextService` from the server-side context (`runScopedForOrg` sets `worker`; every human request
+    binds `''`); it never comes from a request body, header or token claim. No tenant bound ⇒ `current_org()` is NULL ⇒ no
+    row matches (fail closed).
+  - *Today (SF-5 not merged):* adds no reach — `notification_tenant` already allows the same DELETE in the same
+    organisation. *After SF-5:* the only DELETE path on the table, limited to the Worker marker, so a human context (another
+    member, or the recipient) deletes 0 rows.
+  - *Residual risk:* any Worker job running in an organisation's scope could delete that organisation's notifications. No
+    Worker code other than the retention purge deletes from core.notification (`notification-delete-paths.spec.ts` and the
+    catalogue proof in `notification-inbox-revision-delete-proof.integration.spec.ts` enforce that), and the purge bumps the
+    inbox revision in the same statement (§102 A2).
+  - *Residual risk (BC-01, as for the payroll and holiday-pay worker policies):* `rab.actor_type` is a custom GUC the
+    runtime role can set itself, so injected SQL running as the runtime login inside an organisation-bound transaction
+    could set it to `worker`; once SF-5 lands, that would let it delete that organisation's notifications. No impact today:
+    `notification_tenant` already allows the same DELETE.
+  - *Follow-up for #210:* its post-condition expects exactly five policies on core.notification; with this policy it must
+    list six (a test-text change on #210, not new SQL) before #210 can merge.
+- **Switch on (owner: "purges ON in production from the first deploy"):** `docker-compose.image.yml` (the DigitalOcean
+  stack's base) COMMITS `NOTIFICATION_RETENTION_MODE`, `SESSION_RETENTION_MODE` and `LOGIN_HISTORY_RETENTION_MODE` = `purge`
+  on rab-worker only, so no env file can flip them by accident; `docker-compose.production.yml` and
+  `docker-compose.external-db.yml` default them to `purge` in their shared optional block. The code defaults stay `off`
+  (every other process and environment stays fail-safe). The periods are not committed: the code defaults equal the owner's
+  periods and the floors (90 / 180 / 30 / 365 d), so configuration can only keep rows longer.
+  - Unchanged: the 10 % guard (per organisation for notifications, per run for sessions / login history, fail closed on a
+    bad total), batched deletes (MATERIALIZED + USING, §147), the one-day override (unset), the outbox purge (report mode),
+    refresh tokens (181 d, the existing auth-tokens step), and never audit_log, attendance, payroll or the no-show flags.
+  - Fresh install: nothing is old enough to delete for weeks; the first eligible rows are read notifications on day 91.
+
+### Tests
+- `rab-worker/src/__tests__/integration/personal-data-retention.integration.spec.ts` (new, real PostgreSQL, the real job):
+  N1/N2 deletes only expired rows; the 10 % guard refuses organisation Y (its one expired row is over 10 % of its rows) in the same run while X (under 10 %) purges, and
+  the override lifts it for that step only; N4's per-run guard refuses a bulk backlog (nothing deleted) and the override then
+  deletes only rows > 365 d; N3 keeps live sessions; a full purge-mode run leaves every NEVER_DELETE table (audit_log,
+  attendance*, payroll*, ...) in every schema and the `no_show` worker_event rows byte-for-count unchanged; no tenant bound as
+  crewflow_owner: 0 notifications visible or deletable, the purge deletes 0, login_history / user_session DELETE get 42501;
+  H222's catalogue (cmd, permissive, PUBLIC, exact predicate, RLS + FORCE, no PUBLIC grant); SF-5 simulated in a rolled-back
+  transaction (notification_tenant dropped, #210's two SELECT policies): another member and the recipient delete 0, the
+  worker marker deletes the row; BUG-043's column check (crewflow: no column UPDATE; UPDATE / DELETE get 42501).
+- Posture: the three semantic goldens gain the one policy line; `migration-security-check.ts` pins it as the migration's only
+  reviewed drift. The compose verifiers (verify-image-compose, verify-digitalocean, compose-owner-login, compose-external-db,
+  compose-include, compose-credential-isolation, compose-one-image) pass locally.
 
 ## 2027-01-01 — Production first-run window on 2 Jan: no IP restriction during the first sign-up, like Twenty (owner decision 1 Jan 02:10; deploy procedure only, no code, no SQL)
 
