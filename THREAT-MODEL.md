@@ -20316,3 +20316,64 @@ Reversal:   add the Cloudflare IP rule or Cloudflare Access back.
   workspace-execution-context, workspace-command-runner, workspace-provisioning-owner-flow and storage-cleanup-correctness, and the
   worker suites workspace-not-ready-skip and report-email-cancellation-audit. This workflow is not a required gate; the required
   gates keep running the code default (off).
+
+## 2027-01-01 — Caches on by default, like Twenty: five Redis caches default ON, each switch an emergency off; `METADATA_L1_CACHE_ENABLED` stays OFF (owner decision 1 Jan 12:30; replaces H204; branch feat/cache-defaults-on, on top of #631; no SQL)
+
+- **What changed:** the DEFAULT of five switches, nowhere their logic. `AUTH_CONTEXT_CACHE_ENABLED`, `USER_SESSION_CACHE_ENABLED`,
+  `CORE_ENTITY_CACHE_ENABLED`, `WORKSPACE_METADATA_CACHE_ENABLED` and `NOTIFICATION_UNREAD_CACHE_ENABLED` are `true` in the code
+  (`environment-variables.ts`), `${KEY:-true}` in `docker-compose.production.yml` and `docker-compose.external-db.yml` (the shared
+  optional list, rab-api and rab-worker), `NOTIFICATION_UNREAD_CACHE_ENABLED: ${...:-true}` in the development, qa and local-build
+  compose files, and `KEY=true` in the `runtime.env` template of the DigitalOcean stack. `docker-compose.image.yml` now commits none
+  of the six: its committed `NOTIFICATION_UNREAD_CACHE_ENABLED` line was removed, because a compose `environment:` entry overrides
+  `runtime.env` and would have made that cache's emergency off there a compose.env edit instead. D-3's "the code default stays
+  false" and H204's "session cache off for 2 Jan" are superseded. The integration suites run the code default, so every required
+  gate now exercises the cached paths (before, only the specs that set a switch did). Pinned by
+  `env.validation.cache-defaults.spec.ts` (defaults, each switch off alone, the compose and runtime.env lines),
+  `env.validation.strict-booleans.spec.ts`, `notification-unread-cache-default.spec.ts` and the external-db lint.
+- **Emergency off (runbook):** set that cache's key to `false` in `runtime.env` (DigitalOcean; the compose environment elsewhere),
+  then restart rab-api and rab-worker. One key, one cache; PostgreSQL is the authority either way and no data migration is
+  needed. Turning `WORKSPACE_METADATA_CACHE_ENABLED` on again after time off: first `cache:flush entitycache --environment
+  production --actor-email <admin> --organisation <uuid>` (D-3, review N2).
+- **H153 with the caches on (unchanged code; now on the default path):**
+  - *Revoke, then delete, with the error surfaced:* `assertSignOutCacheCleared` (sign-out-cache-check.ts:35-39) waits for this
+    request's cache deletes and throws `SignOutCacheNotClearedException` (503 `SIGN_OUT_CACHE_NOT_CLEARED`) when one failed, did
+    not finish or never started. Callers: `AuthService.logout` (auth.service.ts:949, POST /auth/logout) and `ProfileService`
+    (profile.service.ts:86: DELETE /profile/sessions/:familyId, DELETE /profile/sessions, POST /profile/sessions/logout-all).
+    It is a no-op only when `USER_SESSION_CACHE_ENABLED` is false, which is now the emergency-off state, not the default.
+    Specs: logout-cache-not-cleared.spec.ts, profile-sign-out-cache-not-cleared.spec.ts, sign-out-cache-check.spec.ts.
+  - *The re-check after caching:* a miss writes the C1 entry before the liveness check, which runs in PostgreSQL on every request,
+    hit or miss; a refused session deletes the entry again (jwt-auth.guard.ts:330-334, `dropRefusedSessionCacheEntry`). Specs:
+    jwt-auth.guard.session-cache.spec.ts, user-session-redis-cache.integration.spec.ts.
+  - *Redis down means no stale cache:* any Redis error is a miss (user-session-cache.service.ts `get`), and the session-cache gate
+    starts CLOSED at boot (session-cache-reconnect-clear.ts:220-222) and closes on every close/reconnecting/end, so PostgreSQL
+    serves until the scoped clear has finished (`get` checks `sessionCacheGateOpen()`, user-session-cache.service.ts:231-232). The
+    attach runs only while the cache is on (user-session-cache.service.ts:161-172), which is now the default.
+  - *The scoped clear after a reconnect:* SCAN MATCH `crewflow:<NODE_ENV>:usersession:*` and UNLINK in batches, protected key
+    families skipped, never FLUSHDB/FLUSHALL (session-cache-reconnect-clear.ts:74-105). Specs: session-cache-reconnect-clear.spec.ts
+    and session-cache-reconnect-clear.integration.spec.ts.
+- **`METADATA_L1_CACHE_ENABLED` stays OFF (the owner's "if L1 has a known risk, leave only L1 off"). Known risk, found for this
+  decision:** the L1 holds no sessions, auth contexts or per-user or per-role permissions (closed kind list,
+  metadata-l1-cache.service.ts:41), so a revoked permission or role is never served from it. But `flushEntityCache`
+  (entity-cache-flush.ts:109-134) only INCRs the Redis epochs and never publishes the L1 invalidation message; only
+  `CoreEntityCacheService.invalidate` does (core-entity-cache.service.ts:304). `flushEntityCache` is the migrate-on-start
+  upgrade bump and the workspace upgrade-block / HWS-cutover `flushBlockCache` (migrate-on-start.ts:470-471, 549) and the
+  operator's `cache:flush entitycache`. A process that keeps running while another one does that (rab-worker while rab-api restarts
+  and migrates, a second replica, the API while a CLI sets a block) keeps serving its L1 copy of a READY
+  `workspace_schema_resolution` (core-entity-cache.service.ts:230-232) for up to `METADATA_L1_CACHE_TTL_MS` (2 s, at most 5 s).
+  The upgrade-block and cutover refusal (`isUpgradeBlocked` / `cutoverStateRefused`, schema-resolver.service.ts:146) runs only on
+  a fetch, so for that window such a process can still route to a blocked or mid-cutover workspace. The repository treats exactly
+  this as fatal on the Redis layer (a failed bump during a block refuses to serve: `WorkspaceBlockCacheError`, exit 68,
+  migrate-on-start.ts:168-179), and no test covers L1 with a block or cutover. Secondary: the L1 subscriber has no half-open-link
+  probe (RealtimeSubscriber got PING probes in R1), so a silently dead subscription stays "live"; staleness is still bounded by the
+  TTL. L1 saves Redis GETs only, no database statement. Fix before it can be turned on (follow-up, code only): publish an L1
+  clear-all from `flushEntityCache`, plus a test with L1 on across an upgrade block.
+- **Residual risk (the five on):** the trade-offs already accepted per cache are now the default: the D-3 routing trade-off (H50;
+  wrong-tenant protection rests on live membership, row RLS and `core.current_org()`, and a manual registry change needs
+  `cache:flush entitycache`), C1's at-most-60 s entry with liveness still read from PostgreSQL every request (H19), and the
+  display-only core-entity and unread-badge caches (at most their epoch TTL after a missed invalidation). A deploy that wants the
+  old behaviour must now set a switch to `false` explicitly; an environment that omits it gets the cache. `USER_SESSION_SNAPSHOT_CACHE_ENABLED`
+  (owner H47) is not part of this decision and stays off; with C1 on by default, setting it true alone is now accepted at boot.
+- **Tests:** every required gate runs the suites with the five caches on (the code default); isolation and abuse suites
+  (organisation-isolation, workspace-membership-abuse-cases, manager-workspace-abuse-cases, connection-pool-context-isolation, the
+  session suites, and the worker's worker-operations-abuse-cases, H50's gate) run unchanged with them on. The one spec that relied
+  on unset meaning off (user-session-cache-performance's OFF leg) now sets `false` explicitly. No assertion was weakened or removed.

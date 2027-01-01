@@ -11,7 +11,7 @@ import { resolveAuthCacheMacKey } from '../../secret-encryption/keyring.util';
 /**
  * P1E — the version-keyed Redis cache for `AuthSecuritySnapshotService.build()`'s own result.
  * PostgreSQL remains the sole authority; this is a read-through accelerator, gated behind
- * `AUTH_CONTEXT_CACHE_ENABLED` (default false — every call here is a guaranteed no-op miss when
+ * `AUTH_CONTEXT_CACHE_ENABLED` (default true since 1 Jan 2027; false is the emergency off — every call here is a no-op miss when
  * the flag is off, see `isEnabled()`).
  *
  * THE CENTRAL DESIGN DECISION — the version vector is part of the cache KEY, never a field

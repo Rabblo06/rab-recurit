@@ -26,7 +26,7 @@ export interface UnreadCacheScope {
 }
 
 /**
- * Step 9 — the unread-badge cache (NOTIFICATION_UNREAD_CACHE_ENABLED, default off).
+ * Step 9 — the unread-badge cache (NOTIFICATION_UNREAD_CACHE_ENABLED, default on since 1 Jan 2027; false is the emergency off).
  *
  *   key = crewflow:{env}:notifunread:{org}:{workspace|none}:{user}:r{revision}
  *   hw  = crewflow:{env}:notifunread:{org}:{workspace|none}:{user}:hw
