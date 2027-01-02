@@ -305,7 +305,7 @@ function compare(baseDoc, headDoc) {
   return [...uniq.values()].sort((a, b) => order[a.level] - order[b.level] || (a.operation < b.operation ? -1 : a.operation > b.operation ? 1 : 0) || (a.message < b.message ? -1 : 1));
 }
 
-const mdEscape = (s) => String(s).replace(/\|/g, '\\|').replace(/\n/g, ' ');
+const mdEscape = (s) => String(s).replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/[\r\n]/g, ' ');
 
 function summarize(findings, { accepted = false, baseOps = 0, headOps = 0 } = {}) {
   const count = (l) => findings.filter((f) => f.level === l).length;
