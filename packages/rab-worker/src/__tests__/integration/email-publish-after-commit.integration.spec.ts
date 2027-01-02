@@ -151,7 +151,7 @@ describeIfDb('account/auth email fast publish happens only after COMMIT (integra
     );
   const jobFor = (rowId: string) => jobs.getJob(`email-outbox.${rowId}.attempt.0`);
   /** Every job id the queue holds, in any state. */
-  const jobIds = async () => new Set((await jobs.getJobs(['waiting', 'active', 'delayed', 'failed', 'completed', 'prioritized', 'waiting-children', 'paused'])).map((j) => String(j.id)));
+  const jobIds = async () => new Set((await jobs.getJobs(['waiting', 'active', 'delayed', 'failed', 'completed', 'prioritized', 'waiting-children'])).map((j) => String(j.id)));
   async function eventually<T>(read: () => Promise<T>, ok: (v: T) => boolean, ms = 15_000): Promise<T> {
     const until = Date.now() + ms;
     let v = await read();

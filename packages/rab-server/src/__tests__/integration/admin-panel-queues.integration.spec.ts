@@ -139,6 +139,23 @@ describeIfDb('admin panel queues (integration, real BullMQ)', () => {
     expect(res.body.queues.find((q: { name: string }) => q.name === 'crewflow-audit-events').actions).toEqual({ retry: [], delete: [], lockedReason: expect.stringMatching(/best effort/) });
   });
 
+  it('a paused queue\'s jobs still show in the overview count (bullmq 6 has no separate "paused" state: they are "waiting")', async () => {
+    const push = queueOf('rab-push', consumerPrefix);
+    await push.pause();
+    const job = await push.add('send', { pushOutboxId: randomUUID(), organisationId: orgId });
+    try {
+      expect(await push.isPaused()).toBe(true);
+      const res = await http().get('/rest/v1/admin/queues').set(bearer(adminToken));
+      expect(res.status).toBe(200);
+      const pushQ = res.body.queues.find((q: { name: string }) => q.name === 'rab-push');
+      expect(pushQ.counts.waiting).toBe(1);
+      expect(pushQ.counts).not.toHaveProperty('paused');
+    } finally {
+      await job.remove().catch(() => undefined);
+      await push.resume();
+    }
+  });
+
   it('job list: ids + safe error class + allowlisted ids only — never data, the failure message or a token', async () => {
     const res = await http().get('/rest/v1/admin/queues/rab-email/jobs?state=failed').set(bearer(adminToken));
     expect(res.status).toBe(200);

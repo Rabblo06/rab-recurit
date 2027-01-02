@@ -61,7 +61,8 @@ export interface QueueHealth {
 const DEFAULT_LIMIT = 50;
 /** BullMQ queues the engine owns (statements live in the payroll module; their loop stats are in the worker stats hash). */
 const OBSERVED_QUEUES = [EMAIL_QUEUE_NAME, PUSH_QUEUE_NAME];
-const JOB_STATES = ['waiting', 'active', 'delayed', 'completed', 'failed', 'paused', 'prioritized', 'waiting-children'] as const;
+// bullmq 6 has no 'paused' job state: a paused queue's jobs stay in 'waiting' and are counted there.
+const JOB_STATES = ['waiting', 'active', 'delayed', 'completed', 'failed', 'prioritized', 'waiting-children'] as const;
 
 interface ScopedQuery {
   kind: OutboxKind;

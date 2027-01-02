@@ -49,7 +49,7 @@ async function pendingSchedulerJobs(redis: Redis, prefix: string) {
   const jobs: Array<{ queue: string; id: string; scheduler: string | undefined; name: string; data: string; opts: string }> = [];
   for (const name of SCAN_QUEUE_NAMES) {
     const q = new Queue(name, { connection: redis, prefix });
-    for (const job of await q.getJobs(['delayed', 'wait', 'prioritized', 'paused'])) {
+    for (const job of await q.getJobs(['delayed', 'wait', 'prioritized'])) {
       if (!job) continue;
       jobs.push({ queue: name, id: String(job.id), scheduler: job.repeatJobKey, name: job.name, data: JSON.stringify(job.data), opts: JSON.stringify(job.opts) });
     }

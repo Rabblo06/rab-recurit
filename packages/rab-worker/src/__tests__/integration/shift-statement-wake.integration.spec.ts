@@ -186,7 +186,7 @@ describeIf('J1b pay-statement dispatcher wake (integration)', () => {
 
   const recordRow = async (id: string) => (await adminDataSource.query(`SELECT * FROM ${await businessTableOf(adminDataSource, 'payroll_record', id)} WHERE id = $1`, [id]))[0];
   const wakeJobs = async () =>
-    (await reports.getJobs(['wait', 'delayed', 'prioritized', 'paused', 'active', 'completed', 'failed'])).filter((j): j is Job => Boolean(j) && j!.name === STATEMENT_WAKE_JOB_NAME);
+    (await reports.getJobs(['wait', 'delayed', 'prioritized', 'active', 'completed', 'failed'])).filter((j): j is Job => Boolean(j) && j!.name === STATEMENT_WAKE_JOB_NAME);
   async function eventually<T>(read: () => Promise<T>, ok: (v: T) => boolean, ms = 8_000): Promise<T> {
     const until = Date.now() + ms;
     let v = await read();
