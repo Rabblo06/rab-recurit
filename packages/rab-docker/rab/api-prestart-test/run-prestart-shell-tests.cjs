@@ -858,7 +858,7 @@ for (const entry of [
 // The #660 read-only tool runs with --no-deps (db-setup does not run): without an existing hand-over it is refused (64).
 r = run('oneoff-bullmq-no-handover', { ...BASE, PG_DATABASE_URL: '' }, { handover: {}, entry: 'api-prestart.sh node packages/rab-worker/dist/tools/check-bullmq-legacy-schedules.js' });
 check('13g DENIAL the BullMQ legacy-schedule one-off without a hand-over -> refused (64); the tool never runs', r.code === 64 && HANDOVER_MISSING.test(r.out) && !/STUB tini/.test(r.out), r.out);
-r = run('oneoff-pending-handover', { ...BASE, PG_DATABASE_URL: '' }, { handover: GOOD, entry: 'api-prestart.sh node packages/rab-server/dist/database/typeorm/scripts/check-pending-migrations.js' });
+r = run('oneoff-pending-handover', { ...BASE, PG_DATABASE_URL: '', APP_SECRET: STRONG_SECRET }, { handover: GOOD, entry: 'api-prestart.sh node packages/rab-server/dist/database/typeorm/scripts/check-pending-migrations.js' });
 check('13h the pending-migration one-off on the existing hand-over builds the crewflow_owner URL and runs', r.code === 0 && /PG_DATABASE_URL built from the db-setup hand-over/.test(r.out) && /one-off command: running it as crewflow_owner/.test(r.out), r.out);
 // Security review of #656, INFO-1: NODE_OPTIONS on a one-off could load other code before the allowed entry point: refused.
 r = run('oneoff-node-options', { ...BASE, NODE_OPTIONS: '--require=/tmp/x.js' }, { entry: ONEOFF });
