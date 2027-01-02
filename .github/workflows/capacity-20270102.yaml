@@ -1,0 +1,165 @@
+name: Crewflow isolated capacity measurement 20270102
+on:
+  push:
+    branches: ['test/crewflow-1000-20270102-e6c5f53']
+    paths: ['.github/workflows/capacity-20270102.yaml']
+permissions:
+  contents: read
+
+jobs:
+  capacity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    services:
+      redis:
+        # redis:7-alpine index digest, equal to .github/ci-images/redis and ci-e2e.yaml web-live (Dependabot renews them)
+        image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+        ports: ['127.0.0.1:6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DB_TARGET: local
+      REDIS_URL: redis://127.0.0.1:6379
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/yarn-install
+      - uses: ./.github/actions/restore-cache
+      - name: Build the workspace libraries and the API (the smoke runs dist/main.js, as deployed)
+        run: |
+          npx nx run-many -t build -p rab-shared,rab-emails,rab-ui
+          npx nx run-many -t build -p rab-server,rab-worker
+      - uses: ./.github/actions/disposable-postgres
+      - name: Build the database the owner-login way (provider SQL, migrate child, head-state checks)
+        run: |
+          npx ts-node --transpile-only -P packages/rab-server/tsconfig.app.json packages/rab-server/src/database/typeorm/scripts/twenty-mode-check.ts ci-db
+        env:
+          NODE_ENV: test
+          TWENTY_PG_CONTAINER: disposable-postgres
+          TWENTY_CI_DB_FILE: ${{ runner.temp }}/perf-smoke-database.env
+      - name: Test 1000 distinct readers with peak, double traffic and recovery
+        env:
+          WORK: ${{ runner.temp }}/perf-smoke
+        run: |
+          set -euo pipefail
+          set -a; source "${RUNNER_TEMP}/perf-smoke-database.env"; set +a
+          eval "$(node packages/rab-server/src/database/typeorm/scripts/twenty-test-env.cjs "$OWNER_DB" --source bootstrap)"
+          unset TWENTY_MODE_TESTS CREWFLOW_OWNER_BOOTSTRAP_PASSWORD CREWFLOW_WORKER_BOOTSTRAP_PASSWORD CREWFLOW_APP_BOOTSTRAP_PASSWORD CREWFLOW_BOOTSTRAP_PASSWORD
+          mkdir -p "$WORK"
+          # Part C4: one schema per workspace is the only mode. ci-db started this database the way production starts (the
+          # 0.7.0 cutover sentinel is set), and the seeds below write the workspace schemas, as the API reads them.
+          NODE_ENV=test REDIS_URL=redis://127.0.0.1:6379/3 E2E_LIVE_OUT="$WORK" PG_DATABASE_URL='' DATABASE_URL='' DATABASE_URL_UNPOOLED='' \
+            node node_modules/ts-node/dist/bin.js --transpile-only -P packages/rab-server/tsconfig.spec.json packages/rab-e2e-testing/live/seed-live-e2e.ts > "$WORK/seed-live.log" 2>&1 \
+            || { echo "fixture setup failed"; exit 1; }
+          # shellcheck disable=SC1091
+          source "$WORK/live.env"
+          echo "::add-mask::${E2E_SEED_PASSWORD}"
+          PERF_ADMIN_URL="$TEST_DATABASE_ADMIN_URL" node packages/rab-e2e-testing/system/perf/seed-volume.mjs --staff 5000 --shifts 50000 --live-bookings 0 --pending-offers 0 --out "$WORK/volume.json"
+          PERF_ADMIN_URL="$TEST_DATABASE_ADMIN_URL" node packages/rab-e2e-testing/system/perf/seed-volume.mjs --batch live --staff 5000 --live-bookings 1500 --pending-offers 2000 \
+            --live-start "$(date -u -d '+8 minutes' +%FT%TZ)" --live-minutes 22 --out "$WORK/work.json"
+          cat > "$GITHUB_WORKSPACE/capacity-meter.cjs" <<'METER'
+          // Only synthetic requests. No SQL text, parameters, paths with IDs or identities in telemetry.
+          const http=require('node:http'), fs=require('node:fs');
+          const {AsyncLocalStorage}=require('node:async_hooks');
+          const {monitorEventLoopDelay}=require('node:perf_hooks');
+          const als=new AsyncLocalStorage(), pg=require('pg');
+          const delays=monitorEventLoopDelay({resolution:20}); delays.enable();
+          const dest=process.env.METRIC_FILE;
+          const save=x=>fs.appendFileSync(dest,JSON.stringify({time:Date.now(),...x})+'\n');
+          let agg={}, count=0;
+          let now=()=>performance.now();
+          const emit=http.Server.prototype.emit;
+          http.Server.prototype.emit=function(event,...args){
+           if(event!=='request')return emit.call(this,event,...args);
+           const [req,res]=args,t=now(),p=req.url.split('?')[0],name=(
+           ['/payroll/runs/prepare','/payroll/records/bulk-approve','/attendance/clock-in','/attendance/clock-out','/attendance/check-in','/attendance/me/active','/offers/mine','/auth/me','/auth/login','/shifts','/search','/staff','/dashboard/summary'].find(k=>p==='/rest/v1'+k)||'other');
+           const ctx={name,sql:0,clientMs:0,poolMs:0,parts:{}};
+           res.once('finish',()=>{
+           const a=agg[name]??={n:0,ms:0,sql:0,clientMs:0,poolMs:0};
+           const ms=now()-t;a.n++;a.ms+=ms;a.sql+=ctx.sql;a.clientMs+=ctx.clientMs;a.poolMs+=ctx.poolMs;
+           if(name==='/payroll/runs/prepare')save({prepare:{...ctx,ms,status:res.statusCode}});
+           });
+           return als.run(ctx,()=>emit.call(this,event,...args));
+          };
+          function monitor(proto,key){
+           const old=proto[key];
+           proto[key]=function(...args){
+           const c=als.getStore(),t=now();if(!c)return old.apply(this,args);
+           const q=key==='query';if(q)c.sql++;
+           const cb=args.at(-1);let ended=false;
+           const end=()=>{if(ended)return;ended=true;const dt=now()-t;
+           if(q)c.clientMs+=dt;else c.poolMs+=dt;
+           if(q&&c.name==='/payroll/runs/prepare'){
+           const str=String(args[0]?.text??args[0]).toLowerCase();
+           const k=str.includes('advisory_xact_lock')?'lock':/insert into .*payroll_run_line/.test(str)?'writeLine':str.includes('holiday_pay')?'holiday':str.includes('payroll_record')?'readRecords':str.includes('payroll_run')?'run':'other';
+           const b=c.parts[k]??={n:0,ms:0,max:0};b.n++;b.ms+=dt;b.max=Math.max(b.max,dt)
+           }};
+           if(typeof cb==='function')args[args.length-1]=function(...v){end();return cb.apply(this,v)};
+           const out=old.apply(this,args);if(out?.then)out.then(end,end);return out;
+           };
+          }
+          monitor(pg.Client.prototype,'query');monitor(pg.Pool.prototype,'connect');
+          setInterval(()=>{save({agg,rss:process.memoryUsage().rss,loopP95:delays.percentile(95)/1e6});agg={};delays.reset()},5000).unref();
+          METER
+          node <<'DRIVER'
+          const fs=require('node:fs');
+          let m=fs.readFileSync('packages/rab-e2e-testing/system/perf/load-mix.mjs','utf8');
+          function edit(a,b){if(!m.includes(a))throw Error('unexpected load driver version');m=m.replace(a,()=>b)}
+          edit('const T0 = Date.now() + 2_000;', 'let T0 = Date.now(), cursor=0, maxInflight=0, signins={}; const attempted=new Set(), active=new Set();');
+          edit('inFlight++;','inFlight++;maxInflight=Math.max(maxInflight,inFlight);const issuedPhase=PHASES[phaseIdx]?.name;');
+          edit("samples.push([PHASES[phaseIdx]?.name ?? 'prep', group, endpoint, res.status", "samples.push([issuedPhase ?? 'prep', group, endpoint, res.status");
+          edit('  const s = pick(readers);','  const s = readers[cursor++ % readers.length];');
+          edit('  await staffCall(s, \'staff-read\', name, \'GET\', path, undefined, at);',"  attempted.add(s.email);const r=await staffCall(s, 'staff-read', name, 'GET', path, undefined, at);if(r.status>=200 && r.status<300)active.add(s.email);");
+          edit('  samples.length = 0;', "  signins={sessions:staffSessions.size, failed, durationMs:Date.now()-t0, timings:summarise(()=>true)};samples.length=0;maxInflight=0;");
+          edit('  const start = Date.now();\n  const total', '  const start = T0 = Date.now();\n  const total');
+          edit('    errorsSample,', "    activeReaders:active.size,attemptedReaders:attempted.size,signins,maxInflight, errorCount:errorsSample.length, unfinished:inFlight,");
+          edit('  await sleep(5000);\n  clearInterval(sampler);', '  for(let i=0;i<32&&(i<5||inFlight);i++)await sleep(1000);\n  clearInterval(sampler);');
+          let start=m.indexOf("    const act = await sh("),stop=m.indexOf('    if (act)',start);
+          if(start<0||stop<0)throw Error('database sampler');
+          m=m.slice(0,start)+'    const act=await sh("docker",["exec",pgc,"psql","-XAt","-U","ci_bootstrap","-d","postgres","-c","select count(*), count(*) filter(where state=$active$),count(*) filter(where wait_event_type=$Lock$) from pg_stat_activity where backend_type=$client backend$ and pid<>pg_backend_pid()"]);\n'+m.slice(stop);
+          fs.writeFileSync(process.env.WORK+'/day.mjs',m);
+          DRIVER
+          node --check "$WORK/day.mjs"
+          node --check capacity-meter.cjs
+          echo "vCPUs=$(nproc) RAM MiB=$(free -m | awk '/^Mem:/ {print $2}')"
+          (cd "$WORK" && exec env -u DATABASE_URL -u DATABASE_DIRECT_URL -u DATABASE_URL_UNPOOLED -u TEST_DATABASE_ADMIN_URL -u TEST_DATABASE_URL_UNPOOLED -u TEST_DATABASE_URL -u MIGRATION_SECURITY_ADMIN_URL -u DB_TARGET \
+            NODE_ENV=development RAB_RUNTIME_ENV=development PG_DATABASE_URL="$TEST_DATABASE_URL" REDIS_URL=redis://127.0.0.1:6379/1 APP_SECRET="$APP_SECRET" PORT=3490 \
+            APP_URL=http://127.0.0.1:5173 ACCOUNTS_URL=http://127.0.0.1:5173 CORS_ORIGINS=http://127.0.0.1:5173 TRUSTED_PROXY_CIDRS=127.0.0.1/32 \
+            EMAIL_DRIVER=LOGGER STORAGE_DRIVER=LOCAL STORAGE_LOCAL_ROOT="$WORK/storage" SENTRY_DSN= \
+            METRIC_FILE="$WORK/meter.jsonl" node -r "$GITHUB_WORKSPACE/capacity-meter.cjs" "$GITHUB_WORKSPACE/packages/rab-server/dist/main.js") > "$WORK/api.log" 2>&1 &
+          api=$!
+          (cd "$WORK" && exec env -u DATABASE_URL -u DATABASE_DIRECT_URL -u DATABASE_URL_UNPOOLED -u TEST_DATABASE_ADMIN_URL -u TEST_DATABASE_URL_UNPOOLED -u TEST_DATABASE_URL -u MIGRATION_SECURITY_ADMIN_URL -u DB_TARGET \
+            NODE_ENV=development RAB_RUNTIME_ENV=development PG_DATABASE_URL="$TEST_DATABASE_URL" REDIS_URL=redis://127.0.0.1:6379/1 APP_SECRET="$APP_SECRET" PORT=3491 WORKER_SCHEDULER=bullmq \
+            APP_URL=http://127.0.0.1:5173 ACCOUNTS_URL=http://127.0.0.1:5173 CORS_ORIGINS=http://127.0.0.1:5173 TRUSTED_PROXY_CIDRS=127.0.0.1/32 \
+            EMAIL_DRIVER=LOGGER STORAGE_DRIVER=LOCAL STORAGE_LOCAL_ROOT="$WORK/storage" SENTRY_DSN= \
+            node "$GITHUB_WORKSPACE/packages/rab-worker/dist/main.js") > "$WORK/worker.log" 2>&1 &
+          worker=$!
+          for _ in $(seq 1 180); do curl -s -o /dev/null --max-time 2 http://127.0.0.1:3490/healthz && break; sleep 1; done
+          curl -sf --max-time 5 http://127.0.0.1:3490/healthz > /dev/null || { echo "API health check failed"; exit 1; }
+          kill -0 "$worker"
+          PERF_API=http://127.0.0.1:3490 PERF_ORIGIN=http://127.0.0.1:5173 PERF_PASSWORD="$E2E_SEED_PASSWORD" PERF_APP_SECRET="$APP_SECRET" PERF_WORK="$WORK/work.json" \
+            PERF_PHASES=warmup:120:0.5,peak:900:1,spike:180:2,recovery:120:1 PERF_MANAGER_SESSIONS=8 PERF_STAFF_READERS=1000 PERF_PAYROLL_RUN_AT=420 \
+            PERF_PG_CONTAINER=disposable-postgres PERF_API_PID="$api" PERF_WORKER_PID="$worker" \
+            node "$WORK/day.mjs" "$WORK/load.json" > "$WORK/driver.log" 2>&1 || { echo 'Load driver failed'; grep '^\[load-mix\]' "$WORK/driver.log" || true; exit 1; }
+          grep '^\[load-mix\]' "$WORK/driver.log" || true
+          kill -0 "$worker"
+          node -e "const r=require(process.argv[1]);console.log({active:r.activeReaders, inflight:r.maxInflight, counters:r.counters}); if(r.activeReaders<1000)process.exitCode=1" "$WORK/load.json"
+          node packages/rab-e2e-testing/system/perf/check-thresholds.mjs "$WORK/load.json" --phase peak --p95 1500 --p99 3000 --error-rate 1
+      - name: Collect only aggregate metrics
+        if: always()
+        run: |
+          mkdir -p test-results/capacity
+          for f in load.json meter.jsonl; do
+            if test -s "$RUNNER_TEMP/perf-smoke/$f"; then cp "$RUNNER_TEMP/perf-smoke/$f" test-results/capacity/; fi
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: capacity
+          path: test-results/capacity/
+          retention-days: 7
+          if-no-files-found: warn
+      - name: Stop disposable PostgreSQL
+        if: always()
+        run: docker rm -f disposable-postgres > /dev/null 2>&1 || true
