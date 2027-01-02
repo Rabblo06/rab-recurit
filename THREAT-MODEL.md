@@ -20483,3 +20483,41 @@ payslip was registered. That time is already shown as the document date and vers
   - `requestAsksToClose` token parsing (including `close, upgrade`).
 - **Not in this change:** the AI conversation stream (`ai-conversation.controller.ts`, `@Sse`) goes through the same Nest `SseStream`, so the same fix may be needed there (raised with the lead). The
   experiment's `rt-proxy.mjs` forwards hop-by-hop headers, which a real edge does not.
+
+## 2027-01-02 — Item 16: one hand-over exchange per source session; parallel exchanges can no longer multiply a stolen session (owner approval 2 Jan 05:30; branch fix/handoff-single-exchange; SQL: LoginHandoffSingleExchange1786725160000)
+
+- **Finding (Medium, pre-existing), actor → action → consequence:** an attacker holding one stolen central-host session
+  mints up to 5 workspace hand-over tokens (the per-user live cap) and exchanges them in parallel on the workspace host,
+  getting up to 5 live sessions. Signing the stolen session out afterwards ends none of them.
+- **Root cause:** `core.login_handoff_consume` (login-handoff-sql.ts, 1786719910000) only *checked* that the source session
+  was live; `LoginHandoffService.exchange` ended it later, in a separate transaction (`revokeFamily` after
+  `issueHandedOffSession`). Every parallel exchange passed the check before any of them ended the source.
+- **Fix:** a new migration replaces the function (CREATE OR REPLACE; signature, result columns, LANGUAGE, SECURITY DEFINER,
+  `search_path`, volatility, owner `rab_secure_owner` and grants unchanged; the migration reads owner, definer, volatility,
+  `search_path` and the ACL before and after and rolls back on any difference). After every existing check passes, the
+  same transaction that burns the token revokes the source's refresh tokens, then the source `user_session` row
+  (`revoked_at`, `revoked_reason = 'login_handoff'`, `security_version + 1`, conditional on it still being live) and
+  refuses (no row) when that updates nothing. The conditional UPDATE is the row lock: a concurrent exchange waits for it,
+  re-reads the committed row as revoked and gets the existing uniform refusal (401 `LOGIN_HANDOFF_INVALID`). No explicit
+  `SELECT … FOR UPDATE` on `user_session`: the one lock order (refresh_token, then user_session, #499 M1,
+  `session-revoke-lock-order.arch.spec.ts`) is kept, so an exchange cannot deadlock with a renewal. The service still calls
+  `revokeFamily` after issuing, for push devices and the session-cache invalidation (the row updates are then no-ops).
+  No table, policy, RLS/FORCE flag or grant changes; nothing to PUBLIC; no row deleted.
+- **Behaviour change (flagged):** the source session now ends as soon as a hand-over is consumed successfully at the SQL
+  level, even if the exchange is then refused by the service (H142 b2: another user's live session on the target host;
+  or `issueHandedOffSession` refusing). Before, the source stayed signed in on those paths. This only ends more sessions
+  (fail closed); the user signs in again on the central host. On those refusal paths `revokeFamily` is not called, so a
+  cached cookie lookup of the source (when the session cache is on) lapses at the cache TTL instead of at once — before
+  this change that session was not ended at all.
+- **Reference:** Twenty makes each login token single use with an atomic set-if-absent on its `jti`
+  (`consumeLoginTokenOrThrow`, auth/token/services/login-token.service.ts:92-110). Its login token is minted from a fresh
+  sign-in, not from a live session, so it has no source session to bound; this adds that bound at the same atomic point.
+- **Tests:** `login-handoff-wave4.integration.spec.ts` — 5 hand-overs from one session exchanged in parallel over HTTP:
+  exactly one 200, four uniform 401s with no cookie, one new session, the source revoked (`login_handoff`) with no live
+  refresh token, all five tokens burned; the same at SQL level as the runtime role with all five consumes held in flight
+  behind the source row lock (exactly one row back); zero rows without tenant context; owner/definer/search_path/grants
+  unchanged. `login-handoff-single-exchange-sql.spec.ts` — down() is character for character the frozen function, up() adds
+  only the new block, no RLS/policy/grant/owner/data statement, the goldens carry the new body hash, the post-condition
+  refuses every drift. Semantic posture goldens (16/17/18): the one `login_handoff_consume` body hash.
+- **Residual:** none for this path. If #646 (H114 b) merges, its "one stolen session can become several" residual line is
+  superseded by this entry.

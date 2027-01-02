@@ -41,6 +41,7 @@ describeIfDb('wave 4 lane MFA — cross-host login handoff (integration, real fu
   let factory: TestIdentityFactory;
   let tenantContext: TenantContextService;
   let refreshTokens: RefreshTokenService;
+  let runtime: DataSource;
   let a: TestIdentity;
   let b: TestIdentity;
   const labelA = `w4ha-${randomUUID().slice(0, 8)}`;
@@ -100,6 +101,7 @@ describeIfDb('wave 4 lane MFA — cross-host login handoff (integration, real fu
     await app.init();
     tenantContext = moduleRef.get(TenantContextService);
     refreshTokens = moduleRef.get(RefreshTokenService);
+    runtime = moduleRef.get(DataSource);
     owner = createAdminDataSource();
     await owner.initialize();
     const [{ present }] = await owner.query(`SELECT to_regprocedure('core.login_handoff_consume(text,text)') IS NOT NULL AS present`);
@@ -370,6 +372,116 @@ describeIfDb('wave 4 lane MFA — cross-host login handoff (integration, real fu
     expect(mobile.status).toBe(200);
     const fromMobile = await http().post('/rest/v1/auth/login-handoff').set('Authorization', `Bearer ${mobile.body.accessToken}`).send({});
     expect(fromMobile.status).toBe(403);
+  });
+
+  // Item 16 (owner approval 2 Jan 05:30): one stolen source session must never become several live sessions. Five
+  // hand-overs (the per-user live cap) minted from ONE session, exchanged in parallel: exactly one wins, because
+  // core.login_handoff_consume ends the source session in the transaction that burns the token
+  // (LoginHandoffSingleExchange1786725160000).
+  describe('ABUSE (item 16): parallel exchanges of hand-overs minted from one source session', () => {
+    const UNIFORM = { code: 'LOGIN_HANDOFF_INVALID', message: 'This sign-in link has expired. Please sign in again.' };
+    const sha256 = (token: string) => createHash('sha256').update(token).digest('hex');
+    const sessionsOf = async (userId: string) => (await owner.query(`SELECT count(*)::int AS n FROM core.user_session WHERE user_id = $1`, [userId]))[0].n as number;
+
+    async function fiveFromOneSession(): Promise<{ source: string; sid: string; tokens: string[] }> {
+      const source = await signInDefault(a);
+      const me = await http().get('/rest/v1/auth/me').set('Cookie', source);
+      expect(me.status).toBe(200);
+      const tokens: string[] = [];
+      for (let i = 0; i < 5; i += 1) {
+        const created = await createHandoff(source);
+        expect(created.status).toBe(200);
+        tokens.push(tokenOf(created.body.redirectUrl));
+      }
+      return { source, sid: me.body.sessionId as string, tokens };
+    }
+
+    async function expectSourceEnded(sid: string): Promise<void> {
+      const [session] = await owner.query(`SELECT revoked_at, revoked_reason FROM core.user_session WHERE id = $1`, [sid]);
+      expect(session.revoked_at).not.toBeNull();
+      expect(session.revoked_reason).toBe('login_handoff');
+      const [{ live }] = await owner.query(`SELECT count(*)::int AS live FROM core.refresh_token WHERE family_id = $1 AND revoked_at IS NULL`, [sid]);
+      expect(live).toBe(0);
+    }
+
+    async function expectAllBurned(tokens: string[]): Promise<void> {
+      const [{ n }] = await owner.query(`SELECT count(*)::int AS n FROM core.login_handoff WHERE token_hash = ANY($1::text[]) AND consumed_at IS NOT NULL`, [tokens.map(sha256)]);
+      expect(n).toBe(tokens.length);
+    }
+
+    it('over HTTP: exactly one exchange issues a session; the source is ended; the other four get the uniform refusal and no cookie', async () => {
+      const { source, sid, tokens } = await fiveFromOneSession();
+      const before = await sessionsOf(a.userId);
+      const results = await Promise.all(tokens.map((token) => exchange(labelA, token)));
+      const won = results.filter((r) => r.status === 200);
+      const lost = results.filter((r) => r.status !== 200);
+      expect(won).toHaveLength(1);
+      expect(lost).toHaveLength(4);
+      for (const r of lost) {
+        expect(r.status).toBe(401);
+        expect(r.body).toEqual(UNIFORM);
+        expect(r.headers['set-cookie']).toBeUndefined();
+      }
+      expect(await sessionsOf(a.userId)).toBe(before + 1);
+      await expectSourceEnded(sid);
+      await expectAllBurned(tokens);
+      expect((await http().get('/rest/v1/auth/me').set('Cookie', source)).status).toBe(401);
+      const me = await http().get('/rest/v1/auth/me').set('Host', `${labelA}.rab.test`).set('Cookie', sessionCookie(won[0]!)!);
+      expect(me.status).toBe(200);
+      expect(me.body.id).toBe(a.userId);
+    });
+
+    it('in the database, as the runtime role: five consumes held in flight behind the source session row lock → exactly one row back', async () => {
+      const { sid, tokens } = await fiveFromOneSession();
+      // No tenant context bound: the runtime role sees none of the rows involved (FORCE RLS; on core.login_handoff the
+      // separated runtime role holds no privilege at all, so the read is refused outright). Only the definer reaches them.
+      const rowsWithoutContext = async (table: string): Promise<number> => {
+        try {
+          return (await runtime.query(`SELECT count(id)::int AS n FROM core.${table}`))[0].n as number;
+        } catch (error) {
+          if (/permission denied/.test(String((error as Error).message))) return 0;
+          throw error;
+        }
+      };
+      for (const t of ['login_handoff', 'user_session', 'refresh_token']) expect(await rowsWithoutContext(t)).toBe(0);
+      // Test-only fixture statement (admin connection): hold the source session row, so all five consumes are in flight
+      // together (one waits for this lock, the other four for the first one's refresh-token row locks).
+      const hold = owner.createQueryRunner();
+      await hold.connect();
+      let results: Array<Array<{ user_id: string; source_session_id: string }>> = [];
+      try {
+        await hold.startTransaction();
+        await hold.query(`SELECT id FROM core.user_session WHERE id = $1 FOR UPDATE`, [sid]);
+        const inFlight = Promise.all(tokens.map((token) => runtime.query(`SELECT * FROM core.login_handoff_consume($1::text, $2::text)`, [sha256(token), labelA])));
+        let waiting = 0;
+        for (let i = 0; i < 100 && waiting < 5; i += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          waiting = (await owner.query(`SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%core.login_handoff_consume(%'`))[0].n;
+        }
+        expect(waiting).toBe(5);
+        await hold.commitTransaction();
+        results = await inFlight;
+      } finally {
+        if (hold.isTransactionActive) await hold.rollbackTransaction();
+        await hold.release();
+      }
+      const rows = results.flat();
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ user_id: a.userId, source_session_id: sid });
+      expect(results.filter((r) => r.length === 0)).toHaveLength(4);
+      await expectSourceEnded(sid);
+      await expectAllBurned(tokens);
+    });
+
+    it('the function kept its owner, SECURITY DEFINER, search_path and grants (no PUBLIC EXECUTE)', async () => {
+      const [fn] = await owner.query(
+        `SELECT pg_get_userbyid(p.proowner) AS owner, p.prosecdef AS definer, array_to_string(p.proconfig, ';') AS config,
+                has_function_privilege('crewflow_app', p.oid, 'EXECUTE') AS app,
+                (p.proacl IS NULL OR EXISTS (SELECT 1 FROM aclexplode(p.proacl) x WHERE x.grantee = 0 AND x.privilege_type = 'EXECUTE')) AS public_execute
+           FROM pg_proc p WHERE p.oid = 'core.login_handoff_consume(text, text)'::regprocedure`,
+      );
+      expect(fn).toEqual({ owner: 'rab_secure_owner', definer: true, config: 'search_path=pg_catalog, pg_temp', app: true, public_execute: false });
+    });
   });
 
   it('ABUSE: flooding — at most 5 live handoffs per user (6th → 429), no unbounded token minting', async () => {

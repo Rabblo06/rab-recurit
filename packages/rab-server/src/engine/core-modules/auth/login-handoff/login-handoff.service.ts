@@ -68,7 +68,10 @@ interface ConsumedHandoff {
  *                                                                (Host / trusted X-Forwarded-Host / Origin — never the body)
  *                                                              • core.login_handoff_consume burns it (single use, even on
  *                                                                failure), checks label, workspace READY/routable, org not
- *                                                                suspended, user active + unchanged security version, S live
+ *                                                                suspended, user active + unchanged security version, S live,
+ *                                                                and ENDS S in that same transaction (item 16: one exchange
+ *                                                                per source session; parallel exchanges of hand-overs minted
+ *                                                                from S get the uniform refusal)
  *                                                              • NEW session (fresh id + credential: no fixation); any
  *                                                                session cookie this host presented is superseded; S revoked
  *                                                            ← host-only __Host-/legacy cookies per A2's policy
@@ -217,7 +220,9 @@ export class LoginHandoffService {
       { organisationId: row.organisation_id, userId: row.user_id, workspaceId: row.workspace_id, authProvider: row.auth_provider, sourceSessionId: row.source_session_id },
       meta,
     );
-    // The source-host session has done its job: end it so only the workspace-host session remains.
+    // The source-host session has done its job. core.login_handoff_consume already ended it (session row and refresh tokens,
+    // in the transaction that burned the token: item 16, LoginHandoffSingleExchange1786725160000); this finishes the rest of
+    // the revoke path (push devices, the cached cookie lookups after commit) and is a no-op on the rows themselves.
     const ctx: AuthContext = { organisationId: row.organisation_id, workspaceId: row.workspace_id, userId: row.user_id, role: '' };
     await this.tenantContext.runInTenantContext(ctx, (manager) => this.refreshTokens.revokeFamily(manager, row.source_session_id, 'login_handoff'));
     return result;
