@@ -8,10 +8,10 @@
  * Output: one fixed line. Never a URL, a host, a login, a password or a database name. Exit 0 ok, 64 refusal.
  */
 import { randomBytes } from 'node:crypto';
-import { closeSync, fsyncSync, openSync, readdirSync, renameSync, unlinkSync, writeSync } from 'node:fs';
+import { closeSync, fsyncSync, lstatSync, openSync, readdirSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
-import { DbTargetError, dbTargetFromAdminUrl, ownerUrlFromDbTarget } from '../../../owner-login/db-target';
+import { DB_TARGET_TEMP_NAME, DbTargetError, dbTargetFromAdminUrl, ownerUrlFromDbTarget } from '../../../owner-login/db-target';
 import { OneUrlConfigError, planOneUrl } from '../../../owner-login/one-url';
 
 function main(): number {
@@ -37,19 +37,30 @@ function main(): number {
     console.error(`[db-target] REFUSED - ${message}`); // eslint-disable-line no-console
     return 64;
   }
-  // A run killed mid-write leaves a `.target.<random>.tmp` behind: db-setup is the only writer (one one-shot job), so any such
-  // leftover is removed first, and the new name is random (a container's pid repeats across runs), so `wx` never collides.
-  let leftovers: string[] = [];
+  // Security review of #656, LOW-2: the directory may hold only the hand-over. db-setup is its only writer, so before writing it
+  // removes every other entry: a reused pre-2026-11-18 volume's owner-password / target.json above all (the readers refuse
+  // the directory while one is there), and a `.target.<random>.tmp` left by a run killed mid-write, but only once it is
+  // older than 10 minutes (a concurrent db-setup's in-flight temp file is left alone). A directory or anything that cannot
+  // be removed refuses (64), names not shown.
+  const dir = dirname(file);
+  let names: string[] = [];
   try {
-    leftovers = readdirSync(dirname(file)).filter((name) => /^\.target\.[0-9a-f]{16}\.tmp$/.test(name));
+    names = readdirSync(dir);
   } catch {
     // a missing directory is reported by the write below, with its fixed line
   }
-  for (const name of leftovers) {
+  for (const name of names) {
+    if (name === 'target') continue;
+    const path = join(dir, name);
     try {
-      unlinkSync(join(dirname(file), name));
-    } catch {
-      // best effort: the rename below replaces the target either way
+      if (DB_TARGET_TEMP_NAME.test(name) && Date.now() - statSync(path).mtimeMs < 10 * 60_000) continue;
+      if (lstatSync(path).isDirectory()) throw new Error('directory');
+      unlinkSync(path);
+    } catch (error) {
+      // Gone already (a concurrent db-setup renamed or removed it): nothing to do.
+      if (error !== null && typeof error === 'object' && (error as { code?: unknown }).code === 'ENOENT') continue;
+      console.error('[db-target] REFUSED - the hand-over directory holds an entry db-setup could not remove (name not shown): empty the crewflow-db-target volume, then run db-setup again.'); // eslint-disable-line no-console
+      return 64;
     }
   }
   const tmp = join(dirname(file), `.target.${randomBytes(8).toString('hex')}.tmp`);

@@ -231,6 +231,11 @@ if [ "$#" -gt 0 ]; then
     refuse 'a one-off of rab-api runs only an allow-listed entry point: node packages/rab-server/dist/command/main.js <command>, node packages/rab-server/dist/database/typeorm/scripts/check-pending-migrations.js or node packages/rab-worker/dist/tools/check-bullmq-legacy-schedules.js (H250). The given command is not shown. Refusing to start.'
   fi
   unset oneoff_entry_ok
+  # Security review of #656, INFO-1: an allowed entry point with NODE_OPTIONS (--require / --import of another file) would run
+  # other code first. Refused on a one-off (production never sets NODE_OPTIONS on rab-api).
+  if [ -n "${NODE_OPTIONS:-}" ]; then
+    refuse 'NODE_OPTIONS must not be set on a one-off of rab-api (it could load other code before the allow-listed entry point). Value not shown. Refusing to start.'
+  fi
 fi
 if [ "$#" -gt 0 ]; then
   ONEOFF_DB_TARGET="${DB_TARGET:-}"
@@ -515,9 +520,12 @@ function field(name,   m) {
     printf "api-prestart: WARNING - an upgrade COMMAND FAILED (%s); every migration applied, so the API serves with upgradeFailed:true on /readyz. The next start retries it. reason=%s state=%s\n", (command == "" ? "unknown" : command), field("reason"), field("state") > "/dev/stderr"
     fflush("/dev/stderr")
     if ($0 !~ /"serve":true/ || $0 ~ /"state":"(EMPTY|BOOTSTRAP-PARTIAL)"/ || $0 !~ /"failedMigration":null[,}]/ || command == "") veto = 1
+    else verified = 1
   }
 }
 END {
+  # H250: a 70 is accepted only with a verified result line; tell the shell (fd 4 = the capture pipe) that one was seen.
+  if (verified && !veto) { print "relay-verified70" > "/dev/fd/4"; close("/dev/fd/4") }
   if (veto) {
     print "api-prestart: REFUSED - the migrate child reported exit 70 that is not a verified upgrade-command failure (serve not true, a fresh install, a failed migration, or no failed command)" > "/dev/stderr"
     exit 66
@@ -541,6 +549,12 @@ run_migrate_child() {
   exec 3>&-
   STATUS=$(printf '%s\n' "$RELAY_CAPTURE" | sed -n 's/^relay-status=\([0-9][0-9]*\)$/\1/p' | tail -n 1)
   if [ -z "$STATUS" ]; then STATUS=1; fi
+  # H250 (fail closed): an exit 70 with NO verified TWENTY_MIGRATE_RESULT line (none at all, or the relay could not say
+  # so) is not a verified upgrade-command failure either: refused like a vetoed one.
+  if [ "$STATUS" -eq 70 ] && ! printf '%s\n' "$RELAY_CAPTURE" | grep -qx 'relay-verified70'; then
+    echo 'api-prestart: REFUSED - the migrate child reported exit 70 that is not a verified upgrade-command failure (no verified result line)' >&2
+    STATUS=66
+  fi
   return "$STATUS"
 }
 

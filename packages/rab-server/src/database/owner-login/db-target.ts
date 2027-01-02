@@ -47,6 +47,7 @@ export const DB_TARGET_MESSAGES = Object.freeze({
   pooler: `${LABEL} (${DB_TARGET_FILE}) names a transaction pooler: crewflow_owner needs a real session (the direct host and port). Value not shown. Refusing to start.`,
   roleOption: `${LABEL} (${DB_TARGET_FILE}) sets a session role in its options (-c role=...). Value not shown. Refusing to start.`,
   rebuildFailed: `${LABEL} could not be turned into the crewflow_owner URL (same host, port, database and options). Run db-setup again. Value not shown. Refusing to start.`,
+  unexpectedEntries: `${LABEL} directory (${DB_TARGET_DIR}) holds files other than the hand-over (e.g. an owner-password or target.json left by a pre-2026-11-18 image on a reused volume). Run db-setup again: it removes them. Names and values not shown. Refusing to start.`,
   adminUnusable: 'The admin URL could not be reduced to a credential-free database address (same host, port, database and options). Use a plain postgresql://user:password@host:port/database?sslmode=verify-full URL. Value not shown.',
 });
 
@@ -134,4 +135,14 @@ export function ownerUrlFromDbTarget(line: string, appSecret: string | undefined
     throw new DbTargetError(DB_TARGET_MESSAGES.rebuildFailed);
   }
   return ownerUrl;
+}
+
+/**
+ * Security review of #656, LOW-2: the ONLY entries the hand-over directory may hold: the hand-over itself and db-setup's
+ * in-flight temp file. Anything else (a reused pre-2026-11-18 volume's owner-password / target.json above all) is removed by
+ * db-setup before it writes, and refused by the readers.
+ */
+export const DB_TARGET_TEMP_NAME = /^\.target\.[0-9a-f]{16}\.tmp$/;
+export function isAllowedDbTargetEntry(name: string): boolean {
+  return name === 'target' || DB_TARGET_TEMP_NAME.test(name);
 }

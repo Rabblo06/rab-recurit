@@ -97,3 +97,14 @@ describe('checkDbTargetLine: fail closed on a malformed hand-over', () => {
     refusedWith(() => ownerUrlFromDbTarget(line, SECRET), message);
   });
 });
+
+describe('H250 security review LOW-2: the hand-over directory holds only the hand-over', () => {
+  it('allows the hand-over and db-setup temp files only', () => {
+    const { isAllowedDbTargetEntry } = jest.requireActual('./db-target') as typeof import('./db-target');
+    expect(isAllowedDbTargetEntry('target')).toBe(true);
+    expect(isAllowedDbTargetEntry('.target.0123456789abcdef.tmp')).toBe(true);
+    for (const name of ['owner-password', 'target.json', '.target.1.tmp', 'target.bak', '.target.0123456789ABCDEF.tmp', 'TARGET', 'target/']) {
+      expect(isAllowedDbTargetEntry(name)).toBe(false);
+    }
+  });
+});

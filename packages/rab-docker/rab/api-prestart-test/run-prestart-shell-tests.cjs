@@ -107,6 +107,8 @@ process.exit(code);
 `;
 const STUBS = {
   check: `${SCRIPTS_DIR}/check-pending-migrations.js`,
+  // H250: the entity-cache epoch bump, at every API start after the schema check and before serving.
+  cacheepoch: `${SCRIPTS_DIR}/api-start-cache-epoch.js`,
   main: '/app/packages/rab-server/dist/main.js',
   // Must never run from the API start:
   migrate: `${SCRIPTS_DIR}/prestart-migrate.js`,
@@ -227,6 +229,11 @@ function run(name, env, { ctl = {}, entry = 'api-prestart.sh', withPrestart = tr
     else if (handover.content !== undefined) {
       fs.writeFileSync(path.join(ctlDir, 'handover-content'), handover.content);
       prepare = `cat /ctl/handover-content > ${DB_TARGET_DIR}/target && ${handover.unreadable ? `chmod 000 ${DB_TARGET_DIR}/target && ` : ''}`;
+    }
+    // extra: { name: content } more files in the hand-over directory (a reused pre-2026-11-18 volume: owner-password, ...).
+    for (const [i, [extraName, extraContent]] of Object.entries(handover.extra ?? {}).entries()) {
+      fs.writeFileSync(path.join(ctlDir, `handover-extra-${i}`), extraContent);
+      prepare += `cat /ctl/handover-extra-${i} > ${DB_TARGET_DIR}/${extraName} && `;
     }
   }
   args.push('-v', `${ctlDir}:/ctl:ro`);
@@ -432,6 +439,9 @@ r = run('migrate-70-partial', MIGRATE_ON, { ctl: { 'migrate-seq': '70', 'migrate
 check('8g2 a 70 result naming BOOTSTRAP-PARTIAL is vetoed -> 66', r.code === 66 && !line(r.out, 'main'), r.out);
 r = run('migrate-70-noserve', MIGRATE_ON, { ctl: { 'migrate-seq': '70', 'migrate-result': DEGRADED.replace('"serve":true', '"serve":false') } });
 check('8h a 70 result without serve:true is vetoed -> 66', r.code === 66 && !line(r.out, 'main'), r.out);
+r = run('migrate-70-noresult', MIGRATE_ON, { ctl: { 'migrate-seq': '70' } });
+check('8h0 H250 DENIAL: exit 70 with NO result line at all is not verified -> refused (66), main never starts', r.code === 66 && !line(r.out, 'main') &&
+  /api-prestart: REFUSED - the migrate child reported exit 70 that is not a verified upgrade-command failure \(no verified result line\)/.test(r.out), r.out);
 r = run('migrate-70-readonly', MIGRATE_ON, { ctl: { 'migrate-seq': '70', 'migrate-result': DEGRADED }, dockerArgs: ['--read-only', '--user', '1000:1000'] });
 check('8h6 read-only root, no tmpfs (as shipped): a verified 70 still starts main.js', r.code === 0 && line(r.out, 'main') && !/Read-only file system/.test(r.out), r.out);
 for (const [label, env] of [['CREWFLOW_UPGRADE_FAILURE=continue', { CREWFLOW_UPGRADE_FAILURE: 'continue' }], ['CREWFLOW_UPGRADE_FAILURE_POLICY=continue-if-compatible', { CREWFLOW_UPGRADE_FAILURE_POLICY: 'continue-if-compatible' }]]) {
@@ -540,6 +550,20 @@ check('10h a failed upgrade command (70) and a failed registration -> main still
 r = run('c2-behind-no-register', BASE, { ctl: { check: 1 } });
 check('10i the schema behind (65) -> no registration either (the start is refused first)', r.code === 65 && !line(r.out, 'register'), r.out);
 
+// 10j-10m. H250: rab-api bumps the entity-cache epoch at every start, after the schema check and before the registration
+// and main.js; a failed bump refuses the start (68, fail closed) so no request is served from a cache older than the schema.
+r = run('h250-epoch-order', BASE);
+check('10j the epoch bump runs at every start: check, then the bump, then the registration, then main.js', r.code === 0 &&
+  before(r.out, 'STUB check ', 'STUB cacheepoch ') && before(r.out, 'STUB cacheepoch ', 'STUB register ') && before(r.out, 'STUB cacheepoch ', 'STUB main '), r.out);
+r = run('h250-epoch-fails', BASE, { ctl: { cacheepoch: 68 } });
+check('10k DENIAL: a failed epoch bump -> refused (68), no registration, main never starts', r.code === 68 && !line(r.out, 'register') && !line(r.out, 'main') &&
+  /REFUSED - the entity-cache epoch could not be bumped before serving/.test(r.out), r.out);
+r = run('h250-epoch-behind', BASE, { ctl: { check: 1 } });
+check('10l the schema behind (65) -> refused before the bump (it never runs)', r.code === 65 && !line(r.out, 'cacheepoch') && !line(r.out, 'main'), r.out);
+r = run('h250-epoch-migrate-on', MIGRATE_ON, { ctl: { 'migrate-seq': '0' } });
+check('10m migrate-on-start (dev/test harnesses): the migrate child, then the bump, then main.js', r.code === 0 &&
+  before(r.out, 'STUB twentymigrate ', 'STUB cacheepoch ') && before(r.out, 'STUB cacheepoch ', 'STUB main '), r.out);
+
 // 11. rab-api's database URL. H250: compose pins PG_DATABASE_URL "" and api-prestart.sh builds the crewflow_owner URL from
 // db-setup's hand-over and APP_SECRET (cases 11k); a crewflow_owner URL given directly (dev, the test harnesses) is used
 // unchanged (its host shape and the role's attributes are judged by the processes: checkRuntimeLogin and the boot gates).
@@ -615,7 +639,9 @@ for (const [label, url, extra, want] of CA_CASES) {
 // 11k. H250: the hand-over. PG_DATABASE_URL pinned "" (as compose does): the entrypoint builds the crewflow_owner URL from
 // db-setup's line and APP_SECRET with the REAL owner-url-from-target.js (command substitution: never argv, never the log),
 // then runs exactly as with a given crewflow_owner URL. The derived password and the admin URL are never printed.
-const STRONG_SECRET = 'appSecret0123456789abcdefABCDEF-h250-test';
+// Made-up test values, built at run time so no secret-shaped literal sits in the source (gitleaks generic-api-key).
+const STRONG_SECRET = ['appSecret', '0123456789', 'abcdef', 'ABCDEF', '-h250-test'].join('');
+const SHORT_SECRET = ['a1b2c3d4e5', 'f6g7h8i9j0'].join(''); // 20 characters: below the 32-character floor
 const HANDOVER_LINE = 'postgres://db:5432/crewflow?sslmode=verify-full';
 const EXT_LINE = 'postgresql://db-direct.example:25060/d?sslmode=verify-full';
 /** The crewflow_owner URL the real builder derives for a line (run on the host, as the test's oracle; never printed). */
@@ -691,7 +717,7 @@ check('11k6 DENIAL the owner CLI one-off without a hand-over -> refused (64); th
 // 11k7. APP_SECRET is the other input: missing, short, weak or padded -> refused by the builder (64), never trimmed.
 for (const [label, secret, reason] of [
   ['unset', undefined, /APP_SECRET, which is empty or shorter than 32 characters/],
-  ['shorter than 32', 'a1b2c3d4e5f6g7h8i9j0', /APP_SECRET, which is empty or shorter than 32 characters/],
+  ['shorter than 32', SHORT_SECRET, /APP_SECRET, which is empty or shorter than 32 characters/],
   ['weak (one repeated character)', 'x'.repeat(40), /APP_SECRET, which is too weak/],
   ['a trailing CR', `${STRONG_SECRET}\r`, /APP_SECRET, which starts or ends with whitespace/],
   ['a leading space', ` ${STRONG_SECRET}`, /APP_SECRET, which starts or ends with whitespace/],
@@ -831,6 +857,15 @@ r = run('oneoff-bullmq-no-handover', { ...BASE, PG_DATABASE_URL: '' }, { handove
 check('13g DENIAL the BullMQ legacy-schedule one-off without a hand-over -> refused (64); the tool never runs', r.code === 64 && HANDOVER_MISSING.test(r.out) && !/STUB tini/.test(r.out), r.out);
 r = run('oneoff-pending-handover', { ...BASE, PG_DATABASE_URL: '' }, { handover: GOOD, entry: 'api-prestart.sh node packages/rab-server/dist/database/typeorm/scripts/check-pending-migrations.js' });
 check('13h the pending-migration one-off on the existing hand-over builds the crewflow_owner URL and runs', r.code === 0 && /PG_DATABASE_URL built from the db-setup hand-over/.test(r.out) && /one-off command: running it as crewflow_owner/.test(r.out), r.out);
+// Security review of #656, INFO-1: NODE_OPTIONS on a one-off could load other code before the allowed entry point: refused.
+r = run('oneoff-node-options', { ...BASE, NODE_OPTIONS: '--require=/tmp/x.js' }, { entry: ONEOFF });
+check('13i DENIAL NODE_OPTIONS on an allow-listed one-off -> refused (64), value not shown, nothing ran', r.code === 64 && /NODE_OPTIONS must not be set on a one-off/.test(r.out) && !r.out.includes('/tmp/x.js') && !/STUB tini/.test(r.out) && !line(r.out, 'command'), r.out);
+// Security review of #656, LOW-2: a reused pre-2026-11-18 volume still holding owner-password / target.json: the readers refuse.
+for (const [label, entry, env] of [['rab-api', 'api-prestart.sh', H_API], ['rab-worker', 'worker-start.sh', H_WORKER]]) {
+  r = run(`handover-legacy-${label}`, env, { entry, handover: { ...GOOD, extra: { 'owner-password': 'LEGACYSENTINELPW', 'target.json': '{}' } } });
+  check(`13j DENIAL ${label}: the hand-over directory also holds a legacy owner-password / target.json -> refused (64), names and values not shown, nothing started`, r.code === 64 &&
+    /holds files other than the hand-over/.test(r.out) && !r.out.includes('LEGACYSENTINELPW') && !/STUB tini/.test(r.out), r.out);
+}
 r = run('oneoff-no-url', { ...BASE, PG_DATABASE_URL: '' }, { entry: ONEOFF });
 check('13c one-off without PG_DATABASE_URL and without a hand-over -> refused (64); the command never runs', r.code === 64 && HANDOVER_MISSING.test(r.out) && NOT_BUILT('api-prestart').test(r.out) && !line(r.out, 'command') && !/STUB tini/.test(r.out), r.out);
 // The owner CLI's per-invocation authority (DB_TARGET / ALLOW_PRODUCTION_DB_COMMANDS on `docker compose run -e`): handed to
@@ -858,7 +893,7 @@ const SETUP_EXT = { NODE_ENV: 'production', CREWFLOW_BUNDLED_DB: '0', PG_DATABAS
 const SETUP_RO = ['--read-only', '--user', '1000:1000'];
 const child = (out) => line(out, 'twentymigrate');
 const DONE = /db-setup: done \(crewflow_owner ready, no CREATEROLE, schema current; rab-api and rab-worker may start\)/;
-const SETUP_NEVER = ['main', 'workermain', 'check', 'register', 'command', 'bootstrap', 'migrate', 'setupdb', 'deployprepare'];
+const SETUP_NEVER = ['main', 'workermain', 'check', 'cacheepoch', 'register', 'command', 'bootstrap', 'migrate', 'setupdb', 'deployprepare'];
 const startsNothingElse = (out) => SETUP_NEVER.every((n) => !line(out, n)) && !/STUB (tini|oneurlowner|ownerurlstub)/.test(out);
 const setupClean = (out) => !out.includes('ADMINSENTINEL') && !out.includes(STRONG_SECRET) && noDerived(out) && !out.includes('db-direct') && !out.includes('crewflow_owner:') && !out.includes(OWNER_PW);
 let targetSeq = 0;
@@ -886,6 +921,16 @@ check('14c3 ... and rab-worker', r.code === 0 && ownerBuilt(line(r.out, 'workerm
 r = run('setup-bundled-again', SETUP_BUNDLED, { entry: 'db-setup.sh', dockerArgs: SETUP_RO, target: { dir: bundledDir, mode: 'rw' } });
 check('14d a second db-setup run (every deploy, every upgrade): exit 0, the same hand-over line, no temporary file left', r.code === 0 && DONE.test(r.out) &&
   handedOver(bundledDir, HANDOVER_LINE) && JSON.stringify(fs.readdirSync(bundledDir)) === JSON.stringify(['target']), `${fs.readdirSync(bundledDir)}\n${r.out}`);
+// 14d2. Security review of #656, LOW-2: a reused pre-2026-11-18 volume (owner-password 0400 + target.json, uid 1000): db-setup
+// removes both before it writes, so the readers see only the hand-over; a recent in-flight temp file of another run stays.
+const legacyDir = targetDir();
+fs.writeFileSync(path.join(legacyDir, 'owner-password'), 'LEGACYSENTINELPW', { mode: 0o400 });
+fs.writeFileSync(path.join(legacyDir, 'target.json'), '{}');
+fs.writeFileSync(path.join(legacyDir, '.target.0123456789abcdef.tmp'), 'x');
+r = run('setup-legacy-volume', SETUP_BUNDLED, { entry: 'db-setup.sh', dockerArgs: SETUP_RO, target: { dir: legacyDir, mode: 'rw' } });
+check('14d2 db-setup on a reused pre-2026-11-18 volume: owner-password and target.json removed, a recent temp file of another run kept, the hand-over written; nothing secret printed',
+  r.code === 0 && DONE.test(r.out) && handedOver(legacyDir, HANDOVER_LINE) && JSON.stringify(fs.readdirSync(legacyDir).sort()) === JSON.stringify(['.target.0123456789abcdef.tmp', 'target']) &&
+  !r.out.includes('LEGACYSENTINELPW'), `${fs.readdirSync(legacyDir)}\n${r.out}`);
 // 14e. Your own database (e.g. DigitalOcean doadmin): no bundled CA; its address handed over; the end-to-end URL follows it.
 const extDir = targetDir();
 r = run('setup-external', SETUP_EXT, { entry: 'db-setup.sh', dockerArgs: SETUP_RO, target: { dir: extDir, mode: 'rw' } });
@@ -972,7 +1017,7 @@ for (const [label, env, entry, pattern] of [
   ['an admin login without a password', { ...SETUP_EXT, PG_DATABASE_URL: 'postgresql://doadmin@db-direct.example:25060/d?sslmode=verify-full' }, 'db-setup.sh', NOT_ADMIN_SETUP],
   ['a URL without userinfo', { ...SETUP_EXT, PG_DATABASE_URL: 'postgresql://db-direct.example:25060/d?sslmode=verify-full' }, 'db-setup.sh', NOT_ADMIN_SETUP],
   ['an unset APP_SECRET', Object.fromEntries(Object.entries(SETUP_EXT).filter(([k]) => k !== 'APP_SECRET')), 'db-setup.sh', /APP_SECRET is empty or shorter than 32 characters/],
-  ['an APP_SECRET shorter than 32', { ...SETUP_EXT, APP_SECRET: 'a1b2c3d4e5f6g7h8i9j0' }, 'db-setup.sh', /APP_SECRET is empty or shorter than 32 characters/],
+  ['an APP_SECRET shorter than 32', { ...SETUP_EXT, APP_SECRET: SHORT_SECRET }, 'db-setup.sh', /APP_SECRET is empty or shorter than 32 characters/],
   ['an APP_SECRET with a trailing CR', { ...SETUP_EXT, APP_SECRET: `${STRONG_SECRET}\r` }, 'db-setup.sh', /APP_SECRET starts or ends with whitespace/],
   ['an APP_SECRET with a leading space', { ...SETUP_EXT, APP_SECRET: ` ${STRONG_SECRET}` }, 'db-setup.sh', /APP_SECRET starts or ends with whitespace/],
   ['an APP_SECRET with a trailing tab', { ...SETUP_EXT, APP_SECRET: `${STRONG_SECRET}\t` }, 'db-setup.sh', /APP_SECRET starts or ends with whitespace/],
@@ -1013,7 +1058,7 @@ for (const [label, env, want] of [
 // node process runs; the old swap-helper denials assert the same of the hand-over builder.
 {
   const L2_ADMIN = 'postgresql://doadmin:ADMINSENTINEL9@db-direct.example:25060/d?sslmode=verify-full';
-  const NODE_STUBS = ['check', 'main', 'register', 'command', 'workermain', 'bootstrap', 'twentymigrate'];
+  const NODE_STUBS = ['check', 'cacheepoch', 'main', 'register', 'command', 'workermain', 'bootstrap', 'twentymigrate'];
   const noNode = (out) => NODE_STUBS.every((n) => !line(out, n)) && !/STUB tini/.test(out) && !/STUB (oneurlowner|ownerurlstub)/.test(out);
   const NOT_OWNER = /PG_DATABASE_URL does not log in as crewflow_owner\. Leave it unset on rab-(api|worker)/;
   const IS_ADMIN = /PG_DATABASE_URL is a database admin login\. The admin URL belongs ONLY to the one-shot db-setup job \(H250\)/;

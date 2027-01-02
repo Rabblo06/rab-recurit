@@ -18,6 +18,11 @@
 import { runCacheFlush } from './cache-flush';
 
 export const API_START_CACHE_BUMP_TIMEOUT_MS = 15_000;
+/**
+ * THE one switch (lead, 2 Jan: the Redis-unreachable refusal is an open owner question). true = a failed bump refuses to
+ * serve (exit 68, as built). To revert to "warn and serve", set this to false: nothing else changes (the spec covers both).
+ */
+export const API_START_CACHE_BUMP_FAIL_CLOSED = true;
 export const API_START_CACHE_BUMP_FAILED_EXIT = 68;
 
 export type CacheFlushFn = (namespace: string, env: Record<string, string | undefined>, log: (line: string) => void) => Promise<unknown>;
@@ -27,7 +32,8 @@ export async function bumpEntityCacheAtApiStart(input: {
   log: (line: string) => void;
   flush?: CacheFlushFn;
   timeoutMs?: number;
-}): Promise<{ exitCode: 0 | 68; outcome: 'bumped' | 'no-redis' | 'failed' }> {
+  failClosed?: boolean;
+}): Promise<{ exitCode: 0 | 68; outcome: 'bumped' | 'no-redis' | 'failed' | 'warned' }> {
   if (!input.env.REDIS_URL?.trim()) {
     input.log('[cache-epoch] REDIS_URL is not set: no shared cache, nothing to bump');
     return { exitCode: 0, outcome: 'no-redis' };
@@ -45,12 +51,16 @@ export async function bumpEntityCacheAtApiStart(input: {
     input.log('[cache-epoch] entity-cache epoch bumped before serving (allow-listed namespace entitycache only)');
     return { exitCode: 0, outcome: 'bumped' };
   } catch (error) {
-    const what = error instanceof Error ? `${error.name}: ${error.message}` : 'unknown error';
+    const what = (error instanceof Error ? `${error.name}: ${error.message}` : 'unknown error')
+      .replace(/postgres(ql)?:\/\/\S+/gi, '<url>')
+      .replace(/rediss?:\/\/\S+/gi, '<url>')
+      .slice(0, 200);
+    if (!(input.failClosed ?? API_START_CACHE_BUMP_FAIL_CLOSED)) {
+      input.log(`[cache-epoch] WARNING - the entity-cache epoch could not be bumped before serving (${what}); serving anyway (cached entries expire within 300 s)`);
+      return { exitCode: 0, outcome: 'warned' };
+    }
     input.log(
-      `[cache-epoch] REFUSED - the entity-cache epoch could not be bumped before serving (${what
-        .replace(/postgres(ql)?:\/\/\S+/gi, '<url>')
-        .replace(/rediss?:\/\/\S+/gi, '<url>')
-        .slice(0, 200)}); the API does not serve possibly stale cached workspace metadata (retry when Redis is reachable)`,
+      `[cache-epoch] REFUSED - the entity-cache epoch could not be bumped before serving (${what}); the API does not serve possibly stale cached workspace metadata (retry when Redis is reachable)`,
     );
     return { exitCode: API_START_CACHE_BUMP_FAILED_EXIT, outcome: 'failed' };
   } finally {

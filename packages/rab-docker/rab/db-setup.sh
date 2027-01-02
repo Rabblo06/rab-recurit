@@ -328,9 +328,12 @@ function field(name,   m) {
     printf "db-setup: WARNING - an upgrade COMMAND FAILED (%s); every migration applied, so the API serves with upgradeFailed:true on /readyz. The next start retries it. reason=%s state=%s\n", (command == "" ? "unknown" : command), field("reason"), field("state") > "/dev/stderr"
     fflush("/dev/stderr")
     if ($0 !~ /"serve":true/ || $0 ~ /"state":"(EMPTY|BOOTSTRAP-PARTIAL)"/ || $0 !~ /"failedMigration":null[,}]/ || command == "") veto = 1
+    else verified = 1
   }
 }
 END {
+  # H250: a 70 is accepted only with a verified result line; tell the shell (fd 4 = the capture pipe) that one was seen.
+  if (verified && !veto) { print "relay-verified70" > "/dev/fd/4"; close("/dev/fd/4") }
   if (veto) {
     print "db-setup: REFUSED - the migrate child reported exit 70 that is not a verified upgrade-command failure (serve not true, a fresh install, a failed migration, or no failed command)" > "/dev/stderr"
     exit 66
@@ -349,6 +352,12 @@ run_migrate_child() {
   exec 3>&-
   STATUS=$(printf '%s\n' "$RELAY_CAPTURE" | sed -n 's/^relay-status=\([0-9][0-9]*\)$/\1/p' | tail -n 1)
   if [ -z "$STATUS" ]; then STATUS=1; fi
+  # H250 (fail closed): an exit 70 with NO verified TWENTY_MIGRATE_RESULT line (none at all, or the relay could not say
+  # so) is not a verified upgrade-command failure either: refused like a vetoed one.
+  if [ "$STATUS" -eq 70 ] && ! printf '%s\n' "$RELAY_CAPTURE" | grep -qx 'relay-verified70'; then
+    echo 'db-setup: REFUSED - the migrate child reported exit 70 that is not a verified upgrade-command failure (no verified result line)' >&2
+    STATUS=66
+  fi
   return "$STATUS"
 }
 

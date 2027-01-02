@@ -1,11 +1,11 @@
-import { API_START_CACHE_BUMP_FAILED_EXIT, bumpEntityCacheAtApiStart } from './api-start-cache-epoch';
+import { API_START_CACHE_BUMP_FAIL_CLOSED, API_START_CACHE_BUMP_FAILED_EXIT, bumpEntityCacheAtApiStart } from './api-start-cache-epoch';
 
 describe('H250: the entity-cache epoch bump at rab-api start (api-start-cache-epoch.ts)', () => {
   const REDIS = 'redis://crewflow:SECRETREDISPW@rab-redis:6379';
 
   it('bumps the entitycache namespace (only that one) and exits 0', async () => {
     const lines: string[] = [];
-    const flush = jest.fn(async () => undefined);
+    const flush = jest.fn(async (_ns: string) => undefined);
     const r = await bumpEntityCacheAtApiStart({ env: { REDIS_URL: REDIS, NODE_ENV: 'production' }, log: (l) => lines.push(l), flush });
     expect(r).toEqual({ exitCode: 0, outcome: 'bumped' });
     expect(flush).toHaveBeenCalledTimes(1);
@@ -40,5 +40,20 @@ describe('H250: the entity-cache epoch bump at rab-api start (api-start-cache-ep
       expect(r).toEqual({ exitCode: 0, outcome: 'no-redis' });
     }
     expect(flush).not.toHaveBeenCalled();
+  });
+
+  it('as built the switch is fail closed', () => {
+    expect(API_START_CACHE_BUMP_FAIL_CLOSED).toBe(true);
+  });
+
+  it('the revert switch (failClosed false): a failed bump warns and serves (exit 0), the URL still not printed', async () => {
+    const lines: string[] = [];
+    const flush = jest.fn(async () => {
+      throw new Error(`ECONNREFUSED ${REDIS}`);
+    });
+    const r = await bumpEntityCacheAtApiStart({ env: { REDIS_URL: REDIS, NODE_ENV: 'production' }, log: (l) => lines.push(l), flush, failClosed: false });
+    expect(r).toEqual({ exitCode: 0, outcome: 'warned' });
+    expect(lines.join('\n')).toMatch(/\[cache-epoch\] WARNING/);
+    expect(lines.join('\n')).not.toContain('SECRETREDISPW');
   });
 });

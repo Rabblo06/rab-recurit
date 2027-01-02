@@ -228,6 +228,8 @@ const ROTATE_VALUES = Object.freeze(['', '1']);
  */
 const DB_TARGET_VOLUME = 'crewflow-db-target';
 const DB_TARGET_DIR = '/run/crewflow/db-target';
+/** A literal string as a regular expression (every metacharacter escaped, backslash and '/' included). */
+const reLiteral = (str) => String(str).replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
 /** The services that mount the hand-over read-only. */
 const DB_TARGET_READERS = Object.freeze(['rab-api', 'rab-worker', 'server', 'worker']);
 const APP_SERVICES = Object.freeze(['rab-api', 'rab-worker']);
@@ -1677,7 +1679,7 @@ function databaseExpressionProblems(rel, text) {
     }
     if (/^\s{2}db-harden\s*:/.test(l) || /\.\/db-setup\.sh["',\s\]]+harden\b/.test(l)) problems.push(`${rel}: has the retired db-harden service or ./db-setup.sh harden (${RETIRED_DB_KEYS[HARDEN_TIMEOUT_KEY]})`);
     if (l.includes(DB_TARGET_VOLUME) || l.includes(DB_TARGET_DIR)) {
-      const ok = new RegExp(`^\\s*(${DB_TARGET_VOLUME}:\\s*(\\{\\s*\\})?|-\\s*${DB_TARGET_VOLUME}:${DB_TARGET_DIR.replace(/\//g, '\\/')}(:ro)?)\\s*$`).test(l.replace(/\s+#.*$/, ''));
+      const ok = new RegExp(`^\\s*(${reLiteral(DB_TARGET_VOLUME)}:\\s*(\\{\\s*\\})?|-\\s*${reLiteral(DB_TARGET_VOLUME)}:${reLiteral(DB_TARGET_DIR)}(:ro)?)\\s*$`).test(l.replace(/\s+#.*$/, ''));
       if (!ok) problems.push(`${rel}: names ${DB_TARGET_VOLUME} or ${DB_TARGET_DIR} other than as its declaration or a short-form mount (H250: db-setup read-write, rab-api / rab-worker :ro)`);
     }
   }

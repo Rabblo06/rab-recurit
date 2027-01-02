@@ -24,6 +24,21 @@ const CHECKED = /^(WORKER_[A-Z_]+|DISABLE_DB_MIGRATIONS|DISABLE_CRON_JOBS_REGIST
 /** Documented deliberate differences: `<harness>/<service>/<KEY>` -> reason. Keep this list short and explained. */
 const ALLOWED: Record<string, string> = {
   // (Part C4 removed the one entry, WORKSPACE_PROVISIONER_INTERVAL_SECONDS: the Worker no longer provisions and refuses it.)
+  // H250: in production the one-shot db-setup job applies the migrations, so rab-api has DISABLE_DB_MIGRATIONS=true and
+  // no migrate-on-start settings. The system and cost harnesses have no db-setup job: their API applies the migrations on
+  // start instead (the migrate child under the lock, still supported by the image). This changes only how the schema gets
+  // there before the first request, never a scan, dispatch or schedule setting; every other key is still compared.
+  ...Object.fromEntries(
+    [
+      ['system-parity', 'server'],
+      ['cost', 'api'],
+    ].flatMap(([h, s]) =>
+      ['DISABLE_DB_MIGRATIONS', 'CREWFLOW_MIGRATE_ON_START', 'CREWFLOW_MIGRATION_APPROVAL_MODE'].map((k) => [
+        `${h}/${s}/${k}`,
+        'H250: no db-setup job in this harness; its API migrates on start',
+      ]),
+    ),
+  ),
 };
 
 /** Code defaults for keys production leaves unset (the value production therefore runs). */

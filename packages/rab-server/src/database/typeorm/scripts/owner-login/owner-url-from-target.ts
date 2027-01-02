@@ -9,12 +9,24 @@
  * weak APP_SECRET) prints ONE fixed line on stderr, nothing on stdout, and exits 64. It never connects and never logs a
  * value.
  */
-import { closeSync, openSync, readSync } from 'node:fs';
+import { closeSync, openSync, readdirSync, readSync } from 'node:fs';
+import { dirname } from 'node:path';
 
-import { DB_TARGET_MAX_BYTES, DB_TARGET_MESSAGES, DbTargetError, ownerUrlFromDbTarget } from '../../../owner-login/db-target';
+import { DB_TARGET_MAX_BYTES, DB_TARGET_MESSAGES, DbTargetError, isAllowedDbTargetEntry, ownerUrlFromDbTarget } from '../../../owner-login/db-target';
 import { OneUrlConfigError } from '../../../owner-login/one-url';
 
+function assertOnlyHandOver(file: string): void {
+  let names: string[];
+  try {
+    names = readdirSync(dirname(file));
+  } catch {
+    throw new DbTargetError(DB_TARGET_MESSAGES.missing);
+  }
+  if (names.some((name) => !isAllowedDbTargetEntry(name))) throw new DbTargetError(DB_TARGET_MESSAGES.unexpectedEntries);
+}
+
 function readLine(file: string): string {
+  assertOnlyHandOver(file);
   let fd: number;
   try {
     fd = openSync(file, 'r');

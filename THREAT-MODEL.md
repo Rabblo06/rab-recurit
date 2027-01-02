@@ -20603,7 +20603,23 @@ Reversal:   a secret store that hands the admin URL only to the setup job (a Kub
   - the read-only BullMQ legacy-schedule check.
 
   Anything else (a shell, another script, node flags) is refused (64) before anything runs, and the command is not
-  shown. A one-off builds its URL from the existing hand-over and is refused (64) when there is none.
+  shown. A one-off builds its URL from the existing hand-over and is refused (64) when there is none. NODE_OPTIONS is
+  refused on a one-off too. This allow-list guards against mistakes; it is NOT a boundary against someone with Docker
+  access (`docker compose run --entrypoint sh rab-api` bypasses it), which is root-equivalent anyway.
+- **Security review of #656 (independent, pass with low findings).** LOW-2 fixed: a reused pre-2026-11-18
+  `crewflow-db-target` volume could still hold the old `owner-password` / `target.json`; db-setup now removes every entry
+  but the hand-over before it writes, and rab-api / rab-worker refuse (64) a hand-over directory holding anything else.
+  LOW-1 accepted: a planted hand-over address could make rab-api / rab-worker send the derived password to another host
+  whose certificate passes verify-full against the system trust store (no CA pinned, e.g. image.yml without
+  CREWFLOW_PG_CA_FILE). Only root on the host or the db-setup container can write the volume, and both already hold
+  APP_SECRET and the admin URL, so a MAC keyed from APP_SECRET would add nothing against them; db-setup rewrites the line
+  on every deploy; the DigitalOcean path pins the cluster CA. Revisit if another service ever mounts the volume.
+- **Exit 70 fails closed (found by the #656 shell tests).** db-setup, and api-prestart's dev/test migrate path, accepted a
+  migrate-child exit 70 (an upgrade command failed) that carried NO TWENTY_MIGRATE_RESULT line. Now a 70 is accepted only
+  when the relay has seen a verified result line (serve true, no failed migration, not a fresh install, a named failed
+  command); anything else is refused (66) and nothing is handed over.
+- **Open owner question (availability):** rab-api refuses to start (68) while Redis is unreachable (the cache bump fails
+  closed). One constant (`API_START_CACHE_BUMP_FAIL_CLOSED` in api-start-cache-epoch.ts) reverts it to "warn and serve".
 - **Stricter than Twenty, unchanged.** Twenty grants its app user ALL on its schemas. Here the runtime login keeps the
   owner-login shape (NOSUPERUSER, NOBYPASSRLS, NOCREATEDB, no CREATEROLE after setup). FORCE RLS covers every table,
   the five enforcement layers stay, and no grant, role or policy changes.

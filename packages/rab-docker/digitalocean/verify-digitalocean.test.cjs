@@ -27,9 +27,11 @@ const databaseTemplate = () => v.materialise(read(v.TEMPLATES.database));
 const aclTemplate = () => v.materialise(read(v.TEMPLATES.acl));
 /** Applies `fn` to the admin URL line only, PG_DATABASE_URL since H250 (the comments mention sslmode too). */
 const adminLine = (text, fn) => text.split('\n').map((l) => (l.startsWith('PG_DATABASE_URL=') ? fn(l) : l)).join('\n');
+/** A literal string as a regular expression (every metacharacter escaped). */
+const reEscape = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 /** Sets (or, with null, removes) KEY in env text. */
 const withKey = (text, key, value) => {
-  const lines = text.split('\n').filter((l) => !new RegExp(`^${key}=`).test(l));
+  const lines = text.split('\n').filter((l) => !new RegExp(`^${reEscape(key)}=`).test(l));
   if (value !== null) lines.push(`${key}=${value}`);
   return `${lines.join('\n')}\n`;
 };
@@ -129,7 +131,7 @@ test('compose.env (H250): every retired database name is refused, whatever its v
     ['PG_DATABASE_HOST', v.SENTINEL_HOST], ['PG_DATABASE_PORT', '25060'], ['PG_DATABASE_NAME', 'crewflow'],
     ['CREWFLOW_ROTATE_APP_PASSWORD', '1'], ['CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS', '1200'], ['PG_DATABASE_ADMIN_URL', admin],
   ]) {
-    assertRefused(v.lintComposeEnv(withKey(t, key, value)), new RegExp(`^${key}: must not be set`));
+    assertRefused(v.lintComposeEnv(withKey(t, key, value)), new RegExp(`^${reEscape(key)}: must not be set`));
     assert.ok(!v.lintComposeEnv(withKey(t, key, value)).some((m) => m.includes(value)), `${key}: the message must not echo the value`);
   }
 });
