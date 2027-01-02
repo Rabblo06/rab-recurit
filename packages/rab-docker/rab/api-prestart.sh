@@ -348,12 +348,11 @@ isolation_report() {
 }
 isolation_report
 
-# DATABASE (owner decision 2026-11-18, Twenty's way): PG_DATABASE_URL is the crewflow_owner URL, from the environment. The
-# compose files give rab-api, rab-worker and db-setup the SAME expression: your crewflow_owner URL (modes b and c), or for the
-# bundled db (mode a) postgresql://crewflow_owner:<PG_DATABASE_APP_PASSWORD>@db:5432/crewflow?sslmode=verify-full, so what
-# db-setup created or checked is exactly what this process uses. Refused here (exit 64, value never shown): an empty
-# PG_DATABASE_URL, and an empty crewflow_owner password in it (PG_DATABASE_APP_PASSWORD unset for the bundled db). Its login,
-# its host shape and its role attributes are refused by the processes (checkRuntimeLogin; the boot gates).
+# DATABASE (H250, the Twenty Helm way): compose pins PG_DATABASE_URL "" here; the crewflow_owner URL is built below from
+# db-setup's credential-free hand-over and the password derived from APP_SECRET (a crewflow_owner URL given directly, dev and
+# tests, is used as it is). Refused here (exit 64, value never shown): an admin login, a missing or malformed hand-over, and
+# an empty crewflow_owner password. Its login, its host shape and its role attributes are refused by the processes too
+# (checkRuntimeLogin; the boot gates).
 # TLS (D1 a): when the URL's host is exactly `db` and PG_SSL_CA_CERT_PATH and PG_SSL_CA_CERT are both unset (or blank),
 # PG_SSL_CA_CERT_PATH is set to the bundled db's own CA (mounted read-only). The block below is identical in
 # worker-start.sh and db-setup.sh (run-prestart-shell-tests.cjs compares them).

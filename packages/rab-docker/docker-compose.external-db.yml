@@ -540,10 +540,11 @@ services:
     image: ${CREWFLOW_IMAGE_REPOSITORY:-adhin007/adolphus}@${CREWFLOW_IMAGE_TAG:?CREWFLOW_IMAGE_TAG must be set to an H250-or-later release index digest (sha256:<64 hex>); the pre-H250 images cannot run this file}
     # DB-SETUP PID 1 (lead decision 2026-11-12, owner requirement #5): api-prestart.sh is the ENTRYPOINT (PID 1; no command,
     # no compose init). It runs the refusals (this service never receives a PG_ADMIN_URL value, pinned ""), the
-    # runtime-isolation check, takes PG_DATABASE_URL (the crewflow_owner URL) from the environment, runs the migrate child and
-    # the scheduler registration, then `exec /sbin/tini -s -- node packages/rab-server/dist/main.js`.
-    # Owner CLI one-offs: `docker compose run --rm --no-deps rab-api node packages/rab-server/dist/command/main.js <command>`
-    # (the same refusals and the same PG_DATABASE_URL, then the command, nothing else).
+    # runtime-isolation check, builds PG_DATABASE_URL (the crewflow_owner URL) from db-setup's hand-over and APP_SECRET (H250),
+    # runs the read-only pending-migration check (65 when behind), the entity-cache epoch bump (68 on failure) and the
+    # scheduler registration, then `exec /sbin/tini -s -- node packages/rab-server/dist/main.js`.
+    # Owner CLI one-offs (allow-listed entry points only): `docker compose run --rm --no-deps rab-api node
+    # packages/rab-server/dist/command/main.js <command>` (the same refusals and the same hand-over, then the command only).
     entrypoint: ["./api-prestart.sh"]
     ports:
       - "${CREWFLOW_API_BIND:-127.0.0.1}:${CREWFLOW_API_HOST_PORT:-3000}:3000"
@@ -642,7 +643,7 @@ services:
     # O1: the SAME image variable as rab-api (one release, one digest), a different command.
     image: ${CREWFLOW_IMAGE_REPOSITORY:-adhin007/adolphus}@${CREWFLOW_IMAGE_TAG:?CREWFLOW_IMAGE_TAG must be set to an H250-or-later release index digest (sha256:<64 hex>); the pre-H250 images cannot run this file}
     # worker-start.sh is the ENTRYPOINT (PID 1): the refusals (this service never receives a PG_ADMIN_URL value, pinned
-    # ""), PG_DATABASE_URL (the crewflow_owner URL) from the environment, then `exec /sbin/tini -s -- node
+    # ""), PG_DATABASE_URL (the crewflow_owner URL) built from db-setup's hand-over and APP_SECRET (H250), then `exec /sbin/tini -s -- node
     # packages/rab-worker/dist/main.js`. tini is PID 1 (the Worker's watchdog SIGKILL, ignored by the kernel for PID 1, still
     # works). NO compose `init: true` (compose-owner-login.cjs refuses it).
     entrypoint: ["./worker-start.sh"]

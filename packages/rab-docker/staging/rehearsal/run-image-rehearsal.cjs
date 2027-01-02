@@ -35,6 +35,15 @@
  * capability, two jobs tmpfs mounts; the retired launcher and its provisioner child are gone. KNOWN GAP (pre-existing since
  * #72, not changed by O1): the rehearsal's database steps still use the separated logins (crewflow_app / crewflow); the
  * runtime now requires the owner login (crewflow_owner).
+ *
+ * H250 (one db-setup job, 2027-01-02): still the KNOWN GAP above, not reworked (no workflow runs this driver). Under H250,
+ * R00-R02 are unaffected (the verifier and compose-one-image.cjs render this combination and pass), but R04/R05 cannot pass:
+ * `up rab-api` starts db-setup first (service_completed_successfully), and db-setup here has no admin URL to the throwaway
+ * `pg` nor the APP_SECRET-derived crewflow_owner flow, while the override's crewflow_app PG_DATABASE_URL on rab-api / rab-worker
+ * is refused by api-prestart (H250: PG_DATABASE_URL is pinned "" and built from db-setup's hand-over as crewflow_owner).
+ * The rework needs: db-setup given the throwaway admin URL (`rab` on `pg`, sslmode=disable, PG_EXPECTED_DATABASE_NAME=rab)
+ * and APP_SECRET; the crewflow_app URL removed from rab-api / rab-worker; R03 replaced by the db-setup checks (exit 0, owner
+ * shape f|f|f|f|t, ledger); the seed run through an allow-listed rab-api one-off as crewflow_owner.
  */
 const { spawnSync } = require('node:child_process');
 const crypto = require('node:crypto');

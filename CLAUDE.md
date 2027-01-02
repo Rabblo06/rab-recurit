@@ -34,8 +34,9 @@ structural changes.
   `rab_secure_owner` and `crewflow`, so it **owns every table**. CREATEROLE
   is needed only until the first start has created the schema roles: an
   admin marks the role with an expiring comment (24 h grace), the one-shot
-  `db-harden` service (or db-setup, or the operator in mode c) removes
-  CREATEROLE and the mark once the schema is complete, and in production the
+  `db-setup` job (or the operator, for a `crewflow_owner` made by hand)
+  removes CREATEROLE and the mark once the schema is complete (H250: in the
+  same run, before rab-api and rab-worker start), and in production the
   boot gate refuses a CREATEROLE `crewflow_owner` without a valid, unexpired
   mark (`assertCreateRoleGate`, `owner-login-posture.ts`). The legacy
   roles `rab_owner`, `rab_app`, `rab_secure_owner`, `crewflow`,
@@ -58,20 +59,20 @@ structural changes.
     (`database/postgres/supported-majors.ts`), read by db-setup, the migrate
     child and boot gate 2. 15 cannot be added (the role model needs 16);
     19+ only once its fingerprints and goldens exist and are reviewed.
-  - `PG_ADMIN_URL` is the database admin URL, and only the one-shot
-    `db-setup` and `db-harden` services read it. `PG_DATABASE_URL` always
-    means `crewflow_owner`; any other login there is refused, never treated
-    as an admin URL.
-  - rab-api and rab-worker read `PG_DATABASE_URL` (the `crewflow_owner` URL)
-    from their environment, like Twenty (owner decision 2026-11-18): the
-    compose files give rab-api, rab-worker and db-setup the same committed
-    expression, so what db-setup created or checked is exactly what they
-    use. Compose pins `PG_ADMIN_URL` (and `PG_ADMIN_DIRECT_URL`) to `""` on
-    both, and both entrypoints refuse (exit 64) a non-empty admin URL, a
-    second database URL, a role password (`PG_DATABASE_PASSWORD`,
-    `PG_DATABASE_APP_PASSWORD`) and an empty `PG_DATABASE_URL` or empty
-    password in it (`api-prestart.sh`, `worker-start.sh`,
-    `never-in-runtime-env.ts`). db-setup writes no file.
+  - The database admin URL reaches only the one-shot `db-setup` job, as its
+    `PG_DATABASE_URL` (H250, like Twenty's Helm chart). Everywhere else
+    `PG_DATABASE_URL` means `crewflow_owner`; an admin login there is
+    refused (exit 64), never used.
+  - rab-api and rab-worker start only after db-setup succeeded and build
+    the `crewflow_owner` URL themselves: db-setup writes a credential-free
+    hand-over (the database address only) to the `crewflow-db-target`
+    volume, mounted read-only on both, and the password is derived from
+    `APP_SECRET`. Compose pins `PG_DATABASE_URL` and `PG_ADMIN_URL` (and
+    `PG_ADMIN_DIRECT_URL`) to `""` on both, and both entrypoints refuse
+    (exit 64) an admin URL, a missing or malformed hand-over, a second
+    database URL and a role password (`PG_DATABASE_PASSWORD`, the retired
+    `PG_DATABASE_APP_PASSWORD`) (`api-prestart.sh`, `worker-start.sh`,
+    `never-in-runtime-env.ts`).
   - Production TLS accepts exactly `sslmode=require`, `verify-ca` or
     `verify-full`, and all three are enforced as full verification (chain
     and host name, `PG_PRODUCTION_SSLMODES` in `pg-tls.ts`); any other

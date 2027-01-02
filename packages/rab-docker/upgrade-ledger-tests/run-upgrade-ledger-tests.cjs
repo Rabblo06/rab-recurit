@@ -16,18 +16,28 @@
  *     node packages/rab-docker/upgrade-ledger-tests/run-upgrade-ledger-tests.cjs <16|17|18> <out-dir> [--only=L1,L3] [--keep]
  *   [ULT_PROJECT_PREFIX=cf-b2tests]  project names <prefix>-pg<major>-<case>; <out-dir> OUTSIDE the repository (per-run secrets).
  *
+ * H250 (owner 2027-01-02 05:55, the ONE db-setup job): NEW's migrations run in db-setup (the only service with the admin
+ * URL; here the bundled superuser), so every migrate result line and every refusal of a NEW image is in db-setup's log and
+ * is its exit code; db-setup is never restarted (restart "no"): a refusal is one failed `up -d`, not a restart loop, and
+ * "each restart" below means each documented command. rab-api never migrates. C5 stop-then-start: the old API and Worker
+ * stop before db-setup runs. R254 / R256 keep the previous start-up (upgrade-lib's PREV + legacy-app overlays, the legacy
+ * compose.env shape: the crewflow_owner URL with the password that logs in now; NEW's db-setup resets the hand-made one to
+ * the password derived from APP_SECRET, H42). The rab-api one-off is allow-listed since H250: `node
+ * packages/rab-server/dist/command upgrade --force` is on the list; the old `twenty-migrate.js` one-off is not.
+ *
  * Cases (each its own disposable project, one after another, `down` after each):
  *   L1  adopt R254: seeded R254 -> NEW: exactly one instance is_initial row `0.4.0_TypeOrmMigrations` (0.4.0); the 0.6.0
  *       steps completed attempt 1; data, money, foreign keys and tenant ownership identical; the API healthy before the
  *       Worker starts; RLS as crewflow_owner (no context = 0 rows, also on the logbook); `up -d --force-recreate rab-api`
  *       (a restart) adds NO row.
  *   L2  adopt R256 -> `0.5.0_TypeOrmMigrations` (0.5.0), the same.
- *   L3  an older history (R254 minus its last four migrations): 65 in a restart loop, nothing applied, no logbook table,
+ *   L3  an older history (R254 minus its last four migrations): db-setup refuses 65, nothing applied, no logbook table,
  *       the Worker never started.
- *   L4  crash in the migrations step: the ledger migration blocked by a lock holder, the API SIGKILLed: no logbook row, the
- *       lock free; `up -d` resumes: `0.6.0_TypeOrmMigrations` completed attempt 1.
- *   L5  a failed migration (probe image, same version): 66, never serves, the Worker not started; each restart adds the next
- *       attempt (contiguous, all `failed`, error_message set); back to NEW: completed attempt n+1, serves.
+ *   L4  crash in the migrations step: the ledger migration blocked by a lock holder, db-setup SIGKILLed (no API / Worker
+ *       runs meanwhile): no logbook row, the lock free; `up -d` resumes: `0.6.0_TypeOrmMigrations` completed attempt 1.
+ *   L5  a failed migration (probe image, same version): db-setup 66, never serves, the Worker not started; each documented
+ *       command adds the next attempt (two runs: contiguous, all `failed`, error_message set); back to NEW: completed
+ *       attempt n+1, serves.
  *   /readyz (owner decision 2026-11-14): the public upgrade entry is exactly { status: "up", upgradeFailed: <bool> } in
  *       every case (no version, step, state word or message); the state is on the admin health report only.
  *   L6  only an upgrade COMMAND fails: 70, serves, /readyz upgradeFailed = true, the Worker starts. NOT RUNNABLE on
@@ -43,7 +53,7 @@
  *       variable in runtime.env changes nothing; the documented manual command
  *       `docker compose run --rm --no-deps rab-api node dist/command upgrade --force` applies, its rows have forced = true;
  *       then `up -d` serves.
- *   L9  two migrate children of NEW race for the lock on a seeded R256 database: no duplicate (name, attempt).
+ *   L9  two db-setup runs of NEW race for the lock on a seeded R256 database: no duplicate (name, attempt).
  *   L10 security stays fatal: crewflow_owner made BYPASSRLS -> refused (and refused under --force); [L10b with
  *       ULT_PG15_IMAGE: PostgreSQL 15 refused].
  *   L11 deleting a seeded workspace (superuser) removes its logbook rows (FK cascade) and nothing else.
@@ -144,11 +154,20 @@ function project(kind, opts) {
   L.writeSecrets(p.secretsDir);
   return p;
 }
-/** R254 and R256 predate DB-SETUP (upgrade-lib's PREV overlay: their own rab-worker command). */
+/**
+ * R254 and R256 predate DB-SETUP (upgrade-lib's PREV + legacy-app overlays: their own start-up) and read the crewflow_owner
+ * URL (the legacy compose.env shape, with the password that logs in now). NEW: the H250 shape (APP_SECRET + the bundled
+ * superuser as db-setup's admin URL).
+ */
+const isPrev = (digest) => digest === IMG.r254 || digest === IMG.r256;
 function use(p, digest, pgImage = process.env.ULT_PG_IMAGE) {
-  p.setPrev(digest === IMG.r254 || digest === IMG.r256);
-  L.writeComposeEnv(p, { repository: REPO, digest, pgImage, redisImage: process.env.ULT_REDIS_IMAGE });
+  const prev = isPrev(digest);
+  p.setPrev(prev);
+  const common = { repository: REPO, digest, pgImage, redisImage: process.env.ULT_REDIS_IMAGE };
+  L.writeComposeEnv(p, prev ? { ...common, legacy: true, databaseUrl: L.ownerUrl(p.ownerPasswordNow()) } : common);
 }
+/** Where a deploy's migrate result lines are: db-setup's log for a NEW image (H250), rab-api's for R254 / R256. */
+const migrateLog = (p, digest) => (isPrev(digest) ? p.logs('rab-api') : p.logs('db-setup'));
 
 async function step(id, title, fn, p) {
   if (ONLY.length && !ONLY.includes(id)) return;
@@ -172,7 +191,7 @@ async function step(id, title, fn, p) {
     r.checks.push({ ok: false, what: `threw: ${L.redact(e && e.message ? e.message : String(e))}` });
     note(`  FAIL threw: ${e && e.message ? e.message : e}`);
   } finally {
-    if (p && r.status === 'FAIL') for (const svc of ['rab-api', 'rab-worker']) evidence(`${id}-failure-${svc}.log`, L.run('docker', ['logs', '--tail', '400', p.container(svc)]).out);
+    if (p && r.status === 'FAIL') for (const svc of ['db-setup', 'rab-api', 'rab-worker']) evidence(`${id}-failure-${svc}.log`, L.run('docker', ['logs', '--tail', '400', p.container(svc)]).out);
     if (p && !KEEP) note(`  cleanup ${p.name}: compose down exit ${p.down().code}`);
   }
   note(`=== ${id} ${r.status}`);
@@ -244,7 +263,8 @@ async function freshSeeded(p, check, digest, expectCount) {
 }
 async function deployNew(p, check, label, digest = IMG.next) {
   use(p, digest);
-  const since = L.nowS() - 1;
+  const since = L.watchEvents(p.name); // live stream: the daemon's replay buffer overflows on a busy host
+  const was = L.runningApps(p);
   const d = p.deploy();
   evidence(`${p.name}-${label}-deploy.log`, d.out);
   check(d.code === 0, `${label}: deploy exit ${d.code} after ${Math.round(d.ms / 1000)} s`);
@@ -254,6 +274,8 @@ async function deployNew(p, check, label, digest = IMG.next) {
   const apiHealthy = ev.find((e) => e.service === 'rab-api' && e.action.startsWith('health_status: healthy'));
   const workerStart = ev.find((e) => e.service === 'rab-worker' && e.action === 'start');
   check(apiHealthy && workerStart && apiHealthy.t < workerStart.t, `${label}: the API was healthy before the Worker started`);
+  // H250 C5: the old API / Worker stopped before db-setup ran; db-setup exited 0 before the new API started.
+  for (const [ok, what] of L.stopThenStart(ev, { wasRunning: was })) check(ok, `${label}: ${what}`);
 }
 function rlsNoContext(p, check, label) {
   // The logbook is read only where it exists (R254 / R256 have none; the base release is checked on its tenant tables).
@@ -263,19 +285,31 @@ function rlsNoContext(p, check, label) {
   const want = withLedger ? '0,0,0' : '0,0';
   check(r === want, `${label}: crewflow_owner with no tenant context and no upgrade scope reads 0 rows (${withLedger ? 'logbook, ' : ''}manager_profile, workspace_membership): ${r}`);
 }
-/** A deploy that must FAIL (short health window): the API refuses; returns its migrate results. */
+/**
+ * A deploy that must FAIL (short health window). A NEW image: db-setup refuses (its exit code; never restarted) and no
+ * rab-api / rab-worker starts; R254 / R256: their API refuses. Returns the migrate results of the refusing process (db-setup's
+ * log for NEW: cumulative over the runs of the same container) and the combined db-setup + rab-api log.
+ */
 function deployRefused(p, check, digest, label, pgImage) {
   p.setShortHealth(true);
   use(p, digest, pgImage);
-  const since = L.nowS() - 1;
+  const since = L.watchEvents(p.name);
   const d = p.deploy(900_000);
   evidence(`${p.name}-${label}-deploy.log`, d.out);
   check(d.code !== 0, `${label}: the deploy fails (exit ${d.code})`);
+  const sl = p.logs('db-setup');
   const al = p.logs('rab-api');
+  evidence(`${p.name}-${label}-db-setup.log`, sl);
   evidence(`${p.name}-${label}-api.log`, al);
-  check(p.neverStarted('rab-worker') || !p.events(since, L.nowS() + 1).some((e) => e.service === 'rab-worker' && e.action === 'start'), `${label}: the Worker was not started`);
+  const ev = p.events(since, L.nowS() + 1);
+  check(p.neverStarted('rab-worker') || !ev.some((e) => e.service === 'rab-worker' && e.action === 'start'), `${label}: the Worker was not started`);
+  if (!isPrev(digest)) {
+    const x = p.dbSetupExit();
+    check(x.code !== null && x.code !== 0 && x.restarts === 0, `${label}: db-setup refused (exit ${x.code}), not restarted (${x.restarts})`);
+    check(!ev.some((e) => e.service === 'rab-api' && e.action === 'start'), `${label}: no rab-api started after the refused db-setup`);
+  }
   p.setShortHealth(false);
-  return { results: migrateResults(al), log: al };
+  return { results: migrateResults(isPrev(digest) ? al : sl), log: `${sl}\n${al}` };
 }
 
 /**
@@ -321,7 +355,7 @@ async function main() {
       check(instanceOf(rows, `${NEW_VERSION}_TypeOrmMigrations`).join(',') === 'completed:1', `${NEW_VERSION}_TypeOrmMigrations completed, attempt 1`);
       check(rows.every((r) => r.status === 'completed' && !r.forced && !r.hasMessage), 'every row completed, none forced, no message');
       check(attemptProblems(rows).length === 0, 'attempts contiguous, no duplicate');
-      const res = migrateResults(p.logs('rab-api')).pop() || {};
+      const res = migrateResults(migrateLog(p, IMG.next)).pop() || {};
       check(res.upgrade && res.upgrade.adoptedFrom === version && res.upgrade.codeVersion === NEW_VERSION, `result line: adoptedFrom ${res.upgrade && res.upgrade.adoptedFrom}, codeVersion ${res.upgrade && res.upgrade.codeVersion}`);
       compareFacts(check, before, facts(p), 'after the upgrade', n);
       rlsNoContext(p, check, 'after');
@@ -335,18 +369,18 @@ async function main() {
   }
 
   const l3 = project('l3');
-  await step('L3', 'an older history (R254 minus its last four): 65, nothing applied, no logbook, Worker never started', async (check) => {
+  await step('L3', 'an older history (R254 minus its last four): db-setup refuses 65, nothing applied, no logbook, Worker never started', async (check) => {
     await freshSeeded(l3, check, IMG.r254, 254);
     l3.psql("DELETE FROM core.migrations WHERE id IN (SELECT id FROM core.migrations ORDER BY timestamp DESC, id DESC LIMIT 4)");
     const before = l3.psql('SELECT count(*) FROM core.migrations');
     const { results: rs } = deployRefused(l3, check, IMG.next, 'NEW');
-    check(rs.length > 0 && rs.every((x) => x.exitCode === 65 && x.serve === false), `every start refused with 65 (${rs.map((x) => x.exitCode).join(',')}; ${rs.length} start(s) in the restart loop)`);
+    check(rs.length > 0 && rs.every((x) => x.exitCode === 65 && x.serve === false), `db-setup refused with 65 (${rs.map((x) => x.exitCode).join(',')}; ${rs.length} run(s), no restart loop)`);
     check(l3.psql('SELECT count(*) FROM core.migrations') === before, `nothing applied (${before} migrations)`);
     check(!hasLedger(l3), 'no logbook table was created');
   }, l3);
 
   const l4 = project('l4');
-  await step('L4', 'crash inside the migrations step (SIGKILL while the ledger migration waits on a lock): no row; up -d resumes, attempt 1', async (check, n) => {
+  await step('L4', 'crash inside the migrations step (db-setup SIGKILLed while the ledger migration waits on a lock): no row; up -d resumes, attempt 1', async (check, n) => {
     await freshSeeded(l4, check, IMG.r256, 256);
     const before = facts(l4);
     // SHARE: reads of core.manager_workspace (the start path's classification) pass; the logbook's CREATE TABLE ... REFERENCES
@@ -358,8 +392,8 @@ async function main() {
     const dep = l4.deployAsync();
     try {
       await L.waitFor('the migrate child to block in the ledger migration', () => Number(l4.psql("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query ILIKE '%upgrade_migration%'")) >= 1, 120_000, 1000);
-      check(l4.neverStarted('rab-worker'), 'the Worker is not started while the API migrates');
-      check(L.run('docker', ['kill', '--signal', 'KILL', l4.container('rab-api')]).code === 0, 'SIGKILL of rab-api inside the migrations step');
+      check(l4.notRunning('rab-api') && l4.notRunning('rab-worker'), 'C5: neither the API nor the Worker runs while db-setup migrates');
+      check(L.run('docker', ['kill', '--signal', 'KILL', l4.container('db-setup')]).code === 0, 'SIGKILL of db-setup inside the migrations step');
       await holder.release();
       await L.waitFor('the killed session to release the migration lock', () => l4.psql(`SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted AND ((classid::bigint << 32) | objid::bigint) = ${L.MIGRATION_LOCK_KEY_SQL}`) === '0', 60_000, 1000);
       check(!hasLedger(l4) || ledger(l4).length === 0, 'no logbook row for the crashed step (a crash leaves no row)');
@@ -367,7 +401,9 @@ async function main() {
     } finally {
       await holder.release().catch(() => undefined);
     }
-    await dep.done;
+    const dr = await dep.done;
+    check(dr.code !== 0, `the interrupted deploy command failed (exit ${dr.code}): nothing served the interrupted schema`);
+    check(l4.dbSetupExit().restarts === 0, 'the killed db-setup was not restarted (restart "no")');
     await deployNew(l4, check, 'resume');
     const rows = ledger(l4);
     check(instanceOf(rows, `${NEW_VERSION}_TypeOrmMigrations`).join(',') === 'completed:1', `resumed: ${NEW_VERSION}_TypeOrmMigrations completed, attempt 1 (${instanceOf(rows, `${NEW_VERSION}_TypeOrmMigrations`)})`);
@@ -375,13 +411,15 @@ async function main() {
   }, l4);
 
   const l5 = project('l5');
-  await step('L5', 'a failed migration: 66, never serves; each restart = the next attempt; back to NEW: completed n+1', async (check, n) => {
+  await step('L5', 'a failed migration: db-setup 66, never serves; each documented command = the next attempt; back to NEW: completed n+1', async (check, n) => {
     await freshSeeded(l5, check, IMG.r256, 256);
     await deployNew(l5, check, 'NEW');
     const before = facts(l5);
     const base = instanceOf(ledger(l5), `${NEW_VERSION}_TypeOrmMigrations`);
-    const { results: rs } = deployRefused(l5, check, IMG.probeFail, 'probe-fail');
-    check(rs.length > 0 && rs.every((x) => x.exitCode === 66 && x.serve === false), `every start refused with 66 (${rs.map((x) => x.exitCode).join(',')})`);
+    deployRefused(l5, check, IMG.probeFail, 'probe-fail');
+    // H250: no restart loop; the next attempt is the next documented command (the same db-setup container runs again).
+    const { results: rs } = deployRefused(l5, check, IMG.probeFail, 'probe-fail-again');
+    check(rs.length === 2 && rs.every((x) => x.exitCode === 66 && x.serve === false), `both runs refused with 66 (${rs.map((x) => x.exitCode).join(',')})`);
     const rows = ledger(l5);
     const after = instanceOf(rows, `${NEW_VERSION}_TypeOrmMigrations`);
     const added = after.slice(base.length);
@@ -424,14 +462,14 @@ async function main() {
     const r = l7b.compose(['up', '-d', '--force-recreate', 'rab-api'], { timeout: 900_000 });
     check(r.code === 0, `restart NEW on the newer database: exit ${r.code}`);
     await l7b.waitHealthy('rab-api', 300_000);
-    const al = l7b.logs('rab-api');
-    evidence('L7b-api.log', al);
+    const al = `${l7b.logs('db-setup')}\n${l7b.logs('rab-api')}`;
+    evidence('L7b-db-setup-and-api.log', al);
     check(/WARN/i.test(al) && /AHEAD|rollback|newer/i.test(al), 'NEW logs a rollback (AHEAD) warning and serves');
     check(ledgerIds(l7b) === ids, 'NEW wrote nothing to the logbook');
     checkReadyzUpgrade(check, l7b.readyz(), false);
     l7b.psql('ALTER TABLE core.payroll_adjustment NO FORCE ROW LEVEL SECURITY');
     const { log } = deployRefused(l7b, check, IMG.next, 'ahead-loosened');
-    check(/boot gate "(force-rls|semantic-posture)" refused/.test(log), 'with FORCE RLS removed from a known table NEW refuses at its boot gate');
+    check(/boot gate "(force-rls|semantic-posture)" refused|FAIL\s+force-rls/.test(log), 'with FORCE RLS removed from a known table NEW refuses (its boot gate / db-setup\'s db:doctor force-rls check)');
     l7b.psql('ALTER TABLE core.payroll_adjustment FORCE ROW LEVEL SECURITY');
   }, l7b);
 
@@ -445,19 +483,25 @@ async function main() {
     check(rs.length > 0 && rs.every((x) => x.exitCode === 65), `refused with 65 (${rs.map((x) => x.exitCode).join(',')})`);
     check(ledgerIds(l8) === ids, 'nothing written to the logbook');
     // Every candidate variable in the runtime env file: still refused (or refused by env validation), never forced.
+    // H250: db-setup (which migrates now) reads database.env, rab-api runtime.env too: the candidates go into both.
     const runtimeEnv = path.join(l8.secretsDir, 'runtime.env');
+    const databaseEnv = path.join(l8.secretsDir, 'database.env');
     const original = fs.readFileSync(runtimeEnv, 'utf8');
-    fs.appendFileSync(runtimeEnv, ['CREWFLOW_UPGRADE_FORCE=true', 'CREWFLOW_FORCE_UPGRADE=true', 'UPGRADE_FORCE=true', 'FORCE_UPGRADE=true', 'FORCE=true'].join('\n') + '\n');
+    const originalDb = fs.readFileSync(databaseEnv, 'utf8');
+    const forceLines = ['CREWFLOW_UPGRADE_FORCE=true', 'CREWFLOW_FORCE_UPGRADE=true', 'UPGRADE_FORCE=true', 'FORCE_UPGRADE=true', 'FORCE=true'].join('\n') + '\n';
+    fs.appendFileSync(runtimeEnv, forceLines);
+    fs.appendFileSync(databaseEnv, forceLines);
     const envTry = deployRefused(l8, check, IMG.next, 'env-force');
     check(envTry.results.every((x) => x.exitCode === 65 || x.exitCode === 64), `with *FORCE* variables set: still refused (${envTry.results.map((x) => x.exitCode).join(',') || 'env validation refused before the child'})`);
     check(ledgerIds(l8) === ids, 'the env variables forced nothing');
     fs.writeFileSync(runtimeEnv, original);
+    fs.writeFileSync(databaseEnv, originalDb);
     l8.compose(['stop', 'rab-api', 'rab-worker'], { timeout: 300_000 });
     // Owner decision (2026-11-13, "force a"): the ONLY documented command is `node packages/rab-server/dist/command upgrade
     // --force` (no shim). The short `dist/command` form from the first prompt must therefore FAIL (nothing applied).
     const literal = l8.compose(['run', '--rm', '--no-deps', 'rab-api', 'node', 'dist/command', 'upgrade', '--force'], { timeout: 900_000 });
     evidence('L8-force-literal.log', literal.out);
-    check(literal.code !== 0 && ledgerIds(l8) === ids, `the undocumented short form \`node dist/command upgrade --force\` fails (exit ${literal.code}) and applies nothing`);
+    check(literal.code !== 0 && ledgerIds(l8) === ids, `the undocumented short form \`node dist/command upgrade --force\` fails (exit ${literal.code}; H250: refused by the one-off allow-list) and applies nothing`);
     const f = l8.compose(['run', '--rm', '--no-deps', 'rab-api', 'node', FORCE_ENTRY, 'upgrade', '--force'], { timeout: 900_000 });
     evidence('L8-force.log', f.out);
     check(f.code === 0, `the documented \`docker compose run --rm --no-deps rab-api node ${FORCE_ENTRY} upgrade --force\`: exit ${f.code}`);
@@ -468,22 +512,19 @@ async function main() {
   }, l8);
 
   const l9 = project('l9');
-  await step('L9', 'two migrate children race for the lock on a seeded R256 database: no duplicate (name, attempt)', async (check) => {
+  await step('L9', 'two db-setup runs race for the lock on a seeded R256 database: no duplicate (name, attempt)', async (check) => {
     await freshSeeded(l9, check, IMG.r256, 256);
     l9.compose(['stop', 'rab-api', 'rab-worker'], { timeout: 300_000 });
     use(l9, IMG.next);
     l9.compose(['pull', 'rab-api', 'db-setup'], { timeout: 600_000 });
-    // As deploy-order U7 (A2): NEW's rab-api builds the crewflow_owner URL from db-setup's target file, so NEW's db-setup
-    // runs once first (R256 has none); then the documented one-off form, twice at once.
-    const setup = l9.compose(['run', '--rm', '-T', '--no-deps', 'db-setup'], { timeout: 300_000 });
-    evidence('L9-db-setup.log', setup.out);
-    check(setup.code === 0, `NEW's db-setup (one-off): exit ${setup.code}`);
-    const runChild = () => l9.composeAsync(['run', '--rm', '-T', '--no-deps', 'rab-api', 'node', 'packages/rab-server/dist/database/typeorm/scripts/migrate/twenty/twenty-migrate.js']);
+    // H250 (as deploy-order U7): the migrations run in db-setup, and the old `rab-api node .../twenty-migrate.js` one-off is
+    // refused by the one-off allow-list, so the racing children are two whole db-setup runs at once.
+    const runChild = () => l9.composeAsync(['run', '--rm', '-T', '--no-deps', 'db-setup']);
     const [a, b] = [runChild(), runChild()];
     const [ra, rb] = await Promise.all([a.done, b.done]);
     evidence('L9-a.log', ra.out);
     evidence('L9-b.log', rb.out);
-    check(ra.code === 0 && rb.code === 0, `both children exit 0 (${ra.code}, ${rb.code})`);
+    check(ra.code === 0 && rb.code === 0 && /db-setup: done/.test(ra.out) && /db-setup: done/.test(rb.out), `both db-setup runs exit 0 (${ra.code}, ${rb.code})`);
     const rows = ledger(l9);
     check(attemptProblems(rows).length === 0 && rows.every((r) => r.attempt === 1), `no duplicate attempt (${rows.map((r) => `${r.name}:${r.attempt}`).join(', ')})`);
     check(rows.filter((r) => r.initial && r.ws === null).length === 1, 'exactly one instance is_initial row');
@@ -501,6 +542,9 @@ async function main() {
       const f = l10.compose(['run', '--rm', '--no-deps', 'rab-api', 'node', FORCE_ENTRY, 'upgrade', '--force'], { timeout: 900_000 });
       evidence('L10-force.log', f.out);
       check(f.code !== 0 && !hasLedger(l10), `upgrade --force refused too (exit ${f.code}), nothing applied`);
+      // H250: on this install db-setup never completed, so the one-off has no hand-over and refuses (64) before its own
+      // security gate; either way nothing runs with a BYPASSRLS login.
+      check(!/"serve":true/.test(f.out), 'the --force one-off never reported serve:true');
     } finally {
       l10.psql('ALTER ROLE crewflow_owner NOBYPASSRLS');
     }

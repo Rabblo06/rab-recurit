@@ -2,7 +2,7 @@
 
 > **OUTDATED for deploying (2026-11-11).** This runbook predates the owner login and the one-image release. Production now
 > deploys exactly like Twenty: **Deploy the API and Worker together, from the same image tag, with `docker compose pull &&
-> docker compose up -d`. The API starts first and migrates; the Worker starts when the API is healthy. Never update the
+> docker compose up -d`. The one-shot db-setup job migrates first (H250); the API starts after it, and the Worker starts when the API is healthy. Never update the
 > API alone while an older Worker keeps running. Take a provider snapshot/restore point before each production deploy.**
 > Rollback: `CREWFLOW_IMAGE_TAG=<previous digest>`, then the same command. Any step below that deploys or restarts the
 > API or the Worker on its own is superseded; follow `release/OWNER-LOGIN-DEPLOYMENT.md` section 3. The `psql` role steps

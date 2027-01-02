@@ -653,7 +653,7 @@ services:
       start_period: 30s
 
   # Optional database UI — not part of the default stack: `docker compose --profile tools up -d adminer`. Server `db`,
-  # user `postgres`, password = CREWFLOW_DEV_DB_PASSWORD (or crewflow_owner with the password in the setup volume).
+  # user `postgres`, password = CREWFLOW_DEV_DB_PASSWORD (crewflow_owner's password is derived from APP_SECRET, H250).
   adminer:
     image: adminer:5.4.1@sha256:a3167350c4eb9ae4473b8ea0f49c8e5ae74c87b240ee2f6086521dba2a6bf243
     profiles: ['tools']

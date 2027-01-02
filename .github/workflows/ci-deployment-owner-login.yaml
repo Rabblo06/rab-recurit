@@ -2,17 +2,21 @@
 # and needs only `contents: read`.
 #
 #   deployment-config  the gate's self-tests and the gate (packages/rab-docker/scripts/compose-owner-login.cjs) in FULL mode
-#                      (PG_DATABASE_URL pinned "" and NO PG_ADMIN_URL on rab-api / rab-worker: the admin URL reaches
-#                      db-setup only, owner decision 2026-11-17; no second identity, no token, the H1-H6
-#                      keys, the O3 lifecycle: the API migrates on start, no rab-migrate, one API, the Worker never
-#                      migrates and only consumes the job schedulers; the bundled database), plus
+#                      (H250, one db-setup job: PG_DATABASE_URL and PG_ADMIN_URL pinned "" on rab-api / rab-worker, the
+#                      admin URL reaches db-setup only; no second identity, no token, the H1-H6 keys, the O3 lifecycle:
+#                      db-setup migrates, the API never migrates, no rab-migrate, one API, the Worker never migrates and
+#                      only consumes the job schedulers; the bundled database), plus
 #                      `docker compose config` of every supported combination, and the ONE-IMAGE check
 #                      (scripts/compose-one-image.cjs, owner decision 2026-11-11 "deploy exactly like Twenty"): every
 #                      deploy compose gives rab-api and rab-worker the SAME image variable (CREWFLOW_IMAGE_TAG, a digest),
-#                      no build, and the Worker starts after a healthy API (restart: true). ci-security.yaml's deployment-config job
+#                      no build, db-setup completed first (restart: true) and the Worker after a healthy API (restart: true).
+#                      ci-security.yaml's deployment-config job
 #                      keeps running verify-image-compose.cjs and compose-credential-isolation.cjs.
 #   db-setup-capability  (NOT a required check yet; owner decision pending on making it one) the live harness of the
-#                      bootstrap child against disposable PostgreSQL 16, 17 and 18 containers (a matrix), one at a time, memory-capped
+#                      bootstrap child (bootstrap-owner-login.ts, still shipped: since H250 these cases are the live tests
+#                      of the MANUAL FALLBACK for a database where db-setup cannot create crewflow_owner by itself; the
+#                      compose modes b / c they were written for are retired, the child and its refusals are unchanged)
+#                      against disposable PostgreSQL 16, 17 and 18 containers (a matrix), one at a time, memory-capped
 #                      (scripts/owner-login/fallback-check/run-fallback-check.sh): the pre-hashed path (P1, P2), a server
 #                      that refuses pre-hashed passwords (a test-only C extension built here: N1 the plain-text fallback
 #                      over verified TLS in one run, N1b no verified TLS -> the printed step, N2a/N2b plain text refused
@@ -55,6 +59,12 @@ on:
       - .nvmrc
       - packages/rab-docker/rab/db-setup.sh
       - packages/rab-server/src/database/typeorm/scripts/owner-login/**
+      # H250: the hand-over (db-target), the rab-api start's entity-cache epoch bump, the db-setup fixtures.
+      - packages/rab-server/src/database/owner-login/db-target*.ts
+      - packages/rab-server/src/database/owner-login/one-url*.ts
+      - packages/rab-server/src/database/typeorm/scripts/api-start-cache-epoch*.ts
+      - packages/rab-docker/deploy-order-tests/db-setup-fixtures/**
+      - packages/rab-docker/scripts/compose-credential-isolation*.cjs
   # CI speed Step 2 (owner: nothing skipped on main; review L-1): every push to these branches runs it, unfiltered.
   push:
     branches: [main, deploy/twenty-mode-a]
@@ -92,13 +102,15 @@ jobs:
           : > "$t/secrets/database.env"
           : > "$t/secrets/runtime.env"
           z="$(printf '%064d' 0)"
+          # H250 (one db-setup job): compose.env holds the database inputs (bundled: PG_DATABASE_PASSWORD; own database: the
+          # admin URL as PG_DATABASE_URL) and APP_SECRET; runtime.env holds no APP_SECRET. Obvious fake values only.
           {
             echo "CREWFLOW_IMAGE_TAG=sha256:$z"
             echo "CREWFLOW_REDIS_IMAGE=redis@sha256:$z"
             echo "CREWFLOW_POSTGRES_IMAGE=postgres@sha256:$z"
             echo "CREWFLOW_SECRETS_DIR=$t/secrets"
             echo "PG_DATABASE_PASSWORD=$(printf '%064d' 0)"
-            echo "PG_DATABASE_APP_PASSWORD=$(printf '%064d' 1)"
+            echo "APP_SECRET=ci-fake-app-secret-$(printf '%048d' 2)"
           } > "$t/compose.env"
           D=packages/rab-docker
           I="$D/docker-compose.image.yml"; S="$D/staging/docker-compose.staging.yml"
@@ -112,7 +124,7 @@ jobs:
           cp "$D/docker-compose.bundled-db.yml" "$t/project/"
           # DB-SETUP D3: docker-compose.local-db.yml is retired (the bundled db is in the image compose).
           test ! -e "$D/docker-compose.local-db.yml"
-          # O3: docker-compose.migrate-on-start.yml is folded into the image compose (the API migrates on start).
+          # O3: docker-compose.migrate-on-start.yml is folded into the image compose (H250: db-setup migrates).
           test ! -e "$D/docker-compose.migrate-on-start.yml"
           for combo in "$I" "$I $S"; do
             args=()
@@ -120,35 +132,48 @@ jobs:
             echo "docker compose config: $combo"
             docker compose --env-file "$t/compose.env" --project-directory "$t/project" "${args[@]}" config -q
           done
-          # Owner decisions 2026-11-17 / 2026-11-18 (no dummy password, Twenty's way): your own database renders WITHOUT
-          # PG_DATABASE_PASSWORD and PG_DATABASE_APP_PASSWORD, in both modes: (b) CREWFLOW_BUNDLED_DB=0 + PG_ADMIN_URL + a
-          # crewflow_owner PG_DATABASE_URL, (c) CREWFLOW_BUNDLED_DB=0 + a crewflow_owner PG_DATABASE_URL.
-          own="$(grep -v -e '^PG_DATABASE_PASSWORD=' -e '^PG_DATABASE_APP_PASSWORD=' "$t/compose.env")"
-          printf '%s\nCREWFLOW_BUNDLED_DB=0\nPG_ADMIN_URL=postgresql://doadmin:x@db-direct.example:5432/crewflow?sslmode=verify-full\nPG_DATABASE_URL=postgresql://crewflow_owner:x@db-direct.example:5432/crewflow?sslmode=verify-full\n' "$own" > "$t/compose-own-admin.env"
+          # H250 (owner decision 2027-01-02 05:55): your own database is ONE mode, CREWFLOW_BUNDLED_DB=0 + its admin URL as
+          # PG_DATABASE_URL + APP_SECRET, WITHOUT PG_DATABASE_PASSWORD. The retired mode c (a hand-made crewflow_owner URL as
+          # the input) must be refused by the lint (db-setup needs the admin login); it is no compose mode any more.
+          own="$(grep -v -e '^PG_DATABASE_PASSWORD=' "$t/compose.env")"
+          printf '%s\nCREWFLOW_BUNDLED_DB=0\nPG_DATABASE_URL=postgresql://doadmin:x@db-direct.example:5432/crewflow?sslmode=verify-full\n' "$own" > "$t/compose-own-admin.env"
           printf '%s\nCREWFLOW_BUNDLED_DB=0\nPG_DATABASE_URL=postgresql://crewflow_owner:x@db-direct.example:5432/crewflow?sslmode=verify-full\n' "$own" > "$t/compose-own-owner.env"
-          for e in compose-own-admin.env compose-own-owner.env; do
-            echo "docker compose config: $I ($e, no PG_DATABASE_PASSWORD / PG_DATABASE_APP_PASSWORD)"
-            docker compose --env-file "$t/$e" --project-directory "$t/project" -f "$I" config -q
+          echo "docker compose config: $I (compose-own-admin.env, no PG_DATABASE_PASSWORD)"
+          docker compose --env-file "$t/compose-own-admin.env" --project-directory "$t/project" -f "$I" config -q
+          # The compose.env lint accepts both supported inputs (bundled, own database) and refuses the retired mode c.
+          for e in compose.env compose-own-admin.env; do
+            node packages/rab-docker/scripts/compose-owner-login.cjs --lint-env-file compose "$t/$e"
           done
-          # Owner decisions 24 / 25 (2026-11-21): the DigitalOcean shape is mode (b) with the bundled db off.
+          if node packages/rab-docker/scripts/compose-owner-login.cjs --lint-env-file compose "$t/compose-own-owner.env"; then
+            echo "::error::the compose.env lint accepted a crewflow_owner URL as PG_DATABASE_URL (H250: db-setup needs the admin URL)"
+            exit 1
+          fi
+          # Owner decisions 24 / 25 (2026-11-21), H250: the DigitalOcean shape is the own-database input with the bundled db off.
           DO="$D/digitalocean/docker-compose.digitalocean.yml"
           echo "docker compose config: $I $DO (compose-own-admin.env)"
           docker compose --env-file "$t/compose-own-admin.env" --project-directory "$t/project" -f "$I" -f "$DO" config -q
-          # Fail closed: a missing required interpolation value must refuse to render. PG_DATABASE_PASSWORD is no longer a
-          # compose `:?` (it is required only while the bundled db runs): the db entrypoint, db-setup and the compose.env lint
-          # refuse it instead, and the lint is checked here on a bundled compose.env without it.
+          # Fail closed: a missing required value must be refused. PG_DATABASE_PASSWORD is no compose `:?` (it is required only
+          # while the bundled db runs): the db entrypoint, db-setup and the compose.env lint refuse it instead.
           grep -v '^PG_DATABASE_PASSWORD=' "$t/compose.env" > "$t/compose-bundled-no-password.env"
           if node packages/rab-docker/scripts/compose-owner-login.cjs --lint-env-file compose "$t/compose-bundled-no-password.env"; then
             echo "::error::the compose.env lint accepted the bundled db without PG_DATABASE_PASSWORD"
             exit 1
           fi
-          # Owner decision 2026-11-18: the bundled db's crewflow_owner password (PG_DATABASE_APP_PASSWORD) likewise.
-          grep -v '^PG_DATABASE_APP_PASSWORD=' "$t/compose.env" > "$t/compose-bundled-no-app-password.env"
-          if node packages/rab-docker/scripts/compose-owner-login.cjs --lint-env-file compose "$t/compose-bundled-no-app-password.env"; then
-            echo "::error::the compose.env lint accepted the bundled db without PG_DATABASE_APP_PASSWORD"
-            exit 1
-          fi
-          for var in CREWFLOW_IMAGE_TAG CREWFLOW_SECRETS_DIR; do
+          # Was: "the bundled db without PG_DATABASE_APP_PASSWORD is refused". H250: PG_DATABASE_APP_PASSWORD is RETIRED, so
+          # the lint refuses a compose.env that still carries it (bundled and own database), and one without APP_SECRET.
+          for e in compose.env compose-own-admin.env; do
+            { cat "$t/$e"; echo "PG_DATABASE_APP_PASSWORD=$(printf '%064d' 1)"; } > "$t/retired-$e"
+            if node packages/rab-docker/scripts/compose-owner-login.cjs --lint-env-file compose "$t/retired-$e"; then
+              echo "::error::the compose.env lint accepted the retired PG_DATABASE_APP_PASSWORD ($e)"
+              exit 1
+            fi
+            grep -v '^APP_SECRET=' "$t/$e" > "$t/no-secret-$e"
+            if node packages/rab-docker/scripts/compose-owner-login.cjs --lint-env-file compose "$t/no-secret-$e"; then
+              echo "::error::the compose.env lint accepted a compose.env without APP_SECRET ($e)"
+              exit 1
+            fi
+          done
+          for var in CREWFLOW_IMAGE_TAG CREWFLOW_SECRETS_DIR APP_SECRET; do
             grep -v "^$var=" "$t/compose.env" > "$t/compose-missing.env"
             if docker compose --env-file "$t/compose-missing.env" --project-directory "$t/project" -f "$I" config -q 2>/dev/null; then
               echo "::error::docker-compose.image.yml rendered without $var"
@@ -156,21 +181,33 @@ jobs:
             fi
           done
           # Compose split 3.3 / 3.4 (audit X14): docker-compose.external-db.yml works ON ITS OWN, in an empty project directory
-          # (no bundled-db copy, no include), in both own-database modes, without PG_DATABASE_PASSWORD; it has no db service.
+          # (no bundled-db copy, no include), with the own-database input, without PG_DATABASE_PASSWORD; it has no db service.
           X="$D/docker-compose.external-db.yml"
           mkdir -p "$t/project-ext"
-          for e in compose-own-admin.env compose-own-owner.env; do
-            { cat "$t/$e"; for k in ACCOUNTS_URL APP_SECRET APP_URL CORS_ORIGINS CREWFLOW_AUDIT_SINK EMAIL_DRIVER REDIS_URL S3_ACCESS_KEY_ID S3_BUCKET S3_ENDPOINT S3_REGION S3_SECRET_ACCESS_KEY TRUSTED_PROXY_CIDRS; do echo "$k=placeholder"; done; } > "$t/ext-$e"
-            echo "docker compose config: $X ($e, standalone)"
-            docker compose --env-file "$t/ext-$e" --project-directory "$t/project-ext" -f "$X" config -q
-            if docker compose --env-file "$t/ext-$e" --project-directory "$t/project-ext" -f "$X" config --services | grep -qx db; then
-              echo "::error::docker-compose.external-db.yml renders a db service"
+          { cat "$t/compose-own-admin.env"; for k in ACCOUNTS_URL APP_URL CORS_ORIGINS CREWFLOW_AUDIT_SINK EMAIL_DRIVER REDIS_URL S3_ACCESS_KEY_ID S3_BUCKET S3_ENDPOINT S3_REGION S3_SECRET_ACCESS_KEY TRUSTED_PROXY_CIDRS; do echo "$k=placeholder"; done; } > "$t/ext-compose-own-admin.env"
+          echo "docker compose config: $X (compose-own-admin.env, standalone)"
+          docker compose --env-file "$t/ext-compose-own-admin.env" --project-directory "$t/project-ext" -f "$X" config -q
+          if docker compose --env-file "$t/ext-compose-own-admin.env" --project-directory "$t/project-ext" -f "$X" config --services | grep -qx db; then
+            echo "::error::docker-compose.external-db.yml renders a db service"
+            exit 1
+          fi
+          # H250: external-db.yml (like production.yml) has NO default CREWFLOW_IMAGE_TAG any more (a pre-H250 image cannot
+          # run it): without it, and without APP_SECRET or the admin URL, it must refuse to render.
+          for var in APP_SECRET CREWFLOW_IMAGE_TAG PG_DATABASE_URL; do
+            grep -v "^$var=" "$t/ext-compose-own-admin.env" > "$t/ext-missing.env"
+            if docker compose --env-file "$t/ext-missing.env" --project-directory "$t/project-ext" -f "$X" config -q 2>/dev/null; then
+              echo "::error::docker-compose.external-db.yml rendered without $var"
               exit 1
             fi
           done
-          grep -v '^APP_SECRET=' "$t/ext-compose-own-owner.env" > "$t/ext-missing.env"
-          if docker compose --env-file "$t/ext-missing.env" --project-directory "$t/project-ext" -f "$X" config -q 2>/dev/null; then
-            echo "::error::docker-compose.external-db.yml rendered without APP_SECRET"
+          # H250: production.yml likewise has no default CREWFLOW_IMAGE_TAG.
+          P="$D/docker-compose.production.yml"
+          { cat "$t/compose.env"; for k in ACCOUNTS_URL APP_URL CORS_ORIGINS CREWFLOW_AUDIT_SINK EMAIL_DRIVER REDIS_URL S3_ACCESS_KEY_ID S3_BUCKET S3_ENDPOINT S3_REGION S3_SECRET_ACCESS_KEY TRUSTED_PROXY_CIDRS; do echo "$k=placeholder"; done; } > "$t/prod.env"
+          echo "docker compose config: $P (bundled)"
+          docker compose --env-file "$t/prod.env" --project-directory "$t/project" -f "$P" config -q
+          grep -v '^CREWFLOW_IMAGE_TAG=' "$t/prod.env" > "$t/prod-missing.env"
+          if docker compose --env-file "$t/prod-missing.env" --project-directory "$t/project" -f "$P" config -q 2>/dev/null; then
+            echo "::error::docker-compose.production.yml rendered without CREWFLOW_IMAGE_TAG (the pre-H250 default must be gone)"
             exit 1
           fi
       - name: Gate self-tests (static and full)
@@ -183,7 +220,7 @@ jobs:
           node packages/rab-docker/scripts/compose-one-image.cjs
 
   db-setup-capability:
-    name: db-setup by capability (live PostgreSQL ${{ matrix.pg.major }}; not required)
+    name: db-setup bootstrap child / manual fallback by capability (live PostgreSQL ${{ matrix.pg.major }}; not required)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -203,7 +240,7 @@ jobs:
       - uses: ./.github/actions/restore-cache
       - name: Build the workspace libraries (the harness imports them)
         run: npx nx run-many -t build -p rab-shared,rab-emails
-      - name: db-setup capability harness (P1, P2, Q1, H1, B1-B3, N1, N1b, N2a, N2b, N3, N4, N5, T1)
+      - name: bootstrap child / manual fallback capability harness (P1, P2, Q1, H1, B1-B3, N1, N1b, N2a, N2b, N3, N4, N5, T1)
         env:
           FBC_PG_IMAGE: ${{ matrix.pg.image }}
         run: bash packages/rab-server/src/database/typeorm/scripts/owner-login/fallback-check/run-fallback-check.sh "$GITHUB_WORKSPACE" "$RUNNER_TEMP/fbc"

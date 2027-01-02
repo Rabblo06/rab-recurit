@@ -30,6 +30,10 @@ jobs:
       # RED CONTROL (review note 2): the published Phase D image 0e0a6edd, which still has N1 on the owner-login path; it
       # must REFUSE the seeded R254 database (65), proving the suite can fail. Keep it pinned to a pre-U-1a image.
       CONTROL_IMAGE: docker.io/adhin007/adolphus@sha256:d77500433c3a10a4130879faff8dd82b86161bd1f6ee3da41336c4c8b63fb8d7
+      # H250 U8 (the rollback path): the last pre-H250 DB-SETUP-era release image (0.6.0, e0558bf3) and its release commit
+      # a6f603cf6, whose compose files and compose.env shape the rollback uses. Test-only; never deployed from here.
+      ROLLBACK_IMAGE: docker.io/adhin007/adolphus@sha256:e0558bf31274be070d8392a4017a5399500eacef4af6b44c9543bd35fe20b4df
+      ROLLBACK_COMPOSE_REF: a6f603cf6
       DOT_PROJECT_PREFIX: dou
       REGISTRY_IMAGE: registry@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
       # DB-SETUP: the suites run the production bundled `db` service, which needs DEBIAN postgres images (index digests,
@@ -46,6 +50,8 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ inputs.ref || github.ref }}
+          # H250 U8 reads the previous release's compose files from its commit (ROLLBACK_COMPOSE_REF).
+          fetch-depth: 0
       # The PREV / CONTROL images live in the private Docker Hub repository adhin007/adolphus. Owner decision 2026-11-14: a
       # pull-only (read-only) access token stored as the Actions secret DOCKERHUB_PULL_TOKEN, never a password. The token is
       # passed on stdin (never on the command line or in the log); the job refuses clearly if the secret is missing.
@@ -68,6 +74,7 @@ jobs:
           set -euo pipefail
           docker pull "$PREV_IMAGE"
           docker pull "$CONTROL_IMAGE"
+          docker pull "$ROLLBACK_IMAGE"
           # The digest is read back from the local registry itself: a re-pushed image can get a different manifest digest
           # than its Docker Hub one (seen locally: cd7c7e32 is sha256:075b536c… on Hub, sha256:562f0039… after the re-push).
           push() {
@@ -84,16 +91,23 @@ jobs:
             echo "DOT_PREV_DIGEST=$prev"
             echo "DOT_CONTROL_DIGEST=$control"
             echo "DOT_NEW_DIGEST=$new"
+            echo "DOT_ROLLBACK_DIGEST=$(push "$ROLLBACK_IMAGE" rollback)"
+            echo "DOT_ROLLBACK_COMPOSE_REF=$ROLLBACK_COMPOSE_REF"
             echo "DOT_PROBE_FAIL_DIGEST=$(push dou:probe-DotProbeFail probe-fail)"
             echo "DOT_PROBE_PARTIAL_DIGEST=$(push dou:probe-DotProbePartial probe-partial)"
           } >> "$GITHUB_ENV"
-      - name: Upgrade-with-data cases U1-U7 on PostgreSQL ${{ matrix.pg }}
+      - name: Upgrade-with-data harness self-test (no containers)
+        run: node packages/rab-docker/deploy-order-tests/run-upgrade-with-data-tests.cjs --self-test
+      - name: Upgrade-with-data cases U1-U8 (U8 = the H250 rollback path) on PostgreSQL ${{ matrix.pg }}
         run: |
           set -euo pipefail
           pg_var="PG${{ matrix.pg }}_IMAGE"
           DOT_REPOSITORY="$REPO" DOT_PG_IMAGE="${!pg_var}" DOT_REDIS_IMAGE="$REDIS_IMAGE" DOT_REGISTRY_CONTAINER=deploy-order-registry \
+            DOT_ROLLBACK_DIGEST="$DOT_ROLLBACK_DIGEST" DOT_ROLLBACK_COMPOSE_REF="$DOT_ROLLBACK_COMPOSE_REF" \
             node packages/rab-docker/deploy-order-tests/run-upgrade-with-data-tests.cjs "${{ matrix.pg }}" "$RUNNER_TEMP/dou-pg${{ matrix.pg }}"
-      - name: DB-SETUP owner's tests (bundled, restart, external admin, refusals, rotation, environ, R256 upgrade, logs, lock) on PostgreSQL ${{ matrix.pg }}
+      - name: DB-SETUP run-db-setup-tests.cjs --self-test (no containers)
+        run: node packages/rab-docker/deploy-order-tests/run-db-setup-tests.cjs --self-test
+      - name: DB-SETUP one-job tests (doadmin fresh install, idempotent, failed setup, refusals, wrong APP_SECRET, manual fallback, R256 upgrade, logs, lock) on PostgreSQL ${{ matrix.pg }}
         if: always()
         run: |
           set -euo pipefail
@@ -127,7 +141,7 @@ jobs:
       - name: Cleanup (this job's own projects and registry only)
         if: always()
         run: |
-          for c in u1 u2 u3 u4 u6 u7; do docker compose -p "$DOT_PROJECT_PREFIX-pg${{ matrix.pg }}-$c" down --timeout 30 --remove-orphans --volumes >/dev/null 2>&1 || true; done
-          for c in a race ext r256 pg15; do docker compose -p "dbs-pg${{ matrix.pg }}-$c" down --timeout 30 --remove-orphans --volumes >/dev/null 2>&1 || true; done
+          for c in u1 u2 u3 u4 u5 u6 u7 u8; do docker compose -p "$DOT_PROJECT_PREFIX-pg${{ matrix.pg }}-$c" down --timeout 30 --remove-orphans --volumes >/dev/null 2>&1 || true; done
+          for c in one fail manual dep race ref r256 pg15 lock; do docker compose -p "dbs-pg${{ matrix.pg }}-$c" down --timeout 30 --remove-orphans --volumes >/dev/null 2>&1 || true; done
           docker rm -f deploy-order-registry >/dev/null 2>&1 || true
           docker logout docker.io >/dev/null 2>&1 || true

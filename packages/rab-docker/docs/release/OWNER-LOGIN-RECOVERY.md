@@ -190,7 +190,7 @@ No data is restored or lost by this procedure; it changes only which images run.
 
 ### 4.3 After a rollback
 - `crewflow_owner` may exist on the restored instance (managed PITR to a point after 5.3, or a later owner-login release). Have the admin run `ALTER ROLE crewflow_owner NOLOGIN` (reversible). **Never `DROP ROLE`** it without Agent 1's guidance.
-- Re-attempt the upgrade only from section 2 again: a fresh backup or restore point, then the upgrade (`OWNER-LOGIN-DEPLOYMENT.md` section 3: stop-then-start; the API migrates on start).
+- Re-attempt the upgrade only from section 2 again: a fresh backup or restore point, then the upgrade (`OWNER-LOGIN-DEPLOYMENT.md` section 3: stop-then-start; since H250 the one-shot db-setup job migrates, §0).
 
 ## 5. Evidence (Agent 1, disposable PG16.15)
 

@@ -32,7 +32,7 @@ fresh install (§4.13); carrying its data over is an option with a warning (§4.
 | `packages/rab-docker/digitalocean/verify-digitalocean.cjs` | the gate: templates, the rendered shape, and lints for the real env / ACL files |
 | `packages/rab-docker/scripts/compose-owner-login.cjs` | the generic env-file lint (`--lint-env-file <compose, database or runtime> <file>`) |
 | `packages/rab-docker/staging/verify-image-compose.cjs` | the generic `--environment` preflight (CA file rules, database settings) |
-| `packages/rab-docker/rab/db-setup.sh` | the one-shot `db-setup` (creates `crewflow_owner`) and `db-harden` (`db-setup.sh harden`, removes CREATEROLE) services |
+| `packages/rab-docker/rab/db-setup.sh` | the ONE one-shot `db-setup` job (H250): waits, creates `crewflow_owner`, migrates, removes CREATEROLE, checks the posture, writes the credential-free hand-over, exits 0 (`db-harden` is merged into it) |
 
 ---
 
@@ -63,7 +63,7 @@ Re-check this table against `main` on the day: a PR listed here may already be m
  │   Caddy (host) :443 ──► 127.0.0.1:3000 ──► rab-api      ┐ docker compose, network 172.16.30.0/24                   │
  │                                            rab-worker    │ (rab-api sees Caddy as 172.16.30.1 = TRUSTED_PROXY_CIDRS) │
  │                                            rab-redis     │ ACL, password, never published                          │
- │                                            db-setup / db-harden (one-shot, the only holders of the admin URL)     │
+ │                                            db-setup (one-shot job, the only holder of the admin URL; H250)        │
  │                         VPC (private) │ TLS verify-full, port 25060                                                │
  │ Managed PostgreSQL 16, 2 GiB / 1 vCPU, trusted source = the droplet only, daily backups + 7-day PITR               │
  ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -164,12 +164,12 @@ Agents never create accounts, hold credentials, or change DNS. These steps are y
 
 The image runs the **owner-login architecture** (owner decision 2026-11-04; `OWNER-LOGIN-DEPLOYMENT.md`, opening
 section and §1). You do not run `CREATE ROLE` on DigitalOcean. You give the one-shot `db-setup` service the cluster's
-admin URL (`doadmin`, compose.env `PG_ADMIN_URL`, "mode b"), and the tooling does the rest:
+admin URL (`doadmin`, compose.env `PG_DATABASE_URL`, H250) and `APP_SECRET`, and the tooling does the rest:
 
 | Role | Created by | Shape after a good first deploy | Used for |
 |---|---|---|---|
-| `doadmin` | DigitalOcean | the provider admin | ONLY the one-shot `db-setup` and `db-harden` (compose pins `PG_ADMIN_URL` to `""` on rab-api and rab-worker; their entrypoints refuse any value) |
-| `crewflow_owner` | `db-setup` (`rab/db-setup.sh`, mode b) with the password you put in compose.env `PG_DATABASE_APP_PASSWORD` | `LOGIN NOSUPERUSER NOBYPASSRLS NOREPLICATION NOCREATEDB`, INHERIT; CREATEROLE **removed** by `db-harden` once every migration of the image is applied | the ONE runtime login of rab-api and rab-worker, and the login that runs the migrations (the migrator). It owns the schema |
+| `doadmin` | DigitalOcean | the provider admin | ONLY the one-shot `db-setup` job (compose pins `PG_DATABASE_URL` and `PG_ADMIN_URL` to `""` on rab-api and rab-worker; their entrypoints refuse an admin login) |
+| `crewflow_owner` | `db-setup` (`rab/db-setup.sh`) with a password derived from `APP_SECRET` (you never see or type it; reset by db-setup when it does not log in, H42) | `LOGIN NOSUPERUSER NOBYPASSRLS NOREPLICATION NOCREATEDB`, INHERIT; CREATEROLE **removed** by `db-setup` in the same run, once every migration of the image is applied | the ONE runtime login of rab-api and rab-worker, and the login that runs the migrations (the migrator). It owns the schema |
 | `rab_owner`, `rab_app`, `rab_secure_owner` | the migrate child's bootstrap, as `crewflow_owner` (`scripts/migrate/owner-login/bootstrap.ts`) | `NOLOGIN NOBYPASSRLS`; `crewflow_owner` is a member (INHERIT, SET) | schema roles: object owners. `rab_secure_owner` owns the pre-auth tables and their SECURITY DEFINER functions |
 | `crewflow`, `crewflow_app` | the same bootstrap | `NOBYPASSRLS`, made `NOLOGIN` with no password at the end of a fresh install (`legacy-logins.ts`, BC-17) | schema roles (grantees, SET ROLE targets). No longer runtime logins |
 | `crewflow_worker` | the same bootstrap (through a throwaway role, so it has zero members) | `LOGIN` kept, **no password**, `NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION`, member of `crewflow_app` | schema role the worker-dispatch definers check. Nothing logs in with it (it has no password) |
@@ -199,7 +199,7 @@ SELECT rolname, rolcanlogin, rolsuper, rolbypassrls, rolcreaterole, rolcreatedb,
 ```
 
 Expected: `rolbypassrls`, `rolsuper`, `rolcreatedb`, `rolreplication` false on every row; `rolcreaterole` false on every
-row (true on `crewflow_owner` only until `db-harden` has finished); `rolcanlogin` true only for `crewflow_owner` and
+row (db-setup removes it from `crewflow_owner` before rab-api starts); `rolcanlogin` true only for `crewflow_owner` and
 `crewflow_worker`. Anything else: stop and do not go live.
 
 ### 4.4 Droplet
@@ -295,13 +295,17 @@ sudo node /opt/crewflow/release/packages/rab-docker/digitalocean/verify-digitalo
 | `/etc/crewflow/secrets/runtime.env` | created in §4.6 from `env/runtime.env.example` (with `REDIS_URL` already written); then **replace** each generic line with its line from `digitalocean/env/runtime.env.digitalocean.example` (and add the DigitalOcean-only ones), except `REDIS_URL`. Never leave both: the lint refuses a key set more than once | root:root 0600 |
 | `/etc/crewflow/secrets/redis-users.acl` | §4.6 | root:root 0644 |
 
-- compose.env: the `doadmin` URL (VPC host, `/crewflow`, port 25060, `sslmode=verify-full`), `PG_DATABASE_APP_PASSWORD`
-  (`openssl rand -hex 32`), the same host/port/database in `PG_DATABASE_HOST` / `_PORT` / `_NAME`,
-  `CREWFLOW_BUNDLED_DB=0`, the image digest, the Redis image digest.
+- compose.env (H250: the only two database values): `PG_DATABASE_URL` = the `doadmin` URL (VPC host, `/crewflow`, the
+  DIRECT port 25060, `sslmode=verify-full`; never the pooler port 25061) and `APP_SECRET` (`openssl rand -hex 48`; the
+  crewflow_owner password is derived from it). Plus `CREWFLOW_BUNDLED_DB=0`, the image digest (an H250-or-later
+  release) and the Redis image digest. compose.env is read only by Compose (`--env-file`): the admin URL reaches the
+  one-shot db-setup job only, never rab-api or rab-worker. `PG_ADMIN_URL`, `PG_DATABASE_APP_PASSWORD`,
+  `PG_DATABASE_HOST` / `_PORT` / `_NAME` and `CREWFLOW_ROTATE_APP_PASSWORD` are retired and refused.
 - database.env: a deployment id (`uuidgen`). The app treats it as optional (BC-11); this runbook sets it, because the
   restore drill (§5.2) relies on it so that a restored copy can never pass as production. database.env does **not** name
   the CA: the override commits it (§4.7b).
-- runtime.env: `APP_SECRET` (`openssl rand -hex 48`), `REDIS_URL` (already written in §4.6; do not retype it),
+- runtime.env (no `APP_SECRET` since H250: it is in compose.env, and the lint refuses it here): `REDIS_URL` (already
+  written in §4.6; do not retype it),
   the https URLs, email, the bucket (a key scoped to that one bucket),
   `CREWFLOW_AUDIT_SINK=stdout`. No two-factor setting (owner rules R.1). **Delete** the generic
   `TRUSTED_PROXY_CIDRS=<edge-proxy-cidr>` line: the DigitalOcean override commits `TRUSTED_PROXY_CIDRS=172.16.30.1/32` on
@@ -328,7 +332,7 @@ done
 
 ### 4.7b The database CA certificate (owner A13, 2026-12-26)
 
-The DigitalOcean override commits `PG_SSL_CA_CERT_PATH=/run/secrets/do-pg-ca.crt` on db-setup, db-harden, rab-api and
+The DigitalOcean override commits `PG_SSL_CA_CERT_PATH=/run/secrets/do-pg-ca.crt` on db-setup, rab-api and
 rab-worker and mounts `${CREWFLOW_SECRETS_DIR}/do-pg-ca.crt` there read-only; `sslmode=verify-full` checks the
 cluster's certificate against it. You only place the file:
 
@@ -359,9 +363,9 @@ settings must be right in runtime.env or the Worker sends nothing (activation, i
 
 | File | Read by | Names |
 |---|---|---|
-| compose.env (interpolation) | db-setup, db-harden (admin URL); compose builds the `crewflow_owner` URL for rab-api / rab-worker from the others | `CREWFLOW_BUNDLED_DB` (=0), `PG_ADMIN_URL`, `PG_DATABASE_APP_PASSWORD`, `PG_DATABASE_HOST`, `PG_DATABASE_PORT`, `PG_DATABASE_NAME`, `CREWFLOW_IMAGE_TAG`, `CREWFLOW_REDIS_IMAGE`, `CREWFLOW_SECRETS_DIR`, `CREWFLOW_API_BIND`, `CREWFLOW_API_HOST_PORT`, the `CREWFLOW_*_MEM_LIMIT` / `_CPUS` / `CREWFLOW_REDIS_MAXMEMORY` limits; one deploy only: `CREWFLOW_ROTATE_APP_PASSWORD` |
-| database.env | db-setup, db-harden, rab-api, rab-worker | `PG_EXPECTED_DATABASE_NAME`, optional `CREWFLOW_DEPLOYMENT_ENVIRONMENT`, `CREWFLOW_DEPLOYMENT_ID` |
-| runtime.env: secrets and URLs | rab-api, rab-worker | `APP_SECRET` (optional keyrings: `APP_ENCRYPTION_KEYRING`, `APP_ENCRYPTION_ACTIVE_KID`, `APP_JWT_SIGNING_KEYRING`, `APP_JWT_ACTIVE_KID`), `APP_URL`, `ACCOUNTS_URL`, `CORS_ORIGINS` |
+| compose.env (interpolation only, never an `env_file`) | Compose: the admin URL into db-setup ONLY; `APP_SECRET` into db-setup, rab-api and rab-worker (the same value); rab-api / rab-worker build the `crewflow_owner` URL from db-setup's hand-over | `CREWFLOW_BUNDLED_DB` (=0), `PG_DATABASE_URL` (the `doadmin` admin URL), `APP_SECRET`, `CREWFLOW_IMAGE_TAG`, `CREWFLOW_REDIS_IMAGE`, `CREWFLOW_SECRETS_DIR`, `CREWFLOW_API_BIND`, `CREWFLOW_API_HOST_PORT`, the `CREWFLOW_*_MEM_LIMIT` / `_CPUS` / `CREWFLOW_REDIS_MAXMEMORY` limits |
+| database.env | db-setup, rab-api, rab-worker | `PG_EXPECTED_DATABASE_NAME`, optional `CREWFLOW_DEPLOYMENT_ENVIRONMENT`, `CREWFLOW_DEPLOYMENT_ID` |
+| runtime.env: secrets and URLs | rab-api, rab-worker | (`APP_SECRET` is in compose.env since H250) optional keyrings: `APP_ENCRYPTION_KEYRING`, `APP_ENCRYPTION_ACTIVE_KID`, `APP_JWT_SIGNING_KEYRING`, `APP_JWT_ACTIVE_KID`; `APP_URL`, `ACCOUNTS_URL`, `CORS_ORIGINS` |
 | runtime.env: database budget | rab-api, rab-worker | `PG_POOL_MAX_CONNECTIONS`, `PG_EXPECTED_API_POOL_MAX`, `PG_EXPECTED_API_INSTANCES`, `PG_EXPECTED_WORKER_INSTANCES`, `PG_EXPECTED_WORKER_POOL_MAX` |
 | runtime.env: Redis | rab-api, rab-worker | `REDIS_URL` |
 | runtime.env: email (**the Worker sends**) | rab-api, rab-worker | `EMAIL_DRIVER=SMTP`, `EMAIL_SMTP_HOST`, `EMAIL_SMTP_PORT`, `EMAIL_SMTP_USER`, `EMAIL_SMTP_PASSWORD`, `EMAIL_FROM_ADDRESS`; optional `EMAIL_REPLY_TO`. Leave `EMAIL_SMTP_NO_TLS` unset (false). (Alternative: `EMAIL_DRIVER=RESEND` with `RESEND_API_KEY`.) |
@@ -371,7 +375,7 @@ settings must be right in runtime.env or the Worker sends nothing (activation, i
 | runtime.env: optional | as named | `SENTRY_DSN`, `CREWFLOW_STARTUP_FAILURE_DELAY_SECONDS` (rab-api), `CREWFLOW_WORKER_WATCHDOG_STALE_SECONDS` (rab-worker) |
 
 Committed in the compose file, never set by you (the lints refuse them in env files): `PG_SSL_CA_CERT_PATH` (all four
-services, §4.7b), `TRUSTED_PROXY_CIDRS=172.16.30.1/32` (rab-api / rab-worker), `PG_DATABASE_URL` and
+services: db-setup, rab-api, rab-worker; §4.7b), `TRUSTED_PROXY_CIDRS=172.16.30.1/32` (rab-api / rab-worker), `PG_DATABASE_URL` and
 `PG_ADMIN_URL` on rab-api / rab-worker (pinned), `NODE_ENV=production`, `STORAGE_DRIVER=S3`,
 `CREWFLOW_RUNTIME_ISOLATION=enforce`, `AI_ENABLED` (compose.env only, keep it unset = off), the notification and Phase D
 worker switches. The production refusals (`env.validation.ts`, `security-audit-sink.ts`): the API and the Worker refuse to boot unless
@@ -547,11 +551,12 @@ cluster before any real data:
    `sudo node $R/digitalocean/verify-digitalocean.cjs --environment --env-file /etc/crewflow/compose.env --caddyfile /etc/caddy/Caddyfile`
 2. `C="sudo docker compose --env-file /etc/crewflow/compose.env -f $R/docker-compose.image.yml -f $R/digitalocean/docker-compose.digitalocean.yml"`;
    `$C config --quiet && $C pull && $C up -d`.
-3. Expected: `db-setup` exits 0 (creates `crewflow_owner`, pre-hashed first; **to confirm** that DigitalOcean accepts
-   the pre-hashed form, otherwise the documented plain-text fallback over verified TLS applies); rab-api migrates and
-   becomes healthy; `api-prestart: runtime isolation as declared: ... mode=enforce` and
-   `[worker-isolation] runtime isolation as declared: ... mode=enforce`; `db-harden` exits 0 after the ledger is
-   complete (CREATEROLE removed). `$C ps -a`, `$C logs db-setup db-harden rab-api rab-worker | less`.
+3. Expected: `db-setup` exits 0: it creates `crewflow_owner` (pre-hashed first; **to confirm** that DigitalOcean accepts
+   the pre-hashed form, otherwise the documented plain-text fallback over verified TLS applies), applies the migrations,
+   removes CREATEROLE, passes the posture check and writes the hand-over (H250). Then rab-api becomes healthy (it
+   checks the schema, it never migrates); `api-prestart: runtime isolation as declared: ... mode=enforce` and
+   `[worker-isolation] runtime isolation as declared: ... mode=enforce`. `$C ps -a`, `$C logs db-setup rab-api
+   rab-worker | less`.
 4. A green posture: the API starts (and `/healthz` answers at all) only if the semantic-posture and RLS boot gates pass;
    `/readyz` 200 then also says no posture drift since boot. **To confirm:** `/readyz` shows `"upgradeFailed":false`.
 5. **To confirm:** the peer address rab-api logs for a request through Caddy is `172.16.30.1` (so
@@ -573,19 +578,21 @@ cluster before any real data:
 There is no `rab-migrate` service and nothing to run by hand (owner decisions O3 / C1-C5, `OWNER-LOGIN-DEPLOYMENT.md`).
 One `$C up -d` runs, in this order, enforced by compose `depends_on` conditions:
 
+0. On a redeploy with a new image, compose first stops the old rab-worker and rab-api (`depends_on: db-setup:
+   restart: true`), so nothing old serves while the migrations run.
 1. **rab-redis** becomes healthy.
-2. **db-setup** (one-shot; the only holder of `PG_ADMIN_URL` besides db-harden) waits for the cluster, creates or
-   checks `crewflow_owner` (§4.3a), writes the credential-free target file, exits 0. A refusal exits non-zero (64 config,
-   70 wait timeout) and nothing else starts.
-3. **rab-api** (`depends_on: db-setup: service_completed_successfully`) runs `api-prestart.sh`: the refusals, the
-   runtime-isolation check (`mode=enforce`), then the **migrate child as `crewflow_owner`** (the migrator) under a
-   database lock, then the job-scheduler registration, and only then starts serving. A failed migration never serves
-   (exit 66; the next start retries). A fresh install applies the whole chain before `/healthz` answers
-   (`start_period` 900 s).
-4. **rab-worker** (`depends_on: rab-api: service_healthy, restart: true`) starts only after the API is healthy, i.e.
-   after the migrations. It never migrates. On a redeploy compose stops the old Worker before replacing the API.
-5. **db-harden** (one-shot, no dependencies) polls read-only until the ledger holds every migration of this image, then
-   removes CREATEROLE from `crewflow_owner` and exits 0 (timeout `CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS`, default 1200 s).
+2. **db-setup** (the ONE one-shot job, H250; the only holder of the admin URL) waits for the cluster, creates
+   `crewflow_owner` or resets its password to the `APP_SECRET`-derived one when it does not log in (§4.3a), applies the
+   migrations as `crewflow_owner` under the migration lock, removes CREATEROLE, checks the posture, writes the
+   credential-free hand-over (the database address only) and exits 0. A refusal exits non-zero (64 config, 65-69 from the
+   migrate child, 70 wait timeout) and nothing else starts. A failed migration never serves (66; the next deploy retries).
+   A fresh install applies the whole chain inside db-setup.
+3. **rab-api** (`depends_on: db-setup: service_completed_successfully, restart: true`) runs `api-prestart.sh`: the
+   refusals, the runtime-isolation check (`mode=enforce`), its `crewflow_owner` URL built from the hand-over and
+   `APP_SECRET`, the strict read-only pending-migration check (exit 65 if behind), the entity-cache epoch bump (exit 68
+   if Redis fails it), the job-scheduler registration, and only then serves. It never migrates.
+4. **rab-worker** (`depends_on: db-setup: service_completed_successfully` and `rab-api: service_healthy`, both
+   `restart: true`) starts only after the API is healthy. It never migrates.
 
 Run ONE API and ONE Worker; deploy stop-then-start (C5). Never scale rab-api, never point a second stack at the same
 database (the drill stack of §5.2 uses its own copy).
@@ -604,6 +611,8 @@ is a stop:
    $C pull rab-api
    $C run --rm --no-deps rab-api node packages/rab-server/dist/database/typeorm/scripts/check-pending-migrations.js
    ```
+   (H250: the one-off builds its URL from the hand-over the last db-setup wrote. On the FIRST upgrade to H250 there is
+   none yet, so it is refused (64): for that one upgrade review the pending list from the release notes instead.)
    Exit 0: nothing pending. Exit 1 whose log names pending migrations: review them (below). Exit 1 with any other
    `[migration-guard]` message (connection, TLS, role or compatibility), or any other exit or refusal: stop, do not
    deploy. Review the list as
@@ -621,9 +630,8 @@ is a stop:
 4. **Only then pull and start:** `$C pull && $C up -d` (both services, stop-then-start).
 
 Optional, stricter: `CREWFLOW_MIGRATION_APPROVAL_MODE=token` in compose.env (the only place the gate accepts it; default
-`none`, owner decision C4). Then an API start that would apply migrations to a non-fresh database also needs
-`CREWFLOW_MIGRATION_APPROVED=<token>` for exactly the pending set, given to that one start and never written to a file
-(`OWNER-LOGIN-DEPLOYMENT.md` §3, step 1). It makes step 1 a hard gate instead of a habit; it is your choice.
+`none`, owner decision C4). Since H250 the migrations run in db-setup, and how `CREWFLOW_MIGRATION_APPROVED` reaches
+db-setup is not settled yet: keep `none` until it is (`OWNER-LOGIN-DEPLOYMENT.md` §0).
 
 ### 4.10b Health checks
 
@@ -633,7 +641,7 @@ Optional, stricter: `CREWFLOW_MIGRATION_APPROVAL_MODE=token` in compose.env (the
 | rab-api readiness | `GET /readyz` (not a container check) | the database ping, a NEW `crewflow_owner` login, Redis PING (all three cached 15-30 s per process, `HEALTH_READYZ_CACHE_SECONDS`), the security posture unchanged since boot, and the upgrade status (always `up`; `upgradeFailed` true or false); 503 otherwise |
 | rab-worker (compose) | `worker-bundle-health.cjs` every 30 s, 3 retries, `start_period` 120 s | the Worker's own health probe |
 | rab-redis (compose) | PING as the PING-only `healthcheck` ACL user | Redis answers |
-| on the droplet | `$C ps -a` (db-setup and db-harden `Exited (0)`; the others `healthy`), `curl -s http://127.0.0.1:3000/readyz` | HTTP 200, `"status":"ok"` |
+| on the droplet | `$C ps -a` (db-setup `Exited (0)`; the others `healthy`), `curl -s http://127.0.0.1:3000/readyz` | HTTP 200, `"status":"ok"` |
 | through Cloudflare | `curl -sI https://<api-host>/readyz` | 200 (and the direct-to-IP and other-zone requests of §4.9 step 5 and §4.10 step 7 fail) |
 | web console | `curl -sI https://<console-host>/` and a deep link such as `https://<console-host>/login` | 200 with the security headers (§4.8a) |
 | outside monitoring | a frequent uptime check (every 1-5 min) on `https://<api-host>/healthz`, which never touches the database (process alive; 503 on posture drift), plus a `https://<api-host>/readyz` check no more often than every 10-15 min for database and Redis reachability (Cloudflare Health Checks, or any external monitor) | alert on two consecutive failures |
@@ -723,8 +731,9 @@ If you choose it, the order is (each step is the plan's, not new tooling):
    create roles and set ownership may be refused; and `RESTORE-DRILL.md` (#313) found that a logical restore can trip
    the semantic-posture boot gate. Either is a stop until fixed.
 4. If the copy is on the separated model, move it to the owner login with
-   `postgres-init/owner-login/transition-from-separated.sql` (`OWNER-LOGIN-DEPLOYMENT.md` §5), then give compose.env the
-   resulting `crewflow_owner` URL as `PG_DATABASE_URL` (mode c) instead of `PG_ADMIN_URL`.
+   `postgres-init/owner-login/transition-from-separated.sql` (`OWNER-LOGIN-DEPLOYMENT.md` §5). Since H250 compose.env
+   still gets the cluster's `doadmin` URL as `PG_DATABASE_URL`: db-setup finds the existing `crewflow_owner` and resets
+   its password to the `APP_SECRET`-derived one (a hand-made `crewflow_owner` URL is no longer a compose mode).
 5. **Rebind the deployment identity** to the new host (`db:bind-identity`, audited; plan §2.3 and §5.2 step 4): the
    copy refuses every process until then. Production gets its own deployment id.
 6. Start the stack (§4.10 steps 1-3): the API applies the pending set. Verify (plan §5.2 step 3): ledger count, the
@@ -769,15 +778,16 @@ Every week (suggest Monday morning), about 30 minutes, about $0.05 of cluster ti
 2. **Never point production at it, and never start a Worker against it** (a Worker would send real emails and
    notifications from the copy). Drill stack, separate project name, API only:
    - a drill directory `/etc/crewflow-drill/` (root 0700) with its own compose.env (a copy of production's with the
-     drill cluster's host in `PG_ADMIN_URL` / `PG_DATABASE_HOST` and, in `PG_ADMIN_URL`, the drill cluster's OWN `doadmin`
-     password: reset it in the drill cluster's Users page first and use that one, never production's; a NEW
-     `PG_DATABASE_APP_PASSWORD` plus
-     `CREWFLOW_ROTATE_APP_PASSWORD=1` so the copy never reuses the source credential (`RESTORE-DRILL.md` §2 step 2),
+     drill cluster's `doadmin` URL in `PG_DATABASE_URL`, with the drill cluster's OWN `doadmin` password: reset it in
+     the drill cluster's Users page first and use that one, never production's; and a NEW `APP_SECRET`
+     (`openssl rand -hex 48`). Since H250 db-setup derives the `crewflow_owner` password from `APP_SECRET` and resets it
+     on the copy, so the copy never reuses the source credential (`RESTORE-DRILL.md` §2 step 2; the retired
+     `PG_DATABASE_APP_PASSWORD` / `CREWFLOW_ROTATE_APP_PASSWORD` are refused),
      `CREWFLOW_API_HOST_PORT=3900`, `CREWFLOW_SECRETS_DIR=/etc/crewflow-drill/secrets`, and the drill cluster's downloaded
      CA saved as `/etc/crewflow-drill/secrets/do-pg-ca.crt`, root:root 0644; no `CREWFLOW_PG_CA_FILE`, §4.7b);
    - **no production secret in the drill's secret files** (`/etc/crewflow-drill/secrets`, root 0700). Never copy
-     production's runtime.env or ACL. Build the drill runtime.env from the same names with drill values: a NEW
-     `APP_SECRET` (`openssl rand -hex 48`); a NEW Redis password pair and ACL for the drill's own rab-redis (the §4.6
+     production's runtime.env or ACL. Build the drill runtime.env from the same names with drill values (`APP_SECRET`
+     lives in the drill compose.env, above); a NEW Redis password pair and ACL for the drill's own rab-redis (the §4.6
      commands, pointed at the drill directory); `EMAIL_DRIVER=SMTP` (so `RESEND_API_KEY` is never copied) with the email
      settings aimed at an **unroutable** relay (`EMAIL_SMTP_HOST=smtp.drill.invalid`, the reserved `.invalid` domain never
      resolves; dummy user and password; port 2525); `APP_ENCRYPTION_KEYRING` / `APP_ENCRYPTION_ACTIVE_KID`,
@@ -793,7 +803,7 @@ Every week (suggest Monday morning), about 30 minutes, about $0.05 of cluster ti
    - **without** the DigitalOcean override (its fixed subnet would collide with production's network; the drill stack
      gets its own Docker subnet; compose.env's `CREWFLOW_BUNDLED_DB=0` keeps the bundled db off):
      `sudo docker compose -p crewflow-drill --env-file /etc/crewflow-drill/compose.env -f $R/docker-compose.image.yml up -d rab-redis db-setup rab-api`
-     (no rab-worker, no db-harden). Check it with `curl -s http://127.0.0.1:3900/readyz` on the droplet.
+     (no rab-worker). Check it with `curl -s http://127.0.0.1:3900/readyz` on the droplet.
 3. **Verify** (`RESTORE-DRILL.md` §2 step 5 and plan §5.2 step 3): rab-api reaches healthy (that means the
    semantic-posture and RLS boot gates passed on the copy), the migration ledger count and the newest timestamp equal
    production's, and the row counts of a few business tables are within the hour's writes. Stop the clock: that is the
@@ -865,9 +875,9 @@ the OpenShip import guard) comes from `docker-compose.image.yml`. The gates that
   there and recreate as above. If `USER_SESSION_SNAPSHOT_CACHE_ENABLED=true`, set it to `false` too when switching the
   session cache off (otherwise both services refuse to boot). Before turning `WORKSPACE_METADATA_CACHE_ENABLED` back on,
   run `cache:flush entitycache` (§8.1). `AUTH_CONTEXT_CACHE_ENABLED` and `METADATA_L1_CACHE_ENABLED` stay unset (off; THREAT-MODEL.md, "caches on by default").
-- **Rotate:** crewflow_owner (`OWNER-LOGIN-DEPLOYMENT.md` "Rotate the crewflow_owner password"), Redis (new hash in the
+- **Rotate:** crewflow_owner (H250: it follows `APP_SECRET`; `OWNER-LOGIN-DEPLOYMENT.md` §0), Redis (new hash in the
   ACL, new `REDIS_URL`, `$C up -d --force-recreate rab-redis rab-api rab-worker`), `doadmin` (reset it in the cluster's
-  Users page, update `PG_ADMIN_URL`; only db-setup / db-harden use it).
+  Users page, update `PG_DATABASE_URL` in compose.env; only db-setup uses it).
 
 ### 8.1 Redis (Step 6)
 
@@ -959,8 +969,8 @@ alerts at 90 % of `maxmemory`.
 ## 9. Security notes (what each fence is for)
 
 - **Database:** reachable only from the droplet (trusted sources), only over TLS verify-full against the cluster's own
-  CA, only on the direct port; the admin URL reaches only the one-shot db-setup and db-harden; rab-api and rab-worker
-  run as `crewflow_owner` (NOSUPERUSER, NOBYPASSRLS, FORCE RLS on the tenant tables, CREATEROLE removed by db-harden).
+  CA, only on the direct port; the admin URL reaches only the one-shot db-setup job (H250); rab-api and rab-worker
+  run as `crewflow_owner` (NOSUPERUSER, NOBYPASSRLS, FORCE RLS on the tenant tables, CREATEROLE removed by db-setup).
   Caveat: as the schema-owning login, `crewflow_owner` is exempt from RLS on the NOT-FORCE tables and able to alter
   policies (PT-01, §4.3a). RLS does not fence the runtime login itself; the compensating controls are the off-host audit
   sink, the private network with verify-full, PITR and the tested restore.
@@ -1039,7 +1049,7 @@ Tick every line; any "no" is a stop. Nothing here is done by an agent.
 - [ ] R2: the bucket exists, the API token is scoped to that one bucket.
 
 **Rehearsal and first deploy (§4.10-4.12)**
-- [ ] db-setup and db-harden `Exited (0)`; rab-api and rab-worker healthy; both log `mode=enforce`.
+- [ ] db-setup `Exited (0)`; rab-api and rab-worker healthy; both log `mode=enforce`.
 - [ ] The role check of §4.3a matches; the connection budget check passes (40 of 47 on 2 GiB).
 - [ ] `/readyz` 200 through Cloudflare; direct-to-IP refused; the other-zone request fails (§4.10 step 7).
 - [ ] The trusted-proxy peer is `172.16.30.1` (§4.10 step 5).
