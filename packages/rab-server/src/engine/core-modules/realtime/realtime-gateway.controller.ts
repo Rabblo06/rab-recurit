@@ -1,5 +1,6 @@
 import { Controller, HttpException, HttpStatus, Logger, Req, Sse, UseGuards, MessageEvent } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
+import type { ServerResponse } from 'node:http';
 import { Observable } from 'rxjs';
 
 import { AuthenticatedRequest, JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
@@ -9,6 +10,7 @@ import { SecurityVersionService, SecurityVersionVector } from '../auth/services/
 import { SessionValidityService } from '../auth/services/session-validity.service';
 import { EnvironmentService } from '../environment/environment.service';
 import { TenantContextService } from '../tenant/tenant-context.service';
+import { honourRequestConnectionClose } from './realtime-connection-close';
 import { RealtimeConnectionRegistryService } from './realtime-connection-registry.service';
 import { RealtimeGatewaySubscriberProvider } from './realtime-gateway-subscriber.provider';
 import { RealtimeEventEnvelope, realtimeUserChannel } from './realtime-envelope';
@@ -164,6 +166,10 @@ export class RealtimeGatewayController {
     if (!this.env.get('REALTIME_ENABLED')) {
       throw new HttpException('Real-time updates are not enabled.', HttpStatus.NO_CONTENT);
     }
+
+    // H237: a request that asked `Connection: close` gets a stream that says so, so a reconnect can never reuse the socket
+    // and meet Node's bare 400 (realtime-connection-close.ts). Before the checks below: it only changes the stream's headers.
+    honourRequestConnectionClose(request.headers, (request as unknown as { res?: ServerResponse }).res);
 
     // R1: no live Redis link on this instance, no stream (fail closed): a stream opened now would receive nothing.
     const realtimeSubscriber = this.gatewaySubscriber.subscriber;

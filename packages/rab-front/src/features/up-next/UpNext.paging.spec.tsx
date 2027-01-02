@@ -224,7 +224,8 @@ test('a list past the page cap is not retried (one walk of 200 pages, not two)',
 });
 
 const payrollCaps = { 'payroll.view': true, 'payroll.approve': true };
-const readyRow = {
+/** Built after the clock is pinned, so the row is relative to the test's "now", not to the day CI runs. */
+const readyRow = () => ({
   attendanceId: 'att-1',
   payrollRecordId: 'pr-1',
   stage: 'ready',
@@ -233,41 +234,117 @@ const readyRow = {
   venueName: 'Payroll venue',
   startsAt: hours(-30),
   ownHours: false,
-};
-
-test('WB4: the payroll month is read on open, and again on every reopen, even inside the 30 s cache window', async () => {
-  serve({}, payrollCaps, [readyRow]);
-  const q = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 30_000 } } });
-  const first = render(view(q));
-  expect(await screen.findByText('Payroll person')).toBeInTheDocument();
-  expect(calls('/payroll/period')).toHaveLength(1);
-  expect(calls('/payroll/period')[0][1]).toEqual({ params: { month: londonDate(new Date()).slice(0, 7) } });
-  first.unmount();
-  render(view(q));
-  await waitFor(() => expect(calls('/payroll/period')).toHaveLength(2));
 });
 
-test('WB4: an open Up next does not re-download the payroll month every 60 s (the shift poll still runs)', async () => {
-  // Only the clocks are faked; React's scheduler and promise callbacks run as normal.
-  jest.useFakeTimers({ doNotFake: ['queueMicrotask', 'setImmediate', 'nextTick'] });
-  serve({}, { ...payrollCaps, 'schedule.view': true }, [readyRow]);
-  const q = client();
-  render(view(q));
-  // A few short steps: each lets a resolved read schedule (and then run) its render notification.
+/**
+ * Month-boundary clocks. The payroll month Up next reads is the London month, and the WB4 tests used to run on the real
+ * clock: the 60 s test failed on main at 2026-12-31 23:57:54 UTC (run 53056495878) because its 5 fake minutes crossed
+ * into January and the new month was (correctly) read. Every WB4 test now pins its own instant, so the result no
+ * longer depends on the day or minute CI runs. London is UTC in winter and UTC+1 in summer (BST), so the summer cases
+ * sit where the UTC and London months differ.
+ */
+const WITHIN_MONTH: Array<[label: string, instant: string, month: string]> = [
+  ['mid-month', '2026-11-15T12:00:00Z', '2026-11'],
+  ['the 1st, first minute (winter: London = UTC)', '2027-01-01T00:00:30Z', '2027-01'],
+  ['the 1st, first minute (summer: still 31 Jul in UTC)', '2026-07-31T23:00:30Z', '2026-08'],
+  ['the last day, 6 minutes before midnight (winter)', '2026-12-31T23:54:00Z', '2026-12'],
+  ['the last day, 6 minutes before midnight (summer)', '2026-07-31T22:54:00Z', '2026-07'],
+];
+/** Fakes only `Date`: timers, the scheduler and promise callbacks stay real, as in the un-pinned tests. */
+const pinDateOnly = (instant: string) =>
+  jest.useFakeTimers({
+    now: new Date(instant),
+    doNotFake: [
+      'hrtime',
+      'nextTick',
+      'performance',
+      'queueMicrotask',
+      'requestAnimationFrame',
+      'cancelAnimationFrame',
+      'requestIdleCallback',
+      'cancelIdleCallback',
+      'setImmediate',
+      'clearImmediate',
+      'setInterval',
+      'clearInterval',
+      'setTimeout',
+      'clearTimeout',
+    ],
+  });
+/** Fakes the clocks (Date and timers); React's scheduler and promise callbacks run as normal. */
+const pinClock = (instant: string) =>
+  jest.useFakeTimers({ now: new Date(instant), doNotFake: ['queueMicrotask', 'setImmediate', 'nextTick'] });
+/** A few short steps: each lets a resolved read schedule (and then run) its render notification. */
+async function settle() {
   for (let step = 0; step < 5; step++) {
     await act(async () => {
       await jest.advanceTimersByTimeAsync(100);
     });
   }
-  expect(screen.getByText('Payroll person')).toBeInTheDocument();
-  expect(calls('/payroll/period')).toHaveLength(1);
-  const shiftReads = calls('/shifts').length;
-  await act(async () => {
-    await jest.advanceTimersByTimeAsync(5 * 60_000);
-  });
-  expect(calls('/payroll/period')).toHaveLength(1);
-  expect(calls('/shifts').length).toBeGreaterThan(shiftReads);
-});
+}
+const payrollMonths = () => calls('/payroll/period').map(([, c]) => c.params.month);
+
+test.each(WITHIN_MONTH)(
+  'WB4 (%s): the payroll month is read on open, and again on every reopen, even inside the 30 s cache window',
+  async (_label, instant, month) => {
+    pinDateOnly(instant);
+    serve({}, payrollCaps, [readyRow()]);
+    const q = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 30_000 } } });
+    const first = render(view(q));
+    expect(await screen.findByText('Payroll person')).toBeInTheDocument();
+    expect(calls('/payroll/period')).toHaveLength(1);
+    expect(calls('/payroll/period')[0][1]).toEqual({ params: { month } });
+    expect(londonDate(new Date()).slice(0, 7)).toBe(month);
+    first.unmount();
+    render(view(q));
+    await waitFor(() => expect(calls('/payroll/period')).toHaveLength(2));
+    expect(payrollMonths()).toEqual([month, month]);
+  },
+);
+
+test.each(WITHIN_MONTH)(
+  'WB4 (%s): an open Up next does not re-download the payroll month every 60 s (the shift poll still runs)',
+  async (_label, instant, month) => {
+    pinClock(instant);
+    serve({}, { ...payrollCaps, 'schedule.view': true }, [readyRow()]);
+    const q = client();
+    render(view(q));
+    await settle();
+    expect(screen.getByText('Payroll person')).toBeInTheDocument();
+    expect(calls('/payroll/period')).toHaveLength(1);
+    const shiftReads = calls('/shifts').length;
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(5 * 60_000);
+    });
+    expect(calls('/payroll/period')).toHaveLength(1);
+    expect(payrollMonths()).toEqual([month]);
+    expect(calls('/shifts').length).toBeGreaterThan(shiftReads);
+  },
+);
+
+test.each([
+  ['31 Dec → 1 Jan (the instant of the failed main run)', '2026-12-31T23:57:54Z', '2026-12', '2027-01'],
+  ['31 Jul → 1 Aug in summer (London midnight is 23:00 UTC)', '2026-07-31T22:57:54Z', '2026-07', '2026-08'],
+])(
+  'WB4 across a month boundary (%s): the new month is read once at London midnight, then not every 60 s',
+  async (_label, instant, before, after) => {
+    pinClock(instant);
+    serve({}, { ...payrollCaps, 'schedule.view': true }, [readyRow()]);
+    const q = client();
+    render(view(q));
+    await settle();
+    expect(screen.getByText('Payroll person')).toBeInTheDocument();
+    expect(payrollMonths()).toEqual([before]);
+    const shiftReads = calls('/shifts').length;
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(5 * 60_000);
+    });
+    expect(londonDate(new Date()).slice(0, 7)).toBe(after);
+    expect(payrollMonths()).toEqual([before, after]);
+    expect(screen.getByText('Payroll person')).toBeInTheDocument();
+    expect(calls('/shifts').length).toBeGreaterThan(shiftReads);
+  },
+);
 
 test('denial: without payroll.view the payroll month is never requested, on open or reopen', async () => {
   serve({}, { 'payroll.approve': true, 'attendance.view': true });
@@ -277,5 +354,18 @@ test('denial: without payroll.view the payroll month is never requested, on open
   first.unmount();
   render(view(q));
   expect(await screen.findByText(/No staffing queues are available/)).toBeInTheDocument();
+  expect(calls('/payroll/period')).toHaveLength(0);
+});
+
+test('denial: without payroll.view the new month is not requested either when London midnight passes (31 Dec → 1 Jan)', async () => {
+  pinClock('2026-12-31T23:57:54Z');
+  serve({}, { 'payroll.approve': true, 'attendance.view': true, 'schedule.view': true });
+  render(view(client()));
+  await settle();
+  await act(async () => {
+    await jest.advanceTimersByTimeAsync(5 * 60_000);
+  });
+  expect(londonDate(new Date()).slice(0, 7)).toBe('2027-01');
+  expect(calls('/shifts').length).toBeGreaterThan(0);
   expect(calls('/payroll/period')).toHaveLength(0);
 });
