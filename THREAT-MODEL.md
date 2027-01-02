@@ -20554,3 +20554,27 @@ payslip was registered. That time is already shown as the document date and vers
     - the Health "oldest" age is correct against a real queue;
     - 100 urgent emails of one organisation: at most 30 are urgent, the rest get fair tickets, and none is dropped;
     - a FIFO baseline, for comparison.
+
+## 2027-01-02 — AES-256-GCM decrypt pins the authentication tag to 16 bytes (reviewer finding; branch fix/gcm-auth-tag-length; server only, no SQL, no format change)
+
+- **Asset:** every value `SecretEncryptionService` protects at rest (today the TOTP/MFA secrets and push tokens, the
+  columns `secret:rotate` covers), in both the `RAB2` versioned envelope and the legacy envelope.
+- **Threat (severity Medium):** an actor who can write or truncate one stored ciphertext (a database write path, a restore
+  of a damaged backup, a bug that cuts a `bytea`) → stores a value that ends inside the 16-byte tag → `decrypt()` sliced
+  the short tag and passed it to `setAuthTag()` without a fixed `authTagLength`, so Node verified only as many tag bytes
+  as were stored (4 to 16, DEP0182; the behaviour also differs by Node version). A 4-byte tag over an empty ciphertext is
+  a 1-in-2^32 forgery instead of 1-in-2^128, and `decrypt()` returned an attacker-chosen (empty) plaintext instead of
+  refusing. Root cause: `secret-encryption.service.ts` `decryptVersioned` / `decryptLegacy` (the two
+  `createDecipheriv('aes-256-gcm', key, iv)` + `setAuthTag(authTag)` calls).
+- **Fix (fail closed):** one decrypt path, `openAesGcm()`, refuses any IV that is not 12 bytes or tag that is not exactly
+  16 bytes before `setAuthTag()`, and calls `createDecipheriv(..., { authTagLength: 16 })` so Node refuses any other
+  length too. Both envelopes check their full minimum layout first (legacy: 28 bytes; versioned: 5 + kid + 28 bytes) and
+  throw `Cannot decrypt: truncated ...` (the same plain `Error` the service already throws for an unknown kid; every
+  caller already treats a throw as unreadable). `createCipheriv` also passes `authTagLength: 16` (no change in output).
+  No other GCM decrypt exists in server, worker, shared or mobile code (searched). On-disk format, key derivation and
+  SQL are unchanged; every value written by `encrypt()` carries a 16-byte tag, so nothing valid becomes unreadable.
+- **Tests (`secret-encryption.service.spec.ts`):** real GCM values with a 4- and a 12-byte tag, in both envelopes, are
+  refused (these decrypted before the fix: the new tests fail on the old code); a real value cut 1, 4 or 15 bytes short
+  is refused in both envelopes; a versioned header that ends inside the kid or the IV, an empty buffer and 12- or
+  27-byte legacy buffers are refused; the empty-plaintext (minimum-length) value still round-trips in both envelopes;
+  a wrong full-length tag is still refused by GCM; the existing legacy and keyring fixtures still decrypt.
