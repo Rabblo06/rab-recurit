@@ -1,0 +1,273 @@
+name: perf-load-900
+
+# H241 (owner 1 Jan 2027, items 5 of the 22:00 list): a NON-GATING, manual-only job that runs the owner's own k6 kit
+# (crewflow-loadtest, 17 Dec copy, vendored unchanged in packages/rab-e2e-testing/system/load-900/kit/: 80 % staff phone /
+# 20 % web console, hold.js = 60 s ramp, 5 min hold, 30 s ramp-down) at 900 users against the built API on a disposable
+# PostgreSQL with pg_stat_statements on, and compares database time per request and p95 with the owner's 26 Dec runs
+# (caches off 15.0 ms / 339 ms, all six on 9.2 ms / 91 ms). Method and limits: packages/rab-e2e-testing/system/load-900/README.md.
+#
+# Not a gate: no other workflow needs it, branch protection never lists it, it has no pull_request or push trigger, and it
+# changes no production setting. A shared runner is not the owner's 2-core box, so the summary says so next to every number.
+
+on:
+  workflow_dispatch:
+    inputs:
+      vus:
+        description: 'Virtual users (people with the app open) to hold'
+        default: '900'
+      caches:
+        description: 'on = all six cache flags true (26 Dec "on"); off = all six false (26 Dec "off"); defaults = main as configured'
+        type: choice
+        options: ['on', 'off', 'defaults']
+        default: 'on'
+      postgres:
+        description: 'PostgreSQL major of the disposable cluster (26 Dec ran 16)'
+        type: choice
+        options: ['16', '17', '18']
+        default: '16'
+      rate_limits:
+        description: 'off = RAB_DISABLE_RATE_LIMIT=true, as the kit ran; on = the limits as configured'
+        type: choice
+        options: ['off', 'on']
+        default: 'off'
+      staff_accounts:
+        description: 'per-user = one seeded staff account per virtual user; kit = the kit''s 3 shared staff accounts'
+        type: choice
+        options: ['per-user', 'kit']
+        default: 'per-user'
+      cpus:
+        description: '2 = PostgreSQL, Redis and the API pinned to two cores (k6 on the rest), like the 26 Dec box; all = no pinning'
+        type: choice
+        options: ['2', 'all']
+        default: '2'
+      script:
+        description: 'Kit script to run (a file in packages/rab-e2e-testing/system/load-900/kit/)'
+        default: 'packages/rab-e2e-testing/system/load-900/kit/hold.js'
+
+# One run per ref at a time; a second dispatch waits instead of cancelling a measurement in progress.
+concurrency:
+  group: perf-load-900-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  load-900:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    services:
+      redis:
+        # redis:7-alpine index digest, equal to .github/ci-images/redis and ci-perf-smoke.yaml (Dependabot renews them)
+        image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+        ports: ['127.0.0.1:6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DB_TARGET: local
+      REDIS_URL: redis://127.0.0.1:6379
+      # Inputs reach the shell only through the environment, and are validated there.
+      IN_VUS: ${{ inputs.vus || '900' }}
+      IN_CACHES: ${{ inputs.caches || 'on' }}
+      IN_RATE_LIMITS: ${{ inputs.rate_limits || 'off' }}
+      IN_STAFF: ${{ inputs.staff_accounts || 'per-user' }}
+      IN_CPUS: ${{ inputs.cpus || '2' }}
+      IN_SCRIPT: ${{ inputs.script || 'packages/rab-e2e-testing/system/load-900/kit/hold.js' }}
+      IN_POSTGRES: ${{ inputs.postgres || '16' }}
+      REDIS_CID: ${{ job.services.redis.id }}
+      # k6 v1.4.2, the release the kit ran on 15-26 Dec; sha256 of the linux-amd64 tarball from the release's checksums file.
+      K6_VERSION: v1.4.2
+      K6_SHA256: c827501f510265db9c3313e4164d2585a97c7a3485ed440b93f7b1cfe6facd28
+      K6_NO_USAGE_REPORT: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate the inputs
+        run: |
+          set -euo pipefail
+          [[ "$IN_VUS" =~ ^[0-9]{1,4}$ ]] && (( 10#$IN_VUS >= 1 && 10#$IN_VUS <= 2000 )) || { echo "::error::vus: a whole number from 1 to 2000"; exit 1; }
+          [[ "$IN_CACHES" =~ ^(on|off|defaults)$ ]] || { echo "::error::caches: on, off or defaults"; exit 1; }
+          [[ "$IN_RATE_LIMITS" =~ ^(on|off)$ ]] || { echo "::error::rate_limits: on or off"; exit 1; }
+          [[ "$IN_STAFF" =~ ^(per-user|kit)$ ]] || { echo "::error::staff_accounts: per-user or kit"; exit 1; }
+          [[ "$IN_CPUS" =~ ^(2|all)$ ]] || { echo "::error::cpus: 2 or all"; exit 1; }
+          [[ "$IN_POSTGRES" =~ ^(16|17|18)$ ]] || { echo "::error::postgres: 16, 17 or 18"; exit 1; }
+          [[ "$IN_SCRIPT" =~ ^packages/rab-e2e-testing/system/load-900/kit/[a-z0-9-]+\.js$ ]] && [ -f "$IN_SCRIPT" ] \
+            || { echo "::error::script: an existing file in packages/rab-e2e-testing/system/load-900/kit/"; exit 1; }
+      - name: Install k6 (pinned release, checksum verified)
+        run: |
+          set -euo pipefail
+          dir="${RUNNER_TEMP}/k6"
+          mkdir -p "$dir"
+          tarball="k6-${K6_VERSION}-linux-amd64.tar.gz"
+          curl -fsSL --retry 3 -o "$dir/$tarball" "https://github.com/grafana/k6/releases/download/${K6_VERSION}/${tarball}"
+          echo "${K6_SHA256}  $dir/$tarball" | sha256sum -c -
+          tar -xzf "$dir/$tarball" -C "$dir" --strip-components=1 "k6-${K6_VERSION}-linux-amd64/k6"
+          "$dir/k6" version
+          echo "$dir" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/yarn-install
+      - uses: ./.github/actions/restore-cache
+      - name: Build the workspace libraries and the API (the run uses dist/main.js, as deployed)
+        run: |
+          npx nx run-many -t build -p rab-shared,rab-emails,rab-ui
+          npx nx build rab-server
+      - uses: ./.github/actions/disposable-postgres
+        with:
+          postgres-major: ${{ inputs.postgres || '16' }}
+      - name: Build the database the owner-login way (provider SQL, migrate child, head-state checks)
+        run: |
+          npx ts-node --transpile-only -P packages/rab-server/tsconfig.app.json packages/rab-server/src/database/typeorm/scripts/twenty-mode-check.ts ci-db
+        env:
+          NODE_ENV: test
+          TWENTY_PG_CONTAINER: disposable-postgres
+          TWENTY_CI_DB_FILE: ${{ runner.temp }}/load-900-database.env
+      # Test-only SQL on the disposable cluster (recorded in SQL-REVIEW, H241): load pg_stat_statements, restart, create the
+      # extension in the maintenance database `postgres` (never the app's). After the database build, so none of its checks
+      # run against a changed cluster. Superuser over the container's local socket, as the disposable action itself does.
+      - name: Turn on pg_stat_statements (disposable cluster only)
+        run: |
+          set -euo pipefail
+          docker exec disposable-postgres psql -X -q -v ON_ERROR_STOP=1 -U ci_bootstrap -d postgres \
+            -c "ALTER SYSTEM SET shared_preload_libraries = 'pg_stat_statements';"
+          docker restart disposable-postgres > /dev/null
+          for _ in $(seq 1 90); do
+            docker exec disposable-postgres pg_isready -h 127.0.0.1 -U ci_bootstrap -d postgres > /dev/null 2>&1 && break
+            sleep 1
+          done
+          docker exec disposable-postgres psql -X -q -v ON_ERROR_STOP=1 -U ci_bootstrap -d postgres \
+            -c "CREATE EXTENSION IF NOT EXISTS pg_stat_statements;"
+          docker exec disposable-postgres psql -X -At -v ON_ERROR_STOP=1 -U ci_bootstrap -d postgres -c "SHOW shared_preload_libraries;"
+      - name: Seed, sign the accounts in, start the API under test, run the kit
+        env:
+          WORK: ${{ runner.temp }}/load-900
+        run: |
+          set -euo pipefail
+          set -a; source "${RUNNER_TEMP}/load-900-database.env"; set +a
+          eval "$(node packages/rab-server/src/database/typeorm/scripts/twenty-test-env.cjs "$OWNER_DB" --source bootstrap)"
+          unset TWENTY_MODE_TESTS CREWFLOW_OWNER_BOOTSTRAP_PASSWORD CREWFLOW_WORKER_BOOTSTRAP_PASSWORD CREWFLOW_APP_BOOTSTRAP_PASSWORD CREWFLOW_BOOTSTRAP_PASSWORD
+          OUT="$WORK/out"
+          mkdir -p "$WORK/storage" "$OUT/results"
+          # The bearer tokens never outlive this step.
+          trap 'rm -f "$WORK/tokens.json"' EXIT
+          quiet_log() { grep -i -E -A8 'error|fatal|refus|exception|invalid environment' "$1" 2> /dev/null | grep -v -i -E 'password|secret|token|cookie|https?://' | tail -40 || true; }
+
+          # 1. Data: the live E2E fixture (the kit's own accounts) and, for per-user, one staff account per virtual user.
+          NODE_ENV=test REDIS_URL=redis://127.0.0.1:6379/3 E2E_LIVE_OUT="$WORK" PG_DATABASE_URL='' DATABASE_URL='' DATABASE_URL_UNPOOLED='' \
+            node node_modules/ts-node/dist/bin.js --transpile-only -P packages/rab-server/tsconfig.spec.json packages/rab-e2e-testing/live/seed-live-e2e.ts > "$WORK/seed-live.log" 2>&1 \
+            || { quiet_log "$WORK/seed-live.log"; exit 1; }
+          # shellcheck disable=SC1091
+          source "$WORK/live.env"
+          echo "::add-mask::${E2E_SEED_PASSWORD}"
+          # Managers: the kit's four (run-env.sh): the console admin, managers A and C, and the QA-UI owner.
+          node -e 'const q = require(process.argv[1]); console.log(JSON.stringify([process.env.E2E_SEED_EMAIL, process.env.E2E_MANAGER_A_EMAIL, process.env.E2E_MANAGER_C_EMAIL, q.manager.email]))' \
+            "$WORK/qa-ui.json" > "$WORK/managers.json"
+          if [ "$IN_STAFF" = kit ]; then
+            node -e 'console.log(JSON.stringify(require(process.argv[1]).staff))' "$WORK/qa-ui.json" > "$WORK/staff.json"
+          else
+            PERF_ADMIN_URL="$TEST_DATABASE_ADMIN_URL" node packages/rab-e2e-testing/system/perf/seed-volume.mjs --staff "$IN_VUS" --shifts 1000 \
+              --live-bookings 0 --pending-offers 0 --out "$WORK/volume.json"
+            node -e 'console.log(JSON.stringify(Array.from({ length: Number(process.argv[1]) }, (_, i) => `perf${i + 1}@perf-lanef.test`)))' "$IN_VUS" > "$WORK/staff.json"
+          fi
+
+          # 2. Where things run: with cpus=2, PostgreSQL, Redis and the API share cores 0-1 (the 26 Dec box had two cores for
+          #    all three) and k6 gets the rest, so the load generator does not take the server's CPU.
+          pin=()
+          k6pin=()
+          cores=$(nproc)
+          if [ "$IN_CPUS" = 2 ] && (( cores >= 4 )); then
+            docker update --cpuset-cpus 0,1 disposable-postgres "$REDIS_CID" > /dev/null
+            pin=(taskset -c 0,1)
+            k6pin=(taskset -c "2-$(( cores - 1 ))")
+            server_cpus=2
+          else
+            [ "$IN_CPUS" = 2 ] && echo "::warning::runner has ${cores} cores; not pinning (needs 4)"
+            server_cpus="all ${cores}"
+          fi
+
+          # 3. The API, started twice: once only to sign the accounts in (rate limits off, all caches off, so it leaves
+          #    nothing in Redis the measured run could reuse), then with the settings under test. Sessions live in
+          #    PostgreSQL, so the tokens stay valid across the restart.
+          api_env=(NODE_ENV=development RAB_RUNTIME_ENV=development PG_DATABASE_URL="$TEST_DATABASE_URL" REDIS_URL=redis://127.0.0.1:6379/1
+            APP_SECRET="$APP_SECRET" APP_URL=http://127.0.0.1:5173 ACCOUNTS_URL=http://127.0.0.1:5173 CORS_ORIGINS=http://127.0.0.1:5173
+            TRUSTED_PROXY_CIDRS=127.0.0.1/32 EMAIL_DRIVER=LOGGER STORAGE_DRIVER=LOCAL STORAGE_LOCAL_ROOT="$WORK/storage" SENTRY_DSN=)
+          api_unset=(-u DATABASE_URL -u DATABASE_DIRECT_URL -u DATABASE_URL_UNPOOLED -u TEST_DATABASE_ADMIN_URL -u TEST_DATABASE_URL_UNPOOLED
+            -u TEST_DATABASE_URL -u MIGRATION_SECURITY_ADMIN_URL -u DB_TARGET)
+          caches_off=(USER_SESSION_CACHE_ENABLED=false USER_SESSION_SNAPSHOT_CACHE_ENABLED=false AUTH_CONTEXT_CACHE_ENABLED=false
+            CORE_ENTITY_CACHE_ENABLED=false WORKSPACE_METADATA_CACHE_ENABLED=false NOTIFICATION_UNREAD_CACHE_ENABLED=false)
+          caches_on=(USER_SESSION_CACHE_ENABLED=true USER_SESSION_SNAPSHOT_CACHE_ENABLED=true AUTH_CONTEXT_CACHE_ENABLED=true
+            CORE_ENTITY_CACHE_ENABLED=true WORKSPACE_METADATA_CACHE_ENABLED=true NOTIFICATION_UNREAD_CACHE_ENABLED=true)
+          start_api() { # <port> <log> [VAR=value ...]
+            local port=$1 log=$2
+            shift 2
+            (cd "$WORK" && exec env "${api_unset[@]}" "${api_env[@]}" PORT="$port" "$@" "${pin[@]}" node "$GITHUB_WORKSPACE/packages/rab-server/dist/main.js") > "$log" 2>&1 &
+            API_PID=$!
+            for _ in $(seq 1 180); do curl -s -o /dev/null --max-time 2 "http://127.0.0.1:${port}/healthz" && break; sleep 1; done
+            curl -sf --max-time 5 "http://127.0.0.1:${port}/healthz" > /dev/null || { quiet_log "$log"; exit 1; }
+          }
+
+          start_api 3491 "$WORK/api-mint.log" RAB_DISABLE_RATE_LIMIT=true "${caches_off[@]}"
+          LOAD_API=http://127.0.0.1:3491/rest/v1 LOAD_PASSWORD="$E2E_SEED_PASSWORD" \
+            node packages/rab-e2e-testing/system/load-900/mint-tokens.mjs --staff-file "$WORK/staff.json" --managers-file "$WORK/managers.json" \
+            --out "$WORK/tokens.json" --concurrency 8 || { quiet_log "$WORK/api-mint.log"; exit 1; }
+          minted_at=$(date +%s)
+          kill "$API_PID"; wait "$API_PID" 2> /dev/null || true
+
+          case "$IN_CACHES" in on) cache_env=("${caches_on[@]}") ;; off) cache_env=("${caches_off[@]}") ;; *) cache_env=() ;; esac
+          [ "$IN_RATE_LIMITS" = off ] && rl_env=(RAB_DISABLE_RATE_LIMIT=true) || rl_env=(RAB_DISABLE_RATE_LIMIT=false)
+          start_api 3490 "$WORK/api.log" "${rl_env[@]}" "${cache_env[@]}"
+
+          # Access tokens live 30 minutes (session-policy.ts); the hold takes about 7. Refuse a start that could outlive them.
+          (( $(date +%s) - minted_at < 600 )) || { echo "::error::more than 10 minutes between signing in and the start of the run"; exit 1; }
+
+          # 4. Measure: reset the statement counters, run the kit, read them (test-only SQL, disposable cluster).
+          docker exec disposable-postgres psql -X -q -At -v ON_ERROR_STOP=1 -U ci_bootstrap -d postgres -c "SELECT pg_stat_statements_reset();" > /dev/null
+          set +e
+          (cd "$GITHUB_WORKSPACE" && "${k6pin[@]}" k6 run -q --out "csv=$OUT/k6.csv.gz" \
+            -e BASE_URL=http://127.0.0.1:3490/rest/v1 -e VUS="$IN_VUS" -e RAMP_UP=60s -e DURATION=5m -e RAMP_DOWN=30s \
+            -e LABEL=load900 -e RESULTS_DIR="$OUT/results" -e TOKENS_FILE="$WORK/tokens.json" "$IN_SCRIPT") > "$OUT/k6.txt" 2>&1
+          k6_exit=$?
+          set -e
+          rm -f "$WORK/tokens.json"
+          docker exec -i disposable-postgres psql -X -q -At -v ON_ERROR_STOP=1 -v db="$OWNER_DB" -U ci_bootstrap -d postgres -f - > "$OUT/db.json" <<'SQL'
+          WITH s AS (SELECT * FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = :'db'))
+          SELECT json_build_object(
+            'calls', (SELECT coalesce(sum(calls), 0) FROM s),
+            'total_exec_ms', (SELECT coalesce(sum(total_exec_time), 0) FROM s),
+            'top', (SELECT coalesce(json_agg(t ORDER BY t.total_ms DESC), '[]'::json) FROM (
+              SELECT round(total_exec_time::numeric, 1) AS total_ms, calls, round(mean_exec_time::numeric, 3) AS mean_ms,
+                     left(regexp_replace(query, '\s+', ' ', 'g'), 160) AS query
+              FROM s ORDER BY total_exec_time DESC LIMIT 15) t));
+          SQL
+          kill "$API_PID"; wait "$API_PID" 2> /dev/null || true
+          tail -n 40 "$OUT/k6.txt"
+
+          # 5. Report. k6 exits 99 when only the kit's thresholds missed: that is a result, not a broken job.
+          jq -n --arg sha "$GITHUB_SHA" --arg vus "$IN_VUS" --arg caches "$IN_CACHES" --arg postgres "$IN_POSTGRES" --arg cpus "$server_cpus" \
+            --arg staff "$IN_STAFF" --arg rl "$IN_RATE_LIMITS" --arg k6 "$K6_VERSION" --arg script "$IN_SCRIPT" --argjson k6_exit "$k6_exit" \
+            '{sha: $sha, vus: $vus, caches: $caches, postgres: $postgres, cpus: $cpus, staff_accounts: $staff, rate_limits: $rl, k6: $k6, script: $script, k6_exit: $k6_exit}' > "$OUT/meta.json"
+          if [ "$k6_exit" -ne 0 ] && [ "$k6_exit" -ne 99 ]; then echo "::error::k6 exited ${k6_exit}"; quiet_log "$WORK/api.log"; exit 1; fi
+          node packages/rab-e2e-testing/system/load-900/report.mjs --results "$OUT/results" --csv "$OUT/k6.csv.gz" --db "$OUT/db.json" \
+            --meta "$OUT/meta.json" --out-md "$OUT/report.md" --out-json "$OUT/report.json" > /dev/null
+          cat "$OUT/report.md" >> "$GITHUB_STEP_SUMMARY"
+          [ "$k6_exit" -eq 99 ] && echo "::notice::the kit's thresholds missed (k6 exit 99); see the job summary" || true
+      # The k6 results, the report and the top statements only. Never the API or seed logs (EMAIL_DRIVER=LOGGER writes whole
+      # e-mail bodies with their links), the account lists, the seed output or the tokens (deleted in the step above).
+      - name: Collect the results
+        if: always()
+        run: |
+          mkdir -p test-results/load-900
+          src="${RUNNER_TEMP}/load-900/out"
+          for f in report.md report.json meta.json db.json k6.txt k6.csv.gz; do cp "$src/$f" test-results/load-900/ 2> /dev/null || true; done
+          cp -r "$src/results" test-results/load-900/ 2> /dev/null || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: perf-load-900
+          path: test-results/load-900/
+          retention-days: 30
+          if-no-files-found: ignore
+      - uses: ./.github/actions/save-cache
+        if: always()
+      - name: Stop PostgreSQL
+        if: always()
+        run: docker rm -f disposable-postgres > /dev/null 2>&1 || true
