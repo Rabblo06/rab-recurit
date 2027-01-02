@@ -3,7 +3,14 @@ import { Job, Queue, Worker } from 'bullmq';
 import Redis from 'ioredis';
 import { randomBytes, randomUUID } from 'node:crypto';
 
-import { createFairDispatchRecorder, FairPriorityAllocator, fairQueueKeys, RedisFairPriorityAllocator, URGENT_PRIORITY } from '@rab/server/engine/worker-shared/fair-queue';
+import {
+  createFairDispatchRecorder,
+  FairPriorityAllocator,
+  fairQueueKeys,
+  RedisFairPriorityAllocator,
+  URGENT_BUCKET_CAPACITY,
+  URGENT_PRIORITY,
+} from '@rab/server/engine/worker-shared/fair-queue';
 import { oldestWaitingAgeSeconds } from '@rab/server/engine/core-modules/platform-admin/indicators/worker.indicator';
 import { enqueueRegisteredJob, registeredJob } from '@rab/server/engine/worker-shared/queue-enqueue';
 import { EMAIL_QUEUE_JOB_NAME, EMAIL_QUEUE_NAME } from '@rab/server/engine/core-modules/email/email-queue.constants';
@@ -271,6 +278,29 @@ describeIf('fair job queue per organisation (integration, real Redis + BullMQ)',
     expect(await redis.zcard(fairQueueKeys(EMAIL_QUEUE_NAME, prefix).enqueued)).toBe(0);
     await queue.close();
     await connection.quit();
+  });
+
+  it('review L1 (re-review): 100 urgent emails of ONE organisation: at most 30 at priority 1, the rest fair tickets, none dropped; another organisation still urgent', async () => {
+    const prefix = newPrefix();
+    const fairness = new RedisFairPriorityAllocator(redis, undefined, undefined, prefix);
+    const queue = new Queue(EMAIL_QUEUE_NAME, { connection: redis, prefix });
+    const jobs = Array.from({ length: 100 }, () => emailJob(ORG_A, randomUUID()));
+    const startedAt = Date.now();
+    await Promise.all(jobs.map((job) => enqueueRegisteredJob(queue, job, fairness, 'urgent')));
+    // Continuous refill: 30 per minute, so a slow runner may earn a token or two while adding.
+    const refill = Math.floor(((Date.now() - startedAt) * URGENT_BUCKET_CAPACITY) / 60_000);
+    const priorities = await Promise.all(jobs.map(async (job) => (await queue.getJob(job.opts.jobId))!.priority));
+    expect(priorities).toHaveLength(100); // every job added
+    const urgent = priorities.filter((p) => p === URGENT_PRIORITY).length;
+    expect(urgent).toBeGreaterThanOrEqual(URGENT_BUCKET_CAPACITY);
+    expect(urgent).toBeLessThanOrEqual(URGENT_BUCKET_CAPACITY + refill);
+    expect(priorities.filter((p) => p !== URGENT_PRIORITY).every((p) => p >= 2)).toBe(true); // fair tickets
+    expect(await queue.getJobCountByTypes('prioritized')).toBe(100);
+    // The bucket is per organisation: B's urgent email is still urgent.
+    const b = emailJob(ORG_B, randomUUID());
+    await enqueueRegisteredJob(queue, b, fairness, 'urgent');
+    expect((await queue.getJob(b.opts.jobId))!.priority).toBe(URGENT_PRIORITY);
+    await queue.close();
   });
 
   it('review L4: the Health "oldest waiting" age is the job that REALLY waited longest, not the next one to run', async () => {

@@ -17,12 +17,16 @@ import {
   FAIR_TICKET_CAP,
   FAIR_TICKET_OFFSET,
   FAIR_TICKET_SCRIPT,
+  FAIR_URGENT_SCRIPT,
   FairPriorityAllocator,
   fairPriorityOf,
   fairQueueKeys,
   isFairQueue,
   RedisFairPriorityAllocator,
+  URGENT_BUCKET_CAPACITY,
+  URGENT_BUCKET_WINDOW_MS,
   URGENT_PRIORITY,
+  urgentBucketKey,
 } from './fair-queue';
 import { enqueueRegisteredJob, QueueEnqueueRefusedError, registeredJob } from './queue-enqueue';
 import { QUEUE_SETTINGS } from './queue-registry';
@@ -40,9 +44,19 @@ function fakeQueue(name: string) {
   return { name, added, add: jest.fn(async (...args: unknown[]) => void added.push(args)) };
 }
 
-function fixedAllocator(priority: number | undefined): FairPriorityAllocator & { calls: string[][] } {
+function fixedAllocator(priority: number | undefined, admit: boolean | 'reject' = true): FairPriorityAllocator & { calls: string[][]; urgentCalls: string[][] } {
   const calls: string[][] = [];
-  return { calls, priorityFor: jest.fn(async (queue: string, org: string, jobId?: string) => (calls.push(jobId === undefined ? [queue, org] : [queue, org, jobId]), priority)) };
+  const urgentCalls: string[][] = [];
+  return {
+    calls,
+    urgentCalls,
+    admitUrgent: jest.fn(async (queue: string, org: string) => {
+      urgentCalls.push([queue, org]);
+      if (admit === 'reject') throw new Error('bucket down');
+      return admit;
+    }),
+    priorityFor: jest.fn(async (queue: string, org: string, jobId?: string) => (calls.push(jobId === undefined ? [queue, org] : [queue, org, jobId]), priority)),
+  };
 }
 
 describe('fair-queue: constants and mapping', () => {
@@ -138,6 +152,25 @@ describe('RedisFairPriorityAllocator', () => {
     evalFn.mockImplementationOnce(() => Promise.reject(new Error('again')));
     await allocator.priorityFor('rab-push', ORG_A);
     expect(onFallback).toHaveBeenCalledTimes(2);
+  });
+
+  it('review L1: admitUrgent runs the atomic bucket script on the organisation’s key; 0, an error or a bad org is not urgent', async () => {
+    const evalFn = jest.fn(async () => 1);
+    const allocator = new RedisFairPriorityAllocator({ eval: evalFn } as unknown as Redis);
+    expect(await allocator.admitUrgent('rab-email', ORG_A)).toBe(true);
+    expect(evalFn).toHaveBeenCalledWith(FAIR_URGENT_SCRIPT, 1, urgentBucketKey('rab-email', ORG_A), URGENT_BUCKET_CAPACITY, URGENT_BUCKET_WINDOW_MS);
+    expect(urgentBucketKey('rab-email', ORG_A)).toBe(`bull:rab-email:fair:urgent:${ORG_A}`);
+    evalFn.mockResolvedValueOnce(0);
+    expect(await allocator.admitUrgent('rab-email', ORG_A)).toBe(false);
+    evalFn.mockRejectedValueOnce(new Error('down'));
+    expect(await allocator.admitUrgent('rab-email', ORG_A)).toBe(false);
+    const calls = evalFn.mock.calls.length;
+    expect(await allocator.admitUrgent('rab-email', 'not-a-uuid')).toBe(false);
+    expect(await allocator.admitUrgent('rab-ai', ORG_A)).toBe(false);
+    expect(evalFn.mock.calls.length).toBe(calls);
+    expect(URGENT_BUCKET_CAPACITY).toBe(30);
+    expect(URGENT_BUCKET_WINDOW_MS).toBe(60_000);
+    expect(FAIR_URGENT_SCRIPT).toContain("redis.call('TIME')");
   });
 
   it('a synchronous throw from the client is the same fallback, never a rejection', async () => {
@@ -250,6 +283,22 @@ describe('enqueueRegisteredJob with fairness', () => {
     const aiQueue = fakeQueue('rab-ai');
     await enqueueRegisteredJob(aiQueue, ai, allocator, 'urgent');
     expect(aiQueue.added[0]![2]).toEqual(ai.opts);
+    expect(allocator.urgentCalls).toEqual([['rab-email', ORG_A]]);
+  });
+
+  it('review L1: over the organisation’s urgent cap, on a bucket error, or without a bucket, an urgent job takes the FAIR lane (never dropped)', async () => {
+    for (const admit of [false, 'reject'] as const) {
+      const allocator = fixedAllocator(9, admit);
+      const queue = fakeQueue('rab-email');
+      const job = emailJob();
+      await enqueueRegisteredJob(queue, job, allocator, 'urgent');
+      expect(queue.added).toEqual([['send-email', job.data, { ...job.opts, priority: 9 }]]);
+      expect(allocator.calls).toEqual([['rab-email', ORG_A, `email-outbox.${ID}.attempt.0`]]);
+    }
+    const noBucket = { priorityFor: jest.fn(async () => 11) };
+    const queue = fakeQueue('rab-email');
+    await enqueueRegisteredJob(queue, emailJob(), noBucket, 'urgent');
+    expect((queue.added[0]![2] as { priority: number }).priority).toBe(11);
   });
 
   it('pinned fallback: with no ticket the job is added with NO priority (BullMQ `wait`, served ahead of the prioritized backlog)', async () => {

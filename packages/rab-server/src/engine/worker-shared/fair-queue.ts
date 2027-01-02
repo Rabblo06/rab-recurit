@@ -26,7 +26,9 @@ import { SHIFT_STATEMENT_QUEUE_NAME } from './shift-statement-queue.constants';
  *     limit clamps: the clamped jobs run FIFO among themselves, nothing is lost; `fair:top` (the highest ticket handed out)
  *     lets the Admin Health card show it. Every fairness key expires after FAIR_KEY_TTL_MS without an enqueue.
  *   - Urgent lane (security emails, email-queue.service.ts URGENT_EMAIL_KINDS): priority URGENT_PRIORITY (1), strictly
- *     ahead of every fair ticket, no ticket allocated. Only jobs added with no priority at all (BullMQ's `wait` list: the
+ *     ahead of every fair ticket, no ticket allocated — within a per-organisation token bucket (URGENT_BUCKET_*, atomic
+ *     FAIR_URGENT_SCRIPT). Over the bucket, or when the bucket cannot answer, the job takes the FAIR lane (a normal
+ *     ticket), never urgent and never dropped: an admin looping password resets cannot jump every other tenant. Only jobs added with no priority at all (BullMQ's `wait` list: the
  *     fallback below, an old-version producer) are served before it.
  *   - `fair:enq` indexes each ticketed job id by its enqueue time, so the Health card can show the job that has REALLY
  *     waited longest (the `prioritized` head is the next job to run, not the oldest). Removed when the job starts; pruned.
@@ -59,6 +61,10 @@ export const FAIR_TICKET_OFFSET = 2;
 /** The urgent lane's priority: strictly ahead of every fair ticket (>= FAIR_TICKET_OFFSET), FIFO among urgent jobs. */
 export const URGENT_PRIORITY = 1;
 
+/** Per organisation and fair queue, at most this many urgent jobs per URGENT_BUCKET_WINDOW_MS (token bucket, smooth refill). */
+export const URGENT_BUCKET_CAPACITY = 30;
+export const URGENT_BUCKET_WINDOW_MS = 60_000;
+
 /** The highest fair ticket before the clamp (priority = offset + ticket <= BULLMQ_MAX_PRIORITY). */
 export const FAIR_TICKET_CAP = BULLMQ_MAX_PRIORITY - FAIR_TICKET_OFFSET;
 
@@ -90,6 +96,36 @@ export function fairQueueKeys(queue: string, prefix: string = LEGACY_BULL_PREFIX
     enqueued: key('fair:enq'),
   };
 }
+
+/** The urgent token bucket of one organisation on one fair queue (a hash: tokens, ts; expires after two idle windows). */
+export const urgentBucketKey = (queue: string, organisationId: string, prefix: string = LEGACY_BULL_PREFIX): string =>
+  `${prefix}:${queue}:fair:urgent:${organisationId}`;
+
+/**
+ * KEYS: the organisation's bucket. ARGV: capacity, windowMs. Returns 1 (urgent admitted, one token taken) or 0 (over the
+ * cap). Refill is continuous (capacity per window) on the Redis server's clock (TIME); a clock going back never refills.
+ */
+export const FAIR_URGENT_SCRIPT = `
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+local cap = tonumber(ARGV[1])
+local window = tonumber(ARGV[2])
+local v = redis.call('HMGET', KEYS[1], 'tokens', 'ts')
+local tokens = tonumber(v[1]) or cap
+local ts = tonumber(v[2]) or now
+if now > ts then
+  tokens = math.min(cap, tokens + (now - ts) * cap / window)
+  ts = now
+end
+local ok = 0
+if tokens >= 1 then
+  tokens = tokens - 1
+  ok = 1
+end
+redis.call('HSET', KEYS[1], 'tokens', string.format('%.6f', tokens), 'ts', string.format('%.0f', ts))
+redis.call('PEXPIRE', KEYS[1], window * 2)
+return ok
+`;
 
 /**
  * An idle reset also needs this long without any ticket on the queue: tickets handed out moments ago may still be on their
@@ -167,6 +203,11 @@ export interface FairPriorityAllocator {
    * card's oldest-waiting age); `undefined` = add it without a priority. Never rejects.
    */
   priorityFor(queue: string, organisationId: string, jobId?: string): Promise<number | undefined>;
+  /**
+   * Whether an URGENT job of `organisationId` may take the urgent lane now (takes one token of its bucket). `false` when over
+   * the cap or when the bucket cannot answer (fail to fairness, never to urgent). Never rejects. Absent = never urgent.
+   */
+  admitUrgent?(queue: string, organisationId: string): Promise<boolean>;
 }
 
 /** Allocates fair tickets on the producer's own connection (the Redis that holds the queue). */
@@ -211,6 +252,17 @@ export class RedisFairPriorityAllocator implements FairPriorityAllocator {
     } catch (error) {
       this.report(queue, (error as Error)?.message ?? String(error));
       return undefined;
+    }
+  }
+
+  async admitUrgent(queue: string, organisationId: string): Promise<boolean> {
+    if (!isFairQueue(queue) || !UUID.test(organisationId)) return false;
+    try {
+      const raw = await this.client.eval(FAIR_URGENT_SCRIPT, 1, urgentBucketKey(queue, organisationId, this.prefix), URGENT_BUCKET_CAPACITY, URGENT_BUCKET_WINDOW_MS);
+      return Number(raw) === 1;
+    } catch (error) {
+      this.report(queue, (error as Error)?.message ?? String(error));
+      return false;
     }
   }
 

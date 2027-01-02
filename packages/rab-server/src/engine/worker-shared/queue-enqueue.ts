@@ -150,7 +150,8 @@ export interface QueueProducerLike<D> {
  * organisation-scoped job — delayed or not — gets its organisation's fair ticket as its BullMQ `priority` (a delayed job
  * keeps it when BullMQ promotes it); everything else about the job (name, payload, jobId, attempts, backoff, retention) is
  * unchanged. `lane: 'urgent'` (only ever set by server code from a fixed allow-list, e.g. email-queue.service.ts
- * URGENT_EMAIL_KINDS) gives URGENT_PRIORITY instead, no ticket. An allocator that cannot answer returns `undefined` and the
+ * URGENT_EMAIL_KINDS) gives URGENT_PRIORITY instead, no ticket — only while the organisation's urgent bucket admits it
+ * (`fairness.admitUrgent`); over the cap, on a bucket error, or with no allocator, the job takes the fair lane. An allocator that cannot answer returns `undefined` and the
  * job is added with no priority, exactly as before (fail open: never a lost or refused job; such a job lands in BullMQ's
  * `wait` list and is served ahead of the prioritized backlog — THREAT-MODEL, fair job queue, known limits).
  */
@@ -161,12 +162,17 @@ export function enqueueRegisteredJob<N extends QueueName, D extends object>(
   lane: 'fair' | 'urgent' = 'fair',
 ): Promise<unknown> {
   if (queue.name !== job.queue) throw new QueueEnqueueRefusedError(job.queue, `the producer queue is ${JSON.stringify(queue.name).slice(0, 80)}`);
-  if (lane === 'urgent' && isFairQueue(job.queue)) return queue.add(job.name, job.data, { ...job.opts, priority: URGENT_PRIORITY });
   const organisationId = (job.data as { organisationId?: unknown }).organisationId;
   if (!fairness || !isFairQueue(job.queue) || typeof organisationId !== 'string') return queue.add(job.name, job.data, job.opts);
-  return fairness.priorityFor(job.queue, organisationId, job.opts.jobId).then(
-    (priority) => queue.add(job.name, job.data, priority === undefined ? job.opts : { ...job.opts, priority }),
-    // priorityFor never rejects; a broken allocator is still never a lost job.
-    () => queue.add(job.name, job.data, job.opts),
+  const fair = () =>
+    fairness.priorityFor(job.queue, organisationId, job.opts.jobId).then(
+      (priority) => queue.add(job.name, job.data, priority === undefined ? job.opts : { ...job.opts, priority }),
+      // priorityFor never rejects; a broken allocator is still never a lost job.
+      () => queue.add(job.name, job.data, job.opts),
+    );
+  if (lane !== 'urgent' || !fairness.admitUrgent) return fair();
+  return fairness.admitUrgent(job.queue, organisationId).then(
+    (admitted) => (admitted ? queue.add(job.name, job.data, { ...job.opts, priority: URGENT_PRIORITY }) : fair()),
+    () => fair(), // fail to fairness, never to urgent
   );
 }
