@@ -251,7 +251,7 @@ export class RoleService {
       return this.definitionTx(manager, ctx, role.id);
     });
     // L2: a role belongs to one organisation (bumpRole's own target); every holder's AUTH_CONTEXT entry goes after the
-    // commit, awaited; a failed delete raises the ALERT and the write still succeeds (owner Q2; the change is saved and in effect).
+    // commit, awaited; a failed delete answers 503 AUTH_CONTEXT_CACHE_NOT_CLEARED (the change is saved).
     await clearAuthContextCacheAfterWrite([{ kind: 'organisation', organisationId: ctx.organisationId! }], 'role_permission_changed');
     return definition;
   }

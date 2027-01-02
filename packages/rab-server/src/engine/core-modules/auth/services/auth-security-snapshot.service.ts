@@ -10,6 +10,7 @@ import { SecurityVersionService } from './security-version.service';
 import { LAST_SEEN_BUMP_THRESHOLD, SessionLivenessFlags, SessionValidityService } from './session-validity.service';
 import { idleOverrideMsFor } from '../session-policy';
 import { timeStage } from '../../../observability/request-context';
+import { sessionCacheEpoch } from '../../session-snapshot-cache/session-cache-reconnect-clear';
 
 export type { AuthSecuritySnapshot };
 
@@ -199,7 +200,11 @@ export class AuthSecuritySnapshotService {
         // is never called, and the single `loadSecurityAndLivenessRow` below is unchanged.
         let cacheKey: string | null = null;
         let cachedSnapshot: Omit<AuthSecuritySnapshot, 'userId' | 'organisationId' | 'workspaceId'> | null = null;
+        // Review of #643 (Low 3): the H153 reconnect generation, captured BEFORE readVector; it is part of the key, and get /
+        // set refuse once it has moved (a reconnect since), so no pre-outage entry is read and no straddling fill is stored.
+        let reconnectEpoch = 0;
         if (options.useAuthContextCache && this.authContextCache.isEnabled()) {
+          reconnectEpoch = sessionCacheEpoch();
           const versions = await timeStage('security_versions', () =>
             this.securityVersion.readVector(manager, {
               sessionId: params.sid,
@@ -213,8 +218,9 @@ export class AuthSecuritySnapshotService {
             organisationId: resolved.organisationId,
             workspaceId: resolved.workspaceId,
             versions,
+            reconnectEpoch,
           });
-          const cached = await timeStage('security_cache_get', () => this.authContextCache.get(cacheKey!));
+          const cached = await timeStage('security_cache_get', () => this.authContextCache.get(cacheKey!, reconnectEpoch));
           if (cached) {
             cachedSnapshot = {
               accountStatus: cached.accountStatus,
@@ -288,7 +294,7 @@ export class AuthSecuritySnapshotService {
               maintenanceModeEnabled: security.maintenanceModeEnabled,
               organisationSuspended: security.organisationSuspended,
               effectivePermissions: [...security.effectivePermissions],
-            }, { userId: resolved.userId, organisationId: resolved.organisationId, sessionId: params.sid }),
+            }, { userId: resolved.userId, organisationId: resolved.organisationId, sessionId: params.sid }, reconnectEpoch),
           );
         }
 

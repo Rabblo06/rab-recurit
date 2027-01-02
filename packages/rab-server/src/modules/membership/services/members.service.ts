@@ -90,7 +90,7 @@ export class MembersService {
       });
       return true;
     });
-    // L2: after the commit, awaited; a failed delete raises the ALERT and the write still succeeds (owner Q2; the change is saved and in effect).
+    // L2: after the commit, awaited; a failed delete answers 503 AUTH_CONTEXT_CACHE_NOT_CLEARED (the change is saved).
     if (changed) await clearAuthContextCacheAfterWrite([{ kind: 'user', userId }], 'member_role_changed');
   }
 

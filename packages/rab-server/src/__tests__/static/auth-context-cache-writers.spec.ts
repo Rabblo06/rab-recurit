@@ -19,7 +19,7 @@ import * as ts from 'typescript';
  *      (SQL text, seeds, offline scripts). A new writer fails here until it is wired or reviewed.
  *   2. METHOD pins: each known writer method calls `clearAuthContextCacheAfterWrite(` in its OWN body, and OUTSIDE the
  *      transaction callback (`runInTenantContext` / `runInWorkspaceContext`), so the delete runs after the commit and its
- *      failure raises the alert (owner Q2) (the H153 sign-out census pins methods the same way).
+ *      failure reaches the caller (the H153 sign-out census pins methods the same way).
  *   3. The after-commit chain: `UserSessionCacheService.invalidate` (reached by every bumpUser / bumpRole / bumpOrganisation
  *      / bumpPlatformAdmin and every revoke) calls `invalidateAuthContextCache(`.
  *
@@ -33,11 +33,16 @@ const QUALIFIER = String.raw`(?:(?:"?[A-Za-z_]\w*"?|"?\$\{[^}]+\}"?)\.)?`;
 const WRITE_PATTERNS: Readonly<Record<string, RegExp>> = {
   // Only the SET list counts (up to WHERE / FROM / RETURNING): a WHERE on status or deleted_at is not a write.
   user_status_sql: new RegExp(
-    String.raw`UPDATE\s+(?:ONLY\s+)?${QUALIFIER}"user"(?:\s+\w+)?\s+SET\s+(?:(?!\bWHERE\b|\bFROM\b|\bRETURNING\b)[^;\x60])*?\b(?:status|deleted_at|must_reset_password)\s*=`,
+    String.raw`UPDATE\s+(?:ONLY\s+)?${QUALIFIER}"user"(?:\s+(?:AS\s+)?(?!SET\b)\w+)?\s+SET\s+(?:(?!\bWHERE\b|\bFROM\b|\bRETURNING\b)[^;\x60])*?\b(?:status|deleted_at|must_reset_password)\s*=`,
     'i',
   ),
   user_status_orm: /\.update\(\s*User\s*,[^;]*?\{[^}]*\b(?:status|deletedAt|mustResetPassword)\s*:/,
   user_status_builder: /\.set\(\s*\{[^}]*\b(?:status\s*:\s*UserStatus\.|mustResetPassword\s*:)/,
+  // Review of #643 (Low 4): a query-builder UPDATE / DELETE of an identity entity, whatever the SET list holds.
+  user_query_builder: /\.update\(\s*User\s*\)\s*\.set\(|\.delete\(\s*\)\s*\.from\(\s*(?:User|UserRole|WorkspaceMembership|OrganisationMember|RolePermission)\b/,
+  // Review of #643 (Low 4): `getRepository(Entity).update / delete / save ...` (`manager.save(User, ...)` is user_repository).
+  entity_repository:
+    /\bgetRepository\(\s*(?:User|UserRole|WorkspaceMembership|OrganisationMember|RolePermission)\s*\)\s*\.\s*(?:save|update|upsert|insert|delete|remove|softDelete|softRemove|increment|decrement|restore|clear)\s*\(/,
   // Repository / entity-object writes: `userRepository.update(id, { status })`, `repo.save(user)`, `manager.save(User, ...)`.
   user_repository: /\b\w*[uU]ser(?:Repo|Repository)\s*\.\s*(?:save|update|upsert|insert|delete|remove|softDelete|softRemove|increment)\s*\(|\.save\(\s*(?:User\s*,\s*)?\w*[uU]ser\s*[,)]/,
   user_delete: new RegExp(String.raw`\.(?:softDelete|softRemove|delete|remove)\(\s*User\b|DELETE\s+FROM\s+${QUALIFIER}"user"(?!\w)`, 'i'),
@@ -58,6 +63,20 @@ const WRITE_PATTERNS: Readonly<Record<string, RegExp>> = {
     'i',
   ),
 };
+
+/**
+ * Review of #643 (Low 4): in a file that imports the `User` entity, an entity-object save (`manager.save(user)`,
+ * `m.save(target)`) may be a user status write the patterns above cannot see; each one is attributed like any other writer.
+ */
+const USER_TOUCHING_FILE = /\bimport\s+(?:type\s+)?\{[^}]*\bUser\b[^}]*\}\s+from\s+'[^']*(?:identity\/entities|user\.entity)[^']*'/;
+const USER_FILE_WRITE_PATTERNS: Readonly<Record<string, RegExp>> = {
+  user_entity_save: /\.save\(\s*(?!User\b)[a-z]\w*\s*[,)]/,
+};
+
+/** The write patterns that apply to one file's text (the User-file ones only where the file imports User). */
+function patternsFor(text: string): Readonly<Record<string, RegExp>> {
+  return USER_TOUCHING_FILE.test(text) ? { ...WRITE_PATTERNS, ...USER_FILE_WRITE_PATTERNS } : WRITE_PATTERNS;
+}
 
 /** Whole files that are not runtime code (SQL text compared or installed elsewhere, seeds, offline scripts), with why. */
 const REVIEWED_FILES: Readonly<Record<string, string>> = {
@@ -106,6 +125,11 @@ const REVIEWED_METHODS: Readonly<Record<string, string>> = {
   'modules/staff/services/staff.service.ts#ensureStaffRole': 'creates a missing system staff role definition and its grants (nobody holds it yet)',
   'modules/membership/services/member-invitation.service.ts#acceptCore': 'invitation acceptance creates a NEW account, its first role and membership (no session yet)',
   'modules/identity/platform-admin-bootstrap/services/operational-identity.ts#ensureOperationalIdentity': 'bootstrap of a new operational identity and its first role; no session exists for it yet',
+  // Review of #643 (Low 4): entity-object saves in files that import User, none of them a User.
+  'modules/notification/services/notification.service.ts#notify': 'manager.save(entry): a Notification row, not a user',
+  'modules/scheduling/services/scheduling.service.ts#createJobRole': 'manager.save(role): a JobRole (scheduling), not an identity role or a user',
+  'modules/scheduling/services/scheduling.service.ts#insertNewShiftTx': 'manager.save(shift): a Shift row, not a user',
+  'modules/scheduling/services/scheduling.service.ts#submitRequest': 'manager.save(shift): a Shift row, not a user',
   'modules/ai/services/ai-agent-role.service.ts#setFlags': 'agent-only roles (assignableToAgents): no signed-in user holds one; bumpRole still reaches the after-commit delete',
 };
 
@@ -173,7 +197,7 @@ function stripComments(text: string): string {
 }
 
 function writesIn(code: string): string[] {
-  return Object.entries(WRITE_PATTERNS)
+  return Object.entries(patternsFor(code))
     .filter(([, pattern]) => pattern.test(code))
     .map(([name]) => name);
 }
@@ -244,7 +268,7 @@ function writerSites(name: string, text: string): Array<{ site: string; table: s
   const code = stripComments(text);
   const source = parse(code, name);
   const sites: Array<{ site: string; table: string; covered: boolean }> = [];
-  for (const [table, pattern] of Object.entries(WRITE_PATTERNS)) {
+  for (const [table, pattern] of Object.entries(patternsFor(code))) {
     const global = new RegExp(pattern.source, pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`);
     for (const match of code.matchAll(global)) {
       const { name: method, fn } = enclosingFunction(source, match.index ?? 0);
@@ -263,9 +287,98 @@ function uncoveredWriterSites(
 ): string[] {
   const missing = new Map<string, Set<string>>();
   for (const { name, text } of files) {
-    if (reviewedFiles[name] || !Object.values(WRITE_PATTERNS).some((p) => p.test(text))) continue;
+    if (reviewedFiles[name] || !Object.values(patternsFor(text)).some((p) => p.test(text))) continue;
     for (const { site, table, covered } of writerSites(name, text)) {
       if (covered || reviewedMethods[site]) continue;
+      missing.set(site, (missing.get(site) ?? new Set()).add(table));
+    }
+  }
+  return [...missing.entries()].map(([site, tables]) => `${site} (${[...tables].sort().join(', ')})`).sort();
+}
+
+/**
+ * Review of #643 (Low 4): the key terms that no delete covers are version counters, so their writers must bump them. A write
+ * to `core.platform_admin`, to `core.organisation.suspended_at` or to `core.platform_config` must sit in a method that calls
+ * the matching `SecurityVersionService` bump (or be reviewed below with the reason).
+ */
+const BUMP_WRITE_PATTERNS: Readonly<Record<string, { pattern: RegExp; bumps: readonly string[] }>> = {
+  platform_admin: {
+    pattern: new RegExp(
+      String.raw`(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+${QUALIFIER}"?platform_admin"?(?!\w)|\.(?:insert|save|update|delete|remove|upsert)\(\s*PlatformAdmin\b|\bgetRepository\(\s*PlatformAdmin\s*\)\s*\.\s*(?:save|update|upsert|insert|delete|remove)\s*\(`,
+      'i',
+    ),
+    bumps: ['bumpPlatformAdmin'],
+  },
+  organisation_suspended_at: {
+    pattern: new RegExp(
+      String.raw`UPDATE\s+(?:ONLY\s+)?${QUALIFIER}"?organisation"?(?!\w)(?:\s+(?:AS\s+)?(?!SET\b)\w+)?\s+SET\s+(?:(?!\bWHERE\b|\bFROM\b|\bRETURNING\b)[^;\x60])*?\bsuspended_at\s*=|\.update\(\s*Organisation\s*,[^;]*?\{[^}]*\bsuspendedAt\s*:`,
+      'i',
+    ),
+    bumps: ['bumpOrganisation'],
+  },
+  platform_config: {
+    pattern: new RegExp(
+      String.raw`(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+${QUALIFIER}"?platform_config"?(?!\w)|\.(?:insert|save|update|delete|remove|upsert)\(\s*PlatformConfig\b|\bgetRepository\(\s*PlatformConfig\s*\)\s*\.\s*(?:save|update|upsert|insert|delete|remove)\s*\(`,
+      'i',
+    ),
+    bumps: ['bumpOrganisation'],
+  },
+};
+
+/** Bump-census sites (`file#method`) that need no bump of their own, with why. */
+const REVIEWED_BUMP_SITES: Readonly<Record<string, string>> = {
+  'database/typeorm/core/platform-admin-can-impersonate-sql.ts#<module>':
+    'SQL text: the migration backfill and PLATFORM_ADMIN_CAN_IMPERSONATE_WRITE_SQL, executed by PlatformAdminService.setCanImpersonate; can_impersonate is not in the AUTH_CONTEXT snapshot (Admin Inspect re-reads it from PostgreSQL), so no bump is needed',
+  'engine/core-modules/platform-admin/admin-panel.service.ts#updateSmtpConfig':
+    'SMTP settings only: nothing in the AUTH_CONTEXT snapshot reads them (setMaintenanceMode, the auth-relevant platform_config writer, bumps the organisation)',
+};
+
+/** A write statement that bumps the row's own `security_version` inline (`security_version = [table.]security_version + 1`). */
+const INLINE_SECURITY_VERSION_BUMP = /\bsecurity_version\s*=\s*(?:[\w.]+\.)?security_version\s*\+\s*1\b/;
+
+/** True when `fn`'s own body calls one of `names` (as `x.name(...)` or `name(...)`). */
+function callsAnyOf(fn: ts.FunctionLikeDeclaration, source: ts.SourceFile, names: readonly string[]): boolean {
+  let found = false;
+  const visit = (node: ts.Node) => {
+    if (found) return;
+    if (ts.isCallExpression(node)) {
+      const callee = node.expression;
+      const name = ts.isPropertyAccessExpression(callee) ? callee.name.getText(source) : callee.getText(source);
+      if (names.includes(name)) found = true;
+    }
+    node.forEachChild(visit);
+  };
+  if (fn.body) visit(fn.body);
+  return found;
+}
+
+/** The bump-census sites in one file: each write attributed to `file#method`, and whether that method bumps. */
+function bumpSites(name: string, text: string): Array<{ site: string; table: string; covered: boolean }> {
+  const code = stripComments(text);
+  const source = parse(code, name);
+  const sites: Array<{ site: string; table: string; covered: boolean }> = [];
+  for (const [table, { pattern, bumps }] of Object.entries(BUMP_WRITE_PATTERNS)) {
+    const global = new RegExp(pattern.source, pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`);
+    for (const match of code.matchAll(global)) {
+      const { name: method, fn } = enclosingFunction(source, match.index ?? 0);
+      // Covered: the method calls the matching bump, or (platform_admin) its own statement bumps the row inline.
+      const inline = table === 'platform_admin' && fn !== null && INLINE_SECURITY_VERSION_BUMP.test(fn.body!.getText(source));
+      sites.push({ site: `${name}#${method}`, table, covered: fn !== null && (callsAnyOf(fn, source, bumps) || inline) });
+    }
+  }
+  return sites;
+}
+
+function unbumpedSites(
+  files: ReadonlyArray<{ name: string; text: string }>,
+  reviewedFiles: Readonly<Record<string, string>>,
+  reviewedSites: Readonly<Record<string, string>>,
+): string[] {
+  const missing = new Map<string, Set<string>>();
+  for (const { name, text } of files) {
+    if (reviewedFiles[name] || !Object.values(BUMP_WRITE_PATTERNS).some(({ pattern }) => pattern.test(text))) continue;
+    for (const { site, table, covered } of bumpSites(name, text)) {
+      if (covered || reviewedSites[site]) continue;
       missing.set(site, (missing.get(site) ?? new Set()).add(table));
     }
   }
@@ -278,6 +391,17 @@ describe('AUTH_CONTEXT cache writer census (L2, owner 1 Jan 15:50)', () => {
   it('every writer call site sits in a method that awaits the delete after its commit, or is reviewed', () => {
     const all = files.map((file) => ({ name: rel(file), text: fs.readFileSync(file, 'utf8') }));
     expect(uncoveredWriterSites(all, REVIEWED_FILES, REVIEWED_METHODS)).toEqual([]);
+  });
+
+  it('review of #643 (Low 4): every platform_admin / organisation.suspended_at / platform_config writer calls the matching bump, or is reviewed', () => {
+    const all = files.map((file) => ({ name: rel(file), text: fs.readFileSync(file, 'utf8') }));
+    expect(unbumpedSites(all, REVIEWED_FILES, REVIEWED_BUMP_SITES)).toEqual([]);
+    const staleSites = Object.keys(REVIEWED_BUMP_SITES).filter((site) => {
+      const [name] = site.split('#');
+      const file = path.join(SERVER_SRC, name!);
+      return !fs.existsSync(file) || !bumpSites(name!, fs.readFileSync(file, 'utf8')).some((w) => w.site === site);
+    });
+    expect(staleSites).toEqual([]);
   });
 
   it('every reviewed entry still names a real file and a real writer site, so the lists cannot go stale', () => {
@@ -316,6 +440,44 @@ describe('AUTH_CONTEXT cache writer census (L2, owner 1 Jan 15:50)', () => {
       expect(writesIn(`await manager.update(User, id, { status: UserStatus.SUSPENDED });`)).toEqual(['user_status_orm']);
       expect(writesIn(`await m.query('DELETE FROM core.user_role WHERE user_id = $1', [id]);`)).toEqual(['user_role']);
       expect(writesIn(`await m.query('SELECT core.suspend_workspace_membership($1, $2)', [a, b]);`)).toEqual(['workspace_membership']);
+    });
+
+    it('review of #643 (Low 4): the forms the first census missed are each found', () => {
+      expect(writesIn(`await dataSource.getRepository(User).update(id, { status: UserStatus.SUSPENDED });`)).toEqual(['entity_repository']);
+      expect(writesIn(`await m.query(\`UPDATE core."user" AS u SET status = 'suspended' WHERE u.id = $1\`, [id]);`)).toEqual(['user_status_sql']);
+      expect(writesIn(`await m.createQueryBuilder().update(User).set({ lastSeenAt: now }).where('id = :id', { id }).execute();`)).toEqual(['user_query_builder']);
+      expect(writesIn(`await m.getRepository(RolePermission).delete({ roleId });`)).toEqual(['entity_repository']);
+      expect(writesIn(`await m.save(User, { id, status: 'suspended' });`)).toEqual(['user_repository']);
+      // An entity-object save counts only in a file that imports the User entity.
+      const userFile = `import { User } from '../../identity/entities';\nclass E { async e(m) { target.status = 'suspended'; await m.save(target); } }`;
+      expect(writesIn(userFile)).toEqual(['user_entity_save']);
+      expect(writesIn(`class E { async e(m) { await m.save(target); } }`)).toEqual([]);
+      expect(uncoveredWriterSites([{ name: 'modules/x/save.service.ts', text: userFile }], {}, {})).toEqual(['modules/x/save.service.ts#e (user_entity_save)']);
+    });
+
+    it('review of #643 (Low 4): the bump census reports a platform_admin, suspended_at or platform_config write without its bump', () => {
+      const files = [
+        { name: 'modules/x/pa.service.ts', text: `class P { async grant(m, id) { await m.query('INSERT INTO core.platform_admin (user_id) VALUES ($1)', [id]); } }` },
+        { name: 'modules/x/org.service.ts', text: `class O { async suspend(m, id) { await m.query('UPDATE core.organisation SET suspended_at = now() WHERE id = $1', [id]); } }` },
+        { name: 'modules/x/cfg.service.ts', text: `class C { async set(m, v) { await m.update(PlatformConfig, { organisationId: o }, v); } }` },
+        {
+          name: 'modules/x/ok.service.ts',
+          text: `class K { async set(m, v) { await m.update(PlatformConfig, { organisationId: o }, v); await this.securityVersion.bumpOrganisation(m, o); } async g(m, id) { await m.insert(PlatformAdmin, { userId: id }); await this.securityVersion.bumpPlatformAdmin(m, id); } }`,
+        },
+        // A platform_admin statement that bumps its own security_version inline counts as the bump.
+        {
+          name: 'modules/x/inline.service.ts',
+          text: `class I { async r(m, id) { await m.query('UPDATE core.platform_admin SET revoked_at = now(), security_version = security_version + 1 WHERE user_id = $1', [id]); } }`,
+        },
+        // The wrong bump does not count.
+        { name: 'modules/x/wrong.service.ts', text: `class W { async g(m, id) { await m.insert(PlatformAdmin, { userId: id }); await this.securityVersion.bumpUser(m, id); } }` },
+      ];
+      expect(unbumpedSites(files, {}, {})).toEqual([
+        'modules/x/cfg.service.ts#set (platform_config)',
+        'modules/x/org.service.ts#suspend (organisation_suspended_at)',
+        'modules/x/pa.service.ts#grant (platform_admin)',
+        'modules/x/wrong.service.ts#g (platform_admin)',
+      ]);
     });
 
     it('a WHERE clause on status or deleted_at is not a write, and a comment never counts', () => {

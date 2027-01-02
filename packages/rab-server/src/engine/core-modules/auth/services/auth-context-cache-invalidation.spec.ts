@@ -8,17 +8,21 @@ import {
   attachSessionCacheReconnectClear,
   type ReconnectClearClient,
   resetSessionCacheGateForTests,
+  sessionCacheEpoch,
   sessionCacheGateOpen,
 } from '../../session-snapshot-cache/session-cache-reconnect-clear';
 import type { AuthCacheRedisClientProvider } from './auth-cache-redis-client.provider';
 import {
   AUTH_CONTEXT_CACHE_DELETE_FAILED_EVENT_TYPE,
+  AUTH_CONTEXT_CACHE_FAILURE_REPORT_INTERVAL_MS,
+  AUTH_CONTEXT_CACHE_NOT_CLEARED,
+  AuthContextCacheNotClearedException,
   clearAuthContextCacheAfterWrite,
   currentAuthContextCacheInvalidatorForTests,
   describeAuthContextCacheTarget,
   invalidateAuthContextCache,
   registerAuthContextCacheInvalidator,
-  setAuthContextCacheAlertSinkForTests,
+  setAuthContextCacheReportSinkForTests,
   unregisterAuthContextCacheInvalidator,
 } from './auth-context-cache-invalidation';
 import { AUTH_CONTEXT_CACHE_TTL_SECONDS, AuthContextCacheService, type CachedSnapshotData } from './auth-context-cache.service';
@@ -198,7 +202,7 @@ describe('AuthContextCacheService index sets and invalidate (L2)', () => {
   });
 });
 
-/** The external security audit sink, recording what it is given (accepts, like a working stdout shipper). */
+/** The security audit sink, recording what it is given (accepts, like a working stdout sink). */
 function recordingSink(accept: boolean | 'throw' = true): SecurityAuditSink & { events: SecurityAuditEvent[] } {
   const events: SecurityAuditEvent[] = [];
   return {
@@ -212,13 +216,25 @@ function recordingSink(accept: boolean | 'throw' = true): SecurityAuditSink & { 
   };
 }
 
-describe('clearAuthContextCacheAfterWrite (L2; owner Q2: success + a logged warning that raises an alert)', () => {
+const VERSIONS = {
+  sessionVersion: 1,
+  userVersion: 1,
+  rolePermissionVersion: 1,
+  workspaceMembershipVersion: 1,
+  platformAdminVersion: 0,
+  organisationVersion: 1,
+  permissionOverrideFingerprint: '0-0',
+  roleWideCatalogueFingerprint: '0-0',
+  roleAssignmentFingerprint: '1-abc',
+};
+
+describe('clearAuthContextCacheAfterWrite (L2, surfaced like H153; owner Q2 condition not met, so the 503 stays)', () => {
   let sink: ReturnType<typeof recordingSink>;
   let errorLog: jest.SpyInstance;
 
   beforeEach(() => {
     sink = recordingSink();
-    setAuthContextCacheAlertSinkForTests(sink);
+    setAuthContextCacheReportSinkForTests(sink);
     errorLog = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
   });
 
@@ -228,19 +244,19 @@ describe('clearAuthContextCacheAfterWrite (L2; owner Q2: success + a logged warn
     await awaitAllPendingCacheDeletes(200);
     resetCacheDeleteBreakerForTests();
     resetSessionCacheGateForTests();
-    setAuthContextCacheAlertSinkForTests(null);
-    errorLog.mockRestore();
+    setAuthContextCacheReportSinkForTests(null);
+    jest.restoreAllMocks();
   });
 
   function quietServiceWarnings(service: AuthContextCacheService): void {
     jest.spyOn((service as unknown as { logger: { warn: (m: string) => void } }).logger, 'warn').mockImplementation(() => undefined);
   }
 
-  it('the registered service deletes the target; a success resolves ok and raises no alert', async () => {
+  it('the registered service deletes the target, and a success resolves (nothing reported)', async () => {
     const { service } = build();
     service.onModuleInit();
     await service.set('k-a1', DATA, A);
-    await expect(clearAuthContextCacheAfterWrite([{ kind: 'user', userId: 'user-a' }], 'account_suspended')).resolves.toEqual({ ok: true, failed: [] });
+    await expect(clearAuthContextCacheAfterWrite([{ kind: 'user', userId: 'user-a' }], 'account_suspended')).resolves.toBeUndefined();
     expect(await service.get('k-a1')).toBeNull();
     expect(sink.events).toHaveLength(0);
     expect(errorLog).not.toHaveBeenCalled();
@@ -248,25 +264,33 @@ describe('clearAuthContextCacheAfterWrite (L2; owner Q2: success + a logged warn
     expect(currentAuthContextCacheInvalidatorForTests()).toBeNull();
   });
 
-  it('a failed delete never fails the write: it resolves ok: false with the failed target, and never throws', async () => {
+  it('a failed delete throws 503 AUTH_CONTEXT_CACHE_NOT_CLEARED (the change is saved, the caller is told)', async () => {
     const { service, redis } = build();
     service.onModuleInit();
     quietServiceWarnings(service);
     await service.set('k-a1', DATA, A);
     redis.failNext = 'smembers';
-    await expect(clearAuthContextCacheAfterWrite([{ kind: 'user', userId: 'user-a' }], 'account_suspended')).resolves.toEqual({
-      ok: false,
-      failed: [{ kind: 'user', userId: 'user-a' }],
-    });
+    const error = await clearAuthContextCacheAfterWrite([{ kind: 'user', userId: 'user-a' }], 'account_suspended').catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(AuthContextCacheNotClearedException);
+    expect((error as AuthContextCacheNotClearedException).getStatus()).toBe(503);
+    expect((error as AuthContextCacheNotClearedException).getResponse()).toEqual(
+      expect.objectContaining({ code: AUTH_CONTEXT_CACHE_NOT_CLEARED, message: expect.stringMatching(/already in effect.*No action is needed/) }),
+    );
+    expect(cacheDeleteBreakerOpen()).toBe(true);
   });
 
-  it('a failed delete RAISES THE ALERT: one critical auth.context_cache.delete_failed event to the security audit sink and an ALERT error line', async () => {
+  it('a failed delete is logged (error level) with the target kind and a hashed id, never the id in clear, and sent as a critical event', async () => {
     const { service, redis } = build();
     service.onModuleInit();
     quietServiceWarnings(service);
     redis.failNext = 'smembers';
-    await clearAuthContextCacheAfterWrite([{ kind: 'user', userId: 'user-secret-id' }], 'account_suspended');
+    await clearAuthContextCacheAfterWrite([{ kind: 'user', userId: 'user-secret-id' }], 'account_suspended').catch(() => undefined);
     const hashed = describeAuthContextCacheTarget({ kind: 'user', userId: 'user-secret-id' });
+    const lines = errorLog.mock.calls.map((c) => String(c[0]));
+    expect(lines.some((l) => l.includes(hashed) && l.includes('account_suspended'))).toBe(true);
+    expect(lines.join(' ')).not.toContain('user-secret-id');
+    // A signal, never called an alert (no alert rule exists yet).
+    expect(lines.join(' ')).not.toMatch(/\bALERT\b/);
     expect(sink.events).toEqual([
       {
         type: AUTH_CONTEXT_CACHE_DELETE_FAILED_EVENT_TYPE,
@@ -277,84 +301,117 @@ describe('clearAuthContextCacheAfterWrite (L2; owner Q2: success + a logged warn
         detail: { reason: 'account_suspended', targets: [hashed], count: 1 },
       },
     ]);
-    expect(AUTH_CONTEXT_CACHE_DELETE_FAILED_EVENT_TYPE).toBe('auth.context_cache.delete_failed');
-    const lines = errorLog.mock.calls.map((c) => String(c[0]));
-    expect(lines.some((l) => l.startsWith('ALERT auth-context cache delete failed after account_suspended') && l.includes(hashed))).toBe(true);
-    // Never the id in clear, on the line or in the event.
-    expect(lines.join(' ')).not.toContain('user-secret-id');
     expect(JSON.stringify(sink.events)).not.toContain('user-secret-id');
   });
 
-  it('the alert names the emitting process when the caller gives one (the containment CLI)', async () => {
+  it('the report names the emitting process when the caller gives one (the containment CLI); a writer failure is never rate-limited', async () => {
     registerAuthContextCacheInvalidator({ isEnabled: () => true, invalidate: async () => ({ ok: false, deleted: 0 }) });
-    await clearAuthContextCacheAfterWrite([{ kind: 'user', userId: 'u' }], 'containment_suspend', { processLabel: 'cli:containment' });
-    expect(sink.events.map((e) => e.process)).toEqual(['cli:containment']);
+    for (let i = 0; i < 2; i++) {
+      await expect(clearAuthContextCacheAfterWrite([{ kind: 'user', userId: 'u' }], 'containment_suspend', { processLabel: 'cli:containment' })).rejects.toBeInstanceOf(
+        AuthContextCacheNotClearedException,
+      );
+    }
+    expect(sink.events.map((e) => e.process)).toEqual(['cli:containment', 'cli:containment']);
   });
 
-  it.each([false, 'throw'] as const)('a sink that does not record the alert (%s) is said on an ALERT line; the write still succeeds', async (accept) => {
-    setAuthContextCacheAlertSinkForTests(recordingSink(accept));
+  it.each([false, 'throw'] as const)('a sink that does not record the report (%s) is said on an error line; the 503 still comes', async (accept) => {
+    setAuthContextCacheReportSinkForTests(recordingSink(accept));
     registerAuthContextCacheInvalidator({ isEnabled: () => true, invalidate: async () => ({ ok: false, deleted: 0 }) });
-    await expect(clearAuthContextCacheAfterWrite([{ kind: 'user', userId: 'u' }], 'x')).resolves.toEqual({ ok: false, failed: [{ kind: 'user', userId: 'u' }] });
+    await expect(clearAuthContextCacheAfterWrite([{ kind: 'user', userId: 'u' }], 'x')).rejects.toBeInstanceOf(AuthContextCacheNotClearedException);
     const lines = errorLog.mock.calls.map((c) => String(c[0]));
-    expect(lines.some((l) => l.startsWith('ALERT auth-context cache delete failed: NOT recorded in the external audit sink'))).toBe(true);
+    expect(lines.some((l) => l.startsWith('auth-context cache delete failure NOT recorded in the security audit sink'))).toBe(true);
   });
 
-  it('an invalidator that throws is a failed delete that raises the alert, never a silent success', async () => {
+  it('an invalidator that throws is a failed delete, never a silent success', async () => {
     registerAuthContextCacheInvalidator({ isEnabled: () => true, invalidate: async () => Promise.reject(new Error('boom')) });
     expect(await invalidateAuthContextCache({ kind: 'user', userId: 'u' }, 'x')).toEqual({ ok: false });
-    await expect(clearAuthContextCacheAfterWrite([{ kind: 'user', userId: 'u' }], 'x')).resolves.toEqual({ ok: false, failed: [{ kind: 'user', userId: 'u' }] });
-    expect(sink.events).toHaveLength(1);
-    expect(sink.events[0]!.severity).toBe('critical');
+    await expect(clearAuthContextCacheAfterWrite([{ kind: 'user', userId: 'u' }], 'x')).rejects.toBeInstanceOf(AuthContextCacheNotClearedException);
   });
 
-  it('cache off, or no cache in this process: nothing to delete, resolves ok, no alert', async () => {
-    await expect(clearAuthContextCacheAfterWrite([{ kind: 'user', userId: 'u' }], 'x')).resolves.toEqual({ ok: true, failed: [] });
+  it('cache off, or no cache in this process: nothing to delete, resolves, nothing reported', async () => {
+    await expect(clearAuthContextCacheAfterWrite([{ kind: 'user', userId: 'u' }], 'x')).resolves.toBeUndefined();
     const invalidate = jest.fn();
     registerAuthContextCacheInvalidator({ isEnabled: () => false, invalidate });
-    await expect(clearAuthContextCacheAfterWrite([{ kind: 'user', userId: 'u' }], 'x')).resolves.toEqual({ ok: true, failed: [] });
+    await expect(clearAuthContextCacheAfterWrite([{ kind: 'user', userId: 'u' }], 'x')).resolves.toBeUndefined();
     expect(invalidate).not.toHaveBeenCalled();
     expect(sink.events).toHaveLength(0);
   });
 
-  it('ABUSE: a suspended user is never answered from the warm entry when the delete FAILED (the key moved; the breaker is a second guard)', async () => {
+  it('ABUSE: after a failed delete (503), the suspended user is never answered from the warm entry (the key moved; the breaker is a second guard)', async () => {
     const { service, redis } = build();
     service.onModuleInit();
     quietServiceWarnings(service);
-    const versions = {
-      sessionVersion: 1,
-      userVersion: 1,
-      rolePermissionVersion: 1,
-      workspaceMembershipVersion: 1,
-      platformAdminVersion: 0,
-      organisationVersion: 1,
-      permissionOverrideFingerprint: '0-0',
-      roleWideCatalogueFingerprint: '0-0',
-    };
     const keyFor = (userState: string) =>
-      service.buildKey({
-        sid: A.sessionId,
-        organisationId: A.organisationId,
-        workspaceId: null,
-        versions: { ...versions, userState, roleAssignmentFingerprint: '1-abc' },
-      });
+      service.buildKey({ sid: A.sessionId, organisationId: A.organisationId, workspaceId: null, versions: { ...VERSIONS, userState } });
     const activeKey = keyFor('active-false-true');
     await service.set(activeKey, DATA, A);
     expect(await service.get(activeKey)).toEqual(DATA);
 
     // The suspension committed (status is in readVector's userState); its delete fails.
     redis.failNext = 'smembers';
-    const result = await clearAuthContextCacheAfterWrite([{ kind: 'user', userId: A.userId }], 'account_suspended');
-    expect(result.ok).toBe(false);
-    expect(sink.events).toHaveLength(1);
+    await expect(clearAuthContextCacheAfterWrite([{ kind: 'user', userId: A.userId }], 'account_suspended')).rejects.toBeInstanceOf(
+      AuthContextCacheNotClearedException,
+    );
     expect(redis.strings.has(activeKey)).toBe(true); // the old entry IS still in Redis
 
-    // The next request computes its key from the committed status: a different key, so a miss (PostgreSQL decides).
     const suspendedKey = keyFor('suspended-false-true');
     expect(suspendedKey).not.toBe(activeKey);
     expect(await service.get(suspendedKey)).toBeNull();
-    // Even a request that still computed the old key is served nothing while the breaker is open (this process, 60 s).
     expect(cacheDeleteBreakerOpen()).toBe(true);
     expect(await service.get(activeKey)).toBeNull();
+  });
+});
+
+describe('invalidateAuthContextCache (the after-commit chain) reports a failure, rate-limited (review of #643, Low 2)', () => {
+  let sink: ReturnType<typeof recordingSink>;
+  let errorLog: jest.SpyInstance;
+
+  beforeEach(() => {
+    sink = recordingSink();
+    setAuthContextCacheReportSinkForTests(sink);
+    errorLog = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    const current = currentAuthContextCacheInvalidatorForTests();
+    if (current) unregisterAuthContextCacheInvalidator(current);
+    setAuthContextCacheReportSinkForTests(null);
+    jest.restoreAllMocks();
+    jest.useRealTimers();
+  });
+
+  it('a failure is reported (error line + critical event, hashed id); more within the interval are counted onto the next report', async () => {
+    jest.useFakeTimers({ now: 1_000_000, doNotFake: ['nextTick', 'setImmediate'] });
+    registerAuthContextCacheInvalidator({ isEnabled: () => true, invalidate: async () => ({ ok: false, deleted: 0 }) });
+    expect(await invalidateAuthContextCache({ kind: 'user', userId: 'chain-secret' }, 'user_security_version')).toEqual({ ok: false });
+    expect(sink.events).toHaveLength(1);
+    expect(sink.events[0]).toMatchObject({
+      type: AUTH_CONTEXT_CACHE_DELETE_FAILED_EVENT_TYPE,
+      severity: 'critical',
+      detail: { reason: 'user_security_version', targets: [describeAuthContextCacheTarget({ kind: 'user', userId: 'chain-secret' })], count: 1 },
+    });
+    expect(errorLog).toHaveBeenCalledTimes(1);
+    expect(String(errorLog.mock.calls[0]![0])).not.toContain('chain-secret');
+
+    // Two more inside the interval: no new report (rate-limited), each still ok: false.
+    jest.setSystemTime(1_000_000 + AUTH_CONTEXT_CACHE_FAILURE_REPORT_INTERVAL_MS - 1);
+    expect(await invalidateAuthContextCache({ kind: 'user', userId: 'u2' }, 'x')).toEqual({ ok: false });
+    expect(await invalidateAuthContextCache({ kind: 'user', userId: 'u3' }, 'x')).toEqual({ ok: false });
+    expect(sink.events).toHaveLength(1);
+
+    // After the interval: reported again, carrying the two held back.
+    jest.setSystemTime(1_000_000 + AUTH_CONTEXT_CACHE_FAILURE_REPORT_INTERVAL_MS);
+    expect(await invalidateAuthContextCache({ kind: 'user', userId: 'u4' }, 'x')).toEqual({ ok: false });
+    expect(sink.events).toHaveLength(2);
+    expect(sink.events[1]!.detail).toMatchObject({ heldBack: 2 });
+    expect(String(errorLog.mock.calls.at(-1)![0])).toContain('+2 earlier failure(s)');
+  });
+
+  it('a success reports nothing', async () => {
+    registerAuthContextCacheInvalidator({ isEnabled: () => true, invalidate: async () => ({ ok: true, deleted: 1 }) });
+    expect(await invalidateAuthContextCache({ kind: 'user', userId: 'u' }, 'x')).toEqual({ ok: true });
+    expect(sink.events).toHaveLength(0);
+    expect(errorLog).not.toHaveBeenCalled();
   });
 });
 
@@ -407,5 +464,74 @@ describe('AUTH_CONTEXT honours the H153 reconnect gate (owner Q2: "the H153 reco
     expect(await service.get('anything')).toBeNull();
     service.onModuleDestroy();
     expect(sessionCacheGateOpen()).toBe(true);
+  });
+
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  const noClear = async () => ({ scannedKeys: 0, deletedKeys: 0, skippedKeys: 0 });
+
+  it('review of #643 (Low 3): the key carries the reconnect generation; get / set given a generation refuse once it has moved', async () => {
+    const { service, redis } = build();
+    const connection = fakeConnection('ready');
+    const logger = { log: jest.fn(), warn: jest.fn(), error: jest.fn() };
+    attachSessionCacheReconnectClear(connection, { envName: 'test', logger, clear: noClear } as never);
+    await flush();
+    expect(sessionCacheGateOpen()).toBe(true);
+    const epoch = sessionCacheEpoch();
+    const key = service.buildKey({ sid: A.sessionId, organisationId: A.organisationId, workspaceId: null, versions: { ...VERSIONS, userState: 'active-false-true' }, reconnectEpoch: epoch });
+    expect(key.endsWith(`:g${epoch}`)).toBe(true);
+
+    // A fill that captured the generation, then the connection dropped and came back before it stored: refused.
+    connection.emit('close');
+    connection.emit('ready');
+    await flush();
+    expect(sessionCacheGateOpen()).toBe(true);
+    expect(sessionCacheEpoch()).not.toBe(epoch);
+    await service.set(key, DATA, A, epoch);
+    expect(redis.strings.has(key)).toBe(false);
+    // With the current generation the same write lands (the refusal is the generation, not the gate).
+    await service.set(key, DATA, A, sessionCacheEpoch());
+    expect(redis.strings.has(key)).toBe(true);
+    expect(await service.get(key, epoch)).toBeNull();
+  });
+
+  it('review of #643 (Low 3) ABUSE: disconnect, fail a delete, reconnect: no pre-outage entry is readable on the request path', async () => {
+    const { service, redis } = build();
+    service.onModuleInit();
+    jest.spyOn((service as unknown as { logger: { warn: (m: string) => void } }).logger, 'warn').mockImplementation(() => undefined);
+    jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+    setAuthContextCacheReportSinkForTests(recordingSink());
+    const connection = fakeConnection('ready');
+    const logger = { log: jest.fn(), warn: jest.fn(), error: jest.fn() };
+    attachSessionCacheReconnectClear(connection, { envName: 'test', logger, clear: noClear } as never);
+    await flush();
+
+    // What the request path does: capture the generation, build the key, fill.
+    const vector = { ...VERSIONS, userState: 'active-false-true' };
+    const before = sessionCacheEpoch();
+    const preOutageKey = service.buildKey({ sid: A.sessionId, organisationId: A.organisationId, workspaceId: null, versions: vector, reconnectEpoch: before });
+    await service.set(preOutageKey, DATA, A, before);
+    expect(await service.get(preOutageKey, before)).toEqual(DATA);
+
+    // The connection drops; a delete attempted meanwhile fails (503); the connection comes back and the gate reopens.
+    connection.emit('close');
+    redis.failNext = 'smembers';
+    await expect(clearAuthContextCacheAfterWrite([{ kind: 'user', userId: A.userId }], 'account_suspended')).rejects.toBeInstanceOf(
+      AuthContextCacheNotClearedException,
+    );
+    connection.emit('ready');
+    await flush();
+    expect(sessionCacheGateOpen()).toBe(true);
+    resetCacheDeleteBreakerForTests(); // so the breaker is not what protects below
+    setAuthContextCacheReportSinkForTests(null);
+
+    expect(redis.strings.has(preOutageKey)).toBe(true); // still in Redis (the scoped clear is usersession-only)
+    // Even for an UNCHANGED vector, the next request's key differs, so the pre-outage entry is never read.
+    const now = sessionCacheEpoch();
+    const nextKey = service.buildKey({ sid: A.sessionId, organisationId: A.organisationId, workspaceId: null, versions: vector, reconnectEpoch: now });
+    expect(nextKey).not.toBe(preOutageKey);
+    expect(await service.get(nextKey, now)).toBeNull();
+    // And a request that had built the old key before the outage is refused too.
+    expect(await service.get(preOutageKey, before)).toBeNull();
+    service.onModuleDestroy();
   });
 });

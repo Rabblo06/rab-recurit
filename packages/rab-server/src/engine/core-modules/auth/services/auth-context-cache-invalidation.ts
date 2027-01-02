@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 
-import { Logger } from '@nestjs/common';
+import { Logger, ServiceUnavailableException } from '@nestjs/common';
 
 import {
   createSecurityAuditSink,
@@ -18,16 +18,19 @@ import { trackPendingCacheDelete } from '../../session-snapshot-cache/pending-ca
  *
  * Two ways in, both after the commit (never before: a rollback must leave the cache as it was):
  *   - `clearAuthContextCacheAfterWrite(targets, reason)`: AWAITED by every status / membership / role writer right after
- *     its transaction returns (the writer census, auth-context-cache-writers.spec.ts, fails if one is missing). Owner Q2
- *     (2 Jan 05:30): a delete that failed leaves the write SUCCESSFUL and raises an ALERT (`raiseAuthContextCacheDeleteAlert`:
- *     an error-level `ALERT` log line plus a `critical` `auth.context_cache.delete_failed` event to the external security
- *     audit sink, the posture-drift monitor's alert path). The change IS saved and already in effect: the user's status,
- *     roles and security versions are in the cache key, read from PostgreSQL in each request's own snapshot, so the old
- *     entry is unreachable at once; it is also gone within its 60 s TTL, this process serves no hit for 60 s (the breaker),
- *     and after a lost Redis connection no hit is served until the H153 reconnect clear ran (`sessionCacheGateOpen`). The
- *     result says which targets failed (the containment CLI exits non-zero on it). Nothing is hidden or retried silently.
+ *     its transaction returns (the writer census, auth-context-cache-writers.spec.ts, fails if one is missing). A delete
+ *     that failed throws `AuthContextCacheNotClearedException` (503 AUTH_CONTEXT_CACHE_NOT_CLEARED): the change IS saved
+ *     and already in effect (the user's status / roles / security versions are in the cache key, read from PostgreSQL in
+ *     the request's own snapshot, so the old entry is unreachable); only an old copy is left, gone within 60 s. The owner's
+ *     Q2 allowed success + a warning only if that warning raises an alert; the independent review of #643 found no alert
+ *     rule or off-host shipper exists yet, so per the owner ("Otherwise use the 503") the 503 stays. Each failure is ALSO
+ *     reported (`reportAuthContextCacheDeleteFailure`): an error-level log line and a `critical`
+ *     `auth.context_cache.delete_failed` event to the security audit sink. These are signals, not an alert: an alert rule
+ *     is a follow-up once the production log shipper is chosen.
  *   - `invalidateAuthContextCache(target, reason)`: never throws; called by `UserSessionCacheService.invalidate`, which every
- *     security-version bump and revoke already reaches after commit, so those paths delete their AUTH_CONTEXT entries too.
+ *     security-version bump and revoke already reaches after commit, so those paths delete their AUTH_CONTEXT entries too. A
+ *     failure there is reported the same way, at most once per REPORT_INTERVAL_MS per process (the count of the ones held
+ *     back rides on the next report).
  *
  * Process-wide, like user-session-cache-invalidation.ts: `AuthContextCacheService` registers itself (AuthModule: the API
  * and the CLI both load it), so services and CLI commands reach it without a new constructor dependency. With nothing
@@ -60,8 +63,20 @@ export function currentAuthContextCacheInvalidatorForTests(): AuthContextCacheIn
   return current;
 }
 
-/** The external security audit event a failed delete raises (owner Q2: "the warning raises an alert"). */
+/** The security audit event type a failed delete is reported with (a signal; no alert rule matches it yet). */
 export const AUTH_CONTEXT_CACHE_DELETE_FAILED_EVENT_TYPE = 'auth.context_cache.delete_failed';
+
+export const AUTH_CONTEXT_CACHE_NOT_CLEARED = 'AUTH_CONTEXT_CACHE_NOT_CLEARED';
+
+/**
+ * Security review of #643 (L): repeating the change is a no-op or a 409 and never re-runs the delete, so the text says what
+ * is true.
+ */
+export const AUTH_CONTEXT_CACHE_NOT_CLEARED_MESSAGE =
+  'The change is saved and already in effect. The server could not clear an old cached copy; it expires within 60 seconds. No action is needed.';
+
+/** The after-commit chain's failure reports are limited to one per this interval per process (review of #643, Low 2). */
+export const AUTH_CONTEXT_CACHE_FAILURE_REPORT_INTERVAL_MS = 60_000;
 
 const logger = new Logger('AuthContextCacheInvalidation');
 
@@ -75,12 +90,64 @@ function safeReason(reason: string): string {
   return /^[a-z0-9_:-]{1,64}$/i.test(reason) ? reason : 'a security change';
 }
 
+export class AuthContextCacheNotClearedException extends ServiceUnavailableException {
+  constructor() {
+    super({ code: AUTH_CONTEXT_CACHE_NOT_CLEARED, message: AUTH_CONTEXT_CACHE_NOT_CLEARED_MESSAGE });
+  }
+}
+
+let reportSink: SecurityAuditSink | null = null;
+let reportSinkOverride: SecurityAuditSink | null = null;
+let lastChainReportAt: number | null = null;
+let chainReportsHeldBack = 0;
+
+/** Test seam only: the sink failure reports go to (null = the process's configured sink again); also resets the limit. */
+export function setAuthContextCacheReportSinkForTests(sink: SecurityAuditSink | null): void {
+  reportSinkOverride = sink;
+  reportSink = null;
+  lastChainReportAt = null;
+  chainReportsHeldBack = 0;
+}
+
 /**
- * Deletes `target`'s AUTH_CONTEXT entries now. Never throws. The delete is tracked like every session-cache delete
- * (pending-cache-deletes.ts), so the HTTP request that caused it waits for it (AwaitCacheDeletesInterceptor), a failure marks
- * that request (H153), and a CLI waits for it before its Redis client closes.
+ * One failure report: an error-level log line (target kinds and 12-hex hashes of the ids, never an id) and one `critical`
+ * `auth.context_cache.delete_failed` event to the security audit sink (securityAuditSinkConfig; stdout in production). A
+ * signal for whoever reads the logs, NOT an alert: no alert rule matches it until the production log shipper is chosen
+ * (follow-up). Never throws; a sink that does not record the event is said on a second error line.
  */
-export async function invalidateAuthContextCache(target: AuthContextCacheTarget, reason: string): Promise<{ ok: boolean }> {
+export async function reportAuthContextCacheDeleteFailure(
+  failed: readonly AuthContextCacheTarget[],
+  reason: string,
+  options: { processLabel?: string; heldBack?: number } = {},
+): Promise<boolean> {
+  const targets = failed.map(describeAuthContextCacheTarget);
+  const why = safeReason(reason);
+  const label = options.processLabel && /^[a-z0-9:_-]{1,32}$/i.test(options.processLabel) ? options.processLabel : 'api';
+  const heldBack = options.heldBack ?? 0;
+  logger.error(
+    `auth-context cache delete failed after ${why} (${targets.join(', ')})${heldBack ? ` (+${heldBack} earlier failure(s) not reported separately)` : ''}: the change is saved and in effect; the old entry is unreachable by key, expires within 60 s, and this process serves no cached auth context for 60 s. Check Redis.`,
+  );
+  const event: SecurityAuditEvent = {
+    type: AUTH_CONTEXT_CACHE_DELETE_FAILED_EVENT_TYPE,
+    severity: 'critical',
+    process: label,
+    organisationId: null,
+    actorUserId: null,
+    detail: { reason: why, targets, count: failed.length, ...(heldBack ? { heldBack } : {}) },
+  };
+  try {
+    const sink = reportSinkOverride ?? (reportSink ??= createSecurityAuditSink(securityAuditSinkConfig(process.env)));
+    const accepted = await sink.emit(event);
+    if (accepted !== true) logger.error(`auth-context cache delete failure NOT recorded in the security audit sink (sink ${sink.mode}).`);
+    return accepted === true;
+  } catch (error) {
+    logger.error(`auth-context cache delete failure NOT recorded in the security audit sink (${(error as Error)?.name ?? 'Error'}).`);
+    return false;
+  }
+}
+
+/** The delete itself: tracked like every session-cache delete; never throws; `ok: false` on any failure. */
+async function runInvalidate(target: AuthContextCacheTarget, reason: string): Promise<{ ok: boolean }> {
   const invalidator = current;
   if (!invalidator || !invalidator.isEnabled()) return { ok: true };
   try {
@@ -92,66 +159,42 @@ export async function invalidateAuthContextCache(target: AuthContextCacheTarget,
   }
 }
 
-let alertSink: SecurityAuditSink | null = null;
-let alertSinkOverride: SecurityAuditSink | null = null;
-
-/** Test seam only: the sink the alert is sent to (null = the process's configured sink again). */
-export function setAuthContextCacheAlertSinkForTests(sink: SecurityAuditSink | null): void {
-  alertSinkOverride = sink;
-  alertSink = null;
-}
-
 /**
- * Owner Q2: the ALERT for a failed AUTH_CONTEXT delete. One error-level line (`ALERT auth-context cache delete failed`, the
- * repo's alert-line convention: boot-refusal-backoff.ts, the audit-ship `ALERT`, the posture monitor's `SECURITY ALERT`) and
- * one `critical` event to the external security audit sink (securityAuditSinkConfig: stdout shipped off-host in
- * production, fail closed on a bad configuration), the same path the posture-drift monitor alerts on. The event carries the
- * target kinds, hashed ids and the reason only. Never throws: a sink that is missing or refuses is said on the log line,
- * and the write it follows has already committed either way.
+ * Deletes `target`'s AUTH_CONTEXT entries now. Never throws. The delete is tracked like every session-cache delete
+ * (pending-cache-deletes.ts), so the HTTP request that caused it waits for it (AwaitCacheDeletesInterceptor), a failure marks
+ * that request (H153), and a CLI waits for it before its Redis client closes. Review of #643 (Low 2): a failure is reported
+ * like a writer's (error line + critical event), at most once per AUTH_CONTEXT_CACHE_FAILURE_REPORT_INTERVAL_MS.
  */
-export async function raiseAuthContextCacheDeleteAlert(
-  failed: readonly AuthContextCacheTarget[],
-  reason: string,
-  processLabel = 'api',
-): Promise<boolean> {
-  const targets = failed.map(describeAuthContextCacheTarget);
-  const why = safeReason(reason);
-  logger.error(
-    `ALERT auth-context cache delete failed after ${why} (${targets.join(', ')}): the change is saved and in effect; the old entry is unreachable by key, expires within 60 s, and this process serves no cached auth context for 60 s. Check Redis.`,
-  );
-  const event: SecurityAuditEvent = {
-    type: AUTH_CONTEXT_CACHE_DELETE_FAILED_EVENT_TYPE,
-    severity: 'critical',
-    process: /^[a-z0-9:_-]{1,32}$/i.test(processLabel) ? processLabel : 'api',
-    organisationId: null,
-    actorUserId: null,
-    detail: { reason: why, targets, count: failed.length },
-  };
-  try {
-    const sink = alertSinkOverride ?? (alertSink ??= createSecurityAuditSink(securityAuditSinkConfig(process.env)));
-    const accepted = await sink.emit(event);
-    if (accepted !== true) logger.error(`ALERT auth-context cache delete failed: NOT recorded in the external audit sink (sink ${sink.mode}).`);
-    return accepted === true;
-  } catch (error) {
-    logger.error(`ALERT auth-context cache delete failed: NOT recorded in the external audit sink (${(error as Error)?.name ?? 'Error'}).`);
-    return false;
+export async function invalidateAuthContextCache(target: AuthContextCacheTarget, reason: string): Promise<{ ok: boolean }> {
+  const result = await runInvalidate(target, reason);
+  if (!result.ok) {
+    const now = Date.now();
+    if (lastChainReportAt !== null && now - lastChainReportAt < AUTH_CONTEXT_CACHE_FAILURE_REPORT_INTERVAL_MS) {
+      chainReportsHeldBack += 1;
+    } else {
+      lastChainReportAt = now;
+      const heldBack = chainReportsHeldBack;
+      chainReportsHeldBack = 0;
+      await reportAuthContextCacheDeleteFailure([target], reason, { heldBack });
+    }
   }
+  return result;
 }
 
 /**
  * Awaited by every user status / membership / role writer right AFTER its transaction committed. Deletes each target's
- * AUTH_CONTEXT entries. Owner Q2: a failed delete never fails the write (it is saved and in effect); it raises the alert
- * (`raiseAuthContextCacheDeleteAlert`) and comes back in `failed`. With the cache off, or no cache in this process, there is
- * nothing to delete and nothing is awaited. `processLabel` names the emitting process on the alert (default `api`).
+ * AUTH_CONTEXT entries; if any delete failed, reports it (`reportAuthContextCacheDeleteFailure`, every time) and throws
+ * `AuthContextCacheNotClearedException` (503). With the cache off, or no cache in this process, there is nothing to delete
+ * and nothing is awaited. `processLabel` names the emitting process on the report (default `api`).
  */
 export async function clearAuthContextCacheAfterWrite(
   targets: readonly AuthContextCacheTarget[],
   reason: string,
   options: { processLabel?: string } = {},
-): Promise<{ ok: boolean; failed: AuthContextCacheTarget[] }> {
-  const results = await Promise.all(targets.map((target) => invalidateAuthContextCache(target, reason)));
+): Promise<void> {
+  const results = await Promise.all(targets.map((target) => runInvalidate(target, reason)));
   const failed = targets.filter((_, i) => !results[i]!.ok);
-  if (failed.length === 0) return { ok: true, failed: [] };
-  await raiseAuthContextCacheDeleteAlert(failed, reason, options.processLabel);
-  return { ok: false, failed };
+  if (failed.length === 0) return;
+  await reportAuthContextCacheDeleteFailure(failed, reason, { processLabel: options.processLabel });
+  throw new AuthContextCacheNotClearedException();
 }

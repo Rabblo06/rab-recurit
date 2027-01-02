@@ -1004,7 +1004,7 @@ export class StaffService {
       if (onTransitioned) await onTransitioned(manager, profile);
       return this.toSummaryWithInvite(manager, profile);
     });
-    // L2: after the commit, awaited; a failed delete raises the ALERT and the write still succeeds (owner Q2; the change is saved and in effect).
+    // L2: after the commit, awaited; a failed delete answers 503 AUTH_CONTEXT_CACHE_NOT_CLEARED (the change is saved).
     if (statusChangedFor) await clearAuthContextCacheAfterWrite([{ kind: 'user', userId: statusChangedFor }], 'account_status_changed');
     return summary;
   }

@@ -11,6 +11,7 @@ import { cacheDeleteBreakerOpen, tripCacheDeleteBreaker } from '../../session-sn
 import {
   attachSessionCacheReconnectClear,
   ReconnectClearClient,
+  sessionCacheEpoch,
   sessionCacheGateOpen,
 } from '../../session-snapshot-cache/session-cache-reconnect-clear';
 import {
@@ -71,8 +72,8 @@ import {
  * of the last 120 s however long the organisation stays busy) written in the SAME MULTI as the entry, and
  * `invalidate(target)` deletes a target's entries (then re-reads the index, up to MAX_DELETE_PASSES, for a concurrent fill).
  * Every user status, membership and role writer awaits that delete after its commit
- * (`clearAuthContextCacheAfterWrite`, auth-context-cache-invalidation.ts); a failed delete leaves the write successful and
- * raises a critical ALERT (error log line + `auth.context_cache.delete_failed` to the external security audit sink, owner Q2). Every security-version bump and revoke also reaches it after commit through
+ * (`clearAuthContextCacheAfterWrite`, auth-context-cache-invalidation.ts) and answers 503 AUTH_CONTEXT_CACHE_NOT_CLEARED
+ * if it failed (like H153), also reported on an error log line and as a critical security audit event. Every security-version bump and revoke also reaches it after commit through
  * `UserSessionCacheService.invalidate`. The key also carries the user's status and the exact roles held
  * (`readVector`'s `userState` / `roleAssignmentFingerprint`), so a raw SQL write that bumps nothing is still a new key.
  * No hit is served while this process's cache-delete breaker is open (a delete failed or timed out in the last 60 s), and
@@ -144,7 +145,7 @@ export class AuthContextCacheService implements AuthContextCacheInvalidator, OnM
 
   onModuleInit(): void {
     registerAuthContextCacheInvalidator(this);
-    // Owner Q2 (2 Jan 05:30), "the H153 reconnect clear applies": `get` and `set` honour the H153 reconnect gate
+    // Review of #643 (Low 3): `get` and `set` honour the H153 reconnect gate
     // (session-cache-reconnect-clear.ts), which UserSessionCacheService attaches to this same Redis client
     // (AuthCacheRedisClientProvider) whenever the session cache is on. With the session cache emergency-off and this cache
     // on, nothing else would attach it, so this service does (one attach per process; the clear itself stays fixed to the
@@ -172,7 +173,20 @@ export class AuthContextCacheService implements AuthContextCacheInvalidator, OnM
     return this.env.get('AUTH_CONTEXT_CACHE_ENABLED');
   }
 
-  buildKey(params: { sid: string; organisationId: string; workspaceId: string | null; versions: SecurityVersionVector }): string {
+  /**
+   * Review of #643 (Low 3): the key ends with the H153 reconnect generation (`sessionCacheEpoch()`, which moves every time
+   * this process loses its Redis connection). An entry written before an outage (including one whose delete failed during
+   * it) is therefore never read by this process after the reconnect: every later request computes the new generation. The
+   * caller captures the generation BEFORE `readVector` and passes the same value to `get` / `set`, which refuse when it has
+   * moved since (a fill that straddled a disconnect never stores). The scoped clear itself stays usersession-only.
+   */
+  buildKey(params: {
+    sid: string;
+    organisationId: string;
+    workspaceId: string | null;
+    versions: SecurityVersionVector;
+    reconnectEpoch?: number;
+  }): string {
     const env = this.env.get('NODE_ENV');
     const sidHash = createHash('sha256').update(params.sid).digest('hex');
     const v = params.versions;
@@ -191,7 +205,8 @@ export class AuthContextCacheService implements AuthContextCacheInvalidator, OnM
       v.userState ?? 'x',
       v.roleAssignmentFingerprint ?? 'x',
     ].join('.');
-    return `crewflow:${env}:authctx:${params.organisationId}:${sidHash}:${params.workspaceId ?? 'none'}:${versionPart}`;
+    const generation = params.reconnectEpoch ?? sessionCacheEpoch();
+    return `crewflow:${env}:authctx:${params.organisationId}:${sidHash}:${params.workspaceId ?? 'none'}:${versionPart}:g${generation}`;
   }
 
   /** Redis key of a user's / organisation's / session's index set (the session id is hashed, as in the entry key). */
@@ -221,8 +236,9 @@ export class AuthContextCacheService implements AuthContextCacheInvalidator, OnM
    * be gone may still be in Redis; every request reads PostgreSQL until every such entry has expired), and while the H153
    * reconnect gate is closed (owner Q2: after a lost Redis connection, PostgreSQL serves until the scoped clear finished).
    */
-  async get(key: string): Promise<CachedSnapshotData | null> {
+  async get(key: string, reconnectEpoch?: number): Promise<CachedSnapshotData | null> {
     if (!this.isEnabled() || cacheDeleteBreakerOpen() || !sessionCacheGateOpen()) return null;
+    if (reconnectEpoch !== undefined && reconnectEpoch !== sessionCacheEpoch()) return null; // Low 3: a reconnect since the key was built
     try {
       const raw = await this.redis.client.get(key);
       if (!raw) return null;
@@ -248,8 +264,9 @@ export class AuthContextCacheService implements AuthContextCacheInvalidator, OnM
    * three index memberships are written in ONE MULTI/EXEC, so an entry is never in Redis without the indexes a delete reads;
    * if the MULTI did not complete the entry is taken out again (best effort; bounded by the 60 s TTL and the version key).
    */
-  async set(key: string, data: CachedSnapshotData, owners: AuthContextCacheOwners): Promise<void> {
+  async set(key: string, data: CachedSnapshotData, owners: AuthContextCacheOwners, reconnectEpoch?: number): Promise<void> {
     if (!this.isEnabled() || cacheDeleteBreakerOpen() || !sessionCacheGateOpen()) return;
+    if (reconnectEpoch !== undefined && reconnectEpoch !== sessionCacheEpoch()) return; // Low 3: the fill straddled a reconnect
     try {
       const payload = JSON.stringify(data);
       let tx = this.redis.client.multi().set(key, JSON.stringify({ d: payload, m: this.mac(key, payload), k: this.macKeyId }), 'EX', AUTH_CONTEXT_CACHE_TTL_SECONDS);

@@ -9,9 +9,10 @@ import type { SecurityAuditEvent } from '../../engine/core-modules/audit-sink/se
 import { AuthCacheRedisClientProvider } from '../../engine/core-modules/auth/services/auth-cache-redis-client.provider';
 import {
   AUTH_CONTEXT_CACHE_DELETE_FAILED_EVENT_TYPE,
+  AuthContextCacheNotClearedException,
   clearAuthContextCacheAfterWrite,
   currentAuthContextCacheInvalidatorForTests,
-  setAuthContextCacheAlertSinkForTests,
+  setAuthContextCacheReportSinkForTests,
 } from '../../engine/core-modules/auth/services/auth-context-cache-invalidation';
 import { AuthContextCacheService } from '../../engine/core-modules/auth/services/auth-context-cache.service';
 import { PasswordHashingService } from '../../engine/core-modules/auth/services/password-hashing.service';
@@ -178,20 +179,19 @@ describeIfReady('layer 1: a revoked permission, a revoked session and a suspende
       });
     });
   });
-  // Owner Q2 (2 Jan 05:30): a failed AUTH_CONTEXT delete is a success + an alert, "only if a failed cache delete can never keep
-  // a suspended or removed user working". The abuse case: the suspension commits, its delete FAILS (the warm entry stays in
-  // Redis), the alert fires, and the very next request is still 401.
+  // L2 abuse case (owner Q2, review of #643): the suspension commits, its AUTH_CONTEXT delete FAILS (the writer answers 503
+  // AUTH_CONTEXT_CACHE_NOT_CLEARED and reports it; the warm entry stays in Redis), and the very next request is still 401.
   describe.each(KINDS)('%s: a suspension whose AUTH_CONTEXT delete FAILED', (kind) => {
     afterEach(() => {
       jest.restoreAllMocks();
-      setAuthContextCacheAlertSinkForTests(null);
+      setAuthContextCacheReportSinkForTests(null);
       resetCacheDeleteBreakerForTests();
     });
 
-    it('the write succeeds with the alert, the warm entry is still in Redis, and the very next request is 401', async () => {
+    it('the writer answers 503 and reports it, the warm entry is still in Redis, and the very next request is 401', async () => {
       expect(authContextCache.isEnabled()).toBe(true);
-      const alerts: SecurityAuditEvent[] = [];
-      setAuthContextCacheAlertSinkForTests({ mode: 'stdout', emit: async (event) => (alerts.push(event), true) });
+      const reports: SecurityAuditEvent[] = [];
+      setAuthContextCacheReportSinkForTests({ mode: 'stdout', emit: async (event) => (reports.push(event), true) });
       const { manager, sid, authorise } = await signedIn(kind, 'suspfail');
       const get = await prepare('bump not due', sid);
       expect((await get('/rest/v1/venues', authorise)).status).toBe(200);
@@ -204,9 +204,10 @@ describeIfReady('layer 1: a revoked permission, a revoked session and a suspende
       const registered = currentAuthContextCacheInvalidatorForTests();
       expect(registered).not.toBeNull();
       jest.spyOn(registered!, 'invalidate').mockResolvedValue({ ok: false, deleted: 0 });
-      const result = await clearAuthContextCacheAfterWrite([{ kind: 'user', userId: manager.userId }], 'account_suspended');
-      expect(result).toEqual({ ok: false, failed: [{ kind: 'user', userId: manager.userId }] });
-      expect(alerts.map((a) => [a.type, a.severity])).toEqual([[AUTH_CONTEXT_CACHE_DELETE_FAILED_EVENT_TYPE, 'critical']]);
+      const error = await clearAuthContextCacheAfterWrite([{ kind: 'user', userId: manager.userId }], 'account_suspended').catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(AuthContextCacheNotClearedException);
+      expect((error as AuthContextCacheNotClearedException).getStatus()).toBe(503);
+      expect(reports.map((a) => [a.type, a.severity])).toEqual([[AUTH_CONTEXT_CACHE_DELETE_FAILED_EVENT_TYPE, 'critical']]);
       for (const key of warm) expect(await authCacheRedis.client.exists(key)).toBe(1); // nothing was deleted
 
       // The mocked failure trips no breaker, so this proves the key alone denies: the committed status is in the key.
