@@ -1,0 +1,263 @@
+name: ci-upgrade-with-data
+
+# Upgrade WITH DATA, from source, on every PR that touches the upgrade path (Twenty's ci-cross-version-upgrade.yaml is the
+# model: seed the OLD version, upgrade to the NEW one, check nothing was lost). Needed before the first production upgrade.
+#
+#   FROM (previous version)  the PR's base commit; `from_ref` overrides it on a manual run; plus every commit listed in
+#                            packages/rab-e2e-testing/upgrade/production-baseline.txt (what production runs: empty until
+#                            the first production deploy, then one leg per listed commit).
+#   TO (new version)         this commit.
+#
+# One job per FROM and PostgreSQL major (16, 17, 18), each on its own disposable PostgreSQL (random, masked credentials;
+# loopback only):
+#   1. FROM builds the database the owner-login way (its own provider SQL + migrate child + head-state checks: ci-db).
+#   2. FROM seeds it through its own application code (live/seed-live-e2e.ts: several organisations, workspaces, staff,
+#      shifts, offers, attendance, payroll, audit).
+#   3. data-facts.sql (this commit's copy, the same instrument both times) records per-organisation row sets, table counts,
+#      FK orphans and the workspace count.
+#   4. TO's migrate-on-start child upgrades the database as crewflow_owner, exactly as a deploy does; it must exit 0 and serve.
+#   5. TO's checks on the UPGRADED database: ci-db-verify (ledger = chain, golden security posture, B3, reachability, legacy
+#      logins), check-rls-coverage (the real RLS gate, as crewflow_owner), the facts again + compare-facts.mjs, and
+#      assert-rls.sql (RLS on the upgraded rows, fail closed with no tenant context).
+#
+# Not a required check (draft, owner to confirm). Separate from upgrade-with-data.yaml (the nightly image-based U1-U7 and
+# DB-SETUP suites), which is unchanged. Nothing here prints a connection string or password, and nothing is uploaded but
+# the facts files and the summary (table names, organisation slugs, counts, md5 of ids).
+
+on:
+  pull_request:
+    # The default three plus ready_for_review: a draft is skipped (the plan job's `if:`), so marking it ready starts the run.
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'packages/rab-server/src/database/**'
+      - 'packages/rab-server/src/engine/**'
+      - 'packages/rab-server/src/modules/**/entities/**'
+      - 'packages/rab-docker/postgres-init/**'
+      - 'packages/rab-e2e-testing/upgrade/**'
+      - 'packages/rab-e2e-testing/live/seed-live-e2e.ts'
+      - 'tools/check-rls-coverage.ts'
+      - 'packages/rab-shared/**'
+      - 'package.json'
+      - 'packages/rab-server/package.json'
+      - 'yarn.lock'
+      - '.nvmrc'
+      - '.github/actions/yarn-install/**'
+      - '.github/actions/disposable-postgres/**'
+      - '.github/ci-images/**'
+      - '.github/workflows/ci-upgrade-with-data.yaml'
+  workflow_dispatch:
+    inputs:
+      from_ref:
+        description: 'Previous version to upgrade FROM (commit, branch or tag). Empty: the merge base with main (HEAD^ on main).'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-upgrade-with-data-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+jobs:
+  plan:
+    # Drafts are skipped (the upgrade job needs this one, so it skips too); a manual workflow_dispatch run always runs.
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      legs: ${{ steps.legs.outputs.legs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: compare-facts.mjs self-test (lost, added, re-keyed rows, orphans and allow lines)
+        run: node --test packages/rab-e2e-testing/upgrade/compare-facts.test.mjs
+      - name: The FROM commits (PR base or from_ref, plus the production baseline)
+        id: legs
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          FROM_REF: ${{ inputs.from_ref }}
+        run: |
+          resolve() { # ref -> full sha on stdout, or fail; called inside $(...), so the ::error:: lines go to stderr (the log)
+            case "$1" in ''|-*) echo "::error::refusing ref '$1'" >&2; exit 1 ;; esac
+            [[ "$1" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "::error::refusing ref '$1' (only A-Z a-z 0-9 . _ / -)" >&2; exit 1; }
+            git rev-parse --verify --quiet "$1^{commit}" || git rev-parse --verify --quiet "origin/$1^{commit}" || { echo "::error::unknown ref '$1'" >&2; exit 1; }
+          }
+          head="$(git rev-parse HEAD)"
+          if [ "$EVENT" = pull_request ]; then
+            from="$(resolve "$PR_BASE_SHA")"; why=pr-base
+          elif [ -n "$FROM_REF" ]; then
+            from="$(resolve "$FROM_REF")"; why=from_ref
+          else
+            from="$(git merge-base HEAD origin/main)"; why=merge-base
+            [ "$from" != "$head" ] || { from="$(git rev-parse HEAD^)"; why=head-parent; }
+          fi
+          legs="$(jq -cn --arg f "$from" --arg w "$why" '[{from: $f, why: $w}]')"
+          # production-baseline.txt: one full commit sha per line, optional `# note`; blank lines and comments ignored.
+          while IFS= read -r raw || [ -n "$raw" ]; do
+            line="${raw%%#*}"; line="${line//[[:space:]]/}"
+            [ -n "$line" ] || continue
+            [[ "$line" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::production-baseline.txt: '$line' is not a full 40-hex commit sha"; exit 1; }
+            sha="$(resolve "$line")"
+            legs="$(jq -c --arg f "$sha" 'if any(.[]; .from == $f) then . else . + [{from: $f, why: "production-baseline"}] end' <<< "$legs")"
+          done < packages/rab-e2e-testing/upgrade/production-baseline.txt
+          if jq -e --arg h "$head" 'any(.[]; .from == $h)' <<< "$legs" > /dev/null; then
+            echo "::error::a FROM commit equals this commit ($head): there is nothing to upgrade"; exit 1
+          fi
+          echo "legs=$legs" >> "$GITHUB_OUTPUT"
+          jq -r '.[] | "upgrade FROM \(.from) (\(.why)) TO '"$head"'"' <<< "$legs"
+
+  upgrade:
+    needs: plan
+    name: upgrade with data (from ${{ matrix.leg.why }} ${{ matrix.leg.from }}, PostgreSQL ${{ matrix.pg }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: ${{ fromJSON(needs.plan.outputs.legs) }}
+        # Owner rule: tests run on PostgreSQL 16, 17 and 18. Every FROM leg on each major (the pinned
+        # .github/ci-images/postgres-<major> images, through the disposable-postgres action); fail-fast off so one major
+        # failing still reports the others.
+        pg: ['16', '17', '18']
+    services:
+      redis:
+        # redis:7-alpine index digest, read 2026-11-18 (7.4.12); equal to .github/ci-images/redis (Dependabot renews both)
+        image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+        ports: ['127.0.0.1:6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DB_TARGET: local
+      REDIS_URL: redis://127.0.0.1:6379
+      NX_DAEMON: 'false'
+      FROM_SHA: ${{ matrix.leg.from }}
+      UWD: ${{ runner.temp }}/uwd
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: ./.github/actions/yarn-install
+      - name: Check out FROM beside this commit (a detached worktree; nothing shared but the object store)
+        run: |
+          mkdir -p "$UWD/seed"
+          git worktree add --detach "$UWD/from" "$FROM_SHA"
+          echo "FROM $(git -C "$UWD/from" log -1 --format='%h %s') | TO $(git log -1 --format='%h %s')"
+      - uses: ./.github/actions/disposable-postgres
+        with:
+          postgres-major: ${{ matrix.pg }}
+      # ---- FROM: build, seed, record ----
+      - name: FROM / install and build the libraries its migrate child and seed import
+        working-directory: ${{ runner.temp }}/uwd/from
+        run: |
+          unset NX_WORKSPACE_ROOT_PATH
+          yarn install --immutable
+          npx nx run-many -t build -p rab-shared,rab-emails
+      - name: FROM / build the database the owner-login way (its provider SQL, migrate child, head-state checks)
+        working-directory: ${{ runner.temp }}/uwd/from
+        env:
+          NODE_ENV: test
+          TWENTY_PG_CONTAINER: disposable-postgres
+          TWENTY_CI_DB_FILE: ${{ runner.temp }}/uwd/database.env
+        run: npx ts-node --transpile-only -P packages/rab-server/tsconfig.app.json packages/rab-server/src/database/typeorm/scripts/twenty-mode-check.ts ci-db
+      - name: FROM / seed synthetic organisations through its own application code
+        working-directory: ${{ runner.temp }}/uwd/from
+        run: |
+          set -a; source "$UWD/database.env"; set +a
+          eval "$(node packages/rab-server/src/database/typeorm/scripts/twenty-test-env.cjs "$OWNER_DB" --source bootstrap)"
+          unset TWENTY_MODE_TESTS CREWFLOW_OWNER_BOOTSTRAP_PASSWORD CREWFLOW_WORKER_BOOTSTRAP_PASSWORD CREWFLOW_APP_BOOTSTRAP_PASSWORD CREWFLOW_BOOTSTRAP_PASSWORD
+          # The seed writes a per-run password into live.env under E2E_LIVE_OUT: a scratch directory that is never uploaded.
+          NODE_ENV=test REDIS_URL="${REDIS_URL}/3" E2E_LIVE_OUT="$UWD/seed" PG_DATABASE_URL='' DATABASE_URL='' DATABASE_URL_UNPOOLED='' \
+            node node_modules/ts-node/dist/bin.js --transpile-only -P packages/rab-server/tsconfig.spec.json packages/rab-e2e-testing/live/seed-live-e2e.ts \
+            > "$UWD/seed.log" 2>&1 || { echo "::error::FROM seed failed"; grep -v -i 'password\|postgres://' "$UWD/seed.log" | tail -40; exit 1; }
+          grep '\[e2e-live-seed\]' "$UWD/seed.log" || true
+          rm -f "$UWD/seed/live.env"
+      - name: FROM / record the data facts (this commit's data-facts.sql)
+        run: |
+          source "$UWD/database.env"
+          docker exec -i disposable-postgres psql -X -q -At -v ON_ERROR_STOP=1 -U ci_bootstrap -d "$OWNER_DB" -f - \
+            < packages/rab-e2e-testing/upgrade/data-facts.sql > "$UWD/facts-before.txt"
+          echo "$(wc -l < "$UWD/facts-before.txt") facts before the upgrade"
+      # ---- TO: upgrade, verify ----
+      - name: TO / build the libraries the migrate child imports
+        run: npx nx run-many -t build -p rab-shared,rab-emails
+      - name: TO / upgrade the seeded database with the migrate-on-start child as crewflow_owner (as a deploy does)
+        run: |
+          set -a; source "$UWD/database.env"; set +a
+          eval "$(node packages/rab-server/src/database/typeorm/scripts/twenty-test-env.cjs "$OWNER_DB" --source bootstrap)"
+          set +e
+          env -i PATH="$PATH" HOME="$HOME" NODE_ENV=test PG_DATABASE_URL="$TEST_DATABASE_URL" CREWFLOW_MIGRATE_ON_START=true \
+            npx ts-node --transpile-only -P packages/rab-server/tsconfig.app.json \
+            packages/rab-server/src/database/typeorm/scripts/migrate/twenty/twenty-migrate.ts > "$UWD/upgrade.log" 2>&1
+          code=$?
+          set -e
+          { grep -E '^(MIGRATION_EVENT|TWENTY_MIGRATE_RESULT) ' "$UWD/upgrade.log" || true; } | sed 's#postgres\(ql\)\?://[^[:space:]]*#postgres://<redacted>#g' | tail -60
+          result="$({ grep -E 'TWENTY_MIGRATE_RESULT \{' "$UWD/upgrade.log" || true; } | tail -n 1 | sed 's/^.*TWENTY_MIGRATE_RESULT //')"
+          [ -n "$result" ] || { echo "::error::the migrate child printed no TWENTY_MIGRATE_RESULT (exit $code)"; exit 1; }
+          node -e '
+            const r = JSON.parse(process.argv[1]); const code = Number(process.argv[2]);
+            const applied = Array.isArray(r.applied) ? r.applied.length : r.applied;
+            console.log(`upgrade: exit ${code}, state ${r.state}, applied ${applied}, outcome ${r.outcome}, serve ${r.serve}`);
+            if (code !== 0 || r.exitCode !== 0 || r.serve !== true) { console.log(`::error::upgrade refused or failed: ${String(r.reason ?? "").slice(0, 300)}`); process.exit(1); }
+          ' "$result" "$code"
+      - name: TO / head state on the upgraded database (ledger = chain, golden posture, B3, reachability, legacy logins)
+        env:
+          NODE_ENV: test
+          TWENTY_PG_CONTAINER: disposable-postgres
+          TWENTY_CI_DB_FILE: ${{ runner.temp }}/uwd/database.env
+        run: npx ts-node --transpile-only -P packages/rab-server/tsconfig.app.json packages/rab-server/src/database/typeorm/scripts/twenty-mode-check.ts ci-db-verify
+      - name: TO / the RLS gate (check-rls-coverage) on the upgraded database, as crewflow_owner
+        run: |
+          set -a; source "$UWD/database.env"; set +a
+          eval "$(node packages/rab-server/src/database/typeorm/scripts/twenty-test-env.cjs "$OWNER_DB" --source bootstrap)"
+          # As ci-security.yaml's rls-coverage job runs it (job env + the disposable-postgres env), on the upgraded database.
+          NODE_ENV=test PG_LEGACY_NAMES_STRICT=true PG_DATABASE_URL="$TEST_DATABASE_URL" yarn check-rls
+      - name: TO / data facts after the upgrade, compared with before
+        run: |
+          source "$UWD/database.env"
+          docker exec -i disposable-postgres psql -X -q -At -v ON_ERROR_STOP=1 -U ci_bootstrap -d "$OWNER_DB" -f - \
+            < packages/rab-e2e-testing/upgrade/data-facts.sql > "$UWD/facts-after.txt"
+          node packages/rab-e2e-testing/upgrade/compare-facts.mjs "$UWD/facts-before.txt" "$UWD/facts-after.txt" \
+            --allow packages/rab-e2e-testing/upgrade/allowed-changes.txt | tee "$UWD/compare.txt"
+      - name: TO / RLS on the upgraded rows (assert-rls.sql; fail closed with no tenant context)
+        if: ${{ !cancelled() }}
+        run: |
+          source "$UWD/database.env"
+          docker exec -i disposable-postgres psql -X -q -v ON_ERROR_STOP=1 -U ci_bootstrap -d "$OWNER_DB" -f - \
+            < packages/rab-e2e-testing/upgrade/assert-rls.sql 2>&1 | tee "$UWD/assert-rls.txt"
+      - name: Summary
+        if: always()
+        env:
+          WHY: ${{ matrix.leg.why }}
+          PG_MAJOR: ${{ matrix.pg }}
+        run: |
+          {
+            echo "### Upgrade with data: FROM \`${FROM_SHA:0:12}\` (${WHY}) TO \`$(git rev-parse --short=12 HEAD)\` on PostgreSQL ${PG_MAJOR}"
+            echo '```'
+            cat "$UWD/compare.txt" 2> /dev/null || echo 'compare-facts did not run'
+            grep -h 'upgrade-with-data' "$UWD/assert-rls.txt" 2> /dev/null || echo 'assert-rls.sql did not run'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          # Facts only (table names, organisation slugs, counts, md5 of ids): never the seed or upgrade logs.
+          name: upgrade-with-data-facts-${{ matrix.leg.why }}-${{ matrix.leg.from }}-pg${{ matrix.pg }}
+          path: |
+            ${{ runner.temp }}/uwd/facts-before.txt
+            ${{ runner.temp }}/uwd/facts-after.txt
+            ${{ runner.temp }}/uwd/compare.txt
+            ${{ runner.temp }}/uwd/assert-rls.txt
+          retention-days: 7
+          if-no-files-found: ignore
+      - name: Stop PostgreSQL
+        if: always()
+        run: docker rm -f disposable-postgres > /dev/null 2>&1 || true

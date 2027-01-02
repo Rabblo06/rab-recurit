@@ -9,7 +9,7 @@ import { SecurityVersionService } from '../../../engine/core-modules/auth/servic
 import { RefreshTokenService } from '../../../engine/core-modules/auth/token/services/refresh-token.service';
 import { OrganisationTwoFactorRequirementStore } from '../../../engine/core-modules/auth/two-factor/two-factor-stores';
 import { EmailOutboxService } from '../../../engine/core-modules/email/email-outbox.service';
-import { EmailQueueService } from '../../../engine/core-modules/email/email-queue.service';
+import { EmailQueueService, URGENT_EMAIL_NOTICE } from '../../../engine/core-modules/email/email-queue.service';
 import { renderEmailChangeNoticeEmail } from '../../../engine/core-modules/email/templates';
 import { CoreEntityCacheService } from '../../../engine/core-modules/entity-cache/core-entity-cache.service';
 import { AuthContext } from '../../../engine/core-modules/tenant/auth-context.interface';
@@ -173,7 +173,7 @@ export class EmailChangeService {
     if (notice.cancelled) throw new BadRequestException(INVALID_LINK);
     // SC-01: after commit, never inside the transaction (a rolled-back change must not drop a still-valid entry).
     await this.entityCache.invalidate('user', found.userId);
-    void this.emailOutbox.tryFastPublish((id, orgId) => this.emailQueue.publish(id, orgId), notice.row);
+    void this.emailOutbox.tryFastPublish((id, orgId) => this.emailQueue.publish(id, orgId, URGENT_EMAIL_NOTICE.EMAIL_CHANGE_SECURITY), notice.row);
     return { confirmed: true };
   }
 

@@ -3,7 +3,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { EntityManager } from 'typeorm';
 
 import { EmailOutboxService } from '../../email/email-outbox.service';
-import { EmailQueueService } from '../../email/email-queue.service';
+import { EmailQueueService, URGENT_EMAIL_NOTICE } from '../../email/email-queue.service';
 import { MfaSecurityNoticeKind, renderMfaSecurityNoticeEmail } from '../../email/templates';
 
 /**
@@ -42,6 +42,6 @@ export class MfaSecurityNoticeService {
 
   /** Best effort, after commit: the dispatcher's poll loop delivers the row anyway. */
   publish(row: { id: string; organisationId: string } | null): void {
-    if (row) void this.emailOutbox.tryFastPublish((id, orgId) => this.emailQueue.publish(id, orgId), row);
+    if (row) void this.emailOutbox.tryFastPublish((id, orgId) => this.emailQueue.publish(id, orgId, URGENT_EMAIL_NOTICE.MFA_SECURITY_NOTICE), row);
   }
 }

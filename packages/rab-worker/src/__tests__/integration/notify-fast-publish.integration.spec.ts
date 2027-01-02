@@ -213,6 +213,7 @@ describeIfDb('D-Q3 notify() after-commit fast publish (integration)', () => {
       await settle();
       const email = await emailJobs.getJobs([
         'waiting',
+        'prioritized', // recruit §9: fair-queued jobs wait here
         'delayed',
         'active',
         'completed',
@@ -220,6 +221,7 @@ describeIfDb('D-Q3 notify() after-commit fast publish (integration)', () => {
       ]);
       const push = await pushJobs.getJobs([
         'waiting',
+        'prioritized', // recruit §9: fair-queued jobs wait here
         'delayed',
         'active',
         'completed',
@@ -285,6 +287,7 @@ describeIfDb('D-Q3 notify() after-commit fast publish (integration)', () => {
     const all = [
       ...(await emailJobs.getJobs([
         'waiting',
+        'prioritized', // recruit §9: fair-queued jobs wait here
         'delayed',
         'active',
         'completed',
@@ -292,6 +295,7 @@ describeIfDb('D-Q3 notify() after-commit fast publish (integration)', () => {
       ])),
       ...(await pushJobs.getJobs([
         'waiting',
+        'prioritized', // recruit §9: fair-queued jobs wait here
         'delayed',
         'active',
         'completed',
@@ -415,7 +419,7 @@ describeIfDb('D-Q3 notify() after-commit fast publish (integration)', () => {
     );
     const count = async (q: Queue, key: string, id: string) =>
       (
-        await q.getJobs(['waiting', 'delayed', 'active', 'completed', 'failed'])
+        await q.getJobs(['waiting', 'prioritized', 'delayed', 'active', 'completed', 'failed'])
       ).filter((j) => (j.data as Record<string, string>)[key] === id).length;
     expect(await count(emailJobs, 'emailOutboxId', rows.email[0]!.id)).toBe(1);
     expect(await count(pushJobs, 'pushDeliveryId', rows.push[0]!.id)).toBe(1);

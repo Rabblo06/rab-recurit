@@ -75,7 +75,7 @@ export class AccountLifecycleService {
    * is published at once. The dispatcher stays the backstop either way.
    */
   private schedulePublish(manager: EntityManager, row: { id: string; organisationId: string }): void {
-    this.emailOutbox.publishAfterCommit(manager, (id, orgId) => this.emailQueue.publish(id, orgId), row);
+    this.emailOutbox.publishAfterCommit(manager, (id, orgId, jobType) => this.emailQueue.publish(id, orgId, jobType), row);
   }
 
   /**

@@ -7,8 +7,7 @@ description: >-
   node-modules linker puts versions it cannot hoist) is what `yarn install --immutable` produced for the same inputs on
   a clean checkout. There are no restore-keys: a miss never installs on top of an older tree, it runs
   `yarn install --immutable` from scratch as before and then saves the fresh tree right after the install, before any
-  build or test step can write into node_modules. packages/rab-website is not a Yarn workspace (it has its own npm
-  lockfile), so its node_modules is excluded.
+  build or test step can write into node_modules.
 
 inputs:
   node-modules-cache:
@@ -50,7 +49,6 @@ runs:
         path: |
           node_modules
           packages/*/node_modules
-          !packages/rab-website/node_modules
           .yarn/install-state.gz
         key: ${{ steps.key.outputs.key }}
 
@@ -86,6 +84,5 @@ runs:
         path: |
           node_modules
           packages/*/node_modules
-          !packages/rab-website/node_modules
           .yarn/install-state.gz
         key: ${{ steps.key.outputs.key }}

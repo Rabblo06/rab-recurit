@@ -132,7 +132,8 @@ describeIfDb('admin health indicators (X2.4, integration)', () => {
     const result = await workerIndicator(throttlerRedis.client, { heartbeatKey: beat, heartbeatTtlSeconds: 30, queues: [{ name: q, prefix }] });
     expect(result.status).toBe('healthy');
     expect(result.facts).toContainEqual({ label: q, value: '4 failed · 4 waiting · 1 prioritized · 1 active · 2 delayed' });
-    expect(result.detail).toMatch(/^Heartbeat [3-5] s ago · 4 failed · 4 waiting across 1 queue$/);
+    // Headline "waiting" = wait + paused + prioritized (fair tickets, #642 L4): 4 + 1.
+    expect(result.detail).toMatch(/^Heartbeat [3-5] s ago · 4 failed · 5 waiting across 1 queue$/);
   });
 
   it('scheduler: the count is ZCARD of each scan queue\'s repeat set and is compared with the Worker report', async () => {

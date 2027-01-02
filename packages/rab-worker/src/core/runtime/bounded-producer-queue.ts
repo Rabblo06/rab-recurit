@@ -1,6 +1,7 @@
 import { Queue } from 'bullmq';
 import type Redis from 'ioredis';
 
+import { FairPriorityAllocator, RedisFairPriorityAllocator } from '@rab/server/engine/worker-shared/fair-queue';
 import { boundedPublish, closeQueueProducer, ProducerRedisConnection } from '@rab/server/engine/worker-shared/queue-producer-connection';
 
 /**
@@ -15,14 +16,22 @@ import { boundedPublish, closeQueueProducer, ProducerRedisConnection } from '@ra
  * caller passes are unchanged.
  */
 export class BoundedProducerQueue<D> extends Queue<D> {
+  /**
+   * Recruit §9: fair tickets per organisation on this producer's own connection. `enqueueRegisteredJob` uses it for a fair
+   * queue (fair-queue.ts FAIR_QUEUES: the statement queue); any other queue ignores it.
+   */
+  readonly fairness: FairPriorityAllocator;
+
   constructor(
     name: string,
     private readonly producerConnection: Redis,
     private readonly label: string,
+    onFairFallback: (queue: string, reason: string) => void = () => undefined,
   ) {
     super(name, { connection: producerConnection }, ProducerRedisConnection);
     // Reconnect noise during an outage: the failed publish itself is reported by its caller.
     this.on('error', () => undefined);
+    this.fairness = new RedisFairPriorityAllocator(producerConnection, onFairFallback);
   }
 
   override add(...args: Parameters<Queue<D>['add']>): ReturnType<Queue<D>['add']> {

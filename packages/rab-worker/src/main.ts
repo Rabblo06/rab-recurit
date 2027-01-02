@@ -494,6 +494,7 @@ async function bootstrap(): Promise<void> {
     SHIFT_STATEMENT_QUEUE_NAME,
     createQueueProducerConnection(queueUrl),
     'shift-statement publish',
+    (queue, reason) => logger.warn(`fair ticket unavailable on ${queue}, published without a priority (FIFO): ${maskRedisSecrets(reason)}`),
   );
   appContext.get(WorkerDependencies).provide({
     logger,

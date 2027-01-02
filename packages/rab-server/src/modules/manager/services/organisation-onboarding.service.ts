@@ -201,7 +201,7 @@ export class OrganisationOnboardingService {
       };
       return { email, outcome: 'invited' as const, invitation };
     });
-    if (published) void this.emailOutbox.tryFastPublish((id, orgId) => this.emailQueue.publish(id, orgId), published);
+    if (published) void this.emailOutbox.tryFastPublish((id, orgId, jobType) => this.emailQueue.publish(id, orgId, jobType), published);
     return result;
   }
 
@@ -258,7 +258,7 @@ export class OrganisationOnboardingService {
       });
       return { sendCount: row.sendCount!, expiresAt: row.expiresAt! };
     });
-    if (published) void this.emailOutbox.tryFastPublish((id, orgId) => this.emailQueue.publish(id, orgId), published);
+    if (published) void this.emailOutbox.tryFastPublish((id, orgId, jobType) => this.emailQueue.publish(id, orgId, jobType), published);
     return result;
   }
 
