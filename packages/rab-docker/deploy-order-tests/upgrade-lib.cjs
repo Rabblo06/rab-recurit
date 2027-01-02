@@ -55,7 +55,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const nowS = () => Math.floor(Date.now() / 1000);
 
 function newSecrets() {
-  Object.assign(secrets, { dbPassword: hex(32), owner: hex(32), redis: hex(24), appSecret: b64(48), smtp: hex(16), s3key: hex(8), s3secret: hex(24) });
+  Object.assign(secrets, { dbPassword: hex(32), owner: hex(32), redis: hex(24), appSecret: b64(48), smtp: hex(16), s3key: hex(8), s3secret: hex(24), edgeProxy: hex(32) });
   return secrets;
 }
 
@@ -401,7 +401,7 @@ class Project {
    * The crewflow_owner password that logs in NOW (always an environment value, never a file). Tried in order: the one a
    * case set, the one compose.env gives (legacy: PG_DATABASE_APP_PASSWORD; H250: derived from its APP_SECRET), the one
    * derived from the run's APP_SECRET (a NEW db-setup ran before: H42), the hand-made one (01-crewflow-owner.sql). With the
-   * db not running: the first of those that is set.
+   * db not running: the case's, compose.env's, then the hand-made one (the derived one only without the owner init).
    */
   ownerPasswordNow() {
     let derived;
@@ -411,7 +411,12 @@ class Project {
       derived = undefined;
     }
     const candidates = [...new Set([this.ownerPassword, this.appPassword, derived, secrets.owner].filter(Boolean))];
-    if (this.inspect(DB_SERVICE, '{{.State.Running}}') !== 'true') return candidates[0];
+    // The db not running (a fresh project, before its first deploy): nothing has reset the password yet, so the one that
+    // will log in is the case's, compose.env's, or the hand-made one the db's first start sets (01-crewflow-owner.sql),
+    // never the derived one (only a NEW db-setup sets that, and it is then compose.env's appPassword).
+    if (this.inspect(DB_SERVICE, '{{.State.Running}}') !== 'true') {
+      return [this.ownerPassword, this.appPassword, this.ownerInit ? secrets.owner : undefined, derived, secrets.owner].find(Boolean);
+    }
     for (const c of candidates) if (this.ownerLoginWorks(c)) return c;
     return candidates[0];
   }
@@ -658,6 +663,8 @@ function writeComposeEnv(project, { repository, digest, pgImage, redisImage, leg
     project.appPassword = derived;
     Object.assign(lines, databaseUrl ? { PG_DATABASE_URL: databaseUrl } : {}, adminUrl ? { PG_ADMIN_URL: adminUrl } : {}, appPassword ? { PG_DATABASE_APP_PASSWORD: appPassword } : {});
   }
+  // BUG-001: a production rab-api refuses to start without the edge Worker's shared secret (compose interpolates it).
+  lines.CREWFLOW_EDGE_PROXY_SECRET = secrets.edgeProxy;
   Object.assign(lines, extra, {
     CREWFLOW_API_MEM_LIMIT: '1024m',
     CREWFLOW_API_CPUS: '2',

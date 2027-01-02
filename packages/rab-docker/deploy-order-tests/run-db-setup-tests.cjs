@@ -325,6 +325,8 @@ function use(p, { digest = NEW, adminUrl = null, appSecret = L.secrets.appSecret
     APP_SECRET: appSecret,
     ...(adminUrl ? { PG_DATABASE_URL: adminUrl } : {}),
     ...(legacyAppPassword ? { PG_DATABASE_APP_PASSWORD: legacyAppPassword } : {}),
+    // BUG-001: a production rab-api refuses to start without the edge Worker's shared secret (compose interpolates it).
+    CREWFLOW_EDGE_PROXY_SECRET: L.secrets.edgeProxy,
     ...extra,
     CREWFLOW_API_MEM_LIMIT: '1024m',
     CREWFLOW_API_CPUS: '2',
