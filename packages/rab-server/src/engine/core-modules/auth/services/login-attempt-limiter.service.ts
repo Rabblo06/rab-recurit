@@ -257,6 +257,73 @@ export class LoginAttemptLimiterService {
   }
 
   /**
+   * H243 (owner, 2027-01-01 21:55 / 2027-01-02 05:30; design plan-docs/fixall-0102/h243-design.md): one sign-in renewal
+   * whose presented refresh token MATCHED a stored row. Charged per (client address, the row's user), so each person on a
+   * shared venue Wi-Fi has their own budget: AUTH_REFRESH_USER_IP_BURST (5) refilling over
+   * AUTH_REFRESH_USER_IP_WINDOW_SECONDS (60), i.e. the 5 a minute one person on one address always had. The user comes from
+   * the database row (`core.auth_find_refresh_token_org`), never from the client. IPv6 counts by /64. 429
+   * REFRESH_RATE_LIMITED (Retry-After) or the shared fail-closed 503. Call BEFORE the renewal does any work.
+   */
+  async admitRefresh(userId: string, clientIp: string | undefined): Promise<void> {
+    if (this.skipped()) return;
+    const ip = limiterIpIdentifier(clientIp);
+    const decision = await this.consume([
+      {
+        scope: REFRESH_USER_IP_SCOPE,
+        identifier: pairIdentifier(userId, ip),
+        capacity: this.env.get('AUTH_REFRESH_USER_IP_BURST'),
+        windowMs: this.env.get('AUTH_REFRESH_USER_IP_WINDOW_SECONDS') * 1000,
+        cost: 1,
+      },
+    ]);
+    if (!decision.admitted) throw refreshRateLimited(decision.retryAfterMs);
+  }
+
+  /**
+   * H243: one sign-in renewal that was NOT verified: its presented value matched no stored row, or it matched one that
+   * was then refused (revoked, expired, suspended, deleted, wrong application). Charged per client address only (IPv6 by
+   * /64): AUTH_REFRESH_INVALID_IP_BURST (5) refilling over AUTH_REFRESH_INVALID_IP_WINDOW_SECONDS (60). Every guessed,
+   * forged or dead value lands on this ONE bucket, so no value ever buys a fresh counter, and it never touches a
+   * verified person's bucket (a junk sender on the venue Wi-Fi cannot lock the venue out). 429 REFRESH_RATE_LIMITED or
+   * the shared fail-closed 503 (never "refused without counting").
+   */
+  async chargeUnverifiedRefresh(clientIp: string | undefined): Promise<void> {
+    if (this.skipped()) return;
+    const decision = await this.consume([
+      {
+        scope: REFRESH_UNVERIFIED_IP_SCOPE,
+        identifier: limiterIpIdentifier(clientIp),
+        capacity: this.env.get('AUTH_REFRESH_INVALID_IP_BURST'),
+        windowMs: this.env.get('AUTH_REFRESH_INVALID_IP_WINDOW_SECONDS') * 1000,
+        cost: 1,
+      },
+    ]);
+    if (!decision.admitted) throw refreshRateLimited(decision.retryAfterMs);
+  }
+
+  /**
+   * H243: a renewal whose token matched a row (so `admitRefresh` charged that user's bucket) was then REFUSED (revoked,
+   * expired, suspended, deleted, wrong application). It was not a verified renewal: give the user's token back (so
+   * someone replaying that person's old, dead token on the same Wi-Fi cannot use up the real person's budget), then
+   * charge the address's unverified bucket. Two separate EVALs on purpose: the refund can never be short, and it must not
+   * be skipped when the unverified bucket is (the script writes nothing for a refused set). Redis failure: 503.
+   */
+  async refuseMatchedRefresh(userId: string, clientIp: string | undefined): Promise<void> {
+    if (this.skipped()) return;
+    const ip = limiterIpIdentifier(clientIp);
+    await this.consume([
+      {
+        scope: REFRESH_USER_IP_SCOPE,
+        identifier: pairIdentifier(userId, ip),
+        capacity: this.env.get('AUTH_REFRESH_USER_IP_BURST'),
+        windowMs: this.env.get('AUTH_REFRESH_USER_IP_WINDOW_SECONDS') * 1000,
+        cost: -1,
+      },
+    ]);
+    await this.chargeUnverifiedRefresh(clientIp);
+  }
+
+  /**
    * After a session has actually been issued: give back exactly what `admit()` charged (`charge`), clear that
    * (email, IP)'s own bucket and remember the address as known for the generation it was charged under (exempt from the
    * account-wide ceiling). Best effort — the sign-in has already succeeded; a Redis failure here only means the address
@@ -383,6 +450,28 @@ export class LoginAttemptLimiterService {
       retryAfter: UNAVAILABLE_RETRY_AFTER_SECONDS,
     });
   }
+}
+
+/** H243: the Redis scopes of the two sign-in renewal buckets (exposed for tests). */
+export const REFRESH_USER_IP_SCOPE = 'refresh-user-ip';
+export const REFRESH_UNVERIFIED_IP_SCOPE = 'refresh-unverified-ip';
+
+/**
+ * H243: the one 429 both renewal buckets answer with: the same code and wording whichever bucket was short, so the
+ * answer never says which one (the client only needs to know when to retry). `retryAfter` becomes the Retry-After header
+ * (AuthController.withRetryAfter).
+ */
+function refreshRateLimited(retryAfterMs: number): HttpException {
+  const retryAfter = Math.max(1, Math.ceil(retryAfterMs / 1000));
+  return new HttpException(
+    {
+      statusCode: HttpStatus.TOO_MANY_REQUESTS,
+      code: 'REFRESH_RATE_LIMITED',
+      message: `Too many sign-in renewals. Please try again in ${retryAfter} second${retryAfter === 1 ? '' : 's'}.`,
+      retryAfter,
+    },
+    HttpStatus.TOO_MANY_REQUESTS,
+  );
 }
 
 /** The (email, IP) pair key. The IP comes from `resolveClientIp` (TRUSTED_PROXY_CIDRS-aware). */

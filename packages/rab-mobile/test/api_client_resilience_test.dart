@@ -152,6 +152,43 @@ void main() {
       }
     });
 
+    test('H243 venue Wi-Fi: a refresh answered 429 carries the server\'s Retry-After, signs nobody out and is sent once', () async {
+      var refreshes = 0;
+      final client = MockClient((request) async {
+        if (request.url.path.endsWith('/auth/refresh')) {
+          refreshes++;
+          return http.Response(jsonEncode({'code': 'REFRESH_RATE_LIMITED', 'retryAfter': 12}), 429, headers: {'retry-after': '12'});
+        }
+        return http.Response('{}', 401);
+      });
+      final api = ApiClient(httpClient: client);
+      var expired = 0;
+      api.onSessionExpired = () => expired++;
+      await api.storeTokens('access-1', 'refresh-1');
+      final e = await api.get('/offers/mine').then<ApiException?>((_) => null, onError: (Object e) => e as ApiException);
+      expect(e!.statusCode, 429, reason: 'a slowed-down renewal is "wait", never a 401 sign-out');
+      expect(e.retryAfter, const Duration(seconds: 12), reason: 'before H243 a refresh 429 dropped the server\'s wait');
+      expect(e.retryAfterSeconds, 12);
+      expect(e.message, 'Too many requests. Please try again in 1 minute.');
+      expect(refreshes, 1, reason: 'one refresh per request: a 429 never loops refreshes');
+      expect(expired, 0);
+      expect(await api.getRefreshToken(), 'refresh-1');
+      expect(await api.getAccessToken(), 'access-1');
+    });
+
+    test('H243: a refresh 429 without Retry-After keeps the tokens and leaves the wait to the caller (no guess)', () async {
+      final client = MockClient((request) async {
+        if (request.url.path.endsWith('/auth/refresh')) return http.Response('"ThrottlerException: Too Many Requests"', 429);
+        return http.Response('{}', 401);
+      });
+      final api = ApiClient(httpClient: client);
+      await api.storeTokens('access-1', 'refresh-1');
+      final e = await api.get('/offers/mine').then<ApiException?>((_) => null, onError: (Object e) => e as ApiException);
+      expect(e!.statusCode, 429);
+      expect(e.retryAfter, isNull);
+      expect(await api.getRefreshToken(), 'refresh-1');
+    });
+
     test('429 is unchanged: Retry-After and the minutes message', () async {
       final e = await failure(429, {'retry-after': '90'});
       expect(e.retryAfter, const Duration(seconds: 90));

@@ -589,21 +589,7 @@ class ApiClient {
       );
     }
 
-    if (res.statusCode == 429) {
-      // The throttler's own body is a bare JSON string ("ThrottlerException:
-      // Too Many Requests"), not the {message, error, statusCode} shape
-      // every other error response uses — worth a friendlier message on its
-      // own account rather than falling through to _extractMessage.
-      final sent = parseRetryAfter(res.headers['retry-after'])?.inSeconds;
-      final seconds = sent ?? 60;
-      final minutes = ((seconds + 59) ~/ 60).clamp(1, 100000);
-      throw ApiException(
-        429,
-        'Too many requests. Please try again in $minutes ${minutes == 1 ? 'minute' : 'minutes'}.',
-        retryAfterSeconds: seconds,
-        retryAfter: sent == null ? null : Duration(seconds: sent),
-      );
-    }
+    if (res.statusCode == 429) throw _rateLimited(res);
     if (res.statusCode >= 400) {
       throw ApiException(
         res.statusCode,
@@ -674,6 +660,21 @@ class ApiClient {
     throw ApiException(401, 'Your session has expired. Please sign in again.');
   }
 
+  /// A 429, from any route or from `/auth/refresh`. The throttler's own body is a bare JSON string ("ThrottlerException:
+  /// Too Many Requests"), not the {message, error, statusCode} shape every other error response uses, so the message is
+  /// authored here. [ApiException.retryAfter] is the server's own `Retry-After` (null when absent or unreadable).
+  ApiException _rateLimited(http.Response res) {
+    final sent = parseRetryAfter(res.headers['retry-after'])?.inSeconds;
+    final seconds = sent ?? 60;
+    final minutes = ((seconds + 59) ~/ 60).clamp(1, 100000);
+    return ApiException(
+      429,
+      'Too many requests. Please try again in $minutes ${minutes == 1 ? 'minute' : 'minutes'}.',
+      retryAfterSeconds: seconds,
+      retryAfter: sent == null ? null : Duration(seconds: sent),
+    );
+  }
+
   Future<bool> _refreshAccessToken() {
     return _refreshInFlight ??= _doRefresh().whenComplete(
       () => _refreshInFlight = null,
@@ -702,6 +703,9 @@ class ApiClient {
       throw ApiTimeoutException('The connection timed out. Check your connection and try again.');
     }
     if (res.statusCode == 401 || res.statusCode == 403) return false;
+    // H243: a renewal slowed down by the server (the venue Wi-Fi limits) says when to come back: the same 429 the request
+    // path throws, carrying the server's Retry-After. Never a sign-out: the tokens are kept for the retry.
+    if (res.statusCode == 429) throw _rateLimited(res);
     if (res.statusCode >= 400) {
       throw ApiException(
         res.statusCode,

@@ -69,6 +69,15 @@ function requestMeta(request: AuthenticatedRequest, trustedProxyCidrs: readonly 
  */
 const AUTH_THROTTLE = { default: { limit: 5, ttl: 60_000 } };
 
+/**
+ * H243 (owner 2027-01-02 05:30, venue Wi-Fi): sign-in renewal's per-address CEILING, counted by the guard before any
+ * database read (the exact client address, `@RateLimitRequired`: Redis down ⇒ 503). 900 phones behind one venue
+ * address renew ~30 a minute and several hundred in the minute after a break; 600 fits them and bounds the hash lookups
+ * one address can cause to 10 a second. The real per-person and unverified limits (5 a minute each) are charged by
+ * `AuthService.refresh` right after the token lookup (LoginAttemptLimiterService.admitRefresh / chargeUnverifiedRefresh).
+ */
+export const REFRESH_ADDRESS_CEILING = { default: { limit: 600, ttl: 60_000 } };
+
 /** Per IP, on top of the per-challenge (AUTH_MFA_CHALLENGE_MAX_ATTEMPTS) and per-user (AUTH_MFA_USER_ATTEMPTS_*) limits. */
 const MFA_CHALLENGE_THROTTLE = { default: { limit: 10, ttl: 60_000 } };
 
@@ -377,7 +386,7 @@ export class AuthController {
 
   @Post('refresh')
   @HttpCode(HttpStatus.OK)
-  @Throttle(AUTH_THROTTLE)
+  @Throttle(REFRESH_ADDRESS_CEILING)
   @RateLimitRequired()
   @UseGuards(RefreshRequestProvenanceGuard)
   async refresh(
@@ -397,7 +406,10 @@ export class AuthController {
     if (!presentedToken) {
       throw new UnauthorizedException('Invalid refresh token');
     }
-    const result = await this.authService.refresh(presentedToken, requestMeta(request, this.env.trustedProxyCidrs), this.requestedApplication(request));
+    // H243: the renewal limiter's 429 and fail-closed 503 carry their wait as the Retry-After header (the phone apps wait it).
+    const result = await this.withRetryAfter(response, () =>
+      this.authService.refresh(presentedToken, requestMeta(request, this.env.trustedProxyCidrs), this.requestedApplication(request)),
+    );
     const body = this.respondWithTokens(request, response, result);
     if (fromCookie && !this.isMobile(request) && this.cookieMode.hostPrefix) {
       // The sid of the session whose refresh token this browser just presented and this process accepted (A10: renewed, not

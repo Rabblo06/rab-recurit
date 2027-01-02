@@ -1,4 +1,4 @@
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, HttpException, ServiceUnavailableException } from '@nestjs/common';
 import { PasswordResetTokenPurpose } from '@rab/shared';
 import { EntityManager } from 'typeorm';
 
@@ -50,6 +50,10 @@ function harness(
     orgPasswordEnabled?: boolean;
     platformAdmin?: boolean;
     orgSuspended?: boolean;
+    /** H243: the presented refresh token matches no stored row. */
+    lookupMiss?: boolean;
+    /** H243: what the renewal limiter's admitRefresh does (default: admits). */
+    admitRefresh?: () => Promise<void>;
   } = {},
 ) {
   const roles = opts.roles ?? ['staff'];
@@ -150,7 +154,7 @@ function harness(
         sql.includes('auth_find_refresh_token_org') ||
         sql.includes('auth_find_password_reset_token_org')
       )
-        return [{ organisationId: ORG, userId: USER }];
+        return opts.lookupMiss && sql.includes('auth_find_refresh_token_org') ? [] : [{ organisationId: ORG, userId: USER }];
       return [];
     }),
   };
@@ -194,10 +198,21 @@ function harness(
   };
   // Twenty parity (row 6): resetPassword refills the sign-in limiter AFTER its transaction. Records whether it was still open.
   const refillCalls: Array<{ email: string; ip: string | undefined; inTransaction: boolean }> = [];
+  // H243: the renewal limiter's calls, in order, with whether a transaction was open at the time.
+  const limiterCalls: Array<{ call: string; args: unknown[]; inTransaction: boolean; transactionsSoFar: number }> = [];
+  const record = (call: string) => (...args: unknown[]) => {
+    limiterCalls.push({ call, args, inTransaction, transactionsSoFar: transactions });
+  };
   const loginLimiter = {
     refillAfterPasswordReset: jest.fn(async (email: string, ip: string | undefined) => {
       refillCalls.push({ email, ip, inTransaction });
     }),
+    admitRefresh: jest.fn(async (...args: unknown[]) => {
+      record('admitRefresh')(...args);
+      if (opts.admitRefresh) await opts.admitRefresh();
+    }),
+    chargeUnverifiedRefresh: jest.fn(async (...args: unknown[]) => record('chargeUnverifiedRefresh')(...args)),
+    refuseMatchedRefresh: jest.fn(async (...args: unknown[]) => record('refuseMatchedRefresh')(...args)),
   };
   const auth = new AuthService(
     dataSource as never,
@@ -232,6 +247,8 @@ function harness(
     isPlatformAdminTx,
     getEffective,
     refillCalls,
+    limiterCalls,
+    tenantContext,
     transactions: () => transactions,
   };
 }
@@ -273,6 +290,48 @@ describe('auth flows never ask the pool for a second connection while holding on
         h.auth.refresh('presented-refresh-token', {} as never),
       ).resolves.toMatchObject({ accessToken: 'access-jwt' });
       expect(h.isPlatformAdmin).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('H243: the sign-in renewal limit (venue Wi-Fi)', () => {
+    const meta = { userAgent: 'jest', ip: '203.0.113.9' } as never;
+
+    it('a matched token is charged ONCE per (address, the row\'s user), after the lookup, before any transaction or renewal', async () => {
+      const h = harness();
+      await expect(h.auth.refresh('presented-refresh-token', meta)).resolves.toMatchObject({ accessToken: 'access-jwt' });
+      expect(h.limiterCalls).toEqual([{ call: 'admitRefresh', args: [USER, '203.0.113.9'], inTransaction: false, transactionsSoFar: 0 }]);
+    });
+
+    it('denial: a refused renewal limit (429) never opens a transaction, never renews and never charges the unverified bucket', async () => {
+      const limited = new HttpException({ code: 'REFRESH_RATE_LIMITED', retryAfter: 12 }, 429);
+      const h = harness({ admitRefresh: async () => Promise.reject(limited) });
+      await expect(h.auth.refresh('presented-refresh-token', meta)).rejects.toBe(limited);
+      expect(h.tenantContext.runInTenantContext).not.toHaveBeenCalled();
+      expect(h.manager.query).not.toHaveBeenCalled();
+      expect(h.limiterCalls.map((c) => c.call)).toEqual(['admitRefresh']);
+    });
+
+    it('denial: Redis unavailable (503) refuses the renewal before any renewal work (fail closed)', async () => {
+      const unavailable = new ServiceUnavailableException({ code: 'RATE_LIMIT_UNAVAILABLE', retryAfter: 5 });
+      const h = harness({ admitRefresh: async () => Promise.reject(unavailable) });
+      await expect(h.auth.refresh('presented-refresh-token', meta)).rejects.toBe(unavailable);
+      expect(h.tenantContext.runInTenantContext).not.toHaveBeenCalled();
+    });
+
+    it('denial: an unknown token charges only the address\'s unverified bucket and is refused with the same 401 as before', async () => {
+      const h = harness({ lookupMiss: true });
+      await expect(h.auth.refresh('made-up-token', meta)).rejects.toThrow('Invalid refresh token');
+      expect(h.limiterCalls.map((c) => [c.call, c.args])).toEqual([['chargeUnverifiedRefresh', ['203.0.113.9']]]);
+      expect(h.tenantContext.runInTenantContext).not.toHaveBeenCalled();
+    });
+
+    it('denial: a matched token that is then refused (suspended organisation) gives the user token back and charges the unverified bucket', async () => {
+      const h = harness({ orgSuspended: true });
+      await expect(h.auth.refresh('presented-refresh-token', meta)).rejects.toThrow('This organisation has been suspended');
+      expect(h.limiterCalls.map((c) => [c.call, c.args, c.inTransaction])).toEqual([
+        ['admitRefresh', [USER, '203.0.113.9'], false],
+        ['refuseMatchedRefresh', [USER, '203.0.113.9'], false],
+      ]);
     });
   });
 

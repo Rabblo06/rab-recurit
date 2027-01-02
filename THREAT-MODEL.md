@@ -20483,3 +20483,74 @@ payslip was registered. That time is already shown as the document date and vers
   - `requestAsksToClose` token parsing (including `close, upgrade`).
 - **Not in this change:** the AI conversation stream (`ai-conversation.controller.ts`, `@Sse`) goes through the same Nest `SseStream`, so the same fix may be needed there (raised with the lead). The
   experiment's `rt-proxy.mjs` forwards hop-by-hop headers, which a real edge does not.
+
+## 2027-01-02 — H243: sign-in renewal on venue Wi-Fi counts per address + person; unknown and dead tokens per address (owner H243: decision 1 Jan 21:55, design approved 2 Jan 05:30 with all 7 recommendations; branch fix/h243-refresh-rate-limit; no SQL)
+
+- **Before:** `POST /rest/v1/auth/refresh` allowed 5 requests a minute per client address (`AUTH_THROTTLE`), whoever
+  sent them. Access tokens last 30 minutes, so 900 phones behind one venue Wi-Fi need about 30 renewals a minute, and
+  several hundred in the minute after a break. **Actor → action → consequence:** anyone on the same Wi-Fi (or the venue's
+  own honest traffic) → 5 refreshes a minute from that address → every other phone there is refused renewal and, once
+  its access token expires, stops working until the limit clears. #572 deliberately left this route per address (a
+  credential route), so it was not fixed by #572.
+- **After (three limits, all fail closed):**
+  1. **Address ceiling, before any database read:** the route guard allows 600 refreshes a minute per exact client
+     address (`REFRESH_ADDRESS_CEILING`, auth.controller.ts; `@RateLimitRequired` unchanged). It bounds the hash
+     lookups one address can cause to 10 a second.
+  2. **Verified: per (address, person), 5 a minute.** `AuthService.refresh` runs the one hash lookup the renewal already
+     did (`core.auth_find_refresh_token_org`, unchanged, no new query) and, when a stored row matches, charges
+     `LoginAttemptLimiterService.admitRefresh(row user, address)` BEFORE any other work. The user comes from the
+     database row, never from the client. One person on one address keeps exactly the 5 a minute they had.
+  3. **Unverified: per address, 5 a minute.** A value that matches no row (`chargeUnverifiedRefresh`), or a matched
+     row that is then refused with 401/403 (revoked, expired, idle- or absolute-expired, suspended, deleted, wrong
+     application; `refuseMatchedRefresh`: the person's token is given back first, then the address pays), spends one
+     per-address budget. Every guessed, forged or dead value lands on that ONE bucket, so no value buys a fresh counter,
+     and it never touches a verified person's bucket: a junk sender on the venue Wi-Fi cannot lock the venue out.
+  Buckets 2 and 3 are the existing atomic Redis token bucket (`rate-limit/token-bucket.ts`) on the auth-cache client,
+  keyed `crewflow:{env}:login-rate:refresh-(user|unverified)-ip:{sha256}` (no token, user id or address in Redis), with
+  IPv6 grouped by /64 (`limiterIpIdentifier`, as the sign-in limiter and Mastodon do). Sizes are env-validated and can
+  never be loosened in any environment: `AUTH_REFRESH_USER_IP_BURST` / `AUTH_REFRESH_INVALID_IP_BURST` 1–5 (default 5),
+  `AUTH_REFRESH_USER_IP_WINDOW_SECONDS` / `AUTH_REFRESH_INVALID_IP_WINDOW_SECONDS` ≥ 60 (default 60).
+- **Responses:** a limit answers 429 `REFRESH_RATE_LIMITED` with `Retry-After` (same body whichever bucket was short);
+  the ceiling answers the throttler's 429 with its own `Retry-After`. Redis unavailable (either client) answers 503
+  `RATE_LIMIT_UNAVAILABLE`, `Retry-After: 5`, and nothing is renewed or revoked (the limiter runs before `renew()`;
+  the refresh handler now uses `withRetryAfter` so the service's wait reaches the header). A failed unverified charge
+  is also a 503, never "401 without counting". Bypass only through `isRateLimitBypassEnabled` (never in production).
+- **Phone apps:** the Flutter app's renewal now carries the server's `Retry-After` on a 429 (it did only for a 503;
+  `api_client.dart` `_rateLimited`), keeps the tokens and never signs anyone out. The iPhone app already mapped a
+  renewal 429 to `.rateLimited(retryAfterSeconds:)` with the tokens kept; a test now pins it.
+- **SECURITY TRADE-OFF (owner-approved H243):** the per-address cap on `/auth/refresh` rises from 5 to 600 a minute.
+  *Bought:* phones on one Wi-Fi no longer share 5 renewals, and one person can no longer lock a venue out.
+  *Kept:* each person still gets 5 a minute per address; unverified attempts keep 5 a minute per address, now also
+  /64-grouped for IPv6 (stricter than before). *Cost:* at most 600 indexed hash lookups a minute per address for
+  unknown values (each then 429). *Residual:* (a) someone who fills the 600 ceiling from the venue address delays
+  everyone's renewal there (noisy and visible; phones keep their access token until it expires and retry after
+  `Retry-After`); (b) a stolen LIVE refresh token is indistinguishable from its owner and gets 5 a minute per address it
+  is used from, exactly as before (detection: `SESSION_RENEWED_FROM_NEW_CLIENT`); (c) the guard ceiling is keyed by the
+  exact address, not /64 (pre-existing #572 review L-2, a later global fix); (d) a matched token is charged to its
+  person before the renewal decides it is dead and refunded after, so a burst of concurrent dead-token replays can
+  briefly use that person's budget on that address (it returns as the refunds land).
+- **Timing / oracle:** an unknown value costs one lookup and one Redis call before its 401, the same 401 as before; a
+  known value does more work, as before (it tells the caller only about a token it already holds, 2^256 values). No
+  new message distinguishes the buckets.
+- **Reference check (behaviour only, nothing copied):** Twenty (HEAD 2044a6fd) puts no throttle on `renewToken`
+  (`auth.resolver.ts:1246-1258`, now deprecated) and refuses a forged refresh token on its JWT signature before the
+  database (`refresh-token.service.ts:30-49`); Mastodon (`config/initializers/rack_attack.rb`) throttles signed-in API
+  traffic per user and per token, anonymous traffic per /64-masked IP, and has no `/oauth/token` throttle; GitLab's
+  protected paths (10/min per IP) do not include `/oauth/token`, which falls under the general per-IP limit. Crewflow
+  stays stricter than all three.
+- **Tests:** `refresh-rate-limit.integration.spec.ts` (real limits): venue Wi-Fi (three people behind one address, the
+  6th renewal of one is 429 with `Retry-After`, the others renew); a junk sender on the same address is 429 after 5 and
+  every verified person still renews; the unverified budget is per /64 (another address in the /64 refused, another
+  /64 not, a verified person in the /64 renews); a signed-out token spends the address budget, never the person's, and
+  their live session renews 5 times; the ceiling answers the 601st request with 429 before the hash lookup (lookup
+  count unchanged) even for a valid token; a stolen live token from a second address has its own budget; auth-cache
+  Redis gone → 503 `RATE_LIMIT_UNAVAILABLE`, `Retry-After: 5`, no token issued, the refresh token still live.
+  `throttler-redis-outage.integration.spec.ts` (unchanged) still refuses refresh with 503 when the throttler's Redis
+  is down. Unit: `login-attempt-limiter.service.spec.ts` (bucket keys and sizes, /64, no secret in keys, 429 body,
+  refund-then-charge, 503 on a Redis error or odd reply, bypass), `auth.service.single-connection.spec.ts` (charged
+  once after the lookup and before any transaction; a 429 or 503 never renews; an unknown token charges only the
+  unverified bucket; a refused matched token refunds and charges), `env.validation.spec.ts` (defaults; a looser value
+  refuses to boot), Flutter `api_client_resilience_test.dart`, iPhone `NetworkingTests.testRefresh429WithRetryAfterKeepsTheSession`.
+- **Not in this change (recorded for the owner):** first sign-in at a venue has the same shape (`/auth/login` is 5 a
+  minute per address at the guard, plus 50 per 15 minutes per address in the sign-in limiter): a separate go-live item.
+  Self-verifying refresh tokens (Option C, Twenty-style, so a forged value dies before any database read): after go-live.
