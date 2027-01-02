@@ -4,16 +4,18 @@
 # DEPLOY = ONE COMMAND (owner decision 2026-11-11, "deploy exactly like Twenty"):
 #   docker compose pull && docker compose up -d
 # rab-api and rab-worker both run ${CREWFLOW_IMAGE_REPOSITORY}@${CREWFLOW_IMAGE_TAG}: ONE variable, the release's
-# multi-platform INDEX digest (sha256:<64 hex>) from the gated publish-image run. THE RELEASE IS PINNED IN THIS FILE (owner
-# decision 2026-11-12): the default after `:-` is the published, gate-verified release digest, so OpenShip deploys without
-# anyone typing CREWFLOW_IMAGE_TAG; a release bump is a reviewed PR that changes that digest on both lines. OpenShip
-# (or `docker compose`) can override it by setting CREWFLOW_IMAGE_TAG to another sha256 digest. The default is only ever a
-# full digest, never a tag or `latest` (scripts/compose-one-image.cjs refuses anything else; docker-compose.image.yml stays
-# strict with no default). This file never builds: the server always runs an image that passed the image security gate.
+# multi-platform INDEX digest (sha256:<64 hex>) from the gated publish-image run. SINCE H250 THE DIGEST MUST BE SET EXPLICITLY
+# (`${CREWFLOW_IMAGE_TAG:?...}`, no default), as on the DigitalOcean path: the release pinned in this file until H250 (owner
+# decision 2026-11-12) was a pre-H250 image, whose db-setup.sh refuses the admin PG_DATABASE_URL this file now gives it, so
+# that default could only fail closed. Rendering without CREWFLOW_IMAGE_TAG now stops with a clear message instead; the
+# owner sets an H250-or-later release digest (an owner step, never a committed default until the owner pins one). Only ever
+# a full digest, never a tag or `latest` (scripts/compose-one-image.cjs refuses anything else; docker-compose.image.yml is
+# strict in the same way). This file never builds: the server always runs an image that passed the image security gate.
 # Building from source is docker-compose.local-build.yml (LOCAL/DEV ONLY). db-setup runs first (wait, ensure crewflow_owner,
 # migrate, exit 0, H250); the API then registers the job schedulers and becomes healthy; the Worker starts only after that (depends_on rab-api: service_healthy, restart: true —
 # Compose stops the old Worker BEFORE it replaces the API, so an old Worker never runs beside a new API).
-# Rollback: set CREWFLOW_IMAGE_TAG=<previous release digest> (or revert the digest bump on main), then the same command.
+# Rollback: set CREWFLOW_IMAGE_TAG=<previous release digest>, then the same command (a pre-H250 digest needs the pre-H250
+# compose files too: docs/release/OWNER-LOGIN-DEPLOYMENT.md).
 #
 # !!! OPENSHIP CANNOT RUN THIS STACK SAFELY (M0 D11) !!!
 # OpenShip drops `user`, `read_only`, `tmpfs`, `cap_drop`, `security_opt`, `pids_limit`, `env_file` and the `depends_on`
@@ -592,7 +594,7 @@ services:
   # No port, no health check (it exits), never restarted, no depends_on (it waits for the database itself).
   # ---------------------------------------------------------------------------
   db-setup:
-    image: ${CREWFLOW_IMAGE_REPOSITORY:-adhin007/adolphus}@${CREWFLOW_IMAGE_TAG:-sha256:e0558bf31274be070d8392a4017a5399500eacef4af6b44c9543bd35fe20b4df}
+    image: ${CREWFLOW_IMAGE_REPOSITORY:-adhin007/adolphus}@${CREWFLOW_IMAGE_TAG:?CREWFLOW_IMAGE_TAG must be set to an H250-or-later release index digest (sha256:<64 hex>); the pre-H250 images cannot run this file}
     entrypoint: ["./db-setup.sh"]
     environment:
       # H250: THE admin URL (compose.env PG_DATABASE_URL), THIS SERVICE ONLY: your database's admin login (DIRECT host,
@@ -634,7 +636,7 @@ services:
     stop_grace_period: 40s
 
   rab-api:
-    image: ${CREWFLOW_IMAGE_REPOSITORY:-adhin007/adolphus}@${CREWFLOW_IMAGE_TAG:-sha256:e0558bf31274be070d8392a4017a5399500eacef4af6b44c9543bd35fe20b4df}
+    image: ${CREWFLOW_IMAGE_REPOSITORY:-adhin007/adolphus}@${CREWFLOW_IMAGE_TAG:?CREWFLOW_IMAGE_TAG must be set to an H250-or-later release index digest (sha256:<64 hex>); the pre-H250 images cannot run this file}
     # DB-SETUP PID 1 (lead decision 2026-11-12, owner requirement #5): api-prestart.sh is the ENTRYPOINT (PID 1; no command,
     # no compose init). It runs the refusals (this service never receives a PG_ADMIN_URL value, pinned ""), the
     # runtime-isolation check, takes PG_DATABASE_URL (the crewflow_owner URL) from the environment, runs the migrate child and
@@ -737,7 +739,7 @@ services:
   # provisioning). Never migrates, only consumes the job schedulers; starts after a healthy API and Redis.
   rab-worker:
     # O1: the SAME image variable as rab-api (one release, one digest), a different command.
-    image: ${CREWFLOW_IMAGE_REPOSITORY:-adhin007/adolphus}@${CREWFLOW_IMAGE_TAG:-sha256:e0558bf31274be070d8392a4017a5399500eacef4af6b44c9543bd35fe20b4df}
+    image: ${CREWFLOW_IMAGE_REPOSITORY:-adhin007/adolphus}@${CREWFLOW_IMAGE_TAG:?CREWFLOW_IMAGE_TAG must be set to an H250-or-later release index digest (sha256:<64 hex>); the pre-H250 images cannot run this file}
     # worker-start.sh is the ENTRYPOINT (PID 1): the refusals (this service never receives a PG_ADMIN_URL value, pinned
     # ""), PG_DATABASE_URL (the crewflow_owner URL) from the environment, then `exec /sbin/tini -s -- node
     # packages/rab-worker/dist/main.js`. tini is PID 1 (the Worker's watchdog SIGKILL, ignored by the kernel for PID 1, still

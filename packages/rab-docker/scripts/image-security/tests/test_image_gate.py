@@ -835,23 +835,26 @@ if __name__ == '__main__':
 
 
 class CredentialMountDir(unittest.TestCase):
-    """Credential mount points must be empty in the image. Owner decision 2026-11-18 (Twenty's way): db-setup's volume is
-    retired (rab-api and rab-worker read PG_DATABASE_URL from their environment), so the policy names none; the rule stays
-    for any future one."""
+    """H250: db-setup's crewflow-db-target hand-over volume is mounted at /run/crewflow/db-target. The mount point must
+    exist in the image owned by 1000 without group/other write (writable_dirs), and be EMPTY (a baked-in file would seed
+    a fresh volume with a planted database address)."""
 
-    def test_policy_names_no_credential_mount_point_since_the_setup_volume_is_retired(self):
-        dirs = g.role_policy('image')['credential_mount_dirs']
-        self.assertIsInstance(dirs, list)
-        self.assertNotIn('/run/crewflow/db-target', dirs)
-        self.assertEqual(dirs, [])
+    def test_policy_names_the_hand_over_mount_point_empty_and_owned_by_1000(self):
+        rp = g.role_policy('image')
+        self.assertEqual(rp['credential_mount_dirs'], ['/run/crewflow/db-target'])
+        self.assertEqual(rp['writable_dirs'].get('/run/crewflow/db-target'), 1000)
+        # The other runtime data directories are unchanged.
+        for d in ('/app/storage', '/tmp/crewflow-jobs', '/run/crewflow-health/jobs'):
+            self.assertEqual(rp['writable_dirs'].get(d), 1000, d)
 
     def test_a_file_under_the_mount_point_fails_and_the_empty_directory_passes(self):
         dirs = ['/run/crewflow/db-target']
         self.assertEqual(g.credential_dir_problems({'/run/crewflow/db-target': None, '/run/crewflow': None}, dirs), [])
-        problems = g.credential_dir_problems({'/run/crewflow/db-target': None, '/run/crewflow/db-target/owner-password': None,
+        problems = g.credential_dir_problems({'/run/crewflow/db-target': None, '/run/crewflow/db-target/target.json': None,
                                               '/run/crewflow/db-target-other/x': None}, dirs)
         self.assertEqual(len(problems), 1)
-        self.assertIn('/run/crewflow/db-target/owner-password', problems[0])
+        self.assertIn('/run/crewflow/db-target/target.json', problems[0])
+        self.assertIn('volume mount point /run/crewflow/db-target', problems[0])
 
 
 class NativeAddonsSmoke(unittest.TestCase):

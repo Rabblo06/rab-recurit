@@ -4,7 +4,7 @@
 # the "Compose file" card -> "Path to your compose file" = packages/rab-docker/docker-compose.external-db.yml, and "Scan".
 #
 # STANDALONE: this file includes nothing (OpenShip parses compose files itself and ignores `include:`) and needs no other
-# file. It is docker-compose.production.yml word for word (every service, every value, the pinned release digest, #430's
+# file. It is docker-compose.production.yml word for word (every service, every value, the required CREWFLOW_IMAGE_TAG (no default since H250), #430's
 # Redis set-up, NOTIFICATION_UNREAD_CACHE_ENABLED default true since 1 Jan 2027), WITHOUT the bundled database:
 #   - no `db` service and no crewflow-db-data volume (production.yml has them through docker-compose.bundled-db.yml);
 #   - no crewflow-db-ca volume (the bundled db's CA) and no mount of it, and no internal crewflow-db network (3.4: both are
@@ -498,12 +498,8 @@ services:
   # No port, no health check (it exits), never restarted, no depends_on (it waits for the database itself).
   # ---------------------------------------------------------------------------
   db-setup:
-    image: ${CREWFLOW_IMAGE_REPOSITORY:-adhin007/adolphus}@${CREWFLOW_IMAGE_TAG:-sha256:e0558bf31274be070d8392a4017a5399500eacef4af6b44c9543bd35fe20b4df}
+    image: ${CREWFLOW_IMAGE_REPOSITORY:-adhin007/adolphus}@${CREWFLOW_IMAGE_TAG:?CREWFLOW_IMAGE_TAG must be set to an H250-or-later release index digest (sha256:<64 hex>); the pre-H250 images cannot run this file}
     entrypoint: ["./db-setup.sh"]
-    volumes:
-      # H250: the hand-over (the database address only: no login, no password). Read-write HERE ONLY; rab-api and rab-worker
-      # mount it read-only and build their own crewflow_owner URL from it and APP_SECRET.
-      - crewflow-db-target:/run/crewflow/db-target
     environment:
       # H250: THE admin URL (compose.env PG_DATABASE_URL), THIS SERVICE ONLY: your database's admin login (DIRECT host,
       # sslmode=verify-full), or, unset, the bundled db's superuser built from PG_DATABASE_PASSWORD (db-setup.sh refuses an
@@ -523,6 +519,10 @@ services:
       PG_SSL_CA_CERT: ${PG_SSL_CA_CERT:-}
       NODE_ENV: production
       RAB_RUNTIME_ENV: production
+    volumes:
+      # H250: the hand-over (the database address only: no login, no password). Read-write HERE ONLY; rab-api and rab-worker
+      # mount it read-only and build their own crewflow_owner URL from it and APP_SECRET.
+      - crewflow-db-target:/run/crewflow/db-target
 
     restart: "no"
     logging: *logging
@@ -537,7 +537,7 @@ services:
     stop_grace_period: 40s
 
   rab-api:
-    image: ${CREWFLOW_IMAGE_REPOSITORY:-adhin007/adolphus}@${CREWFLOW_IMAGE_TAG:-sha256:e0558bf31274be070d8392a4017a5399500eacef4af6b44c9543bd35fe20b4df}
+    image: ${CREWFLOW_IMAGE_REPOSITORY:-adhin007/adolphus}@${CREWFLOW_IMAGE_TAG:?CREWFLOW_IMAGE_TAG must be set to an H250-or-later release index digest (sha256:<64 hex>); the pre-H250 images cannot run this file}
     # DB-SETUP PID 1 (lead decision 2026-11-12, owner requirement #5): api-prestart.sh is the ENTRYPOINT (PID 1; no command,
     # no compose init). It runs the refusals (this service never receives a PG_ADMIN_URL value, pinned ""), the
     # runtime-isolation check, takes PG_DATABASE_URL (the crewflow_owner URL) from the environment, runs the migrate child and
@@ -545,12 +545,12 @@ services:
     # Owner CLI one-offs: `docker compose run --rm --no-deps rab-api node packages/rab-server/dist/command/main.js <command>`
     # (the same refusals and the same PG_DATABASE_URL, then the command, nothing else).
     entrypoint: ["./api-prestart.sh"]
+    ports:
+      - "${CREWFLOW_API_BIND:-127.0.0.1}:${CREWFLOW_API_HOST_PORT:-3000}:3000"
     volumes:
       # H250: db-setup's hand-over (the database address only), read-only: the entrypoint builds the crewflow_owner URL from
       # it and APP_SECRET.
       - crewflow-db-target:/run/crewflow/db-target:ro
-    ports:
-      - "${CREWFLOW_API_BIND:-127.0.0.1}:${CREWFLOW_API_HOST_PORT:-3000}:3000"
     environment:
       # REQUIRED and OPTIONAL: the shared lists above (identical on rab-worker).
       <<: [*required-env, *optional-env]
@@ -637,17 +637,17 @@ services:
   # provisioning). Never migrates, only consumes the job schedulers; starts after a healthy API and Redis.
   rab-worker:
     # O1: the SAME image variable as rab-api (one release, one digest), a different command.
-    image: ${CREWFLOW_IMAGE_REPOSITORY:-adhin007/adolphus}@${CREWFLOW_IMAGE_TAG:-sha256:e0558bf31274be070d8392a4017a5399500eacef4af6b44c9543bd35fe20b4df}
+    image: ${CREWFLOW_IMAGE_REPOSITORY:-adhin007/adolphus}@${CREWFLOW_IMAGE_TAG:?CREWFLOW_IMAGE_TAG must be set to an H250-or-later release index digest (sha256:<64 hex>); the pre-H250 images cannot run this file}
     # worker-start.sh is the ENTRYPOINT (PID 1): the refusals (this service never receives a PG_ADMIN_URL value, pinned
     # ""), PG_DATABASE_URL (the crewflow_owner URL) from the environment, then `exec /sbin/tini -s -- node
     # packages/rab-worker/dist/main.js`. tini is PID 1 (the Worker's watchdog SIGKILL, ignored by the kernel for PID 1, still
     # works). NO compose `init: true` (compose-owner-login.cjs refuses it).
     entrypoint: ["./worker-start.sh"]
+    working_dir: /app
     volumes:
       # H250: db-setup's hand-over (the database address only), read-only: the entrypoint builds the crewflow_owner URL from
       # it and APP_SECRET.
       - crewflow-db-target:/run/crewflow/db-target:ro
-    working_dir: /app
     user: "1000:1000"
     read_only: true
     cap_drop: [ALL]

@@ -774,7 +774,7 @@ BEGIN; ${ctx(f.orgId, wsOwn)} SELECT count(*) FROM core.stored_file WHERE id = '
 
   await step('M15', 'Worker health: the jobs-only per-instance check passes (health script exit 0)', async () => {
     await waitFor('rab-worker healthy', () => healthOf('rab-worker') === 'healthy', 240_000, 3000);
-    const h = execAs('rab-worker', '1000:1000', 'env CREWFLOW_PROVISIONER_ENABLED=false node /opt/crewflow-bundle/worker-bundle-health.cjs; echo exit=$?');
+    const h = execAs('rab-worker', '1000:1000', 'node /opt/crewflow-bundle/worker-bundle-health.cjs; echo exit=$?');
     write(h.out);
     assert(/exit=0/.test(h.out), 'health script failed');
     return 'healthy';

@@ -8,7 +8,7 @@
 # so a project directory elsewhere must hold an identical copy of this file. The service text below is word for word the
 # `db` of docker-compose.yml (dev) and docker-compose.qa.yml (QA): scripts/compose-credential-isolation.cjs compares them.
 # This file holds only `db` and crewflow-db-data. The CA volume crewflow-db-ca and the internal crewflow-db network stay
-# in the including file, because db-setup, db-harden, rab-api and rab-worker use them too.
+# in the including file, because db-setup, rab-api and rab-worker use them too (db-harden is merged into db-setup, H250).
 # docker-compose.external-db.yml (OpenShip with your own database, e.g. Neon) is a STANDALONE copy of
 # docker-compose.production.yml without any of these: no db, no include:, no crewflow-db-data / crewflow-db-ca volume and
 # no crewflow-db network (3.3 / 3.4).
@@ -29,7 +29,8 @@ services:
   # ---------------------------------------------------------------------------
   # db — the BUNDLED PostgreSQL (DB-SETUP, owner decisions D1 a / D3 / D4; like Twenty's `db`). The default database (mode a):
   # the client sets only PG_DATABASE_PASSWORD (its superuser password, `openssl rand -hex 32`: letters and digits only, it is
-  # interpolated into db-setup's bundled admin URL). Never published, on the internal crewflow-db network only.
+  # interpolated into db-setup's bundled admin URL, the bundled path only) and APP_SECRET (H250: db-setup derives the
+  # crewflow_owner password from it). Never published, on the internal crewflow-db network only.
   # TLS (D1 a): on the first start (and whenever the certificate is missing, invalid or within 30 days of expiry) the
   # entrypoint below creates its OWN CA and a server certificate for the name `db` (EC P-256, 10 years) with the image's
   # openssl; the CA's private key is deleted right after signing, so nothing can issue another certificate for `db`. The
@@ -41,8 +42,9 @@ services:
   # the cluster's own, unused, file). Even a process inside this container needs the password (`docker compose exec -e PGPASSWORD db psql -U postgres -d crewflow`, PGPASSWORD = PG_DATABASE_PASSWORD).
   # pg_isready (the health check) does not authenticate. The image reads the superuser password ONLY when the data volume is
   # empty (first start): changing PG_DATABASE_PASSWORD later does not change it (ALTER ROLE postgres PASSWORD ... first).
-  # YOUR OWN DATABASE (like Twenty's Helm db.enabled=false): CREWFLOW_BUNDLED_DB=0, PG_DATABASE_URL (the crewflow_owner
-  # URL) and, to have db-setup create crewflow_owner, PG_ADMIN_URL (its admin URL); direct host, sslmode require, verify-ca or verify-full, all verified fully. This service then gets 0 replicas and never starts, and PG_DATABASE_PASSWORD is NOT needed
+  # YOUR OWN DATABASE (like Twenty's Helm db.enabled=false; H250): CREWFLOW_BUNDLED_DB=0, PG_DATABASE_URL = its ADMIN URL
+  # (db-setup only; it creates crewflow_owner, password derived from APP_SECRET), direct host, sslmode require, verify-ca or
+  # verify-full, all verified fully. PG_ADMIN_URL is retired. This service then gets 0 replicas and never starts, and PG_DATABASE_PASSWORD is NOT needed
   # (owner decision 2026-11-17: no dummy password): it is required only while this db runs, which its entrypoint, db-setup
   # and the env-file lint / --environment preflight check (a compose `:?` cannot depend on CREWFLOW_BUNDLED_DB).
   # Image: postgres:16 (Debian, 16.16), by its multi-platform index digest. CREWFLOW_POSTGRES_IMAGE may name a Debian

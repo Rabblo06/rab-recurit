@@ -3,9 +3,9 @@
  * Crewflow Worker — per-instance health of the ONE Worker process (the ordinary jobs role).
  *
  * One-URL plan §1 B6 (Stream 2): the retired provisioner role is gone from this check. CREWFLOW_PROVISIONER_ENABLED is
- * IGNORED here (any value, or none): the committed compose files still put `env CREWFLOW_PROVISIONER_ENABLED=false` on the
- * check command, because an older pinned image's copy of this script expects a provisioner heartbeat when the flag is
- * unset; that prefix comes off the compose files once the pinned release ships this version. Run as
+ * IGNORED here (any value, or none). H250 (C5): the `env CREWFLOW_PROVISIONER_ENABLED=false` prefix an older pinned image's
+ * copy of this script needed is gone from every committed compose file that runs this build (a pre-H250 image cannot run
+ * under them: its db-setup.sh refuses the admin PG_DATABASE_URL first); no committed compose file keeps it. Run as
  * `node /opt/crewflow-bundle/worker-bundle-health.cjs` (exit 0 healthy, 1 not).
  *
  * Source of truth: the per-instance heartbeat file each child writes (packages/rab-worker/src/core/runtime/

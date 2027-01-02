@@ -2,14 +2,21 @@
 /*
  * Shell-level tests for the API start: packages/rab-docker/rab/api-prestart.sh (the image's API command since Phase B P7)
  * and packages/rab-docker/rab/start.sh (retired as a migrating entrypoint; now only delegates to api-prestart.sh), for
- * the Worker start, packages/rab-docker/rab/worker-start.sh, and for the one-shot packages/rab-docker/rab/db-setup.sh
- * (owner decision 2026-11-18, Twenty's way: rab-api and rab-worker read PG_DATABASE_URL, the crewflow_owner URL, from their
- * environment; only db-setup holds an admin login; there is no target file, password file, setup volume or derive step).
+ * the Worker start, packages/rab-docker/rab/worker-start.sh, and for the one-shot packages/rab-docker/rab/db-setup.sh.
+ * H250 (owner decision 2027-01-02 05:55, database setup the Twenty Helm way, ONE start-up job): db-setup alone receives the
+ * ADMIN URL (its PG_DATABASE_URL) and APP_SECRET; it waits, runs the migrate child (crewflow_owner with the password derived
+ * from APP_SECRET, the migrations, CREATEROLE removed, db:doctor) and writes ONE credential-free line, the database address,
+ * to /run/crewflow/db-target/target (the crewflow-db-target volume). rab-api and rab-worker mount it read-only, build their
+ * own crewflow_owner URL from it and APP_SECRET (owner-url-from-target.js), and refuse an admin URL.
  *
  * Runs the REAL scripts with the image's shell (BusyBox sh in node:24-alpine, same base as the production image) inside a
  * throwaway container per case. Every node entrypoint they could call is replaced by a stub mounted at its real path,
  * INCLUDING the migration entrypoints (setup-db.js, deploy-prepare.js, the retired prestart-migrate.js) and the
- * bootstrap-admin command, so the tests prove the API start never runs any of them. No database, no network, no secrets.
+ * bootstrap-admin command, so the tests prove the API start never runs any of them. The two hand-over scripts are NOT
+ * stubbed: owner-url-from-target.ts and write-db-target.ts are bundled from the repository with its esbuild and mounted at
+ * their image paths (with the pure-JavaScript pg / pg-connection-string packages their URL policy resolves), so every
+ * hand-over case runs the image's own validation. No database, no network, no secrets. Needs Docker and `yarn install`
+ * (CI: ci-security.yaml deployment-config).
  *
  * Usage: node packages/rab-docker/rab/api-prestart-test/run-prestart-shell-tests.cjs
  */
@@ -29,6 +36,47 @@ const SCRIPTS_DIR = '/app/packages/rab-server/dist/database/typeorm/scripts';
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'crewflow-prestart-'));
 const stubs = path.join(work, 'stubs');
 fs.mkdirSync(stubs);
+
+// H250: the REAL hand-over scripts, bundled (one CommonJS file each; db-target.ts, one-url.ts and the URL policy are pure).
+// pg-url-policy.ts loads pg-connection-string through the installed pg (require.resolve at run time), so pg and
+// pg-connection-string are mounted read-only at /app/node_modules. Fail closed without esbuild: never a silent stand-in.
+const REPO = path.resolve(__dirname, '..', '..', '..', '..');
+const OWNER_URL_FROM_TARGET = `${SCRIPTS_DIR}/owner-login/owner-url-from-target.js`;
+const WRITE_DB_TARGET = `${SCRIPTS_DIR}/owner-login/write-db-target.js`;
+const DB_TARGET_DIR = '/run/crewflow/db-target';
+const bundles = path.join(work, 'bundles');
+fs.mkdirSync(bundles);
+let esbuild;
+try {
+  esbuild = require(require.resolve('esbuild', { paths: [REPO] }));
+} catch {
+  console.log('FAIL | the repository esbuild is required to bundle the real hand-over scripts (run yarn install)');
+  process.exit(1);
+}
+for (const name of ['owner-url-from-target', 'write-db-target']) {
+  esbuild.buildSync({
+    entryPoints: [path.join(REPO, 'packages/rab-server/src/database/typeorm/scripts/owner-login', `${name}.ts`)],
+    bundle: true, platform: 'node', target: 'node20', format: 'cjs', logLevel: 'error', outfile: path.join(bundles, `${name}.js`),
+  });
+}
+// The package directory of an installed package, from its main entry (pg-connection-string's "exports" hides package.json).
+const packageDir = (name, from) => {
+  let d = path.dirname(require.resolve(name, { paths: [from] }));
+  while (path.basename(d) !== name && path.dirname(d) !== d) d = path.dirname(d);
+  if (path.basename(d) !== name) throw new Error(`the package directory of ${name} was not found`);
+  return d;
+};
+const PG_DIR = packageDir('pg', REPO);
+const PG_CS_DIR = packageDir('pg-connection-string', PG_DIR);
+// A stand-in for owner-url-from-target.js, ONLY for the shell's own shape check (cases 16f): prints /ctl/ownerurl-out and
+// exits with /ctl/ownerurl (default 0).
+fs.writeFileSync(path.join(stubs, 'ownerurlstub.js'), `
+const fs = require('fs');
+const read = (f, d) => { try { return fs.readFileSync(f, 'utf8'); } catch { return d; } };
+console.error('STUB ownerurlstub argv=' + (process.argv.slice(2).join('|') || '-'));
+process.stdout.write(read('/ctl/ownerurl-out', ''));
+process.exit(Number(read('/ctl/ownerurl', '0').trim()));
+`);
 // Each stub reports the environment it actually received, from the kernel's view, then exits with the code in /ctl/<name>.
 // DB-SETUP: also the CA path it got, whether the ADMIN sentinel is in its own kernel environment (admin=) and in PID 1's
 // (admin1=; in this harness PID 1 is the script itself until it execs) — present|absent, the value is never printed — and
@@ -104,13 +152,15 @@ try { fs.writeFileSync('/tmp/migrate-attempts', String(n)); } catch {}
 const seq = read('/ctl/migrate-seq', '0').split(',');
 const code = Number(seq[Math.min(n, seq.length) - 1]);
 const url = require('crypto').createHash('sha256').update(process.env.PG_DATABASE_URL || '').digest('hex').slice(0, 12);
-console.log('STUB twentymigrate attempt=' + n + ' approval=' + (process.env.CREWFLOW_MIGRATION_APPROVED || '') + ' url=' + url + ' self=' + keys('/proc/self/environ').join(','));
+const login = (() => { try { return decodeURIComponent(new URL(process.env.PG_DATABASE_URL || '').username) || '-'; } catch { return '-'; } })();
+console.log('STUB twentymigrate attempt=' + n + ' approval=' + (process.env.CREWFLOW_MIGRATION_APPROVED || '') + ' url=' + url + ' login=' + login + ' ca=' + (process.env.PG_SSL_CA_CERT_PATH || '-') + ' argv=' + (process.argv.slice(2).join('|') || '-') + ' self=' + keys('/proc/self/environ').join(','));
 const result = read('/ctl/migrate-result', '');
 if (result) console.log('TWENTY_MIGRATE_RESULT ' + result);
 process.exit(code);
 `);
 
-// Security review of #493, L1: the start scripts' one-URL swap helper. Like the real one (one-url-owner-url.ts) it reads the
+// RETIRED by H250 (the start scripts no longer swap an admin URL): still mounted at its old path so cases 16c / 16f2 can
+// prove it never runs. Security review of #493, L1: the start scripts' one-URL swap helper. Like the real one (one-url-owner-url.ts) it reads the
 // environment only and prints exactly `<sha256 of the admin URL>:<the crewflow_owner URL>` on stdout; here the password is
 // a fixed stand-in (the real one is derived from APP_SECRET). /ctl/oneurlowner forces a refusal exit code; /ctl/oneurlowner-shape
 // = bad prints a malformed digest. It reports on stderr whether the ADMIN sentinel is in its environment (it must be: it is
@@ -133,9 +183,16 @@ const digest = require('crypto').createHash('sha256').update(raw).digest('hex');
 process.stdout.write((read('/ctl/oneurlowner-shape', '') === 'bad' ? 'zz' : digest) + ':' + u.toString() + '\\n');
 `);
 
-// Owner decision 2026-11-18: no setup volume is mounted anywhere (there is none any more); `cmd` runs a shell line instead
-// of a script.
-function run(name, env, { ctl = {}, entry = 'api-prestart.sh', withPrestart = true, dockerArgs = [], cmd = null, execSetup = false } = {}) {
+// `cmd` runs a shell line instead of a script. H250, the hand-over (/run/crewflow/db-target):
+//   target: { dir, mode: 'ro' | 'rw' } binds a host directory there (as shipped: rw on db-setup, ro on rab-api / rab-worker);
+//   handover: a tmpfs there owned by 1000, prepared before the script runs (it is then exec'd, so it stays PID 1):
+//     { content }       the file holds exactly `content`;
+//     { content, unreadable: true }  ... with mode 000 (run the case as 1000:1000: root would still read it);
+//     { dir: true }     a DIRECTORY at the file's path;
+//     {}                an empty tmpfs (no file: db-setup never ran, or failed);
+//   neither: nothing is mounted there (the directory is missing too).
+//   ownerUrlStub: the stand-in above instead of the real owner-url-from-target.js.
+function run(name, env, { ctl = {}, entry = 'api-prestart.sh', withPrestart = true, dockerArgs = [], cmd = null, execSetup = false, target = null, handover = null, ownerUrlStub = false } = {}) {
   // db-setup.sh waits for the database before the child (section 15); the harness has no database (--network none), so
   // every other db-setup case runs with CREWFLOW_DB_WAIT_SECONDS=0 (do not wait) unless it sets the variable itself.
   if ((entry.startsWith('db-setup.sh') || (cmd && cmd.includes('db-setup'))) && !Object.prototype.hasOwnProperty.call(env, 'CREWFLOW_DB_WAIT_SECONDS')) {
@@ -158,10 +215,26 @@ function run(name, env, { ctl = {}, entry = 'api-prestart.sh', withPrestart = tr
   args.push('-v', `${path.join(stubs, 'twentymigrate.js')}:${MIGRATE_CHILD}:ro`);
   args.push('-v', `${path.join(stubs, 'oneurlowner.js')}:${ONE_URL_HELPER}:ro`);
   args.push('-v', `${path.join(stubs, 'tini.sh')}:${TINI}:ro`);
+  args.push('-v', `${ownerUrlStub ? path.join(stubs, 'ownerurlstub.js') : path.join(bundles, 'owner-url-from-target.js')}:${OWNER_URL_FROM_TARGET}:ro`);
+  args.push('-v', `${path.join(bundles, 'write-db-target.js')}:${WRITE_DB_TARGET}:ro`);
+  args.push('-v', `${PG_DIR}:/app/node_modules/pg:ro`);
+  if (!PG_CS_DIR.startsWith(`${PG_DIR}${path.sep}`)) args.push('-v', `${PG_CS_DIR}:/app/node_modules/pg-connection-string:ro`);
+  if (target) args.push('-v', `${target.dir}:${DB_TARGET_DIR}${target.mode === 'ro' ? ':ro' : ''}`);
+  let prepare = '';
+  if (handover) {
+    args.push('--tmpfs', `${DB_TARGET_DIR}:uid=1000,gid=1000,mode=0755`);
+    if (handover.dir) prepare = `mkdir ${DB_TARGET_DIR}/target && `;
+    else if (handover.content !== undefined) {
+      fs.writeFileSync(path.join(ctlDir, 'handover-content'), handover.content);
+      prepare = `cat /ctl/handover-content > ${DB_TARGET_DIR}/target && ${handover.unreadable ? `chmod 000 ${DB_TARGET_DIR}/target && ` : ''}`;
+    }
+  }
   args.push('-v', `${ctlDir}:/ctl:ro`);
   for (const [k, v] of Object.entries(env)) args.push('-e', `${k}=${v}`);
   const [script, ...scriptArgs] = entry.split(' ');
-  if (cmd) args.push(IMAGE, 'sh', '-c', cmd);
+  const quote = (a) => `'${String(a).split("'").join("'\\''")}'`;
+  if (cmd) args.push(IMAGE, 'sh', '-c', `${prepare}${cmd}`);
+  else if (prepare) args.push(IMAGE, 'sh', '-c', `${prepare}exec sh /app/${script}${scriptArgs.map((a) => ` ${quote(a)}`).join('')}`);
   else args.push(IMAGE, 'sh', `/app/${script}`, ...scriptArgs);
   const r = spawnSync('docker', args, { encoding: 'utf8' });
   return { code: r.status, out: `${r.stdout}${r.stderr}` };
@@ -467,10 +540,11 @@ check('10h a failed upgrade command (70) and a failed registration -> main still
 r = run('c2-behind-no-register', BASE, { ctl: { check: 1 } });
 check('10i the schema behind (65) -> no registration either (the start is refused first)', r.code === 65 && !line(r.out, 'register'), r.out);
 
-// 11. Owner decision 2026-11-18 (Twenty's way): rab-api READS PG_DATABASE_URL, the crewflow_owner URL, from its
-// environment. api-prestart.sh refuses an empty one and one with an empty crewflow_owner password; it passes any other value
-// unchanged (its login, its host shape and the role's attributes are judged by the processes: checkRuntimeLogin and the boot
-// gates). There is no target file, no password file and no derive step; it never runs the bootstrap child.
+// 11. rab-api's database URL. H250: compose pins PG_DATABASE_URL "" and api-prestart.sh builds the crewflow_owner URL from
+// db-setup's hand-over and APP_SECRET (cases 11k); a crewflow_owner URL given directly (dev, the test harnesses) is used
+// unchanged (its host shape and the role's attributes are judged by the processes: checkRuntimeLogin and the boot gates).
+// Any other login, the admin login above all, is refused (cases 16a). There is no password file and no derive step in the
+// shell; it never runs the bootstrap child.
 const ADMIN_URL = 'postgres://postgres:ADMINSENTINEL1@db:5432/crewflow?sslmode=verify-full';
 const hash = (v) => require('node:crypto').createHash('sha256').update(v).digest('hex').slice(0, 12);
 const field = (l, k) => ((l.match(new RegExp(` ${k}=([^ ]*)`)) || [])[1] || '');
@@ -489,14 +563,18 @@ r = run('url-readonly', MIGRATE_ON, { ctl: { 'migrate-seq': '0' }, dockerArgs: [
 check('11d read-only root, uid 1000, no volume but the CA (as shipped): main.js gets the URL', r.code === 0 && field(line(r.out, 'main'), 'url') === hash(RUNTIME_URL) && field(line(r.out, 'main'), 'admin') === 'absent', r.out);
 r = run('url-check-path', BASE);
 check('11e CREWFLOW_MIGRATE_ON_START=false: the read-only schema check runs on the same URL', r.code === 0 && field(line(r.out, 'check'), 'url') === hash(RUNTIME_URL) && field(line(r.out, 'check'), 'admin') === 'absent', r.out);
+// ASSERTION CHANGE (H250): an empty / unset PG_DATABASE_URL is the compose pin, no longer a refusal by itself: the URL is
+// built from the hand-over. WITHOUT a hand-over (db-setup never ran, or failed) it is refused (64) before anything ran.
+const HANDOVER_MISSING = /\[db-target\] REFUSED - the db-setup hand-over \(\/run\/crewflow\/db-target\/target\) is missing or unreadable/;
+const NOT_BUILT = (who) => new RegExp(`${who}: REFUSED - the crewflow_owner URL could not be built from the db-setup hand-over`);
 for (const [label, env] of [['empty', { ...MIGRATE_ON, PG_DATABASE_URL: '' }], ['unset', Object.fromEntries(Object.entries(MIGRATE_ON).filter(([k]) => k !== 'PG_DATABASE_URL'))]]) {
   r = run(`url-${label}`, env, { ctl: { 'migrate-seq': '0' } });
-  check(`11f DENIAL: PG_DATABASE_URL ${label} on rab-api -> refused (64) before anything ran (no migrate child, check, registration, API or bootstrap child)`, r.code === 64 &&
-    /PG_DATABASE_URL is empty: it is the crewflow_owner URL/.test(r.out) && !migrated(r.out) && !line(r.out, 'check') && !line(r.out, 'main') && !line(r.out, 'bootstrap') && !/STUB tini/.test(r.out), r.out);
+  check(`11f DENIAL: PG_DATABASE_URL ${label} on rab-api and NO hand-over -> refused (64) with the fixed lines before anything ran (no migrate child, check, registration, API or bootstrap child)`, r.code === 64 &&
+    HANDOVER_MISSING.test(r.out) && NOT_BUILT('api-prestart').test(r.out) && !migrated(r.out) && !line(r.out, 'check') && !line(r.out, 'main') && !line(r.out, 'bootstrap') && !/STUB tini/.test(r.out), r.out);
 }
 for (const url of ['postgresql://crewflow_owner:@db:5432/crewflow?sslmode=verify-full', 'postgres://crewflow_owner:@db-direct.example:25060/d?sslmode=verify-full']) {
   r = run(`url-empty-password-${hash(url)}`, { ...MIGRATE_ON, PG_DATABASE_URL: url }, { ctl: { 'migrate-seq': '0' } });
-  check('11g DENIAL: a crewflow_owner URL with an EMPTY password (PG_DATABASE_APP_PASSWORD unset for the bundled db) -> refused (64), nothing ran', r.code === 64 &&
+  check('11g DENIAL: a given crewflow_owner URL with an EMPTY password -> refused (64), nothing ran', r.code === 64 &&
     /PG_DATABASE_URL has an empty crewflow_owner password/.test(r.out) && !migrated(r.out) && !line(r.out, 'main') && !/STUB tini/.test(r.out), r.out);
 }
 // The shell does not judge the login: every non-empty URL with a password reaches the processes unchanged, which refuse a
@@ -534,6 +612,104 @@ for (const [label, url, extra, want] of CA_CASES) {
   check(`11j ${label} (main.js gets it)`, r.code === 0 && field(line(r.out, 'main'), 'ca') === want, r.out);
 }
 
+// 11k. H250: the hand-over. PG_DATABASE_URL pinned "" (as compose does): the entrypoint builds the crewflow_owner URL from
+// db-setup's line and APP_SECRET with the REAL owner-url-from-target.js (command substitution: never argv, never the log),
+// then runs exactly as with a given crewflow_owner URL. The derived password and the admin URL are never printed.
+const STRONG_SECRET = 'appSecret0123456789abcdefABCDEF-h250-test';
+const HANDOVER_LINE = 'postgres://db:5432/crewflow?sslmode=verify-full';
+const EXT_LINE = 'postgresql://db-direct.example:25060/d?sslmode=verify-full';
+/** The crewflow_owner URL the real builder derives for a line (run on the host, as the test's oracle; never printed). */
+const expectedOwnerUrl = (handoverLine, secret = STRONG_SECRET) => {
+  const f = path.join(work, `expect-${hash(handoverLine + secret)}`);
+  fs.writeFileSync(f, `${handoverLine}\n`);
+  const x = spawnSync(process.execPath, [path.join(bundles, 'owner-url-from-target.js'), f], { encoding: 'utf8', env: { PATH: process.env.PATH, APP_SECRET: secret, NODE_PATH: path.join(REPO, 'node_modules') } });
+  return x.status === 0 ? x.stdout.trim() : null;
+};
+const OWNER_FROM_LINE = expectedOwnerUrl(HANDOVER_LINE);
+const OWNER_FROM_EXT = expectedOwnerUrl(EXT_LINE);
+const secretsOf = (u) => { try { const x = new URL(u); return [x.password, decodeURIComponent(x.password)].filter(Boolean); } catch { return []; } };
+const DERIVED = [...secretsOf(OWNER_FROM_LINE ?? ''), ...secretsOf(OWNER_FROM_EXT ?? '')];
+const noDerived = (out) => DERIVED.every((v) => !out.includes(v)) && !out.includes('ADMINSENTINEL');
+check('11k0 the real owner-url-from-target.js (bundled from the repository) builds the crewflow_owner URL of a fixture line',
+  typeof OWNER_FROM_LINE === 'string' && /^postgres:\/\/crewflow_owner:[^@]+@db:5432\/crewflow\?sslmode=verify-full$/.test(OWNER_FROM_LINE) && DERIVED.length >= 2, 'the bundled builder failed on the host');
+const H_API = { ...BASE, PG_DATABASE_URL: '', PG_ADMIN_URL: '', APP_SECRET: STRONG_SECRET };
+const H_WORKER = { NODE_ENV: 'production', PG_DATABASE_URL: '', PG_ADMIN_URL: '', APP_SECRET: STRONG_SECRET, DISABLE_DB_MIGRATIONS: 'true' };
+const GOOD = { content: `${HANDOVER_LINE}\n` };
+const SHIPPED = ['--read-only', '--user', '1000:1000'];
+const builtLine = (who) => new RegExp(`${who}: PG_DATABASE_URL built from the db-setup hand-over: crewflow_owner, password derived from APP_SECRET \\(values not shown\\)`);
+const ownerBuilt = (l, want = OWNER_FROM_LINE) => field(l, 'login') === 'crewflow_owner' && field(l, 'url') === hash(want ?? '') && field(l, 'admin') === 'absent';
+r = run('handover-api', H_API, { handover: GOOD, dockerArgs: SHIPPED });
+check('11k1 rab-api, PG_DATABASE_URL "" + the hand-over (read-only root, uid 1000): main.js (under tini) gets the derived crewflow_owner URL and the bundled CA; the read-only check ran, nothing migrated; one value-free line',
+  r.code === 0 && ownerBuilt(line(r.out, 'main')) && ownerBuilt(line(r.out, 'check')) && underTini(r.out, 'main') && field(line(r.out, 'main'), 'ca') === DB_CA &&
+  !migrated(r.out) && builtLine('api-prestart').test(r.out) && !/STUB oneurlowner/.test(r.out) && noDerived(r.out), r.out);
+{
+  const shipped = path.join(work, 'handover-shipped');
+  fs.mkdirSync(shipped);
+  fs.writeFileSync(path.join(shipped, 'target'), `${HANDOVER_LINE}\n`, { mode: 0o644 });
+  fs.chmodSync(shipped, 0o755);
+  r = run('handover-api-ro-volume', H_API, { target: { dir: shipped, mode: 'ro' }, dockerArgs: SHIPPED });
+  check('11k2 as shipped: the hand-over on a READ-ONLY volume, read-only root, uid 1000 -> main.js gets the derived crewflow_owner URL', r.code === 0 && ownerBuilt(line(r.out, 'main')) && noDerived(r.out), r.out);
+  r = run('handover-worker-ro-volume', H_WORKER, { entry: 'worker-start.sh', target: { dir: shipped, mode: 'ro' }, dockerArgs: SHIPPED });
+  check('11k3 rab-worker, as shipped: tini (PID 1, clean) runs the Worker with the derived crewflow_owner URL and the bundled CA; one value-free line',
+    r.code === 0 && ownerBuilt(line(r.out, 'workermain')) && field(line(r.out, 'workermain'), 'admin1') === 'absent' && underTini(r.out, 'workermain') &&
+    field(line(r.out, 'workermain'), 'ca') === DB_CA && builtLine('worker-start').test(r.out) && !line(r.out, 'twentymigrate') && noDerived(r.out), r.out);
+}
+r = run('handover-oneoff', H_API, { handover: GOOD, entry: 'api-prestart.sh node /app/packages/rab-server/dist/command/main.js some:command' });
+check('11k4 the owner CLI one-off on the hand-over: the command (under tini) gets the derived crewflow_owner URL; no migration, registration or API', r.code === 0 &&
+  ownerBuilt(line(r.out, 'command')) && !line(r.out, 'main') && !line(r.out, 'register') && !migrated(r.out) && noDerived(r.out), r.out);
+r = run('handover-external', H_API, { handover: { content: `${EXT_LINE}\n` } });
+check('11k5 an external database address: the derived crewflow_owner URL of that address, no bundled CA', r.code === 0 && ownerBuilt(line(r.out, 'main'), OWNER_FROM_EXT) && field(line(r.out, 'main'), 'ca') === '-', r.out);
+// 11k6. DENIALS: a missing, empty, unreadable or malformed hand-over -> 64, the builder's ONE fixed [db-target] line and the
+// entrypoint's fixed line; nothing after it starts; no value printed.
+const HANDOVER_DENIALS = [
+  ['no volume at all (nothing mounted at /run/crewflow/db-target)', null, [], HANDOVER_MISSING],
+  ['an empty volume (db-setup never completed)', {}, [], HANDOVER_MISSING],
+  ['an empty file', { content: '' }, [], /the db-setup hand-over \(\/run\/crewflow\/db-target\/target\) is empty/],
+  ['a blank line', { content: '\n' }, [], /the db-setup hand-over \(\/run\/crewflow\/db-target\/target\) is empty/],
+  ['a directory at the path', { dir: true }, [], HANDOVER_MISSING],
+  ['an unreadable file (mode 000, uid 1000)', { content: GOOD.content, unreadable: true }, ['--user', '1000:1000'], HANDOVER_MISSING],
+  ['a login in it', { content: 'postgres://crewflow_owner@db:5432/crewflow?sslmode=verify-full\n' }, [], /carries a login or a password/],
+  ['a login and a password in it', { content: 'postgres://doadmin:ADMINSENTINEL4@db:5432/crewflow?sslmode=verify-full\n' }, [], /carries a login or a password/],
+  ['a role option', { content: 'postgres://db:5432/crewflow?sslmode=verify-full&options=-c%20role%3Dcrewflow\n' }, [], /is not a database address the URL policy accepts|sets a session role in its options/],
+  ['a transaction-pooler host', { content: 'postgresql://ep-x-pooler.eu-central-1.aws.neon.tech:5432/d?sslmode=verify-full\n' }, [], /names a transaction pooler/],
+  ['another scheme', { content: 'mysql://db:3306/crewflow\n' }, [], /is not one line of the form postgresql:\/\/host:port\/database\?options/],
+  ['two lines', { content: `${HANDOVER_LINE}\n${EXT_LINE}\n` }, [], /is not one line of the form/],
+  ['a CR line ending', { content: `${HANDOVER_LINE}\r\n` }, [], /is not one line of the form/],
+  ['a fragment', { content: `${HANDOVER_LINE}#x\n` }, [], /is not one line of the form/],
+  ['an over-long line', { content: `postgres://db:5432/${'a'.repeat(3000)}\n` }, [], /is longer than 2048 bytes/],
+];
+for (const [label, handover, dockerArgs, reason] of HANDOVER_DENIALS) {
+  for (const [who, entry, env, started] of [['api-prestart', 'api-prestart.sh', H_API, ['check', 'main', 'register']], ['worker-start', 'worker-start.sh', H_WORKER, ['workermain']]]) {
+    r = run(`handover-deny-${who}-${label.replace(/[^a-z0-9]+/gi, '-')}`, env, { entry, handover, dockerArgs });
+    check(`11k6 DENIAL ${who}: ${label} -> refused (64) with the fixed [db-target] line; nothing after it starts (no tini); no value printed`, r.code === 64 &&
+      reason.test(r.out) && /\[db-target\] REFUSED - /.test(r.out) && NOT_BUILT(who).test(r.out) && started.every((n) => !line(r.out, n)) && !migrated(r.out) &&
+      !/STUB tini/.test(r.out) && !r.out.includes('ADMINSENTINEL') && !r.out.includes('aaaaaaaaaa'), r.out);
+  }
+}
+r = run('handover-deny-oneoff-missing', H_API, { handover: {}, entry: 'api-prestart.sh node /app/packages/rab-server/dist/command/main.js bootstrap-admin' });
+check('11k6 DENIAL the owner CLI one-off without a hand-over -> refused (64); the command never runs', r.code === 64 && HANDOVER_MISSING.test(r.out) && !line(r.out, 'command') && !/STUB tini/.test(r.out), r.out);
+// 11k7. APP_SECRET is the other input: missing, short, weak or padded -> refused by the builder (64), never trimmed.
+for (const [label, secret, reason] of [
+  ['unset', undefined, /APP_SECRET, which is empty or shorter than 32 characters/],
+  ['shorter than 32', 'a1b2c3d4e5f6g7h8i9j0', /APP_SECRET, which is empty or shorter than 32 characters/],
+  ['weak (one repeated character)', 'x'.repeat(40), /APP_SECRET, which is too weak/],
+  ['a trailing CR', `${STRONG_SECRET}\r`, /APP_SECRET, which starts or ends with whitespace/],
+  ['a leading space', ` ${STRONG_SECRET}`, /APP_SECRET, which starts or ends with whitespace/],
+]) {
+  for (const [who, entry, env, started] of [['api-prestart', 'api-prestart.sh', H_API, ['check', 'main']], ['worker-start', 'worker-start.sh', H_WORKER, ['workermain']]]) {
+    const e = { ...env };
+    if (secret === undefined) delete e.APP_SECRET; else e.APP_SECRET = secret;
+    r = run(`handover-secret-${who}-${label.replace(/[^a-z0-9]+/gi, '-')}`, e, { entry, handover: GOOD });
+    check(`11k7 DENIAL ${who}: APP_SECRET ${label} with a valid hand-over -> refused (64); nothing after it starts; no value printed`, r.code === 64 && reason.test(r.out) &&
+      NOT_BUILT(who).test(r.out) && started.every((n) => !line(r.out, n)) && !/STUB tini/.test(r.out) && !r.out.includes(STRONG_SECRET), r.out);
+  }
+}
+// 11k8. The builder is called with exactly the fixed path and its stdout becomes PG_DATABASE_URL (the stand-in prints a
+// known crewflow_owner URL).
+r = run('handover-argv', H_API, { handover: GOOD, ownerUrlStub: true, ctl: { 'ownerurl-out': `${RUNTIME_URL}\n` } });
+check('11k8 the builder gets exactly one argument, /run/crewflow/db-target/target, and its output is the URL main.js gets', r.code === 0 &&
+  /STUB ownerurlstub argv=\/run\/crewflow\/db-target\/target\n/.test(`${r.out}\n`) && field(line(r.out, 'main'), 'url') === hash(RUNTIME_URL), r.out);
+
 // 12. worker-start.sh: the same rule. It never runs the bootstrap child; it reads PG_DATABASE_URL, refuses an empty one or an
 // empty password, every admin / second URL and the compose-only passwords; then tini runs the Worker as its child.
 const W = { NODE_ENV: 'production', APP_SECRET: 'x'.repeat(40), PG_DATABASE_URL: RUNTIME_URL, DISABLE_DB_MIGRATIONS: 'true' };
@@ -552,9 +728,11 @@ for (const [name, pattern] of [['PG_DATABASE_PASSWORD', /PG_DATABASE_PASSWORD mu
   r = run(`worker-${name}`, { ...W, [name]: 'x'.repeat(64) }, { entry: 'worker-start.sh' });
   check(`12d ${name} on the worker service -> refused (64), nothing ran, the value is not echoed`, r.code === 64 && pattern.test(r.out) && !line(r.out, 'workermain') && !/STUB tini/.test(r.out) && !r.out.includes('x'.repeat(64)), r.out);
 }
+// ASSERTION CHANGE (H250): empty / unset = build from the hand-over; without one -> refused (64), the Worker never starts.
 for (const [label, env] of [['empty', { ...W, PG_DATABASE_URL: '' }], ['unset', Object.fromEntries(Object.entries(W).filter(([k]) => k !== 'PG_DATABASE_URL'))]]) {
   r = run(`worker-url-${label}`, env, { entry: 'worker-start.sh' });
-  check(`12e DENIAL: PG_DATABASE_URL ${label} on rab-worker -> refused (64); the Worker never starts`, r.code === 64 && /PG_DATABASE_URL is empty/.test(r.out) && !line(r.out, 'workermain') && !/STUB tini/.test(r.out), r.out);
+  check(`12e DENIAL: PG_DATABASE_URL ${label} on rab-worker and NO hand-over -> refused (64) with the fixed lines; the Worker never starts`, r.code === 64 && HANDOVER_MISSING.test(r.out) &&
+    NOT_BUILT('worker-start').test(r.out) && !line(r.out, 'workermain') && !/STUB tini/.test(r.out), r.out);
 }
 r = run('worker-empty-password', { ...W, PG_DATABASE_URL: 'postgresql://crewflow_owner:@db:5432/crewflow?sslmode=verify-full' }, { entry: 'worker-start.sh' });
 check('12f DENIAL: an empty crewflow_owner password -> refused (64); the Worker never starts', r.code === 64 && /PG_DATABASE_URL has an empty crewflow_owner password/.test(r.out) && !line(r.out, 'workermain'), r.out);
@@ -623,7 +801,7 @@ for (const [name, value] of [['CREWFLOW_MIGRATION_DATABASE_URL', 'postgres://x@d
   check(`13b one-off: every other refusal still applies (${name} refused, 64), nothing ran`, r.code === 64 && !line(r.out, 'command') && !/STUB tini/.test(r.out), r.out);
 }
 r = run('oneoff-no-url', { ...BASE, PG_DATABASE_URL: '' }, { entry: ONEOFF });
-check('13c one-off without PG_DATABASE_URL -> refused (64); the command never runs', r.code === 64 && /PG_DATABASE_URL is empty/.test(r.out) && !line(r.out, 'command') && !/STUB tini/.test(r.out), r.out);
+check('13c one-off without PG_DATABASE_URL and without a hand-over -> refused (64); the command never runs', r.code === 64 && HANDOVER_MISSING.test(r.out) && NOT_BUILT('api-prestart').test(r.out) && !line(r.out, 'command') && !/STUB tini/.test(r.out), r.out);
 // The owner CLI's per-invocation authority (DB_TARGET / ALLOW_PRODUCTION_DB_COMMANDS on `docker compose run -e`): handed to
 // the one-off command only; the API start keeps refusing both (case 3).
 r = run('oneoff-authority', { ...BASE, DB_TARGET: 'production', ALLOW_PRODUCTION_DB_COMMANDS: 'true' }, { entry: 'api-prestart.sh node /app/packages/rab-server/dist/command/main.js bootstrap-admin' });
@@ -633,248 +811,319 @@ check('13d one-off: DB_TARGET and ALLOW_PRODUCTION_DB_COMMANDS reach the command
 r = run('api-authority', { ...BASE, DB_TARGET: 'production', ALLOW_PRODUCTION_DB_COMMANDS: 'true' });
 check('13e the API start (no arguments) with DB_TARGET / ALLOW_PRODUCTION_DB_COMMANDS -> refused (64), nothing ran', r.code === 64 && !line(r.out, 'main') && !/STUB tini/.test(r.out), r.out);
 
-// 14. db-setup.sh, the one-shot service's entrypoint and the ONLY holder of an admin login. It picks the mode (a: bundled
-// superuser from CREWFLOW_BUNDLED_DB_ADMIN_URL; b: PG_ADMIN_URL; c: PG_DATABASE_URL only), runs the bootstrap child with
-// PG_DATABASE_URL (always) and PG_ADMIN_URL (a, b), and starts nothing else. It writes NO file and takes no file lock.
+// 14. db-setup.sh (H250, ONE job, the Twenty Helm way): the one-shot service's entrypoint and the ONLY holder of the admin
+// login. PG_DATABASE_URL is the ADMIN URL and, with APP_SECRET, all db-setup is given. It refuses the retired two-job
+// settings, waits (section 15), runs the migrate child in one-URL mode (crewflow_owner with the APP_SECRET-derived password,
+// the migrations, CREATEROLE removed, db:doctor), then hands the credential-free address over with the REAL
+// write-db-target.js. It starts nothing else.
+// ASSERTION CHANGE (H250): the old modes a/b/c (CREWFLOW_BUNDLED_DB_ADMIN_URL, PG_ADMIN_URL, a crewflow_owner
+// PG_DATABASE_URL), the bootstrap child and "APP_SECRET never reaches db-setup / db-setup writes no file" are retired. Each
+// old case is rewritten below, as a refusal (14h) or as the one job's case; none is dropped.
 const EXT_ADMIN = 'postgresql://doadmin:ADMINSENTINEL7@db-direct.example:25060/d?sslmode=verify-full';
 const EXT_OWNER = 'postgresql://crewflow_owner:pw-external-0123@db-direct.example:25060/d?sslmode=verify-full';
 const BUNDLED_ADMIN_EMPTY = 'postgresql://postgres:@db:5432/crewflow?sslmode=verify-full';
-const BUNDLED = { NODE_ENV: 'production', CREWFLOW_BUNDLED_DB: '1', PG_ADMIN_URL: '', PG_DATABASE_URL: RUNTIME_URL, CREWFLOW_BUNDLED_DB_ADMIN_URL: ADMIN_URL };
-const MODE_B = { NODE_ENV: 'production', CREWFLOW_BUNDLED_DB: '0', PG_ADMIN_URL: EXT_ADMIN, PG_DATABASE_URL: EXT_OWNER, CREWFLOW_BUNDLED_DB_ADMIN_URL: BUNDLED_ADMIN_EMPTY };
-const MODE_C = { NODE_ENV: 'production', CREWFLOW_BUNDLED_DB: '0', PG_ADMIN_URL: '', PG_DATABASE_URL: EXT_OWNER, CREWFLOW_BUNDLED_DB_ADMIN_URL: BUNDLED_ADMIN_EMPTY };
+const SETUP_BUNDLED = { NODE_ENV: 'production', CREWFLOW_BUNDLED_DB: '1', PG_DATABASE_URL: ADMIN_URL, APP_SECRET: STRONG_SECRET };
+const SETUP_EXT = { NODE_ENV: 'production', CREWFLOW_BUNDLED_DB: '0', PG_DATABASE_URL: EXT_ADMIN, APP_SECRET: STRONG_SECRET };
 const SETUP_RO = ['--read-only', '--user', '1000:1000'];
-const boot = (out) => line(out, 'bootstrap');
-r = run('setup-bundled', BUNDLED, { entry: 'db-setup.sh', dockerArgs: SETUP_RO });
-check('14a mode (a): the bundled superuser URL reaches the child as PG_ADMIN_URL, with PG_DATABASE_URL (the bundled crewflow_owner URL) and the bundled CA; never under its compose name; exit 0',
-  r.code === 0 && /db-setup: mode bundled/.test(r.out) && field(boot(r.out), 'admin') === 'present' && field(boot(r.out), 'aurl') === hash(ADMIN_URL) && field(boot(r.out), 'url') === hash(RUNTIME_URL) &&
-  field(boot(r.out), 'ca') === DB_CA && !keysOf(boot(r.out), 'self').includes('CREWFLOW_BUNDLED_DB_ADMIN_URL') && /db-setup: done \(crewflow_owner ready for PG_DATABASE_URL\)/.test(r.out), r.out);
-check('14b ... read-only root, uid 1000, NO writable volume (as shipped): db-setup needs none; no target, lock or password variable reaches the child; APP_SECRET never did; nothing secret printed',
-  NO_FILES(boot(r.out)) && field(boot(r.out), 'tf') === '-' && !keysOf(boot(r.out), 'self').includes('APP_SECRET') && !r.out.includes('ADMINSENTINEL') && !r.out.includes(OWNER_PW), r.out);
-check('14c db-setup.sh starts nothing else (no API, Worker, migration, tini)', !line(r.out, 'main') && !line(r.out, 'workermain') && !line(r.out, 'twentymigrate') && !/STUB tini/.test(r.out), r.out);
-r = run('setup-mode-b', MODE_B, { entry: 'db-setup.sh', dockerArgs: SETUP_RO });
-check('14d mode (b): PG_ADMIN_URL AND PG_DATABASE_URL both set is the normal admin mode: the child gets both, no bundled URL, no bundled CA; exit 0',
-  r.code === 0 && /db-setup: mode admin/.test(r.out) && field(boot(r.out), 'aurl') === hash(EXT_ADMIN) && field(boot(r.out), 'url') === hash(EXT_OWNER) && field(boot(r.out), 'ca') === '-' &&
-  !keysOf(boot(r.out), 'self').includes('CREWFLOW_BUNDLED_DB_ADMIN_URL'), r.out);
-r = run('setup-mode-b-bundled-1', { ...MODE_B, CREWFLOW_BUNDLED_DB: '1' }, { entry: 'db-setup.sh', dockerArgs: SETUP_RO });
-check('14d2 PG_ADMIN_URL with CREWFLOW_BUNDLED_DB=1 -> still mode admin (the bundled db runs unused); the bundled superuser URL is dropped', r.code === 0 && /db-setup: mode admin/.test(r.out) && field(boot(r.out), 'aurl') === hash(EXT_ADMIN), r.out);
-r = run('setup-mode-c', MODE_C, { entry: 'db-setup.sh', dockerArgs: SETUP_RO });
-check('14e mode (c): CREWFLOW_BUNDLED_DB=0 + PG_DATABASE_URL only -> the child gets only the crewflow_owner URL (no admin, no bundled URL); exit 0',
-  r.code === 0 && /db-setup: mode owner/.test(r.out) && field(boot(r.out), 'url') === hash(EXT_OWNER) && field(boot(r.out), 'aurl') === hash('') && field(boot(r.out), 'admin') === 'absent' &&
-  !keysOf(boot(r.out), 'self').includes('CREWFLOW_BUNDLED_DB_ADMIN_URL'), r.out);
-for (const code of [64, 70, 1]) {
-  r = run(`setup-bootstrap-${code}`, MODE_B, { entry: 'db-setup.sh', ctl: { bootstrap: code } });
-  check(`14f the bootstrap child exits ${code} -> db-setup exits ${code} with a fixed line`, r.code === code && /the database setup step (refused|failed)/.test(r.out) && !/db-setup: done/.test(r.out), r.out);
+const child = (out) => line(out, 'twentymigrate');
+const DONE = /db-setup: done \(crewflow_owner ready, no CREATEROLE, schema current; rab-api and rab-worker may start\)/;
+const SETUP_NEVER = ['main', 'workermain', 'check', 'register', 'command', 'bootstrap', 'migrate', 'setupdb', 'deployprepare'];
+const startsNothingElse = (out) => SETUP_NEVER.every((n) => !line(out, n)) && !/STUB (tini|oneurlowner|ownerurlstub)/.test(out);
+const setupClean = (out) => !out.includes('ADMINSENTINEL') && !out.includes(STRONG_SECRET) && noDerived(out) && !out.includes('db-direct') && !out.includes('crewflow_owner:') && !out.includes(OWNER_PW);
+let targetSeq = 0;
+// A host directory for the hand-over volume (0777: the container runs as uid 1000, the CI runner is another uid).
+const targetDir = () => { const d = path.join(work, `target-${++targetSeq}`); fs.mkdirSync(d); fs.chmodSync(d, 0o777); return d; };
+const readTarget = (d) => { try { return fs.readFileSync(path.join(d, 'target'), 'utf8'); } catch { return null; } };
+const handedOver = (d, want) => { const t = readTarget(d); return t !== null && t.trim() === want && !/[@\s]/.test(t.trim()) && !t.includes('ADMINSENTINEL'); };
+const bundledDir = targetDir();
+r = run('setup-bundled', SETUP_BUNDLED, { entry: 'db-setup.sh', dockerArgs: SETUP_RO, target: { dir: bundledDir, mode: 'rw' } });
+const c14 = child(r.out);
+check('14a the bundled db: ONE migrate child run (no argument) holds the admin URL and APP_SECRET, with the bundled CA; exit 0 with the one done line',
+  r.code === 0 && DONE.test(r.out) && field(c14, 'url') === hash(ADMIN_URL) && field(c14, 'login') === 'postgres' && field(c14, 'ca') === DB_CA && field(c14, 'argv') === '-' &&
+  keysOf(c14, 'self').includes('APP_SECRET') && (r.out.match(/STUB twentymigrate /g) || []).length === 1 && /db-setup: setting up the database with the admin login/.test(r.out), r.out);
+check('14b ... as shipped (read-only root, uid 1000, the hand-over volume read-write): exactly the credential-free address is handed over; no retired file, lock or password variable reaches the child; nothing secret printed',
+  handedOver(bundledDir, HANDOVER_LINE) && NO_FILES(c14) && !keysOf(c14, 'self').some((k) => ['PG_ADMIN_URL', 'CREWFLOW_BUNDLED_DB_ADMIN_URL', 'PG_DATABASE_PASSWORD'].includes(k)) &&
+  setupClean(r.out), `${readTarget(bundledDir)}\n${r.out}`);
+check('14c db-setup.sh starts nothing else (no API, Worker, schema check, registration, bootstrap child, tini, swap helper)', startsNothingElse(r.out), r.out);
+// 14c2. End to end: rab-api and rab-worker read what db-setup wrote (read-only) and derive the SAME crewflow_owner URL.
+r = run('e2e-api-after-setup', H_API, { target: { dir: bundledDir, mode: 'ro' }, dockerArgs: SHIPPED });
+check("14c2 end to end: rab-api on db-setup's hand-over (read-only volume) starts main.js with the crewflow_owner URL derived from the same APP_SECRET, the bundled CA", r.code === 0 &&
+  ownerBuilt(line(r.out, 'main')) && field(line(r.out, 'main'), 'ca') === DB_CA && noDerived(r.out), r.out);
+r = run('e2e-worker-after-setup', H_WORKER, { entry: 'worker-start.sh', target: { dir: bundledDir, mode: 'ro' }, dockerArgs: SHIPPED });
+check('14c3 ... and rab-worker', r.code === 0 && ownerBuilt(line(r.out, 'workermain')) && noDerived(r.out), r.out);
+// 14d. Idempotent: a second run on the same volume changes nothing (the same line, no temporary file left behind).
+r = run('setup-bundled-again', SETUP_BUNDLED, { entry: 'db-setup.sh', dockerArgs: SETUP_RO, target: { dir: bundledDir, mode: 'rw' } });
+check('14d a second db-setup run (every deploy, every upgrade): exit 0, the same hand-over line, no temporary file left', r.code === 0 && DONE.test(r.out) &&
+  handedOver(bundledDir, HANDOVER_LINE) && JSON.stringify(fs.readdirSync(bundledDir)) === JSON.stringify(['target']), `${fs.readdirSync(bundledDir)}\n${r.out}`);
+// 14e. Your own database (e.g. DigitalOcean doadmin): no bundled CA; its address handed over; the end-to-end URL follows it.
+const extDir = targetDir();
+r = run('setup-external', SETUP_EXT, { entry: 'db-setup.sh', dockerArgs: SETUP_RO, target: { dir: extDir, mode: 'rw' } });
+check('14e your own database: the child holds your admin URL (no bundled CA); its credential-free address is handed over; exit 0', r.code === 0 && DONE.test(r.out) &&
+  field(child(r.out), 'url') === hash(EXT_ADMIN) && field(child(r.out), 'login') === 'doadmin' && field(child(r.out), 'ca') === '-' && handedOver(extDir, EXT_LINE) && setupClean(r.out), r.out);
+r = run('e2e-api-after-external', H_API, { target: { dir: extDir, mode: 'ro' } });
+check('14e2 ... and rab-api derives the crewflow_owner URL of that address', r.code === 0 && ownerBuilt(line(r.out, 'main'), OWNER_FROM_EXT) && field(line(r.out, 'main'), 'ca') === '-', r.out);
+// Converted from the old built-URL cases (#259, F6): a stale PG_DATABASE_HOST / PORT / NAME is ignored (the address comes from
+// the admin URL only), and sslmode=require on the admin URL is handed over as it is.
+{
+  const d = targetDir();
+  r = run('setup-stale-host', { ...SETUP_EXT, PG_DATABASE_HOST: 'evil.example', PG_DATABASE_PORT: '1', PG_DATABASE_NAME: 'other' }, { entry: 'db-setup.sh', target: { dir: d, mode: 'rw' } });
+  check('14e3 a stale PG_DATABASE_HOST / PORT / NAME is ignored: the hand-over is the admin URL\'s own address', r.code === 0 && handedOver(d, EXT_LINE) && !r.out.includes('evil.example'), r.out);
+  const d2 = targetDir();
+  r = run('setup-require', { ...SETUP_EXT, PG_DATABASE_URL: EXT_ADMIN.replace('verify-full', 'require') }, { entry: 'db-setup.sh', target: { dir: d2, mode: 'rw' } });
+  check('14e4 an admin URL with sslmode=require (OpenShip, #257): accepted; the hand-over keeps sslmode=require', r.code === 0 && handedOver(d2, EXT_LINE.replace('verify-full', 'require')), r.out);
 }
+// 14f. The migrate child's exit codes: each is db-setup's exit code with a fixed line; nothing is handed over, so rab-api and
+// rab-worker (depends_on service_completed_successfully, and their own fail-closed read) never start on it.
+for (const [code, pattern] of [
+  [64, /the database setup refused its configuration/], [65, /the schema is not the one this image expects/], [66, /a migration failed/],
+  [67, /crewflow_owner could not be set up, or the deployment identity check failed/], [68, /a post-setup check failed: CREATEROLE removal or db:doctor/], [1, /the database setup failed \(exit 1;/],
+]) {
+  const d = targetDir();
+  r = run(`setup-child-${code}`, SETUP_BUNDLED, { entry: 'db-setup.sh', ctl: { 'migrate-seq': String(code) }, target: { dir: d, mode: 'rw' } });
+  check(`14f the migrate child exits ${code} -> db-setup exits ${code} with a fixed line; nothing handed over; not done`, r.code === code && pattern.test(r.out) &&
+    /db-setup: REFUSED - /.test(r.out) && !DONE.test(r.out) && readTarget(d) === null && setupClean(r.out), r.out);
+  if (code === 66) {
+    r = run('setup-child-66-then-api', H_API, { target: { dir: d, mode: 'ro' } });
+    check('14f2 FAIL CLOSED: after a failed db-setup, rab-api on the same (empty) volume refuses (64) and main.js never starts', r.code === 64 && HANDOVER_MISSING.test(r.out) && !line(r.out, 'main'), r.out);
+  }
+}
+{
+  const d = targetDir();
+  r = run('setup-child-70-degraded', SETUP_BUNDLED, { entry: 'db-setup.sh', ctl: { 'migrate-seq': '70', 'migrate-result': DEGRADED }, dockerArgs: SETUP_RO, target: { dir: d, mode: 'rw' } });
+  check('14g exit 70 with a verified upgrade-command failure: the relay WARNING (db-setup prefix) and db-setup\'s WARNING, the hand-over written, exit 0', r.code === 0 && DONE.test(r.out) &&
+    /db-setup: WARNING - an upgrade COMMAND FAILED \(0\.6\.0_FixThing_1786799990000\)/.test(r.out) && /db-setup: WARNING - an upgrade COMMAND failed; every migration is applied and CREATEROLE is removed/.test(r.out) &&
+    !/api-prestart:/.test(r.out) && handedOver(d, HANDOVER_LINE), r.out);
+  const d2 = targetDir();
+  r = run('setup-child-70-unverified', SETUP_BUNDLED, { entry: 'db-setup.sh', ctl: { 'migrate-seq': '70' }, target: { dir: d2, mode: 'rw' } });
+  check('14g2 DENIAL exit 70 WITHOUT a verified result line -> the relay vetoes it (66); nothing handed over', r.code === 66 &&
+    /db-setup: REFUSED - the migrate child reported exit 70 that is not a verified upgrade-command failure/.test(r.out) && !DONE.test(r.out) && readTarget(d2) === null, r.out);
+  const d3 = targetDir();
+  r = run('setup-child-70-fresh', SETUP_BUNDLED, { entry: 'db-setup.sh', ctl: { 'migrate-seq': '70', 'migrate-result': DEGRADED.replace('"state":"CURRENT"', '"state":"EMPTY"') }, target: { dir: d3, mode: 'rw' } });
+  check('14g3 DENIAL exit 70 on a fresh install (state EMPTY) -> vetoed (66); nothing handed over', r.code === 66 && readTarget(d3) === null, r.out);
+  // The migration lock (69): retried with a bounded backoff (10 s, then 20 s), then refused. Needs a writable /tmp (counter).
+  const d4 = targetDir();
+  r = run('setup-lock-retry', SETUP_BUNDLED, { entry: 'db-setup.sh', ctl: { 'migrate-seq': '69,0' }, target: { dir: d4, mode: 'rw' } });
+  check('14g4 the migration lock held once (69, then 0): one retry after 10 s, then done', r.code === 0 && /the migration lock is held by another run \(exit 69\); retrying in 10s/.test(r.out) &&
+    (r.out.match(/STUB twentymigrate /g) || []).length === 2 && DONE.test(r.out) && handedOver(d4, HANDOVER_LINE), r.out);
+  r = run('setup-lock-exhausted', SETUP_BUNDLED, { entry: 'db-setup.sh', ctl: { 'migrate-seq': '69,69,69' }, handover: {} });
+  check('14g5 the migration lock never acquired: 3 attempts, then exit 69 with a fixed line; not done', r.code === 69 && (r.out.match(/STUB twentymigrate /g) || []).length === 3 &&
+    /the migration lock was not acquired after 3 attempts/.test(r.out) && !DONE.test(r.out), r.out);
+}
+// 14h. DENIALS before anything runs (64, fixed text, no child, the value never printed).
+const RETIRED = /is retired \(H250, one db-setup job\)/;
+const NOT_ADMIN_SETUP = /PG_DATABASE_URL must be your database admin URL: its login is empty, has no password/;
 for (const [label, env, entry, pattern] of [
-  ['an unknown argument', MODE_B, 'db-setup.sh sh', /takes no argument, or exactly one: harden/],
-  ['harden plus another argument', MODE_B, 'db-setup.sh harden now', /takes no argument, or exactly one: harden/],
-  // Security review of PR #246, L2: an old compose.env with the admin URL in PG_DATABASE_URL, refused in shell before node.
-  ['an admin login in PG_DATABASE_URL (mode b; an old compose.env)', { ...MODE_B, PG_DATABASE_URL: EXT_ADMIN }, 'db-setup.sh', /PG_DATABASE_URL does not log in as crewflow_owner: it is always the crewflow_owner URL/],
-  ['an admin login in PG_DATABASE_URL (mode c)', { ...MODE_C, PG_DATABASE_URL: EXT_ADMIN }, 'db-setup.sh', /PG_DATABASE_URL does not log in as crewflow_owner/],
-  ['an admin login in PG_DATABASE_URL (bundled)', { ...BUNDLED, PG_DATABASE_URL: ADMIN_URL }, 'db-setup.sh', /PG_DATABASE_URL does not log in as crewflow_owner/],
-  ['a look-alike login (crewflow_owner2) in PG_DATABASE_URL', { ...MODE_C, PG_DATABASE_URL: EXT_OWNER.replace('crewflow_owner:', 'crewflow_owner2:') }, 'db-setup.sh', /PG_DATABASE_URL does not log in as crewflow_owner/],
-  ['a PG_DATABASE_URL without userinfo', { ...MODE_C, PG_DATABASE_URL: 'postgresql://db-direct.example:25060/d?sslmode=verify-full' }, 'db-setup.sh', /PG_DATABASE_URL does not log in as crewflow_owner/],
-  ['a PG_ADMIN_URL that logs in as crewflow_owner', { ...MODE_B, PG_ADMIN_URL: EXT_OWNER }, 'db-setup.sh', /PG_ADMIN_URL logs in as crewflow_owner, the app login/],
-  ['an admin login in PG_DATABASE_URL (db-harden)', { ...MODE_B, PG_DATABASE_URL: EXT_ADMIN }, 'db-setup.sh harden', /db-harden: REFUSED - PG_DATABASE_URL does not log in as crewflow_owner/],
-  // Owner decision 2026-11-20: the password rotation opt-in reaches db-setup only; db-harden refuses it.
-  ['the rotation opt-in on db-harden', { ...MODE_B, CREWFLOW_ROTATE_APP_PASSWORD: '1' }, 'db-setup.sh harden', /db-harden: REFUSED - CREWFLOW_ROTATE_APP_PASSWORD must never reach db-harden/],
-  // Owner decision M1: db-harden's bounded wait, validated in shell.
-  ['a non-numeric harden timeout', { ...MODE_B, CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS: '20m' }, 'db-setup.sh harden', /CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS must be a whole number of seconds from 60 to 7200/],
-  ['a harden timeout below 60 in production', { ...MODE_B, CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS: '59' }, 'db-setup.sh harden', /from 60 to 7200/],
-  ['a harden timeout above 7200', { ...MODE_B, CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS: '7201' }, 'db-setup.sh harden', /from 60 to 7200/],
-  ['a huge harden timeout', { ...MODE_B, CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS: '99999999999999999999' }, 'db-setup.sh harden', /from 60 to 7200/],
-  ['a zero harden timeout under NODE_ENV=test', { ...MODE_B, NODE_ENV: 'test', CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS: '0' }, 'db-setup.sh harden', /from 1 to 7200/],
-  ['PG_DATABASE_PASSWORD', { ...MODE_B, PG_DATABASE_PASSWORD: 'y'.repeat(64) }, 'db-setup.sh', /PG_DATABASE_PASSWORD must never reach a container but the bundled db/],
-  ['PG_DATABASE_APP_PASSWORD', { ...MODE_B, PG_DATABASE_APP_PASSWORD: 'y'.repeat(64) }, 'db-setup.sh', /PG_DATABASE_APP_PASSWORD must never reach a container/],
-  ['APP_SECRET (never part of a database credential)', { ...MODE_B, APP_SECRET: 'y'.repeat(64) }, 'db-setup.sh', /APP_SECRET must never reach db-setup/],
-  ['a CREWFLOW_BUNDLED_DB other than 0 or 1', { ...MODE_B, CREWFLOW_BUNDLED_DB: 'yes' }, 'db-setup.sh', /CREWFLOW_BUNDLED_DB must be exactly 0/],
-  ['an empty PG_DATABASE_URL', { ...MODE_B, PG_DATABASE_URL: '' }, 'db-setup.sh', /PG_DATABASE_URL is empty: it is always required/],
-  ['an unset PG_DATABASE_URL', Object.fromEntries(Object.entries(MODE_B).filter(([k]) => k !== 'PG_DATABASE_URL')), 'db-setup.sh', /PG_DATABASE_URL is empty: it is always required/],
-  ['an empty crewflow_owner password (PG_DATABASE_APP_PASSWORD unset)', { ...BUNDLED, PG_DATABASE_URL: 'postgresql://crewflow_owner:@db:5432/crewflow?sslmode=verify-full' }, 'db-setup.sh', /the crewflow_owner password in PG_DATABASE_URL is empty/],
-  ['the bundled db without PG_DATABASE_PASSWORD (fail closed, no compose :?)', { ...BUNDLED, CREWFLOW_BUNDLED_DB_ADMIN_URL: BUNDLED_ADMIN_EMPTY }, 'db-setup.sh', /PG_DATABASE_PASSWORD is required for the bundled database/],
-  ['the bundled db with no bundled URL in the definition', Object.fromEntries(Object.entries(BUNDLED).filter(([k]) => k !== 'CREWFLOW_BUNDLED_DB_ADMIN_URL')), 'db-setup.sh', /the bundled database URL is missing from this service definition/],
-  ['a bundled crewflow_owner password shorter than 32', { ...BUNDLED, PG_DATABASE_URL: 'postgresql://crewflow_owner:short0123@db:5432/crewflow?sslmode=verify-full' }, 'db-setup.sh', /PG_DATABASE_APP_PASSWORD must be 32\+ characters/],
-  ['a bundled crewflow_owner password with a character outside A-Z a-z 0-9 _ -', { ...BUNDLED, PG_DATABASE_URL: `postgresql://crewflow_owner:${'a'.repeat(40)}.x@db:5432/crewflow?sslmode=verify-full` }, 'db-setup.sh', /PG_DATABASE_APP_PASSWORD must be 32\+ characters/],
-  ['CREWFLOW_BUNDLED_DB=0 (mode c) with a PG_DATABASE_URL still on host db', { ...MODE_C, PG_DATABASE_URL: RUNTIME_URL }, 'db-setup.sh', /CREWFLOW_BUNDLED_DB=0 \(your own database\) but PG_DATABASE_URL still names the bundled host db/],
-  ['CREWFLOW_BUNDLED_DB=0 (mode b) with a PG_DATABASE_URL still on host db', { ...MODE_B, PG_DATABASE_URL: RUNTIME_URL }, 'db-setup.sh', /CREWFLOW_BUNDLED_DB=0 \(your own database\) but PG_DATABASE_URL still names the bundled host db/],
-  // Owner decision 2026-11-19 / security review F6 of #259: the URL compose built from PG_DATABASE_APP_PASSWORD and
-  // PG_DATABASE_HOST (set) is checked at run time; PG_ADMIN_DIRECT_URL and PG_DATABASE_SESSION_URL login rules.
-  ['a built URL with a short password', { ...MODE_B, PG_DATABASE_HOST: 'db-direct.example', PG_DATABASE_URL: 'postgresql://crewflow_owner:short0123@db-direct.example:25060/d?sslmode=verify-full' }, 'db-setup.sh', /the crewflow_owner URL built from PG_DATABASE_APP_PASSWORD and PG_DATABASE_HOST/],
-  ['a built URL whose host carries a brace', { ...MODE_B, PG_DATABASE_HOST: 'db{x}', PG_DATABASE_URL: `postgresql://crewflow_owner:${'a'.repeat(40)}@db{x}:25060/d?sslmode=verify-full` }, 'db-setup.sh', /is malformed/],
-  ['a built URL whose port is not digits', { ...MODE_B, PG_DATABASE_HOST: 'db-direct.example', PG_DATABASE_URL: `postgresql://crewflow_owner:${'a'.repeat(40)}@db-direct.example:25x/d?sslmode=verify-full` }, 'db-setup.sh', /is malformed/],
-  ['a built URL whose port has more than 5 digits', { ...MODE_B, PG_DATABASE_HOST: 'db-direct.example', PG_DATABASE_URL: `postgresql://crewflow_owner:${'a'.repeat(40)}@db-direct.example:250600/d?sslmode=verify-full` }, 'db-setup.sh', /is malformed/],
-  ['a built URL whose port smuggles its own query (PG_DATABASE_PORT=5432/x?sslmode=disable&y=)', { ...MODE_B, PG_DATABASE_HOST: 'db-direct.example', PG_DATABASE_PORT: '5432/x?sslmode=disable&y=', PG_DATABASE_URL: `postgresql://crewflow_owner:${'a'.repeat(40)}@db-direct.example:5432/x?sslmode=disable&y=/d?sslmode=verify-full` }, 'db-setup.sh', /is malformed/],
-  ['PG_ADMIN_DIRECT_URL without PG_ADMIN_URL', { ...MODE_C, PG_ADMIN_DIRECT_URL: EXT_ADMIN }, 'db-setup.sh', /PG_ADMIN_DIRECT_URL is set without PG_ADMIN_URL/],
-  ['a PG_ADMIN_DIRECT_URL that logs in as crewflow_owner', { ...MODE_B, PG_ADMIN_DIRECT_URL: EXT_OWNER }, 'db-setup.sh', /PG_ADMIN_DIRECT_URL logs in as crewflow_owner/],
-  ['a PG_DATABASE_SESSION_URL that is not crewflow_owner', { ...MODE_B, PG_DATABASE_SESSION_URL: EXT_ADMIN }, 'db-setup.sh', /PG_DATABASE_SESSION_URL does not log in as crewflow_owner/],
+  ['an argument (the retired db-harden call)', SETUP_BUNDLED, 'db-setup.sh harden', /db-setup\.sh takes no argument \(db-harden is retired/],
+  ['two arguments', SETUP_BUNDLED, 'db-setup.sh harden now', /db-setup\.sh takes no argument/],
+  ['an unknown argument', SETUP_EXT, 'db-setup.sh sh', /db-setup\.sh takes no argument/],
+  ['PG_DATABASE_PASSWORD', { ...SETUP_EXT, PG_DATABASE_PASSWORD: 'y'.repeat(64) }, 'db-setup.sh', /PG_DATABASE_PASSWORD must never reach a container but the bundled db/],
+  ['PG_DATABASE_APP_PASSWORD (retired)', { ...SETUP_BUNDLED, PG_DATABASE_APP_PASSWORD: 'y'.repeat(64) }, 'db-setup.sh', /PG_DATABASE_APP_PASSWORD is retired \(H250\)/],
+  ['PG_ADMIN_URL (retired: the admin URL is PG_DATABASE_URL)', { ...SETUP_EXT, PG_ADMIN_URL: EXT_ADMIN }, 'db-setup.sh', /PG_ADMIN_URL is retired \(H250/],
+  ['PG_ADMIN_DIRECT_URL (retired)', { ...SETUP_EXT, PG_ADMIN_DIRECT_URL: EXT_ADMIN }, 'db-setup.sh', /PG_ADMIN_DIRECT_URL is retired/],
+  ['PG_DATABASE_SESSION_URL (retired)', { ...SETUP_EXT, PG_DATABASE_SESSION_URL: EXT_OWNER }, 'db-setup.sh', /PG_DATABASE_SESSION_URL is retired/],
+  ['CREWFLOW_ROTATE_APP_PASSWORD (retired: H42 resets a password that no longer logs in)', { ...SETUP_EXT, CREWFLOW_ROTATE_APP_PASSWORD: '1' }, 'db-setup.sh', /CREWFLOW_ROTATE_APP_PASSWORD is retired/],
+  ['CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS (retired with db-harden)', { ...SETUP_EXT, CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS: '300' }, 'db-setup.sh', /CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS is retired/],
+  ['CREWFLOW_BUNDLED_DB_ADMIN_URL (retired: the bundled superuser URL is PG_DATABASE_URL)', { ...SETUP_BUNDLED, CREWFLOW_BUNDLED_DB_ADMIN_URL: ADMIN_URL }, 'db-setup.sh', /CREWFLOW_BUNDLED_DB_ADMIN_URL is retired/],
+  ['a CREWFLOW_BUNDLED_DB other than 0 or 1', { ...SETUP_EXT, CREWFLOW_BUNDLED_DB: 'yes' }, 'db-setup.sh', /CREWFLOW_BUNDLED_DB must be exactly 0/],
+  ['an empty PG_DATABASE_URL', { ...SETUP_EXT, PG_DATABASE_URL: '' }, 'db-setup.sh', /PG_DATABASE_URL is empty: it is the ADMIN URL/],
+  ['an unset PG_DATABASE_URL', Object.fromEntries(Object.entries(SETUP_EXT).filter(([k]) => k !== 'PG_DATABASE_URL')), 'db-setup.sh', /PG_DATABASE_URL is empty: it is the ADMIN URL/],
+  ['the bundled db without PG_DATABASE_PASSWORD (fail closed, no compose :?)', { ...SETUP_BUNDLED, PG_DATABASE_URL: BUNDLED_ADMIN_EMPTY }, 'db-setup.sh', /PG_DATABASE_PASSWORD is required for the bundled database/],
+  ['an admin URL with an empty password', { ...SETUP_EXT, PG_DATABASE_URL: 'postgresql://doadmin:@db-direct.example:25060/d?sslmode=verify-full' }, 'db-setup.sh', /the password in PG_DATABASE_URL \(the admin URL\) is empty/],
+  // Converted from the old mode c / "an empty crewflow_owner password" cases: crewflow_owner is never db-setup's login now.
+  ['a crewflow_owner login (the old mode c; an old compose.env)', { ...SETUP_EXT, PG_DATABASE_URL: EXT_OWNER }, 'db-setup.sh', /PG_DATABASE_URL logs in as crewflow_owner, but db-setup needs the ADMIN URL/],
+  ['a crewflow_owner login on the bundled db', { ...SETUP_BUNDLED, PG_DATABASE_URL: RUNTIME_URL }, 'db-setup.sh', /PG_DATABASE_URL logs in as crewflow_owner, but db-setup needs the ADMIN URL/],
+  ['the percent-encoded crewflow%5Fowner login', { ...SETUP_EXT, PG_DATABASE_URL: EXT_OWNER.replace('crewflow_owner:', 'crewflow%5Fowner:') }, 'db-setup.sh', /PG_DATABASE_URL logs in as crewflow_owner/],
+  ['an empty crewflow_owner password', { ...SETUP_BUNDLED, PG_DATABASE_URL: 'postgresql://crewflow_owner:@db:5432/crewflow?sslmode=verify-full' }, 'db-setup.sh', /the password in PG_DATABASE_URL \(the admin URL\) is empty/],
+  ['a schema-role login (crewflow_app)', { ...SETUP_EXT, PG_DATABASE_URL: EXT_ADMIN.replace('doadmin:', 'crewflow_app:') }, 'db-setup.sh', NOT_ADMIN_SETUP],
+  ['a schema-role login in another letter case (Rab_Secure_Owner)', { ...SETUP_EXT, PG_DATABASE_URL: EXT_ADMIN.replace('doadmin:', 'Rab_Secure_Owner:') }, 'db-setup.sh', NOT_ADMIN_SETUP],
+  ['the migrations role (crewflow)', { ...SETUP_EXT, PG_DATABASE_URL: EXT_ADMIN.replace('doadmin:', 'crewflow:') }, 'db-setup.sh', NOT_ADMIN_SETUP],
+  ['a percent-escaped login (crewflow%5Fapp)', { ...SETUP_EXT, PG_DATABASE_URL: EXT_ADMIN.replace('doadmin:', 'crewflow%5Fapp:') }, 'db-setup.sh', NOT_ADMIN_SETUP],
+  ['an admin login without a password', { ...SETUP_EXT, PG_DATABASE_URL: 'postgresql://doadmin@db-direct.example:25060/d?sslmode=verify-full' }, 'db-setup.sh', NOT_ADMIN_SETUP],
+  ['a URL without userinfo', { ...SETUP_EXT, PG_DATABASE_URL: 'postgresql://db-direct.example:25060/d?sslmode=verify-full' }, 'db-setup.sh', NOT_ADMIN_SETUP],
+  ['an unset APP_SECRET', Object.fromEntries(Object.entries(SETUP_EXT).filter(([k]) => k !== 'APP_SECRET')), 'db-setup.sh', /APP_SECRET is empty or shorter than 32 characters/],
+  ['an APP_SECRET shorter than 32', { ...SETUP_EXT, APP_SECRET: 'a1b2c3d4e5f6g7h8i9j0' }, 'db-setup.sh', /APP_SECRET is empty or shorter than 32 characters/],
+  ['an APP_SECRET with a trailing CR', { ...SETUP_EXT, APP_SECRET: `${STRONG_SECRET}\r` }, 'db-setup.sh', /APP_SECRET starts or ends with whitespace/],
+  ['an APP_SECRET with a leading space', { ...SETUP_EXT, APP_SECRET: ` ${STRONG_SECRET}` }, 'db-setup.sh', /APP_SECRET starts or ends with whitespace/],
+  ['an APP_SECRET with a trailing tab', { ...SETUP_EXT, APP_SECRET: `${STRONG_SECRET}\t` }, 'db-setup.sh', /APP_SECRET starts or ends with whitespace/],
+  ['CREWFLOW_BUNDLED_DB=0 with the admin URL still on host db', { ...SETUP_EXT, PG_DATABASE_URL: ADMIN_URL }, 'db-setup.sh', /CREWFLOW_BUNDLED_DB=0 \(your own database\) but PG_DATABASE_URL still names the bundled host db/],
 ]) {
-  r = run(`setup-refuse-${label.replace(/[^a-z]+/gi, '-')}`, env, { entry });
-  check(`14g db-setup.sh refuses ${label} (64) before the child runs; nothing is printed of the value`, r.code === 64 && pattern.test(r.out) && !boot(r.out) &&
-    !r.out.includes('y'.repeat(64)) && !r.out.includes('ADMINSENTINEL') && !r.out.includes(OWNER_PW), r.out);
+  r = run(`setup-refuse-${label.replace(/[^a-z0-9]+/gi, '-')}`, env, { entry, handover: {} });
+  check(`14h DENIAL db-setup.sh: ${label} -> refused (64) before the child runs; nothing handed over; no value printed`, r.code === 64 && pattern.test(r.out) && !child(r.out) &&
+    !DONE.test(r.out) && startsNothingElse(r.out) && !r.out.includes('y'.repeat(64)) && setupClean(r.out), r.out);
 }
-// Re-review N3 of #259: a well-formed built URL (exactly /<name>?sslmode=verify-full after the port) still passes.
-r = run('setup-built-ok', { ...MODE_B, PG_DATABASE_HOST: 'db-direct.example', PG_DATABASE_PORT: '25060', PG_DATABASE_NAME: 'd', PG_DATABASE_URL: `postgresql://crewflow_owner:${'a'.repeat(40)}@db-direct.example:25060/d?sslmode=verify-full` }, { entry: 'db-setup.sh' });
-check('14g2 db-setup.sh accepts a well-formed built URL (the child runs)', r.code === 0 && !/is malformed/.test(r.out) && !!boot(r.out), r.out);
-// #257 + #259 combined (OpenShip): PG_ADMIN_URL with sslmode=require and the built crewflow_owner URL reach the child.
-r = run('setup-admin-require', { ...MODE_B, PG_ADMIN_URL: EXT_ADMIN.replace('verify-full', 'require'), PG_DATABASE_HOST: 'db-direct.example', PG_DATABASE_PORT: '25060', PG_DATABASE_NAME: 'd', PG_DATABASE_URL: `postgresql://crewflow_owner:${'a'.repeat(40)}@db-direct.example:25060/d?sslmode=verify-full` }, { entry: 'db-setup.sh' });
-check('14g3 db-setup.sh accepts PG_ADMIN_URL with sslmode=require (the child runs)', r.code === 0 && !!boot(r.out), r.out);
-for (const [label, env, want] of [
-  // docker-compose.production.yml's db-setup: ${PG_SSL_CA_CERT_PATH:-} / ${PG_SSL_CA_CERT:-}, both present and EMPTY.
-  ['mode a (bundled db), both CA settings blank -> the bundled CA', { ...BUNDLED, PG_SSL_CA_CERT_PATH: '', PG_SSL_CA_CERT: '' }, DB_CA],
-  ['mode b, admin on host db, CA unset -> the bundled CA', { ...MODE_B, CREWFLOW_BUNDLED_DB: '1', PG_ADMIN_URL: ADMIN_URL, PG_DATABASE_URL: RUNTIME_URL }, DB_CA],
-  ['mode b, admin on host db, CA set -> kept', { ...MODE_B, CREWFLOW_BUNDLED_DB: '1', PG_ADMIN_URL: ADMIN_URL, PG_DATABASE_URL: RUNTIME_URL, PG_SSL_CA_CERT_PATH: '/run/crewflow/pg-ca.crt' }, '/run/crewflow/pg-ca.crt'],
-  ['mode c, external host -> not set', MODE_C, '-'],
+// 14i. The hand-over writer (the REAL write-db-target.js) fails closed after a successful child: no volume, a read-only
+// volume, a weak APP_SECRET (the node rule: 8+ different characters), a transaction-pooler admin URL.
+for (const [label, env, opts, reason] of [
+  ['no hand-over volume mounted (read-only root)', SETUP_BUNDLED, { dockerArgs: SETUP_RO }, /\[db-target\] REFUSED - /],
+  ['a read-only hand-over volume', SETUP_BUNDLED, { target: { dir: null, mode: 'ro' } }, /\[db-target\] REFUSED - /],
+  ['a weak APP_SECRET (one repeated character)', { ...SETUP_BUNDLED, APP_SECRET: 'x'.repeat(40) }, { handover: {} }, /too weak/],
+  ['a transaction-pooler admin URL', { ...SETUP_EXT, PG_DATABASE_URL: 'postgresql://doadmin:ADMINSENTINEL5@ep-x-pooler.eu-central-1.aws.neon.tech:5432/d?sslmode=verify-full' }, { handover: {} }, /pooler/],
 ]) {
-  r = run(`setup-ca-${label.replace(/[^a-z]+/g, '-')}`, env, { entry: 'db-setup.sh' });
-  check(`14h db-setup.sh CA: ${label} (the bootstrap child gets it)`, r.code === 0 && field(boot(r.out), 'ca') === want, r.out);
+  const o = { ...opts };
+  if (o.target && o.target.dir === null) o.target = { dir: targetDir(), mode: 'ro' };
+  r = run(`setup-handover-fail-${label.replace(/[^a-z0-9]+/gi, '-')}`, env, { entry: 'db-setup.sh', ...o });
+  check(`14i DENIAL the hand-over: ${label} -> refused (64) with the fixed line; not done; no value printed`, r.code === 64 && reason.test(r.out) &&
+    /db-setup: REFUSED - the database address could not be handed over to rab-api and rab-worker/.test(r.out) && !DONE.test(r.out) && !r.out.includes('ADMINSENTINEL'), r.out);
+}
+// 14j. The CA: db-setup connects with the admin URL, so the bundled CA follows ITS host (compose gives both CA settings EMPTY).
+for (const [label, env, want] of [
+  ['the bundled db, both CA settings blank -> the bundled CA', { ...SETUP_BUNDLED, PG_SSL_CA_CERT_PATH: '', PG_SSL_CA_CERT: '' }, DB_CA],
+  ['the bundled db, a CA path set -> kept', { ...SETUP_BUNDLED, PG_SSL_CA_CERT_PATH: '/run/crewflow/pg-ca.crt' }, '/run/crewflow/pg-ca.crt'],
+  ['your own database -> not set', SETUP_EXT, '-'],
+]) {
+  r = run(`setup-ca-${label.replace(/[^a-z]+/g, '-')}`, env, { entry: 'db-setup.sh', handover: {} });
+  check(`14j db-setup.sh CA: ${label} (the migrate child gets it)`, r.code === 0 && field(child(r.out), 'ca') === want, r.out);
 }
 
-// 16. Security review of PR #246, L2, as changed by the one-URL plan §2 (Stream 2 PR 3, SECURITY TRADE-OFF): rab-api, the
-// owner CLI one-off and rab-worker accept a PG_DATABASE_URL whose login is not crewflow_owner ONLY as one-URL mode's admin
-// login (a plain, non-empty login with a password that is not a Crewflow schema role in any letter case, plus an APP_SECRET of
-// 32+ characters). Every other non-crewflow_owner login is still refused (64) BEFORE any node process runs. The node side
-// (one-url.ts) refuses the rest (the pooler shape, H41) before connecting. The percent-encoded underscore form of
-// crewflow_owner is the same login and is accepted.
+// 16. Security review of PR #246, L2, as changed by H250 (the Twenty Helm way): rab-api, the owner CLI one-off and rab-worker
+// connect ONLY as crewflow_owner. One-URL mode on them (an admin PG_DATABASE_URL swapped for crewflow_owner in the start
+// script, security review of #493) is RETIRED: the admin URL belongs to the one-shot db-setup job only.
+// ASSERTION CHANGE (H250): every old "one-URL mode accepted" case below is kept and now asserts the REFUSAL (64) before any
+// node process runs; the old swap-helper denials assert the same of the hand-over builder.
 {
   const L2_ADMIN = 'postgresql://doadmin:ADMINSENTINEL9@db-direct.example:25060/d?sslmode=verify-full';
   const NODE_STUBS = ['check', 'main', 'register', 'command', 'workermain', 'bootstrap', 'twentymigrate'];
-  const noNode = (out) => NODE_STUBS.every((n) => !line(out, n)) && !/STUB tini/.test(out);
-  const NOT_ADMIN = /PG_DATABASE_URL does not log in as crewflow_owner, and its login cannot be your database admin login \(one-URL mode\)/;
-  const NO_SECRET = /PG_DATABASE_URL is your database admin login \(one-URL mode\), and the crewflow_owner password is derived from APP_SECRET/;
+  const noNode = (out) => NODE_STUBS.every((n) => !line(out, n)) && !/STUB tini/.test(out) && !/STUB (oneurlowner|ownerurlstub)/.test(out);
+  const NOT_OWNER = /PG_DATABASE_URL does not log in as crewflow_owner\. Leave it unset on rab-(api|worker)/;
+  const IS_ADMIN = /PG_DATABASE_URL is a database admin login\. The admin URL belongs ONLY to the one-shot db-setup job \(H250\)/;
   const ONEOFF_CLI = 'api-prestart.sh node /app/packages/rab-server/dist/command/main.js bootstrap-admin';
   const withoutSecret = (env) => Object.fromEntries(Object.entries(env).filter(([k]) => k !== 'APP_SECRET'));
   for (const [label, entry, env, pattern] of [
-    ['rab-api: a schema-role login (crewflow_app)', 'api-prestart.sh', { ...BASE, PG_DATABASE_URL: L2_ADMIN.replace('doadmin:', 'crewflow_app:') }, NOT_ADMIN],
-    ['rab-api: a schema-role login in another letter case (Rab_Secure_Owner)', 'api-prestart.sh', { ...BASE, PG_DATABASE_URL: L2_ADMIN.replace('doadmin:', 'Rab_Secure_Owner:') }, NOT_ADMIN],
-    ['rab-api: a percent-escaped login (crewflow%5Fapp)', 'api-prestart.sh', { ...BASE, PG_DATABASE_URL: L2_ADMIN.replace('doadmin:', 'crewflow%5Fapp:') }, NOT_ADMIN],
-    ['rab-api: a look-alike of crewflow_owner (crewflow_owner2)', 'api-prestart.sh', { ...MIGRATE_ON, PG_DATABASE_URL: RUNTIME_URL.replace('crewflow_owner:', 'crewflow_owner2:').replace(OWNER_PW, 'ADMINSENTINEL3') }, null],
-    ['rab-api: an admin login with an empty password', 'api-prestart.sh', { ...BASE, PG_DATABASE_URL: 'postgresql://doadmin:@db-direct.example:25060/d?sslmode=verify-full' }, NOT_ADMIN],
-    ['rab-api: an admin login without APP_SECRET', 'api-prestart.sh', withoutSecret({ ...BASE, PG_DATABASE_URL: L2_ADMIN }), NO_SECRET],
-    ['rab-api: an admin login with a short APP_SECRET', 'api-prestart.sh', { ...BASE, APP_SECRET: 'x'.repeat(31), PG_DATABASE_URL: L2_ADMIN }, NO_SECRET],
-    ['the owner CLI one-off: a schema-role login', ONEOFF_CLI, { ...BASE, PG_DATABASE_URL: L2_ADMIN.replace('doadmin:', 'crewflow_worker:') }, NOT_ADMIN],
-    ['the owner CLI one-off: an admin login without APP_SECRET', ONEOFF_CLI, withoutSecret({ ...BASE, PG_DATABASE_URL: L2_ADMIN }), NO_SECRET],
-    ['rab-worker: a schema-role login', 'worker-start.sh', { ...W, PG_DATABASE_URL: L2_ADMIN.replace('doadmin:', 'crewflow:') }, NOT_ADMIN],
-    ['rab-worker (no userinfo)', 'worker-start.sh', { ...W, PG_DATABASE_URL: 'postgresql://db-direct.example:25060/d?sslmode=verify-full' }, NOT_ADMIN],
-    ['rab-worker: an admin login without APP_SECRET', 'worker-start.sh', withoutSecret({ ...W, PG_DATABASE_URL: L2_ADMIN }), NO_SECRET],
+    ['rab-api: a schema-role login (crewflow_app)', 'api-prestart.sh', { ...BASE, PG_DATABASE_URL: L2_ADMIN.replace('doadmin:', 'crewflow_app:') }, NOT_OWNER],
+    ['rab-api: a schema-role login in another letter case (Rab_Secure_Owner)', 'api-prestart.sh', { ...BASE, PG_DATABASE_URL: L2_ADMIN.replace('doadmin:', 'Rab_Secure_Owner:') }, NOT_OWNER],
+    ['rab-api: a percent-escaped login (crewflow%5Fapp)', 'api-prestart.sh', { ...BASE, PG_DATABASE_URL: L2_ADMIN.replace('doadmin:', 'crewflow%5Fapp:') }, NOT_OWNER],
+    // Was 16a2 (a look-alike accepted as one-URL mode): a look-alike is never crewflow_owner, and as a plain login it is an admin login.
+    ['rab-api: a look-alike of crewflow_owner (crewflow_owner2)', 'api-prestart.sh', { ...MIGRATE_ON, PG_DATABASE_URL: RUNTIME_URL.replace('crewflow_owner:', 'crewflow_owner2:').replace(OWNER_PW, 'ADMINSENTINEL3') }, IS_ADMIN],
+    ['rab-api: an admin login with an empty password', 'api-prestart.sh', { ...BASE, PG_DATABASE_URL: 'postgresql://doadmin:@db-direct.example:25060/d?sslmode=verify-full' }, NOT_OWNER],
+    ['rab-api: an admin login (with APP_SECRET)', 'api-prestart.sh', { ...MIGRATE_ON, PG_DATABASE_URL: L2_ADMIN }, IS_ADMIN],
+    ['rab-api: an admin login without APP_SECRET', 'api-prestart.sh', withoutSecret({ ...BASE, PG_DATABASE_URL: L2_ADMIN }), IS_ADMIN],
+    ['rab-api: an admin login with a short APP_SECRET', 'api-prestart.sh', { ...BASE, APP_SECRET: 'x'.repeat(31), PG_DATABASE_URL: L2_ADMIN }, IS_ADMIN],
+    ['rab-api: the bundled superuser URL', 'api-prestart.sh', { ...MIGRATE_ON, PG_DATABASE_URL: ADMIN_URL }, IS_ADMIN],
+    ['the owner CLI one-off: a schema-role login', ONEOFF_CLI, { ...BASE, PG_DATABASE_URL: L2_ADMIN.replace('doadmin:', 'crewflow_worker:') }, NOT_OWNER],
+    ['the owner CLI one-off: an admin login', ONEOFF_CLI, { ...BASE, PG_DATABASE_URL: L2_ADMIN }, IS_ADMIN],
+    ['the owner CLI one-off: an admin login without APP_SECRET', ONEOFF_CLI, withoutSecret({ ...BASE, PG_DATABASE_URL: L2_ADMIN }), IS_ADMIN],
+    ['rab-worker: a schema-role login', 'worker-start.sh', { ...W, PG_DATABASE_URL: L2_ADMIN.replace('doadmin:', 'crewflow:') }, NOT_OWNER],
+    ['rab-worker (no userinfo)', 'worker-start.sh', { ...W, PG_DATABASE_URL: 'postgresql://db-direct.example:25060/d?sslmode=verify-full' }, NOT_OWNER],
+    ['rab-worker: an admin login', 'worker-start.sh', { ...W, PG_DATABASE_URL: L2_ADMIN }, IS_ADMIN],
+    ['rab-worker: an admin login without APP_SECRET', 'worker-start.sh', withoutSecret({ ...W, PG_DATABASE_URL: L2_ADMIN }), IS_ADMIN],
+    ['rab-worker: the bundled superuser URL', 'worker-start.sh', { ...W, PG_DATABASE_URL: ADMIN_URL }, IS_ADMIN],
   ]) {
     r = run(`l2-${label.replace(/[^a-z0-9]+/gi, '-')}`, env, { entry, ctl: { 'migrate-seq': '0' } });
-    // crewflow_owner2 is a plain non-schema login: one-URL mode accepts it in the shell (the node side decides); listed to
-    // prove a look-alike is never taken as crewflow_owner itself (no owner-only path, no bypass of the node checks).
-    if (pattern === null) {
-      check(`16a2 ${label}: not crewflow_owner, so it is one-URL mode (never the crewflow_owner pass-through); the value is never printed`,
-        r.code === 0 && /one-URL mode: PG_DATABASE_URL is your database admin login/.test(r.out) && !r.out.includes('ADMINSENTINEL'), r.out);
-      continue;
-    }
-    check(`16a DENIAL L2 / one-URL: ${label} -> refused (64) before any node process ran; the value is never printed`,
+    check(`16a DENIAL L2 / H250: ${label} -> refused (64) before any node process ran; the value is never printed`,
       r.code === 64 && pattern.test(r.out) && noNode(r.out) && !r.out.includes('ADMINSENTINEL'), r.out);
   }
-  // One-URL mode accepted (security review of #493, L1): only the migrate child gets the admin URL. The start script then
-  // derives the crewflow_owner URL (the helper's stdout goes into a command substitution, never argv) and exports it before
-  // the final exec, so the registration, tini and main.js (and the Worker, and the owner CLI one-off) start with
-  // crewflow_owner in their kernel environment and the admin URL nowhere in it (admin= / admin1= read /proc/<pid>/environ).
-  const OWNER_FROM_ADMIN = oneUrlOwner(L2_ADMIN);
-  // admin1 (PID 1's environment) is checked for processes that run under tini: before the final exec PID 1 is still the
-  // script itself, started with the deploy's environment (the registration runs then; its OWN environment is checked).
-  const ownerOnly = (l, { underTini = true } = {}) => field(l, 'login') === 'crewflow_owner' && field(l, 'url') === hash(OWNER_FROM_ADMIN) && field(l, 'admin') === 'absent' &&
-    (!underTini || field(l, 'admin1') === 'absent') && keysOf(l, 'self').includes('CREWFLOW_ONE_URL_SOURCE_DIGEST');
-  r = run('one-url-api', { ...MIGRATE_ON, PG_DATABASE_URL: L2_ADMIN }, { ctl: { 'migrate-seq': '0' } });
-  check('16c one-URL mode on rab-api: the migrate child holds the admin URL; the registration, tini and main.js start with crewflow_owner only; one value-free line', r.code === 0 &&
-    field(migrated(r.out), 'url') === hash(L2_ADMIN) && ownerOnly(line(r.out, 'main')) && ownerOnly(line(r.out, 'register'), { underTini: false }) && /STUB tini pid=1 admin=absent /.test(r.out) &&
-    /STUB oneurlowner admin=present argv=-/.test(r.out) &&
-    /api-prestart: one-URL mode: PG_DATABASE_URL is your database admin login; the migrate child sets up crewflow_owner/.test(r.out) && !r.out.includes('ADMINSENTINEL9@') && !r.out.includes(ONE_URL_STUB_PW), r.out);
-  r = run('one-url-worker', { ...W, PG_DATABASE_URL: L2_ADMIN }, { entry: 'worker-start.sh' });
-  check('16c2 one-URL mode on rab-worker: tini and the Worker start with crewflow_owner only (it never sets up the database)', r.code === 0 &&
-    ownerOnly(line(r.out, 'workermain')) && /STUB tini pid=1 admin=absent /.test(r.out) && /worker-start: one-URL mode: .*the Worker never sets up the database/.test(r.out) &&
-    !line(r.out, 'bootstrap') && !line(r.out, 'twentymigrate') && !r.out.includes(ONE_URL_STUB_PW), r.out);
-  r = run('one-url-oneoff-cli', { ...BASE, PG_DATABASE_URL: L2_ADMIN }, { entry: ONEOFF_CLI });
-  check('16c3 one-URL mode: the owner CLI one-off starts with crewflow_owner only (tini too)', r.code === 0 && ownerOnly(line(r.out, 'command')) && /STUB tini pid=1 admin=absent /.test(r.out), r.out);
-  // L1 DENIALS: the helper refuses, or prints an unexpected shape -> refused (64); nothing after it starts, no value printed.
-  for (const [label, entry, env, ctl, started] of [
-    ['rab-api, the helper refuses', 'api-prestart.sh', { ...MIGRATE_ON, PG_DATABASE_URL: L2_ADMIN }, { 'migrate-seq': '0', oneurlowner: '64' }, ['register', 'main']],
-    ['rab-api, a malformed digest', 'api-prestart.sh', { ...MIGRATE_ON, PG_DATABASE_URL: L2_ADMIN }, { 'migrate-seq': '0', 'oneurlowner-shape': 'bad' }, ['register', 'main']],
-    ['rab-worker, the helper refuses', 'worker-start.sh', { ...W, PG_DATABASE_URL: L2_ADMIN }, { oneurlowner: '64' }, ['workermain']],
-    ['the owner CLI one-off, the helper refuses', ONEOFF_CLI, { ...BASE, PG_DATABASE_URL: L2_ADMIN }, { oneurlowner: '64' }, ['command']],
+  // Was 16c / 16c2 / 16c3 (one-URL mode accepted on rab-api, rab-worker, the one-off): now refused; the admin URL reaches no
+  // process of these services, not even a short-lived one.
+  for (const [label, entry, env] of [
+    ['rab-api (CREWFLOW_MIGRATE_ON_START=true)', 'api-prestart.sh', { ...MIGRATE_ON, PG_DATABASE_URL: L2_ADMIN }],
+    ['rab-worker', 'worker-start.sh', { ...W, PG_DATABASE_URL: L2_ADMIN }],
+    ['the owner CLI one-off', ONEOFF_CLI, { ...BASE, PG_DATABASE_URL: L2_ADMIN }],
   ]) {
-    r = run(`one-url-swap-deny-${label.replace(/[^a-z0-9]+/gi, '-')}`, env, { entry, ctl });
-    check(`16f DENIAL L1: ${label} -> refused (64); nothing after it starts (no tini); no value printed`, r.code === 64 &&
-      /one-URL mode: the (crewflow_owner URL could not be derived|derived crewflow_owner URL has an unexpected shape)/.test(r.out) && started.every((n) => !line(r.out, n)) &&
-      !/STUB tini/.test(r.out) && !r.out.includes('ADMINSENTINEL9@') && !r.out.includes(ONE_URL_STUB_PW), r.out);
+    r = run(`h250-admin-refused-${label.replace(/[^a-z0-9]+/gi, '-')}`, env, { entry, ctl: { 'migrate-seq': '0' } });
+    check(`16c DENIAL H250: an admin PG_DATABASE_URL on ${label} -> refused (64): no migrate child, no swap helper, no builder, no tini; never printed`, r.code === 64 && IS_ADMIN.test(r.out) &&
+      noNode(r.out) && !migrated(r.out) && !/one-URL mode/.test(r.out) && !r.out.includes('ADMINSENTINEL') && !r.out.includes(ONE_URL_STUB_PW), r.out);
   }
-  // With a crewflow_owner URL the helper never runs (no one-URL mode).
-  r = run('owner-url-no-swap', MIGRATE_ON, { ctl: { 'migrate-seq': '0' } });
-  check('16f2 a crewflow_owner URL: the swap helper never runs and main.js gets the URL unchanged', r.code === 0 && !/STUB oneurlowner/.test(r.out) && field(line(r.out, 'main'), 'url') === hash(RUNTIME_URL), r.out);
-  // Security review of #493, I2: APP_SECRET with leading or trailing whitespace is refused (never trimmed) in one-URL mode.
+  // Was 16f (the swap helper refuses / a malformed digest): the hand-over builder refuses, or prints an unexpected shape
+  // (an admin URL, an empty password, another login) -> refused (64); nothing after it starts; no value printed.
+  for (const [label, entry, env, ctl, started] of [
+    ['rab-api, the builder refuses', 'api-prestart.sh', H_API, { ownerurl: '64' }, ['check', 'register', 'main']],
+    ['rab-api, the builder prints an admin URL', 'api-prestart.sh', H_API, { 'ownerurl-out': `${ADMIN_URL}\n` }, ['check', 'register', 'main']],
+    ['rab-api, the builder prints an empty crewflow_owner password', 'api-prestart.sh', H_API, { 'ownerurl-out': 'postgres://crewflow_owner:@db:5432/crewflow\n' }, ['check', 'main']],
+    ['rab-api, the builder prints nothing', 'api-prestart.sh', H_API, { 'ownerurl-out': '' }, ['check', 'main']],
+    ['rab-worker, the builder refuses', 'worker-start.sh', H_WORKER, { ownerurl: '64' }, ['workermain']],
+    ['rab-worker, the builder prints an admin URL', 'worker-start.sh', H_WORKER, { 'ownerurl-out': `${ADMIN_URL}\n` }, ['workermain']],
+    ['the owner CLI one-off, the builder refuses', ONEOFF_CLI, H_API, { ownerurl: '64' }, ['command']],
+    ['the owner CLI one-off, the builder prints an admin URL', ONEOFF_CLI, H_API, { 'ownerurl-out': `${ADMIN_URL}\n` }, ['command']],
+  ]) {
+    r = run(`builder-deny-${label.replace(/[^a-z0-9]+/gi, '-')}`, env, { entry, ctl, handover: GOOD, ownerUrlStub: true });
+    check(`16f DENIAL the hand-over builder: ${label} -> refused (64); nothing after it starts (no tini); no value printed`, r.code === 64 &&
+      /the crewflow_owner URL (could not be built from the db-setup hand-over|built from the db-setup hand-over has an unexpected shape)/.test(r.out) && started.every((n) => !line(r.out, n)) &&
+      !/STUB tini/.test(r.out) && !r.out.includes('ADMINSENTINEL'), r.out);
+  }
+  // With a crewflow_owner URL given directly the builder never runs (and neither does the retired swap helper).
+  r = run('owner-url-no-builder', MIGRATE_ON, { ctl: { 'migrate-seq': '0' }, ownerUrlStub: true, handover: GOOD });
+  check('16f2 a crewflow_owner URL given directly: the hand-over builder never runs and main.js gets the URL unchanged', r.code === 0 && !/STUB (oneurlowner|ownerurlstub)/.test(r.out) &&
+    field(line(r.out, 'main'), 'url') === hash(RUNTIME_URL), r.out);
+  // Was 16g (I2, APP_SECRET whitespace in one-URL mode): the admin login is refused first, whatever APP_SECRET holds (the
+  // whitespace rule itself is enforced by the builder, cases 11k7, and by db-setup.sh, cases 14h).
   for (const [label, entry, env] of [
     ['rab-api, a trailing CR', 'api-prestart.sh', { ...MIGRATE_ON, APP_SECRET: `${'x'.repeat(40)}\r`, PG_DATABASE_URL: L2_ADMIN }],
     ['rab-api, a leading space', 'api-prestart.sh', { ...MIGRATE_ON, APP_SECRET: ` ${'x'.repeat(40)}`, PG_DATABASE_URL: L2_ADMIN }],
     ['rab-worker, a trailing tab', 'worker-start.sh', { ...W, APP_SECRET: `${'x'.repeat(40)}\t`, PG_DATABASE_URL: L2_ADMIN }],
   ]) {
-    r = run(`one-url-secret-ws-${label.replace(/[^a-z0-9]+/gi, '-')}`, env, { entry, ctl: { 'migrate-seq': '0' } });
-    check(`16g DENIAL I2: ${label} on APP_SECRET -> refused (64) before any node process ran; no value printed`, r.code === 64 &&
-      /APP_SECRET starts or ends with whitespace/.test(r.out) && noNode(r.out) && !/STUB oneurlowner/.test(r.out) && !r.out.includes('ADMINSENTINEL'), r.out);
+    r = run(`admin-secret-ws-${label.replace(/[^a-z0-9]+/gi, '-')}`, env, { entry, ctl: { 'migrate-seq': '0' } });
+    check(`16g DENIAL: an admin login with ${label} on APP_SECRET -> refused (64) as an admin login before any node process ran; no value printed`, r.code === 64 &&
+      IS_ADMIN.test(r.out) && noNode(r.out) && !r.out.includes('ADMINSENTINEL'), r.out);
   }
+  // Was 16c4 (any other one-off refused in one-URL mode): any one-off with an admin login is refused.
   for (const entry of ['api-prestart.sh node /app/x.js', 'api-prestart.sh sh -c true', 'api-prestart.sh node /app/packages/rab-server/dist/main.js']) {
-    r = run(`one-url-oneoff-other-${hash(entry)}`, { ...BASE, PG_DATABASE_URL: L2_ADMIN }, { entry });
-    check(`16c4 DENIAL one-URL mode: any other one-off (${entry.split(' ').slice(1).join(' ')}) would hold the admin login -> refused (64), nothing ran`,
-      r.code === 64 && /one-URL mode: the only one-off command is the owner CLI/.test(r.out) && noNode(r.out), r.out);
+    r = run(`admin-oneoff-other-${hash(entry)}`, { ...BASE, PG_DATABASE_URL: L2_ADMIN }, { entry });
+    check(`16c4 DENIAL: an admin login on any one-off (${entry.split(' ').slice(1).join(' ')}) -> refused (64), nothing ran`, r.code === 64 && IS_ADMIN.test(r.out) && noNode(r.out), r.out);
   }
   r = run('one-off-other-owner-url', BASE, { entry: 'api-prestart.sh node /app/x.js' });
-  check('16c5 with a crewflow_owner URL any one-off still runs as before (the restriction is one-URL mode only)', r.code !== 64 || !/the only one-off command is the owner CLI/.test(r.out), r.out);
-  // Security review F2 of #493: one-URL mode never starts the API without the migrate child (bootstrap + harden).
+  check('16c5 with a crewflow_owner URL any one-off still runs as before', r.code !== 64 || !/the only one-off command is the owner CLI/.test(r.out), r.out);
+  // Was 16e (F2 of #493, one-URL mode never without the migrate child): an admin login is refused whatever the migrate setting.
   for (const [label, env] of [['CREWFLOW_MIGRATE_ON_START=false', { ...BASE, PG_DATABASE_URL: L2_ADMIN }], ['DISABLE_DB_MIGRATIONS=true', { ...BASE, DISABLE_DB_MIGRATIONS: 'true', PG_DATABASE_URL: L2_ADMIN }]]) {
-    r = run(`one-url-no-migrate-${label.replace(/[^a-z0-9]+/gi, '-')}`, env);
-    check(`16e DENIAL one-URL mode with ${label} -> refused (64): no schema check, no registration, no API`, r.code === 64 &&
-      /one-URL mode \(PG_DATABASE_URL is your database admin login\) needs CREWFLOW_MIGRATE_ON_START=true/.test(r.out) && !line(r.out, 'check') && !line(r.out, 'register') && !line(r.out, 'main') && !r.out.includes('ADMINSENTINEL'), r.out);
+    r = run(`admin-no-migrate-${label.replace(/[^a-z0-9]+/gi, '-')}`, env);
+    check(`16e DENIAL an admin login with ${label} -> refused (64): no schema check, no registration, no API`, r.code === 64 && IS_ADMIN.test(r.out) &&
+      !line(r.out, 'check') && !line(r.out, 'register') && !line(r.out, 'main') && !r.out.includes('ADMINSENTINEL'), r.out);
   }
   r = run('owner-url-no-migrate', BASE);
   check('16e2 a crewflow_owner URL with CREWFLOW_MIGRATE_ON_START=false still starts as before (the read-only check path)', r.code === 0 && Boolean(line(r.out, 'check')) && Boolean(line(r.out, 'main')), r.out);
-  const oneUrlBlock = (file) => { const t = fs.readFileSync(file, 'utf8'); const a = t.indexOf('# BEGIN crewflow one-URL login check'); const b = t.indexOf('# END crewflow one-URL login check'); return a >= 0 && b > a ? t.slice(a, b) : null; };
-  check('16d the one-URL login check block is identical in api-prestart.sh and worker-start.sh', oneUrlBlock(PRESTART) !== null && oneUrlBlock(PRESTART) === oneUrlBlock(WORKER_START), 'the BEGIN/END crewflow one-URL login check blocks differ');
-  const swapBlock = (file) => { const t = fs.readFileSync(file, 'utf8'); const a = t.indexOf('# BEGIN crewflow one-URL swap'); const b = t.indexOf('# END crewflow one-URL swap'); return a >= 0 && b > a ? t.slice(a, b) : null; };
-  check('16d2 the one-URL swap block (security review of #493, L1) is identical in api-prestart.sh and worker-start.sh, and its helper output only feeds a command substitution',
-    swapBlock(PRESTART) !== null && swapBlock(PRESTART) === swapBlock(WORKER_START) && /ou_line=\$\(node packages\/rab-server\/dist\/database\/typeorm\/scripts\/owner-login\/one-url-owner-url\.js\)/.test(swapBlock(PRESTART)) &&
-    !/echo[^\n]*\$ou_(line|url|digest)/.test(swapBlock(PRESTART)), 'the BEGIN/END crewflow one-URL swap blocks differ, or the helper output is echoed');
+  const blockOf = (name) => (file) => { const t = fs.readFileSync(file, 'utf8'); const a = t.indexOf(`# BEGIN crewflow ${name}`); const b = t.indexOf(`# END crewflow ${name}`); return a >= 0 && b > a ? t.slice(a, b) : null; };
+  const oneUrlBlock = blockOf('one-URL login check');
+  check('16d the one-URL login check block (now: "is this an admin login?") is identical in api-prestart.sh, worker-start.sh and db-setup.sh',
+    oneUrlBlock(PRESTART) !== null && oneUrlBlock(PRESTART) === oneUrlBlock(WORKER_START) && oneUrlBlock(PRESTART) === oneUrlBlock(DB_SETUP), 'the BEGIN/END crewflow one-URL login check blocks differ');
+  // Was 16d2 (the one-URL swap block identical, its helper output only in a command substitution): the swap is gone; the
+  // db-target URL block replaces it, under the same rules.
+  const swapBlock = blockOf('one-URL swap');
+  const dtBlock = blockOf('db-target URL');
+  check('16d2 the one-URL swap is retired: no swap block and no one-url-owner-url.js in api-prestart.sh, worker-start.sh or db-setup.sh',
+    [PRESTART, WORKER_START, DB_SETUP].every((f) => swapBlock(f) === null && !fs.readFileSync(f, 'utf8').includes('one-url-owner-url')), 'a script still carries the one-URL swap');
+  check('16d3 the db-target URL block is identical in api-prestart.sh and worker-start.sh, absent from db-setup.sh; the builder gets the fixed path, its output only feeds a command substitution and is never echoed',
+    dtBlock(PRESTART) !== null && dtBlock(PRESTART) === dtBlock(WORKER_START) && dtBlock(DB_SETUP) === null &&
+    /dt_url=\$\(node packages\/rab-server\/dist\/database\/typeorm\/scripts\/owner-login\/owner-url-from-target\.js \/run\/crewflow\/db-target\/target\) \|\| dt_status=\$\?/.test(dtBlock(PRESTART)) &&
+    !/(echo|printf)[^\n]*\$\{?dt_url/.test(dtBlock(PRESTART)) && (dtBlock(PRESTART).match(/owner-url-from-target/g) || []).length >= 1, 'the BEGIN/END crewflow db-target URL blocks differ, or the builder output is echoed');
   const ENCODED = RUNTIME_URL.replace('crewflow_owner:', 'crewflow%5Fowner:');
   r = run('l2-encoded-api', { ...BASE, PG_DATABASE_URL: ENCODED });
   check('16b the percent-encoded crewflow%5Fowner login is crewflow_owner: rab-api starts with it unchanged', r.code === 0 && field(line(r.out, 'main'), 'url') === hash(ENCODED), r.out);
   const ENCODED_LOWER = RUNTIME_URL.replace('crewflow_owner:', 'crewflow%5fowner:');
   r = run('l2-encoded-worker', { ...W, PG_DATABASE_URL: ENCODED_LOWER }, { entry: 'worker-start.sh' });
   check('16b ... and rab-worker (lower-case %5f)', r.code === 0 && field(line(r.out, 'workermain'), 'url') === hash(ENCODED_LOWER), r.out);
-  r = run('l2-encoded-setup', { ...MODE_C, PG_DATABASE_URL: EXT_OWNER.replace('crewflow_owner:', 'crewflow%5Fowner:') }, { entry: 'db-setup.sh' });
-  check('16b ... and db-setup (the child decides the rest)', r.code === 0 && Boolean(boot(r.out)), r.out);
+  // ASSERTION CHANGE (H250): db-setup needs the ADMIN URL, so the encoded crewflow_owner login is refused there (was: accepted).
+  r = run('l2-encoded-setup', { ...SETUP_EXT, PG_DATABASE_URL: EXT_OWNER.replace('crewflow_owner:', 'crewflow%5Fowner:') }, { entry: 'db-setup.sh', handover: {} });
+  check('16b ... and db-setup REFUSES it (64): the encoded form is crewflow_owner too, never an admin login', r.code === 64 && /PG_DATABASE_URL logs in as crewflow_owner/.test(r.out) && !child(r.out), r.out);
 }
 
-// 17. Owner decision M1: `db-setup.sh harden` is the one-shot db-harden service. It runs the same refusals and mode
-// selection, then the child with --harden (bundled / admin modes) and the validated, exported harden timeout; mode c has no
-// admin login and exits 0 without any node process; a child failure (e.g. its bounded wait timed out) is that exit code.
+// 17. db-harden (`db-setup.sh harden`, owner decision M1) is RETIRED (H250): db-setup removes CREATEROLE itself, in the same
+// run, through the migrate child. ASSERTION CHANGE: each old db-harden case is kept as the matching refusal or as the one
+// job's behaviour.
 {
-  r = run('harden-bundled', BUNDLED, { entry: 'db-setup.sh harden', dockerArgs: SETUP_RO });
-  check('17a db-harden, bundled: the child runs with --harden, the bundled admin as PG_ADMIN_URL, the default timeout exported; exit 0',
-    r.code === 0 && /db-harden: mode bundled/.test(r.out) && field(boot(r.out), 'argv') === '--harden' && field(boot(r.out), 'aurl') === hash(ADMIN_URL) &&
-    keysOf(boot(r.out), 'self').includes('CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS') && /db-harden: done/.test(r.out) && !r.out.includes('ADMINSENTINEL') && !r.out.includes(OWNER_PW), r.out);
-  r = run('harden-mode-b', { ...MODE_B, CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS: '300' }, { entry: 'db-setup.sh harden' });
-  check('17b db-harden, mode b with a valid timeout: the child runs with --harden and your admin URL; exit 0', r.code === 0 && field(boot(r.out), 'argv') === '--harden' && field(boot(r.out), 'aurl') === hash(EXT_ADMIN), r.out);
-  r = run('harden-mode-c', MODE_C, { entry: 'db-setup.sh harden' });
-  check('17c db-harden, mode c (no admin login): one fixed line, exit 0, NO node process', r.code === 0 && /db-harden: no admin login \(mode c\): nothing to harden/.test(r.out) && !boot(r.out), r.out);
-  r = run('setup-no-harden-argv', MODE_B, { entry: 'db-setup.sh' });
-  check('17d plain db-setup runs the child WITHOUT --harden and needs no harden timeout', r.code === 0 && field(boot(r.out), 'argv') === '-', r.out);
-  for (const code of [64, 75]) {
-    r = run(`harden-child-${code}`, MODE_B, { entry: 'db-setup.sh harden', ctl: { bootstrap: code } });
-    check(`17e db-harden: the child exits ${code} -> exit ${code}, a fixed line, nothing claimed done`, r.code === code && /db-harden: REFUSED - the CREATEROLE hardening step (refused|failed or timed out)/.test(r.out) && !/db-harden: done/.test(r.out), r.out);
-  }
-  r = run('harden-test-timeout', { ...MODE_B, NODE_ENV: 'test', CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS: '5' }, { entry: 'db-setup.sh harden' });
-  check('17f under NODE_ENV=test a short harden timeout (5 s) is accepted', r.code === 0 && field(boot(r.out), 'argv') === '--harden', r.out);
+  r = run('harden-bundled', SETUP_BUNDLED, { entry: 'db-setup.sh harden', dockerArgs: SETUP_RO });
+  check('17a DENIAL the retired db-harden call (bundled) -> refused (64), no child, nothing printed of the value', r.code === 64 && /db-harden is retired/.test(r.out) && !child(r.out) && !r.out.includes('ADMINSENTINEL'), r.out);
+  r = run('harden-external', { ...SETUP_EXT, CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS: '300' }, { entry: 'db-setup.sh harden' });
+  check('17b DENIAL the retired db-harden call with its timeout (your own database) -> refused (64), no child', r.code === 64 && !child(r.out), r.out);
+  r = run('harden-owner', { ...SETUP_EXT, PG_DATABASE_URL: EXT_OWNER }, { entry: 'db-setup.sh harden' });
+  check('17c DENIAL the retired db-harden call with a crewflow_owner URL (the old mode c "nothing to harden") -> refused (64), no child', r.code === 64 && !child(r.out), r.out);
+  r = run('setup-no-harden-argv', SETUP_EXT, { entry: 'db-setup.sh', handover: {} });
+  check('17d db-setup runs the migrate child ONCE, with no argument (the child removes CREATEROLE itself; no --harden call)', r.code === 0 && field(child(r.out), 'argv') === '-' &&
+    (r.out.match(/STUB twentymigrate /g) || []).length === 1 && /CREATEROLE removed/.test(r.out), r.out);
+  r = run('harden-child-68', SETUP_EXT, { entry: 'db-setup.sh', ctl: { 'migrate-seq': '68' }, handover: {} });
+  check('17e the CREATEROLE removal (or db:doctor) fails in the child (68) -> db-setup exits 68 with a fixed line; not done', r.code === 68 && /CREATEROLE removal or db:doctor/.test(r.out) && !DONE.test(r.out), r.out);
+  r = run('harden-test-timeout', { ...SETUP_EXT, NODE_ENV: 'test', CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS: '5' }, { entry: 'db-setup.sh', handover: {} });
+  check('17f DENIAL CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS is retired under NODE_ENV=test too -> refused (64)', r.code === 64 && /CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS is retired/.test(r.out) && !child(r.out), r.out);
+  const composeDir = path.resolve(__dirname, '..', '..');
+  const composeFiles = fs.readdirSync(composeDir).filter((f) => /^docker-compose\..*\.ya?ml$/.test(f));
+  check('17g no committed compose file under packages/rab-docker defines a db-harden service or calls db-setup.sh with an argument',
+    composeFiles.length > 0 && composeFiles.every((f) => { const t = fs.readFileSync(path.join(composeDir, f), 'utf8').split('\n').filter((l) => !/^\s*#/.test(l)).join('\n'); return !/^ {2}db-harden:/m.test(t) && !/db-setup\.sh"?,?\s*"?harden/.test(t); }), composeFiles.join(','));
 }
 
-// 15. db-setup and db-harden wait for the database themselves (owner instruction 2026-11-18, Twenty's Helm wait-for-db): no
-// depends_on: db in docker-compose.production.yml / docker-compose.image.yml. The block (BEGIN/END crewflow wait-for-db) runs
-// inside db-setup.sh (db-setup and `db-setup.sh harden`) and, identical, in the db-setup compose wrapper that execs
-// ./db-setup.sh (the published 0.6.0 image has no wait). Target: PG_ADMIN_URL's host when it is set (mode b: both URLs set),
-// else the bundled db (mode a), else PG_DATABASE_URL's host (mode c). A fake PostgreSQL in the same container (127.0.0.1,
-// --network none) answers the startup message: 57P03 while "starting up", then an authentication request ('R'), or the hba
-// error 28000 (both mean "accepts connections").
+// 15. db-setup waits for the database itself (owner instruction 2026-11-18, Twenty's Helm wait-for-db), on the host of
+// PG_DATABASE_URL, the admin URL (your database, or the bundled db `db`). H250: the compose files run ./db-setup.sh directly
+// (entrypoint ["./db-setup.sh"]); the compose wrapper is retired, so its cases (old 15g-15k) now run db-setup.sh directly.
+// A fake PostgreSQL in the same container (127.0.0.1, --network none) answers the startup message: 57P03 while "starting
+// up", then an authentication request ('R'), or the hba error 28000 (both mean "accepts connections").
 {
-  const waitApi = require('../../scripts/db-setup-wait.cjs');
   const FAKE_PG = `
 const net = require('net');
 const [mode, slowSeconds, port] = [process.argv[2], Number(process.argv[3] || 0), Number(process.argv[4] || 5432)];
@@ -892,85 +1141,72 @@ net.createServer((s) => {
   });
 }).listen(port, '127.0.0.1');
 `;
-  // The compose wrapper's script, exactly as docker-compose.production.yml commits it (`$$` undone), from the raw text.
-  const wrapperOf = (rel) => {
-    const text = fs.readFileSync(path.resolve(__dirname, '..', '..', rel), 'utf8');
-    const m = /\n {6}- \|\n( {8}set -eu\n {8}# BEGIN crewflow wait-for-db\n[\s\S]*? {8}exec \.\/db-setup\.sh\n)/.exec(text);
-    return m ? m[1].split('\n').map((l) => l.replace(/^ {8}/, '')).join('\n').split('$$').join('$') : null;
-  };
-  const WRAP = wrapperOf('docker-compose.production.yml');
-  check('15a the wait block is identical in db-setup.sh and in the db-setup wrapper of docker-compose.production.yml and docker-compose.image.yml (exactly: set -eu, the block, the call, exec ./db-setup.sh)',
-    WRAP !== null && WRAP === waitApi.waitWrapperScript() && wrapperOf('docker-compose.image.yml') === WRAP, 'the wait blocks differ');
-  // Mode b, both URLs set: the admin URL is on the fake server; the crewflow_owner URL names an unreachable host, so only a
-  // wait on PG_ADMIN_URL's host can succeed.
-  const ADMIN_LOCAL = 'postgres://postgres:ADMINSENTINEL1@127.0.0.1:55432/crewflow?sslmode=verify-full';
-  const LOCAL = { ...MODE_B, PG_ADMIN_URL: ADMIN_LOCAL };
-  const OWNER_LOCAL = `postgresql://crewflow_owner:${OWNER_PW}@127.0.0.1:55432/crewflow?sslmode=verify-full`;
-  const ctlFor = (extra = {}) => ({ 'fakepg.cjs': FAKE_PG, 'wrapper.sh': WRAP ?? 'exit 99', ...extra });
-  const noSecret = (out) => !out.includes('ADMINSENTINEL') && !out.includes(OWNER_PW) && !out.includes('pw-external') && !out.includes('127.0.0.1') &&
-    !out.includes('55432') && !out.includes('db-direct') && !out.includes('postgres://') && !out.includes('postgresql://');
+  // Was 15a (the wait block identical in db-setup.sh and the compose wrapper): the wrapper is retired, so the wait exists in
+  // exactly one place, db-setup.sh, and both compose files run it directly.
+  const composeText = (rel) => fs.readFileSync(path.resolve(__dirname, '..', '..', rel), 'utf8');
+  const setupService = (t) => { const m = /\n {2}db-setup:\n([\s\S]*?)(?=\n {2}[a-z][a-z0-9-]*:\n|\n[a-z]|$)/.exec(t); return m ? m[1].split('\n').filter((l) => !/^\s*#/.test(l)).join('\n') : ''; };
+  const setupSrc = fs.readFileSync(DB_SETUP, 'utf8');
+  check('15a the wait lives in exactly one place: db-setup.sh has one wait-for-db block and calls it once; docker-compose.production.yml and docker-compose.image.yml run ./db-setup.sh directly (no wrapper, no depends_on: db)',
+    (setupSrc.match(/# BEGIN crewflow wait-for-db/g) || []).length === 1 && (setupSrc.match(/^crewflow_wait_for_db$/gm) || []).length === 1 &&
+    ['docker-compose.production.yml', 'docker-compose.image.yml'].every((f) => { const s = setupService(composeText(f)); return /entrypoint: \["\.\/db-setup\.sh"\]/.test(s) && !/exec \.\/db-setup\.sh|BEGIN crewflow wait-for-db/.test(s) && !/depends_on:[\s\S]*\n {6}db:/.test(s); }),
+    'the wait block is duplicated, or a compose file still wraps db-setup.sh');
+  const ADMIN_LOCAL = 'postgres://doadmin:ADMINSENTINEL1@127.0.0.1:55432/crewflow?sslmode=verify-full';
+  const LOCAL = { ...SETUP_EXT, PG_DATABASE_URL: ADMIN_LOCAL };
+  const ctlFor = (extra = {}) => ({ 'fakepg.cjs': FAKE_PG, ...extra });
+  const noSecret = (out) => !out.includes('ADMINSENTINEL') && !out.includes(STRONG_SECRET) && !out.includes('127.0.0.1') && !out.includes('55432') && !out.includes('db-direct') &&
+    !out.includes('postgres://') && !out.includes('postgresql://');
   const before = (out, a, b) => out.indexOf(a) >= 0 && out.indexOf(b) > out.indexOf(a);
   const tookOf = (out) => Number((/took=(\d+)/.exec(out) || [])[1]);
-
-  // In-image (db-setup.sh), mode b: a slow database (57P03 for 3 s) -> progress lines, then "accepts", THEN the child; exit 0.
-  r = run('wait-slow', { ...LOCAL, CREWFLOW_DB_WAIT_SECONDS: '30' }, { ctl: ctlFor(), cmd: 'node /ctl/fakepg.cjs ok 3 55432 & sleep 0.5; sh /app/db-setup.sh; echo "exit=$?"' });
-  check("15b db-setup.sh, mode b (both URLs): PG_ADMIN_URL's host still starting up (57P03) is waited for with progress lines, then the child runs; exit 0; nothing of either URL is printed",
+  // A slow database (57P03 for 3 s) -> progress lines, then "accepts", THEN the child; exit 0.
+  r = run('wait-slow', { ...LOCAL, CREWFLOW_DB_WAIT_SECONDS: '30' }, { ctl: ctlFor(), handover: {}, cmd: 'node /ctl/fakepg.cjs ok 3 55432 & sleep 0.5; sh /app/db-setup.sh; echo "exit=$?"' });
+  check("15b db-setup.sh: the admin URL's host still starting up (57P03) is waited for with progress lines, then the child runs; exit 0; nothing of the URL is printed",
     /exit=0/.test(r.out) && /db-setup: waiting for your database to accept connections \(\d+s of 30s\): the server is starting up or shutting down \(57P03\)/.test(r.out) &&
-    before(r.out, 'your database accepts connections', 'STUB bootstrap') && field(boot(r.out), 'aurl') === hash(ADMIN_LOCAL) && noSecret(r.out), r.out);
-  // Unreachable -> the ONE fixed line, exit 70, no child.
-  r = run('wait-timeout', { ...LOCAL, CREWFLOW_DB_WAIT_SECONDS: '4' }, { cmd: 'start=$(date +%s); sh /app/db-setup.sh; echo "exit=$? took=$(( $(date +%s) - start ))"' });
+    before(r.out, 'your database accepts connections', 'STUB twentymigrate') && field(child(r.out), 'url') === hash(ADMIN_LOCAL) && noSecret(r.out), r.out);
+  r = run('wait-timeout', { ...LOCAL, CREWFLOW_DB_WAIT_SECONDS: '4' }, { handover: {}, cmd: 'start=$(date +%s); sh /app/db-setup.sh; echo "exit=$? took=$(( $(date +%s) - start ))"' });
   const took = tookOf(r.out);
-  check('15c db-setup.sh: an unreachable database -> after the bound (4 s) ONE fixed line and exit 70; the child never runs; nothing is printed of the URL',
+  check('15c db-setup.sh: an unreachable database -> after the bound (4 s) ONE fixed line and exit 70; the child never runs; nothing handed over; nothing of the URL printed',
     /exit=70/.test(r.out) && took >= 4 && took <= 9 && (r.out.match(/db-setup: REFUSED - the database did not accept connections within 4s \(CREWFLOW_DB_WAIT_SECONDS\)/g) || []).length === 1 &&
-    /connection refused/.test(r.out) && !boot(r.out) && noSecret(r.out), `${took}\n${r.out}`);
-  // The hba refusal (28000: e.g. the bundled db's hostssl-only pg_hba.conf for the probe's plain TCP) means "up".
-  r = run('wait-hba', { ...LOCAL, CREWFLOW_DB_WAIT_SECONDS: '20' }, { ctl: ctlFor(), cmd: 'node /ctl/fakepg.cjs hba 0 55432 & sleep 0.5; sh /app/db-setup.sh; echo "exit=$?"' });
-  check('15d db-setup.sh: an error answer other than 57P03 (28000, the TLS-only pg_hba.conf) counts as "accepts connections"; the child runs', /exit=0/.test(r.out) && before(r.out, 'accepts connections', 'STUB bootstrap'), r.out);
-  // The bound: whole seconds 0-900; anything else refused (64) before anything connects; 0 = do not wait.
+    /connection refused/.test(r.out) && !child(r.out) && !DONE.test(r.out) && noSecret(r.out), `${took}\n${r.out}`);
+  r = run('wait-hba', { ...LOCAL, CREWFLOW_DB_WAIT_SECONDS: '20' }, { ctl: ctlFor(), handover: {}, cmd: 'node /ctl/fakepg.cjs hba 0 55432 & sleep 0.5; sh /app/db-setup.sh; echo "exit=$?"' });
+  check('15d db-setup.sh: an error answer other than 57P03 (28000, the TLS-only pg_hba.conf) counts as "accepts connections"; the child runs', /exit=0/.test(r.out) && before(r.out, 'accepts connections', 'STUB twentymigrate'), r.out);
   for (const v of ['abc', '901', '1000', '-1', '30s', '0300']) {
-    r = run(`wait-bad-${v.replace(/[^a-z0-9]/gi, 'x')}`, { ...LOCAL, CREWFLOW_DB_WAIT_SECONDS: v }, { entry: 'db-setup.sh' });
-    check(`15e CREWFLOW_DB_WAIT_SECONDS=${v} -> refused (64) before anything connects; the value is not printed`, r.code === 64 && /CREWFLOW_DB_WAIT_SECONDS must be a whole number of seconds from 0 to 900/.test(r.out) && !boot(r.out) && !r.out.includes(`=${v}`), r.out);
+    r = run(`wait-bad-${v.replace(/[^a-z0-9]/gi, 'x')}`, { ...LOCAL, CREWFLOW_DB_WAIT_SECONDS: v }, { entry: 'db-setup.sh', handover: {} });
+    check(`15e CREWFLOW_DB_WAIT_SECONDS=${v} -> refused (64) before anything connects; the value is not printed`, r.code === 64 && /CREWFLOW_DB_WAIT_SECONDS must be a whole number of seconds from 0 to 900/.test(r.out) && !child(r.out) && !r.out.includes(`=${v}`), r.out);
   }
-  r = run('wait-zero', { ...LOCAL, CREWFLOW_DB_WAIT_SECONDS: '0' }, { entry: 'db-setup.sh' });
-  check('15f CREWFLOW_DB_WAIT_SECONDS=0 -> no wait (no probe line); the child runs at once', r.code === 0 && !/waiting for|accepts connections/.test(r.out) && Boolean(boot(r.out)), r.out);
-  // Mode c (PG_DATABASE_URL only): its own host is waited for.
-  r = run('wait-mode-c', { ...MODE_C, PG_DATABASE_URL: OWNER_LOCAL, CREWFLOW_DB_WAIT_SECONDS: '30' }, { ctl: ctlFor(), cmd: 'node /ctl/fakepg.cjs ok 2 55432 & sleep 0.5; sh /app/db-setup.sh; echo "exit=$?"' });
-  check("15f2 db-setup.sh, mode c: PG_DATABASE_URL's host is waited for, then the read-only child runs; exit 0",
-    /exit=0/.test(r.out) && /\(57P03\)/.test(r.out) && before(r.out, 'your database accepts connections', 'STUB bootstrap') && noSecret(r.out), r.out);
-
-  // db-harden (`db-setup.sh harden`, no compose wrapper): the same in-script wait, on PG_ADMIN_URL's host, before the child.
-  r = run('wait-harden', { ...LOCAL, CREWFLOW_DB_WAIT_SECONDS: '30' }, { ctl: ctlFor(), cmd: 'node /ctl/fakepg.cjs ok 3 55432 & sleep 0.5; sh /app/db-setup.sh harden; echo "exit=$?"' });
-  check("15f3 db-harden, mode b: waits for PG_ADMIN_URL's host (57P03, then accepts), then the child runs with --harden; exit 0",
-    /exit=0/.test(r.out) && /\(57P03\)/.test(r.out) && before(r.out, 'your database accepts connections', 'STUB bootstrap') && field(boot(r.out), 'argv') === '--harden' && noSecret(r.out), r.out);
-  r = run('wait-harden-mode-c', { ...MODE_C, CREWFLOW_DB_WAIT_SECONDS: '' }, { cmd: 'start=$(date +%s); sh /app/db-setup.sh harden; echo "exit=$? took=$(( $(date +%s) - start ))"' });
-  check('15f4 db-harden, mode c: nothing to harden, so it never waits (unreachable database, default bound): exit 0 at once, no probe line',
-    /exit=0/.test(r.out) && tookOf(r.out) <= 3 && !/waiting for/.test(r.out) && !boot(r.out), r.out);
-
-  // The compose wrapper (the published image's path): the same block, then `exec ./db-setup.sh` (which waits again: instant).
-  r = run('wrap-slow', { ...LOCAL, CREWFLOW_DB_WAIT_SECONDS: '30' }, { ctl: ctlFor(), execSetup: true, cmd: 'node /ctl/fakepg.cjs ok 3 55432 & sleep 0.5; sh -c "$(cat /ctl/wrapper.sh)" db-setup; echo "exit=$?"' });
-  check("15g compose wrapper, mode b (both URLs): waits for PG_ADMIN_URL's host, then execs ./db-setup.sh (whose own wait passes at once: safe to run twice), the child runs; exit 0",
-    /exit=0/.test(r.out) && /\(57P03\)/.test(r.out) && (r.out.match(/your database accepts connections/g) || []).length === 2 && before(r.out, 'accepts connections', 'STUB bootstrap') && noSecret(r.out), r.out);
-  r = run('wrap-timeout', { ...LOCAL, CREWFLOW_DB_WAIT_SECONDS: '3' }, { ctl: ctlFor(), execSetup: true, cmd: 'sh -c "$(cat /ctl/wrapper.sh)" db-setup; echo "exit=$?"' });
-  check('15h compose wrapper: an unreachable database -> the fixed line, exit 70; db-setup.sh never runs (no mode line, no child)',
-    /exit=70/.test(r.out) && /did not accept connections within 3s/.test(r.out) && !/db-setup: mode /.test(r.out) && !boot(r.out) && noSecret(r.out), r.out);
-  // Mode (a) through the wrapper: the bundled db's host `db` (here 127.0.0.1 via --add-host), from CREWFLOW_BUNDLED_DB_ADMIN_URL.
-  r = run('wrap-bundled', { ...BUNDLED, CREWFLOW_DB_WAIT_SECONDS: '30' },
-    { ctl: ctlFor(), execSetup: true, dockerArgs: ['--add-host', 'db:127.0.0.1'], cmd: 'node /ctl/fakepg.cjs ok 2 5432 & sleep 0.5; sh -c "$(cat /ctl/wrapper.sh)" db-setup; echo "exit=$?"' });
-  check('15i compose wrapper, mode (a): waits for the bundled database (host db), then db-setup.sh runs the child with the bundled URL; exit 0',
-    /exit=0/.test(r.out) && /the bundled database \(db\) accepts connections/.test(r.out) && field(boot(r.out), 'aurl') === hash(ADMIN_URL) && !r.out.includes('ADMINSENTINEL') && !r.out.includes(OWNER_PW), r.out);
-  // Settings db-setup.sh refuses are never waited for (default bound, nothing listening): the refusal comes at once.
+  r = run('wait-zero', { ...LOCAL, CREWFLOW_DB_WAIT_SECONDS: '0' }, { entry: 'db-setup.sh', handover: {} });
+  check('15f CREWFLOW_DB_WAIT_SECONDS=0 -> no wait (no probe line); the child runs at once', r.code === 0 && !/waiting for|accepts connections/.test(r.out) && Boolean(child(r.out)), r.out);
+  // Was 15f2 (mode c waits on its own host) / 15f3 (db-harden waits): the one job waits on the admin URL's host, once.
+  r = run('wait-once', { ...LOCAL, CREWFLOW_DB_WAIT_SECONDS: '30' }, { ctl: ctlFor(), handover: {}, cmd: 'node /ctl/fakepg.cjs ok 2 55432 & sleep 0.5; sh /app/db-setup.sh; echo "exit=$?"' });
+  check('15f2 the one job waits ONCE (one "accepts" line), then runs the child once; exit 0', /exit=0/.test(r.out) && (r.out.match(/your database accepts connections/g) || []).length === 1 &&
+    (r.out.match(/STUB twentymigrate /g) || []).length === 1 && noSecret(r.out), r.out);
+  // Was 15g (the wrapper, then ./db-setup.sh waiting again at once: safe to run twice): two runs back to back on an up database.
+  r = run('wait-twice', { ...LOCAL, CREWFLOW_DB_WAIT_SECONDS: '30' }, { ctl: ctlFor(), handover: {}, cmd: 'node /ctl/fakepg.cjs ok 0 55432 & sleep 0.5; sh /app/db-setup.sh; a=$?; sh /app/db-setup.sh; echo "exit=$a,$?"' });
+  check('15g two db-setup runs back to back (every deploy): each waits at once and finishes; exit 0 both times', /exit=0,0/.test(r.out) && (r.out.match(/your database accepts connections/g) || []).length === 2 &&
+    (r.out.match(/db-setup: done/g) || []).length === 2 && noSecret(r.out), r.out);
+  // Was 15h (wrapper timeout, db-setup.sh never ran): the timeout comes before the setup banner and the child.
+  r = run('wait-timeout-order', { ...LOCAL, CREWFLOW_DB_WAIT_SECONDS: '3' }, { handover: {}, cmd: 'sh /app/db-setup.sh; echo "exit=$?"' });
+  check('15h an unreachable database: the fixed line, exit 70; the setup never starts (no banner, no child)', /exit=70/.test(r.out) && /did not accept connections within 3s/.test(r.out) &&
+    !/db-setup: setting up the database/.test(r.out) && !child(r.out) && noSecret(r.out), r.out);
+  // Was 15i (the wrapper, mode a): the bundled db's host `db` (here 127.0.0.1 via --add-host), from PG_DATABASE_URL.
+  r = run('wait-bundled', { ...SETUP_BUNDLED, CREWFLOW_DB_WAIT_SECONDS: '30' },
+    { ctl: ctlFor(), handover: {}, dockerArgs: ['--add-host', 'db:127.0.0.1'], cmd: 'node /ctl/fakepg.cjs ok 2 5432 & sleep 0.5; sh /app/db-setup.sh; echo "exit=$?"' });
+  check('15i the bundled db: waits for host db, then the child runs with the bundled superuser URL; exit 0', /exit=0/.test(r.out) && /the bundled database \(db\) accepts connections/.test(r.out) &&
+    field(child(r.out), 'url') === hash(ADMIN_URL) && !r.out.includes('ADMINSENTINEL') && !r.out.includes(STRONG_SECRET), r.out);
+  // Was 15j: settings db-setup.sh refuses are never waited for (default bound, nothing listening): the refusal comes at once.
   for (const [label, env, pattern] of [
-    ['the bundled db without PG_DATABASE_PASSWORD', { ...BUNDLED, CREWFLOW_BUNDLED_DB_ADMIN_URL: BUNDLED_ADMIN_EMPTY, CREWFLOW_DB_WAIT_SECONDS: '' }, /PG_DATABASE_PASSWORD is required for the bundled database/],
-    ['an empty PG_DATABASE_URL', { ...LOCAL, PG_DATABASE_URL: '', CREWFLOW_DB_WAIT_SECONDS: '' }, /PG_DATABASE_URL is empty: it is always required/],
-    ['an empty crewflow_owner password (PG_DATABASE_APP_PASSWORD unset)', { ...BUNDLED, PG_DATABASE_URL: 'postgresql://crewflow_owner:@db:5432/crewflow?sslmode=verify-full', CREWFLOW_DB_WAIT_SECONDS: '' }, /the crewflow_owner password in PG_DATABASE_URL is empty/],
+    ['the bundled db without PG_DATABASE_PASSWORD', { ...SETUP_BUNDLED, PG_DATABASE_URL: BUNDLED_ADMIN_EMPTY, CREWFLOW_DB_WAIT_SECONDS: '' }, /PG_DATABASE_PASSWORD is required for the bundled database/],
+    ['an empty PG_DATABASE_URL', { ...LOCAL, PG_DATABASE_URL: '', CREWFLOW_DB_WAIT_SECONDS: '' }, /PG_DATABASE_URL is empty: it is the ADMIN URL/],
+    ['a crewflow_owner login', { ...LOCAL, PG_DATABASE_URL: `postgresql://crewflow_owner:${OWNER_PW}@127.0.0.1:55432/crewflow?sslmode=verify-full`, CREWFLOW_DB_WAIT_SECONDS: '' }, /PG_DATABASE_URL logs in as crewflow_owner/],
+    ['a retired setting (PG_ADMIN_URL)', { ...LOCAL, PG_ADMIN_URL: ADMIN_LOCAL, CREWFLOW_DB_WAIT_SECONDS: '' }, /PG_ADMIN_URL is retired/],
+    ['a short APP_SECRET', { ...LOCAL, APP_SECRET: 'short', CREWFLOW_DB_WAIT_SECONDS: '' }, /APP_SECRET is empty or shorter than 32 characters/],
     ['a CREWFLOW_BUNDLED_DB other than 0 or 1', { ...LOCAL, CREWFLOW_BUNDLED_DB: 'yes', CREWFLOW_DB_WAIT_SECONDS: '' }, /CREWFLOW_BUNDLED_DB must be exactly 0/],
   ]) {
-    r = run(`wrap-refuse-${label.replace(/[^a-z0-9]+/gi, '-')}`, env, { ctl: ctlFor(), execSetup: true, cmd: 'start=$(date +%s); sh -c "$(cat /ctl/wrapper.sh)" db-setup; echo "exit=$? took=$(( $(date +%s) - start ))"' });
-    check(`15j compose wrapper: ${label} is not waited for; db-setup.sh refuses it at once (64)`, /exit=64/.test(r.out) && tookOf(r.out) <= 3 && pattern.test(r.out) && !/waiting for/.test(r.out) && !boot(r.out), r.out);
+    r = run(`wait-refuse-${label.replace(/[^a-z0-9]+/gi, '-')}`, env, { handover: {}, cmd: 'start=$(date +%s); sh /app/db-setup.sh; echo "exit=$? took=$(( $(date +%s) - start ))"' });
+    check(`15j ${label} is not waited for; db-setup.sh refuses it at once (64)`, /exit=64/.test(r.out) && tookOf(r.out) <= 3 && pattern.test(r.out) && !/waiting for/.test(r.out) && !child(r.out), r.out);
   }
-  // A stop during the wait ends it at once (TERM forwarded; exit 143), never the 40 s grace period.
-  r = run('wrap-term', { ...LOCAL, CREWFLOW_DB_WAIT_SECONDS: '60' }, { ctl: ctlFor(), execSetup: true, cmd: 'start=$(date +%s); sh -c "$(cat /ctl/wrapper.sh)" db-setup & pid=$!; sleep 3; kill -TERM $pid; wait $pid; echo "exit=$? took=$(( $(date +%s) - start ))"' });
-  check('15k compose wrapper: TERM during the wait stops it at once (exit 143), the child never runs', /exit=143/.test(r.out) && tookOf(r.out) <= 6 && !boot(r.out), r.out);
+  // Was 15k: a stop during the wait ends it at once (TERM forwarded to the probe; exit 143), never the grace period.
+  r = run('wait-term', { ...LOCAL, CREWFLOW_DB_WAIT_SECONDS: '60' }, { handover: {}, cmd: 'start=$(date +%s); sh /app/db-setup.sh & pid=$!; sleep 3; kill -TERM $pid; wait $pid; echo "exit=$? took=$(( $(date +%s) - start ))"' });
+  check('15k TERM during the wait stops db-setup at once (exit 143); the child never runs; nothing handed over', /exit=143/.test(r.out) && tookOf(r.out) <= 6 && !child(r.out) && !DONE.test(r.out), r.out);
 }
 
 // The bundled-db CA block is literally the same code in all three scripts.
@@ -993,14 +1229,38 @@ const workerSource = fs.readFileSync(WORKER_START, 'utf8');
 const setupSource = fs.readFileSync(DB_SETUP, 'utf8');
 check('15b worker-start.sh writes no file, never traces (set -x) and never runs the bootstrap child', !/mktemp|\/tmp\//.test(workerSource) && !/set -[a-z]*x/.test(workerSource) && !/bootstrap-owner-login/.test(workerSource), 'worker-start.sh writes a file, traces, or runs the bootstrap child');
 check('15c api-prestart.sh never runs the bootstrap child and never traces (set -x)', !/bootstrap-owner-login/.test(prestartSource) && !/set -[a-z]*x/.test(prestartSource), 'api-prestart.sh runs the bootstrap child or enables tracing');
-// Owner decision 2026-11-18: no derive step, no target or password file, no setup volume, no file lock, anywhere.
-const RETIRED_FILE_CONTRACT = /derive-runtime-url|CREWFLOW_DB_TARGET_FILE|\/run\/crewflow\/db-target|owner-password(?!-wait)|target\.json|\.db-setup\.(flock|lock)|\bflock\b|CREWFLOW_DB_SETUP_LOCK_TOKEN|CREWFLOW_TEST_DB_SETUP_WAIT_SECONDS/;
-check('15d none of the three scripts names the retired file contract (derive step, target / password file, setup volume, run lock, wait seam)',
+// Owner decision 2026-11-18: no derive step, no target.json or password file, no file lock, anywhere.
+// ASSERTION CHANGE (H250): /run/crewflow/db-target is the hand-over again (ONE credential-free line, written by db-setup
+// through write-db-target.js, read by the builder on rab-api / rab-worker), so it leaves the retired list (case 15d2 pins it
+// instead); everything else stays retired.
+const RETIRED_FILE_CONTRACT = /derive-runtime-url|CREWFLOW_DB_TARGET_FILE|owner-password(?!-wait)|target\.json|\.db-setup\.(flock|lock)|\bflock\b|CREWFLOW_DB_SETUP_LOCK_TOKEN|CREWFLOW_TEST_DB_SETUP_WAIT_SECONDS/;
+check('15d none of the three scripts names the retired file contract (derive step, target.json / password file, run lock, wait seam, CREWFLOW_DB_TARGET_FILE)',
   [prestartSource, workerSource, setupSource].every((t) => !RETIRED_FILE_CONTRACT.test(t)), 'a script still names the retired target/password-file contract');
-check('15e db-setup.sh runs the child in the background and forwards TERM/INT',
-  /&\nCHILD=\$!\ntrap 'kill -TERM "\$CHILD"[^\n]*exit 143' TERM INT\nwait "\$CHILD"/.test(setupSource), 'db-setup.sh does not forward signals to the child');
-check('15f db-setup.sh writes and removes no file (no redirection to a path, no rm, no mkdir)', !/^\s*(rm|mkdir|mv|cp) /m.test(setupSource) && !/>>?\s*"?\$?[A-Za-z_{}]*\//.test(setupSource.replace(/\d?>\s*\/dev\/null/g, '')), 'db-setup.sh touches a file');
-check('15g db-setup.sh never traces (set -x) and starts no runtime process (main.js, the Worker, a migration, tini)', !/set -[a-z]*x/.test(setupSource) && !/dist\/main\.js|twenty-migrate|\/sbin\/tini|register-schedulers/.test(setupSource), 'db-setup.sh traces or starts a runtime process');
+check('15d2 the hand-over is ONE fixed path, /run/crewflow/db-target/target, in all three scripts; only db-setup.sh writes it (through write-db-target.js); api-prestart.sh and worker-start.sh only read it (through the builder)',
+  [prestartSource, workerSource, setupSource].every((t) => t.includes('/run/crewflow/db-target/target')) && /^DB_TARGET_FILE=\/run\/crewflow\/db-target\/target$/m.test(setupSource) &&
+  /node "\$SCRIPTS\/owner-login\/write-db-target\.js" "\$DB_TARGET_FILE"/.test(setupSource) && ![prestartSource, workerSource].some((t) => /write-db-target/.test(t)) && !/owner-url-from-target/.test(setupSource),
+  'the hand-over path or its single writer changed');
+// Was 15e (db-setup.sh runs the bootstrap child in the background and forwards TERM/INT). ASSERTION CHANGE (H250): the wait
+// probe and the lock backoff run in the background under a TERM/INT trap (exit 143); the migrate child runs in the relay's
+// command substitution exactly as in api-prestart.sh (its own bounded steps; a stop during it ends with the container's
+// stop grace period), so the check pins the two backgrounded steps and the trap.
+check('15e db-setup.sh forwards TERM/INT while it waits and while it backs off the migration lock (backgrounded, a trap, exit 143)',
+  /' &\n {2}crewflow_wait_pid=\$!\n {2}trap 'kill -TERM "\$crewflow_wait_pid" 2>\/dev\/null; exit 143' TERM INT\n {2}wait "\$crewflow_wait_pid"/.test(setupSource) &&
+  /sleep "\$backoff" &\n {4}CHILD=\$!\n {4}wait "\$CHILD"/.test(setupSource) && /trap 'if \[ -n "\$CHILD" \]; then kill -TERM "\$CHILD" 2>\/dev\/null; fi; exit 143' TERM INT/.test(setupSource),
+  'db-setup.sh does not forward signals during the wait or the backoff');
+// Was 15f (db-setup.sh writes no file). ASSERTION CHANGE (H250): it writes exactly one, the hand-over, and only through
+// write-db-target.js (atomic rename there); the shell itself still redirects to no path and removes nothing. The relay's awk
+// program (which writes only to /dev/stderr) is left out of the scan.
+const setupShellOnly = setupSource.replace(/\nRELAY_AWK='[\s\S]*?\n'\n/, '\n').replace(/\/dev\/(null|stderr|stdout)/g, '');
+check('15f db-setup.sh writes the hand-over only through write-db-target.js: no shell redirection to a path, no rm / mkdir / mv / cp / touch / tee / mktemp',
+  setupShellOnly !== setupSource && !/^\s*(rm|mkdir|mv|cp|touch|tee|mktemp)\b/m.test(setupShellOnly) && !/>>?\s*"?\$?[A-Za-z_{}]*\//.test(setupShellOnly), 'db-setup.sh touches a file from the shell');
+// Was 15g (starts no runtime process, no migration). ASSERTION CHANGE (H250): the migrate child IS the one job's ensure step;
+// db-setup.sh still starts no runtime process.
+check('15g db-setup.sh never traces (set -x) and starts no runtime process: only the wait probe, the migrate child and write-db-target.js (no main.js, Worker, tini, registration, bootstrap child, swap helper or builder)',
+  !/set -[a-z]*x/.test(setupSource) && !/dist\/main\.js|rab-worker\/dist|\/sbin\/tini|register-schedulers|bootstrap-owner-login|one-url-owner-url|owner-url-from-target/.test(setupSource) &&
+  /node "\$SCRIPTS\/migrate\/twenty\/twenty-migrate\.js"/.test(setupSource), 'db-setup.sh traces or starts a runtime process');
+check('15h the relay in db-setup.sh labels its lines db-setup (never api-prestart)', !/api-prestart: (WARNING|REFUSED)/.test(setupSource) && /db-setup: WARNING - an upgrade COMMAND FAILED/.test(setupSource),
+  'db-setup.sh prints api-prestart-labelled relay lines');
 
 fs.rmSync(work, { recursive: true, force: true });
 console.log(failures === 0 ? 'ALL PASS' : `${failures} FAILED`);

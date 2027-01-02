@@ -15,6 +15,10 @@
 #     standing in for R2, path-style, no SSE header, exactly as production) and email (a local SMTP sink);
 #   - rab-api's published port (reset: nothing on this stack is reachable from the host) and rab-migrate's .env.migrate;
 #   - every data directory is a tmpfs, so the run creates no Docker volume.
+# STALE, MANUAL ONLY (no workflow runs it): this override still names the separated-login era's rab-migrate / crewflow_app
+# and predates the owner login and H250's one db-setup job (admin URL + APP_SECRET, the crewflow-db-target hand-over). It
+# must be rewritten for the current production file before it is run again; H6 isolation itself is gated in CI by
+# worker-bundle/test/deployment-worker.test.cjs and the compose gates.
 services:
   rab-redis:
     volumes: !reset []

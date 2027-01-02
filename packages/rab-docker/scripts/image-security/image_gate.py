@@ -614,15 +614,16 @@ def _under(path: str, roots) -> bool:
 
 
 def credential_dir_problems(paths, dirs) -> list[str]:
-    """DB-SETUP (Twenty Helm model): a credential mount point (db-setup's volume: the crewflow_owner password file and the
-    target) must be EMPTY in the image: the password lives only on the named volume, never in a layer. Pure; names only."""
+    """H250 (Twenty Helm model): a volume mount point (db-setup's crewflow-db-target hand-over) must be EMPTY in the image:
+    Docker seeds a fresh named volume from the image's directory, so a file baked in would be a planted database address
+    that rab-api / rab-worker send the derived crewflow_owner password to. Only db-setup writes it. Pure; names only."""
     out = []
     for d in dirs:
         root = d.rstrip('/')
         for path in sorted(paths):
             if path.startswith(root + '/'):
-                out.append(f'{path} is in the image under the credential mount point {root} (the crewflow_owner password file '
-                           'and the database target live only on the db-setup volume, never in a layer)')
+                out.append(f'{path} is in the image under the volume mount point {root} (db-setup writes the hand-over '
+                           'on the named volume; nothing may be baked into a layer there)')
     return out
 
 
