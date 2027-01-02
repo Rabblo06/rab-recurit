@@ -13,15 +13,18 @@ import { awaitRequestCacheDeletes } from './pending-cache-deletes';
  * Runs for the handler's value AND its error (an exception filter writes the error response after this). Requests that
  * registered no delete pay nothing (one WeakMap lookup).
  *
- * Only with USER_SESSION_SNAPSHOT_CACHE_ENABLED: with the flag off this interceptor passes every request straight through,
- * so the off path is byte-for-byte today's (the C1 v1 cache never serves liveness, so it has nothing to wait for).
+ * Only with USER_SESSION_SNAPSHOT_CACHE_ENABLED or (L2) AUTH_CONTEXT_CACHE_ENABLED: with both off this interceptor passes every
+ * request straight through, so the off path is byte-for-byte today's (the C1 v1 cache never serves liveness, so it has
+ * nothing to wait for). The AUTH_CONTEXT cache serves status, roles and permissions, so a request that suspended, removed
+ * or re-roled someone answers only once those entries are gone (the deletes are tracked by auth-context-cache-invalidation.ts).
  */
 @Injectable()
 export class AwaitCacheDeletesInterceptor implements NestInterceptor {
   constructor(private readonly env: EnvironmentService) {}
 
   intercept(context: ExecutionContext, next: CallHandler): Observable<unknown> {
-    if (context.getType() !== 'http' || this.env.get('USER_SESSION_SNAPSHOT_CACHE_ENABLED') !== true) return next.handle();
+    if (context.getType() !== 'http') return next.handle();
+    if (this.env.get('USER_SESSION_SNAPSHOT_CACHE_ENABLED') !== true && this.env.get('AUTH_CONTEXT_CACHE_ENABLED') !== true) return next.handle();
     return next.handle().pipe(
       mergeMap((value) => from(awaitRequestCacheDeletes().then(() => value))),
       catchError((error: unknown) => from(awaitRequestCacheDeletes()).pipe(mergeMap(() => throwError(() => error)))),

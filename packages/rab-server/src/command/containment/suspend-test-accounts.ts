@@ -29,6 +29,10 @@ import { DataSource, EntityManager } from 'typeorm';
 import { AuditAction, AuditService } from '../../engine/core-modules/audit/audit.service';
 import { RefreshTokenService } from '../../engine/core-modules/auth/token/services/refresh-token.service';
 import { SecurityVersionService } from '../../engine/core-modules/auth/services/security-version.service';
+import {
+  AuthContextCacheNotClearedException,
+  clearAuthContextCacheAfterWrite,
+} from '../../engine/core-modules/auth/services/auth-context-cache-invalidation';
 import { AuthContext } from '../../engine/core-modules/tenant/auth-context.interface';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
 import { WorkspaceMembershipService } from '../../engine/core-modules/tenant/workspace-membership.service';
@@ -109,6 +113,21 @@ export class ContainmentRefusal extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'ContainmentRefusal';
+  }
+}
+
+/** L2 review M: the outcome reason of an account that IS suspended but whose AUTH_CONTEXT cache delete failed. */
+export const CONTAINMENT_CACHE_DELETE_FAILED = 'suspended; cache delete failed (entry unreachable by key, expires ≤60 s)';
+
+/**
+ * L2 review M: thrown at the END of an execute run in which every target was suspended but at least one AUTH_CONTEXT cache
+ * delete failed. The suspensions are committed; the stale entries are unreachable by key (the user's state is in it) and
+ * expire within 60 s. The command still runs its post-run verification, then exits non-zero with this.
+ */
+export class ContainmentCacheDeleteIncomplete extends ContainmentRefusal {
+  constructor(readonly userIds: readonly string[]) {
+    super(`${userIds.length} account(s) ${CONTAINMENT_CACHE_DELETE_FAILED}: ${userIds.join(', ')}`);
+    this.name = 'ContainmentCacheDeleteIncomplete';
   }
 }
 
@@ -193,6 +212,7 @@ export async function suspendContainmentTargets(
   }
 
   let done = 0;
+  const cacheDeleteFailed: string[] = [];
   for (const v of pending) {
     const ctx: AuthContext = { organisationId: v.organisationId, workspaceId: null, userId: actorUserId, role: '' };
     try {
@@ -209,7 +229,22 @@ export async function suspendContainmentTargets(
           metadata: { ...(options.auditMetadata ?? {}), reason: CONTAINMENT_REASON },
         });
       });
-      options.onOutcome({ userId: v.userId, organisationId: v.organisationId, result: 'suspended' });
+      // L2 (security review of #643, M): after the commit, awaited. A failed AUTH_CONTEXT delete never stops the run (that
+      // would leave the remaining compromised accounts active): the account is reported suspended with the failure, and
+      // the run exits non-zero at the end. The stale entry is unreachable by key (its status is in the key), <= 60 s.
+      let cacheCleared = true;
+      try {
+        await clearAuthContextCacheAfterWrite([{ kind: 'user', userId: v.userId }], 'containment_suspend', { processLabel: 'cli:containment' });
+      } catch (error) {
+        if (!(error instanceof AuthContextCacheNotClearedException)) throw error;
+        cacheCleared = false;
+        cacheDeleteFailed.push(v.userId);
+      }
+      options.onOutcome(
+        cacheCleared
+          ? { userId: v.userId, organisationId: v.organisationId, result: 'suspended' }
+          : { userId: v.userId, organisationId: v.organisationId, result: 'suspended', reason: CONTAINMENT_CACHE_DELETE_FAILED },
+      );
     } catch (error) {
       const reason = error instanceof ContainmentRefusal ? error.message : `unexpected ${(error as Error).name}`;
       options.onOutcome({ userId: v.userId, organisationId: v.organisationId, result: 'failed', reason });
@@ -219,6 +254,7 @@ export async function suspendContainmentTargets(
     done++;
     options.onProgress?.(done, pending.length);
   }
+  if (cacheDeleteFailed.length > 0) throw new ContainmentCacheDeleteIncomplete(cacheDeleteFailed);
 }
 
 /** Post-run verification, read-only. */

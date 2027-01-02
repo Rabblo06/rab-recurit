@@ -15,6 +15,7 @@ import {
   ContainmentRefusal,
   ContainmentTarget,
   suspendContainmentTargets,
+  ContainmentCacheDeleteIncomplete,
   verifyContainmentAfter,
   verifyContainmentTargets,
 } from './containment/suspend-test-accounts';
@@ -128,6 +129,9 @@ export class ContainmentSuspendCommand extends OpsCommandRunner {
           note: `${OPS_LABEL_NOTE}: a platform admin named by the operator, not proof of who ran the command`,
         },
       };
+      // L2 review M: every target is suspended even if a cache delete fails; that failure is raised after the loop, and the
+      // post-run verification below still runs before the command exits non-zero with it.
+      let cacheIncomplete: ContainmentCacheDeleteIncomplete | null = null;
       await suspendContainmentTargets(
         {
           dataSource: this.dataSource,
@@ -140,7 +144,10 @@ export class ContainmentSuspendCommand extends OpsCommandRunner {
         options.actorUserId!,
         verified,
         { execute, auditMetadata, onOutcome: (o) => record({ event: 'outcome', ...o }) },
-      );
+      ).catch((error: unknown) => {
+        if (error instanceof ContainmentCacheDeleteIncomplete) cacheIncomplete = error;
+        else throw error;
+      });
       const after = await verifyContainmentAfter(reader, targets.map((t) => t.userId));
       record({ event: 'after', ...after });
       flush();
@@ -148,6 +155,7 @@ export class ContainmentSuspendCommand extends OpsCommandRunner {
       console.log(
         `[containment] mode=${execute ? 'execute' : 'dry-run'} run=${label.runId} targets=${targets.length} activeRemaining=${after.activeTargets} liveFamiliesRemaining=${after.liveFamilies} log=${options.log}`,
       );
+      if (cacheIncomplete) throw cacheIncomplete; // non-zero exit; recorded as 'stopped' with the affected accounts
     } catch (error) {
       record({ event: 'stopped', reason: error instanceof ContainmentRefusal ? error.message : (error as Error).name });
       flush();

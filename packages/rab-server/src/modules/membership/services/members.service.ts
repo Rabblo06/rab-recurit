@@ -13,6 +13,7 @@ import { MemberRolePolicyService } from '../../identity/services/member-role-pol
 import { deactivateAllPushDevicesForUser } from '../../../engine/core-modules/push/push-device-deactivation';
 import { assertPlatformAdminTargetAllowed } from '../../../engine/core-modules/platform-admin/platform-admin-target-guard';
 import { refuseInspection } from '../../../engine/core-modules/platform-admin/admin-actor';
+import { clearAuthContextCacheAfterWrite } from '../../../engine/core-modules/auth/services/auth-context-cache-invalidation';
 
 export type MemberStatus = 'active' | 'pending_setup' | 'suspended' | 'inactive';
 
@@ -69,12 +70,12 @@ export class MembersService {
     // Admin Inspect is read-only, refused here (layer 2) for direct service callers too: the removed step-up used to
     // carry this refusal, and without it the READ ONLY transaction would answer with a database error instead.
     refuseInspection(ctx);
-    return this.tenantContext.runInTenantContext(ctx, async (manager) => {
+    const changed = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       await this.assertOwnerTx(manager, ctx, PermissionFlag.ROLE_MANAGE);
       const target = await this.loadManagedMemberTx(manager, ctx, userId);
       const role = await this.memberRolePolicy.loadAssignableTx(manager, ctx, roleId);
       const previous = target.customRoleIds;
-      if (previous.length === 1 && previous[0] === role.id) return;
+      if (previous.length === 1 && previous[0] === role.id) return false;
       await manager.query(
         `DELETE FROM core.user_role ur USING core.role r
           WHERE ur.role_id = r.id AND ur.user_id = $1 AND r.workspace_id = $2 AND r.is_system = false`,
@@ -87,16 +88,19 @@ export class MembersService {
         entityId: userId,
         metadata: { fromRoleIds: previous, toRoleId: role.id, workspaceId: ctx.workspaceId },
       });
+      return true;
     });
+    // L2: after the commit, awaited; a failed delete answers 503 AUTH_CONTEXT_CACHE_NOT_CLEARED (the change is saved).
+    if (changed) await clearAuthContextCacheAfterWrite([{ kind: 'user', userId }], 'member_role_changed');
   }
 
   /** Suspend a member's access to this workspace (reversible). Owner-only; never the owner themselves. */
   async suspend(ctx: AuthContext, userId: string): Promise<void> {
     refuseInspection(ctx);
-    return this.tenantContext.runInTenantContext(ctx, async (manager) => {
+    const changed = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       await this.assertOwnerTx(manager, ctx, PermissionFlag.ROLE_MANAGE);
       const target = await this.loadManagedMemberTx(manager, ctx, userId);
-      if (target.membershipStatus === 'suspended') return;
+      if (target.membershipStatus === 'suspended') return false;
       // The SECURITY DEFINER function checks only the organisation; the workspace/owner/member checks above are the
       // authority for "may THIS caller suspend THIS person". It also bumps the membership security version.
       await this.workspaceMembership.suspendForUser(manager, userId);
@@ -105,19 +109,23 @@ export class MembersService {
       // their next sign-in after reinstatement). Same transaction; organisation-scoped by RLS.
       await deactivateAllPushDevicesForUser(manager, userId, 'workspace_access_suspended');
       await this.audit.record(manager, ctx, AuditAction.MEMBER_SUSPENDED, { entityType: 'user', entityId: userId, metadata: { workspaceId: ctx.workspaceId } });
+      return true;
     });
+    if (changed) await clearAuthContextCacheAfterWrite([{ kind: 'user', userId }], 'member_suspended'); // L2
   }
 
   async reinstate(ctx: AuthContext, userId: string): Promise<void> {
     refuseInspection(ctx);
-    return this.tenantContext.runInTenantContext(ctx, async (manager) => {
+    const changed = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       await this.assertOwnerTx(manager, ctx, PermissionFlag.ROLE_MANAGE);
       const target = await this.loadManagedMemberTx(manager, ctx, userId);
-      if (target.membershipStatus === 'active') return;
+      if (target.membershipStatus === 'active') return false;
       await this.workspaceMembership.reinstateForUser(manager, userId);
       await this.securityVersion.bumpUser(manager, userId);
       await this.audit.record(manager, ctx, AuditAction.MEMBER_REINSTATED, { entityType: 'user', entityId: userId, metadata: { workspaceId: ctx.workspaceId } });
+      return true;
     });
+    if (changed) await clearAuthContextCacheAfterWrite([{ kind: 'user', userId }], 'member_reinstated'); // L2
   }
 
   private async assertOwnerTx(manager: EntityManager, ctx: AuthContext, flag: typeof PermissionFlag.ROLE_VIEW | typeof PermissionFlag.ROLE_MANAGE): Promise<{ ownerUserId: string }> {

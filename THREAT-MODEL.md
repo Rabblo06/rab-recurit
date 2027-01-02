@@ -20246,6 +20246,112 @@ payslip was registered. That time is already shown as the document date and vers
   worker suites workspace-not-ready-skip and report-email-cancellation-audit. This workflow is not a required gate; the required
   gates keep running the code default (off).
 
+## 2027-01-01 — L2: AUTH_CONTEXT cache invalidated by every status, membership and role writer, the Twenty way, and ON by default (owner 1 Jan 15:50, re-confirmed 22:00; branch fix/auth-context-invalidation; one changed runtime statement, readVector, owner-approved as SQL §180 on 2 Jan 05:30; Q2's condition not met, so the 503 stays)
+
+- **Surface:** `auth-context-cache.service.ts` (index sets, `invalidate`, breaker gate, TTL 900 s → 60 s),
+  new `auth-context-cache-invalidation.ts` (`clearAuthContextCacheAfterWrite`, `invalidateAuthContextCache`,
+  `reportAuthContextCacheDeleteFailure`, 503 `AUTH_CONTEXT_CACHE_NOT_CLEARED`), `security-version.service.ts` (`readVector`: two read-only columns, `userState` and
+  `roleAssignmentFingerprint`, used only in the AUTH_CONTEXT cache key), `auth-security-snapshot.service.ts`
+  (`buildWithDeadlines` no longer reads or fills the AUTH_CONTEXT cache), `user-session-cache.service.ts` (`invalidate` also
+  deletes the target's AUTH_CONTEXT entries), `await-cache-deletes.interceptor.ts` (also waits when AUTH_CONTEXT is on), the
+  writers (`ManagerService` setActive / deleteUser / deleteVenueManagerUser / erasePersonalData, `StaffService`
+  setEmploymentStatus / deleteUser / erasePersonalData, both `resetPassword` (must_reset_password), `MembersService` changeRole / suspend / reinstate, `RoleService`
+  update, the containment CLI `suspendContainmentTargets`), and the default of `AUTH_CONTEXT_CACHE_ENABLED` (code, both compose
+  files, runtime.env template, `.env.example`, the mdx page). Twenty pattern, re-implemented (no code copied):
+  core-entity-cache.service.ts `invalidate` (local copy, Redis, local copy again), called after the writes in user.service.ts,
+  user-workspace.service.ts and workspace.service.ts; jwt.auth.strategy.ts reads the cached user / membership per request.
+- **Rule:** every path that changes a user's status (suspend, reinstate, delete, erase), workspace membership or role deletes
+  that user's AUTH_CONTEXT entries (a role edit: every entry of its organisation) right after its transaction commits, awaited
+  in the service (layer 2), and a failed delete answers 503 `AUTH_CONTEXT_CACHE_NOT_CLEARED` ("The change is saved and already
+  in effect. The server could not clear an old cached copy; it expires within 60 seconds. No action is needed."). **Owner Q2
+  (2 Jan 05:30) allowed success + a logged warning only if that warning raises an alert, "Otherwise use the 503"; the
+  independent review of #643 found that condition does not hold** (no off-host log shipper is chosen for production,
+  DIGITALOCEAN.md Q2 open, and no alert rule matches the event; a cache delete failure changes no health state, unlike posture
+  drift, which alerts only because /readyz flips), **so the 503 stays.** Each failure is ALSO reported as a signal:
+  `reportAuthContextCacheDeleteFailure` logs one error-level line (target kind and a 12-hex hash of the id, never the id) and
+  sends one `critical` `auth.context_cache.delete_failed` event to the security audit sink (stdout in production); a sink that
+  does not record it is said on a second error line. **No alert exists for it: an alert rule on this event is a follow-up once
+  the production log shipper is chosen.** The containment CLI still exits non-zero. Security review of #643: the key, read in the
+  request's own REPEATABLE READ snapshot, is the control; the delete is hygiene. Index sets are sorted sets scored by fill
+  time and pruned of members older than 120 s on every add (bounded per organisation). Every security-version bump and revoke also reaches the same delete after commit through
+  `UserSessionCacheService.invalidate`. Independently of any delete, the cache key now also carries the user row's
+  `status-must_reset_password-not_deleted` and an md5 of the exact `(role_id, permission_version)` set held, so a raw SQL
+  write that bumps nothing is still a new key, never a warm hit. No hit is served while the process's cache-delete breaker
+  is open (any failed or timed-out cache delete in the last 60 s), and an entry lives at most 60 s (owner question 3, built as
+  recommended). The session-snapshot path never uses this cache, so the two caches are never stacked and the snapshot
+  cache's S6-2 re-check runs as before. `AUTH_CONTEXT_CACHE_ENABLED=false` stays the emergency off (recreate, not restart).
+- **Closes the three reasons of review M-1 of #636:** (1) A-1: `roleAssignmentFingerprint` names the roles, so an
+  equal-version role swap without `bumpUser` is a new key; sc08 "A-1" changes from `test.failing` to a normal test (stricter).
+  (2) Status without a bump: `userState` is in the key, and the writers delete after commit; the 6 "a suspended user (status
+  only; sessions untouched)" cases of auth-layer1-next-request-denials run with the cache on by default. (3) Snapshot fill:
+  `buildWithDeadlines` skips AUTH_CONTEXT (session-snapshot-cache L1(c), Bearer, S6-2).
+- **Actor → action → consequence considered:**
+  - *An administrator suspends a member while that member's browser is mid-request:* the suspend's request answers only after
+    the delete landed (interceptor); a concurrent fill that raced it lands under the pre-suspend key (old `userState`,
+    old membership version), which no later request reads; the delete also re-reads the index up to 3 times.
+  - *Redis is unreachable at the moment of the delete:* the change is committed in PostgreSQL; the writer answers 503 and
+    reports the failure (error line + critical event). Why the stale entry is never served: every hit needs the
+    key `readVector` computes in the request's own REPEATABLE READ snapshot (auth-security-snapshot.service.ts `build`, the
+    `readVector` → `buildKey` → `get` sequence), and every writer changes a key term: user status / must_reset_password /
+    deletion (`userState`), role set (`roleAssignmentFingerprint`), or a security version (every writer bumps the user's, a role
+    edit the role's); the entry's TTL is 60 s (`AUTH_CONTEXT_CACHE_TTL_SECONDS`), this process serves no hit for 60 s after a
+    failed delete (breaker), session liveness is re-checked in PostgreSQL on every hit, and no in-process cache sits in front
+    (the only other cache, METADATA_L1, is off and holds no auth context). **H153 reconnect (review of #643, Low 3):** the
+    scoped reconnect clear deletes only `usersession:*` keys (session-cache-reconnect-clear.ts, unchanged), so AUTH_CONTEXT gets
+    its own guarantee: `get` and `set` require `sessionCacheGateOpen()` (the gate `UserSessionCacheService` attaches to the
+    same Redis client; `AuthContextCacheService` attaches it itself when the session cache is emergency-off), and the key ends
+    with the reconnect generation `sessionCacheEpoch()` (`:g<n>`), captured BEFORE `readVector`; `get` / `set` given that
+    generation refuse once it has moved. After a lost connection no pre-outage entry is ever read by this process (every later
+    key has the new generation, even for an unchanged vector), and a fill that straddled the disconnect never stores. The
+    generation is per process: another process that did not see the outage keeps its generation, and its entries stay bounded
+    by the version key, the TTL and its own breaker.
+  - *Someone who can write Redis plants or keeps an entry:* unchanged F-06 HMAC bound to the full key (a forged entry is a miss).
+  - *Operator SQL changes a user's status or roles without a bump:* new key through `userState` / `roleAssignmentFingerprint`.
+  - *The containment CLI suspends accounts while Redis is down:* every target is still suspended (security review of #643
+    reversed "stop now": stopping would leave the remaining compromised accounts active); each is reported "suspended; cache
+    delete failed (entry unreachable by key, expires ≤60 s)", the post-run verification runs, and the command exits non-zero.
+- **SQL (owner-approved exactly as written, §180, 2 Jan 05:30; its separate review runs before merge):** one existing runtime statement, `SecurityVersionService.readVector`,
+  gains two read-only scalar sub-selects appended after `role_wide_catalogue_fingerprint`; nothing removed, no migration, same
+  RLS (runs under the caller's bound tenant context, reads `core."user"`, `core.user_role`, `core.role` exactly as the statement
+  already does):
+  `(SELECT status::text || '-' || must_reset_password::text || '-' || (deleted_at IS NULL)::text FROM core."user" WHERE id = $2) AS user_state` and
+  `(SELECT count(*)::text || '-' || coalesce(md5(string_agg(ur.role_id::text || ':' || r.permission_version::text, ',' ORDER BY ur.role_id)), '0') FROM core.user_role ur JOIN core.role r ON r.id = ur.role_id WHERE ur.user_id = $2) AS role_assignment_fingerprint`.
+  The realtime vector comparison does not read the two new fields (optional on `SecurityVersionVector`), so SSE behaviour is unchanged.
+- **Reviewed writers that need no awaited delete (census list):** seeds; invite expiry (`invited` → `invite_expired`, never
+  signed in); first sign-in and activation (`invited` → `active`, adds access); self-service password set / reset (clears
+  must_reset_password; bumpUser reaches the after-commit delete; the value is in the key); account creation with a first role (manager / staff create,
+  invitation acceptance, onboarding, operational identity, venue offer pipeline: no session yet); agent-only roles;
+  release-time system-role grants; `UserDeletionService` and `WorkspaceMembershipService` (they run inside the caller's
+  transaction and every caller is pinned).
+- **After-commit chain (review of #643, Low 2):** a failed delete reached through `UserSessionCacheService.invalidate`
+  (`invalidateAuthContextCache`) is reported the same way (error line + critical event), at most once per 60 s per process;
+  the count held back rides on the next report. The writer path reports every failure.
+- **Residual risk:** operator SQL that changes `core.platform_admin`, `core.platform_config`, `organisation.suspended_at` or
+  `core.role_permission` without its version bump is still not in the key (outside the 9 specs; every application path bumps,
+  and the census now checks that, below). No alert fires for a failed delete until an alert rule exists (follow-up, above).
+  A process without AuthModule (the Worker) registers no AUTH_CONTEXT invalidator; it does not write user status, membership or
+  roles today, and an entry another process wrote is bounded by the key and the 60 s TTL.
+- **Tests:** `auth-context-cache-writers.spec.ts` (CALL-SITE census: every write is attributed to its method, which must
+  await the delete outside its transaction or be reviewed by `file#method`; also `repo.save(user)` / `userRepository.*`,
+  `must_reset_password` and `organisation_member`; a negative control over whole files; census over every writer of user status / deletion, `user_role`,
+  `workspace_membership`, `role_permission`; method pins that each writer awaits the delete OUTSIDE its transaction callback;
+  the `UserSessionCacheService.invalidate` chain; negative controls; review of #643 Low 4: also `getRepository(Entity).*`,
+  `UPDATE core."user" AS u SET status`, `createQueryBuilder().update(User).set(...)`, `getRepository(RolePermission).delete`,
+  entity-object saves in files that import User (4 found, all non-User rows, reviewed), each with a positive control; and a
+  BUMP census: every writer of `core.platform_admin`, `organisation.suspended_at` and `core.platform_config` calls the matching
+  `bumpPlatformAdmin` / `bumpOrganisation` or bumps `security_version` inline, or is reviewed (SMTP settings; the
+  can_impersonate SQL text, not in the snapshot), with negative controls), `auth-context-cache-invalidation.spec.ts` (index
+  sets, user / organisation / session targets, re-read pass, failure → 503 + the error line (no id in clear) + the critical event
+  + breaker + no hit served, a sink that refuses or throws, the chain's rate-limited report, the reconnect gate closes reads
+  and writes, the emergency-off attach, the reconnect generation in the key and the straddling-fill refusal, and ABUSE cases:
+  after a failed delete the suspended user's next key misses; disconnect, fail a delete, reconnect: no pre-outage entry is
+  readable; MULTI failure writes nothing, off = no-op), auth-layer1-next-request-denials (ABUSE, Bearer and cookie: the
+  suspension commits, its delete FAILS with 503 and a report, the warm entry is still in Redis, the very next request is 401), `await-cache-deletes.interceptor.spec.ts` (AUTH_CONTEXT alone makes the response wait),
+  `env.validation.cache-defaults.spec.ts` / `env.validation.strict-booleans.spec.ts` (five caches on, L1 off), sc08 A-1 as a
+  normal test; p1e: a raw-SQL suspension with no bump and a late fill under the pre-suspension key are both answered
+  suspended; `suspend-test-accounts.cache-delete.spec.ts` (3 accounts, Redis down: all suspended, 3 critical reports labelled
+  `cli:containment`, non-zero exit); the 9 denial specs and the P1E/P1F/sc03/sc08 suites run with the cache on by default in CI.
+
 ## 2027-01-01 — Caches on by default, like Twenty: four Redis caches default ON, each switch an emergency off; `AUTH_CONTEXT_CACHE_ENABLED` and `METADATA_L1_CACHE_ENABLED` stay OFF (owner decision 1 Jan 12:30; replaces H204; branch feat/cache-defaults-on, on top of #631; no SQL)
 
 - **What changed:** the DEFAULT of four switches, nowhere their logic (AUTH_CONTEXT: see the M-1 point below). `USER_SESSION_CACHE_ENABLED`,

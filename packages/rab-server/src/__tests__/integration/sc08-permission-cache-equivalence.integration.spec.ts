@@ -242,7 +242,7 @@ describeIfDb('SC-08 cached ≡ uncached for all 50 permissions, every identity s
       await cache.set(key!, {
         accountStatus: off!.accountStatus, mustResetPassword: off!.mustResetPassword, roles: off!.roles, isPlatformAdmin: off!.isPlatformAdmin,
         maintenanceModeEnabled: off!.maintenanceModeEnabled, organisationSuspended: off!.organisationSuspended, effectivePermissions: [PermissionFlag.AUDIT_VIEW],
-      });
+      }, { userId: identity.userId, organisationId: identity.organisationId, sessionId: sid });
     } finally {
       enabled.mockRestore();
     }
@@ -251,11 +251,11 @@ describeIfDb('SC-08 cached ≡ uncached for all 50 permissions, every identity s
     expect(granted(fromSnapshot(warm)!)).toEqual([PermissionFlag.AUDIT_VIEW]);
   });
 
-  // BLOCKER A-1 for AUTH_CONTEXT_CACHE_ENABLED (docs/plans/phase-x1/SC-08.md): the vector's role term is SUM(permission_version)
-  // and nothing on core.user_role forces a bump, so swapping one held role for another of the SAME version without
-  // bumpUser leaves the key unchanged and the warm entry keeps the old role's permissions. `test.failing` passes while the
-  // gap exists; once it is closed this starts failing and must become a normal test.
-  test.failing('A-1 (known gap): a role swap of equal permission_version without bumpUser is reflected warm', async () => {
+  // Former BLOCKER A-1 for AUTH_CONTEXT_CACHE_ENABLED (docs/plans/phase-x1/SC-08.md): the vector's role term is
+  // SUM(permission_version) and nothing on core.user_role forces a bump, so swapping one held role for another of the SAME
+  // version without bumpUser used to leave the key unchanged. L2 closed it: readVector's `roleAssignmentFingerprint` names
+  // the roles held, so the swap is a new key. This was `test.failing` while the gap existed; it is now a normal test.
+  it('A-1 (closed by L2): a role swap of equal permission_version without bumpUser is reflected warm', async () => {
     const holder = await factory.createStaff({ id: shapes[0]!.identity.organisationId }, { owner: shapes[0]!.identity, label: 'sc08-a1' });
     const role = async (flag: string) => {
       const [r] = await owner.query(
@@ -277,7 +277,7 @@ describeIfDb('SC-08 cached ≡ uncached for all 50 permissions, every identity s
     const off = await snapshotIn('off', holder, sid);
     expect(granted(fromSnapshot(off)!)).toContain(PermissionFlag.VENUE_VIEW);
     const warm = await snapshotIn('warm', holder, sid);
-    expect(fromSnapshot(warm)).toEqual(fromSnapshot(off)); // fails today: the warm entry still has schedule.view, not venue.view
+    expect(fromSnapshot(warm)).toEqual(fromSnapshot(off)); // before L2 the warm entry still had schedule.view, not venue.view
   });
 
   it('Admin Inspect: the inspected target is answered from ITS set in every path, never the admin set', async () => {

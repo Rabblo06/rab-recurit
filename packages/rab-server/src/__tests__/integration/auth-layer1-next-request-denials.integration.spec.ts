@@ -5,12 +5,24 @@ import request from 'supertest';
 import { DataSource } from 'typeorm';
 
 import { AppModule } from '../../app.module';
+import type { SecurityAuditEvent } from '../../engine/core-modules/audit-sink/security-audit-sink';
+import { AuthCacheRedisClientProvider } from '../../engine/core-modules/auth/services/auth-cache-redis-client.provider';
+import {
+  AUTH_CONTEXT_CACHE_DELETE_FAILED_EVENT_TYPE,
+  AuthContextCacheNotClearedException,
+  clearAuthContextCacheAfterWrite,
+  currentAuthContextCacheInvalidatorForTests,
+  setAuthContextCacheReportSinkForTests,
+} from '../../engine/core-modules/auth/services/auth-context-cache-invalidation';
+import { AuthContextCacheService } from '../../engine/core-modules/auth/services/auth-context-cache.service';
 import { PasswordHashingService } from '../../engine/core-modules/auth/services/password-hashing.service';
+import { resetCacheDeleteBreakerForTests } from '../../engine/core-modules/session-snapshot-cache/cache-delete-breaker';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
+import { scanKeys } from './helpers/test-redis';
 
 /**
  * Auth-cache layer 1 (2026-12-17: M1-M7, statement merges, window 0): every change to the auth path is a merge of statements
@@ -24,7 +36,8 @@ import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
  *   - 'bump due' (last seen 10 minutes ago, not background): the merged statement decides, then assertActive re-checks and bumps;
  *   - 'background' (x-crewflow-background: 1, last seen 10 minutes ago): never bumps (CF-20), so only the merged flags decide;
  * and for both credential kinds (Bearer, the mobile / API token; the web session cookie, whose hash is also checked, F-06).
- * Caches stay off (production settings), so nothing here can be served from a cache.
+ * Caches are ON (the production defaults since 1 Jan 2027, AUTH_CONTEXT included since L2): a status-only change is a new
+ * AUTH_CONTEXT key (readVector's userState), so a warm entry can never answer for the changed account.
  */
 const RUN = integrationTestDatabaseReady();
 const describeIfReady = RUN ? describe : describe.skip;
@@ -39,11 +52,15 @@ describeIfReady('layer 1: a revoked permission, a revoked session and a suspende
   let app: INestApplication;
   let adminDataSource: DataSource;
   let factory: TestIdentityFactory;
+  let authContextCache: AuthContextCacheService;
+  let authCacheRedis: AuthCacheRedisClientProvider;
 
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
     app = applyGlobalValidationPipe(moduleRef.createNestApplication());
     await app.init();
+    authContextCache = moduleRef.get(AuthContextCacheService);
+    authCacheRedis = moduleRef.get(AuthCacheRedisClientProvider);
     adminDataSource = createAdminDataSource();
     await adminDataSource.initialize();
     factory = new TestIdentityFactory({
@@ -160,6 +177,41 @@ describeIfReady('layer 1: a revoked permission, a revoked session and a suspende
         await sql(`UPDATE core."user" SET status = 'suspended' WHERE id = $1`, [manager.userId]);
         expect((await get('/rest/v1/venues', authorise)).status).toBe(401);
       });
+    });
+  });
+  // L2 abuse case (owner Q2, review of #643): the suspension commits, its AUTH_CONTEXT delete FAILS (the writer answers 503
+  // AUTH_CONTEXT_CACHE_NOT_CLEARED and reports it; the warm entry stays in Redis), and the very next request is still 401.
+  describe.each(KINDS)('%s: a suspension whose AUTH_CONTEXT delete FAILED', (kind) => {
+    afterEach(() => {
+      jest.restoreAllMocks();
+      setAuthContextCacheReportSinkForTests(null);
+      resetCacheDeleteBreakerForTests();
+    });
+
+    it('the writer answers 503 and reports it, the warm entry is still in Redis, and the very next request is 401', async () => {
+      expect(authContextCache.isEnabled()).toBe(true);
+      const reports: SecurityAuditEvent[] = [];
+      setAuthContextCacheReportSinkForTests({ mode: 'stdout', emit: async (event) => (reports.push(event), true) });
+      const { manager, sid, authorise } = await signedIn(kind, 'suspfail');
+      const get = await prepare('bump not due', sid);
+      expect((await get('/rest/v1/venues', authorise)).status).toBe(200);
+      expect((await get('/rest/v1/venues', authorise)).status).toBe(200); // served from the warm AUTH_CONTEXT entry
+      const warm = await scanKeys(authCacheRedis.client, `crewflow:*:authctx:${manager.organisationId}:*`);
+      expect(warm.length).toBeGreaterThan(0);
+
+      // The writer's steps: the suspension commits (status + security version), then its AUTH_CONTEXT delete, which fails.
+      await sql(`UPDATE core."user" SET status = 'suspended', security_version = security_version + 1 WHERE id = $1`, [manager.userId]);
+      const registered = currentAuthContextCacheInvalidatorForTests();
+      expect(registered).not.toBeNull();
+      jest.spyOn(registered!, 'invalidate').mockResolvedValue({ ok: false, deleted: 0 });
+      const error = await clearAuthContextCacheAfterWrite([{ kind: 'user', userId: manager.userId }], 'account_suspended').catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(AuthContextCacheNotClearedException);
+      expect((error as AuthContextCacheNotClearedException).getStatus()).toBe(503);
+      expect(reports.map((a) => [a.type, a.severity])).toEqual([[AUTH_CONTEXT_CACHE_DELETE_FAILED_EVENT_TYPE, 'critical']]);
+      for (const key of warm) expect(await authCacheRedis.client.exists(key)).toBe(1); // nothing was deleted
+
+      // The mocked failure trips no breaker, so this proves the key alone denies: the committed status is in the key.
+      expect((await get('/rest/v1/venues', authorise)).status).toBe(401);
     });
   });
 });

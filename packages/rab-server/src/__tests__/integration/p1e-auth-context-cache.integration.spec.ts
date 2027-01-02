@@ -201,6 +201,62 @@ describeIfDb('P1E AuthContext cache (integration)', () => {
     });
   });
 
+  describe('L2 — a status change that bumps nothing (operator SQL) is never answered from a warm entry', () => {
+    it('a raw-SQL suspension with no version bump and no delete: the next build() reports suspended, not the warm active entry', async () => {
+      const { managers } = await factory.createOrganisationWithManagers(1, { permissions: 'production' });
+      const identity = managers[0]!;
+      const sid = await seedSession(identity);
+
+      const cold = await snapshotService.build({ sid, sub: identity.userId, org: identity.organisationId });
+      const warm = await snapshotService.build({ sid, sub: identity.userId, org: identity.organisationId });
+      expect([cold!.accountStatus, warm!.accountStatus]).toEqual(['active', 'active']);
+      const warmKeys = await scanKeys(redisProvider.client, `crewflow:*:authctx:${identity.organisationId}:*`);
+      expect(warmKeys).toHaveLength(1);
+
+      // No bumpUser, no revoke, no cache delete: only the status column changes.
+      await adminDataSource.query(`UPDATE core."user" SET status = 'suspended' WHERE id = $1`, [identity.userId]);
+
+      const after = await snapshotService.build({ sid, sub: identity.userId, org: identity.organisationId });
+      expect(after!.accountStatus).toBe('suspended');
+      // The warm entry is still in Redis, under a key no request computes any more (userState is part of it).
+      expect(await redisProvider.client.exists(warmKeys[0]!)).toBe(1);
+      expect((await scanKeys(redisProvider.client, `crewflow:*:authctx:${identity.organisationId}:*`)).filter((k) => k !== warmKeys[0])).toHaveLength(1);
+    });
+
+    it('a late fill: a correctly signed active entry written under the pre-suspension key after the suspension committed is never read', async () => {
+      const { managers } = await factory.createOrganisationWithManagers(1, { permissions: 'production' });
+      const identity = managers[0]!;
+      const sid = await seedSession(identity);
+
+      const before = await snapshotService.build({ sid, sub: identity.userId, org: identity.organisationId });
+      expect(before!.accountStatus).toBe('active');
+      const [oldKey] = await scanKeys(redisProvider.client, `crewflow:*:authctx:${identity.organisationId}:*`);
+      expect(oldKey).toBeDefined();
+      await redisProvider.client.del(oldKey!);
+
+      await adminDataSource.query(`UPDATE core."user" SET status = 'suspended' WHERE id = $1`, [identity.userId]);
+      // A request that read PostgreSQL BEFORE the suspension committed writes its (active) result only now, under the key
+      // its own snapshot computed: the pre-suspension one. Signed with the real MAC key, exactly like a real fill.
+      await cacheService.set(
+        oldKey!,
+        {
+          accountStatus: before!.accountStatus,
+          mustResetPassword: before!.mustResetPassword,
+          roles: before!.roles,
+          isPlatformAdmin: before!.isPlatformAdmin,
+          maintenanceModeEnabled: before!.maintenanceModeEnabled,
+          organisationSuspended: before!.organisationSuspended,
+          effectivePermissions: [...before!.effectivePermissions],
+        },
+        { userId: identity.userId, organisationId: identity.organisationId, sessionId: sid },
+      );
+      expect(await redisProvider.client.exists(oldKey!)).toBe(1);
+
+      const after = await snapshotService.build({ sid, sub: identity.userId, org: identity.organisationId });
+      expect(after!.accountStatus).toBe('suspended');
+    });
+  });
+
   describe('Race C — Redis outage never fails the request', () => {
     it('a build() against an unreachable cache client still returns the correct, live result, falling through to Postgres', async () => {
       const { managers } = await factory.createOrganisationWithManagers(1, { permissions: 'production' });

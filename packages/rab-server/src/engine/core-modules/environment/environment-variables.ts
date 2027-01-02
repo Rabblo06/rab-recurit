@@ -410,23 +410,23 @@ export class EnvironmentVariables {
    * expire on their own TTL and are never read once they are version-mismatched regardless of the
    * flag's state.
    *
-   * Code-level default stays `false` (review M-1 of #636, 1 Jan 2027; the owner's answer, H238, is pending), for three
-   * reasons: (1) known gap A-1, the role term of the version vector is SUM(permission_version), so an equal-version role
-   * swap without bumpUser keeps the warm key (sc08-permission-cache-equivalence.integration.spec.ts "BLOCKER A-1"); (2) a
-   * status change that does not bump the user's security version is served from a warm entry (TTL 900 s) instead of being
-   * denied on the very next request (the owner's auth-layer1-next-request-denials specs; every status writer today does
-   * bump); (3) a hit reports no session deadlines, so the session-snapshot cache never fills and its S6-2 re-check never
-   * runs (session-snapshot-cache.integration.spec.ts). The other four caches default on. When on, this
-   * flag is the EMERGENCY OFF: `AUTH_CONTEXT_CACHE_ENABLED=false` in the environment (runtime.env on DigitalOcean),
-   * then RECREATE rab-api and rab-worker (`up -d --force-recreate --no-deps rab-api rab-worker`; `docker compose restart`
-   * keeps the old environment), and every request takes the PostgreSQL-only path again. The test suites run with
-   * this default (off); the P1E/P1F/sc specs that cover the cached path set the flag to true explicitly.
+   * Code-level default `true` since L2 (owner 1 Jan 15:50 "then turn AUTH_CONTEXT on by default", re-confirmed 22:00), which
+   * closes the three reasons review M-1 of #636 kept it off: (1) known gap A-1: the key also carries the exact roles held
+   * (`roleAssignmentFingerprint`), so an equal-version role swap is a new key; (2) a status change with no version bump: the
+   * key also carries the user's status (`userState`), and every status / membership / role writer deletes the user's
+   * entries after its commit, awaited (auth-context-cache-invalidation.ts; 503 AUTH_CONTEXT_CACHE_NOT_CLEARED on failure, plus an error log line and a critical
+   * security audit event),
+   * with a 60 s TTL; (3) the session-snapshot path (`buildWithDeadlines`) never uses this cache, so that cache fills and
+   * re-checks as before. This flag is the EMERGENCY OFF: `AUTH_CONTEXT_CACHE_ENABLED=false` in the environment (runtime.env
+   * on DigitalOcean), then RECREATE rab-api and rab-worker (`up -d --force-recreate --no-deps rab-api rab-worker`;
+   * `docker compose restart` keeps the old environment), and every request takes the PostgreSQL-only path again. The test
+   * suites run with this default (on).
    */
   @IsOptional()
   @Type(() => String)
   @Transform(({ value }) => strictBoolean(value))
   @IsBoolean({ message: STRICT_BOOLEAN_MESSAGE })
-  AUTH_CONTEXT_CACHE_ENABLED: boolean = false;
+  AUTH_CONTEXT_CACHE_ENABLED: boolean = true;
 
   /**
    * Redis checkpoint — the Twenty-style Redis-first UserSession cache (`UserSessionCacheService`).
