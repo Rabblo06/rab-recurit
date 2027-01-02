@@ -24,6 +24,12 @@ import { WEB_SESSION_TOKEN_PREFIX } from '../../engine/core-modules/auth/constan
 import { PasswordHashingService } from '../../engine/core-modules/auth/services/password-hashing.service';
 import { RefreshTokenService } from '../../engine/core-modules/auth/token/services/refresh-token.service';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
+import {
+  currentUserSessionCacheInvalidatorForTests,
+  registerUserSessionCacheInvalidator,
+  unregisterUserSessionCacheInvalidator,
+  UserSessionCacheInvalidator,
+} from '../../engine/core-modules/auth/services/user-session-cache-invalidation';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
@@ -229,7 +235,9 @@ describeIfDb('wave 4 lane MFA — cross-host login handoff (integration, real fu
     expect(plantedMe.status).toBe(200);
     const plantedSid = plantedMe.body.sessionId as string;
     const aSessions = async () => (await owner.query(`SELECT count(*)::int AS n FROM core.user_session WHERE user_id = $1`, [a.userId]))[0].n as number;
-    const token = tokenOf((await createHandoff(await signInDefault(a))).body.redirectUrl);
+    const source = await signInDefault(a);
+    const sourceSid = (await http().get('/rest/v1/auth/me').set('Cookie', source)).body.sessionId as string;
+    const token = tokenOf((await createHandoff(source)).body.redirectUrl);
     const aBefore = await aSessions();
     const done = await exchange(labelA, token, { cookie: planted });
     expect(done.status).toBe(401);
@@ -247,6 +255,67 @@ describeIfDb('wave 4 lane MFA — cross-host login handoff (integration, real fu
     expect(await aSessions()).toBe(aBefore);
     const [{ consumed }] = await owner.query(`SELECT consumed_at IS NOT NULL AS consumed FROM core.login_handoff WHERE token_hash = encode(sha256(convert_to($1, 'UTF8')), 'hex')`, [token]);
     expect(consumed).toBe(true);
+    // Item 16: the hand-over's source session was ended by the consume (one exchange per source session), refusal or not.
+    expect((await http().get('/rest/v1/auth/me').set('Cookie', source)).status).toBe(401);
+    const [ended] = await owner.query(`SELECT revoked_at, revoked_reason FROM core.user_session WHERE id = $1`, [sourceSid]);
+    expect(ended.revoked_at).not.toBeNull();
+    expect(ended.revoked_reason).toBe('login_handoff');
+  });
+
+  it('item 16 regression: an H142 (b2) refusal still finishes ending the consumed source session — with it the user\'s only session, their push device is deactivated and the source\'s cache entries are invalidated', async () => {
+    const c = (await factory.createOrganisationWithManagers(1, { permissions: 'production', workspace: false, label: 'w4hc' })).managers[0]!;
+    const labelC = `w4hc-${randomUUID().slice(0, 8)}`;
+    await readyWorkspace(c, labelC);
+    // Fixture through the real service call: end every session c has so far, so the source below is c's only session.
+    await tenantContext.runInTenantContext({ organisationId: c.organisationId, workspaceId: null, userId: c.userId, role: '' }, (manager) =>
+      refreshTokens.revokeAllForUser(manager, c.userId, 'test_fixture'),
+    );
+    const source = await signInDefault(c);
+    const sourceSid = (await http().get('/rest/v1/auth/me').set('Cookie', source)).body.sessionId as string;
+    const deviceId = randomUUID();
+    const envelope = Buffer.concat([Buffer.from('RAB2'), Buffer.from([1]), Buffer.from('x'), Buffer.alloc(40, 7)]);
+    await owner.query(`INSERT INTO core.push_device (id, organisation_id, user_id, device_id, platform, push_token_encrypted) VALUES ($1, $2, $3, $4, 'ios', $5)`, [
+      deviceId,
+      c.organisationId,
+      c.userId,
+      `pd-${deviceId}`,
+      envelope,
+    ]);
+    const planted = await signInDefault(b); // a live session of ANOTHER user on the target host: H142 (b2) refuses
+    const token = tokenOf((await createHandoff(source)).body.redirectUrl);
+
+    const recorded: Array<{ target: unknown; reason: string }> = [];
+    const previous = currentUserSessionCacheInvalidatorForTests();
+    const recorder: UserSessionCacheInvalidator = {
+      afterCommit: (manager, target, reason) => {
+        recorded.push({ target, reason });
+        previous?.afterCommit(manager, target, reason);
+      },
+    };
+    registerUserSessionCacheInvalidator(recorder);
+    const done = await (async () => {
+      try {
+        return await exchange(labelC, token, { cookie: planted });
+      } finally {
+        if (previous) registerUserSessionCacheInvalidator(previous);
+        else unregisterUserSessionCacheInvalidator(recorder);
+      }
+    })();
+    expect(done.status).toBe(401);
+    expect(done.body).toEqual({ code: 'LOGIN_HANDOFF_INVALID', message: 'This sign-in link has expired. Please sign in again.' });
+    expectOnlyClearedAuthCookies(done);
+
+    const [ended] = await owner.query(`SELECT revoked_at, revoked_reason FROM core.user_session WHERE id = $1`, [sourceSid]);
+    expect(ended.revoked_at).not.toBeNull();
+    expect(ended.revoked_reason).toBe('login_handoff');
+    const [{ live }] = await owner.query(`SELECT count(*)::int AS live FROM core.user_session WHERE user_id = $1 AND revoked_at IS NULL`, [c.userId]);
+    expect(live).toBe(0);
+    const [device] = await owner.query(`SELECT active, deactivated_at, deactivated_reason FROM core.push_device WHERE id = $1`, [deviceId]);
+    expect(device.active).toBe(false);
+    expect(device.deactivated_at).not.toBeNull();
+    expect(device.deactivated_reason).toBe('session_revoked:login_handoff');
+    expect(recorded).toContainEqual({ target: { kind: 'session', sessionId: sourceSid }, reason: 'login_handoff' });
+    expect((await http().get('/rest/v1/auth/me').set('Cookie', source)).status).toBe(401);
   });
 
   it('session fixation, same user — an older session of the SAME user the target host already holds is ended; the browser gets a brand-new one', async () => {

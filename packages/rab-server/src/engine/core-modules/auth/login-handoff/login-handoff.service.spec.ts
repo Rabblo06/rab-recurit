@@ -7,7 +7,8 @@ import { LoginHandoffRefusedSignedOutException, LoginHandoffService } from './lo
 
 /**
  * H142 (b2) on the hand-over exchange, without a database (#571 review L-1, L-2): the duplicate session cookie refusal
- * (CF-14) comes before consume; a lookup that fails is fail closed (nothing issued, nothing ended); a session that is not
+ * (CF-14) comes before consume; a lookup that fails is fail closed (nothing issued, no presented session ended; the consumed
+ * source session finishes ending, item 16); a session that is not
  * live never blocks; in `__Host-` mode the legacy-named cookie is checked as well; and the different-user refusal ends
  * every presented session and clears the auth cookies (owner H142 (b2), 2026-12-31). The real functions are covered by
  * login-handoff-wave4 and bug-002-login-handoff-silent (integration).
@@ -137,7 +138,8 @@ describe('LoginHandoffService.exchange — H142 (b2), #571 review L-1 / L-2', ()
       await refusedUniformly(done);
       expect(h.consumeCalls()).toBe(1); // burned
       expect(h.issueHandedOffSession).not.toHaveBeenCalled();
-      expect(h.revokeFamily).not.toHaveBeenCalled(); // the token owner's source session is not ended (unchanged from b)
+      // Item 16: consume already ended the token owner's source session in the database; the rest of its revoke path runs too.
+      expect(h.revokeFamily.mock.calls).toEqual([[{}, 'source-session', 'login_handoff']]);
       expect(h.revokeSupersededWebSession.mock.calls.map(([t]) => t)).toEqual([other]);
       expect(res.cookie).not.toHaveBeenCalled(); // no cookie for the hand-over's user
       expect(clearedNames(res)).toEqual(['crewflow_session', 'rab_rt']);
@@ -153,7 +155,7 @@ describe('LoginHandoffService.exchange — H142 (b2), #571 review L-1 / L-2', ()
       await refusedUniformly(done);
       expect(h.consumeCalls()).toBe(1); // burned
       expect(h.issueHandedOffSession).not.toHaveBeenCalled();
-      expect(h.revokeFamily).not.toHaveBeenCalled();
+      expect(h.revokeFamily.mock.calls).toEqual([[{}, 'source-session', 'login_handoff']]);
       expect(h.revokeSupersededWebSession.mock.calls.map(([t]) => t).sort()).toEqual([own, other].sort());
       expect(res.cookie).not.toHaveBeenCalled();
       expect(clearedNames(res)).toEqual(['__Host-crewflow_session', '__Host-rab_rt', 'crewflow_session', 'rab_rt'].sort());
@@ -210,7 +212,7 @@ describe('LoginHandoffService.exchange — H142 (b2), #571 review L-1 / L-2', ()
   });
 
   describe('L-2: fail closed — a liveness lookup that throws issues nothing', () => {
-    it('the session lookup statement fails → the exchange fails with that error; nothing issued, no source revoke, no supersede', async () => {
+    it('the session lookup statement fails → the exchange fails with that error; nothing issued, no supersede; the consumed source session finishes ending (item 16)', async () => {
       const h = harness();
       const presented = sessionToken();
       h.query.mockImplementation(async (sql: string) => {
@@ -220,7 +222,7 @@ describe('LoginHandoffService.exchange — H142 (b2), #571 review L-1 / L-2', ()
       const { res, done } = h.exchangeWithCookies(`crewflow_session=${presented}`);
       await expect(done).rejects.toThrow('connection terminated');
       expect(h.issueHandedOffSession).not.toHaveBeenCalled();
-      expect(h.revokeFamily).not.toHaveBeenCalled();
+      expect(h.revokeFamily.mock.calls).toEqual([[{}, 'source-session', 'login_handoff']]);
       expect(h.revokeSupersededWebSession).not.toHaveBeenCalled();
       expect(res.cookie).not.toHaveBeenCalled();
       expect(res.clearCookie).not.toHaveBeenCalled();
@@ -234,7 +236,7 @@ describe('LoginHandoffService.exchange — H142 (b2), #571 review L-1 / L-2', ()
       const { done } = h.exchangeWithCookies(`crewflow_session=${presented}`);
       await expect(done).rejects.toThrow('statement timeout');
       expect(h.issueHandedOffSession).not.toHaveBeenCalled();
-      expect(h.revokeFamily).not.toHaveBeenCalled();
+      expect(h.revokeFamily.mock.calls).toEqual([[{}, 'source-session', 'login_handoff']]);
     });
   });
 
@@ -268,6 +270,53 @@ describe('LoginHandoffService.exchange — H142 (b2), #571 review L-1 / L-2', ()
       const { done: done2 } = h2.exchangeWithCookies('crewflow_session=not-a-session');
       await expect(done2).resolves.toMatchObject({ mustResetPassword: false });
       expect(h2.assertActiveReadOnly).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('item 16: after a successful consume the source session finishes ending on every exit (revokeFamily, best effort on refusals)', () => {
+    it('an accepted hand-over: the new session is issued first, then the source revoke path runs once', async () => {
+      const h = harness();
+      const order: string[] = [];
+      h.issueHandedOffSession.mockImplementationOnce(async () => (order.push('issue'), ISSUED));
+      h.revokeFamily.mockImplementationOnce(async () => void order.push('revokeFamily'));
+      await expect(h.service.exchange(HANDOFF_TOKEN, HOST, { ip: '127.0.0.1', userAgent: undefined })).resolves.toBe(ISSUED);
+      expect(order).toEqual(['issue', 'revokeFamily']);
+      expect(h.revokeFamily.mock.calls).toEqual([[{}, 'source-session', 'login_handoff']]);
+    });
+
+    it('issueHandedOffSession refuses → that error is thrown unchanged, and the source revoke path still runs', async () => {
+      const h = harness();
+      const refusal = new UnauthorizedException('Please sign in again.');
+      h.issueHandedOffSession.mockRejectedValueOnce(refusal);
+      await expect(h.service.exchange(HANDOFF_TOKEN, HOST, { ip: '127.0.0.1', userAgent: undefined })).rejects.toBe(refusal);
+      expect(h.revokeFamily.mock.calls).toEqual([[{}, 'source-session', 'login_handoff']]);
+    });
+
+    it('the source revoke path failing on a refusal never masks the refusal (the H142 uniform 401 and cookie clear stay)', async () => {
+      const h = harness();
+      const other = sessionToken();
+      h.live(other, USER_B);
+      h.revokeFamily.mockRejectedValueOnce(new Error('connection terminated'));
+      const { res, done } = h.exchangeWithCookies(`crewflow_session=${other}`);
+      const error = await refusedUniformly(done);
+      expect(error).toBeInstanceOf(LoginHandoffRefusedSignedOutException);
+      expect(h.revokeFamily).toHaveBeenCalledTimes(1);
+      expect(clearedNames(res)).toEqual(['crewflow_session', 'rab_rt']);
+    });
+
+    it('the source revoke path failing after a crash rethrows the crash, not its own error', async () => {
+      const h = harness();
+      h.issueHandedOffSession.mockRejectedValueOnce(new Error('issue crashed'));
+      h.revokeFamily.mockRejectedValueOnce(undefined);
+      await expect(h.service.exchange(HANDOFF_TOKEN, HOST, { ip: '127.0.0.1', userAgent: undefined })).rejects.toThrow('issue crashed');
+      expect(h.revokeFamily).toHaveBeenCalledTimes(1);
+    });
+
+    it('consume finds nothing → no source revoke path (there is no consumed source)', async () => {
+      const h = harness();
+      h.query.mockImplementation(async () => []);
+      await refusedUniformly(h.service.exchange(HANDOFF_TOKEN, HOST, { ip: '127.0.0.1', userAgent: undefined }));
+      expect(h.revokeFamily).not.toHaveBeenCalled();
     });
   });
 

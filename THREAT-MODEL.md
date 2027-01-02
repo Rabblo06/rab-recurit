@@ -20500,15 +20500,16 @@ payslip was registered. That time is already shown as the document date and vers
   refuses (no row) when that updates nothing. The conditional UPDATE is the row lock: a concurrent exchange waits for it,
   re-reads the committed row as revoked and gets the existing uniform refusal (401 `LOGIN_HANDOFF_INVALID`). No explicit
   `SELECT … FOR UPDATE` on `user_session`: the one lock order (refresh_token, then user_session, #499 M1,
-  `session-revoke-lock-order.arch.spec.ts`) is kept, so an exchange cannot deadlock with a renewal. The service still calls
-  `revokeFamily` after issuing, for push devices and the session-cache invalidation (the row updates are then no-ops).
+  `session-revoke-lock-order.arch.spec.ts`) is kept, so an exchange cannot deadlock with a renewal. After a successful
+  consume the service runs `revokeFamily(source, 'login_handoff')` on EVERY exit (push devices, the session-cache
+  invalidation; the row updates are then no-ops): after issuing on success (unchanged: its failure fails the request), and
+  best effort on a refusal or a crash (`login_handoff_source_end_failed` warn; the original error is always the one thrown).
   No table, policy, RLS/FORCE flag or grant changes; nothing to PUBLIC; no row deleted.
 - **Behaviour change (flagged):** the source session now ends as soon as a hand-over is consumed successfully at the SQL
   level, even if the exchange is then refused by the service (H142 b2: another user's live session on the target host;
   or `issueHandedOffSession` refusing). Before, the source stayed signed in on those paths. This only ends more sessions
-  (fail closed); the user signs in again on the central host. On those refusal paths `revokeFamily` is not called, so a
-  cached cookie lookup of the source (when the session cache is on) lapses at the cache TTL instead of at once — before
-  this change that session was not ended at all.
+  (fail closed); the user signs in again on the central host. Its push devices (when no other live session remains) and its
+  cached cookie lookups end with it, as on an accepted hand-over (#655 review L-1).
 - **Reference:** Twenty makes each login token single use with an atomic set-if-absent on its `jti`
   (`consumeLoginTokenOrThrow`, auth/token/services/login-token.service.ts:92-110). Its login token is minted from a fresh
   sign-in, not from a live session, so it has no source session to bound; this adds that bound at the same atomic point.
@@ -20516,7 +20517,10 @@ payslip was registered. That time is already shown as the document date and vers
   exactly one 200, four uniform 401s with no cookie, one new session, the source revoked (`login_handoff`) with no live
   refresh token, all five tokens burned; the same at SQL level as the runtime role with all five consumes held in flight
   behind the source row lock (exactly one row back); zero rows without tenant context; owner/definer/search_path/grants
-  unchanged. `login-handoff-single-exchange-sql.spec.ts` — down() is character for character the frozen function, up() adds
+  unchanged; the H142 (b2) test also asserts the source is ended, and a regression test forces that refusal for a user's
+  only session and asserts the push device is deactivated (`session_revoked:login_handoff`) and the source's cache
+  invalidation ran. `login-handoff.service.spec.ts` — revokeFamily on every exit after consume (success order, issue
+  refusal, crash, its own failure never masking the refusal/crash) and never when consume found nothing. `login-handoff-single-exchange-sql.spec.ts` — down() is character for character the frozen function, up() adds
   only the new block, no RLS/policy/grant/owner/data statement, the goldens carry the new body hash, the post-condition
   refuses every drift. Semantic posture goldens (16/17/18): the one `login_handoff_consume` body hash.
 - **Residual:** none for this path. If #646 (H114 b) merges, its "one stolen session can become several" residual line is
