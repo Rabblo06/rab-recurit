@@ -83,7 +83,7 @@ export class SecretEncryptionService {
   encrypt(plaintext: string): Buffer {
     const key = this.keyring.get(this.activeKid)!;
     const iv = randomBytes(IV_LENGTH);
-    const cipher = createCipheriv('aes-256-gcm', key, iv);
+    const cipher = createCipheriv('aes-256-gcm', key, iv, { authTagLength: AUTH_TAG_LENGTH });
     const ciphertext = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
     const authTag = cipher.getAuthTag();
     const kidBuf = Buffer.from(this.activeKid, 'utf8');
@@ -125,6 +125,12 @@ export class SecretEncryptionService {
     let offset = VERSIONED_MAGIC.length;
     const kidLen = encrypted[offset];
     offset += 1;
+    // Layout check BEFORE anything is sliced: MAGIC(4) || kidLen(1) || kid || iv(12) || authTag(16) || ciphertext(>= 0).
+    // A buffer that ends inside the header, the IV or the tag is refused here, so a short subarray can never reach
+    // setAuthTag() and decide the tag length (see openAesGcm).
+    if (kidLen === undefined || encrypted.length < offset + kidLen + IV_LENGTH + AUTH_TAG_LENGTH) {
+      throw new Error('Cannot decrypt: truncated versioned ciphertext.');
+    }
     const kid = encrypted.subarray(offset, offset + kidLen).toString('utf8');
     offset += kidLen;
 
@@ -139,19 +145,19 @@ export class SecretEncryptionService {
     offset += AUTH_TAG_LENGTH;
     const ciphertext = encrypted.subarray(offset);
 
-    const decipher = createDecipheriv('aes-256-gcm', key, iv);
-    decipher.setAuthTag(authTag);
-    return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+    return openAesGcm(key, iv, authTag, ciphertext);
   }
 
   private decryptLegacy(encrypted: Buffer): string {
+    // Legacy layout: iv(12) || authTag(16) || ciphertext(>= 0). Shorter means the tag (or the IV) is cut off.
+    if (encrypted.length < IV_LENGTH + AUTH_TAG_LENGTH) {
+      throw new Error('Cannot decrypt: truncated legacy ciphertext.');
+    }
     const key = this.keyring.get(LEGACY_KID)!;
     const iv = encrypted.subarray(0, IV_LENGTH);
     const authTag = encrypted.subarray(IV_LENGTH, IV_LENGTH + AUTH_TAG_LENGTH);
     const ciphertext = encrypted.subarray(IV_LENGTH + AUTH_TAG_LENGTH);
-    const decipher = createDecipheriv('aes-256-gcm', key, iv);
-    decipher.setAuthTag(authTag);
-    return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+    return openAesGcm(key, iv, authTag, ciphertext);
   }
 
   /** Serves a masked display value, e.g. bank details `•••• 4821`, without exposing the full plaintext. */
@@ -172,6 +178,22 @@ export class SecretEncryptionService {
   getKeyringSummary(): { activeKid: string; kids: string[] } {
     return { activeKid: this.activeKid, kids: [...this.keyring.keys()] };
   }
+}
+
+/**
+ * The one AES-256-GCM decrypt path. The tag length is pinned to 16 bytes twice over: the stored tag must be exactly
+ * AUTH_TAG_LENGTH bytes (checked before setAuthTag), and createDecipheriv is told `authTagLength: 16`, so Node itself
+ * rejects any other length. With neither, the length of the stored tag decided how many tag bytes GCM verified
+ * (Node accepts 4..16; DEP0182), which turned a truncated or forged stored value into a cheap forgery. Either check
+ * alone stops that; both stay so a later edit to one still leaves the other.
+ */
+function openAesGcm(key: Buffer, iv: Buffer, authTag: Buffer, ciphertext: Buffer): string {
+  if (iv.length !== IV_LENGTH || authTag.length !== AUTH_TAG_LENGTH) {
+    throw new Error('Cannot decrypt: malformed ciphertext (IV or authentication tag has the wrong length).');
+  }
+  const decipher = createDecipheriv('aes-256-gcm', key, iv, { authTagLength: AUTH_TAG_LENGTH });
+  decipher.setAuthTag(authTag);
+  return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
 }
 
 /** Distinct `info` per kid: two different kids never derive the same key even given the same raw secret by mistake. */
