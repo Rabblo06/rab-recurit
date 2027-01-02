@@ -455,7 +455,9 @@ class OfflineSyncController extends ChangeNotifier {
   ///   ended, so this stops (entries stay, keyed to this user).
   /// - 429: waits for `Retry-After` (60 s when absent, at most 15 min), even for "Send now".
   /// - anything else (5xx, 403, 404, network, timeout, a malformed body): exponential backoff from 1 s to 5 min.
-  ///   [userInitiated] ("Send now") skips this backoff, never the 429 wait.
+  ///   A 503 that says `Retry-After` (H240, owner H245) waits at least that long, still capped at the same 5 min, so an
+  ///   untrusted clock-in (applied at sync arrival, D4) is never sent later than today's backoff already allows.
+  ///   [userInitiated] ("Send now") skips this backoff, the 503 floor included, never the 429 wait.
   Future<void> syncNow({bool userInitiated = false}) =>
       _flight.join(() => _drain(userInitiated));
 
@@ -552,7 +554,7 @@ class OfflineSyncController extends ChangeNotifier {
         throw const _StopSync();
       }
       if (e.statusCode == 401) throw const _StopSync();
-      _backOff();
+      _backOff(floor: e.statusCode == 503 ? e.retryAfter : null);
       throw const _StopSync();
     } on _StopSync {
       rethrow;
@@ -564,10 +566,14 @@ class OfflineSyncController extends ChangeNotifier {
     }
   }
 
-  void _backOff() {
+  /// [floor]: a 503's own `Retry-After` (already parsed by the shared [ApiClient], #576). The wait is then the longer of
+  /// the exponential step and the floor, never more than [OfflineLimits.maxBackoff] (H240: the 5xx cap, not the 429
+  /// one). It lives in [_backoffUntil], so "Send now" skips it exactly as it skips any 5xx backoff.
+  void _backOff({Duration? floor}) {
     _failures++;
     final exponent = (_failures - 1).clamp(0, 16);
-    final wait = OfflineLimits.minBackoff * (1 << exponent);
+    var wait = OfflineLimits.minBackoff * (1 << exponent);
+    if (floor != null && floor > wait) wait = floor;
     _backoffUntil = _deviceNow().add(
       wait > OfflineLimits.maxBackoff ? OfflineLimits.maxBackoff : wait,
     );

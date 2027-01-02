@@ -332,6 +332,96 @@ void main() {
     },
   );
 
+  // H240 (owner H245, option a): a 503's Retry-After is a floor on the 5xx backoff, capped at the same 5 min, and "Send
+  // now" still skips it. An untrusted clock-in is applied at sync arrival (D4), so the wait never exceeds today's cap.
+  // serverOn: false, so no /me/active read starts a sync of its own: every request below is one the test sends (the
+  // queue is still sent, owner rule M-2).
+  test(
+    'H240: a 503 with Retry-After waits at least that long (the 5xx backoff, not the 429 wait); "Send now" skips it',
+    () async {
+      await seed(1);
+      var mode = '503';
+      final s = server((entries, _) async {
+        if (mode == '503') {
+          return http.Response(
+            '{"message":"x"}',
+            503,
+            headers: {'retry-after': '30'},
+          );
+        }
+        return ok([for (final e in entries) applied(e)]);
+      });
+      final c = await controller(s.api, serverOn: false);
+      await c.syncNow();
+      expect(s.batches, hasLength(1));
+      expect(c.nextAutomaticAttemptAt, now.add(const Duration(seconds: 30)));
+      expect(c.retryAfterUntil, isNull, reason: 'never the 429 wait');
+      now = now.add(const Duration(seconds: 29));
+      await c.syncNow();
+      expect(s.batches, hasLength(1), reason: 'automatic retry waits');
+      expect(c.entries.single.isPending, isTrue, reason: 'nothing lost');
+      mode = 'ok';
+      await c.syncNow(userInitiated: true);
+      expect(s.batches, hasLength(2), reason: '"Send now" skips the floor');
+      expect(c.entries, isEmpty);
+      expect(c.nextAutomaticAttemptAt, isNull);
+    },
+  );
+
+  test(
+    'H240: a 503 Retry-After is capped at the 5xx cap (5 min), never the 15 min 429 cap',
+    () async {
+      await seed(1);
+      final s = server(
+        (entries, _) async => http.Response(
+          '{"message":"x"}',
+          503,
+          headers: {'retry-after': '86400'},
+        ),
+      );
+      final c = await controller(s.api, serverOn: false);
+      await c.syncNow();
+      expect(c.nextAutomaticAttemptAt, now.add(OfflineLimits.maxBackoff));
+      expect(OfflineLimits.maxBackoff, const Duration(minutes: 5));
+      expect(c.retryAfterUntil, isNull);
+    },
+  );
+
+  test(
+    'H240: a shorter 503 Retry-After keeps the exponential step; a Retry-After on any other 5xx is not a floor',
+    () async {
+      await seed(1);
+      var status = 503;
+      var retryAfter = '1';
+      final s = server(
+        (entries, _) async => http.Response(
+          '{"message":"x"}',
+          status,
+          headers: {'retry-after': retryAfter},
+        ),
+      );
+      final c = await controller(s.api, serverOn: false);
+      await c.syncNow(userInitiated: true);
+      await c.syncNow(userInitiated: true);
+      await c.syncNow(userInitiated: true);
+      expect(s.batches, hasLength(3));
+      expect(
+        c.nextAutomaticAttemptAt,
+        now.add(const Duration(seconds: 4)),
+        reason: 'third failure: the 4 s step beats a 1 s Retry-After',
+      );
+      status = 500;
+      retryAfter = '120';
+      await c.syncNow(userInitiated: true);
+      expect(s.batches, hasLength(4));
+      expect(
+        c.nextAutomaticAttemptAt,
+        now.add(const Duration(seconds: 8)),
+        reason: 'a 500 keeps the plain backoff',
+      );
+    },
+  );
+
   test('a malformed 200 body deletes nothing', () async {
     await seed(2);
     final s = server((entries, _) async => http.Response('{"ok":true}', 200));
