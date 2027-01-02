@@ -308,7 +308,9 @@ class _HistoryContentState extends State<_HistoryContent> {
 
   /// Whether the opening-month check ([previousMonthFallback]) has run. It
   /// runs once, on the first list that loads after the tab opens; a later
-  /// refresh or a period the manager picked never moves the period.
+  /// refresh or a period the manager picked never moves the period. A failed
+  /// load leaves it false on purpose, so the first load that succeeds (e.g.
+  /// Retry) can still fall back: nothing was shown yet.
   bool _openingChecked = false;
 
   /// The opening month when History fell back to the month before it.

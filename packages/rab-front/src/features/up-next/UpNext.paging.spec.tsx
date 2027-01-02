@@ -438,6 +438,28 @@ test('U-b (a month with nothing in either month): the empty text names both mont
   expect(payrollMonths()).toEqual(['2027-02', '2027-03']);
 });
 
+test('U-b: a shift moved across the month boundary between the two reads is listed once (first copy, last month)', async () => {
+  pinDateOnly('2027-01-01T09:00:00Z');
+  const moved = reviewRow('moved', 'Moved person', '2026-12-31T20:00:00Z');
+  get.mockImplementation(async (path: string, config?: { params?: Record<string, unknown> }) => {
+    if (path === '/auth/capabilities') return { data: payrollCaps };
+    if (path !== '/payroll/period') return { data: { data: [], total: 0 } };
+    // The December read saw it before the move, the January read after it.
+    return config?.params?.month === '2026-12'
+      ? { data: { rows: [moved] } }
+      : { data: { rows: [{ ...moved, startsAt: '2027-01-02T20:00:00Z' }, reviewRow('jan', 'January person', '2027-01-01T08:00:00Z')] } };
+  });
+  const errors = jest.spyOn(console, 'error').mockImplementation(() => {});
+  render(view(client()));
+  expect(await screen.findByText('Moved person')).toBeInTheDocument();
+  expect(listedNames()).toEqual(['Moved person', 'January person']);
+  expect(screen.getAllByText('Moved person')).toHaveLength(1);
+  expect(payrollMonths()).toEqual(['2026-12', '2027-01']);
+  // No duplicate-key warning from React.
+  expect(errors.mock.calls.filter((c) => String(c[0]).includes('same key'))).toEqual([]);
+  errors.mockRestore();
+});
+
 test('U-b fails closed: if last month cannot be read, the section shows the error, never this month alone as complete', async () => {
   pinDateOnly('2027-01-01T09:00:00Z');
   serve({}, payrollCaps, [reviewRow('jan', 'January person', '2027-01-01T08:00:00Z')], '2026-12');

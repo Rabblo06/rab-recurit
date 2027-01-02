@@ -220,8 +220,12 @@ function UpNextContent({ scope, composer, ShiftTimeline, isPayrollApprovable }: 
   const gaps = upcoming.filter((s) => s.filledCount < s.requiredCount).slice(0, 3);
   const urgent = accepted.filter((o) => isUrgent(o.expiresAt, now));
   const pending = (requests.data ?? []).filter((r) => r.status === 'pending_manager_approval').sort((a,b) => Date.parse(a.startsAt)-Date.parse(b.startsAt));
-  // Last month's rows first: they are the older, more overdue work.
-  const payrollRows = payroll.data ? [...payroll.data.previous, ...payroll.data.current] : [];
+  // Last month's rows first: they are the older, more overdue work. Once per attendance: a shift moved across the month
+  // boundary between the two reads can come back in both (and would repeat a React key).
+  const seenAttendance = new Set<string>();
+  const payrollRows = (payroll.data ? [...payroll.data.previous, ...payroll.data.current] : []).filter(
+    (r) => !seenAttendance.has(r.attendanceId) && !!seenAttendance.add(r.attendanceId),
+  );
   const reviews = payrollRows.filter(
     (r) =>
       (can('payroll.approve') && isPayrollApprovable(r)) ||

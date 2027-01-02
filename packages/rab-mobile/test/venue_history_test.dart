@@ -161,6 +161,7 @@ class MonthFixture extends HistoryFixture {
     bool background = false,
   }) async {
     calls.add('$bucket:$page');
+    if (this.fail) throw StateError('failed load');
     final rows = bucket == 'history' ? reportRows : <ReportSummary>[];
     return (rows: rows, total: rows.length);
   }
@@ -759,6 +760,22 @@ void main() {
       expect(periodButton('January 2027'), findsOneWidget);
       expect(find.text('No shifts in this period'), findsOneWidget);
       expect(find.byKey(const ValueKey('history-fallback-note')), findsNothing);
+    });
+
+    testWidgets('a failed first load does not use up the check: Retry can '
+        'still fall back', (t) async {
+      pin(DateTime(2027, 1, 1, 9));
+      final f = MonthFixture([row('dec', DateTime(2026, 12, 20, 10))])
+        ..fail = true;
+      await mount(t, f);
+      expect(find.text('Retry'), findsOneWidget);
+      expect(find.text(note), findsNothing);
+      f.fail = false;
+      await t.tap(find.text('Retry'));
+      await t.pumpAndSettle();
+      expect(periodButton('December 2026'), findsOneWidget);
+      expect(find.text(note), findsOneWidget);
+      expect(find.text('Bartender dec'), findsOneWidget);
     });
 
     testWidgets('reopening History checks again', (t) async {
