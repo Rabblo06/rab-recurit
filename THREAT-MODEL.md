@@ -20557,15 +20557,28 @@ payslip was registered. That time is already shown as the document date and vers
 
 ## 2027-01-02 — AES-256-GCM decrypt pins the authentication tag to 16 bytes (reviewer finding; branch fix/gcm-auth-tag-length; server only, no SQL, no format change)
 
-- **Asset:** every value `SecretEncryptionService` protects at rest (today the TOTP/MFA secrets and push tokens, the
-  columns `secret:rotate` covers), in both the `RAB2` versioned envelope and the legacy envelope.
-- **Threat (severity Medium):** an actor who can write or truncate one stored ciphertext (a database write path, a restore
-  of a damaged backup, a bug that cuts a `bytea`) → stores a value that ends inside the 16-byte tag → `decrypt()` sliced
-  the short tag and passed it to `setAuthTag()` without a fixed `authTagLength`, so Node verified only as many tag bytes
-  as were stored (4 to 16, DEP0182; the behaviour also differs by Node version). A 4-byte tag over an empty ciphertext is
-  a 1-in-2^32 forgery instead of 1-in-2^128, and `decrypt()` returned an attacker-chosen (empty) plaintext instead of
-  refusing. Root cause: `secret-encryption.service.ts` `decryptVersioned` / `decryptLegacy` (the two
-  `createDecipheriv('aes-256-gcm', key, iv)` + `setAuthTag(authTag)` calls).
+- **Asset:** every value `SecretEncryptionService` protects at rest (the TOTP/MFA secrets, push tokens and the SMTP relay
+  password), in both the `RAB2` versioned envelope and the legacy envelope.
+- **Threat (severity Low, defence in depth):** an actor who can already write the database → stores `iv || short tag`
+  with an EMPTY ciphertext in an encrypted column → before the fix `decrypt()` sliced the short tag and passed it to
+  `setAuthTag()` with no fixed `authTagLength`, so Node checked only as many tag bytes as were stored (4 to 16, DEP0182;
+  the behaviour also differs by Node version). Root cause: `secret-encryption.service.ts` `decryptVersioned` /
+  `decryptLegacy` (the two `createDecipheriv('aes-256-gcm', key, iv)` + `setAuthTag(authTag)` calls). Why the exposure
+  was small:
+  - a 4-byte tag succeeds with probability 2^-32 per write-and-trigger, with no offline oracle (each guess has to be
+    stored and then decrypted by the server);
+  - the only plaintext a successful forgery could produce was `''`. MFA rejects it (`mfa-factor.service.ts:117` requires
+    40 hex characters). A push send with it fails at the provider: at worst the device is deactivated, which a database
+    writer could do directly anyway;
+  - the `EncryptedColumnEnvelopeChecks1786719960000` CHECK constraints (`encrypted-column-envelope.ts:25-27`) already
+    refuse short versioned values and every legacy value in `totp_secret_encrypted`, `push_token_encrypted` and
+    `smtp_password_encrypted`, wherever that migration has been applied;
+  - accidental truncation (a damaged restore, a cut `bytea`) only "decrypted" when the original plaintext was `''`.
+    Anything else failed the tag check.
+  One real effect: before the fix, `secret:rotate` could read a forged `''` and re-wrap it as a valid full-tag value
+  under the active key. It now classifies it as unreadable and leaves it alone.
+- **Info (not this change):** the envelope has no AAD binding it to its row, user or column, so a database writer can
+  copy one user's valid ciphertext into another row and it decrypts. This is tracked as RAB3 (deferred, G7), not here.
 - **Fix (fail closed):** one decrypt path, `openAesGcm()`, refuses any IV that is not 12 bytes or tag that is not exactly
   16 bytes before `setAuthTag()`, and calls `createDecipheriv(..., { authTagLength: 16 })` so Node refuses any other
   length too. Both envelopes check their full minimum layout first (legacy: 28 bytes; versioned: 5 + kid + 28 bytes) and
