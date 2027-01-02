@@ -21,11 +21,24 @@ const isPayrollApprovable = (row: { stage: string; payrollRecordId: string | nul
 const hours = (h: number) => new Date(Date.now() + h * 3600000).toISOString();
 
 type Lists = Partial<Record<'/shifts' | '/offers' | '/shifts/requests' | '/venues', unknown[]>>;
-/** A server that pages like the real list endpoints: `page`/`limit`, `{ data, total }`, never more than 200 a page. */
-function serve(lists: Lists, caps: Record<string, boolean>, payroll: unknown[] = []) {
+/**
+ * A server that pages like the real list endpoints: `page`/`limit`, `{ data, total }`, never more than 200 a page.
+ * `/payroll/period?month=` answers, like the server, only the rows that start in that London month; `failMonth` answers
+ * 500 for that one month.
+ */
+function serve(
+  lists: Lists,
+  caps: Record<string, boolean>,
+  payroll: Array<{ startsAt: string }> = [],
+  failMonth?: string,
+) {
   get.mockImplementation(async (path: string, config?: { params?: Record<string, unknown> }) => {
     if (path === '/auth/capabilities') return { data: caps };
-    if (path === '/payroll/period') return { data: { rows: payroll } };
+    if (path === '/payroll/period') {
+      const month = String(config?.params?.month);
+      if (month === failMonth) throw { response: { status: 500 }, message: 'payroll unavailable' };
+      return { data: { rows: payroll.filter((r) => londonDate(new Date(r.startsAt)).slice(0, 7) === month) } };
+    }
     const all = lists[path as keyof Lists] ?? [];
     const limit = Number(config?.params?.limit ?? 50);
     const page = Number(config?.params?.page ?? 1);
@@ -243,12 +256,12 @@ const readyRow = () => ({
  * longer depends on the day or minute CI runs. London is UTC in winter and UTC+1 in summer (BST), so the summer cases
  * sit where the UTC and London months differ.
  */
-const WITHIN_MONTH: Array<[label: string, instant: string, month: string]> = [
-  ['mid-month', '2026-11-15T12:00:00Z', '2026-11'],
-  ['the 1st, first minute (winter: London = UTC)', '2027-01-01T00:00:30Z', '2027-01'],
-  ['the 1st, first minute (summer: still 31 Jul in UTC)', '2026-07-31T23:00:30Z', '2026-08'],
-  ['the last day, 6 minutes before midnight (winter)', '2026-12-31T23:54:00Z', '2026-12'],
-  ['the last day, 6 minutes before midnight (summer)', '2026-07-31T22:54:00Z', '2026-07'],
+const WITHIN_MONTH: Array<[label: string, instant: string, month: string, previous: string]> = [
+  ['mid-month', '2026-11-15T12:00:00Z', '2026-11', '2026-10'],
+  ['the 1st, first minute (winter: London = UTC)', '2027-01-01T00:00:30Z', '2027-01', '2026-12'],
+  ['the 1st, first minute (summer: still 31 Jul in UTC)', '2026-07-31T23:00:30Z', '2026-08', '2026-07'],
+  ['the last day, 6 minutes before midnight (winter)', '2026-12-31T23:54:00Z', '2026-12', '2026-11'],
+  ['the last day, 6 minutes before midnight (summer)', '2026-07-31T22:54:00Z', '2026-07', '2026-06'],
 ];
 /** Fakes only `Date`: timers, the scheduler and promise callbacks stay real, as in the un-pinned tests. */
 const pinDateOnly = (instant: string) =>
@@ -285,62 +298,64 @@ async function settle() {
 const payrollMonths = () => calls('/payroll/period').map(([, c]) => c.params.month);
 
 test.each(WITHIN_MONTH)(
-  'WB4 (%s): the payroll month is read on open, and again on every reopen, even inside the 30 s cache window',
-  async (_label, instant, month) => {
+  'WB4 + U-b (%s): the payroll month and the month before are read on open, and again on every reopen, even inside the 30 s cache window',
+  async (_label, instant, month, previous) => {
     pinDateOnly(instant);
     serve({}, payrollCaps, [readyRow()]);
     const q = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 30_000 } } });
     const first = render(view(q));
     expect(await screen.findByText('Payroll person')).toBeInTheDocument();
-    expect(calls('/payroll/period')).toHaveLength(1);
-    expect(calls('/payroll/period')[0][1]).toEqual({ params: { month } });
+    expect(calls('/payroll/period')).toHaveLength(2);
+    expect(calls('/payroll/period')[0][1]).toEqual({ params: { month: previous } });
+    expect(calls('/payroll/period')[1][1]).toEqual({ params: { month } });
     expect(londonDate(new Date()).slice(0, 7)).toBe(month);
     first.unmount();
     render(view(q));
-    await waitFor(() => expect(calls('/payroll/period')).toHaveLength(2));
-    expect(payrollMonths()).toEqual([month, month]);
+    await waitFor(() => expect(calls('/payroll/period')).toHaveLength(4));
+    expect(payrollMonths()).toEqual([previous, month, previous, month]);
   },
 );
 
 test.each(WITHIN_MONTH)(
-  'WB4 (%s): an open Up next does not re-download the payroll month every 60 s (the shift poll still runs)',
-  async (_label, instant, month) => {
+  'WB4 + U-b (%s): an open Up next does not re-download the payroll months every 60 s (the shift poll still runs)',
+  async (_label, instant, month, previous) => {
     pinClock(instant);
     serve({}, { ...payrollCaps, 'schedule.view': true }, [readyRow()]);
     const q = client();
     render(view(q));
     await settle();
     expect(screen.getByText('Payroll person')).toBeInTheDocument();
-    expect(calls('/payroll/period')).toHaveLength(1);
+    expect(calls('/payroll/period')).toHaveLength(2);
     const shiftReads = calls('/shifts').length;
     await act(async () => {
       await jest.advanceTimersByTimeAsync(5 * 60_000);
     });
-    expect(calls('/payroll/period')).toHaveLength(1);
-    expect(payrollMonths()).toEqual([month]);
+    expect(calls('/payroll/period')).toHaveLength(2);
+    expect(payrollMonths()).toEqual([previous, month]);
     expect(calls('/shifts').length).toBeGreaterThan(shiftReads);
   },
 );
 
 test.each([
-  ['31 Dec → 1 Jan (the instant of the failed main run)', '2026-12-31T23:57:54Z', '2026-12', '2027-01'],
-  ['31 Jul → 1 Aug in summer (London midnight is 23:00 UTC)', '2026-07-31T22:57:54Z', '2026-07', '2026-08'],
+  ['31 Dec → 1 Jan (the instant of the failed main run)', '2026-12-31T23:57:54Z', '2026-11', '2026-12', '2027-01'],
+  ['31 Jul → 1 Aug in summer (London midnight is 23:00 UTC)', '2026-07-31T22:57:54Z', '2026-06', '2026-07', '2026-08'],
 ])(
-  'WB4 across a month boundary (%s): the new month is read once at London midnight, then not every 60 s',
-  async (_label, instant, before, after) => {
+  'WB4 + U-b across a month boundary (%s): the new pair of months is read once at London midnight, then not every 60 s',
+  async (_label, instant, beforePrevious, before, after) => {
     pinClock(instant);
     serve({}, { ...payrollCaps, 'schedule.view': true }, [readyRow()]);
     const q = client();
     render(view(q));
     await settle();
     expect(screen.getByText('Payroll person')).toBeInTheDocument();
-    expect(payrollMonths()).toEqual([before]);
+    expect(payrollMonths()).toEqual([beforePrevious, before]);
     const shiftReads = calls('/shifts').length;
     await act(async () => {
       await jest.advanceTimersByTimeAsync(5 * 60_000);
     });
     expect(londonDate(new Date()).slice(0, 7)).toBe(after);
-    expect(payrollMonths()).toEqual([before, after]);
+    // The new pair is (before, after): the month that just ended is now "last month", so its row stays listed.
+    expect(payrollMonths()).toEqual([beforePrevious, before, before, after]);
     expect(screen.getByText('Payroll person')).toBeInTheDocument();
     expect(calls('/shifts').length).toBeGreaterThan(shiftReads);
   },
@@ -368,4 +383,67 @@ test('denial: without payroll.view the new month is not requested either when Lo
   expect(londonDate(new Date()).slice(0, 7)).toBe('2027-01');
   expect(calls('/shifts').length).toBeGreaterThan(0);
   expect(calls('/payroll/period')).toHaveLength(0);
+});
+
+/**
+ * U-b (owner, 2027-01-02): "Attendance & timesheets" also lists last month's rows that still need review, first. On the
+ * 1st they used to drop off Up next until someone opened /payroll. Each test pins its own London instant.
+ */
+const reviewRow = (id: string, staffName: string, startsAt: string, stage = 'ready') => ({
+  attendanceId: id,
+  payrollRecordId: `pr-${id}`,
+  stage,
+  attendanceStatus: 'approved',
+  staffName,
+  venueName: 'Payroll venue',
+  startsAt,
+  ownHours: false,
+});
+const listedNames = () =>
+  Array.from(
+    screen.getByRole('region', { name: 'Attendance & timesheets' }).querySelectorAll('.up-next-name'),
+  ).map((n) => n.textContent);
+
+test.each([
+  ['1 Jan', '2027-01-01T09:00:00Z', '2026-12', '2027-01'],
+  ['15 Jan', '2027-01-15T12:00:00Z', '2026-12', '2027-01'],
+])(
+  'U-b (%s): last month\'s rows that still need review are listed first, then this month\'s; two months back and done rows are not',
+  async (_label, instant, previous, month) => {
+    pinDateOnly(instant);
+    serve({}, payrollCaps, [
+      reviewRow('jan', 'January person', '2027-01-01T08:00:00Z'),
+      reviewRow('dec', 'December person', '2026-12-20T10:00:00Z'),
+      reviewRow('dec-done', 'December done', '2026-12-21T10:00:00Z', 'completed'),
+      reviewRow('nov', 'November person', '2026-11-20T10:00:00Z'),
+    ]);
+    render(view(client()));
+    expect(await screen.findByText('December person')).toBeInTheDocument();
+    expect(listedNames()).toEqual(['December person', 'January person']);
+    expect(screen.queryByText('December done')).not.toBeInTheDocument();
+    expect(screen.queryByText('November person')).not.toBeInTheDocument();
+    expect(screen.getByText('This month and last month · first 6')).toBeInTheDocument();
+    expect(payrollMonths()).toEqual([previous, month]);
+  },
+);
+
+test('U-b (a month with nothing in either month): the empty text names both months; both were read', async () => {
+  pinDateOnly('2027-03-15T12:00:00Z');
+  serve({}, payrollCaps, [reviewRow('dec', 'December person', '2026-12-20T10:00:00Z')]);
+  render(view(client()));
+  expect(
+    await screen.findByText('No attendance or timesheets need your review this month or last month.'),
+  ).toBeInTheDocument();
+  expect(screen.queryByText('December person')).not.toBeInTheDocument();
+  expect(payrollMonths()).toEqual(['2027-02', '2027-03']);
+});
+
+test('U-b fails closed: if last month cannot be read, the section shows the error, never this month alone as complete', async () => {
+  pinDateOnly('2027-01-01T09:00:00Z');
+  serve({}, payrollCaps, [reviewRow('jan', 'January person', '2027-01-01T08:00:00Z')], '2026-12');
+  render(view(client()));
+  const section = await screen.findByRole('region', { name: 'Attendance & timesheets' });
+  await waitFor(() => expect(section.querySelector('[role="alert"]')).not.toBeNull());
+  expect(screen.queryByText('January person')).not.toBeInTheDocument();
+  expect(screen.queryByText(/need your review/)).not.toBeInTheDocument();
 });

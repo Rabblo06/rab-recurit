@@ -21,6 +21,7 @@ import {
   awaitingOffers,
   when,
   londonDate,
+  previousMonth,
   LONDON,
   statusLabel,
   isUrgent,
@@ -197,21 +198,31 @@ function UpNextContent({ scope, composer, ShiftTimeline, isPayrollApprovable }: 
     refetchInterval: 60000,
     queryFn: () => fetchAllPages<Request>('/shifts/requests', { status: 'pending' }),
   });
+  const lastMonth = previousMonth(month);
   const payroll = useQuery({
-    queryKey: ['up-next', scope, 'payroll', month],
+    queryKey: ['up-next', scope, 'payroll', lastMonth, month],
     enabled: reviewPayroll,
     retry,
-    // WB4 (owner, 2026-12-19: "fetch on open now"): the whole payroll month is read once each time Up next opens, not
-    // re-downloaded every 60 s. 'always' so a reopen inside the 30 s app-wide staleTime still reads it again.
+    // WB4 (owner, 2026-12-19: "fetch on open now"): the payroll months are read once each time Up next opens, not
+    // re-downloaded every 60 s. 'always' so a reopen inside the 30 s app-wide staleTime still reads them again.
     refetchOnMount: 'always',
-    queryFn: async () => (await api.get<PayrollReviewPeriod>('/payroll/period', { params: { month } })).data,
+    // U-b (owner, 2027-01-02): last month too, so on the 1st last month's unreviewed timesheets stay on the to-do list
+    // instead of dropping off it. The same endpoint and permission, one more GET; either read failing fails the section.
+    queryFn: async () => {
+      const read = async (m: string) =>
+        (await api.get<PayrollReviewPeriod>('/payroll/period', { params: { month: m } })).data.rows ?? [];
+      const [previous, current] = await Promise.all([read(lastMonth), read(month)]);
+      return { previous, current };
+    },
   });
   const upcoming = upcomingShifts(shifts.data ?? [], now),
     accepted = awaitingOffers(offers.data ?? [], now);
   const gaps = upcoming.filter((s) => s.filledCount < s.requiredCount).slice(0, 3);
   const urgent = accepted.filter((o) => isUrgent(o.expiresAt, now));
   const pending = (requests.data ?? []).filter((r) => r.status === 'pending_manager_approval').sort((a,b) => Date.parse(a.startsAt)-Date.parse(b.startsAt));
-  const reviews = (payroll.data?.rows ?? []).filter(
+  // Last month's rows first: they are the older, more overdue work.
+  const payrollRows = payroll.data ? [...payroll.data.previous, ...payroll.data.current] : [];
+  const reviews = payrollRows.filter(
     (r) =>
       (can('payroll.approve') && isPayrollApprovable(r)) ||
       (can('attendance.view') && ['under_review', 'disputed'].includes(r.attendanceStatus)),
@@ -366,11 +377,11 @@ function UpNextContent({ scope, composer, ShiftTimeline, isPayrollApprovable }: 
             {reviewPayroll && (
               <Section
                 title="Attendance & timesheets"
-                hint="This month · first 6"
+                hint="This month and last month · first 6"
                 to="/payroll"
                 query={payroll}
                 count={reviews.length}
-                empty="No attendance or timesheets need your review this month."
+                empty="No attendance or timesheets need your review this month or last month."
               >
                 {reviews.slice(0, 6).map((r) => (
                   <Row
