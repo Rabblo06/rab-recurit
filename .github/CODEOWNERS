@@ -17,6 +17,10 @@
 # data is the same change as editing its code.
 /tools/ @Rabblo06
 
+# The upgrade-with-data gate's instruments and data (assert-rls.sql, data-facts.sql, compare-facts.mjs, allowed-changes.txt,
+# production-baseline.txt): an allow line or a relaxed predicate weakens the gate like a code change does.
+/packages/rab-e2e-testing/upgrade/ @Rabblo06
+
 # The image security gate and its decision registers (IMAGE_SECURITY_RELEASE_POLICY.md section 9 recommends owning them).
 /packages/rab-docker/scripts/image-security/ @Rabblo06
 
