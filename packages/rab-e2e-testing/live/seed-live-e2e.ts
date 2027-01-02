@@ -71,6 +71,9 @@ async function main(): Promise<void> {
   // Part C1: HWS routing is on by default outside production; business rows go where the API reads them (the workspace's
   // schema with HWS on, the core copy with it off).
   const { businessTable } = await import('../../rab-server/src/__tests__/integration/helpers/hws-fixtures');
+  const { ManagerWorkspace } = await import('../../rab-server/src/modules/manager-workspace/entities/manager-workspace.entity');
+  const { syncStandardObjectsForNewWorkspace } = await import('../../rab-server/src/engine/metadata/standard-objects/standard-objects-new-workspace');
+  const { markNewWorkspaceInitial } = await import('../../rab-server/src/engine/core-modules/upgrade/upgrade-migration.service');
   type Identity = Awaited<ReturnType<InstanceType<typeof TestIdentityFactory>['createCeo']>>;
 
   const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
@@ -84,11 +87,12 @@ async function main(): Promise<void> {
   ]);
   if (existing[0].n > 0) throw new Error('refusing to seed: the live E2E identities already exist in this database (seed a fresh harness database)');
 
+  const tenantContext = moduleRef.get(TenantContextService);
   const factory = new TestIdentityFactory({
     app,
     dataSource: moduleRef.get(DataSource),
     adminDataSource: owner,
-    tenantContext: moduleRef.get(TenantContextService),
+    tenantContext,
     passwordHashing: moduleRef.get(PasswordHashingService),
   });
   const q = (sql: string, params: unknown[] = []) => owner.query(sql, params);
@@ -267,6 +271,25 @@ async function main(): Promise<void> {
     await profile(m, 'Mfa', project, `mfa.${project}.e2e@example.test`);
   }
 
+  // Every workspace gets what a real create writes (ManagerWorkspaceService.createFor; seed-qa / seed-ai-demo do the same): its
+  // standard objects, then its is_initial upgrade-logbook row at this code's version. TestIdentityFactory writes neither, and
+  // without the row a later version's workspace runner refuses the workspace (NO_CURSOR: only the adoption release adopts a
+  // workspace with no row), so the upgrade-with-data check could never pass. The production helpers, as the runtime identity,
+  // in one tenant transaction per workspace with its organisation and owner bound; the workspace is read back under RLS (the
+  // saved entity, never a free-form id), and markNewWorkspaceInitial refuses one outside the bound organisation.
+  const created = (await q(`SELECT id, organisation_id AS "organisationId", owner_user_id AS "ownerUserId" FROM core.manager_workspace WHERE organisation_id = ANY($1::uuid[]) ORDER BY created_at, id`, [
+    orgIds,
+  ])) as Array<{ id: string; organisationId: string; ownerUserId: string }>;
+  let initialRows = 0;
+  for (const w of created) {
+    await tenantContext.runInTenantContext({ organisationId: w.organisationId, workspaceId: null, userId: w.ownerUserId, role: '' }, async (m) => {
+      const workspace = await m.findOneByOrFail(ManagerWorkspace, { id: w.id });
+      const query = (sql: string, parameters?: unknown[]) => m.query(sql, parameters) as Promise<unknown[]>;
+      await syncStandardObjectsForNewWorkspace(query, workspace);
+      if (await markNewWorkspaceInitial(query, workspace)) initialRows++;
+    });
+  }
+
   // Every manager here finished workspace onboarding (otherwise the console redirects to /onboarding).
   await q(`UPDATE core.manager_workspace SET onboarding_completed_at = now() WHERE organisation_id = ANY($1::uuid[]) AND onboarding_completed_at IS NULL`, [orgIds]);
 
@@ -291,7 +314,7 @@ async function main(): Promise<void> {
   );
   writeFileSync(path.join(out, 'qa-identities.json'), JSON.stringify({ a: { email: qaA.email, password }, b: { email: qaB.email, password } }, null, 2), { mode: 0o600 });
   // eslint-disable-next-line no-console
-  console.log(`[e2e-live-seed] organisations=${orgIds.length} console=${org} (identities written to E2E_LIVE_OUT; no password printed)`);
+  console.log(`[e2e-live-seed] organisations=${orgIds.length} workspaces=${created.length} initial-logbook-rows=${initialRows} console=${org} (identities written to E2E_LIVE_OUT; no password printed)`);
   await owner.destroy();
   await app.close();
 }
