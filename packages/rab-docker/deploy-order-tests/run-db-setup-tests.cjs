@@ -578,6 +578,9 @@ const lastSetupRun = (log) => {
 const setupLog = (p) => lastSetupRun(p.logs('db-setup'));
 const lastReady = (log) => log.trim().split('\n').filter((l) => l.includes('crewflow_owner is ready (')).pop() ?? '';
 const hardenStep = (log) => ([...String(log).matchAll(new RegExp(MSG.hardened.source, 'g'))].pop() || [])[1] ?? '';
+/** Whether this db-setup run removed CREATEROLE: its bootstrap step (a re-granted CREATEROLE on a complete schema is removed
+ * there first) or its harden step. */
+const removedCreateRole = (log) => hardenStep(log) === 'removed' || /\] bootstrap: The schema is complete for this image: CREATEROLE was removed from crewflow_owner/.test(String(log));
 const setupExit = (p) => p.inspect('db-setup', '{{.State.Status}}|{{.State.ExitCode}}');
 const bootstrapLines = (log) => log.split('\n').filter((l) => /\[owner-bootstrap\]|bootstrap: |harden: |one-URL /.test(l)).map((l) => l.replace(/^.*?(\[owner-bootstrap\]|bootstrap: |harden: |one-URL )/, '$1').trim());
 const count = (text, needle) => text.split(needle).length - 1;
@@ -679,11 +682,11 @@ function fullSnapshot(p, handover) {
     base: JSON.parse(dbSnapshot(p)),
     roles: agg(p, `SELECT rolname || '|' || rolsuper || rolinherit || rolcreaterole || rolcreatedb || rolcanlogin || rolreplication || rolbypassrls || '|' || coalesce(rolvaliduntil::text, '-') || '|' || md5(coalesce(rolpassword, '')) AS x FROM pg_authid`),
     memberships: agg(p, `SELECT m.roleid::regrole::text || '>' || m.member::regrole::text || '|' || m.admin_option || m.inherit_option || m.set_option || '|' || m.grantor::regrole::text AS x FROM pg_auth_members m`),
-    relations: agg(p, `SELECT n.nspname || '.' || c.relname || '|' || c.relkind || '|' || c.relowner::regrole::text || '|' || coalesce(c.relacl::text, '') || '|' || c.relrowsecurity || '|' || c.relforcerowsecurity AS x FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE ${USER_NS}`),
+    relations: agg(p, `SELECT n.nspname || '.' || c.relname || '|' || c.relkind::text || '|' || c.relowner::regrole::text || '|' || coalesce(c.relacl::text, '') || '|' || c.relrowsecurity || '|' || c.relforcerowsecurity AS x FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE ${USER_NS}`),
     schemas: agg(p, `SELECT n.nspname || '|' || n.nspowner::regrole::text || '|' || coalesce(n.nspacl::text, '') AS x FROM pg_namespace n WHERE n.nspname !~ '^pg_(toast|temp)'`),
     functions: agg(p, `SELECT f.oid::regprocedure::text || '|' || f.proowner::regrole::text || '|' || coalesce(f.proacl::text, '') || '|' || f.prosecdef || '|' || coalesce(array_to_string(f.proconfig, ';'), '') || '|' || md5(f.prosrc) AS x FROM pg_proc f JOIN pg_namespace n ON n.oid = f.pronamespace WHERE ${USER_NS}`),
     policies: agg(p, `SELECT schemaname || '.' || tablename || '.' || policyname || '|' || permissive || '|' || array_to_string(roles, ',') || '|' || cmd || '|' || coalesce(qual, '') || '|' || coalesce(with_check, '') AS x FROM pg_policies`),
-    defaultAcl: agg(p, `SELECT d.defaclrole::regrole::text || '|' || d.defaclnamespace::regnamespace::text || '|' || d.defaclobjtype || '|' || coalesce(d.defaclacl::text, '') AS x FROM pg_default_acl d`),
+    defaultAcl: agg(p, `SELECT d.defaclrole::regrole::text || '|' || d.defaclnamespace::regnamespace::text || '|' || d.defaclobjtype::text || '|' || coalesce(d.defaclacl::text, '') AS x FROM pg_default_acl d`),
     databases: agg(p, `SELECT datname || '|' || datdba::regrole::text || '|' || coalesce(datacl::text, '') AS x FROM pg_database`),
     ledger: p.psql(`SELECT count(*) || '|' || count(DISTINCT name) || '|' || md5(coalesce(string_agg(id || ':' || "timestamp" || ':' || name, ',' ORDER BY id), '')) FROM core.migrations`),
     handover: sha(handover),
@@ -863,7 +866,7 @@ async function blockOne() {
     const d = deploy(p, 'O3-up');
     n(`the next up: exit ${d.code}`);
     await waitSetupExited(p);
-    check(setupExit(p) === 'exited|0' && hardenStep(setupLog(p)) === 'removed' && !T(role(p).createrole), `db-setup (its latest run) removed the re-granted CREATEROLE (step: ${hardenStep(setupLog(p)) || '?'})`);
+    check(setupExit(p) === 'exited|0' && removedCreateRole(setupLog(p)) && !T(role(p).createrole), `db-setup (its latest run) removed the re-granted CREATEROLE (bootstrap or harden step; harden: ${hardenStep(setupLog(p)) || '?'})`);
     await waitApp(p, { api: 900_000 });
     check(ownerLoginShape(role(p)), `rab-api and rab-worker healthy again; crewflow_owner has the owner-login shape (${roleShape(role(p))})`);
   }, p);
@@ -876,9 +879,13 @@ async function blockOne() {
     const newDerived = use(p, { adminUrl, appSecret: newSecret });
     p.ownerPassword = oldDerived; // the database still has the old one until db-setup runs
     const apiBefore = count(p.logs('rab-api'), 'the schema is behind this code (or the database login is wrong)');
-    const up = p.compose(['up', '-d', '--no-deps', '--force-recreate', 'rab-api', 'rab-worker'], { timeout: 600_000 });
-    keep(p, 'O4-up-no-deps', up.out);
-    check(up.code === 0, `rab-api and rab-worker recreated with the new APP_SECRET, db-setup NOT run (exit ${up.code})`);
+    // One service per `up`: listed together, Compose would hold rab-worker on its depends_on (rab-api healthy), which a
+    // rab-api refusing the login never becomes, and fail the command.
+    const upApi = p.compose(['up', '-d', '--no-deps', '--force-recreate', 'rab-api'], { timeout: 600_000 });
+    const upWorker = p.compose(['up', '-d', '--no-deps', '--force-recreate', 'rab-worker'], { timeout: 600_000 });
+    keep(p, 'O4-up-no-deps', `${upApi.out}\n${upWorker.out}`);
+    evidence('O4-up-no-deps.log', L.redact(`${upApi.out}\n${upWorker.out}`));
+    check(upApi.code === 0 && upWorker.code === 0, `rab-api and rab-worker recreated with the new APP_SECRET, db-setup NOT run (exit ${upApi.code} / ${upWorker.code})`);
     await L.waitFor('rab-api to refuse the owner login', () => count(p.logs('rab-api'), 'the schema is behind this code (or the database login is wrong)') > apiBefore, 600_000, 5000);
     const al = p.logs('rab-api');
     const wl = p.logs('rab-worker');
