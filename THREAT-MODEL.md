@@ -20483,3 +20483,47 @@ payslip was registered. That time is already shown as the document date and vers
   - `requestAsksToClose` token parsing (including `close, upgrade`).
 - **Not in this change:** the AI conversation stream (`ai-conversation.controller.ts`, `@Sse`) goes through the same Nest `SseStream`, so the same fix may be needed there (raised with the lead). The
   experiment's `rt-proxy.mjs` forwards hop-by-hop headers, which a real edge does not.
+
+## 2027-01-02 — H240: offline punch sync honours a 503's Retry-After as a floor under the 5xx backoff (owner H245, option a, 2 Jan 05:30; branch fix/offline-sync-503-retry-after; phones only, no server change, no SQL)
+
+- **Surface:** `packages/rab-mobile/lib/core/offline_sync/offline_sync_controller.dart` (`_send`, `_backOff`) and
+  `packages/rab-iphone/Crewflow/Features/Staff/OfflineSync/OfflineSyncEngine.swift` (`sendBatch`, `backOff`). The
+  `Retry-After` value comes from the existing parsers (`ApiException.retryAfter` from `api_client.dart`, #576;
+  `APIError.server(status: 503, retryAfterSeconds:)` from `APIError.swift`, #598). There is no new parser.
+- **Rule:** a `POST /attendance/me/sync` that fails with 503 and a readable `Retry-After` still counts as an ordinary 5xx
+  failure: the same x2 backoff and the same failure count. The next automatic attempt is never earlier than the server's
+  value, and it is capped at the existing 5xx cap of 5 min. The 15 min 429 cap is not used. The wait lives in the 5xx
+  backoff field, so "Send now" (and the online-punch "send saved first" path) still skips it, exactly as it skips any 5xx
+  backoff today. Nothing changes for a 429 (it still waits for `Retry-After`, capped at 15 min, whatever the trigger), for
+  a 503 without a readable header, or for any other status. There is no jitter in this backoff before or after.
+- **Pay (D4, DESIGN.md §4.4):** an untrusted offline clock-in is applied at sync arrival (DB guard
+  `attendance-staff-punch-guard-offline.ts` :39 and :203-211), so any wait makes it later, which is less pay (the pay-safe
+  direction). The owner accepted option (a) on the condition that it changes no pay amount or worked minutes on
+  already-approved records. It cannot:
+  - it only changes when a punch that is still on the phone is sent;
+  - the guard refuses every offline punch on a reviewed seat or after the shift report is finalised (:217, :308);
+  - payroll counts only approved attendance;
+  - the longest automatic wait is still 5 min, the same ceiling as today's 5xx backoff;
+  - the staff member can always send at once with "Send now".
+  - **Residual (the owner decides):** each automatic wait is still capped at 5 min, but a wait can reach that cap from
+    the first failure, so an untrusted clock-in may land up to 5 min later than under the plain backoff; Send now avoids
+    it. The plain backoff starts at 1 s and only reaches 5 min after about 9 failures. Under D4 up to 5 min of worked
+    time can be lost per affected untrusted clock-in, and only if offline clock-in is ever turned on (it is off).
+- **Still off:** `OFFLINE_ATTENDANCE_ENABLED` defaults to false (`environment-variables.ts` :2087), production refuses to
+  boot with it true (`env.validation.ts` :354 and :362), and there is no server `/attendance/me/sync` route yet. Nothing
+  here runs for a real punch until H240's own review after the deploy.
+- **Actor → action → consequence considered:**
+  - *A proxy or attacker in the path sends `Retry-After: 999999999` on a 503:* the queue waits at most 5 min (today's
+    ceiling), and "Send now" still sends.
+  - *A short `Retry-After: 1`:* the ordinary step applies, so there is never a retry storm.
+  - *Garbage:* it is ignored and the ordinary backoff applies.
+  - *A `Retry-After` on a 500:* it is not a floor.
+- **Tests:**
+  - Android `test/offline_sync_client_test.dart`:
+    - a 503 with `Retry-After: 30` waits 30 s, is not the 429 wait, and "Send now" skips it;
+    - 86400 is capped at 5 min;
+    - a shorter value keeps the 4 s step, and a 500 with 120 keeps the plain 8 s step.
+  - Android, direct `OfflineSyncClient` stub: `ApiException(500, retryAfter: 120 s)` keeps the plain 1 s step, and the same value on a 503 is the floor (pins the controller's own 503 check).
+  - iPhone `CrewflowTests/Staff/OfflineSync/OfflineSyncEngineTests.swift`: the same three cases.
+  - The existing 429, 5xx and cap tests are unchanged.
+  - Every time is a fixed fake clock (device clock on Android, monotonic ms on iPhone), so the tests do not depend on the date.

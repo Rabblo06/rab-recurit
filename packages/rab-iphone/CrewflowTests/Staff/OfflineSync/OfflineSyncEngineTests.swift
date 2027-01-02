@@ -298,6 +298,72 @@ final class OfflineSyncEngineTests: XCTestCase {
         XCTAssertEqual(offline.queue.pending.count, 1, "nothing is dropped on failure")
     }
 
+    // H240 (owner H245, option a): a 503's Retry-After is a floor on the 5xx
+    // backoff, capped at the same 5 min; "Send now" still skips it. An
+    // untrusted clock-in is applied at sync arrival (D4).
+
+    @MainActor
+    func testA503RetryAfterIsAFloorOnTheBackoffAndSendNowSkipsIt() async throws {
+        let clock = FakeBootClock()
+        let offline = try makeOffline(1, clock: clock)
+        let millis = Millis()
+        let unavailable = StubFlag(true)
+        server.setHandler { request in
+            unavailable.value ? .json(503, #"{"message":"x"}"#, headers: ["Retry-After": "30"]) : SyncStub.applyAll(request)
+        }
+        let engine = makeEngine(offline, millis: millis)
+
+        let first = await engine.run(trigger: .automatic, trustedNow: nil)
+        XCTAssertEqual(first, .failed)
+        XCTAssertEqual(engine.notBeforeMs, millis.value + 30_000, "at least the server's Retry-After")
+        XCTAssertNil(engine.retryAfterUntilMs, "never the 429 wait")
+        millis.value += 29_000
+        let waiting = await engine.run(trigger: .automatic, trustedNow: nil)
+        XCTAssertEqual(waiting, .deferred)
+        XCTAssertEqual(SyncStub.calls().count, 1)
+        XCTAssertEqual(offline.queue.pending.count, 1, "nothing is dropped")
+
+        unavailable.value = false
+        let manual = await engine.run(trigger: .manual, trustedNow: nil)
+        XCTAssertEqual(manual, .sent(received: 1, rejected: 0), "Send now skips the floor")
+        XCTAssertEqual(SyncStub.calls().count, 2)
+        XCTAssertNil(engine.notBeforeMs)
+    }
+
+    @MainActor
+    func testA503RetryAfterIsCappedAtTheFiveMinuteBackoffCap() async throws {
+        let clock = FakeBootClock()
+        let offline = try makeOffline(1, clock: clock)
+        let millis = Millis()
+        server.setHandler { _ in .json(503, #"{"message":"x"}"#, headers: ["Retry-After": "86400"]) }
+        let engine = makeEngine(offline, millis: millis)
+        _ = await engine.run(trigger: .automatic, trustedNow: nil)
+        XCTAssertEqual(OfflineSyncEngine.maxBackoffMs, 300_000)
+        XCTAssertEqual(engine.notBeforeMs, millis.value + 300_000, "the 5xx cap, not the 15 min 429 cap")
+        XCTAssertNil(engine.retryAfterUntilMs)
+    }
+
+    @MainActor
+    func testAShorter503RetryAfterKeepsTheStepAndA500RetryAfterIsNoFloor() async throws {
+        let clock = FakeBootClock()
+        let offline = try makeOffline(1, clock: clock)
+        let millis = Millis()
+        let status = StubFlag(true)
+        server.setHandler { _ in
+            status.value
+                ? .json(503, #"{"message":"x"}"#, headers: ["Retry-After": "1"])
+                : .json(500, #"{"message":"x"}"#, headers: ["Retry-After": "120"])
+        }
+        let engine = makeEngine(offline, millis: millis)
+        for _ in 0..<3 { _ = await engine.run(trigger: .manual, trustedNow: nil) }
+        XCTAssertEqual(SyncStub.calls().count, 3)
+        XCTAssertEqual(engine.notBeforeMs, millis.value + 4_000, "third failure: the 4 s step beats a 1 s Retry-After")
+        status.value = false
+        _ = await engine.run(trigger: .manual, trustedNow: nil)
+        XCTAssertEqual(SyncStub.calls().count, 4)
+        XCTAssertEqual(engine.notBeforeMs, millis.value + 8_000, "a 500 keeps the plain backoff")
+    }
+
     @MainActor
     func testAServerWithoutTheRouteOrAServerErrorKeepsTheQueueAndBacksOff() async throws {
         for status in [404, 500, 503] {

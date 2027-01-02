@@ -111,6 +111,12 @@ enum OfflineSyncMessages {
 ///   an undecodable answer: exponential backoff, 1 s to 5 min, for the
 ///   automatic triggers; the entries stay pending. A resend is always safe:
 ///   the server answers `replayed` for a key it has already seen.
+/// - A 503 with a readable `Retry-After` (H240, owner H245): the same backoff,
+///   but at least that long, still capped at 5 min (the 5xx cap, never the
+///   429 one), and "Send now" still skips it. Each automatic wait is still
+///   capped at 5 min, but a wait can reach that cap from the first failure,
+///   so an untrusted clock-in (applied at sync arrival, D4) may land up to
+///   5 min later than under the plain backoff; Send now avoids it.
 @MainActor
 final class OfflineSyncEngine {
     enum Trigger: Equatable {
@@ -244,6 +250,9 @@ final class OfflineSyncEngine {
                 lastRunEndedWithoutAnswer = true
                 backOff()
                 return .stop
+            case .server(status: 503, retryAfterSeconds: let seconds):
+                backOff(floorSeconds: seconds)
+                return .stop
             default:
                 backOff()
                 return .stop
@@ -318,10 +327,18 @@ final class OfflineSyncEngine {
         retryAfterUntilMs = nil
     }
 
-    private func backOff() {
+    /// `floorSeconds`: a 503's own `Retry-After` (parsed once, by
+    /// `APIError.from`, #598). The wait is the longer of the exponential step
+    /// and the floor, never more than `maxBackoffMs`. It lives in
+    /// `notBeforeMs`, so a manual run ("Send now") skips it like any backoff.
+    private func backOff(floorSeconds: Int? = nil) {
         consecutiveFailures += 1
         let exponent = min(consecutiveFailures - 1, 20)
-        let delay = min(Self.maxBackoffMs, Self.minBackoffMs << exponent)
-        notBeforeMs = monotonicMs() + delay
+        var delay = Self.minBackoffMs << exponent
+        if let floor = floorSeconds, floor > 0 {
+            let floorMs = Int64(min(floor, Int(Self.maxBackoffMs / 1_000))) * 1_000
+            delay = max(delay, floorMs)
+        }
+        notBeforeMs = monotonicMs() + min(Self.maxBackoffMs, delay)
     }
 }
