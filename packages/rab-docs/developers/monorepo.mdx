@@ -17,14 +17,13 @@ packages/
 ├── rab-e2e-testing/   Playwright web specs and a Maestro-style mobile flow
 ├── rab-docker/        Dockerfile, start scripts, Compose files, owner-login SQL, release runbooks
 ├── rab-readme/        README images
-├── rab-website/       Separate marketing website (not part of the product)
 └── rab-docs/          This documentation site (Mintlify)
 ```
 
 ## Workspaces and Nx
 
 - Yarn workspaces are an **explicit list** in the root `package.json`: `rab-server`, `rab-worker`, `rab-front`, `rab-shared`, `rab-ui`, `rab-emails`, `rab-e2e-testing`, `rab-utils`.
-- `rab-mobile`, `rab-docker`, `rab-readme`, `rab-website` and `rab-docs` are **not** Yarn workspaces.
+- `rab-mobile`, `rab-docker`, `rab-readme` and `rab-docs` are **not** Yarn workspaces.
 - Nx discovers projects from the workspaces; targets are defined in each package's `project.json`.
 
 ## Dual-published shared libraries

@@ -20396,3 +20396,51 @@ payslip was registered. That time is already shown as the document date and vers
   - *Window-close jitter:* the deferred catch-up run waits the server's value (capped at 5 min) plus 0 to +20 %, never
     less, so the phones of one venue that were all deferred do not catch up in the same second. The 5 min cap and the
     2^failures ladder are unchanged. Test: random 0 / .5 / .999999 run at 90 / 99 / 108 s for a 90 s `Retry-After`.
+
+## 2026-12-28 — Web console polls honour a 503's Retry-After as a floor under the backoff (B1, Phase B; parity with #576; owner H164 yes 28 Dec, owner decision 1 Jan 16:00: merge second of the four venue-rush fixes)
+
+- **Surface:** `packages/rab-front/src/shared/lib/polling.ts` (`unavailableRetryAfterMs`, `plannedDelay`,
+  `nextPollDelay`, `insideRetryAfter`, and `pollingOptions`' back-online refresh), and the app's query `retry` predicate,
+  moved unchanged except for one rule from `App.tsx` into `shared/lib/query/query-retry.ts` (`appQueryRetry`) so specs
+  run the real one. No server, API client, session or limit change.
+- **Rule (the same as the staff app's #576):** a poll that fails with 503 and a readable `Retry-After` (seconds or an
+  HTTP date) is still an ordinary failure (same ×2 backoff, same failure count), but no automatic request from the
+  polling machinery (quick retry, poll, visible-tab catch-up, back-online refresh) is sent before the server's value.
+  Outside that window, and none of it changed by this entry: user-action refreshes (`refreshQuery`); remounts on
+  navigation (`refetchOnMount` / `retryOnMount`); realtime event and reconcile invalidations (`RealtimeProvider.tsx`,
+  the event batch and the reconnect reconciliation). Above the backoff the wait is jittered only later (as a 429's). Any other status, or a 503 without a readable header, keeps
+  the current behaviour exactly: the single quick retry about 1 s later, then the ordinary backoff (no default wait,
+  unlike 429's 30 s). 429 handling is unchanged, except that a back-online refresh now also waits out a 429's window.
+- **Gap found in review after the 1 Jan main merge (fixed here):** the app-wide `retry` predicate (`App.tsx`) gave
+  every non-4xx failure, a 503 with `Retry-After: 90` included, one TanStack retry after 1 s, so the floor only applied
+  after a second request. `appQueryRetry` now returns no retry for a 503 with a readable `Retry-After`. The back-online
+  refresh (`refetchOnReconnect`, TanStack's default) was not gated by the Retry-After window either, for 429 or 503;
+  `pollingOptions` now gates it with the same `insideRetryAfter` check as the visible-tab catch-up. A 503 still never signs anyone out (audit F5,
+  `shared/api.ts`).
+- **The header is untrusted input:** 0, negative or a past date → 1 s; anything else unreadable (`soon`, `1.5`, empty) →
+  ignored; at most `POLL_MAX_BACKOFF_MS` (5 min, today's backoff ceiling), so the wait is at most 5 min plus up to 20 % jitter.
+- **Actor → action → consequence considered:** *a proxy or attacker in the path sends `Retry-After: 999999999` on a 503:*
+  the tab waits at most 5 min plus up to 20 % jitter (as today's backoff ceiling), then polls; *a short `Retry-After: 1`:* the ordinary backoff
+  applies (never faster polling); *garbage:* ignored, ordinary backoff.
+- **Tests:** `polling.spec.ts` "503 with Retry-After: a floor under the backoff" (reading: seconds, HTTP date, 0/−3/past
+  → 1 s, 3 days → 5 min, garbage → none, 500/502/429 → none, the 429 reader unchanged; a longer wait honoured then cleared
+  by success; a short one never speeds polling and the jittered backoff never lands under it; huge capped; no header and
+  a 500 with one keep the ordinary backoff; a later failure without the header drops the old wait; a 429 after a 503 uses
+  its own; an HTTP date honoured from when the 503 arrived; 0, negative, a past date and garbage give exactly the ordinary
+  jittered backoff) and a fake-timer QueryClient case (no poll and no visible catch-up before 90 s). A mutation without
+  the floor fails 5 of them. Added with the retry fix: the real `appQueryRetry` predicate (no quick retry for a 4xx,
+  the page cap or a 503 with a readable header; one otherwise), fake-timer QueryClient cases with the real predicate
+  (a 503 with `Retry-After: 90` gets no request before 90 s; a 503 without the header keeps exactly one retry about
+  1 s later), and the back-online refresh (no refetch of stale data inside a 503 window; the option is false inside a
+  429 or 503 window and true otherwise).
+- **Backoff (unchanged by this entry):** doubling factors 2/4/8/16 × the poll interval (15 s poll → 30/60/120/240 s), then
+  capped at 5 min, ±20 % jitter; the 503 Retry-After is a floor under that ladder. Not literal 2/4/8/16 s, which would
+  poll faster than the normal interval during an outage (lead, 1 Jan; the owner is asked).
+- **Reference check (1 Jan 2027, Element/Matrix, matrix-js-sdk `develop` 2675f824, read only, no code copied):**
+  `calculateRetryBackoff` (src/http-api/utils.ts) retries 5xx and 429 with 1000·2^attempt ms (2/4/8/16 s) and gives up
+  after the 4th attempt; `HTTPError.getRetryAfterMs` (src/http-api/errors.ts) reads Retry-After as whole seconds or an
+  exact HTTP date and throws on anything else, and `safeGetRetryAfterMs` then falls back to the backoff; the server
+  value is used only for a rate-limit error (429 / `M_LIMIT_EXCEEDED`), with no cap and no clamp of a past date. Ours
+  is stricter where it matters: the value is a floor (never shorter than the backoff, never shorter than the server
+  asked), it also applies to 503, garbage falls back to the backoff as in Matrix, and the untrusted value is capped at
+  5 min (Matrix has no cap). Matrix's sync keep-alive also jitters its retries (5–10 s), as our ±20 % does.

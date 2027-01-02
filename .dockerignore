@@ -46,7 +46,6 @@ packages/rab-docs
 # files under packages/rab-docker/rab. Nothing else is read, so nothing else is sent:
 # - the apps and sites that are not in this image (rab-mobile and rab-docs are excluded above);
 packages/rab-iphone
-packages/rab-website
 packages/rab-readme
 packages/rab-edge
 # - the workspaces the image does not build: their sources go, their package.json stays (the lockfile check above);
