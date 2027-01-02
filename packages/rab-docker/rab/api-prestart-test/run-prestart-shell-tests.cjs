@@ -646,7 +646,10 @@ const HANDOVER_LINE = 'postgres://db:5432/crewflow?sslmode=verify-full';
 const EXT_LINE = 'postgresql://db-direct.example:25060/d?sslmode=verify-full';
 /** The crewflow_owner URL the real builder derives for a line (run on the host, as the test's oracle; never printed). */
 const expectedOwnerUrl = (handoverLine, secret = STRONG_SECRET) => {
-  const f = path.join(work, `expect-${hash(handoverLine + secret)}`);
+  // Its own directory holding only `target`, as db-setup leaves it: the builder refuses a directory with any other entry.
+  const dir = path.join(work, `expect-${hash(handoverLine + secret)}`);
+  fs.mkdirSync(dir, { recursive: true });
+  const f = path.join(dir, 'target');
   fs.writeFileSync(f, `${handoverLine}\n`);
   const x = spawnSync(process.execPath, [path.join(bundles, 'owner-url-from-target.js'), f], { encoding: 'utf8', env: { PATH: process.env.PATH, APP_SECRET: secret, NODE_PATH: path.join(REPO, 'node_modules') } });
   return x.status === 0 ? x.stdout.trim() : null;
