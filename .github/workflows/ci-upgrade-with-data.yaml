@@ -139,8 +139,10 @@ jobs:
       REDIS_URL: redis://127.0.0.1:6379
       NX_DAEMON: 'false'
       FROM_SHA: ${{ matrix.leg.from }}
-      UWD: ${{ runner.temp }}/uwd
     steps:
+      # The runner context is not available in a job-level env (only in steps), so the work dir is set here.
+      - name: Work directory
+        run: echo "UWD=$RUNNER_TEMP/uwd" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
