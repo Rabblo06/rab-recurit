@@ -5,6 +5,7 @@ import * as os from 'node:os';
 import type Redis from 'ioredis';
 
 import { maskRedisSecrets } from '@rab/server/engine/worker-shared/redis-connection-profiles';
+import { createFairDispatchRecorder } from '@rab/server/engine/worker-shared/fair-queue';
 import { WORKER_SCHEDULER_STATUS_KEY } from '@rab/server/engine/worker-shared/heartbeat.constants';
 import {
   BusinessScanCadenceAdopter,
@@ -331,13 +332,25 @@ export function createConsumerJobProcessor(
   def: Pick<ConsumerQueueDefinition, 'name' | 'logName'>,
   handler: ProcessHandler,
   logger: Pick<Logger, 'warn'>,
-): (job: Pick<Job, 'id' | 'name'>, token?: string) => Promise<unknown> {
+  /**
+   * Recruit §9: records a started job's fair ticket (fair-queue.ts `createFairDispatchRecorder`, which ignores non-fair
+   * queues and jobs without a fair priority). Best effort: never awaited, never able to fail or delay the job. Absent = none.
+   */
+  recordFairDispatch?: (queue: string, priority: number | undefined, jobId?: string) => void,
+): (job: Pick<Job, 'id' | 'name'> & Partial<Pick<Job, 'priority'>>, token?: string) => Promise<unknown> {
   // D-Q4b: the BullMQ lock token is passed through (the timer-trigger handler needs it to re-delay an early job); the
   // other consumers' handlers take one argument and ignore it.
   return async (job, token) => {
     if (!acceptsJobName(def.name, job.name)) {
       logger.warn(`${def.logName} job ${job.id} refused: job name is not registered for ${def.name} (failed closed, not run)`);
       throw new UnrecoverableError(`unknown job name for ${def.name}`);
+    }
+    if (recordFairDispatch) {
+      try {
+        recordFairDispatch(def.name, job.priority, job.id === undefined ? undefined : String(job.id));
+      } catch {
+        // Fairness bookkeeping never fails a job.
+      }
     }
     return handler(job, token);
   };
@@ -367,11 +380,13 @@ export function createConsumerWorkers(
   autorun = true,
 ): Map<ConsumerQueueDefinition['key'], Worker> {
   const workers = new Map<ConsumerQueueDefinition['key'], Worker>();
+  // Recruit §9: the fair queues' virtual time moves with each started job (same connection as the consumers).
+  const recordFairDispatch = createFairDispatchRecorder(connection);
   for (const def of Object.values(CONSUMER_QUEUES)) {
     if (!isEnabled(def)) continue;
     const handler = registry.get(def.name, def.jobName)!.handler;
     // Every ACCEPTED job name on the queue goes to its one handler, exactly as the single processor function did before.
-    const worker = new Worker(def.name, createConsumerJobProcessor(def, handler, logger), {
+    const worker = new Worker(def.name, createConsumerJobProcessor(def, handler, logger, recordFairDispatch), {
       connection,
       ...bullmqWorkerOptionsOf(def.name),
       metrics: WORKER_METRICS,
