@@ -9,7 +9,8 @@ import { rememberUnconfirmedSignOut } from './sign-out-notice';
  * Nothing of the signed-out person survives in this tab: no JavaScript state (the query cache, component state, module
  * stores) and no per-tab storage (welcome flags, the re-authentication note, the chunk-reload marker). The server side
  * is unchanged: `POST /auth/logout` revokes the session and the refresh family and clears the cookies, and its answer
- * carries `Clear-Site-Data: "cache"` (WB3), which the browser applies before the reload.
+ * carries `Clear-Site-Data: "cache", "storage"` (WB3, owner H113 b), which the browser applies before the reload: it also
+ * empties localStorage and IndexedDB for this origin, so the saved query cache goes even if this page never clears it.
  */
 
 /** The full-page navigation, behind an object so specs can observe it (jsdom cannot navigate). */

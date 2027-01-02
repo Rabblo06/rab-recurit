@@ -235,6 +235,8 @@ describeIfDb('wave 4 lane MFA — cross-host login handoff (integration, real fu
     // No cookie for A: the only Set-Cookie headers clear the auth cookies.
     expect(sessionCookie(done)).toBe('crewflow_session=');
     expectOnlyClearedAuthCookies(done);
+    // Owner H113 (b): the signed-out user's saved data (the #527 query cache) leaves this host's storage too.
+    expect(done.headers['clear-site-data']).toBe('"cache", "storage"');
     // Owner H142 (b2): "refuse, issue nothing, and end the sessions the browser presented". The server cannot tell a
     // planted session from a colleague's, so it ends it either way (LD-3 SECURITY TRADE-OFF); a change here must come back
     // to the owner.
