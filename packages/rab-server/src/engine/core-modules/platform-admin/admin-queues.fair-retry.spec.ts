@@ -75,3 +75,28 @@ describe('AdminQueuesService retry: fresh fair ticket (recruit §9)', () => {
     expect(job.changePriority).not.toHaveBeenCalled();
   });
 });
+
+describe('AdminQueuesService "waiting" tab lists prioritized jobs too (recruit §9)', () => {
+  const job = (id: string) => ({ id, name: 'send-email', data: { organisationId: ORG }, opts: {}, timestamp: 1, attemptsMade: 0 });
+  const wait = ['w1', 'w2'].map(job);
+  const prioritized = ['p1', 'p2', 'p3'].map(job);
+
+  function withQueue() {
+    const getJobs = jest.fn(async (types: string[], start: number, end: number) => (types[0] === 'waiting' ? wait : prioritized).slice(start, end + 1));
+    const getJobCounts = jest.fn(async () => ({ waiting: wait.length, prioritized: prioritized.length }));
+    const { service } = setup({ name: 'rab-email', prefix: 'bull' }, {});
+    (service as unknown as { queue: unknown }).queue = jest.fn(() => ({ getJobs, getJobCounts }));
+    return { service, getJobs };
+  }
+
+  it('one page spans `wait` first, then `prioritized` in run order; the total counts both', async () => {
+    const { service, getJobs } = withQueue();
+    const page = await service.listJobs(actor as never, 'rab-email', 'waiting', 0, 4);
+    expect(page.total).toBe(5);
+    expect(page.items.map((i) => i.id)).toEqual(['w1', 'w2', 'p1', 'p2']);
+    expect(getJobs).toHaveBeenCalledWith(['prioritized'], 0, 1, true);
+    const next = await service.listJobs(actor as never, 'rab-email', 'waiting', 4, 4);
+    expect(next.items.map((i) => i.id)).toEqual(['p3']);
+    expect(next.total).toBe(5);
+  });
+});

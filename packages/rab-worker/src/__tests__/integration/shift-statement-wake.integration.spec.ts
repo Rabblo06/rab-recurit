@@ -263,7 +263,7 @@ describeIf('J1b pay-statement dispatcher wake (integration)', () => {
     workerConnection = new Redis(process.env.REDIS_URL!, { maxRetriesPerRequest: null });
     scanWorker = new Worker(STATEMENT_WAKE_QUEUE, processor, { connection: workerConnection, prefix, ...bullmqWorkerOptionsOf(STATEMENT_WAKE_QUEUE) });
     // The two waiting wakes (tests 1 and 2) are consumed.
-    await eventually(async () => (await reports.getJobCounts('wait', 'active')), (c) => c.wait === 0 && c.active === 0, 30_000);
+    await eventually(async () => (await reports.getJobCounts('wait', 'prioritized', 'active')), (c) => c.wait === 0 && c.prioritized === 0 && c.active === 0, 30_000);
     await eventually(async () => published.length, (n) => n >= 2, 15_000);
     // One claim per approved record, each at generation 1 (the dispatcher's CAS in the Worker's session).
     const byRecord = new Map(published.map((p) => [p.payrollRecordId, p]));
@@ -280,7 +280,7 @@ describeIf('J1b pay-statement dispatcher wake (integration)', () => {
     }
     // The two wakes land inside the 500 ms coalescing window, so the burst dedup collapses them into ONE run.
     await eventually(async () => outcomes.length, (n) => n >= 3, 15_000);
-    await eventually(async () => (await reports.getJobCounts('wait', 'active')), (c) => c.wait === 0 && c.active === 0, 15_000);
+    await eventually(async () => (await reports.getJobCounts('wait', 'prioritized', 'active')), (c) => c.wait === 0 && c.prioritized === 0 && c.active === 0, 15_000);
     expect(published).toHaveLength(2);
     expect(outcomes.every((o) => ['succeeded', 'idle', 'skipped-running', 'skipped-locked'].includes(o))).toBe(true);
 

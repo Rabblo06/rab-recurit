@@ -314,12 +314,30 @@ export class AdminQueuesService implements OnModuleDestroy {
     const size = Math.min(Math.max(limit, 1), 50);
     const queue = this.queue(def);
     try {
+      if (state === 'waiting') return await withTimeout(this.listWaiting(queue, def, offset, size), 2_000);
       const [jobs, counts] = await withTimeout(Promise.all([queue.getJobs([state], offset, offset + size - 1, false), queue.getJobCounts(state)]), 2_000);
       return { items: jobs.filter((j): j is Job => Boolean(j)).map((j) => toJobItem(j, state, def)), total: Number(counts[state] ?? 0) };
     } catch (error) {
       this.logger.debug(`job list for ${def.name} unavailable: ${(error as Error).message}`);
       return { items: [], total: null };
     }
+  }
+
+  /**
+   * Recruit §9: the "waiting" tab lists every queued job, i.e. BullMQ's `wait` list AND its `prioritized` set (where every
+   * fair-queued job of email, push and statements waits, like the Health card's count). One page spans both: the `wait` jobs
+   * first (served first, same order as before), then the prioritized ones in the order they will run. Total = both counts.
+   */
+  private async listWaiting(queue: Queue, def: QueueDefinition, offset: number, size: number): Promise<{ items: AdminJobItem[]; total: number }> {
+    const counts = await queue.getJobCounts('waiting', 'prioritized');
+    const waiting = Number(counts.waiting ?? 0);
+    const prioritized = Number(counts.prioritized ?? 0);
+    const jobs: Array<Job | undefined> = [];
+    if (offset < waiting) jobs.push(...(await queue.getJobs(['waiting'], offset, Math.min(waiting, offset + size) - 1, false)));
+    const start = Math.max(0, offset - waiting);
+    const remaining = size - jobs.length;
+    if (remaining > 0 && start < prioritized) jobs.push(...(await queue.getJobs(['prioritized'], start, start + remaining - 1, true)));
+    return { items: jobs.filter((j): j is Job => Boolean(j)).map((j) => toJobItem(j, 'waiting', def)), total: waiting + prioritized };
   }
 
   /**
