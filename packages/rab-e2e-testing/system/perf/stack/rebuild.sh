@@ -17,6 +17,10 @@ bash $W/tls.sh | tail -1
 # keeps the disposable host's disk in budget.
 bash $W/psql.sh -d postgres -q -c "create extension if not exists pg_stat_statements" -c "ALTER SYSTEM SET max_wal_size = '512MB'" -c "select pg_reload_conf()" > /dev/null
 echo "== install"; t0=$(date +%s)
+# H250: compose deploys run ONE db-setup job (admin URL + APP_SECRET, password derived). This perf host deliberately keeps
+# the MANUAL FALLBACK path (owner 2027-01-02: mode c leaves compose, its live tests stay): the bootstrap child with the admin
+# login and the hand-made crewflow_owner password of env.sh, the migrate child as crewflow_owner, then the CREATEROLE
+# harden. Nothing here is a compose service; no admin URL reaches the API or the Worker (lf_prod_env carries only LF_OWNER_URL).
 env -i PATH="$PATH" HOME=$HOME TMPDIR=$TMPDIR NODE_ENV=production PG_ADMIN_URL="$LF_ADMIN_URL" PG_DATABASE_URL="$LF_OWNER_URL" PG_SSL_CA_CERT_PATH="$PG_SSL_CA_CERT_PATH" \
   node packages/rab-server/dist/database/typeorm/scripts/owner-login/bootstrap-owner-login.js 2>&1 | red | grep RESULT
 lf_prod_env CREWFLOW_MIGRATE_ON_START=true CREWFLOW_MIGRATION_APPROVAL_MODE=none node packages/rab-server/dist/database/typeorm/scripts/migrate/twenty/twenty-migrate.js > $W/logs/migrate.log 2>&1; echo "migrate rc=$?"

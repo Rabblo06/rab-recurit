@@ -11,29 +11,30 @@ const { checkModel, checkRedisPrivate, render, DEPLOY_COMBOS, REDIS_ONLY_COMBOS 
 const { waitWrapperScript, WAIT_SECONDS_EXPR } = require('./db-setup-wait.cjs');
 
 const IMG = '${CREWFLOW_IMAGE_REPOSITORY:-adhin007/adolphus}@${CREWFLOW_IMAGE_TAG:?CREWFLOW_IMAGE_TAG must be a digest}';
+const TARGET = (ro) => ({ type: 'volume', source: 'crewflow-db-target', target: '/run/crewflow/db-target', ...(ro ? { read_only: true } : {}) });
 
+// H250 (owner decision 2027-01-02, the Twenty Helm way): ONE start-up job. db-setup starts as exactly ./db-setup.sh (its own
+// bounded wait, no depends_on), writes the credential-free hand-over to crewflow-db-target (read-write); rab-api and rab-worker
+// wait for it (service_completed_successfully) and mount the hand-over read-only; the API never migrates; no db-harden.
 function good() {
   return {
+    name: 'fixture',
     services: {
       'rab-redis': { image: 'redis@sha256:x' },
       db: { image: `\${CREWFLOW_POSTGRES_IMAGE:-postgres@sha256:${'f9'.repeat(32)}}` },
       'rab-api': {
         image: IMG,
         entrypoint: ['./api-prestart.sh'],
-        environment: { CREWFLOW_MIGRATE_ON_START: 'true' },
-        depends_on: { 'rab-redis': { condition: 'service_healthy' }, 'db-setup': { condition: 'service_completed_successfully' } },
+        environment: { DISABLE_DB_MIGRATIONS: 'true' },
+        depends_on: { 'rab-redis': { condition: 'service_healthy' }, 'db-setup': { condition: 'service_completed_successfully', restart: true } },
         stop_grace_period: '40s',
+        volumes: [TARGET(true)],
       },
       'db-setup': {
         image: IMG,
-        // Owner instruction 2026-11-18: the wait-for-db wrapper, no depends_on (as `config --no-interpolate` renders it).
-        entrypoint: ['/bin/sh', '-c', waitWrapperScript().split('$').join('$$'), 'db-setup'],
+        entrypoint: ['./db-setup.sh'],
         environment: { CREWFLOW_DB_WAIT_SECONDS: WAIT_SECONDS_EXPR },
-      },
-      // Owner decision 2026-11-18 (M1): the one-shot CREATEROLE hardening; no depends_on.
-      'db-harden': {
-        image: IMG,
-        entrypoint: ['./db-setup.sh', 'harden'],
+        volumes: [TARGET(false)],
       },
       'rab-worker': {
         image: IMG,
@@ -42,9 +43,12 @@ function good() {
         depends_on: {
           'rab-redis': { condition: 'service_healthy' },
           'rab-api': { condition: 'service_healthy', restart: true },
+          'db-setup': { condition: 'service_completed_successfully', restart: true },
         },
+        volumes: [TARGET(true)],
       },
     },
+    volumes: { 'crewflow-db-target': {} },
   };
 }
 const refused = (model, re) => {
@@ -430,25 +434,41 @@ test('DENIAL (X1.6, rendered): docker-compose.local-build.yml + a published Redi
   });
 });
 
-// ---- Owner decision 2026-11-12: docker-compose.production.yml pins the release digest as the image default, so OpenShip
-// deploys without anyone typing CREWFLOW_IMAGE_TAG. Only a full sha256 digest; every other deploy file keeps no default.
-const { allowsDefaultDigest, PINNED_DIGEST_IMAGE_REF } = require('./compose-one-image.cjs'); // DEPLOY_COMBOS: imported at the top
+// ---- H250 (owner decision 2027-01-02): the pre-H250 pinned default (owner decision 2026-11-12) named an image whose
+// db-setup.sh refuses the admin PG_DATABASE_URL, so NO deploy file carries a default any more: docker-compose.production.yml
+// and docker-compose.external-db.yml REQUIRE the digest (`${CREWFLOW_IMAGE_TAG:?<message>}`), every other file has no default.
+// The `@` form keeps it a full digest (never a tag or latest).
+const { allowsDefaultDigest, isProductionCombo, PINNED_DIGEST_IMAGE_REF, REQUIRED_DIGEST_IMAGE_REF } = require('./compose-one-image.cjs'); // DEPLOY_COMBOS: imported at the top
 const DIGEST = `sha256:${'d7'.repeat(32)}`;
 const withDefault = (value) => `\${CREWFLOW_IMAGE_REPOSITORY:-adhin007/adolphus}@\${CREWFLOW_IMAGE_TAG:-${value}}`;
+const withExpr = (expr) => `\${CREWFLOW_IMAGE_REPOSITORY:-adhin007/adolphus}@\${CREWFLOW_IMAGE_TAG${expr}}`;
 const allImages = (m, image) => {
-  for (const n of ['rab-api', 'rab-worker', 'db-setup', 'db-harden']) m.services[n].image = image;
+  for (const n of ['rab-api', 'rab-worker', 'db-setup']) m.services[n].image = image;
   return m;
 };
-const PROD = { allowDefaultDigest: true };
+const PROD = { requireDigest: true };
 
-test('production.yml: a full sha256 release digest as the default passes', () => {
-  assert.deepEqual(checkModel(allImages(good(), withDefault(DIGEST)), 'fixture', PROD), []);
-  // The strict form (no default) is still accepted there too.
+test('production.yml (H250): the required ${CREWFLOW_IMAGE_TAG:?<message>} passes; the former name allowDefaultDigest means the same', () => {
   assert.deepEqual(checkModel(good(), 'fixture', PROD), []);
+  assert.deepEqual(checkModel(good(), 'fixture', { allowDefaultDigest: true }), []);
+  assert.ok(REQUIRED_DIGEST_IMAGE_REF.test(IMG));
 });
 
-test('DENIAL: any default on a file that must stay strict (docker-compose.image.yml and its overlays)', () => {
-  refused(allImages(good(), withDefault(DIGEST)), /image must be .*no default/);
+test('DENIAL H250: the pre-H250 pinned full-digest default, in production.yml or any other file', () => {
+  for (const opts of [PROD, {}]) {
+    const problems = checkModel(allImages(good(), withDefault(DIGEST)), 'fixture', opts);
+    for (const n of ['rab-api', 'rab-worker', 'db-setup']) assert.ok(problems.some((p) => new RegExp(`${n}: image carries a default for CREWFLOW_IMAGE_TAG`).test(p)), `${n} ${JSON.stringify(opts)}: ${JSON.stringify(problems)}`);
+  }
+  assert.ok(PINNED_DIGEST_IMAGE_REF.test(withDefault(DIGEST)), 'PINNED_DIGEST_IMAGE_REF still names the refused form');
+});
+
+test('DENIAL H250: production.yml without the required form (no :?, an empty message, a message with ": ")', () => {
+  for (const expr of ['', ':?', ':?CREWFLOW_IMAGE_TAG: set it']) {
+    const problems = checkModel(allImages(good(), withExpr(expr)), 'fixture', PROD);
+    assert.ok(problems.some((p) => /rab-api: image must be .*:\?<message>.*required/.test(p)), `${JSON.stringify(expr)}: ${JSON.stringify(problems)}`);
+  }
+  // Every other deploy file: the plain ${CREWFLOW_IMAGE_TAG} (a digest, no default) is still accepted.
+  assert.deepEqual(checkModel(allImages(good(), withExpr('')), 'fixture'), []);
 });
 
 for (const [label, value] of [
@@ -463,60 +483,73 @@ for (const [label, value] of [
   ['an empty default', ''],
   ['a nested variable', '${OTHER_TAG}'],
 ]) {
-  test(`DENIAL: production.yml default that is ${label}`, () => {
-    const problems = checkModel(allImages(good(), withDefault(value)), "fixture", PROD);
-    assert.ok(problems.some((p) => /rab-api: .*never a tag or latest/.test(p)), JSON.stringify(problems));
-    // ...and with allowDefaultDigest off as well.
-    refused(allImages(good(), withDefault(value)), /image must be/);
+  test(`DENIAL: a default that is ${label} (production.yml and every other file)`, () => {
+    for (const opts of [PROD, {}]) {
+      const problems = checkModel(allImages(good(), withDefault(value)), 'fixture', opts);
+      assert.ok(problems.some((p) => /rab-api: image (carries a default|must be)/.test(p)), `${JSON.stringify(opts)}: ${JSON.stringify(problems)}`);
+    }
   });
 }
 
-test('DENIAL: production.yml default without the colon (`-`) or with `:+` / `?`', () => {
+test('DENIAL: a default without the colon (`-`), or with `:+` / `?`', () => {
   for (const op of ['-', ':+', '?']) {
-    const image = `\${CREWFLOW_IMAGE_REPOSITORY:-adhin007/adolphus}@\${CREWFLOW_IMAGE_TAG${op}${DIGEST}}`;
-    const problems = checkModel(allImages(good(), image), 'fixture', PROD);
-    assert.ok(problems.some((p) => /never a tag or latest/.test(p)), `${op}: ${JSON.stringify(problems)}`);
+    for (const opts of [PROD, {}]) {
+      const problems = checkModel(allImages(good(), withExpr(`${op}${DIGEST}`)), 'fixture', opts);
+      assert.ok(problems.some((p) => /rab-api: image (carries a default|must be)/.test(p)), `${op} ${JSON.stringify(opts)}: ${JSON.stringify(problems)}`);
+    }
   }
 });
 
-test('DENIAL: rab-api and rab-worker with different default digests (one expression for both)', () => {
-  const m = allImages(good(), withDefault(DIGEST));
-  m.services['rab-worker'].image = withDefault(`sha256:${'e8'.repeat(32)}`);
+test('DENIAL: rab-api and rab-worker with different required expressions (one expression for all three)', () => {
+  const m = good();
+  m.services['rab-worker'].image = withExpr(':?another message');
   const problems = checkModel(m, 'fixture', PROD);
   assert.ok(problems.some((p) => /rab-worker: image differs from rab-api/.test(p)), JSON.stringify(problems));
+  const m2 = good();
+  m2.services['db-setup'].image = withExpr(':?another message');
+  assert.ok(checkModel(m2, 'fixture', PROD).some((p) => /db-setup: image differs from rab-api/.test(p)));
 });
 
-test('DENIAL: one service with the default, another without (one expression for both)', () => {
+test('DENIAL: one service with a default, another without (one expression for all)', () => {
   const m = good();
   m.services['rab-api'].image = withDefault(DIGEST);
   const problems = checkModel(m, 'fixture', PROD);
   assert.ok(problems.some((p) => /rab-worker: image differs from rab-api/.test(p)), JSON.stringify(problems));
+  assert.ok(problems.some((p) => /rab-api: image carries a default/.test(p)), JSON.stringify(problems));
 });
 
-test('only the production.yml combination (and its standalone external-db copy, compose split 3.4) may carry a default', () => {
-  const allowed = DEPLOY_COMBOS.filter(allowsDefaultDigest).map((c) => c.join(' + '));
-  assert.deepEqual(allowed, ['docker-compose.production.yml', 'docker-compose.external-db.yml']);
-  assert.equal(allowsDefaultDigest(['docker-compose.production.yml', 'staging/docker-compose.staging.yml']), false);
-  assert.equal(allowsDefaultDigest(['docker-compose.external-db.yml', 'staging/docker-compose.staging.yml']), false);
-  assert.equal(allowsDefaultDigest(['docker-compose.image.yml']), false);
-  assert.ok(PINNED_DIGEST_IMAGE_REF.test(withDefault(DIGEST)));
+test('only the production.yml combination (and its standalone external-db copy, compose split 3.4) must require the digest', () => {
+  const required = DEPLOY_COMBOS.filter(isProductionCombo).map((c) => c.join(' + '));
+  assert.deepEqual(required, ['docker-compose.production.yml', 'docker-compose.external-db.yml']);
+  assert.deepEqual(DEPLOY_COMBOS.filter(allowsDefaultDigest).map((c) => c.join(' + ')), required, 'the former name, the same set');
+  assert.equal(isProductionCombo(['docker-compose.production.yml', 'staging/docker-compose.staging.yml']), false);
+  assert.equal(isProductionCombo(['docker-compose.external-db.yml', 'staging/docker-compose.staging.yml']), false);
+  assert.equal(isProductionCombo(['docker-compose.image.yml']), false);
 });
 
-test('committed files: production.yml pins one full digest on every app service; image.yml has no default', () => {
+test('committed files (H250): production.yml and external-db.yml require ONE digest expression on db-setup, rab-api and rab-worker; no file has a default', () => {
   const read = (f) => fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
   const imageLines = (text) => [...text.matchAll(/^\s+image:\s*(\S+@\$\{CREWFLOW_IMAGE_TAG[^}]*\})\s*$/gm)].map((m) => m[1]);
   const prod = imageLines(read('docker-compose.production.yml'));
-  assert.equal(prod.length, 4, 'rab-api, rab-worker, db-setup and db-harden (rab-ops was removed)');
+  assert.equal(prod.length, 3, 'db-setup, rab-api and rab-worker (db-harden merged into db-setup by H250)');
   assert.equal(new Set(prod).size, 1, 'the same expression on every app service');
-  assert.ok(PINNED_DIGEST_IMAGE_REF.test(prod[0]), prod[0]);
-  // Compose split 3.4: the standalone external-db copy pins the very same expression on the same four services.
+  assert.ok(REQUIRED_DIGEST_IMAGE_REF.test(prod[0]), prod[0]);
+  assert.ok(!PINNED_DIGEST_IMAGE_REF.test(prod[0]), prod[0]);
+  // Compose split 3.4: the standalone external-db copy requires the very same expression on the same three services.
   assert.deepEqual(imageLines(read('docker-compose.external-db.yml')), prod);
-  const image = imageLines(read('docker-compose.image.yml'));
-  assert.ok(image.length >= 2, 'the image compose app services');
-  for (const line of image) {
-    assert.ok(!/CREWFLOW_IMAGE_TAG:?-/.test(line), `docker-compose.image.yml must keep no default: ${line}`);
-    assert.ok(/CREWFLOW_IMAGE_TAG:\?/.test(line), `docker-compose.image.yml must require the digest: ${line}`);
+  for (const f of ['docker-compose.production.yml', 'docker-compose.external-db.yml', 'docker-compose.image.yml']) {
+    const lines = imageLines(read(f));
+    assert.ok(lines.length >= 3, `${f}: the app services`);
+    for (const line of lines) {
+      assert.ok(!/CREWFLOW_IMAGE_TAG:?-/.test(line), `${f} must keep no default: ${line}`);
+      assert.ok(/CREWFLOW_IMAGE_TAG:\?/.test(line), `${f} must require the digest: ${line}`);
+    }
+    // No line anywhere in the file (a comment aside) carries a CREWFLOW_IMAGE_TAG default.
+    assert.ok(!/\$\{CREWFLOW_IMAGE_TAG:?-/.test(read(f).replace(/^\s*#.*$/gm, '')), `${f}: a CREWFLOW_IMAGE_TAG default`);
   }
+  // The RELEASE IS PINNED header says the digest must be set explicitly since H250 (no stale "pinned default" promise).
+  for (const f of ['docker-compose.production.yml', 'docker-compose.external-db.yml']) assert.match(read(f), /CREWFLOW_IMAGE_TAG/);
+  assert.match(read('docker-compose.production.yml'), /SINCE H250 THE DIGEST MUST BE SET EXPLICITLY/);
 });
 
 // DB-SETUP (owner decisions D1 a / D3, T-5): the bundled db and the Worker wrapper.
@@ -649,7 +682,7 @@ test('DB-SETUP + PR #124: the bundled db has no profile and passes the any-profi
 });
 
 // PR #125 option A: the one-shot db-setup runs the same image and rab-api waits for it.
-test('DENIAL option A: db-setup missing, on another image, with another entrypoint, or not waited for', () => {
+test('DENIAL H250: db-setup missing, on another image, with another entrypoint or the retired wrapper, with depends_on, or not waited for', () => {
   let m = good();
   assert.deepEqual(checkModel(m, 'fixture'), []);
   delete m.services['db-setup'];
@@ -659,17 +692,21 @@ test('DENIAL option A: db-setup missing, on another image, with another entrypoi
   refused(m, /db-setup: image/);
   m = good();
   m.services['db-setup'].entrypoint = ['./api-prestart.sh'];
-  refused(m, /db-setup: entrypoint is neither exactly \.\/db-setup\.sh nor exactly the wait-for-db wrapper/);
-  // Owner instruction 2026-11-18: the deploy files must start db-setup through the wait (no depends_on: db any more).
+  refused(m, /db-setup: entrypoint must be exactly \["\.\/db-setup\.sh"\]/);
+  refused(m, /db-setup: entrypoint is not exactly \["\.\/db-setup\.sh"\]/);
+  // H250: the pre-H250 wait-for-db wrapper is retired (db-setup.sh has its own bounded wait).
   m = good();
-  m.services['db-setup'].entrypoint = ['./db-setup.sh'];
-  refused(m, /db-setup: must start through the wait-for-db wrapper/);
+  m.services['db-setup'].entrypoint = ['/bin/sh', '-c', waitWrapperScript().split('$').join('$$'), 'db-setup'];
+  refused(m, /db-setup: starts through the retired wait-for-db wrapper/);
   m = good();
-  m.services['db-setup'].entrypoint[2] = m.services['db-setup'].entrypoint[2].replace('exec ./db-setup.sh', 'exec ./api-prestart.sh');
-  refused(m, /db-setup: entrypoint is neither/);
+  m.services['db-setup'].entrypoint = ['/bin/sh', '-c', waitWrapperScript(), 'db-setup'];
+  refused(m, /db-setup: entrypoint is not exactly/); // security review L3: a single `$` would be interpolated by Compose
   m = good();
-  m.services['db-setup'].entrypoint[2] = waitWrapperScript();
-  refused(m, /db-setup: entrypoint is neither/); // security review L3: a single `$` would be interpolated by Compose
+  m.services['db-setup'].entrypoint = ['./db-setup.sh', 'harden'];
+  refused(m, /db-setup: runs \.\/db-setup\.sh harden/);
+  m = good();
+  m.services['db-setup'].command = ['harden'];
+  refused(m, /db-setup: must have no command/);
   m = good();
   m.services['db-setup'].environment.CREWFLOW_DB_WAIT_SECONDS = '${CREWFLOW_DB_WAIT_SECONDS:-5}';
   refused(m, /db-setup: CREWFLOW_DB_WAIT_SECONDS is not the committed/);
@@ -683,66 +720,74 @@ test('DENIAL option A: db-setup missing, on another image, with another entrypoi
   m.services['db-setup'].environment = ['CREWFLOW_DB_WAIT_SECONDS=${CREWFLOW_DB_WAIT_SECONDS:-5}'];
   refused(m, /db-setup: CREWFLOW_DB_WAIT_SECONDS is not the committed/);
   m.services['db-setup'].environment = ['CREWFLOW_DB_WAIT_SECONDS'];
-  refused(m, /db-setup: CREWFLOW_DB_WAIT_SECONDS is not the committed/);
+  refused(m, /db-setup: CREWFLOW_DB_WAIT_SECONDS is missing/);
   // The deployed-model mode (renderedWait null: any value db-setup.sh accepts) refuses a bare key too, in both forms.
   {
-    const { dbSetupStartProblems } = require('./db-setup-wait.cjs');
+    const { dbSetupSelfWaitProblems } = require('./compose-owner-login.cjs');
     for (const environment of [['CREWFLOW_DB_WAIT_SECONDS'], { CREWFLOW_DB_WAIT_SECONDS: null }]) {
       const svc = good().services;
       svc['db-setup'].environment = environment;
-      assert.ok(dbSetupStartProblems(svc, { requireWait: true, renderedWait: null }).some((x) => /CREWFLOW_DB_WAIT_SECONDS is not the committed .*bare key/.test(x)), JSON.stringify(environment));
+      assert.ok(dbSetupSelfWaitProblems(svc, { renderedWait: null }).some((x) => /CREWFLOW_DB_WAIT_SECONDS is missing/.test(x)), JSON.stringify(environment));
     }
     const svc = good().services;
     svc['db-setup'].environment = ['CREWFLOW_DB_WAIT_SECONDS=120'];
-    assert.deepEqual(dbSetupStartProblems(svc, { requireWait: true, renderedWait: null }), []);
+    assert.deepEqual(dbSetupSelfWaitProblems(svc, { renderedWait: null }), []);
+    svc['db-setup'].environment = ['CREWFLOW_DB_WAIT_SECONDS=901'];
+    assert.ok(dbSetupSelfWaitProblems(svc, { renderedWait: null }).some((x) => /CREWFLOW_DB_WAIT_SECONDS is not the committed .*0-900/.test(x)));
   }
   m = good();
   m.services['db-setup'].init = true;
   refused(m, /db-setup: init: true is refused/);
-  m = good();
-  delete m.services['rab-api'].depends_on['db-setup'];
-  refused(m, /rab-api: must depend on db-setup with condition service_completed_successfully/);
-  m = good();
-  m.services['rab-api'].depends_on['db-setup'].condition = 'service_started';
-  refused(m, /rab-api: must depend on db-setup/);
-  m = good();
-  m.services['db-setup'].depends_on = { 'rab-redis': { condition: 'service_healthy' } };
-  refused(m, /db-setup: has depends_on \(rab-redis\)/);
+  for (const name of ['rab-api', 'rab-worker']) {
+    m = good();
+    delete m.services[name].depends_on['db-setup'];
+    refused(m, new RegExp(`${name}: must depend on db-setup with condition service_completed_successfully`));
+    for (const condition of ['service_started', 'service_healthy']) {
+      m = good();
+      m.services[name].depends_on['db-setup'].condition = condition;
+      refused(m, new RegExp(`${name}: must depend on db-setup`));
+    }
+    // C5 stop-then-start (H250): without restart: true an old API / Worker would serve while db-setup migrates.
+    for (const restart of [undefined, false]) {
+      m = good();
+      if (restart === undefined) delete m.services[name].depends_on['db-setup'].restart;
+      else m.services[name].depends_on['db-setup'].restart = restart;
+      refused(m, new RegExp(`${name}: its depends_on db-setup must set restart: true`));
+    }
+  }
+  // No depends_on at all on db-setup (with CREWFLOW_BUNDLED_DB=0 there is no db container to wait for).
+  for (const depends_on of [{ 'rab-redis': { condition: 'service_healthy' } }, { db: { condition: 'service_healthy' } }, ['db']]) {
+    m = good();
+    m.services['db-setup'].depends_on = depends_on;
+    refused(m, /db-setup: has depends_on/);
+  }
 });
 
-// Owner decision 2026-11-18 (security review of PR #246, M1): the one-shot db-harden runs the one image, never waits and is
-// never waited for.
-test('DENIAL M1: db-harden missing, on another image, with another entrypoint, with depends_on, or waited for', () => {
+test('DENIAL H250: the API migrates (CREWFLOW_MIGRATE_ON_START, DISABLE_DB_MIGRATIONS not "true") or does not register the schedulers', () => {
   let m = good();
-  assert.deepEqual(checkModel(m, 'fixture'), []);
-  delete m.services['db-harden'];
-  refused(m, /db-harden is missing/);
-  m = good();
-  m.services['db-harden'].image = IMG.replace('CREWFLOW_IMAGE_TAG', 'CREWFLOW_HARDEN_TAG');
-  refused(m, /db-harden: image/);
-  m = good();
-  m.services['db-harden'].image = '${CREWFLOW_IMAGE_REPOSITORY:-adhin007/adolphus}@${CREWFLOW_IMAGE_TAG:?x}';
-  refused(m, /db-harden: image differs from rab-api/);
-  m = good();
-  m.services['db-harden'].build = { context: '.' };
-  refused(m, /db-harden: has a build section/);
-  for (const ep of [['./db-setup.sh'], ['./db-setup.sh', 'setup'], ['./api-prestart.sh']]) {
+  for (const v of ['true', 'false']) {
     m = good();
-    m.services['db-harden'].entrypoint = ep;
-    refused(m, /db-harden: entrypoint must be exactly \["\.\/db-setup\.sh","harden"\]/);
+    m.services['rab-api'].environment.CREWFLOW_MIGRATE_ON_START = v;
+    refused(m, /rab-api: must not have CREWFLOW_MIGRATE_ON_START/);
+  }
+  for (const v of [undefined, 'false', '']) {
+    m = good();
+    if (v === undefined) delete m.services['rab-api'].environment.DISABLE_DB_MIGRATIONS;
+    else m.services['rab-api'].environment.DISABLE_DB_MIGRATIONS = v;
+    refused(m, /rab-api: DISABLE_DB_MIGRATIONS must be "true"/);
   }
   m = good();
-  m.services['db-harden'].command = ['harden'];
-  refused(m, /db-harden: must have no command/);
-  m = good();
-  m.services['db-harden'].init = true;
-  refused(m, /db-harden: init: true is refused/);
-  m = good();
-  m.services['db-harden'].depends_on = { db: { condition: 'service_healthy' } };
-  refused(m, /db-harden: must have no depends_on/);
-  m = good();
-  m.services['db-harden'].depends_on = ['db'];
-  refused(m, /db-harden: must have no depends_on/);
+  m.services['rab-api'].environment.DISABLE_CRON_JOBS_REGISTRATION = 'true';
+  refused(m, /rab-api: DISABLE_CRON_JOBS_REGISTRATION must not be set/);
+});
+
+// H250: db-harden is merged into db-setup (it removes CREATEROLE itself); the service, its entrypoint and any dependency on
+// it are refused wherever they reappear.
+test('DENIAL H250: the retired db-harden service, its harden entrypoint, or anything depending on it', () => {
+  let m = good();
+  m.services['db-harden'] = { image: IMG, entrypoint: ['./db-setup.sh', 'harden'] };
+  refused(m, /db-harden: must not exist \(H250/);
+  refused(m, /db-harden: runs \.\/db-setup\.sh harden/);
   m = good();
   m.services['rab-api'].depends_on['db-harden'] = { condition: 'service_completed_successfully' };
   refused(m, /rab-api: must not depend on db-harden/);
@@ -752,18 +797,39 @@ test('DENIAL M1: db-harden missing, on another image, with another entrypoint, w
   m = good();
   m.services['rab-redis'].depends_on = ['db-harden'];
   refused(m, /rab-redis: must not depend on db-harden/);
+  m = good();
+  m.services['rab-redis'].command = ['./db-setup.sh', 'harden'];
+  refused(m, /rab-redis: runs \.\/db-setup\.sh harden/);
 });
 
-// Owner decision 2026-11-18 (Twenty's way): the PR #125 option 2 setup volume is retired in every rendered combination.
-test('DENIAL owner decision 2026-11-18: the retired crewflow-db-target volume, or anything at /run/crewflow/db-target, is refused', () => {
-  const { retiredTargetVolumeProblems } = require('./compose-one-image.cjs');
-  assert.deepEqual(retiredTargetVolumeProblems(good(), 'fixture'), []);
+// H250 (the INVERSE of the retired-volume rule of 2026-11-18): db-setup's credential-free hand-over volume.
+test('DENIAL H250: the crewflow-db-target hand-over: undeclared, aliased, read-only on db-setup, writable on rab-api / rab-worker, or on another service', () => {
+  const { dbTargetVolumeProblems, retiredTargetVolumeProblems } = require('./compose-one-image.cjs');
+  assert.equal(retiredTargetVolumeProblems, dbTargetVolumeProblems, 'the former name is the same function');
+  assert.deepEqual(dbTargetVolumeProblems(good(), 'fixture'), []);
+  // The short syntax (as a raw file would carry it) passes too.
+  const short = good();
+  short.services['db-setup'].volumes = ['crewflow-db-target:/run/crewflow/db-target'];
+  short.services['rab-api'].volumes = ['crewflow-db-target:/run/crewflow/db-target:ro'];
+  assert.deepEqual(dbTargetVolumeProblems(short, 'fixture'), []);
   for (const [edit, re] of [
-    [(m) => { m.volumes = { 'crewflow-db-target': {} }; }, /volume crewflow-db-target: the retired crewflow-db-target volume must not exist/],
-    [(m) => { m.volumes = { bk: { name: 'rab-production_crewflow-db-target', external: true } }; }, /volume bk: the retired crewflow-db-target volume must not exist/],
-    [(m) => { m.services['rab-api'].volumes = [{ type: 'volume', source: 'crewflow-db-target', target: '/run/crewflow/db-target', read_only: true }]; }, /rab-api: mounts crewflow-db-target at \/run\/crewflow\/db-target/],
-    [(m) => { m.services['db-setup'].volumes = ['crewflow-db-target:/run/crewflow/db-target']; }, /db-setup: mounts crewflow-db-target at \/run\/crewflow\/db-target/],
-    [(m) => { m.services['rab-redis'].volumes = [{ type: 'bind', source: '/srv/x', target: '/run/crewflow/db-target/owner-password' }]; }, /rab-redis: mounts something at \/run\/crewflow\/db-target\/owner-password/],
+    [(m) => { delete m.volumes['crewflow-db-target']; }, /volume crewflow-db-target: not declared/],
+    [(m) => { m.volumes['crewflow-db-target'] = { external: true }; }, /volume crewflow-db-target: is external/],
+    [(m) => { m.volumes['crewflow-db-target'] = { name: 'other_crewflow-db-target' }; }, /volume crewflow-db-target: has a name override/],
+    [(m) => { m.volumes['crewflow-db-target'] = { driver_opts: { type: 'none', o: 'bind', device: '/srv' } }; }, /volume crewflow-db-target: has a non-local driver or driver options/],
+    [(m) => { m.volumes.bk = { name: 'rab-production_crewflow-db-target', external: true }; }, /volume bk: is named like the crewflow-db-target hand-over/],
+    [(m) => { m.services['db-setup'].volumes = [TARGET(true)]; }, /db-setup: mounts crewflow-db-target read-only/],
+    [(m) => { m.services['db-setup'].volumes = ['crewflow-db-target:/run/crewflow/db-target:ro']; }, /db-setup: mounts crewflow-db-target read-only/],
+    [(m) => { m.services['db-setup'].volumes = []; }, /db-setup: mounts crewflow-db-target 0 times/],
+    [(m) => { m.services['rab-api'].volumes = [TARGET(false)]; }, /rab-api: mounts crewflow-db-target read-write/],
+    [(m) => { m.services['rab-worker'].volumes = ['crewflow-db-target:/run/crewflow/db-target']; }, /rab-worker: mounts crewflow-db-target read-write/],
+    [(m) => { m.services['rab-worker'].volumes = []; }, /rab-worker: mounts crewflow-db-target 0 times/],
+    [(m) => { m.services['rab-api'].volumes.push(TARGET(true)); }, /rab-api: mounts crewflow-db-target 2 times/],
+    [(m) => { m.services['rab-api'].volumes = [{ ...TARGET(true), target: '/run/crewflow/db-target/x' }]; }, /rab-api: mounts crewflow-db-target at \/run\/crewflow\/db-target\/x, expected exactly/],
+    [(m) => { m.services['rab-redis'].volumes = [TARGET(true)]; }, /rab-redis: mounts crewflow-db-target \(H250/],
+    [(m) => { m.services.db.volumes = ['crewflow-db-target:/x:ro']; }, /db: mounts crewflow-db-target \(H250/],
+    [(m) => { m.services['rab-redis'].volumes = [{ type: 'bind', source: '/srv/x', target: '/run/crewflow/db-target/target.json' }]; }, /rab-redis: mounts something other than the crewflow-db-target volume at \/run\/crewflow\/db-target\/target.json/],
+    [(m) => { m.services['rab-api'].volumes.push({ type: 'volume', source: 'other', target: '/run/crewflow//db-target' }); }, /rab-api: mounts something other than the crewflow-db-target volume at \/run\/crewflow\/db-target/],
     [(m) => { m.services['rab-worker'].tmpfs = ['/run/crewflow/db-target:size=1m']; }, /rab-worker: a tmpfs at \/run\/crewflow\/db-target/],
   ]) {
     const m = good();
@@ -772,10 +838,15 @@ test('DENIAL owner decision 2026-11-18: the retired crewflow-db-target volume, o
   }
 });
 
-test('owner decision 2026-11-18 (static): no committed compose file declares or mounts the retired crewflow-db-target volume', () => {
-  for (const f of ['docker-compose.production.yml', 'docker-compose.image.yml', 'docker-compose.local-build.yml', 'docker-compose.yml', 'docker-compose.qa.yml']) {
+test('H250 (static): production, external-db, image, dev and qa declare crewflow-db-target once, mount it read-write once (db-setup) and read-only twice', () => {
+  for (const f of ['docker-compose.production.yml', 'docker-compose.external-db.yml', 'docker-compose.image.yml', 'docker-compose.yml', 'docker-compose.qa.yml']) {
     const text = fs.readFileSync(path.join(__dirname, '..', f), 'utf8').replace(/^\s*#.*$/gm, '');
-    assert.ok(!/crewflow-db-target|\/run\/crewflow\/db-target/.test(text), `${f}: names the retired setup volume outside a comment`);
+    const count = (re) => (text.match(re) ?? []).length;
+    assert.equal(count(/^ {2}crewflow-db-target:\s*$/gm), 1, `${f}: one top-level declaration`);
+    assert.equal(count(/^ {6}- crewflow-db-target:\/run\/crewflow\/db-target\s*$/gm), 1, `${f}: one read-write mount (db-setup)`);
+    assert.equal(count(/^ {6}- crewflow-db-target:\/run\/crewflow\/db-target:ro\s*$/gm), 2, `${f}: two read-only mounts (the API and the Worker)`);
+    // Any other mention of the volume or the directory is a shape the rendered rule has not seen: refused.
+    assert.equal(count(/^.*(crewflow-db-target|\/run\/crewflow\/db-target).*$/gm), 4, `${f}: another line naming the hand-over`);
   }
 });
 

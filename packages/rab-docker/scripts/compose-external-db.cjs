@@ -4,11 +4,13 @@
  * split 3.3 / 3.4 and audit X14. It is a STANDALONE copy of docker-compose.production.yml (OpenShip parses compose files
  * itself, drops env_file and ignores `include:`), WITHOUT the bundled database:
  *   - no `include:` (so no `db` service and no crewflow-db-data volume);
- *   - no crewflow-db-ca volume and no mount of it (db-setup, db-harden, rab-api, rab-worker), no internal crewflow-db network
- *     and no service on it (3.4: all three are used only when the database host is the bundled `db`);
- *   - CREWFLOW_BUNDLED_DB pinned to '0' on db-setup and db-harden, and no CREWFLOW_BUNDLED_DB_ADMIN_URL (the bundled
- *     superuser URL, the only user of PG_DATABASE_PASSWORD): there is no bundled db to switch on, so "1 or unset" is refused
- *     by construction, and db-setup refuses a PG_DATABASE_URL that still names the host `db` (exit 64).
+ *   - no crewflow-db-ca volume and no mount of it (db-setup, rab-api, rab-worker), no internal crewflow-db network and no
+ *     service on it (3.4: all three are used only when the database host is the bundled `db`);
+ *   - CREWFLOW_BUNDLED_DB pinned to '0' on db-setup (H250: the one start-up job; db-harden is merged into it), and
+ *     db-setup's admin URL REQUIRED (`${PG_DATABASE_URL:?...}`) instead of production's bundled-superuser default built from
+ *     PG_DATABASE_PASSWORD (EXT_ADMIN_URL_LINE): there is no bundled db to switch on, so "1 or unset" is refused by
+ *     construction, and db-setup refuses a PG_DATABASE_URL that still names the host `db` (exit 64). The retired
+ *     CREWFLOW_BUNDLED_DB_ADMIN_URL stays refused.
  * Everything else is docker-compose.production.yml word for word (#430's Redis set-up, the unread-count cache's
  * NOTIFICATION_UNREAD_CACHE_ENABLED default true (owner 1 Jan 2027 12:30, replacing R6), every pinned value). This module derives the expected file from production.yml
  * with exactly those removals and compares:
@@ -34,10 +36,17 @@ const BUNDLED_DB_KEY = 'CREWFLOW_BUNDLED_DB';
 const BUNDLED_ADMIN_URL_KEY = 'CREWFLOW_BUNDLED_DB_ADMIN_URL';
 /** The pinned value (3.2 / 3.3: the external file has no bundled db). */
 const PINNED_BUNDLED_DB = "'0'";
-/** The services that carry CREWFLOW_BUNDLED_DB (db-setup's input; db-harden holds exactly db-setup's settings). */
-const ADMIN_SERVICES = Object.freeze(['db-setup', 'db-harden']);
-/** The services of the external file, exactly. */
-const EXTERNAL_SERVICES = Object.freeze(['db-harden', 'db-setup', 'rab-api', 'rab-redis', 'rab-worker']);
+/** The service that carries CREWFLOW_BUNDLED_DB and the admin URL (H250: db-setup only; db-harden is retired). */
+const ADMIN_SERVICES = Object.freeze(['db-setup']);
+/** The services of the external file, exactly (H250: db-harden merged into db-setup). */
+const EXTERNAL_SERVICES = Object.freeze(['db-setup', 'rab-api', 'rab-redis', 'rab-worker']);
+/**
+ * H250: db-setup's admin URL. production.yml (and image.yml) default it to the bundled db's superuser URL built from
+ * PG_DATABASE_PASSWORD; the external file has no bundled db, so it REQUIRES the operator's admin URL.
+ */
+const PROD_ADMIN_URL_LINE = '      PG_DATABASE_URL: ${PG_DATABASE_URL:-postgresql://postgres:${PG_DATABASE_PASSWORD:-}@db:5432/crewflow?sslmode=verify-full}';
+const EXT_ADMIN_URL_VALUE = '${PG_DATABASE_URL:?PG_DATABASE_URL must be your database admin URL (direct host, sslmode=verify-full)}';
+const EXT_ADMIN_URL_LINE = `      PG_DATABASE_URL: ${EXT_ADMIN_URL_VALUE}`;
 /**
  * The unread-count cache's line (the name R6_LINE is kept for the callers). R6 (owner answers 2026-12-19) kept it off; the
  * owner decision of 1 Jan 2027 12:30 ("caches on by default, like Twenty") turns it ON by default, still an `${...:-}`
@@ -80,6 +89,7 @@ function transformProductionText(productionText) {
       lines.splice(i, 1);
       dropCommentsAbove(lines, i, 6);
     } else if (line === `      ${BUNDLED_DB_KEY}: \${${BUNDLED_DB_KEY}:-1}`) lines[i] = `      ${BUNDLED_DB_KEY}: ${PINNED_BUNDLED_DB}`;
+    else if (line === PROD_ADMIN_URL_LINE) lines[i] = EXT_ADMIN_URL_LINE;
     else if (line.startsWith(`      ${BUNDLED_ADMIN_URL_KEY}:`)) lines.splice(i, 1);
   }
   for (let i = lines.length - 1; i >= 0; i -= 1) {
@@ -159,6 +169,7 @@ function transformProductionDoc(doc) {
     }
     if (svc.environment && typeof svc.environment === 'object' && !Array.isArray(svc.environment)) {
       if (BUNDLED_DB_KEY in svc.environment) svc.environment[BUNDLED_DB_KEY] = '0';
+      if (svc.environment.PG_DATABASE_URL === PROD_ADMIN_URL_LINE.replace(/^ *PG_DATABASE_URL: /, '')) svc.environment.PG_DATABASE_URL = EXT_ADMIN_URL_VALUE;
       delete svc.environment[BUNDLED_ADMIN_URL_KEY];
     }
   }
@@ -179,7 +190,8 @@ function externalParseParityProblems(YAML, externalText, productionText, name = 
 
 /**
  * The external file's own rules, on its raw text (no parser): standalone, nothing of the bundled db, the bundled switch
- * pinned to 0 on exactly db-setup and db-harden, R6 kept. Each is a refusal the tests prove.
+ * pinned to 0 on exactly db-setup, db-setup's admin URL required (H250), no db-harden, R6 kept. Each is a refusal the tests
+ * prove.
  */
 function externalTextProblems(text, name = EXTERNAL_DB_FILE) {
   const problems = [];
@@ -192,6 +204,9 @@ function externalTextProblems(text, name = EXTERNAL_DB_FILE) {
   }
   if (content.some((l) => l.includes('PG_DATABASE_PASSWORD'))) problems.push(`${name}: interpolates PG_DATABASE_PASSWORD (the bundled db's superuser password; there is no bundled db here)`);
   if (content.some((l) => l.includes(BUNDLED_ADMIN_URL_KEY) && /^\s+[A-Z_]+:/.test(l))) problems.push(`${name}: sets ${BUNDLED_ADMIN_URL_KEY} (the bundled db's superuser URL; there is no bundled db here)`);
+  // H250: db-setup's admin URL is required (no bundled-superuser default), exactly once; db-harden is retired.
+  if (content.filter((l) => l === EXT_ADMIN_URL_LINE).length !== 1) problems.push(`${name}: db-setup must commit its admin URL exactly once as${EXT_ADMIN_URL_LINE.replace(/^ */, ' ')} (H250: required, no bundled default)`);
+  if (content.some((l) => /^ {2}db-harden:\s*$/.test(l))) problems.push(`${name}: has a db-harden service (H250: merged into the one db-setup job)`);
   // CREWFLOW_BUNDLED_DB: exactly '0', exactly once on each admin service, nowhere else.
   const services = [];
   let current = null;
@@ -207,12 +222,12 @@ function externalTextProblems(text, name = EXTERNAL_DB_FILE) {
     if (mine.length !== 1 || mine[0][1] !== PINNED_BUNDLED_DB) problems.push(`${name}: ${svc} must set ${BUNDLED_DB_KEY}: ${PINNED_BUNDLED_DB} exactly once (no bundled db; "1" or unset is refused, 3.2 / 3.3)`);
   }
   const elsewhere = services.filter(([s]) => !ADMIN_SERVICES.includes(s));
-  if (elsewhere.length) problems.push(`${name}: sets ${BUNDLED_DB_KEY} outside db-setup / db-harden (${[...new Set(elsewhere.map(([s]) => s ?? 'top level'))].join(', ')})`);
+  if (elsewhere.length) problems.push(`${name}: sets ${BUNDLED_DB_KEY} outside db-setup (${[...new Set(elsewhere.map(([s]) => s ?? 'top level'))].join(', ')})`);
   if (!lines.includes(R6_LINE)) problems.push(`${name}: the shared optional list does not keep NOTIFICATION_UNREAD_CACHE_ENABLED on by default with an emergency off (owner 1 Jan 2027, replacing R6: "${R6_LINE.trim()}")`);
   return problems;
 }
 
-/** The external file's rendered model (docker compose config): exactly its five services, no bundled-db resource. */
+/** The external file's rendered model (docker compose config): exactly its four services, no bundled-db resource. */
 function externalModelProblems(model, name = EXTERNAL_DB_FILE) {
   const problems = [];
   const services = model?.services ?? {};
@@ -220,7 +235,8 @@ function externalModelProblems(model, name = EXTERNAL_DB_FILE) {
   if (stable(names) !== stable([...EXTERNAL_SERVICES])) problems.push(`${name}: renders services [${names.join(', ')}] (exactly ${EXTERNAL_SERVICES.join(', ')})`);
   const nets = Object.keys(model?.networks ?? {}).filter((n) => n !== 'default');
   if (nets.length) problems.push(`${name}: renders networks ${nets.join(', ')} (only the default network)`);
-  const vols = Object.keys(model?.volumes ?? {}).filter((v) => DB_VOLUMES.includes(v) || String(model.volumes[v]?.name ?? '').match(/crewflow-db/));
+  // The H250 hand-over volume (crewflow-db-target) is not a bundled-db resource: only the data and CA volumes are.
+  const vols = Object.keys(model?.volumes ?? {}).filter((v) => DB_VOLUMES.includes(v) || /(^|_)crewflow-db-(data|ca)$/.test(String(model.volumes[v]?.name ?? '')));
   if (vols.length) problems.push(`${name}: renders the bundled-db volumes ${vols.join(', ')}`);
   for (const [svc, def] of Object.entries(services)) {
     if (Object.keys(def?.networks ?? {}).some((n) => n !== 'default')) problems.push(`${name}: ${svc} is on a network other than default`);
@@ -247,7 +263,11 @@ module.exports = {
   EXTERNAL_DB_PATH,
   PRODUCTION_PATH,
   EXTERNAL_SERVICES,
+  ADMIN_SERVICES,
   PINNED_BUNDLED_DB,
+  PROD_ADMIN_URL_LINE,
+  EXT_ADMIN_URL_LINE,
+  EXT_ADMIN_URL_VALUE,
   R6_LINE,
   transformProductionText,
   transformProductionDoc,

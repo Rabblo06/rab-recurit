@@ -94,8 +94,8 @@ services:
       WORKER_SCHEDULER: ${BQ_WORKER_SCHEDULER:-bullmq}
       WORKER_SCHEDULER_RECONCILE_SECONDS: '15'
     healthcheck:
-      # Jobs-only per-instance health (the provisioner role is off for this check only), as in production.
-      test: ['CMD', 'env', 'CREWFLOW_PROVISIONER_ENABLED=false', 'node', '/opt/crewflow-bundle/worker-bundle-health.cjs']
+      # Jobs-only per-instance health, as in production (this image's health script; no provisioner-off prefix since H250).
+      test: ['CMD', 'node', '/opt/crewflow-bundle/worker-bundle-health.cjs']
       interval: 10s
       timeout: 10s
       retries: 3

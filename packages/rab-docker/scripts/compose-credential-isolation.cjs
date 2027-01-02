@@ -31,38 +31,54 @@
  * opsRefusalChecks() is the pure part; compose-credential-isolation.ops.test.cjs proves each refusal.
  *
  * DB-SETUP (owner decisions D1 a / D4, T-2): the bundled database's superuser password, PG_DATABASE_PASSWORD, is a compose
- * interpolation value only. Rendered with a sentinel value (and PG_DATABASE_URL unset, so the bundled defaults are rendered),
+ * interpolation value only. Rendered with a sentinel value (and PG_DATABASE_URL empty, so the bundled default is rendered),
  * in every file: no service has a PG_DATABASE_PASSWORD key, and the sentinel appears only in the bundled `db` service's
- * POSTGRES_PASSWORD and in db-setup's bundled superuser URL. dbPasswordChecks() is the pure part.
- * Owner decision 2026-11-18 (Twenty's way): the bundled crewflow_owner password, PG_DATABASE_APP_PASSWORD (dev / QA:
- * CREWFLOW_DEV_DB_APP_PASSWORD / CREWFLOW_QA_DB_APP_PASSWORD), is a compose interpolation value only too: rendered with its
- * own sentinel, it appears ONLY inside PG_DATABASE_URL of db-setup, the API and the Worker, and no service has the key itself
- * (appPasswordChecks, pure).
+ * POSTGRES_PASSWORD and in db-setup's bundled superuser PG_DATABASE_URL. dbPasswordChecks() is the pure part.
  *
- * The files with a bundled `db` (production, dev, QA) are checked for the database-setup contract (dbSetupContractChecks,
- * pure; owner decision 2026-11-18, Twenty's way): a one-shot db-setup (entrypoint ./db-setup.sh after a healthy db, or in
- * production the wait-for-db wrapper with no depends_on (db-setup-wait.cjs, owner instruction 2026-11-18), restart "no", no
- * port, the CA read-only, no APP_SECRET) with PG_DATABASE_URL = a crewflow_owner URL (sslmode=verify-full); the
- * API and the Worker on ./api-prestart.sh / ./worker-start.sh (no compose init) with EXACTLY db-setup's PG_DATABASE_URL, no
- * other database URL in any variable, PG_ADMIN_URL pinned to "" and the CA read-only; the API waits for db-setup to
- * complete. No file carries a credential any more: the retired crewflow-db-target volume (db-setup's target + password
- * files) is refused in EVERY file, as a volume or as any mount at /run/crewflow/db-target (retiredTargetVolumeChecks). The
- * dev and QA `db` services must render EXACTLY as production's `db` (bundledDbParityChecks, pure): they are verbatim
- * copies, so a drift in either direction (TLS, authentication, hardening, image) fails here. db-setup, the API and the
- * Worker run one image.
+ * H250 (owner decision 2027-01-02, database setup the Twenty Helm way): ONE start-up job. db-setup receives the ADMIN URL
+ * (PG_DATABASE_URL: compose.env's value, or the bundled superuser URL) + APP_SECRET, waits for the database itself, creates
+ * crewflow_owner (its password derived from APP_SECRET), migrates, removes CREATEROLE, checks the posture and writes a
+ * CREDENTIAL-FREE hand-over (host, port, database, TLS; never a password) to the crewflow-db-target volume, then exits 0.
+ * rab-api / rab-worker start only after it succeeded (depends_on service_completed_successfully, the Compose initContainers),
+ * mount the hand-over read-only, build their own crewflow_owner URL from it + APP_SECRET, and pin PG_DATABASE_URL and
+ * PG_ADMIN_URL to "" (they never receive the admin URL). Retired: db-harden (merged into db-setup), the wait-for-db
+ * wrapper, PG_DATABASE_APP_PASSWORD (and dev / QA's CREWFLOW_*_DB_APP_PASSWORD), PG_ADMIN_URL as an input,
+ * PG_ADMIN_DIRECT_URL, PG_DATABASE_HOST / PORT / NAME, CREWFLOW_ROTATE_APP_PASSWORD, CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS.
+ * The retired inputs are PLANTED with sentinels, so a file that still interpolates one fails (retiredDbInputChecks,
+ * appPasswordChecks); APP_SECRET reaches exactly db-setup + the API + the Worker, one value (appSecretChecks).
+ *
+ * The files with a bundled `db` or db-setup (production, external-db, dev, QA) are checked for the H250 contract
+ * (dbSetupContractChecks, pure): db-setup runs exactly ./db-setup.sh (no wrapper, no command), restart "no", no port,
+ * 1000:1000 read-only, the CA read-only (none in external-db), APP_SECRET = the API's = the Worker's, PG_DATABASE_URL an
+ * ADMIN URL (never crewflow_owner; production / external-db: no depends_on and the committed bounded wait; dev / QA: after a
+ * healthy db); the API and the Worker on ./api-prestart.sh / ./worker-start.sh (no compose init), both URLs pinned "", no
+ * database URL anywhere in their definition, both waiting for db-setup. The hand-over volume (dbTargetVolumeChecks): declared,
+ * read-write on db-setup only, read-only on the API and the Worker, on no other service; nothing else at
+ * /run/crewflow/db-target. The dev and QA `db` services must render EXACTLY as production's `db` (bundledDbParityChecks):
+ * they are verbatim copies, so a drift in either direction (TLS, authentication, hardening, image) fails here. db-setup, the
+ * API and the Worker run one image.
+ *
+ * OWNER REQUIREMENT (H250): no admin URL value reaches the API or the Worker in ANY deploy variant (adminUrlReachChecks):
+ * DigitalOcean (image + digitalocean override), image, external-db, production, dev (docker-compose.yml) and QA are each
+ * rendered with `docker compose config` and fixture env files that put the admin URL in compose.env's PG_DATABASE_URL AND
+ * plant it in database.env / runtime.env (PG_DATABASE_URL, PG_ADMIN_URL). The check fails when the API / Worker carry any
+ * postgres URL whose login is not crewflow_owner, when PG_DATABASE_URL / PG_ADMIN_URL are not "", when an admin password
+ * reaches them, or when compose.env is an env_file (rendered: compose.env's marker key reaches them; raw: an env_file path).
+ *
  * Security review of F2 (pure parts, each with denial tests): the crewflow-db network and the two db volumes match
  * production's (internal; never external or custom-named); the committed db TEXT matches production's (rawDbTextParityChecks);
- * only db mounts the data volume (dbVolumeMountChecks); in dev and QA db-setup's two URLs are pinned to host `db` (the
- * crewflow_owner one also on server / worker) and the file never names production's PG_DATABASE_PASSWORD /
- * PG_DATABASE_APP_PASSWORD (nonProductionDbSetupChecks); and the db entrypoint takes the one-server-per-volume kernel lock
- * before anything else (dbServerLockChecks, M1).
+ * only db mounts the data volume (dbVolumeMountChecks); in dev and QA db-setup's admin URL is pinned to the bundled superuser
+ * at host `db` (no external-database mode), server / worker commit PG_DATABASE_URL and PG_ADMIN_URL as "" and a required
+ * APP_SECRET, and the file never names production's PG_DATABASE_PASSWORD or a retired app password
+ * (nonProductionDbSetupChecks); and the db entrypoint takes the one-server-per-volume kernel lock before anything else
+ * (dbServerLockChecks, M1).
  * COMPOSE SPLIT (owner decisions 2026-12-19, 3.1-3.4): production.yml (and image.yml) carry the bundled db through
  * `include: [docker-compose.bundled-db.yml]`, so the committed db TEXT the dev / QA copies are compared with is that file's
  * (and production.yml / image.yml have no db text of their own); every file is rendered with that file staged in the
  * throw-away project directory (compose resolves `include:` there). With the parser: every compose file of the repository
  * either has no include: or (image.yml, production.yml only) exactly [docker-compose.bundled-db.yml], and that file holds
  * only db and its data volume (compose-include.cjs). docker-compose.external-db.yml (OpenShip with your own database) is
- * checked like production (every credential rule, the db-setup contract with NO bundled CA mount and the wrapper required),
+ * checked like production (every credential rule, the db-setup contract with NO bundled CA mount and the self-wait required),
  * renders exactly its five services and nothing of the bundled db, and its parsed YAML equals production.yml's minus the
  * bundled db (compose-external-db.cjs).
  * Exit 0 = all checks passed, 1 = a check failed, 2 = docker compose is unavailable (CI must have it).
@@ -78,7 +94,8 @@ const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { dbSetupEntrypointForm, dbSetupStartProblems, WAIT_SECONDS_DEFAULT } = require('./db-setup-wait.cjs');
+const { WAIT_SECONDS_DEFAULT } = require('./db-setup-wait.cjs');
+const { dbSetupSelfWaitProblems } = require('./compose-owner-login.cjs');
 const { stageIncludedFiles, BUNDLED_DB_FILE, BUNDLED_DB_PATH, composeFilesInPackages, includeParseProblems, bundledDbParseProblems } = require('./compose-include.cjs');
 const { externalParseParityProblems, externalModelProblems } = require('./compose-external-db.cjs');
 
@@ -91,8 +108,37 @@ const OPS_SENTINEL_PASSWORD = 'SENTINEL-OPS-APP-PW-7c21de'; // gitleaks:allow (s
 const OPS_SENTINEL_APP_URL = `postgresql://crewflow_app:${OPS_SENTINEL_PASSWORD}@db-direct.example:5432/rab?sslmode=verify-full`;
 // DB-SETUP: the bundled db's superuser password (synthetic marker, not a credential).
 const DB_SENTINEL_PASSWORD = 'SENTINELDBPW0b7e41c9d2a8f3561e'; // gitleaks:allow (synthetic marker, not a credential)
-// Owner decision 2026-11-18: the bundled crewflow_owner password (synthetic marker, not a credential; URL-safe hex-like).
+// H250: the RETIRED crewflow_owner password inputs (PG_DATABASE_APP_PASSWORD, dev / QA's CREWFLOW_*_DB_APP_PASSWORD) are
+// still planted with this marker: the password is derived from APP_SECRET now, so the marker must reach NO service.
 const APP_SENTINEL_PASSWORD = 'SENTINELAPPPW7d2c90e1b4a6f8c35'; // gitleaks:allow (synthetic marker, not a credential)
+// H250: the operator's database ADMIN URL (DigitalOcean's doadmin: not superuser, CREATEROLE + CREATEDB). Synthetic.
+const ADMIN_SENTINEL_PASSWORD = 'SENTINELADMINPW3c91e7a0b5d2f84c'; // gitleaks:allow (synthetic marker, not a credential)
+const ADMIN_SENTINEL_URL = `postgresql://doadmin:${ADMIN_SENTINEL_PASSWORD}@db-direct.example:25060/crewflow?sslmode=verify-full`;
+// H250: APP_SECRET (db-setup, the API and the Worker derive the crewflow_owner password from it): 32+ characters. Synthetic.
+const APP_SECRET_SENTINEL = 'SENTINEL-APP-SECRET-5d0b7e2c-0123456789abcdef'; // gitleaks:allow (synthetic marker, not a credential)
+// db-setup's bundled superuser URL as production, dev and QA render it (the db password sentinel above).
+const BUNDLED_SETUP_URL = `postgresql://postgres:${DB_SENTINEL_PASSWORD}@db:5432/crewflow?sslmode=verify-full`;
+/** H250: the retired crewflow_owner password variables (planted, must reach nothing). */
+const RETIRED_APP_PASSWORD_KEYS = Object.freeze(['PG_DATABASE_APP_PASSWORD', 'CREWFLOW_DEV_DB_APP_PASSWORD', 'CREWFLOW_QA_DB_APP_PASSWORD']);
+// H250: a second admin-like URL, planted under the RETIRED names only (so a value that reaches a service names its source).
+const RETIRED_SENTINEL_PASSWORD = 'SENTINELRETIREDPW6b2e0d9a4c1f73'; // gitleaks:allow (synthetic marker, not a credential)
+const RETIRED_SENTINEL_URL = `postgresql://doadmin:${RETIRED_SENTINEL_PASSWORD}@retired-direct.example:25060/crewflow?sslmode=verify-full`;
+/**
+ * H250: the retired database inputs. None may reach a service with a value; only PG_ADMIN_URL / PG_ADMIN_DIRECT_URL may be
+ * PINNED to "" on the API and the Worker (the pin overrides a stale env-file value). Planted in the render environment.
+ */
+const RETIRED_DB_INPUTS = Object.freeze({
+  PG_ADMIN_URL: RETIRED_SENTINEL_URL,
+  PG_ADMIN_DIRECT_URL: RETIRED_SENTINEL_URL,
+  PG_DATABASE_ADMIN_URL: RETIRED_SENTINEL_URL,
+  CREWFLOW_BUNDLED_DB_ADMIN_URL: RETIRED_SENTINEL_URL,
+  PG_DATABASE_HOST: 'retired-host.example',
+  PG_DATABASE_PORT: '25061',
+  PG_DATABASE_NAME: 'retired_db_name',
+  CREWFLOW_ROTATE_APP_PASSWORD: 'retired-rotate',
+  CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS: '611',
+});
+const APP_EMPTY_PINS = Object.freeze(['PG_ADMIN_URL', 'PG_ADMIN_DIRECT_URL']);
 /** #506 security review L2: the password of the synthetic production REDIS_URL (32+ lower-case hex, the bundled rule). */
 const REDIS_SENTINEL_PASSWORD = '5e'.repeat(32);
 const OPS_ONLY_NAMES = ['CREWFLOW_OPS_RUN', 'PG_OPS_APP_DATABASE_URL', 'CREWFLOW_OPS_ACTOR_SOURCE', 'CREWFLOW_OPS_ACTOR_ID', 'CREWFLOW_OPS_CHANGE_REF'];
@@ -121,11 +167,14 @@ const FILES = [
 // Dummy values for every `${VAR:?}` the files require (never real secrets).
 const DUMMY_ENV = {
   CREWFLOW_IMAGE_TAG: `sha256:${'0'.repeat(64)}`,
-  QA_APP_SECRET: 'dummy-dummy-dummy-dummy-dummy-dummy',
+  // H250: APP_SECRET is db-setup's, the API's and the Worker's (one value; dev and QA have their own variable names).
+  APP_SECRET: APP_SECRET_SENTINEL,
+  QA_APP_SECRET: APP_SECRET_SENTINEL,
+  CREWFLOW_DEV_APP_SECRET: APP_SECRET_SENTINEL,
   // docker-compose.production.yml's REQUIRED list (x-crewflow-required-env, owner request 2026-11-12: OpenShip shows every
-  // variable). PG_DATABASE_URL is deliberately NOT set: db-setup then renders the bundled default admin URL, built from
-  // the PG_DATABASE_PASSWORD sentinel below, so its spread is checked (option A).
-  APP_SECRET: 'dummy-dummy-dummy-dummy-dummy-dummy',
+  // variable). PG_DATABASE_URL is deliberately EMPTY: db-setup then renders the bundled default admin URL, built from the
+  // PG_DATABASE_PASSWORD sentinel below (external-db requires it: renderEnvFor sets the admin sentinel there).
+  PG_DATABASE_URL: '',
   APP_URL: 'https://app.example.com',
   ACCOUNTS_URL: 'https://app.example.com',
   CORS_ORIGINS: 'https://app.example.com',
@@ -142,15 +191,19 @@ const DUMMY_ENV = {
   PG_DATABASE_PASSWORD: DB_SENTINEL_PASSWORD,
   CREWFLOW_DEV_DB_PASSWORD: DB_SENTINEL_PASSWORD,
   CREWFLOW_QA_DB_PASSWORD: DB_SENTINEL_PASSWORD,
-  // Owner decision 2026-11-18: the bundled crewflow_owner password (production's name and dev / QA's own), one sentinel.
-  PG_DATABASE_APP_PASSWORD: APP_SENTINEL_PASSWORD,
-  CREWFLOW_DEV_DB_APP_PASSWORD: APP_SENTINEL_PASSWORD,
-  CREWFLOW_QA_DB_APP_PASSWORD: APP_SENTINEL_PASSWORD,
+  // H250: the retired crewflow_owner password variables, planted: they must reach nothing (appPasswordChecks).
+  ...Object.fromEntries(RETIRED_APP_PASSWORD_KEYS.map((k) => [k, APP_SENTINEL_PASSWORD])),
+  // H250: the retired database inputs, planted: a file that still interpolates one fails (retiredDbInputChecks).
+  ...RETIRED_DB_INPUTS,
   // Owner decision 5a: the bundled Redis password of the local-build, QA and dev compose files, a synthetic marker.
   CREWFLOW_REDIS_PASSWORD: 'SENTINELREDISPW5a0c1e7b9d3f2468ac', // gitleaks:allow (synthetic marker, not a credential)
   // Owner answer H52 (2026-12-26): production's REDIS_URL (rab-api, rab-worker, and rab-redis, which hashes its password).
   REDIS_URL: `redis://crewflow:${REDIS_SENTINEL_PASSWORD}@rab-redis:6379`,
 };
+/** Per-file additions: docker-compose.external-db.yml REQUIRES the admin URL (there is no bundled default). */
+const renderEnvFor = (rel) => (rel === EXTERNAL_FILE ? { PG_DATABASE_URL: ADMIN_SENTINEL_URL } : {});
+/** This machine's own database / compose / secret variables never reach a render (the dummies above are the only input). */
+const strippedProcessEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(CREWFLOW_|COMPOSE_|PG_|APP_SECRET$|QA_APP_SECRET$|REDIS_URL$|DATABASE_URL)/i.test(k)));
 
 let failures = 0;
 const check = (ok, label) => {
@@ -158,7 +211,11 @@ const check = (ok, label) => {
   if (!ok) failures += 1;
 };
 
-function render(rel, exec = execFileSync) {
+/**
+ * Renders one committed (or test-copied) file with the gate's dummies. This machine's database / compose / secret variables
+ * are stripped first; `extraEnv` (a test seam: values a copied file interpolates, e.g. CREWFLOW_SECRETS_DIR) is added last.
+ */
+function render(rel, exec = execFileSync, extraEnv = {}) {
   // Project directory = a scratch copy location: env_file and `.env` resolve there, never against the real checkout.
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'compose-isolation-'));
   const project = path.join(tmp, 'rab-docker');
@@ -185,7 +242,7 @@ function render(rel, exec = execFileSync) {
     const out = exec(
       'docker',
       ['compose', '--project-directory', project, '-p', 'compose-isolation-check', '-f', path.join(REPO, rel), '--profile', '*', 'config', '--format', 'json'],
-      { env: { ...process.env, ...DUMMY_ENV, CREWFLOW_MIGRATION_DATABASE_URL: '', CREWFLOW_MIGRATION_APPROVED: '' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+      { env: { ...strippedProcessEnv(), ...DUMMY_ENV, ...renderEnvFor(rel), CREWFLOW_MIGRATION_DATABASE_URL: '', CREWFLOW_MIGRATION_APPROVED: '', ...extraEnv }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
     );
     return JSON.parse(out);
   } finally {
@@ -221,21 +278,19 @@ function opsRefusalChecks(rel, services, raw, { production = false } = {}) {
 
 /**
  * DB-SETUP: where the bundled db's superuser password may appear in one rendered model. Pure: [ok, label] pairs. Only the
- * `db` service's POSTGRES_PASSWORD and db-setup's superuser URL (production: CREWFLOW_BUNDLED_DB_ADMIN_URL; dev / QA: the
- * pinned PG_ADMIN_URL) may hold it; no service may have a PG_DATABASE_PASSWORD key; nothing else in any other service's
- * definition (health check, command, labels) holds it.
+ * `db` service's POSTGRES_PASSWORD and db-setup's superuser URL (H250: its PG_DATABASE_URL, the admin URL, in every file)
+ * may hold it; no service may have a PG_DATABASE_PASSWORD key; nothing else in any other service's definition (health
+ * check, command, labels) holds it.
  */
 function dbPasswordChecks(rel, services) {
   const out = [];
   for (const [name, svc] of Object.entries(services)) {
     const env = envOf(svc ?? {});
     out.push([!Object.prototype.hasOwnProperty.call(env, 'PG_DATABASE_PASSWORD'), `${rel}: ${name} has no PG_DATABASE_PASSWORD variable (a compose interpolation value only)`]);
-    // db-setup: production's bundled URL (CREWFLOW_BUNDLED_DB_ADMIN_URL), or dev / QA's pinned PG_ADMIN_URL (owner decision
-    // 2026-11-17: the admin URL is PG_ADMIN_URL; PG_DATABASE_URL is only ever crewflow_owner).
-    // db-harden (owner decision 2026-11-18, M1) holds exactly db-setup's database settings.
-    const allowedKeys = name === 'db' ? ['POSTGRES_PASSWORD'] : ADMIN_SERVICES.includes(name) ? ['CREWFLOW_BUNDLED_DB_ADMIN_URL', 'PG_ADMIN_URL'] : [];
+    // H250: db-setup's bundled superuser URL is its PG_DATABASE_URL (the one admin URL input) in production, dev and QA.
+    const allowedKeys = name === 'db' ? ['POSTGRES_PASSWORD'] : ADMIN_SERVICES.includes(name) ? ['PG_DATABASE_URL'] : [];
     const holders = Object.entries(env).filter(([k, v]) => String(v ?? '').includes(DB_SENTINEL_PASSWORD) && !allowedKeys.includes(k)).map(([k]) => k);
-    out.push([holders.length === 0, `${rel}: ${name} carries the bundled db's password only as db's POSTGRES_PASSWORD or the bundled admin URL of db-setup / db-harden${holders.length ? ` (found in ${holders.join(', ')})` : ''}`]);
+    out.push([holders.length === 0, `${rel}: ${name} carries the bundled db's password only as db's POSTGRES_PASSWORD or db-setup's bundled admin PG_DATABASE_URL${holders.length ? ` (found in ${holders.join(', ')})` : ''}`]);
     // Outside the environment (health check, command, entrypoint, labels): never, in any service.
     const rest = { ...(svc ?? {}) };
     delete rest.environment;
@@ -245,23 +300,27 @@ function dbPasswordChecks(rel, services) {
 }
 
 /**
- * The services that may hold the admin login: the one-shot db-setup, and the one-shot CREATEROLE hardening db-harden (owner
- * decision 2026-11-18, security review of PR #246, M1: the same image, entrypoint `./db-setup.sh harden`, db-setup's database
- * settings, NO depends_on, and nothing depends on it).
+ * H250: the ONE service that may hold the admin login: the one-shot db-setup (db-harden, the former CREATEROLE hardening of
+ * owner decision 2026-11-18 M1, is merged into it).
  */
-const ADMIN_SERVICES = Object.freeze(['db-setup', 'db-harden']);
+const ADMIN_SERVICES = Object.freeze(['db-setup']);
 const HARDEN_ENTRYPOINT = Object.freeze(['./db-setup.sh', 'harden']);
 
-/** The retired setup volume (PR #125 option 2): db-setup's target file and crewflow_owner password file. Never again. */
-const RETIRED_TARGET_VOLUME = 'crewflow-db-target';
-const RETIRED_TARGET_DIR = '/run/crewflow/db-target';
+/**
+ * H250: db-setup's CREDENTIAL-FREE hand-over volume (host, port, database, TLS settings; never a password): read-write on
+ * db-setup, read-only on the API and the Worker. It inverts the retired-volume rule of 2026-11-18 (PR #125 option 2 put the
+ * crewflow_owner password in it; H250 never writes a password: the services derive it from APP_SECRET).
+ */
+const DB_TARGET_VOLUME = 'crewflow-db-target';
+const DB_TARGET_DIR = '/run/crewflow/db-target';
 const DB_CA_DIR = '/run/crewflow/db-ca';
 const DB_URL_VALUE = /postgres(ql)?:\/\//i;
 const OWNER_LOGIN = 'crewflow_owner';
 const mountAt = (svc, target) => (svc?.volumes ?? []).find((v) => v && typeof v === 'object' && v.target === target);
+const normDir = (t) => String(t ?? '').replace(/\\/g, '/').replace(/\/{2,}/g, '/').replace(/\/+$/, '');
 const underTargetDir = (t) => {
-  const n = String(t ?? '').replace(/\\/g, '/').replace(/\/+$/, '');
-  return n === RETIRED_TARGET_DIR || n.startsWith(`${RETIRED_TARGET_DIR}/`);
+  const n = normDir(t);
+  return n === DB_TARGET_DIR || n.startsWith(`${DB_TARGET_DIR}/`);
 };
 /** The login and sslmode of a rendered URL value, or null when it is not a URL. Never returns the password. */
 function urlFacts(value) {
@@ -274,24 +333,63 @@ function urlFacts(value) {
 }
 
 /**
- * Owner decision 2026-11-18: where the bundled crewflow_owner password may appear in one rendered model (rendered with
- * APP_SENTINEL_PASSWORD). Pure: [ok, label] pairs. Only PG_DATABASE_URL of db-setup and of `runtimeNames` (the API and the
- * Worker) may hold it; no service has a PG_DATABASE_APP_PASSWORD (or dev / QA app-password) key; nothing outside a
- * service's environment holds it.
+ * H250: the crewflow_owner password is DERIVED from APP_SECRET (db-setup, the API and the Worker), never an input. The
+ * retired inputs (PG_DATABASE_APP_PASSWORD, dev / QA's CREWFLOW_*_DB_APP_PASSWORD) are planted with APP_SENTINEL_PASSWORD:
+ * no service has one of the keys, and the marker reaches NO service, in its environment or anywhere else. Pure: [ok, label].
+ * `runtimeNames` is kept for the callers (the rule is the same for every service now).
  */
-function appPasswordChecks(rel, services, runtimeNames) {
+function appPasswordChecks(rel, services, runtimeNames = []) {
+  void runtimeNames;
   const out = [];
-  const holdersAllowed = [...ADMIN_SERVICES, ...runtimeNames];
   for (const [name, svc] of Object.entries(services)) {
     const env = envOf(svc ?? {});
-    const keys = ['PG_DATABASE_APP_PASSWORD', 'CREWFLOW_DEV_DB_APP_PASSWORD', 'CREWFLOW_QA_DB_APP_PASSWORD'].filter((k) => Object.prototype.hasOwnProperty.call(env, k));
-    out.push([keys.length === 0, `${rel}: ${name} has no crewflow_owner password variable (a compose interpolation value only)${keys.length ? ` (found ${keys.join(', ')})` : ''}`]);
-    const allowedKeys = holdersAllowed.includes(name) ? ['PG_DATABASE_URL'] : [];
-    const holders = Object.entries(env).filter(([k, v]) => String(v ?? '').includes(APP_SENTINEL_PASSWORD) && !allowedKeys.includes(k)).map(([k]) => k);
-    out.push([holders.length === 0, `${rel}: ${name} carries the crewflow_owner password only inside PG_DATABASE_URL of db-setup, db-harden, ${runtimeNames.join(', ')}${holders.length ? ` (found in ${holders.join(', ')})` : ''}`]);
+    const keys = RETIRED_APP_PASSWORD_KEYS.filter((k) => Object.prototype.hasOwnProperty.call(env, k));
+    out.push([keys.length === 0, `${rel}: ${name} has no crewflow_owner password variable (H250: retired, the password is derived from APP_SECRET)${keys.length ? ` (found ${keys.join(', ')})` : ''}`]);
+    const holders = Object.entries(env).filter(([, v]) => String(v ?? '').includes(APP_SENTINEL_PASSWORD)).map(([k]) => k);
+    out.push([holders.length === 0, `${rel}: ${name} receives no retired crewflow_owner password input (H250: it is derived, never interpolated)${holders.length ? ` (found in ${holders.join(', ')})` : ''}`]);
     const rest = { ...(svc ?? {}) };
     delete rest.environment;
-    out.push([!JSON.stringify(rest).includes(APP_SENTINEL_PASSWORD), `${rel}: ${name} carries the crewflow_owner password nowhere outside its environment (health check, command, labels)`]);
+    out.push([!JSON.stringify(rest).includes(APP_SENTINEL_PASSWORD), `${rel}: ${name} carries a retired crewflow_owner password input nowhere outside its environment (health check, command, labels)`]);
+  }
+  return out;
+}
+
+/**
+ * H250: APP_SECRET reaches EXACTLY db-setup and the API / the Worker (`holders`), each with the one planted value (the three
+ * derive the same crewflow_owner password), and nothing else: no other service, no other key, nothing outside an
+ * environment. Pure: [ok, label] pairs; never prints the value.
+ */
+function appSecretChecks(rel, services, holders) {
+  const out = [];
+  for (const name of holders) {
+    out.push([String(envOf(services[name] ?? {}).APP_SECRET ?? '') === APP_SECRET_SENTINEL, `${rel}: ${name} receives the deploy's APP_SECRET (the planted value; H250: db-setup, the API and the Worker derive one crewflow_owner password from it)`]);
+  }
+  for (const [name, svc] of Object.entries(services)) {
+    const env = envOf(svc ?? {});
+    const allowedKeys = holders.includes(name) ? ['APP_SECRET'] : [];
+    const found = Object.entries(env).filter(([k, v]) => String(v ?? '').includes(APP_SECRET_SENTINEL) && !allowedKeys.includes(k)).map(([k]) => k);
+    out.push([found.length === 0, `${rel}: ${name} carries APP_SECRET only as APP_SECRET of ${holders.join(', ')}${found.length ? ` (found in ${found.join(', ')})` : ''}`]);
+    const rest = { ...(svc ?? {}) };
+    delete rest.environment;
+    out.push([!JSON.stringify(rest).includes(APP_SECRET_SENTINEL), `${rel}: ${name} carries APP_SECRET nowhere outside its environment (health check, command, labels)`]);
+  }
+  return out;
+}
+
+/**
+ * H250: the retired database inputs (RETIRED_DB_INPUTS, planted) reach no service with a value; PG_ADMIN_URL /
+ * PG_ADMIN_DIRECT_URL may only be PINNED to "" on the API and the Worker (`runtimeNames`), never on db-setup or another
+ * service. Pure: [ok, label] pairs (names only).
+ */
+function retiredDbInputChecks(rel, services, runtimeNames) {
+  const out = [];
+  const plantedValues = [...new Set(Object.values(RETIRED_DB_INPUTS))];
+  for (const [name, svc] of Object.entries(services)) {
+    const env = envOf(svc ?? {});
+    const bad = Object.keys(RETIRED_DB_INPUTS).filter((k) => Object.prototype.hasOwnProperty.call(env, k) && !(runtimeNames.includes(name) && APP_EMPTY_PINS.includes(k) && String(env[k] ?? '') === ''));
+    out.push([bad.length === 0, `${rel}: ${name} has no retired database input (H250: the admin URL is db-setup's PG_DATABASE_URL; only the API / Worker pin PG_ADMIN_URL / PG_ADMIN_DIRECT_URL to "")${bad.length ? ` (found ${bad.join(', ')})` : ''}`]);
+    const planted = Object.entries(env).filter(([, v]) => plantedValues.some((x) => String(v ?? '').includes(x))).map(([k]) => k);
+    out.push([planted.length === 0, `${rel}: ${name} receives no value of a retired database input (none is interpolated any more)${planted.length ? ` (found in ${planted.join(', ')})` : ''}`]);
   }
   return out;
 }
@@ -323,56 +421,98 @@ function redisUrlPasswordChecks(rel, services) {
 }
 
 /**
- * Owner decision 2026-11-18 (Twenty's way): the retired setup volume never comes back, in ANY file. Pure: [ok, label] pairs
- * over a rendered model: no top-level volume named (or keyed) crewflow-db-target, and no service mounts it or anything at
- * /run/crewflow/db-target (a volume, a bind or a tmpfs).
+ * H250: db-setup's credential-free hand-over volume in one rendered model. Pure: [ok, label] pairs. With a db-setup service
+ * (`writer`): the volume is declared (this project's own plain local volume: not external, no name override, no driver
+ * options) and no other volume is named like it; db-setup mounts it exactly once read-WRITE and each of `readers` (the API,
+ * the Worker) exactly once read-only, at exactly /run/crewflow/db-target; no other service mounts it; nothing else (a bind,
+ * another volume) is mounted and no tmpfs placed at / under that directory. Without db-setup (docker-compose.local-build.yml)
+ * nothing declares or mounts it. Labels name services only.
  */
-function retiredTargetVolumeChecks(rel, model) {
+function dbTargetVolumeChecks(rel, model, { writer = 'db-setup', readers = [] } = {}) {
+  const services = model?.services ?? {};
   const vols = model?.volumes && typeof model.volumes === 'object' ? model.volumes : {};
-  const named = Object.entries(vols).filter(([k, v]) => k === RETIRED_TARGET_VOLUME || String(v?.name ?? '').endsWith(RETIRED_TARGET_VOLUME)).map(([k]) => k);
-  const mounts = [];
-  for (const [name, svc] of Object.entries(model?.services ?? {})) {
-    for (const v of svc?.volumes ?? []) {
-      if (v && typeof v === 'object' && (v.source === RETIRED_TARGET_VOLUME || underTargetDir(v.target))) mounts.push(`${name} mounts ${v.source ?? '?'} at ${v.target ?? '?'}`);
-    }
-    const tmpfs = svc?.tmpfs === undefined || svc?.tmpfs === null ? [] : Array.isArray(svc.tmpfs) ? svc.tmpfs : [svc.tmpfs];
-    for (const t of tmpfs) if (underTargetDir(String(t).split(':')[0])) mounts.push(`${name} has a tmpfs at ${String(t).split(':')[0]}`);
+  const hasWriter = Boolean(services[writer]);
+  const out = [];
+  const decl = vols[DB_TARGET_VOLUME];
+  const aliases = Object.entries(vols).filter(([k, v]) => k !== DB_TARGET_VOLUME && String(v?.name ?? '').endsWith(DB_TARGET_VOLUME)).map(([k]) => k);
+  if (hasWriter) {
+    const project = model?.name;
+    const plain = Boolean(decl) && !decl.external
+      && (decl.name === undefined || decl.name === null || (Boolean(project) && String(decl.name) === `${project}_${DB_TARGET_VOLUME}`))
+      && (decl.driver === undefined || decl.driver === null || decl.driver === 'local')
+      && !(decl.driver_opts && Object.keys(decl.driver_opts).length);
+    out.push([plain, `${rel}: declares the ${DB_TARGET_VOLUME} hand-over as this project's own plain local volume (H250; not external, no name override, no driver options)`]);
+  } else {
+    out.push([!decl, `${rel}: declares no ${DB_TARGET_VOLUME} volume (no db-setup writes a hand-over here)`]);
   }
-  return [
-    [named.length === 0, `${rel}: declares no ${RETIRED_TARGET_VOLUME} volume (retired: no file carries a credential)${named.length ? ` (found ${named.join(', ')})` : ''}`],
-    [mounts.length === 0, `${rel}: no service mounts anything at ${RETIRED_TARGET_DIR} (retired setup volume)${mounts.length ? ` (${mounts.join('; ')})` : ''}`],
-  ];
+  out.push([aliases.length === 0, `${rel}: no other volume is named like ${DB_TARGET_VOLUME}${aliases.length ? ` (found ${aliases.join(', ')})` : ''}`]);
+  const problems = [];
+  for (const [name, svc] of Object.entries(services)) {
+    let mounts = 0;
+    for (const v of svc?.volumes ?? []) {
+      if (!v || typeof v !== 'object') continue;
+      const isVolume = v.type === 'volume' && v.source === DB_TARGET_VOLUME;
+      if (!isVolume && !underTargetDir(v.target)) continue;
+      if (!isVolume) { problems.push(`${name} mounts something other than the hand-over at ${normDir(v.target)}`); continue; }
+      mounts += 1;
+      if (normDir(v.target) !== DB_TARGET_DIR) problems.push(`${name} mounts it at ${normDir(v.target)}`);
+      if (hasWriter && name === writer) { if (v.read_only === true) problems.push(`${name} mounts it read-only (db-setup writes it)`); }
+      else if (hasWriter && readers.includes(name)) { if (v.read_only !== true) problems.push(`${name} mounts it read-write (only db-setup writes it)`); }
+      else problems.push(`${name} mounts it (only db-setup and the API / Worker may)`);
+    }
+    if (hasWriter && (name === writer || readers.includes(name)) && mounts !== 1) problems.push(`${name} mounts it ${mounts} times (exactly once)`);
+    const tmpfs = svc?.tmpfs === undefined || svc?.tmpfs === null ? [] : Array.isArray(svc.tmpfs) ? svc.tmpfs : [svc.tmpfs];
+    for (const t of tmpfs) if (underTargetDir(String(t).split(':')[0])) problems.push(`${name} has a tmpfs at ${normDir(String(t).split(':')[0])}`);
+  }
+  out.push([problems.length === 0, `${rel}: ${DB_TARGET_VOLUME} is read-write on db-setup, read-only on ${readers.join(' / ') || 'the API / Worker'}, on no other service, nothing else at ${DB_TARGET_DIR}${problems.length ? ` (${problems.join('; ')})` : ''}`]);
+  return out;
 }
+/** Former names (the retired-volume rule, inverted by H250). */
+const RETIRED_TARGET_VOLUME = DB_TARGET_VOLUME;
+const RETIRED_TARGET_DIR = DB_TARGET_DIR;
+const retiredTargetVolumeChecks = (rel, model, opts) => dbTargetVolumeChecks(rel, model, opts);
+void RETIRED_TARGET_VOLUME;
+void RETIRED_TARGET_DIR;
 
 /**
- * The database-setup contract in one rendered model (owner decision 2026-11-18, Twenty's way: twentyhq/twenty@eedb0a73
- * helm/twenty/templates/deployment-server.yaml:82-155, deployment-worker.yaml:81-88). Pure: [ok, label] pairs.
- * `runtimeNames` = [api, worker]. Labels name services and variables only, never a value.
+ * The H250 database-setup contract in one rendered model (owner decision 2027-01-02, the Twenty Helm way: Twenty's
+ * packages/twenty-docker/helm/twenty/templates/deployment-server.yaml wait-for-db + ensure-database-exists initContainers;
+ * pattern only, nothing copied). Pure: [ok, label] pairs. `runtimeNames` = [api, worker]. Options: `selfWait` (production,
+ * external-db: no depends_on, the committed bounded wait; dev / QA: after exactly a healthy db), `bundledCa` (false in
+ * external-db: no CA mount), `expectedSetupUrl` (the admin URL db-setup must render). `requireHarden` is accepted and ignored
+ * (db-harden is retired everywhere). Labels name services and variables only, never a value.
  */
-function dbSetupContractChecks(rel, services, [apiName, workerName], { requireHarden = false, bundledCa = true } = {}) {
+function dbSetupContractChecks(rel, services, [apiName, workerName], { selfWait, requireHarden = false, bundledCa = true, expectedSetupUrl } = {}) {
+  void requireHarden;
+  const waitsItself = selfWait ?? (rel === PRODUCTION_FILE || rel === EXTERNAL_FILE);
   // bundledCa false (docker-compose.external-db.yml, 3.4): no service mounts anything at the bundled db's CA directory.
   const caOk = (svc) => (bundledCa ? mountAt(svc, DB_CA_DIR)?.read_only === true : mountAt(svc, DB_CA_DIR) === undefined);
   const caLabel = bundledCa ? 'mounts the db CA read-only' : 'mounts no bundled db CA (there is no bundled db, 3.4)';
-  const wrapperRequired = rel === PRODUCTION_FILE || rel === EXTERNAL_FILE;
   const out = [];
   const setup = services['db-setup'];
-  out.push([Boolean(setup), `${rel}: has the one-shot db-setup service`]);
-  let setupUrl = null;
+  out.push([Boolean(setup), `${rel}: has the one-shot db-setup service (H250: the one start-up database job)`]);
+  let setupSecret = null;
   if (setup) {
-    // Owner instruction 2026-11-18 (Twenty's Helm wait-for-db): ./db-setup.sh directly (dev, QA: depends_on a healthy db), or
-    // the wait-for-db wrapper (the block of rab/db-setup.sh, then exec ./db-setup.sh) with NO depends_on (production: with
-    // CREWFLOW_BUNDLED_DB=0 there is no db container to depend on). Never anything else.
-    out.push([dbSetupEntrypointForm(setup.entrypoint) !== null && !setup.command, `${rel}: db-setup runs exactly ./db-setup.sh or exactly the wait-for-db wrapper (entrypoint, no command)`]);
+    out.push([JSON.stringify(setup.entrypoint ?? null) === JSON.stringify(['./db-setup.sh']) && !setup.command, `${rel}: db-setup runs exactly ./db-setup.sh (entrypoint, no command; H250: the wait-for-db wrapper is retired)`]);
     out.push([String(setup.restart ?? 'no') === 'no', `${rel}: db-setup restart is "no" (one-shot)`]);
     out.push([!(setup.ports ?? []).length, `${rel}: db-setup publishes no port`]);
-    const start = dbSetupStartProblems(services, { requireWait: wrapperRequired, renderedWait: WAIT_SECONDS_DEFAULT });
-    out.push([start.length === 0, `${rel}: db-setup waits for the database itself (wrapper, no depends_on${wrapperRequired ? ', required here' : ''}) or starts after a healthy db${start.length ? ` (${start.join('; ')})` : ''}`]);
+    if (waitsItself) {
+      const start = dbSetupSelfWaitProblems(services, { renderedWait: WAIT_SECONDS_DEFAULT });
+      out.push([start.length === 0, `${rel}: db-setup waits for the database itself (no depends_on, the committed bounded wait; with CREWFLOW_BUNDLED_DB=0 there is no db container)${start.length ? ` (${start.join('; ')})` : ''}`]);
+    } else {
+      const deps = setup.depends_on;
+      const onlyHealthyDb = Boolean(deps) && !Array.isArray(deps) && JSON.stringify(Object.keys(deps)) === JSON.stringify(['db']) && deps.db?.condition === 'service_healthy';
+      out.push([onlyHealthyDb, `${rel}: db-setup starts after exactly a healthy db (dev / QA always have the bundled db)`]);
+    }
     out.push([caOk(setup), `${rel}: db-setup ${caLabel}`]);
-    out.push([!Object.prototype.hasOwnProperty.call(setup.environment ?? {}, 'APP_SECRET'), `${rel}: db-setup has no APP_SECRET (never part of a database credential)`]);
+    setupSecret = envOf(setup).APP_SECRET;
+    out.push([typeof setupSecret === 'string' && setupSecret.length >= 32, `${rel}: db-setup has APP_SECRET (H250: it derives the crewflow_owner password from it; 32+ characters)`]);
     out.push([String(setup.user ?? '') === '1000:1000' && setup.read_only === true, `${rel}: db-setup runs as 1000:1000 with a read-only root`]);
-    setupUrl = envOf(setup).PG_DATABASE_URL;
+    const setupUrl = envOf(setup).PG_DATABASE_URL;
     const f = urlFacts(setupUrl);
-    out.push([Boolean(f) && f.login === OWNER_LOGIN && f.password && f.sslmode === 'verify-full', `${rel}: db-setup's PG_DATABASE_URL is a crewflow_owner URL with a password and sslmode=verify-full (the app login, never an admin URL)`]);
+    const adminOk = Boolean(f) && f.login !== OWNER_LOGIN && f.login !== '' && f.password && f.sslmode === 'verify-full' && (expectedSetupUrl === undefined || String(setupUrl) === expectedSetupUrl);
+    out.push([adminOk, `${rel}: db-setup's PG_DATABASE_URL is the ADMIN URL (never crewflow_owner; a password; sslmode=verify-full${expectedSetupUrl === undefined ? '' : '; the expected admin URL'})`]);
+    out.push([!Object.prototype.hasOwnProperty.call(envOf(setup), 'PG_ADMIN_URL'), `${rel}: db-setup has no PG_ADMIN_URL (H250: one admin URL input, PG_DATABASE_URL)`]);
   }
   for (const [name, entrypoint] of [[apiName, './api-prestart.sh'], [workerName, './worker-start.sh']]) {
     const svc = services[name];
@@ -380,19 +520,19 @@ function dbSetupContractChecks(rel, services, [apiName, workerName], { requireHa
     out.push([JSON.stringify(svc.entrypoint ?? null) === JSON.stringify([entrypoint]) && !svc.command, `${rel}: ${name} runs ${entrypoint} as PID 1 (entrypoint, no command)`]);
     out.push([svc.init !== true, `${rel}: ${name} has no compose init (${entrypoint} execs tini itself)`]);
     const env = envOf(svc);
-    out.push([setupUrl !== null && setupUrl !== undefined && String(setupUrl) !== '' && String(env.PG_DATABASE_URL ?? '') === String(setupUrl), `${rel}: ${name}'s PG_DATABASE_URL is exactly db-setup's (the crewflow_owner URL db-setup created or checked)`]);
-    const urls = Object.entries(env).filter(([k, v]) => k !== 'PG_DATABASE_URL' && DB_URL_VALUE.test(String(v ?? ''))).map(([k]) => k);
-    out.push([urls.length === 0, `${rel}: ${name} carries no other database URL in any variable${urls.length ? ` (found in ${urls.join(', ')})` : ''}`]);
-    out.push([Object.prototype.hasOwnProperty.call(env, 'PG_ADMIN_URL') && String(env.PG_ADMIN_URL ?? '') === '', `${rel}: ${name} pins PG_ADMIN_URL to "" (the admin login reaches db-setup only)`]);
+    for (const key of ['PG_DATABASE_URL', 'PG_ADMIN_URL']) {
+      out.push([Object.prototype.hasOwnProperty.call(env, key) && String(env[key] ?? '') === '', `${rel}: ${name} pins ${key} to "" (H250: the admin URL reaches db-setup only; ${name} builds its own crewflow_owner URL)`]);
+    }
+    const urls = Object.entries(env).filter(([, v]) => DB_URL_VALUE.test(String(v ?? ''))).map(([k]) => k);
+    out.push([urls.length === 0 && !DB_URL_VALUE.test(JSON.stringify(svc)), `${rel}: ${name} carries no database URL anywhere (environment, health check, command, labels)${urls.length ? ` (found in ${urls.join(', ')})` : ''}`]);
+    out.push([setupSecret !== null && setupSecret !== undefined && String(env.APP_SECRET ?? '') === String(setupSecret), `${rel}: ${name}'s APP_SECRET is exactly db-setup's (one crewflow_owner password)`]);
     out.push([caOk(svc), `${rel}: ${name} ${caLabel}`]);
+    out.push([svc.depends_on?.['db-setup']?.condition === 'service_completed_successfully', `${rel}: ${name} starts only after db-setup completed successfully (H250: the Compose initContainers)`]);
   }
-  if (services[apiName]) {
-    out.push([services[apiName].depends_on?.['db-setup']?.condition === 'service_completed_successfully', `${rel}: ${apiName} starts only after db-setup completed successfully`]);
-  }
-  // PG_ADMIN_URL with a value: db-setup and db-harden only.
-  const admins = Object.entries(services).filter(([n, svc]) => !ADMIN_SERVICES.includes(n) && String(envOf(svc ?? {}).PG_ADMIN_URL ?? '') !== '').map(([n]) => n);
-  out.push([admins.length === 0, `${rel}: only db-setup / db-harden have a PG_ADMIN_URL value${admins.length ? ` (found on ${admins.join(', ')})` : ''}`]);
-  out.push(...dbHardenContractChecks(rel, services, apiName, { required: requireHarden, bundledCa }));
+  // PG_ADMIN_URL with a value: nowhere (H250: retired as an input; only the "" pin on the API and the Worker).
+  const admins = Object.entries(services).filter(([, svc]) => String(envOf(svc ?? {}).PG_ADMIN_URL ?? '') !== '').map(([n]) => n);
+  out.push([admins.length === 0, `${rel}: no service has a PG_ADMIN_URL value (H250: retired)${admins.length ? ` (found on ${admins.join(', ')})` : ''}`]);
+  out.push(...dbHardenContractChecks(rel, services, apiName));
   // Security review I6: db-setup, the API and the Worker run ONE image (they cannot drift apart).
   const images = [setup, services[apiName], services[workerName]].map((s) => String(s?.image ?? ''));
   out.push([images[0] !== '' && images.every((i) => i === images[0]), `${rel}: db-setup, ${apiName} and ${workerName} run the same image`]);
@@ -400,40 +540,22 @@ function dbSetupContractChecks(rel, services, [apiName, workerName], { requireHa
 }
 
 /**
- * Owner decision 2026-11-18 (security review of PR #246, M1): the one-shot db-harden service in one rendered model. Pure:
- * [ok, label] pairs. `required`: the production file must have it; the dev / QA files may omit it (when present, the same
- * rules). It runs `./db-setup.sh harden` on db-setup's image, with EXACTLY db-setup's database settings (PG_ADMIN_URL,
- * PG_DATABASE_URL, CREWFLOW_BUNDLED_DB_ADMIN_URL), restart "no", no port, the CA read-only, no APP_SECRET, 1000:1000 with a
- * read-only root, and NO depends_on (it polls by itself; OpenShip drops conditions). No service may depend on it.
+ * H250: the one-shot db-harden (owner decision 2026-11-18, M1) is RETIRED: db-setup removes CREATEROLE itself in the same
+ * run. Pure: [ok, label] pairs: no db-harden service, no service depends on it, no service runs `./db-setup.sh harden`.
+ * The former options are accepted and ignored.
  */
-function dbHardenContractChecks(rel, services, apiName, { required = false, bundledCa = true } = {}) {
+function dbHardenContractChecks(rel, services, apiName, _options = {}) {
+  void _options;
   const out = [];
+  out.push([!services['db-harden'], `${rel}: has no db-harden service (H250: merged into db-setup, which removes CREATEROLE itself)`]);
   const waiters = Object.entries(services).filter(([, svc]) => {
     const deps = svc?.depends_on;
     return (Array.isArray(deps) ? deps : Object.keys(deps ?? {})).includes('db-harden');
   }).map(([n]) => n);
-  out.push([waiters.length === 0, `${rel}: no service depends on db-harden (it never blocks ${apiName} or the Worker)${waiters.length ? ` (found on ${waiters.join(', ')})` : ''}`]);
-  const h = services['db-harden'];
-  if (!h) {
-    if (required) out.push([false, `${rel}: has the one-shot db-harden service (owner decision 2026-11-18, M1)`]);
-    return out;
-  }
-  const setup = services['db-setup'] ?? {};
-  const env = envOf(h);
-  const setupEnv = envOf(setup);
-  out.push([JSON.stringify(h.entrypoint ?? null) === JSON.stringify(HARDEN_ENTRYPOINT) && !h.command, `${rel}: db-harden runs exactly ./db-setup.sh harden (entrypoint, no command)`]);
-  out.push([String(h.image ?? '') !== '' && String(h.image) === String(setup.image ?? ''), `${rel}: db-harden runs db-setup's image`]);
-  out.push([String(h.restart ?? 'no') === 'no', `${rel}: db-harden restart is "no" (one-shot)`]);
-  out.push([!(h.ports ?? []).length, `${rel}: db-harden publishes no port`]);
-  const deps = h.depends_on;
-  out.push([!deps || (Array.isArray(deps) ? deps.length === 0 : Object.keys(deps).length === 0), `${rel}: db-harden has no depends_on (it waits for the database and the ledger by itself)`]);
-  if (bundledCa) out.push([mountAt(h, DB_CA_DIR)?.read_only === true, `${rel}: db-harden mounts the db CA read-only`]);
-  else out.push([mountAt(h, DB_CA_DIR) === undefined, `${rel}: db-harden mounts no bundled db CA (there is no bundled db, 3.4)`]);
-  out.push([!Object.prototype.hasOwnProperty.call(env, 'APP_SECRET'), `${rel}: db-harden has no APP_SECRET`]);
-  out.push([String(h.user ?? '') === '1000:1000' && h.read_only === true, `${rel}: db-harden runs as 1000:1000 with a read-only root`]);
-  for (const key of ['PG_ADMIN_URL', 'PG_DATABASE_URL', 'CREWFLOW_BUNDLED_DB_ADMIN_URL']) {
-    out.push([Object.prototype.hasOwnProperty.call(env, key) === Object.prototype.hasOwnProperty.call(setupEnv, key) && String(env[key] ?? '') === String(setupEnv[key] ?? ''), `${rel}: db-harden's ${key} is exactly db-setup's`]);
-  }
+  out.push([waiters.length === 0, `${rel}: no service depends on db-harden (retired; ${apiName} and the Worker wait for db-setup)${waiters.length ? ` (found on ${waiters.join(', ')})` : ''}`]);
+  const commandText = (svc) => (Array.isArray(svc?.command) ? svc.command.map(String).join(' ') : String(svc?.command ?? ''));
+  const runners = Object.entries(services).filter(([, svc]) => JSON.stringify(svc?.entrypoint ?? null) === JSON.stringify(HARDEN_ENTRYPOINT) || commandText(svc).includes('db-setup.sh harden')).map(([n]) => n);
+  out.push([runners.length === 0, `${rel}: no service runs ./db-setup.sh harden (retired by H250)${runners.length ? ` (found on ${runners.join(', ')})` : ''}`]);
   return out;
 }
 
@@ -544,33 +666,33 @@ function dbVolumeMountChecks(rel, services) {
 }
 
 /**
- * Part F2 security review, L2-3 and L4 (and owner decision 2026-11-18): in a NON-production file db-setup's two URLs are
- * PINNED to the bundled db: PG_ADMIN_URL (the superuser) and PG_DATABASE_URL (crewflow_owner), never the `${PG_ADMIN_URL...}`
- * / `${PG_DATABASE_URL...}` interpolation production offers for your own database; both render with host exactly `db`, and
- * PG_DATABASE_URL's login is crewflow_owner. The API and the Worker (`runtimeNames`) carry the same pinned PG_DATABASE_URL
- * text. The file never interpolates production's PG_DATABASE_PASSWORD / PG_DATABASE_APP_PASSWORD (dev and QA have their own
- * hex-only variables). `rawDoc` is the parsed, uninterpolated YAML (comments are not part of it). Pure; labels never print a
- * value.
+ * Part F2 security review, L2-3 and L4, under H250: in a NON-production file db-setup's one admin URL (PG_DATABASE_URL) is
+ * PINNED to the bundled superuser at host `db` (never the `${PG_DATABASE_URL...}` / `${PG_ADMIN_URL...}` interpolation
+ * production offers for your own database), and db-setup has no PG_ADMIN_URL. The API and the Worker (`runtimeNames`) commit
+ * PG_DATABASE_URL and PG_ADMIN_URL as exactly "" and a REQUIRED APP_SECRET (`${...:?...}`), as db-setup does. The file never
+ * interpolates production's PG_DATABASE_PASSWORD or a retired crewflow_owner password variable. `rawDoc` is the parsed,
+ * uninterpolated YAML (comments are not part of it). Pure; labels never print a value.
  */
+const REQUIRED_INTERPOLATION = /^\$\{[A-Z0-9_]+:\?[^}]+\}$/;
 function nonProductionDbSetupChecks(rel, services, rawDoc, runtimeNames = []) {
   const out = [];
   const rawEnv = rawDoc?.services?.['db-setup']?.environment ?? {};
-  const pinned = (raw) => raw !== '' && !raw.includes('${PG_ADMIN_URL') && !raw.includes('${PG_DATABASE_URL');
-  const rawAdmin = String(rawEnv.PG_ADMIN_URL ?? '');
-  const rawApp = String(rawEnv.PG_DATABASE_URL ?? '');
-  out.push([pinned(rawAdmin), `${rel}: db-setup's PG_ADMIN_URL is pinned (no \${PG_ADMIN_URL} / \${PG_DATABASE_URL} interpolation: no external-database mode)`]);
-  out.push([pinned(rawApp), `${rel}: db-setup's PG_DATABASE_URL is pinned (no \${PG_ADMIN_URL} / \${PG_DATABASE_URL} interpolation: no external-database mode)`]);
-  const admin = urlFacts(services['db-setup']?.environment?.PG_ADMIN_URL);
-  out.push([admin?.host === 'db', `${rel}: db-setup's rendered PG_ADMIN_URL host is exactly db (the bundled database)`]);
-  const app = urlFacts(services['db-setup']?.environment?.PG_DATABASE_URL);
-  out.push([app?.host === 'db' && app?.login === OWNER_LOGIN, `${rel}: db-setup's rendered PG_DATABASE_URL is crewflow_owner at host db (the bundled database)`]);
+  const rawUrl = String(rawEnv.PG_DATABASE_URL ?? '');
+  out.push([rawUrl !== '' && !rawUrl.includes('${PG_ADMIN_URL') && !rawUrl.includes('${PG_DATABASE_URL'), `${rel}: db-setup's PG_DATABASE_URL is pinned to the bundled db (no \${PG_ADMIN_URL} / \${PG_DATABASE_URL} interpolation: no external-database mode)`]);
+  out.push([!Object.prototype.hasOwnProperty.call(rawEnv, 'PG_ADMIN_URL'), `${rel}: db-setup commits no PG_ADMIN_URL (H250: one admin URL input)`]);
+  const admin = urlFacts(services['db-setup']?.environment?.PG_DATABASE_URL);
+  out.push([admin?.host === 'db' && admin?.login === 'postgres', `${rel}: db-setup's rendered PG_DATABASE_URL is the bundled superuser (postgres) at host db`]);
+  out.push([REQUIRED_INTERPOLATION.test(String(rawEnv.APP_SECRET ?? '')), `${rel}: db-setup commits APP_SECRET as a required \${...:?...} interpolation`]);
   for (const name of runtimeNames) {
-    const raw = String(rawDoc?.services?.[name]?.environment?.PG_DATABASE_URL ?? '');
-    out.push([raw !== '' && raw === rawApp, `${rel}: ${name}'s committed PG_DATABASE_URL is db-setup's pinned crewflow_owner URL, word for word`]);
+    const env = rawDoc?.services?.[name]?.environment ?? {};
+    for (const key of ['PG_DATABASE_URL', 'PG_ADMIN_URL']) {
+      out.push([Object.prototype.hasOwnProperty.call(env, key) && String(env[key] ?? '') === '', `${rel}: ${name} commits ${key} as exactly "" (H250: it builds its own crewflow_owner URL)`]);
+    }
+    out.push([REQUIRED_INTERPOLATION.test(String(env.APP_SECRET ?? '')), `${rel}: ${name} commits APP_SECRET as a required \${...:?...} interpolation`]);
   }
   const text = JSON.stringify(rawDoc ?? {});
   out.push([!text.includes('${PG_DATABASE_PASSWORD'), `${rel}: never interpolates PG_DATABASE_PASSWORD (production's variable; this file has its own)`]);
-  out.push([!text.includes('${PG_DATABASE_APP_PASSWORD'), `${rel}: never interpolates PG_DATABASE_APP_PASSWORD (production's variable; this file has its own)`]);
+  for (const key of RETIRED_APP_PASSWORD_KEYS) out.push([!text.includes(`\${${key}`), `${rel}: never interpolates ${key} (H250: retired; the crewflow_owner password is derived from APP_SECRET)`]);
   return out;
 }
 
@@ -691,11 +813,13 @@ function main(options = {}) {
     for (const [ok, label] of opsRefusalChecks(rel, services, raw, { production })) check(ok, label);
     for (const [ok, label] of dbPasswordChecks(rel, services)) check(ok, label);
     for (const [ok, label] of appPasswordChecks(rel, services, runtimeNames)) check(ok, label);
+    for (const [ok, label] of retiredDbInputChecks(rel, services, runtimeNames)) check(ok, label);
     if (rel === PRODUCTION_FILE || rel === EXTERNAL_FILE) for (const [ok, label] of redisUrlPasswordChecks(rel, services)) check(ok, label);
-    for (const [ok, label] of retiredTargetVolumeChecks(rel, model)) check(ok, label);
+    for (const [ok, label] of dbTargetVolumeChecks(rel, model, { readers: runtimeNames })) check(ok, label);
     if (dbSetup) {
       const external = rel === EXTERNAL_FILE;
-      for (const [ok, label] of dbSetupContractChecks(rel, services, runtimeNames, { requireHarden: rel === PRODUCTION_FILE || external, bundledCa: !external })) check(ok, label);
+      for (const [ok, label] of appSecretChecks(rel, services, ['db-setup', ...runtimeNames])) check(ok, label);
+      for (const [ok, label] of dbSetupContractChecks(rel, services, runtimeNames, { selfWait: production, bundledCa: !external, expectedSetupUrl: external ? ADMIN_SENTINEL_URL : BUNDLED_SETUP_URL })) check(ok, label);
       for (const [ok, label] of dbVolumeMountChecks(rel, services)) check(ok, label);
       const text = fs.readFileSync(path.join(REPO, rel), 'utf8');
       if (external) {
@@ -778,8 +902,140 @@ function main(options = {}) {
       else check(services['rab-worker']?.environment?.CREWFLOW_PROVISIONER_ENABLED === 'true', `${rel}: rab-worker keeps CREWFLOW_PROVISIONER_ENABLED "true" (gate G2 not passed)`);
     }
   }
+  // OWNER REQUIREMENT (H250): no admin URL reaches the API or the Worker in any deploy variant.
+  for (const variant of ADMIN_REACH_VARIANTS) {
+    for (const [ok, label] of adminUrlReachChecks(variant, { exec, YAML })) check(ok, label);
+  }
   console.log(`[compose-isolation] ${failures === 0 ? 'all checks passed' : `${failures} check(s) failed`}`);
   return failures === 0 ? 0 : 1;
+}
+
+/**
+ * OWNER REQUIREMENT (H250): the deploy variants in which no admin URL may reach the API / the Worker. `files` relative to
+ * the repository (or absolute: a test's weakened copy); `runtime` = [api, worker]; `env`: extra compose.env values.
+ */
+const DO_FILE = 'packages/rab-docker/digitalocean/docker-compose.digitalocean.yml';
+const ADMIN_REACH_VARIANTS = Object.freeze([
+  { label: 'digitalocean (image + digitalocean override)', files: [IMAGE_FILE, DO_FILE], runtime: ['rab-api', 'rab-worker'], env: { CREWFLOW_BUNDLED_DB: '0' } },
+  { label: 'image', files: [IMAGE_FILE], runtime: ['rab-api', 'rab-worker'] },
+  { label: 'external-db', files: [EXTERNAL_FILE], runtime: ['rab-api', 'rab-worker'] },
+  { label: 'production', files: [PRODUCTION_FILE], runtime: ['rab-api', 'rab-worker'] },
+  { label: 'dev (docker-compose.yml)', files: ['packages/rab-docker/docker-compose.yml'], runtime: ['server', 'worker'] },
+  { label: 'qa', files: ['packages/rab-docker/docker-compose.qa.yml'], runtime: ['server', 'worker'] },
+]);
+/** A key only compose.env (the interpolation file) holds: if it reaches a service, compose.env was read as an env_file. */
+const COMPOSE_ENV_MARKER_KEY = 'CREWFLOW_COMPOSE_ENV_MARKER';
+const COMPOSE_ENV_MARKER = 'SENTINEL-COMPOSE-ENV-ONLY-8e1f4a'; // gitleaks:allow (synthetic marker, not a credential)
+const COMPOSE_ENV_FILE = /(^|[/\\])compose(\.[^/\\]*)?\.env$/;
+
+/**
+ * The fixture env files of one variant (the gate carries its own; nothing of this machine is read): compose.env (the
+ * interpolation file: every required value, the admin URL in PG_DATABASE_URL, the retired inputs planted, the marker), and
+ * in the secrets directory database.env / runtime.env, each with the admin URL PLANTED under PG_DATABASE_URL and
+ * PG_ADMIN_URL (a stale or misplaced entry must still not reach the API / Worker). Returns the text of each file.
+ */
+function adminReachFixtures(variant, secretsDir) {
+  const composeEnv = {
+    ...DUMMY_ENV,
+    PG_DATABASE_URL: ADMIN_SENTINEL_URL,
+    CREWFLOW_SECRETS_DIR: String(secretsDir).split(path.sep).join('/'),
+    CREWFLOW_REDIS_IMAGE: `redis@sha256:${'2'.repeat(64)}`,
+    CREWFLOW_REDIS_CONF: '/etc/crewflow/redis.conf',
+    [COMPOSE_ENV_MARKER_KEY]: COMPOSE_ENV_MARKER,
+    ...(variant.env ?? {}),
+  };
+  const planted = `PG_DATABASE_URL=${ADMIN_SENTINEL_URL}\nPG_ADMIN_URL=${ADMIN_SENTINEL_URL}\n`;
+  return {
+    'compose.env': `${Object.entries(composeEnv).map(([k, v]) => `${k}=${v}`).join('\n')}\n`,
+    'database.env': planted,
+    'runtime.env': `${planted}REDIS_URL=redis://crewflow:${REDIS_SENTINEL_PASSWORD}@rab-redis:6379\nCREWFLOW_AUDIT_SINK=stdout\n`,
+  };
+}
+
+/** Renders one variant with its fixtures (`docker compose --env-file compose.env config`). Test seam: `exec`. */
+function renderVariant(variant, exec = execFileSync) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'compose-admin-reach-'));
+  try {
+    const project = path.join(tmp, 'rab-docker');
+    const secrets = path.join(tmp, 'secrets');
+    fs.mkdirSync(project);
+    fs.mkdirSync(secrets);
+    stageIncludedFiles(project);
+    fs.mkdirSync(path.join(tmp, 'rab-server'));
+    fs.writeFileSync(path.join(tmp, 'rab-server', '.env'), '');
+    fs.writeFileSync(path.join(project, '.env'), '');
+    const fixtures = adminReachFixtures(variant, secrets);
+    const composeEnv = path.join(tmp, 'compose.env');
+    fs.writeFileSync(composeEnv, fixtures['compose.env'], { mode: 0o600 });
+    fs.writeFileSync(path.join(secrets, 'database.env'), fixtures['database.env'], { mode: 0o600 });
+    fs.writeFileSync(path.join(secrets, 'runtime.env'), fixtures['runtime.env'], { mode: 0o600 });
+    fs.writeFileSync(path.join(secrets, 'do-pg-ca.crt'), '', { mode: 0o600 });
+    const args = ['compose', '--env-file', composeEnv, '--project-directory', project, '-p', RENDER_PROJECT];
+    for (const f of variant.files) args.push('-f', path.isAbsolute(f) ? f : path.join(REPO, f));
+    args.push('--profile', '*', 'config', '--format', 'json');
+    return JSON.parse(exec('docker', args, { env: strippedProcessEnv(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 16 * 1024 * 1024 }));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+/** The decoded login of every postgres URL in a text (the JSON of a service); null = unparseable. Never the password. */
+function postgresUrlLogins(text) {
+  return [...String(text).matchAll(/postgres(?:ql)?:\/\/[^\s"'\\]*/gi)].map((m) => {
+    try { return decodeURIComponent(new URL(m[0]).username); } catch { return null; }
+  });
+}
+
+/**
+ * OWNER REQUIREMENT (H250), pure: [ok, label] pairs for one rendered variant. For each API / Worker service (`runtime`): it
+ * exists; PG_DATABASE_URL and PG_ADMIN_URL are present and exactly ""; every postgres URL anywhere in its definition logs in
+ * as crewflow_owner (none is expected at all: the "" pins); no admin password (the operator's, the bundled superuser's)
+ * reaches it; compose.env is not one of its env_files (rendered: compose.env's marker is absent; raw: no env_file path names
+ * a compose.env). `rawEnvFileNames` = {service: [env_file paths]} from the committed YAML of every file of the variant.
+ */
+function adminUrlReachProblems(label, model, runtime, rawEnvFileNames = {}) {
+  const out = [];
+  const services = model?.services ?? {};
+  for (const name of runtime) {
+    const svc = services[name];
+    out.push([Boolean(svc), `admin URL reach, ${label}: ${name} exists`]);
+    if (!svc) continue;
+    const env = envOf(svc);
+    for (const key of ['PG_DATABASE_URL', 'PG_ADMIN_URL']) {
+      out.push([Object.prototype.hasOwnProperty.call(env, key) && String(env[key] ?? '') === '', `admin URL reach, ${label}: ${name}'s ${key} is "" (H250: the admin URL reaches db-setup only)`]);
+    }
+    const text = JSON.stringify(svc);
+    const others = postgresUrlLogins(text).filter((l) => l !== OWNER_LOGIN);
+    out.push([others.length === 0, `admin URL reach, ${label}: ${name} carries no postgres URL whose login is not crewflow_owner${others.length ? ` (${others.length} found; logins not shown)` : ''}`]);
+    out.push([![ADMIN_SENTINEL_PASSWORD, DB_SENTINEL_PASSWORD, RETIRED_SENTINEL_PASSWORD].some((x) => text.includes(x)), `admin URL reach, ${label}: ${name} carries no admin password (the operator's, the bundled superuser's, or one planted under a retired name)`]);
+    const rawCompose = (rawEnvFileNames[name] ?? []).filter((f) => COMPOSE_ENV_FILE.test(String(f)));
+    out.push([!Object.prototype.hasOwnProperty.call(env, COMPOSE_ENV_MARKER_KEY) && !text.includes(COMPOSE_ENV_MARKER) && rawCompose.length === 0, `admin URL reach, ${label}: ${name} does not read compose.env as an env_file (it is only the interpolation file; it holds the admin URL)`]);
+  }
+  return out;
+}
+
+/** Renders one variant and runs adminUrlReachProblems on it. A render failure is a FAILED check. Test seams: exec, YAML. */
+function adminUrlReachChecks(variant, { exec = execFileSync, YAML = loadYamlParser() } = {}) {
+  let model;
+  try {
+    model = renderVariant(variant, exec);
+  } catch (error) {
+    const first = [ADMIN_SENTINEL_PASSWORD, DB_SENTINEL_PASSWORD, RETIRED_SENTINEL_PASSWORD].reduce((t, x) => t.split(x).join('***'), String(error.stderr ?? error.message).split('\n')[0]);
+    return [[false, `admin URL reach, ${variant.label}: docker compose config renders with the fixtures (${first})`]];
+  }
+  const names = {};
+  try {
+    for (const f of variant.files) {
+      const doc = YAML.parse(fs.readFileSync(path.isAbsolute(f) ? f : path.join(REPO, f), 'utf8'), { merge: true });
+      for (const [name, svc] of Object.entries(doc?.services ?? {})) {
+        const list = svc?.env_file === undefined || svc?.env_file === null ? [] : Array.isArray(svc.env_file) ? svc.env_file : [svc.env_file];
+        (names[name] ??= []).push(...list.map((e) => (typeof e === 'string' ? e : e?.path ?? '')));
+      }
+    }
+  } catch (error) {
+    return [[false, `admin URL reach, ${variant.label}: the committed YAML parses (${String(error.message).split('\n')[0]})`]];
+  }
+  return adminUrlReachProblems(variant.label, model, variant.runtime, names);
 }
 
 module.exports = {
@@ -793,6 +1049,27 @@ module.exports = {
   redisUrlPasswordChecks,
   REDIS_SENTINEL_PASSWORD,
   retiredTargetVolumeChecks,
+  dbTargetVolumeChecks,
+  DB_TARGET_VOLUME,
+  DB_TARGET_DIR,
+  appSecretChecks,
+  retiredDbInputChecks,
+  RETIRED_DB_INPUTS,
+  RETIRED_APP_PASSWORD_KEYS,
+  APP_SECRET_SENTINEL,
+  ADMIN_SENTINEL_PASSWORD,
+  ADMIN_SENTINEL_URL,
+  RETIRED_SENTINEL_PASSWORD,
+  RETIRED_SENTINEL_URL,
+  BUNDLED_SETUP_URL,
+  ADMIN_REACH_VARIANTS,
+  adminReachFixtures,
+  renderVariant,
+  adminUrlReachProblems,
+  adminUrlReachChecks,
+  postgresUrlLogins,
+  COMPOSE_ENV_MARKER_KEY,
+  COMPOSE_ENV_MARKER,
   dbSetupContractChecks,
   dbHardenContractChecks,
   ADMIN_SERVICES,
@@ -807,6 +1084,8 @@ module.exports = {
   PRODUCTION_FILE,
   BUNDLED_FILE,
   EXTERNAL_FILE,
+  IMAGE_FILE,
+  DO_FILE,
   DB_SENTINEL_PASSWORD,
   APP_SENTINEL_PASSWORD,
   render,

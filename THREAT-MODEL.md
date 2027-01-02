@@ -9628,6 +9628,12 @@ Reversal:   Upgrade / `resolutions` override (documented in "//resolutions") as 
 
 ## DB-SETUP the Twenty way: rab-api and rab-worker read PG_DATABASE_URL (crewflow_owner) from the environment (branch feat/twenty-style-db-url, owner instruction 2026-11-18; security review of PR #246: M1 owner decision, M2, L1-L4)
 
+> **Superseded in part by H250 (2027-01-02, the entry "H250: database setup is ONE start-up job").** The admin URL is now
+> db-setup's `PG_DATABASE_URL` (no `PG_ADMIN_URL`); `db-harden` is merged into db-setup; the crewflow_owner password is
+> derived from `APP_SECRET` (no `PG_DATABASE_APP_PASSWORD`, no `CREWFLOW_ROTATE_APP_PASSWORD`); and a `crewflow-db-target`
+> volume is back, holding only the database ADDRESS (no login, no password), read-only on rab-api and rab-worker. The text
+> below is kept as the record of the 2026-11-18 design.
+
 - **Change.** Replaces PR #125 option 2's credential files. rab-api and rab-worker read `PG_DATABASE_URL`, always the
   `crewflow_owner` URL (direct host, `sslmode=verify-full`), from their environment, as Twenty's server and worker read the
   app user's URL (`twentyhq/twenty@eedb0a73` `helm/twenty/templates/deployment-server.yaml:148-155`,
@@ -9679,6 +9685,10 @@ Reversal:   Upgrade / `resolutions` override (documented in "//resolutions") as 
   about a stale `target.json` no longer applies: there is no target file.
 
 ### TM-DB-6 (new, replaces TM-DB-2) — the crewflow_owner password is a platform environment value
+
+> **Superseded by H250 (2027-01-02).** No container definition holds a crewflow_owner password any more: rab-api and
+> rab-worker derive it in-process from `APP_SECRET` and the db-setup hand-over. The H250 SECURITY TRADE-OFF (the admin URL
+> in compose.env, interpolated into db-setup only) replaces this block. Kept below as the record.
 
 ```
 SECURITY TRADE-OFF (TM-DB-6)
@@ -18860,6 +18870,11 @@ Reversal:   unset the four variables.
 
 ## 2026-12-25 — One-URL plan §2 and §5, Stream 2 PR 3: one database URL, like Twenty; crewflow_owner set up on API start with a derived password (branch s2/one-url-bootstrap, stacked on s2/provisioner-role; owner review: roles, credentials, H41, H42)
 
+> **Superseded in part by H250 (2027-01-02).** The derived password and H41/H42 stay. But the admin URL no longer reaches
+> the API or the Worker: only the one-shot db-setup job receives it and runs the migrate child with it, and rab-api /
+> rab-worker refuse an admin login (exit 64). The trade-off below ("the admin URL now sits in the API and Worker
+> environment") no longer applies; see the H250 entry.
+
 - **What changed:** `PG_DATABASE_URL` may now be your provider's admin URL (one-URL mode,
   `database/owner-login/one-url.ts`). This applies only when its login is not crewflow_owner and not a Crewflow schema
   role, compared in any letter case. Every runtime entrypoint (API, Worker, scheduler registration, pending-migration
@@ -20483,6 +20498,148 @@ payslip was registered. That time is already shown as the document date and vers
   - `requestAsksToClose` token parsing (including `close, upgrade`).
 - **Not in this change:** the AI conversation stream (`ai-conversation.controller.ts`, `@Sse`) goes through the same Nest `SseStream`, so the same fix may be needed there (raised with the lead). The
   experiment's `rt-proxy.mjs` forwards hop-by-hop headers, which a real edge does not.
+
+## 2027-01-02 — H250: database setup is ONE start-up job, the Twenty Helm way; rab-api / rab-worker never receive the admin URL (owner decisions 2 Jan 05:55 and 06:00, Phase DB; PR #656; no SQL text change)
+
+- **What changes.**
+  - Before, there were two one-shot services, `db-setup` and `db-harden`. Now ONE one-shot job, `db-setup`, is the only
+    service that receives the database admin URL (compose.env `PG_DATABASE_URL`; for the bundled db compose builds the
+    superuser URL from `PG_DATABASE_PASSWORD`, bundled path only). It follows the Twenty Helm chart's start-up steps
+    (wait-for-db, then ensure-database-exists with the superuser secret):
+    1. It waits, bounded, until the database accepts connections.
+    2. It creates `crewflow_owner` if it is missing. The password is derived from `APP_SECRET` (HKDF-SHA256, #493), and
+       it is reset when it does not log in (H42).
+    3. It applies the migrations as `crewflow_owner` under the migration lock.
+    4. It removes CREATEROLE.
+    5. It checks the owner-login posture (db:doctor).
+    6. It writes ONE credential-free line to the `crewflow-db-target` volume: the database address
+       `postgresql://host:port/db?sslmode=...`, with no login and no password.
+    7. It exits 0. Running it again changes nothing.
+  - rab-api and rab-worker start only after it succeeded (`depends_on: db-setup: condition:
+    service_completed_successfully`, `restart: true`). `PG_DATABASE_URL` and `PG_ADMIN_URL` are pinned `""` on both.
+    Each entrypoint builds its own `crewflow_owner` URL from the read-only hand-over and the same `APP_SECRET`.
+  - rab-api never migrates (`DISABLE_DB_MIGRATIONS=true`). Its read-only pending-migration check exits 65 when the
+    schema is behind its code.
+- **Retired and refused:**
+  - `PG_DATABASE_APP_PASSWORD`, `PG_ADMIN_URL` and `PG_ADMIN_DIRECT_URL` as inputs;
+  - `PG_DATABASE_HOST` / `_PORT` / `_NAME`;
+  - `CREWFLOW_ROTATE_APP_PASSWORD`;
+  - the `db-harden` service.
+
+  A `crewflow_owner` made by hand (the old mode c) is no longer a compose mode. Its bootstrap-child scenarios stay as
+  live tests of the manual fallback.
+- **Supersedes:**
+  - the 2026-12-25 one-URL entry's trade-off ("the admin URL now sits in the API and Worker environment"). Since H250
+    the admin URL never reaches rab-api or rab-worker, and both refuse it (exit 64);
+  - TM-DB-6 (an operator-chosen crewflow_owner password in every container definition). Since H250 no container
+    definition holds a crewflow_owner password: it is derived in-process from `APP_SECRET`.
+
+### SECURITY TRADE-OFF (H250): the admin URL sits in compose.env on the host
+
+```
+SECURITY TRADE-OFF (H250)
+Decision:   the database admin URL (DigitalOcean: doadmin on the direct port 25060, sslmode=verify-full) is a compose.env
+            value on the host. Compose interpolates it into the one-shot db-setup job ONLY. compose.env is never an
+            env_file of any service. rab-api and rab-worker pin PG_DATABASE_URL and PG_ADMIN_URL to "", and their
+            entrypoints refuse an admin login (exit 64).
+Reason:     the owner's 05:55 decision: the operator sets only the admin URL and APP_SECRET, like Twenty's Helm chart, where
+            ensure-database-exists gets the superuser secret and the server gets only the app user's URL. The stricter
+            option would be a manual provider-side SQL step (the old mode c) or a secret store. The first was rejected as
+            the normal path (manual, error-prone). The second does not exist on the plain-Compose droplet.
+Risk:       anyone who can read compose.env on the host (root, or the account that runs docker compose) has the admin
+            login. So does anyone who can read db-setup's container definition while it exists (`docker inspect` of the
+            exited db-setup container, `docker compose config`). With it they can alter roles, policies and data.
+Mitigation: compose.env is root-only on the host (runbook); db-setup runs once per deploy and exits. The admin URL reaches no
+            long-running process: the gates render every variant (DO, image, external-db, production, dev, qa) with
+            the admin URL planted under every name, and fail if any value reaches rab-api or rab-worker, or if
+            compose.env appears as an env_file (compose-credential-isolation.cjs, 72 checks). The entrypoints and the
+            in-process guard refuse an admin URL (64). Fixed log lines never print a URL or password. The runtime login
+            is NOSUPERUSER / NOBYPASSRLS / NOCREATEDB / NOREPLICATION and NOCREATEROLE after setup, checked at every boot,
+            with FORCE RLS everywhere.
+Reversal:   a secret store that hands the admin URL only to the setup job (a Kubernetes Secret on an initContainer, or
+            Docker secrets), or the manual provider-side SQL path with no admin URL on the host at all.
+```
+
+### Other risks considered
+
+- **APP_SECRET also opens the database login.** This is not new: it was already so in #493 one-URL mode.
+  - Anyone who has `APP_SECRET` and can reach the database can log in as `crewflow_owner`. That login owns every table;
+    RLS is FORCED, but the owner can alter policies.
+  - `APP_SECRET` now sits in compose.env, not runtime.env. Compose interpolates it into db-setup, rab-api and
+    rab-worker as the same expression, and a gate asserts that it reaches no other service or key.
+  - Rotating `APP_SECRET` rotates the crewflow_owner password: the next db-setup run resets it (H42). It also
+    invalidates what `APP_SECRET` signs, for example printed venue QR codes (`rab-qr-token-v1`).
+- **A planted hand-over address.** The hand-over holds no credential. But rab-api and rab-worker send the derived
+  password to whatever host it names, so a planted address could send it to another server.
+  - Only someone who can write the volume can plant one: root on the host, or the db-setup container. Both already hold
+    the admin URL, which can do more.
+  - The gates keep the volume project-scoped and local, read-write on db-setup only, read-only on rab-api and rab-worker,
+    and on no other service.
+  - The image gate requires `/run/crewflow/db-target` to be empty in the image, so a baked-in file cannot seed a new
+    volume.
+  - The builder refuses a line with a login, a password, a role option, a pooler host, another scheme, a fragment or a
+    second line.
+  - Production TLS stays full verification (verify-full), so a planted host also needs a certificate trusted for its
+    name.
+- **Old and new processes during a migration.** `restart: true` on both `depends_on: db-setup` entries keeps C5
+  stop-then-start: when db-setup is recreated (a new image), Compose stops the old rab-api and rab-worker before
+  db-setup migrates.
+  - OpenShip ignores depends_on conditions. There the guarantee is the entrypoints' refusals:
+    - a missing or malformed hand-over (64);
+    - a crewflow_owner login that fails (28P01, 64);
+    - a schema behind the code (65);
+    - a failed cache bump (68).
+  - An old API running against a newer schema is the existing accepted expand-only case (C-1).
+- **Stale cached workspace metadata after an upgrade.** db-setup gets no Redis secret, so the migrate child cannot bump
+  the entity-cache epoch.
+  - Instead, rab-api bumps the allow-listed `entitycache` epoch at EVERY start (never on a one-off), after the pending
+    check and before serving (`scripts/api-start-cache-epoch.ts`).
+  - A failed or hung bump exits 68 and the API does not serve (fail closed). This is the old fatal rule for a changed
+    workspace block, now applied to every start.
+  - Consequence: rab-api does not start while REDIS_URL is set but Redis is unreachable.
+- **One-offs.** A `docker compose run --rm --no-deps rab-api ...` one-off runs only an allow-listed entry point:
+  - the owner CLI (`command/main.js` or `dist/command`);
+  - the read-only pending-migration check;
+  - the read-only BullMQ legacy-schedule check.
+
+  Anything else (a shell, another script, node flags) is refused (64) before anything runs, and the command is not
+  shown. A one-off builds its URL from the existing hand-over and is refused (64) when there is none. NODE_OPTIONS is
+  refused on a one-off too. This allow-list guards against mistakes; it is NOT a boundary against someone with Docker
+  access (`docker compose run --entrypoint sh rab-api` bypasses it), which is root-equivalent anyway.
+- **Security review of #656 (independent, pass with low findings).** LOW-2 fixed: a reused pre-2026-11-18
+  `crewflow-db-target` volume could still hold the old `owner-password` / `target.json`; db-setup now removes every entry
+  but the hand-over before it writes, and rab-api / rab-worker refuse (64) a hand-over directory holding anything else.
+  LOW-1 accepted: a planted hand-over address could make rab-api / rab-worker send the derived password to another host
+  whose certificate passes verify-full against the system trust store (no CA pinned, e.g. image.yml without
+  CREWFLOW_PG_CA_FILE). Only root on the host or the db-setup container can write the volume, and both already hold
+  APP_SECRET and the admin URL, so a MAC keyed from APP_SECRET would add nothing against them; db-setup rewrites the line
+  on every deploy; the DigitalOcean path pins the cluster CA. Revisit if another service ever mounts the volume.
+- **Exit 70 fails closed (found by the #656 shell tests).** db-setup, and api-prestart's dev/test migrate path, accepted a
+  migrate-child exit 70 (an upgrade command failed) that carried NO TWENTY_MIGRATE_RESULT line. Now a 70 is accepted only
+  when the relay has seen a verified result line (serve true, no failed migration, not a fresh install, a named failed
+  command); anything else is refused (66) and nothing is handed over.
+- **Open owner question (availability):** rab-api refuses to start (68) while Redis is unreachable (the cache bump fails
+  closed). One constant (`API_START_CACHE_BUMP_FAIL_CLOSED` in api-start-cache-epoch.ts) reverts it to "warn and serve".
+- **Stricter than Twenty, unchanged.** Twenty grants its app user ALL on its schemas. Here the runtime login keeps the
+  owner-login shape (NOSUPERUSER, NOBYPASSRLS, NOCREATEDB, no CREATEROLE after setup). FORCE RLS covers every table,
+  the five enforcement layers stay, and no grant, role or policy changes.
+- **SQL:** no text change. db-setup runs the reviewed owner-bootstrap and harden statements unchanged.
+- **Tests:**
+  - the compose gates and their tests, including the new "no admin URL reaches rab-api / rab-worker in any variant"
+    assertion and the `restart: true` rule;
+  - `verify-digitalocean.cjs`, `verify-image-compose.cjs` and the image gate;
+  - `run-prestart-shell-tests.cjs`:
+    - hand-over denials: missing, empty, unreadable, a directory, userinfo, a role option, a pooler host, another
+      scheme, two lines, over-long;
+    - admin-URL and non-owner refusals on rab-api, rab-worker and one-offs;
+    - db-setup refusals for every retired name;
+    - the one-off allow-list, 13e–13h;
+  - `db-target.spec.ts`, `one-url.spec.ts` (an admin login is refused in every runtime process) and
+    `api-start-cache-epoch.spec.ts` (bump, fatal failure, fatal timeout, no Redis).
+
+  Still to run before merge: the live PostgreSQL 16/17/18 run with a doadmin-like role (NOSUPERUSER, CREATEROLE,
+  CREATEDB): a fresh install, a second run that changes nothing, a wrong APP_SECRET refused (28P01), and the posture
+  goldens unchanged.
 
 ## 2027-01-02 — Fair job queue per organisation (recruit §9, owner directive 1 Jan 22:00 item 8; branch feat/fair-job-queue; no SQL)
 

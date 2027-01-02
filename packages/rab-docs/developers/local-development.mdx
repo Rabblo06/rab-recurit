@@ -24,7 +24,14 @@ yarn install
 
 ## 2. Start PostgreSQL and Redis
 
-**The whole stack in Docker.** `packages/rab-docker/docker-compose.yml` runs production's database setup and lifecycle, built from source: the bundled `db`, the one-shot `db-setup` (creates `crewflow_owner` with a random password kept in a volume), the API (migrates on start), a consume-only Worker, Redis and the hot-reload web console. Put `CREWFLOW_DEV_DB_PASSWORD=<openssl rand -hex 32>` in the git-ignored `packages/rab-docker/.env`, then create the database volume once and start:
+**The whole stack in Docker.** `packages/rab-docker/docker-compose.yml` runs production's database setup and lifecycle, built from source: the bundled `db`, the one-shot `db-setup` job, the API, a consume-only Worker, Redis and the hot-reload web console. `db-setup` waits for the database, creates `crewflow_owner` with a password derived from `APP_SECRET` (and resets it when it does not log in), applies the migrations, removes CREATEROLE, checks the posture, writes a credential-free hand-over and exits. The API and the Worker start only after it succeeded; the API never migrates. Put two values in the git-ignored `packages/rab-docker/.env`:
+
+- `CREWFLOW_DEV_DB_PASSWORD=<openssl rand -hex 32>`: the bundled database's superuser password (bundled path only; only `db` and `db-setup` receive it).
+- `CREWFLOW_DEV_APP_SECRET=<the same value as APP_SECRET in packages/rab-server/.env>`: 32 characters or more. The `crewflow_owner` password is derived from it, so a host-native run and the Docker stack log in the same way.
+
+`CREWFLOW_DEV_DB_APP_PASSWORD` is retired (H250): delete it if your `.env` still has it. The QA stack (`docker-compose.qa.yml`) works the same way: it reuses `QA_APP_SECRET`, and `CREWFLOW_QA_DB_APP_PASSWORD` is retired.
+
+Then create the database volume once and start:
 
 ```bash
 docker volume create crewflow_dev_db_data

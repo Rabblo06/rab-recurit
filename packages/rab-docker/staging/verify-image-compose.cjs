@@ -27,19 +27,20 @@
  * (since the compose split, owner decisions 2026-12-19 3.1, through the one allowed `include:` of
  * docker-compose.bundled-db.yml, resolved against the project directory, so every throw-away project directory here gets a
  * copy of it), and its definition (image, entrypoint, command, environment, volumes, network, health check and every H6 key) must be
- * IDENTICAL in the two files. Owner decision 2026-11-18 (Twenty's way): PG_DATABASE_URL is ALWAYS the crewflow_owner URL
- * (your own, or the bundled db's built from PG_DATABASE_APP_PASSWORD), and db-setup, rab-api and rab-worker receive the SAME
- * value (compose.env); PG_ADMIN_URL (an admin URL) is committed ONLY on the one-shot db-setup service; db-setup's database
- * environment, runtime keys, volumes and depends_on are identical in the two files; db-setup starts through the wait-for-db
- * wrapper with NO depends_on and nothing depends on db (owner instruction 2026-11-18, Twenty's Helm wait-for-db;
- * db-setup-wait.cjs). rab-api and rab-worker pin PG_ADMIN_URL
- * to the literal empty string, carry exactly db-setup's crewflow_owner PG_DATABASE_URL, and hold no OTHER postgres:// value
- * anywhere in their definition. No file carries a credential: the retired crewflow-db-target volume (and any mount at
- * /run/crewflow/db-target) is refused everywhere. Neither URL may come from an env file, and PG_DATABASE_APP_PASSWORD never
- * reaches a container; in the deployed model the --environment preflight applies compose-owner-login.cjs
- * dbSettingsProblems (the three modes, PG_DATABASE_PASSWORD exactly while the bundled db runs, sslmode require / verify-ca /
- * verify-full (all full verification), the login rules). A connection pooler is refused by db-setup's capability checks, never
- * by its address. Only the login part of a URL is ever read.
+ * IDENTICAL in the two files. H250 (owner decision 2027-01-02, ONE start-up job, the Twenty Helm way): db-setup is the ONLY
+ * service with a database URL: PG_DATABASE_URL is the ADMIN URL (your database's admin login, or the bundled db's superuser
+ * built from PG_DATABASE_PASSWORD), never crewflow_owner, with APP_SECRET; it starts as exactly ./db-setup.sh (its own
+ * bounded wait, NO depends_on), is a one-shot, reads database.env only and mounts the crewflow-db-target hand-over
+ * read-write. rab-api and rab-worker pin PG_DATABASE_URL and PG_ADMIN_URL to the literal empty string, hold NO postgres://
+ * value anywhere in their definition, carry db-setup's APP_SECRET (the same committed compose.env value), mount the
+ * hand-over read-only and start only after db-setup completed successfully; rab-api never migrates
+ * (DISABLE_DB_MIGRATIONS=true). No other service mounts the hand-over. The retired db-harden service, PG_ADMIN_URL /
+ * PG_ADMIN_DIRECT_URL / PG_DATABASE_APP_PASSWORD / PG_DATABASE_HOST / _PORT / _NAME / CREWFLOW_ROTATE_APP_PASSWORD /
+ * CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS / CREWFLOW_BUNDLED_DB_ADMIN_URL are refused with a value on every service. Neither
+ * PG_DATABASE_URL nor APP_SECRET may come from an env file (the committed value would silently override it); in the deployed
+ * model the --environment preflight checks db-setup's admin URL (not crewflow_owner, a password, sslmode require /
+ * verify-ca / verify-full, the bundled host exactly while the bundled db runs) and APP_SECRET's shape. Only the login part of
+ * a URL is ever read.
  *
  * Exit 0 = every check passed, 1 = a check failed, 2 = usage error or docker compose unavailable.
  * Never prints an environment value other than image references (which are not secrets).
@@ -51,10 +52,10 @@ const path = require('node:path');
 
 const REPO = path.resolve(__dirname, '../../..');
 // The bundled db's environment rules, one definition for the committed and the deployed model (PR #125 review, finding 6).
-const { bundledDbEnvironmentProblems, credentialMountProblems, topLevelVolumeProblems, strictSwitchProblems, dbSettingsProblems, DB_SETUP_DB_KEYS, ADMIN_URL_KEY, RETIRED_ADMIN_URL_KEYS, HARDEN_TIMEOUT_KEY, hardenTimeoutOk, AI_ENABLED_KEY, AI_ENABLED_EXPR, AI_ENABLED_DEFAULT } = require('../scripts/compose-owner-login.cjs');
+const { bundledDbEnvironmentProblems, credentialMountProblems, topLevelVolumeProblems, strictSwitchProblems, AI_ENABLED_KEY, AI_ENABLED_EXPR, AI_ENABLED_DEFAULT } = require('../scripts/compose-owner-login.cjs');
 const { pgCaFileProblem } = require('../scripts/pg-ca-pem.cjs');
 const { stageIncludedFiles, BUNDLED_DB_FILE } = require('../scripts/compose-include.cjs');
-const { dbSetupStartProblems, WAIT_SECONDS_KEY, WAIT_SECONDS_DEFAULT } = require('../scripts/db-setup-wait.cjs');
+const { WAIT_SECONDS_KEY, WAIT_SECONDS_DEFAULT, waitSecondsProblem } = require('../scripts/db-setup-wait.cjs');
 const VARIANT = path.join(REPO, 'packages/rab-docker/docker-compose.image.yml');
 const PRODUCTION = path.join(REPO, 'packages/rab-docker/docker-compose.production.yml');
 
@@ -221,25 +222,29 @@ const DB_SERVICE = 'db';
  * DB-SETUP PID 1 (lead decision 2026-11-12): each app service's ENTRYPOINT is its cleaning script (PID 1), which execs the
  * image's tini only once the environment is clean; no command, no compose init (docker-init at PID 1 keeps the admin URL).
  */
-const PID1_ENTRYPOINTS = Object.freeze({ 'rab-api': ['./api-prestart.sh'], 'rab-worker': ['./worker-start.sh'], 'db-setup': ['./db-setup.sh'], 'db-harden': ['./db-setup.sh', 'harden'] });
-/** The one-shot setup service (with db-harden, the only services with an admin URL). */
+const PID1_ENTRYPOINTS = Object.freeze({ 'rab-api': ['./api-prestart.sh'], 'rab-worker': ['./worker-start.sh'], 'db-setup': ['./db-setup.sh'] });
+/** The one-shot setup service (H250: the ONLY service with a database URL, the admin URL). */
 const DB_SETUP_SERVICE = 'db-setup';
-/**
- * The one-shot CREATEROLE hardening (owner decision 2026-11-18, security review of PR #246, M1): db-setup's image and database
- * settings, entrypoint `./db-setup.sh harden`, NO depends_on, and nothing depends on it.
- */
+/** The retired CREATEROLE hardening service (H250: merged into db-setup). Refused in every model. */
 const DB_HARDEN_SERVICE = 'db-harden';
-/** The services that may hold the admin URL (PG_ADMIN_URL with a value, the bundled superuser URL). */
-const ADMIN_SERVICES = Object.freeze([DB_SETUP_SERVICE, DB_HARDEN_SERVICE]);
-/** The retired setup volume (PR #125 option 2: db-setup's target and crewflow_owner password files). Never again. */
-const RETIRED_TARGET_VOLUME = 'crewflow-db-target';
-const RETIRED_TARGET_DIR = '/run/crewflow/db-target';
-/** The variable compose interpolates into the bundled PG_DATABASE_URL (owner decision 2026-11-18); never a container's. */
+/** The services that may hold the admin URL. */
+const ADMIN_SERVICES = Object.freeze([DB_SETUP_SERVICE]);
+const ADMIN_URL_KEY = 'PG_ADMIN_URL';
+/** H250: db-setup's credential-free hand-over (the database address only): rw on db-setup, ro on rab-api / rab-worker. */
+const TARGET_VOLUME = 'crewflow-db-target';
+const TARGET_DIR = '/run/crewflow/db-target';
+/** Retired by H250 (and earlier): refused with a value on every service, db-setup included. */
 const APP_PASSWORD_KEY = 'PG_DATABASE_APP_PASSWORD';
+const RETIRED_DB_KEYS = Object.freeze([ADMIN_URL_KEY, 'PG_ADMIN_DIRECT_URL', APP_PASSWORD_KEY, 'PG_DATABASE_HOST', 'PG_DATABASE_PORT',
+  'PG_DATABASE_NAME', 'CREWFLOW_ROTATE_APP_PASSWORD', 'CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS', 'CREWFLOW_BUNDLED_DB_ADMIN_URL', 'PG_DATABASE_ADMIN_URL']);
+/** db-setup's committed environment, compared between the two files (H250). */
+const DB_SETUP_ENV_KEYS = Object.freeze(['PG_DATABASE_URL', 'APP_SECRET', 'CREWFLOW_BUNDLED_DB', 'CREWFLOW_MIGRATION_APPROVAL_MODE']);
+/** The application secret's shape, as db-setup.sh and the entrypoints accept it. */
+const appSecretProblem = (v) => (String(v ?? '').length < 32 || /\s/.test(String(v ?? '')) ? 'APP_SECRET is not 32+ characters without whitespace' : null);
 /** db-setup keys that must be identical in the two files (besides RUNTIME_KEYS; the image differs only by its default). */
 const DB_SETUP_KEYS = [...RUNTIME_KEYS, 'networks', 'ports', 'profiles', 'build'];
-/** The six services of the committed files (anything else in a deployed model was added by an override). */
-const KNOWN_SERVICES = ['db', 'db-harden', 'db-setup', 'rab-api', 'rab-redis', 'rab-worker'];
+/** The five services of the committed files (anything else in a deployed model was added by an override). */
+const KNOWN_SERVICES = ['db', 'db-setup', 'rab-api', 'rab-redis', 'rab-worker'];
 const isPgUrlText = (v) => /postgres(ql)?:\/\//i.test(String(v ?? ''));
 /** The login of a URL value, or null when it is not a URL. Never returns the password. */
 const urlLogin = (value) => {
@@ -249,105 +254,91 @@ const urlLogin = (value) => {
     return null;
   }
 };
-const underRetiredTarget = (t) => {
+const underTarget = (t) => {
   const n = String(t ?? '').replace(/\\/g, '/').replace(/\/+$/, '');
-  return n === RETIRED_TARGET_DIR || n.startsWith(`${RETIRED_TARGET_DIR}/`);
+  return n === TARGET_DIR || n.startsWith(`${TARGET_DIR}/`);
 };
+const has = (o, k) => Object.prototype.hasOwnProperty.call(o ?? {}, k);
+const depNames = (deps) => (Array.isArray(deps) ? deps : Object.keys(deps ?? {}));
+const hasDeps = (deps) => depNames(deps).length > 0;
+/** The hand-over mounts of a service (the volume by name, or anything at /run/crewflow/db-target). */
+const targetMounts = (svc) => (svc?.volumes ?? []).filter((v) => v?.source === TARGET_VOLUME || underTarget(v?.target));
+const exactTargetMount = (mounts, readOnly) => mounts.length === 1 && mounts[0].type === 'volume' && mounts[0].source === TARGET_VOLUME
+  && String(mounts[0].target).replace(/\/+$/, '') === TARGET_DIR && (mounts[0].read_only === true) === readOnly;
 /**
- * Owner decision 2026-11-18 (Twenty's way), both models: db-setup, rab-api and rab-worker carry the SAME PG_DATABASE_URL, a
- * crewflow_owner URL; rab-api / rab-worker pin PG_ADMIN_URL to "" and hold no OTHER postgres:// value anywhere in their
- * definition; db-setup is a one-shot after a healthy db that rab-api waits for. The retired crewflow-db-target volume is
- * refused on every service, as a mount source or as anything at /run/crewflow/db-target (volume, bind or tmpfs).
+ * H250 (owner decision 2027-01-02, the Twenty Helm way), both models: db-setup, the ONE start-up job, holds the admin URL
+ * (PG_DATABASE_URL, never crewflow_owner) and APP_SECRET, starts as exactly ./db-setup.sh with NO depends_on (its own bounded
+ * wait) and mounts the hand-over read-write; rab-api and rab-worker pin PG_DATABASE_URL and PG_ADMIN_URL to "", hold no
+ * postgres:// value anywhere, carry db-setup's APP_SECRET, mount the hand-over read-only and wait for db-setup
+ * (service_completed_successfully). No other service mounts the hand-over or carries a database URL. Names only.
  */
 function optionAProblems(services, where = '', { renderedWait = WAIT_SECONDS_DEFAULT } = {}) {
   const out = [];
   const setup = services[DB_SETUP_SERVICE];
-  const setupUrl = setup ? envOf(setup).PG_DATABASE_URL : undefined;
+  const senv = envOf(setup);
   for (const name of ['rab-api', 'rab-worker']) {
     const svc = services[name];
     if (!svc) continue;
     const env = envOf(svc);
-    const url = env.PG_DATABASE_URL;
-    // Owner requirement 2026-11-17 + owner decision L-2: PG_ADMIN_URL pinned to the literal empty string (any value refused),
-    // never the retired name nor db-setup's bundled-db URL.
-    const admin = env[ADMIN_URL_KEY];
-    if (admin === undefined) out.push(`${name}: ${ADMIN_URL_KEY} is not pinned to ""${where} (an env-file value would reach it; owner decision L-2)`);
-    else if (String(admin) !== '') out.push(`${name}: has ${ADMIN_URL_KEY} with a value${where} (the database admin URL reaches db-setup / db-harden only; rab-api / rab-worker pin it to "")`);
-    for (const key of [...RETIRED_ADMIN_URL_KEYS, 'CREWFLOW_BUNDLED_DB_ADMIN_URL', APP_PASSWORD_KEY]) if (Object.prototype.hasOwnProperty.call(env, key)) out.push(`${name}: has ${key}${where} (compose / db-setup input only)`);
-    // The crewflow_owner URL, from compose.env: committed here (an env-file value never wins), the same as db-setup's.
-    if (url === undefined || String(url) === '') out.push(`${name}: PG_DATABASE_URL is not set in its environment${where} (the crewflow_owner URL, committed from compose.env)`);
-    else {
-      if (urlLogin(url) !== OWNER_LOGIN) out.push(`${name}: PG_DATABASE_URL does not log in as ${OWNER_LOGIN}${where} (it is always the app login, never an admin URL)`);
-      if (setup && String(url) !== String(setupUrl ?? '')) out.push(`${name}: PG_DATABASE_URL differs from db-setup's${where} (rab-api / rab-worker use exactly the crewflow_owner URL db-setup created or checked)`);
+    // Owner decision L-2 + H250: both URL names pinned to the literal empty string (an env-file value can never reach them).
+    for (const key of [ADMIN_URL_KEY, 'PG_DATABASE_URL']) {
+      if (!has(env, key)) out.push(`${name}: ${key} is not pinned to ""${where} (an env-file value would reach it; H250 / owner decision L-2)`);
+      else if (String(env[key]) !== '') out.push(`${name}: has ${key} with a value${where} (H250: the admin URL reaches db-setup only; rab-api / rab-worker build their crewflow_owner URL from the hand-over)`);
     }
-    const rest = { ...svc, environment: Object.fromEntries(Object.entries(env).filter(([k]) => k !== 'PG_DATABASE_URL')) };
-    if (isPgUrlText(JSON.stringify(rest))) out.push(`${name}: holds a postgres:// value outside PG_DATABASE_URL somewhere in its definition${where} (never a second database credential)`);
+    for (const key of RETIRED_DB_KEYS.filter((k) => k !== ADMIN_URL_KEY)) if (has(env, key) && String(env[key]) !== '') out.push(`${name}: has the retired ${key} with a value${where} (H250)`);
+    // Owner condition (b), H250: no admin URL value (or any database URL) reaches rab-api / rab-worker by ANY name or route.
+    if (isPgUrlText(JSON.stringify(svc))) out.push(`${name}: holds a postgres:// value somewhere in its definition${where} (H250: no database URL reaches rab-api / rab-worker, the admin URL least of all)`);
+    if (!has(env, 'APP_SECRET') || String(env.APP_SECRET) === '') out.push(`${name}: APP_SECRET is not committed in its environment${where} (H250: the compose.env value db-setup derives the crewflow_owner password from)`);
+    else if (setup && String(env.APP_SECRET) !== String(senv.APP_SECRET ?? '')) out.push(`${name}: APP_SECRET differs from db-setup's${where} (the crewflow_owner password would not match)`);
+    if (!exactTargetMount(targetMounts(svc), true)) out.push(`${name}: must mount the ${TARGET_VOLUME} volume READ-ONLY at ${TARGET_DIR}, once${where} (db-setup's hand-over)`);
+    if (svc.depends_on?.[DB_SETUP_SERVICE]?.condition !== 'service_completed_successfully') out.push(`${name}: does not wait for ${DB_SETUP_SERVICE} (service_completed_successfully)${where}`);
   }
   if (!setup) out.push(`${DB_SETUP_SERVICE}: missing${where} (the only service with an admin login)`);
   else {
     if (setup.restart !== 'no') out.push(`${DB_SETUP_SERVICE}: restart is not "no"${where} (a one-shot)`);
     if ((setup.ports ?? []).length) out.push(`${DB_SETUP_SERVICE}: publishes a port${where}`);
-    if (setupUrl === undefined || String(setupUrl) === '') out.push(`${DB_SETUP_SERVICE}: PG_DATABASE_URL is not set${where} (always the crewflow_owner URL)`);
-    else if (urlLogin(setupUrl) !== OWNER_LOGIN) out.push(`${DB_SETUP_SERVICE}: PG_DATABASE_URL does not log in as ${OWNER_LOGIN}${where} (an admin URL goes in ${ADMIN_URL_KEY})`);
-    if (Object.prototype.hasOwnProperty.call(envOf(setup), APP_PASSWORD_KEY)) out.push(`${DB_SETUP_SERVICE}: has ${APP_PASSWORD_KEY}${where} (compose interpolates it into PG_DATABASE_URL; never a container variable)`);
-    // Owner instruction 2026-11-18 (Twenty's Helm wait-for-db): the wait-for-db wrapper (db-setup-wait.cjs), NO depends_on,
-    // and rab-api never depends on db (with CREWFLOW_BUNDLED_DB=0 there is no db container; OpenShip skipped the dependent).
-    out.push(...dbSetupStartProblems(services, { requireWait: true, renderedWait, where }));
-    if (setup.image !== services['rab-api']?.image) out.push(`${DB_SETUP_SERVICE}: image differs from rab-api's${where} (O2: one image)`);
-    // APP_SECRET is never part of a database credential; db-setup never has it.
-    if (Object.prototype.hasOwnProperty.call(envOf(setup), 'APP_SECRET')) out.push(`${DB_SETUP_SERVICE}: has APP_SECRET${where} (never part of a database credential)`);
-  }
-  if (services['rab-api']?.depends_on?.[DB_SETUP_SERVICE]?.condition !== 'service_completed_successfully') out.push(`rab-api: does not wait for ${DB_SETUP_SERVICE} (service_completed_successfully)${where}`);
-  for (const [name, svc] of Object.entries(services)) {
-    // Owner decision 2026-11-18: no file carries a credential; the retired setup volume never comes back.
-    for (const v of svc.volumes ?? []) {
-      if (v.source === RETIRED_TARGET_VOLUME || underRetiredTarget(v.target)) out.push(`${name}: mounts ${v.source === RETIRED_TARGET_VOLUME ? RETIRED_TARGET_VOLUME : 'something'} at ${String(v.target ?? '')}${where} (the retired setup volume: no file carries a credential)`);
+    const url = senv.PG_DATABASE_URL;
+    if (url === undefined || String(url) === '') out.push(`${DB_SETUP_SERVICE}: PG_DATABASE_URL is not set${where} (H250: the admin URL)`);
+    else {
+      const login = urlLogin(url);
+      if (login === OWNER_LOGIN) out.push(`${DB_SETUP_SERVICE}: PG_DATABASE_URL logs in as ${OWNER_LOGIN}${where} (H250: it is the ADMIN URL; db-setup creates ${OWNER_LOGIN} with it)`);
+      else if (login === null || login === '' || NOT_THE_APP_LOGIN.includes(login)) out.push(`${DB_SETUP_SERVICE}: PG_DATABASE_URL is not an admin login${where}`);
     }
-    if (!['rab-api', 'rab-worker', ...ADMIN_SERVICES].includes(name) && Object.prototype.hasOwnProperty.call(envOf(svc), 'PG_DATABASE_URL')) out.push(`${name}: has PG_DATABASE_URL${where} (only db-setup, db-harden, rab-api and rab-worker)`);
-    if (!ADMIN_SERVICES.includes(name) && !['rab-api', 'rab-worker'].includes(name) && Object.prototype.hasOwnProperty.call(envOf(svc), ADMIN_URL_KEY)) out.push(`${name}: has ${ADMIN_URL_KEY}${where} (only db-setup and db-harden)`);
-    if (!['rab-api', 'rab-worker', DB_SETUP_SERVICE].includes(name) && Object.prototype.hasOwnProperty.call(envOf(svc), APP_PASSWORD_KEY)) out.push(`${name}: has ${APP_PASSWORD_KEY}${where} (compose interpolation only)`);
+    if (!has(senv, 'APP_SECRET') || String(senv.APP_SECRET) === '') out.push(`${DB_SETUP_SERVICE}: APP_SECRET is not set${where} (H250: the crewflow_owner password is derived from it)`);
+    for (const key of RETIRED_DB_KEYS) if (has(senv, key) && String(senv[key]) !== '') out.push(`${DB_SETUP_SERVICE}: has the retired ${key} with a value${where} (H250)`);
+    // H250: ./db-setup.sh directly (its own bounded wait, Twenty's Helm wait-for-db), NO depends_on: with your own database
+    // there is no db container, and OpenShip skipped a dependent of one.
+    if (stable(setup.entrypoint) !== stable(PID1_ENTRYPOINTS[DB_SETUP_SERVICE])) out.push(`${DB_SETUP_SERVICE}: entrypoint is not exactly ./db-setup.sh${where} (H250: its own bounded wait; no wrapper)`);
+    if (hasDeps(setup.depends_on)) out.push(`${DB_SETUP_SERVICE}: has depends_on (${depNames(setup.depends_on).join(', ')})${where}; it waits for the database itself`);
+    if (!has(senv, WAIT_SECONDS_KEY) || senv[WAIT_SECONDS_KEY] == null) out.push(`${DB_SETUP_SERVICE}: ${WAIT_SECONDS_KEY} is missing${where}`);
+    else if (renderedWait === null ? waitSecondsProblem(senv[WAIT_SECONDS_KEY]) !== null : String(senv[WAIT_SECONDS_KEY]) !== String(renderedWait)) out.push(`${DB_SETUP_SERVICE}: ${WAIT_SECONDS_KEY} is not the committed value${where}`);
+    if (!['none', 'token'].includes(String(senv.CREWFLOW_MIGRATION_APPROVAL_MODE ?? ''))) out.push(`${DB_SETUP_SERVICE}: CREWFLOW_MIGRATION_APPROVAL_MODE is not none or token${where} (H250: db-setup migrates; compose.env, default none)`);
+    if (setup.image !== services['rab-api']?.image) out.push(`${DB_SETUP_SERVICE}: image differs from rab-api's${where} (O2: one image)`);
+    if (!exactTargetMount(targetMounts(setup), false)) out.push(`${DB_SETUP_SERVICE}: must mount the ${TARGET_VOLUME} volume read-write at ${TARGET_DIR}, once${where} (the hand-over it writes)`);
+  }
+  if (depNames(services['rab-api']?.depends_on).includes(DB_SERVICE)) out.push(`rab-api: depends on db${where} (db-setup waits for the database; with CREWFLOW_BUNDLED_DB=0 there is no db container)`);
+  for (const [name, svc] of Object.entries(services)) {
+    if (!['rab-api', 'rab-worker', DB_SETUP_SERVICE].includes(name)) {
+      if (targetMounts(svc).length) out.push(`${name}: mounts ${TARGET_VOLUME} or something at ${TARGET_DIR}${where} (only db-setup, rab-api and rab-worker)`);
+      if (has(envOf(svc), 'PG_DATABASE_URL')) out.push(`${name}: has PG_DATABASE_URL${where} (only db-setup, and pinned "" on rab-api / rab-worker)`);
+      if (has(envOf(svc), ADMIN_URL_KEY)) out.push(`${name}: has ${ADMIN_URL_KEY}${where} (retired; pinned "" on rab-api / rab-worker only)`);
+      if (has(envOf(svc), APP_PASSWORD_KEY)) out.push(`${name}: has ${APP_PASSWORD_KEY}${where} (retired, H250)`);
+    }
   }
   out.push(...dbHardenProblems(services, where));
   return out;
 }
-const hasDeps = (deps) => (Array.isArray(deps) ? deps.length > 0 : Object.keys(deps ?? {}).length > 0);
 /**
- * Owner decision 2026-11-18 (security review of PR #246, M1), both models: the one-shot db-harden service. The only other
- * service with the admin login: db-setup's image (and rab-api's: O2), EXACTLY db-setup's database settings
- * (DB_SETUP_DB_KEYS), its own bounded wait (CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS, 60-7200, on no other service), restart "no",
- * no port, no profile, no APP_SECRET, production NODE_ENV / RAB_RUNTIME_ENV, uid 1000 with a read-only root, and NO
- * depends_on (it polls by itself; OpenShip drops conditions). No service may depend on it (it never blocks rab-api). Its
- * entrypoint is held by pid1Problems. Pure: names keys, never prints a value.
+ * H250: the one-shot CREATEROLE hardening is merged into db-setup (db-setup removes CREATEROLE after the migrations). The
+ * retired db-harden service, a dependency on it and its timeout variable are refused in every model. Names only.
  */
 function dbHardenProblems(services, where = '') {
   const out = [];
+  if (services[DB_HARDEN_SERVICE]) out.push(`${DB_HARDEN_SERVICE}: present${where} (H250: merged into db-setup, which removes CREATEROLE itself)`);
   for (const [name, svc] of Object.entries(services)) {
-    const deps = svc?.depends_on;
-    if ((Array.isArray(deps) ? deps : Object.keys(deps ?? {})).includes(DB_HARDEN_SERVICE)) out.push(`${name}: depends on ${DB_HARDEN_SERVICE}${where} (nothing waits for it; it never blocks rab-api or the Worker)`);
-    if (name !== DB_HARDEN_SERVICE && Object.prototype.hasOwnProperty.call(envOf(svc), HARDEN_TIMEOUT_KEY)) out.push(`${name}: has ${HARDEN_TIMEOUT_KEY}${where} (db-harden's own setting)`);
+    if (depNames(svc?.depends_on).includes(DB_HARDEN_SERVICE)) out.push(`${name}: depends on ${DB_HARDEN_SERVICE}${where} (retired, H250)`);
+    if (has(envOf(svc), 'CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS')) out.push(`${name}: has CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS${where} (retired with db-harden, H250)`);
   }
-  const h = services[DB_HARDEN_SERVICE];
-  if (!h) {
-    out.push(`${DB_HARDEN_SERVICE}: missing${where} (the one-shot CREATEROLE hardening, owner decision 2026-11-18 M1)`);
-    return out;
-  }
-  const setup = services[DB_SETUP_SERVICE] ?? {};
-  const env = envOf(h);
-  const senv = envOf(setup);
-  if (hasDeps(h.depends_on)) out.push(`${DB_HARDEN_SERVICE}: has depends_on${where} (it waits for the database and the ledger by itself)`);
-  if (h.restart !== 'no') out.push(`${DB_HARDEN_SERVICE}: restart is not "no"${where} (a one-shot)`);
-  if ((h.ports ?? []).length) out.push(`${DB_HARDEN_SERVICE}: publishes a port${where}`);
-  if ((h.profiles ?? []).length) out.push(`${DB_HARDEN_SERVICE}: has a profile${where} (it always runs)`);
-  if (!h.image || h.image !== setup.image || h.image !== services['rab-api']?.image) out.push(`${DB_HARDEN_SERVICE}: image differs from db-setup's or rab-api's${where} (O2: one image)`);
-  if (String(h.user ?? '') !== '1000:1000' || h.read_only !== true) out.push(`${DB_HARDEN_SERVICE}: does not run as 1000:1000 with a read-only root${where}`);
-  for (const key of DB_SETUP_DB_KEYS) {
-    const same = Object.prototype.hasOwnProperty.call(env, key) === Object.prototype.hasOwnProperty.call(senv, key) && String(env[key] ?? '') === String(senv[key] ?? '');
-    if (!same) out.push(`${DB_HARDEN_SERVICE}: ${key} is not db-setup's${where} (exactly db-setup's database settings)`);
-  }
-  if (!Object.prototype.hasOwnProperty.call(env, HARDEN_TIMEOUT_KEY)) out.push(`${DB_HARDEN_SERVICE}: ${HARDEN_TIMEOUT_KEY} is not set${where} (committed as \${${HARDEN_TIMEOUT_KEY}:-1200})`);
-  else if (!hardenTimeoutOk(env[HARDEN_TIMEOUT_KEY])) out.push(`${DB_HARDEN_SERVICE}: ${HARDEN_TIMEOUT_KEY} is not a whole number of seconds from 60 to 7200${where}`);
-  if (Object.prototype.hasOwnProperty.call(env, 'APP_SECRET')) out.push(`${DB_HARDEN_SERVICE}: has APP_SECRET${where} (never part of a database credential)`);
-  for (const key of ['NODE_ENV', 'RAB_RUNTIME_ENV']) if (String(env[key] ?? '') !== 'production') out.push(`${DB_HARDEN_SERVICE}: ${key} is not "production"${where}`);
   return out;
 }
 const hasCommand = (svc) => (Array.isArray(svc?.command) ? svc.command.length > 0 : svc?.command !== undefined && svc?.command !== null);
@@ -357,8 +348,7 @@ function pid1Problems(services, where = '') {
     const svc = services[name];
     if (!svc) continue;
     const script = entrypoint.join(' ');
-    // db-setup: the wait-for-db wrapper execs ./db-setup.sh as the same PID 1 (checked exactly by dbSetupStartProblems).
-    if (name !== DB_SETUP_SERVICE && stable(svc.entrypoint) !== stable(entrypoint)) out.push(`${name}: entrypoint is not exactly ${script}${where} (DB-SETUP PID 1)`);
+    if (stable(svc.entrypoint) !== stable(entrypoint)) out.push(`${name}: entrypoint is not exactly ${script}${where} (DB-SETUP PID 1)`);
     if (hasCommand(svc)) out.push(`${name}: has a command${where} (${script}, the entrypoint, takes none)`);
     if (svc.init === true) out.push(`${name}: init: true${where} (docker-init would be PID 1 with the admin URL)`);
   }
@@ -373,6 +363,7 @@ const SENTINEL_MIGRATOR_PW = 'SENTINEL-IMAGE-MIGRATOR-PW-5b1e'; // gitleaks:allo
 const SENTINEL_OPS_PW = 'SENTINEL-IMAGE-OPS-PW-93ad'; // gitleaks:allow (synthetic marker planted by this check)
 const SENTINEL_OWNER_PW = 'SENTINEL-IMAGE-OWNER-PW-c41d'; // gitleaks:allow (synthetic marker planted by this check)
 const SENTINEL_RUNTIME_REDIS_URL = 'redis://crewflow:sentinel-runtime-c41d@rab-redis:6379'; // gitleaks:allow (synthetic)
+const SENTINEL_RUNTIME_APP_SECRET = 'sentinel-runtime-app-secret-planted-in-runtime-env'; // gitleaks:allow (synthetic marker)
 const SENTINEL_DIGEST = `sha256:${'5e'.repeat(32)}`;
 /**
  * Interpolation values for docker-compose.production.yml's REQUIRED list (x-crewflow-required-env, `${KEY:?}`; owner request
@@ -383,12 +374,10 @@ const PRODUCTION_REQUIRED_DUMMIES = Object.freeze({
   // DB-SETUP: the bundled db's superuser password (mode a; both files' db and db-setup's bundled URL use it; owner decision
   // 2026-11-17: no `:?` any more, so the reference model also renders without it).
   PG_DATABASE_PASSWORD: 'dummy-production-required-db-password-0000',
-  // Owner decision 2026-11-18: the bundled crewflow_owner password (mode a), interpolated into PG_DATABASE_URL of db-setup,
-  // rab-api and rab-worker. Also not `:?` (your own database does not need it).
-  PG_DATABASE_APP_PASSWORD: 'dummy-production-required-app-password-0000',
   // Owner answer H52 (2026-12-26): docker-compose.production.yml's REDIS_URL (rab-redis builds its crewflow user from it).
   REDIS_URL: `redis://crewflow:${'0'.repeat(64)}@rab-redis:6379`,
-  APP_SECRET: 'dummy-production-required-app-secret',
+  // H250: a compose.env value, committed on db-setup, rab-api and rab-worker (the variant requires it too).
+  APP_SECRET: 'dummy-production-required-app-secret-00000000',
   APP_URL: 'https://app.example.com',
   ACCOUNTS_URL: 'https://app.example.com',
   CORS_ORIGINS: 'https://app.example.com',
@@ -474,8 +463,8 @@ function checkVariant(variant, production, variantFiles = variant) {
   const fail = (m) => problems.push(m);
   const services = variant?.services ?? {};
   const names = Object.keys(services).sort();
-  // O3 (owner decisions C1-C5): no rab-migrate; the API migrates on start.
-  const expected = ['db', 'db-harden', 'db-setup', 'rab-api', 'rab-redis', 'rab-worker'];
+  // O3 (owner decisions C1-C5): no rab-migrate. H250: db-setup migrates; db-harden is merged into it.
+  const expected = ['db', 'db-setup', 'rab-api', 'rab-redis', 'rab-worker'];
   if (stable(names) !== stable(expected)) fail(`services are ${names.join(',')}; expected exactly ${expected.join(',')}`);
   // PR #125 option A: db-setup is the same one-shot in both files, and the app services never hold a database URL.
   for (const pr of optionAProblems(services)) fail(pr);
@@ -486,7 +475,7 @@ function checkVariant(variant, production, variantFiles = variant) {
   for (const pr of credentialMountProblems(production?.services ?? {}, ' in docker-compose.production.yml', { redisUser: false })) fail(pr);
   for (const pr of topLevelVolumeProblems(variant)) fail(pr);
   for (const pr of topLevelVolumeProblems(production, ' in docker-compose.production.yml')) fail(pr);
-  // db-setup and db-harden (owner decision 2026-11-18, M1): each the same one-shot in both files.
+  // db-setup (H250: the one start-up job): the same one-shot in both files.
   for (const admin of ADMIN_SERVICES) {
     const vset = services[admin];
     const pset = production?.services?.[admin];
@@ -496,12 +485,13 @@ function checkVariant(variant, production, variantFiles = variant) {
       const bv = key === 'volumes' ? withoutCa(pset.volumes) : pset[key];
       if (stable(av) !== stable(bv)) fail(`${admin}.${key} differs from docker-compose.production.yml: ${stable(av)} vs ${stable(bv)}`);
     }
-    const envKeys = [...DB_SETUP_DB_KEYS, WAIT_SECONDS_KEY, 'NODE_ENV', 'RAB_RUNTIME_ENV', ...(admin === DB_HARDEN_SERVICE ? [HARDEN_TIMEOUT_KEY] : [])];
+    const envKeys = [...DB_SETUP_ENV_KEYS, WAIT_SECONDS_KEY, 'NODE_ENV', 'RAB_RUNTIME_ENV'];
     for (const key of envKeys) if (stable(envOf(vset)[key]) !== stable(envOf(pset)[key])) fail(`${admin}.environment.${key} differs from docker-compose.production.yml`);
     const deps = (x) => Object.fromEntries(Object.entries(x.depends_on ?? {}).map(([k, v]) => [k, v.condition]));
     if (stable(deps(vset)) !== stable(deps(pset))) fail(`${admin}.depends_on differs from docker-compose.production.yml`);
     const files = envFiles(admin).map(baseName);
-    // Twenty Helm model: database.env ONLY (the TLS settings); never runtime.env (no APP_SECRET, no runtime secret).
+    // Twenty Helm model: database.env ONLY (the TLS settings); never runtime.env (no runtime secret; APP_SECRET is committed
+    // from compose.env, H250).
     if (stable(files) !== stable(['database.env'])) fail(`${admin}: must read database.env only (got ${files.join(', ') || 'none'}; never runtime.env)`);
   }
   for (const pr of retiredOpsProblems(services)) fail(pr);
@@ -583,20 +573,27 @@ function checkVariant(variant, production, variantFiles = variant) {
     if (!redis.mem_limit) fail('rab-redis: no memory limit');
   }
 
-  // 7. Lifecycle (O3, owner decisions C1-C5, like Twenty): no release step. rab-api migrates on start without a token and
-  // registers the job schedulers; rab-worker never migrates, never registers them, and starts after a healthy API and Redis.
-  if (services['rab-migrate']) fail('rab-migrate: present (O3: the API migrates on start; there is no release step)');
+  // 7. Lifecycle (O3, owner decisions C1-C5, like Twenty; H250): no release step. db-setup migrates at every deploy (approval
+  // mode none by default, optionAProblems); rab-api never migrates (the read-only pending check, exit 65 when behind) and
+  // registers the job schedulers; rab-worker never migrates, never registers them, and starts after db-setup, a healthy API
+  // and Redis.
+  if (services['rab-migrate']) fail('rab-migrate: present (O3: db-setup migrates; there is no release step)');
   const api = envOf(services['rab-api']);
   const worker = envOf(services['rab-worker']);
-  if (api.CREWFLOW_MIGRATE_ON_START !== 'true') fail('rab-api: CREWFLOW_MIGRATE_ON_START is not "true" (O3 C1)');
-  if (!['none', 'token'].includes(String(api.CREWFLOW_MIGRATION_APPROVAL_MODE ?? ''))) fail('rab-api: CREWFLOW_MIGRATION_APPROVAL_MODE is not none or token (compose.env; default none)');
+  if (api.CREWFLOW_MIGRATE_ON_START === 'true') fail('rab-api: CREWFLOW_MIGRATE_ON_START is "true" (H250: db-setup migrates; the API never does)');
+  if (has(api, 'CREWFLOW_MIGRATION_APPROVAL_MODE')) fail('rab-api: commits CREWFLOW_MIGRATION_APPROVAL_MODE (H250: the approval mode is db-setup\'s; the API never migrates)');
   // Owner decision 2026-11-20: AI is operator-set, default OFF. The reference render sets no AI_ENABLED, so a committed
   // ${AI_ENABLED:-false} renders false; a literal "true" (or another default) does not.
   for (const name of ['rab-api', 'rab-worker']) {
     const v = envOf(services[name])[AI_ENABLED_KEY];
     if (String(v ?? '') !== AI_ENABLED_DEFAULT) fail(`${name}: ${AI_ENABLED_KEY} is not "${AI_ENABLED_DEFAULT}" when compose.env does not set it (commit ${AI_ENABLED_EXPR}: operator-set, default off)`);
   }
-  if (api.DISABLE_DB_MIGRATIONS === 'true' || api.DISABLE_CRON_JOBS_REGISTRATION === 'true') fail('rab-api: must migrate and register the job schedulers (O3 C1/C2)');
+  if (api.DISABLE_DB_MIGRATIONS !== 'true') fail('rab-api: DISABLE_DB_MIGRATIONS is not "true" (H250: db-setup migrates; the API only checks the schema is current)');
+  if (api.DISABLE_CRON_JOBS_REGISTRATION === 'true') fail('rab-api: must register the job schedulers (O3 C2)');
+  // H250: the Worker's health check is this image's script, without the retired provisioner-off env prefix (both files).
+  for (const [label, model] of [['', variant], [' in docker-compose.production.yml', production]]) {
+    if (JSON.stringify(model?.services?.['rab-worker']?.healthcheck ?? {}).includes('CREWFLOW_PROVISIONER_ENABLED')) fail(`rab-worker: the health check carries the retired CREWFLOW_PROVISIONER_ENABLED prefix${label} (H250)`);
+  }
   if (worker.DISABLE_DB_MIGRATIONS !== 'true' || worker.DISABLE_CRON_JOBS_REGISTRATION !== 'true') fail('rab-worker: DISABLE_DB_MIGRATIONS and DISABLE_CRON_JOBS_REGISTRATION must be "true" (O3 C1/C2)');
   for (const name of ['rab-api', 'rab-worker']) {
     for (const [key, want] of Object.entries(NOTIFICATION_DELIVERY)) {
@@ -641,11 +638,15 @@ function checkVariant(variant, production, variantFiles = variant) {
       // An env file's PG_DATABASE_URL (the sentinel planted in database.env) must never win over the committed value.
       if (value.includes(SENTINEL_OWNER_PW)) fail(`${name}: ${k} carries a value from an env file's PG_DATABASE_URL (the committed compose.env value must win)`);
     }
+    // H250: runtime.env's APP_SECRET (the sentinel) must never win over the committed compose.env value.
+    if (String(env.APP_SECRET ?? '') === SENTINEL_RUNTIME_APP_SECRET) fail(`${name}: APP_SECRET comes from an env file (H250: commit it from compose.env, the same value as db-setup's)`);
     for (const k of [...MIGRATION_AUTHORITY, ...OPS_ONLY, ...LEGACY_DB]) {
       if (Object.prototype.hasOwnProperty.call(env, k)) fail(`${name}: sets ${k}`);
     }
     if (svc.depends_on?.['rab-migrate']) fail(`${name}: depends on rab-migrate (O3: there is none)`);
   }
+  // H250: db-setup's committed admin URL must win over an env file's PG_DATABASE_URL (the database.env sentinel).
+  if (JSON.stringify(envOf(services[DB_SETUP_SERVICE])).includes(SENTINEL_OWNER_PW)) fail(`${DB_SETUP_SERVICE}: carries a value from an env file's PG_DATABASE_URL (the committed compose.env value must win)`);
   // Every service, not only the app services: nothing names the retired .env.ops or waits for a rab-ops.
   for (const [name, svc] of Object.entries(services)) {
     if (svc.depends_on?.['rab-ops']) fail(`${name}: depends on rab-ops`);
@@ -709,7 +710,7 @@ function addedServiceProblems(name, svc, where) {
   const [uid, gid] = user.split(':');
   // R3: a canonical decimal uid ("01000", "00", "0000" are refused, never normalised into an allowed value).
   if (!/^(0|[1-9]\d*)$/.test(uid ?? '') || Number(uid) === 0 || Number(uid) === 1000) {
-    out.push(`${name}: an added service must run as a numeric uid other than 0 and 1000${where} (user "${user}"; uid 1000 owns db-setup's password file)`);
+    out.push(`${name}: an added service must run as a numeric uid other than 0 and 1000${where} (user "${user}"; uid 1000 is the app's uid and owns db-setup's hand-over)`);
   }
   if (gid !== undefined && (!/^(0|[1-9]\d*)$/.test(gid) || Number(gid) === 0)) out.push(`${name}: an added service must not run with group 0 or a non-numeric group${where} (user "${user}")`);
   if (svc?.group_add !== undefined && !(Array.isArray(svc.group_add) && svc.group_add.length === 0)) out.push(`${name}: group_add on an added service${where} (never: disk, docker or root groups reach the host)`);
@@ -719,7 +720,7 @@ function addedServiceProblems(name, svc, where) {
   if (svc?.privileged) out.push(`${name}: an added service is privileged${where}`);
   for (const ns of ['pid', 'ipc', 'network_mode', 'userns_mode', 'uts', 'cgroup']) if (String(svc?.[ns] ?? '').startsWith('host')) out.push(`${name}: an added service uses the host ${ns}${where}`);
   if (Array.isArray(svc?.devices) && svc.devices.length) out.push(`${name}: an added service maps host devices${where}`);
-  // The bundled database's internal network: only db, db-setup, db-harden, rab-api and rab-worker are on it.
+  // The bundled database's internal network: only db, db-setup, rab-api and rab-worker are on it.
   if (Object.keys(svc?.networks ?? {}).includes('crewflow-db')) out.push(`${name}: an added service is on the bundled database's crewflow-db network${where}`);
   return out;
 }
@@ -745,7 +746,7 @@ function hostBindProblems(services, where, rootDir) {
       source = path.posix.normalize(source).replace(/\/+$/, '') || '/';
       const under = (dir) => source === dir || source.startsWith(`${dir}/`);
       if (root && (under(root) || root === source || root.startsWith(source === '/' ? '/' : `${source}/`))) {
-        out.push(`${name}: binds Docker's root directory, an ancestor or a descendant of it${where} (it reaches every volume, the crewflow_owner password file included)`);
+        out.push(`${name}: binds Docker's root directory, an ancestor or a descendant of it${where} (it reaches every volume, db-setup's hand-over included)`);
       }
       if (under('/run') || under('/var/run')) out.push(`${name}: binds a path under /run or /var/run${where} (runtime sockets and secrets)`);
       if (/\.sock$/.test(source) || /\.sock$/.test(String(v.target ?? ''))) out.push(`${name}: binds a socket (*.sock)${where}`);
@@ -796,19 +797,18 @@ function checkDeployment(merged, production, envFileKeys = {}, { dockerRoot = un
     if (Object.prototype.hasOwnProperty.call(envOf(svc), 'REDIS_URL')) fail(`${name}: REDIS_URL is committed in a compose file (enter it in the env file)`);
     for (const k of envFileKeys[name]?.unfilled ?? []) fail(`${name}: ${k} still holds a template <placeholder>`);
     if (envFileKeys[name] && !fromFiles.includes('REDIS_URL')) fail(`${name}: REDIS_URL is missing from its env file`);
-    // Owner decision 2026-11-18: PG_DATABASE_URL is a compose.env value (the same on db-setup, rab-api and rab-worker); an
-    // env file's value would be silently overridden, and the bundled db's passwords never belong in an env file.
-    if (fromFiles.includes('PG_DATABASE_URL')) fail(`${name}: PG_DATABASE_URL is set in an env file (set it in compose.env: db-setup, rab-api and rab-worker take the same value)`);
-    if (fromFiles.includes(APP_PASSWORD_KEY) || Object.prototype.hasOwnProperty.call(envOf(svc), APP_PASSWORD_KEY)) fail(`${name}: ${APP_PASSWORD_KEY} reaches the container (compose.env only)`);
-    // Owner requirement 2026-11-17: an env file of rab-api / rab-worker carrying PG_ADMIN_URL would hand them the admin URL.
-    for (const key of [ADMIN_URL_KEY, ...RETIRED_ADMIN_URL_KEYS]) if (fromFiles.includes(key)) fail(`${name}: ${key} is set in an env file (rab-api / rab-worker NEVER receive the admin URL; set PG_ADMIN_URL in compose.env, db-setup / db-harden only)`);
+    // H250: PG_DATABASE_URL (the admin URL) is a compose.env value for db-setup ONLY; an env file of rab-api / rab-worker
+    // carrying it (or any retired database name) would try to hand them a database credential, and APP_SECRET in an env file
+    // would be silently overridden by the committed compose.env value.
+    if (fromFiles.includes('PG_DATABASE_URL')) fail(`${name}: PG_DATABASE_URL is set in an env file (H250: the admin URL belongs in compose.env, db-setup only; rab-api / rab-worker build their crewflow_owner URL)`);
+    if (fromFiles.includes('APP_SECRET')) fail(`${name}: APP_SECRET is set in an env file (H250: set it in compose.env; the committed value would silently override it)`);
+    for (const key of RETIRED_DB_KEYS) if (fromFiles.includes(key)) fail(`${name}: ${key} is set in an env file (retired, H250; rab-api / rab-worker NEVER receive the admin URL)`);
     if (fromFiles.includes('PG_DATABASE_PASSWORD') || Object.prototype.hasOwnProperty.call(envOf(svc), 'PG_DATABASE_PASSWORD')) fail(`${name}: PG_DATABASE_PASSWORD reaches the container (compose.env only)`);
     for (const [k, login] of Object.entries(envFileKeys[name]?.dbUsers ?? {})) {
       if (NOT_THE_APP_LOGIN.includes(login)) fail(`${name}: ${k} logs in as "${login}" (a former separated login)`);
     }
   }
-  if (String(envOf(services['rab-api']).PG_DATABASE_URL ?? '') !== String(envOf(services['rab-worker']).PG_DATABASE_URL ?? '')) fail('PG_DATABASE_URL differs between rab-api and rab-worker in the deployed model');
-  // Owner decision 2026-11-18: one crewflow_owner URL on db-setup, rab-api and rab-worker; no admin URL on the app services.
+  // H250: the admin URL on db-setup only; rab-api / rab-worker pinned "", the hand-over, one APP_SECRET.
   for (const pr of optionAProblems(services, ' in the deployed model', { renderedWait: null })) fail(pr);
   for (const pr of credentialMountProblems(services, ' in the deployed model')) fail(pr);
   // Security re-review F2: an override may add services; none of them may run as root or as uid 1000 (the app's uid),
@@ -827,28 +827,31 @@ function checkDeployment(merged, production, envFileKeys = {}, { dockerRoot = un
   if (setup) {
     const fromFiles = envFileKeys[DB_SETUP_SERVICE]?.names ?? [];
     if (fromFiles.includes('PG_DATABASE_URL')) fail(`${DB_SETUP_SERVICE}: PG_DATABASE_URL is set in an env file (set it in compose.env; the committed default would silently override it)`);
-    for (const key of [ADMIN_URL_KEY, ...RETIRED_ADMIN_URL_KEYS]) if (fromFiles.includes(key)) fail(`${DB_SETUP_SERVICE}: ${key} is set in an env file (set PG_ADMIN_URL in compose.env; the committed value would silently override it)`);
-    if (fromFiles.includes('PG_DATABASE_PASSWORD') || Object.prototype.hasOwnProperty.call(envOf(setup), 'PG_DATABASE_PASSWORD')) fail(`${DB_SETUP_SERVICE}: PG_DATABASE_PASSWORD reaches the container (compose.env only)`);
-    if (fromFiles.includes(APP_PASSWORD_KEY)) fail(`${DB_SETUP_SERVICE}: ${APP_PASSWORD_KEY} reaches the container from an env file (compose.env only)`);
-    if (fromFiles.includes('APP_SECRET')) fail(`${DB_SETUP_SERVICE}: APP_SECRET reaches the container from an env file (db-setup reads database.env only)`);
+    for (const key of RETIRED_DB_KEYS) if (fromFiles.includes(key)) fail(`${DB_SETUP_SERVICE}: ${key} is set in an env file (retired, H250)`);
+    if (fromFiles.includes('PG_DATABASE_PASSWORD') || has(envOf(setup), 'PG_DATABASE_PASSWORD')) fail(`${DB_SETUP_SERVICE}: PG_DATABASE_PASSWORD reaches the container (compose.env only)`);
+    if (fromFiles.includes('APP_SECRET')) fail(`${DB_SETUP_SERVICE}: APP_SECRET is set in an env file (H250: set it in compose.env; the committed value would silently override it)`);
     for (const [k, login] of Object.entries(envFileKeys[DB_SETUP_SERVICE]?.dbUsers ?? {})) {
       if (NOT_THE_APP_LOGIN.includes(login)) fail(`${DB_SETUP_SERVICE}: ${k} logs in as "${login}" (a former separated login)`);
     }
-    // The three modes (owner decision 2026-11-18), the SAME rule as the compose.env lint (dbSettingsProblems): PG_DATABASE_URL
-    // only crewflow_owner; PG_ADMIN_URL never crewflow_owner; sslmode require / verify-ca / verify-full (a pooler is refused by
-    // db-setup's capability checks, never by address); PG_DATABASE_PASSWORD (inside
-    // db-setup's bundled URL) exactly while the bundled db runs.
+    // H250: the admin URL and APP_SECRET, the same rules as db-setup.sh (names and rules only, never a value). The bundled
+    // host `db` exactly while the bundled db runs; a password; full TLS verification.
     const senv = envOf(setup);
-    for (const key of DB_SETUP_DB_KEYS) if (!Object.prototype.hasOwnProperty.call(senv, key)) fail(`${DB_SETUP_SERVICE}: ${key} is missing in the deployed model`);
+    for (const key of [...DB_SETUP_ENV_KEYS, WAIT_SECONDS_KEY]) if (!has(senv, key)) fail(`${DB_SETUP_SERVICE}: ${key} is missing in the deployed model`);
     const bundled = String(services[DB_SERVICE]?.deploy?.replicas ?? 1) === '0' ? '0' : '1';
     if (String(senv.CREWFLOW_BUNDLED_DB ?? '1') !== bundled) fail(`${DB_SETUP_SERVICE}: CREWFLOW_BUNDLED_DB differs from db's replica count in the deployed model`);
-    let passwordSet = false;
-    try { passwordSet = new URL(String(senv.CREWFLOW_BUNDLED_DB_ADMIN_URL ?? '')).password !== ''; } catch { /* missing: reported above */ }
-    for (const msg of dbSettingsProblems({ adminUrl: senv[ADMIN_URL_KEY], appUrl: senv.PG_DATABASE_URL, bundled, passwordSet })) fail(`${DB_SETUP_SERVICE}: ${msg} (deployed model)`);
-    // Your own database: the crewflow_owner URL (and any admin URL) names a host other than the bundled db.
-    const hostOf = (u) => { try { return new URL(String(u ?? '')).hostname; } catch { return ''; } };
-    const hosts = [senv.PG_DATABASE_URL, senv[ADMIN_URL_KEY]].filter((u) => u !== undefined && String(u) !== '').map(hostOf);
-    ownDatabase = hosts.length > 0 && hosts.every((h) => h !== '' && h !== DB_SERVICE);
+    let admin = null;
+    try { admin = new URL(String(senv.PG_DATABASE_URL ?? '')); } catch { /* reported below */ }
+    if (!admin || !/^postgres(ql)?:$/.test(admin.protocol)) fail(`${DB_SETUP_SERVICE}: PG_DATABASE_URL is not a postgresql:// URL (deployed model)`);
+    else {
+      if (decodeURIComponent(admin.password) === '') fail(`${DB_SETUP_SERVICE}: PG_DATABASE_URL has no password (deployed model; for the bundled db set PG_DATABASE_PASSWORD)`);
+      if (!['require', 'verify-ca', 'verify-full'].includes(admin.searchParams.get('sslmode') ?? '')) fail(`${DB_SETUP_SERVICE}: PG_DATABASE_URL sslmode is not require, verify-ca or verify-full (deployed model)`);
+      if (bundled === '0' && admin.hostname === DB_SERVICE) fail(`${DB_SETUP_SERVICE}: CREWFLOW_BUNDLED_DB=0 but PG_DATABASE_URL still names the bundled host db (deployed model)`);
+      if (bundled === '1' && admin.hostname !== DB_SERVICE) fail(`${DB_SETUP_SERVICE}: PG_DATABASE_URL names your own database while the bundled db runs (set CREWFLOW_BUNDLED_DB=0; deployed model)`);
+    }
+    const why = appSecretProblem(senv.APP_SECRET);
+    if (why) fail(`${DB_SETUP_SERVICE}: ${why} (deployed model)`);
+    // Your own database: db-setup's admin URL names a host other than the bundled db.
+    ownDatabase = admin !== null && admin.hostname !== '' && admin.hostname !== DB_SERVICE;
     if (pset) {
       for (const key of DB_SETUP_KEYS) {
         const av = key === 'volumes' ? withoutCa(setup.volumes) : setup[key];
@@ -859,30 +862,7 @@ function checkDeployment(merged, production, envFileKeys = {}, { dockerRoot = un
       if (stable(deps(setup)) !== stable(deps(pset))) fail(`${DB_SETUP_SERVICE}.depends_on differs from docker-compose.production.yml in the deployed model`);
     }
   }
-  // Owner decision 2026-11-18 (M1): db-harden reads database.env only and takes its database settings from compose.env,
-  // exactly as db-setup (optionAProblems holds them equal); an override must not change its shape.
-  const harden = services[DB_HARDEN_SERVICE];
-  const phard = production?.services?.[DB_HARDEN_SERVICE];
-  if (harden) {
-    const fromFiles = envFileKeys[DB_HARDEN_SERVICE]?.names ?? [];
-    if (fromFiles.includes('PG_DATABASE_URL')) fail(`${DB_HARDEN_SERVICE}: PG_DATABASE_URL is set in an env file (set it in compose.env; the committed default would silently override it)`);
-    for (const key of [ADMIN_URL_KEY, ...RETIRED_ADMIN_URL_KEYS]) if (fromFiles.includes(key)) fail(`${DB_HARDEN_SERVICE}: ${key} is set in an env file (set PG_ADMIN_URL in compose.env; the committed value would silently override it)`);
-    if (fromFiles.includes(HARDEN_TIMEOUT_KEY)) fail(`${DB_HARDEN_SERVICE}: ${HARDEN_TIMEOUT_KEY} is set in an env file (set it in compose.env; the committed default would silently override it)`);
-    if (fromFiles.includes('PG_DATABASE_PASSWORD') || Object.prototype.hasOwnProperty.call(envOf(harden), 'PG_DATABASE_PASSWORD')) fail(`${DB_HARDEN_SERVICE}: PG_DATABASE_PASSWORD reaches the container (compose.env only)`);
-    if (fromFiles.includes(APP_PASSWORD_KEY)) fail(`${DB_HARDEN_SERVICE}: ${APP_PASSWORD_KEY} reaches the container from an env file (compose.env only)`);
-    if (fromFiles.includes('APP_SECRET')) fail(`${DB_HARDEN_SERVICE}: APP_SECRET reaches the container from an env file (db-harden reads database.env only)`);
-    for (const [k, login] of Object.entries(envFileKeys[DB_HARDEN_SERVICE]?.dbUsers ?? {})) {
-      if (NOT_THE_APP_LOGIN.includes(login)) fail(`${DB_HARDEN_SERVICE}: ${k} logs in as "${login}" (a former separated login)`);
-    }
-    if (phard) {
-      for (const key of DB_SETUP_KEYS) {
-        const av = key === 'volumes' ? withoutCa(harden.volumes) : harden[key];
-        const bv = key === 'volumes' ? withoutCa(phard.volumes) : phard[key];
-        if (stable(av) !== stable(bv)) fail(`${DB_HARDEN_SERVICE}.${key} differs from docker-compose.production.yml in the deployed model`);
-      }
-      if (hasDeps(harden.depends_on)) fail(`${DB_HARDEN_SERVICE}.depends_on is added in the deployed model (it has none)`);
-    }
-  }
+  // H250: db-harden is retired (optionAProblems -> dbHardenProblems refuses it in the deployed model too).
   // DB-SETUP: the bundled db as committed (an override must not weaken it), and the Worker wrapper.
   const ddb = services[DB_SERVICE];
   const pdb = production?.services?.[DB_SERVICE];
@@ -894,13 +874,16 @@ function checkDeployment(merged, production, envFileKeys = {}, { dockerRoot = un
     const withoutReplicas = (d) => { const { replicas: _r, ...rest } = d ?? {}; return rest; };
     if (stable(withoutReplicas(ddb.deploy)) !== stable(withoutReplicas(pdb.deploy))) fail(`${DB_SERVICE}.deploy is overridden in the deployed model (only deploy.replicas may differ)`);
     const replicas = ddb.deploy?.replicas;
-    if (!(replicas === 1 || (replicas === 0 && ownDatabase))) fail(`${DB_SERVICE}.deploy.replicas is ${replicas === undefined ? 'unset' : replicas} (only 1, or 0 with your own database in PG_DATABASE_URL and any PG_ADMIN_URL)`);
+    if (!(replicas === 1 || (replicas === 0 && ownDatabase))) fail(`${DB_SERVICE}.deploy.replicas is ${replicas === undefined ? 'unset' : replicas} (only 1, or 0 with your own database's admin URL in PG_DATABASE_URL)`);
     // PR #125 review, finding 6: the deployed db's environment holds the real password, so it is not compared with the
     // reference render; it is checked against the same rules as the committed one (names and rules only, never a value).
     // Owner decision 2026-11-17: the password is required only while the bundled db runs (replicas 1).
     // Owner decision 2026-12-19 (compose split 3.2 b): the db's own CREWFLOW_BUNDLED_DB (its entrypoint refuses anything but 1)
     // must render exactly its replicas, so the switch cannot say "your own database" to db-setup while the bundled db runs.
     for (const msg of bundledDbEnvironmentProblems(ddb.environment ?? {}, { requirePassword: replicas !== 0, replicas })) fail(`${msg} in the deployed model`);
+    // Bundled path only: with your own database (replicas 0) compose.env holds the admin URL and APP_SECRET, never the
+    // bundled db's PG_DATABASE_PASSWORD (it renders into db's POSTGRES_PASSWORD). Name only, never the value.
+    if (replicas === 0 && String(ddb.environment?.POSTGRES_PASSWORD ?? '') !== '') fail(`${DB_SETUP_SERVICE}: PG_DATABASE_PASSWORD: remove it with CREWFLOW_BUNDLED_DB=0 in the deployed model (your own database: the admin URL and APP_SECRET only)`);
     if ((ddb.ports ?? []).length) fail(`${DB_SERVICE}: publishes a port in the deployed model`);
   }
   for (const pr of pid1Problems(services, ' in the deployed model')) fail(pr);
@@ -921,7 +904,8 @@ function checkDeployment(merged, production, envFileKeys = {}, { dockerRoot = un
     for (const key of PINNED_ENV.filter((k) => k !== 'STORAGE_KEY_PREFIX' && k !== 'CREWFLOW_MIGRATION_APPROVAL_MODE' && k !== AI_ENABLED_KEY)) {
       if (stable(pinnedEnvValue(envOf(a), key)) !== stable(pinnedEnvValue(envOf(b), key))) fail(`${name}.environment.${key} is overridden in the deployed model`);
     }
-    if (name === 'rab-api' && !['none', 'token'].includes(String(envOf(a).CREWFLOW_MIGRATION_APPROVAL_MODE ?? ''))) fail('rab-api: CREWFLOW_MIGRATION_APPROVAL_MODE is not none or token in the deployed model');
+    // H250: the approval mode is db-setup's (optionAProblems); the API never migrates.
+    if (name === 'rab-api' && has(envOf(a), 'CREWFLOW_MIGRATION_APPROVAL_MODE')) fail('rab-api: CREWFLOW_MIGRATION_APPROVAL_MODE is set in the deployed model (H250: db-setup\'s only)');
     if (!SWITCH_VALUES.includes(String(envOf(a)[AI_ENABLED_KEY] ?? ''))) fail(`${name}: ${AI_ENABLED_KEY} is not exactly true or false in the deployed model (compose.env; unset = false)`);
     if ((envFileKeys[name]?.names ?? []).includes(AI_ENABLED_KEY)) fail(`${name}: ${AI_ENABLED_KEY} is set in an env file (set it in compose.env; the committed ${AI_ENABLED_EXPR} would silently override it)`);
     for (const [key, want] of Object.entries(NOTIFICATION_DELIVERY)) {
@@ -951,8 +935,8 @@ function checkDeployment(merged, production, envFileKeys = {}, { dockerRoot = un
       if ((envFileKeys[name]?.names ?? []).includes(rule.key)) fail(`${name}: ${rule.key} is set in an env file (commit it in the compose files on both services)`);
     }
   }
-  // O3: an override must not bring a release step back (a second migrating process next to the API).
-  if (services['rab-migrate']) fail('rab-migrate: present in the deployed model (O3: the API migrates on start)');
+  // O3: an override must not bring a release step back (a second migrating process next to db-setup).
+  if (services['rab-migrate']) fail('rab-migrate: present in the deployed model (O3/H250: db-setup migrates)');
   // rab-ops removal (PR 2): an override must not bring the operations container back either.
   for (const pr of retiredOpsProblems(services, ' in the deployed model')) fail(pr);
   if (services['rab-worker'] && services['rab-worker'].image !== services['rab-api']?.image) fail('rab-worker: image differs from rab-api\'s in the deployed model (O2: one image)');
@@ -1026,7 +1010,7 @@ function renderModels(variantPath = VARIANT, productionPath = PRODUCTION) {
     const secrets = path.join(dir, 'secrets');
     fs.mkdirSync(secrets);
     fs.writeFileSync(path.join(secrets, 'database.env'), `PG_DATABASE_URL=postgresql://${OWNER_LOGIN}:${SENTINEL_OWNER_PW}@db-direct.example:5432/rab?sslmode=verify-full\n${ENV_FILE_MARKERS['database.env']}=1\n`);
-    fs.writeFileSync(path.join(secrets, 'runtime.env'), `APP_SECRET=sentinel-runtime\nREDIS_URL=${SENTINEL_RUNTIME_REDIS_URL}\n${ENV_FILE_MARKERS['runtime.env']}=1\n`);
+    fs.writeFileSync(path.join(secrets, 'runtime.env'), `APP_SECRET=${SENTINEL_RUNTIME_APP_SECRET}\nREDIS_URL=${SENTINEL_RUNTIME_REDIS_URL}\n${ENV_FILE_MARKERS['runtime.env']}=1\n`);
     fs.writeFileSync(path.join(dir, '.env.migrate'), `PG_DATABASE_URL=postgresql://crewflow_migrator:${SENTINEL_MIGRATOR_PW}@db-direct.example:5432/rab?sslmode=verify-full\n${ENV_FILE_MARKERS['.env.migrate']}=1\n`);
     fs.writeFileSync(path.join(dir, '.env.ops'), `CREWFLOW_OPS_RUN=one-off\nPG_OPS_APP_DATABASE_URL=postgresql://crewflow_app:${SENTINEL_OPS_PW}@db-direct.example:5432/rab?sslmode=verify-full\n${ENV_FILE_MARKERS['.env.ops']}=1\n`);
     // Only what the files require; nothing inherited from this machine's CREWFLOW_* / DATABASE_* / REDIS_URL.
@@ -1107,7 +1091,7 @@ function environmentMode(argv) {
   // The runtime services' env files: variable NAMES, unfilled placeholders, and the login part of database URLs only.
   const envFileKeys = {};
   const skippedEnvFiles = [];
-  for (const name of ['rab-api', 'rab-worker', DB_SETUP_SERVICE, DB_HARDEN_SERVICE]) {
+  for (const name of ['rab-api', 'rab-worker', DB_SETUP_SERVICE]) {
     const paths = (model.services?.[name]?.env_file ?? []).map((e) => (typeof e === 'string' ? e : e.path));
     if (!paths.length) {
       // G7: never skip these checks silently. Without an env file the service would also start without credentials.
@@ -1170,4 +1154,5 @@ if (require.main === module) {
 
 module.exports = {
   retiredHwsSwitchProblems,
-  NOT_THE_APP_LOGIN, PINNED_ENV, BLANK_IS_UNSET_PINNED_ENV, pinnedEnvValue, DB_SERVICE, DB_SETUP_SERVICE, DB_HARDEN_SERVICE, ADMIN_SERVICES, PID1_ENTRYPOINTS, optionAProblems, dbHardenProblems, pid1Problems, checkVariant, checkResolvedImages, checkDeployment, DIGEST_REF, RUNTIME_KEYS, NOTIFICATION_DELIVERY, PHASE_D_SWITCHES, PHASE_D_UNCHANGED, STATEMENT_DISPATCH, FEATURE_SWEEPS, SWITCH_VALUES, featureSweepProblems, composeEnvValue, readEnvFileKeys, pgCaFileEnvironmentProblems, SENTINEL_MIGRATOR_PW, SENTINEL_OPS_PW, SENTINEL_OWNER_PW, renderModels, staticMode };
+  NOT_THE_APP_LOGIN, PINNED_ENV, BLANK_IS_UNSET_PINNED_ENV, pinnedEnvValue, DB_SERVICE, DB_SETUP_SERVICE, DB_HARDEN_SERVICE, ADMIN_SERVICES, PID1_ENTRYPOINTS,
+  TARGET_VOLUME, TARGET_DIR, RETIRED_DB_KEYS, DB_SETUP_ENV_KEYS, SENTINEL_RUNTIME_APP_SECRET, optionAProblems, dbHardenProblems, pid1Problems, checkVariant, checkResolvedImages, checkDeployment, DIGEST_REF, RUNTIME_KEYS, NOTIFICATION_DELIVERY, PHASE_D_SWITCHES, PHASE_D_UNCHANGED, STATEMENT_DISPATCH, FEATURE_SWEEPS, SWITCH_VALUES, featureSweepProblems, composeEnvValue, readEnvFileKeys, pgCaFileEnvironmentProblems, SENTINEL_MIGRATOR_PW, SENTINEL_OPS_PW, SENTINEL_OWNER_PW, renderModels, staticMode };

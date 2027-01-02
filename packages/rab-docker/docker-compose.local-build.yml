@@ -15,6 +15,12 @@
 # provider admin with Agent 1's postgres-init/owner-login/01-crewflow-owner.sql (fresh) or transition-from-separated.sql
 # (existing separated database): a URL alone never works.
 #
+# H250 (owner decision 2027-01-02 05:55): the deploy files (docker-compose.image.yml / production.yml / external-db.yml) run
+# ONE db-setup job with the admin URL and APP_SECRET, and rab-api / rab-worker build their crewflow_owner URL from its
+# hand-over. This LOCAL reference build is NOT on that job: it keeps the hand-made crewflow_owner URL entered per service
+# (the manual-fallback path, which api-prestart.sh still accepts as it is) and never receives an admin URL. Only the
+# Worker's health check follows H250 (this build's script, no provisioner-off prefix).
+#
 # LIFECYCLE (O3, owner decisions C1-C5, like Twenty): no release step, no rab-migrate. The API migrates on start
 # (CREWFLOW_MIGRATE_ON_START=true, approval mode none), registers the job schedulers, then serves. The Worker never
 # migrates, only consumes the schedulers, and starts after a healthy API and Redis. ONE rab-api, stop-then-start (C5).
@@ -197,7 +203,7 @@ services:
       XDG_CACHE_HOME: /tmp/crewflow-jobs/.cache
       CREWFLOW_INSTANCE_HEALTH_FILE: /run/crewflow-health/jobs/heartbeat.json
     healthcheck:
-      test: ["CMD", "env", "CREWFLOW_PROVISIONER_ENABLED=false", "node", "/opt/crewflow-bundle/worker-bundle-health.cjs"]
+      test: ["CMD", "node", "/opt/crewflow-bundle/worker-bundle-health.cjs"]
       interval: 30s
       timeout: 10s
       retries: 3

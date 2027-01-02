@@ -2,17 +2,19 @@
 # API start: rab-api's ENTRYPOINT in every deploy compose file (DB-SETUP; also the image's default command). Runs from /app
 # (the image WORKDIR).
 #
-# DATABASE (owner decision 2026-11-18, "change PR #125 option 2 to Twenty's way"): this container reads PG_DATABASE_URL, the
-# crewflow_owner URL, straight from its environment, like Twenty's server (twentyhq/twenty@eedb0a73
-# packages/twenty-docker/helm/twenty/templates/deployment-server.yaml:148-155). There is no target file, no password file and
-# no derive step any more. This script is PID 1 (compose `entrypoint: ["./api-prestart.sh"]`, no compose init); it refuses
-# an empty PG_DATABASE_URL or one with an empty password, every OTHER database URL or credential (PG_ADMIN_URL above all: the
-# admin login belongs only to the one-shot db-setup service), then execs the init: `exec /sbin/tini -s -- node
+# DATABASE (H250, owner decision 2027-01-02 05:55, the Twenty Helm way): like Twenty's server, which starts only after its
+# wait-for-db / ensure-database-exists init containers and receives only the app user's URL, rab-api starts only after the
+# one-shot db-setup job completed (depends_on: service_completed_successfully) and NEVER receives the admin URL. Compose pins
+# its PG_DATABASE_URL to ""; this script builds the crewflow_owner URL itself from db-setup's credential-free hand-over
+# (/run/crewflow/db-target/target, read-only) and the password derived from APP_SECRET (BEGIN crewflow db-target URL
+# below). A crewflow_owner PG_DATABASE_URL given directly (dev, tests) is used as it is; an admin login or any other login
+# is refused (exit 64). This script is PID 1 (compose `entrypoint: ["./api-prestart.sh"]`, no compose init); it refuses
+# every OTHER database URL or credential (PG_ADMIN_URL above all), then execs the init: `exec /sbin/tini -s -- node
 # packages/rab-server/dist/main.js`. Run with arguments (the owner CLI one-off: `docker compose run --rm --no-deps rab-api
 # node packages/rab-server/dist/command/main.js <command>`), it does the same refusals with the same PG_DATABASE_URL, then
-# `exec /sbin/tini -s -- "$@"`: nothing migrates or registers. A wrong login (not crewflow_owner), a transaction-pooler host,
-# or a SUPERUSER / BYPASSRLS / CREATEDB / REPLICATION / (after the bootstrap, unmarked) CREATEROLE login is refused by the
-# processes themselves (runtime-db-config.ts checkRuntimeLogin before connecting; the boot gates once connected).
+# `exec /sbin/tini -s -- "$@"`: nothing migrates or registers. A transaction-pooler host, or a SUPERUSER / BYPASSRLS /
+# CREATEDB / REPLICATION / (after the bootstrap, unmarked) CREATEROLE login is refused by the processes themselves
+# (runtime-db-config.ts checkRuntimeLogin before connecting; the boot gates once connected).
 #
 # Owner-login architecture (owner's FINAL decision 2026-11-04; M0 §7): the API, the Worker and the migrate child all use the
 # ONE database URL, PG_DATABASE_URL (the schema-owning crewflow_owner login). This script:
@@ -27,12 +29,11 @@
 #      reached the API's environment (exit 64). The one exception is the per-release approval token
 #      (CREWFLOW_MIGRATION_APPROVED) when CREWFLOW_MIGRATE_ON_START=true AND CREWFLOW_MIGRATION_APPROVAL_MODE=token: it is
 #      taken out of this shell's environment first, handed ONLY to the short-lived migrate child, and never reaches main.js;
-#   2b. requires PG_DATABASE_URL (the crewflow_owner URL; exit 64 when it is empty, its password is empty, or its login is not
-#      crewflow_owner by a pure userinfo parse: security review of PR #246, L2; since the one-URL plan §2, PR 3, a
-#      non-crewflow_owner login is accepted only as one-URL mode's admin login, which only the migrate child connects with,
-#      and the only one-off allowed then is the owner CLI) and points PG_SSL_CA_CERT_PATH at the
-#      bundled db's CA when its host is `db` (details below);
-#   3. CREWFLOW_MIGRATE_ON_START=true (and DISABLE_DB_MIGRATIONS not true): runs the short-lived migrate child (Agent 1:
+#   2b. builds PG_DATABASE_URL from the db-setup hand-over when it is empty, then requires the crewflow_owner login (exit 64
+#      otherwise: an empty password, the admin login, any other login; security review of PR #246, L2, a pure userinfo
+#      parse) and points PG_SSL_CA_CERT_PATH at the bundled db's CA when its host is `db` (details below);
+#   3. CREWFLOW_MIGRATE_ON_START=true (and DISABLE_DB_MIGRATIONS not true; the deploy compose files set
+#      DISABLE_DB_MIGRATIONS=true since H250, because db-setup applies the migrations): runs the short-lived migrate child (Agent 1:
 #      migration lock, fresh-install classifier, post-checks, the upgrade logbook). Exit 0 = current / applied / ledger
 #      ahead; 70 = every migration applied but an upgrade COMMAND failed (OWNER-DB-ULTIMATE Part B3: serve, loud WARNING,
 #      /readyz upgradeFailed:true); 66 = a migration failed (never serves; the next start retries it);
@@ -211,6 +212,31 @@ fi
 # one-off command, which applies its own production-command rules. The API start (no arguments) refuses both, as before.
 ONEOFF_DB_TARGET=""
 ONEOFF_ALLOW_PRODUCTION_DB_COMMANDS=""
+# H250: a one-off runs ONLY an allow-listed entry point, `node <one of these> [arguments]` (working directory /app; the
+# /app/ prefix is accepted too). The owner CLI (command/main.js, or the command directory), the read-only pending-migration
+# check, and the read-only BullMQ legacy-schedule check (#660). Anything else (a shell, another script, node flags) is
+# refused (64) before anything runs. A one-off runs with --no-deps: it builds its URL from the EXISTING hand-over and
+# refuses (64) when there is none (db-setup has never completed on this install).
+if [ "$#" -gt 0 ]; then
+  oneoff_entry_ok=false
+  if [ "$1" = node ] && [ "$#" -ge 2 ]; then
+    case "${2#/app/}" in
+      packages/rab-server/dist/command/main.js | packages/rab-server/dist/command | \
+      packages/rab-server/dist/database/typeorm/scripts/check-pending-migrations.js | \
+      packages/rab-worker/dist/tools/check-bullmq-legacy-schedules.js)
+        oneoff_entry_ok=true ;;
+    esac
+  fi
+  if [ "$oneoff_entry_ok" != true ]; then
+    refuse 'a one-off of rab-api runs only an allow-listed entry point: node packages/rab-server/dist/command/main.js <command>, node packages/rab-server/dist/database/typeorm/scripts/check-pending-migrations.js or node packages/rab-worker/dist/tools/check-bullmq-legacy-schedules.js (H250). The given command is not shown. Refusing to start.'
+  fi
+  unset oneoff_entry_ok
+  # Security review of #656, INFO-1: an allowed entry point with NODE_OPTIONS (--require / --import of another file) would run
+  # other code first. Refused on a one-off (production never sets NODE_OPTIONS on rab-api).
+  if [ -n "${NODE_OPTIONS:-}" ]; then
+    refuse 'NODE_OPTIONS must not be set on a one-off of rab-api (it could load other code before the allow-listed entry point). Value not shown. Refusing to start.'
+  fi
+fi
 if [ "$#" -gt 0 ]; then
   ONEOFF_DB_TARGET="${DB_TARGET:-}"
   ONEOFF_ALLOW_PRODUCTION_DB_COMMANDS="${ALLOW_PRODUCTION_DB_COMMANDS:-}"
@@ -257,7 +283,7 @@ done
 for name in DATABASE_URL DATABASE_DIRECT_URL PG_DATABASE_REPLICA_URL PG_WORKER_DATABASE_URL CREWFLOW_WORKER_BOOTSTRAP_PASSWORD \
     CREWFLOW_OWNER_PASSWORD CREWFLOW_OWNER_BOOTSTRAP_PASSWORD PG_DATABASE_PASSWORD PG_DATABASE_APP_PASSWORD; do
   eval "value=\${$name:-}"
-  if [ -n "$value" ]; then refuse "$name must never be set on the api service: the API, the Worker and the migrate child use ONE database URL, PG_DATABASE_URL (the crewflow_owner login), and no role password belongs in application configuration (compose interpolates PG_DATABASE_APP_PASSWORD into PG_DATABASE_URL; it never passes it on)."; fi
+  if [ -n "$value" ]; then refuse "$name must never be set on the api service: the API, the Worker and the migrate child use ONE database URL, PG_DATABASE_URL (the crewflow_owner login), and no role password belongs in application configuration (PG_DATABASE_APP_PASSWORD is retired, H250: the crewflow_owner password is derived from APP_SECRET)."; fi
 done
 # PG_ADMIN_URL (owner decisions 2026-11-17 and 2026-11-18, Twenty's model): the database admin URL belongs ONLY to the
 # one-shot db-setup service; the API never receives it, in any form (not even unused: /proc/<pid>/environ). The same for its retired name
@@ -327,18 +353,17 @@ isolation_report() {
 }
 isolation_report
 
-# DATABASE (owner decision 2026-11-18, Twenty's way): PG_DATABASE_URL is the crewflow_owner URL, from the environment. The
-# compose files give rab-api, rab-worker and db-setup the SAME expression: your crewflow_owner URL (modes b and c), or for the
-# bundled db (mode a) postgresql://crewflow_owner:<PG_DATABASE_APP_PASSWORD>@db:5432/crewflow?sslmode=verify-full, so what
-# db-setup created or checked is exactly what this process uses. Refused here (exit 64, value never shown): an empty
-# PG_DATABASE_URL, and an empty crewflow_owner password in it (PG_DATABASE_APP_PASSWORD unset for the bundled db). Its login,
-# its host shape and its role attributes are refused by the processes (checkRuntimeLogin; the boot gates).
+# DATABASE (H250, the Twenty Helm way): compose pins PG_DATABASE_URL "" here; the crewflow_owner URL is built below from
+# db-setup's credential-free hand-over and the password derived from APP_SECRET (a crewflow_owner URL given directly, dev and
+# tests, is used as it is). Refused here (exit 64, value never shown): an admin login, a missing or malformed hand-over, and
+# an empty crewflow_owner password. Its login, its host shape and its role attributes are refused by the processes too
+# (checkRuntimeLogin; the boot gates).
 # TLS (D1 a): when the URL's host is exactly `db` and PG_SSL_CA_CERT_PATH and PG_SSL_CA_CERT are both unset (or blank),
 # PG_SSL_CA_CERT_PATH is set to the bundled db's own CA (mounted read-only). The block below is identical in
 # worker-start.sh and db-setup.sh (run-prestart-shell-tests.cjs compares them).
 # BEGIN crewflow bundled-db CA
-# $1: the database URL this process connects with (db-setup: PG_ADMIN_URL or PG_DATABASE_URL; rab-api / rab-worker:
-# PG_DATABASE_URL, the crewflow_owner URL). Only its host is read.
+# $1: the database URL this process connects with (db-setup: PG_DATABASE_URL, the admin URL; rab-api / rab-worker:
+# PG_DATABASE_URL, the crewflow_owner URL they built from the db-setup hand-over). Only its host is read.
 crewflow_bundled_db_ca() {
   db_rest="${1#*://}"
   db_authority="${db_rest%%[/?#]*}"
@@ -350,13 +375,6 @@ crewflow_bundled_db_ca() {
   unset db_rest db_authority db_hostport db_host
 }
 # END crewflow bundled-db CA
-if [ -z "${PG_DATABASE_URL:-}" ]; then
-  refuse 'PG_DATABASE_URL is empty: it is the crewflow_owner URL (bundled db: set PG_DATABASE_APP_PASSWORD, openssl rand -hex 32; your own database: your crewflow_owner URL, direct host, sslmode require, verify-ca or verify-full (all verified fully)). Refusing to start.'
-fi
-case "$PG_DATABASE_URL" in
-  *://crewflow_owner:@*)
-    refuse 'PG_DATABASE_URL has an empty crewflow_owner password: for the bundled db set PG_DATABASE_APP_PASSWORD (openssl rand -hex 32); with your own database put the crewflow_owner password in PG_DATABASE_URL. Value not shown. Refusing to start.' ;;
-esac
 # BEGIN crewflow owner-login check
 # Security review of PR #246, L2: a pure userinfo parse of a database URL ($1), before any node process runs. Returns 0 only
 # when the URL's login is crewflow_owner (or its percent-encoded underscore form, crewflow%5Fowner / crewflow%5fowner); a URL
@@ -391,8 +409,8 @@ crewflow_is_owner_login() {
 # percent-escape can hide a name), with a non-empty password, that is NOT crewflow_owner and NOT one of the Crewflow schema
 # roles in any letter case (crewflow, crewflow_app, crewflow_worker, rab_owner, rab_app, rab_secure_owner). The node side
 # (database/owner-login/one-url.ts) decides the rest before connecting: the pooler shape (owner decision H41), APP_SECRET, the
-# rebuilt crewflow_owner URL. Never connects, never prints or keeps the value. The block is identical in api-prestart.sh and
-# worker-start.sh (run-prestart-shell-tests.cjs compares them).
+# rebuilt crewflow_owner URL. Never connects, never prints or keeps the value. The block is identical in api-prestart.sh,
+# worker-start.sh and db-setup.sh (run-prestart-shell-tests.cjs compares them).
 crewflow_is_one_url_login() {
   ou_rest="${1#*://}"
   ou_authority="${ou_rest%%[/?#]*}"
@@ -423,73 +441,54 @@ crewflow_is_one_url_login() {
   return 1
 }
 # END crewflow one-URL login check
-# BEGIN crewflow one-URL swap
-# Security review of #493, L1: in one-URL mode this script derives the crewflow_owner URL itself (one-url-owner-url.js reads
-# the environment only; its stdout goes into this command substitution, never into argv or the log) and exports it, with
-# the admin URL's SHA-256 in CREWFLOW_ONE_URL_SOURCE_DIGEST, BEFORE the final exec. tini, main.js and the Worker therefore
-# start with crewflow_owner in their environment, never the admin URL (/proc/<pid>/environ keeps a process's start
-# environment). Any failure or unexpected shape refuses (64). Values are never printed.
-crewflow_one_url_swap() {
-  ou_status=0
-  ou_line=$(node packages/rab-server/dist/database/typeorm/scripts/owner-login/one-url-owner-url.js) || ou_status=$?
-  if [ "$ou_status" -ne 0 ]; then
-    unset ou_line ou_status
-    refuse 'one-URL mode: the crewflow_owner URL could not be derived (see the [one-url] line above). Values not shown. Refusing to start.'
+# BEGIN crewflow db-target URL
+# H250 (owner decision 2027-01-02 05:55, the Twenty Helm way): rab-api and rab-worker never receive the admin URL. When their
+# PG_DATABASE_URL is empty (compose pins it ""), they build their own crewflow_owner URL: the credential-free database
+# address the one-shot db-setup job handed over (/run/crewflow/db-target/target, the crewflow-db-target volume, mounted
+# read-only here), the login crewflow_owner and the password derived from APP_SECRET (owner-url-from-target.js; its stdout
+# goes into this command substitution, never into argv or the log). A missing, empty, unreadable or malformed hand-over (a
+# login or password in it, a role option, a transaction-pooler shape, another scheme) or a weak APP_SECRET refuses (64)
+# with one fixed line. Values are never printed. The block is identical in api-prestart.sh and worker-start.sh
+# (run-prestart-shell-tests.cjs compares them).
+crewflow_db_target_url() {
+  dt_status=0
+  dt_url=$(node packages/rab-server/dist/database/typeorm/scripts/owner-login/owner-url-from-target.js /run/crewflow/db-target/target) || dt_status=$?
+  if [ "$dt_status" -ne 0 ]; then
+    unset dt_url dt_status
+    refuse 'the crewflow_owner URL could not be built from the db-setup hand-over (see the [db-target] line above). Values not shown.'
   fi
-  ou_digest=${ou_line%%:*}
-  ou_url=${ou_line#*:}
-  ou_ok=0
-  case "$ou_digest" in
-    *[!0-9a-f]*) ;;
-    *) if [ "${#ou_digest}" -eq 64 ]; then ou_ok=1; fi ;;
-  esac
-  case "$ou_url" in
+  case "$dt_url" in
     postgres://crewflow_owner:?*@* | postgresql://crewflow_owner:?*@*) ;;
-    *) ou_ok=0 ;;
+    *)
+      unset dt_url dt_status
+      refuse 'the crewflow_owner URL built from the db-setup hand-over has an unexpected shape. Values not shown.'
+      ;;
   esac
-  if [ "$ou_ok" != 1 ]; then
-    unset ou_line ou_digest ou_url ou_ok ou_status
-    refuse 'one-URL mode: the derived crewflow_owner URL has an unexpected shape. Values not shown. Refusing to start.'
-  fi
-  PG_DATABASE_URL=$ou_url
-  CREWFLOW_ONE_URL_SOURCE_DIGEST=$ou_digest
-  export PG_DATABASE_URL CREWFLOW_ONE_URL_SOURCE_DIGEST
-  unset ou_line ou_digest ou_url ou_ok ou_status
+  PG_DATABASE_URL=$dt_url
+  export PG_DATABASE_URL
+  unset dt_url dt_status
 }
-# END crewflow one-URL swap
-# One-URL plan §2 (SECURITY TRADE-OFF, PR 3): a non-crewflow_owner login is accepted ONLY as one-URL mode's admin login (the
-# check above); every node process then swaps it for the derived crewflow_owner URL before reading it (one-url-env.ts).
-ONE_URL_MODE=false
+# END crewflow db-target URL
+# H250: PG_DATABASE_URL empty (compose pins it "") = build it from the db-setup hand-over and APP_SECRET. A crewflow_owner URL
+# given directly (dev, tests) is used as it is. Anything else, the admin login above all, is refused (exit 64).
+if [ -z "${PG_DATABASE_URL:-}" ]; then
+  crewflow_db_target_url
+  echo "api-prestart: PG_DATABASE_URL built from the db-setup hand-over: crewflow_owner, password derived from APP_SECRET (values not shown)"
+fi
+case "$PG_DATABASE_URL" in
+  *://crewflow_owner:@*)
+    refuse 'PG_DATABASE_URL has an empty crewflow_owner password. Leave PG_DATABASE_URL unset on rab-api (compose pins it ""): the API builds its crewflow_owner URL from the db-setup hand-over and APP_SECRET. Value not shown. Refusing to start.' ;;
+esac
 if ! crewflow_is_owner_login "$PG_DATABASE_URL"; then
-  if ! crewflow_is_one_url_login "$PG_DATABASE_URL"; then
-    refuse 'PG_DATABASE_URL does not log in as crewflow_owner, and its login cannot be your database admin login (one-URL mode): the login is empty, has no password, uses characters other than A-Z a-z 0-9 _ . -, or is one of the Crewflow schema roles. Put your provider admin URL in PG_DATABASE_URL as it is (one-URL mode), or the crewflow_owner URL. Value not shown. Refusing to start.'
+  if crewflow_is_one_url_login "$PG_DATABASE_URL"; then
+    refuse 'PG_DATABASE_URL is a database admin login. The admin URL belongs ONLY to the one-shot db-setup job (H250); the API connects only as crewflow_owner and never receives the admin URL. Leave PG_DATABASE_URL unset on rab-api (compose pins it ""): the API builds its crewflow_owner URL from the db-setup hand-over and APP_SECRET. Value not shown. Refusing to start.'
   fi
-  one_url_secret="${APP_SECRET:-}"
-  if [ "${#one_url_secret}" -lt 32 ]; then
-    refuse 'PG_DATABASE_URL is your database admin login (one-URL mode), and the crewflow_owner password is derived from APP_SECRET, which is empty or shorter than 32 characters. Set APP_SECRET (openssl rand -hex 48). Values not shown. Refusing to start.'
-  fi
-  case "$one_url_secret" in
-    [[:space:]]* | *[[:space:]])
-      refuse 'PG_DATABASE_URL is your database admin login (one-URL mode), and APP_SECRET starts or ends with whitespace (a space, a tab, or a CR from an env file). The crewflow_owner password is derived from its exact bytes, so it is refused, never trimmed. Remove it. Values not shown. Refusing to start.' ;;
-  esac
-  unset one_url_secret
-  ONE_URL_MODE=true
-  echo "api-prestart: one-URL mode: PG_DATABASE_URL is your database admin login; the migrate child sets up crewflow_owner with it (and removes CREATEROLE in the same start), and every process connects only as crewflow_owner (values not shown)"
+  refuse 'PG_DATABASE_URL does not log in as crewflow_owner. Leave it unset on rab-api (compose pins it ""): the API builds its crewflow_owner URL from the db-setup hand-over and APP_SECRET. Value not shown. Refusing to start.'
 fi
 export PG_DATABASE_URL
 crewflow_bundled_db_ca "$PG_DATABASE_URL"
 # The owner CLI one-off: no migrate child, no scheduler registration, no API; the cleaned environment only.
 if [ "$#" -gt 0 ]; then
-  # One-URL plan §2: in one-URL mode PG_DATABASE_URL is the admin URL until a node process swaps it. Only the owner CLI
-  # (command/main.js, which loads one-url-env.ts first) does that swap, so any other one-off would run as the admin login:
-  # refused (fail closed).
-  if [ "$ONE_URL_MODE" = true ]; then
-    case "${1:-} ${2:-}" in
-      'node /app/packages/rab-server/dist/command/main.js' | 'node packages/rab-server/dist/command/main.js') ;;
-      *) refuse 'one-URL mode: the only one-off command is the owner CLI (node packages/rab-server/dist/command/main.js <command>), which connects only as crewflow_owner. Any other command would hold the admin login. Refusing.' ;;
-    esac
-  fi
-  if [ "$ONE_URL_MODE" = true ]; then crewflow_one_url_swap; fi
   trap - TERM INT
   echo "api-prestart: one-off command: running it as crewflow_owner (no migration, no scheduler registration, no API)"
   if [ -n "$ONEOFF_DB_TARGET" ]; then export DB_TARGET="$ONEOFF_DB_TARGET"; fi
@@ -521,9 +520,12 @@ function field(name,   m) {
     printf "api-prestart: WARNING - an upgrade COMMAND FAILED (%s); every migration applied, so the API serves with upgradeFailed:true on /readyz. The next start retries it. reason=%s state=%s\n", (command == "" ? "unknown" : command), field("reason"), field("state") > "/dev/stderr"
     fflush("/dev/stderr")
     if ($0 !~ /"serve":true/ || $0 ~ /"state":"(EMPTY|BOOTSTRAP-PARTIAL)"/ || $0 !~ /"failedMigration":null[,}]/ || command == "") veto = 1
+    else verified = 1
   }
 }
 END {
+  # H250: a 70 is accepted only with a verified result line; tell the shell (fd 4 = the capture pipe) that one was seen.
+  if (verified && !veto) { print "relay-verified70" > "/dev/fd/4"; close("/dev/fd/4") }
   if (veto) {
     print "api-prestart: REFUSED - the migrate child reported exit 70 that is not a verified upgrade-command failure (serve not true, a fresh install, a failed migration, or no failed command)" > "/dev/stderr"
     exit 66
@@ -547,14 +549,15 @@ run_migrate_child() {
   exec 3>&-
   STATUS=$(printf '%s\n' "$RELAY_CAPTURE" | sed -n 's/^relay-status=\([0-9][0-9]*\)$/\1/p' | tail -n 1)
   if [ -z "$STATUS" ]; then STATUS=1; fi
+  # H250 (fail closed): an exit 70 with NO verified TWENTY_MIGRATE_RESULT line (none at all, or the relay could not say
+  # so) is not a verified upgrade-command failure either: refused like a vetoed one.
+  if [ "$STATUS" -eq 70 ] && ! printf '%s\n' "$RELAY_CAPTURE" | grep -qx 'relay-verified70'; then
+    echo 'api-prestart: REFUSED - the migrate child reported exit 70 that is not a verified upgrade-command failure (no verified result line)' >&2
+    STATUS=66
+  fi
   return "$STATUS"
 }
 
-# One-URL plan §2 (security review F2 of #493): only the migrate child sets up crewflow_owner and removes CREATEROLE in the
-# same start, so one-URL mode never starts the API without it (a harden failure must never be followed by a serving start).
-if [ "$ONE_URL_MODE" = true ] && [ "$MIGRATE_ON_START" != true ]; then
-  refuse 'one-URL mode (PG_DATABASE_URL is your database admin login) needs CREWFLOW_MIGRATE_ON_START=true and DISABLE_DB_MIGRATIONS unset or false: the API start sets up crewflow_owner and removes CREATEROLE before it serves. Refusing to start.'
-fi
 if [ "$MIGRATE_ON_START" = true ]; then
   attempt=1
   while :; do
@@ -597,11 +600,13 @@ else
   fi
 fi
 
-# Security review of #493, L1: the migrate child (the only process that holds the admin URL) is done; from here on the
-# scheduler registration, tini and main.js start with the derived crewflow_owner URL only.
-if [ "$ONE_URL_MODE" = true ]; then
-  crewflow_one_url_swap
-  echo "api-prestart: one-URL mode: the scheduler registration and the API start with the crewflow_owner URL only (values not shown)"
+# H250 (lead, 2 Jan): the entity-cache epoch bump moved here from the migrate child (db-setup has no Redis secret). Every API
+# start (never a one-off) bumps the allow-listed entitycache epoch after the schema check passed and before serving; a
+# failure is FATAL (68, fail closed: never serve possibly stale cached workspace metadata). No REDIS_URL = no shared cache.
+STATUS=0
+run_step node "$SCRIPTS/api-start-cache-epoch.js" || STATUS=$?
+if [ "$STATUS" -ne 0 ]; then
+  fail_after_delay 68 "the entity-cache epoch could not be bumped before serving (Redis unreachable?)"
 fi
 
 # O3 C2 — job scheduler registration, like Twenty's entrypoint: after the migrate step, before main.js. Idempotent (fixed

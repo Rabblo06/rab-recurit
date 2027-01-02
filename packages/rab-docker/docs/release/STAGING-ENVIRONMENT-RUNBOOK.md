@@ -8,6 +8,11 @@
 > migrates on start, the Worker starts when the API is healthy. The separated-mode release step (`rab-migrate`,
 > `.env.migrate`, phases A/B, `crewflow_migrator`, per-service `api.env` / `worker.env`, `staging/env/*.example`) no
 > longer exists and is no longer described here. Upgrades use the floor in `OWNER-LOGIN-DEPLOYMENT.md` §3.2a.
+>
+> **H250 (2 Jan 2027):** the one-shot `db-setup` job now migrates (and removes CREATEROLE) before rab-api and
+> rab-worker start; the API never migrates. compose.env carries the admin URL (`PG_DATABASE_URL`) and `APP_SECRET`;
+> `PG_DATABASE_APP_PASSWORD`, `PG_ADMIN_URL` and `db-harden` are retired. Where this runbook says "the API migrates on
+> start", read "db-setup migrates". The current procedure is `OWNER-LOGIN-DEPLOYMENT.md` §0.
 
 Status: **PLAN, 2026-11-03. Nothing is provisioned.** This runbook creates no host, database, bucket, DNS record or secret.
 Every numbered phase below needs its own owner approval. The temporary OpenShip/Neon deployment is not touched by any
@@ -101,7 +106,7 @@ Generate each value on the operator's machine or on the VM. Never reuse a produc
 
 | Secret | Generate | Lives in |
 |---|---|---|
-| Bundled db superuser password `PG_DATABASE_PASSWORD` (bundled db only) and the `crewflow_owner` password `PG_DATABASE_APP_PASSWORD` | `openssl rand -hex 32` each | `compose.env` (0600); with your own database, `PG_ADMIN_URL` / `PG_DATABASE_URL` instead (`env/compose.env.example`, modes a-c) |
+| Bundled db superuser password `PG_DATABASE_PASSWORD` (bundled path only) and `APP_SECRET` (it derives the `crewflow_owner` password since H250; `PG_DATABASE_APP_PASSWORD` is retired) | `openssl rand -hex 32` / `openssl rand -hex 48` | `compose.env` (0600); with your own database, its admin URL in `PG_DATABASE_URL` instead of `PG_DATABASE_PASSWORD` (`env/compose.env.example`; `PG_ADMIN_URL` is retired) |
 | `APP_SECRET` | `openssl rand -hex 48` | `runtime.env` |
 | Redis `crewflow` password | `openssl rand -hex 32`; the ACL file stores only its SHA-256: `printf '%s' "$P" \| sha256sum` | `REDIS_URL` in `runtime.env`; the hash in `redis-users.acl` |
 | S3 key pair | provider console, scoped to the staging bucket | `runtime.env` |
@@ -156,7 +161,7 @@ $C config --quiet                                     # renders the stack
    - `--user crewflow` `CONFIG GET` returns `NOPERM`;
    - `INFO` shows `maxmemory_policy:noeviction` and `aof_enabled:1`.
 2. **Start**: `$C up -d --wait --wait-timeout 1200`. `db` (bundled mode) becomes healthy first, the one-shot `db-setup`
-   creates staging's own `crewflow_owner`, rab-api migrates on start and becomes healthy, then rab-worker starts. No SQL
+   creates staging's own `crewflow_owner` and applies the migrations (H250), rab-api becomes healthy, then rab-worker starts. No SQL
    or `psql` step is part of the install. Required log lines (`OWNER-LOGIN-DEPLOYMENT.md` §2 step 5 and §7):
    - `api-prestart: runtime isolation as declared: uid=1000 CapBnd=0000000000000000 NoNewPrivs=1 root=read-only ... mode=enforce`;
    - `[worker-isolation] runtime isolation as declared: ... mode=enforce`.

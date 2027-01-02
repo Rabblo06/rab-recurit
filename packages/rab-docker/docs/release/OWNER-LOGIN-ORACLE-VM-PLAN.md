@@ -41,7 +41,7 @@ The temporary OpenShip deployment (rab-api / rab-worker / rab-redis, Neon databa
 ## Phase 1: decisions (owner)
 
 1. **Database.**
-   - (a) A managed PostgreSQL 16, 17 or 18. Its admin URL (CREATEROLE, able to grant on the database) goes in `PG_ADMIN_URL` in `compose.env`, with `CREWFLOW_BUNDLED_DB=0` and no `PG_DATABASE_PASSWORD` (owner decision 2026-11-17; `PG_DATABASE_URL` is only ever a `crewflow_owner` URL); the one-shot `db-setup` service creates `crewflow_owner` (DB-SETUP; PR #125: rab-api / rab-worker never receive `PG_ADMIN_URL` or `PG_DATABASE_URL`; no SQL or `psql` step). The direct host must be reachable from the VCN. DigitalOcean is the final home. Never Neon / adolphus without approval.
+   - (a) *(H250, 2 Jan 2027: the admin URL now goes in `compose.env` `PG_DATABASE_URL`, with `APP_SECRET`; `PG_ADMIN_URL` is retired. See `OWNER-LOGIN-DEPLOYMENT.md` §0. The text below is the earlier plan.)* A managed PostgreSQL 16, 17 or 18. Its admin URL (CREATEROLE, able to grant on the database) goes in `PG_ADMIN_URL` in `compose.env`, with `CREWFLOW_BUNDLED_DB=0` and no `PG_DATABASE_PASSWORD` (owner decision 2026-11-17; `PG_DATABASE_URL` is only ever a `crewflow_owner` URL); the one-shot `db-setup` service creates `crewflow_owner` (DB-SETUP; PR #125: rab-api / rab-worker never receive `PG_ADMIN_URL` or `PG_DATABASE_URL`; no SQL or `psql` step). The direct host must be reachable from the VCN. DigitalOcean is the final home. Never Neon / adolphus without approval.
    - (b) The bundled `db` service of `docker-compose.image.yml` (DB-SETUP; `docker-compose.local-db.yml` is retired): the Debian `postgres:16` index digest (multi-platform, arm64 included), only `PG_DATABASE_PASSWORD` to set, its own CA, internal network, no host port, backups as in the runbook 3.3.
 
    **Recommendation: (a) for anything that holds real data; (b) for a trial.**
@@ -81,7 +81,7 @@ The temporary OpenShip deployment (rab-api / rab-worker / rab-redis, Neon databa
    ```bash
    docker compose -p crewflow --env-file /etc/crewflow/compose.env -f docker-compose.image.yml config -q
    ```
-4. **Pull, then follow the runbook:** section 2 (fresh) or section 5 (transition), then section 3 (O3: back up first, then stop-then-start; the API migrates on start). Always pass `-p crewflow`, `--env-file` and the explicit `-f` list. Never run `docker compose up` in a directory that OpenShip manages.
+4. **Pull, then follow the runbook:** section 2 (fresh) or section 5 (transition), then section 3 (O3: back up first, then stop-then-start; since H250 db-setup migrates, `OWNER-LOGIN-DEPLOYMENT.md` §0). Always pass `-p crewflow`, `--env-file` and the explicit `-f` list. Never run `docker compose up` in a directory that OpenShip manages.
 5. **Edge (decision 2), then the smoke checks:**
    - `/readyz` through the edge;
    - the Worker health;

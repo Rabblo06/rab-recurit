@@ -15,6 +15,9 @@
 # It sets NONE of the runtime security keys (user, read_only, cap_*, security_opt, tmpfs, pids_limit, limits,
 # stop_grace_period, healthcheck, restart, depends_on) and never touches `image:` of rab-api / rab-worker / rab-migrate /
 # rab-redis: the images come from the variant's own digest references (the driver asserts both before starting).
+# H250 KNOWN GAP (not reworked; see run-image-rehearsal.cjs): the crewflow_app PG_DATABASE_URL below predates the owner
+# login and H250 (rab-api / rab-worker build their crewflow_owner URL from db-setup's hand-over and refuse any other login),
+# and db-setup is not wired to the throwaway pg. This file still renders and passes compose-one-image.cjs; its R04/R05 do not.
 services:
   rab-redis:
     volumes: !override

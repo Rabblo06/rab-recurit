@@ -1,5 +1,12 @@
 # Deploy-order real-container tests (test-only)
 
+> **H250 (2 Jan 2027): this README and its scenarios describe the pre-H250 shape.** Since H250 the admin URL is
+> db-setup's `PG_DATABASE_URL`, the `crewflow_owner` password is derived from `APP_SECRET`, db-setup migrates and
+> removes CREATEROLE in the same run, rab-api / rab-worker build their URL from a credential-free hand-over, and
+> `PG_DATABASE_APP_PASSWORD`, `PG_ADMIN_URL` and `db-harden` are retired. A hand-made `crewflow_owner` (mode c) is no
+> longer a compose mode. The harness files here have not been moved to the new shape yet; read the tables below as
+> the earlier contract. The current procedure is `docs/release/OWNER-LOGIN-DEPLOYMENT.md` §0.
+
 These tests prove the owner's "deploy exactly like Twenty" decision (2026-11-11) on real containers. They run the
 production compose files unchanged, deployed with the documented command:
 
@@ -68,7 +75,8 @@ PostgreSQL major per run (run it for 16, 17 and 18; Debian postgres images, see 
 |---|---|
 | `run-upgrade-with-data-tests.cjs` | The driver (cases U1-U7 below). |
 | `upgrade-lib.cjs` | Its helpers (projects, secrets, psql as the superuser and as `crewflow_owner`, a lock holder). |
-| `seed-organisations.sql` | Two synthetic organisations: CEO, workspace, membership, roles, venues, a job role, three staff, shifts, assignments, offers, attendance, approved payroll records and a payroll run. `.invalid` addresses only. |
+| `seed-organisations.sql` | Two synthetic organisations: CEO, workspace, membership, roles, venues, a job role, three staff, shifts, assignments, offers, attendance, approved payroll records and a payroll run. `.invalid` addresses only. The pre-HWS (core) layout of the R254 / R256 / 0.6.0 images. |
+| `seed-organisations-hws.sql` | The same picture in the current layout (§84 C5: no core copies): the workspace schema built by `core.provision_workspace`, its `is_initial` logbook row (the image's own `lastStepOfVersion`), the business rows in `workspace_<32 hex>`. Used by run-db-setup-tests.cjs O1 with `rlsCheckHws` (every table read ENABLE + FORCE, not owned by `crewflow_owner`; as `crewflow_owner`: no context = 0 rows, A sees exactly A's schema rows and 0 of B's, B likewise, an organisation with the other's workspace = 0; plus a tamper self-check). |
 | `data-facts.sql` | Read-only facts compared before and after: seeded row sets (count + md5 of ids), seeded row CONTENT (md5 of a fixed, reviewed column list per table: tenant keys, references, status, money, minutes, key timestamps), payroll pence and worked minutes, every core foreign key checked row by row, and tenant ownership on every cross-table reference. |
 | `probe/build-probe-images.cjs`, `probe/*.js` | Test-only images: the image under test (pinned by digest) plus one failing probe migration (transactional, or `transaction = false` with a committed first step). The build file is generated on stdin, so no unpinned Dockerfile is tracked (the image gate checks every tracked Dockerfile). Never pushed to Docker Hub. |
 

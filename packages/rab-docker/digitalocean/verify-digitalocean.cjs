@@ -17,12 +17,18 @@
  *
  * What it enforces on top of the generic gates (which keep running on this combination: compose-owner-login.cjs COMBOS
  * `digitalocean`, compose-one-image.cjs DEPLOY_COMBOS):
- *   - decision 24 a, Managed PostgreSQL: the bundled db off (CREWFLOW_BUNDLED_DB=0 AND 0 replicas), PG_ADMIN_URL on a
- *     *.db.ondigitalocean.com host, the DIRECT port 25060 (never the pool port 25061), sslmode=verify-full only (the generic
- *     gate also accepts require / verify-ca), the crewflow_owner URL on the same host, port and database, the cluster CA
+ *   - decision 24 a, Managed PostgreSQL: the bundled db off (CREWFLOW_BUNDLED_DB=0 AND 0 replicas); H250 (owner decision
+ *     2027-01-02, ONE db-setup job, the Twenty Helm way): compose.env's PG_DATABASE_URL is the cluster's ADMIN URL (never
+ *     crewflow_owner) on a *.db.ondigitalocean.com host, the DIRECT port 25060 (never the pool port 25061),
+ *     sslmode=verify-full only (the generic gate also accepts require / verify-ca), and it reaches db-setup ONLY; APP_SECRET
+ *     is a compose.env value (32+ characters, no whitespace), the SAME on db-setup, rab-api and rab-worker, never in an env
+ *     file; rab-api and rab-worker pin PG_DATABASE_URL and PG_ADMIN_URL "" and hold no postgres:// value at all, mount the
+ *     crewflow-db-target hand-over read-only (db-setup read-write, no other service) and start only after db-setup
+ *     completed successfully; the retired PG_ADMIN_URL / PG_ADMIN_DIRECT_URL / PG_DATABASE_APP_PASSWORD /
+ *     PG_DATABASE_HOST / _PORT / _NAME / CREWFLOW_ROTATE_APP_PASSWORD and the db-harden service are refused; the cluster CA
  *     at the FIXED path the override commits (owner A13 / Q33 (a)): PG_SSL_CA_CERT_PATH=/run/secrets/do-pg-ca.crt on
- *     db-setup, db-harden, rab-api and rab-worker, with ${CREWFLOW_SECRETS_DIR}/do-pg-ca.crt mounted there read-only; the
- *     old operator path (compose.env CREWFLOW_PG_CA_FILE, database.env /run/crewflow/pg-ca.crt) is refused;
+ *     db-setup, rab-api and rab-worker, with ${CREWFLOW_SECRETS_DIR}/do-pg-ca.crt mounted there read-only; the old operator
+ *     path (compose.env CREWFLOW_PG_CA_FILE, database.env /run/crewflow/pg-ca.crt) is refused;
  *   - decision 25.1, the full compose file: every service keeps the keys OpenShip drops (user non-root, read_only, cap_drop
  *     ALL without cap_add, no-new-privileges, pids/memory/CPU limits, tmpfs where declared, env_file, the depends_on
  *     conditions), bounded logs, nothing privileged, only rab-api publishes and only on 127.0.0.1;
@@ -62,9 +68,33 @@ const TEMPLATES = Object.freeze({
 });
 
 const PROJECT_NAME = 'rab-production';
-const SERVICES = Object.freeze(['db', 'db-harden', 'db-setup', 'rab-api', 'rab-redis', 'rab-worker']);
+// H250: db-harden is merged into db-setup (one start-up job); a db-harden service is refused by the exact list.
+const SERVICES = Object.freeze(['db', 'db-setup', 'rab-api', 'rab-redis', 'rab-worker']);
 const APP_SERVICES = Object.freeze(['rab-api', 'rab-worker']);
-const ADMIN_SERVICES = Object.freeze(['db-setup', 'db-harden']);
+const ADMIN_SERVICES = Object.freeze(['db-setup']);
+/** H250: db-setup's credential-free hand-over (the database address only): rw on db-setup, ro on rab-api / rab-worker. */
+const TARGET_VOLUME = 'crewflow-db-target';
+const TARGET_DIR = '/run/crewflow/db-target';
+/** H250: compose.env names retired by the one-job design (each refused, value never shown). */
+const RETIRED_COMPOSE_KEYS = Object.freeze({
+  PG_ADMIN_URL: 'the admin URL is PG_DATABASE_URL now (H250)',
+  PG_ADMIN_DIRECT_URL: 'the admin URL is PG_DATABASE_URL, already the direct address on DigitalOcean (H250)',
+  PG_DATABASE_APP_PASSWORD: 'the crewflow_owner password is derived from APP_SECRET (H250)',
+  PG_DATABASE_HOST: 'db-setup hands the address to rab-api / rab-worker (H250)',
+  PG_DATABASE_PORT: 'db-setup hands the address to rab-api / rab-worker (H250)',
+  PG_DATABASE_NAME: 'db-setup hands the address to rab-api / rab-worker (H250)',
+  CREWFLOW_ROTATE_APP_PASSWORD: 'a changed APP_SECRET is applied by db-setup at the next deploy (H250)',
+  CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS: 'db-harden is merged into db-setup (H250)',
+  PG_DATABASE_ADMIN_URL: 'retired (the admin URL is PG_DATABASE_URL)',
+});
+/** H250: the application secret's shape, as db-setup.sh and the entrypoints accept it. */
+const APP_SECRET_MIN = 32;
+const appSecretProblem = (value, label = 'APP_SECRET') => {
+  const v = String(value ?? '');
+  if (v === '') return `${label}: missing (H250: db-setup, rab-api and rab-worker derive the crewflow_owner password from it)`;
+  if (v.length < APP_SECRET_MIN || /\s/.test(v)) return `${label}: must be at least ${APP_SECRET_MIN} characters with no whitespace (openssl rand -hex 48)`;
+  return null;
+};
 const EDGE_SUBNET = '172.16.30.0/24';
 const EDGE_GATEWAY = '172.16.30.1';
 const TRUSTED_PROXY = `${EDGE_GATEWAY}/32`;
@@ -160,31 +190,80 @@ function checkModel(model, { expectAdminUrl = null } = {}) {
 
   // Decision 25.2: enforce, never warn.
   for (const name of APP_SERVICES) if (envOf(services[name]).CREWFLOW_RUNTIME_ISOLATION !== 'enforce') p(`${name}: CREWFLOW_RUNTIME_ISOLATION must be enforce (decision 25.2)`);
-  // The admin URL reaches db-setup / db-harden only.
+  // H250 (owner decision 2027-01-02): the admin URL reaches db-setup ONLY. rab-api and rab-worker pin PG_DATABASE_URL and
+  // PG_ADMIN_URL to "", hold no postgres:// value anywhere in their definition, and build their own crewflow_owner URL from
+  // the hand-over and APP_SECRET.
   for (const name of APP_SERVICES) {
-    const e = envOf(services[name]);
-    if ((e.PG_ADMIN_URL ?? '') !== '' || (e.PG_ADMIN_DIRECT_URL ?? '') !== '') p(`${name}: receives the database admin URL`);
+    const s = services[name] ?? {};
+    const e = envOf(s);
+    if (e.PG_DATABASE_URL !== '') p(`${name}: PG_DATABASE_URL must be pinned "" (H250: it builds its crewflow_owner URL from db-setup's hand-over; it never receives the admin URL)`);
+    if (e.PG_ADMIN_URL !== '') p(`${name}: PG_ADMIN_URL must be pinned "" (owner decision L-2)`);
+    if ((e.PG_ADMIN_DIRECT_URL ?? '') !== '') p(`${name}: receives the database admin URL`);
+    if (/postgres(ql)?:\/\//i.test(JSON.stringify(s))) p(`${name}: receives the database admin URL (a postgres:// value in its definition; H250: no database URL reaches rab-api / rab-worker)`);
+    // A retired name pinned to "" (defence in depth: an env-file value can never reach the process) is fine; a value is not.
+    for (const k of Object.keys(RETIRED_COMPOSE_KEYS)) if (Object.hasOwn(e, k) && k !== 'PG_ADMIN_URL' && String(e[k] ?? '') !== '') p(`${name}: has the retired ${k} with a value`);
+    if (name === 'rab-api') {
+      if (e.DISABLE_DB_MIGRATIONS !== 'true') p('rab-api: DISABLE_DB_MIGRATIONS must be "true" (H250: db-setup migrates; the API only checks, exit 65 when behind)');
+      if (e.CREWFLOW_MIGRATE_ON_START === 'true') p('rab-api: CREWFLOW_MIGRATE_ON_START must not be "true" (H250: db-setup migrates)');
+    }
   }
-  if (expectAdminUrl !== null) {
-    for (const name of ADMIN_SERVICES) if (envOf(services[name]).PG_ADMIN_URL !== expectAdminUrl) p(`${name}: does not receive compose.env's PG_ADMIN_URL`);
+  const setup = services['db-setup'] ?? {};
+  const senv = envOf(setup);
+  for (const msg of adminUrlProblems(senv.PG_DATABASE_URL, 'db-setup PG_DATABASE_URL (rendered)')) p(msg);
+  if (expectAdminUrl !== null && senv.PG_DATABASE_URL !== expectAdminUrl) p("db-setup: does not receive compose.env's PG_DATABASE_URL (the admin URL)");
+  for (const k of Object.keys(RETIRED_COMPOSE_KEYS)) if (Object.hasOwn(senv, k) && String(senv[k] ?? '') !== '') p(`db-setup: has the retired ${k} with a value`);
+  // H250: ONE APP_SECRET, the same committed compose.env value on the three services.
+  const secrets = ['db-setup', ...APP_SERVICES].map((n) => envOf(services[n]).APP_SECRET);
+  if (secrets.some((v) => v === undefined || String(v) === '')) p('APP_SECRET: must be committed from compose.env on db-setup, rab-api and rab-worker (H250)');
+  else if (new Set(secrets).size !== 1) p('APP_SECRET differs between db-setup, rab-api and rab-worker (the crewflow_owner password would not match)');
+  // H250: the hand-over volume: db-setup read-write, rab-api / rab-worker read-only, nothing else.
+  for (const name of names) {
+    const mounts = (services[name]?.volumes ?? []).filter((v) => v?.source === TARGET_VOLUME || String(v?.target ?? '').replace(/\/+$/, '') === TARGET_DIR);
+    if (name === 'db-setup') {
+      if (mounts.length !== 1 || mounts[0].type !== 'volume' || mounts[0].source !== TARGET_VOLUME || mounts[0].target !== TARGET_DIR || mounts[0].read_only === true) p(`db-setup: must mount the ${TARGET_VOLUME} volume read-write at ${TARGET_DIR} (the hand-over it writes)`);
+    } else if (APP_SERVICES.includes(name)) {
+      if (mounts.length !== 1 || mounts[0].type !== 'volume' || mounts[0].source !== TARGET_VOLUME || mounts[0].target !== TARGET_DIR || mounts[0].read_only !== true) p(`${name}: must mount the ${TARGET_VOLUME} volume READ-ONLY at ${TARGET_DIR} (db-setup's hand-over)`);
+    } else if (mounts.length) p(`${name}: mounts ${TARGET_VOLUME} (only db-setup, rab-api and rab-worker)`);
   }
-  // The crewflow_owner URL: DigitalOcean host, direct port, verify-full, identical on every service.
-  const urls = [...APP_SERVICES, ...ADMIN_SERVICES].map((n) => envOf(services[n]).PG_DATABASE_URL);
-  if (new Set(urls).size !== 1) p('PG_DATABASE_URL differs between db-setup, db-harden, rab-api and rab-worker');
-  for (const msg of ownerUrlProblems(urls[0], 'PG_DATABASE_URL (rendered)')) p(msg);
+  // The hand-over is this project's own plain local volume: a planted address in a shared or aliased volume would make
+  // rab-api / rab-worker send the APP_SECRET-derived crewflow_owner password to another host.
+  const targetVol = model?.volumes?.[TARGET_VOLUME];
+  const project = String(model?.name ?? '');
+  if (targetVol === undefined) p(`volume ${TARGET_VOLUME}: must be declared (db-setup's hand-over)`);
+  else {
+    if (targetVol?.external === true || (targetVol?.external && typeof targetVol.external === 'object')) p(`volume ${TARGET_VOLUME}: must be project-scoped, not external`);
+    if (targetVol?.name != null && project && String(targetVol.name) !== `${project}_${TARGET_VOLUME}`) p(`volume ${TARGET_VOLUME}: has a name override (it could alias another project's volume)`);
+    if ((targetVol?.driver != null && targetVol.driver !== 'local') || (targetVol?.driver_opts && Object.keys(targetVol.driver_opts).length)) p(`volume ${TARGET_VOLUME}: has a non-local driver or driver options (a plain local volume only)`);
+  }
+  for (const [key, v] of Object.entries(model?.volumes ?? {})) {
+    const n = String(v?.name ?? key);
+    if (key !== TARGET_VOLUME && (n === TARGET_VOLUME || n.endsWith(`_${TARGET_VOLUME}`))) p(`volume ${key}: is named like the ${TARGET_VOLUME} hand-over (an alias of it)`);
+  }
   // env_file and the depends_on conditions (both dropped by OpenShip).
   for (const name of APP_SERVICES) {
     const files = (services[name]?.env_file ?? []).map((f) => path.basename(String(f?.path ?? f)));
     for (const f of ['database.env', 'runtime.env']) if (!files.includes(f)) p(`${name}: env_file ${f} is missing`);
+    if (JSON.stringify(files) !== JSON.stringify(['database.env', 'runtime.env'])) p(`${name}: env_file must be exactly database.env and runtime.env (never compose.env: it holds the admin URL)`);
   }
   for (const name of ADMIN_SERVICES) {
     const files = (services[name]?.env_file ?? []).map((f) => path.basename(String(f?.path ?? f)));
     if (JSON.stringify(files) !== JSON.stringify(['database.env'])) p(`${name}: env_file must be database.env only`);
   }
+  // compose.env is the interpolation file, never an env_file of any service (H250, owner condition (b)).
+  for (const name of names) {
+    const files = (services[name]?.env_file ?? []).map((f) => path.basename(String(f?.path ?? f)));
+    if (files.some((f) => /^compose\.env/.test(f))) p(`${name}: names compose.env as an env_file (it is the interpolation file; it holds the admin URL)`);
+  }
+  if (hasDeps(setup.depends_on)) p('db-setup: has depends_on (it waits for the database itself; there is no db container on DigitalOcean)');
+  if (setup.restart !== 'no') p('db-setup: restart must be "no" (a one-shot)');
   if (api.depends_on?.['db-setup']?.condition !== 'service_completed_successfully') p('rab-api: must wait for db-setup (service_completed_successfully)');
   if (api.depends_on?.['rab-redis']?.condition !== 'service_healthy') p('rab-api: must wait for a healthy rab-redis');
+  if (worker.depends_on?.['db-setup']?.condition !== 'service_completed_successfully') p('rab-worker: must wait for db-setup (service_completed_successfully, H250)');
   if (worker.depends_on?.['rab-api']?.condition !== 'service_healthy' || worker.depends_on?.['rab-api']?.restart !== true) p('rab-worker: must wait for a healthy rab-api with restart: true');
   if (worker.depends_on?.['rab-redis']?.condition !== 'service_healthy') p('rab-worker: must wait for a healthy rab-redis');
+  // H250: the Worker's health check is this image's script, with no provisioner-off env prefix.
+  const wtest = (worker.healthcheck?.test ?? []).map(String);
+  if (wtest.some((t) => /CREWFLOW_PROVISIONER_ENABLED/.test(t)) || wtest[0] === 'CMD' && wtest[1] === 'env') p('rab-worker: the health check still carries the retired CREWFLOW_PROVISIONER_ENABLED env prefix (H250)');
   // The cluster CA (A13): the committed path, read-only, from the secret directory (the ACL file's directory), on every
   // service that connects (verify-full); the generic external-database mount stays empty, so there is exactly one CA.
   const aclSource = (redis.volumes ?? []).find((v) => v?.target === ACL_TARGET)?.source;
@@ -236,12 +315,16 @@ function doUrlProblems(value, label) {
   return problems;
 }
 
-function ownerUrlProblems(value, label) {
+/** H250: the cluster's ADMIN URL (db-setup only): doUrlProblems + never crewflow_owner + never defaultdb. */
+function adminUrlProblems(value, label) {
+  if (value === undefined || value === null || String(value) === '') return [`${label}: missing (the cluster's doadmin URL; H250: db-setup only)`];
   const u = parseUrl(value);
   const problems = doUrlProblems(value, label);
-  if (u && decodeURIComponent(u.username) !== 'crewflow_owner') problems.push(`${label}: must log in as crewflow_owner`);
+  if (u && decodeURIComponent(u.username) === 'crewflow_owner') problems.push(`${label}: must be the cluster's admin login (doadmin), never crewflow_owner (H250: db-setup creates crewflow_owner with it)`);
+  if (u && u.pathname.replace(/^\//, '') === 'defaultdb') problems.push(`${label}: names defaultdb; create a database for Crewflow (crewflow) and name it`);
   return problems;
 }
+const hasDeps = (deps) => (Array.isArray(deps) ? deps.length > 0 : Object.keys(deps ?? {}).length > 0);
 
 // --------------------------------------------------------------------------------------------------------- env lints
 
@@ -252,29 +335,14 @@ function lintComposeEnv(text, { template = false } = {}) {
   const get = (k) => env.get(k);
   if (get('CREWFLOW_BUNDLED_DB') !== '0') problems.push('CREWFLOW_BUNDLED_DB: must be 0 (Managed PostgreSQL, decision 24 a)');
   if (env.has('PG_DATABASE_PASSWORD')) problems.push('PG_DATABASE_PASSWORD: must not be set (no bundled db on DigitalOcean)');
-  if (env.has('PG_ADMIN_DIRECT_URL')) problems.push('PG_ADMIN_DIRECT_URL: must not be set (PG_ADMIN_URL is already the direct address on DigitalOcean)');
-  const admin = get('PG_ADMIN_URL');
-  if (!admin) problems.push('PG_ADMIN_URL: missing (the cluster\'s doadmin URL, used by db-setup and db-harden only)');
-  else {
-    problems.push(...doUrlProblems(admin, 'PG_ADMIN_URL'));
-    const u = parseUrl(admin);
-    if (u && decodeURIComponent(u.username) === 'crewflow_owner') problems.push('PG_ADMIN_URL: must be the admin login, never crewflow_owner');
-    if (u && u.pathname.replace(/^\//, '') === 'defaultdb') problems.push('PG_ADMIN_URL: names defaultdb; create a database for Crewflow (crewflow) and name it');
-  }
-  const adminUrl = parseUrl(admin);
-  const ownerUrl = get('PG_DATABASE_URL');
-  const parts = ['PG_DATABASE_APP_PASSWORD', 'PG_DATABASE_HOST', 'PG_DATABASE_PORT', 'PG_DATABASE_NAME'].filter((k) => env.has(k));
-  if (ownerUrl && parts.length) problems.push(`PG_DATABASE_URL and ${parts.join(', ')}: set the whole URL or its parts, never both`);
-  if (ownerUrl) {
-    problems.push(...ownerUrlProblems(ownerUrl, 'PG_DATABASE_URL'));
-    const o = parseUrl(ownerUrl);
-    if (o && adminUrl && (o.hostname !== adminUrl.hostname || o.port !== adminUrl.port || o.pathname !== adminUrl.pathname)) problems.push('PG_DATABASE_URL: must name the same host, port and database as PG_ADMIN_URL');
-  } else {
-    for (const k of ['PG_DATABASE_APP_PASSWORD', 'PG_DATABASE_HOST', 'PG_DATABASE_PORT', 'PG_DATABASE_NAME']) if (!get(k)) problems.push(`${k}: missing (or set the whole PG_DATABASE_URL)`);
-    if (get('PG_DATABASE_PORT') && get('PG_DATABASE_PORT') !== DO_DIRECT_PORT) problems.push(`PG_DATABASE_PORT: must be the direct port ${DO_DIRECT_PORT}${get('PG_DATABASE_PORT') === DO_POOL_PORT ? ` (${DO_POOL_PORT} is the connection pool)` : ''}`);
-    if (adminUrl && get('PG_DATABASE_HOST') && get('PG_DATABASE_HOST') !== adminUrl.hostname) problems.push('PG_DATABASE_HOST: must be the same host as PG_ADMIN_URL');
-    if (adminUrl && get('PG_DATABASE_NAME') && get('PG_DATABASE_NAME') !== adminUrl.pathname.replace(/^\//, '')) problems.push('PG_DATABASE_NAME: must be the same database as PG_ADMIN_URL');
-    if (get('PG_DATABASE_HOST') && !get('PG_DATABASE_HOST').endsWith(DO_HOST_SUFFIX)) problems.push(`PG_DATABASE_HOST: not a DigitalOcean Managed PostgreSQL host (*${DO_HOST_SUFFIX})`);
+  for (const [k, why] of Object.entries(RETIRED_COMPOSE_KEYS)) if (env.has(k)) problems.push(`${k}: must not be set (${why})`);
+  // H250: PG_DATABASE_URL is the cluster's ADMIN URL (db-setup only), on the direct port with verify-full.
+  problems.push(...adminUrlProblems(get('PG_DATABASE_URL'), 'PG_DATABASE_URL'));
+  // H250: APP_SECRET moved here from runtime.env (db-setup derives the crewflow_owner password from it).
+  const secret = get('APP_SECRET');
+  if (!(template && isPlaceholder(secret))) {
+    const why = appSecretProblem(secret);
+    if (why) problems.push(why);
   }
   if (env.has('CREWFLOW_PG_CA_FILE')) problems.push(`CREWFLOW_PG_CA_FILE: not used on DigitalOcean; put the cluster CA at \${CREWFLOW_SECRETS_DIR}/${PG_CA_FILE_NAME} (the override mounts it at ${PG_CA_TARGET})`);
   if (env.has('CREWFLOW_API_BIND') && get('CREWFLOW_API_BIND') !== '127.0.0.1') problems.push('CREWFLOW_API_BIND: must be 127.0.0.1 (Caddy on the host is the only client)');
@@ -289,8 +357,21 @@ function lintDatabaseEnv(text) {
   if (env.has('PG_SSL_CA_CERT_PATH') && env.get('PG_SSL_CA_CERT_PATH') !== PG_CA_TARGET) problems.push(`PG_SSL_CA_CERT_PATH: the DigitalOcean override commits ${PG_CA_TARGET}; remove this line (any other value is stale)`);
   if (env.has('PG_SSL_CA_CERT')) problems.push('PG_SSL_CA_CERT: use the mounted file (PG_SSL_CA_CERT_PATH) on DigitalOcean, not inline PEM');
   if (env.has('PG_SSL_ALLOW_SELF_SIGNED')) problems.push('PG_SSL_ALLOW_SELF_SIGNED: never in production');
+  problems.push(...noDatabaseCredentialProblems(env, 'database.env'));
   if (!env.get('PG_EXPECTED_DATABASE_NAME')) problems.push('PG_EXPECTED_DATABASE_NAME: missing (the database created for Crewflow)');
   else if (env.get('PG_EXPECTED_DATABASE_NAME') === 'defaultdb') problems.push('PG_EXPECTED_DATABASE_NAME: defaultdb; use the database created for Crewflow');
+  return problems;
+}
+
+/**
+ * H250: database.env and runtime.env reach rab-api and rab-worker (database.env db-setup too): no APP_SECRET (the committed
+ * compose.env value would silently override it) and no database URL or password of any kind. Names only.
+ */
+function noDatabaseCredentialProblems(env, file) {
+  const problems = [];
+  if (env.has('APP_SECRET')) problems.push(`APP_SECRET: move it to compose.env (H250: db-setup, rab-api and rab-worker take the committed compose.env value, which would silently override ${file})`);
+  for (const k of ['PG_DATABASE_URL', 'PG_DATABASE_PASSWORD', ...Object.keys(RETIRED_COMPOSE_KEYS)]) if (env.has(k)) problems.push(`${k}: never in ${file} (H250: compose.env only, db-setup only, or retired)`);
+  for (const [k, v] of env) if (/postgres(ql)?:\/\//i.test(String(v ?? '')) && k !== 'PG_DATABASE_URL') problems.push(`${k}: holds a PostgreSQL URL (no database URL in ${file}; H250)`);
   return problems;
 }
 
@@ -321,6 +402,7 @@ const DO_BLOCKED_SMTP_PORTS = Object.freeze([25, 465, 587]);
 function lintRuntimeEnv(text, { template = false } = {}) {
   const problems = [];
   const env = envMap(text);
+  problems.push(...noDatabaseCredentialProblems(env, 'runtime.env'));
   if (env.has('TRUSTED_PROXY_CIDRS') && env.get('TRUSTED_PROXY_CIDRS') !== TRUSTED_PROXY) problems.push(`TRUSTED_PROXY_CIDRS: must be exactly ${TRUSTED_PROXY} or absent (the DigitalOcean override commits it: the Docker gateway the host's Caddy arrives from)`);
   const redis = parseUrl(env.get('REDIS_URL'));
   if (!redis || redis.protocol !== 'redis:') problems.push('REDIS_URL: not a redis:// URL');
@@ -537,10 +619,12 @@ function trustPoolPemProblems(pem, label) {
 const SENTINEL_HOST = 'private-db-postgresql-lon1-00000-do-user-0-0.a.db.ondigitalocean.com';
 const SENTINEL_ADMIN_PW = 'SENTINEL-DO-DOADMIN-PW-6e2a91'; // gitleaks:allow (synthetic marker, not a credential)
 const SENTINEL_APP_PW = 'SENTINELDOAPPOWNERPW3f8b0c71d2e94a65'; // gitleaks:allow (synthetic marker, not a credential)
+const SENTINEL_APP_SECRET = 'SENTINEL-DO-APP-SECRET-0000000000000000000000000000000000'; // gitleaks:allow (synthetic marker, not a credential)
 const SENTINEL_VALUES = Object.freeze({
   'doadmin-password': SENTINEL_ADMIN_PW,
   'private-cluster-host': SENTINEL_HOST.replace(/\.db\.ondigitalocean\.com$/, ''),
   'openssl-rand-hex-32': SENTINEL_APP_PW,
+  'app-secret': SENTINEL_APP_SECRET,
   'image-index-digest-64-hex': '0'.repeat(64),
   'redis-index-digest-64-hex': '2'.repeat(64),
   'redis-app-password': 'SENTINEL-DO-REDIS-PW-9a11c4', // gitleaks:allow (synthetic marker, not a credential)
@@ -568,7 +652,7 @@ function digitalOceanRuntimeText() {
     return !(m && doKeys.has(m[1]));
   });
   const genericFilled = generic.join('\n')
-    .replace(/<app-secret>/g, 'SENTINEL-DO-APP-SECRET-0000000000000000000000000000000000')
+    .replace(/<app-secret>/g, SENTINEL_APP_SECRET)
     .replace(/<smtp-host>/g, 'smtp.example.com').replace(/<smtp-user>/g, 'mailer').replace(/<smtp-password>/g, 'SENTINEL-SMTP')
     .replace(/<sender-address>/g, 'noreply@example.com');
   const doText = doLines.map((e) => `${e.key}=${e.value}`).join('\n');
@@ -745,14 +829,14 @@ function main(argv) {
       console.log(`[digitalocean] FAIL docker compose config: ${String(e.stderr ?? e.message).trim().split('\n').slice(-2).join(' | ').replace(/postgres(ql)?:\/\/\S+/g, '<url>')}`);
       return 1;
     }
-    failed += report('image.yml + digitalocean override (this server)', checkModel(model, { expectAdminUrl: envMap(text).get('PG_ADMIN_URL') ?? null }));
+    failed += report('image.yml + digitalocean override (this server)', checkModel(model, { expectAdminUrl: envMap(text).get('PG_DATABASE_URL') ?? null }));
     return failed ? 1 : 0;
   }
   if (argv.length) { console.error('usage: verify-digitalocean.cjs [--environment --env-file <f> [--caddyfile <f>] | --lint-env-file <kind> <f> | --lint-acl <f> | --lint-caddyfile <f>]'); return 2; }
   let failed = report('DigitalOcean templates', templateProblems());
   if (!composeAvailable()) { console.error('[digitalocean] docker compose is not available (needed to render the shape)'); return 2; }
   const model = render();
-  failed += report('docker-compose.image.yml + digitalocean/docker-compose.digitalocean.yml', checkModel(model, { expectAdminUrl: materialise(envMap(fs.readFileSync(TEMPLATES.compose, 'utf8')).get('PG_ADMIN_URL')) }));
+  failed += report('docker-compose.image.yml + digitalocean/docker-compose.digitalocean.yml', checkModel(model, { expectAdminUrl: materialise(envMap(fs.readFileSync(TEMPLATES.compose, 'utf8')).get('PG_DATABASE_URL')) }));
   return failed ? 1 : 0;
 }
 
@@ -761,5 +845,6 @@ module.exports = {
   main, connectionBudget, templateProblems, materialise,
   digitalOceanRuntimeText, render, composeAvailable, BUDGET, DO_PLAN_CONNECTIONS, TEMPLATES, IMAGE_FILE, DO_FILE, SENTINEL_ADMIN_PW,
   SENTINEL_HOST, TRUSTED_PROXY, EDGE_SUBNET, EDGE_GATEWAY, PG_CA_TARGET, GENERIC_PG_CA_TARGET, caFileProblems,
+  SENTINEL_APP_SECRET, RETIRED_COMPOSE_KEYS, TARGET_VOLUME, TARGET_DIR, adminUrlProblems, noDatabaseCredentialProblems,
 };
 if (require.main === module) process.exit(main(process.argv.slice(2)));

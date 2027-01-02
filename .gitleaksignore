@@ -74,3 +74,9 @@ e8d627edd39afc3901dbe09527eb56694a36b69b:packages/rab-server/src/engine/core-mod
 
 # ACCESS_CHANGED_BODY_MD5: MD5 of a fixed email template body (drift check), not a secret. H179.
 3a4fdc5e72233b9835d40592266bbbdb20e0923c:packages/rab-server/src/database/typeorm/core/migrations/1786724740000-AdminAuditAccessChangedAction.ts:generic-api-key:31
+
+# H250 (#656): the commit that added the H250 prestart shell tests used two made-up APP_SECRET test values (a 41-char
+# "strong" one and a 20-char "too short" one) as literals. The next commit builds both at run time from fragments, so the
+# file at head has no such literal. Test-only, never in any config, env, compose file or doc. Not a credential.
+5ac75b69ee3fbf71efd377086a08537bc82ea6ce:packages/rab-docker/rab/api-prestart-test/run-prestart-shell-tests.cjs:generic-api-key:618
+5ac75b69ee3fbf71efd377086a08537bc82ea6ce:packages/rab-docker/rab/api-prestart-test/run-prestart-shell-tests.cjs:generic-api-key:944

@@ -5,8 +5,8 @@
 
 > **OUTDATED for deploying (2026-11-11).** Production now deploys exactly like Twenty: one image variable,
 > `CREWFLOW_IMAGE_TAG` (a `sha256:` digest), and one command. **Deploy the API and Worker together, from the same image
-> tag, with `docker compose pull && docker compose up -d`. The API starts first and migrates; the Worker starts when the
-> API is healthy. Never update the API alone while an older Worker keeps running. Take a provider snapshot/restore point
+> tag, with `docker compose pull && docker compose up -d`. The one-shot db-setup job migrates first (H250, 2 Jan 2027;
+> before H250 the API migrated on start); the API starts after it, the Worker when the API is healthy. Never update the API alone while an older Worker keeps running. Take a provider snapshot/restore point
 > before each production deploy.** Rollback: `CREWFLOW_IMAGE_TAG=<previous digest>`, then the same command. Any
 > per-service `up -d --no-deps rab-api` / `rab-worker`, `rab-migrate` or `CREWFLOW_IMAGE_DIGEST` step below is superseded;
 > follow `OWNER-LOGIN-DEPLOYMENT.md` section 3.
@@ -460,8 +460,10 @@ The marker is `upgrade-blocked: HwsCutover (<class>)`. Each failed workspace als
 
 **Per class.** No fix below is automatic, and no data is ever dropped. A data change is an owner decision (CLAUDE.md:
 never invent a rule that touches payroll, attendance or retention). The owner login makes it in one reviewed, recorded
-transaction, after a fresh backup (§5.1). Then restart rab-api (`docker compose restart rab-api`): its migrate child runs
-the start again and re-probes only the workspaces that are not yet verified.
+transaction, after a fresh backup (§5.1). Then re-run the migrate child, which re-probes only the workspaces that are
+not yet verified. Since H250 it runs in the one-shot db-setup job, not in rab-api, so `docker compose restart rab-api`
+no longer re-runs it: run `docker compose up -d` so db-setup runs again (**to confirm** in the H250 rehearsal that this
+re-runs the completed db-setup; `OWNER-LOGIN-DEPLOYMENT.md` §0).
 
 - **`HWS_CUTOVER_MISMATCH`** (state `started`, still blocked): the copy ran, and verification found differences listed per
   table. The core copy is untouched and fenced read-only for the application.
