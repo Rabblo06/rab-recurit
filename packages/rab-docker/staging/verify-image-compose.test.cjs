@@ -92,33 +92,72 @@ const weakenings = [
   ['a strict switch committed as a typo (X3.1)', (v) => { v.services['rab-worker'].environment.WORKER_FAST_PUBLISH_NOTIFY = 'True'; }, /rab-worker: WORKER_FAST_PUBLISH_NOTIFY must be exactly true or false/],
   ['Redis ACL mount removed', (v) => { v.services['rab-redis'].volumes = v.services['rab-redis'].volumes.filter((x) => !/acl/.test(x.target)); }, /ACL file not mounted/],
   ['migration credential reaches the API', (v) => { v.services['rab-api'].environment.PG_DATABASE_URL = `postgresql://crewflow_migrator:${SENTINEL_MIGRATOR_PW}@h:5432/rab`; }, /rab-api: PG_DATABASE_URL carries a migration\/ops credential/],
-  // Owner decision 2026-11-18 (Twenty's way): one crewflow_owner PG_DATABASE_URL on db-setup, rab-api and rab-worker.
+  // H250 (owner decision 2027-01-02, the Twenty Helm way): the admin URL is db-setup's PG_DATABASE_URL ONLY; rab-api and
+  // rab-worker pin PG_DATABASE_URL and PG_ADMIN_URL to "", hold no postgres:// value anywhere, carry db-setup's APP_SECRET,
+  // mount the credential-free hand-over read-only and wait for db-setup.
   ["an env file's PG_DATABASE_URL wins on the API", (v) => { v.services['rab-api'].environment.PG_DATABASE_URL = `postgresql://crewflow_owner:${SENTINEL_OWNER_PW}@db-direct.example:5432/rab?sslmode=verify-full`; }, /rab-api: PG_DATABASE_URL carries a value from an env file's PG_DATABASE_URL/],
-  ["an admin URL as the Worker's PG_DATABASE_URL", (v) => { v.services['rab-worker'].environment.PG_DATABASE_URL = 'postgresql://postgres:x@db:5432/crewflow?sslmode=verify-full'; }, /rab-worker: PG_DATABASE_URL does not log in as crewflow_owner/],
-  ['the API on another crewflow_owner URL than db-setup', (v) => { v.services['rab-api'].environment.PG_DATABASE_URL = 'postgresql://crewflow_owner:x@other:5432/crewflow?sslmode=verify-full'; }, /rab-api: PG_DATABASE_URL differs from db-setup's/],
-  ['the Worker without PG_DATABASE_URL', (v) => { delete v.services['rab-worker'].environment.PG_DATABASE_URL; }, /rab-worker: PG_DATABASE_URL is not set in its environment/],
-  ['db-setup with an admin URL as PG_DATABASE_URL', (v) => { v.services['db-setup'].environment.PG_DATABASE_URL = 'postgresql://postgres:x@db:5432/crewflow?sslmode=verify-full'; }, /db-setup: PG_DATABASE_URL does not log in as crewflow_owner/],
-  ['the app password as a container variable', (v) => { v.services['rab-api'].environment.PG_DATABASE_APP_PASSWORD = 'x'; }, /rab-api: has PG_DATABASE_APP_PASSWORD/],
-  ['the retired setup volume mounted on the Worker', (v) => { v.services['rab-worker'].volumes.push({ type: 'volume', source: 'crewflow-db-target', target: '/run/crewflow/db-target', read_only: true }); }, /rab-worker: mounts crewflow-db-target at \/run\/crewflow\/db-target/],
-  ['something at the retired setup path on db-setup', (v) => { v.services['db-setup'].volumes.push({ type: 'bind', source: '/srv/x', target: '/run/crewflow/db-target/owner-password', read_only: true }); }, /db-setup: mounts something at \/run\/crewflow\/db-target\/owner-password/],
-  ['a second postgres:// value on the API', (v) => { v.services['rab-api'].labels = { x: 'postgresql://crewflow_owner:x@db:5432/crewflow' }; }, /rab-api: holds a postgres:\/\/ value outside PG_DATABASE_URL/],
+  ["an admin URL as the Worker's PG_DATABASE_URL", (v) => { v.services['rab-worker'].environment.PG_DATABASE_URL = 'postgresql://postgres:x@db:5432/crewflow?sslmode=verify-full'; }, /rab-worker: has PG_DATABASE_URL with a value/],
+  ["the admin URL as the Worker's PG_DATABASE_URL: no postgres:// value either", (v) => { v.services['rab-worker'].environment.PG_DATABASE_URL = 'postgresql://doadmin:x@db-direct.example:25060/crewflow?sslmode=verify-full'; }, /rab-worker: holds a postgres:\/\/ value somewhere in its definition/],
+  ['a crewflow_owner URL committed on the API (H250: it builds its own)', (v) => { v.services['rab-api'].environment.PG_DATABASE_URL = 'postgresql://crewflow_owner:x@other:5432/crewflow?sslmode=verify-full'; }, /rab-api: has PG_DATABASE_URL with a value/],
+  ['the admin URL on the API under another name', (v) => { v.services['rab-api'].environment.CREWFLOW_SETUP_URL = 'postgresql://doadmin:x@db-direct.example:25060/crewflow?sslmode=verify-full'; }, /rab-api: holds a postgres:\/\/ value somewhere in its definition/],
+  ['the admin URL in a Worker label', (v) => { v.services['rab-worker'].labels = { x: 'postgres://doadmin:x@db-direct.example:25060/crewflow' }; }, /rab-worker: holds a postgres:\/\/ value somewhere in its definition/],
+  ['the Worker without its PG_DATABASE_URL pin', (v) => { delete v.services['rab-worker'].environment.PG_DATABASE_URL; }, /rab-worker: PG_DATABASE_URL is not pinned to ""/],
+  ['the API without its PG_ADMIN_URL pin', (v) => { delete v.services['rab-api'].environment.PG_ADMIN_URL; }, /rab-api: PG_ADMIN_URL is not pinned to ""/],
+  ['PG_ADMIN_URL with a value on the API', (v) => { v.services['rab-api'].environment.PG_ADMIN_URL = 'x'; }, /rab-api: has PG_ADMIN_URL with a value/],
+  ['the retired PG_ADMIN_DIRECT_URL with a value on the Worker', (v) => { v.services['rab-worker'].environment.PG_ADMIN_DIRECT_URL = 'x'; }, /rab-worker: has the retired PG_ADMIN_DIRECT_URL with a value/],
+  ['the retired app password on the API', (v) => { v.services['rab-api'].environment.PG_DATABASE_APP_PASSWORD = 'x'; }, /rab-api: has the retired PG_DATABASE_APP_PASSWORD with a value/],
+  ['db-setup with the crewflow_owner URL (H250: it needs the admin URL)', (v) => { v.services['db-setup'].environment.PG_DATABASE_URL = 'postgresql://crewflow_owner:x@db:5432/crewflow?sslmode=verify-full'; }, /db-setup: PG_DATABASE_URL logs in as crewflow_owner/],
+  ['db-setup with a former separated login', (v) => { v.services['db-setup'].environment.PG_DATABASE_URL = 'postgresql://crewflow_app:x@db:5432/crewflow?sslmode=verify-full'; }, /db-setup: PG_DATABASE_URL is not an admin login/],
+  ['db-setup without PG_DATABASE_URL', (v) => { delete v.services['db-setup'].environment.PG_DATABASE_URL; }, /db-setup: PG_DATABASE_URL is not set/],
+  ['db-setup with the retired PG_ADMIN_URL', (v) => { v.services['db-setup'].environment.PG_ADMIN_URL = 'postgresql://doadmin:x@db-direct.example:25060/crewflow?sslmode=verify-full'; }, /db-setup: has the retired PG_ADMIN_URL with a value/],
+  ['db-setup with the retired app password', (v) => { v.services['db-setup'].environment.PG_DATABASE_APP_PASSWORD = 'x'; }, /db-setup: has the retired PG_DATABASE_APP_PASSWORD with a value/],
+  ['db-setup with the retired rotation switch', (v) => { v.services['db-setup'].environment.CREWFLOW_ROTATE_APP_PASSWORD = '1'; }, /db-setup: has the retired CREWFLOW_ROTATE_APP_PASSWORD with a value/],
+  ['db-setup without APP_SECRET', (v) => { delete v.services['db-setup'].environment.APP_SECRET; }, /db-setup: APP_SECRET is not set/],
+  ['the Worker without APP_SECRET', (v) => { delete v.services['rab-worker'].environment.APP_SECRET; }, /rab-worker: APP_SECRET is not committed/],
+  ['the API on another APP_SECRET than db-setup', (v) => { v.services['rab-api'].environment.APP_SECRET = 'another-app-secret-of-32-characters-0000'; }, /rab-api: APP_SECRET differs from db-setup's/],
+  ['the hand-over removed from the API', (v) => { v.services['rab-api'].volumes = v.services['rab-api'].volumes.filter((x) => x.source !== 'crewflow-db-target'); }, /rab-api: must mount the crewflow-db-target volume READ-ONLY/],
+  ['the hand-over writable on the Worker', (v) => { v.services['rab-worker'].volumes.find((x) => x.source === 'crewflow-db-target').read_only = false; }, /rab-worker: must mount the crewflow-db-target volume READ-ONLY/],
+  ['the hand-over mounted twice on the Worker', (v) => { v.services['rab-worker'].volumes.push({ type: 'volume', source: 'crewflow-db-target', target: '/srv/x', read_only: true }); }, /rab-worker: must mount the crewflow-db-target volume READ-ONLY .*once/],
+  ['the hand-over read-only on db-setup', (v) => { v.services['db-setup'].volumes.find((x) => x.source === 'crewflow-db-target').read_only = true; }, /db-setup: must mount the crewflow-db-target volume read-write/],
+  ['something else at the hand-over path on db-setup', (v) => { v.services['db-setup'].volumes.push({ type: 'bind', source: '/srv/x', target: '/run/crewflow/db-target/target.json', read_only: true }); }, /db-setup: must mount the crewflow-db-target volume read-write at \/run\/crewflow\/db-target, once/],
+  ['the hand-over on rab-redis', (v) => { v.services['rab-redis'].volumes.push({ type: 'volume', source: 'crewflow-db-target', target: '/run/crewflow/db-target', read_only: true }); }, /rab-redis: mounts crewflow-db-target or something at \/run\/crewflow\/db-target/],
+  ['the Worker no longer waits for db-setup', (v) => { delete v.services['rab-worker'].depends_on['db-setup']; }, /rab-worker: does not wait for db-setup \(service_completed_successfully\)/],
+  ['the API waits only for db-setup to start', (v) => { v.services['rab-api'].depends_on['db-setup'].condition = 'service_started'; }, /rab-api: does not wait for db-setup \(service_completed_successfully\)/],
+  ['a second postgres:// value on the API', (v) => { v.services['rab-api'].labels = { x: 'postgresql://crewflow_owner:x@db:5432/crewflow' }; }, /rab-api: holds a postgres:\/\/ value somewhere in its definition/],
+  ['a database URL on rab-redis', (v) => { v.services['rab-redis'].environment = { ...(v.services['rab-redis'].environment ?? {}), PG_DATABASE_URL: 'x' }; }, /rab-redis: has PG_DATABASE_URL/],
+  // H250: db-harden is merged into db-setup (which removes CREATEROLE itself); it, a dependency on it and its timeout stay refused.
+  ['db-harden added back', (v) => { v.services['db-harden'] = structuredClone(v.services['db-setup']); }, /db-harden: present \(H250: merged into db-setup/],
+  ['the API waits for a db-harden', (v) => { v.services['rab-api'].depends_on['db-harden'] = { condition: 'service_completed_successfully' }; }, /rab-api: depends on db-harden/],
+  ['the db-harden timeout on db-setup', (v) => { v.services['db-setup'].environment.CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS = '1200'; }, /db-setup: has CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS/],
+  ['the retired provisioner prefix back on the Worker health check', (v) => { v.services['rab-worker'].healthcheck.test = ['CMD-SHELL', 'CREWFLOW_PROVISIONER_ENABLED=false node health.js']; }, /rab-worker: the health check carries the retired CREWFLOW_PROVISIONER_ENABLED prefix/],
+  ['db-setup reads runtime.env', (_v, f) => { f.services['db-setup'].env_file = [{ path: '/x/database.env' }, { path: '/x/runtime.env' }]; }, /db-setup: must read database\.env only/],
+  ['the API reads compose.env', (_v, f) => { f.services['rab-api'].env_file = [{ path: '/x/database.env' }, { path: '/x/runtime.env' }, { path: '/x/compose.env' }]; }, /rab-api: must read database\.env and runtime\.env/],
+  ['db-setup restarts', (v) => { v.services['db-setup'].restart = 'on-failure'; }, /db-setup: restart is not "no"/],
+  ['db-setup publishes a port', (v) => { v.services['db-setup'].ports = [{ target: 1, published: '1', host_ip: '127.0.0.1' }]; }, /db-setup: publishes a port/],
+  ['db-setup on another image', (v) => { v.services['db-setup'].image = `adhin007/adolphus@sha256:${'3c'.repeat(32)}`; }, /db-setup: image differs from rab-api's/],
   ['migration approval on the Worker', (v) => { v.services['rab-worker'].environment.CREWFLOW_MIGRATION_APPROVED = 'pending-1-x'; }, /rab-worker: sets CREWFLOW_MIGRATION_APPROVED/],
   ['API reads .env.migrate', (_v, f) => { f.services['rab-api'].env_file = [{ path: '/x/.env.migrate' }]; }, /rab-api: names \.env\.migrate/],
   // Owner instruction 2026-11-18 (Twenty's Helm wait-for-db): db-setup waits for the database itself; nothing depends on db.
   ['db-setup depends on db again', (v) => { v.services['db-setup'].depends_on = { db: { condition: 'service_healthy', required: true } }; }, /db-setup: has depends_on \(db\)/],
   ['db-setup and production both depend on db again', (v, _f, p) => { for (const m of [v, p]) m.services['db-setup'].depends_on = { db: { condition: 'service_healthy', required: true } }; }, /db-setup: has depends_on \(db\)/],
   ['rab-api depends on db again', (v) => { v.services['rab-api'].depends_on.db = { condition: 'service_healthy', required: true }; }, /rab-api: depends on db/],
-  ['db-setup started directly, without the wait', (v) => { v.services['db-setup'].entrypoint = ['./db-setup.sh']; }, /db-setup: must start through the wait-for-db wrapper/],
-  ['the wait block edited in the compose wrapper', (v) => { v.services['db-setup'].entrypoint = v.services['db-setup'].entrypoint.map((x) => String(x).replace('"57P03"', '"57P04"')); }, /db-setup: entrypoint is neither exactly \.\/db-setup\.sh nor exactly the wait-for-db wrapper/],
+  // H250: ./db-setup.sh directly (its own bounded wait); the retired wait-for-db wrapper and any argument are refused.
+  ['db-setup through the retired wait-for-db wrapper', (v) => { v.services['db-setup'].entrypoint = ['/bin/sh', '-c', 'until pg_isready; do sleep 1; done; exec ./db-setup.sh', 'db-setup']; }, /db-setup: entrypoint is not exactly \.\/db-setup\.sh/],
+  ['db-setup with the retired harden argument', (v) => { v.services['db-setup'].entrypoint = ['./db-setup.sh', 'harden']; }, /db-setup: entrypoint is not exactly \.\/db-setup\.sh/],
+  ['db-setup with a command', (v) => { v.services['db-setup'].command = ['harden']; }, /db-setup: has a command/],
+  ['compose init on db-setup', (v) => { v.services['db-setup'].init = true; }, /db-setup: init: true/],
   ['the wait bound changed in one file', (v) => { v.services['db-setup'].environment.CREWFLOW_DB_WAIT_SECONDS = '30'; }, /db-setup: CREWFLOW_DB_WAIT_SECONDS is not the committed|db-setup\.environment\.CREWFLOW_DB_WAIT_SECONDS differs/],
   ['the API waits for a rab-migrate again', (v) => { v.services['rab-api'].depends_on['rab-migrate'] = { condition: 'service_completed_successfully' }; }, /rab-api: depends on rab-migrate|rab-api\.depends_on differs/],
-  ['API no longer migrates on start (O3 C1)', (v) => { v.services['rab-api'].environment.CREWFLOW_MIGRATE_ON_START = 'false'; }, /rab-api: CREWFLOW_MIGRATE_ON_START is not "true"/],
-  ['a bogus approval mode', (v) => { v.services['rab-api'].environment.CREWFLOW_MIGRATION_APPROVAL_MODE = 'off'; }, /rab-api: CREWFLOW_MIGRATION_APPROVAL_MODE is not none or token/],
+  // H250: db-setup migrates; the API never does (DISABLE_DB_MIGRATIONS "true", no CREWFLOW_MIGRATE_ON_START, no approval mode).
+  ['the API migrates on start again (H250)', (v) => { v.services['rab-api'].environment.CREWFLOW_MIGRATE_ON_START = 'true'; }, /rab-api: CREWFLOW_MIGRATE_ON_START is "true"/],
+  ['the API without DISABLE_DB_MIGRATIONS (H250)', (v) => { delete v.services['rab-api'].environment.DISABLE_DB_MIGRATIONS; }, /rab-api: DISABLE_DB_MIGRATIONS is not "true"/],
+  ['the approval mode on the API (H250: db-setup\'s)', (v) => { v.services['rab-api'].environment.CREWFLOW_MIGRATION_APPROVAL_MODE = 'none'; }, /rab-api: commits CREWFLOW_MIGRATION_APPROVAL_MODE/],
+  ['a bogus approval mode on db-setup', (v) => { v.services['db-setup'].environment.CREWFLOW_MIGRATION_APPROVAL_MODE = 'off'; }, /db-setup: CREWFLOW_MIGRATION_APPROVAL_MODE is not none or token/],
   // Owner decision 2026-11-20: AI is operator-set, default OFF (both files commit ${AI_ENABLED:-false}).
   ['AI pinned on in the variant', (v) => { v.services['rab-api'].environment.AI_ENABLED = 'true'; }, /rab-api: AI_ENABLED is not "false" when compose\.env does not set it/],
   ['AI pinned on in both files', (v, _f, p) => { for (const m of [v, p]) m.services['rab-worker'].environment.AI_ENABLED = 'true'; }, /rab-worker: AI_ENABLED is not "false" when compose\.env does not set it/],
   ['AI_ENABLED removed from the Worker', (v) => { delete v.services['rab-worker'].environment.AI_ENABLED; }, /rab-worker: AI_ENABLED is not "false"|rab-worker\.environment\.AI_ENABLED differs/],
-  ['API stops registering the schedulers (O3 C2)', (v) => { v.services['rab-api'].environment.DISABLE_CRON_JOBS_REGISTRATION = 'true'; }, /rab-api: must migrate and register/],
+  ['API stops registering the schedulers (O3 C2)', (v) => { v.services['rab-api'].environment.DISABLE_CRON_JOBS_REGISTRATION = 'true'; }, /rab-api: must register the job schedulers/],
   ['the Worker migrates (O3 C1)', (v) => { delete v.services['rab-worker'].environment.DISABLE_DB_MIGRATIONS; }, /rab-worker: DISABLE_DB_MIGRATIONS and DISABLE_CRON_JOBS_REGISTRATION/],
   ['the Worker registers schedulers (O3 C2)', (v) => { v.services['rab-worker'].environment.DISABLE_CRON_JOBS_REGISTRATION = 'false'; }, /rab-worker: DISABLE_DB_MIGRATIONS and DISABLE_CRON_JOBS_REGISTRATION/],
   ['interval scheduler committed again', (v) => { v.services['rab-worker'].environment.WORKER_SCHEDULER = 'interval'; }, /rab-worker: commits WORKER_SCHEDULER/],
@@ -197,8 +236,9 @@ const deployed = (mutate = () => {}, options = {}) => {
 test('environment mode: the deployed model passes, with the staging CA bind and prefix allowed', { skip }, () => {
   assert.deepEqual(deployed((v) => {
     for (const s of ['rab-api', 'rab-worker']) {
+      // H250: db-setup's read-only hand-over stays; the staging CA bind is the one allowed difference.
       v.services[s].volumes = [
-        { type: 'volume', source: 'crewflow-db-ca', target: '/run/crewflow/db-ca', read_only: true, volume: {} },
+        ...v.services[s].volumes.filter((x) => x.target !== '/run/crewflow/pg-ca.crt'),
         { type: 'bind', source: '/etc/x/pg-ca.crt', target: '/run/crewflow/pg-ca.crt', read_only: true },
       ];
       v.services[s].environment.STORAGE_KEY_PREFIX = 'staging';
@@ -254,87 +294,96 @@ test('environment mode: the env_file probe sees the committed env files (rab-api
 const EXTERNAL_OWNER_URL = 'postgresql://crewflow_owner:not-a-secret@db-direct.example.com:5432/crewflow?sslmode=verify-full'; // gitleaks:allow
 const NO_PASSWORD_BUNDLED_URL = 'postgresql://postgres:@db:5432/crewflow?sslmode=verify-full';
 /**
- * The deployed db-setup / db / app services as compose renders them for a compose.env (owner decision 2026-11-18):
- * `replicas` = CREWFLOW_BUNDLED_DB; `admin` = PG_ADMIN_URL (db-setup only); `app` = PG_DATABASE_URL, which compose renders
- * identically on db-setup, rab-api and rab-worker (unset: the bundled crewflow_owner URL); `password: false` = no
- * PG_DATABASE_PASSWORD (modes b and c: db's POSTGRES_PASSWORD and the bundled superuser URL's password render empty).
+ * The deployed db-setup / db services as compose renders them for a compose.env (H250): `replicas` = CREWFLOW_BUNDLED_DB;
+ * `admin` = PG_DATABASE_URL (db-setup only; unset: the bundled superuser URL built from PG_DATABASE_PASSWORD);
+ * `password: false` = no PG_DATABASE_PASSWORD (db's POSTGRES_PASSWORD, and the bundled URL's password, render empty).
  */
-const bundledDb = (replicas, { admin, app, password = true } = {}) => (v) => {
+const bundledDb = (replicas, { admin, password = true } = {}) => (v) => {
   v.services.db.deploy = { ...v.services.db.deploy, replicas };
   // Compose split 3.2 b: the db renders the same CREWFLOW_BUNDLED_DB variable (its entrypoint refuses anything but 1).
   v.services.db.environment.CREWFLOW_BUNDLED_DB = String(replicas);
-  // db-harden (owner decision 2026-11-18, M1) renders db-setup's database settings from the same compose.env variables.
-  for (const admin_ of ['db-setup', 'db-harden']) {
-    const e = v.services[admin_].environment;
-    e.CREWFLOW_BUNDLED_DB = String(replicas);
-    if (admin !== undefined) e.PG_ADMIN_URL = admin;
-    if (!password) e.CREWFLOW_BUNDLED_DB_ADMIN_URL = NO_PASSWORD_BUNDLED_URL;
-  }
-  if (app !== undefined) for (const n of ['db-setup', 'db-harden', 'rab-api', 'rab-worker']) v.services[n].environment.PG_DATABASE_URL = app;
+  const e = v.services['db-setup'].environment;
+  e.CREWFLOW_BUNDLED_DB = String(replicas);
+  if (admin !== undefined) e.PG_DATABASE_URL = admin;
+  else if (!password) e.PG_DATABASE_URL = NO_PASSWORD_BUNDLED_URL;
   if (!password) v.services.db.environment.POSTGRES_PASSWORD = '';
 };
-test('environment mode (owner decision 2026-11-18): the three modes pass (a bundled; b CREWFLOW_BUNDLED_DB=0 + PG_ADMIN_URL + PG_DATABASE_URL; c CREWFLOW_BUNDLED_DB=0 + PG_DATABASE_URL), b and c without PG_DATABASE_PASSWORD', { skip }, () => {
+test('environment mode (H250): the two modes pass (a bundled: PG_DATABASE_PASSWORD; b CREWFLOW_BUNDLED_DB=0 + the admin URL), b without PG_DATABASE_PASSWORD; rab-api / rab-worker get no URL', { skip }, () => {
   const m = fresh();
   const e = m.variantFiles.services['db-setup'].environment;
-  assert.equal(String(e.CREWFLOW_BUNDLED_DB_ADMIN_URL).includes('@db:5432/'), true);
-  assert.equal(e.PG_ADMIN_URL, '');
-  // PG_DATABASE_URL unset: the bundled crewflow_owner URL, built from PG_DATABASE_APP_PASSWORD, the SAME on all three.
-  assert.match(String(e.PG_DATABASE_URL), /^postgresql:\/\/crewflow_owner:[^@]+@db:5432\/crewflow\?sslmode=verify-full$/);
-  for (const n of ['rab-api', 'rab-worker']) assert.equal(m.variantFiles.services[n].environment.PG_DATABASE_URL, e.PG_DATABASE_URL);
+  // PG_DATABASE_URL unset: the bundled superuser URL, built from PG_DATABASE_PASSWORD, on db-setup ONLY.
+  assert.match(String(e.PG_DATABASE_URL), /^postgresql:\/\/postgres:[^@]+@db:5432\/crewflow\?sslmode=verify-full$/);
+  assert.equal(e.PG_ADMIN_URL, undefined, 'db-setup has no PG_ADMIN_URL (retired, H250)');
+  assert.ok(String(e.APP_SECRET).length >= 32);
+  for (const n of ['rab-api', 'rab-worker']) {
+    const env = m.variantFiles.services[n].environment;
+    assert.equal(env.PG_DATABASE_URL, '', `${n} PG_DATABASE_URL`);
+    assert.equal(env.PG_ADMIN_URL, '', `${n} PG_ADMIN_URL`);
+    assert.equal(env.APP_SECRET, e.APP_SECRET, `${n} APP_SECRET is db-setup's`);
+    assert.ok(!/postgres(ql)?:\/\//i.test(JSON.stringify(m.variantFiles.services[n])), `${n} holds no postgres:// value`);
+  }
   assert.deepEqual(deployed(bundledDb(1)), []);
-  assert.deepEqual(deployed(bundledDb(0, { admin: EXTERNAL_ADMIN_URL, app: EXTERNAL_OWNER_URL, password: false })), []);
-  assert.deepEqual(deployed(bundledDb(0, { app: EXTERNAL_OWNER_URL, password: false })), []);
-  // The bundled db running beside your own database's admin + crewflow_owner URLs (the upgrade path) stays accepted.
-  assert.deepEqual(deployed(bundledDb(1, { admin: EXTERNAL_ADMIN_URL, app: EXTERNAL_OWNER_URL })), []);
+  assert.deepEqual(deployed(bundledDb(0, { admin: EXTERNAL_ADMIN_URL, password: false })), []);
+  // The admin URL reaches db-setup alone in every mode.
+  const own = fresh();
+  bundledDb(0, { admin: EXTERNAL_ADMIN_URL, password: false })(own.variantFiles);
+  for (const [n, svc] of Object.entries(own.variantFiles.services)) if (n !== 'db-setup') assert.ok(!JSON.stringify(svc).includes('db-direct.example.com'), `${n} holds the admin URL`);
 });
-test('DENIAL environment mode (owner decision 2026-11-18): password rules, an admin URL in PG_DATABASE_URL, crewflow_owner in PG_ADMIN_URL, two databases, an empty crewflow_owner password', { skip }, () => {
-  assertRefused(deployed(bundledDb(1, { password: false })), /db-setup: PG_DATABASE_PASSWORD: required for the bundled database/);
+test('DENIAL environment mode (H250): password rules, crewflow_owner as the admin URL, the bundled host with no bundled db, your own database beside the bundled db, an empty password, APP_SECRET', { skip }, () => {
+  assertRefused(deployed(bundledDb(1, { password: false })), /db-setup: PG_DATABASE_URL has no password/);
   assertRefused(deployed(bundledDb(1, { password: false })), /db: POSTGRES_PASSWORD is missing/);
-  assertRefused(deployed(bundledDb(0, { admin: EXTERNAL_ADMIN_URL, app: EXTERNAL_OWNER_URL })), /db-setup: PG_DATABASE_PASSWORD: remove it with CREWFLOW_BUNDLED_DB=0/);
-  // Own database, admin URL given, PG_DATABASE_URL left on the bundled default: two databases, and the bundled host.
-  assertRefused(deployed(bundledDb(0, { admin: EXTERNAL_ADMIN_URL, password: false })), /db-setup: PG_ADMIN_URL and PG_DATABASE_URL name different databases/);
-  assertRefused(deployed(bundledDb(0, { admin: EXTERNAL_ADMIN_URL, password: false })), /db-setup: CREWFLOW_BUNDLED_DB: 0 \(no bundled db\), but PG_DATABASE_URL names the bundled host db/);
-  assertRefused(deployed(bundledDb(0, { app: EXTERNAL_ADMIN_URL, password: false })), /db-setup: PG_DATABASE_URL: is the app login and must log in as crewflow_owner/);
-  assertRefused(deployed(bundledDb(0, { app: EXTERNAL_ADMIN_URL, password: false })), /rab-api: PG_DATABASE_URL does not log in as crewflow_owner in the deployed model/);
-  assertRefused(deployed(bundledDb(0, { admin: EXTERNAL_OWNER_URL, app: EXTERNAL_OWNER_URL, password: false })), /db-setup: PG_ADMIN_URL: logs in as crewflow_owner/);
-  assertRefused(deployed(bundledDb(1, { app: EXTERNAL_ADMIN_URL })), /db-setup: PG_DATABASE_URL: is the app login/);
-  // PG_DATABASE_APP_PASSWORD unset for the bundled db: the rendered crewflow_owner URL has an empty password.
-  assertRefused(deployed(bundledDb(1, { app: 'postgresql://crewflow_owner:@db:5432/crewflow?sslmode=verify-full' })), /db-setup: PG_DATABASE_URL: has no password/);
+  assertRefused(deployed(bundledDb(0, { admin: EXTERNAL_ADMIN_URL })), /db-setup: PG_DATABASE_PASSWORD: remove it with CREWFLOW_BUNDLED_DB=0/);
+  // Own database switched on, PG_DATABASE_URL left on the bundled default: the bundled host with no bundled db.
+  assertRefused(deployed(bundledDb(0, { password: false })), /db-setup: CREWFLOW_BUNDLED_DB=0 but PG_DATABASE_URL still names the bundled host db/);
+  // H250: db-setup needs the ADMIN URL; crewflow_owner is what it creates.
+  assertRefused(deployed(bundledDb(0, { admin: EXTERNAL_OWNER_URL, password: false })), /db-setup: PG_DATABASE_URL logs in as crewflow_owner in the deployed model/);
+  // Your own database's admin URL while the bundled db still runs: one URL, one database (set CREWFLOW_BUNDLED_DB=0).
+  assertRefused(deployed(bundledDb(1, { admin: EXTERNAL_ADMIN_URL })), /db-setup: PG_DATABASE_URL names your own database while the bundled db runs/);
+  assertRefused(deployed(bundledDb(0, { admin: 'postgresql://doadmin:@db-direct.example.com:5432/crewflow?sslmode=verify-full', password: false })), /db-setup: PG_DATABASE_URL has no password/);
+  assertRefused(deployed(bundledDb(0, { admin: 'postgresql://doadmin:x@db-direct.example.com:5432/crewflow?sslmode=prefer', password: false })), /db-setup: PG_DATABASE_URL sslmode is not require, verify-ca or verify-full/);
+  assertRefused(deployed(bundledDb(0, { admin: 'not a url', password: false })), /db-setup: PG_DATABASE_URL is not a postgresql:\/\/ URL/);
   assertRefused(deployed((v) => { v.services['db-setup'].environment.CREWFLOW_BUNDLED_DB = '0'; }), /db-setup: CREWFLOW_BUNDLED_DB differs from db's replica count/);
+  // APP_SECRET: the same 32+ character, no-whitespace value on db-setup, rab-api and rab-worker.
+  const secret = (value) => (v) => { for (const n of ['db-setup', 'rab-api', 'rab-worker']) v.services[n].environment.APP_SECRET = value; };
+  assertRefused(deployed(secret('too-short')), /db-setup: APP_SECRET is not 32\+ characters without whitespace/);
+  assertRefused(deployed(secret('an app secret with spaces in it, long enough')), /db-setup: APP_SECRET is not 32\+ characters without whitespace/);
+  assert.deepEqual(deployed(secret('a'.repeat(32))), []);
+  assertRefused(deployed((v) => { v.services['rab-worker'].environment.APP_SECRET = 'b'.repeat(40); }), /rab-worker: APP_SECRET differs from db-setup's in the deployed model/);
   // Owner decision 2026-12-19 (compose split 3.2 b): the db's own switch renders exactly its replicas, and is never missing.
   assertRefused(deployed((v) => { v.services.db.environment.CREWFLOW_BUNDLED_DB = '0'; }), /db: CREWFLOW_BUNDLED_DB renders 0 but deploy.replicas is 1/);
-  assertRefused(deployed((v) => { bundledDb(0, { app: EXTERNAL_OWNER_URL, password: false })(v); v.services.db.environment.CREWFLOW_BUNDLED_DB = '1'; }), /db: CREWFLOW_BUNDLED_DB renders 1 but deploy.replicas is 0/);
+  assertRefused(deployed((v) => { bundledDb(0, { admin: EXTERNAL_ADMIN_URL, password: false })(v); v.services.db.environment.CREWFLOW_BUNDLED_DB = '1'; }), /db: CREWFLOW_BUNDLED_DB renders 1 but deploy.replicas is 0/);
   assertRefused(deployed((v) => { delete v.services.db.environment.CREWFLOW_BUNDLED_DB; }), /db: CREWFLOW_BUNDLED_DB is not set/);
   assertRefused(deployed((v) => { v.services.db.environment.CREWFLOW_BUNDLED_DB = 'yes'; }), /db: CREWFLOW_BUNDLED_DB must render 0 or 1/);
-  for (const key of ['PG_ADMIN_URL', 'PG_DATABASE_URL', 'CREWFLOW_BUNDLED_DB', 'CREWFLOW_BUNDLED_DB_ADMIN_URL']) {
+  for (const key of ['PG_DATABASE_URL', 'APP_SECRET', 'CREWFLOW_BUNDLED_DB', 'CREWFLOW_MIGRATION_APPROVAL_MODE', 'CREWFLOW_DB_WAIT_SECONDS']) {
     assertRefused(deployed((v) => { delete v.services['db-setup'].environment[key]; }), new RegExp(`db-setup: ${key} is missing in the deployed model`));
   }
-  // rab-api / rab-worker: PG_ADMIN_URL in their definition (any value) or from their env files is refused; so is
-  // PG_DATABASE_APP_PASSWORD (a compose interpolation value only), committed or from an env file.
+  // rab-api / rab-worker: PG_ADMIN_URL / PG_DATABASE_URL with any value, a missing pin, and every retired name, committed or
+  // from their env files, are refused (owner condition: they NEVER receive the admin URL).
+  const ok = { names: ['REDIS_URL'], unfilled: [], dbUsers: {} };
   for (const svc of ['rab-api', 'rab-worker']) {
-    // Owner decision L-2: pinned "" (passes, as committed); any value is refused, and so is a missing pin.
     assert.equal(fresh().variantFiles.services[svc].environment.PG_ADMIN_URL, '');
-    for (const value of [EXTERNAL_ADMIN_URL, 'x']) assertRefused(deployed((v) => { v.services[svc].environment.PG_ADMIN_URL = value; }), new RegExp(`${svc}: has PG_ADMIN_URL with a value in the deployed model`));
-    assertRefused(deployed((v) => { delete v.services[svc].environment.PG_ADMIN_URL; }), new RegExp(`${svc}: PG_ADMIN_URL is not pinned to "" in the deployed model`));
-    assertRefused(deployed((v) => { v.services[svc].environment.PG_DATABASE_APP_PASSWORD = 'x'; }), new RegExp(`${svc}: has PG_DATABASE_APP_PASSWORD in the deployed model`));
-    const ok = { names: ['REDIS_URL', 'APP_SECRET'], unfilled: [], dbUsers: {} };
+    for (const key of ['PG_ADMIN_URL', 'PG_DATABASE_URL']) {
+      for (const value of [EXTERNAL_ADMIN_URL, EXTERNAL_OWNER_URL, 'x']) assertRefused(deployed((v) => { v.services[svc].environment[key] = value; }), new RegExp(`${svc}: has ${key} with a value in the deployed model`));
+      assertRefused(deployed((v) => { delete v.services[svc].environment[key]; }), new RegExp(`${svc}: ${key} is not pinned to "" in the deployed model`));
+    }
+    assertRefused(deployed((v) => { v.services[svc].environment.PG_DATABASE_APP_PASSWORD = 'x'; }), new RegExp(`${svc}: has the retired PG_DATABASE_APP_PASSWORD with a value in the deployed model`));
     const m = fresh();
-    const keys = { 'rab-api': ok, 'rab-worker': ok, [svc]: { ...ok, names: [...ok.names, 'PG_ADMIN_URL'] } };
-    assertRefused(checkDeployment(m.variantFiles, m.production, keys), new RegExp(`${svc}: PG_ADMIN_URL is set in an env file`));
-    const keys2 = { 'rab-api': ok, 'rab-worker': ok, [svc]: { ...ok, names: [...ok.names, 'PG_DATABASE_APP_PASSWORD'] } };
-    assertRefused(checkDeployment(m.variantFiles, m.production, keys2), new RegExp(`${svc}: PG_DATABASE_APP_PASSWORD reaches the container`));
+    for (const key of ['PG_ADMIN_URL', 'PG_ADMIN_DIRECT_URL', 'PG_DATABASE_APP_PASSWORD', 'PG_DATABASE_HOST', 'CREWFLOW_ROTATE_APP_PASSWORD']) {
+      const keys = { 'rab-api': ok, 'rab-worker': ok, [svc]: { ...ok, names: [...ok.names, key] } };
+      assertRefused(checkDeployment(m.variantFiles, m.production, keys), new RegExp(`${svc}: ${key} is set in an env file`));
+    }
+    assertRefused(checkDeployment(m.variantFiles, m.production, { 'rab-api': ok, 'rab-worker': ok, [svc]: { ...ok, names: [...ok.names, 'APP_SECRET'] } }), new RegExp(`${svc}: APP_SECRET is set in an env file`));
   }
-  const ok = { names: ['REDIS_URL', 'APP_SECRET'], unfilled: [], dbUsers: {} };
   const m = fresh();
-  assertRefused(checkDeployment(m.variantFiles, m.production, { 'rab-api': ok, 'rab-worker': ok, 'db-setup': { ...ok, names: ['PG_DATABASE_APP_PASSWORD'] } }), /db-setup: PG_DATABASE_APP_PASSWORD reaches the container from an env file/);
-  assertRefused(deployed((v) => { v.services['db-setup'].environment.PG_DATABASE_APP_PASSWORD = 'x'; }), /db-setup: has PG_DATABASE_APP_PASSWORD in the deployed model/);
+  assertRefused(checkDeployment(m.variantFiles, m.production, { 'rab-api': ok, 'rab-worker': ok, 'db-setup': { ...ok, names: ['PG_DATABASE_APP_PASSWORD'] } }), /db-setup: PG_DATABASE_APP_PASSWORD is set in an env file/);
+  assertRefused(deployed((v) => { v.services['db-setup'].environment.PG_DATABASE_APP_PASSWORD = 'x'; }), /db-setup: has the retired PG_DATABASE_APP_PASSWORD with a value in the deployed model/);
 });
 test('environment mode refuses: db with 0 replicas while PG_DATABASE_URL still names the bundled db; 2 replicas; deploy.resources; scale', { skip }, () => {
-  const msg = /db\.deploy\.replicas is (0|2) \(only 1, or 0 with your own database in PG_DATABASE_URL and any PG_ADMIN_URL\)/;
+  const msg = /db\.deploy\.replicas is (0|2) \(only 1, or 0 with your own database's admin URL in PG_DATABASE_URL\)/;
   assertRefused(deployed(bundledDb(0, { password: false })), msg);
   assertRefused(deployed(bundledDb(0, { admin: 'postgresql://postgres:not-a-secret@db:5432/crewflow?sslmode=verify-full', password: false })), msg); // gitleaks:allow
-  assertRefused(deployed(bundledDb(0, { admin: EXTERNAL_ADMIN_URL, password: false })), msg);
-  assertRefused(deployed(bundledDb(2, { admin: EXTERNAL_ADMIN_URL, app: EXTERNAL_OWNER_URL })), msg);
+  assert.ok(!deployed(bundledDb(0, { admin: EXTERNAL_ADMIN_URL, password: false })).some((p) => msg.test(p)), 'mode b: replicas 0 with your own database');
+  assertRefused(deployed(bundledDb(2, { admin: EXTERNAL_ADMIN_URL })), msg);
   assertRefused(deployed(bundledDb(0, { admin: 'not a url', password: false })), msg);
   assertRefused(deployed((v) => { v.services.db.deploy = { ...v.services.db.deploy, resources: { limits: { memory: '64g' } } }; }), /db\.deploy is overridden in the deployed model/);
   assertRefused(deployed((v) => { v.services.db.scale = 2; }), /db\.scale is overridden in the deployed model/);
@@ -347,8 +396,9 @@ test('environment mode refuses a Redis without AOF, noeviction or the ACL file',
 });
 
 test('environment mode refuses migration/ops authority, foreign logins and unfilled templates in the runtime env files', { skip }, () => {
-  // DB-SETUP: PG_DATABASE_URL is a compose.env value now; the env files carry REDIS_URL and the runtime settings.
-  const ok = { names: ['REDIS_URL', 'APP_SECRET'], unfilled: [], dbUsers: {} };
+  // H250: PG_DATABASE_URL (the admin URL) and APP_SECRET are compose.env values; the env files carry REDIS_URL and the
+  // runtime settings, never a database URL or APP_SECRET (a committed value would silently override them).
+  const ok = { names: ['REDIS_URL'], unfilled: [], dbUsers: {} };
   const worker = { ...ok };
   const run = (keys, mutate = () => {}) => {
     const m = fresh();
@@ -362,7 +412,10 @@ test('environment mode refuses migration/ops authority, foreign logins and unfil
   assertRefused(run({ 'rab-api': { ...ok, dbUsers: { PG_DATABASE_URL: 'crewflow_app' } }, 'rab-worker': worker }), /rab-api: PG_DATABASE_URL logs in as "crewflow_app"/);
   assertRefused(run({ 'rab-api': ok, 'rab-worker': { ...worker, dbUsers: { PG_DATABASE_URL: 'crewflow_worker' } } }), /rab-worker: PG_DATABASE_URL logs in as "crewflow_worker"/);
   assertRefused(run({ 'rab-api': ok, 'rab-worker': { ...worker, names: [...worker.names, 'CREWFLOW_PROVISIONER_DATABASE_URL'] } }), /rab-worker: sets CREWFLOW_PROVISIONER_DATABASE_URL/);
-  assertRefused(run({ 'rab-api': { ...ok, unfilled: ['APP_SECRET'] }, 'rab-worker': worker }), /APP_SECRET still holds a template/);
+  assertRefused(run({ 'rab-api': { ...ok, unfilled: ['S3_SECRET_ACCESS_KEY'] }, 'rab-worker': worker }), /S3_SECRET_ACCESS_KEY still holds a template/);
+  assertRefused(run({ 'rab-api': { ...ok, names: [...ok.names, 'APP_SECRET'] }, 'rab-worker': worker }), /rab-api: APP_SECRET is set in an env file \(H250: set it in compose\.env/);
+  assertRefused(run({ 'rab-api': ok, 'rab-worker': { ...worker, names: [...worker.names, 'PG_DATABASE_URL'] } }), /rab-worker: PG_DATABASE_URL is set in an env file/);
+  assertRefused(run({ 'rab-api': ok, 'rab-worker': { ...worker, names: [...worker.names, 'PG_ADMIN_URL'] } }), /rab-worker: PG_ADMIN_URL is set in an env file \(retired, H250; rab-api \/ rab-worker NEVER receive the admin URL\)/);
   assertRefused(run({ 'rab-api': ok, 'rab-worker': { ...worker, names: ['PG_DATABASE_URL'] } }), /rab-worker: REDIS_URL is missing/);
   assertRefused(run({ 'rab-api': ok, 'rab-worker': worker }, (v) => { v.services['rab-api'].env_file = [{ path: '/x/.env.migrate' }]; }), /rab-api: names \.env\.migrate/);
   assertRefused(run({ 'rab-api': ok, 'rab-worker': worker }, (v) => { v.services['rab-worker'].environment.CREWFLOW_MIGRATION_PHASE = 'B'; }), /rab-worker: sets CREWFLOW_MIGRATION_PHASE/);
@@ -378,13 +431,21 @@ test('environment mode refuses migration/ops authority, foreign logins and unfil
 
 // Review G1: overrides on rab-redis are re-checked in the deployed model (O3: none may add a rab-migrate; rab-ops removal
 // PR 2: none may add a rab-ops back).
+const EXTERNAL_ADMIN_URL_FOR_OVERRIDES = 'postgresql://doadmin:not-a-secret@db-direct.example.com:25060/crewflow?sslmode=verify-full'; // gitleaks:allow
 const otherWeakenings = [
   ['rab-redis privileged', (v) => { v.services['rab-redis'].privileged = true; }, /rab-redis: privileged/],
   ['rab-redis on the host network', (v) => { v.services['rab-redis'].network_mode = 'host'; }, /rab-redis: host namespace/],
   ['rab-redis started without noeviction and the ACL', (v) => { v.services['rab-redis'].command = ['redis-server', '--appendonly', 'yes']; }, /rab-redis: command lacks --maxmemory-policy noeviction/],
   ['rab-redis without a memory limit', (v) => { delete v.services['rab-redis'].mem_limit; }, /rab-redis: no memory limit/],
   ['a strict switch overridden with a typo in the deployed model (X3.1)', (v) => { v.services['rab-api'].environment.AUTH_MFA_ENROLMENT_ENABLED = 'yes'; }, /rab-api: AUTH_MFA_ENROLMENT_ENABLED must be exactly true or false.* in the deployed model/],
-  ['a bogus approval mode in the deployed model', (v) => { v.services['rab-api'].environment.CREWFLOW_MIGRATION_APPROVAL_MODE = 'off'; }, /rab-api: CREWFLOW_MIGRATION_APPROVAL_MODE is not none or token in the deployed model/],
+  ['the approval mode on the API in the deployed model (H250: db-setup\'s)', (v) => { v.services['rab-api'].environment.CREWFLOW_MIGRATION_APPROVAL_MODE = 'token'; }, /rab-api: CREWFLOW_MIGRATION_APPROVAL_MODE is set in the deployed model/],
+  ['a bogus approval mode on db-setup in the deployed model', (v) => { v.services['db-setup'].environment.CREWFLOW_MIGRATION_APPROVAL_MODE = 'off'; }, /db-setup: CREWFLOW_MIGRATION_APPROVAL_MODE is not none or token in the deployed model/],
+  // H250: an override cannot hand the admin URL (or any database URL) to rab-api / rab-worker, or reshape db-setup.
+  ['an override hands the admin URL to the Worker', (v) => { v.services['rab-worker'].environment.PG_DATABASE_URL = EXTERNAL_ADMIN_URL_FOR_OVERRIDES; }, /rab-worker: has PG_DATABASE_URL with a value in the deployed model/],
+  ['an override hands the admin URL to the API under another name', (v) => { v.services['rab-api'].environment.SETUP_URL = EXTERNAL_ADMIN_URL_FOR_OVERRIDES; }, /rab-api: holds a postgres:\/\/ value somewhere in its definition in the deployed model/],
+  ['an override adds db-harden back', (v) => { v.services['db-harden'] = structuredClone(v.services['db-setup']); }, /db-harden: present in the deployed model/],
+  ['an override gives db-setup a depends_on', (v) => { v.services['db-setup'].depends_on = { db: { condition: 'service_healthy', required: true } }; }, /db-setup: has depends_on \(db\) in the deployed model/],
+  ['an override makes the hand-over writable on the API', (v) => { v.services['rab-api'].volumes.find((x) => x.source === 'crewflow-db-target').read_only = false; }, /rab-api: must mount the crewflow-db-target volume READ-ONLY .* in the deployed model/],
   // Owner decision 2026-11-20: the operator's AI switch, exactly true or false and the same on both services.
   ['AI switched on for the API only', (v) => { v.services['rab-api'].environment.AI_ENABLED = 'true'; }, /AI_ENABLED differs between rab-api and rab-worker in the deployed model/],
   ['AI switched on for the Worker only', (v) => { v.services['rab-worker'].environment.AI_ENABLED = 'true'; }, /AI_ENABLED differs between rab-api and rab-worker in the deployed model/],
@@ -417,9 +478,9 @@ test('environment mode accepts the operator AI switch (compose.env, owner decisi
   }
 });
 
-test('environment mode accepts the operator token opt-in (compose.env), and none', { skip }, () => {
+test('environment mode accepts the operator token opt-in on db-setup (compose.env), and none', { skip }, () => {
   for (const mode of ['none', 'token']) {
-    const problems = deployed((v) => { v.services['rab-api'].environment.CREWFLOW_MIGRATION_APPROVAL_MODE = mode; });
+    const problems = deployed((v) => { v.services['db-setup'].environment.CREWFLOW_MIGRATION_APPROVAL_MODE = mode; });
     assert.ok(!problems.some((p) => /APPROVAL_MODE/.test(p)), `${mode}: ${problems.join(' | ')}`);
   }
 });
@@ -463,7 +524,7 @@ const addMaint = (src) => src.replace(/\nnetworks:\n/, [
 test('DENIAL (rendered): docker-compose.image.yml with a "maint"-profile service reading .env.ops fails', { skip }, () => {
   renderWeakened(addMaint, (m) => {
     const problems = checkVariant(m.variant, m.production, m.variantFiles);
-    assertRefused(problems, /services are .*rab-maint.*; expected exactly db,db-harden,db-setup,rab-api,rab-redis,rab-worker/);
+    assertRefused(problems, /services are .*rab-maint.*; expected exactly db,db-setup,rab-api,rab-redis,rab-worker/);
     assertRefused(problems, /rab-maint: has profiles \["maint"\]/);
     assertRefused(problems, /rab-maint: carries a value of the retired \.env\.ops/);
     assertRefused(problems, /rab-maint: sets the retired CREWFLOW_OPS_RUN/);
@@ -515,7 +576,7 @@ test('a variant file that adds rab-ops back (ops profile, .env.ops) fails, stati
     ].join('\n')),
     (m) => {
       const problems = checkVariant(m.variant, m.production, m.variantFiles);
-      assertRefused(problems, /services are .*rab-ops.*; expected exactly db,db-harden,db-setup,rab-api,rab-redis,rab-worker/);
+      assertRefused(problems, /services are .*rab-ops.*; expected exactly db,db-setup,rab-api,rab-redis,rab-worker/);
       assertRefused(problems, /rab-ops: present \(removed/);
       assertRefused(problems, /rab-ops: has the "ops" profile/);
       assertRefused(problems, /rab-ops: names \.env\.ops/);
@@ -550,7 +611,7 @@ test('J2 static: push on without the committed 300 s sweep is refused; with 300 
 });
 
 test('J2 environment mode: push switched on in runtime.env without the committed sweep is refused; an env-file interval is refused', { skip }, () => {
-  const base = { names: ['PG_DATABASE_URL', 'REDIS_URL', 'APP_SECRET', 'PUSH_ENABLED'], unfilled: [], dbUsers: { PG_DATABASE_URL: 'crewflow_owner' }, switches: { PUSH_ENABLED: 'true' } };
+  const base = { names: ['REDIS_URL', 'PUSH_ENABLED'], unfilled: [], dbUsers: {}, switches: { PUSH_ENABLED: 'true' } };
   const run = (keys, mutate = () => {}) => {
     const m = fresh();
     mutate(m.variantFiles);
@@ -585,7 +646,7 @@ test('J2 environment mode: push switched on in runtime.env without the committed
 
 // Review of #97: J2-1 (switch values read as Compose reads them, fail closed), J2-2 (`export ` prefix), J2-3 (push interval gaps).
 const { readEnvFileKeys } = require('./verify-image-compose.cjs');
-const ENV_OK = 'PG_DATABASE_URL=postgresql://crewflow_owner:x@db.example:5432/crewflow?sslmode=verify-full\nREDIS_URL=redis://crewflow:x@rab-redis:6379\nAPP_SECRET=s\n';
+const ENV_OK = 'REDIS_URL=redis://crewflow:x@rab-redis:6379\n';
 const deployedWith = (text, mutate = () => {}) => {
   const m = fresh();
   mutate(m.variantFiles);
@@ -612,10 +673,11 @@ test('J2-2 environment mode: `export KEY=value` lines are read (Compose accepts 
   const keys = readEnvFileKeys(`${ENV_OK}export DATABASE_URL=postgresql://crewflow_migrator:x@h:5432/rab\nexport PUSH_ENABLED=true\n  export   CREWFLOW_MIGRATION_APPROVED=x\n`);
   assert.ok(keys.names.includes('DATABASE_URL') && keys.names.includes('CREWFLOW_MIGRATION_APPROVED') && keys.names.includes('PUSH_ENABLED'));
   assert.equal(keys.dbUsers.DATABASE_URL, 'crewflow_migrator');
-  assert.equal(keys.dbUsers.PG_DATABASE_URL, 'crewflow_owner');
   const problems = deployedWith(`${ENV_OK}export DATABASE_URL=postgresql://crewflow_migrator:x@h:5432/rab\n`);
   assertRefused(problems, /rab-api: sets DATABASE_URL in the deployed model/);
-  assertRefused(deployedWith(`export PG_DATABASE_URL=postgresql://crewflow_app:x@h:5432/rab\nREDIS_URL=r\nAPP_SECRET=s\n`), /rab-api: PG_DATABASE_URL logs in as "crewflow_app"/);
+  assertRefused(deployedWith(`export PG_DATABASE_URL=postgresql://crewflow_app:x@h:5432/rab\nREDIS_URL=r\n`), /rab-api: PG_DATABASE_URL logs in as "crewflow_app"/);
+  assertRefused(deployedWith(`export PG_DATABASE_URL=postgresql://crewflow_app:x@h:5432/rab\nREDIS_URL=r\n`), /rab-api: PG_DATABASE_URL is set in an env file/);
+  assertRefused(deployedWith(`${ENV_OK}export APP_SECRET=${'s'.repeat(40)}\n`), /rab-api: APP_SECRET is set in an env file/);
   // The unchanged cases still behave: comments are skipped, a placeholder is reported, a non-URL database value is reported.
   const plain = readEnvFileKeys('# PUSH_ENABLED=true\nAPP_SECRET=<fill me>\nPG_DATABASE_URL=not-a-url\n');
   assert.deepEqual(plain.names, ['APP_SECRET', 'PG_DATABASE_URL']);
@@ -647,7 +709,7 @@ test('J2-3: with push on the verifier refuses a 2 s push sweep on either service
 // DB-SETUP (owner decisions D1 a / D3 / D4 / D5, T-1 / T-2 / T-5).
 test('DENIAL DB-SETUP static: the bundled db must be identical in both files, unpublished, internal; the Worker runs worker-start.sh', { skip }, () => {
   for (const [label, mutate, pattern] of [
-    ['db missing in the variant', (v) => { delete v.services.db; }, /services are .*expected exactly db,db-harden,db-setup,rab-api,rab-redis,rab-worker|db: missing in the variant/],
+    ['db missing in the variant', (v) => { delete v.services.db; }, /services are .*expected exactly db,db-setup,rab-api,rab-redis,rab-worker|db: missing in the variant/],
     ['db read-only root dropped', (v) => { v.services.db.read_only = false; }, /db\.read_only differs from docker-compose\.production\.yml/],
     ['db published', (v) => { v.services.db.ports = [{ target: 5432, host_ip: '127.0.0.1', published: '5432' }]; }, /db: publishes a port|db\.ports differs/],
     ['db password from somewhere else', (v) => { v.services.db.environment.POSTGRES_PASSWORD = 'postgres'; }, /db\.environment differs/],
@@ -671,76 +733,74 @@ test('DENIAL DB-SETUP static: the bundled db must be identical in both files, un
   }
 });
 
-test('DENIAL DB-SETUP environment mode: PG_DATABASE_URL never from an env file, identical, verify-full, never a former separated login; db not weakened', { skip }, () => {
-  const ok = { names: ['REDIS_URL', 'APP_SECRET'], unfilled: [], dbUsers: {} };
+test('DENIAL DB-SETUP environment mode (H250): the admin URL never from an env file and on db-setup only; TLS; never a former separated login; db not weakened', { skip }, () => {
+  const ok = { names: ['REDIS_URL'], unfilled: [], dbUsers: {} };
   const run = (keys, mutate = () => {}) => {
     const m = fresh();
     mutate(m.variantFiles);
     return checkDeployment(m.variantFiles, m.production, keys);
   };
-  assert.deepEqual(run({ 'rab-api': ok, 'rab-worker': ok }), []);
+  const both = { 'rab-api': ok, 'rab-worker': ok };
+  assert.deepEqual(run(both), []);
   assertRefused(run({ 'rab-api': { ...ok, names: [...ok.names, 'PG_DATABASE_URL'] }, 'rab-worker': ok }), /rab-api: PG_DATABASE_URL is set in an env file/);
   assertRefused(run({ 'rab-api': ok, 'rab-worker': { ...ok, names: [...ok.names, 'PG_DATABASE_PASSWORD'] } }), /rab-worker: PG_DATABASE_PASSWORD reaches the container/);
-  assertRefused(run({ 'rab-api': ok, 'rab-worker': ok }, (v) => { v.services['rab-api'].environment.PG_DATABASE_PASSWORD = 'x'; }), /rab-api: PG_DATABASE_PASSWORD reaches the container/);
-  // Owner decision 2026-11-18: db-setup's PG_ADMIN_URL (a provider admin login is accepted) beside the crewflow_owner URL
-  // that db-setup, rab-api and rab-worker all carry; a former separated login, or TLS below verify-full, is not accepted;
-  // an env-file value or the password is refused there too.
-  const owner = 'postgresql://crewflow_owner:x@db-direct.example:5432/d?sslmode=verify-full';
-  const setUrls = ({ admin, app = owner }) => (v) => {
-    if (admin !== undefined) for (const n of ['db-setup', 'db-harden']) v.services[n].environment.PG_ADMIN_URL = admin;
-    for (const n of ['db-setup', 'db-harden', 'rab-api', 'rab-worker']) v.services[n].environment.PG_DATABASE_URL = app;
-  };
-  assert.deepEqual(run({ 'rab-api': ok, 'rab-worker': ok }, setUrls({ admin: 'postgresql://doadmin:x@db-direct.example:5432/d?sslmode=verify-full' })), []);
-  for (const login of ['crewflow_app', 'crewflow_migrator', 'crewflow']) {
-    assertRefused(run({ 'rab-api': ok, 'rab-worker': ok }, setUrls({ admin: `postgresql://${login}:x@db-direct.example:5432/d?sslmode=verify-full` })), /db-setup: PG_ADMIN_URL: logs in as a former separated login/);
-    assertRefused(run({ 'rab-api': ok, 'rab-worker': ok }, setUrls({ app: `postgresql://${login}:x@db-direct.example:5432/d?sslmode=verify-full` })), /db-setup: PG_DATABASE_URL: logs in as a former separated login/);
+  assertRefused(run(both, (v) => { v.services['rab-api'].environment.PG_DATABASE_PASSWORD = 'x'; }), /rab-api: PG_DATABASE_PASSWORD reaches the container/);
+  // db-setup's admin URL (H250): the bundled superuser with another password passes; a former separated login, or TLS
+  // below require / verify-ca / verify-full, is refused; so is an env-file value.
+  const admin = (url) => (v) => { v.services['db-setup'].environment.PG_DATABASE_URL = url; };
+  assert.deepEqual(run(both, admin('postgresql://postgres:another-bundled-password@db:5432/crewflow?sslmode=verify-full')), []);
+  for (const login of ['crewflow_app', 'crewflow_migrator', 'crewflow', 'crewflow_owner']) {
+    assertRefused(run(both, admin(`postgresql://${login}:x@db:5432/crewflow?sslmode=verify-full`)), /db-setup: PG_DATABASE_URL (is not an admin login|logs in as crewflow_owner) in the deployed model/);
   }
+  assertRefused(run({ ...both, 'db-setup': { ...ok, names: [], dbUsers: { PG_DATABASE_URL: 'crewflow_app' } } }), /db-setup: PG_DATABASE_URL logs in as "crewflow_app"/);
   // Owner rule 2026-11-19: require / verify-ca / verify-full all mean full verification; disable / prefer / none are refused.
-  assertRefused(run({ 'rab-api': ok, 'rab-worker': ok }, setUrls({ admin: 'postgresql://doadmin:x@db-direct.example:5432/d?sslmode=prefer' })), /db-setup: PG_ADMIN_URL: sslmode must be require, verify-ca or verify-full/);
-  assertRefused(run({ 'rab-api': ok, 'rab-worker': ok }, setUrls({ app: 'postgresql://crewflow_owner:x@db-direct.example:5432/d?sslmode=disable' })), /db-setup: PG_DATABASE_URL: sslmode must be require, verify-ca or verify-full/);
-  // Owner rule 2026-11-19 (provider-neutral): no address rule for a pooler here; db-setup refuses one by its capability checks.
-  assert.ok(!run({ 'rab-api': ok, 'rab-worker': ok }, setUrls({ admin: 'postgresql://doadmin:x@pool.internal.example:6432/d?sslmode=verify-full', app: 'postgresql://crewflow_owner:x@pool.internal.example:6432/d?sslmode=verify-full' })).some((p) => /pooler/.test(p)));
-  assertRefused(run({ 'rab-api': ok, 'rab-worker': ok }, (v) => { delete v.services['db-setup'].environment.PG_DATABASE_URL; }), /db-setup: PG_DATABASE_URL is missing/);
-  assertRefused(run({ 'rab-api': ok, 'rab-worker': ok }, (v) => { delete v.services['db-setup'].environment.PG_DATABASE_URL; }), /db-setup: PG_DATABASE_URL is not set in the deployed model/);
-  assertRefused(run({ 'rab-api': ok, 'rab-worker': ok, 'db-setup': { ...ok, names: [...ok.names, 'PG_ADMIN_URL'] } }), /db-setup: PG_ADMIN_URL is set in an env file/);
-  assertRefused(run({ 'rab-api': ok, 'rab-worker': ok, 'db-setup': { ...ok, names: [...ok.names, 'PG_DATABASE_ADMIN_URL'] } }), /db-setup: PG_DATABASE_ADMIN_URL is set in an env file/);
-  assertRefused(run({ 'rab-api': ok, 'rab-worker': ok, 'db-setup': { ...ok, names: [...ok.names, 'PG_DATABASE_URL'] } }), /db-setup: PG_DATABASE_URL is set in an env file/);
-  assertRefused(run({ 'rab-api': ok, 'rab-worker': ok, 'db-setup': { ...ok, names: [...ok.names, 'PG_DATABASE_PASSWORD'] } }), /db-setup: PG_DATABASE_PASSWORD reaches the container/);
-  // DENIAL: an override that hands rab-api / rab-worker another database URL than db-setup's (an admin URL, another
-  // crewflow_owner URL, anything), drops it, smuggles a second postgres:// value, or mounts the retired setup volume.
+  for (const mode of ['prefer', 'disable', 'allow']) assertRefused(run(both, admin(`postgresql://postgres:x@db:5432/crewflow?sslmode=${mode}`)), /db-setup: PG_DATABASE_URL sslmode is not require, verify-ca or verify-full/);
+  assertRefused(run(both, admin('postgresql://postgres:x@db:5432/crewflow')), /db-setup: PG_DATABASE_URL sslmode is not require, verify-ca or verify-full/);
+  for (const mode of ['require', 'verify-ca']) assert.ok(!run(both, admin(`postgresql://postgres:x@db:5432/crewflow?sslmode=${mode}`)).some((p) => /sslmode/.test(p)), mode);
+  // Owner rule 2026-11-19 (provider-neutral): no address rule for a pooler here; db-setup refuses one by its capability checks
+  // (the DigitalOcean gate refuses DO's pool port 25061 by name).
+  assert.ok(!run(both, bundledDb(0, { admin: 'postgresql://doadmin:x@pool.internal.example:6432/d?sslmode=verify-full', password: false })).some((p) => /pooler/.test(p)));
+  assertRefused(run(both, (v) => { delete v.services['db-setup'].environment.PG_DATABASE_URL; }), /db-setup: PG_DATABASE_URL is missing in the deployed model/);
+  assertRefused(run(both, (v) => { delete v.services['db-setup'].environment.PG_DATABASE_URL; }), /db-setup: PG_DATABASE_URL is not set in the deployed model/);
+  for (const key of ['PG_ADMIN_URL', 'PG_DATABASE_ADMIN_URL', 'PG_ADMIN_DIRECT_URL', 'PG_DATABASE_URL', 'APP_SECRET']) {
+    assertRefused(run({ ...both, 'db-setup': { ...ok, names: [...ok.names, key] } }), new RegExp(`db-setup: ${key} is set in an env file`));
+  }
+  assertRefused(run({ ...both, 'db-setup': { ...ok, names: [...ok.names, 'PG_DATABASE_PASSWORD'] } }), /db-setup: PG_DATABASE_PASSWORD reaches the container/);
+  // DENIAL (owner condition: rab-api / rab-worker NEVER receive the admin URL): an override that hands them any database URL
+  // under any name, drops a pin, smuggles a postgres:// value, or reshapes the hand-over or the wait.
   for (const svc of ['rab-api', 'rab-worker']) {
     for (const url of ['postgresql://postgres:x@db:5432/crewflow?sslmode=verify-full', 'postgresql://doadmin:x@db-direct.example:5432/d?sslmode=verify-full', 'x']) {
-      assertRefused(run({ 'rab-api': ok, 'rab-worker': ok }, (v) => { v.services[svc].environment.PG_DATABASE_URL = url; }), new RegExp(`${svc}: PG_DATABASE_URL does not log in as crewflow_owner in the deployed model`));
+      assertRefused(run(both, (v) => { v.services[svc].environment.PG_DATABASE_URL = url; }), new RegExp(`${svc}: has PG_DATABASE_URL with a value in the deployed model`));
     }
-    assertRefused(run({ 'rab-api': ok, 'rab-worker': ok }, (v) => { v.services[svc].environment.PG_DATABASE_URL = owner; }), new RegExp(`${svc}: PG_DATABASE_URL differs from db-setup's in the deployed model`));
-    assertRefused(run({ 'rab-api': ok, 'rab-worker': ok }, (v) => { delete v.services[svc].environment.PG_DATABASE_URL; }), new RegExp(`${svc}: PG_DATABASE_URL is not set in its environment in the deployed model`));
-    assertRefused(run({ 'rab-api': ok, 'rab-worker': ok }, (v) => { v.services[svc].environment.PG_DATABASE_URL = ''; }), new RegExp(`${svc}: PG_DATABASE_URL is not set in its environment in the deployed model`));
-    assertRefused(run({ 'rab-api': ok, 'rab-worker': ok }, (v) => { v.services[svc].healthcheck.test = ['CMD', 'psql', 'postgresql://postgres:x@db/crewflow']; }), new RegExp(`${svc}: holds a postgres:// value outside PG_DATABASE_URL somewhere in its definition in the deployed model`));
-    assertRefused(run({ 'rab-api': ok, 'rab-worker': ok }, (v) => { v.services[svc].environment.OTHER_DATABASE_URL = 'postgresql://crewflow_owner:x@db:5432/crewflow'; }), new RegExp(`${svc}: holds a postgres:// value outside PG_DATABASE_URL`));
-    assertRefused(run({ 'rab-api': ok, 'rab-worker': ok }, (v) => { v.services[svc].volumes = [...v.services[svc].volumes, { type: 'volume', source: 'crewflow-db-target', target: '/run/crewflow/db-target', read_only: true, volume: {} }]; }), new RegExp(`${svc}: mounts crewflow-db-target at /run/crewflow/db-target in the deployed model`));
+    assertRefused(run(both, (v) => { delete v.services[svc].environment.PG_DATABASE_URL; }), new RegExp(`${svc}: PG_DATABASE_URL is not pinned to "" in the deployed model`));
+    assertRefused(run(both, (v) => { v.services[svc].healthcheck.test = ['CMD', 'psql', 'postgresql://postgres:x@db/crewflow']; }), new RegExp(`${svc}: holds a postgres:// value somewhere in its definition in the deployed model`));
+    assertRefused(run(both, (v) => { v.services[svc].environment.OTHER_DATABASE_URL = 'postgresql://crewflow_owner:x@db:5432/crewflow'; }), new RegExp(`${svc}: holds a postgres:// value somewhere in its definition in the deployed model`));
+    assertRefused(run(both, (v) => { v.services[svc].entrypoint = ['sh', '-c', 'PGURL=postgres://doadmin:x@h/d exec ./x']; }), new RegExp(`${svc}: holds a postgres:// value somewhere in its definition in the deployed model`));
+    assertRefused(run(both, (v) => { v.services[svc].volumes = v.services[svc].volumes.filter((x) => x.source !== 'crewflow-db-target'); }), new RegExp(`${svc}: must mount the crewflow-db-target volume READ-ONLY at /run/crewflow/db-target, once in the deployed model`));
+    assertRefused(run(both, (v) => { v.services[svc].volumes.push({ type: 'bind', source: '/srv/x', target: '/run/crewflow/db-target/target.json', read_only: true }); }), new RegExp(`${svc}: must mount the crewflow-db-target volume READ-ONLY at /run/crewflow/db-target, once in the deployed model`));
+    assertRefused(run(both, (v) => { delete v.services[svc].depends_on['db-setup']; }), new RegExp(`${svc}: does not wait for db-setup \\(service_completed_successfully\\) in the deployed model`));
+    assertRefused(run(both, (v) => { v.services[svc].environment.APP_SECRET = 'c'.repeat(40); }), new RegExp(`${svc}: APP_SECRET differs from db-setup's in the deployed model`));
   }
-  // The same crewflow_owner URL on all three passes; db-setup alone with another one is refused (the apps differ from it).
-  assert.deepEqual(run({ 'rab-api': ok, 'rab-worker': ok }, setUrls({ app: 'postgresql://crewflow_owner:another-bundled-password@db:5432/crewflow?sslmode=verify-full' })), []);
-  assertRefused(run({ 'rab-api': ok, 'rab-worker': ok }, (v) => { v.services['rab-api'].environment.PG_DATABASE_URL = owner; }), /PG_DATABASE_URL differs between rab-api and rab-worker/);
-  assertRefused(run({ 'rab-api': ok, 'rab-worker': ok }, (v) => { v.services['db-setup'].environment.PG_DATABASE_URL = owner; }), /rab-api: PG_DATABASE_URL differs from db-setup's in the deployed model/);
-  assertRefused(run({ 'rab-api': ok, 'rab-worker': ok }, (v) => { v.services['db-setup'].volumes = [...v.services['db-setup'].volumes, { type: 'volume', source: 'crewflow-db-target', target: '/run/crewflow/db-target', volume: {} }]; }), /db-setup: mounts crewflow-db-target at \/run\/crewflow\/db-target in the deployed model/);
-  assertRefused(run({ 'rab-api': ok, 'rab-worker': ok }, (v) => { delete v.services['db-setup']; }), /db-setup: missing in the deployed model/);
-  // Twenty Helm model: db-setup never has APP_SECRET (committed or from an env file); nothing but its volume at the password path.
-  assertRefused(run({ 'rab-api': ok, 'rab-worker': ok }, (v) => { v.services['db-setup'].environment.APP_SECRET = 'x'; }), /db-setup: has APP_SECRET in the deployed model/);
-  assertRefused(run({ 'rab-api': ok, 'rab-worker': ok, 'db-setup': { ...ok, names: ['APP_SECRET'] } }), /db-setup: APP_SECRET reaches the container from an env file/);
-  assertRefused(run({ 'rab-api': ok, 'rab-worker': ok }, (v) => { v.services['rab-redis'].volumes = [...(v.services['rab-redis'].volumes ?? []), { type: 'bind', source: '/x', target: '/run/crewflow/db-target/owner-password', read_only: true }]; }), /rab-redis: mounts something at \/run\/crewflow\/db-target\/owner-password in the deployed model/);
-  assertRefused(run({ 'rab-api': ok, 'rab-worker': ok }, (v) => { v.services['db-setup'].restart = 'unless-stopped'; }), /db-setup: restart is not "no" in the deployed model/);
-  assertRefused(run({ 'rab-api': ok, 'rab-worker': ok }, (v) => { v.services['db-setup'].read_only = false; }), /db-setup\.read_only differs from docker-compose\.production\.yml in the deployed model/);
-  assertRefused(run({ 'rab-api': ok, 'rab-worker': ok }, (v) => { v.services['db-setup'].ports = [{ target: 1, published: '1', host_ip: '127.0.0.1' }]; }), /db-setup: publishes a port in the deployed model/);
-  assertRefused(run({ 'rab-api': ok, 'rab-worker': ok }, (v) => { delete v.services['rab-api'].depends_on['db-setup']; }), /rab-api: does not wait for db-setup/);
-  assertRefused(run({ 'rab-api': ok, 'rab-worker': ok }, (v) => { v.services['rab-redis'].environment = { PG_DATABASE_URL: 'x' }; }), /rab-redis: has PG_DATABASE_URL in the deployed model/);
-  assertRefused(run({ 'rab-api': ok, 'rab-worker': ok }, (v) => { v.services['rab-redis'].environment = { PG_DATABASE_APP_PASSWORD: 'x' }; }), /rab-redis: has PG_DATABASE_APP_PASSWORD in the deployed model/);
-  assertRefused(run({ 'rab-api': ok, 'rab-worker': ok }, (v) => { v.services.db.read_only = false; }), /db\.read_only is overridden in the deployed model/);
-  assertRefused(run({ 'rab-api': ok, 'rab-worker': ok }, (v) => { v.services.db.ports = [{ target: 5432, published: '5432' }]; }), /db: publishes a port in the deployed model|db\.ports is overridden/);
-  assertRefused(run({ 'rab-api': ok, 'rab-worker': ok }, (v) => { delete v.services.db; }), /db: missing in the deployed model/);
-  assertRefused(run({ 'rab-api': ok, 'rab-worker': ok }, (v) => { v.services['rab-worker'].entrypoint = ['node', 'packages/rab-worker/dist/main.js']; }), /rab-worker: entrypoint is not exactly \.\/worker-start\.sh in the deployed model/);
-  assertRefused(run({ 'rab-api': ok, 'rab-worker': ok }, (v) => { v.services['rab-worker'].init = true; }), /rab-worker: init: true in the deployed model/);
-  assertRefused(run({ 'rab-api': ok, 'rab-worker': ok }, (v) => { delete v.services['rab-api'].entrypoint; }), /rab-api: entrypoint is not exactly \.\/api-prestart\.sh in the deployed model/);
+  assertRefused(run(both, (v) => { v.services['db-setup'].volumes = v.services['db-setup'].volumes.filter((x) => x.source !== 'crewflow-db-target'); }), /db-setup: must mount the crewflow-db-target volume read-write at \/run\/crewflow\/db-target, once in the deployed model/);
+  assertRefused(run(both, (v) => { delete v.services['db-setup']; }), /db-setup: missing in the deployed model/);
+  // H250: db-setup HAS APP_SECRET (it derives the crewflow_owner password from it), from compose.env, never an env file.
+  assertRefused(run(both, (v) => { delete v.services['db-setup'].environment.APP_SECRET; }), /db-setup: APP_SECRET is not set in the deployed model/);
+  assertRefused(run(both, (v) => { v.services['rab-redis'].volumes = [...(v.services['rab-redis'].volumes ?? []), { type: 'bind', source: '/x', target: '/run/crewflow/db-target/target.json', read_only: true }]; }), /rab-redis: mounts crewflow-db-target or something at \/run\/crewflow\/db-target in the deployed model/);
+  assertRefused(run(both, (v) => { v.services['db-setup'].restart = 'unless-stopped'; }), /db-setup: restart is not "no" in the deployed model/);
+  assertRefused(run(both, (v) => { v.services['db-setup'].read_only = false; }), /db-setup\.read_only differs from docker-compose\.production\.yml in the deployed model/);
+  assertRefused(run(both, (v) => { v.services['db-setup'].ports = [{ target: 1, published: '1', host_ip: '127.0.0.1' }]; }), /db-setup: publishes a port in the deployed model/);
+  assertRefused(run(both, (v) => { v.services['db-setup'].entrypoint = ['./db-setup.sh', 'harden']; }), /db-setup: entrypoint is not exactly \.\/db-setup\.sh in the deployed model/);
+  assertRefused(run(both, (v) => { v.services['db-setup'].environment.CREWFLOW_DB_WAIT_SECONDS = '9999'; }), /db-setup: CREWFLOW_DB_WAIT_SECONDS is not the committed value in the deployed model/);
+  assertRefused(run(both, (v) => { delete v.services['rab-api'].depends_on['db-setup']; }), /rab-api: does not wait for db-setup/);
+  assertRefused(run(both, (v) => { v.services['rab-redis'].environment = { PG_DATABASE_URL: 'x' }; }), /rab-redis: has PG_DATABASE_URL in the deployed model/);
+  assertRefused(run(both, (v) => { v.services['rab-redis'].environment = { PG_DATABASE_APP_PASSWORD: 'x' }; }), /rab-redis: has PG_DATABASE_APP_PASSWORD in the deployed model/);
+  assertRefused(run(both, (v) => { v.services['rab-redis'].environment = { PG_ADMIN_URL: 'x' }; }), /rab-redis: has PG_ADMIN_URL in the deployed model/);
+  assertRefused(run(both, (v) => { v.services.db.read_only = false; }), /db\.read_only is overridden in the deployed model/);
+  assertRefused(run(both, (v) => { v.services.db.ports = [{ target: 5432, published: '5432' }]; }), /db: publishes a port in the deployed model|db\.ports is overridden/);
+  assertRefused(run(both, (v) => { delete v.services.db; }), /db: missing in the deployed model/);
+  assertRefused(run(both, (v) => { v.services['rab-worker'].entrypoint = ['node', 'packages/rab-worker/dist/main.js']; }), /rab-worker: entrypoint is not exactly \.\/worker-start\.sh in the deployed model/);
+  assertRefused(run(both, (v) => { v.services['rab-worker'].init = true; }), /rab-worker: init: true in the deployed model/);
+  assertRefused(run(both, (v) => { delete v.services['rab-api'].entrypoint; }), /rab-api: entrypoint is not exactly \.\/api-prestart\.sh in the deployed model/);
   // The bundled db's image: the official postgres repository by digest only.
   const { checkResolvedImages } = require('./verify-image-compose.cjs');
   const d = `sha256:${'a'.repeat(64)}`;
@@ -749,102 +809,137 @@ test('DENIAL DB-SETUP environment mode: PG_DATABASE_URL never from an env file, 
   assert.match(checkResolvedImages({ services: { db: { image: 'postgres:16' } } }).problems.join(), /not repository@sha256/);
 });
 
-// ---- db-harden (owner decision 2026-11-18, security review of PR #246, M1): the one-shot CREATEROLE hardening.
+// ---- H250 (owner decision 2027-01-02, the Twenty Helm way): db-setup is the ONE start-up job; db-harden is merged into it.
 const verifierRules = require('./verify-image-compose.cjs');
 const H_IMG = `adhin007/adolphus@sha256:${'a'.repeat(64)}`;
-const H_OWNER = 'postgresql://crewflow_owner:not-a-secret@db:5432/crewflow?sslmode=verify-full'; // gitleaks:allow
-const H_BUNDLED = 'postgresql://postgres:not-a-secret@db:5432/crewflow?sslmode=verify-full'; // gitleaks:allow
-const H_TIMEOUT = 'CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS';
+const H_ADMIN = 'postgresql://postgres:not-a-secret@db:5432/crewflow?sslmode=verify-full'; // gitleaks:allow
+const H_SECRET = 'not-a-secret-app-secret-of-32-characters-0'; // gitleaks:allow (synthetic)
 const H_WAIT = require('../scripts/db-setup-wait.cjs');
-const hDbEnv = () => ({ PG_ADMIN_URL: '', PG_DATABASE_URL: H_OWNER, CREWFLOW_BUNDLED_DB: '1', CREWFLOW_BUNDLED_DB_ADMIN_URL: H_BUNDLED, NODE_ENV: 'production', RAB_RUNTIME_ENV: 'production' });
-/** A hand-built model of the four services the rules look at (no rendering): the committed shape. */
-const hardenModel = () => ({
-  // db-setup: the wait-for-db wrapper with no depends_on (owner instruction 2026-11-18); db-harden: db-setup.sh's own wait.
-  'db-setup': { image: H_IMG, entrypoint: ['/bin/sh', '-c', H_WAIT.waitWrapperScript().split('$').join('$$'), 'db-setup'], restart: 'no', user: '1000:1000', read_only: true, environment: { ...hDbEnv(), CREWFLOW_DB_WAIT_SECONDS: '170' } },
-  'db-harden': { image: H_IMG, entrypoint: ['./db-setup.sh', 'harden'], restart: 'no', user: '1000:1000', read_only: true, environment: { ...hDbEnv(), [H_TIMEOUT]: '1200', CREWFLOW_DB_WAIT_SECONDS: '170' } },
-  'rab-api': { image: H_IMG, entrypoint: ['./api-prestart.sh'], depends_on: { 'db-setup': { condition: 'service_completed_successfully' } }, environment: { PG_ADMIN_URL: '', PG_DATABASE_URL: H_OWNER } },
-  'rab-worker': { image: H_IMG, entrypoint: ['./worker-start.sh'], environment: { PG_ADMIN_URL: '', PG_DATABASE_URL: H_OWNER } },
+const hMount = (readOnly) => ({ type: 'volume', source: 'crewflow-db-target', target: '/run/crewflow/db-target', ...(readOnly ? { read_only: true } : {}) });
+const hApp = (entrypoint) => ({ image: H_IMG, entrypoint, depends_on: { 'db-setup': { condition: 'service_completed_successfully' } }, volumes: [hMount(true)], environment: { PG_ADMIN_URL: '', PG_DATABASE_URL: '', APP_SECRET: H_SECRET } });
+/** A hand-built model of the services the rules look at (no rendering): the committed H250 shape. */
+const h250Model = () => ({
+  'db-setup': { image: H_IMG, entrypoint: ['./db-setup.sh'], restart: 'no', user: '1000:1000', read_only: true, volumes: [hMount(false)], environment: { PG_DATABASE_URL: H_ADMIN, APP_SECRET: H_SECRET, CREWFLOW_BUNDLED_DB: '1', CREWFLOW_MIGRATION_APPROVAL_MODE: 'none', [H_WAIT.WAIT_SECONDS_KEY]: H_WAIT.WAIT_SECONDS_DEFAULT, NODE_ENV: 'production', RAB_RUNTIME_ENV: 'production' } },
+  'rab-api': hApp(['./api-prestart.sh']),
+  'rab-worker': hApp(['./worker-start.sh']),
+  'rab-redis': { image: `redis@sha256:${'c'.repeat(64)}` },
 });
-const hardenRules = (mutate = () => {}) => {
-  const s = hardenModel();
+const h250Rules = (mutate = () => {}) => {
+  const s = h250Model();
   mutate(s);
-  return [...verifierRules.optionAProblems(s), ...verifierRules.pid1Problems(s)];
+  const problems = [...verifierRules.optionAProblems(s), ...verifierRules.pid1Problems(s)];
+  // Names and rules only: no problem ever carries a password, the admin URL or APP_SECRET.
+  for (const p of problems) assert.ok(!/not-a-secret/.test(p), `a value in: ${p}`);
+  return problems;
 };
 
-test('M1: the hand-built committed shape passes; db-harden is a known service and the second admin service', () => {
-  assert.deepEqual(hardenRules(), []);
-  assert.deepEqual([...verifierRules.ADMIN_SERVICES], ['db-setup', 'db-harden']);
-  assert.deepEqual(verifierRules.PID1_ENTRYPOINTS['db-harden'], ['./db-setup.sh', 'harden']);
-  // Its admin URL may carry a value, the same as db-setup's (mode b); nothing else gets one.
-  const ext = 'postgresql://doadmin:not-a-secret@db-direct.example.com:5432/crewflow?sslmode=verify-full'; // gitleaks:allow
-  assert.deepEqual(hardenRules((s) => { s['db-setup'].environment.PG_ADMIN_URL = ext; s['db-harden'].environment.PG_ADMIN_URL = ext; }), []);
-  assert.match(hardenRules((s) => { s.backup = { environment: { PG_ADMIN_URL: ext } }; }).join(' | '), /backup: has PG_ADMIN_URL \(only db-setup and db-harden\)/);
-  assert.match(hardenRules((s) => { s.backup = { environment: { PG_DATABASE_URL: H_OWNER } }; }).join(' | '), /backup: has PG_DATABASE_URL \(only db-setup, db-harden, rab-api and rab-worker\)/);
+test('H250: the hand-built committed shape passes; db-setup is the only admin service; db-harden is retired', () => {
+  assert.deepEqual(h250Rules(), []);
+  assert.deepEqual([...verifierRules.ADMIN_SERVICES], ['db-setup']);
+  assert.deepEqual(verifierRules.PID1_ENTRYPOINTS['db-setup'], ['./db-setup.sh']);
+  assert.equal(verifierRules.PID1_ENTRYPOINTS['db-harden'], undefined);
+  for (const k of ['PG_ADMIN_URL', 'PG_ADMIN_DIRECT_URL', 'PG_DATABASE_APP_PASSWORD', 'PG_DATABASE_HOST', 'PG_DATABASE_PORT', 'PG_DATABASE_NAME', 'CREWFLOW_ROTATE_APP_PASSWORD', 'CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS']) {
+    assert.ok(verifierRules.RETIRED_DB_KEYS.includes(k), `${k} is retired`);
+  }
+  // Your own database (mode b): its admin login, the direct host, on db-setup only.
+  const ext = 'postgresql://doadmin:not-a-secret@db-direct.example.com:25060/crewflow?sslmode=verify-full'; // gitleaks:allow
+  assert.deepEqual(h250Rules((s) => { s['db-setup'].environment.PG_DATABASE_URL = ext; s['db-setup'].environment.CREWFLOW_BUNDLED_DB = '0'; }), []);
+  assert.match(h250Rules((s) => { s.backup = { environment: { PG_ADMIN_URL: ext } }; }).join(' | '), /backup: has PG_ADMIN_URL/);
+  assert.match(h250Rules((s) => { s.backup = { environment: { PG_DATABASE_URL: ext } }; }).join(' | '), /backup: has PG_DATABASE_URL \(only db-setup/);
+  assert.match(h250Rules((s) => { s.backup = { volumes: [hMount(true)] }; }).join(' | '), /backup: mounts crewflow-db-target or something at \/run\/crewflow\/db-target/);
 });
 
-test('DENIAL M1 (no rendering): db-harden missing, with depends_on, waited for, another entrypoint/image/shape, other database settings, a bad timeout', () => {
+test('DENIAL H250 (no rendering): db-harden back, db-setup reshaped, the admin URL or any database URL on rab-api / rab-worker, APP_SECRET, the hand-over, the wait', () => {
   const cases = [
-    [(s) => { delete s['db-harden']; }, /db-harden: missing/],
-    [(s) => { s['db-harden'].depends_on = { db: { condition: 'service_healthy' } }; }, /db-harden: has depends_on/],
-    [(s) => { s['db-harden'].depends_on = ['db']; }, /db-harden: has depends_on/],
+    // db-harden (retired): present, waited for, its timeout anywhere.
+    [(s) => { s['db-harden'] = structuredClone(s['db-setup']); }, /db-harden: present \(H250: merged into db-setup/],
     [(s) => { s['rab-api'].depends_on['db-harden'] = { condition: 'service_completed_successfully' }; }, /rab-api: depends on db-harden/],
-    [(s) => { s['rab-worker'].depends_on = ['db-harden']; }, /rab-worker: depends on db-harden/],
-    [(s) => { s['db-harden'].entrypoint = ['./db-setup.sh']; }, /db-harden: entrypoint is not exactly \.\/db-setup\.sh harden/],
-    [(s) => { s['db-harden'].command = ['harden']; }, /db-harden: has a command/],
-    [(s) => { s['db-harden'].init = true; }, /db-harden: init: true/],
-    [(s) => { s['db-harden'].image = `adhin007/adolphus@sha256:${'b'.repeat(64)}`; }, /db-harden: image differs from db-setup's or rab-api's/],
-    [(s) => { s['db-harden'].restart = 'unless-stopped'; }, /db-harden: restart is not "no"/],
-    [(s) => { s['db-harden'].ports = [{ target: 5432 }]; }, /db-harden: publishes a port/],
-    [(s) => { s['db-harden'].profiles = ['ops']; }, /db-harden: has a profile/],
-    [(s) => { s['db-harden'].user = '0:0'; }, /db-harden: does not run as 1000:1000 with a read-only root/],
-    [(s) => { s['db-harden'].read_only = false; }, /db-harden: does not run as 1000:1000 with a read-only root/],
-    [(s) => { delete s['db-harden'].environment[H_TIMEOUT]; }, /db-harden: CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS is not set/],
-    [(s) => { s['db-harden'].environment[H_TIMEOUT] = '30'; }, /db-harden: CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS is not a whole number of seconds from 60 to 7200/],
-    [(s) => { s['db-harden'].environment[H_TIMEOUT] = '7201'; }, /db-harden: CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS is not a whole number/],
-    [(s) => { s['db-harden'].environment[H_TIMEOUT] = '1200s'; }, /db-harden: CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS is not a whole number/],
-    [(s) => { s['rab-api'].environment[H_TIMEOUT] = '1200'; }, /rab-api: has CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS/],
-    [(s) => { s['db-harden'].environment.APP_SECRET = 'x'; }, /db-harden: has APP_SECRET/],
-    [(s) => { s['db-harden'].environment.PG_DATABASE_APP_PASSWORD = 'x'; }, /db-harden: has PG_DATABASE_APP_PASSWORD/],
-    [(s) => { s['db-harden'].environment.NODE_ENV = 'development'; }, /db-harden: NODE_ENV is not "production"/],
-    [(s) => { delete s['db-harden'].environment.RAB_RUNTIME_ENV; }, /db-harden: RAB_RUNTIME_ENV is not "production"/],
-    // EXACTLY db-setup's database settings: another value, a missing key, an admin URL db-setup does not have.
-    [(s) => { s['db-harden'].environment.PG_ADMIN_URL = 'postgresql://doadmin:x@elsewhere:5432/crewflow?sslmode=verify-full'; }, /db-harden: PG_ADMIN_URL is not db-setup's/],
-    [(s) => { s['db-harden'].environment.PG_DATABASE_URL = 'postgresql://crewflow_owner:x@other:5432/crewflow?sslmode=verify-full'; }, /db-harden: PG_DATABASE_URL is not db-setup's/],
-    [(s) => { delete s['db-harden'].environment.CREWFLOW_BUNDLED_DB; }, /db-harden: CREWFLOW_BUNDLED_DB is not db-setup's/],
-    [(s) => { s['db-harden'].environment.CREWFLOW_BUNDLED_DB_ADMIN_URL = 'postgresql://postgres:z@db:5432/crewflow?sslmode=verify-full'; }, /db-harden: CREWFLOW_BUNDLED_DB_ADMIN_URL is not db-setup's/],
+    [(s) => { s['rab-worker'].depends_on = ['db-setup', 'db-harden']; }, /rab-worker: depends on db-harden/],
+    [(s) => { s['rab-api'].environment.CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS = '1200'; }, /rab-api: has CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS/],
+    // db-setup: one shot, exactly ./db-setup.sh, no depends_on, one image, the committed wait, an approval mode.
+    [(s) => { delete s['db-setup']; }, /db-setup: missing/],
+    [(s) => { s['db-setup'].depends_on = { db: { condition: 'service_healthy' } }; }, /db-setup: has depends_on \(db\)/],
+    [(s) => { s['db-setup'].depends_on = ['db']; }, /db-setup: has depends_on \(db\)/],
+    [(s) => { s['db-setup'].entrypoint = ['./db-setup.sh', 'harden']; }, /db-setup: entrypoint is not exactly \.\/db-setup\.sh/],
+    [(s) => { s['db-setup'].entrypoint = ['/bin/sh', '-c', 'exec ./db-setup.sh']; }, /db-setup: entrypoint is not exactly \.\/db-setup\.sh/],
+    [(s) => { s['db-setup'].command = ['harden']; }, /db-setup: has a command/],
+    [(s) => { s['db-setup'].init = true; }, /db-setup: init: true/],
+    [(s) => { s['db-setup'].image = `adhin007/adolphus@sha256:${'b'.repeat(64)}`; }, /db-setup: image differs from rab-api's/],
+    [(s) => { s['db-setup'].restart = 'unless-stopped'; }, /db-setup: restart is not "no"/],
+    [(s) => { s['db-setup'].ports = [{ target: 5432 }]; }, /db-setup: publishes a port/],
+    [(s) => { delete s['db-setup'].environment[H_WAIT.WAIT_SECONDS_KEY]; }, /db-setup: CREWFLOW_DB_WAIT_SECONDS is missing/],
+    [(s) => { s['db-setup'].environment[H_WAIT.WAIT_SECONDS_KEY] = '30'; }, /db-setup: CREWFLOW_DB_WAIT_SECONDS is not the committed value/],
+    [(s) => { s['db-setup'].environment.CREWFLOW_MIGRATION_APPROVAL_MODE = 'off'; }, /db-setup: CREWFLOW_MIGRATION_APPROVAL_MODE is not none or token/],
+    // db-setup's admin URL: set, never crewflow_owner, never a former separated login.
+    [(s) => { s['db-setup'].environment.PG_DATABASE_URL = ''; }, /db-setup: PG_DATABASE_URL is not set/],
+    [(s) => { s['db-setup'].environment.PG_DATABASE_URL = 'postgresql://crewflow_owner:not-a-secret@db:5432/crewflow?sslmode=verify-full'; }, /db-setup: PG_DATABASE_URL logs in as crewflow_owner/],
+    [(s) => { s['db-setup'].environment.PG_DATABASE_URL = 'postgresql://rab_secure_owner:not-a-secret@db:5432/crewflow'; }, /db-setup: PG_DATABASE_URL is not an admin login/],
+    [(s) => { s['db-setup'].environment.PG_DATABASE_URL = 'not a url'; }, /db-setup: PG_DATABASE_URL is not an admin login/],
+    [(s) => { s['db-setup'].environment.APP_SECRET = ''; }, /db-setup: APP_SECRET is not set/],
+    // rab-api / rab-worker: both URL names pinned "", no postgres:// value, db-setup's APP_SECRET, the ro hand-over, the wait.
+    [(s) => { s['rab-api'].environment.PG_DATABASE_URL = H_ADMIN; }, /rab-api: has PG_DATABASE_URL with a value/],
+    [(s) => { s['rab-worker'].environment.PG_DATABASE_URL = H_ADMIN; }, /rab-worker: holds a postgres:\/\/ value somewhere in its definition/],
+    [(s) => { s['rab-worker'].environment.PG_ADMIN_URL = H_ADMIN; }, /rab-worker: has PG_ADMIN_URL with a value/],
+    [(s) => { delete s['rab-api'].environment.PG_ADMIN_URL; }, /rab-api: PG_ADMIN_URL is not pinned to ""/],
+    [(s) => { delete s['rab-worker'].environment.PG_DATABASE_URL; }, /rab-worker: PG_DATABASE_URL is not pinned to ""/],
+    [(s) => { s['rab-api'].environment.SETUP = H_ADMIN; }, /rab-api: holds a postgres:\/\/ value somewhere in its definition/],
+    [(s) => { s['rab-worker'].command = ['node', 'x.js', H_ADMIN]; }, /rab-worker: holds a postgres:\/\/ value/],
+    [(s) => { delete s['rab-api'].environment.APP_SECRET; }, /rab-api: APP_SECRET is not committed/],
+    [(s) => { s['rab-worker'].environment.APP_SECRET = `${H_SECRET}-other`; }, /rab-worker: APP_SECRET differs from db-setup's/],
+    [(s) => { s['rab-api'].volumes = []; }, /rab-api: must mount the crewflow-db-target volume READ-ONLY/],
+    [(s) => { s['rab-worker'].volumes = [hMount(false)]; }, /rab-worker: must mount the crewflow-db-target volume READ-ONLY/],
+    [(s) => { s['rab-worker'].volumes = [{ ...hMount(true), type: 'bind', source: '/srv/handover' }]; }, /rab-worker: must mount the crewflow-db-target volume READ-ONLY/],
+    [(s) => { s['rab-api'].volumes = [{ ...hMount(true), target: '/run/crewflow/db-target/sub' }]; }, /rab-api: must mount the crewflow-db-target volume READ-ONLY/],
+    [(s) => { s['db-setup'].volumes = [hMount(true)]; }, /db-setup: must mount the crewflow-db-target volume read-write/],
+    [(s) => { s['db-setup'].volumes = []; }, /db-setup: must mount the crewflow-db-target volume read-write/],
+    [(s) => { s['rab-redis'].volumes = [hMount(true)]; }, /rab-redis: mounts crewflow-db-target or something at \/run\/crewflow\/db-target/],
+    [(s) => { delete s['rab-api'].depends_on; }, /rab-api: does not wait for db-setup \(service_completed_successfully\)/],
+    [(s) => { s['rab-worker'].depends_on['db-setup'].condition = 'service_healthy'; }, /rab-worker: does not wait for db-setup \(service_completed_successfully\)/],
+    [(s) => { s['rab-api'].depends_on.db = { condition: 'service_healthy' }; }, /rab-api: depends on db/],
+    [(s) => { s['rab-redis'].environment = { APP_SECRET_URL: 'x', PG_DATABASE_APP_PASSWORD: 'x' }; }, /rab-redis: has PG_DATABASE_APP_PASSWORD/],
   ];
-  for (const [mutate, pattern] of cases) assertRefused(hardenRules(mutate), pattern);
+  // Every retired name with a value: on db-setup, rab-api and rab-worker (an empty pin is allowed).
+  for (const key of verifierRules.RETIRED_DB_KEYS) {
+    cases.push([(s) => { s['db-setup'].environment[key] = 'x'; }, new RegExp(`db-setup: has the retired ${key} with a value`)]);
+    if (key !== 'PG_ADMIN_URL') for (const svc of ['rab-api', 'rab-worker']) cases.push([(s) => { s[svc].environment[key] = 'x'; }, new RegExp(`${svc}: has the retired ${key} with a value`)]);
+  }
+  for (const [mutate, pattern] of cases) assertRefused(h250Rules(mutate), pattern);
+  // An empty pin of a retired name (the committed PG_ADMIN_DIRECT_URL: "") passes.
+  assert.deepEqual(h250Rules((s) => { for (const svc of ['rab-api', 'rab-worker']) s[svc].environment.PG_ADMIN_DIRECT_URL = ''; }), []);
 });
 
 // Rendered (docker compose): the committed files and an override, held to the same rules.
-test('DENIAL M1 (rendered): db-harden is the same one-shot in both files, reads database.env only, and an override cannot reshape it', { skip }, () => {
+test('DENIAL H250 (rendered): db-harden is gone from both files; db-setup is the same one-shot in both and reads database.env only; an override cannot reshape it', { skip }, () => {
   const m0 = fresh();
   for (const model of [m0.variant, m0.production]) {
-    assert.deepEqual(model.services['db-harden'].entrypoint, ['./db-setup.sh', 'harden']);
-    assert.equal(model.services['db-harden'].depends_on, undefined);
+    assert.equal(model.services['db-harden'], undefined);
+    assert.deepEqual(model.services['db-setup'].entrypoint, ['./db-setup.sh']);
+    assert.equal(model.services['db-setup'].depends_on, undefined);
+    for (const n of ['rab-api', 'rab-worker']) assert.equal(model.services[n].depends_on['db-setup'].condition, 'service_completed_successfully', n);
   }
   for (const [mutate, pattern] of [
-    [(v) => { delete v.services['db-harden']; }, /services are .*expected exactly db,db-harden,db-setup/],
-    [(_v, _f, p) => { delete p.services['db-harden']; }, /db-harden: missing in docker-compose\.production\.yml/],
-    [(v) => { v.services['db-harden'].stop_grace_period = '10s'; }, /db-harden\.stop_grace_period differs from docker-compose\.production\.yml/],
-    [(v) => { v.services['db-harden'].environment[H_TIMEOUT] = '600'; }, /db-harden\.environment\.CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS differs from docker-compose\.production\.yml/],
-    [(v) => { v.services['db-harden'].depends_on = { db: { condition: 'service_healthy', required: true } }; }, /db-harden\.depends_on differs from docker-compose\.production\.yml/],
-    [(_v, f) => { f.services['db-harden'].env_file = [{ path: '/x/database.env' }, { path: '/x/runtime.env' }]; }, /db-harden: must read database\.env only/],
+    [(_v, _f, p) => { p.services['db-harden'] = structuredClone(p.services['db-setup']); }, /db-harden: present in docker-compose\.production\.yml/],
+    [(v) => { v.services['db-setup'].stop_grace_period = '10s'; }, /db-setup\.stop_grace_period differs from docker-compose\.production\.yml/],
+    [(v) => { v.services['db-setup'].depends_on = { db: { condition: 'service_healthy', required: true } }; }, /db-setup\.depends_on differs from docker-compose\.production\.yml/],
+    [(_v, f) => { f.services['db-setup'].env_file = [{ path: '/x/database.env' }, { path: '/x/runtime.env' }]; }, /db-setup: must read database\.env only/],
+    [(_v, _f, p) => { p.services['rab-worker'].depends_on = {}; }, /rab-worker: does not wait for db-setup \(service_completed_successfully\) in docker-compose\.production\.yml/],
+    [(_v, _f, p) => { p.services['rab-api'].environment.PG_DATABASE_URL = 'postgresql://postgres:x@db:5432/crewflow'; }, /rab-api: has PG_DATABASE_URL with a value in docker-compose\.production\.yml/],
     [(v) => { v.services['rab-api'].depends_on['db-harden'] = { condition: 'service_completed_successfully', required: true }; }, /rab-api: depends on db-harden/],
   ]) assertRefused(problemsAfter(mutate), pattern);
-  const ok = { names: ['REDIS_URL', 'APP_SECRET'], unfilled: [], dbUsers: {} };
+  const ok = { names: ['REDIS_URL'], unfilled: [], dbUsers: {} };
   const dep = (keys, mutate = () => {}) => {
     const m = fresh();
     mutate(m.variantFiles);
     return checkDeployment(m.variantFiles, m.production, { 'rab-api': ok, 'rab-worker': ok, ...keys });
   };
-  assert.deepEqual(dep({ 'db-harden': { names: [], unfilled: [], dbUsers: {} } }), []);
-  for (const key of ['PG_ADMIN_URL', 'PG_DATABASE_URL', H_TIMEOUT]) assertRefused(dep({ 'db-harden': { names: [key], unfilled: [], dbUsers: {} } }), new RegExp(`db-harden: ${key} is set in an env file`));
-  assertRefused(dep({ 'db-harden': { names: ['APP_SECRET'], unfilled: [], dbUsers: {} } }), /db-harden: APP_SECRET reaches the container from an env file/);
-  assertRefused(dep({ 'db-harden': { names: ['PG_DATABASE_APP_PASSWORD'], unfilled: [], dbUsers: {} } }), /db-harden: PG_DATABASE_APP_PASSWORD reaches the container from an env file/);
-  assertRefused(dep({}, (v) => { v.services['db-harden'].read_only = false; }), /db-harden\.read_only differs from docker-compose\.production\.yml in the deployed model/);
-  assertRefused(dep({}, (v) => { v.services['db-harden'].depends_on = { db: { condition: 'service_healthy', required: true } }; }), /db-harden\.depends_on is added in the deployed model/);
+  assert.deepEqual(dep({ 'db-setup': { names: [], unfilled: [], dbUsers: {} } }), []);
+  for (const key of ['PG_ADMIN_URL', 'PG_DATABASE_URL', 'APP_SECRET', 'PG_DATABASE_APP_PASSWORD', 'CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS']) {
+    assertRefused(dep({ 'db-setup': { names: [key], unfilled: [], dbUsers: {} } }), new RegExp(`db-setup: ${key} is set in an env file`));
+  }
+  assertRefused(dep({}, (v) => { v.services['db-setup'].read_only = false; }), /db-setup\.read_only differs from docker-compose\.production\.yml in the deployed model/);
+  assertRefused(dep({}, (v) => { v.services['db-setup'].depends_on = { db: { condition: 'service_healthy', required: true } }; }), /db-setup\.depends_on differs from docker-compose\.production\.yml in the deployed model/);
   assertRefused(dep({}, (v) => { v.services['rab-worker'].depends_on['db-harden'] = { condition: 'service_started', required: true }; }), /rab-worker: depends on db-harden in the deployed model/);
+  assertRefused(dep({}, (v) => { v.services['db-harden'] = structuredClone(v.services['db-setup']); }), /db-harden: present in the deployed model/);
 });
 
 test('DB-SETUP: the verifier and the owner-login gate refuse the same former separated logins', () => {
@@ -854,7 +949,7 @@ test('DB-SETUP: the verifier and the owner-login gate refuse the same former sep
 });
 
 test('DENIAL PR #125 finding 6: environment mode applies the bundled db environment rules to the deployed model', { skip }, () => {
-  const ok = { names: ['REDIS_URL', 'APP_SECRET'], unfilled: [], dbUsers: {} };
+  const ok = { names: ['REDIS_URL'], unfilled: [], dbUsers: {} };
   const run = (mutate) => {
     const m = fresh();
     mutate(m.variantFiles);
@@ -906,9 +1001,9 @@ test('DENIAL security review F2: volume aliases, driver_opts binds, namespace sh
     v.services.backup = { image: v.services['rab-api'].image, user: '2000:2000', cap_drop: ['ALL'], security_opt: ['no-new-privileges:true'], ...s };
   };
   for (const [mutate, pattern] of [
-    [(v) => { v.volumes.bk = { external: true, name: 'rab-production_crewflow-db-target' }; extra(v, { volumes: [{ type: 'volume', source: 'bk', target: '/x', read_only: true }] }); }, /volume bk: (names db-setup's password volume|declares the retired crewflow-db-target volume) in the deployed model/],
+    [(v) => { v.volumes.bk = { external: true, name: 'rab-production_crewflow-db-target' }; extra(v, { volumes: [{ type: 'volume', source: 'bk', target: '/x', read_only: true }] }); }, /volume bk: (names db-setup's password volume|is named like the crewflow-db-target hand-over) in the deployed model/],
     [(v) => { v.volumes.bk = { name: 'other', driver_opts: { type: 'none', o: 'bind', device: '/var/lib/docker/volumes' } }; extra(v, { volumes: [{ type: 'volume', source: 'bk', target: '/x' }] }); }, /volume bk: is a host bind through driver_opts in the deployed model/],
-    [(v) => { v.volumes['crewflow-db-target'] = { external: true }; }, /volume crewflow-db-target: declares the retired crewflow-db-target volume in the deployed model/],
+    [(v) => { v.volumes['crewflow-db-target'] = { external: true }; }, /volume crewflow-db-target: is external in the deployed model/],
     [(v) => { extra(v, { pid: 'service:rab-api' }); }, /backup: pid shares the namespace of rab-api in the deployed model/],
     [(v) => { extra(v, { ipc: 'service:db-setup' }); }, /backup: ipc shares the namespace of db-setup in the deployed model/],
     [(v) => { extra(v, { network_mode: 'service:rab-worker' }); }, /backup: network_mode shares the namespace of rab-worker in the deployed model/],
@@ -925,10 +1020,11 @@ test('DENIAL security review F2: volume aliases, driver_opts binds, namespace sh
   const ok = deployed((v) => extra(v, { volumes: [{ type: 'bind', source: '/srv/backups', target: '/b', read_only: true }] }));
   assert.ok(!ok.some((p) => /backup: (an added service|binds an ancestor|pid|ipc|network_mode)|volume /.test(p)), ok.join(' | '));
   // The variant and the production reference: the same volume rules.
-  assertRefused(problemsAfter((v) => { v.volumes.bk = { external: true, name: 'x_crewflow-db-target' }; }), /volume bk: (names db-setup's password volume|declares the retired crewflow-db-target volume)/);
-  // Owner decision 2026-11-18: the retired setup volume itself, in the variant and the production reference.
-  assertRefused(problemsAfter((v) => { v.volumes['crewflow-db-target'] = {}; }), /volume crewflow-db-target: declares the retired crewflow-db-target volume/);
-  assertRefused(problemsAfter((_v, _f, p) => { p.services['rab-worker'].volumes = [...(p.services['rab-worker'].volumes ?? []), { type: 'volume', source: 'crewflow-db-target', target: '/run/crewflow/db-target', read_only: true }]; }), /rab-worker: mounts crewflow-db-target at \/run\/crewflow\/db-target in docker-compose\.production\.yml/);
+  assertRefused(problemsAfter((v) => { v.volumes.bk = { external: true, name: 'x_crewflow-db-target' }; }), /volume bk: (names db-setup's password volume|is named like the crewflow-db-target hand-over)/);
+  // H250: the hand-over is this project's own plain local volume, declared in both files; never missing, external or renamed.
+  assertRefused(problemsAfter((v) => { delete v.volumes['crewflow-db-target']; }), /volume crewflow-db-target: not declared/);
+  assertRefused(problemsAfter((_v, _f, p) => { p.volumes['crewflow-db-target'] = { external: true }; }), /volume crewflow-db-target: is external in docker-compose\.production\.yml/);
+  assertRefused(problemsAfter((_v, _f, p) => { p.services['rab-worker'].volumes = [...(p.services['rab-worker'].volumes ?? []), { type: 'volume', source: 'crewflow-db-target', target: '/run/crewflow/db-target', read_only: true }]; }), /rab-worker: (must mount the crewflow-db-target volume READ-ONLY at \/run\/crewflow\/db-target, once|mounts crewflow-db-target 2 times) in docker-compose\.production\.yml/);
   assertRefused(problemsAfter((_v, _f, p) => { p.volumes.bk = { driver_opts: { o: 'rw,bind', device: '/' } }; }), /volume bk: is a host bind through driver_opts in docker-compose\.production\.yml/);
 });
 
@@ -970,8 +1066,10 @@ test('DENIAL security review R3/R4/I4: uid parsing, Docker root binds, added-ser
     // R4: any volume's driver / driver options
     [(v) => { v.volumes.extra = { name: 'x', driver_opts: { type: 'tmpfs', device: 'tmpfs' } }; }, /volume extra: has driver options or a non-local driver in the deployed model/],
     [(v) => { v.volumes.extra = { name: 'x', driver: 'rexray/ebs' }; }, /volume extra: has driver options or a non-local driver/],
-    // I4 (owner decision 2026-11-18): the retired password volume is refused whatever its name
-    [(v) => { v.volumes['crewflow-db-target'] = { name: 'somebody-elses-volume' }; }, /volume crewflow-db-target: declares the retired crewflow-db-target volume in the deployed model/],
+    // I4, H250: the hand-over may not alias another volume (a planted address would send the derived crewflow_owner
+    // password to another host), so a name override, an external or a driver is refused.
+    [(v) => { v.volumes['crewflow-db-target'] = { name: 'somebody-elses-volume' }; }, /volume crewflow-db-target: has a name override in the deployed model/],
+    [(v) => { v.volumes['crewflow-db-target'] = { ...v.volumes['crewflow-db-target'], driver: 'rexray/ebs' }; }, /volume crewflow-db-target: has a non-local driver or driver options in the deployed model/],
   ]) assertRefused(run(mutate, opts), pattern);
   // A fully hardened added service with an unrelated bind passes these rules.
   const ok = run((v) => extra(v, { volumes: [{ type: 'bind', source: '/srv/backups', target: '/b', read_only: true }] }), { dockerRoot: '/srv/docker-data' });
@@ -1065,12 +1163,15 @@ test('docker-compose.production.yml: no bare optional key except WORKSPACE_BASE_
   for (const key of ['PG_SSL_CA_CERT_PATH', 'PG_SSL_CA_CERT', 'PG_POOL_MAX_CONNECTIONS']) {
     assert.ok(text.split('\n').some((line) => line.trim() === `${key}: \${${key}:-}`), `${key} is \${${key}:-}`);
   }
-  // Never touched: rab-api / rab-worker keep PG_ADMIN_URL pinned to the literal "", and PG_DATABASE_URL stays the one
-  // committed crewflow_owner expression (shared list, db-setup, db-harden; compose-owner-login.cjs owns that rule), never
-  // an empty default.
+  // Never touched (H250): rab-api / rab-worker pin PG_ADMIN_URL and PG_DATABASE_URL to the literal ""; the admin URL
+  // expression (the bundled superuser by default) appears ONCE, on db-setup; no crewflow_owner expression is committed any
+  // more (the entrypoints build that URL), and PG_DATABASE_URL is never an empty default.
   assert.equal([...text.matchAll(/^\s+PG_ADMIN_URL: ""$/gm)].length, 2, 'PG_ADMIN_URL: "" on rab-api and rab-worker');
-  assert.equal([...text.matchAll(/^\s+PG_DATABASE_URL: \$\{PG_DATABASE_URL:-postgresql:\/\/crewflow_owner:/gm)].length, 3, 'PG_DATABASE_URL: the committed expression');
+  assert.ok([...text.matchAll(/^\s+PG_DATABASE_URL: ""$/gm)].length >= 2, 'PG_DATABASE_URL: "" on rab-api and rab-worker');
+  assert.equal([...text.matchAll(/^\s+PG_DATABASE_URL: \$\{PG_DATABASE_URL:-postgresql:\/\/postgres:\$\{PG_DATABASE_PASSWORD:-\}@db:5432\/crewflow\?sslmode=verify-full\}$/gm)].length, 1, 'PG_DATABASE_URL: db-setup\'s admin URL expression, once');
+  assert.equal([...text.matchAll(/crewflow_owner:\$\{/g)].length, 0, 'no committed crewflow_owner URL expression');
   assert.equal([...text.matchAll(/^\s+PG_DATABASE_URL: \$\{PG_DATABASE_URL:-\}/gm)].length, 0, 'PG_DATABASE_URL is never ${PG_DATABASE_URL:-}');
+  assert.equal([...text.matchAll(/^\s+PG_DATABASE_APP_PASSWORD:/gm)].length, 0, 'PG_DATABASE_APP_PASSWORD is retired');
 });
 
 test('rendered docker-compose.production.yml: no service gets a null (no-value) variable except WORKSPACE_BASE_DOMAIN', { skip }, () => {

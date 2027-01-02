@@ -24,6 +24,9 @@ name: crewflow-cost
 #   - ONE login, crewflow_owner, in ONE PG_DATABASE_URL for api, worker, worker2 and tool. No migrate service, no rab_owner /
 #     crewflow / crewflow_app / crewflow_worker login. pg_stat_statements windows count the application's roles
 #     (lib/sql-families.js APPLICATION_ROLES: crewflow_owner and `crewflow`, the role its provisioner sessions SET ROLE into).
+#   - H250 (the deploy files' one db-setup job): this harness is NOT on it. It keeps the hand-made crewflow_owner (the init
+#     SQL above, the manual-fallback path) and the directly given crewflow_owner URL, which api-prestart.sh still accepts;
+#     no admin URL reaches any service. Only the Worker's health check follows H250 (no provisioner-off prefix).
 #
 # SCAN SETTINGS = PRODUCTION'S on the api AND the workers (x-scan-env below; drift guard system/lib/
 # production-parity.selftest.ts); every `stack.sh worker` FAILS the run when the registered schedulers differ from the
@@ -281,7 +284,7 @@ services:
     # O1: the one image has no HEALTHCHECK of its own (the retired Worker image had one); the jobs-only per-instance check
     # the production compose uses, so measure.sh docker_health keeps reporting.
     healthcheck:
-      test: ['CMD', 'env', 'CREWFLOW_PROVISIONER_ENABLED=false', 'node', '/opt/crewflow-bundle/worker-bundle-health.cjs']
+      test: ['CMD', 'node', '/opt/crewflow-bundle/worker-bundle-health.cjs']
       interval: 15s
       timeout: 10s
       retries: 3

@@ -1,5 +1,12 @@
 # Deploy-order real-container tests (test-only)
 
+> **H250 (2 Jan 2027): this README and its scenarios describe the pre-H250 shape.** Since H250 the admin URL is
+> db-setup's `PG_DATABASE_URL`, the `crewflow_owner` password is derived from `APP_SECRET`, db-setup migrates and
+> removes CREATEROLE in the same run, rab-api / rab-worker build their URL from a credential-free hand-over, and
+> `PG_DATABASE_APP_PASSWORD`, `PG_ADMIN_URL` and `db-harden` are retired. A hand-made `crewflow_owner` (mode c) is no
+> longer a compose mode. The harness files here have not been moved to the new shape yet; read the tables below as
+> the earlier contract. The current procedure is `docs/release/OWNER-LOGIN-DEPLOYMENT.md` §0.
+
 These tests prove the owner's "deploy exactly like Twenty" decision (2026-11-11) on real containers. They run the
 production compose files unchanged, deployed with the documented command:
 

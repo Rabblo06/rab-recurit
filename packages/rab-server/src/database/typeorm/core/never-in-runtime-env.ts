@@ -118,7 +118,7 @@ export const NEVER_IN_RUNTIME_ENV: readonly NeverInRuntimeEnvEntry[] = Object.fr
   // PG_DATABASE_URL for the bundled db (mode a); it never reaches a container as a variable of its own.
   {
     name: 'PG_DATABASE_APP_PASSWORD',
-    why: 'It is the bundled crewflow_owner password: only docker compose reads it, to build PG_DATABASE_URL. A runtime process reads only PG_DATABASE_URL. Remove it.',
+    why: 'It is retired (H250): the crewflow_owner password is derived from APP_SECRET, and a runtime process builds its crewflow_owner URL from the db-setup hand-over. Remove it.',
   },
   // PG_ADMIN_URL (owner decision 2026-11-17, Twenty's Helm model): the database ADMIN URL, read ONLY by the one-shot db-setup
   // service's bootstrap child (owner-credential.ts selectDbSetupInput). Never in the API or the Worker, not
@@ -132,7 +132,7 @@ export const NEVER_IN_RUNTIME_ENV: readonly NeverInRuntimeEnvEntry[] = Object.fr
   // db-harden only; the same refusal as PG_ADMIN_URL.
   {
     name: 'PG_ADMIN_DIRECT_URL',
-    why: 'It is the direct address of the database admin URL (PG_ADMIN_URL): only the one-shot db-setup and db-harden services read it. A runtime process connects only as crewflow_owner (PG_DATABASE_URL). Remove it.',
+    why: 'It is the direct address of a database admin URL (retired with db-harden, H250): only the one-shot db-setup job ever holds an admin URL. A runtime process connects only as crewflow_owner (PG_DATABASE_URL). Remove it.',
   },
   // Security review of PR #230, L-1: the admin URL under its other names. PG_DATABASE_ADMIN_URL is the retired name (db-setup
   // refuses it too); CREWFLOW_BUNDLED_DB_ADMIN_URL is db-setup's compose-built bundled superuser URL.

@@ -86,9 +86,24 @@ const TINI = ['/sbin/tini', '-s', '--'];
 const DEPLOY_FILES = ['packages/rab-docker/docker-compose.production.yml', 'packages/rab-docker/docker-compose.image.yml'];
 /** Every file whose Worker starts through worker-start.sh (PID 1, no command, no compose init): the deploy files, dev and QA. */
 const WORKER_START_FILES = [...DEPLOY_FILES, 'packages/rab-docker/docker-compose.yml', 'packages/rab-docker/docker-compose.qa.yml'];
-/** DB-SETUP (D1 a): the one mount the deploy app services may have, the bundled db's CA volume, read-only. */
+/** DB-SETUP (D1 a): the bundled db's CA volume, read-only, on the deploy app services. */
 const DB_CA_MOUNT = 'crewflow-db-ca:/run/crewflow/db-ca:ro';
-const JOBS_HEALTH = ['CMD', 'env', 'CREWFLOW_PROVISIONER_ENABLED=false', 'node', '/opt/crewflow-bundle/worker-bundle-health.cjs'];
+/**
+ * H250 (owner decision 2027-01-02 05:55, the Twenty Helm way): db-setup's credential-free hand-over (the database address
+ * only), mounted read-write on db-setup ONLY and read-only on rab-api / rab-worker, which build their own crewflow_owner URL
+ * from it and APP_SECRET.
+ */
+const DB_TARGET_RO_MOUNT = 'crewflow-db-target:/run/crewflow/db-target:ro';
+const DB_TARGET_RW_MOUNT = 'crewflow-db-target:/run/crewflow/db-target';
+/**
+ * ASSERTION CHANGE (H250, C5): the jobs-only health check is this image's health script with NO `env
+ * CREWFLOW_PROVISIONER_ENABLED=false` prefix. The prefix existed only for an older pinned image's copy of the script; every
+ * committed file that runs a Worker now runs this build (a pre-H250 image cannot run under these files: its db-setup.sh
+ * refuses the admin PG_DATABASE_URL first). deploy-order-tests/docker-compose.deploy-order-prev.yml (the older image) is
+ * not a WORKER_DEFINITIONS file and keeps its own prefix.
+ */
+const JOBS_HEALTH = ['CMD', 'node', '/opt/crewflow-bundle/worker-bundle-health.cjs'];
+const RETIRED_HEALTH_PREFIX = 'CREWFLOW_PROVISIONER_ENABLED=false';
 const JOBS_ENV = {
   HOME: '/nonexistent',
   TMPDIR: '/tmp/crewflow-jobs',
@@ -167,6 +182,17 @@ for (const [rel, services] of Object.entries(WORKER_DEFINITIONS)) {
       const tmpfs = Object.fromEntries((svc.tmpfs ?? []).map((t) => { const [p, o = ''] = String(t).split(/:(.*)/s); return [p, o]; }));
       assert.deepEqual(Object.keys(tmpfs).sort(), ['/run/crewflow-health/jobs', '/tmp/crewflow-jobs']);
       assert.deepEqual(svc.healthcheck?.test, JOBS_HEALTH);
+      assert.ok(!JSON.stringify(svc.healthcheck ?? {}).includes(RETIRED_HEALTH_PREFIX), `${service}: the retired provisioner-off health prefix (H250, C5)`);
+      if (WORKER_START_FILES.includes(rel)) {
+        // H250 (C6): the Worker starts only after the one-shot setup succeeded (the Compose equivalent of initContainers).
+        // OpenShip ignores depends_on conditions; there worker-start.sh's refusals (no hand-over, a failing login) are the
+        // guarantee.
+        assert.equal(svc.depends_on?.['db-setup']?.condition, 'service_completed_successfully', `${service}: depends_on db-setup service_completed_successfully (H250)`);
+        assert.ok((svc.volumes ?? []).includes(DB_TARGET_RO_MOUNT), `${service}: mounts db-setup's hand-over read-only (H250)`);
+        assert.equal(env.PG_DATABASE_URL, '', `${service}: PG_DATABASE_URL pinned "" (H250: built from the hand-over, never the admin URL)`);
+        assert.equal(env.PG_ADMIN_URL, '', `${service}: PG_ADMIN_URL pinned "" (L-2)`);
+        assert.equal(env.PG_DATABASE_APP_PASSWORD, undefined, `${service}: PG_DATABASE_APP_PASSWORD is retired (H250)`);
+      }
       if (svc.build !== undefined) {
         assert.equal(svc.build.dockerfile, 'packages/rab-docker/rab/Dockerfile', `${service}: builds the one image`);
         assert.equal(svc.build.args, undefined, `${service}: no build args (no CREWFLOW_BASE_IMAGE)`);
@@ -194,6 +220,37 @@ test('DB-SETUP: worker-start.sh execs exactly the Worker command (and nothing el
   ]);
   const dockerfile = fs.readFileSync(path.join(REPO, 'packages/rab-docker/rab/Dockerfile'), 'utf8');
   assert.ok(/^COPY --chmod=0555 packages\/rab-docker\/rab\/worker-start\.sh \.\/worker-start\.sh$/m.test(dockerfile), 'the image ships worker-start.sh read+execute only');
+});
+
+test('H250: the retired provisioner-off health prefix is gone from every committed compose file that runs this build', { skip }, () => {
+  for (const rel of [...Object.keys(WORKER_DEFINITIONS), 'packages/rab-docker/docker-compose.external-db.yml', 'packages/rab-docker/docker-compose.local-build.yml']) {
+    const text = fs.readFileSync(path.join(REPO, rel), 'utf8').split(/\r?\n/).filter((l) => !/^\s*#/.test(l)).join('\n');
+    assert.ok(!text.includes(RETIRED_HEALTH_PREFIX), `${rel}: still carries ${RETIRED_HEALTH_PREFIX}`);
+  }
+});
+
+test('H250: db-setup mounts the hand-over read-write, rab-api / rab-worker read-only, and no other service mounts it', { skip }, () => {
+  for (const rel of [...WORKER_START_FILES, 'packages/rab-docker/docker-compose.external-db.yml']) {
+    const services = loadCompose(rel).services;
+    const api = services['rab-api'] ? 'rab-api' : 'server';
+    const worker = services['rab-worker'] ? 'rab-worker' : 'worker';
+    for (const [name, svc] of Object.entries(services)) {
+      const mounts = (svc.volumes ?? []).filter((v) => typeof v === 'string' && v.startsWith('crewflow-db-target:'));
+      if (name === 'db-setup') assert.deepEqual(mounts, [DB_TARGET_RW_MOUNT], `${rel} ${name}: the hand-over, read-write (the only writer)`);
+      else if (name === api || name === worker) assert.deepEqual(mounts, [DB_TARGET_RO_MOUNT], `${rel} ${name}: the hand-over, read-only`);
+      else assert.deepEqual(mounts, [], `${rel} ${name}: must not mount the hand-over`);
+      const long = (svc.volumes ?? []).filter((v) => typeof v === 'object' && v && v.source === 'crewflow-db-target');
+      assert.deepEqual(long, [], `${rel} ${name}: no long-form mount of the hand-over`);
+    }
+    assert.ok(Object.prototype.hasOwnProperty.call(loadCompose(rel).volumes ?? {}, 'crewflow-db-target'), `${rel}: declares the crewflow-db-target volume`);
+    assert.equal(services[api].depends_on?.['db-setup']?.condition, 'service_completed_successfully', `${rel} ${api}: depends_on db-setup service_completed_successfully (H250)`);
+  }
+});
+
+test('H250: no db-harden service in any compose file that runs this build', { skip }, () => {
+  for (const rel of [...Object.keys(WORKER_DEFINITIONS), 'packages/rab-docker/docker-compose.external-db.yml', 'packages/rab-docker/docker-compose.local-build.yml']) {
+    assert.equal(loadCompose(rel).services?.['db-harden'], undefined, `${rel}: db-harden is merged into db-setup (H250)`);
+  }
 });
 
 test('Part F2 (security review L3): dev and QA size db-setup and the Worker exactly like production', { skip }, () => {
@@ -233,8 +290,8 @@ function sizeMiB(value) {
 
 /**
  * No privileged mode, host namespace, device, host mount (Docker socket included) or extra capability source. DB-SETUP
- * (D1 a): the one volume allowed is the bundled db's CA volume, read-only (a named volume, never a host path). Owner
- * decision 2026-11-18 (Twenty's way): db-setup's target volume is gone; the apps read PG_DATABASE_URL from their environment.
+ * (D1 a): the bundled db's CA volume, read-only (a named volume, never a host path). ASSERTION CHANGE (H250): plus db-setup's
+ * credential-free hand-over volume, READ-ONLY, and nothing else.
  */
 function assertNoHostAccess(name, svc) {
   assert.notEqual(svc.privileged, true, `${name}: privileged`);
@@ -242,7 +299,7 @@ function assertNoHostAccess(name, svc) {
     assert.ok(!/^host$/i.test(String(svc[key] ?? '')), `${name}: ${key}=host`);
   }
   assert.equal(svc.devices, undefined, `${name}: devices`);
-  assert.deepEqual(svc.volumes ?? [], [DB_CA_MOUNT], `${name}: volumes (no host mount, no Docker socket; only the bundled db's CA, read-only)`);
+  assert.deepEqual([...(svc.volumes ?? [])].sort(), [DB_CA_MOUNT, DB_TARGET_RO_MOUNT].sort(), `${name}: volumes (no host mount, no Docker socket; only the bundled db's CA and db-setup's hand-over, both read-only)`);
   assert.equal(svc.volumes_from, undefined, `${name}: volumes_from`);
   for (const opt of svc.security_opt ?? []) {
     assert.ok(!/unconfined|label[:=]disable/i.test(opt), `${name}: security_opt ${opt}`);

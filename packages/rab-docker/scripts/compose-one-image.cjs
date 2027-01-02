@@ -10,22 +10,31 @@
  * happen to be equal, and fails when:
  *   - rab-api and rab-worker do not use the IDENTICAL image reference;
  *   - that reference is not <repository>@${CREWFLOW_IMAGE_TAG...} (one variable, a digest, never a tag), or names any other
- *     image variable (a separate API or Worker tag variable is exactly what this forbids). Only docker-compose.production.yml
- *     may carry a DEFAULT (owner decision 2026-11-12: the release is pinned in the file so OpenShip deploys without anyone
- *     typing CREWFLOW_IMAGE_TAG), and only a full digest: `${CREWFLOW_IMAGE_TAG:-sha256:<64 lowercase hex>}`. A tag,
- *     `latest`, a short or malformed digest, or any other default is refused; every other deploy combination has none;
+ *     image variable (a separate API or Worker tag variable is exactly what this forbids). NO combination may carry a
+ *     default any more. H250 (owner decision 2027-01-02): the digest pinned in docker-compose.production.yml /
+ *     docker-compose.external-db.yml (owner decision 2026-11-12) named a pre-H250 image whose db-setup.sh refuses the admin
+ *     PG_DATABASE_URL, so those two files now REQUIRE it: `${CREWFLOW_IMAGE_TAG:?<message>}` (a non-empty message without
+ *     ": ", so the YAML line stays a plain scalar). The `@` form keeps it a full digest (Docker accepts only sha256:<64
+ *     hex> after `@`; never a tag or `latest`); a `:-` default, the old pinned default included, is refused everywhere;
  *   - a deploy service has a `build:` section (a server never builds; local builds are docker-compose.local-build.yml);
  *   - rab-worker does not wait for a HEALTHY rab-api with `restart: true` (Compose then stops the old Worker before it
  *     replaces the API, so an old Worker never runs beside a new API), or for a healthy rab-redis;
- *   - rab-api runs with the Worker-only switches (it must migrate and register the schedulers), or rab-worker without them;
+ *   - H250: rab-api migrates (CREWFLOW_MIGRATE_ON_START present, or DISABLE_DB_MIGRATIONS not "true": db-setup is the one
+ *     process that migrates), or does not register the schedulers (DISABLE_CRON_JOBS_REGISTRATION set); rab-worker without
+ *     both switches "true";
  *   - rab-api's stop_grace_period is below 40 s;
  *   - DB-SETUP (owner decisions D1 a / D3): the bundled database `db` is missing, its image is not EXACTLY
  *     ${CREWFLOW_POSTGRES_IMAGE:-postgres@sha256:<64 hex>} (the one non-app image allowed a committed default: the official
  *     postgres repository by digest, never a tag), any service depends on it (owner instruction 2026-11-18, Twenty's Helm
- *     wait-for-db: with CREWFLOW_BUNDLED_DB=0 it has no container), db-setup does not start through the wait-for-db wrapper
- *     with no depends_on (db-setup-wait.cjs), or the PID 1 shape is not exact: rab-api's entrypoint ./api-prestart.sh and
- *     rab-worker's ./worker-start.sh, no command, no compose init (each script cleans the environment, then execs the
- *     image's tini; T-5);
+ *     wait-for-db: with CREWFLOW_BUNDLED_DB=0 it has no container), db-setup does not start as exactly ["./db-setup.sh"]
+ *     with its own bounded wait and no depends_on (H250: compose-owner-login.cjs dbSetupSelfWaitProblems; the pre-H250
+ *     wait-for-db wrapper is refused), rab-api or rab-worker does not wait for db-setup (service_completed_successfully, the
+ *     Compose initContainers), the retired db-harden service (merged into db-setup) or a dependency on it is present, or the
+ *     PID 1 shape is not exact: rab-api's entrypoint ./api-prestart.sh and rab-worker's ./worker-start.sh, no command, no
+ *     compose init (each script cleans the environment, then execs the image's tini; T-5);
+ *   - H250: the crewflow-db-target hand-over volume (db-setup's credential-free host/port/database/TLS file) is not
+ *     declared, not mounted read-write on db-setup and read-only on rab-api / rab-worker at /run/crewflow/db-target, or is
+ *     mounted (or anything is mounted or a tmpfs placed at / under that directory) on any other service;
  *   - a `rab-ops` service, or any service under an `ops` profile, is present. The separated operations container was
  *     removed (rab-ops removal, PR 2); operations run as one-off owner-login commands of the API image
  *     (`docker compose run --rm --no-deps rab-api node packages/rab-server/dist/command/main.js <command>`), so the
@@ -49,7 +58,7 @@
  *     in THREAT-MODEL): a forwarder in another service that proxies to rab-redis:6379 and publishes its own port, and
  *     anything outside the committed files.
  *   - compose split (owner decisions 2026-12-19, 3.1-3.4): docker-compose.external-db.yml (the standalone copy of production
- *     for your own database, OpenShip's file) is a deploy combination of its own, with production's digest default and Redis
+ *     for your own database, OpenShip's file) is a deploy combination of its own, with production's required digest and Redis
  *     ACL rules; it must have NO bundled `db` (EXTERNAL_DB_COMBOS), every other deploy combination must have it.
  *   - docker-compose.production.yml and docker-compose.external-db.yml only (productionRedisAclProblems, owner answers 2026-12-19 R2 (a)): rab-redis's ACL users
  *     on the command line break the rules of digitalocean/env/redis-users.acl.example (verify-digitalocean.cjs lintRedisAcl),
@@ -61,7 +70,6 @@
  */
 const { execFileSync } = require('node:child_process');
 const path = require('node:path');
-const { dbSetupStartProblems } = require('./db-setup-wait.cjs');
 
 const DOCKER_DIR = path.resolve(__dirname, '..');
 
@@ -94,11 +102,20 @@ const IMAGE_VAR = 'CREWFLOW_IMAGE_TAG';
 const MIN_API_STOP_GRACE_S = 40;
 // <repository or ${CREWFLOW_IMAGE_REPOSITORY...}>@${CREWFLOW_IMAGE_TAG...}: the digest form; a `:` tag cannot appear.
 const ONE_IMAGE_REF = /^(\$\{CREWFLOW_IMAGE_REPOSITORY(:-[a-z0-9./_-]+)?\}|[a-z0-9./_:-]+)@\$\{CREWFLOW_IMAGE_TAG(:\?[^}]*)?\}$/;
-// The same reference with the ONE allowed default: a full release index digest (docker-compose.production.yml only).
+// The pre-H250 pinned default (owner decision 2026-11-12): `${CREWFLOW_IMAGE_TAG:-sha256:<64 hex>}`. H250 retires it: the
+// pinned digest was a pre-H250 image whose db-setup.sh refuses the admin PG_DATABASE_URL. Refused in every combination.
 const PINNED_DIGEST_IMAGE_REF = /^(\$\{CREWFLOW_IMAGE_REPOSITORY(:-[a-z0-9./_-]+)?\}|[a-z0-9./_:-]+)@\$\{CREWFLOW_IMAGE_TAG:-sha256:[0-9a-f]{64}\}$/;
-/** The deploy combinations whose image line may carry the pinned release digest as its default (owner decision 2026-11-12). */
+// H250: the REQUIRED digest of the production files: `${CREWFLOW_IMAGE_TAG:?<message>}`, a non-empty message without ": ".
+const REQUIRED_DIGEST_IMAGE_REF = /^(\$\{CREWFLOW_IMAGE_REPOSITORY(:-[a-z0-9./_-]+)?\}|[a-z0-9./_:-]+)@\$\{CREWFLOW_IMAGE_TAG:\?(?![^}]*: )[^}]+\}$/;
+/**
+ * The production deploy combinations (formerly the pinned-default ones): the image digest must be REQUIRED there
+ * (REQUIRED_DIGEST_IMAGE_REF), and they get the Redis ACL rules (productionRedisAclProblems). The names are kept for the
+ * importers; `allowsDefaultDigest` now means "a production combination", never that a default is allowed.
+ */
 const DEFAULT_DIGEST_COMBOS = Object.freeze(['docker-compose.production.yml', 'docker-compose.external-db.yml']);
-const allowsDefaultDigest = (combo) => combo.length === 1 && DEFAULT_DIGEST_COMBOS.includes(combo[0]);
+const PRODUCTION_COMBOS = DEFAULT_DIGEST_COMBOS;
+const isProductionCombo = (combo) => combo.length === 1 && PRODUCTION_COMBOS.includes(combo[0]);
+const allowsDefaultDigest = isProductionCombo;
 /** DB-SETUP: the bundled db's image expression (no-interpolate render): the official postgres repository, a full digest. */
 const DB_IMAGE_REF = /^\$\{CREWFLOW_POSTGRES_IMAGE:-postgres@sha256:[0-9a-f]{64}\}$/;
 
@@ -112,10 +129,12 @@ function durationSeconds(v) {
 }
 
 /**
- * Pure check of one rendered (non-interpolated) model. Returns a list of problems. `allowDefaultDigest`: the image line may
- * be `${CREWFLOW_IMAGE_TAG:-sha256:<64 hex>}` (docker-compose.production.yml only); otherwise it must have no default.
+ * Pure check of one rendered (non-interpolated) model. Returns a list of problems. `requireDigest` (the production files;
+ * `allowDefaultDigest` is its former name, same meaning now): the image line must be `${CREWFLOW_IMAGE_TAG:?<message>}`.
+ * No combination may carry a default.
  */
-function checkModel(model, label, { allowDefaultDigest = false, externalDb = false } = {}) {
+function checkModel(model, label, { requireDigest, allowDefaultDigest = false, externalDb = false } = {}) {
+  const required = requireDigest ?? allowDefaultDigest;
   const problems = [];
   const p = (msg) => problems.push(`${label}: ${msg}`);
   const services = model?.services ?? {};
@@ -133,19 +152,21 @@ function checkModel(model, label, { allowDefaultDigest = false, externalDb = fal
     if (Array.isArray(s?.profiles) && s.profiles.length) p(`${name}: has profiles ${JSON.stringify(s.profiles)} (a deploy file has no profile-gated service; every service starts with the stack)`);
   }
 
-  // PR #125 option A: the one-shot db-setup runs the SAME image (the bootstrap child ships in it); so does the one-shot
-  // db-harden (owner decision 2026-11-18, security review of PR #246, M1: `./db-setup.sh harden`, the same child).
-  const oneShots = ['db-setup', 'db-harden'];
+  // PR #125 option A: the one-shot db-setup runs the SAME image (the bootstrap child ships in it). H250: it is the ONE
+  // start-up job (the former db-harden is merged into it: it removes CREATEROLE itself).
+  const oneShots = ['db-setup'];
   const appServices = ['rab-api', 'rab-worker', ...oneShots].filter((n) => !oneShots.includes(n) || services[n]);
-  if (!services['db-setup']) p('db-setup is missing (PR #125 option A: the one-shot database setup, with db-harden the only service with the admin URL)');
-  if (!services['db-harden']) p('db-harden is missing (owner decision 2026-11-18, M1: the one-shot CREATEROLE hardening)');
+  if (!services['db-setup']) p('db-setup is missing (H250: the one start-up database job, the only service with the admin URL)');
+  if (services['db-harden']) p('db-harden: must not exist (H250: merged into db-setup, which removes CREATEROLE itself)');
   for (const name of appServices) {
     const s = services[name];
     if (s.build !== undefined) p(`${name}: has a build section (a server never builds; use the gated image)`);
     const image = String(s.image ?? '');
-    if (!(ONE_IMAGE_REF.test(image) || (allowDefaultDigest && PINNED_DIGEST_IMAGE_REF.test(image)))) {
-      p(allowDefaultDigest
-        ? `${name}: image must be <repository>@\${${IMAGE_VAR}} with no default or a full sha256:<64 hex> default (never a tag or latest), got ${JSON.stringify(image)}`
+    if (PINNED_DIGEST_IMAGE_REF.test(image) || /\$\{CREWFLOW_IMAGE_TAG:?-/.test(image)) {
+      p(`${name}: image carries a default for ${IMAGE_VAR} (H250: never; the pre-H250 pinned digest cannot run db-setup with the admin URL), got ${JSON.stringify(image)}`);
+    } else if (required ? !REQUIRED_DIGEST_IMAGE_REF.test(image) : !ONE_IMAGE_REF.test(image)) {
+      p(required
+        ? `${name}: image must be <repository>@\${${IMAGE_VAR}:?<message>} (H250: required, a digest, no default, a message without ": "), got ${JSON.stringify(image)}`
         : `${name}: image must be <repository>@\${${IMAGE_VAR}} (one variable, a digest, no default), got ${JSON.stringify(image)}`);
     }
     const vars = [...image.matchAll(/\$\{([A-Z0-9_]+)/g)].map((m) => m[1]);
@@ -164,6 +185,8 @@ function checkModel(model, label, { allowDefaultDigest = false, externalDb = fal
   if (!onApi || onApi.condition !== 'service_healthy') p('rab-worker: must depend on rab-api with condition service_healthy (API first, Worker after)');
   else if (onApi.restart !== true) p('rab-worker: depends_on rab-api needs restart: true (Compose stops the old Worker before replacing the API)');
   if (!dep['rab-redis'] || dep['rab-redis'].condition !== 'service_healthy') p('rab-worker: must depend on rab-redis with condition service_healthy');
+  // C6 (H250): rab-worker ALSO waits for db-setup (completed), checked with rab-api below. The exact set [db-setup, rab-api,
+  // rab-redis] is compose-owner-login.cjs's (this gate also renders the test-only rehearsal overlay, which adds its fixtures).
   if (api.depends_on?.['rab-worker']) p('rab-api: must not depend on rab-worker (the API starts first)');
 
   const envOf = (s) => (Array.isArray(s.environment)
@@ -171,9 +194,11 @@ function checkModel(model, label, { allowDefaultDigest = false, externalDb = fal
     : s.environment ?? {});
   const apiEnv = envOf(api);
   const workerEnv = envOf(worker);
-  if (String(apiEnv.CREWFLOW_MIGRATE_ON_START) !== 'true') p('rab-api: CREWFLOW_MIGRATE_ON_START must be "true" (the API migrates on start)');
+  // H250: db-setup is the one process that migrates; the API only checks (read-only) that the schema is current.
+  if ('CREWFLOW_MIGRATE_ON_START' in apiEnv) p('rab-api: must not have CREWFLOW_MIGRATE_ON_START (H250: db-setup migrates; the API never does)');
+  if (String(apiEnv.DISABLE_DB_MIGRATIONS) !== 'true') p('rab-api: DISABLE_DB_MIGRATIONS must be "true" (H250: db-setup is the one process that migrates)');
+  if ('DISABLE_CRON_JOBS_REGISTRATION' in apiEnv) p('rab-api: DISABLE_CRON_JOBS_REGISTRATION must not be set (the API registers the job schedulers)');
   for (const k of ['DISABLE_DB_MIGRATIONS', 'DISABLE_CRON_JOBS_REGISTRATION']) {
-    if (k in apiEnv) p(`rab-api: ${k} must not be set (the API migrates and registers the job schedulers)`);
     if (String(workerEnv[k]) !== 'true') p(`rab-worker: ${k} must be "true" (the Worker never migrates or registers schedulers)`);
   }
   if (!(durationSeconds(api.stop_grace_period) >= MIN_API_STOP_GRACE_S)) p(`rab-api: stop_grace_period below ${MIN_API_STOP_GRACE_S}s`);
@@ -192,58 +217,90 @@ function checkModel(model, label, { allowDefaultDigest = false, externalDb = fal
   for (const [name, svc] of Object.entries(services)) {
     if (depNames(svc).includes('db')) p(`${name}: must not depend on db (with CREWFLOW_BUNDLED_DB=0 it has no container; db-setup waits for the database itself)`);
   }
-  if (api.depends_on?.['db-setup']?.condition !== 'service_completed_successfully') p('rab-api: must depend on db-setup with condition service_completed_successfully (crewflow_owner exists, with the password in PG_DATABASE_URL)');
-  for (const msg of dbSetupStartProblems(services, { requireWait: true })) p(msg);
-  // Owner decision 2026-11-18 (M1): db-harden has NO depends_on (it waits for the database, with db-setup.sh's own wait
-  // block, and for the ledger by itself; OpenShip drops conditions anyway), and no service waits for it (it never blocks
-  // rab-api or the Worker).
-  if (services['db-harden'] && depNames(services['db-harden']).length) p('db-harden: must have no depends_on (it waits for the database and the ledger by itself)');
+  // H250 (the Compose equivalent of Kubernetes initContainers): rab-api AND rab-worker start only after db-setup succeeded.
+  for (const name of ['rab-api', 'rab-worker']) {
+    if (services[name].depends_on?.['db-setup']?.condition !== 'service_completed_successfully') p(`${name}: must depend on db-setup with condition service_completed_successfully (H250: crewflow_owner exists, the schema is current, CREATEROLE is gone)`);
+    if (services[name].depends_on?.['db-setup']?.restart !== true) p(`${name}: its depends_on db-setup must set restart: true (C5 stop-then-start, H250: Compose stops the old ${name} before db-setup migrates)`);
+  }
+  // H250: db-setup starts as exactly ["./db-setup.sh"], waits for the database itself (its committed bounded wait), has no
+  // depends_on and no command (the same rule as compose-owner-login.cjs, on the raw expressions of this render).
+  const { dbSetupSelfWaitProblems } = require('./compose-owner-login.cjs');
+  for (const msg of dbSetupSelfWaitProblems(services)) p(msg);
+  // The retired db-harden: nothing depends on it, nothing runs its entrypoint.
   for (const [name, s] of Object.entries(services)) {
-    if (depNames(s).includes('db-harden')) p(`${name}: must not depend on db-harden (nothing waits for it; it never blocks rab-api or the Worker)`);
+    if (depNames(s).includes('db-harden')) p(`${name}: must not depend on db-harden (H250: retired, merged into db-setup)`);
+    if (JSON.stringify(s?.entrypoint ?? null) === JSON.stringify(['./db-setup.sh', 'harden']) || asText(s?.command).includes('db-setup.sh harden')) p(`${name}: runs ./db-setup.sh harden (H250: retired; db-setup removes CREATEROLE itself)`);
   }
   // DB-SETUP PID 1 (lead decision 2026-11-12): the cleaning scripts are the ENTRYPOINT (PID 1) and exec the image's tini only
   // once the environment is clean; no command, no compose init (docker-init would keep the admin URL at PID 1).
-  for (const [name, entrypoint] of [['rab-api', ['./api-prestart.sh']], ['rab-worker', ['./worker-start.sh']], ['db-setup', ['./db-setup.sh']], ['db-harden', ['./db-setup.sh', 'harden']]]) {
+  for (const [name, entrypoint] of [['rab-api', ['./api-prestart.sh']], ['rab-worker', ['./worker-start.sh']], ['db-setup', ['./db-setup.sh']]]) {
     const s = services[name];
     if (!s) continue;
     const script = entrypoint[0];
-    // db-setup: the wait-for-db wrapper (checked exactly by dbSetupStartProblems above) execs ./db-setup.sh as the same PID 1.
-    if (name !== 'db-setup' && JSON.stringify(s.entrypoint ?? null) !== JSON.stringify(entrypoint)) p(`${name}: entrypoint must be exactly ${JSON.stringify(entrypoint)} (DB-SETUP: PID 1 cleans the environment before the init starts)`);
+    if (JSON.stringify(s.entrypoint ?? null) !== JSON.stringify(entrypoint)) p(`${name}: entrypoint must be exactly ${JSON.stringify(entrypoint)} (DB-SETUP: PID 1 cleans the environment before the init starts)`);
     if (Array.isArray(s.command) ? s.command.length > 0 : (s.command !== undefined && s.command !== null)) p(`${name}: must have no command (${script}, the entrypoint, takes none)`);
     if (s.init === true) p(`${name}: init: true is refused (docker-init would be PID 1 with the admin URL)`);
   }
-  return problems.concat(retiredTargetVolumeProblems(model, label), checkRedisPrivate(model, label));
+  return problems.concat(dbTargetVolumeProblems(model, label), checkRedisPrivate(model, label));
 }
 
 /**
- * Owner decision 2026-11-18 (Twenty's way): rab-api and rab-worker read PG_DATABASE_URL from their environment, so the
- * PR #125 option 2 setup volume (crewflow-db-target: db-setup's target and crewflow_owner password files) is retired. In
- * every combination this gate renders (an overlay included), no top-level volume is (or names) it and no service mounts it
- * or anything at /run/crewflow/db-target. The credential contract itself (one crewflow_owner PG_DATABASE_URL on db-setup,
- * rab-api and rab-worker) is compose-credential-isolation.cjs / staging/verify-image-compose.cjs's. Pure.
+ * H250 (owner decision 2027-01-02), the INVERSE of the retired-volume rule of 2026-11-18: db-setup writes a CREDENTIAL-FREE
+ * hand-over (host, port, database, TLS settings; never a password) to the crewflow-db-target volume at /run/crewflow/db-target;
+ * rab-api / rab-worker read it and derive the crewflow_owner URL from it + APP_SECRET. In every combination this gate renders
+ * (an overlay included): the volume is declared (a plain local volume: not external, no name override, no driver options) and
+ * no other volume is named like it; db-setup mounts it exactly once read-WRITE and rab-api / rab-worker exactly once
+ * read-only, each at exactly the directory; no other service mounts it; nothing else (a bind, another volume) is mounted and
+ * no tmpfs is placed at / under the directory. The credential contract (the admin URL on db-setup only, "" pins on rab-api /
+ * rab-worker) is compose-credential-isolation.cjs / compose-owner-login.cjs's. Pure.
  */
-const RETIRED_TARGET_VOLUME = 'crewflow-db-target';
-const RETIRED_TARGET_DIR = '/run/crewflow/db-target';
-function retiredTargetVolumeProblems(model, label) {
+const DB_TARGET_VOLUME = 'crewflow-db-target';
+const DB_TARGET_DIR = '/run/crewflow/db-target';
+const DB_TARGET_WRITER = 'db-setup';
+const DB_TARGET_READERS = Object.freeze(['rab-api', 'rab-worker']);
+// Former names (the retired-volume rule), kept for importers.
+const RETIRED_TARGET_VOLUME = DB_TARGET_VOLUME;
+const RETIRED_TARGET_DIR = DB_TARGET_DIR;
+function dbTargetVolumeProblems(model, label) {
   const problems = [];
-  const under = (t) => {
-    const n = String(t ?? '').replace(/\\/g, '/').replace(/\/+$/, '');
-    return n === RETIRED_TARGET_DIR || n.startsWith(`${RETIRED_TARGET_DIR}/`);
-  };
-  for (const [key, v] of Object.entries(model?.volumes ?? {})) {
-    if (key === RETIRED_TARGET_VOLUME || String(v?.name ?? '').endsWith(RETIRED_TARGET_VOLUME)) problems.push(`${label}: volume ${key}: the retired ${RETIRED_TARGET_VOLUME} volume must not exist (no file carries a database credential)`);
+  const p = (msg) => problems.push(`${label}: ${msg}`);
+  const norm = (t) => String(t ?? '').replace(/\\/g, '/').replace(/\/{2,}/g, '/').replace(/\/+$/, '');
+  const under = (t) => { const n = norm(t); return n === DB_TARGET_DIR || n.startsWith(`${DB_TARGET_DIR}/`); };
+  const volumes = model?.volumes ?? {};
+  const project = model?.name;
+  if (!(DB_TARGET_VOLUME in volumes)) p(`volume ${DB_TARGET_VOLUME}: not declared (H250: db-setup's credential-free hand-over, read by rab-api / rab-worker)`);
+  for (const [key, v] of Object.entries(volumes)) {
+    if (key === DB_TARGET_VOLUME) {
+      if (v?.external) p(`volume ${key}: is external (the hand-over is this project's own volume)`);
+      if (v?.name !== undefined && v?.name !== null && !(project && String(v.name) === `${project}_${key}`)) p(`volume ${key}: has a name override (it could alias another project's volume)`);
+      if ((v?.driver !== undefined && v?.driver !== null && v.driver !== 'local') || (v?.driver_opts && Object.keys(v.driver_opts).length)) p(`volume ${key}: has a non-local driver or driver options (a plain local volume only)`);
+    } else if (String(v?.name ?? '').endsWith(DB_TARGET_VOLUME)) p(`volume ${key}: is named like the ${DB_TARGET_VOLUME} hand-over (an alias of it; never)`);
   }
   for (const [name, s] of Object.entries(model?.services ?? {})) {
+    let mounts = 0;
     for (const v of Array.isArray(s?.volumes) ? s.volumes : []) {
-      const source = typeof v === 'string' ? v.split(':')[0] : v?.source;
-      const target = typeof v === 'string' ? v.split(':')[1] : v?.target;
-      if (source === RETIRED_TARGET_VOLUME || under(target)) problems.push(`${label}: ${name}: mounts ${source === RETIRED_TARGET_VOLUME ? RETIRED_TARGET_VOLUME : 'something'} at ${String(target ?? '')} (the retired setup volume: no file carries a database credential)`);
+      const parts = typeof v === 'string' ? v.split(':') : null;
+      const type = parts ? (parts[0].startsWith('/') || parts[0].startsWith('.') ? 'bind' : 'volume') : v?.type;
+      const source = parts ? parts[0] : v?.source;
+      const target = parts ? parts[1] : v?.target;
+      const ro = parts ? parts.slice(2).join(':').split(',').includes('ro') : v?.read_only === true;
+      const isVolume = type === 'volume' && source === DB_TARGET_VOLUME;
+      if (!isVolume && !under(target)) continue;
+      if (!isVolume) { p(`${name}: mounts something other than the ${DB_TARGET_VOLUME} volume at ${norm(target)} (only db-setup's hand-over lives there)`); continue; }
+      mounts += 1;
+      if (norm(target) !== DB_TARGET_DIR) p(`${name}: mounts ${DB_TARGET_VOLUME} at ${norm(target)}, expected exactly ${DB_TARGET_DIR}`);
+      if (name === DB_TARGET_WRITER) { if (ro) p(`${name}: mounts ${DB_TARGET_VOLUME} read-only (db-setup writes the hand-over: read-write)`); }
+      else if (DB_TARGET_READERS.includes(name)) { if (!ro) p(`${name}: mounts ${DB_TARGET_VOLUME} read-write (only db-setup writes the hand-over; ${name} reads it: :ro)`); }
+      else p(`${name}: mounts ${DB_TARGET_VOLUME} (H250: read-write on db-setup, read-only on rab-api / rab-worker, on no other service)`);
     }
+    if ((name === DB_TARGET_WRITER || DB_TARGET_READERS.includes(name)) && mounts !== 1) p(`${name}: mounts ${DB_TARGET_VOLUME} ${mounts} times, expected exactly once at ${DB_TARGET_DIR} (${name === DB_TARGET_WRITER ? 'read-write' : 'read-only'})`);
     const tmpfs = s?.tmpfs === undefined || s?.tmpfs === null ? [] : Array.isArray(s.tmpfs) ? s.tmpfs : [s.tmpfs];
-    for (const t of tmpfs) if (under(String(t).split(':')[0])) problems.push(`${label}: ${name}: a tmpfs at ${String(t).split(':')[0]} (the retired setup path)`);
+    for (const t of tmpfs) if (under(String(t).split(':')[0])) p(`${name}: a tmpfs at ${norm(String(t).split(':')[0])} (it would hide db-setup's hand-over)`);
   }
   return problems;
 }
+/** Former name (the retired-volume rule, inverted by H250). */
+const retiredTargetVolumeProblems = dbTargetVolumeProblems;
 
 /** X1.6: Redis is never reachable from the host (private Compose network only, as in Twenty). */
 function checkRedisPrivate(model, label) {
@@ -516,8 +573,8 @@ function main() {
       problems.push(`${label}: docker compose config failed: ${String(e.stderr || e.message).trim().slice(0, 400)}`);
       continue;
     }
-    const found = checkModel(model, label, { allowDefaultDigest: allowsDefaultDigest(combo), externalDb: isExternalDb(combo) })
-      .concat(allowsDefaultDigest(combo) ? productionRedisAclProblems(model, label) : []);
+    const found = checkModel(model, label, { requireDigest: isProductionCombo(combo), externalDb: isExternalDb(combo) })
+      .concat(isProductionCombo(combo) ? productionRedisAclProblems(model, label) : []);
     console.log(`[compose-one-image] ${found.length ? 'FAIL' : 'PASS'} ${label}`);
     problems = problems.concat(found);
   }
@@ -536,8 +593,8 @@ function main() {
   }
   for (const msg of problems) console.error(`[compose-one-image] ${msg}`);
   if (problems.length) process.exit(1);
-  console.log(`[compose-one-image] OK: ${DEPLOY_COMBOS.length} deploy combinations use one image variable (${IMAGE_VAR}), API first, Worker after; no Redis port is reachable from the host in any of the ${DEPLOY_COMBOS.length + REDIS_ONLY_COMBOS.length} combinations`);
+  console.log(`[compose-one-image] OK: ${DEPLOY_COMBOS.length} deploy combinations use one image variable (${IMAGE_VAR}, required, no default), db-setup first (H250), API next, Worker after; no Redis port is reachable from the host in any of the ${DEPLOY_COMBOS.length + REDIS_ONLY_COMBOS.length} combinations`);
 }
 
-module.exports = { checkModel, checkRedisPrivate, productionRedisAclProblems, REDIS_IMAGE_REF, retiredTargetVolumeProblems, redisHostExposureProblems, render, DEPLOY_COMBOS, REDIS_ONLY_COMBOS, ONE_IMAGE_REF, PINNED_DIGEST_IMAGE_REF, DB_IMAGE_REF, DEFAULT_DIGEST_COMBOS, allowsDefaultDigest, EXTERNAL_DB_COMBOS, isExternalDb };
+module.exports = { checkModel, checkRedisPrivate, productionRedisAclProblems, REDIS_IMAGE_REF, dbTargetVolumeProblems, retiredTargetVolumeProblems, DB_TARGET_VOLUME, DB_TARGET_DIR, RETIRED_TARGET_VOLUME, RETIRED_TARGET_DIR, redisHostExposureProblems, render, DEPLOY_COMBOS, REDIS_ONLY_COMBOS, ONE_IMAGE_REF, PINNED_DIGEST_IMAGE_REF, REQUIRED_DIGEST_IMAGE_REF, DB_IMAGE_REF, DEFAULT_DIGEST_COMBOS, PRODUCTION_COMBOS, isProductionCombo, allowsDefaultDigest, EXTERNAL_DB_COMBOS, isExternalDb };
 if (require.main === module) main();

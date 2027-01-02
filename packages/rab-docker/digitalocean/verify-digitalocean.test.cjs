@@ -25,11 +25,13 @@ const read = (f) => fs.readFileSync(f, 'utf8');
 const composeTemplate = () => v.materialise(read(v.TEMPLATES.compose));
 const databaseTemplate = () => v.materialise(read(v.TEMPLATES.database));
 const aclTemplate = () => v.materialise(read(v.TEMPLATES.acl));
-/** Applies `fn` to the PG_ADMIN_URL line only (the comments mention sslmode too). */
-const adminLine = (text, fn) => text.split('\n').map((l) => (l.startsWith('PG_ADMIN_URL=') ? fn(l) : l)).join('\n');
+/** Applies `fn` to the admin URL line only, PG_DATABASE_URL since H250 (the comments mention sslmode too). */
+const adminLine = (text, fn) => text.split('\n').map((l) => (l.startsWith('PG_DATABASE_URL=') ? fn(l) : l)).join('\n');
+/** A literal string as a regular expression (every metacharacter escaped). */
+const reEscape = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 /** Sets (or, with null, removes) KEY in env text. */
 const withKey = (text, key, value) => {
-  const lines = text.split('\n').filter((l) => !new RegExp(`^${key}=`).test(l));
+  const lines = text.split('\n').filter((l) => !new RegExp(`^${reEscape(key)}=`).test(l));
   if (value !== null) lines.push(`${key}=${value}`);
   return `${lines.join('\n')}\n`;
 };
@@ -85,43 +87,73 @@ test('the DigitalOcean runtime template fits the 2 GiB plan: 40 of 47 connection
 
 // --------------------------------------------------------------------------------------------------------- compose.env
 
-test('compose.env: the pool port 25061 is refused, in the admin URL and in PG_DATABASE_PORT', () => {
+test('compose.env: the pool port 25061 is refused in the admin URL (H250: PG_DATABASE_URL)', () => {
   const t = composeTemplate();
-  assertRefused(v.lintComposeEnv(t.replace(':25060/', ':25061/')), /PG_ADMIN_URL: port 25061 is the connection POOL/);
-  assertRefused(v.lintComposeEnv(withKey(t, 'PG_DATABASE_PORT', '25061')), /PG_DATABASE_PORT: must be the direct port 25060 \(25061 is the connection pool\)/);
+  assertRefused(v.lintComposeEnv(adminLine(t, (l) => l.replace(':25060/', ':25061/'))), /PG_DATABASE_URL: port 25061 is the connection POOL/);
+  assertRefused(v.lintComposeEnv(adminLine(t, (l) => l.replace(':25060/', ':5432/'))), /PG_DATABASE_URL: must use the direct port 25060/);
 });
 
 test('compose.env: sslmode other than verify-full is refused (the generic gate would accept require / verify-ca)', () => {
   for (const mode of ['require', 'verify-ca', 'prefer', 'disable']) {
-    assertRefused(v.lintComposeEnv(adminLine(composeTemplate(), (l) => l.replace('sslmode=verify-full', `sslmode=${mode}`))), /PG_ADMIN_URL: sslmode must be verify-full/);
+    assertRefused(v.lintComposeEnv(adminLine(composeTemplate(), (l) => l.replace('sslmode=verify-full', `sslmode=${mode}`))), /PG_DATABASE_URL: sslmode must be verify-full/);
   }
   assertRefused(v.lintComposeEnv(adminLine(composeTemplate(), (l) => l.replace('?sslmode=verify-full', ''))), /sslmode must be verify-full/);
 });
 
 test('compose.env: a host that is not DigitalOcean Managed PostgreSQL is refused', () => {
-  assertRefused(v.lintComposeEnv(composeTemplate().replace(/@[^:]+:25060/, '@db.neon.example:25060')), /PG_ADMIN_URL: the host is not a DigitalOcean/);
-  assertRefused(v.lintComposeEnv(withKey(composeTemplate(), 'PG_DATABASE_HOST', 'other-host.db.ondigitalocean.com')), /PG_DATABASE_HOST: must be the same host as PG_ADMIN_URL/);
+  assertRefused(v.lintComposeEnv(adminLine(composeTemplate(), (l) => l.replace(/@[^:]+:25060/, '@db.neon.example:25060'))), /PG_DATABASE_URL: the host is not a DigitalOcean/);
 });
 
-test('compose.env: the bundled db, a bundled password, defaultdb and a missing CA are refused', () => {
+test('compose.env: the bundled db, a bundled password, defaultdb, a missing admin URL and a missing CA are refused', () => {
   assertRefused(v.lintComposeEnv(withKey(composeTemplate(), 'CREWFLOW_BUNDLED_DB', '1')), /CREWFLOW_BUNDLED_DB: must be 0/);
   assertRefused(v.lintComposeEnv(withKey(composeTemplate(), 'CREWFLOW_BUNDLED_DB', null)), /CREWFLOW_BUNDLED_DB: must be 0/);
   assertRefused(v.lintComposeEnv(withKey(composeTemplate(), 'PG_DATABASE_PASSWORD', 'x'.repeat(64))), /PG_DATABASE_PASSWORD: must not be set/);
-  assertRefused(v.lintComposeEnv(composeTemplate().replace('25060/crewflow?', '25060/defaultdb?')), /PG_ADMIN_URL: names defaultdb/);
+  assertRefused(v.lintComposeEnv(adminLine(composeTemplate(), (l) => l.replace('25060/crewflow?', '25060/defaultdb?'))), /PG_DATABASE_URL: names defaultdb/);
   // A13: the CA path is committed by the override; the old operator key is refused, not silently ignored.
   assertRefused(v.lintComposeEnv(withKey(composeTemplate(), 'CREWFLOW_PG_CA_FILE', '/etc/crewflow/do-pg-ca.crt')), /CREWFLOW_PG_CA_FILE: not used on DigitalOcean/);
-  assertRefused(v.lintComposeEnv(withKey(composeTemplate(), 'PG_ADMIN_URL', null)), /PG_ADMIN_URL: missing/);
+  // H250: the admin URL is REQUIRED (it is what db-setup sets the database up with).
+  assertRefused(v.lintComposeEnv(withKey(composeTemplate(), 'PG_DATABASE_URL', null)), /PG_DATABASE_URL: missing/);
 });
 
-test('compose.env: the owner URL must be crewflow_owner on the same database; never both forms', () => {
+test('compose.env (H250): PG_DATABASE_URL is the cluster\'s admin URL, never crewflow_owner; the template\'s doadmin URL passes', () => {
   const t = composeTemplate();
-  const owner = `postgresql://crewflow_owner:${'a'.repeat(64)}@${v.SENTINEL_HOST}:25060/crewflow?sslmode=verify-full`;
-  assertRefused(v.lintComposeEnv(withKey(t, 'PG_DATABASE_URL', owner)), /set the whole URL or its parts, never both/);
-  const urlOnly = ['PG_DATABASE_APP_PASSWORD', 'PG_DATABASE_HOST', 'PG_DATABASE_PORT', 'PG_DATABASE_NAME'].reduce((s, k) => withKey(s, k, null), t);
-  assert.deepEqual(v.lintComposeEnv(withKey(urlOnly, 'PG_DATABASE_URL', owner)), []);
-  assertRefused(v.lintComposeEnv(withKey(urlOnly, 'PG_DATABASE_URL', owner.replace('crewflow_owner', 'doadmin'))), /must log in as crewflow_owner/);
-  assertRefused(v.lintComposeEnv(withKey(urlOnly, 'PG_DATABASE_URL', owner.replace('/crewflow?', '/other?'))), /same host, port and database as PG_ADMIN_URL/);
-  assertRefused(v.lintComposeEnv(t.replace('postgresql://doadmin:', 'postgresql://crewflow_owner:')), /PG_ADMIN_URL: must be the admin login/);
+  assert.deepEqual(v.lintComposeEnv(t), []);
+  assert.match(t, /^PG_DATABASE_URL=postgresql:\/\/doadmin:/m, 'the template names the doadmin URL as PG_DATABASE_URL');
+  assertRefused(v.lintComposeEnv(adminLine(t, (l) => l.replace('postgresql://doadmin:', 'postgresql://crewflow_owner:'))), /PG_DATABASE_URL: must be the cluster's admin login \(doadmin\), never crewflow_owner/);
+  assertRefused(v.lintComposeEnv(adminLine(t, (l) => l.replace(/:[^:@/]+@/, ':@'))), /PG_DATABASE_URL: has no password/);
+});
+
+test('compose.env (H250): every retired database name is refused, whatever its value', () => {
+  const t = composeTemplate();
+  const admin = `postgresql://doadmin:${v.SENTINEL_ADMIN_PW}@${v.SENTINEL_HOST}:25060/crewflow?sslmode=verify-full`;
+  for (const [key, value] of [
+    ['PG_ADMIN_URL', admin], ['PG_ADMIN_DIRECT_URL', admin], ['PG_DATABASE_APP_PASSWORD', 'a'.repeat(64)],
+    ['PG_DATABASE_HOST', v.SENTINEL_HOST], ['PG_DATABASE_PORT', '25060'], ['PG_DATABASE_NAME', 'crewflow'],
+    ['CREWFLOW_ROTATE_APP_PASSWORD', '1'], ['CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS', '1200'], ['PG_DATABASE_ADMIN_URL', admin],
+  ]) {
+    assertRefused(v.lintComposeEnv(withKey(t, key, value)), new RegExp(`^${reEscape(key)}: must not be set`));
+    assert.ok(!v.lintComposeEnv(withKey(t, key, value)).some((m) => m.includes(value)), `${key}: the message must not echo the value`);
+  }
+});
+
+test('compose.env (H250): APP_SECRET is required here, 32+ characters without whitespace', () => {
+  const t = composeTemplate();
+  assertRefused(v.lintComposeEnv(withKey(t, 'APP_SECRET', null)), /APP_SECRET: missing/);
+  assertRefused(v.lintComposeEnv(withKey(t, 'APP_SECRET', 'short-secret')), /APP_SECRET: must be at least 32 characters with no whitespace/);
+  assertRefused(v.lintComposeEnv(withKey(t, 'APP_SECRET', `${'a'.repeat(20)} ${'b'.repeat(20)}`)), /APP_SECRET: must be at least 32 characters with no whitespace/);
+  assert.deepEqual(v.lintComposeEnv(withKey(t, 'APP_SECRET', 'c'.repeat(32))), []);
+});
+
+test('database.env and runtime.env (H250): no APP_SECRET and no database URL or password', () => {
+  const admin = `postgresql://doadmin:${v.SENTINEL_ADMIN_PW}@${v.SENTINEL_HOST}:25060/crewflow?sslmode=verify-full`;
+  for (const [kind, lint, base] of [['database', v.lintDatabaseEnv, databaseTemplate()], ['runtime', v.lintRuntimeEnv, v.digitalOceanRuntimeText()]]) {
+    assert.ok(!/^APP_SECRET=/m.test(base), `${kind}: the template text must not carry APP_SECRET`);
+    assertRefused(lint(withKey(base, 'APP_SECRET', 'd'.repeat(64))), /APP_SECRET: move it to compose\.env/);
+    assertRefused(lint(withKey(base, 'PG_DATABASE_URL', admin)), /PG_DATABASE_URL: never in/);
+    assertRefused(lint(withKey(base, 'PG_ADMIN_URL', admin)), /PG_ADMIN_URL: never in/);
+    assertRefused(lint(withKey(base, 'PG_DATABASE_APP_PASSWORD', 'a'.repeat(64))), /PG_DATABASE_APP_PASSWORD: never in/);
+    assertRefused(lint(withKey(base, 'SOME_OTHER_URL', admin)), /SOME_OTHER_URL: holds a PostgreSQL URL/);
+  }
 });
 
 test('compose.env: AI on and an open API bind are refused', () => {
@@ -261,6 +293,19 @@ test('the rendered shape: the bundled db off, isolation enforce, the fixed edge 
   assert.equal(m.services['db-setup'].environment.CREWFLOW_BUNDLED_DB, '0');
 });
 
+test('H250: the admin URL is on db-setup only; rab-api / rab-worker pin "" and mount the hand-over read-only', { skip }, () => {
+  const m = fresh();
+  assert.match(m.services['db-setup'].environment.PG_DATABASE_URL, /^postgresql:\/\/doadmin:/);
+  for (const s of ['rab-api', 'rab-worker']) {
+    assert.equal(m.services[s].environment.PG_DATABASE_URL, '', s);
+    assert.equal(m.services[s].environment.PG_ADMIN_URL, '', s);
+    assert.ok(!/postgres(ql)?:\/\//.test(JSON.stringify(m.services[s])), `${s}: a postgres:// value`);
+    assert.equal(m.services[s].environment.APP_SECRET, m.services['db-setup'].environment.APP_SECRET, s);
+    assert.equal(m.services[s].depends_on['db-setup'].condition, 'service_completed_successfully', s);
+  }
+  assert.ok(!m.services['db-harden'], 'db-harden is merged into db-setup');
+});
+
 const WEAKENINGS = [
   ['the bundled db back on', (m) => { m.services.db.deploy.replicas = 1; }, /db: the bundled database must have 0 replicas/],
   ['isolation warn on rab-api', (m) => { m.services['rab-api'].environment.CREWFLOW_RUNTIME_ISOLATION = 'warn'; }, /rab-api: CREWFLOW_RUNTIME_ISOLATION must be enforce/],
@@ -270,7 +315,7 @@ const WEAKENINGS = [
   ['root user', (m) => { m.services['db-setup'].user = '0:0'; }, /db-setup: user must be a non-root numeric uid/],
   ['cap_drop dropped (OpenShip)', (m) => { delete m.services['rab-redis'].cap_drop; }, /rab-redis: cap_drop must include ALL/],
   ['cap_add', (m) => { m.services['rab-api'].cap_add = ['NET_RAW']; }, /rab-api: cap_add must be empty/],
-  ['no-new-privileges dropped (OpenShip)', (m) => { delete m.services['db-harden'].security_opt; }, /db-harden: security_opt no-new-privileges is missing/],
+  ['no-new-privileges dropped (OpenShip)', (m) => { delete m.services['db-setup'].security_opt; }, /db-setup: security_opt no-new-privileges is missing/],
   ['pids_limit dropped (OpenShip)', (m) => { delete m.services['rab-worker'].pids_limit; }, /rab-worker: pids_limit is missing/],
   ['mem_limit dropped', (m) => { delete m.services['rab-api'].mem_limit; }, /rab-api: mem_limit is missing/],
   ['worker tmpfs dropped (OpenShip)', (m) => { delete m.services['rab-worker'].tmpfs; }, /rab-worker: tmpfs \/tmp\/crewflow-jobs is missing/],
@@ -291,18 +336,48 @@ const WEAKENINGS = [
   ['edge subnet changed', (m) => { m.networks.default.ipam.config[0].gateway = '172.16.30.254'; }, /network default: must have exactly subnet/],
   ['db network not internal', (m) => { m.networks['crewflow-db'].internal = false; }, /network crewflow-db is not internal/],
   ['admin URL on rab-api', (m) => { m.services['rab-api'].environment.PG_ADMIN_URL = 'postgresql://doadmin:x@h:25060/crewflow'; }, /rab-api: receives the database admin URL/],
+  // H250 (owner condition b): no admin URL value reaches rab-api / rab-worker, by any name or route.
+  ['admin URL as rab-worker\'s PG_DATABASE_URL', (m) => { m.services['rab-worker'].environment.PG_DATABASE_URL = m.services['db-setup'].environment.PG_DATABASE_URL; }, /rab-worker: PG_DATABASE_URL must be pinned ""/],
+  ['admin URL under another name on rab-api', (m) => { m.services['rab-api'].environment.SOME_URL = m.services['db-setup'].environment.PG_DATABASE_URL; }, /rab-api: receives the database admin URL \(a postgres:\/\/ value/],
+  ['PG_DATABASE_URL no longer pinned on rab-api', (m) => { delete m.services['rab-api'].environment.PG_DATABASE_URL; }, /rab-api: PG_DATABASE_URL must be pinned ""/],
+  ['PG_ADMIN_URL no longer pinned on rab-worker', (m) => { delete m.services['rab-worker'].environment.PG_ADMIN_URL; }, /rab-worker: PG_ADMIN_URL must be pinned ""/],
+  ['compose.env as an env_file of rab-api', (m) => { m.services['rab-api'].env_file.push({ path: '/etc/crewflow/compose.env' }); }, /rab-api: (names compose\.env as an env_file|env_file must be exactly database\.env and runtime\.env)/],
+  ['compose.env as an env_file of db-setup', (m) => { m.services['db-setup'].env_file.push({ path: '/etc/crewflow/compose.env' }); }, /db-setup: names compose\.env as an env_file/],
+  ['admin URL is crewflow_owner', (m) => { m.services['db-setup'].environment.PG_DATABASE_URL = m.services['db-setup'].environment.PG_DATABASE_URL.replace('//doadmin:', '//crewflow_owner:'); }, /db-setup PG_DATABASE_URL \(rendered\): must be the cluster's admin login/],
+  ['admin URL missing on db-setup', (m) => { delete m.services['db-setup'].environment.PG_DATABASE_URL; }, /db-setup PG_DATABASE_URL \(rendered\): missing/],
+  ['retired PG_ADMIN_URL with a value on db-setup', (m) => { m.services['db-setup'].environment.PG_ADMIN_URL = m.services['db-setup'].environment.PG_DATABASE_URL; }, /db-setup: has the retired PG_ADMIN_URL with a value/],
+  ['retired PG_DATABASE_APP_PASSWORD on rab-api', (m) => { m.services['rab-api'].environment.PG_DATABASE_APP_PASSWORD = 'a'.repeat(64); }, /rab-api: has the retired PG_DATABASE_APP_PASSWORD with a value/],
+  ['APP_SECRET missing on db-setup', (m) => { delete m.services['db-setup'].environment.APP_SECRET; }, /APP_SECRET: must be committed from compose\.env on db-setup, rab-api and rab-worker/],
+  ['APP_SECRET differs on rab-worker', (m) => { m.services['rab-worker'].environment.APP_SECRET += 'x'; }, /APP_SECRET differs between db-setup, rab-api and rab-worker/],
+  ['hand-over volume writable on rab-api', (m) => { m.services['rab-api'].volumes.find((x) => x.target === '/run/crewflow/db-target').read_only = false; }, /rab-api: must mount the crewflow-db-target volume READ-ONLY/],
+  ['hand-over volume removed from rab-worker', (m) => { m.services['rab-worker'].volumes = m.services['rab-worker'].volumes.filter((x) => x.target !== '/run/crewflow/db-target'); }, /rab-worker: must mount the crewflow-db-target volume READ-ONLY/],
+  ['hand-over volume read-only on db-setup', (m) => { m.services['db-setup'].volumes.find((x) => x.target === '/run/crewflow/db-target').read_only = true; }, /db-setup: must mount the crewflow-db-target volume read-write/],
+  ['hand-over volume on rab-redis', (m) => { m.services['rab-redis'].volumes.push({ type: 'volume', source: 'crewflow-db-target', target: '/run/crewflow/db-target', read_only: true }); }, /rab-redis: mounts crewflow-db-target/],
+  ['hand-over volume undeclared', (m) => { delete m.volumes['crewflow-db-target']; }, /volume crewflow-db-target: must be declared/],
+  ['hand-over volume external', (m) => { m.volumes['crewflow-db-target'].external = true; }, /volume crewflow-db-target: must be project-scoped/],
+  ['hand-over volume renamed onto another volume', (m) => { m.volumes['crewflow-db-target'].name = 'somebody-elses-volume'; }, /volume crewflow-db-target: has a name override/],
+  ['hand-over volume on another driver', (m) => { m.volumes['crewflow-db-target'].driver = 'rexray/ebs'; }, /volume crewflow-db-target: has a non-local driver or driver options/],
+  ['hand-over volume with driver options', (m) => { m.volumes['crewflow-db-target'].driver_opts = { type: 'none', o: 'bind', device: '/srv/x' }; }, /volume crewflow-db-target: has a non-local driver or driver options/],
+  ['another volume aliasing the hand-over', (m) => { m.volumes.bk = { name: 'other-project_crewflow-db-target' }; }, /volume bk: is named like the crewflow-db-target hand-over/],
+  ['Worker without the db-setup dependency', (m) => { delete m.services['rab-worker'].depends_on['db-setup']; }, /rab-worker: must wait for db-setup/],
+  ['db-setup waits on db (no db container on DigitalOcean)', (m) => { m.services['db-setup'].depends_on = { db: { condition: 'service_healthy' } }; }, /db-setup: has depends_on/],
+  ['db-setup restarts', (m) => { m.services['db-setup'].restart = 'unless-stopped'; }, /db-setup: restart must be "no"/],
+  ['the API migrates again', (m) => { m.services['rab-api'].environment.DISABLE_DB_MIGRATIONS = 'false'; }, /rab-api: DISABLE_DB_MIGRATIONS must be "true"/],
+  ['the API migrates on start', (m) => { m.services['rab-api'].environment.CREWFLOW_MIGRATE_ON_START = 'true'; }, /rab-api: CREWFLOW_MIGRATE_ON_START must not be "true"/],
+  ['the provisioner-off health prefix comes back', (m) => { m.services['rab-worker'].healthcheck.test = ['CMD', 'env', 'CREWFLOW_PROVISIONER_ENABLED=false', 'node', '/opt/crewflow-bundle/worker-bundle-health.cjs']; }, /rab-worker: the health check still carries the retired CREWFLOW_PROVISIONER_ENABLED/],
+  ['db-harden comes back', (m) => { m.services['db-harden'] = structuredClone(m.services['db-setup']); }, /services are \[/],
   ['cluster CA not mounted', (m) => { m.services['rab-worker'].volumes.find((x) => x.target === '/run/secrets/do-pg-ca.crt').source = '/dev/null'; }, /rab-worker: the cluster CA is not mounted/],
   ['cluster CA mount removed', (m) => { m.services['db-setup'].volumes = m.services['db-setup'].volumes.filter((x) => x.target !== '/run/secrets/do-pg-ca.crt'); }, /db-setup: the cluster CA is not mounted/],
   ['cluster CA writable', (m) => { m.services['rab-api'].volumes.find((x) => x.target === '/run/secrets/do-pg-ca.crt').read_only = false; }, /rab-api: the cluster CA is not mounted read-only/],
-  ['cluster CA from outside the secret directory', (m) => { m.services['db-harden'].volumes.find((x) => x.target === '/run/secrets/do-pg-ca.crt').source = '/tmp/do-pg-ca.crt'; }, /db-harden: the cluster CA is not mounted/],
+  ['cluster CA from outside the secret directory', (m) => { m.services['db-setup'].volumes.find((x) => x.target === '/run/secrets/do-pg-ca.crt').source = '/tmp/do-pg-ca.crt'; }, /db-setup: the cluster CA is not mounted/],
   ['CA path not the committed one', (m) => { m.services['rab-worker'].environment.PG_SSL_CA_CERT_PATH = '/run/crewflow/pg-ca.crt'; }, /rab-worker: PG_SSL_CA_CERT_PATH must be the committed/],
   ['CA path dropped', (m) => { delete m.services['db-setup'].environment.PG_SSL_CA_CERT_PATH; }, /db-setup: PG_SSL_CA_CERT_PATH must be the committed/],
   ['inline CA beside the file', (m) => { m.services['rab-api'].environment.PG_SSL_CA_CERT = '-----BEGIN CERTIFICATE-----'; }, /rab-api: PG_SSL_CA_CERT \(inline PEM\) must not be set/],
   ['a second CA at the generic path', (m) => { m.services['rab-api'].volumes.find((x) => x.target === '/run/crewflow/pg-ca.crt').source = '/etc/crewflow/other-ca.crt'; }, /rab-api: a second CA is mounted/],
   ['proxy trust widened on rab-api', (m) => { m.services['rab-api'].environment.TRUSTED_PROXY_CIDRS = '172.16.30.0/24'; }, /rab-api: TRUSTED_PROXY_CIDRS must be the committed 172\.16\.30\.1\/32/],
   ['proxy trust dropped on rab-worker', (m) => { delete m.services['rab-worker'].environment.TRUSTED_PROXY_CIDRS; }, /rab-worker: TRUSTED_PROXY_CIDRS must be the committed/],
-  ['owner URL on the pool port', (m) => { for (const s of ['rab-api', 'rab-worker', 'db-setup', 'db-harden']) m.services[s].environment.PG_DATABASE_URL = m.services[s].environment.PG_DATABASE_URL.replace(':25060/', ':25061/'); }, /port 25061 is the connection POOL/],
-  ['owner URL differs between services', (m) => { m.services['rab-worker'].environment.PG_DATABASE_URL += '&x=1'; }, /PG_DATABASE_URL differs/],
+  ['admin URL on the pool port', (m) => { m.services['db-setup'].environment.PG_DATABASE_URL = m.services['db-setup'].environment.PG_DATABASE_URL.replace(':25060/', ':25061/'); }, /port 25061 is the connection POOL/],
+  ['admin URL with sslmode=require', (m) => { m.services['db-setup'].environment.PG_DATABASE_URL = m.services['db-setup'].environment.PG_DATABASE_URL.replace('verify-full', 'require'); }, /db-setup PG_DATABASE_URL \(rendered\): sslmode must be verify-full/],
   ['AI on', (m) => { m.services['rab-api'].environment.AI_ENABLED = 'true'; }, /rab-api: AI_ENABLED must stay false/],
   ['an extra service', (m) => { m.services.edge = structuredClone(m.services['rab-redis']); }, /services are \[/],
 ];
@@ -354,15 +429,12 @@ test('ACL (review LOW): both users at +@all, or anything re-added beyond info an
 
 test('URLs (review LOW): a query key given twice is refused (sslmode=verify-full&sslmode=disable)', () => {
   const t = composeTemplate();
-  assertRefused(v.lintComposeEnv(adminLine(t, (l) => `${l}&sslmode=disable`)), /PG_ADMIN_URL: the sslmode parameter appears more than once/);
-  const urlOnly = ['PG_DATABASE_APP_PASSWORD', 'PG_DATABASE_HOST', 'PG_DATABASE_PORT', 'PG_DATABASE_NAME'].reduce((s, k) => withKey(s, k, null), t);
-  const owner = `postgresql://crewflow_owner:${'a'.repeat(64)}@${v.SENTINEL_HOST}:25060/crewflow?sslmode=verify-full&sslmode=disable`;
-  assertRefused(v.lintComposeEnv(withKey(urlOnly, 'PG_DATABASE_URL', owner)), /PG_DATABASE_URL: the sslmode parameter appears more than once/);
+  assertRefused(v.lintComposeEnv(adminLine(t, (l) => `${l}&sslmode=disable`)), /PG_DATABASE_URL: the sslmode parameter appears more than once/);
 });
 
-test('the rendered shape refuses a duplicated sslmode in the owner URL', { skip }, () => {
+test('the rendered shape refuses a duplicated sslmode in the admin URL', { skip }, () => {
   const dup = (m) => {
-    for (const s of ['rab-api', 'rab-worker', 'db-setup', 'db-harden']) m.services[s].environment.PG_DATABASE_URL += '&sslmode=disable';
+    m.services['db-setup'].environment.PG_DATABASE_URL += '&sslmode=disable';
   };
   assertRefused(problemsAfter(dup), /the sslmode parameter appears more than once/);
 });
@@ -499,9 +571,9 @@ test('--environment fails (exit 1) on a bad TRUSTED_PROXY_CIDRS and passes on th
 
 // ------------------------------------------------------------------------------- A13 / H45 (owner answers 2026-12-26)
 
-test('A13: the committed overlay mounts the cluster CA read-only at /run/secrets/do-pg-ca.crt on the four services', { skip }, () => {
+test('A13: the committed overlay mounts the cluster CA read-only at /run/secrets/do-pg-ca.crt on the three services', { skip }, () => {
   const m = fresh();
-  for (const name of ['db-setup', 'db-harden', 'rab-api', 'rab-worker']) {
+  for (const name of ['db-setup', 'rab-api', 'rab-worker']) {
     const s = m.services[name];
     assert.equal(s.environment.PG_SSL_CA_CERT_PATH, v.PG_CA_TARGET, name);
     const ca = s.volumes.find((x) => x.target === v.PG_CA_TARGET);

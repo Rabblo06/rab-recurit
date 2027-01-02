@@ -21,6 +21,137 @@ in the session scratchpad (not committed); each line names its source.
 
 Production use still needs the owner's approval of each release and of the open owner-approval items.
 
+## 0. H250 (2 Jan 2027): database setup is ONE start-up job. Read this first.
+
+**This section wins over every older section below.** Where a later section says `PG_ADMIN_URL`,
+`PG_DATABASE_APP_PASSWORD`, `PG_DATABASE_HOST` / `_PORT` / `_NAME`, `CREWFLOW_ROTATE_APP_PASSWORD`, `db-harden`, "mode b",
+"mode c", "the API migrates on start" or "the password file", it describes the design before H250 (PR #656). It is
+kept as the record.
+
+**What you set (compose.env, the interpolation file only).**
+- **Your own database (DigitalOcean and any other):**
+  - `PG_DATABASE_URL` = your database's **admin** URL, pasted as it is. It must use the direct host, never a pooler.
+    On DigitalOcean that is `doadmin` on port 25060 with `sslmode=verify-full`.
+  - `APP_SECRET`: 32 or more characters, no whitespace (`openssl rand -hex 48`).
+  - `CREWFLOW_BUNDLED_DB=0`.
+- **Bundled db (bundled path only):** `PG_DATABASE_PASSWORD` (`openssl rand -hex 32`), `APP_SECRET`, and
+  `PG_DATABASE_URL` unset. Compose builds the bundled superuser URL for db-setup.
+- **The rest:** the non-database values, as before (image digest, paths, Redis, ...). `CREWFLOW_IMAGE_TAG` is required in
+  every deploy file. `docker-compose.production.yml` and `docker-compose.external-db.yml` no longer carry a default digest:
+  a pre-H250 image cannot run them. Setting an H250-or-later release digest is an owner step.
+- compose.env is read only by Compose (`--env-file` / `COMPOSE_ENV_FILES`). It is never an `env_file` of any service,
+  and the gates fail if it becomes one.
+- `APP_SECRET` lives in compose.env, no longer in runtime.env. db-setup, rab-api and rab-worker must get the same value.
+  The lint refuses it in runtime.env, where a compose line would silently override it.
+- **Retired and refused:** `PG_DATABASE_APP_PASSWORD`, `PG_ADMIN_URL`, `PG_ADMIN_DIRECT_URL`, `PG_DATABASE_HOST`,
+  `PG_DATABASE_PORT`, `PG_DATABASE_NAME`, `CREWFLOW_ROTATE_APP_PASSWORD` and `CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS`.
+
+**What `docker compose up -d` does.**
+1. If db-setup changed (a new image), Compose first stops the old rab-worker and rab-api (`depends_on: db-setup:
+   restart: true`). Nothing old serves while the migrations run (C5, stop-then-start).
+2. **db-setup** (one-shot, the only service with the admin URL):
+   1. waits, up to `CREWFLOW_DB_WAIT_SECONDS` (default 170), until the database accepts connections;
+   2. creates `crewflow_owner` if it is missing, with its password derived from `APP_SECRET`, and resets that password
+      when it does not log in (H42);
+   3. applies the migrations as `crewflow_owner` under the migration lock (approval mode `none`, the default). With the
+      `token` opt-in (`CREWFLOW_MIGRATION_APPROVAL_MODE=token` in compose.env), an upgrade that has pending migrations is
+      refused until you approve it for that one run: `docker compose stop rab-worker rab-api`, then
+      `docker compose run --rm -e CREWFLOW_MIGRATION_APPROVED=<token> db-setup`, then `docker compose up -d` (db-setup
+      runs again, finds nothing pending, and the API and Worker start). The token is never written to a file;
+   4. removes CREATEROLE and checks the owner-login posture;
+   5. writes the hand-over to the `crewflow-db-target` volume: one line, the database address, with no login and no
+      password;
+   6. exits 0.
+
+   Running it again changes nothing. A failure exits non-zero with one fixed line, and rab-api / rab-worker do not
+   start. A failed upgrade COMMAND (exit 70) is a warning: db-setup still exits 0 and the API serves degraded
+   (`upgradeFailed: true`, C3).
+3. **rab-api** starts only after db-setup exited 0 (`service_completed_successfully`):
+   1. builds its `crewflow_owner` URL from the hand-over (read-only) and `APP_SECRET`;
+   2. runs the strict read-only pending-migration check (exit 65 if the schema is behind its code);
+   3. bumps the entity-cache epoch (exit 68 if Redis is set but the bump fails: it does not serve stale cached metadata);
+   4. registers the job schedulers;
+   5. serves.
+
+   It never migrates (`DISABLE_DB_MIGRATIONS=true`).
+4. **rab-worker** starts after db-setup succeeded and the API is healthy. It uses the same hand-over and `APP_SECRET`.
+
+rab-api and rab-worker refuse (exit 64, one fixed line, no value printed):
+- an admin URL, under any name;
+- a missing, empty, unreadable or malformed hand-over;
+- a weak `APP_SECRET`.
+
+A `crewflow_owner` login that fails (28P01), for example because `APP_SECRET` was changed and db-setup has not run
+since, refuses too.
+
+**OpenShip ignores `depends_on` conditions.** There, the entrypoint refusals above are the real guarantee, not the
+start order.
+
+**One-offs.** `docker compose run --rm --no-deps rab-api node <entry> ...` runs only these entry points:
+- `packages/rab-server/dist/command/main.js` (or `packages/rab-server/dist/command`): the owner CLI;
+- `packages/rab-server/dist/database/typeorm/scripts/check-pending-migrations.js`: read-only;
+- `packages/rab-worker/dist/tools/check-bullmq-legacy-schedules.js`: read-only.
+
+Anything else is refused (64). With `--no-deps`, db-setup does not run. The one-off uses the hand-over already on the
+volume and is refused (64) when there is none, that is, when db-setup has never completed on this install.
+
+**First upgrade to H250 (once, BEFORE `pull`).** Keep a copy first: `cp compose.env compose.env.<old-sha>`, and the same
+for runtime.env.
+1. Move `APP_SECRET` from runtime.env to compose.env. Use the **same value**: other things are signed with it, for example
+   printed venue QR codes.
+2. Your own database: put the admin URL in `PG_DATABASE_URL`. That is the value you had in `PG_ADMIN_URL`; a crewflow_owner
+   URL is refused. Bundled db: leave `PG_DATABASE_URL` unset and keep `PG_DATABASE_PASSWORD`.
+3. Delete `PG_ADMIN_URL`, `PG_ADMIN_DIRECT_URL`, `PG_DATABASE_APP_PASSWORD`, `PG_DATABASE_HOST` / `_PORT` / `_NAME` and
+   any `CREWFLOW_ROTATE_APP_PASSWORD` or `CREWFLOW_DB_HARDEN_TIMEOUT_SECONDS`.
+4. Set `CREWFLOW_IMAGE_TAG` to the H250-or-later release digest (owner step).
+5. Run the lint: `node scripts/compose-owner-login.cjs --lint-env-file compose compose.env`. On DigitalOcean, also run
+   `node digitalocean/verify-digitalocean.cjs --environment --env-file /etc/crewflow/compose.env`. A non-zero exit is a stop.
+6. Take the mandatory pre-upgrade backup (section 3.3).
+7. `docker compose pull && docker compose up -d`. db-setup finds the existing `crewflow_owner`, sees that the
+   `APP_SECRET`-derived password does not log in, and resets it (one `AUDIT ... password reset (owner decision H42)`
+   line, no value). It then migrates and hands over.
+
+Note: the read-only pending-migration review one-off (DIGITALOCEAN.md §4.10a step 1) needs a hand-over. On the very
+first H250 upgrade there is none yet, so that one-off is refused (64). Review the pending list from the release notes
+for that one upgrade.
+
+**Rotate the crewflow_owner password.** It is derived from `APP_SECRET`, so it changes only when `APP_SECRET` changes.
+A new `APP_SECRET` also invalidates what it signs (printed venue QR codes). There is no separate password to rotate and
+no opt-in: change `APP_SECRET` in compose.env and deploy. db-setup resets the password (H42) before rab-api and
+rab-worker start.
+
+### ROLLBACK (pre-H250 image)
+
+> Modelled by the deploy-order tests (`run-deploy-order-tests.cjs` T3 and `run-upgrade-with-data-tests.cjs` U8, which run
+> in CI, upgrade-with-data.yaml). Roll back together with the owner and the lead.
+
+An image older than H250 cannot run under the H250 compose files: its db-setup refuses an admin `PG_DATABASE_URL`, and
+nothing starts (fail closed). A rollback therefore uses **that release's own compose files and its own compose.env
+shape**. The same compose.env no longer serves both the new release and a rollback: keep the previous one
+(`compose.env.<old-sha>`).
+1. If the H250 release shipped migrations that the old image does not know, restore the pre-upgrade backup first
+   (section 3.6 (b)). An expand-only schema ahead of the old code is warned about, not refused (C-1).
+2. Use the previous release's files from its commit (the H203 deploy commit or the last pre-H250 tag):
+   `docker-compose.image.yml` (+ the DigitalOcean override) and its `env/*.example`. Never mix them with the H250 files.
+3. Put compose.env back in the old shape:
+   - bundled database: keep `PG_DATABASE_PASSWORD` and add `PG_DATABASE_APP_PASSWORD=$(openssl rand -hex 32)`;
+   - DigitalOcean / your own database: `CREWFLOW_BUNDLED_DB=0`, move the doadmin URL from `PG_DATABASE_URL` to
+     `PG_ADMIN_URL`, add `PG_DATABASE_APP_PASSWORD` and `PG_DATABASE_HOST` / `PG_DATABASE_PORT` / `PG_DATABASE_NAME`
+     (the direct address);
+   - both: `CREWFLOW_IMAGE_TAG=<previous digest>`, and move `APP_SECRET` (the same value) back from compose.env to
+     runtime.env.
+4. For ONE deploy, add `CREWFLOW_ROTATE_APP_PASSWORD=1`, then `docker compose pull && docker compose up -d`. The
+   crewflow_owner password is the APP_SECRET-derived one, so without the flag the old db-setup stops (exit 64, "doesn't
+   match") and the old API never starts; with it, the old db-setup sets the password to `PG_DATABASE_APP_PASSWORD`.
+5. Remove `CREWFLOW_ROTATE_APP_PASSWORD` and run `docker compose up -d` again (left on, the old db-setup refuses the next
+   deploy: "nothing to rotate").
+6. The `crewflow-db-target` volume stays on the host, unused by the old files. Leave it.
+7. Roll forward later: restore the H250 files and the H250 compose.env, then `docker compose up -d --remove-orphans`
+   (removes the old db-harden container). db-setup resets the password to the derived one (H42).
+A refused upgrade leaves the stack stopped until it is rolled back or fixed.
+
+---
+
 **O3 (owner decisions C1-C5, 2026-11-05, "EXACTLY LIKE TWENTY"; G-07 accepted).** The API migrates on start in
 production; there is no release step and no `rab-migrate`. `docker-compose.migrate-on-start.yml` is folded into
 `docker-compose.image.yml` and deleted. The Worker never migrates and only consumes the BullMQ job schedulers the API
@@ -59,7 +190,7 @@ Shorthand, used from `packages/rab-docker/` on the host:
 
 ```bash
 I="-f docker-compose.image.yml"                # includes the bundled `db` (DB-SETUP; docker-compose.local-db.yml is retired)
-P="docker compose --env-file /etc/crewflow/compose.env $I"        # production (the API migrates on start, O3)
+P="docker compose --env-file /etc/crewflow/compose.env $I"        # production (db-setup migrates at every deploy, H250)
 ```
 
 **The deploy command is the same as Twenty's** (owner decision 2026-11-11). Set the compose files and the env file once
@@ -113,6 +244,10 @@ PT-01 pointers:
 ---
 
 ## 2. Fresh install
+
+> **H250:** the database inputs and the start order below are superseded by section 0: the admin URL goes in
+> `PG_DATABASE_URL` (db-setup only), plus `APP_SECRET` in compose.env; db-setup migrates; there is no `PG_ADMIN_URL`,
+> `PG_DATABASE_APP_PASSWORD`, mode c or db-harden.
 
 **Prerequisites:**
 - Linux, Docker Engine, Compose ≥ 2.24.
@@ -302,6 +437,10 @@ under the owner login (see `docs/phase-d-deployment-runbook.md` §4.1).
 ---
 
 ## 3. Production release (upgrade: back up, then one command)
+
+> **H250:** db-setup (not the API) applies the migrations at every deploy, and the old API and Worker are stopped first;
+> the API only checks the schema (exit 65 if behind). First upgrade to H250: section 0. Rollback to a pre-H250 image:
+> section 0, "ROLLBACK (pre-H250 image)".
 
 > **Deploy the API and Worker together, from the same image tag, with `docker compose pull && docker compose up -d`.
 > The API starts first and migrates; the Worker starts when the API is healthy. Never update the API alone while an
@@ -1164,6 +1303,10 @@ deployment platform's job log.
 only, never a value) and exits 1. A failed command body also exits 1.
 
 ### Rotate the crewflow_owner password
+
+> **Since H250 this procedure is retired.** The password is derived from `APP_SECRET`; rotate by changing `APP_SECRET`
+> (section 0). `CREWFLOW_ROTATE_APP_PASSWORD` is refused. The steps below apply only to a pre-H250 release (and to the
+> pre-H250 rollback in section 0).
 
 db-setup never changes an existing `crewflow_owner` password by itself (owner decision 2026-11-20). A run whose `PG_DATABASE_URL` password does not log in stops with exit 64 and `PG_DATABASE_URL password doesn't match crewflow_owner`. To change it on purpose (modes a and b; mode c has no admin login, so you change it yourself as the admin):
 

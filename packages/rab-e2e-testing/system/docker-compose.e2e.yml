@@ -22,6 +22,10 @@ name: crewflow-e2e
 #   - bootstrap: the first platform admin, a one-off of the same image on the same owner login, AFTER the server is healthy
 #     (packages/rab-docker/docs/release/OWNER-LOGIN-DEPLOYMENT.md section 2 step 6), DB_TARGET=local on that run only.
 # There is no migrate service, no rab_owner / crewflow / crewflow_app / crewflow_worker login and no role password.
+# H250 (the deploy files' one db-setup job): this harness is NOT on it. It keeps the hand-made crewflow_owner (the init SQL
+# above, the manual-fallback path) and hands server and worker that crewflow_owner URL directly, which api-prestart.sh still
+# accepts as it is; the server migrates on start (CREWFLOW_MIGRATE_ON_START=true, still supported by the image). No admin
+# URL reaches any service here. Only the Worker's health check follows H250 (no provisioner-off prefix: this build's script).
 # Not production, on purpose (disposable): NODE_ENV development (no TLS verify-full, deployment identity or https origins);
 # the image's default pg_hba, so the `rab` superuser may log in over loopback for the specs' read-only evidence queries and
 # pg_stat_statements (production's local-db/pg_hba.conf rejects that); LOGGER email; LOCAL storage; the harness's own memory
@@ -209,8 +213,8 @@ services:
       - e2e-local-storage:/app/storage
     mem_limit: 1536m
     healthcheck:
-      # Jobs-only per-instance health (the provisioner role is off for this check only), as in production.
-      test: ['CMD', 'env', 'CREWFLOW_PROVISIONER_ENABLED=false', 'node', '/opt/crewflow-bundle/worker-bundle-health.cjs']
+      # Jobs-only per-instance health, as in production (this image's health script; no provisioner-off prefix since H250).
+      test: ['CMD', 'node', '/opt/crewflow-bundle/worker-bundle-health.cjs']
       interval: 15s
       timeout: 10s
       retries: 3

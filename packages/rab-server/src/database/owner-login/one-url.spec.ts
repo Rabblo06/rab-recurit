@@ -47,6 +47,13 @@ function expectValueFree(message: string): void {
 
 afterEach(() => resetOneUrlStateForTests());
 
+/** The derived crewflow_owner URL of ADMIN_URL + SECRET (planOneUrl's own result). */
+function planOneUrlOwnerUrl(): string {
+  const plan = planOneUrl(base());
+  if (plan.mode !== 'one-url') throw new Error('expected one-URL mode');
+  return plan.ownerUrl;
+}
+
 describe('deriveOwnerPassword (plan §2.3)', () => {
   it('is HKDF-SHA256(APP_SECRET, label v1), 32 bytes, base64url: the golden vector', () => {
     expect(ONE_URL_PASSWORD_INFO).toBe('crewflow:database:crewflow_owner-password:v1');
@@ -186,21 +193,40 @@ describe('one-url-env.ts: the side-effect import of every runtime entrypoint', (
     Object.assign(process.env, saved);
   });
 
-  it('swaps process.env before anything else reads it, printing one value-free line', () => {
+  it('DENIAL (H250): an admin login is refused (exit 64, one value-free line), never swapped: only db-setup holds the admin URL', () => {
     process.env.PG_DATABASE_URL = ADMIN_URL;
     process.env.APP_SECRET = SECRET;
     delete process.env.PG_ADMIN_URL;
-    const log = jest.spyOn(console, 'log').mockImplementation(() => undefined);
+    const error = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const exit = jest.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
     try {
       jest.isolateModules(() => {
         require('./one-url-env'); // eslint-disable-line @typescript-eslint/no-require-imports
       });
-      expect(parsePgUrl(process.env.PG_DATABASE_URL as string, 'PG_DATABASE_URL').user).toBe('crewflow_owner');
-      const printed = log.mock.calls.map((c) => String(c[0])).join('\n');
-      expect(printed).toContain('one-URL mode');
+      expect(exit).toHaveBeenCalledWith(64);
+      expect(process.env.PG_DATABASE_URL).toBe(ADMIN_URL);
+      const printed = error.mock.calls.map((c) => String(c[0])).join('\n');
+      expect(printed).toContain(ONE_URL_MESSAGES.adminLoginInRuntime);
       expectValueFree(printed);
     } finally {
-      log.mockRestore();
+      error.mockRestore();
+      exit.mockRestore();
+    }
+  });
+
+  it('a crewflow_owner URL passes through unchanged, without a refusal', () => {
+    const ownerUrl = planOneUrlOwnerUrl();
+    process.env.PG_DATABASE_URL = ownerUrl;
+    process.env.APP_SECRET = SECRET;
+    const exit = jest.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+    try {
+      jest.isolateModules(() => {
+        require('./one-url-env'); // eslint-disable-line @typescript-eslint/no-require-imports
+      });
+      expect(exit).not.toHaveBeenCalled();
+      expect(process.env.PG_DATABASE_URL).toBe(ownerUrl);
+    } finally {
+      exit.mockRestore();
     }
   });
 

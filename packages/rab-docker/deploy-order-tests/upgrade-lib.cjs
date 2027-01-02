@@ -7,18 +7,31 @@
  * (outside the repository), reach the containers only through env files, and every captured output is redacted before it
  * is written or printed.
  *
- * DB-SETUP (docker-compose.local-db.yml retired, D3): the database is the production file's own `db` service. Owner decision
- * 2026-11-18 (Twenty's way): rab-api, rab-worker and db-setup all receive PG_DATABASE_URL, the crewflow_owner URL; for the
- * bundled db compose builds it from PG_DATABASE_APP_PASSWORD (writeComposeEnv writes it: by default the run's hand-made
- * crewflow_owner password, secrets.owner). db-setup creates crewflow_owner with that password as the bundled superuser
- * (mode a), or with PG_ADMIN_URL (mode b), sets it when it does not log in, and removes CREATEROLE once the schema is
- * complete. There is no setup volume, no target file and no password file any more: the password that logs in is always
- * the one the test put in compose.env (Project.ownerPasswordNow()). The pass-through scenarios (an existing crewflow_owner,
- * as every R254/R256 deployment has) add OWNER_OVERLAY, which runs the shipped hand-made fallback 01-crewflow-owner.sql at
- * the db's first start with secrets.owner, the same password compose.env then carries. An image older than DB-SETUP has no
- * worker-start.sh: its deploys add PREV_OVERLAY, the previous release's own start-up (it reads the same PG_DATABASE_URL).
+ * H250 (owner 2027-01-02 05:55, the Twenty Helm way): the database is the production file's own `db` service, and ONE
+ * start-up job, db-setup, is the only service with the admin URL. compose.env carries APP_SECRET and, for the bundled db,
+ * PG_DATABASE_PASSWORD (compose builds db-setup's admin URL, the bundled superuser, from it); an external admin URL would be
+ * PG_DATABASE_URL. There is NO PG_DATABASE_APP_PASSWORD any more: db-setup creates or repairs crewflow_owner with the
+ * password DERIVED from APP_SECRET (derivedOwnerPassword below, the same HKDF as one-url.ts), resets it to the derived one
+ * when it does not log in (H42: so the hand-made crewflow_owner of a pre-H250 deployment is reset on the first NEW
+ * deploy, with one AUDIT line), migrates AS crewflow_owner, removes CREATEROLE, runs db:doctor, writes the credential-free
+ * hand-over (crewflow-db-target volume) and exits 0. rab-api and rab-worker start only after it (depends_on
+ * service_completed_successfully, restart: true: C5 stop-then-start), with PG_DATABASE_URL / PG_ADMIN_URL pinned "", and
+ * build their own crewflow_owner URL from the hand-over and APP_SECRET. writeComposeEnv writes that shape by default.
  *
- * (run-deploy-order-tests.cjs, the PR #90 T1-T4 driver, keeps its own copy of the same helpers.)
+ * Images older than H250 keep their own shape (writeComposeEnv `legacy: true`): the crewflow_owner URL as PG_DATABASE_URL and
+ * PG_DATABASE_APP_PASSWORD. Two kinds:
+ *   - older than DB-SETUP (R254 cd7c7e32, R256 0e0a6edd: no worker-start.sh) run under THIS release's files with
+ *     PREV_OVERLAY (the previous release's own start-up, read-only here) plus legacyAppOverlay() (generated at run time into
+ *     the output directory: this release's rab-api pins DISABLE_DB_MIGRATIONS "true", which R254 refuses, and its Worker
+ *     health check lost the provisioner-off prefix those images need);
+ *   - DB-SETUP-era but older than H250 (the pre-H250 main, the H203 deploy image): they need the PREVIOUS RELEASE'S compose
+ *     files (db-setup + db-harden, PG_DATABASE_APP_PASSWORD); materialiseReleaseFiles() takes them from git and
+ *     Project.setBase() deploys with them (the rollback across H250, run-upgrade-with-data-tests.cjs U8).
+ * The pass-through scenarios (an existing crewflow_owner, as every R254/R256 deployment has) add OWNER_OVERLAY, which runs
+ * the shipped hand-made fallback 01-crewflow-owner.sql at the db's first start with secrets.owner.
+ * Project.ownerPasswordNow() tries the case's password, the derived one, compose.env's and the hand-made one, in that order.
+ *
+ * (run-deploy-order-tests.cjs, the PR #90 T1-T4 driver, keeps its own copy of some helpers.)
  */
 const { spawn, spawnSync } = require('node:child_process');
 const crypto = require('node:crypto');
@@ -42,7 +55,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const nowS = () => Math.floor(Date.now() / 1000);
 
 function newSecrets() {
-  Object.assign(secrets, { dbPassword: hex(32), owner: hex(32), redis: hex(24), appSecret: b64(48), smtp: hex(16), s3key: hex(8), s3secret: hex(24) });
+  Object.assign(secrets, { dbPassword: hex(32), owner: hex(32), redis: hex(24), appSecret: b64(48), smtp: hex(16), s3key: hex(8), s3secret: hex(24), edgeProxy: hex(32) });
   return secrets;
 }
 
@@ -51,6 +64,97 @@ const runtimeSecrets = new Set();
 function rememberSecret(v) {
   if (v && v.length >= 8) runtimeSecrets.add(v);
   return v;
+}
+
+/**
+ * The crewflow_owner password db-setup derives from APP_SECRET (H250; the same as rab-server one-url.ts deriveOwnerPassword:
+ * HKDF-SHA256 over the exact bytes of APP_SECRET, empty salt, info ONE_URL_PASSWORD_INFO[:counter], 32 bytes, base64url,
+ * the first counter whose value passes isStrongOwnerPassword). Re-implemented here (the harness runs without the build);
+ * selfTestDerivedOwnerPassword() pins it to one-url.spec.ts's golden value. Remembered as a secret (redacted everywhere).
+ */
+const OWNER_PASSWORD_INFO = 'crewflow:database:crewflow_owner-password:v1';
+function strongOwnerPassword(pw) {
+  if (pw.length < 32 || new Set(pw).size < 10) return false;
+  for (let period = 1; period <= pw.length / 2; period += 1) if (pw.length % period === 0 && pw.slice(0, period).repeat(pw.length / period) === pw) return false;
+  return true;
+}
+function derivedOwnerPassword(appSecret = secrets.appSecret, { remember = true } = {}) {
+  if (typeof appSecret !== 'string' || appSecret.length < 32 || appSecret !== appSecret.trim()) throw new Error('derivedOwnerPassword: APP_SECRET must be 32+ characters without surrounding whitespace');
+  for (let counter = 0; counter < 8; counter += 1) {
+    const info = `${OWNER_PASSWORD_INFO}${counter === 0 ? '' : `:${counter}`}`;
+    const pw = Buffer.from(crypto.hkdfSync('sha256', Buffer.from(appSecret, 'utf8'), Buffer.alloc(0), info, 32)).toString('base64url');
+    if (strongOwnerPassword(pw)) return remember ? rememberSecret(pw) : pw;
+  }
+  throw new Error('derivedOwnerPassword: no strong value in 8 counters');
+}
+/** Static self-test: one-url.spec.ts's golden vector (a test constant of that spec, not a secret). */
+function selfTestDerivedOwnerPassword() {
+  const got = derivedOwnerPassword(`${'s'.repeat(32)}-one-url-golden`, { remember: false });
+  return { ok: got === 'nq4DQiMU4gnrIVG6srhs27NIcrkd5MjdI3sYDL5y5TY', got };
+}
+
+/**
+ * The start-up of an image OLDER than DB-SETUP under THIS release's files, beside PREV_OVERLAY (which is the previous
+ * release's start-up and stays as it is). Generated into the run's output directory, never into the repository:
+ *   - rab-api: this release pins DISABLE_DB_MIGRATIONS "true" (H250: db-setup migrates). R254's api-prestart refuses ANY
+ *     non-empty value ("Twenty CRM's switch") and R256 then skips its migrate-on-start; an EMPTY value is accepted by both
+ *     (`!reset` cannot drop one environment key: measured with `docker compose config`, the merged value stays). These
+ *     images migrate on start themselves, as the pre-H250 files said: CREWFLOW_MIGRATE_ON_START "true" and the approval
+ *     mode (default none).
+ *   - rab-worker: the health check of the pre-H250 files (the provisioner role off FOR THE CHECK ONLY): the bundle health
+ *     script of those images needs it.
+ *   - both: WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS "60". The current files set 300 (idle-quiet B1, after R254); an R254 image
+ *     refuses anything above 60, so its own release's value is given back here.
+ */
+const LEGACY_APP_OVERLAY_TEXT = [
+  '# GENERATED by deploy-order-tests/upgrade-lib.cjs (legacyAppOverlay) - TEST-ONLY, never committed: the start-up an image',
+  '# older than DB-SETUP needs under the H250 files, beside docker-compose.deploy-order-prev.yml.',
+  'services:',
+  '  rab-api:',
+  '    environment:',
+  '      DISABLE_DB_MIGRATIONS: ""',
+  '      CREWFLOW_MIGRATE_ON_START: "true"',
+  '      CREWFLOW_MIGRATION_APPROVAL_MODE: ${CREWFLOW_MIGRATION_APPROVAL_MODE:-none}',
+  '      WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: "60"',
+  '  rab-worker:',
+  '    environment:',
+  '      WORKER_EMAIL_DISPATCH_INTERVAL_SECONDS: "60"',
+  '    healthcheck:',
+  '      test: ["CMD", "env", "CREWFLOW_PROVISIONER_ENABLED=false", "node", "/opt/crewflow-bundle/worker-bundle-health.cjs"]',
+  '',
+].join('\n');
+function legacyAppOverlay(out) {
+  const file = path.join(out, 'legacy-app-start.generated.yml');
+  if (!fs.existsSync(file) || fs.readFileSync(file, 'utf8') !== LEGACY_APP_OVERLAY_TEXT) fs.writeFileSync(file, LEGACY_APP_OVERLAY_TEXT);
+  return file;
+}
+
+/**
+ * The PREVIOUS RELEASE'S deployment files at git `ref` (a pre-H250 commit: db-setup + db-harden, PG_DATABASE_APP_PASSWORD,
+ * APP_SECRET in runtime.env), copied into <out>/release-files-<ref>/ (outside the repository): docker-compose.image.yml and
+ * env/{database,runtime}.env.example + env/redis-users.acl.example. A ref missing from a shallow checkout is fetched once
+ * (`git fetch --no-tags --depth 1 origin <ref>`; read-only, no credentials are added here). Returns { dir, compose, envDir }.
+ */
+function materialiseReleaseFiles(ref, out) {
+  if (!/^[0-9a-f]{7,40}$|^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$/.test(String(ref)) || String(ref).includes('..')) throw new Error('release-files ref: a commit id or a plain ref name');
+  const repo = path.resolve(RD, '..', '..');
+  const has = () => run('git', ['cat-file', '-e', `${ref}^{commit}`], { cwd: repo, timeout: 60_000 }).code === 0;
+  if (!has()) {
+    const f = run('git', ['fetch', '--no-tags', '--depth', '1', 'origin', ref], { cwd: repo, timeout: 300_000 });
+    if (f.code !== 0 && !has()) throw new Error(`release-files: git ref ${ref} is not in this checkout and could not be fetched (${redact(f.out).slice(0, 300)})`);
+  }
+  const commit = run('git', ['rev-parse', '--verify', `${ref}^{commit}`], { cwd: repo, timeout: 60_000 }).stdout.trim();
+  const sha = run('git', ['rev-parse', '--verify', 'FETCH_HEAD^{commit}'], { cwd: repo, timeout: 60_000 }).stdout.trim();
+  const at = /^[0-9a-f]{40}$/.test(commit) ? commit : sha;
+  if (!/^[0-9a-f]{40}$/.test(at)) throw new Error(`release-files: cannot resolve ${ref}`);
+  const dir = path.join(out, `release-files-${at.slice(0, 12)}`);
+  fs.mkdirSync(path.join(dir, 'env'), { recursive: true });
+  for (const rel of ['docker-compose.image.yml', 'env/database.env.example', 'env/runtime.env.example', 'env/redis-users.acl.example']) {
+    const r = run('git', ['show', `${at}:packages/rab-docker/${rel}`], { cwd: repo, timeout: 60_000 });
+    if (r.code !== 0) throw new Error(`release-files: ${rel} is not in ${at.slice(0, 12)}`);
+    fs.writeFileSync(path.join(dir, rel), r.stdout);
+  }
+  return { dir, commit: at, compose: path.join(dir, 'docker-compose.image.yml'), envDir: path.join(dir, 'env') };
 }
 
 function redact(text) {
@@ -87,7 +191,7 @@ function parseEvents(text) {
     .split('\n')
     .filter((l) => l.trim().startsWith('{'))
     .map((l) => JSON.parse(l))
-    .map((e) => ({ t: BigInt(e.timeNano), action: e.Action, service: e.Actor?.Attributes?.['com.docker.compose.service'], id: String(e.Actor?.ID ?? e.id ?? '').slice(0, 12), image: e.Actor?.Attributes?.image }))
+    .map((e) => ({ t: BigInt(e.timeNano), action: e.Action, service: e.Actor?.Attributes?.['com.docker.compose.service'], id: String(e.Actor?.ID ?? e.id ?? '').slice(0, 12), image: e.Actor?.Attributes?.image, exitCode: e.Actor?.Attributes?.exitCode }))
     .sort((a, b) => (a.t < b.t ? -1 : a.t > b.t ? 1 : 0));
 }
 /**
@@ -149,19 +253,43 @@ class Project {
    */
   constructor(name, out, { shortHealth = false, ownerInit = true, extra = [] } = {}) {
     this.name = name;
+    this.out = out;
     this.secretsDir = path.join(out, `secrets-${name}`);
     this.ownerInit = ownerInit;
     this.extra = extra;
     this.prev = false;
     this.shortHealth = shortHealth;
+    /** An older release's docker-compose.image.yml (absolute path, materialiseReleaseFiles), or null: this release's. */
+    this.base = null;
     /** The crewflow_owner password the test logs in with (psqlOwner), when a case set one explicitly. */
     this.ownerPassword = undefined;
-    /** The crewflow_owner password compose.env carries (PG_DATABASE_APP_PASSWORD or the one in PG_DATABASE_URL). */
+    /** The crewflow_owner password compose.env gives (legacy: PG_DATABASE_APP_PASSWORD / PG_DATABASE_URL; H250: derived). */
     this.appPassword = undefined;
+    /** compose.env's APP_SECRET (H250: the crewflow_owner password is derived from it). */
+    this.appSecret = undefined;
     this.refreshFiles();
   }
   refreshFiles() {
-    this.files = [BASE, OVERLAY, ...(this.ownerInit ? [OWNER_OVERLAY] : []), ...this.extra, ...(this.prev ? [PREV_OVERLAY] : []), ...(this.shortHealth ? [SHORT_HEALTH_OVERLAY] : [])];
+    const files = [
+      this.base ?? BASE,
+      OVERLAY,
+      ...(this.ownerInit ? [OWNER_OVERLAY] : []),
+      ...this.extra,
+      // An image older than DB-SETUP: the previous release's start-up (read-only here) + what the H250 files changed for it.
+      ...(this.prev ? [PREV_OVERLAY, legacyAppOverlay(this.out)] : []),
+      ...(this.shortHealth ? [SHORT_HEALTH_OVERLAY] : []),
+    ];
+    // With an older release's base file (outside packages/rab-docker) every path is absolute and the project directory is
+    // pinned to packages/rab-docker, so the overlays' relative paths (./postgres-init/...) resolve as they always do.
+    this.files = this.base ? files.map((f) => path.resolve(RD, f)) : files;
+  }
+  /** Deploy with an older release's compose file (`file`, absolute) instead of this release's; null = this release's. */
+  setBase(file) {
+    this.base = file ? path.resolve(file) : null;
+    this.refreshFiles();
+  }
+  projectDirArgs() {
+    return this.base ? ['--project-directory', RD] : [];
   }
   /** The T4 overlay: an API health window of about a minute (refusal cases), instead of the production 900 s start period. */
   setShortHealth(on) {
@@ -180,19 +308,23 @@ class Project {
     return { COMPOSE_PROJECT_NAME: this.name, COMPOSE_FILE: this.files.join(';'), COMPOSE_PATH_SEPARATOR: ';', COMPOSE_ENV_FILES: this.envFile, ...extra };
   }
   compose(args, opts = {}) {
-    return run('docker', ['compose', ...args], { ...opts, env: { ...this.composeEnv(), ...(opts.env ?? {}) } });
+    return run('docker', ['compose', ...this.projectDirArgs(), ...args], { ...opts, env: { ...this.composeEnv(), ...(opts.env ?? {}) } });
   }
   composeAsync(args, env = {}) {
-    return runAsync('docker', ['compose', ...args], { env: { ...this.composeEnv(), ...env } });
+    return runAsync('docker', ['compose', ...this.projectDirArgs(), ...args], { env: { ...this.composeEnv(), ...env } });
   }
-  /** THE documented deploy, exactly. */
+  /** THE documented command, exactly (with an older release's files: the same, from packages/rab-docker as project dir). */
+  deployCommand() {
+    const pd = this.base ? ' --project-directory "$DOT_PROJECT_DIRECTORY"' : '';
+    return `docker compose${pd} pull && docker compose${pd} up -d`;
+  }
   deploy(timeoutMs = 1_500_000) {
     const t0 = Date.now();
-    const r = run('bash', ['-c', 'docker compose pull && docker compose up -d'], { env: this.composeEnv(), timeout: timeoutMs });
+    const r = run('bash', ['-c', this.deployCommand()], { env: this.composeEnv({ DOT_PROJECT_DIRECTORY: RD }), timeout: timeoutMs });
     return { ...r, ms: Date.now() - t0 };
   }
   deployAsync() {
-    return runAsync('bash', ['-c', 'docker compose pull && docker compose up -d'], { env: this.composeEnv() });
+    return runAsync('bash', ['-c', this.deployCommand()], { env: this.composeEnv({ DOT_PROJECT_DIRECTORY: RD }) });
   }
   container(service) {
     return `${this.name}-${service}-1`;
@@ -211,6 +343,23 @@ class Project {
   neverStarted(service) {
     const s = this.inspect(service, '{{.State.StartedAt}}');
     return !s || s.startsWith('0001-01-01');
+  }
+  /** Not running now (no container, or it is created / exited). */
+  notRunning(service) {
+    return this.inspect(service, '{{.State.Running}}') !== 'true';
+  }
+  /** db-setup's last exit code ('' while it never ran) and its restart count (restart "no": always 0). */
+  dbSetupExit() {
+    const [code, restarts, status] = this.inspect('db-setup', '{{.State.ExitCode}}|{{.RestartCount}}|{{.State.Status}}').split('|');
+    return { code: code === undefined || code === '' ? null : Number(code), restarts: Number(restarts || 0), status: status || '' };
+  }
+  /** The hand-over volume (H250: <project>_crewflow-db-target) exists. */
+  hasDbTargetVolume() {
+    return run('docker', ['volume', 'inspect', `${this.name}_crewflow-db-target`], { timeout: 60_000 }).code === 0;
+  }
+  /** crewflow_owner's attributes, 'super|bypassrls|createdb|createrole|login' (the owner-login shape is f|f|f|f|t). */
+  ownerShape() {
+    return this.psql(`SELECT rolsuper || '|' || rolbypassrls || '|' || rolcreatedb || '|' || rolcreaterole || '|' || rolcanlogin FROM pg_roles WHERE rolname = 'crewflow_owner'`).replace(/true/g, 't').replace(/false/g, 'f');
   }
   /**
    * psql as the PostgreSQL superuser over the db container's local socket, database crewflow. The bundled db is SCRAM on
@@ -254,13 +403,25 @@ class Project {
     }
   }
   /**
-   * The crewflow_owner password that logs in NOW (owner decision 2026-11-18: always an environment value, never a file).
-   * Tried in order: the one a case set, the one compose.env carries, the hand-made one (01-crewflow-owner.sql). With the db
-   * not running: the first of those that is set.
+   * The crewflow_owner password that logs in NOW (always an environment value, never a file). Tried in order: the one a
+   * case set, the one compose.env gives (legacy: PG_DATABASE_APP_PASSWORD; H250: derived from its APP_SECRET), the one
+   * derived from the run's APP_SECRET (a NEW db-setup ran before: H42), the hand-made one (01-crewflow-owner.sql). With the
+   * db not running: the case's, compose.env's, then the hand-made one (the derived one only without the owner init).
    */
   ownerPasswordNow() {
-    const candidates = [...new Set([this.ownerPassword, this.appPassword, secrets.owner].filter(Boolean))];
-    if (this.inspect(DB_SERVICE, '{{.State.Running}}') !== 'true') return candidates[0];
+    let derived;
+    try {
+      derived = derivedOwnerPassword(this.appSecret ?? secrets.appSecret);
+    } catch {
+      derived = undefined;
+    }
+    const candidates = [...new Set([this.ownerPassword, this.appPassword, derived, secrets.owner].filter(Boolean))];
+    // The db not running (a fresh project, before its first deploy): nothing has reset the password yet, so the one that
+    // will log in is the case's, compose.env's, or the hand-made one the db's first start sets (01-crewflow-owner.sql),
+    // never the derived one (only a NEW db-setup sets that, and it is then compose.env's appPassword).
+    if (this.inspect(DB_SERVICE, '{{.State.Running}}') !== 'true') {
+      return [this.ownerPassword, this.appPassword, this.ownerInit ? secrets.owner : undefined, derived, secrets.owner].find(Boolean);
+    }
     for (const c of candidates) if (this.ownerLoginWorks(c)) return c;
     return candidates[0];
   }
@@ -303,7 +464,7 @@ class Project {
       .split('\n')
       .filter((l) => l.trim().startsWith('{'))
       .map((l) => JSON.parse(l))
-      .map((e) => ({ t: BigInt(e.timeNano), action: e.Action, service: e.Actor?.Attributes?.['com.docker.compose.service'], id: String(e.Actor?.ID ?? e.id ?? '').slice(0, 12), image: e.Actor?.Attributes?.image }))
+      .map((e) => ({ t: BigInt(e.timeNano), action: e.Action, service: e.Actor?.Attributes?.['com.docker.compose.service'], id: String(e.Actor?.ID ?? e.id ?? '').slice(0, 12), image: e.Actor?.Attributes?.image, exitCode: e.Actor?.Attributes?.exitCode }))
       .sort((a, b) => (a.t < b.t ? -1 : a.t > b.t ? 1 : 0));
   }
   down() {
@@ -313,13 +474,82 @@ class Project {
   }
 }
 
-/** Secrets and the two env files from the SHIPPED templates (env/*.env.example), as run-deploy-order-tests.cjs does. */
-function writeSecrets(dir, { expectedDatabase, appSecret = secrets.appSecret, caPath = '/run/crewflow/db-ca/ca.crt' } = {}) {
+/**
+ * C5 STOP-THEN-START (H250), from one deploy's container events (oldest first). Returns [ok, description] pairs:
+ *   - db-setup started (this deploy's run) and exited 0;
+ *   - every OLD rab-api / rab-worker that ran when the deploy began (`wasRunning`, read before it) died BEFORE db-setup
+ *     started;
+ *   - no rab-api / rab-worker started while db-setup ran;
+ *   - the new API started after db-setup exited, and was healthy before the new Worker started.
+ * `expectServe: false` (a refused db-setup): db-setup exited nonzero and NO rab-api / rab-worker started at all.
+ */
+function stopThenStart(evs, { wasRunning = ['rab-worker', 'rab-api'], expectServe = true } = {}) {
+  const out = [];
+  const ds = evs.filter((e) => e.service === 'db-setup');
+  const dsStart = ds.find((e) => e.action === 'start');
+  const dsDie = dsStart && ds.find((e) => e.action === 'die' && e.t > dsStart.t);
+  const app = (s) => evs.filter((e) => e.service === s);
+  out.push([Boolean(dsStart && dsDie), `db-setup ran in this deploy (start ${dsStart ? iso(dsStart.t) : '?'}, exit ${dsDie ? dsDie.exitCode : '?'} at ${dsDie ? iso(dsDie.t) : '?'})`]);
+  for (const s of wasRunning) {
+    const die = app(s).find((e) => e.action === 'die');
+    out.push([Boolean(die && dsStart && die.t < dsStart.t), `C5: the OLD ${s} stopped (${die ? iso(die.t) : 'no die event'}) BEFORE db-setup started`]);
+  }
+  const during = dsStart ? evs.filter((e) => (e.service === 'rab-api' || e.service === 'rab-worker') && e.action === 'start' && e.t > dsStart.t && (!dsDie || e.t < dsDie.t)) : [];
+  out.push([during.length === 0, `C5: no rab-api / rab-worker started while db-setup ran${during.length ? ` (${during.map((e) => e.service).join(', ')})` : ''}`]);
+  if (expectServe) {
+    out.push([Boolean(dsDie && dsDie.exitCode === '0'), `db-setup exited 0 (${dsDie ? dsDie.exitCode : '?'})`]);
+    const apiStart = dsDie && app('rab-api').find((e) => e.action === 'start' && e.t > dsDie.t);
+    const apiHealthy = apiStart && app('rab-api').find((e) => e.action.startsWith('health_status: healthy') && e.t > apiStart.t);
+    const workerStart = app('rab-worker').filter((e) => e.action === 'start').pop();
+    out.push([Boolean(apiStart), `the new API started AFTER db-setup exited (${apiStart ? iso(apiStart.t) : 'no start'})`]);
+    out.push([Boolean(apiHealthy && workerStart && apiHealthy.t < workerStart.t), `the new API was healthy ${apiHealthy ? iso(apiHealthy.t) : '?'} BEFORE the new Worker started ${workerStart ? iso(workerStart.t) : '?'}`]);
+  } else {
+    out.push([Boolean(dsDie && dsDie.exitCode !== '0'), `db-setup exited NONZERO (${dsDie ? dsDie.exitCode : '?'})`]);
+    const started = evs.filter((e) => (e.service === 'rab-api' || e.service === 'rab-worker') && e.action === 'start');
+    out.push([started.length === 0, `no rab-api / rab-worker started in this deploy${started.length ? ` (${started.map((e) => e.service).join(', ')})` : ''}`]);
+  }
+  return out;
+}
+function checkAll(check, pairs) {
+  for (const [ok, what] of pairs) check(ok, what);
+}
+
+/** The app services running now: read BEFORE a deploy, for stopThenStart's C5 check. */
+const runningApps = (p) => ['rab-worker', 'rab-api'].filter((s) => !p.notRunning(s));
+
+/**
+ * H250 ISOLATION, read from the running containers (docker inspect Config.Env; values compared in memory, never printed):
+ * rab-api and rab-worker received PG_DATABASE_URL and PG_ADMIN_URL EMPTY (pinned ""), and neither the admin password
+ * (PG_DATABASE_PASSWORD, the bundled superuser's) nor an admin URL appears anywhere in their environment. db-setup's does.
+ */
+function adminUrlIsolation(p, { adminPassword = secrets.dbPassword } = {}) {
+  const out = [];
+  for (const s of ['rab-api', 'rab-worker']) {
+    let env = [];
+    try {
+      env = JSON.parse(p.inspect(s, '{{json .Config.Env}}') || '[]');
+    } catch {
+      env = [];
+    }
+    const val = (k) => (env.find((e) => e.startsWith(`${k}=`)) ?? '').slice(k.length + 1);
+    const has = (k) => env.some((e) => e.startsWith(`${k}=`));
+    out.push([env.length > 0 && has('PG_DATABASE_URL') && val('PG_DATABASE_URL') === '' && has('PG_ADMIN_URL') && val('PG_ADMIN_URL') === '', `isolation: ${s} received PG_DATABASE_URL and PG_ADMIN_URL pinned EMPTY`]);
+    out.push([env.length > 0 && !env.some((e) => adminPassword && e.includes(adminPassword)) && !env.some((e) => /^[A-Z_]+=postgres(ql)?:\/\/(postgres|doadmin)[:@]/.test(e)), `isolation: no admin password and no admin URL anywhere in ${s}'s environment`]);
+  }
+  return out;
+}
+
+/**
+ * Secrets and the two env files from the SHIPPED templates (env/*.env.example), as run-deploy-order-tests.cjs does.
+ * `templateDir`: an older release's env/ (materialiseReleaseFiles().envDir) for a deploy with that release's files: its
+ * runtime.env.example still has APP_SECRET=<app-secret> (pre-H250), this release's has none (APP_SECRET is compose.env's).
+ */
+function writeSecrets(dir, { expectedDatabase, appSecret = secrets.appSecret, caPath = '/run/crewflow/db-ca/ca.crt', templateDir = path.join(RD, 'env') } = {}) {
   fs.mkdirSync(dir, { recursive: true });
   // The hand-made crewflow_owner password (01-crewflow-owner.sql reads it at the db's first start; OWNER_OVERLAY only).
   fs.writeFileSync(path.join(dir, 'crewflow-owner-password'), secrets.owner);
   const acl = fs
-    .readFileSync(path.join(RD, 'env/redis-users.acl.example'), 'utf8')
+    .readFileSync(path.join(templateDir, 'redis-users.acl.example'), 'utf8')
     .split('\n')
     .filter((l) => l.trim() && !l.startsWith('#'))
     .map((l) => l.replace('<sha256-hex-of-the-redis-app-password>', crypto.createHash('sha256').update(secrets.redis).digest('hex')))
@@ -348,7 +578,7 @@ function writeSecrets(dir, { expectedDatabase, appSecret = secrets.appSecret, ca
   const appended = { 'database.env': caPath ? [`PG_SSL_CA_CERT_PATH=${caPath}`] : [], 'runtime.env': [] };
   for (const name of ['database.env', 'runtime.env']) {
     const out = [];
-    for (const raw of fs.readFileSync(path.join(RD, 'env', `${name}.example`), 'utf8').split(/\r?\n/)) {
+    for (const raw of fs.readFileSync(path.join(templateDir, `${name}.example`), 'utf8').split(/\r?\n/)) {
       if (!raw.trim() || raw.trim().startsWith('#')) continue;
       let line = raw;
       for (const [k, v] of Object.entries(values)) line = line.split(k).join(v);
@@ -382,29 +612,26 @@ function urlLogin(url) {
 }
 
 /**
- * compose.env (owner decision 2026-11-18, Twenty's way). The bundled db keeps running in these suites (CREWFLOW_BUNDLED_DB
- * unset), so PG_DATABASE_PASSWORD (its superuser) is always set.
- *   appPassword  PG_DATABASE_APP_PASSWORD (default secrets.owner): compose builds the bundled crewflow_owner URL from it for
- *                db-setup, rab-api and rab-worker (mode a). `null` leaves it out (a case that must fail on its absence).
- *   databaseUrl  a database URL of the case, routed by its login: a crewflow_owner URL is written as PG_DATABASE_URL (it then
- *                wins over the bundled one), any other login as PG_ADMIN_URL (db-setup only: mode b). `null` = neither.
- *   adminUrl     PG_ADMIN_URL explicitly (mode b), beside databaseUrl / appPassword.
- *   extra        more compose.env lines (e.g. CREWFLOW_BUNDLED_DB) for a case.
+ * compose.env. The bundled db keeps running in these suites (CREWFLOW_BUNDLED_DB unset), so PG_DATABASE_PASSWORD (its
+ * superuser) is always set. APP_SECRET is always written (the H250 files interpolate it, ${APP_SECRET:?...}, on db-setup,
+ * rab-api and rab-worker, the PREV overlay's deploys included; an older release's files do not read it from compose.env).
+ *
+ * H250 shape (default, `legacy` false): the operator's inputs only, the admin URL + APP_SECRET (the bundled db: its admin
+ * URL is compose's own, built from PG_DATABASE_PASSWORD). No PG_DATABASE_APP_PASSWORD, no PG_ADMIN_URL.
+ *   databaseUrl  PG_DATABASE_URL = db-setup's ADMIN URL (any login: a crewflow_owner URL there is a refusal case).
+ *   adminUrl     PG_ADMIN_URL, only for a case that proves the retired setting is refused.
+ *   appPassword  PG_DATABASE_APP_PASSWORD, only when a case passes one (retired: compose no longer reads it).
+ *   appSecret    APP_SECRET (default the run's; `null` leaves it out: a case that must fail on its absence).
+ * Legacy shape (`legacy: true`: an image older than H250, under the PREV overlay or its own release's files), as before:
+ *   appPassword  PG_DATABASE_APP_PASSWORD (default secrets.owner): the bundled crewflow_owner URL is built from it.
+ *   databaseUrl  routed by its login: a crewflow_owner URL as PG_DATABASE_URL, any other login as PG_ADMIN_URL (mode b).
+ *   adminUrl     PG_ADMIN_URL explicitly (mode b).
+ * extra: more compose.env lines (e.g. CREWFLOW_ROTATE_APP_PASSWORD=1 for the one rollback deploy that needs it).
+ * project.appPassword becomes the crewflow_owner password this compose.env gives: legacy, the one in the URL or
+ * PG_DATABASE_APP_PASSWORD; H250, the one derived from APP_SECRET.
  */
-function writeComposeEnv(project, { repository, digest, pgImage, redisImage, databaseUrl = null, adminUrl = null, appPassword = secrets.owner, extra = {} }) {
+function writeComposeEnv(project, { repository, digest, pgImage, redisImage, legacy = false, databaseUrl = null, adminUrl = null, appPassword, appSecret = secrets.appSecret, extra = {} }) {
   const S = project.secretsDir.replace(/\\/g, '/');
-  const ownerLogin = databaseUrl && urlLogin(databaseUrl) === 'crewflow_owner';
-  const admin = adminUrl ?? (databaseUrl && !ownerLogin ? databaseUrl : null);
-  let urlPassword = null;
-  if (ownerLogin) {
-    try {
-      urlPassword = rememberSecret(decodeURIComponent(new URL(databaseUrl).password));
-    } catch {
-      urlPassword = null;
-    }
-  }
-  if (appPassword) rememberSecret(appPassword);
-  project.appPassword = urlPassword ?? appPassword ?? undefined;
   const lines = {
     CREWFLOW_IMAGE_REPOSITORY: repository,
     CREWFLOW_IMAGE_TAG: digest,
@@ -412,10 +639,38 @@ function writeComposeEnv(project, { repository, digest, pgImage, redisImage, dat
     CREWFLOW_POSTGRES_IMAGE: pgImage,
     CREWFLOW_SECRETS_DIR: S,
     PG_DATABASE_PASSWORD: secrets.dbPassword,
-    ...(appPassword ? { PG_DATABASE_APP_PASSWORD: appPassword } : {}),
-    ...(ownerLogin ? { PG_DATABASE_URL: databaseUrl } : {}),
-    ...(admin ? { PG_ADMIN_URL: admin } : {}),
-    ...extra,
+    ...(appSecret ? { APP_SECRET: appSecret } : {}),
+  };
+  project.appSecret = appSecret || undefined;
+  if (legacy) {
+    const pw = appPassword === undefined ? secrets.owner : appPassword;
+    const ownerLogin = databaseUrl && urlLogin(databaseUrl) === 'crewflow_owner';
+    const admin = adminUrl ?? (databaseUrl && !ownerLogin ? databaseUrl : null);
+    let urlPassword = null;
+    if (ownerLogin) {
+      try {
+        urlPassword = rememberSecret(decodeURIComponent(new URL(databaseUrl).password));
+      } catch {
+        urlPassword = null;
+      }
+    }
+    if (pw) rememberSecret(pw);
+    project.appPassword = urlPassword ?? pw ?? undefined;
+    Object.assign(lines, pw ? { PG_DATABASE_APP_PASSWORD: pw } : {}, ownerLogin ? { PG_DATABASE_URL: databaseUrl } : {}, admin ? { PG_ADMIN_URL: admin } : {});
+  } else {
+    if (appPassword) rememberSecret(appPassword);
+    let derived;
+    try {
+      derived = appSecret ? derivedOwnerPassword(appSecret) : undefined;
+    } catch {
+      derived = undefined; // a case with a refused APP_SECRET: nothing logs in with it
+    }
+    project.appPassword = derived;
+    Object.assign(lines, databaseUrl ? { PG_DATABASE_URL: databaseUrl } : {}, adminUrl ? { PG_ADMIN_URL: adminUrl } : {}, appPassword ? { PG_DATABASE_APP_PASSWORD: appPassword } : {});
+  }
+  // BUG-001: a production rab-api refuses to start without the edge Worker's shared secret (compose interpolates it).
+  lines.CREWFLOW_EDGE_PROXY_SECRET = secrets.edgeProxy;
+  Object.assign(lines, extra, {
     CREWFLOW_API_MEM_LIMIT: '1024m',
     CREWFLOW_API_CPUS: '2',
     CREWFLOW_WORKER_MEM_LIMIT: '1536m',
@@ -423,7 +678,7 @@ function writeComposeEnv(project, { repository, digest, pgImage, redisImage, dat
     CREWFLOW_REDIS_MAXMEMORY: '128mb',
     CREWFLOW_POSTGRES_MEM_LIMIT: '768m',
     CREWFLOW_POSTGRES_CPUS: '2',
-  };
+  });
   fs.writeFileSync(project.envFile, `${Object.entries(lines).map(([k, v]) => `${k}=${v}`).join('\n')}\n`);
 }
 
@@ -496,6 +751,15 @@ module.exports = {
   b64,
   compareFacts,
   dbUrl,
+  adminUrlIsolation,
+  checkAll,
+  derivedOwnerPassword,
+  runningApps,
+  stopThenStart,
+  legacyAppOverlay,
+  materialiseReleaseFiles,
+  selfTestDerivedOwnerPassword,
+  LEGACY_APP_OVERLAY_TEXT,
   rememberSecret,
   urlLogin,
   facts,

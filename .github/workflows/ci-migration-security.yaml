@@ -211,7 +211,9 @@ jobs:
   # major (15 = refused): create with the PG_DATABASE_URL password, restart, a different password set with the admin,
   # refusals, races, mode c (read-only), the CREATEROLE lifecycle (marked -> the real migrate chain -> removed; a re-grant
   # refused by the boot rule), and the server log scanned for every password / verifier (log_statement=all). One fresh
-  # cluster per major: roles are cluster-wide.
+  # cluster per major: roles are cluster-wide. H250 (one db-setup job): the compose modes b / c and the db-harden service are
+  # retired, but the bootstrap child (bootstrap-owner-login.ts, incl. --harden) still ships: ALL its scenarios keep running
+  # here unchanged (ids included), as the live tests of the child and of the MANUAL FALLBACK (a hand-made crewflow_owner).
   owner-bootstrap:
     runs-on: ubuntu-latest
     timeout-minutes: 45

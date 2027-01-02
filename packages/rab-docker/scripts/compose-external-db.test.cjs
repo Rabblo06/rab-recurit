@@ -99,19 +99,35 @@ test('DENIAL 3.3: an include, a db service, or any bundled-db volume / network /
   assert.deepEqual(ext.externalTextProblems(`${EXT}\n# crewflow-db-ca and crewflow-db-data are not here\n`), []);
 });
 
-test('DENIAL 3.2 / 3.3: CREWFLOW_BUNDLED_DB must be pinned to \'0\' exactly once on db-setup and db-harden, nowhere else', () => {
+test('DENIAL 3.2 / 3.3 (H250): CREWFLOW_BUNDLED_DB must be pinned to \'0\' exactly once on db-setup, nowhere else; db-harden is retired', () => {
   const pinned = "      CREWFLOW_BUNDLED_DB: '0'\n";
   const at = EXT.indexOf(pinned);
-  assert.ok(at >= 0 && EXT.indexOf(pinned, at + 1) > at && EXT.indexOf(pinned, EXT.indexOf(pinned, at + 1) + 1) < 0, 'exactly two pins');
+  assert.ok(at >= 0 && EXT.indexOf(pinned, at + 1) < 0, 'exactly one pin (db-setup)');
+  assert.deepEqual([...ext.ADMIN_SERVICES], ['db-setup']);
   const first = (text, to) => text.slice(0, at) + to + text.slice(at + pinned.length);
+  assert.deepEqual(ext.externalTextProblems(EXT), []);
   for (const value of ["${CREWFLOW_BUNDLED_DB:-1}", "'1'", '1', '0', '${CREWFLOW_BUNDLED_DB:-0}', '"0"']) {
     refused(ext.externalTextProblems(first(EXT, `      CREWFLOW_BUNDLED_DB: ${value}\n`)), /db-setup must set CREWFLOW_BUNDLED_DB: '0' exactly once/);
   }
   refused(ext.externalTextProblems(first(EXT, '')), /db-setup must set CREWFLOW_BUNDLED_DB: '0' exactly once/);
   refused(ext.externalTextProblems(first(EXT, pinned + pinned)), /db-setup must set CREWFLOW_BUNDLED_DB: '0' exactly once/);
-  const second = EXT.indexOf(pinned, at + 1);
-  refused(ext.externalTextProblems(EXT.slice(0, second) + EXT.slice(second + pinned.length)), /db-harden must set CREWFLOW_BUNDLED_DB: '0' exactly once/);
-  refused(ext.externalTextProblems(inWorkerEnv(EXT, pinned)), /sets CREWFLOW_BUNDLED_DB outside db-setup \/ db-harden \(rab-worker\)/);
+  refused(ext.externalTextProblems(inWorkerEnv(EXT, pinned)), /sets CREWFLOW_BUNDLED_DB outside db-setup \(rab-worker\)/);
+  // H250: a revived db-harden (the former second pin holder) is refused, and its pin is "outside db-setup".
+  const harden = EXT.replace('\n  rab-api:\n', `\n  db-harden:\n    image: x\n    environment:\n${pinned}\n  rab-api:\n`);
+  assert.notEqual(harden, EXT, 'the fixture edit applied');
+  refused(ext.externalTextProblems(harden), /has a db-harden service \(H250: merged into the one db-setup job\)/);
+  refused(ext.externalTextProblems(harden), /sets CREWFLOW_BUNDLED_DB outside db-setup \(db-harden\)/);
+});
+
+test('DENIAL (H250): db-setup commits the REQUIRED admin URL exactly once (no bundled-superuser default, no second copy)', () => {
+  assert.equal((EXT.match(new RegExp(`^${ext.EXT_ADMIN_URL_LINE.replace(/[.?*+^$()[\]{}|\\]/g, '\\$&')}$`, 'gm')) ?? []).length, 1);
+  assert.match(ext.EXT_ADMIN_URL_VALUE, /^\$\{PG_DATABASE_URL:\?[^}]+\}$/);
+  assert.equal((PROD.match(new RegExp(`^${ext.PROD_ADMIN_URL_LINE.replace(/[.?*+^$()[\]{}|\\]/g, '\\$&')}$`, 'gm')) ?? []).length, 1, 'production keeps the bundled default');
+  refused(ext.externalTextProblems(swap(EXT, ext.EXT_ADMIN_URL_LINE, ext.PROD_ADMIN_URL_LINE)), /db-setup must commit its admin URL exactly once/);
+  refused(ext.externalTextProblems(swap(EXT, ext.EXT_ADMIN_URL_LINE, '      PG_DATABASE_URL: ${PG_DATABASE_URL:-}')), /db-setup must commit its admin URL exactly once/);
+  refused(ext.externalTextProblems(inWorkerEnv(EXT, `${ext.EXT_ADMIN_URL_LINE}\n`)), /db-setup must commit its admin URL exactly once/);
+  // The transform turns production's line into the external one.
+  assert.ok(ext.transformProductionText(PROD).split('\n').includes(ext.EXT_ADMIN_URL_LINE));
 });
 
 test('DENIAL 3.4: the bundled superuser URL and its password never appear in the external file', () => {
@@ -161,7 +177,10 @@ test('DENIAL (rendered model): a db, another network, a bundled-db volume or mou
   assert.ok(base.services['db-setup']);
   let m = clone();
   m.services.db = { image: 'postgres' };
-  refused(ext.externalModelProblems(m), /renders services \[db, db-harden/);
+  refused(ext.externalModelProblems(m), /renders services \[db, db-setup, rab-api, rab-redis, rab-worker\] \(exactly db-setup, rab-api, rab-redis, rab-worker\)/);
+  m = clone();
+  m.services['db-harden'] = { image: 'x', environment: { CREWFLOW_BUNDLED_DB: '0' } };
+  refused(ext.externalModelProblems(m), /renders services \[db-harden, db-setup, rab-api, rab-redis, rab-worker\]/);
   m = clone();
   m.networks = { ...(m.networks ?? {}), 'crewflow-db': { internal: true } };
   refused(ext.externalModelProblems(m), /renders networks crewflow-db/);
@@ -171,7 +190,7 @@ test('DENIAL (rendered model): a db, another network, a bundled-db volume or mou
   m = clone();
   m.volumes = { ...(m.volumes ?? {}), 'crewflow-db-ca': { name: 'rab-production_crewflow-db-ca' } };
   refused(ext.externalModelProblems(m), /renders the bundled-db volumes crewflow-db-ca/);
-  for (const svc of ['db-setup', 'db-harden', 'rab-api', 'rab-worker']) {
+  for (const svc of ['db-setup', 'rab-api', 'rab-worker']) {
     m = clone();
     m.services[svc].volumes = [...(m.services[svc].volumes ?? []), { type: 'volume', source: 'crewflow-db-ca', target: '/run/crewflow/db-ca', read_only: true }];
     refused(ext.externalModelProblems(m), new RegExp(`${svc} mounts a bundled-db volume`));
@@ -179,7 +198,7 @@ test('DENIAL (rendered model): a db, another network, a bundled-db volume or mou
     m.services[svc].volumes = [...(m.services[svc].volumes ?? []), { type: 'bind', source: '/srv/ca', target: '/run/crewflow/db-ca' }];
     refused(ext.externalModelProblems(m), new RegExp(`${svc} mounts a bundled-db volume`));
   }
-  for (const svc of ['db-setup', 'db-harden']) {
+  for (const svc of ['db-setup']) {
     m = clone();
     m.services[svc].environment.CREWFLOW_BUNDLED_DB = '1';
     refused(ext.externalModelProblems(m), new RegExp(`${svc} renders CREWFLOW_BUNDLED_DB other than 0`));
@@ -197,11 +216,11 @@ test('DENIAL (rendered model): a db, another network, a bundled-db volume or mou
   }
   m = clone();
   delete m.services['rab-redis'];
-  refused(ext.externalModelProblems(m), /renders services \[db-harden, db-setup, rab-api, rab-worker\]/);
+  refused(ext.externalModelProblems(m), /renders services \[db-setup, rab-api, rab-worker\]/);
   // The operator cannot switch the bundled db back on from the environment: the pin is a literal.
   const on = renderInterpolated(EXT, { CREWFLOW_BUNDLED_DB: '1' });
   assert.equal(on.services['db-setup'].environment.CREWFLOW_BUNDLED_DB, '0');
-  assert.equal(on.services['db-harden'].environment.CREWFLOW_BUNDLED_DB, '0');
+  assert.ok(!on.services['db-harden'], 'db-harden is retired (H250)');
 });
 
 test('committedExternalTextProblems fails when a file is missing', () => {

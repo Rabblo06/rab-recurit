@@ -131,21 +131,24 @@ test('DENIAL (rendered): a file that reads .env.ops, or re-adds rab-ops under th
   }
 });
 
-// DB-SETUP (owner decisions D1 a / D4, T-2): the bundled db's superuser password is a compose interpolation value only.
-test('DB-SETUP: the bundled db password may appear only as db POSTGRES_PASSWORD and db-setup\'s bundled admin URL (CREWFLOW_BUNDLED_DB_ADMIN_URL, or dev/QA PG_ADMIN_URL); no service has a PG_DATABASE_PASSWORD variable', () => {
+// DB-SETUP (owner decisions D1 a / D4, T-2; H250): the bundled db's superuser password is a compose interpolation value only.
+test('DB-SETUP (H250): the bundled db password may appear only as db POSTGRES_PASSWORD and db-setup\'s bundled admin PG_DATABASE_URL; no service has a PG_DATABASE_PASSWORD variable', () => {
   const { dbPasswordChecks, DB_SENTINEL_PASSWORD } = require('./compose-credential-isolation.cjs');
   const adminUrl = `postgresql://postgres:${DB_SENTINEL_PASSWORD}@db:5432/crewflow`;
-  const ok = { ...clean(), db: { environment: { POSTGRES_USER: 'postgres', POSTGRES_PASSWORD: DB_SENTINEL_PASSWORD } }, 'db-setup': { environment: { CREWFLOW_BUNDLED_DB_ADMIN_URL: adminUrl } } };
+  // H250: db-setup's one admin URL input is PG_DATABASE_URL, in production (the bundled default) and in dev / QA alike.
+  const ok = { ...clean(), db: { environment: { POSTGRES_USER: 'postgres', POSTGRES_PASSWORD: DB_SENTINEL_PASSWORD } }, 'db-setup': { environment: { PG_DATABASE_URL: adminUrl } } };
   assert.deepEqual(failed(dbPasswordChecks(REL, ok)), []);
-  const devQa = { ...clean(), db: ok.db, 'db-setup': { environment: { PG_ADMIN_URL: adminUrl } } };
-  assert.deepEqual(failed(dbPasswordChecks(REL, devQa)), []);
-  // PR #125 option A + PG_ADMIN_URL: rab-api / rab-worker never carry it (not as PG_DATABASE_URL, not as PG_ADMIN_URL);
-  // db-setup never as PG_DATABASE_URL (only ever the crewflow_owner login).
-  for (const [svc, key] of [['rab-api', 'PG_DATABASE_URL'], ['rab-worker', 'PG_DATABASE_URL'], ['rab-api', 'PG_ADMIN_URL'], ['rab-worker', 'PG_ADMIN_URL'], ['rab-worker', 'X'], ['rab-redis', 'Y'], ['db', 'OTHER'], ['db-setup', 'OTHER'], ['db-setup', 'PG_DATABASE_URL']]) {
+  const label = (svc, key) => new RegExp(`${svc} carries the bundled db's password only as db's POSTGRES_PASSWORD or db-setup's bundled admin PG_DATABASE_URL \\(found in ${key}\\)`);
+  // rab-api / rab-worker never carry it (not as PG_DATABASE_URL, not as PG_ADMIN_URL); db-setup only as PG_DATABASE_URL: the
+  // retired CREWFLOW_BUNDLED_DB_ADMIN_URL / PG_ADMIN_URL names are refused on db-setup too; the retired db-harden has none.
+  for (const [svc, key] of [['rab-api', 'PG_DATABASE_URL'], ['rab-worker', 'PG_DATABASE_URL'], ['rab-api', 'PG_ADMIN_URL'], ['rab-worker', 'PG_ADMIN_URL'], ['rab-worker', 'X'], ['rab-redis', 'Y'], ['db', 'OTHER'], ['db-setup', 'OTHER'], ['db-setup', 'PG_ADMIN_URL'], ['db-setup', 'CREWFLOW_BUNDLED_DB_ADMIN_URL']]) {
     const m = structuredClone(ok);
     m[svc].environment = { ...(m[svc].environment ?? {}), [key]: adminUrl };
-    refused(dbPasswordChecks(REL, m), new RegExp(`${svc} carries the bundled db's password only as db's POSTGRES_PASSWORD or the bundled admin URL of db-setup \\/ db-harden \\(found in ${key}\\)`));
+    refused(dbPasswordChecks(REL, m), label(svc, key));
   }
+  const h = structuredClone(ok);
+  h['db-harden'] = { environment: { PG_DATABASE_URL: adminUrl } };
+  refused(dbPasswordChecks(REL, h), label('db-harden', 'PG_DATABASE_URL'));
   // Outside the environment (a health check, a label): refused in every service, db-setup included.
   for (const svc of ['rab-api', 'rab-worker', 'db-setup']) {
     const m = structuredClone(ok);
@@ -194,17 +197,12 @@ for (const file of ['docker-compose.production.yml', 'docker-compose.image.yml']
       const copy = path.join(dir, file);
       fs.writeFileSync(copy, withMaintService(file));
       // docker-compose.image.yml interpolates these; production.yml takes its values from the gate's own dummies.
-      const prev = { ...process.env };
-      Object.assign(process.env, { CREWFLOW_SECRETS_DIR: dir.split(path.sep).join('/'), CREWFLOW_PG_CA_FILE: '/etc/crewflow/pg-ca.crt', CREWFLOW_REDIS_IMAGE: `redis@sha256:${'0'.repeat(64)}`, CREWFLOW_REDIS_CONF: '/etc/crewflow/redis.conf' });
+      // render() strips this machine's CREWFLOW_* variables, so they are passed through its extraEnv seam.
+      const extraEnv = { CREWFLOW_SECRETS_DIR: dir.split(path.sep).join('/'), CREWFLOW_PG_CA_FILE: '/etc/crewflow/pg-ca.crt', CREWFLOW_REDIS_IMAGE: `redis@sha256:${'0'.repeat(64)}`, CREWFLOW_REDIS_CONF: '/etc/crewflow/redis.conf' };
       fs.writeFileSync(path.join(dir, 'database.env'), '');
       fs.writeFileSync(path.join(dir, 'runtime.env'), '');
-      let model;
-      try {
-        // render() plants the sentinel .env.ops in its throw-away project and enables every profile.
-        model = render(path.relative(repo, copy));
-      } finally {
-        for (const k of Object.keys(process.env)) if (!(k in prev)) delete process.env[k];
-      }
+      // render() plants the sentinel .env.ops in its throw-away project and enables every profile.
+      const model = render(path.relative(repo, copy), execFileSync, extraEnv);
       const rel = path.relative(repo, copy);
       // X1.9: the env_file names are always read (a missing parser throws here and fails the test, never a skip).
       const raw = rawEnvFiles(rel);
