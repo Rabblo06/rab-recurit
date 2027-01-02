@@ -6,7 +6,7 @@
  * (owner decision 2026-11-18, Twenty's way: rab-api and rab-worker read PG_DATABASE_URL, the crewflow_owner URL, from their
  * environment; only db-setup holds an admin login; there is no target file, password file, setup volume or derive step).
  *
- * Runs the REAL scripts with the image's shell (BusyBox sh in node:24-alpine, same base as the production image) inside a
+ * Runs the REAL scripts with the image's shell (BusyBox sh in node:26.15.1-alpine3.24, the production base image by digest) inside a
  * throwaway container per case. Every node entrypoint they could call is replaced by a stub mounted at its real path,
  * INCLUDING the migration entrypoints (setup-db.js, deploy-prepare.js, the retired prestart-migrate.js) and the
  * bootstrap-admin command, so the tests prove the API start never runs any of them. No database, no network, no secrets.
@@ -19,7 +19,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const IMAGE = 'node:24-alpine';
+// The production base exactly (packages/rab-docker/rab/Dockerfile, all three FROM lines): keep in step.
+const IMAGE = 'node:26.15.1-alpine3.24@sha256:dd6f241b9c59c6b93629e3b597f4581a834bce342b9834a68cd6cb264abe113f';
 const PRESTART = path.resolve(__dirname, '..', 'api-prestart.sh');
 const START = path.resolve(__dirname, '..', 'start.sh');
 const WORKER_START = path.resolve(__dirname, '..', 'worker-start.sh');
@@ -72,7 +73,7 @@ const STUBS = {
   workermain: '/app/packages/rab-worker/dist/main.js',
 };
 for (const name of Object.keys(STUBS)) fs.writeFileSync(path.join(stubs, `${name}.js`), stub(name));
-// DB-SETUP PID 1: the image's tini (node:24-alpine has none). Like the real one it stays the process it was exec'd as (PID 1
+// DB-SETUP PID 1: the image's tini (the node alpine base has none). Like the real one it stays the process it was exec'd as (PID 1
 // when the script was PID 1), runs its arguments as a CHILD, forwards TERM/INT and exits with the child's status; it
 // reports whether the ADMIN sentinel is in its own kernel environment (the value is never printed).
 const TINI = '/sbin/tini';

@@ -254,7 +254,7 @@ RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
   && test -z "$(ls -d /opt/yarn-v* 2>/dev/null)" \
   && for b in npm npx corepack yarn yarnpkg pnpm pnpx; do if command -v "$b" >/dev/null 2>&1; then echo "FATAL: package manager $b in the runtime image"; exit 1; fi; done
 # H1: application code and dependencies are ROOT-owned and not group/other-writable (COPY's default owner is 0:0). The
-# runtime user `node` (uid/gid 1000, shipped by node:24-alpine) can read and execute them but never rewrite them, so a
+# runtime user `node` (uid/gid 1000, shipped by the node alpine base) can read and execute them but never rewrite them, so a
 # compromised process cannot persist by editing code it later re-imports. Only /app/storage (below) is writable by it.
 # O1: the API and the Worker share this one tree. The Worker-only packages (the native PDF renderer's closure) are the
 # worker-modules DELTA, copied on top of the API's production tree; they are present in the API's filesystem but never
@@ -296,7 +296,7 @@ COPY --chown=root:root --chmod=0444 packages/rab-docker/rab/worker-bundle/worker
 # directory under /app the runtime user owns (0750). Then fail the build unless everything else under /app is root-owned,
 # not group/other-writable, and free of compiled tests (symlinks are skipped: their own mode bits are meaningless).
 # Security review H1-M1: Node's CommonJS loader also searches $HOME/.node_modules and $HOME/.node_libraries
-# (require('module').globalPaths), and node:24-alpine ships /home/node owned by node (2755). A process running as node
+# (require('module').globalPaths), and the node alpine base ships /home/node owned by node (2755). A process running as node
 # could plant e.g. $HOME/.node_modules/pg-native, which TypeORM's Postgres driver tries to load on every start: persistent
 # code execution after a restart. /home/node therefore becomes root-owned 0555 (nothing at runtime writes HOME: no npm or
 # yarn, no browser; the Worker runs with HOME=/nonexistent from compose). The module-paths gate after `USER node` below
