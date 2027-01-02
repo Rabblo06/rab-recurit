@@ -28,7 +28,7 @@ export const EMAIL_QUEUE_JOB_OPTIONS = Object.freeze(bullmqJobOptionsOf(EMAIL_QU
  * tickets and go out ahead of every backlog (fair-queue.ts URGENT_PRIORITY). A FIXED allow-list in code, never a value
  * from a client or a row the client wrote: outbox job types whose email carries a short-lived link or tells the owner of
  * an account that its credentials changed, plus two named security notifications that share the NOTIFICATION job type
- * (their callers name them; `mfa-security-notice.service.ts`, `email-change.service.ts`, `own-email-change.service.ts`).
+ * (their callers name them; the auth module's MFA security notice, `email-change.service.ts`, `own-email-change.service.ts`).
  * Anything else (NOTIFICATION, WELCOME, ACCOUNT_SUSPENDED, report emails) stays fair.
  */
 export const URGENT_EMAIL_KINDS: ReadonlySet<string> = new Set<string>([
