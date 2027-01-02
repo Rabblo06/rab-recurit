@@ -1,0 +1,4 @@
+# ci-upgrade-with-data: the commits production runs. Each full 40-hex commit sha below (one per line, optional `# note`)
+# adds one more upgrade leg: that commit's database, seeded by that commit's code, upgraded to the PR's commit.
+# EMPTY until the first production deploy (no production database exists yet). The owner confirms this list; update it in
+# the same PR as each production deploy, and keep the oldest version production may still be upgraded from.
