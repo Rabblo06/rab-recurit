@@ -5,6 +5,7 @@ import { TOKEN_BUCKET_SCRIPT } from '../../rate-limit/token-bucket';
 import {
   LIMITER_EMAIL_KEY_SQL,
   LoginAttemptLimiterService,
+  REFRESH_REFUSED_TOKEN_IP_SCOPE,
   REFRESH_UNVERIFIED_IP_SCOPE,
   REFRESH_USER_IP_SCOPE,
   limiterEmailIdentifier,
@@ -426,6 +427,8 @@ describe('LoginAttemptLimiterService — Twenty sign-in buckets', () => {
   describe('H243: sign-in renewal buckets (venue Wi-Fi)', () => {
     const USER_A = '00000000-0000-4000-8000-00000000000a';
     const USER_B = '00000000-0000-4000-8000-00000000000b';
+    const TOKEN_HASH = 'a'.repeat(64);
+    const OTHER_TOKEN_HASH = 'b'.repeat(64);
 
     it('defaults: 5 per 60 s per (address, user) and 5 per 60 s per address for unverified renewals', () => {
       expect(defaults.AUTH_REFRESH_USER_IP_BURST).toBe(5);
@@ -476,7 +479,7 @@ describe('LoginAttemptLimiterService — Twenty sign-in buckets', () => {
       await limiter.chargeUnverifiedRefresh('203.0.113.9');
       for (const n of [0, 1]) {
         const [key] = evalCall(client, n).keys;
-        expect(key).toMatch(/^crewflow:test:login-rate:refresh-(user|unverified)-ip:[0-9a-f]{64}$/);
+        expect(key).toMatch(/^crewflow:test:login-rate:refresh-(user|unverified|refused-token)-ip:[0-9a-f]{64}$/);
         expect(key).not.toContain(USER_A);
         expect(key).not.toContain('203.0.113.9');
       }
@@ -496,14 +499,49 @@ describe('LoginAttemptLimiterService — Twenty sign-in buckets', () => {
       expect(unverified).toEqual(user);
     });
 
-    it('a matched token that is then refused gives the user token back and charges the unverified bucket (two calls, refund first)', async () => {
+    it('a matched token that is then refused gives the user token back and charges THAT token\'s bucket at the address (two calls, refund first)', async () => {
       const { limiter, client } = make();
-      await limiter.refuseMatchedRefresh(USER_A, '203.0.113.9');
+      await limiter.refuseMatchedRefresh(USER_A, TOKEN_HASH, '203.0.113.9');
       expect(client.eval).toHaveBeenCalledTimes(2);
       expect(evalCall(client, 0).keys).toEqual([limiter.keyFor(REFRESH_USER_IP_SCOPE, `${USER_A}\n203.0.113.9`)]);
       expect(evalCall(client, 0).specs).toEqual([{ capacity: 5, windowMs: 60_000, cost: -1 }]);
-      expect(evalCall(client, 1).keys).toEqual([limiter.keyFor(REFRESH_UNVERIFIED_IP_SCOPE, '203.0.113.9')]);
+      expect(evalCall(client, 1).keys).toEqual([limiter.keyFor(REFRESH_REFUSED_TOKEN_IP_SCOPE, `${TOKEN_HASH}\n203.0.113.9`)]);
       expect(evalCall(client, 1).specs).toEqual([{ capacity: 5, windowMs: 60_000, cost: 1 }]);
+    });
+
+    it('#654 review M2 (denial): a refused real token never charges the per-address unknown-value bucket, and two refused tokens never share a bucket', async () => {
+      const { limiter, client } = make();
+      await limiter.refuseMatchedRefresh(USER_A, TOKEN_HASH, '203.0.113.9');
+      await limiter.refuseMatchedRefresh(USER_A, OTHER_TOKEN_HASH, '203.0.113.9');
+      await limiter.chargeUnverifiedRefresh('203.0.113.9');
+      const charged = [1, 3, 4].map((n) => evalCall(client, n).keys[0]);
+      expect(new Set(charged).size).toBe(3);
+      expect(charged.slice(0, 2)).not.toContain(limiter.keyFor(REFRESH_UNVERIFIED_IP_SCOPE, '203.0.113.9'));
+      expect(charged[0]).not.toContain(TOKEN_HASH); // the stored hash is hashed again into the key, never written as is
+      // The refused-token bucket groups an IPv6 /64 like the others.
+      await limiter.refuseMatchedRefresh(USER_A, TOKEN_HASH, '2001:db8:4:7::1');
+      await limiter.refuseMatchedRefresh(USER_A, TOKEN_HASH, '2001:db8:4:7::2');
+      expect(evalCall(client, 8).keys).toEqual(evalCall(client, 6).keys);
+    });
+
+    it('a refused token whose own bucket is short answers the same 429 REFRESH_RATE_LIMITED, after the person\'s refund was written', async () => {
+      const replies = [[1, 0, 0], [0, 1, 7_000]];
+      const { limiter, client } = make({ evalImpl: async () => replies.shift() });
+      const result = await outcome(limiter.refuseMatchedRefresh(USER_A, TOKEN_HASH, '203.0.113.9'));
+      expect(result.status).toBe(429);
+      expect(result.body).toMatchObject({ code: 'REFRESH_RATE_LIMITED', retryAfter: 7 });
+      expect(evalCall(client, 0).specs).toEqual([{ capacity: 5, windowMs: 60_000, cost: -1 }]);
+    });
+
+    it('#654 review I3: Redis failing on either half of the refused-token path is a 503 (the refund or the charge)', async () => {
+      jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+      for (const failAt of [0, 1]) {
+        let n = 0;
+        const { limiter } = make({ evalImpl: async () => (n++ === failAt ? Promise.reject(new Error('Connection is closed.')) : [1, 0, 0]) });
+        const result = await outcome(limiter.refuseMatchedRefresh(USER_A, TOKEN_HASH, '203.0.113.9'));
+        expect(result.status).toBe(503);
+        expect(result.body).toMatchObject({ code: 'RATE_LIMIT_UNAVAILABLE', retryAfter: 5 });
+      }
     });
 
     it('fail closed: a Redis error or an unexpected reply refuses every renewal path with 503 RATE_LIMIT_UNAVAILABLE (retryAfter 5)', async () => {
@@ -513,7 +551,7 @@ describe('LoginAttemptLimiterService — Twenty sign-in buckets', () => {
         for (const run of [
           () => limiter.admitRefresh(USER_A, '203.0.113.9'),
           () => limiter.chargeUnverifiedRefresh('203.0.113.9'),
-          () => limiter.refuseMatchedRefresh(USER_A, '203.0.113.9'),
+          () => limiter.refuseMatchedRefresh(USER_A, TOKEN_HASH, '203.0.113.9'),
         ]) {
           const result = await outcome(run());
           expect(result.status).toBe(503);
@@ -528,7 +566,7 @@ describe('LoginAttemptLimiterService — Twenty sign-in buckets', () => {
         const { limiter, client } = make();
         await limiter.admitRefresh(USER_A, '203.0.113.9');
         await limiter.chargeUnverifiedRefresh('203.0.113.9');
-        await limiter.refuseMatchedRefresh(USER_A, '203.0.113.9');
+        await limiter.refuseMatchedRefresh(USER_A, TOKEN_HASH, '203.0.113.9');
         expect(client.eval).not.toHaveBeenCalled();
       } finally {
         process.env.RAB_DISABLE_RATE_LIMIT = 'false';

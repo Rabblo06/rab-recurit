@@ -49,6 +49,8 @@ describeIfDb('H243 sign-in renewal on venue Wi-Fi: per address + user, unverifie
   /** Each staff member's mobile sign-in tokens; two sessions for `twoSessions`. */
   const staff: Array<TestIdentity & { tokens: { accessToken: string; refreshToken: string } }> = [];
   let twoSessions: { first: { accessToken: string; refreshToken: string }; second: { accessToken: string; refreshToken: string } };
+  /** #654 review M2: one more session of another person, signed out during its test. */
+  let signedOutLater: { accessToken: string; refreshToken: string };
 
   let lastOctet = 10;
   /** A fresh documentation address per test, so no bucket is shared with another test. */
@@ -97,6 +99,7 @@ describeIfDb('H243 sign-in renewal on venue Wi-Fi: per address + user, unverifie
     }
     const person = await factory.createStaff(seeded.organisation, { owner: manager, label: 'h243two' });
     twoSessions = { first: await factory.loginTokens(person), second: await factory.loginTokens(person) };
+    signedOutLater = await factory.loginTokens(await factory.createStaff(seeded.organisation, { owner: manager, label: 'h243m2' }));
 
     await clearLoginLimiterState(authRedis.client);
     await clearThrottleState(throttlerRedis);
@@ -149,7 +152,7 @@ describeIfDb('H243 sign-in renewal on venue Wi-Fi: per address + user, unverifie
     expect((await refresh(`${prefix}::99`, staff[0]!.tokens.refreshToken)).status).toBe(200);
   });
 
-  it('abuse: a dead (signed-out) token spends the address\'s unverified budget, never the real person\'s; their live session still renews', async () => {
+  it('abuse: a dead (signed-out) token spends its own budget at the address, never the real person\'s; their live session still renews', async () => {
     const ip = freshIp();
     const out = await request(app.getHttpServer())
       .post('/rest/v1/auth/logout')
@@ -161,6 +164,25 @@ describeIfDb('H243 sign-in renewal on venue Wi-Fi: per address + user, unverifie
     expect((await refresh(ip, twoSessions.first.refreshToken)).status).toBe(429);
     // Same person, same address, their other (live) session: the dead token's attempts were given back to them.
     for (let i = 0; i < BURST; i++) expect((await refresh(ip, twoSessions.second.refreshToken)).status).toBe(200);
+  });
+
+  it('#654 review M2: a junk sender emptying the address\'s unknown-value budget never turns a signed-out phone\'s 401 into a 429; that token backs off on its own', async () => {
+    const ip = freshIp();
+    for (let i = 0; i < BURST; i++) expect((await refresh(ip, junk())).status).toBe(401);
+    expect((await refresh(ip, junk())).status).toBe(429); // the unknown-value budget at this address is now empty
+    const out = await request(app.getHttpServer())
+      .post('/rest/v1/auth/logout')
+      .set('Authorization', `Bearer ${signedOutLater.accessToken}`)
+      .set('X-Client-Platform', 'mobile')
+      .send({ refreshToken: signedOutLater.refreshToken });
+    expect(out.status).toBe(204);
+    // The phone whose session ended gets its 401 ("sign in again"), not the junk sender's 429.
+    expect((await refresh(ip, signedOutLater.refreshToken)).status).toBe(401);
+    // The same signed-out token used 6 times in all: the 6th is 429 (its own bucket, 5 a minute).
+    for (let i = 2; i <= BURST; i++) expect((await refresh(ip, signedOutLater.refreshToken)).status).toBe(401);
+    const sixth = await refresh(ip, signedOutLater.refreshToken);
+    expect(sixth.status).toBe(429);
+    expect(sixth.body).toMatchObject({ code: 'REFRESH_RATE_LIMITED' });
   });
 
   it('abuse: the address ceiling (600 a minute) answers before any database read — even a valid token gets 429 and no lookup runs', async () => {

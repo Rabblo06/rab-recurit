@@ -1,5 +1,6 @@
 import { BadRequestException, HttpException, ServiceUnavailableException } from '@nestjs/common';
 import { PasswordResetTokenPurpose } from '@rab/shared';
+import { createHash } from 'node:crypto';
 import { EntityManager } from 'typeorm';
 
 import { Organisation, User } from '../../../../modules/identity/entities';
@@ -54,6 +55,8 @@ function harness(
     lookupMiss?: boolean;
     /** H243: what the renewal limiter's admitRefresh does (default: admits). */
     admitRefresh?: () => Promise<void>;
+    /** H243 / #654 review I3: what refuseMatchedRefresh does (default: nothing). */
+    refuseMatchedRefresh?: () => Promise<void>;
   } = {},
 ) {
   const roles = opts.roles ?? ['staff'];
@@ -212,7 +215,10 @@ function harness(
       if (opts.admitRefresh) await opts.admitRefresh();
     }),
     chargeUnverifiedRefresh: jest.fn(async (...args: unknown[]) => record('chargeUnverifiedRefresh')(...args)),
-    refuseMatchedRefresh: jest.fn(async (...args: unknown[]) => record('refuseMatchedRefresh')(...args)),
+    refuseMatchedRefresh: jest.fn(async (...args: unknown[]) => {
+      record('refuseMatchedRefresh')(...args);
+      if (opts.refuseMatchedRefresh) await opts.refuseMatchedRefresh();
+    }),
   };
   const auth = new AuthService(
     dataSource as never,
@@ -295,6 +301,7 @@ describe('auth flows never ask the pool for a second connection while holding on
 
   describe('H243: the sign-in renewal limit (venue Wi-Fi)', () => {
     const meta = { userAgent: 'jest', ip: '203.0.113.9' } as never;
+    const PRESENTED_HASH = createHash('sha256').update('presented-refresh-token').digest('hex');
 
     it('a matched token is charged ONCE per (address, the row\'s user), after the lookup, before any transaction or renewal', async () => {
       const h = harness();
@@ -325,13 +332,33 @@ describe('auth flows never ask the pool for a second connection while holding on
       expect(h.tenantContext.runInTenantContext).not.toHaveBeenCalled();
     });
 
-    it('denial: a matched token that is then refused (suspended organisation) gives the user token back and charges the unverified bucket', async () => {
+    it('denial: a matched token that is then refused (suspended organisation, 401) gives the user token back and charges that token\'s own bucket', async () => {
       const h = harness({ orgSuspended: true });
       await expect(h.auth.refresh('presented-refresh-token', meta)).rejects.toThrow('This organisation has been suspended');
       expect(h.limiterCalls.map((c) => [c.call, c.args, c.inTransaction])).toEqual([
         ['admitRefresh', [USER, '203.0.113.9'], false],
-        ['refuseMatchedRefresh', [USER, '203.0.113.9'], false],
+        // #654 review M2: the stored token hash (never the token) keys the refused token's own bucket.
+        ['refuseMatchedRefresh', [USER, PRESENTED_HASH, '203.0.113.9'], false],
       ]);
+    });
+
+    it('#654 review I3: the 403 path (wrong application) also refunds and charges the refused token, and never renews', async () => {
+      const h = harness();
+      await expect(h.auth.refresh('presented-refresh-token', meta, 'manager_web')).rejects.toMatchObject({ status: 403 });
+      expect(h.limiterCalls.map((c) => [c.call, c.args])).toEqual([
+        ['admitRefresh', [USER, '203.0.113.9']],
+        ['refuseMatchedRefresh', [USER, PRESENTED_HASH, '203.0.113.9']],
+      ]);
+      expect(h.transactions()).toBe(1); // the pre-check only: renew() never ran
+    });
+
+    it('#654 review I3: Redis down inside refuseMatchedRefresh answers the 503 (fail closed), never the refusal, and renews nothing', async () => {
+      const unavailable = new ServiceUnavailableException({ code: 'RATE_LIMIT_UNAVAILABLE', retryAfter: 5 });
+      const h = harness({ refuseMatchedRefresh: async () => Promise.reject(unavailable) });
+      await expect(h.auth.refresh('presented-refresh-token', meta, 'manager_web')).rejects.toBe(unavailable);
+      expect(h.transactions()).toBe(1);
+      expect(h.manager.insert).not.toHaveBeenCalled();
+      expect(h.manager.update).not.toHaveBeenCalled();
     });
   });
 

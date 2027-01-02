@@ -1529,7 +1529,8 @@ export class EnvironmentVariables {
    * refresh token matches a stored row counts per (client address, that row's user): a burst of
    * AUTH_REFRESH_USER_IP_BURST, refilling over AUTH_REFRESH_USER_IP_WINDOW_SECONDS — the 5 a minute one person on one
    * address always had. IPv6 counts by /64. Redis unavailable ⇒ the renewal fails closed with 503.
-   * Never looser than 5 per 60 s in any environment (a larger burst or a shorter window is refused at boot).
+   * Never looser than 5 per 60 s in any environment (a larger burst or a shorter window is refused at boot); the window
+   * is at most 3600 s.
    */
   @IsOptional()
   @Type(() => Number)
@@ -1542,6 +1543,8 @@ export class EnvironmentVariables {
   @Type(() => Number)
   @IsInt()
   @Min(60)
+  // #654 review I2: at most one hour, so a typo can never leave a bucket refilling for days.
+  @Max(3600)
   AUTH_REFRESH_USER_IP_WINDOW_SECONDS: number = 60;
 
   /**
@@ -1561,6 +1564,8 @@ export class EnvironmentVariables {
   @Type(() => Number)
   @IsInt()
   @Min(60)
+  // #654 review I2: at most one hour, so a typo can never leave a bucket refilling for days.
+  @Max(3600)
   AUTH_REFRESH_INVALID_IP_WINDOW_SECONDS: number = 60;
 
   // ── Wave 4 lane MFA: TOTP second factor, step-up, cross-host login handoff ──────────────────────────────────────────

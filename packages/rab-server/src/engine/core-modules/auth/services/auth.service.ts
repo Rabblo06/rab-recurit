@@ -849,7 +849,7 @@ export class AuthService {
     );
     // H243 (owner 2027-01-02 05:30, venue Wi-Fi): the renewal limit is decided HERE, after the one hash lookup the
     // renewal needs anyway (no extra query) and before any other work. The route's guard already capped this address at
-    // REFRESH_ADDRESS_CEILING before the lookup. A value that matches no row spends the address's unverified budget;
+    // REFRESH_ADDRESS_CEILING before the lookup. A value that matches no row spends the address's unknown-value budget;
     // a matched row spends (address, that row's user). Either limiter throws 429 or, Redis unavailable, 503.
     if (!org) {
       await this.loginLimiter.chargeUnverifiedRefresh(meta.ip);
@@ -860,10 +860,11 @@ export class AuthService {
       return await this.renewMatchedRefreshToken(refreshToken, tokenHash, org, meta, requestedTarget);
     } catch (error) {
       // H243: a matched token that is then refused (revoked, expired, suspended, deleted, wrong application) is not a
-      // verified renewal: the user's token is given back and the address's unverified budget pays instead, so a dead
-      // token buys nothing and cannot use up the real person's budget. A 429/503 from this replaces the refusal.
+      // verified renewal: the user's token is given back and THAT token's own bucket at this address pays instead (#654
+      // review M2: never the per-address unknown-value bucket, which a junk sender can keep empty), so a dead token buys
+      // nothing, cannot use up the real person's budget, and a signed-out phone gets its 401. A 429/503 replaces it.
       if (error instanceof HttpException && (error.getStatus() === 401 || error.getStatus() === 403)) {
-        await this.loginLimiter.refuseMatchedRefresh(org.userId, meta.ip);
+        await this.loginLimiter.refuseMatchedRefresh(org.userId, tokenHash, meta.ip);
       }
       throw error;
     }

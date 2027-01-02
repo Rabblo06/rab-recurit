@@ -272,7 +272,7 @@ describe('validate — wave 1 lane A security settings', () => {
   });
 
   // H243 (owner 2027-01-02): sign-in renewal buckets are 5 per 60 s each and can never be loosened in any environment.
-  it('renewal limits default to 5 per 60 s; a larger burst or a shorter window refuses to boot; stricter is accepted', () => {
+  it('renewal limits default to 5 per 60 s; a larger burst, a shorter window or a window over 3600 s refuses to boot; stricter is accepted', () => {
     const env = validate(validEnv);
     expect([env.AUTH_REFRESH_USER_IP_BURST, env.AUTH_REFRESH_USER_IP_WINDOW_SECONDS]).toEqual([5, 60]);
     expect([env.AUTH_REFRESH_INVALID_IP_BURST, env.AUTH_REFRESH_INVALID_IP_WINDOW_SECONDS]).toEqual([5, 60]);
@@ -283,11 +283,15 @@ describe('validate — wave 1 lane A security settings', () => {
       ['AUTH_REFRESH_INVALID_IP_BURST', '6'],
       ['AUTH_REFRESH_INVALID_IP_WINDOW_SECONDS', '30'],
       ['AUTH_REFRESH_INVALID_IP_BURST', 'many'],
+      // #654 review I2: a window longer than an hour refuses to boot too.
+      ['AUTH_REFRESH_USER_IP_WINDOW_SECONDS', '86400'],
+      ['AUTH_REFRESH_INVALID_IP_WINDOW_SECONDS', '3601'],
     ] as const) {
       expect(() => validate({ ...validEnv, [key]: value })).toThrow(/Invalid environment configuration/);
     }
     const strict = validate({ ...validEnv, AUTH_REFRESH_USER_IP_BURST: '3', AUTH_REFRESH_INVALID_IP_WINDOW_SECONDS: '300' });
     expect([strict.AUTH_REFRESH_USER_IP_BURST, strict.AUTH_REFRESH_INVALID_IP_WINDOW_SECONDS]).toEqual([3, 300]);
+    expect(validate({ ...validEnv, AUTH_REFRESH_USER_IP_WINDOW_SECONDS: '3600' }).AUTH_REFRESH_USER_IP_WINDOW_SECONDS).toBe(3600);
   });
 
   it('production refuses a login window shorter than Twenty\'s 900 s; longer is accepted, and other environments may shorten it', () => {
