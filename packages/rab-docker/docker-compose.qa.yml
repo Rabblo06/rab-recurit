@@ -9,13 +9,15 @@ name: rab-qa
 # TOPOLOGY: mirrors docker-compose.production.yml, built from source:
 #   - db: the bundled PostgreSQL, a VERBATIM copy of production's `db` (own CA, TLS-only SCRAM logins, non-root, internal
 #     network only, never published). compose-credential-isolation.cjs fails if the two renders ever differ.
-#   - db-setup: the one-shot setup (./db-setup.sh). The ONLY service with an admin login, PG_ADMIN_URL = the bundled db's
-#     superuser, PINNED (QA has no external-database mode). It creates crewflow_owner with the password inside its
-#     PG_DATABASE_URL (the pinned bundled crewflow_owner URL, from CREWFLOW_QA_DB_APP_PASSWORD) and writes no file.
-#   - server (rab-api): ./api-prestart.sh (PID 1) takes PG_DATABASE_URL, the SAME pinned crewflow_owner URL, migrates on
-#     start under the migration lock (approval mode none), registers the BullMQ job schedulers, then serves.
-#   - worker (rab-worker): ./worker-start.sh (PID 1), the same URL; never migrates, only consumes the schedulers, starts
-#     after a healthy server, provisions workspaces in-process at production's pinned 5 s.
+#   - db-setup: the one-shot setup (./db-setup.sh, H250). The ONLY service with an admin login, PG_DATABASE_URL = the
+#     bundled db's superuser, PINNED (QA has no external-database mode). It waits for the db, creates crewflow_owner with
+#     the password derived from APP_SECRET (QA_APP_SECRET), applies the migrations (approval mode none), removes
+#     CREATEROLE, checks the posture, writes the credential-free hand-over (crewflow-db-target volume) and exits 0.
+#   - server (rab-api): ./api-prestart.sh (PID 1) builds its crewflow_owner URL from the hand-over (read-only) and
+#     APP_SECRET, never migrates (DISABLE_DB_MIGRATIONS=true: exit 65 when the schema is behind), registers the BullMQ job
+#     schedulers, then serves. It never receives the admin URL and refuses one.
+#   - worker (rab-worker): ./worker-start.sh (PID 1), the same hand-over; never migrates, only consumes the schedulers,
+#     starts after db-setup succeeded and a healthy server, provisions workspaces in-process at production's pinned 5 s.
 #   - Redis (AOF + noeviction), and object storage through the S3 driver (MinIO stands in for R2, SSE header NONE as on
 #     R2). There is no shared volume between api and worker, as in production.
 #   - One schema per workspace, like every environment (Part C4: there is no HWS switch any more). Use fresh volumes: a
@@ -31,10 +33,9 @@ name: rab-qa
 #   CREWFLOW_QA_DB_PASSWORD   the bundled db's superuser (read by `db` on its volume's first start, and by db-setup's URL
 #                             only). HEX ONLY: it is interpolated unencoded into db-setup's admin URL. Not production's
 #                             variable name, so a value meant for one never configures the other.
-#   CREWFLOW_QA_DB_APP_PASSWORD  crewflow_owner's password (openssl rand -hex 32; HEX ONLY): interpolated into the
-#                             crewflow_owner URL db-setup, server and worker receive as PG_DATABASE_URL. Not production's
-#                             PG_DATABASE_APP_PASSWORD either.
-#   QA_APP_SECRET          QA-only application secret (32+ characters)
+#   QA_APP_SECRET          QA-only application secret (32+ characters): APP_SECRET of db-setup, server and worker (the
+#                             crewflow_owner password is derived from it, H250).
+#   CREWFLOW_QA_DB_APP_PASSWORD is retired (H250): delete it from .env.qa.local.
 # All are required (`:?`), so the stack fails closed without them. Passing `--env-file` also stops Compose from reading the
 # dev stack's packages/rab-docker/.env.
 #
@@ -270,9 +271,9 @@ services:
       echo bucket-ready"
 
   # ---------------------------------------------------------------------------
-  # db-setup — the one-shot database setup, as production's `db-setup` (mode a), built from source. The ONLY service with an
-  # admin login; both URLs PINNED to the bundled db. Runs on every `up`, writes no file, then exits; server starts only
-  # after it completed.
+  # db-setup — the one-shot database setup (H250), as production's `db-setup`, built from source. The ONLY service with an
+  # admin login, PINNED to the bundled db. Runs on every `up` (wait, ensure crewflow_owner, migrate, remove CREATEROLE,
+  # posture check, write the hand-over), then exits; server and worker start only after it completed successfully.
   # ---------------------------------------------------------------------------
   db-setup:
     build:
@@ -283,15 +284,18 @@ services:
     image: crewflow-qa/rab:local
     entrypoint: ['./db-setup.sh']
     environment:
-      # The bundled db's superuser: db-setup's admin URL (PG_ADMIN_URL, this service only; mode a of production, pinned).
-      PG_ADMIN_URL: postgresql://postgres:${CREWFLOW_QA_DB_PASSWORD:?set CREWFLOW_QA_DB_PASSWORD (hex only; see the header of docker-compose.qa.yml)}@db:5432/crewflow?sslmode=verify-full
-      # The crewflow_owner URL (pinned to the bundled db): db-setup creates crewflow_owner with its password; server and
-      # worker receive exactly this value.
-      PG_DATABASE_URL: postgresql://crewflow_owner:${CREWFLOW_QA_DB_APP_PASSWORD:?set CREWFLOW_QA_DB_APP_PASSWORD (hex only; see the header of docker-compose.qa.yml)}@db:5432/crewflow?sslmode=verify-full
+      # H250: the bundled db's superuser, db-setup's admin URL (THIS service only, pinned). server and worker never get it.
+      PG_DATABASE_URL: postgresql://postgres:${CREWFLOW_QA_DB_PASSWORD:?set CREWFLOW_QA_DB_PASSWORD (hex only; see the header of docker-compose.qa.yml)}@db:5432/crewflow?sslmode=verify-full
+      # The crewflow_owner password is derived from it: the SAME expression on db-setup, server and worker.
+      APP_SECRET: ${QA_APP_SECRET:?set QA_APP_SECRET (see the header of docker-compose.qa.yml)}
+      CREWFLOW_BUNDLED_DB: '1'
+      CREWFLOW_MIGRATION_APPROVAL_MODE: none
       NODE_ENV: development
       RAB_RUNTIME_ENV: development
     networks: [default, crewflow-db]
     volumes:
+      # H250: the hand-over (the database address only: no login, no password). Read-write HERE ONLY.
+      - crewflow-db-target:/run/crewflow/db-target
       - crewflow-db-ca:/run/crewflow/db-ca:ro
     depends_on:
       db:
@@ -303,12 +307,13 @@ services:
     cap_drop: [ALL]
     security_opt: ['no-new-privileges:true']
     pids_limit: 64
-    mem_limit: 256m
+    # The migrations run here since H250.
+    mem_limit: 768m
     cpus: 1
     stop_grace_period: 40s
 
-  # rab-api equivalent: migrates on start, registers the job schedulers, then serves. Its one database URL is the pinned
-  # crewflow_owner URL (db-setup's own value); no admin URL, no migration or command authority.
+  # rab-api equivalent: registers the job schedulers, then serves. Its one database URL is the crewflow_owner URL it builds
+  # from db-setup's hand-over and APP_SECRET (H250); no admin URL, no migration or command authority.
   server:
     build:
       context: ../..
@@ -320,12 +325,13 @@ services:
     environment:
       NODE_ENV: development
       RAB_RUNTIME_ENV: development
-      PG_DATABASE_URL: postgresql://crewflow_owner:${CREWFLOW_QA_DB_APP_PASSWORD:?set CREWFLOW_QA_DB_APP_PASSWORD (hex only; see the header of docker-compose.qa.yml)}@db:5432/crewflow?sslmode=verify-full
+      # H250: pinned "" (the entrypoint builds the crewflow_owner URL from the hand-over and refuses an admin URL).
+      PG_DATABASE_URL: ''
       # PG_ADMIN_URL pinned "" as on production's rab-api / rab-worker (owner decision L-2, review of PR #230).
       PG_ADMIN_URL: ''
       PG_EXPECTED_DATABASE_NAME: crewflow
-      CREWFLOW_MIGRATE_ON_START: 'true'
-      CREWFLOW_MIGRATION_APPROVAL_MODE: none
+      # H250: db-setup applies the migrations; the server never migrates (exit 65 when the schema is behind).
+      DISABLE_DB_MIGRATIONS: 'true'
       # The server registers the BullMQ job schedulers; the worker only consumes them (same value on both).
       WORKER_SCHEDULER: bullmq
       # Phase D (E-1): same value as the worker; event = this API's sessions NOTIFY the Worker. Default poll = no NOTIFY.
@@ -353,6 +359,7 @@ services:
       S3_FORCE_PATH_STYLE: 'true'
       S3_SERVER_SIDE_ENCRYPTION: NONE
     volumes:
+      - crewflow-db-target:/run/crewflow/db-target:ro
       - crewflow-db-ca:/run/crewflow/db-ca:ro
     networks: [default, crewflow-db]
     ports:
@@ -409,7 +416,8 @@ services:
     environment:
       NODE_ENV: development
       RAB_RUNTIME_ENV: development
-      PG_DATABASE_URL: postgresql://crewflow_owner:${CREWFLOW_QA_DB_APP_PASSWORD:?set CREWFLOW_QA_DB_APP_PASSWORD (hex only; see the header of docker-compose.qa.yml)}@db:5432/crewflow?sslmode=verify-full
+      # H250: pinned "" as on the server.
+      PG_DATABASE_URL: ''
       # PG_ADMIN_URL pinned "" as on production's rab-api / rab-worker (owner decision L-2, review of PR #230).
       PG_ADMIN_URL: ''
       PG_EXPECTED_DATABASE_NAME: crewflow
@@ -449,11 +457,12 @@ services:
       XDG_CACHE_HOME: /tmp/crewflow-jobs/.cache
       CREWFLOW_INSTANCE_HEALTH_FILE: /run/crewflow-health/jobs/heartbeat.json
     volumes:
+      - crewflow-db-target:/run/crewflow/db-target:ro
       - crewflow-db-ca:/run/crewflow/db-ca:ro
     networks: [default, crewflow-db]
     healthcheck:
-      # Jobs-only per-instance health (the provisioner role is off for this check only), as in production.
-      test: ['CMD', 'env', 'CREWFLOW_PROVISIONER_ENABLED=false', 'node', '/opt/crewflow-bundle/worker-bundle-health.cjs']
+      # Jobs-only per-instance health, as in production (this image's health script; no env prefix since H250).
+      test: ['CMD', 'node', '/opt/crewflow-bundle/worker-bundle-health.cjs']
       interval: 30s
       timeout: 10s
       retries: 3
@@ -461,6 +470,9 @@ services:
     depends_on:
       redis:
         condition: service_healthy
+      # H250: only after the one-shot setup succeeded.
+      db-setup:
+        condition: service_completed_successfully
       # API first, Worker after (like Twenty). restart: true makes Compose stop this Worker before it replaces the server.
       server:
         condition: service_healthy
@@ -503,6 +515,8 @@ volumes:
   # rab-qa-minio-data) are no longer named.
   crewflow-db-data:
   crewflow-db-ca:
+  # H250: db-setup's hand-over (one credential-free line); read-only in server and worker.
+  crewflow-db-target:
   crewflow-qa-redis-data:
   crewflow-qa-minio-data:
   rab-qa-front-node-modules:

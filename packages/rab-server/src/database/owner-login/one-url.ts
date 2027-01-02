@@ -85,6 +85,8 @@ export const ONE_URL_MESSAGES = Object.freeze({
   notSwapped: `${URL_LABEL} is your database's admin login (one-URL mode), but this process did not swap it for the derived crewflow_owner URL before resolving its database settings, so it would connect as the admin login. Run it through the API or Worker start (api-prestart.sh / worker-start.sh), or set PG_DATABASE_URL to the crewflow_owner URL. Value not shown. Refusing before connecting.`,
   // Security review of #493, L1: the source digest the start script carries in its own variable.
   sourceDigestMalformed: `${ONE_URL_SOURCE_DIGEST_ENV} must be the 64 lower-case hex characters the start script sets, and only beside the crewflow_owner URL it derived. Value not shown. Refusing before connecting.`,
+  // H250 (owner decision 2027-01-02 05:55): only the one-shot db-setup job (its migrate child) may hold the admin URL.
+  adminLoginInRuntime: `${URL_LABEL} is your database's admin login, but this process (the API, the Worker, the scheduler registration, the pending-migration check, db:doctor or the owner CLI) never receives the admin URL: only the one-shot db-setup job sets up the database with it (H250). Leave ${URL_LABEL} unset here: the start scripts build the crewflow_owner URL from the db-setup hand-over and APP_SECRET. Value not shown. Refusing before connecting.`,
 });
 
 const present = (env: Record<string, string | undefined>, name: string): string | undefined => {

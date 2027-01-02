@@ -271,15 +271,16 @@ COPY --from=build --chmod=0644 /app/packages/rab-emails/package.json ./packages/
 # Entry scripts are read+execute only (0555) and set in the COPY itself (no separate chmod layer). The API's command is
 # api-prestart.sh; start.sh is kept only as a forwarder to it. DB-SETUP: the deploy compose files make api-prestart.sh and
 # worker-start.sh the ENTRYPOINT of rab-api / rab-worker (PID 1), then `/sbin/tini -s -- node ...`. Owner decision
-# 2026-11-18 (Twenty's way): both read PG_DATABASE_URL, the crewflow_owner URL, from their environment; no credential file
-# or volume exists any more.
+# 2026-11-18 (Twenty's way): no credential file exists. H250 (2027-01-02, one db-setup job): db-setup hands the
+# CREDENTIAL-FREE database address to both through the crewflow-db-target volume (/run/crewflow/db-target, below); they
+# build the crewflow_owner URL from it and APP_SECRET.
 COPY --chmod=0555 packages/rab-docker/rab/api-prestart.sh ./api-prestart.sh
 COPY --chmod=0555 packages/rab-docker/rab/worker-start.sh ./worker-start.sh
-# PR #125 option A: the one-shot db-setup service's entrypoint (the only app-image service with the database admin URL).
+# The one-shot db-setup job's entrypoint (the only app-image service with the database admin URL; H250: one job, db-harden
+# is retired).
 COPY --chmod=0555 packages/rab-docker/rab/db-setup.sh ./db-setup.sh
 COPY --chmod=0555 packages/rab-docker/rab/start.sh ./start.sh
-# The Worker's per-instance jobs health check (compose: `env CREWFLOW_PROVISIONER_ENABLED=false node
-# /opt/crewflow-bundle/worker-bundle-health.cjs`), at the path every compose file and gate already uses. 0444 file, 0755
+# The Worker's per-instance jobs health check (compose: `node /opt/crewflow-bundle/worker-bundle-health.cjs`), at the path every compose file and gate already uses. 0444 file, 0755
 # directory (set below), root-owned: code the runtime user can read but never rewrite.
 COPY --chown=root:root --chmod=0444 packages/rab-docker/rab/worker-bundle/worker-bundle-health.cjs /opt/crewflow-bundle/
 # STORAGE_LOCAL_ROOT (default ./storage, i.e. /app/storage) is written at runtime, not copied in at build time: the one
@@ -293,20 +294,25 @@ COPY --chown=root:root --chmod=0444 packages/rab-docker/rab/worker-bundle/worker
 # proves no module search path is writable by the runtime user. No setuid/setgid file may remain.
 # The Worker's jobs directories exist as mount points (compose mounts a tmpfs on each): /tmp/crewflow-jobs (0700, 1000)
 # for its TMPDIR / XDG caches and /run/crewflow-health/jobs (0755, 1000) for its per-instance heartbeat.
+# H250: /run/crewflow/db-target (0755, 1000) is the mount point of the crewflow-db-target named volume; Docker copies this
+# ownership into the empty volume on its first mount, so db-setup (uid 1000) can write the hand-over and rab-api / rab-worker
+# mount it read-only.
 RUN set -eu; \
     mkdir -p /app/storage && chown node:node /app/storage && chmod 0750 /app/storage; \
     chown root:root /home/node && chmod 0555 /home/node; \
     chmod 0755 /opt/crewflow-bundle && test "$(stat -c %a /opt/crewflow-bundle/worker-bundle-health.cjs)" = 444; \
     test "$(id -u node)" = 1000; test "$(id -g node)" = 1000; \
-    mkdir -p /tmp/crewflow-jobs /run/crewflow-health/jobs; \
+    mkdir -p /tmp/crewflow-jobs /run/crewflow-health/jobs /run/crewflow/db-target; \
 \
-    chown 1000:1000 /tmp/crewflow-jobs /run/crewflow-health/jobs; \
+    chown 1000:1000 /tmp/crewflow-jobs /run/crewflow-health/jobs /run/crewflow/db-target; chmod 0755 /run/crewflow/db-target; \
     chmod 0700 /tmp/crewflow-jobs; chmod 0755 /run/crewflow-health /run/crewflow-health/jobs; \
     test -f /app/packages/rab-server/dist/main.js; \
     test -f /app/packages/rab-worker/dist/main.js; \
     test -f /app/packages/rab-server/dist/database/typeorm/workspace-schema/provision-workspace-schema.js; \
     test -f /app/packages/rab-server/dist/database/typeorm/scripts/owner-login/bootstrap-owner-login.js; \
     test -f /app/packages/rab-server/dist/database/typeorm/scripts/boot-refusal-wait.js; \
+    test -f /app/packages/rab-server/dist/database/typeorm/scripts/owner-login/write-db-target.js; \
+    test -f /app/packages/rab-server/dist/database/typeorm/scripts/owner-login/owner-url-from-target.js; \
     test ! -e /app/packages/rab-server/dist/database/typeorm/scripts/owner-login/derive-runtime-url.js; \
     ls /app/packages/rab-server/dist/database/typeorm/core/migrations/ | grep -Eq '^[0-9]{13}-[A-Za-z0-9]+\.js$'; \
     test "$(stat -c %a /app/db-setup.sh)" = 555; \
