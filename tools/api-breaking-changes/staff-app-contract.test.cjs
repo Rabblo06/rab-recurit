@@ -209,20 +209,59 @@ test('the scanner finds every call shape the app uses and normalises paths', () 
 
 test('app calls: a missing route, a wrong method, a route no phone may call, a stale known mismatch, too few calls', () => {
   const doc = mobileDoc();
-  const call = (method, p) => ({ method, path: p, raw: p, file: 'f.dart', line: 1 });
-  const none = {};
-  assert.deepEqual(c.mobileCallProblems(doc, [call('get', '/rest/v1/auth/me'), call('post', '/rest/v1/offers/{}/accept'), call('post', '/rest/v1/offers/{}/{}')], { known: none }), []);
-  assert.match(c.mobileCallProblems(doc, [call('get', '/rest/v1/auth/whoami')], { known: none })[0], /no route \/rest\/v1\/auth\/whoami/);
-  assert.match(c.mobileCallProblems(doc, [call('post', '/rest/v1/auth/me')], { known: none })[0], /the server has GET \/rest\/v1\/auth\/me, not POST/);
-  assert.match(c.mobileCallProblems(doc, [call('get', '/rest/v1/shifts')], { known: none })[0], /no @MobileApplication, so JwtAuthGuard refuses every mobile token/);
-  assert.deepEqual(c.mobileCallProblems(doc, [call('get', '/rest/v1/shifts')], { known: { 'GET /rest/v1/shifts': 'reported' } }), []);
-  assert.match(c.mobileCallProblems(doc, [call('get', '/rest/v1/auth/me')], { known: { 'GET /rest/v1/shifts': 'reported' } })[0], /names GET \/rest\/v1\/shifts, but no app call of it fails any more/);
-  assert.match(c.mobileCallProblems(doc, [], { known: none, minimumCalls: 5 })[0], /found 0 API calls/);
+  const call = (method, p, file = 'features/offers/f.dart') => ({ method, path: p, raw: p, file, line: 1 });
+  const none = { known: {}, actions: {} };
+  assert.deepEqual(c.mobileCallProblems(doc, [call('get', '/rest/v1/auth/me'), call('post', '/rest/v1/offers/{}/accept')], none), []);
+  assert.match(c.mobileCallProblems(doc, [call('get', '/rest/v1/auth/whoami')], none)[0], /no route \/rest\/v1\/auth\/whoami/);
+  assert.match(c.mobileCallProblems(doc, [call('post', '/rest/v1/auth/me')], none)[0], /the server has GET \/rest\/v1\/auth\/me, not POST/);
+  assert.match(c.mobileCallProblems(doc, [call('get', '/rest/v1/shifts')], none)[0], /no @MobileApplication naming staff_app/);
+  const refused = { 'GET /rest/v1/shifts': { kind: 'refused', reason: 'reported' } };
+  assert.deepEqual(c.mobileCallProblems(doc, [call('get', '/rest/v1/shifts')], { ...none, known: refused }), []);
+  assert.match(c.mobileCallProblems(doc, [call('get', '/rest/v1/auth/me')], { ...none, known: refused })[0], /names GET \/rest\/v1\/shifts \(refused\), but no app call of it fails that way/);
+  // A waiver covers only the failure it names: the route vanishing entirely is a new problem.
+  const gone = mobileDoc();
+  delete gone.paths['/rest/v1/shifts'];
+  const p = c.mobileCallProblems(gone, [call('get', '/rest/v1/shifts')], { ...none, known: refused });
+  assert.equal(p.length, 2);
+  assert.match(p[0], /no route \/rest\/v1\/shifts/);
+  assert.match(c.mobileCallProblems(doc, [], { ...none, minimumCalls: 5 })[0], /found 0 API calls/);
 });
 
-test('every known mismatch carries a reason', () => {
-  for (const [key, reason] of [...Object.entries(c.KNOWN_CALL_MISMATCHES), ...Object.entries(c.UNTYPED_IN_DOCUMENT)]) {
+test('app calls: the calling app must be named, by folder; the most specific route decides', () => {
+  const doc = mobileDoc();
+  doc.paths['/rest/v1/venue/only'] = { get: { security: [{ bearer: [] }], 'x-mobile-application': ['venue_manager_app'], responses: {} } };
+  doc.paths['/rest/v1/offers/{id}'] = { get: { security: [{ bearer: [] }], 'x-manager-application': true, responses: {} } };
+  const none = { known: {}, actions: {} };
+  const call = (method, p, file) => ({ method, path: p, raw: p, file, line: 1 });
+  assert.equal(c.appTargetOf('features/venue_manager/x.dart'), 'venue_manager_app');
+  assert.equal(c.appTargetOf('core/auth/auth_provider.dart'), 'staff_app');
+  assert.deepEqual(c.mobileCallProblems(doc, [call('get', '/rest/v1/venue/only', 'features/venue_manager/v.dart')], none), []);
+  assert.match(c.mobileCallProblems(doc, [call('get', '/rest/v1/venue/only', 'features/home/h.dart')], none)[0], /naming staff_app/);
+  // `/offers/mine` (literal) beats `/offers/{id}` (manager only); an interpolated `/offers/$id` hits `/offers/{id}` first.
+  assert.deepEqual(c.mobileCallProblems(doc, [call('get', '/rest/v1/offers/mine', 'features/offers/o.dart')], none), []);
+  assert.match(c.mobileCallProblems(doc, [call('get', '/rest/v1/offers/{}', 'features/offers/o.dart')], none)[0], /\/rest\/v1\/offers\/\{id\} has no @MobileApplication/);
+  assert.equal(c.matchScore('/rest/v1/offers/{}', '/rest/v1/offers/{id}'), 9);
+  assert.equal(c.matchScore('/rest/v1/offers/{}', '/rest/v1/offers/mine'), 8);
+  assert.equal(c.matchScore('/rest/v1/offers/x{}', '/rest/v1/offers/mine'), -1);
+});
+
+test('app calls: an interpolated action expands to the paths the app really sends; a stale expansion fails', () => {
+  const doc = mobileDoc();
+  doc.paths['/rest/v1/offers/{id}/withdraw'] = { post: { security: [{ bearer: [] }], 'x-manager-application': true, responses: {} } };
+  const call = { method: 'post', path: '/rest/v1/offers/{}/{}', raw: "/offers/$id/$action", file: 'features/offers/p.dart', line: 1 };
+  assert.match(c.mobileCallProblems(doc, [call], { known: {}, actions: {} })[0], /offers\/\{id\}\/withdraw has no @MobileApplication/);
+  assert.deepEqual(c.mobileCallProblems(doc, [call], { known: {}, actions: { 'POST /rest/v1/offers/{}/{}': ['/rest/v1/offers/{}/accept'] } }), []);
+  assert.match(c.mobileCallProblems(doc, [], { minimumCalls: 0, known: {}, actions: { 'POST /rest/v1/offers/{}/{}': ['/rest/v1/offers/{}/accept'] } }).join('\n'), /INTERPOLATED_ACTIONS names POST/);
+});
+
+test('every known mismatch carries its failure kind and a reason', () => {
+  for (const [key, waiver] of Object.entries(c.KNOWN_CALL_MISMATCHES)) {
     assert.match(key, /^(GET|POST|PUT|PATCH|DELETE) \/rest\/v1\//);
-    assert.ok(reason.length > 40, `${key}: give the reason and where it is tracked`);
+    assert.ok(['no-route', 'wrong-method', 'refused'].includes(waiver.kind), `${key}: kind`);
+    assert.ok(waiver.reason.length > 40, `${key}: give the reason and where it is tracked`);
+  }
+  for (const [key, reason] of Object.entries(c.UNTYPED_IN_DOCUMENT)) {
+    assert.match(key, /^(GET|POST|PUT|PATCH|DELETE) \/rest\/v1\//);
+    assert.ok(reason.length > 40, `${key}: give the reason`);
   }
 });

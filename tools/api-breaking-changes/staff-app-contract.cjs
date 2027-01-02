@@ -448,57 +448,105 @@ function scanMobileCalls(libDir) {
 }
 
 /**
- * Whether the app path reaches the document route, as Nest's router would match it: equal segments, an app `{}`
- * (interpolated) segment against anything, or any non-empty app segment against a route parameter `{name}`.
+ * How well the app path fits the document route, as Nest's router would match it, or -1 when it does not: an equal
+ * literal segment scores 2, an app `{}` (interpolated) segment against a route parameter 1, an app `{}` against a literal
+ * or an app literal against a route parameter 0.
  */
-const segmentsMatch = (appPath, docPath) => {
+function matchScore(appPath, docPath) {
   const a = appPath.split('/');
   const d = docPath.split('/');
-  return a.length === d.length && a.every((seg, i) => seg === d[i] || seg.includes('{}') || (seg !== '' && /^\{[^}]+\}$/.test(d[i])));
+  if (a.length !== d.length) return -1;
+  let score = 0;
+  for (let i = 0; i < a.length; i++) {
+    const param = /^\{[^}]+\}$/.test(d[i]);
+    if (a[i] === d[i]) score += 2;
+    else if (a[i] === '{}') score += param ? 1 : 0;
+    else if (!(param && a[i] !== '')) return -1;
+  }
+  return score;
+}
+
+/** The mobile application a Flutter file belongs to: features/venue_manager is the Venue manager app, the rest the Staff app. */
+const appTargetOf = (file) => (file.startsWith('features/venue_manager/') ? 'venue_manager_app' : 'staff_app');
+
+/**
+ * Known mismatches between an app call and the server: `METHOD <normalised app path>` → the failure expected (`no-route`,
+ * `wrong-method` or `refused`) and its reason and where it is tracked. Only that failure is waived; the check fails when
+ * the call no longer fails that way (fixed, changed or gone): update or remove the entry then. Never add one to make the
+ * check pass without reporting it.
+ */
+const KNOWN_CALL_MISMATCHES = {
+  'POST /rest/v1/attendance/me/sync': {
+    kind: 'no-route',
+    reason:
+      'Offline attendance (M4, core/offline_sync): the app side ships inert behind a build flag; the server route does not ' +
+      'exist yet. Owner HARD RULE 2026-11-21: offline stays off until M5 payroll adjustments exist and /attendance/me/sync is ' +
+      'pen-tested (env.validation.ts).',
+  },
+  'POST /rest/v1/shifts/{}/offers/bulk': {
+    kind: 'refused',
+    reason:
+      'Venue manager app (features/venue_manager): OfferController.sendBulk is @ManagerApplication (manager web only), so a ' +
+      'venue_manager_app token is refused with 403. Found by this check on 2027-01-02 and reported to the owner; a server ' +
+      'permission change, not decided here.',
+  },
 };
 
 /**
- * Known mismatches between an app call and the server, each with its reason and where it is tracked. Keyed
- * `METHOD <normalised app path>`. The check fails when an entry no longer matches a failing call (the mismatch was fixed,
- * or the call is gone): remove the entry then. Never add one to make the check pass without reporting it.
+ * Calls whose interpolated segment names an action rather than an id: `METHOD <normalised app path>` → the concrete paths
+ * the app really sends, read from its source. Each is checked on its own. Stale entries (no such call any more) fail.
  */
-const KNOWN_CALL_MISMATCHES = {
-  'POST /rest/v1/attendance/me/sync':
-    'Offline attendance (M4, core/offline_sync): the app side ships inert behind a build flag; the server route does not ' +
-    'exist yet. Owner HARD RULE 2026-11-21: offline stays off until M5 payroll adjustments exist and /attendance/me/sync is ' +
-    'pen-tested (env.validation.ts).',
-  'POST /rest/v1/shifts/{}/offers/bulk':
-    'Venue manager app (features/venue_manager): OfferController.sendBulk is @ManagerApplication (manager web only), so a ' +
-    'venue_manager_app token is refused with 403. Found by this check on 2027-01-02 and reported to the owner; a server ' +
-    'permission change, not decided here.',
+const INTERPOLATED_ACTIONS = {
+  // features/offers/offers_provider.dart respond(offerId, action): action is 'accept' or 'decline'
+  // (schedule_offers_screen.dart, schedule_offer_detail_screen.dart via offer_response_feedback.dart respondToOffer).
+  'POST /rest/v1/offers/{}/{}': ['/rest/v1/offers/{}/accept', '/rest/v1/offers/{}/decline'],
 };
 
-/** Check 2: every app call names a route of the document, with its method, that a mobile token may call. */
-function mobileCallProblems(doc, calls, { minimumCalls = 1, known = KNOWN_CALL_MISMATCHES } = {}) {
+/**
+ * Check 2: every app call names a route of the document, with its method, that the calling app's token may call. When an
+ * interpolated segment leaves several routes equally likely, every one of them must admit the app.
+ */
+function mobileCallProblems(doc, scanned, { minimumCalls = 1, known = KNOWN_CALL_MISMATCHES, actions = INTERPOLATED_ACTIONS } = {}) {
   const problems = [];
   const knownSeen = new Set();
-  if (calls.length < minimumCalls) problems.push(`found ${calls.length} API calls in the Flutter source, expected at least ${minimumCalls}: the scanner no longer sees them`);
+  if (scanned.length < minimumCalls) problems.push(`found ${scanned.length} API calls in the Flutter source, expected at least ${minimumCalls}: the scanner no longer sees them`);
   const ops = [];
   for (const [p, item] of Object.entries(doc?.paths || {})) for (const m of METHODS) if (item?.[m]) ops.push({ method: m, path: p, op: item[m] });
+  const actionsSeen = new Set();
+  const calls = scanned.flatMap((call) => {
+    const expand = actions[`${call.method.toUpperCase()} ${call.path}`];
+    if (!expand) return [call];
+    actionsSeen.add(`${call.method.toUpperCase()} ${call.path}`);
+    return expand.map((p) => ({ ...call, path: p }));
+  });
+  for (const key of Object.keys(actions)) if (!actionsSeen.has(key)) problems.push(`INTERPOLATED_ACTIONS names ${key}, but the app no longer makes that call: update or remove the entry`);
   for (const call of calls) {
     const where = `${call.file}:${call.line} ${call.method.toUpperCase()} '${call.raw}'`;
     const key = `${call.method.toUpperCase()} ${call.path}`;
-    const samePath = ops.filter((o) => segmentsMatch(call.path, o.path));
-    const matching = samePath.filter((o) => o.method === call.method);
+    const target = appTargetOf(call.file);
+    const samePath = ops.map((o) => ({ ...o, score: matchScore(call.path, o.path) })).filter((o) => o.score >= 0);
+    const sameMethod = samePath.filter((o) => o.method === call.method);
+    const best = Math.max(...sameMethod.map((o) => o.score));
+    const candidates = sameMethod.filter((o) => o.score === best);
+    let kind;
     let problem;
-    if (!samePath.length) problem = `${where}: no route ${call.path} in the server's document`;
-    else if (!matching.length) {
+    if (!samePath.length) [kind, problem] = ['no-route', `${where}: no route ${call.path} in the server's document`];
+    else if (!sameMethod.length) {
+      kind = 'wrong-method';
       problem = `${where}: the server has ${[...new Set(samePath.map((o) => o.method.toUpperCase()))].join('/')} ${call.path}, not ${call.method.toUpperCase()}`;
-    } else if (!matching.some((o) => !o.op.security?.length || (o.op['x-mobile-application'] || []).length > 0)) {
-      // A `{}` segment may stand for a literal one (`/offers/$id/$action`): enough that one matching route admits a phone.
-      problem = `${where}: ${matching.map((o) => o.path).join(', ')} has no @MobileApplication, so JwtAuthGuard refuses every mobile token`;
+    } else {
+      const refused = candidates.filter((o) => o.op.security?.length && !(o.op['x-mobile-application'] || []).includes(target));
+      if (refused.length) {
+        kind = 'refused';
+        problem = `${where}: ${refused.map((o) => o.path).join(', ')} has no @MobileApplication naming ${target}, so JwtAuthGuard refuses this app's token`;
+      }
     }
-    if (!problem) continue;
-    if (known[key]) knownSeen.add(key);
-    else problems.push(problem);
+    const waiver = known[key];
+    if (waiver && waiver.kind === kind) knownSeen.add(key);
+    else if (problem) problems.push(problem);
   }
-  for (const key of Object.keys(known)) {
-    if (!knownSeen.has(key)) problems.push(`KNOWN_CALL_MISMATCHES names ${key}, but no app call of it fails any more: remove the entry`);
+  for (const [key, waiver] of Object.entries(known)) {
+    if (!knownSeen.has(key)) problems.push(`KNOWN_CALL_MISMATCHES names ${key} (${waiver.kind}), but no app call of it fails that way any more: update or remove the entry`);
   }
   return problems;
 }
@@ -585,8 +633,9 @@ function parseArgs(argv) {
   return args;
 }
 
-// 77 literal-path calls on 2027-01-02; far fewer means the scanner stopped seeing them, not that the app stopped calling.
-const MINIMUM_MOBILE_CALLS = 60;
+// 77 literal-path calls on 2027-01-02. Fewer means the scanner stopped seeing calls (or the app dropped some): raise or
+// lower this with the app, never to silence a scanner regression.
+const MINIMUM_MOBILE_CALLS = 75;
 
 function main() {
   let args;
@@ -628,7 +677,10 @@ module.exports = {
   CONTRACT_RESPONSES,
   UNTYPED_IN_DOCUMENT,
   KNOWN_CALL_MISMATCHES,
+  INTERPOLATED_ACTIONS,
   MINIMUM_MOBILE_CALLS,
+  appTargetOf,
+  matchScore,
   compatibility,
   staticProblems,
   scanMobileCalls,
