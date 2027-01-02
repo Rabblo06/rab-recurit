@@ -736,8 +736,8 @@ If you choose it, the order is (each step is the plan's, not new tooling):
    its password to the `APP_SECRET`-derived one (a hand-made `crewflow_owner` URL is no longer a compose mode).
 5. **Rebind the deployment identity** to the new host (`db:bind-identity`, audited; plan §2.3 and §5.2 step 4): the
    copy refuses every process until then. Production gets its own deployment id.
-6. Start the stack (§4.10 steps 1-3): the API applies the pending set. Verify (plan §5.2 step 3): ledger count, the
-   posture check, `tools/check-rls-coverage.ts`, row counts per business table against the source.
+6. Start the stack (§4.10 steps 1-3): db-setup applies the pending set before rab-api starts (H250). Verify (plan
+   §5.2 step 3): ledger count, the posture check, `tools/check-rls-coverage.ts`, row counts per business table against the source.
 7. Only after a clean rehearsal on the throwaway copy: repeat on the production cluster, then continue with §4.13
    steps 2-5. Revoke all sessions afterwards; `APP_SECRET` must be the test deploy's value or every stored encrypted
    secret is unreadable (a security trade-off you must accept explicitly: the test secret then becomes the production
