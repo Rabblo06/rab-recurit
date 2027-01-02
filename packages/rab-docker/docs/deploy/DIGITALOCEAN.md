@@ -216,7 +216,7 @@ row (true on `crewflow_owner` only until `db-harden` has finished); `rolcanlogin
    around Caddy. Compose 2.24 is needed for `env_file: required` and `depends_on: restart`. Check with
    `docker version --format '{{.Server.Version}}'`. Add nobody to the `docker` group (it is root-equivalent): use `sudo`.
 4. **Caddy 2.8+** from the official Caddy apt repository (§4.9).
-5. **Node.js 24** (only for the lints; nothing of the app runs on the host): the official binary or NodeSource.
+5. **Node.js 26** (only for the lints; nothing of the app runs on the host): the official binary or NodeSource.
 6. The release checkout, read-only, at the approved commit:
    `sudo git clone https://github.com/Rabblo06/rab-recurit /opt/crewflow/release && cd /opt/crewflow/release && sudo git checkout <release-commit>`.
    Only the compose files and the gate scripts are used from it; the app runs from the image digest.
@@ -1015,7 +1015,7 @@ Tick every line; any "no" is a stop. Nothing here is done by an agent.
 - [ ] VPC; Managed PostgreSQL 16 (2 GiB or larger) in the VPC; database `crewflow` created; CA downloaded; trusted source
       = the droplet only; maintenance window set.
 - [ ] Droplet: SSH keys only, root login and passwords off, unattended upgrades, Docker Engine 28+, Compose 2.24+,
-      Caddy 2.8+, Node 24, daily backups on; release checkout at the approved commit.
+      Caddy 2.8+, Node 26, daily backups on; release checkout at the approved commit.
 - [ ] Cloud Firewall: 443 (and 80, or closed) from Cloudflare's current ranges only, 22 from your address only.
 
 **Secrets and env files (§4.6-4.7a)**

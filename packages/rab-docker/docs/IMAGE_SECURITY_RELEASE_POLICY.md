@@ -74,8 +74,8 @@ so it needs an explicit owner decision before a release (section 5). It is never
 - **Raising a floor** after a security release (Node, Alpine):
   1. Confirm that the fixed package is in Alpine `v3.24/main|community` (`apk policy`, APKINDEX) or that the Node base
      digest has it.
-  2. Raise the value in `security-floors.env` (and bump the `node:24-alpine@sha256` digest in **both** `FROM` lines for
-     Node).
+  2. Raise the value in `security-floors.env` (and bump the `node:<version>-alpine3.24@sha256` digest in **all three** `FROM` lines
+     for Node).
   3. Open a PR. The PR gate builds without cache and fails if the repositories do not serve the new version yet.
 - Floors are never lowered to make a build pass. A floor that cannot be met yet means waiting for the fix or an owner
   decision, not editing the floor.

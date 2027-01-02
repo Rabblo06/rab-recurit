@@ -148,7 +148,7 @@ Crewflow also includes infrastructure for a dedicated PostgreSQL schema per work
 | PDFs | Native rendering with `@react-pdf/renderer` in a Worker thread pool; no browser |
 | Data | PostgreSQL 16 with Row-Level Security, Redis 7 |
 | Files | Local storage or S3-compatible object storage |
-| Monorepo | Nx 22, Yarn 4, Node.js 24 |
+| Monorepo | Nx 22, Yarn 4, Node.js 26 |
 | Quality | Jest, Playwright, `flutter_test`, GitHub Actions with gitleaks, CodeQL and Trivy, and an image security gate before every release |
 
 ## Architecture
@@ -216,11 +216,12 @@ Crewflow needs an **empty PostgreSQL 16, 17 or 18 database**. Any other version 
 
 ### Local development
 
-**Prerequisites:** Node.js 24, Yarn 4 via Corepack, PostgreSQL 16 (or 17, 18) and Redis 7 (Docker works for both), and the Flutter SDK for mobile.
+**Prerequisites:** Node.js 26 (`.nvmrc`), Yarn 4 (committed in `.yarn/releases`; Node 25+ no longer bundles Corepack, so install it once with `npm install -g corepack`), PostgreSQL 16 (or 17, 18) and Redis 7 (Docker works for both), and the Flutter SDK for mobile.
 
 ```bash
 git clone https://github.com/Rabblo06/rab-recurit.git
 cd rab-recurit
+npm install -g corepack   # Node 25+ ships without Corepack
 corepack enable
 yarn install
 npx nx run-many -t build -p rab-shared,rab-emails,rab-ui
