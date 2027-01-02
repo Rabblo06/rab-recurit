@@ -1,0 +1,92 @@
+name: Crewflow statement timing and payroll verification 20270102
+on:
+  push:
+    branches: ['test/crewflow-1000-20270102-e6c5f53']
+    paths: ['.github/workflows/statement-time-20270102.yaml']
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      redis:
+        # redis:7-alpine index digest, equal to .github/ci-images/redis and ci-perf-smoke.yaml (Dependabot renews them)
+        image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+        ports: ['127.0.0.1:6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      NODE_ENV: test
+      DB_TARGET: local
+      REDIS_URL: redis://127.0.0.1:6379
+      EMAIL_DRIVER: LOGGER
+      # ci-worker.yaml: the production scheduler mode (env validation reads it; no suite boots main.ts).
+      WORKER_SCHEDULER: bullmq
+      STORAGE_DRIVER: LOCAL
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/yarn-install
+      - uses: ./.github/actions/restore-cache
+      # rab-server too: the Worker suites import @rab/server through its built dist (rab-worker jest.config.ts).
+      - name: Build the workspace libraries and rab-server
+        run: npx nx run-many -t build -p rab-shared,rab-emails,rab-server
+      - uses: ./.github/actions/disposable-postgres
+      - name: Build the test database the owner-login way (provider SQL, migrate child, head-state checks)
+        run: npx ts-node --transpile-only -P packages/rab-server/tsconfig.app.json packages/rab-server/src/database/typeorm/scripts/twenty-mode-check.ts ci-db
+        env:
+          TWENTY_PG_CONTAINER: disposable-postgres
+          TWENTY_CI_DB_FILE: ${{ runner.temp }}/test-database.env
+      - name: Time the existing integration test in this throwaway checkout
+        run: |
+          node <<'NODE'
+          const fs=require('fs');
+          const f='packages/rab-worker/src/__tests__/integration/shift-statement.integration.spec.ts';
+          let s=fs.readFileSync(f,'utf8');
+          function change(a,b){if(!s.includes(a))throw Error('fixture changed');s=s.replaceAll(a,b)}
+          change("lastHtml = reportHtmlFor(doc); return renderReportPdf(doc);","lastHtml = reportHtmlFor(doc); const startRender = performance.now(); const output = await renderReportPdf(doc); console.log('CF_RENDER_MS', Math.round(performance.now()-startRender), 'bytes', output.length); return output;");
+          change("expect(await processShiftStatementJob(jobs.at(-1)!, deps())).toBe('generated');","{ const startJob = performance.now(); const outcome = await processShiftStatementJob(jobs.at(-1)!, deps()); const jobElapsed = performance.now() - startJob; expect(outcome).toBe('generated'); console.log('CF_GENERATE_AND_STORE_MS', Math.round(jobElapsed)); }");
+          change("const own = await http().get", "const tDownload=performance.now(); const own = await http().get");
+          change("expect(own.status).toBe(200);","console.log('CF_DOWNLOAD_MS',Math.round(performance.now()-tDownload)); expect(own.status).toBe(200);");
+          fs.writeFileSync(f,s);
+          NODE
+      - name: Approved statement with real PostgreSQL, local files and native rendering
+        if: success() || failure()
+        env:
+          WORKSPACE_METADATA_CACHE_ENABLED: 'true'
+          REDIS_URL: redis://127.0.0.1:6379/7
+        run: |
+          set -euo pipefail
+          set -a; source "${RUNNER_TEMP}/test-database.env"; set +a
+          eval "$(node packages/rab-server/src/database/typeorm/scripts/twenty-test-env.cjs "$OWNER_DB" --source bootstrap)"
+          unset TWENTY_MODE_TESTS CREWFLOW_OWNER_BOOTSTRAP_PASSWORD CREWFLOW_WORKER_BOOTSTRAP_PASSWORD CREWFLOW_APP_BOOTSTRAP_PASSWORD CREWFLOW_BOOTSTRAP_PASSWORD
+          mkdir -p "${RUNNER_TEMP}/suites"
+          status=0
+          npx nx run-many -t test -p rab-worker --excludeTaskDependencies --skip-nx-cache --runInBand --testTimeout=180000 --output-style=stream \
+            '--testFile=shift-statement\.integration' \
+            --json "--outputFile=${RUNNER_TEMP}/suites/statement.json" || status=$?
+          node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));let bad=0;for(const t of r.testResults){const n=s=>t.assertionResults.filter(a=>a.status===s).length;const name=t.name.split(/[\\/]/).pop();console.log(`${t.status==="passed"&&n("passed")>0&&!n("failed")?"OK  ":"FAIL"} ${name} passed=${n("passed")} failed=${n("failed")} skipped=${n("pending")}`);if(t.status!=="passed"||!n("passed")||n("failed"))bad++}console.log(`suites=${r.numTotalTestSuites} failedSuites=${r.numFailedTestSuites} tests=${r.numTotalTests} failed=${r.numFailedTests}`);if(bad||r.numTotalTestSuites!==Number(process.argv[2]))process.exit(1)' "${RUNNER_TEMP}/suites/statement.json" 1 || status=1
+          exit $status
+      - name: Payroll approval, calendar and provider payslip integration
+        if: success() || failure()
+        env:
+          WORKSPACE_METADATA_CACHE_ENABLED: 'true'
+          REDIS_URL: redis://127.0.0.1:6379/4
+        run: |
+          set -euo pipefail
+          set -a; source "${RUNNER_TEMP}/test-database.env"; set +a
+          eval "$(node packages/rab-server/src/database/typeorm/scripts/twenty-test-env.cjs "$OWNER_DB" --source bootstrap)"
+          unset TWENTY_MODE_TESTS CREWFLOW_OWNER_BOOTSTRAP_PASSWORD CREWFLOW_WORKER_BOOTSTRAP_PASSWORD CREWFLOW_APP_BOOTSTRAP_PASSWORD CREWFLOW_BOOTSTRAP_PASSWORD
+          mkdir -p "${RUNNER_TEMP}/suites"
+          status=0
+          npx nx run-many -t test -p rab-server --excludeTaskDependencies --skip-nx-cache --runInBand --testTimeout=180000 --output-style=stream \
+            '--testFile=payroll-(approval|runs)\.integration' \
+            --json "--outputFile=${RUNNER_TEMP}/suites/payroll.json" || status=$?
+          node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));let bad=0;for(const t of r.testResults){const n=s=>t.assertionResults.filter(a=>a.status===s).length;const name=t.name.split(/[\\/]/).pop();console.log(`${t.status==="passed"&&n("passed")>0&&!n("failed")?"OK  ":"FAIL"} ${name} passed=${n("passed")} failed=${n("failed")} skipped=${n("pending")}`);if(t.status!=="passed"||!n("passed")||n("failed"))bad++}console.log(`suites=${r.numTotalTestSuites} failedSuites=${r.numFailedTestSuites} tests=${r.numTotalTests} failed=${r.numFailedTests}`);if(bad||r.numTotalTestSuites!==Number(process.argv[2]))process.exit(1)' "${RUNNER_TEMP}/suites/payroll.json" 2 || status=1
+          exit $status
+      - name: Stop disposable PostgreSQL
+        if: always()
+        run: docker rm -f disposable-postgres > /dev/null 2>&1 || true
