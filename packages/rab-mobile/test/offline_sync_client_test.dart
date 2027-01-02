@@ -422,6 +422,45 @@ void main() {
     },
   );
 
+  test(
+    'H240: the controller itself uses Retry-After only on a 503 (a client that hands it over on a 500 gets no floor)',
+    () async {
+      await seed(1);
+      final client = _StubSyncClient(
+        ApiException(500, 'x', retryAfter: const Duration(seconds: 120)),
+      );
+      final c = OfflineSyncController(
+        userId: 'user-a',
+        bootClock: boot,
+        signer: FakeEntrySigner(),
+        buildFlag: true,
+        deviceNow: () => now,
+        client: client,
+      );
+      await c.ready;
+      await c.syncNow();
+      expect(client.calls, 1);
+      expect(
+        c.nextAutomaticAttemptAt,
+        now.add(const Duration(seconds: 1)),
+        reason: 'a 500 keeps the plain 1 s first step',
+      );
+      client.error = ApiException(
+        503,
+        'x',
+        retryAfter: const Duration(seconds: 120),
+      );
+      await c.syncNow(userInitiated: true);
+      expect(client.calls, 2);
+      expect(
+        c.nextAutomaticAttemptAt,
+        now.add(const Duration(seconds: 120)),
+        reason: 'the same value on a 503 is the floor',
+      );
+      expect(c.retryAfterUntil, isNull);
+    },
+  );
+
   test('a malformed 200 body deletes nothing', () async {
     await seed(2);
     final s = server((entries, _) async => http.Response('{"ok":true}', 200));
@@ -782,4 +821,21 @@ void main() {
       },
     );
   });
+}
+
+/// A sync client that never reaches HTTP: every batch fails with [error], so the controller's own status check is
+/// what the test pins (the real [ApiClient] only hands over `Retry-After` on a 429 or a 503).
+class _StubSyncClient implements OfflineSyncClient {
+  _StubSyncClient(this.error);
+  ApiException error;
+  int calls = 0;
+
+  @override
+  Future<String?> sessionUserId() async => 'user-a';
+
+  @override
+  Future<SyncBatchResponse> postBatch(List<OfflineEntry> entries) async {
+    calls++;
+    throw error;
+  }
 }

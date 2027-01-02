@@ -113,9 +113,10 @@ enum OfflineSyncMessages {
 ///   the server answers `replayed` for a key it has already seen.
 /// - A 503 with a readable `Retry-After` (H240, owner H245): the same backoff,
 ///   but at least that long, still capped at 5 min (the 5xx cap, never the
-///   429 one), and "Send now" still skips it. An untrusted clock-in is applied
-///   at sync arrival (D4), so it is never sent later than today's backoff
-///   already allows.
+///   429 one), and "Send now" still skips it. Each automatic wait is still
+///   capped at 5 min, but a wait can reach that cap from the first failure,
+///   so an untrusted clock-in (applied at sync arrival, D4) may land up to
+///   5 min later than under the plain backoff; Send now avoids it.
 @MainActor
 final class OfflineSyncEngine {
     enum Trigger: Equatable {

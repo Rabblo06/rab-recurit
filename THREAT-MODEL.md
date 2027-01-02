@@ -20505,6 +20505,10 @@ payslip was registered. That time is already shown as the document date and vers
   - payroll counts only approved attendance;
   - the longest automatic wait is still 5 min, the same ceiling as today's 5xx backoff;
   - the staff member can always send at once with "Send now".
+  - **Residual (the owner decides):** each automatic wait is still capped at 5 min, but a wait can reach that cap from
+    the first failure, so an untrusted clock-in may land up to 5 min later than under the plain backoff; Send now avoids
+    it. The plain backoff starts at 1 s and only reaches 5 min after about 9 failures. Under D4 up to 5 min of worked
+    time can be lost per affected untrusted clock-in, and only if offline clock-in is ever turned on (it is off).
 - **Still off:** `OFFLINE_ATTENDANCE_ENABLED` defaults to false (`environment-variables.ts` :2087), production refuses to
   boot with it true (`env.validation.ts` :354 and :362), and there is no server `/attendance/me/sync` route yet. Nothing
   here runs for a real punch until H240's own review after the deploy.
@@ -20519,6 +20523,7 @@ payslip was registered. That time is already shown as the document date and vers
     - a 503 with `Retry-After: 30` waits 30 s, is not the 429 wait, and "Send now" skips it;
     - 86400 is capped at 5 min;
     - a shorter value keeps the 4 s step, and a 500 with 120 keeps the plain 8 s step.
+  - Android, direct `OfflineSyncClient` stub: `ApiException(500, retryAfter: 120 s)` keeps the plain 1 s step, and the same value on a 503 is the floor (pins the controller's own 503 check).
   - iPhone `CrewflowTests/Staff/OfflineSync/OfflineSyncEngineTests.swift`: the same three cases.
   - The existing 429, 5xx and cap tests are unchanged.
   - Every time is a fixed fake clock (device clock on Android, monotonic ms on iPhone), so the tests do not depend on the date.

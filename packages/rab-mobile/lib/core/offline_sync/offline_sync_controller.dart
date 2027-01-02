@@ -455,8 +455,9 @@ class OfflineSyncController extends ChangeNotifier {
   ///   ended, so this stops (entries stay, keyed to this user).
   /// - 429: waits for `Retry-After` (60 s when absent, at most 15 min), even for "Send now".
   /// - anything else (5xx, 403, 404, network, timeout, a malformed body): exponential backoff from 1 s to 5 min.
-  ///   A 503 that says `Retry-After` (H240, owner H245) waits at least that long, still capped at the same 5 min, so an
-  ///   untrusted clock-in (applied at sync arrival, D4) is never sent later than today's backoff already allows.
+  ///   A 503 that says `Retry-After` (H240, owner H245) waits at least that long, still capped at the same 5 min. Each
+  ///   automatic wait is still capped at 5 min, but a wait can reach that cap from the first failure, so an untrusted
+  ///   clock-in (applied at sync arrival, D4) may land up to 5 min later than under the plain backoff; Send now avoids it.
   ///   [userInitiated] ("Send now") skips this backoff, the 503 floor included, never the 429 wait.
   Future<void> syncNow({bool userInitiated = false}) =>
       _flight.join(() => _drain(userInitiated));
