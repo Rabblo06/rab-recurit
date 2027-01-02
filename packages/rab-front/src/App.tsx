@@ -6,6 +6,7 @@ import { lazyWithPreload } from './shared/lib/lazyWithPreload';
 import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { MutationCache, useQuery, useQueryClient, type Mutation } from '@tanstack/react-query';
 import { createAppQueryClient } from './shared/lib/query/create-app-query-client';
+import { appQueryRetry } from './shared/lib/query/query-retry';
 import { api } from './shared/api';
 import { signOut } from './shared/lib/sign-out';
 import { bindQueryCacheToSession } from './shared/lib/query-cache-scope';
@@ -153,14 +154,10 @@ const qc = createAppQueryClient({
       // waterfall audit: an account with no onboarded workspace yet gets a
       // real, deterministic 404 from /staff and /offers) is never going to
       // succeed on retry; retrying it is a pure duplicate network request
-      // that only delays the empty state the first response already gave.
-      retry: (failureCount, error) => {
-        const status = (error as { response?: { status?: number } } | undefined)?.response?.status;
-        if (typeof status === 'number' && status >= 400 && status < 500) return false;
-        // fetchAllPages' page cap (shared/table-toolbar/pagination.ts) is permanent too; a retry re-walks 200 pages.
-        if ((error as Error | undefined)?.name === 'ListTooLargeError') return false;
-        return failureCount < 1;
-      },
+      // that only delays the empty state the first response already gave. The same for fetchAllPages' page cap, and
+      // for a 503 with a readable Retry-After (the server said when to come back; the poll waits at least that long).
+      // The predicate lives in shared/lib/query/query-retry.ts so specs run the real one.
+      retry: appQueryRetry,
     },
   },
 });

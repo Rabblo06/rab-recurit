@@ -25,7 +25,7 @@
  * file and not a .d.ts, not under src/database/ (migrations, RLS, boot checks: the test database itself is built from
  * them), and not a file the project's jest.config.ts names (globalSetup, setupFiles, testEnvironment, mappers).
  * A changed path is IGNORABLE when it is under a client package no server or worker code can import (rab-front,
- * rab-mobile, rab-website, rab-e2e-testing) AND no run-time file reader (the test-code set above) names that package
+ * rab-mobile, rab-e2e-testing) AND no run-time file reader (the test-code set above) names that package
  * (a spec that reads its files has to name it). Anything else (root manifests, yarn.lock, rab-shared, rab-emails, rab-docker, rab-worker,
  * tools/, .github/, docs, a .json/.sql/.cjs/.md file inside the project) → full.
  */
@@ -33,7 +33,7 @@ const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const IGNORABLE_PACKAGES = ['rab-front', 'rab-mobile', 'rab-website', 'rab-e2e-testing'];
+const IGNORABLE_PACKAGES = ['rab-front', 'rab-mobile', 'rab-e2e-testing'];
 // File-system reads, child processes, and imports/requires of a COMPUTED path (Jest's dependency graph already follows
 // literal `import('x')` / `require('x')`). `exec(` only as a bare call: `re.exec(` is a RegExp, not a process.
 // Over-matching is the safe direction (an extra input only adds tests), so the fs and TypeScript-compiler entry points

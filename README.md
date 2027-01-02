@@ -281,7 +281,6 @@ packages/
 ├── rab-docs/          User and developer documentation (Mintlify)
 ├── rab-e2e-testing/   End-to-end tests
 ├── rab-utils/         Development scripts
-├── rab-website/       Adolphus Recruitment Solutions marketing website
 └── rab-readme/        Images for this README
 ```
 
