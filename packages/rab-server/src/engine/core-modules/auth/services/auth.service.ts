@@ -203,7 +203,7 @@ export class AuthService {
       targetUserId: userId,
       rendered,
     });
-    this.emailOutbox.publishAfterCommit(manager, (id, orgId) => this.emailQueue.publish(id, orgId), row);
+    this.emailOutbox.publishAfterCommit(manager, (id, orgId, jobType) => this.emailQueue.publish(id, orgId, jobType), row);
   }
 
   private dummyHashPromise: Promise<string> | null = null;
@@ -576,7 +576,7 @@ export class AuthService {
               targetUserId: user.id,
               rendered,
             });
-            this.emailOutbox.publishAfterCommit(manager, (id, orgId) => this.emailQueue.publish(id, orgId), row);
+            this.emailOutbox.publishAfterCommit(manager, (id, orgId, jobType) => this.emailQueue.publish(id, orgId, jobType), row);
           }
         } else {
           await manager.update(User, user.id, { lastLoginAt: new Date() });
@@ -1184,7 +1184,7 @@ export class AuthService {
           passwordResetTokenId: tokenId,
           rendered,
         });
-        this.emailOutbox.publishAfterCommit(manager, (id, orgId) => this.emailQueue.publish(id, orgId), row);
+        this.emailOutbox.publishAfterCommit(manager, (id, orgId, jobType) => this.emailQueue.publish(id, orgId, jobType), row);
         await this.auditService.record(manager, ctx, AuditAction.PASSWORD_RESET_REQUESTED, { targetUserId: user.id });
       });
     }
@@ -1277,7 +1277,7 @@ export class AuthService {
           targetUserId: user.id,
           rendered,
         });
-        this.emailOutbox.publishAfterCommit(manager, (id, orgId) => this.emailQueue.publish(id, orgId), row);
+        this.emailOutbox.publishAfterCommit(manager, (id, orgId, jobType) => this.emailQueue.publish(id, orgId, jobType), row);
       } else {
         await this.sendPasswordUpdatedEmail(manager, user.organisationId, user.id, user.email, user.firstName);
       }

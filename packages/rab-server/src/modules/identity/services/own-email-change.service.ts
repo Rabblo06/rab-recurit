@@ -16,7 +16,7 @@ import { AuthCacheRedisClientProvider } from '../../../engine/core-modules/auth/
 import { LoginSecondFactorPolicyService } from '../../../engine/core-modules/auth/services/login-second-factor-policy.service';
 import { StepUpReauthService } from '../../../engine/core-modules/auth/services/step-up-reauth.service';
 import { EmailOutboxService } from '../../../engine/core-modules/email/email-outbox.service';
-import { EmailQueueService } from '../../../engine/core-modules/email/email-queue.service';
+import { EmailQueueService, URGENT_EMAIL_NOTICE } from '../../../engine/core-modules/email/email-queue.service';
 import { renderEmailChangeNoticeEmail, renderEmailChangeVerificationEmail } from '../../../engine/core-modules/email/templates';
 import { EnvironmentService } from '../../../engine/core-modules/environment/environment.service';
 import { TOKEN_BUCKET_SCRIPT } from '../../../engine/core-modules/rate-limit/token-bucket';
@@ -189,7 +189,7 @@ export class OwnEmailChangeService {
       });
       return { rows: [verification, notice], expiresAt: new Date(opened.expiresAt).toISOString() };
     });
-    for (const row of queued.rows) void this.emailOutbox.tryFastPublish((id, orgId) => this.emailQueue.publish(id, orgId), row);
+    for (const row of queued.rows) void this.emailOutbox.tryFastPublish((id, orgId) => this.emailQueue.publish(id, orgId, URGENT_EMAIL_NOTICE.EMAIL_CHANGE_SECURITY), row);
     const resendAvailableAt = await this.startCooldown(ctx.userId);
     return { pendingEmail: newEmail, resendAvailableAt, expiresAt: queued.expiresAt };
   }
@@ -231,7 +231,7 @@ export class OwnEmailChangeService {
       return queued;
     });
     if (!row) throw new NotFoundException({ code: 'EMAIL_CHANGE_NOT_PENDING', message: 'There is no email change waiting to be confirmed.' });
-    void this.emailOutbox.tryFastPublish((id, orgId) => this.emailQueue.publish(id, orgId), row);
+    void this.emailOutbox.tryFastPublish((id, orgId) => this.emailQueue.publish(id, orgId, URGENT_EMAIL_NOTICE.EMAIL_CHANGE_SECURITY), row);
     return { resendAvailableAt };
   }
 

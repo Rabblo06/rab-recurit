@@ -1,14 +1,15 @@
-import { Injectable, OnModuleDestroy } from '@nestjs/common';
+import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import { Queue } from 'bullmq';
 import Redis from 'ioredis';
 
+import { FairPriorityAllocator, RedisFairPriorityAllocator } from '../../worker-shared/fair-queue';
 import { enqueueRegisteredJob, registeredJob } from '../../worker-shared/queue-enqueue';
 import { boundedPublish, closeQueueProducer, createQueueProducerConnection, ProducerRedisConnection } from '../../worker-shared/queue-producer-connection';
 import { bullmqJobOptionsOf, OutboxJobOptions } from '../../worker-shared/queue-registry';
 
 import { EnvironmentService } from '../environment/environment.service';
 import { PUSH_QUEUE_JOB_NAME, PUSH_QUEUE_NAME, PushQueueJobData } from './push-queue.constants';
-import { queueRedisUrlOf } from '../../worker-shared/redis-connection-profiles';
+import { maskRedisSecrets, queueRedisUrlOf } from '../../worker-shared/redis-connection-profiles';
 
 /**
  * D5: the same 5 attempts and 5 s exponential base, now with JITTER — each retry waits a random 50–100 % of its
@@ -28,12 +29,18 @@ export const PUSH_QUEUE_JOB_OPTIONS = Object.freeze(bullmqJobOptionsOf(PUSH_QUEU
 export class PushQueueService implements OnModuleDestroy {
   private readonly connection: Redis;
   private readonly queue: Queue<PushQueueJobData>;
+  /** Recruit §9: this queue's fair tickets per organisation, on the same connection (fair-queue.ts). */
+  private readonly fairness: FairPriorityAllocator;
 
   constructor(env: EnvironmentService) {
     // D5: fail fast (no offline queue, bounded commands) — a lost publish is safe, the outbox row is durable.
     this.connection = createQueueProducerConnection(queueRedisUrlOf(env));
     this.queue = new Queue<PushQueueJobData>(PUSH_QUEUE_NAME, { connection: this.connection }, ProducerRedisConnection);
     this.queue.on('error', () => undefined);
+    const logger = new Logger(PushQueueService.name);
+    this.fairness = new RedisFairPriorityAllocator(this.connection, (queue, reason) =>
+      logger.warn(`fair ticket unavailable on ${queue}, published without a priority (FIFO): ${maskRedisSecrets(reason)}`),
+    );
   }
 
   async publish(pushDeliveryId: string, organisationId: string): Promise<void> {
@@ -50,7 +57,7 @@ export class PushQueueService implements OnModuleDestroy {
     const job = registeredJob(PUSH_QUEUE_NAME, PUSH_QUEUE_JOB_NAME, { kind: 'organisation', organisationId }, data, {
       jobId: `push-delivery.${pushDeliveryId}.attempt.${generation}`,
     });
-    await boundedPublish(this.connection, 'push-delivery publish', () => enqueueRegisteredJob(this.queue, job));
+    await boundedPublish(this.connection, 'push-delivery publish', () => enqueueRegisteredJob(this.queue, job, this.fairness));
   }
 
   async onModuleDestroy(): Promise<void> {

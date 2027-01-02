@@ -601,7 +601,7 @@ export class StaffService {
     });
 
     for (const row of rows) {
-      void this.emailOutbox.tryFastPublish((id, orgId) => this.emailQueue.publish(id, orgId), row);
+      void this.emailOutbox.tryFastPublish((id, orgId, jobType) => this.emailQueue.publish(id, orgId, jobType), row);
     }
 
     return { queued: rows.length, skipped: dto.userIds.length - rows.length };
