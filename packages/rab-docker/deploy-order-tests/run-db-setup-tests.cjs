@@ -142,6 +142,10 @@ if (argv[0] === '--self-test') {
   ok(handoverProblems('postgresql://db:5432/other?sslmode=verify-full') !== null, 'the wrong database is refused');
   ok(snapDiff(JSON.stringify({ a: 1, b: 2 }), JSON.stringify({ a: 1, b: 3 })) === 'b', 'snapDiff names the changed key');
   ok(snapDiff(JSON.stringify({ a: 1 }), JSON.stringify({ a: 1, c: 0 })) === 'c', 'snapDiff names an added key');
+  ok(JSON.stringify(L.parseInitialStep('x\nDOT_INITIAL_STEP 0.8.0 0.8.0_WorkspaceScanIndexes_1786724360000\n')) === '{"version":"0.8.0","step":"0.8.0_WorkspaceScanIndexes_1786724360000"}', 'the initial-step line is parsed');
+  ok(L.parseInitialStep('DOT_INITIAL_STEP 0.8.0 0.7.0_HwsCutover_1786721540100') === null, 'a step of another version is refused');
+  ok(L.parseInitialStep("DOT_INITIAL_STEP 0.8.0 0.8.0_X';DROP") === null && L.parseInitialStep('DOT_INITIAL_STEP 08.0 08.0_X') === null, 'a malformed version or step is refused');
+  ok(L.parseInitialStep('DOT_INITIAL_STEP 0.8.0 0.8.0_A\nDOT_INITIAL_STEP 0.8.0 0.8.0_B') === null && L.parseInitialStep('') === null, 'two lines or none are refused');
   if (typeof L.derivedOwnerPassword === 'function') ok(L.derivedOwnerPassword(`${'s'.repeat(32)}-one-url-golden`) === 'nq4DQiMU4gnrIVG6srhs27NIcrkd5MjdI3sYDL5y5TY', "upgrade-lib's derivation matches too");
   console.log(fails.length ? `self-test FAILED: ${fails.join('; ')}` : 'self-test ok');
   process.exit(fails.length ? 1 : 0);
@@ -818,8 +822,20 @@ async function blockOne() {
     checkHandoverMounts(p, check, 'O1');
     checkEnviron(p, check, n, 'O1', [adminPw, s.dbPassword], { adminLogin: 'doadmin' });
     checkImage(p, check, n, 'O1');
-    p.psqlFile('seed-organisations.sql');
-    L.rlsCheck(p, check, 'O1');
+    // §84 C5: a fresh install has no core copies of the business tables; each workspace's rows live in its own schema. The
+    // seed and the RLS check follow that layout (seed-organisations.sql / rlsCheck stay for the pre-HWS images' core layout).
+    // A new workspace's is_initial logbook row names this image's last step, read from the image's own code.
+    const ini = oneOff(p, 'db-setup', 'O1-initial-step', { entrypoint: 'node', cmd: ['-e', L.INITIAL_STEP_PROGRAM], timeout: 120_000 });
+    const initial = L.parseInitialStep(ini.out);
+    check(ini.code === 0 && initial !== null, `this image's release version and a new workspace's initial step, read from its own code (${initial ? `${initial.version}, ${initial.step}` : `exit ${ini.code}`})`);
+    if (initial) {
+      L.seedHws(p, initial);
+      L.rlsCheckHws(p, check, 'O1');
+      // Self-check (review note 2): a deliberately wrong expectation makes exactly the exact-rows check fail.
+      const tampered = [];
+      L.rlsCheckHws(p, (c, m) => c || tampered.push(m), 'O1 self-check', { tamperExpected: true });
+      check(tampered.length === 1 && /organisation A's context/.test(tampered[0]), `SELF-CHECK: rlsCheckHws FAILS when given a wrong expectation, and only that check (${tampered.length} failed)`);
+    }
     // Last: the posture checks connect as the admin from a db-setup one-off (the only service that may hold it).
     checkPostureGoldens(p, check, n, 'O1', adminUrl);
   }, p);

@@ -739,6 +739,117 @@ function rlsCheck(p, check, label, { tamperExpected = false } = {}) {
   check(/^0(,0)*$/.test(mixed), `${label}: organisation A with organisation B's workspace reads 0 rows (${mixed})`);
 }
 
+// ------------------------------------------------------------------------------- the one-schema-per-workspace layout (§84 C5)
+/** A release version and a step name of it (upgrade-version.ts / upgrade-sequence.ts STEP_NAME_PATTERN). */
+const VERSION_RE = /^(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})$/;
+const STEP_RE = /^(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})_[A-Za-z][A-Za-z0-9]{0,150}(_[0-9]{13})?$/;
+/**
+ * The node program a one-off of THIS image runs to print its release version and lastStepOfVersion(version): the step a NEW
+ * workspace's is_initial logbook row names (markNewWorkspaceInitial). Read from the image's own code, never hard-coded here.
+ */
+const INITIAL_STEP_PROGRAM =
+  "const v=require('./packages/rab-server/dist/engine/core-modules/upgrade/upgrade-version.js').readAppVersion();" +
+  "const s=require('./packages/rab-server/dist/engine/core-modules/upgrade/upgrade-sequence.js').lastStepOfVersion(v);" +
+  "console.log('DOT_INITIAL_STEP '+v+' '+s)";
+/** Pure: { version, step } from that program's output, or null unless it is exactly a version and a step of that version. */
+function parseInitialStep(out) {
+  const m = [...String(out).matchAll(/^DOT_INITIAL_STEP (\S+) (\S+)\s*$/gm)];
+  if (m.length !== 1) return null;
+  const [, version, step] = m[0];
+  return VERSION_RE.test(version) && STEP_RE.test(step) && step.split('_')[0] === version ? { version, step } : null;
+}
+
+/**
+ * The HWS seed (seed-organisations-hws.sql) as the superuser, after a fresh install of THIS release: the same two synthetic
+ * organisations as seed-organisations.sql, their business rows in their workspaces' own schemas. `initial` is parseInitialStep's
+ * result; both values are validated again before they reach SQL (as session settings the seed reads and re-checks).
+ */
+function seedHws(p, initial) {
+  if (!initial || !VERSION_RE.test(initial.version) || !STEP_RE.test(initial.step)) throw new Error('seedHws: no valid release version / initial step');
+  p.psql(`SELECT set_config('dot.app_version', '${initial.version}', false), set_config('dot.initial_step', '${initial.step}', false);\n${fs.readFileSync(path.join(__dirname, 'seed-organisations-hws.sql'), 'utf8')}`);
+}
+
+/** The workspace business tables rlsCheckHws reads: the eight rlsCheck read in core before §84 C5 dropped the core copies. */
+const HWS_RLS_TABLES = ['shift', 'shift_assignment', 'job_offer', 'attendance', 'payroll_record', 'payroll_run_line', 'staff_profile', 'venue'];
+const RUNTIME_LOGIN = 'crewflow_owner';
+
+/**
+ * RLS regression on the one-schema-per-workspace layout, every read as the runtime login (crewflow_owner: the one login the
+ * API and the Worker use), never the table owner or the superuser (the superuser only reads the catalogue and the truth):
+ *   - the seeded organisations each have a READY workspace schema with the derived name workspace_<32 hex>;
+ *   - every table read (8 x 2 schemas) is ENABLE + FORCE ROW LEVEL SECURITY with a policy, not owned by the runtime login, and
+ *     the runtime login is NOSUPERUSER NOBYPASSRLS (it may inherit the owner role: FORCE is what binds it then);
+ *   - non-vacuous: every table holds seeded rows, and each schema only its own organisation's;
+ *   - current_user = session_user = crewflow_owner for every read;
+ *   - NO tenant context: 0 rows from all 16;
+ *   - organisation A's context: exactly A's rows in A's schema (the superuser's count) and 0 in B's (cross-tenant); B likewise;
+ *   - A's organisation with B's workspace, and B's with A's: 0 rows in both schemas.
+ * tamperExpected (self-check only): a deliberately wrong expectation must make the exact-rows check FAIL.
+ */
+function rlsCheckHws(p, check, label, { tamperExpected = false } = {}) {
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+  const rows = p
+    .psql(
+      `SELECT o.slug::text || ' ' || o.id || ' ' || w.id || ' ' || w.owner_user_id || ' ' || r.schema_name FROM core.organisation o JOIN core.manager_workspace w ON w.organisation_id = o.id JOIN core.workspace_schema_registry r ON r.workspace_id = w.id AND r.status = 'READY' WHERE o.slug::text LIKE 'dot-seed-%' ORDER BY o.slug`,
+    )
+    .split('\n')
+    .filter(Boolean)
+    .map((l) => l.split(' '));
+  const seeded = rows.map(([slug, org, ws, user, schema]) => ({ slug, org, ws, user, schema }));
+  const valid = (x) => [x.org, x.ws, x.user].every((v) => uuid.test(v)) && /^workspace_[0-9a-f]{32}$/.test(x.schema) && x.schema === `workspace_${x.ws.replace(/-/g, '')}`;
+  if (seeded.length !== 2 || !seeded.every(valid)) throw new Error('cannot read the two seeded organisations and their READY workspace schemas');
+  const [a, b] = seeded;
+  const rels = (x) => HWS_RLS_TABLES.map((t) => `"${x.schema}"."${t}"`);
+  const all = [...rels(a), ...rels(b)];
+  const counts = (x, where = '') => rels(x).map((r) => `(SELECT count(*) FROM ${r}${where})`).join(" || ',' || ");
+  const zeros = HWS_RLS_TABLES.map(() => '0').join(',');
+
+  const cat = p
+    .psql(
+      `SELECT c.oid::regclass::text || '|' || c.relrowsecurity || '|' || c.relforcerowsecurity || '|' || (SELECT count(*) FROM pg_catalog.pg_policy y WHERE y.polrelid = c.oid) || '|' || c.relowner::regrole::text || '|' || pg_catalog.pg_has_role('${RUNTIME_LOGIN}', c.relowner, 'USAGE') FROM pg_catalog.pg_class c WHERE c.oid IN (${all.map((r) => `'${r}'::regclass`).join(', ')}) ORDER BY 1`,
+    )
+    .split('\n')
+    .filter(Boolean)
+    .map((l) => l.split('|'));
+  const notForced = cat.filter(([, en, force, pol, owner]) => !(en === 'true' && force === 'true' && Number(pol) > 0 && owner !== RUNTIME_LOGIN));
+  const inherits = [...new Set(cat.filter((x) => x[5] === 'true').map((x) => x[4]))];
+  check(cat.length === all.length && notForced.length === 0, `${label}: all ${all.length} workspace tables read (${HWS_RLS_TABLES.length} x 2 schemas) are ENABLE + FORCE ROW LEVEL SECURITY with a policy and not owned by ${RUNTIME_LOGIN}${notForced.length ? `; not: ${notForced.map((x) => x.slice(0, 5).join(' ')).join(', ')}` : ''}${inherits.length ? ` (${RUNTIME_LOGIN} inherits the owner ${inherits.join(', ')}: FORCE is what binds it)` : ''}`);
+  const shape = p.psql(`SELECT rolsuper || '|' || rolbypassrls FROM pg_catalog.pg_roles WHERE rolname = '${RUNTIME_LOGIN}'`);
+  check(shape === 'false|false', `${label}: the runtime login ${RUNTIME_LOGIN} is NOSUPERUSER NOBYPASSRLS (${shape || 'absent'})`);
+
+  const truth = p.psql(`SELECT ${counts(a)} || '|' || ${counts(a, ` WHERE organisation_id = '${a.org}'`)} || '|' || ${counts(b)} || '|' || ${counts(b, ` WHERE organisation_id = '${b.org}'`)}`).split('|');
+  const positive = (v) => v && v.split(',').length === HWS_RLS_TABLES.length && v.split(',').every((x) => Number(x) > 0);
+  check(positive(truth[0]) && positive(truth[2]) && truth[0] === truth[1] && truth[2] === truth[3], `${label}: not vacuous: every table read holds seeded rows, each schema only its own organisation's (A ${truth[0]}, B ${truth[2]})`);
+
+  const ctx = (org, ws, user) => `BEGIN;\nSELECT set_config('rab.organisation_id', '${org}', true), set_config('rab.workspace_id', '${ws}', true), set_config('rab.user_id', '${user}', true);`;
+  const out = p
+    .psqlOwner(
+      [
+        `SELECT 'ID|' || current_user || '|' || session_user;`,
+        `SELECT 'NONE|' || current_user || '|' || ${counts(a)} || '|' || ${counts(b)};`,
+        `${ctx(a.org, a.ws, a.user)}\nSELECT 'A|' || current_user || '|' || ${counts(a)} || '|' || ${counts(b)};\nCOMMIT;`,
+        `${ctx(b.org, b.ws, b.user)}\nSELECT 'B|' || current_user || '|' || ${counts(b)} || '|' || ${counts(a)};\nCOMMIT;`,
+        `${ctx(a.org, b.ws, a.user)}\nSELECT 'AB|' || current_user || '|' || ${counts(a)} || '|' || ${counts(b)};\nCOMMIT;`,
+        `${ctx(b.org, a.ws, b.user)}\nSELECT 'BA|' || current_user || '|' || ${counts(a)} || '|' || ${counts(b)};\nCOMMIT;`,
+      ].join('\n'),
+    )
+    .split('\n');
+  const line = (tag) => (out.find((l) => l.startsWith(`${tag}|`)) ?? '').split('|').slice(1);
+  const [idUser, idSession] = line('ID');
+  const reads = ['NONE', 'A', 'B', 'AB', 'BA'].map(line);
+  check(idUser === RUNTIME_LOGIN && idSession === RUNTIME_LOGIN && reads.every((r) => r[0] === RUNTIME_LOGIN), `${label}: every read below runs as the runtime login (current_user = session_user = ${RUNTIME_LOGIN}; not the owner, not the superuser)`);
+  const [, noneA, noneB] = line('NONE');
+  check(noneA === zeros && noneB === zeros, `${label}: ${RUNTIME_LOGIN} with NO tenant context reads 0 rows from all ${all.length} workspace tables (A ${noneA}, B ${noneB})`);
+  // Self-check only (review note 2): a deliberately wrong expectation must make this check FAIL.
+  const expectedA = tamperExpected ? truth[0].replace(/^\d+/, (x) => String(Number(x) + 1)) : truth[0];
+  const [, ownA, crossA] = line('A');
+  check(ownA === expectedA && crossA === zeros, `${label}: in organisation A's context it reads exactly A's rows in A's schema (${expectedA}) and none of B's schema (${crossA})`);
+  const [, ownB, crossB] = line('B');
+  check(ownB === truth[2] && crossB === zeros, `${label}: in organisation B's context it reads exactly B's rows in B's schema (${truth[2]}) and none of A's schema (${crossB})`);
+  const mixed = ['AB', 'BA'].map(line);
+  check(mixed.every(([, x, y]) => x === zeros && y === zeros), `${label}: an organisation with the OTHER organisation's workspace bound reads 0 rows in both schemas (A+B's workspace ${mixed[0].slice(1).join(' / ')}; B+A's ${mixed[1].slice(1).join(' / ')})`);
+}
+
 const iso = (ns) => new Date(Number(ns / 1_000_000n)).toISOString().replace('Z', `${String(ns % 1_000_000n).padStart(6, '0')}Z`);
 const fmtEvents = (evs) => evs.map((e) => `${iso(e.t)} ${e.action.padEnd(24)} ${String(e.service).padEnd(12)} ${e.id} ${e.image ?? ''}`).join('\n');
 
@@ -772,6 +883,11 @@ module.exports = {
   parseEvents,
   redact,
   rlsCheck,
+  rlsCheckHws,
+  HWS_RLS_TABLES,
+  INITIAL_STEP_PROGRAM,
+  parseInitialStep,
+  seedHws,
   run,
   runAsync,
   secrets,
