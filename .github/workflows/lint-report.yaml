@@ -4,7 +4,7 @@ name: lint-report
 # .oxlintrc.json (the default `correctness` category, as warnings). This is a REPORT, never a gate: the job always exits
 # 0, it is not in any gate's `needs`, not in changed-files.yaml, and oxlint is not part of the Nx `lint` target or the
 # root `lint` script (that target runs inside the ci-server and ci-worker gates, so adding oxlint there would make every
-# finding gating; that change needs the owner). packages/rab-website keeps its own ESLint. Findings are fixed later, in
+# finding gating; that change needs the owner). Findings are fixed later, in
 # small PRs inside each lane's own files. Only oxlint's JSON (file paths, rule names, messages) is uploaded.
 
 on:

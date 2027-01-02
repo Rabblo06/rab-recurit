@@ -87,7 +87,7 @@ test('client packages nobody reads are ignored; only them changed means nothing 
   const { d } = run(t, [`M\t${P}/src/ok.ts`, 'M\tpackages/rab-mobile/lib/main.dart']);
   assert.equal(d.mode, 'affected');
   assert.deepEqual(d.ignored, ['packages/rab-mobile/lib/main.dart']);
-  const none = run(t, ['M\tpackages/rab-website/app/page.tsx']).d;
+  const none = run(t, ['M\tpackages/rab-mobile/lib/main.dart']).d;
   assert.equal(none.mode, 'none');
 });
 
