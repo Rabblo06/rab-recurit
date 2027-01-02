@@ -1,6 +1,8 @@
-import { focusManager, QueryClient, QueryObserver, type Query } from '@tanstack/react-query';
+import { focusManager, onlineManager, QueryClient, QueryObserver, type Query } from '@tanstack/react-query';
+import { appQueryRetry } from './query/query-retry';
 import {
   DEFAULT_RETRY_AFTER_MS,
+  MIN_UNAVAILABLE_RETRY_AFTER_MS,
   POLL_MAX_BACKOFF_MS,
   REALTIME_FALLBACK_POLL_MS,
   jittered,
@@ -9,11 +11,14 @@ import {
   refreshQuery,
   retryAfterMs,
   showsError,
+  unavailableRetryAfterMs,
 } from './polling';
 
 const tooMany = (retryAfter?: string) =>
   Object.assign(new Error('429'), { response: { status: 429, headers: retryAfter === undefined ? {} : { 'retry-after': retryAfter } } });
 const serverError = () => Object.assign(new Error('503'), { response: { status: 503, headers: {} } });
+const unavailable = (retryAfter?: string, status = 503) =>
+  Object.assign(new Error(String(status)), { response: { status, headers: retryAfter === undefined ? {} : { 'retry-after': retryAfter } } });
 
 function fakeQuery(state: Partial<Query['state']>): Query {
   return {
@@ -105,6 +110,96 @@ describe('nextPollDelay', () => {
   });
 });
 
+// Parity with the staff app's #576 (owner Q3, asked for web in the 08:00 slot): a 503's Retry-After is a floor under the
+// ordinary backoff, never a reason to poll sooner, at least 1 s and capped at the 5-minute maximum.
+describe('503 with Retry-After: a floor under the backoff', () => {
+  const failing = (error: Error, failures = 1) => fakeQuery({ status: 'error', error, errorUpdateCount: failures, errorUpdatedAt: 2 });
+
+  it('reads seconds or an HTTP date, at least 1 s, at most 5 minutes; nothing for an unreadable header or another status', () => {
+    const now = Date.parse('2030-01-01T00:00:00Z');
+    expect(unavailableRetryAfterMs(unavailable('5'))).toBe(5_000);
+    expect(unavailableRetryAfterMs(unavailable('Tue, 01 Jan 2030 00:01:30 GMT'), now)).toBe(90_000);
+    for (const v of ['0', '-3']) expect(unavailableRetryAfterMs(unavailable(v))).toBe(MIN_UNAVAILABLE_RETRY_AFTER_MS);
+    expect(unavailableRetryAfterMs(unavailable('Mon, 31 Dec 2029 23:59:00 GMT'), now)).toBe(MIN_UNAVAILABLE_RETRY_AFTER_MS);
+    expect(unavailableRetryAfterMs(unavailable(String(3 * 24 * 3600)))).toBe(POLL_MAX_BACKOFF_MS);
+    for (const v of [undefined, '', 'soon', '1.5']) expect(unavailableRetryAfterMs(unavailable(v))).toBeNull();
+    for (const status of [500, 502, 429]) expect(unavailableRetryAfterMs(unavailable('90', status))).toBeNull();
+    // The 429 reader is unchanged: a 503 is never a 429 wait (no 30 s default for a 503 without the header).
+    expect(retryAfterMs(unavailable('90'))).toBeNull();
+  });
+
+  it('a value above the backoff is honoured (jitter only later), then a success clears it', () => {
+    const q = failing(unavailable('90'));
+    expect(nextPollDelay(q, 15_000, () => 0)).toBe(90_000); // not the 30 s backoff
+    expect(nextPollDelay(failing(unavailable('90')), 15_000, () => 0.999)).toBeLessThanOrEqual(90_000 * 1.2);
+    Object.assign(q.state, { status: 'success', dataUpdatedAt: 5 });
+    expect(nextPollDelay(q, 15_000, () => 0.5)).toBe(15_000);
+  });
+
+  it('a short value never speeds polling up, and the jittered backoff never lands under it', () => {
+    expect(nextPollDelay(failing(unavailable('5')), 15_000, () => 0.5)).toBe(30_000);
+    expect(nextPollDelay(failing(unavailable('5')), 15_000, () => 0)).toBe(24_000); // ordinary −20 % jitter, above 5 s
+    expect(nextPollDelay(failing(unavailable('28')), 15_000, () => 0)).toBe(28_000); // 24 s jittered, raised to 28 s
+  });
+
+  it('a huge value is capped at 5 minutes', () => {
+    expect(nextPollDelay(failing(unavailable(String(3 * 24 * 3600))), 15_000, () => 0)).toBe(POLL_MAX_BACKOFF_MS);
+  });
+
+  it('an HTTP-date Retry-After is honoured from when the 503 arrived, never earlier', () => {
+    const at = Date.parse('2030-01-01T00:00:00Z');
+    const q = fakeQuery({ status: 'error', error: unavailable('Tue, 01 Jan 2030 00:02:00 GMT'), errorUpdateCount: 1, errorUpdatedAt: at });
+    expect(nextPollDelay(q, 15_000, () => 0)).toBe(120_000); // not the 30 s backoff
+  });
+
+  it('a zero, negative, past-date or unreadable header falls back to the ordinary backoff exactly', () => {
+    const at = Date.parse('2030-01-01T00:00:00Z');
+    for (const v of ['0', '-3', 'Mon, 31 Dec 2029 23:59:00 GMT', 'soon', '1.5', '']) {
+      for (const r of [0, 0.5, 0.999]) {
+        const q = fakeQuery({ status: 'error', error: unavailable(v), errorUpdateCount: 1, errorUpdatedAt: at });
+        expect(nextPollDelay(q, 15_000, () => r)).toBe(jittered(30_000, () => r));
+      }
+    }
+  });
+
+  it("the app's retry predicate: no quick retry for a 4xx, the page cap or a 503 with a readable Retry-After; one otherwise", () => {
+    expect(appQueryRetry(0, unavailable('90'))).toBe(false);
+    expect(appQueryRetry(0, unavailable('Tue, 01 Jan 2030 00:01:30 GMT'))).toBe(false);
+    for (const v of [undefined, 'soon', '1.5']) expect(appQueryRetry(0, unavailable(v))).toBe(true);
+    expect(appQueryRetry(1, unavailable())).toBe(false);
+    expect(appQueryRetry(0, unavailable('90', 500))).toBe(true);
+    expect(appQueryRetry(0, tooMany('5'))).toBe(false);
+    expect(appQueryRetry(0, Object.assign(new Error('404'), { response: { status: 404 } }))).toBe(false);
+    expect(appQueryRetry(0, Object.assign(new Error('cap'), { name: 'ListTooLargeError' }))).toBe(false);
+    expect(appQueryRetry(0, new Error('network'))).toBe(true);
+    expect(appQueryRetry(1, new Error('network'))).toBe(false);
+  });
+
+  it('back online: the usual refresh, except inside a 429 or 503 Retry-After window', () => {
+    const reconnect = pollingOptions(15_000).refetchOnReconnect;
+    const now = Date.now();
+    expect(reconnect(fakeQuery({}))).toBe(true);
+    expect(reconnect(fakeQuery({ status: 'error', error: serverError(), errorUpdateCount: 1, errorUpdatedAt: now }))).toBe(true);
+    expect(reconnect(fakeQuery({ status: 'error', error: unavailable('90'), errorUpdateCount: 1, errorUpdatedAt: now }))).toBe(false);
+    expect(reconnect(fakeQuery({ status: 'error', error: tooMany('90'), errorUpdateCount: 1, errorUpdatedAt: now }))).toBe(false);
+    expect(reconnect(fakeQuery({ status: 'error', error: unavailable('90'), errorUpdateCount: 1, errorUpdatedAt: now - 91_000 }))).toBe(true);
+  });
+
+  it('no header, or a 500 with one, keeps the ordinary backoff', () => {
+    expect(nextPollDelay(failing(unavailable()), 15_000, () => 0.5)).toBe(30_000);
+    expect(nextPollDelay(failing(unavailable('90', 500)), 15_000, () => 0.5)).toBe(30_000);
+  });
+
+  it('a later failure without the header drops the old wait; a 429 after a 503 uses its own Retry-After', () => {
+    const q = failing(unavailable('200'));
+    expect(nextPollDelay(q, 15_000, () => 0)).toBe(200_000);
+    Object.assign(q.state, { error: serverError(), errorUpdateCount: 2, errorUpdatedAt: 3 });
+    expect(nextPollDelay(q, 15_000, () => 0.5)).toBe(60_000);
+    Object.assign(q.state, { error: tooMany('40'), errorUpdateCount: 3, errorUpdatedAt: 4 });
+    expect(nextPollDelay(q, 15_000, () => 0)).toBe(40_000);
+  });
+});
+
 describe('pollingOptions with a real QueryClient (fake timers)', () => {
   let qc: QueryClient;
   let unsubscribe: () => void = () => {};
@@ -121,12 +216,13 @@ describe('pollingOptions with a real QueryClient (fake timers)', () => {
     qc.unmount();
     qc.clear();
     focusManager.setFocused(undefined);
+    onlineManager.setOnline(true);
     jest.restoreAllMocks();
     jest.useRealTimers();
   });
 
-  function observe(queryFn: () => Promise<unknown>, base = 15_000) {
-    const observer = new QueryObserver(qc, { queryKey: ['poll-test'], queryFn, ...pollingOptions(base) });
+  function observe(queryFn: () => Promise<unknown>, base = 15_000, extra: { retry?: typeof appQueryRetry } = {}) {
+    const observer = new QueryObserver(qc, { queryKey: ['poll-test'], queryFn, ...pollingOptions(base), ...extra });
     unsubscribe = observer.subscribe(() => undefined);
     return observer;
   }
@@ -190,6 +286,61 @@ describe('pollingOptions with a real QueryClient (fake timers)', () => {
     await flush(119_000);
     expect(fn).toHaveBeenCalledTimes(2);
     await flush(25_000); // Retry-After 120 s, plus at most 20 % jitter (10 % here)
+    expect(fn).toHaveBeenCalledTimes(3);
+  });
+
+  it('after a 503 with Retry-After waits at least that long, and the visible catch-up respects it too', async () => {
+    const fn = jest.fn().mockResolvedValueOnce({ ok: 1 }).mockRejectedValueOnce(unavailable('90')).mockResolvedValue({ ok: 2 });
+    observe(fn);
+    await flush();
+    await flush(15_000);
+    expect(fn).toHaveBeenCalledTimes(2); // the 503
+    focusManager.setFocused(false);
+    focusManager.setFocused(true);
+    await flush(89_000); // the ordinary backoff (30 s) has long passed; the server asked for 90 s
+    expect(fn).toHaveBeenCalledTimes(2);
+    await flush(20_000); // 90 s plus at most 20 % jitter (10 % here)
+    expect(fn).toHaveBeenCalledTimes(3);
+  });
+
+  it("with the app's real retry predicate a 503 with Retry-After gets no quick retry: nothing before the server's wait", async () => {
+    const fn = jest.fn().mockResolvedValueOnce({ ok: 1 }).mockRejectedValueOnce(unavailable('90')).mockResolvedValue({ ok: 2 });
+    observe(fn, 15_000, { retry: appQueryRetry });
+    await flush();
+    await flush(15_000);
+    expect(fn).toHaveBeenCalledTimes(2); // the 503
+    await flush(1_500); // TanStack's quick retry would have run after 1 s
+    expect(fn).toHaveBeenCalledTimes(2);
+    await flush(88_500); // 90 s after the 503: still waiting (the poll is due 99 s after it, with 10 % jitter)
+    expect(fn).toHaveBeenCalledTimes(2);
+    await flush(14_000);
+    expect(fn).toHaveBeenCalledTimes(3);
+  });
+
+  it("with the app's real retry predicate a 503 without the header keeps today's single quick retry", async () => {
+    const fn = jest.fn().mockResolvedValueOnce({ ok: 1 }).mockRejectedValueOnce(serverError()).mockRejectedValueOnce(serverError()).mockResolvedValue({ ok: 2 });
+    observe(fn, 15_000, { retry: appQueryRetry });
+    await flush();
+    await flush(15_000);
+    expect(fn).toHaveBeenCalledTimes(2); // the first 503
+    await flush(1_100);
+    expect(fn).toHaveBeenCalledTimes(3); // the one retry, about 1 s later
+    await flush(5_000);
+    expect(fn).toHaveBeenCalledTimes(3); // no second retry; the next try is the poll's backoff
+  });
+
+  it('a reconnect inside a 503 Retry-After window does not refetch, even with stale data', async () => {
+    const fn = jest.fn().mockResolvedValueOnce({ ok: 1 }).mockRejectedValueOnce(unavailable('90')).mockResolvedValue({ ok: 2 });
+    observe(fn);
+    await flush();
+    await flush(15_000);
+    expect(fn).toHaveBeenCalledTimes(2); // the 503
+    await flush(25_000); // the data is now 40 s old, past the 30 s staleTime
+    onlineManager.setOnline(false);
+    onlineManager.setOnline(true);
+    await flush();
+    expect(fn).toHaveBeenCalledTimes(2);
+    await flush(80_000); // the poll, once the server's wait is over (99 s after the 503, with 10 % jitter)
     expect(fn).toHaveBeenCalledTimes(3);
   });
 

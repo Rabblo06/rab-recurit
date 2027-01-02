@@ -9,7 +9,8 @@ import { DATABASE_INDICATOR_SQL } from './indicators/database.indicator';
  * 5-minute audit dedupe and the manual-Refresh row, the in-process 10 s cache (no Redis write), and failure isolation (one
  * failing dependency turns its own cards `unavailable`, the report still answers).
  */
-const READ_ONLY = new Set(['info', 'get', 'hgetall', 'hget', 'llen', 'lindex', 'zcard']);
+// Recruit §9: zrange / zscore (read-only) read a fair queue's prioritized head and enqueue-time index.
+const READ_ONLY = new Set(['info', 'get', 'hgetall', 'hget', 'llen', 'lindex', 'zcard', 'zrange', 'zscore']);
 
 function setup(opts: { redisDown?: boolean; dbDown?: boolean; admin?: boolean; auditFails?: boolean; auditHangs?: boolean; slowDbMs?: number; upgrades?: unknown; queueUrl?: string } = {}) {
   const redisCalls: string[] = [];
@@ -21,6 +22,8 @@ function setup(opts: { redisDown?: boolean; dbDown?: boolean; admin?: boolean; a
     llen: () => 0,
     lindex: () => null,
     zcard: () => 0,
+    zrange: () => [],
+    zscore: () => null,
   };
   const client = new Proxy({} as Record<string, unknown>, {
     get(_t, prop: string) {
@@ -80,7 +83,7 @@ describe('AdminHealthService (X2.4)', () => {
     expect(card(report, 'redis').detail).toContain('Redis 7.2.4');
   });
 
-  it('read-only on Redis: only info/get/hgetall/hget/llen/lindex/zcard are ever called (no cache SET any more)', async () => {
+  it('read-only on Redis: only info/get/hgetall/hget/llen/lindex/zcard/zrange/zscore are ever called (no cache SET any more)', async () => {
     const { service, redisCalls } = setup();
     const report = await service.report(actor, { refresh: true });
     expect(report.cards.filter((c) => ['redis', 'worker', 'scheduler', 'provisioner'].includes(c.key)).every((c) => c.status !== 'unavailable')).toBe(true);

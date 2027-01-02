@@ -17,6 +17,7 @@ import {
 } from '../../worker-shared/heartbeat.constants';
 import { CONSUMER_QUEUES, LEGACY_BULL_PREFIX, SCAN_QUEUE_NAMES, WORKER_METRICS_MAX_DATA_POINTS } from '../../worker-shared/queue-registry';
 import { ProducerRedisConnection } from '../../worker-shared/queue-producer-connection';
+import { FAIR_TICKET_OFFSET, isFairQueue, RedisFairPriorityAllocator } from '../../worker-shared/fair-queue';
 import { assertActivePlatformAdmin, isUuid, refuseInspection, requireReason, withTimeout } from './admin-actor';
 import { ADMIN_PANEL_AUDIT_ACTION, recordAdminPanelAudit } from './admin-panel-audit-actions';
 import { ADMIN_METRICS_RANGES, AdminJobState, AdminMetricsRange, JOB_ID_PATTERN } from './dto/admin-panel.dto';
@@ -313,12 +314,30 @@ export class AdminQueuesService implements OnModuleDestroy {
     const size = Math.min(Math.max(limit, 1), 50);
     const queue = this.queue(def);
     try {
+      if (state === 'waiting') return await withTimeout(this.listWaiting(queue, def, offset, size), 2_000);
       const [jobs, counts] = await withTimeout(Promise.all([queue.getJobs([state], offset, offset + size - 1, false), queue.getJobCounts(state)]), 2_000);
       return { items: jobs.filter((j): j is Job => Boolean(j)).map((j) => toJobItem(j, state, def)), total: Number(counts[state] ?? 0) };
     } catch (error) {
       this.logger.debug(`job list for ${def.name} unavailable: ${(error as Error).message}`);
       return { items: [], total: null };
     }
+  }
+
+  /**
+   * Recruit §9: the "waiting" tab lists every queued job, i.e. BullMQ's `wait` list AND its `prioritized` set (where every
+   * fair-queued job of email, push and statements waits, like the Health card's count). One page spans both: the `wait` jobs
+   * first (served first, same order as before), then the prioritized ones in the order they will run. Total = both counts.
+   */
+  private async listWaiting(queue: Queue, def: QueueDefinition, offset: number, size: number): Promise<{ items: AdminJobItem[]; total: number }> {
+    const counts = await queue.getJobCounts('waiting', 'prioritized');
+    const waiting = Number(counts.waiting ?? 0);
+    const prioritized = Number(counts.prioritized ?? 0);
+    const jobs: Array<Job | undefined> = [];
+    if (offset < waiting) jobs.push(...(await queue.getJobs(['waiting'], offset, Math.min(waiting, offset + size) - 1, false)));
+    const start = Math.max(0, offset - waiting);
+    const remaining = size - jobs.length;
+    if (remaining > 0 && start < prioritized) jobs.push(...(await queue.getJobs(['prioritized'], start, start + remaining - 1, true)));
+    return { items: jobs.filter((j): j is Job => Boolean(j)).map((j) => toJobItem(j, 'waiting', def)), total: waiting + prioritized };
   }
 
   /**
@@ -399,8 +418,10 @@ export class AdminQueuesService implements OnModuleDestroy {
         continue;
       }
       try {
-        if (action === 'retry') await job.retry('failed');
-        else await job.remove();
+        if (action === 'retry') {
+          await job.retry('failed');
+          await this.refreshFairTicket(def, job);
+        } else await job.remove();
         done.push(id);
       } catch {
         skipped.push({ id, reason: 'wrong_state' }); // changed state between the check and the action (BullMQ refuses)
@@ -412,6 +433,26 @@ export class AdminQueuesService implements OnModuleDestroy {
       }),
     );
     return { queue: def.name, done, skipped };
+  }
+
+  /**
+   * Recruit §9 (security review of #642, L2): a retried job of a fair queue would come back with the ticket it got when first
+   * added — after an idle reset far behind every newer job, or long before the current virtual time (ahead of everyone). So
+   * it gets a FRESH ticket of its own organisation (the job's payload, written by the producer; never a client value) via
+   * BullMQ `changePriority`. Urgent (priority 1) and unprioritized jobs keep theirs. Best effort: a failure keeps the old
+   * priority (the retry itself already happened).
+   */
+  private async refreshFairTicket(def: QueueDefinition, job: Job): Promise<void> {
+    const organisationId = (job.data as { organisationId?: unknown } | undefined)?.organisationId;
+    // `this.connection` is the queue's own connection (opened by `this.queue(def)` before any job was read).
+    if (!this.connection || !isFairQueue(def.name) || typeof organisationId !== 'string' || !(job.priority >= FAIR_TICKET_OFFSET) || !job.id) return;
+    try {
+      const allocator = new RedisFairPriorityAllocator(this.connection, undefined, undefined, def.prefix);
+      const priority = await withTimeout(allocator.priorityFor(def.name, organisationId, job.id), 2_000);
+      if (priority !== undefined) await withTimeout(job.changePriority({ priority }), 2_000);
+    } catch {
+      // Keeps its old priority; the job is retried either way.
+    }
   }
 
   async onModuleDestroy(): Promise<void> {

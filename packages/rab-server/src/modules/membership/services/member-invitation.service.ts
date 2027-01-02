@@ -185,16 +185,16 @@ export class MemberInvitationService implements OnModuleInit {
     // Metered before any membership lookup, so the endpoint can't be used to probe who already has an account.
     await this.rateLimit.assertCanSend({ actorUserId: ctx.userId, organisationId: ctx.organisationId!, recipientEmails: valid });
 
-    const published: Array<{ id: string; organisationId: string }> = [];
+    const published: Array<{ id: string; organisationId: string; jobType?: string }> = [];
     for (const email of valid) {
       results.push(await this.sendOne(ctx, email, role, published));
     }
-    for (const row of published) void this.emailOutbox.tryFastPublish((id, orgId) => this.emailQueue.publish(id, orgId), row);
+    for (const row of published) void this.emailOutbox.tryFastPublish((id, orgId, jobType) => this.emailQueue.publish(id, orgId, jobType), row);
     return { results };
   }
 
   /** One recipient, one transaction — a conflict for one address never rolls back the others. */
-  private async sendOne(ctx: AuthContext, email: string, role: AssignableMemberRole, published: Array<{ id: string; organisationId: string }>): Promise<SendResult> {
+  private async sendOne(ctx: AuthContext, email: string, role: AssignableMemberRole, published: Array<{ id: string; organisationId: string; jobType?: string }>): Promise<SendResult> {
     try {
       return await this.tenantContext.runInTenantContext(ctx, async (manager) => {
         const existingUser = await manager.query(`SELECT 1 FROM core."user" WHERE organisation_id = $1 AND email = $2`, [ctx.organisationId, email]);
@@ -389,7 +389,7 @@ export class MemberInvitationService implements OnModuleInit {
 
     await this.rateLimit.assertCanSend({ actorUserId: ctx.userId, organisationId: ctx.organisationId!, recipientEmails: [snapshot.email] });
 
-    let published: { id: string; organisationId: string } | null = null;
+    let published: { id: string; organisationId: string; jobType?: string } | null = null;
     const item = await this.tenantContext.runInTenantContext(ctx, async (manager) => {
       const { token, tokenHash } = this.newToken();
       const expiresAt = new Date(Date.now() + MEMBER_INVITATION_TTL_MS);
@@ -413,7 +413,7 @@ export class MemberInvitationService implements OnModuleInit {
       });
       return this.loadItem(manager, snapshot.id);
     });
-    if (published) void this.emailOutbox.tryFastPublish((rowId, orgId) => this.emailQueue.publish(rowId, orgId), published);
+    if (published) void this.emailOutbox.tryFastPublish((rowId, orgId, jobType) => this.emailQueue.publish(rowId, orgId, jobType), published);
     return item!;
   }
 
