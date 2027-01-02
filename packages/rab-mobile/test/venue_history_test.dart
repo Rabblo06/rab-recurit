@@ -149,10 +149,10 @@ class HistoryFixture extends VenueManagerProvider {
 }
 
 /// History rows the test sets, with the #538 flag on every row (so no report
-/// detail is read). [history] may change between reloads.
+/// detail is read). [reportRows] may change between reloads.
 class MonthFixture extends HistoryFixture {
-  MonthFixture(this.history);
-  List<ReportSummary> history;
+  MonthFixture(this.reportRows);
+  List<ReportSummary> reportRows;
   @override
   Future<({List<ReportSummary> rows, int total})> loadReports(
     String bucket, {
@@ -161,7 +161,7 @@ class MonthFixture extends HistoryFixture {
     bool background = false,
   }) async {
     calls.add('$bucket:$page');
-    final rows = bucket == 'history' ? history : <ReportSummary>[];
+    final rows = bucket == 'history' ? reportRows : <ReportSummary>[];
     return (rows: rows, total: rows.length);
   }
 }
@@ -592,6 +592,9 @@ void main() {
   // pinned in every test, so none depends on the day CI runs.
   group('History opens on last month when this month is empty', () {
     const note = 'No shifts yet in January. Showing December.';
+    // The period button (the list's month headers repeat the month name).
+    Finder periodButton(String label) =>
+        find.widgetWithText(OutlinedButton, label);
     ReportSummary row(String id, DateTime at) =>
         summary(id, at, allReviewed: false);
     void pin(DateTime now) {
@@ -630,10 +633,10 @@ void main() {
       pin(DateTime(2027, 1, 1, 0, 1));
       final f = MonthFixture([
         row('dec-a', DateTime(2026, 12, 30, 18)),
-        row('dec-b', DateTime(2026, 12, 2, 10)),
+        row('dec-b', DateTime(2026, 12, 9, 10)),
       ]);
       await mount(t, f);
-      expect(find.text('December 2026'), findsOneWidget);
+      expect(periodButton('December 2026'), findsOneWidget);
       expect(find.text('January 2027'), findsNothing);
       expect(find.text(note), findsOneWidget);
       expect(find.text('2'), findsOneWidget);
@@ -643,7 +646,7 @@ void main() {
       // Emptiness ignores the tab: Need review stays on December too.
       await t.tap(find.widgetWithText(TextButton, 'Need review'));
       await t.pumpAndSettle();
-      expect(find.text('December 2026'), findsOneWidget);
+      expect(periodButton('December 2026'), findsOneWidget);
       expect(t.takeException(), isNull);
     });
 
@@ -656,7 +659,7 @@ void main() {
         row('dec', DateTime(2026, 12, 20, 10)),
       ]);
       await mount(t, f);
-      expect(find.text('January 2027'), findsOneWidget);
+      expect(periodButton('January 2027'), findsOneWidget);
       expect(find.text(note), findsNothing);
       expect(find.byKey(const ValueKey('history-fallback-note')), findsNothing);
       expect(find.text('1'), findsOneWidget);
@@ -670,7 +673,7 @@ void main() {
       pin(DateTime(2027, 1, 15, 12));
       final f = MonthFixture([row('dec', DateTime(2026, 12, 20, 10))]);
       await mount(t, f);
-      expect(find.text('December 2026'), findsOneWidget);
+      expect(periodButton('December 2026'), findsOneWidget);
       expect(find.text(note), findsOneWidget);
       expect(find.text('Bartender dec'), findsOneWidget);
     });
@@ -687,7 +690,7 @@ void main() {
       ) async {
         pin(DateTime(2027, 1, 1, 9));
         await mount(t, MonthFixture(rows));
-        expect(find.text('January 2027'), findsOneWidget);
+        expect(periodButton('January 2027'), findsOneWidget);
         expect(find.text('No shifts in this period'), findsOneWidget);
         expect(
           find.text('Choose another period to see more history.'),
@@ -706,11 +709,11 @@ void main() {
       pin(DateTime(2027, 1, 1, 9));
       final f = MonthFixture([]);
       await mount(t, f);
-      expect(find.text('January 2027'), findsOneWidget);
-      f.history = [row('dec', DateTime(2026, 12, 20, 10))];
+      expect(periodButton('January 2027'), findsOneWidget);
+      f.reportRows = [row('dec', DateTime(2026, 12, 20, 10))];
       await refresh(t, f);
       expect(f.calls.where((c) => c == 'history:1').length, 2);
-      expect(find.text('January 2027'), findsOneWidget);
+      expect(periodButton('January 2027'), findsOneWidget);
       expect(find.text('No shifts in this period'), findsOneWidget);
       expect(find.byKey(const ValueKey('history-fallback-note')), findsNothing);
     });
@@ -721,10 +724,10 @@ void main() {
       final f = MonthFixture([row('dec', DateTime(2026, 12, 20, 10))]);
       await mount(t, f);
       expect(find.text(note), findsOneWidget);
-      f.history = [row('jan', DateTime(2027, 1, 1, 18)), ...f.history];
+      f.reportRows = [row('jan', DateTime(2027, 1, 1, 18)), ...f.reportRows];
       await refresh(t, f);
       expect(f.calls.where((c) => c == 'history:1').length, 2);
-      expect(find.text('December 2026'), findsOneWidget);
+      expect(periodButton('December 2026'), findsOneWidget);
       expect(find.text('Bartender dec'), findsOneWidget);
       expect(find.text('Bartender jan'), findsNothing);
       expect(find.text(note), findsNothing);
@@ -735,8 +738,8 @@ void main() {
       pin(DateTime(2027, 1, 1, 9));
       final f = MonthFixture([row('dec', DateTime(2026, 12, 20, 10))]);
       await mount(t, f);
-      expect(find.text('December 2026'), findsOneWidget);
-      await t.tap(find.text('December 2026'));
+      expect(periodButton('December 2026'), findsOneWidget);
+      await t.tap(periodButton('December 2026'));
       await t.pumpAndSettle();
       await t.tap(find.text('2026'));
       await t.pumpAndSettle();
@@ -749,11 +752,11 @@ void main() {
       await t.ensureVisible(find.text('View month'));
       await t.tap(find.text('View month'));
       await t.pumpAndSettle();
-      expect(find.text('January 2027'), findsOneWidget);
+      expect(periodButton('January 2027'), findsOneWidget);
       expect(find.text('No shifts in this period'), findsOneWidget);
       expect(find.text(note), findsNothing);
       await refresh(t, f);
-      expect(find.text('January 2027'), findsOneWidget);
+      expect(periodButton('January 2027'), findsOneWidget);
       expect(find.text('No shifts in this period'), findsOneWidget);
       expect(find.byKey(const ValueKey('history-fallback-note')), findsNothing);
     });
@@ -762,12 +765,12 @@ void main() {
       pin(DateTime(2027, 1, 1, 9));
       final f = MonthFixture([]);
       await mount(t, f);
-      expect(find.text('January 2027'), findsOneWidget);
-      f.history = [row('dec', DateTime(2026, 12, 20, 10))];
+      expect(periodButton('January 2027'), findsOneWidget);
+      f.reportRows = [row('dec', DateTime(2026, 12, 20, 10))];
       // A fresh open of the screen (new state), as when the tab is reopened.
       await t.pumpWidget(const SizedBox());
       await mount(t, f);
-      expect(find.text('December 2026'), findsOneWidget);
+      expect(periodButton('December 2026'), findsOneWidget);
       expect(find.text(note), findsOneWidget);
     });
   });
