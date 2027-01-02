@@ -1524,6 +1524,50 @@ export class EnvironmentVariables {
   @Max(30)
   AUTH_LOGIN_KNOWN_IP_TTL_DAYS: number = 30;
 
+  /**
+   * H243 (owner 2027-01-02 05:30): sign-in renewal (`POST /auth/refresh`) on a shared venue Wi-Fi. A renewal whose
+   * refresh token matches a stored row counts per (client address, that row's user): a burst of
+   * AUTH_REFRESH_USER_IP_BURST, refilling over AUTH_REFRESH_USER_IP_WINDOW_SECONDS — the 5 a minute one person on one
+   * address always had. IPv6 counts by /64. Redis unavailable ⇒ the renewal fails closed with 503.
+   * Never looser than 5 per 60 s in any environment (a larger burst or a shorter window is refused at boot); the window
+   * is at most 3600 s.
+   */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(5)
+  AUTH_REFRESH_USER_IP_BURST: number = 5;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(60)
+  // #654 review I2: at most one hour, so a typo can never leave a bucket refilling for days.
+  @Max(3600)
+  AUTH_REFRESH_USER_IP_WINDOW_SECONDS: number = 60;
+
+  /**
+   * H243: an UNVERIFIED renewal (no stored row matches, or the matched session is then refused: revoked, expired,
+   * suspended, deleted, wrong application) counts per client address only (IPv6 by /64): a burst of
+   * AUTH_REFRESH_INVALID_IP_BURST refilling over AUTH_REFRESH_INVALID_IP_WINDOW_SECONDS — today's 5 a minute per
+   * address. Never looser than 5 per 60 s.
+   */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(5)
+  AUTH_REFRESH_INVALID_IP_BURST: number = 5;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(60)
+  // #654 review I2: at most one hour, so a typo can never leave a bucket refilling for days.
+  @Max(3600)
+  AUTH_REFRESH_INVALID_IP_WINDOW_SECONDS: number = 60;
+
   // ── Wave 4 lane MFA: TOTP second factor, step-up, cross-host login handoff ──────────────────────────────────────────
   // Two-factor is optional for everyone (owner rules R.1); only an organisation's own switch requires it. Enrolment is available to every web user regardless; a user who HAS enrolled is always challenged on web sign-in
   // (no flag can downgrade an enrolled account to password-only on web).

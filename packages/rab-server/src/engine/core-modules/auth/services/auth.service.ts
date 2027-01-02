@@ -1,6 +1,6 @@
 import { ApplicationTarget, applicationAllowed, applicationDenied, defaultApplication, memberWithoutWorkspace, passwordExemptForMobileWorkforce } from '../application-access';
 import { assertTransition, checkPasswordStrength, EmailOutboxJobType, normalizeEmail, PasswordResetTokenPurpose, USER_STATUS_TRANSITIONS, UserStatus } from '@rab/shared';
-import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, ConflictException, HttpException, Injectable, Logger, NotFoundException, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { DataSource, EntityManager } from 'typeorm';
 
@@ -847,10 +847,37 @@ export class AuthService {
       'SELECT * FROM core.auth_find_refresh_token_org($1)',
       [tokenHash],
     );
+    // H243 (owner 2027-01-02 05:30, venue Wi-Fi): the renewal limit is decided HERE, after the one hash lookup the
+    // renewal needs anyway (no extra query) and before any other work. The route's guard already capped this address at
+    // REFRESH_ADDRESS_CEILING before the lookup. A value that matches no row spends the address's unknown-value budget;
+    // a matched row spends (address, that row's user). Either limiter throws 429 or, Redis unavailable, 503.
     if (!org) {
+      await this.loginLimiter.chargeUnverifiedRefresh(meta.ip);
       throw new UnauthorizedException('Invalid refresh token');
     }
+    await this.loginLimiter.admitRefresh(org.userId, meta.ip);
+    try {
+      return await this.renewMatchedRefreshToken(refreshToken, tokenHash, org, meta, requestedTarget);
+    } catch (error) {
+      // H243: a matched token that is then refused (revoked, expired, suspended, deleted, wrong application) is not a
+      // verified renewal: the user's token is given back and THAT token's own bucket at this address pays instead (#654
+      // review M2: never the per-address unknown-value bucket, which a junk sender can keep empty), so a dead token buys
+      // nothing, cannot use up the real person's budget, and a signed-out phone gets its 401. A 429/503 replaces it.
+      if (error instanceof HttpException && (error.getStatus() === 401 || error.getStatus() === 403)) {
+        await this.loginLimiter.refuseMatchedRefresh(org.userId, tokenHash, meta.ip);
+      }
+      throw error;
+    }
+  }
 
+  /** `refresh()` after the presented token's row was found and the renewal limit admitted it (H243). Unchanged logic. */
+  private async renewMatchedRefreshToken(
+    refreshToken: string,
+    tokenHash: string,
+    org: { organisationId: string; userId: string },
+    meta: RequestMeta,
+    requestedTarget?: ApplicationTarget,
+  ): Promise<AuthTokens> {
     const workspaceId = await this.workspaceResolver.resolveForUser(org.userId);
     const ctx: AuthContext = { organisationId: org.organisationId, workspaceId, userId: org.userId, role: '' };
 

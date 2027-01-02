@@ -303,6 +303,27 @@ final class APIClientTests: XCTestCase {
         XCTAssertEqual(tokens.accessToken(), "old")
     }
 
+    /// H243 (venue Wi-Fi renewal limits): a refresh slowed down with 429
+    /// carries the server's Retry-After, keeps the session, and is sent once.
+    func testRefresh429WithRetryAfterKeepsTheSession() async throws {
+        let (client, tokens) = makeClient()
+        try tokens.store(accessToken: "old", refreshToken: "r1")
+        server.setHandler { request in
+            request.url!.path.hasSuffix("/auth/refresh")
+                ? .json(429, #"{"code":"REFRESH_RATE_LIMITED","retryAfter":12}"#, headers: ["Retry-After": "12"])
+                : .json(401, "{}")
+        }
+        do {
+            _ = try await client.get("/offers/mine", options: RequestOptions(retry: .never), as: Probe.self)
+            XCTFail("expected failure")
+        } catch {
+            XCTAssertEqual(error as? APIError, .rateLimited(retryAfterSeconds: 12, message: RetryAfter.message(seconds: 12)))
+        }
+        XCTAssertEqual(server.requests(to: "/auth/refresh").count, 1, "a 429 renewal is never re-sent at once")
+        XCTAssertEqual(tokens.refreshToken(), "r1", "a 429 refresh must never log anyone out")
+        XCTAssertEqual(tokens.accessToken(), "old")
+    }
+
     func test503OnARequestNeverLogsOut() async throws {
         let (client, tokens) = makeClient()
         try tokens.store(accessToken: "A", refreshToken: "R")

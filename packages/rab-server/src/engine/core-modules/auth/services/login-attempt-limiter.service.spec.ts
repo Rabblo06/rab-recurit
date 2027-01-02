@@ -2,7 +2,15 @@ import { HttpException, Logger } from '@nestjs/common';
 
 import { EnvironmentVariables } from '../../environment/environment-variables';
 import { TOKEN_BUCKET_SCRIPT } from '../../rate-limit/token-bucket';
-import { LIMITER_EMAIL_KEY_SQL, LoginAttemptLimiterService, limiterEmailIdentifier, limiterIpIdentifier } from './login-attempt-limiter.service';
+import {
+  LIMITER_EMAIL_KEY_SQL,
+  LoginAttemptLimiterService,
+  REFRESH_REFUSED_TOKEN_IP_SCOPE,
+  REFRESH_UNVERIFIED_IP_SCOPE,
+  REFRESH_USER_IP_SCOPE,
+  limiterEmailIdentifier,
+  limiterIpIdentifier,
+} from './login-attempt-limiter.service';
 
 /**
  * ADMIN-SIGNIN-LIKE-TWENTY.md row 6 (owner decision 2026-12-26): Twenty's three password sign-in buckets, each per
@@ -414,6 +422,155 @@ describe('LoginAttemptLimiterService — Twenty sign-in buckets', () => {
       expect(b).toEqual(a);
       expect(c![0]).not.toBe(a![0]);
       expect(c![1]).not.toBe(a![1]);
+    });
+  });
+  describe('H243: sign-in renewal buckets (venue Wi-Fi)', () => {
+    const USER_A = '00000000-0000-4000-8000-00000000000a';
+    const USER_B = '00000000-0000-4000-8000-00000000000b';
+    const TOKEN_HASH = 'a'.repeat(64);
+    const OTHER_TOKEN_HASH = 'b'.repeat(64);
+
+    it('defaults: 5 per 60 s per (address, user) and 5 per 60 s per address for unverified renewals', () => {
+      expect(defaults.AUTH_REFRESH_USER_IP_BURST).toBe(5);
+      expect(defaults.AUTH_REFRESH_USER_IP_WINDOW_SECONDS).toBe(60);
+      expect(defaults.AUTH_REFRESH_INVALID_IP_BURST).toBe(5);
+      expect(defaults.AUTH_REFRESH_INVALID_IP_WINDOW_SECONDS).toBe(60);
+    });
+
+    it('a matched token charges ONE bucket, (address, user), in one script call; no email fold, no database read', async () => {
+      const { limiter, client, dataSource } = make();
+      await limiter.admitRefresh(USER_A, '203.0.113.9');
+      expect(client.eval).toHaveBeenCalledTimes(1);
+      const call = evalCall(client);
+      expect(call.script).toBe(TOKEN_BUCKET_SCRIPT);
+      expect(call.keys).toEqual([limiter.keyFor(REFRESH_USER_IP_SCOPE, `${USER_A}\n203.0.113.9`)]);
+      expect(call.specs).toEqual([{ capacity: 5, windowMs: 60_000, cost: 1 }]);
+      expect(dataSource.query).not.toHaveBeenCalled();
+    });
+
+    it('denial: two people behind one address never share a bucket, and the unverified bucket is a third, separate one', async () => {
+      const { limiter, client } = make();
+      await limiter.admitRefresh(USER_A, '203.0.113.9');
+      await limiter.admitRefresh(USER_B, '203.0.113.9');
+      await limiter.chargeUnverifiedRefresh('203.0.113.9');
+      const keys = [0, 1, 2].map((n) => evalCall(client, n).keys[0]);
+      expect(new Set(keys).size).toBe(3);
+      expect(keys[2]).toBe(limiter.keyFor(REFRESH_UNVERIFIED_IP_SCOPE, '203.0.113.9'));
+      expect(evalCall(client, 2).specs).toEqual([{ capacity: 5, windowMs: 60_000, cost: 1 }]);
+    });
+
+    it('denial: every unverified value from one /64 lands on the SAME bucket (no value, and no address in the /64, buys a fresh counter)', async () => {
+      const { limiter, client } = make();
+      await limiter.chargeUnverifiedRefresh('2001:db8:4:7::1');
+      await limiter.chargeUnverifiedRefresh('2001:db8:4:7:aaaa:bbbb:cccc:dddd');
+      await limiter.chargeUnverifiedRefresh('2001:db8:4:8::1');
+      const [a, b, c] = [0, 1, 2].map((n) => evalCall(client, n).keys[0]);
+      expect(b).toBe(a);
+      expect(c).not.toBe(a);
+      // The (address, user) bucket groups the /64 the same way.
+      await limiter.admitRefresh(USER_A, '2001:db8:4:7::1');
+      await limiter.admitRefresh(USER_A, '2001:db8:4:7::2');
+      expect(evalCall(client, 4).keys).toEqual(evalCall(client, 3).keys);
+    });
+
+    it('no token, user id or address appears in a Redis key', async () => {
+      const { limiter, client } = make();
+      await limiter.admitRefresh(USER_A, '203.0.113.9');
+      await limiter.chargeUnverifiedRefresh('203.0.113.9');
+      for (const n of [0, 1]) {
+        const [key] = evalCall(client, n).keys;
+        expect(key).toMatch(/^crewflow:test:login-rate:refresh-(user|unverified|refused-token)-ip:[0-9a-f]{64}$/);
+        expect(key).not.toContain(USER_A);
+        expect(key).not.toContain('203.0.113.9');
+      }
+    });
+
+    it('refused: 429 REFRESH_RATE_LIMITED with a whole-second retryAfter and the same wording whichever bucket was short', async () => {
+      const { limiter } = make({ evalImpl: async () => [0, 1, 11_200] });
+      const user = await outcome(limiter.admitRefresh(USER_A, '203.0.113.9'));
+      const unverified = await outcome(limiter.chargeUnverifiedRefresh('203.0.113.9'));
+      expect(user.status).toBe(429);
+      expect(user.body).toEqual({
+        statusCode: 429,
+        code: 'REFRESH_RATE_LIMITED',
+        message: 'Too many sign-in renewals. Please try again in 12 seconds.',
+        retryAfter: 12,
+      });
+      expect(unverified).toEqual(user);
+    });
+
+    it('a matched token that is then refused gives the user token back and charges THAT token\'s bucket at the address (two calls, refund first)', async () => {
+      const { limiter, client } = make();
+      await limiter.refuseMatchedRefresh(USER_A, TOKEN_HASH, '203.0.113.9');
+      expect(client.eval).toHaveBeenCalledTimes(2);
+      expect(evalCall(client, 0).keys).toEqual([limiter.keyFor(REFRESH_USER_IP_SCOPE, `${USER_A}\n203.0.113.9`)]);
+      expect(evalCall(client, 0).specs).toEqual([{ capacity: 5, windowMs: 60_000, cost: -1 }]);
+      expect(evalCall(client, 1).keys).toEqual([limiter.keyFor(REFRESH_REFUSED_TOKEN_IP_SCOPE, `${TOKEN_HASH}\n203.0.113.9`)]);
+      expect(evalCall(client, 1).specs).toEqual([{ capacity: 5, windowMs: 60_000, cost: 1 }]);
+    });
+
+    it('#654 review M2 (denial): a refused real token never charges the per-address unknown-value bucket, and two refused tokens never share a bucket', async () => {
+      const { limiter, client } = make();
+      await limiter.refuseMatchedRefresh(USER_A, TOKEN_HASH, '203.0.113.9');
+      await limiter.refuseMatchedRefresh(USER_A, OTHER_TOKEN_HASH, '203.0.113.9');
+      await limiter.chargeUnverifiedRefresh('203.0.113.9');
+      const charged = [1, 3, 4].map((n) => evalCall(client, n).keys[0]);
+      expect(new Set(charged).size).toBe(3);
+      expect(charged.slice(0, 2)).not.toContain(limiter.keyFor(REFRESH_UNVERIFIED_IP_SCOPE, '203.0.113.9'));
+      expect(charged[0]).not.toContain(TOKEN_HASH); // the stored hash is hashed again into the key, never written as is
+      // The refused-token bucket groups an IPv6 /64 like the others.
+      await limiter.refuseMatchedRefresh(USER_A, TOKEN_HASH, '2001:db8:4:7::1');
+      await limiter.refuseMatchedRefresh(USER_A, TOKEN_HASH, '2001:db8:4:7::2');
+      expect(evalCall(client, 8).keys).toEqual(evalCall(client, 6).keys);
+    });
+
+    it('a refused token whose own bucket is short answers the same 429 REFRESH_RATE_LIMITED, after the person\'s refund was written', async () => {
+      const replies = [[1, 0, 0], [0, 1, 7_000]];
+      const { limiter, client } = make({ evalImpl: async () => replies.shift() });
+      const result = await outcome(limiter.refuseMatchedRefresh(USER_A, TOKEN_HASH, '203.0.113.9'));
+      expect(result.status).toBe(429);
+      expect(result.body).toMatchObject({ code: 'REFRESH_RATE_LIMITED', retryAfter: 7 });
+      expect(evalCall(client, 0).specs).toEqual([{ capacity: 5, windowMs: 60_000, cost: -1 }]);
+    });
+
+    it('#654 review I3: Redis failing on either half of the refused-token path is a 503 (the refund or the charge)', async () => {
+      jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+      for (const failAt of [0, 1]) {
+        let n = 0;
+        const { limiter } = make({ evalImpl: async () => (n++ === failAt ? Promise.reject(new Error('Connection is closed.')) : [1, 0, 0]) });
+        const result = await outcome(limiter.refuseMatchedRefresh(USER_A, TOKEN_HASH, '203.0.113.9'));
+        expect(result.status).toBe(503);
+        expect(result.body).toMatchObject({ code: 'RATE_LIMIT_UNAVAILABLE', retryAfter: 5 });
+      }
+    });
+
+    it('fail closed: a Redis error or an unexpected reply refuses every renewal path with 503 RATE_LIMIT_UNAVAILABLE (retryAfter 5)', async () => {
+      jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+      for (const evalImpl of [async () => Promise.reject(new Error('Connection is closed.')), async () => 'OK']) {
+        const { limiter } = make({ evalImpl });
+        for (const run of [
+          () => limiter.admitRefresh(USER_A, '203.0.113.9'),
+          () => limiter.chargeUnverifiedRefresh('203.0.113.9'),
+          () => limiter.refuseMatchedRefresh(USER_A, TOKEN_HASH, '203.0.113.9'),
+        ]) {
+          const result = await outcome(run());
+          expect(result.status).toBe(503);
+          expect(result.body).toMatchObject({ code: 'RATE_LIMIT_UNAVAILABLE', retryAfter: 5 });
+        }
+      }
+    });
+
+    it('bypass switch: with RAB_DISABLE_RATE_LIMIT=true the renewal buckets never touch Redis', async () => {
+      process.env.RAB_DISABLE_RATE_LIMIT = 'true';
+      try {
+        const { limiter, client } = make();
+        await limiter.admitRefresh(USER_A, '203.0.113.9');
+        await limiter.chargeUnverifiedRefresh('203.0.113.9');
+        await limiter.refuseMatchedRefresh(USER_A, TOKEN_HASH, '203.0.113.9');
+        expect(client.eval).not.toHaveBeenCalled();
+      } finally {
+        process.env.RAB_DISABLE_RATE_LIMIT = 'false';
+      }
     });
   });
 });
