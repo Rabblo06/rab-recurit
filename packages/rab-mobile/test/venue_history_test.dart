@@ -148,6 +148,25 @@ class HistoryFixture extends VenueManagerProvider {
   }
 }
 
+/// History rows the test sets, with the #538 flag on every row (so no report
+/// detail is read). [reportRows] may change between reloads.
+class MonthFixture extends HistoryFixture {
+  MonthFixture(this.reportRows);
+  List<ReportSummary> reportRows;
+  @override
+  Future<({List<ReportSummary> rows, int total})> loadReports(
+    String bucket, {
+    int page = 1,
+    int limit = 30,
+    bool background = false,
+  }) async {
+    calls.add('$bucket:$page');
+    if (this.fail) throw StateError('failed load');
+    final rows = bucket == 'history' ? reportRows : <ReportSummary>[];
+    return (rows: rows, total: rows.length);
+  }
+}
+
 void main() {
   setUpAll(() async {
     final fonts =
@@ -568,5 +587,208 @@ void main() {
         ).writeAsBytes(bytes!.buffer.asUint8List());
       });
     }
+  });
+
+  // Owner decision 2027-01-02 (History on the 1st, option b). The clock is
+  // pinned in every test, so none depends on the day CI runs.
+  group('History opens on last month when this month is empty', () {
+    const note = 'No shifts yet in January. Showing December.';
+    // The period button (the list's month headers repeat the month name).
+    Finder periodButton(String label) =>
+        find.widgetWithText(OutlinedButton, label);
+    ReportSummary row(String id, DateTime at) =>
+        summary(id, at, allReviewed: false);
+    void pin(DateTime now) {
+      venueHistoryClock = () => now;
+      addTearDown(() => venueHistoryClock = DateTime.now);
+    }
+
+    Future<void> refresh(WidgetTester t, MonthFixture f) async {
+      f.touch();
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 700));
+      await t.pumpAndSettle();
+    }
+
+    test('the rule: one month back, only when this month has no shift', () {
+      final jan1 = DateTime(2027, 1, 1, 9);
+      final dec = row('dec', DateTime(2026, 12, 20, 10));
+      final jan = row('jan', DateTime(2027, 1, 14, 10));
+      final nov = row('nov', DateTime(2026, 11, 20, 10));
+      expect(previousMonthFallback([dec], jan1)!.label, 'December 2026');
+      expect(previousMonthFallback([dec, jan], jan1), isNull);
+      expect(previousMonthFallback([nov], jan1), isNull);
+      expect(previousMonthFallback([], jan1), isNull);
+      // A leap-year February and a mid-month day work the same way.
+      expect(
+        previousMonthFallback([
+          row('feb', DateTime(2028, 2, 29, 10)),
+        ], DateTime(2028, 3, 15))!.label,
+        'February 2028',
+      );
+    });
+
+    testWidgets('1 Jan, shifts only in December: December, with the line', (
+      t,
+    ) async {
+      pin(DateTime(2027, 1, 1, 0, 1));
+      final f = MonthFixture([
+        row('dec-a', DateTime(2026, 12, 30, 18)),
+        row('dec-b', DateTime(2026, 12, 9, 10)),
+      ]);
+      await mount(t, f);
+      expect(periodButton('December 2026'), findsOneWidget);
+      expect(find.text('January 2027'), findsNothing);
+      expect(find.text(note), findsOneWidget);
+      expect(find.text('2'), findsOneWidget);
+      expect(find.text('Bartender dec-a'), findsOneWidget);
+      expect(find.text('Bartender dec-b'), findsOneWidget);
+      expect(find.text('No shifts in this period'), findsNothing);
+      // Emptiness ignores the tab: Need review stays on December too.
+      await t.tap(find.widgetWithText(TextButton, 'Need review'));
+      await t.pumpAndSettle();
+      expect(periodButton('December 2026'), findsOneWidget);
+      expect(t.takeException(), isNull);
+    });
+
+    testWidgets('15 Jan, shifts in January: January as before, no line', (
+      t,
+    ) async {
+      pin(DateTime(2027, 1, 15, 12));
+      final f = MonthFixture([
+        row('jan', DateTime(2027, 1, 14, 10)),
+        row('dec', DateTime(2026, 12, 20, 10)),
+      ]);
+      await mount(t, f);
+      expect(periodButton('January 2027'), findsOneWidget);
+      expect(find.text(note), findsNothing);
+      expect(find.byKey(const ValueKey('history-fallback-note')), findsNothing);
+      expect(find.text('1'), findsOneWidget);
+      expect(find.text('Bartender jan'), findsOneWidget);
+      expect(find.text('Bartender dec'), findsNothing);
+    });
+
+    testWidgets('15 Jan, January still empty: December, with the line', (
+      t,
+    ) async {
+      pin(DateTime(2027, 1, 15, 12));
+      final f = MonthFixture([row('dec', DateTime(2026, 12, 20, 10))]);
+      await mount(t, f);
+      expect(periodButton('December 2026'), findsOneWidget);
+      expect(find.text(note), findsOneWidget);
+      expect(find.text('Bartender dec'), findsOneWidget);
+    });
+
+    for (final (label, rows) in [
+      ('no shifts at all', <ReportSummary>[]),
+      (
+        'shifts only two months back (one month back only)',
+        [row('nov', DateTime(2026, 11, 20, 10))],
+      ),
+    ]) {
+      testWidgets('1 Jan, $label: January stays, with the empty text', (
+        t,
+      ) async {
+        pin(DateTime(2027, 1, 1, 9));
+        await mount(t, MonthFixture(rows));
+        expect(periodButton('January 2027'), findsOneWidget);
+        expect(find.text('No shifts in this period'), findsOneWidget);
+        expect(
+          find.text('Choose another period to see more history.'),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('history-fallback-note')),
+          findsNothing,
+        );
+        expect(find.text('Bartender nov'), findsNothing);
+      });
+    }
+
+    testWidgets('a later refresh never moves the period: January stays when '
+        'December shifts arrive', (t) async {
+      pin(DateTime(2027, 1, 1, 9));
+      final f = MonthFixture([]);
+      await mount(t, f);
+      expect(periodButton('January 2027'), findsOneWidget);
+      f.reportRows = [row('dec', DateTime(2026, 12, 20, 10))];
+      await refresh(t, f);
+      expect(f.calls.where((c) => c == 'history:1').length, 2);
+      expect(periodButton('January 2027'), findsOneWidget);
+      expect(find.text('No shifts in this period'), findsOneWidget);
+      expect(find.byKey(const ValueKey('history-fallback-note')), findsNothing);
+    });
+
+    testWidgets('fallen back, then a January shift arrives: December stays, '
+        'the line goes (it is no longer true)', (t) async {
+      pin(DateTime(2027, 1, 1, 9));
+      final f = MonthFixture([row('dec', DateTime(2026, 12, 20, 10))]);
+      await mount(t, f);
+      expect(find.text(note), findsOneWidget);
+      f.reportRows = [row('jan', DateTime(2027, 1, 1, 18)), ...f.reportRows];
+      await refresh(t, f);
+      expect(f.calls.where((c) => c == 'history:1').length, 2);
+      expect(periodButton('December 2026'), findsOneWidget);
+      expect(find.text('Bartender dec'), findsOneWidget);
+      expect(find.text('Bartender jan'), findsNothing);
+      expect(find.text(note), findsNothing);
+    });
+
+    testWidgets('the manager picks January after the fallback: January stays, '
+        'also after a refresh', (t) async {
+      pin(DateTime(2027, 1, 1, 9));
+      final f = MonthFixture([row('dec', DateTime(2026, 12, 20, 10))]);
+      await mount(t, f);
+      expect(periodButton('December 2026'), findsOneWidget);
+      await t.tap(periodButton('December 2026'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('2026'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('2027'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('December'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('Jan'));
+      await t.pumpAndSettle();
+      await t.ensureVisible(find.text('View month'));
+      await t.tap(find.text('View month'));
+      await t.pumpAndSettle();
+      expect(periodButton('January 2027'), findsOneWidget);
+      expect(find.text('No shifts in this period'), findsOneWidget);
+      expect(find.text(note), findsNothing);
+      await refresh(t, f);
+      expect(periodButton('January 2027'), findsOneWidget);
+      expect(find.text('No shifts in this period'), findsOneWidget);
+      expect(find.byKey(const ValueKey('history-fallback-note')), findsNothing);
+    });
+
+    testWidgets('a failed first load does not use up the check: Retry can '
+        'still fall back', (t) async {
+      pin(DateTime(2027, 1, 1, 9));
+      final f = MonthFixture([row('dec', DateTime(2026, 12, 20, 10))])
+        ..fail = true;
+      await mount(t, f);
+      expect(find.text('Retry'), findsOneWidget);
+      expect(find.text(note), findsNothing);
+      f.fail = false;
+      await t.tap(find.text('Retry'));
+      await t.pumpAndSettle();
+      expect(periodButton('December 2026'), findsOneWidget);
+      expect(find.text(note), findsOneWidget);
+      expect(find.text('Bartender dec'), findsOneWidget);
+    });
+
+    testWidgets('reopening History checks again', (t) async {
+      pin(DateTime(2027, 1, 1, 9));
+      final f = MonthFixture([]);
+      await mount(t, f);
+      expect(periodButton('January 2027'), findsOneWidget);
+      f.reportRows = [row('dec', DateTime(2026, 12, 20, 10))];
+      // A fresh open of the screen (new state), as when the tab is reopened.
+      await t.pumpWidget(const SizedBox());
+      await mount(t, f);
+      expect(periodButton('December 2026'), findsOneWidget);
+      expect(find.text(note), findsOneWidget);
+    });
   });
 }

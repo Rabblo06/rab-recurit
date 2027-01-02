@@ -243,6 +243,24 @@ class _ReportBucketListState extends State<ReportBucketList> {
 @visibleForTesting
 DateTime Function() venueHistoryClock = DateTime.now;
 
+/// Owner decision 2027-01-02 (History on the 1st, option b): when the month
+/// History opens on ([opening]) has no shift at all (whatever the tab) and the
+/// month before has at least one, History opens on that month instead. One
+/// month back only: null when this month has shifts or both months are empty.
+/// Display only; every row is still the server's scoped report list.
+@visibleForTesting
+HistoryPeriod? previousMonthFallback(
+  List<ReportSummary> rows,
+  DateTime opening,
+) {
+  final current = HistoryPeriod.month(opening);
+  if (rows.any((r) => current.contains(r.startsAt))) return null;
+  final previous = HistoryPeriod.month(
+    DateTime(opening.year, opening.month - 1),
+  );
+  return rows.any((r) => previous.contains(r.startsAt)) ? previous : null;
+}
+
 /// Read every authorized page from both server buckets: outstanding attendance
 /// can exist in both. Never publish a partial count when a page fails.
 Future<List<ReportSummary>> loadCompleteHistory(
@@ -287,6 +305,16 @@ class _HistoryContentState extends State<_HistoryContent> {
   // shift on every refresh.
   final Map<String, ({String signature, bool approved})> _approval = {};
   HistoryPeriod _period = HistoryPeriod.month(venueHistoryClock());
+
+  /// Whether the opening-month check ([previousMonthFallback]) has run. It
+  /// runs once, on the first list that loads after the tab opens; a later
+  /// refresh or a period the manager picked never moves the period. A failed
+  /// load leaves it false on purpose, so the first load that succeeds (e.g.
+  /// Retry) can still fall back: nothing was shown yet.
+  bool _openingChecked = false;
+
+  /// The opening month when History fell back to the month before it.
+  DateTime? _fellBackFrom;
   int _filter = 0, _generation = 0;
   bool _loading = true;
   String? _error;
@@ -335,6 +363,18 @@ class _HistoryContentState extends State<_HistoryContent> {
           background: background,
         ),
       );
+      // The opening-month check, before the detail reads below so they read
+      // the period that will be shown. Applied with the rows (one setState),
+      // so the empty opening month never flashes.
+      var period = _period;
+      DateTime? fellBackFrom;
+      if (!_openingChecked) {
+        final previous = previousMonthFallback(rows, _period.start);
+        if (previous != null) {
+          fellBackFrom = _period.start;
+          period = previous;
+        }
+      }
       // Phase B M6 (#538): the row says itself whether every seat is
       // reviewed, so no report is read for it. Only a row from a server
       // without that field falls back to reading its report (as before).
@@ -348,7 +388,7 @@ class _HistoryContentState extends State<_HistoryContent> {
           .where(
             (r) =>
                 r.allStaffReviewed == null &&
-                _period.contains(r.startsAt) &&
+                period.contains(r.startsAt) &&
                 _approval[r.shiftId]?.signature != _signature(r),
           )
           .toList();
@@ -375,6 +415,11 @@ class _HistoryContentState extends State<_HistoryContent> {
       final ids = rows.map((r) => r.shiftId).toSet();
       _approval.removeWhere((id, _) => !ids.contains(id));
       setState(() {
+        if (!_openingChecked) {
+          _openingChecked = true;
+          _period = period;
+          _fellBackFrom = fellBackFrom;
+        }
         _rows = rows;
         _approved
           ..clear()
@@ -458,6 +503,16 @@ class _HistoryContentState extends State<_HistoryContent> {
     final motion = ShiftMotion.reduced(context)
         ? Duration.zero
         : const Duration(milliseconds: 220);
+    // Only while History shows the month it fell back to, and only while the
+    // opening month still has no shift (a later January shift makes the line
+    // untrue; the period itself stays, as the owner asked).
+    final from = _fellBackFrom;
+    final fallbackNote =
+        from != null &&
+            !_rows.any((r) => HistoryPeriod.month(from).contains(r.startsAt))
+        ? 'No shifts yet in ${DateFormat('MMMM').format(from)}. '
+              'Showing ${DateFormat('MMMM').format(_period.start)}.'
+        : null;
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: SystemUiOverlayStyle.light,
       child: CrewRefreshIndicator(
@@ -558,7 +613,11 @@ class _HistoryContentState extends State<_HistoryContent> {
                           staff: true,
                         );
                         if (period != null && mounted) {
-                          setState(() => _period = period);
+                          setState(() {
+                            _period = period;
+                            _openingChecked = true;
+                            _fellBackFrom = null;
+                          });
                           await _reload();
                         }
                       },
@@ -572,6 +631,18 @@ class _HistoryContentState extends State<_HistoryContent> {
                         ],
                       ),
                     ),
+                    if (fallbackNote != null) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        fallbackNote,
+                        key: const ValueKey('history-fallback-note'),
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                          color: Color(0xFFB6B6BA),
+                          fontSize: 12,
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),

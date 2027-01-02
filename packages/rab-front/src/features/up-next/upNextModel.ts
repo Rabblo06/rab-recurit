@@ -36,6 +36,11 @@ export const LONDON = 'Europe/London';
 export function londonDate(date: Date) {
   return date.toLocaleDateString('en-CA', { timeZone: LONDON });
 }
+/** The calendar month before a `YYYY-MM` month: `2027-01` → `2026-12`. */
+export function previousMonth(month: string) {
+  const [year, value] = month.split('-').map(Number);
+  return value === 1 ? `${year - 1}-12` : `${year}-${String(value - 1).padStart(2, '0')}`;
+}
 export function upcomingShifts(shifts: Shift[], now: Date) {
   return shifts
     .filter(
