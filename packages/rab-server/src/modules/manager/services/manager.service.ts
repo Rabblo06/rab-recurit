@@ -38,7 +38,7 @@ import { ManagerProfile } from '../entities/manager-profile.entity';
 import { ManagerVenue } from '../entities';
 import { assertPlatformAdminTargetAllowed } from '../../../engine/core-modules/platform-admin/platform-admin-target-guard';
 import { refuseInspection } from '../../../engine/core-modules/platform-admin/admin-actor';
-import { assertAuthContextCacheInvalidated } from '../../../engine/core-modules/auth/services/auth-context-cache-invalidation';
+import { clearAuthContextCacheAfterWrite } from '../../../engine/core-modules/auth/services/auth-context-cache-invalidation';
 
 /** Same allowlist-via-lookup-map pattern as `StaffService`'s `STAFF_SORT_COLUMNS` — see that file's comment. */
 const MANAGER_SORT_COLUMNS: Record<string, string> = {
@@ -849,8 +849,8 @@ export class ManagerService {
       });
       return this.toSummaryWithInvite(manager, profile);
     });
-    // L2: after the commit, awaited; a failed delete answers 503 AUTH_CONTEXT_CACHE_NOT_CLEARED (the change is saved).
-    if (targetUserId) await assertAuthContextCacheInvalidated([{ kind: 'user', userId: targetUserId }], active ? 'account_reactivated' : 'account_suspended');
+    // L2: after the commit, awaited; a failed delete raises the ALERT and the write still succeeds (owner Q2; the change is saved and in effect).
+    if (targetUserId) await clearAuthContextCacheAfterWrite([{ kind: 'user', userId: targetUserId }], active ? 'account_reactivated' : 'account_suspended');
     return summary;
   }
 
@@ -950,7 +950,7 @@ export class ManagerService {
       resetUserId = profile.userId;
     }));
     // L2 (review of #643, L): must_reset_password is in the cache key; the entry goes after the commit too, awaited.
-    if (resetUserId) await assertAuthContextCacheInvalidated([{ kind: 'user', userId: resetUserId }], 'admin_password_reset');
+    if (resetUserId) await clearAuthContextCacheAfterWrite([{ kind: 'user', userId: resetUserId }], 'admin_password_reset');
   }
 
   private async findPendingProfileOrFail(manager: EntityManager, ctx: AuthContext, id: string): Promise<ManagerProfile> {
@@ -1333,7 +1333,7 @@ export class ManagerService {
       return this.deleteUserWithin(manager, ctx, id);
     });
     await this.invalidateUserDisplay(deletedUserId);
-    await assertAuthContextCacheInvalidated([{ kind: 'user', userId: deletedUserId }], 'account_deleted'); // L2
+    await clearAuthContextCacheAfterWrite([{ kind: 'user', userId: deletedUserId }], 'account_deleted'); // L2
   }
 
   /**
@@ -1350,7 +1350,7 @@ export class ManagerService {
       return this.deleteUserWithin(manager, ctx, id, { workspaceId: ctx.workspaceId ?? null, type: ManagerType.VENUE });
     });
     await this.invalidateUserDisplay(deletedUserId);
-    await assertAuthContextCacheInvalidated([{ kind: 'user', userId: deletedUserId }], 'account_deleted'); // L2
+    await clearAuthContextCacheAfterWrite([{ kind: 'user', userId: deletedUserId }], 'account_deleted'); // L2
   }
 
   /** Shared body; never reachable without one of the two permission checks above. */
@@ -1392,6 +1392,6 @@ export class ManagerService {
       erasedUserId = profile.userId;
     });
     await this.invalidateUserDisplay(erasedUserId);
-    if (erasedUserId) await assertAuthContextCacheInvalidated([{ kind: 'user', userId: erasedUserId }], 'account_erased'); // L2
+    if (erasedUserId) await clearAuthContextCacheAfterWrite([{ kind: 'user', userId: erasedUserId }], 'account_erased'); // L2
   }
 }

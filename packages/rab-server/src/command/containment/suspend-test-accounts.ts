@@ -29,10 +29,7 @@ import { DataSource, EntityManager } from 'typeorm';
 import { AuditAction, AuditService } from '../../engine/core-modules/audit/audit.service';
 import { RefreshTokenService } from '../../engine/core-modules/auth/token/services/refresh-token.service';
 import { SecurityVersionService } from '../../engine/core-modules/auth/services/security-version.service';
-import {
-  assertAuthContextCacheInvalidated,
-  AuthContextCacheNotClearedException,
-} from '../../engine/core-modules/auth/services/auth-context-cache-invalidation';
+import { clearAuthContextCacheAfterWrite } from '../../engine/core-modules/auth/services/auth-context-cache-invalidation';
 import { AuthContext } from '../../engine/core-modules/tenant/auth-context.interface';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
 import { WorkspaceMembershipService } from '../../engine/core-modules/tenant/workspace-membership.service';
@@ -232,14 +229,12 @@ export async function suspendContainmentTargets(
       // L2 (security review of #643, M): after the commit, awaited. A failed AUTH_CONTEXT delete never stops the run (that
       // would leave the remaining compromised accounts active): the account is reported suspended with the failure, and
       // the run exits non-zero at the end. The stale entry is unreachable by key (its status is in the key), <= 60 s.
-      let cacheCleared = true;
-      try {
-        await assertAuthContextCacheInvalidated([{ kind: 'user', userId: v.userId }], 'containment_suspend');
-      } catch (error) {
-        if (!(error instanceof AuthContextCacheNotClearedException)) throw error;
-        cacheCleared = false;
-        cacheDeleteFailed.push(v.userId);
-      }
+      // Owner Q2: the helper never throws for a failed delete; it raises the alert and reports it, and the run still exits
+      // non-zero at the end (ContainmentCacheDeleteIncomplete).
+      const { ok: cacheCleared } = await clearAuthContextCacheAfterWrite([{ kind: 'user', userId: v.userId }], 'containment_suspend', {
+        processLabel: 'cli:containment',
+      });
+      if (!cacheCleared) cacheDeleteFailed.push(v.userId);
       options.onOutcome(
         cacheCleared
           ? { userId: v.userId, organisationId: v.organisationId, result: 'suspended' }

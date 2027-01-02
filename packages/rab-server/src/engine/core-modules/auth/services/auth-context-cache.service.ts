@@ -9,6 +9,11 @@ import { AuthCacheRedisClientProvider } from './auth-cache-redis-client.provider
 import { resolveAuthCacheMacKey } from '../../secret-encryption/keyring.util';
 import { cacheDeleteBreakerOpen, tripCacheDeleteBreaker } from '../../session-snapshot-cache/cache-delete-breaker';
 import {
+  attachSessionCacheReconnectClear,
+  ReconnectClearClient,
+  sessionCacheGateOpen,
+} from '../../session-snapshot-cache/session-cache-reconnect-clear';
+import {
   registerAuthContextCacheInvalidator,
   unregisterAuthContextCacheInvalidator,
   type AuthContextCacheInvalidator,
@@ -66,8 +71,8 @@ import {
  * of the last 120 s however long the organisation stays busy) written in the SAME MULTI as the entry, and
  * `invalidate(target)` deletes a target's entries (then re-reads the index, up to MAX_DELETE_PASSES, for a concurrent fill).
  * Every user status, membership and role writer awaits that delete after its commit
- * (`assertAuthContextCacheInvalidated`, auth-context-cache-invalidation.ts) and answers 503 AUTH_CONTEXT_CACHE_NOT_CLEARED
- * if it failed (like H153). Every security-version bump and revoke also reaches it after commit through
+ * (`clearAuthContextCacheAfterWrite`, auth-context-cache-invalidation.ts); a failed delete leaves the write successful and
+ * raises a critical ALERT (error log line + `auth.context_cache.delete_failed` to the external security audit sink, owner Q2). Every security-version bump and revoke also reaches it after commit through
  * `UserSessionCacheService.invalidate`. The key also carries the user's status and the exact roles held
  * (`readVector`'s `userState` / `roleAssignmentFingerprint`), so a raw SQL write that bumps nothing is still a new key.
  * No hit is served while this process's cache-delete breaker is open (a delete failed or timed out in the last 60 s), and
@@ -135,12 +140,28 @@ export class AuthContextCacheService implements AuthContextCacheInvalidator, OnM
     this.macKeyId = resolved.keyId;
   }
 
+  private detachReconnectGate: (() => void) | null = null;
+
   onModuleInit(): void {
     registerAuthContextCacheInvalidator(this);
+    // Owner Q2 (2 Jan 05:30), "the H153 reconnect clear applies": `get` and `set` honour the H153 reconnect gate
+    // (session-cache-reconnect-clear.ts), which UserSessionCacheService attaches to this same Redis client
+    // (AuthCacheRedisClientProvider) whenever the session cache is on. With the session cache emergency-off and this cache
+    // on, nothing else would attach it, so this service does (one attach per process; the clear itself stays fixed to the
+    // usersession prefix, and the gate makes every AUTH_CONTEXT read after a lost connection wait for it).
+    if (this.isEnabled() && this.env.get('USER_SESSION_CACHE_ENABLED') === false) {
+      this.detachReconnectGate = attachSessionCacheReconnectClear(this.redis.client as unknown as ReconnectClearClient, {
+        envName: String(this.env.get('NODE_ENV')),
+        bullmqPrefix: this.env.get('BULLMQ_PREFIX') as string | undefined,
+        logger: this.logger,
+      });
+    }
   }
 
   onModuleDestroy(): void {
     unregisterAuthContextCacheInvalidator(this);
+    this.detachReconnectGate?.();
+    this.detachReconnectGate = null;
   }
 
   private mac(key: string, payload: string): string {
@@ -197,10 +218,11 @@ export class AuthContextCacheService implements AuthContextCacheInvalidator, OnM
   /**
    * Never throws — any Redis failure (timeout, disconnect, malformed payload) is treated as a plain miss. Also a miss while
    * this process's cache-delete breaker is open (L2: a delete failed or timed out in the last 60 s, so an entry that should
-   * be gone may still be in Redis; every request reads PostgreSQL until every such entry has expired).
+   * be gone may still be in Redis; every request reads PostgreSQL until every such entry has expired), and while the H153
+   * reconnect gate is closed (owner Q2: after a lost Redis connection, PostgreSQL serves until the scoped clear finished).
    */
   async get(key: string): Promise<CachedSnapshotData | null> {
-    if (!this.isEnabled() || cacheDeleteBreakerOpen()) return null;
+    if (!this.isEnabled() || cacheDeleteBreakerOpen() || !sessionCacheGateOpen()) return null;
     try {
       const raw = await this.redis.client.get(key);
       if (!raw) return null;
@@ -227,7 +249,7 @@ export class AuthContextCacheService implements AuthContextCacheInvalidator, OnM
    * if the MULTI did not complete the entry is taken out again (best effort; bounded by the 60 s TTL and the version key).
    */
   async set(key: string, data: CachedSnapshotData, owners: AuthContextCacheOwners): Promise<void> {
-    if (!this.isEnabled() || cacheDeleteBreakerOpen()) return;
+    if (!this.isEnabled() || cacheDeleteBreakerOpen() || !sessionCacheGateOpen()) return;
     try {
       const payload = JSON.stringify(data);
       let tx = this.redis.client.multi().set(key, JSON.stringify({ d: payload, m: this.mac(key, payload), k: this.macKeyId }), 'EX', AUTH_CONTEXT_CACHE_TTL_SECONDS);

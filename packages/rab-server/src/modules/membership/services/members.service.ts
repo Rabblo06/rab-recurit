@@ -13,7 +13,7 @@ import { MemberRolePolicyService } from '../../identity/services/member-role-pol
 import { deactivateAllPushDevicesForUser } from '../../../engine/core-modules/push/push-device-deactivation';
 import { assertPlatformAdminTargetAllowed } from '../../../engine/core-modules/platform-admin/platform-admin-target-guard';
 import { refuseInspection } from '../../../engine/core-modules/platform-admin/admin-actor';
-import { assertAuthContextCacheInvalidated } from '../../../engine/core-modules/auth/services/auth-context-cache-invalidation';
+import { clearAuthContextCacheAfterWrite } from '../../../engine/core-modules/auth/services/auth-context-cache-invalidation';
 
 export type MemberStatus = 'active' | 'pending_setup' | 'suspended' | 'inactive';
 
@@ -90,8 +90,8 @@ export class MembersService {
       });
       return true;
     });
-    // L2: after the commit, awaited; a failed delete answers 503 AUTH_CONTEXT_CACHE_NOT_CLEARED (the change is saved).
-    if (changed) await assertAuthContextCacheInvalidated([{ kind: 'user', userId }], 'member_role_changed');
+    // L2: after the commit, awaited; a failed delete raises the ALERT and the write still succeeds (owner Q2; the change is saved and in effect).
+    if (changed) await clearAuthContextCacheAfterWrite([{ kind: 'user', userId }], 'member_role_changed');
   }
 
   /** Suspend a member's access to this workspace (reversible). Owner-only; never the owner themselves. */
@@ -111,7 +111,7 @@ export class MembersService {
       await this.audit.record(manager, ctx, AuditAction.MEMBER_SUSPENDED, { entityType: 'user', entityId: userId, metadata: { workspaceId: ctx.workspaceId } });
       return true;
     });
-    if (changed) await assertAuthContextCacheInvalidated([{ kind: 'user', userId }], 'member_suspended'); // L2
+    if (changed) await clearAuthContextCacheAfterWrite([{ kind: 'user', userId }], 'member_suspended'); // L2
   }
 
   async reinstate(ctx: AuthContext, userId: string): Promise<void> {
@@ -125,7 +125,7 @@ export class MembersService {
       await this.audit.record(manager, ctx, AuditAction.MEMBER_REINSTATED, { entityType: 'user', entityId: userId, metadata: { workspaceId: ctx.workspaceId } });
       return true;
     });
-    if (changed) await assertAuthContextCacheInvalidated([{ kind: 'user', userId }], 'member_reinstated'); // L2
+    if (changed) await clearAuthContextCacheAfterWrite([{ kind: 'user', userId }], 'member_reinstated'); // L2
   }
 
   private async assertOwnerTx(manager: EntityManager, ctx: AuthContext, flag: typeof PermissionFlag.ROLE_VIEW | typeof PermissionFlag.ROLE_MANAGE): Promise<{ ownerUserId: string }> {

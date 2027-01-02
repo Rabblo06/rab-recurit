@@ -414,7 +414,7 @@ export class EnvironmentVariables {
    * closes the three reasons review M-1 of #636 kept it off: (1) known gap A-1: the key also carries the exact roles held
    * (`roleAssignmentFingerprint`), so an equal-version role swap is a new key; (2) a status change with no version bump: the
    * key also carries the user's status (`userState`), and every status / membership / role writer deletes the user's
-   * entries after its commit, awaited (auth-context-cache-invalidation.ts; 503 AUTH_CONTEXT_CACHE_NOT_CLEARED on failure),
+   * entries after its commit, awaited (auth-context-cache-invalidation.ts; on failure the write succeeds and a critical ALERT is raised, owner Q2),
    * with a 60 s TTL; (3) the session-snapshot path (`buildWithDeadlines`) never uses this cache, so that cache fills and
    * re-checks as before. This flag is the EMERGENCY OFF: `AUTH_CONTEXT_CACHE_ENABLED=false` in the environment (runtime.env
    * on DigitalOcean), then RECREATE rab-api and rab-worker (`up -d --force-recreate --no-deps rab-api rab-worker`;

@@ -14,19 +14,19 @@ import * as ts from 'typescript';
  *      under packages/rab-server/src (migrations excluded: they run before the process serves traffic), to a user's status,
  *      must_reset_password or deletion, `core.user_role`, `core.workspace_membership`, `core.organisation_member` or
  *      `core.role_permission` is attributed to its enclosing function or method (`file#method`). That method must itself
- *      await `assertAuthContextCacheInvalidated(` OUTSIDE its transaction callback, or be on REVIEWED_METHODS with the
+ *      await `clearAuthContextCacheAfterWrite(` OUTSIDE its transaction callback, or be on REVIEWED_METHODS with the
  *      reason it needs no awaited delete of its own; a whole file may be on REVIEWED_FILES only when it is not runtime code
  *      (SQL text, seeds, offline scripts). A new writer fails here until it is wired or reviewed.
- *   2. METHOD pins: each known writer method calls `assertAuthContextCacheInvalidated(` in its OWN body, and OUTSIDE the
+ *   2. METHOD pins: each known writer method calls `clearAuthContextCacheAfterWrite(` in its OWN body, and OUTSIDE the
  *      transaction callback (`runInTenantContext` / `runInWorkspaceContext`), so the delete runs after the commit and its
- *      failure reaches the caller (the H153 sign-out census pins methods the same way).
+ *      failure raises the alert (owner Q2) (the H153 sign-out census pins methods the same way).
  *   3. The after-commit chain: `UserSessionCacheService.invalidate` (reached by every bumpUser / bumpRole / bumpOrganisation
  *      / bumpPlatformAdmin and every revoke) calls `invalidateAuthContextCache(`.
  *
  * Comments never count: they are blanked with the TypeScript parser's own comment ranges before any pattern runs.
  */
 const SERVER_SRC = path.resolve(__dirname, '../..');
-const ASSERT_CALL = /\bassertAuthContextCacheInvalidated\s*\(/;
+const ASSERT_CALL = /\bclearAuthContextCacheAfterWrite\s*\(/;
 
 /** A write that can change what an AUTH_CONTEXT entry says about a user. */
 const QUALIFIER = String.raw`(?:(?:"?[A-Za-z_]\w*"?|"?\$\{[^}]+\}"?)\.)?`;
@@ -208,7 +208,7 @@ function insideTransactionCallback(node: ts.Node, source: ts.SourceFile): boolea
 function assertCallsIn(fn: ts.FunctionLikeDeclaration, source: ts.SourceFile): Array<{ insideTransaction: boolean }> {
   const calls: Array<{ insideTransaction: boolean }> = [];
   const visit = (node: ts.Node) => {
-    if (ts.isCallExpression(node) && node.expression.getText(source) === 'assertAuthContextCacheInvalidated') {
+    if (ts.isCallExpression(node) && node.expression.getText(source) === 'clearAuthContextCacheAfterWrite') {
       calls.push({ insideTransaction: insideTransactionCallback(node, source) });
     }
     node.forEachChild(visit);
@@ -290,7 +290,7 @@ describe('AUTH_CONTEXT cache writer census (L2, owner 1 Jan 15:50)', () => {
     expect({ staleFiles, staleMethods }).toEqual({ staleFiles: [], staleMethods: [] });
   });
 
-  it.each(METHOD_PINS)('%s %s awaits assertAuthContextCacheInvalidated after its transaction', (file, method) => {
+  it.each(METHOD_PINS)('%s %s awaits clearAuthContextCacheAfterWrite after its transaction', (file, method) => {
     const text = fs.readFileSync(path.join(SERVER_SRC, file), 'utf8');
     const source = parse(stripComments(text), file);
     const fn = findFunction(source, method);
@@ -333,13 +333,13 @@ describe('AUTH_CONTEXT cache writer census (L2, owner 1 Jan 15:50)', () => {
           // One method is wired; its neighbour in the same file is not. A file-level check would pass this file.
           name: 'modules/x/half.service.ts',
           text: `class B {
-            async a(id) { await this.t.runInTenantContext(c, async (m) => m.query('DELETE FROM core.user_role WHERE user_id = $1', [id])); await assertAuthContextCacheInvalidated([{ kind: 'user', userId: id }], 'r'); }
+            async a(id) { await this.t.runInTenantContext(c, async (m) => m.query('DELETE FROM core.user_role WHERE user_id = $1', [id])); await clearAuthContextCacheAfterWrite([{ kind: 'user', userId: id }], 'r'); }
             async b(id) { await this.userRepository.update(id, { mustResetPassword: true }); }
           }`,
         },
         {
           name: 'modules/x/inside.service.ts',
-          text: `class C { async c(id) { await this.t.runInWorkspaceContext(c, async (m) => { await m.query('DELETE FROM core.organisation_member WHERE user_id = $1', [id]); await assertAuthContextCacheInvalidated([], 'r'); }); } }`,
+          text: `class C { async c(id) { await this.t.runInWorkspaceContext(c, async (m) => { await m.query('DELETE FROM core.organisation_member WHERE user_id = $1', [id]); await clearAuthContextCacheAfterWrite([], 'r'); }); } }`,
         },
         { name: 'modules/x/saved.service.ts', text: `class D { async d(user) { user.status = 'suspended'; await this.repo.save(user); } }` },
       ];
@@ -357,8 +357,8 @@ describe('AUTH_CONTEXT cache writer census (L2, owner 1 Jan 15:50)', () => {
     });
 
     it('an assert inside the transaction callback is reported, one after it is not', () => {
-      const inside = parse(`class S { async m() { await this.t.runInTenantContext(ctx, async (m) => { await assertAuthContextCacheInvalidated([], 'r'); }); } }`);
-      const after = parse(`class S { async m() { await this.t.runInTenantContext(ctx, async (m) => 1); await assertAuthContextCacheInvalidated([], 'r'); } }`);
+      const inside = parse(`class S { async m() { await this.t.runInTenantContext(ctx, async (m) => { await clearAuthContextCacheAfterWrite([], 'r'); }); } }`);
+      const after = parse(`class S { async m() { await this.t.runInTenantContext(ctx, async (m) => 1); await clearAuthContextCacheAfterWrite([], 'r'); } }`);
       expect(assertCallsIn(findFunction(inside, 'm')!, inside)).toEqual([{ insideTransaction: true }]);
       expect(assertCallsIn(findFunction(after, 'm')!, after)).toEqual([{ insideTransaction: false }]);
     });

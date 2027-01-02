@@ -5,12 +5,23 @@ import request from 'supertest';
 import { DataSource } from 'typeorm';
 
 import { AppModule } from '../../app.module';
+import type { SecurityAuditEvent } from '../../engine/core-modules/audit-sink/security-audit-sink';
+import { AuthCacheRedisClientProvider } from '../../engine/core-modules/auth/services/auth-cache-redis-client.provider';
+import {
+  AUTH_CONTEXT_CACHE_DELETE_FAILED_EVENT_TYPE,
+  clearAuthContextCacheAfterWrite,
+  currentAuthContextCacheInvalidatorForTests,
+  setAuthContextCacheAlertSinkForTests,
+} from '../../engine/core-modules/auth/services/auth-context-cache-invalidation';
+import { AuthContextCacheService } from '../../engine/core-modules/auth/services/auth-context-cache.service';
 import { PasswordHashingService } from '../../engine/core-modules/auth/services/password-hashing.service';
+import { resetCacheDeleteBreakerForTests } from '../../engine/core-modules/session-snapshot-cache/cache-delete-breaker';
 import { TenantContextService } from '../../engine/core-modules/tenant/tenant-context.service';
 import { applyGlobalValidationPipe } from '../../engine/utils/global-validation-pipe';
 import { integrationTestDatabaseReady } from '../../database/typeorm/core/integration-test-database-gate';
 import { createAdminDataSource } from './helpers/admin-datasource';
 import { TestIdentity, TestIdentityFactory } from './helpers/test-identities';
+import { scanKeys } from './helpers/test-redis';
 
 /**
  * Auth-cache layer 1 (2026-12-17: M1-M7, statement merges, window 0): every change to the auth path is a merge of statements
@@ -40,11 +51,15 @@ describeIfReady('layer 1: a revoked permission, a revoked session and a suspende
   let app: INestApplication;
   let adminDataSource: DataSource;
   let factory: TestIdentityFactory;
+  let authContextCache: AuthContextCacheService;
+  let authCacheRedis: AuthCacheRedisClientProvider;
 
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
     app = applyGlobalValidationPipe(moduleRef.createNestApplication());
     await app.init();
+    authContextCache = moduleRef.get(AuthContextCacheService);
+    authCacheRedis = moduleRef.get(AuthCacheRedisClientProvider);
     adminDataSource = createAdminDataSource();
     await adminDataSource.initialize();
     factory = new TestIdentityFactory({
@@ -161,6 +176,41 @@ describeIfReady('layer 1: a revoked permission, a revoked session and a suspende
         await sql(`UPDATE core."user" SET status = 'suspended' WHERE id = $1`, [manager.userId]);
         expect((await get('/rest/v1/venues', authorise)).status).toBe(401);
       });
+    });
+  });
+  // Owner Q2 (2 Jan 05:30): a failed AUTH_CONTEXT delete is a success + an alert, "only if a failed cache delete can never keep
+  // a suspended or removed user working". The abuse case: the suspension commits, its delete FAILS (the warm entry stays in
+  // Redis), the alert fires, and the very next request is still 401.
+  describe.each(KINDS)('%s: a suspension whose AUTH_CONTEXT delete FAILED', (kind) => {
+    afterEach(() => {
+      jest.restoreAllMocks();
+      setAuthContextCacheAlertSinkForTests(null);
+      resetCacheDeleteBreakerForTests();
+    });
+
+    it('the write succeeds with the alert, the warm entry is still in Redis, and the very next request is 401', async () => {
+      expect(authContextCache.isEnabled()).toBe(true);
+      const alerts: SecurityAuditEvent[] = [];
+      setAuthContextCacheAlertSinkForTests({ mode: 'stdout', emit: async (event) => (alerts.push(event), true) });
+      const { manager, sid, authorise } = await signedIn(kind, 'suspfail');
+      const get = await prepare('bump not due', sid);
+      expect((await get('/rest/v1/venues', authorise)).status).toBe(200);
+      expect((await get('/rest/v1/venues', authorise)).status).toBe(200); // served from the warm AUTH_CONTEXT entry
+      const warm = await scanKeys(authCacheRedis.client, `crewflow:*:authctx:${manager.organisationId}:*`);
+      expect(warm.length).toBeGreaterThan(0);
+
+      // The writer's steps: the suspension commits (status + security version), then its AUTH_CONTEXT delete, which fails.
+      await sql(`UPDATE core."user" SET status = 'suspended', security_version = security_version + 1 WHERE id = $1`, [manager.userId]);
+      const registered = currentAuthContextCacheInvalidatorForTests();
+      expect(registered).not.toBeNull();
+      jest.spyOn(registered!, 'invalidate').mockResolvedValue({ ok: false, deleted: 0 });
+      const result = await clearAuthContextCacheAfterWrite([{ kind: 'user', userId: manager.userId }], 'account_suspended');
+      expect(result).toEqual({ ok: false, failed: [{ kind: 'user', userId: manager.userId }] });
+      expect(alerts.map((a) => [a.type, a.severity])).toEqual([[AUTH_CONTEXT_CACHE_DELETE_FAILED_EVENT_TYPE, 'critical']]);
+      for (const key of warm) expect(await authCacheRedis.client.exists(key)).toBe(1); // nothing was deleted
+
+      // The mocked failure trips no breaker, so this proves the key alone denies: the committed status is in the key.
+      expect((await get('/rest/v1/venues', authorise)).status).toBe(401);
     });
   });
 });

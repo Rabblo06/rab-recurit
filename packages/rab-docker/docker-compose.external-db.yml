@@ -187,8 +187,9 @@ x-crewflow-optional-env: &optional-env
   # USER_SESSION_SNAPSHOT_CACHE_ENABLED=true refuses to boot: turn that off too. METADATA_L1_CACHE_ENABLED is the one
   # exception (stays off, below). --
   # AUTH_CONTEXT on since L2 (owner 1 Jan 15:50; THREAT-MODEL.md L2 entry): the key carries the user's status and exact
-  # roles, every status / membership / role writer deletes the user's entries after commit (503 AUTH_CONTEXT_CACHE_NOT_CLEARED
-  # if that fails), entries live 60 s, and the session-snapshot path never uses it.
+  # roles, every status / membership / role writer deletes the user's entries after commit (if that fails the write still
+  # succeeds and a critical auth.context_cache.delete_failed ALERT is raised, owner Q2), entries live 60 s, and the
+  # session-snapshot path never uses it.
   AUTH_CONTEXT_CACHE_ENABLED: ${AUTH_CONTEXT_CACHE_ENABLED:-true}
   # C1 session cache (measured saving H14/H50: -2 statements per web cookie request on a hit; liveness is still checked in
   # PostgreSQL every request; a failed sign-out delete answers 503 SIGN_OUT_CACHE_NOT_CLEARED, H153).

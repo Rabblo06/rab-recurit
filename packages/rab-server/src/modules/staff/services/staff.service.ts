@@ -18,7 +18,7 @@ import { isEmailUnavailableViolation } from '../../../engine/filters/email-unava
 import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { PermissionsService } from '../../../engine/core-modules/permissions/permissions.service';
 import { refuseInspection } from '../../../engine/core-modules/platform-admin/admin-actor';
-import { assertAuthContextCacheInvalidated } from '../../../engine/core-modules/auth/services/auth-context-cache-invalidation';
+import { clearAuthContextCacheAfterWrite } from '../../../engine/core-modules/auth/services/auth-context-cache-invalidation';
 import { EntityManager, In, QueryFailedError } from 'typeorm';
 
 import { AccountInvite, EmailOutbox, Organisation, OrganisationMember, Permission, Role, RolePermission, User, UserRole } from '../../identity/entities';
@@ -1004,8 +1004,8 @@ export class StaffService {
       if (onTransitioned) await onTransitioned(manager, profile);
       return this.toSummaryWithInvite(manager, profile);
     });
-    // L2: after the commit, awaited; a failed delete answers 503 AUTH_CONTEXT_CACHE_NOT_CLEARED (the change is saved).
-    if (statusChangedFor) await assertAuthContextCacheInvalidated([{ kind: 'user', userId: statusChangedFor }], 'account_status_changed');
+    // L2: after the commit, awaited; a failed delete raises the ALERT and the write still succeeds (owner Q2; the change is saved and in effect).
+    if (statusChangedFor) await clearAuthContextCacheAfterWrite([{ kind: 'user', userId: statusChangedFor }], 'account_status_changed');
     return summary;
   }
 
@@ -1131,7 +1131,7 @@ export class StaffService {
       resetUserId = profile.userId;
     }));
     // L2 (review of #643, L): must_reset_password is in the cache key; the entry goes after the commit too, awaited.
-    if (resetUserId) await assertAuthContextCacheInvalidated([{ kind: 'user', userId: resetUserId }], 'admin_password_reset');
+    if (resetUserId) await clearAuthContextCacheAfterWrite([{ kind: 'user', userId: resetUserId }], 'admin_password_reset');
   }
 
   /**
@@ -1330,7 +1330,7 @@ export class StaffService {
       deletedUserId = profile.userId;
     });
     await this.invalidateUserDisplay(deletedUserId);
-    if (deletedUserId) await assertAuthContextCacheInvalidated([{ kind: 'user', userId: deletedUserId }], 'account_deleted'); // L2
+    if (deletedUserId) await clearAuthContextCacheAfterWrite([{ kind: 'user', userId: deletedUserId }], 'account_deleted'); // L2
   }
 
   /**
@@ -1354,7 +1354,7 @@ export class StaffService {
       erasedUserId = profile.userId;
     });
     await this.invalidateUserDisplay(erasedUserId);
-    if (erasedUserId) await assertAuthContextCacheInvalidated([{ kind: 'user', userId: erasedUserId }], 'account_erased'); // L2
+    if (erasedUserId) await clearAuthContextCacheAfterWrite([{ kind: 'user', userId: erasedUserId }], 'account_erased'); // L2
   }
 
   /** Tombstones the replaced avatar (row kept as `DELETED`); its object is purged later by `storage:reconcile` — mirrors `ProfileService`'s own identical private helper for the self-service case. */

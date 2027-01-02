@@ -1,8 +1,15 @@
+import { Logger } from '@nestjs/common';
 import { UserStatus } from '@rab/shared';
+
+import type { SecurityAuditEvent } from '../../engine/core-modules/audit-sink/security-audit-sink';
 
 import { AuthCacheRedisClientProvider } from '../../engine/core-modules/auth/services/auth-cache-redis-client.provider';
 import { AuthContextCacheService } from '../../engine/core-modules/auth/services/auth-context-cache.service';
-import { currentAuthContextCacheInvalidatorForTests } from '../../engine/core-modules/auth/services/auth-context-cache-invalidation';
+import {
+  AUTH_CONTEXT_CACHE_DELETE_FAILED_EVENT_TYPE,
+  currentAuthContextCacheInvalidatorForTests,
+  setAuthContextCacheAlertSinkForTests,
+} from '../../engine/core-modules/auth/services/auth-context-cache-invalidation';
 import type { EnvironmentService } from '../../engine/core-modules/environment/environment.service';
 import { resetCacheDeleteBreakerForTests } from '../../engine/core-modules/session-snapshot-cache/cache-delete-breaker';
 import { awaitAllPendingCacheDeletes } from '../../engine/core-modules/session-snapshot-cache/pending-cache-deletes';
@@ -17,15 +24,19 @@ import {
 /**
  * L2, security review of #643 (M): with Redis DOWN, a containment run still suspends EVERY target (a failed AUTH_CONTEXT
  * cache delete must never leave the remaining compromised accounts active), reports each one as suspended with the failed
- * delete, and ends with a non-zero exit (ContainmentCacheDeleteIncomplete). No database: the tenant context runs the
+ * delete, and ends with a non-zero exit (ContainmentCacheDeleteIncomplete). Owner Q2: each failed delete also raises the
+ * alert (a critical auth.context_cache.delete_failed event to the security audit sink, labelled cli:containment). No database: the tenant context runs the
  * transaction body against an in-memory user table; Redis is a real client pointed at a port nothing listens on.
  */
 describe('containment: a failed AUTH_CONTEXT delete never stops the run (Redis down)', () => {
   jest.setTimeout(20_000);
   let provider: AuthCacheRedisClientProvider;
   let cache: AuthContextCacheService;
+  const alerts: SecurityAuditEvent[] = [];
 
   beforeAll(() => {
+    setAuthContextCacheAlertSinkForTests({ mode: 'stdout', emit: async (event) => (alerts.push(event), true) });
+    jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
     const values: Record<string, unknown> = { REDIS_URL: 'redis://127.0.0.1:1', NODE_ENV: 'test', APP_SECRET: 'k'.repeat(64), AUTH_CONTEXT_CACHE_ENABLED: true };
     const env = { get: (key: string) => values[key] } as unknown as EnvironmentService;
     provider = new AuthCacheRedisClientProvider(env);
@@ -35,6 +46,8 @@ describe('containment: a failed AUTH_CONTEXT delete never stops the run (Redis d
   });
 
   afterAll(async () => {
+    setAuthContextCacheAlertSinkForTests(null);
+    jest.restoreAllMocks();
     cache.onModuleDestroy();
     expect(currentAuthContextCacheInvalidatorForTests()).toBeNull();
     await awaitAllPendingCacheDeletes(500);
@@ -68,5 +81,8 @@ describe('containment: a failed AUTH_CONTEXT delete never stops the run (Redis d
     expect(error).toBeInstanceOf(ContainmentCacheDeleteIncomplete);
     expect((error as ContainmentCacheDeleteIncomplete).userIds).toEqual(['u-1', 'u-2', 'u-3']);
     expect((deps.refreshTokens.revokeAllForUser as jest.Mock).mock.calls).toHaveLength(3);
+    expect(alerts.map((a) => [a.type, a.severity, a.process])).toEqual(
+      Array.from({ length: 3 }, () => [AUTH_CONTEXT_CACHE_DELETE_FAILED_EVENT_TYPE, 'critical', 'cli:containment']),
+    );
   });
 });
