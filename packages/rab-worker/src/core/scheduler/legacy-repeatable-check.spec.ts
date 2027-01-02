@@ -132,6 +132,27 @@ describe('findLegacyRepeatables', () => {
     expect(formatVerdict(await findLegacyRepeatables(empty.redis, ['bull', P]))).toMatch(/: PASS - .*0 repeat set\(s\) scanned/);
   });
 
+  it('past the deadline the walk sends no further command (a slow Redis is not kept busy after the timeout)', async () => {
+    const calls: string[] = [];
+    const slow = {
+      scan: async () => {
+        calls.push('scan');
+        await new Promise((r) => setTimeout(r, 30));
+        return ['0', ['bull:rab-email:repeat']] as [string, string[]];
+      },
+      type: async () => {
+        calls.push('type');
+        return 'zset';
+      },
+      zscan: jest.fn(),
+      hexists: jest.fn(),
+    };
+    await expect(findLegacyRepeatablesWithin(slow as never, ['bull'], 10)).rejects.toBeInstanceOf(LegacyCheckTimeoutError);
+    await new Promise((r) => setTimeout(r, 60)); // let the abandoned walk reach its next command
+    expect(calls).toEqual(['scan']);
+    expect(slow.zscan).not.toHaveBeenCalled();
+  });
+
   it('a hung Redis ends in LegacyCheckTimeoutError, not a hang', async () => {
     const hung = { scan: () => new Promise(() => undefined), type: jest.fn(), zscan: jest.fn(), hexists: jest.fn() };
     await expect(findLegacyRepeatablesWithin(hung as never, [P], 20)).rejects.toBeInstanceOf(LegacyCheckTimeoutError);

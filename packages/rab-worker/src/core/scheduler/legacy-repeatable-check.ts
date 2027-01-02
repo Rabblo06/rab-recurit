@@ -89,7 +89,11 @@ export class LegacyCheckTimeoutError extends Error {
  * Walks every `<prefix>:*:repeat` sorted set of every given prefix (SCAN + TYPE), then each set's members (ZSCAN), and
  * classifies each member by HEXISTS `<prefix>:<queue>:repeat:<member>` `ic`. Nothing else is read, nothing is written.
  */
-export async function findLegacyRepeatables(redis: LegacyCheckRedis, prefixes: readonly string[]): Promise<LegacyRepeatableReport> {
+export async function findLegacyRepeatables(redis: LegacyCheckRedis, prefixes: readonly string[], deadline?: { at: number; ms: number }): Promise<LegacyRepeatableReport> {
+  // Checked before EVERY command: after a timeout the walk stops sending reads (Promise.race alone would not stop it).
+  const due = () => {
+    if (deadline && Date.now() >= deadline.at) throw new LegacyCheckTimeoutError(deadline.ms);
+  };
   const unique = [...new Set(prefixes.filter((p) => p.length > 0))];
   const queues: QueueRepeatReport[] = [];
   for (const prefix of unique) {
@@ -97,6 +101,7 @@ export async function findLegacyRepeatables(redis: LegacyCheckRedis, prefixes: r
     const setKeys = new Set<string>();
     let cursor = '0';
     do {
+      due();
       const [next, batch] = await redis.scan(cursor, 'MATCH', pattern, 'COUNT', LEGACY_CHECK_SCAN_COUNT);
       cursor = next;
       for (const key of batch) setKeys.add(key);
@@ -104,17 +109,20 @@ export async function findLegacyRepeatables(redis: LegacyCheckRedis, prefixes: r
     for (const key of [...setKeys].sort()) {
       const queue = queueOfRepeatKey(key, prefix);
       if (queue === null) continue;
+      due();
       if ((await redis.type(key)) !== 'zset') continue;
       const report: QueueRepeatReport = { prefix, queue, schedulers: 0, legacyKeyShape: 0, legacyNoSchedulerMetadata: 0 };
       const seen = new Set<string>();
       let memberCursor = '0';
       do {
+        due();
         const [next, flat] = await redis.zscan(key, memberCursor, 'COUNT', LEGACY_CHECK_SCAN_COUNT);
         memberCursor = next;
         for (let i = 0; i < flat.length; i += 2) {
           const member = flat[i]!;
           if (seen.has(member)) continue; // ZSCAN may return an element more than once
           seen.add(member);
+          due();
           if ((await redis.hexists(`${key}:${member}`, 'ic')) === 1) report.schedulers += 1;
           else if (hasLegacyRepeatableKeyShape(member)) report.legacyKeyShape += 1;
           else report.legacyNoSchedulerMetadata += 1;
@@ -128,7 +136,10 @@ export async function findLegacyRepeatables(redis: LegacyCheckRedis, prefixes: r
   return { prefixes: unique, queues, schedulers, legacy };
 }
 
-/** The same walk, bounded: rejects with LegacyCheckTimeoutError after `timeoutMs` (an in-flight read is simply abandoned). */
+/**
+ * The same walk, bounded: rejects with LegacyCheckTimeoutError after `timeoutMs`. The walk itself also stops at the deadline
+ * (no further command is sent); only a single read already in flight is abandoned.
+ */
 export async function findLegacyRepeatablesWithin(redis: LegacyCheckRedis, prefixes: readonly string[], timeoutMs: number): Promise<LegacyRepeatableReport> {
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<never>((_, reject) => {
@@ -136,7 +147,9 @@ export async function findLegacyRepeatablesWithin(redis: LegacyCheckRedis, prefi
     timer.unref?.();
   });
   try {
-    return await Promise.race([findLegacyRepeatables(redis, prefixes), timeout]);
+    const walk = findLegacyRepeatables(redis, prefixes, { at: Date.now() + timeoutMs, ms: timeoutMs });
+    walk.catch(() => undefined); // after the race is lost, the walk's own late rejection is not unhandled
+    return await Promise.race([walk, timeout]);
   } finally {
     if (timer) clearTimeout(timer);
   }

@@ -8,7 +8,9 @@ import { maskRedisSecrets, queueRedisUrl } from '@rab/server/engine/worker-share
  * Operator command (Phase F-5, READ-ONLY): before deploying bullmq 6 (PR #647), prove the queue Redis holds no old-style
  * repeatable-job entry that bullmq 6 refuses. Run it with the NEW image before `up -d` (DIGITALOCEAN.md section 8.1):
  *
- *   $C run --rm --no-deps rab-worker node packages/rab-worker/dist/tools/check-bullmq-legacy-schedules.js
+ *   $C run --rm --no-deps rab-api node packages/rab-worker/dist/tools/check-bullmq-legacy-schedules.js
+ *
+ * (rab-api, as every owner one-off: rab-worker's worker-start.sh refuses any argument.)
  *
  * It reads REDIS_QUEUE_URL (else REDIS_URL), NODE_ENV and BULLMQ_PREFIX from the container's environment and checks both
  * BullMQ prefixes Crewflow uses: `bull` (rab-email, rab-push, rab-shift-statements, rab-ai, the timer-trigger and audit

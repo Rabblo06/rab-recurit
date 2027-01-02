@@ -20583,7 +20583,8 @@ payslip was registered. That time is already shown as the document date and vers
   - *Scope:* it scans only `bull:*:repeat` and `<scan prefix>:*:repeat` (the prefix glob-escaped, so `MATCH` cannot widen),
     and never reads a cache, rate-limit, MFA or session key's contents. SCAN is cursor-based (COUNT 1000), so it never
     blocks Redis the way KEYS would.
-  - *It changes the Worker's start or weakens a refusal:* no. The start-up line is report only. It is bounded to 10 s,
+  - *It changes the Worker's start or weakens a refusal:* no. The start-up line is report only. It is bounded to 10 s
+    (the walk checks the deadline before every command, so a slow Redis is not kept busy after it),
     never throws, logs PASS as info and FOUND or a Redis error (masked) as a warning, and the boot then carries on to the
     same preflight and the same bullmq refusals as before. Fail closed is unchanged: it is bullmq's verify and the preflight
     that refuse, not this line. The operator command is bounded to 120 s.
