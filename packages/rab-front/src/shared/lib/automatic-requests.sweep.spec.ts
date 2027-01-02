@@ -77,7 +77,7 @@ const MANIFEST: Record<string, Partial<Record<Pattern, [count: number, how: How]
   'shared/components/kokonut/BackgroundPaths.tsx': { setInterval: [1, 'no-request'], pageListener: [1, 'no-request'] },
   'shared/hooks/useMyWorkspace.ts': { pollingOptions: [1, 'query-interval'] },
   'shared/lib/automatic-queries.ts': { setInterval: [1, 'marking-machinery'], pageListener: [2, 'marking-machinery'] },
-  'shared/lib/polling.ts': { refetchInterval: [1, 'marking-machinery'], timer: [1, 'person'] }, // refreshQuery after an action
+  'shared/lib/polling.ts': { refetchInterval: [1, 'marking-machinery'], focusRefetch: [1, 'query-focus'], timer: [1, 'person'] }, // refreshQuery after an action; the back-online refresh, gated by Retry-After
   'shared/lib/query/persist/persisted-query-cache.ts': { timer: [2, 'no-request'] }, // IndexedDB write throttle and restore timeout; neither sends a request
   'shared/lib/realtime-client.ts': { pageListener: [1, 'marked-at-call-site'], rawTransport: [1, 'marked-at-call-site'], timer: [4, 'marked-at-call-site'] }, // every connect marked
   'shared/lib/RealtimeProvider.tsx': { timer: [2, 'marked-at-call-site'] }, // event and reconcile refreshes: runAutomatic

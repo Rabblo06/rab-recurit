@@ -16496,20 +16496,6 @@ no reuse detection.
     (clamped to 15 minutes; 901 s refused by the CHECK); `login-handoff-wave4.integration.spec.ts` and
     `lane-d-login-handoff-peek.integration.spec.ts` (expiry and replay still refused).
 
-## 2026-12-26 — BUG-032 / H78: Settings → Members → Roles names the organisation in its role and holder queries (layer 3), not only RLS (branch fix/role-queries-org-predicate; SQL pending owner review H78)
-
-- **Gap (found by #494's separate security review, Info):** `RoleService.list()` read `core.role` with no `WHERE` at all, and the holder-count statement (`memberCountsTx`) joined `core.user_role` to `core.workspace_membership` with no organisation predicate. Tenant isolation for these reads rested on RLS alone (`role_tenant`, `user_role_select`, the membership policies): one of the five layers. Not a live disclosure, since RLS on the runtime login (`crewflow_app`, no BYPASSRLS) already hides another organisation's rows, but a single-layer control is not implemented by CLAUDE.md's rule.
-- **Actor → action → consequence considered:** *a Manager of organisation A opens Roles* → if role RLS ever regressed (a dropped or loosened policy, a migration run as a role that is not bound by FORCE), the list would show organisation B's role names and the counts would include B's holders. Now the statements themselves refuse B's rows. *Code that reaches RoleService directly (job, CLI, another service)* gets the same predicate, because it lives in the service, not the controller.
-- **Change (read-only statements; no migration, no schema, policy or grant change):** every statement takes the organisation from the verified `AuthContext.organisationId` (the value `TenantContextService` binds into `rab.organisation_id`), never from the request:
-  - `list()`: `find(Role, { where: { organisationId } })`, so `WHERE "Role"."organisation_id" = $1`;
-  - `memberCountsTx` (holder counts): `AND m.organisation_id = $2` on the membership join, plus `WHERE ur.organisation_id = $2`;
-  - `detailTx` (holder list): the same two predicates (`$3`);
-  - `loadRoleTx` (role by id, used by get / definition / update / delete): `WHERE id = $1 AND organisation_id = $2`. Another organisation's role is a 404, as before.
-- **Fail closed:** a context with no organisation (a platform-level actor) reads nothing: `list()` returns `[]` and a lookup by id is a 404, before any role, user_role or membership statement runs (the tenant bind, the ROLE_VIEW / ROLE_MANAGE check and, for update/delete, step-up run first; in practice a no-organisation actor is refused earlier by the ROLE_VIEW check). This guard is needed, not cosmetic: TypeORM 0.3 drops a `null` / `undefined` `where` value, so `{ organisationId: null }` would emit the statement with NO filter.
-- **Same results under current RLS:** RLS already restricts each table to `organisation_id = core.current_org()`, and `current_org()` is the same verified value, so the predicates only repeat what RLS allows. A context with no organisation got zero rows from RLS before; it gets `[]` / 404 now.
-- **Not changed (reported for follow-up, not the same trivial add):** `delete()`'s in-use guard (`count(*) FROM core.user_role WHERE role_id = $1`, and the same for `core.member_invitation`): narrowing a refusal guard does not strengthen it, so it is left as it is. Also the `role_id`-keyed reads of `role_object_permission` / `role_field_permission`, the name-clash check, and `MemberRolePolicyService`'s id-only `findOne(Role)` / `find(Role, { workspaceId })` lookups.
-- **Tests:** `modules/identity/__tests__/role-service-org-pin.spec.ts`: the SF-6 pattern. The integration suite cannot tell layer 3 from layer 4, so this pins each statement's `organisation_id = $n` with `$n` bound to the caller's organisation (list, counts, holder list, by-id for get and definition, and the `FOR UPDATE` by-id lookup for update and delete), and checks that no role statement runs with no organisation. All eight cases fail on the code before this change. `role-list-org-predicate.integration.spec.ts`: org B has more roles (an extra custom role) and more holders (two Staff on two roles). Org A's Manager gets exactly org A's role ids, org A's counts (1 + 1, total 2) and org A's holder list only, and B's role is a 404 for `get` and `getDefinition`. A control case shows B's Manager does see B's extra role with 2 holders, so the fixture is real.
-
 ## 2026-12-26 — Android: two-factor setup at sign-in, and the "two-factor was turned off" notice (owner decision 2026-12-26, same as Twenty's PROVISION_REQUIRED; branch tw-fe/android-setup-at-sign-in; client only, no SQL, no server change; the `mfa-enrol` gate on the server is tw-be PR 4)
 
 - **Surface:** `packages/rab-mobile/lib/core/auth/auth_provider.dart`, `lib/features/login/second_factor_screen.dart`, and one line in `lib/core/api/api_client.dart` (`kClientCapabilities = 'mfa-verify,mfa-enrol'`). Calls only the existing challenge routes: `/auth/mfa/challenge/enrolment`, `/enrolment/confirm`, `/verify` and `/cancel` (tw-be contract §7). No new stored data. The challenge token, the setup key and the recovery codes stay in memory only.
@@ -19317,155 +19303,6 @@ Reversal:   restore the CREWFLOW_REDIS_PASSWORD_SHA256 environment line and the 
   - **I-2.** `__tests__/integration/session-snapshot-cache.integration.spec.ts` (the Lua fill fence) now also runs as the restricted `crewflow` user (ci-worker.yaml, add-only).
   - **Tests:** `profile-sign-out-cache-not-cleared.spec.ts` (all three routes: failed, rejected, unscheduled, no tracked delete, timeout → 503; completed → passes; cache off → passes); `logout-cache-not-cleared.spec.ts` (+ no tracked delete → 503; nothing revoked → no expectation); `pending-cache-deletes.spec.ts` and `sign-out-cache-check.spec.ts` (`expectAtLeast`); `session-cache-reconnect-clear.spec.ts` (closed from start, first `ready` clears, already-ready attach clears at once); `cache-namespace-flush.spec.ts` (counters kept, unit and real Redis through `runCacheFlush('usersession')`); `session-cache-reconnect-clear.integration.spec.ts` (a fresh client clears what a previous instance left); `user-session-redis-cache.integration.spec.ts` (the real chain with a failing Redis: `POST /rest/v1/auth/logout` 503 with both cookie clears and Clear-Site-Data, healthy 204; `DELETE /rest/v1/profile/sessions` and `POST /rest/v1/profile/sessions/logout-all` 503).
 
-### Admin sign-in like Twenty, PR 7: the optional platform-admin identity proxy (2026-12-26, lane tw-be)
-
-- **What changed.** There are four new optional settings, `SERVER_ADMIN_IDENTITY_ASSERTION_{HEADER,JWKS_URL,ISSUER,AUDIENCE}`,
-  named and modelled exactly like Twenty's settings (owner prompt, row 12). They are off by default: with none set, nothing changes and
-  no I/O is added.
-- **When all four are set,** every authenticated request whose actor is a platform admin must carry, in the configured
-  header, a JWT from the identity proxy (for example Cloudflare Access, header `Cf-Access-Jwt-Assertion`) that meets all
-  of these:
-  - it is signed by a key published at the JWKS URL;
-  - each key allows one algorithm: RS256 for an RSA key of 2048 bits or more, ES256 for a P-256 key. Never a
-    shared-secret algorithm, so the public key can never be used to sign;
-  - the issuer is exactly the configured one, and the audience includes the configured one;
-  - `exp` is present and in the future, and any `nbf` is not in the future;
-  - its `email` is the admin's own email, read from `core."user"`, never from the client. The comparison folds A–Z only:
-    no trim and no Unicode folding, so U+212A KELVIN SIGN never matches `k` (#509 review L3);
-  - an `email_verified` claim, when present, is `true` (#509 review L3);
-  - its header names no `crit` extension (the JWT library would ignore one, so it is refused; #509 review item 8).
-  The check runs in `JwtAuthGuard` for the real actor, before Admin Inspect rebuilds the context. It therefore covers
-  the Admin Panel, ordinary routes, the realtime stream, and starting or using an inspect session.
-  `PlatformAdminGuard` requires the same verdict again on every Admin Panel route.
-- **Answers.**
-  - Every refusal gets one 403 body, `ADMIN_IDENTITY_ASSERTION_REQUIRED`, so the answer never says which check failed.
-  - "Could not check" gets 503 `AUTH_UNAVAILABLE`: keys that cannot be fetched, keys older than 1 h whose refetch failed,
-    or a database error. It is never a pass, and clients keep the session on 503.
-  - The log line carries the reason and the user id only, never the assertion, an email or a key.
-  - Every refusal is also audited (#509 review L5): `admin.identity_assertion_refused`, with `metadata.reason` (the refusal
-    code) and the admin as actor, in the admin's own organisation. It never holds a token, an email or a header value. At
-    most one row per admin and reason per minute per API process, concurrent refusals included: the slot is claimed before
-    the write (an in-process dedupe like `admin.health_viewed`; no Redis). The write is bounded at 2 s, and a failed or slow
-    write still refuses with the same 403. A failed write gives the slot back, so the next refusal is recorded; a timed-out
-    one keeps it until the write settles (given back if it then fails) or the minute ends. The row is shipped
-    off-host like every platform-admin action.
-  - **Logout is the one exemption (#509 review M1).** `POST /auth/logout` carries `@AllowWithoutAdminIdentityAssertion()`,
-    so an admin refused by the proxy can still end their own session: the session and its refresh family are revoked and
-    the cookies cleared. Every other check on that route stays, including the Origin check for cookies, and nothing is
-    marked verified there. A spec fails if the decorator, its metadata key or an alias is referenced anywhere else.
-    Scope of that exemption: without an assertion the caller can end only their OWN sessions: the one making the request,
-    another of their own sessions if they present that session's refresh token, and their own push device
-    (`pushDeviceId`). Never another user's (a foreign refresh token is refused, as before), and there is no "sign out
-    everywhere" on this route.
-  - **The realtime stream ends when the assertion does (#509 review L4).** `JwtAuthGuard` records the verified
-    assertion's `exp` on the request's AuthContext, and the stream's heartbeat closes the stream at the first beat after
-    it, the same way it closes one at an access token's expiry.
-- **Keys.**
-  - Fetched with a 5 s timeout and no redirects, by one shared fetch. The body is read as a stream and counted in bytes:
-    past 256 KB the stream is cancelled and the fetch fails, and a declared Content-Length over 256 KB fails before any
-    read (#509 review L2; corrected from "at most 256 KB", which measured UTF-16 units after buffering the whole body).
-  - A key set with two entries for the same `kid` is unusable, so the fetch fails (503; #509 review item 8).
-  - An unknown key id while the latest fetch attempt failed is 503 ("could not check"), not 403: the key may be a rotated
-    one that could not be loaded (#509 review item 7). After a successful fetch an unknown key id is 403.
-  - An unknown key id triggers a refetch (key rotation). At most one fetch attempt per 10 s, so garbage key ids cannot
-    cause a fetch storm.
-  - Keys are used for at most 1 h after a successful fetch.
-  - Private keys, symmetric keys, other curves, short RSA keys, `use` other than `sig`, and a mismatched `alg` are skipped.
-- **Boot.** All four settings or none, in every environment; a partial set refuses to start. The header must be a plain
-  name the API does not already use (not `Authorization`, `Cookie`, `Accept`, `Content-Type`, `If-None-Match`,
-  `Last-Event-ID`, `X-Forwarded-*`, `CF-Connecting-IP`, `X-Real-IP`, the edge Worker's `X-Crewflow-Proxy-Secret`,
-  `X-Client-*`, `X-Inspect-Session-Id`, and so on). The key URL must be https with no credentials in it. In any production
-  signal it must also not be a loopback host: `localhost` and `*.localhost` (with or without a trailing dot), all of
-  127.0.0.0/8, `0.0.0.0`, `::1`, `::` and their IPv4-mapped forms. Outside production a localhost http mock is allowed.
-  The clock tolerance stays 0: `exp` and `nbf` are checked exactly. Error messages name variables only.
-- **Twenty (read, not copied).**
-  - `auth/identity-assertion/services/server-admin-identity-assertion.service.ts:41-171`: the check and its refusal reasons.
-  - Same file, `:173-279`: the key cache.
-  - `auth/identity-assertion/constants/`: RS256/ES256, 5 s, 1 h, 10 s.
-  - `auth/token/services/access-token.service.ts:195-203`: the call on every authenticated request.
-  - `twenty-config/utils/get-missing-server-admin-identity-assertion-variables.util.ts:17-33` and
-    `config-variables.ts:2907-2917`: all or nothing at boot.
-  - None of these files carries an Enterprise marker.
-  - Differences from Twenty:
-    - Crewflow gates on "the actor is a platform admin", where Twenty gates on "the request is in the server-admin
-      workspace";
-    - a key set that cannot be fetched gives 503 rather than a refusal;
-    - each key is pinned to one algorithm;
-    - a missing `exp` is refused explicitly.
-  - Cloudflare's own guidance for the same check is at
-    developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/
-    (iss, aud, exp, nbf, RS256).
-- **SQL:** none. One existing-pattern read, `SELECT email::text FROM core."user" WHERE id = $1 AND deleted_at IS NULL`,
-  runs under the admin's own tenant context (`crewflow_app`, RLS applies).
-- **Tests:**
-  - `platform-admin/identity-assertion/admin-identity-assertion.service.spec.ts` uses real keys and signatures. Accepted:
-    the right RS256 and ES256 assertions. Refused with 403: missing, empty, wrong email, look-alike email, no email,
-    expired, no `exp`, future `nbf`, wrong audience, wrong issuer, bad signature, tampered payload, `alg: none`, HS256
-    signed with the public key, an RS256 token under the EC key id, no `kid`, a repeated header, a comma-joined header,
-    an oversized header, and the assertion sent in `Authorization` instead. It also covers: fetch failures give 503,
-    rotation and the refetch floor, stale keys give 503, one shared fetch, a database failure gives 503, a deleted
-    account gives 403, a partial configuration refuses (never "off"), and the log content.
-  - `admin-identity-assertion.config.spec.ts` and `environment/env.validation.admin-identity-assertion.spec.ts`: the
-    boot rules.
-  - `guards/platform-admin.guard.spec.ts`: the second layer.
-  - `__tests__/integration/admin-identity-assertion.integration.spec.ts`, over real HTTP with a local JWKS server:
-    - off changes nothing;
-    - the right assertion passes on an Admin Panel route and an ordinary route;
-    - a missing assertion, the wrong email, an expired token, the wrong audience and a bad signature each get 403 on both;
-    - a non-admin is never asked, and an assertion never makes them an admin;
-    - keys that cannot be fetched give 503;
-    - #509 review: logout works without an assertion, by bearer and refresh and by cookie, and the same credentials then get
-      401 while `/auth/me` stays 403; starting and using Admin Inspect are refused without one; connecting to the realtime
-      stream is refused without one; a refusal writes a real `admin.identity_assertion_refused` row (reason and id only).
-  - #509 review unit tests: the KELVIN SIGN, padded and `email_verified` cases; `crit`; a duplicate `kid` → 503; an unknown
-    `kid` while the refetch fails → 503; the byte cap (multi-byte body, an endless stream cancelled, Content-Length); the
-    5 s timeout signal → 503; the refusal audit row, its dedupe, and a failed or hanging write still giving 403; the
-    loopback spellings and reserved headers; `allow-without-admin-identity-assertion.decorator.spec.ts` (logout only);
-    `realtime-gateway.controller.spec.ts` (the stream closes at the assertion's `exp`).
-
-```
-SECURITY TRADE-OFF (PR7-1): the identity proxy is checked on HTTP requests only
-Decision:   the assertion is required on every authenticated HTTP request by a platform admin (JwtAuthGuard, then
-            PlatformAdminGuard on Admin Panel routes). The service-layer platform-admin checks (assertActivePlatformAdmin
-            and the like) do not require it, because jobs and CLIs have no request and no proxy in front of them. The
-            sign-in route and refresh are not gated either, as in Twenty: a session obtained outside the proxy can be
-            refreshed, but can do nothing else, because every other use of it goes through JwtAuthGuard. The one route
-            that skips the check is logout (an admin refused by the proxy must still be able to end their session). The
-            realtime stream is checked when it connects and closes when the assertion expires.
-Reason:     the assertion is a property of the HTTP request; Twenty checks it at the same point
-            (access-token.service.ts:195-203).
-Risk:       (1) someone with shell access to run a CLI as an admin bypasses the proxy. That is server access, outside
-            this control's scope. (2) A realtime stream opened with a valid assertion stays open until that assertion's
-            `exp`, even if the proxy session ends sooner. It carries read-only events, and the next connection is checked
-            again. (3) A stolen admin password still mints a session outside the proxy, and that session can be
-            refreshed, but it cannot be used for anything but logout. (4) Existing behaviour, listed here as a risk:
-            where admin two-factor is required and the admin has not yet enrolled, a stolen password lets the thief
-            complete enrolment through the public sign-in challenge routes (`/auth/mfa/challenge/enrolment` and
-            `/confirm`), which are pre-auth and outside the proxy. The resulting session is still refused by the proxy,
-            but the thief now holds the second factor too.
-Mitigation: every authenticated route and the realtime connect go through JwtAuthGuard. PlatformAdminGuard re-checks
-            the verdict, which only JwtAuthGuard sets and which is never read from a token, header value, body or
-            Redis. Sign-in limits and audit are unchanged.
-Reversal:   unset the four variables (the option is off by default).
-```
-
-```
-SECURITY TRADE-OFF (PR7-2): the proxy is trusted for the admin's email
-Decision:   an assertion is accepted for whoever its `email` claim names, if that equals the admin's stored email. Crewflow
-            does not check how the proxy authenticated that person.
-Reason:     that is what an identity-aware proxy is for (Twenty and Cloudflare's guidance do the same); the operator
-            chooses the proxy's identity provider and policy.
-Risk:       (1) a weak proxy policy (for example an identity provider that lets anyone claim any email) weakens this second
-            check to the strength of that policy. It never weakens Crewflow's own sign-in, which still applies. (2) The
-            assertion is not bound to the Crewflow session: a captured assertion can be replayed straight to the origin,
-            with a stolen session, until its `exp`, unless the origin accepts traffic from the proxy only.
-Mitigation: issuer and audience are pinned to one proxy application. Keys come only from the configured https URL.
-            The option is an extra layer on top of the session, password and optional two-factor, never a replacement.
-            Deploy guide: put the origin behind the proxy only (Cloudflare Tunnel, or a firewall that admits only the
-            proxy's addresses), so a replayed assertion cannot reach it directly.
-Reversal:   unset the four variables.
-```
-
 
 ## 2026-12-27 — Admin Inspect needs the right AND two-factor, like Twenty (admin sign-in AS-12, owner H86 = (a) and H100; SQL-REVIEW §121 TW-4 rev 3, owner-approved H105 after its security review)
 
@@ -19601,155 +19438,6 @@ Reversal:   unset the four variables.
   - **L-3, `cache:flush usersession` keeps the counters too.** `isSessionGenerationKey` moved into entity-cache-flush.ts and `deleteCacheNamespace` applies it to every `usersession` delete, so the reconnect clear and the operator command both keep `v2:sgen|ugen|ogen`.
   - **I-2.** `__tests__/integration/session-snapshot-cache.integration.spec.ts` (the Lua fill fence) now also runs as the restricted `crewflow` user (ci-worker.yaml, add-only).
   - **Tests:** `profile-sign-out-cache-not-cleared.spec.ts` (all three routes: failed, rejected, unscheduled, no tracked delete, timeout → 503; completed → passes; cache off → passes); `logout-cache-not-cleared.spec.ts` (+ no tracked delete → 503; nothing revoked → no expectation); `pending-cache-deletes.spec.ts` and `sign-out-cache-check.spec.ts` (`expectAtLeast`); `session-cache-reconnect-clear.spec.ts` (closed from start, first `ready` clears, already-ready attach clears at once); `cache-namespace-flush.spec.ts` (counters kept, unit and real Redis through `runCacheFlush('usersession')`); `session-cache-reconnect-clear.integration.spec.ts` (a fresh client clears what a previous instance left); `user-session-redis-cache.integration.spec.ts` (the real chain with a failing Redis: `POST /rest/v1/auth/logout` 503 with both cookie clears and Clear-Site-Data, healthy 204; `DELETE /rest/v1/profile/sessions` and `POST /rest/v1/profile/sessions/logout-all` 503).
-
-### Admin sign-in like Twenty, PR 7: the optional platform-admin identity proxy (2026-12-26, lane tw-be)
-
-- **What changed.** There are four new optional settings, `SERVER_ADMIN_IDENTITY_ASSERTION_{HEADER,JWKS_URL,ISSUER,AUDIENCE}`,
-  named and modelled exactly like Twenty's settings (owner prompt, row 12). They are off by default: with none set, nothing changes and
-  no I/O is added.
-- **When all four are set,** every authenticated request whose actor is a platform admin must carry, in the configured
-  header, a JWT from the identity proxy (for example Cloudflare Access, header `Cf-Access-Jwt-Assertion`) that meets all
-  of these:
-  - it is signed by a key published at the JWKS URL;
-  - each key allows one algorithm: RS256 for an RSA key of 2048 bits or more, ES256 for a P-256 key. Never a
-    shared-secret algorithm, so the public key can never be used to sign;
-  - the issuer is exactly the configured one, and the audience includes the configured one;
-  - `exp` is present and in the future, and any `nbf` is not in the future;
-  - its `email` is the admin's own email, read from `core."user"`, never from the client. The comparison folds A–Z only:
-    no trim and no Unicode folding, so U+212A KELVIN SIGN never matches `k` (#509 review L3);
-  - an `email_verified` claim, when present, is `true` (#509 review L3);
-  - its header names no `crit` extension (the JWT library would ignore one, so it is refused; #509 review item 8).
-  The check runs in `JwtAuthGuard` for the real actor, before Admin Inspect rebuilds the context. It therefore covers
-  the Admin Panel, ordinary routes, the realtime stream, and starting or using an inspect session.
-  `PlatformAdminGuard` requires the same verdict again on every Admin Panel route.
-- **Answers.**
-  - Every refusal gets one 403 body, `ADMIN_IDENTITY_ASSERTION_REQUIRED`, so the answer never says which check failed.
-  - "Could not check" gets 503 `AUTH_UNAVAILABLE`: keys that cannot be fetched, keys older than 1 h whose refetch failed,
-    or a database error. It is never a pass, and clients keep the session on 503.
-  - The log line carries the reason and the user id only, never the assertion, an email or a key.
-  - Every refusal is also audited (#509 review L5): `admin.identity_assertion_refused`, with `metadata.reason` (the refusal
-    code) and the admin as actor, in the admin's own organisation. It never holds a token, an email or a header value. At
-    most one row per admin and reason per minute per API process, concurrent refusals included: the slot is claimed before
-    the write (an in-process dedupe like `admin.health_viewed`; no Redis). The write is bounded at 2 s, and a failed or slow
-    write still refuses with the same 403. A failed write gives the slot back, so the next refusal is recorded; a timed-out
-    one keeps it until the write settles (given back if it then fails) or the minute ends. The row is shipped
-    off-host like every platform-admin action.
-  - **Logout is the one exemption (#509 review M1).** `POST /auth/logout` carries `@AllowWithoutAdminIdentityAssertion()`,
-    so an admin refused by the proxy can still end their own session: the session and its refresh family are revoked and
-    the cookies cleared. Every other check on that route stays, including the Origin check for cookies, and nothing is
-    marked verified there. A spec fails if the decorator, its metadata key or an alias is referenced anywhere else.
-    Scope of that exemption: without an assertion the caller can end only their OWN sessions: the one making the request,
-    another of their own sessions if they present that session's refresh token, and their own push device
-    (`pushDeviceId`). Never another user's (a foreign refresh token is refused, as before), and there is no "sign out
-    everywhere" on this route.
-  - **The realtime stream ends when the assertion does (#509 review L4).** `JwtAuthGuard` records the verified
-    assertion's `exp` on the request's AuthContext, and the stream's heartbeat closes the stream at the first beat after
-    it, the same way it closes one at an access token's expiry.
-- **Keys.**
-  - Fetched with a 5 s timeout and no redirects, by one shared fetch. The body is read as a stream and counted in bytes:
-    past 256 KB the stream is cancelled and the fetch fails, and a declared Content-Length over 256 KB fails before any
-    read (#509 review L2; corrected from "at most 256 KB", which measured UTF-16 units after buffering the whole body).
-  - A key set with two entries for the same `kid` is unusable, so the fetch fails (503; #509 review item 8).
-  - An unknown key id while the latest fetch attempt failed is 503 ("could not check"), not 403: the key may be a rotated
-    one that could not be loaded (#509 review item 7). After a successful fetch an unknown key id is 403.
-  - An unknown key id triggers a refetch (key rotation). At most one fetch attempt per 10 s, so garbage key ids cannot
-    cause a fetch storm.
-  - Keys are used for at most 1 h after a successful fetch.
-  - Private keys, symmetric keys, other curves, short RSA keys, `use` other than `sig`, and a mismatched `alg` are skipped.
-- **Boot.** All four settings or none, in every environment; a partial set refuses to start. The header must be a plain
-  name the API does not already use (not `Authorization`, `Cookie`, `Accept`, `Content-Type`, `If-None-Match`,
-  `Last-Event-ID`, `X-Forwarded-*`, `CF-Connecting-IP`, `X-Real-IP`, the edge Worker's `X-Crewflow-Proxy-Secret`,
-  `X-Client-*`, `X-Inspect-Session-Id`, and so on). The key URL must be https with no credentials in it. In any production
-  signal it must also not be a loopback host: `localhost` and `*.localhost` (with or without a trailing dot), all of
-  127.0.0.0/8, `0.0.0.0`, `::1`, `::` and their IPv4-mapped forms. Outside production a localhost http mock is allowed.
-  The clock tolerance stays 0: `exp` and `nbf` are checked exactly. Error messages name variables only.
-- **Twenty (read, not copied).**
-  - `auth/identity-assertion/services/server-admin-identity-assertion.service.ts:41-171`: the check and its refusal reasons.
-  - Same file, `:173-279`: the key cache.
-  - `auth/identity-assertion/constants/`: RS256/ES256, 5 s, 1 h, 10 s.
-  - `auth/token/services/access-token.service.ts:195-203`: the call on every authenticated request.
-  - `twenty-config/utils/get-missing-server-admin-identity-assertion-variables.util.ts:17-33` and
-    `config-variables.ts:2907-2917`: all or nothing at boot.
-  - None of these files carries an Enterprise marker.
-  - Differences from Twenty:
-    - Crewflow gates on "the actor is a platform admin", where Twenty gates on "the request is in the server-admin
-      workspace";
-    - a key set that cannot be fetched gives 503 rather than a refusal;
-    - each key is pinned to one algorithm;
-    - a missing `exp` is refused explicitly.
-  - Cloudflare's own guidance for the same check is at
-    developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/
-    (iss, aud, exp, nbf, RS256).
-- **SQL:** none. One existing-pattern read, `SELECT email::text FROM core."user" WHERE id = $1 AND deleted_at IS NULL`,
-  runs under the admin's own tenant context (`crewflow_app`, RLS applies).
-- **Tests:**
-  - `platform-admin/identity-assertion/admin-identity-assertion.service.spec.ts` uses real keys and signatures. Accepted:
-    the right RS256 and ES256 assertions. Refused with 403: missing, empty, wrong email, look-alike email, no email,
-    expired, no `exp`, future `nbf`, wrong audience, wrong issuer, bad signature, tampered payload, `alg: none`, HS256
-    signed with the public key, an RS256 token under the EC key id, no `kid`, a repeated header, a comma-joined header,
-    an oversized header, and the assertion sent in `Authorization` instead. It also covers: fetch failures give 503,
-    rotation and the refetch floor, stale keys give 503, one shared fetch, a database failure gives 503, a deleted
-    account gives 403, a partial configuration refuses (never "off"), and the log content.
-  - `admin-identity-assertion.config.spec.ts` and `environment/env.validation.admin-identity-assertion.spec.ts`: the
-    boot rules.
-  - `guards/platform-admin.guard.spec.ts`: the second layer.
-  - `__tests__/integration/admin-identity-assertion.integration.spec.ts`, over real HTTP with a local JWKS server:
-    - off changes nothing;
-    - the right assertion passes on an Admin Panel route and an ordinary route;
-    - a missing assertion, the wrong email, an expired token, the wrong audience and a bad signature each get 403 on both;
-    - a non-admin is never asked, and an assertion never makes them an admin;
-    - keys that cannot be fetched give 503;
-    - #509 review: logout works without an assertion, by bearer and refresh and by cookie, and the same credentials then get
-      401 while `/auth/me` stays 403; starting and using Admin Inspect are refused without one; connecting to the realtime
-      stream is refused without one; a refusal writes a real `admin.identity_assertion_refused` row (reason and id only).
-  - #509 review unit tests: the KELVIN SIGN, padded and `email_verified` cases; `crit`; a duplicate `kid` → 503; an unknown
-    `kid` while the refetch fails → 503; the byte cap (multi-byte body, an endless stream cancelled, Content-Length); the
-    5 s timeout signal → 503; the refusal audit row, its dedupe, and a failed or hanging write still giving 403; the
-    loopback spellings and reserved headers; `allow-without-admin-identity-assertion.decorator.spec.ts` (logout only);
-    `realtime-gateway.controller.spec.ts` (the stream closes at the assertion's `exp`).
-
-```
-SECURITY TRADE-OFF (PR7-1): the identity proxy is checked on HTTP requests only
-Decision:   the assertion is required on every authenticated HTTP request by a platform admin (JwtAuthGuard, then
-            PlatformAdminGuard on Admin Panel routes). The service-layer platform-admin checks (assertActivePlatformAdmin
-            and the like) do not require it, because jobs and CLIs have no request and no proxy in front of them. The
-            sign-in route and refresh are not gated either, as in Twenty: a session obtained outside the proxy can be
-            refreshed, but can do nothing else, because every other use of it goes through JwtAuthGuard. The one route
-            that skips the check is logout (an admin refused by the proxy must still be able to end their session). The
-            realtime stream is checked when it connects and closes when the assertion expires.
-Reason:     the assertion is a property of the HTTP request; Twenty checks it at the same point
-            (access-token.service.ts:195-203).
-Risk:       (1) someone with shell access to run a CLI as an admin bypasses the proxy. That is server access, outside
-            this control's scope. (2) A realtime stream opened with a valid assertion stays open until that assertion's
-            `exp`, even if the proxy session ends sooner. It carries read-only events, and the next connection is checked
-            again. (3) A stolen admin password still mints a session outside the proxy, and that session can be
-            refreshed, but it cannot be used for anything but logout. (4) Existing behaviour, listed here as a risk:
-            where admin two-factor is required and the admin has not yet enrolled, a stolen password lets the thief
-            complete enrolment through the public sign-in challenge routes (`/auth/mfa/challenge/enrolment` and
-            `/confirm`), which are pre-auth and outside the proxy. The resulting session is still refused by the proxy,
-            but the thief now holds the second factor too.
-Mitigation: every authenticated route and the realtime connect go through JwtAuthGuard. PlatformAdminGuard re-checks
-            the verdict, which only JwtAuthGuard sets and which is never read from a token, header value, body or
-            Redis. Sign-in limits and audit are unchanged.
-Reversal:   unset the four variables (the option is off by default).
-```
-
-```
-SECURITY TRADE-OFF (PR7-2): the proxy is trusted for the admin's email
-Decision:   an assertion is accepted for whoever its `email` claim names, if that equals the admin's stored email. Crewflow
-            does not check how the proxy authenticated that person.
-Reason:     that is what an identity-aware proxy is for (Twenty and Cloudflare's guidance do the same); the operator
-            chooses the proxy's identity provider and policy.
-Risk:       (1) a weak proxy policy (for example an identity provider that lets anyone claim any email) weakens this second
-            check to the strength of that policy. It never weakens Crewflow's own sign-in, which still applies. (2) The
-            assertion is not bound to the Crewflow session: a captured assertion can be replayed straight to the origin,
-            with a stolen session, until its `exp`, unless the origin accepts traffic from the proxy only.
-Mitigation: issuer and audience are pinned to one proxy application. Keys come only from the configured https URL.
-            The option is an extra layer on top of the session, password and optional two-factor, never a replacement.
-            Deploy guide: put the origin behind the proxy only (Cloudflare Tunnel, or a firewall that admits only the
-            proxy's addresses), so a replayed assertion cannot reach it directly.
-Reversal:   unset the four variables.
-```
 
 ## 2026-12-27 — Change your own email, like Twenty (admin sign-in PR 8, owner H103 / §R.7, 04:15 and 04:30; SQL TW-12 + addendum 1, owner-approved H105 after its security review)
 
@@ -20797,3 +20485,90 @@ payslip was registered. That time is already shown as the document date and vers
   - *Window-close jitter:* the deferred catch-up run waits the server's value (capped at 5 min) plus 0 to +20 %, never
     less, so the phones of one venue that were all deferred do not catch up in the same second. The 5 min cap and the
     2^failures ladder are unchanged. Test: random 0 / .5 / .999999 run at 90 / 99 / 108 s for a 90 s `Retry-After`.
+
+## 2026-12-28 — Web console polls honour a 503's Retry-After as a floor under the backoff (B1, Phase B; parity with #576; owner H164 yes 28 Dec, owner decision 1 Jan 16:00: merge second of the four venue-rush fixes)
+
+- **Surface:** `packages/rab-front/src/shared/lib/polling.ts` (`unavailableRetryAfterMs`, `plannedDelay`,
+  `nextPollDelay`, `insideRetryAfter`, and `pollingOptions`' back-online refresh), and the app's query `retry` predicate,
+  moved unchanged except for one rule from `App.tsx` into `shared/lib/query/query-retry.ts` (`appQueryRetry`) so specs
+  run the real one. No server, API client, session or limit change.
+- **Rule (the same as the staff app's #576):** a poll that fails with 503 and a readable `Retry-After` (seconds or an
+  HTTP date) is still an ordinary failure (same ×2 backoff, same failure count), but no automatic request from the
+  polling machinery (quick retry, poll, visible-tab catch-up, back-online refresh) is sent before the server's value.
+  Outside that window, and none of it changed by this entry: user-action refreshes (`refreshQuery`); remounts on
+  navigation (`refetchOnMount` / `retryOnMount`); realtime event and reconcile invalidations (`RealtimeProvider.tsx`,
+  the event batch and the reconnect reconciliation). Above the backoff the wait is jittered only later (as a 429's). Any other status, or a 503 without a readable header, keeps
+  the current behaviour exactly: the single quick retry about 1 s later, then the ordinary backoff (no default wait,
+  unlike 429's 30 s). 429 handling is unchanged, except that a back-online refresh now also waits out a 429's window.
+- **Gap found in review after the 1 Jan main merge (fixed here):** the app-wide `retry` predicate (`App.tsx`) gave
+  every non-4xx failure, a 503 with `Retry-After: 90` included, one TanStack retry after 1 s, so the floor only applied
+  after a second request. `appQueryRetry` now returns no retry for a 503 with a readable `Retry-After`. The back-online
+  refresh (`refetchOnReconnect`, TanStack's default) was not gated by the Retry-After window either, for 429 or 503;
+  `pollingOptions` now gates it with the same `insideRetryAfter` check as the visible-tab catch-up. A 503 still never signs anyone out (audit F5,
+  `shared/api.ts`).
+- **The header is untrusted input:** 0, negative or a past date → 1 s; anything else unreadable (`soon`, `1.5`, empty) →
+  ignored; at most `POLL_MAX_BACKOFF_MS` (5 min, today's backoff ceiling), so the wait is at most 5 min plus up to 20 % jitter.
+- **Actor → action → consequence considered:** *a proxy or attacker in the path sends `Retry-After: 999999999` on a 503:*
+  the tab waits at most 5 min plus up to 20 % jitter (as today's backoff ceiling), then polls; *a short `Retry-After: 1`:* the ordinary backoff
+  applies (never faster polling); *garbage:* ignored, ordinary backoff.
+- **Tests:** `polling.spec.ts` "503 with Retry-After: a floor under the backoff" (reading: seconds, HTTP date, 0/−3/past
+  → 1 s, 3 days → 5 min, garbage → none, 500/502/429 → none, the 429 reader unchanged; a longer wait honoured then cleared
+  by success; a short one never speeds polling and the jittered backoff never lands under it; huge capped; no header and
+  a 500 with one keep the ordinary backoff; a later failure without the header drops the old wait; a 429 after a 503 uses
+  its own; an HTTP date honoured from when the 503 arrived; 0, negative, a past date and garbage give exactly the ordinary
+  jittered backoff) and a fake-timer QueryClient case (no poll and no visible catch-up before 90 s). A mutation without
+  the floor fails 5 of them. Added with the retry fix: the real `appQueryRetry` predicate (no quick retry for a 4xx,
+  the page cap or a 503 with a readable header; one otherwise), fake-timer QueryClient cases with the real predicate
+  (a 503 with `Retry-After: 90` gets no request before 90 s; a 503 without the header keeps exactly one retry about
+  1 s later), and the back-online refresh (no refetch of stale data inside a 503 window; the option is false inside a
+  429 or 503 window and true otherwise).
+- **Backoff (unchanged by this entry):** doubling factors 2/4/8/16 × the poll interval (15 s poll → 30/60/120/240 s), then
+  capped at 5 min, ±20 % jitter; the 503 Retry-After is a floor under that ladder. Not literal 2/4/8/16 s, which would
+  poll faster than the normal interval during an outage (lead, 1 Jan; the owner is asked).
+- **Reference check (1 Jan 2027, Element/Matrix, matrix-js-sdk `develop` 2675f824, read only, no code copied):**
+  `calculateRetryBackoff` (src/http-api/utils.ts) retries 5xx and 429 with 1000·2^attempt ms (2/4/8/16 s) and gives up
+  after the 4th attempt; `HTTPError.getRetryAfterMs` (src/http-api/errors.ts) reads Retry-After as whole seconds or an
+  exact HTTP date and throws on anything else, and `safeGetRetryAfterMs` then falls back to the backoff; the server
+  value is used only for a rate-limit error (429 / `M_LIMIT_EXCEEDED`), with no cap and no clamp of a past date. Ours
+  is stricter where it matters: the value is a floor (never shorter than the backoff, never shorter than the server
+  asked), it also applies to 503, garbage falls back to the backoff as in Matrix, and the untrusted value is capped at
+  5 min (Matrix has no cap). Matrix's sync keep-alive also jitters its retries (5–10 s), as our ±20 % does.
+
+## 2027-01-01 — H237: a stream reconnect during a Redis blip gets 503 + Retry-After, never a bare 400 (owner directive 1 Jan 22:00; branch fix/redis-blip-503; no SQL)
+
+- **Finding (D-2 realtime experiment, 1 Jan, Low):** during a Redis restart about 200 `GET /rest/v1/realtime/stream`
+  reconnects were answered with `400`, with no body and no `Retry-After`. Only those on a fresh connection got the
+  documented `503 REALTIME_UNAVAILABLE` + `Retry-After: 5`. The clients read the 400 as their own link failure.
+- **Root cause (transport, not the Redis error path):** Nest's `SseStream` always writes `Connection: keep-alive`, even
+  for a request that sent `Connection: close`. Node then keeps the socket open after the stream ends, but its parser
+  has already closed the connection for that request, so the next request on the socket fails with
+  `HPE_CLOSED_CONNECTION`. Node then answers it itself with a bare `400 Bad Request`, before any middleware, guard or
+  filter. R1 ends every stream on an instance at once when its Redis link drops, and the experiment's edge stand-in
+  forwarded the client's `Connection: close` on pooled upstream sockets, so the reconnect wave reused those sockets.
+  The guard, the throttler and the exception filter were never reached and are unchanged.
+- **Fix:** `realtime-connection-close.ts`, called first in `RealtimeGatewayController.stream`. For a request that asked
+  `Connection: close` (RFC 9112 §9.6), the stream's `writeHead` says `Connection: close`, so Node ends the socket after
+  the stream and no later request can reach the closed parser. Any other request is untouched: browsers, HTTP/2 through
+  Cloudflare, and Caddy's pooled upstream requests do not send `close`. "Asked to close" is either Node's own
+  `res.shouldKeepAlive === false` (set by its parser, so HTTP/1.0 without keep-alive counts, though it sends no
+  `Connection` header) or a `close` token in the request's `Connection` header. The refusal itself is unchanged: 503,
+  `REALTIME_UNAVAILABLE`, `Retry-After: 5` (`REALTIME_LINK_DOWN_RETRY_AFTER_SECONDS`, the value every client already
+  honours).
+- **Actor → action → consequence considered:**
+  - *A client or proxy that sends `Connection: close` and then reuses the socket:* it now gets a closed connection and
+    reconnects on a new one, where it gets the 503 while the link is down.
+  - *Fail closed:* the 400 also refused the stream, and so does the 503. No request that was refused is now let through
+    (the tests assert that no stream is registered).
+  - *Header injection:* only the value of an existing `Connection` entry changes, to the fixed string `close`. Nothing
+    from the request is echoed.
+- **Tests:** `realtime-gateway.redis-outage-status.spec.ts`, run through Nest's real SSE pipeline and
+  `AllExceptionsFilter`, with and without a global interceptor. Cases:
+  - pooled `Connection: close` streams end with their socket, and all 10 reconnects during the outage get the exact
+    503 body and `Retry-After: 5`; without the fix, every reused socket got the bare 400;
+  - a keep-alive stream keeps `keep-alive`, and refusals on its reused socket are the same 503;
+  - a fresh connection while the link is down gets the 503;
+  - an HTTP/1.0 stream with no keep-alive (raw socket) says `Connection: close` and its socket closes when the stream
+    ends; without the `shouldKeepAlive` check it said `keep-alive`;
+  - `requestAsksToClose` token parsing (including `close, upgrade`).
+- **Not in this change:** the AI conversation stream (`ai-conversation.controller.ts`, `@Sse`) goes through the same Nest `SseStream`, so the same fix may be needed there (raised with the lead). The
+  experiment's `rt-proxy.mjs` forwards hop-by-hop headers, which a real edge does not.
