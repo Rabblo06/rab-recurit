@@ -20554,3 +20554,46 @@ payslip was registered. That time is already shown as the document date and vers
     - the Health "oldest" age is correct against a real queue;
     - 100 urgent emails of one organisation: at most 30 are urgent, the rest get fair tickets, and none is dropped;
     - a FIFO baseline, for comparison.
+
+## 2027-01-02 — F-5: read-only check for old-style BullMQ schedules before the bullmq 6 deploy (owner order 2 Jan 06:20, Phase F step F-5; PR #647 prerequisite; branch ops/bullmq-legacy-schedule-check; no SQL)
+
+- **What:** bullmq 6 (PR #647) refuses the old "repeatable job" entries of bullmq 5 and earlier. Crewflow never created any
+  (job schedulers only), but the owner must be able to prove that on the production Redis before deploying. New:
+  `packages/rab-worker/src/core/scheduler/legacy-repeatable-check.ts` (the walk), the operator command
+  `packages/rab-worker/src/tools/check-bullmq-legacy-schedules.ts` (exit 0 PASS, 2 FOUND, 1 error or timeout, 64 config),
+  and one start-up line in the Worker (bullmq scheduler modes) before the scheduler starts. Runbook: `DIGITALOCEAN.md`
+  §4.10a step 1 and §8.1 "Before the bullmq 6 deploy".
+- **How it decides (the same test bullmq 6 uses):** per queue, the `<prefix>:<queue>:repeat` sorted set holds both kinds.
+  A job scheduler's metadata hash `repeat:<id>` always has the iteration-count field `ic` (bullmq 5.16+ and 6,
+  `storeJobScheduler.lua`); a legacy entry's never does. Members without `ic` are counted as legacy, split into the old
+  `name:id:endDate:tz:pattern` key shape (what bullmq 6 throws on) and bullmq 4-5 hashed entries.
+- **Actor → action → consequence considered:**
+  - *The check itself writes to production Redis (or a bug makes it):* it cannot express a write. The Redis handle is
+    typed as exactly `scan | type | zscan | hexists` (all `@read`). The connection sends no ready-check INFO, no
+    `CLIENT SETINFO` / `SETNAME`, no `QUIT` (disconnect), no retries and no offline queue. The integration test runs it as
+    an ACL user allowed only those four commands with read-only key access (`%R~*`). A control proves that user's write is
+    refused, the ACL LOG shows no denial after a run, and every key is byte-identical (DUMP) before and after. In
+    ci-worker's restricted job it runs as the production-shaped `crewflow` user, whose ACL-LOG check fails on any denial.
+  - *It deletes or "fixes" legacy entries automatically:* no. There is no delete path, in the command or at start-up.
+    What to do with a FOUND result is the owner's decision (runbook: keep bullmq 5, find the writer, migrate deliberately).
+  - *Disclosure through output:* it prints counts, the prefix and the queue name (the key segment between the prefix and
+    `:repeat`, shown only if it matches `[A-Za-z0-9._-]{1,128}`, otherwise `(unprintable name)`). It never prints a set
+    member (a job name or cron pattern), a hash value, a job, the Redis URL or a password. Errors go through
+    `maskRedisSecrets` (the unit test feeds one a URL with a password).
+  - *Scope:* it scans only `bull:*:repeat` and `<scan prefix>:*:repeat` (the prefix glob-escaped, so `MATCH` cannot widen),
+    and never reads a cache, rate-limit, MFA or session key's contents. SCAN is cursor-based (COUNT 1000), so it never
+    blocks Redis the way KEYS would.
+  - *It changes the Worker's start or weakens a refusal:* no. The start-up line is report only. It is bounded to 10 s,
+    never throws, logs PASS as info and FOUND or a Redis error (masked) as a warning, and the boot then carries on to the
+    same preflight and the same bullmq refusals as before. Fail closed is unchanged: it is bullmq's verify and the preflight
+    that refuse, not this line. The operator command is bounded to 120 s.
+  - *Unknown writer under a Crewflow prefix:* Crewflow never writes these entries, so the runbook treats a FOUND as
+    something to investigate (another application on the same Redis, or a manual change) before any clean-up.
+- **Not in this change:** the API's start-up registration (`register-schedulers.js`) does not log the line. It already
+  logs bullmq's own refusal as a WARNING, and the Worker's line plus the pre-deploy command cover it. No SQL, no
+  migration, no new Redis ACL permission (the production `crewflow` user already has these read commands).
+- **Tests:** `legacy-repeatable-check.spec.ts` (key-shape rule, checked against bullmq 6's own `isLegacyRepeatableJobKey`
+  when that is installed; classification; a recording fake proves only SCAN / TYPE / ZSCAN / HEXISTS are called;
+  output never contains members, values or secrets; timeout; command exit codes and masking) and
+  `bullmq-legacy-schedule-check.integration.spec.ts` (real Redis: entries seeded exactly as bullmq 5 wrote them →
+  FOUND / exit 2; a real `upsertJobScheduler` scheduler → PASS / exit 0; the ACL-restricted run; byte-identical keys).

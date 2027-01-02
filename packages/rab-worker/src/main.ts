@@ -81,7 +81,8 @@ import { redisClusterIntervalLease } from './core/scheduler/cluster-interval-lea
 import { ProcessorExplorer, ProcessorRegistrationError, validateHandlerRegistry } from './core/scheduler/processor-explorer';
 import { pdfNativeMemoryPlan, prewarmRenderPool } from './queues/rab-reports/native/runtime/render-pool';
 import { describePdfRendering, retiredPdfRendererWarning } from './queues/rab-reports/render-pdf.util';
-import { assertQueueRegistryValid, CONSUMER_QUEUES } from './core/scheduler/queue-registry';
+import { assertQueueRegistryValid, CONSUMER_QUEUES, LEGACY_BULL_PREFIX } from './core/scheduler/queue-registry';
+import { logLegacyRepeatableReport } from './core/scheduler/legacy-repeatable-check';
 import { buildSchedulerPlan, resolveWorkerSchedulerRole } from './core/scheduler/scheduler-plan';
 import { RedisPreflightError } from './core/scheduler/redis-preflight';
 import { SCAN_JOBS } from './core/scheduler/scan-jobs';
@@ -788,6 +789,9 @@ async function bootstrap(): Promise<void> {
     // Worker only verifies, read-only, that every enabled scheduler exists. `register` keeps today's reconcile loop.
     const prefix = schedulerPlan.prefix;
     if (schedulerRole === 'consume') logger.log('bullmq scheduler: consume only (DISABLE_CRON_JOBS_REGISTRATION=true) - the API registers the job schedulers at start-up');
+    // Phase F-5: one READ-ONLY line (SCAN/TYPE/ZSCAN/HEXISTS, counts only) on legacy repeatable-job entries bullmq 6 refuses,
+    // logged before the scheduler starts so a later refusal already says why. Report only: never throws, never refuses.
+    await logLegacyRepeatableReport(queueRedis, [LEGACY_BULL_PREFIX, prefix], logger, (text) => maskRedisSecrets(text));
     scheduler = await bootStep('bullmq scheduler', () => startBullmqScheduler({
       redis,
       queueRedis,

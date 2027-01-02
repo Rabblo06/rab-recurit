@@ -611,6 +611,9 @@ is a stop:
    pending migration only adds (tables, nullable or defaulted columns, indexes, functions, policies). If one drops,
    renames, retypes or narrows anything the running image uses, going back is a restore only (§4.14); you decide
    whether to go ahead.
+   Then, with the same pulled image, run the read-only Redis check for old BullMQ schedules (§8.1, "Before the bullmq 6
+   deploy"): `$C run --rm --no-deps rab-api node packages/rab-worker/dist/tools/check-bullmq-legacy-schedules.js`.
+   Exit 0 (PASS): go on. Exit 2 (FOUND) or any other exit: stop, do not deploy, and read §8.1.
 2. **Confirm the latest managed backup succeeded:** Databases → the cluster → Backups lists a daily backup from the last
    24 hours, and point-in-time restore is offered (the 7-day window, §5.1). No recent backup: stop and resolve it with
    DigitalOcean first.
@@ -955,6 +958,39 @@ statement work waits in its PostgreSQL outbox and is picked up by the outbox saf
 security audit events are re-sent from PostgreSQL by the audit-ship sweep (#432). What fails visibly: an AI assistant turn
 (the user sees the error and retries; owner decision 3b) and a sign-in attempt (503). The Health tab warns at 70 % and
 alerts at 90 % of `maxmemory`.
+
+**Before the bullmq 6 deploy (PR #647): check for old-style schedules (read-only, your step).** bullmq 6 no longer
+supports the old "repeatable job" entries of bullmq 5 and earlier. If Redis holds one under a Crewflow prefix, the new
+image refuses it or handles it unpredictably: an entry in the oldest key shape makes the scheduler verify fail (the
+Worker refuses to start) and the API's scheduler registration log a WARNING, and a bullmq 6 Worker stops re-scheduling
+it; a bullmq 4-5 entry is silently turned into a job scheduler the first time it runs. Crewflow itself never created
+any (it uses job schedulers only), so the expected answer is PASS; a fresh Redis is always PASS. Run the check with the NEW image, after `$C pull rab-api` and before `$C up -d`. It runs in a one-off
+container, so the running stack is not touched:
+
+```sh
+$C run --rm --no-deps rab-api node packages/rab-worker/dist/tools/check-bullmq-legacy-schedules.js
+```
+
+- It reads `REDIS_QUEUE_URL` (else `REDIS_URL`), `NODE_ENV` and `BULLMQ_PREFIX` from the container, and checks both
+  BullMQ prefixes: `bull` (e-mail, push, statements, AI, timer triggers, audit) and the scan prefix
+  (`crewflow:<NODE_ENV>:bull` unless `BULLMQ_PREFIX` is set). No database connection.
+- **Read-only.** It sends SCAN, TYPE, ZSCAN and HEXISTS, nothing else: no write, no delete, no flush, no INFO or CLIENT
+  command. It prints counts, prefixes and queue names only, never a key's contents, a job, the Redis URL or a password.
+  It stops after 120 s.
+- **Exit 0, `... PASS - no legacy repeatable-job entries; N job scheduler(s), all bullmq 6 compatible`:** deploy.
+- **Exit 2, `... FOUND n legacy repeatable-job entries that bullmq 6 refuses (<prefix> <queue> <count>, ...)`:** do not
+  deploy bullmq 6. Keep the running image (bullmq 5 still handles these entries). Nothing is removed automatically, and
+  there is no delete command for this: what to do is your decision. Since Crewflow never writes these entries, first find
+  out what wrote them (another application on the same Redis, or a manual change), and treat an unknown writer under a
+  Crewflow prefix as a security event. Then either have the entries removed or moved to job schedulers deliberately (the
+  bullmq v5-to-v6 migration guide describes how), or keep bullmq 5. Run the check again: deploy only on PASS.
+- **Exit 1 (Redis error or timeout) or 64 (no Redis URL, or a wrong `BULLMQ_PREFIX`):** the check did not run. Fix that
+  and run it again; do not deploy on anything but exit 0.
+
+The Worker also logs the same one-line report at start (bullmq scheduler modes), before its scheduler starts:
+`bullmq legacy schedule check: PASS ...` as info, or `FOUND ...` as a warning. If bullmq 6 then refuses an entry, the log
+already says why. The line is a report only: it never stops a start, and a Redis problem there is a warning only (the
+preflight and bullmq's own refusals still decide).
 
 ## 9. Security notes (what each fence is for)
 

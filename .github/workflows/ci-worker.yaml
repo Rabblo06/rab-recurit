@@ -533,7 +533,7 @@ jobs:
           # (ci-security) fails when one is missing from these two regexes (the SMTP delivery, statement wake, storage cleanup
           # and scan-adapter suites added with it; then the lifecycle, timer-off, first-seen and invitation-delivery suites,
           # whose own setup moved off FLUSHDB / KEYS to helpers/test-redis-admin.ts).
-          worker='(queue-registry-consumers|bullmq-scheduler|scheduler-intervals|bullmq-shutdown|bullmq-metrics|ai-worker|email-delivery-reliability|dq5b-email-cumulative-attempts|audit-events-delivery|notify-fast-publish|email-publish-after-commit|dq4b-timer-triggers|email-smtp-twenty-delivery|shift-statement-wake|storage-cleanup-boot|storage-cleanup-failure-retry|worker-scan-adapters|attendance-lifecycle-42|dq4b-timer-triggers-off|dq5-daily-first-seen|member-invitation-delivery|fair-queue)\.integration'
+          worker='(queue-registry-consumers|bullmq-scheduler|bullmq-legacy-schedule-check|scheduler-intervals|bullmq-shutdown|bullmq-metrics|ai-worker|email-delivery-reliability|dq5b-email-cumulative-attempts|audit-events-delivery|notify-fast-publish|email-publish-after-commit|dq4b-timer-triggers|email-smtp-twenty-delivery|shift-statement-wake|storage-cleanup-boot|storage-cleanup-failure-retry|worker-scan-adapters|attendance-lifecycle-42|dq4b-timer-triggers-off|dq5-daily-first-seen|member-invitation-delivery|fair-queue)\.integration'
           # The rate limiters (HTTP throttler, login, MFA, reset e-mail, AI), the session and auth caches, the other caches,
           # cache:flush (the real command class and the namespace flush), the AI turn queue, the admin queue, outbox and
           # health operations.
