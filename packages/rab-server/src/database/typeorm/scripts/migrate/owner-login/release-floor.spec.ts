@@ -321,12 +321,12 @@ describe('the entity-cache epoch bump after an applying run (SU-04, warning only
     expect(flush).not.toHaveBeenCalled();
   });
 
-  it('without REDIS_URL: a warning, no flush, the start continues', async () => {
+  it('without REDIS_URL (db-setup since H250): no flush here, the start continues, and the line says rab-api bumps it at its start', async () => {
     const lines: string[] = [];
     const flush = jest.fn(async () => undefined);
     expect(await bumpEntityCacheAfterUpgrade({ applied: ['A1786000000000'], env: { NODE_ENV: 'production' }, log: (l) => lines.push(l), flush })).toBe('skipped-no-redis');
     expect(flush).not.toHaveBeenCalled();
-    expect(lines.join('\n')).toMatch(/WARNING: REDIS_URL is not set/);
+    expect(lines.join('\n')).toMatch(/REDIS_URL is not set in this process: .*rab-api bumps it at its start, before serving \(H250\)/);
   });
 
   it('a failing or hanging Redis is a warning, never a throw, and never echoes a URL', async () => {

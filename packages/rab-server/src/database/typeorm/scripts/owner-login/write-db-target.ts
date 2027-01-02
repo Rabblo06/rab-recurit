@@ -7,7 +7,8 @@
  * rename), mode 0644. Fail closed: the line must rebuild into exactly the crewflow_owner URL planOneUrl derives.
  * Output: one fixed line. Never a URL, a host, a login, a password or a database name. Exit 0 ok, 64 refusal.
  */
-import { closeSync, fsyncSync, openSync, renameSync, unlinkSync, writeSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { closeSync, fsyncSync, openSync, readdirSync, renameSync, unlinkSync, writeSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 import { DbTargetError, dbTargetFromAdminUrl, ownerUrlFromDbTarget } from '../../../owner-login/db-target';
@@ -36,7 +37,22 @@ function main(): number {
     console.error(`[db-target] REFUSED - ${message}`); // eslint-disable-line no-console
     return 64;
   }
-  const tmp = join(dirname(file), `.target.${process.pid}.tmp`);
+  // A run killed mid-write leaves a `.target.<random>.tmp` behind: db-setup is the only writer (one one-shot job), so any such
+  // leftover is removed first, and the new name is random (a container's pid repeats across runs), so `wx` never collides.
+  let leftovers: string[] = [];
+  try {
+    leftovers = readdirSync(dirname(file)).filter((name) => /^\.target\.[0-9a-f]{16}\.tmp$/.test(name));
+  } catch {
+    // a missing directory is reported by the write below, with its fixed line
+  }
+  for (const name of leftovers) {
+    try {
+      unlinkSync(join(dirname(file), name));
+    } catch {
+      // best effort: the rename below replaces the target either way
+    }
+  }
+  const tmp = join(dirname(file), `.target.${randomBytes(8).toString('hex')}.tmp`);
   try {
     const fd = openSync(tmp, 'wx', 0o644);
     try {

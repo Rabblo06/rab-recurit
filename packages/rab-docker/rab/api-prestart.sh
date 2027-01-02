@@ -212,6 +212,26 @@ fi
 # one-off command, which applies its own production-command rules. The API start (no arguments) refuses both, as before.
 ONEOFF_DB_TARGET=""
 ONEOFF_ALLOW_PRODUCTION_DB_COMMANDS=""
+# H250: a one-off runs ONLY an allow-listed entry point, `node <one of these> [arguments]` (working directory /app; the
+# /app/ prefix is accepted too). The owner CLI (command/main.js, or the command directory), the read-only pending-migration
+# check, and the read-only BullMQ legacy-schedule check (#660). Anything else (a shell, another script, node flags) is
+# refused (64) before anything runs. A one-off runs with --no-deps: it builds its URL from the EXISTING hand-over and
+# refuses (64) when there is none (db-setup has never completed on this install).
+if [ "$#" -gt 0 ]; then
+  oneoff_entry_ok=false
+  if [ "$1" = node ] && [ "$#" -ge 2 ]; then
+    case "${2#/app/}" in
+      packages/rab-server/dist/command/main.js | packages/rab-server/dist/command | \
+      packages/rab-server/dist/database/typeorm/scripts/check-pending-migrations.js | \
+      packages/rab-worker/dist/tools/check-bullmq-legacy-schedules.js)
+        oneoff_entry_ok=true ;;
+    esac
+  fi
+  if [ "$oneoff_entry_ok" != true ]; then
+    refuse 'a one-off of rab-api runs only an allow-listed entry point: node packages/rab-server/dist/command/main.js <command>, node packages/rab-server/dist/database/typeorm/scripts/check-pending-migrations.js or node packages/rab-worker/dist/tools/check-bullmq-legacy-schedules.js (H250). The given command is not shown. Refusing to start.'
+  fi
+  unset oneoff_entry_ok
+fi
 if [ "$#" -gt 0 ]; then
   ONEOFF_DB_TARGET="${DB_TARGET:-}"
   ONEOFF_ALLOW_PRODUCTION_DB_COMMANDS="${ALLOW_PRODUCTION_DB_COMMANDS:-}"
@@ -565,6 +585,15 @@ else
   if [ "$STATUS" -ne 0 ]; then
     fail_after_delay 65 "the schema is behind this code (or the database login is wrong). Run the release migration step for this release first, or set CREWFLOW_MIGRATE_ON_START=true (and DISABLE_DB_MIGRATIONS unset or false)"
   fi
+fi
+
+# H250 (lead, 2 Jan): the entity-cache epoch bump moved here from the migrate child (db-setup has no Redis secret). Every API
+# start (never a one-off) bumps the allow-listed entitycache epoch after the schema check passed and before serving; a
+# failure is FATAL (68, fail closed: never serve possibly stale cached workspace metadata). No REDIS_URL = no shared cache.
+STATUS=0
+run_step node "$SCRIPTS/api-start-cache-epoch.js" || STATUS=$?
+if [ "$STATUS" -ne 0 ]; then
+  fail_after_delay 68 "the entity-cache epoch could not be bumped before serving (Redis unreachable?)"
 fi
 
 # O3 C2 — job scheduler registration, like Twenty's entrypoint: after the migrate step, before main.js. Idempotent (fixed

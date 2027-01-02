@@ -373,6 +373,9 @@ services:
         condition: service_healthy
       db-setup:
         condition: service_completed_successfully
+        # C5 stop-then-start (H250): when db-setup is recreated (a new image), Compose stops this service FIRST, so no old
+        # API / Worker serves while db-setup migrates; it starts again only after db-setup exited 0.
+        restart: true
     healthcheck:
       test: ['CMD', 'wget', '-qO-', 'http://localhost:3000/healthz']
       interval: 5s
@@ -473,6 +476,9 @@ services:
       # H250: only after the one-shot setup succeeded.
       db-setup:
         condition: service_completed_successfully
+        # C5 stop-then-start (H250): when db-setup is recreated (a new image), Compose stops this service FIRST, so no old
+        # API / Worker serves while db-setup migrates; it starts again only after db-setup exited 0.
+        restart: true
       # API first, Worker after (like Twenty). restart: true makes Compose stop this Worker before it replaces the server.
       server:
         condition: service_healthy

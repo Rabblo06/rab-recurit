@@ -313,6 +313,7 @@ RUN set -eu; \
     test -f /app/packages/rab-server/dist/database/typeorm/scripts/boot-refusal-wait.js; \
     test -f /app/packages/rab-server/dist/database/typeorm/scripts/owner-login/write-db-target.js; \
     test -f /app/packages/rab-server/dist/database/typeorm/scripts/owner-login/owner-url-from-target.js; \
+    test -f /app/packages/rab-server/dist/database/typeorm/scripts/api-start-cache-epoch.js; \
     test ! -e /app/packages/rab-server/dist/database/typeorm/scripts/owner-login/derive-runtime-url.js; \
     ls /app/packages/rab-server/dist/database/typeorm/core/migrations/ | grep -Eq '^[0-9]{13}-[A-Za-z0-9]+\.js$'; \
     test "$(stat -c %a /app/db-setup.sh)" = 555; \

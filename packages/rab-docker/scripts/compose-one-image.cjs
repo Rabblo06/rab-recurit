@@ -220,6 +220,7 @@ function checkModel(model, label, { requireDigest, allowDefaultDigest = false, e
   // H250 (the Compose equivalent of Kubernetes initContainers): rab-api AND rab-worker start only after db-setup succeeded.
   for (const name of ['rab-api', 'rab-worker']) {
     if (services[name].depends_on?.['db-setup']?.condition !== 'service_completed_successfully') p(`${name}: must depend on db-setup with condition service_completed_successfully (H250: crewflow_owner exists, the schema is current, CREATEROLE is gone)`);
+    if (services[name].depends_on?.['db-setup']?.restart !== true) p(`${name}: its depends_on db-setup must set restart: true (C5 stop-then-start, H250: Compose stops the old ${name} before db-setup migrates)`);
   }
   // H250: db-setup starts as exactly ["./db-setup.sh"], waits for the database itself (its committed bounded wait), has no
   // depends_on and no command (the same rule as compose-owner-login.cjs, on the raw expressions of this render).

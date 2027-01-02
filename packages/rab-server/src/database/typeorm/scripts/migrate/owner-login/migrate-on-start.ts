@@ -312,7 +312,9 @@ export async function bumpEntityCacheAfterUpgrade(input: {
 }): Promise<'skipped-nothing-applied' | 'skipped-no-redis' | 'bumped' | 'warning'> {
   if (input.applied.length === 0) return 'skipped-nothing-applied';
   if (!input.env.REDIS_URL?.trim()) {
-    input.log('WARNING: REDIS_URL is not set: the entity-cache epoch was NOT bumped after the upgrade (cached entries expire within 300 s)');
+    // H250: db-setup (this child's caller since H250) has no Redis secret by design; rab-api bumps the epoch at EVERY start,
+    // before serving, fail closed (scripts/api-start-cache-epoch.ts). Still not fatal here.
+    input.log('REDIS_URL is not set in this process: the entity-cache epoch is not bumped here; rab-api bumps it at its start, before serving (H250)');
     return 'skipped-no-redis';
   }
   const flush = input.flush ?? runCacheFlush;

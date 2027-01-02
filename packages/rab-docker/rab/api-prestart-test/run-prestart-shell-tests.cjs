@@ -800,6 +800,37 @@ for (const [name, value] of [['CREWFLOW_MIGRATION_DATABASE_URL', 'postgres://x@d
   r = run(`oneoff-forbidden-${name}`, { ...BASE, [name]: value }, { entry: ONEOFF });
   check(`13b one-off: every other refusal still applies (${name} refused, 64), nothing ran`, r.code === 64 && !line(r.out, 'command') && !/STUB tini/.test(r.out), r.out);
 }
+// H250 (lead, #660): the one-off allow-list. Each allow-listed entry point passes (with and without the /app/ prefix, the
+// working directory); every other command is refused (64) with one fixed line before anything runs, the command not shown.
+const ONEOFF_REFUSED = /a one-off of rab-api runs only an allow-listed entry point/;
+for (const entry of [
+  'api-prestart.sh node packages/rab-server/dist/command/main.js some:command',
+  'api-prestart.sh node packages/rab-server/dist/command upgrade --force',
+  'api-prestart.sh node /app/packages/rab-server/dist/database/typeorm/scripts/check-pending-migrations.js',
+  'api-prestart.sh node packages/rab-worker/dist/tools/check-bullmq-legacy-schedules.js',
+]) {
+  r = run(`oneoff-allowed-${hash(entry)}`, BASE, { entry });
+  check(`13e the allow-listed one-off (${entry.split(' ').slice(1, 3).join(' ')}) passes the allow-list and runs as crewflow_owner`, !ONEOFF_REFUSED.test(r.out) && /one-off command: running it as crewflow_owner/.test(r.out), r.out);
+}
+for (const entry of [
+  'api-prestart.sh sh -c id',
+  'api-prestart.sh node',
+  'api-prestart.sh node -e 1',
+  'api-prestart.sh node --inspect packages/rab-server/dist/command/main.js x',
+  'api-prestart.sh node packages/rab-server/dist/main.js',
+  'api-prestart.sh node packages/rab-server/dist/database/typeorm/scripts/migrate/twenty/twenty-migrate.js',
+  'api-prestart.sh node ../packages/rab-server/dist/command/main.js x',
+  'api-prestart.sh /usr/local/bin/node packages/rab-server/dist/command/main.js x',
+  'api-prestart.sh env',
+]) {
+  r = run(`oneoff-denied-${hash(entry)}`, BASE, { entry });
+  check(`13f DENIAL the one-off "${entry.split(' ').slice(1).join(' ')}" is not allow-listed -> refused (64), one fixed line, the command not shown, nothing ran`, r.code === 64 && ONEOFF_REFUSED.test(r.out) && !/STUB tini/.test(r.out) && !line(r.out, 'command') && !line(r.out, 'check'), r.out);
+}
+// The #660 read-only tool runs with --no-deps (db-setup does not run): without an existing hand-over it is refused (64).
+r = run('oneoff-bullmq-no-handover', { ...BASE, PG_DATABASE_URL: '' }, { handover: {}, entry: 'api-prestart.sh node packages/rab-worker/dist/tools/check-bullmq-legacy-schedules.js' });
+check('13g DENIAL the BullMQ legacy-schedule one-off without a hand-over -> refused (64); the tool never runs', r.code === 64 && HANDOVER_MISSING.test(r.out) && !/STUB tini/.test(r.out), r.out);
+r = run('oneoff-pending-handover', { ...BASE, PG_DATABASE_URL: '' }, { handover: GOOD, entry: 'api-prestart.sh node packages/rab-server/dist/database/typeorm/scripts/check-pending-migrations.js' });
+check('13h the pending-migration one-off on the existing hand-over builds the crewflow_owner URL and runs', r.code === 0 && /PG_DATABASE_URL built from the db-setup hand-over/.test(r.out) && /one-off command: running it as crewflow_owner/.test(r.out), r.out);
 r = run('oneoff-no-url', { ...BASE, PG_DATABASE_URL: '' }, { entry: ONEOFF });
 check('13c one-off without PG_DATABASE_URL and without a hand-over -> refused (64); the command never runs', r.code === 64 && HANDOVER_MISSING.test(r.out) && NOT_BUILT('api-prestart').test(r.out) && !line(r.out, 'command') && !/STUB tini/.test(r.out), r.out);
 // The owner CLI's per-invocation authority (DB_TARGET / ALLOW_PRODUCTION_DB_COMMANDS on `docker compose run -e`): handed to
@@ -1055,13 +1086,16 @@ for (const [label, env, want] of [
     check(`16g DENIAL: an admin login with ${label} on APP_SECRET -> refused (64) as an admin login before any node process ran; no value printed`, r.code === 64 &&
       IS_ADMIN.test(r.out) && noNode(r.out) && !r.out.includes('ADMINSENTINEL'), r.out);
   }
-  // Was 16c4 (any other one-off refused in one-URL mode): any one-off with an admin login is refused.
+  // Was 16c4 (any other one-off refused in one-URL mode): any one-off with an admin login is refused. H250: a one-off that is
+  // not allow-listed is refused even before the URL is looked at (ONEOFF_REFUSED), so either refusal counts; nothing runs.
   for (const entry of ['api-prestart.sh node /app/x.js', 'api-prestart.sh sh -c true', 'api-prestart.sh node /app/packages/rab-server/dist/main.js']) {
     r = run(`admin-oneoff-other-${hash(entry)}`, { ...BASE, PG_DATABASE_URL: L2_ADMIN }, { entry });
-    check(`16c4 DENIAL: an admin login on any one-off (${entry.split(' ').slice(1).join(' ')}) -> refused (64), nothing ran`, r.code === 64 && IS_ADMIN.test(r.out) && noNode(r.out), r.out);
+    check(`16c4 DENIAL: an admin login on any one-off (${entry.split(' ').slice(1).join(' ')}) -> refused (64), nothing ran`, r.code === 64 && (IS_ADMIN.test(r.out) || ONEOFF_REFUSED.test(r.out)) && noNode(r.out) && !r.out.includes('ADMINSENTINEL'), r.out);
   }
+  // Was 16c5 ("with a crewflow_owner URL any one-off still runs as before"). H250 (lead, #660): ASSERTION CHANGE, only the
+  // allow-listed entry points run; anything else is refused (64) with one fixed line, the command not shown, nothing ran.
   r = run('one-off-other-owner-url', BASE, { entry: 'api-prestart.sh node /app/x.js' });
-  check('16c5 with a crewflow_owner URL any one-off still runs as before', r.code !== 64 || !/the only one-off command is the owner CLI/.test(r.out), r.out);
+  check('16c5 DENIAL (H250) with a crewflow_owner URL a one-off that is not allow-listed (node /app/x.js) -> refused (64), nothing ran', r.code === 64 && ONEOFF_REFUSED.test(r.out) && noNode(r.out) && !/STUB tini/.test(r.out), r.out);
   // Was 16e (F2 of #493, one-URL mode never without the migrate child): an admin login is refused whatever the migrate setting.
   for (const [label, env] of [['CREWFLOW_MIGRATE_ON_START=false', { ...BASE, PG_DATABASE_URL: L2_ADMIN }], ['DISABLE_DB_MIGRATIONS=true', { ...BASE, DISABLE_DB_MIGRATIONS: 'true', PG_DATABASE_URL: L2_ADMIN }]]) {
     r = run(`admin-no-migrate-${label.replace(/[^a-z0-9]+/gi, '-')}`, env);

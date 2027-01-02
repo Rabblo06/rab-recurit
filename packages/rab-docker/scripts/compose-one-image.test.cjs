@@ -26,7 +26,7 @@ function good() {
         image: IMG,
         entrypoint: ['./api-prestart.sh'],
         environment: { DISABLE_DB_MIGRATIONS: 'true' },
-        depends_on: { 'rab-redis': { condition: 'service_healthy' }, 'db-setup': { condition: 'service_completed_successfully' } },
+        depends_on: { 'rab-redis': { condition: 'service_healthy' }, 'db-setup': { condition: 'service_completed_successfully', restart: true } },
         stop_grace_period: '40s',
         volumes: [TARGET(true)],
       },
@@ -43,7 +43,7 @@ function good() {
         depends_on: {
           'rab-redis': { condition: 'service_healthy' },
           'rab-api': { condition: 'service_healthy', restart: true },
-          'db-setup': { condition: 'service_completed_successfully' },
+          'db-setup': { condition: 'service_completed_successfully', restart: true },
         },
         volumes: [TARGET(true)],
       },
@@ -746,6 +746,13 @@ test('DENIAL H250: db-setup missing, on another image, with another entrypoint o
       m = good();
       m.services[name].depends_on['db-setup'].condition = condition;
       refused(m, new RegExp(`${name}: must depend on db-setup`));
+    }
+    // C5 stop-then-start (H250): without restart: true an old API / Worker would serve while db-setup migrates.
+    for (const restart of [undefined, false]) {
+      m = good();
+      if (restart === undefined) delete m.services[name].depends_on['db-setup'].restart;
+      else m.services[name].depends_on['db-setup'].restart = restart;
+      refused(m, new RegExp(`${name}: its depends_on db-setup must set restart: true`));
     }
   }
   // No depends_on at all on db-setup (with CREWFLOW_BUNDLED_DB=0 there is no db container to wait for).

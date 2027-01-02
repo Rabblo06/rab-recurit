@@ -344,6 +344,9 @@ services:
       # refuses to start (exit 64 / 65).
       db-setup:
         condition: service_completed_successfully
+        # C5 stop-then-start (H250): when db-setup is recreated (a new image), Compose stops this service FIRST, so no old
+        # API / Worker serves while db-setup migrates; it starts again only after db-setup exited 0.
+        restart: true
 
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://localhost:3000/healthz"]
@@ -489,6 +492,9 @@ services:
       # read-only schema check through rab-api's health below.
       db-setup:
         condition: service_completed_successfully
+        # C5 stop-then-start (H250): when db-setup is recreated (a new image), Compose stops this service FIRST, so no old
+        # API / Worker serves while db-setup migrates; it starts again only after db-setup exited 0.
+        restart: true
       rab-redis:
         condition: service_healthy
       # A healthy API means it ran the migrations (or started degraded after a failed upgrade, C3) and registered the job
