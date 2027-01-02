@@ -68,7 +68,10 @@ interface ConsumedHandoff {
  *                                                                (Host / trusted X-Forwarded-Host / Origin — never the body)
  *                                                              • core.login_handoff_consume burns it (single use, even on
  *                                                                failure), checks label, workspace READY/routable, org not
- *                                                                suspended, user active + unchanged security version, S live
+ *                                                                suspended, user active + unchanged security version, S live,
+ *                                                                and ENDS S in that same transaction (item 16: one exchange
+ *                                                                per source session; parallel exchanges of hand-overs minted
+ *                                                                from S get the uniform refusal)
  *                                                              • NEW session (fresh id + credential: no fixation); any
  *                                                                session cookie this host presented is superseded; S revoked
  *                                                            ← host-only __Host-/legacy cookies per A2's policy
@@ -193,7 +196,39 @@ export class LoginHandoffService {
       throw new UnauthorizedException(HANDOFF_INVALID);
     }
     const [row] = await this.dataSource.query<ConsumedHandoff[]>('SELECT * FROM core.login_handoff_consume($1::text, $2::text)', [this.hash(token), requestHost.canonicalLabel]);
-    if (!row || row.workspace_id !== requestHost.workspaceId || row.application_target !== 'manager_web') {
+    if (!row) {
+      this.logger.warn(`login_handoff_exchange_refused host_kind=${requestHost.kind}`);
+      throw new UnauthorizedException(HANDOFF_INVALID);
+    }
+    // From here the source session is already ended in the database: core.login_handoff_consume revoked its row and its
+    // refresh tokens in the transaction that burned the token (item 16, LoginHandoffSingleExchange1786725160000). Every
+    // exit below therefore runs the rest of the revoke path (revokeFamily: push devices, the cached cookie lookups after
+    // commit; a no-op on the rows themselves). On a refusal or a crash that is best effort and never masks the original
+    // error; after a successful hand-over it is unchanged (its failure fails the request, as before).
+    let result: LoginResult;
+    try {
+      result = await this.exchangeConsumed(row, requestHost, meta, presented);
+    } catch (error) {
+      try {
+        await this.endSourceSession(row);
+      } catch (endError) {
+        this.logger.warn(`login_handoff_source_end_failed reason=${String((endError as { name?: unknown } | null)?.name)}`);
+      }
+      throw error;
+    }
+    await this.endSourceSession(row);
+    return result;
+  }
+
+  /** The rest of the revoke path for the hand-over's source session (see exchange). */
+  private async endSourceSession(row: ConsumedHandoff): Promise<void> {
+    const ctx: AuthContext = { organisationId: row.organisation_id, workspaceId: row.workspace_id, userId: row.user_id, role: '' };
+    await this.tenantContext.runInTenantContext(ctx, (manager) => this.refreshTokens.revokeFamily(manager, row.source_session_id, 'login_handoff'));
+  }
+
+  /** Everything after a successful consume: the audience re-check, H142 (b2), then the new session. */
+  private async exchangeConsumed(row: ConsumedHandoff, requestHost: Extract<WorkspaceHostContext, { kind: 'workspace' }>, meta: RequestMeta, presented: PresentedWebSessions): Promise<LoginResult> {
+    if (row.workspace_id !== requestHost.workspaceId || row.application_target !== 'manager_web') {
       this.logger.warn(`login_handoff_exchange_refused host_kind=${requestHost.kind}`);
       throw new UnauthorizedException(HANDOFF_INVALID);
     }
@@ -213,13 +248,10 @@ export class LoginHandoffService {
         throw new LoginHandoffRefusedSignedOutException();
       }
     }
-    const result = await this.authService.issueHandedOffSession(
+    // The source-host session has done its job; exchange() finishes ending it after this returns.
+    return this.authService.issueHandedOffSession(
       { organisationId: row.organisation_id, userId: row.user_id, workspaceId: row.workspace_id, authProvider: row.auth_provider, sourceSessionId: row.source_session_id },
       meta,
     );
-    // The source-host session has done its job: end it so only the workspace-host session remains.
-    const ctx: AuthContext = { organisationId: row.organisation_id, workspaceId: row.workspace_id, userId: row.user_id, role: '' };
-    await this.tenantContext.runInTenantContext(ctx, (manager) => this.refreshTokens.revokeFamily(manager, row.source_session_id, 'login_handoff'));
-    return result;
   }
 }
