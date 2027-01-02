@@ -9,6 +9,7 @@
     "react": "19.2.9"
   },
   "devDependencies": {
-    "react-email": "^5.2.11"
+    "react-dom": "19.2.9",
+    "react-email": "^6.11.24"
   }
 }
